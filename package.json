@@ -90,7 +90,7 @@
     "tsx": "^4.21.0",
     "turbo": "^2.6.3",
     "typescript": "^5.9.3",
-    "vitest": "5.0.0",
+    "vitest": "5.1.2",
     "zod": "^4.4.3"
   },
   "packageManager": "pnpm@11.3.0"
