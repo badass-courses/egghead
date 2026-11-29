@@ -2,8 +2,10 @@
 
 The public Rails catalog feed runs on CourseBuilder content at the same paths.
 It lists published lessons and courses without video enclosures. The four old
-member feed routes return 410 on both hosts. Rails #5361 disabled their token
-auth; CourseBuilder does not restart it or expose their enclosures in public RSS.
+member feed routes return 410 only on `app.egghead.io`. Rails #5361 disabled
+their token auth there. On beta and every other host, the existing CourseBuilder
+token-authenticated handlers remain unchanged; this host cutover does not retire them.
+The status column below describes the legacy host only.
 
 | Rails route                    | Rails action              | CB route file                               | Status |
 | ------------------------------ | ------------------------- | ------------------------------------------- | ------ |
@@ -93,11 +95,11 @@ only if its fields carry a Rails Series id. Selection windows order by
 
 `?tech=` matches tag names (Rails `tagged_with`; names are lowercased) or slugs.
 
-## Inactive member-feed implementation
+## Member-feed implementation outside the legacy host
 
-The member renderer, auth code and import tooling below are retained for
-reference and parity tests. No public route invokes them. Do not import legacy
-feed tokens for cutover.
+Beta and other non-legacy hosts still invoke the existing member renderer and
+auth code. Only `app.egghead.io` retires these feeds, before auth or database
+access. Do not import legacy feed tokens for this host cutover.
 
 Former Rails auth: `?user_email=<email>&user_token=<users.authentication_token>`. The user
 had to be pro (not trialing) or an instructor. CB looks the token up by

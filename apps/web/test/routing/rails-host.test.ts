@@ -8,10 +8,6 @@ import {
 import { NextRequest } from "next/server";
 
 import nextConfig from "../../next.config";
-import { GET as courseFeed } from "../../src/app/courses/[course]/course_feed/route";
-import { GET as instructorFeed } from "../../src/app/instructors/[id]/feed/route";
-import { GET as proFeed } from "../../src/app/lessons/pro_feed/route";
-import { GET as playlistFeed } from "../../src/app/playlists/[id]/playlist_feed/route";
 import { config, proxy } from "../../src/proxy";
 import { serveLegacyShortLink } from "../../src/routing/legacy-short-links";
 import { railsHostRoute } from "../../src/routing/rails-host";
@@ -19,13 +15,14 @@ import { resolveAppRoute } from "./route-table";
 
 const legacyHost = "app.egghead.io";
 const currentHost = "egghead.io";
+const nonLegacyHosts = [currentHost, "beta.egghead.io", "unrelated.example"];
 const request = (path: string, method = "GET", host = legacyHost) =>
   new NextRequest(`https://${host}${path}`, { method, headers: { host } });
 
 void test("Next reserves the legacy host for the host map, including trailing slashes", async () => {
   const path = "/users/123/?user_token=fake";
   await Promise.all(
-    [legacyHost, currentHost].map(async (host) => {
+    [legacyHost, ...nonLegacyHosts].map(async (host) => {
       const url = `https://${host}${path}`;
       const headers = { host };
       const response = await unstable_getResponseFromNextConfig({ url, headers, nextConfig });
@@ -62,6 +59,36 @@ void test("legacy page redirects go straight to a real canonical route without c
   assert.equal(proxy(request("/users/sign_in", "POST")).status, 405);
 });
 
+void test("password reset redirects discard reset tokens and the entire query", () => {
+  for (const path of ["/users/password/new", "/users/password/edit"]) {
+    for (const method of ["GET", "HEAD"]) {
+      const response = proxy(
+        request(
+          `${path}?reset_password_token=fake-reset&token=fake&next=https://example.test`,
+          method,
+        ),
+      );
+      assert.equal(response.status, 301);
+      assert.equal(response.headers.get("location"), "https://egghead.io/login");
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+    }
+  }
+});
+
+void test("non-legacy Host ignores a spoofed legacy X-Forwarded-Host", () => {
+  for (const host of nonLegacyHosts) {
+    for (const path of ["/users/password/edit", "/lessons/pro_feed", "/token/fake", "/s/abc123"]) {
+      const url = `https://${host}${path}`;
+      const headers = { host, "x-forwarded-host": legacyHost };
+      const response = proxy(new NextRequest(url, { headers }));
+      assert.equal(response.headers.get("x-middleware-next"), "1");
+      assert.equal(response.headers.get("location"), null);
+      assert.equal(unstable_doesMiddlewareMatch({ config, url, headers, nextConfig }), false);
+    }
+  }
+});
+
 void test("public RSS aliases serve the existing CourseBuilder feed on the legacy host", () => {
   for (const path of ["/feed", "/feed.rss", "/lessons/feed", "/lessons/feed.rss"]) {
     assert.equal(proxy(request(path)).headers.get("x-middleware-next"), "1", path);
@@ -73,17 +100,26 @@ void test("public RSS aliases serve the existing CourseBuilder feed on the legac
   }
 });
 
-void test("member feeds are gone on both hosts and no response repeats the token", () => {
+void test("member feeds are gone only on the legacy host and never repeat tokens", () => {
   const feeds = [
-    ["/lessons/pro_feed", proFeed],
-    ["/courses/example/course_feed", courseFeed],
-    ["/playlists/example/playlist_feed", playlistFeed],
-    ["/instructors/example/feed", instructorFeed],
+    "/lessons/pro_feed",
+    "/courses/example/course_feed",
+    "/playlists/example/playlist_feed",
+    "/instructors/example/feed",
   ] as const;
-  for (const [path, handler] of feeds) {
+  for (const path of feeds) {
     assert.equal(resolveAppRoute(`${path}.rss`), resolveAppRoute(path));
+    for (const host of nonLegacyHosts) {
+      for (const suffix of ["", ".rss", ".rss/"]) {
+        assert.equal(
+          proxy(request(`${path}${suffix}?user_token=fake`, "GET", host)).headers.get(
+            "x-middleware-next",
+          ),
+          "1",
+        );
+      }
+    }
     for (const response of [
-      handler(),
       proxy(request(`${path}?user_token=fake`)),
       proxy(request(`${path}.rss?user_token=fake`, "HEAD")),
       proxy(request(`${path}.rss/?user_token=fake`)),

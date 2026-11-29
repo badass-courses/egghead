@@ -2,14 +2,14 @@ import { NextResponse, type NextRequest } from "next/server";
 
 import { retiredMemberFeed } from "./feeds/retired";
 import { isLegacyShortLinkPath, legacyShortLinkGone } from "./routing/legacy-short-links";
-import { RAILS_HOST, railsHostRoute } from "./routing/rails-host";
+import { isRailsHost, railsHostRoute } from "./routing/rails-host";
 
 const PRIVATE_HEADERS = { "cache-control": "no-store", "referrer-policy": "no-referrer" };
 
 export function proxy(request: NextRequest) {
   // Use Host, not a client-supplied X-Forwarded-Host. This must match the host
   // condition in next.config.ts; platform ingress must preserve Host.
-  if (request.headers.get("host")?.split(":", 1)[0]?.toLowerCase() !== RAILS_HOST) {
+  if (!isRailsHost(request)) {
     return NextResponse.next();
   }
 

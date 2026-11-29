@@ -1,6 +1,10 @@
 export const RAILS_HOST = "app.egghead.io";
 const EGGHEAD_ORIGIN = "https://egghead.io";
 
+export function isRailsHost(request: Request): boolean {
+  return request.headers.get("host")?.split(":", 1)[0]?.toLowerCase() === RAILS_HOST;
+}
+
 // Next runs its canonical-site redirects before proxy.ts. Keep those rules
 // off this host: some forward query strings, including old credentials.
 export const RAILS_HOST_CONDITION = { type: "host", value: "app\\.egghead\\.io" } as const;
