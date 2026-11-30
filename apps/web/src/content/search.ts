@@ -13,19 +13,26 @@ import type { RowDataPacket } from "mysql2";
 import { cacheLife, cacheTag } from "next/cache";
 
 import { createLocalMysqlConnection } from "../db/local-docker";
-import { doubleEncodedUtf8Variant, instructorMatchKey } from "./encoding";
+import {
+  doubleEncodedUtf8Variant,
+  instructorMatchKey,
+  normalizeInstructorDisplayName,
+} from "./encoding";
 import {
   instructorNamesByContentId,
   instructorUserIdsForName,
   legacyInstructorNamesForFilter,
 } from "./instructors";
+import { safePublicAvatarUrl } from "../profile/contracts";
 import { parentCourseSlugsForLessonIds } from "./lesson-route-context";
 import { publishedResourceSql } from "./publication";
 import { contentResourceSlugSql } from "./resource-slug";
+import { collectionPath } from "./routes";
 import {
   type LegacySearchIndexDocument,
   legacySearchDocumentType,
   pathForLegacySearchDocument,
+  type SearchDocumentParentResource,
   type SearchIndexDocument,
   searchDocumentFromResource,
   searchDocumentTypeFromResource,
@@ -46,6 +53,17 @@ type SearchResourceRow = RowDataPacket & {
   fields: unknown;
 };
 
+export type SearchResultInstructor = {
+  name: string;
+  /** Only hosts the app's image loader allows; otherwise null and the card shows initials. */
+  avatarUrl: string | null;
+};
+
+export type SearchResultCourse = {
+  title: string;
+  href: string;
+};
+
 export type SearchResult = {
   id: string;
   type: SearchDocumentType;
@@ -53,7 +71,48 @@ export type SearchResult = {
   slug: string;
   description: string;
   href: string;
+  instructor: SearchResultInstructor | null;
+  /** Parent course of a lesson, when the index records one. */
+  course: SearchResultCourse | null;
+  tags: string[];
+  durationSeconds: number | null;
+  /** A lesson the index marks free. Never inferred from a missing marker. */
+  free: boolean;
 };
+
+function nonEmptyString(value: unknown) {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+// Rails rows carry instructor_avatar_url; CourseBuilder rows nest it under instructor.
+function legacyInstructorAvatar(document: LegacySearchIndexDocument) {
+  const nested =
+    typeof document.instructor === "object" &&
+    document.instructor !== null &&
+    "avatar_url" in document.instructor
+      ? document.instructor.avatar_url
+      : null;
+  return nonEmptyString(document.instructor_avatar_url) ?? nonEmptyString(nested);
+}
+
+function searchInstructor(name: unknown, avatarUrl: unknown): SearchResultInstructor | null {
+  const raw = nonEmptyString(name);
+  const normalized = raw ? normalizeInstructorDisplayName(raw) : "";
+  return normalized
+    ? { name: normalized, avatarUrl: safePublicAvatarUrl(nonEmptyString(avatarUrl)) }
+    : null;
+}
+
+function searchTags(value: unknown) {
+  if (!Array.isArray(value)) return [];
+  return [...new Set(value.flatMap((tag) => nonEmptyString(tag) ?? []))];
+}
+
+function searchDurationSeconds(value: unknown) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.round(value)
+    : null;
+}
 
 export type SearchContentType = SearchResult["type"];
 
@@ -248,6 +307,12 @@ async function searchDocumentsFromRows(rows: SearchResourceRow[]) {
 }
 
 function searchResultFromDocument(document: SearchIndexDocument): SearchResult {
+  // Indexed documents may omit optional schema fields, so read them as optional.
+  const parentResources: readonly SearchDocumentParentResource[] | undefined =
+    document.parentResources;
+  const instructorNames: readonly string[] | undefined = document.instructorNames;
+  const indexed: { freeForever?: unknown } = document;
+  const parent = parentResources?.[0];
   return {
     id: document.id,
     type: document.type,
@@ -255,6 +320,11 @@ function searchResultFromDocument(document: SearchIndexDocument): SearchResult {
     slug: document.slug,
     description: document.description,
     href: document.path,
+    instructor: searchInstructor(instructorNames?.[0], null),
+    course: parent ? { title: parent.title, href: parent.path } : null,
+    tags: [],
+    durationSeconds: null,
+    free: document.type === "lesson" && indexed.freeForever === true,
   };
 }
 
@@ -264,6 +334,8 @@ export function searchResultFromLegacyDocument(
   const type = legacySearchDocumentType(document.type);
   const href = pathForLegacySearchDocument(document);
   if (!type || !href) return null;
+  const courseTitle = nonEmptyString(document.belongs_to_resource_title);
+  const courseSlug = nonEmptyString(document.belongs_to_resource_slug);
   return {
     id: document.id,
     type,
@@ -271,6 +343,15 @@ export function searchResultFromLegacyDocument(
     slug: document.slug,
     description: document.description || document.summary || "",
     href,
+    instructor: searchInstructor(document.instructor_name, legacyInstructorAvatar(document)),
+    course:
+      type === "lesson" && courseTitle && courseSlug
+        ? { title: courseTitle, href: collectionPath(courseSlug) }
+        : null,
+    // content_production names its tag list `_tags`.
+    tags: searchTags(document["_tags"]),
+    durationSeconds: type === "lesson" ? searchDurationSeconds(document.duration) : null,
+    free: type === "lesson" && document.access_state === "free",
   };
 }
 

@@ -177,6 +177,22 @@ const legacyCourse = {
   type: "playlist",
 };
 
+const legacyLesson = {
+  _tags: ["react", "javascript", "react", 7],
+  access_state: "free",
+  belongs_to_resource_slug: "react-hooks-course",
+  belongs_to_resource_title: "React Hooks Course",
+  duration: 69,
+  id: "lesson_1",
+  instructor_avatar_url:
+    "https://d2eip9sf3oo6c2.cloudfront.net/instructors/avatars/000/000/001/original/a.png",
+  instructor_name: "MatÃ­as HernÃ¡ndez",
+  path: "/lessons/react-detect-back-button",
+  slug: "react-detect-back-button",
+  title: "Detect the back button in React",
+  type: "lesson",
+};
+
 // A local HTTP fixture exercises the SDK and the real API handler, not a live
 // Typesense deployment. All requests and environment changes stay in-process.
 async function instructorApiChecks() {
@@ -648,6 +664,72 @@ const checks = [
       path: "/lessons/script-kit-showcase",
     })?.href ?? "",
     "/script-kit-showcase",
+  ),
+  assertEqual(
+    "legacy lesson cards carry the indexed instructor",
+    searchResultFromLegacyDocument(legacyLesson)?.instructor?.name ?? "",
+    "Matías Hernández",
+  ),
+  assertEqual(
+    "allowed avatar hosts pass through",
+    searchResultFromLegacyDocument(legacyLesson)?.instructor?.avatarUrl ?? "",
+    "https://d2eip9sf3oo6c2.cloudfront.net/instructors/avatars/000/000/001/original/a.png",
+  ),
+  assertEqual(
+    "nested CourseBuilder instructor avatars are read",
+    searchResultFromLegacyDocument({
+      ...legacyLesson,
+      instructor_avatar_url: undefined,
+      instructor: {
+        avatar_url:
+          "https://d2eip9sf3oo6c2.cloudfront.net/instructors/avatars/000/000/611/medium/b.png",
+      },
+    })?.instructor?.avatarUrl ?? "",
+    "https://d2eip9sf3oo6c2.cloudfront.net/instructors/avatars/000/000/611/medium/b.png",
+  ),
+  assertEqual(
+    "unknown avatar hosts fall back to initials",
+    searchResultFromLegacyDocument({
+      ...legacyLesson,
+      instructor_avatar_url: "https://example.com/a.png",
+    })?.instructor?.avatarUrl === null,
+    true,
+  ),
+  assertEqual(
+    "legacy tags are deduplicated strings",
+    searchResultFromLegacyDocument(legacyLesson)?.tags.join(",") ?? "",
+    "react,javascript",
+  ),
+  assertEqual(
+    "indexed parent course links to the collection path",
+    searchResultFromLegacyDocument(legacyLesson)?.course?.href ?? "",
+    "/react-hooks-course",
+  ),
+  assertEqual(
+    "lessons without an indexed course show none",
+    searchResultFromLegacyDocument({ ...legacyLesson, belongs_to_resource_slug: "" })?.course ===
+      null,
+    true,
+  ),
+  assertEqual(
+    "free access_state marks a lesson free",
+    searchResultFromLegacyDocument(legacyLesson)?.free ?? false,
+    true,
+  ),
+  assertEqual(
+    "pro or missing access_state is never shown as free",
+    searchResultFromLegacyDocument({ ...legacyLesson, access_state: undefined })?.free ?? true,
+    false,
+  ),
+  assertEqual(
+    "lesson duration is read in seconds",
+    searchResultFromLegacyDocument(legacyLesson)?.durationSeconds ?? 0,
+    69,
+  ),
+  assertEqual(
+    "courses do not claim free access",
+    searchResultFromLegacyDocument({ ...legacyLesson, type: "playlist" })?.free ?? true,
+    false,
   ),
   assertEqual(
     "unsupported legacy hits are not reclassified as posts",
