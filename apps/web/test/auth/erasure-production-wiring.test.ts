@@ -147,12 +147,19 @@ const network: typeof fetch = async (input, init) => {
   }
   throw new Error("Unexpected network request in production wiring proof");
 };
-async function tokenCount() {
-  if (!mysqlUrl) return boundary.writes.length;
+async function tokenCount(identifier?: string) {
+  if (!mysqlUrl) {
+    return identifier === undefined
+      ? boundary.writes.length
+      : [...boundary.tokens.values()].filter((token) => token.identifier === identifier).length;
+  }
   const { getEggheadMysqlPool } = await import("../../src/db/local-docker");
   const [rows] = await getEggheadMysqlPool().query<
     Array<import("mysql2").RowDataPacket & { count: number }>
-  >("SELECT COUNT(*) AS count FROM egghead_VerificationToken");
+  >(
+    `SELECT COUNT(*) AS count FROM egghead_VerificationToken${identifier === undefined ? "" : " WHERE identifier = ?"}`,
+    identifier === undefined ? [] : [identifier],
+  );
   return rows[0]?.count ?? 0;
 }
 
@@ -247,6 +254,23 @@ it("the real form's over-limit result is indistinguishable from an ordinary send
   expect(fetchEmail).not.toHaveBeenCalled();
   expect(await tokenCount()).toBe(tokenBaseline);
   expect(limited).toEqual(ordinary);
+});
+
+it("a normal form request immediately after a limited one still saves its token and sends its email", async () => {
+  const limited = await formResponse(EMAIL);
+  expect(await tokenCount()).toBe(0);
+  expect(fetchEmail).not.toHaveBeenCalled();
+
+  // Do not reset modules, auth config, request context or transport between
+  // these requests: the quiet instance must not modify the shared instance.
+  const normal = await formResponse(NORMAL);
+  expect.soft(await tokenCount(NORMAL)).toBe(1);
+  expect.soft(fetchEmail).toHaveBeenCalledTimes(1);
+  const body = fetchEmail.mock.calls[0]?.[1]?.body;
+  if (typeof body !== "string") throw new Error("Expected the normal Postmark request body");
+  const message: unknown = JSON.parse(body);
+  expect(message).toMatchObject({ To: NORMAL });
+  expect(normal).toEqual(limited);
 });
 
 it("the app's production CourseBuilder adapter refuses an unallowed token without a test-supplied guard", async () => {

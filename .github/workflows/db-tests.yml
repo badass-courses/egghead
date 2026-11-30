@@ -11,6 +11,9 @@ on:
     paths:
       - "apps/web/src/progress/**"
       - "apps/web/src/db/**"
+      # The native auth harness must run for its own test/config-only changes.
+      - "apps/web/test/auth/erasure-production-*"
+      - "apps/web/vitest.auth.config.ts"
       - "scripts/progress-import*"
       - "scripts/sql/rails-progress-export*"
       - "apps/web/src/access/**"
