@@ -26,12 +26,13 @@ async function readNavAccount(signal: AbortSignal): Promise<NavAccountState> {
 // It loads once per document, then refreshes on navigation or window focus
 // at most once every NAV_ACCOUNT_REFRESH_MS (one minute). Sign-in and
 // sign-out are full page loads, so they always start fresh.
-export function SiteNavWithAccount() {
+export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean }) {
   const pathname = usePathname();
   const [state, setState] = useState<NavAccountState | null>(null);
   const lastStartedAt = useRef<number | null>(null);
 
   useEffect(() => {
+    if (freeMode) return undefined;
     let inFlight: AbortController | null = null;
 
     const load = () => {
@@ -64,18 +65,20 @@ export function SiteNavWithAccount() {
         lastStartedAt.current = null;
       }
     };
-  }, [pathname]);
+  }, [pathname, freeMode]);
 
-  if (!state) return <SiteNavView accountState="unknown" pathname={pathname} />;
+  if (freeMode || !state)
+    return <SiteNavView accountState="unknown" freeMode={freeMode} pathname={pathname} />;
 
   if (state.displayName === null) {
-    return <SiteNavView accountState="anonymous" pathname={pathname} />;
+    return <SiteNavView accountState="anonymous" freeMode={freeMode} pathname={pathname} />;
   }
 
   return (
     <SiteNavView
       account={{ displayName: state.displayName, hasProSubscription: state.hasProSubscription }}
       accountState="authenticated"
+      freeMode={freeMode}
       pathname={pathname}
     />
   );

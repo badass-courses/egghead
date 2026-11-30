@@ -1,4 +1,5 @@
 import { logger } from "@coursebuilder/utils/logger";
+import { isEggheadFreeMode } from "../free-mode";
 
 import { getCurrentUser } from "../coursebuilder/current-user";
 import { readAnonymousCompletedLessonIds } from "../progress/anonymous-lesson-progress";
@@ -7,11 +8,13 @@ import { readCompletedResourceIdsForUser } from "../progress/resource-progress";
 export type LessonProgressSnapshot = {
   initialCompletedLessonIds: string[];
   isAuthenticated: boolean;
+  freeMode: boolean;
 };
 
 export async function getLessonProgressSnapshot(
   resourceIds: readonly string[],
 ): Promise<LessonProgressSnapshot> {
+  const freeMode = isEggheadFreeMode();
   const user = await getCurrentUser();
 
   if (!user?.id) {
@@ -23,6 +26,7 @@ export async function getLessonProgressSnapshot(
         requestedResourceIds.has(resourceId),
       ),
       isAuthenticated: false,
+      freeMode,
     };
   }
 
@@ -33,6 +37,7 @@ export async function getLessonProgressSnapshot(
         resourceIds,
       }),
       isAuthenticated: true,
+      freeMode,
     };
   } catch (error) {
     logger.error(
@@ -43,6 +48,7 @@ export async function getLessonProgressSnapshot(
     return {
       initialCompletedLessonIds: [],
       isAuthenticated: true,
+      freeMode,
     };
   }
 }

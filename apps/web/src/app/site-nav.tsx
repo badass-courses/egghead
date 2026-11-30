@@ -129,10 +129,12 @@ function AccountLink({
 export function SiteNavView({
   account,
   accountState,
+  freeMode = false,
   pathname,
 }: {
   account?: SiteNavAccount;
   accountState: SiteAccountState;
+  freeMode?: boolean;
   pathname: string | null;
 }) {
   const router = useRouter();
@@ -225,7 +227,9 @@ export function SiteNavView({
             <SearchIcon />
           </Link>
 
-          <AccountLink accountState={accountState} {...(account ? { account } : {})} />
+          {!freeMode ? (
+            <AccountLink accountState={accountState} {...(account ? { account } : {})} />
+          ) : null}
 
           <button
             aria-expanded={menuOpen}
@@ -275,9 +279,12 @@ export function SiteNavView({
               );
             })}
 
-            <div className="my-2 border-t border-border-soft" />
-
-            <AccountLink accountState={accountState} mobile {...(account ? { account } : {})} />
+            {!freeMode ? (
+              <>
+                <div className="my-2 border-t border-border-soft" />
+                <AccountLink accountState={accountState} mobile {...(account ? { account } : {})} />
+              </>
+            ) : null}
           </div>
         ) : null}
       </div>

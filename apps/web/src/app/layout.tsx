@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { isEggheadFreeMode } from "../free-mode";
 import { Caveat, Nunito } from "next/font/google";
 import { Suspense } from "react";
 
@@ -30,6 +31,7 @@ export default function RootLayout({
 }: Readonly<{
   children: React.ReactNode;
 }>) {
+  const freeMode = isEggheadFreeMode();
   return (
     <html className={`${nunito.variable} ${caveat.variable}`} id="top" lang="en">
       <head>
@@ -37,8 +39,10 @@ export default function RootLayout({
         <link href="https://stream.mux.com" rel="preconnect" />
       </head>
       <body>
-        <Suspense fallback={<SiteNavView accountState="unknown" pathname={null} />}>
-          <SiteNavWithAccount />
+        <Suspense
+          fallback={<SiteNavView accountState="unknown" freeMode={freeMode} pathname={null} />}
+        >
+          <SiteNavWithAccount freeMode={freeMode} />
         </Suspense>
         {children}
         <SiteFooter />
