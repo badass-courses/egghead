@@ -2765,6 +2765,65 @@ void describe(
       assert.deepEqual({ ...rows[0] }, { deletedAt: null, revokedBy: null, why: null });
     });
 
+    void test("mixed apply completes eligible members without mutating null, empty or whitespace source identities", async () => {
+      await resetToJuly();
+      const heldSources = new Map<string, string | null>([
+        ["105", null],
+        ["106", ""],
+        ["103", " \t\r\n"],
+      ]);
+      const heldUserIds = [...heldSources.keys()].map(ids.user);
+      await query(
+        "UPDATE egghead_User SET fields = JSON_REMOVE(fields, '$.legacyRailsUserId') WHERE id IN (?, ?)",
+        [ids.user("105"), ids.user("106")],
+      );
+      const lines = novemberExportLines().map((value) => {
+        for (const [railsId, email] of heldSources) {
+          if (value.includes(`"railsUserId":"${railsId}","email"`)) {
+            return value.replace(JSON.stringify(`u${railsId}@example.test`), JSON.stringify(email));
+          }
+        }
+        return value;
+      });
+      const mixedExport = parseRailsAccessExport(lines.join("\n"));
+      const readHeldRows = () =>
+        Promise.all([
+          query("SELECT * FROM egghead_User WHERE id IN (?, ?, ?) ORDER BY id", heldUserIds),
+          query(
+            "SELECT * FROM egghead_OrganizationMembership WHERE userId IN (?, ?, ?) ORDER BY id",
+            heldUserIds,
+          ),
+          query(
+            "SELECT * FROM egghead_Entitlement WHERE userId IN (?, ?, ?) ORDER BY id",
+            heldUserIds,
+          ),
+        ]);
+      const rowsBefore = await readHeldRows();
+      assert.equal(rowsBefore[0]?.length, 2, "two held identities already have CourseBuilder rows");
+      assert.ok((rowsBefore[1]?.length ?? 0) > 0, "a held seat exists before apply");
+      assert.ok((rowsBefore[2]?.length ?? 0) > 0, "a held grant exists before apply");
+      const analysis = await run.analyzeDatabase(db, mixedExport, NOW_MS, SMALL);
+      const eligibleUserId = ids.user("109");
+      assert.ok(
+        analysis.plan.ops.some((op) => op.kind === "user_create" && op.user.id === eligibleUserId),
+      );
+      const result = await applyAll(
+        analysis.plan.ops,
+        cursorFor(analysis.plan.ops),
+        { batchSize: 5 },
+        mixedExport,
+      );
+      assert.equal(result.cursor.complete, true);
+      assert.equal(result.cursor.appliedOps, analysis.plan.ops.length);
+      assert.equal(result.verify.remainingOps, 0);
+      assert.equal((await runtimeAccess(eligibleUserId)).granted, true);
+      assert.deepEqual(await readHeldRows(), rowsBefore);
+      assert.equal(
+        (await query("SELECT id FROM egghead_User WHERE id = ?", [ids.user("103")])).length,
+        0,
+      );
+    });
+
     void test("#7: an unresolved member keeps their seat row and seat flag through a real apply", async () => {
       await resetToJuly();
       await query(

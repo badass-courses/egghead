@@ -81,7 +81,7 @@ Do not run these steps during implementation. An approved operator owns the live
 
 ## Fresh feed-token export after this change
 
-**Old feed exports cannot be used for the next import.** They have token/email SHA256 but no Rails source email HMAC. A SHA256 cannot be converted back to the address or to the keyed suppression digest. Obtain a fresh export even if an old file otherwise parses successfully.
+**Old feed exports cannot be used for the next import.** The importer requires the current four-column source-HMAC header independently of row validation. Header-only legacy exports and headerless files are refused; an empty current-format export is separately refused as having no valid rows. They have token/email SHA256 but no Rails source email HMAC. A SHA256 cannot be converted back to the address or to the keyed suppression digest. Obtain a fresh export even if an old file otherwise parses successfully.
 
 Lockjaw runs `scripts/rails-export-feed-tokens.rb` **inside the Rails application** under its existing approved environment. The script reads `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY` from the Rails process environment, applies Ruby `email.strip.downcase`, and computes `OpenSSL::HMAC.hexdigest('SHA256', key, normalized)` there. The key stays in that process; it is not an argument, CSV field, log or transferred output. Do not run this script against a live system as part of implementation or preview verification.
 

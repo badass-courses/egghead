@@ -67,6 +67,8 @@ export type LegacyFeedTokenExportRow = {
 };
 
 export type LegacyFeedTokenParseResult = {
+  /** Require the current four-column header independently of any data rows. */
+  sourceHmacHeader: boolean;
   rows: LegacyFeedTokenExportRow[];
   rejected: Array<{ line: number; reason: string }>;
 };
@@ -145,7 +147,11 @@ export function parseLegacyFeedTokenExport(csv: string): LegacyFeedTokenParseRes
     });
   }
 
-  return { rows, rejected };
+  return {
+    sourceHmacHeader: lines[0]?.trim().toLowerCase() === LEGACY_FEED_TOKEN_EXPORT_HEADER,
+    rows,
+    rejected,
+  };
 }
 
 /** Deterministic row id so re-running the import upserts instead of duplicating. */

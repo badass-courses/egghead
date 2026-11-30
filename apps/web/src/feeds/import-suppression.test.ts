@@ -114,10 +114,47 @@ for (const side of ["source", "target"] as const) {
     expect(fixture.query).not.toHaveBeenCalled();
   });
 }
+it.each(["rails_user_id,token_sha256", "rails_user_id,token_sha256,email_sha256"])(
+  "refuses legacy header shape %s even without rows",
+  (header) => {
+    expect(() => assertFeedSourceHmacs(parseLegacyFeedTokenExport(header + "\n"))).toThrow(
+      "fresh Rails export",
+    );
+  },
+);
+it.each(["rails_user_id,token_sha256", "rails_user_id,token_sha256,email_sha256"])(
+  "refuses legacy header shape %s with valid hash rows",
+  (header) => {
+    expect(() =>
+      assertFeedSourceHmacs(parseLegacyFeedTokenExport(`${header}\n1,${"a".repeat(64)}\n`)),
+    ).toThrow("fresh Rails export");
+    expect(() =>
+      assertFeedSourceHmacs(
+        parseLegacyFeedTokenExport(
+          `${header}\n1,${"a".repeat(64)},${"b".repeat(64)},${"c".repeat(64)}\n`,
+        ),
+      ),
+    ).toThrow("fresh Rails export");
+  },
+);
+it("accepts the source-HMAC header but does not reinterpret missing headers", () => {
+  expect(() =>
+    assertFeedSourceHmacs(
+      parseLegacyFeedTokenExport("rails_user_id,token_sha256,email_sha256,email_hmac\n"),
+    ),
+  ).not.toThrow();
+  expect(() =>
+    assertFeedSourceHmacs(parseLegacyFeedTokenExport(`1,${"a".repeat(64)},,${"b".repeat(64)}\n`)),
+  ).toThrow("fresh Rails export");
+});
 it("legacy or malformed source HMAC proof requires a fresh export", () => {
   for (const suffix of ["", ",,not-a-hmac"]) {
     expect(() =>
-      assertFeedSourceHmacs(parseLegacyFeedTokenExport(`1,${"a".repeat(64)}${suffix}`)),
+      assertFeedSourceHmacs(
+        parseLegacyFeedTokenExport(
+          `${suffix ? "rails_user_id,token_sha256,email_sha256,email_hmac\n" : ""}1,${"a".repeat(64)}${suffix}`,
+        ),
+      ),
     ).toThrow("fresh Rails export");
   }
 });

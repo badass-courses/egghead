@@ -269,6 +269,7 @@ describe("Rails token export parsing", () => {
   it("still parses a round-1 export without the email column", () => {
     const result = parseLegacyFeedTokenExport(`rails_user_id,token_sha256\n101,${hashA}\n`);
     expect(result).toEqual({
+      sourceHmacHeader: false,
       rows: [{ railsUserId: "101", tokenSha256: hashA, emailSha256: null, emailHmac: null }],
       rejected: [],
     });

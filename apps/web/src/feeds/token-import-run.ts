@@ -178,6 +178,7 @@ export type LegacyFeedTokenImportSummary = {
 
 export function assertFeedSourceHmacs(input: ReturnType<typeof parseLegacyFeedTokenExport>) {
   if (
+    !input.sourceHmacHeader ||
     input.rows.some((row) => !row.emailHmac) ||
     input.rejected.some(
       (row) => row.reason === "email_not_hmac_hex" || row.reason === "extra_columns",
@@ -201,10 +202,11 @@ export async function runLegacyFeedTokenImport(input: {
     throw new Error("Erasure suppression key missing; feed import refused");
   }
   const safety = apply ? assertWritesAllowed() : assertDatabaseUrlForRuntime();
-  const { rows, rejected } = parseLegacyFeedTokenExport(readFileSync(file, "utf8"));
+  const parsed = parseLegacyFeedTokenExport(readFileSync(file, "utf8"));
+  const { rows, rejected } = parsed;
   // Never let an old or malformed source proof become absent-row revocation.
   // Require a fresh Rails-side HMAC export before opening a target connection.
-  assertFeedSourceHmacs({ rows, rejected });
+  assertFeedSourceHmacs(parsed);
   const rejectedByReason: Record<string, number> = {};
   for (const entry of rejected) {
     rejectedByReason[entry.reason] = (rejectedByReason[entry.reason] ?? 0) + 1;
