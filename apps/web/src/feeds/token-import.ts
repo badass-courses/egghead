@@ -2,19 +2,22 @@
 // scripts/import-legacy-feed-tokens.ts.
 //
 // egghead-rails runs on Postgres with pgcrypto enabled. The export hashes
-// tokens in SQL so raw tokens never leave Rails (see RAILS_TOKEN_EXPORT_SQL).
+// tokens inside Rails so raw tokens never leave it. New imports require the
+// Rails-side source HMAC from scripts/rails-export-feed-tokens.rb.
 // Tokens are case-sensitive UUIDs (Devise.secure_compare), so they are hashed
 // exactly as stored, with no case folding.
 
 import { createHash } from "node:crypto";
 
-export const LEGACY_FEED_TOKEN_EXPORT_HEADER = "rails_user_id,token_sha256,email_sha256";
+export const LEGACY_FEED_TOKEN_EXPORT_HEADER = "rails_user_id,token_sha256,email_sha256,email_hmac";
+const LEGACY_FEED_TOKEN_EXPORT_HEADER_V2 = "rails_user_id,token_sha256,email_sha256";
 /** Round-1 exports had no email column; they still parse (no email hash stored). */
 const LEGACY_FEED_TOKEN_EXPORT_HEADER_V1 = "rails_user_id,token_sha256";
 
 /**
- * Run in psql against egghead-rails: \copy (<this>) TO 'export.csv' WITH CSV HEADER
- * Both the token and the email leave Rails only as SHA-256 hex.
+ * Historical SQL export, retained for interpreting old exports only.
+ * @deprecated Missing source HMAC; imports refuse this output. Use the Rails
+ * runner script rails-export-feed-tokens.rb with its existing environment key.
  */
 export const RAILS_TOKEN_EXPORT_SQL =
   "SELECT id AS rails_user_id, encode(digest(authentication_token, 'sha256'), 'hex') AS token_sha256, " +
@@ -59,9 +62,15 @@ export type LegacyFeedTokenExportRow = {
   railsUserId: string;
   tokenSha256: string;
   emailSha256: string | null;
+  /** Required for import; old exports parse for diagnostics but cannot sync. */
+  emailHmac: string | null;
 };
 
 export type LegacyFeedTokenParseResult = {
+  /** Require the current four-column header independently of any data rows. */
+  sourceHmacHeader: boolean;
+  /** Source proof is checked on all rows before other validation can reject them. */
+  sourceHmacInvalidLines: number[];
   rows: LegacyFeedTokenExportRow[];
   rejected: Array<{ line: number; reason: string }>;
 };
@@ -73,6 +82,7 @@ function rejectionReason(input: {
   railsUserId: string;
   tokenSha256: string;
   emailSha256: string;
+  emailHmac: string;
   extra: readonly string[];
   seenUsers: ReadonlySet<string>;
   seenHashes: ReadonlySet<string>;
@@ -82,6 +92,7 @@ function rejectionReason(input: {
   // A raw UUID here means the export skipped SHA2(); refuse rather than store it.
   if (!SHA256_HEX.test(input.tokenSha256)) return "not_sha256_hex";
   if (input.emailSha256 && !SHA256_HEX.test(input.emailSha256)) return "email_not_sha256_hex";
+  if (input.emailHmac && !SHA256_HEX.test(input.emailHmac)) return "email_not_hmac_hex";
   if (input.seenUsers.has(input.railsUserId)) return "duplicate_user";
   if (input.seenHashes.has(input.tokenSha256)) return "duplicate_token";
   return null;
@@ -90,6 +101,7 @@ function rejectionReason(input: {
 export function parseLegacyFeedTokenExport(csv: string): LegacyFeedTokenParseResult {
   const rows: LegacyFeedTokenExportRow[] = [];
   const rejected: LegacyFeedTokenParseResult["rejected"] = [];
+  const sourceHmacInvalidLines: number[] = [];
   const seenUsers = new Set<string>();
   const seenHashes = new Set<string>();
   const lines = csv.split(/\r?\n/);
@@ -100,20 +112,27 @@ export function parseLegacyFeedTokenExport(csv: string): LegacyFeedTokenParseRes
     const header = line.toLowerCase();
     if (
       index === 0 &&
-      (header === LEGACY_FEED_TOKEN_EXPORT_HEADER || header === LEGACY_FEED_TOKEN_EXPORT_HEADER_V1)
+      (header === LEGACY_FEED_TOKEN_EXPORT_HEADER ||
+        header === LEGACY_FEED_TOKEN_EXPORT_HEADER_V2 ||
+        header === LEGACY_FEED_TOKEN_EXPORT_HEADER_V1)
     ) {
       continue;
     }
 
-    const [railsUserId = "", rawHash = "", rawEmailHash = "", ...extra] = line
+    const [railsUserId = "", rawHash = "", rawEmailHash = "", rawEmailHmac = "", ...extra] = line
       .split(",")
       .map((cell) => cell.trim());
     const tokenSha256 = rawHash.toLowerCase();
     const emailSha256 = rawEmailHash.toLowerCase();
+    const emailHmac = rawEmailHmac.toLowerCase();
+    if (extra.length > 0 || !SHA256_HEX.test(emailHmac)) {
+      sourceHmacInvalidLines.push(index + 1);
+    }
     const reason = rejectionReason({
       railsUserId,
       tokenSha256,
       emailSha256,
+      emailHmac,
       extra,
       seenUsers,
       seenHashes,
@@ -126,10 +145,20 @@ export function parseLegacyFeedTokenExport(csv: string): LegacyFeedTokenParseRes
 
     seenUsers.add(railsUserId);
     seenHashes.add(tokenSha256);
-    rows.push({ railsUserId, tokenSha256, emailSha256: emailSha256 || null });
+    rows.push({
+      railsUserId,
+      tokenSha256,
+      emailSha256: emailSha256 || null,
+      emailHmac: emailHmac || null,
+    });
   }
 
-  return { rows, rejected };
+  return {
+    sourceHmacHeader: lines[0]?.trim().toLowerCase() === LEGACY_FEED_TOKEN_EXPORT_HEADER,
+    sourceHmacInvalidLines,
+    rows,
+    rejected,
+  };
 }
 
 /** Deterministic row id so re-running the import upserts instead of duplicating. */

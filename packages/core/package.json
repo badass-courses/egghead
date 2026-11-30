@@ -3,6 +3,9 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./erasure-suppression": "./src/erasure-suppression.ts",
+    "./erasure-identity": "./src/erasure-identity.ts",
+    "./erasure-verification": "./src/erasure-verification.ts",
     "./contracts": "./src/contracts.ts",
     "./contracts/content": "./src/contracts/content.ts",
     "./content": "./src/content.ts",

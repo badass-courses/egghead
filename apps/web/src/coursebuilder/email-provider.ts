@@ -2,6 +2,7 @@ import { PostPurchaseLoginEmail } from "@coursebuilder/email-templates/emails/po
 import { render } from "@react-email/components";
 import PostmarkProvider from "next-auth/providers/postmark";
 
+import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { getCourseBuilderAdapter } from "../db/adapter";
 import { isReadOnlyBeta } from "../runtime";
 import { formatMagicSignInLink, sendEmail } from "./email-delivery";
@@ -20,6 +21,7 @@ export function createPostmarkEmailProvider({ apiKey, from }: PostmarkEmailProvi
     from,
     sendVerificationRequest: async ({ identifier, url }) => {
       if (isReadOnlyBeta()) throw new Error("Beta sign-in is disabled");
+      if (await runtimeSuppressionCheck("send")(identifier)) return;
       const adapter = getCourseBuilderAdapter();
       const user =
         process.env["CREATE_USER_ON_LOGIN"] === "false"

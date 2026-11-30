@@ -1,3 +1,9 @@
+import {
+  isImportIdentitySuppressed,
+  unsuppressedRows,
+  type SuppressionCheck,
+} from "@egghead/core/erasure-suppression";
+import { mysqlSuppressionCheck } from "../access/erasure-suppression";
 import type { ResultSetHeader, RowDataPacket } from "mysql2";
 import type { Connection } from "mysql2/promise";
 import { randomUUID } from "node:crypto";
@@ -140,7 +146,12 @@ export async function assertProgressUniqueKeys(db: Pick<Connection, "query">) {
 // Users: Rails user id → CB user id.
 
 export type UserMatch =
-  | { status: "matched"; cbUserId: string; matchedBy: "legacy_rails_user_id" | "email" }
+  | {
+      status: "matched";
+      cbUserId: string;
+      cbEmail: string;
+      matchedBy: "legacy_rails_user_id" | "email";
+    }
   | { status: "unmatched"; reason: "no_cb_user" | "email_conflict" | "email_shared" };
 
 type CbUserRow = RowDataPacket & {
@@ -177,7 +188,7 @@ export async function matchCbUsers(
     `,
     railsIds,
   );
-  const byLegacyId = new Map(byLegacyRows.map((row) => [String(row.legacyRailsUserId), row.id]));
+  const byLegacyId = new Map(byLegacyRows.map((row) => [String(row.legacyRailsUserId), row]));
 
   const remaining = users.filter((user) => !byLegacyId.has(String(user.railsUserId)));
   const emails = [
@@ -209,7 +220,8 @@ export async function matchCbUsers(
     if (legacyMatch) {
       matches.set(user.railsUserId, {
         status: "matched",
-        cbUserId: legacyMatch,
+        cbUserId: legacyMatch.id,
+        cbEmail: legacyMatch.email,
         matchedBy: "legacy_rails_user_id",
       });
       continue;
@@ -237,6 +249,7 @@ export async function matchCbUsers(
     matches.set(user.railsUserId, {
       status: "matched",
       cbUserId: emailMatch.id,
+      cbEmail: emailMatch.email,
       matchedBy: "email",
     });
   }
@@ -272,6 +285,7 @@ export type ProgressImportReceipt = {
   catalog: CbContentCatalog["stats"];
   users: {
     seen: number;
+    suppressedByErasure: number;
     matchedByLegacyRailsUserId: number;
     matchedByEmail: number;
     unmatchedNoCbUser: number;
@@ -382,6 +396,7 @@ export function emptyProgressImportReceipt(input: {
     catalog: input.catalog.stats,
     users: {
       seen: 0,
+      suppressedByErasure: 0,
       matchedByLegacyRailsUserId: 0,
       matchedByEmail: 0,
       unmatchedNoCbUser: 0,
@@ -886,11 +901,31 @@ export async function importProgressBatch(
     now: Date;
     emailOwners?: ReadonlyMap<string, number>;
     restrictToCbUserId?: string;
+    isSuppressed?: SuppressionCheck;
     onBeforeWrite?: (input: { cbUserIds: string[]; runId: string }) => Promise<void> | void;
   },
 ) {
-  const { db, users, catalog, receipt } = input;
+  const { db, catalog, receipt } = input;
+  const check = input.isSuppressed ?? mysqlSuppressionCheck(db);
+  const users = await unsuppressedRows(input.users, check);
+  receipt.users.suppressedByErasure += input.users.length - users.length;
+  receipt.users.seen += input.users.length - users.length;
   const matches = await matchCbUsers(db, users, input.emailOwners);
+  const identityDecisions = await Promise.all(
+    users.map(async (user) => {
+      const match = matches.get(user.railsUserId);
+      return (
+        match?.status === "matched" &&
+        isImportIdentitySuppressed({
+          identities: [{ email: user.email }, { email: match.cbEmail }],
+          check,
+        })
+      );
+    }),
+  );
+  const suppressedMatches = new Set(
+    users.filter((_, index) => identityDecisions[index]).map((user) => user.railsUserId),
+  );
   const candidates: Candidate[] = [];
 
   for (const user of users) {
@@ -915,6 +950,11 @@ export async function importProgressBatch(
       }
       receipt.lessons.skippedForUnmatchedUser += user.lessons.length;
       receipt.series.skippedForUnmatchedUser += user.series.length;
+      continue;
+    }
+
+    if (suppressedMatches.has(user.railsUserId)) {
+      receipt.users.suppressedByErasure += 1;
       continue;
     }
 

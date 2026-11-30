@@ -1,0 +1,18 @@
+import { readFileSync } from "node:fs";
+import { getTableColumns, getTableName } from "drizzle-orm";
+import { expect, it } from "vitest";
+import { erasureSuppression as builderTable } from "../../src/db/erasure-suppression";
+import { erasureSuppression as webTable } from "../../../web/src/db/erasure-suppression";
+
+it("both pending erasure tables match the unapplied manual DDL, not the live snapshot", () => {
+  const ddl = readFileSync(new URL("../../../../scripts/sql/erasure-suppression.sql", import.meta.url), "utf8");
+  expect(ddl).toMatch(/CREATE TABLE egghead_ErasureSuppression/);
+  const names = [...ddl.matchAll(/^\s+(hmac|source|createdAt)\s/gm)].map((match) => match[1]).toSorted();
+  for (const table of [builderTable, webTable]) {
+    expect(getTableName(table)).toBe("egghead_ErasureSuppression");
+    expect(Object.values(getTableColumns(table)).map((column) => column.name).toSorted()).toEqual(names);
+    expect(getTableColumns(table).hmac.primary).toBe(true);
+  }
+  expect(ddl).toMatch(/PRIMARY KEY \(hmac\)/);
+  expect(ddl).not.toMatch(/INSERT INTO|DROP TABLE|DELETE FROM/);
+});

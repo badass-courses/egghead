@@ -6,6 +6,7 @@
 //
 //   ACCESS_DELTA_MYSQL_URL=mysql://user:pass@127.0.0.1:PORT/name_test pnpm access:delta:test
 
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -218,7 +219,7 @@ function exportWith(extra: readonly string[]) {
 }
 
 /** November export with one user's email changed (Rails-side edit after July). */
-function exportWithEmail(railsUserId: string, email: string) {
+function exportWithEmail(railsUserId: string, email: string | null) {
   const lines = novemberData().map((value) =>
     value.includes(`"railsUserId":"${railsUserId}","email"`)
       ? value.replace(`"u${railsUserId}@example.test"`, JSON.stringify(email))
@@ -534,6 +535,30 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
     // #7: the seat flag on 8005 is held too; clearing it would cut org-level access.
     assert.equal(opFor(held.plan.ops, "membership_revoke", ids.membership("8005")), undefined);
     assert.equal(held.plan.membershipRevokeHeldForIdentity, 1);
+  });
+
+  void test("already-linked blank sources remain unresolved and cannot mutate users, seats or grants", () => {
+    [null, "", " \t\r\n", "\0\v\f"].forEach((email) => {
+      const snapshot = julySnapshot();
+      const held = analyze(exportWithEmail("105", email), snapshot, NOW_MS);
+      assert.deepEqual(held.plan.identities.get("105"), {
+        kind: "unresolved",
+        reason: "empty_email",
+      });
+      const simulated = simulateApply(snapshot, held.plan.ops, NOW_ISO);
+      assert.deepEqual(
+        simulated.users.find((row) => row.id === ids.user("105")),
+        snapshot.users.find((row) => row.id === ids.user("105")),
+      );
+      assert.deepEqual(
+        simulated.memberships.filter((row) => row.userId === ids.user("105")),
+        snapshot.memberships.filter((row) => row.userId === ids.user("105")),
+      );
+      assert.deepEqual(
+        simulated.entitlements.filter((row) => row.userId === ids.user("105")),
+        snapshot.entitlements.filter((row) => row.userId === ids.user("105")),
+      );
+    });
   });
 
   void test("basic legacy role survives, but trialing creates no grantless membership", () => {
@@ -2368,7 +2393,9 @@ void describe(
           FIXTURE_TABLES.map(async (table) => {
             const [rows] = await docker
               .getEggheadMysqlPool()
-              .query(`SELECT * FROM \`${table}\` ORDER BY id`);
+              .query(
+                `SELECT * FROM \`${table}\` ORDER BY ${table === "egghead_ErasureSuppression" ? "hmac" : "id"}`,
+              );
             return { table, rows };
           }),
         );
@@ -2538,6 +2565,7 @@ void describe(
     }
 
     before(async () => {
+      process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] = "synthetic-access-fixture-key";
       process.env["DATABASE_URL"] = mysqlUrl;
       process.env["EGGHEAD_RUNTIME"] = process.env["ACCESS_DELTA_MYSQL_FIXTURE_USER_SHA256"]
         ? "production"
@@ -2561,6 +2589,29 @@ void describe(
     after(async () => {
       await docker?.getEggheadMysqlPool().end();
     });
+
+    for (const side of ["source", "target"]) {
+      void test(`access refuses crossed-address identity when ${side} is suppressed`, async () => {
+        await resetToJuly();
+        const sourceEmail = "different-rails@example.test";
+        const targetEmail = "u101@example.test";
+        const hash = await suppressionHmac(
+          side === "source" ? sourceEmail : targetEmail,
+          "synthetic-access-fixture-key",
+        );
+        await query("INSERT INTO egghead_ErasureSuppression (hmac, source) VALUES (?, 'fixture')", [
+          hash,
+        ]);
+        const rowsBefore = await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+        const source = exportWithEmail("101", sourceEmail);
+        const ops = [linkOp(ids.user("101"), "101")];
+        await assert.rejects(
+          applyAll(ops, cursorFor(ops), { batchSize: 5 }, source),
+          /Erasure suppression/,
+        );
+        assert.deepEqual(await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`), rowsBefore);
+      });
+    }
 
     void test("dry run reads July state through the adapter and plans the matrix without writing", async () => {
       await resetToJuly();
@@ -2737,6 +2788,84 @@ void describe(
       );
       assert.deepEqual({ ...rows[0] }, { deletedAt: null, revokedBy: null, why: null });
     });
+
+    for (const keepLegacyLinks of [false, true]) {
+      void test(`mixed apply completes eligible members without mutating null, empty or whitespace source identities, keepLegacyLinks=${keepLegacyLinks}`, async () => {
+        await resetToJuly();
+        const heldSources = new Map<string, string | null>([
+          ["105", null],
+          ["106", ""],
+          ["103", " \t\r\n"],
+        ]);
+        const heldUserIds = [...heldSources.keys()].map(ids.user);
+        if (!keepLegacyLinks)
+          await query(
+            "UPDATE egghead_User SET fields = JSON_REMOVE(fields, '$.legacyRailsUserId') WHERE id IN (?, ?)",
+            [ids.user("105"), ids.user("106")],
+          );
+        const lines = novemberExportLines().map((value) => {
+          for (const [railsId, email] of heldSources) {
+            if (value.includes(`"railsUserId":"${railsId}","email"`)) {
+              return value.replace(
+                JSON.stringify(`u${railsId}@example.test`),
+                JSON.stringify(email),
+              );
+            }
+          }
+          return value;
+        });
+        const mixedExport = parseRailsAccessExport(lines.join("\n"));
+        const readHeldRows = () =>
+          Promise.all([
+            query("SELECT * FROM egghead_User WHERE id IN (?, ?, ?) ORDER BY id", heldUserIds),
+            query(
+              "SELECT * FROM egghead_OrganizationMembership WHERE userId IN (?, ?, ?) ORDER BY id",
+              heldUserIds,
+            ),
+            query(
+              "SELECT * FROM egghead_Entitlement WHERE userId IN (?, ?, ?) ORDER BY id",
+              heldUserIds,
+            ),
+          ]);
+        const rowsBefore = await readHeldRows();
+        assert.equal(
+          rowsBefore[0]?.length,
+          2,
+          "two held identities already have CourseBuilder rows",
+        );
+        if (keepLegacyLinks) {
+          assert.deepEqual(
+            rowsBefore[0]?.map((row) => String(row["legacyRailsUserId"])).toSorted(),
+            ["105", "106"],
+            "both blank-source users remain linked before apply",
+          );
+        }
+        assert.ok((rowsBefore[1]?.length ?? 0) > 0, "a held seat exists before apply");
+        assert.ok((rowsBefore[2]?.length ?? 0) > 0, "a held grant exists before apply");
+        const analysis = await run.analyzeDatabase(db, mixedExport, NOW_MS, SMALL);
+        const eligibleUserId = ids.user("109");
+        assert.ok(
+          analysis.plan.ops.some(
+            (op) => op.kind === "user_create" && op.user.id === eligibleUserId,
+          ),
+        );
+        const result = await applyAll(
+          analysis.plan.ops,
+          cursorFor(analysis.plan.ops),
+          { batchSize: 5 },
+          mixedExport,
+        );
+        assert.equal(result.cursor.complete, true);
+        assert.equal(result.cursor.appliedOps, analysis.plan.ops.length);
+        assert.equal(result.verify.remainingOps, 0);
+        assert.equal((await runtimeAccess(eligibleUserId)).granted, true);
+        assert.deepEqual(await readHeldRows(), rowsBefore);
+        assert.equal(
+          (await query("SELECT id FROM egghead_User WHERE id = ?", [ids.user("103")])).length,
+          0,
+        );
+      });
+    }
 
     void test("#7: an unresolved member keeps their seat row and seat flag through a real apply", async () => {
       await resetToJuly();

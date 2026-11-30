@@ -11,6 +11,8 @@
 // The URL is passed through the environment and never printed.
 
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import mysql from "mysql2/promise";
 
 import {
   ensureFeedsTestDatabase,
@@ -45,8 +47,18 @@ async function main() {
     DATABASE_URL: testUrl.toString(),
     EGGHEAD_RUNTIME: "local",
     FEEDS_MYSQL_TEST_URL: testUrl.toString(),
+    EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "synthetic-feeds-fixture-key",
   };
   run("pnpm", ["--filter", "@egghead/web", "exec", "drizzle-kit", "push", "--force"], env);
+  // Pending manual production DDL is not part of the deployed-schema export.
+  // This runner has already proved a stamped, disposable loopback fixture.
+  const connection = await mysql.createConnection(testUrl.toString());
+  try {
+    const ddl = readFileSync(new URL("sql/erasure-suppression.sql", import.meta.url), "utf8");
+    await connection.query(ddl.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "));
+  } finally {
+    await connection.end();
+  }
   run(
     "pnpm",
     ["--filter", "@egghead/web", "exec", "vitest", "run", "src/feeds/mysql.integration.test.ts"],

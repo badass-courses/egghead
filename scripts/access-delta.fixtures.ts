@@ -536,6 +536,11 @@ export function novemberExportText() {
 
 /** The CourseBuilder schema for the four tables the delta touches (drizzle-kit push output). */
 export const FIXTURE_DDL = [
+  `CREATE TABLE egghead_ErasureSuppression (
+    hmac varchar(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+    source varchar(64) NOT NULL,
+    createdAt timestamp(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+  )`,
   `CREATE TABLE egghead_User (
     id varchar(255) NOT NULL,
     name varchar(255) DEFAULT NULL,
@@ -604,6 +609,7 @@ export const FIXTURE_DDL = [
 ];
 
 export const FIXTURE_TABLES = [
+  "egghead_ErasureSuppression",
   "egghead_User",
   "egghead_Entitlement",
   "egghead_Organization",

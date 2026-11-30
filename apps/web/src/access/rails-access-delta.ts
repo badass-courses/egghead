@@ -8,6 +8,7 @@
 // July 2026 projection ids and keys are retained. Existing subscription rows
 // gain the strict law and paid boundary without duplicating grants.
 
+import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { createHash } from "node:crypto";
 
 import { z } from "zod";
@@ -708,6 +709,11 @@ export function resolveIdentities(
   // Pass 1: legacy-id matches claim their CourseBuilder emails first.
   const drifted: { user: RailsUser; matched: CbUser }[] = [];
   for (const user of ordered) {
+    // A legacy link is not evidence for a missing Rails source address.
+    if (user.email === null || !normalizeSuppressionEmail(user.email)) {
+      outcomes.set(user.railsUserId, { kind: "unresolved", reason: "empty_email" });
+      continue;
+    }
     const matched = byRailsId.get(user.railsUserId);
     if (!matched) continue;
     const ownKeys = keysOf(matched);
