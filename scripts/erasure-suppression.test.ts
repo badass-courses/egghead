@@ -164,6 +164,24 @@ void test("access preflight leaves null or blank held sources alone but refuses 
     /key missing/,
   );
 });
+void test("access preflight checks NBSP and BOM identities that Ruby strip preserves", async () => {
+  await Promise.all(
+    ["\u00a0", "\ufeff"].map(async (email) => {
+      const checked: string[] = [];
+      await assert.rejects(
+        assertAccessSourceNotSuppressed({
+          emails: [email],
+          check: async (value) => {
+            checked.push(value);
+            return true;
+          },
+        }),
+        /Erasure suppression/,
+      );
+      assert.deepEqual(checked, [email]);
+    }),
+  );
+});
 void test("missing key imports nothing, sends fail open with address-free warning", async () => {
   const warnings: string[] = [];
   const input = {

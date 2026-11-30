@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   isImportIdentitySuppressed,
+  normalizeSuppressionEmail,
   type SuppressionCheck,
 } from "@egghead/core/erasure-suppression";
 import { runtimeSuppressionCheck } from "../apps/web/src/access/erasure-suppression";
@@ -1344,7 +1345,7 @@ export async function assertAccessSourceNotSuppressed(input: {
   check: SuppressionCheck;
 }) {
   const addresses = input.emails.filter(
-    (email): email is string => email !== null && email.trim().length > 0,
+    (email): email is string => email !== null && normalizeSuppressionEmail(email).length > 0,
   );
   if (
     await isImportIdentitySuppressed({
