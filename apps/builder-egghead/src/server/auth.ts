@@ -56,11 +56,11 @@ export const authOptions: NextAuthConfig = {
 		createUser: async ({ user }) => {
 			await inngest.send({ name: USER_CREATED_EVENT, user, data: {} })
 		},
-		linkAccount: async ({ account, user, profile }) => {
-			console.log('linkAccount', { account, user, profile })
+		linkAccount: async () => {
+			// Intentionally silent: OAuth account payloads carry access tokens and
+			// profiles carry addresses; never log them.
 		},
 		signIn: async (params) => {
-			console.log('signIn', params)
 			const { user, account } = params
 			const profile = z
 				.object({
