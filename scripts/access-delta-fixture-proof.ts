@@ -46,6 +46,7 @@ async function main() {
   if (!process.argv.includes("--suite-only")) {
     process.env["DATABASE_URL"] = url.toString();
     process.env["EGGHEAD_RUNTIME"] = "production";
+    process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] = "synthetic-access-fixture-key";
     const { getEggheadMysqlPool } = await import("../apps/web/src/db/local-docker");
     const pool = getEggheadMysqlPool();
     const db = (await import("../apps/web/src/db/adapter")).getEggheadDatabase();
@@ -128,7 +129,9 @@ async function main() {
         const result: Record<string, unknown> = {};
         await Promise.all(
           FIXTURE_TABLES.map(async (table) => {
-            const [rows] = await pool.query(`SELECT * FROM \`${table}\` ORDER BY id`);
+            const [rows] = await pool.query(
+              `SELECT * FROM \`${table}\` ORDER BY ${table === "egghead_ErasureSuppression" ? "hmac" : "id"}`,
+            );
             result[table] = rows;
           }),
         );

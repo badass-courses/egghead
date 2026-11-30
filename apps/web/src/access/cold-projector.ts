@@ -1,4 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
+import type { SuppressionCheck } from "@egghead/core/erasure-suppression";
+import { runtimeSuppressionCheck } from "./erasure-suppression";
 import {
   buildExpectedProjection,
   isEggheadRailsApplication,
@@ -30,6 +32,8 @@ export interface CurrentSubjectState {
   /** Must be an existing user and a persisted unique, proved subject claim. */
   readonly claim: SubjectClaim;
   readonly userExists: boolean;
+  /** Current proved user address, read inside the claim transaction; never archived or logged. */
+  readonly email: string;
   readonly disposition: "eligible" | "banned" | "quarantined" | "erased" | "tombstoned";
   /** Current authoritative ban/refund/dispute/revocation overlay, NOT an archive assertion. */
   readonly overridesComplete: boolean;
@@ -107,6 +111,7 @@ export async function projectClaimedSubject(input: {
   claim: SubjectClaim;
   store: ClaimedUserGrantStore;
   now: Date;
+  isSuppressed?: SuppressionCheck;
 }): Promise<RecoveryResult> {
   const record = verifySubject(input.record);
   if (!Number.isFinite(input.now.getTime())) throw new Error("invalid current clock");
@@ -118,6 +123,16 @@ export async function projectClaimedSubject(input: {
     const current = await transaction.readCurrentState();
     if (!current.userExists || !isDeepStrictEqual(current.claim, claim))
       throw new Error("unproved or missing user claim");
+    const suppressionCheck = input.isSuppressed ?? runtimeSuppressionCheck("import");
+    const suppressionDecisions = await Promise.all([
+      suppressionCheck(current.email),
+      ...record.evidence.users.map(async (user) =>
+        user.email ? suppressionCheck(user.email) : true,
+      ),
+    ]);
+    if (suppressionDecisions.some(Boolean)) {
+      return { status: "blocked", changed: 0, reasons: ["erasure_suppression"] };
+    }
     const archivedBan = record.evidence.users.some((user) => user.isBanned);
     if (
       current.disposition !== "eligible" ||

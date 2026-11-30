@@ -10,6 +10,8 @@
 //   export, unless that would revoke more than MASS_REVOKE_FRACTION of active
 //   rows without --allow-mass-revoke.
 
+import { unsuppressedRows } from "@egghead/core/erasure-suppression";
+import { mysqlSuppressionCheck } from "../access/erasure-suppression";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 
@@ -26,7 +28,7 @@ import {
   type LegacyFeedTokenExportRow,
 } from "./token-import";
 
-type UserMatchRow = RowDataPacket & { id: string; legacyRailsUserId: unknown };
+type UserMatchRow = RowDataPacket & { id: string; email: string; legacyRailsUserId: unknown };
 type CountRow = RowDataPacket & { count: number | string };
 type MysqlConnection = Awaited<ReturnType<typeof createEggheadMysqlConnection>>;
 type BatchOutcome = { matched: number; matchedRailsIds: string[]; affectedRows: number };
@@ -67,13 +69,14 @@ async function importBatch(
   input: { apply: boolean; importId: string },
 ): Promise<BatchOutcome> {
   const [users] = await connection.execute<UserMatchRow[]>(
-    `SELECT id, legacyRailsUserId FROM egghead_User WHERE legacyRailsUserId IN (${batch.map(() => "?").join(", ")})`,
+    `SELECT id, email, legacyRailsUserId FROM egghead_User WHERE legacyRailsUserId IN (${batch.map(() => "?").join(", ")})`,
     batch.map((row) => row.railsUserId),
   );
   // The generated column is VARCHAR today, but key by one string form so an
   // INT column or a JSON number can never make every row look unmatched.
   const userIdByRailsId = new Map<string, string>();
-  for (const user of users) {
+  const allowed = await unsuppressedRows(users, mysqlSuppressionCheck(connection));
+  for (const user of allowed) {
     const key = railsUserIdKey(user.legacyRailsUserId);
     if (key) userIdByRailsId.set(key, user.id);
   }
@@ -170,6 +173,9 @@ export async function runLegacyFeedTokenImport(input: {
   massRevokeMinimum?: number;
 }): Promise<LegacyFeedTokenImportSummary> {
   const { file, apply } = input;
+  if (!process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]) {
+    throw new Error("Erasure suppression key missing; feed import refused");
+  }
   const safety = apply ? assertWritesAllowed() : assertDatabaseUrlForRuntime();
   const { rows, rejected } = parseLegacyFeedTokenExport(readFileSync(file, "utf8"));
   const rejectedByReason: Record<string, number> = {};

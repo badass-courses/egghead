@@ -1,3 +1,5 @@
+import { unsuppressedRows, type SuppressionCheck } from "@egghead/core/erasure-suppression";
+import { mysqlSuppressionCheck } from "../access/erasure-suppression";
 import type { ResultSetHeader, RowDataPacket } from "mysql2";
 import type { Connection } from "mysql2/promise";
 import { randomUUID } from "node:crypto";
@@ -272,6 +274,7 @@ export type ProgressImportReceipt = {
   catalog: CbContentCatalog["stats"];
   users: {
     seen: number;
+    suppressedByErasure: number;
     matchedByLegacyRailsUserId: number;
     matchedByEmail: number;
     unmatchedNoCbUser: number;
@@ -382,6 +385,7 @@ export function emptyProgressImportReceipt(input: {
     catalog: input.catalog.stats,
     users: {
       seen: 0,
+      suppressedByErasure: 0,
       matchedByLegacyRailsUserId: 0,
       matchedByEmail: 0,
       unmatchedNoCbUser: 0,
@@ -886,10 +890,17 @@ export async function importProgressBatch(
     now: Date;
     emailOwners?: ReadonlyMap<string, number>;
     restrictToCbUserId?: string;
+    isSuppressed?: SuppressionCheck;
     onBeforeWrite?: (input: { cbUserIds: string[]; runId: string }) => Promise<void> | void;
   },
 ) {
-  const { db, users, catalog, receipt } = input;
+  const { db, catalog, receipt } = input;
+  const users = await unsuppressedRows(
+    input.users,
+    input.isSuppressed ?? mysqlSuppressionCheck(db),
+  );
+  receipt.users.suppressedByErasure += input.users.length - users.length;
+  receipt.users.seen += input.users.length - users.length;
   const matches = await matchCbUsers(db, users, input.emailOwners);
   const candidates: Candidate[] = [];
 

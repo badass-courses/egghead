@@ -1,3 +1,5 @@
+import type { SuppressionCheck } from "@egghead/core/erasure-suppression";
+import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { getEnv } from "../env";
 import { isReadOnlyBeta } from "../runtime";
 
@@ -16,6 +18,7 @@ type SendEmailOptions = {
   deliveryEnabled?: boolean;
   fetchEmail?: typeof fetch;
   log?: (message: string) => void;
+  isSuppressed?: SuppressionCheck;
 };
 
 export function isEmailDeliveryEnabled(rawValue?: string) {
@@ -57,9 +60,15 @@ export async function sendEmail(
     deliveryEnabled = isEmailDeliveryEnabled(getEnv("SEND_EMAILS")),
     fetchEmail = fetch,
     log = console.info,
+    isSuppressed = runtimeSuppressionCheck("send"),
   }: SendEmailOptions,
 ) {
   if (isReadOnlyBeta()) return { status: "disabled" } as const;
+  if (await isSuppressed(email.to)) {
+    log("erasure_suppression: delivery refused");
+    return { status: "erased" } as const;
+  }
+
   if (!deliveryEnabled) {
     log(formatSuppressedEmail(email));
     return { status: "suppressed" } as const;

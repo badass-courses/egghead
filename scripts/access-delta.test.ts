@@ -2368,7 +2368,9 @@ void describe(
           FIXTURE_TABLES.map(async (table) => {
             const [rows] = await docker
               .getEggheadMysqlPool()
-              .query(`SELECT * FROM \`${table}\` ORDER BY id`);
+              .query(
+                `SELECT * FROM \`${table}\` ORDER BY ${table === "egghead_ErasureSuppression" ? "hmac" : "id"}`,
+              );
             return { table, rows };
           }),
         );
@@ -2538,6 +2540,7 @@ void describe(
     }
 
     before(async () => {
+      process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] = "synthetic-access-fixture-key";
       process.env["DATABASE_URL"] = mysqlUrl;
       process.env["EGGHEAD_RUNTIME"] = process.env["ACCESS_DELTA_MYSQL_FIXTURE_USER_SHA256"]
         ? "production"

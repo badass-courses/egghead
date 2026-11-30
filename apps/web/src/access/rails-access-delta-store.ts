@@ -5,6 +5,8 @@
 
 import { and, asc, eq, getTableName, gt, inArray, isNull, or, sql } from "drizzle-orm";
 
+import { createSuppressionCheck } from "@egghead/core/erasure-suppression";
+import { erasureSuppression } from "../db/erasure-suppression";
 import type { getEggheadDatabase } from "../db/adapter";
 import { entitlements, organization, organizationMemberships, users } from "../db/schema";
 import {
@@ -487,7 +489,45 @@ async function updateUserEmail(
   }
 }
 
+async function assertOpNotSuppressed(writer: Writer, op: DeltaOp) {
+  const check = createSuppressionCheck({
+    purpose: "import",
+    key: () => process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
+    contains: async (hmac) => {
+      const rows = await writer
+        .select({ hmac: erasureSuppression.hmac })
+        .from(erasureSuppression)
+        .where(eq(erasureSuppression.hmac, hmac))
+        .limit(1);
+      return rows.length > 0;
+    },
+  });
+  // Even organization-only plans must not write when the key is unset.
+  if (!process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]) {
+    throw new Error("Erasure suppression key missing; access import refused");
+  }
+  const emails: string[] = [];
+  if (op.kind === "user_create") emails.push(op.user.email);
+  if (op.kind === "user_email_update") emails.push(op.email, op.previousEmail);
+  const userId =
+    "userId" in op
+      ? op.userId
+      : "membership" in op
+        ? op.membership.userId
+        : "entitlement" in op
+          ? op.entitlement.userId
+          : null;
+  if (userId) {
+    const row = await readUser(writer, userId);
+    if (row) emails.push(row.email);
+  }
+  const blocked = await Promise.all(emails.map(check));
+  if (blocked.some(Boolean))
+    throw new Error("Erasure suppression matched; access batch rolled back");
+}
+
 async function writeOp(writer: Writer, op: DeltaOp, now: Date) {
+  await assertOpNotSuppressed(writer, op);
   switch (op.kind) {
     case "user_create":
       return createUser(writer, op, now);

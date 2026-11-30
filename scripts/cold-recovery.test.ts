@@ -244,6 +244,7 @@ class MemoryGrantStore implements ClaimedUserGrantStore {
   state: CurrentSubjectState = {
     claim,
     userExists: true,
+    email: "proved.current@example.test",
     disposition: "eligible",
     overridesComplete: true,
     deniedPurchaseIds: [],
@@ -292,8 +293,29 @@ class MemoryGrantStore implements ClaimedUserGrantStore {
   }
 }
 function project(record = firstRecord(), store = new MemoryGrantStore()) {
-  return projectClaimedSubject({ record, claim, store, now: NOW });
+  return projectClaimedSubject({ record, claim, store, now: NOW, isSuppressed: async () => false });
 }
+void test("erasure suppression blocks cold recovery before grants for current or archived email", async () => {
+  const record = firstRecord();
+  const archivedEmail = record.evidence.users[0]?.email;
+  assert.ok(archivedEmail);
+  await Promise.all(
+    ["current", "archive"].map(async (identitySource) => {
+      const store = new MemoryGrantStore();
+      const result = await projectClaimedSubject({
+        record,
+        claim,
+        store,
+        now: NOW,
+        isSuppressed: async (email) =>
+          email === (identitySource === "current" ? store.state.email : archivedEmail),
+      });
+      assert.equal(result.status, "blocked");
+      assert.deepEqual(result.reasons, ["erasure_suppression"]);
+      assert.equal(store.writeUsers.length, 0);
+    }),
+  );
+});
 function unrelatedRow(overrides: Partial<CbEntitlement> = {}): CbEntitlement {
   return {
     id: "synthetic-unrelated-rails",
@@ -354,8 +376,15 @@ void test("all seven kinds and explicit empty candidates survive; parent subscri
   const store = new MemoryGrantStore();
   store.state = { ...store.state, claim: { ...claim, railsUserId: "synthetic-empty" } };
   assert.equal(
-    (await projectClaimedSubject({ record: empty, claim: store.state.claim, store, now: NOW }))
-      .changed,
+    (
+      await projectClaimedSubject({
+        record: empty,
+        claim: store.state.claim,
+        store,
+        now: NOW,
+        isSuppressed: async () => false,
+      })
+    ).changed,
     0,
   );
 });

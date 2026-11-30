@@ -1,10 +1,11 @@
+import { isSuppressedRecipient } from '@/coursebuilder/erasure-suppression'
 import { db } from '@/db'
 import { communicationPreferences, invites, userRoles } from '@/db/schema'
 import BasicEmail from '@/emails/basic-email'
 import InstructorInviteEmail from '@/emails/instructor-invite-email'
 import { INSTRUCTOR_INVITE_CREATED_EVENT } from '@/inngest/events/instructor-invite-created'
 import { inngest } from '@/inngest/inngest.server'
-import { sendAnEmail } from '@coursebuilder/utils/send-an-email'
+import { sendAnEmail } from '@/coursebuilder/send-email'
 import { NonRetriableError } from 'inngest'
 import { customAlphabet } from 'nanoid'
 
@@ -20,6 +21,10 @@ export const instructorInviteCreated = inngest.createFunction(
 		event: INSTRUCTOR_INVITE_CREATED_EVENT,
 	},
 	async ({ event, step }) => {
+		if (await isSuppressedRecipient(event.data.email)) {
+			return { status: 'erased' }
+		}
+
 		const newInviteId = await step.run('create invite', async () => {
 			const inviteId = nanoid()
 			await db.insert(invites).values({

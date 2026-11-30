@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { runtimeSuppressionCheck } from "../apps/web/src/access/erasure-suppression";
 
 // Orchestration shared by the access-delta CLI and its tests: read CourseBuilder,
 // compute the plan, simulate it, shadow-compare before and after, build the
@@ -1337,6 +1338,16 @@ export async function applyAndVerify(
   cursor: ApplyCursor,
   options: ApplyRunOptions,
 ) {
+  // Refuse the reviewed run, rather than silently omit dependent grants or alter its signed plan.
+  const checkSuppression = runtimeSuppressionCheck("import");
+  const suppressionDecisions = await Promise.all(
+    railsExport.users.map(async (user) => (user.email ? checkSuppression(user.email) : true)),
+  );
+  if (suppressionDecisions.some(Boolean)) {
+    throw new Error(
+      "Erasure suppression matched or key missing; access import refused before writes",
+    );
+  }
   const batchTimings: BatchTiming[] = [];
   const finalCursor = await applyDeltaOps(db, ops, cursor, {
     batchSize: options.batchSize,

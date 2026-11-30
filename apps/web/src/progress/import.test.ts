@@ -15,6 +15,7 @@ import {
   resourceProgress,
   users as usersTable,
 } from "../db/schema";
+import { erasureSuppression } from "../db/erasure-suppression";
 import { getPrivateLearningProgress } from "../profile/data";
 import { syncCourseProgressForUser } from "./course-progress";
 import {
@@ -417,6 +418,7 @@ async function drizzleDdl() {
   const previous = await api.generateJson({});
   const current = await api.generateJson({
     users: usersTable,
+    erasureSuppression,
     resourceProgress,
     contentResource,
     contentResourceResource,
@@ -426,7 +428,7 @@ async function drizzleDdl() {
 
 async function createSchema(db: mysql.Connection) {
   await db.query(
-    "DROP TABLE IF EXISTS egghead_ResourceProgress, egghead_ContentResourceResource, egghead_ContentResource, egghead_User",
+    "DROP TABLE IF EXISTS egghead_ErasureSuppression, egghead_ResourceProgress, egghead_ContentResourceResource, egghead_ContentResource, egghead_User",
   );
   const statements = await drizzleDdl();
   await statements.reduce<Promise<unknown>>(
@@ -659,6 +661,7 @@ describe.skipIf(!testDatabaseUrl)(
     let db: mysql.Connection;
 
     beforeAll(async () => {
+      vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "synthetic-progress-fixture-key");
       const options = assertLocalTestDatabase(testDatabaseUrl ?? "");
       const { database, ...serverOptions } = options;
       const admin = await openUtcConnection(serverOptions);
@@ -671,6 +674,7 @@ describe.skipIf(!testDatabaseUrl)(
     afterAll(async () => {
       await getEggheadMysqlPool().end();
       await db?.end();
+      vi.unstubAllEnvs();
     });
 
     beforeEach(async () => {
@@ -703,6 +707,7 @@ describe.skipIf(!testDatabaseUrl)(
       expect(receipt).toMatchObject({ mode: "dry_run", fullSource: true, maxUsers: null });
       expect(receipt.runId).toMatch(/^rails-import-/);
       expect(receipt.users).toEqual({
+        suppressedByErasure: 0,
         seen: 4,
         matchedByLegacyRailsUserId: 1,
         matchedByEmail: 1,
