@@ -632,6 +632,7 @@ export function readProFeedLessons(techTags: readonly string[]): Promise<FeedLes
         FROM egghead_ContentResource lesson
         WHERE ${lessonCondition("lesson")}
           ${feedPublicationSql("lesson", { kind: "lesson", requireIndexed: false })}
+          AND COALESCE(JSON_TYPE(JSON_EXTRACT(lesson.fields, '$.state')), '') != 'NULL'
           ${techTagFilterSql("lesson", techTags)}
         ORDER BY ${publishedOrderSql("lesson")} DESC
         LIMIT ${PRO_FEED_LIMIT * OVERFETCH}

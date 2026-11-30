@@ -1,7 +1,8 @@
 import { Suspense } from "react";
 import { connection } from "next/server";
 import Link from "next/link";
-import { notFound } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
+import { isEggheadFreeMode } from "../../../../free-mode";
 import { getWorkshopPayments } from "../../../../workshops/payments";
 
 export const metadata = {
@@ -48,6 +49,7 @@ export default function ThanksPage(props: {
   params: Promise<{ id: string }>;
   searchParams: Promise<{ session_id?: string }>;
 }) {
+  if (isEggheadFreeMode()) redirect("/courses");
   return (
     <Suspense fallback={<output>Checking payment…</output>}>
       <WorkshopThanks {...props} />

@@ -51,8 +51,14 @@ vi.mock("../../src/local-membership/catalog", () => ({
 }));
 
 import PricingPage from "../../src/app/pricing/page";
+import SubscriptionThanksPage from "../../src/app/thanks/subscription/page";
+import WorkshopThanksPage from "../../src/app/workshops/[id]/thanks/page";
 import { startSubscriptionCheckout } from "../../src/app/pricing/actions";
-import { checkoutMembership } from "../../src/app/local/membership/actions";
+import {
+  checkoutMembership,
+  saveMembershipOffers,
+  refreshMembershipPrices,
+} from "../../src/app/local/membership/actions";
 import { startWorkshopCheckout } from "../../src/workshops/checkout";
 import { freeModeLessonAccess, isEggheadFreeMode } from "../../src/free-mode";
 
@@ -77,7 +83,12 @@ it("pricing redirects before rendering membership or checkout UI", () => {
   expect(() => PricingPage({ searchParams: Promise.resolve({}) })).toThrow("redirect:/courses");
 });
 
-for (const entry of [startSubscriptionCheckout, startWorkshopCheckout, checkoutMembership]) {
+for (const entry of [
+  startSubscriptionCheckout,
+  startWorkshopCheckout,
+  checkoutMembership,
+  saveMembershipOffers,
+]) {
   it(`${entry.name} redirects before identity, local services or commerce in free mode`, async () => {
     vi.stubEnv("EGGHEAD_FREE_MODE", "1");
     await expect(entry(new FormData())).rejects.toThrow("redirect:/courses");
@@ -87,6 +98,27 @@ for (const entry of [startSubscriptionCheckout, startWorkshopCheckout, checkoutM
     expect(calls.localServices).not.toHaveBeenCalled();
   });
 }
+
+it("stale checkout thanks links redirect before session or product-price reads", () => {
+  vi.stubEnv("EGGHEAD_FREE_MODE", "1");
+  expect(() => SubscriptionThanksPage({ searchParams: Promise.resolve({}) })).toThrow(
+    "redirect:/courses",
+  );
+  expect(() =>
+    WorkshopThanksPage({
+      params: Promise.resolve({ id: "synthetic" }),
+      searchParams: Promise.resolve({}),
+    }),
+  ).toThrow("redirect:/courses");
+  expect(calls.currentUser).not.toHaveBeenCalled();
+  expect(calls.localServices).not.toHaveBeenCalled();
+});
+
+it("local price refresh redirects before local services in free mode", async () => {
+  vi.stubEnv("EGGHEAD_FREE_MODE", "1");
+  await expect(refreshMembershipPrices()).rejects.toThrow("redirect:/courses");
+  expect(calls.localServices).not.toHaveBeenCalled();
+});
 
 it("subscription checkout retains the existing sign-in gate with the flag off", async () => {
   calls.currentUser.mockResolvedValue(null);

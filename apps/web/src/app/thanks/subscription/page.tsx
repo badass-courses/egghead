@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { isEggheadFreeMode } from "../../../free-mode";
 import { Suspense } from "react";
 import { connection } from "next/server";
 import { redirect } from "next/navigation";
@@ -220,6 +221,7 @@ async function SubscriptionThanks({ searchParams }: Props) {
 }
 
 export default function SubscriptionThanksPage(props: Props) {
+  if (isEggheadFreeMode()) redirect("/courses");
   return (
     <Container
       as="main"

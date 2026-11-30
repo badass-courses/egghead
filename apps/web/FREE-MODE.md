@@ -1,5 +1,7 @@
 # Free mode
 
+Follow-up reader proof, checkout inventory, server-only guard and skipped-test breakdown: [FREE-MODE-EVIDENCE.md](./FREE-MODE-EVIDENCE.md).
+
 Set **`EGGHEAD_FREE_MODE=1`** on the public `apps/web` deployment to make published content free. This is a server-side flag, not `NEXT_PUBLIC_*`. Any other value, including unset, keeps the existing access rules. Redeploy when changing it so cached course labels and prerendered pages agree with the server. No Vercel configuration or deployment is part of this change.
 
 ## Gates changed
@@ -8,7 +10,7 @@ Set **`EGGHEAD_FREE_MODE=1`** on the public `apps/web` deployment to make publis
 - `src/content/course-page.tsx`: published course pages show Free rather than Pro. Their lesson players use the same lesson access decision.
 - `src/feeds/response.ts`: existing member feeds, including MP4 download enclosures, no longer require a token or membership in free mode. Publication filters, 404/503 handling and private caching remain intact. Private caching avoids sharing URLs that still carry legacy credentials.
 - `src/app/pricing/page.tsx` and `actions.ts`: pricing and direct subscription checkout actions redirect to `/courses` before user, catalog or commerce reads.
-- `src/app/profile/page.tsx`: replaces the subscribe pitch with a free-library explanation and hides the Subscribe button. Existing billing-management/support controls remain available.
+- `src/app/profile/page.tsx`: replaces the subscribe pitch with a free-library explanation and hides the Subscribe button. Support remains available. The follow-up skips the billing-price read in free mode; existing billing-management actions remain implemented.
 - `src/app/team/page.tsx`: accounts without a team go to courses instead of seeing the team-plan sales pitch. Existing team management remains available.
 - `src/workshops/landing-page.tsx` and `checkout.ts`: hide prices and purchase forms; direct checkout actions redirect to courses before commerce code.
 - `src/local-membership/membership-page.tsx` and `src/app/local/membership/actions.ts`: local test purchase pages/actions also redirect to courses rather than offering checkout.
@@ -36,6 +38,6 @@ If a cost alarm fires, the smallest meaningful hotlink guard is **signed playbac
 
 New playback/feed tests were run before implementation: 11 failures and 24 passes demonstrated the missing bypass. The same tests passed after implementation. Tests cover anonymous, learner and staff playback, draft refusal, the anonymous cap, exact flag values, free feed downloads, pricing and direct checkout redirects before commerce calls. Existing flag-off access tests remain in place.
 
-After deployment, open a formerly pro standalone lesson, a course-linked lesson and its embed signed out. All must play after more than three completions. Check a free member feed without query credentials, verify its MP4 enclosure, and confirm `/pricing` redirects to `/courses`. Confirm a draft/private slug is still missing and staff editing remains protected. No live asset playback or deployment was checked in this packet.
+After deployment, open a formerly pro standalone lesson, a course-linked lesson and its embed signed out. All must play after more than three completions. Check a free member feed without query credentials, verify its MP4 enclosure, and confirm `/pricing` redirects to `/courses`. Confirm a draft/private slug is still missing and staff editing remains protected. No live asset playback or deployment was checked in this packet. See the follow-up evidence for real MySQL route/publication proof and the beta aggregate null-state count.
 
 Rollback: unset `EGGHEAD_FREE_MODE` and redeploy. No schema, entitlement, asset-policy or customer-data mutation needs undoing.

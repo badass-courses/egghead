@@ -1,3 +1,5 @@
+import "server-only";
+
 /** Server-side switch only. Unset (or any value other than "1") preserves access law. */
 export function isEggheadFreeMode(): boolean {
   return process.env["EGGHEAD_FREE_MODE"] === "1";

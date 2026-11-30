@@ -68,6 +68,7 @@ export async function checkoutMembership(data: FormData) {
 }
 
 export async function saveMembershipOffers(data: FormData) {
+  if (isEggheadFreeMode()) redirect("/courses");
   await localOrigin();
   const product = await getLocalMembership();
   const defaultPriceId = z.string().min(1).parse(data.get("defaultPriceId"));
@@ -101,6 +102,7 @@ export async function saveMembershipOffers(data: FormData) {
 }
 
 export async function refreshMembershipPrices() {
+  if (isEggheadFreeMode()) redirect("/courses");
   await localOrigin();
   await syncLocalMembership();
   revalidatePath(LOCAL_MEMBERSHIP_PATH);

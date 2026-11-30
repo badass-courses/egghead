@@ -147,9 +147,10 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
 
   const teammateMembership =
     teamMembership && teamMembership.ownerId !== currentUser.id ? teamMembership : null;
-  const membershipBilling = teammateMembership
-    ? null
-    : await getMembershipBillingSummary(currentUser.id);
+  const membershipBilling =
+    isEggheadFreeMode() || teammateMembership
+      ? null
+      : await getMembershipBillingSummary(currentUser.id);
   const name = profile.name?.trim() || "egghead learner";
   const hasLibraryMembership = profile.learningAccess.libraryWide;
   const hasIncludedCourses = profile.learningAccess.courseSpecific.length > 0;
