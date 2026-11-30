@@ -35,7 +35,7 @@ Suppressed addresses cannot receive magic links or create new verification token
 - Cold recovery: `apps/web/src/access/cold-projector.ts` checks current and archived addresses before reading or inserting grants. Its store must supply the current proved address inside the claim transaction.
 - Legacy feed-token import: `apps/web/src/feeds/token-import-run.ts` checks the Rails source email HMAC and the matched CourseBuilder address before upserts. An unset key, old export without source HMACs or malformed source HMAC refuses the sync before any target connection, upserts or absent-row revocation.
 
-Every path uses `isImportIdentitySuppressed` in the shared core. A match on either side refuses that identity. A missing required email or source HMAC also refuses it. Access source preflight still leaves null-email identities held by its planner; each actual mutation checks its current recipient in the write transaction.
+Every path uses `isImportIdentitySuppressed` in the shared core. A match on either side refuses that identity. A missing required email or source HMAC also refuses it. Access source preflight still leaves null or blank source-email identities held by its planner; each actual mutation checks its current recipient in the write transaction.
 
 Imports read one hash-list snapshot per source run or batch, not one query per source row. Access mutation guards and mail lookups read the current table. Existing rollback commands are not fresh imports.
 

@@ -1343,7 +1343,9 @@ export async function assertAccessSourceNotSuppressed(input: {
   emails: readonly (string | null)[];
   check: SuppressionCheck;
 }) {
-  const addresses = input.emails.filter((email): email is string => email !== null);
+  const addresses = input.emails.filter(
+    (email): email is string => email !== null && email.trim().length > 0,
+  );
   if (
     await isImportIdentitySuppressed({
       identities: addresses.map((email) => ({ email })),

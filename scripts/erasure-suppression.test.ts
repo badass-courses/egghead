@@ -101,10 +101,13 @@ void test("import filter skips suppressed addresses", async () => {
     [{ email: "kept@example.test", id: 2 }],
   );
 });
-void test("access preflight leaves null-email held members alone but refuses a suppressed source", async () => {
-  await assertAccessSourceNotSuppressed({ emails: [null, "kept@example.test"], check });
+void test("access preflight leaves null or blank held sources alone but refuses a suppressed source", async () => {
+  await assertAccessSourceNotSuppressed({
+    emails: [null, "", " \t\r\n", "kept@example.test"],
+    check,
+  });
   await assert.rejects(
-    assertAccessSourceNotSuppressed({ emails: [null, address], check }),
+    assertAccessSourceNotSuppressed({ emails: [null, "", address], check }),
     /Erasure suppression/,
   );
   const missingKey = createSuppressionCheck({
