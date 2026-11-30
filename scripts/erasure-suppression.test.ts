@@ -24,6 +24,7 @@ import {
 } from "../apps/web/src/progress/import";
 import type { CbContentCatalog } from "../apps/web/src/progress/import-catalog";
 import { parseSuppressionHashes } from "./erasure-suppression-file";
+import { assertAccessSourceNotSuppressed } from "./access-delta-run";
 
 const key = "synthetic-erasure-fixture-key";
 const address = "erased@example.test";
@@ -65,6 +66,24 @@ void test("import filter skips suppressed addresses", async () => {
       check,
     ),
     [{ email: "kept@example.test", id: 2 }],
+  );
+});
+void test("access preflight leaves null-email held members alone but refuses a suppressed source", async () => {
+  await assertAccessSourceNotSuppressed({ emails: [null, "kept@example.test"], check });
+  await assert.rejects(
+    assertAccessSourceNotSuppressed({ emails: [null, address], check }),
+    /Erasure suppression/,
+  );
+  const missingKey = createSuppressionCheck({
+    purpose: "import",
+    key: () => undefined,
+    contains: async () => {
+      throw new Error("must not read");
+    },
+  });
+  await assert.rejects(
+    assertAccessSourceNotSuppressed({ emails: ["kept@example.test"], check: missingKey }),
+    /key missing/,
   );
 });
 void test("missing key imports nothing, sends fail open with address-free warning", async () => {

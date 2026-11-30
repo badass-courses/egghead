@@ -8,12 +8,12 @@ Lease the existing Rails key into `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY` for bot
 
 Normalization matches Ruby's default `String#strip.downcase`: strip ASCII whitespace and NUL, preserve non-ASCII whitespace, then apply non-contextual Unicode lowercase. This is not JavaScript `trim()` or a new email canonicalization rule.
 
-| Condition              | Imports                                                         | Mail                                     |
-| ---------------------- | --------------------------------------------------------------- | ---------------------------------------- |
-| Hash matches           | Skip progress/feed rows; refuse access run; block cold recovery | Refuse delivery and verification tokens  |
-| Key missing or empty   | Import no new rows                                              | Allow and warn without an address or key |
-| Table/lookup fails     | Stop before writes                                              | Stop, do not silently allow              |
-| Import address missing | Skip/refuse rather than guess                                   | Not a supported recipient                |
+| Condition              | Imports                                                                                                    | Mail                                     |
+| ---------------------- | ---------------------------------------------------------------------------------------------------------- | ---------------------------------------- |
+| Hash matches           | Skip progress/feed rows; refuse access run; block cold recovery                                            | Refuse delivery and verification tokens  |
+| Key missing or empty   | Import no new rows                                                                                         | Allow and warn without an address or key |
+| Table/lookup fails     | Stop before writes                                                                                         | Stop, do not silently allow              |
+| Import address missing | Progress/cold skip or refuse; access retains unresolved-identity holds and checks current target addresses | Not a supported recipient                |
 
 Missing-key mail deliberately fails open so a configuration error cannot break everyone's login links. This is degraded operation, not proof that suppression works. A configured key with an unavailable table fails closed. Deploy only after DDL, load, readback, and key verification.
 

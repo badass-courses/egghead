@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { SuppressionCheck } from "@egghead/core/erasure-suppression";
 import { runtimeSuppressionCheck } from "../apps/web/src/access/erasure-suppression";
 
 // Orchestration shared by the access-delta CLI and its tests: read CourseBuilder,
@@ -1331,6 +1332,23 @@ export interface ApplyRunOptions {
 }
 
 /** Execute ops from a cursor, then re-read CourseBuilder and verify. */
+/** Missing source addresses already produce held identities in the planner. Do
+ * not turn an unrelated held member into a whole-run refusal. Existing linked
+ * recipients are still checked by current address in each write transaction.
+ */
+export async function assertAccessSourceNotSuppressed(input: {
+  emails: readonly (string | null)[];
+  check: SuppressionCheck;
+}) {
+  const addresses = input.emails.filter((email): email is string => email !== null);
+  const decisions = await Promise.all(addresses.map(input.check));
+  if (decisions.some(Boolean)) {
+    throw new Error(
+      "Erasure suppression matched or key missing; access import refused before writes",
+    );
+  }
+}
+
 export async function applyAndVerify(
   db: EggheadDatabase,
   railsExport: RailsAccessExport,
@@ -1339,15 +1357,10 @@ export async function applyAndVerify(
   options: ApplyRunOptions,
 ) {
   // Refuse the reviewed run, rather than silently omit dependent grants or alter its signed plan.
-  const checkSuppression = runtimeSuppressionCheck("import");
-  const suppressionDecisions = await Promise.all(
-    railsExport.users.map(async (user) => (user.email ? checkSuppression(user.email) : true)),
-  );
-  if (suppressionDecisions.some(Boolean)) {
-    throw new Error(
-      "Erasure suppression matched or key missing; access import refused before writes",
-    );
-  }
+  await assertAccessSourceNotSuppressed({
+    emails: railsExport.users.map((user) => user.email),
+    check: runtimeSuppressionCheck("import"),
+  });
   const batchTimings: BatchTiming[] = [];
   const finalCursor = await applyDeltaOps(db, ops, cursor, {
     batchSize: options.batchSize,
