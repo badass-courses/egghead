@@ -270,6 +270,7 @@ describe("Rails token export parsing", () => {
     const result = parseLegacyFeedTokenExport(`rails_user_id,token_sha256\n101,${hashA}\n`);
     expect(result).toEqual({
       sourceHmacHeader: false,
+      sourceHmacInvalidLines: [2],
       rows: [{ railsUserId: "101", tokenSha256: hashA, emailSha256: null, emailHmac: null }],
       rejected: [],
     });

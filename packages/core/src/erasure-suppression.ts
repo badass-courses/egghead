@@ -26,11 +26,9 @@ function importHmacKey(key: string): Promise<CryptoKey> {
 }
 
 async function digestEmail(email: string, key: Promise<CryptoKey>): Promise<string> {
-  const bytes = await crypto.subtle.sign(
-    "HMAC",
-    await key,
-    new TextEncoder().encode(normalizeSuppressionEmail(email)),
-  );
+  const normalized = normalizeSuppressionEmail(email);
+  if (!normalized) throw new Error("Erasure suppression identity missing");
+  const bytes = await crypto.subtle.sign("HMAC", await key, new TextEncoder().encode(normalized));
   return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
@@ -62,6 +60,9 @@ export function createSuppressionCheck(input: {
   // Import the key once per checker/configuration, not once per Rails row.
   let cachedKey: { raw: string; imported: Promise<CryptoKey> } | undefined;
   return async (email) => {
+    // Missing identity is never evidence of permission, even when a caller
+    // bypasses the shared import guard. Do not hash the empty normalized value.
+    if (!normalizeSuppressionEmail(email)) return true;
     const key = input.key();
     if (!key) {
       if (input.purpose === "send") {
@@ -87,7 +88,11 @@ export async function isImportIdentitySuppressed(input: {
 }): Promise<boolean> {
   const decisions = await Promise.all(
     input.identities.map(async (identity) => {
-      if ("email" in identity) return identity.email ? input.check(identity.email) : true;
+      if ("email" in identity) {
+        return identity.email !== null && normalizeSuppressionEmail(identity.email).length > 0
+          ? input.check(identity.email)
+          : true;
+      }
       return identity.hmac ? identity.contains(identity.hmac) : true;
     }),
   );

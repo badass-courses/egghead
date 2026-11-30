@@ -50,12 +50,15 @@ begin
     partial = File.join(dir, 'partial.csv')
     User.rows << SyntheticUser.new(id: 102, email: nil, authentication_token: 'other-token')
     ARGV.replace([partial])
-    begin
-      load script
-      raise 'accepted missing source identity'
-    rescue RuntimeError => error
-      raise unless error.message.include?('source email missing')
-      raise 'partial export left behind' if File.exist?(partial)
+    [nil, '', " \t\r\n", "\0\v\f"].each do |missing_email|
+      User.rows.last.email = missing_email
+      begin
+        load script
+        raise 'accepted missing source identity'
+      rescue RuntimeError => error
+        raise unless error.message.include?('source email missing')
+        raise 'partial export left behind' if File.exist?(partial)
+      end
     end
     ENV.delete('EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY')
     begin

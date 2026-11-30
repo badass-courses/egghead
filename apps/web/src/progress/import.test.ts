@@ -716,6 +716,29 @@ describe.skipIf(!testDatabaseUrl)(
       },
     );
 
+    it.each([null, "", " \t\r\n", "\0\v\f"])(
+      "holds normalized-empty Rails email %j despite a legacy-id match",
+      async (email) => {
+        const before = await snapshot(db);
+        const receipt = await runProgressImport({
+          db,
+          apply: true,
+          source: memoryRailsProgressSource([
+            {
+              railsUserId: 101,
+              email,
+              lastActiveAt: RAILS_DAY(11),
+              lessons: [{ railsLessonId: 1, slug: "lesson-a", completedAt: RAILS_DAY(11) }],
+              series: [],
+            },
+          ]),
+        });
+        expect(receipt.users.suppressedByErasure).toBe(1);
+        expect(receipt.rows.inserted + receipt.rows.updated).toBe(0);
+        expect(await snapshot(db)).toEqual(before);
+      },
+    );
+
     it("builds its tables from the app's drizzle schema", async () => {
       const [columns] = await db.query<
         Array<RowDataPacket & { COLUMN_NAME: string; COLUMN_TYPE: string; EXTRA: string }>

@@ -177,13 +177,7 @@ export type LegacyFeedTokenImportSummary = {
 };
 
 export function assertFeedSourceHmacs(input: ReturnType<typeof parseLegacyFeedTokenExport>) {
-  if (
-    !input.sourceHmacHeader ||
-    input.rows.some((row) => !row.emailHmac) ||
-    input.rejected.some(
-      (row) => row.reason === "email_not_hmac_hex" || row.reason === "extra_columns",
-    )
-  ) {
+  if (!input.sourceHmacHeader || input.sourceHmacInvalidLines.length > 0) {
     throw new Error(
       "Feed source HMAC missing or invalid; create a fresh Rails export before syncing",
     );

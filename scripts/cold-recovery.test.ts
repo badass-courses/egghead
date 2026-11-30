@@ -1,3 +1,4 @@
+import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import assert from "node:assert/strict";
 import { createCipheriv, createHmac, randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -315,6 +316,34 @@ void test("erasure suppression blocks cold recovery before grants for current or
       assert.deepEqual(result.reasons, ["erasure_suppression"]);
       assert.equal(store.writeUsers.length, 0);
     }),
+  );
+});
+void test("cold recovery holds normalized-empty current or archived identities without grant writes", async () => {
+  await Promise.all(
+    ["", " \t\r\n", "\0\v\f"].flatMap((email) =>
+      ["current", "archive"].map(async (side) => {
+        const store = new MemoryGrantStore();
+        const record =
+          side === "archive" ? firstRecord([{ ...user(), email }, purchase()]) : firstRecord();
+        if (side === "current") store.state = { ...store.state, email };
+        const checked: string[] = [];
+        const result = await projectClaimedSubject({
+          record,
+          claim,
+          store,
+          now: NOW,
+          isSuppressed: async (value) => {
+            checked.push(value);
+            return false;
+          },
+        });
+        assert.equal(result.status, "blocked");
+        assert.deepEqual(result.reasons, ["erasure_suppression"]);
+        assert.equal(store.writeUsers.length, 0);
+        assert.equal(store.readUsers.length, 0);
+        assert.ok(checked.every((value) => normalizeSuppressionEmail(value).length > 0));
+      }),
+    ),
   );
 });
 function unrelatedRow(overrides: Partial<CbEntitlement> = {}): CbEntitlement {

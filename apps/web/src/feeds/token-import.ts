@@ -69,6 +69,8 @@ export type LegacyFeedTokenExportRow = {
 export type LegacyFeedTokenParseResult = {
   /** Require the current four-column header independently of any data rows. */
   sourceHmacHeader: boolean;
+  /** Source proof is checked on all rows before other validation can reject them. */
+  sourceHmacInvalidLines: number[];
   rows: LegacyFeedTokenExportRow[];
   rejected: Array<{ line: number; reason: string }>;
 };
@@ -99,6 +101,7 @@ function rejectionReason(input: {
 export function parseLegacyFeedTokenExport(csv: string): LegacyFeedTokenParseResult {
   const rows: LegacyFeedTokenExportRow[] = [];
   const rejected: LegacyFeedTokenParseResult["rejected"] = [];
+  const sourceHmacInvalidLines: number[] = [];
   const seenUsers = new Set<string>();
   const seenHashes = new Set<string>();
   const lines = csv.split(/\r?\n/);
@@ -122,6 +125,9 @@ export function parseLegacyFeedTokenExport(csv: string): LegacyFeedTokenParseRes
     const tokenSha256 = rawHash.toLowerCase();
     const emailSha256 = rawEmailHash.toLowerCase();
     const emailHmac = rawEmailHmac.toLowerCase();
+    if (extra.length > 0 || !SHA256_HEX.test(emailHmac)) {
+      sourceHmacInvalidLines.push(index + 1);
+    }
     const reason = rejectionReason({
       railsUserId,
       tokenSha256,
@@ -149,6 +155,7 @@ export function parseLegacyFeedTokenExport(csv: string): LegacyFeedTokenParseRes
 
   return {
     sourceHmacHeader: lines[0]?.trim().toLowerCase() === LEGACY_FEED_TOKEN_EXPORT_HEADER,
+    sourceHmacInvalidLines,
     rows,
     rejected,
   };

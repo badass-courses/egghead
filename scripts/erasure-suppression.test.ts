@@ -78,6 +78,45 @@ void test("shared import guard refuses either side and missing source evidence",
     true,
   );
 });
+void test("normalized-empty identities are held without checking or hashing an empty address", async () => {
+  await Promise.all(
+    [null, "", " \t\r\n", "\0\v\f"].map(async (email) => {
+      await Promise.all(
+        [
+          [{ email }, { email: "kept@example.test" }],
+          [{ email: "kept@example.test" }, { email }],
+        ].map(async (identities) => {
+          const checked: string[] = [];
+          assert.equal(
+            await isImportIdentitySuppressed({
+              identities,
+              check: async (value) => {
+                checked.push(value);
+                return false;
+              },
+            }),
+            true,
+          );
+          assert.deepEqual(checked, ["kept@example.test"]);
+        }),
+      );
+      if (email !== null) {
+        let lookedUp = false;
+        const importCheck = createSuppressionCheck({
+          purpose: "import",
+          key: () => key,
+          contains: async () => {
+            lookedUp = true;
+            return false;
+          },
+        });
+        assert.equal(await importCheck(email), true);
+        assert.equal(lookedUp, false);
+        await assert.rejects(suppressionHmac(email, key), /identity missing/);
+      }
+    }),
+  );
+});
 void test("Rails known-answer HMAC agrees with independent openssl fixture", async () => {
   assert.equal(await suppressionHmac(" \tERASED@EXAMPLE.TEST\r\n\0", key), expected);
   assert.equal(await isSuppressedEmail(address, { key, hashes }), true);
@@ -104,7 +143,10 @@ void test("import filter skips suppressed addresses", async () => {
 void test("access preflight leaves null or blank held sources alone but refuses a suppressed source", async () => {
   await assertAccessSourceNotSuppressed({
     emails: [null, "", " \t\r\n", "kept@example.test"],
-    check,
+    check: async (email) => {
+      assert.ok(normalizeSuppressionEmail(email).length > 0, "held sources must not be hashed");
+      return check(email);
+    },
   });
   await assert.rejects(
     assertAccessSourceNotSuppressed({ emails: [null, "", address], check }),
