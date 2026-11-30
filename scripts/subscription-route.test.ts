@@ -3,9 +3,15 @@
 // Only the CourseBuilder handler and the Inngest client are replaced, so the
 // test can see which requests reach CourseBuilder and whether anything was sent.
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import { mock, test } from "node:test";
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import { z } from "zod";
+
+// Node tests, like Vitest, replace only Next's server-only marker. The real
+// free-mode predicate still runs; production keeps the poisoned client import.
+const appRequire = createRequire(new URL("../apps/web/package.json", import.meta.url));
+mock.module(appRequire.resolve("server-only"), { namedExports: {} });
 
 const forwarded: Array<{ path: string; body: string }> = [];
 const sent: unknown[] = [];

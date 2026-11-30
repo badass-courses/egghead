@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { isEggheadFreeMode } from "../../../../free-mode";
 import { notFound } from "next/navigation";
 import { connection } from "next/server";
 import { Suspense } from "react";
@@ -29,8 +30,9 @@ async function WorkshopDraft({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   const workshop = await getLocalWorkshop(id, viewer);
   if (!workshop) notFound();
-  const offer = await getWorkshopOffer(workshop);
+  const offer = isEggheadFreeMode() ? null : await getWorkshopOffer(workshop);
   const checkoutAvailable =
+    !isEggheadFreeMode() &&
     Boolean(getWorkshopPayments()) &&
     canPurchaseWorkshop({
       state: workshop.fields.state,

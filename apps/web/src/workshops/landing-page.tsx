@@ -1,4 +1,5 @@
 import Image from "next/image";
+import { isEggheadFreeMode } from "../free-mode";
 import Link from "next/link";
 import { Button } from "@egghead/ui/button";
 import type { Workshop } from "@egghead/core/contracts";
@@ -25,16 +26,18 @@ export function WorkshopLandingPage({
   const landing = fields.landingPage;
   const instructorImage = workshopInstructorImage(landing?.instructor.imageUrl);
   const introduction = landing?.introduction ?? fields.description;
-  const purchasable = fields.state === "published" && checkoutAvailable && Boolean(offer);
+  const purchasable =
+    !isEggheadFreeMode() && fields.state === "published" && checkoutAvailable && Boolean(offer);
   const fractionDigits = offer && Number.isInteger(offer.unitAmount) ? 0 : 2;
-  const price = offer
-    ? `${new Intl.NumberFormat("en-US", {
-        style: "currency",
-        currency: offer.currency,
-        minimumFractionDigits: fractionDigits,
-        maximumFractionDigits: fractionDigits,
-      }).format(offer.unitAmount)} USD`
-    : null;
+  const price =
+    offer && !isEggheadFreeMode()
+      ? `${new Intl.NumberFormat("en-US", {
+          style: "currency",
+          currency: offer.currency,
+          minimumFractionDigits: fractionDigits,
+          maximumFractionDigits: fractionDigits,
+        }).format(offer.unitAmount)} USD`
+      : null;
   const startsAt = new Date(fields.startsAt);
   const date = new Intl.DateTimeFormat("en-US", {
     dateStyle: "full",

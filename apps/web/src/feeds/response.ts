@@ -1,5 +1,6 @@
 // Route-level helpers shared by the feed route handlers.
 
+import { isEggheadFreeMode } from "../free-mode";
 import { proFeedTechTags } from "./feeds";
 import {
   authenticateFeedRequest,
@@ -79,8 +80,10 @@ export async function serveMemberFeed(
   render: () => Promise<string | null>,
 ): Promise<Response> {
   try {
-    const auth = await authenticateFeedRequest(new URL(request.url).searchParams, deps);
-    if (!auth.ok) return feedRefusalResponse(auth.reason);
+    if (!isEggheadFreeMode()) {
+      const auth = await authenticateFeedRequest(new URL(request.url).searchParams, deps);
+      if (!auth.ok) return feedRefusalResponse(auth.reason);
+    }
 
     const xml = await render();
     return xml === null ? feedNotFoundResponse() : memberRssResponse(xml);

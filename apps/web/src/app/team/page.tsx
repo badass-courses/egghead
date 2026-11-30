@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { isEggheadFreeMode } from "../../free-mode";
 import { redirect } from "next/navigation";
 import { Suspense } from "react";
 import { Button } from "@egghead/ui/button";
@@ -99,6 +100,7 @@ async function TeamContent({ searchParams }: { searchParams: Promise<TeamSearchP
   const noticeMessage = teamNoticeMessage(firstParam(resolvedSearchParams.notice));
 
   if (!team) {
+    if (isEggheadFreeMode()) redirect("/courses");
     return (
       <Container as="main" className="content-center gap-y-0" size="narrow">
         <section className="mx-auto grid w-full max-w-[38rem] gap-6 rounded-[1.75rem] border border-border-strong bg-surface-grad p-6 text-center shadow-card-deep sm:p-9">

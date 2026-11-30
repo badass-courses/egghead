@@ -1,3 +1,4 @@
+import { isEggheadFreeMode } from "../../../../free-mode";
 import { handleSubscriptionDeletion } from "../../../../subscriptions/webhook";
 import { handlers } from "../../../../coursebuilder/config";
 import { NextRequest } from "next/server";
@@ -22,7 +23,16 @@ async function workshopCheckoutBypass(request: NextRequest) {
   if (productIds.length !== 1 || !productId) return true;
   return isWorkshopProduct(productId);
 }
+function freeModeCommerceResponse(request: Request): Response | null {
+  const action = courseBuilderPath(request).split("/")[3];
+  return isEggheadFreeMode() && (action === "checkout" || action === "prices-formatted")
+    ? Response.json({ error: "Checkout is closed while egghead content is free" }, { status: 403 })
+    : null;
+}
+
 export async function GET(request: NextRequest) {
+  const freeModeResponse = freeModeCommerceResponse(request);
+  if (freeModeResponse) return freeModeResponse;
   if (isReadOnlyBeta() && courseBuilderPath(request) !== "/api/coursebuilder/session") {
     return new Response(null, { status: 404 });
   }
@@ -31,6 +41,8 @@ export async function GET(request: NextRequest) {
   return handlers.GET(request);
 }
 export async function POST(request: NextRequest) {
+  const freeModeResponse = freeModeCommerceResponse(request);
+  if (freeModeResponse) return freeModeResponse;
   if (isReadOnlyBeta()) {
     return courseBuilderPath(request) === "/api/coursebuilder/webhook/stripe"
       ? Response.json({ received: true, skipped: "writes-blocked" })

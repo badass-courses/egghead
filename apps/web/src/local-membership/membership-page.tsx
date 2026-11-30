@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { Suspense } from "react";
 import { connection } from "next/server";
-import { notFound } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
+import { isEggheadFreeMode } from "../free-mode";
 import { isPriceAvailable } from "@coursebuilder/commerce/select-product-price";
 import type { Price } from "@coursebuilder/core/schemas/price-schema";
 import {
@@ -40,6 +41,7 @@ async function MembershipContent({
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
   await connection();
+  if (isEggheadFreeMode()) redirect("/courses");
   if (!isLocalMembershipEnabled()) notFound();
   const query = await searchParams;
   const product = await getLocalMembership();

@@ -1,6 +1,7 @@
 "use server";
 
 import { headers } from "next/headers";
+import { isEggheadFreeMode } from "../free-mode";
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { resolveCheckoutPrice } from "@coursebuilder/commerce/resolve-checkout-price";
@@ -13,6 +14,7 @@ import { getWorkshopPayments, workshopCheckoutOrigin } from "./payments";
 import { canPurchaseWorkshop, workshopCheckoutIdempotencyKey } from "./checkout-contract";
 
 export async function startWorkshopCheckout(data: FormData) {
+  if (isEggheadFreeMode()) redirect("/courses");
   assertCommerceWritesAllowed();
   const input = z
     .object({ workshopId: z.string().min(1).max(200), requestId: z.uuid() })

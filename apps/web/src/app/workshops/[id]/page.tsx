@@ -1,4 +1,5 @@
 import { Suspense } from "react";
+import { isEggheadFreeMode } from "../../../free-mode";
 import { connection } from "next/server";
 import { notFound } from "next/navigation";
 import { getPublishedWorkshop, getWorkshopOffer } from "../../../workshops/catalog";
@@ -11,8 +12,9 @@ async function PublishedWorkshopPage({ params }: { params: Promise<{ id: string 
   const { id } = await params;
   const workshop = await getPublishedWorkshop(id);
   if (!workshop) notFound();
-  const offer = await getWorkshopOffer(workshop);
+  const offer = isEggheadFreeMode() ? null : await getWorkshopOffer(workshop);
   const checkoutAvailable =
+    !isEggheadFreeMode() &&
     Boolean(getWorkshopPayments()) &&
     canPurchaseWorkshop({
       state: workshop.fields.state,
