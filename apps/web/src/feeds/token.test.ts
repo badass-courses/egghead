@@ -242,14 +242,19 @@ describe("Rails token export parsing", () => {
       `abc,${hashB}`,
       `101,${hashFeedToken(REVOKED_TOKEN)}`,
       `104,${hashB}`,
-      `105,${hashB},${hashA},extra`,
+      `105,${hashB},${hashA},${hashA},extra`,
       `106,${hashFeedToken("x")},not-a-hash`,
       "",
     ].join("\n");
     const result = parseLegacyFeedTokenExport(csv);
     expect(result.rows).toEqual([
-      { railsUserId: "101", tokenSha256: hashA, emailSha256: hashFeedEmail("a@example.test") },
-      { railsUserId: "102", tokenSha256: hashB, emailSha256: null },
+      {
+        railsUserId: "101",
+        tokenSha256: hashA,
+        emailSha256: hashFeedEmail("a@example.test"),
+        emailHmac: null,
+      },
+      { railsUserId: "102", tokenSha256: hashB, emailSha256: null, emailHmac: null },
     ]);
     expect(result.rejected).toEqual([
       { line: 4, reason: "not_sha256_hex" },
@@ -264,7 +269,7 @@ describe("Rails token export parsing", () => {
   it("still parses a round-1 export without the email column", () => {
     const result = parseLegacyFeedTokenExport(`rails_user_id,token_sha256\n101,${hashA}\n`);
     expect(result).toEqual({
-      rows: [{ railsUserId: "101", tokenSha256: hashA, emailSha256: null }],
+      rows: [{ railsUserId: "101", tokenSha256: hashA, emailSha256: null, emailHmac: null }],
       rejected: [],
     });
   });

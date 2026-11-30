@@ -31,9 +31,11 @@ Suppressed addresses cannot receive magic links or create new verification token
 - Builder Inngest signup and instructor invitations: `user-created.ts` and `instructor-invite-created.ts`, through `coursebuilder/send-email.ts`. The check runs inside the send step, not a cached earlier step.
 - Published CourseBuilder server/commerce/subscriber mail: verification-token guards in both DB adapters. The pinned `@coursebuilder/email/send-server-email` creates a token before sending directly to Postmark, bypassing the provider's custom callback. A regression test exercises its published token-creation path.
 - Access delta, identity pass, top-up, and resume: `scripts/access-delta-run.ts` checks source addresses before apply; `apps/web/src/access/rails-access-delta-store.ts` checks mutation recipients inside each transaction. A match refuses the reviewed run rather than silently changing its signed plan or dropping dependent grants.
-- Progress CLI and per-user import: `apps/web/src/progress/import.ts` filters before identity matching and reports `users.suppressedByErasure`.
+- Progress CLI and per-user import: `apps/web/src/progress/import.ts` filters the Rails source before matching, then checks both that address and the matched CourseBuilder address before planning progress. Matching by legacy Rails id does not bypass the target check. The receipt reports `users.suppressedByErasure`.
 - Cold recovery: `apps/web/src/access/cold-projector.ts` checks current and archived addresses before reading or inserting grants. Its store must supply the current proved address inside the claim transaction.
-- Legacy feed-token import: `apps/web/src/feeds/token-import-run.ts` filters matched current users before upserts. An unset key refuses the sync before absent-row revocation.
+- Legacy feed-token import: `apps/web/src/feeds/token-import-run.ts` checks the Rails source email HMAC and the matched CourseBuilder address before upserts. An unset key, old export without source HMACs or malformed source HMAC refuses the sync before any target connection, upserts or absent-row revocation.
+
+Every path uses `isImportIdentitySuppressed` in the shared core. A match on either side refuses that identity. A missing required email or source HMAC also refuses it. Access source preflight still leaves null-email identities held by its planner; each actual mutation checks its current recipient in the write transaction.
 
 Imports read one hash-list snapshot per source run or batch, not one query per source row. Access mutation guards and mail lookups read the current table. Existing rollback commands are not fresh imports.
 
@@ -76,6 +78,24 @@ Do not run these steps during implementation. An approved operator owns the live
 
 7. Require the committed loader receipt with matching digest and verified count. Reruns are idempotent. Lease the same existing key into both apps and import jobs. Privately verify Ruby/Node digest agreement with an invented known-answer address; do not print a key or real address, or send live mail as a probe.
 8. Before stopping Rails, repeat export and append-only load after intervening erasures. Rails-off waits on a fresh final sync, verified keys, and the sign-in policy decision. Future erasures must append the same normalized HMAC through an approved privacy workflow. This change adds no public erasure endpoint.
+
+## Fresh feed-token export after this change
+
+**Old feed exports cannot be used for the next import.** They have token/email SHA256 but no Rails source email HMAC. A SHA256 cannot be converted back to the address or to the keyed suppression digest. Obtain a fresh export even if an old file otherwise parses successfully.
+
+Lockjaw runs `scripts/rails-export-feed-tokens.rb` **inside the Rails application** under its existing approved environment. The script reads `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY` from the Rails process environment, applies Ruby `email.strip.downcase`, and computes `OpenSSL::HMAC.hexdigest('SHA256', key, normalized)` there. The key stays in that process; it is not an argument, CSV field, log or transferred output. Do not run this script against a live system as part of implementation or preview verification.
+
+After review and explicit export approval, in the Rails application:
+
+```sh
+bin/rails runner /approved/path/rails-export-feed-tokens.rb /private/new-feed-export.csv
+```
+
+The export runs in a repeatable-read, explicitly read-only Rails transaction. The output columns are `rails_user_id,token_sha256,email_sha256,email_hmac`. Only the Rails id and hashes leave Rails. The exclusive mode-600 file never overwrites a file; missing source emails or an export failure remove this attempt's partial file. Require the successful count-only completion receipt before using it. Transfer the completed file through the approved private channel, never attach it to a PR. The historical SQL export constant and old two/three-column CSVs are diagnostic references only, not valid input for a new sync.
+
+Run the existing feed-token dry run on the fresh file, review its match/revocation counts, and obtain the existing live-load approval before `--apply`. Source HMAC evidence uses the same unchanged key as the target suppression list. Suppressed rows are excluded from matches; existing full-sync absent-row revocation and its mass-revoke guard remain in force.
+
+Offline exporter verification: `ruby scripts/rails-export-feed-tokens.test.rb` uses synthetic users with no Rails/database and checks HMAC parity, private output, overwrite refusal, incomplete-file cleanup and missing-key refusal.
 
 ## Rollback
 

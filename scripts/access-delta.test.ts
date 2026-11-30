@@ -6,6 +6,7 @@
 //
 //   ACCESS_DELTA_MYSQL_URL=mysql://user:pass@127.0.0.1:PORT/name_test pnpm access:delta:test
 
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -2564,6 +2565,29 @@ void describe(
     after(async () => {
       await docker?.getEggheadMysqlPool().end();
     });
+
+    for (const side of ["source", "target"]) {
+      void test(`access refuses crossed-address identity when ${side} is suppressed`, async () => {
+        await resetToJuly();
+        const sourceEmail = "different-rails@example.test";
+        const targetEmail = "u101@example.test";
+        const hash = await suppressionHmac(
+          side === "source" ? sourceEmail : targetEmail,
+          "synthetic-access-fixture-key",
+        );
+        await query("INSERT INTO egghead_ErasureSuppression (hmac, source) VALUES (?, 'fixture')", [
+          hash,
+        ]);
+        const rowsBefore = await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+        const source = exportWithEmail("101", sourceEmail);
+        const ops = [linkOp(ids.user("101"), "101")];
+        await assert.rejects(
+          applyAll(ops, cursorFor(ops), { batchSize: 5 }, source),
+          /Erasure suppression/,
+        );
+        assert.deepEqual(await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`), rowsBefore);
+      });
+    }
 
     void test("dry run reads July state through the adapter and plans the matrix without writing", async () => {
       await resetToJuly();

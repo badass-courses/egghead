@@ -5,6 +5,7 @@
 // Run: FEEDS_MYSQL_URL_FILE=<file> pnpm feeds:mysql-test (a file holding a disposable MySQL URL)
 // Skipped when FEEDS_MYSQL_TEST_URL is unset (plain `pnpm feeds:test`).
 
+import { createHmac } from "node:crypto";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,6 +21,9 @@ process.env["TZ"] = "America/Los_Angeles";
 vi.mock("next/cache", () => ({ cacheLife: () => undefined, cacheTag: () => undefined }));
 
 const TEST_URL = process.env["FEEDS_MYSQL_TEST_URL"];
+function feedFixtureHmac(email: string) {
+  return createHmac("sha256", "synthetic-feeds-fixture-key").update(email).digest("hex");
+}
 
 // Every id this suite seeds. Cleanup deletes these ids only (judge #16).
 const SEEDED = {
@@ -518,13 +522,16 @@ describe.skipIf(!TEST_URL)("feeds against MySQL", () => {
     await db?.end();
   });
 
-  function exportFile(name: string, rows: Array<[string, string, string?]>) {
+  function exportFile(name: string, rows: Array<[string, string, string?, string?]>) {
     const path = join(workDir, name);
     writeFileSync(
       path,
       [
-        "rails_user_id,token_sha256,email_sha256",
-        ...rows.map(([id, hash, emailHash]) => `${id},${hash},${emailHash ?? ""}`),
+        "rails_user_id,token_sha256,email_sha256,email_hmac",
+        ...rows.map(
+          ([id, hash, emailHash, hmac]) =>
+            `${id},${hash},${emailHash ?? ""},${hmac ?? createHmac("sha256", "synthetic-feeds-fixture-key").update(`${id}@source.example.test`).digest("hex")}`,
+        ),
       ].join("\n"),
     );
     return path;
@@ -772,6 +779,47 @@ describe.skipIf(!TEST_URL)("feeds against MySQL", () => {
   });
 
   describe("token import and token store", () => {
+    it.each(["source", "target"])(
+      "refuses crossed-address feed token when %s is suppressed",
+      async (side) => {
+        const { runLegacyFeedTokenImport } = await import("./token-import-run");
+        const sourceEmail = "different-rails@example.test";
+        const targetEmail = "crossed-target@example.test";
+        await db.execute(
+          "INSERT INTO egghead_User (id, email, fields) VALUES ('u_crossed_suppression', ?, ?)",
+          [targetEmail, JSON.stringify({ legacyRailsUserId: "8999" })],
+        );
+        await db.execute(
+          "INSERT INTO egghead_ErasureSuppression (hmac, source) VALUES (?, 'fixture')",
+          [feedFixtureHmac(side === "source" ? sourceEmail : targetEmail)],
+        );
+        try {
+          const file = exportFile(`crossed-${side}.csv`, [
+            ["8999", "a".repeat(64), "", feedFixtureHmac(sourceEmail)],
+          ]);
+          const summary = await runLegacyFeedTokenImport({ file, apply: true });
+          expect(summary.matchedCbUsers).toBe(0);
+          expect(summary.affectedRows).toBe(0);
+          const [rows] = await db.query<mysql.RowDataPacket[]>(
+            "SELECT * FROM egghead_LegacyFeedToken WHERE userId = 'u_crossed_suppression'",
+          );
+          expect(rows).toHaveLength(0);
+        } finally {
+          await db.execute("DELETE FROM egghead_ErasureSuppression WHERE source = 'fixture'");
+          await db.execute("DELETE FROM egghead_User WHERE id = 'u_crossed_suppression'");
+        }
+      },
+    );
+
+    it("old export refuses before upsert or absent-row revocation", async () => {
+      const { runLegacyFeedTokenImport } = await import("./token-import-run");
+      const file = join(workDir, "old.csv");
+      writeFileSync(file, "rails_user_id,token_sha256\n1001," + "a".repeat(64));
+      await expect(runLegacyFeedTokenImport({ file, apply: true })).rejects.toThrow(
+        "fresh Rails export",
+      );
+    });
+
     it("dry run matches users, writes nothing", async () => {
       const { hashFeedEmail, hashFeedToken } = await import("./token");
       const { runLegacyFeedTokenImport } = await import("./token-import-run");

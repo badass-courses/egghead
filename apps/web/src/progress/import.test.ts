@@ -1,3 +1,4 @@
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -438,6 +439,7 @@ async function createSchema(db: mysql.Connection) {
 }
 
 async function seedFixture(db: mysql.Connection) {
+  await db.query("DELETE FROM egghead_ErasureSuppression");
   await db.query("DELETE FROM egghead_ResourceProgress");
   await db.query("DELETE FROM egghead_ContentResourceResource");
   await db.query("DELETE FROM egghead_ContentResource");
@@ -680,6 +682,39 @@ describe.skipIf(!testDatabaseUrl)(
     beforeEach(async () => {
       await seedFixture(db);
     }, 30_000);
+
+    it.each(["source", "target"])(
+      "refuses crossed-address progress when %s is suppressed",
+      async (side) => {
+        const sourceEmail = "different-rails@example.test";
+        const targetEmail = "alpha@example.test";
+        const hash = await suppressionHmac(
+          side === "source" ? sourceEmail : targetEmail,
+          "synthetic-progress-fixture-key",
+        );
+        await db.execute(
+          "INSERT INTO egghead_ErasureSuppression (hmac, source) VALUES (?, 'fixture')",
+          [hash],
+        );
+        const before = await snapshot(db);
+        const receipt = await runProgressImport({
+          db,
+          apply: true,
+          source: memoryRailsProgressSource([
+            {
+              railsUserId: 101,
+              email: sourceEmail,
+              lastActiveAt: RAILS_DAY(11),
+              lessons: [{ railsLessonId: 1, slug: "lesson-a", completedAt: RAILS_DAY(11) }],
+              series: [],
+            },
+          ]),
+        });
+        expect(receipt.users.suppressedByErasure).toBe(1);
+        expect(receipt.rows.inserted + receipt.rows.updated).toBe(0);
+        expect(await snapshot(db)).toEqual(before);
+      },
+    );
 
     it("builds its tables from the app's drizzle schema", async () => {
       const [columns] = await db.query<

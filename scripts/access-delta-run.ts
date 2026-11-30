@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto";
-import type { SuppressionCheck } from "@egghead/core/erasure-suppression";
+import {
+  isImportIdentitySuppressed,
+  type SuppressionCheck,
+} from "@egghead/core/erasure-suppression";
 import { runtimeSuppressionCheck } from "../apps/web/src/access/erasure-suppression";
 
 // Orchestration shared by the access-delta CLI and its tests: read CourseBuilder,
@@ -1341,8 +1344,12 @@ export async function assertAccessSourceNotSuppressed(input: {
   check: SuppressionCheck;
 }) {
   const addresses = input.emails.filter((email): email is string => email !== null);
-  const decisions = await Promise.all(addresses.map(input.check));
-  if (decisions.some(Boolean)) {
+  if (
+    await isImportIdentitySuppressed({
+      identities: addresses.map((email) => ({ email })),
+      check: input.check,
+    })
+  ) {
     throw new Error(
       "Erasure suppression matched or key missing; access import refused before writes",
     );

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   createSuppressionCheck,
+  isImportIdentitySuppressed,
   isSuppressedEmail,
   normalizeSuppressionEmail,
   suppressionHmac,
@@ -45,6 +46,38 @@ const check = createSuppressionCheck({
   contains: async (hmac) => hashes.has(hmac),
 });
 
+void test("shared import guard refuses either side and missing source evidence", async () => {
+  const kept = "kept@example.test";
+  await Promise.all(
+    [
+      [address, kept],
+      [kept, address],
+    ].map(async (emails) => {
+      assert.equal(
+        await isImportIdentitySuppressed({ identities: emails.map((email) => ({ email })), check }),
+        true,
+      );
+    }),
+  );
+  assert.equal(
+    await isImportIdentitySuppressed({ identities: [{ email: kept }, { email: kept }], check }),
+    false,
+  );
+  assert.equal(
+    await isImportIdentitySuppressed({
+      identities: [{ hmac: expected, contains: async (hash) => hashes.has(hash) }, { email: kept }],
+      check,
+    }),
+    true,
+  );
+  assert.equal(
+    await isImportIdentitySuppressed({
+      identities: [{ hmac: null, contains: async () => false }, { email: kept }],
+      check,
+    }),
+    true,
+  );
+});
 void test("Rails known-answer HMAC agrees with independent openssl fixture", async () => {
   assert.equal(await suppressionHmac(" \tERASED@EXAMPLE.TEST\r\n\0", key), expected);
   assert.equal(await isSuppressedEmail(address, { key, hashes }), true);

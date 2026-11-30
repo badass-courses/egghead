@@ -10,8 +10,8 @@
 //   export, unless that would revoke more than MASS_REVOKE_FRACTION of active
 //   rows without --allow-mass-revoke.
 
-import { unsuppressedRows } from "@egghead/core/erasure-suppression";
-import { mysqlSuppressionCheck } from "../access/erasure-suppression";
+import { isImportIdentitySuppressed } from "@egghead/core/erasure-suppression";
+import { mysqlSuppressionLookup } from "../access/erasure-suppression";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 
@@ -63,7 +63,7 @@ async function count(connection: MysqlConnection, sql: string, params: unknown[]
   return Number(rows[0]?.count ?? 0);
 }
 
-async function importBatch(
+export async function importBatch(
   connection: MysqlConnection,
   batch: readonly LegacyFeedTokenExportRow[],
   input: { apply: boolean; importId: string },
@@ -74,16 +74,27 @@ async function importBatch(
   );
   // The generated column is VARCHAR today, but key by one string form so an
   // INT column or a JSON number can never make every row look unmatched.
-  const userIdByRailsId = new Map<string, string>();
-  const allowed = await unsuppressedRows(users, mysqlSuppressionCheck(connection));
-  for (const user of allowed) {
+  const userByRailsId = new Map<string, UserMatchRow>();
+  for (const user of users) {
     const key = railsUserIdKey(user.legacyRailsUserId);
-    if (key) userIdByRailsId.set(key, user.id);
+    if (key) userByRailsId.set(key, user);
   }
-  const matches = batch.flatMap((row) => {
-    const userId = userIdByRailsId.get(row.railsUserId);
-    return userId ? [{ ...row, userId }] : [];
-  });
+  const { check, contains } = mysqlSuppressionLookup(connection);
+  const decisions = await Promise.all(
+    batch.map(async (row) => {
+      const user = userByRailsId.get(row.railsUserId);
+      if (
+        !user ||
+        (await isImportIdentitySuppressed({
+          identities: [{ hmac: row.emailHmac, contains }, { email: user.email }],
+          check,
+        }))
+      )
+        return null;
+      return { ...row, userId: user.id };
+    }),
+  );
+  const matches = decisions.filter((row) => row !== null);
   const matchedRailsIds = matches.map((row) => row.railsUserId);
   if (!input.apply || matches.length === 0) {
     return { matched: matches.length, matchedRailsIds, affectedRows: 0 };
@@ -165,6 +176,19 @@ export type LegacyFeedTokenImportSummary = {
   revocationSkipped: string | null;
 };
 
+export function assertFeedSourceHmacs(input: ReturnType<typeof parseLegacyFeedTokenExport>) {
+  if (
+    input.rows.some((row) => !row.emailHmac) ||
+    input.rejected.some(
+      (row) => row.reason === "email_not_hmac_hex" || row.reason === "extra_columns",
+    )
+  ) {
+    throw new Error(
+      "Feed source HMAC missing or invalid; create a fresh Rails export before syncing",
+    );
+  }
+}
+
 export async function runLegacyFeedTokenImport(input: {
   file: string;
   apply: boolean;
@@ -178,6 +202,9 @@ export async function runLegacyFeedTokenImport(input: {
   }
   const safety = apply ? assertWritesAllowed() : assertDatabaseUrlForRuntime();
   const { rows, rejected } = parseLegacyFeedTokenExport(readFileSync(file, "utf8"));
+  // Never let an old or malformed source proof become absent-row revocation.
+  // Require a fresh Rails-side HMAC export before opening a target connection.
+  assertFeedSourceHmacs({ rows, rejected });
   const rejectedByReason: Record<string, number> = {};
   for (const entry of rejected) {
     rejectedByReason[entry.reason] = (rejectedByReason[entry.reason] ?? 0) + 1;

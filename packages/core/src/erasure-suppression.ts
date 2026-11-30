@@ -74,13 +74,33 @@ export function createSuppressionCheck(input: {
   };
 }
 
+/** Check every side of a source/target identity match before granting anything.
+ * A missing address or source digest is unproved identity, never permission.
+ * Hash evidence is computed at the source with the same Rails key.
+ */
+export async function isImportIdentitySuppressed(input: {
+  identities: readonly (
+    | { email: string | null }
+    | { hmac: string | null; contains: (hmac: string) => Promise<boolean> }
+  )[];
+  check: SuppressionCheck;
+}): Promise<boolean> {
+  const decisions = await Promise.all(
+    input.identities.map(async (identity) => {
+      if ("email" in identity) return identity.email ? input.check(identity.email) : true;
+      return identity.hmac ? identity.contains(identity.hmac) : true;
+    }),
+  );
+  return decisions.some(Boolean);
+}
+
 /** Filter before identity matching or writes; never put addresses into receipts. */
 export async function unsuppressedRows<T extends { email: string | null }>(
   rows: readonly T[],
   check: SuppressionCheck,
 ): Promise<T[]> {
   const decisions = await Promise.all(
-    rows.map(async (row) => (row.email ? check(row.email) : true)),
+    rows.map((row) => isImportIdentitySuppressed({ identities: [{ email: row.email }], check })),
   );
   return rows.filter((_, index) => decisions[index] === false);
 }

@@ -1,5 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
-import type { SuppressionCheck } from "@egghead/core/erasure-suppression";
+import {
+  isImportIdentitySuppressed,
+  type SuppressionCheck,
+} from "@egghead/core/erasure-suppression";
 import { runtimeSuppressionCheck } from "./erasure-suppression";
 import {
   buildExpectedProjection,
@@ -124,13 +127,15 @@ export async function projectClaimedSubject(input: {
     if (!current.userExists || !isDeepStrictEqual(current.claim, claim))
       throw new Error("unproved or missing user claim");
     const suppressionCheck = input.isSuppressed ?? runtimeSuppressionCheck("import");
-    const suppressionDecisions = await Promise.all([
-      suppressionCheck(current.email),
-      ...record.evidence.users.map(async (user) =>
-        user.email ? suppressionCheck(user.email) : true,
-      ),
-    ]);
-    if (suppressionDecisions.some(Boolean)) {
+    if (
+      await isImportIdentitySuppressed({
+        identities: [
+          { email: current.email },
+          ...record.evidence.users.map((user) => ({ email: user.email })),
+        ],
+        check: suppressionCheck,
+      })
+    ) {
       return { status: "blocked", changed: 0, reasons: ["erasure_suppression"] };
     }
     const archivedBan = record.evidence.users.some((user) => user.isBanned);

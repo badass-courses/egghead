@@ -28,18 +28,26 @@ export function runtimeSuppressionCheck(purpose: SuppressionPurpose) {
 }
 
 /** Reuse the import's guarded target connection, not a second runtime pool. */
-export function mysqlSuppressionCheck(db: Pick<Connection, "execute">) {
+export function mysqlSuppressionLookup(db: Pick<Connection, "execute">) {
   let snapshot: Promise<ReadonlySet<string>> | undefined;
-  return createSuppressionCheck({
+  const contains = async (hmac: string) => {
+    // Source HMAC evidence is also fail-closed without the configured Rails key.
+    if (!process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]) return true;
+    snapshot ??= db
+      .execute<Array<RowDataPacket & { hmac: string }>>(
+        "SELECT hmac FROM egghead_ErasureSuppression",
+      )
+      .then(([rows]) => new Set(rows.map((row) => row.hmac)));
+    return (await snapshot).has(hmac);
+  };
+  const check = createSuppressionCheck({
     purpose: "import",
     key: () => process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
-    contains: async (hmac) => {
-      snapshot ??= db
-        .execute<Array<RowDataPacket & { hmac: string }>>(
-          "SELECT hmac FROM egghead_ErasureSuppression",
-        )
-        .then(([rows]) => new Set(rows.map((row) => row.hmac)));
-      return (await snapshot).has(hmac);
-    },
+    contains,
   });
+  return { check, contains };
+}
+
+export function mysqlSuppressionCheck(db: Pick<Connection, "execute">) {
+  return mysqlSuppressionLookup(db).check;
 }

@@ -299,6 +299,7 @@ void test("erasure suppression blocks cold recovery before grants for current or
   const record = firstRecord();
   const archivedEmail = record.evidence.users[0]?.email;
   assert.ok(archivedEmail);
+  assert.notEqual(archivedEmail, new MemoryGrantStore().state.email);
   await Promise.all(
     ["current", "archive"].map(async (identitySource) => {
       const store = new MemoryGrantStore();

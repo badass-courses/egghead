@@ -5,13 +5,11 @@
 //   pnpm feeds:import-tokens <export.csv> --apply         # upsert, then revoke rows absent from the export
 //   ... --apply --allow-mass-revoke                       # allow revoking >10% of active rows
 //
-// The export comes from egghead-rails (Postgres, pgcrypto), hashed in SQL so
-// raw tokens never leave it. In psql:
-//   \copy (SELECT id AS rails_user_id,
-//                 encode(digest(authentication_token, 'sha256'), 'hex') AS token_sha256
-//          FROM users
-//          WHERE authentication_token IS NOT NULL AND authentication_token <> ''
-//          ORDER BY id) TO 'export.csv' WITH CSV HEADER
+// A fresh hash-only export is required. Run scripts/rails-export-feed-tokens.rb
+// inside Rails with its existing suppression key in the Rails environment.
+// It computes source email HMACs there; neither key nor raw email/token leaves
+// Rails. Old SQL exports lack source evidence and are refused before DB access.
+// See docs/runbooks/erasure-suppression.md for Lockjaw's approved export step.
 //
 // Writes need the runtime guard: local Docker, or EGGHEAD_RUNTIME=production
 // with EGGHEAD_FEED_TOKEN_IMPORT_APPROVED=true. Beta is refused for writes

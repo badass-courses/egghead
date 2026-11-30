@@ -5,7 +5,10 @@
 
 import { and, asc, eq, getTableName, gt, inArray, isNull, or, sql } from "drizzle-orm";
 
-import { createSuppressionCheck } from "@egghead/core/erasure-suppression";
+import {
+  createSuppressionCheck,
+  isImportIdentitySuppressed,
+} from "@egghead/core/erasure-suppression";
 import { erasureSuppression } from "../db/erasure-suppression";
 import type { getEggheadDatabase } from "../db/adapter";
 import { entitlements, organization, organizationMemberships, users } from "../db/schema";
@@ -521,8 +524,7 @@ async function assertOpNotSuppressed(writer: Writer, op: DeltaOp) {
     const row = await readUser(writer, userId);
     if (row) emails.push(row.email);
   }
-  const blocked = await Promise.all(emails.map(check));
-  if (blocked.some(Boolean))
+  if (await isImportIdentitySuppressed({ identities: emails.map((email) => ({ email })), check }))
     throw new Error("Erasure suppression matched; access batch rolled back");
 }
 
