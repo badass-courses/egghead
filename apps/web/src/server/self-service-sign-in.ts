@@ -1,5 +1,5 @@
 import NextAuth from "next-auth";
-import { redirect } from "next/navigation";
+import PostmarkProvider from "next-auth/providers/postmark";
 import { authConfig, isEmailAuthConfigured } from "../coursebuilder/auth-config";
 import { createPostmarkEmailProvider } from "../coursebuilder/email-provider";
 import { runOwnFormEmailSignIn } from "../coursebuilder/erasure-self-service";
@@ -18,7 +18,24 @@ export async function signInFromOwnForm(input: { email: string; form: FormData }
   return runOwnFormEmailSignIn({
     email: input.email,
     service: getErasureSelfService(),
-    checkEmail: async () => redirect("/check-your-email"),
+    checkEmail: async () => {
+      // A separate redirect leaks the daily limit through its URL/cookie shape.
+      // Use the SAME Auth.js action, but persist no token and deliver no email.
+      // This private instance never leaves the form and grants no capability.
+      const quiet = NextAuth({
+        ...authConfig,
+        adapter: {
+          ...authConfig.adapter,
+          createVerificationToken: async (token) => token,
+        },
+        providers: [
+          PostmarkProvider({
+            sendVerificationRequest: async () => {},
+          }),
+        ],
+      });
+      return quiet.signIn("postmark", input.form);
+    },
     signIn: async (allowance) => {
       if (!allowance) return signIn("postmark", input.form);
       // This request's instance alone can persist its one allowed token. GET,

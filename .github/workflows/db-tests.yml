@@ -117,3 +117,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Access delta (pure and MySQL)
         run: pnpm access:delta:test
+      - name: Production auth, sender, invite and import wiring (native MySQL)
+        env:
+          ERASURE_WIRING_MYSQL_URL: mysql://root:root@127.0.0.1:3306/erasure_wiring_test
+        run: test -n "$ERASURE_WIRING_MYSQL_URL" && pnpm auth:wiring:contract
