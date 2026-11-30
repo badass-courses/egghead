@@ -1,6 +1,6 @@
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   execute: vi.fn(),
@@ -8,6 +8,18 @@ const mocks = vi.hoisted(() => ({
   currentUser: vi.fn(),
   currentUserFromRequest: vi.fn(),
   anonymousAccess: vi.fn(),
+  entitlementLookup: vi.fn(),
+  evaluateAccess: vi.fn(),
+  stripeAdapter: vi.fn(),
+  railsTransport: vi.fn(),
+}));
+
+vi.mock("../../src/access/evaluate", () => ({
+  readAccessEntitlementsForUser: mocks.entitlementLookup,
+  evaluateContentAccessForUser: mocks.evaluateAccess,
+}));
+vi.mock("../../src/coursebuilder/stripe-provider", () => ({
+  getStripeProvider: mocks.stripeAdapter,
 }));
 
 vi.mock("next/cache", () => ({ cacheLife: vi.fn(), cacheTag: vi.fn() }));
@@ -48,12 +60,24 @@ beforeEach(() => {
   vi.unstubAllEnvs();
   // Match Next's automatic JSX runtime when Vitest uses the classic transform.
   vi.stubGlobal("React", React);
+  // No live Rails client exists in this app. Watch its network transport
+  // rather than inventing a client dependency purely to make a mock pass.
+  vi.stubGlobal("fetch", mocks.railsTransport);
   mocks.currentUser.mockResolvedValue(null);
   mocks.currentUserFromRequest.mockResolvedValue({
     contentAccess: { granted: false, reason: "denied" },
   });
   mocks.anonymousAccess.mockResolvedValue({ canWatch: true });
 });
+
+afterEach(() => vi.unstubAllGlobals());
+
+function expectNoCommerceOrEntitlementReads() {
+  expect(mocks.entitlementLookup).not.toHaveBeenCalled();
+  expect(mocks.evaluateAccess).not.toHaveBeenCalled();
+  expect(mocks.stripeAdapter).not.toHaveBeenCalled();
+  expect(mocks.railsTransport).not.toHaveBeenCalled();
+}
 
 async function playback(fields: JsonFields, courseLinked = false) {
   const lessonRow = {
@@ -134,6 +158,7 @@ for (const viewer of [null, { id: "learner" }, { id: "staff", role: "admin" }]) 
     expect(mocks.currentUserFromRequest).not.toHaveBeenCalled();
     expect(mocks.currentUser).not.toHaveBeenCalled();
     expect(mocks.anonymousAccess).not.toHaveBeenCalled();
+    expectNoCommerceOrEntitlementReads();
   });
 
   it(`free mode does not expose a draft through the public player to ${viewer?.id ?? "anonymous"}`, async () => {
@@ -145,6 +170,7 @@ for (const viewer of [null, { id: "learner" }, { id: "staff", role: "admin" }]) 
     const { html } = await playback({ state: "draft", isProContent: true });
     expect(html).not.toContain("lesson-video");
     expect(html).not.toContain("Sign in or subscribe");
+    expectNoCommerceOrEntitlementReads();
   });
 }
 
@@ -154,6 +180,7 @@ it("free mode bypasses the three-lesson sign-in wall for legacy published free l
   const { html } = await playback({ isProContent: false });
   expect(html).toContain("lesson-video");
   expect(mocks.anonymousAccess).not.toHaveBeenCalled();
+  expectNoCommerceOrEntitlementReads();
 });
 
 for (const value of [undefined, "0", "true"]) {

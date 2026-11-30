@@ -1,12 +1,32 @@
 import * as React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import mysql, { type RowDataPacket } from "mysql2/promise";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
-// Only framework caching and presentation are replaced. Every content reader,
-// publication predicate, join, route handler and MySQL query below is real.
+// Framework cache/request boundaries, auth/progress seams and child UI are
+// replaced. Every content reader, publication predicate, join, route handler
+// and MySQL query is real, as is the retired lesson's player decision.
 vi.mock("next/cache", () => ({ cacheLife: vi.fn(), cacheTag: vi.fn() }));
 vi.mock("next/server", () => ({ connection: vi.fn() }));
-vi.mock("../../src/content/lesson-page", () => ({
+vi.mock("../../src/coursebuilder/current-user", () => ({
+  getCurrentUser: vi.fn(),
+  getCurrentUserFromRequest: vi.fn(),
+}));
+vi.mock("../../src/progress/anonymous-lesson-progress", () => ({
+  ANONYMOUS_LESSON_LIMIT: 3,
+  anonymousLessonAccess: vi.fn(),
+}));
+vi.mock("../../src/content/lesson-html-video", () => ({ LessonHtmlVideo: vi.fn() }));
+vi.mock("../../src/content/lesson-mux-player", () => ({ LessonMuxPlayer: vi.fn() }));
+vi.mock("../../src/progress/lesson-progress-provider", () => ({ LessonProgressProvider: vi.fn() }));
+vi.mock("../../src/content/lesson-progress-read", () => ({ getLessonProgressSnapshot: vi.fn() }));
+vi.mock("../../src/content/lesson-progress-status", () => ({ LessonProgressStatus: vi.fn() }));
+vi.mock("../../src/content/mux-player-context", () => ({ MuxPlayerProvider: vi.fn() }));
+vi.mock("../../src/content/lesson-transcript", () => ({ getLessonVideoTranscript: vi.fn() }));
+vi.mock("../../src/content/lesson-transcript-renderer", () => ({ LessonTranscriptBody: vi.fn() }));
+vi.mock("../../src/content/markdown-content", () => ({ MarkdownContent: vi.fn() }));
+vi.mock("../../src/content/lesson-page", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../src/content/lesson-page")>()),
   LessonAccessExperience: () => null,
   StandaloneLessonPageStatic: () => null,
   LessonEmbedPageStatic: () => null,
@@ -24,6 +44,7 @@ import CollectionEntryPage from "../../src/app/[slug]/[entry]/page";
 import LessonLegacyRedirectPage from "../../src/app/lessons/[slug]/page";
 import LessonEmbedPage from "../../src/app/lessons/[slug]/embed/page";
 import { getLessonById, getLessonBySlug } from "../../src/content/lesson";
+import { LessonPlayerExperience } from "../../src/content/lesson-page";
 import { getCourseBySlug } from "../../src/content/course";
 import { readProFeedLessons, readFeedCourse } from "../../src/feeds/content";
 import { GET as proFeed } from "../../src/app/lessons/pro_feed/route";
@@ -43,6 +64,7 @@ const controlNames = ["published", "missing_state"];
 const ids = [
   ...cases.map(({ name }) => `${prefix}${name}`),
   ...controlNames.map((name) => `${prefix}${name}`),
+  `${prefix}retired`,
   `${prefix}course`,
 ];
 
@@ -71,6 +93,7 @@ describe.skipIf(!testUrl)("free mode publication through real MySQL readers and 
     const rows = [
       { name: "course", fields: { state: "published" }, deleted: false },
       ...cases,
+      { name: "retired", fields: { state: "retired" }, deleted: false },
       { name: "published", fields: { state: "published" }, deleted: false },
       { name: "missing_state", fields: {}, deleted: false },
     ];
@@ -147,6 +170,22 @@ describe.skipIf(!testUrl)("free mode publication through real MySQL readers and 
       expect(await response.text()).not.toContain(`synthetic_${name}`);
     });
   }
+
+  it("retired metadata stays routeable but real playback and member downloads are excluded", async () => {
+    const slug = `${prefix}retired`;
+    const lesson = await getLessonBySlug(slug);
+    expect(lesson?.state).toBe("retired");
+    if (!lesson) throw new Error("Expected routeable retired metadata");
+    expect((await getLessonById(slug))?.state).toBe("retired");
+    expect(renderToStaticMarkup(await LessonPlayerExperience({ lesson }))).toBe("");
+    expect((await readProFeedLessons([])).some((entry) => entry.id === slug)).toBe(false);
+    expect(
+      (await readFeedCourse(courseSlug, "course"))?.lessons.some((entry) => entry.id === slug),
+    ).toBe(false);
+    const response = await proFeed(new Request("https://egghead.io/lessons/pro_feed"));
+    expect(response.status).toBe(200);
+    expect(await response.text()).not.toContain("synthetic_retired");
+  });
 
   it("the published control is present in the actual course, page/embed and anonymous feed", async () => {
     const slug = `${prefix}published`;
