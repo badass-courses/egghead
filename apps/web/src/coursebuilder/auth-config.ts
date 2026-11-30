@@ -7,6 +7,7 @@ import { getEggheadRuntime, isReadOnlyBeta } from "../runtime";
 import { getEnv } from "../env";
 import { claimAnonymousLessonCompletions } from "../progress/anonymous-lesson-progress";
 import { createAuthConfig } from "./auth-config-factory";
+import { getErasureSelfService } from "./self-service-runtime";
 import { getAuthSecret } from "./auth-secret";
 import { isEmailAuthEnabled } from "./email-auth";
 import { isEmailDeliveryEnabled } from "./email-delivery";
@@ -80,6 +81,11 @@ const readOnlyBeta = isReadOnlyBeta();
 export const authConfig = createAuthConfig({
   adapter: readOnlyBeta ? createBetaSessionAdapter(adapter) : adapter,
   providers: getAuthProviders(),
-  ...(readOnlyBeta ? {} : { onSignIn: claimAnonymousProgressOnSignIn }),
+  ...(readOnlyBeta
+    ? {}
+    : {
+        onSignIn: claimAnonymousProgressOnSignIn,
+        onVerifiedEmailSignIn: async (email: string) => getErasureSelfService().complete(email),
+      }),
   secret: authSecret,
 }) satisfies NextAuthConfig;

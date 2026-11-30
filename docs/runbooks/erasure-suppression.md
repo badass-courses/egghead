@@ -1,6 +1,6 @@
 # Erasure suppression after Rails
 
-`egghead_ErasureSuppression` holds HMAC-SHA256 hex digests, their source, and their load time. It contains no addresses. The app never writes this table. Apply `scripts/sql/erasure-suppression.sql` manually; builds and deploys do not apply DDL. The table definitions remain explicit subpaths rather than joining the deployed-schema exports, so schema tools do not mistake this pending manual migration for deployed state. A separate contract checks those definitions against the pending DDL; the live-schema snapshot stays unchanged.
+`egghead_ErasureSuppression` holds HMAC-SHA256 hex digests, their source, load time, sign-in allowance state, and audited lift timestamps. It contains no addresses. The loader appends hashes; the web app can reserve a one-use form allowance and record a verified self-sign-in lift without deleting the row. Apply `scripts/sql/erasure-suppression.sql` manually; builds and deploys do not apply DDL. The table definitions remain explicit subpaths rather than joining the deployed-schema exports, so schema tools do not mistake this pending manual migration for deployed state. A separate contract checks those definitions against the pending DDL; the live-schema snapshot stays unchanged.
 
 ## Runtime policy
 
@@ -8,20 +8,28 @@ Lease the existing Rails key into `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY` for bot
 
 Normalization matches Ruby's default `String#strip.downcase`: strip ASCII whitespace and NUL, preserve non-ASCII whitespace, then apply non-contextual Unicode lowercase. This is not JavaScript `trim()` or a new email canonicalization rule. The digest and predicate use async Web Crypto in Node and Edge. Await their results; token and import tests cover both true and false results. Each checker imports its non-extractable HMAC key once per key configuration.
 
-| Condition              | Imports                                                                                                    | Mail                                     |
-| ---------------------- | ---------------------------------------------------------------------------------------------------------- | ---------------------------------------- |
-| Hash matches           | Skip progress/feed rows; refuse access run; block cold recovery                                            | Refuse delivery and verification tokens  |
-| Key missing or empty   | Import no new rows                                                                                         | Allow and warn without an address or key |
-| Table/lookup fails     | Stop before writes                                                                                         | Stop, do not silently allow              |
-| Import address missing | Progress/cold skip or refuse; access retains unresolved-identity holds and checks current target addresses | Not a supported recipient                |
+| Condition              | Imports                                                                                                    | Mail                                                                                |
+| ---------------------- | ---------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Active hash matches    | Skip progress/feed rows; refuse access run; block cold recovery                                            | Refuse delivery and verification tokens, except the one form-scoped allowance below |
+| Hash is lifted         | Normal import rules apply                                                                                  | Normal mail rules apply                                                             |
+| Key missing or empty   | Import no new rows                                                                                         | Allow and warn without an address or key                                            |
+| Table/lookup fails     | Stop before writes                                                                                         | Stop, do not silently allow                                                         |
+| Import address missing | Progress/cold skip or refuse; access retains unresolved-identity holds and checks current target addresses | Not a supported recipient                                                           |
 
-Missing-key mail deliberately fails open so a configuration error cannot break everyone's login links. This is degraded operation, not proof that suppression works. A configured key with an unavailable table fails closed. Deploy only after DDL, load, readback, and key verification.
+Missing-key mail deliberately fails open so a configuration error cannot break everyone's login links. This is degraded operation, not proof that suppression works. A configured key with an unavailable table fails closed. **The self-service follow-up must merge and be deployed before the suppression list is loaded.** Before enabling the list, Lockjaw verifies the matching manual DDL, both lift-aware app versions, the unchanged key, and load/readback. An automatic preview build is not a live load or a live behavior proof.
 
 ### Sign-in and re-registration
 
-Suppressed addresses cannot receive magic links or create new verification tokens. **They cannot sign in by magic link**, even when registration is allowed. This follows the existing suppression of all mail, but needs a product decision alongside re-registration policy.
+Re-registration is allowed, as in Rails. **Leave `EGGHEAD_ERASURE_BLOCK_REGISTRATION` off.** A stranger typing an erased person's address must not restart ordinary mail. The approved own-form flow has two steps:
 
-`EGGHEAD_ERASURE_BLOCK_REGISTRATION` defaults to false. User lookup and creation remain unchanged unless the switch is exactly `true`. Enabling it also refuses the adapter's `getUserByEmail` and `findOrCreateUser` for suppressed addresses. Missing-key behavior still fails open and warns. Recommendation: leave this switch off until the owner approves a registration ban. It does not control mail suppression.
+1. The validated `signInWithEmail` server action reserves an allowance for an active suppressed address, valid for 15 minutes. An atomic conditional update limits reservations to one per address per rolling 24 hours, whether or not the email is opened. Repeated attempts send nothing and show the normal check-your-email screen. Missing-key mail retains the existing degraded fail-open policy.
+2. Only that form request receives an in-memory capability bound to its nonce. Its private Auth.js instance can claim the allowance and insert exactly one verification token in one transaction, then send exactly one verification email. The link also expires after 15 minutes. Auth.js normally runs token persistence and provider delivery concurrently; the capability memoizes the same token operation and waits for persistence before delivery. No nonce or capability is sent to the browser or put in the URL.
+
+The generic token adapter, public Auth.js email endpoint, invites, lifecycle mail, broadcasts and imports never consult or consume the allowance. They remain blocked while the entry is active. The allowance is **not** an address-wide suppression bypass.
+
+Only Auth.js's completed email sign-in callback, after verifying and consuming the link, sets `liftedAt` and `liftedSource = 'self sign-in'`. Its `verificationRequest` callback cannot lift. The row, original source and load timestamp remain. A structured `erasure_suppression_lifted` log contains only time and source, no address, hash, token or nonce. Replayed or invalid links do not add a lift. All subsequent mail/import lookups ignore lifted rows; existing import snapshots remain conservative until the next run or batch.
+
+State model: `suppressed → allowance → link_pending → lifted`. Allowance expiry returns to suppression but does not reset the daily quota. Token-insert failure rolls back its claim; delivery failure does not authorize another email that day. The builder currently exposes Egghead OAuth rather than its own email-entry form and gets no allowance path; its normal mail lookup still respects lifts.
 
 ## Audited paths
 
@@ -62,7 +70,7 @@ Do not run these steps during implementation. An approved operator owns the live
 
    Record the count and canonical-file SHA256. Compare the count with the fresh read-only Rails export. Investigate differences; a historical count is not freshness proof.
 
-4. Apply `scripts/sql/erasure-suppression.sql` manually to the approved target after review. Verify the schema separately. Do not use production `drizzle push`.
+4. **Do not load until the self-service follow-up has merged and both app versions are deployed.** Inspect the approved target's columns. For a new table apply `scripts/sql/erasure-suppression.sql` manually. For a table already created from PR 88's original three-column DDL, apply the separate additive `scripts/sql/erasure-self-service.sql` instead. Do not apply both scripts to a new table or rerun an ALTER whose columns already exist. Verify all six allowance/lift columns separately. Do not use production `drizzle push`.
 5. Lease the target `DATABASE_URL` into a fresh process, separate from the Rails export environment. Set the actual `EGGHEAD_RUNTIME`; beta also needs `EGGHEAD_BETA_DB_APPROVED=true`. Do not change runtimes to bypass guards.
 6. After explicit load approval:
 
@@ -77,7 +85,7 @@ Do not run these steps during implementation. An approved operator owns the live
    The loader preserves the target allowlist and database confirmation. Its separately approved maintenance connection writes only the suppression table, including on application beta. It does not enable commerce writes. An explicit `EGGHEAD_DB_READ_ONLY=true` still refuses the load. Inserts and readback run in one transaction, in serial batches of 500. Duplicates retain their source/date. The loader never deletes rows or treats omissions as unsuppression.
 
 7. Require the committed loader receipt with matching digest and verified count. Reruns are idempotent. Lease the same existing key into both apps and import jobs. Privately verify Ruby/Node digest agreement with an invented known-answer address; do not print a key or real address, or send live mail as a probe.
-8. Before stopping Rails, repeat export and append-only load after intervening erasures. Rails-off waits on a fresh final sync, verified keys, and the sign-in policy decision. Future erasures must append the same normalized HMAC through an approved privacy workflow. This change adds no public erasure endpoint.
+8. Before stopping Rails, repeat export and append-only load after intervening erasures. Rails-off waits on a fresh final sync, verified keys, and the deployed two-step self-sign-in behavior. Future erasures must append the same normalized HMAC through an approved privacy workflow; a new erasure after a lift must explicitly clear the lift and allowance fields. Ordinary idempotent snapshot loads preserve lifts and never reactivate an address just because its old Rails hash is still present. This change adds no public erasure endpoint.
 
 ## Fresh feed-token export after this change
 
@@ -99,4 +107,4 @@ Offline exporter verification: `ruby scripts/rails-export-feed-tokens.test.rb` u
 
 ## Rollback
 
-Keep the table and every hash. Never delete privacy tombstones to roll back code. If deployment fails, revert the app commit, pause Rails imports, and retain Rails enforcement until the replacement is verified. Disable the optional registration switch independently if unapproved. Removing the HMAC key is not rollback: it deliberately makes mail fail open.
+Keep the table and every hash. Never delete privacy tombstones to roll back code. If deployment fails, revert the app commit, pause Rails imports, and retain Rails enforcement until the replacement is verified. Keep the registration switch off. Do not roll back to the earlier all-magic-links-blocked behavior while the list is active; pause the load or coordinate an approved privacy-safe rollback first. Removing the HMAC key is not rollback: it deliberately makes mail fail open.

@@ -8,6 +8,7 @@ import { z } from "zod";
 import { isEmailAuthConfigured, isGithubAuthConfigured } from "../../coursebuilder/auth-config";
 import { getCurrentUserFromRequest } from "../../coursebuilder/current-user";
 import { signIn, signOut } from "../../server/auth";
+import { signInFromOwnForm } from "../../server/self-service-sign-in";
 import { LoginErrorAlert } from "./login-error";
 
 type LoginSearchParams = {
@@ -113,7 +114,7 @@ async function signInWithEmail(callbackUrl: string, formData: FormData) {
   signInForm.set("email", email.data);
   signInForm.set("redirectTo", returnPath);
 
-  await signIn("postmark", signInForm);
+  await signInFromOwnForm({ email: email.data, form: signInForm });
 }
 
 async function signOutOfEgghead() {
