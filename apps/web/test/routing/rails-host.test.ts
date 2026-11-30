@@ -155,6 +155,29 @@ void test("the short-link edge serves only reviewed public targets and never for
   assert.equal(proxy(request(path)).status, 410, "origin has no private store");
 });
 
+void test("short links use Host even when the request URL names another host", async () => {
+  let lookups = 0;
+  const store = {
+    lookupPublicTarget: async () => {
+      lookups += 1;
+      return "https://egghead.io/lessons/sample";
+    },
+  };
+  const nonLegacy = new Request("https://app.egghead.io/s/abc123", {
+    headers: { host: "beta.egghead.io" },
+  });
+  assert.equal(await serveLegacyShortLink(nonLegacy, store), undefined);
+  assert.equal(lookups, 0);
+
+  const legacy = new Request("https://beta.egghead.io/s/abc123", {
+    headers: { host: legacyHost },
+  });
+  const response = await serveLegacyShortLink(legacy, store);
+  assert.equal(response?.status, 301);
+  assert.equal(response.headers.get("location"), "https://egghead.io/lessons/sample");
+  assert.equal(lookups, 1);
+});
+
 void test("short-link misses and unapproved or credential-bearing targets are 410", async () => {
   const rejected = [
     undefined,

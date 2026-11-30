@@ -1,6 +1,8 @@
 // Edge adapter: bind `lookupPublicTarget` to the privately reviewed corpus.
 // Route validation narrows what that corpus can redirect to; it cannot decide
 // whether a particular content record or an external page is public.
+import { isRailsHost } from "./rails-host";
+
 export type LegacyShortLinkStore = {
   lookupPublicTarget(code: string): Promise<unknown>;
   allowedOffsiteTargets?: ReadonlySet<string>;
@@ -39,7 +41,7 @@ export async function serveLegacyShortLink(
   store: LegacyShortLinkStore,
 ): Promise<Response | undefined> {
   const url = new URL(request.url);
-  if (url.hostname !== "app.egghead.io") return undefined;
+  if (!isRailsHost(request)) return undefined;
   const code = SHORT_LINK_PATH.exec(url.pathname)?.[1];
   if (!code) return undefined;
   if (request.method !== "GET" && request.method !== "HEAD") {
