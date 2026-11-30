@@ -45,10 +45,10 @@ const check = createSuppressionCheck({
   contains: async (hmac) => hashes.has(hmac),
 });
 
-void test("Rails known-answer HMAC agrees with independent openssl fixture", () => {
-  assert.equal(suppressionHmac(" \tERASED@EXAMPLE.TEST\r\n\0", key), expected);
-  assert.equal(isSuppressedEmail(address, { key, hashes }), true);
-  assert.equal(isSuppressedEmail("other@example.test", { key, hashes }), false);
+void test("Rails known-answer HMAC agrees with independent openssl fixture", async () => {
+  assert.equal(await suppressionHmac(" \tERASED@EXAMPLE.TEST\r\n\0", key), expected);
+  assert.equal(await isSuppressedEmail(address, { key, hashes }), true);
+  assert.equal(await isSuppressedEmail("other@example.test", { key, hashes }), false);
 });
 void test("Ruby strip does not remove NBSP/BOM; downcase is not contextual", () => {
   assert.equal(normalizeSuppressionEmail("\0 \tABC@EXAMPLE.TEST\v\f\r\n"), "abc@example.test");
@@ -212,6 +212,23 @@ void test("progress import skips erased user before identity reads or writes", a
   });
   assert.equal(receipt.rows.inserted, 0);
   assert.equal(receipt.rows.updated, 0);
+  // An unsuppressed async result must reach identity matching, not be mistaken
+  // for a truthy Promise and silently skipped.
+  await assert.rejects(
+    importProgressBatch({
+      db,
+      catalog,
+      receipt,
+      unmapped: new UnmappedContentTally(),
+      apply: true,
+      now,
+      isSuppressed: check,
+      users: [
+        { railsUserId: 2, email: "kept@example.test", lastActiveAt: now, lessons: [], series: [] },
+      ],
+    }),
+    /No DB read\/write should occur/,
+  );
 });
 void test("published CourseBuilder verification URL cannot mint a magic-link token for an erased address", async () => {
   let minted = 0;
@@ -233,6 +250,13 @@ void test("published CourseBuilder verification URL cannot mint a magic-link tok
     /erasure_suppression/,
   );
   assert.equal(minted, 0);
+});
+void test("token guard awaits async HMAC results: refuse erased and allow unsuppressed", async () => {
+  const mint = guardVerificationToken(check, async (token) => token);
+  await assert.rejects(mint({ identifier: address }), /erasure_suppression/);
+  assert.deepEqual(await mint({ identifier: "kept@example.test" }), {
+    identifier: "kept@example.test",
+  });
 });
 void test("registration stays allowed by default; optional switch refuses erased identities", async () => {
   let registrations = 0;

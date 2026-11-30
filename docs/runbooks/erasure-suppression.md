@@ -6,7 +6,7 @@
 
 Lease the existing Rails key into `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY` for both apps and every import process. Preserve its bytes. A replacement key would not match existing hashes.
 
-Normalization matches Ruby's default `String#strip.downcase`: strip ASCII whitespace and NUL, preserve non-ASCII whitespace, then apply non-contextual Unicode lowercase. This is not JavaScript `trim()` or a new email canonicalization rule.
+Normalization matches Ruby's default `String#strip.downcase`: strip ASCII whitespace and NUL, preserve non-ASCII whitespace, then apply non-contextual Unicode lowercase. This is not JavaScript `trim()` or a new email canonicalization rule. The digest and predicate use async Web Crypto in Node and Edge. Await their results; token and import tests cover both true and false results. Each checker imports its non-extractable HMAC key once per key configuration.
 
 | Condition              | Imports                                                                                                    | Mail                                     |
 | ---------------------- | ---------------------------------------------------------------------------------------------------------- | ---------------------------------------- |

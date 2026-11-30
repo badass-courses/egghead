@@ -1,5 +1,3 @@
-import { createHmac } from "node:crypto";
-
 export type SuppressionCheck = (email: string) => Promise<boolean>;
 export type SuppressionPurpose = "import" | "send";
 
@@ -16,17 +14,39 @@ export function normalizeSuppressionEmail(email: string): string {
   return Array.from(email.slice(start, end), (char) => char.toLowerCase()).join("");
 }
 
-export function suppressionHmac(email: string, key: string): string {
+function importHmacKey(key: string): Promise<CryptoKey> {
   if (!key) throw new Error("Erasure suppression key is missing");
-  return createHmac("sha256", key).update(normalizeSuppressionEmail(email), "utf8").digest("hex");
+  return crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(key),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+}
+
+async function digestEmail(email: string, key: Promise<CryptoKey>): Promise<string> {
+  const bytes = await crypto.subtle.sign(
+    "HMAC",
+    await key,
+    new TextEncoder().encode(normalizeSuppressionEmail(email)),
+  );
+  return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/** Web Crypto works in both Node and Edge routes. No Node-only module may be
+ * imported here: the builder DB adapter is also used by Edge OpenGraph routes.
+ */
+export async function suppressionHmac(email: string, key: string): Promise<string> {
+  return digestEmail(email, importHmacKey(key));
 }
 
 /** Pure membership predicate. Neither the key nor the email leaves this function. */
-export function isSuppressedEmail(
+export async function isSuppressedEmail(
   email: string,
   input: { key: string; hashes: ReadonlySet<string> },
 ) {
-  return input.hashes.has(suppressionHmac(email, input.key));
+  return input.hashes.has(await suppressionHmac(email, input.key));
 }
 
 /** Only missing configuration fails open for sends, preserving login links.
@@ -39,6 +59,8 @@ export function createSuppressionCheck(input: {
   contains: (hmac: string) => Promise<boolean>;
   warn?: (message: string) => void;
 }): SuppressionCheck {
+  // Import the key once per checker/configuration, not once per Rails row.
+  let cachedKey: { raw: string; imported: Promise<CryptoKey> } | undefined;
   return async (email) => {
     const key = input.key();
     if (!key) {
@@ -47,7 +69,8 @@ export function createSuppressionCheck(input: {
       }
       return input.purpose === "import";
     }
-    return input.contains(suppressionHmac(email, key));
+    if (cachedKey?.raw !== key) cachedKey = { raw: key, imported: importHmacKey(key) };
+    return input.contains(await digestEmail(email, cachedKey.imported));
   };
 }
 
