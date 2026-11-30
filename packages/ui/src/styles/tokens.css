@@ -27,6 +27,8 @@
   --color-cream: #fdf8ec;
   --color-navy: #16222f;
   --color-rust: #a05040;
+  /* rust for small text: AA (4.5:1) on surfaces in both themes */
+  --color-rust-text: #a05040;
   --color-surface: #fbf3e0;
   --color-well: #f6edd8;
   --color-border: #eadfc2;
@@ -178,6 +180,7 @@
     --color-cream: #f2ead8;
     --color-navy: #1e2a38;
     --color-rust: #c2664e;
+    --color-rust-text: #e5957c;
     --color-surface: #22303f;
     --color-well: #101926;
     --color-border: #2a3a4f;

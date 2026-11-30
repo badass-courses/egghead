@@ -17,6 +17,7 @@ import {
 import { SearchInstructorFilter } from "./search-instructor-filter";
 import { searchHref } from "./search-href";
 import { SearchPaginationLabel } from "./search-pagination-label";
+import { SearchResultCard } from "./search-result-card";
 import { SearchTypeFilter } from "./search-type-filter";
 
 type SearchPageProps = {
@@ -130,13 +131,7 @@ function SearchResults({
         >
           {results.map((result) => (
             <li data-search-result-type={result.type} key={result.id}>
-              <a href={result.href}>
-                <span className="egghead-search-type">{result.type}</span>
-                <span className="egghead-search-title">{result.title}</span>
-                {result.description ? (
-                  <span className="egghead-search-description">{result.description}</span>
-                ) : null}
-              </a>
+              <SearchResultCard result={result} />
             </li>
           ))}
         </ol>

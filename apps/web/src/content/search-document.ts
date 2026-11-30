@@ -61,9 +61,18 @@ export type SearchIndexDocument = {
 };
 
 // Read-only shape of content_production; it is not the migration write schema.
+// Display-only fields are typed `unknown` because Rails-era rows are not uniform;
+// readers narrow them before use.
 export type LegacySearchIndexDocument = {
+  _tags?: unknown;
+  access_state?: unknown;
+  belongs_to_resource_slug?: unknown;
+  belongs_to_resource_title?: unknown;
   description?: string;
+  duration?: unknown;
   id: string;
+  instructor?: unknown;
+  instructor_avatar_url?: unknown;
   instructor_name?: string;
   path: string;
   slug: string;

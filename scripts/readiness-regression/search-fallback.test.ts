@@ -74,6 +74,11 @@ const sqlResults = [
     slug: "search-fallback-post",
     description: "A synthetic result from the SQL catalog.",
     href: "/search-fallback-post",
+    instructor: null,
+    course: null,
+    tags: [],
+    durationSeconds: null,
+    free: false,
   },
 ] satisfies SearchResult[];
 
