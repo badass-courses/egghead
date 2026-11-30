@@ -1,5 +1,5 @@
 import { createSuppressionCheck, type SuppressionPurpose } from "@egghead/core/erasure-suppression";
-import { eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import type { Connection, RowDataPacket } from "mysql2/promise";
 import { erasureSuppression } from "../db/erasure-suppression";
 
@@ -14,13 +14,14 @@ export function runtimeSuppressionCheck(purpose: SuppressionPurpose) {
         snapshot ??= getEggheadDatabase()
           .select({ hmac: erasureSuppression.hmac })
           .from(erasureSuppression)
+          .where(isNull(erasureSuppression.liftedAt))
           .then((rows) => new Set(rows.map((row) => row.hmac)));
         return (await snapshot).has(hmac);
       }
       const rows = await getEggheadDatabase()
         .select({ hmac: erasureSuppression.hmac })
         .from(erasureSuppression)
-        .where(eq(erasureSuppression.hmac, hmac))
+        .where(and(eq(erasureSuppression.hmac, hmac), isNull(erasureSuppression.liftedAt)))
         .limit(1);
       return rows.length > 0;
     },
@@ -35,7 +36,7 @@ export function mysqlSuppressionLookup(db: Pick<Connection, "execute">) {
     if (!process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]) return true;
     snapshot ??= db
       .execute<Array<RowDataPacket & { hmac: string }>>(
-        "SELECT hmac FROM egghead_ErasureSuppression",
+        "SELECT hmac FROM egghead_ErasureSuppression WHERE liftedAt IS NULL",
       )
       .then(([rows]) => new Set(rows.map((row) => row.hmac)));
     return (await snapshot).has(hmac);

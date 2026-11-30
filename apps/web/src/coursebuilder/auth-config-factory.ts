@@ -7,6 +7,7 @@ type CreateAuthConfigOptions = {
   adapter: Adapter;
   providers: NextAuthConfig["providers"];
   onSignIn?: (userId: string) => Promise<void>;
+  onVerifiedEmailSignIn?: (email: string) => Promise<void>;
   secret?: string | undefined;
 };
 
@@ -20,6 +21,7 @@ export function createAuthConfig({
   adapter,
   providers,
   onSignIn,
+  onVerifiedEmailSignIn,
   secret,
 }: CreateAuthConfigOptions) {
   return {
@@ -37,7 +39,12 @@ export function createAuthConfig({
        * linked GitHub id. Without that link there is nothing safe to match
        * or create, so the user gets a specific `/login` message.
        */
-      signIn: async ({ account, profile }) => {
+      signIn: async ({ account, profile, user, email }) => {
+        // Auth.js calls this branch only AFTER consuming and verifying the link.
+        // Its initial token-request callback has verificationRequest=true.
+        if (account?.type === "email" && email?.verificationRequest !== true && user.email) {
+          await onVerifiedEmailSignIn?.(user.email);
+        }
         if (account?.provider !== "github" || profile?.email) return true;
 
         const linkedUser = await adapter.getUserByAccount?.({

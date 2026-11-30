@@ -2613,6 +2613,136 @@ void describe(
       });
     }
 
+    async function selfServiceFixture() {
+      await resetToJuly();
+      const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+      assert.ok(key);
+      const email = "self-sign-in-fixture@example.test";
+      const hmac = await suppressionHmac(email, key);
+      await query("INSERT INTO egghead_ErasureSuppression (hmac, source) VALUES (?, 'fixture')", [
+        hmac,
+      ]);
+      await query(
+        "CREATE TABLE IF NOT EXISTS egghead_VerificationToken (identifier varchar(255) NOT NULL, token varchar(255) NOT NULL, expires timestamp NOT NULL, createdAt timestamp(3) DEFAULT CURRENT_TIMESTAMP(3), PRIMARY KEY(identifier, token))",
+      );
+      await query("DELETE FROM egghead_VerificationToken WHERE identifier = ?", [email]);
+      const { createMysqlSelfServiceStore } =
+        await import("../apps/web/src/db/erasure-self-service");
+      return {
+        repository: createMysqlSelfServiceStore(db),
+        email,
+        hmac,
+        key,
+        at: new Date(NOW_MS),
+        expiresAt: new Date(NOW_MS + 900_000),
+        rateLimitBefore: new Date(NOW_MS - 86_400_000),
+        nonce: "synthetic-request-capability",
+      };
+    }
+    void test("self sign-in allowance quota is atomic and an expired allowance does not reset the daily limit", async () => {
+      const f = await selfServiceFixture();
+      const results = await Promise.all(
+        Array.from({ length: 8 }, (_, index) =>
+          f.repository.reserve({ ...f, nonce: `synthetic-${index}` }),
+        ),
+      );
+      assert.equal(results.filter((value) => value === "reserved").length, 1);
+      assert.equal(results.filter((value) => value === "limited").length, 7);
+      assert.equal(
+        await f.repository.reserve({
+          ...f,
+          at: f.expiresAt,
+          rateLimitBefore: new Date(f.expiresAt.getTime() - 86_400_000),
+        }),
+        "limited",
+      );
+      assert.equal(
+        await f.repository.reserve({
+          ...f,
+          at: new Date(NOW_MS + 86_400_000),
+          expiresAt: new Date(NOW_MS + 87_300_000),
+          rateLimitBefore: f.at,
+        }),
+        "reserved",
+      );
+    });
+    void test("self sign-in token claim and insert are atomic and reject a second token", async () => {
+      const f = await selfServiceFixture();
+      assert.equal(await f.repository.reserve(f), "reserved");
+      const results = await Promise.allSettled(
+        ["one", "two"].map((token) =>
+          f.repository.createToken({
+            ...f,
+            token: { identifier: f.email, token, expires: f.expiresAt },
+          }),
+        ),
+      );
+      assert.equal(results.filter((value) => value.status === "fulfilled").length, 1);
+      assert.equal(
+        (await query("SELECT token FROM egghead_VerificationToken WHERE identifier = ?", [f.email]))
+          .length,
+        1,
+      );
+    });
+    void test("a failed token insert rolls back its allowance claim; expiry refuses all token writes", async () => {
+      const f = await selfServiceFixture();
+      assert.equal(await f.repository.reserve(f), "reserved");
+      const token = { identifier: f.email, token: "synthetic-collision", expires: f.expiresAt };
+      await query(
+        "INSERT INTO egghead_VerificationToken (identifier, token, expires) VALUES (?, ?, ?)",
+        [f.email, token.token, token.expires],
+      );
+      await assert.rejects(f.repository.createToken({ ...f, token }));
+      assert.equal(
+        (
+          await query("SELECT selfSignInTokenHash FROM egghead_ErasureSuppression WHERE hmac = ?", [
+            f.hmac,
+          ])
+        )[0]?.["selfSignInTokenHash"],
+        null,
+      );
+      await assert.rejects(
+        f.repository.createToken({ ...f, at: f.expiresAt, token: { ...token, token: "expired" } }),
+        /allowance unavailable/,
+      );
+      assert.equal(
+        (await query("SELECT token FROM egghead_VerificationToken WHERE identifier = ?", [f.email]))
+          .length,
+        1,
+      );
+    });
+    void test("verified self sign-in keeps the suppression audit row but all fresh lookups ignore its lift", async () => {
+      const f = await selfServiceFixture();
+      const { mysqlSuppressionCheck, runtimeSuppressionCheck } =
+        await import("../apps/web/src/access/erasure-suppression");
+      const { createErasureSelfService } =
+        await import("../apps/web/src/coursebuilder/erasure-self-service");
+      assert.equal(await mysqlSuppressionCheck(docker.getEggheadMysqlPool())(f.email), true);
+      const logs: object[] = [];
+      const service = createErasureSelfService({
+        store: f.repository,
+        key: () => f.key,
+        nonce: () => f.nonce,
+        now: () => f.at,
+        log: (event) => logs.push(event),
+      });
+      await service.complete(f.email);
+      await service.complete(f.email);
+      const rows = await query(
+        "SELECT hmac, source, liftedAt, liftedSource FROM egghead_ErasureSuppression WHERE hmac = ?",
+        [f.hmac],
+      );
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0]?.["source"], "fixture");
+      assert.equal(rows[0]?.["liftedSource"], "self sign-in");
+      assert.ok(rows[0]?.["liftedAt"]);
+      assert.equal(logs.length, 1);
+      assert.ok(!JSON.stringify(logs).includes(f.email) && !JSON.stringify(logs).includes(f.hmac));
+      assert.equal(await mysqlSuppressionCheck(docker.getEggheadMysqlPool())(f.email), false);
+      assert.equal(await runtimeSuppressionCheck("send")(f.email), false);
+      assert.equal(await runtimeSuppressionCheck("import")(f.email), false);
+    });
+
     void test("dry run reads July state through the adapter and plans the matrix without writing", async () => {
       await resetToJuly();
       const countBefore = await query(
