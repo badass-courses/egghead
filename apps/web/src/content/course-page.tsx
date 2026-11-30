@@ -1,4 +1,5 @@
 import Image from "next/image";
+import { isEggheadFreeMode } from "../free-mode";
 import { Suspense, type ReactNode } from "react";
 import { Container } from "@egghead/ui/container";
 import { ResourceListLabel } from "@egghead/ui/resource-list";
@@ -60,10 +61,13 @@ export async function CoursePageStatic({
       <div className="egghead-collection-lesson-layout">
         <div className="egghead-collection-lesson-main">
           <Stack gap="loose">
-            <div className="grid gap-3" data-course-access={course.access}>
+            <div
+              className="grid gap-3"
+              data-course-access={isEggheadFreeMode() ? "free" : course.access}
+            >
               <SectionHeader
                 description={course.description}
-                eyebrow={`Course / ${course.access === "free" ? "Free" : "Pro"}`}
+                eyebrow={`Course / ${isEggheadFreeMode() || course.access === "free" ? "Free" : "Pro"}`}
                 title={course.title}
               />
               <CourseInstructor

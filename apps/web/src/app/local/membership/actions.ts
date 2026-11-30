@@ -2,6 +2,7 @@
 
 import { resolveCheckoutPrice } from "@coursebuilder/commerce/resolve-checkout-price";
 import { headers } from "next/headers";
+import { isEggheadFreeMode } from "../../../free-mode";
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
@@ -25,6 +26,7 @@ async function localOrigin() {
 }
 
 export async function checkoutMembership(data: FormData) {
+  if (isEggheadFreeMode()) redirect("/courses");
   const origin = await localOrigin();
   const priceId = z.string().min(1).parse(data.get("priceId"));
   const returnPath = z

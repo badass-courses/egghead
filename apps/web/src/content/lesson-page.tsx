@@ -1,4 +1,5 @@
 import { headers } from "next/headers";
+import { freeModeLessonAccess, isEggheadFreeMode } from "../free-mode";
 import Link from "next/link";
 import { cache, Suspense, type ReactNode } from "react";
 import { Container } from "@egghead/ui/container";
@@ -102,7 +103,7 @@ function LessonAccessFallback({ lesson }: { lesson: LessonForPage }) {
 
       <LessonFacts
         accessReason="pending"
-        accessRequired={lessonRequiresAccess(lesson)}
+        accessRequired={!freeModeLessonAccess(lesson.state) && lessonRequiresAccess(lesson)}
         lesson={lesson}
       />
     </>
@@ -113,6 +114,16 @@ function LessonAccessFallback({ lesson }: { lesson: LessonForPage }) {
    separate dynamic islands (so the page can place them apart), but they
    share this cached lookup instead of fetching the user twice. */
 const resolveLessonAccess = cache(async (lesson: LessonForPage) => {
+  // Resolve before session, entitlements and the anonymous three-lesson cap.
+  // Public readers still filter publication/visibility before reaching this player.
+  if (freeModeLessonAccess(lesson.state)) {
+    return {
+      accessGranted: true,
+      accessReason: "free",
+      accessRequired: false,
+      anonymousLimitReached: false,
+    };
+  }
   const accessRequired = lessonRequiresAccess(lesson);
 
   if (accessRequired) {
@@ -143,6 +154,9 @@ const resolveLessonAccess = cache(async (lesson: LessonForPage) => {
 });
 
 export async function LessonPlayerExperience({ lesson }: { lesson: LessonForPage }) {
+  // Defence in depth: free mode never opens non-published rows. Staff previews
+  // remain in the authenticated builder, not this public player.
+  if (isEggheadFreeMode() && !freeModeLessonAccess(lesson.state)) return null;
   const { accessGranted, accessRequired, anonymousLimitReached } =
     await resolveLessonAccess(lesson);
   const videoUrl = lesson.videoHlsUrl ?? lesson.videoDashUrl;
@@ -397,7 +411,7 @@ export async function CourseLessonPageStatic({
             fallback={
               <LessonFacts
                 accessReason="pending"
-                accessRequired={lessonRequiresAccess(lesson)}
+                accessRequired={!freeModeLessonAccess(lesson.state) && lessonRequiresAccess(lesson)}
                 lesson={lesson}
               />
             }

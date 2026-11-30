@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { isEggheadFreeMode } from "../../free-mode";
 import { redirect } from "next/navigation";
 import { connection } from "next/server";
 import { Suspense } from "react";
@@ -155,6 +156,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
 }
 
 export default function PricingPage(props: PricingProps) {
+  if (isEggheadFreeMode()) redirect("/courses");
   return (
     <Container
       as="main"

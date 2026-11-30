@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { headers } from "next/headers";
 import Link from "next/link";
+import { isEggheadFreeMode } from "../../free-mode";
 import { notFound, redirect } from "next/navigation";
 import { Suspense } from "react";
 import { Button } from "@egghead/ui/button";
@@ -153,8 +154,9 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
   const hasLibraryMembership = profile.learningAccess.libraryWide;
   const hasIncludedCourses = profile.learningAccess.courseSpecific.length > 0;
   const staffAccount = staffAccountPresentation(currentUser.role);
-  const membershipDescription =
-    !hasLibraryMembership && staffAccount
+  const membershipDescription = isEggheadFreeMode()
+    ? "The full egghead library is free to watch. Sign-in is optional."
+    : !hasLibraryMembership && staffAccount
       ? staffAccount.description
       : teammateMembership
         ? `You have ${teamAccessLabel(teammateMembership.productName).toLowerCase()} through a team account.`
@@ -357,7 +359,7 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                   {staffAccount.actionLabel}
                 </a>
               </div>
-            ) : !hasLibraryMembership ? (
+            ) : !hasLibraryMembership && !isEggheadFreeMode() ? (
               <div className="grid justify-items-stretch gap-3 md:justify-items-center">
                 <Link
                   className="press inline-flex w-full items-center justify-center rounded-xl border border-yolk-shadow/40 bg-yolk-grad px-7 pt-[15px] pb-[13px] text-base font-extrabold text-yolk-foreground shadow-btn hover:shadow-btn-hover md:min-w-44"

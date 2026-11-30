@@ -58,9 +58,22 @@ const requestFor = (host: string, path: string, method = "GET") =>
   });
 
 describe("member feed host isolation", () => {
-  beforeEach(() => vi.clearAllMocks());
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.unstubAllEnvs();
+  });
 
   for (const route of routes) {
+    it(`${route.path} allows anonymous downloads in free mode without token or membership reads`, async () => {
+      vi.stubEnv("EGGHEAD_FREE_MODE", "1");
+      const response = await route.get(new Request(`https://egghead.io${route.path}`));
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe(`<rss>${route.xml}</rss>`);
+      expect(authenticateFeedRequest).not.toHaveBeenCalled();
+      // Preserve private caching even when old URLs still carry credentials.
+      expect(response.headers.get("cache-control")).toBe("private, max-age=900");
+    });
+
     it(`${route.path} retires only the legacy host before auth, connection or rendering`, async () => {
       await Promise.all(
         ["GET", "HEAD"].map(async (method) => {

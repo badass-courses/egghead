@@ -1,6 +1,7 @@
 "use server";
 
 import { headers } from "next/headers";
+import { isEggheadFreeMode } from "../../free-mode";
 import { redirect } from "next/navigation";
 import { getCurrentUser } from "../../coursebuilder/current-user";
 import { safeErrorSummary } from "../../subscriptions/alerts";
@@ -8,6 +9,7 @@ import { createMembershipCheckout } from "../../subscriptions/checkout";
 import { parseCheckoutSelection } from "../../subscriptions/checkout-selection";
 
 export async function startSubscriptionCheckout(formData: FormData) {
+  if (isEggheadFreeMode()) redirect("/courses");
   const user = await getCurrentUser();
   if (!user?.id) redirect("/login?callbackUrl=/pricing");
   if (!user.email) redirect("/pricing?error=missing-email");
