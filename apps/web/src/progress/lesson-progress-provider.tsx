@@ -21,12 +21,12 @@ export type LessonProgressFeedback =
   | { status: "completed"; message: "Lesson marked as watched" }
   | {
       status: "anonymous_completed";
-      message: "Lesson watched. Sign in to keep your progress.";
+      message: "Lesson watched." | "Lesson watched. Sign in to keep your progress.";
     }
   | { status: "uncompleted"; message: "Lesson marked as unwatched" }
   | {
       status: "authentication_required" | "anonymous_limit_reached";
-      message: "Sign in to keep learning";
+      message: "Sign in to keep learning" | null;
     }
   | { status: "invalid_resource"; message: "This lesson could not be marked as watched" }
   | { status: "failed"; message: "Lesson progress could not be saved" }
@@ -65,9 +65,10 @@ function applyCompletionIntent(
   return next;
 }
 
-function feedbackForResult(
+export function feedbackForResult(
   result: SetLessonCompletionResult,
   completed: boolean,
+  freeMode = false,
 ): LessonProgressFeedback {
   switch (result.status) {
     case "saved":
@@ -77,7 +78,7 @@ function feedbackForResult(
     case "anonymous_saved":
       return {
         status: "anonymous_completed",
-        message: "Lesson watched. Sign in to keep your progress.",
+        message: freeMode ? "Lesson watched." : "Lesson watched. Sign in to keep your progress.",
       };
     case "course_sync_failed":
       return {
@@ -86,7 +87,7 @@ function feedbackForResult(
       };
     case "anonymous_limit_reached":
     case "authentication_required":
-      return { status: result.status, message: "Sign in to keep learning" };
+      return { status: result.status, message: freeMode ? null : "Sign in to keep learning" };
     case "invalid_resource":
       return { status: "invalid_resource", message: "This lesson could not be marked as watched" };
     case "failed":
@@ -109,11 +110,13 @@ export function LessonProgressProvider({
   course,
   initialCompletedLessonIds,
   isAuthenticated,
+  freeMode = false,
 }: {
   children: ReactNode;
   course?: LessonProgressCourse;
   initialCompletedLessonIds: string[];
   isAuthenticated: boolean;
+  freeMode?: boolean;
 }) {
   const serverCompletedLessonIds = useMemo<ReadonlySet<string>>(
     () => new Set(initialCompletedLessonIds),
@@ -149,11 +152,11 @@ export function LessonProgressProvider({
           result = { status: "failed", promptCourseReview: false };
         }
 
-        setFeedback(resourceId, feedbackForResult(result, completed));
+        setFeedback(resourceId, feedbackForResult(result, completed, freeMode));
         if (result.promptCourseReview) setIsCourseReviewOpen(true);
       });
     },
-    [addCompletionIntent, completedLessonIds, courseSlug, feedbackByLesson, setFeedback],
+    [addCompletionIntent, completedLessonIds, courseSlug, feedbackByLesson, freeMode, setFeedback],
   );
 
   const completeLesson = useCallback(
