@@ -9,7 +9,6 @@ vi.mock("react", async (importOriginal) => ({
   useState: (initial: unknown) => [initial === false ? true : initial, vi.fn()],
 }));
 vi.mock("next/font/google", () => ({ Nunito: () => ({}), Caveat: () => ({}) }));
-vi.mock("../../src/app/site-footer", () => ({ SiteFooter: () => null }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }) }));
 vi.mock("next/headers", () => ({ headers: async () => new Headers() }));
 vi.mock("../../src/coursebuilder/auth-config", () => ({
@@ -39,6 +38,9 @@ import { feedbackForResult } from "../../src/progress/lesson-progress-provider";
 import { getLessonProgressSnapshot } from "../../src/content/lesson-progress-read";
 
 const pausedCopy = "egghead is free to watch. Accounts are paused; no sign-in needed.";
+const supportCopy =
+  "Need to cancel, get a refund, or ask about your old progress? Email support@egghead.io.";
+const footerSupportCopy = "Questions about your old account or billing? support@egghead.io";
 beforeEach(() => {
   vi.clearAllMocks();
   vi.stubGlobal("React", React);
@@ -75,6 +77,8 @@ for (const value of ["1", undefined, "0", "true"]) {
     vi.stubEnv("EGGHEAD_FREE_MODE", value);
     const html = renderToStaticMarkup(<RootLayout>Content</RootLayout>);
     expect(html.includes('href="/profile"')).toBe(value !== "1");
+    expect(html.replace(/<[^>]*>/g, "").includes(footerSupportCopy)).toBe(value === "1");
+    expect(html.includes('href="mailto:support@egghead.io"')).toBe(value === "1");
   });
 
   it(`login and check-your-email preserve the requested mode for flag ${value}`, async () => {
@@ -86,11 +90,15 @@ for (const value of ["1", undefined, "0", "true"]) {
     for (const html of [login, email]) {
       if (value === "1") {
         expect(html).toContain(pausedCopy);
+        expect(html.replace(/<[^>]*>/g, "")).toContain(supportCopy);
+        expect(html).toContain('href="mailto:support@egghead.io"');
         expect(html).toContain('href="/"');
         expect(html).not.toContain("Please try again later");
         expect(html).not.toContain("check your spam folder");
       } else {
         expect(html).not.toContain(pausedCopy);
+        expect(html.replace(/<[^>]*>/g, "")).not.toContain(supportCopy);
+        expect(html).not.toContain('href="mailto:support@egghead.io"');
       }
     }
     if (value === "1") expect(mocks.session).not.toHaveBeenCalled();

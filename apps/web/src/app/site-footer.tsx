@@ -1,6 +1,7 @@
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { EggoMark } from "@egghead/ui/eggo-mark";
+import { isEggheadFreeMode } from "../free-mode";
 
 /* Footer from egghead-brand/footer.html ("The Full Footer"): the bottom
    shelf — brand corner with social keycaps, quiet link columns with rust
@@ -70,6 +71,15 @@ export function SiteFooter() {
               <br />
               two minutes at a time.
             </p>
+
+            {isEggheadFreeMode() ? (
+              <p className="text-sm text-muted-foreground">
+                Questions about your old account or billing?{" "}
+                <a className="underline" href="mailto:support@egghead.io">
+                  support@egghead.io
+                </a>
+              </p>
+            ) : null}
 
             <div className="flex items-center gap-2 pt-1">
               <SocialKey href="https://github.com/eggheadio" label="GitHub">
