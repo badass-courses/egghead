@@ -17,6 +17,7 @@ import {
   routeableLessonResourceSql,
 } from "./publication";
 import { courseAccessFromFields, type CourseAccess } from "./course-access";
+import { collapseCourseCurriculumRows } from "./course-curriculum";
 import { lessonFreeForeverFromFields } from "./lesson-access";
 import { contentResourceSlugSql } from "./resource-slug";
 import { HOT_LESSON_STATIC_PARAMS } from "./hot-lesson-static-params";
@@ -206,6 +207,7 @@ async function getNestedLessonsForSections(
        AND lesson.deletedAt IS NULL
        ${routeableLessonResourceSql("lesson")}
       WHERE childLink.resourceOfId IN (${sectionPlaceholders(sections)})
+        AND childLink.deletedAt IS NULL
         AND ${lessonResourceCondition("lesson")}
       ORDER BY childLink.position ASC, lesson.createdAt ASC
     `,
@@ -220,7 +222,11 @@ export async function getCourseBySlug(slug: string): Promise<CourseForPage | nul
   cacheLife("hours");
   cacheTag("egghead-content");
   cacheTag(`egghead-course:${slug}`);
+  return readCourseBySlug(slug);
+}
 
+/** The same reader without Next cache context, for read-only content tooling. */
+export async function readCourseBySlug(slug: string): Promise<CourseForPage | null> {
   const connection = await createLocalMysqlConnection();
 
   try {
@@ -265,6 +271,7 @@ export async function getCourseBySlug(slug: string): Promise<CourseForPage | nul
           ON resource.id = link.resourceId
          AND resource.deletedAt IS NULL
         WHERE link.resourceOfId = ?
+          AND link.deletedAt IS NULL
           AND (
             (
               resource.type = 'section'
@@ -288,7 +295,7 @@ export async function getCourseBySlug(slug: string): Promise<CourseForPage | nul
     const nestedLessons = await getNestedLessonsForSections(connection, sections);
     const directLessons = resourceRows.filter((row) => row.resourceKind === "lesson");
     const lessons = sortByPosition(
-      [...directLessons, ...nestedLessons]
+      collapseCourseCurriculumRows([...directLessons, ...nestedLessons])
         .map((row) => toLesson(row, courseSlug))
         .filter((lesson): lesson is CourseLesson => lesson !== null),
     );
@@ -393,6 +400,7 @@ export async function getCourseLessonStaticParams() {
            AND lesson.deletedAt IS NULL
            ${routeableLessonResourceSql("lesson")}
           WHERE ${courseResourceCondition("course")}
+            AND directLink.deletedAt IS NULL
             AND ${lessonResourceCondition("lesson")}
 
           UNION ALL
@@ -417,6 +425,8 @@ export async function getCourseLessonStaticParams() {
            AND lesson.deletedAt IS NULL
            ${routeableLessonResourceSql("lesson")}
           WHERE ${courseResourceCondition("course")}
+            AND sectionLink.deletedAt IS NULL
+            AND lessonLink.deletedAt IS NULL
             AND section.type = 'section'
             AND ${lessonResourceCondition("lesson")}
         ) route

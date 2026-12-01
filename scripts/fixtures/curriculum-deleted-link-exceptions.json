@@ -1,0 +1,28 @@
+{
+  "schema": "egghead-existing-link-tombstone-exceptions.v1",
+  "databaseWrites": 0,
+  "rows": [
+    {
+      "courseId": "f3b482b1s6zurk7xzv4uuh5w",
+      "childId": "eh_lesson_335a05f9dfa925173ec47ff5c067557d",
+      "position": 1073741824,
+      "linkDeletedAt": "2026-09-23T14:32:06.149Z",
+      "linkUpdatedAt": "2026-09-23T14:32:06.149Z",
+      "childDeletedAt": null,
+      "slug": "install-mock-service-worker-msw-fefi6",
+      "state": "published",
+      "repairedBy": null
+    },
+    {
+      "courseId": "ftbumuc6wvl3zib953l1yamt",
+      "childId": "eh_lesson_335a05f9dfa925173ec47ff5c067557d",
+      "position": 1073741824,
+      "linkDeletedAt": "2026-09-23T14:32:06.149Z",
+      "linkUpdatedAt": "2026-09-23T14:32:06.149Z",
+      "childDeletedAt": null,
+      "slug": "install-mock-service-worker-msw-fefi6",
+      "state": "published",
+      "repairedBy": null
+    }
+  ]
+}
