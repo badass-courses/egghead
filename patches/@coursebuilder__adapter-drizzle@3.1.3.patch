@@ -1,0 +1,90 @@
+diff --git a/dist/chunk-ZDYVAW2C.js b/dist/chunk-ZDYVAW2C.js
+index 1e22e9e9cdf995999b86f971bd79d0c04259712b..2545c4ddcd54c2f114cc9f1e736c9ab8371d8f1c 100644
+--- a/dist/chunk-ZDYVAW2C.js
++++ b/dist/chunk-ZDYVAW2C.js
+@@ -15,7 +15,24 @@ __name(toError, "toError");
+ function createIdentityPort({ client, tables }) {
+   const { accounts, users, verificationTokens } = tables;
+   const getUser = /* @__PURE__ */ __name(async (data) => await client.select().from(users).where(eq(users.id, data)).then((res) => res[0]) ?? null, "getUser");
+-  const getUserByEmail = /* @__PURE__ */ __name(async (data) => await client.select().from(users).where(eq(users.email, data)).then((res) => res[0]) ?? null, "getUserByEmail");
++  const getUserByEmail = /* @__PURE__ */ __name(async (email) => {
++    function normalizeEmailIdentity(email) {
++      return email.trim().normalize("NFC").toLowerCase();
++    }
++    function findExactEmailUser(candidates, emailKey) {
++      const matches = candidates.filter((user) => typeof user.id === "string" && typeof user.email === "string" && normalizeEmailIdentity(user.email) === emailKey);
++      if (matches.length > 1) {
++        logger.warn("adapter.user.email.ambiguous", {
++          userIds: matches.map((user) => user.id)
++        });
++        return null;
++      }
++      return matches[0] ?? null;
++    }
++    const emailKey = normalizeEmailIdentity(email);
++    const candidates = await client.select().from(users).where(eq(users.email, emailKey));
++    return findExactEmailUser(candidates, emailKey);
++  }, "getUserByEmail");
+   const createUser = /* @__PURE__ */ __name(async (data) => {
+     const id = crypto.randomUUID();
+     try {
+diff --git a/dist/lib/mysql/index.cjs b/dist/lib/mysql/index.cjs
+index a1978311a779d4cad3c78ce21d46bb54d2c1ee63..2f9c5883add24b35493bd0274d4c0d363f0f75ac 100644
+--- a/dist/lib/mysql/index.cjs
++++ b/dist/lib/mysql/index.cjs
+@@ -4650,7 +4650,24 @@ __name(toError3, "toError");
+ function createIdentityPort({ client, tables }) {
+   const { accounts, users, verificationTokens } = tables;
+   const getUser = /* @__PURE__ */ __name(async (data) => await client.select().from(users).where((0, import_drizzle_orm52.eq)(users.id, data)).then((res) => res[0]) ?? null, "getUser");
+-  const getUserByEmail = /* @__PURE__ */ __name(async (data) => await client.select().from(users).where((0, import_drizzle_orm52.eq)(users.email, data)).then((res) => res[0]) ?? null, "getUserByEmail");
++  const getUserByEmail = /* @__PURE__ */ __name(async (email) => {
++    function normalizeEmailIdentity(email) {
++      return email.trim().normalize("NFC").toLowerCase();
++    }
++    function findExactEmailUser(candidates, emailKey) {
++      const matches = candidates.filter((user) => typeof user.id === "string" && typeof user.email === "string" && normalizeEmailIdentity(user.email) === emailKey);
++      if (matches.length > 1) {
++        logger5.warn("adapter.user.email.ambiguous", {
++          userIds: matches.map((user) => user.id)
++        });
++        return null;
++      }
++      return matches[0] ?? null;
++    }
++    const emailKey = normalizeEmailIdentity(email);
++    const candidates = await client.select().from(users).where((0, import_drizzle_orm52.eq)(users.email, emailKey));
++    return findExactEmailUser(candidates, emailKey);
++  }, "getUserByEmail");
+   const createUser = /* @__PURE__ */ __name(async (data) => {
+     const id = crypto.randomUUID();
+     try {
+diff --git a/dist/lib/mysql/ports/identity.cjs b/dist/lib/mysql/ports/identity.cjs
+index fbd5ceffc7986228d197e8467c0285ac59488408..7c267a604ee04cf5476680b93b87bed4b5dc928e 100644
+--- a/dist/lib/mysql/ports/identity.cjs
++++ b/dist/lib/mysql/ports/identity.cjs
+@@ -36,7 +36,24 @@ __name(toError, "toError");
+ function createIdentityPort({ client, tables }) {
+   const { accounts, users, verificationTokens } = tables;
+   const getUser = /* @__PURE__ */ __name(async (data) => await client.select().from(users).where((0, import_drizzle_orm.eq)(users.id, data)).then((res) => res[0]) ?? null, "getUser");
+-  const getUserByEmail = /* @__PURE__ */ __name(async (data) => await client.select().from(users).where((0, import_drizzle_orm.eq)(users.email, data)).then((res) => res[0]) ?? null, "getUserByEmail");
++  const getUserByEmail = /* @__PURE__ */ __name(async (email) => {
++    function normalizeEmailIdentity(email) {
++      return email.trim().normalize("NFC").toLowerCase();
++    }
++    function findExactEmailUser(candidates, emailKey) {
++      const matches = candidates.filter((user) => typeof user.id === "string" && typeof user.email === "string" && normalizeEmailIdentity(user.email) === emailKey);
++      if (matches.length > 1) {
++        logger.warn("adapter.user.email.ambiguous", {
++          userIds: matches.map((user) => user.id)
++        });
++        return null;
++      }
++      return matches[0] ?? null;
++    }
++    const emailKey = normalizeEmailIdentity(email);
++    const candidates = await client.select().from(users).where((0, import_drizzle_orm.eq)(users.email, emailKey));
++    return findExactEmailUser(candidates, emailKey);
++  }, "getUserByEmail");
+   const createUser = /* @__PURE__ */ __name(async (data) => {
+     const id = crypto.randomUUID();
+     try {
