@@ -1,6 +1,5 @@
 import { createAuthJsAdapter } from './auth-js-adapter'
 import { getAbility } from '@/ability'
-import { emailProvider } from '@/coursebuilder/email-provider'
 import { courseBuilderAdapter, db } from '@/db'
 import { accounts } from '@/db/schema'
 import { env } from '@/env.mjs'
@@ -14,7 +13,19 @@ import { userSchema } from '@coursebuilder/core/schemas'
 
 import { accountRowMatch } from './auth-account-tokens'
 import egghead from './egghead-auth-provider'
-import { isSafeSignInEmail } from './sign-in-email-guard'
+import { createEggheadSignIn } from './egghead-sign-in'
+
+const authAdapter = createAuthJsAdapter(courseBuilderAdapter)
+const authorizeEgghead = createEggheadSignIn({
+	adapter: authAdapter,
+	findLegacyUser: async (railsId) => {
+		const found = await db.query.users.findFirst({
+			columns: { id: true, email: true, legacyRailsUserId: true },
+			where: (users, { eq }) => eq(users.legacyRailsUserId, railsId),
+		})
+		return found ?? null
+	},
+})
 
 type Role = 'admin' | 'user' | string
 
@@ -85,12 +96,8 @@ export const authOptions: NextAuthConfig = {
 		},
 	},
 	callbacks: {
-		// Runs before Auth.js links or creates an account; false refuses sign-in.
-		signIn: async ({ user, profile }) => {
-			// Check every email Auth.js may use; the magic-link path has no profile.
-			const emails = [profile?.email, user?.email].filter((email) => email != null)
-			return emails.length > 0 && emails.every(isSafeSignInEmail)
-		},
+		// Both incoming/returned email checks and the Rails-id bridge run before registration.
+		signIn: authorizeEgghead,
 		session: async ({ session, user }) => {
 			const dbUser = await db.query.users.findFirst({
 				where: (users, { eq }) => eq(users.id, user.id),
@@ -116,12 +123,12 @@ export const authOptions: NextAuthConfig = {
 			}
 		},
 	},
-	adapter: createAuthJsAdapter(courseBuilderAdapter),
+	adapter: authAdapter,
 	providers: [
 		egghead({
 			clientId: process.env.EGGHEAD_CLIENT_ID,
 			clientSecret: process.env.EGGHEAD_CLIENT_SECRET,
-			allowDangerousEmailAccountLinking: true,
+			allowDangerousEmailAccountLinking: false,
 		}),
 	],
 	pages: {
