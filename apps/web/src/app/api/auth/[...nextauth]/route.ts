@@ -1,8 +1,8 @@
-import { isReadOnlyBeta } from "../../../../runtime";
+import { isAuthEnabled } from "../../../../coursebuilder/auth-capability";
 import { GET as authGet, POST as authPost } from "../../../../server/auth";
 
 export const GET: typeof authGet = async (request) => {
-  if (!isReadOnlyBeta()) return authGet(request);
+  if (isAuthEnabled()) return authGet(request);
   if (new URL(request.url).pathname.replace(/\/+$/, "") === "/api/auth/session") {
     return Response.json({ user: null }, { headers: { "Cache-Control": "no-store" } });
   }
@@ -10,4 +10,4 @@ export const GET: typeof authGet = async (request) => {
 };
 
 export const POST: typeof authPost = async (request) =>
-  isReadOnlyBeta() ? new Response(null, { status: 404 }) : authPost(request);
+  isAuthEnabled() ? authPost(request) : new Response(null, { status: 404 });

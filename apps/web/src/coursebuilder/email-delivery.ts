@@ -2,6 +2,7 @@ import type { SuppressionCheck } from "@egghead/core/erasure-suppression";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { getEnv } from "../env";
 import { isReadOnlyBeta } from "../runtime";
+import { isAuthEnabled, isBetaAuthEnabled, requireBetaAuthSuppressionKey } from "./auth-capability";
 
 const POSTMARK_EMAIL_ENDPOINT = "https://api.postmarkapp.com/email";
 
@@ -53,7 +54,22 @@ export function formatMagicSignInLink(url: string) {
   ].join("\n");
 }
 
-export async function sendEmail(
+export async function sendEmail(email: OutboundEmail, options: SendEmailOptions) {
+  if (isReadOnlyBeta()) return { status: "disabled" } as const;
+  return deliverEmail(email, options);
+}
+
+/** Only the sign-in provider uses this boundary; general beta mail stays disabled. */
+export async function sendSignInEmail(email: OutboundEmail, options: SendEmailOptions) {
+  if (!isAuthEnabled()) return { status: "disabled" } as const;
+  requireBetaAuthSuppressionKey();
+  if (isBetaAuthEnabled() && !isEmailDeliveryEnabled(getEnv("SEND_EMAILS"))) {
+    return { status: "disabled" } as const;
+  }
+  return deliverEmail(email, options);
+}
+
+async function deliverEmail(
   email: OutboundEmail,
   {
     apiKey,
@@ -63,7 +79,6 @@ export async function sendEmail(
     isSuppressed = runtimeSuppressionCheck("send"),
   }: SendEmailOptions,
 ) {
-  if (isReadOnlyBeta()) return { status: "disabled" } as const;
   if (await isSuppressed(email.to)) {
     log("erasure_suppression: delivery refused");
     return { status: "erased" } as const;

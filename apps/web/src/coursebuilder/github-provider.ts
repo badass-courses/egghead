@@ -5,6 +5,7 @@ const GITHUB_API_BASE_URL = "https://api.github.com";
 type GithubProviderOptions = {
   clientId: string;
   clientSecret: string;
+  normalizeIdentifier?: (email: string) => string;
 };
 
 function isGithubEmail(value: unknown): value is GitHubEmail {
@@ -32,19 +33,20 @@ function isGithubEmail(value: unknown): value is GitHubEmail {
 export function selectVerifiedGithubEmail(
   profileEmail: string | null | undefined,
   emails: readonly GitHubEmail[],
+  normalizeIdentifier: (email: string) => string = normalizeEmail,
 ): string | null {
   const verified = emails.filter((email) => email.verified);
-  const normalizedProfileEmail = profileEmail?.trim().toLowerCase();
+  const normalizedProfileEmail = profileEmail ? normalizeIdentifier(profileEmail) : null;
 
   if (normalizedProfileEmail) {
     const match = verified.find(
-      (email) => email.email.trim().toLowerCase() === normalizedProfileEmail,
+      (email) => normalizeIdentifier(email.email) === normalizedProfileEmail,
     );
-    if (match) return normalizeEmail(match.email);
+    if (match) return normalizeIdentifier(match.email);
   }
 
   const primary = verified.find((email) => email.primary);
-  return primary ? normalizeEmail(primary.email) : null;
+  return primary ? normalizeIdentifier(primary.email) : null;
 }
 
 function normalizeEmail(email: string) {
@@ -106,7 +108,11 @@ function isGithubProfile(value: unknown): value is GitHubProfile {
  * address the profile email is null, and `createAuthConfig`'s `signIn`
  * callback sends the user to `/login?error=GithubEmailUnverified`.
  */
-export function createGithubProvider({ clientId, clientSecret }: GithubProviderOptions) {
+export function createGithubProvider({
+  clientId,
+  clientSecret,
+  normalizeIdentifier,
+}: GithubProviderOptions) {
   return GithubProvider({
     clientId,
     clientSecret,
@@ -124,7 +130,10 @@ export function createGithubProvider({ clientId, clientSecret }: GithubProviderO
 
         const emails = await fetchGithubEmails(tokens.access_token);
 
-        return { ...profile, email: selectVerifiedGithubEmail(profile.email, emails) };
+        return {
+          ...profile,
+          email: selectVerifiedGithubEmail(profile.email, emails, normalizeIdentifier),
+        };
       },
     },
   });

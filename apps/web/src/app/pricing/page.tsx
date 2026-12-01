@@ -9,6 +9,7 @@ import { getOwnedTeamSubscription } from "../../subscriptions/team";
 import { membershipIntervalLabel } from "../../subscriptions/billing";
 import { getCurrentUser } from "../../coursebuilder/current-user";
 import { pricingPanel } from "../../subscriptions/pricing-state";
+import { membershipWritesAllowed } from "../../subscriptions/write-policy";
 import { getActiveMembershipProducts, membershipPrices } from "../../subscriptions/catalog";
 import { SubscriptionOptions, type SubscriptionOption } from "./subscription-options";
 
@@ -19,8 +20,23 @@ type PricingProps = {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 };
 
+function ClosedMembershipPricing() {
+  return (
+    <section className={subscriptionPanelClassName}>
+      <p className="text-center font-semibold">
+        New memberships are closed. Existing members can sign in.
+      </p>
+      <Link className="text-center underline" href="/login">
+        Sign in
+      </Link>
+    </section>
+  );
+}
+
 async function ResolvedPricingState({ searchParams }: PricingProps) {
   await connection();
+  // No product/price, account or Stripe reads are needed to announce closed sales.
+  if (!membershipWritesAllowed()) return <ClosedMembershipPricing />;
   const [products, user, query] = await Promise.all([
     getActiveMembershipProducts(),
     getCurrentUser(),
@@ -87,13 +103,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   return (
     <section className={subscriptionPanelClassName}>
       <header className="grid gap-3 text-center">
-        <h1 className="text-balance text-4xl font-black tracking-tight">
-          Learn without the paywalls.
-        </h1>
-        <p className="text-pretty text-lg font-semibold text-muted-foreground">
-          Choose your billing schedule for access to every egghead course and lesson. Checkout is
-          securely hosted by Stripe.
-        </p>
+        <h1 className="text-balance text-4xl font-black tracking-tight">Membership</h1>
       </header>
       {notice ? (
         <output className="text-center text-sm font-semibold text-muted-foreground">
@@ -124,12 +134,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
           </Link>
         </div>
       ) : panel === "closed" ? (
-        <div className="grid gap-3 rounded-2xl bg-well p-6 text-center shadow-well">
-          <h2 className="text-xl font-black">Membership checkout isn’t open here yet.</h2>
-          <p className="font-semibold text-muted-foreground">
-            New memberships can’t be started on this site right now. Please check back soon.
-          </p>
-        </div>
+        <ClosedMembershipPricing />
       ) : panel === "options" ? (
         <div aria-label="Subscription options" className="mx-auto w-full max-w-[32rem]">
           <SubscriptionOptions
@@ -139,9 +144,6 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
             defaultPriceId={products.at(0)?.price?.id}
             signedIn={Boolean(user)}
           />
-          <p className="mt-4 text-center text-xs font-semibold text-muted-foreground">
-            Secure checkout powered by Stripe.
-          </p>
         </div>
       ) : (
         <div className="grid gap-3 rounded-2xl bg-well p-6 text-center shadow-well">

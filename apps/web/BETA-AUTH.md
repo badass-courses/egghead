@@ -1,0 +1,42 @@
+# Beta auth capability
+
+This capability enables sign-in, not a paid-service launch or a commerce cutover.
+
+## Modes
+
+```text
+beta/read-only -- EGGHEAD_AUTH_ENABLED=1 --> beta/auth-only
+beta/auth-only -- flag absent or not exactly 1 --> beta/read-only
+```
+
+The runtime remains `beta`. The production-runtime refusal on the beta Vercel project remains unchanged. Local-on-Vercel remains read-only. Existing local and production auth behavior is unchanged when the capability is off.
+
+## Boundaries
+
+- Read the exact opt-in through Effect Config. Default off; `true`, `0`, whitespace and missing values do not enable it.
+- Keep the ordinary `DATABASE_URL` connection read-only. Use a separate `AUTH_DATABASE_URL` for the auth adapter only, with a write allowlist for User, Account, Session and VerificationToken. Other application adapters keep their existing reader.
+- Allow user creation, verified-email updates, account linking, sessions and verification tokens. Do not expose user deletion, profile edits, last-seen updates, entitlement writes or progress import through the auth adapter.
+- In this new capability, refuse every erased OAuth or magic-link identity independently of `EGGHEAD_ERASURE_BLOCK_REGISTRATION`. That older optional flag cannot relax the beta capability's stricter erasure boundary; its existing behavior outside this capability is unchanged. Check both a requested email and the actual target returned by collation/alias lookup. Require their Ruby-normalized addresses to be equal before returning an email lookup: collation-only local-part or IDN-domain twins must not link/sign in as a different mailbox, even if neither identity is erased. Case and Ruby-compatible trimming remain allowed. Recheck the stored user's email before linking an account, creating a session or verifying an email.
+- A retained erased-user session resolves to null. Missing keys, failed suppression lookups and unproved sessions also resolve to null. This read does not delete/revoke the stored session or update a profile. Existing sessions are not a prerequisite: fresh sign-in creates a new session.
+- Preserve the Ruby-compatible identity before Auth.js can normalize it: beta Postmark, verified GitHub email selection and the own form share the same parser. Do not use whole-string JavaScript lowercase, which changes the HMAC identity for Greek final sigma. Reject malformed/multiple addresses without logging the input. Other runtimes retain their existing provider normalization.
+- Missing HMAC configuration must refuse auth mutations and delivery, not warn and send.
+- Disable the own-form erasure-reclaim allowance in auth-enabled beta. Support must lift a tombstone before the person can receive a link. Do not lift tombstones on verified sign-in.
+- Enable only sign-in delivery through Postmark. The general email helper remains disabled in beta. GitHub requires its existing verified-email rule.
+- Keep generic CourseBuilder checkout/prices, workshop checkout, Inngest, progress, reviews, profile writes, billing portal and ordinary Stripe webhook processing fenced exactly as in beta today. The isolated subscription-shadow route is unchanged.
+- Keep new membership checkout closed. With free mode off, the closed pricing state says “New memberships are closed. Existing members can sign in.” and links to sign-in, without sales or Stripe billing copy.
+
+## Deployment inputs
+
+Names only; no values belong in this document or a report:
+
+- `EGGHEAD_RUNTIME=beta`, `EGGHEAD_AUTH_ENABLED=1`, `EGGHEAD_BETA_DB_APPROVED=true`.
+- Ordinary approved main-reader `DATABASE_URL` and separately minted auth-writer `AUTH_DATABASE_URL`, verified by the operator to target the same intended PlanetScale branch. URL shape alone cannot prove branch identity.
+- `AUTH_SECRET`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` and the matching GitHub OAuth callback URL. Set/verify `AUTH_URL` and `NEXT_PUBLIC_APP_URL` for the intended public origin.
+- `SEND_EMAILS=true`, `POSTMARK_API_KEY`, `POSTMARK_FROM_EMAIL` and the matching public app/auth origin.
+- `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY` matching the imported suppression list; a readable suppression table.
+- `EGGHEAD_ERASURE_BLOCK_REGISTRATION` retains its existing exact `true` opt-in outside the new facade. Neither value permits erased-user sign-in/session reads within beta auth.
+- Leave `EGGHEAD_FREE_MODE` unset when the intended UI is gated content with visible sign-in. This capability does not override free mode's login redirects.
+
+Prefer table-scoped database permissions if available. If only a broader Read/Write role is available, reserve that credential for this auth adapter and retain its application-level write allowlist. Do not replace the content reader with it. The auth writer does not need entitlement, progress, profile, product, purchase, subscription, suppression-write or DDL permissions.
+
+Rollback: disable `EGGHEAD_AUTH_ENABLED`, redeploy and verify the original signed-out auth/session responses and absent providers. No subscription/entitlement migration or replay is part of this change. Existing sessions remain readable internally under the original beta session adapter; the public beta session endpoint returns signed out when the capability is off.

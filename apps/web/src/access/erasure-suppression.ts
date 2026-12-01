@@ -2,10 +2,11 @@ import { createSuppressionCheck, type SuppressionPurpose } from "@egghead/core/e
 import { and, eq, isNull } from "drizzle-orm";
 import type { Connection, RowDataPacket } from "mysql2/promise";
 import { erasureSuppression } from "../db/erasure-suppression";
+import { requireBetaAuthSuppressionKey } from "../coursebuilder/auth-capability";
 
 export function runtimeSuppressionCheck(purpose: SuppressionPurpose) {
   let snapshot: Promise<ReadonlySet<string>> | undefined;
-  return createSuppressionCheck({
+  const check = createSuppressionCheck({
     purpose,
     key: () => process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
     contains: async (hmac) => {
@@ -26,6 +27,10 @@ export function runtimeSuppressionCheck(purpose: SuppressionPurpose) {
       return rows.length > 0;
     },
   });
+  return async (email: string) => {
+    requireBetaAuthSuppressionKey();
+    return check(email);
+  };
 }
 
 /** Reuse the import's guarded target connection, not a second runtime pool. */

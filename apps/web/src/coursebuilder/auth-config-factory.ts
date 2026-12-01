@@ -8,6 +8,7 @@ type CreateAuthConfigOptions = {
   providers: NextAuthConfig["providers"];
   onSignIn?: (userId: string) => Promise<void>;
   onVerifiedEmailSignIn?: (email: string) => Promise<void>;
+  authorizeSignIn?: (email: string | null | undefined) => Promise<boolean>;
   secret?: string | undefined;
 };
 
@@ -22,6 +23,7 @@ export function createAuthConfig({
   providers,
   onSignIn,
   onVerifiedEmailSignIn,
+  authorizeSignIn,
   secret,
 }: CreateAuthConfigOptions) {
   return {
@@ -40,6 +42,7 @@ export function createAuthConfig({
        * or create, so the user gets a specific `/login` message.
        */
       signIn: async ({ account, profile, user, email }) => {
+        if (authorizeSignIn && !(await authorizeSignIn(user.email))) return false;
         // Auth.js calls this branch only AFTER consuming and verifying the link.
         // Its initial token-request callback has verificationRequest=true.
         if (account?.type === "email" && email?.verificationRequest !== true && user.email) {
