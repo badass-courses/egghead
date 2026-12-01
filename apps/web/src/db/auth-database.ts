@@ -6,6 +6,29 @@ import { assertDatabaseUrlForRuntime, mysqlConnectionOptionsFromUrl } from "./lo
 
 let pool: mysql.Pool | undefined;
 const refusal = "Refusing a statement outside the beta auth capability";
+const readableTables = new Set([
+  "egghead_user",
+  "egghead_account",
+  "egghead_session",
+  "egghead_verificationtoken",
+  "egghead_erasuresuppression",
+]);
+
+function assertAuthSelect(text: string) {
+  const from = text.search(/\bFROM\b/i);
+  if (from < 0 || /\b(?:UNION|INTO)\b/i.test(text)) throw new Error(refusal);
+  const tail = text.slice(from);
+  // The shipped auth readers use named FROM/JOIN tables, not comma joins or
+  // computed table expressions. Refuse unknown shapes rather than widen reads.
+  if (tail.includes(",")) throw new Error(refusal);
+  const clauses = tail.match(/\b(?:FROM|JOIN)\b/gi) ?? [];
+  const tables = [...tail.matchAll(/\b(?:FROM|JOIN)\s+`?([a-z0-9_]+)`?(?=\s|$)/gi)];
+  if (
+    tables.length !== clauses.length ||
+    tables.some((table) => !readableTables.has((table[1] ?? "").toLowerCase()))
+  )
+    throw new Error(refusal);
+}
 
 /**
  * Narrow boundary for the published auth adapter's prepared SQL, not a general
@@ -23,7 +46,10 @@ export function assertAuthStatement(statement: unknown) {
         ? statement.sql
         : "";
   if (/[;#]|--|\/\*|\*\//.test(text)) throw new Error(refusal);
-  if (/^\s*SELECT\b/i.test(text)) return;
+  if (/^\s*SELECT\b/i.test(text)) {
+    assertAuthSelect(text);
+    return;
+  }
   const match =
     /^\s*(INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+`?(egghead_(?:User|Account|Session|VerificationToken))`?(?=\s|\()/i.exec(
       text,
@@ -32,7 +58,7 @@ export function assertAuthStatement(statement: unknown) {
   const operation = match[1]?.replace(/\s+/g, " ").toUpperCase();
   const table = match[2]?.toLowerCase();
   if (/\b(?:SELECT|JOIN|UNION|ON\s+DUPLICATE)\b/i.test(text)) throw new Error(refusal);
-  if (operation === "INSERT INTO") return;
+  if (operation === "INSERT INTO" && table !== "egghead_user") return;
   if (table === "egghead_session") return;
   if (operation === "DELETE FROM" && table === "egghead_verificationtoken") return;
   if (operation === "UPDATE" && table === "egghead_user") {

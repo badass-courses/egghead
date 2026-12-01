@@ -28,6 +28,18 @@ export function createBetaAuthAdapter(storage: () => Adapter, boundary: AuthBoun
       throw new Error("erasure_suppression: verification refused");
     }
   }
+  async function emailUser(adapter: Adapter, email: string) {
+    await assertIdentity(email);
+    if (!adapter.getUserByEmail) throw new Error(unavailable);
+    const user = await adapter.getUserByEmail(email);
+    if (user) {
+      await assertIdentity(user.email);
+      if (normalizeSuppressionEmail(email) !== normalizeSuppressionEmail(user.email)) {
+        throw new Error("Auth email lookup resolved a different identity");
+      }
+    }
+    return user;
+  }
   async function storedUser(adapter: Adapter, id: string) {
     boundary.assertConfigured();
     if (!adapter.getUser) throw new Error(unavailable);
@@ -52,17 +64,9 @@ export function createBetaAuthAdapter(storage: () => Adapter, boundary: AuthBoun
   }
 
   return {
-    async createUser(user) {
-      await assertIdentity(user.email);
-      const adapter = storage();
-      if (!adapter.createUser) throw new Error(unavailable);
-      return adapter.createUser({
-        id: user.id,
-        email: user.email,
-        emailVerified: user.emailVerified,
-        name: user.name ?? null,
-        image: user.image ?? null,
-      });
+    async createUser() {
+      boundary.assertConfigured();
+      throw new Error("New beta accounts are closed");
     },
     async getUser(id) {
       boundary.assertConfigured();
@@ -73,19 +77,8 @@ export function createBetaAuthAdapter(storage: () => Adapter, boundary: AuthBoun
       return user;
     },
     async getUserByEmail(email) {
-      await assertIdentity(email);
-      const adapter = storage();
-      if (!adapter.getUserByEmail) throw new Error(unavailable);
-      const user = await adapter.getUserByEmail(email);
-      // Collation/alias resolution can return an erased actual target even when
-      // the lookup input passed Auth.js's earlier OAuth authorization callback.
-      if (user) {
-        await assertIdentity(user.email);
-        if (normalizeSuppressionEmail(email) !== normalizeSuppressionEmail(user.email)) {
-          throw new Error("Auth email lookup resolved a different identity");
-        }
-      }
-      return user;
+      boundary.assertConfigured();
+      return emailUser(storage(), email);
     },
     async getUserByAccount(account) {
       boundary.assertConfigured();
@@ -147,12 +140,16 @@ export function createBetaAuthAdapter(storage: () => Adapter, boundary: AuthBoun
     async createVerificationToken(token) {
       await assertToken(token.identifier);
       const adapter = storage();
+      // Acknowledge unknown addresses like a normal request, but persist no
+      // token. The provider independently refuses delivery without a user.
+      if (!(await emailUser(adapter, token.identifier))) return token;
       if (!adapter.createVerificationToken) throw new Error(unavailable);
       return adapter.createVerificationToken(token);
     },
     async useVerificationToken(token) {
       await assertToken(token.identifier);
       const adapter = storage();
+      if (!(await emailUser(adapter, token.identifier))) return null;
       if (!adapter.useVerificationToken) throw new Error(unavailable);
       return adapter.useVerificationToken(token);
     },

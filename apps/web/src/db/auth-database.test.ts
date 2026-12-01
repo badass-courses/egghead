@@ -101,10 +101,6 @@ describe("auth SQL boundary", () => {
     const at = new Date("2030-01-01");
     const statements = [
       db
-        .insert(schema.users)
-        .values({ id: "synthetic", email: "member@example.test", emailVerified: null })
-        .toSQL().sql,
-      db
         .update(schema.users)
         .set({ id: "synthetic", emailVerified: at })
         .where(eq(schema.users.id, "synthetic"))
@@ -143,14 +139,22 @@ describe("auth SQL boundary", () => {
         .toSQL().sql,
     ];
     for (const statement of statements) expect(() => assertAuthStatement(statement)).not.toThrow();
+    const newUserSql = db
+      .insert(schema.users)
+      .values({ id: "synthetic", email: "member@example.test" })
+      .toSQL().sql;
+    expect(() => assertAuthStatement(newUserSql)).toThrow(
+      "Refusing a statement outside the beta auth capability",
+    );
     expect(driver.execute).not.toHaveBeenCalled();
     expect(driver.query).not.toHaveBeenCalled();
   });
 
   it.each([
     "select * from `egghead_User` where `email` = ?",
+    "select `hmac` from `egghead_ErasureSuppression` where `hmac` = ?",
+    "select * from `egghead_VerificationToken` where `token` = ?",
     "select * from `egghead_Session` inner join `egghead_User` on `egghead_User`.`id` = `egghead_Session`.`userId`",
-    "insert into `egghead_User` (`id`, `email`) values (?, ?)",
     "insert into `egghead_Account` (`userId`) values (?)",
     "insert into `egghead_Session` (`sessionToken`) values (?)",
     "insert into `egghead_VerificationToken` (`token`) values (?)",
@@ -164,6 +168,15 @@ describe("auth SQL boundary", () => {
   });
 
   it.each([
+    "insert into `egghead_User` (`id`, `email`) values (?, ?)",
+    "select * from `egghead_Entitlement`",
+    "select * from `egghead_Purchase`",
+    "select * from `egghead_User` join `egghead_Purchase` on 1 = 1",
+    "select * from `egghead_User` , `egghead_Purchase`",
+    "select * from `egghead_User`.`egghead_Purchase`",
+    "select * from information_schema.COLUMNS",
+    "select * from `egghead_User` union select * from `egghead_Purchase`",
+    "select * into outfile '/tmp/synthetic' from `egghead_User`",
     "insert into `egghead_Entitlement` (`userId`) values (?)",
     "update `egghead_User` set `name` = ? where `id` = ?",
     "update `egghead_User` set `fields` = ? where `id` = ?",

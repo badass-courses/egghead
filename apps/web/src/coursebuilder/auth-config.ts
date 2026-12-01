@@ -96,6 +96,7 @@ export const authConfig = createAuthConfig({
   providers: getAuthProviders(),
   ...(betaAuth
     ? {
+        allowNewUsers: false,
         authorizeSignIn: async (email: string | null | undefined) => {
           requireBetaAuthSuppressionKey();
           return !(await checkSuppression(email ?? ""));

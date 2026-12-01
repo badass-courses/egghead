@@ -30,18 +30,8 @@ async function hasSignInIdentity(identifier: string, betaAuth: boolean) {
     return Boolean(user);
   }
   const adapter = getBetaAuthStorage();
-  if (!adapter.getUserByEmail || !adapter.createUser)
-    throw new Error("Auth identity storage is unavailable");
-  if (await adapter.getUserByEmail(identifier)) return true;
-  if (process.env["CREATE_USER_ON_LOGIN"] === "false") return false;
-  await adapter.createUser({
-    id: crypto.randomUUID(),
-    email: identifier,
-    emailVerified: null,
-    name: null,
-    image: null,
-  });
-  return true;
+  if (!adapter.getUserByEmail) throw new Error("Auth identity storage is unavailable");
+  return Boolean(await adapter.getUserByEmail(identifier));
 }
 
 export function createPostmarkEmailProvider(

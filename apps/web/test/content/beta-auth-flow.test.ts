@@ -55,6 +55,7 @@ let githubVerified = true;
 let accountLinks = 0;
 let sessionRevokes = 0;
 let sessionUpdates = 0;
+let tokenWrites = 0;
 let store = createMemoryAuthStore();
 const delivered: string[] = [];
 const updateKeys: string[][] = [];
@@ -97,7 +98,9 @@ beforeEach(() => {
   const link = store.adapter.linkAccount?.bind(store.adapter);
   const revoke = store.adapter.deleteSession?.bind(store.adapter);
   const refresh = store.adapter.updateSession?.bind(store.adapter);
-  if (!link || !revoke || !refresh) throw new Error("Missing synthetic account/session adapter");
+  const persistToken = store.adapter.createVerificationToken?.bind(store.adapter);
+  if (!link || !revoke || !refresh || !persistToken)
+    throw new Error("Missing synthetic account/session adapter");
   store.adapter.linkAccount = async (account) => {
     accountLinks++;
     await link(account);
@@ -110,9 +113,14 @@ beforeEach(() => {
     sessionUpdates++;
     return refresh(session);
   };
+  store.adapter.createVerificationToken = async (token) => {
+    tokenWrites++;
+    return persistToken(token);
+  };
   accountLinks = 0;
   sessionRevokes = 0;
   sessionUpdates = 0;
+  tokenWrites = 0;
   githubEmail = EMAIL;
   githubVerified = true;
   boundary.adapter.mockReturnValue(store.adapter);
@@ -216,7 +224,7 @@ function deliveredLink() {
   return link;
 }
 
-it.each([false, true])(
+it.each([true])(
   "real Auth.js magic-link callbacks create a session for an existing user: %s",
   async (existing) => {
     if (existing) await store.seedUser(EMAIL);
@@ -240,6 +248,21 @@ it.each([false, true])(
     expect(boundary.progressImport).not.toHaveBeenCalled();
   },
 );
+
+it("unknown magic-link requests deliver nothing and get the same check-email response", async () => {
+  const unknown = await start("unknown@example.test");
+  expect(delivered).toEqual([]);
+  expect(tokenWrites).toBe(0);
+  expect(await store.userCount()).toBe(0);
+  await store.seedUser(EMAIL);
+  const known = await start();
+  expect(unknown.status).toBe(known.status);
+  expect(unknown.headers.get("location")).toBe(known.headers.get("location"));
+  expect(unknown.headers.get("location")).toContain("/verify-request?");
+  expect(delivered).toHaveLength(1);
+  expect(tokenWrites).toBe(1);
+  expect(await store.userCount()).toBe(1);
+});
 
 it("an erased address receives no link and creates no user or session", async () => {
   erasedHashes.add(await suppressionHmac(EMAIL, KEY));
@@ -270,6 +293,7 @@ it("missing HMAC configuration fails closed in the real provider flow", async ()
 });
 
 it("a tombstone created after issuance prevents callback redemption and does not lift it", async () => {
+  await store.seedUser(EMAIL);
   await start();
   const link = deliveredLink();
   erasedHashes.add(await suppressionHmac(EMAIL, KEY));
@@ -283,6 +307,7 @@ it("a tombstone created after issuance prevents callback redemption and does not
 for (const registrationFlag of [undefined, "true"]) {
   it(`real OAuth accepts a non-erased verified identity with registration flag ${registrationFlag}`, async () => {
     vi.stubEnv("EGGHEAD_ERASURE_BLOCK_REGISTRATION", registrationFlag);
+    await store.seedUser(EMAIL);
     const { jar } = await githubSignIn();
     expect(await (await request(jar, "/session")).json()).toMatchObject({
       user: { id: "user_1", email: EMAIL },
@@ -326,6 +351,7 @@ for (const registrationFlag of [undefined, "true"]) {
 
   it(`retained erased sessions resolve null without a revoke with registration flag ${registrationFlag}`, async () => {
     vi.stubEnv("EGGHEAD_ERASURE_BLOCK_REGISTRATION", registrationFlag);
+    await store.seedUser(EMAIL);
     const { jar } = await githubSignIn();
     const token = jar.header().match(/(?:^|;\s*)(?:__Secure-)?authjs\.session-token=([^;]+)/)?.[1];
     if (!token) throw new Error("Missing synthetic session");
@@ -395,11 +421,52 @@ it("keeps case and ASCII trimming compatible with the exact Ruby email binding",
 });
 
 it("a failed suppression lookup hides a retained session without writing or revoking it", async () => {
+  await store.seedUser(EMAIL);
   const { jar } = await githubSignIn();
   boundary.suppression.mockRejectedValueOnce(new Error("Synthetic ledger unavailable"));
   expect(await (await request(jar, "/session")).json()).toBeNull();
   expect(sessionRevokes).toBe(0);
   expect(sessionUpdates).toBe(0);
+  expect(updateKeys).toEqual([]);
+});
+
+it("real OAuth refuses a first-time identity without a linked account or exact-email user", async () => {
+  const { jar } = await githubSignIn();
+  expect(await (await request(jar, "/session")).json()).toBeNull();
+  expect(await store.userCount()).toBe(0);
+  expect(await store.accountCount()).toBe(0);
+  expect(accountLinks).toBe(0);
+});
+
+it("an already-linked GitHub identity keeps signing in without creating a user", async () => {
+  const id = await store.seedUser(EMAIL);
+  await store.seedAccount(id, "github", "42000001");
+  githubVerified = false;
+  const { jar } = await githubSignIn();
+  expect(await (await request(jar, "/session")).json()).toMatchObject({
+    user: { id, email: EMAIL },
+  });
+  expect(await store.userCount()).toBe(1);
+  expect(await store.accountCount()).toBe(1);
+  expect(accountLinks).toBe(0);
+});
+
+it("a previously issued token cannot create an unknown user during redemption", async () => {
+  const token = "synthetic-unknown-user-token";
+  const persist = store.adapter.createVerificationToken?.bind(store.adapter);
+  if (!persist) throw new Error("Missing synthetic token store");
+  await persist({
+    identifier: EMAIL,
+    token: createHash("sha256").update(`${token}synthetic-auth-secret`).digest("hex"),
+    expires: new Date("2030-01-01"),
+  });
+  const jar = new CookieJar();
+  await request(
+    jar,
+    `/callback/postmark?${new URLSearchParams({ token, email: EMAIL, callbackUrl: BASE })}`,
+  );
+  expect(await (await request(jar, "/session")).json()).toBeNull();
+  expect(await store.userCount()).toBe(0);
   expect(updateKeys).toEqual([]);
 });
 

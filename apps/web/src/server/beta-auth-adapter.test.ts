@@ -54,9 +54,10 @@ function fixture(input: { erased?: boolean; missingKey?: boolean; lookupError?: 
   return { adapter, storage, user, session, token };
 }
 
-it("supports auth identities, sessions and tokens, not a general writer adapter", async () => {
+it("supports existing-user sessions and tokens, never new-user creation", async () => {
   const f = fixture();
-  await expect(f.adapter.createUser?.(f.user)).resolves.toMatchObject({ id: f.user.id });
+  await expect(f.adapter.createUser?.(f.user)).rejects.toThrow("New beta accounts are closed");
+  expect(f.storage.createUser).not.toHaveBeenCalled();
   await expect(f.adapter.createSession?.(f.session)).resolves.toEqual(f.session);
   await expect(f.adapter.createVerificationToken?.(f.token)).resolves.toEqual(f.token);
   await expect(
@@ -95,9 +96,7 @@ it("never issues or redeems a token for an erased email, irrespective of the reg
 
 it("refuses erased identities before user creation, account linking and session creation", async () => {
   const f = fixture({ erased: true });
-  await expect(f.adapter.createUser?.(f.user)).rejects.toThrow(
-    "erasure_suppression: identity operation refused",
-  );
+  await expect(f.adapter.createUser?.(f.user)).rejects.toThrow("New beta accounts are closed");
   await expect(f.adapter.getUserByEmail?.(f.user.email)).rejects.toThrow(
     "erasure_suppression: identity operation refused",
   );
@@ -164,6 +163,17 @@ it("keeps an absent user lookup null so a stale identity is not treated as a ses
   f.storage.getUser.mockResolvedValueOnce(null);
   await expect(f.adapter.getUser?.("missing-synthetic-user")).resolves.toBeNull();
   expect(f.storage.createUser).not.toHaveBeenCalled();
+});
+
+it("does not persist a verification token for an unknown identity", async () => {
+  const f = fixture();
+  f.storage.getUserByEmail.mockResolvedValue(null);
+  await expect(f.adapter.createVerificationToken?.(f.token)).resolves.toEqual(f.token);
+  expect(f.storage.createVerificationToken).not.toHaveBeenCalled();
+  await expect(
+    f.adapter.useVerificationToken?.({ identifier: f.token.identifier, token: f.token.token }),
+  ).resolves.toBeNull();
+  expect(f.storage.useVerificationToken).not.toHaveBeenCalled();
 });
 
 it("fails closed before all auth mutations if the suppression key is absent", async () => {
