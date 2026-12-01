@@ -17,7 +17,10 @@ const readableTables = new Set([
 function assertAuthSelect(text: string) {
   const from = text.search(/\bFROM\b/i);
   if (from < 0 || /\b(?:UNION|INTO)\b/i.test(text)) throw new Error(refusal);
-  const tail = text.slice(from);
+  // MySQL permits whitespace/newlines around a qualification dot. Fold that
+  // whitespace before matching so `schema` . `table` cannot masquerade as a
+  // bare approved table. Qualified references are outside this grammar.
+  const tail = text.slice(from).replace(/\s*\.\s*/g, ".");
   // The shipped auth readers use named FROM/JOIN tables, not comma joins or
   // computed table expressions. Refuse unknown shapes rather than widen reads.
   if (tail.includes(",")) throw new Error(refusal);
