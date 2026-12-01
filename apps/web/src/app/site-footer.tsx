@@ -74,7 +74,6 @@ export function SiteFooter() {
 
             {isEggheadFreeMode() ? (
               <p className="text-sm text-muted-foreground">
-                Questions about your old account or billing?{" "}
                 <a className="underline" href="mailto:support@egghead.io">
                   support@egghead.io
                 </a>

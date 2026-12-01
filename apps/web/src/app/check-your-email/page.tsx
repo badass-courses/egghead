@@ -1,24 +1,10 @@
 import { Container } from "@egghead/ui/container";
-import Link from "next/link";
+import { redirect } from "next/navigation";
 import { isEggheadFreeMode } from "../../free-mode";
 import { SectionHeader } from "@egghead/ui/structure";
 
 export default function CheckYourEmailPage() {
-  if (isEggheadFreeMode()) {
-    return (
-      <Container as="main" size="narrow">
-        <p>egghead is free to watch. Accounts are paused; no sign-in needed.</p>
-        <p>
-          Need to cancel, get a refund, or ask about your old progress? Email{" "}
-          <a className="underline" href="mailto:support@egghead.io">
-            support@egghead.io
-          </a>
-          .
-        </p>
-        <Link href="/">Home</Link>
-      </Container>
-    );
-  }
+  if (isEggheadFreeMode()) redirect("/");
   return (
     <Container as="main" size="narrow">
       <SectionHeader
