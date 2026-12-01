@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AUTH_QUERY_FINGERPRINTS } from "./auth-query-fingerprints";
+import { compileAuthQueryShapes } from "../../test/auth/auth-query-shapes";
 
 const driver = vi.hoisted(() => {
-  const query = vi.fn(async () => [[]]);
+  const query = vi.fn(async (_sql: unknown, _params?: unknown[]): Promise<[unknown[][]]> => [[]]);
   const execute = vi.fn(async () => [[]]);
   const connection = { query, execute };
   const pool = { ...connection, getConnection: async () => connection };
@@ -26,15 +28,19 @@ describe("separate auth database capability", () => {
     const { getAuthMysqlPool } = await import("./auth-database");
     const { getEggheadMysqlPool } = await import("./local-docker");
     const auth = getAuthMysqlPool();
-    await auth.execute("insert into `egghead_Session` (`sessionToken`) values (?)", ["synthetic"]);
+    await auth.execute(AUTH_QUERY_FINGERPRINTS.createSession, [
+      "synthetic",
+      "synthetic",
+      new Date("2030-01-01"),
+    ]);
     expect(driver.createPool.mock.calls[0]?.[0]).toMatchObject({
       user: "auth",
       multipleStatements: false,
     });
     const reader = getEggheadMysqlPool();
-    expect(() =>
-      reader.execute("insert into `egghead_Session` (`sessionToken`) values (?)", ["synthetic"]),
-    ).toThrow(/non-read/);
+    expect(() => reader.execute(AUTH_QUERY_FINGERPRINTS.createSession, ["synthetic"])).toThrow(
+      /non-read/,
+    );
     expect(driver.createPool.mock.calls[1]?.[0]).toMatchObject({ user: "reader" });
     expect(driver.execute).toHaveBeenCalledOnce();
   });
@@ -64,9 +70,9 @@ describe("separate auth database capability", () => {
     const { getAuthMysqlPool } = await import("./auth-database");
     const auth = getAuthMysqlPool();
     vi.stubEnv("EGGHEAD_AUTH_ENABLED", undefined);
-    expect(() =>
-      auth.execute("insert into `egghead_Session` (`sessionToken`) values (?)", ["synthetic"]),
-    ).toThrow("Beta auth writer is disabled");
+    expect(() => auth.execute(AUTH_QUERY_FINGERPRINTS.createSession, ["synthetic"])).toThrow(
+      "Beta auth writer is disabled",
+    );
     expect(driver.execute).not.toHaveBeenCalled();
   });
 
@@ -74,9 +80,9 @@ describe("separate auth database capability", () => {
     const { getAuthMysqlPool } = await import("./auth-database");
     const auth = getAuthMysqlPool();
     vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
-    expect(() =>
-      auth.execute("insert into `egghead_Session` (`sessionToken`) values (?)", ["synthetic"]),
-    ).toThrow("Beta auth requires the erasure suppression key");
+    expect(() => auth.execute(AUTH_QUERY_FINGERPRINTS.createSession, ["synthetic"])).toThrow(
+      "Beta auth requires the erasure suppression key",
+    );
     expect(driver.execute).not.toHaveBeenCalled();
   });
 
@@ -92,83 +98,105 @@ describe("separate auth database capability", () => {
 });
 
 describe("auth SQL boundary", () => {
-  it("accepts the shipped schema's real Drizzle auth SQL without executing it", async () => {
-    const { drizzle } = await import("drizzle-orm/mysql2");
-    const { eq } = await import("drizzle-orm");
-    const schema = await import("./schema");
-    const { getAuthMysqlPool, assertAuthStatement } = await import("./auth-database");
-    const db = drizzle(getAuthMysqlPool(), { mode: "default", schema });
-    const at = new Date("2030-01-01");
-    const statements = [
-      db
-        .update(schema.users)
-        .set({ id: "synthetic", emailVerified: at })
-        .where(eq(schema.users.id, "synthetic"))
-        .toSQL().sql,
-      db
-        .insert(schema.accounts)
-        .values({
-          userId: "synthetic",
-          provider: "github",
-          providerAccountId: "synthetic",
-          type: "oauth",
-        })
-        .toSQL().sql,
-      db
-        .insert(schema.sessions)
-        .values({ sessionToken: "synthetic", userId: "synthetic", expires: at })
-        .toSQL().sql,
-      db
-        .update(schema.sessions)
-        .set({ expires: at })
-        .where(eq(schema.sessions.sessionToken, "synthetic"))
-        .toSQL().sql,
-      db.delete(schema.sessions).where(eq(schema.sessions.sessionToken, "synthetic")).toSQL().sql,
-      db
-        .insert(schema.verificationTokens)
-        .values({ identifier: "member@example.test", token: "synthetic", expires: at })
-        .toSQL().sql,
-      db
-        .delete(schema.verificationTokens)
-        .where(eq(schema.verificationTokens.token, "synthetic"))
-        .toSQL().sql,
-      db
-        .select({ user: schema.users, session: schema.sessions })
-        .from(schema.sessions)
-        .innerJoin(schema.users, eq(schema.sessions.userId, schema.users.id))
-        .toSQL().sql,
-    ];
-    for (const statement of statements) expect(() => assertAuthStatement(statement)).not.toThrow();
-    const newUserSql = db
-      .insert(schema.users)
-      .values({ id: "synthetic", email: "member@example.test" })
-      .toSQL().sql;
-    expect(() => assertAuthStatement(newUserSql)).toThrow(
-      "Refusing a statement outside the beta auth capability",
-    );
+  it("pins every independently compiled published-adapter shape to the shared runtime list", async () => {
+    const { assertAuthStatement } = await import("./auth-database");
+    const compiled = compileAuthQueryShapes();
+    expect(compiled).toEqual(AUTH_QUERY_FINGERPRINTS);
+    for (const sql of Object.values(compiled)) expect(() => assertAuthStatement(sql)).not.toThrow();
     expect(driver.execute).not.toHaveBeenCalled();
     expect(driver.query).not.toHaveBeenCalled();
   });
 
-  it.each([
-    "select * from `egghead_User` where `email` = ?",
-    "select `hmac` from `egghead_ErasureSuppression` where `hmac` = ?",
-    "select * from `egghead_VerificationToken` where `token` = ?",
-    "select * from `egghead_Session` inner join `egghead_User` on `egghead_User`.`id` = `egghead_Session`.`userId`",
-    "insert into `egghead_Account` (`userId`) values (?)",
-    "insert into `egghead_Session` (`sessionToken`) values (?)",
-    "insert into `egghead_VerificationToken` (`token`) values (?)",
-    "update `egghead_User` set `id` = ?, `emailVerified` = ? where `id` = ?",
-    "update `egghead_Session` set `expires` = ? where `sessionToken` = ?",
-    "delete from `egghead_Session` where `sessionToken` = ?",
-    "delete from `egghead_VerificationToken` where `token` = ?",
-  ])("permits the required auth statement: %s", async (sql) => {
-    const { assertAuthStatement } = await import("./auth-database");
-    expect(() => assertAuthStatement(sql)).not.toThrow();
+  it("executes the published adapter's real queries through the guarded fake driver", async () => {
+    const { drizzle } = await import("drizzle-orm/mysql2");
+    const { mySqlDrizzleAdapter } = await import("@coursebuilder/adapter-drizzle/mysql");
+    const { mysqlTable } = await import("./mysql-table");
+    const { getAuthMysqlPool } = await import("./auth-database");
+    const { createAuthJsAdapter } = await import("../server/auth-js-adapter");
+    const adapter = mySqlDrizzleAdapter(
+      drizzle(getAuthMysqlPool(), { mode: "default" }),
+      mysqlTable,
+    );
+    const id = "synthetic";
+    const at = new Date("2030-01-01");
+    await adapter.getUser?.(id);
+    await adapter.getUserByEmail?.(id);
+    await adapter.getUserByAccount?.({ provider: "github", providerAccountId: id });
+    await adapter.updateUser?.({ id, emailVerified: at });
+    await createAuthJsAdapter(adapter, { fixedAccountInsert: true }).linkAccount?.({
+      userId: id,
+      type: "oauth",
+      provider: "github",
+      providerAccountId: id,
+    });
+    await adapter.createSession?.({ sessionToken: id, userId: id, expires: at });
+    await adapter.getSessionAndUser?.(id);
+    await adapter.updateSession?.({ sessionToken: id, expires: at });
+    await adapter.deleteSession?.(id);
+    await adapter.createVerificationToken?.({ identifier: id, token: id, expires: at });
+    await adapter.useVerificationToken?.({ identifier: id, token: id });
+    // Cover the published adapter's old-token DELETE branch as well as the
+    // empty result above. Raw positional rows match its mysql2 query mode.
+    driver.query.mockResolvedValueOnce([[[id, id, "2030-01-01 00:00:00", "2020-01-01 00:00:00"]]]);
+    await adapter.useVerificationToken?.({ identifier: id, token: id });
+    expect(driver.query.mock.calls.length).toBeGreaterThan(10);
+  });
+
+  it("refuses moving a user's primary key through the verification shape", async () => {
+    const { getAuthMysqlPool } = await import("./auth-database");
+    const auth = getAuthMysqlPool();
+    expect(() =>
+      auth.query(AUTH_QUERY_FINGERPRINTS.verifyUser, ["other", new Date(), "original"]),
+    ).toThrow();
+    expect(driver.query).not.toHaveBeenCalled();
+    await auth.query(AUTH_QUERY_FINGERPRINTS.verifyUser, ["original", new Date(), "original"]);
+    expect(driver.query).toHaveBeenCalledOnce();
   });
 
   it.each([
+    [{ id: "synthetic" }],
+    [["synthetic"]],
+    [undefined],
+    [new Uint8Array([1])],
+    [() => "synthetic"],
+  ])("refuses structural bind expansion: %s", async (values) => {
+    const { getAuthMysqlPool } = await import("./auth-database");
+    const auth = getAuthMysqlPool();
+    expect(() => auth.query(AUTH_QUERY_FINGERPRINTS.userById, [values])).toThrow();
+    expect(() => auth.query({ sql: AUTH_QUERY_FINGERPRINTS.userById, values: [values] })).toThrow();
+    expect(driver.query).not.toHaveBeenCalled();
+  });
+
+  it("checks bind arity and rejects ambiguous values sources", async () => {
+    const { getAuthMysqlPool } = await import("./auth-database");
+    const auth = getAuthMysqlPool();
+    expect(() => auth.query(AUTH_QUERY_FINGERPRINTS.userById, [])).toThrow();
+    expect(() =>
+      auth.query({ sql: AUTH_QUERY_FINGERPRINTS.userById, values: ["synthetic"] }, ["other"]),
+    ).toThrow();
+    expect(driver.query).not.toHaveBeenCalled();
+  });
+
+  it.each(Object.entries(AUTH_QUERY_FINGERPRINTS))(
+    "permits only the reviewed prepared shape %s",
+    async (_name, sql) => {
+      const { assertAuthStatement } = await import("./auth-database");
+      expect(() => assertAuthStatement(sql)).not.toThrow();
+      expect(() => assertAuthStatement(sql.replaceAll(" ", "\n  "))).not.toThrow();
+      expect(() => assertAuthStatement(sql + " limit ?")).toThrow();
+      expect(() => assertAuthStatement(sql.replace("?", "'synthetic'"))).toThrow();
+      expect(() => assertAuthStatement(sql.replace("egghead_", "other_"))).toThrow();
+    },
+  );
+
+  it.each([
     "insert into `egghead_User` (`id`, `email`) values (?, ?)",
+    "SELECT * FROM egghead_User STRAIGHT_JOIN egghead_Purchase",
+    "SELECT * FROM egghead_User WHERE id IN (TABLE egghead_Purchase)",
+    "SELECT * FROM egghead_User WHERE EXISTS (SELECT 1 FROM egghead_Account)",
+    "SELECT * FROM egghead_User WHERE EXISTS (SELECT 1 FROM egghead_Account )",
+    "SELECT * FROM egghead_User LATERAL JOIN egghead_Purchase",
+    "SELECT * FROM egghead_User WHERE id IN (VALUES ROW(1))",
     "select * from `egghead_Entitlement`",
     "select * from `egghead_Purchase`",
     "select * from `egghead_User` join `egghead_Purchase` on 1 = 1",
@@ -192,6 +220,9 @@ describe("auth SQL boundary", () => {
     "insert into `egghead_Purchase` (`userId`) values (?)",
     "create table `egghead_Session` (`id` int)",
     "insert into `egghead_User` (`id`) select `id` from `egghead_User`",
+    "update `egghead_User` set `emailVerified` = ?",
+    "delete from `egghead_Session`",
+    "update `egghead_Session` set `userId` = ? where `sessionToken` = ?",
     "select 1; delete from `egghead_User`",
     "with x as (select 1) delete from `egghead_User`",
     "/* comment */ insert into `egghead_User` (`id`) values (?)",

@@ -1,6 +1,7 @@
 import type { Adapter, AdapterUser } from "@auth/core/adapters";
 import { expect, it, vi } from "vitest";
 import { createBetaAuthAdapter } from "./beta-auth-adapter";
+import { betaAuthAccountRow } from "./beta-auth-account-row";
 
 function fixture(input: { erased?: boolean; missingKey?: boolean; lookupError?: boolean } = {}) {
   const user: AdapterUser = {
@@ -67,6 +68,36 @@ it("supports existing-user sessions and tokens, never new-user creation", async 
   expect("unlinkAccount" in f.adapter).toBe(false);
   expect(Object.keys(f.adapter)).not.toContain("updatePrivateProfile");
 });
+
+it.each([false, true])(
+  "pins account INSERT shape independently of optional provider tokens: %s",
+  async (withTokens) => {
+    const f = fixture();
+    const saved = betaAuthAccountRow({
+      userId: f.user.id,
+      provider: "github",
+      providerAccountId: "synthetic",
+      type: "oauth",
+      ...(withTokens ? { access_token: "synthetic-access", expires_at: 123 } : {}),
+    });
+    expect(saved).toEqual({
+      userId: f.user.id,
+      provider: "github",
+      providerAccountId: "synthetic",
+      type: "oauth",
+      refresh_token: null,
+      access_token: withTokens ? "synthetic-access" : null,
+      oauth_token: null,
+      oauth_token_secret: null,
+      expires_at: withTokens ? 123 : null,
+      token_type: null,
+      scope: null,
+      id_token: null,
+      session_state: null,
+      refresh_token_expires_in: null,
+    });
+  },
+);
 
 it("permits email verification without a name, image, role or profile update", async () => {
   const f = fixture();

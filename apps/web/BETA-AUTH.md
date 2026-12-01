@@ -26,6 +26,16 @@ The runtime remains `beta`. The production-runtime refusal on the beta Vercel pr
 - Keep generic CourseBuilder checkout/prices, workshop checkout, Inngest, progress, reviews, profile writes, billing portal and ordinary Stripe webhook processing fenced exactly as in beta today. The isolated subscription-shadow route is unchanged.
 - Keep new membership checkout closed. With free mode off, the closed pricing state says “New memberships are closed. Existing members can sign in.” and links to sign-in, without sales or Stripe billing copy.
 
+## Exact prepared queries
+
+`src/db/auth-query-fingerprints.ts` is the single reviewed list for both SELECT and mutation SQL. Only whitespace layout is normalized. Identifiers, column order, predicates, joins and `?` placeholders must match a listed query exactly. Arbitrary queries, including otherwise valid auth-table queries, are refused. Comment/multi-statement, UNION, STRAIGHT_JOIN, TABLE, LATERAL, SELECT INTO/VALUES and nested-SELECT checks remain defense in depth, not a substitute for membership in this list.
+
+The independent `test/auth/auth-query-shapes.ts` compiler uses the published adapter's default table set, not the web app's extended User projection. Its equality test pins every listed query. A second test drives the published adapter through a guarded fake mysql2 driver, including token deletion; this catches adapter changes that a hand-built query test could miss. The runtime and tests import the same fingerprint list. Dependency upgrades must pass these contracts before shipping; do not regenerate or widen the list just to silence a mismatch.
+
+The guard also requires one scalar, valid Date or Buffer bind per placeholder; nested arrays/objects, undefined values and ambiguous direct/embedded bind sources are refused. The verification UPDATE must bind the same user id in its SET and WHERE positions, so the fingerprint cannot be used to move an id.
+
+Account linking explicitly fills every nullable token column with a value or null at the beta-only CourseBuilder storage boundary. This preserves one prepared INSERT fingerprint whether GitHub returns optional tokens or not. It does not add profile or user-creation writes. Normal Auth.js session renewal uses the pinned sessionToken/expires update; other update shapes are refused.
+
 ## Deployment inputs
 
 Names only; no values belong in this document or a report:

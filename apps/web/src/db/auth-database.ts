@@ -1,4 +1,5 @@
 import mysql from "mysql2/promise";
+import { AUTH_QUERY_FINGERPRINTS, authQueryFingerprint } from "./auth-query-fingerprints";
 
 import { isBetaAuthEnabled, requireBetaAuthSuppressionKey } from "../coursebuilder/auth-capability";
 import { getEnv } from "../env";
@@ -6,38 +7,9 @@ import { assertDatabaseUrlForRuntime, mysqlConnectionOptionsFromUrl } from "./lo
 
 let pool: mysql.Pool | undefined;
 const refusal = "Refusing a statement outside the beta auth capability";
-const readableTables = new Set([
-  "egghead_user",
-  "egghead_account",
-  "egghead_session",
-  "egghead_verificationtoken",
-  "egghead_erasuresuppression",
-]);
+const permittedQueries = new Set<string>(Object.values(AUTH_QUERY_FINGERPRINTS));
 
-function assertAuthSelect(text: string) {
-  const from = text.search(/\bFROM\b/i);
-  if (from < 0 || /\b(?:UNION|INTO)\b/i.test(text)) throw new Error(refusal);
-  // MySQL permits whitespace/newlines around a qualification dot. Fold that
-  // whitespace before matching so `schema` . `table` cannot masquerade as a
-  // bare approved table. Qualified references are outside this grammar.
-  const tail = text.slice(from).replace(/\s*\.\s*/g, ".");
-  // The shipped auth readers use named FROM/JOIN tables, not comma joins or
-  // computed table expressions. Refuse unknown shapes rather than widen reads.
-  if (tail.includes(",")) throw new Error(refusal);
-  const clauses = tail.match(/\b(?:FROM|JOIN)\b/gi) ?? [];
-  const tables = [...tail.matchAll(/\b(?:FROM|JOIN)\s+`?([a-z0-9_]+)`?(?=\s|$)/gi)];
-  if (
-    tables.length !== clauses.length ||
-    tables.some((table) => !readableTables.has((table[1] ?? "").toLowerCase()))
-  )
-    throw new Error(refusal);
-}
-
-/**
- * Narrow boundary for the published auth adapter's prepared SQL, not a general
- * SQL parser. Unknown statement shapes fail closed. mysql2 multipleStatements
- * is also disabled. No application/commerce adapter receives this connection.
- */
+/** Exact prepared-query capability, never an attempt to parse arbitrary SQL. */
 export function assertAuthStatement(statement: unknown) {
   const text =
     typeof statement === "string"
@@ -49,38 +21,54 @@ export function assertAuthStatement(statement: unknown) {
         ? statement.sql
         : "";
   if (/[;#]|--|\/\*|\*\//.test(text)) throw new Error(refusal);
-  if (/^\s*SELECT\b/i.test(text)) {
-    assertAuthSelect(text);
-    return;
-  }
-  const match =
-    /^\s*(INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+`?(egghead_(?:User|Account|Session|VerificationToken))`?(?=\s|\()/i.exec(
-      text,
-    );
-  if (!match) throw new Error(refusal);
-  const operation = match[1]?.replace(/\s+/g, " ").toUpperCase();
-  const table = match[2]?.toLowerCase();
-  if (/\b(?:SELECT|JOIN|UNION|ON\s+DUPLICATE)\b/i.test(text)) throw new Error(refusal);
-  if (operation === "INSERT INTO" && table !== "egghead_user") return;
-  if (table === "egghead_session") return;
-  if (operation === "DELETE FROM" && table === "egghead_verificationtoken") return;
-  if (operation === "UPDATE" && table === "egghead_user") {
-    const set = /\bSET\s+(.+?)\s+WHERE\b/is.exec(text)?.[1];
-    if (
-      set &&
-      set
-        .split(",")
-        .every((assignment) => /^\s*`?(?:id|emailVerified)`?\s*=\s*\?\s*$/i.test(assignment))
-    )
-      return;
-  }
-  throw new Error(refusal);
+  if (/\b(?:UNION|STRAIGHT_JOIN|TABLE|LATERAL)\b/i.test(text)) throw new Error(refusal);
+  const selects = text.match(/\bSELECT\b/gi)?.length ?? 0;
+  if (selects > 1 || (selects === 1 && /\b(?:INTO|VALUES)\b/i.test(text))) throw new Error(refusal);
+  if (!permittedQueries.has(authQueryFingerprint(text))) throw new Error(refusal);
 }
 
-function assertActiveAuthStatement(statement: unknown) {
+function assertAuthValues(statement: unknown, direct: unknown) {
+  const embedded =
+    typeof statement === "object" && statement !== null && "values" in statement
+      ? statement.values
+      : undefined;
+  if (direct !== undefined && embedded !== undefined) throw new Error(refusal);
+  const raw: unknown = direct === undefined ? embedded : direct;
+  if (!Array.isArray(raw)) throw new Error(refusal);
+  const values: unknown[] = raw;
+  if (
+    !values.every(
+      (value) =>
+        value === null ||
+        typeof value === "string" ||
+        typeof value === "boolean" ||
+        typeof value === "bigint" ||
+        (typeof value === "number" && Number.isFinite(value)) ||
+        (value instanceof Date && Number.isFinite(value.getTime())) ||
+        Buffer.isBuffer(value),
+    )
+  )
+    throw new Error(refusal);
+  const sql =
+    typeof statement === "string"
+      ? statement
+      : typeof statement === "object" &&
+          statement !== null &&
+          "sql" in statement &&
+          typeof statement.sql === "string"
+        ? statement.sql
+        : "";
+  const fingerprint = authQueryFingerprint(sql);
+  if (values.length !== (fingerprint.match(/\?/g)?.length ?? 0)) throw new Error(refusal);
+  if (fingerprint === AUTH_QUERY_FINGERPRINTS.verifyUser && values[0] !== values[2])
+    throw new Error(refusal);
+}
+
+function assertActiveAuthStatement(statement: unknown, values: unknown) {
   if (!isBetaAuthEnabled()) throw new Error("Beta auth writer is disabled");
   requireBetaAuthSuppressionKey();
   assertAuthStatement(statement);
+  assertAuthValues(statement, values);
 }
 
 function guardAuthConnection<T extends mysql.Connection | mysql.Pool>(connection: T): T {
@@ -88,13 +76,13 @@ function guardAuthConnection<T extends mysql.Connection | mysql.Pool>(connection
     get(target, property, receiver) {
       if (property === "query") {
         return (...args: Parameters<typeof target.query>) => {
-          assertActiveAuthStatement(args[0]);
+          assertActiveAuthStatement(args[0], args[1]);
           return target.query(...args);
         };
       }
       if (property === "execute") {
         return (...args: Parameters<typeof target.execute>) => {
-          assertActiveAuthStatement(args[0]);
+          assertActiveAuthStatement(args[0], args[1]);
           return target.execute(...args);
         };
       }

@@ -6,11 +6,14 @@ import { createBetaAuthAdapter } from "./beta-auth-adapter";
 
 /** Shared by Auth.js and its mail provider so neither bypasses strict identity checks. */
 export function getBetaAuthStorage() {
-  return createBetaAuthAdapter(() => createAuthJsAdapter(getAuthCourseBuilderAdapter()), {
-    assertConfigured: () => {
-      if (!isBetaAuthEnabled()) throw new Error("Beta auth writer is disabled");
-      requireBetaAuthSuppressionKey();
+  return createBetaAuthAdapter(
+    () => createAuthJsAdapter(getAuthCourseBuilderAdapter(), { fixedAccountInsert: true }),
+    {
+      assertConfigured: () => {
+        if (!isBetaAuthEnabled()) throw new Error("Beta auth writer is disabled");
+        requireBetaAuthSuppressionKey();
+      },
+      isSuppressed: runtimeSuppressionCheck("send"),
     },
-    isSuppressed: runtimeSuppressionCheck("send"),
-  });
+  );
 }

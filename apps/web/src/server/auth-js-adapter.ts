@@ -1,6 +1,7 @@
 import type { Adapter, AdapterAccount } from "@auth/core/adapters";
 import type { AuthStoragePort } from "@coursebuilder/core/auth";
 import type { IdentityPort } from "@coursebuilder/core/ports/identity";
+import { betaAuthAccountRow } from "./beta-auth-account-row";
 
 /** Keep valid existing sessions readable without extending, creating, or deleting a row. */
 export function createBetaSessionAdapter(adapter: Adapter): Adapter {
@@ -38,6 +39,7 @@ export function createAuthJsAdapter(
       | "unlinkAccount"
       | "createVerificationToken"
     >,
+  options: { fixedAccountInsert?: boolean } = {},
 ): Adapter {
   return {
     ...storage,
@@ -67,6 +69,10 @@ export function createAuthJsAdapter(
     },
     async linkAccount(account) {
       if (!storage.linkAccount) throw new Error("Account linking is unavailable");
+      if (options.fixedAccountInsert) {
+        await storage.linkAccount(betaAuthAccountRow(account));
+        return;
+      }
       await storage.linkAccount({
         ...account,
         session_state:
