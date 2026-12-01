@@ -46,6 +46,18 @@ export const adapterEmailCases = [
     emails: ["résumé@example.test"],
     match: 0,
   },
+  {
+    name: "stored candidate needs trim",
+    input: "user@example.test",
+    emails: ["user@example.test "],
+    match: 0,
+  },
+  {
+    name: "stored candidate needs NFC normalization",
+    input: "résumé@example.test",
+    emails: ["re\u0301sume\u0301@example.test"],
+    match: 0,
+  },
   { name: "no candidate", input: "user@example.test", emails: [], match: null },
 ];
 
