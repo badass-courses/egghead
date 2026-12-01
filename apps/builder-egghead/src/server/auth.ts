@@ -14,6 +14,7 @@ import { userSchema } from '@coursebuilder/core/schemas'
 
 import { accountRowMatch } from './auth-account-tokens'
 import egghead from './egghead-auth-provider'
+import { isSafeSignInEmail } from './sign-in-email-guard'
 
 type Role = 'admin' | 'user' | string
 
@@ -84,6 +85,10 @@ export const authOptions: NextAuthConfig = {
 		},
 	},
 	callbacks: {
+		// Runs before Auth.js links or creates an account; false refuses sign-in.
+		signIn: async ({ user, profile }) => {
+			return isSafeSignInEmail(profile?.email ?? user?.email)
+		},
 		session: async ({ session, user }) => {
 			const dbUser = await db.query.users.findFirst({
 				where: (users, { eq }) => eq(users.id, user.id),
