@@ -6,6 +6,7 @@ vi.mock("../../src/db/local-docker", () => ({ createLocalMysqlConnection: async 
 
 import { getCourseLessonStaticParams, readCourseBySlug } from "../../src/content/course";
 import { collapseCourseCurriculumRows } from "../../src/content/course-curriculum";
+import { assessCourseCurriculumLosses } from "../../src/content/course-curriculum-audit";
 import { canonicalLessonOrderSql, lessonPublicationRank } from "../../src/content/canonical-order";
 import { parentCourseRouteContextsForLessonIds } from "../../src/content/lesson-route-context";
 
@@ -104,6 +105,33 @@ describe("actual uncached course curriculum reader", () => {
   });
 });
 
+it("leaves a fully unique undeleted curriculum unchanged, including order, positions and row identities", () => {
+  const rows = Object.freeze([
+    Object.freeze(lesson("first", "published", 9, "first")),
+    Object.freeze(lesson("second", "retired", 2, "second")),
+    Object.freeze(lesson("third", "published", 7, "third")),
+  ]);
+  const before = structuredClone(rows);
+  const actual = collapseCourseCurriculumRows(rows);
+  expect(actual).toEqual(before);
+  expect(rows).toEqual(before);
+  actual.forEach((row, index) => expect(row).toBe(rows[index]));
+});
+
+it("passes slugless rows through untouched for toLesson to decide", () => {
+  const rows = [
+    lesson("valid", "published", 5, "valid"),
+    { ...lesson("missing", "published", 2), fields: { state: "published" } },
+    lesson("blank", "published", 8, "   "),
+    { ...lesson("null", "published", 3), fields: { slug: null, state: "published" } },
+    { ...lesson("malformed", "published", 4), fields: "not-json" },
+  ];
+  const before = structuredClone(rows);
+  const actual = collapseCourseCurriculumRows(rows);
+  expect(actual).toEqual(before);
+  actual.forEach((row, index) => expect(row).toBe(rows[index]));
+});
+
 it("uses the same publication preference as canonical SQL", () => {
   expect([
     lessonPublicationRank("published"),
@@ -128,6 +156,57 @@ it("keeps position and id tie-breaking independent of incoming array order", () 
   expect(collapseCourseCurriculumRows(rows.toReversed())).toEqual(
     collapseCourseCurriculumRows(rows),
   );
+});
+
+describe("exact membership exceptions in the catalog audit", () => {
+  const exceptions = [
+    { courseId: "approved-course", childId: "approved-child", slug: "approved-slug" },
+  ];
+  const child = { id: "approved-child", slug: "approved-slug", sectionId: null };
+
+  it("accepts the recorded direct parent/child pair", () => {
+    const result = assessCourseCurriculumLosses("approved-course", [child], [], exceptions);
+    expect(result.approvedLostMemberships).toHaveLength(1);
+    expect(result.unexpectedLostMemberships).toEqual([]);
+    expect(result.lostUniqueSlugs).toEqual(["approved-slug"]);
+  });
+
+  it("does not waive the same slug on a different child or course", () => {
+    expect(
+      assessCourseCurriculumLosses(
+        "approved-course",
+        [{ ...child, id: "other-child" }],
+        [],
+        exceptions,
+      ).unexpectedLostMemberships,
+    ).toHaveLength(1);
+    expect(
+      assessCourseCurriculumLosses("other-course", [child], [], exceptions)
+        .unexpectedLostMemberships,
+    ).toHaveLength(1);
+  });
+
+  it("does not waive a section membership with the same course and child", () => {
+    const result = assessCourseCurriculumLosses(
+      "approved-course",
+      [{ ...child, sectionId: "other-parent" }],
+      [],
+      exceptions,
+    );
+    expect(result.approvedLostMemberships).toEqual([]);
+    expect(result.unexpectedLostMemberships).toHaveLength(1);
+  });
+
+  it("still fails an unrelated loss alongside an approved exception", () => {
+    const result = assessCourseCurriculumLosses(
+      "approved-course",
+      [child, { id: "unrelated", slug: "unrelated", sectionId: null }],
+      [],
+      exceptions,
+    );
+    expect(result.approvedLostMemberships).toHaveLength(1);
+    expect(result.unexpectedLostMemberships).toHaveLength(1);
+  });
 });
 
 it("static course routes ignore tombstoned direct, child and section links", async () => {

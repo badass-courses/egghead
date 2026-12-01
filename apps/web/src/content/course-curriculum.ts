@@ -35,5 +35,24 @@ export function collapseCourseCurriculumRows<T extends CurriculumRow>(rows: read
     });
   }
 
-  return [...groups.values()].map(({ row, position }) => Object.assign({}, row, { position }));
+  const kept: T[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    const slug = stringField(fieldsFromJson(row.fields), "slug");
+    if (!slug) {
+      kept.push(row);
+      continue;
+    }
+    if (seen.has(slug)) continue;
+    seen.add(slug);
+    const group = groups.get(slug);
+    if (group) {
+      kept.push(
+        group.row.position === group.position
+          ? group.row
+          : Object.assign({}, group.row, { position: group.position }),
+      );
+    }
+  }
+  return kept;
 }

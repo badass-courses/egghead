@@ -9,6 +9,9 @@ import { z } from "zod";
 import type { RowDataPacket } from "mysql2";
 
 import { readCourseBySlug } from "../apps/web/src/content/course";
+import { assessCourseCurriculumLosses } from "../apps/web/src/content/course-curriculum-audit";
+import recordedExceptions from "./fixtures/curriculum-deleted-link-exceptions.json";
+
 import {
   createLocalMysqlConnection,
   getDatabaseReadOnlyMode,
@@ -16,10 +19,41 @@ import {
 import { publishedResourceSql } from "../apps/web/src/content/publication";
 import { contentResourceSlugSql } from "../apps/web/src/content/resource-slug";
 
+const approvedExceptions = z
+  .object({
+    schema: z.literal("egghead-existing-link-tombstone-exceptions.v1"),
+    databaseWrites: z.literal(0),
+    rows: z
+      .array(
+        z.object({
+          courseId: z.string().min(1),
+          childId: z.string().min(1),
+          slug: z.string().min(1),
+          linkDeletedAt: z.literal("2026-09-23T14:32:06.149Z"),
+          linkUpdatedAt: z.literal("2026-09-23T14:32:06.149Z"),
+          childDeletedAt: z.null(),
+          state: z.literal("published"),
+        }),
+      )
+      .length(2)
+      .refine(
+        (rows) =>
+          new Set(rows.map((row) => JSON.stringify([row.courseId, row.childId]))).size === 2,
+      ),
+  })
+  .parse(recordedExceptions);
+
 const courseSchema = z.object({
   id: z.string(),
   slug: z.string(),
-  lessons: z.array(z.object({ id: z.string(), slug: z.string(), position: z.number() })),
+  lessons: z.array(
+    z.object({
+      id: z.string(),
+      slug: z.string(),
+      position: z.number(),
+      sectionId: z.string().nullable(),
+    }),
+  ),
 });
 const smokeCounts = new Map([
   ["understand-angular-directives-in-depth", 11],
@@ -84,6 +118,12 @@ async function audit() {
     const before = courseSchema.parse(await baselineRead(slug));
     const after = courseSchema.parse(await readCourseBySlug(slug));
     const beforeSlugs = new Set(before.lessons.map((lesson) => lesson.slug));
+    const losses = assessCourseCurriculumLosses(
+      before.id,
+      before.lessons,
+      after.lessons,
+      approvedExceptions.rows,
+    );
     const afterSlugs = new Set(after.lessons.map((lesson) => lesson.slug));
     return {
       courseId: after.id,
@@ -93,7 +133,7 @@ async function audit() {
       afterCount: after.lessons.length,
       beforeRepeatedSlugs: repeatedSlugs(before.lessons.map((lesson) => lesson.slug)),
       afterRepeatedSlugs: repeatedSlugs(after.lessons.map((lesson) => lesson.slug)),
-      lostUniqueSlugs: [...beforeSlugs].filter((entry) => !afterSlugs.has(entry)),
+      ...losses,
       addedUniqueSlugs: [...afterSlugs].filter((entry) => !beforeSlugs.has(entry)),
       smokeExpected: smokeCounts.get(slug) ?? null,
       smokeMatches: !smokeCounts.has(slug) || after.lessons.length === smokeCounts.get(slug),
@@ -115,7 +155,7 @@ async function audit() {
   await Promise.all(Array.from({ length: 4 }, () => nextCourse()));
   courses.sort((left, right) => left.slug.localeCompare(right.slug));
   const result = {
-    schema: "egghead-real-curriculum-audit.v1",
+    schema: "egghead-real-curriculum-audit.v2",
     generatedAt: new Date().toISOString(),
     databaseWrites: 0,
     method: "immutable-base-reader-with-uncached-seam-versus-patched-readCourseBySlug",
@@ -133,13 +173,35 @@ async function audit() {
       0,
     ),
     lostUniqueSlugs: courses.reduce((count, course) => count + course.lostUniqueSlugs.length, 0),
+    approvedLostMemberships: courses.reduce(
+      (count, course) => count + course.approvedLostMemberships.length,
+      0,
+    ),
+    unexpectedLostMemberships: courses.reduce(
+      (count, course) => count + course.unexpectedLostMemberships.length,
+      0,
+    ),
+    exceptionSourceSha256: createHash("sha256")
+      .update(
+        fs.readFileSync(
+          path.join(root, "scripts/fixtures/curriculum-deleted-link-exceptions.json"),
+        ),
+      )
+      .digest("hex"),
     ok:
+      approvedExceptions.rows.every((exception) =>
+        courses.some((course) =>
+          course.approvedLostMemberships.some(
+            (loss) => loss.courseId === exception.courseId && loss.childId === exception.childId,
+          ),
+        ),
+      ) &&
       courses.length === 437 &&
       courses.every(
         (course) =>
           course.sameCourseIdentity &&
           !course.afterRepeatedSlugs.length &&
-          !course.lostUniqueSlugs.length &&
+          !course.unexpectedLostMemberships.length &&
           !course.addedUniqueSlugs.length &&
           course.smokeMatches,
       ),
