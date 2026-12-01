@@ -9,7 +9,9 @@ const PRINTABLE_ASCII = /^[\x21-\x7e]+$/
 
 export function isSafeSignInEmail(email: unknown): boolean {
 	if (typeof email !== 'string') return false
-	const trimmed = email.trim()
+	// Strip only ASCII spaces; String#trim would also strip tabs, newlines and
+	// Unicode whitespace, which must be refused, not ignored.
+	const trimmed = email.replace(/^ +| +$/g, '')
 	if (!PRINTABLE_ASCII.test(trimmed)) return false
 	const at = trimmed.lastIndexOf('@')
 	if (at <= 0 || at === trimmed.length - 1) return false

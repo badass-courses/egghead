@@ -22,6 +22,16 @@ describe('builder sign-in email guard (sec-20261201-001)', () => {
 		expect(isSafeSignInEmail('staff@mail.XN--gghead-9ua.io')).toBe(false)
 	})
 
+	it('refuses control characters, DEL and non-ASCII whitespace, even at the edges', () => {
+		expect(isSafeSignInEmail('\tstaff@egghead.io')).toBe(false)
+		expect(isSafeSignInEmail('staff@egghead.io\n')).toBe(false)
+		expect(isSafeSignInEmail('staff@egghead.io\u00a0')).toBe(false)
+		expect(isSafeSignInEmail('\u2003staff@egghead.io')).toBe(false)
+		expect(isSafeSignInEmail('staff\u0000@egghead.io')).toBe(false)
+		expect(isSafeSignInEmail('staff\u007f@egghead.io')).toBe(false)
+		expect(isSafeSignInEmail('staff@egghead.io\u200b')).toBe(false)
+	})
+
 	it('refuses missing or malformed addresses', () => {
 		expect(isSafeSignInEmail(undefined)).toBe(false)
 		expect(isSafeSignInEmail(null)).toBe(false)

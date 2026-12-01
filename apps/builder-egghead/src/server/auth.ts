@@ -87,7 +87,9 @@ export const authOptions: NextAuthConfig = {
 	callbacks: {
 		// Runs before Auth.js links or creates an account; false refuses sign-in.
 		signIn: async ({ user, profile }) => {
-			return isSafeSignInEmail(profile?.email ?? user?.email)
+			// Check every email Auth.js may use; the magic-link path has no profile.
+			const emails = [profile?.email, user?.email].filter((email) => email != null)
+			return emails.length > 0 && emails.every(isSafeSignInEmail)
 		},
 		session: async ({ session, user }) => {
 			const dbUser = await db.query.users.findFirst({
