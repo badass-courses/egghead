@@ -1,15 +1,33 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Pool } from "mysql2/promise";
 import { AUTH_QUERY_FINGERPRINTS } from "./auth-query-fingerprints";
 import { compileAuthQueryShapes } from "../../test/auth/auth-query-shapes";
 
 const driver = vi.hoisted(() => {
   const query = vi.fn(async (_sql: unknown, _params?: unknown[]): Promise<[unknown[][]]> => [[]]);
-  const execute = vi.fn(async () => [[]]);
+  const execute = vi.fn(async (_sql: unknown, _params?: unknown[]): Promise<[unknown[][]]> => [[]]);
   const connection = { query, execute };
   const pool = { ...connection, getConnection: async () => connection };
   return { query, execute, pool, createPool: vi.fn<(options: unknown) => typeof pool>(() => pool) };
 });
 vi.mock("mysql2/promise", () => ({ default: { createPool: driver.createPool } }));
+
+// Deliberately malformed inputs cannot satisfy mysql2's differing query/execute
+// overloads. Invoke dynamically to test the runtime boundary, without casts.
+function invokeUnknownStatement(
+  connection: Pick<Pool, "query" | "execute">,
+  method: "query" | "execute",
+  statement: unknown,
+  values?: unknown,
+): unknown {
+  return Reflect.apply(
+    connection[method],
+    connection,
+    values === undefined ? [statement] : [statement, values],
+  );
+}
+
+const typeCast = () => null;
 
 beforeEach(() => {
   vi.resetModules();
@@ -166,6 +184,110 @@ describe("auth SQL boundary", () => {
     expect(() => auth.query({ sql: AUTH_QUERY_FINGERPRINTS.userById, values: [values] })).toThrow();
     expect(driver.query).not.toHaveBeenCalled();
   });
+
+  it.each(["query", "execute"] as const)(
+    "%s snapshots accessor-backed SQL and values once",
+    async (method) => {
+      const { getAuthMysqlPool } = await import("./auth-database");
+      const auth = getAuthMysqlPool();
+      const sql = AUTH_QUERY_FINGERPRINTS.userById;
+      let sqlReads = 0;
+      let valueReads = 0;
+      const source = {
+        typeCast,
+        get sql() {
+          sqlReads++;
+          return sqlReads <= 4 ? sql : "delete from `egghead_User`";
+        },
+        get values() {
+          valueReads++;
+          return valueReads === 1 ? ["synthetic"] : [{ unsafe: true }];
+        },
+        rowsAsArray: true,
+      };
+      await invokeUnknownStatement(auth, method, source);
+      expect(sqlReads).toBe(1);
+      expect(valueReads).toBe(1);
+      const forwarded: unknown =
+        method === "query" ? driver.query.mock.calls[0]?.[0] : driver.execute.mock.calls[0]?.[0];
+      expect(forwarded).not.toBe(source);
+      expect(forwarded).toMatchObject({ sql, rowsAsArray: true, typeCast });
+      expect(Object.getOwnPropertyDescriptor(forwarded, "sql")).toEqual({
+        value: sql,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      expect(
+        method === "query" ? driver.query.mock.calls[0]?.[1] : driver.execute.mock.calls[0]?.[1],
+      ).toEqual(["synthetic"]);
+    },
+  );
+
+  it.each(["query", "execute"] as const)(
+    "%s copies accessor-backed bind slots once",
+    async (method) => {
+      const { getAuthMysqlPool } = await import("./auth-database");
+      let reads = 0;
+      const source = ["synthetic"];
+      Object.defineProperty(source, "0", {
+        enumerable: true,
+        get() {
+          reads++;
+          return reads === 1 ? "synthetic" : { unsafe: true };
+        },
+      });
+      await invokeUnknownStatement(
+        getAuthMysqlPool(),
+        method,
+        AUTH_QUERY_FINGERPRINTS.userById,
+        source,
+      );
+      const forwarded =
+        method === "query" ? driver.query.mock.calls[0]?.[1] : driver.execute.mock.calls[0]?.[1];
+      expect(reads).toBe(1);
+      expect(forwarded).toEqual(["synthetic"]);
+      expect(forwarded).not.toBe(source);
+    },
+  );
+
+  it.each(["query", "execute"] as const)(
+    "%s refuses non-plain statement objects",
+    async (method) => {
+      const { getAuthMysqlPool } = await import("./auth-database");
+      class Statement {
+        sql = AUTH_QUERY_FINGERPRINTS.userById;
+        values = ["synthetic"];
+      }
+      expect(() => invokeUnknownStatement(getAuthMysqlPool(), method, new Statement())).toThrow();
+      expect(driver.query).not.toHaveBeenCalled();
+      expect(driver.execute).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["query", "execute"] as const)(
+    "%s rejects sparse binds including embedded values and checked-out connections",
+    async (method) => {
+      const { getAuthMysqlPool } = await import("./auth-database");
+      const auth = getAuthMysqlPool();
+      const sparse = Array<unknown>(1);
+      expect(() =>
+        invokeUnknownStatement(auth, method, AUTH_QUERY_FINGERPRINTS.userById, sparse),
+      ).toThrow();
+      expect(() =>
+        invokeUnknownStatement(auth, method, {
+          sql: AUTH_QUERY_FINGERPRINTS.userById,
+          values: sparse,
+        }),
+      ).toThrow();
+      const connection = await auth.getConnection();
+      expect(() =>
+        invokeUnknownStatement(connection, method, AUTH_QUERY_FINGERPRINTS.userById, sparse),
+      ).toThrow();
+      expect(driver.query).not.toHaveBeenCalled();
+      expect(driver.execute).not.toHaveBeenCalled();
+    },
+  );
 
   it("checks bind arity and rejects ambiguous values sources", async () => {
     const { getAuthMysqlPool } = await import("./auth-database");

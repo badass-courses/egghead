@@ -1,5 +1,6 @@
 import { Auth } from "@auth/core";
 import { createHash } from "node:crypto";
+import { inspect } from "node:util";
 import type { Adapter } from "@auth/core/adapters";
 import type { NextAuthConfig } from "next-auth";
 import type { SQL } from "drizzle-orm";
@@ -144,6 +145,7 @@ beforeEach(() => {
   vi.stubGlobal("fetch", mail);
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
 });
@@ -248,6 +250,35 @@ it.each([true])(
     expect(boundary.progressImport).not.toHaveBeenCalled();
   },
 );
+
+it("a real failed sign-in logs no token, secret, credential URL or mailbox with the application logger", async () => {
+  await store.seedUser(EMAIL);
+  await start();
+  const link = deliveredLink();
+  const token = new URL(link).searchParams.get("token");
+  if (!token) throw new Error("Missing synthetic callback token");
+  const forbidden = [
+    token,
+    KEY,
+    "synthetic-auth-secret",
+    "synthetic-github-secret",
+    "synthetic-github-access",
+    "synthetic-postmark",
+    "mysql://synthetic:password@example.test/db",
+    EMAIL,
+  ];
+  store.adapter.useVerificationToken = async () => {
+    throw new Error(forbidden.join(" "));
+  };
+  const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const { authConfig } = await import("../../src/coursebuilder/auth-config");
+  const response = await Auth(new Request(link), { ...authConfig, basePath: "/api/auth" });
+  expect(response.status).toBe(302);
+  expect(response.headers.getSetCookie().join("; ")).not.toContain("session-token=");
+  expect(errors).toHaveBeenCalled();
+  const logged = inspect(errors.mock.calls, { depth: 10 });
+  for (const secret of forbidden) expect(logged).not.toContain(secret);
+});
 
 it("unknown magic-link requests deliver nothing and get the same check-email response", async () => {
   const unknown = await start("unknown@example.test");

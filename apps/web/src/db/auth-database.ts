@@ -9,17 +9,22 @@ let pool: mysql.Pool | undefined;
 const refusal = "Refusing a statement outside the beta auth capability";
 const permittedQueries = new Set<string>(Object.values(AUTH_QUERY_FINGERPRINTS));
 
+/** Materialize caller-owned accessors once; never pass the source to mysql2. */
+function snapshotAuthStatement(statement: unknown) {
+  if (typeof statement === "string")
+    return { sql: statement, options: { sql: statement }, embedded: undefined };
+  if (typeof statement !== "object" || statement === null) throw new Error(refusal);
+  const prototype: unknown = Object.getPrototypeOf(statement);
+  if (prototype !== Object.prototype && prototype !== null) throw new Error(refusal);
+  const snapshot: Record<string, unknown> = { ...statement };
+  const { sql, values: embedded, ...options } = snapshot;
+  if (typeof sql !== "string") throw new Error(refusal);
+  return { sql, options: { ...options, sql }, embedded };
+}
+
 /** Exact prepared-query capability, never an attempt to parse arbitrary SQL. */
 export function assertAuthStatement(statement: unknown) {
-  const text =
-    typeof statement === "string"
-      ? statement
-      : typeof statement === "object" &&
-          statement !== null &&
-          "sql" in statement &&
-          typeof statement.sql === "string"
-        ? statement.sql
-        : "";
+  const { sql: text } = snapshotAuthStatement(statement);
   if (/[;#]|--|\/\*|\*\//.test(text)) throw new Error(refusal);
   if (/\b(?:UNION|STRAIGHT_JOIN|TABLE|LATERAL)\b/i.test(text)) throw new Error(refusal);
   const selects = text.match(/\bSELECT\b/gi)?.length ?? 0;
@@ -27,48 +32,46 @@ export function assertAuthStatement(statement: unknown) {
   if (!permittedQueries.has(authQueryFingerprint(text))) throw new Error(refusal);
 }
 
-function assertAuthValues(statement: unknown, direct: unknown) {
-  const embedded =
-    typeof statement === "object" && statement !== null && "values" in statement
-      ? statement.values
-      : undefined;
+function snapshotAuthValues(sql: string, embedded: unknown, direct: unknown) {
   if (direct !== undefined && embedded !== undefined) throw new Error(refusal);
   const raw: unknown = direct === undefined ? embedded : direct;
   if (!Array.isArray(raw)) throw new Error(refusal);
-  const values: unknown[] = raw;
-  if (
-    !values.every(
-      (value) =>
-        value === null ||
-        typeof value === "string" ||
-        typeof value === "boolean" ||
-        typeof value === "bigint" ||
-        (typeof value === "number" && Number.isFinite(value)) ||
-        (value instanceof Date && Number.isFinite(value.getTime())) ||
-        Buffer.isBuffer(value),
-    )
-  )
-    throw new Error(refusal);
-  const sql =
-    typeof statement === "string"
-      ? statement
-      : typeof statement === "object" &&
-          statement !== null &&
-          "sql" in statement &&
-          typeof statement.sql === "string"
-        ? statement.sql
-        : "";
   const fingerprint = authQueryFingerprint(sql);
-  if (values.length !== (fingerprint.match(/\?/g)?.length ?? 0)) throw new Error(refusal);
+  if (raw.length !== (fingerprint.match(/\?/g)?.length ?? 0)) throw new Error(refusal);
+  const values: Array<string | number | bigint | boolean | null | Date | Buffer> = [];
+  for (let index = 0; index < raw.length; index++) {
+    if (!Object.hasOwn(raw, index)) throw new Error(refusal);
+    const value: unknown = raw[index];
+    if (
+      value === null ||
+      typeof value === "string" ||
+      typeof value === "boolean" ||
+      typeof value === "bigint" ||
+      (typeof value === "number" && Number.isFinite(value))
+    ) {
+      values.push(value);
+    } else if (value instanceof Date && Number.isFinite(Date.prototype.getTime.call(value))) {
+      values.push(new Date(Date.prototype.getTime.call(value)));
+    } else if (Buffer.isBuffer(value)) {
+      values.push(Buffer.from(value));
+    } else {
+      throw new Error(refusal);
+    }
+  }
   if (fingerprint === AUTH_QUERY_FINGERPRINTS.verifyUser && values[0] !== values[2])
     throw new Error(refusal);
+  return values;
 }
 
-function assertActiveAuthStatement(statement: unknown, values: unknown) {
+function snapshotActiveAuthQuery(statement: unknown, direct: unknown) {
   if (!isBetaAuthEnabled()) throw new Error("Beta auth writer is disabled");
   requireBetaAuthSuppressionKey();
-  assertAuthStatement(statement);
-  assertAuthValues(statement, values);
+  const snapshot = snapshotAuthStatement(statement);
+  assertAuthStatement(snapshot.sql);
+  return {
+    options: snapshot.options,
+    values: snapshotAuthValues(snapshot.sql, snapshot.embedded, direct),
+  };
 }
 
 function guardAuthConnection<T extends mysql.Connection | mysql.Pool>(connection: T): T {
@@ -76,14 +79,14 @@ function guardAuthConnection<T extends mysql.Connection | mysql.Pool>(connection
     get(target, property, receiver) {
       if (property === "query") {
         return (...args: Parameters<typeof target.query>) => {
-          assertActiveAuthStatement(args[0], args[1]);
-          return target.query(...args);
+          const snapshot = snapshotActiveAuthQuery(args[0], args[1]);
+          return target.query(snapshot.options, snapshot.values);
         };
       }
       if (property === "execute") {
         return (...args: Parameters<typeof target.execute>) => {
-          assertActiveAuthStatement(args[0], args[1]);
-          return target.execute(...args);
+          const snapshot = snapshotActiveAuthQuery(args[0], args[1]);
+          return target.execute(snapshot.options, snapshot.values);
         };
       }
       if (property === "getConnection" && "getConnection" in target) {

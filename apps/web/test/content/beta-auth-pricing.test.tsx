@@ -36,19 +36,28 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it.each([undefined, "1"])("closed pricing is a sign-in notice, with auth flag %s", async (flag) => {
-  vi.stubEnv("EGGHEAD_AUTH_ENABLED", flag);
-  const stream = await renderToReadableStream(<PricingPage searchParams={Promise.resolve({})} />);
-  await stream.allReady;
-  const html = await new Response(stream).text();
-  expect(html).toContain("New memberships are closed. Existing members can sign in.");
-  expect(html).toContain('href="/login"');
-  expect(html).not.toMatch(
-    /Learn without the paywalls|billing schedule|Stripe|Subscription options|check back soon/,
-  );
-  expect(reads.products).not.toHaveBeenCalled();
-  expect(reads.user).not.toHaveBeenCalled();
-});
+it.each([undefined, "0", "true", "1"])(
+  "closed pricing offers sign-in only with auth flag enabled: %s",
+  async (flag) => {
+    vi.stubEnv("EGGHEAD_AUTH_ENABLED", flag);
+    const stream = await renderToReadableStream(<PricingPage searchParams={Promise.resolve({})} />);
+    await stream.allReady;
+    const html = await new Response(stream).text();
+    expect(html).toContain("New memberships are closed.");
+    if (flag === "1") {
+      expect(html).toContain("Existing members can sign in.");
+      expect(html).toContain('href="/login"');
+    } else {
+      expect(html).not.toContain("Existing members can sign in.");
+      expect(html).not.toContain('href="/login"');
+    }
+    expect(html).not.toMatch(
+      /Learn without the paywalls|billing schedule|Stripe|Subscription options|check back soon/,
+    );
+    expect(reads.products).not.toHaveBeenCalled();
+    expect(reads.user).not.toHaveBeenCalled();
+  },
+);
 
 it("retains the existing free-mode pricing redirect", () => {
   vi.stubEnv("EGGHEAD_FREE_MODE", "1");

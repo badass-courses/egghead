@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { isEggheadFreeMode } from "../../free-mode";
+import { isAuthEnabled } from "../../coursebuilder/auth-capability";
 import { redirect } from "next/navigation";
 import { connection } from "next/server";
 import { Suspense } from "react";
@@ -21,14 +22,17 @@ type PricingProps = {
 };
 
 function ClosedMembershipPricing() {
+  const authEnabled = isAuthEnabled();
   return (
     <section className={subscriptionPanelClassName}>
       <p className="text-center font-semibold">
-        New memberships are closed. Existing members can sign in.
+        New memberships are closed.{authEnabled ? " Existing members can sign in." : ""}
       </p>
-      <Link className="text-center underline" href="/login">
-        Sign in
-      </Link>
+      {authEnabled ? (
+        <Link className="text-center underline" href="/login">
+          Sign in
+        </Link>
+      ) : null}
     </section>
   );
 }

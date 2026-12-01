@@ -87,7 +87,7 @@ const adapter = createAuthJsAdapter(getCourseBuilderAdapter());
 const readOnlyBeta = isReadOnlyBeta();
 const betaAuth = isBetaAuthEnabled();
 const checkSuppression = runtimeSuppressionCheck("send");
-export const authConfig = createAuthConfig({
+const resolvedAuthConfig = createAuthConfig({
   adapter: betaAuth
     ? getBetaAuthStorage()
     : readOnlyBeta
@@ -111,3 +111,18 @@ export const authConfig = createAuthConfig({
       }),
   secret: authSecret,
 }) satisfies NextAuthConfig;
+
+export const authConfig = {
+  ...resolvedAuthConfig,
+  ...(betaAuth
+    ? {
+        // Auth.js defaults include Error causes and adapter arguments. A failed
+        // beta sign-in must not log credentials, link tokens or private mailboxes.
+        logger: {
+          error: () => console.error("[auth] Beta authentication failed"),
+          warn: () => console.warn("[auth] Beta authentication warning"),
+          debug: () => undefined,
+        },
+      }
+    : {}),
+} satisfies NextAuthConfig;

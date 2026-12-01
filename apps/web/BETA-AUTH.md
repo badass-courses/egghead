@@ -24,13 +24,16 @@ The runtime remains `beta`. The production-runtime refusal on the beta Vercel pr
 - Disable the own-form erasure-reclaim allowance in auth-enabled beta. Support must lift a tombstone before the person can receive a link. Do not lift tombstones on verified sign-in.
 - Enable only sign-in delivery through Postmark. The general email helper remains disabled in beta. GitHub requires its existing verified-email rule.
 - Keep generic CourseBuilder checkout/prices, workshop checkout, Inngest, progress, reviews, profile writes, billing portal and ordinary Stripe webhook processing fenced exactly as in beta today. The isolated subscription-shadow route is unchanged.
-- Keep new membership checkout closed. With free mode off, the closed pricing state says “New memberships are closed. Existing members can sign in.” and links to sign-in, without sales or Stripe billing copy.
+- Keep new membership checkout closed. With free mode off, closed pricing says “New memberships are closed.” It adds “Existing members can sign in.” and a sign-in link only when auth is enabled, without sales or Stripe billing copy.
+- Beta auth emits fixed authentication error/warning log events, never Auth.js's raw Error causes or adapter arguments. Debug output is disabled. A real failed-callback regression injects sensitive fixture values into an adapter error and verifies that no token, credential, secret or mailbox reaches the application logger. Other runtimes retain their existing logger.
 
 ## Exact prepared queries
 
 `src/db/auth-query-fingerprints.ts` is the single reviewed list for both SELECT and mutation SQL. Only whitespace layout is normalized. Identifiers, column order, predicates, joins and `?` placeholders must match a listed query exactly. Arbitrary queries, including otherwise valid auth-table queries, are refused. Comment/multi-statement, UNION, STRAIGHT_JOIN, TABLE, LATERAL, SELECT INTO/VALUES and nested-SELECT checks remain defense in depth, not a substitute for membership in this list.
 
 The independent `test/auth/auth-query-shapes.ts` compiler uses the published adapter's default table set, not the web app's extended User projection. Its equality test pins every listed query. A second test drives the published adapter through a guarded fake mysql2 driver, including token deletion; this catches adapter changes that a hand-built query test could miss. The runtime and tests import the same fingerprint list. Dependency upgrades must pass these contracts before shipping; do not regenerate or widen the list just to silence a mismatch.
+
+The guard materializes plain query options once and sends a fresh object to mysql2. Accessor-backed SQL/values cannot change between validation and execution, and non-plain statement objects are refused. Binds are copied into a dense array, reading each own index once; holes and inherited slots are refused. Valid Date/Buffer binds are cloned. Drizzle's rowsAsArray/typeCast options are retained.
 
 The guard also requires one scalar, valid Date or Buffer bind per placeholder; nested arrays/objects, undefined values and ambiguous direct/embedded bind sources are refused. The verification UPDATE must bind the same user id in its SET and WHERE positions, so the fingerprint cannot be used to move an id.
 
