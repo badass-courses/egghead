@@ -76,6 +76,7 @@ export async function parentCourseRouteContextsForLessonIds(
          AND parent.deletedAt IS NULL
          ${publishedResourceSql("parent")}
         WHERE directLink.resourceId IN (${lessonPlaceholders})
+          AND directLink.deletedAt IS NULL
           AND ${courseResourceCondition("parent")}
 
         UNION ALL
@@ -99,6 +100,8 @@ export async function parentCourseRouteContextsForLessonIds(
          AND parent.deletedAt IS NULL
          ${publishedResourceSql("parent")}
         WHERE lessonLink.resourceId IN (${lessonPlaceholders})
+          AND lessonLink.deletedAt IS NULL
+          AND sectionLink.deletedAt IS NULL
           AND section.type = 'section'
           AND ${courseResourceCondition("parent")}
       ) route
