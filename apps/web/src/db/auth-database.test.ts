@@ -186,68 +186,128 @@ describe("auth SQL boundary", () => {
   });
 
   it.each(["query", "execute"] as const)(
-    "%s snapshots accessor-backed SQL and values once",
+    "%s forwards only fresh data-property options and dense binds",
     async (method) => {
       const { getAuthMysqlPool } = await import("./auth-database");
-      const auth = getAuthMysqlPool();
-      const sql = AUTH_QUERY_FINGERPRINTS.userById;
-      let sqlReads = 0;
-      let valueReads = 0;
       const source = {
-        typeCast,
-        get sql() {
-          sqlReads++;
-          return sqlReads <= 4 ? sql : "delete from `egghead_User`";
-        },
-        get values() {
-          valueReads++;
-          return valueReads === 1 ? ["synthetic"] : [{ unsafe: true }];
-        },
+        sql: AUTH_QUERY_FINGERPRINTS.userById,
+        values: ["synthetic"],
         rowsAsArray: true,
+        typeCast,
       };
-      await invokeUnknownStatement(auth, method, source);
-      expect(sqlReads).toBe(1);
-      expect(valueReads).toBe(1);
+      await invokeUnknownStatement(getAuthMysqlPool(), method, source);
       const forwarded: unknown =
         method === "query" ? driver.query.mock.calls[0]?.[0] : driver.execute.mock.calls[0]?.[0];
+      const values =
+        method === "query" ? driver.query.mock.calls[0]?.[1] : driver.execute.mock.calls[0]?.[1];
       expect(forwarded).not.toBe(source);
-      expect(forwarded).toMatchObject({ sql, rowsAsArray: true, typeCast });
+      expect(forwarded).toMatchObject({ sql: source.sql, rowsAsArray: true, typeCast });
       expect(Object.getOwnPropertyDescriptor(forwarded, "sql")).toEqual({
-        value: sql,
+        value: source.sql,
         writable: true,
         enumerable: true,
         configurable: true,
       });
-      expect(
-        method === "query" ? driver.query.mock.calls[0]?.[1] : driver.execute.mock.calls[0]?.[1],
-      ).toEqual(["synthetic"]);
+      expect(values).toEqual(["synthetic"]);
+      expect(values).not.toBe(source.values);
     },
   );
 
   it.each(["query", "execute"] as const)(
-    "%s copies accessor-backed bind slots once",
+    "%s refuses option accessors without calling them",
     async (method) => {
       const { getAuthMysqlPool } = await import("./auth-database");
       let reads = 0;
+      const get = () => {
+        reads++;
+        return AUTH_QUERY_FINGERPRINTS.userById;
+      };
+      for (const key of ["sql", "values", "rowsAsArray", "typeCast"]) {
+        const source = {
+          sql: AUTH_QUERY_FINGERPRINTS.userById,
+          values: ["synthetic"],
+          rowsAsArray: true,
+          typeCast,
+        };
+        Object.defineProperty(source, key, { enumerable: true, get });
+        expect(() => invokeUnknownStatement(getAuthMysqlPool(), method, source)).toThrow();
+      }
+      expect(reads).toBe(0);
+      expect(driver.query).not.toHaveBeenCalled();
+      expect(driver.execute).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["query", "execute"] as const)(
+    "%s refuses an index getter that appends after the old arity check",
+    async (method) => {
+      const { getAuthMysqlPool } = await import("./auth-database");
       const source = ["synthetic"];
+      let reads = 0;
       Object.defineProperty(source, "0", {
         enumerable: true,
         get() {
           reads++;
-          return reads === 1 ? "synthetic" : { unsafe: true };
+          source.push("appended");
+          return "synthetic";
         },
       });
-      await invokeUnknownStatement(
-        getAuthMysqlPool(),
-        method,
-        AUTH_QUERY_FINGERPRINTS.userById,
-        source,
+      expect(() =>
+        invokeUnknownStatement(
+          getAuthMysqlPool(),
+          method,
+          AUTH_QUERY_FINGERPRINTS.userById,
+          source,
+        ),
+      ).toThrow();
+      expect(source.length).toBe(1);
+      expect(reads).toBe(0);
+      expect(driver.query).not.toHaveBeenCalled();
+      expect(driver.execute).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["query", "execute"] as const)(
+    "%s refuses inherited indexed values and array subclasses",
+    async (method) => {
+      const { getAuthMysqlPool } = await import("./auth-database");
+      const inherited = Array<unknown>(1);
+      Object.setPrototypeOf(
+        inherited,
+        Object.create(Array.prototype, { 0: { value: "synthetic" } }),
       );
-      const forwarded =
-        method === "query" ? driver.query.mock.calls[0]?.[1] : driver.execute.mock.calls[0]?.[1];
-      expect(reads).toBe(1);
-      expect(forwarded).toEqual(["synthetic"]);
-      expect(forwarded).not.toBe(source);
+      class Values extends Array<string> {}
+      for (const values of [inherited, new Values("synthetic")]) {
+        expect(() =>
+          invokeUnknownStatement(
+            getAuthMysqlPool(),
+            method,
+            AUTH_QUERY_FINGERPRINTS.userById,
+            values,
+          ),
+        ).toThrow();
+      }
+      expect(driver.query).not.toHaveBeenCalled();
+      expect(driver.execute).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["query", "execute"] as const)(
+    "%s refuses extra own string or symbol keys on binds",
+    async (method) => {
+      const { getAuthMysqlPool } = await import("./auth-database");
+      for (const key of ["extra", Symbol("extra")]) {
+        const values = ["synthetic"];
+        Object.defineProperty(values, key, { value: "extra" });
+        expect(() =>
+          invokeUnknownStatement(getAuthMysqlPool(), method, {
+            sql: AUTH_QUERY_FINGERPRINTS.userById,
+            values,
+          }),
+        ).toThrow();
+      }
+      expect(driver.query).not.toHaveBeenCalled();
+      expect(driver.execute).not.toHaveBeenCalled();
     },
   );
 

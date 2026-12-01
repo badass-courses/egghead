@@ -9,14 +9,24 @@ let pool: mysql.Pool | undefined;
 const refusal = "Refusing a statement outside the beta auth capability";
 const permittedQueries = new Set<string>(Object.values(AUTH_QUERY_FINGERPRINTS));
 
-/** Materialize caller-owned accessors once; never pass the source to mysql2. */
+function ownDataValue(source: object, key: PropertyKey): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(source, key);
+  if (!descriptor || !Object.hasOwn(descriptor, "value")) throw new Error(refusal);
+  return descriptor.value;
+}
+
+/** Snapshot data properties only, without ever invoking caller-owned accessors. */
 function snapshotAuthStatement(statement: unknown) {
   if (typeof statement === "string")
     return { sql: statement, options: { sql: statement }, embedded: undefined };
   if (typeof statement !== "object" || statement === null) throw new Error(refusal);
   const prototype: unknown = Object.getPrototypeOf(statement);
   if (prototype !== Object.prototype && prototype !== null) throw new Error(refusal);
-  const snapshot: Record<string, unknown> = { ...statement };
+  const snapshot: Record<string, unknown> = {};
+  for (const key of Reflect.ownKeys(statement)) {
+    if (typeof key !== "string") throw new Error(refusal);
+    Object.defineProperty(snapshot, key, { value: ownDataValue(statement, key), enumerable: true });
+  }
   const { sql, values: embedded, ...options } = snapshot;
   if (typeof sql !== "string") throw new Error(refusal);
   return { sql, options: { ...options, sql }, embedded };
@@ -35,13 +45,16 @@ export function assertAuthStatement(statement: unknown) {
 function snapshotAuthValues(sql: string, embedded: unknown, direct: unknown) {
   if (direct !== undefined && embedded !== undefined) throw new Error(refusal);
   const raw: unknown = direct === undefined ? embedded : direct;
-  if (!Array.isArray(raw)) throw new Error(refusal);
+  if (!Array.isArray(raw) || Object.getPrototypeOf(raw) !== Array.prototype)
+    throw new Error(refusal);
+  const length = ownDataValue(raw, "length");
   const fingerprint = authQueryFingerprint(sql);
-  if (raw.length !== (fingerprint.match(/\?/g)?.length ?? 0)) throw new Error(refusal);
+  const arity = fingerprint.match(/\?/g)?.length ?? 0;
+  if (typeof length !== "number" || length !== arity || Reflect.ownKeys(raw).length !== length + 1)
+    throw new Error(refusal);
   const values: Array<string | number | bigint | boolean | null | Date | Buffer> = [];
-  for (let index = 0; index < raw.length; index++) {
-    if (!Object.hasOwn(raw, index)) throw new Error(refusal);
-    const value: unknown = raw[index];
+  for (let index = 0; index < length; index++) {
+    const value = ownDataValue(raw, index);
     if (
       value === null ||
       typeof value === "string" ||
@@ -58,6 +71,7 @@ function snapshotAuthValues(sql: string, embedded: unknown, direct: unknown) {
       throw new Error(refusal);
     }
   }
+  if (values.length !== arity) throw new Error(refusal);
   if (fingerprint === AUTH_QUERY_FINGERPRINTS.verifyUser && values[0] !== values[2])
     throw new Error(refusal);
   return values;
