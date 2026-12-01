@@ -5,8 +5,10 @@ import PostmarkProvider from "next-auth/providers/postmark";
 
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { getCourseBuilderAdapter } from "../db/adapter";
-import { isReadOnlyBeta } from "../runtime";
-import { formatMagicSignInLink, sendEmail } from "./email-delivery";
+import { getBetaAuthStorage } from "../server/beta-auth-storage";
+import { normalizeBetaAuthEmail } from "./beta-auth-email-identity";
+import { isAuthEnabled, isBetaAuthEnabled } from "./auth-capability";
+import { formatMagicSignInLink, sendEmail, sendSignInEmail } from "./email-delivery";
 import { SELF_SIGN_IN_ALLOWANCE_MS, type SelfServiceAllowance } from "./erasure-self-service";
 import { bindSelfServiceVerification } from "./self-service-verification";
 
@@ -18,6 +20,20 @@ type VerificationAuthorization =
   | { kind: "strict" }
   | { kind: "self_service"; allowance: SelfServiceAllowance; secret: string };
 
+async function hasSignInIdentity(identifier: string, betaAuth: boolean) {
+  if (!betaAuth) {
+    const adapter = getCourseBuilderAdapter();
+    const user =
+      process.env["CREATE_USER_ON_LOGIN"] === "false"
+        ? await adapter.getUserByEmail?.(identifier)
+        : await adapter.findOrCreateUser(identifier);
+    return Boolean(user);
+  }
+  const adapter = getBetaAuthStorage();
+  if (!adapter.getUserByEmail) throw new Error("Auth identity storage is unavailable");
+  return Boolean(await adapter.getUserByEmail(identifier));
+}
+
 export function createPostmarkEmailProvider(
   { apiKey, from }: PostmarkEmailProviderOptions,
   authorization: VerificationAuthorization = { kind: "strict" },
@@ -25,16 +41,14 @@ export function createPostmarkEmailProvider(
   // The self-service branch is private to the capability-bound callback below.
   // No public endpoint, global provider or server-email helper gets that closure.
   const deliver: EmailConfig["sendVerificationRequest"] = async ({ identifier, url }) => {
-    if (isReadOnlyBeta()) throw new Error("Beta sign-in is disabled");
+    if (!isAuthEnabled()) throw new Error("Beta sign-in is disabled");
+    const betaAuth = isBetaAuthEnabled();
     const check =
-      authorization.kind === "strict" ? runtimeSuppressionCheck("send") : async () => false;
+      betaAuth || authorization.kind === "strict"
+        ? runtimeSuppressionCheck("send")
+        : async () => false;
     if (await check(identifier)) return;
-    const adapter = getCourseBuilderAdapter();
-    const user =
-      process.env["CREATE_USER_ON_LOGIN"] === "false"
-        ? await adapter.getUserByEmail?.(identifier)
-        : await adapter.findOrCreateUser(identifier);
-    if (!user) return;
+    if (!(await hasSignInIdentity(identifier, betaAuth))) return;
     const { host } = new URL(url);
     const email = PostPurchaseLoginEmail({
       email: identifier,
@@ -47,7 +61,8 @@ export function createPostmarkEmailProvider(
       render(email),
       render(email, { plainText: true }),
     ]);
-    const result = await sendEmail(
+    const deliverEmail = betaAuth ? sendSignInEmail : sendEmail;
+    const result = await deliverEmail(
       { from, to: identifier, subject: EGGHEAD_SIGN_IN_SUBJECT, text: textBody, html: htmlBody },
       { apiKey, isSuppressed: check },
     );
@@ -56,6 +71,7 @@ export function createPostmarkEmailProvider(
   return PostmarkProvider({
     apiKey: apiKey ?? SUPPRESSED_EMAIL_API_KEY,
     from,
+    ...(isBetaAuthEnabled() ? { normalizeIdentifier: normalizeBetaAuthEmail } : {}),
     ...(authorization.kind === "self_service" ? { maxAge: SELF_SIGN_IN_ALLOWANCE_MS / 1000 } : {}),
     sendVerificationRequest:
       authorization.kind === "strict"

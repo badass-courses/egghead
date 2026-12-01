@@ -6,6 +6,7 @@ import { runOwnFormEmailSignIn } from "../coursebuilder/erasure-self-service";
 import { getErasureSelfService } from "../coursebuilder/self-service-runtime";
 import { getEnv } from "../env";
 import { signIn } from "./auth";
+import { isBetaAuthEnabled, requireBetaAuthSuppressionKey } from "../coursebuilder/auth-capability";
 
 /** Only signInWithEmail's validated server action calls this function. The
  * public Auth.js route keeps its ordinary config and strict token adapter.
@@ -15,6 +16,12 @@ export async function signInFromOwnForm(input: { email: string; form: FormData }
   if (!isEmailAuthConfigured()) throw new Error("Email sign-in is disabled");
   const secret = authConfig.secret;
   if (!secret) throw new Error("Email sign-in secret is missing");
+  if (isBetaAuthEnabled()) {
+    // Reclaim is not part of this capability. Support must lift tombstones;
+    // both initial requests and callbacks use the ordinary strict adapter.
+    requireBetaAuthSuppressionKey();
+    return signIn("postmark", input.form);
+  }
   return runOwnFormEmailSignIn({
     email: input.email,
     service: getErasureSelfService(),

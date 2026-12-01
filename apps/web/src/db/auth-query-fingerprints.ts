@@ -1,0 +1,43 @@
+/** Reviewed prepared SQL from @coursebuilder/adapter-drizzle@3.1.3 and
+ * drizzle-orm@0.36.0, not a SQL parser. Identifiers and placeholders are exact.
+ * test/auth/auth-query-shapes.ts independently compiles the published schema;
+ * its equality test must fail on drift, before a dependency upgrade ships.
+ */
+export const AUTH_QUERY_FINGERPRINTS = {
+  userById:
+    "select `id`, `name`, `role`, `email`, `fields`, `emailVerified`, `image`, `createdAt` from `egghead_User` where `egghead_User`.`id` = ?",
+  userByEmail:
+    "select `id`, `name`, `role`, `email`, `fields`, `emailVerified`, `image`, `createdAt` from `egghead_User` where `egghead_User`.`email` = ?",
+  userByAccount:
+    "select `egghead_Account`.`userId`, `egghead_Account`.`type`, `egghead_Account`.`provider`, `egghead_Account`.`providerAccountId`, `egghead_Account`.`refresh_token`, `egghead_Account`.`access_token`, `egghead_Account`.`oauth_token`, `egghead_Account`.`oauth_token_secret`, `egghead_Account`.`expires_at`, `egghead_Account`.`token_type`, `egghead_Account`.`scope`, `egghead_Account`.`id_token`, `egghead_Account`.`session_state`, `egghead_Account`.`refresh_token_expires_in`, `egghead_User`.`id`, `egghead_User`.`name`, `egghead_User`.`role`, `egghead_User`.`email`, `egghead_User`.`fields`, `egghead_User`.`emailVerified`, `egghead_User`.`image`, `egghead_User`.`createdAt` from `egghead_Account` left join `egghead_User` on `egghead_Account`.`userId` = `egghead_User`.`id` where (`egghead_Account`.`providerAccountId` = ? and `egghead_Account`.`provider` = ?)",
+  verifyUser:
+    "update `egghead_User` set `id` = ?, `emailVerified` = ? where `egghead_User`.`id` = ?",
+  linkAccount:
+    "insert into `egghead_Account` (`userId`, `type`, `provider`, `providerAccountId`, `refresh_token`, `access_token`, `oauth_token`, `oauth_token_secret`, `expires_at`, `token_type`, `scope`, `id_token`, `session_state`, `refresh_token_expires_in`) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  createSession:
+    "insert into `egghead_Session` (`sessionToken`, `userId`, `expires`) values (?, ?, ?)",
+  sessionByToken:
+    "select `sessionToken`, `userId`, `expires` from `egghead_Session` where `egghead_Session`.`sessionToken` = ?",
+  sessionAndUser:
+    "select `egghead_Session`.`sessionToken`, `egghead_Session`.`userId`, `egghead_Session`.`expires`, `egghead_User`.`id`, `egghead_User`.`name`, `egghead_User`.`role`, `egghead_User`.`email`, `egghead_User`.`fields`, `egghead_User`.`emailVerified`, `egghead_User`.`image`, `egghead_User`.`createdAt` from `egghead_Session` inner join `egghead_User` on `egghead_User`.`id` = `egghead_Session`.`userId` where `egghead_Session`.`sessionToken` = ?",
+  refreshSession:
+    "update `egghead_Session` set `sessionToken` = ?, `expires` = ? where `egghead_Session`.`sessionToken` = ?",
+  deleteSession: "delete from `egghead_Session` where `egghead_Session`.`sessionToken` = ?",
+  createToken:
+    "insert into `egghead_VerificationToken` (`identifier`, `token`, `expires`, `createdAt`) values (?, ?, ?, default)",
+  tokenByIdentifier:
+    "select `identifier`, `token`, `expires`, `createdAt` from `egghead_VerificationToken` where `egghead_VerificationToken`.`identifier` = ?",
+  tokenByPair:
+    "select `identifier`, `token`, `expires`, `createdAt` from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` = ? and `egghead_VerificationToken`.`token` = ?)",
+  deleteToken:
+    "delete from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` = ? and `egghead_VerificationToken`.`token` = ?)",
+  suppressionByHash:
+    "select `hmac` from `egghead_ErasureSuppression` where (`egghead_ErasureSuppression`.`hmac` = ? and `egghead_ErasureSuppression`.`liftedAt` is null) limit ?",
+} as const;
+
+/** Only layout whitespace is interchangeable. Never fold identifiers, replace
+ * values, remove comments or normalize SQL structure into an approved shape.
+ */
+export function authQueryFingerprint(sql: string) {
+  return sql.trim().replace(/\s+/g, " ");
+}

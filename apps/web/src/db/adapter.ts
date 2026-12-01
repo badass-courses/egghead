@@ -5,6 +5,8 @@ import { mySqlDrizzleAdapter } from "@coursebuilder/adapter-drizzle/mysql";
 import { drizzle, type MySql2Database } from "drizzle-orm/mysql2";
 
 import { getEggheadMysqlPool } from "./local-docker";
+import { getAuthMysqlPool } from "./auth-database";
+import { isBetaAuthEnabled } from "../coursebuilder/auth-capability";
 import { mysqlTable } from "./mysql-table";
 import * as schema from "./schema";
 
@@ -25,16 +27,12 @@ export function getEggheadDatabase() {
   return database;
 }
 
-export function getCourseBuilderAdapter() {
-  if (adapter) {
-    return adapter;
-  }
-
-  const unguarded = mySqlDrizzleAdapter(getEggheadDatabase(), mysqlTable);
+function createGuardedAdapter(targetDatabase: EggheadDatabase) {
+  const unguarded = mySqlDrizzleAdapter(targetDatabase, mysqlTable);
   const check = runtimeSuppressionCheck("send");
   const createToken = unguarded.createVerificationToken?.bind(unguarded);
   if (!createToken) throw new Error("Erasure mail guard requires the verification token adapter");
-  adapter = {
+  return {
     ...unguarded,
     createVerificationToken: guardVerificationToken(check, createToken),
     findOrCreateUser: guardEmailOperation(
@@ -52,6 +50,18 @@ export function getCourseBuilderAdapter() {
         }
       : {}),
   };
+}
 
+export function getCourseBuilderAdapter() {
+  adapter ??= createGuardedAdapter(getEggheadDatabase());
   return adapter;
+}
+
+let authAdapter: CourseBuilderAuthAdapter | undefined;
+
+/** Only the opted-in beta auth facade receives this separately guarded writer. */
+export function getAuthCourseBuilderAdapter() {
+  if (!isBetaAuthEnabled()) return getCourseBuilderAdapter();
+  authAdapter ??= createGuardedAdapter(drizzle(getAuthMysqlPool(), { mode: "default", schema }));
+  return authAdapter;
 }

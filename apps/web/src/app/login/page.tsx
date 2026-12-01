@@ -4,6 +4,8 @@ import { Suspense } from "react";
 import { Button } from "@egghead/ui/button";
 import { Container } from "@egghead/ui/container";
 import { isEggheadFreeMode } from "../../free-mode";
+import { isBetaAuthEnabled } from "../../coursebuilder/auth-capability";
+import { parseBetaAuthEmail } from "../../coursebuilder/beta-auth-email-identity";
 import { z } from "zod";
 
 import { isEmailAuthConfigured, isGithubAuthConfigured } from "../../coursebuilder/auth-config";
@@ -99,9 +101,9 @@ async function signInWithEmail(callbackUrl: string, formData: FormData) {
 
   const emailValue = formData.get("email");
   const returnPath = safeCallbackPath(callbackUrl);
-  const email = z
-    .email()
-    .safeParse(typeof emailValue === "string" ? emailValue.trim() : emailValue);
+  const email = isBetaAuthEnabled()
+    ? parseBetaAuthEmail(emailValue)
+    : z.email().safeParse(typeof emailValue === "string" ? emailValue.trim() : emailValue);
 
   if (!email.success) {
     const searchParams = new URLSearchParams({

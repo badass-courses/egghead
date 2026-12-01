@@ -12,6 +12,11 @@ const mocks = vi.hoisted(() => ({
   builderPost: vi.fn(() => Response.json({ delegated: true })),
   inngestServe: vi.fn(() => Response.json({ delegated: true })),
   getSessionAndUser: vi.fn<NonNullable<Adapter["getSessionAndUser"]>>(async () => null),
+  getUser: vi.fn<NonNullable<Adapter["getUser"]>>(async (id) => ({
+    id,
+    email: "fixture@example.test",
+    emailVerified: null,
+  })),
   query: vi.fn(async () => [[]]),
   execute: vi.fn(async () => [[]]),
   createSession: vi.fn(),
@@ -21,6 +26,7 @@ const mocks = vi.hoisted(() => ({
   disconnectGithub: vi.fn(),
   completeLesson: vi.fn(),
   saveCourseReview: vi.fn(),
+  suppressionLookup: vi.fn(async () => []),
 }));
 
 vi.mock("mysql2/promise", () => {
@@ -33,7 +39,13 @@ vi.mock("mysql2/promise", () => {
   };
 });
 vi.mock("./server/auth", () => ({ GET: mocks.authGet, POST: mocks.authPost }));
-vi.mock("./db/adapter", () => ({ getCourseBuilderAdapter: () => mocks }));
+vi.mock("./db/adapter", () => ({
+  getCourseBuilderAdapter: () => mocks,
+  getAuthCourseBuilderAdapter: () => mocks,
+  getEggheadDatabase: () => ({
+    select: () => ({ from: () => ({ where: () => ({ limit: mocks.suppressionLookup }) }) }),
+  }),
+}));
 vi.mock("./coursebuilder/config", () => ({
   handlers: { GET: mocks.builderGet, POST: mocks.builderPost },
 }));
@@ -63,6 +75,7 @@ function req(path: string, method = "GET") {
 beforeEach(() => {
   for (const key of [
     "EGGHEAD_RUNTIME",
+    "EGGHEAD_AUTH_ENABLED",
     "VERCEL",
     "VERCEL_ENV",
     "VERCEL_PROJECT_NAME",
@@ -158,7 +171,8 @@ describe("beta read-only boundaries", () => {
     await expect(import("../drizzle.config")).resolves.toHaveProperty("default.dialect", "mysql");
   });
 
-  it("lets beta read through the shared pool and blocks DDL and DML before mysql2", async () => {
+  it.each([undefined, "1"])("keeps the shared pool read-only with auth flag %s", async (flag) => {
+    vi.stubEnv("EGGHEAD_AUTH_ENABLED", flag);
     vi.stubEnv("EGGHEAD_RUNTIME", "beta");
     vi.stubEnv("EGGHEAD_BETA_DB_APPROVED", "true");
     vi.stubEnv("EGGHEAD_DB_READ_ONLY", undefined);
@@ -176,7 +190,8 @@ describe("beta read-only boundaries", () => {
     expect(mocks.execute).not.toHaveBeenCalled();
   });
 
-  it("skips ordinary ingress and Inngest transport but leaves CourseBuilder session reads", async () => {
+  it.each([undefined, "1"])("keeps commerce and Inngest fenced with auth flag %s", async (flag) => {
+    vi.stubEnv("EGGHEAD_AUTH_ENABLED", flag);
     vi.stubEnv("VERCEL_ENV", "preview");
     const cb = await import("./app/api/coursebuilder/[...nextCourseBuilder]/route");
     const inngest = await import("./app/api/inngest/route");
@@ -186,6 +201,8 @@ describe("beta read-only boundaries", () => {
     });
     expect((await cb.POST(req("/api/coursebuilder/other", "POST"))).status).toBe(404);
     expect((await cb.GET(req("/api/coursebuilder/checkout/stripe"))).status).toBe(404);
+    expect((await cb.GET(req("/api/coursebuilder/prices-formatted"))).status).toBe(404);
+    expect((await cb.POST(req("/api/coursebuilder/prices-formatted", "POST"))).status).toBe(404);
     expect((await cb.GET(req("/api/coursebuilder/session"))).status).toBe(200);
     expect(mocks.builderGet).toHaveBeenCalledOnce();
     expect(mocks.builderPost).not.toHaveBeenCalled();
@@ -213,6 +230,20 @@ describe("beta read-only boundaries", () => {
     expect(blocked.map((response) => response.status)).toEqual([404, 404, 404, 404, 404, 404]);
     expect(mocks.authGet).not.toHaveBeenCalled();
     expect(mocks.authPost).not.toHaveBeenCalled();
+  });
+
+  it("delegates only Auth.js endpoints when beta auth is explicitly enabled", async () => {
+    vi.stubEnv("EGGHEAD_RUNTIME", "beta");
+    vi.stubEnv("EGGHEAD_AUTH_ENABLED", "1");
+    const auth = await import("./app/api/auth/[...nextauth]/route");
+    const read = req("/api/auth/providers");
+    const write = req("/api/auth/signin/postmark", "POST");
+    expect((await auth.GET(read)).status).toBe(200);
+    expect((await auth.POST(write)).status).toBe(200);
+    expect(mocks.authGet).toHaveBeenCalledWith(read);
+    expect(mocks.authPost).toHaveBeenCalledWith(write);
+    expect(isReadOnlyBeta()).toBe(true);
+    expect(getEggheadRuntime()).toBe("beta");
   });
 
   it("still delegates Auth.js requests outside beta", async () => {
@@ -273,22 +304,93 @@ describe("beta read-only boundaries", () => {
     expect(log).not.toHaveBeenCalled();
   });
 
-  it("stops authenticated profile, progress and review actions before writer calls", async () => {
+  it("enables configured providers and session creation, without progress import or tombstone lift", async () => {
     vi.stubEnv("EGGHEAD_RUNTIME", "beta");
-    const profile = await import("./app/profile/actions");
-    const { setLessonCompletion } = await import("./progress/lesson-progress-action");
-    const { submitCourseReview } = await import("./progress/course-progress-action");
-    await expect(profile.updateProfileName(new FormData())).rejects.toThrow("redirect:/profile");
-    await expect(profile.disconnectGithubAccount()).resolves.toEqual({ status: "unauthorized" });
+    vi.stubEnv("EGGHEAD_AUTH_ENABLED", "1");
+    vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "synthetic-erasure-key");
+    vi.stubEnv("AUTH_SECRET", "synthetic-secret");
+    vi.stubEnv("SEND_EMAILS", "true");
+    vi.stubEnv("POSTMARK_API_KEY", "synthetic-postmark");
+    vi.stubEnv("POSTMARK_FROM_EMAIL", "fixture@example.test");
+    vi.stubEnv("GITHUB_CLIENT_ID", "synthetic-github");
+    vi.stubEnv("GITHUB_CLIENT_SECRET", "synthetic-github-secret");
+    const progress = await import("./progress/anonymous-lesson-progress");
+    const claim = vi.spyOn(progress, "claimAnonymousLessonCompletions");
+    const { authConfig, isEmailAuthConfigured, isGithubAuthConfigured } =
+      await import("./coursebuilder/auth-config");
+    expect(isEmailAuthConfigured()).toBe(true);
+    expect(isGithubAuthConfigured()).toBe(true);
+    expect(
+      authConfig.providers.map((provider) =>
+        typeof provider === "function" ? provider().id : provider.id,
+      ),
+    ).toEqual(["github", "postmark"]);
+    const session = { sessionToken: "synthetic", userId: "user", expires: new Date("2030-01-01") };
+    mocks.createSession.mockResolvedValueOnce(session);
+    await expect(authConfig.adapter.createSession?.(session)).resolves.toEqual(session);
+    await authConfig.events.signIn({
+      user: { id: "user", email: "fixture@example.test" },
+      isNewUser: false,
+      account: null,
+    });
     await expect(
-      setLessonCompletion({ resourceId: "lesson", completed: true, source: "lesson_player_ended" }),
-    ).resolves.toMatchObject({ status: "failed" });
-    await expect(
-      submitCourseReview({ courseId: "course", courseSlug: "course", rating: 6, comment: "Good" }),
-    ).resolves.toMatchObject({ status: "failed" });
-    expect(mocks.updateProfile).not.toHaveBeenCalled();
-    expect(mocks.disconnectGithub).not.toHaveBeenCalled();
-    expect(mocks.completeLesson).not.toHaveBeenCalled();
-    expect(mocks.saveCourseReview).not.toHaveBeenCalled();
+      authConfig.callbacks.signIn({
+        user: { id: "user", email: "fixture@example.test" },
+        account: { provider: "postmark", type: "email", providerAccountId: "synthetic" },
+        email: { verificationRequest: false },
+      }),
+    ).resolves.toBe(true);
+    expect(claim).not.toHaveBeenCalled();
+    expect(mocks.execute).not.toHaveBeenCalled();
+    expect(isReadOnlyBeta()).toBe(true);
   });
+
+  it.each([undefined, "1"])(
+    "keeps the billing portal and workshop checkout fenced with auth flag %s",
+    async (flag) => {
+      vi.stubEnv("EGGHEAD_RUNTIME", "beta");
+      vi.stubEnv("EGGHEAD_AUTH_ENABLED", flag);
+      vi.stubEnv("EGGHEAD_BETA_DB_APPROVED", "true");
+      vi.stubEnv("DATABASE_URL", "mysql://reader:synthetic@aws.connect.psdb.cloud/egghead");
+      const { getMembershipBillingPortalUrl } = await import("./subscriptions/billing");
+      const { startWorkshopCheckout } = await import("./workshops/checkout");
+      const { membershipWritesAllowed } = await import("./subscriptions/write-policy");
+      await expect(getMembershipBillingPortalUrl("synthetic-user")).resolves.toBeNull();
+      await expect(startWorkshopCheckout(new FormData())).rejects.toThrow(/commerce writes/);
+      expect(membershipWritesAllowed()).toBe(false);
+      expect(mocks.execute).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([undefined, "1"])(
+    "keeps profile, progress and reviews fenced with auth flag %s",
+    async (flag) => {
+      vi.stubEnv("EGGHEAD_AUTH_ENABLED", flag);
+      vi.stubEnv("EGGHEAD_RUNTIME", "beta");
+      const profile = await import("./app/profile/actions");
+      const { setLessonCompletion } = await import("./progress/lesson-progress-action");
+      const { submitCourseReview } = await import("./progress/course-progress-action");
+      await expect(profile.updateProfileName(new FormData())).rejects.toThrow("redirect:/profile");
+      await expect(profile.disconnectGithubAccount()).resolves.toEqual({ status: "unauthorized" });
+      await expect(
+        setLessonCompletion({
+          resourceId: "lesson",
+          completed: true,
+          source: "lesson_player_ended",
+        }),
+      ).resolves.toMatchObject({ status: "failed" });
+      await expect(
+        submitCourseReview({
+          courseId: "course",
+          courseSlug: "course",
+          rating: 6,
+          comment: "Good",
+        }),
+      ).resolves.toMatchObject({ status: "failed" });
+      expect(mocks.updateProfile).not.toHaveBeenCalled();
+      expect(mocks.disconnectGithub).not.toHaveBeenCalled();
+      expect(mocks.completeLesson).not.toHaveBeenCalled();
+      expect(mocks.saveCourseReview).not.toHaveBeenCalled();
+    },
+  );
 });
