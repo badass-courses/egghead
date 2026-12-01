@@ -232,20 +232,26 @@ describe("production builder signIn callback", () => {
 // The real OAuth protocol invokes the shipped signIn callback and provider.
 // Only database state and the Rails HTTP transport are synthetic; no live DB,
 // provider, role mutation or Inngest event is touched by this harness.
-async function oauth() {
+async function prepareOauth() {
   const config: NextAuthConfig = {
     adapter: store.adapter,
     callbacks: { signIn: callback() },
     providers: [
-      egghead({
-        clientId: "synthetic-client",
-        clientSecret: "synthetic-secret",
-        allowDangerousEmailAccountLinking: false,
-      }),
+      {
+        ...egghead({
+          clientId: "synthetic-client",
+          clientSecret: "synthetic-secret",
+          allowDangerousEmailAccountLinking: false,
+        }),
+        // Explicit state protection in this isolated harness, in addition to
+        // the shipped provider's default PKCE. Each browser owns both cookies.
+        checks: ["pkce", "state"],
+      },
     ],
     secret: "synthetic-builder-secret",
     trustHost: true,
     basePath: "/api/auth",
+    pages: { error: "/login", signIn: "/login", verifyRequest: "/check-your-email" },
     logger: { error: () => undefined },
   };
   const cookies = new Map<string, string>();
@@ -283,16 +289,72 @@ async function oauth() {
   );
   const authorization = new URL(begin.headers.get("location") ?? "");
   expect(authorization.origin).toBe("https://app.egghead.io");
-  const parameters = new URLSearchParams({ code: "synthetic-rails-code" });
   const state = authorization.searchParams.get("state");
-  if (state) parameters.set("state", state);
-  const response = await request(`/callback/egghead?${parameters}`);
-  return response.headers
-    .getSetCookie()
-    .some((cookie) => cookie.includes("session-token=") && !cookie.includes("session-token=;"));
+  const codeChallenge = authorization.searchParams.get("code_challenge");
+  if (!state || !codeChallenge) throw new Error("Missing synthetic OAuth state or PKCE challenge");
+  const parameters = new URLSearchParams({ code: `synthetic-rails-code-${state}`, state });
+  expect([...cookies.keys()].some((key) => key.endsWith("pkce.code_verifier"))).toBe(true);
+  return {
+    state,
+    codeChallenge,
+    csrfToken: csrfResponse.csrfToken,
+    finish: async () => {
+      const response = await request(`/callback/egghead?${parameters}`);
+      const signedIn = response.headers
+        .getSetCookie()
+        .some((cookie) => cookie.includes("session-token=") && !cookie.includes("session-token=;"));
+      const session: unknown = await (await request("/session")).json();
+      return { response, signedIn, session };
+    },
+  };
+}
+
+async function oauth() {
+  return (await (await prepareOauth()).finish()).signedIn;
 }
 
 describe("real Auth.js OAuth callback and account registration", () => {
+  it("concurrent complete OAuth callbacks yield one session and one AccessDenied without duplicate identities", async () => {
+    const id = await seedLegacy();
+    const first = await prepareOauth();
+    const second = await prepareOauth();
+    expect(first.state).not.toBe(second.state);
+    expect(first.csrfToken).not.toBe(second.csrfToken);
+    expect(first.codeChallenge).not.toBe(second.codeChallenge);
+    let arrive: () => void = uninitializedBarrier;
+    const ready = new Promise<void>((resolve) => {
+      arrive = resolve;
+    });
+    let arrivals = 0;
+    // Both callbacks have already observed no provider-id Account before this
+    // lookup; neither may insert until the other has reached this point.
+    findLegacyUser.mockImplementation(async () => {
+      arrivals++;
+      if (arrivals === 2) arrive();
+      await ready;
+      return legacy;
+    });
+    const results = await Promise.all([first.finish(), second.finish()]);
+    expect(arrivals).toBe(2);
+    const winners = results.filter((result) => result.signedIn);
+    const losers = results.filter((result) => !result.signedIn);
+    expect(winners).toHaveLength(1);
+    expect(losers).toHaveLength(1);
+    const winner = winners[0];
+    const loser = losers[0];
+    if (!winner || !loser) throw new Error("Expected one winner and one loser");
+    expect(winner.response.status).toBe(302);
+    expect(winner.session).toMatchObject({ user: { email: EMAIL } });
+    expect(loser.response.status).toBe(302);
+    const error = new URL(loser.response.headers.get("location") ?? "");
+    expect(error.pathname).toBe("/login");
+    expect(error.searchParams.get("error")).toBe("AccessDenied");
+    expect(loser.session).toBe(null);
+    expect(loser.response.headers.getSetCookie().join("; ")).not.toContain("session-token=");
+    expect(await store.accountOwner("egghead", RAILS_ID)).toBe(id);
+    expect(await store.accountCount()).toBe(1);
+    expect(await store.userCount()).toBe(1);
+  });
   it("first-links the proved migrated user with dangerous email linking OFF", async () => {
     const id = await seedLegacy();
     expect(await oauth()).toBe(true);

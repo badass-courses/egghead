@@ -16,8 +16,8 @@ The builder's `egghead` OAuth provider authenticates a Rails user id. Email alon
 
 The callback runs after OAuth userinfo and before Auth.js registration. Inserting the proved Account lets Auth.js take its existing provider-id path even though dangerous email linking is off. Existing create-user events, token refresh and contributor-role handling remain unchanged.
 
-## Verification and limits
+## Verification
 
 `test/auth/egghead-sign-in.test.ts` tests the callback directly, then executes the real Auth.js OAuth protocol with the shipped callback and provider. The protocol harness uses CSRF, cookies, PKCE, callback/registration and real in-memory session persistence. Only Rails transport and storage are synthetic. It proves first links, ordinary provider-id sign-in, safe changed email on an existing Account, refusal of changed-email duplicate creation, missing Rails-id refusal, and genuine new-instructor creation. A source assertion separately pins the production callback wiring and disabled dangerous linking. The harness does not import the full production auth module or execute role/Inngest side effects.
 
-This source change does not authorize a deployment, database repair, customer mutation, credential change or lifting the builder's production runtime block. Live auth and database checks remain the deployment owner's job.
+The concurrent protocol test starts two independent CSRF, cookie, PKCE and state flows, then holds both callbacks at the legacy lookup after each observed no Account. Account uniqueness permits one link and session; Auth.js redirects the losing callback to its error page with `AccessDenied`, and that browser remains signed out. Exactly one User and one Account remain. The lower-level callback race test separately checks the duplicate-key exception before Auth.js translates it.
