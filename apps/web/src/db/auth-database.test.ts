@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Pool } from "mysql2/promise";
 import { AUTH_QUERY_FINGERPRINTS } from "./auth-query-fingerprints";
 import { compileAuthQueryShapes } from "../../test/auth/auth-query-shapes";
+import { adapterEmailCases, adapterEmailRows } from "../../test/auth/adapter-email-cases";
 
 const driver = vi.hoisted(() => {
   const query = vi.fn(async (_sql: unknown, _params?: unknown[]): Promise<[unknown[][]]> => [[]]);
@@ -32,6 +33,7 @@ const typeCast = () => null;
 beforeEach(() => {
   vi.resetModules();
   vi.clearAllMocks();
+  driver.query.mockResolvedValue([[]]);
   vi.stubEnv("EGGHEAD_RUNTIME", "beta");
   vi.stubEnv("EGGHEAD_AUTH_ENABLED", "1");
   vi.stubEnv("EGGHEAD_BETA_DB_APPROVED", "true");
@@ -113,6 +115,27 @@ describe("separate auth database capability", () => {
       expect(driver.createPool).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("installed adapter exact-email patch through web's auth writer", () => {
+  it.each(adapterEmailCases)("$name", async ({ input, emails, match }) => {
+    driver.query.mockImplementation(async (statement) => {
+      const sql = typeof statement === "string" ? statement : Reflect.get(Object(statement), "sql");
+      return [
+        typeof sql === "string" && sql.includes("egghead_ErasureSuppression")
+          ? []
+          : adapterEmailRows(emails),
+      ];
+    });
+    const { getAuthCourseBuilderAdapter } = await import("./adapter");
+    const user = await getAuthCourseBuilderAdapter().getUserByEmail?.(input);
+    expect(user?.id ?? null).toBe(match === null ? null : `synthetic-user-${match}`);
+    const lookup = driver.query.mock.calls.find(([statement]) => {
+      const sql = Reflect.get(Object(statement), "sql");
+      return typeof sql === "string" && sql.includes("from `egghead_User`");
+    });
+    expect(lookup?.[1]).toEqual([input.trim().normalize("NFC").toLowerCase()]);
+  });
 });
 
 describe("auth SQL boundary", () => {

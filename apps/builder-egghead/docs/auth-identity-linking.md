@@ -16,6 +16,18 @@ The builder's `egghead` OAuth provider authenticates a Rails user id. Email alon
 
 The callback runs after OAuth userinfo and before Auth.js registration. Inserting the proved Account lets Auth.js take its existing provider-id path even though dangerous email linking is off. Existing create-user events, token refresh and contributor-role handling remain unchanged.
 
+## Temporary exact-email backport
+
+The installed `@coursebuilder/adapter-drizzle` remains 3.1.3. A pnpm patch backports only the MySQL `getUserByEmail` behavior from 3.3.1 / CB #1324: select every collation candidate using the trimmed, NFC, lowercased input, then accept exactly one candidate with that same normalized email. Accent-only and compatibility-only twins do not authenticate; ambiguous exact candidates return null. The app-level Ruby-normalized rechecks above remain in place.
+
+The backport changes the published ESM identity chunk and both CJS identity copies, not source-only code. The helpers live inside `getUserByEmail` so unrelated adapter paths do not change. The helper logic, including ambiguous-match warning, matches upstream; only helper placement, emitted bundler names and removal of TypeScript types differ. It still uses `select().from(users).where(...)`, not relational `findMany`, exactly as upstream does. SQL shape is unchanged; only the bound email is normalized. The web fingerprint allowlist and its independent compiler-equality test therefore need no new statement.
+
+Web email sign-in uses `getBetaAuthStorage` → `getAuthCourseBuilderAdapter` in `apps/web/src/db/adapter.ts` → the installed `mySqlDrizzleAdapter`. The erasure wrapper forwards `getUserByEmail`; it does not replace the lookup. Builder uses its guarded `courseBuilderAdapter` → installed `DrizzleAdapter` → the same MySQL identity port. Installed-build guard tests exercise both complete database/adapter boundaries with synthetic driver results, including an exact match after a collation twin and two normalized-exact candidates. They fail without the patch. These tests do not claim a live MySQL collation integration test.
+
+Issue [100](https://github.com/badass-courses/egghead/issues/100): remove this patch when the CB stack moves to adapter 3.3.x; the guard test must keep passing.
+
+The full 3.3.1 upgrade is separate: that adapter imports coupon constants/errors missing from core 3.1.2 and dispute-lifecycle functions missing from commerce 0.2.3. Pinning its dependencies back to the shipped stack cannot satisfy those imports. This patch adds no replacement APIs or wider package upgrade.
+
 ## Verification
 
 `test/auth/egghead-sign-in.test.ts` tests the callback directly, then executes the real Auth.js OAuth protocol with the shipped callback and provider. The protocol harness uses CSRF, cookies, PKCE, callback/registration and real in-memory session persistence. Only Rails transport and storage are synthetic. It proves first links, ordinary provider-id sign-in, safe changed email on an existing Account, refusal of changed-email duplicate creation, missing Rails-id refusal, and genuine new-instructor creation. A source assertion separately pins the production callback wiring and disabled dangerous linking. The harness does not import the full production auth module or execute role/Inngest side effects.
