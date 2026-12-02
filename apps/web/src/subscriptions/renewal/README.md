@@ -1,0 +1,130 @@
+# Yearly renewal notices
+
+Default off. This packet does not apply DDL, fill mapping tables, change environment
+variables, send mail, or disable the Rails cron.
+
+## Rails contract
+
+Sources in egghead-rails:
+
+- `app/workers/account_subscription_renewal_worker.rb:12-27` selects
+  `AccountSubscription.yearly.enabled.upcoming_renewal`.
+- `app/models/account_subscription.rb:2,21,26,35-36`: interval year; status trialing,
+  active or past_due; cancel_at_period_end false; current_period_end between the
+  Chicago day's first and last second, 15 calendar days ahead.
+- `config/schedule.yml:10-12`: 00:10 America/Chicago, every day.
+- `app/mailers/renewal_mailer.rb`: account.owner, not Stripe billing email.
+  Subject and from address are copied verbatim.
+- Both bodies in `templates.ts` preserve the complete Rails
+  `app/views/renewal_mailer/reminder.{text,html}.erb` copy, including its typos
+  and links. Only the escaped HTML / unescaped text first-name slot is replaced.
+  The recipient's current CB firstName field is preferred; otherwise the first
+  word of the current CB name, then “there”. No stored recipient snapshot.
+
+Stripe GETs use the existing restricted GET scope, API version 2024-06-20, no caching.
+A current_period_end envelope bounds the list to the target UTC date plus 30 hours;
+local Chicago-date filtering remains authoritative. This avoids scanning historical
+canceled subscriptions on every cron. Live GETs verified this filter under the pinned API.
+Selection uses the shared egghead catalogue plus metadata veto. Every item must
+be annual (one year), with one consistent period end; mixed/unknown shapes fail
+closed. Each send refreshes the subscription and customer, and rechecks eligibility.
+
+## Recipient evidence
+
+Imported subscriptions: GrantSubscriptionMap -> active imported root entitlement
+-> organization membership with explicit hasAccountOwnerRole -> current CB user.
+Membership and user Rails identities must agree. Individual root beneficiaries
+without organizations can name the user directly. Multiple owners fail closed.
+
+Native subscriptions: MerchantSubscription.identifier -> Subscription.fields.ownerId
+-> current CB user. The merchant customer, when present, must match the fresh
+Stripe customer's id and that owner. Both owner chains, when present, must agree.
+An untouched Rails Subscription projection with no ownerId is not a native chain:
+the importer assigned its merchant customer to an arbitrary last membership.
+No new recipient-map table and no billing-email fallback.
+
+Requires the existing imported grant map to be operator-filled. New purchases
+depend on checkout preserving the existing fields.ownerId contract. Missing,
+conflicting or unimported ownership stays closed and must appear in dry-run review.
+
+## Durable no-resend state machine
+
+`absent -> claimed -> sent | erased | disabled | suppressed | ambiguous`.
+
+The primary key is subscription plus current period end. INSERT autocommits before
+delivery. There is no lease, TTL, DELETE, reclaim, or automatic resend. Existing
+claimed rows mean potentially sent, even if the process died before calling mail.
+Unknown provider outcomes and receipt-update failures produce an ambiguous signal.
+An INSERT acknowledgement lost after commit also cannot lead to a second send.
+
+This gives **at most one automatic send attempt**, not exactly-once email delivery.
+An operator must investigate claimed/ambiguous rows against provider evidence.
+Never clear a claim merely because a run failed. Preserve the journal on rollback.
+
+## Renewal-specific suppression
+
+The named `sendRenewalNotice` transport is separate from generic delivery.
+The desk superseded the original shared-transport requirement: generic sendEmail
+must never allow this exception. The small Postmark-wiring duplication is intentional.
+Purpose: **subscription-renewal**, not marketing and not a sign-in link.
+Fresh tombstone lookup, no cache. A tombstone suppresses unless liftedAt is valid,
+not in the future, and the actual renewing subscription.created is strictly later
+than that lift. Equal timestamps are denied. Missing key/identity/clock, malformed
+timestamps, and lookup failure all suppress. No tombstone mutation or consent inference.
+
+The transport applies the fresh subscription-bound check itself. It independently
+checks the default-off flag, SEND_EMAILS, runtime and suppression key before rendering
+or sending. A successful response must prove Postmark ErrorCode 0 and a message id;
+unknown responses remain ambiguous. Generic mail must not gain this exception.
+The erasure-suppression packet (PR 105) lands first; its mandatory all-tombstone check
+must still refuse the same lifted person for generic mail. Erased notices are counted in
+the batch; per-notice logs contain only subscription suffix and status. Off means
+no rendered recipient preview, Stripe reads, connection, journal claim or send.
+
+## Dry run and parity
+
+`pnpm renewal:dry-run YYYY-MM-DD [rails.ndjson]`
+
+Inject STRIPE_SECRET_TOKEN (GET-only), RENEWAL_READER_DATABASE_URL (SELECT-only),
+and EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY. No writer credential is needed.
+The journal is explicitly **not checked**, allowing this probe before its DDL.
+Output is IDs and suffixes only, never email, name, HMAC, tokens or Stripe rows.
+Save live output privately with mode 600, not in fixtures or Brain.
+
+Rails NDJSON rows: subscriptionSuffix (last eight), ownerUserId (Rails id or null).
+Optional sourceId is ignored by comparison. Use Rails' exact yearly/enabled/not
+canceling predicate and the same chosen Chicago day plus 15 calendar days.
+Compare both subscription suffix and owner. Collision or difference fails parity;
+an eligibility match with erased/owner-mismatch rows is not launch authorization.
+Unavailable recipient tables produce owner-unavailable rows, never guessed identities.
+The parity result reports eligibilityMatches separately; matches still requires owners.
+The dry run does not consult the journal and is not a definitive send list.
+
+## Operator activation, separately approved
+
+1. Review and apply only `migrations/0001-renewal-notice-claim.sql`; never at deploy.
+   Runtime needs SELECT, INSERT and UPDATE on RenewalNoticeClaim, SELECT on the
+   existing identity and suppression tables. No DELETE or schema permission.
+2. Verify the grant map and scoped ownership imports, native checkout owner fields,
+   and fresh suppression table/key. Resolve dry-run mismatches first.
+3. Provision RENEWAL_DATABASE_URL on the same approved CB database, Stripe restricted
+   GET credential, Postmark key, suppression key and normal Inngest configuration.
+4. Prove chosen-day parity and review suppressed/unknown owners. Coordinate the Rails
+   cron stop and CourseBuilder activation: the new journal cannot deduplicate an old
+   Rails send. Never run both senders for the same Chicago day.
+5. Separately authorize SEND_EMAILS=true and EGGHEAD_RENEWAL_SEND_ENABLED=true.
+   Beta remains read-only and does not serve this function.
+6. Verify Inngest registered yearly-subscription-renewal with
+   `TZ=America/Chicago 10 0 * * *`, then monitor counts and journal outcomes.
+
+Rollback: disable EGGHEAD_RENEWAL_SEND_ENABLED. Keep the table and all rows. Do not
+blindly re-enable Rails; first reconcile periods already attempted here.
+
+## Checks
+
+- `pnpm renewal:test`: DST/date edges, statuses, cancellation, ownership,
+  duplicates, crash ambiguity, tombstone/lift ordering and no-send dry run.
+- `RENEWAL_MYSQL_TEST_URL=mysql://.../fresh_test pnpm renewal:mysql-test`:
+  explicit fresh local MySQL only; creates fixture tables without IF NOT EXISTS.
+  Use a disposable container and remove that run's recorded container id afterward.
+- `pnpm check`, `pnpm build`.

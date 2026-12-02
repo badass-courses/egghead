@@ -1,0 +1,127 @@
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { z } from "zod";
+import { isEmailDeliveryEnabled, type OutboundEmail } from "../../coursebuilder/email-delivery";
+import { isReadOnlyBeta } from "../../runtime";
+import { FixedMessageError } from "../alerts";
+import type { RenewalSql } from "./journal";
+import type { RenewalRecipient } from "./recipient";
+import { htmlTemplate, textTemplate } from "./templates";
+
+const slot = '<%= @owner.first_name || "there" %>';
+const escapeHtml = (value: string) =>
+  value.replace(/[&<>"']/g, (char) => {
+    switch (char) {
+      case "&":
+        return "&amp;";
+      case "<":
+        return "&lt;";
+      case ">":
+        return "&gt;";
+      case '"':
+        return "&quot;";
+      default:
+        return "&#39;";
+    }
+  });
+export function renewalEmail(recipient: RenewalRecipient): OutboundEmail {
+  const firstName = recipient.firstName ?? "there";
+  return {
+    from: "egghead.io <support@egghead.io>",
+    to: recipient.email,
+    subject: "🎉 Your egghead membership renews soon",
+    text: textTemplate.replace(slot, () => firstName),
+    html: htmlTemplate.replace(slot, () => escapeHtml(firstName)),
+  };
+}
+const tombstones = z.tuple([z.array(z.object({ liftedAt: z.date().nullable() })), z.unknown()]);
+
+/** Named subscription-renewal purpose: lifted alone never authorizes old subscriptions. */
+export function renewalSuppression(input: {
+  db: RenewalSql;
+  key: string | undefined;
+  subscriptionCreated: number;
+  now: () => number;
+}) {
+  return async (email: string): Promise<boolean> => {
+    try {
+      const now = input.now();
+      if (
+        !input.key ||
+        !Number.isSafeInteger(input.subscriptionCreated) ||
+        input.subscriptionCreated <= 0 ||
+        !Number.isFinite(now) ||
+        input.subscriptionCreated * 1000 > now
+      )
+        return true;
+      const hmac = await suppressionHmac(email, input.key);
+      const rows = tombstones.parse(
+        await input.db.execute("SELECT liftedAt FROM egghead_ErasureSuppression WHERE hmac = ?", [
+          hmac,
+        ]),
+      )[0];
+      if (rows.length === 0) return false;
+      return rows.some(
+        (row) =>
+          row.liftedAt === null ||
+          !Number.isFinite(row.liftedAt.getTime()) ||
+          row.liftedAt.getTime() > now ||
+          input.subscriptionCreated * 1000 <= row.liftedAt.getTime(),
+      );
+    } catch {
+      return true;
+    }
+  };
+}
+const acceptedNotice = z.object({ ErrorCode: z.literal(0), MessageID: z.string().min(1) });
+
+/** Separate permission boundary. Generic sendEmail must never acquire this exception.
+ * Small provider wiring duplication is deliberate: no override callback can weaken it.
+ */
+export async function sendRenewalNotice(input: {
+  recipient: RenewalRecipient;
+  subscriptionCreated: number;
+  db: RenewalSql;
+  apiKey: string | undefined;
+  enabled: boolean;
+  now?: () => number;
+  fetchEmail?: typeof fetch;
+}) {
+  // Guard before rendering, DB lookup or network; no disabled recipient previews.
+  if (
+    !input.enabled ||
+    isReadOnlyBeta() ||
+    process.env["EGGHEAD_RENEWAL_SEND_ENABLED"] !== "true" ||
+    !isEmailDeliveryEnabled(process.env["SEND_EMAILS"])
+  )
+    return { status: "disabled" } as const;
+  const suppressed = renewalSuppression({
+    db: input.db,
+    key: process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
+    subscriptionCreated: input.subscriptionCreated,
+    now: input.now ?? Date.now,
+  });
+  if (await suppressed(input.recipient.email)) return { status: "erased" } as const;
+  if (!input.apiKey) throw new FixedMessageError("Renewal Postmark key missing");
+  const email = renewalEmail(input.recipient);
+  const response = await (input.fetchEmail ?? fetch)("https://api.postmarkapp.com/email", {
+    method: "POST",
+    redirect: "error",
+    signal: AbortSignal.timeout(15_000),
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      "X-Postmark-Server-Token": input.apiKey,
+    },
+    body: JSON.stringify({
+      From: email.from,
+      To: email.to,
+      Subject: email.subject,
+      TextBody: email.text,
+      HtmlBody: email.html,
+      MessageStream: "outbound",
+    }),
+  });
+  if (!response.ok || !acceptedNotice.safeParse(await response.json()).success)
+    throw new FixedMessageError("Renewal provider acceptance unproved");
+  return { status: "sent" } as const;
+}
