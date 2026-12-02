@@ -12,6 +12,7 @@ import {
   type Change,
   type Column,
   type Row,
+  type Cell,
 } from "./erasure-cb-model";
 
 const dbRow = z.record(z.string(), scalar);
@@ -31,6 +32,7 @@ export function identifier(name: string): string {
 export async function connect(
   raw: string,
   mode: "read-only" | "read-write" = "read-write",
+  factory: (options: mysql.ConnectionOptions) => Promise<Db> = mysql.createConnection,
 ): Promise<Db> {
   const url = new URL(raw);
   if (
@@ -39,15 +41,12 @@ export async function connect(
   )
     throw new Error("unapproved MySQL TLS host");
   if (url.protocol !== "mysql:") throw new Error("expected MySQL URL");
-  const db = await mysql.createConnection({
+  const db = await factory({
     host: url.hostname,
     port: Number(url.port || 3306),
     user: decodeURIComponent(url.username),
     password: decodeURIComponent(url.password),
     database: url.pathname.slice(1),
-    ...(url.hostname === "localhost" && process.env["ERASURE_MYSQL_FIXTURE_SOCKET"]
-      ? { socketPath: process.env["ERASURE_MYSQL_FIXTURE_SOCKET"] }
-      : {}),
     timezone: "Z",
     dateStrings: true,
     jsonStrings: true,
@@ -76,9 +75,29 @@ export async function queryRows(
   values: CellValues = [],
   timeout = 5000,
 ): Promise<Row[]> {
-  return resultRows.parse(await db.query({ sql, timeout }, values))[0];
+  return resultRows.parse(await db.query({ sql, timeout }, sqlParams(values)))[0];
 }
-type CellValues = (string | number | boolean | null)[];
+type CellValues = Cell[];
+function sqlParams(values: CellValues) {
+  return values.map((value) => {
+    if (typeof value === "object" && value !== null) refuse("BINARY_PARAMETER_UNSUPPORTED");
+    return value;
+  });
+}
+export function isReadBudgetError(error: unknown) {
+  return (
+    error instanceof Error &&
+    ("code" in error
+      ? [
+          "TRANSACTION_READ_BUDGET_EXCEEDED",
+          "TRANSACTION_READBACK_BUDGET_EXCEEDED",
+          "PROTOCOL_SEQUENCE_TIMEOUT",
+          "ETIMEDOUT",
+          "ER_QUERY_TIMEOUT",
+        ].includes(String(error.code))
+      : false)
+  );
+}
 export const PRIMARY_KEY_BATCH_SIZE = 100;
 // Only schema-confirmed complete primary keys. Null/missing or duplicate keys never become a wider predicate.
 export function primaryKeyBatches(columns: Column[], table: string, rows: Row[]) {
@@ -146,7 +165,7 @@ export async function mutateBatch(
             sql: `DELETE FROM ${identifier(batch.table)} WHERE ${keys.where} LIMIT ${PRIMARY_KEY_BATCH_SIZE}`,
             timeout: deadlineTimeout(deadlineAt, "TRANSACTION_WRITE_BUDGET_EXCEEDED"),
           },
-          keys.values,
+          sqlParams(keys.values),
         ),
       );
       if (result[0].affectedRows !== keys.rows.length) refuse("AFFECTED_ROW_COUNT_DRIFT");
@@ -270,7 +289,7 @@ export async function mutate(db: Db, change: Change, deadlineAt?: number): Promi
     .parse(
       await db.execute(
         { sql, timeout: deadlineTimeout(deadlineAt, "TRANSACTION_WRITE_BUDGET_EXCEEDED") },
-        change.set === null ? params : [...Object.values(change.set), ...params],
+        sqlParams(change.set === null ? params : [...Object.values(change.set), ...params]),
       ),
     );
   if (result[0].affectedRows !== 1) throw new Error("affected row count drift");

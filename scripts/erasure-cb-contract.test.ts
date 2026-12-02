@@ -552,3 +552,50 @@ void test("receipt SHA is standard and encrypted targets authenticate", () => {
   assert.deepEqual(openPlan(rails, key, "rails-evidence"), payload);
   assert.equal(sha({ b: 2, a: 1 }), sha({ a: 1, b: 2 }));
 });
+void test("guest JSON shape mismatch is a run-level error, never an unchecked coverage gap", async () => {
+  await assert.rejects(
+    readStripe({
+      key: "synthetic",
+      hmacKey: key,
+      identities: [await identity()],
+      asOf: Date.now(),
+      onFault: () => {},
+      http: async () =>
+        Response.json({ data: [{ id: "bad", invoice: { unexpected: true } }], has_more: false }),
+    }),
+    /STRIPE_GUEST_SHAPE_INVALID/,
+  );
+});
+void test("a ready ledger still repeats email customer Search and finds newly created billing", async () => {
+  const target = await identity();
+  target.customerIds = [];
+  const ledger = createGuestLedger();
+  let searches = 0;
+  const http: typeof fetch = async (raw) => {
+    const url = new URL(raw instanceof Request ? raw.url : raw);
+    if (url.pathname === "/v1/customers/search") {
+      searches++;
+      return Response.json({
+        data: searches > 1 ? [{ id: "cus_new", email: target.emails[0] }] : [],
+        has_more: false,
+      });
+    }
+    return Response.json(
+      url.pathname === "/v1/subscriptions" && url.searchParams.get("customer") === "cus_new"
+        ? { data: [{ id: "sub_new", created: 100, status: "active" }], has_more: false }
+        : { data: [], has_more: false },
+    );
+  };
+  const input = {
+    key: "synthetic",
+    hmacKey: key,
+    identities: [target],
+    asOf: Date.now(),
+    onFault: () => {},
+    http,
+    guestLedger: ledger,
+  };
+  assert.equal((await readStripe(input)).get(target.id)?.live, 0);
+  assert.equal((await readStripe(input)).get(target.id)?.live, 1);
+  assert.equal(searches, 2);
+});

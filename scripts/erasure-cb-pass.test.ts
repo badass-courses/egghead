@@ -165,7 +165,8 @@ before(async () => {
   await insert("VerificationToken", {
     identifier: " ERASE@EXAMPLE.INVALID ",
     token: "own-token",
-    expires: "2027-01-01 00:00:00",
+    createdAt: "2024-01-01 00:00:00",
+    expires: "2024-01-02 00:00:00",
   });
   await insert("VerificationToken", {
     identifier: "érase@example.invalid",

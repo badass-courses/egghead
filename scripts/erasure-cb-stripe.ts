@@ -6,8 +6,11 @@ import { refuse, errorCode } from "./erasure-cb-evidence";
 export function isRunLevelStripeFailure(error: unknown) {
   const code = errorCode(error);
   return (
-    code === "STRIPE_RATE_LIMIT_RETRIES_EXHAUSTED" ||
-    /^STRIPE_READ_FAILED_HTTP_(?:401|403|5\d{2})$/.test(code)
+    [
+      "STRIPE_RATE_LIMIT_RETRIES_EXHAUSTED",
+      "STRIPE_GUEST_SHAPE_INVALID",
+      "SUPPORT_FAULT_WRITE_FAILED",
+    ].includes(code) || /^STRIPE_READ_FAILED_HTTP_(?:401|403|5\d{2})$/.test(code)
   );
 }
 import type { RailsFacts, StripeEvidence } from "./erasure-cb-model";
@@ -200,6 +203,8 @@ export async function readStripe(input: {
       await pages("");
       ledger.state = { kind: "ready", cursorSeconds };
     } catch (error) {
+      if (["BOUNDARY_DATA_INVALID", "JSON_INVALID"].includes(errorCode(error)))
+        refuse("STRIPE_GUEST_SHAPE_INVALID");
       if (isRunLevelStripeFailure(error)) throw error;
       ledger.state = { kind: "unavailable" };
     }
@@ -323,12 +328,34 @@ export async function readStripe(input: {
     const emails = [
       ...new Set(identity.emails.flatMap((email) => [email, normalizeSuppressionEmail(email)])),
     ];
-    if (!refresh)
-      await sequence(emails, async (email) => {
-        const next = async (cursor: string): Promise<void> => {
-          const params = new URLSearchParams({ email, limit: "100" });
-          if (cursor) params.set("starting_after", cursor);
-          const page = customerPage.parse(await get("customers", params));
+    await sequence(emails, async (email) => {
+      const next = async (cursor: string): Promise<void> => {
+        const params = new URLSearchParams({ email, limit: "100" });
+        if (cursor) params.set("starting_after", cursor);
+        const page = customerPage.parse(await get("customers", params));
+        await sequence(page.data, async (customer) => {
+          if (
+            customer.email &&
+            (await suppressionHmac(customer.email, input.hmacKey)) ===
+              (await suppressionHmac(email, input.hmacKey))
+          )
+            customers.add(customer.id);
+        });
+        if (page.has_more) {
+          const id = page.data.at(-1)?.id;
+          if (!id || id === cursor) refuse("STRIPE_PAGINATION_INVALID");
+          await next(id);
+        }
+      };
+
+      try {
+        const search = async (cursor: string): Promise<void> => {
+          const params = new URLSearchParams({
+            query: "email:" + JSON.stringify(normalizeSuppressionEmail(email)),
+            limit: "100",
+          });
+          if (cursor) params.set("page", cursor);
+          const page = customerSearchPage.parse(await get("customers/search", params));
           await sequence(page.data, async (customer) => {
             if (
               customer.email &&
@@ -338,42 +365,19 @@ export async function readStripe(input: {
               customers.add(customer.id);
           });
           if (page.has_more) {
-            const id = page.data.at(-1)?.id;
-            if (!id || id === cursor) refuse("STRIPE_PAGINATION_INVALID");
-            await next(id);
+            const nextPage = page.next_page;
+            if (!nextPage || nextPage === cursor) refuse("STRIPE_PAGINATION_INVALID");
+            await search(nextPage);
           }
         };
-
-        try {
-          const search = async (cursor: string): Promise<void> => {
-            const params = new URLSearchParams({
-              query: "email:" + JSON.stringify(normalizeSuppressionEmail(email)),
-              limit: "100",
-            });
-            if (cursor) params.set("page", cursor);
-            const page = customerSearchPage.parse(await get("customers/search", params));
-            await sequence(page.data, async (customer) => {
-              if (
-                customer.email &&
-                (await suppressionHmac(customer.email, input.hmacKey)) ===
-                  (await suppressionHmac(email, input.hmacKey))
-              )
-                customers.add(customer.id);
-            });
-            if (page.has_more) {
-              const nextPage = page.next_page;
-              if (!nextPage || nextPage === cursor) refuse("STRIPE_PAGINATION_INVALID");
-              await search(nextPage);
-            }
-          };
-          await search("");
-        } catch (error) {
-          if (isRunLevelStripeFailure(error)) throw error;
-          if (!state.coverageGaps.includes("STRIPE_EMAIL_SEARCH_UNCHECKED"))
-            state.coverageGaps.push("STRIPE_EMAIL_SEARCH_UNCHECKED");
-          await next("");
-        }
-      });
+        await search("");
+      } catch (error) {
+        if (isRunLevelStripeFailure(error)) throw error;
+        if (!state.coverageGaps.includes("STRIPE_EMAIL_SEARCH_UNCHECKED"))
+          state.coverageGaps.push("STRIPE_EMAIL_SEARCH_UNCHECKED");
+        await next("");
+      }
+    });
     await sequence([...customers].toSorted(), async (customer) => {
       if (!/^cus_[A-Za-z0-9]+$/.test(customer)) {
         unresolved();

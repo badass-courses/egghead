@@ -263,17 +263,15 @@ export async function discover(
     return new Set(match ? [match.hmac] : []);
   });
   const ownedReferences = () => [...references.keys()];
-  await relation(
-    "egghead_MerchantCharge",
-    "userId",
-    [...result.matches.keys()],
-    (row) => references.get(String(row["userId"])) ?? new Set<string>(),
+  await relation("egghead_MerchantCharge", "userId", [...result.matches.keys()], (row) =>
+    typeof row["userId"] === "string"
+      ? (references.get(row["userId"]) ?? new Set<string>())
+      : new Set<string>(),
   );
-  await relation(
-    "egghead_MerchantSubscription",
-    "merchantCustomerId",
-    ownedReferences(),
-    (row) => references.get(String(row["merchantCustomerId"])) ?? new Set<string>(),
+  await relation("egghead_MerchantSubscription", "merchantCustomerId", ownedReferences(), (row) =>
+    typeof row["merchantCustomerId"] === "string"
+      ? (references.get(row["merchantCustomerId"]) ?? new Set<string>())
+      : new Set<string>(),
   );
   await sequence(
     [...new Set(columns.map((c) => c.table))]
@@ -457,6 +455,7 @@ export async function targeted(input: {
   });
   // Preserve empty required tables for the planner, not an unfiltered data snapshot.
   for (const table of policyTables) data[table] ??= [];
+  deadlineTimeout(readDeadline, "TRANSACTION_READ_BUDGET_EXCEEDED");
   return data;
 }
 export function heldOwnSnapshot(

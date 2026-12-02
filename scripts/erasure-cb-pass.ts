@@ -1,6 +1,11 @@
 // Operator-only maintenance CLI. There is no production permission or application import.
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
+import { openSync, writeSync, fsyncSync, closeSync } from "node:fs";
+import { basename } from "node:path";
+import { lookupIndexes, foreignKeys, orderChanges } from "./erasure-cb-schema";
+import { verifySentinelGuard } from "./erasure-cb-guard";
+import { readbackSchema, anchorsOnly, finishReadback } from "./erasure-cb-readback";
 import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
 import { performance } from "node:perf_hooks";
@@ -15,7 +20,9 @@ import {
   date,
   TOMBSTONE,
   retainedWriterPolicies,
+  policyTables,
   type Candidate,
+  type Match,
   type Column,
   type RailsFacts,
   type Snapshot,
@@ -32,6 +39,7 @@ import {
   PRIMARY_KEY_BATCH_SIZE,
   queryRows,
   type Db,
+  isReadBudgetError,
 } from "./erasure-cb-store";
 import {
   discover,
@@ -71,7 +79,7 @@ const groupSchema = z.enum([
   "charged after erasure",
 ]);
 const receiptSchema = z.object({
-  version: z.literal(7),
+  version: z.literal(8),
   maxLockRoundTrips: z.number().int().positive(),
   mode: z.literal("dry-run"),
   asOf: z.iso.datetime(),
@@ -375,10 +383,19 @@ export type CliDependencies = {
   http?: typeof fetch;
   wait?: (ms: number) => Promise<void>;
   beforeTransaction?: (candidate: Candidate, db: Db) => Promise<void>;
+  beforeMutations?: (candidate: Candidate, db: Db) => Promise<void>;
   emit?: (value: unknown) => void;
   monotonicNow?: () => number;
   commit?: (db: Db, timeout: number) => Promise<void>;
   rollback?: (db: Db) => Promise<void>;
+  connect?: typeof connect;
+  repoDir?: string;
+  readBudgetMs?: number;
+  beforeRead?: (
+    phase: "initial" | "preflight" | "held-readback" | "deleted-readback",
+    id: string,
+    db: Db,
+  ) => Promise<void>;
 };
 export async function runCli(
   argv: string[],
@@ -391,6 +408,10 @@ export async function runCli(
     args: argv,
     options: {
       apply: { type: "boolean", default: false },
+      "sentinel-guard-live": { type: "string" },
+      "grant-writer-paused": { type: "boolean", default: false },
+      "readback-only": { type: "string" },
+      "readback-sha": { type: "string" },
       receipt: { type: "string" },
       "receipt-sha": { type: "string" },
       "sealed-plan": { type: "string" },
@@ -409,6 +430,12 @@ export async function runCli(
   }).values;
   if (args.apply && env["EGGHEAD_ERASURE_OPERATOR"] !== "Lockjaw")
     refuse("LOCKJAW_OPERATOR_REQUIRED");
+  if (args.apply && args["readback-only"]) refuse("READBACK_ONLY_NOT_APPLY");
+  if (args.apply && !args["grant-writer-paused"])
+    refuse("GRANT_WRITER_PAUSED_ATTESTATION_REQUIRED");
+  const sentinelGuardLive = args.apply
+    ? await verifySentinelGuard(args["sentinel-guard-live"], deps.repoDir)
+    : null;
   const key = z.string().min(1).parse(env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]);
   const raw = z.string().min(1).parse(env["ERASURE_CB_DATABASE_URL"]);
   const stripeKey = z.string().min(1).parse(env["ERASURE_STRIPE_READ_KEY"]);
@@ -484,16 +511,76 @@ export async function runCli(
   const creationExceptionSha256 = exceptionBytes ? sha(exceptionBytes) : null;
   if (pinned && pinned.creationExceptionSha256 !== creationExceptionSha256)
     refuse("CREATION_EXCEPTION_CHANGED");
-  const db = await connect(raw, args.apply ? "read-write" : "read-only");
+  const openConnection = deps.connect ?? connect;
+  let db = await openConnection(
+    raw,
+    args.apply && !args["readback-only"] ? "read-write" : "read-only",
+  );
+  const reconnect = async () => {
+    db.destroy();
+    db = await openConnection(
+      raw,
+      args.apply && !args["readback-only"] ? "read-write" : "read-only",
+    );
+  };
+  const faults: BillingFault[] = [];
+  let faultFd: number | undefined;
+  let journalOpened = false;
+  const onFault = (fault: BillingFault) => {
+    if (faults.some((previous) => previous.prefix === fault.prefix && previous.kind === fault.kind))
+      return;
+    try {
+      faultFd ??= openSync(`${out}.faults.jsonl`, "wx", 0o600);
+      writeSync(faultFd, JSON.stringify({ event: "support_fault", ...fault }) + "\n");
+      fsyncSync(faultFd);
+      if (journalOpened) {
+        const receiptFd = openSync(out, "a", 0o600);
+        try {
+          writeSync(receiptFd, JSON.stringify({ event: "support_fault", ...fault }) + "\n");
+          fsyncSync(receiptFd);
+        } finally {
+          closeSync(receiptFd);
+        }
+      }
+    } catch {
+      refuse("SUPPORT_FAULT_WRITE_FAILED");
+    }
+    faults.push(fault);
+    emit({ event: "support_fault", ...fault });
+  };
   try {
     const columns = await inventory(db);
     const ignoredTableNames = await ignoredTables(db);
+    const unindexedLookups = await lookupIndexes(db, columns);
+    const dependencies = await foreignKeys(db);
     const ddl = await schemaSql(db, columns);
     const schema = sha(ddl);
     const began = monotonicNow();
     if (args["schema-file"] && sha(await readFile(args["schema-file"], "utf8")) !== schema)
       refuse("SCHEMA_MISMATCH");
     if (pinned && pinned.schema !== schema) refuse("SCHEMA_MISMATCH");
+    if (args["readback-only"]) {
+      const readbackBytes = await pinnedFile(
+        args["readback-only"],
+        args["readback-sha"],
+        "READBACK_PLAN_PIN_REQUIRED",
+      );
+      const saved = readbackSchema.parse(openPlan(readbackBytes, key));
+      await writeFile(out, "", { flag: "wx", mode: 0o600 });
+      const append = async (event: unknown) =>
+        writeFile(out, JSON.stringify(event) + "\n", { flag: "a", mode: 0o600 });
+      return await finishReadback({
+        plan: saved,
+        key,
+        source,
+        schema,
+        getDb: () => db,
+        reconnect,
+        journal: append,
+        readBudget: Math.min(10000, deps.readBudgetMs ?? 10000),
+        ...(deps.beforeRead ? { beforeRead: deps.beforeRead } : {}),
+      });
+    }
     const discovery = await discover(db, columns, key, {
       fullPayloads: railsFile !== null,
       references,
@@ -540,7 +627,18 @@ export async function runCli(
     const rails = new Map(railsFile.facts.map((row) => [row.hmac, row.evidence]));
     const targetData: Snapshot[] = [],
       targetById = new Map<string, Snapshot>();
-    const oversizedSubjects = new Set<string>();
+    const oversizedSubjects = new Set<string>(),
+      slowSubjects = new Set<string>();
+    const readBudget = Math.min(10000, deps.readBudgetMs ?? 10000);
+    const budgetRead = async (
+      phase: "initial" | "preflight" | "held-readback",
+      id: string,
+      match: Match,
+    ) => {
+      const deadlineAt = performance.now() + readBudget;
+      await deps.beforeRead?.(phase, id, db);
+      return targeted({ db, columns, id, match, discovery, deadlineAt });
+    };
     const anchors = async (id: string, hmac: string): Promise<Snapshot> => ({
       egghead_User: await queryRows(db, "SELECT * FROM egghead_User WHERE id=? LIMIT 1", [id]),
       egghead_ErasureSuppression: await queryRows(
@@ -565,12 +663,15 @@ export async function runCli(
         lockingRoundTrips = 0;
       let data: Snapshot;
       try {
+        const deadlineAt = performance.now() + readBudget;
+        await deps.beforeRead?.("initial", id, db);
         data = await targeted({
           db,
           columns,
           id,
           match,
           discovery,
+          deadlineAt,
           onLocks: (cost) => {
             lockedRows += cost.rows;
             lockingRoundTrips += cost.roundTrips;
@@ -578,9 +679,15 @@ export async function runCli(
           },
         });
       } catch (error) {
-        if (errorCode(error) !== "TOO_LARGE_FOR_ONE_TRANSACTION") throw error;
-        oversizedSubjects.add(id);
-        data = await anchors(id, match.hmac);
+        if (isReadBudgetError(error)) {
+          slowSubjects.add(id);
+          await reconnect();
+        } else if (errorCode(error) === "TOO_LARGE_FOR_ONE_TRANSACTION") oversizedSubjects.add(id);
+        else throw error;
+        data = await anchors(id, match.hmac).catch((anchorError: unknown) => {
+          if (!isReadBudgetError(anchorError)) throw anchorError;
+          return { egghead_User: [], egghead_ErasureSuppression: [] };
+        });
       }
       if (
         args.apply &&
@@ -599,7 +706,7 @@ export async function runCli(
         lockedRows,
         lockingRoundTrips,
         mutationRoundTrips: 0,
-        lockCostCountComplete: !oversizedSubjects.has(id),
+        lockCostCountComplete: !oversizedSubjects.has(id) && !slowSubjects.has(id),
         rows: Object.values(data).reduce((n, rows) => n + rows.length, 0),
       });
     });
@@ -617,11 +724,17 @@ export async function runCli(
       key: stripeKey,
       hmacKey: key,
       asOf,
-      onFault: (fault: BillingFault) => emit({ event: "support_fault", ...fault }),
+      onFault,
       ...(deps.http ? { http: deps.http } : {}),
       ...(deps.wait ? { wait: deps.wait } : {}),
     };
     const identities = billing(data, discovery, rails);
+    for (const identity of identities)
+      if (slowSubjects.has(identity.id))
+        identity.coverageGaps = [
+          ...(identity.coverageGaps ?? []),
+          "TRANSACTION_READ_BUDGET_EXCEEDED",
+        ];
     for (const identity of identities)
       if (oversizedSubjects.has(identity.id))
         identity.coverageGaps = [...(identity.coverageGaps ?? []), "TOO_LARGE_FOR_ONE_TRANSACTION"];
@@ -649,8 +762,11 @@ export async function runCli(
       );
     });
     for (const piece of pieces)
-      for (const candidate of piece.candidates)
+      for (const candidate of piece.candidates) {
         candidate.blockers.push(...(discovery.userBlockers.get(candidate.id) ?? []));
+        if (slowSubjects.has(candidate.id))
+          candidate.blockers.push("TRANSACTION_READ_BUDGET_EXCEEDED");
+      }
     const plan = resolveHolds({ ...mergePlans(pieces), blockers: discovery.blockers });
     for (const candidate of plan.candidates) {
       const timing = timings.find((row) => row.subject === keyed(candidate.id, key).slice(0, 16));
@@ -677,14 +793,14 @@ export async function runCli(
             timing.subject === keyed(candidate.id, key).slice(0, 16) && timing.readMs > 10000,
         )
       ) {
-        candidate.blockers.push("TRANSACTION_READ_BUDGET_UNPROVEN");
+        candidate.blockers.push("TRANSACTION_READ_BUDGET_EXCEEDED");
         if (candidate.group === "delete") candidate.group = "held: unresolved coverage";
       }
-    const auxiliarySentinel = needsSentinel(
-      plan.candidates.filter((candidate) => candidate.group === "delete"),
-    )
-      ? await inspectSentinel(db, columns)
-      : "not-needed";
+    const auxiliarySentinel =
+      needsSentinel(plan.candidates.filter((candidate) => candidate.group === "delete")) ||
+      (pinned !== null && pinned.auxiliarySentinel !== "not-needed")
+        ? await inspectSentinel(db, columns)
+        : "not-needed";
     if (auxiliarySentinel === "collision") {
       if (args.apply) refuse("SENTINEL_COLLISION");
       plan.blockers.push("SENTINEL_COLLISION");
@@ -723,7 +839,13 @@ export async function runCli(
             }
           : {}),
       },
-      version: 7,
+      version: 8,
+      sentinelGuardLive,
+      grantWriterPaused: args["grant-writer-paused"],
+      unindexedLookups,
+      foreignKeys: dependencies,
+      supportFaults: faults,
+      faultJournal: faults.length ? `${basename(out)}.faults.jsonl` : null,
       maxLockRoundTrips,
       primaryKeyBatchSize: PRIMARY_KEY_BATCH_SIZE,
       maxLockRowsUpperBound: maxLockRoundTrips * PRIMARY_KEY_BATCH_SIZE,
@@ -828,23 +950,51 @@ export async function runCli(
         expectedDeleteCount: fullReceipt.groups.delete,
         readyForApply: fullReceipt.readyForApply,
       });
-      return fullReceipt.blockers.length ||
-        fullReceipt.targets.some((target) => target.group === "delete" && target.blockers.length)
-        ? 2
-        : fullReceipt.groups.delete === 0 && fullReceipt.targets.length > 0
-          ? 3
-          : 0;
+      return faults.length
+        ? 4
+        : fullReceipt.blockers.length ||
+            fullReceipt.targets.some(
+              (target) => target.group === "delete" && target.blockers.length,
+            )
+          ? 2
+          : fullReceipt.groups.delete === 0 && fullReceipt.targets.length > 0
+            ? 3
+            : 0;
     }
     if (!pinned || !pinnedBytes || !sealed) refuse("APPLY_PREREQUISITES_MISSING");
     const deleteIds = new Set(sealed.targets.filter((t) => t.group === "delete").map((t) => t.id));
     const deletePlan = { ...plan, candidates: plan.candidates.filter((c) => deleteIds.has(c.id)) };
     const recount = publicReceipt({ plan: deletePlan, key, source, schema, asOf });
-    assertApplicable({
-      receipt: recount,
-      pinned,
-      actualSha: sha(pinnedBytes),
-      expectedSha: z.string().parse(args["receipt-sha"]),
-    });
+    if (slowSubjects.size) {
+      if (plan.blockers.length) refuse("COVERAGE_UNRESOLVED");
+      if (
+        pinned.expectedDeleteCount !==
+        sealed.targets.filter((target) => target.group === "delete").length
+      )
+        refuse("DELETE_COUNT_DRIFT");
+      for (const candidate of deletePlan.candidates) {
+        if (slowSubjects.has(candidate.id)) continue;
+        const approved = pinned.targets.find(
+          (target) => target.subject === keyed(candidate.id, key).slice(0, 16),
+        );
+        if (
+          candidate.group !== "delete" ||
+          candidate.blockers.length ||
+          approved?.commitment !== keyed(candidate, key)
+        )
+          refuse("DELETE_SET_DRIFT");
+      }
+      deletePlan.candidates = deletePlan.candidates.filter(
+        (candidate) => !slowSubjects.has(candidate.id),
+      );
+      for (const id of slowSubjects) deleteIds.delete(id);
+    } else
+      assertApplicable({
+        receipt: recount,
+        pinned,
+        actualSha: sha(pinnedBytes),
+        expectedSha: z.string().parse(args["receipt-sha"]),
+      });
     const backupBytes = await pinnedFile(
       args["backup-proof"],
       args["backup-sha"],
@@ -875,23 +1025,39 @@ export async function runCli(
       const match = discovery.matches.get(candidate.id);
       if (!match) refuse("TARGET_MATCH_MISSING");
       let count = 0;
-      await targeted({
-        db,
-        columns,
-        id: candidate.id,
-        match,
-        discovery,
-        onLocks: (cost) => {
-          count += cost.roundTrips;
-          if (count > maxLockRoundTrips) refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
-        },
-      });
+      const deadlineAt = performance.now() + readBudget;
+      try {
+        await deps.beforeRead?.("preflight", candidate.id, db);
+        await targeted({
+          db,
+          columns,
+          id: candidate.id,
+          match,
+          discovery,
+          deadlineAt,
+          onLocks: (cost) => {
+            count += cost.roundTrips;
+            if (count > maxLockRoundTrips) refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
+          },
+        });
+      } catch (error) {
+        if (!isReadBudgetError(error)) throw error;
+        slowSubjects.add(candidate.id);
+        deleteIds.delete(candidate.id);
+        candidate.group = "held: unresolved coverage";
+        candidate.blockers.push("TRANSACTION_READ_BUDGET_EXCEEDED");
+        await reconnect();
+      }
     });
+    deletePlan.candidates = deletePlan.candidates.filter(
+      (candidate) => !slowSubjects.has(candidate.id),
+    );
     checkSource(sourceProof, raw, key, true, Date.now());
     checkBackup(backup, sourceProof, Date.now(), newest);
     const journal = async (value: unknown) =>
       writeFile(out, JSON.stringify(value) + "\n", { flag: "a", mode: 0o600 });
     await writeFile(out, "", { flag: "wx", mode: 0o600 });
+    journalOpened = true;
     await journal({
       event: "apply_started",
       discoveryMs: scannedMs,
@@ -899,6 +1065,11 @@ export async function runCli(
       projectedApplyMs,
       guestCursorSeconds:
         guestLedger.state.kind === "ready" ? guestLedger.state.cursorSeconds : null,
+      sentinelGuardLive,
+      grantWriterPaused: args["grant-writer-paused"],
+      supportFaults: faults,
+      deferredReadSubjects: slowSubjects.size,
+      groups: publicReceipt({ plan, key, source, schema, asOf }).groups,
       receiptSha256: sha(pinnedBytes),
       sourceBranch: sourceProof.branch,
       sourceCredentialId: sourceProof.credentialId,
@@ -910,6 +1081,15 @@ export async function runCli(
       erasureAuthoritySha256: railsFile.erasureAuthoritySha256,
       destroyPolicy: backup.destroyPolicy,
     });
+    await sequence([...slowSubjects], (id) =>
+      journal({
+        event: "user_held",
+        subject: keyed(id, key).slice(0, 16),
+        code: "TRANSACTION_READ_BUDGET_EXCEEDED",
+      }),
+    );
+    const readbackPending = new Set<string>(),
+      retrySubjects = new Set<string>();
     try {
       let sentinelInserts = 0;
       await sequence(deletePlan.candidates, async (candidate) => {
@@ -965,12 +1145,11 @@ export async function runCli(
           )
             refuse("PER_USER_DELETE_DRIFT");
           if (monotonicNow() - start > 10000) refuse("TRANSACTION_READ_BUDGET_EXCEEDED");
+          await deps.beforeMutations?.(candidate, db);
           const sentinelEffect = needsSentinel([observed])
             ? await sentinel(db, columns, start + 15000)
             : "not-needed";
-          const changes = observed.changes.toSorted(
-            (a, b) => Number(a.table === "egghead_User") - Number(b.table === "egghead_User"),
-          );
+          const changes = orderChanges(observed.changes, dependencies);
           const batches = changeBatches(changes);
           if (batches.length > maxLockRoundTrips) refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
           await sequence(batches, async (batch) => {
@@ -1019,25 +1198,64 @@ export async function runCli(
               transactionState: state,
             });
           }
+          let rollbackAcknowledged = !rollbackNeeded;
           if (rollbackNeeded) {
             try {
               if (deps.rollback) await deps.rollback(db);
               else await db.rollback();
+              rollbackAcknowledged = true;
             } catch {
               emit({ event: "rollback_failed", code, prefix: candidate.hmac.slice(0, 16) });
             }
           }
+          if (code === "IO_ER_LOCK_DEADLOCK" && state === "open" && rollbackAcknowledged) {
+            retrySubjects.add(candidate.id);
+            deleteIds.delete(candidate.id);
+            candidate.group = "held: unresolved coverage";
+            candidate.blockers.push("DEADLOCK_RETRY");
+            await journal({
+              event: "user_held",
+              classification: "retry",
+              code: "DEADLOCK_RETRY",
+              subject: keyed(candidate.id, key).slice(0, 16),
+              rollbackAcknowledged: true,
+            });
+            return;
+          }
           throw error instanceof ErasureError ? error : new ErasureError(code);
         }
       });
+      deletePlan.candidates = deletePlan.candidates.filter(
+        (candidate) => !retrySubjects.has(candidate.id),
+      );
       await sequence(deletePlan.candidates, async (candidate) => {
-        if (
-          (await queryRows(db, "SELECT id FROM egghead_User WHERE id = ?", [candidate.id])).length
-        )
-          refuse("FINAL_USER_READBACK_FAILED");
-        await sequence(changeBatches(candidate.changes), (batch) =>
-          verifyBatch(db, columns, batch),
-        );
+        try {
+          const deadlineAt = performance.now() + readBudget;
+          await deps.beforeRead?.("deleted-readback", candidate.id, db);
+          if (
+            (
+              await queryRows(
+                db,
+                "SELECT id FROM egghead_User WHERE id = ?",
+                [candidate.id],
+                deadlineTimeout(deadlineAt, "TRANSACTION_READ_BUDGET_EXCEEDED"),
+              )
+            ).length
+          )
+            refuse("FINAL_USER_READBACK_FAILED");
+          await sequence(changeBatches(candidate.changes), (batch) =>
+            verifyBatch(db, columns, batch, deadlineAt),
+          );
+        } catch (error) {
+          if (!isReadBudgetError(error)) throw error;
+          readbackPending.add(candidate.id);
+          await journal({
+            event: "readback_pending",
+            subject: keyed(candidate.id, key).slice(0, 16),
+            code: "TRANSACTION_READ_BUDGET_EXCEEDED",
+          });
+          await reconnect();
+        }
       });
       const rediscoveryStarted = monotonicNow();
       const finalColumns = await inventory(db);
@@ -1053,6 +1271,12 @@ export async function runCli(
       const leftovers = remaining.hits.filter(
         (hit) => hit.kind === "email" && deletedHashes.has(hit.hmac),
       );
+      const userIdLeftovers = remaining.hits.filter(
+        (hit) =>
+          hit.kind === "user-reference" &&
+          policyTables.has(hit.table) &&
+          deletedHashes.has(hit.hmac),
+      );
       const writerPersonalHits = remaining.hits.filter(
         (hit) =>
           retainedWriterPolicies.has(hit.table) &&
@@ -1063,6 +1287,7 @@ export async function runCli(
         event: "rediscovery",
         scanMs: monotonicNow() - rediscoveryStarted,
         remainingEmailHits: leftovers.length,
+        remainingUserIdHits: userIdLeftovers.length,
         remainingWriterPersonalHits: writerPersonalHits.length,
         scanBlockers: remaining.blockers.length,
         remainingIdentityMatches: [...remaining.matches.values()].filter((match) =>
@@ -1073,6 +1298,7 @@ export async function runCli(
         remaining.blockers.length ||
         leftovers.length ||
         writerPersonalHits.length ||
+        userIdLeftovers.length ||
         [...remaining.matches.values()].some((match) => deletedHashes.has(match.hmac))
       )
         refuse("FINAL_SUPPRESSION_REDISCOVERY_FAILED");
@@ -1080,17 +1306,37 @@ export async function runCli(
         if (deleteIds.has(id)) return;
         const match = discovery.matches.get(id);
         if (!match) refuse("HELD_MATCH_MISSING");
-        const after = oversizedSubjects.has(id)
-          ? await anchors(id, match.hmac)
-          : await targeted({ db, columns, id, match, discovery });
+        let after: Snapshot;
+        try {
+          after =
+            oversizedSubjects.has(id) || slowSubjects.has(id)
+              ? await anchors(id, match.hmac)
+              : await budgetRead("held-readback", id, match);
+        } catch (error) {
+          if (!isReadBudgetError(error)) throw error;
+          readbackPending.add(id);
+          await journal({
+            event: "readback_pending",
+            subject: keyed(id, key).slice(0, 16),
+            code: "TRANSACTION_READ_BUDGET_EXCEEDED",
+          });
+          await reconnect();
+          return;
+        }
         const committed = deletePlan.candidates.flatMap((candidate) => candidate.changes);
         if (
-          keyed(heldOwnSnapshot(before, id, committed), key) !==
-          keyed(heldOwnSnapshot(after, id), key)
+          keyed(
+            heldOwnSnapshot(slowSubjects.has(id) ? anchorsOnly(before) : before, id, committed),
+            key,
+          ) !== keyed(heldOwnSnapshot(after, id), key)
         )
           refuse("HELD_DATA_READBACK_DRIFT");
       });
-      if (sentinelInserts !== (auxiliarySentinel === "absent" ? 1 : 0))
+      if (
+        deletePlan.candidates.length &&
+        sentinelInserts !==
+          (auxiliarySentinel === "absent" && needsSentinel(deletePlan.candidates) ? 1 : 0)
+      )
         refuse("SENTINEL_WRITE_COUNT_DRIFT");
       const heldIds = new Set(sealed.targets.filter((t) => t.group !== "delete").map((t) => t.id));
       const heldStripe = await readStripe({
@@ -1115,6 +1361,46 @@ export async function runCli(
             });
         },
       );
+      if (readbackPending.size || slowSubjects.size || retrySubjects.size) {
+        const saved = readbackSchema.parse({
+          kind: "readback-v1",
+          source,
+          schema,
+          receiptSha: sha(pinnedBytes),
+          sentinelGuardLive,
+          supportFaults: faults,
+          deleted: deletePlan.candidates.map(({ id, hmac, changes }) => ({ id, hmac, changes })),
+          held: [...targetById]
+            .filter(([id]) => !deleteIds.has(id))
+            .map(([id, before]) => {
+              const match = discovery.matches.get(id);
+              if (!match) refuse("HELD_MATCH_MISSING");
+              const anchorOnly = oversizedSubjects.has(id) || slowSubjects.has(id);
+              return {
+                id,
+                hmac: match.hmac,
+                anchorOnly,
+                expected: heldOwnSnapshot(
+                  anchorOnly ? anchorsOnly(before) : before,
+                  id,
+                  deletePlan.candidates.flatMap((candidate) => candidate.changes),
+                ),
+              };
+            }),
+        });
+        const bytes = sealPlan(saved, key);
+        await writeFile(`${out}.readback-sealed`, bytes, { flag: "wx", mode: 0o600 });
+        await journal({
+          event: "readback_pending",
+          pending: readbackPending.size,
+          deferred: slowSubjects.size,
+          retry: retrySubjects.size,
+          cleanupAuthorized: false,
+          readbackPlan: basename(`${out}.readback-sealed`),
+          readbackSha256: sha(bytes),
+        });
+        return faults.length ? 4 : 2;
+      }
       await journal({
         event: "clean_readback",
         remainingDeleteUsers: 0,
@@ -1127,7 +1413,7 @@ export async function runCli(
         backupBranch: backup.branch,
         destroyAfter: new Date(Date.now() + 7 * 86400000).toISOString(),
       });
-      return 0;
+      return faults.length ? 4 : 0;
     } catch (error) {
       try {
         await journal({
@@ -1142,6 +1428,7 @@ export async function runCli(
       throw error;
     }
   } finally {
+    if (faultFd !== undefined) closeSync(faultFd);
     await db.end();
   }
 }

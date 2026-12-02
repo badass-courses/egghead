@@ -8,7 +8,22 @@ import {
 } from "@egghead/core/erasure-sentinel";
 import { extractEmails } from "./erasure-cb-email";
 
-export const scalar = z.union([z.string(), z.number(), z.boolean(), z.null()]);
+const binaryCell = z.object({
+  kind: z.literal("binary"),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  length: z.number().int().nonnegative(),
+});
+export const scalar = z.preprocess(
+  (value) =>
+    Buffer.isBuffer(value)
+      ? {
+          kind: "binary",
+          sha256: createHash("sha256").update(value).digest("hex"),
+          length: value.length,
+        }
+      : value,
+  z.union([z.string(), z.number(), z.boolean(), z.null(), binaryCell]),
+);
 export type Cell = z.infer<typeof scalar>;
 export type Row = Record<string, Cell>;
 export type Snapshot = Record<string, Row[]>;
@@ -432,10 +447,18 @@ export async function buildPlan(input: {
       "PersonalAccessToken",
       "DeviceAccessToken",
       "DeviceVerification",
+      "VerificationToken",
       "Account",
     ]) {
       for (const row of selected.get(`egghead_${table}`) ?? []) {
-        for (const name of ["createdAt", "updatedAt", "completedAt", "verifiedAt", "lastUsedAt"]) {
+        for (const name of [
+          "createdAt",
+          "updatedAt",
+          "completedAt",
+          "verifiedAt",
+          "lastUsedAt",
+          "expires",
+        ]) {
           const timestamp = date(row[name]);
           if (afterErasure(timestamp)) returned = true;
         }
@@ -445,7 +468,7 @@ export async function buildPlan(input: {
     }
     // Identity-bearing JSON may include last sign-in dates or imported timestamps.
     for (const [name, value] of Object.entries(user)) {
-      if (/sign.?in|login/i.test(name) && value !== null) {
+      if (/sign.?in|login|emailVerified/i.test(name) && value !== null) {
         const timestamp = date(value);
         if (timestamp === null) candidate.blockers.push("uninterpreted sign-in evidence");
         else if (afterErasure(timestamp)) returned = true;
@@ -522,6 +545,7 @@ export async function buildPlan(input: {
       "DeviceAccessToken",
       "DeviceVerification",
       "PersonalAccessToken",
+      "VerificationToken",
     ].flatMap((table) => selected.get(`egghead_${table}`) ?? []);
     const activityDates = activityRows
       .flatMap((row) =>
@@ -748,7 +772,8 @@ export async function buildPlan(input: {
               column in row &&
               !(column in set) &&
               row[column] !== null &&
-              !["{}", ""].includes(String(row[column]))
+              row[column] !== "{}" &&
+              row[column] !== ""
             )
               candidate.blockers.push(`RETAINED_PAYLOAD_REQUIRES_REVIEW:${table}.${column}`);
           }
