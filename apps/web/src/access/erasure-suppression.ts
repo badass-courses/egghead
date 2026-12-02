@@ -15,14 +15,17 @@ export function runtimeSuppressionCheck(purpose: SuppressionPurpose) {
         snapshot ??= getEggheadDatabase()
           .select({ hmac: erasureSuppression.hmac })
           .from(erasureSuppression)
-          .where(isNull(erasureSuppression.liftedAt))
           .then((rows) => new Set(rows.map((row) => row.hmac)));
         return (await snapshot).has(hmac);
       }
       const rows = await getEggheadDatabase()
         .select({ hmac: erasureSuppression.hmac })
         .from(erasureSuppression)
-        .where(and(eq(erasureSuppression.hmac, hmac), isNull(erasureSuppression.liftedAt)))
+        .where(
+          purpose === "send"
+            ? and(eq(erasureSuppression.hmac, hmac), isNull(erasureSuppression.liftedAt))
+            : eq(erasureSuppression.hmac, hmac),
+        )
         .limit(1);
       return rows.length > 0;
     },
@@ -41,7 +44,7 @@ export function mysqlSuppressionLookup(db: Pick<Connection, "execute">) {
     if (!process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]) return true;
     snapshot ??= db
       .execute<Array<RowDataPacket & { hmac: string }>>(
-        "SELECT hmac FROM egghead_ErasureSuppression WHERE liftedAt IS NULL",
+        "SELECT hmac FROM egghead_ErasureSuppression",
       )
       .then(([rows]) => new Set(rows.map((row) => row.hmac)));
     return (await snapshot).has(hmac);

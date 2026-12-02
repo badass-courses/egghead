@@ -27,14 +27,15 @@ export function getEggheadDatabase() {
   return database;
 }
 
-function createGuardedAdapter(targetDatabase: EggheadDatabase) {
+function createGuardedAdapter(targetDatabase: EggheadDatabase, requestedSignIn = false) {
   const unguarded = mySqlDrizzleAdapter(targetDatabase, mysqlTable);
   const check = runtimeSuppressionCheck("send");
+  const tokenCheck = runtimeSuppressionCheck(requestedSignIn ? "send" : "marketing");
   const createToken = unguarded.createVerificationToken?.bind(unguarded);
   if (!createToken) throw new Error("Erasure mail guard requires the verification token adapter");
   return {
     ...unguarded,
-    createVerificationToken: guardVerificationToken(check, createToken),
+    createVerificationToken: guardVerificationToken(tokenCheck, createToken),
     findOrCreateUser: guardEmailOperation(
       check,
       unguarded.findOrCreateUser.bind(unguarded),
@@ -57,11 +58,22 @@ export function getCourseBuilderAdapter() {
   return adapter;
 }
 
+let signInAdapter: CourseBuilderAuthAdapter | undefined;
+
+/** Only Auth.js and its requested-link provider get account-lift token permission. */
+export function getSignInCourseBuilderAdapter() {
+  signInAdapter ??= createGuardedAdapter(getEggheadDatabase(), true);
+  return signInAdapter;
+}
+
 let authAdapter: CourseBuilderAuthAdapter | undefined;
 
 /** Only the opted-in beta auth facade receives this separately guarded writer. */
 export function getAuthCourseBuilderAdapter() {
-  if (!isBetaAuthEnabled()) return getCourseBuilderAdapter();
-  authAdapter ??= createGuardedAdapter(drizzle(getAuthMysqlPool(), { mode: "default", schema }));
+  if (!isBetaAuthEnabled()) return getSignInCourseBuilderAdapter();
+  authAdapter ??= createGuardedAdapter(
+    drizzle(getAuthMysqlPool(), { mode: "default", schema }),
+    true,
+  );
   return authAdapter;
 }

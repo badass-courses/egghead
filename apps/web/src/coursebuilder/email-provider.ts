@@ -4,11 +4,11 @@ import { render } from "@react-email/components";
 import PostmarkProvider from "next-auth/providers/postmark";
 
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
-import { getCourseBuilderAdapter } from "../db/adapter";
+import { getSignInCourseBuilderAdapter } from "../db/adapter";
 import { getBetaAuthStorage } from "../server/beta-auth-storage";
 import { normalizeBetaAuthEmail } from "./beta-auth-email-identity";
 import { isAuthEnabled, isBetaAuthEnabled } from "./auth-capability";
-import { formatMagicSignInLink, sendEmail, sendSignInEmail } from "./email-delivery";
+import { formatMagicSignInLink, sendSignInEmail } from "./email-delivery";
 import { SELF_SIGN_IN_ALLOWANCE_MS, type SelfServiceAllowance } from "./erasure-self-service";
 import { bindSelfServiceVerification } from "./self-service-verification";
 
@@ -22,7 +22,7 @@ type VerificationAuthorization =
 
 async function hasSignInIdentity(identifier: string, betaAuth: boolean) {
   if (!betaAuth) {
-    const adapter = getCourseBuilderAdapter();
+    const adapter = getSignInCourseBuilderAdapter();
     const user =
       process.env["CREATE_USER_ON_LOGIN"] === "false"
         ? await adapter.getUserByEmail?.(identifier)
@@ -61,8 +61,9 @@ export function createPostmarkEmailProvider(
       render(email),
       render(email, { plainText: true }),
     ]);
-    const deliverEmail = betaAuth ? sendSignInEmail : sendEmail;
-    const result = await deliverEmail(
+    // Requested links alone use the transactional seam, including the existing
+    // nonce-bound own-form allowance. Generic sends never inherit that allowance.
+    const result = await sendSignInEmail(
       { from, to: identifier, subject: EGGHEAD_SIGN_IN_SUBJECT, text: textBody, html: htmlBody },
       { apiKey, isSuppressed: check },
     );

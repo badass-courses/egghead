@@ -16,7 +16,7 @@ import { guardEmailOperation } from "@egghead/core/erasure-identity";
 import { guardVerificationToken } from "@egghead/core/erasure-verification";
 import { createVerificationUrl } from "@coursebuilder/email/send-server-email";
 import { getCourseBuilderAdapter } from "../apps/web/src/db/adapter";
-import { sendEmail } from "../apps/web/src/coursebuilder/email-delivery";
+import { sendEmail, sendSignInEmail } from "../apps/web/src/coursebuilder/email-delivery";
 import {
   emptyProgressImportReceipt,
   importProgressBatch,
@@ -182,7 +182,7 @@ void test("access preflight checks NBSP and BOM identities that Ruby strip prese
     }),
   );
 });
-void test("missing key imports nothing, sends fail open with address-free warning", async () => {
+void test("missing key imports nothing; requested sign-in links retain the compatibility policy", async () => {
   const warnings: string[] = [];
   const input = {
     key: () => undefined,
@@ -200,7 +200,7 @@ void test("missing key imports nothing, sends fail open with address-free warnin
   );
   const sendCheck = createSuppressionCheck({ ...input, purpose: "send" });
   let sends = 0;
-  const result = await sendEmail(
+  const result = await sendSignInEmail(
     {
       from: "test@example.test",
       to: address,

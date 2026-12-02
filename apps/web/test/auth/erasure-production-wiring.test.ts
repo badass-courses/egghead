@@ -7,6 +7,7 @@ import { suppressionHmac } from "@egghead/core/erasure-suppression";
 // form action, NextAuth, app adapter, suppression checker and sender are REAL.
 const boundary = vi.hoisted(() => ({
   digest: "",
+  lifted: false,
   cookies: new Map<string, { value: string; options: unknown }>(),
   responseHeaders: new Headers(),
   requestHeaders: new Headers({
@@ -41,7 +42,12 @@ vi.mock("mysql2/promise", async (importOriginal) => {
     if (sql.startsWith("update `egghead_ErasureSuppression`")) return [{ affectedRows: 0 }, []];
     if (sql.includes("FROM egghead_ErasureSuppression")) return [[{ hmac: boundary.digest }], []];
     if (sql.includes("from `egghead_ErasureSuppression`"))
-      return [params.includes(boundary.digest) ? [[boundary.digest]] : [], []];
+      return [
+        params.includes(boundary.digest) && !(boundary.lifted && sql.includes("is null"))
+          ? [[boundary.digest]]
+          : [],
+        [],
+      ];
     if (sql.startsWith("insert into `egghead_VerificationToken`")) {
       boundary.writes.push(sql);
       const [identifier, token, expires] = params;
@@ -186,6 +192,7 @@ beforeAll(async () => {
   }
 }, 120_000);
 beforeEach(async () => {
+  boundary.lifted = false;
   boundary.cookies.clear();
   boundary.responseHeaders.delete("set-cookie");
   boundary.requestHeaders.delete("cookie");
@@ -198,6 +205,10 @@ beforeEach(async () => {
   if (mysqlUrl) {
     const { getEggheadMysqlPool } = await import("../../src/db/local-docker");
     await getEggheadMysqlPool().query("DELETE FROM egghead_VerificationToken");
+    await getEggheadMysqlPool().execute(
+      "UPDATE egghead_ErasureSuppression SET liftedAt = NULL, liftedSource = NULL WHERE hmac = ?",
+      [boundary.digest],
+    );
   }
 });
 afterEach(() => vi.unstubAllGlobals());
@@ -286,27 +297,81 @@ it("the app's production CourseBuilder adapter refuses an unallowed token withou
   expect(await tokenCount()).toBe(0);
 });
 
-it("the published CourseBuilder sender uses the app's guarded config and refuses before sending", async () => {
-  const { courseBuilderConfig } = await import("../../src/coursebuilder/config");
-  const { sendServerEmail } = await import("@coursebuilder/email/send-server-email");
-  const provider = courseBuilderConfig.authConfig.providers
-    .map((value) => (typeof value === "function" ? value() : value))
-    .find((value) => value.type === "email");
-  if (!provider || provider.type !== "email") throw new Error("Production email provider missing");
-  const configuredProvider = { ...provider, ...provider.options };
-  const secret = courseBuilderConfig.authConfig.secret;
-  if (!secret) throw new Error("Production auth secret missing");
-  await expect(
-    sendServerEmail({
-      email: EMAIL,
-      callbackUrl: BASE,
-      baseUrl: BASE,
-      adapter: courseBuilderConfig.adapter,
-      emailProvider: configuredProvider,
-      authOptions: { secret },
-    }),
-  ).rejects.toThrow("Unable to sendVerificationRequest");
-  expect(await tokenCount()).toBe(0);
+it.each([false, true])(
+  "the published CourseBuilder sender refuses before sending, account lifted: %s",
+  async (lifted) => {
+    boundary.lifted = lifted;
+    if (mysqlUrl && lifted) {
+      const { getEggheadMysqlPool } = await import("../../src/db/local-docker");
+      await getEggheadMysqlPool().execute(
+        "UPDATE egghead_ErasureSuppression SET liftedAt = UTC_TIMESTAMP(3), liftedSource = 'self sign-in' WHERE hmac = ?",
+        [boundary.digest],
+      );
+    }
+    const { courseBuilderConfig } = await import("../../src/coursebuilder/config");
+    const { sendServerEmail } = await import("@coursebuilder/email/send-server-email");
+    const provider = courseBuilderConfig.authConfig.providers
+      .map((value) => (typeof value === "function" ? value() : value))
+      .find((value) => value.type === "email");
+    if (!provider || provider.type !== "email")
+      throw new Error("Production email provider missing");
+    const configuredProvider = { ...provider, ...provider.options };
+    const secret = courseBuilderConfig.authConfig.secret;
+    if (!secret) throw new Error("Production auth secret missing");
+    await expect(
+      sendServerEmail({
+        email: EMAIL,
+        callbackUrl: BASE,
+        baseUrl: BASE,
+        adapter: courseBuilderConfig.adapter,
+        emailProvider: configuredProvider,
+        authOptions: { secret },
+      }),
+    ).rejects.toThrow("Unable to sendVerificationRequest");
+    expect(await tokenCount()).toBe(0);
+    expect(fetchEmail).not.toHaveBeenCalled();
+  },
+);
+
+it("the default SDK token adapter fails closed on a missing key before any token write", async () => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
+  try {
+    const { getCourseBuilderAdapter } = await import("../../src/db/adapter");
+    await expect(
+      getCourseBuilderAdapter().createVerificationToken?.({
+        identifier: NORMAL,
+        token: "synthetic-sdk-token",
+        expires: new Date(Date.now() + 900_000),
+      }),
+    ).rejects.toThrow("erasure_suppression: verification refused");
+    expect(await tokenCount()).toBe(0);
+    expect(fetchEmail).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(
+      "erasure_suppression_key_missing: non_transactional_refused count=1",
+    );
+  } finally {
+    vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", KEY);
+    warn.mockRestore();
+  }
+});
+
+it("the named requested-link adapter still mints for an account-lifted identity", async () => {
+  boundary.lifted = true;
+  if (mysqlUrl) {
+    const { getEggheadMysqlPool } = await import("../../src/db/local-docker");
+    await getEggheadMysqlPool().execute(
+      "UPDATE egghead_ErasureSuppression SET liftedAt = UTC_TIMESTAMP(3), liftedSource = 'self sign-in' WHERE hmac = ?",
+      [boundary.digest],
+    );
+  }
+  const { getSignInCourseBuilderAdapter } = await import("../../src/db/adapter");
+  await getSignInCourseBuilderAdapter().createVerificationToken?.({
+    identifier: EMAIL,
+    token: "synthetic-requested-link",
+    expires: new Date(Date.now() + 900_000),
+  });
+  expect(await tokenCount()).toBe(1);
   expect(fetchEmail).not.toHaveBeenCalled();
 });
 

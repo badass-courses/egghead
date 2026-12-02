@@ -17,6 +17,7 @@ const boundary = vi.hoisted(() => ({
 }));
 vi.mock("../../src/db/adapter", () => ({
   getCourseBuilderAdapter: () => boundary.adapter(),
+  getSignInCourseBuilderAdapter: () => boundary.adapter(),
   getAuthCourseBuilderAdapter: () => ({
     ...boundary.adapter(),
     findOrCreateUser: async (email: string) => {

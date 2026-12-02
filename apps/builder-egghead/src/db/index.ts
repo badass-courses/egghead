@@ -26,7 +26,9 @@ const unguardedCourseBuilderAdapter = DrizzleAdapter<
 >(db, mysqlTable, stripeProvider)
 
 const checkIdentitySuppression = createSuppressionCheck({
-  purpose: 'send',
+  // Published SDK mail has no requested-link capability. Keep its default
+  // token path all-tombstone and fail-closed, even after an account lift.
+  purpose: 'marketing',
   key: () => process.env['EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY'],
   contains: async (hmac) => {
     const rows = await db.select({ hmac: erasureSuppression.hmac }).from(erasureSuppression)

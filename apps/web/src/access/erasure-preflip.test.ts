@@ -1,0 +1,137 @@
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { MySqlDialect } from "drizzle-orm/mysql-core";
+import type { SQL } from "drizzle-orm";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { runtimeSuppressionCheck } from "./erasure-suppression";
+import { sendEmail, sendSignInEmail } from "../coursebuilder/email-delivery";
+import { identifyCustomerIo } from "../coursebuilder/customer-io";
+
+const storage = vi.hoisted(() => ({
+  rows: new Map<string, { liftedAt: Date | null }>(),
+  fail: false,
+  queries: 0,
+}));
+vi.mock("../db/adapter", () => ({
+  getEggheadDatabase: () => ({
+    select: () => ({
+      from: () => {
+        return Object.assign(Promise.resolve([...storage.rows].map(([hmac]) => ({ hmac }))), {
+          where: (predicate: SQL) => ({
+            limit: async () => {
+              storage.queries++;
+              if (storage.fail) throw new Error("Synthetic storage unavailable");
+              const query = new MySqlDialect().sqlToQuery(predicate);
+              const hmac = query.params[0];
+              if (typeof hmac !== "string") throw new Error("Expected keyed lookup");
+              const row = storage.rows.get(hmac);
+              return row && (!query.sql.includes("is null") || row.liftedAt === null)
+                ? [{ hmac }]
+                : [];
+            },
+          }),
+        });
+      },
+    }),
+  }),
+}));
+const EMAIL = "returning@example.test";
+const KEY = "synthetic-preflip-key";
+const email = {
+  from: "sender@example.test",
+  to: EMAIL,
+  subject: "synthetic",
+  text: "synthetic",
+  html: "synthetic",
+};
+beforeEach(async () => {
+  storage.rows.clear();
+  storage.fail = false;
+  storage.queries = 0;
+  vi.stubEnv("EGGHEAD_RUNTIME", "production");
+  vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", KEY);
+  await Promise.resolve();
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
+
+it.each([null, new Date("2026-11-01")])(
+  "marketing/identify/import still refuse a tombstone whose lift is %s",
+  async (liftedAt) => {
+    storage.rows.set(await suppressionHmac(EMAIL, KEY), { liftedAt });
+    const fetchEmail = vi.fn<typeof fetch>();
+    const identify = vi.fn(async () => "not-called");
+    await expect(
+      sendEmail(email, { apiKey: "synthetic", deliveryEnabled: true, fetchEmail, log: () => {} }),
+    ).resolves.toEqual({ status: "erased" });
+    await expect(identifyCustomerIo({ email: EMAIL, identify })).resolves.toEqual({
+      status: "erased",
+    });
+    await expect(runtimeSuppressionCheck("import")(EMAIL)).resolves.toBe(true);
+    expect(fetchEmail).not.toHaveBeenCalled();
+    expect(identify).not.toHaveBeenCalled();
+  },
+);
+it("requested sign-in links still work after a lift but generic mail and identify do not", async () => {
+  storage.rows.set(await suppressionHmac(EMAIL, KEY), { liftedAt: new Date("2026-11-01") });
+  const fetchEmail = vi.fn<typeof fetch>(async () => new Response(null, { status: 200 }));
+  await expect(
+    sendSignInEmail(email, { apiKey: "synthetic", deliveryEnabled: true, fetchEmail }),
+  ).resolves.toEqual({ status: "sent" });
+  expect(fetchEmail).toHaveBeenCalledOnce();
+  await expect(runtimeSuppressionCheck("marketing")(EMAIL)).resolves.toBe(true);
+});
+it("missing key blocks non-transactional delivery and identify before lookup, with counted PII-free warnings", async () => {
+  vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const fetchEmail = vi.fn<typeof fetch>();
+  const identify = vi.fn(async () => "not-called");
+  await expect(
+    sendEmail(email, {
+      apiKey: "synthetic",
+      deliveryEnabled: true,
+      fetchEmail,
+      isSuppressed: async () => false,
+      log: () => {},
+    }),
+  ).resolves.toEqual({ status: "erased" });
+  await expect(identifyCustomerIo({ email: EMAIL, identify })).resolves.toEqual({
+    status: "erased",
+  });
+  expect(fetchEmail).not.toHaveBeenCalled();
+  expect(identify).not.toHaveBeenCalled();
+  expect(storage.queries).toBe(0);
+  expect(warn).toHaveBeenCalledTimes(2);
+  expect(warn.mock.calls.flat()).toEqual(
+    Array(2).fill("erasure_suppression_key_missing: non_transactional_refused count=1"),
+  );
+});
+it("missing-key compatibility is restricted to requested links, not generic sends", async () => {
+  vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  const fetchEmail = vi.fn<typeof fetch>(async () => new Response(null, { status: 200 }));
+  await expect(
+    sendSignInEmail(email, { apiKey: "synthetic", deliveryEnabled: true, fetchEmail }),
+  ).resolves.toEqual({ status: "sent" });
+  expect(fetchEmail).toHaveBeenCalledOnce();
+});
+it("clean recipients pass the marketing/identify seam without invoking any real provider", async () => {
+  const identify = vi.fn(async () => "synthetic-result");
+  await expect(identifyCustomerIo({ email: EMAIL, identify })).resolves.toEqual({
+    status: "identified",
+    result: "synthetic-result",
+  });
+  expect(identify).toHaveBeenCalledOnce();
+});
+it("lookup outage never runs an outbound callback", async () => {
+  storage.fail = true;
+  const identify = vi.fn(async () => "not-called");
+  await expect(identifyCustomerIo({ email: EMAIL, identify })).rejects.toThrow(
+    "Synthetic storage unavailable",
+  );
+  await expect(
+    sendEmail(email, { apiKey: "synthetic", deliveryEnabled: true, fetchEmail: vi.fn() }),
+  ).rejects.toThrow("Synthetic storage unavailable");
+  expect(identify).not.toHaveBeenCalled();
+});

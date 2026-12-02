@@ -3,12 +3,22 @@ import { and, eq, isNull } from "drizzle-orm";
 import { db } from "@/db";
 import { erasureSuppression } from "@/db/erasure-suppression";
 
-export const isSuppressedRecipient = createSuppressionCheck({
-  purpose: "send",
+function recipientCheck(purpose: "send" | "marketing") {
+  return createSuppressionCheck({
+  purpose,
   key: () => process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
   contains: async (hmac) => {
     const rows = await db.select({ hmac: erasureSuppression.hmac }).from(erasureSuppression)
-      .where(and(eq(erasureSuppression.hmac, hmac), isNull(erasureSuppression.liftedAt))).limit(1);
+      .where(purpose === "send"
+        ? and(eq(erasureSuppression.hmac, hmac), isNull(erasureSuppression.liftedAt))
+        : eq(erasureSuppression.hmac, hmac)).limit(1);
     return rows.length > 0;
   },
-});
+  });
+}
+
+/** Marketing, lifecycle, invitations and external identify never inherit a lift. */
+export const isSuppressedRecipient = recipientCheck("marketing");
+
+/** Only the SMTP requested-sign-in-link provider uses account-lift permission. */
+export const isSignInSuppressed = recipientCheck("send");

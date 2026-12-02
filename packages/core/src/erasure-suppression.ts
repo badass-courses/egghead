@@ -1,5 +1,6 @@
 export type SuppressionCheck = (email: string) => Promise<boolean>;
-export type SuppressionPurpose = "import" | "send";
+/** `send` is only the requested sign-in-link boundary, never marketing consent. */
+export type SuppressionPurpose = "import" | "send" | "marketing";
 
 const isStripChar = (code: number) => code === 0 || code === 32 || (code >= 9 && code <= 13);
 
@@ -47,9 +48,10 @@ export async function isSuppressedEmail(
   return input.hashes.has(await suppressionHmac(email, input.key));
 }
 
-/** Only missing configuration fails open for sends, preserving login links.
- * Lookup failures propagate: an unavailable list must not silently permit a known erasure.
- * Imports fail closed before querying or writing when the key is absent.
+/** Only requested sign-in links retain the missing-key compatibility policy.
+ * Marketing/lifecycle/invitation/identify operations and imports fail closed.
+ * Each missing-key refusal logs one address-free count event. Lookup failures
+ * propagate: an unavailable list never supplies permission.
  */
 export function createSuppressionCheck(input: {
   purpose: SuppressionPurpose;
@@ -68,7 +70,12 @@ export function createSuppressionCheck(input: {
       if (input.purpose === "send") {
         (input.warn ?? console.warn)("erasure_suppression_key_missing: send allowed");
       }
-      return input.purpose === "import";
+      if (input.purpose === "marketing") {
+        (input.warn ?? console.warn)(
+          "erasure_suppression_key_missing: non_transactional_refused count=1",
+        );
+      }
+      return input.purpose !== "send";
     }
     if (cachedKey?.raw !== key) cachedKey = { raw: key, imported: importHmacKey(key) };
     return input.contains(await digestEmail(email, cachedKey.imported));

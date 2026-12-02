@@ -56,7 +56,12 @@ export function formatMagicSignInLink(url: string) {
 
 export async function sendEmail(email: OutboundEmail, options: SendEmailOptions) {
   if (isReadOnlyBeta()) return { status: "disabled" } as const;
-  return deliverEmail(email, options);
+  const check = runtimeSuppressionCheck("marketing");
+  // An injected provider callback never grants permission without the key.
+  const isSuppressed = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]
+    ? (options.isSuppressed ?? check)
+    : check;
+  return deliverEmail(email, { ...options, isSuppressed });
 }
 
 /** Only the sign-in provider uses this boundary; general beta mail stays disabled. */

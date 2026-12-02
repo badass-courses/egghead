@@ -267,7 +267,7 @@ function learnerLines(railsUserId: string, email: string, sellableId: string) {
 /** Write an export whose exportedAt is `ageMs` before now. */
 async function writeExportIn(dir: string, name: string, lines: readonly string[], ageMs: number) {
   const file = path.join(dir, name);
-  await writeFile(file, exportText(lines, new Date(Date.now() - ageMs).toISOString()));
+  await writeFile(file, exportText(lines, new Date(Date.parse(NOW_ISO) - ageMs).toISOString()));
   return file;
 }
 
@@ -2504,19 +2504,23 @@ void describe(
       script = "scripts/access-delta.ts",
     ) {
       return new Promise<{ code: number | null; stderr: string }>((resolve, reject) => {
-        const child = spawn(process.execPath, ["--import", "tsx", script, ...args], {
-          env: {
-            ...process.env,
-            TZ: "UTC",
-            TSX_TSCONFIG_PATH: "apps/web/tsconfig.json",
-            DATABASE_URL: mysqlUrl,
-            EGGHEAD_RUNTIME: process.env["ACCESS_DELTA_MYSQL_FIXTURE_USER_SHA256"]
-              ? "production"
-              : "local",
-            ...env,
+        const child = spawn(
+          process.execPath,
+          ["--import", "tsx", "--import", "./scripts/access-delta-test-clock.ts", script, ...args],
+          {
+            env: {
+              ...process.env,
+              TZ: "UTC",
+              TSX_TSCONFIG_PATH: "apps/web/tsconfig.json",
+              DATABASE_URL: mysqlUrl,
+              EGGHEAD_RUNTIME: process.env["ACCESS_DELTA_MYSQL_FIXTURE_USER_SHA256"]
+                ? "production"
+                : "local",
+              ...env,
+            },
+            stdio: ["ignore", "ignore", "pipe"],
           },
-          stdio: ["ignore", "ignore", "pipe"],
-        });
+        );
         let stderr = "";
         child.stderr.on("data", (chunk: Buffer) => {
           stderr += chunk.toString();
@@ -2711,7 +2715,7 @@ void describe(
         1,
       );
     });
-    void test("verified self sign-in keeps the suppression audit row but all fresh lookups ignore its lift", async () => {
+    void test("verified self sign-in permits requested links but never permits imports or marketing", async () => {
       const f = await selfServiceFixture();
       const { mysqlSuppressionCheck, runtimeSuppressionCheck } =
         await import("../apps/web/src/access/erasure-suppression");
@@ -2738,9 +2742,10 @@ void describe(
       assert.ok(rows[0]?.["liftedAt"]);
       assert.equal(logs.length, 1);
       assert.ok(!JSON.stringify(logs).includes(f.email) && !JSON.stringify(logs).includes(f.hmac));
-      assert.equal(await mysqlSuppressionCheck(docker.getEggheadMysqlPool())(f.email), false);
+      assert.equal(await mysqlSuppressionCheck(docker.getEggheadMysqlPool())(f.email), true);
       assert.equal(await runtimeSuppressionCheck("send")(f.email), false);
-      assert.equal(await runtimeSuppressionCheck("import")(f.email), false);
+      assert.equal(await runtimeSuppressionCheck("import")(f.email), true);
+      assert.equal(await runtimeSuppressionCheck("marketing")(f.email), true);
     });
 
     void test("dry run reads July state through the adapter and plans the matrix without writing", async () => {

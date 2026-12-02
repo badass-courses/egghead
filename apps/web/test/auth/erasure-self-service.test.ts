@@ -231,7 +231,7 @@ void test("public Auth.js email endpoint cannot consume even a pending own-form 
   assert.equal(f.state.tokenHash, null);
   assert.equal(f.state.liftedAt, null);
 });
-void test("invites, lifecycle mail and imports remain blocked until the verified click, then normal mail resumes", async () => {
+void test("invites, lifecycle mail and imports remain blocked after the verified account lift", async () => {
   const f = await fixture();
   await f.submit();
   const createToken = f.config.adapter?.createVerificationToken?.bind(f.config.adapter);
@@ -258,7 +258,8 @@ void test("invites, lifecycle mail and imports remain blocked until the verified
       {
         apiKey: "synthetic",
         deliveryEnabled: true,
-        isSuppressed: f.isSuppressed,
+        // Account-lift state is not marketing consent; the tombstone remains.
+        isSuppressed: async () => true,
         log: () => {},
         fetchEmail: async () => {
           network++;
@@ -268,13 +269,14 @@ void test("invites, lifecycle mail and imports remain blocked until the verified
     );
   assert.equal((await ordinaryMail()).status, "erased");
   assert.equal(network, 0);
-  assert.deepEqual(await unsuppressedRows([{ email: EMAIL }], f.isSuppressed), []);
+  assert.deepEqual(await unsuppressedRows([{ email: EMAIL }], async () => true), []);
   const link = f.links[0];
   assert.ok(link);
   await Auth(new Request(link), f.config);
-  assert.equal((await ordinaryMail()).status, "sent");
-  assert.equal(network, 1);
-  assert.deepEqual(await unsuppressedRows([{ email: EMAIL }], f.isSuppressed), [{ email: EMAIL }]);
+  assert.equal((await ordinaryMail()).status, "erased");
+  assert.equal(network, 0);
+  assert.deepEqual(await unsuppressedRows([{ email: EMAIL }], async () => true), []);
+  assert.equal(await f.isSuppressed(), false, "the requested-link account lift still completes");
 });
 void test("one capability permits exactly one token and one email under concurrent callbacks", async () => {
   const f = await fixture();

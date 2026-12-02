@@ -2,7 +2,7 @@ import { createAuthJsAdapter, createBetaSessionAdapter } from "../server/auth-js
 import type { NextAuthConfig } from "next-auth";
 import { logger } from "@coursebuilder/utils/logger";
 
-import { getCourseBuilderAdapter } from "../db/adapter";
+import { getSignInCourseBuilderAdapter } from "../db/adapter";
 import { getBetaAuthStorage } from "../server/beta-auth-storage";
 import { normalizeBetaAuthEmail } from "./beta-auth-email-identity";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
@@ -83,7 +83,7 @@ async function claimAnonymousProgressOnSignIn(userId: string) {
   }
 }
 
-const adapter = createAuthJsAdapter(getCourseBuilderAdapter());
+const adapter = createAuthJsAdapter(getSignInCourseBuilderAdapter());
 const readOnlyBeta = isReadOnlyBeta();
 const betaAuth = isBetaAuthEnabled();
 const checkSuppression = runtimeSuppressionCheck("send");
