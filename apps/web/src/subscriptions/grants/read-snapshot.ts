@@ -40,7 +40,11 @@ export function snapshotMysqlOptions(raw: string) {
   url.searchParams.delete("ssl");
   return {
     uri: url.toString(),
-    ssl: { rejectUnauthorized: true },
+    ssl: {
+      rejectUnauthorized: true,
+      verifyIdentity: true,
+      minVersion: "TLSv1.2",
+    } satisfies mysql.SslOptions,
     timezone: "Z",
     multipleStatements: false,
   };

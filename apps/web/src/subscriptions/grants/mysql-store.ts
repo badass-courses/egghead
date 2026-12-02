@@ -218,7 +218,15 @@ export function grantDatabaseOptions(raw: string, username: string, database: st
     timezone: "Z",
     dateStrings: false,
     multipleStatements: false,
-    ...(local ? {} : { ssl: { rejectUnauthorized: true } }),
+    ...(local
+      ? {}
+      : {
+          ssl: {
+            rejectUnauthorized: true,
+            verifyIdentity: true,
+            minVersion: "TLSv1.2",
+          } satisfies mysql.SslOptions,
+        }),
   };
 }
 

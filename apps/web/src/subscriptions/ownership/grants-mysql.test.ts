@@ -16,6 +16,7 @@ import { grantDependencies as productionGrantDependencies } from "../grants/conf
 const grantDependencies = (env: Record<string, string | undefined>) =>
   productionGrantDependencies({ EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "synthetic_hmac", ...env });
 import { handleGrantRequest } from "../grants/handler";
+import { snapshotMysqlOptions } from "../grants/read-snapshot";
 import { createShadowStripeReader } from "../shadow/stripe-reader";
 import { createHmac } from "node:crypto";
 import * as pauseManifestModule from "../grants/pause-waivers";
@@ -445,7 +446,7 @@ describe("grant SQL transaction and credential boundary", () => {
     );
     expect(fixture.calls.some((sql) => sql.startsWith("UPDATE egghead_Entitlement"))).toBe(false);
   });
-  it("main TLS identity is pinned and timezone is UTC", () => {
+  it("remote writer TLS verifies the hostname, enforces TLS1.2 and keeps UTC", () => {
     expect(
       grantDatabaseOptions(
         "mysql://writer:synthetic@aws.connect.psdb.cloud/egghead?sslaccept=strict&ssl=true",
@@ -454,7 +455,7 @@ describe("grant SQL transaction and credential boundary", () => {
       ),
     ).toMatchObject({
       timezone: "Z",
-      ssl: { rejectUnauthorized: true },
+      ssl: { rejectUnauthorized: true, verifyIdentity: true, minVersion: "TLSv1.2" },
       multipleStatements: false,
     });
     expect(() =>
@@ -467,6 +468,19 @@ describe("grant SQL transaction and credential boundary", () => {
     expect(() =>
       grantDatabaseOptions("mysql://writer:synthetic@localhost/production", "writer", "production"),
     ).toThrow();
+  });
+  it("remote snapshot TLS verifies the hostname and cannot inherit insecure URI TLS options", () => {
+    const options = snapshotMysqlOptions(
+      "mysql://reader:synthetic@aws.connect.psdb.cloud/egghead?sslaccept=accept_invalid_certs&ssl=false",
+    );
+    expect(options.ssl).toEqual({
+      rejectUnauthorized: true,
+      verifyIdentity: true,
+      minVersion: "TLSv1.2",
+    });
+    expect(new URL(options.uri).searchParams.has("sslaccept")).toBe(false);
+    expect(new URL(options.uri).searchParams.has("ssl")).toBe(false);
+    expect(options).toMatchObject({ timezone: "Z", multipleStatements: false });
   });
   it("refuses beta production deployments even with the other production inputs", () => {
     vi.stubEnv("VERCEL_PROJECT_NAME", "beta-egghead");
