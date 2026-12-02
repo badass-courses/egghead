@@ -1,4 +1,6 @@
 import type { Metadata } from "next";
+import { EMPTY_STATIC_PARAM, withStaticParamFallback } from "../../../content/static-params";
+import { slugParamOrNotFound } from "../../../routing/slug-param";
 import { notFound, permanentRedirect } from "next/navigation";
 
 import { getCourseBySlug, getCourseStaticParams } from "../../../content/course";
@@ -11,14 +13,14 @@ type CoursePageProps = {
 
 async function courseSlugFromParams(params: CoursePageProps["params"]) {
   const resolved = await params;
-  return decodeURIComponent(resolved.course);
+  return slugParamOrNotFound(resolved.course);
 }
 
-export function generateStaticParams() {
-  return getCourseStaticParams().then((params) =>
-    params.map((param) => ({
-      course: param.slug,
-    })),
+export async function generateStaticParams() {
+  const params = await getCourseStaticParams();
+  return withStaticParamFallback(
+    params.map((param) => ({ course: param.slug })),
+    { course: EMPTY_STATIC_PARAM },
   );
 }
 

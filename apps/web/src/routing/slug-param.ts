@@ -1,4 +1,5 @@
 import { notFound } from "next/navigation";
+import { EMPTY_STATIC_PARAM } from "../content/static-params";
 
 // A route param as the visitor typed it, or null for malformed
 // percent-encoding (for example /blog/%E0%A4%A).
@@ -14,6 +15,7 @@ export function decodeSlugParam(raw: string): string | null {
 // and a 500.
 export function slugParamOrNotFound(raw: string): string {
   const decoded = decodeSlugParam(raw);
-  if (decoded === null) notFound();
+  // The build-only fallback is reserved, even if a content row uses that slug.
+  if (decoded === null || decoded === EMPTY_STATIC_PARAM) notFound();
   return decoded;
 }
