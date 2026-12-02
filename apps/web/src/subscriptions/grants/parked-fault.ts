@@ -8,10 +8,31 @@ const known = z.object({
   event: z.literal("support_fault"),
   name: z.literal("erasure_parked_paid_order"),
   code: z.literal("erasure_parked_paid_order"),
-  reason: z.enum(["erasure_sentinel_user", "config_missing_key"]),
+  reason: z.literal("erasure_sentinel_user"),
   customerRef: reference,
   retryable: z.literal(false),
 });
+const configuration = z.object({
+  event: z.literal("support_fault"),
+  name: z.literal("grant_config_missing_key"),
+  code: z.literal("grant_config_missing_key"),
+  reason: z.literal("config_missing_key"),
+  customerRef: reference,
+  retryable: z.literal(false),
+});
+export function configurationParkedFault(): z.infer<typeof configuration> {
+  return {
+    event: "support_fault",
+    name: "grant_config_missing_key",
+    code: "grant_config_missing_key",
+    reason: "config_missing_key",
+    customerRef: "unavailable",
+    retryable: false,
+  };
+}
+const legacyConfiguration = known
+  .extend({ reason: z.literal("config_missing_key") })
+  .transform(() => configurationParkedFault());
 const unknown = z.object({
   event: z.literal("support_fault"),
   name: z.literal("receipt_shape_unknown"),
@@ -23,6 +44,7 @@ const unknown = z.object({
 export type GrantParkedFault =
   | ErasureSentinelSupportFault
   | z.infer<typeof known>
+  | z.infer<typeof configuration>
   | z.infer<typeof unknown>;
 export function unknownParkedReceipt(): z.infer<typeof unknown> {
   return {
@@ -39,7 +61,7 @@ export function readParkedFault(raw: unknown, indexed = false): GrantParkedFault
   try {
     const value: unknown = typeof raw === "string" ? JSON.parse(raw) : raw;
     if (value == null) return indexed ? unknownParkedReceipt() : undefined;
-    const parsed = z.union([known, unknown]).safeParse(value);
+    const parsed = z.union([known, configuration, unknown, legacyConfiguration]).safeParse(value);
     return parsed.success ? parsed.data : unknownParkedReceipt();
   } catch {
     return unknownParkedReceipt();

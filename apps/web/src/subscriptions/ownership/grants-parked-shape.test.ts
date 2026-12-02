@@ -2,6 +2,7 @@ import { createHmac } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import { createMysqlGrantStore, type GrantConnection } from "../grants/mysql-store";
 import { handleGrantRequest } from "../grants/handler";
+import { GRANT_SCHEMA_QUERY, GRANT_SCHEMA_COLUMNS } from "../grants/schema";
 
 it.each(["{", { reason: "future_shape", customerRef: "private@example.test" }, null])(
   "unknown stored parked shape is acknowledged with a redacted support fault (%s)",
@@ -9,9 +10,11 @@ it.each(["{", { reason: "future_shape", customerRef: "private@example.test" }, n
     const time = 1_800_000_000,
       id = "evt_unknown_synthetic";
     const execute = vi.fn<GrantConnection["execute"]>(async (sql) =>
-      sql.includes("FROM GrantEventReceipt")
-        ? [[{ stripeEventId: id, parked, parkedReason: "erasure_sentinel_user" }], []]
-        : [[], []],
+      sql === GRANT_SCHEMA_QUERY
+        ? [GRANT_SCHEMA_COLUMNS, []]
+        : sql.includes("FROM GrantEventReceipt")
+          ? [[{ stripeEventId: id, parked, parkedReason: "erasure_sentinel_user" }], []]
+          : [[], []],
     );
     const begin = vi.fn(async () => {});
     const store = createMysqlGrantStore(
@@ -72,10 +75,9 @@ it.each(["{", { reason: "future_shape", customerRef: "private@example.test" }, n
   },
 );
 it("parking health counts only the small parked/resolution join, never receipt JSON", async () => {
-  const execute = vi.fn<GrantConnection["execute"]>(async () => [
-    [{ n: 2, configMissingKey: 1 }],
-    [],
-  ]);
+  const execute = vi.fn<GrantConnection["execute"]>(async (sql) =>
+    sql === GRANT_SCHEMA_QUERY ? [GRANT_SCHEMA_COLUMNS, []] : [[{ n: 2, configMissingKey: 1 }], []],
+  );
   const store = createMysqlGrantStore(
     "mysql://synthetic:synthetic@localhost/shape_test",
     "synthetic",
@@ -89,7 +91,7 @@ it("parking health counts only the small parked/resolution join, never receipt J
     }),
   );
   expect(await store.parkingHealth()).toEqual({ unresolved: 2, configMissingKey: 1 });
-  const sql = execute.mock.calls[0]?.[0];
+  const sql = execute.mock.calls.find(([statement]) => statement !== GRANT_SCHEMA_QUERY)?.[0];
   expect(sql).toContain("FROM GrantEventParked");
   expect(sql).toContain("LEFT JOIN GrantEventResolution");
   expect(sql).not.toMatch(/JSON_EXTRACT|GrantEventReceipt/);

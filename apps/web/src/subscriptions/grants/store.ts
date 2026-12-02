@@ -139,6 +139,7 @@ export type ParkedInspection = {
   eventId: string;
   observedAt: number;
   parked: GrantParkedFault;
+  index: { reason: string; parkedAt: number } | null;
   resolution: { operator: string; resolvedAt: number } | null;
 };
 export class GrantMissingRefusal extends Error {
@@ -160,25 +161,61 @@ export function assertGrantResolution(receipt: GrantReceipt, operator: string): 
     !projections.has(receipt.projectionReason)
   )
     throw new Error("Grant reconciliation requires repaired ownership and proved access targets");
-  const applied = new Set([
-    "paid_extension",
-    "renewal_in_progress_extension",
-    "pause_void_extension",
-    "terminal_end",
-    "renewal_retries_exhausted_end",
-  ]);
-  const noop = new Set([
-    "boundary_unchanged",
-    "status_ineligible",
-    "refund_active_unchanged",
-    "deleted_grant",
-    "renewal_retries_exhausted",
-    "renewal_not_collecting",
-    "team_member_outside_previous_period",
+  const effects = {
+    paid_extension: "applied",
+    terminal_end: "applied",
+    renewal_retries_exhausted_end: "applied",
+    pause_void_extension: "applied",
+    renewal_in_progress_extension: "applied",
+    boundary_unchanged: "noop",
+    status_ineligible: "noop",
+    refund_active_unchanged: "noop",
+    deleted_grant: "noop",
+    renewal_retries_exhausted: "noop",
+    renewal_not_collecting: "noop",
+    team_member_outside_previous_period: "noop",
+    zero_seat_policy_unknown: "noop",
+    missing_boundary: "noop",
+    paid_evidence_missing: "noop",
+    team_period_lineage_missing: "noop",
+    team_period_lineage_ambiguous: "noop",
+    team_period_lineage_limit: "noop",
+    map_missing: "noop",
+    map_ambiguous: "noop",
+    no_grant_found: "noop",
+    grant_ambiguous: "noop",
+  } satisfies Record<GrantOutcome["reason"], "applied" | "noop">;
+  const applied = new Set(
+    Object.entries(effects)
+      .filter(([, effect]) => effect === "applied")
+      .map(([reason]) => reason),
+  );
+  const noop = new Set(
+    Object.entries(effects)
+      .filter(([, effect]) => effect === "noop")
+      .map(([reason]) => reason),
+  );
+  // Classification is exhaustive, but an unproved target is never authorization
+  // to close a parked event merely because its attempted effect was a no-op.
+  const unproved = new Set<GrantOutcome["reason"]>([
+    "zero_seat_policy_unknown",
+    "missing_boundary",
+    "paid_evidence_missing",
+    "team_period_lineage_missing",
+    "team_period_lineage_ambiguous",
+    "team_period_lineage_limit",
+    "map_missing",
+    "map_ambiguous",
+    "no_grant_found",
+    "grant_ambiguous",
   ]);
   if (receipt.tenantMetadataConflicts || receipt.unresolvedDeletedCustomers)
     throw new GrantMissingRefusal();
-  if (receipt.outcomes.some((row) => !applied.has(row.reason) && !noop.has(row.reason)))
+  if (
+    receipt.outcomes.some(
+      (row) => unproved.has(row.reason) || (!applied.has(row.reason) && !noop.has(row.reason)),
+    )
+  )
     throw new GrantMissingRefusal();
   if (receipt.projectionReason !== "rails-owner" && receipt.outcomes.length)
     throw new Error("Inconsistent no-op evaluation");
@@ -221,6 +258,7 @@ export class MemoryGrantStore implements GrantStore {
           eventId,
           observedAt: receipt.observedAt,
           parked,
+          index: this.parkedEvents.get(eventId) ?? null,
           resolution: resolution
             ? { operator: resolution.operator, resolvedAt: resolution.resolvedAt }
             : null,
@@ -253,18 +291,23 @@ export class MemoryGrantStore implements GrantStore {
   ) {
     const result = this.tail.then(async () => {
       const existing = this.receipts.get(eventId);
-      if (resolution && (!existing?.parked || this.resolutions.has(eventId))) {
+      const originalParked = existing
+        ? readParkedFault(existing.parked, this.parkedEvents.has(eventId))
+        : undefined;
+      if (resolution && (!originalParked || this.resolutions.has(eventId))) {
         if (this.resolutions.has(eventId)) return { status: "duplicate" as const };
         throw new Error("No parked event to reconcile");
       }
       if (existing && !resolution) {
         if (this.resolutions.has(eventId)) return { status: "duplicate" as const };
-        const parked = readParkedFault(existing.parked, this.parkedEvents.has(eventId));
-        return { status: "duplicate" as const, ...(parked ? { parked } : {}) };
+        return {
+          status: "duplicate" as const,
+          ...(originalParked ? { parked: originalParked } : {}),
+        };
       }
       if (
         resolution?.kind === "config_recovery" &&
-        existing?.parked?.reason !== "config_missing_key"
+        this.parkedEvents.get(eventId)?.reason !== "config_missing_key"
       )
         throw new Error("Automatic recovery requires original configuration parking");
       await prepare?.({
@@ -317,7 +360,7 @@ export class MemoryGrantStore implements GrantStore {
         ? {
             operator: resolution.operator,
             resolvedAt: receipt.observedAt,
-            receipt: grantResolutionReceipt(receipt, existing?.parked, resolution),
+            receipt: grantResolutionReceipt(receipt, originalParked, resolution),
           }
         : undefined;
       this.grants.clear();

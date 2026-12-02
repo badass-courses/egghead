@@ -1,12 +1,18 @@
 import type { GrantParkingHealth } from "./store";
+import { GrantSchemaMissing } from "./schema";
 export type CountSnapshot =
   | { kind: "available"; count: GrantParkingHealth }
-  | { kind: "unavailable" };
+  | { kind: "unavailable"; reason: "grant_schema_missing" | "grant_store_unavailable" };
 type CacheState =
   | { phase: "empty" }
   | { phase: "loading"; key: string; pending: Promise<CountSnapshot> }
   | { phase: "fresh"; key: string; until: number; count: GrantParkingHealth }
-  | { phase: "unavailable"; key: string; until: number };
+  | {
+      phase: "unavailable";
+      key: string;
+      until: number;
+      reason: "grant_schema_missing" | "grant_store_unavailable";
+    };
 const systemTime = () => Date.now();
 
 /** empty -> loading -> fresh/unavailable -> expired -> loading.
@@ -24,7 +30,7 @@ export class GrantHealthCountCache {
         return Promise.resolve(
           current.phase === "fresh"
             ? { kind: "available", count: current.count }
-            : { kind: "unavailable" },
+            : { kind: "unavailable", reason: current.reason },
         );
     }
     const pending: Promise<CountSnapshot> = Promise.resolve()
@@ -39,7 +45,15 @@ export class GrantHealthCountCache {
           throw new Error("Invalid health count");
         return this.settle(key, pending, { kind: "available", count });
       })
-      .catch(() => this.settle(key, pending, { kind: "unavailable" }));
+      .catch((error) =>
+        this.settle(key, pending, {
+          kind: "unavailable",
+          reason:
+            error instanceof GrantSchemaMissing
+              ? "grant_schema_missing"
+              : "grant_store_unavailable",
+        }),
+      );
     this.state = { phase: "loading", key, pending };
     return pending;
   }
@@ -53,7 +67,7 @@ export class GrantHealthCountCache {
       this.state =
         value.kind === "available"
           ? { phase: "fresh", key, until: this.clock() + 60_000, count: value.count }
-          : { phase: "unavailable", key, until: this.clock() + 5_000 };
+          : { phase: "unavailable", key, until: this.clock() + 5_000, reason: value.reason };
     return value;
   }
 }

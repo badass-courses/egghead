@@ -695,6 +695,9 @@ describe("signed POST and isolation fences", () => {
           ts.isStringLiteral(node.moduleSpecifier)
         ) {
           const specifier = node.moduleSpecifier.text;
+          // Deliberate narrow infrastructure seam: only the dedicated shadow
+          // claim/receipt adapter may import the driver. Pure projection/policy
+          // imports and every other recursive path still reject database drivers.
           if (specifier === "mysql2/promise") {
             expect(path).toBe(resolve(here, "mysql-store.ts"));
           } else {

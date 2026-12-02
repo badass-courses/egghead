@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { connection } from "next/server";
 import {
-  grantWriterReadiness,
+  grantWriterConfigurationReadiness,
   reportGrantWriterAlarm,
 } from "../../../../subscriptions/grants/readiness";
 import { grantDependencies } from "../../../../subscriptions/grants/configuration";
@@ -31,7 +31,7 @@ function permitsDetails(request: Request) {
 
 export async function GET(request: Request) {
   await connection();
-  const readiness = grantWriterReadiness();
+  const readiness = grantWriterConfigurationReadiness();
   let snapshot: {
     enabled: boolean;
     ready: boolean;
@@ -46,6 +46,7 @@ export async function GET(request: Request) {
     const result = await counts.read(key, () => grantDependencies().store.parkingHealth());
     if (result.kind === "available" && result.count.configMissingKey)
       reportGrantWriterAlarm("config_missing_key_pending");
+    if (result.kind === "unavailable") reportGrantWriterAlarm(result.reason);
     snapshot =
       result.kind === "available"
         ? {
@@ -57,7 +58,7 @@ export async function GET(request: Request) {
         : {
             enabled: true,
             ready: false,
-            reason: "grant_store_unavailable",
+            reason: result.reason,
             parkedUnresolved: null,
           };
   }

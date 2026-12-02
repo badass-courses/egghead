@@ -13,6 +13,9 @@ import {
 } from "./policy";
 import { projectFreshGrantEvent, type PaidEvidence } from "./projection";
 import { mapInOrder } from "./in-order";
+import { configurationParkedFault } from "./parked-fault";
+import { GrantSchemaMissing } from "./schema";
+import { reportGrantWriterAlarm } from "./readiness";
 import type { GrantOutcome, GrantReceipt, GrantStore, GrantResolutionOptions } from "./store";
 import type { PauseWaiverPolicy } from "./pause-waivers";
 import type { TeamPeriodEvidence, TeamPeriodReader } from "./team-period";
@@ -160,16 +163,19 @@ export async function dispatchGrantEvent(
         customerId: string | null,
         reason: "erasure_sentinel_user" | "config_missing_key" = "erasure_sentinel_user",
       ): Promise<GrantReceipt> => {
-        const parked = deps.erasureSupportKey
-          ? await erasureSentinelSupportFault({ customerId, key: deps.erasureSupportKey })
-          : {
-              ...(await erasureSentinelSupportFault({ customerId: null, key: undefined })),
-              customerRef: "unavailable",
-            };
+        const parked =
+          reason === "config_missing_key"
+            ? configurationParkedFault()
+            : deps.erasureSupportKey
+              ? await erasureSentinelSupportFault({ customerId, key: deps.erasureSupportKey })
+              : {
+                  ...(await erasureSentinelSupportFault({ customerId: null, key: undefined })),
+                  customerRef: "unavailable",
+                };
         return {
           eventId: event.data.id,
           observedAt: now,
-          parked: { ...parked, reason },
+          parked,
           projectionReason: first.record.reason,
           terminalZeroSeatSubscriptions: [],
           outcomes: [],
@@ -503,9 +509,14 @@ export async function handleGrantRequest(
       status: parked ? "parked" : result.status,
       ...(parked ? { code: parked.code, retryable: false } : {}),
     });
-  } catch {
+  } catch (error) {
+    if (error instanceof GrantSchemaMissing) reportGrantWriterAlarm("grant_schema_missing");
     console.error(
-      JSON.stringify({ name: "subscription.grants.error", reason: "processing_failed", count: 1 }),
+      JSON.stringify({
+        name: "subscription.grants.error",
+        reason: error instanceof GrantSchemaMissing ? "grant_schema_missing" : "processing_failed",
+        count: 1,
+      }),
     );
     return Response.json({ received: false }, { status: 503 });
   }

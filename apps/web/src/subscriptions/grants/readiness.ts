@@ -1,6 +1,8 @@
 import { grantWriterEnabled } from "./policy";
 
-export function grantWriterReadiness(env: Record<string, string | undefined> = process.env) {
+export function grantWriterConfigurationReadiness(
+  env: Record<string, string | undefined> = process.env,
+) {
   const enabled = grantWriterEnabled(env);
   return {
     enabled,
@@ -24,14 +26,20 @@ export function reportGrantWriterAlarm(reason: string) {
 }
 /** Degraded grant delivery must not take the content app down. */
 export function reportGrantWriterReadiness(env: Record<string, string | undefined> = process.env) {
-  const readiness = grantWriterReadiness(env);
+  const readiness = grantWriterConfigurationReadiness(env);
   if (readiness.enabled && !readiness.ready) reportGrantWriterAlarm(readiness.reason);
-  return readiness;
+  // Startup can preflight config without opening SQL. Only verified health may
+  // report actual readiness; configuration alone never claims schema exists.
+  return {
+    ...readiness,
+    ready: false,
+    reason: readiness.ready ? "grant_schema_unverified" : readiness.reason,
+  };
 }
 export function assertGrantWriterConfiguration(
   env: Record<string, string | undefined> = process.env,
 ) {
-  const readiness = grantWriterReadiness(env);
+  const readiness = grantWriterConfigurationReadiness(env);
   if (readiness.enabled && !readiness.ready)
     throw new Error("Grant writer requires EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY");
 }

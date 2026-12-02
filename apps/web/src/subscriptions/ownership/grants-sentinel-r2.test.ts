@@ -8,14 +8,18 @@ import { erasureSentinelSupportFault } from "@egghead/core/erasure-sentinel";
 vi.mock("next/server", () => ({ connection: async () => {} }));
 import { MemoryGrantStore, grantResolutionReceipt } from "../grants/store";
 import { dispatchGrantEvent, type GrantDependencies } from "../grants/handler";
-import { catchUpGrantEvents } from "../grants/catch-up";
+import { catchUpGrantEvents, grantCatchUpExitCode } from "../grants/catch-up";
 import {
   reconcileParkedGrant,
   runGrantReconcile,
   StripeEventExpired,
 } from "../grants/reconcile-parked";
 import { readImportedGrants } from "../grants/read-snapshot";
-import { assertGrantWriterConfiguration, grantWriterReadiness } from "../grants/readiness";
+import { GrantSchemaMissing } from "../grants/schema";
+import {
+  assertGrantWriterConfiguration,
+  grantWriterConfigurationReadiness,
+} from "../grants/readiness";
 import * as configuration from "../grants/configuration";
 import * as waiver from "../grants/pause-waivers";
 import { GET } from "../../app/api/health/grants/route";
@@ -165,6 +169,81 @@ describe("reviewed sentinel boundaries", () => {
     });
     expect(console.error).not.toHaveBeenCalled();
   });
+  it.each([{ raw: { future_shape: true } }, { raw: null }, { raw: "{" }])(
+    "index-led recovery works with an unreadable original parked receipt ($raw)",
+    async ({ raw }) => {
+      const f = fixture();
+      f.erased.clear();
+      const { erasureSupportKey: omitted, ...noKey } = f.dependencies;
+      expect(omitted).toBeTruthy();
+      await dispatchGrantEvent(event("a"), noKey, now * 1000);
+      const original = f.store.receipts.get("evt_a");
+      if (!original) throw new Error("Missing fixture");
+      Object.assign(original, { parked: raw });
+      const bytes = JSON.stringify(original);
+      expect((await f.store.inspectParked("evt_a"))?.parked.reason).toBe("receipt_shape_unknown");
+      const result = await catchUpGrantEvents({
+        mode: "apply",
+        approved: true,
+        configure: () => f.dependencies,
+        stripe: f.stripe,
+        from: now - 1,
+        to: now + 1,
+        now: now * 1000 + 1000,
+      });
+      expect(result.failures).toEqual([]);
+      expect(result.parked).toEqual([]);
+      expect(f.store.grants.get("grant_a")?.expiresAt).toBe(now + 1000);
+      expect(JSON.stringify(f.store.receipts.get("evt_a"))).toBe(bytes);
+      expect((await f.store.parkingHealth()).configMissingKey).toBe(0);
+    },
+  );
+  it.each(["provider", "schema", "malformed"] as const)(
+    "a %s event failure does not block the next renewal and the CLI outcome is nonzero",
+    async (kind) => {
+      const f = fixture();
+      f.erased.clear();
+      const { erasureSupportKey: omitted, ...noKey } = f.dependencies;
+      expect(omitted).toBeTruthy();
+      await dispatchGrantEvent(event("a"), noKey, now * 1000);
+      const retrieve = f.stripe.retrieve.bind(f.stripe);
+      f.stripe.retrieve = async (resource, id) => {
+        if (id === "sub_a")
+          throw kind === "schema"
+            ? new GrantSchemaMissing()
+            : new Error("private provider details");
+        return retrieve(resource, id);
+      };
+      if (kind === "malformed")
+        f.stripe.events = async function* () {
+          yield { ...event("a"), data: {} };
+          yield event("b");
+          yield event("c");
+        };
+      const result = await catchUpGrantEvents({
+        mode: "apply",
+        approved: true,
+        configure: () => f.dependencies,
+        stripe: f.stripe,
+        from: now - 1,
+        to: now + 1,
+        now: now * 1000 + 1000,
+      });
+      expect(result.failures).toEqual([
+        {
+          eventId: "evt_a",
+          reason: kind === "schema" ? "grant_schema_missing" : "event_processing_failed",
+        },
+      ]);
+      expect(result.complete).toBe(2);
+      expect(f.store.grants.get("grant_b")?.expiresAt).toBe(now + 1000);
+      expect(grantCatchUpExitCode(result)).toBe(1);
+      expect(console.error).toHaveBeenCalledWith(
+        expect.stringContaining('"stripeEventId":"evt_a"'),
+      );
+      expect(JSON.stringify(result)).not.toContain("private provider details");
+    },
+  );
   it("automatic config recovery never resolves a real sentinel or invents a missing grant", async () => {
     const f = fixture();
     const { erasureSupportKey: omitted, ...withoutKey } = f.dependencies;
@@ -202,7 +281,7 @@ describe("reviewed sentinel boundaries", () => {
     const result = await dispatchGrantEvent(event("a"), dependencies, now * 1000);
     expect(result).toMatchObject({
       status: "complete",
-      receipt: { parked: { customerRef: "unavailable", code: "erasure_parked_paid_order" } },
+      receipt: { parked: { customerRef: "unavailable", code: "grant_config_missing_key" } },
     });
     expect(f.store.grants.get("grant_a")?.expiresAt).toBe(now + 10);
     expect(await f.store.unresolvedParkedCount()).toBe(1);
@@ -845,7 +924,7 @@ describe("required key configuration and health", () => {
     expect(() => assertGrantWriterConfiguration({ EGGHEAD_GRANT_WRITER_ENABLED: "1" })).toThrow(
       "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY",
     );
-    expect(grantWriterReadiness({ EGGHEAD_GRANT_WRITER_ENABLED: "1" })).toMatchObject({
+    expect(grantWriterConfigurationReadiness({ EGGHEAD_GRANT_WRITER_ENABLED: "1" })).toMatchObject({
       ready: false,
       reason: "erasure_support_key_missing",
     });

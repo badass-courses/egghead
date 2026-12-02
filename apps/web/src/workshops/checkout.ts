@@ -80,17 +80,22 @@ async function createWorkshopCheckout(data: FormData) {
         where: eq(merchantCustomer.identifier, mapping.identifier),
       });
       if (owner) await assertCheckoutNotErasureSentinel({ id: owner.userId }, mapping.identifier);
-      if (
-        mapping.userId !== user.id ||
-        mapping.merchantAccountId !== merchantProduct.merchantAccountId
-      )
+      if (mapping.userId !== user.id)
         throw new FixedMessageError("Workshop customer mapping does not match this buyer");
-      const customer = await services.payments.stripe.customers.retrieve(mapping.identifier);
-      if (!customer.deleted)
-        await assertCheckoutNotErasureSentinel(
-          { id: customer.metadata["userId"] ?? null, email: customer.email },
-          customer.id,
-        );
+      if (mapping.merchantAccountId === merchantProduct.merchantAccountId) {
+        let customer: Awaited<ReturnType<typeof services.payments.stripe.customers.retrieve>>;
+        try {
+          customer = await services.payments.stripe.customers.retrieve(mapping.identifier);
+        } catch {
+          throw new FixedMessageError("Workshop customer verification temporarily unavailable");
+        }
+        // Deleted and foreign-merchant records use the original fresh flow.
+        if (!customer.deleted)
+          await assertCheckoutNotErasureSentinel(
+            { id: customer.metadata["userId"] ?? null, email: customer.email },
+            customer.id,
+          );
+      }
     }
   }
   // A one-time Workshop never changes or inherits a membership customer.

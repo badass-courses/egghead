@@ -17,6 +17,7 @@ const grantDependencies = (env: Record<string, string | undefined>) =>
   productionGrantDependencies({ EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "synthetic_hmac", ...env });
 import { handleGrantRequest } from "../grants/handler";
 import { snapshotMysqlOptions } from "../grants/read-snapshot";
+import { GRANT_SCHEMA_QUERY, GRANT_SCHEMA_COLUMNS } from "../grants/schema";
 import { createShadowStripeReader } from "../shadow/stripe-reader";
 import { createHmac } from "node:crypto";
 import * as pauseManifestModule from "../grants/pause-waivers";
@@ -75,7 +76,10 @@ function setup() {
     },
   );
   const db: GrantConnection = {
-    execute,
+    execute: (sql, values) =>
+      sql === GRANT_SCHEMA_QUERY
+        ? Promise.resolve([GRANT_SCHEMA_COLUMNS, []])
+        : execute(sql, values),
     beginTransaction: async () => {
       calls.push("BEGIN");
     },

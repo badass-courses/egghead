@@ -154,6 +154,16 @@ describe("grant startup and private cached health", () => {
     vi.advanceTimersByTime(60_001);
     expect((await GET(request())).status).toBe(200);
   });
+  it("unreadable or mismatched 0002 schema is grant_schema_missing readiness and alarm", async () => {
+    const { GrantSchemaMissing } = await import("../grants/schema");
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    io.read.mockRejectedValue(new GrantSchemaMissing());
+    const { GET } = await health();
+    const response = await GET(request("synthetic_details_key"));
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ ready: false, reason: "grant_schema_missing" });
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("grant_schema_missing"));
+  });
   it("disabled writer is status-only 200 with no database load", async () => {
     vi.stubEnv("EGGHEAD_GRANT_WRITER_ENABLED", "0");
     const { GET } = await health();

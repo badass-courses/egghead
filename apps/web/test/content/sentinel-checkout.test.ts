@@ -73,7 +73,17 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 function workshopFixture(
-  kind: "sentinel" | "returned" | "fresh" | "live" | "guest" | "imported" | "mismatch",
+  kind:
+    | "sentinel"
+    | "returned"
+    | "fresh"
+    | "live"
+    | "guest"
+    | "imported"
+    | "mismatch"
+    | "foreign"
+    | "deleted"
+    | "retrieve-error",
 ) {
   const actor = { id: "new_person", email: "person@example.test" };
   const customer = {
@@ -91,16 +101,30 @@ function workshopFixture(
     id: "mc_synthetic",
     userId: kind === "mismatch" ? "other_person" : actor.id,
     identifier: customer.id,
-    merchantAccountId: "ma_synthetic",
+    merchantAccountId: kind === "foreign" ? "ma_legacy" : "ma_synthetic",
     status: 1,
     createdAt: null,
   };
   const create = vi.fn(async (_input: unknown) => customer),
-    retrieve = vi.fn(async (_id: string) => customer),
+    retrieve = vi.fn(async (_id: string) => {
+      if (kind === "retrieve-error") throw new Error("private Stripe transport failure");
+      return kind === "deleted" ? { id: customer.id, deleted: true as const } : customer;
+    }),
     update = vi.fn();
   const save = vi.fn(async () => mapping);
   const ownMapping = vi.fn(async () =>
-    ["sentinel", "live", "returned", "imported", "mismatch"].includes(kind) ? mapping : null,
+    [
+      "sentinel",
+      "live",
+      "returned",
+      "imported",
+      "mismatch",
+      "foreign",
+      "deleted",
+      "retrieve-error",
+    ].includes(kind)
+      ? mapping
+      : null,
   );
   const lookup = vi.fn(async () =>
     kind === "sentinel" ? { userId: "erased" } : { userId: actor.id },
@@ -261,6 +285,27 @@ it.each(["fresh", "live", "imported"] as const)(
     expect(f.retrieve).toHaveBeenCalledTimes(kind === "fresh" ? 0 : 1);
   },
 );
+it.each(["foreign", "deleted"] as const)(
+  "Workshop %s customer mapping falls back to fresh guest Checkout",
+  async (kind) => {
+    const f = workshopFixture(kind);
+    await expect(startWorkshopCheckout(f.form)).rejects.toThrow(
+      "NEXT_REDIRECT:https://checkout.synthetic.invalid/session",
+    );
+    expect(f.session.mock.calls[0]?.[0]).toMatchObject({
+      customer_creation: "always",
+      customer_email: "person@example.test",
+    });
+    expect(f.create).not.toHaveBeenCalled();
+    expect(f.retrieve).toHaveBeenCalledTimes(kind === "foreign" ? 0 : 1);
+  },
+);
+it("Workshop transient retrieve failure goes to plain support, not a raw action error", async () => {
+  const f = workshopFixture("retrieve-error");
+  await expect(startWorkshopCheckout(f.form)).rejects.toThrow("NEXT_REDIRECT:/checkout/support");
+  expect(f.session).not.toHaveBeenCalled();
+  expect(f.create).not.toHaveBeenCalled();
+});
 it("Workshop mapping mismatch goes to support, never a raw action error", async () => {
   const f = workshopFixture("mismatch");
   await expect(startWorkshopCheckout(f.form)).rejects.toThrow("NEXT_REDIRECT:/checkout/support");
