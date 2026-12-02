@@ -11,6 +11,7 @@ const details = z.object({
   id: z.string(),
   status: z.string(),
   ended_at: z.number().int().nonnegative().nullish(),
+  current_period_start: z.number().int().nonnegative().optional(),
   latest_invoice: reference,
   pause_collection: z.object({ behavior: z.string() }).nullable().optional(),
 });
@@ -108,6 +109,7 @@ export async function projectFreshGrantEvent(
   return {
     record,
     endedAt: (id: string) => subscriptions.get(id)?.ended_at ?? null,
+    currentPeriodStart: (id: string) => subscriptions.get(id)?.current_period_start ?? null,
     paidEvidence: async (id: string, periodEnd: number | null): Promise<PaidEvidence> => {
       if (event.type.startsWith("charge."))
         return { kind: "refused", reason: "not_extension_event" };

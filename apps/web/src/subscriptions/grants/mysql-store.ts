@@ -4,6 +4,7 @@ import { EGGHEAD_SUBSCRIPTION_ENTITLEMENT } from "../access";
 import { IMPORTED_GRANT_SOURCE, type GrantBoundary } from "./policy";
 import type { GrantStore, GrantTransaction } from "./store";
 import { mapInOrder } from "./in-order";
+import { readPayerEvidence } from "./payer-evidence";
 
 export interface GrantConnection {
   execute(sql: string, values: (string | number | null)[]): Promise<unknown>;
@@ -31,6 +32,18 @@ const rows = z.tuple([
       expiresAt: date,
       deletedAt: date,
       metadata: z.unknown(),
+    }),
+  ),
+  z.unknown(),
+]);
+
+const membershipRows = z.tuple([
+  z.array(
+    z.object({
+      id: z.string(),
+      userId: z.string(),
+      organizationId: z.string(),
+      fields: z.unknown(),
     }),
   ),
   z.unknown(),
@@ -145,8 +158,9 @@ export function createMysqlGrantStore(
                       ],
                     ),
                   );
-                  const grants = selected[0].map(
-                    (row): GrantBoundary => ({
+                  const grants = await mapInOrder(
+                    selected[0],
+                    async (row): Promise<GrantBoundary> => ({
                       id: row.id,
                       sourceId: row.sourceId,
                       beneficiary: JSON.stringify([
@@ -161,6 +175,16 @@ export function createMysqlGrantStore(
                         row.organizationMembershipId === null &&
                         row.organizationId !== null,
                       teamBilling: importedTeam(row.metadata),
+                      payerEvidence: await readPayerEvidence(
+                        row,
+                        async (id) =>
+                          membershipRows.parse(
+                            await db.execute(
+                              "SELECT /*vt+ QUERY_TIMEOUT_MS=2000 */ id, userId, organizationId, fields FROM egghead_OrganizationMembership WHERE id = ? LIMIT 1",
+                              [id],
+                            ),
+                          )[0][0],
+                      ),
                     }),
                   );
                   for (const grant of grants) {

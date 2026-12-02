@@ -24,6 +24,10 @@ export type GrantOutcome = {
   nextPaymentAttempt?: number | null;
   extensionLimit?: number;
   invoiceLinePeriodStart?: number;
+  previousPeriodStart?: number;
+  payerEvidence?: GrantBoundary["payerEvidence"];
+  sourceSeats?: number;
+  rosterSource?: "cb_live_grants";
   waiverManifestSha256?: string;
   evidenceReason?: Extract<PaidEvidence, { kind: "refused" }>["reason"];
   invoiceStatus?: Exclude<Extract<PaidEvidence, { kind: "refused" }>["invoiceStatus"], undefined>;
@@ -33,6 +37,8 @@ export type GrantReceipt = {
   observedAt: number;
   projectionReason: "rails-owner" | "not-egghead" | "not-rails-owner" | "not-subscription";
   terminalZeroSeatSubscriptions: string[];
+  /** Optional only for compatibility with receipts committed before team support. */
+  quantityChangedSubscriptions?: string[];
   outcomes: GrantOutcome[];
   skippedSubscriptions: number;
   ownershipSkips: number;

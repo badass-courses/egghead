@@ -5,6 +5,7 @@ import { z } from "zod";
 import { shadowEventSchema } from "../shadow/projection";
 import { createShadowStripeReader, type ShadowStripeReader } from "../shadow/stripe-reader";
 import { readImportedGrants, readRailsGrantMapping, snapshotMysqlOptions } from "./read-snapshot";
+import { createTeamPeriodReader } from "./team-period";
 import { planGrantMapping } from "./mapping";
 import { replayGrantCopy } from "./replay";
 import { replayGetFetch } from "./replay-fetch";
@@ -141,6 +142,9 @@ export async function collectGrantReplay(env: Record<string, string | undefined>
     stripe,
     mapping: plan.mapping,
     pauseWaivers,
+    readTeamPeriod: createTeamPeriodReader(key, (input, init) =>
+      read(input, { ...init, signal: AbortSignal.timeout(10_000) }),
+    ),
     grants,
     rails,
     now: Date.now(),

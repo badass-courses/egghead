@@ -4,6 +4,7 @@ import { createMysqlGrantStore } from "./mysql-store";
 import type { GrantDependencies } from "./handler";
 import { requireApprovedPauseWaivers } from "./pause-waivers";
 import { getEggheadRuntime } from "../../runtime";
+import { createTeamPeriodReader } from "./team-period";
 
 /** Construct per verified request; never cache these deadline-bearing dependencies.
  * No reader/admin/auth credential fallback.
@@ -28,12 +29,13 @@ export function grantDependencies(
     throw new Error("Imported grant writer not provisioned");
   const pauseWaivers = requireApprovedPauseWaivers(env["GRANT_WRITER_PAUSE_WAIVERS"]);
   const deadline = AbortSignal.timeout(12_000);
+  const read: typeof fetch = (input, init) =>
+    fetch(input, { ...init, signal: AbortSignal.any([deadline, AbortSignal.timeout(3_000)]) });
   return {
     store: createMysqlGrantStore(url, username, database),
     pauseWaivers,
-    stripe: createShadowStripeReader(key, (input, init) =>
-      fetch(input, { ...init, signal: AbortSignal.any([deadline, AbortSignal.timeout(3_000)]) }),
-    ),
+    stripe: createShadowStripeReader(key, read),
+    readTeamPeriod: createTeamPeriodReader(key, read),
     log: (summary) => console.info(JSON.stringify(summary)),
   };
 }
