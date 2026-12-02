@@ -1,4 +1,6 @@
 import type { Metadata } from "next";
+import { EMPTY_STATIC_PARAM, withStaticParamFallback } from "../../../content/static-params";
+import { slugParamOrNotFound } from "../../../routing/slug-param";
 import { permanentRedirect } from "next/navigation";
 
 import { getPodcastEpisodeBySlug, getPodcastShowBySlug } from "../../../content/podcast";
@@ -16,11 +18,13 @@ type PodcastPageProps = {
 
 async function slugFromParams(params: PodcastPageProps["params"]) {
   const resolved = await params;
-  return decodeURIComponent(resolved.slug);
+  return slugParamOrNotFound(resolved.slug);
 }
 
-export function generateStaticParams() {
-  return getPublicContentStaticParams(["podcast"]);
+export async function generateStaticParams() {
+  return withStaticParamFallback(await getPublicContentStaticParams(["podcast"]), {
+    slug: EMPTY_STATIC_PARAM,
+  });
 }
 
 export async function generateMetadata({ params }: PodcastPageProps): Promise<Metadata> {

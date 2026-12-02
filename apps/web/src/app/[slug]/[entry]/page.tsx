@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { EMPTY_STATIC_PARAM, withStaticParamFallback } from "../../../content/static-params";
 import { notFound } from "next/navigation";
 
 import {
@@ -49,13 +50,17 @@ function lessonInRouteContext(input: {
   };
 }
 
-export function generateStaticParams() {
-  return Promise.all([getCourseLessonStaticParams(), getPodcastEpisodeStaticParams()]).then(
-    ([courseLessons, podcastEpisodes]) =>
-      [...courseLessons, ...podcastEpisodes].map((param) => ({
-        entry: param.entry,
-        slug: param.collection,
-      })),
+export async function generateStaticParams() {
+  const [courseLessons, podcastEpisodes] = await Promise.all([
+    getCourseLessonStaticParams(),
+    getPodcastEpisodeStaticParams(),
+  ]);
+  return withStaticParamFallback(
+    [...courseLessons, ...podcastEpisodes].map((param) => ({
+      entry: param.entry,
+      slug: param.collection,
+    })),
+    { slug: EMPTY_STATIC_PARAM, entry: EMPTY_STATIC_PARAM },
   );
 }
 
