@@ -78,8 +78,15 @@ describe("named renewal transport guards", () => {
     expect(request?.[1]?.method).toBe("POST");
     expect(request?.[1]?.redirect).toBe("error");
     expect(request?.[1]?.body).toContain('"MessageStream":"outbound"');
+    expect(request?.[1]?.body).toContain('"Tag":"RenewalMailer.reminder"');
+    expect(request?.[1]?.body).toContain('"Name":"X-PM-Tag","Value":"RenewalMailer.reminder"');
+    expect(request?.[1]?.body).toContain(
+      '"Name":"X-egghead-classification","Value":"transactional"',
+    );
     expect(request?.[1]?.body).toContain('"Subject":"🎉 Your egghead membership renews soon"');
-    expect(request?.[1]?.body).toContain('"From":"egghead.io <support@egghead.io>"');
+    expect(request?.[1]?.body).toContain(
+      JSON.stringify({ From: '"egghead.io" <support@egghead.io>' }).slice(1, -1),
+    );
   });
   it("generic mail still refuses the same lifted person that the named renewal permits", async () => {
     const { input, fetchEmail } = setup();
@@ -100,6 +107,16 @@ describe("named renewal transport guards", () => {
       "Postmark key missing",
     );
     expect(fetchEmail).not.toHaveBeenCalled();
+  });
+  it("keeps a definite Postmark 422 rejection separate from ambiguity", async () => {
+    const { input } = setup();
+    expect(
+      await sendRenewalNotice({
+        ...input,
+        fetchEmail: async () =>
+          Response.json({ ErrorCode: 300, Message: "synthetic rejection" }, { status: 422 }),
+      }),
+    ).toEqual({ status: "rejected" });
   });
   it.each([
     { status: 500, body: {} },

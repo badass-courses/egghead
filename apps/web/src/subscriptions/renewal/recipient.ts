@@ -32,12 +32,12 @@ function recipient(row: z.infer<typeof userRow>): RenewalRecipient | null {
   const user = jsonFields(row.userFields);
   if (user["isBanned"] === true) return null;
   const legacy = user["legacyRailsUserId"];
-  const firstName = user["firstName"];
   return {
     userId: row.userId,
     email: row.email,
     legacyUserId: typeof legacy === "string" && /^[1-9]\d*$/.test(legacy) ? legacy : null,
-    firstName: typeof firstName === "string" ? firstName : (row.name?.split(/\s+/)[0] ?? null),
+    // Rails aliases name to raw first_name: preserve blank/whitespace and all words.
+    firstName: row.name,
   };
 }
 

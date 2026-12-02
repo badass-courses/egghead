@@ -15,11 +15,16 @@ Sources in egghead-rails:
 - `config/schedule.yml:10-12`: 00:10 America/Chicago, every day.
 - `app/mailers/renewal_mailer.rb`: account.owner, not Stripe billing email.
   Subject and from address are copied verbatim.
-- Both bodies in `templates.ts` preserve the complete Rails
-  `app/views/renewal_mailer/reminder.{text,html}.erb` copy, including its typos
-  and links. Only the escaped HTML / unescaped text first-name slot is replaced.
-  The recipient's current CB firstName field is preferred; otherwise the first
-  word of the current CB name, then “there”. No stored recipient snapshot.
+- Both complete as-sent bodies in `templates.ts` come from Rails ActionMailer
+  6.0.6.1 rendering the mailer, the complete `responsive_email` layout and its
+  pinned Premailer delivery interceptor (1.12.0 / Premailer 1.19.0). The HTML
+  wrapper, inlined styles, 600px container, copy/typos and CRLF text trailing
+  newlines are preserved. Six synthetic Rails-rendered fixtures compare complete
+  bodies, sender, subject, tag and classification, not fragments.
+  The current CB user's stored name is used as-is, including all words and blanks.
+  Only null falls back to “there”, matching Rails' `first_name || "there"`.
+  No stored recipient snapshot. Postmark receives Tag and X-PM-Tag
+  `RenewalMailer.reminder`, plus X-egghead-classification `transactional`.
 
 Stripe GETs use the existing restricted GET scope, API version 2024-06-20, no caching.
 A current_period_end envelope bounds the list to the target UTC date plus 30 hours;
@@ -28,6 +33,19 @@ canceled subscriptions on every cron. Live GETs verified this filter under the p
 Selection uses the shared egghead catalogue plus metadata veto. Every item must
 be annual (one year), with one consistent period end; mixed/unknown shapes fail
 closed. Each send refreshes the subscription and customer, and rechecks eligibility.
+A read-only catalogue audit on 2026-12-01 scanned 51 recurring Stripe prices:
+34 matched the catalogue, including 20 one-year prices and no multi-year prices.
+The remaining matched cadences were one, three or six months.
+Each run also scans the previous two Chicago notice days: an eligible subscription
+with no journal row can receive its notice 14 or 13 calendar days before renewal.
+Every subscription is isolated: exhausted pre-claim/runtime step failures are counted
+as failed and the batch proceeds. Inngest can retry pre-claim steps; later runs can
+catch up absent rows, but never reclaim any existing row.
+
+Required EGGHEAD_RENEWAL_FIRST_DAY is the first Chicago notice day owned by CB.
+Catch-up never crosses before that watermark: earlier days belonged to Rails and
+have no CB journal rows. Missing watermark alerts and sends nothing. Never backdate
+it, or catch-up could duplicate previously sent Rails notices.
 
 ## Recipient evidence
 
@@ -49,7 +67,13 @@ conflicting or unimported ownership stays closed and must appear in dry-run revi
 
 ## Durable no-resend state machine
 
-`absent -> claimed -> sent | erased | disabled | suppressed | ambiguous`.
+`absent -> claimed -> sent | erased | disabled | rejected | ambiguous`.
+
+`failed` is a batch/alert receipt for a final failed step, not a terminal journal row:
+an absent row must remain eligible for catch-up. A claim acknowledgement lost after
+commit may still leave a row; the next read refuses it, never reclaiming it.
+`stuck-claimed` names a persisted claimed row, not another write state.
+The unused `suppressed` state has been removed from the unapplied DDL.
 
 The primary key is subscription plus current period end. INSERT autocommits before
 delivery. There is no lease, TTL, DELETE, reclaim, or automatic resend. Existing
@@ -60,6 +84,15 @@ An INSERT acknowledgement lost after commit also cannot lead to a second send.
 This gives **at most one automatic send attempt**, not exactly-once email delivery.
 An operator must investigate claimed/ambiguous rows against provider evidence.
 Never clear a claim merely because a run failed. Preserve the journal on rollback.
+Explicit Postmark 4xx rejection bodies with positive ErrorCode are recorded as
+rejected, never automatically retried; unknown/error/malformed responses remain
+ambiguous. Rejected notices use the same permanent no-resend rule.
+
+Failures, ambiguities, stuck claims and clear rejections alert through the existing
+`subscriptions/alerts.ts` channel, with suffix only, never email or exception text.
+A separate indexed journal scan keeps alerting on old claimed/ambiguous rows outside
+the catch-up horizon. Batch attempt counts and unresolved backlog counts are separate;
+a failed scan alerts and reports scanFailed instead of pretending the backlog is empty.
 
 ## Renewal-specific suppression
 
@@ -77,7 +110,11 @@ checks the default-off flag, SEND_EMAILS, runtime and suppression key before ren
 or sending. A successful response must prove Postmark ErrorCode 0 and a message id;
 unknown responses remain ambiguous. Generic mail must not gain this exception.
 The erasure-suppression packet (PR 105) lands first; its mandatory all-tombstone check
-must still refuse the same lifted person for generic mail. Erased notices are counted in
+must still refuse the same lifted person for generic mail.
+**Pending until PR 105 lands:** add the in-packet regression with
+`isSuppressed: async () => false` and prove generic mail still refuses the erased
+person. The private composition check passes against committed PR105 source, but
+that is not evidence that the dependency has landed; no skipped test hides this gate. Erased notices are counted in
 the batch; per-notice logs contain only subscription suffix and status. Off means
 no rendered recipient preview, Stripe reads, connection, journal claim or send.
 
@@ -109,9 +146,11 @@ The dry run does not consult the journal and is not a definitive send list.
    and fresh suppression table/key. Resolve dry-run mismatches first.
 3. Provision RENEWAL_DATABASE_URL on the same approved CB database, Stripe restricted
    GET credential, Postmark key, suppression key and normal Inngest configuration.
-4. Prove chosen-day parity and review suppressed/unknown owners. Coordinate the Rails
-   cron stop and CourseBuilder activation: the new journal cannot deduplicate an old
-   Rails send. Never run both senders for the same Chicago day.
+4. Prove chosen-day parity and review suppressed/unknown owners. Land PR 105 and
+   reprove generic refusal. Stop the Rails sender on the same Chicago day that CB
+   turns on, never both for that day. Set EGGHEAD_RENEWAL_FIRST_DAY to that exact
+   CB-owned notice day so catch-up excludes earlier Rails-owned days. The new journal
+   cannot deduplicate an old Rails send; do not backdate the watermark.
 5. Separately authorize SEND_EMAILS=true and EGGHEAD_RENEWAL_SEND_ENABLED=true.
    Beta remains read-only and does not serve this function.
 6. Verify Inngest registered yearly-subscription-renewal with
@@ -127,4 +166,12 @@ blindly re-enable Rails; first reconcile periods already attempted here.
 - `RENEWAL_MYSQL_TEST_URL=mysql://.../fresh_test pnpm renewal:mysql-test`:
   explicit fresh local MySQL only; creates fixture tables without IF NOT EXISTS.
   Use a disposable container and remove that run's recorded container id afterward.
-- `pnpm check`, `pnpm build`.
+- `pnpm check`, `pnpm build` (or the relevant web build with its read-only DB prerequisite).
+- `fixtures/render-rails.rb`: regenerate from an explicit Rails checkout with the
+  fixture Gemfile/lock, then format generated TS/JSON with pnpm exec oxfmt.
+  It runs real ActionMailer and the Premailer delivery hook without Rails app boot,
+  database access or delivery. An empty helper stands in only because the renewal's
+  no-unsubscribe layout invokes no application helpers. Fixture source SHA256s and
+  renderer versions are recorded in `fixtures/rails-rendered.json`.
+  Install fixture gems outside the repo; point BUNDLE_PATH and TMPDIR at disk-backed
+  scratch, never a literal /tmp path. This does not add Ruby to the app runtime.

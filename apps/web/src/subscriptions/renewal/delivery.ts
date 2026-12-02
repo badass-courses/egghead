@@ -5,32 +5,27 @@ import { isReadOnlyBeta } from "../../runtime";
 import { FixedMessageError } from "../alerts";
 import type { RenewalSql } from "./journal";
 import type { RenewalRecipient } from "./recipient";
-import { htmlTemplate, textTemplate } from "./templates";
-
-const slot = '<%= @owner.first_name || "there" %>';
+import { greetingSlot, htmlTemplate, textTemplate } from "./templates";
+// Greeting is a text node: match Rails + Nokogiri's as-sent serialization.
 const escapeHtml = (value: string) =>
-  value.replace(/[&<>"']/g, (char) => {
+  value.replace(/[&<>]/g, (char) => {
     switch (char) {
       case "&":
         return "&amp;";
       case "<":
         return "&lt;";
-      case ">":
-        return "&gt;";
-      case '"':
-        return "&quot;";
       default:
-        return "&#39;";
+        return "&gt;";
     }
   });
 export function renewalEmail(recipient: RenewalRecipient): OutboundEmail {
   const firstName = recipient.firstName ?? "there";
   return {
-    from: "egghead.io <support@egghead.io>",
+    from: '"egghead.io" <support@egghead.io>',
     to: recipient.email,
     subject: "🎉 Your egghead membership renews soon",
-    text: textTemplate.replace(slot, () => firstName),
-    html: htmlTemplate.replace(slot, () => escapeHtml(firstName)),
+    text: textTemplate.replace(greetingSlot, () => firstName),
+    html: htmlTemplate.replace(greetingSlot, () => escapeHtml(firstName)),
   };
 }
 const tombstones = z.tuple([z.array(z.object({ liftedAt: z.date().nullable() })), z.unknown()]);
@@ -73,6 +68,7 @@ export function renewalSuppression(input: {
   };
 }
 const acceptedNotice = z.object({ ErrorCode: z.literal(0), MessageID: z.string().min(1) });
+const rejectedNotice = z.object({ ErrorCode: z.number().int().positive() });
 
 /** Separate permission boundary. Generic sendEmail must never acquire this exception.
  * Small provider wiring duplication is deliberate: no override callback can weaken it.
@@ -119,9 +115,21 @@ export async function sendRenewalNotice(input: {
       TextBody: email.text,
       HtmlBody: email.html,
       MessageStream: "outbound",
+      Tag: "RenewalMailer.reminder",
+      Headers: [
+        { Name: "X-PM-Tag", Value: "RenewalMailer.reminder" },
+        { Name: "X-egghead-classification", Value: "transactional" },
+      ],
     }),
   });
-  if (!response.ok || !acceptedNotice.safeParse(await response.json()).success)
+  const payload: unknown = await response.json();
+  // Only explicit Postmark rejection responses are known not to have accepted mail.
+  if (
+    [400, 401, 403, 404, 413, 415, 422, 429].includes(response.status) &&
+    rejectedNotice.safeParse(payload).success
+  )
+    return { status: "rejected" } as const;
+  if (!response.ok || !acceptedNotice.safeParse(payload).success)
     throw new FixedMessageError("Renewal provider acceptance unproved");
   return { status: "sent" } as const;
 }

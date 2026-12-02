@@ -42,13 +42,20 @@ export function chicagoDay(date: Date) {
   const part = (name: Intl.DateTimeFormatPartTypes) => parts.find((p) => p.type === name)?.value;
   return `${part("year")}-${part("month")}-${part("day")}`;
 }
-export function renewalDay(day: string) {
+export function chicagoDayOffset(day: string, days: number) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw new Error("Expected a Chicago YYYY-MM-DD");
   const date = new Date(`${day}T00:00:00Z`);
   if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== day)
     throw new Error("Invalid Chicago day");
-  date.setUTCDate(date.getUTCDate() + 15);
+  if (!Number.isSafeInteger(days)) throw new Error("Expected calendar-day offset");
+  date.setUTCDate(date.getUTCDate() + days);
   return date.toISOString().slice(0, 10);
+}
+export function renewalDay(day: string) {
+  return chicagoDayOffset(day, 15);
+}
+export function renewalRunDays(day: string) {
+  return [0, -1, -2].map((offset) => chicagoDayOffset(day, offset));
 }
 export function renewalCandidate(
   raw: unknown,

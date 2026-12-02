@@ -73,6 +73,21 @@ void test("real MySQL concurrent claims commit once, persist across connections,
   );
   await assert.rejects(journal.complete(key, "erased"), /outcome not recorded/);
 });
+void test("real journal backlog masks identifiers, retains old claims and never reclaims clear rejections", async () => {
+  const old = { subscriptionId: "sub_synthetic_oldclaim", periodEnd: 100 };
+  const rejected = { subscriptionId: "sub_synthetic_rejected", periodEnd: 101 };
+  await journal.claim(old);
+  await journal.claim(rejected);
+  await journal.complete(rejected, "rejected");
+  assert.equal(await peer.claim(rejected), false);
+  assert.equal(await peer.state(rejected), "rejected");
+  const backlog = await peer.unresolved();
+  assert.ok(
+    backlog.some((row) => row.suffix === old.subscriptionId.slice(-8) && row.state === "claimed"),
+  );
+  assert.ok(!backlog.some((row) => row.suffix === rejected.subscriptionId.slice(-8)));
+  assert.ok(backlog.every((row) => row.suffix.length <= 8));
+});
 void test("real MySQL receipt failure and unknown provider result never reclaim a committed claim", async () => {
   const created = 100,
     periodEnd = Date.parse("2026-03-08T06:00:00Z") / 1000;
@@ -131,12 +146,15 @@ void test("real MySQL receipt failure and unknown provider result never reclaim 
   const crash = { ...planned, subscriptionId: "sub_synthetic_crash" };
   assert.equal(await journal.claim(crash), true);
   assert.equal(await peer.state(crash), "claimed");
-  assert.equal(await attemptRenewal(deps, crash, "2026-02-21"), "ambiguous");
+  assert.equal(await attemptRenewal(deps, crash, "2026-02-21"), "stuck-claimed");
   assert.equal(sends, 1);
   const count = countSchema.parse(
-    await first.execute("SELECT COUNT(*) AS n FROM RenewalNoticeClaim"),
+    await first.execute(
+      "SELECT COUNT(*) AS n FROM RenewalNoticeClaim WHERE subscriptionId IN (?, ?)",
+      [planned.subscriptionId, crash.subscriptionId],
+    ),
   )[0][0]?.n;
-  assert.equal(count, 5);
+  assert.equal(count, 2);
   const receiptFailure = { ...planned, subscriptionId: "sub_synthetic_receipt" };
   const badJournal = {
     ...journal,
@@ -160,7 +178,7 @@ void test("real MySQL receipt failure and unknown provider result never reclaim 
     "ambiguous",
   );
   assert.equal(await peer.state(receiptFailure), "claimed");
-  assert.equal(await attemptRenewal(deps, receiptFailure, "2026-02-21"), "ambiguous");
+  assert.equal(await attemptRenewal(deps, receiptFailure, "2026-02-21"), "stuck-claimed");
   assert.equal(sends, 2);
 });
 void test("real imported scoped owner query excludes seat users and refuses conflicting owner evidence", async () => {

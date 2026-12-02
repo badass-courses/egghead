@@ -1,11 +1,13 @@
 import { z } from "zod";
 import { FixedMessageError } from "../alerts";
 
-export const terminalState = z.enum(["sent", "erased", "disabled", "suppressed", "ambiguous"]);
+export const terminalState = z.enum(["sent", "erased", "disabled", "rejected", "ambiguous"]);
 export type TerminalState = z.infer<typeof terminalState>;
 export type JournalState = "claimed" | TerminalState;
 export type RenewalKey = { subscriptionId: string; periodEnd: number };
+export type RenewalBacklog = { suffix: string; state: "claimed" | "ambiguous" };
 export interface RenewalJournal {
+  unresolved(): Promise<RenewalBacklog[]>;
   state(key: RenewalKey): Promise<JournalState | null>;
   claim(key: RenewalKey): Promise<boolean>;
   complete(key: RenewalKey, state: TerminalState): Promise<void>;
@@ -27,6 +29,19 @@ const duplicate = z.object({ code: z.literal("ER_DUP_ENTRY") });
  */
 export function createRenewalJournal(db: RenewalSql): RenewalJournal {
   return {
+    async unresolved() {
+      return z
+        .tuple([
+          z.array(z.object({ suffix: z.string(), state: z.enum(["claimed", "ambiguous"]) })),
+          z.unknown(),
+        ])
+        .parse(
+          await db.execute(
+            "SELECT RIGHT(subscriptionId, 8) AS suffix, state FROM RenewalNoticeClaim WHERE state IN ('claimed', 'ambiguous')",
+            [],
+          ),
+        )[0];
+    },
     async state(key) {
       return (
         rows.parse(

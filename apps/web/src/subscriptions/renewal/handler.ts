@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { FixedMessageError, reportSubscriptionAlert } from "../alerts";
 import type { RenewalJournal, TerminalState } from "./journal";
 import { renewalCandidate, type RenewalCandidate } from "./policy";
 import type { RenewalRecipient } from "./recipient";
@@ -35,12 +36,36 @@ export async function renewalCandidates(
     ).values(),
   ];
 }
+export function reportRenewalOutcome(
+  deps: Pick<RenewalDeps, "log">,
+  planned: RenewalCandidate,
+  status: string,
+) {
+  const suffix = planned.subscriptionId.slice(-8);
+  deps.log({ name: "subscription.renewal", suffix, status });
+  if (["failed", "ambiguous", "stuck-claimed", "rejected"].includes(status))
+    reportSubscriptionAlert(`renewal-${status}`, { suffix });
+  return status;
+}
+function existingOutcome(state: string | null) {
+  if (state === "claimed") return "stuck-claimed";
+  return state === "ambiguous" || state === null ? "ambiguous" : "duplicate";
+}
 export async function attemptRenewal(deps: RenewalDeps, planned: RenewalCandidate, day: string) {
+  try {
+    return await attemptRenewalChecked(deps, planned, day);
+  } catch {
+    // Permit step retries before a known outcome; the batch catches the final
+    // failure and records failed without preventing subsequent subscriptions.
+    throw new FixedMessageError("Renewal attempt unavailable");
+  }
+}
+async function attemptRenewalChecked(deps: RenewalDeps, planned: RenewalCandidate, day: string) {
   if (!deps.enabled()) return "disabled";
-  const report = (status: string) => {
-    deps.log({ name: "subscription.renewal", suffix: planned.subscriptionId.slice(-8), status });
-    return status;
-  };
+  const report = (status: string) => reportRenewalOutcome(deps, planned, status);
+  // Catch-up only retries absent rows; every existing claim is permanent.
+  const existing = await deps.journal.state(planned);
+  if (existing !== null) return report(existingOutcome(existing));
   // Fresh reads within the send step, never a memoized customer/email snapshot.
   const actual = renewalCandidate(
     await deps.retrieveSubscription(planned.subscriptionId),
@@ -67,8 +92,7 @@ export async function attemptRenewal(deps: RenewalDeps, planned: RenewalCandidat
   if (!recipient) return report("owner-mismatch");
   if (!(await deps.journal.claim(actual))) {
     const state = await deps.journal.state(actual);
-    const status =
-      state === "claimed" || state === "ambiguous" || state === null ? "ambiguous" : "duplicate";
+    const status = existingOutcome(state);
     report(status);
     return status;
   }

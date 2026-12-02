@@ -4,7 +4,7 @@
 CREATE TABLE RenewalNoticeClaim (
   subscriptionId VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   periodEnd BIGINT UNSIGNED NOT NULL,
-  state ENUM('claimed','sent','erased','disabled','suppressed','ambiguous') NOT NULL,
+  state ENUM('claimed','sent','erased','disabled','rejected','ambiguous') NOT NULL,
   createdAt DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   updatedAt DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   PRIMARY KEY (subscriptionId, periodEnd),

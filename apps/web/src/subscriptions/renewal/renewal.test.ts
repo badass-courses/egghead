@@ -14,7 +14,7 @@ const owner = {
   userId: "synthetic_owner",
   legacyUserId: "7",
   email: "owner@example.invalid",
-  firstName: "Owner",
+  firstName: "Owner Person",
 };
 function subscription(overrides: Record<string, unknown> = {}) {
   return {
@@ -49,6 +49,7 @@ function fixtureDb(rows: unknown[]) {
 function setup() {
   const states = new Map<string, JournalState>();
   const journal: RenewalJournal = {
+    unresolved: async () => [],
     state: async (value) => states.get(journalKey(value)) ?? null,
     claim: async (value) => {
       if (states.has(journalKey(value))) return false;
@@ -179,7 +180,7 @@ describe("durable attempt", () => {
       (
         await Promise.all([attemptRenewal(deps, planned, day), attemptRenewal(deps, planned, day)])
       ).toSorted(),
-    ).toEqual(["ambiguous", "sent"].toSorted());
+    ).toEqual(["stuck-claimed", "sent"].toSorted());
     expect(await attemptRenewal(deps, planned, day)).toBe("duplicate");
     expect(send).toHaveBeenCalledTimes(1);
   });
@@ -197,13 +198,13 @@ describe("durable attempt", () => {
     deps.journal.claim = async () => {
       throw new Error("journal unavailable");
     };
-    await expect(attemptRenewal(deps, planned, day)).rejects.toThrow("journal unavailable");
+    await expect(attemptRenewal(deps, planned, day)).rejects.toThrow("Renewal attempt unavailable");
     expect(send).not.toHaveBeenCalled();
   });
   it("crash after committed claim, even before mail, is never auto-reclaimed", async () => {
     const { deps, planned, send } = setup();
     await deps.journal.claim(planned);
-    expect(await attemptRenewal(deps, planned, day)).toBe("ambiguous");
+    expect(await attemptRenewal(deps, planned, day)).toBe("stuck-claimed");
     expect(send).not.toHaveBeenCalled();
   });
   it("receipt write failure preserves no-resend claim", async () => {
@@ -212,7 +213,7 @@ describe("durable attempt", () => {
       throw new Error("db unavailable");
     };
     expect(await attemptRenewal(deps, planned, day)).toBe("ambiguous");
-    expect(await attemptRenewal(deps, planned, day)).toBe("ambiguous");
+    expect(await attemptRenewal(deps, planned, day)).toBe("stuck-claimed");
     expect(send).toHaveBeenCalledTimes(1);
   });
   it.each([
@@ -334,7 +335,7 @@ describe("subscription-renewal tombstone exception", () => {
     const message = renewalEmail({ ...owner, firstName: "<&'\"$&" });
     expect(message.subject).toBe("🎉 Your egghead membership renews soon");
     expect(message.text).toContain("Hi <&'\"$&,");
-    expect(message.html).toContain("&lt;&amp;&#39;&quot;$&amp;");
+    expect(message.html).toContain("&lt;&amp;'\"$&amp;");
     expect(message.text).toContain("employed at at the big name");
     expect(renewalEmail({ ...owner, firstName: null }).text).toMatch(/^Hi there,/);
   });
@@ -354,6 +355,19 @@ describe("recipient ownership", () => {
     };
   }
 
+  it.each([null, "", "  ", "Mary Ann"])(
+    "preserves stored name as-is, including Rails blank semantics: %j",
+    async (name) => {
+      const resolved = await renewalRecipient(
+        fixtureDb([row({ name, userFields: { legacyRailsUserId: "7", firstName: "ignored" } })]),
+        "sub_synthetic",
+        "cus_synthetic",
+      );
+      expect(resolved?.firstName).toBe(name);
+      if (!resolved) throw new Error("Missing synthetic owner");
+      expect(renewalEmail(resolved).text).toContain(`Hi ${name ?? "there"},`);
+    },
+  );
   it("uses imported scoped owner, not seat beneficiary or billing email", async () => {
     expect(
       await renewalRecipient(

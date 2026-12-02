@@ -31,7 +31,7 @@ describe("CB-native renewal owner", () => {
     expect(await renewalRecipient(fixture([owner]), "sub_synthetic", "cus_synthetic")).toEqual({
       userId: owner.userId,
       email: owner.email,
-      firstName: "Owner",
+      firstName: "Owner Person",
       legacyUserId: null,
     });
   });
@@ -139,7 +139,7 @@ describe("IDs-only dry run and Rails parity", () => {
         firstName: null,
         email: owner.email,
       }),
-      journal: { state: forbidden, claim: forbidden, complete: forbidden },
+      journal: { state: forbidden, claim: forbidden, complete: forbidden, unresolved: forbidden },
       send: forbidden,
       log: () => {},
     };
