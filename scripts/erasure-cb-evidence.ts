@@ -152,6 +152,8 @@ export function temporalEvidence(input: {
   data: Snapshot;
   matches: Map<string, Match>;
   rails: Map<string, RailsFacts>;
+  key?: string;
+  reviewedSubjects?: ReadonlySet<string>;
 }) {
   const tombstones: (number | null)[] = [],
     users: (number | null)[] = [],
@@ -177,7 +179,18 @@ export function temporalEvidence(input: {
   const codes: string[] = [];
   // Unknown erasure times are an explicitly held fourth group, never a fallback date.
   if (users.some((v) => v === null)) codes.push("SOURCE_DATE_MISSING");
-  if (importClusters.users.length) codes.push("IMPORT_SHAPED_DATES_REQUIRE_REVIEW");
+  const unreviewedCreationClusters = importClusters.users.filter(
+    (cluster) =>
+      !input.key ||
+      [...input.matches]
+        .filter(
+          ([id]) =>
+            date(input.data["egghead_User"]?.find((row) => row["id"] === id)?.["createdAt"]) ===
+            Date.parse(cluster.second),
+        )
+        .some(([id]) => !input.reviewedSubjects?.has(keyed(id, input.key ?? "").slice(0, 16))),
+  );
+  if (unreviewedCreationClusters.length) codes.push("IMPORT_SHAPED_DATES_REQUIRE_REVIEW");
   const warnings: string[] = [];
   if (importClusters.tombstones.length) warnings.push("TOMBSTONE_LOAD_CLUSTER_INFORMATIONAL");
   if (tombstones.some((v) => v === null)) warnings.push("TOMBSTONE_LOAD_TIME_MISSING");
@@ -190,5 +203,6 @@ export function temporalEvidence(input: {
     userVsTombstone,
     tombstoneVsErasure,
     importClusters,
+    unreviewedCreationClusters,
   };
 }

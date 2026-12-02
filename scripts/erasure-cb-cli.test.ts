@@ -68,6 +68,22 @@ const sharedBilling: typeof fetch = (raw) => {
 };
 
 const key = "synthetic-cli-fixture-key";
+const wrappedEmails = [
+  "[erase@example.invalid]",
+  "{erase@example.invalid}",
+  "(erase@example.invalid)",
+  '"erase@example.invalid"',
+  "'erase@example.invalid'",
+  "“erase@example.invalid”",
+  "‘erase@example.invalid’",
+  "*erase@example.invalid*",
+  "|erase@example.invalid|",
+  "`erase@example.invalid`",
+  "erase%40example.invalid",
+  "erase&#64;example.invalid",
+  "erase&commat;example.invalid",
+  "erase&#x40;example.invalid",
+];
 const socketPath = process.env["ERASURE_MYSQL_FIXTURE_SOCKET"];
 const base = new URL(process.env["ERASURE_MYSQL_FIXTURE_URL"] ?? "mysql://root@localhost/");
 if (
@@ -93,12 +109,14 @@ const http: typeof fetch = async (request) => {
       created: 100,
       status: "canceled",
     });
-  if (u.pathname === "/v1/customers")
+  if (u.pathname === "/v1/customers/search") {
     assert.ok(
-      ["erase@example.invalid", "clean@example.invalid", "second@example.invalid"].includes(
-        u.searchParams.get("email") ?? "",
+      fixtureEmails.some(
+        (email) => u.searchParams.get("query") === "email:" + JSON.stringify(email),
       ),
     );
+  } else if (u.pathname === "/v1/customers")
+    assert.ok(fixtureEmails.includes(u.searchParams.get("email") ?? ""));
   else {
     assert.ok(["/v1/subscriptions", "/v1/charges"].includes(u.pathname));
     if (u.searchParams.has("customer")) assert.equal(u.searchParams.get("customer"), "cus_saved");
@@ -106,6 +124,13 @@ const http: typeof fetch = async (request) => {
   return Response.json({ data: [], has_more: false });
 };
 const emit = (_value: unknown) => {};
+const fixtureEmails = [
+  "erase@example.invalid",
+  "clean@example.invalid",
+  "second@example.invalid",
+  "b@example.invalid",
+  "c@example.invalid",
+];
 async function setup() {
   const db = await mysql.createConnection({
     ...(socketPath ? { socketPath } : { host: base.hostname, port: Number(base.port || 3306) }),
@@ -192,7 +217,7 @@ async function setup() {
     ],
   };
   const railsPath = path.join(dir, "rails.sealed");
-  const railsBytes = sealPlan(evidence, key);
+  const railsBytes = sealPlan(evidence, key, "rails-evidence");
   await writeFile(railsPath, railsBytes);
   const args = [
     "--source-proof",
@@ -358,7 +383,9 @@ void test("retained metadata, Invite fields, and other membership fields hold on
 });
 void test("post-apply rediscovery catches an unplanned retained email and does not certify clean readback", async () =>
   fixture(async (f) => {
-    await f.db.query("CREATE TABLE OpaqueArchive (id varchar(32) PRIMARY KEY, payload JSON)");
+    await f.db.query(
+      "CREATE TABLE egghead_OpaqueArchive (id varchar(32) PRIMARY KEY, payload JSON)",
+    );
     await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
     await f.dry();
     const apply = await f.applyArgs();
@@ -367,9 +394,15 @@ void test("post-apply rediscovery catches an unplanned retained email and does n
         http: emptyHttp,
         emit: f.emit,
         beforeTransaction: async (_candidate, db) => {
-          await db.execute("INSERT INTO OpaqueArchive(id,payload) VALUES ('leftover',?)", [
-            JSON.stringify({ note: "Contact erase@example.invalid." }),
-          ]);
+          await sequence(
+            [...wrappedEmails, "erase@example.invalid."].map((email, index) => ({ email, index })),
+            async ({ email, index }) => {
+              await db.execute("INSERT INTO egghead_OpaqueArchive(id,payload) VALUES (?,?)", [
+                String(index),
+                JSON.stringify({ note: `Contact ${email}` }),
+              ]);
+            },
+          );
         },
       }),
       /FINAL_SUPPRESSION_REDISCOVERY_FAILED/,
@@ -377,6 +410,16 @@ void test("post-apply rediscovery catches an unplanned retained email and does n
     const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
     assert.ok(journal.includes("user_committed"));
     assert.ok(journal.includes("FINAL_SUPPRESSION_REDISCOVERY_FAILED"));
+    const scans = journal
+      .trim()
+      .split("\n")
+      .map((line) =>
+        z
+          .object({ event: z.string(), remainingEmailHits: z.number().optional() })
+          .parse(JSON.parse(line)),
+      )
+      .find((event) => event.event === "rediscovery");
+    assert.equal(scans?.remainingEmailHits, wrappedEmails.length + 1);
     assert.equal(journal.includes("clean_readback"), false);
   }));
 void test("paid charges after erasure on a canceled subscription are held, never a return; unpaid charges do not count", async () =>
@@ -418,6 +461,7 @@ async function refreshEvidence(f: Awaited<ReturnType<typeof setup>>) {
       facts: hmacs.map((hmac) => ({ hmac, evidence: template.evidence })),
     },
     key,
+    "rails-evidence",
   );
   await writeFile(f.railsPath, bytes);
   f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
@@ -908,16 +952,17 @@ void test("held Stripe changes are journaled, not fatal; held CB rows remain unc
         },
       ],
     };
-    const bytes = sealPlan(evidence, key);
+    const bytes = sealPlan(evidence, key, "rails-evidence");
     await writeFile(f.railsPath, bytes);
     f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
     let phase: "dry" | "apply" = "dry";
     const billingHttp: typeof fetch = async (request) => {
       const url = new URL(request instanceof Request ? request.url : request);
-      if (url.pathname === "/v1/customers")
+      if (url.pathname === "/v1/customers" || url.pathname === "/v1/customers/search")
         return Response.json({
           data:
-            url.searchParams.get("email") === "held@example.invalid"
+            url.searchParams.get("email") === "held@example.invalid" ||
+            url.searchParams.get("query") === "email:" + JSON.stringify("held@example.invalid")
               ? [{ id: "cus_held", email: "held@example.invalid" }]
               : [],
           has_more: false,
@@ -968,7 +1013,7 @@ void test("sentinel collision and incomplete Rails billing coverage refuse witho
       ...row,
       evidence: { ...row.evidence, coverage: "partial" },
     }));
-    const sealed = sealPlan({ ...f.evidence, facts }, key);
+    const sealed = sealPlan({ ...f.evidence, facts }, key, "rails-evidence");
     await writeFile(f.railsPath, sealed);
     const argv = [...f.args];
     argv[argv.indexOf("--rails-sha") + 1] = sha(sealed);
@@ -983,7 +1028,7 @@ void test("unknown erasure time is a held fourth group with aggregate activity f
       hmac: row.hmac,
       evidence: { ...row.evidence, erasureAt: null },
     }));
-    const bytes = sealPlan({ ...f.evidence, facts }, key);
+    const bytes = sealPlan({ ...f.evidence, facts }, key, "rails-evidence");
     await writeFile(f.railsPath, bytes);
     const argv = [...f.args];
     argv[argv.indexOf("--rails-sha") + 1] = sha(bytes);
@@ -1034,7 +1079,7 @@ void test("Rails-only provider references reach merchant event review; unknown J
       hmac: row.hmac,
       evidence: { ...row.evidence, customerIds: ["cus_fromRails"] },
     }));
-    const bytes = sealPlan({ ...f.evidence, facts }, key);
+    const bytes = sealPlan({ ...f.evidence, facts }, key, "rails-evidence");
     await writeFile(f.railsPath, bytes);
     f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
     assert.equal(
@@ -1042,26 +1087,310 @@ void test("Rails-only provider references reach merchant event review; unknown J
       3,
     );
     assert.ok((await readFile(f.out, "utf8")).includes("provider event financial payload"));
-    await f.db.query("CREATE TABLE ErasureCopy (id varchar(32) PRIMARY KEY,payload JSON)");
-    await f.db.execute("INSERT INTO ErasureCopy (id,payload) VALUES ('copy',?)", [
+    await f.db.query("CREATE TABLE egghead_ErasureCopy (id varchar(32) PRIMARY KEY,payload JSON)");
+    await f.db.execute("INSERT INTO egghead_ErasureCopy (id,payload) VALUES ('copy',?)", [
       JSON.stringify({ target: true }),
     ]);
     const discovery = await discover(f.db, await inventory(f.db), key);
     assert.ok(
-      discovery.hits.some((hit) => hit.table === "ErasureCopy" && hit.kind === "reference"),
+      discovery.hits.some((hit) => hit.table === "egghead_ErasureCopy" && hit.kind === "reference"),
     );
     assert.ok(
       findingsFor(discovery)
         .get(f.hmac)
-        ?.some((finding) => finding.includes("ErasureCopy")),
+        ?.some((finding) => finding.includes("egghead_ErasureCopy")),
     );
-    await f.db.query("CREATE TABLE CopyWithoutKey (payload JSON)");
+    await f.db.query("CREATE TABLE egghead_CopyWithoutKey (payload JSON)");
     await assert.rejects(
       discover(f.db, await inventory(f.db), key),
       (error: unknown) =>
-        error instanceof ErasureError && error.code === "UNSCANNABLE_TABLE:CopyWithoutKey",
+        error instanceof ErasureError && error.code === "UNSCANNABLE_TABLE:egghead_CopyWithoutKey",
     );
   }));
+void test("dry connection is session read-only even with fixture writer grants; apply connection stays writable", async () =>
+  fixture(async (f) => {
+    const reader = await connect(f.raw, "read-only");
+    try {
+      assert.equal(
+        z.coerce
+          .number()
+          .parse(
+            (await queryRows(reader, "SELECT @@session.transaction_read_only AS mode"))[0]?.[
+              "mode"
+            ],
+          ),
+        1,
+      );
+      await assert.rejects(
+        reader.execute("UPDATE egghead_User SET name='forbidden' WHERE id='target'"),
+        (error: unknown) =>
+          z.object({ code: z.string() }).parse(error).code ===
+          "ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION",
+      );
+    } finally {
+      await reader.end();
+    }
+    const writer = await connect(f.raw, "read-write");
+    try {
+      assert.equal(
+        z.coerce
+          .number()
+          .parse(
+            (await queryRows(writer, "SELECT @@session.transaction_read_only AS mode"))[0]?.[
+              "mode"
+            ],
+          ),
+        0,
+      );
+      await writer.beginTransaction();
+      await writer.execute("UPDATE egghead_User SET name='allowed' WHERE id='target'");
+      await writer.rollback();
+    } finally {
+      await writer.end();
+    }
+  }));
+void test("unattributed paid guests are a global receipt count, never universal holds or repeated history scans", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "INSERT INTO egghead_User(id,email,createdAt) VALUES ('clean','clean@example.invalid','2020-01-03 00:00:00')",
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_ErasureSuppression(hmac,source,createdAt) VALUES (?,'fixture','2023-01-01 00:00:00')",
+      [await suppressionHmac("clean@example.invalid", key)],
+    );
+    await refreshEvidence(f);
+    const created = Math.floor(Date.now() / 1000),
+      since: number[] = [];
+    const guestHttp: typeof fetch = async (raw) => {
+      const url = new URL(raw instanceof Request ? raw.url : raw);
+      if (url.pathname === "/v1/charges" && !url.searchParams.has("customer")) {
+        since.push(Number(url.searchParams.get("created[gte]")));
+        return Response.json({
+          data: [{ id: "ch_unknown", customer: null, created, paid: true, refunded: false }],
+          has_more: false,
+        });
+      }
+      return f.http(raw);
+    };
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, { http: guestHttp, emit: f.emit }),
+      0,
+    );
+    const audit = z
+      .object({
+        unattributedPaidGuestCharges: z.number(),
+        guestFullScans: z.number(),
+        stripeMs: z.number(),
+        discoveryMs: z.number(),
+        projectedApplyMs: z.number(),
+      })
+      .parse(JSON.parse(await readFile(f.out, "utf8")));
+    assert.equal(audit.unattributedPaidGuestCharges, 1);
+    assert.equal(audit.guestFullScans, 1);
+    assert.equal((await receiptData(f.out)).groups["delete"], 2);
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: guestHttp, emit: f.emit }), 0);
+    const clean = (await readFile(path.join(f.dir, "apply.jsonl"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) =>
+        z
+          .object({
+            event: z.string(),
+            guestFullScans: z.number().optional(),
+            guestDeltaScans: z.number().optional(),
+            unattributedPaidGuestCharges: z.number().optional(),
+          })
+          .parse(JSON.parse(line)),
+      )
+      .find((event) => event.event === "clean_readback");
+    assert.equal(clean?.guestFullScans, 1);
+    assert.equal(clean?.guestDeltaScans, 2);
+    assert.equal(clean?.unattributedPaidGuestCharges, 1);
+    assert.equal(since.filter((from) => from < created - 86400).length, 2);
+  }));
+void test("other table prefixes are ignored and named; owned unknown identity schema still blocks globally", async () =>
+  fixture(async (f) => {
+    await f.db.query("CREATE TABLE other_User(email TEXT)");
+    await f.db.execute("INSERT INTO other_User(email) VALUES ('erase@example.invalid')");
+    await f.dry();
+    const receipt = z
+      .object({ ignoredTables: z.array(z.string()) })
+      .parse(JSON.parse(await readFile(f.out, "utf8")));
+    assert.deepEqual(receipt.ignoredTables, ["other_User"]);
+    await f.db.query(
+      "CREATE TABLE egghead_UnknownIdentity(id varchar(32) PRIMARY KEY,email varchar(255))",
+    );
+    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+    const out = path.join(f.dir, "unknown-identity.json");
+    assert.equal(
+      await runCli([...f.args, "--out", out], f.env, { http: emptyHttp, emit: f.emit }),
+      3,
+    );
+    assert.equal((await receiptData(out)).blockerCounts["UNMAPPED_IDENTITY_COLUMN"], 1);
+  }));
+void test("non-leading composite Account keys survive actual CLI locked drift comparison and apply", async () =>
+  fixture(async (f) => {
+    await f.db.query("ALTER TABLE egghead_Account ADD createdAt timestamp NULL");
+    await f.db.execute(
+      "INSERT INTO egghead_Account(userId,type,provider,providerAccountId,createdAt) VALUES ('target','oauth','fixture','opaque','2020-01-01 00:00:00')",
+    );
+    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+    await f.dry();
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+    assert.equal((await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_Account"))[0]?.["n"], 0);
+  }));
+void test("CLI dates_refused has no plan; reviewed creation exceptions must cover every clustered subject", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "INSERT INTO egghead_User(id,email,createdAt) VALUES ('b','b@example.invalid','2020-01-02 00:00:00'),('c','c@example.invalid','2020-01-02 00:00:00')",
+    );
+    await sequence(["b@example.invalid", "c@example.invalid"], async (email) => {
+      await f.db.execute(
+        "INSERT INTO egghead_ErasureSuppression(hmac,source,createdAt) VALUES (?,'fixture','2023-01-01 00:00:00')",
+        [await suppressionHmac(email, key)],
+      );
+    });
+    await refreshEvidence(f);
+    const out = path.join(f.dir, "dates.json");
+    assert.equal(
+      await runCli([...f.args, "--out", out], f.env, { http: emptyHttp, emit: f.emit }),
+      2,
+    );
+    const refused = z
+      .object({ mode: z.string(), code: z.string() })
+      .parse(JSON.parse(await readFile(out, "utf8")));
+    assert.equal(refused.mode, "dates-refused");
+    assert.equal(refused.code, "IMPORT_SHAPED_DATES_REQUIRE_REVIEW");
+    await assert.rejects(readFile(out + ".sealed-plan"));
+    const file = path.join(f.dir, "exceptions.json");
+    let bytes = JSON.stringify({
+      version: 1,
+      approval: "desk-fixture-review",
+      subjects: [keyed("target", key).slice(0, 16)],
+    });
+    await writeFile(file, bytes);
+    assert.equal(
+      await runCli(
+        [
+          ...f.args,
+          "--creation-exceptions",
+          file,
+          "--creation-exceptions-sha",
+          sha(bytes),
+          "--out",
+          path.join(f.dir, "partial-exceptions.json"),
+        ],
+        f.env,
+        { http: emptyHttp, emit: f.emit },
+      ),
+      2,
+    );
+    bytes = JSON.stringify({
+      version: 1,
+      approval: "desk-fixture-review",
+      subjects: ["target", "b", "c"].map((id) => keyed(id, key).slice(0, 16)),
+    });
+    await writeFile(file, bytes);
+    f.args.push("--creation-exceptions", file, "--creation-exceptions-sha", sha(bytes));
+    await f.dry();
+    const accepted = z
+      .object({ creationExceptionSha256: z.string(), reviewedCreationSubjects: z.number() })
+      .parse(JSON.parse(await readFile(f.out, "utf8")));
+    assert.equal(accepted.creationExceptionSha256, sha(bytes));
+    assert.equal(accepted.reviewedCreationSubjects, 3);
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+  }));
+void test("CLI SOURCE_DATE_MISSING and TRANSACTION_READ_BUDGET_UNPROVEN are explicit diagnostic receipts", async () => {
+  await fixture(async (f) => {
+    await f.db.execute("UPDATE egghead_User SET createdAt=NULL WHERE id='target'");
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
+      2,
+    );
+    assert.equal(
+      z.object({ code: z.string() }).parse(JSON.parse(await readFile(f.out, "utf8"))).code,
+      "SOURCE_DATE_MISSING",
+    );
+  });
+  await fixture(async (f) => {
+    let time = 0;
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, {
+        http: emptyHttp,
+        emit: f.emit,
+        monotonicNow: () => {
+          time += 11000;
+          return time;
+        },
+      }),
+      3,
+    );
+    assert.equal((await receiptData(f.out)).blockerCounts["TRANSACTION_READ_BUDGET_UNPROVEN"], 1);
+  });
+});
+void test("apply projection refuses before any write when remaining custody validity is too short", async () =>
+  fixture(async (f) => {
+    await f.dry();
+    const apply = await f.applyArgs();
+    const writer = JSON.stringify({
+      ...f.sourceProof,
+      credentialId: "fixture-writer",
+      role: "readwriter",
+      expiresAt: new Date(Date.now() + 10000).toISOString(),
+    });
+    await writeFile(apply.writerPath, writer);
+    const argv = [...apply.argv];
+    argv[argv.indexOf("--source-sha") + 1] = sha(writer);
+    await assert.rejects(
+      runCli(argv, f.env, { http: emptyHttp, emit: f.emit }),
+      /APPLY_WINDOW_PROJECTION_EXCEEDED/,
+    );
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+      1,
+    );
+  }));
+void test("commit-requested response loss and rollback_failed require recount, never replay or clean_readback", async () => {
+  await sequence([false, true], async (rollbackFails) =>
+    fixture(async (f) => {
+      await f.dry();
+      const apply = await f.applyArgs(),
+        events: unknown[] = [];
+      await assert.rejects(
+        runCli(apply.argv, f.env, {
+          http: emptyHttp,
+          emit: (event) => events.push(event),
+          commit: async (db) => {
+            await db.query("COMMIT");
+            throw new ErasureError("COMMIT_TRANSPORT_TIMEOUT");
+          },
+          rollback: async (db) => {
+            const stopped = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
+            assert.ok(stopped.includes("commit-requested"));
+            if (rollbackFails) throw new ErasureError("ROLLBACK_TRANSPORT_FAILED");
+            await db.rollback();
+          },
+        }),
+        /COMMIT_TRANSPORT_TIMEOUT/,
+      );
+      const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
+      assert.ok(journal.includes("commit-requested"));
+      assert.equal(journal.includes("clean_readback"), false);
+      assert.equal(journal.includes("user_committed"), false);
+      assert.equal(
+        events.some((event) => JSON.stringify(event).includes("rollback_failed")),
+        rollbackFails,
+      );
+      assert.equal(
+        (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+        0,
+      );
+    }),
+  );
+});
 void test("sentinel inspection never locks unindexed userId scans, with absent and found collisions", async () =>
   fixture(async (f) => {
     await f.db.execute(
@@ -1093,11 +1422,13 @@ void test("sentinel inspection never locks unindexed userId scans, with absent a
   }));
 void test("discovery strips every required trailing email punctuation character", async () =>
   fixture(async (f) => {
-    await f.db.query("CREATE TABLE PunctuationCopy(id varchar(32) PRIMARY KEY,payload TEXT)");
+    await f.db.query(
+      "CREATE TABLE egghead_PunctuationCopy(id varchar(32) PRIMARY KEY,payload TEXT)",
+    );
     await sequence(
       [".", ",", "!", "?", ";", ":", ")", "]", "}"].map((suffix, index) => ({ suffix, index })),
       async ({ suffix, index }) => {
-        await f.db.execute("INSERT INTO PunctuationCopy(id,payload) VALUES (?,?)", [
+        await f.db.execute("INSERT INTO egghead_PunctuationCopy(id,payload) VALUES (?,?)", [
           String(index),
           `Contact erase@example.invalid${suffix}`,
         ]);
@@ -1105,7 +1436,8 @@ void test("discovery strips every required trailing email punctuation character"
     );
     const found = await discover(f.db, await inventory(f.db), key);
     assert.equal(
-      found.hits.filter((hit) => hit.table === "PunctuationCopy" && hit.kind === "email").length,
+      found.hits.filter((hit) => hit.table === "egghead_PunctuationCopy" && hit.kind === "email")
+        .length,
       9,
     );
   }));

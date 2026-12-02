@@ -1,6 +1,7 @@
 import { createHash, createHmac } from "node:crypto";
 import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
+import { ERASURE_SENTINEL_USER_ID, isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
 
 export const scalar = z.union([z.string(), z.number(), z.boolean(), z.null()]);
 export type Cell = z.infer<typeof scalar>;
@@ -50,7 +51,7 @@ export type RailsFacts = {
   purchases: { createdAt: string; unrefunded: boolean; selfInitiated?: boolean }[];
   coverage: "complete" | "partial";
 };
-export const TOMBSTONE = "erased";
+export const TOMBSTONE = ERASURE_SENTINEL_USER_ID;
 
 // Explicit reviewed table policies. Unknown identity-bearing tables stop apply.
 export const deleteTables = [
@@ -138,13 +139,25 @@ const mappedPayload = new Set([
   "metadata",
 ]);
 
+function canonical(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value !== null && typeof value === "object")
+    return Object.fromEntries(
+      Object.entries(value)
+        .toSorted(([a], [b]) => a.localeCompare(b))
+        .map(([key, entry]) => [key, canonical(entry)]),
+    );
+  return value;
+}
 export function sha(value: unknown): string {
   return createHash("sha256")
-    .update(typeof value === "string" ? value : JSON.stringify(value))
+    .update(typeof value === "string" ? value : JSON.stringify(canonical(value)))
     .digest("hex");
 }
 export function keyed(value: unknown, key: string): string {
-  return createHmac("sha256", key).update(JSON.stringify(value)).digest("hex");
+  return createHmac("sha256", key)
+    .update(JSON.stringify(canonical(value)))
+    .digest("hex");
 }
 export function date(value: Cell | undefined): number | null {
   if (typeof value !== "string") return null;
@@ -191,7 +204,7 @@ export async function buildPlan(input: {
   for (const table of ["egghead_User", "egghead_ErasureSuppression"]) {
     if (!snapshot[table]) throw new Error("required erasure source table missing");
   }
-  for (const column of columns) {
+  for (const column of columns.filter((entry) => entry.table.startsWith("egghead_"))) {
     if (
       identityColumn(column.column) &&
       (!policyTables.has(column.table) || !mappedIdentity.has(column.column)) &&
@@ -277,7 +290,8 @@ export async function buildPlan(input: {
       blockers: [...(input.findings?.get(hmac) ?? [])],
       changes: [],
     };
-    if (id === TOMBSTONE) candidate.blockers.push("RESERVED_SENTINEL_SUBJECT_REQUIRES_REVIEW");
+    if (isErasureSentinelUser({ id, email }))
+      candidate.blockers.push("RESERVED_SENTINEL_SUBJECT_REQUIRES_REVIEW");
     if ([email, ...(match?.rawEmails ?? [])].some((raw) => !asciiIdentity(raw)))
       candidate.blockers.push("NON_ASCII_IDENTITY");
     const memberships = rows(snapshot, "OrganizationMembership").filter((r) => r["userId"] === id);
@@ -520,7 +534,7 @@ export async function buildPlan(input: {
     // Scan email columns using the same HMAC, never SQL collation/equality. JSON strings are
     // matched exactly to known IDs/emails, not substrings or LIKE. Unmapped matches stop apply.
     for (const [table, source] of Object.entries(snapshot)) {
-      if (table === "egghead_ErasureSuppression") continue;
+      if (!table.startsWith("egghead_") || table === "egghead_ErasureSuppression") continue;
       const jsonColumns = new Set(
         columns.filter((c) => c.table === table && c.dataType === "json").map((c) => c.column),
       );

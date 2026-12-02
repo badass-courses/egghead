@@ -437,8 +437,8 @@ void test("one-user transaction rolls back on affected-row mismatch", async () =
 });
 
 void test("native unmapped identity payload blocks both row scanning and discovery-hit planning", async () => {
-  await db.query("CREATE TABLE OpaqueArchive (id varchar(32) PRIMARY KEY,payload JSON)");
-  await db.execute("INSERT INTO OpaqueArchive (id,payload) VALUES (?,?)", [
+  await db.query("CREATE TABLE egghead_OpaqueArchive (id varchar(32) PRIMARY KEY,payload JSON)");
+  await db.execute("INSERT INTO egghead_OpaqueArchive (id,payload) VALUES (?,?)", [
     "archive",
     JSON.stringify({ email: "erase@example.invalid" }),
   ]);
@@ -459,14 +459,14 @@ void test("native unmapped identity payload blocks both row scanning and discove
       assert.ok(
         plan.candidates
           .find((candidate) => candidate.id === "erase")
-          ?.blockers.includes("unmapped identity payload: OpaqueArchive"),
+          ?.blockers.includes("unmapped identity payload: egghead_OpaqueArchive"),
       );
     });
   } finally {
-    await db.query("DROP TABLE OpaqueArchive");
+    await db.query("DROP TABLE egghead_OpaqueArchive");
   }
 });
-void test("non-prefixed identity tables and unknown financial metadata also refuse apply", async () => {
+void test("other prefixes are ignored while unknown financial metadata still refuses apply", async () => {
   await db.query(
     "CREATE TABLE ExternalIdentityCopy (id varchar(32) PRIMARY KEY, email varchar(255))",
   );
@@ -480,8 +480,9 @@ void test("non-prefixed identity tables and unknown financial metadata also refu
       stripe,
     });
     assert.ok(
-      plan.candidates.every((candidate) =>
-        candidate.blockers.some((b) => b.includes("ExternalIdentityCopy.email")),
+      plan.candidates.every(
+        (candidate) =>
+          !candidate.blockers.some((blocker) => blocker.includes("ExternalIdentityCopy")),
       ),
     );
   } finally {

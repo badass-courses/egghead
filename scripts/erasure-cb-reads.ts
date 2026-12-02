@@ -89,6 +89,17 @@ function strings(value: Cell): string[] {
     return [value];
   }
 }
+export function extractEmails(value: string): string[] {
+  const decoded = value.replace(/%40/gi, "@").replace(/&#(?:0*64|x0*40);|&commat;/gi, "@");
+  const edge = /^[\s[\]{}()<>“”‘’"'*|`.,!?;:]+|[\s[\]{}()<>“”‘’"'*|`.,!?;:]+$/gu;
+  return [
+    ...new Set(
+      [decoded, ...(decoded.match(/[^\s<>"'(),;:/?=&]+@[^\s<>"'(),;:/?=&]+/g) ?? [])]
+        .map((email) => email.replace(edge, ""))
+        .filter((email) => email.includes("@")),
+    ),
+  ];
+}
 const mappedEmail = (table: string, column: string) =>
   (table === "egghead_User" && column === "email") ||
   (table === "egghead_Account" && ["email", "providerAccountId", "fields"].includes(column));
@@ -103,6 +114,7 @@ export async function discover(
     requiredHashes?: string[];
   } = {},
 ): Promise<Discovery> {
+  columns = columns.filter((column) => column.table.startsWith("egghead_"));
   const result: Discovery = {
     matches: new Map(),
     tombstones: [],
@@ -169,11 +181,9 @@ export async function discover(
             for (const value of values)
               for (const hmac of references.get(value) ?? [])
                 hit(hmac, table, row, column, "reference");
-            const emails = values.flatMap((s) =>
-              [s].concat(s.match(/[^\s<>"'(),;:/?=&]+@[^\s<>"'(),;:/?=&]+/g) ?? []),
-            );
+            const emails = values.flatMap(extractEmails);
             await sequence([...new Set(emails.filter((s) => s.includes("@")))], async (email) => {
-              const normalized = normalizeSuppressionEmail(email.replace(/[.,!?;:)\]}]+$/u, ""));
+              const normalized = normalizeSuppressionEmail(email);
               const hmac = cache.get(normalized) ?? (await suppressionHmac(normalized, key));
               if (cache.size > 10000) cache.clear();
               cache.set(normalized, hmac);
@@ -309,7 +319,8 @@ export async function targeted(input: {
   lock?: boolean;
   deadlineAt?: number;
 }): Promise<Snapshot> {
-  const { db, columns, id, match, discovery, lock } = input;
+  const { db, columns: allColumns, id, match, discovery, lock } = input;
+  const columns = allColumns.filter((column) => column.table.startsWith("egghead_"));
   const readDeadline = input.deadlineAt ?? performance.now() + 10000;
   const data: Snapshot = {};
   const seen = new Set<string>();
@@ -361,6 +372,8 @@ export async function targeted(input: {
   data["egghead_User"] = [];
   await read("egghead_ErasureSuppression", "hmac", [match.hmac]);
   await read("egghead_User", "id", [id]);
+  // Match the grant writer: financial ownership locks precede grant locks.
+  await read("egghead_MerchantCustomer", "userId", [id]);
   await sequence(
     [...policyTables].filter((table) => table !== "egghead_User"),
     async (table) => {

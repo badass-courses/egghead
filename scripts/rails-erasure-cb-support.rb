@@ -16,7 +16,7 @@ module ErasureCbSupport
   def self.seal(payload, key)
     cipher = OpenSSL::Cipher.new('aes-256-gcm')
     cipher.encrypt
-    cipher.key = OpenSSL::KDF.hkdf(key, salt: 'egghead-erasure-cb-v1', info: 'private-target-plan', length: 32, hash: 'SHA256')
+    cipher.key = OpenSSL::KDF.hkdf(key, salt: 'egghead-erasure-cb-v1', info: 'rails-evidence-v2', length: 32, hash: 'SHA256')
     iv = OpenSSL::Random.random_bytes(12)
     cipher.iv = iv
     cipher.auth_data = ''

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
-import { readStripe, type BillingIdentity } from "./erasure-cb-stripe";
+import { readStripe, createGuestLedger, type BillingIdentity } from "./erasure-cb-stripe";
 import { openPlan, sealPlan } from "./erasure-cb-pass";
 import { sha, publicReceipt, type Candidate } from "./erasure-cb-model";
 import { purchaseSchema } from "@coursebuilder/core/schemas";
@@ -45,8 +45,11 @@ void test("candidate-scoped GETs, subscriptions use creation only, charges and f
     assert.equal(init?.method, "GET");
     assert.equal(init.redirect, "error");
     calls.push(url.pathname);
-    if (url.pathname === "/v1/customers") {
-      assert.equal(url.searchParams.get("email"), "erase@example.invalid");
+    if (url.pathname === "/v1/customers/search") {
+      assert.equal(
+        url.searchParams.get("query"),
+        "email:" + JSON.stringify("erase@example.invalid"),
+      );
       return Response.json({ data: [], has_more: false });
     }
     if (url.pathname === "/v1/subscriptions")
@@ -170,11 +173,12 @@ void test("customer/subscription/charge pagination and exhausted 429 retries are
   const http: typeof fetch = async (request) => {
     calls++;
     const url = new URL(request instanceof Request ? request.url : request),
-      cursor = url.searchParams.get("starting_after");
-    if (url.pathname === "/v1/customers")
+      cursor = url.searchParams.get("starting_after") ?? url.searchParams.get("page");
+    if (url.pathname === "/v1/customers/search")
       return Response.json({
         data: cursor ? [] : [{ id: "cus_pages", email: "erase@example.invalid" }],
         has_more: !cursor,
+        next_page: cursor ? null : "customer-next",
       });
     if (url.pathname === "/v1/subscriptions")
       return Response.json({
@@ -218,7 +222,7 @@ void test("customer/subscription/charge pagination and exhausted 429 retries are
     }),
     /STRIPE_RATE_LIMIT_RETRIES_EXHAUSTED/,
   );
-  assert.equal(attempts, 5);
+  assert.equal(attempts, 15); // bounded retries for guest, case-insensitive search, then list fallback
 });
 void test("shared paid-charge observations stay per user but the public aggregate counts unique charges", async () => {
   const target = await identity(),
@@ -341,6 +345,136 @@ void test("customer-less paid charges are matched by normalized billing email; u
   });
   assert.deepEqual(unchecked.get(target.id)?.coverageGaps, ["GUEST_CHARGES_UNCHECKED"]);
 });
+void test("one guest history scan is reused; per-user refreshes use inclusive cursor deltas and global unattributed counts", async () => {
+  const target = await identity();
+  target.customerIds = [];
+  const other = {
+    ...target,
+    id: "other",
+    emails: ["other@example.invalid"],
+    hmac: await suppressionHmac("other@example.invalid", key),
+  };
+  const ledger = createGuestLedger(),
+    windows: number[] = [];
+  const now = Math.floor(Date.now() / 1000);
+  const http: typeof fetch = (raw) => {
+    const url = new URL(raw instanceof Request ? raw.url : raw);
+    if (url.pathname === "/v1/charges" && !url.searchParams.has("customer")) {
+      windows.push(Number(url.searchParams.get("created[gte]")));
+      return Promise.resolve(
+        Response.json({
+          data:
+            windows.length === 1
+              ? [
+                  {
+                    id: "ch_unattributed",
+                    customer: null,
+                    created: now - 100,
+                    paid: true,
+                    refunded: false,
+                  },
+                ]
+              : [
+                  {
+                    id: "ch_late",
+                    customer: null,
+                    billing_details: { email: "OTHER@EXAMPLE.INVALID" },
+                    created: now,
+                    paid: true,
+                    refunded: false,
+                  },
+                ],
+          has_more: false,
+        }),
+      );
+    }
+    return Promise.resolve(Response.json({ data: [], has_more: false }));
+  };
+  const input = {
+    key: "synthetic",
+    hmacKey: key,
+    identities: [target, other],
+    asOf: Date.now(),
+    http,
+    onFault: () => {},
+    guestLedger: ledger,
+  };
+  const initial = await readStripe(input);
+  assert.deepEqual(initial.get(target.id)?.coverageGaps, []);
+  assert.equal(ledger.unattributedPaidCharges, 1);
+  assert.equal(ledger.state.kind, "ready");
+  const cursor = ledger.state.kind === "ready" ? ledger.state.cursorSeconds : 0;
+  await readStripe({ ...input, identities: [target] });
+  const fresh = await readStripe({ ...input, identities: [other] });
+  assert.equal(ledger.fullScans, 1);
+  assert.equal(ledger.deltaScans, 2);
+  assert.equal(windows[1], cursor);
+  assert.ok((windows[2] ?? 0) >= cursor);
+  assert.equal(ledger.unattributedPaidCharges, 1);
+  assert.deepEqual(fresh.get(other.id)?.coverageGaps, ["CHARGE_ORIGIN_UNRESOLVED"]);
+  assert.equal(ledger.matches.get(other.id)?.length, 1);
+});
+void test("case-insensitive customer search finds mixed-case live billing, rejects false positives and gaps failed search", async () => {
+  const target = await identity();
+  target.customerIds = [];
+  const seen: string[] = [];
+  const http: typeof fetch = (raw) => {
+    const url = new URL(raw instanceof Request ? raw.url : raw);
+    seen.push(url.pathname);
+    if (url.pathname === "/v1/customers/search") {
+      assert.equal(url.searchParams.get("query"), "email:" + JSON.stringify(target.emails[0]));
+      return Promise.resolve(
+        Response.json({
+          data: [
+            { id: "cus_case", email: "ERASE@Example.INVALID" },
+            { id: "cus_other", email: "noterase@example.invalid" },
+          ],
+          has_more: false,
+        }),
+      );
+    }
+    if (url.pathname === "/v1/subscriptions") {
+      assert.equal(url.searchParams.get("customer"), "cus_case");
+      return Promise.resolve(
+        Response.json({
+          data: [{ id: "sub_case", created: 100, status: "active" }],
+          has_more: false,
+        }),
+      );
+    }
+    return Promise.resolve(Response.json({ data: [], has_more: false }));
+  };
+  const state = await readStripe({
+    key: "synthetic",
+    hmacKey: key,
+    identities: [target],
+    asOf: Date.now(),
+    http,
+    onFault: () => {},
+  });
+  assert.equal(state.get(target.id)?.live, 1);
+  assert.deepEqual(state.get(target.id)?.coverageGaps, []);
+  assert.equal(seen.includes("/v1/customers"), false);
+  const unsupported: typeof fetch = (raw) => {
+    const url = new URL(raw instanceof Request ? raw.url : raw);
+    if (url.pathname === "/v1/customers/search")
+      assert.equal(url.searchParams.get("query"), "email:" + JSON.stringify(target.emails[0]));
+    return Promise.resolve(
+      url.pathname === "/v1/customers/search"
+        ? new Response("", { status: 403 })
+        : Response.json({ data: [], has_more: false }),
+    );
+  };
+  const fallback = await readStripe({
+    key: "synthetic",
+    hmacKey: key,
+    identities: [target],
+    asOf: Date.now(),
+    http: unsupported,
+    onFault: () => {},
+  });
+  assert.deepEqual(fallback.get(target.id)?.coverageGaps, ["STRIPE_EMAIL_SEARCH_UNCHECKED"]);
+});
 void test("receipt SHA is standard and encrypted targets authenticate", () => {
   assert.equal(sha("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
   const payload = { targets: [{ id: "synthetic-id", hmac: "synthetic-hmac" }] };
@@ -348,4 +482,9 @@ void test("receipt SHA is standard and encrypted targets authenticate", () => {
   assert.deepEqual(openPlan(bytes, key), payload);
   assert.equal(bytes.includes("synthetic-id"), false);
   assert.throws(() => openPlan(bytes, "wrong-key"));
+  assert.throws(() => openPlan(bytes, key, "rails-evidence"));
+  const rails = sealPlan(payload, key, "rails-evidence");
+  assert.throws(() => openPlan(rails, key));
+  assert.deepEqual(openPlan(rails, key, "rails-evidence"), payload);
+  assert.equal(sha({ b: 2, a: 1 }), sha({ a: 1, b: 2 }));
 });

@@ -58,10 +58,10 @@ void test("actual Ruby exporter runs read-only model fixture and Node opens its 
   assert.equal(result.stderr, "");
   assert.equal(result.stdout.includes("example.invalid"), false);
   const fresh = railsEvidenceSchema.parse(
-    openPlan(await readFile(env.ERASURE_RAILS_EVIDENCE_OUT, "utf8"), vectors.key),
+    openPlan(await readFile(env.ERASURE_RAILS_EVIDENCE_OUT, "utf8"), vectors.key, "rails-evidence"),
   );
   const committed = railsEvidenceSchema.parse(
-    openPlan(await readFile(file("ruby-sealed.json"), "utf8"), vectors.key),
+    openPlan(await readFile(file("ruby-sealed.json"), "utf8"), vectors.key, "rails-evidence"),
   );
   assert.deepEqual(fresh.facts, committed.facts);
   assert.equal(committed.candidateSha256, fresh.candidateSha256);

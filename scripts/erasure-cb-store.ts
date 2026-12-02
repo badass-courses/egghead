@@ -19,7 +19,10 @@ export function identifier(name: string): string {
   if (!/^[A-Za-z0-9_]+$/.test(name)) throw new Error("unsafe identifier");
   return `\`${name}\``;
 }
-export async function connect(raw: string): Promise<Db> {
+export async function connect(
+  raw: string,
+  mode: "read-only" | "read-write" = "read-write",
+): Promise<Db> {
   const url = new URL(raw);
   if (
     !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) &&
@@ -43,8 +46,14 @@ export async function connect(raw: string): Promise<Db> {
     bigNumberStrings: true,
     ...(url.hostname.endsWith(".psdb.cloud") ? { ssl: { rejectUnauthorized: true } } : {}),
   });
-  await db.query("SET time_zone = '+00:00'");
-  return db;
+  try {
+    await db.query("SET time_zone = '+00:00'");
+    if (mode === "read-only") await db.query("SET SESSION TRANSACTION READ ONLY");
+    return db;
+  } catch (error) {
+    await db.end().catch(() => undefined);
+    throw error;
+  }
 }
 export function deadlineTimeout(deadlineAt: number | undefined, code: string): number {
   if (deadlineAt === undefined) return 5000;
@@ -61,13 +70,24 @@ export async function queryRows(
   return resultRows.parse(await db.query({ sql, timeout }, values))[0];
 }
 type CellValues = (string | number | boolean | null)[];
+export async function ignoredTables(db: Db): Promise<string[]> {
+  return (
+    await queryRows(
+      db,
+      "SELECT TABLE_NAME AS name FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() ORDER BY TABLE_NAME",
+    )
+  )
+    .map((row) => z.string().parse(row["name"]))
+    .filter((name) => !name.startsWith("egghead_"));
+}
 export async function inventory(db: Db): Promise<Column[]> {
   return metadataRows
     .parse(
       await db.query(
-        `SELECT TABLE_NAME AS \`table\`, COLUMN_NAME AS \`column\`, DATA_TYPE AS dataType, (COLUMN_KEY = 'PRI') AS \`primary\` FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME, ORDINAL_POSITION`,
+        `SELECT TABLE_NAME AS \`table\`, COLUMN_NAME AS \`column\`, DATA_TYPE AS dataType, (COLUMN_KEY = 'PRI') AS \`primary\` FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND LEFT(TABLE_NAME,8) = 'egghead_' ORDER BY TABLE_NAME, ORDINAL_POSITION`,
       ),
     )[0]
+    .filter((row) => row.table.startsWith("egghead_"))
     .map((r) => ({
       table: r.table,
       column: r.column,

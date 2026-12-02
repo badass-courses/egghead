@@ -24,6 +24,7 @@ import {
   identifier,
   deadlineTimeout,
   inventory,
+  ignoredTables,
   mutate,
   verifyChange,
   queryRows,
@@ -38,7 +39,12 @@ import {
   lockPrimaryRows,
   type Discovery,
 } from "./erasure-cb-reads";
-import { readStripe, type BillingIdentity, type BillingFault } from "./erasure-cb-stripe";
+import {
+  readStripe,
+  createGuestLedger,
+  type BillingIdentity,
+  type BillingFault,
+} from "./erasure-cb-stripe";
 import { sequence } from "./erasure-cb-sequence";
 import {
   backupSchema,
@@ -61,9 +67,10 @@ const groupSchema = z.enum([
   "charged after erasure",
 ]);
 const receiptSchema = z.object({
-  version: z.literal(4),
+  version: z.literal(5),
   mode: z.literal("dry-run"),
   asOf: z.iso.datetime(),
+  creationExceptionSha256: z.string().nullable(),
   source: z.string(),
   schema: z.string(),
   railsEvidenceSha256: z.string(),
@@ -93,14 +100,22 @@ const pinnedPlanSchema = z.object({
     }),
   ),
 });
-function cipherKey(key: string) {
+import { ERASURE_SENTINEL_EMAIL } from "@egghead/core/erasure-sentinel";
+type SealedPurpose = "plan" | "rails-evidence";
+function cipherKey(key: string, purpose: SealedPurpose) {
   return new Uint8Array(
-    hkdfSync("sha256", key, "egghead-erasure-cb-v1", "private-target-plan", 32),
+    hkdfSync(
+      "sha256",
+      key,
+      "egghead-erasure-cb-v1",
+      purpose === "plan" ? "private-target-plan-v2" : "rails-evidence-v2",
+      32,
+    ),
   );
 }
-export function sealPlan(value: unknown, key: string): string {
+export function sealPlan(value: unknown, key: string, purpose: SealedPurpose = "plan"): string {
   const iv = randomBytes(12),
-    cipher = createCipheriv("aes-256-gcm", cipherKey(key), iv);
+    cipher = createCipheriv("aes-256-gcm", cipherKey(key, purpose), iv);
   const ciphertext = Buffer.concat([cipher.update(JSON.stringify(value)), cipher.final()]);
   return JSON.stringify({
     iv: iv.toString("hex"),
@@ -108,9 +123,13 @@ export function sealPlan(value: unknown, key: string): string {
     ciphertext: ciphertext.toString("hex"),
   });
 }
-export function openPlan(value: string, key: string): unknown {
+export function openPlan(value: string, key: string, purpose: SealedPurpose = "plan"): unknown {
   const sealed = sealedSchema.parse(JSON.parse(value));
-  const decipher = createDecipheriv("aes-256-gcm", cipherKey(key), Buffer.from(sealed.iv, "hex"));
+  const decipher = createDecipheriv(
+    "aes-256-gcm",
+    cipherKey(key, purpose),
+    Buffer.from(sealed.iv, "hex"),
+  );
   decipher.setAuthTag(Buffer.from(sealed.tag, "hex"));
   return JSON.parse(
     Buffer.concat([
@@ -268,7 +287,7 @@ export async function inspectSentinel(
   if (
     row &&
     (row["id"] !== TOMBSTONE ||
-      row["email"] !== "erased@users.invalid" ||
+      row["email"] !== ERASURE_SENTINEL_EMAIL ||
       row["name"] !== "Erased" ||
       row["role"] !== "user" ||
       row["fields"] !== "{}")
@@ -314,7 +333,7 @@ async function sentinel(
         sql: "INSERT INTO egghead_User (id,email,name,role,fields,createdAt) VALUES (?, ?, 'Erased', 'user', '{}', '1970-01-01 00:00:01')",
         timeout: deadlineTimeout(deadlineAt, "TRANSACTION_WRITE_BUDGET_EXCEEDED"),
       },
-      [TOMBSTONE, "erased@users.invalid"],
+      [TOMBSTONE, ERASURE_SENTINEL_EMAIL],
     );
     return "created";
   }
@@ -325,12 +344,16 @@ export type CliDependencies = {
   wait?: (ms: number) => Promise<void>;
   beforeTransaction?: (candidate: Candidate, db: Db) => Promise<void>;
   emit?: (value: unknown) => void;
+  monotonicNow?: () => number;
+  commit?: (db: Db, timeout: number) => Promise<void>;
+  rollback?: (db: Db) => Promise<void>;
 };
 export async function runCli(
   argv: string[],
   env: NodeJS.ProcessEnv,
   deps: CliDependencies = {},
 ): Promise<number> {
+  const monotonicNow = deps.monotonicNow ?? performance.now.bind(performance);
   const emit = deps.emit ?? ((value: unknown) => console.log(JSON.stringify(value)));
   const args = parseArgs({
     args: argv,
@@ -347,6 +370,8 @@ export async function runCli(
       "backup-proof": { type: "string" },
       "backup-sha": { type: "string" },
       out: { type: "string" },
+      "creation-exceptions": { type: "string" },
+      "creation-exceptions-sha": { type: "string" },
     },
   }).values;
   if (args.apply && env["EGGHEAD_ERASURE_OPERATOR"] !== "Lockjaw")
@@ -380,7 +405,9 @@ export async function runCli(
   const railsBytes = args["rails-evidence"]
     ? await pinnedFile(args["rails-evidence"], args["rails-sha"], "RAILS_EVIDENCE_PIN_REQUIRED")
     : null;
-  const railsFile = railsBytes ? railsEvidenceSchema.parse(openPlan(railsBytes, key)) : null;
+  const railsFile = railsBytes
+    ? railsEvidenceSchema.parse(openPlan(railsBytes, key, "rails-evidence"))
+    : null;
   if (pinned && railsFile?.erasureAuthoritySha256 !== pinned.erasureAuthoritySha256)
     refuse("ERASURE_AUTHORITY_CHANGED");
   if (railsFile) {
@@ -394,12 +421,33 @@ export async function runCli(
       owners.add(row.hmac);
       references.set(id, owners);
     }
-  const db = await connect(raw);
+  const exceptionBytes =
+    args["creation-exceptions"] || args["creation-exceptions-sha"]
+      ? await pinnedFile(
+          args["creation-exceptions"],
+          args["creation-exceptions-sha"],
+          "CREATION_EXCEPTION_PIN_REQUIRED",
+        )
+      : null;
+  const exceptions = exceptionBytes
+    ? z
+        .object({
+          version: z.literal(1),
+          approval: z.string().min(1),
+          subjects: z.array(z.string().regex(/^[a-f0-9]{16}$/)),
+        })
+        .parse(JSON.parse(exceptionBytes))
+    : null;
+  const creationExceptionSha256 = exceptionBytes ? sha(exceptionBytes) : null;
+  if (pinned && pinned.creationExceptionSha256 !== creationExceptionSha256)
+    refuse("CREATION_EXCEPTION_CHANGED");
+  const db = await connect(raw, args.apply ? "read-write" : "read-only");
   try {
     const columns = await inventory(db);
+    const ignoredTableNames = await ignoredTables(db);
     const ddl = await schemaSql(db, columns);
     const schema = sha(ddl);
-    const began = performance.now();
+    const began = monotonicNow();
     if (args["schema-file"] && sha(await readFile(args["schema-file"], "utf8")) !== schema)
       refuse("SCHEMA_MISMATCH");
     if (pinned && pinned.schema !== schema) refuse("SCHEMA_MISMATCH");
@@ -408,7 +456,7 @@ export async function runCli(
       references,
       ...(railsFile ? { expectedCandidateSha: railsFile.candidateSha256 } : {}),
     });
-    const scannedMs = performance.now() - began;
+    const scannedMs = monotonicNow() - began;
     const findings = findingsFor(discovery);
     const candidateBytes =
       JSON.stringify({
@@ -451,20 +499,28 @@ export async function runCli(
       targetById = new Map<string, Snapshot>();
     const timings: { prefix: string; subject: string; readMs: number; rows: number }[] = [];
     await sequence([...discovery.matches], async ([id, match]) => {
-      const start = performance.now();
+      const start = monotonicNow();
       const data = await targeted({ db, columns, id, match, discovery });
       targetData.push(data);
       targetById.set(id, data);
       timings.push({
         subject: keyed(id, key).slice(0, 16),
         prefix: match.hmac.slice(0, 16),
-        readMs: performance.now() - start,
+        readMs: monotonicNow() - start,
         rows: Object.values(data).reduce((n, rows) => n + rows.length, 0),
       });
     });
     const data = combine(targetData, columns);
-    const dates = temporalEvidence({ data, matches: discovery.matches, rails });
+    const dates = temporalEvidence({
+      data,
+      matches: discovery.matches,
+      rails,
+      key,
+      reviewedSubjects: new Set(exceptions?.subjects ?? []),
+    });
+    const guestLedger = createGuestLedger();
     const stripeInput = {
+      guestLedger,
       key: stripeKey,
       hmacKey: key,
       asOf,
@@ -474,8 +530,10 @@ export async function runCli(
     };
     const identities = billing(data, discovery, rails);
     // No Stripe call is made inside any database transaction, including dry runs.
+    const stripeBegan = monotonicNow();
     const stripe = await readStripe({ ...stripeInput, identities });
-    const planningStart = performance.now();
+    const stripeMs = monotonicNow() - stripeBegan;
+    const planningStart = monotonicNow();
     const pieces: Awaited<ReturnType<typeof buildPlan>>[] = [];
     await sequence([...discovery.matches], async ([id, match]) => {
       const snapshot = targetById.get(id);
@@ -519,7 +577,24 @@ export async function runCli(
     }
     if (pinned && auxiliarySentinel !== pinned.auxiliarySentinel) refuse("SENTINEL_STATE_DRIFT");
     const baseReceipt = publicReceipt({ plan, key, source, schema, asOf });
+    const projectedApplyMs =
+      scannedMs +
+      plan.candidates
+        .filter((candidate) => candidate.group === "delete")
+        .reduce(
+          (sum, candidate) =>
+            sum +
+            19500 +
+            2 * (guestLedger.customerReadMs.get(candidate.id) ?? 0) +
+            2 * guestLedger.maxPageMs,
+          0,
+        );
+    const availableWindowMs =
+      Math.min(Date.parse(sourceProof.expiresAt), Date.parse(sourceProof.verifiedAt) + 3600000) -
+      Date.now();
     const fullReceipt = {
+      projectedApplyMs,
+      availableWindowMs,
       ...baseReceipt,
       auxiliarySentinel,
       tables: {
@@ -533,7 +608,17 @@ export async function runCli(
             }
           : {}),
       },
-      version: 4,
+      version: 5,
+      creationExceptionSha256,
+      reviewedCreationSubjects: exceptions?.subjects.length ?? 0,
+      ignoredTables: ignoredTableNames,
+      stripeMs,
+      discoveryMs: scannedMs,
+      guestFullScans: guestLedger.fullScans,
+      guestFullScanMs: guestLedger.fullScanMs,
+      guestCursorSeconds:
+        guestLedger.state.kind === "ready" ? guestLedger.state.cursorSeconds : null,
+      unattributedPaidGuestCharges: guestLedger.unattributedPaidCharges,
       readyForApply:
         baseReceipt.groups.delete > 0 && !baseReceipt.blockers.length && !dates.codes.length,
       branch: sourceProof.branch,
@@ -544,7 +629,7 @@ export async function runCli(
       candidateSha256: candidateSha,
       dates,
       timings,
-      planningMs: performance.now() - planningStart,
+      planningMs: monotonicNow() - planningStart,
       payloadScanMs: scannedMs,
       scannedRows: discovery.scannedRows,
       attestationRemainingMs: Math.max(
@@ -554,6 +639,26 @@ export async function runCli(
       ),
       scanWindowWarning: scannedMs > 15 * 60000 ? "DISCOVERY_MAY_EXCEED_ATTESTATION_WINDOW" : null,
     };
+    if (projectedApplyMs > availableWindowMs) {
+      if (args.apply) refuse("APPLY_WINDOW_PROJECTION_EXCEEDED");
+      await writeFile(
+        out,
+        JSON.stringify({
+          ...fullReceipt,
+          readyForApply: false,
+          mode: "window-refused",
+          code: "APPLY_WINDOW_PROJECTION_EXCEEDED",
+        }) + "\n",
+        { flag: "wx", mode: 0o600 },
+      );
+      emit({
+        event: "window_refused",
+        code: "APPLY_WINDOW_PROJECTION_EXCEEDED",
+        projectedApplyMs,
+        availableWindowMs,
+      });
+      return 2;
+    }
     if (dates.codes.length) {
       if (args.apply) refuse(dates.codes[0] ?? "DATE_AUTHORITY_INVALID");
       await writeFile(
@@ -641,11 +746,21 @@ export async function runCli(
     );
     if (newest === null) refuse("PRODUCTION_LIVENESS_UNKNOWN");
     checkBackup(backup, sourceProof, now, newest);
+    if (
+      projectedApplyMs >
+      Math.min(availableWindowMs, Date.parse(backup.verifiedAt) + 3600000 - Date.now())
+    )
+      refuse("APPLY_WINDOW_PROJECTION_EXCEEDED");
     const journal = async (value: unknown) =>
       writeFile(out, JSON.stringify(value) + "\n", { flag: "a", mode: 0o600 });
     await writeFile(out, "", { flag: "wx", mode: 0o600 });
     await journal({
       event: "apply_started",
+      discoveryMs: scannedMs,
+      stripeMs,
+      projectedApplyMs,
+      guestCursorSeconds:
+        guestLedger.state.kind === "ready" ? guestLedger.state.cursorSeconds : null,
       receiptSha256: sha(pinnedBytes),
       sourceBranch: sourceProof.branch,
       sourceCredentialId: sourceProof.credentialId,
@@ -665,11 +780,13 @@ export async function runCli(
         try {
           const identity = identities.find((item) => item.id === candidate.id);
           if (!identity) refuse("BILLING_IDENTITY_MISSING");
+          const freshStripeStarted = monotonicNow();
           const freshStripe = await readStripe({ ...stripeInput, identities: [identity] });
+          const freshStripeMs = monotonicNow() - freshStripeStarted;
           if (deps.beforeTransaction) await deps.beforeTransaction(candidate, db);
           checkSource(sourceProof, raw, key, true, Date.now());
           checkBackup(backup, sourceProof, Date.now(), newest);
-          const start = performance.now();
+          const start = monotonicNow();
           await db.beginTransaction();
           state = "open";
           const match = discovery.matches.get(candidate.id);
@@ -703,7 +820,7 @@ export async function runCli(
             current.blockers.length
           )
             refuse("PER_USER_DELETE_DRIFT");
-          if (performance.now() - start > 10000) refuse("TRANSACTION_READ_BUDGET_EXCEEDED");
+          if (monotonicNow() - start > 10000) refuse("TRANSACTION_READ_BUDGET_EXCEEDED");
           const sentinelEffect = needsSentinel([observed])
             ? await sentinel(db, columns, start + 15000)
             : "not-needed";
@@ -711,16 +828,18 @@ export async function runCli(
             (a, b) => Number(a.table === "egghead_User") - Number(b.table === "egghead_User"),
           );
           await sequence(changes, async (change) => {
-            if (performance.now() - start > 15000) refuse("TRANSACTION_WRITE_BUDGET_EXCEEDED");
+            if (monotonicNow() - start > 15000) refuse("TRANSACTION_WRITE_BUDGET_EXCEEDED");
             await mutate(db, change, start + 15000);
           });
           await sequence(changes, (change) => verifyChange(db, change, start + 18000));
-          if (performance.now() - start > 18000) refuse("TRANSACTION_READBACK_BUDGET_EXCEEDED");
+          if (monotonicNow() - start > 18000) refuse("TRANSACTION_READBACK_BUDGET_EXCEEDED");
           state = "commit-requested";
-          await db.query({
-            sql: "COMMIT",
-            timeout: deadlineTimeout(start + 19500, "TRANSACTION_COMMIT_BUDGET_EXCEEDED"),
-          });
+          const commitTimeout = deadlineTimeout(
+            start + 19500,
+            "TRANSACTION_COMMIT_BUDGET_EXCEEDED",
+          );
+          if (deps.commit) await deps.commit(db, commitTimeout);
+          else await db.query({ sql: "COMMIT", timeout: commitTimeout });
           state = "commit-acknowledged";
           if (sentinelEffect === "created") sentinelInserts++;
           await journal({
@@ -729,7 +848,8 @@ export async function runCli(
             prefix: candidate.hmac.slice(0, 16),
             subject: keyed(candidate.id, key).slice(0, 16),
             rows: changes.length,
-            transactionMs: performance.now() - start,
+            transactionMs: monotonicNow() - start,
+            stripeMs: freshStripeMs,
           });
         } catch (error) {
           const code = errorCode(error);
@@ -753,7 +873,8 @@ export async function runCli(
           }
           if (rollbackNeeded) {
             try {
-              await db.rollback();
+              if (deps.rollback) await deps.rollback(db);
+              else await db.rollback();
             } catch {
               emit({ event: "rollback_failed", code, prefix: candidate.hmac.slice(0, 16) });
             }
@@ -768,7 +889,7 @@ export async function runCli(
           refuse("FINAL_USER_READBACK_FAILED");
         await sequence(candidate.changes, (change) => verifyChange(db, change));
       });
-      const rediscoveryStarted = performance.now();
+      const rediscoveryStarted = monotonicNow();
       const finalColumns = await inventory(db);
       if (sha(await schemaSql(db, finalColumns)) !== schema) refuse("FINAL_SCHEMA_DRIFT");
       const deletedHashes = new Set(deletePlan.candidates.map((candidate) => candidate.hmac));
@@ -780,7 +901,7 @@ export async function runCli(
       );
       await journal({
         event: "rediscovery",
-        scanMs: performance.now() - rediscoveryStarted,
+        scanMs: monotonicNow() - rediscoveryStarted,
         remainingEmailHits: leftovers.length,
         scanBlockers: remaining.blockers.length,
         remainingIdentityMatches: [...remaining.matches.values()].filter((match) =>
@@ -832,6 +953,11 @@ export async function runCli(
       await journal({
         event: "clean_readback",
         remainingDeleteUsers: 0,
+        guestFullScans: guestLedger.fullScans,
+        guestDeltaScans: guestLedger.deltaScans,
+        guestCursorSeconds:
+          guestLedger.state.kind === "ready" ? guestLedger.state.cursorSeconds : null,
+        unattributedPaidGuestCharges: guestLedger.unattributedPaidCharges,
         heldBillingChecked: heldStripe !== null,
         backupBranch: backup.branch,
         destroyAfter: new Date(Date.now() + 7 * 86400000).toISOString(),
