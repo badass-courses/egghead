@@ -11,6 +11,7 @@ import { catchUpGrantEvents } from "./catch-up";
 import { createTeamPeriodReader } from "./team-period";
 import { ACCESS_ENTITLEMENT_ROWS_SQL } from "../../access/evaluate";
 import { mapInOrder } from "./in-order";
+import { reconcileParkedGrant, StripeEventExpired } from "./reconcile-parked";
 import type { ShadowStripeReader } from "../shadow/stripe-reader";
 
 // Explicit-only Node suite, not a skipped Vitest test. Fresh local *_test DB:
@@ -58,24 +59,43 @@ async function scalar(sql: string, values: string[] = []) {
 function connection(
   onLock?: () => void,
   onMappingLock?: (phase: "attempt" | "held") => void | Promise<void>,
+  afterDiscovery?: () => void | Promise<void>,
 ): () => Promise<GrantConnection> {
   return async () => {
     const sql = await mysql.createConnection(options);
     await sql.execute("SET SESSION innodb_lock_wait_timeout = 1");
+    const lifecycle: { phase: "outside" | "transaction" } = { phase: "outside" };
     return {
       execute: async (statement, values) => {
         if (statement.includes("FOR UPDATE") && statement.includes("FROM egghead_Entitlement"))
           onLock?.();
         const mappingLock =
-          statement.includes("FOR UPDATE") && statement.includes("FROM egghead_MerchantCustomer");
+          statement.includes("WHERE id = ? FOR UPDATE") &&
+          statement.includes("FROM egghead_MerchantCustomer");
         if (mappingLock) await onMappingLock?.("attempt");
         const result = await sql.execute(statement, values);
         if (mappingLock) await onMappingLock?.("held");
+        if (
+          lifecycle.phase === "transaction" &&
+          statement.includes("FROM egghead_MerchantCustomer") &&
+          statement.includes("WHERE identifier IN") &&
+          !statement.includes("FOR UPDATE")
+        )
+          await afterDiscovery?.();
         return result;
       },
-      beginTransaction: () => sql.beginTransaction(),
-      commit: () => sql.commit(),
-      rollback: () => sql.rollback(),
+      beginTransaction: async () => {
+        await sql.beginTransaction();
+        lifecycle.phase = "transaction";
+      },
+      commit: async () => {
+        await sql.commit();
+        lifecycle.phase = "outside";
+      },
+      rollback: async () => {
+        await sql.rollback();
+        lifecycle.phase = "outside";
+      },
       end: () => sql.end(),
     };
   };
@@ -83,12 +103,13 @@ function connection(
 function store(
   onLock?: () => void,
   onMappingLock?: (phase: "attempt" | "held") => void | Promise<void>,
+  afterDiscovery?: () => void | Promise<void>,
 ) {
   return createMysqlGrantStore(
     testDatabaseUrl ?? "",
     decodeURIComponent(url.username),
     database ?? "",
-    connection(onLock, onMappingLock),
+    connection(onLock, onMappingLock, afterDiscovery),
   );
 }
 before(async () => {
@@ -372,7 +393,13 @@ void test(
       const response = await handleGrantRequest(
         request,
         "synthetic",
-        () => ({ store: store(), stripe, catalogue, log: () => {} }),
+        () => ({
+          store: store(),
+          stripe,
+          catalogue,
+          erasureSupportKey: "synthetic_key",
+          log: () => {},
+        }),
         now * 1000,
         true,
       );
@@ -469,6 +496,7 @@ void test("team zero-quantity renewal updates only eligible source members and o
       data: { object: { id: "in_synthetic", subscription: "sub_synthetic" } },
     },
     {
+      erasureSupportKey: "synthetic_key",
       store: store(),
       stripe: teamStripe,
       catalogue,
@@ -555,6 +583,7 @@ void test("team lineage preflight failure creates no transaction claim or date w
         data: { object: { id: "in_synthetic", subscription: "sub_synthetic" } },
       },
       {
+        erasureSupportKey: "synthetic_key",
         store: store(),
         stripe: teamStripe,
         catalogue,
@@ -600,6 +629,7 @@ void test("failure after real transactional work rolls back claim and changed da
         data: { object: { id: "in_synthetic", subscription: "sub_synthetic" } },
       },
       {
+        erasureSupportKey: "synthetic_key",
         store: {
           inspectParked: real.inspectParked.bind(real),
           unresolvedParkedCount: real.unresolvedParkedCount.bind(real),
@@ -729,6 +759,7 @@ void test(
       },
       {
         stripe,
+        erasureSupportKey: "synthetic_key",
         store: createMysqlGrantStore(
           testDatabaseUrl ?? "",
           decodeURIComponent(url.username),
@@ -964,6 +995,14 @@ void test("resolution appends atomically, preserves parked bytes and claims, cou
   const stored: unknown = JSON.parse(encoded);
   const safe = z
     .object({
+      outcome: z.literal("applied"),
+      evaluation: z
+        .object({
+          source: z.literal("event_get"),
+          effect: z.literal("applied"),
+          projectionReason: z.literal("rails-owner"),
+        })
+        .strict(),
       customerRef: z.string().regex(/^[a-f0-9]{24}$/),
       observedAt: z.number().int(),
       outcomes: z.array(
@@ -993,11 +1032,313 @@ void test("resolution appends atomically, preserves parked bytes and claims, cou
   await db().execute(ddl); // Idempotent/additive: no table changes or data loss on a repeated apply.
   assert.equal(await scalar("SELECT COUNT(*) AS n FROM GrantEventResolution"), 1);
 });
+async function parkedBytes() {
+  return JSON.stringify(
+    (
+      await db().execute("SELECT receipt FROM GrantEventReceipt WHERE stripeEventId = ?", [
+        renewalEvent.id,
+      ])
+    )[0],
+  );
+}
+async function resolutionOutcome() {
+  const [raw] = await db().execute(
+    "SELECT JSON_UNQUOTE(JSON_EXTRACT(receipt, '$.outcome')) AS outcome FROM GrantEventResolution WHERE stripeEventId = ?",
+    [renewalEvent.id],
+  );
+  return z.array(z.object({ outcome: z.enum(["applied", "noop", "expired"]) })).parse(raw)[0]
+    ?.outcome;
+}
+void test("a mapping inserted after transactional discovery is seen by the locking rediscovery and parks", async () => {
+  let inserted = 0;
+  const sqlStore = store(undefined, undefined, async () => {
+    inserted++;
+    await seedFinancialOwner("erased");
+  });
+  const result = await dispatchGrantEvent(
+    renewalEvent,
+    { store: sqlStore, stripe, catalogue, erasureSupportKey: "synthetic_key", log: () => {} },
+    now * 1000,
+  );
+  assert.equal(inserted, 1);
+  assert.ok(result.status === "complete" && result.receipt.parked);
+  assert.equal(
+    await scalar("SELECT UNIX_TIMESTAMP(expiresAt) + 0 AS n FROM egghead_Entitlement"),
+    now,
+  );
+  assert.equal(await scalar("SELECT COUNT(*) AS n FROM GrantEventClaim"), 1);
+  assert.equal(await sqlStore.unresolvedParkedCount(), 1);
+});
+void test("a membership-scoped organisation grant parks when its membership user is the sentinel", async () => {
+  await seedFinancialOwner();
+  await db().execute(
+    "INSERT INTO egghead_OrganizationMembership (id,userId,organizationId,fields) VALUES (?,?,?,?)",
+    ["member_erased", "erased", "org_synthetic", "{}"],
+  );
+  await db().execute(
+    "UPDATE egghead_Entitlement SET userId = NULL, organizationId = ?, organizationMembershipId = ?, metadata = ?",
+    ["org_synthetic", "member_erased", '{"quantity":2}'],
+  );
+  const result = await dispatchGrantEvent(
+    renewalEvent,
+    { store: store(), stripe, catalogue, erasureSupportKey: "synthetic_key", log: () => {} },
+    now * 1000,
+  );
+  assert.ok(result.status === "complete" && result.receipt.parked);
+  assert.equal(
+    await scalar("SELECT UNIX_TIMESTAMP(expiresAt) + 0 AS n FROM egghead_Entitlement"),
+    now,
+  );
+});
+void test("a fixture with no HMAC key at all parks a normal paid event with 2xx and no access write", async () => {
+  const sqlStore = store();
+  const dependencies = { store: sqlStore, stripe, catalogue, log: () => {} };
+  assert.equal(Object.hasOwn(dependencies, "erasureSupportKey"), false);
+  const body = JSON.stringify(renewalEvent),
+    secret = "synthetic";
+  const signature = createHmac("sha256", secret).update(`${now}.${body}`).digest("hex");
+  const response = await handleGrantRequest(
+    new Request("https://synthetic.invalid", {
+      method: "POST",
+      body,
+      headers: { "stripe-signature": `t=${now},v1=${signature}` },
+    }),
+    secret,
+    () => dependencies,
+    now * 1000,
+    true,
+  );
+  assert.equal(response.status, 200);
+  assert.equal(z.object({ status: z.string() }).parse(await response.json()).status, "parked");
+  assert.equal((await sqlStore.inspectParked(renewalEvent.id))?.parked.customerRef, "unavailable");
+  assert.equal(
+    await scalar("SELECT UNIX_TIMESTAMP(expiresAt) + 0 AS n FROM egghead_Entitlement"),
+    now,
+  );
+  assert.equal(await sqlStore.unresolvedParkedCount(), 1);
+});
+for (const failure of [
+  { errno: 1205, code: "ER_LOCK_WAIT_TIMEOUT" },
+  { errno: 1213, code: "ER_LOCK_DEADLOCK" },
+]) {
+  void test(`SQL ${failure.errno} after a real update rolls back and returns retryable HTTP 503, never parking`, async () => {
+    const connect = connection();
+    const failing = createMysqlGrantStore(
+      testDatabaseUrl ?? "",
+      decodeURIComponent(url.username),
+      database ?? "",
+      async () => {
+        const sql = await connect();
+        return {
+          ...sql,
+          execute: async (statement, values) => {
+            if (statement.includes("INTO GrantEventReceipt"))
+              throw Object.assign(new Error("Synthetic lock fault"), failure);
+            return sql.execute(statement, values);
+          },
+        };
+      },
+    );
+    const body = JSON.stringify(renewalEvent),
+      secret = "synthetic",
+      signature = createHmac("sha256", secret).update(`${now}.${body}`).digest("hex");
+    const response = await handleGrantRequest(
+      new Request("https://synthetic.invalid", {
+        method: "POST",
+        body,
+        headers: { "stripe-signature": `t=${now},v1=${signature}` },
+      }),
+      secret,
+      () => ({
+        store: failing,
+        stripe,
+        catalogue,
+        erasureSupportKey: "synthetic_key",
+        log: () => {},
+      }),
+      now * 1000,
+      true,
+    );
+    assert.equal(response.status, 503);
+    assert.equal(
+      await scalar("SELECT UNIX_TIMESTAMP(expiresAt) + 0 AS n FROM egghead_Entitlement"),
+      now,
+    );
+    await mapInOrder(
+      ["GrantEventClaim", "GrantEventReceipt", "GrantEventResolution"],
+      async (table) => assert.equal(await scalar(`SELECT COUNT(*) AS n FROM ${table}`), 0),
+    );
+  });
+}
+void test("no-op resolution records the fresh evaluation and catch-up agrees with unresolved health", async () => {
+  await seedFinancialOwner("erased");
+  const sqlStore = store(),
+    dependencies = {
+      store: sqlStore,
+      stripe,
+      catalogue,
+      erasureSupportKey: "synthetic_key",
+      log: () => {},
+    };
+  await dispatchGrantEvent(renewalEvent, dependencies, now * 1000);
+  const original = await parkedBytes();
+  await db().execute("UPDATE egghead_MerchantCustomer SET userId = ? WHERE id = ?", [
+    "user_synthetic",
+    "mc_synthetic",
+  ]);
+  const noOpStripe: ShadowStripeReader = {
+    ...stripe,
+    retrieve: async (resource, id) =>
+      resource === "customers"
+        ? { id, metadata: { egghead_owner: "cb", egghead_owner_timeline: "cb@0" } }
+        : stripe.retrieve(resource, id),
+    events: async function* () {
+      yield renewalEvent;
+    },
+  };
+  const current = { ...dependencies, stripe: noOpStripe };
+  await reconcileParkedGrant({
+    eventId: renewalEvent.id,
+    apply: true,
+    operator: "desk",
+    dependencies: current,
+    readEvent: async () => renewalEvent,
+    now: now * 1000 + 1000,
+  });
+  assert.equal(await resolutionOutcome(), "noop");
+  assert.equal(await sqlStore.unresolvedParkedCount(), 0);
+  assert.equal(await parkedBytes(), original);
+  assert.equal(
+    await scalar("SELECT UNIX_TIMESTAMP(expiresAt) + 0 AS n FROM egghead_Entitlement"),
+    now,
+  );
+  const caught = await catchUpGrantEvents({
+    mode: "apply",
+    approved: true,
+    configure: () => current,
+    stripe: noOpStripe,
+    from: now - 1,
+    to: now + 1,
+    now: now * 1000,
+  });
+  assert.deepEqual(caught.parked, []);
+  assert.equal(caught.duplicate, 1);
+});
+void test("expired event uses exact subject GET and current paid state in the same SQL projection", async () => {
+  await seedFinancialOwner("erased");
+  const sqlStore = store(),
+    dependencies = {
+      store: sqlStore,
+      stripe,
+      catalogue,
+      erasureSupportKey: "synthetic_key",
+      log: () => {},
+    };
+  await dispatchGrantEvent(renewalEvent, dependencies, now * 1000);
+  const original = await parkedBytes();
+  await db().execute("UPDATE egghead_MerchantCustomer SET userId = ? WHERE id = ?", [
+    "user_synthetic",
+    "mc_synthetic",
+  ]);
+  const current = now + 31 * 86400;
+  const live: ShadowStripeReader = {
+    ...stripe,
+    retrieve: async (resource, id) => {
+      if (resource === "subscriptions")
+        return {
+          id,
+          customer: "cus_synthetic",
+          status: "active",
+          current_period_start: current - 100,
+          current_period_end: current + 3600,
+          latest_invoice: "in_synthetic",
+          items: {
+            data: [{ quantity: 1, price: { id: "price_synthetic", product: "prod_synthetic" } }],
+          },
+        };
+      if (resource === "invoices")
+        return {
+          id,
+          subscription: "sub_synthetic",
+          status: "paid",
+          paid: true,
+          lines: {
+            data: [
+              {
+                type: "subscription",
+                subscription: "sub_synthetic",
+                period: { start: current - 100, end: current + 3600 },
+              },
+            ],
+          },
+        };
+      return stripe.retrieve(resource, id);
+    },
+  };
+  await reconcileParkedGrant({
+    eventId: renewalEvent.id,
+    apply: true,
+    operator: "desk",
+    dependencies: { ...dependencies, stripe: live },
+    readEvent: async () => {
+      throw new StripeEventExpired();
+    },
+    expiredSubject: { kind: "subscription", id: "sub_synthetic" },
+    readSubject: async () => ({ id: "sub_synthetic", customer: "cus_synthetic" }),
+    now: current * 1000,
+  });
+  assert.equal(await resolutionOutcome(), "expired");
+  assert.equal(await sqlStore.unresolvedParkedCount(), 0);
+  assert.equal(await parkedBytes(), original);
+  assert.equal(
+    await scalar("SELECT UNIX_TIMESTAMP(expiresAt) + 0 AS n FROM egghead_Entitlement"),
+    current + 3600,
+  );
+});
+void test("missing grant during reconciliation stays unresolved with grant_missing and never appends a resolution", async () => {
+  await seedFinancialOwner("erased");
+  const sqlStore = store(),
+    dependencies = {
+      store: sqlStore,
+      stripe,
+      catalogue,
+      erasureSupportKey: "synthetic_key",
+      log: () => {},
+    };
+  await dispatchGrantEvent(renewalEvent, dependencies, now * 1000);
+  const original = await parkedBytes();
+  await db().execute("UPDATE egghead_MerchantCustomer SET userId = ? WHERE id = ?", [
+    "user_synthetic",
+    "mc_synthetic",
+  ]);
+  await db().execute("DELETE FROM egghead_Entitlement");
+  await assert.rejects(
+    () =>
+      reconcileParkedGrant({
+        eventId: renewalEvent.id,
+        apply: true,
+        operator: "desk",
+        dependencies,
+        readEvent: async () => renewalEvent,
+        now: now * 1000 + 1000,
+      }),
+    { code: "grant_missing" },
+  );
+  assert.equal(await sqlStore.unresolvedParkedCount(), 1);
+  assert.equal(await scalar("SELECT COUNT(*) AS n FROM GrantEventResolution"), 0);
+  assert.equal(await parkedBytes(), original);
+});
 void test("catch-up apply uses the real dispatcher and SQL store; rerun is a duplicate", async () => {
   const input = {
     mode: "apply" as const,
     approved: true as const,
-    configure: () => ({ store: store(), stripe, catalogue, log: () => {} }),
+    configure: () => ({
+      store: store(),
+      stripe,
+      catalogue,
+      erasureSupportKey: "synthetic_key",
+      log: () => {},
+    }),
     stripe,
     from: now - 1,
     to: now + 1,

@@ -1,12 +1,17 @@
 "use server";
 
 import { headers } from "next/headers";
+import { eq } from "drizzle-orm";
+import { ErasureSentinelRefusal } from "@egghead/core/erasure-sentinel";
+import { getCheckoutCustomer } from "../subscriptions/checkout-customer";
+import { FixedMessageError } from "../subscriptions/alerts";
+import { merchantCustomer } from "../db/schema";
 import { assertCheckoutNotErasureSentinel } from "../subscriptions/erasure-sentinel";
 import { isEggheadFreeMode } from "../free-mode";
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { resolveCheckoutPrice } from "@coursebuilder/commerce/resolve-checkout-price";
-import { getCourseBuilderAdapter } from "../db/adapter";
+import { getCourseBuilderAdapter, getEggheadDatabase } from "../db/adapter";
 import { assertCommerceWritesAllowed, getEggheadRuntime } from "../db/local-docker";
 import { getCurrentUser } from "../coursebuilder/current-user";
 import { getSiteUrl } from "../coursebuilder/stripe-provider";
@@ -15,6 +20,16 @@ import { getWorkshopPayments, workshopCheckoutOrigin } from "./payments";
 import { canPurchaseWorkshop, workshopCheckoutIdempotencyKey } from "./checkout-contract";
 
 export async function startWorkshopCheckout(data: FormData) {
+  try {
+    return await createWorkshopCheckout(data);
+  } catch (error) {
+    if (error instanceof ErasureSentinelRefusal || error instanceof FixedMessageError)
+      redirect("/checkout/support");
+    throw error;
+  }
+}
+
+async function createWorkshopCheckout(data: FormData) {
   if (isEggheadFreeMode()) redirect("/courses");
   assertCommerceWritesAllowed();
   const input = z
@@ -39,16 +54,32 @@ export async function startWorkshopCheckout(data: FormData) {
     (await headers()).get("origin"),
     getEggheadRuntime(),
   );
-  const { stripePrice } = await resolveCheckoutPrice({
+  const adapter = getCourseBuilderAdapter();
+  const { stripePrice, merchantProduct } = await resolveCheckoutPrice({
     productId: offer.productId,
     priceId: offer.priceId,
-    adapter: getCourseBuilderAdapter(),
+    adapter,
     paymentsAdapter: services.payments,
   });
   if (stripePrice.recurring || stripePrice.livemode !== services.live)
     throw new Error("Expected a one-time Workshop price in the configured Stripe mode");
   const user = await getCurrentUser();
   await assertCheckoutNotErasureSentinel(user);
+  const customerId = user?.id
+    ? await getCheckoutCustomer({
+        user: { id: user.id, email: user.email ?? null },
+        emailPolicy: "optional",
+        merchantAccountId: merchantProduct.merchantAccountId,
+        live: services.live,
+        adapter,
+        customers: services.payments.stripe.customers,
+        findCustomerOwner: async (id) =>
+          (await getEggheadDatabase().query.merchantCustomer.findFirst({
+            columns: { userId: true },
+            where: eq(merchantCustomer.identifier, id),
+          })) ?? null,
+      })
+    : null;
   const metadata = {
     workshopId: workshop.id,
     productId: offer.productId,
@@ -66,8 +97,7 @@ export async function startWorkshopCheckout(data: FormData) {
     {
       mode: "payment",
       line_items: [{ price: stripePrice.id, quantity: 1 }],
-      customer_creation: "always",
-      ...(user?.email ? { customer_email: user.email } : {}),
+      ...(customerId ? { customer: customerId } : { customer_creation: "always" }),
       metadata,
       success_url: `${origin}${path}/thanks?session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: `${origin}${path}?cancelled=1`,

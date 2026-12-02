@@ -95,6 +95,7 @@ describe("GET-only imported-grant catch-up", () => {
     const stripe: ShadowStripeReader = { retrieve, events, subscriptions: async () => [] };
     const configure = vi.fn(
       (): GrantDependencies => ({
+        erasureSupportKey: "synthetic_configured_key",
         store,
         stripe,
         catalogue: { products: ["prod_synthetic"], prices: ["price_synthetic"] },

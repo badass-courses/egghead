@@ -1,4 +1,6 @@
-import { afterEach, expect, it, vi } from "vitest";
+import * as React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ErasureSentinelRefusal } from "@egghead/core/erasure-sentinel";
 const deps = vi.hoisted(() => ({
   user: vi.fn(),
@@ -10,8 +12,14 @@ const deps = vi.hoisted(() => ({
   offer: vi.fn(),
   payments: vi.fn(),
   price: vi.fn(),
+  product: vi.fn(),
 }));
 vi.mock("next/headers", () => ({ headers: async () => new Headers() }));
+vi.mock("next/navigation", () => ({
+  redirect: (path: string): never => {
+    throw new Error(`NEXT_REDIRECT:${path}`);
+  },
+}));
 vi.mock("../../src/db/adapter", () => ({
   getEggheadDatabase: deps.database,
   getCourseBuilderAdapter: deps.database,
@@ -25,7 +33,7 @@ vi.mock("../../src/subscriptions/write-policy", () => ({
 }));
 vi.mock("../../src/subscriptions/catalog", () => ({
   getMembershipServices: deps.services,
-  getActiveMembershipProduct: vi.fn(),
+  getActiveMembershipProduct: deps.product,
 }));
 vi.mock("../../src/subscriptions/personal-organization", () => ({
   ensurePersonalOrganization: deps.organization,
@@ -40,7 +48,7 @@ vi.mock("../../src/workshops/catalog", () => ({
 }));
 vi.mock("../../src/workshops/payments", () => ({
   getWorkshopPayments: deps.payments,
-  workshopCheckoutOrigin: vi.fn(),
+  workshopCheckoutOrigin: () => "https://synthetic.invalid",
 }));
 vi.mock("@coursebuilder/commerce/resolve-checkout-price", () => ({
   resolveCheckoutPrice: deps.price,
@@ -51,11 +59,84 @@ vi.mock("../../src/coursebuilder/stripe-provider", () => ({
 }));
 import { createMembershipCheckout } from "../../src/subscriptions/checkout";
 import { startWorkshopCheckout } from "../../src/workshops/checkout";
+import { startSubscriptionCheckout } from "../../src/app/pricing/actions";
+import CheckoutSupportPage from "../../src/app/checkout/support/page";
+import {
+  CHECKOUT_RESERVATION_FIELD,
+  readCheckoutReservation,
+} from "../../src/subscriptions/checkout-reservation";
+beforeEach(() => vi.resetAllMocks());
 afterEach(() => {
   vi.restoreAllMocks();
   vi.clearAllMocks();
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
 });
+function workshopFixture(kind: "sentinel" | "returned" | "fresh" | "live" | "guest") {
+  const actor = { id: "new_person", email: "person@example.test" };
+  const customer = {
+    id: "cus_synthetic",
+    email: actor.email,
+    livemode: false,
+    metadata: { userId: actor.id, egghead_owner: "cb", egghead_owner_timeline: "cb@0" },
+  };
+  const mapping = {
+    id: "mc_synthetic",
+    userId: actor.id,
+    identifier: customer.id,
+    merchantAccountId: "ma_synthetic",
+    status: 1,
+    createdAt: null,
+  };
+  const create = vi.fn(async (_input: unknown) => customer),
+    retrieve = vi.fn(async (_id: string) => customer),
+    update = vi.fn();
+  const save = vi.fn(async () => mapping);
+  const ownMapping = vi.fn(async () => (kind === "sentinel" || kind === "live" ? mapping : null));
+  const lookup = vi.fn(async () =>
+    kind === "sentinel" || kind === "returned"
+      ? { userId: "erased" }
+      : kind === "live"
+        ? { userId: actor.id }
+        : null,
+  );
+  const session = vi.fn(async (_input: unknown) => ({
+    url: "https://checkout.synthetic.invalid/session",
+    livemode: false,
+  }));
+  deps.database.mockReturnValue({
+    getMerchantCustomerForUserId: ownMapping,
+    createMerchantCustomer: save,
+    query: { merchantCustomer: { findFirst: lookup } },
+  });
+  deps.user.mockResolvedValue(kind === "guest" ? null : actor);
+  deps.workshop.mockResolvedValue({
+    id: "synthetic",
+    fields: {
+      state: "published",
+      startsAt: new Date(Date.now() + 86400000).toISOString(),
+      title: "Synthetic",
+    },
+  });
+  deps.offer.mockResolvedValue({ productId: "synthetic", priceId: "synthetic" });
+  deps.payments.mockReturnValue({
+    live: false,
+    payments: {
+      stripe: {
+        customers: { create, retrieve, update },
+        checkout: { sessions: { create: session } },
+      },
+    },
+  });
+  deps.price.mockResolvedValue({
+    stripePrice: { id: "price_synthetic", recurring: null, livemode: false, unit_amount: 100 },
+    merchantProduct: { merchantAccountId: "ma_synthetic" },
+  });
+  const form = new FormData();
+  form.set("workshopId", "synthetic");
+  form.set("requestId", "00000000-0000-4000-8000-000000000001");
+  return { form, create, retrieve, update, save, lookup, ownMapping, session };
+}
 it("membership checkout refuses the reserved user before organization, provider or database writes", async () => {
   const log = vi.spyOn(console, "error").mockImplementation(() => {});
   await expect(
@@ -108,7 +189,7 @@ it("valid workshop checkout refuses the reserved user before creating a provider
   data.set("workshopId", "synthetic");
   data.set("requestId", "00000000-0000-4000-8000-000000000001");
   const log = vi.spyOn(console, "error").mockImplementation(() => {});
-  await expect(startWorkshopCheckout(data)).rejects.toBeInstanceOf(ErasureSentinelRefusal);
+  await expect(startWorkshopCheckout(data)).rejects.toThrow("NEXT_REDIRECT:/checkout/support");
   expect(deps.workshop).toHaveBeenCalledOnce();
   expect(deps.price).toHaveBeenCalledOnce();
   expect(create).not.toHaveBeenCalled();
@@ -117,4 +198,144 @@ it("valid workshop checkout refuses the reserved user before creating a provider
     customerRef: null,
     retryable: false,
   });
+});
+it("membership server action redirects a sentinel refusal to the support page", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  deps.user.mockResolvedValue({ id: "erased", email: "erased@users.invalid" });
+  const form = new FormData();
+  form.set("productId", "synthetic");
+  form.set("priceId", "synthetic");
+  form.set("quantity", "1");
+  await expect(startSubscriptionCheckout(form)).rejects.toThrow("NEXT_REDIRECT:/checkout/support");
+  expect(deps.services).not.toHaveBeenCalled();
+});
+it("support page is plain human copy with no internal error or identity details", () => {
+  vi.stubGlobal("React", React);
+  const html = renderToStaticMarkup(React.createElement(CheckoutSupportPage));
+  expect(html).toContain("Contact support");
+  expect(html).toContain("mailto:support@egghead.io");
+  expect(html).not.toMatch(/erasure_|support_fault|customerRef|userId|cus_/);
+});
+it("workshop refuses a sentinel Stripe-id mapping before any provider call, even without an HMAC key", async () => {
+  vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  const f = workshopFixture("sentinel");
+  await expect(startWorkshopCheckout(f.form)).rejects.toThrow("NEXT_REDIRECT:/checkout/support");
+  expect(f.lookup).toHaveBeenCalledOnce();
+  expect(f.retrieve).not.toHaveBeenCalled();
+  expect(f.create).not.toHaveBeenCalled();
+  expect(f.update).not.toHaveBeenCalled();
+  expect(f.save).not.toHaveBeenCalled();
+  expect(f.session).not.toHaveBeenCalled();
+});
+it("workshop refuses a colliding returned customer id without writing a mapping or creating a session", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  const f = workshopFixture("returned");
+  await expect(startWorkshopCheckout(f.form)).rejects.toThrow("NEXT_REDIRECT:/checkout/support");
+  expect(f.create).toHaveBeenCalledOnce();
+  expect(f.save).not.toHaveBeenCalled();
+  expect(f.session).not.toHaveBeenCalled();
+});
+it.each(["fresh", "live"] as const)(
+  "workshop uses the shared customer boundary for a %s account",
+  async (kind) => {
+    const f = workshopFixture(kind);
+    await expect(startWorkshopCheckout(f.form)).rejects.toThrow(
+      "NEXT_REDIRECT:https://checkout.synthetic.invalid/session",
+    );
+    expect(f.session).toHaveBeenCalledOnce();
+    expect(f.session.mock.calls[0]?.[0]).toMatchObject({
+      customer: "cus_synthetic",
+      metadata: { userId: "new_person" },
+    });
+    expect(f.session.mock.calls[0]?.[0]).not.toHaveProperty("customer_creation");
+    expect(f.create).toHaveBeenCalledTimes(kind === "fresh" ? 1 : 0);
+    expect(f.retrieve).toHaveBeenCalledTimes(kind === "live" ? 1 : 0);
+  },
+);
+it("a signed-in Workshop buyer without account email still gets the shared identity guard and a fresh checkout", async () => {
+  const f = workshopFixture("fresh");
+  deps.user.mockResolvedValue({ id: "new_person", email: null });
+  await expect(startWorkshopCheckout(f.form)).rejects.toThrow(
+    "NEXT_REDIRECT:https://checkout.synthetic.invalid/session",
+  );
+  expect(f.create.mock.calls[0]?.[0]).not.toHaveProperty("email");
+  expect(f.save).toHaveBeenCalledOnce();
+  expect(f.session.mock.calls[0]?.[0]).toMatchObject({ customer: "cus_synthetic" });
+});
+it("membership mapping refusal releases its sessionless reservation before the support redirect", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://synthetic.invalid");
+  let fields: Record<string, unknown> = {},
+    writes = 0;
+  const transaction = {
+    select: () => ({ from: () => ({ where: () => ({ for: async () => [{ fields }] }) }) }),
+    update: () => ({
+      set: (change: { fields: Record<string, unknown> }) => ({
+        where: async () => {
+          fields = change.fields;
+          writes++;
+        },
+      }),
+    }),
+  };
+  const create = vi.fn();
+  const db = {
+    transaction: async (work: (tx: typeof transaction) => Promise<unknown>) => work(transaction),
+    query: {
+      merchantAccount: { findFirst: async () => ({ id: "ma_synthetic", status: 1 }) },
+      merchantCustomer: {
+        findFirst: async () => ({
+          id: "mc_synthetic",
+          userId: "erased",
+          merchantAccountId: "ma_synthetic",
+          identifier: "cus_synthetic",
+          status: 1,
+          createdAt: null,
+        }),
+      },
+    },
+  };
+  deps.database.mockReturnValue(db);
+  deps.services.mockReturnValue({
+    db,
+    configuration: { live: false },
+    adapter: { createMerchantCustomer: vi.fn() },
+    payments: {
+      stripe: {
+        customers: { create, retrieve: vi.fn(), update: vi.fn() },
+        checkout: { sessions: { create } },
+      },
+    },
+  });
+  deps.subscription.mockResolvedValue(null);
+  deps.product.mockResolvedValue({ id: "synthetic", prices: [{ id: "synthetic" }] });
+  deps.organization.mockResolvedValue({ organization: { id: "org_synthetic" } });
+  deps.price.mockResolvedValue({
+    stripePrice: { id: "price_synthetic", recurring: { interval: "month" }, livemode: false },
+    merchantProduct: { merchantAccountId: "ma_synthetic" },
+  });
+  await expect(
+    createMembershipCheckout({
+      user: { id: "person", email: "person@example.test" },
+      productId: "synthetic",
+      priceId: "synthetic",
+      quantity: 1,
+      country: "US",
+      requestOrigin: "https://synthetic.invalid",
+    }),
+  ).rejects.toBeInstanceOf(ErasureSentinelRefusal);
+  expect(writes).toBe(2);
+  expect(readCheckoutReservation(fields[CHECKOUT_RESERVATION_FIELD])).toBeNull();
+  expect(create).not.toHaveBeenCalled();
+});
+it("guest workshop checkout remains a new guest checkout, without searching or linking erased history", async () => {
+  const f = workshopFixture("guest");
+  await expect(startWorkshopCheckout(f.form)).rejects.toThrow(
+    "NEXT_REDIRECT:https://checkout.synthetic.invalid/session",
+  );
+  expect(f.session.mock.calls[0]?.[0]).toMatchObject({ customer_creation: "always" });
+  expect(f.ownMapping).not.toHaveBeenCalled();
+  expect(f.create).not.toHaveBeenCalled();
+  expect(f.lookup).not.toHaveBeenCalled();
 });

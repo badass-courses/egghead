@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { ErasureSentinelRefusal } from "@egghead/core/erasure-sentinel";
 import { assertCheckoutNotErasureSentinel } from "./erasure-sentinel";
 
 import { and, eq } from "drizzle-orm";
@@ -296,6 +297,12 @@ export async function createMembershipCheckout(input: {
     });
     checkoutRedirect = session.url;
   } catch (error) {
+    if (error instanceof ErasureSentinelRefusal) {
+      // This refusal happens before session creation; do not leave a buyer
+      // stuck behind a sessionless reservation after approved support repair.
+      await releaseSubscriptionCheckout(organization.id, checkoutReservation.token);
+      throw error;
+    }
     if (error instanceof CheckoutCustomerRefusedError) {
       console.warn("Subscription checkout refused for a customer CourseBuilder does not own", {
         reason: error.reason,

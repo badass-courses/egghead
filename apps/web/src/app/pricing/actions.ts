@@ -7,6 +7,7 @@ import { getCurrentUser } from "../../coursebuilder/current-user";
 import { safeErrorSummary } from "../../subscriptions/alerts";
 import { createMembershipCheckout } from "../../subscriptions/checkout";
 import { parseCheckoutSelection } from "../../subscriptions/checkout-selection";
+import { ErasureSentinelRefusal } from "@egghead/core/erasure-sentinel";
 
 export async function startSubscriptionCheckout(formData: FormData) {
   if (isEggheadFreeMode()) redirect("/courses");
@@ -26,6 +27,7 @@ export async function startSubscriptionCheckout(formData: FormData) {
         requestHeaders.get("x-vercel-ip-country") ?? requestHeaders.get("cf-ipcountry") ?? "US",
     });
   } catch (error) {
+    if (error instanceof ErasureSentinelRefusal) redirect("/checkout/support");
     // Log what failed without customer data, then send the buyer back to pricing.
     console.error("Subscription checkout could not start", safeErrorSummary(error));
     redirect("/pricing?error=checkout");

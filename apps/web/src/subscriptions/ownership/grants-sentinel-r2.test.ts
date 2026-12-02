@@ -9,15 +9,23 @@ vi.mock("next/server", () => ({ connection: async () => {} }));
 import { MemoryGrantStore, grantResolutionReceipt } from "../grants/store";
 import { dispatchGrantEvent, type GrantDependencies } from "../grants/handler";
 import { catchUpGrantEvents } from "../grants/catch-up";
-import { reconcileParkedGrant, runGrantReconcile } from "../grants/reconcile-parked";
+import {
+  reconcileParkedGrant,
+  runGrantReconcile,
+  StripeEventExpired,
+} from "../grants/reconcile-parked";
 import { readImportedGrants } from "../grants/read-snapshot";
-import { assertGrantWriterStartup, grantWriterReadiness } from "../grants/readiness";
+import { assertGrantWriterConfiguration, grantWriterReadiness } from "../grants/readiness";
 import * as configuration from "../grants/configuration";
 import * as waiver from "../grants/pause-waivers";
 import { GET } from "../../app/api/health/grants/route";
 import type { ShadowStripeReader } from "../shadow/stripe-reader";
 
 const now = 1800000000;
+const healthRequest = () =>
+  new Request("https://synthetic.invalid/api/health/grants", {
+    headers: { "x-egghead-grants-health": "synthetic_health_key" },
+  });
 const catalogue = { products: ["prod_synthetic"], prices: ["price_synthetic"] };
 const sub = (label: string, changes: Record<string, unknown> = {}) => ({
   id: `sub_${label}`,
@@ -100,6 +108,7 @@ function fixture() {
   return { erased, subscriptions, store, dependencies, stripe };
 }
 beforeEach(() => {
+  vi.stubEnv("EGGHEAD_GRANT_HEALTH_KEY", "synthetic_health_key");
   vi.spyOn(console, "error").mockImplementation(() => {});
 });
 afterEach(() => {
@@ -125,17 +134,36 @@ describe("reviewed sentinel boundaries", () => {
     expect(await catchUpGrantEvents(input)).toMatchObject({ duplicate: 2, parked: ["evt_a"] });
     expect(await f.store.unresolvedParkedCount()).toBe(1);
   });
+  it("an otherwise ordinary writer fixture with no HMAC key at all durably parks without extending access", async () => {
+    vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
+    const f = fixture();
+    f.erased.clear();
+    const dependencies: GrantDependencies = {
+      store: f.store,
+      stripe: f.stripe,
+      catalogue,
+      log: vi.fn(),
+    };
+    expect(Object.hasOwn(dependencies, "erasureSupportKey")).toBe(false);
+    const result = await dispatchGrantEvent(event("a"), dependencies, now * 1000);
+    expect(result).toMatchObject({
+      status: "complete",
+      receipt: { parked: { customerRef: "unavailable", code: "erasure_parked_paid_order" } },
+    });
+    expect(f.store.grants.get("grant_a")?.expiresAt).toBe(now + 10);
+    expect(await f.store.unresolvedParkedCount()).toBe(1);
+  });
   it("only the first durable parking contributes to the unique event health count", async () => {
     const f = fixture();
     await dispatchGrantEvent(event("a"), f.dependencies, now * 1000);
     await dispatchGrantEvent(event("a"), f.dependencies, now * 1000);
     expect(f.dependencies.log).toHaveBeenNthCalledWith(1, {
-      name: "subscription.grants.complete",
-      counts: { parked: 1 },
+      name: "subscription.grants.parked",
+      counts: { parked: 1, parked_duplicate: 0 },
     });
     expect(f.dependencies.log).toHaveBeenNthCalledWith(2, {
-      name: "subscription.grants.complete",
-      counts: { parked: 0 },
+      name: "subscription.grants.parked_duplicate",
+      counts: { parked: 0, parked_duplicate: 1 },
     });
     expect(await f.store.unresolvedParkedCount()).toBe(1);
   });
@@ -274,36 +302,39 @@ describe("reviewed sentinel boundaries", () => {
     expect(f.store.receipts.get("evt_a")?.parked).toBeDefined();
     expect(f.dependencies.readTeamPeriod).not.toHaveBeenCalled();
   });
-  it("snapshot parsing preserves a reserved sentinel row through the actual reader", async () => {
-    const end = vi.fn(async () => {});
-    const rows = await readImportedGrants(
-      "mysql://synthetic:synthetic@aws.connect.psdb.cloud/egghead",
-      async () => ({
-        execute: async () => [
-          [
-            {
-              id: "grant_synthetic",
-              sourceId: "1",
-              userId: "erased",
-              organizationId: null,
-              organizationMembershipId: null,
-              expiresAt: new Date(now * 1000),
-              deletedAt: null,
-              metadata: {},
-              membershipId: null,
-              membershipUserId: null,
-              membershipOrganizationId: null,
-              membershipFields: null,
-            },
+  it.each(["direct", "membership"])(
+    "snapshot parsing flags a sentinel %s beneficiary through the actual reader",
+    async (kind) => {
+      const end = vi.fn(async () => {});
+      const rows = await readImportedGrants(
+        "mysql://synthetic:synthetic@aws.connect.psdb.cloud/egghead",
+        async () => ({
+          execute: async () => [
+            [
+              {
+                id: "grant_synthetic",
+                sourceId: "1",
+                userId: kind === "direct" ? "erased" : null,
+                organizationId: kind === "membership" ? "org_synthetic" : null,
+                organizationMembershipId: kind === "membership" ? "member_synthetic" : null,
+                expiresAt: new Date(now * 1000),
+                deletedAt: null,
+                metadata: {},
+                membershipId: kind === "membership" ? "member_synthetic" : null,
+                membershipUserId: kind === "membership" ? "erased" : null,
+                membershipOrganizationId: kind === "membership" ? "org_synthetic" : null,
+                membershipFields: null,
+              },
+            ],
+            [],
           ],
-          [],
-        ],
-        end,
-      }),
-    );
-    expect(rows[0]?.erasureSentinel).toBe(true);
-    expect(end).toHaveBeenCalledOnce();
-  });
+          end,
+        }),
+      );
+      expect(rows[0]?.erasureSentinel).toBe(true);
+      expect(end).toHaveBeenCalledOnce();
+    },
+  );
 });
 describe("append-only parked reconciliation", () => {
   it("defaults to inspect, refuses unrepaired identity, then appends one resolution without changing the parked receipt", async () => {
@@ -363,11 +394,31 @@ describe("append-only parked reconciliation", () => {
     };
     const safe = grantResolutionReceipt(enriched, parked);
     expect(f.store.resolutions.get("evt_a")?.receipt).toEqual(safe);
-    expect(Object.keys(safe).toSorted()).toEqual(["customerRef", "observedAt", "outcomes"]);
+    expect(Object.keys(safe).toSorted()).toEqual([
+      "customerRef",
+      "evaluation",
+      "observedAt",
+      "outcome",
+      "outcomes",
+    ]);
+    expect(safe.outcome).toBe("applied");
+    expect(safe.evaluation).toEqual({
+      source: "event_get",
+      effect: "applied",
+      projectionReason: "rails-owner",
+    });
     expect(safe.customerRef).toMatch(/^[a-f0-9]{24}$/);
     for (const outcome of safe.outcomes)
       expect(Object.keys(outcome).toSorted()).toEqual(["after", "before", "reason"]);
-    const json = JSON.stringify(safe);
+    const expiredSafe = grantResolutionReceipt(enriched, parked, {
+      operator: "desk",
+      kind: "expired",
+      source: "subscription_get",
+      subjectRef: "a".repeat(24),
+      expectedCustomerId: "cus_sensitive",
+    });
+    expect(expiredSafe.evaluation).not.toHaveProperty("expectedCustomerId");
+    const json = JSON.stringify([safe, expiredSafe]);
     for (const forbidden of [
       "private@example.invalid",
       "synthetic_private_cb_user",
@@ -378,6 +429,7 @@ describe("append-only parked reconciliation", () => {
       "userId",
       "email",
       "beneficiary",
+      "cus_sensitive",
     ])
       expect(json).not.toContain(forbidden);
     expect(() => grantResolutionReceipt(enriched, undefined)).toThrow("opaque");
@@ -441,16 +493,311 @@ describe("append-only parked reconciliation", () => {
     expect(await f.store.unresolvedParkedCount()).toBe(1);
   });
 });
+describe("fresh no-op and expired parked resolution", () => {
+  it.each(["cb-owner", "status-ineligible"])(
+    "closes a freshly proved %s no-op, preserving the original receipt",
+    async (kind) => {
+      const f = fixture();
+      await dispatchGrantEvent(event("a"), f.dependencies, now * 1000);
+      const original = JSON.stringify(f.store.receipts.get("evt_a"));
+      f.erased.clear();
+      if (kind === "status-ineligible")
+        f.subscriptions.set("sub_a", sub("a", { status: "trialing" }));
+      else {
+        const retrieve = f.stripe.retrieve.bind(f.stripe);
+        f.stripe.retrieve = async (resource, id) =>
+          resource === "customers"
+            ? { id, metadata: { egghead_owner: "cb", egghead_owner_timeline: "cb@0" } }
+            : retrieve(resource, id);
+      }
+      expect(
+        await reconcileParkedGrant({
+          eventId: "evt_a",
+          apply: true,
+          operator: "desk",
+          dependencies: f.dependencies,
+          readEvent: async () => event("a"),
+          now: now * 1000 + 1000,
+        }),
+      ).toMatchObject({ mode: "resolved" });
+      expect(f.store.resolutions.get("evt_a")?.receipt).toMatchObject({
+        outcome: "noop",
+        evaluation: { source: "event_get", effect: "noop" },
+      });
+      expect(f.store.grants.get("grant_a")?.expiresAt).toBe(now + 10);
+      expect(JSON.stringify(f.store.receipts.get("evt_a"))).toBe(original);
+      expect(await f.store.unresolvedParkedCount()).toBe(0);
+      const caught = await catchUpGrantEvents({
+        mode: "apply",
+        approved: true,
+        configure: () => f.dependencies,
+        stripe: f.stripe,
+        from: now - 1,
+        to: now + 1,
+        now: now * 1000,
+      });
+      expect(caught.parked).not.toContain("evt_a");
+    },
+  );
+  it("missing existing grant stays parked and emits a keyed grant_missing support fault", async () => {
+    const f = fixture();
+    await dispatchGrantEvent(event("a"), f.dependencies, now * 1000);
+    const original = JSON.stringify(f.store.receipts.get("evt_a"));
+    f.erased.clear();
+    f.store.grants.delete("grant_a");
+    const log = vi.mocked(console.error);
+    log.mockClear();
+    await expect(
+      reconcileParkedGrant({
+        eventId: "evt_a",
+        apply: true,
+        operator: "desk",
+        dependencies: f.dependencies,
+        readEvent: async () => event("a"),
+        now: now * 1000 + 1000,
+      }),
+    ).rejects.toMatchObject({ code: "grant_missing" });
+    expect(JSON.parse(String(log.mock.calls[0]?.[0]))).toMatchObject({
+      event: "support_fault",
+      code: "grant_missing",
+      customerRef: expect.stringMatching(/^[a-f0-9]{24}$/),
+    });
+    expect(JSON.stringify(f.store.receipts.get("evt_a"))).toBe(original);
+    expect(f.store.resolutions.size).toBe(0);
+    expect(await f.store.unresolvedParkedCount()).toBe(1);
+  });
+  it.each(["subscription", "invoice"] as const)(
+    "expired event resolves from exact %s GET and current state, never old paid-through history",
+    async (kind) => {
+      const f = fixture();
+      await dispatchGrantEvent(event("a"), f.dependencies, now * 1000);
+      const original = JSON.stringify(f.store.receipts.get("evt_a"));
+      f.erased.clear();
+      const current = now + 31 * 86400;
+      f.subscriptions.set(
+        "sub_a",
+        sub("a", { current_period_start: current - 100, current_period_end: current + 1000 }),
+      );
+      const retrieve = f.stripe.retrieve.bind(f.stripe);
+      f.stripe.retrieve = async (resource, id) =>
+        resource === "invoices"
+          ? {
+              id,
+              subscription: "sub_a",
+              status: "paid",
+              paid: true,
+              lines: {
+                data: [
+                  {
+                    type: "subscription",
+                    subscription: "sub_a",
+                    period: { start: current - 100, end: current + 1000 },
+                  },
+                ],
+              },
+            }
+          : retrieve(resource, id);
+      const id = kind === "subscription" ? "sub_a" : "in_selected";
+      const readSubject = vi.fn(async () => ({ id, customer: "cus_a", subscription: "sub_a" }));
+      expect(
+        await reconcileParkedGrant({
+          eventId: "evt_a",
+          apply: true,
+          operator: "desk",
+          dependencies: f.dependencies,
+          readEvent: async () => {
+            throw new StripeEventExpired();
+          },
+          expiredSubject: { kind, id },
+          readSubject,
+          now: current * 1000,
+        }),
+      ).toMatchObject({ mode: "resolved" });
+      expect(readSubject).toHaveBeenCalledWith({ kind, id });
+      const receipt = f.store.resolutions.get("evt_a")?.receipt;
+      expect(receipt).toMatchObject({
+        outcome: "expired",
+        evaluation: {
+          effect: "applied",
+          source: kind === "subscription" ? "subscription_get" : "invoice_get",
+          subjectRef: expect.stringMatching(/^[a-f0-9]{24}$/),
+        },
+      });
+      expect(JSON.stringify(receipt)).not.toMatch(/sub_a|in_selected|cus_a|user_a/);
+      expect(f.store.grants.get("grant_a")?.expiresAt).toBe(current + 1000);
+      expect(JSON.stringify(f.store.receipts.get("evt_a"))).toBe(original);
+      expect(await f.store.unresolvedParkedCount()).toBe(0);
+    },
+  );
+  it.each(["wrong-customer", "wrong-id", "unavailable-reference", "subscription-customer-drift"])(
+    "expired %s never closes or writes access",
+    async (mode) => {
+      const f = fixture();
+      await dispatchGrantEvent(
+        event("a"),
+        mode === "unavailable-reference"
+          ? { ...f.dependencies, erasureSupportKey: undefined }
+          : f.dependencies,
+        now * 1000,
+      );
+      f.erased.clear();
+      if (mode === "subscription-customer-drift")
+        f.subscriptions.set("sub_a", sub("a", { customer: "cus_b" }));
+      const original = JSON.stringify(f.store.receipts.get("evt_a"));
+      await expect(
+        reconcileParkedGrant({
+          eventId: "evt_a",
+          apply: true,
+          operator: "desk",
+          dependencies: f.dependencies,
+          readEvent: async () => {
+            throw new StripeEventExpired();
+          },
+          expiredSubject: { kind: "subscription", id: "sub_a" },
+          readSubject: async () => ({
+            id: mode === "wrong-id" ? "sub_b" : "sub_a",
+            customer: mode === "wrong-customer" ? "cus_b" : "cus_a",
+          }),
+          now: (now + 31 * 86400) * 1000,
+        }),
+      ).rejects.toThrow();
+      expect(f.store.grants.get("grant_a")?.expiresAt).toBe(now + 10);
+      expect(f.store.resolutions.size).toBe(0);
+      expect(await f.store.unresolvedParkedCount()).toBe(1);
+      expect(JSON.stringify(f.store.receipts.get("evt_a"))).toBe(original);
+    },
+  );
+  it.each(["metadata-conflict", "deleted-customer"])(
+    "unresolved %s is never closed as a no-op",
+    async (mode) => {
+      const f = fixture();
+      await dispatchGrantEvent(event("a"), f.dependencies, now * 1000);
+      f.erased.clear();
+      const retrieve = f.stripe.retrieve.bind(f.stripe);
+      f.stripe.retrieve = async (resource, id) =>
+        resource === "customers"
+          ? {
+              id,
+              ...(mode === "deleted-customer"
+                ? { deleted: true, metadata: {} }
+                : { metadata: { site: "other" } }),
+            }
+          : retrieve(resource, id);
+      await expect(
+        reconcileParkedGrant({
+          eventId: "evt_a",
+          apply: true,
+          operator: "desk",
+          dependencies: f.dependencies,
+          readEvent: async () => event("a"),
+          now: now * 1000 + 1000,
+        }),
+      ).rejects.toMatchObject({ code: "grant_missing" });
+      expect(await f.store.unresolvedParkedCount()).toBe(1);
+      expect(f.store.resolutions.size).toBe(0);
+    },
+  );
+  it("expired binding is rechecked after locks even when the changed customer would project as a CB-owned no-op", async () => {
+    const f = fixture();
+    await dispatchGrantEvent(event("a"), f.dependencies, now * 1000);
+    f.erased.clear();
+    const retrieve = f.stripe.retrieve.bind(f.stripe);
+    let subscriptions = 0;
+    f.stripe.retrieve = async (resource, id) => {
+      if (resource === "subscriptions") {
+        subscriptions++;
+        return sub("a", subscriptions > 1 ? { customer: "cus_b" } : {});
+      }
+      if (resource === "customers" && id === "cus_b")
+        return { id, metadata: { egghead_owner: "cb", egghead_owner_timeline: "cb@0" } };
+      return retrieve(resource, id);
+    };
+    await expect(
+      reconcileParkedGrant({
+        eventId: "evt_a",
+        apply: true,
+        operator: "desk",
+        dependencies: f.dependencies,
+        readEvent: async () => {
+          throw new StripeEventExpired();
+        },
+        expiredSubject: { kind: "subscription", id: "sub_a" },
+        readSubject: async () => ({ id: "sub_a", customer: "cus_a" }),
+        now: now * 1000 + 1000,
+      }),
+    ).rejects.toThrow("binding");
+    expect(subscriptions).toBe(2);
+    expect(f.store.grants.get("grant_a")?.expiresAt).toBe(now + 10);
+    expect(await f.store.unresolvedParkedCount()).toBe(1);
+  });
+  it("an expired invoice without a subscription target stays parked with grant_missing", async () => {
+    const f = fixture();
+    await dispatchGrantEvent(event("a"), f.dependencies, now * 1000);
+    f.erased.clear();
+    await expect(
+      reconcileParkedGrant({
+        eventId: "evt_a",
+        apply: true,
+        operator: "desk",
+        dependencies: f.dependencies,
+        readEvent: async () => {
+          throw new StripeEventExpired();
+        },
+        expiredSubject: { kind: "invoice", id: "in_selected" },
+        readSubject: async () => ({ id: "in_selected", customer: "cus_a" }),
+        now: now * 1000 + 1000,
+      }),
+    ).rejects.toMatchObject({ code: "grant_missing" });
+    expect(await f.store.unresolvedParkedCount()).toBe(1);
+    expect(f.store.resolutions.size).toBe(0);
+  });
+  it.each([401, 503, 404])(
+    "CLI uses a GET-only subject fallback only for event status %s",
+    async (status) => {
+      const f = fixture();
+      await dispatchGrantEvent(event("a"), f.dependencies, now * 1000);
+      f.erased.clear();
+      vi.spyOn(configuration, "grantDependencies").mockReturnValue(f.dependencies);
+      const request = vi.fn<typeof fetch>(async (url) =>
+        (typeof url === "string" ? url : url instanceof URL ? url.href : url.url).includes(
+          "/events/",
+        )
+          ? new Response(null, { status })
+          : Response.json({ id: "sub_a", customer: "cus_a" }),
+      );
+      const operation = runGrantReconcile(
+        { STRIPE_SHADOW_READ_KEY: "synthetic", GRANT_RECONCILE_APPLY_APPROVED: "1" },
+        ["--event", "evt_a", "--apply", "--operator", "desk", "--expired-subscription", "sub_a"],
+        request,
+      );
+      if (status === 404) {
+        await expect(operation).resolves.toMatchObject({ mode: "resolved" });
+        expect(request).toHaveBeenCalledTimes(2);
+        expect(request.mock.calls[1]?.[0]).toBe("https://api.stripe.com/v1/subscriptions/sub_a");
+      } else {
+        await expect(operation).rejects.toThrow();
+        expect(request).toHaveBeenCalledOnce();
+        expect(await f.store.unresolvedParkedCount()).toBe(1);
+      }
+      for (const call of request.mock.calls) {
+        expect(call[1]).toMatchObject({ method: "GET", redirect: "error" });
+        expect(call[1]?.body).toBeUndefined();
+      }
+    },
+  );
+});
 describe("required key configuration and health", () => {
-  it("startup refuses an enabled writer without the key and never reports it ready", () => {
-    expect(() => assertGrantWriterStartup({ EGGHEAD_GRANT_WRITER_ENABLED: "1" })).toThrow(
+  it("operator configuration refuses a missing key and never reports readiness", () => {
+    expect(() => assertGrantWriterConfiguration({ EGGHEAD_GRANT_WRITER_ENABLED: "1" })).toThrow(
       "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY",
     );
     expect(grantWriterReadiness({ EGGHEAD_GRANT_WRITER_ENABLED: "1" })).toMatchObject({
       ready: false,
       reason: "erasure_support_key_missing",
     });
-    expect(() => assertGrantWriterStartup({ EGGHEAD_GRANT_WRITER_ENABLED: "0" })).not.toThrow();
+    expect(() =>
+      assertGrantWriterConfiguration({ EGGHEAD_GRANT_WRITER_ENABLED: "0" }),
+    ).not.toThrow();
   });
   it("actual configuration wires the named HMAC key, and refuses it missing before creating dependencies", () => {
     vi.stubEnv("EGGHEAD_RUNTIME", "production");
@@ -484,7 +831,7 @@ describe("required key configuration and health", () => {
       "sub_a",
       sub("a", { items: { data: [{ quantity: 1, price: { id: priceId } }] } }),
     );
-    assertGrantWriterStartup({
+    assertGrantWriterConfiguration({
       EGGHEAD_GRANT_WRITER_ENABLED: "1",
       EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "synthetic_boot_key",
     });
@@ -528,6 +875,7 @@ describe("required key configuration and health", () => {
     expect(f.store.grants.get("grant_a")?.expiresAt).toBe(now + 10);
   });
   it("health refuses readiness when resolution storage is absent", async () => {
+    vi.stubEnv("GRANT_WRITER_DATABASE_NAME", "synthetic_absent_health");
     vi.stubEnv("EGGHEAD_GRANT_WRITER_ENABLED", "1");
     vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "synthetic_key");
     const f = fixture();
@@ -535,17 +883,18 @@ describe("required key configuration and health", () => {
     vi.spyOn(f.store, "unresolvedParkedCount").mockRejectedValue(
       new Error("Synthetic missing resolution table"),
     );
-    const response = await GET();
+    const response = await GET(healthRequest());
     expect(response.status).toBe(503);
     expect(await response.json()).toMatchObject({
       ready: false,
       reason: "grant_store_unavailable",
     });
   });
-  it("health route exposes missing readiness and counts unique parked-unresolved events", async () => {
+  it("private health details expose readiness and unique parked-unresolved count", async () => {
+    vi.stubEnv("GRANT_WRITER_DATABASE_NAME", "synthetic_parked_health");
     vi.stubEnv("EGGHEAD_GRANT_WRITER_ENABLED", "1");
     vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
-    expect(await (await GET()).json()).toMatchObject({
+    expect(await (await GET(healthRequest())).json()).toMatchObject({
       ready: false,
       reason: "erasure_support_key_missing",
     });
@@ -554,6 +903,9 @@ describe("required key configuration and health", () => {
     await dispatchGrantEvent(event("a"), f.dependencies, now * 1000);
     vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "synthetic_key");
     vi.spyOn(configuration, "grantDependencies").mockReturnValue(f.dependencies);
-    expect(await (await GET()).json()).toMatchObject({ ready: true, parkedUnresolved: 1 });
+    expect(await (await GET(healthRequest())).json()).toMatchObject({
+      ready: true,
+      parkedUnresolved: 1,
+    });
   });
 });

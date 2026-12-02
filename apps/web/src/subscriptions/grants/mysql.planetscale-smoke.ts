@@ -414,7 +414,13 @@ export async function runPlanetScaleSmoke(
             headers: { "stripe-signature": `t=${now},v1=${signature}` },
           }),
           "synthetic_smoke",
-          () => ({ store: store(), stripe, catalogue, log: () => {} }),
+          () => ({
+            store: store(),
+            stripe,
+            catalogue,
+            erasureSupportKey: "synthetic_smoke_support",
+            log: () => {},
+          }),
           now * 1000,
           true,
         );
@@ -442,7 +448,13 @@ export async function runPlanetScaleSmoke(
       const input = {
         mode: "apply" as const,
         approved: true as const,
-        configure: () => ({ store: store(), stripe, catalogue, log: () => {} }),
+        configure: () => ({
+          store: store(),
+          stripe,
+          catalogue,
+          erasureSupportKey: "synthetic_smoke_support",
+          log: () => {},
+        }),
         stripe,
         from: now - 1,
         to: now + 1,

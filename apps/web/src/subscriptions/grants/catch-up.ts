@@ -62,7 +62,8 @@ export async function catchUpGrantEvents(
     if (input.mode === "dry-run") continue;
     // Fresh deadline-bearing deps for EACH event, never a 12-second dependency
     // object reused across an entire catch-up. No backoff while holding locks.
-    const applied = await dispatchGrantEvent(event, input.configure(), input.now ?? Date.now());
+    const dependencies = input.configure();
+    const applied = await dispatchGrantEvent(event, dependencies, input.now ?? Date.now());
     const parked =
       applied.status === "complete"
         ? applied.receipt.parked
@@ -70,7 +71,11 @@ export async function catchUpGrantEvents(
           ? applied.parked
           : undefined;
     if (parked) {
-      if (!result.parked.includes(event.id)) result.parked.push(event.id);
+      // Original parked receipts are immutable. A linked resolution, not
+      // redelivery or deletion, removes the event from the unresolved list.
+      const retained = await dependencies.store.inspectParked(event.id);
+      if (retained?.resolution) result.duplicate++;
+      else if (!result.parked.includes(event.id)) result.parked.push(event.id);
       continue;
     }
     if (applied.status === "duplicate") result.duplicate++;

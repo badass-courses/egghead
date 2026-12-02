@@ -101,7 +101,7 @@ describe("checkout sentinel refusal before provider mutation", () => {
       expect(input.adapter.createMerchantCustomer).not.toHaveBeenCalled();
     },
   );
-  it("finds Scrubber's reassigned mapping by Stripe id, not the returning actor or unchanged provider metadata", async () => {
+  it("refuses a returned-id collision or replay before writing the new actor's mapping", async () => {
     vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "synthetic_key");
     const mapping = {
       id: "mc_synthetic",
@@ -117,7 +117,9 @@ describe("checkout sentinel refusal before provider mutation", () => {
       livemode: false,
       metadata: { userId: "person", egghead_owner: "cb", egghead_owner_timeline: "cb@0" },
     };
-    const create = vi.fn(async () => customer),
+    const create = vi.fn<Parameters<typeof getCheckoutCustomer>[0]["customers"]["create"]>(
+        async () => customer,
+      ),
       update = vi.fn(),
       save = vi.fn();
     const findCustomerOwner = vi.fn(async (id: string) =>
@@ -126,7 +128,7 @@ describe("checkout sentinel refusal before provider mutation", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     await expect(
       getCheckoutCustomer({
-        user: { id: "person", email: customer.email },
+        user: { id: "new_person", email: customer.email },
         merchantAccountId: "ma_synthetic",
         live: false,
         adapter: {
@@ -138,16 +140,73 @@ describe("checkout sentinel refusal before provider mutation", () => {
         findCustomerOwner,
       }),
     ).rejects.toBeInstanceOf(ErasureSentinelRefusal);
-    expect(create).toHaveBeenCalledOnce(); // Existing idempotent Stripe customer reused; metadata is untouched by erasure.
+    expect(create).toHaveBeenCalledOnce(); // New actor creation is valid; a colliding returned id is not.
+    expect(create.mock.calls[0]?.[0]).toMatchObject({ metadata: { userId: "new_person" } });
     expect(findCustomerOwner).toHaveBeenCalledWith("cus_synthetic");
     expect(update).not.toHaveBeenCalled();
     expect(save).not.toHaveBeenCalled();
   });
   it("missing keyed logging configuration never becomes checkout permission", async () => {
     vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
+    vi.spyOn(console, "error").mockImplementation(() => {});
     await expect(
       assertCheckoutNotErasureSentinel({ id: "erased" }, "cus_synthetic"),
-    ).rejects.toThrow("erasure_paid_order_configuration_missing");
+    ).rejects.toBeInstanceOf(ErasureSentinelRefusal);
+  });
+  it("checks a live mapping's Stripe-id owner before any provider call", async () => {
+    const input = setup();
+    input.findCustomerOwner.mockResolvedValue({ userId: "erased" });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await expect(getCheckoutCustomer(input)).rejects.toBeInstanceOf(ErasureSentinelRefusal);
+    expect(input.findCustomerOwner).toHaveBeenCalledWith("cus_synthetic");
+    expect(input.customers.retrieve).not.toHaveBeenCalled();
+    expect(input.customers.create).not.toHaveBeenCalled();
+    expect(input.customers.update).not.toHaveBeenCalled();
+    expect(input.adapter.createMerchantCustomer).not.toHaveBeenCalled();
+  });
+  it("new CB identities get fresh customers, even with the same returning email", async () => {
+    type Input = Parameters<typeof getCheckoutCustomer>[0];
+    const create = vi.fn<Input["customers"]["create"]>(async (input) => {
+      const id = input.metadata["userId"];
+      if (!id) throw new Error("Expected actor metadata");
+      return {
+        id: `cus_${id}`,
+        email: input.email ?? null,
+        metadata: input.metadata,
+        livemode: false,
+      };
+    });
+    const save = vi.fn<Input["adapter"]["createMerchantCustomer"]>(async (input) => {
+      if (!input.userId || !input.merchantAccountId || !input.identifier)
+        throw new Error("Expected actor mapping");
+      return {
+        id: `mc_${input.identifier}`,
+        userId: input.userId,
+        merchantAccountId: input.merchantAccountId,
+        identifier: input.identifier,
+        createdAt: null,
+        status: 1,
+      };
+    });
+    await Promise.all(
+      ["new_person_1", "new_person_2"].map(async (id) => {
+        const input = setup();
+        const customer = await getCheckoutCustomer({
+          ...input,
+          user: { id, email: "returner@example.test" },
+          adapter: { getMerchantCustomerForUserId: async () => null, createMerchantCustomer: save },
+          findCustomerOwner: async () => null,
+          customers: { ...input.customers, create },
+        });
+        expect(customer).toBe(`cus_${id}`);
+      }),
+    );
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(save).toHaveBeenCalledTimes(2);
+    const first = create.mock.calls[0]?.[1].idempotencyKey,
+      second = create.mock.calls[1]?.[1].idempotencyKey;
+    expect(first).toMatch(/^membership-customer-[a-f0-9]{64}-cb-born$/);
+    expect(first).not.toBe(second);
   });
   it("allows ordinary identities without fault output", async () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});

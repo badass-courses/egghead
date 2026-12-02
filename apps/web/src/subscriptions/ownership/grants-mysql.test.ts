@@ -429,6 +429,7 @@ describe("grant SQL transaction and credential boundary", () => {
       () => ({
         stripe,
         store: fixture.store,
+        erasureSupportKey: "synthetic_configured_key",
         catalogue: { products: ["prod_synthetic"], prices: ["price_synthetic"] },
         log: () => {},
       }),

@@ -5,6 +5,7 @@ import { EGGHEAD_SUBSCRIPTION_ENTITLEMENT } from "../access";
 import { IMPORTED_GRANT_SOURCE, type GrantBoundary } from "./policy";
 import {
   assertGrantResolution,
+  GrantMissingRefusal,
   grantResolutionReceipt,
   type GrantStore,
   type GrantTransaction,
@@ -138,6 +139,33 @@ async function sentinelCustomers(db: GrantConnection, customerIds: string[], loc
         )
       ).flat()
     : discovered;
+  // A locking current read can see a committed insert missed by the initial
+  // consistent read. No cross-writer phantom-prevention claim is made.
+  const rediscovered = lock
+    ? customerMappings.parse(
+        await db.execute(
+          `SELECT /*vt+ QUERY_TIMEOUT_MS=2000 */ id, identifier AS customerId, userId FROM egghead_MerchantCustomer WHERE identifier IN (${ids.map(() => "?").join(",")}) ORDER BY id FOR UPDATE`,
+          ids,
+        ),
+      )[0]
+    : selected;
+  const changedCustomers = ids.filter(
+    (id) =>
+      JSON.stringify(
+        discovered
+          .filter((row) => row.customerId === id)
+          .map((row) => row.id)
+          .toSorted(),
+      ) !==
+      JSON.stringify(
+        rediscovered
+          .filter((row) => row.customerId === id)
+          .map((row) => row.id)
+          .toSorted(),
+      ),
+  );
+  if (changedCustomers.length) return changedCustomers; // Stable read, changed identity set: park.
+  // Lock errors are not identity results: let them roll back and redeliver.
   const userIds = [...new Set(selected.flatMap((row) => (row.userId ? [row.userId] : [])))];
   const users = userIds.length
     ? z
@@ -299,7 +327,10 @@ export function createMysqlGrantStore(
                   const target = grouped.get(row.sourceId);
                   if (!target) throw new Error("Preflight source mismatch");
                   target.push({
-                    ...(isErasureSentinelUser(row.userId) ? { erasureSentinel: true } : {}),
+                    ...(isErasureSentinelUser(row.userId) ||
+                    isErasureSentinelUser(row.membershipUserId)
+                      ? { erasureSentinel: true }
+                      : {}),
                     id: row.id,
                     sourceId: row.sourceId,
                     beneficiary: JSON.stringify([
@@ -432,7 +463,14 @@ export function createMysqlGrantStore(
                   async (row): Promise<GrantBoundary> => ({
                     id: row.id,
                     sourceId: row.sourceId,
-                    ...(isErasureSentinelUser(row.userId) ? { erasureSentinel: true } : {}),
+                    ...(isErasureSentinelUser(row.userId) ||
+                    isErasureSentinelUser(
+                      row.organizationMembershipId
+                        ? byMembership.get(row.organizationMembershipId)?.userId
+                        : null,
+                    )
+                      ? { erasureSentinel: true }
+                      : {}),
                     beneficiary: JSON.stringify([
                       row.userId,
                       row.organizationId,
@@ -497,7 +535,7 @@ export function createMysqlGrantStore(
                   eventId,
                   receipt.observedAt,
                   resolution.operator,
-                  JSON.stringify(grantResolutionReceipt(receipt, originalParked)),
+                  JSON.stringify(grantResolutionReceipt(receipt, originalParked, resolution)),
                 ],
               );
             } else
@@ -514,8 +552,11 @@ export function createMysqlGrantStore(
         } finally {
           await db.end();
         }
-      } catch {
-        throw new Error("Grant writer store unavailable");
+      } catch (error) {
+        // Preserve the closed, privacy-safe support refusal after rollback.
+        // SQL/provider failures still expose no underlying storage details.
+        if (error instanceof GrantMissingRefusal) throw error;
+        throw new Error("Grant writer store unavailable", { cause: error });
       }
     },
   };

@@ -13,7 +13,7 @@ import {
 } from "./policy";
 import { projectFreshGrantEvent, type PaidEvidence } from "./projection";
 import { mapInOrder } from "./in-order";
-import type { GrantOutcome, GrantReceipt, GrantStore } from "./store";
+import type { GrantOutcome, GrantReceipt, GrantStore, GrantResolutionOptions } from "./store";
 import type { PauseWaiverPolicy } from "./pause-waivers";
 import type { TeamPeriodEvidence, TeamPeriodReader } from "./team-period";
 
@@ -114,7 +114,13 @@ export interface GrantDependencies {
   catalogue?: TenantCatalogue;
   pauseWaivers?: PauseWaiverPolicy;
   readTeamPeriod?: TeamPeriodReader;
-  log: (summary: { name: "subscription.grants.complete"; counts: Record<string, number> }) => void;
+  log: (summary: {
+    name:
+      | "subscription.grants.complete"
+      | "subscription.grants.parked"
+      | "subscription.grants.parked_duplicate";
+    counts: Record<string, number>;
+  }) => void;
 }
 
 /** Internal dispatcher for signature-verified delivery or explicit offline replay.
@@ -124,10 +130,17 @@ export async function dispatchGrantEvent(
   raw: unknown,
   deps: GrantDependencies,
   now = Date.now(),
-  resolution?: { operator: string },
+  resolution?: GrantResolutionOptions,
 ) {
   const event = shadowEventSchema.safeParse(raw);
   if (!event.success) return { status: "ignored" as const };
+  const assertBinding = (snapshot: Awaited<ReturnType<typeof projectFreshGrantEvent>>) => {
+    if (resolution?.expectedCustomerId) {
+      const ids = snapshot.resolvedCustomerIds();
+      if (ids.length !== 1 || ids[0] !== resolution.expectedCustomerId)
+        throw new Error("Fresh resolution customer binding changed");
+    }
+  };
   let preflight: Awaited<ReturnType<typeof projectFreshGrantEvent>> | undefined;
   const periods = new Map<
     string,
@@ -138,11 +151,12 @@ export async function dispatchGrantEvent(
     async (transaction): Promise<GrantReceipt> => {
       const first = preflight;
       if (!first) throw new Error("Grant preflight missing");
+      assertBinding(first);
       // Lock financial identity before grant rows, including the no-grant case.
-      // The erasure pass uses the same customer-first order; apply still requires
-      // quiesced writers. A parked claim/receipt commits without access updates.
+      // Erasure has no shared global order: apply requires the grant writer
+      // paused, attested by the operator. A parked receipt never updates access.
       const customers = first.customerIds();
-      const park = async (customerId: string): Promise<GrantReceipt> => {
+      const park = async (customerId: string | null): Promise<GrantReceipt> => {
         const parked = deps.erasureSupportKey
           ? await erasureSentinelSupportFault({ customerId, key: deps.erasureSupportKey })
           : {
@@ -167,6 +181,7 @@ export async function dispatchGrantEvent(
         const customer = first.customerForSubscription(sub.stripeSubscriptionId);
         return customer ? [customer] : [];
       });
+      if (affected.length && !deps.erasureSupportKey) return park(accessCustomers[0] ?? null);
       const erasedCustomer = (await transaction.sentinelCustomers(accessCustomers))[0];
       if (erasedCustomer) return park(erasedCustomer);
       const mapping = new Map<string, string[]>();
@@ -195,6 +210,7 @@ export async function dispatchGrantEvent(
         deps.catalogue,
         deps.pauseWaivers,
       );
+      assertBinding(fresh);
       if (
         fresh.customerIds().some((id) => !customers.includes(id)) ||
         accessSubjects(fresh, event.data).some((sub) => {
@@ -347,10 +363,12 @@ export async function dispatchGrantEvent(
       const snapshot = preflight;
       // Avoid paid/lineage reads for known erased financial identities. This is
       // only an optimization: the authoritative check takes locks in work().
+      assertBinding(snapshot);
       const accessCustomers = accessSubjects(snapshot, event.data).flatMap((sub) => {
         const customer = snapshot.customerForSubscription(sub.stripeSubscriptionId);
         return customer ? [customer] : [];
       });
+      if (!deps.erasureSupportKey && accessSubjects(snapshot, event.data).length) return;
       if ((await read.sentinelCustomers(accessCustomers)).length) return;
       const sources = new Map<string, string[]>();
       await mapInOrder(snapshot.record.subscriptions, async (sub) => {
@@ -401,8 +419,14 @@ export async function dispatchGrantEvent(
   if (parked) {
     console.error(JSON.stringify({ ...parked, stripeEventId: event.data.id }));
     deps.log({
-      name: "subscription.grants.complete",
-      counts: { parked: result.status === "complete" ? 1 : 0 },
+      name:
+        result.status === "duplicate"
+          ? "subscription.grants.parked_duplicate"
+          : "subscription.grants.parked",
+      counts: {
+        parked: result.status === "complete" ? 1 : 0,
+        parked_duplicate: result.status === "duplicate" ? 1 : 0,
+      },
     });
   } else if (result.status === "complete") {
     const counts: Record<string, number> = {

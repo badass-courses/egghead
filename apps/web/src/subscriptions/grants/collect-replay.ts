@@ -91,8 +91,9 @@ export async function collectGrantReplay(env: Record<string, string | undefined>
   const railsUrl = env["GRANT_REPLAY_RAILS_READER_URL"];
   const certificate = env["GRANT_REPLAY_RAILS_CA"];
   const key = env["GRANT_REPLAY_STRIPE_KEY"];
+  const erasureSupportKey = env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
   const output = env["GRANT_REPLAY_OUTPUT_PATH"];
-  if (!shadow || !main || !railsUrl || !certificate || !key || !output)
+  if (!shadow || !main || !railsUrl || !certificate || !key || !output || !erasureSupportKey)
     throw new Error("Replay read-only configuration missing");
   const waiverFile = env["GRANT_REPLAY_PAUSE_WAIVERS_FILE"];
   const pauseWaivers = requireApprovedPauseWaivers(
@@ -140,6 +141,7 @@ export async function collectGrantReplay(env: Record<string, string | undefined>
   );
   const lineageFacts = new ReplayLineageFacts();
   const proof = await replayGrantCopy({
+    erasureSupportKey,
     events,
     stripe,
     mapping: plan.mapping,

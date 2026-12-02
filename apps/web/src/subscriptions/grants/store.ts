@@ -62,7 +62,24 @@ export interface GrantPreparation {
   mappings(subscriptionId: string): Promise<string[]>;
   readGrants(sourceIds: string[]): Promise<Map<string, GrantBoundary[]>>;
 }
+export type GrantResolutionEvaluation =
+  | { kind?: undefined; source?: "event_get"; subjectRef?: never; expectedCustomerId?: never }
+  | {
+      kind: "expired";
+      source: "subscription_get" | "invoice_get";
+      subjectRef: string;
+      expectedCustomerId: string;
+    };
+/** The raw binding id is ephemeral and never persisted in receipt JSON. */
+export type GrantResolutionOptions = { operator: string } & GrantResolutionEvaluation;
 export type GrantResolutionReceipt = {
+  outcome: "applied" | "noop" | "expired";
+  evaluation: {
+    source: "event_get" | "subscription_get" | "invoice_get";
+    effect: "applied" | "noop";
+    projectionReason: GrantReceipt["projectionReason"];
+    subjectRef?: string;
+  };
   customerRef: string;
   observedAt: number;
   outcomes: { reason: GrantOutcome["reason"]; before: number | null; after: number | null }[];
@@ -81,14 +98,32 @@ const resolutionBoundary = (value: number | null | undefined) =>
 export function grantResolutionReceipt(
   receipt: GrantReceipt,
   parked: ErasureSentinelSupportFault | undefined,
+  resolution?: GrantResolutionOptions,
 ): GrantResolutionReceipt {
   const ref = parked?.customerRef;
   if (typeof ref !== "string" || !/^(?:[a-f0-9]{24}|unavailable)$/.test(ref))
     throw new Error("Resolution requires the original opaque customer reference");
-  assertGrantResolution(receipt, "projection");
+  const effect = assertGrantResolution(receipt, "projection");
+  const source = resolution?.source ?? "event_get";
+  if (
+    !["event_get", "subscription_get", "invoice_get"].includes(source) ||
+    (resolution?.subjectRef !== undefined && !/^[a-f0-9]{24}$/.test(resolution.subjectRef)) ||
+    (resolution?.kind === "expired" &&
+      (source === "event_get" ||
+        !resolution.subjectRef ||
+        !/^cus_[a-zA-Z0-9_]{1,180}$/.test(resolution.expectedCustomerId)))
+  )
+    throw new Error("Invalid resolution evaluation provenance");
   if (!Number.isSafeInteger(receipt.observedAt) || receipt.observedAt < 0)
     throw new Error("Resolution requires a numeric observation time");
   return {
+    outcome: resolution?.kind === "expired" ? "expired" : effect,
+    evaluation: {
+      source,
+      effect,
+      projectionReason: receipt.projectionReason,
+      ...(resolution?.subjectRef ? { subjectRef: resolution.subjectRef } : {}),
+    },
     customerRef: ref,
     observedAt: receipt.observedAt,
     outcomes: receipt.outcomes.map((outcome) => ({
@@ -104,23 +139,48 @@ export type ParkedInspection = {
   parked: ErasureSentinelSupportFault;
   resolution: { operator: string; resolvedAt: number } | null;
 };
-export function assertGrantResolution(receipt: GrantReceipt, operator: string) {
-  const resolved = new Set([
-    "paid_extension",
-    "renewal_in_progress_extension",
-    "pause_void_extension",
-    "boundary_unchanged",
-    "terminal_end",
-    "renewal_retries_exhausted_end",
+export class GrantMissingRefusal extends Error {
+  readonly code = "grant_missing";
+  constructor() {
+    super("Grant reconciliation requires a proved existing target and access evidence");
+  }
+}
+export function assertGrantResolution(receipt: GrantReceipt, operator: string): "applied" | "noop" {
+  const projections = new Set([
+    "rails-owner",
+    "not-egghead",
+    "not-rails-owner",
+    "not-subscription",
   ]);
   if (
     !/^[a-zA-Z0-9_-]{1,64}$/.test(operator) ||
     receipt.parked ||
-    receipt.projectionReason !== "rails-owner" ||
-    !receipt.outcomes.length ||
-    receipt.outcomes.some((outcome) => !resolved.has(outcome.reason))
+    !projections.has(receipt.projectionReason)
   )
     throw new Error("Grant reconciliation requires repaired ownership and proved access targets");
+  const applied = new Set([
+    "paid_extension",
+    "renewal_in_progress_extension",
+    "pause_void_extension",
+    "terminal_end",
+    "renewal_retries_exhausted_end",
+  ]);
+  const noop = new Set([
+    "boundary_unchanged",
+    "status_ineligible",
+    "refund_active_unchanged",
+    "deleted_grant",
+    "renewal_retries_exhausted",
+    "renewal_not_collecting",
+    "team_member_outside_previous_period",
+  ]);
+  if (receipt.tenantMetadataConflicts || receipt.unresolvedDeletedCustomers)
+    throw new GrantMissingRefusal();
+  if (receipt.outcomes.some((row) => !applied.has(row.reason) && !noop.has(row.reason)))
+    throw new GrantMissingRefusal();
+  if (receipt.projectionReason !== "rails-owner" && receipt.outcomes.length)
+    throw new Error("Inconsistent no-op evaluation");
+  return receipt.outcomes.some((row) => applied.has(row.reason)) ? "applied" : "noop";
 }
 export interface GrantStore {
   inspectParked(eventId: string): Promise<ParkedInspection | null>;
@@ -132,7 +192,7 @@ export interface GrantStore {
     eventId: string,
     work: (transaction: GrantTransaction) => Promise<GrantReceipt>,
     prepare?: (read: GrantPreparation) => Promise<void>,
-    resolution?: { operator: string },
+    resolution?: GrantResolutionOptions,
   ): Promise<
     | { status: "duplicate"; parked?: ErasureSentinelSupportFault }
     | { status: "complete"; receipt: GrantReceipt }
@@ -175,7 +235,7 @@ export class MemoryGrantStore implements GrantStore {
     eventId: string,
     work: (transaction: GrantTransaction) => Promise<GrantReceipt>,
     prepare?: (read: GrantPreparation) => Promise<void>,
-    resolution?: { operator: string },
+    resolution?: GrantResolutionOptions,
   ) {
     const result = this.tail.then(async () => {
       const existing = this.receipts.get(eventId);
@@ -236,7 +296,7 @@ export class MemoryGrantStore implements GrantStore {
         ? {
             operator: resolution.operator,
             resolvedAt: receipt.observedAt,
-            receipt: grantResolutionReceipt(receipt, existing?.parked),
+            receipt: grantResolutionReceipt(receipt, existing?.parked, resolution),
           }
         : undefined;
       this.grants.clear();

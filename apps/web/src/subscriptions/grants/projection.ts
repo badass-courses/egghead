@@ -113,6 +113,16 @@ export async function projectFreshGrantEvent(
   return {
     record,
     customerForSubscription: (id: string) => referenceId(subscriptions.get(id)?.customer) ?? null,
+    // Includes freshly resolved subjects skipped by tenant/ownership projection.
+    resolvedCustomerIds: () =>
+      [
+        ...new Set(
+          [...subscriptions.values()].flatMap((sub) => {
+            const customer = referenceId(sub.customer);
+            return customer ? [customer] : [];
+          }),
+        ),
+      ].toSorted(),
     customerIds: () =>
       [
         ...new Set(

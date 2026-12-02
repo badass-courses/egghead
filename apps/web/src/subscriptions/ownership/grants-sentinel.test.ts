@@ -109,8 +109,8 @@ describe("erased financial sentinel parks grant delivery", () => {
       });
       if (hasGrants) expect(store.grants.get(grant.id)?.expiresAt).toBe(grant.expiresAt);
       expect(deps.log).toHaveBeenCalledWith({
-        name: "subscription.grants.complete",
-        counts: { parked: 1 },
+        name: "subscription.grants.parked",
+        counts: { parked: 1, parked_duplicate: 0 },
       });
       const line = String(error.mock.calls[0]?.[0]);
       expect(JSON.parse(line)).toMatchObject({ event: "support_fault", stripeEventId: event.id });

@@ -12,7 +12,22 @@ export function grantWriterReadiness(env: Record<string, string | undefined> = p
         : "erasure_support_key_missing",
   };
 }
-export function assertGrantWriterStartup(env: Record<string, string | undefined> = process.env) {
+/** Degraded grant delivery must not take the content app down. */
+export function reportGrantWriterReadiness(env: Record<string, string | undefined> = process.env) {
+  const readiness = grantWriterReadiness(env);
+  if (readiness.enabled && !readiness.ready)
+    console.error(
+      JSON.stringify({
+        event: "configuration_alarm",
+        name: "subscription.grants.unready",
+        reason: readiness.reason,
+      }),
+    );
+  return readiness;
+}
+export function assertGrantWriterConfiguration(
+  env: Record<string, string | undefined> = process.env,
+) {
   const readiness = grantWriterReadiness(env);
   if (readiness.enabled && !readiness.ready)
     throw new Error("Grant writer requires EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY");

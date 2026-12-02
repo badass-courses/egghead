@@ -75,7 +75,9 @@ export async function readImportedGrants(
       return {
         id: row.id,
         sourceId: row.sourceId,
-        ...(isErasureSentinelUser(row.userId) ? { erasureSentinel: true } : {}),
+        ...(isErasureSentinelUser(row.userId) || isErasureSentinelUser(row.membershipUserId)
+          ? { erasureSentinel: true }
+          : {}),
         beneficiary: JSON.stringify([row.userId, row.organizationId, row.organizationMembershipId]),
         organizationGrant:
           row.userId === null &&

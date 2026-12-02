@@ -13,10 +13,14 @@ export async function assertCheckoutNotErasureSentinel(
   customerId: string | null = null,
 ) {
   if (!isErasureSentinelUser(identity)) return;
-  const fault = await erasureSentinelSupportFault({
-    customerId,
-    key: process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
-  });
+  const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+  const fault =
+    customerId && !key
+      ? {
+          ...(await erasureSentinelSupportFault({ customerId: null, key })),
+          customerRef: "unavailable",
+        }
+      : await erasureSentinelSupportFault({ customerId, key });
   console.error(JSON.stringify(fault));
   throw new ErasureSentinelRefusal();
 }

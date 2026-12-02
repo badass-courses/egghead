@@ -138,6 +138,7 @@ function setup(changes: Record<string, unknown> = {}) {
   const store = new MemoryGrantStore(new Map([["sub_synthetic", ["7"]]]), [grant()]);
   const log = vi.fn();
   const deps: GrantDependencies = {
+    erasureSupportKey: "synthetic_configured_key",
     stripe,
     store,
     catalogue,
@@ -237,6 +238,7 @@ describe("lazy policy-driven lineage preflight", () => {
     const fixture = setup();
     fixture.store.grants.set("grant_synthetic", { ...grant(), payerEvidence: "not-owner" });
     const proof = await replayGrantCopy({
+      erasureSupportKey: "synthetic_configured_replay_key",
       events: [event("invoice.paid")],
       stripe: fixture.deps.stripe,
       catalogue,
@@ -277,6 +279,7 @@ describe("lazy policy-driven lineage preflight", () => {
       ],
     });
     const proof = await replayGrantCopy({
+      erasureSupportKey: "synthetic_configured_replay_key",
       events: [event("invoice.paid")],
       stripe: fixture.deps.stripe,
       catalogue,
@@ -318,6 +321,7 @@ describe("imported grant mirror event table", () => {
     await dispatchGrantEvent(event("customer.subscription.updated"), fixture.deps, now * 1000);
     expect(fixture.store.grants.get("grant_synthetic")?.expiresAt).toBe(now);
     const proof = await replayGrantCopy({
+      erasureSupportKey: "synthetic_configured_replay_key",
       events: [event("customer.subscription.updated")],
       stripe: fixture.deps.stripe,
       catalogue,
@@ -601,6 +605,7 @@ describe("imported grant mirror event table", () => {
       fixture.state.invoiceEnd = year;
       if (exhausted) fixture.state.nextPaymentAttempt = null;
       const proof = await replayGrantCopy({
+        erasureSupportKey: "synthetic_configured_replay_key",
         events: [event("invoice.payment_failed")],
         stripe: fixture.deps.stripe,
         mapping: new Map([["sub_synthetic", ["7"]]]),
@@ -878,6 +883,7 @@ describe("offline proof and map preparation", () => {
     const fixture = setup();
     const original = grant();
     const proof = await replayGrantCopy({
+      erasureSupportKey: "synthetic_configured_replay_key",
       events: [event("invoice.paid"), event("invoice.payment_succeeded", "evt_second")],
       stripe: fixture.deps.stripe,
       catalogue,
@@ -902,6 +908,7 @@ describe("offline proof and map preparation", () => {
     const expired = now - 100;
     const fixture = setup({ status: "canceled", ended_at: expired, current_period_end: expired });
     const proof = await replayGrantCopy({
+      erasureSupportKey: "synthetic_configured_replay_key",
       events: [event("customer.subscription.deleted")],
       stripe: fixture.deps.stripe,
       catalogue,
@@ -930,6 +937,7 @@ describe("offline proof and map preparation", () => {
       await dispatchGrantEvent(delivery, fixture.deps, now * 1000);
       const runtimeDate = fixture.store.grants.get("grant_synthetic")?.expiresAt;
       const proof = await replayGrantCopy({
+        erasureSupportKey: "synthetic_configured_replay_key",
         events: [delivery],
         stripe: fixture.deps.stripe,
         catalogue,
@@ -960,6 +968,7 @@ describe("offline proof and map preparation", () => {
       },
     });
     const proof = await replayGrantCopy({
+      erasureSupportKey: "synthetic_configured_replay_key",
       events: [event("invoice.paid")],
       stripe: fixture.deps.stripe,
       catalogue,
@@ -981,6 +990,7 @@ describe("offline proof and map preparation", () => {
       },
     });
     const proof = await replayGrantCopy({
+      erasureSupportKey: "synthetic_configured_replay_key",
       events: [event("invoice.paid")],
       stripe: fixture.deps.stripe,
       catalogue,

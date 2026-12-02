@@ -1,6 +1,6 @@
 import { createShadowStripeReader } from "../shadow/stripe-reader";
 import { grantWriterEnabled } from "./policy";
-import { assertGrantWriterStartup } from "./readiness";
+import { assertGrantWriterConfiguration } from "./readiness";
 import { createMysqlGrantStore } from "./mysql-store";
 import type { GrantDependencies } from "./handler";
 import { requireApprovedPauseWaivers } from "./pause-waivers";
@@ -15,7 +15,7 @@ function buildGrantDependencies(
   keyMode: "required" | "event-fallback",
 ): GrantDependencies {
   if (!grantWriterEnabled(env)) throw new Error("Imported grant writer disabled");
-  if (keyMode === "required") assertGrantWriterStartup(env);
+  if (keyMode === "required") assertGrantWriterConfiguration(env);
   const url = env["GRANT_WRITER_DATABASE_URL"];
   const username = env["GRANT_WRITER_USERNAME"];
   const key = env["STRIPE_SHADOW_READ_KEY"];
@@ -57,8 +57,9 @@ export function grantDependencies(
 ): GrantDependencies {
   return buildGrantDependencies(env, "required");
 }
-/** Signed event delivery only, after instrumentation validated startup. An
- * unexpectedly lost key must park safely, not start a webhook 503 loop. */
+/** Signature-verified delivery. Startup reports degradation without taking
+ * content down; a missing support key parks eligible work durably instead of
+ * creating a configuration-only webhook retry loop. */
 export function grantEventDependencies(
   env: Record<string, string | undefined> = process.env,
 ): GrantDependencies {
