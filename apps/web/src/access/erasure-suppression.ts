@@ -11,6 +11,8 @@ export function runtimeSuppressionCheck(purpose: SuppressionPurpose) {
     key: () => process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
     contains: async (hmac) => {
       const { getEggheadDatabase } = await import("../db/adapter");
+      // Only bulk imports use a per-checker snapshot; requested links and
+      // account operations always query the current lift state by HMAC.
       if (purpose === "import") {
         snapshot ??= getEggheadDatabase()
           .select({ hmac: erasureSuppression.hmac })
@@ -22,7 +24,7 @@ export function runtimeSuppressionCheck(purpose: SuppressionPurpose) {
         .select({ hmac: erasureSuppression.hmac })
         .from(erasureSuppression)
         .where(
-          purpose === "send"
+          purpose === "send" || purpose === "identity"
             ? and(eq(erasureSuppression.hmac, hmac), isNull(erasureSuppression.liftedAt))
             : eq(erasureSuppression.hmac, hmac),
         )

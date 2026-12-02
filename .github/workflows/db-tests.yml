@@ -17,6 +17,16 @@ on:
       - "scripts/progress-import*"
       - "scripts/sql/rails-progress-export*"
       - "apps/web/src/access/**"
+      # Producer-boundary scans cover every repository-owned runtime source.
+      - "apps/web/src/**"
+      - "apps/web/src/server/beta-auth-*"
+      - "apps/builder-egghead/src/**"
+      - "apps/builder-egghead/src/coursebuilder/**"
+      - "apps/builder-egghead/test/auth/erasure-*"
+      - "apps/builder-egghead/vitest.erasure.config.ts"
+      - "packages/**"
+      - "scripts/**"
+      - "scripts/email-delivery-contract.ts"
       - "scripts/access-delta*"
       - "scripts/sql/rails-access-*"
       - ".github/workflows/db-tests.yml"
@@ -118,9 +128,15 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Erasure mail, identify and producer boundaries
+        run: pnpm erasure:test && pnpm email:contract && pnpm email:sign-in-contract
       - name: Access delta (pure and MySQL)
         run: pnpm access:delta:test
       - name: Production auth, sender, invite and import wiring (native MySQL)
         env:
           ERASURE_WIRING_MYSQL_URL: mysql://root:root@127.0.0.1:3306/erasure_wiring_test
         run: test -n "$ERASURE_WIRING_MYSQL_URL" && pnpm auth:wiring:contract
+      - name: Builder real adapter and SMTP SQL (owned wiring MySQL)
+        env:
+          ERASURE_BUILDER_MYSQL_URL: mysql://root:root@127.0.0.1:3306/erasure_wiring_test
+        run: test -n "$ERASURE_BUILDER_MYSQL_URL" && pnpm --filter @egghead/builder exec vitest run --config vitest.erasure.config.ts

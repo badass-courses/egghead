@@ -360,9 +360,19 @@ void test("registration stays allowed by default; optional switch refuses erased
     registrations++;
     return "synthetic-user";
   };
-  const allowed = guardEmailOperation(check, register, () => false);
+  const allowed = guardEmailOperation(
+    check,
+    register,
+    () => false,
+    () => true,
+  );
   assert.equal(await allowed(address), "synthetic-user");
-  const blocked = guardEmailOperation(check, register, () => true);
+  const blocked = guardEmailOperation(
+    check,
+    register,
+    () => true,
+    () => true,
+  );
   await assert.rejects(blocked(address), /erasure_suppression/);
   assert.equal(registrations, 1);
 });
@@ -382,9 +392,17 @@ void test("missing key still permits login-token creation even with the identity
     missing,
     async () => "synthetic-user",
     () => true,
+    () => false,
   );
-  assert.equal(await register(address), "synthetic-user");
-  assert.equal(warnings.length, 2);
+  await assert.rejects(register(address), /identity configuration missing/);
+  const optionalRegistration = guardEmailOperation(
+    missing,
+    async () => "synthetic-user",
+    () => false,
+    () => false,
+  );
+  await assert.rejects(optionalRegistration(address), /identity configuration missing/);
+  assert.equal(warnings.length, 1);
 });
 void test("loader dry-run validates without a target connection; apply without approval refuses", () => {
   const dir = mkdtempSync(join(tmpdir(), "suppression-loader-"));

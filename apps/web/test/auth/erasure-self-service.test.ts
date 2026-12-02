@@ -5,7 +5,11 @@ import { Auth, skipCSRFCheck } from "@auth/core";
 import type { VerificationToken } from "@auth/core/adapters";
 import type { NextAuthConfig } from "next-auth";
 import PostmarkProvider from "next-auth/providers/postmark";
-import { suppressionHmac, unsuppressedRows } from "@egghead/core/erasure-suppression";
+import {
+  createSuppressionCheck,
+  suppressionHmac,
+  unsuppressedRows,
+} from "@egghead/core/erasure-suppression";
 import { sendEmail } from "../../src/coursebuilder/email-delivery";
 import { guardVerificationToken } from "@egghead/core/erasure-verification";
 import { createAuthConfig } from "../../src/coursebuilder/auth-config-factory";
@@ -231,7 +235,20 @@ void test("public Auth.js email endpoint cannot consume even a pending own-form 
   assert.equal(f.state.tokenHash, null);
   assert.equal(f.state.liftedAt, null);
 });
-void test("invites, lifecycle mail and imports remain blocked after the verified account lift", async () => {
+void test("invites, missing-key lifecycle mail and imports remain blocked after the verified account lift", async (t) => {
+  const savedKey = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+  delete process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+  t.after(() => {
+    if (savedKey === undefined) delete process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+    else process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] = savedKey;
+  });
+  const ledger = new Set([await suppressionHmac(EMAIL, KEY)]);
+  const importCheck = createSuppressionCheck({
+    purpose: "import",
+    key: () => KEY,
+    contains: async (hmac) => ledger.has(hmac),
+  });
+  const rows = [{ email: EMAIL }, { email: "kept@example.test" }];
   const f = await fixture();
   await f.submit();
   const createToken = f.config.adapter?.createVerificationToken?.bind(f.config.adapter);
@@ -258,8 +275,8 @@ void test("invites, lifecycle mail and imports remain blocked after the verified
       {
         apiKey: "synthetic",
         deliveryEnabled: true,
-        // Account-lift state is not marketing consent; the tombstone remains.
-        isSuppressed: async () => true,
+        // Becomes false after the lift: it must not override the generic fence.
+        isSuppressed: f.isSuppressed,
         log: () => {},
         fetchEmail: async () => {
           network++;
@@ -269,13 +286,13 @@ void test("invites, lifecycle mail and imports remain blocked after the verified
     );
   assert.equal((await ordinaryMail()).status, "erased");
   assert.equal(network, 0);
-  assert.deepEqual(await unsuppressedRows([{ email: EMAIL }], async () => true), []);
+  assert.deepEqual(await unsuppressedRows(rows, importCheck), [{ email: "kept@example.test" }]);
   const link = f.links[0];
   assert.ok(link);
   await Auth(new Request(link), f.config);
   assert.equal((await ordinaryMail()).status, "erased");
   assert.equal(network, 0);
-  assert.deepEqual(await unsuppressedRows([{ email: EMAIL }], async () => true), []);
+  assert.deepEqual(await unsuppressedRows(rows, importCheck), [{ email: "kept@example.test" }]);
   assert.equal(await f.isSuppressed(), false, "the requested-link account lift still completes");
 });
 void test("one capability permits exactly one token and one email under concurrent callbacks", async () => {

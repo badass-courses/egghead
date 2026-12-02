@@ -15,6 +15,7 @@ import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import {
   EGGHEAD_RAILS_APPLICATION_IDS,
@@ -262,13 +263,6 @@ function learnerLines(railsUserId: string, email: string, sellableId: string) {
       createdAt: "2026-10-01 00:00:00",
     }),
   ];
-}
-
-/** Write an export whose exportedAt is `ageMs` before now. */
-async function writeExportIn(dir: string, name: string, lines: readonly string[], ageMs: number) {
-  const file = path.join(dir, name);
-  await writeFile(file, exportText(lines, new Date(Date.parse(NOW_ISO) - ageMs).toISOString()));
-  return file;
 }
 
 /** The plan sha a dry run saved in `out`. */
@@ -2492,6 +2486,19 @@ void describe(
 
     const database = new URL(mysqlUrl ?? "mysql://x/none").pathname.slice(1);
 
+    /** Synthetic CLI exports use the child's clock. The parent test process and
+     * pure freshness tests retain their real/injected clocks. */
+    async function writeExportIn(
+      dir: string,
+      name: string,
+      lines: readonly string[],
+      ageMs: number,
+    ) {
+      const file = path.join(dir, name);
+      await writeFile(file, exportText(lines, new Date(Date.parse(NOW_ISO) - ageMs).toISOString()));
+      return file;
+    }
+
     /** The CLI with the fixture's first-run acceptances (dry run and apply must match). */
     function cli(args: readonly string[]) {
       return cliRaw([...args, ...FIXTURE_ACCEPT_ARGS]);
@@ -2506,7 +2513,14 @@ void describe(
       return new Promise<{ code: number | null; stderr: string }>((resolve, reject) => {
         const child = spawn(
           process.execPath,
-          ["--import", "tsx", "--import", "./scripts/access-delta-test-clock.ts", script, ...args],
+          [
+            "--import",
+            "tsx",
+            "--import",
+            fileURLToPath(new URL("./access-delta-test-clock.ts", import.meta.url)),
+            script,
+            ...args,
+          ],
           {
             env: {
               ...process.env,

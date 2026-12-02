@@ -2,7 +2,7 @@ import {
   formatMagicSignInLink,
   formatSuppressedEmail,
   isEmailDeliveryEnabled,
-  sendSignInEmail as sendEmail,
+  sendEmail,
   type OutboundEmail,
 } from "../apps/web/src/coursebuilder/email-delivery";
 import { isEmailAuthEnabled } from "../apps/web/src/coursebuilder/email-auth";
@@ -46,7 +46,7 @@ async function expectReject(name: string, run: () => Promise<unknown>, expected:
 const email: OutboundEmail = {
   from: "egghead development <no-reply@egghead.local>",
   to: "developer@example.test",
-  subject: "Requested sign-in link",
+  subject: "Generic email delivery contract",
   text: "This is the plain-text email body.",
   html: "<p>This is the HTML email body.</p>",
 };

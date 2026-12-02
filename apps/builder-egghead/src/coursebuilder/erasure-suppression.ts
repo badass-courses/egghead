@@ -5,15 +5,23 @@ import { erasureSuppression } from "@/db/erasure-suppression";
 
 function recipientCheck(purpose: "send" | "marketing") {
   return createSuppressionCheck({
-  purpose,
-  key: () => process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
-  contains: async (hmac) => {
-    const rows = await db.select({ hmac: erasureSuppression.hmac }).from(erasureSuppression)
-      .where(purpose === "send"
-        ? and(eq(erasureSuppression.hmac, hmac), isNull(erasureSuppression.liftedAt))
-        : eq(erasureSuppression.hmac, hmac)).limit(1);
-    return rows.length > 0;
-  },
+    purpose,
+    key: () => process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
+    contains: async (hmac) => {
+      const rows = await db
+        .select({ hmac: erasureSuppression.hmac })
+        .from(erasureSuppression)
+        .where(
+          purpose === "send"
+            ? and(
+                eq(erasureSuppression.hmac, hmac),
+                isNull(erasureSuppression.liftedAt),
+              )
+            : eq(erasureSuppression.hmac, hmac),
+        )
+        .limit(1);
+      return rows.length > 0;
+    },
   });
 }
 

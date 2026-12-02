@@ -57,10 +57,9 @@ export function formatMagicSignInLink(url: string) {
 export async function sendEmail(email: OutboundEmail, options: SendEmailOptions) {
   if (isReadOnlyBeta()) return { status: "disabled" } as const;
   const check = runtimeSuppressionCheck("marketing");
-  // An injected provider callback never grants permission without the key.
-  const isSuppressed = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]
-    ? (options.isSuppressed ?? check)
-    : check;
+  // Callers may impose more restrictions, never replace the ledger/key fence.
+  const isSuppressed: SuppressionCheck = async (recipient) =>
+    (await check(recipient)) || (await options.isSuppressed?.(recipient)) === true;
   return deliverEmail(email, { ...options, isSuppressed });
 }
 
@@ -68,8 +67,10 @@ export async function sendEmail(email: OutboundEmail, options: SendEmailOptions)
 export async function sendSignInEmail(email: OutboundEmail, options: SendEmailOptions) {
   if (!isAuthEnabled()) return { status: "disabled" } as const;
   requireBetaAuthSuppressionKey();
-  if (isBetaAuthEnabled() && !isEmailDeliveryEnabled(getEnv("SEND_EMAILS"))) {
-    return { status: "disabled" } as const;
+  if (isBetaAuthEnabled()) {
+    if (!isEmailDeliveryEnabled(getEnv("SEND_EMAILS"))) return { status: "disabled" } as const;
+    // Opted-in beta does not inherit standard-mode lift or own-form permission.
+    if (await runtimeSuppressionCheck("marketing")(email.to)) return { status: "erased" } as const;
   }
   return deliverEmail(email, options);
 }

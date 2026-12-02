@@ -43,7 +43,8 @@ vi.mock("mysql2/promise", async (importOriginal) => {
     if (sql.includes("FROM egghead_ErasureSuppression")) return [[{ hmac: boundary.digest }], []];
     if (sql.includes("from `egghead_ErasureSuppression`"))
       return [
-        params.includes(boundary.digest) && !(boundary.lifted && sql.includes("is null"))
+        (!sql.includes(" where ") || params.includes(boundary.digest)) &&
+        !(boundary.lifted && sql.includes("is null"))
           ? [[boundary.digest]]
           : [],
         [],
@@ -169,6 +170,114 @@ async function tokenCount(identifier?: string) {
   return rows[0]?.count ?? 0;
 }
 
+async function liftTombstone() {
+  boundary.lifted = true;
+  if (mysqlUrl) {
+    const { getEggheadMysqlPool } = await import("../../src/db/local-docker");
+    await getEggheadMysqlPool().execute(
+      "UPDATE egghead_ErasureSuppression SET liftedAt = ? WHERE hmac = ?",
+      [new Date("2026-11-01"), boundary.digest],
+    );
+  }
+}
+
+it("actual web SQL keeps an import snapshot but re-reads requested-link lift state", async () => {
+  const { runtimeSuppressionCheck } = await import("../../src/access/erasure-suppression");
+  const snapshot = runtimeSuppressionCheck("import");
+  await expect(snapshot(EMAIL)).resolves.toBe(true);
+  await expect(runtimeSuppressionCheck("send")(EMAIL)).resolves.toBe(true);
+  await liftTombstone();
+  await expect(runtimeSuppressionCheck("send")(EMAIL)).resolves.toBe(false);
+  await expect(snapshot(EMAIL)).resolves.toBe(true);
+  await expect(runtimeSuppressionCheck("marketing")(EMAIL)).resolves.toBe(true);
+  const { sendEmail, sendSignInEmail } = await import("../../src/coursebuilder/email-delivery");
+  const email = {
+    from: "fixture@example.test",
+    to: EMAIL,
+    subject: "synthetic",
+    text: "synthetic",
+    html: "synthetic",
+  };
+  await expect(
+    sendEmail(email, {
+      apiKey: "synthetic",
+      fetchEmail,
+      isSuppressed: async () => false,
+      log: () => {},
+    }),
+  ).resolves.toEqual({ status: "erased" });
+  await expect(sendSignInEmail(email, { apiKey: "synthetic", fetchEmail })).resolves.toEqual({
+    status: "sent",
+  });
+  expect(fetchEmail).toHaveBeenCalledOnce();
+});
+it.each(["false", "true"])(
+  "actual web identity operations fail closed without key, registration block=%s",
+  async (flag) => {
+    const { getCourseBuilderAdapter } = await import("../../src/db/adapter");
+    vi.stubEnv("EGGHEAD_ERASURE_BLOCK_REGISTRATION", flag);
+    vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
+    await expect(getCourseBuilderAdapter().findOrCreateUser(EMAIL)).rejects.toThrow(
+      "identity configuration missing",
+    );
+    await expect(getCourseBuilderAdapter().getUserByEmail?.(EMAIL)).rejects.toThrow(
+      "identity configuration missing",
+    );
+  },
+);
+it("actual non-beta auth adapter falls back to strict SDK tokens, not requested links", async () => {
+  const { getAuthCourseBuilderAdapter, getCourseBuilderAdapter } =
+    await import("../../src/db/adapter");
+  expect(getAuthCourseBuilderAdapter()).toBe(getCourseBuilderAdapter());
+  await liftTombstone();
+  const token = { identifier: EMAIL, token: "synthetic-refused", expires: new Date("2030-01-01") };
+  await expect(getAuthCourseBuilderAdapter().createVerificationToken?.(token)).rejects.toThrow(
+    "verification refused",
+  );
+  vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  await expect(getAuthCourseBuilderAdapter().createVerificationToken?.(token)).rejects.toThrow(
+    "verification refused",
+  );
+});
+it("actual web account reads/finds allow the lifted returning buyer but not an active tombstone", async () => {
+  vi.stubEnv("EGGHEAD_ERASURE_BLOCK_REGISTRATION", "true");
+  const { getCourseBuilderAdapter } = await import("../../src/db/adapter");
+  const adapter = getCourseBuilderAdapter();
+  await expect(adapter.getUserByEmail?.(EMAIL)).rejects.toThrow("identity operation refused");
+  await expect(adapter.findOrCreateUser(EMAIL)).rejects.toThrow("identity operation refused");
+  await liftTombstone();
+  await expect(adapter.getUserByEmail?.(EMAIL)).resolves.toMatchObject({ email: EMAIL });
+  await expect(adapter.findOrCreateUser(EMAIL)).resolves.toMatchObject({
+    user: { email: EMAIL },
+    isNewUser: false,
+  });
+});
+it.skipIf(!mysqlUrl)(
+  "native web buyer identity creation is permitted after lift, not import recreation",
+  async () => {
+    vi.stubEnv("EGGHEAD_ERASURE_BLOCK_REGISTRATION", "true");
+    const email = "new-returned-buyer@example.test";
+    const hmac = await suppressionHmac(email, KEY);
+    const { getEggheadMysqlPool } = await import("../../src/db/local-docker");
+    await getEggheadMysqlPool().execute(
+      "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt) VALUES (?, ?, ?)",
+      [hmac, "buyer_fixture", new Date("2026-11-01")],
+    );
+    const { getCourseBuilderAdapter } = await import("../../src/db/adapter");
+    await expect(getCourseBuilderAdapter().findOrCreateUser(email)).resolves.toMatchObject({
+      user: { email },
+      isNewUser: true,
+    });
+    await expect(getCourseBuilderAdapter().findOrCreateUser(email)).resolves.toMatchObject({
+      user: { email },
+      isNewUser: false,
+    });
+    const { runtimeSuppressionCheck } = await import("../../src/access/erasure-suppression");
+    await expect(runtimeSuppressionCheck("import")(email)).resolves.toBe(true);
+  },
+);
+
 beforeAll(async () => {
   vi.stubGlobal("AsyncLocalStorage", AsyncLocalStorage);
   for (const [key, value] of Object.entries({
@@ -192,6 +301,9 @@ beforeAll(async () => {
   }
 }, 120_000);
 beforeEach(async () => {
+  vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", KEY);
+  vi.stubEnv("EGGHEAD_ERASURE_BLOCK_REGISTRATION", "false");
+  vi.stubEnv("EGGHEAD_AUTH_ENABLED", "0");
   boundary.lifted = false;
   boundary.cookies.clear();
   boundary.responseHeaders.delete("set-cookie");

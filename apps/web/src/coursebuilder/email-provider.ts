@@ -45,7 +45,7 @@ export function createPostmarkEmailProvider(
     const betaAuth = isBetaAuthEnabled();
     const check =
       betaAuth || authorization.kind === "strict"
-        ? runtimeSuppressionCheck("send")
+        ? runtimeSuppressionCheck(betaAuth ? "marketing" : "send")
         : async () => false;
     if (await check(identifier)) return;
     if (!(await hasSignInIdentity(identifier, betaAuth))) return;

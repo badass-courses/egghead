@@ -138,6 +138,49 @@ describe("installed adapter exact-email patch through web's auth writer", () => 
   });
 });
 
+describe("actual opted-in beta auth adapter token fence", () => {
+  it("a missing key refuses before the auth writer is allocated", async () => {
+    vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
+    const { getAuthCourseBuilderAdapter } = await import("./adapter");
+    expect(getAuthCourseBuilderAdapter).toThrow("Beta auth requires the erasure suppression key");
+    expect(driver.createPool).not.toHaveBeenCalled();
+  });
+  it("an already allocated beta adapter still refuses a missing key before lookup or token write", async () => {
+    const { getAuthCourseBuilderAdapter } = await import("./adapter");
+    const adapter = getAuthCourseBuilderAdapter();
+    vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
+    await expect(
+      adapter.createVerificationToken?.({
+        identifier: "synthetic@example.test",
+        token: "synthetic",
+        expires: new Date("2030-01-01"),
+      }),
+    ).rejects.toThrow("Beta auth requires");
+    await expect(adapter.findOrCreateUser("synthetic@example.test")).rejects.toThrow(
+      "identity configuration missing",
+    );
+    expect(driver.query).not.toHaveBeenCalled();
+    expect(driver.execute).not.toHaveBeenCalled();
+  });
+  it("the actual beta adapter's token SQL counts every tombstone, not just unlifted entries", async () => {
+    driver.query.mockResolvedValue([[["synthetic-digest"]]]);
+    const { getAuthCourseBuilderAdapter } = await import("./adapter");
+    await expect(
+      getAuthCourseBuilderAdapter().createVerificationToken?.({
+        identifier: "synthetic@example.test",
+        token: "synthetic",
+        expires: new Date("2030-01-01"),
+      }),
+    ).rejects.toThrow("verification refused");
+    const statement = driver.query.mock.calls[0]?.[0];
+    const sql: unknown =
+      typeof statement === "string" ? statement : Reflect.get(Object(statement), "sql");
+    expect(sql).toContain("egghead_ErasureSuppression");
+    expect(sql).not.toContain("is null");
+    expect(driver.query).toHaveBeenCalledOnce();
+  });
+});
+
 describe("auth SQL boundary", () => {
   it("pins every independently compiled published-adapter shape to the shared runtime list", async () => {
     const { assertAuthStatement } = await import("./auth-database");

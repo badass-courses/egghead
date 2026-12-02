@@ -63,7 +63,13 @@ it.each([null, new Date("2026-11-01")])(
     const fetchEmail = vi.fn<typeof fetch>();
     const identify = vi.fn(async () => "not-called");
     await expect(
-      sendEmail(email, { apiKey: "synthetic", deliveryEnabled: true, fetchEmail, log: () => {} }),
+      sendEmail(email, {
+        apiKey: "synthetic",
+        deliveryEnabled: true,
+        fetchEmail,
+        isSuppressed: async () => false,
+        log: () => {},
+      }),
     ).resolves.toEqual({ status: "erased" });
     await expect(identifyCustomerIo({ email: EMAIL, identify })).resolves.toEqual({
       status: "erased",
@@ -115,6 +121,23 @@ it("missing-key compatibility is restricted to requested links, not generic send
     sendSignInEmail(email, { apiKey: "synthetic", deliveryEnabled: true, fetchEmail }),
   ).resolves.toEqual({ status: "sent" });
   expect(fetchEmail).toHaveBeenCalledOnce();
+});
+it("only import picks the bulk snapshot; requested links re-read a later lift", async () => {
+  const hmac = await suppressionHmac(EMAIL, KEY);
+  storage.rows.set(hmac, { liftedAt: null });
+  const importCheck = runtimeSuppressionCheck("import");
+  await expect(importCheck(EMAIL)).resolves.toBe(true);
+  expect(storage.queries).toBe(0); // no keyed WHERE in the import snapshot branch
+  await expect(runtimeSuppressionCheck("send")(EMAIL)).resolves.toBe(true);
+  storage.rows.set(hmac, { liftedAt: new Date("2026-11-01") });
+  const fetchEmail = vi.fn<typeof fetch>(async () => new Response(null, { status: 200 }));
+  await expect(
+    sendSignInEmail(email, { apiKey: "synthetic", deliveryEnabled: true, fetchEmail }),
+  ).resolves.toEqual({ status: "sent" });
+  await expect(importCheck(EMAIL)).resolves.toBe(true);
+  await expect(runtimeSuppressionCheck("marketing")(EMAIL)).resolves.toBe(true);
+  expect(fetchEmail).toHaveBeenCalledOnce();
+  expect(storage.queries).toBe(3); // requested before/after lift + marketing, not a send snapshot
 });
 it("clean recipients pass the marketing/identify seam without invoking any real provider", async () => {
   const identify = vi.fn(async () => "synthetic-result");

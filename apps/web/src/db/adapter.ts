@@ -16,6 +16,7 @@ type EggheadDatabase = MySql2Database<typeof schema>;
 let adapter: CourseBuilderAuthAdapter | null = null;
 let database: EggheadDatabase | null = null;
 const blockRegistration = () => process.env["EGGHEAD_ERASURE_BLOCK_REGISTRATION"] === "true";
+const keyConfigured = () => Boolean(process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]);
 
 export function getEggheadDatabase() {
   if (database) {
@@ -29,7 +30,7 @@ export function getEggheadDatabase() {
 
 function createGuardedAdapter(targetDatabase: EggheadDatabase, requestedSignIn = false) {
   const unguarded = mySqlDrizzleAdapter(targetDatabase, mysqlTable);
-  const check = runtimeSuppressionCheck("send");
+  const check = runtimeSuppressionCheck("identity");
   const tokenCheck = runtimeSuppressionCheck(requestedSignIn ? "send" : "marketing");
   const createToken = unguarded.createVerificationToken?.bind(unguarded);
   if (!createToken) throw new Error("Erasure mail guard requires the verification token adapter");
@@ -40,6 +41,7 @@ function createGuardedAdapter(targetDatabase: EggheadDatabase, requestedSignIn =
       check,
       unguarded.findOrCreateUser.bind(unguarded),
       blockRegistration,
+      keyConfigured,
     ),
     ...(unguarded.getUserByEmail
       ? {
@@ -47,6 +49,7 @@ function createGuardedAdapter(targetDatabase: EggheadDatabase, requestedSignIn =
             check,
             unguarded.getUserByEmail.bind(unguarded),
             blockRegistration,
+            keyConfigured,
           ),
         }
       : {}),
@@ -70,10 +73,7 @@ let authAdapter: CourseBuilderAuthAdapter | undefined;
 
 /** Only the opted-in beta auth facade receives this separately guarded writer. */
 export function getAuthCourseBuilderAdapter() {
-  if (!isBetaAuthEnabled()) return getSignInCourseBuilderAdapter();
-  authAdapter ??= createGuardedAdapter(
-    drizzle(getAuthMysqlPool(), { mode: "default", schema }),
-    true,
-  );
+  if (!isBetaAuthEnabled()) return getCourseBuilderAdapter();
+  authAdapter ??= createGuardedAdapter(drizzle(getAuthMysqlPool(), { mode: "default", schema }));
   return authAdapter;
 }

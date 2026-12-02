@@ -8,17 +8,33 @@ const source = (path: string) => readFileSync(new URL(path, root), "utf8");
 function runtimeFiles(path: string): string[] {
   return readdirSync(new URL(path, root), { withFileTypes: true }).flatMap((entry) => {
     const child = join(path, entry.name);
-    if (entry.isDirectory()) return runtimeFiles(child);
+    if (entry.isDirectory())
+      return [
+        "node_modules",
+        "dist",
+        ".next",
+        ".turbo",
+        "coverage",
+        ".agent_sources",
+        ".agent-sources",
+      ].includes(entry.name)
+        ? []
+        : runtimeFiles(child);
     return /\.[cm]?[jt]sx?$/.test(child) && !/\.(test|spec)\./.test(child) ? [child] : [];
   });
 }
 
 void test("standalone CB has no Customer.io producer outside the named guarded seam", () => {
-  const offenders = [...runtimeFiles("apps/web/src"), ...runtimeFiles("apps/builder-egghead/src")]
+  const offenders = [
+    ...runtimeFiles("apps/web/src"),
+    ...runtimeFiles("apps/builder-egghead/src"),
+    ...runtimeFiles("packages"),
+    ...runtimeFiles("scripts"),
+  ]
     .filter((file) => file !== "apps/web/src/coursebuilder/customer-io.ts")
     .filter((file) => {
       const code = source(file);
-      return /(?:from\s*["'](?:customerio|@customerio)\b|(?:track|api)\.customer\.io|name\s*:\s*["']customer\.io\/identify)/.test(
+      return /(?:from\s*["'](?:customerio|@customerio)\b|(?:track|api)\.customer\.io|["']customer\.io\/(?:identify|track))/.test(
         code,
       );
     });
@@ -45,12 +61,22 @@ void test("builder generic and invitation sends use the all-tombstone boundary",
     source("apps/builder-egghead/src/coursebuilder/erasure-suppression.ts"),
     /isSuppressedRecipient = recipientCheck\("marketing"\)/,
   );
-  assert.match(source("apps/builder-egghead/src/db/index.ts"), /purpose: 'marketing'/);
+  assert.match(
+    source("apps/builder-egghead/src/db/index.ts"),
+    /checkSdkMail = suppressionCheck\(['"]marketing['"]\)/,
+  );
 });
 void test("web has no generic SDK email provider; only requested links enter the sign-in seam", () => {
   assert.doesNotMatch(source("apps/web/src/coursebuilder/config.ts"), /\bemailProvider\b/);
   assert.match(source("apps/web/src/coursebuilder/email-provider.ts"), /await sendSignInEmail\(/);
   assert.doesNotMatch(source("apps/web/src/coursebuilder/email-provider.ts"), /\bsendEmail\b/);
+});
+void test("the beta auth writer factory has no caller outside its storage facade and tests", () => {
+  const callers = runtimeFiles("apps/web/src").filter(
+    (file) =>
+      file !== "apps/web/src/db/adapter.ts" && /\bgetAuthCourseBuilderAdapter\b/.test(source(file)),
+  );
+  assert.deepEqual(callers, ["apps/web/src/server/beta-auth-storage.ts"]);
 });
 void test("imports retain lifted tombstones rather than accepting account lift as import authority", () => {
   const code = source("apps/web/src/access/erasure-suppression.ts");

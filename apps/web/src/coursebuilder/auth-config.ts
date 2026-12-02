@@ -86,7 +86,7 @@ async function claimAnonymousProgressOnSignIn(userId: string) {
 const adapter = createAuthJsAdapter(getSignInCourseBuilderAdapter());
 const readOnlyBeta = isReadOnlyBeta();
 const betaAuth = isBetaAuthEnabled();
-const checkSuppression = runtimeSuppressionCheck("send");
+const checkSuppression = runtimeSuppressionCheck("marketing");
 const resolvedAuthConfig = createAuthConfig({
   adapter: betaAuth
     ? getBetaAuthStorage()

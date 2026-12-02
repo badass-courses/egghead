@@ -1,6 +1,6 @@
 export type SuppressionCheck = (email: string) => Promise<boolean>;
 /** `send` is only the requested sign-in-link boundary, never marketing consent. */
-export type SuppressionPurpose = "import" | "send" | "marketing";
+export type SuppressionPurpose = "import" | "send" | "marketing" | "identity";
 
 const isStripChar = (code: number) => code === 0 || code === 32 || (code >= 9 && code <= 13);
 
@@ -49,7 +49,7 @@ export async function isSuppressedEmail(
 }
 
 /** Only requested sign-in links retain the missing-key compatibility policy.
- * Marketing/lifecycle/invitation/identify operations and imports fail closed.
+ * Marketing/lifecycle/invitation/identify operations, identity operations and imports fail closed.
  * Each missing-key refusal logs one address-free count event. Lookup failures
  * propagate: an unavailable list never supplies permission.
  */
