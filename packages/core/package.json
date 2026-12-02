@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./erasure-sentinel": "./src/erasure-sentinel.ts",
     "./erasure-suppression": "./src/erasure-suppression.ts",
     "./erasure-identity": "./src/erasure-identity.ts",
     "./erasure-verification": "./src/erasure-verification.ts",
