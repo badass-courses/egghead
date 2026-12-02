@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { FixedMessageError, reportSubscriptionAlert } from "../alerts";
+import { FixedMessageError } from "../alerts";
 import type { RenewalJournal, TerminalState } from "./journal";
 import { renewalCandidate, type RenewalCandidate } from "./policy";
 import type { RenewalRecipient } from "./recipient";
@@ -43,12 +43,11 @@ export function reportRenewalOutcome(
 ) {
   const suffix = planned.subscriptionId.slice(-8);
   deps.log({ name: "subscription.renewal", suffix, status });
-  if (["failed", "ambiguous", "stuck-claimed", "rejected"].includes(status))
-    reportSubscriptionAlert(`renewal-${status}`, { suffix });
   return status;
 }
 function existingOutcome(state: string | null) {
   if (state === "claimed") return "stuck-claimed";
+  if (state === "provider-error" || state === "rejected") return state;
   return state === "ambiguous" || state === null ? "ambiguous" : "duplicate";
 }
 export async function attemptRenewal(deps: RenewalDeps, planned: RenewalCandidate, day: string) {
@@ -66,6 +65,9 @@ async function attemptRenewalChecked(deps: RenewalDeps, planned: RenewalCandidat
   // Catch-up only retries absent rows; every existing claim is permanent.
   const existing = await deps.journal.state(planned);
   if (existing !== null) return report(existingOutcome(existing));
+  const nearby = await deps.journal.nearby(planned);
+  if (nearby !== null)
+    return report(nearby === "sent" ? "period-duplicate" : existingOutcome(nearby));
   // Fresh reads within the send step, never a memoized customer/email snapshot.
   const actual = renewalCandidate(
     await deps.retrieveSubscription(planned.subscriptionId),
@@ -92,7 +94,13 @@ async function attemptRenewalChecked(deps: RenewalDeps, planned: RenewalCandidat
   if (!recipient) return report("owner-mismatch");
   if (!(await deps.journal.claim(actual))) {
     const state = await deps.journal.state(actual);
-    const status = existingOutcome(state);
+    const neighbor = state === null ? await deps.journal.nearby(actual) : null;
+    const status =
+      state !== null
+        ? existingOutcome(state)
+        : neighbor === "sent"
+          ? "period-duplicate"
+          : existingOutcome(neighbor);
     report(status);
     return status;
   }

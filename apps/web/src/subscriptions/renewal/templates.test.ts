@@ -3,6 +3,13 @@ import rails from "./fixtures/rails-rendered.json";
 import { renewalEmail } from "./delivery";
 
 describe("Rails ActionMailer + responsive_email + Premailer as-sent snapshots", () => {
+  it("applies the production initializer, preserving styles and removing DOM ids", () => {
+    expect(rails.premailer_config).toEqual({ preserve_styles: true, remove_ids: true });
+    const html = rails.rendered[0]?.html;
+    expect(html).toMatch(/<style\b/);
+    expect(html).not.toMatch(/\sid=/);
+    expect(rails.sources["config/initializers/premailer.rb"]).toHaveLength(64);
+  });
   it.each(rails.rendered)(
     "matches both complete bodies and headers for raw name=$name",
     (fixture) => {

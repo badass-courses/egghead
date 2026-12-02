@@ -49,6 +49,7 @@ function fixtureDb(rows: unknown[]) {
 function setup() {
   const states = new Map<string, JournalState>();
   const journal: RenewalJournal = {
+    nearby: async () => null,
     unresolved: async () => [],
     state: async (value) => states.get(journalKey(value)) ?? null,
     claim: async (value) => {
@@ -193,6 +194,31 @@ describe("durable attempt", () => {
     expect(JSON.stringify(log.mock.calls)).not.toContain(owner.email);
     expect(JSON.stringify(log.mock.calls)).not.toContain("sensitive");
   });
+  it.each(["sent", "claimed", "ambiguous"] as const)(
+    "nearby %s period blocks a shifted-period send before any fresh reads",
+    async (state) => {
+      const { deps, planned, send } = setup();
+      deps.journal.nearby = async () => state;
+      const retrieve = vi.fn(async () => subscription());
+      deps.retrieveSubscription = retrieve;
+      expect(await attemptRenewal(deps, planned, day)).toBe(
+        state === "sent" ? "period-duplicate" : state === "claimed" ? "stuck-claimed" : "ambiguous",
+      );
+      expect(retrieve).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    },
+  );
+  it.each(["provider-error", "rejected"] as const)(
+    "persisted %s stays visible without a second provider attempt",
+    async (status) => {
+      const { deps, planned } = setup();
+      const send = vi.fn(async () => ({ status }));
+      deps.send = send;
+      expect(await attemptRenewal(deps, planned, day)).toBe(status);
+      expect(await attemptRenewal(deps, planned, day)).toBe(status);
+      expect(send).toHaveBeenCalledTimes(1);
+    },
+  );
   it("failed claim prevents every mail attempt", async () => {
     const { deps, planned, send } = setup();
     deps.journal.claim = async () => {

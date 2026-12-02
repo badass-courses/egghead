@@ -1,0 +1,129 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { emitRenewalReport, runScheduledRenewals, type RenewalBatchInput } from "./batch";
+import { RENEWAL_FUNCTION_OPTIONS } from "../../inngest/subscription-renewal";
+import { alertOnRetriesExhausted } from "../../inngest/subscription-billing";
+import baseline from "./rails-baseline.json";
+
+const day = "2026-03-08";
+const timestamp = Date.parse(`${day}T06:10:00Z`);
+function fixture() {
+  const never = vi.fn(async () => []);
+  const input: RenewalBatchInput = {
+    firstDay: day,
+    baselineTotal: 0,
+    enabled: () => true,
+    discover: never,
+    backlog: never,
+    attempt: async () => "sent",
+  };
+  return { input, never };
+}
+afterEach(() => vi.restoreAllMocks());
+describe("scheduled function guard and report branches", () => {
+  it.each([undefined, "", "tomorrow", "2026-02-30", "2026-1-01"])(
+    "invalid watermark %j is alerted before reads",
+    async (firstDay) => {
+      const { input, never } = fixture();
+      const report = vi.fn(async () => {});
+      expect(await runScheduledRenewals({ ...input, timestamp, firstDay, report })).toMatchObject({
+        status: "failed",
+        activationBlocked: true,
+        alerts: [{ code: "renewal-cutover-day-invalid", level: "error" }],
+      });
+      expect(never).not.toHaveBeenCalled();
+      expect(report).toHaveBeenCalledTimes(1);
+    },
+  );
+  it.each([undefined, Number.NaN])(
+    "invalid scheduled clock %j queues a function-level alert",
+    async (clock) => {
+      const { input, never } = fixture();
+      const report = vi.fn(async () => {});
+      expect(await runScheduledRenewals({ ...input, timestamp: clock, report })).toMatchObject({
+        status: "failed",
+        alerts: [{ code: "renewal-schedule-clock-invalid" }],
+      });
+      expect(never).not.toHaveBeenCalled();
+      expect(report).toHaveBeenCalledTimes(1);
+    },
+  );
+  it("before-watermark sending warns at a lower level without discovery", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    const { input, never } = fixture();
+    await runScheduledRenewals({
+      ...input,
+      timestamp,
+      firstDay: "2026-03-09",
+      report: async (output) => {
+        emitRenewalReport(output);
+      },
+    });
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(error).not.toHaveBeenCalled();
+    expect(never).not.toHaveBeenCalled();
+    expect(JSON.stringify(warn.mock.calls)).toContain("warning=renewal-before-cutover");
+  });
+  it("zero candidates against a positive Rails cohort baseline alerts; an inactive baseline does not", async () => {
+    const { input } = fixture();
+    const report = vi.fn(async () => {});
+    expect(
+      await runScheduledRenewals({ ...input, timestamp, baselineTotal: 135, report }),
+    ).toMatchObject({
+      activationBlocked: true,
+      alerts: [{ code: "renewal-unexpected-empty", day, baselineTotal: 135 }],
+    });
+    expect(
+      await runScheduledRenewals({ ...input, timestamp, baselineTotal: 0, report }),
+    ).toMatchObject({ alerts: [] });
+  });
+  it("memoized end report emits failure alerts once on replay", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    const { input } = fixture();
+    const completed = new Set<string>();
+    // Models step.run('renewal-report'): a replay receives the cached completion.
+    const report: Parameters<typeof runScheduledRenewals>[0]["report"] = async (output) => {
+      if (!completed.has("renewal-report")) {
+        emitRenewalReport(output);
+        completed.add("renewal-report");
+      }
+    };
+    await runScheduledRenewals({ ...input, firstDay: "invalid", timestamp, report });
+    await runScheduledRenewals({ ...input, firstDay: "invalid", timestamp, report });
+    expect(errors).toHaveBeenCalledTimes(1);
+  });
+  it("off means no report, reads or configuration alerts", async () => {
+    const { input, never } = fixture();
+    const report = vi.fn(async () => {});
+    expect(
+      await runScheduledRenewals({
+        ...input,
+        enabled: () => false,
+        firstDay: undefined,
+        timestamp: undefined,
+        report,
+      }),
+    ).toMatchObject({ status: "disabled", alerts: [] });
+    expect(report).not.toHaveBeenCalled();
+    expect(never).not.toHaveBeenCalled();
+  });
+  it("installs the shared retries-exhausted hook and does not leak exception text", () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(RENEWAL_FUNCTION_OPTIONS.onFailure).toBe(alertOnRetriesExhausted);
+    RENEWAL_FUNCTION_OPTIONS.onFailure({
+      error: new Error("private owner@example.invalid"),
+      event: { data: { event: { name: "inngest/scheduled.timer" } } },
+    });
+    expect(JSON.stringify(errors.mock.calls)).toContain("alert=retries-exhausted");
+    expect(JSON.stringify(errors.mock.calls)).not.toContain("owner@example.invalid");
+  });
+  it("records 30 sequential Rails notice-day cohorts, not inferred historical delivery", () => {
+    expect(baseline.counts).toHaveLength(30);
+    expect(baseline.total).toBe(
+      baseline.counts.reduce((total, row) => total + row.eligibleCount, 0),
+    );
+    expect(baseline.description).toContain("not delivery history");
+  });
+});

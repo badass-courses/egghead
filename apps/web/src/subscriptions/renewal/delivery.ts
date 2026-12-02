@@ -116,16 +116,15 @@ export async function sendRenewalNotice(input: {
       HtmlBody: email.html,
       MessageStream: "outbound",
       Tag: "RenewalMailer.reminder",
-      Headers: [
-        { Name: "X-PM-Tag", Value: "RenewalMailer.reminder" },
-        { Name: "X-egghead-classification", Value: "transactional" },
-      ],
+      Headers: [{ Name: "X-egghead-classification", Value: "transactional" }],
     }),
   });
+  // Authentication/authorization/throttle failures are ours, not bad recipients.
+  if ([401, 403, 429].includes(response.status)) return { status: "provider-error" } as const;
   const payload: unknown = await response.json();
   // Only explicit Postmark rejection responses are known not to have accepted mail.
   if (
-    [400, 401, 403, 404, 413, 415, 422, 429].includes(response.status) &&
+    [400, 404, 413, 415, 422].includes(response.status) &&
     rejectedNotice.safeParse(payload).success
   )
     return { status: "rejected" } as const;

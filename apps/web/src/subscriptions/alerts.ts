@@ -39,6 +39,10 @@ export function reportSubscriptionReceipt(code: string, detail: Detail = {}) {
 }
 
 /** Record something worth a human look that does not stop the event. */
+export function reportSubscriptionWarning(code: string, detail: Detail = {}) {
+  console.warn(`[egghead-subscriptions] warning=${code} ${JSON.stringify(detail)}`);
+}
+
 export function reportSubscriptionAlert(code: string, detail: Detail = {}) {
   console.error(`[egghead-subscriptions] alert=${code} ${JSON.stringify(detail)}`);
 }

@@ -17,14 +17,16 @@ Sources in egghead-rails:
   Subject and from address are copied verbatim.
 - Both complete as-sent bodies in `templates.ts` come from Rails ActionMailer
   6.0.6.1 rendering the mailer, the complete `responsive_email` layout and its
-  pinned Premailer delivery interceptor (1.12.0 / Premailer 1.19.0). The HTML
+  pinned Premailer delivery interceptor (1.12.0 / Premailer 1.19.0), with the actual
+  `config/initializers/premailer.rb`: preserve_styles=true and remove_ids=true. The HTML
   wrapper, inlined styles, 600px container, copy/typos and CRLF text trailing
   newlines are preserved. Six synthetic Rails-rendered fixtures compare complete
   bodies, sender, subject, tag and classification, not fragments.
   The current CB user's stored name is used as-is, including all words and blanks.
   Only null falls back to “there”, matching Rails' `first_name || "there"`.
-  No stored recipient snapshot. Postmark receives Tag and X-PM-Tag
+  No stored recipient snapshot. Postmark receives the tag once, as API Tag
   `RenewalMailer.reminder`, plus X-egghead-classification `transactional`.
+  There is no duplicate X-PM-Tag custom header.
 
 Stripe GETs use the existing restricted GET scope, API version 2024-06-20, no caching.
 A current_period_end envelope bounds the list to the target UTC date plus 30 hours;
@@ -44,8 +46,9 @@ catch up absent rows, but never reclaim any existing row.
 
 Required EGGHEAD_RENEWAL_FIRST_DAY is the first Chicago notice day owned by CB.
 Catch-up never crosses before that watermark: earlier days belonged to Rails and
-have no CB journal rows. Missing watermark alerts and sends nothing. Never backdate
-it, or catch-up could duplicate previously sent Rails notices.
+have no CB journal rows. Missing/malformed watermark alerts before reads and sends
+nothing. If sending is enabled before that day, a lower-level warning is queued.
+Never backdate it, or catch-up could duplicate previously sent Rails notices.
 
 ## Recipient evidence
 
@@ -64,10 +67,12 @@ No new recipient-map table and no billing-email fallback.
 Requires the existing imported grant map to be operator-filled. New purchases
 depend on checkout preserving the existing fields.ownerId contract. Missing,
 conflicting or unimported ownership stays closed and must appear in dry-run review.
+Every owner-mismatch is counted and listed by suffix in the run report, raises an
+existing-channel alert, and sets activationBlocked=true. It is not a routine silent skip.
 
 ## Durable no-resend state machine
 
-`absent -> claimed -> sent | erased | disabled | rejected | ambiguous`.
+`absent -> claimed -> sent | erased | disabled | rejected | provider-error | ambiguous`.
 
 `failed` is a batch/alert receipt for a final failed step, not a terminal journal row:
 an absent row must remain eligible for catch-up. A claim acknowledgement lost after
@@ -75,24 +80,46 @@ commit may still leave a row; the next read refuses it, never reclaiming it.
 `stuck-claimed` names a persisted claimed row, not another write state.
 The unused `suppressed` state has been removed from the unapplied DDL.
 
-The primary key is subscription plus current period end. INSERT autocommits before
-delivery. There is no lease, TTL, DELETE, reclaim, or automatic resend. Existing
+The primary key is subscription plus current period end. A persistent
+RenewalNoticeSubscription mutex row serializes claims for that subscription, including
+different period ends. Within the transaction, an existing sent/claimed/ambiguous row
+within ±2 Chicago calendar dates blocks the new claim. The indexed UTC envelope is
+filtered by Chicago dates, including DST, not elapsed 48-hour arithmetic.
+The claim transaction commits before any provider call. MySQL transaction methods
+are used, not prepared START TRANSACTION statements. There is no lease, TTL, DELETE,
+reclaim, or automatic resend. Existing
 claimed rows mean potentially sent, even if the process died before calling mail.
 Unknown provider outcomes and receipt-update failures produce an ambiguous signal.
-An INSERT acknowledgement lost after commit also cannot lead to a second send.
+A COMMIT acknowledgement lost after commit also cannot lead to a second send.
 
 This gives **at most one automatic send attempt**, not exactly-once email delivery.
 An operator must investigate claimed/ambiguous rows against provider evidence.
 Never clear a claim merely because a run failed. Preserve the journal on rollback.
-Explicit Postmark 4xx rejection bodies with positive ErrorCode are recorded as
-rejected, never automatically retried; unknown/error/malformed responses remain
-ambiguous. Rejected notices use the same permanent no-resend rule.
+Postmark 401/403/429 are our authentication/authorization/throttle failures:
+provider-error, with renewal-provider-error alerts, never labelled bad recipients.
+Other explicit 4xx rejection bodies with positive ErrorCode are recorded as rejected.
+Neither state is automatically retried; both remain visible on replay without another
+provider attempt. Unknown/error/malformed responses remain ambiguous.
 
-Failures, ambiguities, stuck claims and clear rejections alert through the existing
-`subscriptions/alerts.ts` channel, with suffix only, never email or exception text.
+Failures, owner mismatches, ambiguities, stuck claims, clear rejections and provider
+errors are collected without emitting inside candidate steps. One memoized
+`renewal-report` end-of-run step emits through `subscriptions/alerts.ts`, deduplicating
+by code/suffix/day, so ordinary Inngest replays do not re-emit failure alerts.
+Alerts contain suffix only, never email or exception text. Counts and owner suffixes
+are in the summary. Unexpected function failures use onFailure: alertOnRetriesExhausted.
 A separate indexed journal scan keeps alerting on old claimed/ambiguous rows outside
 the catch-up horizon. Batch attempt counts and unresolved backlog counts are separate;
 a failed scan alerts and reports scanFailed instead of pretending the backlog is empty.
+
+`rails-baseline.json` is a sequential, read-only Rails export for 30 notice days,
+2026-11-02 through 2026-12-01: 135 eligible cohorts, including 13 on the chosen parity
+day. This is **expected cohort activity, not delivery history**. Current period-end
+roll-forward means this snapshot cannot reconstruct past delivered notices.
+A zero current-day discovery against this positive baseline queues
+renewal-unexpected-empty and blocks activation review. This is an anomaly alarm,
+not a claim that zero is impossible or that mail was definitely missed. Refresh the
+aggregate with `fixtures/rails-baseline.sql` when reviewing the baseline; retain counts
+only and use a read-only environment-credential wrapper, never a URL in argv.
 
 ## Renewal-specific suppression
 
@@ -140,7 +167,8 @@ The dry run does not consult the journal and is not a definitive send list.
 ## Operator activation, separately approved
 
 1. Review and apply only `migrations/0001-renewal-notice-claim.sql`; never at deploy.
-   Runtime needs SELECT, INSERT and UPDATE on RenewalNoticeClaim, SELECT on the
+   Runtime needs SELECT, INSERT and UPDATE on RenewalNoticeClaim and
+   RenewalNoticeSubscription, SELECT on the
    existing identity and suppression tables. No DELETE or schema permission.
 2. Verify the grant map and scoped ownership imports, native checkout owner fields,
    and fresh suppression table/key. Resolve dry-run mismatches first.
@@ -157,7 +185,10 @@ The dry run does not consult the journal and is not a definitive send list.
    `TZ=America/Chicago 10 0 * * *`, then monitor counts and journal outcomes.
 
 Rollback: disable EGGHEAD_RENEWAL_SEND_ENABLED. Keep the table and all rows. Do not
-blindly re-enable Rails; first reconcile periods already attempted here.
+blindly re-enable Rails; first reconcile periods already attempted here. If Rails ever
+sends again, move EGGHEAD_RENEWAL_FIRST_DAY forward to the next CB-owned notice day
+before returning to CB, so catch-up cannot replay the intervening Rails-owned days.
+Never move it backward; preserve both journal tables.
 
 ## Checks
 

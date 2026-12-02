@@ -79,7 +79,11 @@ describe("named renewal transport guards", () => {
     expect(request?.[1]?.redirect).toBe("error");
     expect(request?.[1]?.body).toContain('"MessageStream":"outbound"');
     expect(request?.[1]?.body).toContain('"Tag":"RenewalMailer.reminder"');
-    expect(request?.[1]?.body).toContain('"Name":"X-PM-Tag","Value":"RenewalMailer.reminder"');
+    expect(request?.[1]?.body).not.toContain('"Name":"X-PM-Tag"');
+    const body = request?.[1]?.body;
+    expect(typeof body === "string" ? body.match(/RenewalMailer\.reminder/g) : null).toHaveLength(
+      1,
+    );
     expect(request?.[1]?.body).toContain(
       '"Name":"X-egghead-classification","Value":"transactional"',
     );
@@ -108,6 +112,18 @@ describe("named renewal transport guards", () => {
     );
     expect(fetchEmail).not.toHaveBeenCalled();
   });
+  it.each([401, 403, 429])(
+    "Postmark %i is our provider error, not a bad recipient",
+    async (status) => {
+      const { input } = setup();
+      expect(
+        await sendRenewalNotice({
+          ...input,
+          fetchEmail: async () => new Response("upstream HTML", { status }),
+        }),
+      ).toEqual({ status: "provider-error" });
+    },
+  );
   it("keeps a definite Postmark 422 rejection separate from ambiguity", async () => {
     const { input } = setup();
     expect(

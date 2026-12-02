@@ -5,6 +5,7 @@ import { readFile } from "node:fs/promises";
 import mysql from "mysql2/promise";
 import { z } from "zod";
 import { createRenewalJournal } from "./journal";
+import { mapInOrder } from "../grants/in-order";
 import { renewalRecipient } from "./recipient";
 import { attemptRenewal, type RenewalDeps } from "./handler";
 
@@ -27,7 +28,10 @@ before(async () => {
     new URL("./migrations/0001-renewal-notice-claim.sql", import.meta.url),
     "utf8",
   );
-  await first.execute(ddl);
+  await mapInOrder(
+    ddl.split(/;\s*\n/).filter((sql) => sql.trim()),
+    (sql) => first.execute(sql),
+  );
   // Fresh fixture tables, never touching a shared schema. No IF NOT EXISTS.
   await first.execute(
     "CREATE TABLE GrantSubscriptionMap (stripeSubscriptionId VARCHAR(255) PRIMARY KEY, sourceId VARCHAR(191))",
@@ -72,6 +76,30 @@ void test("real MySQL concurrent claims commit once, persist across connections,
     true,
   );
   await assert.rejects(journal.complete(key, "erased"), /outcome not recorded/);
+});
+void test("real concurrent shifted-period claims serialize across the Chicago DST horizon", async () => {
+  const base = {
+    subscriptionId: "sub_synthetic_shift",
+    periodEnd: Date.parse("2026-11-01T05:30:00Z") / 1000,
+  };
+  const shifted = { ...base, periodEnd: Date.parse("2026-11-03T06:30:00Z") / 1000 };
+  const claims = await Promise.all([journal.claim(base), peer.claim(shifted)]);
+  assert.equal(claims.filter(Boolean).length, 1);
+  const winner = claims[0] ? base : shifted;
+  const loser = claims[0] ? shifted : base;
+  await journal.complete(winner, "sent");
+  assert.equal(await peer.claim(loser), false);
+  assert.equal(await peer.nearby(loser), "sent");
+  assert.equal(await peer.claim({ ...base, periodEnd: base.periodEnd + 365 * 86400 }), true);
+  const boundary = { ...base, subscriptionId: "sub_synthetic_calendar_boundary" };
+  await journal.claim(boundary);
+  await journal.complete(boundary, "ambiguous");
+  assert.equal(await peer.claim({ ...boundary, periodEnd: shifted.periodEnd }), false);
+  // Three calendar dates away is outside the horizon, even below 72 elapsed hours.
+  assert.equal(
+    await peer.claim({ ...boundary, periodEnd: Date.parse("2026-11-04T06:00:00Z") / 1000 }),
+    true,
+  );
 });
 void test("real journal backlog masks identifiers, retains old claims and never reclaims clear rejections", async () => {
   const old = { subscriptionId: "sub_synthetic_oldclaim", periodEnd: 100 };

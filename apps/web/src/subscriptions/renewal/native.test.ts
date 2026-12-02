@@ -139,7 +139,13 @@ describe("IDs-only dry run and Rails parity", () => {
         firstName: null,
         email: owner.email,
       }),
-      journal: { state: forbidden, claim: forbidden, complete: forbidden, unresolved: forbidden },
+      journal: {
+        state: forbidden,
+        nearby: forbidden,
+        claim: forbidden,
+        complete: forbidden,
+        unresolved: forbidden,
+      },
       send: forbidden,
       log: () => {},
     };
