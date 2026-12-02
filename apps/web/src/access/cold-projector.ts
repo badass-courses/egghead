@@ -65,6 +65,8 @@ export interface RecoveryResult {
   readonly status: "complete" | "pending_reconciliation" | "blocked";
   readonly changed: number;
   readonly reasons: readonly string[];
+  /** Old/unproved source history is excluded, never resurrected by a lift. */
+  readonly erasureExcludedPurchases?: number;
 }
 
 function sameGrant(row: CbEntitlement, expected: ExpectedEntitlement) {
@@ -127,16 +129,26 @@ export async function projectClaimedSubject(input: {
     if (!current.userExists || !isDeepStrictEqual(current.claim, claim))
       throw new Error("unproved or missing user claim");
     const suppressionCheck = input.isSuppressed ?? runtimeSuppressionCheck("import");
+    const identitiesToCheck = [
+      { email: current.email },
+      ...record.evidence.users.map((user) => ({ email: user.email })),
+    ];
+    const blockedPurchases = await Promise.all(
+      record.evidence.purchases.map((purchase) =>
+        isImportIdentitySuppressed({
+          identities: identitiesToCheck,
+          check: suppressionCheck,
+          sourceCreatedAt: purchase.createdAt,
+        }),
+      ),
+    );
+    const erasureExcludedPurchases = blockedPurchases.filter(Boolean).length;
+    const erasureCounts = erasureExcludedPurchases ? { erasureExcludedPurchases } : {};
     if (
-      await isImportIdentitySuppressed({
-        identities: [
-          { email: current.email },
-          ...record.evidence.users.map((user) => ({ email: user.email })),
-        ],
-        check: suppressionCheck,
-      })
+      blockedPurchases.every(Boolean) &&
+      (await isImportIdentitySuppressed({ identities: identitiesToCheck, check: suppressionCheck }))
     ) {
-      return { status: "blocked", changed: 0, reasons: ["erasure_suppression"] };
+      return { status: "blocked", changed: 0, reasons: ["erasure_suppression"], ...erasureCounts };
     }
     const archivedBan = record.evidence.users.some((user) => user.isBanned);
     if (
@@ -144,7 +156,7 @@ export async function projectClaimedSubject(input: {
       record.subject.disposition !== "eligible" ||
       archivedBan
     ) {
-      return { status: "blocked", changed: 0, reasons: ["subject_blocked"] };
+      return { status: "blocked", changed: 0, reasons: ["subject_blocked"], ...erasureCounts };
     }
     // A claim represents validated proof, including any SAML restriction. Slice C owns that gate.
     if (!current.overridesComplete) {
@@ -152,6 +164,7 @@ export async function projectClaimedSubject(input: {
         status: "pending_reconciliation",
         changed: 0,
         reasons: ["current_overrides_unavailable"],
+        ...erasureCounts,
       };
     }
     if (record.evidence.users.length !== 1 && record.result !== "empty") {
@@ -159,6 +172,7 @@ export async function projectClaimedSubject(input: {
         status: "pending_reconciliation",
         changed: 0,
         reasons: ["missing_subject_identity"],
+        ...erasureCounts,
       };
     }
     const reasons = new Set<PendingReason>();
@@ -177,7 +191,8 @@ export async function projectClaimedSubject(input: {
     if (record.evidence.roleGrants.length) {
       reasons.add("special_role_review_required");
     }
-    const purchases = record.evidence.purchases.filter((purchase) => {
+    const purchases = record.evidence.purchases.filter((purchase, index) => {
+      if (blockedPurchases[index]) return false;
       if (current.deniedPurchaseIds.includes(purchase.railsSellablePurchaseId)) return false;
       const decision = purchaseEligibility(purchase, input.now.getTime());
       if (decision === "allow") return true;
@@ -231,6 +246,7 @@ export async function projectClaimedSubject(input: {
       status: reasons.size ? "pending_reconciliation" : "complete",
       changed,
       reasons: [...reasons].toSorted(),
+      ...erasureCounts,
     };
   });
 }

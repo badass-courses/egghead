@@ -41,6 +41,7 @@
 // local wall-clock strings, and CourseBuilder runs in UTC.
 
 import { createHash } from "node:crypto";
+import { redactAccessReport } from "./access-report-privacy";
 import { captureUndo } from "../apps/web/src/access/rails-access-delta-rollback";
 import { parseOnlyUsers, selectUserOps } from "../apps/web/src/access/rails-access-delta-canary";
 import { chmod, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
@@ -61,6 +62,7 @@ import {
 } from "../apps/web/src/access/rails-access-delta";
 import {
   gateInputsDiff,
+  isErasureHoldReviewReference,
   hostSha256,
   databaseUserSha256,
   newCursor,
@@ -106,7 +108,7 @@ function usage(message?: string): never {
   console.error(
     "usage: access-delta --export <file.jsonl> [--out <dir>] [--user <railsUserId|cbUserId|email>]... " +
       "[--identity-pass] [--apply|--resume] [--expect-plan <sha256>] [--confirm-database <db>] " +
-      "[--batch-size N] [--max-batches N] [--allow-large-revoke] [--accept-bare-pro <sha256>] [--accept-erasure-org-holds <sha256>] " +
+      "[--batch-size N] [--max-batches N] [--allow-large-revoke] [--accept-bare-pro <sha256>] [--accept-erasure-org-holds <sha256>] [--erasure-hold-review <ratking:id|sha256:receipt>] [--held-revocations-report <private-file>] " +
       "[--previous-receipt <receipt.json>] [--allow-backing-growth] [--held-seat-flag <membershipId>=clear|keep]... " +
       "[--accept-first-backing <sourceType>=<count>]... [--accept-stale-legacy <sha256>] [--accept-stale-managed <sha256>] [--only-users <file>] [--accept-orphan-grants <sha256>] [--accept-held-org-reach <sha256>] " +
       "[--max-identity-ops 50] [--legacy-stale-days 45] [--bare-pro-active-days 365] " +
@@ -204,7 +206,25 @@ function describeUser(
   shadow: ShadowResult,
   query: string,
   context: Parameters<typeof findUserShadow>[2],
+  analysis: DeltaAnalysis,
 ) {
+  const railsId = analysis.plan.identities.has(query)
+    ? query
+    : context.railsUserIdByEmailKey.get(emailUniquenessKey(query));
+  const identity = railsId ? analysis.plan.identities.get(railsId) : undefined;
+  if (railsId && identity?.kind === "pending_identity") {
+    const opaqueId = analysis.reportPrivacy.reference?.("rails-user", railsId);
+    const pending = analysis.plan.erasurePendingIdentities.items.find(
+      (item) => item.opaqueId === opaqueId,
+    );
+    return {
+      label,
+      verdict: "pending_identity",
+      reason: identity.reason,
+      eligibleGrants: pending?.eligibleGrants ?? 0,
+      opaqueId: opaqueId ?? "erasure_subject",
+    };
+  }
   const found: UserShadow | null = findUserShadow(shadow, query, context, emailUniquenessKey);
   if (!found)
     return { label, verdict: "neither Rails nor CourseBuilder grants this user anything" };
@@ -263,6 +283,8 @@ async function main() {
       "allow-large-revoke": { type: "boolean", default: false },
       "accept-bare-pro": { type: "string" },
       "accept-erasure-org-holds": { type: "string" },
+      "erasure-hold-review": { type: "string" },
+      "held-revocations-report": { type: "string" },
       "previous-receipt": { type: "string" },
       "allow-backing-growth": { type: "boolean", default: false },
       "held-seat-flag": { type: "string", multiple: true },
@@ -289,6 +311,13 @@ async function main() {
   if (!exportPath) usage("--export is required");
   if (values.apply && values.resume) usage("--apply and --resume are exclusive");
   const writing = values.apply || values.resume;
+  if (
+    values["erasure-hold-review"] !== undefined &&
+    !isErasureHoldReviewReference(values["erasure-hold-review"])
+  )
+    usage(
+      "--erasure-hold-review requires ratking:<decision-id> or sha256:<review-receipt>; never a person identifier",
+    );
   const onlyUsers = values["only-users"]
     ? parseOnlyUsers(await readFile(values["only-users"], "utf8"))
     : undefined;
@@ -332,6 +361,7 @@ async function main() {
     allowLargeRevoke: values["allow-large-revoke"],
     acceptBarePro: values["accept-bare-pro"] ?? null,
     acceptErasureOrgHolds: values["accept-erasure-org-holds"] ?? null,
+    erasureHoldReview: values["erasure-hold-review"] ?? null,
     acceptStaleLegacy: values["accept-stale-legacy"] ?? null,
     acceptStaleManaged: values["accept-stale-managed"] ?? null,
     acceptOrphanGrants: values["accept-orphan-grants"] ?? null,
@@ -399,6 +429,13 @@ async function main() {
   await chmod(outDir, 0o700);
 
   const mode = values.resume ? "resume" : values.apply ? "apply" : "dry-run";
+  const heldReportPath = path.resolve(
+    values["held-revocations-report"] ?? path.join(outDir, `${mode}-held-revocations.json`),
+  );
+  if (await gitWorkTreeOf(heldReportPath))
+    usage(
+      "--held-revocations-report must be outside a git work tree; use the private --out folder",
+    );
   const receiptPath = path.join(
     outDir,
     mode === "dry-run" ? "receipt.json" : `${mode}-receipt.json`,
@@ -415,7 +452,12 @@ async function main() {
     );
   }
   if (mode === "resume" && !existingCursor) usage(`--resume: no cursor.json in ${outDir}`);
-  const analysisNowMs = analysisClockMs(railsExport, nowOverride);
+  const reviewedPlan = writing ? parsePlan(await readFile(planPath, "utf8")) : null;
+  if (reviewedPlan && reviewedPlan.analysisNowMs !== analysisClockMs(railsExport, null))
+    usage(
+      "reviewed analysis clock differs from the frozen export; --now plans are what-if only; create a new dry run without --now",
+    );
+  const analysisNowMs = reviewedPlan?.analysisNowMs ?? analysisClockMs(railsExport, nowOverride);
   const analyzeOptions = { pass, seatFlagRulings: rulings, legacyStaleDays, bareProActiveDays };
   const db = getEggheadDatabase();
 
@@ -440,6 +482,8 @@ async function main() {
       },
     );
     let finalGate = built.gate;
+    let reportPrivacy = analysis.reportPrivacy;
+    let erasureHolds = built.erasureOrgHolds;
     const receipt: Record<string, unknown> = {
       ...built,
       analysisClock: new Date(analysisNowMs).toISOString(),
@@ -455,16 +499,28 @@ async function main() {
       const context = lookupContext(railsExport, analysis, extra);
       for (const query of userQueries) {
         console.log(
-          JSON.stringify({
-            query,
-            before: describeUser("Rails vs CourseBuilder now", analysis.before, query, context),
-            afterSimulatedApply: describeUser(
-              "Rails vs CourseBuilder after apply",
-              analysis.after,
-              query,
-              context,
+          JSON.stringify(
+            redactAccessReport(
+              {
+                query,
+                before: describeUser(
+                  "Rails vs CourseBuilder now",
+                  analysis.before,
+                  query,
+                  context,
+                  analysis,
+                ),
+                afterSimulatedApply: describeUser(
+                  "Rails vs CourseBuilder after apply",
+                  analysis.after,
+                  query,
+                  context,
+                  analysis,
+                ),
+              },
+              reportPrivacy,
             ),
-          }),
+          ),
         );
       }
     }
@@ -481,6 +537,7 @@ async function main() {
           pass,
           gateInputs,
           generatedAt,
+          analysisNowMs,
           ops: selectUserOps(analysis.plan.ops, analysis.snapshot, onlyUsers),
           undoRows: await captureUndo(
             db,
@@ -492,7 +549,8 @@ async function main() {
       );
       receipt["planFile"] = planPath;
     } else {
-      const plan = parsePlan(await readFile(planPath, "utf8"));
+      const plan = reviewedPlan;
+      if (!plan) throw new Error("Missing reviewed plan; refusing writes");
       if (JSON.stringify(plan.onlyUsers) !== JSON.stringify(onlyUsers))
         throw new Error("--only-users differs from reviewed plan");
       if (plan.runtime !== safety.runtime) throw new Error("plan runtime differs from target");
@@ -562,6 +620,42 @@ async function main() {
         saveCursor: (next) => writePrivate(cursorPath, `${JSON.stringify(next)}\n`),
       });
       const { undoRows: privateUndoRows, ...publicCursor } = result.cursor;
+      const verifiedReceipt = buildReceipt(railsExport, result.verifyAnalysis, {
+        mode,
+        generatedAt,
+        target,
+        gateInputs,
+        previousBackingCounts: previousBacking?.counts ?? null,
+      });
+      erasureHolds = verifiedReceipt.erasureOrgHolds;
+      const reference = reportPrivacy.reference ?? result.verifyAnalysis.reportPrivacy.reference;
+      reportPrivacy = {
+        railsUserIds: new Set([
+          ...reportPrivacy.railsUserIds,
+          ...result.verifyAnalysis.reportPrivacy.railsUserIds,
+        ]),
+        cbUserIds: new Set([
+          ...reportPrivacy.cbUserIds,
+          ...result.verifyAnalysis.reportPrivacy.cbUserIds,
+        ]),
+        ...(reference ? { reference } : {}),
+      };
+      finalGate = {
+        ...verifiedReceipt.gate,
+        complete:
+          verifiedReceipt.gate.complete &&
+          result.cursor.complete &&
+          result.verify.remainingOps === 0,
+        completionState:
+          result.cursor.complete && result.verify.remainingOps === 0
+            ? verifiedReceipt.gate.completionState
+            : "blocked",
+      };
+      receipt["gate"] = finalGate;
+      receipt["pendingIdentity"] = verifiedReceipt.pendingIdentity;
+      receipt["erasureSourceRecordsExcluded"] = verifiedReceipt.erasureSourceRecordsExcluded;
+      receipt["reviewedErasureHolds"] = built.erasureOrgHolds;
+      receipt["erasureOrgHolds"] = erasureHolds;
       receipt["apply"] = {
         cursor: publicCursor,
         rollbackRows: privateUndoRows?.length ?? 0,
@@ -571,18 +665,37 @@ async function main() {
         timing: result.timing,
         verify: result.verify,
         erasureExclusions: result.verifyAnalysis.liftedErasureExclusions,
-        erasureOrgHolds: result.verifyAnalysis.plan.erasureOrgHolds,
+        erasureOrgHolds: erasureHolds,
       };
-      const freshHold = result.verifyAnalysis.plan.erasureOrgHolds;
-      if (freshHold.count > 0 && gateInputs.acceptErasureOrgHolds !== freshHold.scopeSha256) {
+      const freshHold = erasureHolds;
+      const freshHoldsPresent = freshHold.count > 0 || freshHold.heldRevocations.count > 0;
+      if (
+        freshHoldsPresent ||
+        built.erasureOrgHolds.count > 0 ||
+        built.erasureOrgHolds.heldRevocations.count > 0
+      ) {
+        finalGate = {
+          ...finalGate,
+          erasure_held_revocations: {
+            count: freshHold.heldRevocations.count,
+            scopeSha256: freshHold.scopeSha256,
+            accepted: !freshHoldsPresent || freshHold.accepted,
+            reviewReference: freshHold.reviewReference,
+          },
+        };
+        receipt["gate"] = finalGate;
+      }
+      if (freshHoldsPresent && !freshHold.accepted) {
         console.error(
           "access-delta: erasure_org_holds changed during apply; writes to that scope were held. Replan and review --accept-erasure-org-holds before continuing",
         );
         finalGate = {
+          ...finalGate,
           pass: false,
           failures: [
             ...built.gate.failures,
-            "erasure_org_holds changed during apply; a new reviewed acceptance is required",
+            ...verifiedReceipt.gate.failures.filter((failure) => failure.startsWith("erasure_")),
+            "erasure_org_holds / erasure_held_revocations changed during apply; a new reviewed acceptance is required",
           ],
         };
         receipt["gate"] = finalGate;
@@ -601,13 +714,28 @@ async function main() {
       }
     }
 
-    await writePrivate(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`);
+    const heldReport = {
+      format: "egghead-erasure-held-revocations/v1",
+      generatedAt,
+      analysisClock: new Date(analysisNowMs).toISOString(),
+      scopeSha256: erasureHolds.scopeSha256,
+      count: erasureHolds.heldRevocations.count,
+      items: erasureHolds.heldRevocations.items,
+      reviewReference: erasureHolds.reviewReference,
+      decision: erasureHolds.decision,
+      heldScopeWritesAuthorized: false,
+    };
+    await mkdir(path.dirname(heldReportPath), { recursive: true, mode: 0o700 });
+    await writePrivate(heldReportPath, `${JSON.stringify(heldReport, null, 2)}\n`);
+    receipt["heldRevocationsReport"] = heldReportPath;
+    const publicReceipt = redactAccessReport(receipt, reportPrivacy);
+    await writePrivate(receiptPath, `${JSON.stringify(publicReceipt, null, 2)}\n`);
     const gate = analysis.after.summary;
-    if (values.json) console.log(JSON.stringify(receipt, null, 2));
+    if (values.json) console.log(JSON.stringify(publicReceipt, null, 2));
     console.error(
       `access-delta ${mode}${pass === "identity" ? " (identity pass)" : ""}: ${analysis.plan.ops.length} changes; ` +
         `before under=${analysis.before.summary.underGrantUsers} over=${analysis.before.summary.overGrantUsers}; ` +
-        `after under=${gate.underGrantUsers} over=${gate.overGrantUsers}; gate ${finalGate.pass ? "pass" : "FAIL"}; ` +
+        `after under=${gate.underGrantUsers} over=${gate.overGrantUsers}; gate ${finalGate.pass ? "pass" : "FAIL"}; completion=${finalGate.completionState}; pending_identity=${finalGate.pending_identity.count}; ` +
         `plan ${built.changes.planSha256}; receipt ${receiptPath}`,
     );
     process.exitCode = exitCode;

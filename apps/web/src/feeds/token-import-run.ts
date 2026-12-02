@@ -87,6 +87,7 @@ export async function importBatch(
         !user ||
         (await isImportIdentitySuppressed({
           identities: [{ hmac: row.emailHmac, contains }, { email: user.email }],
+          sourceCreatedAt: row.sourceCreatedAt,
           check,
         }))
       )
@@ -177,6 +178,10 @@ export type LegacyFeedTokenImportSummary = {
 };
 
 export function assertFeedSourceHmacs(input: ReturnType<typeof parseLegacyFeedTokenExport>) {
+  if (input.sourceCreationInvalidLines?.length)
+    throw new Error(
+      "Feed source creation proof is malformed; refuse the entire sync before absent-row revocation",
+    );
   if (!input.sourceHmacHeader || input.sourceHmacInvalidLines.length > 0) {
     throw new Error(
       "Feed source HMAC missing or invalid; create a fresh Rails export before syncing",

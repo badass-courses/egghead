@@ -31,6 +31,15 @@ export async function requestEmailLink(
   );
 }
 
+/** Compare public bodies/redirects, never session cookies or delivered tokens. */
+export async function verifyRequestResponse(response: Response) {
+  return {
+    status: response.status,
+    location: response.headers.get("location"),
+    body: await response.clone().text(),
+  };
+}
+
 export function linkFromText(text: string) {
   const link = text.match(/https?:\/\/[^\s<>"()]+\/api\/auth\/callback\/[^\s<>"()]+/g)?.[0];
   if (!link) throw new Error("Missing synthetic requested link");

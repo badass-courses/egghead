@@ -39,16 +39,18 @@
 -- by Rails user id ascending (the importer's resume cursor depends on that):
 --
 --   {"railsUserId":1,"email":"a@example.com","lastActiveAt":"…Z",
---    "lessons":[{"railsLessonId":10,"slug":"…","completedAt":"…Z"}],
---    "series":[{"railsPlaylistId":5,"railsSeriesId":null,"slug":"…","completedAt":"…Z"}]}
+--    "lessons":[{"railsLessonId":10,"slug":"…","completedAt":"…Z","createdAt":"…Z"}],
+--    "series":[{"railsPlaylistId":5,"railsSeriesId":null,"slug":"…","completedAt":"…Z","createdAt":"…Z"}]}
 --
 -- Completion rules, matching what Rails shows learners today
 -- (`Lesson.completed_by_user`, `SeriesProgress#completed_lessons`):
 --   * a lesson counts as completed when the user has a lesson_view with
 --     did_complete = true on the lesson's CURRENT lesson version. Rails does not
 --     show completions of superseded versions, so they are not exported.
---   * Rails has no completed_at for lessons. completedAt is the latest
---     updated_at (falling back to created_at) of the user's completed views.
+--   * Rails has no completed_at for lessons. Export each completed view's
+--     updated_at (falling back to created_at), with its ORIGINAL created_at.
+--     The importer filters privacy-ineligible rows before keeping the latest
+--     completion per resource. Never collapse old/new source rows together here.
 --   * series progress is exported only when is_complete = true on egghead.io,
 --     with completed_at falling back to updated_at.
 --
@@ -115,7 +117,7 @@ recent_series_users AS (
 active_users AS (
   SELECT
     u.id,
-    lower(trim(u.email)) AS email,
+    u.email AS email, -- Ruby-compatible HMAC normalization runs in the importer.
     GREATEST(
       u.current_sign_in_at,
       u.last_sign_in_at,
@@ -140,14 +142,14 @@ completed_lessons AS (
     lv.user_id,
     l.id AS lesson_id,
     l.slug,
-    MAX(COALESCE(lv.updated_at, lv.created_at)) AS completed_at
+    COALESCE(lv.updated_at, lv.created_at) AS completed_at,
+    lv.created_at AS created_at
   FROM lesson_views lv
   JOIN active_users au ON au.id = lv.user_id
   JOIN lessons l
     ON l.id = lv.lesson_id
    AND lv.lesson_version_id = l.current_lesson_version_id
   WHERE lv.did_complete
-  GROUP BY lv.user_id, l.id, l.slug
 ),
 lessons_by_user AS (
   SELECT
@@ -156,9 +158,10 @@ lessons_by_user AS (
       json_build_object(
         'railsLessonId', lesson_id,
         'slug', slug,
-        'completedAt', to_char(completed_at, 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+        'completedAt', to_char(completed_at, 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+        'createdAt', to_char(created_at, 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
       )
-      ORDER BY lesson_id
+      ORDER BY lesson_id, created_at, completed_at
     ) AS lessons
   FROM completed_lessons
   GROUP BY user_id
@@ -174,12 +177,12 @@ completed_series AS (
         CASE WHEN sp.progressable_type = 'Series' THEN sp.progressable_id END
       )
     END AS series_id,
-    MAX(COALESCE(sp.completed_at, sp.updated_at)) AS completed_at
+    COALESCE(sp.completed_at, sp.updated_at) AS completed_at,
+    sp.created_at AS created_at
   FROM series_progresses sp
   JOIN active_users au ON au.id = sp.user_id
   WHERE sp.is_complete
     AND COALESCE(sp.site, 'egghead.io') = 'egghead.io'
-  GROUP BY 1, 2, 3
 ),
 series_by_user AS (
   SELECT
@@ -189,9 +192,10 @@ series_by_user AS (
         'railsPlaylistId', cs.playlist_id,
         'railsSeriesId', cs.series_id,
         'slug', COALESCE(p.slug, s.slug),
-        'completedAt', to_char(cs.completed_at, 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+        'completedAt', to_char(cs.completed_at, 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+        'createdAt', to_char(cs.created_at, 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
       )
-      ORDER BY cs.playlist_id NULLS LAST, cs.series_id NULLS LAST
+      ORDER BY cs.playlist_id NULLS LAST, cs.series_id NULLS LAST, cs.created_at, cs.completed_at
     ) AS series
   FROM completed_series cs
   LEFT JOIN playlists p ON p.id = cs.playlist_id

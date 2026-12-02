@@ -23,7 +23,7 @@
     "checkout:customer:smoke": "tsx --tsconfig apps/web/tsconfig.json scripts/checkout-customer-smoke.ts",
     "membership:config:smoke": "tsx --tsconfig apps/web/tsconfig.json scripts/membership-configuration-smoke.ts",
     "profile:contract": "tsx --tsconfig apps/web/tsconfig.json scripts/profile-contract.ts",
-    "erasure:test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/erasure-suppression.test.ts scripts/erasure-producer-boundaries.test.ts && pnpm --filter @egghead/web exec vitest run src/access/erasure-preflip.test.ts && pnpm --filter @egghead/builder exec vitest run --config vitest.erasure.config.ts",
+    "erasure:test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/erasure-suppression.test.ts scripts/erasure-epoch.test.ts scripts/erasure-access-epoch.test.ts scripts/erasure-producer-boundaries.test.ts && pnpm --filter @egghead/core test && pnpm --filter @egghead/web exec vitest run src/access/erasure-preflip.test.ts && pnpm --filter @egghead/builder exec vitest run --config vitest.erasure.config.ts",
     "email:contract": "pnpm --filter @egghead/web exec vitest run src/coursebuilder/email-contract.test.ts",
     "email:sign-in-contract": "pnpm --filter @egghead/web exec vitest run src/coursebuilder/sign-in-email-contract.test.ts",
     "auth:wiring:contract": "tsx scripts/erasure-wiring-run.ts",

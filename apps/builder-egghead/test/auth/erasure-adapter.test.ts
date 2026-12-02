@@ -14,6 +14,7 @@ import {
 	requestEmailLink,
 	linkFromText,
 	consumeEmailLink,
+	verifyRequestResponse,
 } from '../../../web/test/auth/requested-email-flow'
 import { suppressionHmac } from '@egghead/core/erasure-suppression'
 import { getTableConfig } from 'drizzle-orm/mysql-core'
@@ -134,6 +135,10 @@ beforeAll(async () => {
 			'INSERT INTO egghead_User (id, email) VALUES (?, ?)',
 			[USER_ID, EMAIL],
 		)
+		await connection.execute(
+			'INSERT INTO egghead_Account (userId, type, provider, providerAccountId) VALUES (?, ?, ?, ?)',
+			[USER_ID, 'oauth', 'egghead', `linked-${RUN}`],
+		)
 	}
 	driver.execute = async (sql, params, array) => {
 		if (connection) {
@@ -155,6 +160,8 @@ beforeAll(async () => {
 				rowsAffected: 0,
 				insertId: '0',
 			}
+		if (sql.includes('from `egghead_Account`'))
+			return { rows: [], rowsAffected: 0, insertId: '0' }
 		if (sql.includes('from `egghead_User`')) {
 			const row = {
 				id: USER_ID,
@@ -324,10 +331,10 @@ it.each(['false', 'true'])(
 		vi.stubEnv('EGGHEAD_ERASURE_BLOCK_REGISTRATION', flag)
 		vi.stubEnv('EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY', undefined)
 		await expect(courseBuilderAdapter.getUserByEmail?.(EMAIL)).rejects.toThrow(
-			'identity configuration missing',
+			'erasure_paid_order_configuration_missing',
 		)
 		await expect(courseBuilderAdapter.findOrCreateUser(EMAIL)).rejects.toThrow(
-			'identity configuration missing',
+			'erasure_paid_order_configuration_missing',
 		)
 		expect(driver.queries).toHaveLength(0)
 	},
@@ -368,7 +375,7 @@ it('requested adapter has a last-boundary missing-key creation refusal', async (
 	).rejects.toThrow('Existing account required')
 	expect(driver.queries).toHaveLength(0)
 })
-it('actual builder authorizer refuses missing-key OAuth before identity lookup/creation without throwing', async () => {
+it('actual builder authorizer refuses an unlinked provider without creating or linking', async () => {
 	vi.stubEnv('EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY', undefined)
 	const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
 	const { authorizeBuilderSignIn } =
@@ -381,11 +388,62 @@ it('actual builder authorizer refuses missing-key OAuth before identity lookup/c
 		}),
 	).resolves.toBe(false)
 	expect(oauth).not.toHaveBeenCalled()
-	expect(driver.queries).toHaveLength(0)
+	expect(driver.queries).toHaveLength(1)
+	expect(driver.queries[0]).toContain('from `egghead_Account`')
 	expect(warn).toHaveBeenCalledWith(
-		'erasure_suppression: missing_key_oauth_refused count=1',
+		'erasure_suppression: missing_key_new_user_or_link_refused count=1',
 	)
 })
+it('requested auth adapter refuses a last-boundary new provider link without the key', async () => {
+	vi.stubEnv('EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY', undefined)
+	vi.spyOn(console, 'warn').mockImplementation(() => {})
+	const { requestedSignInAdapter } = await import('@/db')
+	const link = requestedSignInAdapter.linkAccount?.bind(requestedSignInAdapter)
+	if (!link) throw new Error('Auth linker missing')
+	await expect(
+		link({
+			userId: USER_ID,
+			type: 'oauth',
+			provider: 'egghead',
+			providerAccountId: `new-${RUN}`,
+		}),
+	).rejects.toThrow('Existing provider link required')
+	expect(driver.queries).toHaveLength(0)
+})
+it.skipIf(!rawUrl)(
+	'native existing provider link permits missing-key OAuth, never email matching or a new link',
+	async () => {
+		vi.stubEnv('EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY', undefined)
+		vi.spyOn(console, 'warn').mockImplementation(() => {})
+		const { authorizeBuilderSignIn } =
+			await import('@/server/requested-email-sign-in')
+		const oauth = vi.fn(async () => false)
+		const authorize = authorizeBuilderSignIn(oauth)
+		const params = {
+			user: { id: USER_ID, email: EMAIL, emailVerified: null },
+			account: {
+				provider: 'egghead',
+				providerAccountId: `linked-${RUN}`,
+				type: 'oauth' as const,
+			},
+		}
+		await expect(authorize(params)).resolves.toBe(true)
+		await expect(
+			authorize({
+				...params,
+				user: { ...params.user, id: `not-the-linked-user-${RUN}` },
+			}),
+		).resolves.toBe(false)
+		await expect(
+			authorize({
+				...params,
+				account: { ...params.account, provider: 'unlinked-provider' },
+			}),
+		).resolves.toBe(false)
+		expect(oauth).not.toHaveBeenCalled()
+		expect(driver.queries.every((sql) => sql.startsWith('select '))).toBe(true)
+	},
+)
 it.skipIf(!rawUrl).each(['lifted', 'missing-key'])(
 	'full builder Auth.js SMTP request, token, verified click and session: %s',
 	async (mode) => {
@@ -426,7 +484,7 @@ it.skipIf(!rawUrl).each(['lifted', 'missing-key'])(
 			return rows[0]?.count
 		}
 		const before = await countUsers()
-		await requestEmailLink(config, {
+		const knownResponse = await requestEmailLink(config, {
 			base,
 			provider: emailProvider.id,
 			email: EMAIL,
@@ -440,14 +498,63 @@ it.skipIf(!rawUrl).each(['lifted', 'missing-key'])(
 		expect(await countUsers()).toBe(before)
 		if (mode === 'missing-key') {
 			driver.smtp.length = 0
-			await requestEmailLink(config, {
+			const unknownResponse = await requestEmailLink(config, {
 				base,
 				provider: emailProvider.id,
 				email: `unknown-${RUN}@example.test`,
 			})
+			expect(await verifyRequestResponse(unknownResponse)).toEqual(
+				await verifyRequestResponse(knownResponse),
+			)
+			expect(knownResponse.headers.get('location')).toContain(
+				'/api/auth/verify-request',
+			)
 			expect(driver.smtp.length).toBe(0)
 			expect(await countUsers()).toBe(before)
 		}
+	},
+)
+it.skipIf(!rawUrl).each(['active', 'lifted'])(
+	'native paid metadata-owner lookup checks the stored identity with general registration blocking off: %s',
+	async (state) => {
+		if (state === 'lifted') await lift()
+		vi.stubEnv('EGGHEAD_ERASURE_BLOCK_REGISTRATION', 'false')
+		const alarm = vi.spyOn(console, 'error').mockImplementation(() => {})
+		const { courseBuilderAdapter } = await import('@/db')
+		const { isSuppressedPaidIdentity } =
+			await import('@/coursebuilder/erasure-suppression')
+		const { guardPaidOrder } = await import('@/coursebuilder/erasure-workflow')
+		const context = {
+			event: {
+				id: `synthetic-native-event-${RUN}`,
+				data: {
+					stripeEvent: {
+						id: 'evt_syntheticNative',
+						data: {
+							object: { created: Date.parse('2026-11-02T00:00:00Z') / 1000 },
+						},
+					},
+				},
+			},
+			runId: 'synthetic-native-paid-run',
+			db: courseBuilderAdapter,
+		}
+		const handler = guardPaidOrder(async (ctx: typeof context) => {
+			const user = await ctx.db.getUserById(USER_ID)
+			return { fulfilled: Boolean(user) }
+		}, isSuppressedPaidIdentity)
+		if (state === 'active') {
+			await expect(handler(context)).rejects.toThrow(
+				'erasure_parked_paid_order',
+			)
+			expect(alarm).toHaveBeenCalled()
+		} else {
+			await expect(handler(context)).resolves.toEqual({ fulfilled: true })
+			expect(alarm).not.toHaveBeenCalled()
+		}
+		expect(driver.queries.every((sql) => sql.startsWith('select '))).toBe(true)
+		expect(JSON.stringify(alarm.mock.calls)).not.toContain(USER_ID)
+		expect(JSON.stringify(alarm.mock.calls)).not.toContain(EMAIL)
 	},
 )
 it.skipIf(!rawUrl)(

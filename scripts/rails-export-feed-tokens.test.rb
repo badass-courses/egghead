@@ -1,7 +1,7 @@
 # Offline Rails-runner contract. Synthetic users only, no Rails or DB required.
 require 'tmpdir'
 require 'stringio'
-SyntheticUser = Struct.new(:id, :email, :authentication_token, keyword_init: true)
+SyntheticUser = Struct.new(:id, :email, :authentication_token, :created_at, keyword_init: true)
 require 'openssl'
 require 'digest'
 
@@ -31,11 +31,12 @@ begin
   Dir.mktmpdir('feed-export-contract') do |dir|
     file = File.join(dir, 'export.csv')
     email = " \tΟΣ@EXAMPLE.TEST\r\n\0"
-    User.rows = [SyntheticUser.new(id: 101, email: email, authentication_token: 'synthetic-token')]
+    User.rows = [SyntheticUser.new(id: 101, email: email, authentication_token: 'synthetic-token', created_at: Time.utc(2026, 12, 2, 1, 2, 3, 123456))]
     ARGV.replace([file])
     load script
     lines = File.readlines(file, chomp: true).map { |line| line.split(',') }
-    raise 'wrong header' unless lines[0] == %w[rails_user_id token_sha256 email_sha256 email_hmac]
+    raise 'wrong header' unless lines[0] == %w[rails_user_id token_sha256 email_sha256 email_hmac source_user_created_at]
+    raise 'original source microseconds lost' unless lines[1][4] == '2026-12-02T01:02:03.123456Z'
     raise 'wrong HMAC' unless lines[1][3] == OpenSSL::HMAC.hexdigest('SHA256', key, email.strip.downcase)
     raise 'wrong token digest' unless lines[1][1] == Digest::SHA256.hexdigest('synthetic-token')
     raise 'private output mode lost' unless File.stat(file).mode & 0o777 == 0o600

@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { z } from "zod";
+import { hasCustomerIoProducer, hasHttpTransportCapability } from "./customer-io-producer-fence";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -24,20 +27,54 @@ function runtimeFiles(path: string): string[] {
   });
 }
 
-function hasCustomerIoProducer(code: string) {
-  return /(?:(?:from\s*|(?:require|import)\s*\(\s*)["'](?:customerio|@customerio)\b|(?:track|api)\.customer\.io|["']customer\.io\/(?:identify|track))/.test(
-    code,
-  );
-}
 void test("producer fence detects static imports, require, dynamic import and event constants", () => {
   for (const code of [
     'import Client from "customerio-node"',
     'const x = require("customerio-node")',
     'await import("@customerio/cdp")',
     'const event = "customer.io/identify"',
+    'fetch("https://track-eu.customer.io/api/v1/customers")',
+    'fetch("https://api.eu.customer.io/v1")',
+    'fetch("https://track.customer.io./v1")',
+    'fetch("https://api%2ecustomer.io/v1")',
+    'const domain = "customer" + ".io"; fetch("https://track." + domain)',
+    'const domain = "customer"; const host = `https://api.eu.${domain}.io/v1`; fetch(host)',
+    'new URL(["https://api.", "customer", ".io/v1"].join(""))',
+    'const pieces = ["customer", "io"]; fetch("https://track." + pieces.join("."))',
+    'import Client from "\\x63ustomerio-node"',
   ])
     assert.equal(hasCustomerIoProducer(code), true);
   assert.equal(hasCustomerIoProducer('const neutral = "synthetic"'), false);
+});
+void test("dynamic/assembled destinations cannot add or change an unreviewed raw HTTP transport", () => {
+  for (const code of [
+    "fetch(process.env.MARKETING_URL)",
+    'const sender = globalThis["fe" + "tch"]; sender(runtimeUrl)',
+    'import { request } from "node:https"; request(runtimeUrl)',
+    'const http = require("undici"); http.request(runtimeUrl)',
+  ])
+    assert.equal(hasHttpTransportCapability(code), true);
+  const pins = z
+    .record(z.string(), z.string().regex(/^[a-f0-9]{64}$/))
+    .parse(JSON.parse(source("scripts/contracts/customer-io-transport-pins.json")));
+  const files = [
+    ...runtimeFiles("apps/web/src"),
+    ...runtimeFiles("apps/builder-egghead/src"),
+    ...runtimeFiles("packages"),
+    ...runtimeFiles("scripts"),
+  ];
+  const failures = files
+    .filter((file) => file !== "apps/web/src/coursebuilder/customer-io.ts")
+    .flatMap((file) => {
+      const code = source(file);
+      if (!hasHttpTransportCapability(code)) return [];
+      return pins[file] === createHash("sha256").update(code).digest("hex") ? [] : [file];
+    });
+  assert.deepEqual(
+    failures,
+    [],
+    "Unreviewed transport could send customer data to an assembled destination. Put Customer.io behind its guarded seam; review other owned transport changes before updating an exact whole-file pin.",
+  );
 });
 void test("standalone CB has no Customer.io producer outside the named guarded seam", () => {
   const offenders = [
@@ -60,7 +97,8 @@ void test("installed generic providers cannot bypass the app guard or re-registe
   const registry = source("apps/builder-egghead/src/inngest/inngest.config.ts");
   assert.match(registry, /filter\([\s\S]*config\.id\s*!==\s*['"]send-post-purchase-email['"]/);
   assert.match(registry, /\bpostPurchaseEmail\b/);
-  assert.match(registry, /guardMissingKeyCreation\(handler\)/);
+  assert.match(registry, /guardPaidOrder\(handler,\s*isSuppressedPaidIdentity\)/);
+  assert.match(registry, /assertErasureWorkflowIds\(courseBuilderCoreFunctions\)/);
   assert.doesNotMatch(
     source("apps/builder-egghead/src/inngest/inngest.server.ts"),
     /\bemailProvider\s*:/,
@@ -106,8 +144,9 @@ void test("the beta auth writer factory has no caller outside its storage facade
   );
   assert.deepEqual(callers, ["apps/web/src/server/beta-auth-storage.ts"]);
 });
-void test("imports retain lifted tombstones rather than accepting account lift as import authority", () => {
+void test("imports retain original lift epochs and compare original source creation, never an active-only lookup", () => {
   const code = source("apps/web/src/access/erasure-suppression.ts");
-  assert.match(code, /"SELECT hmac FROM egghead_ErasureSuppression"/);
-  assert.doesNotMatch(code, /SELECT hmac FROM egghead_ErasureSuppression WHERE liftedAt/);
+  assert.match(code, /SELECT hmac, DATE_FORMAT\(liftedAt/);
+  assert.doesNotMatch(code, /FROM egghead_ErasureSuppression WHERE liftedAt/);
+  assert.match(code, /suppressionSnapshotContains/);
 });

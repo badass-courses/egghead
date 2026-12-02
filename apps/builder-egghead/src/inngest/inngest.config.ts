@@ -2,6 +2,7 @@ import { imageResourceCreated } from '@/inngest/functions/cloudinary/image-resou
 import { inngest } from '@/inngest/inngest.server'
 
 import { courseBuilderCoreFunctions } from '@coursebuilder/server'
+import { isSuppressedPaidIdentity } from '@/coursebuilder/erasure-suppression'
 
 import { calendarSync } from './functions/calendar-sync'
 import { instructorInviteCompleted } from './functions/instructor-invite-completed'
@@ -9,7 +10,10 @@ import { instructorInviteCreated } from './functions/instructor-invite-created'
 import { notifySlack } from './functions/notify-slack-for-post'
 import { postEventPurchase } from './functions/post-event-purchase'
 import { postPurchaseEmail } from './functions/post-purchase-email'
-import { guardMissingKeyCreation } from '@/coursebuilder/erasure-workflow'
+import {
+	assertErasureWorkflowIds,
+	guardPaidOrder,
+} from '@/coursebuilder/erasure-workflow'
 import { syncPostToEgghead } from './functions/sync-post-to-egghead'
 import { syncPostsToEggheadLessons } from './functions/sync-posts-to-egghead-lessons'
 import {
@@ -17,6 +21,8 @@ import {
 	videoResourceDetached,
 } from './functions/video-resource-attached'
 import { syncVideoResourceData } from './functions/video-resource-created'
+
+assertErasureWorkflowIds(courseBuilderCoreFunctions)
 
 export const inngestConfig = {
 	client: inngest,
@@ -29,7 +35,7 @@ export const inngestConfig = {
 					trigger,
 					config.id === 'stripe-checkout-session-completed' ||
 						config.id === 'stripe-invoice-payment-succeeded'
-						? guardMissingKeyCreation(handler)
+						? guardPaidOrder(handler, isSuppressedPaidIdentity)
 						: handler,
 				),
 			),
@@ -47,3 +53,9 @@ export const inngestConfig = {
 		postEventPurchase,
 	],
 }
+
+// Check the actual registered functions too: only our purchase sender may
+// retain this id, never the stock sender beside it.
+assertErasureWorkflowIds(
+	inngestConfig.functions.map((fn) => ({ config: { id: fn.id() } })),
+)

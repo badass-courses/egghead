@@ -1000,7 +1000,10 @@ describe.skipIf(!TEST_URL)("feeds against MySQL", () => {
       expect(allowed).toMatchObject({ revoked: 3 });
 
       const empty = join(workDir, "empty.csv");
-      writeFileSync(empty, "rails_user_id,token_sha256\n");
+      writeFileSync(
+        empty,
+        "rails_user_id,token_sha256,email_sha256,email_hmac,source_user_created_at\n",
+      );
       await expect(runLegacyFeedTokenImport({ file: empty, apply: true })).rejects.toThrow(
         /no valid rows/,
       );

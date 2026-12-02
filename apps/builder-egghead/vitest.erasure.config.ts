@@ -8,6 +8,7 @@ export default defineConfig({
 			'test/auth/erasure-mail.test.ts',
 			'test/auth/erasure-adapter.test.ts',
 			'test/auth/erasure-send-step.test.ts',
+			'test/auth/erasure-registry.test.ts',
 		],
 	},
 })

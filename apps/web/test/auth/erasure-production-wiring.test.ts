@@ -10,6 +10,7 @@ const boundary = vi.hoisted(() => ({
   lifted: false,
   cookies: new Map<string, { value: string; options: unknown }>(),
   responseHeaders: new Headers(),
+  cookieReads: new Array<string>(),
   requestHeaders: new Headers({
     host: "production-wiring.example.test",
     "x-forwarded-proto": "https",
@@ -17,6 +18,8 @@ const boundary = vi.hoisted(() => ({
   writes: new Array<string>(),
   tokens: new Map<string, { identifier: string; token: string; expires: Date }>(),
   fetchStripeClients: new WeakSet<object>(),
+  githubId: 90001,
+  githubEmail: "ordinary-wiring@example.test",
 }));
 vi.mock("next/headers", () => ({
   headers: async () => boundary.requestHeaders,
@@ -24,6 +27,15 @@ vi.mock("next/headers", () => ({
     const { ResponseCookies } = await import("next/dist/compiled/@edge-runtime/cookies");
     const jar = new ResponseCookies(boundary.responseHeaders);
     return {
+      get: (name: string) => {
+        boundary.cookieReads.push(name);
+        const entry = boundary.cookies.get(name);
+        return entry ? { name, value: entry.value } : undefined;
+      },
+      delete: (name: string) => {
+        boundary.cookies.delete(name);
+        jar.delete(name);
+      },
       getAll: () => [...boundary.cookies].map(([name, value]) => ({ name, value: value.value })),
       set: (name: string, value: string, options: Partial<ResponseCookie>) => {
         boundary.cookies.set(name, { value, options });
@@ -144,6 +156,24 @@ const stripeReads = new Array<string>();
 const network: typeof fetch = async (input, init) => {
   const url = new URL(input instanceof Request ? input.url : String(input));
   if (url.href === "https://api.postmarkapp.com/email") return fetchEmail(input, init);
+  if (url.href === "https://github.com/login/oauth/access_token")
+    return Response.json({
+      access_token: "synthetic-github-token",
+      token_type: "bearer",
+      scope: "read:user user:email",
+    });
+  if (url.href === "https://api.github.com/user")
+    return Response.json({
+      id: boundary.githubId,
+      login: "synthetic-linked",
+      email: boundary.githubEmail,
+      name: "Synthetic",
+      avatar_url: "https://example.test/avatar.png",
+    });
+  if (url.href === "https://api.github.com/user/emails")
+    return Response.json([
+      { email: boundary.githubEmail, verified: true, primary: true, visibility: "private" },
+    ]);
   if (url.href === "https://api.stripe.com/v1/customers/cus_synthetic_wiring") {
     stripeReads.push(url.pathname);
     return Response.json({
@@ -284,7 +314,7 @@ it.skipIf(!mysqlUrl)(
     vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const { authConfig } = await import("../../src/coursebuilder/auth-config");
-    const { requestEmailLink, linkFromText, consumeEmailLink } =
+    const { requestEmailLink, linkFromText, consumeEmailLink, verifyRequestResponse } =
       await import("./requested-email-flow");
     const { getEggheadMysqlPool } = await import("../../src/db/local-docker");
     const countUsers = async () => {
@@ -294,7 +324,11 @@ it.skipIf(!mysqlUrl)(
       return rows[0]?.count;
     };
     const before = await countUsers();
-    await requestEmailLink(authConfig, { base: BASE, provider: "postmark", email: NORMAL });
+    const knownResponse = await requestEmailLink(authConfig, {
+      base: BASE,
+      provider: "postmark",
+      email: NORMAL,
+    });
     expect(fetchEmail).toHaveBeenCalledOnce();
     const body = fetchEmail.mock.calls[0]?.[1]?.body;
     if (typeof body !== "string") throw new Error("Missing synthetic mail payload");
@@ -303,14 +337,23 @@ it.skipIf(!mysqlUrl)(
       payload && typeof payload === "object" ? Reflect.get(payload, "TextBody") : undefined;
     if (typeof text !== "string") throw new Error("Missing synthetic mail text");
     const link = linkFromText(text);
+    const anonymousCookie = "egghead-anonymous-completions-v1";
+    boundary.cookies.set(anonymousCookie, { value: '["synthetic-unclaimed-lesson"]', options: {} });
     expect((await consumeEmailLink(authConfig, link, BASE)) === NORMAL).toBe(true);
+    expect(boundary.cookieReads).not.toContain(anonymousCookie);
+    expect(boundary.cookies.get(anonymousCookie)?.value).toBe('["synthetic-unclaimed-lesson"]');
     expect(await countUsers()).toBe(before);
     fetchEmail.mockClear();
-    await requestEmailLink(authConfig, {
+    const unknownResponse = await requestEmailLink(authConfig, {
       base: BASE,
       provider: "postmark",
       email: "new-missing-key@example.test",
     });
+    expect(await verifyRequestResponse(unknownResponse)).toEqual(
+      await verifyRequestResponse(knownResponse),
+    );
+    expect(knownResponse.headers.get("location")).toContain("/api/auth/verify-request");
+    expect(await tokenCount("new-missing-key@example.test")).toBe(0);
     expect(fetchEmail).not.toHaveBeenCalled();
     expect(await countUsers()).toBe(before);
     const { getSignInCourseBuilderAdapter } = await import("../../src/db/adapter");
@@ -321,6 +364,148 @@ it.skipIf(!mysqlUrl)(
       create({ email: "new-missing-key@example.test", name: null, emailVerified: null }),
     ).rejects.toThrow("Existing account required");
     expect(await countUsers()).toBe(before);
+  },
+);
+
+it.skipIf(!mysqlUrl)(
+  "standard missing-key OAuth completes CSRF/state/callback/session ONLY for an existing provider link",
+  async () => {
+    const { getEggheadMysqlPool } = await import("../../src/db/local-docker");
+    const pool = getEggheadMysqlPool();
+    const [rows] = await pool.query<Array<import("mysql2").RowDataPacket & { id: string }>>(
+      "SELECT id FROM egghead_User WHERE email = ?",
+      [NORMAL],
+    );
+    const id = rows[0]?.id;
+    if (!id) throw new Error("Missing synthetic existing OAuth user");
+    await pool.execute(
+      "INSERT INTO egghead_Account (userId, type, provider, providerAccountId) VALUES (?, ?, ?, ?)",
+      [id, "oauth", "github", "90001"],
+    );
+    const counts = async () => {
+      const [result] = await pool.query<
+        Array<import("mysql2").RowDataPacket & { users: number; accounts: number }>
+      >(
+        "SELECT (SELECT COUNT(*) FROM egghead_User) AS users, (SELECT COUNT(*) FROM egghead_Account) AS accounts",
+      );
+      return result[0];
+    };
+    const before = await counts();
+    vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { authConfig } = await import("../../src/coursebuilder/auth-config");
+    const { oauthRequestFlow } = await import("./oauth-request-flow");
+    const flow = () =>
+      oauthRequestFlow(authConfig, {
+        base: BASE,
+        provider: "github",
+        authorizeOrigin: "https://github.com",
+      });
+    const linked = await flow();
+    expect(linked.landed.pathname).toBe("/profile");
+    expect(linked.sessionUserId).toBe(id);
+    expect(linked.sessionEmail).toBe(NORMAL);
+    boundary.githubId = 90002; // Existing mailbox is not authority to link a new provider account.
+    const newLink = await flow();
+    expect(newLink.sessionUserId).toBeUndefined();
+    expect(newLink.landed.searchParams.get("error")).toBe("AccessDenied");
+    boundary.githubId = 90003;
+    boundary.githubEmail = "unknown-oauth@example.test";
+    const newUser = await flow();
+    expect(newUser.sessionUserId).toBeUndefined();
+    expect(newUser.landed.searchParams.get("error")).toBe("AccessDenied");
+    expect(await counts()).toEqual(before);
+    const { getSignInCourseBuilderAdapter } = await import("../../src/db/adapter");
+    const signInAdapter = getSignInCourseBuilderAdapter();
+    const link = signInAdapter.linkAccount?.bind(signInAdapter);
+    if (!link) throw new Error("Missing auth linker");
+    await expect(
+      link({ userId: id, type: "oauth", provider: "github", providerAccountId: "90004" }),
+    ).rejects.toThrow("Existing provider link required");
+    expect(await counts()).toEqual(before);
+  },
+);
+
+// Expected lowercases were checked with Ruby String#strip.downcase, including
+// its non-contextual Greek sigma and unchanged NFC/NFD code-point sequences.
+it.skipIf(!mysqlUrl).each(
+  [
+    { stored: "MiXeD", request: "mIXeD", normalized: "mixed" },
+    { stored: "LÓGIN-NFC", request: "LÓGIN-NFC", normalized: "lógin-nfc" },
+    { stored: "LO\u0301GIN-NFD", request: "LO\u0301GIN-NFD", normalized: "lo\u0301gin-nfd" },
+    { stored: "ΜΟΣ", request: "ΜΟΣ", normalized: "μοσ" },
+  ].flatMap((vector) =>
+    (["keyed", "missing-key"] as const).map((mode) => Object.assign({ mode }, vector)),
+  ),
+)(
+  "standard $mode request/click/session preserves the stored Rails identity: $stored",
+  async (vector) => {
+    const suffix = crypto.randomUUID().replaceAll("-", "");
+    const stored = `${vector.stored}-${suffix}@example.test`;
+    const requested = ` \t${vector.request}-${suffix}@example.test\r\n`;
+    const normalized = `${vector.normalized}-${suffix}@example.test`;
+    const { getEggheadMysqlPool } = await import("../../src/db/local-docker");
+    await getEggheadMysqlPool().execute(
+      "INSERT INTO egghead_User (id, email, emailVerified, fields) VALUES (?, ?, CURRENT_TIMESTAMP(3), ?)",
+      [`identity-${suffix}`, stored, "{}"],
+    );
+    if (vector.mode === "missing-key")
+      vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
+    const { authConfig } = await import("../../src/coursebuilder/auth-config");
+    const { requestEmailLink, linkFromText, consumeEmailLink } =
+      await import("./requested-email-flow");
+    const response = await requestEmailLink(authConfig, {
+      base: BASE,
+      provider: "postmark",
+      email: requested,
+    });
+    expect(response.headers.get("location")).toContain("/api/auth/verify-request");
+    expect(fetchEmail).toHaveBeenCalledOnce();
+    const body = fetchEmail.mock.calls[0]?.[1]?.body;
+    if (typeof body !== "string") throw new Error("Missing synthetic mail payload");
+    const payload: unknown = JSON.parse(body);
+    if (!payload || typeof payload !== "object") throw new Error("Invalid synthetic mail payload");
+    expect(Reflect.get(payload, "To")).toBe(normalized);
+    const text: unknown = Reflect.get(payload, "TextBody");
+    if (typeof text !== "string") throw new Error("Missing synthetic mail text");
+    expect(await consumeEmailLink(authConfig, linkFromText(text), BASE)).toBe(stored);
+  },
+);
+
+it.skipIf(!mysqlUrl)(
+  "a keyed SDK NFC alias cannot bypass the stored recipient's active tombstone",
+  async () => {
+    const suffix = crypto.randomUUID().replaceAll("-", "");
+    const stored = `lógin-${suffix}@example.test`;
+    const alias = `lo\u0301gin-${suffix}@example.test`;
+    const { getEggheadMysqlPool } = await import("../../src/db/local-docker");
+    await getEggheadMysqlPool().execute(
+      "INSERT INTO egghead_User (id, email, emailVerified, fields) VALUES (?, ?, CURRENT_TIMESTAMP(3), ?)",
+      [`alias-${suffix}`, stored, "{}"],
+    );
+    await getEggheadMysqlPool().execute(
+      "INSERT INTO egghead_ErasureSuppression (hmac, source) VALUES (?, ?)",
+      [await suppressionHmac(stored, KEY), "synthetic_nfc_alias"],
+    );
+    const { authConfig } = await import("../../src/coursebuilder/auth-config");
+    const { requestEmailLink } = await import("./requested-email-flow");
+    const identityCounts = async () => {
+      const [rows] = await getEggheadMysqlPool().query<Array<import("mysql2").RowDataPacket>>(
+        "SELECT (SELECT COUNT(*) FROM egghead_User) AS users, (SELECT COUNT(*) FROM egghead_VerificationToken) AS tokens",
+      );
+      return rows;
+    };
+    const before = await identityCounts();
+    const response = await requestEmailLink(authConfig, {
+      base: BASE,
+      provider: "postmark",
+      email: alias,
+    });
+    expect(response.headers.get("location")).toContain("/api/auth/verify-request");
+    expect(fetchEmail).not.toHaveBeenCalled();
+    expect(await identityCounts()).toEqual(before);
+    expect(await tokenCount(alias)).toBe(0);
   },
 );
 
@@ -358,6 +543,8 @@ beforeAll(async () => {
     POSTMARK_FROM_EMAIL: "fixture@example.test",
     SEND_EMAILS: "true",
     CREATE_USER_ON_LOGIN: "false",
+    GITHUB_CLIENT_ID: "synthetic-github-client",
+    GITHUB_CLIENT_SECRET: "synthetic-github-secret",
   }))
     vi.stubEnv(key, value);
   vi.stubEnv("STRIPE_SECRET_TOKEN", undefined);
@@ -373,11 +560,14 @@ beforeEach(async () => {
   vi.stubEnv("EGGHEAD_AUTH_ENABLED", "0");
   boundary.lifted = false;
   boundary.cookies.clear();
+  boundary.cookieReads.length = 0;
   boundary.responseHeaders.delete("set-cookie");
   boundary.requestHeaders.delete("cookie");
   boundary.tokens.clear();
   boundary.writes.length = 0;
   fetchEmail.mockClear();
+  boundary.githubId = 90001;
+  boundary.githubEmail = NORMAL;
   stripeReads.length = 0;
   vi.stubGlobal("AsyncLocalStorage", AsyncLocalStorage);
   vi.stubGlobal("fetch", network);
@@ -593,7 +783,7 @@ it("the real public Auth.js route refuses a suppressed address after a valid ord
   expect(baseline).toBe(1);
   fetchEmail.mockClear();
   const erased = await POST(request(EMAIL));
-  expect(erased.headers.get("location")).not.toContain("verify-request");
+  expect(erased.headers.get("location")).toContain("/api/auth/verify-request");
   expect(await tokenCount()).toBe(baseline);
   expect(fetchEmail).not.toHaveBeenCalled();
 });

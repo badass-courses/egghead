@@ -2,17 +2,18 @@ import { isSuppressedRecipient } from '@/coursebuilder/erasure-suppression'
 import { inngest } from '@/inngest/inngest.server'
 import { NEW_PURCHASE_CREATED_EVENT } from '@coursebuilder/core/events/commerce'
 import { sendServerEmail } from '@coursebuilder/email/send-server-email'
-import { NonRetriableError } from 'inngest'
+import {
+	assertPaidOrderConfiguration,
+	assertPaidOrderNotSentinel,
+	parkPaidOrder,
+	requirePaidOrderOrigin,
+} from '@/coursebuilder/erasure-workflow'
 
-/** Same published workflow id/event/steps; the application owns the mail
- * permission decision before entering the SDK, whose token API cannot skip.
- * loaded -> backfill skip | missing identity -> terminal refusal |
- * send step -> suppression skip | provider success | provider failure.
+/** Preserve the published id/event/steps. Paid mail is never completed as a
+ * privacy/configuration skip: missing key retries, privacy refusal parks a
+ * FAILED run for a reviewed decision/replay. Backfill remains intentionally
+ * non-delivering, as in the installed SDK. No provider is added here.
  */
-function skipPurchaseMail() {
-	console.info('erasure_suppression: purchase_mail_skipped count=1')
-	return { status: 'skipped', reason: 'erasure_suppression' } as const
-}
 
 export const postPurchaseEmail = inngest.createFunction(
 	{
@@ -21,26 +22,38 @@ export const postPurchaseEmail = inngest.createFunction(
 		idempotency: 'event.data.purchaseId',
 	},
 	{ event: NEW_PURCHASE_CREATED_EVENT },
-	async ({ event, step, db, siteRootUrl, getAuthConfig }) => {
-		if (!process.env['EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY'])
-			return step.run('send customer email', async () => skipPurchaseMail())
+	async (context) => {
+		const { event, step, db, siteRootUrl, getAuthConfig } = context
+		assertPaidOrderConfiguration(context)
 		const purchase = await step.run('Load Purchase', () =>
 			db.getPurchase(event.data.purchaseId),
 		)
-		if (!purchase?.userId) throw new NonRetriableError('Purchase not found')
+		if (!purchase?.userId) parkPaidOrder(context, 'missing_identity')
 		if (purchase.fields?.backfill === true)
 			return {
 				status: 'skipped',
 				reason: 'backfill_purchase',
 				purchaseId: purchase.id,
 			}
+		requirePaidOrderOrigin(context)
+		await assertPaidOrderNotSentinel(context, purchase.userId)
 		const userId = purchase.userId
-		const user = await step.run('Load User', () => db.getUserById(userId))
-		if (!user) throw new NonRetriableError('User not found')
+		const user = await step.run('Load User', async () => {
+			const stored = await db.getUserById(userId)
+			await assertPaidOrderNotSentinel(context, stored)
+			return stored
+		})
+		if (!user) parkPaidOrder(context, 'missing_identity')
 		return step.run('send customer email', async () => {
-			const suppressed = async () =>
-				!user.email || (await isSuppressedRecipient(user.email))
-			if (await suppressed()) return skipPurchaseMail()
+			const assertPermission = async () => {
+				assertPaidOrderConfiguration(context)
+				await assertPaidOrderNotSentinel(context, user)
+				if (!user.email) parkPaidOrder(context, 'missing_identity')
+				const suppressed = await isSuppressedRecipient(user.email)
+				assertPaidOrderConfiguration(context)
+				if (suppressed) parkPaidOrder(context, 'mail_tombstone')
+			}
+			await assertPermission()
 			// Preserve the installed provider inventory: middleware supplies no
 			// generic mail provider and Auth.js currently has OAuth only. Never
 			// register SMTP here just to make a purchase email work.
@@ -54,7 +67,7 @@ export const postPurchaseEmail = inngest.createFunction(
 				typeof emailProvider === 'function' ||
 				emailProvider.type !== 'email'
 			)
-				return { status: 'skipped', reason: 'email_provider_unavailable' }
+				throw new Error('erasure_purchase_email_provider_missing')
 			try {
 				await sendServerEmail({
 					email: user.email ?? '',
@@ -67,9 +80,9 @@ export const postPurchaseEmail = inngest.createFunction(
 					type: 'purchase',
 				})
 			} catch (error) {
-				// A late tombstone or missing key must not turn a privacy refusal
-				// into an Inngest retry loop. Other provider faults still propagate.
-				if (await suppressed()) return skipPurchaseMail()
+				// Recheck after the SDK's token boundary. A late missing key retries;
+				// a late tombstone parks. Neither can memoize a successful skip.
+				await assertPermission()
 				throw error
 			}
 			return { status: 'sent' }

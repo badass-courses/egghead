@@ -1,4 +1,6 @@
 import type { EmailConfig } from "@auth/core/providers/email";
+import { normalizeRequestedEmailIdentifier } from "@egghead/core/erasure-identity";
+import type { SuppressionCheck } from "@egghead/core/erasure-suppression";
 import { PostPurchaseLoginEmail } from "@coursebuilder/email-templates/emails/post-purchase-login";
 import { render } from "@react-email/components";
 import PostmarkProvider from "next-auth/providers/postmark";
@@ -20,19 +22,22 @@ type VerificationAuthorization =
   | { kind: "strict" }
   | { kind: "self_service"; allowance: SelfServiceAllowance; secret: string };
 
-async function hasSignInIdentity(identifier: string, betaAuth: boolean) {
+async function hasSignInIdentity(identifier: string, betaAuth: boolean, check: SuppressionCheck) {
   if (!betaAuth) {
     const adapter = getSignInCourseBuilderAdapter();
+    const existing = await adapter.getUserByEmail?.(identifier);
     const user =
-      !process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] ||
-      process.env["CREATE_USER_ON_LOGIN"] === "false"
-        ? await adapter.getUserByEmail?.(identifier)
-        : await adapter.findOrCreateUser(identifier);
-    return Boolean(user);
+      existing ??
+      (process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] &&
+      process.env["CREATE_USER_ON_LOGIN"] !== "false"
+        ? (await adapter.findOrCreateUser(identifier)).user
+        : null);
+    return Boolean(user && !(await check(user.email)));
   }
   const adapter = getBetaAuthStorage();
   if (!adapter.getUserByEmail) throw new Error("Auth identity storage is unavailable");
-  return Boolean(await adapter.getUserByEmail(identifier));
+  const user = await adapter.getUserByEmail(identifier);
+  return Boolean(user?.email && !(await check(user.email)));
 }
 
 export function createPostmarkEmailProvider(
@@ -49,7 +54,7 @@ export function createPostmarkEmailProvider(
         ? runtimeSuppressionCheck(betaAuth ? "marketing" : "send")
         : async () => false;
     if (await check(identifier)) return;
-    if (!(await hasSignInIdentity(identifier, betaAuth))) return;
+    if (!(await hasSignInIdentity(identifier, betaAuth, check))) return;
     const { host } = new URL(url);
     const email = PostPurchaseLoginEmail({
       email: identifier,
@@ -75,7 +80,9 @@ export function createPostmarkEmailProvider(
     from,
     // Preserve the Rails identity before Auth.js's contextual JS lowercasing,
     // including the degraded existing-user path outside beta.
-    normalizeIdentifier: normalizeBetaAuthEmail,
+    normalizeIdentifier: isBetaAuthEnabled()
+      ? normalizeBetaAuthEmail
+      : normalizeRequestedEmailIdentifier,
     ...(authorization.kind === "self_service" ? { maxAge: SELF_SIGN_IN_ALLOWANCE_MS / 1000 } : {}),
     sendVerificationRequest:
       authorization.kind === "strict"

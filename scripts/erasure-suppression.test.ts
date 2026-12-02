@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import {
   createSuppressionCheck,
   isImportIdentitySuppressed,
@@ -12,10 +12,15 @@ import {
   suppressionHmac,
   unsuppressedRows,
 } from "@egghead/core/erasure-suppression";
-import { guardEmailOperation } from "@egghead/core/erasure-identity";
+import {
+  guardEmailOperation,
+  requestedEmailCandidateLookup,
+  requestedEmailLookup,
+} from "@egghead/core/erasure-identity";
 import { guardVerificationToken } from "@egghead/core/erasure-verification";
 import { createVerificationUrl } from "@coursebuilder/email/send-server-email";
 import { getCourseBuilderAdapter } from "../apps/web/src/db/adapter";
+import { getEggheadMysqlPool } from "../apps/web/src/db/local-docker";
 import { sendEmail, sendSignInEmail } from "../apps/web/src/coursebuilder/email-delivery";
 import {
   emptyProgressImportReceipt,
@@ -26,6 +31,12 @@ import {
 import type { CbContentCatalog } from "../apps/web/src/progress/import-catalog";
 import { parseSuppressionHashes } from "./erasure-suppression-file";
 import { assertAccessSourceNotSuppressed } from "./access-delta-run";
+
+// A keyed synthetic environment exercises the real mandatory lookup too. Close
+// this process's pool so the Node test worker cannot hang after all assertions.
+after(async () => {
+  await getEggheadMysqlPool().end();
+});
 
 const key = "synthetic-erasure-fixture-key";
 const address = "erased@example.test";
@@ -44,6 +55,45 @@ const check = createSuppressionCheck({
   purpose: "import",
   key: () => key,
   contains: async (hmac) => hashes.has(hmac),
+});
+
+void test("degraded requested lookup uses Rails equality, not SDK contextual sigma or NFC aliasing", async () => {
+  const users = [
+    { id: "synthetic-sigma", email: "ΜΟΣ@example.test" },
+    { id: "synthetic-final-sigma", email: "μος@example.test" },
+    { id: "synthetic-nfc", email: "LÓGIN@example.test" },
+    { id: "synthetic-nfd", email: "LO\u0301GIN@example.test" },
+  ];
+  let reads = 0;
+  const existing = requestedEmailCandidateLookup(async () => {
+    reads++;
+    return users;
+  });
+  assert.equal((await existing("μοσ@example.test"))?.id, "synthetic-sigma");
+  assert.equal((await existing("μος@example.test"))?.id, "synthetic-final-sigma");
+  assert.equal((await existing("lógin@example.test"))?.id, "synthetic-nfc");
+  assert.equal((await existing("lo\u0301gin@example.test"))?.id, "synthetic-nfd");
+  assert.equal(await existing("unknown@example.test"), null);
+  const before = reads;
+  const keyed = requestedEmailLookup({
+    keyConfigured: () => true,
+    existing,
+    ordinary: async () => users[2] ?? null,
+  });
+  assert.equal((await keyed("lo\u0301gin@example.test"))?.id, "synthetic-nfc");
+  assert.equal(reads, before, "keyed lookup must retain the installed SDK contract");
+  const fallback = requestedEmailLookup({
+    keyConfigured: () => true,
+    existing,
+    ordinary: async () => null,
+  });
+  assert.equal((await fallback("μοσ@example.test"))?.id, "synthetic-sigma");
+  const ambiguous = requestedEmailCandidateLookup(async () =>
+    [users[0], { id: "synthetic-second", email: "μοσ@example.test" }].filter(
+      (row): row is NonNullable<typeof row> => row !== undefined,
+    ),
+  );
+  assert.equal(await ambiguous("ΜΟΣ@example.test"), null);
 });
 
 void test("shared import guard refuses either side and missing source evidence", async () => {

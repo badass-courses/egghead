@@ -91,7 +91,6 @@ completed_lessons AS (
     ON l.id = lv.lesson_id
    AND lv.lesson_version_id = l.current_lesson_version_id
   WHERE lv.did_complete
-  GROUP BY lv.user_id, l.id, l.slug
 ),
 completed_series AS (
   SELECT
@@ -108,7 +107,6 @@ completed_series AS (
   JOIN active_users au ON au.id = sp.user_id
   WHERE sp.is_complete
     AND COALESCE(sp.site, 'egghead.io') = 'egghead.io'
-  GROUP BY 1, 2, 3
 ),
 exported_series AS (
   SELECT * FROM completed_series

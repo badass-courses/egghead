@@ -1,4 +1,85 @@
-export type SuppressionCheck = (email: string) => Promise<boolean>;
+export type SourceRecordCreatedAt = string | Date | null | undefined;
+export type SuppressionCheck = (
+  email: string,
+  sourceCreatedAt?: SourceRecordCreatedAt,
+) => Promise<boolean>;
+
+type TombstoneEpoch =
+  | { kind: "active" }
+  | { kind: "lifted"; atMicros: bigint }
+  | { kind: "unproved" };
+
+/** Rails exports and SQL DATETIME strings have a UTC contract. Do not guess
+ * another timezone or accept a normalized-invalid date (for example Feb 30).
+ * Preserve source microseconds when comparing against a millisecond lift.
+ */
+function timestampMicros(value: SourceRecordCreatedAt): bigint | null {
+  if (value instanceof Date)
+    return Number.isFinite(value.getTime()) ? BigInt(value.getTime()) * BigInt(1000) : null;
+  if (typeof value !== "string") return null;
+  const match =
+    /^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})?$/.exec(value);
+  const clock = match?.[1]?.replace(" ", "T");
+  if (!clock) return null;
+  const ms = Date.parse(`${clock}Z`);
+  if (!Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 19) !== clock) return null;
+  const zone = match?.[3] ?? "Z";
+  let offsetMinutes = 0;
+  if (zone !== "Z") {
+    const hours = Number(zone.slice(1, 3));
+    const minutes = Number(zone.slice(4, 6));
+    if (hours > 23 || minutes > 59) return null;
+    offsetMinutes = (zone.startsWith("-") ? -1 : 1) * (hours * 60 + minutes);
+  }
+  return (
+    BigInt(ms - offsetMinutes * 60_000) * BigInt(1000) + BigInt((match?.[2] ?? "").padEnd(6, "0"))
+  );
+}
+
+export type ImportEpochCheck = (sourceCreatedAt: SourceRecordCreatedAt) => boolean;
+
+function importEpochBlocks(atMicros: bigint | null, sourceCreatedAt: SourceRecordCreatedAt) {
+  const created = timestampMicros(sourceCreatedAt);
+  return atMicros === null || created === null || created <= atMicros;
+}
+
+/** Compile an immutable cutoff once. True means the original source record
+ * is still blocked; a missing/unproved lift or source timestamp never allows it. */
+export function compileLiftImportEpoch(liftedAt: SourceRecordCreatedAt): ImportEpochCheck {
+  const atMicros = timestampMicros(liftedAt);
+  return (sourceCreatedAt) => importEpochBlocks(atMicros, sourceCreatedAt);
+}
+
+/** A run-owned, immutable privacy snapshot. Account lifts allow only proved
+ * source records CREATED strictly afterwards, never pre-lift history. Missing
+ * or malformed timestamps stay blocked. Identity preflight uses active rows
+ * only; transactional write guards must still re-read current state.
+ */
+export function suppressionSnapshotContains(
+  rows: readonly { hmac: string; liftedAt: string | Date | null }[],
+  purpose: "import" | "identity" = "import",
+) {
+  const epochs = new Map<string, TombstoneEpoch>();
+  for (const row of rows) {
+    if (epochs.has(row.hmac)) throw new Error("Duplicate suppression snapshot identity");
+    const atMicros = timestampMicros(row.liftedAt);
+    epochs.set(
+      row.hmac,
+      row.liftedAt === null
+        ? { kind: "active" }
+        : atMicros === null
+          ? { kind: "unproved" }
+          : { kind: "lifted", atMicros },
+    );
+  }
+  return async (hmac: string, sourceCreatedAt?: SourceRecordCreatedAt): Promise<boolean> => {
+    const epoch = epochs.get(hmac);
+    if (!epoch) return false;
+    if (epoch.kind !== "lifted") return true;
+    if (purpose === "identity") return false;
+    return importEpochBlocks(epoch.atMicros, sourceCreatedAt);
+  };
+}
 /** `send` is only the requested sign-in-link boundary, never marketing consent. */
 export type SuppressionPurpose = "import" | "send" | "marketing" | "identity";
 
@@ -13,12 +94,14 @@ export function alarmMissingSuppressionKey(input: {
   }
 }
 
-/** Terminal workflow outcome: never turn absent suppression proof into retries
- * or user creation. Requested existing-user email is a different capability. */
-export function refuseUnconfiguredUserCreation(key: string | undefined, log = console.warn) {
-  if (key) return null;
-  log("erasure_suppression: missing_key_user_creation_workflow_skipped count=1");
-  return { status: "skipped", reason: "erasure_key_missing" } as const;
+/** Paid work waits for configuration; it must never be memoized as a skip.
+ * State: waiting_for_key (retryable failure) -> running -> completed | parked.
+ * Requested existing-account authentication is a different capability.
+ */
+export function assertPaidOrderKey(key: string | undefined, alarm = console.error): void {
+  if (key) return;
+  alarm("erasure_suppression_key_missing: paid_order_retry count=1");
+  throw new Error("erasure_paid_order_configuration_missing");
 }
 
 const isStripChar = (code: number) => code === 0 || code === 32 || (code >= 9 && code <= 13);
@@ -55,6 +138,12 @@ async function digestEmail(email: string, key: Promise<CryptoKey>): Promise<stri
 /** Web Crypto works in both Node and Edge routes. No Node-only module may be
  * imported here: the builder DB adapter is also used by Edge OpenGraph routes.
  */
+/** Run-owned digester: one imported HMAC key, the same Rails normalization. */
+export function createSuppressionDigester(key: string) {
+  const imported = importHmacKey(key);
+  return (email: string) => digestEmail(email, imported);
+}
+
 export async function suppressionHmac(email: string, key: string): Promise<string> {
   return digestEmail(email, importHmacKey(key));
 }
@@ -75,12 +164,16 @@ export async function isSuppressedEmail(
 export function createSuppressionCheck(input: {
   purpose: SuppressionPurpose;
   key: () => string | undefined;
-  contains: (hmac: string) => Promise<boolean>;
+  contains: (hmac: string, sourceCreatedAt?: SourceRecordCreatedAt) => Promise<boolean>;
   warn?: (message: string) => void;
 }): SuppressionCheck {
   // Import the key once per checker/configuration, not once per Rails row.
   let cachedKey: { raw: string; imported: Promise<CryptoKey> } | undefined;
-  return async (email) => {
+  // Run/batch-owned imports may check many source rows for one learner. Cache
+  // only their digest, NEVER a timestamp-dependent permission decision. Live
+  // account/mail predicates retain no mailbox cache across requests.
+  const importDigests = new Map<string, Promise<string>>();
+  return async (email, sourceCreatedAt) => {
     // Missing identity is never evidence of permission, even when a caller
     // bypasses the shared import guard. Do not hash the empty normalized value.
     if (!normalizeSuppressionEmail(email)) return true;
@@ -96,8 +189,21 @@ export function createSuppressionCheck(input: {
       }
       return input.purpose !== "send";
     }
-    if (cachedKey?.raw !== key) cachedKey = { raw: key, imported: importHmacKey(key) };
-    return input.contains(await digestEmail(email, cachedKey.imported));
+    if (cachedKey?.raw !== key) {
+      cachedKey = { raw: key, imported: importHmacKey(key) };
+      importDigests.clear();
+    }
+    let digest: Promise<string>;
+    if (input.purpose === "import") {
+      const normalized = normalizeSuppressionEmail(email);
+      const existing = importDigests.get(normalized);
+      digest = existing ?? digestEmail(email, cachedKey.imported);
+      if (!existing) importDigests.set(normalized, digest);
+    } else digest = digestEmail(email, cachedKey.imported);
+    const hmac = await digest;
+    return input.purpose === "import"
+      ? input.contains(hmac, sourceCreatedAt)
+      : input.contains(hmac);
   };
 }
 
@@ -108,18 +214,28 @@ export function createSuppressionCheck(input: {
 export async function isImportIdentitySuppressed(input: {
   identities: readonly (
     | { email: string | null }
-    | { hmac: string | null; contains: (hmac: string) => Promise<boolean> }
+    | {
+        hmac: string | null;
+        contains: (hmac: string, sourceCreatedAt?: SourceRecordCreatedAt) => Promise<boolean>;
+      }
   )[];
+  sourceCreatedAt?: SourceRecordCreatedAt;
   check: SuppressionCheck;
 }): Promise<boolean> {
   const decisions = await Promise.all(
     input.identities.map(async (identity) => {
       if ("email" in identity) {
         return identity.email !== null && normalizeSuppressionEmail(identity.email).length > 0
-          ? input.check(identity.email)
+          ? input.sourceCreatedAt === undefined
+            ? input.check(identity.email)
+            : input.check(identity.email, input.sourceCreatedAt)
           : true;
       }
-      return identity.hmac ? identity.contains(identity.hmac) : true;
+      return identity.hmac
+        ? input.sourceCreatedAt === undefined
+          ? identity.contains(identity.hmac)
+          : identity.contains(identity.hmac, input.sourceCreatedAt)
+        : true;
     }),
   );
   return decisions.some(Boolean);
@@ -129,9 +245,16 @@ export async function isImportIdentitySuppressed(input: {
 export async function unsuppressedRows<T extends { email: string | null }>(
   rows: readonly T[],
   check: SuppressionCheck,
+  sourceCreatedAtFor?: (row: T) => SourceRecordCreatedAt,
 ): Promise<T[]> {
   const decisions = await Promise.all(
-    rows.map((row) => isImportIdentitySuppressed({ identities: [{ email: row.email }], check })),
+    rows.map((row) =>
+      isImportIdentitySuppressed({
+        identities: [{ email: row.email }],
+        check,
+        sourceCreatedAt: sourceCreatedAtFor?.(row),
+      }),
+    ),
   );
   return rows.filter((_, index) => decisions[index] === false);
 }

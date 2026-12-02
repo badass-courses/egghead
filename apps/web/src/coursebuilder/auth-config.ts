@@ -1,5 +1,6 @@
 import { createAuthJsAdapter, createBetaSessionAdapter } from "../server/auth-js-adapter";
 import type { NextAuthConfig } from "next-auth";
+import { existingLinkedOAuth } from "@egghead/core/erasure-identity";
 import { logger } from "@coursebuilder/utils/logger";
 
 import { getSignInCourseBuilderAdapter } from "../db/adapter";
@@ -10,7 +11,7 @@ import { isAuthEnabled, isBetaAuthEnabled, requireBetaAuthSuppressionKey } from 
 import { getEggheadRuntime, isReadOnlyBeta } from "../runtime";
 import { getEnv } from "../env";
 import { claimAnonymousLessonCompletions } from "../progress/anonymous-lesson-progress";
-import { createAuthConfig } from "./auth-config-factory";
+import { createAuthConfig, type SignInAuthorizationContext } from "./auth-config-factory";
 import { getErasureSelfService } from "./self-service-runtime";
 import { getAuthSecret } from "./auth-secret";
 import { isEmailAuthEnabled } from "./email-auth";
@@ -95,20 +96,30 @@ const resolvedAuthConfig = createAuthConfig({
       : adapter,
   providers: getAuthProviders(),
   ...(betaAuth ? { allowNewUsers: false } : {}),
-  authorizeSignIn: async (email: string | null | undefined, accountType?: string) => {
+  authorizeSignIn: async (
+    email: string | null | undefined,
+    accountType?: string,
+    context?: SignInAuthorizationContext,
+  ) => {
     if (betaAuth) {
       requireBetaAuthSuppressionKey();
       return !(await checkSuppression(email ?? ""));
     }
     if (process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]) return true;
-    if (
-      accountType === "email" &&
-      email &&
-      (await getSignInCourseBuilderAdapter().getUserByEmail?.(email))
-    )
-      return true;
-    console.warn("erasure_suppression: missing_key_new_user_or_oauth_refused count=1");
-    return false;
+    if (accountType === "email") {
+      // The request is publicly indistinguishable for unknown/refused accounts.
+      // The named token + provider facade makes it non-delivering, not a new
+      // identity. A verified click still requires the exact existing account.
+      if (context?.verificationRequest) return true;
+      return Boolean(email && (await getSignInCourseBuilderAdapter().getUserByEmail?.(email)));
+    }
+    const linked = await existingLinkedOAuth({
+      account: context?.account,
+      userId: context?.userId,
+      getLinked: async (account) => adapter.getUserByAccount?.(account),
+    });
+    if (!linked) console.warn("erasure_suppression: missing_key_new_user_or_link_refused count=1");
+    return linked;
   },
   ...(readOnlyBeta
     ? {}

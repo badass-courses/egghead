@@ -1,8 +1,12 @@
-import { guardVerificationToken } from '@egghead/core/erasure-verification'
+import {
+	guardRequestedVerificationToken,
+	guardVerificationToken,
+} from '@egghead/core/erasure-verification'
 import { terminalIdentityOperation } from '@/coursebuilder/erasure-workflow'
 import {
 	guardEmailOperation,
 	requestedEmailLookup,
+	requestedEmailCandidateLookup,
 } from '@egghead/core/erasure-identity'
 import { createSuppressionCheck } from '@egghead/core/erasure-suppression'
 import { and, eq, isNull } from 'drizzle-orm'
@@ -62,9 +66,18 @@ const blockRegistration = () =>
 const keyConfigured = () =>
 	Boolean(process.env['EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY'])
 
+const checkSdkMailRecipient = async (email: string) => {
+	if (await checkSdkMail(email)) return true
+	const target = await unguardedCourseBuilderAdapter.getUserByEmail?.(email)
+	return target ? checkSdkMail(target.email) : false
+}
+
 export const courseBuilderAdapter = {
 	...unguardedCourseBuilderAdapter,
-	createVerificationToken: guardVerificationToken(checkSdkMail, createToken),
+	createVerificationToken: guardVerificationToken(
+		checkSdkMailRecipient,
+		createToken,
+	),
 	findOrCreateUser: terminalIdentityOperation(
 		guardEmailOperation(
 			checkAccountIdentity,
@@ -97,7 +110,9 @@ const existing = unguardedCourseBuilderAdapter.getUserByEmail?.bind(
 if (!existing) throw new Error('Requested email requires existing-user lookup')
 const requestedLookup = requestedEmailLookup({
 	keyConfigured,
-	existing,
+	existing: requestedEmailCandidateLookup(async (email) =>
+		db.select().from(schema.users).where(eq(schema.users.email, email)),
+	),
 	ordinary: async (email) =>
 		(await courseBuilderAdapter.getUserByEmail?.(email)) ?? null,
 })
@@ -128,9 +143,34 @@ export const requestedSignInAdapter = {
 				},
 			}
 		: {}),
+	...(unguardedCourseBuilderAdapter.linkAccount
+		? {
+				linkAccount: async (
+					input: Parameters<
+						NonNullable<typeof unguardedCourseBuilderAdapter.linkAccount>
+					>[0],
+				) => {
+					if (!keyConfigured()) {
+						console.warn(
+							'erasure_suppression: missing_key_new_link_refused count=1',
+						)
+						throw new Error(
+							'Existing provider link required for degraded authentication',
+						)
+					}
+					const link = unguardedCourseBuilderAdapter.linkAccount?.bind(
+						unguardedCourseBuilderAdapter,
+					)
+					if (!link) throw new Error('Auth account linker unavailable')
+					return link(input)
+				},
+			}
+		: {}),
 	getUserByEmail: requestedLookup,
-	createVerificationToken: guardVerificationToken(async (email) => {
-		if (!keyConfigured() && !(await requestedLookup(email))) return true
-		return requestedPermission(email)
+	createVerificationToken: guardRequestedVerificationToken(async (email) => {
+		if (await requestedPermission(email)) return true
+		const target = await requestedLookup(email)
+		if (!keyConfigured() && !target) return true
+		return target ? requestedPermission(target.email) : false
 	}, createToken),
 }

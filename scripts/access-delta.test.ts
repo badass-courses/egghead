@@ -579,7 +579,18 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
     assert.ok(receipt.samples.length <= 20);
     assert.equal(new Set(receipt.samples.map((sample) => sample["kind"])).size, 9);
     assert.equal(JSON.stringify(receipt).includes("@example.test"), false);
-    assert.deepEqual(receipt.gate, { pass: true, failures: [] });
+    assert.deepEqual(receipt.gate, {
+      pass: true,
+      complete: true,
+      completionState: "complete",
+      pending_identity: {
+        count: 0,
+        items: [],
+        blocksCompletion: true,
+        blocksUnrelatedWrites: false,
+      },
+      failures: [],
+    });
     assert.equal(receipt.identity.created, 6);
     assert.deepEqual(receipt.identity.skippedGrantless, {
       users: 2,
@@ -1428,6 +1439,7 @@ void describe("delta rules (pure, July snapshot vs November export)", () => {
       pass: "full",
       gateInputs: CTX.gateInputs,
       generatedAt: NOW_ISO,
+      analysisNowMs: NOW_MS,
       ops,
     });
     assert.equal(parsePlan(text).ops.length, ops.length);
@@ -1946,7 +1958,7 @@ void describe("round 5: pro-gated backing, holds and bound gate inputs (pure)", 
     assert.doesNotThrow(() => assertHeldNotOrphaned(new Set(["102"]), new Set(["150"])));
     assert.throws(
       () => assertHeldNotOrphaned(new Set(["102", "150"]), new Set(["150"])),
-      /both held and orphaned: 150/,
+      /both held and orphaned count=1/,
     );
   });
 
@@ -2410,6 +2422,7 @@ void describe("round 5: pro-gated backing, holds and bound gate inputs (pure)", 
       pass: "full",
       gateInputs: base,
       generatedAt: NOW_ISO,
+      analysisNowMs: NOW_MS,
       ops: analysis.plan.ops,
     });
     assert.deepEqual(parsePlan(text).gateInputs, base);
@@ -2881,7 +2894,7 @@ void describe(
       assert.equal(await runtimeSuppressionCheck("marketing")(f.email), true);
     });
 
-    void test("a full access run excludes a lifted identity, receipts its suffix, and converges for everyone else", async () => {
+    void test("a full access run holds pre-lift history, receipts opaque deferrals, and converges for others", async () => {
       await resetToJuly();
       const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
       assert.ok(key);
@@ -2910,18 +2923,47 @@ void describe(
       const analysis = await run.analyzeDatabase(db, mixedExport, NOW_MS, SMALL);
       assert.deepEqual(analysis.liftedErasureExclusions, {
         count: 1,
-        byRailsUserIdSuffix: { "101": 1 },
         targetCount: 1,
-        byCbUserIdSuffix: { [userId.slice(-6)]: 1 },
       });
       const receipt = run.buildReceipt(mixedExport, analysis, CTX);
       assert.deepEqual(receipt.erasureExclusions, analysis.liftedErasureExclusions);
       assert.equal(receipt.erasureOrgHolds.count, 1);
       assert.equal(receipt.erasureOrgHolds.cleanMembersDeferred, 1);
-      assert.deepEqual(receipt.erasureOrgHolds.byOrganizationIdSuffix, { [orgId.slice(-6)]: 1 });
+      assert.deepEqual(Object.values(receipt.erasureOrgHolds.byOrganizationOpaqueId), [1]);
+      assert.ok(
+        Object.keys(receipt.erasureOrgHolds.byOrganizationOpaqueId).every((id) =>
+          /^[0-9a-f]{24}$/.test(id),
+        ),
+      );
+      const removals = receipt.erasureOrgHolds.heldRevocations;
+      assert.equal(removals.count, removals.items.length);
+      assert.ok(removals.count > 0);
+      assert.ok(
+        removals.items.every(
+          (item) =>
+            /^[0-9a-f]{24}$/.test(item.opaqueId) && /^[0-9a-f]{24}$/.test(item.stateFingerprint),
+        ),
+      );
+      assert.ok(removals.items.some((item) => item.kind.startsWith("membership_")));
+      assert.ok(removals.items.some((item) => item.kind.startsWith("entitlement_")));
+      assert.equal(receipt.gate.erasure_held_revocations?.count, removals.count);
+      assert.equal(receipt.erasureOrgHolds.analysisNowMs, NOW_MS);
+      assert.equal(JSON.stringify(receipt).includes(userId), false);
+      assert.equal(JSON.stringify(receipt.erasureOrgHolds).includes('"101"'), false);
       assert.equal(receipt.gate.pass, false);
       assert.ok(receipt.gate.failures.some((failure) => failure.startsWith("erasure_org_holds:")));
-      const accepted = ctx({ acceptErasureOrgHolds: receipt.erasureOrgHolds.scopeSha256 });
+      const withoutReview = run.buildReceipt(
+        mixedExport,
+        analysis,
+        ctx({ acceptErasureOrgHolds: receipt.erasureOrgHolds.scopeSha256 }),
+      );
+      assert.ok(
+        withoutReview.gate.failures.some((failure) => failure.startsWith("erasure_hold_review:")),
+      );
+      const accepted = ctx({
+        acceptErasureOrgHolds: receipt.erasureOrgHolds.scopeSha256,
+        erasureHoldReview: "ratking:synthetic-hold-review",
+      });
       const approvedReceipt = run.buildReceipt(mixedExport, analysis, accepted);
       assert.equal(approvedReceipt.gate.pass, true, approvedReceipt.gate.failures.join("; "));
       const saved = parsePlan(
@@ -2933,10 +2975,15 @@ void describe(
           pass: "full",
           gateInputs: accepted.gateInputs,
           generatedAt: NOW_ISO,
+          analysisNowMs: NOW_MS,
           ops: analysis.plan.ops,
         }),
       );
-      assert.deepEqual(gateInputsDiff(saved.gateInputs, CTX.gateInputs), ["acceptErasureOrgHolds"]);
+      assert.deepEqual(gateInputsDiff(saved.gateInputs, CTX.gateInputs), [
+        "acceptErasureOrgHolds",
+        "erasureHoldReview",
+      ]);
+      assert.equal(saved.analysisNowMs, NOW_MS);
       const result = await applyAll(
         analysis.plan.ops,
         cursorFor(analysis.plan.ops),
@@ -3401,7 +3448,9 @@ void describe(
         applyAll(analysis.plan.ops, cursorFor(analysis.plan.ops), { batchSize: 100 }),
         (error: unknown) =>
           error instanceof store.UserWriteConflictError &&
-          /linked to Rails user 999/.test(error.message),
+          /linked to another Rails identity/.test(error.message) &&
+          !error.message.includes("999") &&
+          !error.message.includes(CB_NATIVE_LINK_USER),
       );
       const grants = await query("SELECT COUNT(*) AS n FROM egghead_Entitlement WHERE userId = ?", [
         CB_NATIVE_LINK_USER,
@@ -3901,6 +3950,11 @@ void describe(
       const undoRows = await undo.captureUndo(db, analysis.plan.ops);
       const applyWithProof = () =>
         store.applyDeltaOps(db, analysis.plan.ops, cursorFor(analysis.plan.ops), {
+          sourceEmailsByRailsId: new Map(
+            railsExport.users.flatMap((user) =>
+              user.email ? [[user.railsUserId, user.email] as const] : [],
+            ),
+          ),
           batchSize: 20,
           undoRows,
           now,

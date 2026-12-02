@@ -183,6 +183,7 @@ CREATE TABLE series_progresses (
   series_id integer,
   is_complete boolean DEFAULT false,
   completed_at timestamp,
+  created_at timestamp,
   updated_at timestamp,
   last_lesson_watched_at timestamp,
   site text DEFAULT 'egghead.io'
@@ -217,21 +218,28 @@ INSERT INTO lesson_views (user_id, lesson_id, lesson_version_id, did_complete, c
   (300, 3, 31, true, '2024-05-01', '2024-05-01');
 
 INSERT INTO series_progresses
-  (user_id, progressable_type, progressable_id, series_id, is_complete, completed_at, updated_at, last_lesson_watched_at, site)
+  (user_id, progressable_type, progressable_id, series_id, is_complete, completed_at, created_at, updated_at, last_lesson_watched_at, site)
 VALUES
-  (105, 'Playlist', 50, NULL, true, '2024-08-01', '2024-08-02', NULL, 'egghead.io'),
-  (105, 'Series', 70, NULL, true, NULL, '2024-08-03', '2024-08-03', 'egghead.io'),  -- completed_at from updated_at
-  (105, 'Playlist', 51, NULL, false, NULL, '2024-08-04', NULL, 'egghead.io'),       -- not complete
-  (105, 'Playlist', 52, NULL, true, '2024-08-05', '2024-08-05', NULL, 'other.site'), -- another site
-  (105, 'Course', 9, NULL, true, '2024-08-06', '2024-08-06', NULL, NULL),           -- neither playlist nor series
-  (105, 'Playlist', 55, NULL, true, '2024-08-07', '2024-08-07', NULL, 'egghead.io'); -- playlist row deleted
+  (105, 'Playlist', 50, NULL, true, '2024-08-01', '2024-06-01 00:00:00.000001', '2024-08-02', NULL, 'egghead.io'),
+  (105, 'Series', 70, NULL, true, NULL, '2024-06-02', '2024-08-03', '2024-08-03', 'egghead.io'),  -- completed_at from updated_at
+  (105, 'Playlist', 51, NULL, false, NULL, '2024-06-03', '2024-08-04', NULL, 'egghead.io'),       -- not complete
+  (105, 'Playlist', 52, NULL, true, '2024-08-05', '2024-06-04', '2024-08-05', NULL, 'other.site'), -- another site
+  (105, 'Course', 9, NULL, true, '2024-08-06', '2024-06-05', '2024-08-06', NULL, NULL),           -- neither playlist nor series
+  (105, 'Playlist', 55, NULL, true, '2024-08-07', '2024-06-06', '2024-08-07', NULL, 'egghead.io'); -- playlist row deleted
 `;
 
 const edgeUser = (railsUserId: number) => ({
   railsUserId,
   email: `edge-${railsUserId}@example.test`,
   lastActiveAt: "2024-09-01T00:00:00.000Z",
-  lessons: [{ railsLessonId: 3, slug: "lesson-c", completedAt: "2024-05-01T00:00:00.000Z" }],
+  lessons: [
+    {
+      railsLessonId: 3,
+      slug: "lesson-c",
+      completedAt: "2024-05-01T00:00:00.000Z",
+      createdAt: "2024-05-01T00:00:00.000000Z",
+    },
+  ],
   series: [],
 });
 
@@ -239,16 +247,36 @@ const EXPECTED_EXPORT = [
   edgeUser(100),
   {
     railsUserId: 101,
-    email: "alpha@example.test",
+    email: " Alpha@Example.test ",
     lastActiveAt: "2024-09-01T10:00:00.000Z",
-    lessons: [{ railsLessonId: 1, slug: "lesson-a", completedAt: "2024-01-03T12:00:00.000Z" }],
+    lessons: [
+      {
+        railsLessonId: 1,
+        slug: "lesson-a",
+        completedAt: "2024-01-02T12:00:00.000Z",
+        createdAt: "2024-01-01T12:00:00.000000Z",
+      },
+      {
+        railsLessonId: 1,
+        slug: "lesson-a",
+        completedAt: "2024-01-03T12:00:00.000Z",
+        createdAt: "2024-01-03T12:00:00.000000Z",
+      },
+    ],
     series: [],
   },
   {
     railsUserId: 102,
     email: "beta@example.test",
     lastActiveAt: "2024-07-01T08:30:00.123Z",
-    lessons: [{ railsLessonId: 2, slug: "lesson-b", completedAt: "2024-07-01T08:30:00.123Z" }],
+    lessons: [
+      {
+        railsLessonId: 2,
+        slug: "lesson-b",
+        completedAt: "2024-07-01T08:30:00.123Z",
+        createdAt: "2024-07-01T08:30:00.123000Z",
+      },
+    ],
     series: [],
   },
   {
@@ -262,6 +290,7 @@ const EXPECTED_EXPORT = [
         railsSeriesId: null,
         slug: "course-x",
         completedAt: "2024-08-01T00:00:00.000Z",
+        createdAt: "2024-06-01T00:00:00.000001Z",
       },
       // Its playlist row is gone: still exported, with no slug, and counted.
       {
@@ -269,12 +298,14 @@ const EXPECTED_EXPORT = [
         railsSeriesId: null,
         slug: null,
         completedAt: "2024-08-07T00:00:00.000Z",
+        createdAt: "2024-06-06T00:00:00.000000Z",
       },
       {
         railsPlaylistId: null,
         railsSeriesId: 70,
         slug: "course-z",
         completedAt: "2024-08-03T00:00:00.000Z",
+        createdAt: "2024-06-02T00:00:00.000000Z",
       },
     ],
   },
@@ -283,7 +314,14 @@ const EXPECTED_EXPORT = [
     railsUserId: 250,
     email: "later@example.test",
     lastActiveAt: "2024-10-01T00:00:00.000Z",
-    lessons: [{ railsLessonId: 1, slug: "lesson-a", completedAt: "2024-10-01T00:00:00.000Z" }],
+    lessons: [
+      {
+        railsLessonId: 1,
+        slug: "lesson-a",
+        completedAt: "2024-10-01T00:00:00.000Z",
+        createdAt: "2024-10-01T00:00:00.000000Z",
+      },
+    ],
     series: [],
   },
   edgeUser(300),

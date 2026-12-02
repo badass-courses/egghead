@@ -1,6 +1,6 @@
 import {
   isImportIdentitySuppressed,
-  unsuppressedRows,
+  type SourceRecordCreatedAt,
   type SuppressionCheck,
 } from "@egghead/core/erasure-suppression";
 import { mysqlSuppressionCheck } from "../access/erasure-suppression";
@@ -297,6 +297,7 @@ export type ProgressImportReceipt = {
   };
   lessons: {
     seen: number;
+    suppressedByErasure: number;
     mappedByRailsId: number;
     mappedBySlug: number;
     unmapped: number;
@@ -305,6 +306,7 @@ export type ProgressImportReceipt = {
   };
   series: {
     seen: number;
+    suppressedByErasure: number;
     mappedByRailsPlaylistId: number;
     mappedBySlug: number;
     unmapped: number;
@@ -324,6 +326,7 @@ export type ProgressImportReceipt = {
     inserted: number;
     updated: number;
     raceSkipped: number;
+    redactedSamples: number;
   };
   samples: {
     unmatchedRailsUserIds: number[];
@@ -355,6 +358,8 @@ type Candidate = {
     | { railsLessonId: number }
     | { railsPlaylistId: number | null; railsSeriesId: number | null };
   completedAt: Date;
+  sourceCreatedAt?: string | null;
+  redactIdentity?: boolean;
 };
 
 type PlannedWrite =
@@ -406,6 +411,7 @@ export function emptyProgressImportReceipt(input: {
     },
     lessons: {
       seen: 0,
+      suppressedByErasure: 0,
       mappedByRailsId: 0,
       mappedBySlug: 0,
       unmapped: 0,
@@ -414,6 +420,7 @@ export function emptyProgressImportReceipt(input: {
     },
     series: {
       seen: 0,
+      suppressedByErasure: 0,
       mappedByRailsPlaylistId: 0,
       mappedBySlug: 0,
       unmapped: 0,
@@ -430,6 +437,7 @@ export function emptyProgressImportReceipt(input: {
       inserted: 0,
       updated: 0,
       raceSkipped: 0,
+      redactedSamples: 0,
     },
     samples: {
       unmatchedRailsUserIds: [],
@@ -522,6 +530,7 @@ function candidatesForUser(input: {
   receipt: ProgressImportReceipt;
   unmapped: UnmappedContentTally;
   fallbackCompletedAt: Date;
+  redactIdentity?: boolean;
 }) {
   const { user, cbUserId, catalog, receipt } = input;
   const candidates: Candidate[] = [];
@@ -552,6 +561,8 @@ function candidatesForUser(input: {
       kind: "lesson",
       railsRef: { railsLessonId: lesson.railsLessonId },
       completedAt: completedAtFor(lesson.completedAt),
+      ...(lesson.createdAt ? { sourceCreatedAt: lesson.createdAt } : {}),
+      ...(input.redactIdentity ? { redactIdentity: true } : {}),
     });
   }
 
@@ -582,6 +593,8 @@ function candidatesForUser(input: {
       kind: "course",
       railsRef: { railsPlaylistId: series.railsPlaylistId, railsSeriesId: series.railsSeriesId },
       completedAt: completedAtFor(series.completedAt),
+      ...(series.createdAt ? { sourceCreatedAt: series.createdAt } : {}),
+      ...(input.redactIdentity ? { redactIdentity: true } : {}),
     });
   }
 
@@ -671,6 +684,7 @@ function railsImportStamp(write: PlannedWrite, input: WriteStamp) {
     railsUserId: write.railsUserId,
     rails: write.railsRef,
     completedAt: mysqlUtcDateTime(write.completedAt),
+    ...(write.sourceCreatedAt ? { sourceCreatedAt: write.sourceCreatedAt } : {}),
   });
 }
 
@@ -884,6 +898,43 @@ export async function writePlannedRows(
   });
 }
 
+async function filterErasureProgress(
+  user: RailsUserProgress,
+  check: SuppressionCheck,
+  targetEmail?: string | null,
+) {
+  const identities = [
+    { email: user.email },
+    ...(targetEmail === undefined ? [] : [{ email: targetEmail }]),
+  ];
+  async function eligible<T extends { createdAt?: SourceRecordCreatedAt }>(rows: readonly T[]) {
+    const blocked = await Promise.all(
+      rows.map((row) =>
+        isImportIdentitySuppressed({
+          identities,
+          check,
+          sourceCreatedAt: row.createdAt,
+        }),
+      ),
+    );
+    return {
+      rows: rows.filter((_, index) => !blocked[index]),
+      blocked: blocked.filter(Boolean).length,
+    };
+  }
+  const [lessons, series, privacyIdentity] = await Promise.all([
+    eligible(user.lessons),
+    eligible(user.series),
+    isImportIdentitySuppressed({ identities, check }),
+  ]);
+  return {
+    user: { ...user, lessons: lessons.rows, series: series.rows },
+    blockedLessons: lessons.blocked,
+    blockedSeries: series.blocked,
+    privacyIdentity,
+  };
+}
+
 /**
  * Plans one batch and, when `apply` is set, writes it. `restrictToCbUserId`
  * makes the per-user path refuse to write anyone else. `onBeforeWrite` gets
@@ -907,24 +958,37 @@ export async function importProgressBatch(
 ) {
   const { db, catalog, receipt } = input;
   const check = input.isSuppressed ?? mysqlSuppressionCheck(db);
-  const users = await unsuppressedRows(input.users, check);
-  receipt.users.suppressedByErasure += input.users.length - users.length;
-  receipt.users.seen += input.users.length - users.length;
-  const matches = await matchCbUsers(db, users, input.emailOwners);
-  const identityDecisions = await Promise.all(
-    users.map(async (user) => {
-      const match = matches.get(user.railsUserId);
-      return (
-        match?.status === "matched" &&
-        isImportIdentitySuppressed({
-          identities: [{ email: user.email }, { email: match.cbEmail }],
-          check,
-        })
-      );
-    }),
+  const sourceDecisions = await Promise.all(
+    input.users.map((user) => filterErasureProgress(user, check)),
   );
-  const suppressedMatches = new Set(
-    users.filter((_, index) => identityDecisions[index]).map((user) => user.railsUserId),
+  const users: RailsUserProgress[] = [];
+  const privateIdentities = new Set<number>();
+  for (const decision of sourceDecisions) {
+    receipt.lessons.suppressedByErasure += decision.blockedLessons;
+    receipt.series.suppressedByErasure += decision.blockedSeries;
+    if (decision.privacyIdentity) privateIdentities.add(decision.user.railsUserId);
+    if (
+      decision.privacyIdentity &&
+      decision.user.lessons.length + decision.user.series.length === 0
+    ) {
+      receipt.users.suppressedByErasure += 1;
+      receipt.users.seen += 1;
+    } else users.push(decision.user);
+  }
+  const matches = await matchCbUsers(db, users, input.emailOwners);
+  const targetDecisions = new Map(
+    await Promise.all(
+      users.map(async (user) => {
+        const match = matches.get(user.railsUserId);
+        const eligible =
+          match?.status === "matched" &&
+          (input.restrictToCbUserId === undefined || match.cbUserId === input.restrictToCbUserId);
+        return [
+          user.railsUserId,
+          eligible ? await filterErasureProgress(user, check, match.cbEmail) : undefined,
+        ] as const;
+      }),
+    ),
   );
   const candidates: Candidate[] = [];
 
@@ -940,20 +1004,31 @@ export async function importProgressBatch(
         receipt.users.matchedOtherCbUser += 1;
       } else if (match?.status === "unmatched" && match.reason === "email_conflict") {
         receipt.users.unmatchedEmailConflict += 1;
-        pushSample(receipt.samples.emailConflictRailsUserIds, user.railsUserId);
+        if (!privateIdentities.has(user.railsUserId))
+          pushSample(receipt.samples.emailConflictRailsUserIds, user.railsUserId);
       } else if (match?.status === "unmatched" && match.reason === "email_shared") {
         receipt.users.unmatchedSharedEmail += 1;
-        pushSample(receipt.samples.sharedEmailRailsUserIds, user.railsUserId);
+        if (!privateIdentities.has(user.railsUserId))
+          pushSample(receipt.samples.sharedEmailRailsUserIds, user.railsUserId);
       } else {
         receipt.users.unmatchedNoCbUser += 1;
-        pushSample(receipt.samples.unmatchedRailsUserIds, user.railsUserId);
+        if (!privateIdentities.has(user.railsUserId))
+          pushSample(receipt.samples.unmatchedRailsUserIds, user.railsUserId);
       }
       receipt.lessons.skippedForUnmatchedUser += user.lessons.length;
       receipt.series.skippedForUnmatchedUser += user.series.length;
       continue;
     }
 
-    if (suppressedMatches.has(user.railsUserId)) {
+    const targetDecision = targetDecisions.get(user.railsUserId);
+    if (!targetDecision) throw new Error("Progress target privacy decision unavailable");
+    receipt.lessons.suppressedByErasure += targetDecision.blockedLessons;
+    receipt.series.suppressedByErasure += targetDecision.blockedSeries;
+    if (targetDecision.privacyIdentity) privateIdentities.add(user.railsUserId);
+    if (
+      targetDecision.privacyIdentity &&
+      targetDecision.user.lessons.length + targetDecision.user.series.length === 0
+    ) {
       receipt.users.suppressedByErasure += 1;
       continue;
     }
@@ -963,7 +1038,8 @@ export async function importProgressBatch(
 
     candidates.push(
       ...candidatesForUser({
-        user,
+        user: targetDecision.user,
+        redactIdentity: privateIdentities.has(user.railsUserId),
         cbUserId: match.cbUserId,
         catalog,
         receipt,
@@ -1024,18 +1100,22 @@ export async function importProgressBatch(
         ? { ...candidate, action: "update", priorUpdatedAt: existingRow?.updatedAt ?? null }
         : { ...candidate, action: "insert" };
     writes.push(write);
-    pushSample(receipt.samples.writes, {
-      railsUserId: write.railsUserId,
-      cbUserId: write.cbUserId,
-      resourceId: write.resourceId,
-      kind: write.kind,
-      action: write.action,
-      completedAt: write.completedAt.toISOString(),
-    });
+    if (write.redactIdentity) receipt.rows.redactedSamples += 1;
+    else
+      pushSample(receipt.samples.writes, {
+        railsUserId: write.railsUserId,
+        cbUserId: write.cbUserId,
+        resourceId: write.resourceId,
+        kind: write.kind,
+        action: write.action,
+        completedAt: write.completedAt.toISOString(),
+      });
   }
 
   receipt.batches += 1;
-  const lastUser = users.at(-1);
+  // Resume tracks scanned input, including privacy-blocked rows, not only
+  // eligible learners. This cursor stays in the private operator artifact.
+  const lastUser = input.users.at(-1);
   if (lastUser) receipt.lastRailsUserId = lastUser.railsUserId;
 
   if (input.apply && input.insertsOnly) assertInsertsOnlyReceipt({ receipt });

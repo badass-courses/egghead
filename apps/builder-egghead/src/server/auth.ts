@@ -74,7 +74,13 @@ export const authOptions: NextAuthConfig = {
 		},
 		signIn: async (params) => {
 			const { user, account } = params
-			if (account?.type === 'email') return
+			// Degraded authentication creates only a session for an existing link.
+			// Do not import profile roles/progress or update provider credentials.
+			if (
+				account?.type === 'email' ||
+				!process.env['EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY']
+			)
+				return
 			const profile = z
 				.object({
 					roles: z.array(z.string()),

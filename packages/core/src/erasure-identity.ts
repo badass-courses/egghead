@@ -1,5 +1,16 @@
 import { normalizeSuppressionEmail, type SuppressionCheck } from "./erasure-suppression";
 
+/** Standard requested email keeps Ruby's identity, including composition and
+ * per-code-point case mapping. Reject recipient/header separators rather than
+ * silently rewriting one address into another. Beta's stricter parser is separate.
+ */
+export function normalizeRequestedEmailIdentifier(value: string): string {
+  const normalized = normalizeSuppressionEmail(value);
+  if (!/^[^\s@,;\p{Cc}]+@[^\s@,;\p{Cc}]+$/u.test(normalized))
+    throw new Error("Invalid email address");
+  return normalized;
+}
+
 type IdentityRefusalReason = "configuration" | "suppressed";
 const identityMessages = {
   configuration: "erasure_suppression: identity configuration missing",
@@ -45,6 +56,30 @@ export function isErasureIdentityRefusal(error: unknown): boolean {
   return erasureIdentityRefusalReason(error) !== null;
 }
 
+/** Read-only candidate selection for degraded requested email. The installed
+ * SDK's keyed lookup deliberately uses NFC/contextual JS lowercasing. That
+ * would lose a Rails sigma or conflate composition here, so use its database
+ * candidates with Ruby-compatible equality instead. Never log candidate ids.
+ */
+export function requestedEmailCandidateLookup<User extends { email: string }>(
+  read: (email: string) => Promise<readonly User[]>,
+) {
+  return async (email: string): Promise<User | null> => {
+    const key = normalizeSuppressionEmail(email);
+    if (!key) return null;
+    const matches = (await read(key)).filter(
+      (user) => normalizeSuppressionEmail(user.email) === key,
+    );
+    if (matches.length > 1) {
+      console.warn(
+        `erasure_suppression: requested_link_ambiguous_identity count=${matches.length}`,
+      );
+      return null;
+    }
+    return matches[0] ?? null;
+  };
+}
+
 /** Existing-only degraded email capability. Never use for OAuth or webhooks.
  * State sketch: keyed -> ordinary checks; missing key -> lookup -> existing
  * exact identity -> requested link; unknown/mismatch -> logged refusal.
@@ -57,7 +92,9 @@ export function requestedEmailLookup<User extends { email: string }>(input: {
   log?: (message: string) => void;
 }) {
   return async (email: string): Promise<User | null> => {
-    if (input.keyConfigured()) return input.ordinary(email);
+    // Keep the SDK's keyed NFC result when it has one. An exact existing Rails
+    // identity is a read-only fallback when contextual sigma made that miss.
+    if (input.keyConfigured()) return (await input.ordinary(email)) ?? input.existing(email);
     const user = await input.existing(email);
     if (!user || normalizeSuppressionEmail(user.email) !== normalizeSuppressionEmail(email)) {
       (input.log ?? console.warn)(
@@ -67,6 +104,32 @@ export function requestedEmailLookup<User extends { email: string }>(input: {
     }
     return user;
   };
+}
+
+type LinkedOAuthAccount = {
+  type: string;
+  provider: string;
+  providerAccountId: string;
+};
+
+/** Missing-key authentication may read an existing provider link, never infer
+ * one from an email or create a new link. Match the actual linked user too.
+ */
+export async function existingLinkedOAuth(input: {
+  account: LinkedOAuthAccount | null | undefined;
+  userId: string | undefined;
+  getLinked: (account: {
+    provider: string;
+    providerAccountId: string;
+  }) => Promise<{ id: string } | null | undefined>;
+}): Promise<boolean> {
+  if (!input.account || !input.userId || !["oauth", "oidc"].includes(input.account.type))
+    return false;
+  const linked = await input.getLinked({
+    provider: input.account.provider,
+    providerAccountId: input.account.providerAccountId,
+  });
+  return linked?.id === input.userId;
 }
 
 /** Optional tombstone registration blocking is explicit, not implied by mail.

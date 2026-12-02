@@ -31,11 +31,11 @@ export const emailProvider = {
 		params: Parameters<typeof smtpProvider.sendVerificationRequest>[0],
 	) {
 		if (await isSignInSuppressed(params.identifier)) return
-		if (
-			!process.env['EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY'] &&
-			!(await requestedSignInAdapter.getUserByEmail(params.identifier))
+		const target = await requestedSignInAdapter.getUserByEmail(
+			params.identifier,
 		)
-			return
+		if (!process.env['EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY'] && !target) return
+		if (target && (await isSignInSuppressed(target.email))) return
 		return smtpProvider.sendVerificationRequest(params)
 	},
 }

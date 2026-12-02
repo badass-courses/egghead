@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MySqlDialect } from "drizzle-orm/mysql-core";
+import { NonRetriableError } from "inngest";
 import type { SQL } from "drizzle-orm";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { runtimeSuppressionCheck } from "./erasure-suppression";
@@ -15,21 +16,26 @@ vi.mock("../db/adapter", () => ({
   getEggheadDatabase: () => ({
     select: () => ({
       from: () => {
-        return Object.assign(Promise.resolve([...storage.rows].map(([hmac]) => ({ hmac }))), {
-          where: (predicate: SQL) => ({
-            limit: async () => {
-              storage.queries++;
-              if (storage.fail) throw new Error("Synthetic storage unavailable");
-              const query = new MySqlDialect().sqlToQuery(predicate);
-              const hmac = query.params[0];
-              if (typeof hmac !== "string") throw new Error("Expected keyed lookup");
-              const row = storage.rows.get(hmac);
-              return row && (!query.sql.includes("is null") || row.liftedAt === null)
-                ? [{ hmac }]
-                : [];
-            },
-          }),
-        });
+        return Object.assign(
+          Promise.resolve(
+            [...storage.rows].map(([hmac, row]) => ({ hmac, liftedAt: row.liftedAt })),
+          ),
+          {
+            where: (predicate: SQL) => ({
+              limit: async () => {
+                storage.queries++;
+                if (storage.fail) throw new Error("Synthetic storage unavailable");
+                const query = new MySqlDialect().sqlToQuery(predicate);
+                const hmac = query.params[0];
+                if (typeof hmac !== "string") throw new Error("Expected keyed lookup");
+                const row = storage.rows.get(hmac);
+                return row && (!query.sql.includes("is null") || row.liftedAt === null)
+                  ? [{ hmac }]
+                  : [];
+              },
+            }),
+          },
+        );
       },
     }),
   }),
@@ -56,9 +62,12 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it("actual web checkout/webhook entries acknowledge a missing key before any creation work", async () => {
+it("actual local web checkout/webhook entries retry a missing key before any creation work", async () => {
   vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
-  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  vi.stubEnv("NODE_ENV", "development");
+  vi.stubEnv("EGGHEAD_RUNTIME", "local");
+  vi.stubEnv("DATABASE_URL", "mysql://synthetic:synthetic@127.0.0.1:3307/erasure_guard_test");
+  const alarm = vi.spyOn(console, "error").mockImplementation(() => {});
   const { stripeSubscriptionCheckoutSessionComplete } =
     await import("../inngest/stripe-subscription");
   const { stripeWorkshopLocalPurchase } = await import("../inngest/stripe-workshop-local");
@@ -67,14 +76,45 @@ it("actual web checkout/webhook entries acknowledge a missing key before any cre
       async (workflow) => {
         const fn: unknown = Reflect.get(workflow, "fn");
         if (typeof fn !== "function") throw new Error("Missing real workflow handler");
-        const result: unknown = await Reflect.apply(fn, undefined, [{}]);
-        expect(result).toEqual({ status: "skipped", reason: "erasure_key_missing" });
+        const failure: unknown = await Promise.resolve()
+          .then(() => Reflect.apply(fn, undefined, [{}]))
+          .catch((error: unknown) => error);
+        expect(failure).toBeInstanceOf(Error);
+        expect(failure).not.toBeInstanceOf(NonRetriableError);
+        expect(failure).toMatchObject({ message: "erasure_paid_order_configuration_missing" });
       },
     ),
   );
-  expect(warn).toHaveBeenCalledTimes(2);
+  expect(alarm).toHaveBeenCalledTimes(2);
   expect(storage.queries).toBe(0);
 });
+it.each(["production", "beta"])(
+  "local workshop rejects %s before consulting the missing-key gate",
+  async (runtime) => {
+    vi.stubEnv("EGGHEAD_RUNTIME", runtime);
+    vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
+    const alarm = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { stripeWorkshopLocalPurchase } = await import("../inngest/stripe-workshop-local");
+    const handler: unknown = Reflect.get(stripeWorkshopLocalPurchase, "fn");
+    if (typeof handler !== "function") throw new Error("Missing real workshop handler");
+    await expect(
+      Promise.resolve().then(() => Reflect.apply(handler, undefined, [{}])),
+    ).rejects.toThrow("Local Workshop test purchases only");
+    expect(alarm).not.toHaveBeenCalled();
+    expect(storage.queries).toBe(0);
+  },
+);
+
+it("runtime import snapshot carries the lift epoch into each original source record check", async () => {
+  const liftedAt = new Date("2026-11-01T00:00:00Z");
+  storage.rows.set(await suppressionHmac(EMAIL, KEY), { liftedAt });
+  const check = runtimeSuppressionCheck("import");
+  expect(await check(EMAIL, "2026-10-31T23:59:59Z")).toBe(true);
+  expect(await check(EMAIL, liftedAt)).toBe(true);
+  expect(await check(EMAIL)).toBe(true);
+  expect(await check(EMAIL, "2026-11-01T00:00:01Z")).toBe(false);
+});
+
 it.each(["production", "beta"])(
   "actual web startup alarms without crashing when the key is missing in %s",
   async (runtime) => {
