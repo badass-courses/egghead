@@ -6,20 +6,23 @@ import mysql from "mysql2/promise";
 import { z } from "zod";
 import { createMysqlGrantStore, grantDatabaseOptions, type GrantConnection } from "./mysql-store";
 import type { GrantReceipt } from "./store";
-import { handleGrantRequest } from "./handler";
+import { dispatchGrantEvent, handleGrantRequest } from "./handler";
 import { catchUpGrantEvents } from "./catch-up";
+import { createTeamPeriodReader } from "./team-period";
+import { ACCESS_ENTITLEMENT_ROWS_SQL } from "../../access/evaluate";
 import { mapInOrder } from "./in-order";
 import type { ShadowStripeReader } from "../shadow/stripe-reader";
 
 // Explicit-only Node suite, not a skipped Vitest test. Fresh local *_test DB:
 // pnpm exec tsx --test apps/web/src/subscriptions/grants/mysql.integration.ts
-const raw = process.env["GRANT_MYSQL_TEST_URL"];
+const testDatabaseUrl = process.env["GRANT_MYSQL_TEST_URL"];
 const database = process.env["GRANT_MYSQL_TEST_DATABASE"];
-if (!raw || !database) throw new Error("Explicit fresh local MySQL test database required");
-const url = new URL(raw);
+if (!testDatabaseUrl || !database)
+  throw new Error("Explicit fresh local MySQL test database required");
+const url = new URL(testDatabaseUrl);
 if (!["127.0.0.1", "localhost"].includes(url.hostname) || !database.endsWith("_test"))
   throw new Error("Integration database must be local *_test");
-const options = grantDatabaseOptions(raw, decodeURIComponent(url.username), database);
+const options = grantDatabaseOptions(testDatabaseUrl, decodeURIComponent(url.username), database);
 const now = Math.floor(Date.now() / 1000),
   end = now + 3600;
 let keeper: mysql.Connection | undefined;
@@ -70,7 +73,7 @@ function connection(onLock?: () => void): () => Promise<GrantConnection> {
 }
 function store(onLock?: () => void) {
   return createMysqlGrantStore(
-    raw ?? "",
+    testDatabaseUrl ?? "",
     decodeURIComponent(url.username),
     database ?? "",
     connection(onLock),
@@ -81,6 +84,9 @@ before(async () => {
   // No IF NOT EXISTS: refuse to take over any pre-existing tables or work.
   await db().execute(
     "CREATE TABLE egghead_Entitlement (id VARCHAR(191) PRIMARY KEY, sourceType VARCHAR(191), sourceId VARCHAR(191), entitlementType VARCHAR(191), userId VARCHAR(191), organizationId VARCHAR(191), organizationMembershipId VARCHAR(191), expiresAt DATETIME(3), deletedAt DATETIME(3), updatedAt DATETIME(3), metadata JSON, KEY source_idx (sourceType, sourceId)) ENGINE=InnoDB",
+  );
+  await db().execute(
+    "CREATE TABLE egghead_OrganizationMembership (id VARCHAR(191) PRIMARY KEY, userId VARCHAR(191), organizationId VARCHAR(191), fields JSON) ENGINE=InnoDB",
   );
   const ddl = await readFile(
     new URL("./migrations/0001-imported-grant-mirror.sql", import.meta.url),
@@ -100,9 +106,15 @@ after(async () => {
   await keeper?.end();
 });
 beforeEach(async () => {
-  // These four tables were created by this suite in the fresh dedicated DB.
+  // Every table below was created by this suite in the fresh dedicated DB.
   await mapInOrder(
-    ["GrantEventReceipt", "GrantEventClaim", "GrantSubscriptionMap", "egghead_Entitlement"],
+    [
+      "GrantEventReceipt",
+      "GrantEventClaim",
+      "GrantSubscriptionMap",
+      "egghead_Entitlement",
+      "egghead_OrganizationMembership",
+    ],
     (table) => db().execute(`DELETE FROM ${table}`),
   );
   await db().execute(
@@ -217,6 +229,7 @@ const stripe: ShadowStripeReader = {
           customer: "cus_synthetic",
           status: "active",
           current_period_end: end,
+          current_period_start: now - 100,
           cancel_at_period_end: false,
           latest_invoice: "in_synthetic",
           items: {
@@ -285,6 +298,383 @@ void test(
     }
     assert.equal(await scalar("SELECT COUNT(*) AS n FROM GrantEventClaim"), 0);
     assert.equal(await scalar("SELECT COUNT(*) AS n FROM GrantEventReceipt"), 0);
+  },
+);
+async function seedNonOwner(grantId: string, userId = "user_synthetic", railsUserId = "17") {
+  const membershipId = `member_${grantId}`;
+  await db().execute(
+    "INSERT INTO egghead_OrganizationMembership (id,userId,organizationId,fields) VALUES (?,?,?,?)",
+    [
+      membershipId,
+      userId,
+      "org_synthetic",
+      JSON.stringify({
+        legacyRailsUserId: railsUserId,
+        legacyRailsAccountId: "23",
+        hasAccountOwnerRole: false,
+        hasAccountMemberRole: true,
+      }),
+    ],
+  );
+  await db().execute(
+    "UPDATE egghead_Entitlement SET userId = ?, organizationId = ?, organizationMembershipId = ?, metadata = ? WHERE id = ?",
+    [
+      userId,
+      "org_synthetic",
+      membershipId,
+      JSON.stringify({ railsUserId, railsAccountId: "23" }),
+      grantId,
+    ],
+  );
+}
+
+void test("team zero-quantity renewal updates only eligible source members and org, never creates seats", async () => {
+  await db().execute(
+    "INSERT INTO egghead_Entitlement (id,sourceType,sourceId,entitlementType,userId,organizationId,expiresAt,metadata) VALUES (?,?,?,?,?,?,FROM_UNIXTIME(?),?)",
+    [
+      "org_synthetic",
+      "rails_account_subscription",
+      "7",
+      "egghead_all_access_subscription",
+      null,
+      "org_synthetic",
+      now,
+      "{}",
+    ],
+  );
+  await mapInOrder(
+    [
+      { id: "old_synthetic", source: "7", expiry: now - 1001 },
+      { id: "other_source_synthetic", source: "8", expiry: now },
+    ],
+    (row) =>
+      db().execute(
+        "INSERT INTO egghead_Entitlement (id,sourceType,sourceId,entitlementType,userId,expiresAt,metadata) VALUES (?,?,?,?,?,FROM_UNIXTIME(?),?)",
+        [
+          row.id,
+          "rails_account_subscription",
+          row.source,
+          "egghead_all_access_subscription",
+          "user_synthetic",
+          row.expiry,
+          "{}",
+        ],
+      ),
+  );
+  const teamStripe: ShadowStripeReader = {
+    ...stripe,
+    retrieve: async (resource, id) => {
+      const raw = await stripe.retrieve(resource, id);
+      if (resource !== "subscriptions") return raw;
+      return {
+        ...z.object({}).passthrough().parse(raw),
+        items: {
+          data: [{ quantity: 0, price: { id: "price_synthetic", product: "prod_synthetic" } }],
+        },
+      };
+    },
+  };
+  await seedNonOwner("grant_synthetic");
+  await seedNonOwner("old_synthetic", "user_old_synthetic", "18");
+  const result = await dispatchGrantEvent(
+    {
+      id: "evt_team_zero",
+      created: now,
+      type: "invoice.paid",
+      data: { object: { id: "in_synthetic", subscription: "sub_synthetic" } },
+    },
+    {
+      store: store(),
+      stripe: teamStripe,
+      catalogue,
+      log: () => {},
+      readTeamPeriod: async () => ({ kind: "proved", previousPeriodStart: now - 1000 }),
+    },
+    now * 1000,
+  );
+  assert.equal(result.status, "complete");
+  assert.equal(
+    await scalar(
+      "SELECT UNIX_TIMESTAMP(expiresAt) + 0 AS n FROM egghead_Entitlement WHERE id = ?",
+      ["grant_synthetic"],
+    ),
+    end,
+  );
+  assert.equal(
+    await scalar(
+      "SELECT UNIX_TIMESTAMP(expiresAt) + 0 AS n FROM egghead_Entitlement WHERE id = ?",
+      ["org_synthetic"],
+    ),
+    end,
+  );
+  assert.equal(
+    await scalar(
+      "SELECT UNIX_TIMESTAMP(expiresAt) + 0 AS n FROM egghead_Entitlement WHERE id = ?",
+      ["old_synthetic"],
+    ),
+    now - 1001,
+  );
+  assert.equal(
+    await scalar(
+      "SELECT UNIX_TIMESTAMP(expiresAt) + 0 AS n FROM egghead_Entitlement WHERE id = ?",
+      ["other_source_synthetic"],
+    ),
+    now,
+  );
+  assert.equal(await scalar("SELECT COUNT(*) AS n FROM egghead_Entitlement"), 4);
+  // The age cutoff protects this row's expiry, not membership authorization:
+  // the real reader still grants this role holder through the renewed org.
+  const [covered] = await db().execute(ACCESS_ENTITLEMENT_ROWS_SQL, [
+    "user_old_synthetic",
+    "user_old_synthetic",
+    "user_old_synthetic",
+  ]);
+  assert.ok(
+    z
+      .array(z.object({ entitlementType: z.string() }))
+      .parse(covered)
+      .some((row) => row.entitlementType === "egghead_all_access_subscription"),
+  );
+  await db().execute(
+    "UPDATE egghead_OrganizationMembership SET fields = JSON_SET(fields, '$.hasAccountMemberRole', false) WHERE id = ?",
+    ["member_old_synthetic"],
+  );
+  const [removed] = await db().execute(ACCESS_ENTITLEMENT_ROWS_SQL, [
+    "user_old_synthetic",
+    "user_old_synthetic",
+    "user_old_synthetic",
+  ]);
+  assert.equal(z.array(z.unknown()).parse(removed).length, 0);
+});
+void test("team lineage preflight failure creates no transaction claim or date write", async () => {
+  await seedNonOwner("grant_synthetic");
+  const teamStripe: ShadowStripeReader = {
+    ...stripe,
+    retrieve: async (resource, id) => {
+      const raw = await stripe.retrieve(resource, id);
+      if (resource !== "subscriptions") return raw;
+      return {
+        ...z.object({}).passthrough().parse(raw),
+        items: {
+          data: [{ quantity: 2, price: { id: "price_synthetic", product: "prod_synthetic" } }],
+        },
+      };
+    },
+  };
+  await assert.rejects(() =>
+    dispatchGrantEvent(
+      {
+        id: "evt_team_failed_lineage",
+        created: now,
+        type: "invoice.paid",
+        data: { object: { id: "in_synthetic", subscription: "sub_synthetic" } },
+      },
+      {
+        store: store(),
+        stripe: teamStripe,
+        catalogue,
+        log: () => {},
+        readTeamPeriod: async () => {
+          throw new Error("Synthetic provider failure");
+        },
+      },
+      now * 1000,
+    ),
+  );
+  assert.equal(await scalar("SELECT COUNT(*) AS n FROM GrantEventClaim"), 0);
+  assert.equal(await scalar("SELECT COUNT(*) AS n FROM GrantEventReceipt"), 0);
+  assert.equal(
+    await scalar("SELECT UNIX_TIMESTAMP(expiresAt) + 0 AS n FROM egghead_Entitlement"),
+    now,
+  );
+});
+void test("failure after real transactional work rolls back claim and changed dates", async () => {
+  let rollbacks = 0;
+  const connect = connection();
+  const real = createMysqlGrantStore(
+    testDatabaseUrl ?? "",
+    decodeURIComponent(url.username),
+    database ?? "",
+    async () => {
+      const sql = await connect();
+      return {
+        ...sql,
+        rollback: async () => {
+          rollbacks++;
+          await sql.rollback();
+        },
+      };
+    },
+  );
+  await assert.rejects(() =>
+    dispatchGrantEvent(
+      {
+        id: "evt_inside_failed",
+        created: now,
+        type: "invoice.paid",
+        data: { object: { id: "in_synthetic", subscription: "sub_synthetic" } },
+      },
+      {
+        store: {
+          process: (id, work, prepare) =>
+            real.process(
+              id,
+              async (transaction) => {
+                const result = await work(transaction);
+                assert.ok(
+                  result.outcomes.some(
+                    (row) => row.reason === "paid_extension" && row.after === end,
+                  ),
+                );
+                throw new Error("Synthetic failure after real expiry update");
+              },
+              prepare,
+            ),
+        },
+        stripe,
+        catalogue,
+        log: () => {},
+      },
+      now * 1000,
+    ),
+  );
+  assert.equal(rollbacks, 1);
+  assert.equal(await scalar("SELECT COUNT(*) AS n FROM GrantEventClaim"), 0);
+  assert.equal(await scalar("SELECT COUNT(*) AS n FROM GrantEventReceipt"), 0);
+  assert.equal(
+    await scalar("SELECT UNIX_TIMESTAMP(expiresAt) + 0 AS n FROM egghead_Entitlement"),
+    now,
+  );
+});
+void test(
+  "largest observed team: 12 members plus org, one payer batch, lineage before transaction",
+  { timeout: 10000 },
+  async () => {
+    const people = Array.from({ length: 12 }, (_, index) => ({
+      id: index === 0 ? "grant_synthetic" : `large_member_${index}`,
+      userId: `user_large_${index}`,
+      railsUserId: String(100 + index),
+      index,
+    }));
+    await mapInOrder(people, async (person) => {
+      if (person.index > 0)
+        await db().execute(
+          "INSERT INTO egghead_Entitlement (id,sourceType,sourceId,entitlementType,userId,expiresAt,metadata) VALUES (?,?,?,?,?,FROM_UNIXTIME(?),?)",
+          [
+            person.id,
+            "rails_account_subscription",
+            "7",
+            "egghead_all_access_subscription",
+            person.userId,
+            now,
+            "{}",
+          ],
+        );
+      await seedNonOwner(person.id, person.userId, person.railsUserId);
+    });
+    await db().execute(
+      "INSERT INTO egghead_Entitlement (id,sourceType,sourceId,entitlementType,organizationId,expiresAt,metadata) VALUES (?,?,?,?,?,FROM_UNIXTIME(?),?)",
+      [
+        "large_org",
+        "rails_account_subscription",
+        "7",
+        "egghead_all_access_subscription",
+        "org_synthetic",
+        now,
+        "{}",
+      ],
+    );
+    let lineageFinished = 0,
+      began = 0,
+      batches = 0;
+    const readTeamPeriod = createTeamPeriodReader("synthetic", async () => {
+      assert.equal(began, 0);
+      await new Promise<void>((resolve) => setTimeout(resolve, 30));
+      lineageFinished = Date.now();
+      return Response.json({
+        has_more: false,
+        data: [
+          {
+            id: "in_prior_large",
+            subscription: "sub_synthetic",
+            status: "paid",
+            paid: true,
+            lines: {
+              has_more: false,
+              data: [
+                {
+                  type: "subscription",
+                  subscription: "sub_synthetic",
+                  proration: false,
+                  period: { start: now - 1000, end: now - 100 },
+                },
+              ],
+            },
+          },
+        ],
+      });
+    });
+    const connect = async (): Promise<GrantConnection> => {
+      const sql = await connection()();
+      return {
+        ...sql,
+        beginTransaction: () => {
+          assert.ok(lineageFinished > 0);
+          began = Date.now();
+          return sql.beginTransaction();
+        },
+        execute: (statement, values) => {
+          if (statement.includes("FROM egghead_OrganizationMembership")) {
+            batches++;
+            assert.ok(statement.includes(" IN ("));
+            assert.equal(values.length, 12);
+          }
+          return sql.execute(statement, values);
+        },
+      };
+    };
+    const result = await dispatchGrantEvent(
+      {
+        id: "evt_largest_team",
+        type: "invoice.paid",
+        created: now,
+        data: { object: { id: "in_synthetic", subscription: "sub_synthetic" } },
+      },
+      {
+        stripe,
+        store: createMysqlGrantStore(
+          testDatabaseUrl ?? "",
+          decodeURIComponent(url.username),
+          database ?? "",
+          connect,
+        ),
+        readTeamPeriod,
+        catalogue,
+        log: () => {},
+      },
+      now * 1000,
+    );
+    assert.equal(result.status, "complete");
+    assert.equal(batches, 1);
+    assert.ok(began >= lineageFinished);
+    const lockedMs = Date.now() - began;
+    assert.ok(lockedMs < 15000);
+    assert.equal(
+      await scalar(
+        "SELECT COUNT(*) AS n FROM egghead_Entitlement WHERE expiresAt = FROM_UNIXTIME(?)",
+        [String(end)],
+      ),
+      13,
+    );
+    console.info(
+      JSON.stringify({
+        name: "grant.largest_team.timing",
+        members: 12,
+        rows: 13,
+        payerBatches: batches,
+        lockedMs,
+      }),
+    );
   },
 );
 void test("catch-up apply uses the real dispatcher and SQL store; rerun is a duplicate", async () => {

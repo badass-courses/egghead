@@ -1,6 +1,10 @@
 import { accessGranted, strictPaidThroughRule } from "../ownership/access-rule";
 import type { ShadowEvent, ShadowSubscription } from "../shadow/projection";
 import type { PaidEvidence } from "./projection";
+import type { TeamPeriodEvidence } from "./team-period";
+import type { PayerEvidence } from "./payer-evidence";
+
+export type GrantRoster = { hasLiveMembers: boolean; team: boolean; period: TeamPeriodEvidence };
 
 export const IMPORTED_GRANT_SOURCE = "rails_account_subscription";
 export const GRANT_WRITER_FLAG = "EGGHEAD_GRANT_WRITER_ENABLED";
@@ -25,6 +29,7 @@ export type GrantBoundary = {
   deleted: boolean;
   organizationGrant: boolean;
   teamBilling: boolean;
+  payerEvidence?: PayerEvidence;
 };
 export type GrantDecision =
   | {
@@ -36,7 +41,6 @@ export type GrantDecision =
       action: "skip";
       reason:
         | "zero_seat_policy_unknown"
-        | "unknown_team_roster"
         | "deleted_grant"
         | "missing_boundary"
         | "status_ineligible"
@@ -44,7 +48,11 @@ export type GrantDecision =
         | "paid_evidence_missing"
         | "boundary_unchanged"
         | "renewal_retries_exhausted"
-        | "renewal_not_collecting";
+        | "renewal_not_collecting"
+        | "team_member_outside_previous_period"
+        | "team_period_lineage_missing"
+        | "team_period_lineage_ambiguous"
+        | "team_period_lineage_limit";
     };
 
 /** Existing rows only, epoch seconds. Terminal -> closed; collecting -> bounded;
@@ -58,6 +66,7 @@ export function decideGrantBoundary(input: {
   evidence: PaidEvidence;
   endedAt: number | null;
   now: number;
+  roster: GrantRoster;
 }): GrantDecision {
   const { eventType, subscription: sub, grant, now, evidence } = input;
   if (grant.deleted) return { action: "skip", reason: "deleted_grant" };
@@ -78,7 +87,8 @@ export function decideGrantBoundary(input: {
       ? { action: "skip", reason: "renewal_retries_exhausted" }
       : { action: "update", expiresAt, reason: "renewal_retries_exhausted_end" };
   }
-  if (sub.seats === 0) return { action: "skip", reason: "zero_seat_policy_unknown" };
+  if (sub.seats === 0 && !input.roster.hasLiveMembers)
+    return { action: "skip", reason: "zero_seat_policy_unknown" };
   if (grant.expiresAt === null) return { action: "skip", reason: "missing_boundary" };
   if (
     !accessGranted(
@@ -90,8 +100,6 @@ export function decideGrantBoundary(input: {
     )
   )
     return { action: "skip", reason: "status_ineligible" };
-  if (sub.roster === "unknown" && !grant.organizationGrant)
-    return { action: "skip", reason: "unknown_team_roster" };
   if (sub.currentPeriodEnd === null) return { action: "skip", reason: "missing_boundary" };
   const target =
     evidence.kind === "renewal_in_progress"
@@ -106,5 +114,14 @@ export function decideGrantBoundary(input: {
           ? "renewal_not_collecting"
           : "paid_evidence_missing",
     };
+  if (
+    !grant.organizationGrant &&
+    (grant.payerEvidence === "not-owner" || (grant.payerEvidence !== "owner" && input.roster.team))
+  ) {
+    if (input.roster.period.kind === "refused")
+      return { action: "skip", reason: input.roster.period.reason };
+    if (grant.expiresAt < input.roster.period.previousPeriodStart)
+      return { action: "skip", reason: "team_member_outside_previous_period" };
+  }
   return { action: "update", expiresAt: target, reason: "paid_extension" };
 }
