@@ -713,6 +713,50 @@ describe("signed POST and isolation fences", () => {
     walk(resolve(here, "replay.ts"));
     walk(resolve(here, "regenerate-catalogue.ts"));
     expect(visited.size).toBeGreaterThan(10);
+    expect([...visited].some((path) => path.startsWith(`${resolve(here, "../grants")}/`))).toBe(
+      false,
+    );
+  });
+
+  it("fences the grant route to its one fixed SQL store, never app DB, Rails tooling or native writers", () => {
+    const grants = resolve(dirname(fileURLToPath(import.meta.url)), "../grants");
+    const shadow = resolve(grants, "../shadow");
+    const visited = new Set<string>();
+    const walk = (path: string) => {
+      if (visited.has(path)) return;
+      visited.add(path);
+      const source = ts.createSourceFile(
+        path,
+        readFileSync(path, "utf8"),
+        ts.ScriptTarget.Latest,
+        true,
+      );
+      const inspect = (node: ts.Node) => {
+        if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword)
+          throw new Error("Dynamic import in grant route graph");
+        if (
+          (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+          node.moduleSpecifier &&
+          ts.isStringLiteral(node.moduleSpecifier)
+        ) {
+          const specifier = node.moduleSpecifier.text;
+          if (specifier === "mysql2/promise") expect(path).toBe(resolve(grants, "mysql-store.ts"));
+          else {
+            expect(specifier).not.toMatch(
+              /mysql2|drizzle|\/db|inngest|coursebuilder|mailer|ownership-seam|stripe-billing|child_process|node:fs/,
+            );
+            if (specifier.startsWith(".")) walk(resolve(dirname(path), `${specifier}.ts`));
+            else expect(["zod", "node:crypto", "node:url"]).toContain(specifier);
+          }
+        }
+        ts.forEachChild(node, inspect);
+      };
+      inspect(source);
+    };
+    walk(resolve(grants, "../../app/api/stripe/subscription-grants/route.ts"));
+    expect(visited.has(resolve(grants, "mysql-store.ts"))).toBe(true);
+    expect(visited.has(resolve(shadow, "mysql-store.ts"))).toBe(false);
+    expect(visited.has(resolve(grants, "read-snapshot.ts"))).toBe(false);
   });
 
   it("rejects writes, other paths and alternate origins before fetch", async () => {

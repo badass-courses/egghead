@@ -1,0 +1,307 @@
+import { after, before, beforeEach, test } from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { createHmac } from "node:crypto";
+import mysql from "mysql2/promise";
+import { z } from "zod";
+import { createMysqlGrantStore, grantDatabaseOptions, type GrantConnection } from "./mysql-store";
+import type { GrantReceipt } from "./store";
+import { handleGrantRequest } from "./handler";
+import { catchUpGrantEvents } from "./catch-up";
+import { mapInOrder } from "./in-order";
+import type { ShadowStripeReader } from "../shadow/stripe-reader";
+
+// Explicit-only Node suite, not a skipped Vitest test. Fresh local *_test DB:
+// pnpm exec tsx --test apps/web/src/subscriptions/grants/mysql.integration.ts
+const raw = process.env["GRANT_MYSQL_TEST_URL"];
+const database = process.env["GRANT_MYSQL_TEST_DATABASE"];
+if (!raw || !database) throw new Error("Explicit fresh local MySQL test database required");
+const url = new URL(raw);
+if (!["127.0.0.1", "localhost"].includes(url.hostname) || !database.endsWith("_test"))
+  throw new Error("Integration database must be local *_test");
+const options = grantDatabaseOptions(raw, decodeURIComponent(url.username), database);
+const now = Math.floor(Date.now() / 1000),
+  end = now + 3600;
+let keeper: mysql.Connection | undefined;
+function db() {
+  if (!keeper) throw new Error("Integration not initialized");
+  return keeper;
+}
+function unresolved(): void {
+  throw new Error("Deferred not initialized");
+}
+function deferred() {
+  let resolve: () => void = unresolved;
+  const promise = new Promise<void>((complete) => {
+    resolve = complete;
+  });
+  return { promise, resolve };
+}
+const receipt = (eventId: string): GrantReceipt => ({
+  eventId,
+  observedAt: now * 1000,
+  projectionReason: "rails-owner",
+  terminalZeroSeatSubscriptions: [],
+  outcomes: [],
+  skippedSubscriptions: 0,
+  ownershipSkips: 0,
+  tenantMetadataConflicts: 0,
+  unresolvedDeletedCustomers: 0,
+});
+async function scalar(sql: string, values: string[] = []) {
+  const [rows] = await db().execute(sql, values);
+  return z.array(z.object({ n: z.coerce.number() })).parse(rows)[0]?.n;
+}
+function connection(onLock?: () => void): () => Promise<GrantConnection> {
+  return async () => {
+    const sql = await mysql.createConnection(options);
+    await sql.execute("SET SESSION innodb_lock_wait_timeout = 1");
+    return {
+      execute: async (statement, values) => {
+        if (statement.includes("FOR UPDATE")) onLock?.();
+        return sql.execute(statement, values);
+      },
+      beginTransaction: () => sql.beginTransaction(),
+      commit: () => sql.commit(),
+      rollback: () => sql.rollback(),
+      end: () => sql.end(),
+    };
+  };
+}
+function store(onLock?: () => void) {
+  return createMysqlGrantStore(
+    raw ?? "",
+    decodeURIComponent(url.username),
+    database ?? "",
+    connection(onLock),
+  );
+}
+before(async () => {
+  keeper = await mysql.createConnection(options);
+  // No IF NOT EXISTS: refuse to take over any pre-existing tables or work.
+  await db().execute(
+    "CREATE TABLE egghead_Entitlement (id VARCHAR(191) PRIMARY KEY, sourceType VARCHAR(191), sourceId VARCHAR(191), entitlementType VARCHAR(191), userId VARCHAR(191), organizationId VARCHAR(191), organizationMembershipId VARCHAR(191), expiresAt DATETIME(3), deletedAt DATETIME(3), updatedAt DATETIME(3), metadata JSON, KEY source_idx (sourceType, sourceId)) ENGINE=InnoDB",
+  );
+  const ddl = await readFile(
+    new URL("./migrations/0001-imported-grant-mirror.sql", import.meta.url),
+    "utf8",
+  );
+  await mapInOrder(
+    ddl
+      .split("\n")
+      .filter((line) => !line.trimStart().startsWith("--"))
+      .join("\n")
+      .split(";")
+      .filter((part) => part.includes("CREATE TABLE")),
+    (statement) => db().execute(statement),
+  );
+});
+after(async () => {
+  await keeper?.end();
+});
+beforeEach(async () => {
+  // These four tables were created by this suite in the fresh dedicated DB.
+  await mapInOrder(
+    ["GrantEventReceipt", "GrantEventClaim", "GrantSubscriptionMap", "egghead_Entitlement"],
+    (table) => db().execute(`DELETE FROM ${table}`),
+  );
+  await db().execute(
+    "INSERT INTO GrantSubscriptionMap (stripeSubscriptionId, sourceId) VALUES (?, ?)",
+    ["sub_synthetic", "7"],
+  );
+  await db().execute(
+    "INSERT INTO egghead_Entitlement (id,sourceType,sourceId,entitlementType,userId,expiresAt,metadata) VALUES (?,?,?,?,?,FROM_UNIXTIME(?),?)",
+    [
+      "grant_synthetic",
+      "rails_account_subscription",
+      "7",
+      "egghead_all_access_subscription",
+      "user_synthetic",
+      now,
+      "{}",
+    ],
+  );
+});
+
+void test(
+  "real SQL claim, mapping, locked UTC date update, receipt and concurrent duplicate",
+  { timeout: 10000 },
+  async () => {
+    const entered = deferred(),
+      release = deferred();
+    const first = store().process("evt_duplicate", async (tx) => {
+      assert.deepEqual(await tx.mappings("sub_synthetic"), ["7"]);
+      const row = (await tx.lockGrants(["7"])).get("7")?.[0];
+      assert.ok(row);
+      assert.equal(row.expiresAt, now);
+      entered.resolve();
+      await release.promise;
+      await tx.update(row, end);
+      return receipt("evt_duplicate");
+    });
+    await entered.promise;
+    const second = store().process("evt_duplicate", async () => {
+      throw new Error("Duplicate executed work");
+    });
+    release.resolve();
+    assert.deepEqual(
+      (await Promise.all([first, second])).map((result) => result.status).toSorted(),
+      ["complete", "duplicate"],
+    );
+    assert.equal(await scalar("SELECT COUNT(*) AS n FROM GrantEventClaim"), 1);
+    assert.equal(await scalar("SELECT COUNT(*) AS n FROM GrantEventReceipt"), 1);
+    assert.equal(
+      await scalar("SELECT UNIX_TIMESTAMP(expiresAt) + 0 AS n FROM egghead_Entitlement"),
+      end,
+    );
+  },
+);
+void test(
+  "two events on one real row observe the previous commit after their lock",
+  { timeout: 10000 },
+  async () => {
+    const locked = deferred(),
+      release = deferred(),
+      attempting = deferred();
+    const first = store().process("evt_first", async (tx) => {
+      const row = (await tx.lockGrants(["7"])).get("7")?.[0];
+      assert.ok(row);
+      locked.resolve();
+      await release.promise;
+      await tx.update(row, end);
+      return receipt("evt_first");
+    });
+    await locked.promise;
+    const second = store(() => attempting.resolve()).process("evt_second", async (tx) => {
+      const row = (await tx.lockGrants(["7"])).get("7")?.[0];
+      assert.ok(row);
+      assert.equal(row.expiresAt, end);
+      await tx.update(row, now);
+      return receipt("evt_second");
+    });
+    await attempting.promise;
+    release.resolve();
+    await Promise.all([first, second]);
+    assert.equal(
+      await scalar("SELECT UNIX_TIMESTAMP(expiresAt) + 0 AS n FROM egghead_Entitlement"),
+      now,
+    );
+    assert.equal(await scalar("SELECT COUNT(*) AS n FROM GrantEventReceipt"), 2);
+  },
+);
+void test("throw after a real UPDATE rolls back dates, claim and receipt; retry succeeds", async () => {
+  await assert.rejects(
+    store().process("evt_rollback", async (tx) => {
+      const row = (await tx.lockGrants(["7"])).get("7")?.[0];
+      assert.ok(row);
+      await tx.update(row, end);
+      throw new Error("Injected after update");
+    }),
+  );
+  assert.equal(
+    await scalar("SELECT UNIX_TIMESTAMP(expiresAt) + 0 AS n FROM egghead_Entitlement"),
+    now,
+  );
+  assert.equal(await scalar("SELECT COUNT(*) AS n FROM GrantEventClaim"), 0);
+  assert.equal(await scalar("SELECT COUNT(*) AS n FROM GrantEventReceipt"), 0);
+  assert.equal(
+    (await store().process("evt_rollback", async () => receipt("evt_rollback"))).status,
+    "complete",
+  );
+});
+const stripe: ShadowStripeReader = {
+  retrieve: async (resource) =>
+    resource === "subscriptions"
+      ? {
+          id: "sub_synthetic",
+          customer: "cus_synthetic",
+          status: "active",
+          current_period_end: end,
+          cancel_at_period_end: false,
+          latest_invoice: "in_synthetic",
+          items: {
+            data: [{ quantity: 1, price: { id: "price_synthetic", product: "prod_synthetic" } }],
+          },
+        }
+      : resource === "invoices"
+        ? {
+            id: "in_synthetic",
+            subscription: "sub_synthetic",
+            paid: true,
+            status: "paid",
+            lines: {
+              data: [
+                {
+                  type: "subscription",
+                  subscription: "sub_synthetic",
+                  period: { start: now - 1, end },
+                },
+              ],
+            },
+          }
+        : { id: "cus_synthetic", metadata: {} },
+  subscriptions: async () => [],
+  events: async function* () {
+    yield {
+      id: "evt_catchup",
+      created: now,
+      type: "customer.subscription.updated",
+      data: { object: { id: "sub_synthetic" } },
+    };
+  },
+};
+const catalogue = { products: ["prod_synthetic"], prices: ["price_synthetic"] };
+void test(
+  "real lock wait failure yields HTTP 503 with no partial claim or receipt",
+  { timeout: 10000 },
+  async () => {
+    const locker = await mysql.createConnection(options);
+    await locker.beginTransaction();
+    await locker.execute("SELECT id FROM egghead_Entitlement FOR UPDATE");
+    try {
+      const body = JSON.stringify({
+        id: "evt_timeout",
+        created: now,
+        type: "customer.subscription.updated",
+        data: { object: { id: "sub_synthetic" } },
+      });
+      const signature = createHmac("sha256", "synthetic").update(`${now}.${body}`).digest("hex");
+      const request = new Request("https://synthetic.invalid", {
+        method: "POST",
+        body,
+        headers: { "stripe-signature": `t=${now},v1=${signature}` },
+      });
+      const response = await handleGrantRequest(
+        request,
+        "synthetic",
+        () => ({ store: store(), stripe, catalogue, log: () => {} }),
+        now * 1000,
+        true,
+      );
+      assert.equal(response.status, 503);
+    } finally {
+      await locker.rollback();
+      await locker.end();
+    }
+    assert.equal(await scalar("SELECT COUNT(*) AS n FROM GrantEventClaim"), 0);
+    assert.equal(await scalar("SELECT COUNT(*) AS n FROM GrantEventReceipt"), 0);
+  },
+);
+void test("catch-up apply uses the real dispatcher and SQL store; rerun is a duplicate", async () => {
+  const input = {
+    mode: "apply" as const,
+    approved: true as const,
+    configure: () => ({ store: store(), stripe, catalogue, log: () => {} }),
+    stripe,
+    from: now - 1,
+    to: now + 1,
+    now: now * 1000,
+  };
+  assert.equal((await catchUpGrantEvents(input)).complete, 1);
+  assert.equal((await catchUpGrantEvents(input)).duplicate, 1);
+  assert.equal(
+    await scalar("SELECT UNIX_TIMESTAMP(expiresAt) + 0 AS n FROM egghead_Entitlement"),
+    end,
+  );
+  assert.equal(await scalar("SELECT COUNT(*) AS n FROM GrantEventReceipt"), 1);
+});

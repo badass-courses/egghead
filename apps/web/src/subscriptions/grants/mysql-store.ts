@@ -1,0 +1,222 @@
+import mysql from "mysql2/promise";
+import { z } from "zod";
+import { EGGHEAD_SUBSCRIPTION_ENTITLEMENT } from "../access";
+import { IMPORTED_GRANT_SOURCE, type GrantBoundary } from "./policy";
+import type { GrantStore, GrantTransaction } from "./store";
+import { mapInOrder } from "./in-order";
+
+export interface GrantConnection {
+  execute(sql: string, values: (string | number | null)[]): Promise<unknown>;
+  beginTransaction(): Promise<void>;
+  commit(): Promise<void>;
+  rollback(): Promise<void>;
+  end(): Promise<void>;
+}
+const duplicate = z.object({ code: z.literal("ER_DUP_ENTRY") });
+const mappings = z.tuple([
+  z.array(z.object({ sourceId: z.string().regex(/^[1-9]\d*$/) })),
+  z.unknown(),
+]);
+const receiptRows = z.tuple([z.array(z.object({ stripeEventId: z.string() })), z.unknown()]);
+const changed = z.tuple([z.object({ affectedRows: z.number().int() }), z.unknown()]);
+const date = z.date().nullable();
+const rows = z.tuple([
+  z.array(
+    z.object({
+      id: z.string(),
+      sourceId: z.string(),
+      userId: z.string().nullable(),
+      organizationId: z.string().nullable(),
+      organizationMembershipId: z.string().nullable(),
+      expiresAt: date,
+      deletedAt: date,
+      metadata: z.unknown(),
+    }),
+  ),
+  z.unknown(),
+]);
+
+function importedTeam(raw: unknown) {
+  const value: unknown = typeof raw === "string" ? JSON.parse(raw) : raw;
+  const metadata = z
+    .object({ quantity: z.number().int().nonnegative().optional(), bulk: z.boolean().optional() })
+    .parse(value ?? {});
+  return (metadata.quantity ?? 1) > 1 || metadata.bulk === true;
+}
+
+export function grantDatabaseOptions(raw: string, username: string, database: string) {
+  const url = new URL(raw);
+  const user = decodeURIComponent(url.username);
+  const local = ["localhost", "127.0.0.1"].includes(url.hostname) && url.pathname.endsWith("_test");
+  if (
+    url.protocol !== "mysql:" ||
+    !user ||
+    user !== username ||
+    !database ||
+    decodeURIComponent(url.pathname.slice(1)) !== database ||
+    (!local && !url.hostname.endsWith(".connect.psdb.cloud"))
+  )
+    throw new Error("Grant writer database identity not approved");
+  url.searchParams.delete("sslaccept");
+  url.searchParams.delete("ssl");
+  return {
+    uri: url.toString(),
+    timezone: "Z",
+    dateStrings: false,
+    multipleStatements: false,
+    ...(local ? {} : { ssl: { rejectUnauthorized: true } }),
+  };
+}
+
+export function assertSameGrantDatabase(reader: string, writer: string) {
+  const read = new URL(reader),
+    write = new URL(writer);
+  if (
+    read.hostname !== write.hostname ||
+    (read.port || "3306") !== (write.port || "3306") ||
+    decodeURIComponent(read.pathname) !== decodeURIComponent(write.pathname)
+  )
+    throw new Error("Grant mapping reader and writer database mismatch");
+}
+
+/** Atomic state chart: absent -> transaction(claimed -> locked -> refreshed ->
+ * applied -> receipted) -> complete. Crash/failure anywhere in transaction ->
+ * absent. Duplicate waits for that transaction, then observes complete. No
+ * committed lease, owner flag, recovery DELETE or partial entitlement write.
+ */
+export function createMysqlGrantStore(
+  raw: string,
+  username: string,
+  database: string,
+  connect?: () => Promise<GrantConnection>,
+): GrantStore {
+  const options = grantDatabaseOptions(raw, username, database);
+  const connection = connect ?? (() => mysql.createConnection(options));
+  return {
+    async process(eventId, work) {
+      try {
+        const db = await connection();
+        try {
+          await db.execute("SET time_zone = '+00:00'", []);
+          await db.beginTransaction();
+          const startedAt = Date.now();
+          try {
+            try {
+              await db.execute(
+                "INSERT /*vt+ QUERY_TIMEOUT_MS=2000 */ INTO GrantEventClaim (stripeEventId) VALUES (?)",
+                [eventId],
+              );
+            } catch (error) {
+              if (!duplicate.safeParse(error).success) throw error;
+              const existing = receiptRows.parse(
+                await db.execute(
+                  "SELECT stripeEventId FROM GrantEventReceipt WHERE stripeEventId = ?",
+                  [eventId],
+                ),
+              );
+              if (existing[0][0]?.stripeEventId !== eventId) throw error;
+              await db.rollback();
+              return { status: "duplicate" as const };
+            }
+            const locked = new Map<string, GrantBoundary>();
+            const transaction: GrantTransaction = {
+              mappings: async (id) =>
+                mappings
+                  .parse(
+                    await db.execute(
+                      "SELECT sourceId FROM GrantSubscriptionMap WHERE stripeSubscriptionId = ?",
+                      [id],
+                    ),
+                  )[0]
+                  .map((row) => row.sourceId),
+              lockGrants: async (sources) => {
+                const result = new Map<string, GrantBoundary[]>();
+                await mapInOrder([...new Set(sources)].toSorted(), async (source) => {
+                  if (!/^[1-9]\d*$/.test(source)) throw new Error("Invalid grant source id");
+                  const selected = rows.parse(
+                    await db.execute(
+                      "SELECT /*vt+ QUERY_TIMEOUT_MS=2000 */ id, sourceId, userId, organizationId, organizationMembershipId, expiresAt, deletedAt, metadata FROM egghead_Entitlement WHERE sourceType = ? AND sourceId = ? AND BINARY sourceType = ? AND BINARY sourceId = ? AND entitlementType = ? ORDER BY id FOR UPDATE",
+                      [
+                        IMPORTED_GRANT_SOURCE,
+                        source,
+                        IMPORTED_GRANT_SOURCE,
+                        source,
+                        EGGHEAD_SUBSCRIPTION_ENTITLEMENT,
+                      ],
+                    ),
+                  );
+                  const grants = selected[0].map(
+                    (row): GrantBoundary => ({
+                      id: row.id,
+                      sourceId: row.sourceId,
+                      beneficiary: JSON.stringify([
+                        row.userId,
+                        row.organizationId,
+                        row.organizationMembershipId,
+                      ]),
+                      expiresAt: row.expiresAt === null ? null : row.expiresAt.getTime() / 1000,
+                      deleted: row.deletedAt !== null,
+                      organizationGrant:
+                        row.userId === null &&
+                        row.organizationMembershipId === null &&
+                        row.organizationId !== null,
+                      teamBilling: importedTeam(row.metadata),
+                    }),
+                  );
+                  for (const grant of grants) {
+                    if (grant.sourceId !== source) throw new Error("Grant mapping mismatch");
+                    locked.set(grant.id, grant);
+                  }
+                  result.set(source, grants);
+                });
+                return result;
+              },
+              update: async (grant, expiresAt) => {
+                if (
+                  Date.now() - startedAt > 15_000 ||
+                  locked.get(grant.id) !== grant ||
+                  grant.deleted ||
+                  !Number.isFinite(expiresAt) ||
+                  expiresAt <= 0 ||
+                  expiresAt >= 2147483648
+                )
+                  throw new Error("Invalid locked grant update");
+                const updated = changed.parse(
+                  await db.execute(
+                    "UPDATE egghead_Entitlement SET expiresAt = FROM_UNIXTIME(?), updatedAt = UTC_TIMESTAMP(3) WHERE id = ? AND BINARY sourceType = ? AND BINARY sourceId = ? AND entitlementType = ? AND deletedAt IS NULL",
+                    [
+                      expiresAt,
+                      grant.id,
+                      IMPORTED_GRANT_SOURCE,
+                      grant.sourceId,
+                      EGGHEAD_SUBSCRIPTION_ENTITLEMENT,
+                    ],
+                  ),
+                );
+                if (updated[0].affectedRows !== 1)
+                  throw new Error("Grant update did not match locked row");
+              },
+            };
+            const receipt = await work(transaction);
+            if (Date.now() - startedAt > 15_000)
+              throw new Error("Grant transaction deadline exceeded");
+            if (receipt.eventId !== eventId) throw new Error("Grant receipt event mismatch");
+            await db.execute(
+              "INSERT INTO GrantEventReceipt (stripeEventId, observedAt, receipt) VALUES (?, ?, ?)",
+              [eventId, receipt.observedAt, JSON.stringify(receipt)],
+            );
+            await db.commit();
+            return { status: "complete" as const, receipt };
+          } catch (error) {
+            await db.rollback();
+            throw error;
+          }
+        } finally {
+          await db.end();
+        }
+      } catch {
+        throw new Error("Grant writer store unavailable");
+      }
+    },
+  };
+}
