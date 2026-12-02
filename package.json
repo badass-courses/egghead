@@ -25,7 +25,7 @@
     "profile:contract": "tsx --tsconfig apps/web/tsconfig.json scripts/profile-contract.ts",
     "erasure:test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/erasure-suppression.test.ts scripts/erasure-cb-contract.test.ts",
     "erasure:cb": "tsx --tsconfig apps/web/tsconfig.json scripts/erasure-cb-pass.ts",
-    "erasure:cb:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/erasure-cb-pass.test.ts",
+    "erasure:cb:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/erasure-cb-pass.test.ts scripts/erasure-cb-cli.test.ts",
     "email:contract": "tsx --tsconfig apps/web/tsconfig.json scripts/email-delivery-contract.ts",
     "auth:wiring:contract": "pnpm --filter @egghead/web exec vitest run --config vitest.auth.config.ts",
     "auth:linking:contract": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test apps/web/test/auth/github-account-linking.test.ts apps/web/test/auth/erasure-self-service.test.ts",

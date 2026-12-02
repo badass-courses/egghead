@@ -1,13 +1,8 @@
 import mysql from "mysql2/promise";
 import { z } from "zod";
-import {
-  policyTables,
-  scalar,
-  type Change,
-  type Column,
-  type Row,
-  type Snapshot,
-} from "./erasure-cb-model";
+import { performance } from "node:perf_hooks";
+import { refuse } from "./erasure-cb-evidence";
+import { policyTables, scalar, type Change, type Column, type Row } from "./erasure-cb-model";
 
 const dbRow = z.record(z.string(), scalar);
 const resultRows = z.tuple([z.array(dbRow), z.unknown()]);
@@ -25,23 +20,44 @@ export function identifier(name: string): string {
 }
 export async function connect(raw: string): Promise<Db> {
   const url = new URL(raw);
+  if (
+    !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) &&
+    !url.hostname.endsWith(".psdb.cloud")
+  )
+    throw new Error("unapproved MySQL TLS host");
   if (url.protocol !== "mysql:") throw new Error("expected MySQL URL");
-  return mysql.createConnection({
+  const db = await mysql.createConnection({
     host: url.hostname,
     port: Number(url.port || 3306),
     user: decodeURIComponent(url.username),
     password: decodeURIComponent(url.password),
     database: url.pathname.slice(1),
+    ...(url.hostname === "localhost" && process.env["ERASURE_MYSQL_FIXTURE_SOCKET"]
+      ? { socketPath: process.env["ERASURE_MYSQL_FIXTURE_SOCKET"] }
+      : {}),
     timezone: "Z",
     dateStrings: true,
     jsonStrings: true,
     supportBigNumbers: true,
     bigNumberStrings: true,
-    ...(url.hostname.endsWith(".connect.psdb.cloud") ? { ssl: { rejectUnauthorized: true } } : {}),
+    ...(url.hostname.endsWith(".psdb.cloud") ? { ssl: { rejectUnauthorized: true } } : {}),
   });
+  await db.query("SET time_zone = '+00:00'");
+  return db;
 }
-export async function queryRows(db: Db, sql: string, values: CellValues = []): Promise<Row[]> {
-  return resultRows.parse(await db.query(sql, values))[0];
+export function deadlineTimeout(deadlineAt: number | undefined, code: string): number {
+  if (deadlineAt === undefined) return 5000;
+  const remaining = deadlineAt - performance.now();
+  if (remaining <= 0) refuse(code);
+  return Math.max(1, Math.min(5000, Math.floor(remaining)));
+}
+export async function queryRows(
+  db: Db,
+  sql: string,
+  values: CellValues = [],
+  timeout = 5000,
+): Promise<Row[]> {
+  return resultRows.parse(await db.query({ sql, timeout }, values))[0];
 }
 type CellValues = (string | number | boolean | null)[];
 export async function inventory(db: Db): Promise<Column[]> {
@@ -58,20 +74,7 @@ export async function inventory(db: Db): Promise<Column[]> {
       primary: r.primary === 1,
     }));
 }
-export async function snapshot(db: Db, columns: Column[], lock = false): Promise<Snapshot> {
-  const result: Snapshot = {};
-  // mysql2 queues these on the single transaction connection in this deterministic order.
-  await Promise.all(
-    [...new Set(columns.map((c) => c.table))].toSorted().map(async (table) => {
-      result[table] = await queryRows(
-        db,
-        `SELECT * FROM ${identifier(table)}${lock ? " FOR UPDATE" : ""}`,
-      );
-    }),
-  );
-  return result;
-}
-export async function verifyChange(db: Db, change: Change): Promise<void> {
+export async function verifyChange(db: Db, change: Change, deadlineAt?: number): Promise<void> {
   const where = Object.keys(change.key)
     .map((k) => `${identifier(k)} <=> ?`)
     .join(" AND ");
@@ -79,6 +82,7 @@ export async function verifyChange(db: Db, change: Change): Promise<void> {
     db,
     `SELECT * FROM ${identifier(change.table)} WHERE ${where}`,
     Object.values(change.key),
+    deadlineTimeout(deadlineAt, "TRANSACTION_READBACK_BUDGET_EXCEEDED"),
   );
   if (change.set === null) {
     if (readback.length !== 0) throw new Error("delete readback failed");
@@ -88,7 +92,7 @@ export async function verifyChange(db: Db, change: Change): Promise<void> {
   if (readback.length !== 1 || !row || Object.entries(change.set).some(([k, v]) => row[k] !== v))
     throw new Error("anonymization readback failed");
 }
-export async function mutate(db: Db, change: Change): Promise<void> {
+export async function mutate(db: Db, change: Change, deadlineAt?: number): Promise<void> {
   if (!policyTables.has(change.table) || Object.keys(change.key).length === 0)
     throw new Error("unbounded mutation refused");
   const where = Object.keys(change.key)
@@ -106,7 +110,7 @@ export async function mutate(db: Db, change: Change): Promise<void> {
     .tuple([z.object({ affectedRows: z.number() }), z.unknown()])
     .parse(
       await db.execute(
-        sql,
+        { sql, timeout: deadlineTimeout(deadlineAt, "TRANSACTION_WRITE_BUDGET_EXCEEDED") },
         change.set === null ? params : [...Object.values(change.set), ...params],
       ),
     );

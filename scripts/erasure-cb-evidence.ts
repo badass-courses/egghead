@@ -1,0 +1,187 @@
+import { z } from "zod";
+import { date, keyed, type Match, type RailsFacts, type Snapshot } from "./erasure-cb-model";
+
+export class ErasureError extends Error {
+  constructor(readonly code: string) {
+    super(code);
+    this.name = "ErasureError";
+  }
+}
+export function refuse(code: string): never {
+  throw new ErasureError(code);
+}
+export function errorCode(error: unknown): string {
+  if (error instanceof ErasureError) return error.code;
+  if (
+    error !== null &&
+    typeof error === "object" &&
+    "code" in error &&
+    typeof error.code === "string" &&
+    /^[A-Z][A-Z0-9_]{1,63}$/.test(error.code)
+  )
+    return `IO_${error.code}`;
+  if (error instanceof Error) {
+    if (error.name === "TimeoutError") return "HTTP_READ_TIMEOUT";
+    if (error.name === "AbortError") return "OPERATION_ABORTED";
+    if (error.name === "ZodError") return "BOUNDARY_DATA_INVALID";
+    if (error instanceof SyntaxError) return "JSON_INVALID";
+    const causes: Record<string, string> = {
+      "affected row count drift": "AFFECTED_ROW_COUNT_DRIFT",
+      "delete readback failed": "DELETE_READBACK_FAILED",
+      "anonymization readback failed": "ANONYMIZATION_READBACK_FAILED",
+      "unbounded mutation refused": "UNBOUNDED_MUTATION_REFUSED",
+      "unsafe identifier": "UNSAFE_SQL_IDENTIFIER",
+    };
+    return Object.hasOwn(causes, error.message)
+      ? (causes[error.message] ?? "UNEXPECTED_IO_FAILURE")
+      : "UNEXPECTED_IO_FAILURE";
+  }
+  return "UNEXPECTED_IO_FAILURE";
+}
+export const sourceProofSchema = z.object({
+  verifiedBy: z.literal("Lockjaw"),
+  livenessTable: z
+    .enum([
+      "egghead_User",
+      "egghead_LessonProgress",
+      "egghead_ResourceProgress",
+      "egghead_MerchantEvents",
+    ])
+    .default("egghead_LessonProgress"),
+  branch: z.string().min(1),
+  credentialId: z.string().min(1),
+  credentialBinding: z.string().regex(/^[a-f0-9]{64}$/),
+  role: z.enum(["reader", "readwriter"]),
+  verifiedAt: z.iso.datetime(),
+  expiresAt: z.iso.datetime(),
+});
+export const backupSchema = z.object({
+  verifiedBy: z.literal("Lockjaw"),
+  sourceBranch: z.string(),
+  sourceCredentialId: z.string(),
+  branch: z.string().regex(/^erasure-backup-[a-z0-9-]+$/),
+  createdAt: z.iso.datetime(),
+  verifiedAt: z.iso.datetime(),
+  restoredFromBackup: z.literal(true),
+  dataReadbackSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  approval: z.string().min(1),
+  destroyPolicy: z.literal("7 days after clean readback"),
+});
+export const railsFactSchema = z.object({
+  importedAt: z.iso.datetime().nullable().default(null),
+  erasureAt: z.iso.datetime().nullable(),
+  userCreatedAt: z.iso.datetime().nullable(),
+  lastSignInAt: z.iso.datetime().nullable(),
+  subscriptionIds: z.array(z.string().regex(/^sub_[A-Za-z0-9]+$/)).default([]),
+  customerIds: z.array(z.string().regex(/^cus_[A-Za-z0-9]+$/)),
+  subscriptions: z.array(z.object({ createdAt: z.iso.datetime(), live: z.boolean() })),
+  purchases: z.array(z.object({ createdAt: z.iso.datetime(), unrefunded: z.boolean() })),
+  coverage: z.enum(["complete", "partial"]),
+});
+export const railsEvidenceSchema = z.object({
+  version: z.literal(2),
+  capturedAt: z.iso.datetime(),
+  candidateSha256: z.string(),
+  erasureDateAuthority: z.string().min(1),
+  erasureAuthoritySha256: z.string().regex(/^[a-f0-9]{64}$/),
+  facts: z.array(z.object({ hmac: z.string().regex(/^[a-f0-9]{64}$/), evidence: railsFactSchema })),
+});
+export type SourceProof = z.infer<typeof sourceProofSchema>;
+export function checkSource(
+  proof: SourceProof,
+  raw: string,
+  key: string,
+  apply: boolean,
+  now: number,
+) {
+  if (proof.credentialBinding !== keyed(raw, key)) refuse("CREDENTIAL_BINDING_MISMATCH");
+  const age = now - Date.parse(proof.verifiedAt);
+  if (age < 0 || age > 3600000 || Date.parse(proof.expiresAt) <= now)
+    refuse("SOURCE_ATTESTATION_EXPIRED");
+  if (apply && proof.role !== "readwriter") refuse("WRITER_ROLE_REQUIRED");
+  if (!apply && proof.role !== "reader") refuse("READER_ROLE_REQUIRED");
+}
+export function checkBackup(
+  proof: z.infer<typeof backupSchema>,
+  source: SourceProof,
+  now: number,
+  newest: number,
+) {
+  if (
+    proof.sourceBranch !== source.branch ||
+    proof.sourceCredentialId !== source.credentialId ||
+    proof.branch === source.branch
+  )
+    refuse("BACKUP_BRANCH_BINDING_MISMATCH");
+  const age = now - Date.parse(proof.verifiedAt);
+  if (age < 0 || age > 3600000 || Date.parse(proof.createdAt) > now) refuse("BACKUP_PROOF_EXPIRED");
+  if (newest <= Date.parse(proof.createdAt) || newest > now + 300000)
+    refuse("PRODUCTION_LIVENESS_NOT_NEWER_THAN_BACKUP");
+}
+function histogram(values: (number | null)[]) {
+  const buckets: Record<string, number> = {};
+  for (const timestamp of values) {
+    const label = timestamp === null ? "unknown" : new Date(timestamp).toISOString().slice(0, 10);
+    buckets[label] = (buckets[label] ?? 0) + 1;
+  }
+  return buckets;
+}
+function clusters(values: (number | null)[]) {
+  const buckets = new Map<number, number>();
+  for (const timestamp of values)
+    if (timestamp !== null) buckets.set(timestamp, (buckets.get(timestamp) ?? 0) + 1);
+  return [...buckets]
+    .filter(([, count]) => count >= 3)
+    .map(([timestamp, count]) => ({ second: new Date(timestamp).toISOString(), count }));
+}
+function compare(
+  a: number | null,
+  b: number | null,
+  into: Record<"before" | "equal" | "after" | "unknown", number>,
+) {
+  into[a === null || b === null ? "unknown" : a < b ? "before" : a > b ? "after" : "equal"]++;
+}
+export function temporalEvidence(input: {
+  data: Snapshot;
+  matches: Map<string, Match>;
+  rails: Map<string, RailsFacts>;
+}) {
+  const tombstones: (number | null)[] = [],
+    users: (number | null)[] = [],
+    erasures: (number | null)[] = [];
+  const userVsTombstone = { before: 0, equal: 0, after: 0, unknown: 0 };
+  const tombstoneVsErasure = { before: 0, equal: 0, after: 0, unknown: 0 };
+  for (const [id, match] of input.matches) {
+    const tombstone = input.data["egghead_ErasureSuppression"]?.find(
+      (r) => r["hmac"] === match.hmac,
+    );
+    const user = input.data["egghead_User"]?.find((r) => r["id"] === id);
+    const rail = input.rails.get(match.hmac);
+    const t = date(tombstone?.["createdAt"]),
+      u = date(user?.["createdAt"]),
+      e = date(rail?.erasureAt);
+    tombstones.push(t);
+    users.push(u);
+    erasures.push(e);
+    compare(u, t, userVsTombstone);
+    compare(t, e, tombstoneVsErasure);
+  }
+  const importClusters = { tombstones: clusters(tombstones), users: clusters(users) };
+  const codes: string[] = [];
+  // Unknown erasure times are an explicitly held fourth group, never a fallback date.
+  if (users.some((v) => v === null)) codes.push("SOURCE_DATE_MISSING");
+  if (importClusters.users.length) codes.push("IMPORT_SHAPED_DATES_REQUIRE_REVIEW");
+  const warnings: string[] = [];
+  if (importClusters.tombstones.length) warnings.push("TOMBSTONE_LOAD_CLUSTER_INFORMATIONAL");
+  if (tombstones.some((v) => v === null)) warnings.push("TOMBSTONE_LOAD_TIME_MISSING");
+  return {
+    codes,
+    warnings,
+    tombstones: histogram(tombstones),
+    users: histogram(users),
+    railsErasures: histogram(erasures),
+    userVsTombstone,
+    tombstoneVsErasure,
+    importClusters,
+  };
+}

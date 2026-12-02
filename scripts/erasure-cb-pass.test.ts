@@ -6,7 +6,18 @@ import { after, before, test } from "node:test";
 import mysql from "mysql2/promise";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { sequence } from "./erasure-cb-sequence";
-import { buildPlan, keyed, publicReceipt, sha, type StripeEvidence } from "./erasure-cb-model";
+import { discover } from "./erasure-cb-reads";
+import {
+  buildPlan as rawBuildPlan,
+  mergePlans,
+  keyed,
+  publicReceipt,
+  sha,
+  type StripeEvidence,
+  type RailsFacts,
+  type Snapshot,
+  type Column,
+} from "./erasure-cb-model";
 import { assertApplicable, openPlan, sealPlan } from "./erasure-cb-pass";
 import {
   identifier,
@@ -14,18 +25,35 @@ import {
   mutate,
   verifyChange,
   queryRows,
-  snapshot,
   type Db,
 } from "./erasure-cb-store";
 
+async function snapshot(db: Db, columns: Column[]): Promise<Snapshot> {
+  const rows: Snapshot = {};
+  await Promise.all(
+    [...new Set(columns.map((column) => column.table))].map(async (table) => {
+      rows[table] = await queryRows(db, `SELECT * FROM ${identifier(table)}`);
+    }),
+  );
+  return rows;
+}
 const key = "synthetic-native-fixture-key-not-a-credential";
 const asOf = Date.parse("2026-12-02T12:00:00Z");
 const socketPath = process.env["ERASURE_MYSQL_FIXTURE_SOCKET"];
-if (!socketPath || !socketPath.startsWith("/") || socketPath.includes(":"))
-  throw new Error("explicit local Unix fixture socket required");
+const fixtureUrl = new URL(process.env["ERASURE_MYSQL_FIXTURE_URL"] ?? "mysql://root@localhost/");
+if (
+  (!socketPath && !process.env["ERASURE_MYSQL_FIXTURE_URL"]) ||
+  (socketPath && (!socketPath.startsWith("/") || socketPath.includes(":"))) ||
+  !["localhost", "127.0.0.1"].includes(fixtureUrl.hostname)
+)
+  throw new Error("explicit local fixture required");
 let db: Db;
 const database = `erasure_fixture_${randomUUID().replaceAll("-", "")}`;
 let stripe: StripeEvidence;
+const fixtureRails = new Map<string, RailsFacts>();
+const buildPlan = (
+  input: Omit<Parameters<typeof rawBuildPlan>[0], "rails"> & { rails?: Map<string, RailsFacts> },
+) => rawBuildPlan({ ...input, rails: input.rails ?? fixtureRails });
 let columns: Awaited<ReturnType<typeof inventory>>;
 const capture = async () =>
   buildPlan({ snapshot: await snapshot(db, columns), columns, key, asOf, stripe });
@@ -41,8 +69,11 @@ const insert = (table: string, values: Record<string, string | null>) =>
 
 before(async () => {
   db = await mysql.createConnection({
-    socketPath,
-    user: "root",
+    ...(socketPath
+      ? { socketPath }
+      : { host: fixtureUrl.hostname, port: Number(fixtureUrl.port || 3306) }),
+    user: decodeURIComponent(fixtureUrl.username),
+    password: decodeURIComponent(fixtureUrl.password),
     dateStrings: true,
     jsonStrings: true,
     timezone: "Z",
@@ -69,7 +100,7 @@ before(async () => {
     },
   );
   stripe = new Map();
-  await sequence(["erase", "returned", "paid", "recent"], async (id) => {
+  await sequence(["erase", "returned", "paid", "recent", "unknown"], async (id) => {
     const email = `${id}@example.invalid`;
     const hmac = await suppressionHmac(email, key);
     await insert("User", {
@@ -84,6 +115,15 @@ before(async () => {
       createdAt: "2026-12-01 00:00:00",
     });
     stripe.set(hmac, { live: id === "paid" ? 1 : 0, latest: 0 });
+    fixtureRails.set(hmac, {
+      erasureAt: id === "unknown" ? null : "2026-12-01T00:00:00.000Z",
+      userCreatedAt: "2024-01-01T00:00:00.000Z",
+      lastSignInAt: null,
+      customerIds: [],
+      subscriptions: [],
+      purchases: [],
+      coverage: "complete",
+    });
   });
   await insert("User", {
     id: "unrelated",
@@ -141,7 +181,7 @@ after(async () => {
   }
 });
 
-void test("all three groups, recent purchase hold, aggregate-only receipt and encrypted exact plan", async () => {
+void test("all four groups, recent purchase hold, aggregate-only receipt and encrypted exact plan", async () => {
   const plan = await capture();
   assert.deepEqual(
     plan.candidates
@@ -152,6 +192,7 @@ void test("all three groups, recent purchase hold, aggregate-only receipt and en
       ["paid", "paid"],
       ["recent", "paid"],
       ["returned", "returned"],
+      ["unknown", "erasure-time-unknown"],
     ],
   );
   const receipt = publicReceipt({
@@ -160,12 +201,20 @@ void test("all three groups, recent purchase hold, aggregate-only receipt and en
     source: "fixture-source",
     schema: sha(columns),
     asOf,
-    expected: 4,
   });
-  assert.deepEqual(receipt.groups, { returned: 1, paid: 2, delete: 1 });
+  assert.deepEqual(receipt.groups, { returned: 1, paid: 2, delete: 1, "erasure-time-unknown": 1 });
   assert.equal(receipt.tables["egghead_Purchase"]?.anonymize, 1);
   assert.equal(receipt.tables["egghead_VerificationToken"]?.delete, 1);
   assert.equal(receipt.liveSubscriptions, 1);
+  assert.ok(
+    receipt.targets.some(
+      (target) =>
+        target.liveSubscriptions === 1 &&
+        target.prefix ===
+          plan.candidates.find((candidate) => candidate.id === "paid")?.hmac.slice(0, 16),
+    ),
+  );
+  assert.equal(receipt.expectedDeleteCount, 1);
   assert.equal(JSON.stringify(receipt).includes("@example"), false);
   assert.equal(JSON.stringify(receipt).includes("old-money"), false);
   const exact = plan.candidates.map(({ id, hmac, group }) => ({ id, hmac, group }));
@@ -210,6 +259,35 @@ void test("all three groups, recent purchase hold, aggregate-only receipt and en
     );
 });
 
+void test("changing only tombstone load dates cannot influence any of the four groups", async () => {
+  const original = (await capture()).candidates.map((candidate) => [candidate.id, candidate.group]);
+  assert.equal(new Set(original.map(([, group]) => group)).size, 4);
+  await db.beginTransaction();
+  try {
+    await sequence(["2000-01-01 00:00:00", "2030-01-01 00:00:00"], async (timestamp) => {
+      await db.execute("UPDATE egghead_ErasureSuppression SET createdAt = ? WHERE source = ?", [
+        timestamp,
+        "fixture",
+      ]);
+      assert.equal(
+        (
+          await queryRows(
+            db,
+            "SELECT COUNT(*) n FROM egghead_ErasureSuppression WHERE createdAt = ? AND source = ?",
+            [timestamp, "fixture"],
+          )
+        )[0]?.["n"],
+        original.length,
+      );
+      assert.deepEqual(
+        (await capture()).candidates.map((candidate) => [candidate.id, candidate.group]),
+        original,
+      );
+    });
+  } finally {
+    await db.rollback();
+  }
+});
 void test("unknown email-bearing table blocks apply", async () => {
   await db.query(
     "CREATE TABLE egghead_Unexpected (id varchar(32) PRIMARY KEY, email varchar(255))",
@@ -283,7 +361,7 @@ void test("shared purchase ownership blocks apply", async () => {
   });
   await insert("MerchantCharge", {
     id: "shared-charge",
-    userId: "unrelated",
+    userId: "returned",
     merchantAccountId: "fixture-account",
     merchantProductId: "fixture-product",
     merchantCustomerId: "shared-customer",
@@ -291,11 +369,29 @@ void test("shared purchase ownership blocks apply", async () => {
     createdAt: "2024-01-01 00:00:00",
   });
   try {
+    const plan = await capture();
     assert.ok(
-      (await capture()).candidates
-        .find((c) => c.id === "erase")
-        ?.blockers.some((b) => b.includes("shared money")),
+      plan.candidates
+        .find((candidate) => candidate.id === "erase")
+        ?.blockers.some((blocker) => blocker.includes("shared money")),
     );
+    assert.ok(plan.blockers.includes("overlapping target rows"));
+    const current = await snapshot(db, columns),
+      discovery = await discover(db, columns, key);
+    const pieces = await Promise.all(
+      [...discovery.matches].map(([id, match]) =>
+        buildPlan({
+          snapshot: current,
+          columns,
+          key,
+          asOf,
+          stripe,
+          rails: fixtureRails,
+          matches: new Map([[id, match]]),
+        }),
+      ),
+    );
+    assert.ok(mergePlans(pieces).blockers.includes("overlapping target rows"));
   } finally {
     await db.execute("DELETE FROM egghead_MerchantCharge WHERE id = ?", ["shared-charge"]);
     await db.execute("DELETE FROM egghead_MerchantCustomer WHERE id = ?", ["shared-customer"]);
@@ -324,6 +420,36 @@ void test("one-user transaction rolls back on affected-row mismatch", async () =
   );
 });
 
+void test("native unmapped identity payload blocks both row scanning and discovery-hit planning", async () => {
+  await db.query("CREATE TABLE OpaqueArchive (id varchar(32) PRIMARY KEY,payload JSON)");
+  await db.execute("INSERT INTO OpaqueArchive (id,payload) VALUES (?,?)", [
+    "archive",
+    JSON.stringify({ email: "erase@example.invalid" }),
+  ]);
+  try {
+    const metadata = await inventory(db),
+      current = await snapshot(db, metadata),
+      discovery = await discover(db, metadata, key);
+    await sequence([false, true], async (includeHits) => {
+      const plan = await buildPlan({
+        snapshot: current,
+        columns: metadata,
+        key,
+        asOf,
+        stripe,
+        rails: fixtureRails,
+        ...(includeHits ? { payloadMatches: discovery.hits } : {}),
+      });
+      assert.ok(
+        plan.candidates
+          .find((candidate) => candidate.id === "erase")
+          ?.blockers.includes("unmapped identity payload: OpaqueArchive"),
+      );
+    });
+  } finally {
+    await db.query("DROP TABLE OpaqueArchive");
+  }
+});
 void test("non-prefixed identity tables and unknown financial metadata also refuse apply", async () => {
   await db.query(
     "CREATE TABLE ExternalIdentityCopy (id varchar(32) PRIMARY KEY, email varchar(255))",
@@ -375,6 +501,252 @@ void test("another member invited by the target is anonymized, never deleted", a
     assert.deepEqual(change?.key, { id: "invited-member" });
   } finally {
     await db.execute("DELETE FROM egghead_OrganizationMembership WHERE id = ?", ["invited-member"]);
+  }
+});
+
+void test("every table policy has native fixture rows; retention and review blockers are explicit", async () => {
+  await db.beginTransaction();
+  try {
+    const fixtures: Record<string, Record<string, string | null>> = {
+      Account: {
+        userId: "erase",
+        type: "oauth",
+        provider: "fixture",
+        providerAccountId: "account",
+      },
+      Session: { userId: "erase", sessionToken: "session", expires: "2030-01-01 00:00:00" },
+      UserPrefs: { id: "prefs", userId: "erase" },
+      UserRole: { userId: "erase", roleId: "role" },
+      UserPermission: { userId: "erase", permissionId: "permission" },
+      CommunicationPreference: {
+        id: "preference",
+        userId: "erase",
+        channelId: "channel",
+        preferenceTypeId: "type",
+      },
+      ContentContribution: {
+        id: "contribution",
+        userId: "erase",
+        contentId: "content",
+        contributionTypeId: "type",
+      },
+      ResourceProgress: { userId: "erase", resourceId: "resource" },
+      DeviceAccessToken: { token: "device-token", userId: "erase" },
+      DeviceVerification: {
+        deviceCode: "device",
+        userCode: "code",
+        verifiedByUserId: "erase",
+        expires: "2030-01-01 00:00:00",
+      },
+      PersonalAccessToken: {
+        id: "personal-token",
+        userId: "erase",
+        name: "fixture",
+        publicId: "public",
+        tokenPrefix: "prefix",
+        tokenHash: "hash",
+        scopes: "[]",
+      },
+      LegacyFeedToken: {
+        id: "feed",
+        userId: "erase",
+        legacyRailsUserId: "fixture-legacy",
+        tokenSha256: "0".repeat(64),
+      },
+      Entitlement: {
+        id: "entitlement",
+        userId: "erase",
+        entitlementType: "fixture",
+        sourceType: "fixture",
+        sourceId: "source",
+      },
+      QuestionResponse: {
+        id: "response",
+        userId: "erase",
+        surveyId: "survey",
+        questionId: "question",
+      },
+      Comment: { id: "comment", userId: "erase", text: "fixture" },
+      Invite: {
+        id: "invite",
+        userId: "unrelated",
+        invitedById: "erase",
+        inviteEmail: "other@example.invalid",
+      },
+      PurchaseUserTransfer: {
+        id: "transfer",
+        purchaseId: "old-money",
+        sourceUserId: "erase",
+        targetUserId: "unrelated",
+      },
+      Organization: {
+        id: "personal-org",
+        personalOrganizationUserId: "erase",
+        name: "fixture",
+        fields: "{}",
+      },
+      OrganizationMembership: {
+        id: "membership",
+        userId: "erase",
+        invitedById: "erase",
+        organizationId: "personal-org",
+        fields: "{}",
+      },
+      OrganizationMembershipRole: { organizationMembershipId: "membership", roleId: "role" },
+      ContentResource: { id: "content", type: "post", createdById: "erase", fields: "{}" },
+      ContentResourceVersion: {
+        id: "version",
+        resourceId: "content",
+        versionNumber: "1",
+        createdById: "erase",
+        fields: "{}",
+      },
+      MerchantCustomer: {
+        id: "customer",
+        userId: "erase",
+        merchantAccountId: "account",
+        identifier: "cus_saved",
+      },
+      MerchantCharge: {
+        id: "charge",
+        userId: "erase",
+        merchantAccountId: "account",
+        merchantProductId: "product",
+        merchantCustomerId: "customer",
+        identifier: "ch_saved",
+      },
+      MerchantSubscription: {
+        id: "merchant-sub",
+        merchantAccountId: "account",
+        merchantProductId: "product",
+        merchantCustomerId: "customer",
+        identifier: "sub_saved",
+        label: "fixture",
+      },
+      Subscription: {
+        id: "subscription",
+        productId: "product",
+        merchantSubscriptionId: "merchant-sub",
+        organizationId: "personal-org",
+        status: "canceled",
+        fields: "{}",
+      },
+      MerchantSession: {
+        organizationId: "personal-org",
+        id: "checkout-session",
+        merchantAccountId: "account",
+        identifier: "cs_saved",
+      },
+      MerchantEvents: {
+        id: "event",
+        merchantAccountId: "account",
+        identifier: "evt_saved",
+        payload: '{"customer":"cus_saved","amount":42}',
+      },
+    };
+    await sequence(Object.entries(fixtures), async ([table, values]) => {
+      if (columns.some((c) => c.table === `egghead_${table}` && c.column === "createdAt"))
+        values["createdAt"] = "2020-01-01 00:00:00";
+      await insert(table, values);
+    });
+    await db.execute(
+      "UPDATE egghead_Purchase SET merchantSessionId='checkout-session',merchantChargeId='charge',organizationId='personal-org',organizationMembershipId='membership' WHERE id='old-money'",
+    );
+    const candidate = (await capture()).candidates.find((c) => c.id === "erase");
+    assert.ok(candidate);
+    const touched = new Set(candidate.changes.map((c) => c.table));
+    const expected = [
+      "User",
+      "Profile",
+      "LessonProgress",
+      "Purchase",
+      "VerificationToken",
+      ...Object.keys(fixtures),
+    ];
+    for (const table of expected) assert.ok(touched.has(`egghead_${table}`), table);
+    assert.ok(candidate.blockers.some((s) => s.includes("authored content")));
+    assert.ok(candidate.blockers.some((s) => s.includes("provider event")));
+    assert.ok(candidate.blockers.some((s) => s.includes("historical sign-in")));
+    assert.equal(
+      candidate.changes.find((c) => c.table === "egghead_MerchantCustomer")?.set?.["identifier"],
+      undefined,
+    );
+    assert.equal(
+      candidate.changes.find((c) => c.table === "egghead_MerchantSession")?.set?.["identifier"],
+      undefined,
+    );
+    assert.deepEqual(candidate.changes.find((c) => c.table === "egghead_Invite")?.set, {
+      invitedById: "erased",
+    });
+    assert.deepEqual(
+      candidate.changes.find((c) => c.table === "egghead_PurchaseUserTransfer")?.set,
+      { sourceUserId: "erased" },
+    );
+  } finally {
+    await db.rollback();
+  }
+});
+
+void test("live subscriptions always group 2; team memberships, new identity columns and look-alikes block", async () => {
+  const hmac = await suppressionHmac("erase@example.invalid", key),
+    evidence = new Map(stripe);
+  evidence.set(hmac, { live: 1, latest: asOf });
+  assert.equal(
+    (
+      await buildPlan({
+        snapshot: await snapshot(db, columns),
+        columns,
+        key,
+        asOf,
+        stripe: evidence,
+      })
+    ).candidates.find((c) => c.id === "erase")?.group,
+    "paid",
+  );
+  await db.beginTransaction();
+  try {
+    await insert("Organization", { id: "team", name: "Team" });
+    await insert("OrganizationMembership", {
+      id: "team-member",
+      userId: "erase",
+      invitedById: "unrelated",
+      organizationId: "team",
+    });
+    assert.ok(
+      (await capture()).candidates
+        .find((c) => c.id === "erase")
+        ?.blockers.includes("NON_PERSONAL_ORGANIZATION"),
+    );
+    const plan = await buildPlan({
+      snapshot: await snapshot(db, columns),
+      columns,
+      key,
+      asOf,
+      stripe,
+      matches: new Map([["erase", { hmac, rawEmails: ["K@example.invalid"] }]]),
+    });
+    assert.ok(
+      plan.candidates.find((c) => c.id === "erase")?.blockers.includes("NON_ASCII_IDENTITY"),
+    );
+  } finally {
+    await db.rollback();
+  }
+  await db.query("ALTER TABLE egghead_Entitlement ADD COLUMN ownerId varchar(255)");
+  try {
+    const metadata = await inventory(db);
+    assert.ok(
+      (
+        await buildPlan({
+          snapshot: await snapshot(db, metadata),
+          columns: metadata,
+          key,
+          asOf,
+          stripe,
+        })
+      ).blockers.some((s) => s.includes("Entitlement.ownerId")),
+    );
+  } finally {
+    await db.query("ALTER TABLE egghead_Entitlement DROP COLUMN ownerId");
   }
 });
 
