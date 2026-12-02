@@ -42,10 +42,16 @@ const receiptRows = z.tuple([
   z.unknown(),
 ]);
 async function indexUnknownParked(db: GrantConnection, eventId: string) {
-  await db.execute(
-    "INSERT /*vt+ QUERY_TIMEOUT_MS=2000 */ INTO GrantEventParked (stripeEventId, parkedAt, reason) SELECT stripeEventId, observedAt, ? FROM GrantEventReceipt WHERE stripeEventId = ? ON DUPLICATE KEY UPDATE stripeEventId = GrantEventParked.stripeEventId",
-    ["receipt_shape_unknown", eventId],
-  );
+  try {
+    await db.execute(
+      "INSERT /*vt+ QUERY_TIMEOUT_MS=2000 */ INTO GrantEventParked (stripeEventId, parkedAt, reason) SELECT stripeEventId, observedAt, ? FROM GrantEventReceipt WHERE stripeEventId = ?",
+      ["receipt_shape_unknown", eventId],
+    );
+  } catch (error) {
+    // A racing reader may already have indexed it. Never require UPDATE rights
+    // or touch an existing append-only row; other failures must still fail.
+    if (!duplicate.safeParse(error).success) throw error;
+  }
 }
 async function duplicateReceipt(db: GrantConnection, row: z.infer<typeof receiptRows>[0][number]) {
   if (row.resolvedEventId) return { status: "duplicate" as const };

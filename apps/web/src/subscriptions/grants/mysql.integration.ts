@@ -1531,8 +1531,29 @@ void test("missing grant during reconciliation stays unresolved with grant_missi
   assert.equal(await parkedBytes(), original);
 });
 void test("garbage legacy receipt gains a health index before duplicate acknowledgment", async () => {
-  const sqlStore = store(),
-    serialized = JSON.stringify({ parked: { future_shape: true } });
+  const serialized = JSON.stringify({ parked: { future_shape: true } });
+  await db().execute("CREATE USER 'unknown_index_writer'@'%' IDENTIFIED BY ''");
+  await db().execute(
+    "GRANT SELECT ON " + mysql.escapeId(database ?? "") + ".* TO 'unknown_index_writer'@'%'",
+  );
+  await db().execute(
+    "GRANT INSERT ON " +
+      mysql.escapeId(database ?? "") +
+      ".GrantEventParked TO 'unknown_index_writer'@'%'",
+  );
+  const limited = new URL(testDatabaseUrl ?? "");
+  limited.username = "unknown_index_writer";
+  limited.password = "";
+  const sqlStore = createMysqlGrantStore(limited.href, "unknown_index_writer", database ?? "");
+  const limitedConnection = await mysql.createConnection(limited.href);
+  try {
+    await assert.rejects(
+      () => limitedConnection.execute("UPDATE GrantEventParked SET reason = reason"),
+      { code: "ER_TABLEACCESS_DENIED_ERROR" },
+    );
+  } finally {
+    await limitedConnection.end();
+  }
   await db().execute("INSERT INTO GrantEventClaim (stripeEventId) VALUES (?)", [renewalEvent.id]);
   await db().execute(
     "INSERT INTO GrantEventReceipt (stripeEventId,observedAt,receipt) VALUES (?,?,?)",
