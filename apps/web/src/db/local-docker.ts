@@ -140,7 +140,9 @@ export function mysqlConnectionOptionsFromUrl(rawUrl: string) {
     user: decodeURIComponent(url.username),
     password: decodeURIComponent(url.password),
     database,
-    ...(needsSsl ? { ssl: { rejectUnauthorized: true } } : {}),
+    ...(needsSsl
+      ? { ssl: { rejectUnauthorized: true, verifyIdentity: true, minVersion: "TLSv1.2" } }
+      : {}),
   };
 }
 

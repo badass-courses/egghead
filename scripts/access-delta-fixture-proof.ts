@@ -41,7 +41,7 @@ async function main() {
     user: decodeURIComponent(url.username),
     password: decodeURIComponent(url.password),
     database: url.pathname.slice(1),
-    ssl: { rejectUnauthorized: true },
+    ssl: { rejectUnauthorized: true, verifyIdentity: true, minVersion: "TLSv1.2" },
   };
   if (!process.argv.includes("--suite-only")) {
     process.env["DATABASE_URL"] = url.toString();
