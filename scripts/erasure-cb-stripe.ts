@@ -300,62 +300,40 @@ export async function readStripe(input: {
         input.onFault({ prefix: identity.hmac.slice(0, 16), kind: "live_subscription" });
       } else if (!["canceled", "incomplete_expired"].includes(sub.status)) state.complete = false;
     };
-    await sequence(
-      [
-        ...new Set([
-          ...(identity.rails?.subscriptionIds ?? []),
-          ...(identity.subscriptionIds ?? []),
-        ]),
-      ],
-      async (rawId) => {
-        const id = z
-          .string()
-          .regex(/^sub_[A-Za-z0-9]+$/)
-          .safeParse(rawId);
-        if (!id.success) {
-          unresolved();
-          return;
-        }
-        const result = await specific(`subscriptions/${id.data}`, new URLSearchParams());
-        if (result.kind === "unresolved") return;
-        const linked = subRecord
-          .extend({ customer: z.string().regex(/^cus_[A-Za-z0-9]+$/) })
-          .parse(result.data);
-        customers.add(linked.customer);
-        observeSub(linked);
-      },
-    );
-    const emails = [
-      ...new Set(identity.emails.flatMap((email) => [email, normalizeSuppressionEmail(email)])),
-    ];
-    await sequence(emails, async (email) => {
-      const next = async (cursor: string): Promise<void> => {
-        const params = new URLSearchParams({ email, limit: "100" });
-        if (cursor) params.set("starting_after", cursor);
-        const page = customerPage.parse(await get("customers", params));
-        await sequence(page.data, async (customer) => {
-          if (
-            customer.email &&
-            (await suppressionHmac(customer.email, input.hmacKey)) ===
-              (await suppressionHmac(email, input.hmacKey))
-          )
-            customers.add(customer.id);
-        });
-        if (page.has_more) {
-          const id = page.data.at(-1)?.id;
-          if (!id || id === cursor) refuse("STRIPE_PAGINATION_INVALID");
-          await next(id);
-        }
-      };
-
-      try {
-        const search = async (cursor: string): Promise<void> => {
-          const params = new URLSearchParams({
-            query: "email:" + JSON.stringify(normalizeSuppressionEmail(email)),
-            limit: "100",
-          });
-          if (cursor) params.set("page", cursor);
-          const page = customerSearchPage.parse(await get("customers/search", params));
+    try {
+      await sequence(
+        [
+          ...new Set([
+            ...(identity.rails?.subscriptionIds ?? []),
+            ...(identity.subscriptionIds ?? []),
+          ]),
+        ],
+        async (rawId) => {
+          const id = z
+            .string()
+            .regex(/^sub_[A-Za-z0-9]+$/)
+            .safeParse(rawId);
+          if (!id.success) {
+            unresolved();
+            return;
+          }
+          const result = await specific(`subscriptions/${id.data}`, new URLSearchParams());
+          if (result.kind === "unresolved") return;
+          const linked = subRecord
+            .extend({ customer: z.string().regex(/^cus_[A-Za-z0-9]+$/) })
+            .parse(result.data);
+          customers.add(linked.customer);
+          observeSub(linked);
+        },
+      );
+      const emails = [
+        ...new Set(identity.emails.flatMap((email) => [email, normalizeSuppressionEmail(email)])),
+      ];
+      await sequence(emails, async (email) => {
+        const next = async (cursor: string): Promise<void> => {
+          const params = new URLSearchParams({ email, limit: "100" });
+          if (cursor) params.set("starting_after", cursor);
+          const page = customerPage.parse(await get("customers", params));
           await sequence(page.data, async (customer) => {
             if (
               customer.email &&
@@ -365,64 +343,94 @@ export async function readStripe(input: {
               customers.add(customer.id);
           });
           if (page.has_more) {
-            const nextPage = page.next_page;
-            if (!nextPage || nextPage === cursor) refuse("STRIPE_PAGINATION_INVALID");
-            await search(nextPage);
+            const id = page.data.at(-1)?.id;
+            if (!id || id === cursor) refuse("STRIPE_PAGINATION_INVALID");
+            await next(id);
           }
         };
-        await search("");
-      } catch (error) {
-        if (isRunLevelStripeFailure(error)) throw error;
-        if (!state.coverageGaps.includes("STRIPE_EMAIL_SEARCH_UNCHECKED"))
-          state.coverageGaps.push("STRIPE_EMAIL_SEARCH_UNCHECKED");
-        await next("");
-      }
-    });
-    await sequence([...customers].toSorted(), async (customer) => {
-      if (!/^cus_[A-Za-z0-9]+$/.test(customer)) {
-        unresolved();
-        return;
-      }
-      const subs = async (cursor: string): Promise<void> => {
-        const params = new URLSearchParams({ customer, status: "all", limit: "100" });
-        if (cursor) params.set("starting_after", cursor);
-        const result = await specific("subscriptions", params);
-        if (result.kind === "unresolved") return;
-        const page = subPage.parse(result.data);
-        for (const sub of page.data) observeSub(sub);
-        if (page.has_more) {
-          const id = page.data.at(-1)?.id;
-          if (!id || id === cursor) refuse("STRIPE_PAGINATION_INVALID");
-          await subs(id);
-        }
-      };
-      const charges = async (cursor: string): Promise<void> => {
-        const erasedAt = Date.parse(identity.rails?.erasureAt ?? "");
-        const since = Math.min(
-          input.asOf - 365 * 86400000,
-          Number.isFinite(erasedAt) ? erasedAt : input.asOf,
-        );
-        const params = new URLSearchParams({
-          customer,
-          limit: "100",
-          "created[gte]": String(Math.floor(since / 1000)),
-          "expand[]": "data.invoice",
-        });
-        if (cursor) params.set("starting_after", cursor);
-        const result = await specific("charges", params);
-        if (result.kind === "unresolved") return;
-        const page = chargePage.parse(result.data);
-        for (const charge of page.data) observeCharge(charge);
-        if (page.has_more) {
-          const id = page.data.at(-1)?.id;
-          if (!id || id === cursor) refuse("STRIPE_PAGINATION_INVALID");
-          await charges(id);
-        }
-      };
-      await subs("");
-      await charges("");
-    });
 
+        try {
+          const search = async (cursor: string): Promise<void> => {
+            const params = new URLSearchParams({
+              query: "email:" + JSON.stringify(normalizeSuppressionEmail(email)),
+              limit: "100",
+            });
+            if (cursor) params.set("page", cursor);
+            const page = customerSearchPage.parse(await get("customers/search", params));
+            await sequence(page.data, async (customer) => {
+              if (
+                customer.email &&
+                (await suppressionHmac(customer.email, input.hmacKey)) ===
+                  (await suppressionHmac(email, input.hmacKey))
+              )
+                customers.add(customer.id);
+            });
+            if (page.has_more) {
+              const nextPage = page.next_page;
+              if (!nextPage || nextPage === cursor) refuse("STRIPE_PAGINATION_INVALID");
+              await search(nextPage);
+            }
+          };
+          await search("");
+        } catch (error) {
+          if (isRunLevelStripeFailure(error)) throw error;
+          if (["HTTP_READ_TIMEOUT", "OPERATION_ABORTED", "IO_ETIMEDOUT"].includes(errorCode(error)))
+            throw error;
+          if (!state.coverageGaps.includes("STRIPE_EMAIL_SEARCH_UNCHECKED"))
+            state.coverageGaps.push("STRIPE_EMAIL_SEARCH_UNCHECKED");
+          await next("");
+        }
+      });
+      await sequence([...customers].toSorted(), async (customer) => {
+        if (!/^cus_[A-Za-z0-9]+$/.test(customer)) {
+          unresolved();
+          return;
+        }
+        const subs = async (cursor: string): Promise<void> => {
+          const params = new URLSearchParams({ customer, status: "all", limit: "100" });
+          if (cursor) params.set("starting_after", cursor);
+          const result = await specific("subscriptions", params);
+          if (result.kind === "unresolved") return;
+          const page = subPage.parse(result.data);
+          for (const sub of page.data) observeSub(sub);
+          if (page.has_more) {
+            const id = page.data.at(-1)?.id;
+            if (!id || id === cursor) refuse("STRIPE_PAGINATION_INVALID");
+            await subs(id);
+          }
+        };
+        const charges = async (cursor: string): Promise<void> => {
+          const erasedAt = Date.parse(identity.rails?.erasureAt ?? "");
+          const since = Math.min(
+            input.asOf - 365 * 86400000,
+            Number.isFinite(erasedAt) ? erasedAt : input.asOf,
+          );
+          const params = new URLSearchParams({
+            customer,
+            limit: "100",
+            "created[gte]": String(Math.floor(since / 1000)),
+            "expand[]": "data.invoice",
+          });
+          if (cursor) params.set("starting_after", cursor);
+          const result = await specific("charges", params);
+          if (result.kind === "unresolved") return;
+          const page = chargePage.parse(result.data);
+          for (const charge of page.data) observeCharge(charge);
+          if (page.has_more) {
+            const id = page.data.at(-1)?.id;
+            if (!id || id === cursor) refuse("STRIPE_PAGINATION_INVALID");
+            await charges(id);
+          }
+        };
+        await subs("");
+        await charges("");
+      });
+    } catch (error) {
+      if (!["HTTP_READ_TIMEOUT", "OPERATION_ABORTED", "IO_ETIMEDOUT"].includes(errorCode(error)))
+        throw error;
+      state.complete = false;
+      state.coverageGaps.push("STRIPE_READ_TIMEOUT");
+    }
     for (const charge of ledger.matches.get(identity.id) ?? []) observeCharge(charge);
     if (ledger.state.kind === "unavailable") state.coverageGaps.push("GUEST_CHARGES_UNCHECKED");
     ledger.knownCustomers.set(identity.id, customers);

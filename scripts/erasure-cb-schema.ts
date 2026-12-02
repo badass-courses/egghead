@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { policyTables, userColumns, type Column, type Change } from "./erasure-cb-model";
 import { queryRows, type Db } from "./erasure-cb-store";
 import { refuse } from "./erasure-cb-evidence";
@@ -41,11 +42,19 @@ export async function foreignKeys(db: Db) {
   return (
     await queryRows(
       db,
-      "SELECT TABLE_NAME child,REFERENCED_TABLE_NAME parent FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=DATABASE() AND REFERENCED_TABLE_SCHEMA=DATABASE() AND REFERENCED_TABLE_NAME IS NOT NULL",
+      "SELECT TABLE_NAME child,REFERENCED_TABLE_NAME parent,CONSTRAINT_NAME constraintName,DELETE_RULE deleteRule,UPDATE_RULE updateRule FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA=DATABASE() OR UNIQUE_CONSTRAINT_SCHEMA=DATABASE()",
     )
   ).flatMap((row) =>
     typeof row["child"] === "string" && typeof row["parent"] === "string"
-      ? [{ child: row["child"], parent: row["parent"] }]
+      ? [
+          {
+            child: row["child"],
+            parent: row["parent"],
+            constraintName: z.string().parse(row["constraintName"]),
+            deleteRule: z.string().parse(row["deleteRule"]),
+            updateRule: z.string().parse(row["updateRule"]),
+          },
+        ]
       : [],
   );
 }

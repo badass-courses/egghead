@@ -24,7 +24,7 @@ export async function createGuardFixture() {
         path.join(dir, file),
         file.endsWith(".sql")
           ? "-- synthetic guard migration\nSELECT 1;\n"
-          : `import { guard } from '@egghead/core/erasure-sentinel';\nexport {guard};\n`,
+          : `import { isErasureSentinelUser } from '@egghead/core/erasure-sentinel';\nexport const check = (id: string) => isErasureSentinelUser(id);\n`,
       );
     }),
   );

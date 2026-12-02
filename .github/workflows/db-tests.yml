@@ -19,8 +19,9 @@ on:
       - "apps/web/src/access/**"
       - "scripts/access-delta*"
       - "scripts/erasure-cb-*"
-      - "packages/core/src/erasure-*"
-      - "packages/core/package.json"
+      - "packages/core/**"
+      - "apps/web/src/subscriptions/**"
+      - "apps/web/src/workshops/checkout.ts"
       - "tsconfig.scripts.json"
       - "tsconfig.base.json"
       - "scripts/rails-erasure-cb-*.rb"
@@ -139,7 +140,7 @@ jobs:
       - name: CourseBuilder erasure native CLI and table policies (MySQL)
         env:
           ERASURE_MYSQL_FIXTURE_URL: mysql://root:root@127.0.0.1:3306/
-        run: pnpm erasure:test && pnpm erasure:cb:mysql-test
+        run: pnpm exec vitest run packages/core/src/erasure-sentinel.test.ts && pnpm erasure:test && pnpm erasure:cb:mysql-test
       - name: Production auth, sender, invite and import wiring (native MySQL)
         env:
           ERASURE_WIRING_MYSQL_URL: mysql://root:root@127.0.0.1:3306/erasure_wiring_test

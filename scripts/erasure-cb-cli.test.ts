@@ -13,6 +13,7 @@ import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import {
   runCli as productionRunCli,
   sealPlan,
+  openPlan,
   inspectSentinel,
   type CliDependencies,
 } from "./erasure-cb-pass";
@@ -41,7 +42,7 @@ import { ErasureError, temporalEvidence } from "./erasure-cb-evidence";
 
 import { fixtureConnect as connect } from "./fixtures/erasure-cb/connection";
 import { guardFixture, createGuardFixture } from "./fixtures/erasure-cb/guard-repo";
-import { verifySentinelGuard, SENTINEL_GUARD_FILES } from "./erasure-cb-guard";
+import { verifySentinelGuard, SENTINEL_GUARD_FILES, guardValueCalled } from "./erasure-cb-guard";
 async function runCli(argv: string[], env: NodeJS.ProcessEnv, deps: CliDependencies = {}) {
   return productionRunCli(argv, env, { connect, repoDir: (await guardFixture()).dir, ...deps });
 }
@@ -294,6 +295,7 @@ async function setup() {
       argv: [
         "--apply",
         "--grant-writer-paused",
+        "lockjaw-env-readback:synthetic-writer-off",
         "--sentinel-guard-live",
         (await guardFixture()).sha,
         ...writerArgs,
@@ -2486,9 +2488,15 @@ for (const phase of ["initial", "apply-initial", "preflight", "deleted-readback"
           f.env,
           { http: f.http, emit: f.emit },
         ),
-        0,
+        ["apply-initial", "preflight"].includes(phase) ? 2 : 0,
       );
-      assert.ok((await readFile(resumeOut, "utf8")).includes("clean_readback"));
+      const resumed = await readFile(resumeOut, "utf8");
+      assert.equal(
+        resumed.includes("clean_readback"),
+        !["apply-initial", "preflight"].includes(phase),
+      );
+      if (["apply-initial", "preflight"].includes(phase))
+        assert.ok(resumed.includes('"remainingDeleteUsers":1'));
       assert.equal(
         (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='clean'"))[0]?.["n"],
         0,
@@ -2658,7 +2666,10 @@ void test("writer-pause attestation is mandatory and a native deadlock error rol
     const apply = await f.applyArgs();
     await assert.rejects(
       runCli(
-        apply.argv.filter((arg) => arg !== "--grant-writer-paused"),
+        apply.argv.filter(
+          (arg) =>
+            !["--grant-writer-paused", "lockjaw-env-readback:synthetic-writer-off"].includes(arg),
+        ),
         f.env,
         { http: f.http, emit: f.emit },
       ),
@@ -2710,10 +2721,7 @@ void test("sentinel SHA gate requires origin/main ancestry and all guard content
     "not on main",
   ]);
   const other = await git(["rev-parse", "HEAD"]);
-  await assert.rejects(
-    verifySentinelGuard(other, fixtureRepo.dir),
-    /SENTINEL_GUARD_NOT_ON_MAIN_OR_INCOMPLETE/,
-  );
+  await assert.rejects(verifySentinelGuard(other, fixtureRepo.dir), /SENTINEL_GUARD_NOT_ON_MAIN/);
   await git(["switch", "main"]);
   const file = SENTINEL_GUARD_FILES.consumers[0];
   assert.ok(file);
@@ -2730,6 +2738,339 @@ void test("sentinel SHA gate requires origin/main ancestry and all guard content
   ]);
   await assert.rejects(
     verifySentinelGuard(await git(["rev-parse", "HEAD"]), fixtureRepo.dir),
-    /SENTINEL_GUARD_NOT_ON_MAIN_OR_INCOMPLETE/,
+    /SENTINEL_GUARD_IMPORT_MISSING/,
   );
 });
+
+void test("round9 guard requires value imports and real calls, not comments, re-exports or type imports", () => {
+  const from = "'@egghead/core/erasure-sentinel'";
+  for (const content of [
+    `import type {isErasureSentinelUser} from ${from}; isErasureSentinelUser("x");`,
+    `import {type isErasureSentinelUser} from ${from}; isErasureSentinelUser("x");`,
+    `export {isErasureSentinelUser} from ${from};`,
+    `// import {isErasureSentinelUser} from ${from};\n // isErasureSentinelUser("x");`,
+    `import {isErasureSentinelUser} from ${from}; export const unused=true;`,
+  ])
+    assert.equal(guardValueCalled(content, ""), false, content);
+  assert.equal(
+    guardValueCalled(`import {isErasureSentinelUser as check} from ${from}; check("x");`, ""),
+    true,
+  );
+  assert.equal(
+    guardValueCalled(
+      "import {guardErased} from './erasure-sentinel'; guardErased('x');",
+      "export function guardErased(id: string) { return false; }",
+    ),
+    true,
+  );
+});
+void test("round9 late non-policy raw user ID and binary copies prevent clean rediscovery", async () =>
+  sequence(["TEXT", "BLOB", "VARBINARY(255)"], async (type) =>
+    fixture(async (f) => {
+      await f.db.query(`CREATE TABLE egghead_LateCopy(id varchar(32) PRIMARY KEY,payload ${type})`);
+      await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+      await f.dry();
+      const apply = await f.applyArgs();
+      await assert.rejects(
+        runCli(apply.argv, f.env, {
+          http: f.http,
+          emit: f.emit,
+          commit: async (db) => {
+            await db.query("COMMIT");
+            await f.db.execute("INSERT INTO egghead_LateCopy VALUES ('copy',?)", [
+              type === "TEXT" ? "target" : Buffer.from("target"),
+            ]);
+          },
+        }),
+        /FINAL_SUPPRESSION_REDISCOVERY_FAILED/,
+      );
+      assert.ok(
+        !(await readFile(path.join(f.dir, "apply.jsonl"), "utf8")).includes("clean_readback"),
+      );
+    }),
+  ));
+void test("round9 discovery scans BLOB and VARBINARY email and raw user IDs", async () =>
+  sequence(["BLOB", "VARBINARY(255)"], async (type) =>
+    sequence(["erase@example.invalid", "target"], async (value) =>
+      fixture(async (f) => {
+        await f.db.query(
+          `CREATE TABLE egghead_BinaryCopy(id varchar(32) PRIMARY KEY,payload ${type})`,
+        );
+        await f.db.execute("INSERT INTO egghead_BinaryCopy VALUES ('copy',?)", [
+          Buffer.from(value),
+        ]);
+        await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+        assert.equal(
+          await runCli([...f.args, "--out", f.out], f.env, { http: f.http, emit: f.emit }),
+          3,
+        );
+        assert.equal((await receiptData(f.out)).expectedDeleteCount, 0);
+        const discovery = await discover(f.db, await inventory(f.db), key);
+        assert.ok(
+          discovery.hits.some(
+            (hit) =>
+              hit.table === "egghead_BinaryCopy" &&
+              hit.kind === (value === "target" ? "user-reference" : "email"),
+          ),
+        );
+      }),
+    ),
+  ));
+void test("round9 dry refuses named CASCADE and SET NULL rules touching planned tables", async () =>
+  sequence(
+    ["ON DELETE CASCADE", "ON DELETE SET NULL", "ON UPDATE CASCADE", "ON UPDATE SET NULL"],
+    async (action) =>
+      fixture(async (f) => {
+        await f.db.query(
+          `CREATE TABLE egghead_CascadeCopy(id varchar(32) PRIMARY KEY,owner varchar(255),CONSTRAINT fixture_cascade FOREIGN KEY(owner) REFERENCES egghead_User(id) ${action})`,
+        );
+        await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+        await assert.rejects(
+          runCli([...f.args, "--out", f.out], f.env, { http: f.http, emit: f.emit }),
+          /UNREVIEWED_REFERENTIAL_ACTION:egghead_CascadeCopy:fixture_cascade/,
+        );
+        assert.equal(
+          (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.[
+            "n"
+          ],
+          1,
+        );
+      }),
+  ));
+void test("round9 dry detects NOT NULL, unique anonymization and sentinel insert conflicts", async () =>
+  sequence(["not-null", "unique", "sentinel"], async (kind) =>
+    fixture(async (f) => {
+      if (kind === "not-null")
+        await f.db.query("ALTER TABLE egghead_Purchase MODIFY userId varchar(191) NOT NULL");
+      if (kind === "unique") {
+        await f.db.query(
+          "ALTER TABLE egghead_MerchantCustomer ADD UNIQUE KEY fixture_customer_user_unique(userId)",
+        );
+        await f.db.query(
+          "INSERT INTO egghead_MerchantCustomer(id,userId,merchantAccountId,identifier,createdAt) VALUES ('one','target','account','cus_saved','2020-01-01'),('two','erased','account','cus_other','2020-01-01')",
+        );
+      }
+      if (kind === "sentinel") {
+        await f.db.query("ALTER TABLE egghead_User ADD mandatory varchar(32) NOT NULL");
+        await f.db.query(
+          "INSERT INTO egghead_MerchantCustomer(id,userId,merchantAccountId,identifier,createdAt) VALUES ('sentinel-needed','target','account','cus_saved','2020-01-01')",
+        );
+      }
+      await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+      await assert.rejects(
+        runCli([...f.args, "--out", f.out], f.env, { http: f.http, emit: f.emit }),
+        kind === "unique" ? /PLAN_UNIQUE_CONFLICT/ : /PLAN_NOT_NULL_CONFLICT/,
+      );
+    }),
+  ));
+void test("round9 native 1205 and SQL failure hold one user, then resume stays honest", async () =>
+  sequence([1213, 1205, 1062], async (errno) =>
+    fixture(async (f) => {
+      await addCleanSubject(f);
+      await refreshEvidence(f);
+      await f.dry();
+      const apply = await f.applyArgs();
+      assert.equal(
+        await runCli(apply.argv, f.env, {
+          http: f.http,
+          emit: f.emit,
+          beforeMutations: async (candidate, db) => {
+            if (candidate.id === "target") {
+              await db.query("UPDATE egghead_User SET name='rollback required' WHERE id='target'");
+              await db.query(
+                `SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO=${errno},MESSAGE_TEXT='synthetic SQL failure'`,
+              );
+            }
+          },
+        }),
+        2,
+      );
+      const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
+      assert.ok(
+        journal.includes(
+          errno === 1213 ? "DEADLOCK_RETRY" : errno === 1205 ? "LOCK_WAIT_RETRY" : "SQL_ERROR_HELD",
+        ),
+      );
+      assert.equal(
+        (await queryRows(f.db, "SELECT name FROM egghead_User WHERE id='target'"))[0]?.["name"],
+        "Synthetic",
+      );
+      assert.equal(
+        (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='clean'"))[0]?.["n"],
+        0,
+      );
+      const bytes = await readFile(path.join(f.dir, "apply.jsonl.readback-sealed"), "utf8");
+      const source = await readFile(f.sourcePath, "utf8");
+      const out = path.join(f.dir, "retry-resume.jsonl");
+      assert.equal(
+        await runCli(
+          [
+            "--readback-only",
+            path.join(f.dir, "apply.jsonl.readback-sealed"),
+            "--readback-sha",
+            sha(bytes),
+            "--source-proof",
+            f.sourcePath,
+            "--source-sha",
+            sha(source),
+            "--out",
+            out,
+          ],
+          f.env,
+          { http: f.http, emit: f.emit },
+        ),
+        2,
+      );
+      const resumed = await readFile(out, "utf8");
+      assert.ok(resumed.includes('"remainingDeleteUsers":1'));
+      assert.ok(!resumed.includes("clean_readback") && !resumed.includes("destroyAfter"));
+    }),
+  ));
+void test("round9 dry projects against a fresh writer window and seals a fixed limited batch", async () =>
+  fixture(async (f) => {
+    await addCleanSubject(f);
+    await refreshEvidence(f);
+    const refused = path.join(f.dir, "short.json");
+    assert.equal(
+      await runCli([...f.args, "--writer-window-ms", "1", "--out", refused], f.env, {
+        http: f.http,
+        emit: f.emit,
+      }),
+      2,
+    );
+    assert.ok((await readFile(refused, "utf8")).includes("window-refused"));
+    await f.dry(["--max-delete-users", "1"]);
+    assert.equal((await receiptData(f.out)).expectedDeleteCount, 1);
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: f.http, emit: f.emit }), 0);
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id<>'erased'"))[0]?.["n"],
+      1,
+    );
+  }));
+void test("round9 slow apply journals a vanished sealed target and validates candidate commitment", async () =>
+  fixture(async (f) => {
+    await addCleanSubject(f);
+    await refreshEvidence(f);
+    await f.dry();
+    await f.db.query("DELETE FROM egghead_User WHERE id='clean'");
+    await refreshEvidence(f);
+    const apply = await f.applyArgs();
+    assert.equal(
+      await runCli(apply.argv, f.env, {
+        http: f.http,
+        emit: f.emit,
+        readBudgetMs: 1000,
+        beforeRead: async (phase, id, db) => {
+          if (phase === "initial" && id === "target") await db.query("SELECT SLEEP(1.05)");
+        },
+      }),
+      2,
+    );
+    const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
+    assert.ok(journal.includes('"event":"vanished"'));
+    assert.ok(journal.includes(keyed("clean", key).slice(0, 16)));
+    assert.ok(journal.includes("pinnedCandidateSha256"));
+  }));
+void test("round9 a genuine InnoDB lock wait timeout holds only its user", async () =>
+  fixture(async (f) => {
+    await addCleanSubject(f);
+    await refreshEvidence(f);
+    await f.dry();
+    const apply = await f.applyArgs();
+    try {
+      assert.equal(
+        await runCli(apply.argv, f.env, {
+          http: f.http,
+          emit: f.emit,
+          beforeTransaction: async (candidate, db) => {
+            if (candidate.id === "target") {
+              await db.query("SET SESSION innodb_lock_wait_timeout=1");
+              await f.db.beginTransaction();
+              await f.db.query("SELECT id FROM egghead_User WHERE id='target' FOR UPDATE");
+            }
+          },
+        }),
+        2,
+      );
+    } finally {
+      await f.db.rollback();
+    }
+    const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
+    assert.ok(journal.includes("LOCK_WAIT_RETRY"));
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='clean'"))[0]?.["n"],
+      0,
+    );
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+      1,
+    );
+  }));
+void test("round9 a fresh per-user Stripe timeout holds that user and final billing re-reads retry holds", async () =>
+  fixture(async (f) => {
+    await addCleanSubject(f);
+    await refreshEvidence(f);
+    await f.dry();
+    const apply = await f.applyArgs();
+    let fresh = false,
+      thrown = false,
+      afterTimeout = 0;
+    const timeoutHttp: typeof fetch = async (request, init) => {
+      const u = new URL(request instanceof Request ? request.url : request);
+      if (
+        fresh &&
+        u.pathname === "/v1/customers/search" &&
+        u.searchParams.get("query")?.includes("erase@example.invalid")
+      ) {
+        if (!thrown) {
+          thrown = true;
+          throw new DOMException("fixture timeout", "TimeoutError");
+        }
+        afterTimeout++;
+      }
+      return f.http(request, init);
+    };
+    assert.equal(
+      await runCli(apply.argv, f.env, {
+        http: timeoutHttp,
+        emit: f.emit,
+        beforeRead: async (phase) => {
+          if (phase === "preflight") fresh = true;
+        },
+      }),
+      2,
+    );
+    assert.ok(thrown);
+    assert.ok(afterTimeout >= 1, "final held billing re-read the timed-out target");
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id<>'erased'"))[0]?.["n"],
+      1,
+    );
+    const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
+    assert.ok(journal.includes("STRIPE_READ_TIMEOUT") && !journal.includes("clean_readback"));
+  }));
+void test("round9 apply validates dry candidateSha256 against authenticated sealed targets", async () =>
+  fixture(async (f) => {
+    await f.dry();
+    const receipt = z
+      .record(z.string(), z.unknown())
+      .parse(JSON.parse(await readFile(f.out, "utf8")));
+    receipt["candidateSha256"] = sha("wrong candidates");
+    const bytes = JSON.stringify(receipt) + "\n";
+    await writeFile(f.out, bytes);
+    const original = z
+      .object({
+        targets: z.array(z.object({ id: z.string(), hmac: z.string(), group: z.string() })),
+      })
+      .parse(openPlan(await readFile(`${f.out}.sealed-plan`, "utf8"), key));
+    await writeFile(
+      `${f.out}.sealed-plan`,
+      sealPlan({ receiptSha256: sha(bytes), targets: original.targets }, key),
+    );
+    const apply = await f.applyArgs();
+    await assert.rejects(
+      runCli(apply.argv, f.env, { http: f.http, emit: f.emit }),
+      /PINNED_CANDIDATE_SHA_MISMATCH/,
+    );
+  }));

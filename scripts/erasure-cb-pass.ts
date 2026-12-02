@@ -4,6 +4,8 @@ import { readFile, writeFile } from "node:fs/promises";
 import { openSync, writeSync, fsyncSync, closeSync } from "node:fs";
 import { basename } from "node:path";
 import { lookupIndexes, foreignKeys, orderChanges } from "./erasure-cb-schema";
+import { checkCascades, checkWriteConstraints } from "./erasure-cb-constraints";
+import { rediscoveryFindings } from "./erasure-cb-rediscovery";
 import { verifySentinelGuard } from "./erasure-cb-guard";
 import { readbackSchema, anchorsOnly, finishReadback } from "./erasure-cb-readback";
 import { parseArgs } from "node:util";
@@ -20,7 +22,6 @@ import {
   date,
   TOMBSTONE,
   retainedWriterPolicies,
-  policyTables,
   type Candidate,
   type Match,
   type Column,
@@ -79,7 +80,10 @@ const groupSchema = z.enum([
   "charged after erasure",
 ]);
 const receiptSchema = z.object({
-  version: z.literal(8),
+  version: z.literal(9),
+  candidateSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  maxDeleteUsers: z.number().int().positive().nullable(),
+  writerWindowMs: z.number().int().positive(),
   maxLockRoundTrips: z.number().int().positive(),
   mode: z.literal("dry-run"),
   asOf: z.iso.datetime(),
@@ -409,7 +413,9 @@ export async function runCli(
     options: {
       apply: { type: "boolean", default: false },
       "sentinel-guard-live": { type: "string" },
-      "grant-writer-paused": { type: "boolean", default: false },
+      "grant-writer-paused": { type: "string" },
+      "writer-window-ms": { type: "string" },
+      "max-delete-users": { type: "string" },
       "readback-only": { type: "string" },
       "readback-sha": { type: "string" },
       receipt: { type: "string" },
@@ -431,7 +437,7 @@ export async function runCli(
   if (args.apply && env["EGGHEAD_ERASURE_OPERATOR"] !== "Lockjaw")
     refuse("LOCKJAW_OPERATOR_REQUIRED");
   if (args.apply && args["readback-only"]) refuse("READBACK_ONLY_NOT_APPLY");
-  if (args.apply && !args["grant-writer-paused"])
+  if (args.apply && !/^[A-Za-z0-9][A-Za-z0-9:._/-]{7,199}$/.test(args["grant-writer-paused"] ?? ""))
     refuse("GRANT_WRITER_PAUSED_ATTESTATION_REQUIRED");
   const sentinelGuardLive = args.apply
     ? await verifySentinelGuard(args["sentinel-guard-live"], deps.repoDir)
@@ -471,6 +477,31 @@ export async function runCli(
       )
     : null;
   if (sealed && sealed.receiptSha256 !== sha(pinnedBytes)) refuse("SEALED_PLAN_RECEIPT_MISMATCH");
+  if (
+    sealed &&
+    pinned &&
+    sha(
+      JSON.stringify({
+        version: 2,
+        hmacs: [...new Set(sealed.targets.map((target) => target.hmac))].toSorted(),
+      }) + "\n",
+    ) !== pinned.candidateSha256
+  )
+    refuse("PINNED_CANDIDATE_SHA_MISMATCH");
+  const maxDeleteUsers = args["max-delete-users"]
+    ? z.coerce.number().int().positive().parse(args["max-delete-users"])
+    : (pinned?.maxDeleteUsers ?? null);
+  const writerWindowMs = z.coerce
+    .number()
+    .int()
+    .positive()
+    .max(3600000)
+    .parse(args["writer-window-ms"] ?? pinned?.writerWindowMs ?? 3600000);
+  if (
+    pinned &&
+    (maxDeleteUsers !== pinned.maxDeleteUsers || writerWindowMs !== pinned.writerWindowMs)
+  )
+    refuse("PINNED_BATCH_OR_WINDOW_CHANGED");
   if (pinned && pinned.source !== source) refuse("SOURCE_MISMATCH");
   const railsBytes = args["rails-evidence"]
     ? await pinnedFile(args["rails-evidence"], args["rails-sha"], "RAILS_EVIDENCE_PIN_REQUIRED")
@@ -594,6 +625,15 @@ export async function runCli(
         hmacs: [...new Set([...discovery.matches.values()].map((m) => m.hmac))].toSorted(),
       }) + "\n";
     const candidateSha = sha(candidateBytes);
+    if (
+      sealed &&
+      [...discovery.matches].some(
+        ([id, match]) =>
+          !sealed.targets.some((target) => target.id === id && target.hmac === match.hmac),
+      )
+    )
+      refuse("CANDIDATE_SET_WIDENED");
+    const vanished = sealed?.targets.filter((target) => !discovery.matches.has(target.id)) ?? [];
     if (!args.apply) {
       await writeFile(`${out}.candidates.json`, candidateBytes, { mode: 0o600, flag: "wx" });
       await writeFile(`${out}.live-schema.sql`, ddl, { mode: 0o600, flag: "wx" });
@@ -796,6 +836,20 @@ export async function runCli(
         candidate.blockers.push("TRANSACTION_READ_BUDGET_EXCEEDED");
         if (candidate.group === "delete") candidate.group = "held: unresolved coverage";
       }
+    if (maxDeleteUsers !== null) {
+      let selected = 0;
+      for (const candidate of plan.candidates)
+        if (candidate.group === "delete" && ++selected > maxDeleteUsers) {
+          candidate.group = "held: unresolved coverage";
+          candidate.blockers.push("BATCH_DEFERRED");
+        }
+    }
+    for (const candidate of plan.candidates.filter((c) => c.group === "delete"))
+      orderChanges(candidate.changes, dependencies);
+    checkCascades(
+      plan.candidates.filter((c) => c.group === "delete").flatMap((c) => c.changes),
+      dependencies,
+    );
     const auxiliarySentinel =
       needsSentinel(plan.candidates.filter((candidate) => candidate.group === "delete")) ||
       (pinned !== null && pinned.auxiliarySentinel !== "not-needed")
@@ -806,24 +860,32 @@ export async function runCli(
       plan.blockers.push("SENTINEL_COLLISION");
     }
     if (pinned && auxiliarySentinel !== pinned.auxiliarySentinel) refuse("SENTINEL_STATE_DRIFT");
+    await checkWriteConstraints(
+      db,
+      plan.candidates.filter((c) => c.group === "delete").flatMap((c) => c.changes),
+      auxiliarySentinel === "absent",
+    );
     const baseReceipt = publicReceipt({ plan, key, source, schema, asOf });
-    const projectedApplyMs =
-      scannedMs +
-      plan.candidates
-        .filter((candidate) => candidate.group === "delete")
-        .reduce(
-          (sum, candidate) =>
-            sum +
-            19500 +
-            10000 +
-            2 * (guestLedger.customerReadMs.get(candidate.id) ?? 0) +
-            2 * guestLedger.maxPageMs,
-          0,
-        );
-    const availableWindowMs =
-      Math.min(Date.parse(sourceProof.expiresAt), Date.parse(sourceProof.verifiedAt) + 3600000) -
-      Date.now();
+    const remainingApplyMs = plan.candidates
+      .filter((candidate) => candidate.group === "delete")
+      .reduce(
+        (sum, candidate) =>
+          sum +
+          19500 +
+          10000 +
+          2 * (guestLedger.customerReadMs.get(candidate.id) ?? 0) +
+          2 * guestLedger.maxPageMs,
+        0,
+      );
+    const projectedApplyMs = (args.apply ? 0 : scannedMs) + remainingApplyMs;
+    const availableWindowMs = args.apply
+      ? Math.min(Date.parse(sourceProof.expiresAt), Date.parse(sourceProof.verifiedAt) + 3600000) -
+        Date.now()
+      : writerWindowMs;
     const fullReceipt = {
+      remainingApplyMs,
+      maxDeleteUsers,
+      writerWindowMs,
       projectedApplyMs,
       availableWindowMs,
       ...baseReceipt,
@@ -839,9 +901,9 @@ export async function runCli(
             }
           : {}),
       },
-      version: 8,
+      version: 9,
       sentinelGuardLive,
-      grantWriterPaused: args["grant-writer-paused"],
+      grantWriterPauseReference: args["grant-writer-paused"] ?? null,
       unindexedLookups,
       foreignKeys: dependencies,
       supportFaults: faults,
@@ -1016,7 +1078,7 @@ export async function runCli(
     if (newest === null) refuse("PRODUCTION_LIVENESS_UNKNOWN");
     checkBackup(backup, sourceProof, now, newest);
     if (
-      projectedApplyMs >
+      remainingApplyMs >
       Math.min(availableWindowMs, Date.parse(backup.verifiedAt) + 3600000 - Date.now())
     )
       refuse("APPLY_WINDOW_PROJECTION_EXCEEDED");
@@ -1060,13 +1122,18 @@ export async function runCli(
     journalOpened = true;
     await journal({
       event: "apply_started",
+      approvedDeleteSubjects: sealed.targets
+        .filter((target) => target.group === "delete")
+        .map((target) => keyed(target.id, key).slice(0, 16)),
+      pinnedCandidateSha256: pinned.candidateSha256,
+      candidateSha256: candidateSha,
       discoveryMs: scannedMs,
       stripeMs,
       projectedApplyMs,
       guestCursorSeconds:
         guestLedger.state.kind === "ready" ? guestLedger.state.cursorSeconds : null,
       sentinelGuardLive,
-      grantWriterPaused: args["grant-writer-paused"],
+      grantWriterPauseReference: args["grant-writer-paused"],
       supportFaults: faults,
       deferredReadSubjects: slowSubjects.size,
       groups: publicReceipt({ plan, key, source, schema, asOf }).groups,
@@ -1081,6 +1148,14 @@ export async function runCli(
       erasureAuthoritySha256: railsFile.erasureAuthoritySha256,
       destroyPolicy: backup.destroyPolicy,
     });
+    await sequence(vanished, (target) =>
+      journal({
+        event: "vanished",
+        subject: keyed(target.id, key).slice(0, 16),
+        prefix: target.hmac.slice(0, 16),
+        cleanupAuthorized: false,
+      }),
+    );
     await sequence([...slowSubjects], (id) =>
       journal({
         event: "user_held",
@@ -1101,6 +1176,8 @@ export async function runCli(
           const freshStripeStarted = monotonicNow();
           const freshStripe = await readStripe({ ...stripeInput, identities: [identity] });
           const freshStripeMs = monotonicNow() - freshStripeStarted;
+          if (freshStripe.get(candidate.id)?.coverageGaps?.includes("STRIPE_READ_TIMEOUT"))
+            refuse("STRIPE_READ_TIMEOUT");
           if (deps.beforeTransaction) await deps.beforeTransaction(candidate, db);
           checkSource(sourceProof, raw, key, true, Date.now());
           checkBackup(backup, sourceProof, Date.now(), newest);
@@ -1208,15 +1285,35 @@ export async function runCli(
               emit({ event: "rollback_failed", code, prefix: candidate.hmac.slice(0, 16) });
             }
           }
-          if (code === "IO_ER_LOCK_DEADLOCK" && state === "open" && rollbackAcknowledged) {
+          const lockRetry = ["IO_ER_LOCK_DEADLOCK", "IO_ER_LOCK_WAIT_TIMEOUT"].includes(code);
+          const sqlError =
+            typeof error === "object" &&
+            error !== null &&
+            "errno" in error &&
+            typeof error.errno === "number";
+          const localTimeout = code === "STRIPE_READ_TIMEOUT" || isReadBudgetError(error);
+          if (
+            (lockRetry || sqlError || localTimeout) &&
+            (state === "open" || state === "not-started") &&
+            rollbackAcknowledged
+          ) {
             retrySubjects.add(candidate.id);
             deleteIds.delete(candidate.id);
             candidate.group = "held: unresolved coverage";
-            candidate.blockers.push("DEADLOCK_RETRY");
+            const heldCode =
+              code === "IO_ER_LOCK_DEADLOCK"
+                ? "DEADLOCK_RETRY"
+                : code === "IO_ER_LOCK_WAIT_TIMEOUT"
+                  ? "LOCK_WAIT_RETRY"
+                  : localTimeout
+                    ? code
+                    : "SQL_ERROR_HELD";
+            candidate.blockers.push(heldCode);
             await journal({
               event: "user_held",
               classification: "retry",
-              code: "DEADLOCK_RETRY",
+              code: heldCode,
+              cause: code,
               subject: keyed(candidate.id, key).slice(0, 16),
               rollbackAcknowledged: true,
             });
@@ -1268,40 +1365,14 @@ export async function runCli(
           hmac: candidate.hmac,
         })),
       });
-      const leftovers = remaining.hits.filter(
-        (hit) => hit.kind === "email" && deletedHashes.has(hit.hmac),
-      );
-      const userIdLeftovers = remaining.hits.filter(
-        (hit) =>
-          hit.kind === "user-reference" &&
-          policyTables.has(hit.table) &&
-          deletedHashes.has(hit.hmac),
-      );
-      const writerPersonalHits = remaining.hits.filter(
-        (hit) =>
-          retainedWriterPolicies.has(hit.table) &&
-          (hit.kind === "email" || hit.kind === "user-reference") &&
-          deletedHashes.has(hit.hmac),
-      );
+      const finalFindings = rediscoveryFindings(remaining, deletedHashes);
       await journal({
         event: "rediscovery",
         scanMs: monotonicNow() - rediscoveryStarted,
-        remainingEmailHits: leftovers.length,
-        remainingUserIdHits: userIdLeftovers.length,
-        remainingWriterPersonalHits: writerPersonalHits.length,
-        scanBlockers: remaining.blockers.length,
-        remainingIdentityMatches: [...remaining.matches.values()].filter((match) =>
-          deletedHashes.has(match.hmac),
-        ).length,
+        ...finalFindings,
       });
-      if (
-        remaining.blockers.length ||
-        leftovers.length ||
-        writerPersonalHits.length ||
-        userIdLeftovers.length ||
-        [...remaining.matches.values()].some((match) => deletedHashes.has(match.hmac))
-      )
-        refuse("FINAL_SUPPRESSION_REDISCOVERY_FAILED");
+      if (finalFindings.unresolved) refuse("FINAL_SUPPRESSION_REDISCOVERY_FAILED");
+
       await sequence([...targetById], async ([id, before]) => {
         if (deleteIds.has(id)) return;
         const match = discovery.matches.get(id);
@@ -1338,7 +1409,11 @@ export async function runCli(
           (auxiliarySentinel === "absent" && needsSentinel(deletePlan.candidates) ? 1 : 0)
       )
         refuse("SENTINEL_WRITE_COUNT_DRIFT");
-      const heldIds = new Set(sealed.targets.filter((t) => t.group !== "delete").map((t) => t.id));
+      const heldIds = new Set([
+        ...sealed.targets.filter((t) => t.group !== "delete").map((t) => t.id),
+        ...slowSubjects,
+        ...retrySubjects,
+      ]);
       const heldStripe = await readStripe({
         ...stripeInput,
         identities: identities.filter((i) => heldIds.has(i.id)),
@@ -1348,7 +1423,9 @@ export async function runCli(
         return null;
       });
       await sequence(
-        pinned.targets.filter((t) => t.group !== "delete"),
+        pinned.targets.filter((t) =>
+          [...heldIds].some((id) => keyed(id, key).slice(0, 16) === t.subject),
+        ),
         async (held) => {
           const latest = heldStripe
             ? [...heldStripe].find(([id]) => keyed(id, key).slice(0, 16) === held.subject)?.[1]
@@ -1361,9 +1438,14 @@ export async function runCli(
             });
         },
       );
-      if (readbackPending.size || slowSubjects.size || retrySubjects.size) {
+      if (readbackPending.size || slowSubjects.size || retrySubjects.size || vanished.length) {
         const saved = readbackSchema.parse({
-          kind: "readback-v1",
+          kind: "readback-v2",
+          journal: (await readFile(out, "utf8"))
+            .trim()
+            .split("\n")
+            .map((line) => JSON.parse(line)),
+          grantWriterPauseReference: args["grant-writer-paused"],
           source,
           schema,
           receiptSha: sha(pinnedBytes),

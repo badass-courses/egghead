@@ -2,7 +2,6 @@ import { suppressionHmac, normalizeSuppressionEmail } from "@egghead/core/erasur
 import { z } from "zod";
 import { performance } from "node:perf_hooks";
 import {
-  identityColumn,
   isOwnedTable,
   retainedWriterPolicies,
   policyTables,
@@ -43,7 +42,8 @@ export type Discovery = {
   userBlockers: Map<string, string[]>;
   scannedRows: number;
 };
-const textType = (c: Column) => /char|text|json|enum/.test(c.dataType);
+const binaryType = (c: Column) => /blob|binary/.test(c.dataType);
+const textType = (c: Column) => /char|text|json|enum/.test(c.dataType) || binaryType(c);
 const primary = (columns: Column[], table: string) =>
   columns.filter((c) => c.table === table && c.primary).map((c) => c.column);
 export async function walk(input: {
@@ -55,6 +55,7 @@ export async function walk(input: {
   values?: Cell[];
   lock?: boolean;
   deadlineAt?: number;
+  decodeBinary?: boolean;
   page: (rows: Row[]) => Promise<void>;
 }) {
   const keys = primary(input.columns, input.table);
@@ -69,7 +70,7 @@ export async function walk(input: {
     }
     const rows = await queryRows(
       input.db,
-      `SELECT ${selected.map(identifier).join(",")} FROM ${identifier(input.table)} WHERE ${where.join(" AND ")} ORDER BY ${keys.map(identifier).join(",")} LIMIT 250${input.lock ? " FOR UPDATE" : ""}`,
+      `SELECT ${selected.map((name) => (input.decodeBinary && input.columns.some((c) => c.table === input.table && c.column === name && binaryType(c) && !c.primary) ? `CONVERT(${identifier(name)} USING utf8mb4) AS ${identifier(name)}` : identifier(name))).join(",")} FROM ${identifier(input.table)} WHERE ${where.join(" AND ")} ORDER BY ${keys.map(identifier).join(",")} LIMIT 250${input.lock ? " FOR UPDATE" : ""}`,
       values,
       deadlineTimeout(input.deadlineAt, "TRANSACTION_READ_BUDGET_EXCEEDED"),
     );
@@ -168,6 +169,7 @@ export async function discover(
       table,
       columns,
       select,
+      decodeBinary: true,
       page: async (rows) => {
         result.scannedRows += rows.length;
         await sequence(rows, async (row) => {
@@ -399,7 +401,8 @@ export async function targeted(input: {
   data["egghead_User"] = [];
   await read("egghead_ErasureSuppression", "hmac", [match.hmac]);
   await read("egghead_User", "id", [id]);
-  // Match the grant writer: financial ownership locks precede grant locks.
+  // Direct user-owned customer rows precede grants. Financial edge expansion follows later;
+  // this is not global mapping-first ordering and requires external writer/DDL quiet.
   await read("egghead_MerchantCustomer", "userId", [id]);
   await sequence(
     [...policyTables].filter((table) => table !== "egghead_User"),
@@ -539,27 +542,4 @@ export function findingsFor(discovery: Discovery) {
     }
   }
   return result;
-}
-export function schemaIdentityFindings(columns: Column[]) {
-  const known = new Set([
-    ...userColumns,
-    "email",
-    "inviteEmail",
-    "acceptedEmail",
-    "merchantCustomerId",
-    "emailListSubscriberId",
-    "respondentKey",
-    "legacyRailsUserId",
-    "legacyContactId",
-    "createdByOrganizationMembershipId",
-  ]);
-  return columns
-    .filter(
-      (c) =>
-        identityColumn(c.column) &&
-        !retainedWriterPolicies.has(c.table) &&
-        c.table !== "egghead_ErasureSuppression" &&
-        (!policyTables.has(c.table) || !known.has(c.column)),
-    )
-    .map((c) => `UNMAPPED_IDENTITY_COLUMN:${c.table}.${c.column}`);
 }

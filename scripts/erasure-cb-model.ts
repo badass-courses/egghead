@@ -839,7 +839,8 @@ export function resolveHolds(plan: { candidates: Candidate[]; blockers: string[]
     candidates: candidates.toSorted(
       (a, b) => a.hmac.localeCompare(b.hmac) || a.id.localeCompare(b.id),
     ),
-    blockers: [],
+    // Global coverage failures remain visible, not an always-empty receipt field.
+    blockers: [...new Set(blockers)].toSorted(),
   };
 }
 

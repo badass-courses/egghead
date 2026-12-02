@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { rediscoveryFindings } from "./erasure-cb-rediscovery";
 import { scalar, keyed, type Snapshot, type Match } from "./erasure-cb-model";
 import {
   queryRows,
@@ -15,7 +16,15 @@ import { sequence } from "./erasure-cb-sequence";
 const row = z.record(z.string(), scalar),
   snapshot = z.record(z.string(), z.array(row));
 export const readbackSchema = z.object({
-  kind: z.literal("readback-v1"),
+  kind: z.literal("readback-v2"),
+  grantWriterPauseReference: z.string(),
+  journal: z.array(
+    z.object({
+      event: z.string(),
+      subject: z.string().optional(),
+      approvedDeleteSubjects: z.array(z.string()).optional(),
+    }),
+  ),
   source: z.string(),
   schema: z.string(),
   receiptSha: z.string(),
@@ -53,6 +62,20 @@ export async function finishReadback(input: {
   const { plan, key, journal } = input;
   if (plan.source !== input.source || plan.schema !== input.schema)
     refuse("READBACK_SOURCE_OR_SCHEMA_CHANGED");
+  const starts = plan.journal.filter((event) => event.event === "apply_started");
+  const approvedSubjects = starts[0]?.approvedDeleteSubjects;
+  if (starts.length !== 1 || !approvedSubjects) refuse("READBACK_JOURNAL_INCOMPLETE");
+  const approved = new Set(approvedSubjects);
+  const committed = new Set(
+    plan.journal.filter((event) => event.event === "user_committed").map((event) => event.subject),
+  );
+  if (
+    [...committed].some((subject) => !subject || !approved.has(subject)) ||
+    committed.size !== plan.deleted.length ||
+    plan.deleted.some((candidate) => !committed.has(keyed(candidate.id, key).slice(0, 16)))
+  )
+    refuse("READBACK_JOURNAL_INCOMPLETE");
+  const remainingDeleteUsers = [...approved].filter((subject) => !committed.has(subject)).length;
   const columns = await inventory(input.getDb());
   const pending = new Set<string>();
   await sequence(plan.deleted, async (candidate) => {
@@ -84,20 +107,9 @@ export async function finishReadback(input: {
     requiredSubjects: plan.deleted.map(({ id, hmac }) => ({ id, hmac })),
   });
   const erasedHashes = new Set(plan.deleted.map((candidate) => candidate.hmac));
-  const leftovers = remaining.hits.filter(
-    (hit) => erasedHashes.has(hit.hmac) && (hit.kind === "email" || hit.kind === "user-reference"),
-  );
-  await journal({
-    event: "rediscovery",
-    remainingPersonalHits: leftovers.length,
-    scanBlockers: remaining.blockers.length,
-  });
-  if (
-    leftovers.length ||
-    remaining.blockers.length ||
-    [...remaining.matches.values()].some((match) => erasedHashes.has(match.hmac))
-  )
-    refuse("FINAL_SUPPRESSION_REDISCOVERY_FAILED");
+  const findings = rediscoveryFindings(remaining, erasedHashes);
+  await journal({ event: "rediscovery", ...findings });
+  if (findings.unresolved) refuse("FINAL_SUPPRESSION_REDISCOVERY_FAILED");
   await sequence(plan.held, async (held) => {
     const deadlineAt = performance.now() + input.readBudget;
     try {
@@ -147,12 +159,23 @@ export async function finishReadback(input: {
       cleanupAuthorized: false,
     }),
   );
-  if (pending.size) return 2;
+
+  if (pending.size || remainingDeleteUsers) {
+    await journal({
+      event: "readback_incomplete",
+      grantWriterPauseReference: plan.grantWriterPauseReference,
+      remainingDeleteUsers,
+      pending: pending.size,
+      cleanupAuthorized: false,
+    });
+    return plan.supportFaults.length ? 4 : 2;
+  }
   await journal({
     event: "clean_readback",
     resumed: true,
-    remainingDeleteUsers: 0,
+    remainingDeleteUsers,
     sentinelGuardLive: plan.sentinelGuardLive,
+    grantWriterPauseReference: plan.grantWriterPauseReference,
     heldBillingChecked: false,
     supportFaults: plan.supportFaults,
     destroyAfter: new Date(Date.now() + 7 * 86400000).toISOString(),
