@@ -11,7 +11,15 @@ function invoice(start = previous, end = current, subscription = "sub_synthetic"
     paid: true,
     lines: {
       has_more: false,
-      data: [{ type: "subscription", subscription, proration: false, period: { start, end } }],
+      data: [
+        {
+          id: "il_embedded_synthetic",
+          type: "subscription",
+          subscription,
+          proration: false,
+          period: { start, end },
+        },
+      ],
     },
   };
 }
@@ -34,10 +42,11 @@ describe("provider team period lineage", () => {
     expect(url.searchParams.get("subscription")).toBe("sub_synthetic");
     expect(init).toMatchObject({ method: "GET", redirect: "error", cache: "no-store" });
     expect(init?.body).toBeUndefined();
+    expect(new Headers(init?.headers).get("Stripe-Version")).toBe("2024-06-20");
     await read("sub_synthetic", current);
     expect(request).toHaveBeenCalledTimes(1);
   });
-  it("paginates lazily to find the actual previous period", async () => {
+  it("inspects the full bounded invoice history to prove the previous period", async () => {
     const request = vi
       .fn<typeof fetch>()
       .mockResolvedValueOnce(response([invoice(current, current + 86400)], true))
@@ -53,15 +62,11 @@ describe("provider team period lineage", () => {
       await createTeamPeriodReader("synthetic", async () => response([]))("sub_synthetic", current),
     ).toEqual({ kind: "refused", reason: "team_period_lineage_missing" });
   });
-  it("does not use proration, mismatched subscription or incomplete lines", async () => {
+  it("does not use proration or mismatched subscriptions", async () => {
     const prorated = invoice();
     for (const line of prorated.lines.data) line.proration = true;
     await Promise.all(
-      [
-        [prorated],
-        [invoice(previous, current, "sub_other_synthetic")],
-        [{ ...invoice(), lines: { ...invoice().lines, has_more: true } }],
-      ].map(async (data) => {
+      [[prorated], [invoice(previous, current, "sub_other_synthetic")]].map(async (data) => {
         expect(
           await createTeamPeriodReader("synthetic", async () => response(data))(
             "sub_synthetic",
@@ -94,7 +99,7 @@ describe("provider team period lineage", () => {
       await createTeamPeriodReader("synthetic", async () => response())("sub_synthetic", current),
     ).toMatchObject({ kind: "proved" });
   });
-  it("pages past an incomplete invoice and checks ambiguity across pages", async () => {
+  it("pages invoice lines before later invoices and checks ambiguity across pages", async () => {
     const incomplete = {
       ...invoice(),
       id: "in_incomplete_synthetic",
@@ -103,10 +108,16 @@ describe("provider team period lineage", () => {
     const request = vi
       .fn<typeof fetch>()
       .mockResolvedValueOnce(response([incomplete], true))
+      .mockResolvedValueOnce(Response.json({ data: invoice().lines.data, has_more: false }))
       .mockResolvedValueOnce(response());
     expect(
       await createTeamPeriodReader("synthetic", request)("sub_synthetic", current),
     ).toMatchObject({ kind: "proved", previousPeriodStart: previous });
+    const lineRequest = request.mock.calls[1]?.[0];
+    if (typeof lineRequest !== "string") throw new Error("Expected literal line URL");
+    expect(lineRequest).toContain("/v1/invoices/in_incomplete_synthetic/lines?");
+    expect(lineRequest).toContain("starting_after=il_embedded_synthetic");
+    expect(request).toHaveBeenCalledTimes(3);
     const ambiguous = vi
       .fn<typeof fetch>()
       .mockResolvedValueOnce(response([invoice()], true))
@@ -124,6 +135,33 @@ describe("provider team period lineage", () => {
       await createTeamPeriodReader("synthetic", request)("sub_synthetic", current),
     ).toMatchObject({ kind: "refused", reason: "team_period_lineage_limit" });
     expect(request).toHaveBeenCalledTimes(5);
+  });
+  it("detects ambiguity in overflow invoice lines and caps endless line pages", async () => {
+    const embedded = { ...invoice(), lines: { ...invoice().lines, has_more: true } };
+    const request = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(response([embedded]))
+      .mockResolvedValueOnce(
+        Response.json({ has_more: false, data: invoice(previous - 1).lines.data }),
+      );
+    expect(
+      await createTeamPeriodReader("synthetic", request)("sub_synthetic", current),
+    ).toMatchObject({ kind: "refused", reason: "team_period_lineage_ambiguous" });
+    let number = 0;
+    const endless = vi.fn<typeof fetch>(async () =>
+      number++ === 0
+        ? response([embedded])
+        : Response.json({
+            has_more: true,
+            data: invoice().lines.data.map((line) =>
+              Object.assign({}, line, { id: `il_more_${number}` }),
+            ),
+          }),
+    );
+    expect(
+      await createTeamPeriodReader("synthetic", endless)("sub_synthetic", current),
+    ).toMatchObject({ kind: "refused", reason: "team_period_lineage_limit" });
+    expect(endless).toHaveBeenCalledTimes(5);
   });
   it("does not cache failed or refused lookups", async () => {
     const request = vi

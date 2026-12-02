@@ -2,7 +2,8 @@ import { z } from "zod";
 import type { ShadowEvent } from "../shadow/projection";
 import type { ShadowStripeReader } from "../shadow/stripe-reader";
 import type { TenantCatalogue } from "../shadow/tenant";
-import { getStripeSubscriptionCurrentPeriodEnd } from "../stripe";
+import { getGrantPeriodEnd, getGrantPeriodStart } from "./provider-period";
+import type { ReplayLineageFacts } from "./replay-lineage";
 import { dispatchGrantEvent, type GrantDependencies } from "./handler";
 import type { GrantBoundary } from "./policy";
 import { MemoryGrantStore, type GrantOutcome } from "./store";
@@ -20,6 +21,7 @@ const unjudgedReasons = new Set<string>([
   "missing_boundary",
   "team_period_lineage_missing",
   "team_period_lineage_ambiguous",
+  "team_period_lineage_limit",
 ]);
 const explainedReasons = new Set<string>([
   "zero_seat_policy_unknown",
@@ -43,6 +45,7 @@ export async function replayGrantCopy(input: {
   catalogue?: TenantCatalogue;
   pauseWaivers?: PauseWaiverPolicy;
   readTeamPeriod?: TeamPeriodReader;
+  lineageFacts?: ReplayLineageFacts;
   mapping: ReadonlyMap<string, readonly string[]>;
   grants: GrantBoundary[];
   rails: RailsGrantSnapshot[];
@@ -98,8 +101,7 @@ export async function replayGrantCopy(input: {
             previousPeriodStart: row.previousPeriodStart ?? null,
           });
         if (row.reason === "team_member_outside_previous_period" && row.sourceSeats === 1) {
-          if (row.payerEvidence !== "not-owner")
-            throw new Error("Replay refused a payer or unknown owner evidence");
+          if (row.payerEvidence === "owner") throw new Error("Replay refused a proved payer");
           singleSeatRefusals.set(row.grantId, {
             subscriptionSuffix: row.subscriptionId.slice(-6),
             grantSuffix: row.grantId.slice(-6),
@@ -166,7 +168,9 @@ export async function replayGrantCopy(input: {
   await mapInOrder([...subscriptions], async (id) => {
     const raw = await input.stripe.retrieve("subscriptions", id);
     const stripe = stateSchema.parse(raw);
-    const period = getStripeSubscriptionCurrentPeriodEnd(raw);
+    const period = getGrantPeriodEnd(raw);
+    const independentStart =
+      input.lineageFacts?.previousPeriodStart(id, getGrantPeriodStart(raw)) ?? null;
     for (const source of input.mapping.get(id) ?? []) {
       for (const row of [...store.grants.values()].filter((grant) => grant.sourceId === source)) {
         const sourceRow = rails.get(source);
@@ -243,9 +247,9 @@ export async function replayGrantCopy(input: {
               : "renewal_retries_exhausted";
         else if (
           outcome?.reason === "team_member_outside_previous_period" &&
-          outcome.previousPeriodStart !== undefined &&
+          independentStart !== null &&
           before !== null &&
-          before < outcome.previousPeriodStart &&
+          before < independentStart &&
           row.expiresAt === before
         )
           reason = "team_member_outside_previous_period";

@@ -446,7 +446,7 @@ void test("team zero-quantity renewal updates only eligible source members and o
   ]);
   assert.equal(z.array(z.unknown()).parse(removed).length, 0);
 });
-void test("team lineage read failure rolls back the real claim and dates", async () => {
+void test("team lineage preflight failure creates no transaction claim or date write", async () => {
   await seedNonOwner("grant_synthetic");
   const teamStripe: ShadowStripeReader = {
     ...stripe,
@@ -481,6 +481,64 @@ void test("team lineage read failure rolls back the real claim and dates", async
       now * 1000,
     ),
   );
+  assert.equal(await scalar("SELECT COUNT(*) AS n FROM GrantEventClaim"), 0);
+  assert.equal(await scalar("SELECT COUNT(*) AS n FROM GrantEventReceipt"), 0);
+  assert.equal(
+    await scalar("SELECT UNIX_TIMESTAMP(expiresAt) + 0 AS n FROM egghead_Entitlement"),
+    now,
+  );
+});
+void test("failure after real transactional work rolls back claim and changed dates", async () => {
+  let rollbacks = 0;
+  const connect = connection();
+  const real = createMysqlGrantStore(
+    testDatabaseUrl ?? "",
+    decodeURIComponent(url.username),
+    database ?? "",
+    async () => {
+      const sql = await connect();
+      return {
+        ...sql,
+        rollback: async () => {
+          rollbacks++;
+          await sql.rollback();
+        },
+      };
+    },
+  );
+  await assert.rejects(() =>
+    dispatchGrantEvent(
+      {
+        id: "evt_inside_failed",
+        created: now,
+        type: "invoice.paid",
+        data: { object: { id: "in_synthetic", subscription: "sub_synthetic" } },
+      },
+      {
+        store: {
+          process: (id, work, prepare) =>
+            real.process(
+              id,
+              async (transaction) => {
+                const result = await work(transaction);
+                assert.ok(
+                  result.outcomes.some(
+                    (row) => row.reason === "paid_extension" && row.after === end,
+                  ),
+                );
+                throw new Error("Synthetic failure after real expiry update");
+              },
+              prepare,
+            ),
+        },
+        stripe,
+        catalogue,
+        log: () => {},
+      },
+      now * 1000,
+    ),
+  );
+  assert.equal(rollbacks, 1);
   assert.equal(await scalar("SELECT COUNT(*) AS n FROM GrantEventClaim"), 0);
   assert.equal(await scalar("SELECT COUNT(*) AS n FROM GrantEventReceipt"), 0);
   assert.equal(

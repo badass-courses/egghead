@@ -3,7 +3,7 @@ import { projectShadowEvent, type ShadowEvent } from "../shadow/projection";
 import type { ShadowStripeReader } from "../shadow/stripe-reader";
 import type { TenantCatalogue } from "../shadow/tenant";
 import type { PauseWaiverPolicy } from "./pause-waivers";
-import { getStripeSubscriptionCurrentPeriodStart } from "../stripe";
+import { getGrantPeriodStart } from "./provider-period";
 
 const reference = z.union([z.string(), z.object({ id: z.string() })]).nullish();
 const referenceId = (value: z.infer<typeof reference>) =>
@@ -82,7 +82,7 @@ export async function projectFreshGrantEvent(
   function remember(raw: unknown) {
     const parsed = details.parse(raw);
     subscriptions.set(parsed.id, parsed);
-    periodStarts.set(parsed.id, getStripeSubscriptionCurrentPeriodStart(raw));
+    periodStarts.set(parsed.id, getGrantPeriodStart(raw));
     return raw;
   }
   const reader: ShadowStripeReader = {

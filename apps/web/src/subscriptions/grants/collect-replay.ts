@@ -8,6 +8,7 @@ import { readImportedGrants, readRailsGrantMapping, snapshotMysqlOptions } from 
 import { createTeamPeriodReader } from "./team-period";
 import { planGrantMapping } from "./mapping";
 import { replayGrantCopy } from "./replay";
+import { ReplayLineageFacts } from "./replay-lineage";
 import { replayGetFetch } from "./replay-fetch";
 import { requireApprovedPauseWaivers } from "./pause-waivers";
 
@@ -137,14 +138,24 @@ export async function collectGrantReplay(env: Record<string, string | undefined>
       read(input, { ...init, signal: AbortSignal.timeout(10_000) }),
     ),
   );
+  const lineageFacts = new ReplayLineageFacts();
   const proof = await replayGrantCopy({
     events,
     stripe,
     mapping: plan.mapping,
     pauseWaivers,
-    readTeamPeriod: createTeamPeriodReader(key, (input, init) =>
-      read(input, { ...init, signal: AbortSignal.timeout(10_000) }),
-    ),
+    lineageFacts,
+    readTeamPeriod: createTeamPeriodReader(key, async (input, init) => {
+      const response = await read(input, { ...init, signal: AbortSignal.timeout(10_000) });
+      if (response.ok)
+        lineageFacts.record(
+          new URL(
+            typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+          ),
+          await response.clone().json(),
+        );
+      return response;
+    }),
     grants,
     rails,
     now: Date.now(),

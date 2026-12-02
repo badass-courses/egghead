@@ -31,6 +31,7 @@ const row: GrantBoundary = {
 };
 const roster = {
   hasLiveMembers: true,
+  team: true,
   period: { kind: "proved" as const, previousPeriodStart: previousStart },
 };
 const paid = { kind: "paid" as const, invoiceId: "in_synthetic", invoiceStatus: "paid" as const };
@@ -79,16 +80,34 @@ describe("CB-owned team roster boundaries", () => {
       decide({ ...row, organizationGrant: true }, { ...subscription, seats: 0 }),
     ).toMatchObject({ action: "update", expiresAt: end });
   });
-  it.each(["owner", "unknown"] as const)(
-    "never denies a stale payer or missing owner proof (%s)",
-    (payerEvidence) => {
-      expect(decide({ ...row, payerEvidence, expiresAt: previousStart - 1 })).toMatchObject({
-        action: "update",
-        expiresAt: end,
-      });
-    },
-  );
-  it("missing period lineage refuses a known non-owner, never the payer or absent owner proof", () => {
+  it.each(["owner"] as const)("never denies a stale proved payer (%s)", (payerEvidence) => {
+    expect(decide({ ...row, payerEvidence, expiresAt: previousStart - 1 })).toMatchObject({
+      action: "update",
+      expiresAt: end,
+    });
+  });
+  it("unknown payer proof on a team row obeys the same age cutoff", () => {
+    expect(
+      decide({ ...row, payerEvidence: "unknown", expiresAt: previousStart - 1 }),
+    ).toMatchObject({ action: "skip", reason: "team_member_outside_previous_period" });
+    expect(
+      decideGrantBoundary({
+        eventType: "invoice.paid",
+        subscription: { ...subscription, seats: 1 },
+        grant: {
+          ...row,
+          teamBilling: false,
+          payerEvidence: "unknown",
+          expiresAt: previousStart - 1,
+        },
+        evidence: paid,
+        endedAt: null,
+        now,
+        roster: { ...roster, team: false },
+      }),
+    ).toMatchObject({ action: "update", expiresAt: end });
+  });
+  it("missing lineage refuses known non-owner and unknown team proof, never proved payer", () => {
     for (const payerEvidence of ["owner", "unknown", "not-owner"] as const) {
       const result = decideGrantBoundary({
         eventType: "invoice.paid",
@@ -99,11 +118,12 @@ describe("CB-owned team roster boundaries", () => {
         now,
         roster: {
           hasLiveMembers: true,
+          team: true,
           period: { kind: "refused", reason: "team_period_lineage_missing" },
         },
       });
       expect(result).toMatchObject(
-        payerEvidence === "not-owner"
+        payerEvidence !== "owner"
           ? { action: "skip", reason: "team_period_lineage_missing" }
           : { action: "update", expiresAt: end },
       );

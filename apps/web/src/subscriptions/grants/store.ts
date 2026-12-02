@@ -53,6 +53,10 @@ export interface GrantTransaction {
   lockGrants(sourceIds: string[]): Promise<Map<string, GrantBoundary[]>>;
   update(grant: GrantBoundary, expiresAt: number): Promise<void>;
 }
+export interface GrantPreparation {
+  mappings(subscriptionId: string): Promise<string[]>;
+  readGrants(sourceIds: string[]): Promise<Map<string, GrantBoundary[]>>;
+}
 export interface GrantStore {
   /** Claim INSERT, updates and receipt INSERT share ONE transaction. A committed
    * claim implies a committed receipt; crash/failure rolls all of them back.
@@ -60,7 +64,7 @@ export interface GrantStore {
   process(
     eventId: string,
     work: (transaction: GrantTransaction) => Promise<GrantReceipt>,
-    prepare?: () => Promise<void>,
+    prepare?: (read: GrantPreparation) => Promise<void>,
   ): Promise<{ status: "duplicate" } | { status: "complete"; receipt: GrantReceipt }>;
 }
 
@@ -78,11 +82,22 @@ export class MemoryGrantStore implements GrantStore {
   process(
     eventId: string,
     work: (transaction: GrantTransaction) => Promise<GrantReceipt>,
-    prepare?: () => Promise<void>,
+    prepare?: (read: GrantPreparation) => Promise<void>,
   ) {
     const result = this.tail.then(async () => {
       if (this.receipts.has(eventId)) return { status: "duplicate" as const };
-      await prepare?.();
+      await prepare?.({
+        mappings: async (id) => [...(this.mapping.get(id) ?? [])],
+        readGrants: async (sources) =>
+          new Map(
+            sources.map((source) => [
+              source,
+              [...this.grants.values()]
+                .filter((row) => row.sourceId === source)
+                .map((row) => Object.assign({}, row)),
+            ]),
+          ),
+      });
       const copy = new Map([...this.grants].map(([id, grant]) => [id, { ...grant }]));
       const locked = new Map<string, GrantBoundary>();
       const receipt = await work({

@@ -4,7 +4,7 @@ import type { PaidEvidence } from "./projection";
 import type { TeamPeriodEvidence } from "./team-period";
 import type { PayerEvidence } from "./payer-evidence";
 
-export type GrantRoster = { hasLiveMembers: boolean; period: TeamPeriodEvidence };
+export type GrantRoster = { hasLiveMembers: boolean; team: boolean; period: TeamPeriodEvidence };
 
 export const IMPORTED_GRANT_SOURCE = "rails_account_subscription";
 export const GRANT_WRITER_FLAG = "EGGHEAD_GRANT_WRITER_ENABLED";
@@ -114,7 +114,10 @@ export function decideGrantBoundary(input: {
           ? "renewal_not_collecting"
           : "paid_evidence_missing",
     };
-  if (!grant.organizationGrant && grant.payerEvidence === "not-owner") {
+  if (
+    !grant.organizationGrant &&
+    (grant.payerEvidence === "not-owner" || (grant.payerEvidence !== "owner" && input.roster.team))
+  ) {
     if (input.roster.period.kind === "refused")
       return { action: "skip", reason: input.roster.period.reason };
     if (grant.expiresAt < input.roster.period.previousPeriodStart)

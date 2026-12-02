@@ -21,17 +21,24 @@ const mappings = z.tuple([
 const receiptRows = z.tuple([z.array(z.object({ stripeEventId: z.string() })), z.unknown()]);
 const changed = z.tuple([z.object({ affectedRows: z.number().int() }), z.unknown()]);
 const date = z.date().nullable();
-const rows = z.tuple([
+const grantRow = z.object({
+  id: z.string(),
+  sourceId: z.string(),
+  userId: z.string().nullable(),
+  organizationId: z.string().nullable(),
+  organizationMembershipId: z.string().nullable(),
+  expiresAt: date,
+  deletedAt: date,
+  metadata: z.unknown(),
+});
+const rows = z.tuple([z.array(grantRow), z.unknown()]);
+const previewRows = z.tuple([
   z.array(
-    z.object({
-      id: z.string(),
-      sourceId: z.string(),
-      userId: z.string().nullable(),
-      organizationId: z.string().nullable(),
-      organizationMembershipId: z.string().nullable(),
-      expiresAt: date,
-      deletedAt: date,
-      metadata: z.unknown(),
+    grantRow.extend({
+      membershipId: z.string().nullable(),
+      membershipUserId: z.string().nullable(),
+      membershipOrganizationId: z.string().nullable(),
+      membershipFields: z.unknown(),
     }),
   ),
   z.unknown(),
@@ -110,6 +117,7 @@ export function createMysqlGrantStore(
       try {
         const db = await connection();
         try {
+          await db.execute("SET time_zone = '+00:00'", []);
           if (prepare) {
             // Read-only duplicate probe avoids provider work on delivered events.
             // The transactional unique claim remains the authority for races.
@@ -125,9 +133,58 @@ export function createMysqlGrantStore(
                 throw new Error("Grant receipt identity mismatch");
               return { status: "duplicate" as const };
             }
-            await prepare();
+            await prepare({
+              mappings: async (id) =>
+                mappings
+                  .parse(
+                    await db.execute(
+                      "SELECT sourceId FROM GrantSubscriptionMap WHERE stripeSubscriptionId = ?",
+                      [id],
+                    ),
+                  )[0]
+                  .map((row) => row.sourceId),
+              readGrants: async (sources) => {
+                const ids = [...new Set(sources)];
+                const grouped = new Map<string, GrantBoundary[]>(ids.map((id) => [id, []]));
+                if (!ids.length) return grouped;
+                if (ids.some((id) => !/^[1-9]\d*$/.test(id)))
+                  throw new Error("Invalid preflight source id");
+                const selected = previewRows.parse(
+                  await db.execute(
+                    `SELECT e.id, e.sourceId, e.userId, e.organizationId, e.organizationMembershipId, e.expiresAt, e.deletedAt, e.metadata, m.id AS membershipId, m.userId AS membershipUserId, m.organizationId AS membershipOrganizationId, m.fields AS membershipFields FROM egghead_Entitlement e LEFT JOIN egghead_OrganizationMembership m ON m.id = e.organizationMembershipId WHERE BINARY e.sourceType = ? AND e.entitlementType = ? AND e.sourceId IN (${ids.map(() => "?").join(",")})`,
+                    [IMPORTED_GRANT_SOURCE, EGGHEAD_SUBSCRIPTION_ENTITLEMENT, ...ids],
+                  ),
+                )[0];
+                await mapInOrder(selected, async (row) => {
+                  const target = grouped.get(row.sourceId);
+                  if (!target) throw new Error("Preflight source mismatch");
+                  target.push({
+                    id: row.id,
+                    sourceId: row.sourceId,
+                    beneficiary: JSON.stringify([
+                      row.userId,
+                      row.organizationId,
+                      row.organizationMembershipId,
+                    ]),
+                    expiresAt: row.expiresAt === null ? null : row.expiresAt.getTime() / 1000,
+                    deleted: row.deletedAt !== null,
+                    organizationGrant:
+                      row.userId === null &&
+                      row.organizationMembershipId === null &&
+                      row.organizationId !== null,
+                    teamBilling: importedTeam(row.metadata),
+                    payerEvidence: await readPayerEvidence(row, async () => ({
+                      id: row.membershipId,
+                      userId: row.membershipUserId,
+                      organizationId: row.membershipOrganizationId,
+                      fields: row.membershipFields,
+                    })),
+                  });
+                });
+                return grouped;
+              },
+            });
           }
-          await db.execute("SET time_zone = '+00:00'", []);
           await db.beginTransaction();
           const startedAt = Date.now();
           try {

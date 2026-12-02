@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { mapInOrder } from "./in-order";
 
 export const MAX_TEAM_PERIOD_PAGES = 5;
 export type TeamPeriodEvidence =
@@ -17,6 +18,14 @@ export type TeamPeriodReader = (
 const reference = z.union([z.string(), z.object({ id: z.string() })]).nullish();
 const referenceId = (value: z.infer<typeof reference>) =>
   typeof value === "string" ? value : value?.id;
+const lineSchema = z.object({
+  id: z.string().optional(),
+  type: z.string(),
+  subscription: reference,
+  proration: z.boolean(),
+  period: z.object({ start: z.number().int().nonnegative(), end: z.number().int().positive() }),
+});
+const linePageSchema = z.object({ has_more: z.boolean(), data: z.array(lineSchema) });
 const pageSchema = z.object({
   has_more: z.boolean(),
   data: z.array(
@@ -27,17 +36,7 @@ const pageSchema = z.object({
       paid: z.boolean(),
       lines: z.object({
         has_more: z.boolean(),
-        data: z.array(
-          z.object({
-            type: z.string(),
-            subscription: reference,
-            proration: z.boolean(),
-            period: z.object({
-              start: z.number().int().nonnegative(),
-              end: z.number().int().positive(),
-            }),
-          }),
-        ),
+        data: z.array(lineSchema),
       }),
     }),
   ),
@@ -45,8 +44,8 @@ const pageSchema = z.object({
 
 /** Bounded GET-only preflight, before the SQL transaction. Paid historical
  * subscription lines prove the prior period, not previews, voids or calendar
- * arithmetic. Incomplete embedded invoices are skipped while later pages are
- * inspected. Cap exhaustion fails closed; it never chooses a partial answer.
+ * arithmetic. Overflowing embedded line lists are paged before inspecting later
+ * invoices. Each list has a finite page cap; partial history never proves a period.
  */
 export function createTeamPeriodReader(key: string, request: typeof fetch): TeamPeriodReader {
   const cache = new Map<string, Promise<TeamPeriodEvidence>>();
@@ -58,6 +57,37 @@ export function createTeamPeriodReader(key: string, request: typeof fetch): Team
       throw new Error("Fresh team period start missing");
     const starts = new Set<number>();
     const cursors = new Set<string>();
+    const completeLines = async (
+      invoiceId: string,
+      page: z.infer<typeof linePageSchema>,
+      number: number,
+      seen: Set<string>,
+    ): Promise<Array<z.infer<typeof lineSchema>> | null> => {
+      if (!page.has_more) return page.data;
+      if (number >= MAX_TEAM_PERIOD_PAGES) return null;
+      const cursor = page.data.at(-1)?.id;
+      if (!cursor || seen.has(cursor))
+        throw new Error("Team invoice line pagination made no progress");
+      seen.add(cursor);
+      const query = new URLSearchParams({ limit: "100", starting_after: cursor });
+      const response = await request(
+        `https://api.stripe.com/v1/invoices/${encodeURIComponent(invoiceId)}/lines?${query}`,
+        {
+          method: "GET",
+          redirect: "error",
+          cache: "no-store",
+          headers: { Authorization: `Bearer ${key}`, "Stripe-Version": "2024-06-20" },
+        },
+      );
+      if (!response.ok) throw new Error("Team invoice line Stripe read failed");
+      const rest = await completeLines(
+        invoiceId,
+        linePageSchema.parse(await response.json()),
+        number + 1,
+        seen,
+      );
+      return rest === null ? null : [...page.data, ...rest];
+    };
     const readPage = async (pageNumber: number, after?: string): Promise<TeamPeriodEvidence> => {
       const query = new URLSearchParams({
         subscription: subscriptionId,
@@ -72,15 +102,20 @@ export function createTeamPeriodReader(key: string, request: typeof fetch): Team
       });
       if (!response.ok) throw new Error("Team period Stripe read failed");
       const page = pageSchema.parse(await response.json());
-      for (const invoice of page.data) {
+      let capped = false;
+      await mapInOrder(page.data, async (invoice) => {
         if (
           referenceId(invoice.subscription) !== subscriptionId ||
           invoice.status !== "paid" ||
-          !invoice.paid ||
-          invoice.lines.has_more
+          !invoice.paid
         )
-          continue;
-        for (const line of invoice.lines.data)
+          return;
+        const lines = await completeLines(invoice.id, invoice.lines, 1, new Set());
+        if (lines === null) {
+          capped = true;
+          return;
+        }
+        for (const line of lines)
           if (
             line.type === "subscription" &&
             referenceId(line.subscription) === subscriptionId &&
@@ -89,7 +124,8 @@ export function createTeamPeriodReader(key: string, request: typeof fetch): Team
             line.period.start < line.period.end
           )
             starts.add(line.period.start);
-      }
+      });
+      if (capped) return { kind: "refused", reason: "team_period_lineage_limit" };
       if (starts.size > 1) return { kind: "refused", reason: "team_period_lineage_ambiguous" };
       if (!page.has_more) {
         for (const previousPeriodStart of starts) return { kind: "proved", previousPeriodStart };
