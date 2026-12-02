@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { Auth, skipCSRFCheck } from "@auth/core";
+import mysql from "mysql2/promise";
 import type { VerificationToken } from "@auth/core/adapters";
 import type { NextAuthConfig } from "next-auth";
 import PostmarkProvider from "next-auth/providers/postmark";
@@ -235,12 +236,17 @@ void test("public Auth.js email endpoint cannot consume even a pending own-form 
   assert.equal(f.state.tokenHash, null);
   assert.equal(f.state.liftedAt, null);
 });
-void test("invites, missing-key lifecycle mail and imports remain blocked after the verified account lift", async (t) => {
-  const savedKey = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
-  delete process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+void test("invites, keyed lifecycle mail and imports remain blocked after the verified account lift", async (t) => {
+  const names = ["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "EGGHEAD_RUNTIME", "DATABASE_URL"];
+  const saved = new Map(names.map((name) => [name, process.env[name]]));
+  process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] = KEY;
+  process.env["EGGHEAD_RUNTIME"] = "local";
+  process.env["DATABASE_URL"] = "mysql://root:synthetic@127.0.0.1:3307/erasure_self_service_test";
   t.after(() => {
-    if (savedKey === undefined) delete process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
-    else process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] = savedKey;
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
   });
   const ledger = new Set([await suppressionHmac(EMAIL, KEY)]);
   const importCheck = createSuppressionCheck({
@@ -250,6 +256,27 @@ void test("invites, missing-key lifecycle mail and imports remain blocked after 
   });
   const rows = [{ email: EMAIL }, { email: "kept@example.test" }];
   const f = await fixture();
+  // Keep real generic delivery/Drizzle/predicate; substitute only the SQL
+  // transport for this synthetic ledger, including the lift-filter behavior.
+  const descriptor = Object.getOwnPropertyDescriptor(mysql, "createPool");
+  assert.ok(descriptor);
+  Object.defineProperty(mysql, "createPool", {
+    ...descriptor,
+    value: () => ({
+      query: async (input: string | { sql: string }, params: readonly unknown[] = []) => {
+        const sql = typeof input === "string" ? input : input.sql;
+        const digest = [...ledger][0];
+        const matched =
+          digest !== undefined &&
+          params.includes(digest) &&
+          !(f.state.liftedAt && sql.includes("is null"));
+        return [matched ? [[digest]] : [], []];
+      },
+    }),
+  });
+  t.after(() => {
+    Object.defineProperty(mysql, "createPool", descriptor);
+  });
   await f.submit();
   const createToken = f.config.adapter?.createVerificationToken?.bind(f.config.adapter);
   assert.ok(createToken);

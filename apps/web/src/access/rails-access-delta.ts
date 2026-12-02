@@ -632,7 +632,11 @@ export type IdentityOutcome =
   | { readonly kind: "created"; readonly userId: string; readonly user: NewUser }
   | {
       readonly kind: "unresolved";
-      readonly reason: "empty_email" | "duplicate_rails_email" | "email_owned_by_other_rails_user";
+      readonly reason:
+        | "empty_email"
+        | "duplicate_rails_email"
+        | "email_owned_by_other_rails_user"
+        | "erasure_lifted";
     };
 
 function displayName(user: RailsUser) {
@@ -686,6 +690,7 @@ export function emailKeyFor(snapshot: Pick<CbSnapshot, "exportEmailKeys">) {
 export function resolveIdentities(
   railsExport: Pick<RailsAccessExport, "users">,
   snapshot: Pick<CbSnapshot, "users" | "exportEmailKeys">,
+  excludedRailsUserIds: ReadonlySet<string> = new Set(),
 ): Map<string, IdentityOutcome> {
   const keyFor = emailKeyFor(snapshot);
   const byRailsId = new Map<string, CbUser>();
@@ -709,6 +714,10 @@ export function resolveIdentities(
   // Pass 1: legacy-id matches claim their CourseBuilder emails first.
   const drifted: { user: RailsUser; matched: CbUser }[] = [];
   for (const user of ordered) {
+    if (excludedRailsUserIds.has(user.railsUserId)) {
+      outcomes.set(user.railsUserId, { kind: "unresolved", reason: "erasure_lifted" });
+      continue;
+    }
     // A legacy link is not evidence for a missing Rails source address.
     if (user.email === null || !normalizeSuppressionEmail(user.email)) {
       outcomes.set(user.railsUserId, { kind: "unresolved", reason: "empty_email" });
@@ -1464,6 +1473,14 @@ function membershipReasons(expected: ExpectedMembership, existing: CbMembership)
 }
 
 export interface DeltaPlan {
+  readonly erasureExcludedCbUserIds: ReadonlySet<string>;
+  readonly erasureHeldOrganizationIds: ReadonlySet<string>;
+  readonly erasureOrgHolds: {
+    readonly count: number;
+    readonly byOrganizationIdSuffix: Readonly<Record<string, number>>;
+    readonly cleanMembersDeferred: number;
+    readonly scopeSha256: string;
+  };
   readonly ops: readonly DeltaOp[];
   readonly identities: ReadonlyMap<string, IdentityOutcome>;
   readonly expected: ExpectedProjection;
@@ -1661,6 +1678,8 @@ export function deltaScope(
 }
 
 export interface DeltaPlanOptions {
+  readonly excludedRailsUserIds?: ReadonlySet<string>;
+  readonly excludedCbUserIds?: ReadonlySet<string>;
   readonly seatFlagRulings?: ReadonlyMap<string, SeatFlagRuling>;
   /** Default 45 (`DEFAULT_LEGACY_STALE_DAYS`). */
   readonly legacyStaleDays?: number;
@@ -1674,6 +1693,21 @@ export function computeDeltaPlan(
   nowMs: number,
   options: DeltaPlanOptions = {},
 ): DeltaPlan {
+  const erasureCbIds = new Set(options.excludedCbUserIds);
+  for (const user of snapshot.users)
+    if (user.legacyRailsUserId && options.excludedRailsUserIds?.has(user.legacyRailsUserId))
+      erasureCbIds.add(user.id);
+  const erasureOrganizations = new Set(
+    snapshot.memberships.flatMap((member) =>
+      member.organizationId &&
+      membershipGrants(member) &&
+      (erasureCbIds.has(member.userId) ||
+        (typeof member.fields["legacyRailsUserId"] === "string" &&
+          options.excludedRailsUserIds?.has(member.fields["legacyRailsUserId"])))
+        ? [member.organizationId]
+        : [],
+    ),
+  );
   const existingBareProActive = new Set(
     snapshot.entitlements.flatMap((row) => {
       const railsUserId = row.metadata["railsUserId"];
@@ -1685,8 +1719,53 @@ export function computeDeltaPlan(
     }),
   );
   const scope = deltaScope(railsExport, nowMs, options, existingBareProActive);
-  const { backing, barePro, heldLegacy, heldManaged, staleByGrantedUser, projectedExport } = scope;
-  const identities = resolveIdentities(projectedExport, snapshot);
+  const {
+    backing,
+    barePro,
+    heldLegacy,
+    heldManaged,
+    staleByGrantedUser,
+    projectedExport: fullProjected,
+  } = scope;
+  const heldSubscriptions = fullProjected.subscriptions.filter(
+    (sub) =>
+      sub.railsAccountId &&
+      erasureOrganizations.has(projectionIds.organization(sub.railsAccountId)),
+  );
+  const cleanMembers = new Set(
+    heldSubscriptions
+      .filter((sub) => subscriptionPaidThrough(sub, nowMs))
+      .flatMap((sub) =>
+        sub.members
+          .filter(
+            (member) =>
+              member.hasMemberRole && !options.excludedRailsUserIds?.has(member.railsUserId),
+          )
+          .map((member) => member.railsUserId),
+      ),
+  );
+  const byOrganizationIdSuffix: Record<string, number> = {};
+  for (const id of erasureOrganizations)
+    byOrganizationIdSuffix[id.slice(-6)] = (byOrganizationIdSuffix[id.slice(-6)] ?? 0) + 1;
+  const erasureOrgHolds = {
+    count: erasureOrganizations.size,
+    byOrganizationIdSuffix,
+    cleanMembersDeferred: cleanMembers.size,
+    // Bind full identities, not lossy suffixes; only the digest leaves this plan.
+    scopeSha256: createHash("sha256")
+      .update(
+        JSON.stringify({
+          organizations: [...erasureOrganizations].toSorted(),
+          cleanMembers: [...cleanMembers].toSorted(),
+        }),
+      )
+      .digest("hex"),
+  };
+  const projectedExport = {
+    ...fullProjected,
+    subscriptions: fullProjected.subscriptions.filter((sub) => !heldSubscriptions.includes(sub)),
+  };
+  const identities = resolveIdentities(projectedExport, snapshot, options.excludedRailsUserIds);
   const expected = buildExpectedProjection(
     projectedExport,
     identities,
@@ -1713,6 +1792,7 @@ export function computeDeltaPlan(
   // Held means nothing revoked: a held bare or stale-only holder keeps every
   // row and seat flag they have until a person rules on them.
   const heldRailsUserIds = new Set([
+    ...(options.excludedRailsUserIds ?? []),
     ...barePro.held.map((holder) => holder.railsUserId),
     ...heldLegacy.map((held) => held.railsUserId),
     ...heldManaged.map((held) => held.railsUserId),
@@ -1720,7 +1800,9 @@ export function computeDeltaPlan(
   const heldCbUserIds = new Set(
     snapshot.users
       .filter(
-        (user) => user.legacyRailsUserId !== null && heldRailsUserIds.has(user.legacyRailsUserId),
+        (user) =>
+          options.excludedCbUserIds?.has(user.id) ||
+          (user.legacyRailsUserId !== null && heldRailsUserIds.has(user.legacyRailsUserId)),
       )
       .map((user) => user.id),
   );
@@ -1856,6 +1938,11 @@ export function computeDeltaPlan(
     if (typeof source !== "string" || !RAILS_MEMBERSHIP_SOURCES.has(source)) continue;
     if (!membershipGrants(membership)) continue;
     activeRailsSeatFlags++;
+    if (membership.organizationId && erasureOrganizations.has(membership.organizationId)) {
+      membershipRevokeHeldForHeldUser++;
+      heldMembershipIds.add(membership.id);
+      continue;
+    }
     // An expected row is handled above as create/update (no double count).
     if (expected.memberships.has(membership.id)) continue;
     const railsUserId = membership.fields["legacyRailsUserId"];
@@ -2010,6 +2097,9 @@ export function computeDeltaPlan(
   };
   const sorted = retained.toSorted((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   return {
+    erasureOrgHolds,
+    erasureExcludedCbUserIds: erasureCbIds,
+    erasureHeldOrganizationIds: erasureOrganizations,
     ops: sorted,
     skippedGrantless: skipped,
     identities,

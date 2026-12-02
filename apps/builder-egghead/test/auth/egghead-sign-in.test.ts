@@ -88,7 +88,7 @@ function attempt(
 
 it("production auth wiring uses the Rails-id callback and disables dangerous email linking", async () => {
   const source = await readFile(new URL("../../src/server/auth.ts", import.meta.url), "utf8");
-  expect(source).toContain("signIn: authorizeEgghead");
+  expect(source).toContain("signIn: authorizeBuilderSignIn(authorizeEgghead)");
   expect(source).toContain("allowDangerousEmailAccountLinking: false");
   expect(source).toContain("eq(users.legacyRailsUserId, railsId)");
   const providers = source.split("providers: [")[1]?.split("],")[0] ?? "";

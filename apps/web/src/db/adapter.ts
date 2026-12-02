@@ -1,5 +1,5 @@
 import { guardVerificationToken } from "@egghead/core/erasure-verification";
-import { guardEmailOperation } from "@egghead/core/erasure-identity";
+import { guardEmailOperation, requestedEmailLookup } from "@egghead/core/erasure-identity";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { mySqlDrizzleAdapter } from "@coursebuilder/adapter-drizzle/mysql";
 import { drizzle, type MySql2Database } from "drizzle-orm/mysql2";
@@ -31,11 +31,34 @@ export function getEggheadDatabase() {
 function createGuardedAdapter(targetDatabase: EggheadDatabase, requestedSignIn = false) {
   const unguarded = mySqlDrizzleAdapter(targetDatabase, mysqlTable);
   const check = runtimeSuppressionCheck("identity");
-  const tokenCheck = runtimeSuppressionCheck(requestedSignIn ? "send" : "marketing");
+  const permission = runtimeSuppressionCheck(requestedSignIn ? "send" : "marketing");
+  const existing = unguarded.getUserByEmail?.bind(unguarded);
+  if (!existing) throw new Error("Requested email requires existing-user lookup");
+  const ordinary = guardEmailOperation(check, existing, blockRegistration, keyConfigured);
+  const getUserByEmail = requestedSignIn
+    ? requestedEmailLookup({ keyConfigured, ordinary, existing })
+    : ordinary;
+  const tokenCheck = async (email: string) => {
+    if (requestedSignIn && !keyConfigured() && !(await getUserByEmail(email))) return true;
+    return permission(email);
+  };
   const createToken = unguarded.createVerificationToken?.bind(unguarded);
   if (!createToken) throw new Error("Erasure mail guard requires the verification token adapter");
   return {
     ...unguarded,
+    ...(requestedSignIn && unguarded.createUser
+      ? {
+          createUser: async (input: Parameters<NonNullable<typeof unguarded.createUser>>[0]) => {
+            if (!keyConfigured()) {
+              console.warn("erasure_suppression: requested_link_new_user_refused count=1");
+              throw new Error("Existing account required for degraded requested email");
+            }
+            const create = unguarded.createUser?.bind(unguarded);
+            if (!create) throw new Error("Auth identity creator unavailable");
+            return create(input);
+          },
+        }
+      : {}),
     createVerificationToken: guardVerificationToken(tokenCheck, createToken),
     findOrCreateUser: guardEmailOperation(
       check,
@@ -43,16 +66,7 @@ function createGuardedAdapter(targetDatabase: EggheadDatabase, requestedSignIn =
       blockRegistration,
       keyConfigured,
     ),
-    ...(unguarded.getUserByEmail
-      ? {
-          getUserByEmail: guardEmailOperation(
-            check,
-            unguarded.getUserByEmail.bind(unguarded),
-            blockRegistration,
-            keyConfigured,
-          ),
-        }
-      : {}),
+    getUserByEmail,
   };
 }
 

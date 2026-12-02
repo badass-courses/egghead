@@ -2762,6 +2762,138 @@ void describe(
       assert.equal(await runtimeSuppressionCheck("marketing")(f.email), true);
     });
 
+    void test("a full access run excludes a lifted identity, receipts its suffix, and converges for everyone else", async () => {
+      await resetToJuly();
+      const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+      assert.ok(key);
+      const hmac = await suppressionHmac("u101@example.test", key);
+      await query(
+        "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt) VALUES (?, ?, ?)",
+        [hmac, "fixture", new Date(NOW_MS)],
+      );
+      const userId = ids.user("101");
+      const userBefore = await query("SELECT * FROM egghead_User WHERE id = ?", [userId]);
+      const grants = await query("SELECT * FROM egghead_Entitlement WHERE userId = ? ORDER BY id", [
+        userId,
+      ]);
+      const mixedExport = parseRailsAccessExport(
+        novemberExportLines({ erasureSharedMember: true }).join("\n") + "\n",
+      );
+      const orgId = ids.org("7001");
+      const orgRows = await query(
+        "SELECT * FROM egghead_Entitlement WHERE organizationId = ? ORDER BY id",
+        [orgId],
+      );
+      const orgSeats = await query(
+        "SELECT * FROM egghead_OrganizationMembership WHERE organizationId = ? ORDER BY id",
+        [orgId],
+      );
+      const analysis = await run.analyzeDatabase(db, mixedExport, NOW_MS, SMALL);
+      assert.deepEqual(analysis.liftedErasureExclusions, {
+        count: 1,
+        byRailsUserIdSuffix: { "101": 1 },
+        targetCount: 1,
+        byCbUserIdSuffix: { [userId.slice(-6)]: 1 },
+      });
+      const receipt = run.buildReceipt(mixedExport, analysis, CTX);
+      assert.deepEqual(receipt.erasureExclusions, analysis.liftedErasureExclusions);
+      assert.equal(receipt.erasureOrgHolds.count, 1);
+      assert.equal(receipt.erasureOrgHolds.cleanMembersDeferred, 1);
+      assert.deepEqual(receipt.erasureOrgHolds.byOrganizationIdSuffix, { [orgId.slice(-6)]: 1 });
+      assert.equal(receipt.gate.pass, false);
+      assert.ok(receipt.gate.failures.some((failure) => failure.startsWith("erasure_org_holds:")));
+      const accepted = ctx({ acceptErasureOrgHolds: receipt.erasureOrgHolds.scopeSha256 });
+      const approvedReceipt = run.buildReceipt(mixedExport, analysis, accepted);
+      assert.equal(approvedReceipt.gate.pass, true, approvedReceipt.gate.failures.join("; "));
+      const saved = parsePlan(
+        serializePlan({
+          exportSha256: mixedExport.sha256,
+          database: CTX.target.database,
+          hostSha256: CTX.target.hostSha256,
+          databaseUserSha256: CTX.target.databaseUserSha256,
+          pass: "full",
+          gateInputs: accepted.gateInputs,
+          generatedAt: NOW_ISO,
+          ops: analysis.plan.ops,
+        }),
+      );
+      assert.deepEqual(gateInputsDiff(saved.gateInputs, CTX.gateInputs), ["acceptErasureOrgHolds"]);
+      const result = await applyAll(
+        analysis.plan.ops,
+        cursorFor(analysis.plan.ops),
+        { batchSize: 5 },
+        mixedExport,
+      );
+      assert.equal(result.cursor.complete, true);
+      assert.equal(result.verify.remainingOps, 0);
+      assert.deepEqual(
+        await query("SELECT * FROM egghead_User WHERE id = ?", [userId]),
+        userBefore,
+      );
+      assert.deepEqual(
+        await query("SELECT * FROM egghead_Entitlement WHERE userId = ? ORDER BY id", [userId]),
+        grants,
+      );
+      assert.deepEqual(
+        await query("SELECT * FROM egghead_Entitlement WHERE organizationId = ? ORDER BY id", [
+          orgId,
+        ]),
+        orgRows,
+      );
+      assert.deepEqual(
+        await query(
+          "SELECT * FROM egghead_OrganizationMembership WHERE organizationId = ? ORDER BY id",
+          [orgId],
+        ),
+        orgSeats,
+      );
+      assert.equal(
+        (
+          await query("SELECT id FROM egghead_OrganizationMembership WHERE id = ?", [
+            ids.membership("8099"),
+          ])
+        ).length,
+        0,
+      );
+      assert.ok(analysis.plan.ops.length > 0);
+    });
+
+    void test("a late lift skips that identity at the write boundary rather than refusing the run", async () => {
+      await resetToJuly();
+      const analysis = await run.analyzeDatabase(db, railsExport, NOW_MS, SMALL);
+      const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+      assert.ok(key);
+      await query(
+        "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt) VALUES (?, ?, ?)",
+        [await suppressionHmac("u101@example.test", key), "fixture", new Date(NOW_MS)],
+      );
+      const result = await applyAll(analysis.plan.ops, cursorFor(analysis.plan.ops), {
+        batchSize: 5,
+      });
+      assert.equal(result.cursor.complete, true);
+      assert.equal(
+        result.verify.remainingOps,
+        0,
+        JSON.stringify(
+          result.verifyAnalysis.plan.ops.map((op) => ({
+            kind: op.kind,
+            key: op.key,
+            target:
+              "entitlement" in op
+                ? {
+                    userId: op.entitlement.userId,
+                    organizationId: op.entitlement.organizationId,
+                    sourceType: op.entitlement.sourceType,
+                    sourceId: op.entitlement.sourceId,
+                    metadata: op.entitlement.metadata,
+                  }
+                : null,
+          })),
+        ),
+      );
+      assert.equal(result.verifyAnalysis.liftedErasureExclusions.count, 1);
+    });
+
     void test("dry run reads July state through the adapter and plans the matrix without writing", async () => {
       await resetToJuly();
       const countBefore = await query(

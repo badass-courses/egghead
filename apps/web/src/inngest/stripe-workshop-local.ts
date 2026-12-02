@@ -1,3 +1,4 @@
+import { refuseUnconfiguredUserCreation } from "@egghead/core/erasure-suppression";
 import { commerceFunctions } from "@coursebuilder/commerce/functions";
 import { STRIPE_CHECKOUT_SESSION_COMPLETED_EVENT } from "@coursebuilder/core/events/stripe";
 import { checkoutSessionCompletedEvent } from "@coursebuilder/core/schemas/stripe/checkout-session-completed";
@@ -23,6 +24,10 @@ export const stripeWorkshopLocalPurchase = inngest.createFunction(
     if: "event.data.stripeEvent.data.object.mode == 'payment' && event.data.stripeEvent.data.object.payment_status == 'paid' && event.data.stripeEvent.data.object.metadata.workshopId != null",
   },
   async (context) => {
+    const skipped = refuseUnconfiguredUserCreation(
+      process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
+    );
+    if (skipped) return skipped;
     if (!localWorkshopPurchasesEnabled() || !assertDatabaseUrlForRuntime().localDockerOnly)
       throw new Error("Local Workshop test purchases only");
     const event = checkoutSessionCompletedEvent.parse(context.event.data.stripeEvent);

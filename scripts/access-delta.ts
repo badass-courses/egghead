@@ -106,7 +106,7 @@ function usage(message?: string): never {
   console.error(
     "usage: access-delta --export <file.jsonl> [--out <dir>] [--user <railsUserId|cbUserId|email>]... " +
       "[--identity-pass] [--apply|--resume] [--expect-plan <sha256>] [--confirm-database <db>] " +
-      "[--batch-size N] [--max-batches N] [--allow-large-revoke] [--accept-bare-pro <sha256>] " +
+      "[--batch-size N] [--max-batches N] [--allow-large-revoke] [--accept-bare-pro <sha256>] [--accept-erasure-org-holds <sha256>] " +
       "[--previous-receipt <receipt.json>] [--allow-backing-growth] [--held-seat-flag <membershipId>=clear|keep]... " +
       "[--accept-first-backing <sourceType>=<count>]... [--accept-stale-legacy <sha256>] [--accept-stale-managed <sha256>] [--only-users <file>] [--accept-orphan-grants <sha256>] [--accept-held-org-reach <sha256>] " +
       "[--max-identity-ops 50] [--legacy-stale-days 45] [--bare-pro-active-days 365] " +
@@ -262,6 +262,7 @@ async function main() {
       "max-batches": { type: "string" },
       "allow-large-revoke": { type: "boolean", default: false },
       "accept-bare-pro": { type: "string" },
+      "accept-erasure-org-holds": { type: "string" },
       "previous-receipt": { type: "string" },
       "allow-backing-growth": { type: "boolean", default: false },
       "held-seat-flag": { type: "string", multiple: true },
@@ -330,6 +331,7 @@ async function main() {
   const gateInputs = defaultGateInputs({
     allowLargeRevoke: values["allow-large-revoke"],
     acceptBarePro: values["accept-bare-pro"] ?? null,
+    acceptErasureOrgHolds: values["accept-erasure-org-holds"] ?? null,
     acceptStaleLegacy: values["accept-stale-legacy"] ?? null,
     acceptStaleManaged: values["accept-stale-managed"] ?? null,
     acceptOrphanGrants: values["accept-orphan-grants"] ?? null,
@@ -437,6 +439,7 @@ async function main() {
         previousBackingCounts: previousBacking?.counts ?? null,
       },
     );
+    let finalGate = built.gate;
     const receipt: Record<string, unknown> = {
       ...built,
       analysisClock: new Date(analysisNowMs).toISOString(),
@@ -567,12 +570,29 @@ async function main() {
         batchSize,
         timing: result.timing,
         verify: result.verify,
+        erasureExclusions: result.verifyAnalysis.liftedErasureExclusions,
+        erasureOrgHolds: result.verifyAnalysis.plan.erasureOrgHolds,
       };
+      const freshHold = result.verifyAnalysis.plan.erasureOrgHolds;
+      if (freshHold.count > 0 && gateInputs.acceptErasureOrgHolds !== freshHold.scopeSha256) {
+        console.error(
+          "access-delta: erasure_org_holds changed during apply; writes to that scope were held. Replan and review --accept-erasure-org-holds before continuing",
+        );
+        finalGate = {
+          pass: false,
+          failures: [
+            ...built.gate.failures,
+            "erasure_org_holds changed during apply; a new reviewed acceptance is required",
+          ],
+        };
+        receipt["gate"] = finalGate;
+        exitCode = 2;
+      }
       if (!result.cursor.complete) {
         console.error(
-          `access-delta: stopped at ${result.cursor.appliedOps}/${result.cursor.totalOps}; continue with --resume`,
+          `access-delta: stopped at ${result.cursor.appliedOps}/${result.cursor.totalOps}; ${finalGate.pass ? "continue with --resume" : "dry-run into a NEW --out folder and review the erasure organization holds"}`,
         );
-        exitCode = 3;
+        exitCode = finalGate.pass ? 3 : 2;
       } else if (result.verify.remainingOps > 0) {
         console.error(
           `access-delta: ${result.verify.remainingOps} ops remain after apply; dry-run into a NEW --out folder and review it`,
@@ -587,7 +607,7 @@ async function main() {
     console.error(
       `access-delta ${mode}${pass === "identity" ? " (identity pass)" : ""}: ${analysis.plan.ops.length} changes; ` +
         `before under=${analysis.before.summary.underGrantUsers} over=${analysis.before.summary.overGrantUsers}; ` +
-        `after under=${gate.underGrantUsers} over=${gate.overGrantUsers}; gate ${built.gate.pass ? "pass" : "FAIL"}; ` +
+        `after under=${gate.underGrantUsers} over=${gate.overGrantUsers}; gate ${finalGate.pass ? "pass" : "FAIL"}; ` +
         `plan ${built.changes.planSha256}; receipt ${receiptPath}`,
     );
     process.exitCode = exitCode;

@@ -250,9 +250,28 @@ export function compareShadow(
   identities: ReadonlyMap<string, IdentityOutcome>,
   nowMs: number,
   extra: readonly ExtraRailsGrant[] = [],
+  exclusions?: { cbUserIds: ReadonlySet<string>; organizationIds: ReadonlySet<string> },
 ): ShadowResult {
-  const railsGrants = railsGrantsByUser(railsExport, extra, nowMs);
-  const index = indexSnapshot(snapshot, nowMs);
+  const railsGrants = new Map(railsGrantsByUser(railsExport, extra, nowMs));
+  // Legal exclusions are not unfulfilled grants. Keep their existing rows held
+  // by the planner, but remove them from the expected-import population.
+  for (const [id, identity] of identities) {
+    if (identity.kind === "unresolved" && identity.reason === "erasure_lifted")
+      railsGrants.delete(id);
+  }
+  // Compare neither side of a legal hold. Rows are filtered only from this
+  // shadow, never from the stored/simulated financial or access records.
+  const compared = (row: { userId: string | null; organizationId: string | null }) =>
+    !(row.userId && exclusions?.cbUserIds.has(row.userId)) &&
+    !(row.organizationId && exclusions?.organizationIds.has(row.organizationId));
+  const index = indexSnapshot(
+    {
+      ...snapshot,
+      entitlements: snapshot.entitlements.filter(compared),
+      memberships: snapshot.memberships.filter(compared),
+    },
+    nowMs,
+  );
   const railsByCbUser = new Map<string, string[]>();
   const users: UserShadow[] = [];
   const missingIdentityByReason: Record<string, number> = {};

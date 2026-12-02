@@ -56,6 +56,38 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it("actual web checkout/webhook entries acknowledge a missing key before any creation work", async () => {
+  vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const { stripeSubscriptionCheckoutSessionComplete } =
+    await import("../inngest/stripe-subscription");
+  const { stripeWorkshopLocalPurchase } = await import("../inngest/stripe-workshop-local");
+  await Promise.all(
+    [stripeSubscriptionCheckoutSessionComplete, stripeWorkshopLocalPurchase].map(
+      async (workflow) => {
+        const fn: unknown = Reflect.get(workflow, "fn");
+        if (typeof fn !== "function") throw new Error("Missing real workflow handler");
+        const result: unknown = await Reflect.apply(fn, undefined, [{}]);
+        expect(result).toEqual({ status: "skipped", reason: "erasure_key_missing" });
+      },
+    ),
+  );
+  expect(warn).toHaveBeenCalledTimes(2);
+  expect(storage.queries).toBe(0);
+});
+it.each(["production", "beta"])(
+  "actual web startup alarms without crashing when the key is missing in %s",
+  async (runtime) => {
+    vi.stubEnv("EGGHEAD_RUNTIME", runtime);
+    vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
+    const alarm = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { register } = await import("../instrumentation");
+    expect(register()).toBeUndefined();
+    expect(alarm).toHaveBeenCalledExactlyOnceWith(
+      "erasure_suppression_key_missing: startup_alarm count=1",
+    );
+  },
+);
 it.each([null, new Date("2026-11-01")])(
   "marketing/identify/import still refuse a tombstone whose lift is %s",
   async (liftedAt) => {

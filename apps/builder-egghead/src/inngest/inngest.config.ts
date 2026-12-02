@@ -8,6 +8,8 @@ import { instructorInviteCompleted } from './functions/instructor-invite-complet
 import { instructorInviteCreated } from './functions/instructor-invite-created'
 import { notifySlack } from './functions/notify-slack-for-post'
 import { postEventPurchase } from './functions/post-event-purchase'
+import { postPurchaseEmail } from './functions/post-purchase-email'
+import { guardMissingKeyCreation } from '@/coursebuilder/erasure-workflow'
 import { syncPostToEgghead } from './functions/sync-post-to-egghead'
 import { syncPostsToEggheadLessons } from './functions/sync-posts-to-egghead-lessons'
 import {
@@ -19,9 +21,19 @@ import { syncVideoResourceData } from './functions/video-resource-created'
 export const inngestConfig = {
 	client: inngest,
 	functions: [
-		...courseBuilderCoreFunctions.map(({ config, trigger, handler }) =>
-			inngest.createFunction(config, trigger, handler),
-		),
+		...courseBuilderCoreFunctions
+			.filter(({ config }) => config.id !== 'send-post-purchase-email')
+			.map(({ config, trigger, handler }) =>
+				inngest.createFunction(
+					config,
+					trigger,
+					config.id === 'stripe-checkout-session-completed' ||
+						config.id === 'stripe-invoice-payment-succeeded'
+						? guardMissingKeyCreation(handler)
+						: handler,
+				),
+			),
+		postPurchaseEmail,
 		imageResourceCreated,
 		syncPostToEgghead,
 		notifySlack,

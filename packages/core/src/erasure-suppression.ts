@@ -2,6 +2,25 @@ export type SuppressionCheck = (email: string) => Promise<boolean>;
 /** `send` is only the requested sign-in-link boundary, never marketing consent. */
 export type SuppressionPurpose = "import" | "send" | "marketing" | "identity";
 
+/** Startup alarm, not an outage switch. Never include key, recipient or digest. */
+export function alarmMissingSuppressionKey(input: {
+  runtime: "local" | "beta" | "production";
+  key: string | undefined;
+  alarm?: (message: string) => void;
+}) {
+  if (input.runtime !== "local" && !input.key) {
+    (input.alarm ?? console.error)("erasure_suppression_key_missing: startup_alarm count=1");
+  }
+}
+
+/** Terminal workflow outcome: never turn absent suppression proof into retries
+ * or user creation. Requested existing-user email is a different capability. */
+export function refuseUnconfiguredUserCreation(key: string | undefined, log = console.warn) {
+  if (key) return null;
+  log("erasure_suppression: missing_key_user_creation_workflow_skipped count=1");
+  return { status: "skipped", reason: "erasure_key_missing" } as const;
+}
+
 const isStripChar = (code: number) => code === 0 || code === 32 || (code >= 9 && code <= 13);
 
 /** Ruby String#strip removes ASCII whitespace and NUL, not Unicode whitespace.

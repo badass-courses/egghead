@@ -492,17 +492,28 @@ async function updateUserEmail(
   }
 }
 
-async function assertOpNotSuppressed(writer: Writer, op: DeltaOp) {
+async function skipLiftedOp(
+  writer: Writer,
+  op: DeltaOp,
+  plannedEmails: ReadonlyMap<string, string>,
+  sourceEmails: ReadonlyMap<string, string>,
+) {
+  let liftedMatches = 0;
   const check = createSuppressionCheck({
     purpose: "import",
     key: () => process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
     contains: async (hmac) => {
       const rows = await writer
-        .select({ hmac: erasureSuppression.hmac })
+        .select({ hmac: erasureSuppression.hmac, liftedAt: erasureSuppression.liftedAt })
         .from(erasureSuppression)
         .where(eq(erasureSuppression.hmac, hmac))
         .limit(1);
-      return rows.length > 0;
+      const row = rows[0];
+      if (row && row.liftedAt !== null) {
+        liftedMatches++;
+        return false;
+      }
+      return row !== undefined;
     },
   });
   // Even organization-only plans must not write when the key is unset.
@@ -510,8 +521,46 @@ async function assertOpNotSuppressed(writer: Writer, op: DeltaOp) {
     throw new Error("Erasure suppression key missing; access import refused");
   }
   const emails: string[] = [];
+  const collectSource = (fields: JsonRecord | null | undefined) => {
+    const id = fields?.["legacyRailsUserId"] ?? fields?.["railsUserId"];
+    const email = typeof id === "string" ? sourceEmails.get(id) : undefined;
+    if (email) emails.push(email);
+  };
   if (op.kind === "user_create") emails.push(op.user.email);
   if (op.kind === "user_email_update") emails.push(op.email, op.previousEmail);
+  const currentTarget =
+    "membershipId" in op
+      ? (
+          await writer
+            .select({
+              userId: organizationMemberships.userId,
+              organizationId: organizationMemberships.organizationId,
+              metadata: organizationMemberships.fields,
+            })
+            .from(organizationMemberships)
+            .where(eq(organizationMemberships.id, op.membershipId))
+            .limit(1)
+        ).at(0)
+      : "entitlementId" in op
+        ? (
+            await writer
+              .select({
+                userId: entitlements.userId,
+                organizationId: entitlements.organizationId,
+                metadata: entitlements.metadata,
+              })
+              .from(entitlements)
+              .where(eq(entitlements.id, op.entitlementId))
+              .limit(1)
+          ).at(0)
+        : undefined;
+  collectSource(
+    "membership" in op
+      ? op.membership.fields
+      : "entitlement" in op
+        ? op.entitlement.metadata
+        : currentTarget?.metadata,
+  );
   const userId =
     "userId" in op
       ? op.userId
@@ -519,17 +568,54 @@ async function assertOpNotSuppressed(writer: Writer, op: DeltaOp) {
         ? op.membership.userId
         : "entitlement" in op
           ? op.entitlement.userId
-          : null;
+          : (currentTarget?.userId ?? null);
   if (userId) {
+    const planned = plannedEmails.get(userId);
+    if (planned) emails.push(planned);
     const row = await readUser(writer, userId);
     if (row) emails.push(row.email);
   }
+  const organizationId =
+    "membership" in op
+      ? op.membership.organizationId
+      : "entitlement" in op
+        ? op.entitlement.organizationId
+        : "organization" in op
+          ? op.organization.id
+          : (currentTarget?.organizationId ?? null);
+  if (organizationId) {
+    // Organization grants reach members too. A late lift must hold this shared
+    // row rather than renew access indirectly through an existing erased seat.
+    const members = await writer
+      .select({ email: users.email, fields: organizationMemberships.fields })
+      .from(organizationMemberships)
+      .leftJoin(users, eq(users.id, organizationMemberships.userId))
+      .where(eq(organizationMemberships.organizationId, organizationId));
+    for (const member of members) {
+      const grants = member.fields?.["hasAccountMemberRole"];
+      if (grants === true || grants === "true") {
+        if (typeof member.email === "string") emails.push(member.email);
+        collectSource(member.fields);
+      }
+    }
+  }
   if (await isImportIdentitySuppressed({ identities: emails.map((email) => ({ email })), check }))
     throw new Error("Erasure suppression matched; access batch rolled back");
+  if (liftedMatches > 0)
+    console.info(
+      `erasure_suppression: lifted_import_op_skipped count=1 user_suffix=${userId?.slice(-6) ?? "none"}`,
+    );
+  return liftedMatches > 0;
 }
 
-async function writeOp(writer: Writer, op: DeltaOp, now: Date) {
-  await assertOpNotSuppressed(writer, op);
+async function writeOp(
+  writer: Writer,
+  op: DeltaOp,
+  now: Date,
+  plannedEmails: ReadonlyMap<string, string>,
+  sourceEmails: ReadonlyMap<string, string>,
+) {
+  if (await skipLiftedOp(writer, op, plannedEmails, sourceEmails)) return;
   switch (op.kind) {
     case "user_create":
       return createUser(writer, op, now);
@@ -644,6 +730,7 @@ export interface BatchTiming {
 
 export interface ApplyOptions {
   readonly batchSize: number;
+  readonly sourceEmailsByRailsId?: ReadonlyMap<string, string>;
   readonly undoRows?: readonly UndoRow[];
   /** Called after each committed batch, before the cursor is saved. */
   readonly onBatch?: (timing: BatchTiming) => void;
@@ -655,9 +742,15 @@ export interface ApplyOptions {
 }
 
 /** Run one batch's writes in order inside its transaction. */
-function writeInOrder(writer: Writer, batch: readonly DeltaOp[], now: Date) {
+function writeInOrder(
+  writer: Writer,
+  batch: readonly DeltaOp[],
+  now: Date,
+  plannedEmails: ReadonlyMap<string, string>,
+  sourceEmails: ReadonlyMap<string, string>,
+) {
   return batch.reduce<Promise<void>>(
-    (previous, op) => previous.then(() => writeOp(writer, op, now)),
+    (previous, op) => previous.then(() => writeOp(writer, op, now, plannedEmails, sourceEmails)),
     Promise.resolve(),
   );
 }
@@ -667,6 +760,7 @@ async function applyBatches(
   batches: readonly (readonly DeltaOp[])[],
   cursor: ApplyCursor,
   options: ApplyOptions,
+  plannedEmails: ReadonlyMap<string, string>,
   done = 0,
 ): Promise<ApplyCursor> {
   const batch = batches[done];
@@ -682,7 +776,13 @@ async function applyBatches(
       (row) => journal.find((saved) => saved.table === row.table && saved.id === row.id) ?? row,
     );
     await checkUndoBaseline(transaction, previous);
-    await writeInOrder(transaction, batch, now);
+    await writeInOrder(
+      transaction,
+      batch,
+      now,
+      plannedEmails,
+      options.sourceEmailsByRailsId ?? new Map(),
+    );
     const stamped = await stampUndo(transaction, previous);
     journal = [
       ...journal.filter(
@@ -711,7 +811,7 @@ async function applyBatches(
     updatedAt: now.toISOString(),
   };
   await options.saveCursor(next);
-  return applyBatches(db, batches, next, options, done + 1);
+  return applyBatches(db, batches, next, options, plannedEmails, done + 1);
 }
 
 /**
@@ -733,6 +833,15 @@ export async function applyDeltaOps(
     chunks(pending, Math.max(1, options.batchSize)),
     cursor,
     options,
+    new Map(
+      ops.flatMap<readonly [string, string]>((op) =>
+        op.kind === "user_create"
+          ? [[op.user.id, op.user.email]]
+          : op.kind === "user_email_update"
+            ? [[op.userId, op.email]]
+            : [],
+      ),
+    ),
   );
   if (pending.length > 0 || result.complete) return result;
   const finished = { ...result, complete: true, updatedAt: options.now().toISOString() };

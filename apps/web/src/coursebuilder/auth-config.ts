@@ -94,19 +94,29 @@ const resolvedAuthConfig = createAuthConfig({
       ? createBetaSessionAdapter(adapter)
       : adapter,
   providers: getAuthProviders(),
-  ...(betaAuth
-    ? {
-        allowNewUsers: false,
-        authorizeSignIn: async (email: string | null | undefined) => {
-          requireBetaAuthSuppressionKey();
-          return !(await checkSuppression(email ?? ""));
-        },
-      }
-    : {}),
+  ...(betaAuth ? { allowNewUsers: false } : {}),
+  authorizeSignIn: async (email: string | null | undefined, accountType?: string) => {
+    if (betaAuth) {
+      requireBetaAuthSuppressionKey();
+      return !(await checkSuppression(email ?? ""));
+    }
+    if (process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]) return true;
+    if (
+      accountType === "email" &&
+      email &&
+      (await getSignInCourseBuilderAdapter().getUserByEmail?.(email))
+    )
+      return true;
+    console.warn("erasure_suppression: missing_key_new_user_or_oauth_refused count=1");
+    return false;
+  },
   ...(readOnlyBeta
     ? {}
     : {
-        onSignIn: claimAnonymousProgressOnSignIn,
+        onSignIn: async (userId: string) => {
+          if (process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"])
+            await claimAnonymousProgressOnSignIn(userId);
+        },
         onVerifiedEmailSignIn: async (email: string) => getErasureSelfService().complete(email),
       }),
   secret: authSecret,

@@ -278,6 +278,73 @@ it.skipIf(!mysqlUrl)(
   },
 );
 
+it.skipIf(!mysqlUrl)(
+  "standard full Auth.js requested email works without the key for an existing user only",
+  async () => {
+    vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { authConfig } = await import("../../src/coursebuilder/auth-config");
+    const { requestEmailLink, linkFromText, consumeEmailLink } =
+      await import("./requested-email-flow");
+    const { getEggheadMysqlPool } = await import("../../src/db/local-docker");
+    const countUsers = async () => {
+      const [rows] = await getEggheadMysqlPool().query<
+        Array<import("mysql2").RowDataPacket & { count: number }>
+      >("SELECT COUNT(*) AS count FROM egghead_User");
+      return rows[0]?.count;
+    };
+    const before = await countUsers();
+    await requestEmailLink(authConfig, { base: BASE, provider: "postmark", email: NORMAL });
+    expect(fetchEmail).toHaveBeenCalledOnce();
+    const body = fetchEmail.mock.calls[0]?.[1]?.body;
+    if (typeof body !== "string") throw new Error("Missing synthetic mail payload");
+    const payload: unknown = JSON.parse(body);
+    const text: unknown =
+      payload && typeof payload === "object" ? Reflect.get(payload, "TextBody") : undefined;
+    if (typeof text !== "string") throw new Error("Missing synthetic mail text");
+    const link = linkFromText(text);
+    expect((await consumeEmailLink(authConfig, link, BASE)) === NORMAL).toBe(true);
+    expect(await countUsers()).toBe(before);
+    fetchEmail.mockClear();
+    await requestEmailLink(authConfig, {
+      base: BASE,
+      provider: "postmark",
+      email: "new-missing-key@example.test",
+    });
+    expect(fetchEmail).not.toHaveBeenCalled();
+    expect(await countUsers()).toBe(before);
+    const { getSignInCourseBuilderAdapter } = await import("../../src/db/adapter");
+    const requested = getSignInCourseBuilderAdapter();
+    const create = requested.createUser?.bind(requested);
+    if (!create) throw new Error("Requested creator missing");
+    await expect(
+      create({ email: "new-missing-key@example.test", name: null, emailVerified: null }),
+    ).rejects.toThrow("Existing account required");
+    expect(await countUsers()).toBe(before);
+  },
+);
+
+it.skipIf(!mysqlUrl)(
+  "a lifted standard form user uses the ordinary path, not the once-per-day allowance",
+  async () => {
+    await liftTombstone();
+    const { getEggheadMysqlPool } = await import("../../src/db/local-docker");
+    const reservation = async () => {
+      const [rows] = await getEggheadMysqlPool().query<
+        Array<import("mysql2").RowDataPacket & { n: string | null }>
+      >("SELECT selfSignInNonce AS n FROM egghead_ErasureSuppression WHERE hmac = ?", [
+        boundary.digest,
+      ]);
+      return rows[0]?.n;
+    };
+    const before = await reservation();
+    await formResponse(EMAIL);
+    expect(fetchEmail).toHaveBeenCalledOnce();
+    expect(await tokenCount(EMAIL)).toBe(1);
+    expect(await reservation()).toBe(before);
+  },
+);
+
 beforeAll(async () => {
   vi.stubGlobal("AsyncLocalStorage", AsyncLocalStorage);
   for (const [key, value] of Object.entries({
@@ -427,7 +494,21 @@ it.each([false, true])(
       .find((value) => value.type === "email");
     if (!provider || provider.type !== "email")
       throw new Error("Production email provider missing");
-    const configuredProvider = { ...provider, ...provider.options };
+    const configured = { ...provider, ...provider.options };
+    // Auth.js permits explicit undefined transport fields; the published SDK
+    // uses exact optional properties. Flatten the real config without them.
+    const configuredProvider = {
+      id: configured.id,
+      type: "email" as const,
+      ...(configured.name === undefined ? {} : { name: configured.name }),
+      ...(configured.from === undefined ? {} : { from: configured.from }),
+      ...(configured.maxAge === undefined ? {} : { maxAge: configured.maxAge }),
+      ...(configured.secret === undefined ? {} : { secret: configured.secret }),
+      ...(configured.server === undefined ? {} : { server: configured.server }),
+      ...(configured.generateVerificationToken === undefined
+        ? {}
+        : { generateVerificationToken: configured.generateVerificationToken }),
+    };
     const secret = courseBuilderConfig.authConfig.secret;
     if (!secret) throw new Error("Production auth secret missing");
     await expect(

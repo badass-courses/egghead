@@ -103,6 +103,8 @@ const gateInputsSchema = z.object({
   allowLargeRevoke: z.boolean(),
   /** sha256 of the accepted bare-`pro` Rails id list. */
   acceptBarePro: z.string().nullable(),
+  /** Separate legal hold on shared organizations with excluded identities. */
+  acceptErasureOrgHolds: z.string().nullable().default(null),
   /** sha256 of the accepted held legacy-subscription id list. */
   acceptStaleLegacy: z.string().nullable(),
   acceptStaleManaged: z.string().nullable(),

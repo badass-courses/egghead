@@ -136,7 +136,5 @@ jobs:
         env:
           ERASURE_WIRING_MYSQL_URL: mysql://root:root@127.0.0.1:3306/erasure_wiring_test
         run: test -n "$ERASURE_WIRING_MYSQL_URL" && pnpm auth:wiring:contract
-      - name: Builder real adapter and SMTP SQL (owned wiring MySQL)
-        env:
-          ERASURE_BUILDER_MYSQL_URL: mysql://root:root@127.0.0.1:3306/erasure_wiring_test
-        run: test -n "$ERASURE_BUILDER_MYSQL_URL" && pnpm --filter @egghead/builder exec vitest run --config vitest.erasure.config.ts
+      # auth:wiring:contract creates a unique owned database, runs actual web
+      # wiring, then runs the builder adapter/SMTP suite twice on that fixture.

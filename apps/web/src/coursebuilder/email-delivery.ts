@@ -5,6 +5,8 @@ import { isReadOnlyBeta } from "../runtime";
 import { isAuthEnabled, isBetaAuthEnabled, requireBetaAuthSuppressionKey } from "./auth-capability";
 
 const POSTMARK_EMAIL_ENDPOINT = "https://api.postmarkapp.com/email";
+const marketingCheck = runtimeSuppressionCheck("marketing");
+const requestedLinkCheck = runtimeSuppressionCheck("send");
 
 export type OutboundEmail = {
   from: string;
@@ -56,10 +58,9 @@ export function formatMagicSignInLink(url: string) {
 
 export async function sendEmail(email: OutboundEmail, options: SendEmailOptions) {
   if (isReadOnlyBeta()) return { status: "disabled" } as const;
-  const check = runtimeSuppressionCheck("marketing");
   // Callers may impose more restrictions, never replace the ledger/key fence.
   const isSuppressed: SuppressionCheck = async (recipient) =>
-    (await check(recipient)) || (await options.isSuppressed?.(recipient)) === true;
+    (await marketingCheck(recipient)) || (await options.isSuppressed?.(recipient)) === true;
   return deliverEmail(email, { ...options, isSuppressed });
 }
 
@@ -70,7 +71,7 @@ export async function sendSignInEmail(email: OutboundEmail, options: SendEmailOp
   if (isBetaAuthEnabled()) {
     if (!isEmailDeliveryEnabled(getEnv("SEND_EMAILS"))) return { status: "disabled" } as const;
     // Opted-in beta does not inherit standard-mode lift or own-form permission.
-    if (await runtimeSuppressionCheck("marketing")(email.to)) return { status: "erased" } as const;
+    if (await marketingCheck(email.to)) return { status: "erased" } as const;
   }
   return deliverEmail(email, options);
 }
@@ -82,7 +83,7 @@ async function deliverEmail(
     deliveryEnabled = isEmailDeliveryEnabled(getEnv("SEND_EMAILS")),
     fetchEmail = fetch,
     log = console.info,
-    isSuppressed = runtimeSuppressionCheck("send"),
+    isSuppressed = requestedLinkCheck,
   }: SendEmailOptions,
 ) {
   if (await isSuppressed(email.to)) {

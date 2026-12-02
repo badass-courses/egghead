@@ -24,6 +24,21 @@ function runtimeFiles(path: string): string[] {
   });
 }
 
+function hasCustomerIoProducer(code: string) {
+  return /(?:(?:from\s*|(?:require|import)\s*\(\s*)["'](?:customerio|@customerio)\b|(?:track|api)\.customer\.io|["']customer\.io\/(?:identify|track))/.test(
+    code,
+  );
+}
+void test("producer fence detects static imports, require, dynamic import and event constants", () => {
+  for (const code of [
+    'import Client from "customerio-node"',
+    'const x = require("customerio-node")',
+    'await import("@customerio/cdp")',
+    'const event = "customer.io/identify"',
+  ])
+    assert.equal(hasCustomerIoProducer(code), true);
+  assert.equal(hasCustomerIoProducer('const neutral = "synthetic"'), false);
+});
 void test("standalone CB has no Customer.io producer outside the named guarded seam", () => {
   const offenders = [
     ...runtimeFiles("apps/web/src"),
@@ -32,12 +47,7 @@ void test("standalone CB has no Customer.io producer outside the named guarded s
     ...runtimeFiles("scripts"),
   ]
     .filter((file) => file !== "apps/web/src/coursebuilder/customer-io.ts")
-    .filter((file) => {
-      const code = source(file);
-      return /(?:from\s*["'](?:customerio|@customerio)\b|(?:track|api)\.customer\.io|["']customer\.io\/(?:identify|track))/.test(
-        code,
-      );
-    });
+    .filter((file) => hasCustomerIoProducer(source(file)));
   assert.deepEqual(
     offenders,
     [],
@@ -45,6 +55,24 @@ void test("standalone CB has no Customer.io producer outside the named guarded s
   );
   const seam = source("apps/web/src/coursebuilder/customer-io.ts");
   assert.match(seam, /runtimeSuppressionCheck\("marketing"\)/);
+});
+void test("installed generic providers cannot bypass the app guard or re-register the stock purchase sender", () => {
+  const registry = source("apps/builder-egghead/src/inngest/inngest.config.ts");
+  assert.match(registry, /filter\([\s\S]*config\.id\s*!==\s*['"]send-post-purchase-email['"]/);
+  assert.match(registry, /\bpostPurchaseEmail\b/);
+  assert.match(registry, /guardMissingKeyCreation\(handler\)/);
+  assert.doesNotMatch(
+    source("apps/builder-egghead/src/inngest/inngest.server.ts"),
+    /\bemailProvider\s*:/,
+  );
+  const config = source("apps/builder-egghead/src/coursebuilder/course-builder-config.ts");
+  assert.match(config, /adapter:\s*courseBuilderAdapter/);
+  assert.match(
+    source("apps/builder-egghead/src/db/index.ts"),
+    /guardVerificationToken\(\s*checkSdkMail/,
+  );
+  assert.doesNotMatch(source("apps/web/src/coursebuilder/config.ts"), /\bemailProvider\b/);
+  assert.doesNotMatch(source("apps/web/src/inngest/config.ts"), /courseBuilderCoreFunctions/);
 });
 void test("the auto-newsletter user-created workflow stays unregistered until explicit consent is implemented", () => {
   const registry = source("apps/builder-egghead/src/inngest/inngest.config.ts");
@@ -59,7 +87,7 @@ void test("builder generic and invitation sends use the all-tombstone boundary",
     assert.match(source(path), /isSuppressedRecipient/);
   assert.match(
     source("apps/builder-egghead/src/coursebuilder/erasure-suppression.ts"),
-    /isSuppressedRecipient = recipientCheck\("marketing"\)/,
+    /isSuppressedRecipient = recipientCheck\(['"]marketing['"]\)/,
   );
   assert.match(
     source("apps/builder-egghead/src/db/index.ts"),

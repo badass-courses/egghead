@@ -24,6 +24,7 @@ async function hasSignInIdentity(identifier: string, betaAuth: boolean) {
   if (!betaAuth) {
     const adapter = getSignInCourseBuilderAdapter();
     const user =
+      !process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] ||
       process.env["CREATE_USER_ON_LOGIN"] === "false"
         ? await adapter.getUserByEmail?.(identifier)
         : await adapter.findOrCreateUser(identifier);
@@ -72,7 +73,9 @@ export function createPostmarkEmailProvider(
   return PostmarkProvider({
     apiKey: apiKey ?? SUPPRESSED_EMAIL_API_KEY,
     from,
-    ...(isBetaAuthEnabled() ? { normalizeIdentifier: normalizeBetaAuthEmail } : {}),
+    // Preserve the Rails identity before Auth.js's contextual JS lowercasing,
+    // including the degraded existing-user path outside beta.
+    normalizeIdentifier: normalizeBetaAuthEmail,
     ...(authorization.kind === "self_service" ? { maxAge: SELF_SIGN_IN_ALLOWANCE_MS / 1000 } : {}),
     sendVerificationRequest:
       authorization.kind === "strict"
