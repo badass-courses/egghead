@@ -35,6 +35,7 @@ export type StripeEvidence = Map<
     complete?: boolean;
     paidChargesAfterErasure?: number;
     paidChargeIdsAfterErasure?: string[];
+    coverageGaps?: string[];
   }
 >;
 export type Match = { hmac: string; rawEmails: string[] };
@@ -46,7 +47,7 @@ export type RailsFacts = {
   lastSignInAt: string | null;
   customerIds: string[];
   subscriptions: { createdAt: string; live: boolean }[];
-  purchases: { createdAt: string; unrefunded: boolean }[];
+  purchases: { createdAt: string; unrefunded: boolean; selfInitiated?: boolean }[];
   coverage: "complete" | "partial";
 };
 export const TOMBSTONE = "erased";
@@ -415,7 +416,7 @@ export async function buildPlan(input: {
       const timestamp = date(value);
       if (afterErasure(timestamp)) returned = true;
     }
-    for (const row of [...purchases, ...subscriptions, ...merchantSubscriptions]) {
+    for (const row of [...subscriptions, ...merchantSubscriptions]) {
       const created = date(row["createdAt"]);
       if (created === null) candidate.blockers.push("missing financial event date");
       else if (afterErasure(created)) returned = true;
@@ -423,6 +424,35 @@ export async function buildPlan(input: {
     const stripeState = stripe.get(id);
     if (!stripeState || stripeState.complete === false)
       candidate.blockers.push("Stripe evidence missing");
+    candidate.blockers.push(...(stripeState?.coverageGaps ?? []));
+    const selfPurchase =
+      purchases.some(
+        (purchase) =>
+          purchase["userId"] === id &&
+          afterErasure(date(purchase["createdAt"])) &&
+          Number(purchase["totalAmount"]) > 0 &&
+          purchase["status"] === "Valid" &&
+          rows(snapshot, "MerchantSession").some(
+            (session) =>
+              session["id"] === purchase["merchantSessionId"] &&
+              typeof session["identifier"] === "string" &&
+              session["identifier"].startsWith("cs_"),
+          ) &&
+          !charges.some(
+            (charge) =>
+              charge["id"] === purchase["merchantChargeId"] && charge["merchantSubscriptionId"],
+          ),
+      ) ||
+      rail?.purchases.some(
+        (purchase) => purchase.selfInitiated && afterErasure(date(purchase.createdAt)),
+      ) === true;
+    if (
+      !selfPurchase &&
+      !stripeState?.paidChargesAfterErasure &&
+      (purchases.some((purchase) => afterErasure(date(purchase["createdAt"]))) ||
+        rail?.purchases.some((purchase) => afterErasure(date(purchase.createdAt))))
+    )
+      candidate.blockers.push("PURCHASE_ORIGIN_UNRESOLVED");
     candidate.liveSubscriptions = stripeState?.live ?? 0;
     candidate.paidChargesAfterErasure = stripeState?.paidChargesAfterErasure ?? 0;
     candidate.paidChargeIdsAfterErasure = stripeState?.paidChargeIdsAfterErasure ?? [];
@@ -433,7 +463,7 @@ export async function buildPlan(input: {
     if (afterErasure(date(rail?.lastSignInAt))) returned = true;
     if (
       rail?.subscriptions.some((s) => afterErasure(date(s.createdAt))) ||
-      rail?.purchases.some((p) => afterErasure(date(p.createdAt)))
+      rail?.purchases.some((p) => p.selfInitiated && afterErasure(date(p.createdAt)))
     )
       returned = true;
     const railsPaid =
@@ -476,15 +506,17 @@ export async function buildPlan(input: {
     };
     candidate.group = timeUnknown
       ? "erasure-time-unknown"
-      : candidate.paidChargesAfterErasure > 0
-        ? "charged after erasure"
-        : candidate.liveSubscriptions > 0 || railsPaid
-          ? "paid"
-          : returned
-            ? "returned"
-            : recent || stripeState?.recentPaid
-              ? "paid"
-              : "delete";
+      : selfPurchase
+        ? "returned"
+        : candidate.paidChargesAfterErasure > 0
+          ? "charged after erasure"
+          : candidate.liveSubscriptions > 0 || railsPaid
+            ? "paid"
+            : returned
+              ? "returned"
+              : recent || stripeState?.recentPaid
+                ? "paid"
+                : "delete";
     // Scan email columns using the same HMAC, never SQL collation/equality. JSON strings are
     // matched exactly to known IDs/emails, not substrings or LIKE. Unmapped matches stop apply.
     for (const [table, source] of Object.entries(snapshot)) {
@@ -704,6 +736,7 @@ export function resolveHolds(plan: { candidates: Candidate[]; blockers: string[]
     candidate.blockers = [...new Set([...candidate.blockers, ...blockers])].toSorted();
     if (
       candidate.blockers.includes("SHARED_TOMBSTONE_HMAC") ||
+      candidate.blockers.includes("CHECKOUT_ORIGIN_CONFLICT") ||
       (candidate.group === "delete" && candidate.blockers.length)
     )
       candidate.group = "held: unresolved coverage";

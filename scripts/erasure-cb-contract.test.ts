@@ -66,7 +66,16 @@ void test("candidate-scoped GETs, subscriptions use creation only, charges and f
     assert.equal(url.pathname, "/v1/charges");
     assert.ok(url.searchParams.has("created[gte]"));
     return Response.json({
-      data: [{ id: "ch_recent", created: 400, paid: true, refunded: false }],
+      data: [
+        {
+          id: "ch_recent",
+          customer: "cus_changed",
+          created: 400,
+          paid: true,
+          refunded: false,
+          invoice: { subscription: "sub_old", billing_reason: "subscription_cycle" },
+        },
+      ],
       has_more: false,
     });
   };
@@ -85,12 +94,24 @@ void test("candidate-scoped GETs, subscriptions use creation only, charges and f
     paidChargeIdsAfterErasure: ["ch_recent"],
     recentPaid: true,
     complete: true,
+    coverageGaps: [],
   });
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 4);
   assert.deepEqual(faults, [
     { prefix: target.hmac.slice(0, 16), kind: "live_subscription" },
     { prefix: target.hmac.slice(0, 16), kind: "charge_after_erasure" },
   ]);
+  target.checkoutChargeIds = ["ch_recent"];
+  const conflict = await readStripe({
+    key: "synthetic",
+    hmacKey: key,
+    identities: [target],
+    asOf: 500000,
+    onFault: () => {},
+    http,
+  });
+  assert.deepEqual(conflict.get(target.id)?.coverageGaps, ["CHECKOUT_ORIGIN_CONFLICT"]);
+  assert.equal(conflict.get(target.id)?.paidChargesAfterErasure, 0);
 });
 void test("partial Rails coverage leaves missing Stripe evidence reachable", async () => {
   const target = await identity();
@@ -178,7 +199,7 @@ void test("customer/subscription/charge pagination and exhausted 429 retries are
     onFault: () => {},
     http,
   });
-  assert.equal(calls, 6);
+  assert.equal(calls, 8);
   assert.equal(state.get(target.id)?.live, 1);
   assert.equal(state.get(target.id)?.latest, 100000);
   let attempts = 0;
@@ -204,16 +225,27 @@ void test("shared paid-charge observations stay per user but the public aggregat
     other = { ...target, id: "other" };
   const http: typeof fetch = (raw) => {
     const url = new URL(raw instanceof Request ? raw.url : raw);
-    if (url.pathname === "/v1/charges")
+    if (url.pathname === "/v1/charges" && url.searchParams.has("customer"))
       assert.ok(target.customerIds.includes(url.searchParams.get("customer") ?? ""));
     return Promise.resolve(
       Response.json(
         url.pathname === "/v1/charges"
           ? {
-              data: [{ id: "ch_shared", created: 400, paid: true, refunded: false }],
+              data: [
+                {
+                  id: "ch_shared",
+                  customer: "cus_changed",
+                  created: 400,
+                  paid: true,
+                  refunded: false,
+                  invoice: { subscription: "sub_shared", billing_reason: "subscription_cycle" },
+                },
+              ],
               has_more: false,
             }
-          : { data: [], has_more: false },
+          : url.pathname === "/v1/subscriptions"
+            ? { data: [{ id: "sub_shared", created: 100, status: "canceled" }], has_more: false }
+            : { data: [], has_more: false },
       ),
     );
   };
@@ -248,6 +280,66 @@ void test("shared paid-charge observations stay per user but the public aggregat
   });
   assert.equal(receipt.paidChargesAfterErasure, 1);
   assert.equal(JSON.stringify(receipt).includes("ch_shared"), false);
+});
+void test("customer-less paid charges are matched by normalized billing email; unreadable guest coverage is explicit", async () => {
+  const target = await identity();
+  target.customerIds = [];
+  const faults: unknown[] = [];
+  let guestCalls = 0;
+  const http: typeof fetch = (raw) => {
+    const url = new URL(raw instanceof Request ? raw.url : raw);
+    if (url.pathname === "/v1/charges") {
+      assert.equal(url.searchParams.has("customer"), false);
+      guestCalls++;
+      return Promise.resolve(
+        Response.json({
+          data: [
+            {
+              id: "ch_guest",
+              customer: null,
+              billing_details: { email: " ERASE@EXAMPLE.INVALID " },
+              created: 400,
+              paid: true,
+              refunded: false,
+              invoice: null,
+            },
+            { id: "ch_unpaid", customer: null, created: 400, paid: false, refunded: false },
+          ],
+          has_more: false,
+        }),
+      );
+    }
+    return Promise.resolve(Response.json({ data: [], has_more: false }));
+  };
+  const result = await readStripe({
+    key: "synthetic",
+    hmacKey: key,
+    identities: [target],
+    asOf: 500000,
+    http,
+    onFault: (fault) => faults.push(fault),
+  });
+  assert.equal(guestCalls, 1);
+  assert.deepEqual(result.get(target.id)?.coverageGaps, ["CHARGE_ORIGIN_UNRESOLVED"]);
+  assert.equal(result.get(target.id)?.recentPaid, true);
+  assert.equal(result.get(target.id)?.paidChargesAfterErasure, 0);
+  assert.equal(faults.length, 1);
+  assert.equal(JSON.stringify(faults).includes("charge_origin_unresolved"), true);
+  const forbidden: typeof fetch = (raw) => {
+    const url = new URL(raw instanceof Request ? raw.url : raw);
+    return url.pathname === "/v1/charges"
+      ? Promise.resolve(new Response("", { status: 403 }))
+      : http(raw);
+  };
+  const unchecked = await readStripe({
+    key: "synthetic",
+    hmacKey: key,
+    identities: [target],
+    asOf: 500000,
+    http: forbidden,
+    onFault: () => {},
+  });
+  assert.deepEqual(unchecked.get(target.id)?.coverageGaps, ["GUEST_CHARGES_UNCHECKED"]);
 });
 void test("receipt SHA is standard and encrypted targets authenticate", () => {
   assert.equal(sha("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");

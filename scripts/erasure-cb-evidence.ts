@@ -75,7 +75,13 @@ export const railsFactSchema = z.object({
   subscriptionIds: z.array(z.string().regex(/^sub_[A-Za-z0-9]+$/)).default([]),
   customerIds: z.array(z.string().regex(/^cus_[A-Za-z0-9]+$/)),
   subscriptions: z.array(z.object({ createdAt: z.iso.datetime(), live: z.boolean() })),
-  purchases: z.array(z.object({ createdAt: z.iso.datetime(), unrefunded: z.boolean() })),
+  purchases: z.array(
+    z.object({
+      createdAt: z.iso.datetime(),
+      unrefunded: z.boolean(),
+      selfInitiated: z.boolean().default(false),
+    }),
+  ),
   coverage: z.enum(["complete", "partial"]),
 });
 export const railsEvidenceSchema = z.object({
@@ -115,6 +121,7 @@ export function checkBackup(
     refuse("BACKUP_BRANCH_BINDING_MISMATCH");
   const age = now - Date.parse(proof.verifiedAt);
   if (age < 0 || age > 3600000 || Date.parse(proof.createdAt) > now) refuse("BACKUP_PROOF_EXPIRED");
+  if (now - Date.parse(proof.createdAt) > 24 * 3600000) refuse("BACKUP_TOO_OLD");
   if (newest <= Date.parse(proof.createdAt) || newest > now + 300000)
     refuse("PRODUCTION_LIVENESS_NOT_NEWER_THAN_BACKUP");
 }

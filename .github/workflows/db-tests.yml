@@ -23,7 +23,8 @@ on:
       - "packages/core/package.json"
       - "tsconfig.scripts.json"
       - "tsconfig.base.json"
-      - "scripts/rails-erasure-cb-evidence.rb"
+      - "scripts/rails-erasure-cb-*.rb"
+      - "scripts/fixtures/erasure-cb/**"
       - "scripts/sql/erasure-suppression.sql"
       - "apps/builder-egghead/test/fixtures/live-schema.sql"
       - "scripts/sql/rails-access-*"
@@ -128,6 +129,10 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Access delta (pure and MySQL)
         run: pnpm access:delta:test
+      - name: Ruby exporter fixture runtime
+        run: |
+          command -v ruby >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq ruby)
+          ruby --version
       # Reuse this throwaway MySQL instead of paying for another service/job setup.
       - name: CourseBuilder erasure native CLI and table policies (MySQL)
         env:

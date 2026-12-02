@@ -1,0 +1,99 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { readFile, mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { z } from "zod";
+import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
+import { openPlan } from "./erasure-cb-pass";
+import { railsEvidenceSchema } from "./erasure-cb-evidence";
+import { sha } from "./erasure-cb-model";
+import { sequence } from "./erasure-cb-sequence";
+
+const run = promisify(execFile);
+const root = new URL("./fixtures/erasure-cb/", import.meta.url);
+const file = (name: string) => fileURLToPath(new URL(name, root));
+const vectorsSchema = z.object({
+  key: z.string(),
+  cases: z.array(z.object({ input: z.string(), normalized: z.string(), hmac: z.string() })),
+});
+void test("shared Ruby/Node normalization vectors preserve plus tags, Unicode and Ruby strip semantics", async () => {
+  const vectors = vectorsSchema.parse(
+    JSON.parse(await readFile(file("normalization-vectors.json"), "utf8")),
+  );
+  await sequence(vectors.cases, async (row) => {
+    assert.equal(normalizeSuppressionEmail(row.input), row.normalized);
+    assert.equal(await suppressionHmac(row.input, vectors.key), row.hmac);
+  });
+});
+void test("actual Ruby exporter runs read-only model fixture and Node opens its live and committed sealed bytes", async () => {
+  await sequence(
+    [
+      "rails-erasure-cb-evidence.rb",
+      "rails-erasure-cb-support.rb",
+      "fixtures/erasure-cb/rails-runner.rb",
+    ],
+    async (name) => {
+      const syntax = await run("ruby", ["-c", fileURLToPath(new URL(name, import.meta.url))]);
+      assert.match(syntax.stdout, /Syntax OK/);
+    },
+  );
+  const vectors = vectorsSchema.parse(
+    JSON.parse(await readFile(file("normalization-vectors.json"), "utf8")),
+  );
+  const dir = await mkdtemp(path.join(process.env["TMPDIR"] ?? tmpdir(), "cb-erasure-ruby-"));
+  const env = {
+    ...process.env,
+    EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: vectors.key,
+    ERASURE_CANDIDATE_FILE: file("candidates.json"),
+    ERASURE_DATE_AUTHORITY_FILE: file("authority.json"),
+    ERASURE_DATE_AUTHORITY_SHA256: sha(await readFile(file("authority.json"), "utf8")),
+    ERASURE_RAILS_EVIDENCE_OUT: path.join(dir, "rails.sealed"),
+    ERASURE_FIXTURE_RAISE: "0",
+  };
+  const result = await run("ruby", [file("rails-runner.rb")], { env });
+  assert.equal(result.stderr, "");
+  assert.equal(result.stdout.includes("example.invalid"), false);
+  const fresh = railsEvidenceSchema.parse(
+    openPlan(await readFile(env.ERASURE_RAILS_EVIDENCE_OUT, "utf8"), vectors.key),
+  );
+  const committed = railsEvidenceSchema.parse(
+    openPlan(await readFile(file("ruby-sealed.json"), "utf8"), vectors.key),
+  );
+  assert.deepEqual(fresh.facts, committed.facts);
+  assert.equal(committed.candidateSha256, fresh.candidateSha256);
+  assert.equal(committed.erasureAuthoritySha256, fresh.erasureAuthoritySha256);
+  assert.equal(fresh.candidateSha256, sha(await readFile(file("candidates.json"), "utf8")));
+  assert.equal(fresh.facts.length, 3);
+  assert.equal(fresh.facts.filter((fact) => fact.evidence.coverage === "complete").length, 2);
+  const direct = fresh.facts.find((fact) => fact.evidence.customerIds.includes("cus_direct"));
+  assert.ok(direct);
+  assert.deepEqual(direct.evidence.subscriptionIds, ["sub_legacy"]);
+  assert.equal(direct.evidence.purchases[0]?.selfInitiated, true);
+  assert.equal(direct.evidence.purchases[0]?.unrefunded, false);
+  const contact = fresh.facts.find((fact) => fact.evidence.customerIds.includes("cus_account"));
+  assert.ok(contact);
+  assert.equal(contact.evidence.coverage, "complete");
+  assert.deepEqual(contact.evidence.subscriptionIds, ["sub_account"]);
+  assert.equal(contact.evidence.purchases[0]?.selfInitiated, false);
+  assert.equal(fresh.facts.filter((fact) => fact.evidence.erasureAt === null).length, 1);
+  await assert.rejects(
+    run("ruby", [file("rails-runner.rb")], {
+      env: {
+        ...env,
+        ERASURE_FIXTURE_RAISE: "1",
+        ERASURE_RAILS_EVIDENCE_OUT: path.join(dir, "failure.sealed"),
+      },
+    }),
+    (error: unknown) => {
+      const parsed = z.object({ stderr: z.string() }).parse(error);
+      assert.match(parsed.stderr, /RAILS_READ_OR_AUTHORITY_INVALID/);
+      assert.equal(parsed.stderr.includes("fixture_private_association_error"), false);
+      assert.equal(parsed.stderr.includes("logger_not_restored"), false);
+      return true;
+    },
+  );
+});

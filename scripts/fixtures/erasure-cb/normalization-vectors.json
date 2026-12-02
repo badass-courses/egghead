@@ -1,0 +1,35 @@
+{
+  "key": "synthetic-ruby-fixture-key",
+  "cases": [
+    {
+      "input": " MiXeD@Example.INVALID ",
+      "normalized": "mixed@example.invalid",
+      "hmac": "7f70ba2f2d235e2160e184eb1cfb8fa02729654c1e08df8481e79df7390945e0"
+    },
+    {
+      "input": "\u0000\tCase+Tag@Example.INVALID\r\n",
+      "normalized": "case+tag@example.invalid",
+      "hmac": "47d05b9fb6d0705283c00b57807b499c2d8e968c4df7af6e2c6195fe63c89a86"
+    },
+    {
+      "input": "person+second@example.invalid",
+      "normalized": "person+second@example.invalid",
+      "hmac": "0dfdcc487de60ba733a2612cfdd5e2331448e6d62a87a3048fc173290f531a43"
+    },
+    {
+      "input": "İΣΟΣ@EXAMPLE.INVALID",
+      "normalized": "i̇σοσ@example.invalid",
+      "hmac": "f61d797c4128b53739737ea46fc1ed25d3802e223062419e4cb3f5fbd1a92458"
+    },
+    {
+      "input": " É@EXAMPLE.INVALID ",
+      "normalized": " é@example.invalid ",
+      "hmac": "1704675047867e8ec9722b2f030da909518ce85c0753ec3e0813faa4c1a42dc5"
+    },
+    {
+      "input": "Ä@example.invalid",
+      "normalized": "ä@example.invalid",
+      "hmac": "e428863b1cdfe9d083a1486958d29928c6b3aa52df1b2b9368d639145471d3da"
+    }
+  ]
+}

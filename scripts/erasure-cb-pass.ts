@@ -15,6 +15,7 @@ import {
   date,
   TOMBSTONE,
   type Candidate,
+  type Column,
   type RailsFacts,
   type Snapshot,
 } from "./erasure-cb-model";
@@ -28,7 +29,15 @@ import {
   queryRows,
   type Db,
 } from "./erasure-cb-store";
-import { discover, schemaSql, targeted, findingsFor, type Discovery } from "./erasure-cb-reads";
+import {
+  discover,
+  schemaSql,
+  targeted,
+  findingsFor,
+  heldOwnSnapshot,
+  lockPrimaryRows,
+  type Discovery,
+} from "./erasure-cb-reads";
 import { readStripe, type BillingIdentity, type BillingFault } from "./erasure-cb-stripe";
 import { sequence } from "./erasure-cb-sequence";
 import {
@@ -52,7 +61,7 @@ const groupSchema = z.enum([
   "charged after erasure",
 ]);
 const receiptSchema = z.object({
-  version: z.literal(3),
+  version: z.literal(4),
   mode: z.literal("dry-run"),
   asOf: z.iso.datetime(),
   source: z.string(),
@@ -129,6 +138,7 @@ export function assertApplicable(input: {
   expectedSha: string;
   actualSha: string;
 }) {
+  if (input.receipt.groups.delete === 0) refuse("NOTHING_DELETABLE");
   if (input.expectedSha !== input.actualSha) refuse("RECEIPT_SHA_MISMATCH");
   if (input.receipt.source !== input.pinned.source) refuse("SOURCE_MISMATCH");
   if (input.receipt.schema !== input.pinned.schema) refuse("SCHEMA_MISMATCH");
@@ -199,6 +209,31 @@ function billing(
       id,
       hmac: match.hmac,
       subscriptionIds,
+      checkoutChargeIds: (data["egghead_Purchase"] ?? [])
+        .filter(
+          (row) =>
+            row["userId"] === id &&
+            (data["egghead_MerchantSession"] ?? []).some(
+              (session) =>
+                session["id"] === row["merchantSessionId"] &&
+                typeof session["identifier"] === "string" &&
+                session["identifier"].startsWith("cs_"),
+            ) &&
+            (date(row["createdAt"]) ?? -Infinity) >
+              (date(rails.get(match.hmac)?.erasureAt) ?? Infinity) &&
+            Number(row["totalAmount"]) > 0 &&
+            row["status"] === "Valid",
+        )
+        .flatMap((purchase) =>
+          (data["egghead_MerchantCharge"] ?? [])
+            .filter(
+              (charge) =>
+                charge["id"] === purchase["merchantChargeId"] &&
+                charge["userId"] === id &&
+                !charge["merchantSubscriptionId"],
+            )
+            .map((charge) => z.string().parse(charge["identifier"])),
+        ),
       emails: [...new Set([...match.rawEmails, z.string().parse(user?.["email"])])],
       customerIds: customers,
       rails: rails.get(match.hmac),
@@ -216,17 +251,19 @@ function needsSentinel(candidates: Candidate[]) {
     ),
   );
 }
-async function inspectSentinel(
+export async function inspectSentinel(
   db: Db,
+  columns: Column[],
   lock = false,
   deadlineAt?: number,
 ): Promise<"absent" | "valid" | "collision"> {
   const rows = await queryRows(
     db,
-    "SELECT id,email,name,role,fields FROM egghead_User WHERE id = ?" + (lock ? " FOR UPDATE" : ""),
+    "SELECT * FROM egghead_User WHERE id = ?",
     [TOMBSTONE],
     deadlineTimeout(deadlineAt, "TRANSACTION_WRITE_BUDGET_EXCEEDED"),
   );
+  if (lock) await lockPrimaryRows(db, columns, "egghead_User", rows, deadlineAt);
   const row = rows[0];
   if (
     row &&
@@ -251,26 +288,25 @@ async function inspectSentinel(
       "OrganizationMembership",
     ],
     async (table) => {
-      if (
-        (
-          await queryRows(
-            db,
-            "SELECT userId FROM " +
-              identifier("egghead_" + table) +
-              " WHERE userId = ? LIMIT 1" +
-              (lock ? " FOR UPDATE" : ""),
-            [TOMBSTONE],
-            deadlineTimeout(deadlineAt, "TRANSACTION_WRITE_BUDGET_EXCEEDED"),
-          )
-        ).length
-      )
-        authCollision = true;
+      const tableName = "egghead_" + table;
+      const found = await queryRows(
+        db,
+        "SELECT * FROM " + identifier(tableName) + " WHERE userId = ? LIMIT 1",
+        [TOMBSTONE],
+        deadlineTimeout(deadlineAt, "TRANSACTION_WRITE_BUDGET_EXCEEDED"),
+      );
+      if (lock) await lockPrimaryRows(db, columns, tableName, found, deadlineAt);
+      if (found.length) authCollision = true;
     },
   );
   return authCollision ? "collision" : row ? "valid" : "absent";
 }
-async function sentinel(db: Db, deadlineAt: number): Promise<"created" | "verified"> {
-  const state = await inspectSentinel(db, true, deadlineAt);
+async function sentinel(
+  db: Db,
+  columns: Column[],
+  deadlineAt: number,
+): Promise<"created" | "verified"> {
+  const state = await inspectSentinel(db, columns, true, deadlineAt);
   if (state === "collision") refuse("SENTINEL_COLLISION");
   if (state === "absent") {
     await db.execute(
@@ -458,6 +494,9 @@ export async function runCli(
         }),
       );
     });
+    for (const piece of pieces)
+      for (const candidate of piece.candidates)
+        candidate.blockers.push(...(discovery.userBlockers.get(candidate.id) ?? []));
     const plan = resolveHolds({ ...mergePlans(pieces), blockers: discovery.blockers });
     for (const candidate of plan.candidates)
       if (
@@ -472,7 +511,7 @@ export async function runCli(
     const auxiliarySentinel = needsSentinel(
       plan.candidates.filter((candidate) => candidate.group === "delete"),
     )
-      ? await inspectSentinel(db)
+      ? await inspectSentinel(db, columns)
       : "not-needed";
     if (auxiliarySentinel === "collision") {
       if (args.apply) refuse("SENTINEL_COLLISION");
@@ -494,7 +533,9 @@ export async function runCli(
             }
           : {}),
       },
-      version: 3,
+      version: 4,
+      readyForApply:
+        baseReceipt.groups.delete > 0 && !baseReceipt.blockers.length && !dates.codes.length,
       branch: sourceProof.branch,
       credentialId: sourceProof.credentialId,
       sourceProofSha256: sha(sourceBytes),
@@ -561,16 +602,14 @@ export async function runCli(
         paidChargesAfterErasure: fullReceipt.paidChargesAfterErasure,
         payloadScanMs: scannedMs,
         expectedDeleteCount: fullReceipt.groups.delete,
-        readyForApply:
-          !fullReceipt.blockers.length &&
-          !fullReceipt.targets.some(
-            (target) => target.group === "delete" && target.blockers.length,
-          ),
+        readyForApply: fullReceipt.readyForApply,
       });
       return fullReceipt.blockers.length ||
         fullReceipt.targets.some((target) => target.group === "delete" && target.blockers.length)
         ? 2
-        : 0;
+        : fullReceipt.groups.delete === 0 && fullReceipt.targets.length > 0
+          ? 3
+          : 0;
     }
     if (!pinned || !pinnedBytes || !sealed) refuse("APPLY_PREREQUISITES_MISSING");
     const deleteIds = new Set(sealed.targets.filter((t) => t.group === "delete").map((t) => t.id));
@@ -666,7 +705,7 @@ export async function runCli(
             refuse("PER_USER_DELETE_DRIFT");
           if (performance.now() - start > 10000) refuse("TRANSACTION_READ_BUDGET_EXCEEDED");
           const sentinelEffect = needsSentinel([observed])
-            ? await sentinel(db, start + 15000)
+            ? await sentinel(db, columns, start + 15000)
             : "not-needed";
           const changes = observed.changes.toSorted(
             (a, b) => Number(a.table === "egghead_User") - Number(b.table === "egghead_User"),
@@ -759,7 +798,12 @@ export async function runCli(
         const match = discovery.matches.get(id);
         if (!match) refuse("HELD_MATCH_MISSING");
         const after = await targeted({ db, columns, id, match, discovery });
-        if (keyed(before, key) !== keyed(after, key)) refuse("HELD_DATA_READBACK_DRIFT");
+        const committed = deletePlan.candidates.flatMap((candidate) => candidate.changes);
+        if (
+          keyed(heldOwnSnapshot(before, id, committed), key) !==
+          keyed(heldOwnSnapshot(after, id), key)
+        )
+          refuse("HELD_DATA_READBACK_DRIFT");
       });
       if (sentinelInserts !== (auxiliarySentinel === "absent" ? 1 : 0))
         refuse("SENTINEL_WRITE_COUNT_DRIFT");

@@ -4,6 +4,7 @@ require 'json'
 require 'openssl'
 require 'digest'
 require 'time'
+require_relative 'rails-erasure-cb-support'
 
 begin
   old_logger = defined?(ActiveRecord::Base) ? ActiveRecord::Base.logger : nil
@@ -28,19 +29,21 @@ begin
   end
   dates = events.to_h { |row| [row.fetch('hmac'), row.fetch('erasedAt')] }
   ActiveRecord::Base.logger = nil
-  hash_email = ->(email) { OpenSSL::HMAC.hexdigest('SHA256', key, email.to_s.strip.downcase) }
+  hash_email = ->(email) { ErasureCbSupport.hash_email(email, key) }
   user_ids = Hash.new { |h, k| h[k] = [] }
   facts = []
   iso = ->(value) { value&.utc&.iso8601(3) }
   ActiveRecord::Base.transaction do
     ActiveRecord::Base.connection.execute('SET TRANSACTION READ ONLY')
     User.select(:id, :email).find_each do |user|
+      next if ErasureCbSupport.normalize_email(user.email).empty?
       digest = hash_email.call(user.email)
       user_ids[digest] << user.id if targets.include?(digest)
     end
     # Resolve the stable person from the original opt-out, even after Rails has
     # scrambled User.email. Match by HMAC in Ruby, never SQL email collation.
     Mailkick::OptOut.where(active: true, list: nil).find_each do |optout|
+      next if ErasureCbSupport.normalize_email(optout.email).empty?
       digest = hash_email.call(optout.email)
       next unless targets.include?(digest)
       if optout.user_type == 'User'
@@ -78,12 +81,13 @@ begin
         end
         SellablePurchase.where(user_id: user.id).find_each do |purchase|
           complete = false if purchase.created_at.nil?
-          purchases << { createdAt: iso.call(purchase.created_at), unrefunded: purchase.purchase_state != 'refunded' } if purchase.created_at
+          purchases << { createdAt: iso.call(purchase.created_at), unrefunded: purchase.purchase_state != 'refunded', selfInitiated: true } if purchase.created_at
         end
         Gift.where(user_id: user.id).find_each do |gift|
           complete = false if gift.created_at.nil?
-          # Gift rows have no refund flag; preserve conservatively as paid.
-          purchases << { createdAt: iso.call(gift.created_at), unrefunded: true } if gift.created_at
+          # Gift.user is the recipient assigned by Gift::Claim, not proof of who paid.
+          # No refund flag: preserve conservatively, never certify a self-initiated purchase.
+          purchases << { createdAt: iso.call(gift.created_at), unrefunded: true, selfInitiated: false } if gift.created_at
         end
       end
       erasure_at = dates[digest]
@@ -92,14 +96,7 @@ begin
     end
   end
   payload = { version: 2, capturedAt: Time.now.utc.iso8601(3), candidateSha256: Digest::SHA256.hexdigest(candidate_bytes), erasureDateAuthority: authority.fetch('approval'), erasureAuthoritySha256: Digest::SHA256.hexdigest(authority_bytes), facts: facts }
-  cipher = OpenSSL::Cipher.new('aes-256-gcm')
-  cipher.encrypt
-  cipher.key = OpenSSL::KDF.hkdf(key, salt: 'egghead-erasure-cb-v1', info: 'private-target-plan', length: 32, hash: 'SHA256')
-  iv = OpenSSL::Random.random_bytes(12)
-  cipher.iv = iv
-  cipher.auth_data = ''
-  encrypted = cipher.update(JSON.generate(payload)) + cipher.final
-  sealed = JSON.generate({ iv: iv.unpack1('H*'), tag: cipher.auth_tag.unpack1('H*'), ciphertext: encrypted.unpack1('H*') })
+  sealed = ErasureCbSupport.seal(payload, key)
   File.open(ENV.fetch('ERASURE_RAILS_EVIDENCE_OUT'), File::WRONLY | File::CREAT | File::EXCL, 0600) { |file| file.write(sealed) }
   puts JSON.generate({ event: 'rails_erasure_evidence', candidates: facts.length, partial: facts.count { |f| f[:evidence][:coverage] == 'partial' }, unknownErasureDates: facts.count { |f| f[:evidence][:erasureAt].nil? }, sha256: Digest::SHA256.hexdigest(sealed) })
 rescue

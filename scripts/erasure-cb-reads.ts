@@ -9,6 +9,7 @@ import {
   sha,
   type Cell,
   type Column,
+  type Change,
   type Match,
   type Row,
   type Snapshot,
@@ -29,6 +30,7 @@ export type Discovery = {
   tombstones: Row[];
   hits: Hit[];
   blockers: string[];
+  userBlockers: Map<string, string[]>;
   scannedRows: number;
 };
 const textType = (c: Column) => /char|text|json|enum/.test(c.dataType);
@@ -106,6 +108,7 @@ export async function discover(
     tombstones: [],
     hits: [],
     blockers: [],
+    userBlockers: new Map(),
     scannedRows: 0,
   };
   await walk({
@@ -151,8 +154,7 @@ export async function discover(
     const select = columns.filter((c) => c.table === table && textType(c)).map((c) => c.column);
     if (!select.length) return;
     if (!primary(columns, table).length) {
-      result.blockers.push("UNSCANNABLE_TABLE:" + table);
-      return;
+      refuse("UNSCANNABLE_TABLE:" + table);
     }
     await walk({
       db,
@@ -171,7 +173,7 @@ export async function discover(
               [s].concat(s.match(/[^\s<>"'(),;:/?=&]+@[^\s<>"'(),;:/?=&]+/g) ?? []),
             );
             await sequence([...new Set(emails.filter((s) => s.includes("@")))], async (email) => {
-              const normalized = normalizeSuppressionEmail(email);
+              const normalized = normalizeSuppressionEmail(email.replace(/[.,!?;:)\]}]+$/u, ""));
               const hmac = cache.get(normalized) ?? (await suppressionHmac(normalized, key));
               if (cache.size > 10000) cache.clear();
               cache.set(normalized, hmac);
@@ -185,7 +187,7 @@ export async function discover(
               }
               const existing = result.matches.get(id);
               if (existing && existing.hmac !== hmac)
-                result.blockers.push("MULTIPLE_SUPPRESSED_IDENTITIES_FOR_USER");
+                result.userBlockers.set(id, ["MULTIPLE_SUPPRESSED_IDENTITIES_FOR_USER"]);
               result.matches.set(id, {
                 hmac,
                 rawEmails: [...new Set([...(existing?.rawEmails ?? []), email])],
@@ -272,6 +274,32 @@ export async function schemaSql(db: Db, columns: Column[]) {
   });
   return parts.join("\n\n") + "\n";
 }
+const orderedCells = (value: Row) =>
+  Object.entries(value).toSorted(([a], [b]) => a.localeCompare(b));
+export async function lockPrimaryRows(
+  db: Db,
+  columns: Column[],
+  table: string,
+  rows: Row[],
+  deadlineAt?: number,
+): Promise<Row[]> {
+  const keys = primary(columns, table);
+  if (!keys.length) refuse(`TABLE_PRIMARY_KEY_MISSING:${table}`);
+  const result: Row[] = [];
+  await sequence(rows, async (row) => {
+    const locked = await queryRows(
+      db,
+      `SELECT * FROM ${identifier(table)} WHERE ${keys.map((column) => `${identifier(column)} <=> ?`).join(" AND ")} LIMIT 1 FOR UPDATE`,
+      keys.map((column) => row[column] ?? null),
+      deadlineTimeout(deadlineAt, "TRANSACTION_READ_BUDGET_EXCEEDED"),
+    );
+    const actual = locked[0];
+    if (locked.length !== 1 || !actual || sha(orderedCells(actual)) !== sha(orderedCells(row)))
+      refuse("LOCKED_PRIMARY_KEY_DRIFT");
+    result.push(...locked);
+  });
+  return result;
+}
 export async function targeted(input: {
   db: Db;
   columns: Column[];
@@ -306,17 +334,7 @@ export async function targeted(input: {
       return;
     }
     // Relation predicates may be unindexed. Never lock their scans: lock exact primary keys only.
-    const keys = primary(columns, table);
-    await sequence(rows, async (row) => {
-      const locked = await queryRows(
-        db,
-        `SELECT * FROM ${identifier(table)} WHERE ${keys.map((column) => `${identifier(column)} <=> ?`).join(" AND ")} LIMIT 1 FOR UPDATE`,
-        keys.map((column) => row[column] ?? null),
-        deadlineTimeout(readDeadline, "TRANSACTION_READ_BUDGET_EXCEEDED"),
-      );
-      if (locked.length !== 1 || sha(locked[0]) !== sha(row)) refuse("LOCKED_PRIMARY_KEY_DRIFT");
-      append(table, locked);
-    });
+    append(table, await lockPrimaryRows(db, columns, table, rows, readDeadline));
   };
   const read = async (table: string, column: string, raw: Cell[]) => {
     const values = [...new Set(raw.filter((v) => v !== null))];
@@ -395,6 +413,46 @@ export async function targeted(input: {
   // Preserve empty required tables for the planner, not an unfiltered data snapshot.
   for (const table of policyTables) data[table] ??= [];
   return data;
+}
+export function heldOwnSnapshot(
+  snapshot: Snapshot,
+  id: string,
+  committed: Change[] = [],
+): Snapshot {
+  const memberIds = new Set(
+    (snapshot["egghead_OrganizationMembership"] ?? [])
+      .filter((row) => row["userId"] === id)
+      .map((row) => row["id"]),
+  );
+  const customerIds = new Set(
+    (snapshot["egghead_MerchantCustomer"] ?? [])
+      .filter((row) => row["userId"] === id)
+      .map((row) => row["id"]),
+  );
+  return Object.fromEntries(
+    Object.entries(snapshot).map(([table, rows]) => [
+      table,
+      rows
+        .filter(
+          (row) =>
+            table === "egghead_ErasureSuppression" ||
+            (table === "egghead_User" && row["id"] === id) ||
+            row["userId"] === id ||
+            row["personalOrganizationUserId"] === id ||
+            memberIds.has(row["organizationMembershipId"]) ||
+            customerIds.has(row["merchantCustomerId"]),
+        )
+        .flatMap((row) => {
+          const change = committed.find(
+            (entry) =>
+              entry.table === table &&
+              Object.entries(entry.key).every(([column, value]) => row[column] === value),
+          );
+          return change ? (change.set === null ? [] : [{ ...row, ...change.set }]) : [row];
+        })
+        .toSorted((a, b) => sha(a).localeCompare(sha(b))),
+    ]),
+  );
 }
 export function findingsFor(discovery: Discovery) {
   const result = new Map<string, string[]>();
