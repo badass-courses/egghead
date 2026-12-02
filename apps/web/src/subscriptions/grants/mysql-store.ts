@@ -5,6 +5,7 @@ import { EGGHEAD_SUBSCRIPTION_ENTITLEMENT } from "../access";
 import { IMPORTED_GRANT_SOURCE, type GrantBoundary } from "./policy";
 import {
   assertGrantResolution,
+  grantResolutionReceipt,
   type GrantStore,
   type GrantTransaction,
   type ParkedInspection,
@@ -327,6 +328,7 @@ export function createMysqlGrantStore(
           }
           await db.beginTransaction();
           const startedAt = Date.now();
+          let originalParked: ParkedInspection["parked"] | undefined;
           try {
             if (resolution) {
               const claim = receiptRows.parse(
@@ -343,6 +345,7 @@ export function createMysqlGrantStore(
               );
               if (claim[0][0]?.stripeEventId !== eventId || original?.eventId !== eventId)
                 throw new Error("No parked event to reconcile");
+              originalParked = original.parked;
               const resolved = receiptRows.parse(
                 await db.execute(
                   "SELECT stripeEventId FROM GrantEventResolution WHERE stripeEventId = ?",
@@ -490,7 +493,12 @@ export function createMysqlGrantStore(
               assertGrantResolution(receipt, resolution.operator);
               await db.execute(
                 "INSERT /*vt+ QUERY_TIMEOUT_MS=2000 */ INTO GrantEventResolution (stripeEventId, resolvedAt, operator, receipt) VALUES (?, ?, ?, ?)",
-                [eventId, receipt.observedAt, resolution.operator, JSON.stringify(receipt)],
+                [
+                  eventId,
+                  receipt.observedAt,
+                  resolution.operator,
+                  JSON.stringify(grantResolutionReceipt(receipt, originalParked)),
+                ],
               );
             } else
               await db.execute(

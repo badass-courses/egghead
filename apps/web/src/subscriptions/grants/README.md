@@ -154,7 +154,7 @@ Normal grant transactions take event claim, then MerchantCustomer **primary-key 
 
 ### Operator inspect and reconcile
 
-Apply additive, idempotent `migrations/0002-parked-resolution.sql` through the approved PlanetScale deploy-request path before writer activation. It creates only `GrantEventResolution`; no existing table or parked receipt changes. A resolved row contains the original event id, resolution time, operator and outcome receipt. Read back the exact schema after deployment, not just a successful DDL response.
+Apply additive, idempotent `migrations/0002-parked-resolution.sql` through the approved PlanetScale deploy-request path before writer activation. It creates only `GrantEventResolution`; no existing table or parked receipt changes. A resolved row contains the original event id, resolution time, operator and a strictly projected outcome receipt. That JSON contains only the original keyed `customerRef` (or the explicit `unavailable` marker), observation time, and reason/before/after outcome facts. It never inherits email, raw CB user ids, raw grant ids, provider references or future extra fields from the working receipt. Memory and real SQL privacy regressions enforce this whitelist. Read back the exact schema after deployment, not just a successful DDL response.
 
 ```sh
 # Default inspect only; no Stripe fetch or access writes.

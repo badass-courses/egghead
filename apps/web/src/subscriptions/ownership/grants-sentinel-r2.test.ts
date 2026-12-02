@@ -6,7 +6,7 @@ import * as stripeReaders from "../shadow/stripe-reader";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { erasureSentinelSupportFault } from "@egghead/core/erasure-sentinel";
 vi.mock("next/server", () => ({ connection: async () => {} }));
-import { MemoryGrantStore } from "../grants/store";
+import { MemoryGrantStore, grantResolutionReceipt } from "../grants/store";
 import { dispatchGrantEvent, type GrantDependencies } from "../grants/handler";
 import { catchUpGrantEvents } from "../grants/catch-up";
 import { reconcileParkedGrant, runGrantReconcile } from "../grants/reconcile-parked";
@@ -339,6 +339,48 @@ describe("append-only parked reconciliation", () => {
       mode: "already_resolved",
     });
     expect(f.store.resolutions.size).toBe(1);
+  });
+  it("resolution JSON admits only the keyed reference and whitelisted numeric outcome facts, never identity or provider fields", async () => {
+    const f = fixture();
+    await dispatchGrantEvent(event("a"), f.dependencies, now * 1000);
+    const parked = f.store.receipts.get("evt_a")?.parked;
+    f.erased.clear();
+    const resolved = await dispatchGrantEvent(event("a"), f.dependencies, now * 1000 + 1000, {
+      operator: "desk",
+    });
+    if (resolved.status !== "complete") throw new Error("Expected resolution");
+    const enriched = {
+      ...resolved.receipt,
+      email: "private@example.invalid",
+      userId: "synthetic_private_cb_user",
+      outcomes: resolved.receipt.outcomes.map((outcome) =>
+        Object.assign({}, outcome, {
+          userId: "synthetic_private_cb_user",
+          email: "private@example.invalid",
+          beneficiary: "synthetic_private_cb_user",
+        }),
+      ),
+    };
+    const safe = grantResolutionReceipt(enriched, parked);
+    expect(f.store.resolutions.get("evt_a")?.receipt).toEqual(safe);
+    expect(Object.keys(safe).toSorted()).toEqual(["customerRef", "observedAt", "outcomes"]);
+    expect(safe.customerRef).toMatch(/^[a-f0-9]{24}$/);
+    for (const outcome of safe.outcomes)
+      expect(Object.keys(outcome).toSorted()).toEqual(["after", "before", "reason"]);
+    const json = JSON.stringify(safe);
+    for (const forbidden of [
+      "private@example.invalid",
+      "synthetic_private_cb_user",
+      "sub_a",
+      "grant_a",
+      "inv_a",
+      "evt_a",
+      "userId",
+      "email",
+      "beneficiary",
+    ])
+      expect(json).not.toContain(forbidden);
+    expect(() => grantResolutionReceipt(enriched, undefined)).toThrow("opaque");
   });
   it("operator CLI is inspect-only by default and apply uses one exact authenticated Stripe GET", async () => {
     const f = fixture();

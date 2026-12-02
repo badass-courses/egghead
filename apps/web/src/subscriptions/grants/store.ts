@@ -62,7 +62,42 @@ export interface GrantPreparation {
   mappings(subscriptionId: string): Promise<string[]>;
   readGrants(sourceIds: string[]): Promise<Map<string, GrantBoundary[]>>;
 }
-export type GrantResolution = { operator: string; resolvedAt: number; receipt: GrantReceipt };
+export type GrantResolutionReceipt = {
+  customerRef: string;
+  observedAt: number;
+  outcomes: { reason: GrantOutcome["reason"]; before: number | null; after: number | null }[];
+};
+export type GrantResolution = {
+  operator: string;
+  resolvedAt: number;
+  receipt: GrantResolutionReceipt;
+};
+
+const resolutionBoundary = (value: number | null | undefined) =>
+  typeof value === "number" && Number.isFinite(value) ? value : null;
+
+/** New audit storage never inherits identity/provider ids or future fields from
+ * the working receipt. Its only identity reference is the original keyed ref. */
+export function grantResolutionReceipt(
+  receipt: GrantReceipt,
+  parked: ErasureSentinelSupportFault | undefined,
+): GrantResolutionReceipt {
+  const ref = parked?.customerRef;
+  if (typeof ref !== "string" || !/^(?:[a-f0-9]{24}|unavailable)$/.test(ref))
+    throw new Error("Resolution requires the original opaque customer reference");
+  assertGrantResolution(receipt, "projection");
+  if (!Number.isSafeInteger(receipt.observedAt) || receipt.observedAt < 0)
+    throw new Error("Resolution requires a numeric observation time");
+  return {
+    customerRef: ref,
+    observedAt: receipt.observedAt,
+    outcomes: receipt.outcomes.map((outcome) => ({
+      reason: outcome.reason,
+      before: resolutionBoundary(outcome.before),
+      after: resolutionBoundary(outcome.after),
+    })),
+  };
+}
 export type ParkedInspection = {
   eventId: string;
   observedAt: number;
@@ -197,14 +232,16 @@ export class MemoryGrantStore implements GrantStore {
       });
       if (receipt.eventId !== eventId) throw new Error("Grant receipt event mismatch");
       if (resolution) assertGrantResolution(receipt, resolution.operator);
+      const resolutionRow = resolution
+        ? {
+            operator: resolution.operator,
+            resolvedAt: receipt.observedAt,
+            receipt: grantResolutionReceipt(receipt, existing?.parked),
+          }
+        : undefined;
       this.grants.clear();
       for (const [id, row] of copy) this.grants.set(id, row);
-      if (resolution)
-        this.resolutions.set(eventId, {
-          operator: resolution.operator,
-          resolvedAt: receipt.observedAt,
-          receipt,
-        });
+      if (resolutionRow) this.resolutions.set(eventId, resolutionRow);
       else this.receipts.set(eventId, receipt);
       return { status: "complete" as const, receipt };
     });

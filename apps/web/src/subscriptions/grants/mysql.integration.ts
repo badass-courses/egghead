@@ -951,6 +951,41 @@ void test("resolution appends atomically, preserves parked bytes and claims, cou
     operator: "desk",
     resolvedAt: now * 1000 + 1000,
   });
+  const storedRows = z
+    .tuple([z.array(z.object({ json: z.string() })), z.unknown()])
+    .parse(
+      await db().execute(
+        "SELECT CAST(receipt AS CHAR) AS json FROM GrantEventResolution WHERE stripeEventId = ?",
+        [renewalEvent.id],
+      ),
+    );
+  const encoded = storedRows[0][0]?.json;
+  if (!encoded) throw new Error("Missing resolution JSON");
+  const stored: unknown = JSON.parse(encoded);
+  const safe = z
+    .object({
+      customerRef: z.string().regex(/^[a-f0-9]{24}$/),
+      observedAt: z.number().int(),
+      outcomes: z.array(
+        z
+          .object({ reason: z.literal("paid_extension"), before: z.number(), after: z.number() })
+          .strict(),
+      ),
+    })
+    .strict()
+    .parse(stored);
+  assert.equal(safe.outcomes.length, 1);
+  for (const forbidden of [
+    "@",
+    "userId",
+    "email",
+    "beneficiary",
+    "grantId",
+    "subscriptionId",
+    "evidenceInvoiceId",
+    renewalEvent.id,
+  ])
+    assert.ok(!encoded.includes(forbidden));
   const ddl = await readFile(
     new URL("./migrations/0002-parked-resolution.sql", import.meta.url),
     "utf8",
