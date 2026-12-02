@@ -24,6 +24,11 @@ export type GrantOutcome = {
   nextPaymentAttempt?: number | null;
   extensionLimit?: number;
   invoiceLinePeriodStart?: number;
+  previousPeriodStart?: number;
+  payerEvidence?: GrantBoundary["payerEvidence"];
+  sourceSeats?: number;
+  organizationGrant?: boolean;
+  rosterSource?: "cb_live_grants";
   waiverManifestSha256?: string;
   evidenceReason?: Extract<PaidEvidence, { kind: "refused" }>["reason"];
   invoiceStatus?: Exclude<Extract<PaidEvidence, { kind: "refused" }>["invoiceStatus"], undefined>;
@@ -33,6 +38,8 @@ export type GrantReceipt = {
   observedAt: number;
   projectionReason: "rails-owner" | "not-egghead" | "not-rails-owner" | "not-subscription";
   terminalZeroSeatSubscriptions: string[];
+  /** Optional only for compatibility with receipts committed before team support. */
+  quantityChangedSubscriptions?: string[];
   outcomes: GrantOutcome[];
   skippedSubscriptions: number;
   ownershipSkips: number;
@@ -46,6 +53,10 @@ export interface GrantTransaction {
   lockGrants(sourceIds: string[]): Promise<Map<string, GrantBoundary[]>>;
   update(grant: GrantBoundary, expiresAt: number): Promise<void>;
 }
+export interface GrantPreparation {
+  mappings(subscriptionId: string): Promise<string[]>;
+  readGrants(sourceIds: string[]): Promise<Map<string, GrantBoundary[]>>;
+}
 export interface GrantStore {
   /** Claim INSERT, updates and receipt INSERT share ONE transaction. A committed
    * claim implies a committed receipt; crash/failure rolls all of them back.
@@ -53,6 +64,7 @@ export interface GrantStore {
   process(
     eventId: string,
     work: (transaction: GrantTransaction) => Promise<GrantReceipt>,
+    prepare?: (read: GrantPreparation) => Promise<void>,
   ): Promise<{ status: "duplicate" } | { status: "complete"; receipt: GrantReceipt }>;
 }
 
@@ -67,9 +79,25 @@ export class MemoryGrantStore implements GrantStore {
   ) {
     for (const grant of grants) this.grants.set(grant.id, { ...grant });
   }
-  process(eventId: string, work: (transaction: GrantTransaction) => Promise<GrantReceipt>) {
+  process(
+    eventId: string,
+    work: (transaction: GrantTransaction) => Promise<GrantReceipt>,
+    prepare?: (read: GrantPreparation) => Promise<void>,
+  ) {
     const result = this.tail.then(async () => {
       if (this.receipts.has(eventId)) return { status: "duplicate" as const };
+      await prepare?.({
+        mappings: async (id) => [...(this.mapping.get(id) ?? [])],
+        readGrants: async (sources) =>
+          new Map(
+            sources.map((source) => [
+              source,
+              [...this.grants.values()]
+                .filter((row) => row.sourceId === source)
+                .map((row) => Object.assign({}, row)),
+            ]),
+          ),
+      });
       const copy = new Map([...this.grants].map(([id, grant]) => [id, { ...grant }]));
       const locked = new Map<string, GrantBoundary>();
       const receipt = await work({

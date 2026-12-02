@@ -7,6 +7,9 @@ import { replayGrantCopy } from "../grants/replay";
 import { planGrantMapping } from "../grants/mapping";
 import { readRecordedStripeEvent } from "../grants/collect-replay";
 import { createPauseWaiverPolicy } from "../grants/pause-waivers";
+import { createTeamPeriodReader } from "../grants/team-period";
+import { ReplayLineageFacts } from "../grants/replay-lineage";
+import { catchUpGrantEvents } from "../grants/catch-up";
 import { strictPaidThroughRule } from "../ownership/access-rule";
 import type { ShadowEvent } from "../shadow/projection";
 import type { ShadowStripeReader } from "../shadow/stripe-reader";
@@ -34,6 +37,7 @@ const subscription = (changes: Record<string, unknown> = {}) => ({
   status: "active",
   metadata: {},
   current_period_end: end,
+  current_period_start: now - 10,
   cancel_at_period_end: false,
   latest_invoice: "in_synthetic",
   pause_collection: null,
@@ -133,7 +137,13 @@ function setup(changes: Record<string, unknown> = {}) {
   };
   const store = new MemoryGrantStore(new Map([["sub_synthetic", ["7"]]]), [grant()]);
   const log = vi.fn();
-  const deps: GrantDependencies = { stripe, store, catalogue, log };
+  const deps: GrantDependencies = {
+    stripe,
+    store,
+    catalogue,
+    log,
+    readTeamPeriod: async () => ({ kind: "proved", previousPeriodStart: now - 1000 }),
+  };
   return { deps, state, store, retrieve, log };
 }
 async function run(type: ShadowEvent["type"], changes: Record<string, unknown> = {}) {
@@ -141,6 +151,144 @@ async function run(type: ShadowEvent["type"], changes: Record<string, unknown> =
   const result = await dispatchGrantEvent(event(type), fixture.deps, now * 1000);
   return { ...fixture, result, expiry: fixture.store.grants.get("grant_synthetic")?.expiresAt };
 }
+
+describe("lazy policy-driven lineage preflight", () => {
+  it.each(["individual", "owner_only_team"])(
+    "%s renews even if invoice-list reading is unavailable",
+    async (mode) => {
+      const fixture = setup(
+        mode === "individual"
+          ? {}
+          : {
+              items: {
+                data: [
+                  { quantity: 2, price: { id: "price_synthetic", product: "prod_synthetic" } },
+                ],
+              },
+            },
+      );
+      if (mode === "owner_only_team")
+        fixture.store.grants.set("grant_synthetic", {
+          ...grant(),
+          teamBilling: true,
+          payerEvidence: "owner",
+        });
+      const reader = vi.fn(async (): Promise<never> => {
+        throw new Error("Invoice list unavailable");
+      });
+      fixture.deps.readTeamPeriod = reader;
+      expect(
+        (await dispatchGrantEvent(event("invoice.paid"), fixture.deps, now * 1000)).status,
+      ).toBe("complete");
+      expect(fixture.store.grants.get("grant_synthetic")?.expiresAt).toBe(end);
+      expect(reader).not.toHaveBeenCalled();
+    },
+  );
+  it("unknown payer proof on a team row obeys lineage/age and alarms", async () => {
+    const fixture = setup();
+    fixture.store.grants.set("grant_synthetic", {
+      ...grant(),
+      teamBilling: true,
+      payerEvidence: "unknown",
+      expiresAt: now - 2000,
+    });
+    const result = await dispatchGrantEvent(event("invoice.paid"), fixture.deps, now * 1000);
+    expect(result).toMatchObject({
+      status: "complete",
+      receipt: { outcomes: [{ reason: "team_member_outside_previous_period" }] },
+    });
+    expect(fixture.store.grants.get("grant_synthetic")?.expiresAt).toBe(now - 2000);
+    expect(fixture.log).toHaveBeenCalledWith(
+      expect.objectContaining({ counts: expect.objectContaining({ payer_evidence_unknown: 1 }) }),
+    );
+  });
+  it("new fresh subjects missing from preflight retry rather than refuse quietly", async () => {
+    const fixture = setup();
+    fixture.deps.stripe.subscriptions = vi
+      .fn()
+      .mockResolvedValueOnce([fixture.state.subscription])
+      .mockResolvedValue([
+        fixture.state.subscription,
+        { ...fixture.state.subscription, id: "sub_new_synthetic" },
+      ]);
+    await expect(
+      dispatchGrantEvent(event("customer.deleted"), fixture.deps, now * 1000),
+    ).rejects.toThrow("missing from preflight; retry");
+    expect(fixture.store.receipts.size).toBe(0);
+  });
+  it("a newly non-owner row after preflight retries rather than using absent lineage", async () => {
+    const fixture = setup();
+    fixture.store.grants.set("grant_synthetic", { ...grant(), payerEvidence: "owner" });
+    fixture.deps.store = {
+      process: (id, work, prepare) =>
+        fixture.store.process(id, work, async (read) => {
+          await prepare?.(read);
+          fixture.store.grants.set("grant_synthetic", { ...grant(), payerEvidence: "not-owner" });
+        }),
+    };
+    await expect(
+      dispatchGrantEvent(event("invoice.paid"), fixture.deps, now * 1000),
+    ).rejects.toThrow("changed after preflight; retry");
+    expect(fixture.store.receipts.size).toBe(0);
+  });
+  it("lineage-cap refusals are explicitly unjudged in replay", async () => {
+    const fixture = setup();
+    fixture.store.grants.set("grant_synthetic", { ...grant(), payerEvidence: "not-owner" });
+    const proof = await replayGrantCopy({
+      events: [event("invoice.paid")],
+      stripe: fixture.deps.stripe,
+      catalogue,
+      mapping: fixture.store.mapping,
+      grants: [...fixture.store.grants.values()],
+      rails: [],
+      now: now * 1000,
+      readTeamPeriod: async () => ({ kind: "refused", reason: "team_period_lineage_limit" }),
+    });
+    expect(proof.unjudgedGrants).toHaveLength(1);
+    expect(proof.unjudgedGrants[0]?.reason).toBe("team_period_lineage_limit");
+    expect(proof.explainedDifferences).toBe(0);
+  });
+  it("independent replay facts reject a deliberately wrong runtime lineage result", async () => {
+    const fixture = setup(),
+      facts = new ReplayLineageFacts();
+    fixture.store.grants.set("grant_synthetic", { ...grant(), payerEvidence: "not-owner" });
+    facts.record(new URL("https://api.stripe.com/v1/invoices?subscription=sub_synthetic"), {
+      has_more: false,
+      data: [
+        {
+          id: "in_previous_synthetic",
+          subscription: "sub_synthetic",
+          status: "paid",
+          paid: true,
+          lines: {
+            has_more: false,
+            data: [
+              {
+                type: "subscription",
+                subscription: "sub_synthetic",
+                proration: false,
+                period: { start: now - 1000, end: now - 10 },
+              },
+            ],
+          },
+        },
+      ],
+    });
+    const proof = await replayGrantCopy({
+      events: [event("invoice.paid")],
+      stripe: fixture.deps.stripe,
+      catalogue,
+      mapping: fixture.store.mapping,
+      grants: [...fixture.store.grants.values()],
+      rails: [],
+      now: now * 1000,
+      lineageFacts: facts,
+      readTeamPeriod: async () => ({ kind: "proved", previousPeriodStart: now + 200 }),
+    });
+    expect(proof.unexplained).toBe(1);
+    expect(proof.explainedDifferences).toBe(0);
+  });
+});
 
 describe("imported grant mirror event table", () => {
   it.each(["invoice.paid", "invoice.payment_succeeded"] as const)(
@@ -473,7 +621,7 @@ describe("imported grant mirror event table", () => {
       });
     },
   );
-  it("team seat delta updates the existing billing grant only, not member assignment", async () => {
+  it("team seat delta renews the CB roster and billing grant without member assignment", async () => {
     const fixture = setup({
       items: {
         data: [{ quantity: 3, price: { id: "price_synthetic", product: "prod_synthetic" } }],
@@ -482,23 +630,172 @@ describe("imported grant mirror event table", () => {
     fixture.store.grants.set("org_synthetic", grant("org_synthetic", "7", true));
     const changed = event("customer.subscription.updated");
     changed.data.previous_attributes = { items: { data: [{ quantity: 2 }] } };
+    changed.data.object["items"] = { data: [{ quantity: 3 }] };
     const result = await dispatchGrantEvent(changed, fixture.deps, now * 1000);
     expect(fixture.store.grants.get("org_synthetic")?.expiresAt).toBe(end);
-    expect(fixture.store.grants.get("grant_synthetic")?.expiresAt).toBe(before);
-    expect(
-      result.status === "complete" &&
-        result.receipt.outcomes.some((outcome) => outcome.reason === "unknown_team_roster"),
-    ).toBe(true);
+    expect(fixture.store.grants.get("grant_synthetic")?.expiresAt).toBe(end);
+    expect(result.status === "complete" && result.receipt.quantityChangedSubscriptions).toEqual([
+      "sub_synthetic",
+    ]);
+    expect(fixture.store.grants.size).toBe(2);
   });
-  it("quantity reduced to one does not turn existing team members into personal grants", async () => {
+  it("counts each signed quantity transition even when the fresh provider quantity moved again", async () => {
+    const fixture = setup({
+      items: {
+        data: [{ quantity: 2, price: { id: "price_synthetic", product: "prod_synthetic" } }],
+      },
+    });
+    const changed = event("customer.subscription.updated");
+    changed.data.previous_attributes = { items: { data: [{ id: "si_synthetic", quantity: 2 }] } };
+    changed.data.object["items"] = { data: [{ id: "si_synthetic", quantity: 3 }] };
+    const result = await dispatchGrantEvent(changed, fixture.deps, now * 1000);
+    expect(result.status === "complete" && result.receipt.quantityChangedSubscriptions).toEqual([
+      "sub_synthetic",
+    ]);
+    expect(fixture.log).toHaveBeenCalledWith({
+      name: "subscription.grants.complete",
+      counts: expect.objectContaining({ quantity_changed: 1 }),
+    });
+    expect((await dispatchGrantEvent(changed, fixture.deps, now * 1000)).status).toBe("duplicate");
+    expect(fixture.log).toHaveBeenCalledTimes(1);
+    expect(fixture.store.grants.size).toBe(1);
+  });
+  it("real period reader runs end-to-end before the store transaction work", async () => {
+    const fixture = setup();
+    fixture.store.grants.set("grant_synthetic", { ...grant(), payerEvidence: "not-owner" });
+    let inTransaction = false;
+    const process = fixture.store.process.bind(fixture.store);
+    fixture.store.process = (id, work, prepare) =>
+      process(
+        id,
+        (tx) => {
+          inTransaction = true;
+          return work(tx);
+        },
+        prepare,
+      );
+    const request = vi.fn<typeof fetch>(async () => {
+      expect(inTransaction).toBe(false);
+      return Response.json({
+        has_more: false,
+        data: [
+          {
+            id: "in_prior_synthetic",
+            subscription: "sub_synthetic",
+            status: "paid",
+            paid: true,
+            lines: {
+              has_more: false,
+              data: [
+                {
+                  type: "subscription",
+                  subscription: "sub_synthetic",
+                  proration: false,
+                  period: { start: now - 1000, end: now - 10 },
+                },
+              ],
+            },
+          },
+        ],
+      });
+    });
+    fixture.deps.readTeamPeriod = createTeamPeriodReader("synthetic", request);
+    const result = await dispatchGrantEvent(event("invoice.paid"), fixture.deps, now * 1000);
+    expect(result.status === "complete" && result.receipt.outcomes[0]).toMatchObject({
+      reason: "paid_extension",
+      after: end,
+      previousPeriodStart: now - 1000,
+    });
+    expect(request).toHaveBeenCalledTimes(1);
+    await dispatchGrantEvent(event("invoice.paid"), fixture.deps, now * 1000);
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+  it.each([
+    "reader_absent",
+    "start_null",
+    "team_period_lineage_missing",
+    "team_period_lineage_ambiguous",
+    "team_period_lineage_limit",
+  ] as const)("handler refuses known non-owner safely for %s", async (mode) => {
+    const fixture = setup(mode === "start_null" ? { current_period_start: null } : {});
+    fixture.store.grants.set("grant_synthetic", { ...grant(), payerEvidence: "not-owner" });
+    if (mode === "reader_absent") delete fixture.deps.readTeamPeriod;
+    else if (mode !== "start_null")
+      fixture.deps.readTeamPeriod = async () => ({ kind: "refused", reason: mode });
+    const result = await dispatchGrantEvent(event("invoice.paid"), fixture.deps, now * 1000);
+    expect(fixture.store.grants.get("grant_synthetic")?.expiresAt).toBe(before);
+    expect(result.status === "complete" && result.receipt.outcomes[0]?.reason).toBe(
+      mode.startsWith("team_") ? mode : "team_period_lineage_missing",
+    );
+  });
+  it("handler applies the non-owner cutoff while the payer remains protected", async () => {
+    const fixture = setup();
+    fixture.store.grants.set("grant_synthetic", {
+      ...grant(),
+      expiresAt: now - 1001,
+      payerEvidence: "not-owner",
+    });
+    fixture.store.grants.set("payer_synthetic", {
+      ...grant("payer_synthetic"),
+      expiresAt: now - 1001,
+      payerEvidence: "owner",
+    });
+    const result = await dispatchGrantEvent(event("invoice.paid"), fixture.deps, now * 1000);
+    expect(fixture.store.grants.get("grant_synthetic")?.expiresAt).toBe(now - 1001);
+    expect(fixture.store.grants.get("payer_synthetic")?.expiresAt).toBe(end);
+    expect(result.status === "complete" && result.receipt.outcomes[0]?.reason).toBe(
+      "team_member_outside_previous_period",
+    );
+  });
+  it("catch-up passes the configured lineage dependency through to the handler", async () => {
+    const fixture = setup();
+    fixture.store.grants.set("grant_synthetic", { ...grant(), payerEvidence: "not-owner" });
+    const reader = vi.fn(async () => ({
+      kind: "proved" as const,
+      previousPeriodStart: now - 1000,
+    }));
+    fixture.deps.readTeamPeriod = reader;
+    fixture.deps.stripe.events = async function* () {
+      yield event("invoice.paid");
+    };
+    const result = await catchUpGrantEvents({
+      mode: "apply",
+      approved: true,
+      configure: () => fixture.deps,
+      stripe: fixture.deps.stripe,
+      from: now - 1,
+      to: now + 1,
+      now: now * 1000,
+    });
+    expect(result.complete).toBe(1);
+    expect(reader).toHaveBeenCalledWith("sub_synthetic", now - 10);
+    expect(fixture.store.grants.get("grant_synthetic")?.expiresAt).toBe(end);
+  });
+  it.each([
+    { previous: 2, next: 3, changed: 1 },
+    { previous: 2, next: 2, changed: 0 },
+  ])(
+    "counts legacy previous quantity against current item quantity ($next)",
+    async ({ previous, next, changed }) => {
+      const fixture = setup();
+      const update = event("customer.subscription.updated");
+      update.data.previous_attributes = { quantity: previous };
+      update.data.object["items"] = { data: [{ quantity: next }] };
+      const result = await dispatchGrantEvent(update, fixture.deps, now * 1000);
+      expect(
+        result.status === "complete" && result.receipt.quantityChangedSubscriptions?.length,
+      ).toBe(changed);
+    },
+  );
+  it("quantity reduced to one keeps the existing CB roster and team metadata", async () => {
     const fixture = setup();
     fixture.store.grants.set("grant_synthetic", { ...grant(), teamBilling: true });
     await dispatchGrantEvent(event("invoice.paid"), fixture.deps, now * 1000);
-    expect(fixture.store.grants.get("grant_synthetic")?.expiresAt).toBe(before);
-    expect(fixture.log).toHaveBeenCalledWith({
-      name: "subscription.grants.complete",
-      counts: expect.objectContaining({ unknown_team_roster: 1 }),
+    expect(fixture.store.grants.get("grant_synthetic")).toMatchObject({
+      expiresAt: end,
+      teamBilling: true,
     });
+    expect(fixture.store.grants.size).toBe(1);
   });
   it.each([{ expiresAt: before }, { expiresAt: null }])(
     "terminal zero-seat grants close, including an unbounded row",
@@ -525,16 +822,16 @@ describe("imported grant mirror event table", () => {
       });
     },
   );
-  it("zero seats writes nothing and counts the unknown policy", async () => {
+  it("zero quantity retains existing CB members under the Rails access rule", async () => {
     const fixture = await run("invoice.paid", {
       items: {
         data: [{ quantity: 0, price: { id: "price_synthetic", product: "prod_synthetic" } }],
       },
     });
-    expect(fixture.expiry).toBe(before);
+    expect(fixture.expiry).toBe(end);
     expect(fixture.log).toHaveBeenCalledWith({
       name: "subscription.grants.complete",
-      counts: expect.objectContaining({ zero_seat_policy_unknown: 1 }),
+      counts: expect.objectContaining({ paid_extension: 1 }),
     });
   });
   it("no grant is counted, never created", async () => {
@@ -622,7 +919,39 @@ describe("offline proof and map preparation", () => {
     expect(proof.differences).toEqual([]);
     expect(proof.unexplained).toBe(0);
   });
-  it("zero-seat and unknown-roster dates are unjudged, never called agreements", async () => {
+  it.each([false, true])(
+    "replay uses the actual terminal delivery clock, not an invented deletion event (%s)",
+    async (deletedDelivery) => {
+      const fixture = setup({ status: "canceled", ended_at: now - 100 });
+      const delivery = event(deletedDelivery ? "customer.subscription.deleted" : "invoice.paid");
+      fixture.store.grants.set("grant_synthetic", { ...grant(), expiresAt: end });
+      await dispatchGrantEvent(delivery, fixture.deps, now * 1000);
+      const runtimeDate = fixture.store.grants.get("grant_synthetic")?.expiresAt;
+      const proof = await replayGrantCopy({
+        events: [delivery],
+        stripe: fixture.deps.stripe,
+        catalogue,
+        mapping: new Map([["sub_synthetic", ["7"]]]),
+        grants: [{ ...grant(), expiresAt: end }],
+        rails: [
+          {
+            sourceId: "7",
+            stripeSubscriptionId: "sub_synthetic",
+            status: "canceled",
+            periodEnd: end,
+          },
+        ],
+        now: now * 1000,
+      });
+      expect(proof.unexplained).toBe(0);
+      expect(proof.grantReadbacks[0]?.after).toBe(runtimeDate);
+      expect(proof.differences[0]).toMatchObject({
+        after: deletedDelivery ? now - 100 : now,
+        reason: "terminal_status_ends_access_not_paid_period",
+      });
+    },
+  );
+  it("replay reads the real billing period at zero quantity instead of losing it through a seat schema", async () => {
     const fixture = setup({
       items: {
         data: [{ quantity: 0, price: { id: "price_synthetic", product: "prod_synthetic" } }],
@@ -634,6 +963,27 @@ describe("offline proof and map preparation", () => {
       catalogue,
       mapping: new Map([["sub_synthetic", ["7"]]]),
       grants: [{ ...grant(), expiresAt: end }],
+      rails: [
+        { sourceId: "7", stripeSubscriptionId: "sub_synthetic", status: "active", periodEnd: end },
+      ],
+      now: now * 1000,
+    });
+    expect(proof.unexplained).toBe(0);
+    expect(proof.agreements).toBe(1);
+    expect(proof.grantReadbacks[0]?.stripePeriodEnd).toBe(end);
+  });
+  it("zero seats without a CB member roster remain unjudged, never called agreements", async () => {
+    const fixture = setup({
+      items: {
+        data: [{ quantity: 0, price: { id: "price_synthetic", product: "prod_synthetic" } }],
+      },
+    });
+    const proof = await replayGrantCopy({
+      events: [event("invoice.paid")],
+      stripe: fixture.deps.stripe,
+      catalogue,
+      mapping: new Map([["sub_synthetic", ["7"]]]),
+      grants: [{ ...grant("org_synthetic", "7", true), expiresAt: end }],
       rails: [
         { sourceId: "7", stripeSubscriptionId: "sub_synthetic", status: "active", periodEnd: end },
       ],
@@ -699,16 +1049,19 @@ describe("claims, fresh state and refusals", () => {
   it("fresh state after locks beats a paid read made before waiting", async () => {
     const fixture = setup();
     const process = fixture.store.process.bind(fixture.store);
-    fixture.store.process = (id, work) =>
-      process(id, (tx) =>
-        work({
-          ...tx,
-          lockGrants: async (ids) => {
-            const locked = await tx.lockGrants(ids);
-            fixture.state.subscription = subscription({ status: "canceled" });
-            return locked;
-          },
-        }),
+    fixture.store.process = (id, work, prepare) =>
+      process(
+        id,
+        (tx) =>
+          work({
+            ...tx,
+            lockGrants: async (ids) => {
+              const locked = await tx.lockGrants(ids);
+              fixture.state.subscription = subscription({ status: "canceled" });
+              return locked;
+            },
+          }),
+        prepare,
       );
     await dispatchGrantEvent(event("invoice.paid"), fixture.deps, now * 1000);
     expect(fixture.store.grants.get("grant_synthetic")?.expiresAt).toBe(now);
@@ -759,6 +1112,50 @@ describe("claims, fresh state and refusals", () => {
         name: "subscription.grants.complete",
         counts: expect.objectContaining({ pause_void_extension: 1 }),
       });
+    },
+  );
+  it.each([
+    { index: 47, duration: 365 * 86400 },
+    { index: 48, duration: 30 * 86400 },
+  ])(
+    "each additional approved entry extends exactly its single reviewed period ($index)",
+    async ({ index, duration }) => {
+      const period = now + duration;
+      const fixture = setup({ current_period_end: period });
+      fixture.state.invoicePaid = false;
+      fixture.state.voidInvoice = true;
+      fixture.state.invoiceEnd = period;
+      fixture.deps.pauseWaivers = createPauseWaiverPolicy({
+        version: 1,
+        waivers: Array.from({ length: 49 }, (_, position) => ({
+          invoiceSha256: syntheticHash(
+            position === index ? "in_synthetic" : `in_other_synthetic_${position}`,
+          ),
+          subscriptionSha256: syntheticHash(
+            position === index ? "sub_synthetic" : `sub_other_synthetic_${position}`,
+          ),
+          periodEnd: period,
+        })),
+      });
+      const result = await dispatchGrantEvent(
+        event("customer.subscription.updated"),
+        fixture.deps,
+        now * 1000,
+      );
+      expect(fixture.store.grants.get("grant_synthetic")?.expiresAt).toBe(period);
+      expect(result.status === "complete" && result.receipt.outcomes[0]).toMatchObject({
+        reason: "pause_void_extension",
+        evidenceKind: "approved_pause_void",
+        after: period,
+      });
+      fixture.state.subscription.current_period_end = period + duration;
+      fixture.state.invoiceEnd = period + duration;
+      await dispatchGrantEvent(
+        event("invoice.paid", `evt_next_synthetic_${index}`),
+        fixture.deps,
+        now * 1000,
+      );
+      expect(fixture.store.grants.get("grant_synthetic")?.expiresAt).toBe(period);
     },
   );
   it.each([
@@ -847,10 +1244,14 @@ describe("claims, fresh state and refusals", () => {
       expect(store.grants.get("grant_synthetic")?.expiresAt).toBe(before);
     },
   );
-  it("ambiguous beneficiary grants refuse, legitimate distinct members do not collide", async () => {
+  it("duplicates under one source refuse while another source for that beneficiary is untouched", async () => {
     const fixture = setup();
     fixture.store.grants.set("duplicate", {
       ...grant("duplicate"),
+      beneficiary: "grant_synthetic",
+    });
+    fixture.store.grants.set("other_source", {
+      ...grant("other_source", "8"),
       beneficiary: "grant_synthetic",
     });
     const result = await dispatchGrantEvent(event("invoice.paid"), fixture.deps, now * 1000);
@@ -858,6 +1259,10 @@ describe("claims, fresh state and refusals", () => {
       result.status === "complete" &&
         result.receipt.outcomes.every((row) => row.reason === "grant_ambiguous"),
     ).toBe(true);
+    expect(fixture.store.grants.get("grant_synthetic")?.expiresAt).toBe(before);
+    expect(fixture.store.grants.get("duplicate")?.expiresAt).toBe(before);
+    expect(fixture.store.grants.get("other_source")?.expiresAt).toBe(before);
+    expect(fixture.store.grants.size).toBe(3);
   });
   it.each(["canceled", "unpaid", "incomplete_expired"])(
     "terminal %s closes every live ambiguous/team row, never a deleted row",

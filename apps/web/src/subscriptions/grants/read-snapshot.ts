@@ -3,6 +3,8 @@ import mysql from "mysql2/promise";
 import { z } from "zod";
 import { EGGHEAD_SUBSCRIPTION_ENTITLEMENT } from "../access";
 import { IMPORTED_GRANT_SOURCE, type GrantBoundary } from "./policy";
+import { readPayerEvidence } from "./payer-evidence";
+import { mapInOrder } from "./in-order";
 
 const rowSchema = z.object({
   id: z.string(),
@@ -13,6 +15,10 @@ const rowSchema = z.object({
   expiresAt: z.date().nullable(),
   deletedAt: z.date().nullable(),
   metadata: z.unknown(),
+  membershipId: z.string().nullable(),
+  membershipUserId: z.string().nullable(),
+  membershipOrganizationId: z.string().nullable(),
+  membershipFields: z.unknown(),
 });
 const railsRowSchema = z.object({
   sourceId: z.string(),
@@ -42,38 +48,37 @@ export async function readImportedGrants(raw: string): Promise<GrantBoundary[]> 
   const db = await mysql.createConnection(snapshotMysqlOptions(raw));
   try {
     const [rows] = await db.execute(
-      "SELECT id, sourceId, userId, organizationId, organizationMembershipId, expiresAt, deletedAt, metadata FROM egghead_Entitlement WHERE BINARY sourceType = ? AND entitlementType = ?",
+      "SELECT e.id, e.sourceId, e.userId, e.organizationId, e.organizationMembershipId, e.expiresAt, e.deletedAt, e.metadata, m.id AS membershipId, m.userId AS membershipUserId, m.organizationId AS membershipOrganizationId, m.fields AS membershipFields FROM egghead_Entitlement e LEFT JOIN egghead_OrganizationMembership m ON m.id = e.organizationMembershipId WHERE BINARY e.sourceType = ? AND e.entitlementType = ?",
       [IMPORTED_GRANT_SOURCE, EGGHEAD_SUBSCRIPTION_ENTITLEMENT],
     );
-    return z
-      .array(rowSchema)
-      .parse(rows)
-      .map((row) => {
-        const value: unknown =
-          typeof row.metadata === "string" ? JSON.parse(row.metadata) : row.metadata;
-        const metadata = z
-          .object({
-            quantity: z.number().int().nonnegative().optional(),
-            bulk: z.boolean().optional(),
-          })
-          .parse(value ?? {});
-        return {
-          id: row.id,
-          sourceId: row.sourceId,
-          beneficiary: JSON.stringify([
-            row.userId,
-            row.organizationId,
-            row.organizationMembershipId,
-          ]),
-          organizationGrant:
-            row.userId === null &&
-            row.organizationMembershipId === null &&
-            row.organizationId !== null,
-          expiresAt: row.expiresAt === null ? null : row.expiresAt.getTime() / 1000,
-          deleted: row.deletedAt !== null,
-          teamBilling: (metadata.quantity ?? 1) > 1 || metadata.bulk === true,
-        };
-      });
+    return await mapInOrder(z.array(rowSchema).parse(rows), async (row): Promise<GrantBoundary> => {
+      const value: unknown =
+        typeof row.metadata === "string" ? JSON.parse(row.metadata) : row.metadata;
+      const metadata = z
+        .object({
+          quantity: z.number().int().nonnegative().optional(),
+          bulk: z.boolean().optional(),
+        })
+        .parse(value ?? {});
+      return {
+        id: row.id,
+        sourceId: row.sourceId,
+        beneficiary: JSON.stringify([row.userId, row.organizationId, row.organizationMembershipId]),
+        organizationGrant:
+          row.userId === null &&
+          row.organizationMembershipId === null &&
+          row.organizationId !== null,
+        expiresAt: row.expiresAt === null ? null : row.expiresAt.getTime() / 1000,
+        deleted: row.deletedAt !== null,
+        teamBilling: (metadata.quantity ?? 1) > 1 || metadata.bulk === true,
+        payerEvidence: await readPayerEvidence(row, async () => ({
+          id: row.membershipId,
+          userId: row.membershipUserId,
+          organizationId: row.membershipOrganizationId,
+          fields: row.membershipFields,
+        })),
+      };
+    });
   } finally {
     await db.end();
   }

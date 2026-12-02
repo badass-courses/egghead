@@ -40,7 +40,7 @@ function setup() {
     async (sql: string, _values: (string | number | null)[]): Promise<unknown> => {
       calls.push(sql);
       if (sql.startsWith("SELECT sourceId")) return [[{ sourceId: "7" }], []];
-      if (sql.includes("FROM egghead_Entitlement") && sql.includes("FOR UPDATE"))
+      if (sql.includes("FROM egghead_Entitlement"))
         return [
           [
             {
@@ -52,11 +52,17 @@ function setup() {
               expiresAt: new Date(1_800_000_100_000),
               deletedAt: null,
               metadata: { quantity: 1 },
+              membershipId: null,
+              membershipUserId: null,
+              membershipOrganizationId: null,
+              membershipFields: null,
             },
           ],
           [],
         ];
-      if (sql.startsWith("SELECT stripeEventId")) return [[{ stripeEventId: receipt.eventId }], []];
+      if (sql.startsWith("SELECT stripeEventId"))
+        return calls.includes("BEGIN") ? [[{ stripeEventId: receipt.eventId }], []] : [[], []];
+      if (sql.includes("FROM egghead_OrganizationMembership")) return [[], []];
       return [{ affectedRows: 1 }, []];
     },
   );
@@ -135,6 +141,43 @@ describe("grant SQL transaction and credential boundary", () => {
     expect(work).not.toHaveBeenCalled();
     expect(calls).toContain("ROLLBACK");
     expect(calls).not.toContain("COMMIT");
+  });
+  it("a concurrent claim after an empty probe reads the committed receipt distinctly", async () => {
+    const fixture = setup(),
+      original = fixture.execute.getMockImplementation();
+    fixture.execute.mockImplementation(async (sql, values) => {
+      if (sql.includes("INTO GrantEventClaim")) {
+        fixture.calls.push(sql);
+        throw Object.assign(new Error("Concurrent claim"), { code: "ER_DUP_ENTRY" });
+      }
+      return original?.(sql, values);
+    });
+    const work = vi.fn(async () => receipt),
+      prepare = vi.fn(async () => {});
+    expect(await fixture.store.process(receipt.eventId, work, prepare)).toEqual({
+      status: "duplicate",
+    });
+    expect(prepare).toHaveBeenCalledOnce();
+    expect(work).not.toHaveBeenCalled();
+    expect(fixture.calls.filter((sql) => sql.startsWith("SELECT stripeEventId"))).toHaveLength(2);
+    expect(fixture.calls).toContain("ROLLBACK");
+    expect(fixture.calls).not.toContain("COMMIT");
+    expect(fixture.calls.at(-1)).toBe("END");
+  });
+  it("prepare failure closes the connection without BEGIN, claim, rollback or work", async () => {
+    const fixture = setup(),
+      work = vi.fn(async () => receipt);
+    await expect(
+      fixture.store.process(receipt.eventId, work, async () => {
+        throw new Error("Preparation failed");
+      }),
+    ).rejects.toThrow("Grant writer store unavailable");
+    expect(work).not.toHaveBeenCalled();
+    expect(fixture.calls).not.toContain("BEGIN");
+    expect(fixture.calls).not.toContain("ROLLBACK");
+    expect(fixture.calls).not.toContain("COMMIT");
+    expect(fixture.calls.some((sql) => sql.includes("INTO GrantEventClaim"))).toBe(false);
+    expect(fixture.calls.filter((sql) => sql === "END")).toHaveLength(1);
   });
   it("failure after expiry UPDATE rolls back and never commits receipt/claim", async () => {
     const { store, execute, calls } = setup();
@@ -251,6 +294,34 @@ describe("grant SQL transaction and credential boundary", () => {
       vi.unstubAllGlobals();
       timeout.mockRestore();
       manifest.mockRestore();
+    }
+  });
+  it("alarms on nonzero unknown payer evidence without logging identities", () => {
+    const manifest = vi
+      .spyOn(pauseManifestModule, "requireApprovedPauseWaivers")
+      .mockReturnValue(noPauseWaivers);
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    try {
+      const deps = grantDependencies({
+        VERCEL_ENV: "production",
+        EGGHEAD_GRANT_WRITER_ENABLED: "1",
+        GRANT_WRITER_DB_APPROVED: "1",
+        GRANT_WRITER_DATABASE_URL: "mysql://writer:synthetic@aws.connect.psdb.cloud/egghead",
+        GRANT_WRITER_USERNAME: "writer",
+        GRANT_WRITER_DATABASE_NAME: "egghead",
+        STRIPE_SHADOW_READ_KEY: "synthetic",
+      });
+      deps.log({ name: "subscription.grants.complete", counts: { payer_evidence_unknown: 2 } });
+      expect(warning).toHaveBeenCalledWith(
+        JSON.stringify({ name: "subscription.grants.payer_evidence_unknown", count: 2 }),
+      );
+      deps.log({ name: "subscription.grants.complete", counts: { payer_evidence_unknown: 0 } });
+      expect(warning).toHaveBeenCalledTimes(1);
+    } finally {
+      manifest.mockRestore();
+      warning.mockRestore();
+      info.mockRestore();
     }
   });
   it("transaction budget exhaustion rolls back before receipt commit", async () => {

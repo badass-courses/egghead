@@ -1,0 +1,171 @@
+import { reportSubscriptionAlert, reportSubscriptionWarning } from "../alerts";
+import { mapInOrder } from "../grants/in-order";
+import { chicagoDay, chicagoDayOffset, renewalRunDays, type RenewalCandidate } from "./policy";
+import type { RenewalBacklog } from "./journal";
+
+export type RenewalAlert = {
+  code: string;
+  level: "error" | "warning";
+  suffix?: string;
+  day?: string;
+  baselineTotal?: number;
+};
+export type RenewalBatchResult = {
+  day: string | null;
+  status: "disabled" | "failed" | "before-cutover" | "complete";
+  counts: Record<string, number>;
+  ownerMismatches: string[];
+  activationBlocked: boolean;
+  providerCircuit: "closed" | "open";
+  unresolved: { ambiguous: number; stuckClaimed: number; scanFailed: number };
+  alerts: RenewalAlert[];
+};
+export type RenewalBatchInput = {
+  firstDay: string | undefined;
+  baselineTotal: number;
+  enabled(): boolean;
+  discover(day: string): Promise<RenewalCandidate[]>;
+  attempt(candidate: RenewalCandidate, day: string): Promise<string>;
+  backlog(): Promise<RenewalBacklog[]>;
+};
+function result(day: string | null, status: RenewalBatchResult["status"]): RenewalBatchResult {
+  return {
+    day,
+    status,
+    counts: {},
+    ownerMismatches: [],
+    activationBlocked: false,
+    providerCircuit: "closed",
+    unresolved: { ambiguous: 0, stuckClaimed: 0, scanFailed: 0 },
+    alerts: [],
+  };
+}
+function failed(day: string | null, code: string) {
+  const output = result(day, "failed");
+  output.counts["failed"] = 1;
+  output.activationBlocked = true;
+  output.alerts.push({ code, level: "error" });
+  return output;
+}
+
+/** Pure collection, not emission: Inngest emits these from one memoized end step.
+ * Final candidate failure -> failed receipt -> next candidate. Existing rows are
+ * never reclaimed. The three calendar windows never cross the Rails cutover.
+ */
+export async function runRenewalBatch(input: RenewalBatchInput & { day: string }) {
+  if (!input.enabled()) return result(input.day, "disabled");
+  let firstDay: string;
+  try {
+    firstDay = chicagoDayOffset(input.firstDay ?? "", 0);
+  } catch {
+    return failed(input.day, "renewal-cutover-day-invalid");
+  }
+  if (input.day < firstDay) {
+    const output = result(input.day, "before-cutover");
+    output.activationBlocked = true;
+    output.alerts.push({ code: "renewal-before-cutover", level: "warning", day: input.day });
+    return output;
+  }
+  const output = result(input.day, "complete");
+  const count = (status: string) => {
+    output.counts[status] = (output.counts[status] ?? 0) + 1;
+  };
+  await mapInOrder(
+    renewalRunDays(input.day).filter((day) => day >= firstDay),
+    async (day) => {
+      // Run-scoped machine: closed -- provider-error --> open. No reset in this run.
+      if (output.providerCircuit === "open") return;
+      let candidates: RenewalCandidate[];
+      try {
+        candidates = await input.discover(day);
+      } catch {
+        count("failed");
+        output.alerts.push({ code: "renewal-discovery-failed", level: "error", day });
+        return;
+      }
+      if (day === input.day && candidates.length === 0 && input.baselineTotal > 0) {
+        // Cohort activity, not a claim that a delivery was historically made.
+        output.alerts.push({
+          code: "renewal-unexpected-empty",
+          level: "error",
+          day,
+          baselineTotal: input.baselineTotal,
+        });
+        output.activationBlocked = true;
+      }
+      if (input.baselineTotal > 0 && candidates.length < 2)
+        output.alerts.push({ code: "renewal-low-count", level: "warning", day });
+      await mapInOrder(candidates, async (candidate) => {
+        if (output.providerCircuit === "open") {
+          count("provider-deferred");
+          return;
+        }
+        let status: string;
+        try {
+          status = await input.attempt(candidate, day);
+        } catch {
+          status = "failed";
+        }
+        count(status);
+        if (status === "provider-error") output.providerCircuit = "open";
+        const suffix = candidate.subscriptionId.slice(-8);
+        if (status === "owner-mismatch") output.ownerMismatches.push(suffix);
+        if (
+          [
+            "failed",
+            "owner-mismatch",
+            "ambiguous",
+            "stuck-claimed",
+            "rejected",
+            "provider-error",
+          ].includes(status)
+        )
+          output.alerts.push({ code: `renewal-${status}`, level: "error", suffix });
+      });
+    },
+  );
+  try {
+    // Old unresolved claims remain visible even outside the discovery horizon.
+    for (const row of await input.backlog()) {
+      const status = row.state === "claimed" ? "stuck-claimed" : "ambiguous";
+      if (row.state === "claimed") output.unresolved.stuckClaimed += 1;
+      else output.unresolved.ambiguous += 1;
+      output.alerts.push({ code: `renewal-${status}`, level: "error", suffix: row.suffix });
+    }
+  } catch {
+    output.unresolved.scanFailed = 1;
+    output.alerts.push({ code: "renewal-journal-scan-failed", level: "error" });
+  }
+  output.ownerMismatches = [...new Set(output.ownerMismatches)];
+  if (output.alerts.some((alert) => alert.level === "error")) output.activationBlocked = true;
+  output.alerts = [
+    ...new Map(
+      output.alerts.map((alert) => [JSON.stringify([alert.code, alert.suffix, alert.day]), alert]),
+    ).values(),
+  ];
+  return output;
+}
+
+/** Caller must supply a memoized end-of-run report step; replays never page twice. */
+export async function runScheduledRenewals(
+  input: RenewalBatchInput & {
+    timestamp: number | undefined;
+    report(output: RenewalBatchResult): Promise<void>;
+  },
+) {
+  if (!input.enabled()) return result(null, "disabled");
+  const output =
+    input.timestamp === undefined || !Number.isFinite(input.timestamp)
+      ? failed(null, "renewal-schedule-clock-invalid")
+      : await runRenewalBatch({ ...input, day: chicagoDay(new Date(input.timestamp)) });
+  await input.report(output);
+  return output;
+}
+export function emitRenewalReport(output: RenewalBatchResult) {
+  const { alerts, ...summary } = output;
+  console.info(JSON.stringify({ name: "subscription.renewal.batch", ...summary }));
+  for (const { code, level, ...detail } of alerts) {
+    if (level === "warning") reportSubscriptionWarning(code, detail);
+    else reportSubscriptionAlert(code, detail);
+  }
+}

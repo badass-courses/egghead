@@ -1,5 +1,6 @@
 import { isReadOnlyBeta } from "../runtime";
 import { inngest } from "./client";
+import { yearlySubscriptionRenewal } from "./subscription-renewal";
 import { stripeWorkshopLocalPurchase } from "./stripe-workshop-local";
 import { localWorkshopPurchasesEnabled } from "../workshops/checkout-contract";
 import {
@@ -14,6 +15,7 @@ export const inngestConfig = {
     : [
         stripeSubscriptionCheckoutSessionComplete,
         stripeCustomerSubscriptionUpdated,
+        yearlySubscriptionRenewal,
         ...(localWorkshopPurchasesEnabled() ? [stripeWorkshopLocalPurchase] : []),
       ],
 };

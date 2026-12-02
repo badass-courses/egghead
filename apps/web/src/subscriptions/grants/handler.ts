@@ -1,4 +1,5 @@
-import { shadowEventSchema } from "../shadow/projection";
+import { z } from "zod";
+import { shadowEventSchema, type ShadowEvent, type ShadowSubscription } from "../shadow/projection";
 import { verifyShadowSignature } from "../shadow/handler";
 import type { ShadowStripeReader } from "../shadow/stripe-reader";
 import type { TenantCatalogue } from "../shadow/tenant";
@@ -7,11 +8,13 @@ import {
   grantWriterEnabled,
   terminalGrantEvent,
   type GrantBoundary,
+  type GrantRoster,
 } from "./policy";
 import { projectFreshGrantEvent, type PaidEvidence } from "./projection";
 import { mapInOrder } from "./in-order";
 import type { GrantOutcome, GrantReceipt, GrantStore } from "./store";
 import type { PauseWaiverPolicy } from "./pause-waivers";
+import type { TeamPeriodEvidence, TeamPeriodReader } from "./team-period";
 
 const evidenceKinds = {
   paid: "stripe_paid_invoice",
@@ -26,11 +29,75 @@ const extensionReasons = {
   retries_exhausted: "renewal_retries_exhausted_end",
 } as const;
 
+const quantitySnapshot = z.object({
+  quantity: z.number().int().nonnegative().optional(),
+  items: z
+    .object({
+      data: z.array(
+        z.object({ id: z.string().optional(), quantity: z.number().int().nonnegative() }),
+      ),
+    })
+    .optional(),
+});
+
+/** Count the signed event's own quantity transition, not a stale event's old
+ * value against a newer fetched quantity. Never translates quantity into seats.
+ */
+function quantityChanged(event: ShadowEvent) {
+  if (event.type !== "customer.subscription.updated") return false;
+  const previous = quantitySnapshot.safeParse(event.data.previous_attributes);
+  const next = quantitySnapshot.safeParse(event.data.object);
+  if (!previous.success || !next.success) return false;
+  const nextQuantity =
+    next.data.quantity ??
+    (next.data.items?.data.length === 1 ? next.data.items.data[0]?.quantity : undefined);
+  if (previous.data.quantity !== undefined && nextQuantity !== undefined)
+    return previous.data.quantity !== nextQuantity;
+  const oldItems = previous.data.items?.data;
+  const newItems = next.data.items?.data;
+  if (!oldItems || !newItems) return false;
+  const before = new Map(oldItems.map((item, index) => [item.id ?? String(index), item.quantity]));
+  const after = new Map(newItems.map((item, index) => [item.id ?? String(index), item.quantity]));
+  return before.size !== after.size || [...before].some(([id, amount]) => after.get(id) !== amount);
+}
+
+function beneficiaryCounts(rows: GrantBoundary[]) {
+  const counts = new Map<string, number>();
+  for (const row of rows)
+    if (!row.deleted) counts.set(row.beneficiary, (counts.get(row.beneficiary) ?? 0) + 1);
+  return counts;
+}
+function extensionCandidates(rows: GrantBoundary[]) {
+  const counts = beneficiaryCounts(rows);
+  return rows.filter((row) => !row.deleted && counts.get(row.beneficiary) === 1);
+}
+function sourceRoster(
+  rows: GrantBoundary[],
+  sub: ShadowSubscription,
+  period: TeamPeriodEvidence,
+): GrantRoster {
+  const live = rows.filter((row) => !row.deleted && !row.organizationGrant);
+  return {
+    hasLiveMembers: live.length > 0,
+    team:
+      sub.roster === "unknown" ||
+      sub.seats !== 1 ||
+      live.length > 1 ||
+      rows.some((row) => !row.deleted && row.teamBilling),
+    period,
+  };
+}
+const missingLineage: TeamPeriodEvidence = {
+  kind: "refused",
+  reason: "team_period_lineage_missing",
+};
+
 export interface GrantDependencies {
   stripe: ShadowStripeReader;
   store: GrantStore;
   catalogue?: TenantCatalogue;
   pauseWaivers?: PauseWaiverPolicy;
+  readTeamPeriod?: TeamPeriodReader;
   log: (summary: { name: "subscription.grants.complete"; counts: Record<string, number> }) => void;
 }
 
@@ -40,16 +107,16 @@ export interface GrantDependencies {
 export async function dispatchGrantEvent(raw: unknown, deps: GrantDependencies, now = Date.now()) {
   const event = shadowEventSchema.safeParse(raw);
   if (!event.success) return { status: "ignored" as const };
+  let preflight: Awaited<ReturnType<typeof projectFreshGrantEvent>> | undefined;
+  const periods = new Map<
+    string,
+    { start: number | null; needed: boolean; evidence: TeamPeriodEvidence }
+  >();
   const result = await deps.store.process(
     event.data.id,
     async (transaction): Promise<GrantReceipt> => {
-      const first = await projectFreshGrantEvent(
-        event.data,
-        deps.stripe,
-        now,
-        deps.catalogue,
-        deps.pauseWaivers,
-      );
+      const first = preflight;
+      if (!first) throw new Error("Grant preflight missing");
       const mapping = new Map<string, string[]>();
       await mapInOrder(first.record.subscriptions, async (sub) => {
         mapping.set(sub.stripeSubscriptionId, await transaction.mappings(sub.stripeSubscriptionId));
@@ -68,6 +135,8 @@ export async function dispatchGrantEvent(raw: unknown, deps: GrantDependencies, 
       const outcomes: GrantOutcome[] = [];
       await mapInOrder(fresh.record.subscriptions, async (sub) => {
         const id = sub.stripeSubscriptionId;
+        const prepared = periods.get(id);
+        if (!prepared) throw new Error("Fresh subject missing from preflight; retry");
         const sources = mapping.get(id);
         if (!sources) throw new Error("Grant subjects changed while acquiring locks; retry");
         const source = sources[0];
@@ -83,42 +152,40 @@ export async function dispatchGrantEvent(raw: unknown, deps: GrantDependencies, 
           outcomes.push({ subscriptionId: id, reason: "no_grant_found" });
           return;
         }
-        const team =
-          sub.roster === "unknown" ||
-          rows.some((row) => row.teamBilling) ||
-          rows.filter((row) => !row.organizationGrant && !row.deleted).length > 1;
-        const effective = team ? { ...sub, roster: "unknown" as const } : sub;
-        const beneficiaries = new Map<string, number>();
-        for (const row of rows)
-          if (!row.deleted)
-            beneficiaries.set(row.beneficiary, (beneficiaries.get(row.beneficiary) ?? 0) + 1);
-        const decide = (row: GrantBoundary, evidence: PaidEvidence) =>
+        const roster = sourceRoster(rows, sub, prepared.evidence);
+        const decide = (row: GrantBoundary, paid: PaidEvidence, period = prepared.evidence) =>
           decideGrantBoundary({
             eventType: event.data.type,
-            subscription: effective,
+            subscription: sub,
             grant: row,
-            evidence,
+            evidence: paid,
             endedAt: fresh.endedAt(id),
             now: Math.floor(now / 1000),
+            roster: sourceRoster(rows, sub, period),
           });
         const probe: PaidEvidence = { kind: "refused", reason: "not_extension_event" };
-        // Exhaustion must be inspected even when a prior collection extension
-        // already reached the period end, or rows are ambiguous/team/zero-seat.
+        const candidates = extensionCandidates(rows);
+        const couldExtend = candidates.some(
+          (row) => decide(row, probe).reason === "paid_evidence_missing",
+        );
         const needsEvidence =
+          couldExtend ||
           (sub.status === "past_due" &&
             !event.data.type.startsWith("charge.") &&
-            rows.some((row) => !row.deleted)) ||
-          rows.some(
-            (row) =>
-              (beneficiaries.get(row.beneficiary) ?? 0) <= 1 &&
-              decide(row, probe).reason === "paid_evidence_missing",
-          );
+            rows.some((row) => !row.deleted));
         const evidence: PaidEvidence = needsEvidence
           ? await fresh.paidEvidence(id, sub.currentPeriodEnd)
-          : { kind: "refused", reason: "not_extension_event" };
+          : probe;
+        const needsPeriod = candidates.some(
+          (row) => decide(row, evidence, missingLineage).reason === "team_period_lineage_missing",
+        );
+        if (needsPeriod && (!prepared.needed || prepared.start !== fresh.currentPeriodStart(id)))
+          throw new Error("Grant roster or billing period changed after preflight; retry");
+        const duplicates = beneficiaryCounts(rows);
         await mapInOrder(rows, async (row) => {
           if (
-            (beneficiaries.get(row.beneficiary) ?? 0) > 1 &&
+            !row.deleted &&
+            (duplicates.get(row.beneficiary) ?? 0) > 1 &&
             !terminalGrantEvent(event.data.type, sub.status) &&
             !(evidence.kind === "retries_exhausted" && sub.status === "past_due")
           ) {
@@ -144,6 +211,15 @@ export async function dispatchGrantEvent(raw: unknown, deps: GrantDependencies, 
                 ? extensionReasons[evidence.kind]
                 : decision.reason,
             before,
+            payerEvidence: row.payerEvidence ?? "unknown",
+            organizationGrant: row.organizationGrant,
+            sourceSeats: sub.seats,
+            ...(roster.period.kind === "proved"
+              ? {
+                  previousPeriodStart: roster.period.previousPeriodStart,
+                  rosterSource: "cb_live_grants" as const,
+                }
+              : {}),
             ...(evidence.kind === "pause_waiver"
               ? { waiverManifestSha256: evidence.manifestSha256 }
               : {}),
@@ -178,17 +254,82 @@ export async function dispatchGrantEvent(raw: unknown, deps: GrantDependencies, 
           .filter((sub) => sub.seats === 0 && terminalGrantEvent(event.data.type, sub.status))
           .map((sub) => sub.stripeSubscriptionId),
         outcomes,
+        quantityChangedSubscriptions: quantityChanged(event.data)
+          ? fresh.record.subscriptions
+              .filter((sub) => sub.stripeSubscriptionId === event.data.data.object.id)
+              .map((sub) => sub.stripeSubscriptionId)
+          : [],
         skippedSubscriptions: fresh.record.skippedSubscriptions,
         ownershipSkips: fresh.record.reason === "not-rails-owner" ? 1 : 0,
         tenantMetadataConflicts: fresh.record.tenantMetadataConflicts,
         unresolvedDeletedCustomers: fresh.record.unresolvedDeletedCustomers,
       };
     },
+    async (read) => {
+      preflight = await projectFreshGrantEvent(
+        event.data,
+        deps.stripe,
+        now,
+        deps.catalogue,
+        deps.pauseWaivers,
+      );
+      const snapshot = preflight;
+      const sources = new Map<string, string[]>();
+      await mapInOrder(snapshot.record.subscriptions, async (sub) => {
+        sources.set(sub.stripeSubscriptionId, await read.mappings(sub.stripeSubscriptionId));
+      });
+      const previews = await read.readGrants(
+        [...sources.values()].filter((ids) => ids.length === 1).flat(),
+      );
+      await mapInOrder(snapshot.record.subscriptions, async (sub) => {
+        const id = sub.stripeSubscriptionId,
+          start = snapshot.currentPeriodStart(id);
+        const ids = sources.get(id) ?? [],
+          rows = ids.length === 1 ? (previews.get(ids[0] ?? "") ?? []) : [];
+        const decide = (row: GrantBoundary, evidence: PaidEvidence) =>
+          decideGrantBoundary({
+            eventType: event.data.type,
+            subscription: sub,
+            grant: row,
+            evidence,
+            endedAt: snapshot.endedAt(id),
+            now: Math.floor(now / 1000),
+            roster: sourceRoster(rows, sub, missingLineage),
+          });
+        // An optimistic paid probe asks policy only whether age lineage could
+        // matter. It is never used for an update or recorded as payment proof.
+        const candidates = extensionCandidates(rows);
+        const potential = candidates.some(
+          (row) =>
+            decide(row, { kind: "paid", invoiceId: "eligibility_probe", invoiceStatus: "paid" })
+              .reason === "team_period_lineage_missing",
+        );
+        const payment = potential
+          ? await snapshot.paidEvidence(id, sub.currentPeriodEnd)
+          : undefined;
+        const needed =
+          payment !== undefined &&
+          candidates.some((row) => decide(row, payment).reason === "team_period_lineage_missing");
+        const evidence =
+          needed && start !== null && deps.readTeamPeriod
+            ? await deps.readTeamPeriod(id, start)
+            : missingLineage;
+        periods.set(id, { start, needed, evidence });
+      });
+    },
   );
   if (result.status === "complete") {
     const counts: Record<string, number> = {
       not_subscription: result.receipt.projectionReason === "not-subscription" ? 1 : 0,
       terminal_zero_seats: result.receipt.terminalZeroSeatSubscriptions.length,
+      quantity_changed: result.receipt.quantityChangedSubscriptions?.length ?? 0,
+      payer_evidence_unknown: result.receipt.outcomes.filter(
+        (outcome) =>
+          !outcome.organizationGrant &&
+          outcome.grantId &&
+          outcome.reason !== "deleted_grant" &&
+          outcome.payerEvidence === "unknown",
+      ).length,
       tenant_skipped: result.receipt.skippedSubscriptions,
       ownership_skipped: result.receipt.ownershipSkips,
       tenant_metadata_conflict: result.receipt.tenantMetadataConflicts,

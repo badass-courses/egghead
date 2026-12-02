@@ -4,6 +4,7 @@ import { EGGHEAD_SUBSCRIPTION_ENTITLEMENT } from "../access";
 import { IMPORTED_GRANT_SOURCE, type GrantBoundary } from "./policy";
 import type { GrantStore, GrantTransaction } from "./store";
 import { mapInOrder } from "./in-order";
+import { readPayerEvidence } from "./payer-evidence";
 
 export interface GrantConnection {
   execute(sql: string, values: (string | number | null)[]): Promise<unknown>;
@@ -20,17 +21,36 @@ const mappings = z.tuple([
 const receiptRows = z.tuple([z.array(z.object({ stripeEventId: z.string() })), z.unknown()]);
 const changed = z.tuple([z.object({ affectedRows: z.number().int() }), z.unknown()]);
 const date = z.date().nullable();
-const rows = z.tuple([
+const grantRow = z.object({
+  id: z.string(),
+  sourceId: z.string(),
+  userId: z.string().nullable(),
+  organizationId: z.string().nullable(),
+  organizationMembershipId: z.string().nullable(),
+  expiresAt: date,
+  deletedAt: date,
+  metadata: z.unknown(),
+});
+const rows = z.tuple([z.array(grantRow), z.unknown()]);
+const previewRows = z.tuple([
+  z.array(
+    grantRow.extend({
+      membershipId: z.string().nullable(),
+      membershipUserId: z.string().nullable(),
+      membershipOrganizationId: z.string().nullable(),
+      membershipFields: z.unknown(),
+    }),
+  ),
+  z.unknown(),
+]);
+
+const membershipRows = z.tuple([
   z.array(
     z.object({
       id: z.string(),
-      sourceId: z.string(),
-      userId: z.string().nullable(),
-      organizationId: z.string().nullable(),
-      organizationMembershipId: z.string().nullable(),
-      expiresAt: date,
-      deletedAt: date,
-      metadata: z.unknown(),
+      userId: z.string(),
+      organizationId: z.string(),
+      fields: z.unknown(),
     }),
   ),
   z.unknown(),
@@ -93,11 +113,78 @@ export function createMysqlGrantStore(
   const options = grantDatabaseOptions(raw, username, database);
   const connection = connect ?? (() => mysql.createConnection(options));
   return {
-    async process(eventId, work) {
+    async process(eventId, work, prepare) {
       try {
         const db = await connection();
         try {
           await db.execute("SET time_zone = '+00:00'", []);
+          if (prepare) {
+            // Read-only duplicate probe avoids provider work on delivered events.
+            // The transactional unique claim remains the authority for races.
+            const existing = receiptRows.parse(
+              await db.execute(
+                "SELECT stripeEventId FROM GrantEventReceipt WHERE stripeEventId = ?",
+                [eventId],
+              ),
+            );
+            const completed = existing[0][0];
+            if (completed) {
+              if (completed.stripeEventId !== eventId)
+                throw new Error("Grant receipt identity mismatch");
+              return { status: "duplicate" as const };
+            }
+            await prepare({
+              mappings: async (id) =>
+                mappings
+                  .parse(
+                    await db.execute(
+                      "SELECT sourceId FROM GrantSubscriptionMap WHERE stripeSubscriptionId = ?",
+                      [id],
+                    ),
+                  )[0]
+                  .map((row) => row.sourceId),
+              readGrants: async (sources) => {
+                const ids = [...new Set(sources)];
+                const grouped = new Map<string, GrantBoundary[]>(ids.map((id) => [id, []]));
+                if (!ids.length) return grouped;
+                if (ids.some((id) => !/^[1-9]\d*$/.test(id)))
+                  throw new Error("Invalid preflight source id");
+                const selected = previewRows.parse(
+                  await db.execute(
+                    `SELECT e.id, e.sourceId, e.userId, e.organizationId, e.organizationMembershipId, e.expiresAt, e.deletedAt, e.metadata, m.id AS membershipId, m.userId AS membershipUserId, m.organizationId AS membershipOrganizationId, m.fields AS membershipFields FROM egghead_Entitlement e LEFT JOIN egghead_OrganizationMembership m ON m.id = e.organizationMembershipId WHERE BINARY e.sourceType = ? AND e.entitlementType = ? AND e.sourceId IN (${ids.map(() => "?").join(",")})`,
+                    [IMPORTED_GRANT_SOURCE, EGGHEAD_SUBSCRIPTION_ENTITLEMENT, ...ids],
+                  ),
+                )[0];
+                await mapInOrder(selected, async (row) => {
+                  const target = grouped.get(row.sourceId);
+                  if (!target) throw new Error("Preflight source mismatch");
+                  target.push({
+                    id: row.id,
+                    sourceId: row.sourceId,
+                    beneficiary: JSON.stringify([
+                      row.userId,
+                      row.organizationId,
+                      row.organizationMembershipId,
+                    ]),
+                    expiresAt: row.expiresAt === null ? null : row.expiresAt.getTime() / 1000,
+                    deleted: row.deletedAt !== null,
+                    organizationGrant:
+                      row.userId === null &&
+                      row.organizationMembershipId === null &&
+                      row.organizationId !== null,
+                    teamBilling: importedTeam(row.metadata),
+                    payerEvidence: await readPayerEvidence(row, async () => ({
+                      id: row.membershipId,
+                      userId: row.membershipUserId,
+                      organizationId: row.membershipOrganizationId,
+                      fields: row.membershipFields,
+                    })),
+                  });
+                });
+                return grouped;
+              },
+            });
+          }
           await db.beginTransaction();
           const startedAt = Date.now();
           try {
@@ -131,7 +218,9 @@ export function createMysqlGrantStore(
                   .map((row) => row.sourceId),
               lockGrants: async (sources) => {
                 const result = new Map<string, GrantBoundary[]>();
+                const selectedRows: z.infer<typeof rows>[0] = [];
                 await mapInOrder([...new Set(sources)].toSorted(), async (source) => {
+                  result.set(source, []);
                   if (!/^[1-9]\d*$/.test(source)) throw new Error("Invalid grant source id");
                   const selected = rows.parse(
                     await db.execute(
@@ -145,30 +234,57 @@ export function createMysqlGrantStore(
                       ],
                     ),
                   );
-                  const grants = selected[0].map(
-                    (row): GrantBoundary => ({
-                      id: row.id,
-                      sourceId: row.sourceId,
-                      beneficiary: JSON.stringify([
-                        row.userId,
-                        row.organizationId,
-                        row.organizationMembershipId,
-                      ]),
-                      expiresAt: row.expiresAt === null ? null : row.expiresAt.getTime() / 1000,
-                      deleted: row.deletedAt !== null,
-                      organizationGrant:
-                        row.userId === null &&
-                        row.organizationMembershipId === null &&
-                        row.organizationId !== null,
-                      teamBilling: importedTeam(row.metadata),
-                    }),
-                  );
-                  for (const grant of grants) {
-                    if (grant.sourceId !== source) throw new Error("Grant mapping mismatch");
-                    locked.set(grant.id, grant);
-                  }
-                  result.set(source, grants);
+                  if (selected[0].some((row) => row.sourceId !== source))
+                    throw new Error("Grant mapping mismatch");
+                  selectedRows.push(...selected[0]);
                 });
+                const ids = [
+                  ...new Set(
+                    selectedRows
+                      .filter((row) => row.deletedAt === null)
+                      .flatMap((row) =>
+                        row.organizationMembershipId ? [row.organizationMembershipId] : [],
+                      ),
+                  ),
+                ];
+                const members = ids.length
+                  ? membershipRows.parse(
+                      await db.execute(
+                        `SELECT /*vt+ QUERY_TIMEOUT_MS=2000 */ id, userId, organizationId, fields FROM egghead_OrganizationMembership WHERE id IN (${ids.map(() => "?").join(",")})`,
+                        ids,
+                      ),
+                    )[0]
+                  : [];
+                const byMembership = new Map(members.map((member) => [member.id, member]));
+                const grants = await mapInOrder(
+                  selectedRows,
+                  async (row): Promise<GrantBoundary> => ({
+                    id: row.id,
+                    sourceId: row.sourceId,
+                    beneficiary: JSON.stringify([
+                      row.userId,
+                      row.organizationId,
+                      row.organizationMembershipId,
+                    ]),
+                    expiresAt: row.expiresAt === null ? null : row.expiresAt.getTime() / 1000,
+                    deleted: row.deletedAt !== null,
+                    organizationGrant:
+                      row.userId === null &&
+                      row.organizationMembershipId === null &&
+                      row.organizationId !== null,
+                    teamBilling: importedTeam(row.metadata),
+                    payerEvidence:
+                      row.deletedAt !== null
+                        ? "unknown"
+                        : await readPayerEvidence(row, async (id) => byMembership.get(id)),
+                  }),
+                );
+                for (const grant of grants) {
+                  const sourceRows = result.get(grant.sourceId);
+                  if (!sourceRows) throw new Error("Grant mapping mismatch");
+                  locked.set(grant.id, grant);
+                  sourceRows.push(grant);
+                }
                 return result;
               },
               update: async (grant, expiresAt) => {

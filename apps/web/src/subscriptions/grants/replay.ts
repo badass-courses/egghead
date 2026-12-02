@@ -2,7 +2,8 @@ import { z } from "zod";
 import type { ShadowEvent } from "../shadow/projection";
 import type { ShadowStripeReader } from "../shadow/stripe-reader";
 import type { TenantCatalogue } from "../shadow/tenant";
-import { getStripeSubscriptionCurrentPeriodEnd } from "../stripe";
+import { getGrantPeriodEnd, getGrantPeriodStart } from "./provider-period";
+import type { ReplayLineageFacts } from "./replay-lineage";
 import { dispatchGrantEvent, type GrantDependencies } from "./handler";
 import type { GrantBoundary } from "./policy";
 import { MemoryGrantStore, type GrantOutcome } from "./store";
@@ -10,17 +11,20 @@ import type { RailsGrantSnapshot } from "./read-snapshot";
 import { mapInOrder } from "./in-order";
 import type { PauseWaiverPolicy } from "./pause-waivers";
 
+import type { TeamPeriodReader } from "./team-period";
+
 const stateSchema = z.object({ status: z.string(), ended_at: z.number().nullish() }).passthrough();
 const unjudgedReasons = new Set<string>([
   "zero_seat_policy_unknown",
-  "unknown_team_roster",
   "grant_ambiguous",
   "deleted_grant",
   "missing_boundary",
+  "team_period_lineage_missing",
+  "team_period_lineage_ambiguous",
+  "team_period_lineage_limit",
 ]);
 const explainedReasons = new Set<string>([
   "zero_seat_policy_unknown",
-  "unknown_team_roster",
   "map_missing",
   "map_ambiguous",
   "grant_ambiguous",
@@ -40,6 +44,8 @@ export async function replayGrantCopy(input: {
   stripe: ShadowStripeReader;
   catalogue?: TenantCatalogue;
   pauseWaivers?: PauseWaiverPolicy;
+  readTeamPeriod?: TeamPeriodReader;
+  lineageFacts?: ReplayLineageFacts;
   mapping: ReadonlyMap<string, readonly string[]>;
   grants: GrantBoundary[];
   rails: RailsGrantSnapshot[];
@@ -54,13 +60,27 @@ export async function replayGrantCopy(input: {
   const deps: GrantDependencies = { stripe: input.stripe, store, log };
   if (input.catalogue) deps.catalogue = input.catalogue;
   if (input.pauseWaivers) deps.pauseWaivers = input.pauseWaivers;
+  if (input.readTeamPeriod) deps.readTeamPeriod = input.readTeamPeriod;
   const events = input.events.toSorted((a, b) => a.created - b.created || a.id.localeCompare(b.id));
   const eventTypes: Partial<Record<ShadowEvent["type"], number>> = {};
   for (const event of events) eventTypes[event.type] = (eventTypes[event.type] ?? 0) + 1;
   const outcomes = new Map<string, GrantOutcome>();
+  const grantTransitions: Array<{
+    subscriptionSuffix: string;
+    grantSuffix: string;
+    eventType: ShadowEvent["type"];
+    reason: string;
+    before: number | null;
+    after: number;
+    previousPeriodStart: number | null;
+  }> = [];
   const noRows = new Map<string, { subscriptionSuffix: string; reason: string }>();
   const subscriptions = new Set<string>();
   const terminalZeroSeats = new Set<string>();
+  const singleSeatRefusals = new Map<
+    string,
+    { subscriptionSuffix: string; grantSuffix: string; reason: string }
+  >();
   await mapInOrder(events, async (event) => {
     const result = await dispatchGrantEvent(event, deps, input.now);
     if (result.status !== "complete")
@@ -68,8 +88,27 @@ export async function replayGrantCopy(input: {
     for (const id of result.receipt.terminalZeroSeatSubscriptions) terminalZeroSeats.add(id);
     for (const row of result.receipt.outcomes) {
       subscriptions.add(row.subscriptionId);
-      if (row.grantId) outcomes.set(row.grantId, row);
-      else
+      if (row.grantId) {
+        outcomes.set(row.grantId, row);
+        if (row.before !== undefined && row.before !== row.after && typeof row.after === "number")
+          grantTransitions.push({
+            subscriptionSuffix: row.subscriptionId.slice(-6),
+            grantSuffix: row.grantId.slice(-6),
+            eventType: event.type,
+            reason: row.reason,
+            before: row.before,
+            after: row.after,
+            previousPeriodStart: row.previousPeriodStart ?? null,
+          });
+        if (row.reason === "team_member_outside_previous_period" && row.sourceSeats === 1) {
+          if (row.payerEvidence === "owner") throw new Error("Replay refused a proved payer");
+          singleSeatRefusals.set(row.grantId, {
+            subscriptionSuffix: row.subscriptionId.slice(-6),
+            grantSuffix: row.grantId.slice(-6),
+            reason: row.reason,
+          });
+        }
+      } else
         noRows.set(`${row.subscriptionId}:${row.reason}`, {
           subscriptionSuffix: row.subscriptionId.slice(-6),
           reason: row.reason,
@@ -104,16 +143,34 @@ export async function replayGrantCopy(input: {
     reason: string;
   }> = [];
   const unjudgedGrants: typeof diffs = [];
+  const grantReadbacks: Array<
+    (typeof diffs)[number] & {
+      organizationGrant: boolean;
+      deleted: boolean;
+      payerEvidence: GrantBoundary["payerEvidence"];
+      previousPeriodStart: number | null;
+      extensionLimit: number | null;
+    }
+  > = [];
   const approvedPauseTopupProjection: Array<
     Omit<(typeof diffs)[number], "reason"> & { topupWouldSet: number | null }
   > = [];
   const observedSecond = Math.floor(input.now / 1000);
+  // Only an actual deletion delivery selects ended_at. Other deliveries that
+  // discover a fresh terminal status close at observation time, like policy.
+  const deletionDeliveries = new Set(
+    events
+      .filter((event) => event.type === "customer.subscription.deleted")
+      .map((event) => event.data.object.id),
+  );
   let agreements = 0;
   let unexplained = 0;
   await mapInOrder([...subscriptions], async (id) => {
     const raw = await input.stripe.retrieve("subscriptions", id);
     const stripe = stateSchema.parse(raw);
-    const period = getStripeSubscriptionCurrentPeriodEnd(raw);
+    const period = getGrantPeriodEnd(raw);
+    const independentStart =
+      input.lineageFacts?.previousPeriodStart(id, getGrantPeriodStart(raw)) ?? null;
     for (const source of input.mapping.get(id) ?? []) {
       for (const row of [...store.grants.values()].filter((grant) => grant.sourceId === source)) {
         const sourceRow = rails.get(source);
@@ -129,6 +186,15 @@ export async function replayGrantCopy(input: {
           railsPeriodEnd: sourceRow?.periodEnd ?? null,
           railsStatus: sourceRow?.status ?? null,
         };
+        grantReadbacks.push({
+          ...comparison,
+          reason: outcome?.reason ?? "no_outcome",
+          organizationGrant: row.organizationGrant,
+          deleted: row.deleted,
+          payerEvidence: row.payerEvidence ?? "unknown",
+          previousPeriodStart: outcome?.previousPeriodStart ?? null,
+          extensionLimit: outcome?.extensionLimit ?? null,
+        });
         if (input.pauseWaivers?.hasSubscription(id))
           approvedPauseTopupProjection.push({
             ...comparison,
@@ -141,7 +207,7 @@ export async function replayGrantCopy(input: {
         const terminal = ["canceled", "unpaid", "incomplete_expired"].includes(stripe.status);
         const terminalBoundary = Math.min(
           before ?? observedSecond,
-          stripe.status === "canceled"
+          deletionDeliveries.has(id)
             ? Math.min(stripe.ended_at ?? observedSecond, observedSecond)
             : observedSecond,
         );
@@ -179,6 +245,14 @@ export async function replayGrantCopy(input: {
             row.expiresAt !== before
               ? "renewal_retries_exhausted_end"
               : "renewal_retries_exhausted";
+        else if (
+          outcome?.reason === "team_member_outside_previous_period" &&
+          independentStart !== null &&
+          before !== null &&
+          before < independentStart &&
+          row.expiresAt === before
+        )
+          reason = "team_member_outside_previous_period";
         else if (outcome?.reason === "renewal_not_collecting" && row.expiresAt === before)
           reason = "renewal_not_collecting";
         else if (
@@ -210,6 +284,9 @@ export async function replayGrantCopy(input: {
     reverseOrderConverged: true,
     subscriptions: subscriptions.size,
     agreements,
+    singleSeatNonOwnerCutoffRefusals: [...singleSeatRefusals.values()],
+    grantReadbacks,
+    grantTransitions,
     explainedDifferences: diffs.length - unexplained,
     unexplained,
     counts,
