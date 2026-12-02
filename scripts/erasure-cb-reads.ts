@@ -3,6 +3,8 @@ import { z } from "zod";
 import { performance } from "node:perf_hooks";
 import {
   identityColumn,
+  isOwnedTable,
+  retainedWriterPolicies,
   policyTables,
   moneyTables,
   userColumns,
@@ -14,7 +16,14 @@ import {
   type Row,
   type Snapshot,
 } from "./erasure-cb-model";
-import { identifier, queryRows, deadlineTimeout, type Db } from "./erasure-cb-store";
+import {
+  identifier,
+  queryRows,
+  deadlineTimeout,
+  primaryKeyBatches,
+  PRIMARY_KEY_BATCH_SIZE,
+  type Db,
+} from "./erasure-cb-store";
 import { sequence } from "./erasure-cb-sequence";
 import { refuse } from "./erasure-cb-evidence";
 import { extractEmails } from "./erasure-cb-email";
@@ -24,7 +33,7 @@ export type Hit = {
   table: string;
   key: Row;
   column: string;
-  kind: "email" | "reference";
+  kind: "email" | "reference" | "user-reference";
 };
 export type Discovery = {
   matches: Map<string, Match>;
@@ -102,9 +111,10 @@ export async function discover(
     references?: Map<string, Set<string>>;
     expectedCandidateSha?: string;
     requiredHashes?: string[];
+    requiredSubjects?: { id: string; hmac: string }[];
   } = {},
 ): Promise<Discovery> {
-  columns = columns.filter((column) => column.table.startsWith("egghead_"));
+  columns = columns.filter((column) => isOwnedTable(column.table));
   const result: Discovery = {
     matches: new Map(),
     tombstones: [],
@@ -129,6 +139,7 @@ export async function discover(
   ]);
   const cache = new Map<string, string>(),
     references = new Map<string, Set<string>>(),
+    subjects = new Map<string, string>(),
     seenHits = new Set<string>();
   const reference = (value: Cell | undefined, hmac: string) => {
     if (typeof value !== "string") return;
@@ -136,13 +147,7 @@ export async function discover(
     owners.add(hmac);
     references.set(value, owners);
   };
-  const hit = (
-    hmac: string,
-    table: string,
-    row: Row,
-    column: string,
-    kind: "email" | "reference",
-  ) => {
+  const hit = (hmac: string, table: string, row: Row, column: string, kind: Hit["kind"]) => {
     const keyRow = Object.fromEntries(
       primary(columns, table).map((name) => [name, row[name] ?? null]),
     );
@@ -170,7 +175,13 @@ export async function discover(
             const values = strings(row[column] ?? null);
             for (const value of values)
               for (const hmac of references.get(value) ?? [])
-                hit(hmac, table, row, column, "reference");
+                hit(
+                  hmac,
+                  table,
+                  row,
+                  column,
+                  subjects.get(value) === hmac ? "user-reference" : "reference",
+                );
             const emails = values.flatMap(extractEmails);
             await sequence([...new Set(emails.filter((s) => s.includes("@")))], async (email) => {
               const normalized = normalizeSuppressionEmail(email);
@@ -207,7 +218,15 @@ export async function discover(
   if (options.expectedCandidateSha && candidateSha !== options.expectedCandidateSha)
     refuse("RAILS_CANDIDATE_SET_MISMATCH");
   if (options.fullPayloads === false) return result;
-  for (const [id, match] of result.matches) reference(id, match.hmac);
+  for (const [id, match] of result.matches) {
+    subjects.set(id, match.hmac);
+    reference(id, match.hmac);
+  }
+  for (const subject of options.requiredSubjects ?? [])
+    if (hashes.has(subject.hmac)) {
+      subjects.set(subject.id, subject.hmac);
+      reference(subject.id, subject.hmac);
+    }
   for (const [id, owners] of options.references ?? [])
     for (const hmac of owners) if (matchedHashes.has(hmac)) reference(id, hmac);
   // Bootstrap retained provider/local financial references with bounded, candidate-key reads.
@@ -286,17 +305,23 @@ export async function lockPrimaryRows(
   const keys = primary(columns, table);
   if (!keys.length) refuse(`TABLE_PRIMARY_KEY_MISSING:${table}`);
   const result: Row[] = [];
-  await sequence(rows, async (row) => {
+  await sequence(primaryKeyBatches(columns, table, rows), async (batch) => {
     const locked = await queryRows(
       db,
-      `SELECT * FROM ${identifier(table)} WHERE ${keys.map((column) => `${identifier(column)} <=> ?`).join(" AND ")} LIMIT 1 FOR UPDATE`,
-      keys.map((column) => row[column] ?? null),
+      `SELECT * FROM ${identifier(table)} WHERE ${batch.where} ORDER BY ${keys.map(identifier).join(",")} FOR UPDATE`,
+      batch.values,
       deadlineTimeout(deadlineAt, "TRANSACTION_READ_BUDGET_EXCEEDED"),
     );
-    const actual = locked[0];
-    if (locked.length !== 1 || !actual || sha(orderedCells(actual)) !== sha(orderedCells(row)))
+    const keyOf = (row: Row) => JSON.stringify(keys.map((key) => row[key]));
+    const byKey = new Map(locked.map((row) => [keyOf(row), row]));
+    if (locked.length !== batch.rows.length || byKey.size !== locked.length)
       refuse("LOCKED_PRIMARY_KEY_DRIFT");
-    result.push(...locked);
+    for (const row of batch.rows) {
+      const actual = byKey.get(keyOf(row));
+      if (!actual || sha(orderedCells(actual)) !== sha(orderedCells(row)))
+        refuse("LOCKED_PRIMARY_KEY_DRIFT");
+      result.push(actual);
+    }
   });
   return result;
 }
@@ -308,10 +333,10 @@ export async function targeted(input: {
   discovery: Discovery;
   lock?: boolean;
   deadlineAt?: number;
-  onLockRows?: (count: number) => void;
+  onLocks?: (cost: { rows: number; roundTrips: number }) => void;
 }): Promise<Snapshot> {
   const { db, columns: allColumns, id, match, discovery, lock } = input;
-  const columns = allColumns.filter((column) => column.table.startsWith("egghead_"));
+  const columns = allColumns.filter((column) => isOwnedTable(column.table));
   const readDeadline = input.deadlineAt ?? performance.now() + 10000;
   const data: Snapshot = {};
   const seen = new Set<string>();
@@ -331,14 +356,25 @@ export async function targeted(input: {
     data[table] = target;
   };
   const appendChecked = async (table: string, rows: Row[]) => {
-    // Count every would-be PK lock, including repeated relation reads: conservative by design.
-    input.onLockRows?.(rows.length);
+    const keys = primary(columns, table),
+      present = new Map(
+        (data[table] ?? []).map((row) => [JSON.stringify(keys.map((key) => row[key])), row]),
+      );
+    const fresh = rows.filter((row) => {
+      const previous = present.get(JSON.stringify(keys.map((key) => row[key])));
+      if (previous && sha(previous) !== sha(row)) refuse("TARGET_CLOSURE_DRIFT");
+      return !previous;
+    });
+    input.onLocks?.({
+      rows: fresh.length,
+      roundTrips: Math.ceil(fresh.length / PRIMARY_KEY_BATCH_SIZE),
+    });
     if (!lock) {
-      append(table, rows);
+      append(table, fresh);
       return;
     }
-    // Relation predicates may be unindexed. Never lock their scans: lock exact primary keys only.
-    append(table, await lockPrimaryRows(db, columns, table, rows, readDeadline));
+    // Non-primary relations stay unlocked; each complete PK is locked/rechecked only once.
+    append(table, await lockPrimaryRows(db, columns, table, fresh, readDeadline));
   };
   const read = async (table: string, column: string, raw: Cell[]) => {
     const values = [...new Set(raw.filter((v) => v !== null))];
@@ -396,26 +432,29 @@ export async function targeted(input: {
     await read("egghead_Organization", "id", organizations);
     await read("egghead_OrganizationMembership", "organizationId", get("Organization"));
   });
-  await sequence(
-    discovery.hits.filter((hit) => hit.hmac === match.hmac),
-    async (hit) => {
-      const token = sha({ table: hit.table, key: hit.key });
-      if (seen.has(token)) return;
-      seen.add(token);
-      await walk({
+  const hitKeys = new Map<string, Map<string, Row>>();
+  // Retained-only writer ledgers are scanned globally, not locked or included in mutation closures.
+  for (const hit of discovery.hits.filter(
+    (entry) => entry.hmac === match.hmac && !retainedWriterPolicies.has(entry.table),
+  )) {
+    const token = JSON.stringify(primary(columns, hit.table).map((key) => hit.key[key]));
+    if (rowKeys.get(hit.table)?.has(token)) continue;
+    const wanted = hitKeys.get(hit.table) ?? new Map<string, Row>();
+    wanted.set(token, hit.key);
+    hitKeys.set(hit.table, wanted);
+  }
+  await sequence([...hitKeys], async ([table, wanted]) => {
+    await sequence(primaryKeyBatches(columns, table, [...wanted.values()]), async (batch) => {
+      const found = await queryRows(
         db,
-        table: hit.table,
-        columns,
-        select: columns.filter((c) => c.table === hit.table).map((c) => c.column),
-        filter: Object.keys(hit.key)
-          .map((name) => `${identifier(name)} <=> ?`)
-          .join(" AND "),
-        values: Object.values(hit.key),
-        deadlineAt: readDeadline,
-        page: (rows) => appendChecked(hit.table, rows),
-      });
-    },
-  );
+        `SELECT * FROM ${identifier(table)} WHERE ${batch.where}`,
+        batch.values,
+        deadlineTimeout(readDeadline, "TRANSACTION_READ_BUDGET_EXCEEDED"),
+      );
+      if (found.length !== batch.rows.length) refuse("TARGET_REFERENCE_DRIFT");
+      await appendChecked(table, found);
+    });
+  });
   // Preserve empty required tables for the planner, not an unfiltered data snapshot.
   for (const table of policyTables) data[table] ??= [];
   return data;
@@ -463,6 +502,14 @@ export function heldOwnSnapshot(
 export function findingsFor(discovery: Discovery) {
   const result = new Map<string, string[]>();
   for (const hit of discovery.hits) {
+    if (retainedWriterPolicies.has(hit.table)) {
+      if (hit.kind === "email" || hit.kind === "user-reference") {
+        const findings = result.get(hit.hmac) ?? [];
+        findings.push(`RETAINED_WRITER_PERSONAL_DATA:${hit.table}.${hit.column}`);
+        result.set(hit.hmac, findings);
+      }
+      continue;
+    }
     if (
       !policyTables.has(hit.table) ||
       (hit.kind === "email"
@@ -511,6 +558,7 @@ export function schemaIdentityFindings(columns: Column[]) {
     .filter(
       (c) =>
         identityColumn(c.column) &&
+        !retainedWriterPolicies.has(c.table) &&
         c.table !== "egghead_ErasureSuppression" &&
         (!policyTables.has(c.table) || !known.has(c.column)),
     )

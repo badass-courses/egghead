@@ -3,7 +3,16 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { performance } from "node:perf_hooks";
 import { refuse } from "./erasure-cb-evidence";
-import { policyTables, scalar, type Change, type Column, type Row } from "./erasure-cb-model";
+import { sequence } from "./erasure-cb-sequence";
+import {
+  policyTables,
+  scalar,
+  isOwnedTable,
+  retainedWriterPolicies,
+  type Change,
+  type Column,
+  type Row,
+} from "./erasure-cb-model";
 
 const dbRow = z.record(z.string(), scalar);
 const resultRows = z.tuple([z.array(dbRow), z.unknown()]);
@@ -70,6 +79,110 @@ export async function queryRows(
   return resultRows.parse(await db.query({ sql, timeout }, values))[0];
 }
 type CellValues = (string | number | boolean | null)[];
+export const PRIMARY_KEY_BATCH_SIZE = 100;
+// Only schema-confirmed complete primary keys. Null/missing or duplicate keys never become a wider predicate.
+export function primaryKeyBatches(columns: Column[], table: string, rows: Row[]) {
+  const keys = columns
+    .filter((column) => column.table === table && column.primary)
+    .map((column) => column.column);
+  if (!keys.length) refuse("TABLE_PRIMARY_KEY_MISSING");
+  if (rows.some((row) => keys.some((key) => row[key] === null || row[key] === undefined)))
+    refuse("PRIMARY_KEY_VALUE_MISSING");
+  if (new Set(rows.map((row) => JSON.stringify(keys.map((key) => row[key])))).size !== rows.length)
+    refuse("DUPLICATE_PRIMARY_KEY");
+  return Array.from({ length: Math.ceil(rows.length / PRIMARY_KEY_BATCH_SIZE) }, (_, index) => {
+    const chunk = rows.slice(index * PRIMARY_KEY_BATCH_SIZE, (index + 1) * PRIMARY_KEY_BATCH_SIZE);
+    const left =
+      keys.length === 1 ? keys.map(identifier).join("") : `(${keys.map(identifier).join(",")})`;
+    const placeholders = chunk
+      .map(() => (keys.length === 1 ? "?" : `(${keys.map(() => "?").join(",")})`))
+      .join(",");
+    const values: CellValues = chunk.flatMap((row) => keys.map((key) => row[key] ?? null));
+    return { rows: chunk, where: `${left} IN (${placeholders})`, values };
+  });
+}
+export type ChangeBatch =
+  | { kind: "delete"; table: string; changes: Change[] }
+  | { kind: "anonymize"; change: Change };
+export function changeBatches(changes: Change[]): ChangeBatch[] {
+  const batches: ChangeBatch[] = [];
+  for (const change of changes) {
+    const previous = batches.at(-1);
+    if (change.set !== null) batches.push({ kind: "anonymize", change });
+    else if (
+      previous?.kind === "delete" &&
+      previous.table === change.table &&
+      previous.changes.length < PRIMARY_KEY_BATCH_SIZE
+    )
+      previous.changes.push(change);
+    else batches.push({ kind: "delete", table: change.table, changes: [change] });
+  }
+  return batches;
+}
+export async function mutateBatch(
+  db: Db,
+  columns: Column[],
+  batch: ChangeBatch,
+  deadlineAt?: number,
+) {
+  if (batch.kind === "anonymize") return mutate(db, batch.change, deadlineAt);
+  if (
+    !policyTables.has(batch.table) ||
+    !batch.changes.length ||
+    batch.changes.length > PRIMARY_KEY_BATCH_SIZE ||
+    batch.changes.some((change) => change.table !== batch.table || change.set !== null)
+  )
+    refuse("UNBOUNDED_MUTATION_REFUSED");
+  await sequence(
+    primaryKeyBatches(
+      columns,
+      batch.table,
+      batch.changes.map((change) => change.key),
+    ),
+    async (keys) => {
+      const result = z.tuple([z.object({ affectedRows: z.number() }), z.unknown()]).parse(
+        await db.execute(
+          {
+            sql: `DELETE FROM ${identifier(batch.table)} WHERE ${keys.where} LIMIT ${PRIMARY_KEY_BATCH_SIZE}`,
+            timeout: deadlineTimeout(deadlineAt, "TRANSACTION_WRITE_BUDGET_EXCEEDED"),
+          },
+          keys.values,
+        ),
+      );
+      if (result[0].affectedRows !== keys.rows.length) refuse("AFFECTED_ROW_COUNT_DRIFT");
+    },
+  );
+}
+export async function verifyBatch(
+  db: Db,
+  columns: Column[],
+  batch: ChangeBatch,
+  deadlineAt?: number,
+) {
+  if (batch.kind === "anonymize") return verifyChange(db, batch.change, deadlineAt);
+  if (!batch.changes.length || batch.changes.length > PRIMARY_KEY_BATCH_SIZE)
+    refuse("INVALID_READBACK_BATCH");
+  await sequence(
+    primaryKeyBatches(
+      columns,
+      batch.table,
+      batch.changes.map((change) => change.key),
+    ),
+    async (keys) => {
+      if (
+        (
+          await queryRows(
+            db,
+            `SELECT 1 AS present FROM ${identifier(batch.table)} WHERE ${keys.where}`,
+            keys.values,
+            deadlineTimeout(deadlineAt, "TRANSACTION_READBACK_BUDGET_EXCEEDED"),
+          )
+        ).length
+      )
+        refuse("DELETE_READBACK_FAILED");
+    },
+  );
+}
 export async function ignoredTables(db: Db): Promise<string[]> {
   return (
     await queryRows(
@@ -78,16 +191,17 @@ export async function ignoredTables(db: Db): Promise<string[]> {
     )
   )
     .map((row) => z.string().parse(row["name"]))
-    .filter((name) => !name.startsWith("egghead_"));
+    .filter((name) => !isOwnedTable(name));
 }
 export async function inventory(db: Db): Promise<Column[]> {
   return metadataRows
     .parse(
       await db.query(
-        `SELECT TABLE_NAME AS \`table\`, COLUMN_NAME AS \`column\`, DATA_TYPE AS dataType, (COLUMN_KEY = 'PRI') AS \`primary\` FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND LEFT(TABLE_NAME,8) = 'egghead_' ORDER BY TABLE_NAME, ORDINAL_POSITION`,
+        `SELECT TABLE_NAME AS \`table\`, COLUMN_NAME AS \`column\`, DATA_TYPE AS dataType, (COLUMN_KEY = 'PRI') AS \`primary\` FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND (LEFT(TABLE_NAME,8) = 'egghead_' OR TABLE_NAME IN (${[...retainedWriterPolicies].map(() => "?").join(",")})) ORDER BY TABLE_NAME, ORDINAL_POSITION`,
+        [...retainedWriterPolicies.keys()],
       ),
     )[0]
-    .filter((row) => row.table.startsWith("egghead_"))
+    .filter((row) => isOwnedTable(row.table))
     .map((r) => ({
       table: r.table,
       column: r.column,

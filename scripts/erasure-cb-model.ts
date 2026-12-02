@@ -97,6 +97,17 @@ export const sharedTables = [
   "ContentResource",
   "ContentResourceVersion",
 ] as const;
+// Owned unprefixed writer state is retained, never passed to the mutation allowlist.
+export const retainedWriterPolicies = new Map([
+  ["GrantEventClaim", "keyed-claim"],
+  ["GrantEventReceipt", "keyed-receipt"],
+  ["GrantSubscriptionMap", "provider-source-map"],
+  ["GrantEventResolution", "keyed-resolution"],
+  ["RenewalNoticeSubscription", "provider-mutex"],
+  ["RenewalNoticeClaim", "keyed-claim"],
+]);
+export const isOwnedTable = (name: string) =>
+  name.startsWith("egghead_") || retainedWriterPolicies.has(name);
 export const policyTables = new Set<string>(
   ["User", ...deleteTables, ...moneyTables, ...sharedTables].map((s) => `egghead_${s}`),
 );
@@ -393,7 +404,7 @@ export async function buildPlan(input: {
       ),
     );
     for (const hit of input.payloadMatches ?? []) {
-      if (hit.hmac !== hmac) continue;
+      if (hit.hmac !== hmac || retainedWriterPolicies.has(hit.table)) continue;
       if (!policyTables.has(hit.table)) {
         candidate.blockers.push(`unmapped identity payload: ${hit.table}`);
         continue;
@@ -548,7 +559,22 @@ export async function buildPlan(input: {
     // Scan email columns using the same HMAC, never SQL collation/equality. JSON strings are
     // matched exactly to known IDs/emails, not substrings or LIKE. Unmapped matches stop apply.
     for (const [table, source] of Object.entries(snapshot)) {
-      if (!table.startsWith("egghead_") || table === "egghead_ErasureSuppression") continue;
+      if (!isOwnedTable(table) || table === "egghead_ErasureSuppression") continue;
+      if (retainedWriterPolicies.has(table)) {
+        if (
+          source.some((row) =>
+            Object.values(row)
+              .flatMap(strings)
+              .some(
+                (value) =>
+                  value === id ||
+                  extractEmails(value).some((extracted) => digest(extracted) === hmac),
+              ),
+          )
+        )
+          candidate.blockers.push(`RETAINED_WRITER_PERSONAL_DATA:${table}`);
+        continue;
+      }
       const jsonColumns = new Set(
         columns.filter((c) => c.table === table && c.dataType === "json").map((c) => c.column),
       );

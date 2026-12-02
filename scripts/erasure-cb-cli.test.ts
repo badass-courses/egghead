@@ -19,8 +19,19 @@ import {
   mutate,
   verifyChange,
   connect,
+  primaryKeyBatches,
+  changeBatches,
+  mutateBatch,
+  verifyBatch,
 } from "./erasure-cb-store";
-import { schemaSql, discover, targeted, findingsFor, heldOwnSnapshot } from "./erasure-cb-reads";
+import {
+  schemaSql,
+  discover,
+  targeted,
+  findingsFor,
+  heldOwnSnapshot,
+  lockPrimaryRows,
+} from "./erasure-cb-reads";
 import { sequence } from "./erasure-cb-sequence";
 import { ErasureError, temporalEvidence } from "./erasure-cb-evidence";
 
@@ -240,8 +251,8 @@ async function setup() {
     EGGHEAD_ERASURE_OPERATOR: "Lockjaw",
   };
   const out = path.join(dir, "dry.json");
-  const dry = async () =>
-    assert.equal(await runCli([...args, "--out", out], env, { http, emit }), 0);
+  const dry = async (options: string[] = []) =>
+    assert.equal(await runCli([...args, ...options, "--out", out], env, { http, emit }), 0);
   const applyArgs = async () => {
     const bytes = await readFile(out, "utf8");
     const writerPath = path.join(dir, "writer.json"),
@@ -1094,7 +1105,9 @@ void test("Rails-only provider references reach merchant event review; unknown J
     ]);
     const discovery = await discover(f.db, await inventory(f.db), key);
     assert.ok(
-      discovery.hits.some((hit) => hit.table === "egghead_ErasureCopy" && hit.kind === "reference"),
+      discovery.hits.some(
+        (hit) => hit.table === "egghead_ErasureCopy" && hit.kind === "user-reference",
+      ),
     );
     assert.ok(
       findingsFor(discovery)
@@ -1119,7 +1132,7 @@ async function addCleanSubject(f: Awaited<ReturnType<typeof setup>>) {
 }
 async function heavyProgress(f: Awaited<ReturnType<typeof setup>>) {
   await sequence(
-    Array.from({ length: 60 }, (_, n) => n),
+    Array.from({ length: 500 }, (_, n) => n),
     async (n) => {
       await f.db.execute(
         "INSERT INTO egghead_ResourceProgress(userId,resourceId,createdAt) VALUES ('target',?,'2020-01-01 00:00:00')",
@@ -1182,13 +1195,193 @@ for (const missing of ["customer-identifier", "charge-identifier", "user-row"])
           1,
         );
     }));
-void test("dry lock-row cap holds a heavy user while a clean user applies, with cap pinned", async () =>
+void test("composite PK batches stay within 100 keys, detect drift and leave unrelated rows writable", async () =>
+  fixture(async (f) => {
+    await heavyProgress(f);
+    await f.db.execute(
+      "INSERT INTO egghead_ResourceProgress(userId,resourceId,createdAt) VALUES ('other','unrelated','2020-01-01 00:00:00')",
+    );
+    const columns = await inventory(f.db),
+      rows = await queryRows(
+        f.db,
+        "SELECT * FROM egghead_ResourceProgress WHERE userId='target' ORDER BY userId,resourceId",
+      );
+    const batches = primaryKeyBatches(columns, "egghead_ResourceProgress", rows);
+    assert.equal(batches.length, 5);
+    assert.ok(batches.every((batch) => batch.rows.length === 100 && batch.values.length === 200));
+    assert.ok(batches.every((batch) => batch.where.startsWith("(`userId`,`resourceId`) IN (")));
+    const first = rows[0],
+      second = rows[100];
+    assert.ok(first);
+    assert.ok(second);
+    assert.throws(
+      () => primaryKeyBatches(columns, "egghead_ResourceProgress", [{ userId: "target" }]),
+      /PRIMARY_KEY_VALUE_MISSING/,
+    );
+    assert.throws(
+      () => primaryKeyBatches(columns, "egghead_ResourceProgress", [first, first]),
+      /DUPLICATE_PRIMARY_KEY/,
+    );
+    const other = await connect(f.raw);
+    await other.query("SET SESSION innodb_lock_wait_timeout=1");
+    await f.db.beginTransaction();
+    try {
+      assert.deepEqual(
+        await lockPrimaryRows(f.db, columns, "egghead_ResourceProgress", rows),
+        rows,
+      );
+      await other.execute(
+        "UPDATE egghead_ResourceProgress SET fields=JSON_OBJECT('other',true) WHERE userId='other' AND resourceId='unrelated'",
+      );
+      await assert.rejects(
+        lockPrimaryRows(f.db, columns, "egghead_ResourceProgress", [
+          { ...first, fields: '{"changed":true}' },
+        ]),
+        /LOCKED_PRIMARY_KEY_DRIFT/,
+      );
+      await assert.rejects(
+        lockPrimaryRows(f.db, columns, "egghead_ResourceProgress", [
+          { ...first, resourceId: "missing" },
+        ]),
+        /LOCKED_PRIMARY_KEY_DRIFT/,
+      );
+      const deletes = changeBatches(
+        rows.slice(0, 100).map((row) => ({
+          table: "egghead_ResourceProgress",
+          key: { userId: row["userId"] ?? null, resourceId: row["resourceId"] ?? null },
+          before: row,
+          set: null,
+        })),
+      );
+      const batch = deletes[0];
+      assert.ok(batch);
+      await assert.rejects(verifyBatch(f.db, columns, batch), /DELETE_READBACK_FAILED/);
+      await mutateBatch(f.db, columns, batch);
+      await verifyBatch(f.db, columns, batch);
+      const mismatch = changeBatches(
+        [second, { ...second, resourceId: "missing" }].map((row) => ({
+          table: "egghead_ResourceProgress",
+          key: { userId: row["userId"] ?? null, resourceId: row["resourceId"] ?? null },
+          before: row,
+          set: null,
+        })),
+      )[0];
+      assert.ok(mismatch);
+      await assert.rejects(mutateBatch(f.db, columns, mismatch), /AFFECTED_ROW_COUNT_DRIFT/);
+    } finally {
+      await f.db.rollback();
+      await other.end();
+    }
+    assert.equal(
+      (
+        await queryRows(
+          f.db,
+          "SELECT COUNT(*) n FROM egghead_ResourceProgress WHERE userId='target'",
+        )
+      )[0]?.["n"],
+      500,
+    );
+  }));
+void test("individual retained-row updates still consume round-trip budget even when locks batch", async () =>
+  fixture(async (f) => {
+    await addCleanSubject(f);
+    await sequence(
+      Array.from({ length: 60 }, (_, n) => n),
+      async (n) => {
+        await f.db.execute(
+          "INSERT INTO egghead_Invite(id,userId,inviteEmail,createdAt) VALUES (?,'target','erase@example.invalid','2020-01-01 00:00:00')",
+          [`invite-${n}`],
+        );
+      },
+    );
+    await refreshEvidence(f);
+    await f.dry();
+    const audit = await receiptData(f.out);
+    assert.equal(audit.expectedDeleteCount, 1);
+    assert.equal(audit.blockerCounts["TOO_LARGE_FOR_ONE_TRANSACTION"], 1);
+    const receipt = z
+      .object({
+        maxLockRoundTrips: z.number(),
+        timings: z.array(
+          z.object({
+            subject: z.string(),
+            lockingRoundTrips: z.number(),
+            mutationRoundTrips: z.number(),
+          }),
+        ),
+      })
+      .parse(JSON.parse(await readFile(f.out, "utf8")));
+    const timing = receipt.timings.find((row) => row.subject === keyed("target", key).slice(0, 16));
+    assert.ok(timing);
+    assert.ok(timing.lockingRoundTrips < receipt.maxLockRoundTrips);
+    assert.ok(timing.mutationRoundTrips > receipt.maxLockRoundTrips);
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: f.http, emit: f.emit }), 0);
+    assert.equal(
+      (
+        await queryRows(
+          f.db,
+          "SELECT COUNT(*) n FROM egghead_Invite WHERE userId='target' AND inviteEmail='erase@example.invalid'",
+        )
+      )[0]?.["n"],
+      60,
+    );
+  }));
+void test("500 progress rows pass batched dry and actual apply within round-trip cap", async () =>
+  fixture(async (f) => {
+    await heavyProgress(f);
+    await f.dry();
+    const receipt = z
+      .object({
+        maxLockRoundTrips: z.number(),
+        primaryKeyBatchSize: z.number(),
+        maxLockRowsUpperBound: z.number(),
+        timings: z.array(
+          z.object({
+            lockedRows: z.number(),
+            lockingRoundTrips: z.number(),
+            mutationRoundTrips: z.number(),
+          }),
+        ),
+      })
+      .parse(JSON.parse(await readFile(f.out, "utf8")));
+    assert.equal((await receiptData(f.out)).expectedDeleteCount, 1);
+    assert.equal(receipt.primaryKeyBatchSize, 100);
+    assert.equal(receipt.maxLockRowsUpperBound, receipt.maxLockRoundTrips * 100);
+    const timing = receipt.timings[0];
+    assert.ok(timing);
+    assert.ok(timing.lockedRows >= 500);
+    assert.ok(timing.lockingRoundTrips < 20);
+    assert.ok(timing.mutationRoundTrips < 20);
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: f.http, emit: f.emit }), 0);
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_ResourceProgress"))[0]?.["n"],
+      0,
+    );
+    const commit = (await readFile(path.join(f.dir, "apply.jsonl"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) =>
+        z
+          .object({
+            event: z.string(),
+            lockingRoundTrips: z.number().optional(),
+            mutationRoundTrips: z.number().optional(),
+          })
+          .parse(JSON.parse(line)),
+      )
+      .find((event) => event.event === "user_committed");
+    assert.equal(commit?.lockingRoundTrips, timing.lockingRoundTrips);
+    assert.equal(commit?.mutationRoundTrips, timing.mutationRoundTrips);
+  }));
+void test("round-trip cap holds 500 progress rows while a clean user applies, with cap pinned", async () =>
   fixture(async (f) => {
     await addCleanSubject(f);
     await heavyProgress(f);
     await refreshEvidence(f);
     assert.equal(
-      await runCli([...f.args, "--max-locked-rows", "10", "--out", f.out], f.env, {
+      await runCli([...f.args, "--max-lock-round-trips", "5", "--out", f.out], f.env, {
         http: f.http,
         emit: f.emit,
       }),
@@ -1199,13 +1392,13 @@ void test("dry lock-row cap holds a heavy user while a clean user applies, with 
     assert.equal(audit.blockerCounts["TOO_LARGE_FOR_ONE_TRANSACTION"], 1);
     const apply = await f.applyArgs();
     await assert.rejects(
-      runCli([...apply.argv, "--max-locked-rows", "11"], f.env, { http: f.http, emit: f.emit }),
-      /LOCK_ROW_CAP_CHANGED/,
+      runCli([...apply.argv, "--max-lock-round-trips", "6"], f.env, { http: f.http, emit: f.emit }),
+      /LOCK_ROUND_TRIP_CAP_CHANGED/,
     );
     assert.equal(await runCli(apply.argv, f.env, { http: f.http, emit: f.emit }), 0);
     assert.equal(
       (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_ResourceProgress"))[0]?.["n"],
-      60,
+      500,
     );
     assert.equal(
       (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='clean'"))[0]?.["n"],
@@ -1216,7 +1409,7 @@ void test("a user growing heavy during Stripe preflight refuses before the first
   fixture(async (f) => {
     await addCleanSubject(f);
     await refreshEvidence(f);
-    await f.dry();
+    await f.dry(["--max-lock-round-trips", "5"]);
     let grew = false;
     const growingHttp: typeof fetch = async (raw) => {
       if (!grew) {
@@ -1271,7 +1464,7 @@ void test("fresh heavy later user refuses whole apply before the first commit", 
   fixture(async (f) => {
     await addCleanSubject(f);
     await refreshEvidence(f);
-    await f.dry();
+    await f.dry(["--max-lock-round-trips", "5"]);
     assert.equal((await receiptData(f.out)).expectedDeleteCount, 2);
     await heavyProgress(f);
     const apply = await f.applyArgs();
@@ -1491,6 +1684,201 @@ void test("unattributed paid guests are a global receipt count, never universal 
     assert.equal(clean?.guestDeltaScans, 2);
     assert.equal(clean?.unattributedPaidGuestCharges, 1);
     assert.equal(since.filter((from) => from < created - 86400).length, 2);
+  }));
+async function writerTables(f: Awaited<ReturnType<typeof setup>>) {
+  await sequence(
+    [
+      "../apps/web/src/subscriptions/grants/migrations/0001-imported-grant-mirror.sql",
+      "../apps/web/src/subscriptions/renewal/migrations/0001-renewal-notice-claim.sql",
+    ],
+    async (file) => {
+      const sql = await readFile(new URL(file, import.meta.url), "utf8");
+      await sequence(
+        sql
+          .replace(/^--.*$/gm, "")
+          .split(";")
+          .map((statement) => statement.trim())
+          .filter(Boolean),
+        async (statement) => {
+          await f.db.query(statement);
+        },
+      );
+    },
+  );
+  // Future-name synthetic table: scope/retention proof, not PR110 schema compatibility.
+  await f.db.query("CREATE TABLE GrantEventResolution (id varchar(255) PRIMARY KEY,payload json)");
+  await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+}
+for (const personal of ["email", "user-id"])
+  void test(`owned unprefixed GrantEventReceipt JSON ${personal} holds only target`, async () =>
+    fixture(async (f) => {
+      await writerTables(f);
+      await addCleanSubject(f);
+      await refreshEvidence(f);
+      const payload = JSON.stringify({
+        nested: { value: personal === "email" ? "erase@example.invalid" : "target" },
+      });
+      await f.db.execute(
+        "INSERT INTO GrantEventReceipt(stripeEventId,observedAt,receipt) VALUES (?,1,?)",
+        ["evt_personal", payload],
+      );
+      const columns = await inventory(f.db),
+        discovery = await discover(f.db, columns, key);
+      assert.ok(
+        discovery.hits.some(
+          (hit) =>
+            hit.table === "GrantEventReceipt" &&
+            hit.kind === (personal === "email" ? "email" : "user-reference"),
+        ),
+      );
+      await f.dry();
+      const audit = await receiptData(f.out);
+      assert.equal(audit.expectedDeleteCount, 1);
+      assert.equal(audit.blockerCounts["RETAINED_WRITER_PERSONAL_DATA"], 1);
+      const before = await queryRows(f.db, "SELECT * FROM GrantEventReceipt");
+      const apply = await f.applyArgs();
+      assert.equal(await runCli(apply.argv, f.env, { http: f.http, emit: f.emit }), 0);
+      assert.deepEqual(await queryRows(f.db, "SELECT * FROM GrantEventReceipt"), before);
+      assert.equal(
+        (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+        1,
+      );
+    }));
+void test("all six named writer tables are retained, maps preserve provider/source IDs and other prefixes stay ignored", async () =>
+  fixture(async (f) => {
+    await writerTables(f);
+    await f.db.query(
+      "CREATE TABLE unrelated_GrantEventReceipt (id varchar(255) PRIMARY KEY,payload json)",
+    );
+    await f.db.execute("INSERT INTO unrelated_GrantEventReceipt VALUES (?,?)", [
+      "other",
+      JSON.stringify({ email: "erase@example.invalid" }),
+    ]);
+    await f.db.execute("INSERT INTO GrantEventClaim VALUES ('evt_retained','2020-01-01 00:00:00')");
+    await f.db.execute("INSERT INTO GrantEventReceipt VALUES (?,1,?)", [
+      "evt_retained",
+      JSON.stringify({ subjectRef: sha("synthetic-keyed-ref") }),
+    ]);
+    await f.db.execute("INSERT INTO GrantSubscriptionMap VALUES ('sub_retained','legacy-source')");
+    await f.db.execute("INSERT INTO GrantEventResolution VALUES (?,?)", [
+      "resolution",
+      JSON.stringify({ subjectRef: sha("synthetic-keyed-ref") }),
+    ]);
+    await f.db.execute("INSERT INTO RenewalNoticeSubscription VALUES ('sub_retained')");
+    await f.db.execute(
+      "INSERT INTO RenewalNoticeClaim(subscriptionId,periodEnd,state) VALUES ('sub_retained',1,'erased')",
+    );
+    const evidence = sealPlan(
+      {
+        ...f.evidence,
+        facts: f.evidence.facts.map((row) => ({
+          ...row,
+          evidence: { ...row.evidence, subscriptionIds: ["sub_retained"] },
+        })),
+      },
+      key,
+      "rails-evidence",
+    );
+    await writeFile(f.railsPath, evidence);
+    f.args[f.args.indexOf("--rails-sha") + 1] = sha(evidence);
+    const lineageHttp: typeof fetch = async (raw) => {
+      const url = new URL(raw instanceof Request ? raw.url : raw);
+      return url.pathname === "/v1/subscriptions/sub_retained"
+        ? Response.json({
+            id: "sub_retained",
+            customer: "cus_retained",
+            created: 100,
+            status: "canceled",
+          })
+        : url.searchParams.get("customer") === "cus_retained"
+          ? Response.json({ data: [], has_more: false })
+          : f.http(raw);
+    };
+    const tables = [
+      "GrantEventClaim",
+      "GrantEventReceipt",
+      "GrantSubscriptionMap",
+      "GrantEventResolution",
+      "RenewalNoticeSubscription",
+      "RenewalNoticeClaim",
+    ];
+    const before = await Promise.all(
+      tables.map((table) => queryRows(f.db, `SELECT * FROM ${identifier(table)}`)),
+    );
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, { http: lineageHttp, emit: f.emit }),
+      0,
+    );
+    const audit = z
+      .object({
+        ignoredTables: z.array(z.string()),
+        retainedWriterPolicies: z.record(z.string(), z.string()),
+      })
+      .parse(JSON.parse(await readFile(f.out, "utf8")));
+    assert.ok(audit.ignoredTables.includes("unrelated_GrantEventReceipt"));
+    assert.deepEqual(Object.keys(audit.retainedWriterPolicies).toSorted(), tables.toSorted());
+    assert.ok(tables.every((table) => !audit.ignoredTables.includes(table)));
+    assert.equal((await receiptData(f.out)).expectedDeleteCount, 1);
+    const forbidden = {
+      table: "GrantEventReceipt",
+      key: { stripeEventId: "evt_retained" },
+      before: before[1]?.[0] ?? {},
+      set: null,
+    };
+    await assert.rejects(mutate(f.db, forbidden), /unbounded mutation refused/);
+    const forbiddenBatch = changeBatches([forbidden])[0];
+    assert.ok(forbiddenBatch);
+    await assert.rejects(
+      mutateBatch(f.db, await inventory(f.db), forbiddenBatch),
+      /UNBOUNDED_MUTATION_REFUSED/,
+    );
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: lineageHttp, emit: f.emit }), 0);
+    assert.deepEqual(
+      await Promise.all(
+        tables.map((table) => queryRows(f.db, `SELECT * FROM ${identifier(table)}`)),
+      ),
+      before,
+    );
+  }));
+void test("final writer rediscovery forces original user IDs even after the User row is deleted", async () =>
+  fixture(async (f) => {
+    await writerTables(f);
+    await f.dry();
+    const apply = await f.applyArgs();
+    await assert.rejects(
+      runCli(apply.argv, f.env, {
+        http: f.http,
+        emit: f.emit,
+        beforeTransaction: async () => {
+          await f.db.execute("INSERT INTO GrantEventReceipt VALUES (?,1,?)", [
+            "evt_late",
+            JSON.stringify({ userId: "target" }),
+          ]);
+        },
+      }),
+      /FINAL_SUPPRESSION_REDISCOVERY_FAILED/,
+    );
+    const audit = (await readFile(path.join(f.dir, "apply.jsonl"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) =>
+        z
+          .object({ event: z.string(), remainingWriterPersonalHits: z.number().optional() })
+          .parse(JSON.parse(line)),
+      );
+    assert.equal(
+      audit.find((event) => event.event === "rediscovery")?.remainingWriterPersonalHits,
+      1,
+    );
+    assert.equal(
+      audit.some((event) => event.event === "clean_readback"),
+      false,
+    );
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+      0,
+    );
   }));
 void test("other table prefixes are ignored and named; owned unknown identity schema still blocks globally", async () =>
   fixture(async (f) => {

@@ -14,6 +14,7 @@ import {
   sha,
   date,
   TOMBSTONE,
+  retainedWriterPolicies,
   type Candidate,
   type Column,
   type RailsFacts,
@@ -25,8 +26,10 @@ import {
   deadlineTimeout,
   inventory,
   ignoredTables,
-  mutate,
-  verifyChange,
+  mutateBatch,
+  verifyBatch,
+  changeBatches,
+  PRIMARY_KEY_BATCH_SIZE,
   queryRows,
   type Db,
 } from "./erasure-cb-store";
@@ -68,8 +71,8 @@ const groupSchema = z.enum([
   "charged after erasure",
 ]);
 const receiptSchema = z.object({
-  version: z.literal(6),
-  maxLockedRows: z.number().int().positive(),
+  version: z.literal(7),
+  maxLockRoundTrips: z.number().int().positive(),
   mode: z.literal("dry-run"),
   asOf: z.iso.datetime(),
   creationExceptionSha256: z.string().nullable(),
@@ -399,7 +402,7 @@ export async function runCli(
       "backup-proof": { type: "string" },
       "backup-sha": { type: "string" },
       out: { type: "string" },
-      "max-locked-rows": { type: "string" },
+      "max-lock-round-trips": { type: "string" },
       "creation-exceptions": { type: "string" },
       "creation-exceptions-sha": { type: "string" },
     },
@@ -425,13 +428,14 @@ export async function runCli(
   const pinned = pinnedBytes ? receiptSchema.parse(JSON.parse(pinnedBytes)) : null;
   // 2s closure reserve; 100ms per lock/write/readback round trip. Read cap 80, total cap 53.
   const conservativeCap = Math.floor(Math.min((10000 - 2000) / 100, (18000 - 2000) / (3 * 100)));
-  const maxLockedRows = z.coerce
+  const maxLockRoundTrips = z.coerce
     .number()
     .int()
     .min(1)
     .max(conservativeCap)
-    .parse(args["max-locked-rows"] ?? pinned?.maxLockedRows ?? conservativeCap);
-  if (pinned && pinned.maxLockedRows !== maxLockedRows) refuse("LOCK_ROW_CAP_CHANGED");
+    .parse(args["max-lock-round-trips"] ?? pinned?.maxLockRoundTrips ?? conservativeCap);
+  if (pinned && pinned.maxLockRoundTrips !== maxLockRoundTrips)
+    refuse("LOCK_ROUND_TRIP_CAP_CHANGED");
   const asOf = pinned ? Date.parse(pinned.asOf) : now;
   if (now - asOf > 86400000 || now < asOf) refuse("RECEIPT_EXPIRED_OR_FUTURE");
   const sealed = args.apply
@@ -551,11 +555,14 @@ export async function runCli(
       readMs: number;
       rows: number;
       lockedRows: number;
-      lockRowsCountComplete: boolean;
+      lockingRoundTrips: number;
+      mutationRoundTrips: number;
+      lockCostCountComplete: boolean;
     }[] = [];
     await sequence([...discovery.matches], async ([id, match]) => {
       const start = monotonicNow();
-      let lockedRows = 0;
+      let lockedRows = 0,
+        lockingRoundTrips = 0;
       let data: Snapshot;
       try {
         data = await targeted({
@@ -564,9 +571,10 @@ export async function runCli(
           id,
           match,
           discovery,
-          onLockRows: (count) => {
-            lockedRows += count;
-            if (lockedRows > maxLockedRows) refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
+          onLocks: (cost) => {
+            lockedRows += cost.rows;
+            lockingRoundTrips += cost.roundTrips;
+            if (lockingRoundTrips > maxLockRoundTrips) refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
           },
         });
       } catch (error) {
@@ -576,7 +584,7 @@ export async function runCli(
       }
       if (
         args.apply &&
-        lockedRows > maxLockedRows &&
+        lockingRoundTrips > maxLockRoundTrips &&
         pinned?.targets.some(
           (target) => target.subject === keyed(id, key).slice(0, 16) && target.group === "delete",
         )
@@ -589,7 +597,9 @@ export async function runCli(
         prefix: match.hmac.slice(0, 16),
         readMs: monotonicNow() - start,
         lockedRows,
-        lockRowsCountComplete: !oversizedSubjects.has(id),
+        lockingRoundTrips,
+        mutationRoundTrips: 0,
+        lockCostCountComplete: !oversizedSubjects.has(id),
         rows: Object.values(data).reduce((n, rows) => n + rows.length, 0),
       });
     });
@@ -643,12 +653,18 @@ export async function runCli(
         candidate.blockers.push(...(discovery.userBlockers.get(candidate.id) ?? []));
     const plan = resolveHolds({ ...mergePlans(pieces), blockers: discovery.blockers });
     for (const candidate of plan.candidates) {
+      const timing = timings.find((row) => row.subject === keyed(candidate.id, key).slice(0, 16));
+      if (timing) timing.mutationRoundTrips = changeBatches(candidate.changes).length;
       if (
-        timings.some(
-          (timing) =>
-            timing.subject === keyed(candidate.id, key).slice(0, 16) &&
-            timing.lockedRows > maxLockedRows,
-        )
+        args.apply &&
+        timing &&
+        timing.mutationRoundTrips > maxLockRoundTrips &&
+        pinned?.targets.some((row) => row.subject === timing.subject && row.group === "delete")
+      )
+        refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
+      if (
+        timing &&
+        Math.max(timing.lockingRoundTrips, timing.mutationRoundTrips) > maxLockRoundTrips
       ) {
         candidate.blockers.push("TOO_LARGE_FOR_ONE_TRANSACTION");
         candidate.group = "held: unresolved coverage";
@@ -707,11 +723,14 @@ export async function runCli(
             }
           : {}),
       },
-      version: 6,
-      maxLockedRows,
+      version: 7,
+      maxLockRoundTrips,
+      primaryKeyBatchSize: PRIMARY_KEY_BATCH_SIZE,
+      maxLockRowsUpperBound: maxLockRoundTrips * PRIMARY_KEY_BATCH_SIZE,
       creationExceptionSha256,
       reviewedCreationSubjects: exceptions?.subjects.length ?? 0,
       ignoredTables: ignoredTableNames,
+      retainedWriterPolicies: Object.fromEntries(retainedWriterPolicies),
       stripeMs,
       discoveryMs: scannedMs,
       guestFullScans: guestLedger.fullScans,
@@ -862,9 +881,9 @@ export async function runCli(
         id: candidate.id,
         match,
         discovery,
-        onLockRows: (n) => {
-          count += n;
-          if (count > maxLockedRows) refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
+        onLocks: (cost) => {
+          count += cost.roundTrips;
+          if (count > maxLockRoundTrips) refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
         },
       });
     });
@@ -910,7 +929,7 @@ export async function runCli(
           state = "open";
           const match = discovery.matches.get(candidate.id);
           if (!match) refuse("TARGET_MATCH_MISSING");
-          let transactionLockRows = 0;
+          let transactionLockRoundTrips = 0;
           const fresh = await targeted({
             db,
             columns,
@@ -919,9 +938,10 @@ export async function runCli(
             discovery,
             lock: true,
             deadlineAt: start + 10000,
-            onLockRows: (count) => {
-              transactionLockRows += count;
-              if (transactionLockRows > maxLockedRows) refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
+            onLocks: (cost) => {
+              transactionLockRoundTrips += cost.roundTrips;
+              if (transactionLockRoundTrips > maxLockRoundTrips)
+                refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
             },
           });
           const current = await buildPlan({
@@ -951,11 +971,13 @@ export async function runCli(
           const changes = observed.changes.toSorted(
             (a, b) => Number(a.table === "egghead_User") - Number(b.table === "egghead_User"),
           );
-          await sequence(changes, async (change) => {
+          const batches = changeBatches(changes);
+          if (batches.length > maxLockRoundTrips) refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
+          await sequence(batches, async (batch) => {
             if (monotonicNow() - start > 15000) refuse("TRANSACTION_WRITE_BUDGET_EXCEEDED");
-            await mutate(db, change, start + 15000);
+            await mutateBatch(db, columns, batch, start + 15000);
           });
-          await sequence(changes, (change) => verifyChange(db, change, start + 18000));
+          await sequence(batches, (batch) => verifyBatch(db, columns, batch, start + 18000));
           if (monotonicNow() - start > 18000) refuse("TRANSACTION_READBACK_BUDGET_EXCEEDED");
           state = "commit-requested";
           const commitTimeout = deadlineTimeout(
@@ -974,6 +996,8 @@ export async function runCli(
             rows: changes.length,
             transactionMs: monotonicNow() - start,
             stripeMs: freshStripeMs,
+            lockingRoundTrips: transactionLockRoundTrips,
+            mutationRoundTrips: batches.length,
           });
         } catch (error) {
           const code = errorCode(error);
@@ -1011,7 +1035,9 @@ export async function runCli(
           (await queryRows(db, "SELECT id FROM egghead_User WHERE id = ?", [candidate.id])).length
         )
           refuse("FINAL_USER_READBACK_FAILED");
-        await sequence(candidate.changes, (change) => verifyChange(db, change));
+        await sequence(changeBatches(candidate.changes), (batch) =>
+          verifyBatch(db, columns, batch),
+        );
       });
       const rediscoveryStarted = monotonicNow();
       const finalColumns = await inventory(db);
@@ -1019,14 +1045,25 @@ export async function runCli(
       const deletedHashes = new Set(deletePlan.candidates.map((candidate) => candidate.hmac));
       const remaining = await discover(db, finalColumns, key, {
         requiredHashes: [...deletedHashes],
+        requiredSubjects: deletePlan.candidates.map((candidate) => ({
+          id: candidate.id,
+          hmac: candidate.hmac,
+        })),
       });
       const leftovers = remaining.hits.filter(
         (hit) => hit.kind === "email" && deletedHashes.has(hit.hmac),
+      );
+      const writerPersonalHits = remaining.hits.filter(
+        (hit) =>
+          retainedWriterPolicies.has(hit.table) &&
+          (hit.kind === "email" || hit.kind === "user-reference") &&
+          deletedHashes.has(hit.hmac),
       );
       await journal({
         event: "rediscovery",
         scanMs: monotonicNow() - rediscoveryStarted,
         remainingEmailHits: leftovers.length,
+        remainingWriterPersonalHits: writerPersonalHits.length,
         scanBlockers: remaining.blockers.length,
         remainingIdentityMatches: [...remaining.matches.values()].filter((match) =>
           deletedHashes.has(match.hmac),
@@ -1035,6 +1072,7 @@ export async function runCli(
       if (
         remaining.blockers.length ||
         leftovers.length ||
+        writerPersonalHits.length ||
         [...remaining.matches.values()].some((match) => deletedHashes.has(match.hmac))
       )
         refuse("FINAL_SUPPRESSION_REDISCOVERY_FAILED");
