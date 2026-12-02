@@ -10,8 +10,8 @@ Erasure time comes **only** from the custody-approved event file below. CB tombs
 
 The six mutually exclusive groups are:
 
-1. **Returned:** with a known erasure date, CB creation or observed sign-in/session/progress/purchase activity after it, or a newly created Stripe subscription. An undated extant session is conservatively held here, not certified as a dated return. Stripe charge dates alone never prove a return. A valid paid CB purchase linked to a new checkout session, with no old-subscription charge link, or a dated self-initiated Rails sellable purchase takes this group before paid/charge holds. That is a deliberate new purchase, not evidence of an automatic renewal.
-2. **Paid:** a live Stripe subscription (`active`, `trialing`, `past_due`, `unpaid`) takes precedence over other dated return signals, except a proved self-initiated post-erasure purchase. Recent purchases or paid charges that are not known refunded also hold the person. Stripe cancellations, endings and renewal dates never count as returns.
+1. **Returned:** with a known erasure date, CB creation or observed sign-in/session/progress/purchase activity after it, or a newly created Stripe subscription. An undated extant session is conservatively held here, not certified as a dated return. Stripe charge dates alone never prove a return. A valid paid CB purchase linked to a new checkout session, with no old-subscription charge link, or a dated self-initiated Rails sellable purchase is return evidence, not an independent paid hold or evidence of an automatic renewal. Independent paid/live or charged-after-erasure evidence takes precedence over this group.
+2. **Paid:** a live Stripe subscription (`active`, `trialing`, `past_due`, `unpaid`) takes precedence over dated return signals, including a proved self-initiated post-erasure purchase. Recent purchases or paid charges that are not known refunded also hold the person. Stripe cancellations, endings and renewal dates never count as returns.
 3. **Delete:** only clean users with no other hold. Its count is the exact proposed delete set, never blocked users.
 4. **Erasure time unknown:** no traceable event authority. Never delete, even with no observed activity; billing alerts/live counts remain visible.
 5. **Charged after erasure:** at least one **paid** Stripe renewal after a known erasure event, tied by an expanded invoice's `subscription_cycle` reason to a subscription known to predate erasure, even if it was later canceled or a refund already occurred. A proved new checkout or a charge on a subscription created after erasure is return evidence, not a historical-charge fault. Any live subscription or independent paid/charged-after-erasure signal wins the group label over return evidence; a new subscription's own charges alone do not set recent-paid evidence. Missing or contradictory charge-origin evidence is `CHARGE_ORIGIN_UNRESOLVED`, not an invented renewal fault; it prevents a proposed deletion and raises an investigation alert. Charges are deduplicated by Stripe charge ID per CB user, and the public total deduplicates the same charge across users; unpaid attempts are neither counted nor alerted. Counts describe observed charges, not the amount still owed in refunds. Refund decisions belong to Switchboard; this CLI never refunds.
@@ -70,12 +70,24 @@ Source attestation JSON, mode 0600 in a private directory:
 }
 ```
 
-`credentialBinding` is the exported `keyed(connectionUrl, suppressionKey)` calculation, done in custody memory without printing either value. It binds the exact credential-bearing URL, not just its host. The role, branch and credential ID are Lockjaw's control-plane-verified facts. The script does not query PlanetScale's control plane or treat an environment label as authentication. An attestation is at most one hour old, unexpired, and pinned by its file SHA. Dry run requires `reader` and the connection issues `SET SESSION TRANSACTION READ ONLY` before inventory/discovery, even if fixture grants could write; failure to set it stops the read. Apply requires a separately minted `readwriter` attestation and does not set read-only mode.
+`credentialBinding` is the exported `keyed(connectionUrl, suppressionKey)` calculation, done in custody memory without printing either value. It binds the exact credential-bearing URL, not just its host. For `.psdb.cloud`, `connect()` requires `rejectUnauthorized: true`, `verifyIdentity: true` and minimum `TLSv1.2`: both the CA chain and intended hostname must verify before credentials are trusted to that connection. Factory tests assert this exact policy for reader and writer modes; they do not claim a live TLS handshake. The role, branch and credential ID are Lockjaw's control-plane-verified facts. The script does not query PlanetScale's control plane or treat an environment label as authentication. An attestation is at most one hour old, unexpired, and pinned by its file SHA. Dry run requires `reader` and the connection issues `SET SESSION TRANSACTION READ ONLY` before inventory/discovery, even if fixture grants could write; failure to set it stops the read. Apply requires a separately minted `readwriter` attestation and does not set read-only mode.
+
+Choose a fresh absolute `PRIVATE_RUN` path in Lockjaw's approved private storage. Create it **once, before the preparatory read**, then populate `reader.json` and inject the leased environment described above. Do not use the repository, a shared directory or a public artifact store. These are Bash snippets; `set -C` prevents shell redirects from overwriting existing captures.
 
 ```sh
+: "${PRIVATE_RUN:?Set a new absolute private custody directory}"
+case "$PRIVATE_RUN" in /*) ;; *) printf 'PRIVATE_RUN must be absolute\n' >&2; exit 1 ;; esac
+umask 077
+set -C
+mkdir -m 700 -- "$PRIVATE_RUN" || exit 1
+# Lockjaw supplies reader.json, its approved SHA and the leased environment here.
+prepare_status=0
 pnpm erasure:cb \
   --source-proof "$PRIVATE_RUN/reader.json" --source-sha "$READER_PROOF_SHA" \
-  --out "$PRIVATE_RUN/prepare.json"
+  --out "$PRIVATE_RUN/prepare.json" \
+  > "$PRIVATE_RUN/prepare.stdout.log" 2> "$PRIVATE_RUN/prepare.stderr.log" \
+  || prepare_status=$?
+printf '%s\n' "$prepare_status" > "$PRIVATE_RUN/prepare.exit-code"
 ```
 
 This intentionally returns exit 2 (`SCHEMA_AND_RAILS_EVIDENCE_REQUIRED`). It creates a HMAC-only `<out>.candidates.json` and a fresh `<out>.live-schema.sql`. The latter comes from `SHOW CREATE TABLE`, with data-only auto-increment counters removed. **Lockjaw must compare it with the checked-in `apps/builder-egghead/test/fixtures/live-schema.sql` and have any schema drift reviewed.** Do not silently refresh the fixture in code. The second read takes the approved capture as `--schema-file` and refuses if the current schema differs. The approved receipt pins that schema again for apply.
@@ -135,15 +147,60 @@ Plan and Rails envelopes now use different HKDF info labels: `private-target-pla
 
 This Ruby read has not been executed against production in this packet. Schema differences or association failures return a named read/authority failure rather than partial zeros.
 
-## Reviewed dry run
+## Reviewed dry run: exact Lockjaw invocation
+
+**Only after the desk's gate, Bastion's review and merge of the reviewed code.** Lockjaw runs this from that merged checkout with its pinned pnpm version. This lane does not run it. The first handoff above and the reviewed Rails read must already be complete. Keep the same absolute, mode-0700 `PRIVATE_RUN` as the output directory; use a new directory/paths for every later attempt. Never overwrite or discard an earlier result to retry.
+
+Custody inputs, by exact name:
+
+| Input                                                | What Lockjaw supplies/verifies                                                                                                                                                                                                                                 |
+| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ERASURE_CB_DATABASE_URL`                            | Branch-scoped reader URL leased from `egghead-cb::live_reader_url`; actual grants, TLS certificate chain/hostname and API-pinned branch/credential identity verified. No writer/admin/app credential.                                                          |
+| `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY`               | The unchanged existing suppression key, leased into environment. Never an argument or a printed value.                                                                                                                                                         |
+| `ERASURE_STRIPE_READ_KEY`                            | `egghead::stripe_read_key`, leased into environment after verifying read-only grants. Stripe calls are GET-only.                                                                                                                                               |
+| `$PRIVATE_RUN/reader.json` and `READER_PROOF_SHA`    | Lockjaw's fresh reader attestation and its independently approved exact-byte SHA-256. Binding must match this URL/key; verified within one hour and still unexpired. Renew the custody attestation if preparation consumed its lifetime.                       |
+| `$PRIVATE_RUN/approved-live-schema.sql`              | The reviewed bytes of `prepare.json.live-schema.sql`, compared against the checked-in schema. No silent fixture refresh or DDL. There is no separate `--schema-sha` flag.                                                                                      |
+| `$PRIVATE_RUN/rails.sealed` and `RAILS_EVIDENCE_SHA` | Authenticated Rails evidence, no more than 24 hours old for dry run, bound to the exact `prepare.json.candidates.json` SHA and immutable authority SHA. The pin comes from verified custody/exporter evidence, not blind approval of whatever file is present. |
+| Authority and transport custody records              | The reviewed Axiom authority file, its signed SHA-binding receipt/signature verification, approved Rails driver and framed-return checks described above. They are upstream evidence, not extra CB CLI flags.                                                  |
+
+No secret values belong in a shell command, log, ticket or this runbook. Set the two SHA variables from verified custody pins, not from unreviewed replacement files. Supply all three leased environment variables even for preparation; the entry point requires them before it reaches discovery.
+
+The baseline invocation classifies the full discovered set: no hard-coded 113 and no limited batch. It is read-only by default and explicitly requests the default 53 query-trip cap and one-hour **projection** window. This does not pause writers or authorize a later apply.
 
 ```sh
+: "${PRIVATE_RUN:?Use the existing private directory from preparation}"
+: "${READER_PROOF_SHA:?Supply the verified reader attestation SHA}"
+: "${RAILS_EVIDENCE_SHA:?Supply the verified sealed Rails evidence SHA}"
+umask 077
+set -C
+dry_status=0
 pnpm erasure:cb \
   --source-proof "$PRIVATE_RUN/reader.json" --source-sha "$READER_PROOF_SHA" \
   --schema-file "$PRIVATE_RUN/approved-live-schema.sql" \
   --rails-evidence "$PRIVATE_RUN/rails.sealed" --rails-sha "$RAILS_EVIDENCE_SHA" \
-  --out "$PRIVATE_RUN/dry.json"
+  --max-lock-round-trips 53 --writer-window-ms 3600000 \
+  --out "$PRIVATE_RUN/dry.json" \
+  > "$PRIVATE_RUN/dry.stdout.log" 2> "$PRIVATE_RUN/dry.stderr.log" \
+  || dry_status=$?
+printf '%s\n' "$dry_status" > "$PRIVATE_RUN/dry.exit-code"
+if [ -f "$PRIVATE_RUN/dry.json" ]; then
+  sha256sum "$PRIVATE_RUN/dry.json" > "$PRIVATE_RUN/dry.json.sha256"
+fi
 ```
+
+**Do not add** `--apply`, receipt/sealed-plan inputs, backup-proof flags, `--sentinel-guard-live`, `--grant-writer-paused` or readback-only flags. None is required for this dry run. Do not run the later apply example as a follow-up. A creation-cluster refusal is not permission to invent an exception: only after the desk reviews it may a fresh attempt add `--creation-exceptions "$PRIVATE_RUN/creation-exceptions.json" --creation-exceptions-sha "$CREATION_EXCEPTIONS_SHA"` with the verified pin. A smaller window/cap or `--max-delete-users <count>` also needs a separately reviewed fresh attempt; do not silently batch away the initial full-set counts.
+
+Outputs stay inside `PRIVATE_RUN`: `dry.json` (receipt/diagnostic), `dry.json.candidates.json` (private full HMAC handoff), `dry.json.live-schema.sql`, `dry.json.sealed-plan` when emitted, and `dry.json.faults.jsonl` only when support faults occur. Captures are `dry.stdout.log`, `dry.stderr.log`, `dry.exit-code` and, if a receipt exists, `dry.json.sha256`. The sealed plan is a dry-run artifact, **not permission to apply**. Shell captures use the private umask; CLI artifacts are exclusive-create mode 0600.
+
+| Exit | Meaning and next action                                                                                                                                                                                                                                                                                     |
+| ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0`  | Completed, possibly with partial per-user holds or no candidates. Inspect all six groups, blockers and readiness; not permission to apply.                                                                                                                                                                  |
+| `1`  | Named thrown refusal/I/O/schema/transport failure. Preserve partial artifacts and report the code; no blind retry.                                                                                                                                                                                          |
+| `2`  | Expected for preparation with `SCHEMA_AND_RAILS_EVIDENCE_REQUIRED`. For the reviewed read, a date/window/sentinel diagnostic or global coverage refusal; preserve the diagnostic. Date/window refusals emit no sealed plan. Date-refused group counts can be null, not zero. Route the finding to the desk. |
+| `3`  | Candidates exist but none is deletable. All remain held; report the real split, not a failed erasure count.                                                                                                                                                                                                 |
+| `4`  | Normal dry completion observed support faults. Preserve/relay the keyed fault file through the desk; do not retry to make the exit green. Inspect readiness separately. Earlier diagnostics still return `2`; always inspect artifacts, not only the status.                                                |
+
+Lockjaw reports the exact exit code, receipt SHA and private custody artifact reference to the desk, with the six-group split, `expectedDeleteCount`, `readyForApply`, blocker counts, billing faults and measured scan/read/window costs. State missing/null diagnostic counts honestly. Only aggregate/keyed results go to Switchboard; never the sealed plan, full HMAC handoff, raw identities or secret-bearing captures.
 
 The receipt names the six groups, coverage-code counts, per-table counts, per-target keyed prefix/live count/findings, aggregate date/activity facts and timings. A sealed plan contains exact CB user IDs/HMACs. Both outputs are mode 0600 and exclusive-create. The standard SHA-256 of the receipt's exact bytes is the approval pin. Its `expectedDeleteCount` is automatically the actual delete set size; there is **no `--expected` or default of 113**. Exit 0 means the dry read completed (or found no candidates), not that every match is deletable. `readyForApply` in the receipt and dry-run event is true only when delete > 0 and no whole-run/date refusal applies. Exit 3 means candidates exist but none is deletable, all are in never-delete groups; readiness is false and a zero-delete apply refuses `NOTHING_DELETABLE`. Preparation/date/sentinel diagnostic refusals return exit 2; thrown I/O/schema/unscannable-table/apply refusals exit 1 with a named code. Exit 4 takes precedence at completion when support faults were observed; readback/deferred holds return 2 without clean certification. Partial dry holds can coexist with exit 0 and a nonempty clean delete set; inspect every group and `blockerCounts`. A completed dry read is not apply authorization.
 

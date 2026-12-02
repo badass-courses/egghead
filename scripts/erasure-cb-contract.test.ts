@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { sequence } from "./erasure-cb-sequence";
+import { connect } from "./erasure-cb-store";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { readStripe, createGuestLedger, type BillingIdentity } from "./erasure-cb-stripe";
 import { openPlan, sealPlan } from "./erasure-cb-pass";
@@ -26,6 +27,22 @@ void test("published CourseBuilder purchase schema accepts retained money with N
   });
   assert.equal(parsed.success, true);
 });
+for (const mode of ["read-only", "read-write"] as const)
+  void test(`PlanetScale ${mode} factory receives certificate, hostname and TLS minimum verification`, async () => {
+    const captured = new Error("factory captured without connecting");
+    await assert.rejects(
+      connect("mysql://fixture.psdb.cloud/fixture", mode, (options) => {
+        assert.equal(options.host, "fixture.psdb.cloud");
+        assert.deepEqual(options.ssl, {
+          rejectUnauthorized: true,
+          verifyIdentity: true,
+          minVersion: "TLSv1.2",
+        });
+        return Promise.reject(captured);
+      }),
+      (error: unknown) => error === captured,
+    );
+  });
 async function identity(): Promise<BillingIdentity> {
   return {
     id: "target",

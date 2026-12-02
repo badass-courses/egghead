@@ -52,7 +52,9 @@ export async function connect(
     jsonStrings: true,
     supportBigNumbers: true,
     bigNumberStrings: true,
-    ...(url.hostname.endsWith(".psdb.cloud") ? { ssl: { rejectUnauthorized: true } } : {}),
+    ...(url.hostname.endsWith(".psdb.cloud")
+      ? { ssl: { rejectUnauthorized: true, verifyIdentity: true, minVersion: "TLSv1.2" } }
+      : {}),
   });
   try {
     await db.query("SET time_zone = '+00:00'");
