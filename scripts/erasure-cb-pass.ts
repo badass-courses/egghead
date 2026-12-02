@@ -1,0 +1,1524 @@
+// Operator-only maintenance CLI. There is no production permission or application import.
+import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
+import { openSync, writeSync, fsyncSync, closeSync } from "node:fs";
+import { basename } from "node:path";
+import { lookupIndexes, foreignKeys, orderChanges } from "./erasure-cb-schema";
+import { checkCascades, checkWriteConstraints } from "./erasure-cb-constraints";
+import { rediscoveryFindings } from "./erasure-cb-rediscovery";
+import { verifySentinelGuard } from "./erasure-cb-guard";
+import { readbackSchema, anchorsOnly, finishReadback } from "./erasure-cb-readback";
+import { parseArgs } from "node:util";
+import { pathToFileURL } from "node:url";
+import { performance } from "node:perf_hooks";
+import { z } from "zod";
+import {
+  buildPlan,
+  mergePlans,
+  resolveHolds,
+  keyed,
+  publicReceipt,
+  sha,
+  date,
+  TOMBSTONE,
+  retainedWriterPolicies,
+  type Candidate,
+  type Match,
+  type Column,
+  type RailsFacts,
+  type Snapshot,
+} from "./erasure-cb-model";
+import {
+  connect,
+  identifier,
+  deadlineTimeout,
+  inventory,
+  ignoredTables,
+  mutateBatch,
+  verifyBatch,
+  changeBatches,
+  PRIMARY_KEY_BATCH_SIZE,
+  queryRows,
+  type Db,
+  isReadBudgetError,
+} from "./erasure-cb-store";
+import {
+  discover,
+  schemaSql,
+  targeted,
+  findingsFor,
+  heldOwnSnapshot,
+  lockPrimaryRows,
+  type Discovery,
+} from "./erasure-cb-reads";
+import {
+  readStripe,
+  createGuestLedger,
+  isRunLevelStripeFailure,
+  type BillingIdentity,
+  type BillingFault,
+} from "./erasure-cb-stripe";
+import { sequence } from "./erasure-cb-sequence";
+import {
+  backupSchema,
+  sourceProofSchema,
+  railsEvidenceSchema,
+  checkSource,
+  checkBackup,
+  temporalEvidence,
+  refuse,
+  errorCode,
+  ErasureError,
+} from "./erasure-cb-evidence";
+
+const groupSchema = z.enum([
+  "returned",
+  "paid",
+  "delete",
+  "erasure-time-unknown",
+  "held: unresolved coverage",
+  "charged after erasure",
+]);
+const receiptSchema = z.object({
+  version: z.literal(9),
+  candidateSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  maxDeleteUsers: z.number().int().positive().nullable(),
+  writerWindowMs: z.number().int().positive(),
+  maxLockRoundTrips: z.number().int().positive(),
+  mode: z.literal("dry-run"),
+  asOf: z.iso.datetime(),
+  creationExceptionSha256: z.string().nullable(),
+  source: z.string(),
+  schema: z.string(),
+  railsEvidenceSha256: z.string(),
+  erasureAuthoritySha256: z.string(),
+  auxiliarySentinel: z.enum(["not-needed", "absent", "valid", "collision"]),
+  expectedDeleteCount: z.number().int().nonnegative(),
+  groups: z.object({ returned: z.number(), paid: z.number(), delete: z.number() }),
+  commitment: z.string(),
+  targets: z.array(
+    z.object({
+      prefix: z.string(),
+      subject: z.string(),
+      group: groupSchema,
+      liveSubscriptions: z.number(),
+      commitment: z.string(),
+    }),
+  ),
+});
+const sealedSchema = z.object({ iv: z.string(), tag: z.string(), ciphertext: z.string() });
+const pinnedPlanSchema = z.object({
+  receiptSha256: z.string(),
+  targets: z.array(
+    z.object({
+      id: z.string(),
+      hmac: z.string(),
+      group: groupSchema,
+    }),
+  ),
+});
+import { ERASURE_SENTINEL_EMAIL } from "@egghead/core/erasure-sentinel";
+type SealedPurpose = "plan" | "rails-evidence";
+function cipherKey(key: string, purpose: SealedPurpose) {
+  return new Uint8Array(
+    hkdfSync(
+      "sha256",
+      key,
+      "egghead-erasure-cb-v1",
+      purpose === "plan" ? "private-target-plan-v2" : "rails-evidence-v2",
+      32,
+    ),
+  );
+}
+export function sealPlan(value: unknown, key: string, purpose: SealedPurpose = "plan"): string {
+  const iv = randomBytes(12),
+    cipher = createCipheriv("aes-256-gcm", cipherKey(key, purpose), iv);
+  const ciphertext = Buffer.concat([cipher.update(JSON.stringify(value)), cipher.final()]);
+  return JSON.stringify({
+    iv: iv.toString("hex"),
+    tag: cipher.getAuthTag().toString("hex"),
+    ciphertext: ciphertext.toString("hex"),
+  });
+}
+export function openPlan(value: string, key: string, purpose: SealedPurpose = "plan"): unknown {
+  const sealed = sealedSchema.parse(JSON.parse(value));
+  const decipher = createDecipheriv(
+    "aes-256-gcm",
+    cipherKey(key, purpose),
+    Buffer.from(sealed.iv, "hex"),
+  );
+  decipher.setAuthTag(Buffer.from(sealed.tag, "hex"));
+  return JSON.parse(
+    Buffer.concat([
+      decipher.update(Buffer.from(sealed.ciphertext, "hex")),
+      decipher.final(),
+    ]).toString(),
+  );
+}
+export function sourceFingerprint(raw: string, key: string, branch: string): string {
+  const url = new URL(raw);
+  return keyed(
+    { host: url.hostname, port: url.port || "3306", database: url.pathname, branch },
+    key,
+  );
+}
+export function assertApplicable(input: {
+  receipt: ReturnType<typeof publicReceipt>;
+  pinned: {
+    source: string;
+    schema: string;
+    commitment: string;
+    expectedDeleteCount: number;
+    groups: { delete: number };
+  };
+  expectedSha: string;
+  actualSha: string;
+}) {
+  if (input.receipt.groups.delete === 0) refuse("NOTHING_DELETABLE");
+  if (input.expectedSha !== input.actualSha) refuse("RECEIPT_SHA_MISMATCH");
+  if (input.receipt.source !== input.pinned.source) refuse("SOURCE_MISMATCH");
+  if (input.receipt.schema !== input.pinned.schema) refuse("SCHEMA_MISMATCH");
+  if (input.receipt.commitment !== input.pinned.commitment) refuse("DELETE_SET_DRIFT");
+  if (
+    input.receipt.groups.delete !== input.pinned.groups.delete ||
+    input.receipt.groups.delete !== input.pinned.expectedDeleteCount
+  )
+    refuse("DELETE_COUNT_DRIFT");
+  if (
+    input.receipt.blockers.length ||
+    input.receipt.targets.some((t) => t.group === "delete" && t.blockers.length)
+  )
+    refuse("COVERAGE_UNRESOLVED");
+}
+async function pinnedFile(path: string | undefined, expected: string | undefined, code: string) {
+  if (!path || !expected) refuse(code);
+  const bytes = await readFile(path, "utf8");
+  if (sha(bytes) !== expected) refuse(code);
+  return bytes;
+}
+function combine(data: Snapshot[], columns: Awaited<ReturnType<typeof inventory>>): Snapshot {
+  const combined: Snapshot = {};
+  const present = new Map<string, Set<string>>();
+  for (const snapshot of data)
+    for (const [table, rows] of Object.entries(snapshot)) {
+      const primary = columns.filter((c) => c.table === table && c.primary).map((c) => c.column);
+      const prior = combined[table] ?? [],
+        keys = present.get(table) ?? new Set<string>();
+      for (const row of rows) {
+        const key = JSON.stringify(primary.map((column) => row[column] ?? null));
+        if (!keys.has(key)) {
+          keys.add(key);
+          prior.push(row);
+        }
+      }
+      present.set(table, keys);
+      combined[table] = prior;
+    }
+  combined["egghead_User"] ??= [];
+  combined["egghead_ErasureSuppression"] ??= [];
+  return combined;
+}
+function billing(
+  data: Snapshot,
+  discovery: Discovery,
+  rails: Map<string, RailsFacts>,
+): BillingIdentity[] {
+  return [...discovery.matches].map(([id, match]) => {
+    const user = data["egghead_User"]?.find((r) => r["id"] === id);
+    const customers = (data["egghead_MerchantCustomer"] ?? [])
+      .filter((r) => r["userId"] === id)
+      .flatMap((r) =>
+        typeof r["identifier"] === "string" && r["identifier"].startsWith("cus_")
+          ? [r["identifier"]]
+          : [],
+      );
+    const ownCustomerIds = new Set(
+      (data["egghead_MerchantCustomer"] ?? [])
+        .filter((row) => row["userId"] === id)
+        .map((row) => row["id"]),
+    );
+    const subscriptionIds = (data["egghead_MerchantSubscription"] ?? [])
+      .filter((row) => ownCustomerIds.has(row["merchantCustomerId"]))
+      .flatMap((row) =>
+        typeof row["identifier"] === "string" && row["identifier"].startsWith("sub_")
+          ? [row["identifier"]]
+          : [],
+      );
+    return {
+      id,
+      hmac: match.hmac,
+      coverageGaps: [
+        ...(!user
+          ? ["USER_ROW_MISSING"]
+          : typeof user["email"] !== "string"
+            ? ["USER_EMAIL_MISSING"]
+            : []),
+        ...([
+          ...["egghead_MerchantCustomer", "egghead_MerchantCharge"].flatMap((table) =>
+            (data[table] ?? []).filter((row) => row["userId"] === id),
+          ),
+          ...(data["egghead_MerchantSubscription"] ?? []).filter((row) =>
+            ownCustomerIds.has(row["merchantCustomerId"]),
+          ),
+        ].some((row) => typeof row["identifier"] !== "string" || !row["identifier"])
+          ? ["STRIPE_ID_UNRESOLVED"]
+          : []),
+      ],
+      subscriptionIds,
+      checkoutChargeIds: (data["egghead_Purchase"] ?? [])
+        .filter(
+          (row) =>
+            row["userId"] === id &&
+            (data["egghead_MerchantSession"] ?? []).some(
+              (session) =>
+                session["id"] === row["merchantSessionId"] &&
+                typeof session["identifier"] === "string" &&
+                session["identifier"].startsWith("cs_"),
+            ) &&
+            (date(row["createdAt"]) ?? -Infinity) >
+              (date(rails.get(match.hmac)?.erasureAt) ?? Infinity) &&
+            Number(row["totalAmount"]) > 0 &&
+            row["status"] === "Valid",
+        )
+        .flatMap((purchase) =>
+          (data["egghead_MerchantCharge"] ?? [])
+            .filter(
+              (charge) =>
+                charge["id"] === purchase["merchantChargeId"] &&
+                charge["userId"] === id &&
+                !charge["merchantSubscriptionId"],
+            )
+            .flatMap((charge) =>
+              typeof charge["identifier"] === "string" ? [charge["identifier"]] : [],
+            ),
+        ),
+      emails: [
+        ...new Set([
+          ...match.rawEmails,
+          ...(typeof user?.["email"] === "string" ? [user["email"]] : []),
+        ]),
+      ],
+      customerIds: customers,
+      rails: rails.get(match.hmac),
+    };
+  });
+}
+function needsSentinel(candidates: Candidate[]) {
+  return candidates.some((candidate) =>
+    candidate.changes.some((change) =>
+      Object.entries(change.set ?? {}).some(
+        ([column, value]) =>
+          value === TOMBSTONE &&
+          ["userId", "sourceUserId", "targetUserId", "invitedById"].includes(column),
+      ),
+    ),
+  );
+}
+export async function inspectSentinel(
+  db: Db,
+  columns: Column[],
+  lock = false,
+  deadlineAt?: number,
+): Promise<"absent" | "valid" | "collision"> {
+  const rows = await queryRows(
+    db,
+    "SELECT * FROM egghead_User WHERE id = ?",
+    [TOMBSTONE],
+    deadlineTimeout(deadlineAt, "TRANSACTION_WRITE_BUDGET_EXCEEDED"),
+  );
+  if (lock) await lockPrimaryRows(db, columns, "egghead_User", rows, deadlineAt);
+  const row = rows[0];
+  if (
+    row &&
+    (row["id"] !== TOMBSTONE ||
+      row["email"] !== ERASURE_SENTINEL_EMAIL ||
+      row["name"] !== "Erased" ||
+      row["role"] !== "user" ||
+      row["fields"] !== "{}")
+  )
+    return "collision";
+  let authCollision = false;
+  await sequence(
+    [
+      "Account",
+      "Session",
+      "Entitlement",
+      "UserRole",
+      "UserPermission",
+      "PersonalAccessToken",
+      "DeviceAccessToken",
+      "LegacyFeedToken",
+      "OrganizationMembership",
+    ],
+    async (table) => {
+      const tableName = "egghead_" + table;
+      const found = await queryRows(
+        db,
+        "SELECT * FROM " + identifier(tableName) + " WHERE userId = ? LIMIT 1",
+        [TOMBSTONE],
+        deadlineTimeout(deadlineAt, "TRANSACTION_WRITE_BUDGET_EXCEEDED"),
+      );
+      if (lock) await lockPrimaryRows(db, columns, tableName, found, deadlineAt);
+      if (found.length) authCollision = true;
+    },
+  );
+  return authCollision ? "collision" : row ? "valid" : "absent";
+}
+async function sentinel(
+  db: Db,
+  columns: Column[],
+  deadlineAt: number,
+): Promise<"created" | "verified"> {
+  const state = await inspectSentinel(db, columns, true, deadlineAt);
+  if (state === "collision") refuse("SENTINEL_COLLISION");
+  if (state === "absent") {
+    await db.execute(
+      {
+        sql: "INSERT INTO egghead_User (id,email,name,role,fields,createdAt) VALUES (?, ?, 'Erased', 'user', '{}', '1970-01-01 00:00:01')",
+        timeout: deadlineTimeout(deadlineAt, "TRANSACTION_WRITE_BUDGET_EXCEEDED"),
+      },
+      [TOMBSTONE, ERASURE_SENTINEL_EMAIL],
+    );
+    return "created";
+  }
+  return "verified";
+}
+export type CliDependencies = {
+  http?: typeof fetch;
+  wait?: (ms: number) => Promise<void>;
+  beforeTransaction?: (candidate: Candidate, db: Db) => Promise<void>;
+  beforeMutations?: (candidate: Candidate, db: Db) => Promise<void>;
+  emit?: (value: unknown) => void;
+  monotonicNow?: () => number;
+  commit?: (db: Db, timeout: number) => Promise<void>;
+  rollback?: (db: Db) => Promise<void>;
+  connect?: typeof connect;
+  repoDir?: string;
+  readBudgetMs?: number;
+  beforeRead?: (
+    phase: "initial" | "preflight" | "held-readback" | "deleted-readback",
+    id: string,
+    db: Db,
+  ) => Promise<void>;
+};
+export async function runCli(
+  argv: string[],
+  env: NodeJS.ProcessEnv,
+  deps: CliDependencies = {},
+): Promise<number> {
+  const monotonicNow = deps.monotonicNow ?? performance.now.bind(performance);
+  const emit = deps.emit ?? ((value: unknown) => console.log(JSON.stringify(value)));
+  const args = parseArgs({
+    args: argv,
+    options: {
+      apply: { type: "boolean", default: false },
+      "sentinel-guard-live": { type: "string" },
+      "grant-writer-paused": { type: "string" },
+      "writer-window-ms": { type: "string" },
+      "max-delete-users": { type: "string" },
+      "readback-only": { type: "string" },
+      "readback-sha": { type: "string" },
+      receipt: { type: "string" },
+      "receipt-sha": { type: "string" },
+      "sealed-plan": { type: "string" },
+      "source-proof": { type: "string" },
+      "source-sha": { type: "string" },
+      "schema-file": { type: "string" },
+      "rails-evidence": { type: "string" },
+      "rails-sha": { type: "string" },
+      "backup-proof": { type: "string" },
+      "backup-sha": { type: "string" },
+      out: { type: "string" },
+      "max-lock-round-trips": { type: "string" },
+      "creation-exceptions": { type: "string" },
+      "creation-exceptions-sha": { type: "string" },
+    },
+  }).values;
+  if (args.apply && env["EGGHEAD_ERASURE_OPERATOR"] !== "Lockjaw")
+    refuse("LOCKJAW_OPERATOR_REQUIRED");
+  if (args.apply && args["readback-only"]) refuse("READBACK_ONLY_NOT_APPLY");
+  if (args.apply && !/^[A-Za-z0-9][A-Za-z0-9:._/-]{7,199}$/.test(args["grant-writer-paused"] ?? ""))
+    refuse("GRANT_WRITER_PAUSED_ATTESTATION_REQUIRED");
+  const sentinelGuardLive = args.apply
+    ? await verifySentinelGuard(args["sentinel-guard-live"], deps.repoDir)
+    : null;
+  const key = z.string().min(1).parse(env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]);
+  const raw = z.string().min(1).parse(env["ERASURE_CB_DATABASE_URL"]);
+  const stripeKey = z.string().min(1).parse(env["ERASURE_STRIPE_READ_KEY"]);
+  const out = z.string().min(1).parse(args.out);
+  const now = Date.now();
+  const sourceBytes = await pinnedFile(
+    args["source-proof"],
+    args["source-sha"],
+    "SOURCE_PROOF_PIN_REQUIRED",
+  );
+  const sourceProof = sourceProofSchema.parse(JSON.parse(sourceBytes));
+  checkSource(sourceProof, raw, key, args.apply, now);
+  const source = sourceFingerprint(raw, key, sourceProof.branch);
+  const pinnedBytes = args.apply
+    ? await pinnedFile(args.receipt, args["receipt-sha"], "RECEIPT_SHA_MISMATCH")
+    : null;
+  const pinned = pinnedBytes ? receiptSchema.parse(JSON.parse(pinnedBytes)) : null;
+  // 2s closure reserve; 100ms per lock/write/readback round trip. Read cap 80, total cap 53.
+  const conservativeCap = Math.floor(Math.min((10000 - 2000) / 100, (18000 - 2000) / (3 * 100)));
+  const maxLockRoundTrips = z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(conservativeCap)
+    .parse(args["max-lock-round-trips"] ?? pinned?.maxLockRoundTrips ?? conservativeCap);
+  if (pinned && pinned.maxLockRoundTrips !== maxLockRoundTrips)
+    refuse("LOCK_ROUND_TRIP_CAP_CHANGED");
+  const asOf = pinned ? Date.parse(pinned.asOf) : now;
+  if (now - asOf > 86400000 || now < asOf) refuse("RECEIPT_EXPIRED_OR_FUTURE");
+  const sealed = args.apply
+    ? pinnedPlanSchema.parse(
+        openPlan(await readFile(z.string().parse(args["sealed-plan"]), "utf8"), key),
+      )
+    : null;
+  if (sealed && sealed.receiptSha256 !== sha(pinnedBytes)) refuse("SEALED_PLAN_RECEIPT_MISMATCH");
+  if (
+    sealed &&
+    pinned &&
+    sha(
+      JSON.stringify({
+        version: 2,
+        hmacs: [...new Set(sealed.targets.map((target) => target.hmac))].toSorted(),
+      }) + "\n",
+    ) !== pinned.candidateSha256
+  )
+    refuse("PINNED_CANDIDATE_SHA_MISMATCH");
+  const maxDeleteUsers = args["max-delete-users"]
+    ? z.coerce.number().int().positive().parse(args["max-delete-users"])
+    : (pinned?.maxDeleteUsers ?? null);
+  const writerWindowMs = z.coerce
+    .number()
+    .int()
+    .positive()
+    .max(3600000)
+    .parse(args["writer-window-ms"] ?? pinned?.writerWindowMs ?? 3600000);
+  if (
+    pinned &&
+    (maxDeleteUsers !== pinned.maxDeleteUsers || writerWindowMs !== pinned.writerWindowMs)
+  )
+    refuse("PINNED_BATCH_OR_WINDOW_CHANGED");
+  if (pinned && pinned.source !== source) refuse("SOURCE_MISMATCH");
+  const railsBytes = args["rails-evidence"]
+    ? await pinnedFile(args["rails-evidence"], args["rails-sha"], "RAILS_EVIDENCE_PIN_REQUIRED")
+    : null;
+  const railsFile = railsBytes
+    ? railsEvidenceSchema.parse(openPlan(railsBytes, key, "rails-evidence"))
+    : null;
+  if (pinned && railsFile?.erasureAuthoritySha256 !== pinned.erasureAuthoritySha256)
+    refuse("ERASURE_AUTHORITY_CHANGED");
+  if (railsFile) {
+    const age = now - Date.parse(railsFile.capturedAt);
+    if (age < 0 || age > (args.apply ? 15 * 60000 : 86400000)) refuse("RAILS_EVIDENCE_EXPIRED");
+  }
+  const references = new Map<string, Set<string>>();
+  for (const row of railsFile?.facts ?? [])
+    for (const id of [...row.evidence.customerIds, ...row.evidence.subscriptionIds]) {
+      const owners = references.get(id) ?? new Set<string>();
+      owners.add(row.hmac);
+      references.set(id, owners);
+    }
+  const exceptionBytes =
+    args["creation-exceptions"] || args["creation-exceptions-sha"]
+      ? await pinnedFile(
+          args["creation-exceptions"],
+          args["creation-exceptions-sha"],
+          "CREATION_EXCEPTION_PIN_REQUIRED",
+        )
+      : null;
+  const exceptions = exceptionBytes
+    ? z
+        .object({
+          version: z.literal(1),
+          approval: z.string().min(1),
+          subjects: z.array(z.string().regex(/^[a-f0-9]{16}$/)),
+        })
+        .parse(JSON.parse(exceptionBytes))
+    : null;
+  const creationExceptionSha256 = exceptionBytes ? sha(exceptionBytes) : null;
+  if (pinned && pinned.creationExceptionSha256 !== creationExceptionSha256)
+    refuse("CREATION_EXCEPTION_CHANGED");
+  const openConnection = deps.connect ?? connect;
+  let db = await openConnection(
+    raw,
+    args.apply && !args["readback-only"] ? "read-write" : "read-only",
+  );
+  const reconnect = async () => {
+    db.destroy();
+    db = await openConnection(
+      raw,
+      args.apply && !args["readback-only"] ? "read-write" : "read-only",
+    );
+  };
+  const faults: BillingFault[] = [];
+  let faultFd: number | undefined;
+  let journalOpened = false;
+  const onFault = (fault: BillingFault) => {
+    if (faults.some((previous) => previous.prefix === fault.prefix && previous.kind === fault.kind))
+      return;
+    try {
+      faultFd ??= openSync(`${out}.faults.jsonl`, "wx", 0o600);
+      writeSync(faultFd, JSON.stringify({ event: "support_fault", ...fault }) + "\n");
+      fsyncSync(faultFd);
+      if (journalOpened) {
+        const receiptFd = openSync(out, "a", 0o600);
+        try {
+          writeSync(receiptFd, JSON.stringify({ event: "support_fault", ...fault }) + "\n");
+          fsyncSync(receiptFd);
+        } finally {
+          closeSync(receiptFd);
+        }
+      }
+    } catch {
+      refuse("SUPPORT_FAULT_WRITE_FAILED");
+    }
+    faults.push(fault);
+    emit({ event: "support_fault", ...fault });
+  };
+  try {
+    const columns = await inventory(db);
+    const ignoredTableNames = await ignoredTables(db);
+    const unindexedLookups = await lookupIndexes(db, columns);
+    const dependencies = await foreignKeys(db);
+    const ddl = await schemaSql(db, columns);
+    const schema = sha(ddl);
+    const began = monotonicNow();
+    if (args["schema-file"] && sha(await readFile(args["schema-file"], "utf8")) !== schema)
+      refuse("SCHEMA_MISMATCH");
+    if (pinned && pinned.schema !== schema) refuse("SCHEMA_MISMATCH");
+    if (args["readback-only"]) {
+      const readbackBytes = await pinnedFile(
+        args["readback-only"],
+        args["readback-sha"],
+        "READBACK_PLAN_PIN_REQUIRED",
+      );
+      const saved = readbackSchema.parse(openPlan(readbackBytes, key));
+      await writeFile(out, "", { flag: "wx", mode: 0o600 });
+      const append = async (event: unknown) =>
+        writeFile(out, JSON.stringify(event) + "\n", { flag: "a", mode: 0o600 });
+      return await finishReadback({
+        plan: saved,
+        key,
+        source,
+        schema,
+        getDb: () => db,
+        reconnect,
+        journal: append,
+        readBudget: Math.min(10000, deps.readBudgetMs ?? 10000),
+        ...(deps.beforeRead ? { beforeRead: deps.beforeRead } : {}),
+      });
+    }
+    const discovery = await discover(db, columns, key, {
+      fullPayloads: railsFile !== null,
+      references,
+      ...(railsFile ? { expectedCandidateSha: railsFile.candidateSha256 } : {}),
+    });
+    const scannedMs = monotonicNow() - began;
+    const findings = findingsFor(discovery);
+    const candidateBytes =
+      JSON.stringify({
+        version: 2,
+        hmacs: [...new Set([...discovery.matches.values()].map((m) => m.hmac))].toSorted(),
+      }) + "\n";
+    const candidateSha = sha(candidateBytes);
+    if (
+      sealed &&
+      [...discovery.matches].some(
+        ([id, match]) =>
+          !sealed.targets.some((target) => target.id === id && target.hmac === match.hmac),
+      )
+    )
+      refuse("CANDIDATE_SET_WIDENED");
+    const vanished = sealed?.targets.filter((target) => !discovery.matches.has(target.id)) ?? [];
+    if (!args.apply) {
+      await writeFile(`${out}.candidates.json`, candidateBytes, { mode: 0o600, flag: "wx" });
+      await writeFile(`${out}.live-schema.sql`, ddl, { mode: 0o600, flag: "wx" });
+    }
+    if (!args["schema-file"] || !args["rails-evidence"]) {
+      if (args.apply) refuse("SCHEMA_AND_RAILS_EVIDENCE_REQUIRED");
+      await writeFile(
+        out,
+        JSON.stringify({
+          version: 2,
+          mode: "evidence-required",
+          code: "SCHEMA_AND_RAILS_EVIDENCE_REQUIRED",
+          matched: discovery.matches.size,
+          candidateSha,
+          source,
+          schema,
+          payloadScanMs: scannedMs,
+          scannedRows: discovery.scannedRows,
+        }) + "\n",
+        { mode: 0o600, flag: "wx" },
+      );
+      emit({
+        event: "evidence_required",
+        code: "SCHEMA_AND_RAILS_EVIDENCE_REQUIRED",
+        matched: discovery.matches.size,
+      });
+      return 2;
+    }
+    if (!railsFile || !railsBytes) refuse("RAILS_EVIDENCE_PIN_REQUIRED");
+    if (railsFile.candidateSha256 !== candidateSha) refuse("RAILS_CANDIDATE_SET_MISMATCH");
+    const rails = new Map(railsFile.facts.map((row) => [row.hmac, row.evidence]));
+    const targetData: Snapshot[] = [],
+      targetById = new Map<string, Snapshot>();
+    const oversizedSubjects = new Set<string>(),
+      slowSubjects = new Set<string>();
+    const readBudget = Math.min(10000, deps.readBudgetMs ?? 10000);
+    const budgetRead = async (
+      phase: "initial" | "preflight" | "held-readback",
+      id: string,
+      match: Match,
+    ) => {
+      const deadlineAt = performance.now() + readBudget;
+      await deps.beforeRead?.(phase, id, db);
+      return targeted({ db, columns, id, match, discovery, deadlineAt });
+    };
+    const anchors = async (id: string, hmac: string): Promise<Snapshot> => ({
+      egghead_User: await queryRows(db, "SELECT * FROM egghead_User WHERE id=? LIMIT 1", [id]),
+      egghead_ErasureSuppression: await queryRows(
+        db,
+        "SELECT * FROM egghead_ErasureSuppression WHERE hmac=?",
+        [hmac],
+      ),
+    });
+    const timings: {
+      prefix: string;
+      subject: string;
+      readMs: number;
+      rows: number;
+      lockedRows: number;
+      lockingRoundTrips: number;
+      mutationRoundTrips: number;
+      lockCostCountComplete: boolean;
+    }[] = [];
+    await sequence([...discovery.matches], async ([id, match]) => {
+      const start = monotonicNow();
+      let lockedRows = 0,
+        lockingRoundTrips = 0;
+      let data: Snapshot;
+      try {
+        const deadlineAt = performance.now() + readBudget;
+        await deps.beforeRead?.("initial", id, db);
+        data = await targeted({
+          db,
+          columns,
+          id,
+          match,
+          discovery,
+          deadlineAt,
+          onLocks: (cost) => {
+            lockedRows += cost.rows;
+            lockingRoundTrips += cost.roundTrips;
+            if (lockingRoundTrips > maxLockRoundTrips) refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
+          },
+        });
+      } catch (error) {
+        if (isReadBudgetError(error)) {
+          slowSubjects.add(id);
+          await reconnect();
+        } else if (errorCode(error) === "TOO_LARGE_FOR_ONE_TRANSACTION") oversizedSubjects.add(id);
+        else throw error;
+        data = await anchors(id, match.hmac).catch((anchorError: unknown) => {
+          if (!isReadBudgetError(anchorError)) throw anchorError;
+          return { egghead_User: [], egghead_ErasureSuppression: [] };
+        });
+      }
+      if (
+        args.apply &&
+        lockingRoundTrips > maxLockRoundTrips &&
+        pinned?.targets.some(
+          (target) => target.subject === keyed(id, key).slice(0, 16) && target.group === "delete",
+        )
+      )
+        refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
+      targetData.push(data);
+      targetById.set(id, data);
+      timings.push({
+        subject: keyed(id, key).slice(0, 16),
+        prefix: match.hmac.slice(0, 16),
+        readMs: monotonicNow() - start,
+        lockedRows,
+        lockingRoundTrips,
+        mutationRoundTrips: 0,
+        lockCostCountComplete: !oversizedSubjects.has(id) && !slowSubjects.has(id),
+        rows: Object.values(data).reduce((n, rows) => n + rows.length, 0),
+      });
+    });
+    const data = combine(targetData, columns);
+    const dates = temporalEvidence({
+      data,
+      matches: discovery.matches,
+      rails,
+      key,
+      reviewedSubjects: new Set(exceptions?.subjects ?? []),
+    });
+    const guestLedger = createGuestLedger();
+    const stripeInput = {
+      guestLedger,
+      key: stripeKey,
+      hmacKey: key,
+      asOf,
+      onFault,
+      ...(deps.http ? { http: deps.http } : {}),
+      ...(deps.wait ? { wait: deps.wait } : {}),
+    };
+    const identities = billing(data, discovery, rails);
+    for (const identity of identities)
+      if (slowSubjects.has(identity.id))
+        identity.coverageGaps = [
+          ...(identity.coverageGaps ?? []),
+          "TRANSACTION_READ_BUDGET_EXCEEDED",
+        ];
+    for (const identity of identities)
+      if (oversizedSubjects.has(identity.id))
+        identity.coverageGaps = [...(identity.coverageGaps ?? []), "TOO_LARGE_FOR_ONE_TRANSACTION"];
+    // No Stripe call is made inside any database transaction, including dry runs.
+    const stripeBegan = monotonicNow();
+    const stripe = await readStripe({ ...stripeInput, identities });
+    const stripeMs = monotonicNow() - stripeBegan;
+    const planningStart = monotonicNow();
+    const pieces: Awaited<ReturnType<typeof buildPlan>>[] = [];
+    await sequence([...discovery.matches], async ([id, match]) => {
+      const snapshot = targetById.get(id);
+      if (!snapshot) refuse("TARGET_CLOSURE_MISSING");
+      pieces.push(
+        await buildPlan({
+          snapshot,
+          columns,
+          key,
+          asOf,
+          stripe,
+          matches: new Map([[id, match]]),
+          rails,
+          findings,
+          payloadMatches: discovery.hits.filter((hit) => hit.hmac === match.hmac),
+        }),
+      );
+    });
+    for (const piece of pieces)
+      for (const candidate of piece.candidates) {
+        candidate.blockers.push(...(discovery.userBlockers.get(candidate.id) ?? []));
+        if (slowSubjects.has(candidate.id))
+          candidate.blockers.push("TRANSACTION_READ_BUDGET_EXCEEDED");
+      }
+    const plan = resolveHolds({ ...mergePlans(pieces), blockers: discovery.blockers });
+    for (const candidate of plan.candidates) {
+      const timing = timings.find((row) => row.subject === keyed(candidate.id, key).slice(0, 16));
+      if (timing) timing.mutationRoundTrips = changeBatches(candidate.changes).length;
+      if (
+        args.apply &&
+        timing &&
+        timing.mutationRoundTrips > maxLockRoundTrips &&
+        pinned?.targets.some((row) => row.subject === timing.subject && row.group === "delete")
+      )
+        refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
+      if (
+        timing &&
+        Math.max(timing.lockingRoundTrips, timing.mutationRoundTrips) > maxLockRoundTrips
+      ) {
+        candidate.blockers.push("TOO_LARGE_FOR_ONE_TRANSACTION");
+        candidate.group = "held: unresolved coverage";
+      }
+    }
+    for (const candidate of plan.candidates)
+      if (
+        timings.some(
+          (timing) =>
+            timing.subject === keyed(candidate.id, key).slice(0, 16) && timing.readMs > 10000,
+        )
+      ) {
+        candidate.blockers.push("TRANSACTION_READ_BUDGET_EXCEEDED");
+        if (candidate.group === "delete") candidate.group = "held: unresolved coverage";
+      }
+    if (maxDeleteUsers !== null) {
+      let selected = 0;
+      for (const candidate of plan.candidates)
+        if (candidate.group === "delete" && ++selected > maxDeleteUsers) {
+          candidate.group = "held: unresolved coverage";
+          candidate.blockers.push("BATCH_DEFERRED");
+        }
+    }
+    checkCascades(
+      plan.candidates.filter((c) => c.group === "delete").flatMap((c) => c.changes),
+      dependencies,
+    );
+    const auxiliarySentinel =
+      needsSentinel(plan.candidates.filter((candidate) => candidate.group === "delete")) ||
+      (pinned !== null && pinned.auxiliarySentinel !== "not-needed")
+        ? await inspectSentinel(db, columns)
+        : "not-needed";
+    if (auxiliarySentinel === "collision") {
+      if (args.apply) refuse("SENTINEL_COLLISION");
+      plan.blockers.push("SENTINEL_COLLISION");
+    }
+    if (pinned && auxiliarySentinel !== pinned.auxiliarySentinel) refuse("SENTINEL_STATE_DRIFT");
+    await checkWriteConstraints(
+      db,
+      plan.candidates.filter((c) => c.group === "delete").flatMap((c) => c.changes),
+      auxiliarySentinel === "absent",
+    );
+    const baseReceipt = publicReceipt({ plan, key, source, schema, asOf });
+    const remainingApplyMs = plan.candidates
+      .filter((candidate) => candidate.group === "delete")
+      .reduce(
+        (sum, candidate) =>
+          sum +
+          19500 +
+          10000 +
+          2 * (guestLedger.customerReadMs.get(candidate.id) ?? 0) +
+          2 * guestLedger.maxPageMs,
+        0,
+      );
+    const projectedApplyMs = (args.apply ? 0 : scannedMs) + remainingApplyMs;
+    const availableWindowMs = args.apply
+      ? Math.min(Date.parse(sourceProof.expiresAt), Date.parse(sourceProof.verifiedAt) + 3600000) -
+        Date.now()
+      : writerWindowMs;
+    const fullReceipt = {
+      remainingApplyMs,
+      maxDeleteUsers,
+      writerWindowMs,
+      projectedApplyMs,
+      availableWindowMs,
+      ...baseReceipt,
+      auxiliarySentinel,
+      tables: {
+        ...baseReceipt.tables,
+        ...(auxiliarySentinel !== "not-needed"
+          ? {
+              egghead_User: {
+                ...(baseReceipt.tables["egghead_User"] ?? { delete: 0, anonymize: 0 }),
+                insertSentinel: auxiliarySentinel === "absent" ? 1 : 0,
+              },
+            }
+          : {}),
+      },
+      version: 9,
+      sentinelGuardLive,
+      grantWriterPauseReference: args["grant-writer-paused"] ?? null,
+      unindexedLookups,
+      foreignKeys: dependencies,
+      supportFaults: faults,
+      faultJournal: faults.length ? `${basename(out)}.faults.jsonl` : null,
+      maxLockRoundTrips,
+      primaryKeyBatchSize: PRIMARY_KEY_BATCH_SIZE,
+      maxLockRowsUpperBound: maxLockRoundTrips * PRIMARY_KEY_BATCH_SIZE,
+      creationExceptionSha256,
+      reviewedCreationSubjects: exceptions?.subjects.length ?? 0,
+      ignoredTables: ignoredTableNames,
+      retainedWriterPolicies: Object.fromEntries(retainedWriterPolicies),
+      stripeMs,
+      discoveryMs: scannedMs,
+      guestFullScans: guestLedger.fullScans,
+      guestFullScanMs: guestLedger.fullScanMs,
+      guestCursorSeconds:
+        guestLedger.state.kind === "ready" ? guestLedger.state.cursorSeconds : null,
+      unattributedPaidGuestCharges: guestLedger.unattributedPaidCharges,
+      readyForApply:
+        baseReceipt.groups.delete > 0 && !baseReceipt.blockers.length && !dates.codes.length,
+      branch: sourceProof.branch,
+      credentialId: sourceProof.credentialId,
+      sourceProofSha256: sha(sourceBytes),
+      railsEvidenceSha256: sha(railsBytes),
+      erasureAuthoritySha256: railsFile.erasureAuthoritySha256,
+      candidateSha256: candidateSha,
+      dates,
+      timings,
+      planningMs: monotonicNow() - planningStart,
+      payloadScanMs: scannedMs,
+      scannedRows: discovery.scannedRows,
+      attestationRemainingMs: Math.max(
+        0,
+        Math.min(Date.parse(sourceProof.expiresAt), Date.parse(sourceProof.verifiedAt) + 3600000) -
+          Date.now(),
+      ),
+      scanWindowWarning: scannedMs > 15 * 60000 ? "DISCOVERY_MAY_EXCEED_ATTESTATION_WINDOW" : null,
+    };
+    if (projectedApplyMs > availableWindowMs) {
+      if (args.apply) refuse("APPLY_WINDOW_PROJECTION_EXCEEDED");
+      await writeFile(
+        out,
+        JSON.stringify({
+          ...fullReceipt,
+          readyForApply: false,
+          mode: "window-refused",
+          code: "APPLY_WINDOW_PROJECTION_EXCEEDED",
+        }) + "\n",
+        { flag: "wx", mode: 0o600 },
+      );
+      emit({
+        event: "window_refused",
+        code: "APPLY_WINDOW_PROJECTION_EXCEEDED",
+        projectedApplyMs,
+        availableWindowMs,
+      });
+      return 2;
+    }
+    if (dates.codes.length) {
+      if (args.apply) refuse(dates.codes[0] ?? "DATE_AUTHORITY_INVALID");
+      await writeFile(
+        out,
+        JSON.stringify({
+          ...fullReceipt,
+          mode: "dates-refused",
+          code: dates.codes[0],
+          groups: {
+            returned: null,
+            paid: null,
+            delete: null,
+            "erasure-time-unknown": fullReceipt.groups["erasure-time-unknown"],
+          },
+          expectedDeleteCount: null,
+        }) + "\n",
+        { mode: 0o600, flag: "wx" },
+      );
+      emit({
+        event: "dates_refused",
+        codes: dates.codes,
+        unknownTime: fullReceipt.groups["erasure-time-unknown"],
+        activity: fullReceipt.unknownTimeActivity,
+      });
+      return 2;
+    }
+    if (!args.apply) {
+      const bytes = JSON.stringify(fullReceipt, null, 2) + "\n";
+      await writeFile(out, bytes, { mode: 0o600, flag: "wx" });
+      await writeFile(
+        `${out}.sealed-plan`,
+        sealPlan(
+          {
+            receiptSha256: sha(bytes),
+            targets: plan.candidates.map(({ id, hmac, group }) => ({ id, hmac, group })),
+          },
+          key,
+        ),
+        { mode: 0o600, flag: "wx" },
+      );
+      emit({
+        event: "dry_run",
+        sha256: sha(bytes),
+        groups: fullReceipt.groups,
+        blockerCounts: fullReceipt.blockerCounts,
+        paidChargesAfterErasure: fullReceipt.paidChargesAfterErasure,
+        payloadScanMs: scannedMs,
+        expectedDeleteCount: fullReceipt.groups.delete,
+        readyForApply: fullReceipt.readyForApply,
+      });
+      return faults.length
+        ? 4
+        : fullReceipt.blockers.length ||
+            fullReceipt.targets.some(
+              (target) => target.group === "delete" && target.blockers.length,
+            )
+          ? 2
+          : fullReceipt.groups.delete === 0 && fullReceipt.targets.length > 0
+            ? 3
+            : 0;
+    }
+    if (!pinned || !pinnedBytes || !sealed) refuse("APPLY_PREREQUISITES_MISSING");
+    const deleteIds = new Set(sealed.targets.filter((t) => t.group === "delete").map((t) => t.id));
+    const deletePlan = { ...plan, candidates: plan.candidates.filter((c) => deleteIds.has(c.id)) };
+    const recount = publicReceipt({ plan: deletePlan, key, source, schema, asOf });
+    if (slowSubjects.size) {
+      if (plan.blockers.length) refuse("COVERAGE_UNRESOLVED");
+      if (
+        pinned.expectedDeleteCount !==
+        sealed.targets.filter((target) => target.group === "delete").length
+      )
+        refuse("DELETE_COUNT_DRIFT");
+      for (const candidate of deletePlan.candidates) {
+        if (slowSubjects.has(candidate.id)) continue;
+        const approved = pinned.targets.find(
+          (target) => target.subject === keyed(candidate.id, key).slice(0, 16),
+        );
+        if (
+          candidate.group !== "delete" ||
+          candidate.blockers.length ||
+          approved?.commitment !== keyed(candidate, key)
+        )
+          refuse("DELETE_SET_DRIFT");
+      }
+      deletePlan.candidates = deletePlan.candidates.filter(
+        (candidate) => !slowSubjects.has(candidate.id),
+      );
+      for (const id of slowSubjects) deleteIds.delete(id);
+    } else
+      assertApplicable({
+        receipt: recount,
+        pinned,
+        actualSha: sha(pinnedBytes),
+        expectedSha: z.string().parse(args["receipt-sha"]),
+      });
+    const backupBytes = await pinnedFile(
+      args["backup-proof"],
+      args["backup-sha"],
+      "BACKUP_PROOF_PIN_REQUIRED",
+    );
+    const backup = backupSchema.parse(JSON.parse(backupBytes));
+    // This is an aggregate liveness probe, not a client-side full-table snapshot.
+    const livenessColumn =
+      sourceProof.livenessTable === "egghead_MerchantEvents" ? "createdAt" : "updatedAt";
+    const newest = date(
+      (
+        await queryRows(
+          db,
+          `SELECT MAX(${identifier(livenessColumn)}) AS newest FROM ${identifier(sourceProof.livenessTable)}${sourceProof.livenessTable === "egghead_User" ? " WHERE id <> ?" : ""}`,
+          sourceProof.livenessTable === "egghead_User" ? [TOMBSTONE] : [],
+        )
+      )[0]?.["newest"],
+    );
+    if (newest === null) refuse("PRODUCTION_LIVENESS_UNKNOWN");
+    checkBackup(backup, sourceProof, now, newest);
+    if (
+      remainingApplyMs >
+      Math.min(availableWindowMs, Date.parse(backup.verifiedAt) + 3600000 - Date.now())
+    )
+      refuse("APPLY_WINDOW_PROJECTION_EXCEEDED");
+    // Count EVERY proposed delete again before any transaction/commit, not just when its turn arrives.
+    await sequence(deletePlan.candidates, async (candidate) => {
+      const match = discovery.matches.get(candidate.id);
+      if (!match) refuse("TARGET_MATCH_MISSING");
+      let count = 0;
+      const deadlineAt = performance.now() + readBudget;
+      try {
+        await deps.beforeRead?.("preflight", candidate.id, db);
+        await targeted({
+          db,
+          columns,
+          id: candidate.id,
+          match,
+          discovery,
+          deadlineAt,
+          onLocks: (cost) => {
+            count += cost.roundTrips;
+            if (count > maxLockRoundTrips) refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
+          },
+        });
+      } catch (error) {
+        if (!isReadBudgetError(error)) throw error;
+        slowSubjects.add(candidate.id);
+        deleteIds.delete(candidate.id);
+        candidate.group = "held: unresolved coverage";
+        candidate.blockers.push("TRANSACTION_READ_BUDGET_EXCEEDED");
+        await reconnect();
+      }
+    });
+    deletePlan.candidates = deletePlan.candidates.filter(
+      (candidate) => !slowSubjects.has(candidate.id),
+    );
+    checkSource(sourceProof, raw, key, true, Date.now());
+    checkBackup(backup, sourceProof, Date.now(), newest);
+    const journal = async (value: unknown) =>
+      writeFile(out, JSON.stringify(value) + "\n", { flag: "a", mode: 0o600 });
+    await writeFile(out, "", { flag: "wx", mode: 0o600 });
+    journalOpened = true;
+    await journal({
+      event: "apply_started",
+      approvedDeleteSubjects: sealed.targets
+        .filter((target) => target.group === "delete")
+        .map((target) => keyed(target.id, key).slice(0, 16)),
+      pinnedCandidateSha256: pinned.candidateSha256,
+      candidateSha256: candidateSha,
+      discoveryMs: scannedMs,
+      stripeMs,
+      projectedApplyMs,
+      guestCursorSeconds:
+        guestLedger.state.kind === "ready" ? guestLedger.state.cursorSeconds : null,
+      sentinelGuardLive,
+      grantWriterPauseReference: args["grant-writer-paused"],
+      supportFaults: faults,
+      deferredReadSubjects: slowSubjects.size,
+      groups: publicReceipt({ plan, key, source, schema, asOf }).groups,
+      receiptSha256: sha(pinnedBytes),
+      sourceBranch: sourceProof.branch,
+      sourceCredentialId: sourceProof.credentialId,
+      livenessTable: sourceProof.livenessTable,
+      livenessNewestAt: new Date(newest).toISOString(),
+      backupBranch: backup.branch,
+      backupProofSha256: sha(backupBytes),
+      freshRailsEvidenceSha256: sha(railsBytes),
+      erasureAuthoritySha256: railsFile.erasureAuthoritySha256,
+      destroyPolicy: backup.destroyPolicy,
+    });
+    await sequence(vanished, (target) =>
+      journal({
+        event: "vanished",
+        subject: keyed(target.id, key).slice(0, 16),
+        prefix: target.hmac.slice(0, 16),
+        cleanupAuthorized: false,
+      }),
+    );
+    await sequence([...slowSubjects], (id) =>
+      journal({
+        event: "user_held",
+        subject: keyed(id, key).slice(0, 16),
+        code: "TRANSACTION_READ_BUDGET_EXCEEDED",
+      }),
+    );
+    const readbackPending = new Set<string>(),
+      retrySubjects = new Set<string>();
+    try {
+      let sentinelInserts = 0;
+      await sequence(deletePlan.candidates, async (candidate) => {
+        let state: "not-started" | "open" | "commit-requested" | "commit-acknowledged" =
+          "not-started";
+        try {
+          const identity = identities.find((item) => item.id === candidate.id);
+          if (!identity) refuse("BILLING_IDENTITY_MISSING");
+          const freshStripeStarted = monotonicNow();
+          const freshStripe = await readStripe({ ...stripeInput, identities: [identity] });
+          const freshStripeMs = monotonicNow() - freshStripeStarted;
+          if (freshStripe.get(candidate.id)?.coverageGaps?.includes("STRIPE_READ_TIMEOUT"))
+            refuse("STRIPE_READ_TIMEOUT");
+          if (deps.beforeTransaction) await deps.beforeTransaction(candidate, db);
+          checkSource(sourceProof, raw, key, true, Date.now());
+          checkBackup(backup, sourceProof, Date.now(), newest);
+          const start = monotonicNow();
+          await db.beginTransaction();
+          state = "open";
+          const match = discovery.matches.get(candidate.id);
+          if (!match) refuse("TARGET_MATCH_MISSING");
+          let transactionLockRoundTrips = 0;
+          const fresh = await targeted({
+            db,
+            columns,
+            id: candidate.id,
+            match,
+            discovery,
+            lock: true,
+            deadlineAt: start + 10000,
+            onLocks: (cost) => {
+              transactionLockRoundTrips += cost.roundTrips;
+              if (transactionLockRoundTrips > maxLockRoundTrips)
+                refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
+            },
+          });
+          const current = await buildPlan({
+            snapshot: fresh,
+            columns,
+            key,
+            asOf,
+            stripe: freshStripe,
+            matches: new Map([[candidate.id, match]]),
+            rails,
+            findings,
+            payloadMatches: discovery.hits,
+          });
+          const observed = current.candidates.find((c) => c.id === candidate.id);
+          if (
+            !observed ||
+            keyed(observed, key) !== keyed(candidate, key) ||
+            observed.group !== "delete" ||
+            observed.blockers.length ||
+            current.blockers.length
+          )
+            refuse("PER_USER_DELETE_DRIFT");
+          if (monotonicNow() - start > 10000) refuse("TRANSACTION_READ_BUDGET_EXCEEDED");
+          await deps.beforeMutations?.(candidate, db);
+          const sentinelEffect = needsSentinel([observed])
+            ? await sentinel(db, columns, start + 15000)
+            : "not-needed";
+          const changes = orderChanges(observed.changes, dependencies);
+          const batches = changeBatches(changes);
+          if (batches.length > maxLockRoundTrips) refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
+          await sequence(batches, async (batch) => {
+            if (monotonicNow() - start > 15000) refuse("TRANSACTION_WRITE_BUDGET_EXCEEDED");
+            await mutateBatch(db, columns, batch, start + 15000);
+          });
+          await sequence(batches, (batch) => verifyBatch(db, columns, batch, start + 18000));
+          if (monotonicNow() - start > 18000) refuse("TRANSACTION_READBACK_BUDGET_EXCEEDED");
+          state = "commit-requested";
+          const commitTimeout = deadlineTimeout(
+            start + 19500,
+            "TRANSACTION_COMMIT_BUDGET_EXCEEDED",
+          );
+          if (deps.commit) await deps.commit(db, commitTimeout);
+          else await db.query({ sql: "COMMIT", timeout: commitTimeout });
+          state = "commit-acknowledged";
+          if (sentinelEffect === "created") sentinelInserts++;
+          await journal({
+            event: "user_committed",
+            sentinelEffect,
+            prefix: candidate.hmac.slice(0, 16),
+            subject: keyed(candidate.id, key).slice(0, 16),
+            rows: changes.length,
+            transactionMs: monotonicNow() - start,
+            stripeMs: freshStripeMs,
+            lockingRoundTrips: transactionLockRoundTrips,
+            mutationRoundTrips: batches.length,
+          });
+        } catch (error) {
+          const code = errorCode(error);
+          const rollbackNeeded = state === "open" || state === "commit-requested";
+          // Record the original cause BEFORE rollback; rollback itself may fail.
+          try {
+            await journal({
+              event: "stopped",
+              code,
+              prefix: candidate.hmac.slice(0, 16),
+              transactionState: state,
+              rollbackRequested: rollbackNeeded,
+            });
+          } catch {
+            emit({
+              event: "journal_failed",
+              code,
+              prefix: candidate.hmac.slice(0, 16),
+              transactionState: state,
+            });
+          }
+          let rollbackAcknowledged = !rollbackNeeded;
+          if (rollbackNeeded) {
+            try {
+              if (deps.rollback) await deps.rollback(db);
+              else await db.rollback();
+              rollbackAcknowledged = true;
+            } catch {
+              emit({ event: "rollback_failed", code, prefix: candidate.hmac.slice(0, 16) });
+            }
+          }
+          const lockRetry = ["IO_ER_LOCK_DEADLOCK", "IO_ER_LOCK_WAIT_TIMEOUT"].includes(code);
+          const sqlError =
+            typeof error === "object" &&
+            error !== null &&
+            "errno" in error &&
+            typeof error.errno === "number";
+          const localTimeout = code === "STRIPE_READ_TIMEOUT" || isReadBudgetError(error);
+          if (
+            (lockRetry || sqlError || localTimeout) &&
+            (state === "open" || state === "not-started") &&
+            rollbackAcknowledged
+          ) {
+            retrySubjects.add(candidate.id);
+            deleteIds.delete(candidate.id);
+            candidate.group = "held: unresolved coverage";
+            const heldCode =
+              code === "IO_ER_LOCK_DEADLOCK"
+                ? "DEADLOCK_RETRY"
+                : code === "IO_ER_LOCK_WAIT_TIMEOUT"
+                  ? "LOCK_WAIT_RETRY"
+                  : localTimeout
+                    ? code
+                    : "SQL_ERROR_HELD";
+            candidate.blockers.push(heldCode);
+            await journal({
+              event: "user_held",
+              classification: "retry",
+              code: heldCode,
+              cause: code,
+              subject: keyed(candidate.id, key).slice(0, 16),
+              rollbackAcknowledged: true,
+            });
+            return;
+          }
+          throw error instanceof ErasureError ? error : new ErasureError(code);
+        }
+      });
+      deletePlan.candidates = deletePlan.candidates.filter(
+        (candidate) => !retrySubjects.has(candidate.id),
+      );
+      await sequence(deletePlan.candidates, async (candidate) => {
+        try {
+          const deadlineAt = performance.now() + readBudget;
+          await deps.beforeRead?.("deleted-readback", candidate.id, db);
+          if (
+            (
+              await queryRows(
+                db,
+                "SELECT id FROM egghead_User WHERE id = ?",
+                [candidate.id],
+                deadlineTimeout(deadlineAt, "TRANSACTION_READ_BUDGET_EXCEEDED"),
+              )
+            ).length
+          )
+            refuse("FINAL_USER_READBACK_FAILED");
+          await sequence(changeBatches(candidate.changes), (batch) =>
+            verifyBatch(db, columns, batch, deadlineAt),
+          );
+        } catch (error) {
+          if (!isReadBudgetError(error)) throw error;
+          readbackPending.add(candidate.id);
+          await journal({
+            event: "readback_pending",
+            subject: keyed(candidate.id, key).slice(0, 16),
+            code: "TRANSACTION_READ_BUDGET_EXCEEDED",
+          });
+          await reconnect();
+        }
+      });
+      const rediscoveryStarted = monotonicNow();
+      const finalColumns = await inventory(db);
+      if (sha(await schemaSql(db, finalColumns)) !== schema) refuse("FINAL_SCHEMA_DRIFT");
+      const deletedHashes = new Set(deletePlan.candidates.map((candidate) => candidate.hmac));
+      const remaining = await discover(db, finalColumns, key, {
+        requiredHashes: [...deletedHashes],
+        requiredSubjects: deletePlan.candidates.map((candidate) => ({
+          id: candidate.id,
+          hmac: candidate.hmac,
+        })),
+      });
+      const finalFindings = rediscoveryFindings(remaining, deletedHashes);
+      await journal({
+        event: "rediscovery",
+        scanMs: monotonicNow() - rediscoveryStarted,
+        ...finalFindings,
+      });
+      if (finalFindings.unresolved) refuse("FINAL_SUPPRESSION_REDISCOVERY_FAILED");
+
+      await sequence([...targetById], async ([id, before]) => {
+        if (deleteIds.has(id)) return;
+        const match = discovery.matches.get(id);
+        if (!match) refuse("HELD_MATCH_MISSING");
+        let after: Snapshot;
+        try {
+          after =
+            oversizedSubjects.has(id) || slowSubjects.has(id)
+              ? await anchors(id, match.hmac)
+              : await budgetRead("held-readback", id, match);
+        } catch (error) {
+          if (!isReadBudgetError(error)) throw error;
+          readbackPending.add(id);
+          await journal({
+            event: "readback_pending",
+            subject: keyed(id, key).slice(0, 16),
+            code: "TRANSACTION_READ_BUDGET_EXCEEDED",
+          });
+          await reconnect();
+          return;
+        }
+        const committed = deletePlan.candidates.flatMap((candidate) => candidate.changes);
+        if (
+          keyed(
+            heldOwnSnapshot(slowSubjects.has(id) ? anchorsOnly(before) : before, id, committed),
+            key,
+          ) !== keyed(heldOwnSnapshot(after, id), key)
+        )
+          refuse("HELD_DATA_READBACK_DRIFT");
+      });
+      if (
+        deletePlan.candidates.length &&
+        sentinelInserts !==
+          (auxiliarySentinel === "absent" && needsSentinel(deletePlan.candidates) ? 1 : 0)
+      )
+        refuse("SENTINEL_WRITE_COUNT_DRIFT");
+      const heldIds = new Set([
+        ...sealed.targets.filter((t) => t.group !== "delete").map((t) => t.id),
+        ...slowSubjects,
+        ...retrySubjects,
+      ]);
+      const heldStripe = await readStripe({
+        ...stripeInput,
+        identities: identities.filter((i) => heldIds.has(i.id)),
+      }).catch(async (error: unknown) => {
+        await journal({ event: "held_billing_unavailable", code: errorCode(error) });
+        if (isRunLevelStripeFailure(error)) throw error;
+        return null;
+      });
+      await sequence(
+        pinned.targets.filter((t) =>
+          [...heldIds].some((id) => keyed(id, key).slice(0, 16) === t.subject),
+        ),
+        async (held) => {
+          const latest = heldStripe
+            ? [...heldStripe].find(([id]) => keyed(id, key).slice(0, 16) === held.subject)?.[1]
+            : undefined;
+          if (latest?.live !== held.liveSubscriptions)
+            await journal({
+              event: "held_billing_changed",
+              prefix: held.prefix,
+              liveSubscriptions: latest?.live ?? null,
+            });
+        },
+      );
+      if (readbackPending.size || slowSubjects.size || retrySubjects.size || vanished.length) {
+        const saved = readbackSchema.parse({
+          kind: "readback-v2",
+          journal: (await readFile(out, "utf8"))
+            .trim()
+            .split("\n")
+            .map((line) => JSON.parse(line)),
+          grantWriterPauseReference: args["grant-writer-paused"],
+          source,
+          schema,
+          receiptSha: sha(pinnedBytes),
+          sentinelGuardLive,
+          supportFaults: faults,
+          deleted: deletePlan.candidates.map(({ id, hmac, changes }) => ({ id, hmac, changes })),
+          held: [...targetById]
+            .filter(([id]) => !deleteIds.has(id))
+            .map(([id, before]) => {
+              const match = discovery.matches.get(id);
+              if (!match) refuse("HELD_MATCH_MISSING");
+              const anchorOnly = oversizedSubjects.has(id) || slowSubjects.has(id);
+              return {
+                id,
+                hmac: match.hmac,
+                anchorOnly,
+                expected: heldOwnSnapshot(
+                  anchorOnly ? anchorsOnly(before) : before,
+                  id,
+                  deletePlan.candidates.flatMap((candidate) => candidate.changes),
+                ),
+              };
+            }),
+        });
+        const bytes = sealPlan(saved, key);
+        await writeFile(`${out}.readback-sealed`, bytes, { flag: "wx", mode: 0o600 });
+        await journal({
+          event: "readback_pending",
+          pending: readbackPending.size,
+          deferred: slowSubjects.size,
+          retry: retrySubjects.size,
+          cleanupAuthorized: false,
+          readbackPlan: basename(`${out}.readback-sealed`),
+          readbackSha256: sha(bytes),
+        });
+        return faults.length ? 4 : 2;
+      }
+      await journal({
+        event: "clean_readback",
+        remainingDeleteUsers: 0,
+        guestFullScans: guestLedger.fullScans,
+        guestDeltaScans: guestLedger.deltaScans,
+        guestCursorSeconds:
+          guestLedger.state.kind === "ready" ? guestLedger.state.cursorSeconds : null,
+        unattributedPaidGuestCharges: guestLedger.unattributedPaidCharges,
+        heldBillingChecked: heldStripe !== null,
+        backupBranch: backup.branch,
+        destroyAfter: new Date(Date.now() + 7 * 86400000).toISOString(),
+      });
+      return faults.length ? 4 : 0;
+    } catch (error) {
+      try {
+        await journal({
+          event: "apply_stopped",
+          code: errorCode(error),
+          backupBranch: backup.branch,
+          cleanupAuthorized: false,
+        });
+      } catch {
+        emit({ event: "journal_failed", code: errorCode(error) });
+      }
+      throw error;
+    }
+  } finally {
+    if (faultFd !== undefined) closeSync(faultFd);
+    await db.end();
+  }
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
+  runCli(process.argv.slice(2), process.env)
+    .then((code) => {
+      process.exitCode = code;
+      return code;
+    })
+    .catch((error: unknown) => {
+      console.error(JSON.stringify({ event: "erasure_cb_pass_failed", code: errorCode(error) }));
+      process.exitCode = 1;
+    });

@@ -1,0 +1,463 @@
+import { z } from "zod";
+import { performance } from "node:perf_hooks";
+import { suppressionHmac, normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
+import { sequence } from "./erasure-cb-sequence";
+import { refuse, errorCode } from "./erasure-cb-evidence";
+export function isRunLevelStripeFailure(error: unknown) {
+  const code = errorCode(error);
+  return (
+    [
+      "STRIPE_RATE_LIMIT_RETRIES_EXHAUSTED",
+      "STRIPE_GUEST_SHAPE_INVALID",
+      "SUPPORT_FAULT_WRITE_FAILED",
+    ].includes(code) || /^STRIPE_READ_FAILED_HTTP_(?:401|403|5\d{2})$/.test(code)
+  );
+}
+import type { RailsFacts, StripeEvidence } from "./erasure-cb-model";
+
+export type BillingFault = {
+  prefix: string;
+  kind:
+    | "live_subscription"
+    | "charge_after_erasure"
+    | "charge_time_unknown"
+    | "charge_origin_unresolved";
+};
+export type BillingIdentity = {
+  id: string;
+  hmac: string;
+  emails: string[];
+  customerIds: string[];
+  coverageGaps?: string[];
+  subscriptionIds?: string[];
+  checkoutChargeIds?: string[];
+  rails: RailsFacts | undefined;
+};
+const customerPage = z.object({
+  data: z.array(z.object({ id: z.string(), email: z.string().nullable().optional() })),
+  has_more: z.boolean(),
+});
+const customerSearchPage = customerPage.extend({ next_page: z.string().nullable().optional() });
+const subRecord = z.object({ id: z.string(), created: z.number(), status: z.string() });
+const subPage = z.object({
+  data: z.array(subRecord),
+  has_more: z.boolean(),
+});
+const chargeRecord = z.object({
+  id: z.string(),
+  created: z.number(),
+  paid: z.boolean(),
+  refunded: z.boolean(),
+  amount_refunded: z.number().optional(),
+  amount: z.number().optional(),
+  customer: z.string().nullable().optional(),
+  billing_details: z.object({ email: z.string().nullable() }).optional(),
+  receipt_email: z.string().nullable().optional(),
+  invoice: z
+    .union([
+      z.string(),
+      z.object({ subscription: z.string().nullable(), billing_reason: z.string().nullable() }),
+    ])
+    .nullable()
+    .optional(),
+});
+const chargePage = z.object({ data: z.array(chargeRecord), has_more: z.boolean() });
+const liveStates = new Set(["active", "trialing", "past_due", "unpaid"]);
+
+type Charge = z.infer<typeof chargeRecord>;
+// Lifecycle sketch: initial --full--> ready(cursor); ready --delta--> ready(cursor);
+// either read failure --> unavailable (never certified empty or replayed as a full scan).
+export type GuestLedger = {
+  state: { kind: "initial" } | { kind: "ready"; cursorSeconds: number } | { kind: "unavailable" };
+  owners: Map<string, Set<string>>;
+  matches: Map<string, Charge[]>;
+  knownCustomers: Map<string, Set<string>>;
+  seen: Set<string>;
+  unattributedPaidCharges: number;
+  fullScans: number;
+  deltaScans: number;
+  fullScanMs: number;
+  maxPageMs: number;
+  customerReadMs: Map<string, number>;
+};
+export function createGuestLedger(): GuestLedger {
+  return {
+    state: { kind: "initial" },
+    owners: new Map(),
+    matches: new Map(),
+    knownCustomers: new Map(),
+    seen: new Set(),
+    unattributedPaidCharges: 0,
+    fullScans: 0,
+    deltaScans: 0,
+    fullScanMs: 0,
+    maxPageMs: 0,
+    customerReadMs: new Map(),
+  };
+}
+
+export async function readStripe(input: {
+  key: string;
+  hmacKey: string;
+  identities: BillingIdentity[];
+  asOf: number;
+  onFault: (fault: BillingFault) => void;
+  http?: typeof fetch;
+  wait?: (ms: number) => Promise<void>;
+  guestLedger?: GuestLedger;
+}): Promise<StripeEvidence> {
+  const http = input.http ?? fetch;
+  const wait =
+    input.wait ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const get = async (pathname: string, params: URLSearchParams, attempt = 0): Promise<unknown> => {
+    const response = await http(`https://api.stripe.com/v1/${pathname}?${params}`, {
+      method: "GET",
+      redirect: "error",
+      headers: { Authorization: `Bearer ${input.key}`, "Stripe-Version": "2024-06-20" },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (response.status === 429 && attempt < 4) {
+      const retry = Number(response.headers.get("retry-after"));
+      await wait(
+        Math.max(250 * 2 ** attempt, Number.isFinite(retry) ? Math.min(30000, retry * 1000) : 0),
+      );
+      return get(pathname, params, attempt + 1);
+    }
+    if (!response.ok)
+      refuse(
+        response.status === 429
+          ? "STRIPE_RATE_LIMIT_RETRIES_EXHAUSTED"
+          : `STRIPE_READ_FAILED_HTTP_${response.status}`,
+      );
+    return response.json();
+  };
+
+  const evidence: StripeEvidence = new Map();
+  const ledger = input.guestLedger ?? createGuestLedger(),
+    refresh = ledger.state.kind !== "initial";
+  await sequence(input.identities, (identity) =>
+    sequence(identity.emails, async (email) => {
+      const digest = await suppressionHmac(email, input.hmacKey),
+        owners = ledger.owners.get(digest) ?? new Set<string>();
+      owners.add(identity.id);
+      ledger.owners.set(digest, owners);
+    }),
+  );
+  if (input.identities.length && ledger.state.kind !== "unavailable") {
+    const start = performance.now(),
+      cursorSeconds = Math.floor(Date.now() / 1000);
+    const since =
+      ledger.state.kind === "ready"
+        ? ledger.state.cursorSeconds
+        : Math.floor(
+            Math.min(
+              input.asOf - 365 * 86400000,
+              ...input.identities.map((identity) => {
+                const at = Date.parse(identity.rails?.erasureAt ?? "");
+                return Number.isFinite(at) ? at : input.asOf;
+              }),
+            ) / 1000,
+          );
+    if (refresh) ledger.deltaScans++;
+    else ledger.fullScans++;
+    try {
+      const pages = async (cursor: string): Promise<void> => {
+        const params = new URLSearchParams({
+          limit: "100",
+          "created[gte]": String(since),
+          "expand[]": "data.invoice",
+        });
+        if (cursor) params.set("starting_after", cursor);
+        const began = performance.now(),
+          page = chargePage.parse(await get("charges", params));
+        ledger.maxPageMs = Math.max(ledger.maxPageMs, performance.now() - began);
+        await sequence(page.data, async (charge) => {
+          if (
+            charge.created < since ||
+            charge.customer ||
+            !charge.paid ||
+            ledger.seen.has(charge.id)
+          )
+            return;
+          ledger.seen.add(charge.id);
+          const emails = [charge.billing_details?.email, charge.receipt_email].flatMap((email) =>
+            typeof email === "string" && normalizeSuppressionEmail(email) ? [email] : [],
+          );
+          if (!emails.length) {
+            ledger.unattributedPaidCharges++;
+            return;
+          }
+          const ids = new Set<string>();
+          await sequence(emails, async (email) => {
+            for (const id of ledger.owners.get(await suppressionHmac(email, input.hmacKey)) ?? [])
+              ids.add(id);
+          });
+          for (const id of ids) ledger.matches.set(id, [...(ledger.matches.get(id) ?? []), charge]);
+        });
+        if (page.has_more) {
+          const next = page.data.at(-1)?.id;
+          if (!next || next === cursor) refuse("STRIPE_PAGINATION_INVALID");
+          await pages(next);
+        }
+      };
+      await pages("");
+      ledger.state = { kind: "ready", cursorSeconds };
+    } catch (error) {
+      if (["BOUNDARY_DATA_INVALID", "JSON_INVALID"].includes(errorCode(error)))
+        refuse("STRIPE_GUEST_SHAPE_INVALID");
+      if (isRunLevelStripeFailure(error)) throw error;
+      ledger.state = { kind: "unavailable" };
+    }
+    if (!refresh) ledger.fullScanMs = performance.now() - start;
+  }
+  await sequence(input.identities, async (identity) => {
+    const readStarted = performance.now();
+    // No seeded zero: a partial/unmatched Rails source cannot prove absence of paid access.
+    const customers = new Set([
+      ...identity.customerIds,
+      ...(identity.rails?.customerIds ?? []),
+      ...(ledger.knownCustomers.get(identity.id) ?? []),
+    ]);
+    const state = {
+      live: 0,
+      latest: 0,
+      recentPaid: false,
+      paidChargesAfterErasure: 0,
+      complete: identity.rails?.coverage === "complete",
+      paidChargeIdsAfterErasure: new Array<string>(),
+      returnedChargeIds: new Array<string>(),
+      coverageGaps: [...(identity.coverageGaps ?? [])],
+    };
+    const unresolved = () => {
+      if (!state.coverageGaps.includes("STRIPE_ID_UNRESOLVED"))
+        state.coverageGaps.push("STRIPE_ID_UNRESOLVED");
+      state.complete = false;
+    };
+    const specific = async (
+      pathname: string,
+      params: URLSearchParams,
+    ): Promise<{ kind: "resolved"; data: unknown } | { kind: "unresolved" }> => {
+      try {
+        return { kind: "resolved", data: await get(pathname, params) };
+      } catch (error) {
+        if (
+          ["STRIPE_READ_FAILED_HTTP_400", "STRIPE_READ_FAILED_HTTP_404"].includes(errorCode(error))
+        ) {
+          unresolved();
+          return { kind: "unresolved" };
+        }
+        throw error;
+      }
+    };
+    const seenSubscriptions = new Set<string>();
+    const seenCharges = new Set<string>();
+    const subscriptionCreated = new Map<string, number>();
+    const observeCharge = (charge: z.infer<typeof chargeRecord>) => {
+      if (seenCharges.has(charge.id)) return;
+      seenCharges.add(charge.id);
+      const erasedAt = Date.parse(identity.rails?.erasureAt ?? "");
+      const invoice = charge.invoice;
+      // A new subscription's own charges prove return, not historical billing.
+      // Live subscriptions and independent paid evidence still win the group.
+      if (
+        charge.paid &&
+        charge.created * 1000 > erasedAt &&
+        invoice &&
+        typeof invoice === "object" &&
+        invoice.subscription &&
+        (subscriptionCreated.get(invoice.subscription) ?? -Infinity) > erasedAt &&
+        (subscriptionCreated.get(invoice.subscription) ?? Infinity) <= charge.created * 1000
+      ) {
+        state.returnedChargeIds.push(charge.id);
+        return;
+      }
+      const checkoutReturn =
+        charge.created * 1000 > erasedAt && identity.checkoutChargeIds?.includes(charge.id);
+      if (
+        charge.paid &&
+        !charge.refunded &&
+        !checkoutReturn &&
+        charge.created * 1000 >= input.asOf - 365 * 86400000
+      )
+        state.recentPaid = true;
+      if (charge.paid && charge.created * 1000 > erasedAt) {
+        if (identity.checkoutChargeIds?.includes(charge.id)) {
+          if (
+            invoice &&
+            typeof invoice === "object" &&
+            invoice.subscription &&
+            invoice.billing_reason === "subscription_cycle"
+          ) {
+            state.coverageGaps.push("CHECKOUT_ORIGIN_CONFLICT");
+            input.onFault({ prefix: identity.hmac.slice(0, 16), kind: "charge_origin_unresolved" });
+          }
+          return;
+        }
+        if (
+          invoice &&
+          typeof invoice === "object" &&
+          invoice.subscription &&
+          invoice.billing_reason === "subscription_cycle" &&
+          (subscriptionCreated.get(invoice.subscription) ?? Infinity) <= erasedAt
+        ) {
+          state.paidChargesAfterErasure++;
+          state.paidChargeIdsAfterErasure.push(charge.id);
+          input.onFault({ prefix: identity.hmac.slice(0, 16), kind: "charge_after_erasure" });
+        } else {
+          if (!state.coverageGaps.includes("CHARGE_ORIGIN_UNRESOLVED"))
+            state.coverageGaps.push("CHARGE_ORIGIN_UNRESOLVED");
+          input.onFault({ prefix: identity.hmac.slice(0, 16), kind: "charge_origin_unresolved" });
+        }
+      } else if (!identity.rails?.erasureAt && charge.paid && !charge.refunded)
+        input.onFault({ prefix: identity.hmac.slice(0, 16), kind: "charge_time_unknown" });
+    };
+
+    const observeSub = (sub: z.infer<typeof subRecord>) => {
+      if (seenSubscriptions.has(sub.id)) return;
+      seenSubscriptions.add(sub.id);
+      subscriptionCreated.set(sub.id, sub.created * 1000);
+      state.latest = Math.max(state.latest, sub.created * 1000);
+      if (liveStates.has(sub.status)) {
+        state.live++;
+        input.onFault({ prefix: identity.hmac.slice(0, 16), kind: "live_subscription" });
+      } else if (!["canceled", "incomplete_expired"].includes(sub.status)) state.complete = false;
+    };
+    try {
+      await sequence(
+        [
+          ...new Set([
+            ...(identity.rails?.subscriptionIds ?? []),
+            ...(identity.subscriptionIds ?? []),
+          ]),
+        ],
+        async (rawId) => {
+          const id = z
+            .string()
+            .regex(/^sub_[A-Za-z0-9]+$/)
+            .safeParse(rawId);
+          if (!id.success) {
+            unresolved();
+            return;
+          }
+          const result = await specific(`subscriptions/${id.data}`, new URLSearchParams());
+          if (result.kind === "unresolved") return;
+          const linked = subRecord
+            .extend({ customer: z.string().regex(/^cus_[A-Za-z0-9]+$/) })
+            .parse(result.data);
+          customers.add(linked.customer);
+          observeSub(linked);
+        },
+      );
+      const emails = [
+        ...new Set(identity.emails.flatMap((email) => [email, normalizeSuppressionEmail(email)])),
+      ];
+      await sequence(emails, async (email) => {
+        const next = async (cursor: string): Promise<void> => {
+          const params = new URLSearchParams({ email, limit: "100" });
+          if (cursor) params.set("starting_after", cursor);
+          const page = customerPage.parse(await get("customers", params));
+          await sequence(page.data, async (customer) => {
+            if (
+              customer.email &&
+              (await suppressionHmac(customer.email, input.hmacKey)) ===
+                (await suppressionHmac(email, input.hmacKey))
+            )
+              customers.add(customer.id);
+          });
+          if (page.has_more) {
+            const id = page.data.at(-1)?.id;
+            if (!id || id === cursor) refuse("STRIPE_PAGINATION_INVALID");
+            await next(id);
+          }
+        };
+
+        try {
+          const search = async (cursor: string): Promise<void> => {
+            const params = new URLSearchParams({
+              query: "email:" + JSON.stringify(normalizeSuppressionEmail(email)),
+              limit: "100",
+            });
+            if (cursor) params.set("page", cursor);
+            const page = customerSearchPage.parse(await get("customers/search", params));
+            await sequence(page.data, async (customer) => {
+              if (
+                customer.email &&
+                (await suppressionHmac(customer.email, input.hmacKey)) ===
+                  (await suppressionHmac(email, input.hmacKey))
+              )
+                customers.add(customer.id);
+            });
+            if (page.has_more) {
+              const nextPage = page.next_page;
+              if (!nextPage || nextPage === cursor) refuse("STRIPE_PAGINATION_INVALID");
+              await search(nextPage);
+            }
+          };
+          await search("");
+        } catch (error) {
+          if (isRunLevelStripeFailure(error)) throw error;
+          if (["HTTP_READ_TIMEOUT", "OPERATION_ABORTED", "IO_ETIMEDOUT"].includes(errorCode(error)))
+            throw error;
+          if (!state.coverageGaps.includes("STRIPE_EMAIL_SEARCH_UNCHECKED"))
+            state.coverageGaps.push("STRIPE_EMAIL_SEARCH_UNCHECKED");
+          await next("");
+        }
+      });
+      await sequence([...customers].toSorted(), async (customer) => {
+        if (!/^cus_[A-Za-z0-9]+$/.test(customer)) {
+          unresolved();
+          return;
+        }
+        const subs = async (cursor: string): Promise<void> => {
+          const params = new URLSearchParams({ customer, status: "all", limit: "100" });
+          if (cursor) params.set("starting_after", cursor);
+          const result = await specific("subscriptions", params);
+          if (result.kind === "unresolved") return;
+          const page = subPage.parse(result.data);
+          for (const sub of page.data) observeSub(sub);
+          if (page.has_more) {
+            const id = page.data.at(-1)?.id;
+            if (!id || id === cursor) refuse("STRIPE_PAGINATION_INVALID");
+            await subs(id);
+          }
+        };
+        const charges = async (cursor: string): Promise<void> => {
+          const erasedAt = Date.parse(identity.rails?.erasureAt ?? "");
+          const since = Math.min(
+            input.asOf - 365 * 86400000,
+            Number.isFinite(erasedAt) ? erasedAt : input.asOf,
+          );
+          const params = new URLSearchParams({
+            customer,
+            limit: "100",
+            "created[gte]": String(Math.floor(since / 1000)),
+            "expand[]": "data.invoice",
+          });
+          if (cursor) params.set("starting_after", cursor);
+          const result = await specific("charges", params);
+          if (result.kind === "unresolved") return;
+          const page = chargePage.parse(result.data);
+          for (const charge of page.data) observeCharge(charge);
+          if (page.has_more) {
+            const id = page.data.at(-1)?.id;
+            if (!id || id === cursor) refuse("STRIPE_PAGINATION_INVALID");
+            await charges(id);
+          }
+        };
+        await subs("");
+        await charges("");
+      });
+    } catch (error) {
+      if (!["HTTP_READ_TIMEOUT", "OPERATION_ABORTED", "IO_ETIMEDOUT"].includes(errorCode(error)))
+        throw error;
+      state.complete = false;
+      state.coverageGaps.push("STRIPE_READ_TIMEOUT");
+    }
+    for (const charge of ledger.matches.get(identity.id) ?? []) observeCharge(charge);
+    if (ledger.state.kind === "unavailable") state.coverageGaps.push("GUEST_CHARGES_UNCHECKED");
+    ledger.knownCustomers.set(identity.id, customers);
+    ledger.customerReadMs.set(identity.id, performance.now() - readStarted);
+    evidence.set(identity.id, state);
+  });
+  return evidence;
+}

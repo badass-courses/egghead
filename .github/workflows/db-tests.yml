@@ -18,6 +18,16 @@ on:
       - "scripts/sql/rails-progress-export*"
       - "apps/web/src/access/**"
       - "scripts/access-delta*"
+      - "scripts/erasure-cb-*"
+      - "packages/core/**"
+      - "apps/web/src/subscriptions/**"
+      - "apps/web/src/workshops/checkout.ts"
+      - "tsconfig.scripts.json"
+      - "tsconfig.base.json"
+      - "scripts/rails-erasure-cb-*.rb"
+      - "scripts/fixtures/erasure-cb/**"
+      - "scripts/sql/erasure-suppression.sql"
+      - "apps/builder-egghead/test/fixtures/live-schema.sql"
       - "scripts/sql/rails-access-*"
       - ".github/workflows/db-tests.yml"
       - "package.json"
@@ -120,6 +130,17 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Access delta (pure and MySQL)
         run: pnpm access:delta:test
+      - name: Rails lockfile Ruby runtime
+        uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4 # v1
+        with:
+          ruby-version: "3.1.3" # Deployed Rails .ruby-version / Gemfile.lock.
+      - name: Verify exact Rails Ruby
+        run: ruby -e 'abort "wrong Ruby" unless RUBY_VERSION == "3.1.3" && RUBY_PATCHLEVEL == 185; puts RUBY_DESCRIPTION'
+      # Reuse this throwaway MySQL instead of paying for another service/job setup.
+      - name: CourseBuilder erasure native CLI and table policies (MySQL)
+        env:
+          ERASURE_MYSQL_FIXTURE_URL: mysql://root:root@127.0.0.1:3306/
+        run: pnpm exec vitest run packages/core/src/erasure-sentinel.test.ts && pnpm erasure:test && pnpm erasure:cb:mysql-test
       - name: Production auth, sender, invite and import wiring (native MySQL)
         env:
           ERASURE_WIRING_MYSQL_URL: mysql://root:root@127.0.0.1:3306/erasure_wiring_test
