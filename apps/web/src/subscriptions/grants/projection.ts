@@ -16,6 +16,7 @@ const details = z.object({
 const invoice = z.object({
   id: z.string(),
   paid: z.boolean(),
+  next_payment_attempt: z.number().int().nonnegative().nullable().optional(),
   status: z.enum(["draft", "open", "paid", "uncollectible", "void"]).nullable(),
   subscription: reference,
   parent: z
@@ -33,16 +34,22 @@ const invoice = z.object({
 });
 
 export type PaidEvidence =
-  | { kind: "paid"; invoiceId: string }
-  | { kind: "pause_waiver"; invoiceId: string; manifestSha256: string }
+  | { kind: "paid"; invoiceId: string; invoiceStatus: "paid" }
+  | {
+      kind: "renewal_in_progress";
+      invoiceId: string;
+      invoiceStatus: "draft" | "open";
+      nextPaymentAttempt: number | null;
+    }
+  | { kind: "pause_waiver"; invoiceId: string; manifestSha256: string; invoiceStatus: "void" }
   | {
       kind: "refused";
       reason:
         | "not_extension_event"
         | "period_missing"
         | "latest_invoice_missing"
-        | "invoice_not_latest"
         | "invoice_not_paid"
+        | "renewal_retries_exhausted"
         | "invoice_subscription_mismatch"
         | "paid_line_does_not_cover_period"
         | "status_ineligible";
@@ -99,9 +106,8 @@ export async function projectFreshGrantEvent(
       if (periodEnd === null) return { kind: "refused", reason: "period_missing" };
       const latest = referenceId(subscriptions.get(id)?.latest_invoice);
       if (!latest) return { kind: "refused", reason: "latest_invoice_missing" };
-      // A previous paid invoice cannot establish payment for a later period.
-      if (event.type.startsWith("invoice.") && event.data.object.id !== latest)
-        return { kind: "refused", reason: "invoice_not_latest" };
+      // Event payload order is not evidence. Inspect the freshly fetched
+      // current invoice even when this delivery concerns an older invoice.
       // Unknown provider shape is retryable, never a completed refusal that
       // permanently loses a valid renewal event after an API-shape change.
       const current = invoice.parse(await stripe.retrieve("invoices", latest));
@@ -130,15 +136,30 @@ export async function projectFreshGrantEvent(
       )
         return {
           kind: "pause_waiver",
+          invoiceStatus: "void",
           invoiceId: latest,
           manifestSha256: pauseWaivers.manifestSha256,
         };
-      if (!current.paid || current.status !== "paid")
+      if (
+        !["draft", "open", "paid"].includes(current.status ?? "") ||
+        (current.status === "paid" && !current.paid)
+      )
         return { kind: "refused", reason: "invoice_not_paid", invoiceStatus: current.status };
       if (linked !== id) return { kind: "refused", reason: "invoice_subscription_mismatch" };
       if (lineEnd < periodEnd)
         return { kind: "refused", reason: "paid_line_does_not_cover_period" };
-      return { kind: "paid", invoiceId: latest };
+      if (current.status === "open" && current.next_payment_attempt === undefined)
+        throw new Error("Fresh invoice retry state missing");
+      if (current.status === "open" && current.next_payment_attempt === null)
+        return { kind: "refused", reason: "renewal_retries_exhausted", invoiceStatus: "open" };
+      if (current.status === "draft" || current.status === "open")
+        return {
+          kind: "renewal_in_progress",
+          invoiceId: latest,
+          invoiceStatus: current.status,
+          nextPaymentAttempt: current.next_payment_attempt ?? null,
+        };
+      return { kind: "paid", invoiceId: latest, invoiceStatus: "paid" };
     },
   };
 }

@@ -5,7 +5,8 @@ import { z } from "zod";
 // one-period caps, not a date window or a general permission to accept voids.
 // Keep customer-specific manifest data private; only its digest belongs here.
 export const APPROVED_PAUSE_WAIVERS_SHA256 =
-  "0a902e18987f236ae535306f33dfdab5a122604d43c8074e2ba6f408b543236b";
+  "6d34976d1df00ae14677f286c21482d234d298b292782d591012b7decd710422";
+export const APPROVED_PAUSE_WAIVER_COUNT = 47;
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const manifestSchema = z
   .object({
@@ -20,12 +21,13 @@ const manifestSchema = z
           })
           .strict(),
       )
-      .length(21),
+      .length(APPROVED_PAUSE_WAIVER_COUNT),
   })
   .strict();
 export type PauseWaiverManifest = z.infer<typeof manifestSchema>;
 export interface PauseWaiverPolicy {
   manifestSha256: string;
+  hasSubscription(id: string): boolean;
   allows(input: {
     invoiceId: string;
     subscriptionId: string;
@@ -57,6 +59,8 @@ export function createPauseWaiverPolicy(manifest: PauseWaiverManifest): PauseWai
   const entries = new Map(manifest.waivers.map((entry) => [entry.invoiceSha256, entry]));
   return {
     manifestSha256: sha256(canonicalPauseWaivers(manifest)),
+    hasSubscription: (id) =>
+      manifest.waivers.some((entry) => entry.subscriptionSha256 === sha256(id)),
     allows: (input) => {
       if (input.subscriptionStatus !== "active" || input.invoiceStatus !== "void") return false;
       const waiver = entries.get(sha256(input.invoiceId));
@@ -78,8 +82,10 @@ export function requireApprovedPauseWaivers(raw: string | undefined): PauseWaive
   const input: unknown = JSON.parse(raw);
   const manifest = manifestSchema.parse(input);
   if (
-    new Set(manifest.waivers.map((row) => row.invoiceSha256)).size !== 21 ||
-    new Set(manifest.waivers.map((row) => row.subscriptionSha256)).size !== 21 ||
+    new Set(manifest.waivers.map((row) => row.invoiceSha256)).size !==
+      APPROVED_PAUSE_WAIVER_COUNT ||
+    new Set(manifest.waivers.map((row) => row.subscriptionSha256)).size !==
+      APPROVED_PAUSE_WAIVER_COUNT ||
     sha256(canonicalPauseWaivers(manifest)) !== APPROVED_PAUSE_WAIVERS_SHA256
   )
     throw new Error("Grant pause waiver manifest not approved");

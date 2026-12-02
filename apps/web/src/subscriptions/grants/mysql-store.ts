@@ -44,7 +44,7 @@ function importedTeam(raw: unknown) {
   return (metadata.quantity ?? 1) > 1 || metadata.bulk === true;
 }
 
-export function grantDatabaseOptions(raw: string, username: string) {
+export function grantDatabaseOptions(raw: string, username: string, database: string) {
   const url = new URL(raw);
   const user = decodeURIComponent(url.username);
   const local = ["localhost", "127.0.0.1"].includes(url.hostname) && url.pathname.endsWith("_test");
@@ -52,6 +52,8 @@ export function grantDatabaseOptions(raw: string, username: string) {
     url.protocol !== "mysql:" ||
     !user ||
     user !== username ||
+    !database ||
+    decodeURIComponent(url.pathname.slice(1)) !== database ||
     (!local && !url.hostname.endsWith(".connect.psdb.cloud"))
   )
     throw new Error("Grant writer database identity not approved");
@@ -66,6 +68,17 @@ export function grantDatabaseOptions(raw: string, username: string) {
   };
 }
 
+export function assertSameGrantDatabase(reader: string, writer: string) {
+  const read = new URL(reader),
+    write = new URL(writer);
+  if (
+    read.hostname !== write.hostname ||
+    (read.port || "3306") !== (write.port || "3306") ||
+    decodeURIComponent(read.pathname) !== decodeURIComponent(write.pathname)
+  )
+    throw new Error("Grant mapping reader and writer database mismatch");
+}
+
 /** Atomic state chart: absent -> transaction(claimed -> locked -> refreshed ->
  * applied -> receipted) -> complete. Crash/failure anywhere in transaction ->
  * absent. Duplicate waits for that transaction, then observes complete. No
@@ -74,9 +87,10 @@ export function grantDatabaseOptions(raw: string, username: string) {
 export function createMysqlGrantStore(
   raw: string,
   username: string,
+  database: string,
   connect?: () => Promise<GrantConnection>,
 ): GrantStore {
-  const options = grantDatabaseOptions(raw, username);
+  const options = grantDatabaseOptions(raw, username, database);
   const connection = connect ?? (() => mysql.createConnection(options));
   return {
     async process(eventId, work) {

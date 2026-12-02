@@ -27,9 +27,8 @@ const explainedReasons = new Set<string>([
   "no_grant_found",
   "deleted_grant",
   "missing_boundary",
-  "past_due_retained",
   "status_ineligible",
-  "cancel_at_period_end",
+  "renewal_retries_exhausted",
   "refund_active_unchanged",
 ]);
 
@@ -106,6 +105,9 @@ export async function replayGrantCopy(input: {
     reason: string;
   }> = [];
   const unjudgedGrants: typeof diffs = [];
+  const approvedPauseTopupProjection: Array<
+    Omit<(typeof diffs)[number], "reason"> & { topupWouldSet: number | null }
+  > = [];
   const observedSecond = Math.floor(input.now / 1000);
   let agreements = 0;
   let unexplained = 0;
@@ -128,6 +130,11 @@ export async function replayGrantCopy(input: {
           railsPeriodEnd: sourceRow?.periodEnd ?? null,
           railsStatus: sourceRow?.status ?? null,
         };
+        if (input.pauseWaivers?.hasSubscription(id))
+          approvedPauseTopupProjection.push({
+            ...comparison,
+            topupWouldSet: sourceRow?.periodEnd ?? null,
+          });
         if (outcome && unjudgedReasons.has(outcome.reason)) {
           unjudgedGrants.push({ ...comparison, reason: outcome.reason });
           continue;
@@ -182,6 +189,7 @@ export async function replayGrantCopy(input: {
     counts,
     differences: diffs,
     unjudgedGrants,
+    approvedPauseTopupProjection,
     noRowRefusals: [...noRows.values()],
     terminalZeroSeatSubscriptions: terminalZeroSeats.size,
     terminalZeroSeatSubscriptionSuffixes: [...terminalZeroSeats].map((id) => id.slice(-6)),

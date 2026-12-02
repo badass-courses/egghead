@@ -20,13 +20,17 @@ const keys = [
   "GRANT_WRITER_DB_APPROVED",
   "GRANT_WRITER_DATABASE_URL",
   "GRANT_WRITER_USERNAME",
+  "GRANT_WRITER_DATABASE_NAME",
+  "EGGHEAD_RUNTIME",
+  "VERCEL_PROJECT_NAME",
+  "VERCEL_PROJECT_PRODUCTION_URL",
   "STRIPE_SHADOW_READ_KEY",
   "STRIPE_GRANT_WEBHOOK_SECRET",
   "GRANT_WRITER_PAUSE_WAIVERS",
 ];
 const unapprovedManifest = JSON.stringify({
   version: 1,
-  waivers: Array.from({ length: 21 }, (_, i) => ({
+  waivers: Array.from({ length: 47 }, (_, i) => ({
     invoiceSha256: i.toString(16).padStart(64, "0"),
     subscriptionSha256: (i + 100).toString(16).padStart(64, "0"),
     periodEnd: 1_900_000_000,
@@ -97,6 +101,8 @@ describe("thin signed imported-grant route", () => {
         GRANT_WRITER_DB_APPROVED: "1",
         GRANT_WRITER_DATABASE_URL: "mysql://writer:synthetic@aws.connect.psdb.cloud/egghead",
         GRANT_WRITER_USERNAME: "writer",
+        GRANT_WRITER_DATABASE_NAME: "egghead",
+        EGGHEAD_RUNTIME: "production",
         STRIPE_SHADOW_READ_KEY: "synthetic",
         STRIPE_GRANT_WEBHOOK_SECRET: "synthetic_grant_secret",
       };

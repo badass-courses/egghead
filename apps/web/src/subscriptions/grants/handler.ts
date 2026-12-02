@@ -13,6 +13,17 @@ import { mapInOrder } from "./in-order";
 import type { GrantOutcome, GrantReceipt, GrantStore } from "./store";
 import type { PauseWaiverPolicy } from "./pause-waivers";
 
+const evidenceKinds = {
+  paid: "stripe_paid_invoice",
+  renewal_in_progress: "renewal_in_progress",
+  pause_waiver: "approved_pause_void",
+} as const;
+const extensionReasons = {
+  paid: "paid_extension",
+  renewal_in_progress: "renewal_in_progress_extension",
+  pause_waiver: "pause_void_extension",
+} as const;
+
 export interface GrantDependencies {
   stripe: ShadowStripeReader;
   store: GrantStore;
@@ -97,7 +108,10 @@ export async function dispatchGrantEvent(raw: unknown, deps: GrantDependencies, 
           ? await fresh.paidEvidence(id, sub.currentPeriodEnd)
           : { kind: "refused", reason: "not_extension_event" };
         await mapInOrder(rows, async (row) => {
-          if ((beneficiaries.get(row.beneficiary) ?? 0) > 1) {
+          if (
+            (beneficiaries.get(row.beneficiary) ?? 0) > 1 &&
+            !terminalGrantEvent(event.data.type, sub.status)
+          ) {
             outcomes.push({
               subscriptionId: id,
               grantId: row.id,
@@ -108,10 +122,7 @@ export async function dispatchGrantEvent(raw: unknown, deps: GrantDependencies, 
             return;
           }
           const before = row.expiresAt;
-          const decision = decide(
-            row,
-            evidence.kind === "paid" || evidence.kind === "pause_waiver",
-          );
+          const decision = decide(row, evidence.kind !== "refused");
           if (decision.action === "update") await transaction.update(row, decision.expiresAt);
           outcomes.push({
             subscriptionId: id,
@@ -119,21 +130,26 @@ export async function dispatchGrantEvent(raw: unknown, deps: GrantDependencies, 
             reason:
               decision.action === "update" &&
               decision.reason === "paid_extension" &&
-              evidence.kind === "pause_waiver"
-                ? "pause_void_extension"
-                : decision.reason,
+              evidence.kind !== "refused"
+                ? extensionReasons[evidence.kind]
+                : evidence.kind === "refused" &&
+                    evidence.reason === "renewal_retries_exhausted" &&
+                    decision.reason === "paid_evidence_missing"
+                  ? "renewal_retries_exhausted"
+                  : decision.reason,
             before,
             ...(evidence.kind === "pause_waiver"
               ? { waiverManifestSha256: evidence.manifestSha256 }
               : {}),
             after: decision.action === "update" ? decision.expiresAt : row.expiresAt,
-            ...(evidence.kind === "paid" || evidence.kind === "pause_waiver"
+            ...(evidence.kind !== "refused"
               ? {
                   evidenceInvoiceId: evidence.invoiceId,
-                  evidenceKind:
-                    evidence.kind === "paid"
-                      ? ("stripe_paid_invoice" as const)
-                      : ("approved_pause_void" as const),
+                  evidenceKind: evidenceKinds[evidence.kind],
+                  invoiceStatus: evidence.invoiceStatus,
+                  ...(evidence.kind === "renewal_in_progress"
+                    ? { nextPaymentAttempt: evidence.nextPaymentAttempt }
+                    : {}),
                 }
               : {
                   evidenceReason: evidence.reason,

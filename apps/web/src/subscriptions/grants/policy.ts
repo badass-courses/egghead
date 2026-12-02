@@ -37,9 +37,7 @@ export type GrantDecision =
         | "unknown_team_roster"
         | "deleted_grant"
         | "missing_boundary"
-        | "past_due_retained"
         | "status_ineligible"
-        | "cancel_at_period_end"
         | "refund_active_unchanged"
         | "paid_evidence_missing"
         | "boundary_unchanged";
@@ -69,7 +67,6 @@ export function decideGrantBoundary(input: {
   }
   if (sub.seats === 0) return { action: "skip", reason: "zero_seat_policy_unknown" };
   if (grant.expiresAt === null) return { action: "skip", reason: "missing_boundary" };
-  if (sub.status === "past_due") return { action: "skip", reason: "past_due_retained" };
   if (
     !accessGranted(
       strictPaidThroughRule.evaluate({
@@ -81,8 +78,6 @@ export function decideGrantBoundary(input: {
   )
     return { action: "skip", reason: "status_ineligible" };
   if (eventType.startsWith("charge.")) return { action: "skip", reason: "refund_active_unchanged" };
-  if (eventType === "customer.subscription.updated" && sub.cancelAtPeriodEnd)
-    return { action: "skip", reason: "cancel_at_period_end" };
   if (sub.roster === "unknown" && !grant.organizationGrant)
     return { action: "skip", reason: "unknown_team_roster" };
   if (sub.currentPeriodEnd === null) return { action: "skip", reason: "missing_boundary" };

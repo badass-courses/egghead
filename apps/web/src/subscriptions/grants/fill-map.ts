@@ -3,7 +3,7 @@ import mysql from "mysql2/promise";
 import { z } from "zod";
 import { planGrantMapping } from "./mapping";
 import { mapInOrder } from "./in-order";
-import { grantDatabaseOptions } from "./mysql-store";
+import { assertSameGrantDatabase, grantDatabaseOptions } from "./mysql-store";
 import { readImportedGrants, readRailsGrantMapping } from "./read-snapshot";
 
 export async function fillGrantMap(env: Record<string, string | undefined>, apply: boolean) {
@@ -24,9 +24,17 @@ export async function fillGrantMap(env: Record<string, string | undefined>, appl
   if (!apply) return { mode: "dry-run", ...plan.counts, inserted: 0 };
   const writer = env["GRANT_MAP_PROVISION_DATABASE_URL"];
   const username = env["GRANT_MAP_PROVISION_USERNAME"];
-  if (env["GRANT_MAP_APPLY_APPROVED"] !== "1" || !writer || !username || plan.counts.duplicates)
+  const database = env["GRANT_MAP_PROVISION_DATABASE_NAME"];
+  if (
+    env["GRANT_MAP_APPLY_APPROVED"] !== "1" ||
+    !writer ||
+    !username ||
+    !database ||
+    plan.counts.duplicates
+  )
     throw new Error("Mapping fill not approved or duplicate identities exist");
-  const db = await mysql.createConnection(grantDatabaseOptions(writer, username));
+  assertSameGrantDatabase(reader, writer);
+  const db = await mysql.createConnection(grantDatabaseOptions(writer, username, database));
   try {
     await db.beginTransaction();
     try {

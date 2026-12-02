@@ -10,11 +10,14 @@ export type GrantOutcome = {
     | "map_ambiguous"
     | "no_grant_found"
     | "grant_ambiguous"
-    | "pause_void_extension";
+    | "pause_void_extension"
+    | "renewal_in_progress_extension"
+    | "renewal_retries_exhausted";
   before?: number | null;
   after?: number | null;
   evidenceInvoiceId?: string;
-  evidenceKind?: "stripe_paid_invoice" | "approved_pause_void";
+  evidenceKind?: "stripe_paid_invoice" | "renewal_in_progress" | "approved_pause_void";
+  nextPaymentAttempt?: number | null;
   waiverManifestSha256?: string;
   evidenceReason?: Extract<PaidEvidence, { kind: "refused" }>["reason"];
   invoiceStatus?: Exclude<Extract<PaidEvidence, { kind: "refused" }>["invoiceStatus"], undefined>;

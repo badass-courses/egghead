@@ -1,7 +1,14 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+beforeEach(() => {
+  vi.stubEnv("EGGHEAD_RUNTIME", "production");
+  vi.stubEnv("VERCEL_PROJECT_NAME", undefined);
+  vi.stubEnv("VERCEL_PROJECT_PRODUCTION_URL", undefined);
+});
+afterEach(() => vi.unstubAllEnvs());
 import {
   createMysqlGrantStore,
   grantDatabaseOptions,
+  assertSameGrantDatabase,
   type GrantConnection,
 } from "../grants/mysql-store";
 import { grantDependencies } from "../grants/configuration";
@@ -9,7 +16,11 @@ import { handleGrantRequest } from "../grants/handler";
 import { createShadowStripeReader } from "../shadow/stripe-reader";
 import { createHmac } from "node:crypto";
 import * as pauseManifestModule from "../grants/pause-waivers";
-const noPauseWaivers = { manifestSha256: "0".repeat(64), allows: () => false };
+const noPauseWaivers = {
+  manifestSha256: "0".repeat(64),
+  hasSubscription: () => false,
+  allows: () => false,
+};
 import type { GrantReceipt } from "../grants/store";
 
 const receipt: GrantReceipt = {
@@ -67,6 +78,7 @@ function setup() {
   const store = createMysqlGrantStore(
     "mysql://writer:synthetic@localhost/grants_test",
     "writer",
+    "grants_test",
     async () => db,
   );
   return { store, db, execute, calls };
@@ -226,6 +238,7 @@ describe("grant SQL transaction and credential boundary", () => {
         GRANT_WRITER_DB_APPROVED: "1",
         GRANT_WRITER_DATABASE_URL: "mysql://writer:synthetic@aws.connect.psdb.cloud/egghead",
         GRANT_WRITER_USERNAME: "writer",
+        GRANT_WRITER_DATABASE_NAME: "egghead",
         STRIPE_SHADOW_READ_KEY: "synthetic",
       });
       await expect(deps.stripe.retrieve("subscriptions", "sub_synthetic")).rejects.toThrow(
@@ -270,6 +283,7 @@ describe("grant SQL transaction and credential boundary", () => {
           GRANT_WRITER_DB_APPROVED: "1",
           GRANT_WRITER_DATABASE_URL: "mysql://writer:synthetic@aws.connect.psdb.cloud/egghead",
           GRANT_WRITER_USERNAME: "writer",
+          GRANT_WRITER_DATABASE_NAME: "egghead",
           STRIPE_SHADOW_READ_KEY: "synthetic",
           GRANT_WRITER_PAUSE_WAIVERS: "synthetic_approved_manifest",
         }),
@@ -286,6 +300,7 @@ describe("grant SQL transaction and credential boundary", () => {
       GRANT_WRITER_DB_APPROVED: "1",
       GRANT_WRITER_DATABASE_URL: "mysql://writer:synthetic@aws.connect.psdb.cloud/egghead",
       GRANT_WRITER_USERNAME: "writer",
+      GRANT_WRITER_DATABASE_NAME: "egghead",
       STRIPE_SHADOW_READ_KEY: "synthetic",
     };
     expect(() => grantDependencies(env)).toThrow("manifest missing");
@@ -356,6 +371,7 @@ describe("grant SQL transaction and credential boundary", () => {
       grantDatabaseOptions(
         "mysql://writer:synthetic@aws.connect.psdb.cloud/egghead?sslaccept=strict&ssl=true",
         "writer",
+        "egghead",
       ),
     ).toMatchObject({
       timezone: "Z",
@@ -363,10 +379,63 @@ describe("grant SQL transaction and credential boundary", () => {
       multipleStatements: false,
     });
     expect(() =>
-      grantDatabaseOptions("mysql://reader:synthetic@aws.connect.psdb.cloud/egghead", "writer"),
+      grantDatabaseOptions(
+        "mysql://reader:synthetic@aws.connect.psdb.cloud/egghead",
+        "writer",
+        "egghead",
+      ),
     ).toThrow();
     expect(() =>
-      grantDatabaseOptions("mysql://writer:synthetic@localhost/production", "writer"),
+      grantDatabaseOptions("mysql://writer:synthetic@localhost/production", "writer", "production"),
+    ).toThrow();
+  });
+  it("refuses beta production deployments even with the other production inputs", () => {
+    vi.stubEnv("VERCEL_PROJECT_NAME", "beta-egghead");
+    const manifest = vi
+      .spyOn(pauseManifestModule, "requireApprovedPauseWaivers")
+      .mockReturnValue(noPauseWaivers);
+    try {
+      expect(() =>
+        grantDependencies({
+          VERCEL_ENV: "production",
+          EGGHEAD_GRANT_WRITER_ENABLED: "1",
+          GRANT_WRITER_DB_APPROVED: "1",
+          GRANT_WRITER_DATABASE_URL: "mysql://writer:synthetic@aws.connect.psdb.cloud/egghead",
+          GRANT_WRITER_USERNAME: "writer",
+          GRANT_WRITER_DATABASE_NAME: "egghead",
+          STRIPE_SHADOW_READ_KEY: "synthetic",
+        }),
+      ).toThrow();
+      expect(manifest).not.toHaveBeenCalled();
+    } finally {
+      manifest.mockRestore();
+    }
+  });
+  it("independently pins the database and rejects a mismatched map reader/writer", () => {
+    expect(() =>
+      grantDatabaseOptions(
+        "mysql://writer:synthetic@aws.connect.psdb.cloud/other",
+        "writer",
+        "egghead",
+      ),
+    ).toThrow();
+    expect(() =>
+      assertSameGrantDatabase(
+        "mysql://reader:synthetic@aws.connect.psdb.cloud/egghead",
+        "mysql://writer:synthetic@aws.connect.psdb.cloud/egghead",
+      ),
+    ).not.toThrow();
+    expect(() =>
+      assertSameGrantDatabase(
+        "mysql://reader:synthetic@aws.connect.psdb.cloud/beta",
+        "mysql://writer:synthetic@aws.connect.psdb.cloud/egghead",
+      ),
+    ).toThrow();
+    expect(() =>
+      assertSameGrantDatabase(
+        "mysql://reader:synthetic@beta.connect.psdb.cloud/egghead",
+        "mysql://writer:synthetic@aws.connect.psdb.cloud/egghead",
+      ),
     ).toThrow();
   });
   it("configuration never falls back to content/admin/auth credentials and remains lazy/off", () => {
