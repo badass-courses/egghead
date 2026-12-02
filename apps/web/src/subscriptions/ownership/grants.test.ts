@@ -762,6 +762,50 @@ describe("claims, fresh state and refusals", () => {
     },
   );
   it.each([
+    { index: 47, duration: 365 * 86400 },
+    { index: 48, duration: 30 * 86400 },
+  ])(
+    "each additional approved entry extends exactly its single reviewed period ($index)",
+    async ({ index, duration }) => {
+      const period = now + duration;
+      const fixture = setup({ current_period_end: period });
+      fixture.state.invoicePaid = false;
+      fixture.state.voidInvoice = true;
+      fixture.state.invoiceEnd = period;
+      fixture.deps.pauseWaivers = createPauseWaiverPolicy({
+        version: 1,
+        waivers: Array.from({ length: 49 }, (_, position) => ({
+          invoiceSha256: syntheticHash(
+            position === index ? "in_synthetic" : `in_other_synthetic_${position}`,
+          ),
+          subscriptionSha256: syntheticHash(
+            position === index ? "sub_synthetic" : `sub_other_synthetic_${position}`,
+          ),
+          periodEnd: period,
+        })),
+      });
+      const result = await dispatchGrantEvent(
+        event("customer.subscription.updated"),
+        fixture.deps,
+        now * 1000,
+      );
+      expect(fixture.store.grants.get("grant_synthetic")?.expiresAt).toBe(period);
+      expect(result.status === "complete" && result.receipt.outcomes[0]).toMatchObject({
+        reason: "pause_void_extension",
+        evidenceKind: "approved_pause_void",
+        after: period,
+      });
+      fixture.state.subscription.current_period_end = period + duration;
+      fixture.state.invoiceEnd = period + duration;
+      await dispatchGrantEvent(
+        event("invoice.paid", `evt_next_synthetic_${index}`),
+        fixture.deps,
+        now * 1000,
+      );
+      expect(fixture.store.grants.get("grant_synthetic")?.expiresAt).toBe(period);
+    },
+  );
+  it.each([
     { approvedInvoice: "in_other_synthetic", period: end },
     { approvedInvoice: "in_synthetic", period: end - 1 },
   ])(
