@@ -1,4 +1,6 @@
 import type { Metadata } from "next";
+import { EMPTY_STATIC_PARAM, withStaticParamFallback } from "../../../content/static-params";
+import { slugParamOrNotFound } from "../../../routing/slug-param";
 import { notFound, permanentRedirect } from "next/navigation";
 
 import { getLessonBySlug, getLessonStaticParams } from "../../../content/lesson";
@@ -11,11 +13,11 @@ type LessonPageProps = {
 
 async function lessonSlugFromParams(params: LessonPageProps["params"]) {
   const resolved = await params;
-  return decodeURIComponent(resolved.slug);
+  return slugParamOrNotFound(resolved.slug);
 }
 
-export function generateStaticParams() {
-  return getLessonStaticParams();
+export async function generateStaticParams() {
+  return withStaticParamFallback(await getLessonStaticParams(), { slug: EMPTY_STATIC_PARAM });
 }
 
 export async function generateMetadata({ params }: LessonPageProps): Promise<Metadata> {

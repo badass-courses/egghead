@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { EMPTY_STATIC_PARAM, withStaticParamFallback } from "../../content/static-params";
 import { notFound, permanentRedirect } from "next/navigation";
 
 import { getCourseBySlug, getCourseStaticParams } from "../../content/course";
@@ -49,12 +50,10 @@ export async function generateStaticParams() {
     getPublicContentStaticParams([...STANDALONE_PUBLIC_CONTENT_FAMILIES]),
   ]);
 
-  return uniqueStaticParams([
-    ...courses,
-    ...podcastShows,
-    ...standaloneLessons,
-    ...publicResources,
-  ]);
+  return withStaticParamFallback(
+    uniqueStaticParams([...courses, ...podcastShows, ...standaloneLessons, ...publicResources]),
+    { slug: EMPTY_STATIC_PARAM },
+  );
 }
 
 export async function generateMetadata({ params }: RootContentPageProps): Promise<Metadata> {

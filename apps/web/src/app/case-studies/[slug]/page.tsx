@@ -1,4 +1,6 @@
 import type { Metadata } from "next";
+import { EMPTY_STATIC_PARAM, withStaticParamFallback } from "../../../content/static-params";
+import { slugParamOrNotFound } from "../../../routing/slug-param";
 
 import { getPublicContentStaticParams } from "../../../content/public-resource";
 import { getPublicContentMetadata, renderPublicContentRoute } from "../../../content/public-route";
@@ -11,11 +13,13 @@ type CaseStudyPageProps = {
 
 async function slugFromParams(params: CaseStudyPageProps["params"]) {
   const resolved = await params;
-  return decodeURIComponent(resolved.slug);
+  return slugParamOrNotFound(resolved.slug);
 }
 
-export function generateStaticParams() {
-  return getPublicContentStaticParams(["case-study"]);
+export async function generateStaticParams() {
+  return withStaticParamFallback(await getPublicContentStaticParams(["case-study"]), {
+    slug: EMPTY_STATIC_PARAM,
+  });
 }
 
 export async function generateMetadata({ params }: CaseStudyPageProps): Promise<Metadata> {

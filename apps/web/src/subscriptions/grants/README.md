@@ -146,6 +146,23 @@ pnpm exec tsx --test apps/web/src/subscriptions/grants/mysql.integration.ts
 
 It executes the real migration/store SQL: claim, map, FOR UPDATE, UTC date update, receipt, concurrent duplicate, two events sharing a row, rollback after UPDATE, lock timeout → HTTP503, and catch-up through the real store. This is explicit-only, not a skipped unit test. Local MySQL does not prove Vitess query-hint behavior; a separately approved PlanetScale dev-branch smoke/readback remains a cutover item.
 
+## PlanetScale dev-branch synthetic smoke
+
+This is a separate explicit operator entry point, not the local schema-creating suite:
+
+```sh
+GRANT_PS_SMOKE_APPROVED=1 GRANT_PS_SMOKE_BRANCH=<approved-dev-branch> \
+  pnpm exec tsx apps/web/src/subscriptions/grants/mysql.planetscale-smoke.ts
+```
+
+Inject `GRANT_PS_SMOKE_DATABASE_URL`, `GRANT_PS_SMOKE_USERNAME` and `GRANT_PS_SMOKE_DATABASE_NAME` from dedicated dev custody. Never put their values in arguments, output or committed files. The custodian must independently attest the password's provider-side branch association and username/database pins. A hostname, database path or operator-supplied branch label alone cannot prove branch identity. The credential reaches the whole branch, not just four tables; no main/production credential fallback is allowed.
+
+The runner accepts verified PlanetScale TLS on the normal MySQL port, an explicitly approved non-production branch name, and matching independent username/database pins. It requires the existing entitlement schema and mirror migration already applied. Before any write, it refuses if any entitlement, map, claim or receipt row already exists. There is no schema DDL in this entry point. It creates only one synthetic imported entitlement/map pair and its own uniquely prefixed event rows. All provider responses and signing material are synthetic; it makes no Stripe call and never activates the app writer.
+
+Lifecycle sketch: `validated --empty existing schema--> registered map --insert--> registered entitlement --insert--> cases --pass/fail--> exact-key cleanup --readback--> done/failed`. A failed guard closes without writes. Insert intent is registered before sending, so lost acknowledgements still trigger scoped cleanup. Failures after seeding always attempt cleanup. It prints a synthetic run reference and PASS/FAIL for each case and cleanup; any failed case exits nonzero. Cleanup binds exact generated identifiers plus source identity, never wildcard or whole-table deletes. Preserve the run reference if cleanup fails; have the custodian retain the dev credential until those exact rows are reconciled.
+
+Cases execute the real store/dispatcher: claim and receipt atomicity, actual Vitess `FOR UPDATE` query hints, UTC date readback, concurrent duplicate claims, two events sharing one row, rollback after update and retry, real provider lock timeout returning HTTP 503 without partial receipt, and catch-up apply/duplicate rerun. The timeout must complete within ten seconds; unsupported/ineffective hints fail rather than relaxing the production SQL. Local tests cannot establish this Vitess behavior. Revoke the dedicated dev credential and remove its custody references after clean completion. Production schema/map fill, endpoint settings, webhook signing, deployment and flag activation remain separate authorized steps.
+
 ## Recorded replay proof
 
 ```sh
