@@ -1,0 +1,129 @@
+{
+  "description": "Expected cohort activity, not delivery history. 16 effective days, about 8.4 a day, minimum 6 excluding the partial boundary day (November 16 has one remaining cohort). Current Rails snapshot evaluated for each trailing notice day; rolled-forward periods do not reconstruct historical sends.",
+  "windowStart": "2026-11-02",
+  "windowEnd": "2026-12-01",
+  "days": 30,
+  "total": 135,
+  "counts": [
+    {
+      "noticeDay": "2026-11-02",
+      "eligibleCount": 0
+    },
+    {
+      "noticeDay": "2026-11-03",
+      "eligibleCount": 0
+    },
+    {
+      "noticeDay": "2026-11-04",
+      "eligibleCount": 0
+    },
+    {
+      "noticeDay": "2026-11-05",
+      "eligibleCount": 0
+    },
+    {
+      "noticeDay": "2026-11-06",
+      "eligibleCount": 0
+    },
+    {
+      "noticeDay": "2026-11-07",
+      "eligibleCount": 0
+    },
+    {
+      "noticeDay": "2026-11-08",
+      "eligibleCount": 0
+    },
+    {
+      "noticeDay": "2026-11-09",
+      "eligibleCount": 0
+    },
+    {
+      "noticeDay": "2026-11-10",
+      "eligibleCount": 0
+    },
+    {
+      "noticeDay": "2026-11-11",
+      "eligibleCount": 0
+    },
+    {
+      "noticeDay": "2026-11-12",
+      "eligibleCount": 0
+    },
+    {
+      "noticeDay": "2026-11-13",
+      "eligibleCount": 0
+    },
+    {
+      "noticeDay": "2026-11-14",
+      "eligibleCount": 0
+    },
+    {
+      "noticeDay": "2026-11-15",
+      "eligibleCount": 0
+    },
+    {
+      "noticeDay": "2026-11-16",
+      "eligibleCount": 1
+    },
+    {
+      "noticeDay": "2026-11-17",
+      "eligibleCount": 12
+    },
+    {
+      "noticeDay": "2026-11-18",
+      "eligibleCount": 6
+    },
+    {
+      "noticeDay": "2026-11-19",
+      "eligibleCount": 8
+    },
+    {
+      "noticeDay": "2026-11-20",
+      "eligibleCount": 12
+    },
+    {
+      "noticeDay": "2026-11-21",
+      "eligibleCount": 12
+    },
+    {
+      "noticeDay": "2026-11-22",
+      "eligibleCount": 9
+    },
+    {
+      "noticeDay": "2026-11-23",
+      "eligibleCount": 8
+    },
+    {
+      "noticeDay": "2026-11-24",
+      "eligibleCount": 6
+    },
+    {
+      "noticeDay": "2026-11-25",
+      "eligibleCount": 7
+    },
+    {
+      "noticeDay": "2026-11-26",
+      "eligibleCount": 10
+    },
+    {
+      "noticeDay": "2026-11-27",
+      "eligibleCount": 6
+    },
+    {
+      "noticeDay": "2026-11-28",
+      "eligibleCount": 7
+    },
+    {
+      "noticeDay": "2026-11-29",
+      "eligibleCount": 9
+    },
+    {
+      "noticeDay": "2026-11-30",
+      "eligibleCount": 9
+    },
+    {
+      "noticeDay": "2026-12-01",
+      "eligibleCount": 13
+    }
+  ]
+}

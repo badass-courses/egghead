@@ -1,0 +1,122 @@
+import { z } from "zod";
+import { FixedMessageError } from "../alerts";
+import type { RenewalJournal, TerminalState } from "./journal";
+import { renewalCandidate, type RenewalCandidate } from "./policy";
+import type { RenewalRecipient } from "./recipient";
+import type { TenantCatalogue } from "../shadow/tenant";
+
+const customer = z.object({
+  id: z.string(),
+  deleted: z.boolean().optional(),
+  metadata: z.record(z.string(), z.string()).optional(),
+});
+export interface RenewalDeps {
+  enabled(): boolean;
+  subscriptions(day: string): Promise<unknown[]>;
+  retrieveSubscription(id: string): Promise<unknown>;
+  retrieveCustomer(id: string): Promise<unknown>;
+  recipient(id: string, customerId: string): Promise<RenewalRecipient | null>;
+  journal: RenewalJournal;
+  send(
+    recipient: RenewalRecipient,
+    candidate: RenewalCandidate,
+  ): Promise<{ status: Exclude<TerminalState, "ambiguous"> }>;
+  log(record: { name: string; suffix: string; status: string }): void;
+  catalogue?: TenantCatalogue;
+}
+export async function renewalCandidates(
+  deps: Pick<RenewalDeps, "subscriptions" | "catalogue">,
+  day: string,
+) {
+  const rows = await deps.subscriptions(day);
+  const candidates = rows.map((raw) => renewalCandidate(raw, day, deps.catalogue));
+  return [
+    ...new Map(
+      candidates.filter((value) => value !== null).map((value) => [value.subscriptionId, value]),
+    ).values(),
+  ];
+}
+export function reportRenewalOutcome(
+  deps: Pick<RenewalDeps, "log">,
+  planned: RenewalCandidate,
+  status: string,
+) {
+  const suffix = planned.subscriptionId.slice(-8);
+  deps.log({ name: "subscription.renewal", suffix, status });
+  return status;
+}
+function existingOutcome(state: string | null) {
+  if (state === "claimed") return "stuck-claimed";
+  if (state === "provider-error" || state === "rejected") return state;
+  return state === "ambiguous" || state === null ? "ambiguous" : "duplicate";
+}
+export async function attemptRenewal(deps: RenewalDeps, planned: RenewalCandidate, day: string) {
+  try {
+    return await attemptRenewalChecked(deps, planned, day);
+  } catch {
+    // Permit step retries before a known outcome; the batch catches the final
+    // failure and records failed without preventing subsequent subscriptions.
+    throw new FixedMessageError("Renewal attempt unavailable");
+  }
+}
+async function attemptRenewalChecked(deps: RenewalDeps, planned: RenewalCandidate, day: string) {
+  if (!deps.enabled()) return "disabled";
+  const report = (status: string) => reportRenewalOutcome(deps, planned, status);
+  // Catch-up only retries absent rows; every existing claim is permanent.
+  const existing = await deps.journal.state(planned);
+  if (existing !== null) return report(existingOutcome(existing));
+  const nearby = await deps.journal.nearby(planned);
+  if (nearby !== null)
+    return report(nearby === "sent" ? "period-duplicate" : existingOutcome(nearby));
+  // Fresh reads within the send step, never a memoized customer/email snapshot.
+  const actual = renewalCandidate(
+    await deps.retrieveSubscription(planned.subscriptionId),
+    day,
+    deps.catalogue,
+  );
+  if (
+    !actual ||
+    actual.subscriptionId !== planned.subscriptionId ||
+    actual.periodEnd !== planned.periodEnd ||
+    actual.customerId !== planned.customerId
+  )
+    return report("changed");
+  const rawCustomer = customer.safeParse(await deps.retrieveCustomer(actual.customerId));
+  if (
+    !rawCustomer.success ||
+    rawCustomer.data.id !== actual.customerId ||
+    rawCustomer.data.deleted ||
+    (rawCustomer.data.metadata?.["site"] &&
+      !["egghead", "egghead.io"].includes(rawCustomer.data.metadata["site"]))
+  )
+    return report("owner-mismatch");
+  const recipient = await deps.recipient(actual.subscriptionId, actual.customerId);
+  if (!recipient) return report("owner-mismatch");
+  if (!(await deps.journal.claim(actual))) {
+    const state = await deps.journal.state(actual);
+    const neighbor = state === null ? await deps.journal.nearby(actual) : null;
+    const status =
+      state !== null
+        ? existingOutcome(state)
+        : neighbor === "sent"
+          ? "period-duplicate"
+          : existingOutcome(neighbor);
+    report(status);
+    return status;
+  }
+  let outcome: TerminalState;
+  try {
+    outcome = (await deps.send(recipient, actual)).status;
+  } catch {
+    // Any network failure may have accepted mail. Never retry this subscription/period.
+    outcome = "ambiguous";
+  }
+  try {
+    await deps.journal.complete(actual, outcome);
+  } catch {
+    // A persisted claimed row is also an operator-visible ambiguous outcome.
+    outcome = "ambiguous";
+  }
+  report(outcome);
+  return outcome;
+}

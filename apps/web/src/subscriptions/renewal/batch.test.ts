@@ -1,0 +1,282 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { emitRenewalReport, runRenewalBatch, type RenewalBatchInput } from "./batch";
+import { attemptRenewal, renewalCandidates, type RenewalDeps } from "./handler";
+import { chicagoDayOffset, renewalRunDays } from "./policy";
+import type { JournalState, RenewalJournal } from "./journal";
+
+afterEach(() => vi.restoreAllMocks());
+const day = "2026-03-08";
+const key = (value: { subscriptionId: string; periodEnd: number }) =>
+  `${value.subscriptionId}:${value.periodEnd}`;
+function fixture() {
+  const states = new Map<string, JournalState>();
+  const rows = ["sub_synthetic_flaky", "sub_synthetic_healthy"].map((id) => ({
+    id,
+    customer: "cus_synthetic",
+    created: 100,
+    status: "active",
+    cancel_at_period_end: false,
+    current_period_end: Date.parse("2026-03-23T05:00:00Z") / 1000,
+    metadata: {},
+    items: {
+      data: [
+        {
+          price: {
+            id: "price_synthetic",
+            product: "prod_synthetic",
+            recurring: { interval: "year", interval_count: 1 },
+          },
+        },
+      ],
+    },
+  }));
+  const journal: RenewalJournal = {
+    state: async (value) => states.get(key(value)) ?? null,
+    nearby: async () => null,
+    claim: async (value) => {
+      if (states.has(key(value))) return false;
+      states.set(key(value), "claimed");
+      return true;
+    },
+    complete: async (value, state) => {
+      states.set(key(value), state);
+    },
+    unresolved: async () =>
+      [...states].flatMap(([id, state]) =>
+        state === "claimed" || state === "ambiguous"
+          ? [{ suffix: id.split(":")[0]?.slice(-8) ?? "", state }]
+          : [],
+      ),
+  };
+  const broken = new Set(["sub_synthetic_flaky"]);
+  const send = vi.fn(async () => ({ status: "sent" as const }));
+  const deps: RenewalDeps = {
+    enabled: () => true,
+    subscriptions: async () => rows,
+    retrieveSubscription: async (id) => {
+      if (broken.has(id)) throw new Error("private database details");
+      return rows.find((row) => row.id === id);
+    },
+    retrieveCustomer: async () => ({ id: "cus_synthetic" }),
+    recipient: async () => ({
+      userId: "owner",
+      legacyUserId: null,
+      email: "owner@example.invalid",
+      firstName: "Owner",
+    }),
+    journal,
+    send,
+    log: vi.fn(),
+    catalogue: { products: ["prod_synthetic"], prices: [] },
+  };
+  const input: RenewalBatchInput = {
+    firstDay: "2026-01-01",
+    baselineTotal: 0,
+    enabled: () => deps.enabled(),
+    discover: (window) => renewalCandidates(deps, window),
+    attempt: (candidate, window) => attemptRenewal(deps, candidate, window),
+    backlog: () => journal.unresolved(),
+  };
+  return {
+    run: (today: string) => runRenewalBatch({ ...input, day: today }),
+    input,
+    deps,
+    broken,
+    send,
+    states,
+  };
+}
+describe("isolated collection, not replayed emission", () => {
+  it.each([1, 2])(
+    "pre-claim failure does not strand later notices and catches up %i calendar days later",
+    async (late) => {
+      const alerts = vi.spyOn(console, "error").mockImplementation(() => {});
+      vi.spyOn(console, "info").mockImplementation(() => {});
+      const { run, broken, send } = fixture();
+      const first = await run(day);
+      expect(first).toMatchObject({ counts: { failed: 1, sent: 1 } });
+      expect(alerts).not.toHaveBeenCalled();
+      emitRenewalReport(first);
+      expect(send).toHaveBeenCalledTimes(1);
+      broken.clear();
+      expect(await run(chicagoDayOffset(day, late))).toMatchObject({
+        counts: { sent: 1, duplicate: 1 },
+      });
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(await run(chicagoDayOffset(day, late))).toMatchObject({ counts: { duplicate: 2 } });
+      expect(send).toHaveBeenCalledTimes(2);
+      const logged = JSON.stringify(alerts.mock.calls);
+      expect(logged).toContain("[egghead-subscriptions] alert=renewal-failed");
+      for (const privateValue of [
+        "sub_synthetic_flaky",
+        "private database details",
+        "owner@example.invalid",
+      ])
+        expect(logged).not.toContain(privateValue);
+    },
+  );
+  it("opens the provider circuit after one failure, leaves later rows unclaimed, and catches up after explicit recovery", async () => {
+    const { input, deps, broken, states } = fixture();
+    broken.clear();
+    let ready = false;
+    const provider = vi.fn(async () => ({
+      status: ready ? ("sent" as const) : ("provider-error" as const),
+    }));
+    deps.send = provider;
+    const discover = vi.fn((window: string) => input.discover(window));
+    const run = (today: string) => runRenewalBatch({ ...input, day: today, discover });
+    expect(await run(day)).toMatchObject({
+      providerCircuit: "open",
+      counts: { "provider-error": 1, "provider-deferred": 1 },
+    });
+    expect(discover.mock.calls).toEqual([[day]]);
+    expect(states.size).toBe(1);
+    expect([...states.values()]).toEqual(["provider-error"]);
+    expect(provider).toHaveBeenCalledTimes(1);
+    // Replay/persisted failure also opens the circuit, without another provider call.
+    expect(await run(day)).toMatchObject({ providerCircuit: "open" });
+    expect(provider).toHaveBeenCalledTimes(1);
+    expect(states.size).toBe(1);
+    ready = true;
+    const failedKey = [...states.keys()][0];
+    if (!failedKey) throw new Error("Missing recovery fixture");
+    states.delete(failedKey); // Explicit operator reset, never automatic reclaim.
+    expect(await run(chicagoDayOffset(day, 1))).toMatchObject({
+      providerCircuit: "closed",
+      counts: { sent: 2 },
+    });
+    expect(provider).toHaveBeenCalledTimes(3);
+    expect([...states.values()]).toEqual(["sent", "sent"]);
+  });
+  it.each([0, 1, 2])(
+    "discovery count %i warns below two without blocking a one-candidate day",
+    async (size) => {
+      const { input, deps } = fixture();
+      const candidates = (await renewalCandidates(deps, day)).slice(0, size);
+      const output = await runRenewalBatch({
+        ...input,
+        day,
+        firstDay: day,
+        baselineTotal: 135,
+        discover: async () => candidates,
+        attempt: async () => "sent",
+      });
+      expect(output.alerts.filter((alert) => alert.code === "renewal-low-count")).toEqual(
+        size < 2 ? [{ code: "renewal-low-count", level: "warning", day }] : [],
+      );
+      expect(output.activationBlocked).toBe(size === 0);
+    },
+  );
+  it("uses previous Chicago calendar days across DST and year boundaries", () => {
+    expect(renewalRunDays("2026-03-09")).toEqual(["2026-03-09", "2026-03-08", "2026-03-07"]);
+    expect(renewalRunDays("2026-11-02")).toEqual(["2026-11-02", "2026-11-01", "2026-10-31"]);
+    expect(renewalRunDays("2027-01-01")).toEqual(["2027-01-01", "2026-12-31", "2026-12-30"]);
+  });
+  it("cutover watermark excludes Rails-owned days and queues a lower-level early warning", async () => {
+    const { input } = fixture();
+    const discover = vi.fn(async () => []);
+    const backlog = vi.fn(async () => []);
+    await runRenewalBatch({ ...input, firstDay: day, day, discover, backlog });
+    expect(discover.mock.calls).toEqual([[day]]);
+    discover.mockClear();
+    backlog.mockClear();
+    const early = await runRenewalBatch({
+      ...input,
+      firstDay: day,
+      day: chicagoDayOffset(day, -1),
+      discover,
+      backlog,
+    });
+    expect(early).toMatchObject({
+      status: "before-cutover",
+      alerts: [{ code: "renewal-before-cutover", level: "warning" }],
+    });
+    expect(discover).not.toHaveBeenCalled();
+    expect(backlog).not.toHaveBeenCalled();
+  });
+  it("default off performs no reads and queues no alert", async () => {
+    const { input } = fixture();
+    const never = vi.fn(async () => {
+      throw new Error("must not run");
+    });
+    expect(
+      await runRenewalBatch({
+        ...input,
+        day,
+        enabled: () => false,
+        discover: never,
+        attempt: never,
+        backlog: never,
+      }),
+    ).toMatchObject({ status: "disabled", alerts: [] });
+    expect(never).not.toHaveBeenCalled();
+  });
+  it("final step/discovery failures are collected without aborting other work", async () => {
+    const { input, deps, broken } = fixture();
+    broken.clear();
+    const output = await runRenewalBatch({
+      ...input,
+      day,
+      discover: async (window) => {
+        if (window === chicagoDayOffset(day, -1)) throw new Error("private");
+        return renewalCandidates(deps, window);
+      },
+      attempt: async (candidate) => {
+        if (candidate.subscriptionId.endsWith("flaky")) throw new Error("private final failure");
+        return "sent";
+      },
+    });
+    expect(output).toMatchObject({ counts: { failed: 2, sent: 1 } });
+    expect(output.alerts.map((alert) => alert.code).toSorted()).toEqual([
+      "renewal-discovery-failed",
+      "renewal-failed",
+    ]);
+    expect(JSON.stringify(output)).not.toContain("private");
+  });
+  it("old ambiguous/stuck rows stay visible, and duplicate alerts collapse by suffix", async () => {
+    const { input, broken } = fixture();
+    broken.clear();
+    const output = await runRenewalBatch({
+      ...input,
+      day,
+      attempt: async () => "ambiguous",
+      backlog: async () => [
+        { suffix: "ic_flaky", state: "ambiguous" },
+        { suffix: "oldclaim", state: "claimed" },
+      ],
+    });
+    expect(output).toMatchObject({ unresolved: { ambiguous: 1, stuckClaimed: 1, scanFailed: 0 } });
+    expect(output.alerts.filter((alert) => alert.suffix === "ic_flaky")).toHaveLength(1);
+    expect(
+      output.alerts.some(
+        (alert) => alert.code === "renewal-stuck-claimed" && alert.suffix === "oldclaim",
+      ),
+    ).toBe(true);
+  });
+  it("an unavailable journal scan is not a healthy empty backlog", async () => {
+    const { input } = fixture();
+    const output = await runRenewalBatch({
+      ...input,
+      day,
+      discover: async () => [],
+      backlog: async () => {
+        throw new Error("private");
+      },
+    });
+    expect(output).toMatchObject({
+      unresolved: { scanFailed: 1 },
+      alerts: [{ code: "renewal-journal-scan-failed", level: "error" }],
+    });
+    expect(JSON.stringify(output)).not.toContain("private");
+  });
+  it("owner mismatches count and list suffixes and block activation", async () => {
+    const { input } = fixture();
+    const output = await runRenewalBatch({ ...input, day, attempt: async () => "owner-mismatch" });
+    expect(output).toMatchObject({ counts: { "owner-mismatch": 2 }, activationBlocked: true });
+    expect(output.ownerMismatches).toEqual(["ic_flaky", "_healthy"]);
+    expect(output.alerts.filter((alert) => alert.code === "renewal-owner-mismatch")).toHaveLength(
+      2,
+    );
+    expect(JSON.stringify(output)).not.toContain("sub_synthetic");
+  });
+});
