@@ -92,7 +92,11 @@ describe("isolated shadow MySQL target", () => {
       main,
       branchPins,
     );
-    expect(options.ssl).toEqual({ rejectUnauthorized: true });
+    expect(options.ssl).toEqual({
+      rejectUnauthorized: true,
+      verifyIdentity: true,
+      minVersion: "TLSv1.2",
+    });
     expect(options.user).toBe("shadow-branch");
     shadowDependencies({ ...binding, STRIPE_SHADOW_DATABASE_URL: isolated });
     expect(connect).not.toHaveBeenCalled();
