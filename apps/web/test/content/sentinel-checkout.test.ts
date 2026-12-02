@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ErasureSentinelRefusal } from "@egghead/core/erasure-sentinel";
 const deps = vi.hoisted(() => ({
   origin: vi.fn(),
+  checkoutOrigin: vi.fn(() => "https://synthetic.invalid"),
   user: vi.fn(),
   database: vi.fn(),
   services: vi.fn(),
@@ -51,7 +52,7 @@ vi.mock("../../src/workshops/catalog", () => ({
 }));
 vi.mock("../../src/workshops/payments", () => ({
   getWorkshopPayments: deps.payments,
-  workshopCheckoutOrigin: () => "https://synthetic.invalid",
+  workshopCheckoutOrigin: deps.checkoutOrigin,
 }));
 vi.mock("@coursebuilder/commerce/resolve-checkout-price", () => ({
   resolveCheckoutPrice: deps.price,
@@ -68,7 +69,10 @@ import {
   CHECKOUT_RESERVATION_FIELD,
   readCheckoutReservation,
 } from "../../src/subscriptions/checkout-reservation";
-beforeEach(() => vi.resetAllMocks());
+beforeEach(() => {
+  vi.resetAllMocks();
+  deps.checkoutOrigin.mockReturnValue("https://synthetic.invalid");
+});
 afterEach(() => {
   vi.restoreAllMocks();
   vi.clearAllMocks();
@@ -341,6 +345,18 @@ it("Workshop keys are scoped to complete fixed parameters, never membership crea
   expect(f.session.mock.calls[2]?.[1].idempotencyKey).not.toBe(first);
   expect(first).toMatch(/^workshop-checkout:v2:[a-f0-9]{64}$/);
   expect(f.create).not.toHaveBeenCalled();
+});
+it("Workshop uses the validated preview origin for both return URLs", async () => {
+  const f = workshopFixture("live");
+  deps.checkoutOrigin.mockReturnValue("https://preview.synthetic.invalid");
+  await expect(startWorkshopCheckout(f.form)).rejects.toThrow(
+    "NEXT_REDIRECT:https://checkout.synthetic.invalid/session",
+  );
+  expect(f.session.mock.calls[0]?.[0]).toMatchObject({
+    success_url: expect.stringMatching(/^https:\/\/preview.synthetic.invalid\//),
+    cancel_url: expect.stringMatching(/^https:\/\/preview.synthetic.invalid\//),
+  });
+  expect(deps.checkoutOrigin).toHaveBeenCalled();
 });
 it("Workshop equivalent Origin retries keep identical parameters and idempotency", async () => {
   const f = workshopFixture("live");

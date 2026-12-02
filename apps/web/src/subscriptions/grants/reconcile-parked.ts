@@ -11,11 +11,8 @@ import {
   type ParkedInspection,
 } from "./store";
 
-export class StripeEventExpired extends Error {
-  constructor() {
-    super("Retained event unavailable; an exact reviewed subject is required");
-  }
-}
+import { StripeEventExpired, readGrantStripeResource } from "./stripe-read";
+export { StripeEventExpired } from "./stripe-read";
 type ExpiredSubject = { kind: "subscription" | "invoice"; id: string };
 const reference = z.union([z.string(), z.object({ id: z.string() })]).nullish();
 const referenceId = (value: z.infer<typeof reference>) =>
@@ -181,21 +178,8 @@ export async function runGrantReconcile(
   const dependencies = grantDependencies(env),
     key = env["STRIPE_SHADOW_READ_KEY"];
   if (!key) throw new Error("Reconciliation Stripe read key required");
-  const read = async (resource: "events" | "subscriptions" | "invoices", id: string) => {
-    const response = await request(
-      `https://api.stripe.com/v1/${resource}/${encodeURIComponent(id)}`,
-      {
-        method: "GET",
-        redirect: "error",
-        cache: "no-store",
-        headers: { Authorization: `Bearer ${key}`, "Stripe-Version": "2024-06-20" },
-        signal: AbortSignal.timeout(3000),
-      },
-    );
-    if (resource === "events" && response.status === 404) throw new StripeEventExpired();
-    if (!response.ok) throw new Error("Reconciliation Stripe read failed");
-    return response.json();
-  };
+  const read = (resource: "events" | "subscriptions" | "invoices", id: string) =>
+    readGrantStripeResource({ key, resource, id, request });
   const expiredSubject: ExpiredSubject | undefined = values["expired-subscription"]
     ? { kind: "subscription", id: values["expired-subscription"] }
     : values["expired-invoice"]

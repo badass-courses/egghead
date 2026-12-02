@@ -7,6 +7,19 @@ import {
   invalidateGrantSchema,
 } from "../grants/schema";
 import { createMysqlGrantStore, type GrantConnection } from "../grants/mysql-store";
+it("timeout is store-unavailable, not a schema mismatch, and retries the query", async () => {
+  const timeout = Object.assign(new Error("private timeout detail"), { code: "ETIMEDOUT" });
+  const execute = vi
+    .fn<GrantConnection["execute"]>()
+    .mockRejectedValueOnce(timeout)
+    .mockResolvedValue([GRANT_SCHEMA_COLUMNS, []]);
+  await expect(verifyGrantSchema({ execute }, "timeout-r7")).rejects.toMatchObject({
+    code: "grant_store_unavailable",
+  });
+  await expect(verifyGrantSchema({ execute }, "timeout-r7")).resolves.toBeUndefined();
+  expect(execute).toHaveBeenCalledTimes(2);
+  invalidateGrantSchema("timeout-r7");
+});
 it("validates the exact seven 0002 semantic column shapes", async () => {
   await expect(
     verifyGrantSchema({ execute: async () => [GRANT_SCHEMA_COLUMNS, []] }),

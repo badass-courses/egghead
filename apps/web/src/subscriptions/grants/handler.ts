@@ -15,7 +15,7 @@ import { projectFreshGrantEvent, type PaidEvidence } from "./projection";
 import { mapInOrder } from "./in-order";
 import { GrantIdentityDrift } from "./store";
 import { identityDriftFault, configurationParkedFault } from "./parked-fault";
-import { GrantSchemaMissing } from "./schema";
+import { GrantSchemaMissing, GrantStoreUnavailable } from "./schema";
 import { reportGrantWriterAlarm } from "./readiness";
 import type { GrantOutcome, GrantReceipt, GrantStore, GrantResolutionOptions } from "./store";
 import type { PauseWaiverPolicy } from "./pause-waivers";
@@ -111,6 +111,8 @@ const missingLineage: TeamPeriodEvidence = {
   reason: "team_period_lineage_missing",
 };
 
+/** Retry transient discovery/lock drift for three days of event age. */
+export const IDENTITY_DRIFT_RETRY_SECONDS = 3 * 86400;
 export interface GrantDependencies {
   stripe: ShadowStripeReader;
   store: GrantStore;
@@ -201,7 +203,11 @@ export async function dispatchGrantEvent(
         const erasedCustomer = (await transaction.sentinelCustomers(accessCustomers))[0];
         if (erasedCustomer) return park(erasedCustomer);
       } catch (error) {
-        if (error instanceof GrantIdentityDrift) return park(error.customerId, "identity_drift");
+        if (error instanceof GrantIdentityDrift) {
+          if (Math.floor(now / 1000) - event.data.created <= IDENTITY_DRIFT_RETRY_SECONDS)
+            throw error;
+          return park(error.customerId, "identity_drift");
+        }
         throw error;
       }
       if (preparation !== "ready")
@@ -529,10 +535,16 @@ export async function handleGrantRequest(
     });
   } catch (error) {
     if (error instanceof GrantSchemaMissing) reportGrantWriterAlarm("grant_schema_missing");
+    if (error instanceof GrantStoreUnavailable) reportGrantWriterAlarm("grant_store_unavailable");
     console.error(
       JSON.stringify({
         name: "subscription.grants.error",
-        reason: error instanceof GrantSchemaMissing ? "grant_schema_missing" : "processing_failed",
+        reason:
+          error instanceof GrantSchemaMissing
+            ? "grant_schema_missing"
+            : error instanceof GrantStoreUnavailable
+              ? "grant_store_unavailable"
+              : "processing_failed",
         count: 1,
       }),
     );

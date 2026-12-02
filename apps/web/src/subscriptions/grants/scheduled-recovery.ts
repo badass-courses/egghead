@@ -1,3 +1,4 @@
+import { readGrantStripeResource } from "./stripe-read";
 import { shadowEventSchema } from "../shadow/projection";
 import { mapInOrder } from "./in-order";
 import { catchUpGrantEvents } from "./catch-up";
@@ -61,14 +62,7 @@ export async function recoverConfigurationGrantEvent(input: {
     (async (id: string) => {
       const key = env["STRIPE_SHADOW_READ_KEY"];
       if (!key) throw new Error("Recovery reader not configured");
-      const response = await fetch("https://api.stripe.com/v1/events/" + encodeURIComponent(id), {
-        method: "GET",
-        redirect: "error",
-        headers: { Authorization: "Bearer " + key },
-        signal: AbortSignal.timeout(3000),
-      });
-      if (!response.ok) throw new Error("Retained recovery event unavailable");
-      return response.json();
+      return readGrantStripeResource({ key, resource: "events", id });
     });
   const raw = shadowEventSchema.parse(await readEvent(input.eventId));
   if (raw.id !== input.eventId) throw new Error("Recovery event identity mismatch");
@@ -76,8 +70,10 @@ export async function recoverConfigurationGrantEvent(input: {
     mode: "apply",
     approved: true,
     onlyConfiguration: true,
-    from: input.from,
-    to: input.to,
+    // Exact retained GET uses the event clock, not its later observation window.
+    from: raw.created,
+    to: raw.created + 1,
+    retainedConfigurationEventId: raw.id,
     now: input.now,
     configure: () => dependencies,
     stripe: {

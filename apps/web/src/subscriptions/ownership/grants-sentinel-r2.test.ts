@@ -6,7 +6,7 @@ import * as stripeReaders from "../shadow/stripe-reader";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { erasureSentinelSupportFault } from "@egghead/core/erasure-sentinel";
 vi.mock("next/server", () => ({ connection: async () => {} }));
-import { MemoryGrantStore, grantResolutionReceipt } from "../grants/store";
+import { GrantIdentityDrift, MemoryGrantStore, grantResolutionReceipt } from "../grants/store";
 import { handleGrantRequest, dispatchGrantEvent, type GrantDependencies } from "../grants/handler";
 import { catchUpGrantEvents, grantCatchUpExitCode } from "../grants/catch-up";
 import {
@@ -163,6 +163,50 @@ describe("reviewed sentinel boundaries", () => {
     await dispatchGrantEvent(event("a"), f.dependencies, now * 1000);
     expect(f.store.grants.get("grant_a")?.expiresAt).toBe(now + 1000);
   });
+  it.each([0, 3 * 86400, 3 * 86400 + 1])(
+    "identity drift retries until the bounded event age: %s",
+    async (age) => {
+      const f = fixture();
+      f.erased.clear();
+      const original = f.store.process.bind(f.store);
+      vi.spyOn(f.store, "process").mockImplementation((id, work, prepare, resolution) =>
+        original(
+          id,
+          (tx) =>
+            work({
+              ...tx,
+              sentinelCustomers: async () => {
+                throw new GrantIdentityDrift("cus_a");
+              },
+            }),
+          prepare,
+          resolution,
+        ),
+      );
+      const raw = { ...event("a"), created: now - age },
+        body = JSON.stringify(raw),
+        time = String(now);
+      const signature = createHmac("sha256", "synthetic_secret")
+        .update(time + "." + body)
+        .digest("hex");
+      const response = await handleGrantRequest(
+        new Request("https://synthetic.invalid", {
+          method: "POST",
+          body,
+          headers: { "stripe-signature": `t=${time},v1=${signature}` },
+        }),
+        "synthetic_secret",
+        () => f.dependencies,
+        now * 1000,
+        true,
+      );
+      expect(response.status).toBe(age > 3 * 86400 ? 200 : 503);
+      expect(f.store.receipts.size).toBe(age > 3 * 86400 ? 1 : 0);
+      if (age > 3 * 86400)
+        expect(f.store.receipts.get("evt_a")?.parked?.reason).toBe("identity_drift");
+      expect(f.store.grants.get("grant_a")?.expiresAt).toBe(now + 10);
+    },
+  );
   it("scheduled recovery restores parked configuration with no operator or manual catch-up", async () => {
     const f = fixture();
     f.erased.clear();
@@ -195,6 +239,43 @@ describe("reviewed sentinel boundaries", () => {
     expect(f.store.grants.get("grant_a")?.expiresAt).toBe(now + 1000);
     expect(await f.store.unresolvedParkedCount()).toBe(0);
     expect(JSON.stringify(f.store.receipts.get("evt_a"))).toBe(original);
+  });
+  it("late configuration recovery uses event.created, not its later parked observation", async () => {
+    const f = fixture();
+    f.erased.clear();
+    const created = now - 29 * 86400 - 3600;
+    const raw = { ...event("a"), created };
+    await dispatchGrantEvent(
+      raw,
+      { ...f.dependencies, erasureSupportKey: undefined },
+      (now - 28 * 86400) * 1000,
+    );
+    vi.spyOn(configuration, "grantDependencies").mockReturnValue(f.dependencies);
+    const env = {
+      EGGHEAD_GRANT_WRITER_ENABLED: "1",
+      EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "synthetic_key",
+      STRIPE_SHADOW_READ_KEY: "synthetic_reader",
+    };
+    const request = vi.fn<typeof fetch>(async () => Response.json(raw));
+    vi.stubGlobal("fetch", request);
+    await runScheduledGrantRecovery({
+      enabled: () => true,
+      now: now * 1000,
+      discover: (from, to) => f.store.configurationPending(from, to),
+      recover: (eventId, from, to) =>
+        recoverConfigurationGrantEvent({ eventId, from, to, now: now * 1000, env }),
+    });
+    expect(await f.store.unresolvedParkedCount()).toBe(0);
+    expect(request).toHaveBeenCalledWith(
+      "https://api.stripe.com/v1/events/evt_a",
+      expect.objectContaining({
+        method: "GET",
+        redirect: "error",
+        cache: "no-store",
+        headers: { "Stripe-Version": "2024-06-20", Authorization: "Bearer synthetic_reader" },
+        signal: expect.any(AbortSignal),
+      }),
+    );
   });
   it.each([
     {},

@@ -15,7 +15,12 @@ import {
 } from "./store";
 import { mapInOrder } from "./in-order";
 import { readParkedFault } from "./parked-fault";
-import { verifyGrantSchema, invalidateGrantSchema, GrantSchemaMissing } from "./schema";
+import {
+  verifyGrantSchema,
+  invalidateGrantSchema,
+  GrantSchemaMissing,
+  GrantStoreUnavailable,
+} from "./schema";
 import { readPayerEvidence } from "./payer-evidence";
 
 export interface GrantConnection {
@@ -659,7 +664,11 @@ export function createMysqlGrantStore(
         invalidateGrantSchema(schemaKey);
         // Preserve the closed, privacy-safe support refusal after rollback.
         // SQL/provider failures still expose no underlying storage details.
-        if (error instanceof GrantMissingRefusal || error instanceof GrantSchemaMissing)
+        if (
+          error instanceof GrantMissingRefusal ||
+          error instanceof GrantSchemaMissing ||
+          error instanceof GrantStoreUnavailable
+        )
           throw error;
         throw new Error("Grant writer store unavailable", { cause: error });
       }

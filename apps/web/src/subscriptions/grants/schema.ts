@@ -106,6 +106,13 @@ export class GrantSchemaMissing extends Error {
     this.name = "GrantSchemaMissing";
   }
 }
+export class GrantStoreUnavailable extends Error {
+  readonly code = "grant_store_unavailable";
+  constructor(options?: ErrorOptions) {
+    super("grant_store_unavailable", options);
+    this.name = "GrantStoreUnavailable";
+  }
+}
 const verified = new Map<string, Promise<void>>();
 export function invalidateGrantSchema(key: string) {
   verified.delete(key);
@@ -131,7 +138,7 @@ async function checkGrantSchema(db: {
       throw new GrantSchemaMissing();
   } catch (error) {
     if (error instanceof GrantSchemaMissing) throw error;
-    throw new GrantSchemaMissing({ cause: error });
+    throw new GrantStoreUnavailable({ cause: error });
   }
 }
 export async function verifyGrantSchema(

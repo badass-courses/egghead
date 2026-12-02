@@ -743,7 +743,14 @@ describe("signed POST and isolation fences", () => {
           ts.isStringLiteral(node.moduleSpecifier)
         ) {
           const specifier = node.moduleSpecifier.text;
-          if (specifier === "mysql2/promise") expect(path).toBe(resolve(grants, "mysql-store.ts"));
+          if (
+            specifier === "./client" &&
+            path === resolve(grants, "../../inngest/grant-configuration-recovery.ts")
+          ) {
+            // Only the cron entry imports the existing Inngest client, never commerce writers.
+            expect(specifier).toBe("./client");
+          } else if (specifier === "mysql2/promise")
+            expect(path).toBe(resolve(grants, "mysql-store.ts"));
           else {
             expect(specifier).not.toMatch(
               /mysql2|drizzle|\/db|inngest|coursebuilder|mailer|ownership-seam|stripe-billing|child_process|node:fs/,
@@ -768,6 +775,8 @@ describe("signed POST and isolation fences", () => {
     walk(resolve(grants, "../../app/api/stripe/subscription-grants/route.ts"));
     walk(resolve(grants, "catch-up.ts"));
     walk(resolve(grants, "reconcile-parked.ts"));
+    walk(resolve(grants, "scheduled-recovery.ts"));
+    walk(resolve(grants, "../../inngest/grant-configuration-recovery.ts"));
     expect(visited.has(resolve(grants, "mysql-store.ts"))).toBe(true);
     expect(visited.has(resolve(shadow, "mysql-store.ts"))).toBe(false);
     expect(visited.has(resolve(grants, "read-snapshot.ts"))).toBe(false);

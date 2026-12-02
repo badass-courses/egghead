@@ -1071,12 +1071,25 @@ void test("a discovered mapping's changed identifier is caught by primary-key lo
       "mc_synthetic",
     ]);
   });
+  const dependencies = {
+    store: sqlStore,
+    stripe,
+    catalogue,
+    erasureSupportKey: "synthetic_key",
+    log: () => {},
+  };
+  await assert.rejects(() => dispatchGrantEvent(renewalEvent, dependencies, now * 1000));
+  assert.equal(await scalar("SELECT COUNT(*) AS n FROM GrantEventReceipt"), 0);
+  await db().execute("UPDATE egghead_MerchantCustomer SET identifier = ? WHERE id = ?", [
+    "cus_synthetic",
+    "mc_synthetic",
+  ]);
   const result = await dispatchGrantEvent(
-    renewalEvent,
-    { store: sqlStore, stripe, catalogue, erasureSupportKey: "synthetic_key", log: () => {} },
+    { ...renewalEvent, created: now - 3 * 86400 - 1 },
+    dependencies,
     now * 1000,
   );
-  assert.equal(changed, 1);
+  assert.equal(changed, 2);
   assert.ok(result.status === "complete" && result.receipt.parked);
   assert.equal(result.receipt.parked.reason, "identity_drift");
   assert.equal(result.receipt.parked.code, "identity_drift");

@@ -54,10 +54,11 @@ async function createWorkshopCheckout(data: FormData) {
     })
   )
     throw new Error("Workshop is not available for purchase");
-  workshopCheckoutOrigin(getSiteUrl(), (await headers()).get("origin"), getEggheadRuntime());
-  // Stable configured return URLs keep both Stripe parameters and their hash
-  // independent of equivalent allowed Origin headers on retries.
-  const origin = new URL(getSiteUrl()).origin;
+  const origin = workshopCheckoutOrigin(
+    getSiteUrl(),
+    (await headers()).get("origin"),
+    getEggheadRuntime(),
+  );
   const adapter = getCourseBuilderAdapter();
   const { stripePrice, merchantProduct } = await resolveCheckoutPrice({
     productId: offer.productId,

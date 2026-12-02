@@ -29,6 +29,8 @@ export async function catchUpGrantEvents(
     to: number;
     now?: number;
     onlyConfiguration?: boolean;
+    /** Exact authenticated Event GET only; bulk enumeration retains the 29-day margin. */
+    retainedConfigurationEventId?: string;
   },
 ) {
   const now = input.now ?? Date.now();
@@ -36,7 +38,9 @@ export async function catchUpGrantEvents(
   if (
     !Number.isSafeInteger(input.from) ||
     !Number.isSafeInteger(input.to) ||
-    input.from < second - retentionSeconds ||
+    (input.retainedConfigurationEventId &&
+      (input.mode !== "apply" || !input.onlyConfiguration || input.to !== input.from + 1)) ||
+    input.from < second - (input.retainedConfigurationEventId ? 30 * 86400 : retentionSeconds) ||
     input.from >= input.to ||
     input.to > second + 1
   )
@@ -68,6 +72,8 @@ export async function catchUpGrantEvents(
         continue;
       }
       const event = shadowEventSchema.parse(raw);
+      if (input.retainedConfigurationEventId && event.id !== input.retainedConfigurationEventId)
+        throw new CatchUpWindowError("Exact recovery event changed");
       if (event.created < input.from || event.created >= input.to)
         throw new CatchUpWindowError("Catch-up event outside requested window");
       result.supported++;
