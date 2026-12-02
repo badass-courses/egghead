@@ -36,6 +36,7 @@ const subscription = (changes: Record<string, unknown> = {}) => ({
   current_period_end: end,
   cancel_at_period_end: false,
   latest_invoice: "in_synthetic",
+  pause_collection: null,
   items: { data: [{ quantity: 1, price: { id: "price_synthetic", product: "prod_synthetic" } }] },
   ...changes,
 });
@@ -67,6 +68,9 @@ function setup(changes: Record<string, unknown> = {}) {
     subscription: ReturnType<typeof subscription>;
     invoicePaid: boolean;
     invoiceStatus: string;
+    autoAdvance: boolean;
+    invoiceCreated: number;
+    invoiceStart: number;
     nextPaymentAttempt: number | null;
     voidInvoice: boolean;
     invoiceEnd: number;
@@ -77,6 +81,9 @@ function setup(changes: Record<string, unknown> = {}) {
     subscription: subscription(changes),
     invoicePaid: true,
     invoiceStatus: "",
+    autoAdvance: true,
+    invoiceCreated: now - 1,
+    invoiceStart: now - 10,
     nextPaymentAttempt: now + 3600,
     voidInvoice: false,
     invoiceEnd: end,
@@ -99,6 +106,8 @@ function setup(changes: Record<string, unknown> = {}) {
           id: _id,
           subscription: state.invoiceSubscription,
           paid: state.invoicePaid,
+          auto_advance: state.autoAdvance,
+          created: state.invoiceCreated,
           next_payment_attempt: state.nextPaymentAttempt,
           status:
             state.invoiceStatus ||
@@ -108,7 +117,7 @@ function setup(changes: Record<string, unknown> = {}) {
               {
                 type: "subscription",
                 subscription: state.lineSubscription,
-                period: { end: state.invoiceEnd },
+                period: { start: state.invoiceStart, end: state.invoiceEnd },
               },
             ],
           },
@@ -310,10 +319,158 @@ describe("imported grant mirror event table", () => {
     );
     expect(fixture.store.grants.get("grant_synthetic")?.expiresAt).toBe(now);
   });
+  it.each(["canceled", "paid"])(
+    "bounded dunning carries forward, closes on non-terminal exhaustion, then %s",
+    async (outcome) => {
+      const year = now + 365 * 86400;
+      const fixture = setup({ status: "past_due", current_period_end: year });
+      fixture.state.invoicePaid = false;
+      fixture.state.invoiceEnd = year;
+      fixture.store.grants.set("grant_synthetic", { ...grant(), expiresAt: now + 1800 });
+      await dispatchGrantEvent(
+        event("invoice.payment_failed", "evt_collecting1"),
+        fixture.deps,
+        now * 1000,
+      );
+      expect(fixture.store.grants.get("grant_synthetic")?.expiresAt).toBe(now + 3600 + 86400);
+      const later = now + 86400;
+      fixture.state.nextPaymentAttempt = later + 3600;
+      await dispatchGrantEvent(
+        event("invoice.payment_failed", "evt_collecting2"),
+        fixture.deps,
+        later * 1000,
+      );
+      expect(fixture.store.grants.get("grant_synthetic")?.expiresAt).toBe(later + 3600 + 86400);
+      const exhaustedAt = later + 86400;
+      fixture.state.nextPaymentAttempt = null;
+      const ended = await dispatchGrantEvent(
+        event("invoice.payment_failed", "evt_exhausted"),
+        fixture.deps,
+        exhaustedAt * 1000,
+      );
+      expect(fixture.store.grants.get("grant_synthetic")?.expiresAt).toBe(exhaustedAt);
+      expect(ended.status === "complete" && ended.receipt.outcomes[0]).toMatchObject({
+        reason: "renewal_retries_exhausted_end",
+        invoiceStatus: "open",
+      });
+      await dispatchGrantEvent(
+        event("customer.subscription.updated", "evt_still_past_due"),
+        fixture.deps,
+        (exhaustedAt + 100) * 1000,
+      );
+      expect(fixture.store.grants.get("grant_synthetic")?.expiresAt).toBe(exhaustedAt);
+      fixture.state.subscription = subscription({
+        status: outcome === "paid" ? "active" : "canceled",
+        current_period_end: year,
+      });
+      if (outcome === "paid") {
+        fixture.state.invoicePaid = true;
+        fixture.state.invoiceStatus = "paid";
+      }
+      await dispatchGrantEvent(
+        event(outcome === "paid" ? "invoice.paid" : "customer.subscription.deleted", "evt_final"),
+        fixture.deps,
+        (exhaustedAt + 200) * 1000,
+      );
+      expect(fixture.store.grants.get("grant_synthetic")?.expiresAt).toBe(
+        outcome === "paid" ? year : exhaustedAt,
+      );
+    },
+  );
+  it("exhaustion closes an already full-year grant and ambiguous/team/NULL rows without a terminal event", async () => {
+    const year = now + 365 * 86400;
+    const fixture = setup({ status: "past_due", current_period_end: year });
+    fixture.state.invoicePaid = false;
+    fixture.state.invoiceEnd = year;
+    fixture.state.nextPaymentAttempt = null;
+    fixture.store.grants.set("grant_synthetic", { ...grant(), expiresAt: year });
+    fixture.store.grants.set("duplicate", {
+      ...grant("duplicate"),
+      beneficiary: "grant_synthetic",
+      expiresAt: year,
+    });
+    fixture.store.grants.set("org", {
+      ...grant("org"),
+      organizationGrant: true,
+      teamBilling: true,
+      expiresAt: null,
+    });
+    await dispatchGrantEvent(event("invoice.payment_failed"), fixture.deps, now * 1000);
+    for (const id of ["grant_synthetic", "duplicate", "org"])
+      expect(fixture.store.grants.get(id)?.expiresAt).toBe(now);
+  });
+  it.each([
+    { auto: false, pause: null },
+    { auto: true, pause: { behavior: "keep_as_draft" } },
+    { auto: false, pause: { behavior: "keep_as_draft" } },
+  ])("held/paused draft never grants ($auto)", async ({ auto, pause }) => {
+    const fixture = setup({ pause_collection: pause, current_period_end: now + 365 * 86400 });
+    fixture.state.invoicePaid = false;
+    fixture.state.invoiceStatus = "draft";
+    fixture.state.autoAdvance = auto;
+    fixture.state.invoiceEnd = now + 365 * 86400;
+    const result = await dispatchGrantEvent(
+      event("customer.subscription.updated"),
+      fixture.deps,
+      now * 1000,
+    );
+    expect(fixture.store.grants.get("grant_synthetic")?.expiresAt).toBe(before);
+    expect(result.status === "complete" && result.receipt.outcomes[0]).toMatchObject({
+      reason: "renewal_not_collecting",
+    });
+  });
+  it("auto-advancing unpaused draft is bounded by creation plus three days, not an unpaid year", async () => {
+    const fixture = setup({ current_period_end: now + 365 * 86400 });
+    fixture.state.invoicePaid = false;
+    fixture.state.invoiceStatus = "draft";
+    fixture.state.invoiceEnd = now + 365 * 86400;
+    fixture.state.invoiceCreated = now - 3600;
+    const result = await dispatchGrantEvent(
+      event("customer.subscription.updated"),
+      fixture.deps,
+      now * 1000,
+    );
+    expect(fixture.store.grants.get("grant_synthetic")?.expiresAt).toBe(now - 3600 + 3 * 86400);
+    expect(result.status === "complete" && result.receipt.outcomes[0]).toMatchObject({
+      evidenceKind: "renewal_in_progress",
+      extensionLimit: now - 3600 + 3 * 86400,
+    });
+  });
   it.each(["unpaid", "incomplete_expired", "canceled"])(
     "fresh %s state ends even on old paid event",
     async (status) => {
       expect((await run("invoice.paid", { status })).expiry).toBe(now);
+    },
+  );
+  it.each([false, true])(
+    "copy replay verifies exact collection/exhaustion bounds, not generic labels (%s)",
+    async (exhausted) => {
+      const year = now + 365 * 86400;
+      const fixture = setup({ status: "past_due", current_period_end: year });
+      fixture.state.invoicePaid = false;
+      fixture.state.invoiceEnd = year;
+      if (exhausted) fixture.state.nextPaymentAttempt = null;
+      const proof = await replayGrantCopy({
+        events: [event("invoice.payment_failed")],
+        stripe: fixture.deps.stripe,
+        mapping: new Map([["sub_synthetic", ["7"]]]),
+        grants: [{ ...grant(), expiresAt: exhausted ? year : before }],
+        rails: [
+          {
+            sourceId: "7",
+            stripeSubscriptionId: "sub_synthetic",
+            status: "past_due",
+            periodEnd: year,
+          },
+        ],
+        now: now * 1000,
+        catalogue,
+      });
+      expect(proof.unexplained).toBe(0);
+      expect(proof.differences[0]).toMatchObject({
+        after: exhausted ? now : now + 3600 + 86400,
+        reason: exhausted ? "renewal_retries_exhausted_end" : "renewal_collection_window",
+      });
     },
   );
   it("team seat delta updates the existing billing grant only, not member assignment", async () => {

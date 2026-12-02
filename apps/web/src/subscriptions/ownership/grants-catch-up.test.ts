@@ -35,7 +35,11 @@ const retrieve: ShadowStripeReader["retrieve"] = async (resource) => {
       status: "paid",
       lines: {
         data: [
-          { type: "subscription", subscription: "sub_synthetic", period: { end: now + 3600 } },
+          {
+            type: "subscription",
+            subscription: "sub_synthetic",
+            period: { start: now - 1, end: now + 3600 },
+          },
         ],
       },
     };
@@ -112,13 +116,13 @@ describe("GET-only imported-grant catch-up", () => {
     expect(store.grants.get("grant_synthetic")?.expiresAt).toBe(now + 3600);
     expect(store.receipts.size).toBe(1);
   });
-  it("fails closed before listing when the start is outside 30-day retention", async () => {
+  it("fails closed before listing when the start is outside the 29-day retention safety margin", async () => {
     const stripe = { events: vi.fn(events) };
     await expect(
       catchUpGrantEvents({
         mode: "dry-run",
         stripe,
-        from: now - 30 * 86400 - 1,
+        from: now - 29 * 86400 - 1,
         to: now,
         now: now * 1000,
       }),

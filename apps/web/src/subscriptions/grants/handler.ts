@@ -17,11 +17,13 @@ const evidenceKinds = {
   paid: "stripe_paid_invoice",
   renewal_in_progress: "renewal_in_progress",
   pause_waiver: "approved_pause_void",
+  retries_exhausted: "renewal_retries_exhausted",
 } as const;
 const extensionReasons = {
   paid: "paid_extension",
   renewal_in_progress: "renewal_in_progress_extension",
   pause_waiver: "pause_void_extension",
+  retries_exhausted: "renewal_retries_exhausted_end",
 } as const;
 
 export interface GrantDependencies {
@@ -90,27 +92,35 @@ export async function dispatchGrantEvent(raw: unknown, deps: GrantDependencies, 
         for (const row of rows)
           if (!row.deleted)
             beneficiaries.set(row.beneficiary, (beneficiaries.get(row.beneficiary) ?? 0) + 1);
-        const decide = (row: GrantBoundary, paidEvidence: boolean) =>
+        const decide = (row: GrantBoundary, evidence: PaidEvidence) =>
           decideGrantBoundary({
             eventType: event.data.type,
             subscription: effective,
             grant: row,
-            paidEvidence,
+            evidence,
             endedAt: fresh.endedAt(id),
             now: Math.floor(now / 1000),
           });
-        const needsEvidence = rows.some(
-          (row) =>
-            (beneficiaries.get(row.beneficiary) ?? 0) <= 1 &&
-            decide(row, false).reason === "paid_evidence_missing",
-        );
+        const probe: PaidEvidence = { kind: "refused", reason: "not_extension_event" };
+        // Exhaustion must be inspected even when a prior collection extension
+        // already reached the period end, or rows are ambiguous/team/zero-seat.
+        const needsEvidence =
+          (sub.status === "past_due" &&
+            !event.data.type.startsWith("charge.") &&
+            rows.some((row) => !row.deleted)) ||
+          rows.some(
+            (row) =>
+              (beneficiaries.get(row.beneficiary) ?? 0) <= 1 &&
+              decide(row, probe).reason === "paid_evidence_missing",
+          );
         const evidence: PaidEvidence = needsEvidence
           ? await fresh.paidEvidence(id, sub.currentPeriodEnd)
           : { kind: "refused", reason: "not_extension_event" };
         await mapInOrder(rows, async (row) => {
           if (
             (beneficiaries.get(row.beneficiary) ?? 0) > 1 &&
-            !terminalGrantEvent(event.data.type, sub.status)
+            !terminalGrantEvent(event.data.type, sub.status) &&
+            !(evidence.kind === "retries_exhausted" && sub.status === "past_due")
           ) {
             outcomes.push({
               subscriptionId: id,
@@ -122,7 +132,7 @@ export async function dispatchGrantEvent(raw: unknown, deps: GrantDependencies, 
             return;
           }
           const before = row.expiresAt;
-          const decision = decide(row, evidence.kind !== "refused");
+          const decision = decide(row, evidence);
           if (decision.action === "update") await transaction.update(row, decision.expiresAt);
           outcomes.push({
             subscriptionId: id,
@@ -132,11 +142,7 @@ export async function dispatchGrantEvent(raw: unknown, deps: GrantDependencies, 
               decision.reason === "paid_extension" &&
               evidence.kind !== "refused"
                 ? extensionReasons[evidence.kind]
-                : evidence.kind === "refused" &&
-                    evidence.reason === "renewal_retries_exhausted" &&
-                    decision.reason === "paid_evidence_missing"
-                  ? "renewal_retries_exhausted"
-                  : decision.reason,
+                : decision.reason,
             before,
             ...(evidence.kind === "pause_waiver"
               ? { waiverManifestSha256: evidence.manifestSha256 }
@@ -147,8 +153,14 @@ export async function dispatchGrantEvent(raw: unknown, deps: GrantDependencies, 
                   evidenceInvoiceId: evidence.invoiceId,
                   evidenceKind: evidenceKinds[evidence.kind],
                   invoiceStatus: evidence.invoiceStatus,
+                  ...(evidence.kind === "retries_exhausted"
+                    ? { invoiceLinePeriodStart: evidence.periodStart }
+                    : {}),
                   ...(evidence.kind === "renewal_in_progress"
-                    ? { nextPaymentAttempt: evidence.nextPaymentAttempt }
+                    ? {
+                        nextPaymentAttempt: evidence.nextPaymentAttempt,
+                        extensionLimit: evidence.extensionLimit,
+                      }
                     : {}),
                 }
               : {

@@ -230,7 +230,13 @@ const stripe: ShadowStripeReader = {
             paid: true,
             status: "paid",
             lines: {
-              data: [{ type: "subscription", subscription: "sub_synthetic", period: { end } }],
+              data: [
+                {
+                  type: "subscription",
+                  subscription: "sub_synthetic",
+                  period: { start: now - 1, end },
+                },
+              ],
             },
           }
         : { id: "cus_synthetic", metadata: {} },

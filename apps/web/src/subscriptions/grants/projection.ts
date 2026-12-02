@@ -12,10 +12,13 @@ const details = z.object({
   status: z.string(),
   ended_at: z.number().int().nonnegative().nullish(),
   latest_invoice: reference,
+  pause_collection: z.object({ behavior: z.string() }).nullable().optional(),
 });
 const invoice = z.object({
   id: z.string(),
   paid: z.boolean(),
+  auto_advance: z.boolean().optional(),
+  created: z.number().int().nonnegative().optional(),
   next_payment_attempt: z.number().int().nonnegative().nullable().optional(),
   status: z.enum(["draft", "open", "paid", "uncollectible", "void"]).nullable(),
   subscription: reference,
@@ -27,7 +30,10 @@ const invoice = z.object({
       z.object({
         type: z.string(),
         subscription: reference,
-        period: z.object({ end: z.number().int().positive() }),
+        period: z.object({
+          start: z.number().int().nonnegative(),
+          end: z.number().int().positive(),
+        }),
       }),
     ),
   }),
@@ -40,7 +46,9 @@ export type PaidEvidence =
       invoiceId: string;
       invoiceStatus: "draft" | "open";
       nextPaymentAttempt: number | null;
+      extensionLimit: number;
     }
+  | { kind: "retries_exhausted"; invoiceId: string; invoiceStatus: "open"; periodStart: number }
   | { kind: "pause_waiver"; invoiceId: string; manifestSha256: string; invoiceStatus: "void" }
   | {
       kind: "refused";
@@ -49,7 +57,7 @@ export type PaidEvidence =
         | "period_missing"
         | "latest_invoice_missing"
         | "invoice_not_paid"
-        | "renewal_retries_exhausted"
+        | "renewal_not_collecting"
         | "invoice_subscription_mismatch"
         | "paid_line_does_not_cover_period"
         | "status_ineligible";
@@ -151,13 +159,35 @@ export async function projectFreshGrantEvent(
       if (current.status === "open" && current.next_payment_attempt === undefined)
         throw new Error("Fresh invoice retry state missing");
       if (current.status === "open" && current.next_payment_attempt === null)
-        return { kind: "refused", reason: "renewal_retries_exhausted", invoiceStatus: "open" };
-      if (current.status === "draft" || current.status === "open")
+        return {
+          kind: "retries_exhausted",
+          invoiceId: latest,
+          invoiceStatus: "open",
+          periodStart: Math.min(
+            ...matchingLines
+              .filter((line) => line.period.end >= periodEnd)
+              .map((line) => line.period.start),
+          ),
+        };
+      if (current.status === "draft") {
+        if (current.auto_advance !== true || subscriptions.get(id)?.pause_collection !== null)
+          return { kind: "refused", reason: "renewal_not_collecting", invoiceStatus: "draft" };
+        if (current.created === undefined) throw new Error("Fresh draft creation time missing");
         return {
           kind: "renewal_in_progress",
           invoiceId: latest,
-          invoiceStatus: current.status,
+          invoiceStatus: "draft",
           nextPaymentAttempt: current.next_payment_attempt ?? null,
+          extensionLimit: Math.min(periodEnd, current.created + 3 * 86400),
+        };
+      }
+      if (current.status === "open")
+        return {
+          kind: "renewal_in_progress",
+          invoiceId: latest,
+          invoiceStatus: "open",
+          nextPaymentAttempt: current.next_payment_attempt ?? null,
+          extensionLimit: Math.min(periodEnd, (current.next_payment_attempt ?? 0) + 86400),
         };
       return { kind: "paid", invoiceId: latest, invoiceStatus: "paid" };
     },

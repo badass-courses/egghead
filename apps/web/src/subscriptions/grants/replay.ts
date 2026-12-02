@@ -28,7 +28,6 @@ const explainedReasons = new Set<string>([
   "deleted_grant",
   "missing_boundary",
   "status_ineligible",
-  "renewal_retries_exhausted",
   "refund_active_unchanged",
 ]);
 
@@ -161,6 +160,33 @@ export async function replayGrantCopy(input: {
             sourceRow && ["active", "past_due", "trialing"].includes(sourceRow.status)
               ? "rails_stale_status_terminal_in_stripe"
               : "terminal_status_ends_access_not_paid_period";
+        else if (
+          statusAgrees &&
+          period !== null &&
+          outcome?.evidenceKind === "renewal_in_progress" &&
+          outcome.extensionLimit !== undefined &&
+          row.expiresAt === Math.min(period, outcome.extensionLimit)
+        )
+          reason = "renewal_collection_window";
+        else if (
+          stripe.status === "past_due" &&
+          outcome?.evidenceKind === "renewal_retries_exhausted" &&
+          outcome.invoiceLinePeriodStart !== undefined &&
+          row.expiresAt ===
+            Math.min(before ?? Infinity, Math.max(outcome.invoiceLinePeriodStart, observedSecond))
+        )
+          reason =
+            row.expiresAt !== before
+              ? "renewal_retries_exhausted_end"
+              : "renewal_retries_exhausted";
+        else if (outcome?.reason === "renewal_not_collecting" && row.expiresAt === before)
+          reason = "renewal_not_collecting";
+        else if (
+          stripe.status === "active" &&
+          outcome?.evidenceKind === "renewal_retries_exhausted" &&
+          row.expiresAt === before
+        )
+          reason = "renewal_retries_exhausted";
         else if (
           outcome?.reason === "paid_evidence_missing" &&
           outcome.evidenceReason &&

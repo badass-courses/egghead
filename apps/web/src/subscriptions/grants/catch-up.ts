@@ -9,7 +9,7 @@ import { replayGetFetch } from "./replay-fetch";
 
 const supported = new Set<string>(SHADOW_STRIPE_EVENTS);
 const envelope = z.object({ type: z.string() });
-const retentionSeconds = 30 * 86400;
+const retentionSeconds = 29 * 86400;
 class CatchUpWindowError extends Error {}
 type CatchUpMode =
   | { mode: "dry-run" }

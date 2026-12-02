@@ -16,8 +16,14 @@ export type GrantOutcome = {
   before?: number | null;
   after?: number | null;
   evidenceInvoiceId?: string;
-  evidenceKind?: "stripe_paid_invoice" | "renewal_in_progress" | "approved_pause_void";
+  evidenceKind?:
+    | "stripe_paid_invoice"
+    | "renewal_in_progress"
+    | "approved_pause_void"
+    | "renewal_retries_exhausted";
   nextPaymentAttempt?: number | null;
+  extensionLimit?: number;
+  invoiceLinePeriodStart?: number;
   waiverManifestSha256?: string;
   evidenceReason?: Extract<PaidEvidence, { kind: "refused" }>["reason"];
   invoiceStatus?: Exclude<Extract<PaidEvidence, { kind: "refused" }>["invoiceStatus"], undefined>;
