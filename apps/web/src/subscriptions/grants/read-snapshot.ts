@@ -1,3 +1,4 @@
+import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
 import { execFileSync } from "node:child_process";
 import mysql from "mysql2/promise";
 import { z } from "zod";
@@ -63,6 +64,7 @@ export async function readImportedGrants(raw: string): Promise<GrantBoundary[]> 
       return {
         id: row.id,
         sourceId: row.sourceId,
+        ...(isErasureSentinelUser(row.userId) ? { erasureSentinel: true } : {}),
         beneficiary: JSON.stringify([row.userId, row.organizationId, row.organizationMembershipId]),
         organizationGrant:
           row.userId === null &&

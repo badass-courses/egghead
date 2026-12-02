@@ -61,7 +61,8 @@ function connection(onLock?: () => void): () => Promise<GrantConnection> {
     await sql.execute("SET SESSION innodb_lock_wait_timeout = 1");
     return {
       execute: async (statement, values) => {
-        if (statement.includes("FOR UPDATE")) onLock?.();
+        if (statement.includes("FOR UPDATE") && statement.includes("FROM egghead_Entitlement"))
+          onLock?.();
         return sql.execute(statement, values);
       },
       beginTransaction: () => sql.beginTransaction(),
@@ -87,6 +88,12 @@ before(async () => {
   );
   await db().execute(
     "CREATE TABLE egghead_OrganizationMembership (id VARCHAR(191) PRIMARY KEY, userId VARCHAR(191), organizationId VARCHAR(191), fields JSON) ENGINE=InnoDB",
+  );
+  await db().execute(
+    "CREATE TABLE egghead_User (id VARCHAR(191) PRIMARY KEY, email VARCHAR(191)) ENGINE=InnoDB",
+  );
+  await db().execute(
+    "CREATE TABLE egghead_MerchantCustomer (id VARCHAR(191) PRIMARY KEY, identifier VARCHAR(191), userId VARCHAR(191), KEY customer_idx (identifier)) ENGINE=InnoDB",
   );
   const ddl = await readFile(
     new URL("./migrations/0001-imported-grant-mirror.sql", import.meta.url),
@@ -114,6 +121,8 @@ beforeEach(async () => {
       "GrantSubscriptionMap",
       "egghead_Entitlement",
       "egghead_OrganizationMembership",
+      "egghead_MerchantCustomer",
+      "egghead_User",
     ],
     (table) => db().execute(`DELETE FROM ${table}`),
   );
@@ -264,6 +273,63 @@ const stripe: ShadowStripeReader = {
   },
 };
 const catalogue = { products: ["prod_synthetic"], prices: ["price_synthetic"] };
+void test("erased financial customer parks durably with no access write; duplicate remains parked", async () => {
+  await db().execute("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [
+    "erased",
+    "erased@users.invalid",
+  ]);
+  await db().execute(
+    "INSERT INTO egghead_MerchantCustomer (id, identifier, userId) VALUES (?, ?, ?)",
+    ["mc_synthetic", "cus_synthetic", "erased"],
+  );
+  const input = {
+    id: "evt_erased",
+    created: now,
+    type: "customer.subscription.updated",
+    data: { object: { id: "sub_synthetic" } },
+  };
+  const dependencies = {
+    store: store(),
+    stripe,
+    catalogue,
+    erasureSupportKey: "synthetic_key",
+    log: () => {},
+  };
+  const first = await dispatchGrantEvent(input, dependencies, now * 1000);
+  assert.equal(first.status, "complete");
+  if (first.status !== "complete") throw new Error("Missing parked receipt");
+  assert.equal(first.receipt.parked?.code, "erasure_parked_paid_order");
+  assert.match(first.receipt.parked?.customerRef ?? "", /^[a-f0-9]{24}$/);
+  assert.deepEqual(first.receipt.outcomes, []);
+  assert.equal(
+    await scalar(
+      "SELECT UNIX_TIMESTAMP(expiresAt) + 0 AS n FROM egghead_Entitlement WHERE id = ?",
+      ["grant_synthetic"],
+    ),
+    now,
+  );
+  assert.equal(
+    await scalar("SELECT COUNT(*) AS n FROM GrantEventClaim WHERE stripeEventId = ?", [input.id]),
+    1,
+  );
+  assert.equal(
+    await scalar("SELECT COUNT(*) AS n FROM GrantEventReceipt WHERE stripeEventId = ?", [input.id]),
+    1,
+  );
+  assert.deepEqual(await dispatchGrantEvent(input, dependencies, now * 1000), {
+    status: "duplicate",
+    parked: first.receipt.parked,
+  });
+  // An erased customer's grants may already be deleted. Absence is not a skip.
+  await db().execute("DELETE FROM egghead_Entitlement WHERE id = ?", ["grant_synthetic"]);
+  const noRows = await dispatchGrantEvent(
+    { ...input, id: "evt_erased_no_rows" },
+    dependencies,
+    now * 1000,
+  );
+  assert.equal(noRows.status, "complete");
+  assert.ok(noRows.status === "complete" && noRows.receipt.parked);
+});
 void test(
   "real lock wait failure yields HTTP 503 with no partial claim or receipt",
   { timeout: 10000 },

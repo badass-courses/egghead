@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { assertCheckoutNotErasureSentinel } from "./erasure-sentinel";
 import type { MerchantPort } from "@coursebuilder/core/ports/merchant";
 import { z } from "zod";
 import { FixedMessageError } from "./alerts";
@@ -47,9 +48,11 @@ export async function getCheckoutCustomer(input: {
   now?: number;
 }) {
   const { user, merchantAccountId, live, adapter, customers } = input;
+  await assertCheckoutNotErasureSentinel(user);
   const now = input.now ?? Math.floor(Date.now() / 1000);
   const email = z.email().parse(user.email);
   const mapping = await adapter.getMerchantCustomerForUserId(user.id);
+  if (mapping) await assertCheckoutNotErasureSentinel({ id: mapping.userId }, mapping.identifier);
   if (
     mapping &&
     (mapping.userId !== user.id ||
@@ -69,6 +72,11 @@ export async function getCheckoutCustomer(input: {
         { email, metadata: { userId: user.id, ...cbBornCustomerMetadata() } },
         { idempotencyKey: `membership-customer-${key}-cb-born` },
       );
+  if (!customer.deleted)
+    await assertCheckoutNotErasureSentinel(
+      { id: customer.metadata["userId"] ?? null, email: customer.email },
+      customer.id,
+    );
   if (
     customer.deleted ||
     customer.livemode !== live ||

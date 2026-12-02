@@ -1,6 +1,7 @@
 "use server";
 
 import { headers } from "next/headers";
+import { assertCheckoutNotErasureSentinel } from "../subscriptions/erasure-sentinel";
 import { isEggheadFreeMode } from "../free-mode";
 import { redirect } from "next/navigation";
 import { z } from "zod";
@@ -16,6 +17,8 @@ import { canPurchaseWorkshop, workshopCheckoutIdempotencyKey } from "./checkout-
 export async function startWorkshopCheckout(data: FormData) {
   if (isEggheadFreeMode()) redirect("/courses");
   assertCommerceWritesAllowed();
+  const user = await getCurrentUser();
+  await assertCheckoutNotErasureSentinel(user);
   const input = z
     .object({ workshopId: z.string().min(1).max(200), requestId: z.uuid() })
     .parse(Object.fromEntries(data));
@@ -46,7 +49,6 @@ export async function startWorkshopCheckout(data: FormData) {
   });
   if (stripePrice.recurring || stripePrice.livemode !== services.live)
     throw new Error("Expected a one-time Workshop price in the configured Stripe mode");
-  const user = await getCurrentUser();
   const metadata = {
     workshopId: workshop.id,
     productId: offer.productId,

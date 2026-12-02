@@ -1,3 +1,5 @@
+import { ErasureSentinelRefusal } from "@egghead/core/erasure-sentinel";
+import { NonRetriableError } from "inngest";
 import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
@@ -61,6 +63,13 @@ export async function catchUpGrantEvents(
     // Fresh deadline-bearing deps for EACH event, never a 12-second dependency
     // object reused across an entire catch-up. No backoff while holding locks.
     const applied = await dispatchGrantEvent(event, input.configure(), input.now ?? Date.now());
+    const parked =
+      applied.status === "complete"
+        ? applied.receipt.parked
+        : applied.status === "duplicate"
+          ? applied.parked
+          : undefined;
+    if (parked) throw new NonRetriableError(new ErasureSentinelRefusal().message);
     if (applied.status === "duplicate") result.duplicate++;
     else if (applied.status === "complete") {
       result.complete++;

@@ -62,7 +62,11 @@ function setup() {
         ];
       if (sql.startsWith("SELECT stripeEventId"))
         return calls.includes("BEGIN") ? [[{ stripeEventId: receipt.eventId }], []] : [[], []];
-      if (sql.includes("FROM egghead_OrganizationMembership")) return [[], []];
+      if (
+        sql.includes("FROM egghead_OrganizationMembership") ||
+        sql.includes("FROM egghead_MerchantCustomer")
+      )
+        return [[], []];
       return [{ affectedRows: 1 }, []];
     },
   );

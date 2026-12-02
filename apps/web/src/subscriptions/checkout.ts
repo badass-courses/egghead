@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { assertCheckoutNotErasureSentinel } from "./erasure-sentinel";
 
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
@@ -177,6 +178,7 @@ export async function createMembershipCheckout(input: {
 }) {
   assertMembershipWritesAllowed();
   const { user, productId, priceId, quantity, country } = input;
+  await assertCheckoutNotErasureSentinel(user);
   if (!user.email || !z.email().safeParse(user.email).success) {
     return { status: "refused", reason: "missing-email" } as const;
   }

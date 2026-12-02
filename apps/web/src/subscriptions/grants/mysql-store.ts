@@ -1,3 +1,4 @@
+import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
 import mysql from "mysql2/promise";
 import { z } from "zod";
 import { EGGHEAD_SUBSCRIPTION_ENTITLEMENT } from "../access";
@@ -18,7 +19,28 @@ const mappings = z.tuple([
   z.array(z.object({ sourceId: z.string().regex(/^[1-9]\d*$/) })),
   z.unknown(),
 ]);
-const receiptRows = z.tuple([z.array(z.object({ stripeEventId: z.string() })), z.unknown()]);
+const parkedFault = z.object({
+  event: z.literal("support_fault"),
+  name: z.literal("erasure_parked_paid_order"),
+  code: z.literal("erasure_parked_paid_order"),
+  reason: z.literal("erasure_sentinel_user"),
+  customerRef: z
+    .string()
+    .regex(/^[a-f0-9]{24}$/)
+    .nullable(),
+  retryable: z.literal(false),
+});
+const receiptRows = z.tuple([
+  z.array(z.object({ stripeEventId: z.string(), parked: z.unknown().optional() })),
+  z.unknown(),
+]);
+function duplicateReceipt(row: z.infer<typeof receiptRows>[0][number]) {
+  const raw: unknown = typeof row.parked === "string" ? JSON.parse(row.parked) : row.parked;
+  return {
+    status: "duplicate" as const,
+    ...(raw != null ? { parked: parkedFault.parse(raw) } : {}),
+  };
+}
 const changed = z.tuple([z.object({ affectedRows: z.number().int() }), z.unknown()]);
 const date = z.date().nullable();
 const grantRow = z.object({
@@ -55,6 +77,31 @@ const membershipRows = z.tuple([
   ),
   z.unknown(),
 ]);
+
+async function sentinelCustomers(db: GrantConnection, customerIds: string[], lock: boolean) {
+  const ids = [...new Set(customerIds)].toSorted();
+  if (!ids.length) return [];
+  const result = z
+    .tuple([
+      z.array(
+        z.object({
+          customerId: z.string(),
+          userId: z.string().nullable(),
+          email: z.string().nullable(),
+        }),
+      ),
+      z.unknown(),
+    ])
+    .parse(
+      await db.execute(
+        `SELECT /*vt+ QUERY_TIMEOUT_MS=2000 */ mc.identifier AS customerId, mc.userId, u.email FROM egghead_MerchantCustomer mc LEFT JOIN egghead_User u ON u.id = mc.userId WHERE mc.identifier IN (${ids.map(() => "?").join(",")}) ORDER BY mc.identifier, mc.id${lock ? " FOR UPDATE" : ""}`,
+        ids,
+      ),
+    );
+  return result[0]
+    .filter((row) => isErasureSentinelUser({ id: row.userId, email: row.email }))
+    .map((row) => row.customerId);
+}
 
 function importedTeam(raw: unknown) {
   const value: unknown = typeof raw === "string" ? JSON.parse(raw) : raw;
@@ -123,7 +170,7 @@ export function createMysqlGrantStore(
             // The transactional unique claim remains the authority for races.
             const existing = receiptRows.parse(
               await db.execute(
-                "SELECT stripeEventId FROM GrantEventReceipt WHERE stripeEventId = ?",
+                "SELECT stripeEventId, JSON_EXTRACT(receipt, '$.parked') AS parked FROM GrantEventReceipt WHERE stripeEventId = ?",
                 [eventId],
               ),
             );
@@ -131,9 +178,10 @@ export function createMysqlGrantStore(
             if (completed) {
               if (completed.stripeEventId !== eventId)
                 throw new Error("Grant receipt identity mismatch");
-              return { status: "duplicate" as const };
+              return duplicateReceipt(completed);
             }
             await prepare({
+              sentinelCustomers: async (ids) => sentinelCustomers(db, ids, false),
               mappings: async (id) =>
                 mappings
                   .parse(
@@ -159,6 +207,7 @@ export function createMysqlGrantStore(
                   const target = grouped.get(row.sourceId);
                   if (!target) throw new Error("Preflight source mismatch");
                   target.push({
+                    ...(isErasureSentinelUser(row.userId) ? { erasureSentinel: true } : {}),
                     id: row.id,
                     sourceId: row.sourceId,
                     beneficiary: JSON.stringify([
@@ -197,16 +246,18 @@ export function createMysqlGrantStore(
               if (!duplicate.safeParse(error).success) throw error;
               const existing = receiptRows.parse(
                 await db.execute(
-                  "SELECT stripeEventId FROM GrantEventReceipt WHERE stripeEventId = ?",
+                  "SELECT stripeEventId, JSON_EXTRACT(receipt, '$.parked') AS parked FROM GrantEventReceipt WHERE stripeEventId = ?",
                   [eventId],
                 ),
               );
-              if (existing[0][0]?.stripeEventId !== eventId) throw error;
+              const completed = existing[0][0];
+              if (!completed || completed.stripeEventId !== eventId) throw error;
               await db.rollback();
-              return { status: "duplicate" as const };
+              return duplicateReceipt(completed);
             }
             const locked = new Map<string, GrantBoundary>();
             const transaction: GrantTransaction = {
+              sentinelCustomers: async (ids) => sentinelCustomers(db, ids, true),
               mappings: async (id) =>
                 mappings
                   .parse(
@@ -261,6 +312,7 @@ export function createMysqlGrantStore(
                   async (row): Promise<GrantBoundary> => ({
                     id: row.id,
                     sourceId: row.sourceId,
+                    ...(isErasureSentinelUser(row.userId) ? { erasureSentinel: true } : {}),
                     beneficiary: JSON.stringify([
                       row.userId,
                       row.organizationId,

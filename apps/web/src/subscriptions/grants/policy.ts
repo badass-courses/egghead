@@ -25,6 +25,8 @@ export type GrantBoundary = {
   id: string;
   sourceId: string;
   beneficiary: string;
+  /** Populated by the SQL boundary; reserved users are never grant targets. */
+  erasureSentinel?: boolean;
   expiresAt: number | null;
   deleted: boolean;
   organizationGrant: boolean;

@@ -33,6 +33,7 @@ export function grantDependencies(
     fetch(input, { ...init, signal: AbortSignal.any([deadline, AbortSignal.timeout(3_000)]) });
   return {
     store: createMysqlGrantStore(url, username, database),
+    erasureSupportKey: env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
     pauseWaivers,
     stripe: createShadowStripeReader(key, read),
     readTeamPeriod: createTeamPeriodReader(key, read),

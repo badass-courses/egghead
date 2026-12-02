@@ -745,7 +745,9 @@ describe("signed POST and isolation fences", () => {
             expect(specifier).not.toMatch(
               /mysql2|drizzle|\/db|inngest|coursebuilder|mailer|ownership-seam|stripe-billing|child_process|node:fs/,
             );
-            if (specifier.startsWith(".")) walk(resolve(dirname(path), `${specifier}.ts`));
+            if (specifier === "@egghead/core/erasure-sentinel")
+              walk(resolve(grants, "../../../../../packages/core/src/erasure-sentinel.ts"));
+            else if (specifier.startsWith(".")) walk(resolve(dirname(path), `${specifier}.ts`));
             else expect(["zod", "node:crypto", "node:url"]).toContain(specifier);
           }
         }
