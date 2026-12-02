@@ -62,7 +62,34 @@ export interface GrantPreparation {
   mappings(subscriptionId: string): Promise<string[]>;
   readGrants(sourceIds: string[]): Promise<Map<string, GrantBoundary[]>>;
 }
+export type GrantResolution = { operator: string; resolvedAt: number; receipt: GrantReceipt };
+export type ParkedInspection = {
+  eventId: string;
+  observedAt: number;
+  parked: ErasureSentinelSupportFault;
+  resolution: { operator: string; resolvedAt: number } | null;
+};
+export function assertGrantResolution(receipt: GrantReceipt, operator: string) {
+  const resolved = new Set([
+    "paid_extension",
+    "renewal_in_progress_extension",
+    "pause_void_extension",
+    "boundary_unchanged",
+    "terminal_end",
+    "renewal_retries_exhausted_end",
+  ]);
+  if (
+    !/^[a-zA-Z0-9_-]{1,64}$/.test(operator) ||
+    receipt.parked ||
+    receipt.projectionReason !== "rails-owner" ||
+    !receipt.outcomes.length ||
+    receipt.outcomes.some((outcome) => !resolved.has(outcome.reason))
+  )
+    throw new Error("Grant reconciliation requires repaired ownership and proved access targets");
+}
 export interface GrantStore {
+  inspectParked(eventId: string): Promise<ParkedInspection | null>;
+  unresolvedParkedCount(): Promise<number>;
   /** Claim INSERT, updates and receipt INSERT share ONE transaction. A committed
    * claim implies a committed receipt; crash/failure rolls all of them back.
    */
@@ -70,6 +97,7 @@ export interface GrantStore {
     eventId: string,
     work: (transaction: GrantTransaction) => Promise<GrantReceipt>,
     prepare?: (read: GrantPreparation) => Promise<void>,
+    resolution?: { operator: string },
   ): Promise<
     | { status: "duplicate"; parked?: ErasureSentinelSupportFault }
     | { status: "complete"; receipt: GrantReceipt }
@@ -80,6 +108,26 @@ export interface GrantStore {
 export class MemoryGrantStore implements GrantStore {
   readonly receipts = new Map<string, GrantReceipt>();
   readonly grants = new Map<string, GrantBoundary>();
+  readonly resolutions = new Map<string, GrantResolution>();
+  async inspectParked(eventId: string): Promise<ParkedInspection | null> {
+    const receipt = this.receipts.get(eventId),
+      resolution = this.resolutions.get(eventId);
+    return receipt?.parked
+      ? {
+          eventId,
+          observedAt: receipt.observedAt,
+          parked: receipt.parked,
+          resolution: resolution
+            ? { operator: resolution.operator, resolvedAt: resolution.resolvedAt }
+            : null,
+        }
+      : null;
+  }
+  async unresolvedParkedCount() {
+    return [...this.receipts.values()].filter(
+      (receipt) => receipt.parked && !this.resolutions.has(receipt.eventId),
+    ).length;
+  }
   private tail: Promise<void> = Promise.resolve();
   constructor(
     readonly mapping: ReadonlyMap<string, readonly string[]>,
@@ -92,10 +140,15 @@ export class MemoryGrantStore implements GrantStore {
     eventId: string,
     work: (transaction: GrantTransaction) => Promise<GrantReceipt>,
     prepare?: (read: GrantPreparation) => Promise<void>,
+    resolution?: { operator: string },
   ) {
     const result = this.tail.then(async () => {
       const existing = this.receipts.get(eventId);
-      if (existing)
+      if (resolution && (!existing?.parked || this.resolutions.has(eventId))) {
+        if (this.resolutions.has(eventId)) return { status: "duplicate" as const };
+        throw new Error("No parked event to reconcile");
+      }
+      if (existing && !resolution)
         return {
           status: "duplicate" as const,
           ...(existing.parked ? { parked: existing.parked } : {}),
@@ -143,9 +196,16 @@ export class MemoryGrantStore implements GrantStore {
         },
       });
       if (receipt.eventId !== eventId) throw new Error("Grant receipt event mismatch");
+      if (resolution) assertGrantResolution(receipt, resolution.operator);
       this.grants.clear();
       for (const [id, row] of copy) this.grants.set(id, row);
-      this.receipts.set(eventId, receipt);
+      if (resolution)
+        this.resolutions.set(eventId, {
+          operator: resolution.operator,
+          resolvedAt: receipt.observedAt,
+          receipt,
+        });
+      else this.receipts.set(eventId, receipt);
       return { status: "complete" as const, receipt };
     });
     this.tail = result.then(

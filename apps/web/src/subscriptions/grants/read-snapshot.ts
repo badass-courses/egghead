@@ -45,13 +45,24 @@ export function snapshotMysqlOptions(raw: string) {
     multipleStatements: false,
   };
 }
-export async function readImportedGrants(raw: string): Promise<GrantBoundary[]> {
-  const db = await mysql.createConnection(snapshotMysqlOptions(raw));
+export async function readImportedGrants(
+  raw: string,
+  connect?: () => Promise<{
+    execute(sql: string, values: string[]): Promise<unknown>;
+    end(): Promise<void>;
+  }>,
+): Promise<GrantBoundary[]> {
+  const options = snapshotMysqlOptions(raw);
+  const db = connect ? await connect() : await mysql.createConnection(options);
   try {
-    const [rows] = await db.execute(
-      "SELECT e.id, e.sourceId, e.userId, e.organizationId, e.organizationMembershipId, e.expiresAt, e.deletedAt, e.metadata, m.id AS membershipId, m.userId AS membershipUserId, m.organizationId AS membershipOrganizationId, m.fields AS membershipFields FROM egghead_Entitlement e LEFT JOIN egghead_OrganizationMembership m ON m.id = e.organizationMembershipId WHERE BINARY e.sourceType = ? AND e.entitlementType = ?",
-      [IMPORTED_GRANT_SOURCE, EGGHEAD_SUBSCRIPTION_ENTITLEMENT],
-    );
+    const [rows] = z
+      .tuple([z.unknown(), z.unknown()])
+      .parse(
+        await db.execute(
+          "SELECT e.id, e.sourceId, e.userId, e.organizationId, e.organizationMembershipId, e.expiresAt, e.deletedAt, e.metadata, m.id AS membershipId, m.userId AS membershipUserId, m.organizationId AS membershipOrganizationId, m.fields AS membershipFields FROM egghead_Entitlement e LEFT JOIN egghead_OrganizationMembership m ON m.id = e.organizationMembershipId WHERE BINARY e.sourceType = ? AND e.entitlementType = ?",
+          [IMPORTED_GRANT_SOURCE, EGGHEAD_SUBSCRIPTION_ENTITLEMENT],
+        ),
+      );
     return await mapInOrder(z.array(rowSchema).parse(rows), async (row): Promise<GrantBoundary> => {
       const value: unknown =
         typeof row.metadata === "string" ? JSON.parse(row.metadata) : row.metadata;

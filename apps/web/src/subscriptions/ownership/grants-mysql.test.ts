@@ -11,7 +11,10 @@ import {
   assertSameGrantDatabase,
   type GrantConnection,
 } from "../grants/mysql-store";
-import { grantDependencies } from "../grants/configuration";
+import { grantDependencies as productionGrantDependencies } from "../grants/configuration";
+// These fixtures isolate other guards with the now-required synthetic HMAC key.
+const grantDependencies = (env: Record<string, string | undefined>) =>
+  productionGrantDependencies({ EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "synthetic_hmac", ...env });
 import { handleGrantRequest } from "../grants/handler";
 import { createShadowStripeReader } from "../shadow/stripe-reader";
 import { createHmac } from "node:crypto";

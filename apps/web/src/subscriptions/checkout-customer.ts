@@ -44,6 +44,8 @@ export async function getCheckoutCustomer(input: {
   live: boolean;
   adapter: Pick<MerchantPort, "getMerchantCustomerForUserId" | "createMerchantCustomer">;
   customers: Customers;
+  /** Lookup by immutable Stripe id, not the returning actor's user id. */
+  findCustomerOwner(customerId: string): Promise<{ userId: string } | null>;
   /** Epoch seconds; defaults to now. */
   now?: number;
 }) {
@@ -72,6 +74,8 @@ export async function getCheckoutCustomer(input: {
         { email, metadata: { userId: user.id, ...cbBornCustomerMetadata() } },
         { idempotencyKey: `membership-customer-${key}-cb-born` },
       );
+  const owner = await input.findCustomerOwner(customer.id);
+  if (owner) await assertCheckoutNotErasureSentinel({ id: owner.userId }, customer.id);
   if (!customer.deleted)
     await assertCheckoutNotErasureSentinel(
       { id: customer.metadata["userId"] ?? null, email: customer.email },

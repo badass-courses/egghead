@@ -26,6 +26,7 @@ const input: Input = {
   user,
   merchantAccountId: "synthetic-merchant",
   live: false,
+  findCustomerOwner: async () => mapping,
   adapter: {
     getMerchantCustomerForUserId: async () => mapping,
     createMerchantCustomer: async (data) => {

@@ -112,13 +112,13 @@ export async function projectFreshGrantEvent(
   const record = await projectShadowEvent(input, reader, observedAt, catalogue);
   return {
     record,
+    customerForSubscription: (id: string) => referenceId(subscriptions.get(id)?.customer) ?? null,
     customerIds: () =>
       [
         ...new Set(
           record.subscriptions.flatMap((sub) => {
             const customer = referenceId(subscriptions.get(sub.stripeSubscriptionId)?.customer);
-            if (!customer) throw new Error("Grant customer identity missing");
-            return [customer];
+            return customer ? [customer] : [];
           }),
         ),
       ].toSorted(),

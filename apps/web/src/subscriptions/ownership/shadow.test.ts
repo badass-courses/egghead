@@ -718,7 +718,7 @@ describe("signed POST and isolation fences", () => {
     );
   });
 
-  it("fences the grant route to its one fixed SQL store, never app DB, Rails tooling or native writers", () => {
+  it("fences the grant route, catch-up and reconciliation to the fixed SQL store, never app DB or native writers", () => {
     const grants = resolve(dirname(fileURLToPath(import.meta.url)), "../grants");
     const shadow = resolve(grants, "../shadow");
     const visited = new Set<string>();
@@ -748,6 +748,13 @@ describe("signed POST and isolation fences", () => {
             if (specifier === "@egghead/core/erasure-sentinel")
               walk(resolve(grants, "../../../../../packages/core/src/erasure-sentinel.ts"));
             else if (specifier.startsWith(".")) walk(resolve(dirname(path), `${specifier}.ts`));
+            else if (specifier === "node:timers/promises")
+              expect(path).toBe(resolve(grants, "replay-fetch.ts"));
+            else if (specifier === "node:util")
+              expect([
+                resolve(grants, "catch-up.ts"),
+                resolve(grants, "reconcile-parked.ts"),
+              ]).toContain(path);
             else expect(["zod", "node:crypto", "node:url"]).toContain(specifier);
           }
         }
@@ -756,6 +763,8 @@ describe("signed POST and isolation fences", () => {
       inspect(source);
     };
     walk(resolve(grants, "../../app/api/stripe/subscription-grants/route.ts"));
+    walk(resolve(grants, "catch-up.ts"));
+    walk(resolve(grants, "reconcile-parked.ts"));
     expect(visited.has(resolve(grants, "mysql-store.ts"))).toBe(true);
     expect(visited.has(resolve(shadow, "mysql-store.ts"))).toBe(false);
     expect(visited.has(resolve(grants, "read-snapshot.ts"))).toBe(false);

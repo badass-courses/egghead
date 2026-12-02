@@ -1,6 +1,5 @@
 import { createHmac } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { NonRetriableError } from "inngest";
 import { dispatchGrantEvent, handleGrantRequest, type GrantDependencies } from "../grants/handler";
 import type { GrantBoundary } from "../grants/policy";
 import { mapInOrder } from "../grants/in-order";
@@ -160,7 +159,7 @@ describe("erased financial sentinel parks grant delivery", () => {
     expect(store.receipts.get(event.id)?.parked?.reason).toBe("erasure_sentinel_user");
     expect(store.grants.get(grant.id)?.expiresAt).toBe(grant.expiresAt);
   });
-  it("missing HMAC configuration retries and never commits or grants", async () => {
+  it("missing event-time HMAC parks with unavailable reference, never 503 or access", async () => {
     const { store, deps } = setup();
     deps.erasureSupportKey = undefined;
     vi.spyOn(console, "error").mockImplementation(() => {});
@@ -171,11 +170,12 @@ describe("erased financial sentinel parks grant delivery", () => {
       now * 1000,
       true,
     );
-    expect(response.status).toBe(503);
-    expect(store.receipts.size).toBe(0);
+    expect(response.status).toBe(200);
+    expect(store.receipts.size).toBe(1);
+    expect(store.receipts.get(event.id)?.parked?.customerRef).toBe("unavailable");
     expect(store.grants.get(grant.id)?.expiresAt).toBe(grant.expiresAt);
   });
-  it("catch-up stops non-retryably on fresh and already parked events", async () => {
+  it("catch-up records parked ids and continues on fresh and already parked events", async () => {
     const { store, deps } = setup();
     vi.spyOn(console, "error").mockImplementation(() => {});
     const input = {
@@ -188,9 +188,8 @@ describe("erased financial sentinel parks grant delivery", () => {
       now: now * 1000,
     };
     await mapInOrder([0, 1], async () => {
-      const failure: unknown = await catchUpGrantEvents(input).catch((error: unknown) => error);
-      expect(failure).toBeInstanceOf(NonRetriableError);
-      expect(failure).toMatchObject({ message: "erasure_parked_paid_order" });
+      const result = await catchUpGrantEvents(input);
+      expect(result.parked).toEqual([event.id]);
     });
     expect(store.receipts.size).toBe(1);
   });

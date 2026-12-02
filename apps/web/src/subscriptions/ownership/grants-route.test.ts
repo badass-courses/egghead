@@ -12,7 +12,7 @@ const io = vi.hoisted(() => ({
 vi.mock("mysql2/promise", () => ({ default: { createConnection: io.connect } }));
 vi.mock("../grants/configuration", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../grants/configuration")>();
-  return { ...actual, grantDependencies: vi.fn(actual.grantDependencies) };
+  return { ...actual, grantEventDependencies: vi.fn(actual.grantEventDependencies) };
 });
 const keys = [
   "EGGHEAD_GRANT_WRITER_ENABLED",
@@ -68,7 +68,7 @@ describe("thin signed imported-grant route", () => {
     const route = await import("../../app/api/stripe/subscription-grants/route");
     expect(route).not.toHaveProperty("runtime");
     expect((await route.POST(request("synthetic"))).status).toBe(503);
-    expect(config.grantDependencies).not.toHaveBeenCalled();
+    expect(config.grantEventDependencies).not.toHaveBeenCalled();
     expect(io.connect).not.toHaveBeenCalled();
     expect(io.fetch).not.toHaveBeenCalled();
   });
@@ -78,7 +78,7 @@ describe("thin signed imported-grant route", () => {
     const config = await import("../grants/configuration");
     const route = await import("../../app/api/stripe/subscription-grants/route");
     expect((await route.POST(request("wrong_synthetic_secret"))).status).toBe(400);
-    expect(config.grantDependencies).not.toHaveBeenCalled();
+    expect(config.grantEventDependencies).not.toHaveBeenCalled();
     expect(io.connect).not.toHaveBeenCalled();
     expect(io.fetch).not.toHaveBeenCalled();
   });
@@ -88,7 +88,7 @@ describe("thin signed imported-grant route", () => {
     const config = await import("../grants/configuration");
     const route = await import("../../app/api/stripe/subscription-grants/route");
     expect((await route.POST(request("synthetic_grant_secret"))).status).toBe(503);
-    expect(config.grantDependencies).toHaveBeenCalledOnce();
+    expect(config.grantEventDependencies).toHaveBeenCalledOnce();
     expect(io.connect).not.toHaveBeenCalled();
     expect(io.fetch).not.toHaveBeenCalled();
   });
@@ -120,7 +120,7 @@ describe("thin signed imported-grant route", () => {
     const config = await import("../grants/configuration");
     const route = await import("../../app/api/stripe/subscription-grants/route");
     expect((await route.POST(request("synthetic_shadow_secret"))).status).toBe(503);
-    expect(config.grantDependencies).not.toHaveBeenCalled();
+    expect(config.grantEventDependencies).not.toHaveBeenCalled();
   });
   it("GET is 405, including while disabled", async () => {
     const route = await import("../../app/api/stripe/subscription-grants/route");

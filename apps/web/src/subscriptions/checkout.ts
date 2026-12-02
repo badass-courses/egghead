@@ -257,6 +257,12 @@ export async function createMembershipCheckout(input: {
         createMerchantCustomer: adapter.createMerchantCustomer.bind(adapter),
       },
       customers: payments.stripe.customers,
+      findCustomerOwner: async (resolvedCustomerId) => {
+        const saved = await db.query.merchantCustomer.findFirst({
+          where: eq(merchantCustomer.identifier, resolvedCustomerId),
+        });
+        return saved ? { userId: saved.userId } : null;
+      },
     });
     const metadata = {
       country: checkoutReservation.country,

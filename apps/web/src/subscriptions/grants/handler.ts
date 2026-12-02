@@ -90,6 +90,18 @@ function sourceRoster(
     period,
   };
 }
+function accessSubjects(
+  snapshot: Awaited<ReturnType<typeof projectFreshGrantEvent>>,
+  event: ShadowEvent,
+) {
+  return snapshot.record.reason === "rails-owner"
+    ? snapshot.record.subscriptions.filter(
+        (sub) =>
+          terminalGrantEvent(event.type, sub.status) ||
+          (!event.type.startsWith("charge.") && (sub.billingAccess || sub.status === "past_due")),
+      )
+    : [];
+}
 const missingLineage: TeamPeriodEvidence = {
   kind: "refused",
   reason: "team_period_lineage_missing",
@@ -108,7 +120,12 @@ export interface GrantDependencies {
 /** Internal dispatcher for signature-verified delivery or explicit offline replay.
  * No HTTP caller can supply observations or bypass fresh reads through this API.
  */
-export async function dispatchGrantEvent(raw: unknown, deps: GrantDependencies, now = Date.now()) {
+export async function dispatchGrantEvent(
+  raw: unknown,
+  deps: GrantDependencies,
+  now = Date.now(),
+  resolution?: { operator: string },
+) {
   const event = shadowEventSchema.safeParse(raw);
   if (!event.success) return { status: "ignored" as const };
   let preflight: Awaited<ReturnType<typeof projectFreshGrantEvent>> | undefined;
@@ -126,10 +143,12 @@ export async function dispatchGrantEvent(raw: unknown, deps: GrantDependencies, 
       // quiesced writers. A parked claim/receipt commits without access updates.
       const customers = first.customerIds();
       const park = async (customerId: string): Promise<GrantReceipt> => {
-        const parked = await erasureSentinelSupportFault({
-          customerId,
-          key: deps.erasureSupportKey,
-        });
+        const parked = deps.erasureSupportKey
+          ? await erasureSentinelSupportFault({ customerId, key: deps.erasureSupportKey })
+          : {
+              ...(await erasureSentinelSupportFault({ customerId: null, key: undefined })),
+              customerRef: "unavailable",
+            };
         return {
           eventId: event.data.id,
           observedAt: now,
@@ -143,17 +162,28 @@ export async function dispatchGrantEvent(raw: unknown, deps: GrantDependencies, 
           unresolvedDeletedCustomers: 0,
         };
       };
-      const erasedCustomer = (await transaction.sentinelCustomers(customers))[0];
+      const affected = accessSubjects(first, event.data);
+      const accessCustomers = affected.flatMap((sub) => {
+        const customer = first.customerForSubscription(sub.stripeSubscriptionId);
+        return customer ? [customer] : [];
+      });
+      const erasedCustomer = (await transaction.sentinelCustomers(accessCustomers))[0];
       if (erasedCustomer) return park(erasedCustomer);
       const mapping = new Map<string, string[]>();
       await mapInOrder(first.record.subscriptions, async (sub) => {
         mapping.set(sub.stripeSubscriptionId, await transaction.mappings(sub.stripeSubscriptionId));
       });
       const grants = await transaction.lockGrants([...mapping.values()].flat());
-      if ([...grants.values()].flat().some((row) => row.erasureSentinel)) {
-        const customer = customers[0];
-        if (!customer) throw new Error("Grant customer identity missing");
-        return park(customer);
+      if (first.record.reason === "rails-owner") {
+        for (const sub of affected) {
+          const sources = mapping.get(sub.stripeSubscriptionId) ?? [];
+          if (
+            sources.some((source) => (grants.get(source) ?? []).some((row) => row.erasureSentinel))
+          ) {
+            const customer = first.customerForSubscription(sub.stripeSubscriptionId);
+            if (customer) return park(customer);
+          }
+        }
       }
       // Crucial ordering: serialize on existing grant rows THEN re-read Stripe.
       // Reading before waiting for locks lets an old paid worker overwrite a
@@ -165,7 +195,13 @@ export async function dispatchGrantEvent(raw: unknown, deps: GrantDependencies, 
         deps.catalogue,
         deps.pauseWaivers,
       );
-      if (fresh.customerIds().some((id) => !customers.includes(id)))
+      if (
+        fresh.customerIds().some((id) => !customers.includes(id)) ||
+        accessSubjects(fresh, event.data).some((sub) => {
+          const customer = fresh.customerForSubscription(sub.stripeSubscriptionId);
+          return customer !== null && !accessCustomers.includes(customer);
+        })
+      )
         throw new Error("Fresh customer identity changed while locking; retry");
       const outcomes: GrantOutcome[] = [];
       await mapInOrder(fresh.record.subscriptions, async (sub) => {
@@ -311,7 +347,11 @@ export async function dispatchGrantEvent(raw: unknown, deps: GrantDependencies, 
       const snapshot = preflight;
       // Avoid paid/lineage reads for known erased financial identities. This is
       // only an optimization: the authoritative check takes locks in work().
-      if ((await read.sentinelCustomers(snapshot.customerIds())).length) return;
+      const accessCustomers = accessSubjects(snapshot, event.data).flatMap((sub) => {
+        const customer = snapshot.customerForSubscription(sub.stripeSubscriptionId);
+        return customer ? [customer] : [];
+      });
+      if ((await read.sentinelCustomers(accessCustomers)).length) return;
       const sources = new Map<string, string[]>();
       await mapInOrder(snapshot.record.subscriptions, async (sub) => {
         sources.set(sub.stripeSubscriptionId, await read.mappings(sub.stripeSubscriptionId));
@@ -355,11 +395,15 @@ export async function dispatchGrantEvent(raw: unknown, deps: GrantDependencies, 
         periods.set(id, { start, needed, evidence });
       });
     },
+    resolution,
   );
   const parked = result.status === "complete" ? result.receipt.parked : result.parked;
   if (parked) {
     console.error(JSON.stringify({ ...parked, stripeEventId: event.data.id }));
-    deps.log({ name: "subscription.grants.complete", counts: { parked: 1 } });
+    deps.log({
+      name: "subscription.grants.complete",
+      counts: { parked: result.status === "complete" ? 1 : 0 },
+    });
   } else if (result.status === "complete") {
     const counts: Record<string, number> = {
       parked: 0,

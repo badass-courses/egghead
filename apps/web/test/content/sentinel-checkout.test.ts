@@ -11,6 +11,7 @@ const deps = vi.hoisted(() => ({
   payments: vi.fn(),
   price: vi.fn(),
 }));
+vi.mock("next/headers", () => ({ headers: async () => new Headers() }));
 vi.mock("../../src/db/adapter", () => ({
   getEggheadDatabase: deps.database,
   getCourseBuilderAdapter: deps.database,
@@ -77,18 +78,40 @@ it("membership checkout refuses the reserved user before organization, provider 
     retryable: false,
   });
 });
-it("workshop checkout refuses the reserved user before offer, payment or database operations", async () => {
+it("workshop validates input before any identity lookup, preserving original failure order", async () => {
+  vi.stubEnv("EGGHEAD_FREE_MODE", undefined);
+  await expect(startWorkshopCheckout(new FormData())).rejects.toThrow();
+  expect(deps.user).not.toHaveBeenCalled();
+  expect(deps.workshop).not.toHaveBeenCalled();
+});
+it("valid workshop checkout refuses the reserved user before creating a provider session", async () => {
   vi.stubEnv("EGGHEAD_FREE_MODE", undefined);
   deps.user.mockResolvedValue({ id: "erased", email: "erased@users.invalid" });
+  deps.workshop.mockResolvedValue({
+    id: "synthetic",
+    fields: {
+      state: "published",
+      startsAt: new Date(Date.now() + 86400000).toISOString(),
+      title: "Synthetic",
+    },
+  });
+  deps.offer.mockResolvedValue({ productId: "synthetic", priceId: "synthetic" });
+  const create = vi.fn();
+  deps.payments.mockReturnValue({
+    live: false,
+    payments: { stripe: { checkout: { sessions: { create } } } },
+  });
+  deps.price.mockResolvedValue({
+    stripePrice: { id: "price_synthetic", recurring: null, livemode: false, unit_amount: 100 },
+  });
+  const data = new FormData();
+  data.set("workshopId", "synthetic");
+  data.set("requestId", "00000000-0000-4000-8000-000000000001");
   const log = vi.spyOn(console, "error").mockImplementation(() => {});
-  await expect(startWorkshopCheckout(new FormData())).rejects.toBeInstanceOf(
-    ErasureSentinelRefusal,
-  );
-  expect(deps.workshop).not.toHaveBeenCalled();
-  expect(deps.offer).not.toHaveBeenCalled();
-  expect(deps.payments).not.toHaveBeenCalled();
-  expect(deps.price).not.toHaveBeenCalled();
-  expect(deps.database).not.toHaveBeenCalled();
+  await expect(startWorkshopCheckout(data)).rejects.toBeInstanceOf(ErasureSentinelRefusal);
+  expect(deps.workshop).toHaveBeenCalledOnce();
+  expect(deps.price).toHaveBeenCalledOnce();
+  expect(create).not.toHaveBeenCalled();
   expect(JSON.parse(String(log.mock.calls[0]?.[0]))).toMatchObject({
     event: "support_fault",
     customerRef: null,

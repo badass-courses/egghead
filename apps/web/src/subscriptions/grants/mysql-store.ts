@@ -3,7 +3,12 @@ import mysql from "mysql2/promise";
 import { z } from "zod";
 import { EGGHEAD_SUBSCRIPTION_ENTITLEMENT } from "../access";
 import { IMPORTED_GRANT_SOURCE, type GrantBoundary } from "./policy";
-import type { GrantStore, GrantTransaction } from "./store";
+import {
+  assertGrantResolution,
+  type GrantStore,
+  type GrantTransaction,
+  type ParkedInspection,
+} from "./store";
 import { mapInOrder } from "./in-order";
 import { readPayerEvidence } from "./payer-evidence";
 
@@ -24,10 +29,7 @@ const parkedFault = z.object({
   name: z.literal("erasure_parked_paid_order"),
   code: z.literal("erasure_parked_paid_order"),
   reason: z.literal("erasure_sentinel_user"),
-  customerRef: z
-    .string()
-    .regex(/^[a-f0-9]{24}$/)
-    .nullable(),
+  customerRef: z.union([z.string().regex(/^[a-f0-9]{24}$/), z.literal("unavailable")]).nullable(),
   retryable: z.literal(false),
 });
 const receiptRows = z.tuple([
@@ -40,6 +42,34 @@ function duplicateReceipt(row: z.infer<typeof receiptRows>[0][number]) {
     status: "duplicate" as const,
     ...(raw != null ? { parked: parkedFault.parse(raw) } : {}),
   };
+}
+const inspectionRows = z.tuple([
+  z.array(
+    z.object({
+      stripeEventId: z.string(),
+      observedAt: z.coerce.number(),
+      parked: z.unknown(),
+      resolvedAt: z.coerce.number().nullable(),
+      operator: z.string().nullable(),
+    }),
+  ),
+  z.unknown(),
+]);
+function inspectReceipt(raw: unknown): ParkedInspection | null {
+  const row = inspectionRows.parse(raw)[0][0];
+  if (!row) return null;
+  const value: unknown = typeof row.parked === "string" ? JSON.parse(row.parked) : row.parked;
+  return value == null
+    ? null
+    : {
+        eventId: row.stripeEventId,
+        observedAt: row.observedAt,
+        parked: parkedFault.parse(value),
+        resolution:
+          row.resolvedAt !== null && row.operator !== null
+            ? { resolvedAt: row.resolvedAt, operator: row.operator }
+            : null,
+      };
 }
 const changed = z.tuple([z.object({ affectedRows: z.number().int() }), z.unknown()]);
 const date = z.date().nullable();
@@ -78,28 +108,56 @@ const membershipRows = z.tuple([
   z.unknown(),
 ]);
 
+const customerMappings = z.tuple([
+  z.array(z.object({ id: z.string(), customerId: z.string(), userId: z.string().nullable() })),
+  z.unknown(),
+]);
 async function sentinelCustomers(db: GrantConnection, customerIds: string[], lock: boolean) {
   const ids = [...new Set(customerIds)].toSorted();
   if (!ids.length) return [];
-  const result = z
-    .tuple([
-      z.array(
-        z.object({
-          customerId: z.string(),
-          userId: z.string().nullable(),
-          email: z.string().nullable(),
+  const discovered = customerMappings.parse(
+    await db.execute(
+      `SELECT /*vt+ QUERY_TIMEOUT_MS=2000 */ id, identifier AS customerId, userId FROM egghead_MerchantCustomer WHERE identifier IN (${ids.map(() => "?").join(",")}) ORDER BY id`,
+      ids,
+    ),
+  )[0];
+  // Discover without locking, then lock ONLY mapping primary rows in id order.
+  // No JOIN in a locking query: login's User row can never join this lock set.
+  const selected = lock
+    ? (
+        await mapInOrder(
+          discovered.map((row) => row.id).toSorted(),
+          async (id) =>
+            customerMappings.parse(
+              await db.execute(
+                "SELECT /*vt+ QUERY_TIMEOUT_MS=2000 */ id, identifier AS customerId, userId FROM egghead_MerchantCustomer WHERE id = ? FOR UPDATE",
+                [id],
+              ),
+            )[0],
+        )
+      ).flat()
+    : discovered;
+  const userIds = [...new Set(selected.flatMap((row) => (row.userId ? [row.userId] : [])))];
+  const users = userIds.length
+    ? z
+        .tuple([z.array(z.object({ id: z.string(), email: z.string().nullable() })), z.unknown()])
+        .parse(
+          await db.execute(
+            `SELECT /*vt+ QUERY_TIMEOUT_MS=2000 */ id, email FROM egghead_User WHERE id IN (${userIds.map(() => "?").join(",")})`,
+            userIds,
+          ),
+        )[0]
+    : [];
+  const emails = new Map(users.map((user) => [user.id, user.email]));
+  return selected
+    .filter(
+      (row) =>
+        ids.includes(row.customerId) &&
+        isErasureSentinelUser({
+          id: row.userId,
+          email: row.userId ? (emails.get(row.userId) ?? null) : null,
         }),
-      ),
-      z.unknown(),
-    ])
-    .parse(
-      await db.execute(
-        `SELECT /*vt+ QUERY_TIMEOUT_MS=2000 */ mc.identifier AS customerId, mc.userId, u.email FROM egghead_MerchantCustomer mc LEFT JOIN egghead_User u ON u.id = mc.userId WHERE mc.identifier IN (${ids.map(() => "?").join(",")}) ORDER BY mc.identifier, mc.id${lock ? " FOR UPDATE" : ""}`,
-        ids,
-      ),
-    );
-  return result[0]
-    .filter((row) => isErasureSentinelUser({ id: row.userId, email: row.email }))
+    )
     .map((row) => row.customerId);
 }
 
@@ -160,7 +218,38 @@ export function createMysqlGrantStore(
   const options = grantDatabaseOptions(raw, username, database);
   const connection = connect ?? (() => mysql.createConnection(options));
   return {
-    async process(eventId, work, prepare) {
+    async inspectParked(eventId) {
+      const db = await connection();
+      try {
+        return inspectReceipt(
+          await db.execute(
+            "SELECT r.stripeEventId, r.observedAt, JSON_EXTRACT(r.receipt, '$.parked') AS parked, x.resolvedAt, x.operator FROM GrantEventReceipt r LEFT JOIN GrantEventResolution x ON x.stripeEventId = r.stripeEventId WHERE r.stripeEventId = ?",
+            [eventId],
+          ),
+        );
+      } finally {
+        await db.end();
+      }
+    },
+    async unresolvedParkedCount() {
+      const db = await connection();
+      try {
+        const countRows = z
+          .tuple([z.array(z.object({ n: z.coerce.number() })), z.unknown()])
+          .parse(
+            await db.execute(
+              "SELECT /*vt+ QUERY_TIMEOUT_MS=2000 */ COUNT(*) AS n FROM GrantEventReceipt r LEFT JOIN GrantEventResolution x ON x.stripeEventId = r.stripeEventId WHERE JSON_EXTRACT(r.receipt, '$.parked') IS NOT NULL AND x.stripeEventId IS NULL",
+              [],
+            ),
+          );
+        const count = countRows[0][0]?.n;
+        if (count === undefined) throw new Error("Grant parking health unavailable");
+        return count;
+      } finally {
+        await db.end();
+      }
+    },
+    async process(eventId, work, prepare, resolution) {
       try {
         const db = await connection();
         try {
@@ -168,17 +257,19 @@ export function createMysqlGrantStore(
           if (prepare) {
             // Read-only duplicate probe avoids provider work on delivered events.
             // The transactional unique claim remains the authority for races.
-            const existing = receiptRows.parse(
-              await db.execute(
-                "SELECT stripeEventId, JSON_EXTRACT(receipt, '$.parked') AS parked FROM GrantEventReceipt WHERE stripeEventId = ?",
-                [eventId],
-              ),
-            );
-            const completed = existing[0][0];
-            if (completed) {
-              if (completed.stripeEventId !== eventId)
-                throw new Error("Grant receipt identity mismatch");
-              return duplicateReceipt(completed);
+            if (!resolution) {
+              const existing = receiptRows.parse(
+                await db.execute(
+                  "SELECT stripeEventId, JSON_EXTRACT(receipt, '$.parked') AS parked FROM GrantEventReceipt WHERE stripeEventId = ?",
+                  [eventId],
+                ),
+              );
+              const completed = existing[0][0];
+              if (completed) {
+                if (completed.stripeEventId !== eventId)
+                  throw new Error("Grant receipt identity mismatch");
+                return duplicateReceipt(completed);
+              }
             }
             await prepare({
               sentinelCustomers: async (ids) => sentinelCustomers(db, ids, false),
@@ -237,24 +328,50 @@ export function createMysqlGrantStore(
           await db.beginTransaction();
           const startedAt = Date.now();
           try {
-            try {
-              await db.execute(
-                "INSERT /*vt+ QUERY_TIMEOUT_MS=2000 */ INTO GrantEventClaim (stripeEventId) VALUES (?)",
-                [eventId],
-              );
-            } catch (error) {
-              if (!duplicate.safeParse(error).success) throw error;
-              const existing = receiptRows.parse(
+            if (resolution) {
+              const claim = receiptRows.parse(
                 await db.execute(
-                  "SELECT stripeEventId, JSON_EXTRACT(receipt, '$.parked') AS parked FROM GrantEventReceipt WHERE stripeEventId = ?",
+                  "SELECT /*vt+ QUERY_TIMEOUT_MS=2000 */ stripeEventId FROM GrantEventClaim WHERE stripeEventId = ? FOR UPDATE",
                   [eventId],
                 ),
               );
-              const completed = existing[0][0];
-              if (!completed || completed.stripeEventId !== eventId) throw error;
-              await db.rollback();
-              return duplicateReceipt(completed);
-            }
+              const original = inspectReceipt(
+                await db.execute(
+                  "SELECT /*vt+ QUERY_TIMEOUT_MS=2000 */ stripeEventId, observedAt, JSON_EXTRACT(receipt, '$.parked') AS parked, NULL AS resolvedAt, NULL AS operator FROM GrantEventReceipt WHERE stripeEventId = ? FOR UPDATE",
+                  [eventId],
+                ),
+              );
+              if (claim[0][0]?.stripeEventId !== eventId || original?.eventId !== eventId)
+                throw new Error("No parked event to reconcile");
+              const resolved = receiptRows.parse(
+                await db.execute(
+                  "SELECT stripeEventId FROM GrantEventResolution WHERE stripeEventId = ?",
+                  [eventId],
+                ),
+              );
+              if (resolved[0][0]) {
+                await db.rollback();
+                return { status: "duplicate" as const };
+              }
+            } else
+              try {
+                await db.execute(
+                  "INSERT /*vt+ QUERY_TIMEOUT_MS=2000 */ INTO GrantEventClaim (stripeEventId) VALUES (?)",
+                  [eventId],
+                );
+              } catch (error) {
+                if (!duplicate.safeParse(error).success) throw error;
+                const existing = receiptRows.parse(
+                  await db.execute(
+                    "SELECT stripeEventId, JSON_EXTRACT(receipt, '$.parked') AS parked FROM GrantEventReceipt WHERE stripeEventId = ?",
+                    [eventId],
+                  ),
+                );
+                const completed = existing[0][0];
+                if (!completed || completed.stripeEventId !== eventId) throw error;
+                await db.rollback();
+                return duplicateReceipt(completed);
+              }
             const locked = new Map<string, GrantBoundary>();
             const transaction: GrantTransaction = {
               sentinelCustomers: async (ids) => sentinelCustomers(db, ids, true),
@@ -369,10 +486,17 @@ export function createMysqlGrantStore(
             if (Date.now() - startedAt > 15_000)
               throw new Error("Grant transaction deadline exceeded");
             if (receipt.eventId !== eventId) throw new Error("Grant receipt event mismatch");
-            await db.execute(
-              "INSERT INTO GrantEventReceipt (stripeEventId, observedAt, receipt) VALUES (?, ?, ?)",
-              [eventId, receipt.observedAt, JSON.stringify(receipt)],
-            );
+            if (resolution) {
+              assertGrantResolution(receipt, resolution.operator);
+              await db.execute(
+                "INSERT /*vt+ QUERY_TIMEOUT_MS=2000 */ INTO GrantEventResolution (stripeEventId, resolvedAt, operator, receipt) VALUES (?, ?, ?, ?)",
+                [eventId, receipt.observedAt, resolution.operator, JSON.stringify(receipt)],
+              );
+            } else
+              await db.execute(
+                "INSERT INTO GrantEventReceipt (stripeEventId, observedAt, receipt) VALUES (?, ?, ?)",
+                [eventId, receipt.observedAt, JSON.stringify(receipt)],
+              );
             await db.commit();
             return { status: "complete" as const, receipt };
           } catch (error) {

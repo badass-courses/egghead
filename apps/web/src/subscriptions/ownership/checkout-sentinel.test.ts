@@ -26,6 +26,7 @@ function setup() {
     update: vi.fn(),
   };
   return {
+    findCustomerOwner: vi.fn(async () => ({ userId: "person" })),
     user: { id: "person", email: "person@example.test" },
     merchantAccountId: "ma_synthetic",
     live: false,
@@ -100,6 +101,48 @@ describe("checkout sentinel refusal before provider mutation", () => {
       expect(input.adapter.createMerchantCustomer).not.toHaveBeenCalled();
     },
   );
+  it("finds Scrubber's reassigned mapping by Stripe id, not the returning actor or unchanged provider metadata", async () => {
+    vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "synthetic_key");
+    const mapping = {
+      id: "mc_synthetic",
+      userId: "erased",
+      identifier: "cus_synthetic",
+      merchantAccountId: "ma_synthetic",
+      status: 1,
+      createdAt: null,
+    };
+    const customer = {
+      id: "cus_synthetic",
+      email: "person@example.test",
+      livemode: false,
+      metadata: { userId: "person", egghead_owner: "cb", egghead_owner_timeline: "cb@0" },
+    };
+    const create = vi.fn(async () => customer),
+      update = vi.fn(),
+      save = vi.fn();
+    const findCustomerOwner = vi.fn(async (id: string) =>
+      id === mapping.identifier ? { userId: mapping.userId } : null,
+    );
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await expect(
+      getCheckoutCustomer({
+        user: { id: "person", email: customer.email },
+        merchantAccountId: "ma_synthetic",
+        live: false,
+        adapter: {
+          getMerchantCustomerForUserId: async (userId) =>
+            userId === mapping.userId ? mapping : null,
+          createMerchantCustomer: save,
+        },
+        customers: { create, retrieve: async () => customer, update },
+        findCustomerOwner,
+      }),
+    ).rejects.toBeInstanceOf(ErasureSentinelRefusal);
+    expect(create).toHaveBeenCalledOnce(); // Existing idempotent Stripe customer reused; metadata is untouched by erasure.
+    expect(findCustomerOwner).toHaveBeenCalledWith("cus_synthetic");
+    expect(update).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+  });
   it("missing keyed logging configuration never becomes checkout permission", async () => {
     vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
     await expect(

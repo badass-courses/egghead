@@ -1,5 +1,6 @@
 import { createShadowStripeReader } from "../shadow/stripe-reader";
 import { grantWriterEnabled } from "./policy";
+import { assertGrantWriterStartup } from "./readiness";
 import { createMysqlGrantStore } from "./mysql-store";
 import type { GrantDependencies } from "./handler";
 import { requireApprovedPauseWaivers } from "./pause-waivers";
@@ -9,10 +10,12 @@ import { createTeamPeriodReader } from "./team-period";
 /** Construct per verified request; never cache these deadline-bearing dependencies.
  * No reader/admin/auth credential fallback.
  */
-export function grantDependencies(
-  env: Record<string, string | undefined> = process.env,
+function buildGrantDependencies(
+  env: Record<string, string | undefined>,
+  keyMode: "required" | "event-fallback",
 ): GrantDependencies {
   if (!grantWriterEnabled(env)) throw new Error("Imported grant writer disabled");
+  if (keyMode === "required") assertGrantWriterStartup(env);
   const url = env["GRANT_WRITER_DATABASE_URL"];
   const username = env["GRANT_WRITER_USERNAME"];
   const key = env["STRIPE_SHADOW_READ_KEY"];
@@ -46,4 +49,18 @@ export function grantDependencies(
       console.info(JSON.stringify(summary));
     },
   };
+}
+
+/** Config load, readiness and operator tools require the named key. */
+export function grantDependencies(
+  env: Record<string, string | undefined> = process.env,
+): GrantDependencies {
+  return buildGrantDependencies(env, "required");
+}
+/** Signed event delivery only, after instrumentation validated startup. An
+ * unexpectedly lost key must park safely, not start a webhook 503 loop. */
+export function grantEventDependencies(
+  env: Record<string, string | undefined> = process.env,
+): GrantDependencies {
+  return buildGrantDependencies(env, "event-fallback");
 }

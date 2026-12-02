@@ -1,5 +1,3 @@
-import { ErasureSentinelRefusal } from "@egghead/core/erasure-sentinel";
-import { NonRetriableError } from "inngest";
 import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
@@ -40,6 +38,7 @@ export async function catchUpGrantEvents(
   )
     throw new CatchUpWindowError("Catch-up window outside Stripe event retention or invalid");
   const outcomes: Record<string, number> = {};
+  const parkedEvents: string[] = [];
   const result = {
     mode: input.mode,
     enumerated: 0,
@@ -47,6 +46,7 @@ export async function catchUpGrantEvents(
     ignored: 0,
     complete: 0,
     duplicate: 0,
+    parked: parkedEvents,
     outcomes,
   };
   for await (const raw of input.stripe.events(input.from, input.to)) {
@@ -69,7 +69,10 @@ export async function catchUpGrantEvents(
         : applied.status === "duplicate"
           ? applied.parked
           : undefined;
-    if (parked) throw new NonRetriableError(new ErasureSentinelRefusal().message);
+    if (parked) {
+      if (!result.parked.includes(event.id)) result.parked.push(event.id);
+      continue;
+    }
     if (applied.status === "duplicate") result.duplicate++;
     else if (applied.status === "complete") {
       result.complete++;
