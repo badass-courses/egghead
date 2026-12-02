@@ -48,7 +48,9 @@ export function shadowDatabaseOptions(
     user,
     password: decodeURIComponent(url.password),
     database,
-    ...(planetScale ? { ssl: { rejectUnauthorized: true } } : {}),
+    ...(planetScale
+      ? { ssl: { rejectUnauthorized: true, verifyIdentity: true, minVersion: "TLSv1.2" } }
+      : {}),
     timezone: "Z",
     connectTimeout: 10_000,
   };

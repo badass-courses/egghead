@@ -43,6 +43,27 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllEnvs());
 
+describe("verified MySQL TLS options", () => {
+  it.each([
+    "mysql://aws.connect.psdb.cloud/egghead",
+    "mysql://aws.connect.psdb.cloud/egghead?sslaccept=accept_invalid_certs",
+    "mysql://localhost/fixture?sslaccept=strict",
+  ])("verifies chain, hostname and TLS minimum without connecting: %s", async (url) => {
+    const { mysqlConnectionOptionsFromUrl } = await import("./local-docker");
+    expect(mysqlConnectionOptionsFromUrl(url).ssl).toEqual({
+      rejectUnauthorized: true,
+      verifyIdentity: true,
+      minVersion: "TLSv1.2",
+    });
+    expect(driver.createPool).not.toHaveBeenCalled();
+  });
+  it("keeps ordinary local Docker connections without TLS", async () => {
+    const { mysqlConnectionOptionsFromUrl } = await import("./local-docker");
+    expect(mysqlConnectionOptionsFromUrl("mysql://127.0.0.1/fixture").ssl).toBeUndefined();
+    expect(driver.createPool).not.toHaveBeenCalled();
+  });
+});
+
 describe("separate auth database capability", () => {
   it("uses the auth writer without opening the ordinary content connection", async () => {
     const { getAuthMysqlPool } = await import("./auth-database");
@@ -55,13 +76,17 @@ describe("separate auth database capability", () => {
     ]);
     expect(driver.createPool.mock.calls[0]?.[0]).toMatchObject({
       user: "auth",
+      ssl: { rejectUnauthorized: true, verifyIdentity: true, minVersion: "TLSv1.2" },
       multipleStatements: false,
     });
     const reader = getEggheadMysqlPool();
     expect(() => reader.execute(AUTH_QUERY_FINGERPRINTS.createSession, ["synthetic"])).toThrow(
       /non-read/,
     );
-    expect(driver.createPool.mock.calls[1]?.[0]).toMatchObject({ user: "reader" });
+    expect(driver.createPool.mock.calls[1]?.[0]).toMatchObject({
+      user: "reader",
+      ssl: { rejectUnauthorized: true, verifyIdentity: true, minVersion: "TLSv1.2" },
+    });
     expect(driver.execute).toHaveBeenCalledOnce();
   });
 

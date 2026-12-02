@@ -1,0 +1,184 @@
+import { z } from "zod";
+import { rediscoveryFindings } from "./erasure-cb-rediscovery";
+import { scalar, keyed, type Snapshot, type Match } from "./erasure-cb-model";
+import {
+  queryRows,
+  deadlineTimeout,
+  verifyBatch,
+  changeBatches,
+  isReadBudgetError,
+  type Db,
+} from "./erasure-cb-store";
+import { discover, heldOwnSnapshot, targeted, type Discovery } from "./erasure-cb-reads";
+import { inventory } from "./erasure-cb-store";
+import { refuse } from "./erasure-cb-evidence";
+import { sequence } from "./erasure-cb-sequence";
+const row = z.record(z.string(), scalar),
+  snapshot = z.record(z.string(), z.array(row));
+export const readbackSchema = z.object({
+  kind: z.literal("readback-v2"),
+  grantWriterPauseReference: z.string(),
+  journal: z.array(
+    z.object({
+      event: z.string(),
+      subject: z.string().optional(),
+      approvedDeleteSubjects: z.array(z.string()).optional(),
+    }),
+  ),
+  source: z.string(),
+  schema: z.string(),
+  receiptSha: z.string(),
+  sentinelGuardLive: z.string(),
+  supportFaults: z.array(z.object({ prefix: z.string(), kind: z.string() })),
+  deleted: z.array(
+    z.object({
+      id: z.string(),
+      hmac: z.string(),
+      changes: z.array(z.object({ table: z.string(), key: row, before: row, set: row.nullable() })),
+    }),
+  ),
+  held: z.array(
+    z.object({ id: z.string(), hmac: z.string(), anchorOnly: z.boolean(), expected: snapshot }),
+  ),
+});
+export type ReadbackPlan = z.infer<typeof readbackSchema>;
+export const anchorsOnly = (data: Snapshot): Snapshot => ({
+  egghead_User: data["egghead_User"] ?? [],
+  egghead_ErasureSuppression: data["egghead_ErasureSuppression"] ?? [],
+});
+// readback: checking -> pending (budget, no cleanup) | failed (drift) | clean.
+// Resume uses the authenticated plan and fresh read-only source proof. It never writes DB rows.
+export async function finishReadback(input: {
+  plan: ReadbackPlan;
+  key: string;
+  source: string;
+  schema: string;
+  getDb: () => Db;
+  reconnect: () => Promise<void>;
+  journal: (event: unknown) => Promise<void>;
+  readBudget: number;
+  beforeRead?: (phase: "held-readback" | "deleted-readback", id: string, db: Db) => Promise<void>;
+}) {
+  const { plan, key, journal } = input;
+  if (plan.source !== input.source || plan.schema !== input.schema)
+    refuse("READBACK_SOURCE_OR_SCHEMA_CHANGED");
+  const starts = plan.journal.filter((event) => event.event === "apply_started");
+  const approvedSubjects = starts[0]?.approvedDeleteSubjects;
+  if (starts.length !== 1 || !approvedSubjects) refuse("READBACK_JOURNAL_INCOMPLETE");
+  const approved = new Set(approvedSubjects);
+  const committed = new Set(
+    plan.journal.filter((event) => event.event === "user_committed").map((event) => event.subject),
+  );
+  if (
+    [...committed].some((subject) => !subject || !approved.has(subject)) ||
+    committed.size !== plan.deleted.length ||
+    plan.deleted.some((candidate) => !committed.has(keyed(candidate.id, key).slice(0, 16)))
+  )
+    refuse("READBACK_JOURNAL_INCOMPLETE");
+  const remainingDeleteUsers = [...approved].filter((subject) => !committed.has(subject)).length;
+  const columns = await inventory(input.getDb());
+  const pending = new Set<string>();
+  await sequence(plan.deleted, async (candidate) => {
+    const deadlineAt = performance.now() + input.readBudget;
+    try {
+      await input.beforeRead?.("deleted-readback", candidate.id, input.getDb());
+      if (
+        (
+          await queryRows(
+            input.getDb(),
+            "SELECT id FROM egghead_User WHERE id=?",
+            [candidate.id],
+            deadlineTimeout(deadlineAt, "TRANSACTION_READ_BUDGET_EXCEEDED"),
+          )
+        ).length
+      )
+        refuse("FINAL_USER_READBACK_FAILED");
+      await sequence(changeBatches(candidate.changes), (batch) =>
+        verifyBatch(input.getDb(), columns, batch, deadlineAt),
+      );
+    } catch (error) {
+      if (!isReadBudgetError(error)) throw error;
+      pending.add(candidate.id);
+      await input.reconnect();
+    }
+  });
+  const remaining = await discover(input.getDb(), columns, key, {
+    requiredHashes: plan.deleted.map((candidate) => candidate.hmac),
+    requiredSubjects: plan.deleted.map(({ id, hmac }) => ({ id, hmac })),
+  });
+  const erasedHashes = new Set(plan.deleted.map((candidate) => candidate.hmac));
+  const findings = rediscoveryFindings(remaining, erasedHashes);
+  await journal({ event: "rediscovery", ...findings });
+  if (findings.unresolved) refuse("FINAL_SUPPRESSION_REDISCOVERY_FAILED");
+  await sequence(plan.held, async (held) => {
+    const deadlineAt = performance.now() + input.readBudget;
+    try {
+      await input.beforeRead?.("held-readback", held.id, input.getDb());
+      const match: Match = { hmac: held.hmac, rawEmails: [] };
+      let after: Snapshot;
+      if (held.anchorOnly) {
+        after = {
+          egghead_User: await queryRows(
+            input.getDb(),
+            "SELECT * FROM egghead_User WHERE id=?",
+            [held.id],
+            deadlineTimeout(deadlineAt, "TRANSACTION_READ_BUDGET_EXCEEDED"),
+          ),
+          egghead_ErasureSuppression: await queryRows(
+            input.getDb(),
+            "SELECT * FROM egghead_ErasureSuppression WHERE hmac=?",
+            [held.hmac],
+            deadlineTimeout(deadlineAt, "TRANSACTION_READ_BUDGET_EXCEEDED"),
+          ),
+        };
+      } else {
+        // A fresh full scan supplies current reference keys, never a stale SQL email predicate.
+        const scope: Discovery = remaining;
+        after = await targeted({
+          db: input.getDb(),
+          columns,
+          id: held.id,
+          match,
+          discovery: scope,
+          deadlineAt,
+        });
+      }
+      if (keyed(held.expected, key) !== keyed(heldOwnSnapshot(after, held.id), key))
+        refuse("HELD_DATA_READBACK_DRIFT");
+    } catch (error) {
+      if (!isReadBudgetError(error)) throw error;
+      pending.add(held.id);
+      await input.reconnect();
+    }
+  });
+  await sequence([...pending], (id) =>
+    journal({
+      event: "readback_pending",
+      subject: keyed(id, key).slice(0, 16),
+      code: "TRANSACTION_READ_BUDGET_EXCEEDED",
+      cleanupAuthorized: false,
+    }),
+  );
+
+  if (pending.size || remainingDeleteUsers) {
+    await journal({
+      event: "readback_incomplete",
+      grantWriterPauseReference: plan.grantWriterPauseReference,
+      remainingDeleteUsers,
+      pending: pending.size,
+      cleanupAuthorized: false,
+    });
+    return plan.supportFaults.length ? 4 : 2;
+  }
+  await journal({
+    event: "clean_readback",
+    resumed: true,
+    remainingDeleteUsers,
+    sentinelGuardLive: plan.sentinelGuardLive,
+    grantWriterPauseReference: plan.grantWriterPauseReference,
+    heldBillingChecked: false,
+    supportFaults: plan.supportFaults,
+    destroyAfter: new Date(Date.now() + 7 * 86400000).toISOString(),
+  });
+  return plan.supportFaults.length ? 4 : 0;
+}

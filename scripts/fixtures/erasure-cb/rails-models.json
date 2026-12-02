@@ -1,0 +1,53 @@
+{
+  "User": [
+    {
+      "id": 1,
+      "email": " Case+Tag@Example.INVALID ",
+      "created_at": "2020-01-01T00:00:00Z",
+      "current_sign_in_at": null,
+      "last_sign_in_at": "2022-01-01T00:00:00Z",
+      "stripe_customer_id": "cus_direct"
+    },
+    {
+      "id": 2,
+      "email": "scrambled@example.invalid",
+      "created_at": "2020-02-01T00:00:00Z",
+      "current_sign_in_at": null,
+      "last_sign_in_at": null,
+      "stripe_customer_id": null
+    }
+  ],
+  "Mailkick::OptOut": [
+    {
+      "active": true,
+      "list": null,
+      "email": "original@example.invalid",
+      "user_type": "Contact",
+      "user_id": 7
+    }
+  ],
+  "Contact": [{ "id": 7, "user_id": 2 }],
+  "Subscription": [
+    {
+      "user_id": 1,
+      "stripe_id": "cus_legacy",
+      "stripe_subscription_id": "sub_legacy",
+      "created_at": "2021-01-01T00:00:00Z",
+      "cancelled_on": null,
+      "state": "active"
+    }
+  ],
+  "Account": [{ "id": 8, "owner_user_id": 2, "stripe_customer_id": "cus_account" }],
+  "AccountSubscription": [
+    {
+      "account_id": 8,
+      "stripe_subscription_id": "sub_account",
+      "created_at": "2021-03-01T00:00:00Z",
+      "status": "canceled"
+    }
+  ],
+  "SellablePurchase": [
+    { "user_id": 1, "created_at": "2021-04-01T00:00:00Z", "purchase_state": "refunded" }
+  ],
+  "Gift": [{ "user_id": 2, "created_at": "2021-05-01T00:00:00Z" }]
+}

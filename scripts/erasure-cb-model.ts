@@ -1,0 +1,966 @@
+import { createHash, createHmac } from "node:crypto";
+import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
+import { z } from "zod";
+import {
+  ERASURE_SENTINEL_USER_ID,
+  ERASURE_SENTINEL_EMAIL,
+  isErasureSentinelUser,
+} from "@egghead/core/erasure-sentinel";
+import { extractEmails } from "./erasure-cb-email";
+
+const binaryCell = z.object({
+  kind: z.literal("binary"),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  length: z.number().int().nonnegative(),
+});
+export const scalar = z.preprocess(
+  (value) =>
+    Buffer.isBuffer(value)
+      ? {
+          kind: "binary",
+          sha256: createHash("sha256").update(value).digest("hex"),
+          length: value.length,
+        }
+      : value,
+  z.union([z.string(), z.number(), z.boolean(), z.null(), binaryCell]),
+);
+export type Cell = z.infer<typeof scalar>;
+export type Row = Record<string, Cell>;
+export type Snapshot = Record<string, Row[]>;
+export type Column = { table: string; column: string; dataType: string; primary: boolean };
+export type Change = { table: string; key: Row; before: Row; set: Row | null };
+export type Candidate = {
+  id: string;
+  hmac: string;
+  group:
+    | "returned"
+    | "paid"
+    | "delete"
+    | "erasure-time-unknown"
+    | "held: unresolved coverage"
+    | "charged after erasure";
+  activity: { any: boolean; noneSinceImport: boolean | null };
+  liveSubscriptions: number;
+  paidChargesAfterErasure: number;
+  paidChargeIdsAfterErasure: string[];
+  authorityCommitment: string;
+  blockers: string[];
+  changes: Change[];
+};
+export type StripeEvidence = Map<
+  string,
+  {
+    live: number;
+    latest: number;
+    recentPaid?: boolean;
+    complete?: boolean;
+    paidChargesAfterErasure?: number;
+    paidChargeIdsAfterErasure?: string[];
+    returnedChargeIds?: string[];
+    coverageGaps?: string[];
+  }
+>;
+export type Match = { hmac: string; rawEmails: string[] };
+export type RailsFacts = {
+  subscriptionIds?: string[];
+  importedAt?: string | null;
+  erasureAt: string | null;
+  userCreatedAt: string | null;
+  lastSignInAt: string | null;
+  customerIds: string[];
+  subscriptions: { createdAt: string; live: boolean }[];
+  purchases: { createdAt: string; unrefunded: boolean; selfInitiated?: boolean }[];
+  coverage: "complete" | "partial";
+};
+export const TOMBSTONE = ERASURE_SENTINEL_USER_ID;
+
+// Explicit reviewed table policies. Unknown identity-bearing tables stop apply.
+export const deleteTables = [
+  "Account",
+  "Session",
+  "Profile",
+  "UserPrefs",
+  "UserRole",
+  "UserPermission",
+  "CommunicationPreference",
+  "ContentContribution",
+  "LessonProgress",
+  "ResourceProgress",
+  "DeviceAccessToken",
+  "DeviceVerification",
+  "PersonalAccessToken",
+  "LegacyFeedToken",
+  "Entitlement",
+  "QuestionResponse",
+  "Comment",
+  "VerificationToken",
+  "PurchaseUserTransfer",
+  "Invite",
+] as const;
+export const moneyTables = [
+  "Purchase",
+  "MerchantCustomer",
+  "MerchantCharge",
+  "MerchantSubscription",
+  "Subscription",
+  "MerchantEvents",
+  "MerchantSession",
+] as const;
+export const sharedTables = [
+  "Organization",
+  "OrganizationMembership",
+  "OrganizationMembershipRole",
+  "ContentResource",
+  "ContentResourceVersion",
+] as const;
+// Owned unprefixed writer state is retained, never passed to the mutation allowlist.
+export const retainedWriterPolicies = new Map([
+  ["GrantEventClaim", "keyed-claim"],
+  ["GrantEventReceipt", "keyed-receipt"],
+  ["GrantSubscriptionMap", "provider-source-map"],
+  ["GrantEventResolution", "keyed-resolution"],
+  ["RenewalNoticeSubscription", "provider-mutex"],
+  ["RenewalNoticeClaim", "keyed-claim"],
+]);
+export const isOwnedTable = (name: string) =>
+  name.startsWith("egghead_") || retainedWriterPolicies.has(name);
+export const policyTables = new Set<string>(
+  ["User", ...deleteTables, ...moneyTables, ...sharedTables].map((s) => `egghead_${s}`),
+);
+export const userColumns = new Set([
+  "userId",
+  "sourceUserId",
+  "targetUserId",
+  "invitedById",
+  "verifiedByUserId",
+  "createdById",
+  "personalOrganizationUserId",
+]);
+export const identityColumn = (name: string) =>
+  userColumns.has(name) ||
+  /email|subscriber|respondent|(?:user|owner|author|customer)_?id|createdBy|inviterId/i.test(name);
+const mappedIdentity = new Set([
+  ...userColumns,
+  "email",
+  "inviteEmail",
+  "acceptedEmail",
+  "organizationMembershipId",
+  "createdByOrganizationMembershipId",
+  "merchantCustomerId",
+  "emailListSubscriberId",
+  "respondentKey",
+  "legacyRailsUserId",
+  "legacyContactId",
+  "railsEmailSha256",
+  "emailVerified",
+]);
+export function asciiIdentity(email: string): boolean {
+  return (
+    Array.from(email).every((character) => character.charCodeAt(0) <= 127) &&
+    email.toLowerCase() ===
+      email.replace(/[A-Z]/g, (s) => String.fromCharCode(s.charCodeAt(0) + 32))
+  );
+}
+const mappedPayload = new Set([
+  "email",
+  "inviteEmail",
+  "acceptedEmail",
+  "identifier",
+  "fields",
+  "payload",
+  "metadata",
+]);
+
+function canonical(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value !== null && typeof value === "object")
+    return Object.fromEntries(
+      Object.entries(value)
+        .toSorted(([a], [b]) => a.localeCompare(b))
+        .map(([key, entry]) => [key, canonical(entry)]),
+    );
+  return value;
+}
+export function sha(value: unknown): string {
+  return createHash("sha256")
+    .update(typeof value === "string" ? value : JSON.stringify(canonical(value)))
+    .digest("hex");
+}
+export function keyed(value: unknown, key: string): string {
+  return createHmac("sha256", key)
+    .update(JSON.stringify(canonical(value)))
+    .digest("hex");
+}
+export function date(value: Cell | undefined): number | null {
+  if (typeof value !== "string") return null;
+  if (!/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}/.test(value)) return null;
+  const parsed = Date.parse(
+    /(?:Z|[+-]\d{2}:\d{2})$/.test(value) ? value : `${value.replace(" ", "T")}Z`,
+  );
+  return Number.isFinite(parsed) ? parsed : null;
+}
+function rows(snapshot: Snapshot, table: string): Row[] {
+  return snapshot[`egghead_${table}`] ?? [];
+}
+function ids(source: Row[]): Set<Cell> {
+  return new Set(source.map((row) => row["id"] ?? null));
+}
+function collectStrings(v: unknown): string[] {
+  if (typeof v === "string") return [v];
+  if (Array.isArray(v)) return v.flatMap(collectStrings);
+  if (v !== null && typeof v === "object") return Object.values(v).flatMap(collectStrings);
+  return [];
+}
+function strings(value: Cell | undefined): string[] {
+  if (typeof value !== "string") return [];
+  try {
+    const decoded: unknown = JSON.parse(value);
+    return collectStrings(decoded);
+  } catch {
+    return [value];
+  }
+}
+export async function buildPlan(input: {
+  snapshot: Snapshot;
+  columns: Column[];
+  key: string;
+  asOf: number;
+  stripe: StripeEvidence;
+  matches?: Map<string, Match>;
+  rails: Map<string, RailsFacts>;
+  findings?: Map<string, string[]>;
+  payloadMatches?: readonly { hmac: string; table: string; key: Row }[];
+}): Promise<{ candidates: Candidate[]; blockers: string[] }> {
+  const { snapshot, columns, key, asOf, stripe } = input;
+  const blockers: string[] = [];
+  for (const table of ["egghead_User", "egghead_ErasureSuppression"]) {
+    if (!snapshot[table]) throw new Error("required erasure source table missing");
+  }
+  for (const column of columns.filter((entry) => entry.table.startsWith("egghead_"))) {
+    if (
+      identityColumn(column.column) &&
+      (!policyTables.has(column.table) || !mappedIdentity.has(column.column)) &&
+      column.table !== "egghead_ErasureSuppression"
+    ) {
+      blockers.push(`unmapped identity column: ${column.table}.${column.column}`);
+    }
+  }
+  const tombstones = new Set<string>();
+  for (const row of rows(snapshot, "ErasureSuppression")) {
+    if (row["liftedAt"] !== null) continue;
+    const hmac = z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .parse(row["hmac"]);
+    // Load time is metadata only. It is never an erasure-time substitute.
+    tombstones.add(hmac);
+  }
+  const emails = new Set(
+    Object.values(snapshot).flatMap((source) =>
+      source.flatMap((row) =>
+        Object.values(row)
+          .flatMap(strings)
+          .flatMap(extractEmails)
+          .filter((s) => s.includes("@"))
+          .map(normalizeSuppressionEmail),
+      ),
+    ),
+  );
+  for (const user of rows(snapshot, "User"))
+    if (typeof user["email"] === "string") emails.add(normalizeSuppressionEmail(user["email"]));
+  const digestCache = new Map(
+    await Promise.all(
+      [...emails]
+        .filter(Boolean)
+        .map(async (email) => [email, await suppressionHmac(email, key)] as const),
+    ),
+  );
+  const digest = (email: string) => digestCache.get(normalizeSuppressionEmail(email)) ?? "";
+  const candidates: Candidate[] = [];
+  const primaryByTable = new Map(
+    [...new Set(columns.map((column) => column.table))].map((table) => [
+      table,
+      columns
+        .filter((column) => column.table === table && column.primary)
+        .map((column) => column.column),
+    ]),
+  );
+  const indexedRows = new Map(
+    Object.entries(snapshot).map(([table, source]) => [
+      table,
+      new Map(
+        source.map((row) => [
+          JSON.stringify((primaryByTable.get(table) ?? []).map((column) => row[column] ?? null)),
+          row,
+        ]),
+      ),
+    ]),
+  );
+  const subjects = input.matches
+    ? [...input.matches.keys()]
+    : rows(snapshot, "User").map((user) => z.string().parse(user["id"]));
+  for (const id of subjects) {
+    const user = rows(snapshot, "User").find((row) => row["id"] === id);
+    const email = typeof user?.["email"] === "string" ? user["email"] : "";
+    const match = input.matches?.get(id);
+    const hmac = match?.hmac ?? digest(email);
+    const rail = input.rails.get(hmac);
+    if (!tombstones.has(hmac)) continue;
+    const erasedAt = date(rail?.erasureAt);
+    const timeUnknown = erasedAt === null;
+    const afterErasure = (timestamp: number | null) =>
+      timestamp !== null && erasedAt !== null && timestamp > erasedAt;
+    const candidate: Candidate = {
+      id,
+      hmac,
+      group: "delete",
+      activity: { any: false, noneSinceImport: true },
+      liveSubscriptions: 0,
+      paidChargesAfterErasure: 0,
+      paidChargeIdsAfterErasure: [],
+      authorityCommitment: keyed(
+        { erasureAt: rail?.erasureAt ?? null, importedAt: rail?.importedAt ?? null },
+        key,
+      ),
+      blockers: [...(input.findings?.get(hmac) ?? [])],
+      changes: [],
+    };
+    if (!user || !email) {
+      candidate.blockers.push(!user ? "USER_ROW_MISSING" : "USER_EMAIL_MISSING");
+      candidate.group = "held: unresolved coverage";
+      candidates.push(candidate);
+      continue;
+    }
+    if (isErasureSentinelUser({ id, email }))
+      candidate.blockers.push("RESERVED_SENTINEL_SUBJECT_REQUIRES_REVIEW");
+    if ([email, ...(match?.rawEmails ?? [])].some((raw) => !asciiIdentity(raw)))
+      candidate.blockers.push("NON_ASCII_IDENTITY");
+    const memberships = rows(snapshot, "OrganizationMembership").filter((r) => r["userId"] === id);
+    const membershipIds = ids(memberships);
+    const organizations = rows(snapshot, "Organization").filter(
+      (r) => r["personalOrganizationUserId"] === id,
+    );
+    const organizationIds = ids(organizations);
+    const customers = rows(snapshot, "MerchantCustomer").filter((r) => r["userId"] === id);
+    const customerIds = ids(customers);
+    const charges = rows(snapshot, "MerchantCharge").filter(
+      (r) => r["userId"] === id || customerIds.has(r["merchantCustomerId"] ?? null),
+    );
+    const chargeIds = ids(charges);
+    const merchantSubscriptions = rows(snapshot, "MerchantSubscription").filter((r) =>
+      customerIds.has(r["merchantCustomerId"] ?? null),
+    );
+    const subscriptionIds = ids(merchantSubscriptions);
+    const purchases = rows(snapshot, "Purchase").filter(
+      (r) =>
+        r["userId"] === id ||
+        membershipIds.has(r["organizationMembershipId"] ?? null) ||
+        chargeIds.has(r["merchantChargeId"] ?? null),
+    );
+    const relatedMemberships = rows(snapshot, "OrganizationMembership").filter(
+      (row) => row["userId"] === id || row["invitedById"] === id,
+    );
+    for (const row of [...relatedMemberships, ...purchases]) {
+      const orgId = row["organizationId"];
+      if (
+        orgId !== null &&
+        orgId !== undefined &&
+        !rows(snapshot, "Organization").some(
+          (org) => org["id"] === orgId && org["personalOrganizationUserId"] === id,
+        )
+      )
+        candidate.blockers.push("NON_PERSONAL_ORGANIZATION");
+      if (row["bulkCouponId"]) candidate.blockers.push("BULK_PURCHASE_REQUIRES_REVIEW");
+    }
+    const purchaseIds = ids(purchases);
+    const subscriptions = rows(snapshot, "Subscription").filter((r) =>
+      subscriptionIds.has(r["merchantSubscriptionId"] ?? null),
+    );
+    const merchantSessionIds = new Set(purchases.map((r) => r["merchantSessionId"] ?? null));
+    const providerIds = new Set(
+      [...customers, ...charges, ...merchantSubscriptions].flatMap((r) =>
+        typeof r["identifier"] === "string" ? [r["identifier"]] : [],
+      ),
+    );
+    const owns = (r: Row) =>
+      Object.entries(r).some(
+        ([column, value]) =>
+          (userColumns.has(column) && value === id) ||
+          ((column === "organizationMembershipId" ||
+            column === "createdByOrganizationMembershipId") &&
+            membershipIds.has(value)),
+      );
+    const selected = new Map<string, Row[]>();
+    for (const table of policyTables) selected.set(table, (snapshot[table] ?? []).filter(owns));
+    selected.set("egghead_User", [user]);
+    selected.set("egghead_MerchantCustomer", customers);
+    selected.set("egghead_MerchantCharge", charges);
+    selected.set("egghead_MerchantSubscription", merchantSubscriptions);
+    selected.set("egghead_Subscription", subscriptions);
+    selected.set("egghead_Purchase", purchases);
+    selected.set(
+      "egghead_MerchantSession",
+      rows(snapshot, "MerchantSession").filter((r) => merchantSessionIds.has(r["id"] ?? null)),
+    );
+    selected.set("egghead_Organization", organizations);
+    selected.set(
+      "egghead_OrganizationMembership",
+      rows(snapshot, "OrganizationMembership").filter(owns),
+    );
+    selected.set(
+      "egghead_OrganizationMembershipRole",
+      rows(snapshot, "OrganizationMembershipRole").filter((r) =>
+        membershipIds.has(r["organizationMembershipId"] ?? null),
+      ),
+    );
+    selected.set(
+      "egghead_PurchaseUserTransfer",
+      rows(snapshot, "PurchaseUserTransfer").filter(
+        (r) => owns(r) || purchaseIds.has(r["purchaseId"] ?? null),
+      ),
+    );
+    for (const hit of input.payloadMatches ?? []) {
+      if (hit.hmac !== hmac || retainedWriterPolicies.has(hit.table)) continue;
+      if (!policyTables.has(hit.table)) {
+        candidate.blockers.push(`unmapped identity payload: ${hit.table}`);
+        continue;
+      }
+      const row = indexedRows
+        .get(hit.table)
+        ?.get(
+          JSON.stringify(
+            (primaryByTable.get(hit.table) ?? []).map((column) => hit.key[column] ?? null),
+          ),
+        );
+      const current = selected.get(hit.table) ?? [];
+      if (row && !current.includes(row)) current.push(row);
+      selected.set(hit.table, current);
+    }
+    const sessions = rows(snapshot, "Session").filter(owns);
+    // Session has no createdAt. An extant session is unprovable historical activity: preserve.
+    let returned = sessions.length > 0;
+    const userCreated = date(user["createdAt"]);
+    if (userCreated === null) candidate.blockers.push("missing user creation date");
+    if (afterErasure(userCreated)) returned = true;
+    for (const table of [
+      "LessonProgress",
+      "ResourceProgress",
+      "PersonalAccessToken",
+      "DeviceAccessToken",
+      "DeviceVerification",
+      "VerificationToken",
+      "Account",
+    ]) {
+      for (const row of selected.get(`egghead_${table}`) ?? []) {
+        for (const name of [
+          "createdAt",
+          "updatedAt",
+          "completedAt",
+          "verifiedAt",
+          "lastUsedAt",
+          "expires",
+        ]) {
+          const timestamp = date(row[name]);
+          if (afterErasure(timestamp)) returned = true;
+        }
+        if (table === "Account" && erasedAt !== null && date(row["createdAt"]) === null)
+          candidate.blockers.push("OAUTH_ACCOUNT_CREATION_UNKNOWN");
+      }
+    }
+    // Identity-bearing JSON may include last sign-in dates or imported timestamps.
+    for (const [name, value] of Object.entries(user)) {
+      if (/sign.?in|login|emailVerified/i.test(name) && value !== null) {
+        const timestamp = date(value);
+        if (timestamp === null) candidate.blockers.push("uninterpreted sign-in evidence");
+        else if (afterErasure(timestamp)) returned = true;
+      }
+    }
+    for (const value of strings(user["fields"])) {
+      const timestamp = date(value);
+      if (afterErasure(timestamp)) returned = true;
+    }
+    for (const row of [...subscriptions, ...merchantSubscriptions]) {
+      const created = date(row["createdAt"]);
+      if (created === null) candidate.blockers.push("missing financial event date");
+      else if (afterErasure(created)) returned = true;
+    }
+    const stripeState = stripe.get(id);
+    if (!stripeState || stripeState.complete === false)
+      candidate.blockers.push("Stripe evidence missing");
+    candidate.blockers.push(...(stripeState?.coverageGaps ?? []));
+    const selfInitiatedPurchase = (purchase: Row) =>
+      purchase["userId"] === id &&
+      afterErasure(date(purchase["createdAt"])) &&
+      Number(purchase["totalAmount"]) > 0 &&
+      purchase["status"] === "Valid" &&
+      rows(snapshot, "MerchantSession").some(
+        (session) =>
+          session["id"] === purchase["merchantSessionId"] &&
+          typeof session["identifier"] === "string" &&
+          session["identifier"].startsWith("cs_"),
+      ) &&
+      !charges.some(
+        (charge) =>
+          charge["id"] === purchase["merchantChargeId"] && charge["merchantSubscriptionId"],
+      );
+    const returnedSubscriptionPurchase = (purchase: Row) =>
+      charges.some(
+        (charge) =>
+          charge["id"] === purchase["merchantChargeId"] &&
+          typeof charge["identifier"] === "string" &&
+          stripeState?.returnedChargeIds?.includes(charge["identifier"]),
+      );
+    const selfPurchase =
+      purchases.some(selfInitiatedPurchase) ||
+      rail?.purchases.some(
+        (purchase) => purchase.selfInitiated && afterErasure(date(purchase.createdAt)),
+      ) === true;
+    if (
+      !selfPurchase &&
+      !stripeState?.paidChargesAfterErasure &&
+      (purchases.some(
+        (purchase) =>
+          afterErasure(date(purchase["createdAt"])) && !returnedSubscriptionPurchase(purchase),
+      ) ||
+        rail?.purchases.some((purchase) => afterErasure(date(purchase.createdAt))))
+    )
+      candidate.blockers.push("PURCHASE_ORIGIN_UNRESOLVED");
+    candidate.liveSubscriptions = stripeState?.live ?? 0;
+    candidate.paidChargesAfterErasure = stripeState?.paidChargesAfterErasure ?? 0;
+    candidate.paidChargeIdsAfterErasure = stripeState?.paidChargeIdsAfterErasure ?? [];
+    if (afterErasure(stripeState?.latest ?? null)) returned = true;
+    const recent = purchases.some(
+      (r) =>
+        !selfInitiatedPurchase(r) &&
+        !returnedSubscriptionPurchase(r) &&
+        r["status"] !== "Refunded" &&
+        (date(r["createdAt"]) ?? asOf) >= asOf - 365 * 86400000,
+    );
+    if (afterErasure(date(rail?.lastSignInAt))) returned = true;
+    if (
+      rail?.subscriptions.some((s) => afterErasure(date(s.createdAt))) ||
+      rail?.purchases.some((p) => p.selfInitiated && afterErasure(date(p.createdAt)))
+    )
+      returned = true;
+    const railsPaid =
+      rail?.subscriptions.some((s) => s.live) ||
+      rail?.purchases.some(
+        (p) =>
+          !(p.selfInitiated && afterErasure(date(p.createdAt))) &&
+          p.unrefunded &&
+          (date(p.createdAt) ?? asOf) >= asOf - 365 * 86400000,
+      );
+    const activityRows = [
+      "Account",
+      "Session",
+      "LessonProgress",
+      "ResourceProgress",
+      "Purchase",
+      "Subscription",
+      "MerchantSubscription",
+      "MerchantCharge",
+      "DeviceAccessToken",
+      "DeviceVerification",
+      "PersonalAccessToken",
+      "VerificationToken",
+    ].flatMap((table) => selected.get(`egghead_${table}`) ?? []);
+    const activityDates = activityRows
+      .flatMap((row) =>
+        ["createdAt", "updatedAt", "completedAt", "verifiedAt", "lastUsedAt"].map((column) =>
+          date(row[column]),
+        ),
+      )
+      .filter((value) => value !== null);
+    const importedAt = date(rail?.importedAt);
+    const signedIn = Object.entries(user).some(
+      ([name, value]) => /sign.?in|login|emailVerified/i.test(name) && value !== null,
+    );
+    candidate.activity = {
+      any: activityRows.length > 0 || signedIn,
+      noneSinceImport:
+        activityRows.length === 0 && !signedIn
+          ? true
+          : importedAt !== null && activityDates.length > 0 && !sessions.length
+            ? Math.max(...activityDates) <= importedAt
+            : null,
+    };
+    candidate.group = timeUnknown
+      ? "erasure-time-unknown"
+      : candidate.paidChargesAfterErasure > 0
+        ? "charged after erasure"
+        : candidate.liveSubscriptions > 0 || railsPaid || recent || stripeState?.recentPaid
+          ? "paid"
+          : selfPurchase || returned
+            ? "returned"
+            : "delete";
+    // Scan email columns using the same HMAC, never SQL collation/equality. JSON strings are
+    // matched exactly to known IDs/emails, not substrings or LIKE. Unmapped matches stop apply.
+    for (const [table, source] of Object.entries(snapshot)) {
+      if (!isOwnedTable(table) || table === "egghead_ErasureSuppression") continue;
+      if (retainedWriterPolicies.has(table)) {
+        if (
+          source.some((row) =>
+            Object.values(row)
+              .flatMap(strings)
+              .some(
+                (value) =>
+                  value === id ||
+                  extractEmails(value).some((extracted) => digest(extracted) === hmac),
+              ),
+          )
+        )
+          candidate.blockers.push(`RETAINED_WRITER_PERSONAL_DATA:${table}`);
+        continue;
+      }
+      const jsonColumns = new Set(
+        columns.filter((c) => c.table === table && c.dataType === "json").map((c) => c.column),
+      );
+      for (const row of source) {
+        let hit = false;
+        for (const [name, value] of Object.entries(row)) {
+          if (
+            typeof value === "string" &&
+            (columns.some(
+              (c) =>
+                c.table === table && c.column === name && /char|text|json|enum/.test(c.dataType),
+            ) ||
+              jsonColumns.has(name))
+          ) {
+            for (const str of strings(value)) {
+              if (
+                str === id ||
+                providerIds.has(str) ||
+                (str.includes("@") && digest(str) === hmac)
+              ) {
+                hit = true;
+                if (!mappedPayload.has(name) && str.includes("@") && digest(str) === hmac)
+                  candidate.blockers.push(`unmapped payload column: ${table}.${name}`);
+              }
+            }
+          }
+        }
+        if (!hit) continue;
+        if (!policyTables.has(table)) {
+          candidate.blockers.push(`unmapped identity payload: ${table}`);
+          continue;
+        }
+        const list = selected.get(table) ?? [];
+        if (!list.includes(row)) list.push(row);
+        selected.set(table, list);
+      }
+    }
+    for (const [table, source] of selected) {
+      for (const row of source) {
+        const primary = columns.filter((c) => c.table === table && c.primary).map((c) => c.column);
+        const keyRow: Row = {};
+        for (const column of primary) keyRow[column] = row[column] ?? null;
+        if (!primary.length || Object.values(keyRow).includes(null)) {
+          candidate.blockers.push(`missing primary key: ${table}`);
+          continue;
+        }
+        const relatedOrg = row["organizationId"];
+        if (
+          relatedOrg !== null &&
+          relatedOrg !== undefined &&
+          !rows(snapshot, "Organization").some(
+            (org) => org["id"] === relatedOrg && org["personalOrganizationUserId"] === id,
+          )
+        )
+          candidate.blockers.push("NON_PERSONAL_ORGANIZATION");
+        let set: Row | null = null;
+        if (
+          typeof row["userId"] === "string" &&
+          row["userId"] !== id &&
+          row["userId"] !== TOMBSTONE &&
+          !["egghead_Invite", "egghead_OrganizationMembership"].includes(table)
+        )
+          candidate.blockers.push("OTHER_USER_RECORD_REQUIRES_REVIEW");
+        if (table === "egghead_ContentContribution")
+          candidate.blockers.push("seller/authorship contribution requires individual review");
+        if (table === "egghead_User" && row["id"] !== id)
+          candidate.blockers.push("another user identity copy requires review");
+        if (moneyTables.some((s) => table === `egghead_${s}`)) {
+          set = {};
+          for (const column of Object.keys(row)) {
+            if (column === "label") set[column] = TOMBSTONE;
+            if (column === "userId") set[column] = table === "egghead_Purchase" ? null : TOMBSTONE;
+            if (
+              column === "organizationMembershipId" ||
+              column === "organizationId" ||
+              column === "ip_address" ||
+              /email/i.test(column)
+            )
+              set[column] = null;
+            if (["fields", "payload", "metadata"].includes(column)) {
+              set[column] = "{}";
+              if (typeof row[column] === "string") {
+                let decoded: unknown;
+                try {
+                  decoded = JSON.parse(row[column]);
+                } catch {
+                  candidate.blockers.push(`MALFORMED_JSON:${table}.${column}`);
+                }
+                const parsed = z.record(z.string(), scalar).safeParse(decoded);
+                const identityKeys = new Set([
+                  "email",
+                  "name",
+                  "firstName",
+                  "lastName",
+                  "userId",
+                  "ownerId",
+                  "legacyRailsUserId",
+                  "legacyContactId",
+                  "stripeCustomerId",
+                  "ip_address",
+                ]);
+                if (!parsed.success || Object.keys(parsed.data).some((k) => !identityKeys.has(k)))
+                  candidate.blockers.push(`unreviewed financial metadata: ${table}`);
+                else if ("stripeCustomerId" in parsed.data)
+                  set[column] = JSON.stringify({
+                    stripeCustomerId: parsed.data["stripeCustomerId"],
+                  });
+              }
+            }
+          }
+          if (table === "egghead_MerchantEvents")
+            candidate.blockers.push(
+              "provider event financial payload needs reviewed field-level scrubbing",
+            );
+          // Keep cus_, charge, subscription and checkout-session lineage for refunds/disputes.
+          // Never detach another buyer's shared purchase/charge/customer.
+          if (
+            typeof row["userId"] === "string" &&
+            row["userId"] !== id &&
+            row["userId"] !== TOMBSTONE
+          )
+            candidate.blockers.push(`shared money ownership: ${table}`);
+        } else if (
+          table === "egghead_ContentResource" ||
+          table === "egghead_ContentResourceVersion"
+        ) {
+          set = { createdById: TOMBSTONE };
+          if ("createdByOrganizationMembershipId" in row)
+            set["createdByOrganizationMembershipId"] = null;
+          if (row["createdById"] !== id)
+            candidate.blockers.push(`shared content ownership: ${table}`);
+          // Authored fields may carry PII; retaining authorship is a separate reviewed case.
+          candidate.blockers.push("authored content requires individual review");
+        } else if (table === "egghead_Organization") {
+          set = { personalOrganizationUserId: null, name: TOMBSTONE, fields: "{}" };
+          if ("image" in row) set["image"] = null;
+          if (row["personalOrganizationUserId"] !== id)
+            candidate.blockers.push("shared organization identity copy");
+          if (
+            rows(snapshot, "OrganizationMembership").some(
+              (r) => organizationIds.has(r["organizationId"] ?? null) && r["userId"] !== id,
+            )
+          )
+            candidate.blockers.push("shared personal organization");
+        } else if (table === "egghead_OrganizationMembership" && row["userId"] !== id) {
+          set = { invitedById: TOMBSTONE };
+          if (row["invitedById"] !== id) candidate.blockers.push("shared membership identity copy");
+        } else if (table === "egghead_Invite") {
+          set = {};
+          if (row["userId"] === id) set["userId"] = null;
+          if (row["invitedById"] === id) set["invitedById"] = TOMBSTONE;
+          if (
+            typeof row["inviteEmail"] === "string" &&
+            extractEmails(row["inviteEmail"]).some((extracted) => digest(extracted) === hmac)
+          )
+            set["inviteEmail"] = ERASURE_SENTINEL_EMAIL;
+          if (
+            typeof row["acceptedEmail"] === "string" &&
+            extractEmails(row["acceptedEmail"]).some((extracted) => digest(extracted) === hmac)
+          )
+            set["acceptedEmail"] = null;
+        } else if (table === "egghead_PurchaseUserTransfer") {
+          set = {};
+          if (row["sourceUserId"] === id) set["sourceUserId"] = TOMBSTONE;
+          if (row["targetUserId"] === id) set["targetUserId"] = null;
+        }
+        // Retained payloads not explicitly scrubbed require field-level review.
+        if (set !== null)
+          for (const column of ["fields", "payload", "metadata"]) {
+            if (
+              column in row &&
+              !(column in set) &&
+              row[column] !== null &&
+              row[column] !== "{}" &&
+              row[column] !== ""
+            )
+              candidate.blockers.push(`RETAINED_PAYLOAD_REQUIRES_REVIEW:${table}.${column}`);
+          }
+        if (set !== null)
+          set = Object.fromEntries(
+            Object.entries(set).filter(([column, value]) => row[column] !== value),
+          );
+        if (set !== null && Object.keys(set).length === 0) continue;
+        if (
+          set === null &&
+          deleteTables.some((name) => table === `egghead_${name}`) &&
+          row["userId"] === null
+        ) {
+          candidate.blockers.push("OWNERSHIP_UNPROVEN");
+          continue;
+        }
+        candidate.changes.push({ table, key: keyRow, before: row, set });
+      }
+    }
+    candidate.changes = candidate.changes.toSorted(
+      (a, b) => a.table.localeCompare(b.table) || sha(a.key).localeCompare(sha(b.key)),
+    );
+    candidates.push(candidate);
+  }
+  return resolveHolds({ candidates, blockers });
+}
+
+export function resolveHolds(plan: { candidates: Candidate[]; blockers: string[] }): {
+  candidates: Candidate[];
+  blockers: string[];
+} {
+  const { candidates, blockers } = plan;
+  const hashes = new Map<string, Candidate[]>();
+  const owners = new Map<string, Candidate[]>();
+  for (const candidate of candidates) {
+    const same = hashes.get(candidate.hmac) ?? [];
+    same.push(candidate);
+    hashes.set(candidate.hmac, same);
+    for (const change of candidate.changes) {
+      const key = sha({ table: change.table, key: change.key });
+      const current = owners.get(key) ?? [];
+      current.push(candidate);
+      owners.set(key, current);
+    }
+  }
+  for (const same of hashes.values())
+    if (same.length > 1)
+      for (const candidate of same) candidate.blockers.push("SHARED_TOMBSTONE_HMAC");
+  for (const same of owners.values())
+    if (same.length > 1 && same.some((candidate) => candidate.group === "delete"))
+      for (const candidate of same) candidate.blockers.push("overlapping target rows");
+  for (const candidate of candidates) {
+    candidate.blockers = [...new Set([...candidate.blockers, ...blockers])].toSorted();
+    if (
+      candidate.blockers.includes("SHARED_TOMBSTONE_HMAC") ||
+      candidate.blockers.includes("CHECKOUT_ORIGIN_CONFLICT") ||
+      candidate.blockers.includes("STRIPE_ID_UNRESOLVED") ||
+      (candidate.group === "delete" && candidate.blockers.length)
+    )
+      candidate.group = "held: unresolved coverage";
+  }
+  return {
+    candidates: candidates.toSorted(
+      (a, b) => a.hmac.localeCompare(b.hmac) || a.id.localeCompare(b.id),
+    ),
+    // Global coverage failures remain visible, not an always-empty receipt field.
+    blockers: [...new Set(blockers)].toSorted(),
+  };
+}
+
+export function mergePlans(
+  plans: Awaited<ReturnType<typeof buildPlan>>[],
+): Awaited<ReturnType<typeof buildPlan>> {
+  return resolveHolds({
+    candidates: plans.flatMap((plan) => plan.candidates),
+    blockers: plans.flatMap((plan) => plan.blockers),
+  });
+}
+
+export function publicReceipt(input: {
+  plan: Awaited<ReturnType<typeof buildPlan>>;
+  key: string;
+  source: string;
+  schema: string;
+  asOf: number;
+}) {
+  const { plan, key } = input;
+  const groups = {
+    returned: 0,
+    paid: 0,
+    delete: 0,
+    "erasure-time-unknown": 0,
+    "held: unresolved coverage": 0,
+    "charged after erasure": 0,
+  };
+  const coverageCodes = new Map<string, number>();
+  for (const candidate of plan.candidates) {
+    const codes = new Set(
+      candidate.blockers.map((reason) =>
+        (reason.split(":")[0] ?? reason)
+          .toUpperCase()
+          .replace(/[^A-Z0-9]+/g, "_")
+          .replace(/^_|_$/g, ""),
+      ),
+    );
+    for (const code of codes) coverageCodes.set(code, (coverageCodes.get(code) ?? 0) + 1);
+  }
+  const tables: Record<string, { delete: number; anonymize: number }> = {};
+  for (const candidate of plan.candidates) {
+    groups[candidate.group]++;
+    if (candidate.group !== "delete") continue;
+    for (const change of candidate.changes) {
+      const counts = tables[change.table] ?? { delete: 0, anonymize: 0 };
+      counts[change.set === null ? "delete" : "anonymize"]++;
+      tables[change.table] = counts;
+    }
+  }
+  return {
+    version: 1,
+    mode: "dry-run",
+    asOf: new Date(input.asOf).toISOString(),
+    source: input.source,
+    schema: input.schema,
+    expectedDeleteCount: groups.delete,
+    matched: plan.candidates.length,
+    groups,
+    unknownTimeActivity: {
+      anyCbActivity: plan.candidates.filter(
+        (c) => c.group === "erasure-time-unknown" && c.activity.any,
+      ).length,
+      noneSinceImport: plan.candidates.filter(
+        (c) => c.group === "erasure-time-unknown" && c.activity.noneSinceImport === true,
+      ).length,
+      importBoundaryOrActivityTimeUnknown: plan.candidates.filter(
+        (c) => c.group === "erasure-time-unknown" && c.activity.noneSinceImport === null,
+      ).length,
+    },
+    blockerCounts: Object.fromEntries(
+      [...coverageCodes].toSorted(
+        ([a, countA], [b, countB]) => countB - countA || a.localeCompare(b),
+      ),
+    ),
+    paidChargesAfterErasure: new Set(
+      plan.candidates.flatMap((candidate) => candidate.paidChargeIdsAfterErasure),
+    ).size,
+    liveSubscriptions: plan.candidates.reduce((sum, c) => sum + c.liveSubscriptions, 0),
+    blockers: plan.blockers,
+    tables,
+    targets: plan.candidates.map((c) => ({
+      subject: keyed(c.id, key).slice(0, 16),
+      prefix: c.hmac.slice(0, 16),
+      group: c.group,
+      liveSubscriptions: c.liveSubscriptions,
+      paidChargesAfterErasure: c.paidChargesAfterErasure,
+      blockers: [...new Set(c.blockers)].toSorted(),
+      tables: Object.fromEntries(
+        c.group === "delete"
+          ? [...new Set(c.changes.map((change) => change.table))].toSorted().map((table) => [
+              table,
+              {
+                delete: c.changes.filter((change) => change.table === table && change.set === null)
+                  .length,
+                anonymize: c.changes.filter(
+                  (change) => change.table === table && change.set !== null,
+                ).length,
+              },
+            ])
+          : [],
+      ),
+      commitment: keyed(c, key),
+    })),
+    commitment: keyed(
+      { deletes: plan.candidates.filter((c) => c.group === "delete"), blockers: plan.blockers },
+      key,
+    ),
+  };
+}

@@ -1,0 +1,115 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import ts from "typescript";
+import { sequence } from "./erasure-cb-sequence";
+import { refuse } from "./erasure-cb-evidence";
+export const SENTINEL_GUARD_FILES = {
+  module: "apps/web/src/subscriptions/erasure-sentinel.ts",
+  migration: "apps/web/src/subscriptions/grants/migrations/0002-parked-resolution.sql",
+  consumers: [
+    "apps/web/src/subscriptions/checkout-customer.ts",
+    "apps/web/src/subscriptions/checkout.ts",
+    "apps/web/src/workshops/checkout.ts",
+    "apps/web/src/subscriptions/grants/handler.ts",
+    "apps/web/src/subscriptions/grants/mysql-store.ts",
+  ],
+};
+function guardValueEvidence(content: string, moduleContent: string) {
+  const source = ts.createSourceFile("consumer.ts", content, ts.ScriptTarget.Latest, true);
+  const guardModule = ts.createSourceFile("guard.ts", moduleContent, ts.ScriptTarget.Latest, true);
+  const exports = new Set(["isErasureSentinelUser"]);
+  for (const node of guardModule.statements)
+    if (
+      ts.isFunctionDeclaration(node) &&
+      node.name &&
+      /sentinel|erased/i.test(node.name.text) &&
+      node.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
+    )
+      exports.add(node.name.text);
+  for (const node of guardModule.statements)
+    if (
+      ts.isVariableStatement(node) &&
+      node.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
+    )
+      for (const declaration of node.declarationList.declarations)
+        if (
+          ts.isIdentifier(declaration.name) &&
+          /guard|sentinel|erased/i.test(declaration.name.text) &&
+          declaration.initializer &&
+          (ts.isArrowFunction(declaration.initializer) ||
+            ts.isFunctionExpression(declaration.initializer))
+        )
+          exports.add(declaration.name.text);
+  const locals = new Set<string>();
+  for (const node of source.statements) {
+    if (
+      !ts.isImportDeclaration(node) ||
+      !ts.isStringLiteral(node.moduleSpecifier) ||
+      !/(?:\/erasure-sentinel|@egghead\/core\/erasure-sentinel)$/.test(node.moduleSpecifier.text)
+    )
+      continue;
+    const clause = node.importClause;
+    if (
+      !clause ||
+      clause.isTypeOnly ||
+      !clause.namedBindings ||
+      !ts.isNamedImports(clause.namedBindings)
+    )
+      continue;
+    for (const specifier of clause.namedBindings.elements)
+      if (!specifier.isTypeOnly && exports.has((specifier.propertyName ?? specifier.name).text))
+        locals.add(specifier.name.text);
+  }
+  let called = false;
+  const visit = (node: ts.Node) => {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      locals.has(node.expression.text)
+    )
+      called = true;
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return { imported: locals.size > 0, called };
+}
+export function guardValueCalled(content: string, moduleContent: string) {
+  const evidence = guardValueEvidence(content, moduleContent);
+  return evidence.imported && evidence.called;
+}
+export async function verifySentinelGuard(sha: string | undefined, cwd = process.cwd()) {
+  if (!sha || !/^[a-f0-9]{40}$/.test(sha)) refuse("SENTINEL_GUARD_SHA_REQUIRED");
+  const git = async (args: string[], code: string) => {
+    try {
+      return (
+        await promisify(execFile)("git", args, { cwd, timeout: 30000, maxBuffer: 2 * 1024 * 1024 })
+      ).stdout;
+    } catch {
+      return refuse(code);
+    }
+  };
+  await git(["fetch", "origin", "main"], "SENTINEL_GUARD_FETCH_FAILED");
+  if (
+    (
+      await git(["rev-parse", "--verify", `${sha}^{commit}`], "SENTINEL_GUARD_SHA_UNRESOLVED")
+    ).trim() !== sha
+  )
+    refuse("SENTINEL_GUARD_SHA_UNRESOLVED");
+  await git(["merge-base", "--is-ancestor", sha, "origin/main"], "SENTINEL_GUARD_NOT_ON_MAIN");
+  const moduleContent = await git(
+    ["show", `${sha}:${SENTINEL_GUARD_FILES.module}`],
+    "SENTINEL_GUARD_FILES_MISSING",
+  );
+  const migration = await git(
+    ["show", `${sha}:${SENTINEL_GUARD_FILES.migration}`],
+    "SENTINEL_GUARD_FILES_MISSING",
+  );
+  if (!moduleContent.trim() || !migration.trim()) refuse("SENTINEL_GUARD_FILES_MISSING");
+  await sequence(SENTINEL_GUARD_FILES.consumers, async (file) => {
+    const content = await git(["show", `${sha}:${file}`], "SENTINEL_GUARD_FILES_MISSING");
+    const evidence = guardValueEvidence(content, moduleContent);
+    if (!evidence.imported) refuse("SENTINEL_GUARD_IMPORT_MISSING");
+    if (!evidence.called) refuse("SENTINEL_GUARD_CALL_MISSING");
+  });
+  return sha;
+}

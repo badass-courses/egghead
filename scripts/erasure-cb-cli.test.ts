@@ -1,0 +1,3133 @@
+import assert from "node:assert/strict";
+import { randomUUID, createHash } from "node:crypto";
+import { readFile, writeFile, mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
+import mysql from "mysql2/promise";
+import { z } from "zod";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import {
+  runCli as productionRunCli,
+  sealPlan,
+  openPlan,
+  inspectSentinel,
+  type CliDependencies,
+} from "./erasure-cb-pass";
+import { keyed, sha } from "./erasure-cb-model";
+import {
+  inventory,
+  identifier,
+  queryRows,
+  mutate,
+  verifyChange,
+  primaryKeyBatches,
+  changeBatches,
+  mutateBatch,
+  verifyBatch,
+} from "./erasure-cb-store";
+import {
+  schemaSql,
+  discover,
+  targeted,
+  findingsFor,
+  heldOwnSnapshot,
+  lockPrimaryRows,
+} from "./erasure-cb-reads";
+import { sequence } from "./erasure-cb-sequence";
+import { ErasureError, temporalEvidence } from "./erasure-cb-evidence";
+
+import { fixtureConnect as connect } from "./fixtures/erasure-cb/connection";
+import { guardFixture, createGuardFixture } from "./fixtures/erasure-cb/guard-repo";
+import { verifySentinelGuard, SENTINEL_GUARD_FILES, guardValueCalled } from "./erasure-cb-guard";
+async function runCli(argv: string[], env: NodeJS.ProcessEnv, deps: CliDependencies = {}) {
+  return productionRunCli(argv, env, { connect, repoDir: (await guardFixture()).dir, ...deps });
+}
+const emptyHttp: typeof fetch = () => Promise.resolve(Response.json({ data: [], has_more: false }));
+const chargeBilling: typeof fetch = (raw) => {
+  const url = new URL(raw instanceof Request ? raw.url : raw);
+  return Promise.resolve(
+    Response.json(
+      url.pathname === "/v1/subscriptions"
+        ? { data: [{ id: "sub_old", created: 100, status: "canceled" }], has_more: false }
+        : url.pathname === "/v1/charges"
+          ? {
+              data: [
+                {
+                  id: "ch_paid",
+                  created: Date.parse("2024-01-01T00:00:00Z") / 1000,
+                  paid: true,
+                  refunded: true,
+                  customer: "cus_saved",
+                  invoice: { subscription: "sub_old", billing_reason: "subscription_cycle" },
+                },
+                {
+                  id: "ch_unpaid",
+                  customer: "cus_saved",
+                  created: Date.now() / 1000,
+                  paid: false,
+                  refunded: false,
+                },
+              ],
+              has_more: false,
+            }
+          : { data: [], has_more: false },
+    ),
+  );
+};
+const sharedBilling: typeof fetch = (raw) => {
+  const url = new URL(raw instanceof Request ? raw.url : raw);
+  return Promise.resolve(
+    Response.json(
+      url.pathname === "/v1/subscriptions"
+        ? { data: [{ id: "sub_active", created: 100, status: "active" }], has_more: false }
+        : { data: [], has_more: false },
+    ),
+  );
+};
+
+const key = "synthetic-cli-fixture-key";
+const wrappedEmails = [
+  "[erase@example.invalid]",
+  "{erase@example.invalid}",
+  "(erase@example.invalid)",
+  '"erase@example.invalid"',
+  "'erase@example.invalid'",
+  "“erase@example.invalid”",
+  "‘erase@example.invalid’",
+  "*erase@example.invalid*",
+  "|erase@example.invalid|",
+  "`erase@example.invalid`",
+  "erase%40example.invalid",
+  "erase&#64;example.invalid",
+  "erase&commat;example.invalid",
+  "erase&#x40;example.invalid",
+];
+const socketPath = process.env["ERASURE_MYSQL_FIXTURE_SOCKET"];
+const base = new URL(process.env["ERASURE_MYSQL_FIXTURE_URL"] ?? "mysql://root@localhost/");
+if (
+  (!socketPath && !process.env["ERASURE_MYSQL_FIXTURE_URL"]) ||
+  !["localhost", "127.0.0.1"].includes(base.hostname)
+)
+  throw new Error("local fixture required");
+async function fixture(run: (context: Awaited<ReturnType<typeof setup>>) => Promise<void>) {
+  const context = await setup();
+  try {
+    await run(context);
+  } finally {
+    await context.db.query(`DROP DATABASE ${identifier(context.database)}`);
+    await context.db.end();
+  }
+}
+const http: typeof fetch = async (request) => {
+  const u = new URL(request instanceof Request ? request.url : request);
+  if (u.pathname === "/v1/subscriptions/sub_saved")
+    return Response.json({
+      id: "sub_saved",
+      customer: "cus_saved",
+      created: 100,
+      status: "canceled",
+    });
+  if (u.pathname === "/v1/customers/search") {
+    assert.ok(
+      fixtureEmails.some(
+        (email) => u.searchParams.get("query") === "email:" + JSON.stringify(email),
+      ),
+    );
+  } else if (u.pathname === "/v1/customers")
+    assert.ok(fixtureEmails.includes(u.searchParams.get("email") ?? ""));
+  else {
+    assert.ok(["/v1/subscriptions", "/v1/charges"].includes(u.pathname));
+    if (u.searchParams.has("customer")) assert.equal(u.searchParams.get("customer"), "cus_saved");
+  }
+  return Response.json({ data: [], has_more: false });
+};
+const emit = (_value: unknown) => {};
+const fixtureEmails = [
+  "erase@example.invalid",
+  "clean@example.invalid",
+  "second@example.invalid",
+  "b@example.invalid",
+  "c@example.invalid",
+];
+async function setup() {
+  const db = await mysql.createConnection({
+    ...(socketPath ? { socketPath } : { host: base.hostname, port: Number(base.port || 3306) }),
+    user: decodeURIComponent(base.username),
+    password: decodeURIComponent(base.password),
+    dateStrings: true,
+    jsonStrings: true,
+    timezone: "Z",
+  });
+  const database = `erasure_fixture_${randomUUID().replaceAll("-", "")}`;
+  await db.query(
+    `CREATE DATABASE ${identifier(database)} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci`,
+  );
+  await db.query(`USE ${identifier(database)}`);
+  await db.query("SET time_zone='+00:00'");
+  const ddl = await readFile(
+    new URL("../apps/builder-egghead/test/fixtures/live-schema.sql", import.meta.url),
+    "utf8",
+  );
+  const suppression = await readFile(
+    new URL("sql/erasure-suppression.sql", import.meta.url),
+    "utf8",
+  );
+  await sequence(
+    `${ddl}\n${suppression}`
+      .split(";")
+      .map((s) => s.trim())
+      .filter(Boolean),
+    async (sql) => {
+      await db.query(sql);
+    },
+  );
+  const hmac = await suppressionHmac("erase@example.invalid", key);
+  await db.execute(
+    "INSERT INTO egghead_User (id,email,name,createdAt) VALUES ('target','erase@example.invalid','Synthetic','2020-01-02 00:00:00')",
+  );
+  await db.execute(
+    "INSERT INTO egghead_ErasureSuppression (hmac,source,createdAt) VALUES (?,'fixture','2023-01-01 00:00:00')",
+    [hmac],
+  );
+  await db.execute(
+    "INSERT INTO egghead_Purchase (id,userId,productId,totalAmount,createdAt) VALUES ('money','target','fixture-product',42,'2020-01-02 00:00:00')",
+  );
+  const dir = await mkdtemp(path.join(process.env["TMPDIR"] ?? tmpdir(), "cb-erasure-cli-"));
+  const url = new URL(base);
+  url.pathname = `/${database}`;
+  const raw = url.toString();
+  const now = Date.now();
+  const sourceProof = {
+    verifiedBy: "Lockjaw",
+    livenessTable: "egghead_User",
+    branch: "main",
+    credentialId: "fixture-reader",
+    credentialBinding: keyed(raw, key),
+    role: "reader",
+    verifiedAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + 3600000).toISOString(),
+  };
+  const sourcePath = path.join(dir, "reader.json");
+  const sourceBytes = JSON.stringify(sourceProof);
+  await writeFile(sourcePath, sourceBytes);
+  const columns = await inventory(db);
+  const schemaPath = path.join(dir, "schema.sql");
+  await writeFile(schemaPath, await schemaSql(db, columns));
+  const candidates = JSON.stringify({ version: 2, hmacs: [hmac] }) + "\n";
+  const evidence = {
+    version: 2,
+    capturedAt: new Date(now).toISOString(),
+    candidateSha256: sha(candidates),
+    erasureDateAuthority: "synthetic-approved-event",
+    erasureAuthoritySha256: sha("synthetic-approved-authority"),
+    facts: [
+      {
+        hmac,
+        evidence: {
+          erasureAt: "2023-01-01T00:00:00.000Z",
+          userCreatedAt: "2020-01-02T00:00:00.000Z",
+          lastSignInAt: null,
+          customerIds: [],
+          subscriptions: [],
+          purchases: [],
+          coverage: "complete" as const,
+        },
+      },
+    ],
+  };
+  const railsPath = path.join(dir, "rails.sealed");
+  const railsBytes = sealPlan(evidence, key, "rails-evidence");
+  await writeFile(railsPath, railsBytes);
+  const args = [
+    "--source-proof",
+    sourcePath,
+    "--source-sha",
+    sha(sourceBytes),
+    "--schema-file",
+    schemaPath,
+    "--rails-evidence",
+    railsPath,
+    "--rails-sha",
+    sha(railsBytes),
+  ];
+  const env = {
+    ...process.env,
+    EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: key,
+    ERASURE_CB_DATABASE_URL: raw,
+    ERASURE_STRIPE_READ_KEY: "synthetic",
+    EGGHEAD_ERASURE_OPERATOR: "Lockjaw",
+  };
+  const out = path.join(dir, "dry.json");
+  const dry = async (options: string[] = []) =>
+    assert.equal(await runCli([...args, ...options, "--out", out], env, { http, emit }), 0);
+  const applyArgs = async () => {
+    const bytes = await readFile(out, "utf8");
+    const writerPath = path.join(dir, "writer.json"),
+      writer = JSON.stringify({
+        ...sourceProof,
+        credentialId: "fixture-writer",
+        role: "readwriter",
+      });
+    await writeFile(writerPath, writer);
+    const backup = {
+      verifiedBy: "Lockjaw",
+      sourceBranch: "main",
+      sourceCredentialId: "fixture-writer",
+      branch: "erasure-backup-fixture",
+      createdAt: new Date(Date.now() - 3600000).toISOString(),
+      verifiedAt: new Date().toISOString(),
+      restoredFromBackup: true,
+      dataReadbackSha256: sha("synthetic-data"),
+      approval: "fixture-approval",
+      destroyPolicy: "7 days after clean readback",
+    };
+    const backupPath = path.join(dir, "backup.json"),
+      backupBytes = JSON.stringify(backup);
+    await writeFile(backupPath, backupBytes);
+    const writerArgs = [...args];
+    writerArgs[writerArgs.indexOf("--source-proof") + 1] = writerPath;
+    writerArgs[writerArgs.indexOf("--source-sha") + 1] = sha(writer);
+    return {
+      argv: [
+        "--apply",
+        "--grant-writer-paused",
+        "lockjaw-env-readback:synthetic-writer-off",
+        "--sentinel-guard-live",
+        (await guardFixture()).sha,
+        ...writerArgs,
+        "--receipt",
+        out,
+        "--receipt-sha",
+        sha(bytes),
+        "--sealed-plan",
+        `${out}.sealed-plan`,
+        "--backup-proof",
+        backupPath,
+        "--backup-sha",
+        sha(backupBytes),
+        "--out",
+        path.join(dir, "apply.jsonl"),
+      ],
+      backup,
+      backupPath,
+      writerPath,
+      backupBytes,
+    };
+  };
+  return {
+    db,
+    database,
+    dir,
+    hmac,
+    raw,
+    env,
+    args,
+    out,
+    http,
+    emit,
+    dry,
+    applyArgs,
+    evidence,
+    railsPath,
+    schemaPath,
+    sourcePath,
+    sourceProof,
+  };
+}
+void test("retained metadata, Invite fields, and other membership fields hold only their user; malformed JSON is local", async () => {
+  await sequence(["money", "invite", "membership", "malformed"], async (kind) =>
+    fixture(async (f) => {
+      await f.db.execute(
+        "INSERT INTO egghead_User (id,email,createdAt) VALUES ('clean','clean@example.invalid','2020-01-03 00:00:00')",
+      );
+      const cleanHmac = await suppressionHmac("clean@example.invalid", key);
+      await f.db.execute(
+        "INSERT INTO egghead_ErasureSuppression(hmac,source,createdAt) VALUES (?,'fixture','2023-01-01 00:00:00')",
+        [cleanHmac],
+      );
+      if (kind === "money") {
+        await f.db.query("ALTER TABLE egghead_Purchase ADD metadata JSON");
+        await f.db.execute("UPDATE egghead_Purchase SET metadata=? WHERE id='money'", [
+          JSON.stringify({ email: "erase@example.invalid", stripeCustomerId: "cus_metadata" }),
+        ]);
+      }
+      if (kind === "invite") {
+        await f.db.query("ALTER TABLE egghead_Invite ADD fields JSON");
+        await f.db.execute(
+          "INSERT INTO egghead_Invite(id,inviteEmail,userId,fields) VALUES ('invite','erase@example.invalid','target',?)",
+          [JSON.stringify({ email: "erase@example.invalid" })],
+        );
+      }
+      if (kind === "membership")
+        await f.db.execute(
+          "INSERT INTO egghead_OrganizationMembership(id,userId,invitedById,fields) VALUES ('member','someone','target',?)",
+          [JSON.stringify({ email: "erase@example.invalid" })],
+        );
+      if (kind === "malformed") {
+        await f.db.query("ALTER TABLE egghead_Purchase MODIFY fields LONGTEXT");
+        await f.db.execute("UPDATE egghead_Purchase SET fields='not-json' WHERE id='money'");
+      }
+      // Identity-only money metadata is scrubbed; unresolved retained copies and malformed data hold.
+      await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+      await refreshEvidence(f);
+      await f.dry();
+      const receipt = await receiptData(f.out);
+      const target = receipt.targets.find(
+        (row) => row.subject === keyed("target", key).slice(0, 16),
+      );
+      assert.ok(target);
+      assert.equal(target.group, kind === "money" ? "delete" : "held: unresolved coverage");
+      assert.equal(
+        receipt.targets.find((row) => row.subject === keyed("clean", key).slice(0, 16))?.group,
+        "delete",
+      );
+      if (kind === "malformed")
+        assert.ok(
+          Object.keys(receipt.blockerCounts).some((code) => code.startsWith("MALFORMED_JSON")),
+        );
+      const apply = await f.applyArgs();
+      assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+      if (kind === "money")
+        assert.equal(
+          (await queryRows(f.db, "SELECT metadata FROM egghead_Purchase WHERE id='money'"))[0]?.[
+            "metadata"
+          ],
+          '{"stripeCustomerId": "cus_metadata"}',
+        );
+      else
+        assert.equal(
+          (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.[
+            "n"
+          ],
+          1,
+        );
+    }),
+  );
+});
+void test("post-apply rediscovery catches an unplanned retained email and does not certify clean readback", async () =>
+  fixture(async (f) => {
+    await f.db.query(
+      "CREATE TABLE egghead_OpaqueArchive (id varchar(32) PRIMARY KEY, payload JSON)",
+    );
+    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+    await f.dry();
+    const apply = await f.applyArgs();
+    await assert.rejects(
+      runCli(apply.argv, f.env, {
+        http: emptyHttp,
+        emit: f.emit,
+        beforeTransaction: async (_candidate, db) => {
+          await sequence(
+            [...wrappedEmails, "erase@example.invalid."].map((email, index) => ({ email, index })),
+            async ({ email, index }) => {
+              await db.execute("INSERT INTO egghead_OpaqueArchive(id,payload) VALUES (?,?)", [
+                String(index),
+                JSON.stringify({ note: `Contact ${email}` }),
+              ]);
+            },
+          );
+        },
+      }),
+      /FINAL_SUPPRESSION_REDISCOVERY_FAILED/,
+    );
+    const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
+    assert.ok(journal.includes("user_committed"));
+    assert.ok(journal.includes("FINAL_SUPPRESSION_REDISCOVERY_FAILED"));
+    const scans = journal
+      .trim()
+      .split("\n")
+      .map((line) =>
+        z
+          .object({ event: z.string(), remainingEmailHits: z.number().optional() })
+          .parse(JSON.parse(line)),
+      )
+      .find((event) => event.event === "rediscovery");
+    assert.equal(scans?.remainingEmailHits, wrappedEmails.length + 1);
+    assert.equal(journal.includes("clean_readback"), false);
+  }));
+void test("paid charges after erasure on a canceled subscription are held, never a return; unpaid charges do not count", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "INSERT INTO egghead_MerchantCustomer(id,userId,merchantAccountId,identifier,createdAt) VALUES ('mc','target','account','cus_saved','2020-01-01 00:00:00')",
+    );
+
+    const faults: unknown[] = [];
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, {
+        http: chargeBilling,
+        emit: (entry) => {
+          faults.push(entry);
+        },
+      }),
+      4,
+    );
+    const faultsFile = await readFile(`${f.out}.faults.jsonl`, "utf8");
+    assert.ok(faultsFile.includes("charge_after_erasure"));
+    assert.ok(
+      z
+        .object({ supportFaults: z.array(z.unknown()) })
+        .parse(JSON.parse(await readFile(f.out, "utf8"))).supportFaults.length > 0,
+    );
+    const receipt = await receiptData(f.out);
+    assert.equal(receipt.groups["charged after erasure"], 1);
+    assert.equal(receipt.groups["returned"], 0);
+    assert.equal(receipt.paidChargesAfterErasure, 1);
+    assert.equal(receipt.expectedDeleteCount, 0);
+    assert.equal(
+      faults.filter((entry) => JSON.stringify(entry).includes("charge_after_erasure")).length,
+      1,
+    );
+  }));
+async function refreshEvidence(f: Awaited<ReturnType<typeof setup>>) {
+  const discovery = await discover(f.db, await inventory(f.db), key);
+  const hmacs = [...new Set([...discovery.matches.values()].map((match) => match.hmac))].toSorted();
+  const template = f.evidence.facts[0];
+  assert.ok(template);
+  const bytes = sealPlan(
+    {
+      ...f.evidence,
+      capturedAt: new Date().toISOString(),
+      candidateSha256: sha(JSON.stringify({ version: 2, hmacs }) + "\n"),
+      facts: hmacs.map((hmac) => ({ hmac, evidence: template.evidence })),
+    },
+    key,
+    "rails-evidence",
+  );
+  await writeFile(f.railsPath, bytes);
+  f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
+}
+const receiptData = async (file: string) =>
+  z
+    .object({
+      expectedDeleteCount: z.number(),
+      blockerCounts: z.record(z.string(), z.number()),
+      paidChargesAfterErasure: z.number(),
+      groups: z.record(z.string(), z.number()),
+      targets: z.array(
+        z.object({
+          subject: z.string(),
+          group: z.string(),
+          liveSubscriptions: z.number(),
+          blockers: z.array(z.string()),
+        }),
+      ),
+    })
+    .parse(JSON.parse(await readFile(file, "utf8")));
+void test("OAuth holds use Axiom erasure plus Account creation; the production closures classify before and after dates", async () =>
+  fixture(async (f) => {
+    await f.db.query("ALTER TABLE egghead_Account ADD createdAt timestamp NULL");
+    await f.db.execute(
+      "INSERT INTO egghead_Account(userId,type,provider,providerAccountId,createdAt) VALUES ('target','oauth','fixture','opaque-before','2020-01-01 00:00:00')",
+    );
+    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+    await f.dry();
+    let receipt = await receiptData(f.out);
+    assert.equal(receipt.groups["delete"], 1);
+    assert.equal(receipt.blockerCounts["OAUTH_ACCOUNT_CREATION_UNKNOWN"], undefined);
+    await f.db.execute(
+      "UPDATE egghead_Account SET createdAt='2024-01-01 00:00:00' WHERE userId='target'",
+    );
+    const after = path.join(f.dir, "after.json");
+    assert.equal(
+      await runCli([...f.args, "--out", after], f.env, { http: emptyHttp, emit: f.emit }),
+      3,
+    );
+    receipt = await receiptData(after);
+    assert.equal(receipt.groups["returned"], 1);
+    await f.db.execute("UPDATE egghead_Account SET createdAt=NULL WHERE userId='target'");
+    const unknown = path.join(f.dir, "unknown-account.json");
+    assert.equal(
+      await runCli([...f.args, "--out", unknown], f.env, { http: emptyHttp, emit: f.emit }),
+      3,
+    );
+    receipt = await receiptData(unknown);
+    assert.equal(receipt.groups["held: unresolved coverage"], 1);
+    assert.equal(receipt.blockerCounts["OAUTH_ACCOUNT_CREATION_UNKNOWN"], 1);
+  }));
+void test("shared tombstone holds both CB users and keeps candidate-specific Stripe evidence", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "INSERT INTO egghead_User (id,email,createdAt) VALUES ('second','different@example.invalid','2020-01-03 00:00:00')",
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_Account (userId,type,provider,providerAccountId) VALUES ('second','oauth','fixture','erase@example.invalid')",
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_MerchantCustomer (id,userId,merchantAccountId,identifier,createdAt) VALUES ('mc','target','account','cus_saved','2020-01-01 00:00:00')",
+    );
+
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, { http: sharedBilling, emit: f.emit }),
+      4,
+    );
+    const receipt = await receiptData(f.out);
+    assert.equal(receipt.groups["held: unresolved coverage"], 2);
+    assert.equal(receipt.blockerCounts["SHARED_TOMBSTONE_HMAC"], 2);
+    assert.equal(
+      receipt.targets.find((target) => target.subject === keyed("target", key).slice(0, 16))
+        ?.liveSubscriptions,
+      1,
+    );
+    assert.equal(
+      receipt.targets.find((target) => target.subject === keyed("second", key).slice(0, 16))
+        ?.liveSubscriptions,
+      0,
+    );
+    assert.equal(receipt.expectedDeleteCount, 0);
+    const fixtureReceipt = process.env["ERASURE_CLI_FIXTURE_RECEIPT"];
+    if (fixtureReceipt)
+      await writeFile(
+        fixtureReceipt,
+        JSON.stringify(
+          { proof: "native MySQL shared-HMAC fixture only; NOT a production dry run", ...receipt },
+          null,
+          2,
+        ) + "\n",
+        { mode: 0o600, flag: "wx" },
+      );
+  }));
+void test("native apply executes Organization, target Invite, target transfer, invited membership and money organization writes", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "INSERT INTO egghead_Organization (id,name,fields,image,personalOrganizationUserId,createdAt) VALUES ('org','Private name','{}','private.png','target','2020-01-01 00:00:00')",
+    );
+    await f.db.execute("UPDATE egghead_Purchase SET organizationId='org' WHERE id='money'");
+    await f.db.execute(
+      "INSERT INTO egghead_Invite (id,inviteEmail,acceptedEmail,userId,invitedById) VALUES ('invite','erase@example.invalid','erase@example.invalid','target','target')",
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_PurchaseUserTransfer (id,purchaseId,sourceUserId,targetUserId) VALUES ('transfer','money','someone','target')",
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_OrganizationMembership (id,userId,invitedById,fields) VALUES ('member','someone','target','{}')",
+    );
+    await f.dry();
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: f.http, emit: f.emit }), 0);
+    const org = (await queryRows(f.db, "SELECT * FROM egghead_Organization WHERE id='org'"))[0];
+    assert.ok(org);
+    assert.equal(org["personalOrganizationUserId"], null);
+    assert.equal(org["image"], null);
+    assert.equal(org["name"], "erased");
+    const invite = (await queryRows(f.db, "SELECT * FROM egghead_Invite WHERE id='invite'"))[0];
+    assert.ok(invite);
+    assert.equal(invite["userId"], null);
+    assert.equal(invite["inviteEmail"], "erased@users.invalid");
+    assert.equal(invite["acceptedEmail"], null);
+    assert.equal(
+      (
+        await queryRows(
+          f.db,
+          "SELECT targetUserId FROM egghead_PurchaseUserTransfer WHERE id='transfer'",
+        )
+      )[0]?.["targetUserId"],
+      null,
+    );
+    assert.equal(
+      (
+        await queryRows(
+          f.db,
+          "SELECT invitedById FROM egghead_OrganizationMembership WHERE id='member'",
+        )
+      )[0]?.["invitedById"],
+      "erased",
+    );
+    assert.equal(
+      (await queryRows(f.db, "SELECT organizationId FROM egghead_Purchase WHERE id='money'"))[0]?.[
+        "organizationId"
+      ],
+      null,
+    );
+    assert.ok(
+      (await readFile(path.join(f.dir, "apply.jsonl"), "utf8")).includes('"remainingEmailHits":0'),
+    );
+  }));
+void test("partial commit refuses old receipt and recovers only the remainder under a new reviewed plan", async () =>
+  fixture(async (f) => {
+    const secondHmac = await suppressionHmac("second@example.invalid", key);
+    await f.db.execute(
+      "INSERT INTO egghead_User (id,email,name,createdAt) VALUES ('second','second@example.invalid','Synthetic','2020-01-03 00:00:00')",
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_ErasureSuppression (hmac,source,createdAt) VALUES (?,'fixture','2023-01-01 00:00:00')",
+      [secondHmac],
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_MerchantCustomer(id,userId,merchantAccountId,identifier,createdAt) VALUES ('mc1','target','account','cus_saved','2020-01-01 00:00:00'),('mc2','second','account','cus_second','2020-01-02 00:00:00')",
+    );
+    await refreshEvidence(f);
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
+      0,
+    );
+    const original = await receiptData(f.out);
+    assert.equal(original.expectedDeleteCount, 2);
+    const apply = await f.applyArgs();
+    let attempts = 0;
+    let failedId = "";
+    await assert.rejects(
+      runCli(apply.argv, f.env, {
+        http: emptyHttp,
+        emit: f.emit,
+        beforeTransaction: async (candidate, db) => {
+          attempts++;
+          if (attempts === 2) {
+            failedId = candidate.id;
+            await db.execute("UPDATE egghead_User SET name=? WHERE id=?", ["drift", candidate.id]);
+          }
+        },
+      }),
+      /PER_USER_DELETE_DRIFT/,
+    );
+    const journal = z
+      .array(
+        z.object({ event: z.string(), prefix: z.string().optional(), code: z.string().optional() }),
+      )
+      .parse(
+        (await readFile(path.join(f.dir, "apply.jsonl"), "utf8"))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line)),
+      );
+    const committed = journal.filter((entry) => entry.event === "user_committed");
+    assert.equal(committed.length, 1);
+    assert.ok(journal.some((entry) => entry.code === "PER_USER_DELETE_DRIFT"));
+    const remaining = await discover(f.db, await inventory(f.db), key);
+    assert.deepEqual([...remaining.matches.keys()], [failedId]);
+    assert.equal(
+      (
+        await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id IN ('target','second')")
+      )[0]?.["n"],
+      1,
+    );
+    await assert.rejects(
+      runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }),
+      /RAILS_CANDIDATE_SET_MISMATCH/,
+    );
+    await f.db.execute("UPDATE egghead_User SET name=? WHERE id=?", ["Synthetic", failedId]);
+    await refreshEvidence(f);
+    const remainderOut = path.join(f.dir, "remainder.json");
+    assert.equal(
+      await runCli([...f.args, "--out", remainderOut], f.env, { http: emptyHttp, emit: f.emit }),
+      0,
+    );
+    const remainder = await receiptData(remainderOut);
+    assert.equal(remainder.expectedDeleteCount + committed.length, original.expectedDeleteCount);
+    const next = [...apply.argv];
+    next[next.indexOf("--rails-sha") + 1] = f.args[f.args.indexOf("--rails-sha") + 1] ?? "";
+    next[next.indexOf("--receipt") + 1] = remainderOut;
+    next[next.indexOf("--receipt-sha") + 1] = sha(await readFile(remainderOut, "utf8"));
+    next[next.indexOf("--sealed-plan") + 1] = remainderOut + ".sealed-plan";
+    next[next.indexOf("--out") + 1] = path.join(f.dir, "remainder-apply.jsonl");
+    const retried: string[] = [];
+    assert.equal(
+      await runCli(next, f.env, {
+        http: emptyHttp,
+        emit: f.emit,
+        beforeTransaction: async (candidate) => {
+          retried.push(candidate.id);
+        },
+      }),
+      0,
+    );
+    assert.deepEqual(retried, [failedId]);
+    const finalDiscovery = await discover(f.db, await inventory(f.db), key);
+    assert.equal(finalDiscovery.matches.size, 0);
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='erased'"))[0]?.["n"],
+      1,
+    );
+    assert.ok(
+      (await readFile(path.join(f.dir, "apply.jsonl"), "utf8")).includes(
+        '"sentinelEffect":"created"',
+      ),
+    );
+    assert.ok(
+      (await readFile(path.join(f.dir, "remainder-apply.jsonl"), "utf8")).includes(
+        '"sentinelEffect":"verified"',
+      ),
+    );
+  }));
+void test("native CLI end to end: pinned backup, transaction, money readback and seven-day retention", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "INSERT INTO egghead_MerchantCustomer (id,userId,merchantAccountId,identifier,createdAt) VALUES ('mc','target','account','cus_saved','2020-01-01 00:00:00')",
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_MerchantCharge (id,userId,merchantAccountId,merchantProductId,merchantCustomerId,identifier,createdAt) VALUES ('charge','target','account','product','mc','ch_saved','2020-01-01 00:00:00')",
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_MerchantSubscription (id,merchantAccountId,merchantProductId,merchantCustomerId,identifier,label,createdAt) VALUES ('ms','account','product','mc','sub_saved','Personal label','2020-01-01 00:00:00')",
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_Subscription (id,productId,merchantSubscriptionId,status,fields,createdAt) VALUES ('sub','product','ms','canceled','{}','2020-01-01 00:00:00')",
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_MerchantSession (id,merchantAccountId,identifier) VALUES ('session','account','cs_saved')",
+    );
+    await f.db.execute(
+      "UPDATE egghead_Purchase SET merchantChargeId='charge',merchantSessionId='session' WHERE id='money'",
+    );
+    await f.dry();
+    const apply = await f.applyArgs();
+    const preload = path.join(f.dir, "fake-stripe.mjs");
+    await writeFile(
+      preload,
+      'globalThis.fetch = async (raw, init) => { const u = new URL(raw); if (u.origin !== "https://api.stripe.com" || init.method !== "GET") throw new Error("unexpected network"); return u.pathname === "/v1/subscriptions/sub_saved" ? Response.json({ id: "sub_saved", customer: "cus_saved", created: 100, status: "canceled" }) : Response.json({ data: [], has_more: false }); };',
+    );
+    const child = await promisify(execFile)(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        "--import",
+        preload,
+        fileURLToPath(new URL("fixtures/erasure-cb/cli-runner.ts", import.meta.url)),
+        ...apply.argv,
+      ],
+      { env: { ...f.env, ERASURE_TEST_GUARD_REPO: (await guardFixture()).dir }, timeout: 30000 },
+    );
+    assert.equal(child.stderr, "");
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+      0,
+    );
+    assert.equal(
+      (
+        await queryRows(f.db, "SELECT userId,totalAmount FROM egghead_Purchase WHERE id='money'")
+      )[0]?.["userId"],
+      null,
+    );
+    assert.equal(
+      (
+        await queryRows(
+          f.db,
+          "SELECT identifier,userId FROM egghead_MerchantCustomer WHERE id='mc'",
+        )
+      )[0]?.["identifier"],
+      "cus_saved",
+    );
+    assert.equal(
+      (
+        await queryRows(
+          f.db,
+          "SELECT identifier,userId FROM egghead_MerchantCustomer WHERE id='mc'",
+        )
+      )[0]?.["userId"],
+      "erased",
+    );
+    assert.equal(
+      (
+        await queryRows(f.db, "SELECT identifier FROM egghead_MerchantCharge WHERE id='charge'")
+      )[0]?.["identifier"],
+      "ch_saved",
+    );
+    assert.equal(
+      (
+        await queryRows(f.db, "SELECT identifier FROM egghead_MerchantSubscription WHERE id='ms'")
+      )[0]?.["identifier"],
+      "sub_saved",
+    );
+    assert.equal(
+      (
+        await queryRows(f.db, "SELECT identifier FROM egghead_MerchantSession WHERE id='session'")
+      )[0]?.["identifier"],
+      "cs_saved",
+    );
+    const lines = (await readFile(path.join(f.dir, "apply.jsonl"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as unknown);
+    assert.ok(JSON.stringify(lines).includes("clean_readback"));
+    assert.ok(JSON.stringify(lines).includes("fixture-writer"));
+    assert.equal(JSON.stringify(lines).includes("erase@example"), false);
+  }));
+void test("CLI gates operator, receipt expiry/future, source/schema and backup identity/liveness", async () =>
+  fixture(async (f) => {
+    await f.dry();
+    const expectCode = async (argv: string[], env: NodeJS.ProcessEnv, code: string) =>
+      assert.rejects(
+        runCli(argv, env, { http: f.http, emit: f.emit }),
+        (e: unknown) => e instanceof ErasureError && e.code === code,
+      );
+    const apply = await f.applyArgs();
+    await expectCode(
+      apply.argv,
+      { ...f.env, EGGHEAD_ERASURE_OPERATOR: "other" },
+      "LOCKJAW_OPERATOR_REQUIRED",
+    );
+    const original = await readFile(f.out, "utf8");
+    await sequence(
+      [
+        new Date(Date.now() - 2 * 86400000).toISOString(),
+        new Date(Date.now() + 3600000).toISOString(),
+      ],
+      async (value) => {
+        const changed: Record<string, unknown> = JSON.parse(original);
+        changed["asOf"] = value;
+        const bytes = JSON.stringify(changed);
+        await writeFile(f.out, bytes);
+        const argv = [...apply.argv];
+        argv[argv.indexOf("--receipt-sha") + 1] = sha(bytes);
+        await expectCode(argv, f.env, "RECEIPT_EXPIRED_OR_FUTURE");
+      },
+    );
+    await writeFile(f.out, original);
+    await sequence(
+      [
+        [{ credentialBinding: sha("wrong-credential") }, "CREDENTIAL_BINDING_MISMATCH"],
+        [{ verifiedAt: "2020-01-01T00:00:00.000Z" }, "SOURCE_ATTESTATION_EXPIRED"],
+        [{ expiresAt: "2020-01-01T00:00:00.000Z" }, "SOURCE_ATTESTATION_EXPIRED"],
+        [{ role: "reader" }, "WRITER_ROLE_REQUIRED"],
+      ] as const,
+      async ([change, code]) => {
+        const bytes = JSON.stringify({
+          ...f.sourceProof,
+          credentialId: "fixture-writer",
+          role: "readwriter",
+          ...change,
+        });
+        await writeFile(apply.writerPath, bytes);
+        const argv = [...apply.argv];
+        argv[argv.indexOf("--source-sha") + 1] = sha(bytes);
+        await expectCode(argv, f.env, code);
+      },
+    );
+    const writerBytes = JSON.stringify({
+      ...f.sourceProof,
+      credentialId: "fixture-writer",
+      branch: "wrong",
+      role: "readwriter",
+    });
+    await writeFile(apply.writerPath, writerBytes);
+    const sourceArgs = [...apply.argv];
+    sourceArgs[sourceArgs.indexOf("--source-sha") + 1] = sha(writerBytes);
+    await expectCode(sourceArgs, f.env, "SOURCE_MISMATCH");
+    await writeFile(
+      apply.writerPath,
+      JSON.stringify({ ...f.sourceProof, credentialId: "fixture-writer", role: "readwriter" }),
+    );
+    const originalSchema = await readFile(f.schemaPath, "utf8");
+    await writeFile(f.schemaPath, "wrong");
+    await expectCode(apply.argv, f.env, "SCHEMA_MISMATCH");
+    await writeFile(f.schemaPath, originalSchema);
+    await sequence(
+      [
+        [{ sourceCredentialId: "wrong" }, "BACKUP_BRANCH_BINDING_MISMATCH"],
+        [{ verifiedAt: "2020-01-01T00:00:00.000Z" }, "BACKUP_PROOF_EXPIRED"],
+        [{ createdAt: new Date(Date.now() - 25 * 3600000).toISOString() }, "BACKUP_TOO_OLD"],
+        [{ createdAt: new Date(Date.now() + 1000).toISOString() }, "BACKUP_PROOF_EXPIRED"],
+        [
+          { createdAt: new Date(Date.now() - 1).toISOString() },
+          "PRODUCTION_LIVENESS_NOT_NEWER_THAN_BACKUP",
+        ],
+      ] as const,
+      async ([change, code]) => {
+        const bytes = JSON.stringify({ ...apply.backup, ...change });
+        await writeFile(apply.backupPath, bytes);
+        const argv = [...apply.argv];
+        argv[argv.indexOf("--backup-sha") + 1] = sha(bytes);
+        await expectCode(argv, f.env, code);
+      },
+    );
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+      1,
+    );
+  }));
+void test("native CLI detects locked per-user drift and journals cause before rollback", async () =>
+  fixture(async (f) => {
+    await f.dry();
+    const apply = await f.applyArgs();
+    await assert.rejects(
+      runCli(apply.argv, f.env, {
+        http: f.http,
+        emit: f.emit,
+        beforeTransaction: async (_candidate, db) => {
+          await db.execute("UPDATE egghead_User SET name='changed' WHERE id='target'");
+        },
+      }),
+      /PER_USER_DELETE_DRIFT/,
+    );
+    const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
+    assert.ok(journal.includes('"code":"PER_USER_DELETE_DRIFT"'));
+    assert.ok(journal.includes('"rollbackRequested":true'));
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+      1,
+    );
+  }));
+void test("held Stripe changes are journaled, not fatal; held CB rows remain unchanged", async () =>
+  fixture(async (f) => {
+    const heldHmac = await suppressionHmac("held@example.invalid", key);
+    await f.db.execute(
+      "INSERT INTO egghead_User (id,email,createdAt) VALUES ('held','held@example.invalid','2020-02-02 00:00:00')",
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_ErasureSuppression (hmac,source,createdAt) VALUES (?,'fixture','2023-02-01 00:00:00')",
+      [heldHmac],
+    );
+    const original = f.evidence.facts[0];
+    assert.ok(original);
+    const evidence = {
+      ...f.evidence,
+      candidateSha256: sha(
+        JSON.stringify({ version: 2, hmacs: [f.hmac, heldHmac].toSorted() }) + "\n",
+      ),
+      facts: [
+        original,
+        {
+          hmac: heldHmac,
+          evidence: { ...original.evidence, erasureAt: "2023-02-01T00:00:00.000Z" },
+        },
+      ],
+    };
+    const bytes = sealPlan(evidence, key, "rails-evidence");
+    await writeFile(f.railsPath, bytes);
+    f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
+    let phase: "dry" | "apply" = "dry";
+    const billingHttp: typeof fetch = async (request) => {
+      const url = new URL(request instanceof Request ? request.url : request);
+      if (url.pathname === "/v1/customers" || url.pathname === "/v1/customers/search")
+        return Response.json({
+          data:
+            url.searchParams.get("email") === "held@example.invalid" ||
+            url.searchParams.get("query") === "email:" + JSON.stringify("held@example.invalid")
+              ? [{ id: "cus_held", email: "held@example.invalid" }]
+              : [],
+          has_more: false,
+        });
+      if (url.pathname === "/v1/charges") return Response.json({ data: [], has_more: false });
+      assert.equal(url.pathname, "/v1/subscriptions");
+      return Response.json({
+        data: Array.from({ length: phase === "dry" ? 1 : 2 }, (_, i) => ({
+          id: `sub_held${i}`,
+          created: 100,
+          status: "active",
+        })),
+        has_more: false,
+      });
+    };
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, { http: billingHttp, emit: f.emit }),
+      4,
+    );
+    const apply = await f.applyArgs(),
+      before = await queryRows(f.db, "SELECT * FROM egghead_User WHERE id='held'");
+    phase = "apply";
+    assert.equal(await runCli(apply.argv, f.env, { http: billingHttp, emit: f.emit }), 4);
+    assert.deepEqual(await queryRows(f.db, "SELECT * FROM egghead_User WHERE id='held'"), before);
+    assert.ok(
+      (await readFile(path.join(f.dir, "apply.jsonl"), "utf8")).includes("held_billing_changed"),
+    );
+  }));
+void test("sentinel collision and incomplete Rails billing coverage refuse without deleting", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "INSERT INTO egghead_Invite (id,inviteEmail,invitedById,createdAt) VALUES ('sentinel-needed','other@example.invalid','target','2020-01-01 00:00:00')",
+    );
+    await f.dry();
+    const apply = await f.applyArgs();
+    await f.db.execute(
+      "INSERT INTO egghead_User (id,email,createdAt) VALUES ('erased','other@example.invalid','2020-01-01 00:00:00')",
+    );
+    await assert.rejects(
+      runCli(apply.argv, f.env, { http: f.http, emit: f.emit }),
+      /SENTINEL_COLLISION/,
+    );
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+      1,
+    );
+    const facts = f.evidence.facts.map((row) => ({
+      ...row,
+      evidence: { ...row.evidence, coverage: "partial" },
+    }));
+    const sealed = sealPlan({ ...f.evidence, facts }, key, "rails-evidence");
+    await writeFile(f.railsPath, sealed);
+    const argv = [...f.args];
+    argv[argv.indexOf("--rails-sha") + 1] = sha(sealed);
+    const out = path.join(f.dir, "partial.json");
+    assert.equal(await runCli([...argv, "--out", out], f.env, { http: f.http, emit: f.emit }), 3);
+    assert.ok((await readFile(out, "utf8")).includes("Stripe evidence missing"));
+  }));
+void test("unknown erasure time is a held fourth group with aggregate activity facts", async () =>
+  fixture(async (f) => {
+    await f.db.execute("DELETE FROM egghead_Purchase WHERE id='money'");
+    const facts = f.evidence.facts.map((row) => ({
+      hmac: row.hmac,
+      evidence: { ...row.evidence, erasureAt: null },
+    }));
+    const bytes = sealPlan({ ...f.evidence, facts }, key, "rails-evidence");
+    await writeFile(f.railsPath, bytes);
+    const argv = [...f.args];
+    argv[argv.indexOf("--rails-sha") + 1] = sha(bytes);
+    assert.equal(await runCli([...argv, "--out", f.out], f.env, { http: f.http, emit: f.emit }), 3);
+    const receipt: Record<string, unknown> = JSON.parse(await readFile(f.out, "utf8"));
+    assert.deepEqual(receipt["groups"], {
+      returned: 0,
+      paid: 0,
+      delete: 0,
+      "erasure-time-unknown": 1,
+      "held: unresolved coverage": 0,
+      "charged after erasure": 0,
+    });
+    assert.deepEqual(receipt["unknownTimeActivity"], {
+      anyCbActivity: 0,
+      noneSinceImport: 1,
+      importBoundaryOrActivityTimeUnknown: 0,
+    });
+  }));
+void test("late payload pages are scanned without loading unrelated progress into the target closure", async () =>
+  fixture(async (f) => {
+    const values = Array.from({ length: 501 }, (_, i) => [
+      "unrelated",
+      `resource-${String(i).padStart(4, "0")}`,
+      JSON.stringify({ note: i === 500 ? "erase@example.invalid" : "fixture" }),
+    ]);
+    await f.db.query(
+      `INSERT INTO egghead_ResourceProgress (userId,resourceId,fields) VALUES ${values.map(() => "(?,?,?)").join(",")}`,
+      values.flat(),
+    );
+    const columns = await inventory(f.db),
+      discovery = await discover(f.db, columns, key);
+    assert.ok(discovery.scannedRows >= 502);
+    assert.ok(discovery.hits.some((hit) => hit.key["resourceId"] === "resource-0500"));
+    const match = discovery.matches.get("target");
+    assert.ok(match);
+    const data = await targeted({ db: f.db, columns, id: "target", match, discovery });
+    // Only the matched payload key is loaded for review, never all 501 other-person rows.
+    assert.equal(data["egghead_ResourceProgress"]?.length, 1);
+  }));
+void test("Rails-only provider references reach merchant event review; unknown JSON keys and no-key tables block", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "INSERT INTO egghead_MerchantEvents (id,merchantAccountId,identifier,payload,createdAt) VALUES ('event','account','evt_fixture',?,'2020-01-01 00:00:00')",
+      [JSON.stringify({ customer: "cus_fromRails", billing_details: { name: "Synthetic" } })],
+    );
+    const facts = f.evidence.facts.map((row) => ({
+      hmac: row.hmac,
+      evidence: { ...row.evidence, customerIds: ["cus_fromRails"] },
+    }));
+    const bytes = sealPlan({ ...f.evidence, facts }, key, "rails-evidence");
+    await writeFile(f.railsPath, bytes);
+    f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
+      3,
+    );
+    assert.ok((await readFile(f.out, "utf8")).includes("provider event financial payload"));
+    await f.db.query("CREATE TABLE egghead_ErasureCopy (id varchar(32) PRIMARY KEY,payload JSON)");
+    await f.db.execute("INSERT INTO egghead_ErasureCopy (id,payload) VALUES ('copy',?)", [
+      JSON.stringify({ target: true }),
+    ]);
+    const discovery = await discover(f.db, await inventory(f.db), key);
+    assert.ok(
+      discovery.hits.some(
+        (hit) => hit.table === "egghead_ErasureCopy" && hit.kind === "user-reference",
+      ),
+    );
+    assert.ok(
+      findingsFor(discovery)
+        .get(f.hmac)
+        ?.some((finding) => finding.includes("egghead_ErasureCopy")),
+    );
+    await f.db.query("CREATE TABLE egghead_CopyWithoutKey (payload JSON)");
+    await assert.rejects(
+      discover(f.db, await inventory(f.db), key),
+      (error: unknown) =>
+        error instanceof ErasureError && error.code === "UNSCANNABLE_TABLE:egghead_CopyWithoutKey",
+    );
+  }));
+async function addCleanSubject(f: Awaited<ReturnType<typeof setup>>) {
+  await f.db.execute(
+    "INSERT INTO egghead_User(id,email,createdAt) VALUES ('clean','clean@example.invalid','2020-01-03 00:00:00')",
+  );
+  await f.db.execute(
+    "INSERT INTO egghead_ErasureSuppression(hmac,source,createdAt) VALUES (?,'fixture','2023-01-01 00:00:00')",
+    [await suppressionHmac("clean@example.invalid", key)],
+  );
+}
+async function heavyProgress(f: Awaited<ReturnType<typeof setup>>) {
+  await sequence(
+    Array.from({ length: 500 }, (_, n) => n),
+    async (n) => {
+      await f.db.execute(
+        "INSERT INTO egghead_ResourceProgress(userId,resourceId,createdAt) VALUES ('target',?,'2020-01-01 00:00:00')",
+        [`heavy-${n}`],
+      );
+    },
+  );
+}
+for (const missing of ["customer-identifier", "charge-identifier", "user-row"])
+  void test(`CLI ${missing} holds only its owner and clean user applies`, async () =>
+    fixture(async (f) => {
+      await addCleanSubject(f);
+      if (missing === "user-row") {
+        await f.db.execute(
+          "INSERT INTO egghead_Account(userId,type,provider,providerAccountId) VALUES ('target','oauth','fixture','erase@example.invalid')",
+        );
+        await f.db.execute("DELETE FROM egghead_User WHERE id='target'");
+      } else if (missing === "customer-identifier") {
+        await f.db.execute(
+          "ALTER TABLE egghead_MerchantCustomer MODIFY identifier varchar(191) NULL",
+        );
+        await f.db.execute(
+          "INSERT INTO egghead_MerchantCustomer(id,userId,merchantAccountId,identifier,createdAt) VALUES ('null-customer','target','fixture',NULL,'2020-01-01 00:00:00')",
+        );
+      } else {
+        await f.db.execute(
+          "ALTER TABLE egghead_MerchantCharge MODIFY identifier varchar(191) NULL",
+        );
+        await f.db.execute(
+          "INSERT INTO egghead_MerchantCharge(id,userId,merchantAccountId,merchantProductId,merchantCustomerId,identifier,createdAt) VALUES ('null-charge','target','fixture','product','customer',NULL,'2020-01-01 00:00:00')",
+        );
+      }
+      await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+      await refreshEvidence(f);
+      await f.dry();
+      const audit = await receiptData(f.out);
+      assert.equal(audit.expectedDeleteCount, 1);
+      assert.equal(
+        audit.blockerCounts[missing === "user-row" ? "USER_ROW_MISSING" : "STRIPE_ID_UNRESOLVED"],
+        1,
+      );
+      const apply = await f.applyArgs();
+      assert.equal(await runCli(apply.argv, f.env, { http: f.http, emit: f.emit }), 0);
+      assert.equal(
+        (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='clean'"))[0]?.["n"],
+        0,
+      );
+      if (missing === "user-row")
+        assert.equal(
+          (
+            await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_Account WHERE userId='target'")
+          )[0]?.["n"],
+          1,
+        );
+      else
+        assert.equal(
+          (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.[
+            "n"
+          ],
+          1,
+        );
+    }));
+void test("composite PK batches stay within 100 keys, detect drift and leave unrelated rows writable", async () =>
+  fixture(async (f) => {
+    await heavyProgress(f);
+    await f.db.execute(
+      "INSERT INTO egghead_ResourceProgress(userId,resourceId,createdAt) VALUES ('other','unrelated','2020-01-01 00:00:00')",
+    );
+    const columns = await inventory(f.db),
+      rows = await queryRows(
+        f.db,
+        "SELECT * FROM egghead_ResourceProgress WHERE userId='target' ORDER BY userId,resourceId",
+      );
+    const batches = primaryKeyBatches(columns, "egghead_ResourceProgress", rows);
+    assert.equal(batches.length, 5);
+    assert.ok(batches.every((batch) => batch.rows.length === 100 && batch.values.length === 200));
+    assert.ok(batches.every((batch) => batch.where.startsWith("(`userId`,`resourceId`) IN (")));
+    const first = rows[0],
+      second = rows[100];
+    assert.ok(first);
+    assert.ok(second);
+    assert.throws(
+      () => primaryKeyBatches(columns, "egghead_ResourceProgress", [{ userId: "target" }]),
+      /PRIMARY_KEY_VALUE_MISSING/,
+    );
+    assert.throws(
+      () => primaryKeyBatches(columns, "egghead_ResourceProgress", [first, first]),
+      /DUPLICATE_PRIMARY_KEY/,
+    );
+    const other = await connect(f.raw);
+    await other.query("SET SESSION innodb_lock_wait_timeout=1");
+    await f.db.beginTransaction();
+    try {
+      assert.deepEqual(
+        await lockPrimaryRows(f.db, columns, "egghead_ResourceProgress", rows),
+        rows,
+      );
+      await other.execute(
+        "UPDATE egghead_ResourceProgress SET fields=JSON_OBJECT('other',true) WHERE userId='other' AND resourceId='unrelated'",
+      );
+      await assert.rejects(
+        lockPrimaryRows(f.db, columns, "egghead_ResourceProgress", [
+          { ...first, fields: '{"changed":true}' },
+        ]),
+        /LOCKED_PRIMARY_KEY_DRIFT/,
+      );
+      await assert.rejects(
+        lockPrimaryRows(f.db, columns, "egghead_ResourceProgress", [
+          { ...first, resourceId: "missing" },
+        ]),
+        /LOCKED_PRIMARY_KEY_DRIFT/,
+      );
+      const deletes = changeBatches(
+        rows.slice(0, 100).map((row) => ({
+          table: "egghead_ResourceProgress",
+          key: { userId: row["userId"] ?? null, resourceId: row["resourceId"] ?? null },
+          before: row,
+          set: null,
+        })),
+      );
+      const batch = deletes[0];
+      assert.ok(batch);
+      await assert.rejects(verifyBatch(f.db, columns, batch), /DELETE_READBACK_FAILED/);
+      await mutateBatch(f.db, columns, batch);
+      await verifyBatch(f.db, columns, batch);
+      const mismatch = changeBatches(
+        [second, { ...second, resourceId: "missing" }].map((row) => ({
+          table: "egghead_ResourceProgress",
+          key: { userId: row["userId"] ?? null, resourceId: row["resourceId"] ?? null },
+          before: row,
+          set: null,
+        })),
+      )[0];
+      assert.ok(mismatch);
+      await assert.rejects(mutateBatch(f.db, columns, mismatch), /AFFECTED_ROW_COUNT_DRIFT/);
+    } finally {
+      await f.db.rollback();
+      await other.end();
+    }
+    assert.equal(
+      (
+        await queryRows(
+          f.db,
+          "SELECT COUNT(*) n FROM egghead_ResourceProgress WHERE userId='target'",
+        )
+      )[0]?.["n"],
+      500,
+    );
+  }));
+void test("individual retained-row updates still consume round-trip budget even when locks batch", async () =>
+  fixture(async (f) => {
+    await addCleanSubject(f);
+    await sequence(
+      Array.from({ length: 60 }, (_, n) => n),
+      async (n) => {
+        await f.db.execute(
+          "INSERT INTO egghead_Invite(id,userId,inviteEmail,createdAt) VALUES (?,'target','erase@example.invalid','2020-01-01 00:00:00')",
+          [`invite-${n}`],
+        );
+      },
+    );
+    await refreshEvidence(f);
+    await f.dry();
+    const audit = await receiptData(f.out);
+    assert.equal(audit.expectedDeleteCount, 1);
+    assert.equal(audit.blockerCounts["TOO_LARGE_FOR_ONE_TRANSACTION"], 1);
+    const receipt = z
+      .object({
+        maxLockRoundTrips: z.number(),
+        timings: z.array(
+          z.object({
+            subject: z.string(),
+            lockingRoundTrips: z.number(),
+            mutationRoundTrips: z.number(),
+          }),
+        ),
+      })
+      .parse(JSON.parse(await readFile(f.out, "utf8")));
+    const timing = receipt.timings.find((row) => row.subject === keyed("target", key).slice(0, 16));
+    assert.ok(timing);
+    assert.ok(timing.lockingRoundTrips < receipt.maxLockRoundTrips);
+    assert.ok(timing.mutationRoundTrips > receipt.maxLockRoundTrips);
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: f.http, emit: f.emit }), 0);
+    assert.equal(
+      (
+        await queryRows(
+          f.db,
+          "SELECT COUNT(*) n FROM egghead_Invite WHERE userId='target' AND inviteEmail='erase@example.invalid'",
+        )
+      )[0]?.["n"],
+      60,
+    );
+  }));
+void test("500 progress rows pass batched dry and actual apply within round-trip cap", async () =>
+  fixture(async (f) => {
+    await heavyProgress(f);
+    await f.dry();
+    const receipt = z
+      .object({
+        maxLockRoundTrips: z.number(),
+        primaryKeyBatchSize: z.number(),
+        maxLockRowsUpperBound: z.number(),
+        timings: z.array(
+          z.object({
+            lockedRows: z.number(),
+            lockingRoundTrips: z.number(),
+            mutationRoundTrips: z.number(),
+          }),
+        ),
+      })
+      .parse(JSON.parse(await readFile(f.out, "utf8")));
+    assert.equal((await receiptData(f.out)).expectedDeleteCount, 1);
+    assert.equal(receipt.primaryKeyBatchSize, 100);
+    assert.equal(receipt.maxLockRowsUpperBound, receipt.maxLockRoundTrips * 100);
+    const timing = receipt.timings[0];
+    assert.ok(timing);
+    assert.ok(timing.lockedRows >= 500);
+    assert.ok(timing.lockingRoundTrips < 20);
+    assert.ok(timing.mutationRoundTrips < 20);
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: f.http, emit: f.emit }), 0);
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_ResourceProgress"))[0]?.["n"],
+      0,
+    );
+    const commit = (await readFile(path.join(f.dir, "apply.jsonl"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) =>
+        z
+          .object({
+            event: z.string(),
+            lockingRoundTrips: z.number().optional(),
+            mutationRoundTrips: z.number().optional(),
+          })
+          .parse(JSON.parse(line)),
+      )
+      .find((event) => event.event === "user_committed");
+    assert.equal(commit?.lockingRoundTrips, timing.lockingRoundTrips);
+    assert.equal(commit?.mutationRoundTrips, timing.mutationRoundTrips);
+  }));
+void test("round-trip cap holds 500 progress rows while a clean user applies, with cap pinned", async () =>
+  fixture(async (f) => {
+    await addCleanSubject(f);
+    await heavyProgress(f);
+    await refreshEvidence(f);
+    assert.equal(
+      await runCli([...f.args, "--max-lock-round-trips", "5", "--out", f.out], f.env, {
+        http: f.http,
+        emit: f.emit,
+      }),
+      0,
+    );
+    const audit = await receiptData(f.out);
+    assert.equal(audit.expectedDeleteCount, 1);
+    assert.equal(audit.blockerCounts["TOO_LARGE_FOR_ONE_TRANSACTION"], 1);
+    const apply = await f.applyArgs();
+    await assert.rejects(
+      runCli([...apply.argv, "--max-lock-round-trips", "6"], f.env, { http: f.http, emit: f.emit }),
+      /LOCK_ROUND_TRIP_CAP_CHANGED/,
+    );
+    assert.equal(await runCli(apply.argv, f.env, { http: f.http, emit: f.emit }), 0);
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_ResourceProgress"))[0]?.["n"],
+      500,
+    );
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='clean'"))[0]?.["n"],
+      0,
+    );
+  }));
+void test("a user growing heavy during Stripe preflight refuses before the first commit", async () =>
+  fixture(async (f) => {
+    await addCleanSubject(f);
+    await refreshEvidence(f);
+    await f.dry(["--max-lock-round-trips", "5"]);
+    let grew = false;
+    const growingHttp: typeof fetch = async (raw) => {
+      if (!grew) {
+        grew = true;
+        await heavyProgress(f);
+      }
+      return f.http(raw);
+    };
+    const apply = await f.applyArgs();
+    await assert.rejects(
+      runCli(apply.argv, f.env, { http: growingHttp, emit: f.emit }),
+      /TOO_LARGE_FOR_ONE_TRANSACTION/,
+    );
+    assert.equal(
+      (
+        await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id IN ('clean','target')")
+      )[0]?.["n"],
+      2,
+    );
+  }));
+void test("global held-billing failure after an acknowledged commit still prevents clean certification", async () =>
+  fixture(async (f) => {
+    await addCleanSubject(f);
+    await f.db.execute(
+      "INSERT INTO egghead_Account(userId,type,provider,providerAccountId) VALUES ('target','oauth','fixture','account')",
+    );
+    await refreshEvidence(f);
+    await f.dry();
+    assert.equal((await receiptData(f.out)).expectedDeleteCount, 1);
+    let committed = false;
+    const failingHttp: typeof fetch = async (raw) =>
+      committed ? new Response("", { status: 503 }) : f.http(raw);
+    const apply = await f.applyArgs();
+    await assert.rejects(
+      runCli(apply.argv, f.env, {
+        http: failingHttp,
+        emit: f.emit,
+        commit: async (db, timeout) => {
+          await db.query({ sql: "COMMIT", timeout });
+          committed = true;
+        },
+      }),
+      /STRIPE_READ_FAILED_HTTP_503/,
+    );
+    const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
+    assert.match(journal, /user_committed/);
+    assert.match(journal, /held_billing_unavailable/);
+    assert.match(journal, /apply_stopped/);
+    assert.equal(journal.includes("clean_readback"), false);
+  }));
+void test("fresh heavy later user refuses whole apply before the first commit", async () =>
+  fixture(async (f) => {
+    await addCleanSubject(f);
+    await refreshEvidence(f);
+    await f.dry(["--max-lock-round-trips", "5"]);
+    assert.equal((await receiptData(f.out)).expectedDeleteCount, 2);
+    await heavyProgress(f);
+    const apply = await f.applyArgs();
+    await assert.rejects(
+      runCli(apply.argv, f.env, { http: f.http, emit: f.emit }),
+      /TOO_LARGE_FOR_ONE_TRANSACTION/,
+    );
+    assert.equal(
+      (
+        await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id IN ('clean','target')")
+      )[0]?.["n"],
+      2,
+    );
+  }));
+void test("encoded plus-tags and wrapped mapped Invite emails rewrite before commit and pass rediscovery", async () =>
+  fixture(async (f) => {
+    const hmac = await suppressionHmac("erase+tag@example.invalid", key);
+    await f.db.execute(
+      "UPDATE egghead_User SET email='erase+tag@example.invalid' WHERE id='target'",
+    );
+    await f.db.execute("UPDATE egghead_ErasureSuppression SET hmac=?", [hmac]);
+    await f.db.execute(
+      "INSERT INTO egghead_Invite(id,userId,inviteEmail,acceptedEmail,createdAt) VALUES ('wrapped','target',?,?, '2020-01-01 00:00:00')",
+      ["[ERASE%2Btag%40example.invalid]", "“erase+tag@example.invalid”"],
+    );
+    await refreshEvidence(f);
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
+      0,
+    );
+    assert.equal((await receiptData(f.out)).expectedDeleteCount, 1);
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+    const row = (
+      await queryRows(
+        f.db,
+        "SELECT inviteEmail,acceptedEmail,userId FROM egghead_Invite WHERE id='wrapped'",
+      )
+    )[0];
+    assert.equal(row?.["inviteEmail"], "erased@users.invalid");
+    assert.equal(row?.["acceptedEmail"], null);
+    assert.equal(row?.["userId"], null);
+    assert.match(await readFile(path.join(f.dir, "apply.jsonl"), "utf8"), /clean_readback/);
+  }));
+void test("null userId payload entitlement is OWNERSHIP_UNPROVEN and remains while clean user applies", async () =>
+  fixture(async (f) => {
+    await addCleanSubject(f);
+    await f.db.execute(
+      "INSERT INTO egghead_Entitlement(id,entitlementType,userId,sourceType,sourceId,metadata,createdAt) VALUES ('unowned','fixture',NULL,'fixture','fixture',?,'2020-01-01 00:00:00')",
+      [JSON.stringify({ email: "erase@example.invalid" })],
+    );
+    await refreshEvidence(f);
+    await f.dry();
+    assert.equal((await receiptData(f.out)).blockerCounts["OWNERSHIP_UNPROVEN"], 1);
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: f.http, emit: f.emit }), 0);
+    assert.equal(
+      (
+        await queryRows(
+          f.db,
+          "SELECT COUNT(*) n FROM egghead_Entitlement WHERE id='unowned' AND userId IS NULL",
+        )
+      )[0]?.["n"],
+      1,
+    );
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+      1,
+    );
+  }));
+function checkReceiptDatePrivacy(value: unknown, keys: string[] = []): void {
+  if (
+    typeof value === "string" &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(value) &&
+    keys.join(".") !== "asOf"
+  )
+    assert.equal(Date.parse(value) % 3600000, 0, keys.join("."));
+  if (Array.isArray(value)) for (const entry of value) checkReceiptDatePrivacy(entry, keys);
+  else if (value !== null && typeof value === "object")
+    for (const [name, entry] of Object.entries(value)) {
+      checkReceiptDatePrivacy(name, [...keys, "$key"]);
+      checkReceiptDatePrivacy(entry, [...keys, name]);
+    }
+}
+void test("public receipt user histograms and cluster times never expose finer than hour precision", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "UPDATE egghead_User SET createdAt='2020-01-02 12:34:56.123' WHERE id='target'",
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_User(id,email,createdAt) VALUES ('b','b@example.invalid','2020-01-02 12:34:56.456'),('c','c@example.invalid','2020-01-02 12:34:56.789')",
+    );
+    await sequence(["b@example.invalid", "c@example.invalid"], async (email) => {
+      await f.db.execute(
+        "INSERT INTO egghead_ErasureSuppression(hmac,source,createdAt) VALUES (?,'fixture','2023-01-01 14:15:16.123')",
+        [await suppressionHmac(email, key)],
+      );
+    });
+    await refreshEvidence(f);
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, { http: f.http, emit: f.emit }),
+      2,
+    );
+    const audit: unknown = JSON.parse(await readFile(f.out, "utf8"));
+    checkReceiptDatePrivacy(audit);
+    const temporal = z
+      .object({
+        dates: z.object({
+          importClusters: z.object({
+            users: z.array(z.object({ hour: z.string(), count: z.number() })),
+          }),
+        }),
+      })
+      .parse(audit);
+    assert.deepEqual(temporal.dates.importClusters.users, [
+      { hour: "2020-01-02T12:00:00.000Z", count: 3 },
+    ]);
+  }));
+void test("dry connection is session read-only even with fixture writer grants; apply connection stays writable", async () =>
+  fixture(async (f) => {
+    const reader = await connect(f.raw, "read-only");
+    try {
+      assert.equal(
+        z.coerce
+          .number()
+          .parse(
+            (await queryRows(reader, "SELECT @@session.transaction_read_only AS mode"))[0]?.[
+              "mode"
+            ],
+          ),
+        1,
+      );
+      await assert.rejects(
+        reader.execute("UPDATE egghead_User SET name='forbidden' WHERE id='target'"),
+        (error: unknown) =>
+          z.object({ code: z.string() }).parse(error).code ===
+          "ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION",
+      );
+    } finally {
+      await reader.end();
+    }
+    const writer = await connect(f.raw, "read-write");
+    try {
+      assert.equal(
+        z.coerce
+          .number()
+          .parse(
+            (await queryRows(writer, "SELECT @@session.transaction_read_only AS mode"))[0]?.[
+              "mode"
+            ],
+          ),
+        0,
+      );
+      await writer.beginTransaction();
+      await writer.execute("UPDATE egghead_User SET name='allowed' WHERE id='target'");
+      await writer.rollback();
+    } finally {
+      await writer.end();
+    }
+  }));
+void test("unattributed paid guests are a global receipt count, never universal holds or repeated history scans", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "INSERT INTO egghead_User(id,email,createdAt) VALUES ('clean','clean@example.invalid','2020-01-03 00:00:00')",
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_ErasureSuppression(hmac,source,createdAt) VALUES (?,'fixture','2023-01-01 00:00:00')",
+      [await suppressionHmac("clean@example.invalid", key)],
+    );
+    await refreshEvidence(f);
+    const created = Math.floor(Date.now() / 1000),
+      since: number[] = [];
+    const guestHttp: typeof fetch = async (raw) => {
+      const url = new URL(raw instanceof Request ? raw.url : raw);
+      if (url.pathname === "/v1/charges" && !url.searchParams.has("customer")) {
+        since.push(Number(url.searchParams.get("created[gte]")));
+        return Response.json({
+          data: [{ id: "ch_unknown", customer: null, created, paid: true, refunded: false }],
+          has_more: false,
+        });
+      }
+      return f.http(raw);
+    };
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, { http: guestHttp, emit: f.emit }),
+      0,
+    );
+    const audit = z
+      .object({
+        unattributedPaidGuestCharges: z.number(),
+        guestFullScans: z.number(),
+        stripeMs: z.number(),
+        discoveryMs: z.number(),
+        projectedApplyMs: z.number(),
+      })
+      .parse(JSON.parse(await readFile(f.out, "utf8")));
+    assert.equal(audit.unattributedPaidGuestCharges, 1);
+    assert.equal(audit.guestFullScans, 1);
+    assert.equal((await receiptData(f.out)).groups["delete"], 2);
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: guestHttp, emit: f.emit }), 0);
+    const clean = (await readFile(path.join(f.dir, "apply.jsonl"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) =>
+        z
+          .object({
+            event: z.string(),
+            guestFullScans: z.number().optional(),
+            guestDeltaScans: z.number().optional(),
+            unattributedPaidGuestCharges: z.number().optional(),
+          })
+          .parse(JSON.parse(line)),
+      )
+      .find((event) => event.event === "clean_readback");
+    assert.equal(clean?.guestFullScans, 1);
+    assert.equal(clean?.guestDeltaScans, 2);
+    assert.equal(clean?.unattributedPaidGuestCharges, 1);
+    assert.equal(since.filter((from) => from < created - 86400).length, 2);
+  }));
+async function writerTables(f: Awaited<ReturnType<typeof setup>>) {
+  await sequence(
+    [
+      "../apps/web/src/subscriptions/grants/migrations/0001-imported-grant-mirror.sql",
+      "../apps/web/src/subscriptions/renewal/migrations/0001-renewal-notice-claim.sql",
+    ],
+    async (file) => {
+      const sql = await readFile(new URL(file, import.meta.url), "utf8");
+      await sequence(
+        sql
+          .replace(/^--.*$/gm, "")
+          .split(";")
+          .map((statement) => statement.trim())
+          .filter(Boolean),
+        async (statement) => {
+          await f.db.query(statement);
+        },
+      );
+    },
+  );
+  // Future-name synthetic table: scope/retention proof, not PR110 schema compatibility.
+  await f.db.query("CREATE TABLE GrantEventResolution (id varchar(255) PRIMARY KEY,payload json)");
+  await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+}
+for (const personal of ["email", "user-id"])
+  void test(`owned unprefixed GrantEventReceipt JSON ${personal} holds only target`, async () =>
+    fixture(async (f) => {
+      await writerTables(f);
+      await addCleanSubject(f);
+      await refreshEvidence(f);
+      const payload = JSON.stringify({
+        nested: { value: personal === "email" ? "erase@example.invalid" : "target" },
+      });
+      await f.db.execute(
+        "INSERT INTO GrantEventReceipt(stripeEventId,observedAt,receipt) VALUES (?,1,?)",
+        ["evt_personal", payload],
+      );
+      const columns = await inventory(f.db),
+        discovery = await discover(f.db, columns, key);
+      assert.ok(
+        discovery.hits.some(
+          (hit) =>
+            hit.table === "GrantEventReceipt" &&
+            hit.kind === (personal === "email" ? "email" : "user-reference"),
+        ),
+      );
+      await f.dry();
+      const audit = await receiptData(f.out);
+      assert.equal(audit.expectedDeleteCount, 1);
+      assert.equal(audit.blockerCounts["RETAINED_WRITER_PERSONAL_DATA"], 1);
+      const before = await queryRows(f.db, "SELECT * FROM GrantEventReceipt");
+      const apply = await f.applyArgs();
+      assert.equal(await runCli(apply.argv, f.env, { http: f.http, emit: f.emit }), 0);
+      assert.deepEqual(await queryRows(f.db, "SELECT * FROM GrantEventReceipt"), before);
+      assert.equal(
+        (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+        1,
+      );
+    }));
+void test("all six named writer tables are retained, maps preserve provider/source IDs and other prefixes stay ignored", async () =>
+  fixture(async (f) => {
+    await writerTables(f);
+    await f.db.query(
+      "CREATE TABLE unrelated_GrantEventReceipt (id varchar(255) PRIMARY KEY,payload json)",
+    );
+    await f.db.execute("INSERT INTO unrelated_GrantEventReceipt VALUES (?,?)", [
+      "other",
+      JSON.stringify({ email: "erase@example.invalid" }),
+    ]);
+    await f.db.execute("INSERT INTO GrantEventClaim VALUES ('evt_retained','2020-01-01 00:00:00')");
+    await f.db.execute("INSERT INTO GrantEventReceipt VALUES (?,1,?)", [
+      "evt_retained",
+      JSON.stringify({ subjectRef: sha("synthetic-keyed-ref") }),
+    ]);
+    await f.db.execute("INSERT INTO GrantSubscriptionMap VALUES ('sub_retained','legacy-source')");
+    await f.db.execute("INSERT INTO GrantEventResolution VALUES (?,?)", [
+      "resolution",
+      JSON.stringify({ subjectRef: sha("synthetic-keyed-ref") }),
+    ]);
+    await f.db.execute("INSERT INTO RenewalNoticeSubscription VALUES ('sub_retained')");
+    await f.db.execute(
+      "INSERT INTO RenewalNoticeClaim(subscriptionId,periodEnd,state) VALUES ('sub_retained',1,'erased')",
+    );
+    const evidence = sealPlan(
+      {
+        ...f.evidence,
+        facts: f.evidence.facts.map((row) => ({
+          ...row,
+          evidence: { ...row.evidence, subscriptionIds: ["sub_retained"] },
+        })),
+      },
+      key,
+      "rails-evidence",
+    );
+    await writeFile(f.railsPath, evidence);
+    f.args[f.args.indexOf("--rails-sha") + 1] = sha(evidence);
+    const lineageHttp: typeof fetch = async (raw) => {
+      const url = new URL(raw instanceof Request ? raw.url : raw);
+      return url.pathname === "/v1/subscriptions/sub_retained"
+        ? Response.json({
+            id: "sub_retained",
+            customer: "cus_retained",
+            created: 100,
+            status: "canceled",
+          })
+        : url.searchParams.get("customer") === "cus_retained"
+          ? Response.json({ data: [], has_more: false })
+          : f.http(raw);
+    };
+    const tables = [
+      "GrantEventClaim",
+      "GrantEventReceipt",
+      "GrantSubscriptionMap",
+      "GrantEventResolution",
+      "RenewalNoticeSubscription",
+      "RenewalNoticeClaim",
+    ];
+    const before = await Promise.all(
+      tables.map((table) => queryRows(f.db, `SELECT * FROM ${identifier(table)}`)),
+    );
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, { http: lineageHttp, emit: f.emit }),
+      0,
+    );
+    const audit = z
+      .object({
+        ignoredTables: z.array(z.string()),
+        retainedWriterPolicies: z.record(z.string(), z.string()),
+      })
+      .parse(JSON.parse(await readFile(f.out, "utf8")));
+    assert.ok(audit.ignoredTables.includes("unrelated_GrantEventReceipt"));
+    assert.deepEqual(Object.keys(audit.retainedWriterPolicies).toSorted(), tables.toSorted());
+    assert.ok(tables.every((table) => !audit.ignoredTables.includes(table)));
+    assert.equal((await receiptData(f.out)).expectedDeleteCount, 1);
+    const forbidden = {
+      table: "GrantEventReceipt",
+      key: { stripeEventId: "evt_retained" },
+      before: before[1]?.[0] ?? {},
+      set: null,
+    };
+    await assert.rejects(mutate(f.db, forbidden), /unbounded mutation refused/);
+    const forbiddenBatch = changeBatches([forbidden])[0];
+    assert.ok(forbiddenBatch);
+    await assert.rejects(
+      mutateBatch(f.db, await inventory(f.db), forbiddenBatch),
+      /UNBOUNDED_MUTATION_REFUSED/,
+    );
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: lineageHttp, emit: f.emit }), 0);
+    assert.deepEqual(
+      await Promise.all(
+        tables.map((table) => queryRows(f.db, `SELECT * FROM ${identifier(table)}`)),
+      ),
+      before,
+    );
+  }));
+void test("final writer rediscovery forces original user IDs even after the User row is deleted", async () =>
+  fixture(async (f) => {
+    await writerTables(f);
+    await f.dry();
+    const apply = await f.applyArgs();
+    await assert.rejects(
+      runCli(apply.argv, f.env, {
+        http: f.http,
+        emit: f.emit,
+        beforeTransaction: async () => {
+          await f.db.execute("INSERT INTO GrantEventReceipt VALUES (?,1,?)", [
+            "evt_late",
+            JSON.stringify({ userId: "target" }),
+          ]);
+        },
+      }),
+      /FINAL_SUPPRESSION_REDISCOVERY_FAILED/,
+    );
+    const audit = (await readFile(path.join(f.dir, "apply.jsonl"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) =>
+        z
+          .object({ event: z.string(), remainingWriterPersonalHits: z.number().optional() })
+          .parse(JSON.parse(line)),
+      );
+    assert.equal(
+      audit.find((event) => event.event === "rediscovery")?.remainingWriterPersonalHits,
+      1,
+    );
+    assert.equal(
+      audit.some((event) => event.event === "clean_readback"),
+      false,
+    );
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+      0,
+    );
+  }));
+void test("other table prefixes are ignored and named; owned unknown identity schema still blocks globally", async () =>
+  fixture(async (f) => {
+    await f.db.query("CREATE TABLE other_User(email TEXT)");
+    await f.db.execute("INSERT INTO other_User(email) VALUES ('erase@example.invalid')");
+    await f.dry();
+    const receipt = z
+      .object({ ignoredTables: z.array(z.string()) })
+      .parse(JSON.parse(await readFile(f.out, "utf8")));
+    assert.deepEqual(receipt.ignoredTables, ["other_User"]);
+    await f.db.query(
+      "CREATE TABLE egghead_UnknownIdentity(id varchar(32) PRIMARY KEY,email varchar(255))",
+    );
+    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+    const out = path.join(f.dir, "unknown-identity.json");
+    assert.equal(
+      await runCli([...f.args, "--out", out], f.env, { http: emptyHttp, emit: f.emit }),
+      3,
+    );
+    assert.equal((await receiptData(out)).blockerCounts["UNMAPPED_IDENTITY_COLUMN"], 1);
+  }));
+void test("non-leading composite Account keys survive actual CLI locked drift comparison and apply", async () =>
+  fixture(async (f) => {
+    await f.db.query("ALTER TABLE egghead_Account ADD createdAt timestamp NULL");
+    await f.db.execute(
+      "INSERT INTO egghead_Account(userId,type,provider,providerAccountId,createdAt) VALUES ('target','oauth','fixture','opaque','2020-01-01 00:00:00')",
+    );
+    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+    await f.dry();
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+    assert.equal((await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_Account"))[0]?.["n"], 0);
+  }));
+void test("CLI dates_refused has no plan; reviewed creation exceptions must cover every clustered subject", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "INSERT INTO egghead_User(id,email,createdAt) VALUES ('b','b@example.invalid','2020-01-02 00:00:00'),('c','c@example.invalid','2020-01-02 00:00:00')",
+    );
+    await sequence(["b@example.invalid", "c@example.invalid"], async (email) => {
+      await f.db.execute(
+        "INSERT INTO egghead_ErasureSuppression(hmac,source,createdAt) VALUES (?,'fixture','2023-01-01 00:00:00')",
+        [await suppressionHmac(email, key)],
+      );
+    });
+    await refreshEvidence(f);
+    const out = path.join(f.dir, "dates.json");
+    assert.equal(
+      await runCli([...f.args, "--out", out], f.env, { http: emptyHttp, emit: f.emit }),
+      2,
+    );
+    const refused = z
+      .object({ mode: z.string(), code: z.string() })
+      .parse(JSON.parse(await readFile(out, "utf8")));
+    assert.equal(refused.mode, "dates-refused");
+    assert.equal(refused.code, "IMPORT_SHAPED_DATES_REQUIRE_REVIEW");
+    await assert.rejects(readFile(out + ".sealed-plan"));
+    const file = path.join(f.dir, "exceptions.json");
+    let bytes = JSON.stringify({
+      version: 1,
+      approval: "desk-fixture-review",
+      subjects: [keyed("target", key).slice(0, 16)],
+    });
+    await writeFile(file, bytes);
+    assert.equal(
+      await runCli(
+        [
+          ...f.args,
+          "--creation-exceptions",
+          file,
+          "--creation-exceptions-sha",
+          sha(bytes),
+          "--out",
+          path.join(f.dir, "partial-exceptions.json"),
+        ],
+        f.env,
+        { http: emptyHttp, emit: f.emit },
+      ),
+      2,
+    );
+    bytes = JSON.stringify({
+      version: 1,
+      approval: "desk-fixture-review",
+      subjects: ["target", "b", "c"].map((id) => keyed(id, key).slice(0, 16)),
+    });
+    await writeFile(file, bytes);
+    f.args.push("--creation-exceptions", file, "--creation-exceptions-sha", sha(bytes));
+    await f.dry();
+    const accepted = z
+      .object({ creationExceptionSha256: z.string(), reviewedCreationSubjects: z.number() })
+      .parse(JSON.parse(await readFile(f.out, "utf8")));
+    assert.equal(accepted.creationExceptionSha256, sha(bytes));
+    assert.equal(accepted.reviewedCreationSubjects, 3);
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+  }));
+void test("CLI SOURCE_DATE_MISSING and TRANSACTION_READ_BUDGET_UNPROVEN are explicit diagnostic receipts", async () => {
+  await fixture(async (f) => {
+    await f.db.execute("UPDATE egghead_User SET createdAt=NULL WHERE id='target'");
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
+      2,
+    );
+    assert.equal(
+      z.object({ code: z.string() }).parse(JSON.parse(await readFile(f.out, "utf8"))).code,
+      "SOURCE_DATE_MISSING",
+    );
+  });
+  await fixture(async (f) => {
+    let time = 0;
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, {
+        http: emptyHttp,
+        emit: f.emit,
+        monotonicNow: () => {
+          time += 11000;
+          return time;
+        },
+      }),
+      3,
+    );
+    assert.equal((await receiptData(f.out)).blockerCounts["TRANSACTION_READ_BUDGET_EXCEEDED"], 1);
+  });
+});
+void test("apply projection refuses before any write when remaining custody validity is too short", async () =>
+  fixture(async (f) => {
+    await f.dry();
+    const apply = await f.applyArgs();
+    const writer = JSON.stringify({
+      ...f.sourceProof,
+      credentialId: "fixture-writer",
+      role: "readwriter",
+      expiresAt: new Date(Date.now() + 10000).toISOString(),
+    });
+    await writeFile(apply.writerPath, writer);
+    const argv = [...apply.argv];
+    argv[argv.indexOf("--source-sha") + 1] = sha(writer);
+    await assert.rejects(
+      runCli(argv, f.env, { http: emptyHttp, emit: f.emit }),
+      /APPLY_WINDOW_PROJECTION_EXCEEDED/,
+    );
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+      1,
+    );
+  }));
+void test("commit-requested response loss and rollback_failed require recount, never replay or clean_readback", async () => {
+  await sequence([false, true], async (rollbackFails) =>
+    fixture(async (f) => {
+      await f.dry();
+      const apply = await f.applyArgs(),
+        events: unknown[] = [];
+      await assert.rejects(
+        runCli(apply.argv, f.env, {
+          http: emptyHttp,
+          emit: (event) => events.push(event),
+          commit: async (db) => {
+            await db.query("COMMIT");
+            throw new ErasureError("COMMIT_TRANSPORT_TIMEOUT");
+          },
+          rollback: async (db) => {
+            const stopped = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
+            assert.ok(stopped.includes("commit-requested"));
+            if (rollbackFails) throw new ErasureError("ROLLBACK_TRANSPORT_FAILED");
+            await db.rollback();
+          },
+        }),
+        /COMMIT_TRANSPORT_TIMEOUT/,
+      );
+      const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
+      assert.ok(journal.includes("commit-requested"));
+      assert.equal(journal.includes("clean_readback"), false);
+      assert.equal(journal.includes("user_committed"), false);
+      assert.equal(
+        events.some((event) => JSON.stringify(event).includes("rollback_failed")),
+        rollbackFails,
+      );
+      assert.equal(
+        (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+        0,
+      );
+    }),
+  );
+});
+void test("sentinel inspection never locks unindexed userId scans, with absent and found collisions", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "INSERT INTO egghead_OrganizationMembership(id,userId,invitedById) VALUES ('unrelated','other','someone')",
+    );
+    const columns = await inventory(f.db),
+      other = await connect(f.raw);
+    await other.query("SET SESSION innodb_lock_wait_timeout=1");
+    try {
+      await sequence(["absent", "collision"], async (expected) => {
+        if (expected === "collision")
+          await f.db.execute(
+            "INSERT INTO egghead_OrganizationMembership(id,userId,invitedById) VALUES ('sentinel-member','erased','someone')",
+          );
+        await f.db.beginTransaction();
+        try {
+          assert.equal(await inspectSentinel(f.db, columns, true), expected);
+          await other.execute(
+            "UPDATE egghead_OrganizationMembership SET role=? WHERE id='unrelated'",
+            [expected],
+          );
+        } finally {
+          await f.db.rollback();
+        }
+      });
+    } finally {
+      await other.end();
+    }
+  }));
+void test("discovery strips every required trailing email punctuation character", async () =>
+  fixture(async (f) => {
+    await f.db.query(
+      "CREATE TABLE egghead_PunctuationCopy(id varchar(32) PRIMARY KEY,payload TEXT)",
+    );
+    await sequence(
+      [".", ",", "!", "?", ";", ":", ")", "]", "}"].map((suffix, index) => ({ suffix, index })),
+      async ({ suffix, index }) => {
+        await f.db.execute("INSERT INTO egghead_PunctuationCopy(id,payload) VALUES (?,?)", [
+          String(index),
+          `Contact erase@example.invalid${suffix}`,
+        ]);
+      },
+    );
+    const found = await discover(f.db, await inventory(f.db), key);
+    assert.equal(
+      found.hits.filter((hit) => hit.table === "egghead_PunctuationCopy" && hit.kind === "email")
+        .length,
+      9,
+    );
+  }));
+void test("multiple suppressed identities hold only their CB user while a clean user applies", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "INSERT INTO egghead_User(id,email,createdAt) VALUES ('clean','clean@example.invalid','2020-01-03 00:00:00')",
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_Account(userId,type,provider,providerAccountId) VALUES ('target','oauth','fixture','alias@example.invalid')",
+    );
+    await sequence(["alias@example.invalid", "clean@example.invalid"], async (email) => {
+      await f.db.execute(
+        "INSERT INTO egghead_ErasureSuppression(hmac,source,createdAt) VALUES (?,'fixture','2023-01-01 00:00:00')",
+        [await suppressionHmac(email, key)],
+      );
+    });
+    await refreshEvidence(f);
+    const events: unknown[] = [];
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, {
+        http: emptyHttp,
+        emit: (event) => events.push(event),
+      }),
+      0,
+    );
+    const receipt = await receiptData(f.out);
+    assert.equal(receipt.blockerCounts["MULTIPLE_SUPPRESSED_IDENTITIES_FOR_USER"], 1);
+    assert.equal(receipt.groups["delete"], 1);
+    assert.equal(receipt.groups["held: unresolved coverage"], 1);
+    assert.ok(
+      events.some(
+        (event) =>
+          z.object({ event: z.string(), readyForApply: z.boolean().optional() }).parse(event)
+            .readyForApply === true,
+      ),
+    );
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+      1,
+    );
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='clean'"))[0]?.["n"],
+      0,
+    );
+  }));
+void test("all-held dry run returns 3 and honest readiness; zero-delete apply refuses", async () =>
+  fixture(async (f) => {
+    const guestHttp: typeof fetch = async (raw) => {
+      const url = new URL(raw instanceof Request ? raw.url : raw);
+      return url.pathname === "/v1/charges" && !url.searchParams.has("customer")
+        ? new Response("", { status: 400 })
+        : f.http(raw);
+    };
+    const events: unknown[] = [];
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, {
+        http: guestHttp,
+        emit: (event) => events.push(event),
+      }),
+      3,
+    );
+    assert.equal((await receiptData(f.out)).blockerCounts["GUEST_CHARGES_UNCHECKED"], 1);
+    const event = z
+      .object({ readyForApply: z.boolean() })
+      .parse(
+        events.find((entry) => z.object({ event: z.string() }).parse(entry).event === "dry_run"),
+      );
+    assert.equal(event.readyForApply, false);
+    const apply = await f.applyArgs();
+    await assert.rejects(
+      runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }),
+      /NOTHING_DELETABLE/,
+    );
+  }));
+void test("held own-row readback excludes incidental closure rows and accounts for committed inviter anonymization", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "INSERT INTO egghead_User(id,email,createdAt) VALUES ('held','held@example.invalid','2020-01-03 00:00:00')",
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_OrganizationMembership(id,userId,invitedById) VALUES ('held-member','held','target')",
+    );
+    const before = {
+      egghead_User: await queryRows(f.db, "SELECT * FROM egghead_User"),
+      egghead_OrganizationMembership: await queryRows(
+        f.db,
+        "SELECT * FROM egghead_OrganizationMembership",
+      ),
+    };
+    const row = before.egghead_OrganizationMembership[0];
+    assert.ok(row);
+    const change = {
+      table: "egghead_OrganizationMembership",
+      key: { id: "held-member" },
+      before: row,
+      set: { invitedById: "erased" },
+    };
+    await mutate(f.db, change);
+    await f.db.execute("UPDATE egghead_User SET name='Erased' WHERE id='target'");
+    const after = {
+      egghead_User: await queryRows(f.db, "SELECT * FROM egghead_User"),
+      egghead_OrganizationMembership: await queryRows(
+        f.db,
+        "SELECT * FROM egghead_OrganizationMembership",
+      ),
+    };
+    assert.deepEqual(heldOwnSnapshot(before, "held", [change]), heldOwnSnapshot(after, "held"));
+    await f.db.execute("UPDATE egghead_User SET name='unexpected' WHERE id='held'");
+    assert.notDeepEqual(
+      heldOwnSnapshot(before, "held", [change]),
+      heldOwnSnapshot(
+        { ...after, egghead_User: await queryRows(f.db, "SELECT * FROM egghead_User") },
+        "held",
+      ),
+    );
+  }));
+void test("a new paid checkout after erasure is came-back, not an automatic renewal fault", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "INSERT INTO egghead_MerchantCustomer(id,userId,merchantAccountId,identifier) VALUES ('mc','target','account','cus_saved')",
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_MerchantCharge(id,userId,merchantAccountId,merchantProductId,merchantCustomerId,identifier,createdAt) VALUES ('charge','target','account','product','mc','ch_checkout','2024-01-01 00:00:00')",
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_MerchantSession(id,identifier,merchantAccountId) VALUES ('session','cs_checkout','account')",
+    );
+    await f.db.execute(
+      "UPDATE egghead_Purchase SET merchantChargeId='charge',merchantSessionId='session',createdAt='2024-01-01 00:00:00' WHERE id='money'",
+    );
+    const events: unknown[] = [];
+    const checkoutHttp: typeof fetch = async (raw) => {
+      const url = new URL(raw instanceof Request ? raw.url : raw);
+      if (url.pathname === "/v1/charges")
+        return Response.json({
+          data: [
+            {
+              id: "ch_checkout",
+              customer: "cus_saved",
+              created: Date.parse("2024-01-01T00:00:00Z") / 1000,
+              paid: true,
+              refunded: false,
+              invoice: null,
+            },
+          ],
+          has_more: false,
+        });
+      return f.http(raw);
+    };
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, {
+        http: checkoutHttp,
+        emit: (event) => events.push(event),
+      }),
+      3,
+    );
+    const receipt = await receiptData(f.out);
+    assert.equal(receipt.groups["returned"], 1);
+    assert.equal(receipt.groups["charged after erasure"], 0);
+    assert.equal(receipt.paidChargesAfterErasure, 0);
+    assert.equal(
+      events.some((event) => JSON.stringify(event).includes("charge_after_erasure")),
+      false,
+    );
+  }));
+void test("unindexed relation reads lock only exact primary keys, not unrelated memberships", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "INSERT INTO egghead_OrganizationMembership(id,userId,invitedById) VALUES ('own','target','someone'),('unrelated','elsewhere','someone')",
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_Account(userId,type,provider,providerAccountId) VALUES ('target','oauth','fixture','opaque-composite')",
+    );
+    const indexes = await queryRows(f.db, "SHOW INDEX FROM egghead_OrganizationMembership");
+    assert.equal(
+      indexes.some((row) => row["Column_name"] === "userId"),
+      false,
+    );
+    const columns = await inventory(f.db),
+      discovery = await discover(f.db, columns, key),
+      match = discovery.matches.get("target");
+    assert.ok(match);
+    const other = await connect(f.raw);
+    await other.query("SET SESSION innodb_lock_wait_timeout=1");
+    await f.db.beginTransaction();
+    try {
+      const locked = await targeted({
+        db: f.db,
+        columns,
+        id: "target",
+        match,
+        discovery,
+        lock: true,
+      });
+      assert.equal(locked["egghead_Account"]?.length, 1);
+      await other.execute(
+        "UPDATE egghead_OrganizationMembership SET role='admin' WHERE id='unrelated'",
+      );
+      assert.equal(
+        (
+          await queryRows(
+            other,
+            "SELECT role FROM egghead_OrganizationMembership WHERE id='unrelated'",
+          )
+        )[0]?.["role"],
+        "admin",
+      );
+    } finally {
+      await f.db.rollback();
+      await other.end();
+    }
+  }));
+void test("expired monotonic read/write/readback budgets refuse before any statement", async () =>
+  fixture(async (f) => {
+    const columns = await inventory(f.db),
+      discovery = await discover(f.db, columns, key),
+      match = discovery.matches.get("target");
+    assert.ok(match);
+    await assert.rejects(
+      targeted({ db: f.db, columns, id: "target", match, discovery, lock: true, deadlineAt: -1 }),
+      /TRANSACTION_READ_BUDGET_EXCEEDED/,
+    );
+    const change = { table: "egghead_User", key: { id: "target" }, before: {}, set: null };
+    await assert.rejects(mutate(f.db, change, -1), /TRANSACTION_WRITE_BUDGET_EXCEEDED/);
+    await assert.rejects(verifyChange(f.db, change, -1), /TRANSACTION_READBACK_BUDGET_EXCEEDED/);
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+      1,
+    );
+  }));
+void test("Account-email candidate, unmapped text hit, bounded pagination and import-shaped-date refusal", async () =>
+  fixture(async (f) => {
+    await f.db.execute("UPDATE egghead_User SET email='changed@example.invalid' WHERE id='target'");
+    await f.db.query("ALTER TABLE egghead_Account ADD COLUMN email varchar(255)");
+    await f.db.execute(
+      "INSERT INTO egghead_Account (userId,type,provider,providerAccountId,email) VALUES ('target','oauth','fixture','fixture-account','erase@example.invalid')",
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_Comment (id,userId,text) VALUES ('text-copy','target','erase@example.invalid')",
+    );
+    const columns = await inventory(f.db),
+      discovered = await discover(f.db, columns, key);
+    assert.equal(discovered.matches.get("target")?.hmac, f.hmac);
+    assert.ok(discovered.hits.some((h) => h.column === "text"));
+    const match = discovered.matches.get("target");
+    assert.ok(match);
+    const data = await targeted({
+      db: f.db,
+      columns,
+      id: "target",
+      match,
+      discovery: discovered,
+      lock: false,
+    });
+    assert.equal(data["egghead_Account"]?.length, 1);
+    const fact = f.evidence.facts[0];
+    assert.ok(fact);
+    const dates = temporalEvidence({
+      data: {
+        egghead_User: [
+          { id: "a", createdAt: "2020-01-01 00:00:00" },
+          { id: "b", createdAt: "2020-01-01 00:00:00" },
+          { id: "c", createdAt: "2020-01-01 00:00:00" },
+        ],
+        egghead_ErasureSuppression: [{ hmac: f.hmac, createdAt: "2023-01-01 00:00:00" }],
+      },
+      matches: new Map(["a", "b", "c"].map((id) => [id, match])),
+      rails: new Map([[f.hmac, fact.evidence]]),
+    });
+    assert.ok(dates.codes.includes("IMPORT_SHAPED_DATES_REQUIRE_REVIEW"));
+  }));
+
+for (const signal of ["emailVerified", "VerificationToken"])
+  void test(`post-erasure ${signal} alone is a return, never delete`, async () =>
+    fixture(async (f) => {
+      await f.db.query("DELETE FROM egghead_Purchase");
+      if (signal === "emailVerified")
+        await f.db.query(
+          "UPDATE egghead_User SET emailVerified='2024-01-01 00:00:00' WHERE id='target'",
+        );
+      else
+        await f.db.query(
+          "INSERT INTO egghead_VerificationToken(identifier,token,createdAt,expires) VALUES ('erase@example.invalid','synthetic','2024-01-01','2024-01-02')",
+        );
+      assert.equal(
+        await runCli([...f.args, "--out", f.out], f.env, { http: f.http, emit: f.emit }),
+        3,
+      );
+      const audit = await receiptData(f.out);
+      assert.equal(audit.expectedDeleteCount, 0);
+      assert.equal(audit.targets[0]?.group, "returned");
+    }));
+for (const phase of ["initial", "apply-initial", "preflight", "deleted-readback", "held-readback"])
+  void test(`real clock and injected slow SQL isolate ${phase}, resume readback without writes`, async () =>
+    fixture(async (f) => {
+      await addCleanSubject(f);
+      await refreshEvidence(f);
+      if (phase === "held-readback")
+        await f.db.query("UPDATE egghead_User SET emailVerified='2024-01-01' WHERE id='target'");
+      let injected = false;
+      const slow: CliDependencies = {
+        http: f.http,
+        emit: f.emit,
+        readBudgetMs: 1000,
+        beforeRead: async (stage, id, db) => {
+          if (
+            !injected &&
+            stage === (phase === "apply-initial" ? "initial" : phase) &&
+            id === "target"
+          ) {
+            injected = true;
+            await db.query("SELECT SLEEP(1.05)");
+          }
+        },
+      };
+      if (phase === "initial") {
+        assert.equal(await runCli([...f.args, "--out", f.out], f.env, slow), 0);
+        const audit = await receiptData(f.out);
+        assert.equal(audit.expectedDeleteCount, 1);
+        assert.ok(
+          audit.targets
+            .find((target) => target.subject === keyed("target", key).slice(0, 16))
+            ?.blockers.includes("TRANSACTION_READ_BUDGET_EXCEEDED"),
+        );
+        return;
+      }
+      await f.dry();
+      const apply = await f.applyArgs();
+      assert.equal(await runCli(apply.argv, f.env, slow), 2);
+      assert.ok(injected);
+      const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
+      assert.ok(journal.includes("readback_pending"));
+      assert.equal(journal.includes("clean_readback"), false);
+      const pending = path.join(f.dir, "apply.jsonl.readback-sealed");
+      const bytes = await readFile(pending, "utf8");
+      const original = await readFile(f.sourcePath, "utf8");
+      const resumeOut = path.join(f.dir, "resumed.jsonl");
+      assert.equal(
+        await runCli(
+          [
+            "--readback-only",
+            pending,
+            "--readback-sha",
+            sha(bytes),
+            "--source-proof",
+            f.sourcePath,
+            "--source-sha",
+            sha(original),
+            "--out",
+            resumeOut,
+          ],
+          f.env,
+          { http: f.http, emit: f.emit },
+        ),
+        ["apply-initial", "preflight"].includes(phase) ? 2 : 0,
+      );
+      const resumed = await readFile(resumeOut, "utf8");
+      assert.equal(
+        resumed.includes("clean_readback"),
+        !["apply-initial", "preflight"].includes(phase),
+      );
+      if (["apply-initial", "preflight"].includes(phase))
+        assert.ok(resumed.includes('"remainingDeleteUsers":1'));
+      assert.equal(
+        (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='clean'"))[0]?.["n"],
+        0,
+      );
+      if (phase !== "deleted-readback")
+        assert.equal(
+          (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.[
+            "n"
+          ],
+          1,
+        );
+    }));
+void test("native query timeout holds one user and replaces the expired connection", async () =>
+  fixture(async (f) => {
+    await addCleanSubject(f);
+    await refreshEvidence(f);
+    let once = false;
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, {
+        http: f.http,
+        emit: f.emit,
+        beforeRead: async (phase, id, db) => {
+          if (!once && phase === "initial" && id === "target") {
+            once = true;
+            await db.query({ sql: "SELECT SLEEP(0.2)", timeout: 10 });
+          }
+        },
+      }),
+      0,
+    );
+    const receipt = await receiptData(f.out);
+    assert.equal(receipt.expectedDeleteCount, 1);
+    assert.ok(
+      receipt.targets
+        .find((target) => target.subject === keyed("target", key).slice(0, 16))
+        ?.blockers.includes("TRANSACTION_READ_BUDGET_EXCEEDED"),
+    );
+  }));
+void test("late progress raw user-ID copy prevents clean final rediscovery", async () =>
+  fixture(async (f) => {
+    await f.dry();
+    const apply = await f.applyArgs();
+    await assert.rejects(
+      runCli(apply.argv, f.env, {
+        http: f.http,
+        emit: f.emit,
+        commit: async (db) => {
+          await db.query("COMMIT");
+          await f.db.query(
+            "INSERT INTO egghead_ResourceProgress(userId,resourceId,createdAt) VALUES ('target','late','2020-01-01')",
+          );
+        },
+      }),
+      /FINAL_SUPPRESSION_REDISCOVERY_FAILED/,
+    );
+    const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
+    assert.ok(journal.includes("remainingUserIdHits"));
+    assert.equal(journal.includes("clean_readback"), false);
+  }));
+void test("BLOBs commit as hash/length and real FK children delete before alphabetic parents", async () =>
+  fixture(async (f) => {
+    await f.db.query(
+      "ALTER TABLE egghead_ResourceProgress ADD proof BLOB,ADD lessonProgressId varchar(191),ADD CONSTRAINT fixture_progress_parent FOREIGN KEY(lessonProgressId) REFERENCES egghead_LessonProgress(id)",
+    );
+    await f.db.query(
+      "INSERT INTO egghead_LessonProgress(id,userId,createdAt,updatedAt) VALUES ('parent','target','2020-01-01','2020-01-01')",
+    );
+    const proof = Buffer.from([0, 255, 42]);
+    await f.db.execute(
+      "INSERT INTO egghead_ResourceProgress(userId,resourceId,createdAt,lessonProgressId,proof) VALUES ('target','child','2020-01-01','parent',?)",
+      [proof],
+    );
+    assert.deepEqual(
+      (await queryRows(f.db, "SELECT proof FROM egghead_ResourceProgress"))[0]?.["proof"],
+      { kind: "binary", sha256: createHash("sha256").update(proof).digest("hex"), length: 3 },
+    );
+    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+    await f.dry();
+    const audit = z
+      .object({
+        unindexedLookups: z.array(
+          z.object({
+            table: z.string(),
+            column: z.string(),
+            estimatedRows: z.union([z.number(), z.string(), z.null()]),
+          }),
+        ),
+        foreignKeys: z.array(z.object({ child: z.string(), parent: z.string() })),
+      })
+      .parse(JSON.parse(await readFile(f.out, "utf8")));
+    assert.ok(
+      audit.unindexedLookups.some(
+        (column) => column.table === "egghead_OrganizationMembership" && column.column === "userId",
+      ),
+    );
+    assert.ok(
+      audit.foreignKeys.some(
+        (edge) =>
+          edge.child === "egghead_ResourceProgress" && edge.parent === "egghead_LessonProgress",
+      ),
+    );
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: f.http, emit: f.emit }), 0);
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_ResourceProgress"))[0]?.["n"],
+      0,
+    );
+  }));
+void test("apply repeats email Search and durably records a newly found post-erasure charge", async () =>
+  fixture(async (f) => {
+    await f.dry();
+    const apply = await f.applyArgs();
+    let searches = 0;
+    const fresh: typeof fetch = async (raw) => {
+      const url = new URL(raw instanceof Request ? raw.url : raw);
+      if (url.pathname === "/v1/customers/search") {
+        searches++;
+        return Response.json({
+          data: searches > 1 ? [{ id: "cus_new", email: "erase@example.invalid" }] : [],
+          has_more: false,
+        });
+      }
+      if (url.pathname === "/v1/subscriptions" && url.searchParams.get("customer") === "cus_new")
+        return Response.json({
+          data: [{ id: "sub_old", status: "canceled", created: 100 }],
+          has_more: false,
+        });
+      if (url.pathname === "/v1/charges" && url.searchParams.get("customer") === "cus_new")
+        return Response.json({
+          data: [
+            {
+              id: "ch_new",
+              customer: "cus_new",
+              created: Date.parse("2024-01-01") / 1000,
+              paid: true,
+              refunded: false,
+              invoice: { subscription: "sub_old", billing_reason: "subscription_cycle" },
+            },
+          ],
+          has_more: false,
+        });
+      return Response.json({ data: [], has_more: false });
+    };
+    await assert.rejects(
+      runCli(apply.argv, f.env, { http: fresh, emit: f.emit }),
+      /PER_USER_DELETE_DRIFT/,
+    );
+    assert.ok(searches >= 2);
+    assert.ok(
+      (await readFile(path.join(f.dir, "apply.jsonl.faults.jsonl"), "utf8")).includes(
+        "charge_after_erasure",
+      ),
+    );
+    assert.ok(
+      (await readFile(path.join(f.dir, "apply.jsonl"), "utf8")).includes("charge_after_erasure"),
+    );
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+      1,
+    );
+  }));
+void test("writer-pause attestation is mandatory and a native deadlock error rolls back one user as retry", async () =>
+  fixture(async (f) => {
+    await addCleanSubject(f);
+    await refreshEvidence(f);
+    await f.dry();
+    const apply = await f.applyArgs();
+    await assert.rejects(
+      runCli(
+        apply.argv.filter(
+          (arg) =>
+            !["--grant-writer-paused", "lockjaw-env-readback:synthetic-writer-off"].includes(arg),
+        ),
+        f.env,
+        { http: f.http, emit: f.emit },
+      ),
+      /GRANT_WRITER_PAUSED_ATTESTATION_REQUIRED/,
+    );
+    assert.equal(
+      await runCli(apply.argv, f.env, {
+        http: f.http,
+        emit: f.emit,
+        beforeMutations: async (candidate, db) => {
+          if (candidate.id === "target") {
+            await db.query("UPDATE egghead_User SET name='must rollback' WHERE id='target'");
+            await db.query(
+              "SIGNAL SQLSTATE '40001' SET MYSQL_ERRNO=1213, MESSAGE_TEXT='synthetic deadlock victim'",
+            );
+          }
+        },
+      }),
+      2,
+    );
+    const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
+    assert.ok(journal.includes("DEADLOCK_RETRY"));
+    assert.ok(journal.includes('"classification":"retry"'));
+    assert.equal(journal.includes("clean_readback"), false);
+    assert.equal(
+      (await queryRows(f.db, "SELECT name FROM egghead_User WHERE id='target'"))[0]?.["name"],
+      "Synthetic",
+    );
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='clean'"))[0]?.["n"],
+      0,
+    );
+  }));
+void test("sentinel SHA gate requires origin/main ancestry and all guard content, rejects core-only", async () => {
+  await assert.rejects(verifySentinelGuard(undefined), /SENTINEL_GUARD_SHA_REQUIRED/);
+  const fixtureRepo = await createGuardFixture();
+  assert.equal(await verifySentinelGuard(fixtureRepo.sha, fixtureRepo.dir), fixtureRepo.sha);
+  const git = async (args: string[]) =>
+    (await promisify(execFile)("git", args, { cwd: fixtureRepo.dir })).stdout.trim();
+  await git(["switch", "-c", "not-main"]);
+  await git([
+    "-c",
+    "user.name=shitratgit[bot]",
+    "-c",
+    "user.email=286405550+shitratgit[bot]@users.noreply.github.com",
+    "commit",
+    "--allow-empty",
+    "-m",
+    "not on main",
+  ]);
+  const other = await git(["rev-parse", "HEAD"]);
+  await assert.rejects(verifySentinelGuard(other, fixtureRepo.dir), /SENTINEL_GUARD_NOT_ON_MAIN/);
+  await git(["switch", "main"]);
+  const file = SENTINEL_GUARD_FILES.consumers[0];
+  assert.ok(file);
+  await writeFile(path.join(fixtureRepo.dir, file), "export const coreOnly=true;");
+  await git(["add", "--", file]);
+  await git([
+    "-c",
+    "user.name=shitratgit[bot]",
+    "-c",
+    "user.email=286405550+shitratgit[bot]@users.noreply.github.com",
+    "commit",
+    "-m",
+    "core only",
+  ]);
+  await assert.rejects(
+    verifySentinelGuard(await git(["rev-parse", "HEAD"]), fixtureRepo.dir),
+    /SENTINEL_GUARD_IMPORT_MISSING/,
+  );
+});
+
+void test("round9 guard requires value imports and real calls, not comments, re-exports or type imports", () => {
+  const from = "'@egghead/core/erasure-sentinel'";
+  for (const content of [
+    `import type {isErasureSentinelUser} from ${from}; isErasureSentinelUser("x");`,
+    `import {type isErasureSentinelUser} from ${from}; isErasureSentinelUser("x");`,
+    `export {isErasureSentinelUser} from ${from};`,
+    `// import {isErasureSentinelUser} from ${from};\n // isErasureSentinelUser("x");`,
+    `import {isErasureSentinelUser} from ${from}; export const unused=true;`,
+  ])
+    assert.equal(guardValueCalled(content, ""), false, content);
+  assert.equal(
+    guardValueCalled(`import {isErasureSentinelUser as check} from ${from}; check("x");`, ""),
+    true,
+  );
+  assert.equal(
+    guardValueCalled(
+      "import {guardErased} from './erasure-sentinel'; guardErased('x');",
+      "export function guardErased(id: string) { return false; }",
+    ),
+    true,
+  );
+});
+void test("round9 late non-policy raw user ID and binary copies prevent clean rediscovery", async () =>
+  sequence(["TEXT", "BLOB", "VARBINARY(255)"], async (type) =>
+    fixture(async (f) => {
+      await f.db.query(`CREATE TABLE egghead_LateCopy(id varchar(32) PRIMARY KEY,payload ${type})`);
+      await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+      await f.dry();
+      const apply = await f.applyArgs();
+      await assert.rejects(
+        runCli(apply.argv, f.env, {
+          http: f.http,
+          emit: f.emit,
+          commit: async (db) => {
+            await db.query("COMMIT");
+            await f.db.execute("INSERT INTO egghead_LateCopy VALUES ('copy',?)", [
+              type === "TEXT" ? "target" : Buffer.from("target"),
+            ]);
+          },
+        }),
+        /FINAL_SUPPRESSION_REDISCOVERY_FAILED/,
+      );
+      assert.ok(
+        !(await readFile(path.join(f.dir, "apply.jsonl"), "utf8")).includes("clean_readback"),
+      );
+    }),
+  ));
+void test("round9 discovery scans BLOB and VARBINARY email and raw user IDs", async () =>
+  sequence(["BLOB", "VARBINARY(255)"], async (type) =>
+    sequence(["erase@example.invalid", "target"], async (value) =>
+      fixture(async (f) => {
+        await f.db.query(
+          `CREATE TABLE egghead_BinaryCopy(id varchar(32) PRIMARY KEY,payload ${type})`,
+        );
+        await f.db.execute("INSERT INTO egghead_BinaryCopy VALUES ('copy',?)", [
+          Buffer.from(value),
+        ]);
+        await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+        assert.equal(
+          await runCli([...f.args, "--out", f.out], f.env, { http: f.http, emit: f.emit }),
+          3,
+        );
+        assert.equal((await receiptData(f.out)).expectedDeleteCount, 0);
+        const discovery = await discover(f.db, await inventory(f.db), key);
+        assert.ok(
+          discovery.hits.some(
+            (hit) =>
+              hit.table === "egghead_BinaryCopy" &&
+              hit.kind === (value === "target" ? "user-reference" : "email"),
+          ),
+        );
+      }),
+    ),
+  ));
+void test("round9 dry refuses named CASCADE and SET NULL rules touching planned tables", async () =>
+  sequence(
+    ["ON DELETE CASCADE", "ON DELETE SET NULL", "ON UPDATE CASCADE", "ON UPDATE SET NULL"],
+    async (action) =>
+      fixture(async (f) => {
+        await f.db.query(
+          `CREATE TABLE egghead_CascadeCopy(id varchar(32) PRIMARY KEY,owner varchar(255),CONSTRAINT fixture_cascade FOREIGN KEY(owner) REFERENCES egghead_User(id) ${action})`,
+        );
+        await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+        await assert.rejects(
+          runCli([...f.args, "--out", f.out], f.env, { http: f.http, emit: f.emit }),
+          /UNREVIEWED_REFERENTIAL_ACTION:egghead_CascadeCopy:fixture_cascade/,
+        );
+        assert.equal(
+          (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.[
+            "n"
+          ],
+          1,
+        );
+      }),
+  ));
+void test("round9 dry detects NOT NULL, unique anonymization and sentinel insert conflicts", async () =>
+  sequence(["not-null", "unique", "sentinel"], async (kind) =>
+    fixture(async (f) => {
+      if (kind === "not-null")
+        await f.db.query("ALTER TABLE egghead_Purchase MODIFY userId varchar(191) NOT NULL");
+      if (kind === "unique") {
+        await f.db.query(
+          "ALTER TABLE egghead_MerchantCustomer ADD UNIQUE KEY fixture_customer_user_unique(userId)",
+        );
+        await f.db.query(
+          "INSERT INTO egghead_MerchantCustomer(id,userId,merchantAccountId,identifier,createdAt) VALUES ('one','target','account','cus_saved','2020-01-01'),('two','erased','account','cus_other','2020-01-01')",
+        );
+      }
+      if (kind === "sentinel") {
+        await f.db.query("ALTER TABLE egghead_User ADD mandatory varchar(32) NOT NULL");
+        await f.db.query(
+          "INSERT INTO egghead_MerchantCustomer(id,userId,merchantAccountId,identifier,createdAt) VALUES ('sentinel-needed','target','account','cus_saved','2020-01-01')",
+        );
+      }
+      await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+      await assert.rejects(
+        runCli([...f.args, "--out", f.out], f.env, { http: f.http, emit: f.emit }),
+        kind === "unique" ? /PLAN_UNIQUE_CONFLICT/ : /PLAN_NOT_NULL_CONFLICT/,
+      );
+    }),
+  ));
+void test("round10 an explicitly bound json_object default passes but an implicit UUID refuses", async () =>
+  fixture(async (f) => {
+    await f.db.query(
+      "INSERT INTO egghead_MerchantCustomer(id,userId,merchantAccountId,identifier,createdAt) VALUES ('bound-default','target','account','cus_saved','2020-01-01')",
+    );
+    await f.db.query("ALTER TABLE egghead_User ALTER COLUMN fields SET DEFAULT (json_object())");
+    const metadata = await queryRows(
+      f.db,
+      "SELECT COLUMN_DEFAULT value,EXTRA extra FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='egghead_User' AND COLUMN_NAME='fields'",
+    );
+    assert.match(z.string().parse(metadata[0]?.["value"]), /json_object\(/i);
+    assert.match(z.string().parse(metadata[0]?.["extra"]), /DEFAULT_GENERATED/);
+    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+    await f.dry(); // The sentinel plan supplies fields='{}'; its default is never used.
+    await f.db.query("ALTER TABLE egghead_User ADD implicitUuid varchar(255)");
+    await f.db.query("ALTER TABLE egghead_User ALTER COLUMN implicitUuid SET DEFAULT (uuid())");
+    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+    await assert.rejects(
+      runCli([...f.args, "--out", `${f.out}.uuid`], f.env, { http: f.http, emit: f.emit }),
+      /PLAN_DEFAULT_REQUIRES_REVIEW:egghead_User:implicitUuid/,
+    );
+  }));
+void test("round10 dry allows only literal timestamp generated defaults and refuses all others", async () =>
+  sequence(
+    [
+      { ddl: "datetime NOT NULL DEFAULT CURRENT_TIMESTAMP", allowed: true },
+      { ddl: "datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)", allowed: true },
+      { ddl: "varchar(255) DEFAULT (uuid())", allowed: false },
+      { ddl: "int DEFAULT (1 + 1)", allowed: false },
+    ],
+    async ({ ddl, allowed }) =>
+      fixture(async (f) => {
+        await f.db.query(
+          "INSERT INTO egghead_MerchantCustomer(id,userId,merchantAccountId,identifier,createdAt) VALUES ('sentinel-default','target','account','cus_saved','2020-01-01')",
+        );
+        if (ddl.includes("uuid()")) {
+          // Define the default without evaluating UUID for pre-existing fixture rows
+          // (MySQL refuses that nondeterministic ALTER under statement replication).
+          await f.db.query("ALTER TABLE egghead_User ADD planningDefault varchar(255)");
+          await f.db.query(
+            "ALTER TABLE egghead_User ALTER COLUMN planningDefault SET DEFAULT (uuid())",
+          );
+        } else await f.db.query(`ALTER TABLE egghead_User ADD planningDefault ${ddl}`);
+        await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+        const dry = () =>
+          runCli([...f.args, "--out", f.out], f.env, { http: f.http, emit: f.emit });
+        if (allowed) assert.equal(await dry(), 0);
+        else
+          await assert.rejects(dry(), /PLAN_DEFAULT_REQUIRES_REVIEW:egghead_User:planningDefault/);
+        assert.equal(
+          (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='erased'"))[0]?.[
+            "n"
+          ],
+          0,
+        );
+      }),
+  ));
+void test("round9 native 1205 and SQL failure hold one user, then resume stays honest", async () =>
+  sequence([1213, 1205, 1062], async (errno) =>
+    fixture(async (f) => {
+      await addCleanSubject(f);
+      await refreshEvidence(f);
+      await f.dry();
+      const apply = await f.applyArgs();
+      assert.equal(
+        await runCli(apply.argv, f.env, {
+          http: f.http,
+          emit: f.emit,
+          beforeMutations: async (candidate, db) => {
+            if (candidate.id === "target") {
+              await db.query("UPDATE egghead_User SET name='rollback required' WHERE id='target'");
+              await db.query(
+                `SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO=${errno},MESSAGE_TEXT='synthetic SQL failure'`,
+              );
+            }
+          },
+        }),
+        2,
+      );
+      const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
+      assert.ok(
+        journal.includes(
+          errno === 1213 ? "DEADLOCK_RETRY" : errno === 1205 ? "LOCK_WAIT_RETRY" : "SQL_ERROR_HELD",
+        ),
+      );
+      assert.equal(
+        (await queryRows(f.db, "SELECT name FROM egghead_User WHERE id='target'"))[0]?.["name"],
+        "Synthetic",
+      );
+      assert.equal(
+        (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='clean'"))[0]?.["n"],
+        0,
+      );
+      const bytes = await readFile(path.join(f.dir, "apply.jsonl.readback-sealed"), "utf8");
+      const source = await readFile(f.sourcePath, "utf8");
+      const out = path.join(f.dir, "retry-resume.jsonl");
+      assert.equal(
+        await runCli(
+          [
+            "--readback-only",
+            path.join(f.dir, "apply.jsonl.readback-sealed"),
+            "--readback-sha",
+            sha(bytes),
+            "--source-proof",
+            f.sourcePath,
+            "--source-sha",
+            sha(source),
+            "--out",
+            out,
+          ],
+          f.env,
+          { http: f.http, emit: f.emit },
+        ),
+        2,
+      );
+      const resumed = await readFile(out, "utf8");
+      assert.ok(resumed.includes('"remainingDeleteUsers":1'));
+      assert.ok(!resumed.includes("clean_readback") && !resumed.includes("destroyAfter"));
+    }),
+  ));
+void test("round9 dry projects against a fresh writer window and seals a fixed limited batch", async () =>
+  fixture(async (f) => {
+    await addCleanSubject(f);
+    await refreshEvidence(f);
+    const refused = path.join(f.dir, "short.json");
+    assert.equal(
+      await runCli([...f.args, "--writer-window-ms", "1", "--out", refused], f.env, {
+        http: f.http,
+        emit: f.emit,
+      }),
+      2,
+    );
+    assert.ok((await readFile(refused, "utf8")).includes("window-refused"));
+    await f.dry(["--max-delete-users", "1"]);
+    assert.equal((await receiptData(f.out)).expectedDeleteCount, 1);
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: f.http, emit: f.emit }), 0);
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id<>'erased'"))[0]?.["n"],
+      1,
+    );
+  }));
+void test("round9 slow apply journals a vanished sealed target and validates candidate commitment", async () =>
+  fixture(async (f) => {
+    await addCleanSubject(f);
+    await refreshEvidence(f);
+    await f.dry();
+    await f.db.query("DELETE FROM egghead_User WHERE id='clean'");
+    await refreshEvidence(f);
+    const apply = await f.applyArgs();
+    assert.equal(
+      await runCli(apply.argv, f.env, {
+        http: f.http,
+        emit: f.emit,
+        readBudgetMs: 1000,
+        beforeRead: async (phase, id, db) => {
+          if (phase === "initial" && id === "target") await db.query("SELECT SLEEP(1.05)");
+        },
+      }),
+      2,
+    );
+    const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
+    assert.ok(journal.includes('"event":"vanished"'));
+    assert.ok(journal.includes(keyed("clean", key).slice(0, 16)));
+    assert.ok(journal.includes("pinnedCandidateSha256"));
+  }));
+void test("round9 a genuine InnoDB lock wait timeout holds only its user", async () =>
+  fixture(async (f) => {
+    await addCleanSubject(f);
+    await refreshEvidence(f);
+    await f.dry();
+    const apply = await f.applyArgs();
+    try {
+      assert.equal(
+        await runCli(apply.argv, f.env, {
+          http: f.http,
+          emit: f.emit,
+          beforeTransaction: async (candidate, db) => {
+            if (candidate.id === "target") {
+              await db.query("SET SESSION innodb_lock_wait_timeout=1");
+              await f.db.beginTransaction();
+              await f.db.query("SELECT id FROM egghead_User WHERE id='target' FOR UPDATE");
+            }
+          },
+        }),
+        2,
+      );
+    } finally {
+      await f.db.rollback();
+    }
+    const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
+    assert.ok(journal.includes("LOCK_WAIT_RETRY"));
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='clean'"))[0]?.["n"],
+      0,
+    );
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+      1,
+    );
+  }));
+void test("round9 a fresh per-user Stripe timeout holds that user and final billing re-reads retry holds", async () =>
+  fixture(async (f) => {
+    await addCleanSubject(f);
+    await refreshEvidence(f);
+    await f.dry();
+    const apply = await f.applyArgs();
+    let fresh = false,
+      thrown = false,
+      afterTimeout = 0;
+    const timeoutHttp: typeof fetch = async (request, init) => {
+      const u = new URL(request instanceof Request ? request.url : request);
+      if (
+        fresh &&
+        u.pathname === "/v1/customers/search" &&
+        u.searchParams.get("query")?.includes("erase@example.invalid")
+      ) {
+        if (!thrown) {
+          thrown = true;
+          throw new DOMException("fixture timeout", "TimeoutError");
+        }
+        afterTimeout++;
+      }
+      return f.http(request, init);
+    };
+    assert.equal(
+      await runCli(apply.argv, f.env, {
+        http: timeoutHttp,
+        emit: f.emit,
+        beforeRead: async (phase) => {
+          if (phase === "preflight") fresh = true;
+        },
+      }),
+      2,
+    );
+    assert.ok(thrown);
+    assert.ok(afterTimeout >= 1, "final held billing re-read the timed-out target");
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id<>'erased'"))[0]?.["n"],
+      1,
+    );
+    const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
+    assert.ok(journal.includes("STRIPE_READ_TIMEOUT") && !journal.includes("clean_readback"));
+  }));
+void test("round9 apply validates dry candidateSha256 against authenticated sealed targets", async () =>
+  fixture(async (f) => {
+    await f.dry();
+    const receipt = z
+      .record(z.string(), z.unknown())
+      .parse(JSON.parse(await readFile(f.out, "utf8")));
+    receipt["candidateSha256"] = sha("wrong candidates");
+    const bytes = JSON.stringify(receipt) + "\n";
+    await writeFile(f.out, bytes);
+    const original = z
+      .object({
+        targets: z.array(z.object({ id: z.string(), hmac: z.string(), group: z.string() })),
+      })
+      .parse(openPlan(await readFile(`${f.out}.sealed-plan`, "utf8"), key));
+    await writeFile(
+      `${f.out}.sealed-plan`,
+      sealPlan({ receiptSha256: sha(bytes), targets: original.targets }, key),
+    );
+    const apply = await f.applyArgs();
+    await assert.rejects(
+      runCli(apply.argv, f.env, { http: f.http, emit: f.emit }),
+      /PINNED_CANDIDATE_SHA_MISMATCH/,
+    );
+  }));
