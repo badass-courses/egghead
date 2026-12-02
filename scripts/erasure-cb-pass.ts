@@ -844,8 +844,6 @@ export async function runCli(
           candidate.blockers.push("BATCH_DEFERRED");
         }
     }
-    for (const candidate of plan.candidates.filter((c) => c.group === "delete"))
-      orderChanges(candidate.changes, dependencies);
     checkCascades(
       plan.candidates.filter((c) => c.group === "delete").flatMap((c) => c.changes),
       dependencies,

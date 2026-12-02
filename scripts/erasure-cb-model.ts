@@ -56,6 +56,7 @@ export type StripeEvidence = Map<
     complete?: boolean;
     paidChargesAfterErasure?: number;
     paidChargeIdsAfterErasure?: string[];
+    returnedChargeIds?: string[];
     coverageGaps?: string[];
   }
 >;
@@ -487,31 +488,40 @@ export async function buildPlan(input: {
     if (!stripeState || stripeState.complete === false)
       candidate.blockers.push("Stripe evidence missing");
     candidate.blockers.push(...(stripeState?.coverageGaps ?? []));
+    const selfInitiatedPurchase = (purchase: Row) =>
+      purchase["userId"] === id &&
+      afterErasure(date(purchase["createdAt"])) &&
+      Number(purchase["totalAmount"]) > 0 &&
+      purchase["status"] === "Valid" &&
+      rows(snapshot, "MerchantSession").some(
+        (session) =>
+          session["id"] === purchase["merchantSessionId"] &&
+          typeof session["identifier"] === "string" &&
+          session["identifier"].startsWith("cs_"),
+      ) &&
+      !charges.some(
+        (charge) =>
+          charge["id"] === purchase["merchantChargeId"] && charge["merchantSubscriptionId"],
+      );
+    const returnedSubscriptionPurchase = (purchase: Row) =>
+      charges.some(
+        (charge) =>
+          charge["id"] === purchase["merchantChargeId"] &&
+          typeof charge["identifier"] === "string" &&
+          stripeState?.returnedChargeIds?.includes(charge["identifier"]),
+      );
     const selfPurchase =
-      purchases.some(
-        (purchase) =>
-          purchase["userId"] === id &&
-          afterErasure(date(purchase["createdAt"])) &&
-          Number(purchase["totalAmount"]) > 0 &&
-          purchase["status"] === "Valid" &&
-          rows(snapshot, "MerchantSession").some(
-            (session) =>
-              session["id"] === purchase["merchantSessionId"] &&
-              typeof session["identifier"] === "string" &&
-              session["identifier"].startsWith("cs_"),
-          ) &&
-          !charges.some(
-            (charge) =>
-              charge["id"] === purchase["merchantChargeId"] && charge["merchantSubscriptionId"],
-          ),
-      ) ||
+      purchases.some(selfInitiatedPurchase) ||
       rail?.purchases.some(
         (purchase) => purchase.selfInitiated && afterErasure(date(purchase.createdAt)),
       ) === true;
     if (
       !selfPurchase &&
       !stripeState?.paidChargesAfterErasure &&
-      (purchases.some((purchase) => afterErasure(date(purchase["createdAt"]))) ||
+      (purchases.some(
+        (purchase) =>
+          afterErasure(date(purchase["createdAt"])) && !returnedSubscriptionPurchase(purchase),
+      ) ||
         rail?.purchases.some((purchase) => afterErasure(date(purchase.createdAt))))
     )
       candidate.blockers.push("PURCHASE_ORIGIN_UNRESOLVED");
@@ -520,7 +530,11 @@ export async function buildPlan(input: {
     candidate.paidChargeIdsAfterErasure = stripeState?.paidChargeIdsAfterErasure ?? [];
     if (afterErasure(stripeState?.latest ?? null)) returned = true;
     const recent = purchases.some(
-      (r) => r["status"] !== "Refunded" && (date(r["createdAt"]) ?? asOf) >= asOf - 365 * 86400000,
+      (r) =>
+        !selfInitiatedPurchase(r) &&
+        !returnedSubscriptionPurchase(r) &&
+        r["status"] !== "Refunded" &&
+        (date(r["createdAt"]) ?? asOf) >= asOf - 365 * 86400000,
     );
     if (afterErasure(date(rail?.lastSignInAt))) returned = true;
     if (
@@ -531,7 +545,10 @@ export async function buildPlan(input: {
     const railsPaid =
       rail?.subscriptions.some((s) => s.live) ||
       rail?.purchases.some(
-        (p) => p.unrefunded && (date(p.createdAt) ?? asOf) >= asOf - 365 * 86400000,
+        (p) =>
+          !(p.selfInitiated && afterErasure(date(p.createdAt))) &&
+          p.unrefunded &&
+          (date(p.createdAt) ?? asOf) >= asOf - 365 * 86400000,
       );
     const activityRows = [
       "Account",
@@ -569,17 +586,13 @@ export async function buildPlan(input: {
     };
     candidate.group = timeUnknown
       ? "erasure-time-unknown"
-      : selfPurchase
-        ? "returned"
-        : candidate.paidChargesAfterErasure > 0
-          ? "charged after erasure"
-          : candidate.liveSubscriptions > 0 || railsPaid
-            ? "paid"
-            : returned
-              ? "returned"
-              : recent || stripeState?.recentPaid
-                ? "paid"
-                : "delete";
+      : candidate.paidChargesAfterErasure > 0
+        ? "charged after erasure"
+        : candidate.liveSubscriptions > 0 || railsPaid || recent || stripeState?.recentPaid
+          ? "paid"
+          : selfPurchase || returned
+            ? "returned"
+            : "delete";
     // Scan email columns using the same HMAC, never SQL collation/equality. JSON strings are
     // matched exactly to known IDs/emails, not substrings or LIKE. Unmapped matches stop apply.
     for (const [table, source] of Object.entries(snapshot)) {

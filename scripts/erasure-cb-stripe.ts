@@ -225,6 +225,7 @@ export async function readStripe(input: {
       paidChargesAfterErasure: 0,
       complete: identity.rails?.coverage === "complete",
       paidChargeIdsAfterErasure: new Array<string>(),
+      returnedChargeIds: new Array<string>(),
       coverageGaps: [...(identity.coverageGaps ?? [])],
     };
     const unresolved = () => {
@@ -254,11 +255,32 @@ export async function readStripe(input: {
     const observeCharge = (charge: z.infer<typeof chargeRecord>) => {
       if (seenCharges.has(charge.id)) return;
       seenCharges.add(charge.id);
-      if (charge.paid && !charge.refunded && charge.created * 1000 >= input.asOf - 365 * 86400000)
-        state.recentPaid = true;
       const erasedAt = Date.parse(identity.rails?.erasureAt ?? "");
+      const invoice = charge.invoice;
+      // A new subscription's own charges prove return, not historical billing.
+      // Live subscriptions and independent paid evidence still win the group.
+      if (
+        charge.paid &&
+        charge.created * 1000 > erasedAt &&
+        invoice &&
+        typeof invoice === "object" &&
+        invoice.subscription &&
+        (subscriptionCreated.get(invoice.subscription) ?? -Infinity) > erasedAt &&
+        (subscriptionCreated.get(invoice.subscription) ?? Infinity) <= charge.created * 1000
+      ) {
+        state.returnedChargeIds.push(charge.id);
+        return;
+      }
+      const checkoutReturn =
+        charge.created * 1000 > erasedAt && identity.checkoutChargeIds?.includes(charge.id);
+      if (
+        charge.paid &&
+        !charge.refunded &&
+        !checkoutReturn &&
+        charge.created * 1000 >= input.asOf - 365 * 86400000
+      )
+        state.recentPaid = true;
       if (charge.paid && charge.created * 1000 > erasedAt) {
-        const invoice = charge.invoice;
         if (identity.checkoutChargeIds?.includes(charge.id)) {
           if (
             invoice &&

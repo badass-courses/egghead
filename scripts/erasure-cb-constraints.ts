@@ -5,6 +5,15 @@ import { queryRows, identifier, type Db } from "./erasure-cb-store";
 import { refuse } from "./erasure-cb-evidence";
 import { sequence } from "./erasure-cb-sequence";
 import type { foreignKeys } from "./erasure-cb-schema";
+// Only these fixed SQL statements may stand in for generated defaults. Metadata
+// selects a literal allowlist entry; its expression text is never executed.
+const timestampDefaults = new Map<string, string>([
+  ["CURRENT_TIMESTAMP", "SELECT CURRENT_TIMESTAMP AS value"],
+  ...Array.from({ length: 7 }, (_, precision): [string, string] => [
+    `CURRENT_TIMESTAMP(${precision})`,
+    `SELECT CURRENT_TIMESTAMP(${precision}) AS value`,
+  ]),
+]);
 // Refuse invisible side effects rather than claiming to plan cascading writes.
 export function checkCascades(changes: Change[], edges: Awaited<ReturnType<typeof foreignKeys>>) {
   const tables = new Set(changes.map((c) => c.table));
@@ -51,6 +60,21 @@ export async function checkWriteConstraints(db: Db, changes: Change[], insertSen
     "SELECT TABLE_NAME t,INDEX_NAME name,COLUMN_NAME c,SUB_PART subpart,SEQ_IN_INDEX seq FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND NON_UNIQUE=0 ORDER BY TABLE_NAME,INDEX_NAME,SEQ_IN_INDEX",
   );
   await sequence(writes, async (write) => {
+    const defaults = new Map<string, string>();
+    for (const column of metadata.filter((c) => c["t"] === write.table)) {
+      const name = z.string().parse(column["c"]);
+      if (
+        write.insert &&
+        write.row[name] === undefined &&
+        /DEFAULT_GENERATED/.test(z.string().parse(column["extra"]))
+      ) {
+        const value = column["defaultValue"];
+        const sql =
+          typeof value === "string" ? timestampDefaults.get(value.toUpperCase()) : undefined;
+        if (!sql) refuse(`PLAN_DEFAULT_REQUIRES_REVIEW:${write.table}:${name}`);
+        defaults.set(name, sql);
+      }
+    }
     if (write.insert)
       await sequence(
         metadata.filter(
@@ -61,13 +85,9 @@ export async function checkWriteConstraints(db: Db, changes: Change[], insertSen
         ),
         async (column) => {
           const name = z.string().parse(column["c"]);
-          write.row[name] = /DEFAULT_GENERATED/.test(z.string().parse(column["extra"]))
-            ? ((
-                await queryRows(
-                  db,
-                  "SELECT " + z.string().parse(column["defaultValue"]) + " AS value",
-                )
-              )[0]?.["value"] ?? null)
+          const sql = defaults.get(name);
+          write.row[name] = sql
+            ? ((await queryRows(db, sql))[0]?.["value"] ?? null)
             : (column["defaultValue"] ?? null);
           write.columns.push(name);
         },

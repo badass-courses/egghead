@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { sequence } from "./erasure-cb-sequence";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { readStripe, createGuestLedger, type BillingIdentity } from "./erasure-cb-stripe";
 import { openPlan, sealPlan } from "./erasure-cb-pass";
-import { sha, publicReceipt, type Candidate } from "./erasure-cb-model";
+import {
+  sha,
+  publicReceipt,
+  buildPlan,
+  type Candidate,
+  type StripeEvidence,
+  type Snapshot,
+} from "./erasure-cb-model";
 import { purchaseSchema } from "@coursebuilder/core/schemas";
 const key = "synthetic-contract-key";
 void test("published CourseBuilder purchase schema accepts retained money with NULL buyer/user", () => {
@@ -159,6 +167,7 @@ void test("candidate-scoped GETs, subscriptions use creation only, charges and f
     latest: 200000,
     paidChargesAfterErasure: 1,
     paidChargeIdsAfterErasure: ["ch_recent"],
+    returnedChargeIds: [],
     recentPaid: true,
     complete: true,
     coverageGaps: [],
@@ -599,3 +608,176 @@ void test("a ready ledger still repeats email customer Search and finds newly cr
   assert.equal((await readStripe(input)).get(target.id)?.live, 1);
   assert.equal(searches, 2);
 });
+
+async function billingCandidate(
+  target: BillingIdentity,
+  stripe: StripeEvidence,
+  extra: Snapshot = {},
+) {
+  assert.ok(target.rails);
+  const snapshot: Snapshot = {
+    egghead_User: [
+      { id: target.id, email: target.emails[0] ?? "", createdAt: "1970-01-01T00:00:00Z" },
+    ],
+    egghead_ErasureSuppression: [{ hmac: target.hmac, liftedAt: null }],
+    ...extra,
+  };
+  const plan = await buildPlan({
+    snapshot,
+    columns: Object.entries(snapshot).flatMap(([table, records]) =>
+      Object.keys(records[0] ?? {}).map((column) => ({
+        table,
+        column,
+        dataType: "varchar",
+        primary: column === "id" || column === "hmac",
+      })),
+    ),
+    key,
+    asOf: 500000,
+    stripe,
+    rails: new Map([[target.hmac, target.rails]]),
+  });
+  const candidate = plan.candidates[0];
+  assert.ok(candidate);
+  return candidate;
+}
+void test("round10 independent paid and historical charge evidence outranks a proved new checkout", async () => {
+  const target = await identity();
+  const purchase = {
+    id: "checkout",
+    userId: target.id,
+    status: "Valid",
+    createdAt: "1970-01-01T00:06:40Z",
+    totalAmount: 10,
+    merchantSessionId: "session",
+  };
+  const extra = {
+    egghead_Purchase: [purchase],
+    egghead_MerchantSession: [{ id: "session", identifier: "cs_return" }],
+  };
+  const state = { live: 0, latest: 0, complete: true };
+  await sequence(
+    [
+      [state, "returned"],
+      [{ ...state, live: 1 }, "paid"],
+      [{ ...state, paidChargesAfterErasure: 1 }, "charged after erasure"],
+      [{ ...state, recentPaid: true }, "paid"],
+    ] as const,
+    async ([billing, expected]) => {
+      assert.equal(
+        (await billingCandidate(target, new Map([[target.id, billing]]), extra)).group,
+        expected,
+      );
+    },
+  );
+  assert.equal(
+    (
+      await billingCandidate(target, new Map([[target.id, state]]), {
+        ...extra,
+        egghead_Purchase: [
+          ...extra.egghead_Purchase,
+          {
+            ...purchase,
+            id: "independent",
+            createdAt: "1970-01-01T00:03:20Z",
+            merchantSessionId: null,
+          },
+        ],
+      })
+    ).group,
+    "paid",
+  );
+  assert.ok(target.rails);
+  target.rails.purchases = [
+    { createdAt: "1970-01-01T00:06:40Z", selfInitiated: true, unrefunded: true },
+  ];
+  assert.equal((await billingCandidate(target, new Map([[target.id, state]]))).group, "returned");
+  target.rails.purchases.push({
+    createdAt: "1970-01-01T00:03:20Z",
+    selfInitiated: false,
+    unrefunded: true,
+  });
+  assert.equal((await billingCandidate(target, new Map([[target.id, state]]))).group, "paid");
+});
+for (const created of [100, 350])
+  for (const billingReason of ["subscription_create", "subscription_cycle"])
+    for (const status of ["canceled", "active"])
+      void test(`round10 subscription created=${created} reason=${billingReason} status=${status} has honest group and faults`, async () => {
+        const target = await identity();
+        const faults: string[] = [];
+        const http: typeof fetch = (raw) => {
+          const url = new URL(raw instanceof Request ? raw.url : raw);
+          return Promise.resolve(
+            Response.json(
+              url.pathname === "/v1/subscriptions"
+                ? { data: [{ id: "sub_case", created, status }], has_more: false }
+                : url.pathname === "/v1/charges" && url.searchParams.has("customer")
+                  ? {
+                      data: [
+                        {
+                          id: "ch_case",
+                          customer: "cus_changed",
+                          created: 400,
+                          paid: true,
+                          refunded: false,
+                          invoice: { subscription: "sub_case", billing_reason: billingReason },
+                        },
+                      ],
+                      has_more: false,
+                    }
+                  : { data: [], has_more: false },
+            ),
+          );
+        };
+        const evidence = await readStripe({
+          key: "synthetic",
+          hmacKey: key,
+          identities: [target],
+          asOf: 500000,
+          http,
+          onFault: (fault) => faults.push(fault.kind),
+        });
+        const newSubscription = created > 300;
+        const historicalCycle = !newSubscription && billingReason === "subscription_cycle";
+        assert.equal(evidence.get(target.id)?.recentPaid, !newSubscription);
+        assert.equal(evidence.get(target.id)?.paidChargesAfterErasure, historicalCycle ? 1 : 0);
+        assert.equal(
+          faults.includes("charge_origin_unresolved"),
+          !newSubscription && !historicalCycle,
+        );
+        assert.equal(faults.includes("charge_after_erasure"), historicalCycle);
+        if (newSubscription && status === "canceled") assert.deepEqual(faults, []);
+        const extra: Snapshot = newSubscription
+          ? {
+              egghead_Purchase: [
+                {
+                  id: "own-subscription",
+                  userId: target.id,
+                  status: "Valid",
+                  totalAmount: 10,
+                  createdAt: "1970-01-01T00:06:40Z",
+                  merchantChargeId: "charge-row",
+                },
+              ],
+              egghead_MerchantCharge: [
+                {
+                  id: "charge-row",
+                  userId: target.id,
+                  identifier: "ch_case",
+                  merchantSubscriptionId: "subscription-row",
+                },
+              ],
+            }
+          : {};
+        const candidate = await billingCandidate(target, evidence, extra);
+        assert.equal(
+          candidate.group,
+          historicalCycle
+            ? "charged after erasure"
+            : status === "active" || !newSubscription
+              ? "paid"
+              : "returned",
+        );
+        if (newSubscription)
+          assert.equal(candidate.blockers.includes("PURCHASE_ORIGIN_UNRESOLVED"), false);
+      });

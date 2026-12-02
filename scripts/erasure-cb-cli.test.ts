@@ -2863,6 +2863,63 @@ void test("round9 dry detects NOT NULL, unique anonymization and sentinel insert
       );
     }),
   ));
+void test("round10 an explicitly bound json_object default passes but an implicit UUID refuses", async () =>
+  fixture(async (f) => {
+    await f.db.query(
+      "INSERT INTO egghead_MerchantCustomer(id,userId,merchantAccountId,identifier,createdAt) VALUES ('bound-default','target','account','cus_saved','2020-01-01')",
+    );
+    await f.db.query("ALTER TABLE egghead_User ALTER COLUMN fields SET DEFAULT (json_object())");
+    const metadata = await queryRows(
+      f.db,
+      "SELECT COLUMN_DEFAULT value,EXTRA extra FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='egghead_User' AND COLUMN_NAME='fields'",
+    );
+    assert.match(z.string().parse(metadata[0]?.["value"]), /json_object\(/i);
+    assert.match(z.string().parse(metadata[0]?.["extra"]), /DEFAULT_GENERATED/);
+    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+    await f.dry(); // The sentinel plan supplies fields='{}'; its default is never used.
+    await f.db.query("ALTER TABLE egghead_User ADD implicitUuid varchar(255)");
+    await f.db.query("ALTER TABLE egghead_User ALTER COLUMN implicitUuid SET DEFAULT (uuid())");
+    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+    await assert.rejects(
+      runCli([...f.args, "--out", `${f.out}.uuid`], f.env, { http: f.http, emit: f.emit }),
+      /PLAN_DEFAULT_REQUIRES_REVIEW:egghead_User:implicitUuid/,
+    );
+  }));
+void test("round10 dry allows only literal timestamp generated defaults and refuses all others", async () =>
+  sequence(
+    [
+      { ddl: "datetime NOT NULL DEFAULT CURRENT_TIMESTAMP", allowed: true },
+      { ddl: "datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)", allowed: true },
+      { ddl: "varchar(255) DEFAULT (uuid())", allowed: false },
+      { ddl: "int DEFAULT (1 + 1)", allowed: false },
+    ],
+    async ({ ddl, allowed }) =>
+      fixture(async (f) => {
+        await f.db.query(
+          "INSERT INTO egghead_MerchantCustomer(id,userId,merchantAccountId,identifier,createdAt) VALUES ('sentinel-default','target','account','cus_saved','2020-01-01')",
+        );
+        if (ddl.includes("uuid()")) {
+          // Define the default without evaluating UUID for pre-existing fixture rows
+          // (MySQL refuses that nondeterministic ALTER under statement replication).
+          await f.db.query("ALTER TABLE egghead_User ADD planningDefault varchar(255)");
+          await f.db.query(
+            "ALTER TABLE egghead_User ALTER COLUMN planningDefault SET DEFAULT (uuid())",
+          );
+        } else await f.db.query(`ALTER TABLE egghead_User ADD planningDefault ${ddl}`);
+        await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+        const dry = () =>
+          runCli([...f.args, "--out", f.out], f.env, { http: f.http, emit: f.emit });
+        if (allowed) assert.equal(await dry(), 0);
+        else
+          await assert.rejects(dry(), /PLAN_DEFAULT_REQUIRES_REVIEW:egghead_User:planningDefault/);
+        assert.equal(
+          (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='erased'"))[0]?.[
+            "n"
+          ],
+          0,
+        );
+      }),
+  ));
 void test("round9 native 1205 and SQL failure hold one user, then resume stays honest", async () =>
   sequence([1213, 1205, 1062], async (errno) =>
     fixture(async (f) => {
