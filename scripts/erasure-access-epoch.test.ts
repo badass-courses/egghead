@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { test } from "node:test";
+import { readFileSync } from "node:fs";
+import ts from "typescript";
+import type { ApplyOptions } from "../apps/web/src/access/rails-access-delta-store";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { accessEvidenceAfterLift } from "../apps/web/src/access/erasure-import-epoch";
 import {
@@ -204,6 +207,95 @@ void test("post-lift grants wait visibly for an existing CB identity, while unre
   );
   assert.equal(receipt(input, second.analysis).gate.pending_identity.count, 0);
 });
+
+void test("a forced Rails-only exclusion holds the derived CB target against revocation", () => {
+  const input = source([
+    railsUser(CLEAN_ID, "clean-epoch@example.test"),
+    purchase("held-fixture", CLEAN_ID, AFTER),
+  ]);
+  const original = analyze(input, snapshot(), Date.parse(NOW));
+  const applied = simulateApply(snapshot(), original.plan.ops, NOW);
+  assert.equal(applied.entitlements.length, 1);
+  const remaining = source([railsUser(CLEAN_ID, "clean-epoch@example.test")]);
+  const held = analyze(remaining, applied, Date.parse(NOW), {
+    excludedRailsUserIds: new Set([CLEAN_ID]),
+    excludedCbUserIds: new Set(),
+    erasureOpaqueId: reference,
+  });
+  assert.equal(
+    held.plan.ops.some(
+      (op) => op.kind === "entitlement_revoke" || op.kind === "entitlement_expire",
+    ),
+    false,
+  );
+  assert.deepEqual(simulateApply(applied, held.plan.ops, NOW).entitlements, applied.entitlements);
+});
+
+// A bounded caller inventory, not a new runtime scanner. Native canary/top-up
+// tests separately execute apply/resume/rollback; the cloud rehearsal is never
+// invoked by this local source-contract test.
+function callsIn(file: string, name: string) {
+  const ast = ts.createSourceFile(
+    file,
+    readFileSync(new URL(file, import.meta.url), "utf8"),
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  const calls: ts.CallExpression[] = [];
+  const visit = (node: ts.Node) => {
+    if (ts.isCallExpression(node)) {
+      const expression = node.expression;
+      const called = ts.isIdentifier(expression)
+        ? expression.text
+        : ts.isPropertyAccessExpression(expression)
+          ? expression.name.text
+          : "";
+      if (called === name) calls.push(node);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(ast);
+  return calls;
+}
+for (const file of [
+  "access-delta-run.ts",
+  "access-delta-fixture-proof.ts",
+  "access-delta.test.ts",
+]) {
+  void test(`direct delta caller ${file} explicitly supplies the frozen source map`, () => {
+    const required: undefined extends ApplyOptions["sourceEmailsByRailsId"] ? false : true = true;
+    assert.equal(required, true);
+    const calls = callsIn(file, "applyDeltaOps");
+    assert.equal(calls.length, 1);
+    for (const call of calls) {
+      const options = call.arguments[3];
+      assert.ok(options && ts.isObjectLiteralExpression(options));
+      assert.ok(
+        options.properties.some(
+          (property) =>
+            ts.isPropertyAssignment(property) &&
+            ts.isIdentifier(property.name) &&
+            property.name.text === "sourceEmailsByRailsId",
+        ),
+      );
+    }
+  });
+}
+void test("CLI apply/resume/canary routes through the guarded applyAndVerify seam", () => {
+  assert.equal(callsIn("access-delta.ts", "applyAndVerify").length, 1);
+  assert.equal(callsIn("access-delta.ts", "applyDeltaOps").length, 0);
+});
+for (const [file, callee] of [
+  ["access-delta-rollback.ts", "rollbackRows"],
+  ["access-delta-mutation.ts", "partitionBackingGrants"],
+] as const) {
+  void test(`${file} is not an unguarded personal-grant delta caller`, () => {
+    assert.equal(callsIn(file, "applyDeltaOps").length, 0);
+    // Mutation invokes its pure assertion in a child source string. Rollback
+    // invokes its own reviewed-preimage path, not positive delta grant ops.
+    if (callee === "rollbackRows") assert.equal(callsIn(file, callee).length, 1);
+  });
+}
 
 void test("target creation proof is immutable and an update never backfills an unproved target", async () => {
   const input = source([

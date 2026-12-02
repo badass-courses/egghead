@@ -1,7 +1,4 @@
-import {
-	assertPaidOrderKey,
-	type SuppressionCheck,
-} from '@egghead/core/erasure-suppression'
+import { type SuppressionCheck } from '@egghead/core/erasure-suppression'
 import {
 	ERASURE_PAID_ORDER_PARKED,
 	ErasureSentinelRefusal,
@@ -29,14 +26,29 @@ export const PARKED_PAID_ORDER = ERASURE_PAID_ORDER_PARKED
 export function assertErasureWorkflowIds(
 	functions: readonly { config: { id: string } }[],
 ) {
-	for (const id of [
+	const mismatches = [
 		'stripe-checkout-session-completed',
 		'stripe-invoice-payment-succeeded',
 		'send-post-purchase-email',
-	]) {
-		if (functions.filter((entry) => entry.config.id === id).length !== 1)
-			throw new Error(`Erasure workflow registry requires exactly one ${id}`)
+	].filter(
+		(id) =>
+			functions.filter(
+				(entry) => entry.config.id === id || entry.config.id.endsWith(`-${id}`),
+			).length !== 1,
+	)
+	if (mismatches.length > 0) {
+		// Registration must stay live even after SDK identifier changes. Alarm
+		// without throwing at module load or silently dropping a workflow.
+		console.error(
+			JSON.stringify({
+				event: 'support_fault',
+				code: 'erasure_workflow_registry_mismatch',
+				count: mismatches.length,
+			}),
+		)
+		return false
 	}
+	return true
 }
 
 const eventReference = z.object({
@@ -221,7 +233,13 @@ export function parkPaidOrder(
 		| 'source_creation_unproved',
 	fault?: ErasureSentinelSupportFault,
 ): never {
-	const stripeEventId = requirePaidOrderOrigin(scope)
+	// Native Stripe handlers require provenance before executing. The shared
+	// purchase-mail boundary also accepts non-Stripe envelopes; an actual
+	// privacy refusal must not be mislabelled as missing paid origin.
+	const reference = eventReference.safeParse(scope.event.data)
+	const stripeEventId = reference.success
+		? (reference.data.stripeEvent?.id ?? reference.data.stripeEventId ?? null)
+		: null
 	console.error(
 		JSON.stringify({
 			...fault,
@@ -249,7 +267,10 @@ export function terminalIdentityOperation<Args extends unknown[], Result>(
 		} catch (error) {
 			const reason = erasureIdentityRefusalReason(error)
 			if (!reason) throw error
-			if (reason === 'configuration') assertPaidOrderKey(undefined)
+			if (reason === 'configuration')
+				throw new Error('erasure_identity_configuration_missing', {
+					cause: error,
+				})
 			throw new NonRetriableError(new ErasureIdentityRefusal(reason).message, {
 				cause: error,
 			})

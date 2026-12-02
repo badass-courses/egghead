@@ -2,17 +2,9 @@
 
 This is the standalone Egghead CourseBuilder integration app for the Rails-exit migration.
 
-Canonical repo:
+Canonical repository: `badass-courses/egghead`.
 
-```txt
-/Users/joel/Code/badass-courses/egghead
-```
-
-During migration work it is mirrored into:
-
-```txt
-/Users/joel/Code/skillrecordings/migrate-egghead/egghead
-```
+During migration work it is mirrored into the migration reference checkout's `egghead/` directory.
 
 Runtime boundaries:
 
@@ -38,12 +30,12 @@ See [the erasure runbook](docs/runbooks/erasure-suppression.md) before enabling 
 - Web Auth.js Postmark requested links use a named adapter and sender. Standard-mode missing-key operation is existing-user-only, including the verified callback/session. New-user and OAuth creation are refused; startup raises an alarm. Explicit beta auth remains stricter and requires the key.
 - Builder Auth.js currently registers Egghead OAuth only. Its named requested-link adapter and SMTP provider are tested together through full Auth.js flows; this change installs no public SMTP provider or route.
 - Web registers no published generic SDK mail workflow or generic email provider. Its generic `sendEmail` is an all-tombstone fence; an additional callback may restrict but never permit.
-- Builder replaces the published `send-post-purchase-email` registration with its owned send-step guard. It returns a logged `skipped` outcome before calling the SDK for a tombstone or missing key. Its installed OAuth-only auth configuration supplies no purchase-mail provider, so clean recipients remain skipped as provider-unavailable; no provider is installed here. Signup/instructor-invitation utilities recheck the same fence in the send step; auto-newsletter registration stays off.
-- Registered checkout/invoice creation workflows acknowledge missing-key refusal before calling the SDK. Configured privacy refusals are non-retryable inside the actual identity step and become a logged skip after SDK error replay; unrelated provider faults still propagate.
+- Builder replaces the published `send-post-purchase-email` registration with its owned send-step guard. Missing keys retry; active tombstones and erased sentinel identities fail parked, never fulfilled. Transactional purchase mail honors an existing lift and does not demand Stripe provenance from non-Stripe purchase events. Its installed OAuth-only auth configuration supplies no purchase-mail provider, so eligible recipients get a logged provider-unavailable skip; no provider is installed here. Signup/instructor-invitation utilities retain their all-tombstone send fence; auto-newsletter registration stays off.
+- Registered Stripe checkout/invoice creation workflows require the key and actual event/run provenance before SDK work. Missing configuration is retryable; privacy refusal fails non-retryably even after SDK error replay or a partial write. Original signed object creation, strictly after the applicable lift, is required for replay. Unrelated provider faults still propagate.
 - Other generic published SDK entry points remain fail-closed and unapproved. A no-op verification-token result is **not** a safe skip: the published sender ignores that result and continues to transport. Do not add a provider/entry point without an owned pre-send guard and tests. A typed SDK suppression-skip capability is a separate future change.
 - Before deployment, verify the unchanged suppression key is set in each approved production web, beta-auth and builder-beta scope. Preview/development scopes without the key remain unapproved for sign-in and writes. Local Docker commerce holds synthetic data and uses a **synthetic test key only**, never the custody key.
 
-Lifted identities are excluded from access import and counted by source and target identity suffixes. An existing granting seat can otherwise receive imported access indirectly, so its shared organization/subscription scope is held unchanged too. Receipts show org suffixes and the number of clean members deferred. A non-empty shared hold fails the named `erasure_org_holds` gate until a reviewer accepts its scope digest with `--accept-erasure-org-holds`; that value is recorded in the plan and must match on apply/resume. Acceptance permits the rest of the run, not writes to the held scope. No seats are cleared or individual grants synthesized. Active tombstones retain whole-run refusal. No account lift is marketing consent, import authority or permission to remove a tombstone.
+Lifted identities import only original records proved strictly newer than the lift on both source and target sides. Old User profiles are matching evidence, not account creation/link/update authority; fresh grants without an existing identity remain counted `pending_identity`. Existing unproved targets and affected shared organization/subscription scopes stay unchanged. Receipts use keyed opaque references and count clean members deferred, never person or organization suffixes. A non-empty shared hold fails the named `erasure_org_holds` gate until a reviewer accepts its scope digest with `--accept-erasure-org-holds`; that value is recorded in the plan and must match on apply/resume. Acceptance permits the rest of the run, not writes to the held scope. No seats are cleared or individual grants synthesized. Active tombstones retain whole-run refusal. No account lift is marketing consent, import authority or permission to remove a tombstone.
 
 ## Stripe subscriptions
 

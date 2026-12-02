@@ -642,7 +642,20 @@ async function skipLiftedOp(
     const planned = plannedEmails.get(userId);
     if (planned) emails.push(planned);
     const row = await readUser(writer, userId);
-    if (!row) throw new Error("Access target identity changed; replan before writing");
+    if (!row) {
+      // A late lift can hold a planned profile create. Its following grants
+      // remain pending, including on resume; a fresh grant cannot create it.
+      if (planned) {
+        await inspect(emails, [undefined]);
+        if (liftedMatches > 0) {
+          console.info(
+            "erasure_suppression: lifted_import_op_skipped count=1 reason=lifted_pending",
+          );
+          return true;
+        }
+      }
+      throw new Error("Access target identity changed; replan before writing");
+    }
     emails.push(row.email);
   }
   await inspect(emails, dates);
@@ -851,7 +864,7 @@ export interface BatchTiming {
 
 export interface ApplyOptions {
   readonly batchSize: number;
-  readonly sourceEmailsByRailsId?: ReadonlyMap<string, string>;
+  readonly sourceEmailsByRailsId: ReadonlyMap<string, string>;
   readonly undoRows?: readonly UndoRow[];
   /** Called after each committed batch, before the cursor is saved. */
   readonly onBatch?: (timing: BatchTiming) => void;
@@ -897,13 +910,7 @@ async function applyBatches(
       (row) => journal.find((saved) => saved.table === row.table && saved.id === row.id) ?? row,
     );
     await checkUndoBaseline(transaction, previous);
-    await writeInOrder(
-      transaction,
-      batch,
-      now,
-      plannedEmails,
-      options.sourceEmailsByRailsId ?? new Map(),
-    );
+    await writeInOrder(transaction, batch, now, plannedEmails, options.sourceEmailsByRailsId);
     const stamped = await stampUndo(transaction, previous);
     journal = [
       ...journal.filter(

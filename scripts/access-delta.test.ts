@@ -14,7 +14,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/pr
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { after, before, describe, test } from "node:test";
+import { after, before, describe, mock, test } from "node:test";
 
 import {
   EGGHEAD_RAILS_APPLICATION_IDS,
@@ -37,6 +37,7 @@ import {
   databaseUserSha256,
   newCursor,
   parsePlan,
+  parseCursor,
   planSha256,
   serializePlan,
   type ApplyCursor,
@@ -3060,6 +3061,47 @@ void describe(
       assert.equal(result.verifyAnalysis.liftedErasureExclusions.count, 1);
     });
 
+    void test("a late lift holds a new profile and its following grants as lifted_pending without aborting", async () => {
+      await resetToJuly();
+      const analysis = await run.analyzeDatabase(db, railsExport, NOW_MS, SMALL);
+      const create = analysis.plan.ops.find((op) => op.kind === "user_create");
+      assert.ok(create && create.kind === "user_create");
+      assert.ok(
+        analysis.plan.ops.some(
+          (op) => "entitlement" in op && op.entitlement.userId === create.user.id,
+        ),
+      );
+      const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+      assert.ok(key);
+      await query(
+        "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt) VALUES (?, ?, ?)",
+        [await suppressionHmac(create.user.email, key), "fixture", new Date(NOW_MS)],
+      );
+      const messages = mock.method(console, "info", () => undefined);
+      try {
+        const result = await applyAll(analysis.plan.ops, cursorFor(analysis.plan.ops), {
+          batchSize: 1,
+        });
+        assert.equal(result.cursor.complete, true);
+        assert.equal(
+          (await query("SELECT id FROM egghead_User WHERE id = ?", [create.user.id])).length,
+          0,
+        );
+        assert.equal(
+          (await query("SELECT id FROM egghead_Entitlement WHERE userId = ?", [create.user.id]))
+            .length,
+          0,
+        );
+        assert.ok(
+          messages.mock.calls.some((call) =>
+            String(call.arguments[0]).includes("reason=lifted_pending"),
+          ),
+        );
+      } finally {
+        messages.mock.restore();
+      }
+    });
+
     void test("dry run reads July state through the adapter and plans the matrix without writing", async () => {
       await resetToJuly();
       const countBefore = await query(
@@ -4019,11 +4061,12 @@ void describe(
       }
     });
 
-    void test("top-up: CLI canary apply, guarded rollback, and apply again", async () => {
+    void test("real-clock v8 CLI canary apply/resume, top-up rollback and reapply", async () => {
       await resetToJuly();
       const dir = await mkdtemp(path.join(tmpdir(), "access-delta-canary-"));
       const beforeCanary = await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
       try {
+        const started = Date.now();
         const file = await writeExportIn(dir, "rails.jsonl", novemberData(), 0);
         const onlyFile = path.join(dir, "only.txt");
         await writeFile(onlyFile, "121\n");
@@ -4032,14 +4075,42 @@ void describe(
         assert.equal(dry.code, 0, dry.stderr);
         const sha = await planShaIn(out);
         const plan = parsePlan(await readFile(path.join(out, "plan.json"), "utf8"));
+        assert.equal(plan.format, "egghead-access-delta-plan/v8");
+        assert.ok(plan.analysisNowMs >= started && plan.analysisNowMs <= Date.now());
         assert.equal(plan.ops.length, 2);
         const changedFile = path.join(dir, "changed.txt");
         await writeFile(changedFile, "122\n");
         const refused = await apply(file, out, ["--expect-plan", sha, "--only-users", changedFile]);
         assert.equal(refused.code, 1);
         assert.match(refused.stderr, /only-users differs/);
-        const applied = await apply(file, out, ["--expect-plan", sha, "--only-users", onlyFile]);
-        assert.equal(applied.code, 0, applied.stderr);
+        const applied = await apply(file, out, [
+          "--expect-plan",
+          sha,
+          "--only-users",
+          onlyFile,
+          "--batch-size",
+          "1",
+          "--max-batches",
+          "1",
+        ]);
+        assert.equal(applied.code, 3, applied.stderr); // Explicit partial-run status, not failure or completion.
+        assert.equal(
+          parseCursor(await readFile(path.join(out, "cursor.json"), "utf8")).complete,
+          false,
+        );
+        const resumed = await resume(file, out, [
+          "--expect-plan",
+          sha,
+          "--only-users",
+          onlyFile,
+          "--batch-size",
+          "1",
+        ]);
+        assert.equal(resumed.code, 0, resumed.stderr);
+        assert.equal(
+          parseCursor(await readFile(path.join(out, "cursor.json"), "utf8")).complete,
+          true,
+        );
         const rollbackArgs = [
           "--plan",
           path.join(out, "plan.json"),

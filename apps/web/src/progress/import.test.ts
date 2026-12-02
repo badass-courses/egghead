@@ -1,4 +1,5 @@
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { z } from "zod";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -789,6 +790,27 @@ describe.skipIf(!testDatabaseUrl)(
       expect(byName.get("updatedAt")).toMatchObject({ COLUMN_TYPE: "datetime(3)", EXTRA: "" });
       expect(byName.get("completedAt")).toMatchObject({ COLUMN_TYPE: "datetime(3)" });
       expect(byName.has("organizationMembershipId")).toBe(true);
+    });
+
+    it("repeat views count one lesson and plan one insert with the latest eligible completion", async () => {
+      const receipt = await runProgressImport({
+        db,
+        apply: true,
+        source: memoryRailsProgressSource([
+          railsUser(106, "epsilon@example.test", [
+            lesson(1, "lesson-a", 14),
+            lesson(1, "lesson-a", 13),
+          ]),
+        ]),
+      });
+      expect(receipt.lessons).toMatchObject({ seen: 1, mappedByRailsId: 1 });
+      expect(receipt.rows).toMatchObject({ toInsert: 1, inserted: 1, collapsedDuplicates: 1 });
+      const rows = (await snapshot(db)).filter((row) => row.userId === "cb_epsilon");
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        resourceId: "lesson_a",
+        completedAt: "2024-01-14 12:00:00.000000",
+      });
     });
 
     it("dry run reports matches, gaps and planned rows without writing", async () => {
@@ -1677,6 +1699,50 @@ describe.skipIf(!testDatabaseUrl)(
     });
 
     describe.skipIf(!exportTestPgUrl)("Rails export SQL under psql", () => {
+      it("runs the complete access export and preserves original creation in all three backing branches", () => {
+        const pgUrl = assertLocalPgTestUrl(exportTestPgUrl ?? "");
+        // Session-owned temporary tables shadow the public progress fixture;
+        // no persistent Rails table is created, changed or removed here.
+        const fixture = `
+CREATE TEMP TABLE users (id bigint, email text, first_name text, last_name text, avatar_url text, confirmed_at timestamp, created_at timestamp, is_banned boolean, sign_in_count integer, authentication_token text, current_sign_in_at timestamp, last_sign_in_at timestamp, managed_subscription_id bigint);
+CREATE TEMP TABLE roles (id bigint, name text, resource_type text, resource_id bigint);
+CREATE TEMP TABLE users_roles (user_id bigint, role_id bigint);
+CREATE TEMP TABLE account_subscriptions (id bigint, account_id bigint, status text, quantity integer, current_period_start bigint, current_period_end bigint, cancel_at_period_end boolean, created_at timestamp, stripe_subscription_id text);
+CREATE TEMP TABLE accounts (id bigint, name text, slug text, guid text, stripe_customer_id text);
+CREATE TEMP TABLE account_users (id bigint, account_id bigint, user_id bigint, created_at timestamp);
+CREATE TEMP TABLE coupons (id bigint, conditions jsonb);
+CREATE TEMP TABLE sellable_purchases (id bigint, user_id bigint, sellable_type text, sellable_id bigint, purchase_state text, bulk boolean, expires_at timestamp, created_at timestamp, application_id bigint, coupon_id bigint);
+CREATE TEMP TABLE gifts (id bigint, user_id bigint, created_at timestamp, claimed_at timestamp, duration_months integer);
+CREATE TEMP TABLE managed_subscriptions (id bigint, subscription_id bigint, is_active boolean, created_at timestamp);
+CREATE TEMP TABLE subscriptions (id bigint, user_id bigint, created_at timestamp, "currentPeriodEnd" date, cancelled_on date, "willCancelAfterPeriod" boolean);
+INSERT INTO users (id, email, managed_subscription_id) VALUES (501, 'backing-fixture@example.test', 2);
+INSERT INTO roles VALUES (1, 'pro', NULL, NULL);
+INSERT INTO users_roles VALUES (501, 1);
+INSERT INTO gifts VALUES (1, 501, '2026-01-01 15:45:00.000001', NOW(), 12);
+INSERT INTO managed_subscriptions VALUES (2, 3, true, '2026-02-01 15:45:00.000002');
+INSERT INTO subscriptions VALUES (3, 501, '2026-03-01 15:45:00.000003', current_date + 1, NULL, false);
+`;
+        const accessSql = fileURLToPath(
+          new URL("../../../../scripts/sql/rails-access-export.sql", import.meta.url),
+        );
+        const output = psql(pgUrl, ["-q", "-v", "ON_ERROR_STOP=1", "-c", fixture, "-f", accessSql]);
+        const rows = output
+          .trim()
+          .split("\n")
+          .map((line) => z.object({ kind: z.string() }).passthrough().parse(JSON.parse(line)));
+        const backing = z
+          .array(z.object({ source: z.string(), createdAt: z.string() }))
+          .parse(rows.filter((row) => row.kind === "backing_grant"));
+        expect(new Map(backing.map((row) => [row.source, row.createdAt]))).toEqual(
+          new Map([
+            ["gift", "2026-01-01T15:45:00.000001"],
+            ["managed_subscription", "2026-02-01T15:45:00.000002"],
+            ["legacy_subscription", "2026-03-01T15:45:00.000003"],
+          ]),
+        );
+        expect(rows.at(-1)).toMatchObject({ kind: "manifest", counts: { backing_grant: 3 } });
+      });
+
       it("exports, chunks and counts the same rows, and imports them end to end", async () => {
         const pgUrl = assertLocalPgTestUrl(exportTestPgUrl ?? "");
         const dir = mkdtempSync(join(tmpdir(), "progress-export-"));
@@ -1727,7 +1793,10 @@ describe.skipIf(!testDatabaseUrl)(
           cutoff: "2024-06-01T00:00:00.000Z",
           active_users: 8,
           exported_users: lines.length,
-          lesson_completion_rows: EXPECTED_EXPORT.flatMap((user) => user.lessons).length,
+          lesson_completion_rows: EXPECTED_EXPORT.reduce(
+            (count, user) => count + new Set(user.lessons.map((row) => row.railsLessonId)).size,
+            0,
+          ),
           series_completion_rows: EXPECTED_EXPORT.flatMap((user) => user.series).length,
           playlist_completion_rows: 2,
           distinct_lessons: 3,

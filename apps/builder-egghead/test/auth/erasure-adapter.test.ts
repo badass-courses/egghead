@@ -7,7 +7,7 @@ import {
 	it,
 	vi,
 } from 'vitest'
-import mysql, { type Connection } from 'mysql2/promise'
+import mysql, { type Connection, type RowDataPacket } from 'mysql2/promise'
 import type { Transport } from 'nodemailer'
 import type { NextAuthConfig } from 'next-auth'
 import {
@@ -120,7 +120,7 @@ beforeAll(async () => {
 			!/^\/erasure_wiring(?:_[a-z0-9]+)?_test$/.test(url.pathname)
 		)
 			throw new Error('Only the owned loopback wiring fixture is permitted')
-		connection = await mysql.createConnection(rawUrl)
+		connection = await mysql.createConnection({ uri: rawUrl, timezone: 'Z' })
 		const [markers] = await connection.query(
 			'SELECT hmac FROM egghead_ErasureSuppression WHERE source = ?',
 			['wiring_fixture'],
@@ -233,8 +233,17 @@ it.each(['production', 'beta'])(
 	},
 )
 it('builder auth SQL fixture has equivalent own-schema columns, types, nullability and keys', async () => {
-	const builder = await import('@/db/schema')
-	const web = await import('../../../web/src/db/schema')
+	const builder = {
+		...(await import('@/db/schema')),
+		erasureSuppression: (await import('@/db/erasure-suppression'))
+			.erasureSuppression,
+	}
+	const web = {
+		...(await import('../../../web/src/db/schema')),
+		erasureSuppression: (
+			await import('../../../web/src/db/erasure-suppression')
+		).erasureSuppression,
+	}
 	const describe = (
 		columns: readonly {
 			name: string
@@ -258,6 +267,7 @@ it('builder auth SQL fixture has equivalent own-schema columns, types, nullabili
 		'verificationTokens',
 		'sessions',
 		'accounts',
+		'erasureSuppression',
 	] as const) {
 		const actual = describe(getTableConfig(builder[name]).columns)
 		const fixture = describe(getTableConfig(web[name]).columns)
@@ -279,6 +289,11 @@ it('builder auth SQL fixture has equivalent own-schema columns, types, nullabili
 			'userId',
 			'provider',
 			'providerAccountId',
+			'hmac',
+			'liftedAt',
+			'source',
+			'selfSignInRequestedAt',
+			'loadedAt',
 		].filter((column) => column in actual)) {
 			expect(fixture[column]).toEqual(actual[column])
 		}
@@ -324,6 +339,132 @@ it('real builder account lookups/finds permit a lifted returning buyer, never an
 		),
 	).toBe(true)
 })
+it.skipIf(!rawUrl)(
+	'native schema preserves email candidate collation and binary suppression digests',
+	async () => {
+		if (!connection) throw new Error('Native connection required')
+		const [rows] = await connection.query<
+			Array<
+				RowDataPacket & {
+					tableName: string
+					columnName: string
+					collation: string
+				}
+			>
+		>(
+			"SELECT TABLE_NAME AS tableName, COLUMN_NAME AS columnName, COLLATION_NAME AS collation FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND ((TABLE_NAME = 'egghead_User' AND COLUMN_NAME = 'email') OR (TABLE_NAME = 'egghead_ErasureSuppression' AND COLUMN_NAME = 'hmac'))",
+		)
+		const collations = new Map(
+			rows.map((row) => [row.tableName, row.collation]),
+		)
+		expect(collations.get('egghead_User')).toBe('utf8mb4_0900_ai_ci')
+		expect(collations.get('egghead_ErasureSuppression')).toBe('ascii_bin')
+		const builder = await import('@/db/erasure-suppression')
+		const web = await import('../../../web/src/db/erasure-suppression')
+		expect(
+			getTableConfig(builder.erasureSuppression).indexes.map(
+				(index) => index.config.name,
+			),
+		).toEqual(
+			getTableConfig(web.erasureSuppression).indexes.map(
+				(index) => index.config.name,
+			),
+		)
+	},
+)
+
+it.skipIf(!rawUrl)(
+	'published purchase verification permits a lifted buyer while generic tokens still refuse',
+	async () => {
+		await lift()
+		const { courseBuilderAdapter, createPurchaseEmailVerificationToken } =
+			await import('@/db')
+		const { createVerificationUrl, sendServerEmail } =
+			await import('@coursebuilder/email/send-server-email')
+		const provider = {
+			id: 'synthetic-purchase',
+			name: 'Synthetic purchase',
+			type: 'email' as const,
+			from: 'fixture@example.test',
+			maxAge: 600,
+		}
+		const options = {
+			email: EMAIL,
+			callbackUrl: 'https://example.test/welcome',
+			baseUrl: 'https://example.test',
+			emailProvider: provider,
+			authOptions: {
+				providers: [provider],
+				secret: 'synthetic-purchase-secret',
+			},
+		}
+		await expect(
+			createVerificationUrl({ ...options, adapter: courseBuilderAdapter }),
+		).rejects.toThrow()
+		await expect(
+			createVerificationUrl({
+				...options,
+				adapter: {
+					...courseBuilderAdapter,
+					createVerificationToken: createPurchaseEmailVerificationToken,
+				},
+			}),
+		).resolves.toMatchObject({ url: expect.any(String) })
+		vi.stubEnv('SKIP_EMAIL', 'false')
+		vi.stubEnv('POSTMARK_API_TOKEN', 'synthetic-purchase-postmark')
+		const delivery = vi
+			.spyOn(globalThis, 'fetch')
+			.mockResolvedValue(new Response('{}', { status: 200 }))
+		await expect(
+			sendServerEmail({
+				...options,
+				adapter: {
+					...courseBuilderAdapter,
+					createVerificationToken: createPurchaseEmailVerificationToken,
+				},
+				type: 'purchase',
+				html: async () => '<p>Synthetic purchase</p>',
+				text: async () => 'Synthetic purchase',
+			}),
+		).resolves.toBeUndefined()
+		expect(delivery).toHaveBeenCalledOnce()
+		expect(delivery).toHaveBeenCalledWith(
+			'https://api.postmarkapp.com/email',
+			expect.objectContaining({ method: 'POST' }),
+		)
+	},
+)
+
+it.skipIf(!rawUrl)(
+	'native UTC lift boundary preserves the exact hour and minute on a Pacific host',
+	async () => {
+		vi.stubEnv('TZ', 'America/Los_Angeles')
+		if (!connection) throw new Error('Native connection required')
+		const at = new Date('2026-11-01T15:45:00.000Z')
+		expect(at.getTimezoneOffset()).not.toBe(0)
+		await connection.execute(
+			'UPDATE egghead_ErasureSuppression SET liftedAt = ? WHERE hmac = ?',
+			[at, digest],
+		)
+		const [rows] = await connection.query<
+			Array<RowDataPacket & { at: string }>
+		>(
+			"SELECT DATE_FORMAT(liftedAt, '%Y-%m-%dT%H:%i:%s.000Z') AS at FROM egghead_ErasureSuppression WHERE hmac = ?",
+			[digest],
+		)
+		expect(rows[0]?.at).toBe(at.toISOString())
+		const { isSuppressedPaidIdentity } =
+			await import('@/coursebuilder/erasure-suppression')
+		expect(
+			await isSuppressedPaidIdentity(EMAIL, new Date(at.getTime() - 60_000)),
+		).toBe(true)
+		expect(await isSuppressedPaidIdentity(EMAIL, at)).toBe(true)
+		expect(
+			await isSuppressedPaidIdentity(EMAIL, new Date(at.getTime() + 60_000)),
+		).toBe(false)
+	},
+)
+
 it.each(['false', 'true'])(
 	'missing key refuses both account operations even when registration block=%s',
 	async (flag) => {
@@ -331,10 +472,10 @@ it.each(['false', 'true'])(
 		vi.stubEnv('EGGHEAD_ERASURE_BLOCK_REGISTRATION', flag)
 		vi.stubEnv('EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY', undefined)
 		await expect(courseBuilderAdapter.getUserByEmail?.(EMAIL)).rejects.toThrow(
-			'erasure_paid_order_configuration_missing',
+			'erasure_identity_configuration_missing',
 		)
 		await expect(courseBuilderAdapter.findOrCreateUser(EMAIL)).rejects.toThrow(
-			'erasure_paid_order_configuration_missing',
+			'erasure_identity_configuration_missing',
 		)
 		expect(driver.queries).toHaveLength(0)
 	},

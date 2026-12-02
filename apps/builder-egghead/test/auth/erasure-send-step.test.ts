@@ -41,6 +41,7 @@ vi.mock('@/inngest/inngest.server', () => ({
 	},
 }))
 vi.mock('@/db', () => ({
+	createPurchaseEmailVerificationToken: vi.fn(),
 	db: {
 		select: () => ({
 			from: () => ({
@@ -110,10 +111,11 @@ const step = {
 		return work()
 	},
 }
-it.each(['lifted', 'missing-key'])(
+it.each(['active', 'active-non-stripe', 'missing-key'])(
 	'actual post-purchase caller fails rather than completing as skipped: %s',
 	async (mode) => {
 		await import('@/inngest/functions/post-purchase-email')
+		boundary.lifted = false
 		if (mode === 'missing-key')
 			vi.stubEnv('EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY', undefined)
 		const ctx = {
@@ -121,7 +123,9 @@ it.each(['lifted', 'missing-key'])(
 			event: {
 				data: {
 					purchaseId: 'synthetic-purchase',
-					stripeEventId: 'evt_synthetic01',
+					...(mode === 'active-non-stripe'
+						? {}
+						: { stripeEventId: 'evt_synthetic01' }),
 				},
 			},
 			step,
@@ -142,7 +146,7 @@ it.each(['lifted', 'missing-key'])(
 				? 'erasure_paid_order_configuration_missing'
 				: 'erasure_parked_paid_order',
 		)
-		if (mode === 'lifted') {
+		if (mode !== 'missing-key') {
 			expect(boundary.steps).toContain('send customer email')
 			expect(console.error).toHaveBeenCalledWith(
 				JSON.stringify({
@@ -150,7 +154,8 @@ it.each(['lifted', 'missing-key'])(
 					code: 'erasure_parked_paid_order',
 					retryable: false,
 					name: 'erasure_parked_paid_order',
-					stripeEventId: 'evt_synthetic01',
+					stripeEventId:
+						mode === 'active-non-stripe' ? null : 'evt_synthetic01',
 					inngestRunId: 'synthetic-mail-run',
 					reason: 'mail_tombstone',
 				}),
@@ -161,37 +166,42 @@ it.each(['lifted', 'missing-key'])(
 		expect(boundary.sdk).not.toHaveBeenCalled()
 	},
 )
-it('actual post-purchase caller has a clean-recipient positive control', async () => {
-	await import('@/inngest/functions/post-purchase-email')
-	boundary.present = false
-	await expect(
-		invoke('send-post-purchase-email', {
-			runId: 'synthetic-clean-run',
-			event: {
-				data: {
-					purchaseId: 'synthetic-purchase',
-					stripeEventId: 'evt_synthetic03',
+it.each(['stripe', 'coupon', 'team', 'postEventPurchase', 'lifted'])(
+	'actual post-purchase caller sends normally for %s without demanding a Stripe-only origin',
+	async (origin) => {
+		await import('@/inngest/functions/post-purchase-email')
+		boundary.present = origin === 'lifted'
+		await expect(
+			invoke('send-post-purchase-email', {
+				runId: 'synthetic-clean-run',
+				event: {
+					data: {
+						purchaseId: 'synthetic-purchase',
+						...(origin === 'stripe'
+							? { stripeEventId: 'evt_synthetic03' }
+							: {}),
+					},
 				},
-			},
-			step,
-			db: {
-				getPurchase: async () => ({
-					id: 'synthetic-purchase',
-					userId: 'synthetic-user',
-					fields: {},
+				step,
+				db: {
+					getPurchase: async () => ({
+						id: 'synthetic-purchase',
+						userId: 'synthetic-user',
+						fields: {},
+					}),
+					getUserById: async () => ({ id: 'synthetic-user', email: EMAIL }),
+				},
+				siteRootUrl: 'https://example.test',
+				getAuthConfig: () => ({
+					providers: [
+						{ id: 'synthetic', name: 'Synthetic test provider', type: 'email' },
+					],
 				}),
-				getUserById: async () => ({ id: 'synthetic-user', email: EMAIL }),
-			},
-			siteRootUrl: 'https://example.test',
-			getAuthConfig: () => ({
-				providers: [
-					{ id: 'synthetic', name: 'Synthetic test provider', type: 'email' },
-				],
 			}),
-		}),
-	).resolves.toEqual({ status: 'sent' })
-	expect(boundary.sdk).toHaveBeenCalledOnce()
-})
+		).resolves.toEqual({ status: 'sent' })
+		expect(boundary.sdk).toHaveBeenCalledOnce()
+	},
+)
 it('actual installed OAuth-only config does not gain a purchase email provider', async () => {
 	await import('@/inngest/functions/post-purchase-email')
 	boundary.present = false
@@ -216,7 +226,10 @@ it('actual installed OAuth-only config does not gain a purchase email provider',
 			siteRootUrl: 'https://example.test',
 			getAuthConfig: () => ({ providers: [{ id: 'egghead', type: 'oauth' }] }),
 		}),
-	).rejects.toThrow('erasure_purchase_email_provider_missing')
+	).resolves.toEqual({ status: 'skipped', reason: 'email_provider_missing' })
+	expect(console.info).toHaveBeenCalledWith(
+		'purchase_email_skipped reason=email_provider_missing',
+	)
 	expect(boundary.sdk).not.toHaveBeenCalled()
 })
 it('real invitation send step rechecks a late lifted tombstone before the provider', async () => {
@@ -396,12 +409,15 @@ it('paid checkout/invoice envelope preserves SDK step id and payload while addin
 	expect(original.data).not.toHaveProperty('stripeEventId')
 })
 it.each([{ checkoutSessionId: 'cs_legacy01' }, { invoiceId: 'in_legacy01' }])(
-	'a legacy purchase-mail child without Stripe provenance fails, logging only its durable Stripe reference: %j',
+	'a purchase-mail child with legacy references follows the ordinary provider-unavailable path: %j',
 	async (reference) => {
 		await import('@/inngest/functions/post-purchase-email')
 		boundary.present = false
-		const getUserById = vi.fn()
-		const failure = await invoke('send-post-purchase-email', {
+		const getUserById = vi.fn(async () => ({
+			id: 'synthetic-user',
+			email: EMAIL,
+		}))
+		const outcome = await invoke('send-post-purchase-email', {
 			event: {
 				id: 'synthetic-legacy-event',
 				data: { purchaseId: 'synthetic-purchase', ...reference },
@@ -412,24 +428,16 @@ it.each([{ checkoutSessionId: 'cs_legacy01' }, { invoiceId: 'in_legacy01' }])(
 				getPurchase: async () => ({ userId: 'synthetic-user', fields: {} }),
 				getUserById,
 			},
-		}).catch((error: unknown) => error)
-		expect(failure).toBeInstanceOf(NonRetriableError)
-		expect(failure).toMatchObject({
-			message: 'erasure_paid_order_origin_missing',
+			siteRootUrl: 'https://example.test',
+			getAuthConfig: () => ({ providers: [] }),
 		})
-		expect(getUserById).not.toHaveBeenCalled()
+		expect(outcome).toEqual({
+			status: 'skipped',
+			reason: 'email_provider_missing',
+		})
+		expect(getUserById).toHaveBeenCalledWith('synthetic-user')
 		expect(boundary.sdk).not.toHaveBeenCalled()
-		expect(console.error).toHaveBeenCalledWith(
-			JSON.stringify({
-				name: 'erasure_paid_order_origin_missing',
-				inngestRunId: 'synthetic-legacy-run',
-				inngestEventId: 'synthetic-legacy-event',
-				checkoutSessionId:
-					'checkoutSessionId' in reference ? reference.checkoutSessionId : null,
-				invoiceId: 'invoiceId' in reference ? reference.invoiceId : null,
-				reason: 'stripe_event_or_run_provenance_missing',
-			}),
-		)
+		expect(console.error).not.toHaveBeenCalled()
 	},
 )
 it('paid work without a real run reference parks as missing origin before its handler', async () => {
@@ -444,7 +452,7 @@ it('paid work without a real run reference parks as missing origin before its ha
 	expect(handler).not.toHaveBeenCalled()
 })
 
-it('a key disappearing inside the actual identity step remains retryable', async () => {
+it('a missing key on non-paid identity work has its own retryable error code', async () => {
 	const { terminalIdentityOperation } =
 		await import('@/coursebuilder/erasure-workflow')
 	const operation = terminalIdentityOperation(async () => {
@@ -454,7 +462,7 @@ it('a key disappearing inside the actual identity step remains retryable', async
 	expect(failure).toBeInstanceOf(Error)
 	expect(failure).not.toBeInstanceOf(NonRetriableError)
 	expect(failure).toMatchObject({
-		message: 'erasure_paid_order_configuration_missing',
+		message: 'erasure_identity_configuration_missing',
 	})
 })
 

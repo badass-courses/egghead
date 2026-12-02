@@ -1,18 +1,18 @@
-import { isSuppressedRecipient } from '@/coursebuilder/erasure-suppression'
+import { isPurchaseEmailSuppressed } from '@/coursebuilder/erasure-suppression'
 import { inngest } from '@/inngest/inngest.server'
+import { createPurchaseEmailVerificationToken } from '@/db'
 import { NEW_PURCHASE_CREATED_EVENT } from '@coursebuilder/core/events/commerce'
 import { sendServerEmail } from '@coursebuilder/email/send-server-email'
 import {
 	assertPaidOrderConfiguration,
 	assertPaidOrderNotSentinel,
 	parkPaidOrder,
-	requirePaidOrderOrigin,
 } from '@/coursebuilder/erasure-workflow'
 
-/** Preserve the published id/event/steps. Paid mail is never completed as a
- * privacy/configuration skip: missing key retries, privacy refusal parks a
- * FAILED run for a reviewed decision/replay. Backfill remains intentionally
- * non-delivering, as in the installed SDK. No provider is added here.
+/** Preserve the published id/event/steps. Missing key retries; an actual
+ * erasure/sentinel refusal parks a FAILED run. Backfill, absent identities and
+ * absent mail providers remain logged non-delivering outcomes. No provider or
+ * Stripe-only origin requirement is added to this shared purchase-event path.
  */
 
 export const postPurchaseEmail = inngest.createFunction(
@@ -28,14 +28,16 @@ export const postPurchaseEmail = inngest.createFunction(
 		const purchase = await step.run('Load Purchase', () =>
 			db.getPurchase(event.data.purchaseId),
 		)
-		if (!purchase?.userId) parkPaidOrder(context, 'missing_identity')
+		if (!purchase?.userId) {
+			console.info('purchase_email_skipped reason=missing_identity')
+			return { status: 'skipped', reason: 'missing_identity' }
+		}
 		if (purchase.fields?.backfill === true)
 			return {
 				status: 'skipped',
 				reason: 'backfill_purchase',
 				purchaseId: purchase.id,
 			}
-		requirePaidOrderOrigin(context)
 		await assertPaidOrderNotSentinel(context, purchase.userId)
 		const userId = purchase.userId
 		const user = await step.run('Load User', async () => {
@@ -43,13 +45,16 @@ export const postPurchaseEmail = inngest.createFunction(
 			await assertPaidOrderNotSentinel(context, stored)
 			return stored
 		})
-		if (!user) parkPaidOrder(context, 'missing_identity')
+		if (!user?.email) {
+			console.info('purchase_email_skipped reason=missing_identity')
+			return { status: 'skipped', reason: 'missing_identity' }
+		}
 		return step.run('send customer email', async () => {
 			const assertPermission = async () => {
 				assertPaidOrderConfiguration(context)
 				await assertPaidOrderNotSentinel(context, user)
 				if (!user.email) parkPaidOrder(context, 'missing_identity')
-				const suppressed = await isSuppressedRecipient(user.email)
+				const suppressed = await isPurchaseEmailSuppressed(user.email)
 				assertPaidOrderConfiguration(context)
 				if (suppressed) parkPaidOrder(context, 'mail_tombstone')
 			}
@@ -66,8 +71,10 @@ export const postPurchaseEmail = inngest.createFunction(
 				!emailProvider ||
 				typeof emailProvider === 'function' ||
 				emailProvider.type !== 'email'
-			)
-				throw new Error('erasure_purchase_email_provider_missing')
+			) {
+				console.info('purchase_email_skipped reason=email_provider_missing')
+				return { status: 'skipped', reason: 'email_provider_missing' }
+			}
 			try {
 				await sendServerEmail({
 					email: user.email ?? '',
@@ -75,7 +82,10 @@ export const postPurchaseEmail = inngest.createFunction(
 					baseUrl: siteRootUrl,
 					authOptions,
 					emailProvider,
-					adapter: db,
+					adapter: {
+						...db,
+						createVerificationToken: createPurchaseEmailVerificationToken,
+					},
 					merchantChargeId: purchase.merchantChargeId,
 					type: 'purchase',
 				})

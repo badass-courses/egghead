@@ -537,7 +537,18 @@ function candidatesForUser(input: {
   const completedAtFor = (completedAt: Date | null) =>
     completedAt ?? user.lastActiveAt ?? input.fallbackCompletedAt;
 
+  // The export retains each view's original creation for the privacy filter.
+  // After that filter, count and plan each lesson once, keeping its latest
+  // eligible completion. Different Rails lessons may still alias one CB row;
+  // collapseCandidates handles that separate resource-level collision.
+  const lessons = new Map<number, RailsUserProgress["lessons"][number]>();
   for (const lesson of user.lessons) {
+    const previous = lessons.get(lesson.railsLessonId);
+    if (previous) receipt.rows.collapsedDuplicates += 1;
+    if (!previous || completedAtFor(lesson.completedAt) > completedAtFor(previous.completedAt))
+      lessons.set(lesson.railsLessonId, lesson);
+  }
+  for (const lesson of lessons.values()) {
     receipt.lessons.seen += 1;
     let resourceId = catalog.lessonByRailsId.get(lesson.railsLessonId);
     if (resourceId) {

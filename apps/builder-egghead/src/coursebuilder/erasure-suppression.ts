@@ -42,5 +42,7 @@ export const isSuppressedRecipient = recipientCheck('marketing')
  */
 export const isSuppressedPaidIdentity = recipientCheck('import')
 
-/** Only the SMTP requested-sign-in-link provider uses account-lift permission. */
+/** Requested sign-in links and transactional purchase mail honor account lifts.
+ * Generic marketing/lifecycle senders above still refuse all tombstones. */
 export const isSignInSuppressed = recipientCheck('send')
+export const isPurchaseEmailSuppressed = recipientCheck('send')

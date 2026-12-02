@@ -2123,7 +2123,7 @@ export function computeDeltaPlan(
     snapshot.users
       .filter(
         (user) =>
-          options.excludedCbUserIds?.has(user.id) ||
+          whollyExcludedCbIds.has(user.id) ||
           (user.legacyRailsUserId !== null && heldRailsUserIds.has(user.legacyRailsUserId)),
       )
       .map((user) => user.id),

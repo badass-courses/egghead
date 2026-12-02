@@ -9,8 +9,10 @@
 -- Takes the export's parameters (active_window, active_since, after_user_id,
 -- through_user_id) and repeats its CTEs, so for the same parameters:
 --   exported_users          = lines in the export
---   lesson_completion_rows  = lesson entries across those lines
---   series_completion_rows  = series entries across those lines
+--   lesson_completion_rows  = distinct user/lesson pairs across those lines
+--   series_completion_rows  = distinct user/series pairs across those lines
+-- The export retains repeat views for original-creation checks. Sizing counts
+-- logical lessons, not views; the importer collapses eligible views before planning.
 -- Pass the same active_since as the export so both use one cutoff. Keep the
 -- CTEs below in step with the export; the importer's end-to-end test runs both
 -- files and compares them.
@@ -84,7 +86,7 @@ active_users AS (
     )
 ),
 completed_lessons AS (
-  SELECT lv.user_id, l.id AS lesson_id
+  SELECT DISTINCT lv.user_id, l.id AS lesson_id
   FROM lesson_views lv
   JOIN active_users au ON au.id = lv.user_id
   JOIN lessons l
@@ -93,7 +95,7 @@ completed_lessons AS (
   WHERE lv.did_complete
 ),
 completed_series AS (
-  SELECT
+  SELECT DISTINCT
     sp.user_id,
     CASE WHEN sp.progressable_type = 'Playlist' THEN sp.progressable_id END AS playlist_id,
     CASE

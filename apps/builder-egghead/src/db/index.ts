@@ -117,6 +117,17 @@ const requestedLookup = requestedEmailLookup({
 		(await courseBuilderAdapter.getUserByEmail?.(email)) ?? null,
 })
 const requestedPermission = suppressionCheck('send')
+/** Transactional purchase mail only. Generic SDK tokens above still refuse
+ * every tombstone. This strict (never quiet) token boundary honors a lift and
+ * independently checks the stored SDK/NFC target before persistence. */
+export const createPurchaseEmailVerificationToken = guardVerificationToken(
+	async (email) => {
+		if (await requestedPermission(email)) return true
+		const target = await existing(email)
+		return target ? requestedPermission(target.email) : false
+	},
+	createToken,
+)
 /** Auth.js requested links only; SDK/commerce retain courseBuilderAdapter. */
 export const requestedSignInAdapter = {
 	...courseBuilderAdapter,

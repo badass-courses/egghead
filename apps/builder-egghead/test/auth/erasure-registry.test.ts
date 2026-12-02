@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { NonRetriableError, StepError, serializeError } from 'inngest'
+import { Inngest, NonRetriableError, StepError, serializeError } from 'inngest'
 import { suppressionHmac } from '@egghead/core/erasure-suppression'
 import { userSchema } from '@coursebuilder/core/schemas/user-schema'
 import { checkoutSessionCompletedEvent } from '@coursebuilder/core/schemas/stripe/checkout-session-completed'
@@ -272,18 +272,41 @@ it.each(['checkout', 'invoice'])(
 	},
 )
 
-it('registry refuses missing or duplicate required SDK ids instead of silently missing a guard', () => {
-	expect(() =>
+it('real Inngest function ids, including app-prefixed ids, keep registration live', () => {
+	const client = new Inngest({ id: 'synthetic-registry' })
+	const functions = courseBuilderCoreFunctions.map((entry) =>
+		client.createFunction(
+			{ id: entry.config.id },
+			{ event: 'synthetic/registry-id' },
+			async () => null,
+		),
+	)
+	for (const prefix of [undefined, 'synthetic-registry']) {
+		expect(
+			assertErasureWorkflowIds(
+				functions.map((fn) => ({ config: { id: fn.id(prefix) } })),
+			),
+		).toBe(true)
+	}
+})
+
+it('registry alarms on missing or duplicate SDK ids without taking the route down', () => {
+	const alarm = vi.spyOn(console, 'error').mockImplementation(() => {})
+	expect(
 		assertErasureWorkflowIds(
 			courseBuilderCoreFunctions.filter(
 				(fn) => fn.config.id !== 'stripe-invoice-payment-succeeded',
 			),
 		),
-	).toThrow('requires exactly one stripe-invoice-payment-succeeded')
-	expect(() =>
+	).toBe(false)
+	expect(
 		assertErasureWorkflowIds([
 			...courseBuilderCoreFunctions,
 			...courseBuilderCoreFunctions,
 		]),
-	).toThrow('requires exactly one')
+	).toBe(false)
+	expect(alarm).toHaveBeenCalledTimes(2)
+	expect(JSON.stringify(alarm.mock.calls)).toContain(
+		'erasure_workflow_registry_mismatch',
+	)
 })
