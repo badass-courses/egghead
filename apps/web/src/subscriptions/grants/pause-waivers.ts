@@ -5,8 +5,8 @@ import { z } from "zod";
 // one-period caps, not a date window or a general permission to accept voids.
 // Keep customer-specific manifest data private; only its digest belongs here.
 export const APPROVED_PAUSE_WAIVERS_SHA256 =
-  "6d34976d1df00ae14677f286c21482d234d298b292782d591012b7decd710422";
-export const APPROVED_PAUSE_WAIVER_COUNT = 47;
+  "e7e0f4bdf68a7246b41d5cfb23ccc8dd74dfd35bb875df1586ac0fadbd098906";
+export const APPROVED_PAUSE_WAIVER_COUNT = 49;
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const manifestSchema = z
   .object({

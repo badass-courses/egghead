@@ -77,6 +77,8 @@ import {
 } from "./access-delta-run";
 
 const NOW_MS = Date.parse(NOW_ISO);
+const EXPORT_ANCHOR_ISO = "2026-11-19T11:00:00.000Z";
+const EXPORT_ANCHOR_MS = Date.parse(EXPORT_ANCHOR_ISO);
 
 /** The fixture's held stale legacy subscription (7704, user 123). */
 const FIXTURE_STALE_LEGACY_SHA = railsIdListSha256(["7704"]);
@@ -185,7 +187,7 @@ const EXPECTED_CLASSES = {
 const EXPECTED_TOTAL = 34;
 
 /** Export text for these data lines, with a manifest counted from them. */
-function exportText(lines: readonly string[], exportedAt = "2026-11-19T11:00:00.000Z") {
+function exportText(lines: readonly string[], exportedAt = EXPORT_ANCHOR_ISO) {
   const counts: Record<string, number> = {
     user: 0,
     role_grant: 0,
@@ -264,10 +266,52 @@ function learnerLines(railsUserId: string, email: string, sellableId: string) {
   ];
 }
 
-/** Write an export whose exportedAt is `ageMs` before now. */
-async function writeExportIn(dir: string, name: string, lines: readonly string[], ageMs: number) {
+/** Move every fixture date, including nested member dates, with the export clock. */
+function shiftFixtureDates(lines: readonly string[], exportedAtMs: number) {
+  const offsetMs = exportedAtMs - EXPORT_ANCHOR_MS;
+  return lines.map((line) =>
+    line.replace(
+      /"(\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+(?:Z|[+-]\d{2}:\d{2})?)?)"/g,
+      (quoted: string, date: string) => {
+        if (offsetMs === 0) return quoted;
+        const iso = railsTimestampToIso(date);
+        assert.ok(iso, `invalid fixture date: ${date}`);
+        // Date-only and Rails UTC values become full timestamps: truncating to
+        // a calendar date would lose the sub-day distance from exportedAt.
+        return JSON.stringify(new Date(Date.parse(iso) + offsetMs).toISOString());
+      },
+    ),
+  );
+}
+
+/** Collect nested JSON dates independently of the shifter's matching regex. */
+function fixtureDates(value: unknown): number[] {
+  if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}/.test(value)) {
+    const iso = railsTimestampToIso(value);
+    assert.ok(iso);
+    return [Date.parse(iso)];
+  }
+  if (Array.isArray(value)) return value.flatMap(fixtureDates);
+  if (typeof value === "object" && value !== null) {
+    return Object.values(value).flatMap(fixtureDates);
+  }
+  return [];
+}
+
+/** Write an export whose exportedAt is `ageMs` before now, without aging its scenarios. */
+async function writeExportIn(
+  dir: string,
+  name: string,
+  lines: readonly string[],
+  ageMs: number,
+  now: () => number = Date.now,
+) {
   const file = path.join(dir, name);
-  await writeFile(file, exportText(lines, new Date(Date.now() - ageMs).toISOString()));
+  const exportedAtMs = now() - ageMs;
+  await writeFile(
+    file,
+    exportText(shiftFixtureDates(lines, exportedAtMs), new Date(exportedAtMs).toISOString()),
+  );
   return file;
 }
 
@@ -279,6 +323,99 @@ async function planShaIn(out: string) {
 function opFor(ops: readonly DeltaOp[], kind: DeltaOp["kind"], id: string) {
   return ops.find((op) => op.kind === kind && op.key.endsWith(`:${id}`));
 }
+
+void describe("CLI fixture clock", () => {
+  void test("is the identity at the November export anchor", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "access-delta-anchor-"));
+    try {
+      const lines = novemberData();
+      assert.deepEqual(shiftFixtureDates(lines, EXPORT_ANCHOR_MS), lines);
+      const file = await writeExportIn(
+        dir,
+        "anchor.jsonl",
+        lines,
+        60_000,
+        () => EXPORT_ANCHOR_MS + 60_000,
+      );
+      assert.equal(await readFile(file, "utf8"), exportText(lines));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  void test("preserves every date's distance and November access decisions 400 days later", async () => {
+    // Include a fractional day so a date-only rewrite cannot silently round.
+    const futureMs = EXPORT_ANCHOR_MS + 400 * 86_400_000 + 12_345;
+    const dir = await mkdtemp(path.join(tmpdir(), "access-delta-future-"));
+    try {
+      const lines = novemberData();
+      const file = await writeExportIn(dir, "future.jsonl", lines, 60_000, () => futureMs + 60_000);
+      const text = await readFile(file, "utf8");
+      const shifted = parseRailsAccessExport(text);
+      assert.equal(shifted.manifest.exportedAt, new Date(futureMs).toISOString());
+      // Cover date-only, Rails UTC, ISO, and nested member timestamps.
+      const originalDates = lines.flatMap((line) => fixtureDates(JSON.parse(line)));
+      const futureDates = text
+        .trim()
+        .split("\n")
+        .slice(0, -1)
+        .flatMap((line) => fixtureDates(JSON.parse(line)));
+      assert.ok(originalDates.length > 40);
+      assert.deepEqual(
+        futureDates.map((date) => date - futureMs),
+        originalDates.map((date) => date - EXPORT_ANCHOR_MS),
+      );
+      const original = parseRailsAccessExport(exportText(lines));
+      const baseline = analyze(original, julySnapshot(), EXPORT_ANCHOR_MS);
+      const future = analyze(shifted, julySnapshot(), futureMs);
+      assert.deepEqual(classCounts(future.plan.ops), classCounts(baseline.plan.ops));
+      assert.deepEqual(
+        future.plan.ops.map((op) => op.key).toSorted(),
+        baseline.plan.ops.map((op) => op.key).toSorted(),
+      );
+      const receipt = buildReceipt(shifted, future, CTX);
+      assert.equal(receipt.gate.pass, true, receipt.gate.failures.join());
+      assert.equal(future.plan.heldManagedSubscriptions.length, 0);
+      assert.deepEqual(
+        future.plan.heldLegacySubscriptions.map((row) => row.railsSourceId),
+        ["7704"],
+      );
+      assert.ok(
+        opFor(
+          future.plan.ops,
+          "entitlement_grant",
+          ids.backingEntitlement("rails_managed_subscription", "7702", "121"),
+        ),
+      );
+      assert.ok(
+        opFor(
+          future.plan.ops,
+          "entitlement_grant",
+          ids.backingEntitlement("rails_legacy_subscription", "7703", "122"),
+        ),
+      );
+      assert.equal(
+        future.plan.ops.some((op) => op.key.includes(ids.org("7014"))),
+        false,
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  void test("unshifted December 2 data holds managed backing 7702 for user 121", () => {
+    const exportedAt = "2026-12-02T00:00:00.000Z";
+    const unshifted = parseRailsAccessExport(exportText(novemberData(), exportedAt));
+    const analysis = analyze(unshifted, julySnapshot(), Date.parse(exportedAt));
+    assert.deepEqual(
+      analysis.plan.heldManagedSubscriptions.map((row) => [row.railsSourceId, row.railsUserId]),
+      [["7702", "121"]],
+    );
+    const receipt = buildReceipt(unshifted, analysis, CTX);
+    assert.equal(receipt.gate.pass, false);
+    assert.match(receipt.gate.failures.join(), /1 managed subscriptions held/);
+  });
+});
 
 void describe("export parsing", () => {
   void test("accepts a complete export and reports its sha256", () => {

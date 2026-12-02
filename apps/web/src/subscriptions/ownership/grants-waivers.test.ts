@@ -13,7 +13,7 @@ const end = 1_900_000_000;
 function syntheticManifest(): PauseWaiverManifest {
   return {
     version: 1,
-    waivers: Array.from({ length: 47 }, (_, i) => ({
+    waivers: Array.from({ length: 49 }, (_, i) => ({
       invoiceSha256: hash(`in_synthetic_${i}`),
       subscriptionSha256: hash(`sub_synthetic_${i}`),
       periodEnd: end,

@@ -30,7 +30,7 @@ const keys = [
 ];
 const unapprovedManifest = JSON.stringify({
   version: 1,
-  waivers: Array.from({ length: 47 }, (_, i) => ({
+  waivers: Array.from({ length: 49 }, (_, i) => ({
     invoiceSha256: i.toString(16).padStart(64, "0"),
     subscriptionSha256: (i + 100).toString(16).padStart(64, "0"),
     periodEnd: 1_900_000_000,
