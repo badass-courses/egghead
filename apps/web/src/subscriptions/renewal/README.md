@@ -22,8 +22,10 @@ Sources in egghead-rails:
   wrapper, inlined styles, 600px container, copy/typos and CRLF text trailing
   newlines are preserved. Six synthetic Rails-rendered fixtures compare complete
   bodies, sender, subject, tag and classification, not fragments.
-  The current CB user's stored name is used as-is, including all words and blanks.
-  Only null falls back to “there”, matching Rails' `first_name || "there"`.
+  Desk ruling: null, empty or whitespace-only stored names use “there”. Every
+  nonblank stored name is used exactly as stored, including surrounding whitespace
+  and all words. The blank fallback is an explicit approved difference from the raw
+  Rails empty-string fixture; the original Rails fixtures remain unchanged.
   No stored recipient snapshot. Postmark receives the tag once, as API Tag
   `RenewalMailer.reminder`, plus X-egghead-classification `transactional`.
   There is no duplicate X-PM-Tag custom header.
@@ -92,7 +94,9 @@ claimed rows mean potentially sent, even if the process died before calling mail
 Unknown provider outcomes and receipt-update failures produce an ambiguous signal.
 A COMMIT acknowledgement lost after commit also cannot lead to a second send.
 
-This gives **at most one automatic send attempt**, not exactly-once email delivery.
+Each committed claim permits **at most one automatic send attempt**, not exactly-once
+email delivery. Only the separately approved reset of a confirmed provider error can
+start a fresh claim; sent, claimed and ambiguous rows must never be reset.
 An operator must investigate claimed/ambiguous rows against provider evidence.
 Never clear a claim merely because a run failed. Preserve the journal on rollback.
 Postmark 401/403/429 are our authentication/authorization/throttle failures:
@@ -101,23 +105,37 @@ Other explicit 4xx rejection bodies with positive ErrorCode are recorded as reje
 Neither state is automatically retried; both remain visible on replay without another
 provider attempt. Unknown/error/malformed responses remain ambiguous.
 
+The run-scoped provider circuit is `closed -> open` after the first provider error,
+including a persisted error seen on replay. Remaining candidates are not attempted or
+claimed, and later discovery windows are not opened. The final report and unresolved
+scan still run. Unclaimed candidates remain eligible for catch-up after recovery;
+the failing row needs the explicit operator reset below.
+
 Failures, owner mismatches, ambiguities, stuck claims, clear rejections and provider
 errors are collected without emitting inside candidate steps. One memoized
 `renewal-report` end-of-run step emits through `subscriptions/alerts.ts`, deduplicating
 by code/suffix/day, so ordinary Inngest replays do not re-emit failure alerts.
 Alerts contain suffix only, never email or exception text. Counts and owner suffixes
-are in the summary. Unexpected function failures use onFailure: alertOnRetriesExhausted.
+are in the summary. Unexpected function failures use the shared retries-exhausted
+alert through a renewal wrapper that names `yearly-subscription-renewal`, not the
+cron timer event.
 A separate indexed journal scan keeps alerting on old claimed/ambiguous rows outside
 the catch-up horizon. Batch attempt counts and unresolved backlog counts are separate;
 a failed scan alerts and reports scanFailed instead of pretending the backlog is empty.
 
 `rails-baseline.json` is a sequential, read-only Rails export for 30 notice days,
 2026-11-02 through 2026-12-01: 135 eligible cohorts, including 13 on the chosen parity
-day. This is **expected cohort activity, not delivery history**. Current period-end
+day. That is 16 effective days, about 8.4 a day, minimum 6 excluding the partial
+boundary day (November 16 has one remaining cohort). The fifteen subsequent days
+have at least six each; the artifact does not hide the boundary count of one.
+This is **expected cohort activity, not delivery history**. Current period-end
 roll-forward means this snapshot cannot reconstruct past delivered notices.
 A zero current-day discovery against this positive baseline queues
 renewal-unexpected-empty and blocks activation review. This is an anomaly alarm,
-not a claim that zero is impossible or that mail was definitely missed. Refresh the
+not a claim that zero is impossible or that mail was definitely missed. Discovery
+below two candidates on any scanned day also queues a lower-level
+`renewal-low-count` warning against this positive baseline. A one-candidate warning
+alone does not block activation. Refresh the
 aggregate with `fixtures/rails-baseline.sql` when reviewing the baseline; retain counts
 only and use a read-only environment-credential wrapper, never a URL in argv.
 
@@ -167,6 +185,10 @@ The dry run does not consult the journal and is not a definitive send list.
 ## Operator activation, separately approved
 
 1. Review and apply only `migrations/0001-renewal-notice-claim.sql`; never at deploy.
+   The second statement uses IF NOT EXISTS, but does not upgrade an existing table:
+   inspect its columns, enum and indexes against this file first. The first statement
+   remains intentionally fresh-only. If one table already exists, apply only the
+   missing statement by hand after review, rather than replaying the entire file.
    Runtime needs SELECT, INSERT and UPDATE on RenewalNoticeClaim and
    RenewalNoticeSubscription, SELECT on the
    existing identity and suppression tables. No DELETE or schema permission.
@@ -189,6 +211,47 @@ blindly re-enable Rails; first reconcile periods already attempted here. If Rail
 sends again, move EGGHEAD_RENEWAL_FIRST_DAY forward to the next CB-owned notice day
 before returning to CB, so catch-up cannot replay the intervening Rails-owned days.
 Never move it backward; preserve both journal tables.
+
+## Explicit recovery of provider errors
+
+This is an operator action with separate approval and a credential that permits the
+narrow reset; the runtime still has no DELETE permission. It is not automatic
+reclaim, and is forbidden for sent, claimed, ambiguous or rejected rows.
+
+1. Disable the renewal flag and let active runs finish. Fix and verify the Postmark
+   credential or throttle condition without sending a customer notice.
+2. Look up the reported eight-character suffix privately. Require exactly one
+   matching subscription; a suffix collision means stop. Inspect its period-end
+   and `provider-error` state. Verify that this classification came from this
+   implementation's 401/403/429 path and proves the provider did not accept the attempt. Never infer non-delivery from a timeout.
+3. Set the verified suffix and period-end parameters, start a transaction, lock its
+   persistent mutex row and inspect the row again. This is a manual procedure,
+   NOT a batch script; inspect each result before proceeding:
+
+```sql
+SET @notice_suffix = 'SFX8HERE'; -- replace with the verified suffix
+SET @notice_period_end = 0; -- replace with the verified period-end seconds
+START TRANSACTION;
+SELECT RIGHT(subscriptionId, 8) AS suffix
+FROM RenewalNoticeSubscription
+WHERE RIGHT(subscriptionId, 8) = @notice_suffix FOR UPDATE;
+SELECT RIGHT(subscriptionId, 8) AS suffix, periodEnd, state
+FROM RenewalNoticeClaim
+WHERE RIGHT(subscriptionId, 8) = @notice_suffix
+  AND periodEnd = @notice_period_end FOR UPDATE;
+-- Proceed only for exactly one mutex row and one provider-error claim.
+DELETE FROM RenewalNoticeClaim
+WHERE RIGHT(subscriptionId, 8) = @notice_suffix
+  AND periodEnd = @notice_period_end AND state = 'provider-error';
+SELECT ROW_COUNT() AS reset_rows;
+-- COMMIT only if reset_rows = 1; otherwise ROLLBACK and investigate.
+```
+
+4. Retain an operator receipt with suffix, period and non-acceptance evidence, not
+   customer data. Keep the mutex row. Re-enable only after the normal activation
+   checks pass. The next run catches up the reset and untouched rows if still in
+   its current/previous-two-day windows. Older rows need a separately reviewed
+   recovery; never backdate the watermark to force a resend.
 
 ## Checks
 

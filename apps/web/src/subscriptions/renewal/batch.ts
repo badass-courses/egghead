@@ -16,6 +16,7 @@ export type RenewalBatchResult = {
   counts: Record<string, number>;
   ownerMismatches: string[];
   activationBlocked: boolean;
+  providerCircuit: "closed" | "open";
   unresolved: { ambiguous: number; stuckClaimed: number; scanFailed: number };
   alerts: RenewalAlert[];
 };
@@ -34,6 +35,7 @@ function result(day: string | null, status: RenewalBatchResult["status"]): Renew
     counts: {},
     ownerMismatches: [],
     activationBlocked: false,
+    providerCircuit: "closed",
     unresolved: { ambiguous: 0, stuckClaimed: 0, scanFailed: 0 },
     alerts: [],
   };
@@ -71,6 +73,8 @@ export async function runRenewalBatch(input: RenewalBatchInput & { day: string }
   await mapInOrder(
     renewalRunDays(input.day).filter((day) => day >= firstDay),
     async (day) => {
+      // Run-scoped machine: closed -- provider-error --> open. No reset in this run.
+      if (output.providerCircuit === "open") return;
       let candidates: RenewalCandidate[];
       try {
         candidates = await input.discover(day);
@@ -89,7 +93,13 @@ export async function runRenewalBatch(input: RenewalBatchInput & { day: string }
         });
         output.activationBlocked = true;
       }
+      if (input.baselineTotal > 0 && candidates.length < 2)
+        output.alerts.push({ code: "renewal-low-count", level: "warning", day });
       await mapInOrder(candidates, async (candidate) => {
+        if (output.providerCircuit === "open") {
+          count("provider-deferred");
+          return;
+        }
         let status: string;
         try {
           status = await input.attempt(candidate, day);
@@ -97,6 +107,7 @@ export async function runRenewalBatch(input: RenewalBatchInput & { day: string }
           status = "failed";
         }
         count(status);
+        if (status === "provider-error") output.providerCircuit = "open";
         const suffix = candidate.subscriptionId.slice(-8);
         if (status === "owner-mismatch") output.ownerMismatches.push(suffix);
         if (

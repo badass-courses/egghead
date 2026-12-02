@@ -38,11 +38,12 @@ export function reportSubscriptionReceipt(code: string, detail: Detail = {}) {
   console.info(`[egghead-subscriptions] receipt=${code} ${JSON.stringify(detail)}`);
 }
 
-/** Record something worth a human look that does not stop the event. */
+/** Record a lower-severity warning without stopping the event. */
 export function reportSubscriptionWarning(code: string, detail: Detail = {}) {
   console.warn(`[egghead-subscriptions] warning=${code} ${JSON.stringify(detail)}`);
 }
 
+/** Record something worth a human look that does not stop the event. */
 export function reportSubscriptionAlert(code: string, detail: Detail = {}) {
   console.error(`[egghead-subscriptions] alert=${code} ${JSON.stringify(detail)}`);
 }

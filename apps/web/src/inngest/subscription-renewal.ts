@@ -7,11 +7,16 @@ import { renewalDependencies, renewalSendingEnabled } from "../subscriptions/ren
 
 export const RENEWAL_CRON = "TZ=America/Chicago 10 0 * * *";
 
+export const RENEWAL_FUNCTION_ID = "yearly-subscription-renewal";
+export function alertRenewalOnRetriesExhausted({ error }: { error: unknown; event: unknown }) {
+  // The cron event name identifies the timer, not the function that failed.
+  alertOnRetriesExhausted({ error, event: { data: { event: { name: RENEWAL_FUNCTION_ID } } } });
+}
 export const RENEWAL_FUNCTION_OPTIONS = {
-  id: "yearly-subscription-renewal",
+  id: RENEWAL_FUNCTION_ID,
   retries: 3,
   concurrency: { limit: 1 },
-  onFailure: alertOnRetriesExhausted,
+  onFailure: alertRenewalOnRetriesExhausted,
 } as const;
 export const yearlySubscriptionRenewal = inngest.createFunction(
   RENEWAL_FUNCTION_OPTIONS,

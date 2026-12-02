@@ -10,8 +10,17 @@ describe("Rails ActionMailer + responsive_email + Premailer as-sent snapshots", 
     expect(html).not.toMatch(/\sid=/);
     expect(rails.sources["config/initializers/premailer.rb"]).toHaveLength(64);
   });
+  it("preserves nonblank names exactly, including surrounding whitespace", () => {
+    const email = renewalEmail({
+      userId: "owner",
+      legacyUserId: null,
+      email: "owner@example.invalid",
+      firstName: "  Jane Doe  ",
+    });
+    expect(email.text).toContain("Hi   Jane Doe  ,");
+  });
   it.each(rails.rendered)(
-    "matches both complete bodies and headers for raw name=$name",
+    "matches complete Rails bodies with the desk-approved blank fallback for name=$name",
     (fixture) => {
       const email = renewalEmail({
         userId: "owner",
@@ -19,8 +28,12 @@ describe("Rails ActionMailer + responsive_email + Premailer as-sent snapshots", 
         email: "owner@example.invalid",
         firstName: fixture.name,
       });
-      expect(email.html).toBe(fixture.html);
-      expect(email.text).toBe(fixture.text);
+      const expected = fixture.name?.trim()
+        ? fixture
+        : rails.rendered.find((row) => row.name === null);
+      if (!expected) throw new Error("Missing Rails null-name reference fixture");
+      expect(email.html).toBe(expected.html);
+      expect(email.text).toBe(expected.text);
       expect(email.subject).toBe(fixture.subject);
       expect(email.from).toBe(fixture.from);
       expect(fixture.tag).toBe("RenewalMailer.reminder");

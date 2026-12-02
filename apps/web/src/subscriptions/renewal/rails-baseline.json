@@ -1,5 +1,5 @@
 {
-  "description": "Expected cohort activity, not delivery history. Current Rails snapshot evaluated for each trailing notice day; rolled-forward periods do not reconstruct historical sends.",
+  "description": "Expected cohort activity, not delivery history. 16 effective days, about 8.4 a day, minimum 6 excluding the partial boundary day (November 16 has one remaining cohort). Current Rails snapshot evaluated for each trailing notice day; rolled-forward periods do not reconstruct historical sends.",
   "windowStart": "2026-11-02",
   "windowEnd": "2026-12-01",
   "days": 30,

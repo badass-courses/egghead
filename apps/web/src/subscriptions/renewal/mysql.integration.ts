@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import mysql from "mysql2/promise";
 import { z } from "zod";
-import { createRenewalJournal } from "./journal";
+import { createRenewalJournal, type RenewalKey, type RenewalTransactionSql } from "./journal";
 import { mapInOrder } from "../grants/in-order";
 import { renewalRecipient } from "./recipient";
 import { attemptRenewal, type RenewalDeps } from "./handler";
@@ -77,13 +77,114 @@ void test("real MySQL concurrent claims commit once, persist across connections,
   );
   await assert.rejects(journal.complete(key, "erased"), /outcome not recorded/);
 });
+function barrier() {
+  let release: (() => void) | undefined;
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return {
+    promise,
+    resolve() {
+      if (!release) throw new Error("Barrier not initialized");
+      release();
+    },
+  };
+}
+// Hold the first transaction AFTER its empty neighbor read. The second must
+// either wait on the real mutex lock, or also read absence when the mutex is
+// deliberately bypassed. No timing sleep or lucky socket scheduling is proof.
+async function forcedOverlap(base: RenewalKey, shifted: RenewalKey, withMutex: boolean) {
+  const observer = await mysql.createConnection({ uri: url.href, timezone: "Z" });
+  const firstRead = barrier();
+  const secondRead = barrier();
+  const release = barrier();
+  const deadline = barrier();
+  const timer = setTimeout(() => deadline.resolve(), 5000);
+  const adapter = (db: typeof first, leading: boolean): RenewalTransactionSql => ({
+    beginTransaction: () => db.beginTransaction(),
+    commit: () => db.commit(),
+    rollback: () => db.rollback(),
+    execute: async (sql, values) => {
+      // Negative control: remove only the mutex effect, not the transaction or reads.
+      if (!withMutex && sql.startsWith("INSERT INTO RenewalNoticeSubscription"))
+        return [{ affectedRows: 1 }, []];
+      const value = await db.execute(sql, values);
+      if (sql.startsWith("SELECT periodEnd, state FROM RenewalNoticeClaim")) {
+        if (leading) {
+          firstRead.resolve();
+          await release.promise;
+        } else secondRead.resolve();
+      }
+      return value;
+    },
+  });
+  const a = Promise.allSettled([createRenewalJournal(adapter(first, true)).claim(base)]);
+  let b: typeof a | undefined;
+  let observing = true;
+  let lockWait: Promise<string> | undefined;
+  try {
+    assert.equal(
+      await Promise.race([
+        firstRead.promise.then(() => "read"),
+        deadline.promise.then(() => "timeout"),
+      ]),
+      "read",
+    );
+    b = Promise.allSettled([createRenewalJournal(adapter(second, false)).claim(shifted)]);
+    async function observeLock(): Promise<string> {
+      if (!observing) return "stopped";
+      const n =
+        countSchema.parse(
+          await observer.execute("SELECT COUNT(*) AS n FROM performance_schema.data_lock_waits"),
+        )[0][0]?.n ?? 0;
+      if (n > 0) return "locked";
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      return observeLock();
+    }
+    lockWait = observeLock();
+    const overlap = await Promise.race([
+      lockWait,
+      secondRead.promise.then(() => "read"),
+      deadline.promise.then(() => "timeout"),
+    ]);
+    assert.equal(overlap, withMutex ? "locked" : "read");
+    release.resolve();
+    const outcomes = [...(await a), ...(await b)];
+    return outcomes.map((row) => {
+      assert.ok(row.status === "fulfilled");
+      return row.value;
+    });
+  } finally {
+    release.resolve();
+    observing = false;
+    clearTimeout(timer);
+    await a;
+    await b;
+    await lockWait;
+    await observer.end();
+  }
+}
+void test("forced-overlap control without the mutex admits both different periods", async () => {
+  const base = {
+    subscriptionId: "sub_synthetic_no_mutex_control",
+    periodEnd: Date.parse("2026-11-01T05:30:00Z") / 1000,
+  };
+  assert.deepEqual(
+    await forcedOverlap(
+      base,
+      { ...base, periodEnd: Date.parse("2026-11-03T06:30:00Z") / 1000 },
+      false,
+    ),
+    [true, true],
+  );
+});
 void test("real concurrent shifted-period claims serialize across the Chicago DST horizon", async () => {
   const base = {
     subscriptionId: "sub_synthetic_shift",
     periodEnd: Date.parse("2026-11-01T05:30:00Z") / 1000,
   };
   const shifted = { ...base, periodEnd: Date.parse("2026-11-03T06:30:00Z") / 1000 };
-  const claims = await Promise.all([journal.claim(base), peer.claim(shifted)]);
+  const claims = await forcedOverlap(base, shifted, true);
   assert.equal(claims.filter(Boolean).length, 1);
   const winner = claims[0] ? base : shifted;
   const loser = claims[0] ? shifted : base;
@@ -100,6 +201,20 @@ void test("real concurrent shifted-period claims serialize across the Chicago DS
     await peer.claim({ ...boundary, periodEnd: Date.parse("2026-11-04T06:00:00Z") / 1000 }),
     true,
   );
+});
+void test("the second operator DDL statement can be repeated without changing claim rows", async () => {
+  const ddl = await readFile(
+    new URL("./migrations/0001-renewal-notice-claim.sql", import.meta.url),
+    "utf8",
+  );
+  const statement = ddl
+    .split(/;\s*\n/)
+    .find((sql) => sql.includes("CREATE TABLE IF NOT EXISTS RenewalNoticeClaim"));
+  assert.ok(statement);
+  const key = { subscriptionId: "sub_synthetic_concurrent", periodEnd: 1_800_000_000 };
+  assert.equal(await journal.state(key), "sent");
+  await first.execute(statement);
+  assert.equal(await peer.state(key), "sent");
 });
 void test("real journal backlog masks identifiers, retains old claims and never reclaims clear rejections", async () => {
   const old = { subscriptionId: "sub_synthetic_oldclaim", periodEnd: 100 };

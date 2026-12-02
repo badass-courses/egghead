@@ -115,6 +115,58 @@ describe("isolated collection, not replayed emission", () => {
         expect(logged).not.toContain(privateValue);
     },
   );
+  it("opens the provider circuit after one failure, leaves later rows unclaimed, and catches up after explicit recovery", async () => {
+    const { input, deps, broken, states } = fixture();
+    broken.clear();
+    let ready = false;
+    const provider = vi.fn(async () => ({
+      status: ready ? ("sent" as const) : ("provider-error" as const),
+    }));
+    deps.send = provider;
+    const discover = vi.fn((window: string) => input.discover(window));
+    const run = (today: string) => runRenewalBatch({ ...input, day: today, discover });
+    expect(await run(day)).toMatchObject({
+      providerCircuit: "open",
+      counts: { "provider-error": 1, "provider-deferred": 1 },
+    });
+    expect(discover.mock.calls).toEqual([[day]]);
+    expect(states.size).toBe(1);
+    expect([...states.values()]).toEqual(["provider-error"]);
+    expect(provider).toHaveBeenCalledTimes(1);
+    // Replay/persisted failure also opens the circuit, without another provider call.
+    expect(await run(day)).toMatchObject({ providerCircuit: "open" });
+    expect(provider).toHaveBeenCalledTimes(1);
+    expect(states.size).toBe(1);
+    ready = true;
+    const failedKey = [...states.keys()][0];
+    if (!failedKey) throw new Error("Missing recovery fixture");
+    states.delete(failedKey); // Explicit operator reset, never automatic reclaim.
+    expect(await run(chicagoDayOffset(day, 1))).toMatchObject({
+      providerCircuit: "closed",
+      counts: { sent: 2 },
+    });
+    expect(provider).toHaveBeenCalledTimes(3);
+    expect([...states.values()]).toEqual(["sent", "sent"]);
+  });
+  it.each([0, 1, 2])(
+    "discovery count %i warns below two without blocking a one-candidate day",
+    async (size) => {
+      const { input, deps } = fixture();
+      const candidates = (await renewalCandidates(deps, day)).slice(0, size);
+      const output = await runRenewalBatch({
+        ...input,
+        day,
+        firstDay: day,
+        baselineTotal: 135,
+        discover: async () => candidates,
+        attempt: async () => "sent",
+      });
+      expect(output.alerts.filter((alert) => alert.code === "renewal-low-count")).toEqual(
+        size < 2 ? [{ code: "renewal-low-count", level: "warning", day }] : [],
+      );
+      expect(output.activationBlocked).toBe(size === 0);
+    },
+  );
   it("uses previous Chicago calendar days across DST and year boundaries", () => {
     expect(renewalRunDays("2026-03-09")).toEqual(["2026-03-09", "2026-03-08", "2026-03-07"]);
     expect(renewalRunDays("2026-11-02")).toEqual(["2026-11-02", "2026-11-01", "2026-10-31"]);

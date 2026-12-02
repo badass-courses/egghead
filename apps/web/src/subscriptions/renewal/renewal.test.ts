@@ -382,7 +382,7 @@ describe("recipient ownership", () => {
   }
 
   it.each([null, "", "  ", "Mary Ann"])(
-    "preserves stored name as-is, including Rails blank semantics: %j",
+    "preserves stored name and applies the approved blank fallback: %j",
     async (name) => {
       const resolved = await renewalRecipient(
         fixtureDb([row({ name, userFields: { legacyRailsUserId: "7", firstName: "ignored" } })]),
@@ -391,7 +391,7 @@ describe("recipient ownership", () => {
       );
       expect(resolved?.firstName).toBe(name);
       if (!resolved) throw new Error("Missing synthetic owner");
-      expect(renewalEmail(resolved).text).toContain(`Hi ${name ?? "there"},`);
+      expect(renewalEmail(resolved).text).toContain(`Hi ${name?.trim() ? name : "there"},`);
     },
   );
   it("uses imported scoped owner, not seat beneficiary or billing email", async () => {

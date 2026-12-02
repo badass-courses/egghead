@@ -19,7 +19,8 @@ const escapeHtml = (value: string) =>
     }
   });
 export function renewalEmail(recipient: RenewalRecipient): OutboundEmail {
-  const firstName = recipient.firstName ?? "there";
+  // Desk ruling: blank imported names use the fallback; preserve every character otherwise.
+  const firstName = recipient.firstName?.trim() ? recipient.firstName : "there";
   return {
     from: '"egghead.io" <support@egghead.io>',
     to: recipient.email,

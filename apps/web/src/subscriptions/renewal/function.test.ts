@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { emitRenewalReport, runScheduledRenewals, type RenewalBatchInput } from "./batch";
-import { RENEWAL_FUNCTION_OPTIONS } from "../../inngest/subscription-renewal";
-import { alertOnRetriesExhausted } from "../../inngest/subscription-billing";
+import {
+  RENEWAL_FUNCTION_OPTIONS,
+  alertRenewalOnRetriesExhausted,
+  RENEWAL_FUNCTION_ID,
+} from "../../inngest/subscription-renewal";
 import baseline from "./rails-baseline.json";
 
 const day = "2026-03-08";
@@ -72,7 +75,10 @@ describe("scheduled function guard and report branches", () => {
       await runScheduledRenewals({ ...input, timestamp, baselineTotal: 135, report }),
     ).toMatchObject({
       activationBlocked: true,
-      alerts: [{ code: "renewal-unexpected-empty", day, baselineTotal: 135 }],
+      alerts: expect.arrayContaining([
+        { code: "renewal-unexpected-empty", level: "error", day, baselineTotal: 135 },
+        { code: "renewal-low-count", level: "warning", day },
+      ]),
     });
     expect(
       await runScheduledRenewals({ ...input, timestamp, baselineTotal: 0, report }),
@@ -111,12 +117,14 @@ describe("scheduled function guard and report branches", () => {
   });
   it("installs the shared retries-exhausted hook and does not leak exception text", () => {
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
-    expect(RENEWAL_FUNCTION_OPTIONS.onFailure).toBe(alertOnRetriesExhausted);
+    expect(RENEWAL_FUNCTION_OPTIONS.onFailure).toBe(alertRenewalOnRetriesExhausted);
     RENEWAL_FUNCTION_OPTIONS.onFailure({
       error: new Error("private owner@example.invalid"),
       event: { data: { event: { name: "inngest/scheduled.timer" } } },
     });
     expect(JSON.stringify(errors.mock.calls)).toContain("alert=retries-exhausted");
+    expect(JSON.stringify(errors.mock.calls)).toContain(RENEWAL_FUNCTION_ID);
+    expect(JSON.stringify(errors.mock.calls)).not.toContain("inngest/scheduled.timer");
     expect(JSON.stringify(errors.mock.calls)).not.toContain("owner@example.invalid");
   });
   it("records 30 sequential Rails notice-day cohorts, not inferred historical delivery", () => {
@@ -125,5 +133,10 @@ describe("scheduled function guard and report branches", () => {
       baseline.counts.reduce((total, row) => total + row.eligibleCount, 0),
     );
     expect(baseline.description).toContain("not delivery history");
+    const effective = baseline.counts.filter((row) => row.eligibleCount > 0);
+    expect(effective).toHaveLength(16);
+    expect(baseline.total / effective.length).toBeCloseTo(8.4, 1);
+    expect(Math.min(...effective.slice(1).map((row) => row.eligibleCount))).toBe(6);
+    expect(effective[0]).toEqual({ noticeDay: "2026-11-16", eligibleCount: 1 });
   });
 });
