@@ -2,17 +2,18 @@ import { getEggheadRuntime } from "./runtime";
 import { reportGrantWriterReadiness } from "./subscriptions/grants/readiness";
 
 export function register() {
-  // Content must stay available even when the grant writer is degraded.
+  // Writer degradation cannot crash content or hide behind a runtime error.
   try {
-    getEggheadRuntime();
     reportGrantWriterReadiness();
   } catch {
     console.error(
       JSON.stringify({
         event: "configuration_alarm",
-        name: "runtime.unready",
-        reason: "runtime_configuration_invalid",
+        name: "subscription.grants.unready",
+        reason: "writer_readiness_invalid",
       }),
     );
   }
+  // Fundamental runtime safety is still a hard startup boundary.
+  getEggheadRuntime();
 }

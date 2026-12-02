@@ -31,7 +31,7 @@ type Customer = {
 type Customers = {
   retrieve(id: string): Promise<Customer | { id: string; deleted: true }>;
   create(
-    input: { email?: string; metadata: Record<string, string> },
+    input: { email: string; metadata: Record<string, string> },
     options: { idempotencyKey: string },
   ): Promise<Customer>;
   update(id: string, input: { email: string }): Promise<Customer>;
@@ -40,8 +40,6 @@ type Customers = {
 /** Stripe locks the email only when Checkout receives an existing Customer with an email. */
 export async function getCheckoutCustomer(input: {
   user: { id: string; email: string | null };
-  /** Membership binds a verified account email; one-time Workshop may collect it in Checkout. */
-  emailPolicy?: "required" | "optional";
   merchantAccountId: string;
   live: boolean;
   adapter: Pick<MerchantPort, "getMerchantCustomerForUserId" | "createMerchantCustomer">;
@@ -54,13 +52,9 @@ export async function getCheckoutCustomer(input: {
   const { user, merchantAccountId, live, adapter, customers } = input;
   await assertCheckoutNotErasureSentinel(user);
   const now = input.now ?? Math.floor(Date.now() / 1000);
-  const parsedEmail = user.email === null ? null : z.email().safeParse(user.email);
-  if (
-    (parsedEmail && !parsedEmail.success) ||
-    (parsedEmail === null && input.emailPolicy !== "optional")
-  )
-    throw new FixedMessageError("Checkout requires a valid account email");
-  const email = parsedEmail?.success ? parsedEmail.data : null;
+  const parsedEmail = z.email().safeParse(user.email);
+  if (!parsedEmail.success) throw new FixedMessageError("Checkout requires a valid account email");
+  const email = parsedEmail.data;
   const mapping = await adapter.getMerchantCustomerForUserId(user.id);
   if (mapping) {
     await assertCheckoutNotErasureSentinel({ id: mapping.userId }, mapping.identifier);
@@ -83,7 +77,7 @@ export async function getCheckoutCustomer(input: {
     ? await customers.retrieve(mapping.identifier)
     : await customers.create(
         // A customer CourseBuilder creates is CourseBuilder's from the start (cb@0).
-        { ...(email ? { email } : {}), metadata: { userId: user.id, ...cbBornCustomerMetadata() } },
+        { email, metadata: { userId: user.id, ...cbBornCustomerMetadata() } },
         { idempotencyKey: `membership-customer-${key}-cb-born` },
       );
   const owner = await input.findCustomerOwner(customer.id);
@@ -106,8 +100,8 @@ export async function getCheckoutCustomer(input: {
     now,
   });
   if (decision.action === "refuse") throw new CheckoutCustomerRefusedError(decision.reason);
-  if (email && customer.email !== email) customer = await customers.update(customer.id, { email });
-  if (email && customer.email !== email)
+  if (customer.email !== email) customer = await customers.update(customer.id, { email });
+  if (customer.email !== email)
     throw new FixedMessageError("Could not bind checkout to the account email");
   if (!mapping) {
     try {

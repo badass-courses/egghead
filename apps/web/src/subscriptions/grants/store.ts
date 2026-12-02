@@ -1,4 +1,4 @@
-import type { ErasureSentinelSupportFault } from "@egghead/core/erasure-sentinel";
+import { readParkedFault, type GrantParkedFault } from "./parked-fault";
 import type { GrantBoundary, GrantDecision } from "./policy";
 import type { PaidEvidence } from "./projection";
 
@@ -37,7 +37,7 @@ export type GrantOutcome = {
 export type GrantReceipt = {
   eventId: string;
   observedAt: number;
-  parked?: ErasureSentinelSupportFault;
+  parked?: GrantParkedFault;
   projectionReason: "rails-owner" | "not-egghead" | "not-rails-owner" | "not-subscription";
   terminalZeroSeatSubscriptions: string[];
   /** Optional only for compatibility with receipts committed before team support. */
@@ -64,6 +64,7 @@ export interface GrantPreparation {
 }
 export type GrantResolutionEvaluation =
   | { kind?: undefined; source?: "event_get"; subjectRef?: never; expectedCustomerId?: never }
+  | { kind: "config_recovery"; source: "catch_up"; subjectRef?: never; expectedCustomerId?: never }
   | {
       kind: "expired";
       source: "subscription_get" | "invoice_get";
@@ -75,7 +76,7 @@ export type GrantResolutionOptions = { operator: string } & GrantResolutionEvalu
 export type GrantResolutionReceipt = {
   outcome: "applied" | "noop" | "expired";
   evaluation: {
-    source: "event_get" | "subscription_get" | "invoice_get";
+    source: "event_get" | "subscription_get" | "invoice_get" | "catch_up";
     effect: "applied" | "noop";
     projectionReason: GrantReceipt["projectionReason"];
     subjectRef?: string;
@@ -97,7 +98,7 @@ const resolutionBoundary = (value: number | null | undefined) =>
  * the working receipt. Its only identity reference is the original keyed ref. */
 export function grantResolutionReceipt(
   receipt: GrantReceipt,
-  parked: ErasureSentinelSupportFault | undefined,
+  parked: GrantParkedFault | undefined,
   resolution?: GrantResolutionOptions,
 ): GrantResolutionReceipt {
   const ref = parked?.customerRef;
@@ -106,7 +107,8 @@ export function grantResolutionReceipt(
   const effect = assertGrantResolution(receipt, "projection");
   const source = resolution?.source ?? "event_get";
   if (
-    !["event_get", "subscription_get", "invoice_get"].includes(source) ||
+    !["event_get", "subscription_get", "invoice_get", "catch_up"].includes(source) ||
+    (source === "catch_up" && resolution?.kind !== "config_recovery") ||
     (resolution?.subjectRef !== undefined && !/^[a-f0-9]{24}$/.test(resolution.subjectRef)) ||
     (resolution?.kind === "expired" &&
       (source === "event_get" ||
@@ -136,7 +138,7 @@ export function grantResolutionReceipt(
 export type ParkedInspection = {
   eventId: string;
   observedAt: number;
-  parked: ErasureSentinelSupportFault;
+  parked: GrantParkedFault;
   resolution: { operator: string; resolvedAt: number } | null;
 };
 export class GrantMissingRefusal extends Error {
@@ -182,7 +184,9 @@ export function assertGrantResolution(receipt: GrantReceipt, operator: string): 
     throw new Error("Inconsistent no-op evaluation");
   return receipt.outcomes.some((row) => applied.has(row.reason)) ? "applied" : "noop";
 }
+export type GrantParkingHealth = { unresolved: number; configMissingKey: number };
 export interface GrantStore {
+  parkingHealth(): Promise<GrantParkingHealth>;
   inspectParked(eventId: string): Promise<ParkedInspection | null>;
   unresolvedParkedCount(): Promise<number>;
   /** Claim INSERT, updates and receipt INSERT share ONE transaction. A committed
@@ -194,7 +198,7 @@ export interface GrantStore {
     prepare?: (read: GrantPreparation) => Promise<void>,
     resolution?: GrantResolutionOptions,
   ): Promise<
-    | { status: "duplicate"; parked?: ErasureSentinelSupportFault }
+    | { status: "duplicate"; parked?: GrantParkedFault }
     | { status: "complete"; receipt: GrantReceipt }
   >;
 }
@@ -204,24 +208,34 @@ export class MemoryGrantStore implements GrantStore {
   readonly receipts = new Map<string, GrantReceipt>();
   readonly grants = new Map<string, GrantBoundary>();
   readonly resolutions = new Map<string, GrantResolution>();
+  readonly parkedEvents = new Map<
+    string,
+    { parkedAt: number; reason: GrantParkedFault["reason"] }
+  >();
   async inspectParked(eventId: string): Promise<ParkedInspection | null> {
     const receipt = this.receipts.get(eventId),
       resolution = this.resolutions.get(eventId);
-    return receipt?.parked
+    const parked = readParkedFault(receipt?.parked, this.parkedEvents.has(eventId));
+    return receipt && parked
       ? {
           eventId,
           observedAt: receipt.observedAt,
-          parked: receipt.parked,
+          parked,
           resolution: resolution
             ? { operator: resolution.operator, resolvedAt: resolution.resolvedAt }
             : null,
         }
       : null;
   }
+  async parkingHealth(): Promise<GrantParkingHealth> {
+    const rows = [...this.parkedEvents].filter(([id]) => !this.resolutions.has(id));
+    return {
+      unresolved: rows.length,
+      configMissingKey: rows.filter(([, row]) => row.reason === "config_missing_key").length,
+    };
+  }
   async unresolvedParkedCount() {
-    return [...this.receipts.values()].filter(
-      (receipt) => receipt.parked && !this.resolutions.has(receipt.eventId),
-    ).length;
+    return (await this.parkingHealth()).unresolved;
   }
   private tail: Promise<void> = Promise.resolve();
   constructor(
@@ -243,11 +257,16 @@ export class MemoryGrantStore implements GrantStore {
         if (this.resolutions.has(eventId)) return { status: "duplicate" as const };
         throw new Error("No parked event to reconcile");
       }
-      if (existing && !resolution)
-        return {
-          status: "duplicate" as const,
-          ...(existing.parked ? { parked: existing.parked } : {}),
-        };
+      if (existing && !resolution) {
+        if (this.resolutions.has(eventId)) return { status: "duplicate" as const };
+        const parked = readParkedFault(existing.parked, this.parkedEvents.has(eventId));
+        return { status: "duplicate" as const, ...(parked ? { parked } : {}) };
+      }
+      if (
+        resolution?.kind === "config_recovery" &&
+        existing?.parked?.reason !== "config_missing_key"
+      )
+        throw new Error("Automatic recovery requires original configuration parking");
       await prepare?.({
         sentinelCustomers: async (ids) => ids.filter((id) => this.erasedCustomers.has(id)),
         mappings: async (id) => [...(this.mapping.get(id) ?? [])],
@@ -291,6 +310,8 @@ export class MemoryGrantStore implements GrantStore {
         },
       });
       if (receipt.eventId !== eventId) throw new Error("Grant receipt event mismatch");
+      if (resolution?.kind === "config_recovery" && receipt.parked)
+        return { status: "duplicate" as const, parked: receipt.parked };
       if (resolution) assertGrantResolution(receipt, resolution.operator);
       const resolutionRow = resolution
         ? {
@@ -302,7 +323,14 @@ export class MemoryGrantStore implements GrantStore {
       this.grants.clear();
       for (const [id, row] of copy) this.grants.set(id, row);
       if (resolutionRow) this.resolutions.set(eventId, resolutionRow);
-      else this.receipts.set(eventId, receipt);
+      else {
+        this.receipts.set(eventId, receipt);
+        if (receipt.parked)
+          this.parkedEvents.set(eventId, {
+            parkedAt: receipt.observedAt,
+            reason: receipt.parked.reason,
+          });
+      }
       return { status: "complete" as const, receipt };
     });
     this.tail = result.then(

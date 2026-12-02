@@ -134,6 +134,60 @@ describe("reviewed sentinel boundaries", () => {
     expect(await catchUpGrantEvents(input)).toMatchObject({ duplicate: 2, parked: ["evt_a"] });
     expect(await f.store.unresolvedParkedCount()).toBe(1);
   });
+  it("automatically recovers configuration parking after key restoration without per-event approval", async () => {
+    const f = fixture();
+    f.erased.clear();
+    const { erasureSupportKey: unused, ...withoutKey } = f.dependencies;
+    expect(unused).toBeTruthy();
+    const parked = await dispatchGrantEvent(event("a"), withoutKey, now * 1000);
+    expect(parked).toMatchObject({
+      status: "complete",
+      receipt: { parked: { reason: "config_missing_key" } },
+    });
+    const original = JSON.stringify(f.store.receipts.get("evt_a"));
+    const result = await catchUpGrantEvents({
+      mode: "apply",
+      approved: true,
+      configure: () => f.dependencies,
+      stripe: f.stripe,
+      from: now - 1,
+      to: now + 1,
+      now: now * 1000 + 1000,
+    });
+    expect(result.parked).toEqual([]);
+    expect(f.store.grants.get("grant_a")?.expiresAt).toBe(now + 1000);
+    expect(JSON.stringify(f.store.receipts.get("evt_a"))).toBe(original);
+    expect(f.store.resolutions.get("evt_a")?.operator).toBe("automatic_config_recovery");
+    expect(await f.store.unresolvedParkedCount()).toBe(0);
+    vi.mocked(console.error).mockClear();
+    expect(await dispatchGrantEvent(event("a"), f.dependencies, now * 1000 + 2000)).toEqual({
+      status: "duplicate",
+    });
+    expect(console.error).not.toHaveBeenCalled();
+  });
+  it("automatic config recovery never resolves a real sentinel or invents a missing grant", async () => {
+    const f = fixture();
+    const { erasureSupportKey: omitted, ...withoutKey } = f.dependencies;
+    expect(omitted).toBeTruthy();
+    await dispatchGrantEvent(event("a"), withoutKey, now * 1000);
+    const input = {
+      mode: "apply" as const,
+      approved: true as const,
+      configure: () => f.dependencies,
+      stripe: f.stripe,
+      from: now - 1,
+      to: now + 1,
+      now: now * 1000 + 1000,
+    };
+    expect((await catchUpGrantEvents(input)).parked).toEqual(["evt_a"]);
+    expect(f.store.resolutions.has("evt_a")).toBe(false);
+    f.erased.clear();
+    f.store.grants.delete("grant_a");
+    expect((await catchUpGrantEvents(input)).parked).toEqual(["evt_a"]);
+    expect(f.store.grants.has("grant_a")).toBe(false);
+    expect(f.store.resolutions.has("evt_a")).toBe(false);
+    expect(await f.store.parkingHealth()).toEqual({ unresolved: 1, configMissingKey: 1 });
+  });
   it("an otherwise ordinary writer fixture with no HMAC key at all durably parks without extending access", async () => {
     vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
     const f = fixture();
@@ -880,7 +934,7 @@ describe("required key configuration and health", () => {
     vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "synthetic_key");
     const f = fixture();
     vi.spyOn(configuration, "grantDependencies").mockReturnValue(f.dependencies);
-    vi.spyOn(f.store, "unresolvedParkedCount").mockRejectedValue(
+    vi.spyOn(f.store, "parkingHealth").mockRejectedValue(
       new Error("Synthetic missing resolution table"),
     );
     const response = await GET(healthRequest());

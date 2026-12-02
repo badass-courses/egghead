@@ -104,11 +104,11 @@ describe("deployed runtime at Next startup", () => {
     expect(isReadOnlyBeta()).toBe(true);
   });
 
-  it("keeps the beta runtime refusal at the boundary without throwing out of startup", () => {
+  it("fails startup for production runtime on beta", () => {
     vi.stubEnv("VERCEL_PROJECT_NAME", "beta-egghead");
     vi.stubEnv("VERCEL_ENV", "preview");
     vi.stubEnv("EGGHEAD_RUNTIME", "production");
-    expect(register).not.toThrow();
+    expect(register).toThrow("The beta Vercel project cannot use production runtime");
     expect(getEggheadRuntime).toThrow("The beta Vercel project cannot use production runtime");
   });
 
@@ -130,7 +130,7 @@ describe("deployed runtime at Next startup", () => {
   it("also recognizes beta by the platform production hostname", () => {
     vi.stubEnv("VERCEL_PROJECT_PRODUCTION_URL", "beta.egghead.io");
     vi.stubEnv("EGGHEAD_RUNTIME", "production");
-    expect(register).not.toThrow();
+    expect(register).toThrow("The beta Vercel project cannot use production runtime");
     expect(getEggheadRuntime).toThrow("The beta Vercel project cannot use production runtime");
     vi.stubEnv("EGGHEAD_RUNTIME", "beta");
     expect(register).not.toThrow();
@@ -149,12 +149,12 @@ describe("deployed runtime at Next startup", () => {
     expect(isReadOnlyBeta()).toBe(false);
   });
 
-  it("rejects unknown runtime values at boundaries, not by crashing startup or falling back", () => {
+  it("rejects unknown runtime values at startup instead of falling back", () => {
     vi.stubEnv("EGGHEAD_RUNTIME", "prodution");
-    expect(register).not.toThrow();
+    expect(register).toThrow("Unsupported EGGHEAD_RUNTIME");
     expect(getEggheadRuntime).toThrow("Unsupported EGGHEAD_RUNTIME");
     vi.stubEnv("VERCEL", "1");
-    expect(register).not.toThrow();
+    expect(register).toThrow("Unsupported EGGHEAD_RUNTIME");
     expect(getEggheadRuntime).toThrow("Unsupported EGGHEAD_RUNTIME");
   });
 });

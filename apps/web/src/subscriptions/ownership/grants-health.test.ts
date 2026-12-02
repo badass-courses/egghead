@@ -1,11 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GrantHealthCountCache } from "../grants/health-count-cache";
 import { register } from "../../instrumentation";
+import type { GrantParkingHealth } from "../grants/store";
+const tally = (unresolved: number, configMissingKey = 0): GrantParkingHealth => ({
+  unresolved,
+  configMissingKey,
+});
 
-const io = vi.hoisted(() => ({ read: vi.fn<() => Promise<number>>() }));
+const io = vi.hoisted(() => ({ read: vi.fn<() => Promise<GrantParkingHealth>>() }));
 vi.mock("next/server", () => ({ connection: async () => {} }));
 vi.mock("../grants/configuration", () => ({
-  grantDependencies: () => ({ store: { unresolvedParkedCount: io.read } }),
+  grantDependencies: () => ({ store: { parkingHealth: io.read } }),
 }));
 const request = (key?: string) =>
   new Request("https://synthetic.invalid/api/health/grants", {
@@ -24,7 +29,7 @@ beforeEach(() => {
   vi.stubEnv("EGGHEAD_GRANT_WRITER_ENABLED", "1");
   vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "synthetic_support_key");
   vi.stubEnv("EGGHEAD_GRANT_HEALTH_KEY", "synthetic_details_key");
-  io.read.mockResolvedValue(3);
+  io.read.mockResolvedValue(tally(3));
 });
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -45,10 +50,14 @@ describe("grant startup and private cached health", () => {
     });
     expect(io.read).not.toHaveBeenCalled();
   });
-  it("even invalid runtime configuration cannot throw out of register", () => {
+  it("runtime still throws at startup and cannot hide a simultaneous key alarm", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.now() + 61_000);
     vi.stubEnv("EGGHEAD_RUNTIME", "invalid");
-    vi.spyOn(console, "error").mockImplementation(() => {});
-    expect(register).not.toThrow();
+    vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(register).toThrow("Unsupported EGGHEAD_RUNTIME");
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("erasure_support_key_missing"));
   });
   it("100 public hits disclose only status and share one database read", async () => {
     const { GET } = await health();
@@ -81,7 +90,7 @@ describe("grant startup and private cached health", () => {
     expect(await (await GET(request("synthetic_details_key"))).json()).toMatchObject({
       parkedUnresolved: 3,
     });
-    io.read.mockResolvedValue(0);
+    io.read.mockResolvedValue(tally(0));
     vi.advanceTimersByTime(59_999);
     expect(await (await GET(request("synthetic_details_key"))).json()).toMatchObject({
       parkedUnresolved: 3,
@@ -121,10 +130,29 @@ describe("grant startup and private cached health", () => {
       parkedUnresolved: null,
     });
     expect(io.read).toHaveBeenCalledOnce();
-    io.read.mockResolvedValue(0);
+    io.read.mockResolvedValue(tally(0));
     vi.advanceTimersByTime(5001);
     expect((await GET(request())).status).toBe(200);
     expect(io.read).toHaveBeenCalledTimes(2);
+  });
+  it("restored key does not clear unhealthy status or recurring alarm until configuration parking resolves", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(100_000);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    io.read.mockResolvedValue(tally(1, 1));
+    const { GET } = await health();
+    expect((await GET(request())).status).toBe(503);
+    expect(await (await GET(request("synthetic_details_key"))).json()).toMatchObject({
+      reason: "config_missing_key_pending",
+      ready: false,
+      parkedUnresolved: 1,
+    });
+    vi.advanceTimersByTime(60_001);
+    expect((await GET(request())).status).toBe(503);
+    expect(log).toHaveBeenCalledTimes(2);
+    io.read.mockResolvedValue(tally(0));
+    vi.advanceTimersByTime(60_001);
+    expect((await GET(request())).status).toBe(200);
   });
   it("disabled writer is status-only 200 with no database load", async () => {
     vi.stubEnv("EGGHEAD_GRANT_WRITER_ENABLED", "0");
@@ -137,7 +165,7 @@ describe("grant startup and private cached health", () => {
   it("configuration changes invalidate a cached count", async () => {
     const { GET } = await health();
     await GET(request());
-    io.read.mockResolvedValue(9);
+    io.read.mockResolvedValue(tally(9));
     vi.stubEnv("GRANT_WRITER_DATABASE_NAME", "different_synthetic_database");
     expect(await (await GET(request("synthetic_details_key"))).json()).toMatchObject({
       parkedUnresolved: 9,
@@ -147,15 +175,18 @@ describe("grant startup and private cached health", () => {
 });
 it("a stale load cannot replace a newer configuration's cached result", async () => {
   let release: (value: number) => void = releaseNotInitialized;
-  const deferred = new Promise<number>((resolve) => {
-    release = resolve;
+  const deferred = new Promise<GrantParkingHealth>((resolve) => {
+    release = (value) => resolve(tally(value));
   });
   const cache = new GrantHealthCountCache();
   const old = cache.read("old", () => deferred);
-  expect(await cache.read("new", async () => 2)).toEqual({ kind: "available", count: 2 });
+  expect(await cache.read("new", async () => tally(2))).toEqual({
+    kind: "available",
+    count: tally(2),
+  });
   release(1);
   await old;
-  const noRead = vi.fn(async () => 3);
-  expect(await cache.read("new", noRead)).toEqual({ kind: "available", count: 2 });
+  const noRead = vi.fn(async () => tally(3));
+  expect(await cache.read("new", noRead)).toEqual({ kind: "available", count: tally(2) });
   expect(noRead).not.toHaveBeenCalled();
 });

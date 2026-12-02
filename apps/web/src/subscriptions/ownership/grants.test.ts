@@ -221,6 +221,7 @@ describe("lazy policy-driven lineage preflight", () => {
     const fixture = setup();
     fixture.store.grants.set("grant_synthetic", { ...grant(), payerEvidence: "owner" });
     fixture.deps.store = {
+      parkingHealth: fixture.store.parkingHealth.bind(fixture.store),
       inspectParked: fixture.store.inspectParked.bind(fixture.store),
       unresolvedParkedCount: fixture.store.unresolvedParkedCount.bind(fixture.store),
       process: (id, work, prepare) =>

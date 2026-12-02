@@ -3,7 +3,8 @@
 import { headers } from "next/headers";
 import { eq } from "drizzle-orm";
 import { ErasureSentinelRefusal } from "@egghead/core/erasure-sentinel";
-import { getCheckoutCustomer } from "../subscriptions/checkout-customer";
+import { createHash } from "node:crypto";
+import { CheckoutCustomerRefusedError } from "../subscriptions/checkout-customer";
 import { FixedMessageError } from "../subscriptions/alerts";
 import { merchantCustomer } from "../db/schema";
 import { assertCheckoutNotErasureSentinel } from "../subscriptions/erasure-sentinel";
@@ -23,7 +24,11 @@ export async function startWorkshopCheckout(data: FormData) {
   try {
     return await createWorkshopCheckout(data);
   } catch (error) {
-    if (error instanceof ErasureSentinelRefusal || error instanceof FixedMessageError)
+    if (
+      error instanceof ErasureSentinelRefusal ||
+      error instanceof CheckoutCustomerRefusedError ||
+      error instanceof FixedMessageError
+    )
       redirect("/checkout/support");
     throw error;
   }
@@ -65,21 +70,31 @@ async function createWorkshopCheckout(data: FormData) {
     throw new Error("Expected a one-time Workshop price in the configured Stripe mode");
   const user = await getCurrentUser();
   await assertCheckoutNotErasureSentinel(user);
-  const customerId = user?.id
-    ? await getCheckoutCustomer({
-        user: { id: user.id, email: user.email ?? null },
-        emailPolicy: "optional",
-        merchantAccountId: merchantProduct.merchantAccountId,
-        live: services.live,
-        adapter,
-        customers: services.payments.stripe.customers,
-        findCustomerOwner: async (id) =>
-          (await getEggheadDatabase().query.merchantCustomer.findFirst({
-            columns: { userId: true },
-            where: eq(merchantCustomer.identifier, id),
-          })) ?? null,
-      })
-    : null;
+  if (user?.id) {
+    const mapping = await adapter.getMerchantCustomerForUserId(user.id);
+    if (mapping) {
+      await assertCheckoutNotErasureSentinel({ id: mapping.userId }, mapping.identifier);
+      // identifier is UNIQUE: the immutable Stripe-id lookup has one owner.
+      const owner = await getEggheadDatabase().query.merchantCustomer.findFirst({
+        columns: { userId: true },
+        where: eq(merchantCustomer.identifier, mapping.identifier),
+      });
+      if (owner) await assertCheckoutNotErasureSentinel({ id: owner.userId }, mapping.identifier);
+      if (
+        mapping.userId !== user.id ||
+        mapping.merchantAccountId !== merchantProduct.merchantAccountId
+      )
+        throw new FixedMessageError("Workshop customer mapping does not match this buyer");
+      const customer = await services.payments.stripe.customers.retrieve(mapping.identifier);
+      if (!customer.deleted)
+        await assertCheckoutNotErasureSentinel(
+          { id: customer.metadata["userId"] ?? null, email: customer.email },
+          customer.id,
+        );
+    }
+  }
+  // A one-time Workshop never changes or inherits a membership customer.
+  // Imported Rails buyers retain the original fresh Checkout flow.
   const metadata = {
     workshopId: workshop.id,
     productId: offer.productId,
@@ -93,17 +108,23 @@ async function createWorkshopCheckout(data: FormData) {
     ...(user?.id ? { userId: user.id } : {}),
   };
   const path = `/workshops/${encodeURIComponent(workshop.id)}`;
-  const session = await services.payments.stripe.checkout.sessions.create(
-    {
-      mode: "payment",
-      line_items: [{ price: stripePrice.id, quantity: 1 }],
-      ...(customerId ? { customer: customerId } : { customer_creation: "always" }),
-      metadata,
-      success_url: `${origin}${path}/thanks?session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url: `${origin}${path}?cancelled=1`,
-    },
-    { idempotencyKey: workshopCheckoutIdempotencyKey(workshop.id, input.requestId) },
-  );
+  const parameters = {
+    mode: "payment" as const,
+    line_items: [{ price: stripePrice.id, quantity: 1 }],
+    customer_creation: "always" as const,
+    ...(user?.email ? { customer_email: user.email } : {}),
+    metadata,
+    success_url: `${origin}${path}/thanks?session_id={CHECKOUT_SESSION_ID}`,
+    cancel_url: `${origin}${path}?cancelled=1`,
+  };
+  const idempotencyKey = `workshop-checkout:v2:${createHash("sha256")
+    .update(
+      JSON.stringify([workshopCheckoutIdempotencyKey(workshop.id, input.requestId), parameters]),
+    )
+    .digest("hex")}`;
+  const session = await services.payments.stripe.checkout.sessions.create(parameters, {
+    idempotencyKey,
+  });
   if (!session.url || session.livemode !== services.live)
     throw new Error("Invalid Workshop checkout session");
   redirect(session.url);

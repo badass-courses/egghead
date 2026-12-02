@@ -1,6 +1,9 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { connection } from "next/server";
-import { grantWriterReadiness } from "../../../../subscriptions/grants/readiness";
+import {
+  grantWriterReadiness,
+  reportGrantWriterAlarm,
+} from "../../../../subscriptions/grants/readiness";
 import { grantDependencies } from "../../../../subscriptions/grants/configuration";
 import { GrantHealthCountCache } from "../../../../subscriptions/grants/health-count-cache";
 
@@ -35,14 +38,22 @@ export async function GET(request: Request) {
     reason: string;
     parkedUnresolved: number | null;
   } = { ...readiness, parkedUnresolved: null };
+  if (readiness.enabled && !readiness.ready) reportGrantWriterAlarm(readiness.reason);
   if (readiness.enabled && readiness.ready) {
     // Invalidate on relevant config changes, never on attacker-controlled headers.
     // Keep only the digest in the cache; no credential values enter responses.
     const key = digest(JSON.stringify(configKeys.map((name) => process.env[name]))).toString("hex");
-    const result = await counts.read(key, () => grantDependencies().store.unresolvedParkedCount());
+    const result = await counts.read(key, () => grantDependencies().store.parkingHealth());
+    if (result.kind === "available" && result.count.configMissingKey)
+      reportGrantWriterAlarm("config_missing_key_pending");
     snapshot =
       result.kind === "available"
-        ? { ...readiness, parkedUnresolved: result.count }
+        ? {
+            ...readiness,
+            ready: result.count.configMissingKey === 0,
+            reason: result.count.configMissingKey ? "config_missing_key_pending" : readiness.reason,
+            parkedUnresolved: result.count.unresolved,
+          }
         : {
             enabled: true,
             ready: false,

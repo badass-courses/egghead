@@ -156,7 +156,10 @@ export async function dispatchGrantEvent(
       // Erasure has no shared global order: apply requires the grant writer
       // paused, attested by the operator. A parked receipt never updates access.
       const customers = first.customerIds();
-      const park = async (customerId: string | null): Promise<GrantReceipt> => {
+      const park = async (
+        customerId: string | null,
+        reason: "erasure_sentinel_user" | "config_missing_key" = "erasure_sentinel_user",
+      ): Promise<GrantReceipt> => {
         const parked = deps.erasureSupportKey
           ? await erasureSentinelSupportFault({ customerId, key: deps.erasureSupportKey })
           : {
@@ -166,7 +169,7 @@ export async function dispatchGrantEvent(
         return {
           eventId: event.data.id,
           observedAt: now,
-          parked,
+          parked: { ...parked, reason },
           projectionReason: first.record.reason,
           terminalZeroSeatSubscriptions: [],
           outcomes: [],
@@ -181,7 +184,8 @@ export async function dispatchGrantEvent(
         const customer = first.customerForSubscription(sub.stripeSubscriptionId);
         return customer ? [customer] : [];
       });
-      if (affected.length && !deps.erasureSupportKey) return park(accessCustomers[0] ?? null);
+      if (affected.length && !deps.erasureSupportKey)
+        return park(accessCustomers[0] ?? null, "config_missing_key");
       const erasedCustomer = (await transaction.sentinelCustomers(accessCustomers))[0];
       if (erasedCustomer) return park(erasedCustomer);
       const mapping = new Map<string, string[]>();

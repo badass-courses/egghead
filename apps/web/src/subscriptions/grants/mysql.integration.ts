@@ -156,6 +156,7 @@ beforeEach(async () => {
   await mapInOrder(
     [
       "GrantEventResolution",
+      "GrantEventParked",
       "GrantEventReceipt",
       "GrantEventClaim",
       "GrantSubscriptionMap",
@@ -631,6 +632,7 @@ void test("failure after real transactional work rolls back claim and changed da
       {
         erasureSupportKey: "synthetic_key",
         store: {
+          parkingHealth: real.parkingHealth.bind(real),
           inspectParked: real.inspectParked.bind(real),
           unresolvedParkedCount: real.unresolvedParkedCount.bind(real),
           process: (id, work, prepare) =>
@@ -1029,7 +1031,11 @@ void test("resolution appends atomically, preserves parked bytes and claims, cou
     new URL("./migrations/0002-parked-resolution.sql", import.meta.url),
     "utf8",
   );
-  await db().execute(ddl); // Idempotent/additive: no table changes or data loss on a repeated apply.
+  // Idempotent/additive, executed individually without widening connection capabilities.
+  await mapInOrder(
+    ddl.split(";").filter((statement) => statement.includes("CREATE TABLE")),
+    (statement) => db().execute(statement),
+  );
   assert.equal(await scalar("SELECT COUNT(*) AS n FROM GrantEventResolution"), 1);
 });
 async function parkedBytes() {
@@ -1116,6 +1122,118 @@ void test("a fixture with no HMAC key at all parks a normal paid event with 2xx 
     now,
   );
   assert.equal(await sqlStore.unresolvedParkedCount(), 1);
+  assert.equal(
+    (await sqlStore.inspectParked(renewalEvent.id))?.parked.reason,
+    "config_missing_key",
+  );
+  assert.deepEqual(await sqlStore.parkingHealth(), { unresolved: 1, configMissingKey: 1 });
+  const original = await parkedBytes();
+  const recoveryStripe: ShadowStripeReader = {
+    ...stripe,
+    events: async function* () {
+      yield renewalEvent;
+    },
+  };
+  const recovered = await catchUpGrantEvents({
+    mode: "apply",
+    approved: true,
+    configure: () => ({ ...dependencies, erasureSupportKey: "synthetic_restored" }),
+    stripe: recoveryStripe,
+    from: now - 1,
+    to: now + 1,
+    now: now * 1000 + 1000,
+  });
+  assert.deepEqual(recovered.parked, []);
+  assert.equal(
+    await scalar("SELECT UNIX_TIMESTAMP(expiresAt) + 0 AS n FROM egghead_Entitlement"),
+    end,
+  );
+  assert.equal(await parkedBytes(), original);
+  assert.deepEqual(await sqlStore.parkingHealth(), { unresolved: 0, configMissingKey: 0 });
+  assert.equal(await scalar("SELECT COUNT(*) AS n FROM GrantEventParked"), 1);
+  assert.equal(
+    await scalar(
+      "SELECT COUNT(*) AS n FROM GrantEventResolution WHERE operator = 'automatic_config_recovery'",
+    ),
+    1,
+  );
+});
+void test("an unparseable retained parked shape is acknowledged 2xx with receipt_shape_unknown, with no access write", async () => {
+  const sqlStore = store();
+  await dispatchGrantEvent(
+    renewalEvent,
+    { store: sqlStore, stripe, catalogue, log: () => {} },
+    now * 1000,
+  );
+  await db().execute(
+    "UPDATE GrantEventReceipt SET receipt = JSON_SET(receipt, '$.parked', CAST(? AS JSON)) WHERE stripeEventId = ?",
+    ['{"future_shape":true}', renewalEvent.id],
+  );
+  const body = JSON.stringify(renewalEvent),
+    secret = "synthetic",
+    signature = createHmac("sha256", secret).update(`${now}.${body}`).digest("hex");
+  const response = await handleGrantRequest(
+    new Request("https://synthetic.invalid", {
+      method: "POST",
+      body,
+      headers: { "stripe-signature": `t=${now},v1=${signature}` },
+    }),
+    secret,
+    () => ({
+      store: sqlStore,
+      stripe,
+      catalogue,
+      erasureSupportKey: "synthetic_key",
+      log: () => {},
+    }),
+    now * 1000,
+    true,
+  );
+  assert.equal(response.status, 200);
+  assert.equal(
+    z.object({ code: z.string() }).parse(await response.json()).code,
+    "receipt_shape_unknown",
+  );
+  assert.equal(
+    await scalar("SELECT UNIX_TIMESTAMP(expiresAt) + 0 AS n FROM egghead_Entitlement"),
+    now,
+  );
+  assert.equal(await sqlStore.unresolvedParkedCount(), 1);
+});
+void test("failure after the actual parked-index insert rolls back its claim, receipt and index together", async () => {
+  const connect = connection();
+  const sqlStore = createMysqlGrantStore(
+    testDatabaseUrl ?? "",
+    decodeURIComponent(url.username),
+    database ?? "",
+    async () => {
+      const sql = await connect();
+      return {
+        ...sql,
+        execute: async (statement, values) => {
+          const result = await sql.execute(statement, values);
+          if (statement.includes("INTO GrantEventParked"))
+            throw new Error("Synthetic parking insert acknowledgement loss");
+          return result;
+        },
+      };
+    },
+  );
+  await assert.rejects(() =>
+    dispatchGrantEvent(
+      renewalEvent,
+      { store: sqlStore, stripe, catalogue, log: () => {} },
+      now * 1000,
+    ),
+  );
+  await mapInOrder(
+    ["GrantEventClaim", "GrantEventReceipt", "GrantEventParked", "GrantEventResolution"],
+    async (table) => assert.equal(await scalar(`SELECT COUNT(*) AS n FROM ${table}`), 0),
+  );
+  assert.equal(
+    await scalar("SELECT UNIX_TIMESTAMP(expiresAt) + 0 AS n FROM egghead_Entitlement"),
+    now,
+  );
 });
 for (const failure of [
   { errno: 1205, code: "ER_LOCK_WAIT_TIMEOUT" },
@@ -1165,7 +1283,7 @@ for (const failure of [
       now,
     );
     await mapInOrder(
-      ["GrantEventClaim", "GrantEventReceipt", "GrantEventResolution"],
+      ["GrantEventClaim", "GrantEventReceipt", "GrantEventParked", "GrantEventResolution"],
       async (table) => assert.equal(await scalar(`SELECT COUNT(*) AS n FROM ${table}`), 0),
     );
   });

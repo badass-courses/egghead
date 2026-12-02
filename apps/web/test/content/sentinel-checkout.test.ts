@@ -72,17 +72,24 @@ afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
 });
-function workshopFixture(kind: "sentinel" | "returned" | "fresh" | "live" | "guest") {
+function workshopFixture(
+  kind: "sentinel" | "returned" | "fresh" | "live" | "guest" | "imported" | "mismatch",
+) {
   const actor = { id: "new_person", email: "person@example.test" };
   const customer = {
     id: "cus_synthetic",
     email: actor.email,
     livemode: false,
-    metadata: { userId: actor.id, egghead_owner: "cb", egghead_owner_timeline: "cb@0" },
+    metadata: {
+      userId:
+        kind === "returned" ? "erased" : kind === "imported" ? "legacy_rails_actor" : actor.id,
+      egghead_owner: kind === "imported" ? "rails" : "cb",
+      egghead_owner_timeline: kind === "imported" ? "rails@0" : "cb@0",
+    },
   };
   const mapping = {
     id: "mc_synthetic",
-    userId: actor.id,
+    userId: kind === "mismatch" ? "other_person" : actor.id,
     identifier: customer.id,
     merchantAccountId: "ma_synthetic",
     status: 1,
@@ -92,15 +99,13 @@ function workshopFixture(kind: "sentinel" | "returned" | "fresh" | "live" | "gue
     retrieve = vi.fn(async (_id: string) => customer),
     update = vi.fn();
   const save = vi.fn(async () => mapping);
-  const ownMapping = vi.fn(async () => (kind === "sentinel" || kind === "live" ? mapping : null));
-  const lookup = vi.fn(async () =>
-    kind === "sentinel" || kind === "returned"
-      ? { userId: "erased" }
-      : kind === "live"
-        ? { userId: actor.id }
-        : null,
+  const ownMapping = vi.fn(async () =>
+    ["sentinel", "live", "returned", "imported", "mismatch"].includes(kind) ? mapping : null,
   );
-  const session = vi.fn(async (_input: unknown) => ({
+  const lookup = vi.fn(async () =>
+    kind === "sentinel" ? { userId: "erased" } : { userId: actor.id },
+  );
+  const session = vi.fn(async (_input: unknown, _options: { idempotencyKey: string }) => ({
     url: "https://checkout.synthetic.invalid/session",
     livemode: false,
   }));
@@ -228,40 +233,66 @@ it("workshop refuses a sentinel Stripe-id mapping before any provider call, even
   expect(f.save).not.toHaveBeenCalled();
   expect(f.session).not.toHaveBeenCalled();
 });
-it("workshop refuses a colliding returned customer id without writing a mapping or creating a session", async () => {
+it("workshop refuses a provider sentinel without customer or mapping mutations", async () => {
   vi.spyOn(console, "error").mockImplementation(() => {});
   const f = workshopFixture("returned");
   await expect(startWorkshopCheckout(f.form)).rejects.toThrow("NEXT_REDIRECT:/checkout/support");
-  expect(f.create).toHaveBeenCalledOnce();
+  expect(f.retrieve).toHaveBeenCalledOnce();
+  expect(f.create).not.toHaveBeenCalled();
   expect(f.save).not.toHaveBeenCalled();
   expect(f.session).not.toHaveBeenCalled();
 });
-it.each(["fresh", "live"] as const)(
-  "workshop uses the shared customer boundary for a %s account",
+it.each(["fresh", "live", "imported"] as const)(
+  "Workshop keeps fresh customer creation for a %s buyer",
   async (kind) => {
     const f = workshopFixture(kind);
     await expect(startWorkshopCheckout(f.form)).rejects.toThrow(
       "NEXT_REDIRECT:https://checkout.synthetic.invalid/session",
     );
-    expect(f.session).toHaveBeenCalledOnce();
     expect(f.session.mock.calls[0]?.[0]).toMatchObject({
-      customer: "cus_synthetic",
+      customer_creation: "always",
+      customer_email: "person@example.test",
       metadata: { userId: "new_person" },
     });
-    expect(f.session.mock.calls[0]?.[0]).not.toHaveProperty("customer_creation");
-    expect(f.create).toHaveBeenCalledTimes(kind === "fresh" ? 1 : 0);
-    expect(f.retrieve).toHaveBeenCalledTimes(kind === "live" ? 1 : 0);
+    expect(f.session.mock.calls[0]?.[0]).not.toHaveProperty("customer");
+    expect(f.create).not.toHaveBeenCalled();
+    expect(f.update).not.toHaveBeenCalled();
+    expect(f.save).not.toHaveBeenCalled();
+    expect(f.retrieve).toHaveBeenCalledTimes(kind === "fresh" ? 0 : 1);
   },
 );
-it("a signed-in Workshop buyer without account email still gets the shared identity guard and a fresh checkout", async () => {
+it("Workshop mapping mismatch goes to support, never a raw action error", async () => {
+  const f = workshopFixture("mismatch");
+  await expect(startWorkshopCheckout(f.form)).rejects.toThrow("NEXT_REDIRECT:/checkout/support");
+  expect(f.session).not.toHaveBeenCalled();
+  expect(f.create).not.toHaveBeenCalled();
+});
+it("a signed-in Workshop buyer without email still starts fresh Checkout", async () => {
   const f = workshopFixture("fresh");
   deps.user.mockResolvedValue({ id: "new_person", email: null });
   await expect(startWorkshopCheckout(f.form)).rejects.toThrow(
     "NEXT_REDIRECT:https://checkout.synthetic.invalid/session",
   );
-  expect(f.create.mock.calls[0]?.[0]).not.toHaveProperty("email");
-  expect(f.save).toHaveBeenCalledOnce();
-  expect(f.session.mock.calls[0]?.[0]).toMatchObject({ customer: "cus_synthetic" });
+  expect(f.session.mock.calls[0]?.[0]).toMatchObject({ customer_creation: "always" });
+  expect(f.session.mock.calls[0]?.[0]).not.toHaveProperty("customer_email");
+});
+it("Workshop keys are scoped to complete fixed parameters, never membership creation", async () => {
+  const f = workshopFixture("imported");
+  await expect(startWorkshopCheckout(f.form)).rejects.toThrow(
+    "NEXT_REDIRECT:https://checkout.synthetic.invalid/session",
+  );
+  const first = f.session.mock.calls[0]?.[1].idempotencyKey;
+  await expect(startWorkshopCheckout(f.form)).rejects.toThrow(
+    "NEXT_REDIRECT:https://checkout.synthetic.invalid/session",
+  );
+  expect(f.session.mock.calls[1]?.[1].idempotencyKey).toBe(first);
+  deps.user.mockResolvedValue({ id: "new_person", email: "changed@example.test" });
+  await expect(startWorkshopCheckout(f.form)).rejects.toThrow(
+    "NEXT_REDIRECT:https://checkout.synthetic.invalid/session",
+  );
+  expect(f.session.mock.calls[2]?.[1].idempotencyKey).not.toBe(first);
+  expect(first).toMatch(/^workshop-checkout:v2:[a-f0-9]{64}$/);
+  expect(f.create).not.toHaveBeenCalled();
 });
 it("membership mapping refusal releases its sessionless reservation before the support redirect", async () => {
   vi.spyOn(console, "error").mockImplementation(() => {});

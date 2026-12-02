@@ -199,7 +199,14 @@ export async function runPlanetScaleSmoke(
     // dev custody is required; this additional empty-schema guard refuses any
     // pre-existing data before the first insert, especially accidental main.
     await mapInOrder(
-      ["egghead_Entitlement", "GrantSubscriptionMap", "GrantEventClaim", "GrantEventReceipt"],
+      [
+        "egghead_Entitlement",
+        "GrantSubscriptionMap",
+        "GrantEventClaim",
+        "GrantEventReceipt",
+        "GrantEventParked",
+        "GrantEventResolution",
+      ],
       async (table) => {
         const rows = z
           .tuple([numericalRows, z.unknown()])
@@ -468,6 +475,8 @@ export async function runPlanetScaleSmoke(
     if (owned !== "none") {
       try {
         await mapInOrder([...eventIds], async (id) => {
+          await sql.execute("DELETE FROM GrantEventResolution WHERE stripeEventId = ?", [id]);
+          await sql.execute("DELETE FROM GrantEventParked WHERE stripeEventId = ?", [id]);
           await sql.execute("DELETE FROM GrantEventReceipt WHERE stripeEventId = ?", [id]);
           await sql.execute("DELETE FROM GrantEventClaim WHERE stripeEventId = ?", [id]);
         });

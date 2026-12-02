@@ -12,6 +12,7 @@ import {
   type ParkedInspection,
 } from "./store";
 import { mapInOrder } from "./in-order";
+import { readParkedFault } from "./parked-fault";
 import { readPayerEvidence } from "./payer-evidence";
 
 export interface GrantConnection {
@@ -26,24 +27,21 @@ const mappings = z.tuple([
   z.array(z.object({ sourceId: z.string().regex(/^[1-9]\d*$/) })),
   z.unknown(),
 ]);
-const parkedFault = z.object({
-  event: z.literal("support_fault"),
-  name: z.literal("erasure_parked_paid_order"),
-  code: z.literal("erasure_parked_paid_order"),
-  reason: z.literal("erasure_sentinel_user"),
-  customerRef: z.union([z.string().regex(/^[a-f0-9]{24}$/), z.literal("unavailable")]).nullable(),
-  retryable: z.literal(false),
-});
 const receiptRows = z.tuple([
-  z.array(z.object({ stripeEventId: z.string(), parked: z.unknown().optional() })),
+  z.array(
+    z.object({
+      stripeEventId: z.string(),
+      parked: z.unknown().optional(),
+      parkedReason: z.string().nullable().optional(),
+      resolvedEventId: z.string().nullable().optional(),
+    }),
+  ),
   z.unknown(),
 ]);
 function duplicateReceipt(row: z.infer<typeof receiptRows>[0][number]) {
-  const raw: unknown = typeof row.parked === "string" ? JSON.parse(row.parked) : row.parked;
-  return {
-    status: "duplicate" as const,
-    ...(raw != null ? { parked: parkedFault.parse(raw) } : {}),
-  };
+  if (row.resolvedEventId) return { status: "duplicate" as const };
+  const parked = readParkedFault(row.parked, Boolean(row.parkedReason));
+  return { status: "duplicate" as const, ...(parked ? { parked } : {}) };
 }
 const inspectionRows = z.tuple([
   z.array(
@@ -51,6 +49,7 @@ const inspectionRows = z.tuple([
       stripeEventId: z.string(),
       observedAt: z.coerce.number(),
       parked: z.unknown(),
+      parkedReason: z.string().nullable().optional(),
       resolvedAt: z.coerce.number().nullable(),
       operator: z.string().nullable(),
     }),
@@ -60,13 +59,13 @@ const inspectionRows = z.tuple([
 function inspectReceipt(raw: unknown): ParkedInspection | null {
   const row = inspectionRows.parse(raw)[0][0];
   if (!row) return null;
-  const value: unknown = typeof row.parked === "string" ? JSON.parse(row.parked) : row.parked;
-  return value == null
+  const parked = readParkedFault(row.parked, Boolean(row.parkedReason));
+  return !parked
     ? null
     : {
         eventId: row.stripeEventId,
         observedAt: row.observedAt,
-        parked: parkedFault.parse(value),
+        parked,
         resolution:
           row.resolvedAt !== null && row.operator !== null
             ? { resolvedAt: row.resolvedAt, operator: row.operator }
@@ -254,13 +253,39 @@ export function createMysqlGrantStore(
 ): GrantStore {
   const options = grantDatabaseOptions(raw, username, database);
   const connection = connect ?? (() => mysql.createConnection(options));
+  const parkingHealth = async () => {
+    const db = await connection();
+    try {
+      const count = z
+        .tuple([
+          z.array(
+            z.object({
+              n: z.coerce.number().int().nonnegative(),
+              configMissingKey: z.coerce.number().int().nonnegative(),
+            }),
+          ),
+          z.unknown(),
+        ])
+        .parse(
+          await db.execute(
+            "SELECT /*vt+ QUERY_TIMEOUT_MS=2000 */ COUNT(*) AS n, COALESCE(SUM(p.reason = 'config_missing_key'), 0) AS configMissingKey FROM GrantEventParked p LEFT JOIN GrantEventResolution x ON x.stripeEventId = p.stripeEventId WHERE x.stripeEventId IS NULL",
+            [],
+          ),
+        )[0][0];
+      if (!count) throw new Error("Grant parking health unavailable");
+      return { unresolved: count.n, configMissingKey: count.configMissingKey };
+    } finally {
+      await db.end();
+    }
+  };
   return {
+    parkingHealth,
     async inspectParked(eventId) {
       const db = await connection();
       try {
         return inspectReceipt(
           await db.execute(
-            "SELECT r.stripeEventId, r.observedAt, JSON_EXTRACT(r.receipt, '$.parked') AS parked, x.resolvedAt, x.operator FROM GrantEventReceipt r LEFT JOIN GrantEventResolution x ON x.stripeEventId = r.stripeEventId WHERE r.stripeEventId = ?",
+            "SELECT r.stripeEventId, r.observedAt, JSON_EXTRACT(r.receipt, '$.parked') AS parked, p.reason AS parkedReason, x.resolvedAt, x.operator FROM GrantEventReceipt r LEFT JOIN GrantEventParked p ON p.stripeEventId = r.stripeEventId LEFT JOIN GrantEventResolution x ON x.stripeEventId = r.stripeEventId WHERE r.stripeEventId = ?",
             [eventId],
           ),
         );
@@ -269,22 +294,7 @@ export function createMysqlGrantStore(
       }
     },
     async unresolvedParkedCount() {
-      const db = await connection();
-      try {
-        const countRows = z
-          .tuple([z.array(z.object({ n: z.coerce.number() })), z.unknown()])
-          .parse(
-            await db.execute(
-              "SELECT /*vt+ QUERY_TIMEOUT_MS=2000 */ COUNT(*) AS n FROM GrantEventReceipt r LEFT JOIN GrantEventResolution x ON x.stripeEventId = r.stripeEventId WHERE JSON_EXTRACT(r.receipt, '$.parked') IS NOT NULL AND x.stripeEventId IS NULL",
-              [],
-            ),
-          );
-        const count = countRows[0][0]?.n;
-        if (count === undefined) throw new Error("Grant parking health unavailable");
-        return count;
-      } finally {
-        await db.end();
-      }
+      return (await parkingHealth()).unresolved;
     },
     async process(eventId, work, prepare, resolution) {
       try {
@@ -297,7 +307,7 @@ export function createMysqlGrantStore(
             if (!resolution) {
               const existing = receiptRows.parse(
                 await db.execute(
-                  "SELECT stripeEventId, JSON_EXTRACT(receipt, '$.parked') AS parked FROM GrantEventReceipt WHERE stripeEventId = ?",
+                  "SELECT r.stripeEventId, JSON_EXTRACT(r.receipt, '$.parked') AS parked, p.reason AS parkedReason, x.stripeEventId AS resolvedEventId FROM GrantEventReceipt r LEFT JOIN GrantEventParked p ON p.stripeEventId = r.stripeEventId LEFT JOIN GrantEventResolution x ON x.stripeEventId = r.stripeEventId WHERE r.stripeEventId = ?",
                   [eventId],
                 ),
               );
@@ -378,13 +388,18 @@ export function createMysqlGrantStore(
               );
               const original = inspectReceipt(
                 await db.execute(
-                  "SELECT /*vt+ QUERY_TIMEOUT_MS=2000 */ stripeEventId, observedAt, JSON_EXTRACT(receipt, '$.parked') AS parked, NULL AS resolvedAt, NULL AS operator FROM GrantEventReceipt WHERE stripeEventId = ? FOR UPDATE",
+                  "SELECT /*vt+ QUERY_TIMEOUT_MS=2000 */ r.stripeEventId, r.observedAt, JSON_EXTRACT(r.receipt, '$.parked') AS parked, p.reason AS parkedReason, NULL AS resolvedAt, NULL AS operator FROM GrantEventReceipt r LEFT JOIN GrantEventParked p ON p.stripeEventId = r.stripeEventId WHERE r.stripeEventId = ? FOR UPDATE",
                   [eventId],
                 ),
               );
               if (claim[0][0]?.stripeEventId !== eventId || original?.eventId !== eventId)
                 throw new Error("No parked event to reconcile");
               originalParked = original.parked;
+              if (
+                resolution.kind === "config_recovery" &&
+                original.parked.reason !== "config_missing_key"
+              )
+                throw new Error("Automatic recovery requires original configuration parking");
               const resolved = receiptRows.parse(
                 await db.execute(
                   "SELECT stripeEventId FROM GrantEventResolution WHERE stripeEventId = ?",
@@ -405,7 +420,7 @@ export function createMysqlGrantStore(
                 if (!duplicate.safeParse(error).success) throw error;
                 const existing = receiptRows.parse(
                   await db.execute(
-                    "SELECT stripeEventId, JSON_EXTRACT(receipt, '$.parked') AS parked FROM GrantEventReceipt WHERE stripeEventId = ?",
+                    "SELECT r.stripeEventId, JSON_EXTRACT(r.receipt, '$.parked') AS parked, p.reason AS parkedReason, x.stripeEventId AS resolvedEventId FROM GrantEventReceipt r LEFT JOIN GrantEventParked p ON p.stripeEventId = r.stripeEventId LEFT JOIN GrantEventResolution x ON x.stripeEventId = r.stripeEventId WHERE r.stripeEventId = ?",
                     [eventId],
                   ),
                 );
@@ -535,6 +550,10 @@ export function createMysqlGrantStore(
             if (Date.now() - startedAt > 15_000)
               throw new Error("Grant transaction deadline exceeded");
             if (receipt.eventId !== eventId) throw new Error("Grant receipt event mismatch");
+            if (resolution?.kind === "config_recovery" && receipt.parked) {
+              await db.rollback();
+              return { status: "duplicate" as const, parked: receipt.parked };
+            }
             if (resolution) {
               assertGrantResolution(receipt, resolution.operator);
               await db.execute(
@@ -550,6 +569,11 @@ export function createMysqlGrantStore(
               await db.execute(
                 "INSERT INTO GrantEventReceipt (stripeEventId, observedAt, receipt) VALUES (?, ?, ?)",
                 [eventId, receipt.observedAt, JSON.stringify(receipt)],
+              );
+            if (!resolution && receipt.parked)
+              await db.execute(
+                "INSERT /*vt+ QUERY_TIMEOUT_MS=2000 */ INTO GrantEventParked (stripeEventId, parkedAt, reason) VALUES (?, ?, ?)",
+                [eventId, receipt.observedAt, receipt.parked.reason],
               );
             await db.commit();
             return { status: "complete" as const, receipt };

@@ -64,7 +64,7 @@ function setup() {
           ],
           [],
         ];
-      if (sql.startsWith("SELECT stripeEventId"))
+      if (sql.startsWith("SELECT r.stripeEventId"))
         return calls.includes("BEGIN") ? [[{ stripeEventId: receipt.eventId }], []] : [[], []];
       if (
         sql.includes("FROM egghead_OrganizationMembership") ||
@@ -167,7 +167,7 @@ describe("grant SQL transaction and credential boundary", () => {
     });
     expect(prepare).toHaveBeenCalledOnce();
     expect(work).not.toHaveBeenCalled();
-    expect(fixture.calls.filter((sql) => sql.startsWith("SELECT stripeEventId"))).toHaveLength(2);
+    expect(fixture.calls.filter((sql) => sql.startsWith("SELECT r.stripeEventId"))).toHaveLength(2);
     expect(fixture.calls).toContain("ROLLBACK");
     expect(fixture.calls).not.toContain("COMMIT");
     expect(fixture.calls.at(-1)).toBe("END");

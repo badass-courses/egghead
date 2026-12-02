@@ -6,6 +6,7 @@ import { createShadowStripeEventsReader, type ShadowStripeReader } from "../shad
 import { dispatchGrantEvent, type GrantDependencies } from "./handler";
 import { grantDependencies } from "./configuration";
 import { replayGetFetch } from "./replay-fetch";
+import { GrantMissingRefusal } from "./store";
 
 const supported = new Set<string>(SHADOW_STRIPE_EVENTS);
 const envelope = z.object({ type: z.string() });
@@ -63,7 +64,37 @@ export async function catchUpGrantEvents(
     // Fresh deadline-bearing deps for EACH event, never a 12-second dependency
     // object reused across an entire catch-up. No backoff while holding locks.
     const dependencies = input.configure();
-    const applied = await dispatchGrantEvent(event, dependencies, input.now ?? Date.now());
+    const original = await dependencies.store.inspectParked(event.id);
+    const recover = Boolean(
+      dependencies.erasureSupportKey &&
+      original?.parked.reason === "config_missing_key" &&
+      !original.resolution,
+    );
+    let applied: Awaited<ReturnType<typeof dispatchGrantEvent>>;
+    try {
+      applied = await dispatchGrantEvent(
+        event,
+        dependencies,
+        input.now ?? Date.now(),
+        recover
+          ? { operator: "automatic_config_recovery", kind: "config_recovery", source: "catch_up" }
+          : undefined,
+      );
+    } catch (error) {
+      if (!(recover && error instanceof GrantMissingRefusal)) throw error;
+      console.error(
+        JSON.stringify({
+          event: "support_fault",
+          name: "grant_missing",
+          code: "grant_missing",
+          reason: "grant_missing",
+          customerRef: original?.parked.customerRef ?? "unavailable",
+          retryable: false,
+        }),
+      );
+      if (!result.parked.includes(event.id)) result.parked.push(event.id);
+      continue;
+    }
     const parked =
       applied.status === "complete"
         ? applied.receipt.parked

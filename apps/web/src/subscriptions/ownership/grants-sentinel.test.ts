@@ -210,7 +210,7 @@ describe("erased financial sentinel parks grant delivery", () => {
           calls.push(sql);
           if (sql.startsWith("INSERT"))
             throw Object.assign(new Error("duplicate"), { code: "ER_DUP_ENTRY" });
-          if (sql.startsWith("SELECT stripeEventId")) {
+          if (sql.startsWith("SELECT r.stripeEventId")) {
             reads++;
             return [
               race && reads === 1
