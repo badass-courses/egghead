@@ -9,6 +9,7 @@ export type BillingFault = {
   kind: "live_subscription" | "charge_after_erasure" | "charge_time_unknown";
 };
 export type BillingIdentity = {
+  id: string;
   hmac: string;
   emails: string[];
   customerIds: string[];
@@ -80,9 +81,12 @@ export async function readStripe(input: {
       live: 0,
       latest: 0,
       recentPaid: false,
+      paidChargesAfterErasure: 0,
       complete: identity.rails?.coverage === "complete",
     };
     const seenSubscriptions = new Set<string>();
+    const seenCharges = new Set<string>();
+    const paidChargeIdsAfterErasure = new Set<string>();
     const observeSub = (sub: z.infer<typeof subRecord>) => {
       if (seenSubscriptions.has(sub.id)) return;
       seenSubscriptions.add(sub.id);
@@ -148,19 +152,32 @@ export async function readStripe(input: {
         }
       };
       const charges = async (cursor: string): Promise<void> => {
+        const erasedAt = Date.parse(identity.rails?.erasureAt ?? "");
+        const since = Math.min(
+          input.asOf - 365 * 86400000,
+          Number.isFinite(erasedAt) ? erasedAt : input.asOf,
+        );
         const params = new URLSearchParams({
           customer,
           limit: "100",
-          "created[gte]": String(Math.floor((input.asOf - 365 * 86400000) / 1000)),
+          "created[gte]": String(Math.floor(since / 1000)),
         });
         if (cursor) params.set("starting_after", cursor);
         const page = chargePage.parse(await get("charges", params));
         for (const charge of page.data) {
-          state.latest = Math.max(state.latest, charge.created * 1000);
-          if (charge.paid && !charge.refunded) state.recentPaid = true;
-          if (charge.created * 1000 > Date.parse(identity.rails?.erasureAt ?? ""))
+          if (seenCharges.has(charge.id)) continue;
+          seenCharges.add(charge.id);
+          if (
+            charge.paid &&
+            !charge.refunded &&
+            charge.created * 1000 >= input.asOf - 365 * 86400000
+          )
+            state.recentPaid = true;
+          if (charge.paid && charge.created * 1000 > Date.parse(identity.rails?.erasureAt ?? "")) {
+            state.paidChargesAfterErasure++;
+            paidChargeIdsAfterErasure.add(charge.id);
             input.onFault({ prefix: identity.hmac.slice(0, 16), kind: "charge_after_erasure" });
-          else if (!identity.rails?.erasureAt && charge.paid && !charge.refunded)
+          } else if (!identity.rails?.erasureAt && charge.paid && !charge.refunded)
             input.onFault({ prefix: identity.hmac.slice(0, 16), kind: "charge_time_unknown" });
         }
         if (page.has_more) {
@@ -172,7 +189,10 @@ export async function readStripe(input: {
       await subs("");
       await charges("");
     });
-    evidence.set(identity.hmac, state);
+    evidence.set(identity.id, {
+      ...state,
+      paidChargeIdsAfterErasure: [...paidChargeIdsAfterErasure].toSorted(),
+    });
   });
   return evidence;
 }

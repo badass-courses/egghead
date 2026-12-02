@@ -11,16 +11,31 @@ export type Change = { table: string; key: Row; before: Row; set: Row | null };
 export type Candidate = {
   id: string;
   hmac: string;
-  group: "returned" | "paid" | "delete" | "erasure-time-unknown";
+  group:
+    | "returned"
+    | "paid"
+    | "delete"
+    | "erasure-time-unknown"
+    | "held: unresolved coverage"
+    | "charged after erasure";
   activity: { any: boolean; noneSinceImport: boolean | null };
   liveSubscriptions: number;
+  paidChargesAfterErasure: number;
+  paidChargeIdsAfterErasure: string[];
   authorityCommitment: string;
   blockers: string[];
   changes: Change[];
 };
 export type StripeEvidence = Map<
   string,
-  { live: number; latest: number; recentPaid?: boolean; complete?: boolean }
+  {
+    live: number;
+    latest: number;
+    recentPaid?: boolean;
+    complete?: boolean;
+    paidChargesAfterErasure?: number;
+    paidChargeIdsAfterErasure?: string[];
+  }
 >;
 export type Match = { hmac: string; rawEmails: string[] };
 export type RailsFacts = {
@@ -252,6 +267,8 @@ export async function buildPlan(input: {
       group: "delete",
       activity: { any: false, noneSinceImport: true },
       liveSubscriptions: 0,
+      paidChargesAfterErasure: 0,
+      paidChargeIdsAfterErasure: [],
       authorityCommitment: keyed(
         { erasureAt: rail?.erasureAt ?? null, importedAt: rail?.importedAt ?? null },
         key,
@@ -382,8 +399,8 @@ export async function buildPlan(input: {
           const timestamp = date(row[name]);
           if (afterErasure(timestamp)) returned = true;
         }
-        if (table === "Account")
-          candidate.blockers.push("OAuth account has no historical sign-in evidence");
+        if (table === "Account" && erasedAt !== null && date(row["createdAt"]) === null)
+          candidate.blockers.push("OAUTH_ACCOUNT_CREATION_UNKNOWN");
       }
     }
     // Identity-bearing JSON may include last sign-in dates or imported timestamps.
@@ -398,15 +415,17 @@ export async function buildPlan(input: {
       const timestamp = date(value);
       if (afterErasure(timestamp)) returned = true;
     }
-    for (const row of [...purchases, ...subscriptions, ...merchantSubscriptions, ...charges]) {
+    for (const row of [...purchases, ...subscriptions, ...merchantSubscriptions]) {
       const created = date(row["createdAt"]);
       if (created === null) candidate.blockers.push("missing financial event date");
       else if (afterErasure(created)) returned = true;
     }
-    const stripeState = stripe.get(hmac);
+    const stripeState = stripe.get(id);
     if (!stripeState || stripeState.complete === false)
       candidate.blockers.push("Stripe evidence missing");
     candidate.liveSubscriptions = stripeState?.live ?? 0;
+    candidate.paidChargesAfterErasure = stripeState?.paidChargesAfterErasure ?? 0;
+    candidate.paidChargeIdsAfterErasure = stripeState?.paidChargeIdsAfterErasure ?? [];
     if (afterErasure(stripeState?.latest ?? null)) returned = true;
     const recent = purchases.some(
       (r) => r["status"] !== "Refunded" && (date(r["createdAt"]) ?? asOf) >= asOf - 365 * 86400000,
@@ -457,13 +476,15 @@ export async function buildPlan(input: {
     };
     candidate.group = timeUnknown
       ? "erasure-time-unknown"
-      : candidate.liveSubscriptions > 0 || railsPaid
-        ? "paid"
-        : returned
-          ? "returned"
-          : recent || stripeState?.recentPaid
-            ? "paid"
-            : "delete";
+      : candidate.paidChargesAfterErasure > 0
+        ? "charged after erasure"
+        : candidate.liveSubscriptions > 0 || railsPaid
+          ? "paid"
+          : returned
+            ? "returned"
+            : recent || stripeState?.recentPaid
+              ? "paid"
+              : "delete";
     // Scan email columns using the same HMAC, never SQL collation/equality. JSON strings are
     // matched exactly to known IDs/emails, not substrings or LIKE. Unmapped matches stop apply.
     for (const [table, source] of Object.entries(snapshot)) {
@@ -547,10 +568,16 @@ export async function buildPlan(input: {
               /email/i.test(column)
             )
               set[column] = null;
-            if (["fields", "payload"].includes(column)) {
+            if (["fields", "payload", "metadata"].includes(column)) {
               set[column] = "{}";
               if (typeof row[column] === "string") {
-                const parsed = z.record(z.string(), z.unknown()).safeParse(JSON.parse(row[column]));
+                let decoded: unknown;
+                try {
+                  decoded = JSON.parse(row[column]);
+                } catch {
+                  candidate.blockers.push(`MALFORMED_JSON:${table}.${column}`);
+                }
+                const parsed = z.record(z.string(), scalar).safeParse(decoded);
                 const identityKeys = new Set([
                   "email",
                   "name",
@@ -565,6 +592,10 @@ export async function buildPlan(input: {
                 ]);
                 if (!parsed.success || Object.keys(parsed.data).some((k) => !identityKeys.has(k)))
                   candidate.blockers.push(`unreviewed financial metadata: ${table}`);
+                else if ("stripeCustomerId" in parsed.data)
+                  set[column] = JSON.stringify({
+                    stripeCustomerId: parsed.data["stripeCustomerId"],
+                  });
               }
             }
           }
@@ -592,7 +623,8 @@ export async function buildPlan(input: {
           // Authored fields may carry PII; retaining authorship is a separate reviewed case.
           candidate.blockers.push("authored content requires individual review");
         } else if (table === "egghead_Organization") {
-          set = { personalOrganizationUserId: null, name: TOMBSTONE, fields: "{}", image: null };
+          set = { personalOrganizationUserId: null, name: TOMBSTONE, fields: "{}" };
+          if ("image" in row) set["image"] = null;
           if (row["personalOrganizationUserId"] !== id)
             candidate.blockers.push("shared organization identity copy");
           if (
@@ -617,6 +649,17 @@ export async function buildPlan(input: {
           if (row["sourceUserId"] === id) set["sourceUserId"] = TOMBSTONE;
           if (row["targetUserId"] === id) set["targetUserId"] = null;
         }
+        // Retained payloads not explicitly scrubbed require field-level review.
+        if (set !== null)
+          for (const column of ["fields", "payload", "metadata"]) {
+            if (
+              column in row &&
+              !(column in set) &&
+              row[column] !== null &&
+              !["{}", ""].includes(String(row[column]))
+            )
+              candidate.blockers.push(`RETAINED_PAYLOAD_REQUIRES_REVIEW:${table}.${column}`);
+          }
         if (set !== null)
           set = Object.fromEntries(
             Object.entries(set).filter(([column, value]) => row[column] !== value),
@@ -630,48 +673,56 @@ export async function buildPlan(input: {
     );
     candidates.push(candidate);
   }
-  // A row reachable from two candidates is never safe to mutate twice independently.
-  const seen = new Set<string>();
-  const protectedRows = new Set(
-    candidates
-      .filter((c) => c.group !== "delete")
-      .flatMap((c) => c.changes.map((change) => sha({ table: change.table, key: change.key }))),
-  );
-  for (const candidate of candidates.filter((c) => c.group === "delete")) {
+  return resolveHolds({ candidates, blockers });
+}
+
+export function resolveHolds(plan: { candidates: Candidate[]; blockers: string[] }): {
+  candidates: Candidate[];
+  blockers: string[];
+} {
+  const { candidates, blockers } = plan;
+  const hashes = new Map<string, Candidate[]>();
+  const owners = new Map<string, Candidate[]>();
+  for (const candidate of candidates) {
+    const same = hashes.get(candidate.hmac) ?? [];
+    same.push(candidate);
+    hashes.set(candidate.hmac, same);
     for (const change of candidate.changes) {
-      const keyRow = sha({ table: change.table, key: change.key });
-      if (seen.has(keyRow) || protectedRows.has(keyRow)) blockers.push("overlapping target rows");
-      seen.add(keyRow);
+      const key = sha({ table: change.table, key: change.key });
+      const current = owners.get(key) ?? [];
+      current.push(candidate);
+      owners.set(key, current);
     }
   }
+  for (const same of hashes.values())
+    if (same.length > 1)
+      for (const candidate of same) candidate.blockers.push("SHARED_TOMBSTONE_HMAC");
+  for (const same of owners.values())
+    if (same.length > 1 && same.some((candidate) => candidate.group === "delete"))
+      for (const candidate of same) candidate.blockers.push("overlapping target rows");
+  for (const candidate of candidates) {
+    candidate.blockers = [...new Set([...candidate.blockers, ...blockers])].toSorted();
+    if (
+      candidate.blockers.includes("SHARED_TOMBSTONE_HMAC") ||
+      (candidate.group === "delete" && candidate.blockers.length)
+    )
+      candidate.group = "held: unresolved coverage";
+  }
   return {
-    candidates: candidates.toSorted((a, b) => a.hmac.localeCompare(b.hmac)),
-    blockers: [...new Set(blockers)].toSorted(),
+    candidates: candidates.toSorted(
+      (a, b) => a.hmac.localeCompare(b.hmac) || a.id.localeCompare(b.id),
+    ),
+    blockers: [],
   };
 }
 
 export function mergePlans(
   plans: Awaited<ReturnType<typeof buildPlan>>[],
 ): Awaited<ReturnType<typeof buildPlan>> {
-  const candidates = plans
-    .flatMap((plan) => plan.candidates)
-    .toSorted((a, b) => a.hmac.localeCompare(b.hmac) || a.id.localeCompare(b.id));
-  const blockers = new Set(plans.flatMap((plan) => plan.blockers));
-  const protectedRows = new Set(
-    candidates
-      .filter((candidate) => candidate.group !== "delete")
-      .flatMap((candidate) =>
-        candidate.changes.map((change) => sha({ table: change.table, key: change.key })),
-      ),
-  );
-  const written = new Set<string>();
-  for (const candidate of candidates.filter((item) => item.group === "delete"))
-    for (const change of candidate.changes) {
-      const key = sha({ table: change.table, key: change.key });
-      if (protectedRows.has(key) || written.has(key)) blockers.add("overlapping target rows");
-      written.add(key);
-    }
-  return { candidates, blockers: [...blockers].toSorted() };
+  return resolveHolds({
+    candidates: plans.flatMap((plan) => plan.candidates),
+    blockers: plans.flatMap((plan) => plan.blockers),
+  });
 }
 
 export function publicReceipt(input: {
@@ -682,7 +733,26 @@ export function publicReceipt(input: {
   asOf: number;
 }) {
   const { plan, key } = input;
-  const groups = { returned: 0, paid: 0, delete: 0, "erasure-time-unknown": 0 };
+  const groups = {
+    returned: 0,
+    paid: 0,
+    delete: 0,
+    "erasure-time-unknown": 0,
+    "held: unresolved coverage": 0,
+    "charged after erasure": 0,
+  };
+  const coverageCodes = new Map<string, number>();
+  for (const candidate of plan.candidates) {
+    const codes = new Set(
+      candidate.blockers.map((reason) =>
+        (reason.split(":")[0] ?? reason)
+          .toUpperCase()
+          .replace(/[^A-Z0-9]+/g, "_")
+          .replace(/^_|_$/g, ""),
+      ),
+    );
+    for (const code of codes) coverageCodes.set(code, (coverageCodes.get(code) ?? 0) + 1);
+  }
   const tables: Record<string, { delete: number; anonymize: number }> = {};
   for (const candidate of plan.candidates) {
     groups[candidate.group]++;
@@ -713,13 +783,23 @@ export function publicReceipt(input: {
         (c) => c.group === "erasure-time-unknown" && c.activity.noneSinceImport === null,
       ).length,
     },
+    blockerCounts: Object.fromEntries(
+      [...coverageCodes].toSorted(
+        ([a, countA], [b, countB]) => countB - countA || a.localeCompare(b),
+      ),
+    ),
+    paidChargesAfterErasure: new Set(
+      plan.candidates.flatMap((candidate) => candidate.paidChargeIdsAfterErasure),
+    ).size,
     liveSubscriptions: plan.candidates.reduce((sum, c) => sum + c.liveSubscriptions, 0),
     blockers: plan.blockers,
     tables,
     targets: plan.candidates.map((c) => ({
+      subject: keyed(c.id, key).slice(0, 16),
       prefix: c.hmac.slice(0, 16),
       group: c.group,
       liveSubscriptions: c.liveSubscriptions,
+      paidChargesAfterErasure: c.paidChargesAfterErasure,
       blockers: [...new Set(c.blockers)].toSorted(),
       tables: Object.fromEntries(
         c.group === "delete"

@@ -114,7 +114,7 @@ before(async () => {
       source: "fixture",
       createdAt: "2026-12-01 00:00:00",
     });
-    stripe.set(hmac, { live: id === "paid" ? 1 : 0, latest: 0 });
+    stripe.set(id, { live: id === "paid" ? 1 : 0, latest: 0 });
     fixtureRails.set(hmac, {
       erasureAt: id === "unknown" ? null : "2026-12-01T00:00:00.000Z",
       userCreatedAt: "2024-01-01T00:00:00.000Z",
@@ -202,7 +202,14 @@ void test("all four groups, recent purchase hold, aggregate-only receipt and enc
     schema: sha(columns),
     asOf,
   });
-  assert.deepEqual(receipt.groups, { returned: 1, paid: 2, delete: 1, "erasure-time-unknown": 1 });
+  assert.deepEqual(receipt.groups, {
+    returned: 1,
+    paid: 2,
+    delete: 1,
+    "erasure-time-unknown": 1,
+    "held: unresolved coverage": 0,
+    "charged after erasure": 0,
+  });
   assert.equal(receipt.tables["egghead_Purchase"]?.anonymize, 1);
   assert.equal(receipt.tables["egghead_VerificationToken"]?.delete, 1);
   assert.equal(receipt.liveSubscriptions, 1);
@@ -301,7 +308,11 @@ void test("unknown email-bearing table blocks apply", async () => {
       asOf,
       stripe,
     });
-    assert.ok(plan.blockers.some((b) => b.includes("egghead_Unexpected.email")));
+    assert.ok(
+      plan.candidates.every((candidate) =>
+        candidate.blockers.some((b) => b.includes("egghead_Unexpected.email")),
+      ),
+    );
   } finally {
     await db.query("DROP TABLE egghead_Unexpected");
   }
@@ -321,9 +332,8 @@ void test("session without creation date preserves rather than guessing", async 
 });
 
 void test("missing Stripe evidence cannot be treated as no subscription", async () => {
-  const hmac = await suppressionHmac("erase@example.invalid", key);
   const evidence = new Map(stripe);
-  evidence.delete(hmac);
+  evidence.delete("erase");
   const plan = await buildPlan({
     snapshot: await snapshot(db, columns),
     columns,
@@ -375,7 +385,10 @@ void test("shared purchase ownership blocks apply", async () => {
         .find((candidate) => candidate.id === "erase")
         ?.blockers.some((blocker) => blocker.includes("shared money")),
     );
-    assert.ok(plan.blockers.includes("overlapping target rows"));
+    assert.equal(
+      plan.candidates.find((candidate) => candidate.id === "erase")?.group,
+      "held: unresolved coverage",
+    );
     const current = await snapshot(db, columns),
       discovery = await discover(db, columns, key);
     const pieces = await Promise.all(
@@ -391,7 +404,10 @@ void test("shared purchase ownership blocks apply", async () => {
         }),
       ),
     );
-    assert.ok(mergePlans(pieces).blockers.includes("overlapping target rows"));
+    assert.equal(
+      mergePlans(pieces).candidates.find((candidate) => candidate.id === "erase")?.group,
+      "held: unresolved coverage",
+    );
   } finally {
     await db.execute("DELETE FROM egghead_MerchantCharge WHERE id = ?", ["shared-charge"]);
     await db.execute("DELETE FROM egghead_MerchantCustomer WHERE id = ?", ["shared-customer"]);
@@ -463,7 +479,11 @@ void test("non-prefixed identity tables and unknown financial metadata also refu
       asOf,
       stripe,
     });
-    assert.ok(plan.blockers.some((b) => b.includes("ExternalIdentityCopy.email")));
+    assert.ok(
+      plan.candidates.every((candidate) =>
+        candidate.blockers.some((b) => b.includes("ExternalIdentityCopy.email")),
+      ),
+    );
   } finally {
     await db.query("DROP TABLE ExternalIdentityCopy");
   }
@@ -666,7 +686,10 @@ void test("every table policy has native fixture rows; retention and review bloc
     for (const table of expected) assert.ok(touched.has(`egghead_${table}`), table);
     assert.ok(candidate.blockers.some((s) => s.includes("authored content")));
     assert.ok(candidate.blockers.some((s) => s.includes("provider event")));
-    assert.ok(candidate.blockers.some((s) => s.includes("historical sign-in")));
+    assert.equal(
+      candidate.blockers.some((s) => s.includes("OAUTH_ACCOUNT_CREATION_UNKNOWN")),
+      true,
+    );
     assert.equal(
       candidate.changes.find((c) => c.table === "egghead_MerchantCustomer")?.set?.["identifier"],
       undefined,
@@ -690,7 +713,7 @@ void test("every table policy has native fixture rows; retention and review bloc
 void test("live subscriptions always group 2; team memberships, new identity columns and look-alikes block", async () => {
   const hmac = await suppressionHmac("erase@example.invalid", key),
     evidence = new Map(stripe);
-  evidence.set(hmac, { live: 1, latest: asOf });
+  evidence.set("erase", { live: 1, latest: asOf });
   assert.equal(
     (
       await buildPlan({
@@ -743,7 +766,9 @@ void test("live subscriptions always group 2; team memberships, new identity col
           asOf,
           stripe,
         })
-      ).blockers.some((s) => s.includes("Entitlement.ownerId")),
+      ).candidates.every((candidate) =>
+        candidate.blockers.some((s) => s.includes("Entitlement.ownerId")),
+      ),
     );
   } finally {
     await db.query("ALTER TABLE egghead_Entitlement DROP COLUMN ownerId");

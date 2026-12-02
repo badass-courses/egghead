@@ -1,4 +1,5 @@
 import mysql from "mysql2/promise";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { performance } from "node:perf_hooks";
 import { refuse } from "./erasure-cb-evidence";
@@ -74,6 +75,26 @@ export async function inventory(db: Db): Promise<Column[]> {
       primary: r.primary === 1,
     }));
 }
+function sameWrittenValue(
+  column: string,
+  actual: CellValues[number] | undefined,
+  expected: CellValues[number],
+): boolean {
+  if (actual === expected) return true;
+  if (
+    !["fields", "payload", "metadata"].includes(column) ||
+    typeof actual !== "string" ||
+    typeof expected !== "string"
+  )
+    return false;
+  try {
+    const left: unknown = JSON.parse(actual),
+      right: unknown = JSON.parse(expected);
+    return isDeepStrictEqual(left, right);
+  } catch {
+    return false;
+  }
+}
 export async function verifyChange(db: Db, change: Change, deadlineAt?: number): Promise<void> {
   const where = Object.keys(change.key)
     .map((k) => `${identifier(k)} <=> ?`)
@@ -89,7 +110,11 @@ export async function verifyChange(db: Db, change: Change, deadlineAt?: number):
     return;
   }
   const row = readback[0];
-  if (readback.length !== 1 || !row || Object.entries(change.set).some(([k, v]) => row[k] !== v))
+  if (
+    readback.length !== 1 ||
+    !row ||
+    Object.entries(change.set).some(([k, v]) => !sameWrittenValue(k, row[k], v))
+  )
     throw new Error("anonymization readback failed");
 }
 export async function mutate(db: Db, change: Change, deadlineAt?: number): Promise<void> {

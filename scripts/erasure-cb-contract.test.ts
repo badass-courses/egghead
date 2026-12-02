@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { readStripe, type BillingIdentity } from "./erasure-cb-stripe";
 import { openPlan, sealPlan } from "./erasure-cb-pass";
-import { sha } from "./erasure-cb-model";
+import { sha, publicReceipt, type Candidate } from "./erasure-cb-model";
 import { purchaseSchema } from "@coursebuilder/core/schemas";
 const key = "synthetic-contract-key";
 void test("published CourseBuilder purchase schema accepts retained money with NULL buyer/user", () => {
@@ -20,6 +20,7 @@ void test("published CourseBuilder purchase schema accepts retained money with N
 });
 async function identity(): Promise<BillingIdentity> {
   return {
+    id: "target",
     hmac: await suppressionHmac("erase@example.invalid", key),
     emails: ["erase@example.invalid"],
     customerIds: ["cus_changed"],
@@ -77,9 +78,11 @@ void test("candidate-scoped GETs, subscriptions use creation only, charges and f
     onFault: (fault) => faults.push(fault),
     http,
   });
-  assert.deepEqual(evidence.get(target.hmac), {
+  assert.deepEqual(evidence.get(target.id), {
     live: 1,
-    latest: 400000,
+    latest: 200000,
+    paidChargesAfterErasure: 1,
+    paidChargeIdsAfterErasure: ["ch_recent"],
     recentPaid: true,
     complete: true,
   });
@@ -101,7 +104,7 @@ void test("partial Rails coverage leaves missing Stripe evidence reachable", asy
     onFault: () => assert.fail(),
     http: () => Promise.resolve(Response.json({ data: [], has_more: false })),
   });
-  assert.equal(evidence.get(target.hmac)?.complete, false);
+  assert.equal(evidence.get(target.id)?.complete, false);
 });
 void test("429 retry honors backoff, failures never become empty billing", async () => {
   let calls = 0;
@@ -125,7 +128,7 @@ void test("429 retry honors backoff, failures never become empty billing", async
       waits.push(ms);
     },
   });
-  assert.equal(evidence.get(target.hmac)?.live, 0);
+  assert.equal(evidence.get(target.id)?.live, 0);
   assert.deepEqual(waits, [1000]);
   await assert.rejects(
     readStripe({
@@ -176,8 +179,8 @@ void test("customer/subscription/charge pagination and exhausted 429 retries are
     http,
   });
   assert.equal(calls, 6);
-  assert.equal(state.get(target.hmac)?.live, 1);
-  assert.equal(state.get(target.hmac)?.latest, 250000);
+  assert.equal(state.get(target.id)?.live, 1);
+  assert.equal(state.get(target.id)?.latest, 100000);
   let attempts = 0;
   await assert.rejects(
     readStripe({
@@ -195,6 +198,56 @@ void test("customer/subscription/charge pagination and exhausted 429 retries are
     /STRIPE_RATE_LIMIT_RETRIES_EXHAUSTED/,
   );
   assert.equal(attempts, 5);
+});
+void test("shared paid-charge observations stay per user but the public aggregate counts unique charges", async () => {
+  const target = await identity(),
+    other = { ...target, id: "other" };
+  const http: typeof fetch = (raw) => {
+    const url = new URL(raw instanceof Request ? raw.url : raw);
+    if (url.pathname === "/v1/charges")
+      assert.ok(target.customerIds.includes(url.searchParams.get("customer") ?? ""));
+    return Promise.resolve(
+      Response.json(
+        url.pathname === "/v1/charges"
+          ? {
+              data: [{ id: "ch_shared", created: 400, paid: true, refunded: false }],
+              has_more: false,
+            }
+          : { data: [], has_more: false },
+      ),
+    );
+  };
+  const evidence = await readStripe({
+    key: "synthetic",
+    hmacKey: key,
+    identities: [target, other],
+    asOf: 500000,
+    http,
+    onFault: () => {},
+  });
+  assert.equal(evidence.size, 2);
+  const candidates: Candidate[] = [target, other].map((subject) => ({
+    id: subject.id,
+    hmac: subject.hmac,
+    group: "held: unresolved coverage",
+    activity: { any: false, noneSinceImport: null },
+    liveSubscriptions: 0,
+    paidChargesAfterErasure: evidence.get(subject.id)?.paidChargesAfterErasure ?? 0,
+    paidChargeIdsAfterErasure: evidence.get(subject.id)?.paidChargeIdsAfterErasure ?? [],
+    authorityCommitment: "fixture",
+    blockers: ["SHARED_TOMBSTONE_HMAC"],
+    changes: [],
+  }));
+  assert.ok(candidates.every((candidate) => candidate.paidChargesAfterErasure === 1));
+  const receipt = publicReceipt({
+    plan: { candidates, blockers: [] },
+    key,
+    source: "fixture",
+    schema: "fixture",
+    asOf: 500000,
+  });
+  assert.equal(receipt.paidChargesAfterErasure, 1);
+  assert.equal(JSON.stringify(receipt).includes("ch_shared"), false);
 });
 void test("receipt SHA is standard and encrypted targets authenticate", () => {
   assert.equal(sha("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");

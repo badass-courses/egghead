@@ -98,6 +98,7 @@ export async function discover(
     fullPayloads?: boolean;
     references?: Map<string, Set<string>>;
     expectedCandidateSha?: string;
+    requiredHashes?: string[];
   } = {},
 ): Promise<Discovery> {
   const result: Discovery = {
@@ -117,7 +118,10 @@ export async function discover(
       result.tombstones.push(...rows);
     },
   });
-  const hashes = new Set(result.tombstones.map((r) => z.string().parse(r["hmac"])));
+  const hashes = new Set([
+    ...result.tombstones.map((r) => z.string().parse(r["hmac"])),
+    ...(options.requiredHashes ?? []),
+  ]);
   const cache = new Map<string, string>(),
     references = new Map<string, Set<string>>(),
     seenHits = new Set<string>();
@@ -296,6 +300,24 @@ export async function targeted(input: {
     rowKeys.set(table, present);
     data[table] = target;
   };
+  const appendChecked = async (table: string, rows: Row[]) => {
+    if (!lock) {
+      append(table, rows);
+      return;
+    }
+    // Relation predicates may be unindexed. Never lock their scans: lock exact primary keys only.
+    const keys = primary(columns, table);
+    await sequence(rows, async (row) => {
+      const locked = await queryRows(
+        db,
+        `SELECT * FROM ${identifier(table)} WHERE ${keys.map((column) => `${identifier(column)} <=> ?`).join(" AND ")} LIMIT 1 FOR UPDATE`,
+        keys.map((column) => row[column] ?? null),
+        deadlineTimeout(readDeadline, "TRANSACTION_READ_BUDGET_EXCEEDED"),
+      );
+      if (locked.length !== 1 || sha(locked[0]) !== sha(row)) refuse("LOCKED_PRIMARY_KEY_DRIFT");
+      append(table, locked);
+    });
+  };
   const read = async (table: string, column: string, raw: Cell[]) => {
     const values = [...new Set(raw.filter((v) => v !== null))];
     if (!values.length || !columns.some((c) => c.table === table && c.column === column)) return;
@@ -313,10 +335,8 @@ export async function targeted(input: {
         select: columns.filter((c) => c.table === table).map((c) => c.column),
         filter: `${identifier(column)} IN (${chunk.map(() => "?").join(",")})`,
         values: chunk,
-        ...(lock ? { lock, deadlineAt: readDeadline } : {}),
-        page: async (rows) => {
-          append(table, rows);
-        },
+        deadlineAt: readDeadline,
+        page: (rows) => appendChecked(table, rows),
       }),
     );
   };
@@ -367,10 +387,8 @@ export async function targeted(input: {
           .map((name) => `${identifier(name)} <=> ?`)
           .join(" AND "),
         values: Object.values(hit.key),
-        ...(lock ? { lock, deadlineAt: readDeadline } : {}),
-        page: async (rows) => {
-          append(hit.table, rows);
-        },
+        deadlineAt: readDeadline,
+        page: (rows) => appendChecked(hit.table, rows),
       });
     },
   );

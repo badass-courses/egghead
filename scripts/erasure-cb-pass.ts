@@ -8,6 +8,7 @@ import { z } from "zod";
 import {
   buildPlan,
   mergePlans,
+  resolveHolds,
   keyed,
   publicReceipt,
   sha,
@@ -42,8 +43,16 @@ import {
   ErasureError,
 } from "./erasure-cb-evidence";
 
+const groupSchema = z.enum([
+  "returned",
+  "paid",
+  "delete",
+  "erasure-time-unknown",
+  "held: unresolved coverage",
+  "charged after erasure",
+]);
 const receiptSchema = z.object({
-  version: z.literal(2),
+  version: z.literal(3),
   mode: z.literal("dry-run"),
   asOf: z.iso.datetime(),
   source: z.string(),
@@ -57,7 +66,8 @@ const receiptSchema = z.object({
   targets: z.array(
     z.object({
       prefix: z.string(),
-      group: z.enum(["returned", "paid", "delete", "erasure-time-unknown"]),
+      subject: z.string(),
+      group: groupSchema,
       liveSubscriptions: z.number(),
       commitment: z.string(),
     }),
@@ -70,7 +80,7 @@ const pinnedPlanSchema = z.object({
     z.object({
       id: z.string(),
       hmac: z.string(),
-      group: z.enum(["returned", "paid", "delete", "erasure-time-unknown"]),
+      group: groupSchema,
     }),
   ),
 });
@@ -186,6 +196,7 @@ function billing(
           : [],
       );
     return {
+      id,
       hmac: match.hmac,
       subscriptionIds,
       emails: [...new Set([...match.rawEmails, z.string().parse(user?.["email"])])],
@@ -402,13 +413,14 @@ export async function runCli(
     const rails = new Map(railsFile.facts.map((row) => [row.hmac, row.evidence]));
     const targetData: Snapshot[] = [],
       targetById = new Map<string, Snapshot>();
-    const timings: { prefix: string; readMs: number; rows: number }[] = [];
+    const timings: { prefix: string; subject: string; readMs: number; rows: number }[] = [];
     await sequence([...discovery.matches], async ([id, match]) => {
       const start = performance.now();
       const data = await targeted({ db, columns, id, match, discovery });
       targetData.push(data);
       targetById.set(id, data);
       timings.push({
+        subject: keyed(id, key).slice(0, 16),
         prefix: match.hmac.slice(0, 16),
         readMs: performance.now() - start,
         rows: Object.values(data).reduce((n, rows) => n + rows.length, 0),
@@ -446,10 +458,17 @@ export async function runCli(
         }),
       );
     });
-    const plan = mergePlans(pieces);
-    plan.blockers.push(...discovery.blockers);
-    if (timings.some((t) => t.readMs > 10000))
-      plan.blockers.push("TRANSACTION_READ_BUDGET_UNPROVEN");
+    const plan = resolveHolds({ ...mergePlans(pieces), blockers: discovery.blockers });
+    for (const candidate of plan.candidates)
+      if (
+        timings.some(
+          (timing) =>
+            timing.subject === keyed(candidate.id, key).slice(0, 16) && timing.readMs > 10000,
+        )
+      ) {
+        candidate.blockers.push("TRANSACTION_READ_BUDGET_UNPROVEN");
+        if (candidate.group === "delete") candidate.group = "held: unresolved coverage";
+      }
     const auxiliarySentinel = needsSentinel(
       plan.candidates.filter((candidate) => candidate.group === "delete"),
     )
@@ -475,7 +494,7 @@ export async function runCli(
             }
           : {}),
       },
-      version: 2,
+      version: 3,
       branch: sourceProof.branch,
       credentialId: sourceProof.credentialId,
       sourceProofSha256: sha(sourceBytes),
@@ -487,6 +506,12 @@ export async function runCli(
       planningMs: performance.now() - planningStart,
       payloadScanMs: scannedMs,
       scannedRows: discovery.scannedRows,
+      attestationRemainingMs: Math.max(
+        0,
+        Math.min(Date.parse(sourceProof.expiresAt), Date.parse(sourceProof.verifiedAt) + 3600000) -
+          Date.now(),
+      ),
+      scanWindowWarning: scannedMs > 15 * 60000 ? "DISCOVERY_MAY_EXCEED_ATTESTATION_WINDOW" : null,
     };
     if (dates.codes.length) {
       if (args.apply) refuse(dates.codes[0] ?? "DATE_AUTHORITY_INVALID");
@@ -532,6 +557,9 @@ export async function runCli(
         event: "dry_run",
         sha256: sha(bytes),
         groups: fullReceipt.groups,
+        blockerCounts: fullReceipt.blockerCounts,
+        paidChargesAfterErasure: fullReceipt.paidChargesAfterErasure,
+        payloadScanMs: scannedMs,
         expectedDeleteCount: fullReceipt.groups.delete,
         readyForApply:
           !fullReceipt.blockers.length &&
@@ -596,7 +624,7 @@ export async function runCli(
         let state: "not-started" | "open" | "commit-requested" | "commit-acknowledged" =
           "not-started";
         try {
-          const identity = identities.find((item) => item.hmac === candidate.hmac);
+          const identity = identities.find((item) => item.id === candidate.id);
           if (!identity) refuse("BILLING_IDENTITY_MISSING");
           const freshStripe = await readStripe({ ...stripeInput, identities: [identity] });
           if (deps.beforeTransaction) await deps.beforeTransaction(candidate, db);
@@ -660,6 +688,7 @@ export async function runCli(
             event: "user_committed",
             sentinelEffect,
             prefix: candidate.hmac.slice(0, 16),
+            subject: keyed(candidate.id, key).slice(0, 16),
             rows: changes.length,
             transactionMs: performance.now() - start,
           });
@@ -700,6 +729,31 @@ export async function runCli(
           refuse("FINAL_USER_READBACK_FAILED");
         await sequence(candidate.changes, (change) => verifyChange(db, change));
       });
+      const rediscoveryStarted = performance.now();
+      const finalColumns = await inventory(db);
+      if (sha(await schemaSql(db, finalColumns)) !== schema) refuse("FINAL_SCHEMA_DRIFT");
+      const deletedHashes = new Set(deletePlan.candidates.map((candidate) => candidate.hmac));
+      const remaining = await discover(db, finalColumns, key, {
+        requiredHashes: [...deletedHashes],
+      });
+      const leftovers = remaining.hits.filter(
+        (hit) => hit.kind === "email" && deletedHashes.has(hit.hmac),
+      );
+      await journal({
+        event: "rediscovery",
+        scanMs: performance.now() - rediscoveryStarted,
+        remainingEmailHits: leftovers.length,
+        scanBlockers: remaining.blockers.length,
+        remainingIdentityMatches: [...remaining.matches.values()].filter((match) =>
+          deletedHashes.has(match.hmac),
+        ).length,
+      });
+      if (
+        remaining.blockers.length ||
+        leftovers.length ||
+        [...remaining.matches.values()].some((match) => deletedHashes.has(match.hmac))
+      )
+        refuse("FINAL_SUPPRESSION_REDISCOVERY_FAILED");
       await sequence([...targetById], async ([id, before]) => {
         if (deleteIds.has(id)) return;
         const match = discovery.matches.get(id);
@@ -709,12 +763,10 @@ export async function runCli(
       });
       if (sentinelInserts !== (auxiliarySentinel === "absent" ? 1 : 0))
         refuse("SENTINEL_WRITE_COUNT_DRIFT");
-      const heldIds = new Set(
-        sealed.targets.filter((t) => t.group !== "delete").map((t) => t.hmac),
-      );
+      const heldIds = new Set(sealed.targets.filter((t) => t.group !== "delete").map((t) => t.id));
       const heldStripe = await readStripe({
         ...stripeInput,
-        identities: identities.filter((i) => heldIds.has(i.hmac)),
+        identities: identities.filter((i) => heldIds.has(i.id)),
       }).catch(async (error: unknown) => {
         await journal({ event: "held_billing_unavailable", code: errorCode(error) });
         return null;
@@ -723,7 +775,7 @@ export async function runCli(
         pinned.targets.filter((t) => t.group !== "delete"),
         async (held) => {
           const latest = heldStripe
-            ? [...heldStripe].find(([hmac]) => hmac.slice(0, 16) === held.prefix)?.[1]
+            ? [...heldStripe].find(([id]) => keyed(id, key).slice(0, 16) === held.subject)?.[1]
             : undefined;
           if (latest?.live !== held.liveSubscriptions)
             await journal({
