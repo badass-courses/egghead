@@ -106,13 +106,14 @@ void test("Ruby and Node authenticate recipient-only OAEP/GCM transport; tamperi
   assert.throws(() => recipientFingerprint(pair.privateKey), /RECIPIENT_PUBLIC_KEY_FORMAT_INVALID/);
   assert.throws(() => recipientFingerprint(""), /RECIPIENT_PUBLIC_KEY_FORMAT_INVALID/);
   const encoded = result.stdout.trim();
-  assert.equal(
-    transportLineFromCapture(
-      JSON.stringify({
-        events: [{ message: encoded.slice(0, 100) }, { message: encoded.slice(100) }],
-      }),
-    ),
-    encoded,
+  assert.throws(
+    () =>
+      transportLineFromCapture(
+        JSON.stringify({
+          events: [{ message: encoded.slice(0, 100) }, { message: encoded.slice(100) }],
+        }),
+      ),
+    /TRANSPORT_ENVELOPE_LINE_COUNT_INVALID/,
   );
 });
 void test("task input preserves exact candidate and authority bytes and binds the recipient", async () => {
@@ -326,9 +327,19 @@ void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise,
   const capture = path.join(dir, "cloudwatch.json"),
     privateKey = path.join(dir, "recipient.private.pem"),
     out = path.join(dir, "rails.sealed");
-  await writeFile(capture, JSON.stringify({ events: [{ message: produced.stdout }] }), {
-    mode: 0o600,
-  });
+  await writeFile(
+    capture,
+    JSON.stringify({
+      events: [
+        { message: "profile startup noise" },
+        { message: produced.stdout },
+        { message: "bundler warning" },
+      ],
+    }),
+    {
+      mode: 0o600,
+    },
+  );
   await writeFile(privateKey, pair.privateKey, { mode: 0o600 });
   assert.equal(await decryptRailsFile({ capture, privateKey, out }), transportSha(sealed));
   assert.equal(await readFile(out, "utf8"), sealed.toString());
@@ -370,6 +381,69 @@ void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise,
       assert.match(failed.stderr, /RAILS_BUNDLE_FETCH_OR_SHA_INVALID/);
       return true;
     },
+  );
+});
+void test("task overrides disable Honeybadger report data and Scout monitoring", () => {
+  const result = makeTaskOverrides({
+    bundleSha: transportSha("synthetic-bundle"),
+    bundleUrl: bundleUrl(),
+    publicPem: pair.publicKey,
+    container: "rails-app",
+  });
+  const env = new Map(
+    result.overrides.containerOverrides[0]?.environment.map((entry) => [entry.name, entry.value]),
+  );
+  assert.equal(env.get("HONEYBADGER_REPORT_DATA"), "false");
+  assert.equal(env.get("SCOUT_MONITOR"), "false");
+});
+void test("capture selects exactly one structural envelope line and never joins profile noise or fragments", () => {
+  const line = Buffer.from(
+    JSON.stringify({
+      version: 1,
+      algorithm: "RSA-3072-OAEP-SHA256+AES-256-GCM",
+      recipientSha256: "0".repeat(64),
+      plaintextSha256: "1".repeat(64),
+      wrappedKey: Buffer.alloc(384).toString("base64"),
+      iv: "0".repeat(24),
+      tag: "0".repeat(32),
+      ciphertext: Buffer.from("synthetic-ciphertext").toString("base64"),
+    }),
+  ).toString("base64");
+  assert.equal(
+    transportLineFromCapture('{"profile":"noise"}\nBundler warning\n' + line + "\nmore noise\n"),
+    line,
+  );
+  assert.equal(
+    transportLineFromCapture(
+      JSON.stringify({
+        events: [
+          { message: "profile noise" },
+          { message: line + "\n" },
+          { message: "bundler warning" },
+        ],
+      }),
+    ),
+    line,
+  );
+  assert.throws(
+    () => transportLineFromCapture("noise only"),
+    /TRANSPORT_ENVELOPE_LINE_COUNT_INVALID/,
+  );
+  assert.throws(
+    () => transportLineFromCapture(line + "\n" + line),
+    /TRANSPORT_ENVELOPE_LINE_COUNT_INVALID/,
+  );
+  assert.throws(
+    () =>
+      transportLineFromCapture(
+        JSON.stringify({
+          events: [
+            { message: line.slice(0, line.length / 2) },
+            { message: line.slice(line.length / 2) },
+          ],
+        }),
+      ),
+    /TRANSPORT_ENVELOPE_LINE_COUNT_INVALID/,
   );
 });
 void test("key resolution uses production name first, supports fallback, and rejects conflicts and missing bytes", () => {

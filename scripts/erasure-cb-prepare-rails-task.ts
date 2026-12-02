@@ -99,6 +99,8 @@ export function measureTaskOverrides(input: {
           `bundle exec ruby -rnet/http -ropenssl -rbase64 -rzlib -rstringio -rjson -rtmpdir -rdigest -e ${quoted}`,
         ],
         environment: [
+          { name: "HONEYBADGER_REPORT_DATA", value: "false" },
+          { name: "SCOUT_MONITOR", value: "false" },
           { name: "ERASURE_BUNDLE_URL", value: url },
           { name: "ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM", value: input.publicPem },
         ],

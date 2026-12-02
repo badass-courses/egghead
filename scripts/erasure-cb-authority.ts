@@ -13,7 +13,7 @@ const iso = z.iso.datetime({ offset: true });
 export const authorityReceiptSchema = z.object({
   version: z.literal(1),
   dataset: z.literal("egghead-rails"),
-  apiHost: z.enum(["api.axiom.co", "api.eu.axiom.co"]),
+  apiHost: z.literal("api.axiom.co"),
   apl: z.string(),
   countApl: z.string(),
   startTime: iso,
@@ -79,12 +79,11 @@ export async function collectAuthority(input: {
     refuse("AUTHORITY_CANDIDATE_DUPLICATE");
   const endTime = new Date(iso.parse(input.endTime)).toISOString();
   const queries = authorityQueries(endTime);
-  const apiHost = z
-    .enum(["api.axiom.co", "api.eu.axiom.co"])
-    .parse(input.apiHost ?? "api.axiom.co");
+  const apiHost = "api.axiom.co";
+  if (input.apiHost !== undefined && input.apiHost !== apiHost) refuse("AXIOM_API_HOST_REFUSED");
   const query = async (apl: string) => {
     const response = await (input.http ?? fetch)(
-      `https://${apiHost}/v1/datasets/_apl?format=tabular&nocache=true`,
+      "https://api.axiom.co/v1/datasets/_apl?format=tabular&nocache=true",
       {
         method: "POST",
         redirect: "error",

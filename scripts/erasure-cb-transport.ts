@@ -73,8 +73,14 @@ export function recipientFingerprint(pem: string) {
     refuse("RECIPIENT_PUBLIC_KEY_FORMAT_INVALID");
   return sha(key.export({ type: "spki", format: "der" }));
 }
+function parseTransportEnvelope(line: string) {
+  const envelope = envelopeSchema.parse(JSON.parse(base64(line).toString("utf8")));
+  if (base64(envelope.wrappedKey).length !== 384) refuse("TRANSPORT_WRAPPED_KEY_INVALID");
+  if (base64(envelope.ciphertext).length === 0) refuse("TRANSPORT_CIPHERTEXT_EMPTY");
+  return envelope;
+}
 export function decryptTransport(line: string, privatePem: string): Buffer {
-  const envelope = envelopeSchema.parse(JSON.parse(base64(line.trim()).toString("utf8")));
+  const envelope = parseTransportEnvelope(line.trim());
   const key = createPrivateKey(privatePem);
   if (key.asymmetricKeyType !== "rsa" || key.asymmetricKeyDetails?.modulusLength !== 3072)
     refuse("RECIPIENT_RSA_3072_REQUIRED");
@@ -82,7 +88,6 @@ export function decryptTransport(line: string, privatePem: string): Buffer {
   if (recipientFingerprint(publicPem) !== envelope.recipientSha256)
     refuse("TRANSPORT_RECIPIENT_MISMATCH");
   const wrapped = base64(envelope.wrappedKey);
-  if (wrapped.length !== 384) refuse("TRANSPORT_WRAPPED_KEY_INVALID");
   const contentKey = privateDecrypt(
     { key, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" },
     wrapped,
@@ -144,13 +149,29 @@ export function sealTaskInput(input: {
   return Buffer.concat([iv, cipher.getAuthTag(), encrypted]).toString("base64");
 }
 export function transportLineFromCapture(bytes: string): string {
-  const trimmed = bytes.trim();
-  if (!trimmed.startsWith("{")) return trimmed;
-  const capture = z
-    .object({ events: z.array(z.object({ message: z.string() })) })
-    .parse(JSON.parse(bytes));
-  return capture.events
-    .map((event) => event.message)
-    .join("")
-    .trim();
+  let text = bytes;
+  try {
+    const capture = z
+      .object({ events: z.array(z.object({ message: z.string() })) })
+      .safeParse(JSON.parse(bytes));
+    if (capture.success) text = capture.data.events.map((event) => event.message).join("\n");
+  } catch {
+    // A raw log can start with a JSON profile line without being a JSON capture.
+  }
+  const candidates = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => {
+      if (!line) return false;
+      try {
+        parseTransportEnvelope(line);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+  const [line] = candidates;
+  if (candidates.length !== 1 || line === undefined)
+    refuse("TRANSPORT_ENVELOPE_LINE_COUNT_INVALID");
+  return line;
 }

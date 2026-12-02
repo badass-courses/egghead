@@ -84,6 +84,24 @@ async function input() {
     token: "synthetic-query-token",
   };
 }
+void test("authority pins api.axiom.co and refuses every alternate host before HTTP", async () => {
+  const args = await input();
+  let calls = 0;
+  const http: typeof fetch = (url, options) => {
+    calls++;
+    return httpFor(rows)(url, options);
+  };
+  await sequence(
+    ["api.eu.axiom.co", "api.axiom.co.evil.invalid", "https://api.axiom.co", ""],
+    async (apiHost) => {
+      await assert.rejects(collectAuthority({ ...args, apiHost, http }), /AXIOM_API_HOST_REFUSED/);
+    },
+  );
+  assert.equal(calls, 0);
+  const accepted = await collectAuthority({ ...args, apiHost: "api.axiom.co", http });
+  assert.equal(accepted.receipt.apiHost, "api.axiom.co");
+  assert.equal(calls, 2);
+});
 void test("authority uses exact confirmed columns, counts missing email, reduces duplicate starts and re-queries deterministically", async () => {
   const args = await input();
   const first = await collectAuthority({ ...args, http: httpFor(rows) });
