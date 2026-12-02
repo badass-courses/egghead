@@ -5,6 +5,7 @@ import { userSchema } from '@coursebuilder/core/schemas/user-schema'
 import { checkoutSessionCompletedEvent } from '@coursebuilder/core/schemas/stripe/checkout-session-completed'
 import { courseBuilderCoreFunctions } from '@coursebuilder/server'
 import { assertErasureWorkflowIds } from '@/coursebuilder/erasure-workflow'
+import { readFileSync } from 'node:fs'
 
 const registered = vi.hoisted(() => ({
 	erased: false,
@@ -272,6 +273,20 @@ it.each(['checkout', 'invoice'])(
 	},
 )
 
+it('Edge OpenGraph database imports exclude auth and workflow registration', () => {
+	const files = [
+		'src/app/api/og/[slug]/route.tsx',
+		'src/app/(content)/[post]/opengraph-image.tsx',
+		'src/app/(content)/posts/[slug]/opengraph-image.tsx',
+	]
+	for (const file of files)
+		expect(readFileSync(file, 'utf8')).toContain("from '@/db/connection'")
+	const connection = readFileSync('src/db/connection.ts', 'utf8')
+	expect(connection).not.toMatch(
+		/from ['"].*(?:inngest|erasure-workflow|auth|db\/index)/,
+	)
+})
+
 it('real Inngest function ids, including app-prefixed ids, keep registration live', () => {
 	const client = new Inngest({ id: 'synthetic-registry' })
 	const functions = courseBuilderCoreFunctions.map((entry) =>
@@ -310,3 +325,69 @@ it('registry alarms on missing or duplicate SDK ids without taking the route dow
 		'erasure_workflow_registry_mismatch',
 	)
 })
+
+it.each(['prefixed', 'renamed'] as const)(
+	'actual config never registers unguarded paid work for %s ids',
+	async (mode) => {
+		const fulfilled = vi.fn(async () => ({ fulfilled: true }))
+		const paid = [
+			'stripe-checkout-session-completed',
+			'stripe-invoice-payment-succeeded',
+		]
+		const definitions = courseBuilderCoreFunctions.map((entry) =>
+			paid.includes(entry.config.id)
+				? {
+						...entry,
+						config: {
+							...entry.config,
+							id:
+								mode === 'prefixed'
+									? `sdk-${entry.config.id}`
+									: `renamed-${entry.config.id.replace('stripe-', '')}`,
+						},
+						handler: fulfilled,
+					}
+				: entry,
+		)
+		vi.resetModules()
+		registered.functions.clear()
+		vi.doMock('@coursebuilder/server', () => ({
+			courseBuilderCoreFunctions: definitions,
+		}))
+		const alarm = vi.spyOn(console, 'error').mockImplementation(() => {})
+		vi.stubEnv('EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY', undefined)
+		try {
+			await import('@/inngest/inngest.config')
+			for (const entry of definitions.filter(
+				(entry) => entry.handler === fulfilled,
+			)) {
+				const fn = registered.functions.get(entry.config.id)?.handler
+				if (typeof fn !== 'function')
+					throw new Error('Paid definition did not register')
+				const result: unknown = await (async () => {
+					const value: unknown = await Reflect.apply(fn, undefined, [
+						{
+							runId: 'synthetic-registry-drift-run',
+							event: { id: 'synthetic-drift-event', data: {} },
+						},
+					])
+					return value
+				})().catch((error: unknown) => error)
+				expect(result).toMatchObject({
+					message:
+						mode === 'prefixed'
+							? 'erasure_paid_order_configuration_missing'
+							: 'erasure_parked_paid_order',
+				})
+			}
+			expect(fulfilled).not.toHaveBeenCalled()
+			if (mode === 'renamed')
+				expect(JSON.stringify(alarm.mock.calls)).toContain(
+					'erasure_workflow_registry_mismatch',
+				)
+		} finally {
+			vi.doUnmock('@coursebuilder/server')
+			vi.resetModules()
+		}
+	},
+)

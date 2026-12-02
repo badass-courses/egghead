@@ -13,6 +13,8 @@ import { postPurchaseEmail } from './functions/post-purchase-email'
 import {
 	assertErasureWorkflowIds,
 	guardPaidOrder,
+	matchesErasureWorkflowId,
+	parkUnprovedWorkflow,
 } from '@/coursebuilder/erasure-workflow'
 import { syncPostToEgghead } from './functions/sync-post-to-egghead'
 import { syncPostsToEggheadLessons } from './functions/sync-posts-to-egghead-lessons'
@@ -22,21 +24,32 @@ import {
 } from './functions/video-resource-attached'
 import { syncVideoResourceData } from './functions/video-resource-created'
 
-assertErasureWorkflowIds(courseBuilderCoreFunctions)
+const protectedInventory = assertErasureWorkflowIds(courseBuilderCoreFunctions)
 
 export const inngestConfig = {
 	client: inngest,
 	functions: [
 		...courseBuilderCoreFunctions
-			.filter(({ config }) => config.id !== 'send-post-purchase-email')
+			.filter(
+				({ config }) =>
+					!matchesErasureWorkflowId(config.id, 'send-post-purchase-email'),
+			)
 			.map(({ config, trigger, handler }) =>
 				inngest.createFunction(
 					config,
 					trigger,
-					config.id === 'stripe-checkout-session-completed' ||
-						config.id === 'stripe-invoice-payment-succeeded'
+					matchesErasureWorkflowId(
+						config.id,
+						'stripe-checkout-session-completed',
+					) ||
+						matchesErasureWorkflowId(
+							config.id,
+							'stripe-invoice-payment-succeeded',
+						)
 						? guardPaidOrder(handler, isSuppressedPaidIdentity)
-						: handler,
+						: protectedInventory
+							? handler
+							: parkUnprovedWorkflow,
 				),
 			),
 		postPurchaseEmail,

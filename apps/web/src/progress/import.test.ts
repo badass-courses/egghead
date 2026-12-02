@@ -792,6 +792,73 @@ describe.skipIf(!testDatabaseUrl)(
       expect(byName.has("organizationMembershipId")).toBe(true);
     });
 
+    it("normalizes padded mixed-case source and stored emails for progress matching", async () => {
+      await db.execute("UPDATE egghead_User SET email = ? WHERE id = 'cb_epsilon'", [
+        " Epsilon@Example.TEST ",
+      ]);
+      const receipt = await runProgressImport({
+        db,
+        apply: true,
+        source: memoryRailsProgressSource([
+          railsUser(106, "  EPSILON@example.test ", [lesson(1, "lesson-a", 14)]),
+        ]),
+      });
+      expect(receipt.users).toMatchObject({ matchedByEmail: 1, unmatchedNoCbUser: 0 });
+      expect(receipt.rows.inserted).toBe(1);
+    });
+
+    it("repeat series count one completion and source creation stamps never re-plan a completed row", async () => {
+      const user = railsUser(
+        106,
+        "epsilon@example.test",
+        [],
+        [
+          {
+            railsPlaylistId: 50,
+            railsSeriesId: null,
+            slug: "course-x",
+            completedAt: RAILS_DAY(14),
+            createdAt: "2024-01-14T12:00:00.000001Z",
+          },
+          {
+            railsPlaylistId: 50,
+            railsSeriesId: null,
+            slug: "course-x",
+            completedAt: RAILS_DAY(13),
+            createdAt: "2024-01-13T12:00:00.000001Z",
+          },
+        ],
+      );
+      const first = await runProgressImport({
+        db,
+        apply: true,
+        source: memoryRailsProgressSource([user]),
+      });
+      expect(first.series).toMatchObject({ seen: 1 });
+      expect(first.rows).toMatchObject({ inserted: 1, collapsedDuplicates: 1 });
+      // Model an existing import written before sourceCreatedAt was stamped.
+      await db.execute(
+        "UPDATE egghead_ResourceProgress SET fields = JSON_REMOVE(fields, '$.railsImport.sourceCreatedAt') WHERE userId = 'cb_epsilon'",
+      );
+      const before = await snapshot(db);
+      const deduped = { ...user, series: user.series.slice(0, 1) };
+      const planned = await runProgressImport({
+        db,
+        apply: false,
+        source: memoryRailsProgressSource([deduped]),
+      });
+      expect(planned.rows.toUpdate).toBe(0);
+      const again = await runProgressImport({
+        db,
+        runId: first.runId,
+        apply: true,
+        insertsOnly: true,
+        source: memoryRailsProgressSource([deduped]),
+      });
+      expect(again.rows).toMatchObject({ inserted: 0, updated: 0, toUpdate: 0 });
+      expect(await snapshot(db)).toEqual(before);
+    });
+
     it("repeat views count one lesson and plan one insert with the latest eligible completion", async () => {
       const receipt = await runProgressImport({
         db,

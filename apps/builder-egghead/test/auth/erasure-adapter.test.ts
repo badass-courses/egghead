@@ -373,6 +373,33 @@ it.skipIf(!rawUrl)(
 	},
 )
 
+it('purchase-only token refuses a missing key even when called outside the purchase handler', async () => {
+	const { createPurchaseEmailVerificationToken } = await import('@/db')
+	vi.stubEnv('EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY', undefined)
+	await expect(
+		createPurchaseEmailVerificationToken({
+			identifier: EMAIL,
+			token: 'synthetic-strict-purchase',
+			expires: new Date('2026-12-01T00:00:00Z'),
+		}),
+	).rejects.toThrow('erasure_purchase_token_configuration_missing')
+	expect(driver.queries).toHaveLength(0)
+})
+
+it.each([
+	' One@Example.test ',
+	'one@localhost',
+	'SIGMAΣ@example.test',
+	'one+tag@example.test',
+])('both apps use the same requested-email normalizer: %s', async (input) => {
+	const { emailProvider } = await import('@/coursebuilder/email-provider')
+	const { normalizeRequestedEmailIdentifier } =
+		await import('@egghead/core/erasure-identity')
+	expect(emailProvider.normalizeIdentifier?.(input)).toBe(
+		normalizeRequestedEmailIdentifier(input),
+	)
+})
+
 it.skipIf(!rawUrl)(
 	'published purchase verification permits a lifted buyer while generic tokens still refuse',
 	async () => {

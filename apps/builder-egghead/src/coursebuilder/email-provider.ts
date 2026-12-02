@@ -2,18 +2,10 @@ import { isSignInSuppressed } from '@/coursebuilder/erasure-suppression'
 import { env } from '@/env.mjs'
 import { requestedSignInAdapter } from '@/db'
 import EmailProvider from 'next-auth/providers/nodemailer'
-import { normalizeSuppressionEmail } from '@egghead/core/erasure-suppression'
+import { normalizeRequestedEmailIdentifier } from '@egghead/core/erasure-identity'
 
 const smtpProvider = EmailProvider({
-	normalizeIdentifier: (value) => {
-		const email = normalizeSuppressionEmail(value)
-		if (
-			!/^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(email) ||
-			/[,;<>()"\p{Cc}]/u.test(email)
-		)
-			throw new Error('Invalid email address')
-		return email
-	},
+	normalizeIdentifier: normalizeRequestedEmailIdentifier,
 	from: env.NEXT_PUBLIC_SUPPORT_EMAIL,
 	server: {
 		host: env.EMAIL_SERVER_HOST,
@@ -27,6 +19,7 @@ const smtpProvider = EmailProvider({
 
 export const emailProvider = {
 	...smtpProvider,
+	normalizeIdentifier: normalizeRequestedEmailIdentifier,
 	async sendVerificationRequest(
 		params: Parameters<typeof smtpProvider.sendVerificationRequest>[0],
 	) {

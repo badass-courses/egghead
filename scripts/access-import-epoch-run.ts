@@ -17,6 +17,16 @@ function combine(checks: readonly ImportEpochCheck[]): ImportEpochCheck {
   return (createdAt) => unique.some((check) => check(createdAt));
 }
 
+function indexCandidates(pairs: readonly (readonly [string, string])[]) {
+  const result = new Map<string, Set<string>>();
+  for (const [key, id] of pairs) {
+    const ids = result.get(key) ?? new Set<string>();
+    ids.add(id);
+    result.set(key, ids);
+  }
+  return result;
+}
+
 /** Compile one run's address evidence. The original key/normalization is reused;
  * neither digests nor key bytes become plan options, receipts or stdout.
  * Matching indexes only restrict privacy here. They never create/link an identity.
@@ -70,17 +80,17 @@ export async function accessImportEpochContext(input: {
   // Same legacy-first/collation-aware index as the ordinary matcher. Unlike
   // that matcher, duplicate candidates are all restricted, never given authority.
   const keyFor = emailKeyFor(input.snapshot);
-  const byLegacy = new Map(
+  const byLegacy = indexCandidates(
     input.snapshot.users.flatMap((user) =>
       user.legacyRailsUserId ? [[user.legacyRailsUserId, user.id] as const] : [],
     ),
   );
-  const byEmail = new Map(
+  const byEmail = indexCandidates(
     input.snapshot.users.flatMap((user) =>
       [user.email, ...user.matchedExportEmails].map((email) => [keyFor(email), user.id] as const),
     ),
   );
-  const relationships = new Map<string, string>();
+  const relationships = new Map<string, readonly string[]>();
   const sourceOwn = new Map<string, ImportEpochCheck>();
   await input.source.users.reduce<Promise<void>>(
     (previous, user) =>
@@ -88,24 +98,30 @@ export async function accessImportEpochContext(input: {
         const fact = await identity(user.email);
         if (fact.private) sourcePrivate.add(user.railsUserId);
         if (fact.epoch) sourceOwn.set(user.railsUserId, fact.epoch);
-        const target =
-          byLegacy.get(user.railsUserId) ??
-          (user.email ? byEmail.get(keyFor(user.email)) : undefined);
-        if (!target) return undefined;
-        relationships.set(user.railsUserId, target);
-        if (fact.private) cbPrivate.add(target);
-        if (fact.epoch) cbChecks.set(target, [...(cbChecks.get(target) ?? []), fact.epoch]);
+        const targets = [
+          ...(byLegacy.get(user.railsUserId) ??
+            (user.email ? byEmail.get(keyFor(user.email)) : undefined) ??
+            []),
+        ];
+        relationships.set(user.railsUserId, targets);
+        for (const target of targets) {
+          if (fact.private) cbPrivate.add(target);
+          if (fact.epoch) cbChecks.set(target, [...(cbChecks.get(target) ?? []), fact.epoch]);
+        }
         return undefined;
       }),
     Promise.resolve(),
   );
   const byCbUserId = new Map([...cbChecks].map(([id, checks]) => [id, combine(checks)]));
   const byRailsUserId = new Map(sourceOwn);
-  for (const [id, target] of relationships) {
-    if (cbPrivate.has(target)) sourcePrivate.add(id);
-    const targetCheck = byCbUserId.get(target);
+  for (const [id, targets] of relationships) {
+    if (targets.some((target) => cbPrivate.has(target))) sourcePrivate.add(id);
+    const checks = targets.flatMap((target) => {
+      const check = byCbUserId.get(target);
+      return check ? [check] : [];
+    });
     const own = sourceOwn.get(id);
-    if (targetCheck) byRailsUserId.set(id, combine(own ? [own, targetCheck] : [targetCheck]));
+    if (checks.length) byRailsUserId.set(id, combine(own ? [own, ...checks] : checks));
   }
   // Privacy-only legacy bindings also redact orphan/source diagnostics. These
   // subjects never enter the ordinary matching inventory.

@@ -13,16 +13,13 @@ import { and, eq, isNull } from 'drizzle-orm'
 import { erasureSuppression } from './erasure-suppression'
 import { stripeProvider } from '@/coursebuilder/stripe-provider'
 import { mysqlTable } from '@/db/mysql-table'
-import { env } from '@/env.mjs'
-import { Client } from '@planetscale/database'
-import { drizzle } from 'drizzle-orm/planetscale-serverless'
+import { db } from './connection'
+export { db } from './connection'
 
 import { DrizzleAdapter } from '@coursebuilder/adapter-drizzle'
 import type { mySqlDrizzleAdapter } from '@coursebuilder/adapter-drizzle/mysql'
 
 import * as schema from './schema'
-
-export const db = drizzle(new Client({ url: env.DATABASE_URL }), { schema })
 
 // Keep the existing published factory for every unwrapped port. The public
 // MySQL signature supplies its type without reintroducing the old any generic.
@@ -122,9 +119,14 @@ const requestedPermission = suppressionCheck('send')
  * independently checks the stored SDK/NFC target before persistence. */
 export const createPurchaseEmailVerificationToken = guardVerificationToken(
 	async (email) => {
+		if (!keyConfigured())
+			throw new Error('erasure_purchase_token_configuration_missing')
 		if (await requestedPermission(email)) return true
 		const target = await existing(email)
-		return target ? requestedPermission(target.email) : false
+		const refused = target ? await requestedPermission(target.email) : false
+		if (!keyConfigured())
+			throw new Error('erasure_purchase_token_configuration_missing')
+		return refused
 	},
 	createToken,
 )

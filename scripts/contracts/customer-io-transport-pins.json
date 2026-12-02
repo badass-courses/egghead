@@ -34,7 +34,7 @@
   "scripts/erasure-cb-pass.ts": "829cff9d25d87dcff0d8f1bb16d5fca562c4b83279da202020787d28f4c340ae",
   "scripts/erasure-cb-stripe.ts": "e7d8b42c885bc91c351b704ce4b723bf75f5674cdcedcae452b4ed73a00fd828",
   "scripts/erasure-suppression-export.ts": "c4834d6cf77131e812d40b53323181250174d3a6ec5e91220fe9d9b9bb197eea",
-  "scripts/erasure-wiring-run.ts": "870f77cdb3e6c708fdb00711fb399b7324061c20fa189d999ef055c2260acbf9",
+  "scripts/erasure-wiring-run.ts": "b36d711a60697255030a567fc17f994970c060bed93db6af65b20e6a396a80e6",
   "scripts/feeds-mysql-test.ts": "69f0233ee48ebf1a5d55e7955b6519829f3a3c145adda7573257f50183bcb46e",
   "scripts/fixtures/erasure-cb/guard-repo.ts": "803052e8f57c570efc6e7b7d56ae05bb0cc301903a8bdee51a40a8772efd9537",
   "scripts/not-found-status-smoke.ts": "13a0236a3123cb76ac0f9d561820c2ac846325cefaa9078c6993ec79e84af816",

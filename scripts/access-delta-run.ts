@@ -147,6 +147,7 @@ export function emailMoveCollisions(
 }
 
 export interface DeltaAnalysis {
+  readonly erasureActiveRefusals: number;
   /** Internal reporting boundary context, never serialized as executable data. */
   readonly reportPrivacy: AccessReportPrivacy;
   readonly erasureSourceRecordsExcluded: ReturnType<typeof accessEvidenceAfterLift>["excluded"];
@@ -772,6 +773,7 @@ export function analyze(
   }
   const reference = options.reportPrivacy?.reference ?? options.erasureOpaqueId;
   return {
+    erasureActiveRefusals: 0,
     reportPrivacy: {
       railsUserIds: privateRailsIds,
       cbUserIds: privateCbIds,
@@ -857,7 +859,7 @@ export async function analyzeDatabase(
     reference,
   });
   const evidence = accessEvidenceAfterLift(railsExport, context.policy);
-  return analyze(evidence.projected, snapshot, nowMs, {
+  const analysis = analyze(evidence.projected, snapshot, nowMs, {
     ...options,
     erasureEpochPolicy: context.policy,
     erasureSourceRecordsExcluded: evidence.excluded,
@@ -875,6 +877,14 @@ export async function analyzeDatabase(
     // Domain-separated keyed references, never raw ids/suffixes or key bytes.
     erasureOpaqueId: reference,
   });
+  const scope = accessWriteEmails(railsExport, snapshot, analysis.plan.ops);
+  const check = createSuppressionCheck({
+    purpose: "identity",
+    key: () => key,
+    contains: suppressionSnapshotContains(rows, "identity"),
+  });
+  const refused = await Promise.all(scope.map((email) => check(email)));
+  return { ...analysis, erasureActiveRefusals: refused.filter(Boolean).length };
 }
 
 /**
@@ -1260,6 +1270,10 @@ export function buildReceipt(
   };
 
   const failures: string[] = [];
+  if (analysis.erasureActiveRefusals > 0)
+    failures.push(
+      `erasure_active_tombstone: ${analysis.erasureActiveRefusals} in-scope identities refuse before writes`,
+    );
   const heldCount = plan.erasureOrgHolds.heldRevocations.count;
   const hasErasureHolds = plan.erasureOrgHolds.count > 0 || heldCount > 0;
   const scopeAccepted = gate.acceptErasureOrgHolds === plan.erasureOrgHolds.scopeSha256;
@@ -1543,6 +1557,69 @@ export interface ApplyRunOptions {
  * not turn an unrelated held member into a whole-run refusal. Existing linked
  * recipients are still checked by current address in each write transaction.
  */
+export function accessWriteEmails(
+  source: RailsAccessExport,
+  snapshot: CbSnapshot,
+  ops: readonly DeltaOp[],
+): string[] {
+  const ids = new Set<string>();
+  const organizations = new Set<string>();
+  const railsIds = new Set<string>();
+  const emails = new Set<string>();
+  const fields = (metadata: Record<string, unknown> | null | undefined) => {
+    const id = metadata?.["legacyRailsUserId"] ?? metadata?.["railsUserId"];
+    if (typeof id === "string") railsIds.add(id);
+  };
+  for (const op of ops) {
+    if ("railsUserId" in op) railsIds.add(op.railsUserId);
+    if ("userId" in op && op.userId) ids.add(op.userId);
+    if (op.kind === "user_create") {
+      ids.add(op.user.id);
+      emails.add(op.user.email);
+    }
+    if (op.kind === "user_email_update") {
+      emails.add(op.email);
+      emails.add(op.previousEmail);
+    }
+    if ("organization" in op) organizations.add(op.organization.id);
+    const membership =
+      "membership" in op
+        ? op.membership
+        : "membershipId" in op
+          ? snapshot.memberships.find((row) => row.id === op.membershipId)
+          : undefined;
+    const entitlement =
+      "entitlement" in op
+        ? op.entitlement
+        : "entitlementId" in op
+          ? snapshot.entitlements.find((row) => row.id === op.entitlementId)
+          : undefined;
+    if (membership) {
+      if (membership.userId) ids.add(membership.userId);
+      if (membership.organizationId) organizations.add(membership.organizationId);
+      fields(membership.fields);
+    }
+    if (entitlement) {
+      if (entitlement.userId) ids.add(entitlement.userId);
+      if (entitlement.organizationId) organizations.add(entitlement.organizationId);
+      fields(entitlement.metadata);
+    }
+  }
+  for (const member of snapshot.memberships)
+    if (member.organizationId && organizations.has(member.organizationId)) {
+      if (member.userId) ids.add(member.userId);
+      fields(member.fields);
+    }
+  for (const user of [...snapshot.users, ...(snapshot.privacySubjects ?? [])])
+    if (ids.has(user.id)) {
+      emails.add(user.email);
+      if (user.legacyRailsUserId) railsIds.add(user.legacyRailsUserId);
+    }
+  for (const user of source.users)
+    if (railsIds.has(user.railsUserId) && user.email) emails.add(user.email);
+  return [...emails];
+}
+
 export async function assertAccessSourceNotSuppressed(input: {
   emails: readonly (string | null)[];
   check: SuppressionCheck;
@@ -1582,13 +1659,9 @@ export async function applyAndVerify(
     contains: suppressionSnapshotContains(tombstones, "identity"),
   });
   await assertAccessSourceNotSuppressed({
-    emails: [
-      ...railsExport.users.map((user) => user.email),
-      ...target.users.map((user) => user.email),
-      ...(target.privacySubjects ?? []).map((user) => user.email),
-    ],
+    emails: accessWriteEmails(railsExport, target, ops),
     // One run-owned preflight snapshot, not one SQL read per source/target
-    // address. Active target tombstones still refuse the ENTIRE run. Each
+    // address. Active tombstones in this write scope refuse the run. Each
     // actual write keeps its separate, fresh transactional privacy check.
     check: preflight,
   });

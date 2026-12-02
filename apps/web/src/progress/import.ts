@@ -199,13 +199,13 @@ export async function matchCbUsers(
   const byEmail = new Map<string, CbUserRow>();
 
   if (emails.length > 0) {
-    // `email` uses the database's case-insensitive default collation, so this
-    // matches the lower-cased export and still uses the unique index.
+    // Raw exports preserve source identity for privacy. Normalize both sides
+    // of this matching-only lookup; NO PAD collations do not ignore spaces.
     const [byEmailRows] = await db.execute<CbUserRow[]>(
       `
         SELECT id, email, legacyRailsUserId
         FROM egghead_User
-        WHERE email IN (${placeholders(emails.length)})
+        WHERE LOWER(TRIM(email)) IN (${placeholders(emails.length)})
       `,
       emails,
     );
@@ -577,7 +577,15 @@ function candidatesForUser(input: {
     });
   }
 
+  const seriesRows = new Map<string, RailsUserProgress["series"][number]>();
   for (const series of user.series) {
+    const key = JSON.stringify([series.railsPlaylistId, series.railsSeriesId, series.slug]);
+    const previous = seriesRows.get(key);
+    if (previous) receipt.rows.collapsedDuplicates += 1;
+    if (!previous || completedAtFor(series.completedAt) > completedAtFor(previous.completedAt))
+      seriesRows.set(key, series);
+  }
+  for (const series of seriesRows.values()) {
     receipt.series.seen += 1;
     let resourceId =
       series.railsPlaylistId === null

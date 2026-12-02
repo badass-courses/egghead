@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import ts from "typescript";
 import type { ApplyOptions } from "../apps/web/src/access/rails-access-delta-store";
+import { parsePlan, parseCursor } from "../apps/web/src/access/rails-access-delta-plan";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { accessEvidenceAfterLift } from "../apps/web/src/access/erasure-import-epoch";
 import {
@@ -129,6 +130,41 @@ function receipt(
     previousBackingCounts: null,
   });
 }
+
+void test("old v7 plans and their v1 cursors refuse with an explicit new dry-run instruction", () => {
+  assert.throws(
+    () => parsePlan(JSON.stringify({ format: "egghead-access-delta-plan/v7" })),
+    /rerun the dry run/,
+  );
+  assert.throws(
+    () => parseCursor(JSON.stringify({ format: "egghead-access-delta-cursor/v1" })),
+    /rerun the dry run/,
+  );
+});
+
+void test("duplicate CB email candidates all inherit the original source lift restriction", async () => {
+  const input = source([railsUser(SOURCE_ID, EMAIL), purchase("new-duplicate", SOURCE_ID, AFTER)]);
+  const target = {
+    ...snapshot(),
+    users: [
+      {
+        id: "cb-duplicate-one",
+        email: EMAIL,
+        legacyRailsUserId: null,
+        matchedExportEmails: [EMAIL],
+      },
+      {
+        id: "cb-duplicate-two",
+        email: EMAIL,
+        legacyRailsUserId: null,
+        matchedExportEmails: [EMAIL],
+      },
+    ],
+  };
+  const result = await plan(input, target);
+  assert.equal(result.context.policy.byCbUserId.get("cb-duplicate-one")?.(LIFT), true);
+  assert.equal(result.context.policy.byCbUserId.get("cb-duplicate-two")?.(LIFT), true);
+});
 
 void test("post-lift grants wait visibly for an existing CB identity, while unrelated safe work proceeds", async () => {
   const input = source([

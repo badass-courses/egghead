@@ -95,7 +95,11 @@ void test("standalone CB has no Customer.io producer outside the named guarded s
 });
 void test("installed generic providers cannot bypass the app guard or re-register the stock purchase sender", () => {
   const registry = source("apps/builder-egghead/src/inngest/inngest.config.ts");
-  assert.match(registry, /filter\([\s\S]*config\.id\s*!==\s*['"]send-post-purchase-email['"]/);
+  assert.match(
+    registry,
+    /filter\([\s\S]*!matchesErasureWorkflowId\(config\.id,\s*['"]send-post-purchase-email['"]/,
+  );
+  assert.match(registry, /protectedInventory[\s\S]*\? handler[\s\S]*: parkUnprovedWorkflow/);
   assert.match(registry, /\bpostPurchaseEmail\b/);
   assert.match(registry, /guardPaidOrder\(handler,\s*isSuppressedPaidIdentity\)/);
   assert.match(registry, /assertErasureWorkflowIds\(courseBuilderCoreFunctions\)/);

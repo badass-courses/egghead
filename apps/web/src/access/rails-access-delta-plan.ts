@@ -11,7 +11,7 @@ import type { DeltaOp } from "./rails-access-delta";
 import { undoRowSchema, type UndoRow } from "./rails-access-delta-rollback";
 
 export const PLAN_FORMAT = "egghead-access-delta-plan/v8";
-export const CURSOR_FORMAT = "egghead-access-delta-cursor/v1";
+export const CURSOR_FORMAT = "egghead-access-delta-cursor/v2";
 
 const erasureHoldReviewPattern = /^(?:ratking:[a-z0-9_-]+|sha256:[0-9a-f]{64})$/;
 export function isErasureHoldReviewReference(value: unknown): value is string {
@@ -241,8 +241,15 @@ export function serializePlan(input: {
   return `${JSON.stringify(file)}\n`;
 }
 
+function currentFormat(text: string, expected: string): unknown {
+  const value: unknown = JSON.parse(text);
+  if (!value || typeof value !== "object" || !("format" in value) || value.format !== expected)
+    throw new Error("Unsupported access plan or cursor version; rerun the dry run");
+  return value;
+}
+
 export function parsePlan(text: string): DeltaPlanFile {
-  const file = planFile.parse(JSON.parse(text));
+  const file = planFile.parse(currentFormat(text, PLAN_FORMAT));
   if (planSha256(file.ops) !== file.planSha256) {
     throw new Error("plan file ops do not match its planSha256; refusing to resume");
   }
@@ -250,7 +257,7 @@ export function parsePlan(text: string): DeltaPlanFile {
 }
 
 export function parseCursor(text: string): ApplyCursor {
-  return cursorFile.parse(JSON.parse(text));
+  return cursorFile.parse(currentFormat(text, CURSOR_FORMAT));
 }
 
 export function newCursor(

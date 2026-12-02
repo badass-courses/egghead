@@ -326,11 +326,24 @@ async function readAll(
     const entry = remember(row);
     if (row.probeEmail) entry.matched.add(row.probeEmail);
   }
-  // Memberships/entitlements are global, while matching above is source-bounded.
-  // Read other referenced current identities for privacy only, not as new matches.
+  // Only source-matched or importer-owned write scopes may pull in CB-only
+  // privacy subjects. Unrelated native organizations are not this run's work.
+  const writeOrganizations = new Set([
+    ...wantedOrganizations,
+    ...membershipRows
+      .filter((row) => found.has(row.userId) || legacyMembership(row.fields))
+      .map((row) => row.organizationId),
+    ...entitlementRows
+      .filter((row) => OWNED.includes(row.sourceType))
+      .flatMap((row) => (row.organizationId ? [row.organizationId] : [])),
+  ]);
   const referenced = new Set([
-    ...membershipRows.map((row) => row.userId),
-    ...entitlementRows.flatMap((row) => (row.userId ? [row.userId] : [])),
+    ...membershipRows
+      .filter((row) => writeOrganizations.has(row.organizationId))
+      .map((row) => row.userId),
+    ...entitlementRows
+      .filter((row) => OWNED.includes(row.sourceType))
+      .flatMap((row) => (row.userId ? [row.userId] : [])),
   ]);
   const privacySubjects = await lookup(
     [...referenced].filter((id) => !found.has(id)),

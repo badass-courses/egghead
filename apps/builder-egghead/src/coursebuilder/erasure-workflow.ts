@@ -20,6 +20,22 @@ import { z } from 'zod'
 
 export const PARKED_PAID_ORDER = ERASURE_PAID_ORDER_PARKED
 
+export function matchesErasureWorkflowId(actual: string, expected: string) {
+	return actual === expected || actual.endsWith(`-${expected}`)
+}
+
+export function parkUnprovedWorkflow(scope: PaidOrderScope): never {
+	console.error(
+		JSON.stringify({
+			event: 'support_fault',
+			code: 'erasure_workflow_parked',
+			inngestRunId: scope.runId,
+			inngestEventId: scope.event.id ?? null,
+		}),
+	)
+	parkPaidOrder(scope, 'workflow_registry_unproved')
+}
+
 /** Assert the published inventory before filtering or wrapping it. A renamed
  * SDK workflow must alarm at registration, not silently lose its boundary.
  */
@@ -32,9 +48,8 @@ export function assertErasureWorkflowIds(
 		'send-post-purchase-email',
 	].filter(
 		(id) =>
-			functions.filter(
-				(entry) => entry.config.id === id || entry.config.id.endsWith(`-${id}`),
-			).length !== 1,
+			functions.filter((entry) => matchesErasureWorkflowId(entry.config.id, id))
+				.length !== 1,
 	)
 	if (mismatches.length > 0) {
 		// Registration must stay live even after SDK identifier changes. Alarm
@@ -230,7 +245,8 @@ export function parkPaidOrder(
 		| 'mail_tombstone'
 		| 'missing_identity'
 		| 'erasure_sentinel_user'
-		| 'source_creation_unproved',
+		| 'source_creation_unproved'
+		| 'workflow_registry_unproved',
 	fault?: ErasureSentinelSupportFault,
 ): never {
 	// Native Stripe handlers require provenance before executing. The shared

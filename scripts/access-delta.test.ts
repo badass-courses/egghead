@@ -2764,6 +2764,54 @@ void describe(
       });
     }
 
+    void test("an active in-scope tombstone fails the dry-run gate before apply", async () => {
+      await resetToJuly();
+      const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+      assert.ok(key);
+      await query("INSERT INTO egghead_ErasureSuppression (hmac, source) VALUES (?, 'fixture')", [
+        await suppressionHmac("u101@example.test", key),
+      ]);
+      const analysis = await run.analyzeDatabase(db, railsExport, NOW_MS, SMALL);
+      assert.ok(analysis.erasureActiveRefusals > 0);
+      const receipt = run.buildReceipt(railsExport, analysis, CTX);
+      assert.equal(receipt.gate.pass, false);
+      assert.ok(
+        receipt.gate.failures.some((failure) => failure.startsWith("erasure_active_tombstone:")),
+      );
+    });
+
+    void test("an unrelated native CB-only tombstone neither enters privacy subjects nor blocks safe grants", async () => {
+      await resetToJuly();
+      const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+      assert.ok(key);
+      await query(
+        "INSERT INTO egghead_User (id, email, role, fields) VALUES ('cb-unrelated-private', 'unrelated-private@example.test', 'user', '{}')",
+      );
+      await query(
+        "INSERT INTO egghead_Organization (id, name, fields) VALUES ('org-unrelated-private', 'Synthetic unrelated', '{}')",
+      );
+      await query(
+        "INSERT INTO egghead_OrganizationMembership (id, organizationId, userId, invitedById, role, fields) VALUES ('seat-unrelated-private', 'org-unrelated-private', 'cb-unrelated-private', 'cb-unrelated-private', 'member', '{}')",
+      );
+      await query("INSERT INTO egghead_ErasureSuppression (hmac, source) VALUES (?, 'fixture')", [
+        await suppressionHmac("unrelated-private@example.test", key),
+      ]);
+      const analysis = await run.analyzeDatabase(db, railsExport, NOW_MS, SMALL);
+      assert.equal(
+        analysis.snapshot.privacySubjects?.some((user) => user.id === "cb-unrelated-private"),
+        false,
+      );
+      assert.equal(analysis.erasureActiveRefusals, 0);
+      const result = await applyAll(analysis.plan.ops, cursorFor(analysis.plan.ops), {
+        batchSize: 5,
+      });
+      assert.equal(result.cursor.complete, true);
+      assert.equal(
+        (await query("SELECT id FROM egghead_User WHERE id = 'cb-unrelated-private'")).length,
+        1,
+      );
+    });
+
     async function selfServiceFixture() {
       await resetToJuly();
       const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
@@ -3024,6 +3072,38 @@ void describe(
       );
       assert.ok(analysis.plan.ops.length > 0);
     });
+
+    void test(
+      "CLI exits 2 when a new shared hold appears during actual apply",
+      { skip: Boolean(process.env["ACCESS_DELTA_MYSQL_FIXTURE_USER_SHA256"]) },
+      async () => {
+        await resetToJuly();
+        const dir = await mkdtemp(path.join(tmpdir(), "access-delta-late-hold-"));
+        let trigger = false;
+        try {
+          const file = await writeExportIn(dir, "rails.jsonl", novemberData(), 0);
+          const out = path.join(dir, "plan");
+          const dry = await cli(["--export", file, "--out", out]);
+          assert.equal(dry.code, 0, dry.stderr);
+          const sha = await planShaIn(out);
+          const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+          assert.ok(key);
+          const hmac = await suppressionHmac("u101@example.test", key);
+          // Owned loopback fixture only. The first actual grant commit introduces
+          // a lift, so subsequent writes and verification see a new shared hold.
+          await query(
+            `CREATE TRIGGER sieve_hold_during_apply AFTER INSERT ON egghead_Entitlement FOR EACH ROW INSERT IGNORE INTO egghead_ErasureSuppression (hmac, source, liftedAt) VALUES ('${hmac}', 'fixture', UTC_TIMESTAMP(3))`,
+          );
+          trigger = true;
+          const applied = await apply(file, out, ["--expect-plan", sha, "--batch-size", "1"]);
+          assert.equal(applied.code, 2, applied.stderr);
+          assert.match(applied.stderr, /erasure_org_holds changed during apply/);
+        } finally {
+          if (trigger) await query("DROP TRIGGER sieve_hold_during_apply");
+          await rm(dir, { recursive: true, force: true });
+        }
+      },
+    );
 
     void test("a late lift skips that identity at the write boundary rather than refusing the run", async () => {
       await resetToJuly();
