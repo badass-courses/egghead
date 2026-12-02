@@ -8,6 +8,8 @@ import { createMysqlGrantStore, grantDatabaseOptions, type GrantConnection } fro
 import type { GrantReceipt } from "./store";
 import { dispatchGrantEvent, handleGrantRequest } from "./handler";
 import { catchUpGrantEvents } from "./catch-up";
+import { createTeamPeriodReader } from "./team-period";
+import { ACCESS_ENTITLEMENT_ROWS_SQL } from "../../access/evaluate";
 import { mapInOrder } from "./in-order";
 import type { ShadowStripeReader } from "../shadow/stripe-reader";
 
@@ -298,27 +300,29 @@ void test(
     assert.equal(await scalar("SELECT COUNT(*) AS n FROM GrantEventReceipt"), 0);
   },
 );
-async function seedNonOwner(grantId: string) {
+async function seedNonOwner(grantId: string, userId = "user_synthetic", railsUserId = "17") {
   const membershipId = `member_${grantId}`;
   await db().execute(
     "INSERT INTO egghead_OrganizationMembership (id,userId,organizationId,fields) VALUES (?,?,?,?)",
     [
       membershipId,
-      "user_synthetic",
+      userId,
       "org_synthetic",
       JSON.stringify({
-        legacyRailsUserId: "17",
+        legacyRailsUserId: railsUserId,
         legacyRailsAccountId: "23",
         hasAccountOwnerRole: false,
+        hasAccountMemberRole: true,
       }),
     ],
   );
   await db().execute(
-    "UPDATE egghead_Entitlement SET organizationId = ?, organizationMembershipId = ?, metadata = ? WHERE id = ?",
+    "UPDATE egghead_Entitlement SET userId = ?, organizationId = ?, organizationMembershipId = ?, metadata = ? WHERE id = ?",
     [
+      userId,
       "org_synthetic",
       membershipId,
-      JSON.stringify({ railsUserId: "17", railsAccountId: "23" }),
+      JSON.stringify({ railsUserId, railsAccountId: "23" }),
       grantId,
     ],
   );
@@ -371,7 +375,7 @@ void test("team zero-quantity renewal updates only eligible source members and o
     },
   };
   await seedNonOwner("grant_synthetic");
-  await seedNonOwner("old_synthetic");
+  await seedNonOwner("old_synthetic", "user_old_synthetic", "18");
   const result = await dispatchGrantEvent(
     {
       id: "evt_team_zero",
@@ -418,6 +422,29 @@ void test("team zero-quantity renewal updates only eligible source members and o
     now,
   );
   assert.equal(await scalar("SELECT COUNT(*) AS n FROM egghead_Entitlement"), 4);
+  // The age cutoff protects this row's expiry, not membership authorization:
+  // the real reader still grants this role holder through the renewed org.
+  const [covered] = await db().execute(ACCESS_ENTITLEMENT_ROWS_SQL, [
+    "user_old_synthetic",
+    "user_old_synthetic",
+    "user_old_synthetic",
+  ]);
+  assert.ok(
+    z
+      .array(z.object({ entitlementType: z.string() }))
+      .parse(covered)
+      .some((row) => row.entitlementType === "egghead_all_access_subscription"),
+  );
+  await db().execute(
+    "UPDATE egghead_OrganizationMembership SET fields = JSON_SET(fields, '$.hasAccountMemberRole', false) WHERE id = ?",
+    ["member_old_synthetic"],
+  );
+  const [removed] = await db().execute(ACCESS_ENTITLEMENT_ROWS_SQL, [
+    "user_old_synthetic",
+    "user_old_synthetic",
+    "user_old_synthetic",
+  ]);
+  assert.equal(z.array(z.unknown()).parse(removed).length, 0);
 });
 void test("team lineage read failure rolls back the real claim and dates", async () => {
   await seedNonOwner("grant_synthetic");
@@ -461,6 +488,137 @@ void test("team lineage read failure rolls back the real claim and dates", async
     now,
   );
 });
+void test(
+  "largest observed team: 12 members plus org, one payer batch, lineage before transaction",
+  { timeout: 10000 },
+  async () => {
+    const people = Array.from({ length: 12 }, (_, index) => ({
+      id: index === 0 ? "grant_synthetic" : `large_member_${index}`,
+      userId: `user_large_${index}`,
+      railsUserId: String(100 + index),
+      index,
+    }));
+    await mapInOrder(people, async (person) => {
+      if (person.index > 0)
+        await db().execute(
+          "INSERT INTO egghead_Entitlement (id,sourceType,sourceId,entitlementType,userId,expiresAt,metadata) VALUES (?,?,?,?,?,FROM_UNIXTIME(?),?)",
+          [
+            person.id,
+            "rails_account_subscription",
+            "7",
+            "egghead_all_access_subscription",
+            person.userId,
+            now,
+            "{}",
+          ],
+        );
+      await seedNonOwner(person.id, person.userId, person.railsUserId);
+    });
+    await db().execute(
+      "INSERT INTO egghead_Entitlement (id,sourceType,sourceId,entitlementType,organizationId,expiresAt,metadata) VALUES (?,?,?,?,?,FROM_UNIXTIME(?),?)",
+      [
+        "large_org",
+        "rails_account_subscription",
+        "7",
+        "egghead_all_access_subscription",
+        "org_synthetic",
+        now,
+        "{}",
+      ],
+    );
+    let lineageFinished = 0,
+      began = 0,
+      batches = 0;
+    const readTeamPeriod = createTeamPeriodReader("synthetic", async () => {
+      assert.equal(began, 0);
+      await new Promise<void>((resolve) => setTimeout(resolve, 30));
+      lineageFinished = Date.now();
+      return Response.json({
+        has_more: false,
+        data: [
+          {
+            id: "in_prior_large",
+            subscription: "sub_synthetic",
+            status: "paid",
+            paid: true,
+            lines: {
+              has_more: false,
+              data: [
+                {
+                  type: "subscription",
+                  subscription: "sub_synthetic",
+                  proration: false,
+                  period: { start: now - 1000, end: now - 100 },
+                },
+              ],
+            },
+          },
+        ],
+      });
+    });
+    const connect = async (): Promise<GrantConnection> => {
+      const sql = await connection()();
+      return {
+        ...sql,
+        beginTransaction: () => {
+          assert.ok(lineageFinished > 0);
+          began = Date.now();
+          return sql.beginTransaction();
+        },
+        execute: (statement, values) => {
+          if (statement.includes("FROM egghead_OrganizationMembership")) {
+            batches++;
+            assert.ok(statement.includes(" IN ("));
+            assert.equal(values.length, 12);
+          }
+          return sql.execute(statement, values);
+        },
+      };
+    };
+    const result = await dispatchGrantEvent(
+      {
+        id: "evt_largest_team",
+        type: "invoice.paid",
+        created: now,
+        data: { object: { id: "in_synthetic", subscription: "sub_synthetic" } },
+      },
+      {
+        stripe,
+        store: createMysqlGrantStore(
+          testDatabaseUrl ?? "",
+          decodeURIComponent(url.username),
+          database ?? "",
+          connect,
+        ),
+        readTeamPeriod,
+        catalogue,
+        log: () => {},
+      },
+      now * 1000,
+    );
+    assert.equal(result.status, "complete");
+    assert.equal(batches, 1);
+    assert.ok(began >= lineageFinished);
+    const lockedMs = Date.now() - began;
+    assert.ok(lockedMs < 15000);
+    assert.equal(
+      await scalar(
+        "SELECT COUNT(*) AS n FROM egghead_Entitlement WHERE expiresAt = FROM_UNIXTIME(?)",
+        [String(end)],
+      ),
+      13,
+    );
+    console.info(
+      JSON.stringify({
+        name: "grant.largest_team.timing",
+        members: 12,
+        rows: 13,
+        payerBatches: batches,
+        lockedMs,
+      }),
+    );
+  },
+);
 void test("catch-up apply uses the real dispatcher and SQL store; rerun is a duplicate", async () => {
   const input = {
     mode: "apply" as const,

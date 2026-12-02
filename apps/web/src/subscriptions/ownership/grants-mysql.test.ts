@@ -56,7 +56,8 @@ function setup() {
           ],
           [],
         ];
-      if (sql.startsWith("SELECT stripeEventId")) return [[{ stripeEventId: receipt.eventId }], []];
+      if (sql.startsWith("SELECT stripeEventId")) return [[], []];
+      if (sql.includes("FROM egghead_OrganizationMembership")) return [[], []];
       return [{ affectedRows: 1 }, []];
     },
   );
@@ -251,6 +252,34 @@ describe("grant SQL transaction and credential boundary", () => {
       vi.unstubAllGlobals();
       timeout.mockRestore();
       manifest.mockRestore();
+    }
+  });
+  it("alarms on nonzero unknown payer evidence without logging identities", () => {
+    const manifest = vi
+      .spyOn(pauseManifestModule, "requireApprovedPauseWaivers")
+      .mockReturnValue(noPauseWaivers);
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    try {
+      const deps = grantDependencies({
+        VERCEL_ENV: "production",
+        EGGHEAD_GRANT_WRITER_ENABLED: "1",
+        GRANT_WRITER_DB_APPROVED: "1",
+        GRANT_WRITER_DATABASE_URL: "mysql://writer:synthetic@aws.connect.psdb.cloud/egghead",
+        GRANT_WRITER_USERNAME: "writer",
+        GRANT_WRITER_DATABASE_NAME: "egghead",
+        STRIPE_SHADOW_READ_KEY: "synthetic",
+      });
+      deps.log({ name: "subscription.grants.complete", counts: { payer_evidence_unknown: 2 } });
+      expect(warning).toHaveBeenCalledWith(
+        JSON.stringify({ name: "subscription.grants.payer_evidence_unknown", count: 2 }),
+      );
+      deps.log({ name: "subscription.grants.complete", counts: { payer_evidence_unknown: 0 } });
+      expect(warning).toHaveBeenCalledTimes(1);
+    } finally {
+      manifest.mockRestore();
+      warning.mockRestore();
+      info.mockRestore();
     }
   });
   it("transaction budget exhaustion rolls back before receipt commit", async () => {

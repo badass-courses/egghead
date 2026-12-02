@@ -12,21 +12,9 @@ import type { PauseWaiverPolicy } from "./pause-waivers";
 
 import type { TeamPeriodReader } from "./team-period";
 
-const stateSchema = z
-  .object({
-    status: z.string(),
-    ended_at: z.number().nullish(),
-    current_period_end: z.number().optional(),
-    // Billing periods are independent of quantity, including legitimate zero.
-    // Strip quantity before calling the legacy shared period helper.
-    items: z
-      .object({ data: z.array(z.object({ current_period_end: z.number().optional() })) })
-      .optional(),
-  })
-  .passthrough();
+const stateSchema = z.object({ status: z.string(), ended_at: z.number().nullish() }).passthrough();
 const unjudgedReasons = new Set<string>([
   "zero_seat_policy_unknown",
-  "unknown_team_roster",
   "grant_ambiguous",
   "deleted_grant",
   "missing_boundary",
@@ -35,7 +23,6 @@ const unjudgedReasons = new Set<string>([
 ]);
 const explainedReasons = new Set<string>([
   "zero_seat_policy_unknown",
-  "unknown_team_roster",
   "map_missing",
   "map_ambiguous",
   "grant_ambiguous",
@@ -179,7 +166,7 @@ export async function replayGrantCopy(input: {
   await mapInOrder([...subscriptions], async (id) => {
     const raw = await input.stripe.retrieve("subscriptions", id);
     const stripe = stateSchema.parse(raw);
-    const period = getStripeSubscriptionCurrentPeriodEnd(stripe);
+    const period = getStripeSubscriptionCurrentPeriodEnd(raw);
     for (const source of input.mapping.get(id) ?? []) {
       for (const row of [...store.grants.values()].filter((grant) => grant.sourceId === source)) {
         const sourceRow = rails.get(source);

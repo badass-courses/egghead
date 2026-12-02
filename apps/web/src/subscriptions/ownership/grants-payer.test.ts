@@ -26,6 +26,23 @@ describe("scoped imported payer evidence", () => {
       ).toBe(hasAccountOwnerRole ? "owner" : "not-owner");
     },
   );
+  it("accepts safe numeric Rails ids without silently treating them as missing owner proof", async () => {
+    expect(
+      await readPayerEvidence(
+        { ...grant, metadata: { railsUserId: 17, railsAccountId: 23 } },
+        async () => ({
+          ...member,
+          fields: { ...member.fields, legacyRailsUserId: 17, legacyRailsAccountId: 23 },
+        }),
+      ),
+    ).toBe("owner");
+    expect(
+      await readPayerEvidence(
+        { ...grant, metadata: { railsUserId: 17, railsAccountId: 23 } },
+        async () => ({ ...member, fields: { ...member.fields, hasAccountOwnerRole: false } }),
+      ),
+    ).toBe("not-owner");
+  });
   it("missing evidence preserves old payer behavior without an unrelated membership read", async () => {
     const lookup = vi.fn(async () => member);
     expect(await readPayerEvidence({ ...grant, metadata: {} }, lookup)).toBe("unknown");

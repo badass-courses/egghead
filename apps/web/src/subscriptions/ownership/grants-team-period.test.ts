@@ -7,6 +7,8 @@ function invoice(start = previous, end = current, subscription = "sub_synthetic"
   return {
     id: "in_previous_synthetic",
     subscription,
+    status: "paid",
+    paid: true,
     lines: {
       has_more: false,
       data: [{ type: "subscription", subscription, proration: false, period: { start, end } }],
@@ -75,6 +77,87 @@ describe("provider team period lineage", () => {
         response([invoice(), { ...invoice(previous - 86400), id: "in_other_synthetic" }]),
       )("sub_synthetic", current),
     ).toEqual({ kind: "refused", reason: "team_period_lineage_ambiguous" });
+  });
+  it("uses only paid history, including an invoice that was open before payment", async () => {
+    await Promise.all(
+      ["draft", "void", "uncollectible", "open"].map(async (status) => {
+        const read = createTeamPeriodReader("synthetic", async () =>
+          response([{ ...invoice(), status, paid: false }]),
+        );
+        expect(await read("sub_synthetic", current)).toEqual({
+          kind: "refused",
+          reason: "team_period_lineage_missing",
+        });
+      }),
+    );
+    expect(
+      await createTeamPeriodReader("synthetic", async () => response())("sub_synthetic", current),
+    ).toMatchObject({ kind: "proved" });
+  });
+  it("pages past an incomplete invoice and checks ambiguity across pages", async () => {
+    const incomplete = {
+      ...invoice(),
+      id: "in_incomplete_synthetic",
+      lines: { ...invoice().lines, has_more: true },
+    };
+    const request = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(response([incomplete], true))
+      .mockResolvedValueOnce(response());
+    expect(
+      await createTeamPeriodReader("synthetic", request)("sub_synthetic", current),
+    ).toMatchObject({ kind: "proved", previousPeriodStart: previous });
+    const ambiguous = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(response([invoice()], true))
+      .mockResolvedValueOnce(response([{ ...invoice(previous - 1), id: "in_second_synthetic" }]));
+    expect(
+      await createTeamPeriodReader("synthetic", ambiguous)("sub_synthetic", current),
+    ).toMatchObject({ kind: "refused", reason: "team_period_lineage_ambiguous" });
+  });
+  it("fails closed at a finite page cap even if an incomplete answer was found", async () => {
+    let page = 0;
+    const request = vi.fn<typeof fetch>(async () =>
+      response([{ ...invoice(), id: `in_page_synthetic_${++page}` }], true),
+    );
+    expect(
+      await createTeamPeriodReader("synthetic", request)("sub_synthetic", current),
+    ).toMatchObject({ kind: "refused", reason: "team_period_lineage_limit" });
+    expect(request).toHaveBeenCalledTimes(5);
+  });
+  it("does not cache failed or refused lookups", async () => {
+    const request = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 429 }))
+      .mockResolvedValueOnce(response([]))
+      .mockResolvedValueOnce(response());
+    const read = createTeamPeriodReader("synthetic", request);
+    await expect(read("sub_synthetic", current)).rejects.toThrow();
+    expect(await read("sub_synthetic", current)).toMatchObject({ kind: "refused" });
+    expect(await read("sub_synthetic", current)).toMatchObject({ kind: "proved" });
+    expect(request).toHaveBeenCalledTimes(3);
+  });
+  it("handles a paid plan switch boundary and refuses an unproved anchor reset", async () => {
+    const switched = {
+      ...invoice(),
+      lines: {
+        ...invoice().lines,
+        data: invoice().lines.data.map((line) =>
+          Object.assign({}, line, { price: { id: "price_previous_plan_synthetic" } }),
+        ),
+      },
+    };
+    expect(
+      await createTeamPeriodReader("synthetic", async () => response([switched]))(
+        "sub_synthetic",
+        current,
+      ),
+    ).toMatchObject({ kind: "proved", previousPeriodStart: previous });
+    expect(
+      await createTeamPeriodReader("synthetic", async () =>
+        response([invoice(previous, current + 86400)]),
+      )("sub_synthetic", current),
+    ).toMatchObject({ kind: "refused", reason: "team_period_lineage_missing" });
   });
   it("HTTP errors, malformed pages and stalled cursors are retryable failures", async () => {
     await Promise.all(

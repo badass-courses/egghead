@@ -7,10 +7,16 @@ export type ImportedPayerRow = {
   organizationMembershipId: string | null;
   metadata: unknown;
 };
-const importedScope = z.object({
-  railsUserId: z.string().regex(/^[1-9]\d*$/),
-  railsAccountId: z.string().regex(/^[1-9]\d*$/),
-});
+const railsId = z.union([
+  z.string().regex(/^[1-9]\d*$/),
+  z
+    .number()
+    .int()
+    .positive()
+    .max(Number.MAX_SAFE_INTEGER)
+    .transform((value) => String(value)),
+]);
+const importedScope = z.object({ railsUserId: railsId, railsAccountId: railsId });
 const memberSchema = z.object({
   id: z.string(),
   userId: z.string(),
@@ -18,8 +24,8 @@ const memberSchema = z.object({
   fields: z.unknown(),
 });
 const scopedRoles = z.object({
-  legacyRailsUserId: z.string(),
-  legacyRailsAccountId: z.string(),
+  legacyRailsUserId: railsId,
+  legacyRailsAccountId: railsId,
   hasAccountOwnerRole: z.boolean(),
 });
 function jsonValue(raw: unknown): unknown {

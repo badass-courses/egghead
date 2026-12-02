@@ -30,7 +30,6 @@ const row: GrantBoundary = {
   payerEvidence: "not-owner",
 };
 const roster = {
-  kind: "members" as const,
   hasLiveMembers: true,
   period: { kind: "proved" as const, previousPeriodStart: previousStart },
 };
@@ -99,7 +98,6 @@ describe("CB-owned team roster boundaries", () => {
         endedAt: null,
         now,
         roster: {
-          kind: "members",
           hasLiveMembers: true,
           period: { kind: "refused", reason: "team_period_lineage_missing" },
         },

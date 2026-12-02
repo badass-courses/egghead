@@ -1,13 +1,19 @@
 import { z } from "zod";
 
+export const MAX_TEAM_PERIOD_PAGES = 5;
 export type TeamPeriodEvidence =
   | { kind: "proved"; previousPeriodStart: number }
-  | { kind: "refused"; reason: "team_period_lineage_missing" | "team_period_lineage_ambiguous" };
+  | {
+      kind: "refused";
+      reason:
+        | "team_period_lineage_missing"
+        | "team_period_lineage_ambiguous"
+        | "team_period_lineage_limit";
+    };
 export type TeamPeriodReader = (
   subscriptionId: string,
   currentPeriodStart: number,
 ) => Promise<TeamPeriodEvidence>;
-
 const reference = z.union([z.string(), z.object({ id: z.string() })]).nullish();
 const referenceId = (value: z.infer<typeof reference>) =>
   typeof value === "string" ? value : value?.id;
@@ -17,6 +23,8 @@ const pageSchema = z.object({
     z.object({
       id: z.string().min(1),
       subscription: reference,
+      status: z.string().nullable(),
+      paid: z.boolean(),
       lines: z.object({
         has_more: z.boolean(),
         data: z.array(
@@ -35,9 +43,10 @@ const pageSchema = z.object({
   ),
 });
 
-/** Per-request GET-only billing lineage. No calendar subtraction, customer
- * mutation, upcoming-invoice synthesis or Rails dependency. The caller supplies
- * the same bounded request function as its other locked Stripe reads.
+/** Bounded GET-only preflight, before the SQL transaction. Paid historical
+ * subscription lines prove the prior period, not previews, voids or calendar
+ * arithmetic. Incomplete embedded invoices are skipped while later pages are
+ * inspected. Cap exhaustion fails closed; it never chooses a partial answer.
  */
 export function createTeamPeriodReader(key: string, request: typeof fetch): TeamPeriodReader {
   const cache = new Map<string, Promise<TeamPeriodEvidence>>();
@@ -47,7 +56,9 @@ export function createTeamPeriodReader(key: string, request: typeof fetch): Team
   ): Promise<TeamPeriodEvidence> => {
     if (!Number.isSafeInteger(currentPeriodStart) || currentPeriodStart <= 0)
       throw new Error("Fresh team period start missing");
-    const readPage = async (after?: string): Promise<TeamPeriodEvidence> => {
+    const starts = new Set<number>();
+    const cursors = new Set<string>();
+    const readPage = async (pageNumber: number, after?: string): Promise<TeamPeriodEvidence> => {
       const query = new URLSearchParams({
         subscription: subscriptionId,
         limit: "100",
@@ -61,12 +72,14 @@ export function createTeamPeriodReader(key: string, request: typeof fetch): Team
       });
       if (!response.ok) throw new Error("Team period Stripe read failed");
       const page = pageSchema.parse(await response.json());
-      const starts = new Set<number>();
       for (const invoice of page.data) {
-        if (referenceId(invoice.subscription) !== subscriptionId) continue;
-        // An incomplete invoice cannot establish a unique previous period.
-        if (invoice.lines.has_more)
-          return { kind: "refused", reason: "team_period_lineage_missing" };
+        if (
+          referenceId(invoice.subscription) !== subscriptionId ||
+          invoice.status !== "paid" ||
+          !invoice.paid ||
+          invoice.lines.has_more
+        )
+          continue;
         for (const line of invoice.lines.data)
           if (
             line.type === "subscription" &&
@@ -78,23 +91,36 @@ export function createTeamPeriodReader(key: string, request: typeof fetch): Team
             starts.add(line.period.start);
       }
       if (starts.size > 1) return { kind: "refused", reason: "team_period_lineage_ambiguous" };
-      for (const previousPeriodStart of starts) return { kind: "proved", previousPeriodStart };
-      if (!page.has_more) return { kind: "refused", reason: "team_period_lineage_missing" };
+      if (!page.has_more) {
+        for (const previousPeriodStart of starts) return { kind: "proved", previousPeriodStart };
+        return { kind: "refused", reason: "team_period_lineage_missing" };
+      }
+      if (pageNumber >= MAX_TEAM_PERIOD_PAGES)
+        return { kind: "refused", reason: "team_period_lineage_limit" };
       const next = page.data.at(-1)?.id;
-      if (!next || next === after) throw new Error("Team period pagination made no progress");
-      // Cursor dependency is serial, not a parallel fan-out. The per-request
-      // deadline bounds this recursion in the production caller.
-      return readPage(next);
+      if (!next || next === after || cursors.has(next))
+        throw new Error("Team period pagination made no progress");
+      cursors.add(next);
+      return readPage(pageNumber + 1, next);
     };
-    return readPage();
+    return readPage(1);
   };
   return (subscriptionId, currentPeriodStart) => {
     const identity = JSON.stringify([subscriptionId, currentPeriodStart]);
-    let evidence = cache.get(identity);
-    if (!evidence) {
-      evidence = read(subscriptionId, currentPeriodStart);
-      cache.set(identity, evidence);
-    }
-    return evidence;
+    const existing = cache.get(identity);
+    if (existing) return existing;
+    const pending = read(subscriptionId, currentPeriodStart);
+    cache.set(identity, pending);
+    const remove = () => {
+      if (cache.get(identity) === pending) cache.delete(identity);
+      return undefined;
+    };
+    // Keep only proved immutable billing lineage. Retry failures/refusals rather
+    // than poisoning every later event in an offline catch-up/replay reader.
+    void pending.then((value) => {
+      if (value.kind === "refused") remove();
+      return undefined;
+    }, remove);
+    return pending;
   };
 }

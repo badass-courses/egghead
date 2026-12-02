@@ -3,13 +3,15 @@ import { z } from "zod";
 const stripeSubscriptionItemSchema = z
   .object({
     current_period_end: z.number().optional(),
-    quantity: z.number().int().positive().nullable().optional(),
+    current_period_start: z.number().nullish(),
+    quantity: z.number().int().nonnegative().nullable().optional(),
   })
   .passthrough();
 
 const stripeSubscriptionShapeSchema = z
   .object({
     current_period_end: z.number().optional(),
+    current_period_start: z.number().nullish(),
     items: z
       .object({
         data: z.array(stripeSubscriptionItemSchema),
@@ -36,6 +38,20 @@ export function getStripeSubscriptionCurrentPeriodEnd(stripeSubscription: unknow
   }
 
   return latestPeriodEnd;
+}
+
+export function getStripeSubscriptionCurrentPeriodStart(stripeSubscription: unknown) {
+  const parsed = stripeSubscriptionShapeSchema.safeParse(stripeSubscription);
+  if (!parsed.success) return null;
+  if (parsed.data.current_period_start != null) return parsed.data.current_period_start;
+  const starts = new Set(
+    (parsed.data.items?.data ?? []).flatMap((item) =>
+      item.current_period_start != null ? [item.current_period_start] : [],
+    ),
+  );
+  if (starts.size !== 1) return null;
+  for (const start of starts) return start;
+  return null;
 }
 
 export function getStripeSubscriptionQuantity(stripeSubscription: unknown) {

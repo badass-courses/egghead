@@ -27,6 +27,7 @@ export type GrantOutcome = {
   previousPeriodStart?: number;
   payerEvidence?: GrantBoundary["payerEvidence"];
   sourceSeats?: number;
+  organizationGrant?: boolean;
   rosterSource?: "cb_live_grants";
   waiverManifestSha256?: string;
   evidenceReason?: Extract<PaidEvidence, { kind: "refused" }>["reason"];
@@ -59,6 +60,7 @@ export interface GrantStore {
   process(
     eventId: string,
     work: (transaction: GrantTransaction) => Promise<GrantReceipt>,
+    prepare?: () => Promise<void>,
   ): Promise<{ status: "duplicate" } | { status: "complete"; receipt: GrantReceipt }>;
 }
 
@@ -73,9 +75,14 @@ export class MemoryGrantStore implements GrantStore {
   ) {
     for (const grant of grants) this.grants.set(grant.id, { ...grant });
   }
-  process(eventId: string, work: (transaction: GrantTransaction) => Promise<GrantReceipt>) {
+  process(
+    eventId: string,
+    work: (transaction: GrantTransaction) => Promise<GrantReceipt>,
+    prepare?: () => Promise<void>,
+  ) {
     const result = this.tail.then(async () => {
       if (this.receipts.has(eventId)) return { status: "duplicate" as const };
+      await prepare?.();
       const copy = new Map([...this.grants].map(([id, grant]) => [id, { ...grant }]));
       const locked = new Map<string, GrantBoundary>();
       const receipt = await work({

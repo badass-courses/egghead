@@ -36,6 +36,13 @@ export function grantDependencies(
     pauseWaivers,
     stripe: createShadowStripeReader(key, read),
     readTeamPeriod: createTeamPeriodReader(key, read),
-    log: (summary) => console.info(JSON.stringify(summary)),
+    log: (summary) => {
+      const unknown = summary.counts["payer_evidence_unknown"] ?? 0;
+      if (unknown > 0)
+        console.warn(
+          JSON.stringify({ name: "subscription.grants.payer_evidence_unknown", count: unknown }),
+        );
+      console.info(JSON.stringify(summary));
+    },
   };
 }

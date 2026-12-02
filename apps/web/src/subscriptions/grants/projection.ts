@@ -3,6 +3,7 @@ import { projectShadowEvent, type ShadowEvent } from "../shadow/projection";
 import type { ShadowStripeReader } from "../shadow/stripe-reader";
 import type { TenantCatalogue } from "../shadow/tenant";
 import type { PauseWaiverPolicy } from "./pause-waivers";
+import { getStripeSubscriptionCurrentPeriodStart } from "../stripe";
 
 const reference = z.union([z.string(), z.object({ id: z.string() })]).nullish();
 const referenceId = (value: z.infer<typeof reference>) =>
@@ -11,7 +12,7 @@ const details = z.object({
   id: z.string(),
   status: z.string(),
   ended_at: z.number().int().nonnegative().nullish(),
-  current_period_start: z.number().int().nonnegative().optional(),
+  current_period_start: z.number().int().nonnegative().nullish(),
   latest_invoice: reference,
   pause_collection: z.object({ behavior: z.string() }).nullable().optional(),
 });
@@ -77,9 +78,11 @@ export async function projectFreshGrantEvent(
   pauseWaivers?: PauseWaiverPolicy,
 ) {
   const subscriptions = new Map<string, z.infer<typeof details>>();
+  const periodStarts = new Map<string, number | null>();
   function remember(raw: unknown) {
     const parsed = details.parse(raw);
     subscriptions.set(parsed.id, parsed);
+    periodStarts.set(parsed.id, getStripeSubscriptionCurrentPeriodStart(raw));
     return raw;
   }
   const reader: ShadowStripeReader = {
@@ -109,7 +112,7 @@ export async function projectFreshGrantEvent(
   return {
     record,
     endedAt: (id: string) => subscriptions.get(id)?.ended_at ?? null,
-    currentPeriodStart: (id: string) => subscriptions.get(id)?.current_period_start ?? null,
+    currentPeriodStart: (id: string) => periodStarts.get(id) ?? null,
     paidEvidence: async (id: string, periodEnd: number | null): Promise<PaidEvidence> => {
       if (event.type.startsWith("charge."))
         return { kind: "refused", reason: "not_extension_event" };
