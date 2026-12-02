@@ -28,6 +28,7 @@ export async function catchUpGrantEvents(
     from: number;
     to: number;
     now?: number;
+    onlyConfiguration?: boolean;
   },
 ) {
   const now = input.now ?? Date.now();
@@ -68,46 +69,58 @@ export async function catchUpGrantEvents(
       }
       const event = shadowEventSchema.parse(raw);
       if (event.created < input.from || event.created >= input.to)
-        throw new Error("Catch-up event outside requested window");
+        throw new CatchUpWindowError("Catch-up event outside requested window");
       result.supported++;
       if (input.mode === "dry-run") continue;
       // Fresh deadline-bearing deps for EACH event, never a 12-second dependency
       // object reused across an entire catch-up. No backoff while holding locks.
       const dependencies = input.configure();
-      const original = await dependencies.store.inspectParked(event.id);
-      indexedParked = Boolean(original?.index && !original.resolution);
-      const recover = Boolean(
-        dependencies.erasureSupportKey &&
-        original?.index?.reason === "config_missing_key" &&
-        !original.resolution,
-      );
-      const applied = await dispatchGrantEvent(
-        event,
-        dependencies,
-        input.now ?? Date.now(),
-        recover
-          ? { operator: "automatic_config_recovery", kind: "config_recovery", source: "catch_up" }
-          : undefined,
-      );
-      const parked =
-        applied.status === "complete"
-          ? applied.receipt.parked
-          : applied.status === "duplicate"
-            ? applied.parked
-            : undefined;
-      if (parked) {
-        const retained = await dependencies.store.inspectParked(event.id);
-        if (retained?.resolution) result.duplicate++;
-        else if (!result.parked.includes(event.id)) result.parked.push(event.id);
-        continue;
-      }
-      if (applied.status === "duplicate") result.duplicate++;
-      else if (applied.status === "complete") {
-        result.complete++;
-        for (const row of applied.receipt.outcomes)
-          result.outcomes[row.reason] = (result.outcomes[row.reason] ?? 0) + 1;
-      } else throw new Error("Supported catch-up event was not receipted");
+      const run = async (store: GrantDependencies["store"]) => {
+        const original = await store.inspectParked(event.id);
+        indexedParked = Boolean(original?.index && !original.resolution);
+        if (
+          input.onlyConfiguration &&
+          (!indexedParked || original?.index?.reason !== "config_missing_key")
+        ) {
+          result.ignored++;
+          return;
+        }
+        const recover = Boolean(
+          dependencies.erasureSupportKey &&
+          original?.index?.reason === "config_missing_key" &&
+          !original.resolution,
+        );
+        const applied = await dispatchGrantEvent(
+          event,
+          { ...dependencies, store },
+          input.now ?? Date.now(),
+          recover
+            ? { operator: "automatic_config_recovery", kind: "config_recovery", source: "catch_up" }
+            : undefined,
+        );
+        const parked =
+          applied.status === "complete"
+            ? applied.receipt.parked
+            : applied.status === "duplicate"
+              ? applied.parked
+              : undefined;
+        if (parked) {
+          const retained = await store.inspectParked(event.id);
+          if (retained?.resolution) result.duplicate++;
+          else if (!result.parked.includes(event.id)) result.parked.push(event.id);
+          return;
+        }
+        if (applied.status === "duplicate") result.duplicate++;
+        else if (applied.status === "complete") {
+          result.complete++;
+          for (const row of applied.receipt.outcomes)
+            result.outcomes[row.reason] = (result.outcomes[row.reason] ?? 0) + 1;
+        } else throw new Error("Supported catch-up event was not receipted");
+      };
+      if (dependencies.store.withEventConnection) await dependencies.store.withEventConnection(run);
+      else await run(dependencies.store);
     } catch (error) {
+      if (error instanceof CatchUpWindowError) throw error;
       if (error instanceof GrantSchemaMissing) reportGrantWriterAlarm("grant_schema_missing");
       const reason =
         error instanceof GrantSchemaMissing

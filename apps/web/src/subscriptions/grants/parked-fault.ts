@@ -30,6 +30,20 @@ export function configurationParkedFault(): z.infer<typeof configuration> {
     retryable: false,
   };
 }
+const drift = configuration.extend({
+  name: z.literal("identity_drift"),
+  code: z.literal("identity_drift"),
+  reason: z.literal("identity_drift"),
+});
+export function identityDriftFault(customerRef: string | null): z.infer<typeof drift> {
+  return drift.parse({
+    ...configurationParkedFault(),
+    name: "identity_drift",
+    code: "identity_drift",
+    reason: "identity_drift",
+    customerRef,
+  });
+}
 const legacyConfiguration = known
   .extend({ reason: z.literal("config_missing_key") })
   .transform(() => configurationParkedFault());
@@ -45,6 +59,7 @@ export type GrantParkedFault =
   | ErasureSentinelSupportFault
   | z.infer<typeof known>
   | z.infer<typeof configuration>
+  | z.infer<typeof drift>
   | z.infer<typeof unknown>;
 export function unknownParkedReceipt(): z.infer<typeof unknown> {
   return {
@@ -61,7 +76,9 @@ export function readParkedFault(raw: unknown, indexed = false): GrantParkedFault
   try {
     const value: unknown = typeof raw === "string" ? JSON.parse(raw) : raw;
     if (value == null) return indexed ? unknownParkedReceipt() : undefined;
-    const parsed = z.union([known, configuration, unknown, legacyConfiguration]).safeParse(value);
+    const parsed = z
+      .union([known, configuration, drift, unknown, legacyConfiguration])
+      .safeParse(value);
     return parsed.success ? parsed.data : unknownParkedReceipt();
   } catch {
     return unknownParkedReceipt();

@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { erasureSentinelSupportFault } from "@egghead/core/erasure-sentinel";
 vi.mock("next/server", () => ({ connection: async () => {} }));
 import { MemoryGrantStore, grantResolutionReceipt } from "../grants/store";
-import { dispatchGrantEvent, type GrantDependencies } from "../grants/handler";
+import { handleGrantRequest, dispatchGrantEvent, type GrantDependencies } from "../grants/handler";
 import { catchUpGrantEvents, grantCatchUpExitCode } from "../grants/catch-up";
 import {
   reconcileParkedGrant,
@@ -16,6 +16,12 @@ import {
 } from "../grants/reconcile-parked";
 import { readImportedGrants } from "../grants/read-snapshot";
 import { GrantSchemaMissing } from "../grants/schema";
+import {
+  runScheduledGrantRecovery,
+  recoverConfigurationGrantEvent,
+  configurationRecoveryEnabled,
+  CONFIG_RECOVERY_RETENTION_SECONDS,
+} from "../grants/scheduled-recovery";
 import {
   assertGrantWriterConfiguration,
   grantWriterConfigurationReadiness,
@@ -120,6 +126,179 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 describe("reviewed sentinel boundaries", () => {
+  it("identity-only preview becoming clean under locks rolls back and returns retryable HTTP503", async () => {
+    const f = fixture(),
+      process = f.store.process.bind(f.store);
+    const spy = vi.spyOn(f.store, "process").mockImplementation((id, work, prepare, resolution) =>
+      process(
+        id,
+        work,
+        async (read) => {
+          await prepare?.(read);
+          f.erased.clear();
+        },
+        resolution,
+      ),
+    );
+    const body = JSON.stringify(event("a")),
+      secret = "synthetic";
+    const signature = createHmac("sha256", secret)
+      .update(now + "." + body)
+      .digest("hex");
+    const response = await handleGrantRequest(
+      new Request("https://synthetic.invalid", {
+        method: "POST",
+        body,
+        headers: { "stripe-signature": "t=" + now + ",v1=" + signature },
+      }),
+      secret,
+      () => f.dependencies,
+      now * 1000,
+      true,
+    );
+    expect(response.status).toBe(503);
+    expect(f.store.receipts.size).toBe(0);
+    expect(f.store.grants.get("grant_a")?.expiresAt).toBe(now + 10);
+    spy.mockRestore();
+    await dispatchGrantEvent(event("a"), f.dependencies, now * 1000);
+    expect(f.store.grants.get("grant_a")?.expiresAt).toBe(now + 1000);
+  });
+  it("scheduled recovery restores parked configuration with no operator or manual catch-up", async () => {
+    const f = fixture();
+    f.erased.clear();
+    await dispatchGrantEvent(
+      event("a"),
+      { ...f.dependencies, erasureSupportKey: undefined },
+      now * 1000,
+    );
+    const original = JSON.stringify(f.store.receipts.get("evt_a"));
+    vi.spyOn(configuration, "grantDependencies").mockReturnValue(f.dependencies);
+    const env = {
+      EGGHEAD_GRANT_WRITER_ENABLED: "1",
+      EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "synthetic_key",
+    };
+    const recovered = await runScheduledGrantRecovery({
+      enabled: () => configurationRecoveryEnabled(env),
+      now: (now + 60) * 1000,
+      discover: (from, to) => f.store.configurationPending(from, to),
+      recover: (eventId, from, to) =>
+        recoverConfigurationGrantEvent({
+          eventId,
+          from,
+          to,
+          now: (now + 60) * 1000,
+          env,
+          readEvent: async () => event("a"),
+        }),
+    });
+    expect(recovered).toMatchObject({ status: "complete", examined: 1 });
+    expect(f.store.grants.get("grant_a")?.expiresAt).toBe(now + 1000);
+    expect(await f.store.unresolvedParkedCount()).toBe(0);
+    expect(JSON.stringify(f.store.receipts.get("evt_a"))).toBe(original);
+  });
+  it.each([
+    {},
+    { EGGHEAD_GRANT_WRITER_ENABLED: "1" },
+    { EGGHEAD_GRANT_WRITER_ENABLED: "true", EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "key" },
+  ])("schedule does not open a port while disabled or key missing", async (env) => {
+    const discover = vi.fn(),
+      recover = vi.fn();
+    expect(
+      await runScheduledGrantRecovery({
+        enabled: () => configurationRecoveryEnabled(env),
+        now: now * 1000,
+        discover,
+        recover,
+      }),
+    ).toEqual({ status: "disabled" });
+    expect(discover).not.toHaveBeenCalled();
+    expect(recover).not.toHaveBeenCalled();
+  });
+  it("scheduled discovery is retention bounded and later events run after a failed recovery", async () => {
+    const discover = vi.fn(async () => ["evt_bad", "evt_good"]),
+      recover = vi.fn(async (id) => {
+        if (id === "evt_bad") throw new Error("private");
+      });
+    await expect(
+      runScheduledGrantRecovery({ enabled: () => true, now: now * 1000, discover, recover }),
+    ).rejects.toThrow("failed events");
+    expect(discover).toHaveBeenCalledWith(now - CONFIG_RECOVERY_RETENTION_SECONDS, now);
+    expect(recover.mock.calls.map((row) => row[0])).toEqual(["evt_bad", "evt_good"]);
+  });
+  it("an out-of-window event aborts enumeration instead of consuming later renewals", async () => {
+    const f = fixture();
+    f.erased.clear();
+    let later = false;
+    const stripe = {
+      events: async function* () {
+        yield { ...event("a"), created: now - 1000 };
+        later = true;
+        yield event("b");
+      },
+    };
+    await expect(
+      catchUpGrantEvents({
+        mode: "apply",
+        approved: true,
+        configure: () => f.dependencies,
+        stripe,
+        from: now - 1,
+        to: now + 1,
+        now: now * 1000,
+      }),
+    ).rejects.toThrow("outside requested window");
+    expect(later).toBe(false);
+    expect(f.store.receipts.size).toBe(0);
+  });
+  it("expired ownership is evaluated before cutover even when reconciliation occurs after the flip", async () => {
+    const f = fixture();
+    await dispatchGrantEvent(event("a"), f.dependencies, now * 1000);
+    f.erased.clear();
+    const current = now + 31 * 86400;
+    f.subscriptions.set("sub_a", sub("a", { current_period_end: current + 1000 }));
+    const retrieve = f.stripe.retrieve.bind(f.stripe);
+    f.stripe.retrieve = async (resource, id) =>
+      resource === "customers"
+        ? {
+            id,
+            metadata: { egghead_owner: "cb", egghead_owner_timeline: "rails@0;cb@" + (now + 100) },
+          }
+        : resource === "invoices"
+          ? {
+              id,
+              subscription: "sub_a",
+              paid: true,
+              status: "paid",
+              lines: {
+                data: [
+                  {
+                    type: "subscription",
+                    subscription: "sub_a",
+                    period: { start: current - 100, end: current + 1000 },
+                  },
+                ],
+              },
+            }
+          : retrieve(resource, id);
+    await reconcileParkedGrant({
+      eventId: "evt_a",
+      apply: true,
+      operator: "desk",
+      dependencies: f.dependencies,
+      readEvent: async () => {
+        throw new StripeEventExpired();
+      },
+      expiredSubject: { kind: "subscription", id: "sub_a" },
+      readSubject: async () => ({ id: "sub_a", customer: "cus_a" }),
+      now: current * 1000,
+    });
+    expect(f.store.resolutions.get("evt_a")?.receipt.evaluation).toMatchObject({
+      effect: "applied",
+      projectionReason: "rails-owner",
+    });
+    expect(f.store.grants.get("grant_a")?.expiresAt).toBe(current + 1000);
+  });
+
   it("catch-up passes a parked event and applies every later renewal, on rerun too", async () => {
     const f = fixture();
     const input = {

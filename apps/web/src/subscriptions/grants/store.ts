@@ -222,7 +222,15 @@ export function assertGrantResolution(receipt: GrantReceipt, operator: string): 
   return receipt.outcomes.some((row) => applied.has(row.reason)) ? "applied" : "noop";
 }
 export type GrantParkingHealth = { unresolved: number; configMissingKey: number };
+export class GrantIdentityDrift extends Error {
+  constructor(readonly customerId: string) {
+    super("identity_drift");
+    this.name = "GrantIdentityDrift";
+  }
+}
 export interface GrantStore {
+  configurationPending(from: number, to: number): Promise<string[]>;
+  withEventConnection?<T>(run: (store: GrantStore) => Promise<T>): Promise<T>;
   parkingHealth(): Promise<GrantParkingHealth>;
   inspectParked(eventId: string): Promise<ParkedInspection | null>;
   unresolvedParkedCount(): Promise<number>;
@@ -253,6 +261,11 @@ export class MemoryGrantStore implements GrantStore {
     const receipt = this.receipts.get(eventId),
       resolution = this.resolutions.get(eventId);
     const parked = readParkedFault(receipt?.parked, this.parkedEvents.has(eventId));
+    if (receipt && parked?.reason === "receipt_shape_unknown" && !this.parkedEvents.has(eventId))
+      this.parkedEvents.set(eventId, {
+        reason: "receipt_shape_unknown",
+        parkedAt: receipt.observedAt,
+      });
     return receipt && parked
       ? {
           eventId,
@@ -271,6 +284,18 @@ export class MemoryGrantStore implements GrantStore {
       unresolved: rows.length,
       configMissingKey: rows.filter(([, row]) => row.reason === "config_missing_key").length,
     };
+  }
+  async configurationPending(from: number, to: number) {
+    return [...this.parkedEvents]
+      .filter(
+        ([id, p]) =>
+          p.reason === "config_missing_key" &&
+          p.parkedAt >= from * 1000 &&
+          p.parkedAt < to * 1000 &&
+          !this.resolutions.has(id),
+      )
+      .map(([id]) => id)
+      .toSorted();
   }
   async unresolvedParkedCount() {
     return (await this.parkingHealth()).unresolved;
@@ -294,6 +319,15 @@ export class MemoryGrantStore implements GrantStore {
       const originalParked = existing
         ? readParkedFault(existing.parked, this.parkedEvents.has(eventId))
         : undefined;
+      if (
+        existing &&
+        originalParked?.reason === "receipt_shape_unknown" &&
+        !this.parkedEvents.has(eventId)
+      )
+        this.parkedEvents.set(eventId, {
+          reason: "receipt_shape_unknown",
+          parkedAt: existing.observedAt,
+        });
       if (resolution && (!originalParked || this.resolutions.has(eventId))) {
         if (this.resolutions.has(eventId)) return { status: "duplicate" as const };
         throw new Error("No parked event to reconcile");

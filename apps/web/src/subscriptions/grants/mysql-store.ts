@@ -1,11 +1,13 @@
 import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
 import mysql from "mysql2/promise";
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { EGGHEAD_SUBSCRIPTION_ENTITLEMENT } from "../access";
 import { IMPORTED_GRANT_SOURCE, type GrantBoundary } from "./policy";
 import {
   assertGrantResolution,
   GrantMissingRefusal,
+  GrantIdentityDrift,
   grantResolutionReceipt,
   type GrantStore,
   type GrantTransaction,
@@ -13,7 +15,7 @@ import {
 } from "./store";
 import { mapInOrder } from "./in-order";
 import { readParkedFault } from "./parked-fault";
-import { verifyGrantSchema, GrantSchemaMissing } from "./schema";
+import { verifyGrantSchema, invalidateGrantSchema, GrantSchemaMissing } from "./schema";
 import { readPayerEvidence } from "./payer-evidence";
 
 export interface GrantConnection {
@@ -39,9 +41,17 @@ const receiptRows = z.tuple([
   ),
   z.unknown(),
 ]);
-function duplicateReceipt(row: z.infer<typeof receiptRows>[0][number]) {
+async function indexUnknownParked(db: GrantConnection, eventId: string) {
+  await db.execute(
+    "INSERT /*vt+ QUERY_TIMEOUT_MS=2000 */ INTO GrantEventParked (stripeEventId, parkedAt, reason) SELECT stripeEventId, observedAt, ? FROM GrantEventReceipt WHERE stripeEventId = ? ON DUPLICATE KEY UPDATE stripeEventId = GrantEventParked.stripeEventId",
+    ["receipt_shape_unknown", eventId],
+  );
+}
+async function duplicateReceipt(db: GrantConnection, row: z.infer<typeof receiptRows>[0][number]) {
   if (row.resolvedEventId) return { status: "duplicate" as const };
   const parked = readParkedFault(row.parked, Boolean(row.parkedReason));
+  if (parked?.reason === "receipt_shape_unknown" && !row.parkedReason)
+    await indexUnknownParked(db, row.stripeEventId);
   return { status: "duplicate" as const, ...(parked ? { parked } : {}) };
 }
 const inspectionRows = z.tuple([
@@ -146,7 +156,7 @@ async function sentinelCustomers(db: GrantConnection, customerIds: string[], loc
   // The authoritative current read locks only discovered primary keys.
   // Compare identifiers/cardinality; never lock an absent identifier gap.
   const rediscovered = selected;
-  const changedCustomers = ids.filter(
+  const changedCustomer = ids.find(
     (id) =>
       JSON.stringify(
         discovered
@@ -161,7 +171,7 @@ async function sentinelCustomers(db: GrantConnection, customerIds: string[], loc
           .toSorted(),
       ),
   );
-  if (changedCustomers.length) return changedCustomers; // Stable read, changed identity set: park.
+  if (changedCustomer) throw new GrantIdentityDrift(changedCustomer);
   // Lock errors are not identity results: let them roll back and redeliver.
   const userIds = [...new Set(selected.flatMap((row) => (row.userId ? [row.userId] : [])))];
   const users = userIds.length
@@ -250,11 +260,14 @@ export function createMysqlGrantStore(
   connect?: () => Promise<GrantConnection>,
 ): GrantStore {
   const options = grantDatabaseOptions(raw, username, database);
+  const schemaKey = createHash("sha256")
+    .update(JSON.stringify([raw, username, database]))
+    .digest("hex");
   const connection = connect ?? (() => mysql.createConnection(options));
   const parkingHealth = async () => {
     const db = await connection();
     try {
-      await verifyGrantSchema(db);
+      await verifyGrantSchema(db, schemaKey);
       const count = z
         .tuple([
           z.array(
@@ -273,22 +286,73 @@ export function createMysqlGrantStore(
         )[0][0];
       if (!count) throw new Error("Grant parking health unavailable");
       return { unresolved: count.n, configMissingKey: count.configMissingKey };
+    } catch (error) {
+      invalidateGrantSchema(schemaKey);
+      throw error;
     } finally {
       await db.end();
     }
   };
   return {
+    async withEventConnection(run) {
+      const db = await connection();
+      const borrowed: GrantConnection = {
+        execute: (sql, values) => db.execute(sql, values),
+        beginTransaction: () => db.beginTransaction(),
+        commit: () => db.commit(),
+        rollback: () => db.rollback(),
+        end: async () => {},
+      };
+      try {
+        return await run(createMysqlGrantStore(raw, username, database, async () => borrowed));
+      } finally {
+        await db.end();
+      }
+    },
+    async configurationPending(from, to) {
+      if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from >= to)
+        throw new Error("Invalid recovery window");
+      const db = await connection();
+      try {
+        await verifyGrantSchema(db, schemaKey);
+        return z
+          .tuple([z.array(z.object({ stripeEventId: z.string() })), z.unknown()])
+          .parse(
+            await db.execute(
+              "SELECT /*vt+ QUERY_TIMEOUT_MS=2000 */ p.stripeEventId FROM GrantEventParked p LEFT JOIN GrantEventResolution x ON x.stripeEventId = p.stripeEventId WHERE p.reason = ? AND p.parkedAt >= ? AND p.parkedAt < ? AND x.stripeEventId IS NULL ORDER BY p.stripeEventId",
+              ["config_missing_key", from * 1000, to * 1000],
+            ),
+          )[0]
+          .map((row) => row.stripeEventId);
+      } catch (error) {
+        invalidateGrantSchema(schemaKey);
+        throw error;
+      } finally {
+        await db.end();
+      }
+    },
     parkingHealth,
     async inspectParked(eventId) {
       const db = await connection();
       try {
-        await verifyGrantSchema(db);
-        return inspectReceipt(
+        await verifyGrantSchema(db, schemaKey);
+        const inspected = inspectReceipt(
           await db.execute(
             "SELECT r.stripeEventId, r.observedAt, JSON_EXTRACT(r.receipt, '$.parked') AS parked, p.reason AS parkedReason, p.parkedAt AS parkedAt, x.resolvedAt, x.operator FROM GrantEventReceipt r LEFT JOIN GrantEventParked p ON p.stripeEventId = r.stripeEventId LEFT JOIN GrantEventResolution x ON x.stripeEventId = r.stripeEventId WHERE r.stripeEventId = ?",
             [eventId],
           ),
         );
+        if (inspected?.parked.reason === "receipt_shape_unknown" && !inspected.index) {
+          await indexUnknownParked(db, eventId);
+          return {
+            ...inspected,
+            index: { reason: "receipt_shape_unknown", parkedAt: inspected.observedAt },
+          };
+        }
+        return inspected;
+      } catch (error) {
+        invalidateGrantSchema(schemaKey);
+        throw error;
       } finally {
         await db.end();
       }
@@ -300,7 +364,7 @@ export function createMysqlGrantStore(
       try {
         const db = await connection();
         try {
-          await verifyGrantSchema(db);
+          await verifyGrantSchema(db, schemaKey);
           await db.execute("SET time_zone = '+00:00'", []);
           if (prepare) {
             // Read-only duplicate probe avoids provider work on delivered events.
@@ -316,7 +380,7 @@ export function createMysqlGrantStore(
               if (completed) {
                 if (completed.stripeEventId !== eventId)
                   throw new Error("Grant receipt identity mismatch");
-                return duplicateReceipt(completed);
+                return await duplicateReceipt(db, completed);
               }
             }
             await prepare({
@@ -428,7 +492,7 @@ export function createMysqlGrantStore(
                 const completed = existing[0][0];
                 if (!completed || completed.stripeEventId !== eventId) throw error;
                 await db.rollback();
-                return duplicateReceipt(completed);
+                return await duplicateReceipt(db, completed);
               }
             const locked = new Map<string, GrantBoundary>();
             const transaction: GrantTransaction = {
@@ -586,6 +650,7 @@ export function createMysqlGrantStore(
           await db.end();
         }
       } catch (error) {
+        invalidateGrantSchema(schemaKey);
         // Preserve the closed, privacy-safe support refusal after rollback.
         // SQL/provider failures still expose no underlying storage details.
         if (error instanceof GrantMissingRefusal || error instanceof GrantSchemaMissing)

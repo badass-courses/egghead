@@ -13,7 +13,8 @@ import {
 } from "./policy";
 import { projectFreshGrantEvent, type PaidEvidence } from "./projection";
 import { mapInOrder } from "./in-order";
-import { configurationParkedFault } from "./parked-fault";
+import { GrantIdentityDrift } from "./store";
+import { identityDriftFault, configurationParkedFault } from "./parked-fault";
 import { GrantSchemaMissing } from "./schema";
 import { reportGrantWriterAlarm } from "./readiness";
 import type { GrantOutcome, GrantReceipt, GrantStore, GrantResolutionOptions } from "./store";
@@ -144,6 +145,7 @@ export async function dispatchGrantEvent(
         throw new Error("Fresh resolution customer binding changed");
     }
   };
+  let preparation: "pending" | "identity_only" | "ready" = "pending";
   let preflight: Awaited<ReturnType<typeof projectFreshGrantEvent>> | undefined;
   const periods = new Map<
     string,
@@ -161,7 +163,10 @@ export async function dispatchGrantEvent(
       const customers = first.customerIds();
       const park = async (
         customerId: string | null,
-        reason: "erasure_sentinel_user" | "config_missing_key" = "erasure_sentinel_user",
+        reason:
+          | "erasure_sentinel_user"
+          | "config_missing_key"
+          | "identity_drift" = "erasure_sentinel_user",
       ): Promise<GrantReceipt> => {
         const parked =
           reason === "config_missing_key"
@@ -175,7 +180,7 @@ export async function dispatchGrantEvent(
         return {
           eventId: event.data.id,
           observedAt: now,
-          parked,
+          parked: reason === "identity_drift" ? identityDriftFault(parked.customerRef) : parked,
           projectionReason: first.record.reason,
           terminalZeroSeatSubscriptions: [],
           outcomes: [],
@@ -192,8 +197,15 @@ export async function dispatchGrantEvent(
       });
       if (affected.length && !deps.erasureSupportKey)
         return park(accessCustomers[0] ?? null, "config_missing_key");
-      const erasedCustomer = (await transaction.sentinelCustomers(accessCustomers))[0];
-      if (erasedCustomer) return park(erasedCustomer);
+      try {
+        const erasedCustomer = (await transaction.sentinelCustomers(accessCustomers))[0];
+        if (erasedCustomer) return park(erasedCustomer);
+      } catch (error) {
+        if (error instanceof GrantIdentityDrift) return park(error.customerId, "identity_drift");
+        throw error;
+      }
+      if (preparation !== "ready")
+        throw new Error("Identity preview changed before locks; retry with full lineage");
       const mapping = new Map<string, string[]>();
       await mapInOrder(first.record.subscriptions, async (sub) => {
         mapping.set(sub.stripeSubscriptionId, await transaction.mappings(sub.stripeSubscriptionId));
@@ -378,8 +390,13 @@ export async function dispatchGrantEvent(
         const customer = snapshot.customerForSubscription(sub.stripeSubscriptionId);
         return customer ? [customer] : [];
       });
-      if (!deps.erasureSupportKey && accessSubjects(snapshot, event.data).length) return;
-      if ((await read.sentinelCustomers(accessCustomers)).length) return;
+      if (
+        (!deps.erasureSupportKey && accessSubjects(snapshot, event.data).length) ||
+        (await read.sentinelCustomers(accessCustomers)).length
+      ) {
+        preparation = "identity_only";
+        return;
+      }
       const sources = new Map<string, string[]>();
       await mapInOrder(snapshot.record.subscriptions, async (sub) => {
         sources.set(sub.stripeSubscriptionId, await read.mappings(sub.stripeSubscriptionId));
@@ -422,6 +439,7 @@ export async function dispatchGrantEvent(
             : missingLineage;
         periods.set(id, { start, needed, evidence });
       });
+      preparation = "ready";
     },
     resolution,
   );

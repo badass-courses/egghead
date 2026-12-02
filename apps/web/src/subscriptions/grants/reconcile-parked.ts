@@ -68,7 +68,7 @@ async function expiredEvaluation(input: {
   const event: ShadowEvent = {
     id: input.original.eventId,
     type: "customer.subscription.updated",
-    created: Math.floor(input.now / 1000),
+    created: Math.floor((input.original.index?.parkedAt ?? input.original.observedAt) / 1000),
     data: { object: { id: subscriptionId } },
   };
   const resolution: GrantResolutionEvaluation = {

@@ -634,6 +634,7 @@ void test("failure after real transactional work rolls back claim and changed da
         erasureSupportKey: "synthetic_key",
         store: {
           parkingHealth: real.parkingHealth.bind(real),
+          configurationPending: real.configurationPending.bind(real),
           inspectParked: real.inspectParked.bind(real),
           unresolvedParkedCount: real.unresolvedParkedCount.bind(real),
           process: (id, work, prepare) =>
@@ -1077,6 +1078,8 @@ void test("a discovered mapping's changed identifier is caught by primary-key lo
   );
   assert.equal(changed, 1);
   assert.ok(result.status === "complete" && result.receipt.parked);
+  assert.equal(result.receipt.parked.reason, "identity_drift");
+  assert.equal(result.receipt.parked.code, "identity_drift");
   assert.equal(
     await scalar("SELECT UNIX_TIMESTAMP(expiresAt)+0 AS n FROM egghead_Entitlement"),
     now,
@@ -1112,19 +1115,19 @@ void test(
     );
     await entered.promise;
     const checkout = await mysql.createConnection(options);
-    const insert = checkout.execute(
-      "INSERT INTO egghead_MerchantCustomer (id,identifier,userId,merchantAccountId) VALUES (?,?,?,?)",
-      ["mc_checkout", "cus_synthetic", "checkout_user", "ma_synthetic"],
-    );
-    const inserted = await Promise.race([
-      insert.then(() => true),
-      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 300)),
-    ]);
-    release.resolve();
-    await running;
-    await insert;
-    await checkout.end();
-    assert.equal(inserted, true, "Checkout insert blocked by grant transaction");
+    try {
+      await checkout.execute("SET SESSION innodb_lock_wait_timeout = 1");
+      // Await success with the grant transaction still held. The server timeout
+      // fails this test if a gap lock blocks insertion; no scheduling race.
+      await checkout.execute(
+        "INSERT INTO egghead_MerchantCustomer (id,identifier,userId,merchantAccountId) VALUES (?,?,?,?)",
+        ["mc_checkout", "cus_synthetic", "checkout_user", "ma_synthetic"],
+      );
+    } finally {
+      release.resolve();
+      await running;
+      await checkout.end();
+    }
   },
 );
 void test("a membership-scoped organisation grant parks when its membership user is the sentinel", async () => {
@@ -1527,10 +1530,88 @@ void test("missing grant during reconciliation stays unresolved with grant_missi
   assert.equal(await scalar("SELECT COUNT(*) AS n FROM GrantEventResolution"), 0);
   assert.equal(await parkedBytes(), original);
 });
+void test("garbage legacy receipt gains a health index before duplicate acknowledgment", async () => {
+  const sqlStore = store(),
+    serialized = JSON.stringify({ parked: { future_shape: true } });
+  await db().execute("INSERT INTO GrantEventClaim (stripeEventId) VALUES (?)", [renewalEvent.id]);
+  await db().execute(
+    "INSERT INTO GrantEventReceipt (stripeEventId,observedAt,receipt) VALUES (?,?,?)",
+    [renewalEvent.id, now * 1000, serialized],
+  );
+  const beforeBytes = await parkedBytes();
+  assert.equal(await sqlStore.unresolvedParkedCount(), 0);
+  const result = await dispatchGrantEvent(
+    renewalEvent,
+    {
+      store: sqlStore,
+      stripe: {
+        ...stripe,
+        retrieve: async () => {
+          throw new Error("Unexpected provider replay");
+        },
+      },
+      catalogue,
+      erasureSupportKey: "synthetic_key",
+      log: () => {},
+    },
+    now * 1000,
+  );
+  assert.equal(
+    result.status === "duplicate" ? result.parked?.reason : null,
+    "receipt_shape_unknown",
+  );
+  assert.equal(await sqlStore.unresolvedParkedCount(), 1);
+  assert.equal(await parkedBytes(), beforeBytes);
+  assert.deepEqual(await sqlStore.configurationPending(now - 1, now + 1), []);
+});
+void test("catch-up shares one SQL connection for inspection and configuration recovery", async () => {
+  await dispatchGrantEvent(
+    renewalEvent,
+    { store: store(), stripe, catalogue, log: () => {} },
+    now * 1000,
+  );
+  let connects = 0;
+  const open = connection();
+  const sqlStore = createMysqlGrantStore(
+    testDatabaseUrl ?? "",
+    decodeURIComponent(url.username),
+    database ?? "",
+    async () => {
+      connects++;
+      return open();
+    },
+  );
+  const events = {
+    events: async function* () {
+      yield renewalEvent;
+    },
+  };
+  const result = await catchUpGrantEvents({
+    mode: "apply",
+    approved: true,
+    configure: () => ({
+      store: sqlStore,
+      stripe,
+      catalogue,
+      erasureSupportKey: "synthetic_key",
+      log: () => {},
+    }),
+    stripe: events,
+    from: now - 1,
+    to: now + 1,
+    now: now * 1000,
+  });
+  assert.deepEqual(result.failures, []);
+  assert.equal(result.complete, 1);
+  assert.equal(connects, 1);
+  assert.equal(await sqlStore.unresolvedParkedCount(), 0);
+});
 void test("schema readiness refuses missing 0002 before work and writes", async () => {
   await db().execute("RENAME TABLE GrantEventParked TO GrantEventParkedFixtureHidden");
   try {
     let worked = false;
+    // A cached pass is invalidated by a failed store operation.
+    await assert.rejects(() => store().parkingHealth());
     await assert.rejects(
       () =>
         store().process("evt_missing_schema", async () => {

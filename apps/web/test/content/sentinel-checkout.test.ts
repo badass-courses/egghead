@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ErasureSentinelRefusal } from "@egghead/core/erasure-sentinel";
 const deps = vi.hoisted(() => ({
+  origin: vi.fn(),
   user: vi.fn(),
   database: vi.fn(),
   services: vi.fn(),
@@ -14,7 +15,9 @@ const deps = vi.hoisted(() => ({
   price: vi.fn(),
   product: vi.fn(),
 }));
-vi.mock("next/headers", () => ({ headers: async () => new Headers() }));
+vi.mock("next/headers", () => ({
+  headers: async () => new Headers({ origin: deps.origin() ?? "http://localhost:3000" }),
+}));
 vi.mock("next/navigation", () => ({
   redirect: (path: string): never => {
     throw new Error(`NEXT_REDIRECT:${path}`);
@@ -338,6 +341,18 @@ it("Workshop keys are scoped to complete fixed parameters, never membership crea
   expect(f.session.mock.calls[2]?.[1].idempotencyKey).not.toBe(first);
   expect(first).toMatch(/^workshop-checkout:v2:[a-f0-9]{64}$/);
   expect(f.create).not.toHaveBeenCalled();
+});
+it("Workshop equivalent Origin retries keep identical parameters and idempotency", async () => {
+  const f = workshopFixture("live");
+  deps.origin.mockReturnValue("http://localhost:3000");
+  await expect(startWorkshopCheckout(f.form)).rejects.toThrow(
+    "NEXT_REDIRECT:https://checkout.synthetic.invalid/session",
+  );
+  deps.origin.mockReturnValue("http://127.0.0.1:3000");
+  await expect(startWorkshopCheckout(f.form)).rejects.toThrow(
+    "NEXT_REDIRECT:https://checkout.synthetic.invalid/session",
+  );
+  expect(f.session.mock.calls[1]).toEqual(f.session.mock.calls[0]);
 });
 it("membership mapping refusal releases its sessionless reservation before the support redirect", async () => {
   vi.spyOn(console, "error").mockImplementation(() => {});

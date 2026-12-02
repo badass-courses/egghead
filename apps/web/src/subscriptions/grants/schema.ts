@@ -106,17 +106,45 @@ export class GrantSchemaMissing extends Error {
     this.name = "GrantSchemaMissing";
   }
 }
-export async function verifyGrantSchema(db: {
+const verified = new Map<string, Promise<void>>();
+export function invalidateGrantSchema(key: string) {
+  verified.delete(key);
+}
+function semanticColumns(rows: readonly z.infer<typeof column>[]) {
+  return rows
+    .map((row) => column.omit({ position: true }).parse(row))
+    .toSorted(
+      (a, b) => a.tableName.localeCompare(b.tableName) || a.columnName.localeCompare(b.columnName),
+    );
+}
+async function checkGrantSchema(db: {
   execute(sql: string, values: (string | number | null)[]): Promise<unknown>;
 }): Promise<void> {
   try {
     const rows = z
       .tuple([z.array(column), z.unknown()])
       .parse(await db.execute(GRANT_SCHEMA_QUERY, []))[0];
-    if (JSON.stringify(rows) !== JSON.stringify(GRANT_SCHEMA_COLUMNS))
+    if (
+      JSON.stringify(semanticColumns(rows)) !==
+      JSON.stringify(semanticColumns(GRANT_SCHEMA_COLUMNS))
+    )
       throw new GrantSchemaMissing();
   } catch (error) {
     if (error instanceof GrantSchemaMissing) throw error;
     throw new GrantSchemaMissing({ cause: error });
   }
+}
+export async function verifyGrantSchema(
+  db: { execute(sql: string, values: (string | number | null)[]): Promise<unknown> },
+  key?: string,
+): Promise<void> {
+  if (!key) return checkGrantSchema(db);
+  const cached = verified.get(key);
+  if (cached) return cached;
+  const pending = checkGrantSchema(db).catch((error) => {
+    if (verified.get(key) === pending) verified.delete(key);
+    throw error;
+  });
+  verified.set(key, pending);
+  return pending;
 }

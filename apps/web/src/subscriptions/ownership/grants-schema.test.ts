@@ -4,12 +4,33 @@ import {
   GRANT_SCHEMA_QUERY,
   GrantSchemaMissing,
   verifyGrantSchema,
+  invalidateGrantSchema,
 } from "../grants/schema";
 import { createMysqlGrantStore, type GrantConnection } from "../grants/mysql-store";
-it("validates the exact seven 0002 columns, defaults, binary keys and order", async () => {
+it("validates the exact seven 0002 semantic column shapes", async () => {
   await expect(
     verifyGrantSchema({ execute: async () => [GRANT_SCHEMA_COLUMNS, []] }),
   ).resolves.toBeUndefined();
+});
+it("metadata comparison ignores result row order and physical column positions", async () => {
+  const rows = GRANT_SCHEMA_COLUMNS.toReversed().map((row, index) =>
+    Object.assign({}, row, { position: 100 - index }),
+  );
+  await expect(verifyGrantSchema({ execute: async () => [rows, []] })).resolves.toBeUndefined();
+});
+it("a target pass is single-flight and process-lifetime cached; failure allows a re-check", async () => {
+  const execute = vi.fn<GrantConnection["execute"]>(async () => [GRANT_SCHEMA_COLUMNS, []]),
+    db = { execute },
+    key = "synthetic-cache";
+  await Promise.all([verifyGrantSchema(db, key), verifyGrantSchema(db, key)]);
+  await verifyGrantSchema(db, key);
+  expect(execute).toHaveBeenCalledTimes(1);
+  invalidateGrantSchema(key);
+  execute.mockResolvedValueOnce([[], []]);
+  await expect(verifyGrantSchema(db, key)).rejects.toBeInstanceOf(GrantSchemaMissing);
+  await verifyGrantSchema(db, key);
+  expect(execute).toHaveBeenCalledTimes(3);
+  invalidateGrantSchema(key);
 });
 it.each([
   { rows: [] },
