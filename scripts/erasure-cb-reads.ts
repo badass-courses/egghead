@@ -17,6 +17,7 @@ import {
 import { identifier, queryRows, deadlineTimeout, type Db } from "./erasure-cb-store";
 import { sequence } from "./erasure-cb-sequence";
 import { refuse } from "./erasure-cb-evidence";
+import { extractEmails } from "./erasure-cb-email";
 
 export type Hit = {
   hmac: string;
@@ -88,17 +89,6 @@ function strings(value: Cell): string[] {
   } catch {
     return [value];
   }
-}
-export function extractEmails(value: string): string[] {
-  const decoded = value.replace(/%40/gi, "@").replace(/&#(?:0*64|x0*40);|&commat;/gi, "@");
-  const edge = /^[\s[\]{}()<>“”‘’"'*|`.,!?;:]+|[\s[\]{}()<>“”‘’"'*|`.,!?;:]+$/gu;
-  return [
-    ...new Set(
-      [decoded, ...(decoded.match(/[^\s<>"'(),;:/?=&]+@[^\s<>"'(),;:/?=&]+/g) ?? [])]
-        .map((email) => email.replace(edge, ""))
-        .filter((email) => email.includes("@")),
-    ),
-  ];
 }
 const mappedEmail = (table: string, column: string) =>
   (table === "egghead_User" && column === "email") ||
@@ -318,6 +308,7 @@ export async function targeted(input: {
   discovery: Discovery;
   lock?: boolean;
   deadlineAt?: number;
+  onLockRows?: (count: number) => void;
 }): Promise<Snapshot> {
   const { db, columns: allColumns, id, match, discovery, lock } = input;
   const columns = allColumns.filter((column) => column.table.startsWith("egghead_"));
@@ -340,6 +331,8 @@ export async function targeted(input: {
     data[table] = target;
   };
   const appendChecked = async (table: string, rows: Row[]) => {
+    // Count every would-be PK lock, including repeated relation reads: conservative by design.
+    input.onLockRows?.(rows.length);
     if (!lock) {
       append(table, rows);
       return;

@@ -42,6 +42,7 @@ import {
 import {
   readStripe,
   createGuestLedger,
+  isRunLevelStripeFailure,
   type BillingIdentity,
   type BillingFault,
 } from "./erasure-cb-stripe";
@@ -67,7 +68,8 @@ const groupSchema = z.enum([
   "charged after erasure",
 ]);
 const receiptSchema = z.object({
-  version: z.literal(5),
+  version: z.literal(6),
+  maxLockedRows: z.number().int().positive(),
   mode: z.literal("dry-run"),
   asOf: z.iso.datetime(),
   creationExceptionSha256: z.string().nullable(),
@@ -210,8 +212,11 @@ function billing(
     const user = data["egghead_User"]?.find((r) => r["id"] === id);
     const customers = (data["egghead_MerchantCustomer"] ?? [])
       .filter((r) => r["userId"] === id)
-      .map((r) => z.string().parse(r["identifier"]))
-      .filter((s) => s.startsWith("cus_"));
+      .flatMap((r) =>
+        typeof r["identifier"] === "string" && r["identifier"].startsWith("cus_")
+          ? [r["identifier"]]
+          : [],
+      );
     const ownCustomerIds = new Set(
       (data["egghead_MerchantCustomer"] ?? [])
         .filter((row) => row["userId"] === id)
@@ -227,6 +232,23 @@ function billing(
     return {
       id,
       hmac: match.hmac,
+      coverageGaps: [
+        ...(!user
+          ? ["USER_ROW_MISSING"]
+          : typeof user["email"] !== "string"
+            ? ["USER_EMAIL_MISSING"]
+            : []),
+        ...([
+          ...["egghead_MerchantCustomer", "egghead_MerchantCharge"].flatMap((table) =>
+            (data[table] ?? []).filter((row) => row["userId"] === id),
+          ),
+          ...(data["egghead_MerchantSubscription"] ?? []).filter((row) =>
+            ownCustomerIds.has(row["merchantCustomerId"]),
+          ),
+        ].some((row) => typeof row["identifier"] !== "string" || !row["identifier"])
+          ? ["STRIPE_ID_UNRESOLVED"]
+          : []),
+      ],
       subscriptionIds,
       checkoutChargeIds: (data["egghead_Purchase"] ?? [])
         .filter(
@@ -251,9 +273,16 @@ function billing(
                 charge["userId"] === id &&
                 !charge["merchantSubscriptionId"],
             )
-            .map((charge) => z.string().parse(charge["identifier"])),
+            .flatMap((charge) =>
+              typeof charge["identifier"] === "string" ? [charge["identifier"]] : [],
+            ),
         ),
-      emails: [...new Set([...match.rawEmails, z.string().parse(user?.["email"])])],
+      emails: [
+        ...new Set([
+          ...match.rawEmails,
+          ...(typeof user?.["email"] === "string" ? [user["email"]] : []),
+        ]),
+      ],
       customerIds: customers,
       rails: rails.get(match.hmac),
     };
@@ -370,6 +399,7 @@ export async function runCli(
       "backup-proof": { type: "string" },
       "backup-sha": { type: "string" },
       out: { type: "string" },
+      "max-locked-rows": { type: "string" },
       "creation-exceptions": { type: "string" },
       "creation-exceptions-sha": { type: "string" },
     },
@@ -393,6 +423,15 @@ export async function runCli(
     ? await pinnedFile(args.receipt, args["receipt-sha"], "RECEIPT_SHA_MISMATCH")
     : null;
   const pinned = pinnedBytes ? receiptSchema.parse(JSON.parse(pinnedBytes)) : null;
+  // 2s closure reserve; 100ms per lock/write/readback round trip. Read cap 80, total cap 53.
+  const conservativeCap = Math.floor(Math.min((10000 - 2000) / 100, (18000 - 2000) / (3 * 100)));
+  const maxLockedRows = z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(conservativeCap)
+    .parse(args["max-locked-rows"] ?? pinned?.maxLockedRows ?? conservativeCap);
+  if (pinned && pinned.maxLockedRows !== maxLockedRows) refuse("LOCK_ROW_CAP_CHANGED");
   const asOf = pinned ? Date.parse(pinned.asOf) : now;
   if (now - asOf > 86400000 || now < asOf) refuse("RECEIPT_EXPIRED_OR_FUTURE");
   const sealed = args.apply
@@ -497,16 +536,60 @@ export async function runCli(
     const rails = new Map(railsFile.facts.map((row) => [row.hmac, row.evidence]));
     const targetData: Snapshot[] = [],
       targetById = new Map<string, Snapshot>();
-    const timings: { prefix: string; subject: string; readMs: number; rows: number }[] = [];
+    const oversizedSubjects = new Set<string>();
+    const anchors = async (id: string, hmac: string): Promise<Snapshot> => ({
+      egghead_User: await queryRows(db, "SELECT * FROM egghead_User WHERE id=? LIMIT 1", [id]),
+      egghead_ErasureSuppression: await queryRows(
+        db,
+        "SELECT * FROM egghead_ErasureSuppression WHERE hmac=?",
+        [hmac],
+      ),
+    });
+    const timings: {
+      prefix: string;
+      subject: string;
+      readMs: number;
+      rows: number;
+      lockedRows: number;
+      lockRowsCountComplete: boolean;
+    }[] = [];
     await sequence([...discovery.matches], async ([id, match]) => {
       const start = monotonicNow();
-      const data = await targeted({ db, columns, id, match, discovery });
+      let lockedRows = 0;
+      let data: Snapshot;
+      try {
+        data = await targeted({
+          db,
+          columns,
+          id,
+          match,
+          discovery,
+          onLockRows: (count) => {
+            lockedRows += count;
+            if (lockedRows > maxLockedRows) refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
+          },
+        });
+      } catch (error) {
+        if (errorCode(error) !== "TOO_LARGE_FOR_ONE_TRANSACTION") throw error;
+        oversizedSubjects.add(id);
+        data = await anchors(id, match.hmac);
+      }
+      if (
+        args.apply &&
+        lockedRows > maxLockedRows &&
+        pinned?.targets.some(
+          (target) => target.subject === keyed(id, key).slice(0, 16) && target.group === "delete",
+        )
+      )
+        refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
       targetData.push(data);
       targetById.set(id, data);
       timings.push({
         subject: keyed(id, key).slice(0, 16),
         prefix: match.hmac.slice(0, 16),
         readMs: monotonicNow() - start,
+        lockedRows,
+        lockRowsCountComplete: !oversizedSubjects.has(id),
         rows: Object.values(data).reduce((n, rows) => n + rows.length, 0),
       });
     });
@@ -529,6 +612,9 @@ export async function runCli(
       ...(deps.wait ? { wait: deps.wait } : {}),
     };
     const identities = billing(data, discovery, rails);
+    for (const identity of identities)
+      if (oversizedSubjects.has(identity.id))
+        identity.coverageGaps = [...(identity.coverageGaps ?? []), "TOO_LARGE_FOR_ONE_TRANSACTION"];
     // No Stripe call is made inside any database transaction, including dry runs.
     const stripeBegan = monotonicNow();
     const stripe = await readStripe({ ...stripeInput, identities });
@@ -556,6 +642,18 @@ export async function runCli(
       for (const candidate of piece.candidates)
         candidate.blockers.push(...(discovery.userBlockers.get(candidate.id) ?? []));
     const plan = resolveHolds({ ...mergePlans(pieces), blockers: discovery.blockers });
+    for (const candidate of plan.candidates) {
+      if (
+        timings.some(
+          (timing) =>
+            timing.subject === keyed(candidate.id, key).slice(0, 16) &&
+            timing.lockedRows > maxLockedRows,
+        )
+      ) {
+        candidate.blockers.push("TOO_LARGE_FOR_ONE_TRANSACTION");
+        candidate.group = "held: unresolved coverage";
+      }
+    }
     for (const candidate of plan.candidates)
       if (
         timings.some(
@@ -585,6 +683,7 @@ export async function runCli(
           (sum, candidate) =>
             sum +
             19500 +
+            10000 +
             2 * (guestLedger.customerReadMs.get(candidate.id) ?? 0) +
             2 * guestLedger.maxPageMs,
           0,
@@ -608,7 +707,8 @@ export async function runCli(
             }
           : {}),
       },
-      version: 5,
+      version: 6,
+      maxLockedRows,
       creationExceptionSha256,
       reviewedCreationSubjects: exceptions?.subjects.length ?? 0,
       ignoredTables: ignoredTableNames,
@@ -751,6 +851,25 @@ export async function runCli(
       Math.min(availableWindowMs, Date.parse(backup.verifiedAt) + 3600000 - Date.now())
     )
       refuse("APPLY_WINDOW_PROJECTION_EXCEEDED");
+    // Count EVERY proposed delete again before any transaction/commit, not just when its turn arrives.
+    await sequence(deletePlan.candidates, async (candidate) => {
+      const match = discovery.matches.get(candidate.id);
+      if (!match) refuse("TARGET_MATCH_MISSING");
+      let count = 0;
+      await targeted({
+        db,
+        columns,
+        id: candidate.id,
+        match,
+        discovery,
+        onLockRows: (n) => {
+          count += n;
+          if (count > maxLockedRows) refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
+        },
+      });
+    });
+    checkSource(sourceProof, raw, key, true, Date.now());
+    checkBackup(backup, sourceProof, Date.now(), newest);
     const journal = async (value: unknown) =>
       writeFile(out, JSON.stringify(value) + "\n", { flag: "a", mode: 0o600 });
     await writeFile(out, "", { flag: "wx", mode: 0o600 });
@@ -791,6 +910,7 @@ export async function runCli(
           state = "open";
           const match = discovery.matches.get(candidate.id);
           if (!match) refuse("TARGET_MATCH_MISSING");
+          let transactionLockRows = 0;
           const fresh = await targeted({
             db,
             columns,
@@ -799,6 +919,10 @@ export async function runCli(
             discovery,
             lock: true,
             deadlineAt: start + 10000,
+            onLockRows: (count) => {
+              transactionLockRows += count;
+              if (transactionLockRows > maxLockedRows) refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
+            },
           });
           const current = await buildPlan({
             snapshot: fresh,
@@ -918,7 +1042,9 @@ export async function runCli(
         if (deleteIds.has(id)) return;
         const match = discovery.matches.get(id);
         if (!match) refuse("HELD_MATCH_MISSING");
-        const after = await targeted({ db, columns, id, match, discovery });
+        const after = oversizedSubjects.has(id)
+          ? await anchors(id, match.hmac)
+          : await targeted({ db, columns, id, match, discovery });
         const committed = deletePlan.candidates.flatMap((candidate) => candidate.changes);
         if (
           keyed(heldOwnSnapshot(before, id, committed), key) !==
@@ -934,6 +1060,7 @@ export async function runCli(
         identities: identities.filter((i) => heldIds.has(i.id)),
       }).catch(async (error: unknown) => {
         await journal({ event: "held_billing_unavailable", code: errorCode(error) });
+        if (isRunLevelStripeFailure(error)) throw error;
         return null;
       });
       await sequence(

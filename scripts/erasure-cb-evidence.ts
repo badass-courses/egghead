@@ -128,7 +128,10 @@ export function checkBackup(
 function histogram(values: (number | null)[]) {
   const buckets: Record<string, number> = {};
   for (const timestamp of values) {
-    const label = timestamp === null ? "unknown" : new Date(timestamp).toISOString().slice(0, 10);
+    const label =
+      timestamp === null
+        ? "unknown"
+        : new Date(Math.floor(timestamp / 3600000) * 3600000).toISOString();
     buckets[label] = (buckets[label] ?? 0) + 1;
   }
   return buckets;
@@ -136,10 +139,21 @@ function histogram(values: (number | null)[]) {
 function clusters(values: (number | null)[]) {
   const buckets = new Map<number, number>();
   for (const timestamp of values)
-    if (timestamp !== null) buckets.set(timestamp, (buckets.get(timestamp) ?? 0) + 1);
+    if (timestamp !== null) {
+      const second = Math.floor(timestamp / 1000) * 1000;
+      buckets.set(second, (buckets.get(second) ?? 0) + 1);
+    }
   return [...buckets]
     .filter(([, count]) => count >= 3)
-    .map(([timestamp, count]) => ({ second: new Date(timestamp).toISOString(), count }));
+    .map(([timestamp, count]) => ({ timestamp, count }));
+}
+function publicClusters(source: { timestamp: number; count: number }[]) {
+  const hours = new Map<number, number>();
+  for (const row of source) {
+    const hour = Math.floor(row.timestamp / 3600000) * 3600000;
+    hours.set(hour, (hours.get(hour) ?? 0) + row.count);
+  }
+  return [...hours].map(([hour, count]) => ({ hour: new Date(hour).toISOString(), count }));
 }
 function compare(
   a: number | null,
@@ -178,15 +192,25 @@ export function temporalEvidence(input: {
   const importClusters = { tombstones: clusters(tombstones), users: clusters(users) };
   const codes: string[] = [];
   // Unknown erasure times are an explicitly held fourth group, never a fallback date.
-  if (users.some((v) => v === null)) codes.push("SOURCE_DATE_MISSING");
+  if (
+    [...input.matches.keys()].some((id) => {
+      const row = input.data["egghead_User"]?.find((user) => user["id"] === id);
+      return row !== undefined && date(row["createdAt"]) === null;
+    })
+  )
+    codes.push("SOURCE_DATE_MISSING");
   const unreviewedCreationClusters = importClusters.users.filter(
     (cluster) =>
       !input.key ||
       [...input.matches]
         .filter(
           ([id]) =>
-            date(input.data["egghead_User"]?.find((row) => row["id"] === id)?.["createdAt"]) ===
-            Date.parse(cluster.second),
+            Math.floor(
+              (date(input.data["egghead_User"]?.find((row) => row["id"] === id)?.["createdAt"]) ??
+                -Infinity) / 1000,
+            ) *
+              1000 ===
+            cluster.timestamp,
         )
         .some(([id]) => !input.reviewedSubjects?.has(keyed(id, input.key ?? "").slice(0, 16))),
   );
@@ -202,7 +226,10 @@ export function temporalEvidence(input: {
     railsErasures: histogram(erasures),
     userVsTombstone,
     tombstoneVsErasure,
-    importClusters,
-    unreviewedCreationClusters,
+    importClusters: {
+      users: publicClusters(importClusters.users),
+      tombstones: publicClusters(importClusters.tombstones),
+    },
+    unreviewedCreationClusters: publicClusters(unreviewedCreationClusters),
   };
 }

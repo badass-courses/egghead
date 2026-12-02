@@ -145,6 +145,7 @@ async function setup() {
     `CREATE DATABASE ${identifier(database)} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci`,
   );
   await db.query(`USE ${identifier(database)}`);
+  await db.query("SET time_zone='+00:00'");
   const ddl = await readFile(
     new URL("../apps/builder-egghead/test/fixtures/live-schema.sql", import.meta.url),
     "utf8",
@@ -1107,6 +1108,288 @@ void test("Rails-only provider references reach merchant event review; unknown J
         error instanceof ErasureError && error.code === "UNSCANNABLE_TABLE:egghead_CopyWithoutKey",
     );
   }));
+async function addCleanSubject(f: Awaited<ReturnType<typeof setup>>) {
+  await f.db.execute(
+    "INSERT INTO egghead_User(id,email,createdAt) VALUES ('clean','clean@example.invalid','2020-01-03 00:00:00')",
+  );
+  await f.db.execute(
+    "INSERT INTO egghead_ErasureSuppression(hmac,source,createdAt) VALUES (?,'fixture','2023-01-01 00:00:00')",
+    [await suppressionHmac("clean@example.invalid", key)],
+  );
+}
+async function heavyProgress(f: Awaited<ReturnType<typeof setup>>) {
+  await sequence(
+    Array.from({ length: 60 }, (_, n) => n),
+    async (n) => {
+      await f.db.execute(
+        "INSERT INTO egghead_ResourceProgress(userId,resourceId,createdAt) VALUES ('target',?,'2020-01-01 00:00:00')",
+        [`heavy-${n}`],
+      );
+    },
+  );
+}
+for (const missing of ["customer-identifier", "charge-identifier", "user-row"])
+  void test(`CLI ${missing} holds only its owner and clean user applies`, async () =>
+    fixture(async (f) => {
+      await addCleanSubject(f);
+      if (missing === "user-row") {
+        await f.db.execute(
+          "INSERT INTO egghead_Account(userId,type,provider,providerAccountId) VALUES ('target','oauth','fixture','erase@example.invalid')",
+        );
+        await f.db.execute("DELETE FROM egghead_User WHERE id='target'");
+      } else if (missing === "customer-identifier") {
+        await f.db.execute(
+          "ALTER TABLE egghead_MerchantCustomer MODIFY identifier varchar(191) NULL",
+        );
+        await f.db.execute(
+          "INSERT INTO egghead_MerchantCustomer(id,userId,merchantAccountId,identifier,createdAt) VALUES ('null-customer','target','fixture',NULL,'2020-01-01 00:00:00')",
+        );
+      } else {
+        await f.db.execute(
+          "ALTER TABLE egghead_MerchantCharge MODIFY identifier varchar(191) NULL",
+        );
+        await f.db.execute(
+          "INSERT INTO egghead_MerchantCharge(id,userId,merchantAccountId,merchantProductId,merchantCustomerId,identifier,createdAt) VALUES ('null-charge','target','fixture','product','customer',NULL,'2020-01-01 00:00:00')",
+        );
+      }
+      await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+      await refreshEvidence(f);
+      await f.dry();
+      const audit = await receiptData(f.out);
+      assert.equal(audit.expectedDeleteCount, 1);
+      assert.equal(
+        audit.blockerCounts[missing === "user-row" ? "USER_ROW_MISSING" : "STRIPE_ID_UNRESOLVED"],
+        1,
+      );
+      const apply = await f.applyArgs();
+      assert.equal(await runCli(apply.argv, f.env, { http: f.http, emit: f.emit }), 0);
+      assert.equal(
+        (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='clean'"))[0]?.["n"],
+        0,
+      );
+      if (missing === "user-row")
+        assert.equal(
+          (
+            await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_Account WHERE userId='target'")
+          )[0]?.["n"],
+          1,
+        );
+      else
+        assert.equal(
+          (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.[
+            "n"
+          ],
+          1,
+        );
+    }));
+void test("dry lock-row cap holds a heavy user while a clean user applies, with cap pinned", async () =>
+  fixture(async (f) => {
+    await addCleanSubject(f);
+    await heavyProgress(f);
+    await refreshEvidence(f);
+    assert.equal(
+      await runCli([...f.args, "--max-locked-rows", "10", "--out", f.out], f.env, {
+        http: f.http,
+        emit: f.emit,
+      }),
+      0,
+    );
+    const audit = await receiptData(f.out);
+    assert.equal(audit.expectedDeleteCount, 1);
+    assert.equal(audit.blockerCounts["TOO_LARGE_FOR_ONE_TRANSACTION"], 1);
+    const apply = await f.applyArgs();
+    await assert.rejects(
+      runCli([...apply.argv, "--max-locked-rows", "11"], f.env, { http: f.http, emit: f.emit }),
+      /LOCK_ROW_CAP_CHANGED/,
+    );
+    assert.equal(await runCli(apply.argv, f.env, { http: f.http, emit: f.emit }), 0);
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_ResourceProgress"))[0]?.["n"],
+      60,
+    );
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='clean'"))[0]?.["n"],
+      0,
+    );
+  }));
+void test("a user growing heavy during Stripe preflight refuses before the first commit", async () =>
+  fixture(async (f) => {
+    await addCleanSubject(f);
+    await refreshEvidence(f);
+    await f.dry();
+    let grew = false;
+    const growingHttp: typeof fetch = async (raw) => {
+      if (!grew) {
+        grew = true;
+        await heavyProgress(f);
+      }
+      return f.http(raw);
+    };
+    const apply = await f.applyArgs();
+    await assert.rejects(
+      runCli(apply.argv, f.env, { http: growingHttp, emit: f.emit }),
+      /TOO_LARGE_FOR_ONE_TRANSACTION/,
+    );
+    assert.equal(
+      (
+        await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id IN ('clean','target')")
+      )[0]?.["n"],
+      2,
+    );
+  }));
+void test("global held-billing failure after an acknowledged commit still prevents clean certification", async () =>
+  fixture(async (f) => {
+    await addCleanSubject(f);
+    await f.db.execute(
+      "INSERT INTO egghead_Account(userId,type,provider,providerAccountId) VALUES ('target','oauth','fixture','account')",
+    );
+    await refreshEvidence(f);
+    await f.dry();
+    assert.equal((await receiptData(f.out)).expectedDeleteCount, 1);
+    let committed = false;
+    const failingHttp: typeof fetch = async (raw) =>
+      committed ? new Response("", { status: 503 }) : f.http(raw);
+    const apply = await f.applyArgs();
+    await assert.rejects(
+      runCli(apply.argv, f.env, {
+        http: failingHttp,
+        emit: f.emit,
+        commit: async (db, timeout) => {
+          await db.query({ sql: "COMMIT", timeout });
+          committed = true;
+        },
+      }),
+      /STRIPE_READ_FAILED_HTTP_503/,
+    );
+    const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
+    assert.match(journal, /user_committed/);
+    assert.match(journal, /held_billing_unavailable/);
+    assert.match(journal, /apply_stopped/);
+    assert.equal(journal.includes("clean_readback"), false);
+  }));
+void test("fresh heavy later user refuses whole apply before the first commit", async () =>
+  fixture(async (f) => {
+    await addCleanSubject(f);
+    await refreshEvidence(f);
+    await f.dry();
+    assert.equal((await receiptData(f.out)).expectedDeleteCount, 2);
+    await heavyProgress(f);
+    const apply = await f.applyArgs();
+    await assert.rejects(
+      runCli(apply.argv, f.env, { http: f.http, emit: f.emit }),
+      /TOO_LARGE_FOR_ONE_TRANSACTION/,
+    );
+    assert.equal(
+      (
+        await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id IN ('clean','target')")
+      )[0]?.["n"],
+      2,
+    );
+  }));
+void test("encoded plus-tags and wrapped mapped Invite emails rewrite before commit and pass rediscovery", async () =>
+  fixture(async (f) => {
+    const hmac = await suppressionHmac("erase+tag@example.invalid", key);
+    await f.db.execute(
+      "UPDATE egghead_User SET email='erase+tag@example.invalid' WHERE id='target'",
+    );
+    await f.db.execute("UPDATE egghead_ErasureSuppression SET hmac=?", [hmac]);
+    await f.db.execute(
+      "INSERT INTO egghead_Invite(id,userId,inviteEmail,acceptedEmail,createdAt) VALUES ('wrapped','target',?,?, '2020-01-01 00:00:00')",
+      ["[ERASE%2Btag%40example.invalid]", "“erase+tag@example.invalid”"],
+    );
+    await refreshEvidence(f);
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
+      0,
+    );
+    assert.equal((await receiptData(f.out)).expectedDeleteCount, 1);
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+    const row = (
+      await queryRows(
+        f.db,
+        "SELECT inviteEmail,acceptedEmail,userId FROM egghead_Invite WHERE id='wrapped'",
+      )
+    )[0];
+    assert.equal(row?.["inviteEmail"], "erased@users.invalid");
+    assert.equal(row?.["acceptedEmail"], null);
+    assert.equal(row?.["userId"], null);
+    assert.match(await readFile(path.join(f.dir, "apply.jsonl"), "utf8"), /clean_readback/);
+  }));
+void test("null userId payload entitlement is OWNERSHIP_UNPROVEN and remains while clean user applies", async () =>
+  fixture(async (f) => {
+    await addCleanSubject(f);
+    await f.db.execute(
+      "INSERT INTO egghead_Entitlement(id,entitlementType,userId,sourceType,sourceId,metadata,createdAt) VALUES ('unowned','fixture',NULL,'fixture','fixture',?,'2020-01-01 00:00:00')",
+      [JSON.stringify({ email: "erase@example.invalid" })],
+    );
+    await refreshEvidence(f);
+    await f.dry();
+    assert.equal((await receiptData(f.out)).blockerCounts["OWNERSHIP_UNPROVEN"], 1);
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: f.http, emit: f.emit }), 0);
+    assert.equal(
+      (
+        await queryRows(
+          f.db,
+          "SELECT COUNT(*) n FROM egghead_Entitlement WHERE id='unowned' AND userId IS NULL",
+        )
+      )[0]?.["n"],
+      1,
+    );
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+      1,
+    );
+  }));
+function checkReceiptDatePrivacy(value: unknown, keys: string[] = []): void {
+  if (
+    typeof value === "string" &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(value) &&
+    keys.join(".") !== "asOf"
+  )
+    assert.equal(Date.parse(value) % 3600000, 0, keys.join("."));
+  if (Array.isArray(value)) for (const entry of value) checkReceiptDatePrivacy(entry, keys);
+  else if (value !== null && typeof value === "object")
+    for (const [name, entry] of Object.entries(value)) {
+      checkReceiptDatePrivacy(name, [...keys, "$key"]);
+      checkReceiptDatePrivacy(entry, [...keys, name]);
+    }
+}
+void test("public receipt user histograms and cluster times never expose finer than hour precision", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "UPDATE egghead_User SET createdAt='2020-01-02 12:34:56.123' WHERE id='target'",
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_User(id,email,createdAt) VALUES ('b','b@example.invalid','2020-01-02 12:34:56.456'),('c','c@example.invalid','2020-01-02 12:34:56.789')",
+    );
+    await sequence(["b@example.invalid", "c@example.invalid"], async (email) => {
+      await f.db.execute(
+        "INSERT INTO egghead_ErasureSuppression(hmac,source,createdAt) VALUES (?,'fixture','2023-01-01 14:15:16.123')",
+        [await suppressionHmac(email, key)],
+      );
+    });
+    await refreshEvidence(f);
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, { http: f.http, emit: f.emit }),
+      2,
+    );
+    const audit: unknown = JSON.parse(await readFile(f.out, "utf8"));
+    checkReceiptDatePrivacy(audit);
+    const temporal = z
+      .object({
+        dates: z.object({
+          importClusters: z.object({
+            users: z.array(z.object({ hour: z.string(), count: z.number() })),
+          }),
+        }),
+      })
+      .parse(audit);
+    assert.deepEqual(temporal.dates.importClusters.users, [
+      { hour: "2020-01-02T12:00:00.000Z", count: 3 },
+    ]);
+  }));
 void test("dry connection is session read-only even with fixture writer grants; apply connection stays writable", async () =>
   fixture(async (f) => {
     const reader = await connect(f.raw, "read-only");
@@ -1491,7 +1774,7 @@ void test("all-held dry run returns 3 and honest readiness; zero-delete apply re
     const guestHttp: typeof fetch = async (raw) => {
       const url = new URL(raw instanceof Request ? raw.url : raw);
       return url.pathname === "/v1/charges" && !url.searchParams.has("customer")
-        ? new Response("", { status: 403 })
+        ? new Response("", { status: 400 })
         : f.http(raw);
     };
     const events: unknown[] = [];

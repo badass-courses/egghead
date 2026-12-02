@@ -1,7 +1,12 @@
 import { createHash, createHmac } from "node:crypto";
 import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
-import { ERASURE_SENTINEL_USER_ID, isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
+import {
+  ERASURE_SENTINEL_USER_ID,
+  ERASURE_SENTINEL_EMAIL,
+  isErasureSentinelUser,
+} from "@egghead/core/erasure-sentinel";
+import { extractEmails } from "./erasure-cb-email";
 
 export const scalar = z.union([z.string(), z.number(), z.boolean(), z.null()]);
 export type Cell = z.infer<typeof scalar>;
@@ -228,13 +233,14 @@ export async function buildPlan(input: {
       source.flatMap((row) =>
         Object.values(row)
           .flatMap(strings)
+          .flatMap(extractEmails)
           .filter((s) => s.includes("@"))
           .map(normalizeSuppressionEmail),
       ),
     ),
   );
   for (const user of rows(snapshot, "User"))
-    emails.add(normalizeSuppressionEmail(z.string().parse(user["email"])));
+    if (typeof user["email"] === "string") emails.add(normalizeSuppressionEmail(user["email"]));
   const digestCache = new Map(
     await Promise.all(
       [...emails]
@@ -263,10 +269,12 @@ export async function buildPlan(input: {
       ),
     ]),
   );
-  for (const user of rows(snapshot, "User")) {
-    if (input.matches && !input.matches.has(z.string().parse(user["id"]))) continue;
-    const email = z.string().parse(user["email"]);
-    const id = z.string().parse(user["id"]);
+  const subjects = input.matches
+    ? [...input.matches.keys()]
+    : rows(snapshot, "User").map((user) => z.string().parse(user["id"]));
+  for (const id of subjects) {
+    const user = rows(snapshot, "User").find((row) => row["id"] === id);
+    const email = typeof user?.["email"] === "string" ? user["email"] : "";
     const match = input.matches?.get(id);
     const hmac = match?.hmac ?? digest(email);
     const rail = input.rails.get(hmac);
@@ -290,6 +298,12 @@ export async function buildPlan(input: {
       blockers: [...(input.findings?.get(hmac) ?? [])],
       changes: [],
     };
+    if (!user || !email) {
+      candidate.blockers.push(!user ? "USER_ROW_MISSING" : "USER_EMAIL_MISSING");
+      candidate.group = "held: unresolved coverage";
+      candidates.push(candidate);
+      continue;
+    }
     if (isErasureSentinelUser({ id, email }))
       candidate.blockers.push("RESERVED_SENTINEL_SUBJECT_REQUIRES_REVIEW");
     if ([email, ...(match?.rawEmails ?? [])].some((raw) => !asciiIdentity(raw)))
@@ -686,9 +700,15 @@ export async function buildPlan(input: {
           set = {};
           if (row["userId"] === id) set["userId"] = null;
           if (row["invitedById"] === id) set["invitedById"] = TOMBSTONE;
-          if (typeof row["inviteEmail"] === "string" && digest(row["inviteEmail"]) === hmac)
-            set["inviteEmail"] = "erased@users.invalid";
-          if (typeof row["acceptedEmail"] === "string" && digest(row["acceptedEmail"]) === hmac)
+          if (
+            typeof row["inviteEmail"] === "string" &&
+            extractEmails(row["inviteEmail"]).some((extracted) => digest(extracted) === hmac)
+          )
+            set["inviteEmail"] = ERASURE_SENTINEL_EMAIL;
+          if (
+            typeof row["acceptedEmail"] === "string" &&
+            extractEmails(row["acceptedEmail"]).some((extracted) => digest(extracted) === hmac)
+          )
             set["acceptedEmail"] = null;
         } else if (table === "egghead_PurchaseUserTransfer") {
           set = {};
@@ -711,6 +731,14 @@ export async function buildPlan(input: {
             Object.entries(set).filter(([column, value]) => row[column] !== value),
           );
         if (set !== null && Object.keys(set).length === 0) continue;
+        if (
+          set === null &&
+          deleteTables.some((name) => table === `egghead_${name}`) &&
+          row["userId"] === null
+        ) {
+          candidate.blockers.push("OWNERSHIP_UNPROVEN");
+          continue;
+        }
         candidate.changes.push({ table, key: keyRow, before: row, set });
       }
     }
@@ -751,6 +779,7 @@ export function resolveHolds(plan: { candidates: Candidate[]; blockers: string[]
     if (
       candidate.blockers.includes("SHARED_TOMBSTONE_HMAC") ||
       candidate.blockers.includes("CHECKOUT_ORIGIN_CONFLICT") ||
+      candidate.blockers.includes("STRIPE_ID_UNRESOLVED") ||
       (candidate.group === "delete" && candidate.blockers.length)
     )
       candidate.group = "held: unresolved coverage";

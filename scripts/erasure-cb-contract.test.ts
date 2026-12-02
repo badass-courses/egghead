@@ -35,6 +35,70 @@ async function identity(): Promise<BillingIdentity> {
     },
   };
 }
+for (const status of [400, 404])
+  for (const kind of ["subscription", "customer"])
+    void test(`specific ${kind} ${status} holds only its owner`, async () => {
+      const bad = await identity();
+      bad.customerIds = kind === "customer" ? ["cus_bad"] : [];
+      bad.subscriptionIds = kind === "subscription" ? ["sub_bad"] : [];
+      const clean = {
+        ...(await identity()),
+        id: "clean",
+        emails: ["clean@example.invalid"],
+        customerIds: ["cus_clean"],
+        hmac: await suppressionHmac("clean@example.invalid", key),
+      };
+      const http: typeof fetch = (raw) => {
+        const url = new URL(raw instanceof Request ? raw.url : raw);
+        return Promise.resolve(
+          url.pathname === "/v1/subscriptions/sub_bad" ||
+            url.searchParams.get("customer") === "cus_bad"
+            ? new Response("", { status })
+            : Response.json({ data: [], has_more: false }),
+        );
+      };
+      const evidence = await readStripe({
+        key: "synthetic",
+        hmacKey: key,
+        identities: [bad, clean],
+        asOf: Date.now(),
+        http,
+        onFault: () => {},
+      });
+      assert.deepEqual(evidence.get(bad.id)?.coverageGaps, ["STRIPE_ID_UNRESOLVED"]);
+      assert.equal(evidence.get(bad.id)?.complete, false);
+      assert.deepEqual(evidence.get(clean.id)?.coverageGaps, []);
+      assert.equal(evidence.get(clean.id)?.complete, true);
+    });
+for (const status of [401, 403, 429, 500, 503])
+  void test(`specific provider ${status} remains a run-level failure`, async () => {
+    const target = await identity();
+    target.subscriptionIds = ["sub_bad"];
+    const http: typeof fetch = (raw) => {
+      const url = new URL(raw instanceof Request ? raw.url : raw);
+      return Promise.resolve(
+        url.pathname === "/v1/subscriptions/sub_bad"
+          ? new Response("", { status })
+          : Response.json({ data: [], has_more: false }),
+      );
+    };
+    await assert.rejects(
+      readStripe({
+        key: "synthetic",
+        hmacKey: key,
+        identities: [target],
+        asOf: Date.now(),
+        http,
+        wait: async () => {},
+        onFault: () => {},
+      }),
+      new RegExp(
+        status === 429
+          ? "STRIPE_RATE_LIMIT_RETRIES_EXHAUSTED"
+          : `STRIPE_READ_FAILED_HTTP_${status}`,
+      ),
+    );
+  });
 void test("candidate-scoped GETs, subscriptions use creation only, charges and faults carry prefixes", async () => {
   const target = await identity();
   const faults: unknown[] = [],
@@ -222,7 +286,7 @@ void test("customer/subscription/charge pagination and exhausted 429 retries are
     }),
     /STRIPE_RATE_LIMIT_RETRIES_EXHAUSTED/,
   );
-  assert.equal(attempts, 15); // bounded retries for guest, case-insensitive search, then list fallback
+  assert.equal(attempts, 5); // exhausted global guest rate limit stops the run before Search/list fallback
 });
 void test("shared paid-charge observations stay per user but the public aggregate counts unique charges", async () => {
   const target = await identity(),
@@ -332,7 +396,7 @@ void test("customer-less paid charges are matched by normalized billing email; u
   const forbidden: typeof fetch = (raw) => {
     const url = new URL(raw instanceof Request ? raw.url : raw);
     return url.pathname === "/v1/charges"
-      ? Promise.resolve(new Response("", { status: 403 }))
+      ? Promise.resolve(new Response("", { status: 400 }))
       : http(raw);
   };
   const unchecked = await readStripe({
@@ -461,7 +525,7 @@ void test("case-insensitive customer search finds mixed-case live billing, rejec
       assert.equal(url.searchParams.get("query"), "email:" + JSON.stringify(target.emails[0]));
     return Promise.resolve(
       url.pathname === "/v1/customers/search"
-        ? new Response("", { status: 403 })
+        ? new Response("", { status: 400 })
         : Response.json({ data: [], has_more: false }),
     );
   };

@@ -2,7 +2,14 @@ import { z } from "zod";
 import { performance } from "node:perf_hooks";
 import { suppressionHmac, normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { sequence } from "./erasure-cb-sequence";
-import { refuse } from "./erasure-cb-evidence";
+import { refuse, errorCode } from "./erasure-cb-evidence";
+export function isRunLevelStripeFailure(error: unknown) {
+  const code = errorCode(error);
+  return (
+    code === "STRIPE_RATE_LIMIT_RETRIES_EXHAUSTED" ||
+    /^STRIPE_READ_FAILED_HTTP_(?:401|403|5\d{2})$/.test(code)
+  );
+}
 import type { RailsFacts, StripeEvidence } from "./erasure-cb-model";
 
 export type BillingFault = {
@@ -18,6 +25,7 @@ export type BillingIdentity = {
   hmac: string;
   emails: string[];
   customerIds: string[];
+  coverageGaps?: string[];
   subscriptionIds?: string[];
   checkoutChargeIds?: string[];
   rails: RailsFacts | undefined;
@@ -191,7 +199,8 @@ export async function readStripe(input: {
       };
       await pages("");
       ledger.state = { kind: "ready", cursorSeconds };
-    } catch {
+    } catch (error) {
+      if (isRunLevelStripeFailure(error)) throw error;
       ledger.state = { kind: "unavailable" };
     }
     if (!refresh) ledger.fullScanMs = performance.now() - start;
@@ -211,7 +220,28 @@ export async function readStripe(input: {
       paidChargesAfterErasure: 0,
       complete: identity.rails?.coverage === "complete",
       paidChargeIdsAfterErasure: new Array<string>(),
-      coverageGaps: new Array<string>(),
+      coverageGaps: [...(identity.coverageGaps ?? [])],
+    };
+    const unresolved = () => {
+      if (!state.coverageGaps.includes("STRIPE_ID_UNRESOLVED"))
+        state.coverageGaps.push("STRIPE_ID_UNRESOLVED");
+      state.complete = false;
+    };
+    const specific = async (
+      pathname: string,
+      params: URLSearchParams,
+    ): Promise<{ kind: "resolved"; data: unknown } | { kind: "unresolved" }> => {
+      try {
+        return { kind: "resolved", data: await get(pathname, params) };
+      } catch (error) {
+        if (
+          ["STRIPE_READ_FAILED_HTTP_400", "STRIPE_READ_FAILED_HTTP_404"].includes(errorCode(error))
+        ) {
+          unresolved();
+          return { kind: "unresolved" };
+        }
+        throw error;
+      }
     };
     const seenSubscriptions = new Set<string>();
     const seenCharges = new Set<string>();
@@ -276,10 +306,16 @@ export async function readStripe(input: {
         const id = z
           .string()
           .regex(/^sub_[A-Za-z0-9]+$/)
-          .parse(rawId);
+          .safeParse(rawId);
+        if (!id.success) {
+          unresolved();
+          return;
+        }
+        const result = await specific(`subscriptions/${id.data}`, new URLSearchParams());
+        if (result.kind === "unresolved") return;
         const linked = subRecord
           .extend({ customer: z.string().regex(/^cus_[A-Za-z0-9]+$/) })
-          .parse(await get(`subscriptions/${id}`, new URLSearchParams()));
+          .parse(result.data);
         customers.add(linked.customer);
         observeSub(linked);
       },
@@ -331,17 +367,24 @@ export async function readStripe(input: {
             }
           };
           await search("");
-        } catch {
+        } catch (error) {
+          if (isRunLevelStripeFailure(error)) throw error;
           if (!state.coverageGaps.includes("STRIPE_EMAIL_SEARCH_UNCHECKED"))
             state.coverageGaps.push("STRIPE_EMAIL_SEARCH_UNCHECKED");
           await next("");
         }
       });
     await sequence([...customers].toSorted(), async (customer) => {
+      if (!/^cus_[A-Za-z0-9]+$/.test(customer)) {
+        unresolved();
+        return;
+      }
       const subs = async (cursor: string): Promise<void> => {
         const params = new URLSearchParams({ customer, status: "all", limit: "100" });
         if (cursor) params.set("starting_after", cursor);
-        const page = subPage.parse(await get("subscriptions", params));
+        const result = await specific("subscriptions", params);
+        if (result.kind === "unresolved") return;
+        const page = subPage.parse(result.data);
         for (const sub of page.data) observeSub(sub);
         if (page.has_more) {
           const id = page.data.at(-1)?.id;
@@ -362,7 +405,9 @@ export async function readStripe(input: {
           "expand[]": "data.invoice",
         });
         if (cursor) params.set("starting_after", cursor);
-        const page = chargePage.parse(await get("charges", params));
+        const result = await specific("charges", params);
+        if (result.kind === "unresolved") return;
+        const page = chargePage.parse(result.data);
         for (const charge of page.data) observeCharge(charge);
         if (page.has_more) {
           const id = page.data.at(-1)?.id;
