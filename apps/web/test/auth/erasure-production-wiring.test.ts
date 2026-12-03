@@ -52,12 +52,21 @@ vi.mock("mysql2/promise", async (importOriginal) => {
   async function query(input: string | { sql: string }, params: readonly unknown[] = []) {
     const sql = typeof input === "string" ? input : input.sql;
     if (sql.startsWith("update `egghead_ErasureSuppression`")) return [{ affectedRows: 0 }, []];
-    if (sql.includes("FROM egghead_ErasureSuppression")) return [[{ hmac: boundary.digest }], []];
+    if (sql.includes("FROM egghead_ErasureSuppression"))
+      return [
+        [
+          {
+            hmac: boundary.digest,
+            liftEpoch: boundary.lifted ? Date.parse("2026-11-01T00:00:00Z") / 1000 : null,
+          },
+        ],
+        [],
+      ];
     if (sql.includes("from `egghead_ErasureSuppression`"))
       return [
         (!sql.includes(" where ") || params.includes(boundary.digest)) &&
         !(boundary.lifted && sql.includes("is null"))
-          ? [[boundary.digest]]
+          ? [[boundary.digest, boundary.lifted ? Date.parse("2026-11-01T00:00:00Z") / 1000 : null]]
           : [],
         [],
       ];
