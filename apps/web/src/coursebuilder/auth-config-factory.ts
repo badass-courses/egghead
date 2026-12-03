@@ -3,12 +3,22 @@ import type { NextAuthConfig } from "next-auth";
 
 import { GITHUB_EMAIL_UNVERIFIED_ERROR } from "./github-provider";
 
+export type SignInAuthorizationContext = {
+  account: { type: string; provider: string; providerAccountId: string } | null;
+  userId: string | undefined;
+  verificationRequest: boolean;
+};
+
 type CreateAuthConfigOptions = {
   adapter: Adapter;
   providers: NextAuthConfig["providers"];
   onSignIn?: (userId: string) => Promise<void>;
   onVerifiedEmailSignIn?: (email: string) => Promise<void>;
-  authorizeSignIn?: (email: string | null | undefined) => Promise<boolean>;
+  authorizeSignIn?: (
+    email: string | null | undefined,
+    accountType?: string,
+    context?: SignInAuthorizationContext,
+  ) => Promise<boolean>;
   allowNewUsers?: boolean;
   secret?: string | undefined;
 };
@@ -44,7 +54,15 @@ export function createAuthConfig({
        * or create, so the user gets a specific `/login` message.
        */
       signIn: async ({ account, profile, user, email }) => {
-        if (authorizeSignIn && !(await authorizeSignIn(user.email))) return false;
+        if (
+          authorizeSignIn &&
+          !(await authorizeSignIn(user.email, account?.type, {
+            account: account ?? null,
+            userId: user.id,
+            verificationRequest: email?.verificationRequest === true,
+          }))
+        )
+          return false;
         if (allowNewUsers === false && account?.type !== "email") {
           if (!account) return false;
           const linked = await adapter.getUserByAccount?.({

@@ -1,8 +1,9 @@
+import { privacyLogger } from '@/coursebuilder/privacy-logger'
 import { createAuthJsAdapter } from './auth-js-adapter'
+import { authorizeBuilderSignIn } from './requested-email-sign-in'
 import { getAbility } from '@/ability'
-import { courseBuilderAdapter, db } from '@/db'
+import { requestedSignInAdapter, db } from '@/db'
 import { accounts } from '@/db/schema'
-import { env } from '@/env.mjs'
 import { USER_CREATED_EVENT } from '@/inngest/events/user-created'
 import { inngest } from '@/inngest/inngest.server'
 import { addRoleToUser } from '@/lib/users'
@@ -15,7 +16,7 @@ import { accountRowMatch } from './auth-account-tokens'
 import egghead from './egghead-auth-provider'
 import { createEggheadSignIn } from './egghead-sign-in'
 
-const authAdapter = createAuthJsAdapter(courseBuilderAdapter)
+const authAdapter = createAuthJsAdapter(requestedSignInAdapter)
 const authorizeEgghead = createEggheadSignIn({
 	adapter: authAdapter,
 	findLegacyUser: async (railsId) => {
@@ -74,6 +75,13 @@ export const authOptions: NextAuthConfig = {
 		},
 		signIn: async (params) => {
 			const { user, account } = params
+			// Degraded authentication creates only a session for an existing link.
+			// Do not import profile roles/progress or update provider credentials.
+			if (
+				account?.type === 'email' ||
+				!process.env['EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY']
+			)
+				return
 			const profile = z
 				.object({
 					roles: z.array(z.string()),
@@ -95,9 +103,10 @@ export const authOptions: NextAuthConfig = {
 			}
 		},
 	},
+	logger: privacyLogger,
 	callbacks: {
 		// Both incoming/returned email checks and the Rails-id bridge run before registration.
-		signIn: authorizeEgghead,
+		signIn: authorizeBuilderSignIn(authorizeEgghead),
 		session: async ({ session, user }) => {
 			const dbUser = await db.query.users.findFirst({
 				where: (users, { eq }) => eq(users.id, user.id),
@@ -147,7 +156,11 @@ export const {
 export const getServerAuthSession = async () => {
 	const session = await auth()
 	const user = userSchema.optional().nullable().parse(session?.user)
-	const ability = getAbility({ user: session?.user ? { ...session.user, roles: session.user.roles ?? [] } : undefined })
+	const ability = getAbility({
+		user: session?.user
+			? { ...session.user, roles: session.user.roles ?? [] }
+			: undefined,
+	})
 
 	return { session: { ...session, user }, ability }
 }

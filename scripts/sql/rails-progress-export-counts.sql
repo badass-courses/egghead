@@ -9,8 +9,10 @@
 -- Takes the export's parameters (active_window, active_since, after_user_id,
 -- through_user_id) and repeats its CTEs, so for the same parameters:
 --   exported_users          = lines in the export
---   lesson_completion_rows  = lesson entries across those lines
---   series_completion_rows  = series entries across those lines
+--   lesson_completion_rows  = distinct user/lesson pairs across those lines
+--   series_completion_rows  = distinct user/series pairs across those lines
+-- The export retains repeat views for original-creation checks. Sizing counts
+-- logical lessons, not views; the importer collapses eligible views before planning.
 -- Pass the same active_since as the export so both use one cutoff. Keep the
 -- CTEs below in step with the export; the importer's end-to-end test runs both
 -- files and compares them.
@@ -84,17 +86,16 @@ active_users AS (
     )
 ),
 completed_lessons AS (
-  SELECT lv.user_id, l.id AS lesson_id
+  SELECT DISTINCT lv.user_id, l.id AS lesson_id
   FROM lesson_views lv
   JOIN active_users au ON au.id = lv.user_id
   JOIN lessons l
     ON l.id = lv.lesson_id
    AND lv.lesson_version_id = l.current_lesson_version_id
   WHERE lv.did_complete
-  GROUP BY lv.user_id, l.id, l.slug
 ),
 completed_series AS (
-  SELECT
+  SELECT DISTINCT
     sp.user_id,
     CASE WHEN sp.progressable_type = 'Playlist' THEN sp.progressable_id END AS playlist_id,
     CASE
@@ -108,7 +109,6 @@ completed_series AS (
   JOIN active_users au ON au.id = sp.user_id
   WHERE sp.is_complete
     AND COALESCE(sp.site, 'egghead.io') = 'egghead.io'
-  GROUP BY 1, 2, 3
 ),
 exported_series AS (
   SELECT * FROM completed_series

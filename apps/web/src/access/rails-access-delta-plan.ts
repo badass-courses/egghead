@@ -10,8 +10,13 @@ import { z } from "zod";
 import type { DeltaOp } from "./rails-access-delta";
 import { undoRowSchema, type UndoRow } from "./rails-access-delta-rollback";
 
-export const PLAN_FORMAT = "egghead-access-delta-plan/v7";
-export const CURSOR_FORMAT = "egghead-access-delta-cursor/v1";
+export const PLAN_FORMAT = "egghead-access-delta-plan/v8";
+export const CURSOR_FORMAT = "egghead-access-delta-cursor/v2";
+
+const erasureHoldReviewPattern = /^(?:ratking:[a-z0-9_-]+|sha256:[0-9a-f]{64})$/;
+export function isErasureHoldReviewReference(value: unknown): value is string {
+  return typeof value === "string" && erasureHoldReviewPattern.test(value);
+}
 
 const jsonRecord = z.record(z.string(), z.unknown());
 const iso = z.string().nullable();
@@ -103,6 +108,10 @@ const gateInputsSchema = z.object({
   allowLargeRevoke: z.boolean(),
   /** sha256 of the accepted bare-`pro` Rails id list. */
   acceptBarePro: z.string().nullable(),
+  /** Separate legal hold on shared organizations with excluded identities. */
+  acceptErasureOrgHolds: z.string().nullable().default(null),
+  /** Opaque approval/receipt reference; never a person id or free-text PII. */
+  erasureHoldReview: z.string().regex(erasureHoldReviewPattern).nullable().default(null),
   /** sha256 of the accepted held legacy-subscription id list. */
   acceptStaleLegacy: z.string().nullable(),
   acceptStaleManaged: z.string().nullable(),
@@ -158,6 +167,8 @@ const planFile = z.object({
   /** The gate inputs the plan was reviewed with; apply and resume must pass the same. */
   gateInputs: gateInputsSchema,
   generatedAt: z.string(),
+  /** The reviewed evaluation clock, reused by apply AND final verification. */
+  analysisNowMs: z.number().int().nonnegative(),
   planSha256: z.string(),
   ops: z.array(deltaOp),
   undoRows: z.array(undoRowSchema).optional(),
@@ -205,6 +216,7 @@ export function serializePlan(input: {
   pass: "full" | "identity";
   gateInputs: GateInputs;
   generatedAt: string;
+  analysisNowMs: number;
   ops: readonly DeltaOp[];
   undoRows?: readonly UndoRow[];
   onlyUsers?: string[];
@@ -219,6 +231,7 @@ export function serializePlan(input: {
     pass: input.pass,
     gateInputs: input.gateInputs,
     generatedAt: input.generatedAt,
+    analysisNowMs: input.analysisNowMs,
     planSha256: planSha256(input.ops),
     ops: input.ops,
     ...(input.undoRows ? { undoRows: [...input.undoRows] } : {}),
@@ -228,8 +241,15 @@ export function serializePlan(input: {
   return `${JSON.stringify(file)}\n`;
 }
 
+function currentFormat(text: string, expected: string): unknown {
+  const value: unknown = JSON.parse(text);
+  if (!value || typeof value !== "object" || !("format" in value) || value.format !== expected)
+    throw new Error("Unsupported access plan or cursor version; rerun the dry run");
+  return value;
+}
+
 export function parsePlan(text: string): DeltaPlanFile {
-  const file = planFile.parse(JSON.parse(text));
+  const file = planFile.parse(currentFormat(text, PLAN_FORMAT));
   if (planSha256(file.ops) !== file.planSha256) {
     throw new Error("plan file ops do not match its planSha256; refusing to resume");
   }
@@ -237,7 +257,7 @@ export function parsePlan(text: string): DeltaPlanFile {
 }
 
 export function parseCursor(text: string): ApplyCursor {
-  return cursorFile.parse(JSON.parse(text));
+  return cursorFile.parse(currentFormat(text, CURSOR_FORMAT));
 }
 
 export function newCursor(

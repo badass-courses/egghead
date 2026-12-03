@@ -1,408 +1,461 @@
-import { Auth } from "@auth/core";
-import type { AdapterAccount, AdapterUser } from "@auth/core/adapters";
-import type { NextAuthConfig } from "next-auth";
-import { readFile } from "node:fs/promises";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createMemoryAuthStore } from "../../../web/test/auth/auth-store";
-import { createEggheadSignIn } from "@/server/egghead-sign-in";
-import egghead from "@/server/egghead-auth-provider";
+import { Auth } from '@auth/core'
+import type { AdapterAccount, AdapterUser } from '@auth/core/adapters'
+import type { NextAuthConfig } from 'next-auth'
+import { readFile } from 'node:fs/promises'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createMemoryAuthStore } from '../../../web/test/auth/auth-store'
+import { createEggheadSignIn } from '@/server/egghead-sign-in'
+import egghead from '@/server/egghead-auth-provider'
 
-const BASE = "https://builder-auth.example.test";
-const EMAIL = "member@example.test";
-const RAILS_ID = "42000001";
-type LegacyRow = Pick<AdapterUser, "id" | "email"> & { legacyRailsUserId: string | null };
-let store = createMemoryAuthStore();
-let railsEmail = EMAIL;
-let railsProfileId: string | number = Number(RAILS_ID);
-let legacy: LegacyRow | null = null;
-const findLegacyUser = vi.fn<(railsId: string) => Promise<LegacyRow | null>>(async () => legacy);
+const BASE = 'https://builder-auth.example.test'
+const EMAIL = 'member@example.test'
+const RAILS_ID = '42000001'
+type LegacyRow = Pick<AdapterUser, 'id' | 'email'> & {
+	legacyRailsUserId: string | null
+}
+let store = createMemoryAuthStore()
+let railsEmail = EMAIL
+let railsProfileId: string | number = Number(RAILS_ID)
+let legacy: LegacyRow | null = null
+const findLegacyUser = vi.fn<(railsId: string) => Promise<LegacyRow | null>>(
+	async () => legacy,
+)
 const transport = vi.fn<typeof fetch>(async (input) => {
-  const url = input instanceof Request ? input.url : String(input);
-  if (url === "https://app.egghead.io/oauth/token")
-    return Response.json({ access_token: "synthetic-rails-access", token_type: "bearer" });
-  if (url === "https://app.egghead.io/api/v1/users/current")
-    return Response.json({
-      id: railsProfileId,
-      email: railsEmail,
-      name: "Synthetic Instructor",
-      roles: ["instructor"],
-    });
-  throw new Error("Unexpected synthetic OAuth transport");
-});
+	const url = input instanceof Request ? input.url : String(input)
+	if (url === 'https://app.egghead.io/oauth/token')
+		return Response.json({
+			access_token: 'synthetic-rails-access',
+			token_type: 'bearer',
+		})
+	if (url === 'https://app.egghead.io/api/v1/users/current')
+		return Response.json({
+			id: railsProfileId,
+			email: railsEmail,
+			name: 'Synthetic Instructor',
+			roles: ['instructor'],
+		})
+	throw new Error('Unexpected synthetic OAuth transport')
+})
 
 beforeEach(() => {
-  vi.clearAllMocks();
-  store = createMemoryAuthStore();
-  railsEmail = EMAIL;
-  railsProfileId = Number(RAILS_ID);
-  legacy = null;
-  findLegacyUser.mockImplementation(async () => legacy);
-  vi.stubGlobal("fetch", transport);
-});
+	vi.clearAllMocks()
+	store = createMemoryAuthStore()
+	railsEmail = EMAIL
+	railsProfileId = Number(RAILS_ID)
+	legacy = null
+	findLegacyUser.mockImplementation(async () => legacy)
+	vi.stubGlobal('fetch', transport)
+})
 afterEach(() => {
-  vi.unstubAllGlobals();
-});
+	vi.unstubAllGlobals()
+})
 
 function uninitializedBarrier(): never {
-  throw new Error("Uninitialized synthetic barrier");
+	throw new Error('Uninitialized synthetic barrier')
 }
 
 function callback() {
-  return createEggheadSignIn({ adapter: store.adapter, findLegacyUser });
+	return createEggheadSignIn({ adapter: store.adapter, findLegacyUser })
 }
 function account(): AdapterAccount {
-  return {
-    userId: "provider-user",
-    provider: "egghead",
-    providerAccountId: RAILS_ID,
-    type: "oauth",
-  };
+	return {
+		userId: 'provider-user',
+		provider: 'egghead',
+		providerAccountId: RAILS_ID,
+		type: 'oauth',
+	}
 }
 async function seedLegacy(id: string | null = RAILS_ID, email = EMAIL) {
-  const userId = await store.seedUser(email);
-  legacy = { id: userId, email, legacyRailsUserId: id };
-  return userId;
+	const userId = await store.seedUser(email)
+	legacy = { id: userId, email, legacyRailsUserId: id }
+	return userId
 }
 function attempt(
-  input: {
-    profileEmail?: string | null;
-    userEmail?: string | null;
-    profileId?: string;
-    providerId?: string;
-    provider?: string;
-  } = {},
+	input: {
+		profileEmail?: string | null
+		userEmail?: string | null
+		profileId?: string
+		providerId?: string
+		provider?: string
+	} = {},
 ) {
-  return callback()({
-    user: { id: "provider-user", email: input.userEmail === undefined ? EMAIL : input.userEmail },
-    account: {
-      ...account(),
-      providerAccountId: input.providerId ?? RAILS_ID,
-      provider: input.provider ?? "egghead",
-    },
-    profile: {
-      id: input.profileId ?? RAILS_ID,
-      email: input.profileEmail === undefined ? EMAIL : input.profileEmail,
-    },
-  });
+	return callback()({
+		user: {
+			id: 'provider-user',
+			email: input.userEmail === undefined ? EMAIL : input.userEmail,
+		},
+		account: {
+			...account(),
+			providerAccountId: input.providerId ?? RAILS_ID,
+			provider: input.provider ?? 'egghead',
+		},
+		profile: {
+			id: input.profileId ?? RAILS_ID,
+			email: input.profileEmail === undefined ? EMAIL : input.profileEmail,
+		},
+	})
 }
 
-it("production auth wiring uses the Rails-id callback and disables dangerous email linking", async () => {
-  const source = await readFile(new URL("../../src/server/auth.ts", import.meta.url), "utf8");
-  expect(source).toContain("signIn: authorizeEgghead");
-  expect(source).toContain("allowDangerousEmailAccountLinking: false");
-  expect(source).toContain("eq(users.legacyRailsUserId, railsId)");
-  const providers = source.split("providers: [")[1]?.split("],")[0] ?? "";
-  expect(providers.match(/egghead\(/g)).toHaveLength(1);
-  expect(providers).not.toMatch(/\b(?:emailProvider|email|postmark|resend|nodemailer)\s*\(/i);
-  expect(source).not.toContain("import { emailProvider }");
-});
+it('production auth wiring uses the Rails-id callback and disables dangerous email linking', async () => {
+	const source = await readFile(
+		new URL('../../src/server/auth.ts', import.meta.url),
+		'utf8',
+	)
+	expect(source).toContain('signIn: authorizeBuilderSignIn(authorizeEgghead)')
+	expect(source).toContain('allowDangerousEmailAccountLinking: false')
+	expect(source).toContain('eq(users.legacyRailsUserId, railsId)')
+	const providers = source.split('providers: [')[1]?.split('],')[0] ?? ''
+	expect(providers.match(/egghead\(/g)).toHaveLength(1)
+	expect(providers).not.toMatch(
+		/\b(?:emailProvider|email|postmark|resend|nodemailer)\s*\(/i,
+	)
+	expect(source).not.toContain('import { emailProvider }')
+})
 
-describe("production builder signIn callback", () => {
-  it("links an existing row only when Rails id and exact Ruby-normalized email both prove it", async () => {
-    const id = await seedLegacy();
-    expect(await attempt()).toBe(true);
-    expect(await store.accountOwner("egghead", RAILS_ID)).toBe(id);
-    expect(await store.userCount()).toBe(1);
-    expect(findLegacyUser).toHaveBeenCalledWith(RAILS_ID);
-  });
-  it("retains existing provider-id authority when Rails changes to a different safe ASCII email", async () => {
-    const id = await seedLegacy();
-    await store.seedAccount(id, "egghead", RAILS_ID);
-    expect(await attempt({ profileEmail: "changed@example.test", userEmail: EMAIL })).toBe(true);
-    expect(await store.userEmail(id)).toBe(EMAIL);
-    expect(findLegacyUser).not.toHaveBeenCalled();
-    expect(await store.accountCount()).toBe(1);
-  });
-  it.each([null, "99"])(
-    "refuses an email match without a matching stored Rails id: %s",
-    async (storedId) => {
-      await seedLegacy(storedId);
-      // The real id lookup returns null for a different or missing id.
-      findLegacyUser.mockResolvedValue(null);
-      expect(await attempt()).toBe(false);
-      expect(await store.accountCount()).toBe(0);
-    },
-  );
-  it("refuses a Rails-id match whose email changed, rather than authorizing a duplicate user", async () => {
-    await seedLegacy();
-    expect(
-      await attempt({ profileEmail: "changed@example.test", userEmail: "changed@example.test" }),
-    ).toBe(false);
-    expect(await store.userCount()).toBe(1);
-    expect(await store.accountCount()).toBe(0);
-  });
-  it("refuses a Rails id and email which resolve to different CB users", async () => {
-    await seedLegacy(RAILS_ID, "other@example.test");
-    await store.seedUser(EMAIL);
-    expect(await attempt()).toBe(false);
-    expect(await store.accountCount()).toBe(0);
-  });
-  it("checks the stored legacy id and both returned row emails, not just the lookup request", async () => {
-    const id = await seedLegacy();
-    legacy = { id, email: "other@example.test", legacyRailsUserId: RAILS_ID };
-    expect(await attempt()).toBe(false);
-    legacy = { id, email: EMAIL, legacyRailsUserId: "99" };
-    expect(await attempt()).toBe(false);
-    legacy = { id, email: EMAIL, legacyRailsUserId: RAILS_ID };
-    store.adapter.getUserByEmail = async () => ({
-      id,
-      email: "wrong@example.test",
-      emailVerified: null,
-    });
-    expect(await attempt()).toBe(false);
-    expect(await store.accountCount()).toBe(0);
-  });
-  it("allows genuinely new instructors only when neither lookup matches", async () => {
-    expect(await attempt()).toBe(true);
-    expect(await store.accountCount()).toBe(0);
-    expect(await store.userCount()).toBe(0);
-  });
-  it("uses Ruby-compatible case and ASCII-space normalization for a first link", async () => {
-    const id = await seedLegacy();
-    expect(
-      await attempt({ profileEmail: " Member@Example.Test ", userEmail: "MEMBER@example.test" }),
-    ).toBe(true);
-    expect(await store.accountOwner("egghead", RAILS_ID)).toBe(id);
-  });
-  it.each([
-    ["mémbér@example.test", EMAIL],
-    [EMAIL, "mémbér@example.test"],
-    ["member@éxample.test", EMAIL],
-    [EMAIL, "member@xn--xample-9ua.test"],
-    [null, null],
-    [null, EMAIL],
-    [EMAIL, null],
-    ["other@example.test", EMAIL],
-    ["member@example.test\n", EMAIL],
-  ])(
-    "retains PR97 checks on BOTH emails and refuses incomplete/unproved identities: %s / %s",
-    async (profileEmail, userEmail) => {
-      await seedLegacy();
-      expect(await attempt({ profileEmail, userEmail })).toBe(false);
-      expect(await store.accountCount()).toBe(0);
-    },
-  );
-  it.each([
-    { profileId: "99" },
-    { providerId: "042000001" },
-    { providerId: "not-an-id" },
-    { provider: "github" },
-  ])("refuses mismatched, noncanonical or unproved provider ids: %j", async (input) => {
-    expect(await attempt(input)).toBe(false);
-    expect(await store.accountCount()).toBe(0);
-  });
-  it("a collation-only returned email twin never supplies first-link authority", async () => {
-    const id = await seedLegacy();
-    store.adapter.getUserByEmail = async () => ({
-      id,
-      email: "mémbér@example.test",
-      emailVerified: null,
-    });
-    expect(await attempt()).toBe(false);
-    expect(await store.accountCount()).toBe(0);
-  });
-  it("concurrent first links cannot create a second Account", async () => {
-    const id = await seedLegacy();
-    let arrive: () => void = uninitializedBarrier;
-    const ready = new Promise<void>((resolve) => {
-      arrive = resolve;
-    });
-    let calls = 0;
-    store.adapter.getUserByAccount = async () => {
-      calls++;
-      if (calls === 2) arrive();
-      await ready;
-      return null;
-    };
-    const results = await Promise.allSettled([attempt(), attempt()]);
-    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
-    expect(results.filter((result) => result.status === "rejected")).toHaveLength(1);
-    expect(await store.accountCount()).toBe(1);
-    expect(await store.accountOwner("egghead", RAILS_ID)).toBe(id);
-    expect(await store.userCount()).toBe(1);
-  });
-  it("fails closed on a failed legacy lookup, without linking", async () => {
-    await seedLegacy();
-    findLegacyUser.mockRejectedValue(new Error("Synthetic unavailable identity lookup"));
-    await expect(attempt()).rejects.toThrow("Synthetic unavailable identity lookup");
-    expect(await store.accountCount()).toBe(0);
-  });
-});
+describe('production builder signIn callback', () => {
+	it('links an existing row only when Rails id and exact Ruby-normalized email both prove it', async () => {
+		const id = await seedLegacy()
+		expect(await attempt()).toBe(true)
+		expect(await store.accountOwner('egghead', RAILS_ID)).toBe(id)
+		expect(await store.userCount()).toBe(1)
+		expect(findLegacyUser).toHaveBeenCalledWith(RAILS_ID)
+	})
+	it('retains existing provider-id authority when Rails changes to a different safe ASCII email', async () => {
+		const id = await seedLegacy()
+		await store.seedAccount(id, 'egghead', RAILS_ID)
+		expect(
+			await attempt({ profileEmail: 'changed@example.test', userEmail: EMAIL }),
+		).toBe(true)
+		expect(await store.userEmail(id)).toBe(EMAIL)
+		expect(findLegacyUser).not.toHaveBeenCalled()
+		expect(await store.accountCount()).toBe(1)
+	})
+	it.each([null, '99'])(
+		'refuses an email match without a matching stored Rails id: %s',
+		async (storedId) => {
+			await seedLegacy(storedId)
+			// The real id lookup returns null for a different or missing id.
+			findLegacyUser.mockResolvedValue(null)
+			expect(await attempt()).toBe(false)
+			expect(await store.accountCount()).toBe(0)
+		},
+	)
+	it('refuses a Rails-id match whose email changed, rather than authorizing a duplicate user', async () => {
+		await seedLegacy()
+		expect(
+			await attempt({
+				profileEmail: 'changed@example.test',
+				userEmail: 'changed@example.test',
+			}),
+		).toBe(false)
+		expect(await store.userCount()).toBe(1)
+		expect(await store.accountCount()).toBe(0)
+	})
+	it('refuses a Rails id and email which resolve to different CB users', async () => {
+		await seedLegacy(RAILS_ID, 'other@example.test')
+		await store.seedUser(EMAIL)
+		expect(await attempt()).toBe(false)
+		expect(await store.accountCount()).toBe(0)
+	})
+	it('checks the stored legacy id and both returned row emails, not just the lookup request', async () => {
+		const id = await seedLegacy()
+		legacy = { id, email: 'other@example.test', legacyRailsUserId: RAILS_ID }
+		expect(await attempt()).toBe(false)
+		legacy = { id, email: EMAIL, legacyRailsUserId: '99' }
+		expect(await attempt()).toBe(false)
+		legacy = { id, email: EMAIL, legacyRailsUserId: RAILS_ID }
+		store.adapter.getUserByEmail = async () => ({
+			id,
+			email: 'wrong@example.test',
+			emailVerified: null,
+		})
+		expect(await attempt()).toBe(false)
+		expect(await store.accountCount()).toBe(0)
+	})
+	it('allows genuinely new instructors only when neither lookup matches', async () => {
+		expect(await attempt()).toBe(true)
+		expect(await store.accountCount()).toBe(0)
+		expect(await store.userCount()).toBe(0)
+	})
+	it('uses Ruby-compatible case and ASCII-space normalization for a first link', async () => {
+		const id = await seedLegacy()
+		expect(
+			await attempt({
+				profileEmail: ' Member@Example.Test ',
+				userEmail: 'MEMBER@example.test',
+			}),
+		).toBe(true)
+		expect(await store.accountOwner('egghead', RAILS_ID)).toBe(id)
+	})
+	it.each([
+		['mémbér@example.test', EMAIL],
+		[EMAIL, 'mémbér@example.test'],
+		['member@éxample.test', EMAIL],
+		[EMAIL, 'member@xn--xample-9ua.test'],
+		[null, null],
+		[null, EMAIL],
+		[EMAIL, null],
+		['other@example.test', EMAIL],
+		['member@example.test\n', EMAIL],
+	])(
+		'retains PR97 checks on BOTH emails and refuses incomplete/unproved identities: %s / %s',
+		async (profileEmail, userEmail) => {
+			await seedLegacy()
+			expect(await attempt({ profileEmail, userEmail })).toBe(false)
+			expect(await store.accountCount()).toBe(0)
+		},
+	)
+	it.each([
+		{ profileId: '99' },
+		{ providerId: '042000001' },
+		{ providerId: 'not-an-id' },
+		{ provider: 'github' },
+	])(
+		'refuses mismatched, noncanonical or unproved provider ids: %j',
+		async (input) => {
+			expect(await attempt(input)).toBe(false)
+			expect(await store.accountCount()).toBe(0)
+		},
+	)
+	it('a collation-only returned email twin never supplies first-link authority', async () => {
+		const id = await seedLegacy()
+		store.adapter.getUserByEmail = async () => ({
+			id,
+			email: 'mémbér@example.test',
+			emailVerified: null,
+		})
+		expect(await attempt()).toBe(false)
+		expect(await store.accountCount()).toBe(0)
+	})
+	it('concurrent first links cannot create a second Account', async () => {
+		const id = await seedLegacy()
+		let arrive: () => void = uninitializedBarrier
+		const ready = new Promise<void>((resolve) => {
+			arrive = resolve
+		})
+		let calls = 0
+		store.adapter.getUserByAccount = async () => {
+			calls++
+			if (calls === 2) arrive()
+			await ready
+			return null
+		}
+		const results = await Promise.allSettled([attempt(), attempt()])
+		expect(
+			results.filter((result) => result.status === 'fulfilled'),
+		).toHaveLength(1)
+		expect(
+			results.filter((result) => result.status === 'rejected'),
+		).toHaveLength(1)
+		expect(await store.accountCount()).toBe(1)
+		expect(await store.accountOwner('egghead', RAILS_ID)).toBe(id)
+		expect(await store.userCount()).toBe(1)
+	})
+	it('fails closed on a failed legacy lookup, without linking', async () => {
+		await seedLegacy()
+		findLegacyUser.mockRejectedValue(
+			new Error('Synthetic unavailable identity lookup'),
+		)
+		await expect(attempt()).rejects.toThrow(
+			'Synthetic unavailable identity lookup',
+		)
+		expect(await store.accountCount()).toBe(0)
+	})
+})
 
 // The real OAuth protocol invokes the shipped signIn callback and provider.
 // Only database state and the Rails HTTP transport are synthetic; no live DB,
 // provider, role mutation or Inngest event is touched by this harness.
 async function prepareOauth() {
-  const config: NextAuthConfig = {
-    adapter: store.adapter,
-    callbacks: { signIn: callback() },
-    providers: [
-      {
-        ...egghead({
-          clientId: "synthetic-client",
-          clientSecret: "synthetic-secret",
-          allowDangerousEmailAccountLinking: false,
-        }),
-        // Explicit state protection in this isolated harness, in addition to
-        // the shipped provider's default PKCE. Each browser owns both cookies.
-        checks: ["pkce", "state"],
-      },
-    ],
-    secret: "synthetic-builder-secret",
-    trustHost: true,
-    basePath: "/api/auth",
-    pages: { error: "/login", signIn: "/login", verifyRequest: "/check-your-email" },
-    logger: { error: () => undefined },
-  };
-  const cookies = new Map<string, string>();
-  async function request(path: string, body?: URLSearchParams) {
-    const headers = new Headers({
-      cookie: [...cookies].map(([key, value]) => `${key}=${value}`).join("; "),
-    });
-    if (body) headers.set("content-type", "application/x-www-form-urlencoded");
-    const response = await Auth(
-      new Request(`${BASE}/api/auth${path}`, {
-        method: body ? "POST" : "GET",
-        headers,
-        ...(body ? { body } : {}),
-      }),
-      config,
-    );
-    for (const cookie of response.headers.getSetCookie()) {
-      const pair = cookie.split(";")[0] ?? "";
-      const at = pair.indexOf("=");
-      cookies.set(pair.slice(0, at), pair.slice(at + 1));
-    }
-    return response;
-  }
-  const csrfResponse: unknown = await (await request("/csrf")).json();
-  if (
-    !csrfResponse ||
-    typeof csrfResponse !== "object" ||
-    !("csrfToken" in csrfResponse) ||
-    typeof csrfResponse.csrfToken !== "string"
-  )
-    throw new Error("Missing synthetic CSRF token");
-  const begin = await request(
-    "/signin/egghead",
-    new URLSearchParams({ csrfToken: csrfResponse.csrfToken, callbackUrl: BASE }),
-  );
-  const authorization = new URL(begin.headers.get("location") ?? "");
-  expect(authorization.origin).toBe("https://app.egghead.io");
-  const state = authorization.searchParams.get("state");
-  const codeChallenge = authorization.searchParams.get("code_challenge");
-  if (!state || !codeChallenge) throw new Error("Missing synthetic OAuth state or PKCE challenge");
-  const parameters = new URLSearchParams({ code: `synthetic-rails-code-${state}`, state });
-  expect([...cookies.keys()].some((key) => key.endsWith("pkce.code_verifier"))).toBe(true);
-  return {
-    state,
-    codeChallenge,
-    csrfToken: csrfResponse.csrfToken,
-    finish: async () => {
-      const response = await request(`/callback/egghead?${parameters}`);
-      const signedIn = response.headers
-        .getSetCookie()
-        .some((cookie) => cookie.includes("session-token=") && !cookie.includes("session-token=;"));
-      const session: unknown = await (await request("/session")).json();
-      return { response, signedIn, session };
-    },
-  };
+	const config: NextAuthConfig = {
+		adapter: store.adapter,
+		callbacks: { signIn: callback() },
+		providers: [
+			{
+				...egghead({
+					clientId: 'synthetic-client',
+					clientSecret: 'synthetic-secret',
+					allowDangerousEmailAccountLinking: false,
+				}),
+				// Explicit state protection in this isolated harness, in addition to
+				// the shipped provider's default PKCE. Each browser owns both cookies.
+				checks: ['pkce', 'state'],
+			},
+		],
+		secret: 'synthetic-builder-secret',
+		trustHost: true,
+		basePath: '/api/auth',
+		pages: {
+			error: '/login',
+			signIn: '/login',
+			verifyRequest: '/check-your-email',
+		},
+		logger: { error: () => undefined },
+	}
+	const cookies = new Map<string, string>()
+	async function request(path: string, body?: URLSearchParams) {
+		const headers = new Headers({
+			cookie: [...cookies].map(([key, value]) => `${key}=${value}`).join('; '),
+		})
+		if (body) headers.set('content-type', 'application/x-www-form-urlencoded')
+		const response = await Auth(
+			new Request(`${BASE}/api/auth${path}`, {
+				method: body ? 'POST' : 'GET',
+				headers,
+				...(body ? { body } : {}),
+			}),
+			config,
+		)
+		for (const cookie of response.headers.getSetCookie()) {
+			const pair = cookie.split(';')[0] ?? ''
+			const at = pair.indexOf('=')
+			cookies.set(pair.slice(0, at), pair.slice(at + 1))
+		}
+		return response
+	}
+	const csrfResponse: unknown = await (await request('/csrf')).json()
+	if (
+		!csrfResponse ||
+		typeof csrfResponse !== 'object' ||
+		!('csrfToken' in csrfResponse) ||
+		typeof csrfResponse.csrfToken !== 'string'
+	)
+		throw new Error('Missing synthetic CSRF token')
+	const begin = await request(
+		'/signin/egghead',
+		new URLSearchParams({
+			csrfToken: csrfResponse.csrfToken,
+			callbackUrl: BASE,
+		}),
+	)
+	const authorization = new URL(begin.headers.get('location') ?? '')
+	expect(authorization.origin).toBe('https://app.egghead.io')
+	const state = authorization.searchParams.get('state')
+	const codeChallenge = authorization.searchParams.get('code_challenge')
+	if (!state || !codeChallenge)
+		throw new Error('Missing synthetic OAuth state or PKCE challenge')
+	const parameters = new URLSearchParams({
+		code: `synthetic-rails-code-${state}`,
+		state,
+	})
+	expect(
+		[...cookies.keys()].some((key) => key.endsWith('pkce.code_verifier')),
+	).toBe(true)
+	return {
+		state,
+		codeChallenge,
+		csrfToken: csrfResponse.csrfToken,
+		finish: async () => {
+			const response = await request(`/callback/egghead?${parameters}`)
+			const signedIn = response.headers
+				.getSetCookie()
+				.some(
+					(cookie) =>
+						cookie.includes('session-token=') &&
+						!cookie.includes('session-token=;'),
+				)
+			const session: unknown = await (await request('/session')).json()
+			return { response, signedIn, session }
+		},
+	}
 }
 
 async function oauth() {
-  return (await (await prepareOauth()).finish()).signedIn;
+	return (await (await prepareOauth()).finish()).signedIn
 }
 
-describe("real Auth.js OAuth callback and account registration", () => {
-  it("concurrent complete OAuth callbacks yield one session and one AccessDenied without duplicate identities", async () => {
-    const id = await seedLegacy();
-    const first = await prepareOauth();
-    const second = await prepareOauth();
-    expect(first.state).not.toBe(second.state);
-    expect(first.csrfToken).not.toBe(second.csrfToken);
-    expect(first.codeChallenge).not.toBe(second.codeChallenge);
-    let arrive: () => void = uninitializedBarrier;
-    const ready = new Promise<void>((resolve) => {
-      arrive = resolve;
-    });
-    let arrivals = 0;
-    // Both callbacks have already observed no provider-id Account before this
-    // lookup; neither may insert until the other has reached this point.
-    findLegacyUser.mockImplementation(async () => {
-      arrivals++;
-      if (arrivals === 2) arrive();
-      await ready;
-      return legacy;
-    });
-    const results = await Promise.all([first.finish(), second.finish()]);
-    expect(arrivals).toBe(2);
-    const winners = results.filter((result) => result.signedIn);
-    const losers = results.filter((result) => !result.signedIn);
-    expect(winners).toHaveLength(1);
-    expect(losers).toHaveLength(1);
-    const winner = winners[0];
-    const loser = losers[0];
-    if (!winner || !loser) throw new Error("Expected one winner and one loser");
-    expect(winner.response.status).toBe(302);
-    expect(winner.session).toMatchObject({ user: { email: EMAIL } });
-    expect(loser.response.status).toBe(302);
-    const error = new URL(loser.response.headers.get("location") ?? "");
-    expect(error.pathname).toBe("/login");
-    expect(error.searchParams.get("error")).toBe("AccessDenied");
-    expect(loser.session).toBe(null);
-    expect(loser.response.headers.getSetCookie().join("; ")).not.toContain("session-token=");
-    expect(await store.accountOwner("egghead", RAILS_ID)).toBe(id);
-    expect(await store.accountCount()).toBe(1);
-    expect(await store.userCount()).toBe(1);
-  });
-  it("first-links the proved migrated user with dangerous email linking OFF", async () => {
-    const id = await seedLegacy();
-    expect(await oauth()).toBe(true);
-    expect(await store.accountOwner("egghead", RAILS_ID)).toBe(id);
-    expect(await store.userCount()).toBe(1);
-  });
-  it("keeps an existing provider-id account signing in after a safe Rails email change", async () => {
-    const id = await seedLegacy();
-    await store.seedAccount(id, "egghead", RAILS_ID);
-    railsEmail = "changed@example.test";
-    expect(await oauth()).toBe(true);
-    expect(await store.userCount()).toBe(1);
-    expect(await store.userEmail(id)).toBe(EMAIL);
-    expect(findLegacyUser).not.toHaveBeenCalled();
-  });
-  it("does not create a duplicate when a stored Rails-id user has a different email", async () => {
-    await seedLegacy();
-    railsEmail = "changed@example.test";
-    expect(await oauth()).toBe(false);
-    expect(await store.userCount()).toBe(1);
-    expect(await store.accountCount()).toBe(0);
-  });
-  it("does not email-link an existing user with a null Rails id", async () => {
-    await seedLegacy(null);
-    findLegacyUser.mockResolvedValue(null);
-    expect(await oauth()).toBe(false);
-    expect(await store.userCount()).toBe(1);
-    expect(await store.accountCount()).toBe(0);
-  });
-  it("refuses an unsafe numeric Rails id from real provider JSON before new-user registration", async () => {
-    railsProfileId = Number.MAX_SAFE_INTEGER + 1;
-    expect(await oauth()).toBe(false);
-    expect(await store.userCount()).toBe(0);
-    expect(await store.accountCount()).toBe(0);
-  });
-  it("creates a genuinely new instructor and normal provider Account when neither lookup matches", async () => {
-    expect(await oauth()).toBe(true);
-    expect(await store.userCount()).toBe(1);
-    expect(await store.accountCount()).toBe(1);
-  });
-  it.each(["mémbér@example.test", "member@xn--xample-9ua.test"])(
-    "blocks unsafe Rails email before either registration or linking: %s",
-    async (email) => {
-      await seedLegacy();
-      railsEmail = email;
-      expect(await oauth()).toBe(false);
-      expect(await store.userCount()).toBe(1);
-      expect(await store.accountCount()).toBe(0);
-    },
-  );
-});
+describe('real Auth.js OAuth callback and account registration', () => {
+	it('concurrent complete OAuth callbacks yield one session and one AccessDenied without duplicate identities', async () => {
+		const id = await seedLegacy()
+		const first = await prepareOauth()
+		const second = await prepareOauth()
+		expect(first.state).not.toBe(second.state)
+		expect(first.csrfToken).not.toBe(second.csrfToken)
+		expect(first.codeChallenge).not.toBe(second.codeChallenge)
+		let arrive: () => void = uninitializedBarrier
+		const ready = new Promise<void>((resolve) => {
+			arrive = resolve
+		})
+		let arrivals = 0
+		// Both callbacks have already observed no provider-id Account before this
+		// lookup; neither may insert until the other has reached this point.
+		findLegacyUser.mockImplementation(async () => {
+			arrivals++
+			if (arrivals === 2) arrive()
+			await ready
+			return legacy
+		})
+		const results = await Promise.all([first.finish(), second.finish()])
+		expect(arrivals).toBe(2)
+		const winners = results.filter((result) => result.signedIn)
+		const losers = results.filter((result) => !result.signedIn)
+		expect(winners).toHaveLength(1)
+		expect(losers).toHaveLength(1)
+		const winner = winners[0]
+		const loser = losers[0]
+		if (!winner || !loser) throw new Error('Expected one winner and one loser')
+		expect(winner.response.status).toBe(302)
+		expect(winner.session).toMatchObject({ user: { email: EMAIL } })
+		expect(loser.response.status).toBe(302)
+		const error = new URL(loser.response.headers.get('location') ?? '')
+		expect(error.pathname).toBe('/login')
+		expect(error.searchParams.get('error')).toBe('AccessDenied')
+		expect(loser.session).toBe(null)
+		expect(loser.response.headers.getSetCookie().join('; ')).not.toContain(
+			'session-token=',
+		)
+		expect(await store.accountOwner('egghead', RAILS_ID)).toBe(id)
+		expect(await store.accountCount()).toBe(1)
+		expect(await store.userCount()).toBe(1)
+	})
+	it('first-links the proved migrated user with dangerous email linking OFF', async () => {
+		const id = await seedLegacy()
+		expect(await oauth()).toBe(true)
+		expect(await store.accountOwner('egghead', RAILS_ID)).toBe(id)
+		expect(await store.userCount()).toBe(1)
+	})
+	it('keeps an existing provider-id account signing in after a safe Rails email change', async () => {
+		const id = await seedLegacy()
+		await store.seedAccount(id, 'egghead', RAILS_ID)
+		railsEmail = 'changed@example.test'
+		expect(await oauth()).toBe(true)
+		expect(await store.userCount()).toBe(1)
+		expect(await store.userEmail(id)).toBe(EMAIL)
+		expect(findLegacyUser).not.toHaveBeenCalled()
+	})
+	it('does not create a duplicate when a stored Rails-id user has a different email', async () => {
+		await seedLegacy()
+		railsEmail = 'changed@example.test'
+		expect(await oauth()).toBe(false)
+		expect(await store.userCount()).toBe(1)
+		expect(await store.accountCount()).toBe(0)
+	})
+	it('does not email-link an existing user with a null Rails id', async () => {
+		await seedLegacy(null)
+		findLegacyUser.mockResolvedValue(null)
+		expect(await oauth()).toBe(false)
+		expect(await store.userCount()).toBe(1)
+		expect(await store.accountCount()).toBe(0)
+	})
+	it('refuses an unsafe numeric Rails id from real provider JSON before new-user registration', async () => {
+		railsProfileId = Number.MAX_SAFE_INTEGER + 1
+		expect(await oauth()).toBe(false)
+		expect(await store.userCount()).toBe(0)
+		expect(await store.accountCount()).toBe(0)
+	})
+	it('creates a genuinely new instructor and normal provider Account when neither lookup matches', async () => {
+		expect(await oauth()).toBe(true)
+		expect(await store.userCount()).toBe(1)
+		expect(await store.accountCount()).toBe(1)
+	})
+	it.each(['mémbér@example.test', 'member@xn--xample-9ua.test'])(
+		'blocks unsafe Rails email before either registration or linking: %s',
+		async (email) => {
+			await seedLegacy()
+			railsEmail = email
+			expect(await oauth()).toBe(false)
+			expect(await store.userCount()).toBe(1)
+			expect(await store.accountCount()).toBe(0)
+		},
+	)
+})

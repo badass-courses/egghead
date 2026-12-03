@@ -14,6 +14,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 
 import { accessGranted, strictPaidThroughRule } from "../subscriptions/ownership/access-rule";
+import { erasureRecordBlocked, type AccessImportEpochPolicy } from "./erasure-import-epoch";
 
 export const RAILS_ACCESS_EXPORT_FORMAT = "egghead-rails-access-export/v3";
 export const ACCESS_DELTA_LAW = strictPaidThroughRule.name;
@@ -61,7 +62,7 @@ export const DELTA_OWNED_SOURCE_TYPES: ReadonlySet<string> = new Set([
   BARE_PRO_ACTIVE_SOURCE_TYPE,
 ]);
 
-const RAILS_MEMBERSHIP_SOURCES: ReadonlySet<string> = new Set([
+export const RAILS_MEMBERSHIP_SOURCES: ReadonlySet<string> = new Set([
   "rails_account_user",
   "rails_scoped_account_role",
 ]);
@@ -171,6 +172,8 @@ const backingGrantLine = z.object({
   source: z.enum(["gift", "managed_subscription", "legacy_subscription"]),
   railsSourceId: z.string().min(1),
   railsUserId: z.string().min(1),
+  /** Original gift/subscription row creation; old exports cannot prove it. */
+  createdAt: nullableText.optional(),
   /** Gifts only: claimed_at + COALESCE(duration_months, 12) months, UTC. */
   expiresAt: nullableText,
   /** Rails date for managed/legacy backing; managed requires a current paid-through date. */
@@ -355,7 +358,7 @@ export function parseRailsAccessExport(text: string): RailsAccessExport {
   const userIds = new Set<string>();
   for (const user of users) {
     if (userIds.has(user.railsUserId)) {
-      throw new RailsExportError(`duplicate user line for Rails user ${user.railsUserId}`);
+      throw new RailsExportError("duplicate Rails user line; source identity is ambiguous");
     }
     userIds.add(user.railsUserId);
   }
@@ -461,6 +464,8 @@ export interface CbEntitlement {
   readonly expiresAt: string | null;
   /** ISO string or null. */
   readonly deletedAt: string | null;
+  /** Native CB record creation; imported rows need their original source proof. */
+  readonly createdAt?: string | null;
 }
 
 export interface CbMembership {
@@ -469,6 +474,7 @@ export interface CbMembership {
   readonly userId: string;
   readonly role: string;
   readonly fields: JsonRecord;
+  readonly createdAt?: string | null;
 }
 
 /**
@@ -478,6 +484,8 @@ export interface CbMembership {
  */
 export interface CbSnapshot {
   readonly users: readonly CbUser[];
+  /** Referenced CB-only subjects are privacy evidence, never matching authority. */
+  readonly privacySubjects?: readonly Pick<CbUser, "id" | "email" | "legacyRailsUserId">[];
   /**
    * Export email -> its weight under the `egghead_User.email` column collation
    * (MySQL `WEIGHT_STRING`). Two emails with the same weight collide on the
@@ -629,10 +637,19 @@ export type IdentityOutcome =
       readonly emailHeld: boolean;
     }
   | { readonly kind: "linked"; readonly userId: string }
+  | { readonly kind: "existing_only"; readonly userId: string }
+  | {
+      readonly kind: "pending_identity";
+      readonly reason: "awaiting_cb_identity" | "identity_not_proved";
+    }
   | { readonly kind: "created"; readonly userId: string; readonly user: NewUser }
   | {
       readonly kind: "unresolved";
-      readonly reason: "empty_email" | "duplicate_rails_email" | "email_owned_by_other_rails_user";
+      readonly reason:
+        | "empty_email"
+        | "duplicate_rails_email"
+        | "email_owned_by_other_rails_user"
+        | "erasure_lifted";
     };
 
 function displayName(user: RailsUser) {
@@ -686,6 +703,7 @@ export function emailKeyFor(snapshot: Pick<CbSnapshot, "exportEmailKeys">) {
 export function resolveIdentities(
   railsExport: Pick<RailsAccessExport, "users">,
   snapshot: Pick<CbSnapshot, "users" | "exportEmailKeys">,
+  excludedRailsUserIds: ReadonlySet<string> = new Set(),
 ): Map<string, IdentityOutcome> {
   const keyFor = emailKeyFor(snapshot);
   const byRailsId = new Map<string, CbUser>();
@@ -709,6 +727,10 @@ export function resolveIdentities(
   // Pass 1: legacy-id matches claim their CourseBuilder emails first.
   const drifted: { user: RailsUser; matched: CbUser }[] = [];
   for (const user of ordered) {
+    if (excludedRailsUserIds.has(user.railsUserId)) {
+      outcomes.set(user.railsUserId, { kind: "unresolved", reason: "erasure_lifted" });
+      continue;
+    }
     // A legacy link is not evidence for a missing Rails source address.
     if (user.email === null || !normalizeSuppressionEmail(user.email)) {
       outcomes.set(user.railsUserId, { kind: "unresolved", reason: "empty_email" });
@@ -801,7 +823,9 @@ export function identityConflicts(identities: ReadonlyMap<string, IdentityOutcom
 
 function resolvedUserId(identities: ReadonlyMap<string, IdentityOutcome>, railsUserId: string) {
   const outcome = identities.get(railsUserId);
-  return outcome && outcome.kind !== "unresolved" ? outcome.userId : null;
+  return outcome && outcome.kind !== "unresolved" && outcome.kind !== "pending_identity"
+    ? outcome.userId
+    : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1049,6 +1073,7 @@ function backingEntitlement(grant: RailsBackingGrant, userId: string): ExpectedE
       source: `backed_pro_${grant.source}`,
       railsSourceId: grant.railsSourceId,
       railsUserId: grant.railsUserId,
+      sourceCreatedAt: grant.createdAt ?? undefined,
       accessReason: "backed_legacy_pro",
       // Gift promises and legacy backing keep their separate approved laws.
       accessLaw: grant.source === "gift" ? GIFT_ACCESS_LAW : "lenient_status_v1",
@@ -1171,6 +1196,7 @@ export function buildExpectedProjection(
           accessLaw: SUBSCRIPTION_ACCESS_LAW,
           currentPeriodEnd,
           ownerType: "organization",
+          ...(sub.createdAt ? { sourceCreatedAt: sub.createdAt } : {}),
         },
         expiresAt: currentPeriodEnd,
         createdAt,
@@ -1196,6 +1222,8 @@ export function buildExpectedProjection(
           legacyRailsAccountUserId: member.railsAccountUserId ?? undefined,
           legacyRailsAccountId: railsAccountId,
           legacyRailsUserId: member.railsUserId,
+          sourceCreatedAt: member.createdAt ?? undefined,
+          sourceSubscriptionCreatedAt: sub.createdAt ?? undefined,
           hasAccountMemberRole: member.hasMemberRole,
           hasAccountOwnerRole: member.hasOwnerRole,
         }),
@@ -1222,6 +1250,8 @@ export function buildExpectedProjection(
           railsAccountId,
           railsAccountUserId: member.railsAccountUserId ?? undefined,
           railsUserId: member.railsUserId,
+          sourceCreatedAt: sub.createdAt ?? undefined,
+          sourceMembershipCreatedAt: member.createdAt ?? undefined,
           status: sub.status,
           quantity: sub.quantity,
           accessReason: "enabled_account_subscription_membership",
@@ -1277,6 +1307,7 @@ export function buildExpectedProjection(
         source: "viewable_sellable_purchase",
         railsSellablePurchaseId: purchase.railsSellablePurchaseId,
         railsUserId: purchase.railsUserId,
+        sourceCreatedAt: purchase.createdAt ?? undefined,
         productId: projectionIds.product(sellableType, sellableId),
         sellableType,
         sellableId,
@@ -1429,7 +1460,9 @@ export function assertHeldNotOrphaned(
 ): void {
   const both = [...held].filter((id) => orphans.has(id)).toSorted();
   if (both.length > 0) {
-    throw new Error(`Rails ids both held and orphaned: ${both.join(", ")}; refusing to plan`);
+    throw new Error(
+      `Rails identities both held and orphaned count=${both.length}; refusing to plan`,
+    );
   }
 }
 
@@ -1452,6 +1485,22 @@ function keepSeatFlag(expected: ExpectedMembership, existing: CbMembership): Exp
   });
 }
 
+/** Creation proof belongs to the original target row. A fresh export must not
+ * backfill or rewrite it during an update and make old/unproved rows look new.
+ */
+function preserveCreationProof(expected: Record<string, unknown>, stored: Record<string, unknown>) {
+  const fields = { ...expected };
+  for (const key of [
+    "sourceCreatedAt",
+    "sourceSubscriptionCreatedAt",
+    "sourceMembershipCreatedAt",
+  ]) {
+    if (Object.hasOwn(stored, key)) fields[key] = stored[key];
+    else delete fields[key];
+  }
+  return fields;
+}
+
 function membershipReasons(expected: ExpectedMembership, existing: CbMembership) {
   const reasons: string[] = [];
   if (!sameValue(expected.organizationId, existing.organizationId))
@@ -1463,7 +1512,43 @@ function membershipReasons(expected: ExpectedMembership, existing: CbMembership)
   return reasons;
 }
 
+export type ErasureHeldRevocation = {
+  readonly opaqueId: string;
+  readonly kind:
+    | "membership_revoke"
+    | "membership_update"
+    | "entitlement_revoke"
+    | "entitlement_expire"
+    | "entitlement_update";
+  readonly reason: "lifted_identity" | "shared_erasure_scope";
+  readonly stateFingerprint: string;
+};
+
 export interface DeltaPlan {
+  readonly erasureHeldEntitlementIds: ReadonlySet<string>;
+  readonly erasureHeldMembershipIds: ReadonlySet<string>;
+  readonly erasurePendingIdentities: {
+    readonly count: number;
+    readonly items: readonly {
+      readonly kind: "pending_identity";
+      readonly opaqueId: string;
+      readonly eligibleGrants: number;
+      readonly reason: "awaiting_cb_identity" | "identity_not_proved";
+    }[];
+  };
+  readonly erasureExcludedCbUserIds: ReadonlySet<string>;
+  readonly erasureHeldOrganizationIds: ReadonlySet<string>;
+  readonly erasureOrgHolds: {
+    readonly count: number;
+    readonly byOrganizationOpaqueId: Readonly<Record<string, number>>;
+    readonly cleanMembersDeferred: number;
+    readonly analysisNowMs: number;
+    readonly heldRevocations: {
+      readonly count: number;
+      readonly items: readonly ErasureHeldRevocation[];
+    };
+    readonly scopeSha256: string;
+  };
   readonly ops: readonly DeltaOp[];
   readonly identities: ReadonlyMap<string, IdentityOutcome>;
   readonly expected: ExpectedProjection;
@@ -1556,7 +1641,10 @@ export type SeatFlagRuling = "clear" | "keep";
 export function deltaScope(
   railsExport: RailsAccessExport,
   nowMs: number,
-  options: Pick<DeltaPlanOptions, "legacyStaleDays" | "bareProActiveDays"> = {},
+  options: Pick<
+    DeltaPlanOptions,
+    "legacyStaleDays" | "bareProActiveDays" | "erasureEpochPolicy" | "excludedRailsUserIds"
+  > = {},
   /**
    * Rails ids with a live `rails_bare_pro_active` row. The sign-in window
    * decides only the first grant: while Rails keeps their `pro` role, the row
@@ -1579,7 +1667,14 @@ export function deltaScope(
   // A pro holder whose only backing is a stale legacy subscription is bare `pro`
   // with dead billing: the same sign-in window decides.
   const split = splitBarePro(
-    railsExport,
+    {
+      ...railsExport,
+      proHolders: railsExport.proHolders.filter(
+        (holder) =>
+          !options.excludedRailsUserIds?.has(holder.railsUserId) &&
+          !options.erasureEpochPolicy?.byRailsUserId.has(holder.railsUserId),
+      ),
+    },
     backing.live,
     new Set([...railsExport.orphanRailsUserIds, ...heldManaged.map((held) => held.railsUserId)]),
     nowMs,
@@ -1593,6 +1688,11 @@ export function deltaScope(
     .filter((holder) => {
       const id = holder.railsUserId;
       if (heldManaged.some((held) => held.railsUserId === id)) return false;
+      if (
+        options.excludedRailsUserIds?.has(id) ||
+        options.erasureEpochPolicy?.byRailsUserId.has(id)
+      )
+        return false;
       if (!existingBareProActive.has(id) || activeIds.has(id) || seenKept.has(id)) return false;
       seenKept.add(id);
       return true;
@@ -1661,6 +1761,11 @@ export function deltaScope(
 }
 
 export interface DeltaPlanOptions {
+  readonly erasureEpochPolicy?: AccessImportEpochPolicy;
+  /** Run-owned keyed references only. The key itself is never a plan option. */
+  readonly erasureOpaqueId?: (domain: string, value: string) => string;
+  readonly excludedRailsUserIds?: ReadonlySet<string>;
+  readonly excludedCbUserIds?: ReadonlySet<string>;
   readonly seatFlagRulings?: ReadonlyMap<string, SeatFlagRuling>;
   /** Default 45 (`DEFAULT_LEGACY_STALE_DAYS`). */
   readonly legacyStaleDays?: number;
@@ -1674,6 +1779,137 @@ export function computeDeltaPlan(
   nowMs: number,
   options: DeltaPlanOptions = {},
 ): DeltaPlan {
+  const erasureRailsIds = new Set([
+    ...(options.excludedRailsUserIds ?? []),
+    ...(options.erasureEpochPolicy?.byRailsUserId.keys() ?? []),
+  ]);
+  const erasureCbIds = new Set([
+    ...(options.excludedCbUserIds ?? []),
+    ...(options.erasureEpochPolicy?.byCbUserId.keys() ?? []),
+  ]);
+  const whollyExcludedRailsIds = new Set(options.excludedRailsUserIds);
+  const whollyExcludedCbIds = new Set(options.excludedCbUserIds);
+  const keyFor = emailKeyFor(snapshot);
+  const forcedTargets = snapshot.users.filter((user) => whollyExcludedCbIds.has(user.id));
+  const forcedTargetKeys = new Set(
+    forcedTargets.flatMap((user) => [user.email, ...user.matchedExportEmails].map(keyFor)),
+  );
+  const forcedTargetRailsIds = new Set(
+    forcedTargets.flatMap((user) => (user.legacyRailsUserId ? [user.legacyRailsUserId] : [])),
+  );
+  for (const user of railsExport.users)
+    if (
+      (user.email && forcedTargetKeys.has(keyFor(user.email))) ||
+      forcedTargetRailsIds.has(user.railsUserId)
+    )
+      whollyExcludedRailsIds.add(user.railsUserId);
+  for (const id of whollyExcludedRailsIds) erasureRailsIds.add(id);
+  const cbUsersById = new Map(
+    [...snapshot.users, ...(snapshot.privacySubjects ?? [])].map((user) => [user.id, user]),
+  );
+  for (const user of cbUsersById.values()) {
+    if (user.legacyRailsUserId && whollyExcludedRailsIds.has(user.legacyRailsUserId))
+      whollyExcludedCbIds.add(user.id);
+    if (user.legacyRailsUserId && erasureRailsIds.has(user.legacyRailsUserId))
+      erasureCbIds.add(user.id);
+  }
+  const memberSourceId = (member: CbMembership) =>
+    typeof member.fields["legacyRailsUserId"] === "string"
+      ? member.fields["legacyRailsUserId"]
+      : (cbUsersById.get(member.userId)?.legacyRailsUserId ?? null);
+  const isErasureHeldMembership = (member: CbMembership) => {
+    const railsUserId = memberSourceId(member);
+    if (
+      whollyExcludedCbIds.has(member.userId) ||
+      (railsUserId && whollyExcludedRailsIds.has(railsUserId))
+    )
+      return true;
+    if (!options.erasureEpochPolicy)
+      return (
+        erasureCbIds.has(member.userId) || Boolean(railsUserId && erasureRailsIds.has(railsUserId))
+      );
+    const legacy =
+      typeof member.fields["legacyRailsUserId"] === "string" ||
+      (typeof member.fields["source"] === "string" &&
+        RAILS_MEMBERSHIP_SOURCES.has(member.fields["source"])) ||
+      Object.hasOwn(member.fields, "sourceCreatedAt");
+    const stored = member.fields["sourceCreatedAt"];
+    const createdAt =
+      (typeof stored === "string" ? stored : undefined) ?? (legacy ? null : member.createdAt);
+    return erasureRecordBlocked(options.erasureEpochPolicy, {
+      railsUserId,
+      userId: member.userId,
+      createdAt,
+    });
+  };
+  const erasureHeldMembershipIds = new Set(
+    snapshot.memberships.filter(isErasureHeldMembership).map((row) => row.id),
+  );
+  const affectedOrganizations = new Set([
+    ...railsExport.subscriptions.flatMap((sub) =>
+      sub.railsAccountId ? [projectionIds.organization(sub.railsAccountId)] : [],
+    ),
+    ...snapshot.entitlements.flatMap((row) =>
+      row.organizationId && DELTA_OWNED_SOURCE_TYPES.has(row.sourceType)
+        ? [row.organizationId]
+        : [],
+    ),
+    ...snapshot.memberships.flatMap((row) =>
+      row.organizationId &&
+      typeof row.fields["source"] === "string" &&
+      RAILS_MEMBERSHIP_SOURCES.has(row.fields["source"]) &&
+      membershipGrants(row)
+        ? [row.organizationId]
+        : [],
+    ),
+  ]);
+  const erasureOrganizations = new Set(
+    snapshot.memberships.flatMap((member) =>
+      member.organizationId &&
+      affectedOrganizations.has(member.organizationId) &&
+      erasureHeldMembershipIds.has(member.id) &&
+      (options.erasureEpochPolicy || membershipGrants(member))
+        ? [member.organizationId]
+        : [],
+    ),
+  );
+  // A fresh seat must not make an older legacy financial record importable
+  // indirectly. Every current member's epoch constrains this shared scope.
+  if (options.erasureEpochPolicy) {
+    const membersByOrganization = new Map<string, CbMembership[]>();
+    for (const member of snapshot.memberships) {
+      if (!member.organizationId) continue;
+      const group = membersByOrganization.get(member.organizationId) ?? [];
+      group.push(member);
+      membersByOrganization.set(member.organizationId, group);
+    }
+    const blocksScopeRecord = (organizationId: string, createdAt: string | null | undefined) =>
+      (membersByOrganization.get(organizationId) ?? []).some((member) =>
+        erasureRecordBlocked(options.erasureEpochPolicy, {
+          userId: member.userId,
+          railsUserId: memberSourceId(member),
+          createdAt,
+        }),
+      );
+    for (const sub of railsExport.subscriptions)
+      if (
+        sub.railsAccountId &&
+        blocksScopeRecord(projectionIds.organization(sub.railsAccountId), sub.createdAt)
+      )
+        erasureOrganizations.add(projectionIds.organization(sub.railsAccountId));
+    for (const row of snapshot.entitlements) {
+      if (
+        row.deletedAt !== null ||
+        !row.organizationId ||
+        !DELTA_OWNED_SOURCE_TYPES.has(row.sourceType)
+      )
+        continue;
+      const stored = row.metadata["sourceCreatedAt"];
+      const createdAt = typeof stored === "string" ? stored : undefined;
+      if (blocksScopeRecord(row.organizationId, createdAt))
+        erasureOrganizations.add(row.organizationId);
+    }
+  }
   const existingBareProActive = new Set(
     snapshot.entitlements.flatMap((row) => {
       const railsUserId = row.metadata["railsUserId"];
@@ -1684,9 +1920,143 @@ export function computeDeltaPlan(
         : [];
     }),
   );
-  const scope = deltaScope(railsExport, nowMs, options, existingBareProActive);
-  const { backing, barePro, heldLegacy, heldManaged, staleByGrantedUser, projectedExport } = scope;
-  const identities = resolveIdentities(projectedExport, snapshot);
+  const scope = deltaScope(
+    railsExport,
+    nowMs,
+    { ...options, excludedRailsUserIds: whollyExcludedRailsIds },
+    existingBareProActive,
+  );
+  const {
+    backing,
+    barePro,
+    heldLegacy,
+    heldManaged,
+    staleByGrantedUser,
+    projectedExport: fullProjected,
+  } = scope;
+  const heldSubscriptions = fullProjected.subscriptions.filter(
+    (sub) =>
+      sub.railsAccountId &&
+      erasureOrganizations.has(projectionIds.organization(sub.railsAccountId)),
+  );
+  const cleanMembers = new Set(
+    heldSubscriptions
+      .filter((sub) => subscriptionPaidThrough(sub, nowMs))
+      .flatMap((sub) =>
+        sub.members
+          .filter(
+            (member) => member.hasMemberRole && !whollyExcludedRailsIds.has(member.railsUserId),
+          )
+          .map((member) => member.railsUserId),
+      ),
+  );
+  const opaqueId = (domain: string, value: string) => {
+    const opaque = options.erasureOpaqueId?.(domain, value);
+    if (!opaque) throw new Error("Erasure holds require run-owned keyed opaque references");
+    return opaque;
+  };
+  const heldRevocations = new Map<string, ErasureHeldRevocation>();
+  const erasureReason = (
+    userId: string | null,
+    railsId: unknown,
+    organizationId: string | null,
+    rowHeld: boolean,
+  ) => {
+    if (
+      rowHeld &&
+      ((userId !== null && erasureCbIds.has(userId)) ||
+        (typeof railsId === "string" && erasureRailsIds.has(railsId)))
+    )
+      return "lifted_identity" as const;
+    return organizationId !== null && erasureOrganizations.has(organizationId)
+      ? ("shared_erasure_scope" as const)
+      : null;
+  };
+  const holdRemoval = (
+    kind: ErasureHeldRevocation["kind"],
+    row: CbMembership | CbEntitlement,
+    reason: ErasureHeldRevocation["reason"] | null,
+  ) => {
+    if (!reason) return;
+    const entity = kind.startsWith("membership_") ? "membership" : "entitlement";
+    const id = opaqueId(entity, row.id);
+    // One held target row per list entry, with its intended removal/update.
+    heldRevocations.set(id, {
+      opaqueId: id,
+      kind,
+      reason,
+      stateFingerprint: opaqueId("held-state", JSON.stringify(row)),
+    });
+  };
+  const projectedExport = {
+    ...fullProjected,
+    subscriptions: fullProjected.subscriptions.filter((sub) => !heldSubscriptions.includes(sub)),
+  };
+  const identities = resolveIdentities(projectedExport, snapshot, whollyExcludedRailsIds);
+  const pendingIdentities: DeltaPlan["erasurePendingIdentities"]["items"][number][] = [];
+  if (options.erasureEpochPolicy && options.erasureEpochPolicy.byRailsUserId.size > 0) {
+    // Counterfactual projection only: determine which fresh grants are waiting
+    // for a real identity. No proposed user below is installed or emitted as an op.
+    const prospectiveIdentities = new Map(identities);
+    for (const user of projectedExport.users) {
+      const outcome = identities.get(user.railsUserId);
+      if (
+        !whollyExcludedRailsIds.has(user.railsUserId) &&
+        options.erasureEpochPolicy.byRailsUserId.has(user.railsUserId) &&
+        outcome?.kind === "unresolved"
+      ) {
+        const proposed = newUserRow(user);
+        prospectiveIdentities.set(user.railsUserId, {
+          kind: "created",
+          userId: proposed.id,
+          user: proposed,
+        });
+      }
+    }
+    const prospective = buildExpectedProjection(
+      fullProjected,
+      prospectiveIdentities,
+      barePro.active,
+      staleByGrantedUser,
+      nowMs,
+    );
+    const grantsByUser = new Map<string, number>();
+    for (const row of prospective.entitlements.values())
+      if (row.userId) grantsByUser.set(row.userId, (grantsByUser.get(row.userId) ?? 0) + 1);
+    for (const [railsUserId, outcome] of identities) {
+      if (
+        whollyExcludedRailsIds.has(railsUserId) ||
+        !options.erasureEpochPolicy.byRailsUserId.has(railsUserId)
+      )
+        continue;
+      if (
+        outcome.kind === "linked" ||
+        outcome.kind === "matched" ||
+        outcome.kind === "existing_only"
+      ) {
+        identities.set(railsUserId, { kind: "existing_only", userId: outcome.userId });
+        continue;
+      }
+      const proposed = prospectiveIdentities.get(railsUserId);
+      const eligibleGrants =
+        proposed && proposed.kind !== "unresolved" && proposed.kind !== "pending_identity"
+          ? (grantsByUser.get(proposed.userId) ?? 0)
+          : 0;
+      if (eligibleGrants > 0) {
+        const reason =
+          outcome.kind === "created"
+            ? ("awaiting_cb_identity" as const)
+            : ("identity_not_proved" as const);
+        identities.set(railsUserId, { kind: "pending_identity", reason });
+        pendingIdentities.push({
+          kind: "pending_identity",
+          opaqueId: opaqueId("rails-user", railsUserId),
+          eligibleGrants,
+          reason,
+        });
+      } else identities.set(railsUserId, { kind: "unresolved", reason: "erasure_lifted" });
+    }
+  }
   const expected = buildExpectedProjection(
     projectedExport,
     identities,
@@ -1694,6 +2064,37 @@ export function computeDeltaPlan(
     staleByGrantedUser,
     nowMs,
   );
+  const erasureHeldEntitlementIds = new Set<string>();
+  const isErasureHeldEntitlement = (row: CbEntitlement) => {
+    const railsUserId =
+      typeof row.metadata["railsUserId"] === "string"
+        ? row.metadata["railsUserId"]
+        : row.userId
+          ? (cbUsersById.get(row.userId)?.legacyRailsUserId ?? null)
+          : null;
+    if (
+      (row.userId && whollyExcludedCbIds.has(row.userId)) ||
+      (railsUserId && whollyExcludedRailsIds.has(railsUserId))
+    )
+      return true;
+    if (!options.erasureEpochPolicy)
+      return Boolean(
+        (row.userId && erasureCbIds.has(row.userId)) ||
+        (railsUserId && erasureRailsIds.has(railsUserId)),
+      );
+    const stored = row.metadata["sourceCreatedAt"];
+    const legacy =
+      DELTA_OWNED_SOURCE_TYPES.has(row.sourceType) || row.sourceType.startsWith("rails_");
+    const createdAt =
+      (typeof stored === "string" ? stored : undefined) ?? (legacy ? null : row.createdAt);
+    return erasureRecordBlocked(options.erasureEpochPolicy, {
+      railsUserId,
+      userId: row.userId,
+      createdAt,
+    });
+  };
+  for (const row of snapshot.entitlements)
+    if (isErasureHeldEntitlement(row)) erasureHeldEntitlementIds.add(row.id);
   const ops: DeltaOp[] = [];
   const unresolvedRailsUserIds = new Set(
     [...identities].filter(([, outcome]) => outcome.kind === "unresolved").map(([id]) => id),
@@ -1713,6 +2114,7 @@ export function computeDeltaPlan(
   // Held means nothing revoked: a held bare or stale-only holder keeps every
   // row and seat flag they have until a person rules on them.
   const heldRailsUserIds = new Set([
+    ...whollyExcludedRailsIds,
     ...barePro.held.map((holder) => holder.railsUserId),
     ...heldLegacy.map((held) => held.railsUserId),
     ...heldManaged.map((held) => held.railsUserId),
@@ -1720,7 +2122,9 @@ export function computeDeltaPlan(
   const heldCbUserIds = new Set(
     snapshot.users
       .filter(
-        (user) => user.legacyRailsUserId !== null && heldRailsUserIds.has(user.legacyRailsUserId),
+        (user) =>
+          whollyExcludedCbIds.has(user.id) ||
+          (user.legacyRailsUserId !== null && heldRailsUserIds.has(user.legacyRailsUserId)),
       )
       .map((user) => user.id),
   );
@@ -1802,6 +2206,7 @@ export function computeDeltaPlan(
 
   const organizationIds = new Set(snapshot.organizationIds);
   for (const organization of expected.organizations.values()) {
+    if (erasureOrganizations.has(organization.id)) continue;
     if (!organizationIds.has(organization.id)) {
       ops.push({
         kind: "organization_create",
@@ -1814,6 +2219,26 @@ export function computeDeltaPlan(
   const membershipsById = new Map(snapshot.memberships.map((row) => [row.id, row]));
   for (const membership of expected.memberships.values()) {
     const existing = membershipsById.get(membership.id);
+    if (
+      erasureOrganizations.has(membership.organizationId) ||
+      (existing && erasureHeldMembershipIds.has(existing.id))
+    ) {
+      if (existing && membershipGrants(existing) && !membershipGrants(membership)) {
+        membershipRevokeHeldForHeldUser++;
+        heldMembershipIds.add(existing.id);
+        holdRemoval(
+          "membership_update",
+          existing,
+          erasureReason(
+            existing.userId,
+            existing.fields["legacyRailsUserId"],
+            existing.organizationId,
+            erasureHeldMembershipIds.has(existing.id),
+          ),
+        );
+      }
+      continue; // A reviewed deferral never authorizes ANY held-scope write.
+    }
     if (!existing) {
       ops.push({
         kind: "membership_create",
@@ -1824,18 +2249,31 @@ export function computeDeltaPlan(
       continue;
     }
     const clearsFlag = membershipGrants(existing) && !membershipGrants(membership);
-    let target = membership;
+    let target = {
+      ...membership,
+      fields: preserveCreationProof(membership.fields, existing.fields),
+    };
     if (clearsFlag && isHeldUser(existing.userId, existing.fields["legacyRailsUserId"])) {
       membershipRevokeHeldForHeldUser++;
       heldMembershipIds.add(existing.id);
-      target = keepSeatFlag(membership, existing);
+      holdRemoval(
+        "membership_update",
+        existing,
+        erasureReason(
+          existing.userId,
+          existing.fields["legacyRailsUserId"],
+          existing.organizationId,
+          erasureHeldMembershipIds.has(existing.id),
+        ),
+      );
+      target = keepSeatFlag(target, existing);
     } else if (
       clearsFlag &&
       existing.organizationId &&
       nativeOrganizations.has(existing.organizationId) &&
       !holdSeatFlag(existing)
     ) {
-      target = keepSeatFlag(membership, existing);
+      target = keepSeatFlag(target, existing);
     }
     const reasons = membershipReasons(target, existing);
     if (reasons.length > 0) {
@@ -1856,12 +2294,40 @@ export function computeDeltaPlan(
     if (typeof source !== "string" || !RAILS_MEMBERSHIP_SOURCES.has(source)) continue;
     if (!membershipGrants(membership)) continue;
     activeRailsSeatFlags++;
-    // An expected row is handled above as create/update (no double count).
+    // An expected row is handled above, including a held flag update.
     if (expected.memberships.has(membership.id)) continue;
+    if (
+      erasureHeldMembershipIds.has(membership.id) ||
+      (membership.organizationId && erasureOrganizations.has(membership.organizationId))
+    ) {
+      membershipRevokeHeldForHeldUser++;
+      heldMembershipIds.add(membership.id);
+      holdRemoval(
+        "membership_revoke",
+        membership,
+        erasureReason(
+          membership.userId,
+          membership.fields["legacyRailsUserId"],
+          membership.organizationId,
+          erasureHeldMembershipIds.has(membership.id),
+        ),
+      );
+      continue;
+    }
     const railsUserId = membership.fields["legacyRailsUserId"];
     if (isHeldUser(membership.userId, railsUserId)) {
       membershipRevokeHeldForHeldUser++;
       heldMembershipIds.add(membership.id);
+      holdRemoval(
+        "membership_revoke",
+        membership,
+        erasureReason(
+          membership.userId,
+          railsUserId,
+          membership.organizationId,
+          erasureHeldMembershipIds.has(membership.id),
+        ),
+      );
       continue;
     }
     if (typeof railsUserId === "string" && unresolvedRailsUserIds.has(railsUserId)) {
@@ -1888,8 +2354,33 @@ export function computeDeltaPlan(
   }
 
   const entitlementsById = new Map(snapshot.entitlements.map((row) => [row.id, row]));
-  for (const entitlement of expected.entitlements.values()) {
-    const change = classifyEntitlement(entitlement, entitlementsById.get(entitlement.id));
+  for (const projected of expected.entitlements.values()) {
+    const existing = entitlementsById.get(projected.id);
+    const entitlement = existing
+      ? { ...projected, metadata: preserveCreationProof(projected.metadata, existing.metadata) }
+      : projected;
+    const change = classifyEntitlement(entitlement, existing);
+    if (
+      (existing && erasureHeldEntitlementIds.has(existing.id)) ||
+      (entitlement.organizationMembershipId &&
+        erasureHeldMembershipIds.has(entitlement.organizationMembershipId)) ||
+      (entitlement.organizationId && erasureOrganizations.has(entitlement.organizationId))
+    ) {
+      if (change?.kind === "entitlement_update" && existing) {
+        heldEntitlementIds.add(existing.id);
+        holdRemoval(
+          "entitlement_update",
+          existing,
+          erasureReason(
+            existing.userId,
+            existing.metadata["railsUserId"],
+            existing.organizationId,
+            erasureHeldEntitlementIds.has(existing.id),
+          ),
+        );
+      }
+      continue;
+    }
     if (change) {
       ops.push({
         kind: change.kind,
@@ -1906,6 +2397,23 @@ export function computeDeltaPlan(
     if (row.deletedAt !== null || !DELTA_OWNED_SOURCE_TYPES.has(row.sourceType)) continue;
     activeOwnedEntitlements++;
     if (expected.entitlements.has(row.id)) continue;
+    const privacyReason = erasureReason(
+      row.userId,
+      row.metadata["railsUserId"],
+      row.organizationId,
+      erasureHeldEntitlementIds.has(row.id),
+    );
+    if (privacyReason) {
+      const kind =
+        row.expiresAt !== null && Date.parse(row.expiresAt) <= nowMs
+          ? "entitlement_expire"
+          : "entitlement_revoke";
+      holdRemoval(kind, row, privacyReason);
+      revokeHeldForHeldUser++;
+      heldEntitlementIds.add(row.id);
+      if (privacyReason === "shared_erasure_scope") heldForMemberEntitlementIds.add(row.id);
+      continue;
+    }
     if (heldLegacyRowIds.has(row.id)) {
       // Held, not revoked: a person rules on stale legacy subscriptions.
       revokeHeldForStaleLegacy++;
@@ -1940,6 +2448,34 @@ export function computeDeltaPlan(
     }
     ops.push({ kind, key: opKey(kind, row.id), entitlementId: row.id });
   }
+
+  const byOrganizationOpaqueId: Record<string, number> = {};
+  for (const id of erasureOrganizations) {
+    const opaque = opaqueId("organization", id);
+    byOrganizationOpaqueId[opaque] = (byOrganizationOpaqueId[opaque] ?? 0) + 1;
+  }
+  const heldItems = [...heldRevocations.values()].toSorted((a, b) =>
+    a.opaqueId.localeCompare(b.opaqueId),
+  );
+  const erasureOrgHolds = {
+    count: erasureOrganizations.size,
+    byOrganizationOpaqueId,
+    cleanMembersDeferred: cleanMembers.size,
+    analysisNowMs: nowMs,
+    heldRevocations: { count: heldItems.length, items: heldItems },
+    // The same reviewed clock, opaque targets AND row state bind the deferral.
+    // These are withheld planner removals, not a claim that Rails cancelled.
+    scopeSha256: createHash("sha256")
+      .update(
+        JSON.stringify({
+          analysisNowMs: nowMs,
+          organizations: Object.keys(byOrganizationOpaqueId).toSorted(),
+          cleanMembers: [...cleanMembers].map((id) => opaqueId("rails-user", id)).toSorted(),
+          heldRevocations: heldItems,
+        }),
+      )
+      .digest("hex"),
+  };
 
   // Only materialize identities needed by a grant or by surviving live access.
   // Evaluate the final rows: a revoked/expired subscription must not bootstrap
@@ -2010,6 +2546,15 @@ export function computeDeltaPlan(
   };
   const sorted = retained.toSorted((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   return {
+    erasureOrgHolds,
+    erasureHeldEntitlementIds,
+    erasureHeldMembershipIds,
+    erasurePendingIdentities: {
+      count: pendingIdentities.length,
+      items: pendingIdentities.toSorted((a, b) => a.opaqueId.localeCompare(b.opaqueId)),
+    },
+    erasureExcludedCbUserIds: options.erasureEpochPolicy ? whollyExcludedCbIds : erasureCbIds,
+    erasureHeldOrganizationIds: erasureOrganizations,
     ops: sorted,
     skippedGrantless: skipped,
     identities,

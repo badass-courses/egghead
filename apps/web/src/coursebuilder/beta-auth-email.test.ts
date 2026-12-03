@@ -3,6 +3,14 @@ import { sendEmail, sendSignInEmail } from "./email-delivery";
 import { normalizeBetaAuthEmail, parseBetaAuthEmail } from "./beta-auth-email-identity";
 import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 
+// Keep the mandatory ledger fence real; only its empty synthetic DB transport
+// is replaced. A caller predicate can restrict further, never grant permission.
+vi.mock("../db/adapter", () => ({
+  getEggheadDatabase: () => ({
+    select: () => ({ from: () => ({ where: () => ({ limit: async () => [] }) }) }),
+  }),
+}));
+
 const email = {
   from: "signin@example.test",
   to: "member@example.test",

@@ -1,5 +1,6 @@
 'use server'
 
+import { redactEmailLog } from '@egghead/core/erasure-suppression'
 import { revalidateTag } from 'next/cache'
 import { courseBuilderAdapter, db } from '@/db'
 import { contentResource } from '@/db/schema'
@@ -38,7 +39,13 @@ export async function getEmails(): Promise<Email[]> {
 
 	const emailsParsed = z.array(EmailSchema).safeParse(emails)
 	if (!emailsParsed.success) {
-		console.error('Error parsing emails', emailsParsed)
+		console.error(
+			'Error parsing emails',
+			await redactEmailLog(
+				emailsParsed,
+				process.env['EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY'],
+			),
+		)
 		return []
 	}
 
@@ -135,7 +142,13 @@ export async function getEmail(slugOrId: string) {
 
 	const emailParsed = EmailSchema.safeParse(email)
 	if (!emailParsed.success) {
-		console.error('Error parsing email', emailParsed)
+		console.error(
+			'Error parsing email',
+			await redactEmailLog(
+				emailParsed,
+				process.env['EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY'],
+			),
+		)
 		return null
 	}
 

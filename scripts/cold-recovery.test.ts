@@ -1,4 +1,9 @@
-import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
+import {
+  normalizeSuppressionEmail,
+  createSuppressionCheck,
+  suppressionHmac,
+  suppressionSnapshotContains,
+} from "@egghead/core/erasure-suppression";
 import assert from "node:assert/strict";
 import { createCipheriv, createHmac, randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -318,6 +323,60 @@ void test("erasure suppression blocks cold recovery before grants for current or
     }),
   );
 });
+void test("cold recovery filters original purchase creation and counts exclusions even when all history is blocked", async () => {
+  await Promise.all(
+    ["current", "archive"].map(async (side) => {
+      const old = purchase({
+        railsSellablePurchaseId: "synthetic-old",
+        createdAt: "2019-01-01T00:00:00Z",
+      });
+      const equal = purchase({
+        railsSellablePurchaseId: "synthetic-equal",
+        createdAt: "2020-01-01T00:00:00Z",
+      });
+      const unproved = purchase({ railsSellablePurchaseId: "synthetic-unproved", createdAt: null });
+      const fresh = purchase({
+        railsSellablePurchaseId: "synthetic-fresh",
+        createdAt: "2021-01-01T00:00:00Z",
+      });
+      const store = new MemoryGrantStore();
+      const key = "synthetic-cold-epoch-key";
+      const email = side === "current" ? store.state.email : user().email;
+      assert.ok(email);
+      const hmac = await suppressionHmac(email, key);
+      const check = createSuppressionCheck({
+        purpose: "import",
+        key: () => key,
+        contains: suppressionSnapshotContains([{ hmac, liftedAt: "2020-01-01T00:00:00Z" }]),
+      });
+      const mixed = await projectClaimedSubject({
+        record: firstRecord([user(), old, equal, unproved, fresh]),
+        claim,
+        store,
+        now: NOW,
+        isSuppressed: check,
+      });
+      assert.equal(mixed.changed, 1);
+      assert.equal(mixed.erasureExcludedPurchases, 3);
+      assert.deepEqual(
+        [...store.rows.values()].map((row) => row.sourceId),
+        ["synthetic-fresh"],
+      );
+      const held = new MemoryGrantStore();
+      const blocked = await projectClaimedSubject({
+        record: firstRecord([user(), old, equal, unproved]),
+        claim,
+        store: held,
+        now: NOW,
+        isSuppressed: check,
+      });
+      assert.equal(blocked.status, "blocked");
+      assert.equal(blocked.erasureExcludedPurchases, 3);
+      assert.equal(held.readUsers.length + held.writeUsers.length, 0);
+    }),
+  );
+});
+
 void test("cold recovery holds normalized-empty current or archived identities without grant writes", async () => {
   await Promise.all(
     ["", " \t\r\n", "\0\v\f"].flatMap((email) =>

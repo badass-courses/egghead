@@ -3,7 +3,7 @@
 
 import { ImageResponse } from 'next/og'
 import { NextResponse } from 'next/server'
-import { db } from '@/db'
+import { db } from '@/db/connection'
 import { contentResource, contentResourceResource, users } from '@/db/schema'
 import { and, asc, eq, or, sql } from 'drizzle-orm'
 

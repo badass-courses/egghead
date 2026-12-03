@@ -42,6 +42,7 @@ async function main() {
     password: decodeURIComponent(url.password),
     database: url.pathname.slice(1),
     ssl: { rejectUnauthorized: true, verifyIdentity: true, minVersion: "TLSv1.2" },
+    timezone: "Z",
   };
   if (!process.argv.includes("--suite-only")) {
     process.env["DATABASE_URL"] = url.toString();
@@ -155,6 +156,11 @@ async function main() {
       const apply = () =>
         applyDeltaOps(db, plan.ops, newCursor(plan, NOW_ISO), {
           batchSize: 5,
+          sourceEmailsByRailsId: new Map(
+            rails.users.flatMap((user) =>
+              user.email ? [[user.railsUserId, user.email] as const] : [],
+            ),
+          ),
           undoRows,
           now: () => new Date(NOW_ISO),
           saveCursor: async (cursor) => {

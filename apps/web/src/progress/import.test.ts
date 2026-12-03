@@ -1,4 +1,5 @@
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { z } from "zod";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -183,6 +184,7 @@ CREATE TABLE series_progresses (
   series_id integer,
   is_complete boolean DEFAULT false,
   completed_at timestamp,
+  created_at timestamp,
   updated_at timestamp,
   last_lesson_watched_at timestamp,
   site text DEFAULT 'egghead.io'
@@ -217,21 +219,28 @@ INSERT INTO lesson_views (user_id, lesson_id, lesson_version_id, did_complete, c
   (300, 3, 31, true, '2024-05-01', '2024-05-01');
 
 INSERT INTO series_progresses
-  (user_id, progressable_type, progressable_id, series_id, is_complete, completed_at, updated_at, last_lesson_watched_at, site)
+  (user_id, progressable_type, progressable_id, series_id, is_complete, completed_at, created_at, updated_at, last_lesson_watched_at, site)
 VALUES
-  (105, 'Playlist', 50, NULL, true, '2024-08-01', '2024-08-02', NULL, 'egghead.io'),
-  (105, 'Series', 70, NULL, true, NULL, '2024-08-03', '2024-08-03', 'egghead.io'),  -- completed_at from updated_at
-  (105, 'Playlist', 51, NULL, false, NULL, '2024-08-04', NULL, 'egghead.io'),       -- not complete
-  (105, 'Playlist', 52, NULL, true, '2024-08-05', '2024-08-05', NULL, 'other.site'), -- another site
-  (105, 'Course', 9, NULL, true, '2024-08-06', '2024-08-06', NULL, NULL),           -- neither playlist nor series
-  (105, 'Playlist', 55, NULL, true, '2024-08-07', '2024-08-07', NULL, 'egghead.io'); -- playlist row deleted
+  (105, 'Playlist', 50, NULL, true, '2024-08-01', '2024-06-01 00:00:00.000001', '2024-08-02', NULL, 'egghead.io'),
+  (105, 'Series', 70, NULL, true, NULL, '2024-06-02', '2024-08-03', '2024-08-03', 'egghead.io'),  -- completed_at from updated_at
+  (105, 'Playlist', 51, NULL, false, NULL, '2024-06-03', '2024-08-04', NULL, 'egghead.io'),       -- not complete
+  (105, 'Playlist', 52, NULL, true, '2024-08-05', '2024-06-04', '2024-08-05', NULL, 'other.site'), -- another site
+  (105, 'Course', 9, NULL, true, '2024-08-06', '2024-06-05', '2024-08-06', NULL, NULL),           -- neither playlist nor series
+  (105, 'Playlist', 55, NULL, true, '2024-08-07', '2024-06-06', '2024-08-07', NULL, 'egghead.io'); -- playlist row deleted
 `;
 
 const edgeUser = (railsUserId: number) => ({
   railsUserId,
   email: `edge-${railsUserId}@example.test`,
   lastActiveAt: "2024-09-01T00:00:00.000Z",
-  lessons: [{ railsLessonId: 3, slug: "lesson-c", completedAt: "2024-05-01T00:00:00.000Z" }],
+  lessons: [
+    {
+      railsLessonId: 3,
+      slug: "lesson-c",
+      completedAt: "2024-05-01T00:00:00.000Z",
+      createdAt: "2024-05-01T00:00:00.000000Z",
+    },
+  ],
   series: [],
 });
 
@@ -239,16 +248,36 @@ const EXPECTED_EXPORT = [
   edgeUser(100),
   {
     railsUserId: 101,
-    email: "alpha@example.test",
+    email: " Alpha@Example.test ",
     lastActiveAt: "2024-09-01T10:00:00.000Z",
-    lessons: [{ railsLessonId: 1, slug: "lesson-a", completedAt: "2024-01-03T12:00:00.000Z" }],
+    lessons: [
+      {
+        railsLessonId: 1,
+        slug: "lesson-a",
+        completedAt: "2024-01-02T12:00:00.000Z",
+        createdAt: "2024-01-01T12:00:00.000000Z",
+      },
+      {
+        railsLessonId: 1,
+        slug: "lesson-a",
+        completedAt: "2024-01-03T12:00:00.000Z",
+        createdAt: "2024-01-03T12:00:00.000000Z",
+      },
+    ],
     series: [],
   },
   {
     railsUserId: 102,
     email: "beta@example.test",
     lastActiveAt: "2024-07-01T08:30:00.123Z",
-    lessons: [{ railsLessonId: 2, slug: "lesson-b", completedAt: "2024-07-01T08:30:00.123Z" }],
+    lessons: [
+      {
+        railsLessonId: 2,
+        slug: "lesson-b",
+        completedAt: "2024-07-01T08:30:00.123Z",
+        createdAt: "2024-07-01T08:30:00.123000Z",
+      },
+    ],
     series: [],
   },
   {
@@ -262,6 +291,7 @@ const EXPECTED_EXPORT = [
         railsSeriesId: null,
         slug: "course-x",
         completedAt: "2024-08-01T00:00:00.000Z",
+        createdAt: "2024-06-01T00:00:00.000001Z",
       },
       // Its playlist row is gone: still exported, with no slug, and counted.
       {
@@ -269,12 +299,14 @@ const EXPECTED_EXPORT = [
         railsSeriesId: null,
         slug: null,
         completedAt: "2024-08-07T00:00:00.000Z",
+        createdAt: "2024-06-06T00:00:00.000000Z",
       },
       {
         railsPlaylistId: null,
         railsSeriesId: 70,
         slug: "course-z",
         completedAt: "2024-08-03T00:00:00.000Z",
+        createdAt: "2024-06-02T00:00:00.000000Z",
       },
     ],
   },
@@ -283,7 +315,14 @@ const EXPECTED_EXPORT = [
     railsUserId: 250,
     email: "later@example.test",
     lastActiveAt: "2024-10-01T00:00:00.000Z",
-    lessons: [{ railsLessonId: 1, slug: "lesson-a", completedAt: "2024-10-01T00:00:00.000Z" }],
+    lessons: [
+      {
+        railsLessonId: 1,
+        slug: "lesson-a",
+        completedAt: "2024-10-01T00:00:00.000Z",
+        createdAt: "2024-10-01T00:00:00.000000Z",
+      },
+    ],
     series: [],
   },
   edgeUser(300),
@@ -751,6 +790,94 @@ describe.skipIf(!testDatabaseUrl)(
       expect(byName.get("updatedAt")).toMatchObject({ COLUMN_TYPE: "datetime(3)", EXTRA: "" });
       expect(byName.get("completedAt")).toMatchObject({ COLUMN_TYPE: "datetime(3)" });
       expect(byName.has("organizationMembershipId")).toBe(true);
+    });
+
+    it("normalizes tab-padded mixed-case source parameters while using the stored email index", async () => {
+      await db.execute("UPDATE egghead_User SET email = ? WHERE id = 'cb_epsilon'", [
+        "Epsilon@Example.TEST",
+      ]);
+      const receipt = await runProgressImport({
+        db,
+        apply: true,
+        source: memoryRailsProgressSource([
+          railsUser(106, "\t EPSILON@example.test \t", [lesson(1, "lesson-a", 14)]),
+        ]),
+      });
+      expect(receipt.users).toMatchObject({ matchedByEmail: 1, unmatchedNoCbUser: 0 });
+      expect(receipt.rows.inserted).toBe(1);
+    });
+
+    it("repeat series count one completion and source creation stamps never re-plan a completed row", async () => {
+      const user = railsUser(
+        106,
+        "epsilon@example.test",
+        [],
+        [
+          {
+            railsPlaylistId: 50,
+            railsSeriesId: null,
+            slug: "course-x",
+            completedAt: RAILS_DAY(14),
+            createdAt: "2024-01-14T12:00:00.000001Z",
+          },
+          {
+            railsPlaylistId: 50,
+            railsSeriesId: null,
+            slug: "course-x",
+            completedAt: RAILS_DAY(13),
+            createdAt: "2024-01-13T12:00:00.000001Z",
+          },
+        ],
+      );
+      const first = await runProgressImport({
+        db,
+        apply: true,
+        source: memoryRailsProgressSource([user]),
+      });
+      expect(first.series).toMatchObject({ seen: 1 });
+      expect(first.rows).toMatchObject({ inserted: 1, collapsedDuplicates: 1 });
+      // Model an existing import written before sourceCreatedAt was stamped.
+      await db.execute(
+        "UPDATE egghead_ResourceProgress SET fields = JSON_REMOVE(fields, '$.railsImport.sourceCreatedAt') WHERE userId = 'cb_epsilon'",
+      );
+      const before = await snapshot(db);
+      const deduped = { ...user, series: user.series.slice(0, 1) };
+      const planned = await runProgressImport({
+        db,
+        apply: false,
+        source: memoryRailsProgressSource([deduped]),
+      });
+      expect(planned.rows.toUpdate).toBe(0);
+      const again = await runProgressImport({
+        db,
+        runId: first.runId,
+        apply: true,
+        insertsOnly: true,
+        source: memoryRailsProgressSource([deduped]),
+      });
+      expect(again.rows).toMatchObject({ inserted: 0, updated: 0, toUpdate: 0 });
+      expect(await snapshot(db)).toEqual(before);
+    });
+
+    it("repeat views count one lesson and plan one insert with the latest eligible completion", async () => {
+      const receipt = await runProgressImport({
+        db,
+        apply: true,
+        source: memoryRailsProgressSource([
+          railsUser(106, "epsilon@example.test", [
+            lesson(1, "lesson-a", 14),
+            lesson(1, "lesson-a", 13),
+          ]),
+        ]),
+      });
+      expect(receipt.lessons).toMatchObject({ seen: 1, mappedByRailsId: 1 });
+      expect(receipt.rows).toMatchObject({ toInsert: 1, inserted: 1, collapsedDuplicates: 1 });
+      const rows = (await snapshot(db)).filter((row) => row.userId === "cb_epsilon");
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        resourceId: "lesson_a",
+        completedAt: "2024-01-14 12:00:00.000000",
+      });
     });
 
     it("dry run reports matches, gaps and planned rows without writing", async () => {
@@ -1639,6 +1766,50 @@ describe.skipIf(!testDatabaseUrl)(
     });
 
     describe.skipIf(!exportTestPgUrl)("Rails export SQL under psql", () => {
+      it("runs the complete access export and preserves original creation in all three backing branches", () => {
+        const pgUrl = assertLocalPgTestUrl(exportTestPgUrl ?? "");
+        // Session-owned temporary tables shadow the public progress fixture;
+        // no persistent Rails table is created, changed or removed here.
+        const fixture = `
+CREATE TEMP TABLE users (id bigint, email text, first_name text, last_name text, avatar_url text, confirmed_at timestamp, created_at timestamp, is_banned boolean, sign_in_count integer, authentication_token text, current_sign_in_at timestamp, last_sign_in_at timestamp, managed_subscription_id bigint);
+CREATE TEMP TABLE roles (id bigint, name text, resource_type text, resource_id bigint);
+CREATE TEMP TABLE users_roles (user_id bigint, role_id bigint);
+CREATE TEMP TABLE account_subscriptions (id bigint, account_id bigint, status text, quantity integer, current_period_start bigint, current_period_end bigint, cancel_at_period_end boolean, created_at timestamp, stripe_subscription_id text);
+CREATE TEMP TABLE accounts (id bigint, name text, slug text, guid text, stripe_customer_id text);
+CREATE TEMP TABLE account_users (id bigint, account_id bigint, user_id bigint, created_at timestamp);
+CREATE TEMP TABLE coupons (id bigint, conditions jsonb);
+CREATE TEMP TABLE sellable_purchases (id bigint, user_id bigint, sellable_type text, sellable_id bigint, purchase_state text, bulk boolean, expires_at timestamp, created_at timestamp, application_id bigint, coupon_id bigint);
+CREATE TEMP TABLE gifts (id bigint, user_id bigint, created_at timestamp, claimed_at timestamp, duration_months integer);
+CREATE TEMP TABLE managed_subscriptions (id bigint, subscription_id bigint, is_active boolean, created_at timestamp);
+CREATE TEMP TABLE subscriptions (id bigint, user_id bigint, created_at timestamp, "currentPeriodEnd" date, cancelled_on date, "willCancelAfterPeriod" boolean);
+INSERT INTO users (id, email, managed_subscription_id) VALUES (501, 'backing-fixture@example.test', 2);
+INSERT INTO roles VALUES (1, 'pro', NULL, NULL);
+INSERT INTO users_roles VALUES (501, 1);
+INSERT INTO gifts VALUES (1, 501, '2026-01-01 15:45:00.000001', NOW(), 12);
+INSERT INTO managed_subscriptions VALUES (2, 3, true, '2026-02-01 15:45:00.000002');
+INSERT INTO subscriptions VALUES (3, 501, '2026-03-01 15:45:00.000003', current_date + 1, NULL, false);
+`;
+        const accessSql = fileURLToPath(
+          new URL("../../../../scripts/sql/rails-access-export.sql", import.meta.url),
+        );
+        const output = psql(pgUrl, ["-q", "-v", "ON_ERROR_STOP=1", "-c", fixture, "-f", accessSql]);
+        const rows = output
+          .trim()
+          .split("\n")
+          .map((line) => z.object({ kind: z.string() }).passthrough().parse(JSON.parse(line)));
+        const backing = z
+          .array(z.object({ source: z.string(), createdAt: z.string() }))
+          .parse(rows.filter((row) => row.kind === "backing_grant"));
+        expect(new Map(backing.map((row) => [row.source, row.createdAt]))).toEqual(
+          new Map([
+            ["gift", "2026-01-01T15:45:00.000001"],
+            ["managed_subscription", "2026-02-01T15:45:00.000002"],
+            ["legacy_subscription", "2026-03-01T15:45:00.000003"],
+          ]),
+        );
+        expect(rows.at(-1)).toMatchObject({ kind: "manifest", counts: { backing_grant: 3 } });
+      });
+
       it("exports, chunks and counts the same rows, and imports them end to end", async () => {
         const pgUrl = assertLocalPgTestUrl(exportTestPgUrl ?? "");
         const dir = mkdtempSync(join(tmpdir(), "progress-export-"));
@@ -1689,7 +1860,10 @@ describe.skipIf(!testDatabaseUrl)(
           cutoff: "2024-06-01T00:00:00.000Z",
           active_users: 8,
           exported_users: lines.length,
-          lesson_completion_rows: EXPECTED_EXPORT.flatMap((user) => user.lessons).length,
+          lesson_completion_rows: EXPECTED_EXPORT.reduce(
+            (count, user) => count + new Set(user.lessons.map((row) => row.railsLessonId)).size,
+            0,
+          ),
           series_completion_rows: EXPECTED_EXPORT.flatMap((user) => user.series).length,
           playlist_completion_rows: 2,
           distinct_lessons: 3,

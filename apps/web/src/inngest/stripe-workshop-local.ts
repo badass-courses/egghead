@@ -1,3 +1,4 @@
+import { assertPaidOrderKey } from "@egghead/core/erasure-suppression";
 import { commerceFunctions } from "@coursebuilder/commerce/functions";
 import { STRIPE_CHECKOUT_SESSION_COMPLETED_EVENT } from "@coursebuilder/core/events/stripe";
 import { checkoutSessionCompletedEvent } from "@coursebuilder/core/schemas/stripe/checkout-session-completed";
@@ -25,6 +26,7 @@ export const stripeWorkshopLocalPurchase = inngest.createFunction(
   async (context) => {
     if (!localWorkshopPurchasesEnabled() || !assertDatabaseUrlForRuntime().localDockerOnly)
       throw new Error("Local Workshop test purchases only");
+    assertPaidOrderKey(process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]);
     const event = checkoutSessionCompletedEvent.parse(context.event.data.stripeEvent);
     const services = getWorkshopPayments();
     if (!services || services.live) throw new Error("Stripe test mode required");

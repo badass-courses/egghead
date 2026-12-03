@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import {
   createSuppressionCheck,
   isImportIdentitySuppressed,
@@ -12,11 +12,16 @@ import {
   suppressionHmac,
   unsuppressedRows,
 } from "@egghead/core/erasure-suppression";
-import { guardEmailOperation } from "@egghead/core/erasure-identity";
+import {
+  guardEmailOperation,
+  requestedEmailCandidateLookup,
+  requestedEmailLookup,
+} from "@egghead/core/erasure-identity";
 import { guardVerificationToken } from "@egghead/core/erasure-verification";
 import { createVerificationUrl } from "@coursebuilder/email/send-server-email";
 import { getCourseBuilderAdapter } from "../apps/web/src/db/adapter";
-import { sendEmail } from "../apps/web/src/coursebuilder/email-delivery";
+import { getEggheadMysqlPool } from "../apps/web/src/db/local-docker";
+import { sendEmail, sendSignInEmail } from "../apps/web/src/coursebuilder/email-delivery";
 import {
   emptyProgressImportReceipt,
   importProgressBatch,
@@ -26,6 +31,12 @@ import {
 import type { CbContentCatalog } from "../apps/web/src/progress/import-catalog";
 import { parseSuppressionHashes } from "./erasure-suppression-file";
 import { assertAccessSourceNotSuppressed } from "./access-delta-run";
+
+// A keyed synthetic environment exercises the real mandatory lookup too. Close
+// this process's pool so the Node test worker cannot hang after all assertions.
+after(async () => {
+  await getEggheadMysqlPool().end();
+});
 
 const key = "synthetic-erasure-fixture-key";
 const address = "erased@example.test";
@@ -44,6 +55,45 @@ const check = createSuppressionCheck({
   purpose: "import",
   key: () => key,
   contains: async (hmac) => hashes.has(hmac),
+});
+
+void test("degraded requested lookup uses Rails equality, not SDK contextual sigma or NFC aliasing", async () => {
+  const users = [
+    { id: "synthetic-sigma", email: "ΜΟΣ@example.test" },
+    { id: "synthetic-final-sigma", email: "μος@example.test" },
+    { id: "synthetic-nfc", email: "LÓGIN@example.test" },
+    { id: "synthetic-nfd", email: "LO\u0301GIN@example.test" },
+  ];
+  let reads = 0;
+  const existing = requestedEmailCandidateLookup(async () => {
+    reads++;
+    return users;
+  });
+  assert.equal((await existing("μοσ@example.test"))?.id, "synthetic-sigma");
+  assert.equal((await existing("μος@example.test"))?.id, "synthetic-final-sigma");
+  assert.equal((await existing("lógin@example.test"))?.id, "synthetic-nfc");
+  assert.equal((await existing("lo\u0301gin@example.test"))?.id, "synthetic-nfd");
+  assert.equal(await existing("unknown@example.test"), null);
+  const before = reads;
+  const keyed = requestedEmailLookup({
+    keyConfigured: () => true,
+    existing,
+    ordinary: async () => users[2] ?? null,
+  });
+  assert.equal((await keyed("lo\u0301gin@example.test"))?.id, "synthetic-nfc");
+  assert.equal(reads, before, "keyed lookup must retain the installed SDK contract");
+  const fallback = requestedEmailLookup({
+    keyConfigured: () => true,
+    existing,
+    ordinary: async () => null,
+  });
+  assert.equal((await fallback("μοσ@example.test"))?.id, "synthetic-sigma");
+  const ambiguous = requestedEmailCandidateLookup(async () =>
+    [users[0], { id: "synthetic-second", email: "μοσ@example.test" }].filter(
+      (row): row is NonNullable<typeof row> => row !== undefined,
+    ),
+  );
+  assert.equal(await ambiguous("ΜΟΣ@example.test"), null);
 });
 
 void test("shared import guard refuses either side and missing source evidence", async () => {
@@ -182,7 +232,36 @@ void test("access preflight checks NBSP and BOM identities that Ruby strip prese
     }),
   );
 });
-void test("missing key imports nothing, sends fail open with address-free warning", async () => {
+void test("auth, validation and deletion log payloads carry only the keyed suppression hash", async () => {
+  const { createEmailSafeLogger, emailLogFields } =
+    await import("@egghead/core/erasure-suppression");
+  const captured: unknown[][] = [];
+  const sink = (...values: unknown[]) => {
+    captured.push(values);
+  };
+  const logger = createEmailSafeLogger(() => key, { error: sink, warn: sink, debug: sink });
+  const email = "private-log-fixture@example.test";
+  await logger.error("auth_error", new Error(`invalid ${email}`));
+  await logger.warn("validation", { email, nested: { target: email, token: "synthetic-token" } });
+  await logger.debug("deletion", { user: { email } });
+  const text = JSON.stringify(captured);
+  assert.equal(text.includes(email), false);
+  assert.equal(text.includes(await suppressionHmac(email, key)), true);
+  assert.equal(text.includes("synthetic-token"), false);
+  assert.match(text, /auth_error/);
+  assert.match(text, /validation/);
+  assert.match(text, /deletion/);
+  captured.length = 0;
+  await createEmailSafeLogger(() => undefined, { error: sink, warn: sink, debug: sink }).error(
+    "auth_error",
+    { email },
+  );
+  assert.equal(JSON.stringify(captured).includes(email), false);
+  assert.match(JSON.stringify(captured), /email_unkeyed/);
+  assert.deepEqual(await emailLogFields(email), { email_unkeyed: true });
+});
+
+void test("missing key imports nothing; requested sign-in links retain the compatibility policy", async () => {
   const warnings: string[] = [];
   const input = {
     key: () => undefined,
@@ -200,7 +279,7 @@ void test("missing key imports nothing, sends fail open with address-free warnin
   );
   const sendCheck = createSuppressionCheck({ ...input, purpose: "send" });
   let sends = 0;
-  const result = await sendEmail(
+  const result = await sendSignInEmail(
     {
       from: "test@example.test",
       to: address,
@@ -360,9 +439,19 @@ void test("registration stays allowed by default; optional switch refuses erased
     registrations++;
     return "synthetic-user";
   };
-  const allowed = guardEmailOperation(check, register, () => false);
+  const allowed = guardEmailOperation(
+    check,
+    register,
+    () => false,
+    () => true,
+  );
   assert.equal(await allowed(address), "synthetic-user");
-  const blocked = guardEmailOperation(check, register, () => true);
+  const blocked = guardEmailOperation(
+    check,
+    register,
+    () => true,
+    () => true,
+  );
   await assert.rejects(blocked(address), /erasure_suppression/);
   assert.equal(registrations, 1);
 });
@@ -382,9 +471,17 @@ void test("missing key still permits login-token creation even with the identity
     missing,
     async () => "synthetic-user",
     () => true,
+    () => false,
   );
-  assert.equal(await register(address), "synthetic-user");
-  assert.equal(warnings.length, 2);
+  await assert.rejects(register(address), /identity configuration missing/);
+  const optionalRegistration = guardEmailOperation(
+    missing,
+    async () => "synthetic-user",
+    () => false,
+    () => false,
+  );
+  await assert.rejects(optionalRegistration(address), /identity configuration missing/);
+  assert.equal(warnings.length, 1);
 });
 void test("loader dry-run validates without a target connection; apply without approval refuses", () => {
   const dir = mkdtempSync(join(tmpdir(), "suppression-loader-"));

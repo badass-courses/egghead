@@ -1,8 +1,9 @@
 import { createAuthJsAdapter, createBetaSessionAdapter } from "../server/auth-js-adapter";
 import type { NextAuthConfig } from "next-auth";
+import { existingLinkedOAuth } from "@egghead/core/erasure-identity";
 import { logger } from "@coursebuilder/utils/logger";
 
-import { getCourseBuilderAdapter } from "../db/adapter";
+import { getSignInCourseBuilderAdapter } from "../db/adapter";
 import { getBetaAuthStorage } from "../server/beta-auth-storage";
 import { normalizeBetaAuthEmail } from "./beta-auth-email-identity";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
@@ -10,7 +11,7 @@ import { isAuthEnabled, isBetaAuthEnabled, requireBetaAuthSuppressionKey } from 
 import { getEggheadRuntime, isReadOnlyBeta } from "../runtime";
 import { getEnv } from "../env";
 import { claimAnonymousLessonCompletions } from "../progress/anonymous-lesson-progress";
-import { createAuthConfig } from "./auth-config-factory";
+import { createAuthConfig, type SignInAuthorizationContext } from "./auth-config-factory";
 import { getErasureSelfService } from "./self-service-runtime";
 import { getAuthSecret } from "./auth-secret";
 import { isEmailAuthEnabled } from "./email-auth";
@@ -83,10 +84,13 @@ async function claimAnonymousProgressOnSignIn(userId: string) {
   }
 }
 
-const adapter = createAuthJsAdapter(getCourseBuilderAdapter());
+const adapter = createAuthJsAdapter(getSignInCourseBuilderAdapter());
 const readOnlyBeta = isReadOnlyBeta();
 const betaAuth = isBetaAuthEnabled();
-const checkSuppression = runtimeSuppressionCheck("send");
+import { privacyLogger } from "./privacy-logger";
+
+const checkSuppression = runtimeSuppressionCheck("marketing");
+const checkVerifiedEmailSuppression = runtimeSuppressionCheck("send");
 const resolvedAuthConfig = createAuthConfig({
   adapter: betaAuth
     ? getBetaAuthStorage()
@@ -94,19 +98,44 @@ const resolvedAuthConfig = createAuthConfig({
       ? createBetaSessionAdapter(adapter)
       : adapter,
   providers: getAuthProviders(),
-  ...(betaAuth
-    ? {
-        allowNewUsers: false,
-        authorizeSignIn: async (email: string | null | undefined) => {
-          requireBetaAuthSuppressionKey();
-          return !(await checkSuppression(email ?? ""));
-        },
-      }
-    : {}),
+  ...(betaAuth ? { allowNewUsers: false } : {}),
+  authorizeSignIn: async (
+    email: string | null | undefined,
+    accountType?: string,
+    context?: SignInAuthorizationContext,
+  ) => {
+    if (betaAuth) {
+      requireBetaAuthSuppressionKey();
+      return !(await checkSuppression(email ?? ""));
+    }
+    if (process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"])
+      return (
+        accountType !== "email" ||
+        context?.verificationRequest === true ||
+        !(await checkVerifiedEmailSuppression(email ?? ""))
+      );
+    if (accountType === "email") {
+      // The request is publicly indistinguishable for unknown/refused accounts.
+      // The named token + provider facade makes it non-delivering, not a new
+      // identity. A verified click still requires the exact existing account.
+      if (context?.verificationRequest) return true;
+      return Boolean(email && (await getSignInCourseBuilderAdapter().getUserByEmail?.(email)));
+    }
+    const linked = await existingLinkedOAuth({
+      account: context?.account,
+      userId: context?.userId,
+      getLinked: async (account) => adapter.getUserByAccount?.(account),
+    });
+    if (!linked) console.warn("erasure_suppression: missing_key_new_user_or_link_refused count=1");
+    return linked;
+  },
   ...(readOnlyBeta
     ? {}
     : {
-        onSignIn: claimAnonymousProgressOnSignIn,
+        onSignIn: async (userId: string) => {
+          if (process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"])
+            await claimAnonymousProgressOnSignIn(userId);
+        },
         onVerifiedEmailSignIn: async (email: string) => getErasureSelfService().complete(email),
       }),
   secret: authSecret,
@@ -114,15 +143,5 @@ const resolvedAuthConfig = createAuthConfig({
 
 export const authConfig = {
   ...resolvedAuthConfig,
-  ...(betaAuth
-    ? {
-        // Auth.js defaults include Error causes and adapter arguments. A failed
-        // beta sign-in must not log credentials, link tokens or private mailboxes.
-        logger: {
-          error: () => console.error("[auth] Beta authentication failed"),
-          warn: () => console.warn("[auth] Beta authentication warning"),
-          debug: () => undefined,
-        },
-      }
-    : {}),
+  logger: privacyLogger,
 } satisfies NextAuthConfig;

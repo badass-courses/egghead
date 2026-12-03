@@ -10,14 +10,14 @@ export async function prepareErasureWiringDatabase(rawUrl: string, hmac: string)
   if (
     url.protocol !== "mysql:" ||
     !["127.0.0.1", "localhost"].includes(url.hostname) ||
-    url.pathname !== "/erasure_wiring_test"
+    !/^\/erasure_wiring(?:_[a-z0-9]+)?_test$/.test(url.pathname)
   )
     throw new Error("Wiring proof requires a new loopback erasure_wiring_test database");
   const serverUrl = new URL(url);
   serverUrl.pathname = "/";
-  const connection = await mysql.createConnection(serverUrl.toString());
+  const connection = await mysql.createConnection({ uri: serverUrl.toString(), timezone: "Z" });
   try {
-    await connection.query("CREATE DATABASE erasure_wiring_test");
+    await connection.query(`CREATE DATABASE \`${url.pathname.slice(1)}\``);
   } finally {
     await connection.end();
   }
@@ -26,7 +26,7 @@ export async function prepareErasureWiringDatabase(rawUrl: string, hmac: string)
     stdio: "pipe",
     timeout: 120_000,
   });
-  const db = await mysql.createConnection(rawUrl);
+  const db = await mysql.createConnection({ uri: rawUrl, timezone: "Z" });
   try {
     await db.query(
       readFileSync(

@@ -1,5 +1,6 @@
 'use server'
 
+import { redactEmailLog } from '@egghead/core/erasure-suppression'
 import { db } from '@/db'
 import { users } from '@/db/schema'
 import { EggheadApiError } from '@/errors/egghead-api-error'
@@ -91,8 +92,14 @@ export async function getEggheadUserProfile(userId: string) {
 				event: 'egghead_profile_parse_failed',
 				userId,
 				eggheadUserId: profile?.id,
-				fieldErrors,
-				issues,
+				fieldErrors: await redactEmailLog(
+					fieldErrors,
+					process.env['EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY'],
+				),
+				issues: await redactEmailLog(
+					issues,
+					process.env['EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY'],
+				),
 				rawKeys: Object.keys(profile ?? {}),
 				instructorKeys: profile?.instructor
 					? Object.keys(profile.instructor)
@@ -128,14 +135,20 @@ export async function getEggheadUserByEmail(email: string) {
 			console.error('Full response:', {
 				status: res.status,
 				statusText: res.statusText,
-				headers: Object.fromEntries(res.headers.entries()),
+				headers: '[redacted]',
 			})
 			throw new Error(
 				`Failed to get egghead user: ${res.status} ${res.statusText}`,
 			)
 		}
 		const data = await res.json()
-		console.log('egghead user data', data)
+		console.log(
+			'egghead user data',
+			await redactEmailLog(
+				data,
+				process.env['EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY'],
+			),
+		)
 		return data
 	})
 }

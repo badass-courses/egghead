@@ -811,6 +811,41 @@ describe.skipIf(!TEST_URL)("feeds against MySQL", () => {
       },
     );
 
+    it.each([
+      ["2026-10-31T23:59:59Z", false],
+      ["2026-11-01T00:00:00Z", false],
+      ["2026-11-01T00:00:01Z", true],
+      ["", false],
+    ])("lifted feed token obeys source_user_created_at=%s", async (createdAt, allowed) => {
+      const { runLegacyFeedTokenImport } = await import("./token-import-run");
+      const email = "feed-lift-epoch@example.test";
+      await db.execute(
+        "INSERT INTO egghead_User (id, email, createdAt, fields) VALUES ('u_feed_lift_epoch', ?, ?, ?)",
+        [email, new Date("2026-11-01T00:00:02Z"), JSON.stringify({ legacyRailsUserId: "8998" })],
+      );
+      await db.execute(
+        "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt) VALUES (?, 'fixture', ?)",
+        [feedFixtureHmac(email), "2026-11-01 00:00:00.000"],
+      );
+      const file = join(workDir, `epoch-${String(allowed)}-${createdAt.replaceAll(":", "")}.csv`);
+      writeFileSync(
+        file,
+        `rails_user_id,token_sha256,email_sha256,email_hmac,source_user_created_at\n8998,${"b".repeat(64)},,${feedFixtureHmac(email)},${createdAt}\n`,
+      );
+      try {
+        const result = await runLegacyFeedTokenImport({ file, apply: true });
+        expect(result.affectedRows > 0).toBe(allowed);
+        const [rows] = await db.query<mysql.RowDataPacket[]>(
+          "SELECT userId FROM egghead_LegacyFeedToken WHERE userId = 'u_feed_lift_epoch'",
+        );
+        expect(rows.length).toBe(allowed ? 1 : 0);
+      } finally {
+        await db.execute("DELETE FROM egghead_LegacyFeedToken WHERE userId = 'u_feed_lift_epoch'");
+        await db.execute("DELETE FROM egghead_ErasureSuppression WHERE source = 'fixture'");
+        await db.execute("DELETE FROM egghead_User WHERE id = 'u_feed_lift_epoch'");
+      }
+    });
+
     it("old export refuses before upsert or absent-row revocation", async () => {
       const { runLegacyFeedTokenImport } = await import("./token-import-run");
       const file = join(workDir, "old.csv");
@@ -1000,7 +1035,10 @@ describe.skipIf(!TEST_URL)("feeds against MySQL", () => {
       expect(allowed).toMatchObject({ revoked: 3 });
 
       const empty = join(workDir, "empty.csv");
-      writeFileSync(empty, "rails_user_id,token_sha256\n");
+      writeFileSync(
+        empty,
+        "rails_user_id,token_sha256,email_sha256,email_hmac,source_user_created_at\n",
+      );
       await expect(runLegacyFeedTokenImport({ file: empty, apply: true })).rejects.toThrow(
         /no valid rows/,
       );

@@ -1,3 +1,4 @@
+import { assertPaidOrderKey } from "@egghead/core/erasure-suppression";
 import { NEW_SUBSCRIPTION_CREATED_EVENT } from "@coursebuilder/core/events/commerce";
 import { STRIPE_CHECKOUT_SESSION_COMPLETED_EVENT } from "@coursebuilder/core/events/stripe";
 import { STRIPE_CUSTOMER_SUBSCRIPTION_UPDATED_EVENT } from "@coursebuilder/core/events/stripe";
@@ -170,6 +171,7 @@ export const stripeSubscriptionCheckoutSessionComplete = inngest.createFunction(
     if: "event.data.stripeEvent.data.object.mode == 'subscription'",
   },
   async ({ event, step }) => {
+    assertPaidOrderKey(process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]);
     const stripeCheckoutSession = checkoutSessionCompletedEvent.parse(event.data.stripeEvent).data
       .object;
     const stripeProvider = getStripeProvider();

@@ -12,6 +12,8 @@ const railsLessonCompletionSchema = z.object({
   railsLessonId: z.number().int().positive(),
   slug: z.string().nullable(),
   completedAt: isoDateSchema.nullable(),
+  // Original Rails row creation, never export/update/import time. Keep its precision.
+  createdAt: z.iso.datetime({ offset: true }).nullable().optional(),
 });
 
 const railsSeriesCompletionSchema = z.object({
@@ -19,6 +21,7 @@ const railsSeriesCompletionSchema = z.object({
   railsSeriesId: z.number().int().positive().nullable(),
   slug: z.string().nullable(),
   completedAt: isoDateSchema.nullable(),
+  createdAt: z.iso.datetime({ offset: true }).nullable().optional(),
 });
 
 export const railsUserProgressSchema = z.object({

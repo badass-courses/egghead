@@ -1,5 +1,6 @@
 'use server'
 
+import { redactEmailLog } from '@egghead/core/erasure-suppression'
 import { headers } from 'next/headers'
 import { env } from '@/env.mjs'
 import { selfFetchHeaders } from '@/server/self-fetch'
@@ -21,8 +22,13 @@ export async function getCsrf() {
 			const { csrfToken } = JSON.parse(resonseText)
 			return csrfToken
 		})
-		.catch((e) => {
-			console.log(e)
+		.catch(async (e: unknown) => {
+			console.log(
+				await redactEmailLog(
+					e,
+					process.env['EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY'],
+				),
+			)
 			throw e
 		})
 }

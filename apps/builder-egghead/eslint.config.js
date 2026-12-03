@@ -11,4 +11,15 @@ export default [
 		// App-specific overrides
 		rules: {},
 	},
+	{
+		// Auth tests already have a typed project; the app project excludes test/.
+		// Select that project rather than dropping typed ESLint rules.
+		files: ['test/auth/**/*.ts'],
+		languageOptions: {
+			parserOptions: {
+				project: './tsconfig.workshops.json',
+				tsconfigRootDir: import.meta.dirname,
+			},
+		},
+	},
 ]

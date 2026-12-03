@@ -7,13 +7,16 @@ import { and, asc, eq, getTableName, gt, inArray, isNull, or, sql } from "drizzl
 
 import {
   createSuppressionCheck,
+  compileLiftImportEpoch,
   isImportIdentitySuppressed,
+  type SourceRecordCreatedAt,
 } from "@egghead/core/erasure-suppression";
-import { erasureSuppression } from "../db/erasure-suppression";
+import { erasureSuppression, suppressionLiftUtc } from "../db/erasure-suppression";
 import type { getEggheadDatabase } from "../db/adapter";
 import { entitlements, organization, organizationMemberships, users } from "../db/schema";
 import {
   DELTA_OWNED_SOURCE_TYPES,
+  RAILS_MEMBERSHIP_SOURCES,
   normalizeEmail,
   projectionIds,
   type CbEntitlement,
@@ -273,6 +276,7 @@ async function readAll(
         metadata: entitlements.metadata,
         expiresAt: entitlements.expiresAt,
         deletedAt: entitlements.deletedAt,
+        createdAt: entitlements.createdAt,
       })
       .from(entitlements)
       .where(
@@ -292,6 +296,7 @@ async function readAll(
         userId: organizationMemberships.userId,
         role: organizationMemberships.role,
         fields: organizationMemberships.fields,
+        createdAt: organizationMemberships.createdAt,
       })
       .from(organizationMemberships)
       .where(gt(organizationMemberships.id, afterId))
@@ -321,8 +326,32 @@ async function readAll(
     const entry = remember(row);
     if (row.probeEmail) entry.matched.add(row.probeEmail);
   }
+  // Only source-matched or importer-owned write scopes may pull in CB-only
+  // privacy subjects. Unrelated native organizations are not this run's work.
+  const writeOrganizations = new Set([
+    ...wantedOrganizations,
+    ...membershipRows
+      .filter((row) => found.has(row.userId) || legacyMembership(row.fields))
+      .map((row) => row.organizationId),
+    ...entitlementRows
+      .filter((row) => OWNED.includes(row.sourceType))
+      .flatMap((row) => (row.organizationId ? [row.organizationId] : [])),
+  ]);
+  const referenced = new Set([
+    ...membershipRows
+      .filter((row) => writeOrganizations.has(row.organizationId))
+      .map((row) => row.userId),
+    ...entitlementRows
+      .filter((row) => OWNED.includes(row.sourceType))
+      .flatMap((row) => (row.userId ? [row.userId] : [])),
+  ]);
+  const privacySubjects = await lookup(
+    [...referenced].filter((id) => !found.has(id)),
+    (ids) => reader.select(userColumns).from(users).where(inArray(users.id, ids)),
+  );
 
   return {
+    privacySubjects: privacySubjects.toSorted((a, b) => a.id.localeCompare(b.id)),
     // Sorted so the snapshot does not depend on chunk size or query order.
     users: [...found.values()]
       .map(
@@ -351,6 +380,7 @@ async function readAll(
         metadata: asRecord(row.metadata),
         expiresAt: isoOrNull(row.expiresAt),
         deletedAt: isoOrNull(row.deletedAt),
+        createdAt: isoOrNull(row.createdAt),
       }),
     ),
     memberships: membershipRows.map(
@@ -360,6 +390,7 @@ async function readAll(
         userId: row.userId,
         role: row.role,
         fields: asRecord(row.fields),
+        createdAt: isoOrNull(row.createdAt),
       }),
     ),
     organizationIds: organizationRows.map((row) => row.id).toSorted(),
@@ -407,7 +438,7 @@ async function createUser(
   const other = holders.find((holder) => holder.id !== op.user.id);
   if (other) {
     throw new UserCreateCollisionError(
-      `Rails user ${op.railsUserId}: CourseBuilder user ${other.id} already holds this email. ` +
+      "Another CourseBuilder identity already holds this email. " +
         "Nothing in this batch was written. Dry-run into a NEW --out folder, review it and --apply that plan; this partial apply is safe to leave.",
     );
   }
@@ -427,7 +458,7 @@ async function createUser(
   const created = await writer.select({ id: users.id }).from(users).where(eq(users.id, op.user.id));
   if (created.length === 0) {
     throw new UserCreateCollisionError(
-      `Rails user ${op.railsUserId}: user ${op.user.id} was not created; refusing to write grants for it.`,
+      "The planned CourseBuilder identity was not created; refusing to write grants for it.",
     );
   }
 }
@@ -452,7 +483,7 @@ async function linkUser(writer: Writer, op: Extract<DeltaOp, { kind: "user_link"
   const row = await readUser(writer, op.userId);
   if (row?.legacyRailsUserId !== op.railsUserId) {
     throw new UserWriteConflictError(
-      `Rails user ${op.railsUserId}: user ${op.userId} ${row ? `is linked to Rails user ${row.legacyRailsUserId ?? "(none)"}` : "no longer exists"}. ` +
+      `The planned identity ${row ? "is linked to another Rails identity" : "no longer exists"}. ` +
         "Nothing in this batch was written. Dry-run into a NEW --out folder, review it and --apply that plan; this partial apply is safe to leave.",
     );
   }
@@ -469,7 +500,7 @@ async function updateUserEmail(
   const other = holders.find((holder) => holder.id !== op.userId);
   if (other) {
     throw new UserWriteConflictError(
-      `Rails user ${op.railsUserId}: CourseBuilder user ${other.id} already holds the Rails email. ` +
+      "Another CourseBuilder identity already holds the Rails email. " +
         "Nothing in this batch was written. Dry-run into a NEW --out folder, review it and --apply that plan; this partial apply is safe to leave.",
     );
   }
@@ -486,30 +517,130 @@ async function updateUserEmail(
   const row = await readUser(writer, op.userId);
   if (row?.email !== op.email || row.legacyRailsUserId !== op.railsUserId) {
     throw new UserWriteConflictError(
-      `Rails user ${op.railsUserId}: user ${op.userId} changed since the plan; its email was not updated. ` +
+      "The planned identity changed since the plan; its email was not updated. " +
         "Nothing in this batch was written. Dry-run into a NEW --out folder, review it and --apply that plan; this partial apply is safe to leave.",
     );
   }
 }
 
-async function assertOpNotSuppressed(writer: Writer, op: DeltaOp) {
+function originalDate(value: unknown): SourceRecordCreatedAt {
+  return typeof value === "string" || value instanceof Date ? value : undefined;
+}
+function legacyMembership(metadata: JsonRecord | null | undefined) {
+  return (
+    typeof metadata?.["legacyRailsUserId"] === "string" ||
+    (typeof metadata?.["source"] === "string" &&
+      RAILS_MEMBERSHIP_SOURCES.has(metadata["source"])) ||
+    Boolean(metadata && Object.hasOwn(metadata, "sourceCreatedAt"))
+  );
+}
+
+async function skipLiftedOp(
+  writer: Writer,
+  op: DeltaOp,
+  plannedEmails: ReadonlyMap<string, string>,
+  sourceEmails: ReadonlyMap<string, string>,
+) {
+  if (!process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"])
+    throw new Error("Erasure suppression key missing; access import refused");
+  let liftedMatches = 0;
   const check = createSuppressionCheck({
     purpose: "import",
     key: () => process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
-    contains: async (hmac) => {
+    contains: async (hmac, sourceCreatedAt) => {
       const rows = await writer
-        .select({ hmac: erasureSuppression.hmac })
+        .select({ hmac: erasureSuppression.hmac, liftedAt: suppressionLiftUtc })
         .from(erasureSuppression)
         .where(eq(erasureSuppression.hmac, hmac))
         .limit(1);
-      return rows.length > 0;
+      const row = rows[0];
+      if (row && row.liftedAt !== null) {
+        if (compileLiftImportEpoch(row.liftedAt)(sourceCreatedAt)) liftedMatches++;
+        return false; // Old/unproved history is deferred; active matches abort the batch.
+      }
+      return row !== undefined;
     },
   });
-  // Even organization-only plans must not write when the key is unset.
-  if (!process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]) {
-    throw new Error("Erasure suppression key missing; access import refused");
+  const sourceAddresses = (fields: JsonRecord | null | undefined, required = false) => {
+    const id = fields?.["legacyRailsUserId"] ?? fields?.["railsUserId"];
+    const email = typeof id === "string" ? sourceEmails.get(id) : undefined;
+    if (required && !email)
+      throw new Error(
+        "Erasure source identity proof missing; provide the frozen source address map before positive writes",
+      );
+    return email ? [email] : [];
+  };
+  const inspect = async (emails: readonly string[], dates: readonly SourceRecordCreatedAt[]) => {
+    for (const sourceCreatedAt of dates)
+      if (
+        await isImportIdentitySuppressed({
+          identities: [...new Set(emails)].map((email) => ({ email })),
+          sourceCreatedAt,
+          check,
+        })
+      )
+        throw new Error("Erasure suppression matched; access batch rolled back");
+  };
+  const membershipId =
+    "membershipId" in op ? op.membershipId : "membership" in op ? op.membership.id : null;
+  const entitlementId =
+    "entitlementId" in op ? op.entitlementId : "entitlement" in op ? op.entitlement.id : null;
+  const currentTarget = membershipId
+    ? (
+        await writer
+          .select({
+            userId: organizationMemberships.userId,
+            organizationId: organizationMemberships.organizationId,
+            metadata: organizationMemberships.fields,
+            createdAt: organizationMemberships.createdAt,
+          })
+          .from(organizationMemberships)
+          .where(eq(organizationMemberships.id, membershipId))
+          .limit(1)
+      ).at(0)
+    : entitlementId
+      ? (
+          await writer
+            .select({
+              userId: entitlements.userId,
+              organizationId: entitlements.organizationId,
+              metadata: entitlements.metadata,
+              createdAt: entitlements.createdAt,
+              sourceType: entitlements.sourceType,
+            })
+            .from(entitlements)
+            .where(eq(entitlements.id, entitlementId))
+            .limit(1)
+        ).at(0)
+      : undefined;
+  const fields =
+    "membership" in op
+      ? op.membership.fields
+      : "entitlement" in op
+        ? op.entitlement.metadata
+        : "organization" in op
+          ? op.organization.fields
+          : currentTarget?.metadata;
+  const profile =
+    op.kind === "user_create" || op.kind === "user_link" || op.kind === "user_email_update";
+  // A source lift never bootstraps or rewrites its old User profile.
+  const dates: SourceRecordCreatedAt[] = [
+    profile ? undefined : originalDate(fields?.["sourceCreatedAt"]),
+  ];
+  if ("membership" in op) dates.push(originalDate(fields?.["sourceSubscriptionCreatedAt"]));
+  if ("entitlement" in op && op.entitlement.organizationMembershipId)
+    dates.push(originalDate(fields?.["sourceMembershipCreatedAt"]));
+  const personalWrite =
+    "membership" in op || ("entitlement" in op && op.entitlement.userId !== null);
+  const emails = sourceAddresses(fields, personalWrite);
+  if ("railsUserId" in op) {
+    const source = sourceEmails.get(op.railsUserId);
+    if (!source)
+      throw new Error(
+        "Erasure source identity proof missing; profile writes require the frozen source address map",
+      );
+    emails.push(source);
   }
-  const emails: string[] = [];
   if (op.kind === "user_create") emails.push(op.user.email);
   if (op.kind === "user_email_update") emails.push(op.email, op.previousEmail);
   const userId =
@@ -519,17 +650,119 @@ async function assertOpNotSuppressed(writer: Writer, op: DeltaOp) {
         ? op.membership.userId
         : "entitlement" in op
           ? op.entitlement.userId
-          : null;
+          : currentTarget?.userId;
   if (userId) {
+    const planned = plannedEmails.get(userId);
+    if (planned) emails.push(planned);
     const row = await readUser(writer, userId);
-    if (row) emails.push(row.email);
+    if (!row) {
+      // A late lift can hold a planned profile create. Its following grants
+      // remain pending, including on resume; a fresh grant cannot create it.
+      if (planned) {
+        await inspect(emails, [undefined]);
+        if (liftedMatches > 0) {
+          console.info(
+            "erasure_suppression: lifted_import_op_skipped count=1 reason=lifted_pending",
+          );
+          return true;
+        }
+      }
+      throw new Error("Access target identity changed; replan before writing");
+    }
+    emails.push(row.email);
   }
-  if (await isImportIdentitySuppressed({ identities: emails.map((email) => ({ email })), check }))
-    throw new Error("Erasure suppression matched; access batch rolled back");
+  await inspect(emails, dates);
+  let currentDate: SourceRecordCreatedAt;
+  if (currentTarget) {
+    const legacy = membershipId
+      ? legacyMembership(currentTarget.metadata)
+      : "sourceType" in currentTarget &&
+        (DELTA_OWNED_SOURCE_TYPES.has(currentTarget.sourceType) ||
+          currentTarget.sourceType.startsWith("rails_"));
+    currentDate =
+      originalDate(currentTarget.metadata?.["sourceCreatedAt"]) ??
+      (legacy ? undefined : currentTarget.createdAt);
+    const currentEmails = sourceAddresses(currentTarget.metadata);
+    if (currentTarget.userId) {
+      const currentUser = await readUser(writer, currentTarget.userId);
+      if (!currentUser) throw new Error("Access stored identity changed; replan before writing");
+      currentEmails.push(currentUser.email);
+    }
+    await inspect(currentEmails, [currentDate]);
+  }
+  const organizationId =
+    "membership" in op
+      ? op.membership.organizationId
+      : "entitlement" in op
+        ? op.entitlement.organizationId
+        : "organization" in op
+          ? op.organization.id
+          : currentTarget?.organizationId;
+  const organizations = new Set(
+    [organizationId, currentTarget?.organizationId].filter(
+      (id): id is string => typeof id === "string",
+    ),
+  );
+  await [...organizations].reduce<Promise<void>>(
+    (previous, id) =>
+      previous.then(async () => {
+        const members = await writer
+          .select({
+            email: users.email,
+            fields: organizationMemberships.fields,
+            createdAt: organizationMemberships.createdAt,
+          })
+          .from(organizationMemberships)
+          .leftJoin(users, eq(users.id, organizationMemberships.userId))
+          .where(eq(organizationMemberships.organizationId, id));
+        const financial = await writer
+          .select({ metadata: entitlements.metadata })
+          .from(entitlements)
+          .where(
+            and(
+              eq(entitlements.organizationId, id),
+              isNull(entitlements.deletedAt),
+              inArray(entitlements.sourceType, OWNED),
+            ),
+          );
+        const financialDates = financial.map((row) =>
+          originalDate(row.metadata?.["sourceCreatedAt"]),
+        );
+        await members.reduce<Promise<void>>(
+          (previousMember, member) =>
+            previousMember.then(async () => {
+              if (typeof member.email !== "string")
+                throw new Error("Access organization identity unproved; replan before writing");
+              const memberDate =
+                originalDate(member.fields?.["sourceCreatedAt"]) ??
+                (legacyMembership(member.fields) ? undefined : member.createdAt);
+              await inspect(
+                [member.email, ...sourceAddresses(member.fields)],
+                [memberDate, ...dates, ...financialDates, ...(currentTarget ? [currentDate] : [])],
+              );
+              return undefined;
+            }),
+          Promise.resolve(),
+        );
+        return undefined;
+      }),
+    Promise.resolve(),
+  );
+  if (liftedMatches > 0)
+    console.info(
+      "erasure_suppression: lifted_import_op_skipped count=1 reason=source_record_before_or_unproved_lift",
+    );
+  return liftedMatches > 0;
 }
 
-async function writeOp(writer: Writer, op: DeltaOp, now: Date) {
-  await assertOpNotSuppressed(writer, op);
+async function writeOp(
+  writer: Writer,
+  op: DeltaOp,
+  now: Date,
+  plannedEmails: ReadonlyMap<string, string>,
+  sourceEmails: ReadonlyMap<string, string>,
+) {
+  if (await skipLiftedOp(writer, op, plannedEmails, sourceEmails)) return;
   switch (op.kind) {
     case "user_create":
       return createUser(writer, op, now);
@@ -644,6 +877,7 @@ export interface BatchTiming {
 
 export interface ApplyOptions {
   readonly batchSize: number;
+  readonly sourceEmailsByRailsId: ReadonlyMap<string, string>;
   readonly undoRows?: readonly UndoRow[];
   /** Called after each committed batch, before the cursor is saved. */
   readonly onBatch?: (timing: BatchTiming) => void;
@@ -655,9 +889,15 @@ export interface ApplyOptions {
 }
 
 /** Run one batch's writes in order inside its transaction. */
-function writeInOrder(writer: Writer, batch: readonly DeltaOp[], now: Date) {
+function writeInOrder(
+  writer: Writer,
+  batch: readonly DeltaOp[],
+  now: Date,
+  plannedEmails: ReadonlyMap<string, string>,
+  sourceEmails: ReadonlyMap<string, string>,
+) {
   return batch.reduce<Promise<void>>(
-    (previous, op) => previous.then(() => writeOp(writer, op, now)),
+    (previous, op) => previous.then(() => writeOp(writer, op, now, plannedEmails, sourceEmails)),
     Promise.resolve(),
   );
 }
@@ -667,6 +907,7 @@ async function applyBatches(
   batches: readonly (readonly DeltaOp[])[],
   cursor: ApplyCursor,
   options: ApplyOptions,
+  plannedEmails: ReadonlyMap<string, string>,
   done = 0,
 ): Promise<ApplyCursor> {
   const batch = batches[done];
@@ -682,7 +923,7 @@ async function applyBatches(
       (row) => journal.find((saved) => saved.table === row.table && saved.id === row.id) ?? row,
     );
     await checkUndoBaseline(transaction, previous);
-    await writeInOrder(transaction, batch, now);
+    await writeInOrder(transaction, batch, now, plannedEmails, options.sourceEmailsByRailsId);
     const stamped = await stampUndo(transaction, previous);
     journal = [
       ...journal.filter(
@@ -711,7 +952,7 @@ async function applyBatches(
     updatedAt: now.toISOString(),
   };
   await options.saveCursor(next);
-  return applyBatches(db, batches, next, options, done + 1);
+  return applyBatches(db, batches, next, options, plannedEmails, done + 1);
 }
 
 /**
@@ -733,6 +974,15 @@ export async function applyDeltaOps(
     chunks(pending, Math.max(1, options.batchSize)),
     cursor,
     options,
+    new Map(
+      ops.flatMap<readonly [string, string]>((op) =>
+        op.kind === "user_create"
+          ? [[op.user.id, op.user.email]]
+          : op.kind === "user_email_update"
+            ? [[op.userId, op.email]]
+            : [],
+      ),
+    ),
   );
   if (pending.length > 0 || result.complete) return result;
   const finished = { ...result, complete: true, updatedAt: options.now().toISOString() };

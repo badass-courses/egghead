@@ -41,6 +41,7 @@ vi.mock("mysql2/promise", () => {
 vi.mock("./server/auth", () => ({ GET: mocks.authGet, POST: mocks.authPost }));
 vi.mock("./db/adapter", () => ({
   getCourseBuilderAdapter: () => mocks,
+  getSignInCourseBuilderAdapter: () => mocks,
   getAuthCourseBuilderAdapter: () => mocks,
   getEggheadDatabase: () => ({
     select: () => ({ from: () => ({ where: () => ({ limit: mocks.suppressionLookup }) }) }),

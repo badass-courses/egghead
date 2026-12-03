@@ -430,7 +430,7 @@ export function backingGrant(
   };
 }
 
-export function novemberExportLines() {
+export function novemberExportLines(options: { erasureSharedMember?: boolean } = {}) {
   const users = [
     railsUser("101"),
     railsUser("103"),
@@ -452,9 +452,19 @@ export function novemberExportLines() {
   const roleGrants = [{ kind: "role_grant", railsUserId: "108", roleName: "lifetime_subscriber" }];
   const basicGrants = [{ kind: "basic_grant", railsUserId: "114" }];
   const subscriptions = [
-    subscription("9001", "7001", "active", 1, "2026-12-31T00:00:00Z", [
-      member("8001", "101", { member: true, owner: true }),
-    ]),
+    subscription(
+      "9001",
+      "7001",
+      "active",
+      options.erasureSharedMember ? 2 : 1,
+      "2026-12-31T00:00:00Z",
+      [
+        member("8001", "101", { member: true, owner: true }),
+        ...(options.erasureSharedMember
+          ? [member("8099", "103", { member: true, owner: false })]
+          : []),
+      ],
+    ),
     subscription("9003", "7003", "active", 1, "2026-12-15T00:00:00Z", [
       member("8003", "103", { member: true, owner: true }),
     ]),
@@ -466,9 +476,19 @@ export function novemberExportLines() {
     subscription("9010", "7010", "past_due", 1, "2026-08-01T00:00:00Z", [
       member("8010", "110", { member: true, owner: false }),
     ]),
-    subscription("9011", "7001", "active", 1, "2026-12-31T00:00:00Z", [
-      member("8001", "101", { member: true, owner: true }),
-    ]),
+    subscription(
+      "9011",
+      "7001",
+      "active",
+      options.erasureSharedMember ? 2 : 1,
+      "2026-12-31T00:00:00Z",
+      [
+        member("8001", "101", { member: true, owner: true }),
+        ...(options.erasureSharedMember
+          ? [member("8099", "103", { member: true, owner: false })]
+          : []),
+      ],
+    ),
     subscription("9014", "7014", "trialing", 1, "2026-12-01T00:00:00Z", [
       member(null, "115", { member: true, owner: false }),
     ]),

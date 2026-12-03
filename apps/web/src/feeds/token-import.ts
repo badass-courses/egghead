@@ -8,8 +8,11 @@
 // exactly as stored, with no case folding.
 
 import { createHash } from "node:crypto";
+import { z } from "zod";
 
-export const LEGACY_FEED_TOKEN_EXPORT_HEADER = "rails_user_id,token_sha256,email_sha256,email_hmac";
+export const LEGACY_FEED_TOKEN_EXPORT_HEADER =
+  "rails_user_id,token_sha256,email_sha256,email_hmac,source_user_created_at";
+const LEGACY_FEED_TOKEN_EXPORT_HEADER_V3 = "rails_user_id,token_sha256,email_sha256,email_hmac";
 const LEGACY_FEED_TOKEN_EXPORT_HEADER_V2 = "rails_user_id,token_sha256,email_sha256";
 /** Round-1 exports had no email column; they still parse (no email hash stored). */
 const LEGACY_FEED_TOKEN_EXPORT_HEADER_V1 = "rails_user_id,token_sha256";
@@ -64,19 +67,24 @@ export type LegacyFeedTokenExportRow = {
   emailSha256: string | null;
   /** Required for import; old exports parse for diagnostics but cannot sync. */
   emailHmac: string | null;
+  /** Original Rails User row creation, not token rotation/update/export time. */
+  sourceCreatedAt?: string | null;
 };
 
 export type LegacyFeedTokenParseResult = {
-  /** Require the current four-column header independently of any data rows. */
+  /** Require a source-HMAC header independently of any data rows. Older
+   * four-column proofs remain valid, but cannot prove post-lift creation. */
   sourceHmacHeader: boolean;
   /** Source proof is checked on all rows before other validation can reject them. */
   sourceHmacInvalidLines: number[];
+  sourceCreationInvalidLines?: number[];
   rows: LegacyFeedTokenExportRow[];
   rejected: Array<{ line: number; reason: string }>;
 };
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const RAILS_ID = /^[1-9]\d*$/;
+const sourceCreation = z.iso.datetime({ offset: true });
 
 function rejectionReason(input: {
   railsUserId: string;
@@ -102,9 +110,11 @@ export function parseLegacyFeedTokenExport(csv: string): LegacyFeedTokenParseRes
   const rows: LegacyFeedTokenExportRow[] = [];
   const rejected: LegacyFeedTokenParseResult["rejected"] = [];
   const sourceHmacInvalidLines: number[] = [];
+  const sourceCreationInvalidLines: number[] = [];
   const seenUsers = new Set<string>();
   const seenHashes = new Set<string>();
   const lines = csv.split(/\r?\n/);
+  const sourceCreationHeader = lines[0]?.trim().toLowerCase() === LEGACY_FEED_TOKEN_EXPORT_HEADER;
 
   for (const [index, rawLine] of lines.entries()) {
     const line = rawLine.trim();
@@ -113,15 +123,20 @@ export function parseLegacyFeedTokenExport(csv: string): LegacyFeedTokenParseRes
     if (
       index === 0 &&
       (header === LEGACY_FEED_TOKEN_EXPORT_HEADER ||
+        header === LEGACY_FEED_TOKEN_EXPORT_HEADER_V3 ||
         header === LEGACY_FEED_TOKEN_EXPORT_HEADER_V2 ||
         header === LEGACY_FEED_TOKEN_EXPORT_HEADER_V1)
     ) {
       continue;
     }
 
-    const [railsUserId = "", rawHash = "", rawEmailHash = "", rawEmailHmac = "", ...extra] = line
+    const [railsUserId = "", rawHash = "", rawEmailHash = "", rawEmailHmac = "", ...tail] = line
       .split(",")
       .map((cell) => cell.trim());
+    const rawCreatedAt = sourceCreationHeader ? (tail[0] ?? "") : "";
+    const extra = sourceCreationHeader ? tail.slice(1) : tail;
+    if (rawCreatedAt && !sourceCreation.safeParse(rawCreatedAt).success)
+      sourceCreationInvalidLines.push(index + 1);
     const tokenSha256 = rawHash.toLowerCase();
     const emailSha256 = rawEmailHash.toLowerCase();
     const emailHmac = rawEmailHmac.toLowerCase();
@@ -150,12 +165,17 @@ export function parseLegacyFeedTokenExport(csv: string): LegacyFeedTokenParseRes
       tokenSha256,
       emailSha256: emailSha256 || null,
       emailHmac: emailHmac || null,
+      ...(rawCreatedAt ? { sourceCreatedAt: rawCreatedAt } : {}),
     });
   }
 
   return {
-    sourceHmacHeader: lines[0]?.trim().toLowerCase() === LEGACY_FEED_TOKEN_EXPORT_HEADER,
+    sourceHmacHeader: [
+      LEGACY_FEED_TOKEN_EXPORT_HEADER,
+      LEGACY_FEED_TOKEN_EXPORT_HEADER_V3,
+    ].includes(lines[0]?.trim().toLowerCase() ?? ""),
     sourceHmacInvalidLines,
+    ...(sourceCreationInvalidLines.length ? { sourceCreationInvalidLines } : {}),
     rows,
     rejected,
   };

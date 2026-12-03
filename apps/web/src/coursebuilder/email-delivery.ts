@@ -1,10 +1,12 @@
-import type { SuppressionCheck } from "@egghead/core/erasure-suppression";
+import { emailLogFields, type SuppressionCheck } from "@egghead/core/erasure-suppression";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { getEnv } from "../env";
 import { isReadOnlyBeta } from "../runtime";
 import { isAuthEnabled, isBetaAuthEnabled, requireBetaAuthSuppressionKey } from "./auth-capability";
 
 const POSTMARK_EMAIL_ENDPOINT = "https://api.postmarkapp.com/email";
+const marketingCheck = runtimeSuppressionCheck("marketing");
+const requestedLinkCheck = runtimeSuppressionCheck("send");
 
 export type OutboundEmail = {
   from: string;
@@ -26,45 +28,37 @@ export function isEmailDeliveryEnabled(rawValue?: string) {
   return rawValue?.trim().toLowerCase() === "true";
 }
 
-export function formatSuppressedEmail(email: OutboundEmail) {
-  return [
-    "",
-    "^^^^^^^^^^^^^^^^ EMAIL DELIVERY SUPPRESSED ^^^^^^^^^^^^^^^^",
-    `From: ${email.from}`,
-    `To: ${email.to}`,
-    `Subject: ${email.subject}`,
-    "",
-    email.text,
-    "^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
-    "",
-  ].join("\n");
+export async function formatSuppressedEmail(email: OutboundEmail) {
+  return JSON.stringify({
+    event: "EMAIL DELIVERY SUPPRESSED",
+    ...(await emailLogFields(email.to, getEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"))),
+  });
 }
 
-export function formatMagicSignInLink(url: string) {
-  return [
-    "",
-    "^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
-    "",
-    "                    MAGIC SIGN-IN LINK",
-    "",
-    url,
-    "",
-    "^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
-    "",
-  ].join("\n");
+export async function formatMagicSignInLink(url: string) {
+  const email = new URL(url).searchParams.get("email") ?? "";
+  return JSON.stringify({
+    event: "MAGIC SIGN-IN LINK",
+    ...(await emailLogFields(email, getEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"))),
+  });
 }
 
 export async function sendEmail(email: OutboundEmail, options: SendEmailOptions) {
   if (isReadOnlyBeta()) return { status: "disabled" } as const;
-  return deliverEmail(email, options);
+  // Callers may impose more restrictions, never replace the ledger/key fence.
+  const isSuppressed: SuppressionCheck = async (recipient) =>
+    (await marketingCheck(recipient)) || (await options.isSuppressed?.(recipient)) === true;
+  return deliverEmail(email, { ...options, isSuppressed });
 }
 
 /** Only the sign-in provider uses this boundary; general beta mail stays disabled. */
 export async function sendSignInEmail(email: OutboundEmail, options: SendEmailOptions) {
   if (!isAuthEnabled()) return { status: "disabled" } as const;
   requireBetaAuthSuppressionKey();
-  if (isBetaAuthEnabled() && !isEmailDeliveryEnabled(getEnv("SEND_EMAILS"))) {
-    return { status: "disabled" } as const;
+  if (isBetaAuthEnabled()) {
+    if (!isEmailDeliveryEnabled(getEnv("SEND_EMAILS"))) return { status: "disabled" } as const;
+    // Opted-in beta does not inherit standard-mode lift or own-form permission.
+    if (await marketingCheck(email.to)) return { status: "erased" } as const;
   }
   return deliverEmail(email, options);
 }
@@ -76,7 +70,7 @@ async function deliverEmail(
     deliveryEnabled = isEmailDeliveryEnabled(getEnv("SEND_EMAILS")),
     fetchEmail = fetch,
     log = console.info,
-    isSuppressed = runtimeSuppressionCheck("send"),
+    isSuppressed = requestedLinkCheck,
   }: SendEmailOptions,
 ) {
   if (await isSuppressed(email.to)) {
@@ -85,7 +79,7 @@ async function deliverEmail(
   }
 
   if (!deliveryEnabled) {
-    log(formatSuppressedEmail(email));
+    log(await formatSuppressedEmail(email));
     return { status: "suppressed" } as const;
   }
 

@@ -1,10 +1,11 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import {
+  createSuppressionCheck,
   isImportIdentitySuppressed,
   normalizeSuppressionEmail,
+  suppressionSnapshotContains,
   type SuppressionCheck,
 } from "@egghead/core/erasure-suppression";
-import { runtimeSuppressionCheck } from "../apps/web/src/access/erasure-suppression";
 
 // Orchestration shared by the access-delta CLI and its tests: read CourseBuilder,
 // compute the plan, simulate it, shadow-compare before and after, build the
@@ -21,7 +22,6 @@ import {
   emailKeyFor,
   IDENTITY_OP_KINDS,
   identityConflicts,
-  resolveIdentities,
   simulateApply,
   BARE_PRO_ACTIVE_SOURCE_TYPE,
   type BackingSourceType,
@@ -40,6 +40,7 @@ import {
 } from "../apps/web/src/access/rails-access-delta";
 import {
   planSha256,
+  isErasureHoldReviewReference,
   type ApplyCursor,
   type GateInputs,
 } from "../apps/web/src/access/rails-access-delta-plan";
@@ -59,6 +60,12 @@ import {
 } from "../apps/web/src/access/rails-access-shadow";
 
 import { subscriptionBoundaryLoss } from "../apps/web/src/access/subscription-boundary-loss";
+import {
+  accessEvidenceAfterLift,
+  type AccessImportEpochPolicy,
+} from "../apps/web/src/access/erasure-import-epoch";
+import { accessImportEpochContext } from "./access-import-epoch-run";
+import type { AccessReportPrivacy } from "./access-report-privacy";
 
 export const RECEIPT_FORMAT = "egghead-access-delta-receipt/v1";
 const SAMPLE_SIZE = 20;
@@ -70,6 +77,12 @@ const SAMPLE_SIZE = 20;
 export type DeltaPass = "full" | "identity";
 
 export interface AnalyzeOptions {
+  readonly erasureEpochPolicy?: AccessImportEpochPolicy;
+  readonly reportPrivacy?: AccessReportPrivacy;
+  readonly erasureSourceRecordsExcluded?: ReturnType<typeof accessEvidenceAfterLift>["excluded"];
+  readonly erasureOpaqueId?: (domain: string, value: string) => string;
+  readonly excludedRailsUserIds?: ReadonlySet<string>;
+  readonly excludedCbUserIds?: ReadonlySet<string>;
   readonly pass?: DeltaPass;
   readonly seatFlagRulings?: ReadonlyMap<string, SeatFlagRuling>;
   /** Default 45 days. */
@@ -134,6 +147,14 @@ export function emailMoveCollisions(
 }
 
 export interface DeltaAnalysis {
+  readonly erasureActiveRefusals: number;
+  /** Internal reporting boundary context, never serialized as executable data. */
+  readonly reportPrivacy: AccessReportPrivacy;
+  readonly erasureSourceRecordsExcluded: ReturnType<typeof accessEvidenceAfterLift>["excluded"];
+  readonly liftedErasureExclusions: {
+    readonly count: number;
+    readonly targetCount: number;
+  };
   readonly pass: DeltaPass;
   readonly snapshot: CbSnapshot;
   readonly subscriptionBoundaryLoss: ReturnType<typeof subscriptionBoundaryLoss>;
@@ -621,6 +642,16 @@ export function analyze(
 ): DeltaAnalysis {
   const pass = options.pass ?? "full";
   const planOptions = {
+    ...(options.erasureEpochPolicy === undefined
+      ? {}
+      : { erasureEpochPolicy: options.erasureEpochPolicy }),
+    ...(options.erasureOpaqueId === undefined ? {} : { erasureOpaqueId: options.erasureOpaqueId }),
+    ...(options.excludedRailsUserIds === undefined
+      ? {}
+      : { excludedRailsUserIds: options.excludedRailsUserIds }),
+    ...(options.excludedCbUserIds === undefined
+      ? {}
+      : { excludedCbUserIds: options.excludedCbUserIds }),
     ...(options.seatFlagRulings === undefined ? {} : { seatFlagRulings: options.seatFlagRulings }),
     ...(options.legacyStaleDays === undefined ? {} : { legacyStaleDays: options.legacyStaleDays }),
     ...(options.bareProActiveDays === undefined
@@ -639,11 +670,31 @@ export function analyze(
     railsUserId: holder.railsUserId,
     why: `bare pro, last sign-in ${holder.lastSignInOn ?? "never"}`,
   }));
-  const before = compareShadow(projected, snapshot, plan.identities, nowMs, extra);
+  const shadowExclusions = {
+    cbUserIds: fullPlan.erasureExcludedCbUserIds,
+    organizationIds: fullPlan.erasureHeldOrganizationIds,
+    entitlementIds: fullPlan.erasureHeldEntitlementIds,
+    membershipIds: fullPlan.erasureHeldMembershipIds,
+  };
+  const before = compareShadow(
+    projected,
+    snapshot,
+    plan.identities,
+    nowMs,
+    extra,
+    shadowExclusions,
+  );
   const simulated = simulateApply(snapshot, plan.ops, nowIso);
-  const afterIdentities = resolveIdentities(projected, simulated);
-  const after = compareShadow(projected, simulated, afterIdentities, nowMs, extra);
   const nextPlan = computeDeltaPlan(railsExport, simulated, nowMs, planOptions);
+  const afterIdentities = nextPlan.identities;
+  const after = compareShadow(
+    projected,
+    simulated,
+    afterIdentities,
+    nowMs,
+    extra,
+    shadowExclusions,
+  );
   const remainingAfterSimulation = forPass(nextPlan.ops).length;
 
   let afterIdentityPass: DeltaAnalysis["afterIdentityPass"] = null;
@@ -652,9 +703,10 @@ export function analyze(
     const fullAfter = compareShadow(
       projected,
       fullSimulated,
-      resolveIdentities(projected, fullSimulated),
+      computeDeltaPlan(railsExport, fullSimulated, nowMs, planOptions).identities,
       nowMs,
       extra,
+      shadowExclusions,
     );
     afterIdentityPass = {
       underGrantUsers: fullAfter.summary.underGrantUsers,
@@ -696,7 +748,54 @@ export function analyze(
     50,
     Math.ceil((plan.activeOwnedEntitlements + plan.activeRailsSeatFlags) * 0.01),
   );
+  const privateRailsIds = new Set([
+    ...(options.reportPrivacy?.railsUserIds ?? []),
+    ...(options.excludedRailsUserIds ?? []),
+    ...(options.erasureEpochPolicy?.byRailsUserId.keys() ?? []),
+  ]);
+  const privateCbIds = new Set([
+    ...(options.reportPrivacy?.cbUserIds ?? []),
+    ...(options.excludedCbUserIds ?? []),
+    ...(options.erasureEpochPolicy?.byCbUserId.keys() ?? []),
+  ]);
+  for (const [id, outcome] of plan.identities)
+    if (
+      privateRailsIds.has(id) &&
+      outcome.kind !== "unresolved" &&
+      outcome.kind !== "pending_identity"
+    )
+      privateCbIds.add(outcome.userId);
+  for (const user of [...snapshot.users, ...(snapshot.privacySubjects ?? [])]) {
+    if (user.legacyRailsUserId && privateRailsIds.has(user.legacyRailsUserId))
+      privateCbIds.add(user.id);
+    if (user.legacyRailsUserId && privateCbIds.has(user.id))
+      privateRailsIds.add(user.legacyRailsUserId);
+  }
+  const reference = options.reportPrivacy?.reference ?? options.erasureOpaqueId;
   return {
+    erasureActiveRefusals: 0,
+    reportPrivacy: {
+      railsUserIds: privateRailsIds,
+      cbUserIds: privateCbIds,
+      ...(reference ? { reference } : {}),
+    },
+    erasureSourceRecordsExcluded: options.erasureSourceRecordsExcluded ?? {
+      roles: 0,
+      basic: 0,
+      purchases: 0,
+      backing: 0,
+      subscriptionMemberships: 0,
+    },
+    liftedErasureExclusions: {
+      count: new Set([
+        ...(options.excludedRailsUserIds ?? []),
+        ...(options.erasureEpochPolicy?.byRailsUserId.keys() ?? []),
+      ]).size,
+      targetCount: new Set([
+        ...(options.excludedCbUserIds ?? []),
+        ...(options.erasureEpochPolicy?.byCbUserId.keys() ?? []),
+      ]).size,
+    },
     pass,
     snapshot,
     plan,
@@ -737,7 +836,56 @@ export async function analyzeDatabase(
   readOptions: SnapshotReadOptions = DEFAULT_READ_OPTIONS,
   options: AnalyzeOptions = {},
 ) {
-  return analyze(railsExport, await readCbSnapshot(db, railsExport, readOptions), nowMs, options);
+  const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+  if (!key) throw new Error("Erasure suppression key missing; access analysis refused");
+  const snapshot = await readCbSnapshot(db, railsExport, readOptions);
+  const { erasureSuppression, suppressionLiftUtc } =
+    await import("../apps/web/src/db/erasure-suppression");
+  const rows = await db
+    .select({ hmac: erasureSuppression.hmac, liftedAt: suppressionLiftUtc })
+    .from(erasureSuppression);
+  const reference = (domain: string, value: string) =>
+    createHmac("sha256", key)
+      .update("egghead-erasure-review/v1\0")
+      .update(domain)
+      .update("\0")
+      .update(value)
+      .digest("hex")
+      .slice(0, 24);
+  const context = await accessImportEpochContext({
+    key,
+    rows,
+    source: railsExport,
+    snapshot,
+    reference,
+  });
+  const evidence = accessEvidenceAfterLift(railsExport, context.policy);
+  const analysis = analyze(evidence.projected, snapshot, nowMs, {
+    ...options,
+    erasureEpochPolicy: context.policy,
+    erasureSourceRecordsExcluded: evidence.excluded,
+    reportPrivacy: {
+      railsUserIds: new Set([
+        ...(options.reportPrivacy?.railsUserIds ?? []),
+        ...context.reportPrivacy.railsUserIds,
+      ]),
+      cbUserIds: new Set([
+        ...(options.reportPrivacy?.cbUserIds ?? []),
+        ...context.reportPrivacy.cbUserIds,
+      ]),
+      reference,
+    },
+    // Domain-separated keyed references, never raw ids/suffixes or key bytes.
+    erasureOpaqueId: reference,
+  });
+  const scope = accessWriteEmails(railsExport, snapshot, analysis.plan.ops);
+  const check = createSuppressionCheck({
+    purpose: "identity",
+    key: () => key,
+    contains: suppressionSnapshotContains(rows, "identity"),
+  });
+  const refused = await Promise.all(scope.map((email) => check(email)));
+  return { ...analysis, erasureActiveRefusals: refused.filter(Boolean).length };
 }
 
 /**
@@ -1022,6 +1170,8 @@ export function defaultGateInputs(overrides: Partial<GateInputs> = {}): GateInpu
     {
       allowLargeRevoke: false,
       acceptBarePro: null,
+      acceptErasureOrgHolds: null,
+      erasureHoldReview: null,
       acceptStaleLegacy: null,
       acceptStaleManaged: null,
       acceptOrphanGrants: null,
@@ -1121,6 +1271,32 @@ export function buildReceipt(
   };
 
   const failures: string[] = [];
+  if (analysis.erasureActiveRefusals > 0)
+    failures.push(
+      `erasure_active_tombstone: ${analysis.erasureActiveRefusals} in-scope identities refuse before writes`,
+    );
+  const heldCount = plan.erasureOrgHolds.heldRevocations.count;
+  const hasErasureHolds = plan.erasureOrgHolds.count > 0 || heldCount > 0;
+  const scopeAccepted = gate.acceptErasureOrgHolds === plan.erasureOrgHolds.scopeSha256;
+  const holdReviewed = scopeAccepted && isErasureHoldReviewReference(gate.erasureHoldReview);
+  if (heldCount > 0 && !scopeAccepted) {
+    failures.push(
+      `erasure_held_revocations: ${heldCount} removals/scope updates held; inspect the opaque list with --held-revocations-report, then review --accept-erasure-org-holds ${plan.erasureOrgHolds.scopeSha256}`,
+    );
+  }
+  if (hasErasureHolds && !isErasureHoldReviewReference(gate.erasureHoldReview)) {
+    failures.push(
+      "erasure_hold_review: unchanged held access can outlive its source; require --erasure-hold-review ratking:<decision-id> or sha256:<review-receipt> (deferral only, never held-scope write authority)",
+    );
+  }
+  if (
+    plan.erasureOrgHolds.count > 0 &&
+    gate.acceptErasureOrgHolds !== plan.erasureOrgHolds.scopeSha256
+  ) {
+    failures.push(
+      `erasure_org_holds: ${plan.erasureOrgHolds.count} shared organizations held; ${plan.erasureOrgHolds.cleanMembersDeferred} non-erased members deferred; review then pass --accept-erasure-org-holds ${plan.erasureOrgHolds.scopeSha256}`,
+    );
+  }
   if (analysis.remainingAfterSimulation > 0) {
     failures.push(
       `plan does not converge: ${analysis.remainingAfterSimulation} ops remain after simulation`,
@@ -1247,8 +1423,29 @@ export function buildReceipt(
     }
   }
 
+  const completionState =
+    failures.length > 0
+      ? "blocked"
+      : plan.erasurePendingIdentities.count > 0
+        ? "pending_identity"
+        : hasErasureHolds
+          ? "reviewed_erasure_deferrals"
+          : "complete";
   return {
     format: RECEIPT_FORMAT,
+    pendingIdentity: plan.erasurePendingIdentities,
+    erasureSourceRecordsExcluded: analysis.erasureSourceRecordsExcluded,
+    erasureExclusions: analysis.liftedErasureExclusions,
+    erasureOrgHolds: {
+      ...plan.erasureOrgHolds,
+      accepted: holdReviewed,
+      reviewReference: gate.erasureHoldReview,
+      decision: !hasErasureHolds
+        ? "not_required"
+        : holdReviewed
+          ? "defer_unchanged"
+          : "review_required",
+    },
     mode: context.mode,
     pass: analysis.pass,
     generatedAt: context.generatedAt,
@@ -1262,6 +1459,7 @@ export function buildReceipt(
     },
     cbSnapshot: {
       usersMatched: analysis.snapshot.users.length,
+      privacySubjectsRead: analysis.snapshot.privacySubjects?.length ?? 0,
       entitlementsRead: analysis.snapshot.entitlements.length,
       activeOwnedEntitlements: plan.activeOwnedEntitlements,
       membershipsRead: analysis.snapshot.memberships.length,
@@ -1315,7 +1513,27 @@ export function buildReceipt(
       remainingOpsAfterSimulation: analysis.remainingAfterSimulation,
     },
     largeRevoke: analysis.largeRevoke,
-    gate: { pass: failures.length === 0, failures },
+    gate: {
+      pass: failures.length === 0,
+      complete: completionState === "complete",
+      completionState,
+      pending_identity: {
+        ...plan.erasurePendingIdentities,
+        blocksCompletion: true,
+        blocksUnrelatedWrites: false,
+      },
+      failures,
+      ...(hasErasureHolds
+        ? {
+            erasure_held_revocations: {
+              count: heldCount,
+              scopeSha256: plan.erasureOrgHolds.scopeSha256,
+              accepted: holdReviewed,
+              reviewReference: gate.erasureHoldReview,
+            },
+          }
+        : {}),
+    },
   };
 }
 
@@ -1340,6 +1558,69 @@ export interface ApplyRunOptions {
  * not turn an unrelated held member into a whole-run refusal. Existing linked
  * recipients are still checked by current address in each write transaction.
  */
+export function accessWriteEmails(
+  source: RailsAccessExport,
+  snapshot: CbSnapshot,
+  ops: readonly DeltaOp[],
+): string[] {
+  const ids = new Set<string>();
+  const organizations = new Set<string>();
+  const railsIds = new Set<string>();
+  const emails = new Set<string>();
+  const fields = (metadata: Record<string, unknown> | null | undefined) => {
+    const id = metadata?.["legacyRailsUserId"] ?? metadata?.["railsUserId"];
+    if (typeof id === "string") railsIds.add(id);
+  };
+  for (const op of ops) {
+    if ("railsUserId" in op) railsIds.add(op.railsUserId);
+    if ("userId" in op && op.userId) ids.add(op.userId);
+    if (op.kind === "user_create") {
+      ids.add(op.user.id);
+      emails.add(op.user.email);
+    }
+    if (op.kind === "user_email_update") {
+      emails.add(op.email);
+      emails.add(op.previousEmail);
+    }
+    if ("organization" in op) organizations.add(op.organization.id);
+    const membership =
+      "membership" in op
+        ? op.membership
+        : "membershipId" in op
+          ? snapshot.memberships.find((row) => row.id === op.membershipId)
+          : undefined;
+    const entitlement =
+      "entitlement" in op
+        ? op.entitlement
+        : "entitlementId" in op
+          ? snapshot.entitlements.find((row) => row.id === op.entitlementId)
+          : undefined;
+    if (membership) {
+      if (membership.userId) ids.add(membership.userId);
+      if (membership.organizationId) organizations.add(membership.organizationId);
+      fields(membership.fields);
+    }
+    if (entitlement) {
+      if (entitlement.userId) ids.add(entitlement.userId);
+      if (entitlement.organizationId) organizations.add(entitlement.organizationId);
+      fields(entitlement.metadata);
+    }
+  }
+  for (const member of snapshot.memberships)
+    if (member.organizationId && organizations.has(member.organizationId)) {
+      if (member.userId) ids.add(member.userId);
+      fields(member.fields);
+    }
+  for (const user of [...snapshot.users, ...(snapshot.privacySubjects ?? [])])
+    if (ids.has(user.id)) {
+      emails.add(user.email);
+      if (user.legacyRailsUserId) railsIds.add(user.legacyRailsUserId);
+    }
+  for (const user of source.users)
+    if (railsIds.has(user.railsUserId) && user.email) emails.add(user.email);
+  return [...emails];
+}
+
 export async function assertAccessSourceNotSuppressed(input: {
   emails: readonly (string | null)[];
   check: SuppressionCheck;
@@ -1366,13 +1647,33 @@ export async function applyAndVerify(
   cursor: ApplyCursor,
   options: ApplyRunOptions,
 ) {
-  // Refuse the reviewed run, rather than silently omit dependent grants or alter its signed plan.
+  const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+  if (!key) throw new Error("Erasure suppression key missing; access import refused before writes");
+  const target = await readCbSnapshot(db, railsExport, options.readOptions ?? DEFAULT_READ_OPTIONS);
+  const { erasureSuppression, suppressionLiftUtc } =
+    await import("../apps/web/src/db/erasure-suppression");
+  const tombstones = await db
+    .select({ hmac: erasureSuppression.hmac, liftedAt: suppressionLiftUtc })
+    .from(erasureSuppression);
+  const preflight = createSuppressionCheck({
+    purpose: "identity",
+    key: () => key,
+    contains: suppressionSnapshotContains(tombstones, "identity"),
+  });
   await assertAccessSourceNotSuppressed({
-    emails: railsExport.users.map((user) => user.email),
-    check: runtimeSuppressionCheck("import"),
+    emails: accessWriteEmails(railsExport, target, ops),
+    // One run-owned preflight snapshot, not one SQL read per source/target
+    // address. Active tombstones in this write scope refuse the run. Each
+    // actual write keeps its separate, fresh transactional privacy check.
+    check: preflight,
   });
   const batchTimings: BatchTiming[] = [];
   const finalCursor = await applyDeltaOps(db, ops, cursor, {
+    sourceEmailsByRailsId: new Map(
+      railsExport.users.flatMap((user) =>
+        user.email ? [[user.railsUserId, user.email] as const] : [],
+      ),
+    ),
     batchSize: options.batchSize,
     ...(options.undoRows ? { undoRows: options.undoRows } : {}),
     ...(options.maxBatches === undefined ? {} : { maxBatches: options.maxBatches }),

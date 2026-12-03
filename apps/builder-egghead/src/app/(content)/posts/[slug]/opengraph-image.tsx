@@ -1,5 +1,5 @@
 import { ImageResponse } from 'next/og'
-import { db } from '@/db'
+import { db } from '@/db/connection'
 import { contentResource } from '@/db/schema'
 import { and, eq, or, sql } from 'drizzle-orm'
 
