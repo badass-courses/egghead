@@ -22,9 +22,10 @@ void test(
     const options = mysqlConnectionOptionsFromUrl(url.toString());
     assert.equal(options.timezone, "Z");
     const db = await mysql.createConnection(options);
+    const previousKey = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
     try {
-      const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
-      assert.ok(key);
+      const key = "synthetic-pacific-lift-fixture-key";
+      process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] = key;
       await db.query("SET time_zone = '-08:00'");
       await db.query(
         "CREATE TEMPORARY TABLE egghead_ErasureSuppression (hmac varchar(64), liftedAt timestamp(3) NULL)",
@@ -71,6 +72,8 @@ void test(
         }),
       );
     } finally {
+      if (previousKey === undefined) delete process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+      else process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] = previousKey;
       await db.end();
       if (previous === undefined) delete process.env["TZ"];
       else process.env["TZ"] = previous;
