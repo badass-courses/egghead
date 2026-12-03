@@ -148,6 +148,66 @@ export async function suppressionHmac(email: string, key: string): Promise<strin
   return digestEmail(email, importHmacKey(key));
 }
 
+/** Log correlation uses the same Rails suppression digest, never the address.
+ * Missing configuration emits only a label, not a weak/unkeyed substitute. */
+export async function emailLogFields(email: string, key?: string) {
+  return key && normalizeSuppressionEmail(email)
+    ? { email_hmac: await suppressionHmac(email, key) }
+    : { email_unkeyed: true as const };
+}
+
+/** Explicit log-boundary sanitizer, never a global console hook. Event names
+ * stay outside this payload. Errors lose stacks/driver metadata; nested values
+ * cannot smuggle addresses through validation errors or deletion receipts. */
+export async function redactEmailLog(value: unknown, key?: string, depth = 0): Promise<unknown> {
+  if (depth > 6) return "[omitted]";
+  if (typeof value === "string") {
+    const addresses = [...new Set(value.match(/[^\s<>"'(),;:=/?&]+@[^\s<>"'(),;:=/?&]+/gu) ?? [])];
+    const replacements = await Promise.all(
+      addresses.map(
+        async (email) =>
+          [
+            email,
+            key ? `email_hmac:${await suppressionHmac(email, key)}` : "email_unkeyed",
+          ] as const,
+      ),
+    );
+    return replacements
+      .reduce((text, [email, replacement]) => text.replaceAll(email, replacement), value)
+      .replace(/https?:\/\/[^\s<>"']+/gu, "[redacted_url]");
+  }
+  if (value instanceof Error)
+    return { name: value.name, message: await redactEmailLog(value.message, key, depth + 1) };
+  if (Array.isArray(value))
+    return Promise.all(value.map((item) => redactEmailLog(item, key, depth + 1)));
+  if (value && typeof value === "object")
+    return Object.fromEntries(
+      await Promise.all(
+        Object.entries(value).map(async ([name, item]) => [
+          String(await redactEmailLog(name, key, depth + 1)),
+          /token|secret|password|authorization|cookie|^(?:text|html|body|url|link|stack)$/iu.test(
+            name,
+          )
+            ? "[redacted]"
+            : await redactEmailLog(item, key, depth + 1),
+        ]),
+      ),
+    );
+  return value;
+}
+
+export function createEmailSafeLogger(
+  key: () => string | undefined,
+  output: Pick<Console, "error" | "warn" | "debug"> = console,
+) {
+  const safe =
+    (level: "error" | "warn" | "debug") =>
+    async (...values: unknown[]) => {
+      output[level](...(await Promise.all(values.map((value) => redactEmailLog(value, key())))));
+    };
+  return { error: safe("error"), warn: safe("warn"), debug: safe("debug") };
+}
+
 /** Pure membership predicate. Neither the key nor the email leaves this function. */
 export async function isSuppressedEmail(
   email: string,
@@ -163,6 +223,8 @@ export async function isSuppressedEmail(
  */
 export function createSuppressionCheck(input: {
   purpose: SuppressionPurpose;
+  /** Only a run-owned batch may retain normalized addresses between checks. */
+  digestCache?: "batch";
   key: () => string | undefined;
   contains: (hmac: string, sourceCreatedAt?: SourceRecordCreatedAt) => Promise<boolean>;
   warn?: (message: string) => void;
@@ -194,7 +256,7 @@ export function createSuppressionCheck(input: {
       importDigests.clear();
     }
     let digest: Promise<string>;
-    if (input.purpose === "import") {
+    if (input.purpose === "import" && input.digestCache === "batch") {
       const normalized = normalizeSuppressionEmail(email);
       const existing = importDigests.get(normalized);
       digest = existing ?? digestEmail(email, cachedKey.imported);

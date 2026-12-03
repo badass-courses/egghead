@@ -73,7 +73,7 @@ export function createPostmarkEmailProvider(
       { from, to: identifier, subject: EGGHEAD_SIGN_IN_SUBJECT, text: textBody, html: htmlBody },
       { apiKey, isSuppressed: check },
     );
-    if (result.status === "suppressed") console.info(formatMagicSignInLink(url));
+    if (result.status === "suppressed") console.info(await formatMagicSignInLink(url));
   };
   return PostmarkProvider({
     apiKey: apiKey ?? SUPPRESSED_EMAIL_API_KEY,

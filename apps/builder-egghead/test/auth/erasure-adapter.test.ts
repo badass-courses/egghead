@@ -156,7 +156,17 @@ beforeAll(async () => {
 		}
 		if (sql.includes('from `egghead_ErasureSuppression`'))
 			return {
-				rows: driver.lifted && sql.includes('is null') ? [] : [[digest]],
+				rows:
+					driver.lifted && sql.includes('is null')
+						? []
+						: [
+								[
+									digest,
+									driver.lifted
+										? new Date('2026-11-01T00:00:00Z').getTime() / 1000
+										: null,
+								],
+							],
 				rowsAffected: 0,
 				insertId: '0',
 			}
@@ -612,12 +622,12 @@ it.skipIf(!rawUrl)(
 		expect(driver.queries.every((sql) => sql.startsWith('select '))).toBe(true)
 	},
 )
-it.skipIf(!rawUrl).each(['lifted', 'missing-key'])(
+it.skipIf(!rawUrl).each(['lifted', 'missing-key', 'erased-after-send'])(
 	'full builder Auth.js SMTP request, token, verified click and session: %s',
 	async (mode) => {
 		const native = connection
 		if (!native) throw new Error('Native fixture required')
-		if (mode === 'lifted') await lift()
+		if (mode !== 'missing-key') await lift()
 		else vi.stubEnv('EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY', undefined)
 		vi.spyOn(console, 'warn').mockImplementation(() => {})
 		const { requestedSignInAdapter } = await import('@/db')
@@ -660,9 +670,19 @@ it.skipIf(!rawUrl).each(['lifted', 'missing-key'])(
 		expect(driver.smtp.length).toBe(1)
 		const text = driver.smtp[0]
 		if (!text) throw new Error('No synthetic SMTP response')
-		expect(
-			(await consumeEmailLink(config, linkFromText(text), base)) === EMAIL,
-		).toBe(true)
+		if (mode === 'erased-after-send')
+			await native.execute(
+				'UPDATE egghead_ErasureSuppression SET liftedAt = NULL WHERE hmac = ?',
+				[digest],
+			)
+		if (mode === 'erased-after-send')
+			await expect(
+				consumeEmailLink(config, linkFromText(text), base),
+			).rejects.toThrow('did not establish a synthetic session')
+		else
+			expect(await consumeEmailLink(config, linkFromText(text), base)).toBe(
+				EMAIL,
+			)
 		expect(await countUsers()).toBe(before)
 		if (mode === 'missing-key') {
 			driver.smtp.length = 0

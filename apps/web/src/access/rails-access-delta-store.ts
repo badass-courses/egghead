@@ -11,7 +11,7 @@ import {
   isImportIdentitySuppressed,
   type SourceRecordCreatedAt,
 } from "@egghead/core/erasure-suppression";
-import { erasureSuppression } from "../db/erasure-suppression";
+import { erasureSuppression, suppressionLiftUtc } from "../db/erasure-suppression";
 import type { getEggheadDatabase } from "../db/adapter";
 import { entitlements, organization, organizationMemberships, users } from "../db/schema";
 import {
@@ -549,7 +549,7 @@ async function skipLiftedOp(
     key: () => process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
     contains: async (hmac, sourceCreatedAt) => {
       const rows = await writer
-        .select({ hmac: erasureSuppression.hmac, liftedAt: erasureSuppression.liftedAt })
+        .select({ hmac: erasureSuppression.hmac, liftedAt: suppressionLiftUtc })
         .from(erasureSuppression)
         .where(eq(erasureSuppression.hmac, hmac))
         .limit(1);

@@ -87,7 +87,10 @@ async function claimAnonymousProgressOnSignIn(userId: string) {
 const adapter = createAuthJsAdapter(getSignInCourseBuilderAdapter());
 const readOnlyBeta = isReadOnlyBeta();
 const betaAuth = isBetaAuthEnabled();
+import { privacyLogger } from "./privacy-logger";
+
 const checkSuppression = runtimeSuppressionCheck("marketing");
+const checkVerifiedEmailSuppression = runtimeSuppressionCheck("send");
 const resolvedAuthConfig = createAuthConfig({
   adapter: betaAuth
     ? getBetaAuthStorage()
@@ -105,7 +108,12 @@ const resolvedAuthConfig = createAuthConfig({
       requireBetaAuthSuppressionKey();
       return !(await checkSuppression(email ?? ""));
     }
-    if (process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]) return true;
+    if (process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"])
+      return (
+        accountType !== "email" ||
+        context?.verificationRequest === true ||
+        !(await checkVerifiedEmailSuppression(email ?? ""))
+      );
     if (accountType === "email") {
       // The request is publicly indistinguishable for unknown/refused accounts.
       // The named token + provider facade makes it non-delivering, not a new
@@ -135,15 +143,5 @@ const resolvedAuthConfig = createAuthConfig({
 
 export const authConfig = {
   ...resolvedAuthConfig,
-  ...(betaAuth
-    ? {
-        // Auth.js defaults include Error causes and adapter arguments. A failed
-        // beta sign-in must not log credentials, link tokens or private mailboxes.
-        logger: {
-          error: () => console.error("[auth] Beta authentication failed"),
-          warn: () => console.warn("[auth] Beta authentication warning"),
-          debug: () => undefined,
-        },
-      }
-    : {}),
+  logger: privacyLogger,
 } satisfies NextAuthConfig;

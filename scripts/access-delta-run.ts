@@ -839,9 +839,10 @@ export async function analyzeDatabase(
   const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
   if (!key) throw new Error("Erasure suppression key missing; access analysis refused");
   const snapshot = await readCbSnapshot(db, railsExport, readOptions);
-  const { erasureSuppression } = await import("../apps/web/src/db/erasure-suppression");
+  const { erasureSuppression, suppressionLiftUtc } =
+    await import("../apps/web/src/db/erasure-suppression");
   const rows = await db
-    .select({ hmac: erasureSuppression.hmac, liftedAt: erasureSuppression.liftedAt })
+    .select({ hmac: erasureSuppression.hmac, liftedAt: suppressionLiftUtc })
     .from(erasureSuppression);
   const reference = (domain: string, value: string) =>
     createHmac("sha256", key)
@@ -1649,9 +1650,10 @@ export async function applyAndVerify(
   const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
   if (!key) throw new Error("Erasure suppression key missing; access import refused before writes");
   const target = await readCbSnapshot(db, railsExport, options.readOptions ?? DEFAULT_READ_OPTIONS);
-  const { erasureSuppression } = await import("../apps/web/src/db/erasure-suppression");
+  const { erasureSuppression, suppressionLiftUtc } =
+    await import("../apps/web/src/db/erasure-suppression");
   const tombstones = await db
-    .select({ hmac: erasureSuppression.hmac, liftedAt: erasureSuppression.liftedAt })
+    .select({ hmac: erasureSuppression.hmac, liftedAt: suppressionLiftUtc })
     .from(erasureSuppression);
   const preflight = createSuppressionCheck({
     purpose: "identity",

@@ -4,6 +4,34 @@ import { MySqlDialect } from 'drizzle-orm/mysql-core'
 import type { SQL } from 'drizzle-orm'
 import { suppressionHmac } from '@egghead/core/erasure-suppression'
 
+it('published SDK log ingress preserves events without raw email, bodies or link credentials', async () => {
+	const captured: unknown[][] = []
+	vi.spyOn(console, 'debug').mockImplementation((...values: unknown[]) => {
+		captured.push(values)
+	})
+	vi.spyOn(console, 'error').mockImplementation((...values: unknown[]) => {
+		captured.push(values)
+	})
+	vi.stubEnv('EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY', 'synthetic-log-key')
+	await import('@/coursebuilder/privacy-logger')
+	const { logger } = await import('@coursebuilder/utils/logger')
+	const email = 'sdk-private@example.test'
+	logger.info('adapter.user.created', { email })
+	logger.info('auth.verification.send-attempt', {
+		email,
+		url: `https://example.test/callback?token=private-token&email=${email}`,
+	})
+	logger.error(new Error(`invalid ${email}`), { event: 'user.deleted', email })
+	await expect.poll(() => captured.length).toBe(3)
+	const text = JSON.stringify(captured)
+	expect(text).not.toContain(email)
+	expect(text).not.toContain('private-token')
+	expect(text).toContain(await suppressionHmac(email, 'synthetic-log-key'))
+	expect(text).toContain('adapter.user.created')
+	expect(text).toContain('auth.verification.send-attempt')
+	expect(text).toContain('user.deleted')
+})
+
 const boundary = vi.hoisted(() => ({
 	ledger: new Map<string, { liftedAt: Date | null }>(),
 	smtp: vi.fn(async () => undefined),

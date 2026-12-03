@@ -199,13 +199,14 @@ export async function matchCbUsers(
   const byEmail = new Map<string, CbUserRow>();
 
   if (emails.length > 0) {
-    // Raw exports preserve source identity for privacy. Normalize both sides
-    // of this matching-only lookup; NO PAD collations do not ignore spaces.
+    // Parameters above are normalized in JS. Keep the indexed column plain;
+    // its ai_ci collation handles case, including Unicode, without a table scan.
+    // Raw source identity remains intact for independent privacy checks.
     const [byEmailRows] = await db.execute<CbUserRow[]>(
       `
         SELECT id, email, legacyRailsUserId
         FROM egghead_User
-        WHERE LOWER(TRIM(email)) IN (${placeholders(emails.length)})
+        WHERE email IN (${placeholders(emails.length)})
       `,
       emails,
     );

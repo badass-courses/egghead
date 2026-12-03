@@ -232,6 +232,35 @@ void test("access preflight checks NBSP and BOM identities that Ruby strip prese
     }),
   );
 });
+void test("auth, validation and deletion log payloads carry only the keyed suppression hash", async () => {
+  const { createEmailSafeLogger, emailLogFields } =
+    await import("@egghead/core/erasure-suppression");
+  const captured: unknown[][] = [];
+  const sink = (...values: unknown[]) => {
+    captured.push(values);
+  };
+  const logger = createEmailSafeLogger(() => key, { error: sink, warn: sink, debug: sink });
+  const email = "private-log-fixture@example.test";
+  await logger.error("auth_error", new Error(`invalid ${email}`));
+  await logger.warn("validation", { email, nested: { target: email, token: "synthetic-token" } });
+  await logger.debug("deletion", { user: { email } });
+  const text = JSON.stringify(captured);
+  assert.equal(text.includes(email), false);
+  assert.equal(text.includes(await suppressionHmac(email, key)), true);
+  assert.equal(text.includes("synthetic-token"), false);
+  assert.match(text, /auth_error/);
+  assert.match(text, /validation/);
+  assert.match(text, /deletion/);
+  captured.length = 0;
+  await createEmailSafeLogger(() => undefined, { error: sink, warn: sink, debug: sink }).error(
+    "auth_error",
+    { email },
+  );
+  assert.equal(JSON.stringify(captured).includes(email), false);
+  assert.match(JSON.stringify(captured), /email_unkeyed/);
+  assert.deepEqual(await emailLogFields(email), { email_unkeyed: true });
+});
+
 void test("missing key imports nothing; requested sign-in links retain the compatibility policy", async () => {
   const warnings: string[] = [];
   const input = {

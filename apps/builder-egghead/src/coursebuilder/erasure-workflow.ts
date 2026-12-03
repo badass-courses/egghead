@@ -20,20 +20,42 @@ import { z } from 'zod'
 
 export const PARKED_PAID_ORDER = ERASURE_PAID_ORDER_PARKED
 
-export function matchesErasureWorkflowId(actual: string, expected: string) {
-	return actual === expected || actual.endsWith(`-${expected}`)
+// Reviewed non-paid stock inventory from server/commerce 0.2.3. New SDK ids
+// are unknown, never inferred to be safe from an arbitrary suffix.
+export const knownNonPaidWorkflowIds = [
+	'transcript-ready-event',
+	'add-srt-mux-asset',
+	'order-transcript',
+	'remove-video-after-completed',
+	'mux-video-asset-error',
+	'mux-video-asset-ready',
+	'video-uploaded',
+	'auto-generate-post-seo-description',
+	'stripe-customer-subscription-created',
+	'stripe-customer-subscription-updated',
+	'send-post-purchase-slack',
+	'resource-chat',
+	'update-purchase-status',
+] as const
+
+export function matchesErasureWorkflowId(
+	actual: string,
+	expected: string,
+	appId: string,
+) {
+	return actual === expected || actual === `${appId}-${expected}`
 }
 
 export function parkUnprovedWorkflow(scope: PaidOrderScope): never {
 	console.error(
 		JSON.stringify({
 			event: 'support_fault',
-			code: 'erasure_workflow_parked',
+			code: 'erasure_unproved_workflow',
 			inngestRunId: scope.runId,
 			inngestEventId: scope.event.id ?? null,
 		}),
 	)
-	parkPaidOrder(scope, 'workflow_registry_unproved')
+	throw new NonRetriableError('erasure_unproved_workflow')
 }
 
 /** Assert the published inventory before filtering or wrapping it. A renamed
@@ -41,6 +63,7 @@ export function parkUnprovedWorkflow(scope: PaidOrderScope): never {
  */
 export function assertErasureWorkflowIds(
 	functions: readonly { config: { id: string } }[],
+	appId: string,
 ) {
 	const mismatches = [
 		'stripe-checkout-session-completed',
@@ -48,8 +71,9 @@ export function assertErasureWorkflowIds(
 		'send-post-purchase-email',
 	].filter(
 		(id) =>
-			functions.filter((entry) => matchesErasureWorkflowId(entry.config.id, id))
-				.length !== 1,
+			functions.filter((entry) =>
+				matchesErasureWorkflowId(entry.config.id, id, appId),
+			).length !== 1,
 	)
 	if (mismatches.length > 0) {
 		// Registration must stay live even after SDK identifier changes. Alarm
@@ -245,8 +269,7 @@ export function parkPaidOrder(
 		| 'mail_tombstone'
 		| 'missing_identity'
 		| 'erasure_sentinel_user'
-		| 'source_creation_unproved'
-		| 'workflow_registry_unproved',
+		| 'source_creation_unproved',
 	fault?: ErasureSentinelSupportFault,
 ): never {
 	// Native Stripe handlers require provenance before executing. The shared

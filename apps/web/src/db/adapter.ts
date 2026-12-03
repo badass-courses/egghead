@@ -1,3 +1,4 @@
+import "../coursebuilder/privacy-logger";
 import {
   guardRequestedVerificationToken,
   guardVerificationToken,

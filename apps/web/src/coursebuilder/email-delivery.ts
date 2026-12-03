@@ -1,4 +1,4 @@
-import type { SuppressionCheck } from "@egghead/core/erasure-suppression";
+import { emailLogFields, type SuppressionCheck } from "@egghead/core/erasure-suppression";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { getEnv } from "../env";
 import { isReadOnlyBeta } from "../runtime";
@@ -28,32 +28,19 @@ export function isEmailDeliveryEnabled(rawValue?: string) {
   return rawValue?.trim().toLowerCase() === "true";
 }
 
-export function formatSuppressedEmail(email: OutboundEmail) {
-  return [
-    "",
-    "^^^^^^^^^^^^^^^^ EMAIL DELIVERY SUPPRESSED ^^^^^^^^^^^^^^^^",
-    `From: ${email.from}`,
-    `To: ${email.to}`,
-    `Subject: ${email.subject}`,
-    "",
-    email.text,
-    "^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
-    "",
-  ].join("\n");
+export async function formatSuppressedEmail(email: OutboundEmail) {
+  return JSON.stringify({
+    event: "EMAIL DELIVERY SUPPRESSED",
+    ...(await emailLogFields(email.to, getEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"))),
+  });
 }
 
-export function formatMagicSignInLink(url: string) {
-  return [
-    "",
-    "^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
-    "",
-    "                    MAGIC SIGN-IN LINK",
-    "",
-    url,
-    "",
-    "^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
-    "",
-  ].join("\n");
+export async function formatMagicSignInLink(url: string) {
+  const email = new URL(url).searchParams.get("email") ?? "";
+  return JSON.stringify({
+    event: "MAGIC SIGN-IN LINK",
+    ...(await emailLogFields(email, getEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"))),
+  });
 }
 
 export async function sendEmail(email: OutboundEmail, options: SendEmailOptions) {
@@ -92,7 +79,7 @@ async function deliverEmail(
   }
 
   if (!deliveryEnabled) {
-    log(formatSuppressedEmail(email));
+    log(await formatSuppressedEmail(email));
     return { status: "suppressed" } as const;
   }
 

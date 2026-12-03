@@ -1,4 +1,5 @@
 import { requestedSignInAdapter } from '@/db'
+import { isSignInSuppressed } from '@/coursebuilder/erasure-suppression'
 import { existingLinkedOAuth } from '@egghead/core/erasure-identity'
 import type { NextAuthConfig } from 'next-auth'
 
@@ -36,6 +37,11 @@ export async function authorizeRequestedEmail(
 	if (!email) return false
 	// Quiet token/provider refusal preserves the public verify-request response.
 	if (verificationRequest) return true
+	if (
+		process.env['EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY'] &&
+		(await isSignInSuppressed(email))
+	)
+		return false
 	const existing = await requestedSignInAdapter.getUserByEmail(email)
 	if (!existing && !process.env['EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY']) {
 		console.warn(

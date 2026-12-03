@@ -1,3 +1,4 @@
+import { privacyLogger } from '@/coursebuilder/privacy-logger'
 import { createAuthJsAdapter } from './auth-js-adapter'
 import { authorizeBuilderSignIn } from './requested-email-sign-in'
 import { getAbility } from '@/ability'
@@ -102,6 +103,7 @@ export const authOptions: NextAuthConfig = {
 			}
 		},
 	},
+	logger: privacyLogger,
 	callbacks: {
 		// Both incoming/returned email checks and the Rails-id bridge run before registration.
 		signIn: authorizeBuilderSignIn(authorizeEgghead),

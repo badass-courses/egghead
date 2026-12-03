@@ -29,7 +29,10 @@ export function renewalEmail(recipient: RenewalRecipient): OutboundEmail {
     html: htmlTemplate.replace(greetingSlot, () => escapeHtml(firstName)),
   };
 }
-const tombstones = z.tuple([z.array(z.object({ liftedAt: z.date().nullable() })), z.unknown()]);
+const tombstones = z.tuple([
+  z.array(z.object({ liftEpoch: z.coerce.number().finite().nullable() })),
+  z.unknown(),
+]);
 
 /** Named subscription-renewal purpose: lifted alone never authorizes old subscriptions. */
 export function renewalSuppression(input: {
@@ -51,17 +54,17 @@ export function renewalSuppression(input: {
         return true;
       const hmac = await suppressionHmac(email, input.key);
       const rows = tombstones.parse(
-        await input.db.execute("SELECT liftedAt FROM egghead_ErasureSuppression WHERE hmac = ?", [
-          hmac,
-        ]),
+        await input.db.execute(
+          "SELECT UNIX_TIMESTAMP(liftedAt) AS liftEpoch FROM egghead_ErasureSuppression WHERE hmac = ?",
+          [hmac],
+        ),
       )[0];
       if (rows.length === 0) return false;
       return rows.some(
         (row) =>
-          row.liftedAt === null ||
-          !Number.isFinite(row.liftedAt.getTime()) ||
-          row.liftedAt.getTime() > now ||
-          input.subscriptionCreated * 1000 <= row.liftedAt.getTime(),
+          row.liftEpoch === null ||
+          row.liftEpoch * 1000 > now ||
+          input.subscriptionCreated <= row.liftEpoch,
       );
     } catch {
       return true;

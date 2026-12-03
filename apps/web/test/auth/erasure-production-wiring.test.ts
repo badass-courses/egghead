@@ -530,6 +530,31 @@ it.skipIf(!mysqlUrl)(
   },
 );
 
+it.skipIf(!mysqlUrl)(
+  "a verified web link issued before erasure cannot sign in after erasure",
+  async () => {
+    await liftTombstone();
+    const { authConfig } = await import("../../src/coursebuilder/auth-config");
+    const { requestEmailLink, linkFromText, consumeEmailLink } =
+      await import("./requested-email-flow");
+    const { getEggheadMysqlPool } = await import("../../src/db/local-docker");
+    await requestEmailLink(authConfig, { base: BASE, provider: "postmark", email: EMAIL });
+    const raw: unknown = fetchEmail.mock.calls[0]?.[1]?.body;
+    if (typeof raw !== "string") throw new Error("Missing synthetic mail payload");
+    const payload: unknown = JSON.parse(raw);
+    const text: unknown =
+      payload && typeof payload === "object" ? Reflect.get(payload, "TextBody") : undefined;
+    if (typeof text !== "string") throw new Error("Missing synthetic link text");
+    await getEggheadMysqlPool().execute(
+      "UPDATE egghead_ErasureSuppression SET liftedAt = NULL WHERE hmac = ?",
+      [boundary.digest],
+    );
+    await expect(consumeEmailLink(authConfig, linkFromText(text), BASE)).rejects.toThrow(
+      "did not establish a synthetic session",
+    );
+  },
+);
+
 beforeAll(async () => {
   vi.stubGlobal("AsyncLocalStorage", AsyncLocalStorage);
   for (const [key, value] of Object.entries({

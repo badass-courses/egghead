@@ -4,7 +4,10 @@ import {
 } from '@egghead/core/erasure-suppression'
 import { and, eq, isNull } from 'drizzle-orm'
 import { db } from '@/db'
-import { erasureSuppression } from '@/db/erasure-suppression'
+import {
+	erasureSuppression,
+	suppressionLiftUtc,
+} from '@/db/erasure-suppression'
 
 function recipientCheck(purpose: 'send' | 'marketing' | 'import') {
 	return createSuppressionCheck({
@@ -14,7 +17,7 @@ function recipientCheck(purpose: 'send' | 'marketing' | 'import') {
 			const rows = await db
 				.select({
 					hmac: erasureSuppression.hmac,
-					liftedAt: erasureSuppression.liftedAt,
+					liftedAt: suppressionLiftUtc,
 				})
 				.from(erasureSuppression)
 				.where(

@@ -97,12 +97,15 @@ void test("installed generic providers cannot bypass the app guard or re-registe
   const registry = source("apps/builder-egghead/src/inngest/inngest.config.ts");
   assert.match(
     registry,
-    /filter\([\s\S]*!matchesErasureWorkflowId\(config\.id,\s*['"]send-post-purchase-email['"]/,
+    /filter\([\s\S]*!matchesErasureWorkflowId\(\s*config\.id,\s*['"]send-post-purchase-email['"]/,
   );
-  assert.match(registry, /protectedInventory[\s\S]*\? handler[\s\S]*: parkUnprovedWorkflow/);
+  assert.match(registry, /knownNonPaid[\s\S]*\? handler[\s\S]*: parkUnprovedWorkflow/);
   assert.match(registry, /\bpostPurchaseEmail\b/);
   assert.match(registry, /guardPaidOrder\(handler,\s*isSuppressedPaidIdentity\)/);
-  assert.match(registry, /assertErasureWorkflowIds\(courseBuilderCoreFunctions\)/);
+  assert.match(
+    registry,
+    /assertErasureWorkflowIds\(\s*courseBuilderCoreFunctions,\s*inngest\.id,?\s*\)/,
+  );
   assert.doesNotMatch(
     source("apps/builder-egghead/src/inngest/inngest.server.ts"),
     /\bemailProvider\s*:/,
@@ -150,7 +153,7 @@ void test("the beta auth writer factory has no caller outside its storage facade
 });
 void test("imports retain original lift epochs and compare original source creation, never an active-only lookup", () => {
   const code = source("apps/web/src/access/erasure-suppression.ts");
-  assert.match(code, /SELECT hmac, DATE_FORMAT\(liftedAt/);
+  assert.match(code, /SELECT hmac, UNIX_TIMESTAMP\(liftedAt\) AS liftEpoch/);
   assert.doesNotMatch(code, /FROM egghead_ErasureSuppression WHERE liftedAt/);
   assert.match(code, /suppressionSnapshotContains/);
 });

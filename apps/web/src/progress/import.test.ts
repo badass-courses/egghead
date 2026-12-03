@@ -792,15 +792,15 @@ describe.skipIf(!testDatabaseUrl)(
       expect(byName.has("organizationMembershipId")).toBe(true);
     });
 
-    it("normalizes padded mixed-case source and stored emails for progress matching", async () => {
+    it("normalizes tab-padded mixed-case source parameters while using the stored email index", async () => {
       await db.execute("UPDATE egghead_User SET email = ? WHERE id = 'cb_epsilon'", [
-        " Epsilon@Example.TEST ",
+        "Epsilon@Example.TEST",
       ]);
       const receipt = await runProgressImport({
         db,
         apply: true,
         source: memoryRailsProgressSource([
-          railsUser(106, "  EPSILON@example.test ", [lesson(1, "lesson-a", 14)]),
+          railsUser(106, "\t EPSILON@example.test \t", [lesson(1, "lesson-a", 14)]),
         ]),
       });
       expect(receipt.users).toMatchObject({ matchedByEmail: 1, unmatchedNoCbUser: 0 });

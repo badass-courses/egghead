@@ -4,6 +4,8 @@ import mysql from "mysql2/promise";
 import { mysqlConnectionOptionsFromUrl } from "../apps/web/src/db/local-docker";
 import { entitlements, resourceProgress } from "../apps/web/src/db/schema";
 import { legacyFeedTokens } from "../apps/web/src/db/legacy-feed-tokens";
+import { mysqlSuppressionLookup } from "../apps/web/src/access/erasure-suppression";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
 
 const raw = process.env["ACCESS_DELTA_MYSQL_URL"];
 void test(
@@ -21,6 +23,28 @@ void test(
     assert.equal(options.timezone, "Z");
     const db = await mysql.createConnection(options);
     try {
+      const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+      assert.ok(key);
+      await db.query("SET time_zone = '-08:00'");
+      await db.query(
+        "CREATE TEMPORARY TABLE egghead_ErasureSuppression (hmac varchar(64), liftedAt timestamp(3) NULL)",
+      );
+      const hash = await suppressionHmac("pacific-lift@example.test", key);
+      // Local 07:45:12 is UTC 15:45:12 in this explicit Pacific-offset session.
+      await db.execute("INSERT INTO egghead_ErasureSuppression VALUES (?, ?)", [
+        hash,
+        "2026-11-01 07:45:12.123",
+      ]);
+      const lookup = mysqlSuppressionLookup(db);
+      assert.equal(
+        await lookup.check("pacific-lift@example.test", "2026-11-01T15:45:12.123Z"),
+        true,
+      );
+      assert.equal(
+        await lookup.check("pacific-lift@example.test", "2026-11-01T15:45:12.124Z"),
+        false,
+      );
+      await db.query("SET time_zone = '+00:00'");
       // Use the real schema's SQL date types, not hand-picked stand-ins. These
       // session-temporary tables never mutate app rows and disappear on close.
       await Promise.all(

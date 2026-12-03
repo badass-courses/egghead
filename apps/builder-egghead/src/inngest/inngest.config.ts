@@ -13,6 +13,7 @@ import { postPurchaseEmail } from './functions/post-purchase-email'
 import {
 	assertErasureWorkflowIds,
 	guardPaidOrder,
+	knownNonPaidWorkflowIds,
 	matchesErasureWorkflowId,
 	parkUnprovedWorkflow,
 } from '@/coursebuilder/erasure-workflow'
@@ -24,7 +25,10 @@ import {
 } from './functions/video-resource-attached'
 import { syncVideoResourceData } from './functions/video-resource-created'
 
-const protectedInventory = assertErasureWorkflowIds(courseBuilderCoreFunctions)
+const protectedInventory = assertErasureWorkflowIds(
+	courseBuilderCoreFunctions,
+	inngest.id,
+)
 
 export const inngestConfig = {
 	client: inngest,
@@ -32,26 +36,29 @@ export const inngestConfig = {
 		...courseBuilderCoreFunctions
 			.filter(
 				({ config }) =>
-					!matchesErasureWorkflowId(config.id, 'send-post-purchase-email'),
-			)
-			.map(({ config, trigger, handler }) =>
-				inngest.createFunction(
-					config,
-					trigger,
-					matchesErasureWorkflowId(
+					!matchesErasureWorkflowId(
 						config.id,
-						'stripe-checkout-session-completed',
-					) ||
-						matchesErasureWorkflowId(
-							config.id,
-							'stripe-invoice-payment-succeeded',
-						)
+						'send-post-purchase-email',
+						inngest.id,
+					),
+			)
+			.map(({ config, trigger, handler }) => {
+				const paid = [
+					'stripe-checkout-session-completed',
+					'stripe-invoice-payment-succeeded',
+				].some((id) => matchesErasureWorkflowId(config.id, id, inngest.id))
+				const knownNonPaid = knownNonPaidWorkflowIds.some((id) =>
+					matchesErasureWorkflowId(config.id, id, inngest.id),
+				)
+				const guarded = paid
+					? protectedInventory
 						? guardPaidOrder(handler, isSuppressedPaidIdentity)
-						: protectedInventory
-							? handler
-							: parkUnprovedWorkflow,
-				),
-			),
+						: parkUnprovedWorkflow
+					: knownNonPaid
+						? handler
+						: parkUnprovedWorkflow
+				return inngest.createFunction(config, trigger, guarded)
+			}),
 		postPurchaseEmail,
 		imageResourceCreated,
 		syncPostToEgghead,
@@ -71,4 +78,5 @@ export const inngestConfig = {
 // retain this id, never the stock sender beside it.
 assertErasureWorkflowIds(
 	inngestConfig.functions.map((fn) => ({ config: { id: fn.id() } })),
+	inngest.id,
 )

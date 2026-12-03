@@ -6,7 +6,7 @@ import {
 } from "@egghead/core/erasure-suppression";
 import { and, eq, isNull } from "drizzle-orm";
 import type { Connection, RowDataPacket } from "mysql2/promise";
-import { erasureSuppression } from "../db/erasure-suppression";
+import { erasureSuppression, suppressionLiftUtc } from "../db/erasure-suppression";
 import { requireBetaAuthSuppressionKey } from "../coursebuilder/auth-capability";
 
 export function runtimeSuppressionCheck(purpose: SuppressionPurpose) {
@@ -20,7 +20,7 @@ export function runtimeSuppressionCheck(purpose: SuppressionPurpose) {
       // account operations always query the current lift state by HMAC.
       if (purpose === "import") {
         snapshot ??= getEggheadDatabase()
-          .select({ hmac: erasureSuppression.hmac, liftedAt: erasureSuppression.liftedAt })
+          .select({ hmac: erasureSuppression.hmac, liftedAt: suppressionLiftUtc })
           .from(erasureSuppression)
           .then((rows) => suppressionSnapshotContains(rows));
         return (await snapshot)(hmac, sourceCreatedAt);
@@ -46,18 +46,26 @@ export function runtimeSuppressionCheck(purpose: SuppressionPurpose) {
 /** Reuse the import's guarded target connection, not a second runtime pool. */
 export function mysqlSuppressionLookup(db: Pick<Connection, "execute">) {
   let snapshot: Promise<ReturnType<typeof suppressionSnapshotContains>> | undefined;
+  const load = async () => {
+    const [rows] = await db.execute<
+      Array<RowDataPacket & { hmac: string; liftEpoch: string | number | null }>
+    >("SELECT hmac, UNIX_TIMESTAMP(liftedAt) AS liftEpoch FROM egghead_ErasureSuppression");
+    return suppressionSnapshotContains(
+      rows.map((row) => ({
+        hmac: row.hmac,
+        liftedAt: row.liftEpoch === null ? null : new Date(Number(row.liftEpoch) * 1000),
+      })),
+    );
+  };
   const contains = async (hmac: string, sourceCreatedAt?: SourceRecordCreatedAt) => {
     // Source HMAC evidence is also fail-closed without the configured Rails key.
     if (!process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]) return true;
-    snapshot ??= db
-      .execute<Array<RowDataPacket & { hmac: string; liftedAt: string | null }>>(
-        "SELECT hmac, DATE_FORMAT(liftedAt, '%Y-%m-%dT%H:%i:%s.%fZ') AS liftedAt FROM egghead_ErasureSuppression",
-      )
-      .then(([rows]) => suppressionSnapshotContains(rows));
+    snapshot ??= load();
     return (await snapshot)(hmac, sourceCreatedAt);
   };
   const check = createSuppressionCheck({
     purpose: "import",
+    digestCache: "batch",
     key: () => process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
     contains,
   });

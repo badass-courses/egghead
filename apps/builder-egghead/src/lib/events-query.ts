@@ -1,5 +1,7 @@
 'use server'
 
+import { privacyLogger } from '@/coursebuilder/privacy-logger'
+
 import { revalidateTag, unstable_cache } from 'next/cache'
 import { courseBuilderAdapter, db } from '@/db'
 import {
@@ -35,6 +37,8 @@ import { createEmail } from './emails-query'
 import { getMinimalProductInfoWithoutUser } from './posts-query'
 import { upsertPostToTypeSense } from './typesense-query'
 
+const eventLogger = { ...privacyLogger, log: privacyLogger.debug }
+
 export async function getEvent(eventIdOrSlug: string) {
 	const eventData = await courseBuilderAdapter.getEvent(eventIdOrSlug, {
 		withResources: true,
@@ -45,7 +49,7 @@ export async function getEvent(eventIdOrSlug: string) {
 
 	const parsedEvent = EventSchema.safeParse(eventData)
 	if (!parsedEvent.success) {
-		console.error('Error parsing event', eventData)
+		eventLogger.error('Error parsing event', eventData)
 		return null
 	}
 
@@ -74,11 +78,11 @@ export async function getEventOrEventSeries(eventIdOrSlug: string) {
 	} else if (eventData?.type === 'event-series') {
 		parsedEvent = EventSeriesSchema.safeParse(eventData)
 	} else {
-		console.error('Error parsing event', eventData)
+		eventLogger.error('Error parsing event', eventData)
 		return null
 	}
 	if (!parsedEvent.success) {
-		console.error('Error parsing event', eventData)
+		eventLogger.error('Error parsing event', eventData)
 		return null
 	}
 
@@ -93,11 +97,11 @@ export async function getAllEvents() {
 	const parsedEvents = z.array(EventSchema).safeParse(events)
 
 	if (!parsedEvents.success) {
-		console.error('Error parsing events', events)
+		eventLogger.error('Error parsing events', events)
 		return []
 	}
 	if (!parsedEvents.success) {
-		console.error('Error parsing events', events)
+		eventLogger.error('Error parsing events', events)
 		return []
 	}
 
@@ -118,7 +122,7 @@ export async function getEventSeries(eventSeriesIdOrSlug: string) {
 
 	const parsedEventSeries = EventSeriesSchema.safeParse(eventSeriesData)
 	if (!parsedEventSeries.success) {
-		console.error('Error parsing event series', eventSeriesData)
+		eventLogger.error('Error parsing event series', eventSeriesData)
 		return null
 	}
 
@@ -140,7 +144,7 @@ export async function updateEvent(
 	const currentEvent = await getEventOrEventSeries(input.id)
 
 	if (!currentEvent) {
-		console.error('event.update.notfound', {
+		eventLogger.error('event.update.notfound', {
 			eventId: input.id,
 			userId: user?.id,
 			action,
@@ -149,7 +153,7 @@ export async function updateEvent(
 	}
 
 	if (!user || !ability.can(action, subject('Content', currentEvent))) {
-		console.error('event.update.unauthorized', {
+		eventLogger.error('event.update.unauthorized', {
 			eventId: input.id,
 			userId: user?.id,
 			action,
@@ -165,7 +169,7 @@ export async function updateEvent(
 	) {
 		const splitSlug = currentEvent.fields.slug.split('~') || ['', guid()]
 		eventSlug = `${slugify(input.fields.title)}~${splitSlug[1] || guid()}`
-		console.log('event.update.slug.changed', {
+		eventLogger.log('event.update.slug.changed', {
 			eventId: input.id,
 			oldSlug: currentEvent.fields.slug,
 			newSlug: eventSlug,
@@ -173,7 +177,7 @@ export async function updateEvent(
 		})
 	} else if (input?.fields?.slug !== currentEvent.fields.slug) {
 		eventSlug = input?.fields?.slug || ''
-		console.log('event.update.slug.manual', {
+		eventLogger.log('event.update.slug.manual', {
 			eventId: input.id,
 			oldSlug: currentEvent.fields.slug,
 			newSlug: eventSlug,
@@ -195,19 +199,19 @@ export async function updateEvent(
 		// 	},
 		// 	action,
 		// )
-		console.log('event.update.typesense.success', {
+		eventLogger.log('event.update.typesense.success', {
 			eventId: input.id,
 			action,
 			userId: user.id,
 		})
-		console.log('🔍 Event updated in Typesense')
+		eventLogger.log('🔍 Event updated in Typesense')
 	} catch (error) {
-		console.error('event.update.typesense.failed', {
+		eventLogger.error('event.update.typesense.failed', {
 			eventId: input.id,
 			action,
 			userId: user.id,
 		})
-		console.log('❌ Error updating event in Typesense', error)
+		eventLogger.log('❌ Error updating event in Typesense', error)
 	}
 
 	try {
@@ -223,11 +227,11 @@ export async function updateEvent(
 		)
 
 		if (!updatedEvent) {
-			console.error(`Failed to fetch updated event: ${currentEvent.id}`)
+			eventLogger.error(`Failed to fetch updated event: ${currentEvent.id}`)
 			return null
 		}
 
-		console.log('event.update.success', {
+		eventLogger.log('event.update.success', {
 			eventId: input.id,
 			action,
 			userId: user.id,
@@ -236,7 +240,7 @@ export async function updateEvent(
 
 		revalidate && revalidateTag('events', 'max')
 		try {
-			console.log(
+			eventLogger.log(
 				`Dispatching ${RESOURCE_UPDATED_EVENT} for resource: ${updatedEvent.id} (type: ${updatedEvent.type})`,
 			)
 			const result = await inngest.send({
@@ -246,15 +250,15 @@ export async function updateEvent(
 					type: updatedEvent.type,
 				},
 			})
-			console.log(
+			eventLogger.log(
 				`Dispatched ${RESOURCE_UPDATED_EVENT} for resource: ${updatedEvent.id} (type: ${updatedEvent.type})`,
 				result,
 			)
 		} catch (error) {
-			console.error(`Error dispatching ${RESOURCE_UPDATED_EVENT}`, error)
+			eventLogger.error(`Error dispatching ${RESOURCE_UPDATED_EVENT}`, error)
 		}
 		try {
-			console.log(
+			eventLogger.log(
 				`Dispatching ${RESOURCE_UPDATED_EVENT} for resource: ${updatedEvent.id} (type: ${updatedEvent.type})`,
 			)
 			const result = await inngest.send({
@@ -264,16 +268,16 @@ export async function updateEvent(
 					type: updatedEvent.type,
 				},
 			})
-			console.log(
+			eventLogger.log(
 				`Dispatched ${RESOURCE_UPDATED_EVENT} for resource: ${updatedEvent.id} (type: ${updatedEvent.type})`,
 				result,
 			)
 		} catch (error) {
-			console.error(`Error dispatching ${RESOURCE_UPDATED_EVENT}`, error)
+			eventLogger.error(`Error dispatching ${RESOURCE_UPDATED_EVENT}`, error)
 		}
 		return updatedEvent
 	} catch (error) {
-		console.error('event.update.failed', {
+		eventLogger.error('event.update.failed', {
 			eventId: input.id,
 			action,
 			userId: user.id,
@@ -464,22 +468,22 @@ export async function getActiveEvents() {
 		const p = EventSchema.safeParse(event)
 
 		if (!p.success) {
-			console.error('Error parsing active events-----', event, p.error)
+			eventLogger.error('Error parsing active events-----', event, p.error)
 			return null
 		}
 
 		return p.data
 	})
 
-	console.log('mappedParsedEvents', { mappedParsedEvents })
+	eventLogger.log('mappedParsedEvents', { mappedParsedEvents })
 	const parsedEvents = z.array(EventSchema).safeParse(events)
 
 	if (!parsedEvents.success) {
-		console.error('Error parsing active events', events)
+		eventLogger.error('Error parsing active events', events)
 		return []
 	}
 	if (!parsedEvents.success) {
-		console.error('Error parsing active events', events)
+		eventLogger.error('Error parsing active events', events)
 		return []
 	}
 
@@ -502,7 +506,7 @@ export async function createEvent(input: EventFormData) {
 	}
 
 	try {
-		console.log(
+		eventLogger.log(
 			`Dispatching ${RESOURCE_CREATED_EVENT} for resource: ${event.id} (type: ${event.type})`,
 		)
 		await inngest.send({
@@ -513,7 +517,7 @@ export async function createEvent(input: EventFormData) {
 			},
 		})
 	} catch (error) {
-		console.error(`Error dispatching ${RESOURCE_CREATED_EVENT}`, error)
+		eventLogger.error(`Error dispatching ${RESOURCE_CREATED_EVENT}`, error)
 	}
 
 	// await upsertPostToTypeSense(event, 'save')
@@ -555,7 +559,7 @@ export async function createEventSeries(input: EventSeriesFormData) {
 		// Handle external service calls
 		try {
 			// Send Inngest events for the event series
-			console.log(
+			eventLogger.log(
 				`Dispatching ${RESOURCE_CREATED_EVENT} for resource: ${eventSeries.id} (type: ${eventSeries.type})`,
 			)
 			await inngest.send({
@@ -568,7 +572,7 @@ export async function createEventSeries(input: EventSeriesFormData) {
 
 			// Send Inngest events for each child event
 			for (const childEvent of childEvents) {
-				console.log(
+				eventLogger.log(
 					`Dispatching ${RESOURCE_CREATED_EVENT} for resource: ${childEvent.id} (type: ${childEvent.type})`,
 				)
 				await inngest.send({
@@ -580,12 +584,12 @@ export async function createEventSeries(input: EventSeriesFormData) {
 				})
 			}
 		} catch (error) {
-			console.error('event.series.inngest.failed', {
+			eventLogger.error('event.series.inngest.failed', {
 				eventSeriesId: eventSeries.id,
 				error: getErrorMessage(error),
 				stack: getErrorStack(error),
 			})
-			console.error(`Error dispatching ${RESOURCE_CREATED_EVENT}`, error)
+			eventLogger.error(`Error dispatching ${RESOURCE_CREATED_EVENT}`, error)
 		}
 
 		// Update TypeSense
@@ -604,14 +608,14 @@ export async function createEventSeries(input: EventSeriesFormData) {
 		// }
 
 		// Logging for successful creation
-		console.log('event.series.created', {
+		eventLogger.log('event.series.created', {
 			eventSeriesId: eventSeries.id,
 			userId: user.id,
 			childEventCount: childEvents.length,
 		})
 
 		for (let i = 0; i < childEvents.length; i++) {
-			console.log('event.series.child.created', {
+			eventLogger.log('event.series.child.created', {
 				childEventId: childEvents[i]!.id,
 				eventSeriesId: eventSeries.id,
 				position: i,
@@ -619,7 +623,7 @@ export async function createEventSeries(input: EventSeriesFormData) {
 			})
 		}
 
-		console.log('event.series.completed', {
+		eventLogger.log('event.series.completed', {
 			eventSeriesId: eventSeries.id,
 			childEventIds: childEvents.map((e) => e.id),
 			userId: user.id,
@@ -627,7 +631,7 @@ export async function createEventSeries(input: EventSeriesFormData) {
 
 		return { eventSeries, childEvents }
 	} catch (error) {
-		console.error('event.series.creation.failed', {
+		eventLogger.error('event.series.creation.failed', {
 			error: getErrorMessage(error),
 			stack: getErrorStack(error),
 			userId: user.id,
@@ -661,7 +665,7 @@ export async function attachReminderEmailToEvent(
 		})
 
 		if (!emailResource) {
-			console.error('event.reminder-email.attach.invalid-email', {
+			eventLogger.error('event.reminder-email.attach.invalid-email', {
 				eventId,
 				emailResourceId,
 				error: 'Email resource not found or not of type email',
@@ -756,13 +760,13 @@ export async function attachReminderEmailToEvent(
 
 		// Log success after transaction completes
 		if (result.detachedCount > 0) {
-			console.log('event.reminder-email.existing-detached', {
+			eventLogger.log('event.reminder-email.existing-detached', {
 				eventId,
 				detachedCount: result.detachedCount,
 			})
 		}
 
-		console.log('event.reminder-email.attached', {
+		eventLogger.log('event.reminder-email.attached', {
 			eventId,
 			emailResourceId,
 			hoursInAdvance: finalHoursInAdvance,
@@ -770,7 +774,7 @@ export async function attachReminderEmailToEvent(
 
 		return result.insertResult
 	} catch (error) {
-		console.error('event.reminder-email.attach.failed', {
+		eventLogger.error('event.reminder-email.attach.failed', {
 			error: error instanceof Error ? error.message : String(error),
 			stack: error instanceof Error ? error.stack : undefined,
 			eventId,
@@ -804,14 +808,14 @@ export async function detachReminderEmailFromEvent(
 				),
 			)
 
-		console.log('event.reminder-email.detached', {
+		eventLogger.log('event.reminder-email.detached', {
 			eventId,
 			emailResourceId,
 		})
 
 		return true
 	} catch (error) {
-		console.error('event.reminder-email.detach.failed', {
+		eventLogger.error('event.reminder-email.detach.failed', {
 			error: error instanceof Error ? error.message : String(error),
 			stack: error instanceof Error ? error.stack : undefined,
 			eventId,
@@ -847,7 +851,7 @@ export async function getEventReminderEmail(eventId: string) {
 
 		return reminderEmail?.resource || null
 	} catch (error) {
-		console.error('event.reminder-email.get.failed', {
+		eventLogger.error('event.reminder-email.get.failed', {
 			error: error instanceof Error ? error.message : String(error),
 			eventId,
 		})
@@ -887,7 +891,7 @@ export async function getEventReminderEmails(eventId: string) {
 
 	const parsedReminderEmails = z.array(EmailSchema).safeParse(reminderEmails)
 	if (!parsedReminderEmails.success) {
-		console.error('Error parsing reminder emails', reminderEmails)
+		eventLogger.error('Error parsing reminder emails', reminderEmails)
 		return []
 	}
 
@@ -925,7 +929,7 @@ export async function getAllReminderEmails() {
 
 	const parsedReminderEmails = z.array(EmailSchema).safeParse(reminderEmails)
 	if (!parsedReminderEmails.success) {
-		console.error('Error parsing reminder emails', reminderEmails)
+		eventLogger.error('Error parsing reminder emails', reminderEmails)
 		return {
 			emails: [],
 			refs: [],
@@ -1005,7 +1009,7 @@ export async function updateReminderEmailHours(
 				),
 			)
 
-		console.log('event.reminder-email.hours-updated', {
+		eventLogger.log('event.reminder-email.hours-updated', {
 			eventId,
 			emailResourceId,
 			hoursInAdvance,
@@ -1013,7 +1017,7 @@ export async function updateReminderEmailHours(
 
 		return result
 	} catch (error) {
-		console.error('event.reminder-email.hours-update.failed', {
+		eventLogger.error('event.reminder-email.hours-update.failed', {
 			error: error instanceof Error ? error.message : String(error),
 			stack: error instanceof Error ? error.stack : undefined,
 			eventId,
@@ -1057,7 +1061,7 @@ export async function getEventPurchasers(
 				})
 
 			if (parentEventSeries?.resourceOf?.type === 'event-series') {
-				console.log('event.subscribers.checking-parent-series', {
+				eventLogger.log('event.subscribers.checking-parent-series', {
 					eventId,
 					parentEventSeriesId: parentEventSeries.resourceOfId,
 					message:
@@ -1078,7 +1082,7 @@ export async function getEventPurchasers(
 		}
 
 		if (eventProducts.length === 0) {
-			console.log('event.subscribers.no-products', {
+			eventLogger.log('event.subscribers.no-products', {
 				eventId,
 				message:
 					'No products associated with this event or its parent event-series',
@@ -1100,7 +1104,7 @@ export async function getEventPurchasers(
 		})
 
 		if (eventPurchases.length === 0) {
-			console.log('event.subscribers.no-purchases', {
+			eventLogger.log('event.subscribers.no-purchases', {
 				eventId,
 				productIds,
 				message: 'No purchases found for event products',
@@ -1127,7 +1131,7 @@ export async function getEventPurchasers(
 
 		const subscribers = Array.from(uniqueUsers.values())
 
-		console.log('event.subscribers.found', {
+		eventLogger.log('event.subscribers.found', {
 			eventId,
 			productIds,
 			totalPurchases: eventPurchases.length,
@@ -1141,7 +1145,7 @@ export async function getEventPurchasers(
 
 		return subscribers
 	} catch (error) {
-		console.error('event.subscribers.error', {
+		eventLogger.error('event.subscribers.error', {
 			eventId,
 			error: getErrorMessage(error),
 			stack: getErrorStack(error),

@@ -68,8 +68,10 @@ const sentResult = await sendEmail(email, {
   deliveryEnabled: true,
   fetchEmail: fakeFetch,
 });
-const suppressedOutput = formatSuppressedEmail(email);
-const magicOutput = formatMagicSignInLink("http://localhost:3008/api/auth/callback?token=test");
+const suppressedOutput = await formatSuppressedEmail(email);
+const magicOutput = await formatMagicSignInLink(
+  "http://localhost:3008/api/auth/callback?token=test",
+);
 const postmarkConfiguration = {
   postmarkApiKey: "test-postmark-key",
   postmarkFromEmail: "egghead <team@egghead.io>",
@@ -156,16 +158,24 @@ const checks = [
   assertEqual("suppressed email reports its status", suppressedResult.status, "suppressed"),
   assertEqual("suppressed email does not call Postmark", fetchCallsAfterSuppression, 0),
   assertEqual("suppressed email is logged once", logs.length, 1),
-  assertIncludes("suppressed email identifies its recipient", suppressedOutput, email.to),
-  assertIncludes("suppressed email identifies its subject", suppressedOutput, email.subject),
-  assertIncludes("suppressed email includes its text body", suppressedOutput, email.text),
+  assertEqual(
+    "suppressed email never logs its recipient",
+    suppressedOutput.includes(email.to),
+    false,
+  ),
+  assertEqual(
+    "suppressed email never logs its subject",
+    suppressedOutput.includes(email.subject),
+    false,
+  ),
+  assertEqual("suppressed email never logs its body", suppressedOutput.includes(email.text), false),
   assertEqual("enabled email reports its sent status", sentResult.status, "sent"),
   assertEqual("enabled email calls Postmark once", fetchCalls, 1),
   assertIncludes("magic-link output has a clear label", magicOutput, "MAGIC SIGN-IN LINK"),
-  assertIncludes(
-    "magic-link output includes the copyable URL",
-    magicOutput,
-    "http://localhost:3008/api/auth/callback?token=test",
+  assertEqual(
+    "magic-link logs never expose link credentials",
+    magicOutput.includes("token=test"),
+    false,
   ),
   await expectReject(
     "enabled delivery requires a Postmark key",

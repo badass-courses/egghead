@@ -4,7 +4,10 @@ import { suppressionHmac } from '@egghead/core/erasure-suppression'
 import { userSchema } from '@coursebuilder/core/schemas/user-schema'
 import { checkoutSessionCompletedEvent } from '@coursebuilder/core/schemas/stripe/checkout-session-completed'
 import { courseBuilderCoreFunctions } from '@coursebuilder/server'
-import { assertErasureWorkflowIds } from '@/coursebuilder/erasure-workflow'
+import {
+	assertErasureWorkflowIds,
+	matchesErasureWorkflowId,
+} from '@/coursebuilder/erasure-workflow'
 import { readFileSync } from 'node:fs'
 
 const registered = vi.hoisted(() => ({
@@ -22,6 +25,7 @@ const registered = vi.hoisted(() => ({
 }))
 vi.mock('@/inngest/inngest.server', () => ({
 	inngest: {
+		id: 'synthetic-registry',
 		createFunction: (
 			config: { id: string; idempotency?: string },
 			trigger: unknown,
@@ -85,7 +89,7 @@ vi.mock('@/inngest/functions/video-resource-created', () => ({
 }))
 
 it('the installed SDK ids exist exactly once and the actual registry installs only the owned purchase sender', async () => {
-	assertErasureWorkflowIds(courseBuilderCoreFunctions)
+	assertErasureWorkflowIds(courseBuilderCoreFunctions, 'synthetic-registry')
 	const { inngestConfig } = await import('@/inngest/inngest.config')
 	for (const id of [
 		'stripe-checkout-session-completed',
@@ -300,9 +304,42 @@ it('real Inngest function ids, including app-prefixed ids, keep registration liv
 		expect(
 			assertErasureWorkflowIds(
 				functions.map((fn) => ({ config: { id: fn.id(prefix) } })),
+				client.id,
 			),
 		).toBe(true)
 	}
+})
+
+it('the live paid checker signs anew for every call instead of retaining mailbox digests', async () => {
+	vi.stubEnv('EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY', 'synthetic-live-cache-key')
+	const sign = vi.spyOn(crypto.subtle, 'sign')
+	const { isSuppressedPaidIdentity } =
+		await import('@/coursebuilder/erasure-suppression')
+	await isSuppressedPaidIdentity('live-check@example.test', new Date())
+	await isSuppressedPaidIdentity('live-check@example.test', new Date())
+	expect(sign).toHaveBeenCalledTimes(2)
+})
+
+it('only the known app prefix matches; lookalike suffixes stay unknown', () => {
+	const id = 'send-post-purchase-email'
+	expect(matchesErasureWorkflowId(id, id, 'synthetic-registry')).toBe(true)
+	expect(
+		matchesErasureWorkflowId(
+			`synthetic-registry-${id}`,
+			id,
+			'synthetic-registry',
+		),
+	).toBe(true)
+	expect(
+		matchesErasureWorkflowId(`wrong-app-${id}`, id, 'synthetic-registry'),
+	).toBe(false)
+	expect(
+		matchesErasureWorkflowId(
+			`lookalike-synthetic-registry-${id}`,
+			id,
+			'synthetic-registry',
+		),
+	).toBe(false)
 })
 
 it('registry alarms on missing or duplicate SDK ids without taking the route down', () => {
@@ -312,13 +349,14 @@ it('registry alarms on missing or duplicate SDK ids without taking the route dow
 			courseBuilderCoreFunctions.filter(
 				(fn) => fn.config.id !== 'stripe-invoice-payment-succeeded',
 			),
+			'synthetic-registry',
 		),
 	).toBe(false)
 	expect(
-		assertErasureWorkflowIds([
-			...courseBuilderCoreFunctions,
-			...courseBuilderCoreFunctions,
-		]),
+		assertErasureWorkflowIds(
+			[...courseBuilderCoreFunctions, ...courseBuilderCoreFunctions],
+			'synthetic-registry',
+		),
 	).toBe(false)
 	expect(alarm).toHaveBeenCalledTimes(2)
 	expect(JSON.stringify(alarm.mock.calls)).toContain(
@@ -330,6 +368,7 @@ it.each(['prefixed', 'renamed'] as const)(
 	'actual config never registers unguarded paid work for %s ids',
 	async (mode) => {
 		const fulfilled = vi.fn(async () => ({ fulfilled: true }))
+		const nonPaid = vi.fn(async () => ({ status: 'non-paid-live' }))
 		const paid = [
 			'stripe-checkout-session-completed',
 			'stripe-invoice-payment-succeeded',
@@ -342,13 +381,24 @@ it.each(['prefixed', 'renamed'] as const)(
 							...entry.config,
 							id:
 								mode === 'prefixed'
-									? `sdk-${entry.config.id}`
+									? `synthetic-registry-${entry.config.id}`
 									: `renamed-${entry.config.id.replace('stripe-', '')}`,
 						},
 						handler: fulfilled,
 					}
-				: entry,
+				: entry.config.id === 'order-transcript'
+					? { ...entry, handler: nonPaid }
+					: entry,
 		)
+		const stockMail = courseBuilderCoreFunctions.find(
+			(entry) => entry.config.id === 'send-post-purchase-email',
+		)
+		if (!stockMail) throw new Error('Missing installed stock mail')
+		definitions.push({
+			...stockMail,
+			config: { ...stockMail.config, id: 'wrong-app-send-post-purchase-email' },
+			handler: fulfilled,
+		})
 		vi.resetModules()
 		registered.functions.clear()
 		vi.doMock('@coursebuilder/server', () => ({
@@ -358,6 +408,14 @@ it.each(['prefixed', 'renamed'] as const)(
 		vi.stubEnv('EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY', undefined)
 		try {
 			await import('@/inngest/inngest.config')
+			const live = registered.functions.get('order-transcript')?.handler
+			expect(live).toBe(nonPaid)
+			if (typeof live !== 'function')
+				throw new Error('Known non-paid workflow missing')
+			await expect(Reflect.apply(live, undefined, [{}])).resolves.toEqual({
+				status: 'non-paid-live',
+			})
+			expect(nonPaid).toHaveBeenCalledOnce()
 			for (const entry of definitions.filter(
 				(entry) => entry.handler === fulfilled,
 			)) {
@@ -375,9 +433,10 @@ it.each(['prefixed', 'renamed'] as const)(
 				})().catch((error: unknown) => error)
 				expect(result).toMatchObject({
 					message:
-						mode === 'prefixed'
+						mode === 'prefixed' &&
+						entry.config.id !== 'wrong-app-send-post-purchase-email'
 							? 'erasure_paid_order_configuration_missing'
-							: 'erasure_parked_paid_order',
+							: 'erasure_unproved_workflow',
 				})
 			}
 			expect(fulfilled).not.toHaveBeenCalled()

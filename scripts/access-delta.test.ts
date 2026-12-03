@@ -6,6 +6,7 @@
 //
 //   ACCESS_DELTA_MYSQL_URL=mysql://user:pass@127.0.0.1:PORT/name_test pnpm access:delta:test
 
+import { z } from "zod";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -2941,6 +2942,47 @@ void describe(
       assert.equal(await runtimeSuppressionCheck("send")(f.email), false);
       assert.equal(await runtimeSuppressionCheck("import")(f.email), true);
       assert.equal(await runtimeSuppressionCheck("marketing")(f.email), true);
+    });
+
+    void test("CLI accepts unchanged reviewed shared holds and exits successfully", async () => {
+      await resetToJuly();
+      const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+      assert.ok(key);
+      await query(
+        "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt) VALUES (?, 'fixture', ?)",
+        [await suppressionHmac("u101@example.test", key), new Date()],
+      );
+      const dir = await mkdtemp(path.join(tmpdir(), "access-reviewed-holds-"));
+      try {
+        const file = await writeExportIn(
+          dir,
+          "rails.jsonl",
+          novemberExportLines({ erasureSharedMember: true }).filter(
+            (line) => !line.includes('"kind":"manifest"'),
+          ),
+          0,
+        );
+        const out = path.join(dir, "review");
+        const first = await cli(["--export", file, "--out", out]);
+        assert.equal(first.code, 0, first.stderr);
+        const receipt: unknown = JSON.parse(await readFile(path.join(out, "receipt.json"), "utf8"));
+        const holds = z
+          .object({ erasureOrgHolds: z.object({ scopeSha256: z.string() }) })
+          .parse(receipt);
+        const accepted = [
+          "--accept-erasure-org-holds",
+          holds.erasureOrgHolds.scopeSha256,
+          "--erasure-hold-review",
+          "ratking:synthetic-hold-review",
+        ];
+        const reviewed = await cli(["--export", file, "--out", out, ...accepted]);
+        assert.equal(reviewed.code, 0, reviewed.stderr);
+        const result = await apply(file, out, [...accepted, "--expect-plan", await planShaIn(out)]);
+        assert.equal(result.code, 0, result.stderr);
+        assert.doesNotMatch(result.stderr, /erasure_org_holds changed during apply/);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
     });
 
     void test("a full access run holds pre-lift history, receipts opaque deferrals, and converges for others", async () => {
