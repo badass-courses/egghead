@@ -8,7 +8,10 @@ type CreateAuthConfigOptions = {
   providers: NextAuthConfig["providers"];
   onSignIn?: (userId: string) => Promise<void>;
   onVerifiedEmailSignIn?: (email: string) => Promise<void>;
-  authorizeSignIn?: (email: string | null | undefined) => Promise<boolean>;
+  authorizeSignIn?: (
+    email: string | null | undefined,
+    phase: "request" | "callback",
+  ) => Promise<boolean>;
   allowNewUsers?: boolean;
   secret?: string | undefined;
 };
@@ -44,7 +47,14 @@ export function createAuthConfig({
        * or create, so the user gets a specific `/login` message.
        */
       signIn: async ({ account, profile, user, email }) => {
-        if (authorizeSignIn && !(await authorizeSignIn(user.email))) return false;
+        if (
+          authorizeSignIn &&
+          !(await authorizeSignIn(
+            user.email,
+            email?.verificationRequest === true ? "request" : "callback",
+          ))
+        )
+          return false;
         if (allowNewUsers === false && account?.type !== "email") {
           if (!account) return false;
           const linked = await adapter.getUserByAccount?.({

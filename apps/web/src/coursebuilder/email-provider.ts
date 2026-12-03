@@ -5,7 +5,9 @@ import PostmarkProvider from "next-auth/providers/postmark";
 
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { getCourseBuilderAdapter } from "../db/adapter";
-import { getBetaAuthStorage } from "../server/beta-auth-storage";
+import { getBetaAuthStorage, getLoginOnlyAuthStorage } from "../server/beta-auth-storage";
+import { isLoginOnlyCanary, requireConstrainedAuth } from "./login-only-canary";
+import { isLoginOnlySuppressed } from "../server/login-only-suppression";
 import { normalizeBetaAuthEmail } from "./beta-auth-email-identity";
 import { isAuthEnabled, isBetaAuthEnabled } from "./auth-capability";
 import { formatMagicSignInLink, sendEmail, sendSignInEmail } from "./email-delivery";
@@ -21,6 +23,9 @@ type VerificationAuthorization =
   | { kind: "self_service"; allowance: SelfServiceAllowance; secret: string };
 
 async function hasSignInIdentity(identifier: string, betaAuth: boolean) {
+  if (isLoginOnlyCanary()) {
+    return Boolean(await getLoginOnlyAuthStorage().getUserByEmail?.(identifier));
+  }
   if (!betaAuth) {
     const adapter = getCourseBuilderAdapter();
     const user =
@@ -43,8 +48,9 @@ export function createPostmarkEmailProvider(
   const deliver: EmailConfig["sendVerificationRequest"] = async ({ identifier, url }) => {
     if (!isAuthEnabled()) throw new Error("Beta sign-in is disabled");
     const betaAuth = isBetaAuthEnabled();
-    const check =
-      betaAuth || authorization.kind === "strict"
+    const check = isLoginOnlyCanary()
+      ? isLoginOnlySuppressed
+      : betaAuth || authorization.kind === "strict"
         ? runtimeSuppressionCheck("send")
         : async () => false;
     if (await check(identifier)) return;
@@ -61,21 +67,35 @@ export function createPostmarkEmailProvider(
       render(email),
       render(email, { plainText: true }),
     ]);
-    const deliverEmail = betaAuth ? sendSignInEmail : sendEmail;
+    const deliverEmail = betaAuth || isLoginOnlyCanary() ? sendSignInEmail : sendEmail;
     const result = await deliverEmail(
       { from, to: identifier, subject: EGGHEAD_SIGN_IN_SUBJECT, text: textBody, html: htmlBody },
       { apiKey, isSuppressed: check },
     );
-    if (result.status === "suppressed") console.info(formatMagicSignInLink(url));
+    if (result.status === "suppressed" && !isLoginOnlyCanary())
+      console.info(formatMagicSignInLink(url));
+  };
+  const strictDeliver: EmailConfig["sendVerificationRequest"] = async (request) => {
+    if (!isLoginOnlyCanary()) return deliver(request);
+    requireConstrainedAuth();
+    try {
+      await deliver(request);
+    } catch {
+      // Generic acknowledgment is not a delivered-mail receipt. Operators must
+      // hold the flip on this fixed signal; never attach provider/private data.
+      console.error("[auth] Login-only email delivery failed");
+    }
   };
   return PostmarkProvider({
     apiKey: apiKey ?? SUPPRESSED_EMAIL_API_KEY,
     from,
-    ...(isBetaAuthEnabled() ? { normalizeIdentifier: normalizeBetaAuthEmail } : {}),
+    ...(isBetaAuthEnabled() || isLoginOnlyCanary()
+      ? { normalizeIdentifier: normalizeBetaAuthEmail }
+      : {}),
     ...(authorization.kind === "self_service" ? { maxAge: SELF_SIGN_IN_ALLOWANCE_MS / 1000 } : {}),
     sendVerificationRequest:
       authorization.kind === "strict"
-        ? deliver
+        ? strictDeliver
         : bindSelfServiceVerification({
             allowance: authorization.allowance,
             secret: authorization.secret,
