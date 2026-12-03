@@ -1,0 +1,468 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { readFile, mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { homedir } from "node:os";
+import { gunzipSync } from "node:zlib";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
+import { z } from "zod";
+import {
+  sealTaskInput,
+  decryptTransport,
+  recipientFingerprint,
+  suppressionKey,
+  transportLineFromCapture,
+  transportSha,
+  candidateHandoffSchema,
+} from "./erasure-cb-transport";
+import { makeTaskOverrides, buildTaskBundle } from "./erasure-cb-prepare-rails-task";
+import { openPlan } from "./erasure-cb-pass";
+import { railsEvidenceSchema } from "./erasure-cb-evidence";
+import { decryptRailsFile } from "./erasure-cb-decrypt-rails";
+
+const run = promisify(execFile);
+const pair = generateKeyPairSync("rsa", {
+  modulusLength: 3072,
+  publicKeyEncoding: { type: "spki", format: "pem" },
+  privateKeyEncoding: { type: "pkcs8", format: "pem" },
+});
+const helper = fileURLToPath(new URL("rails-erasure-cb-support.rb", import.meta.url));
+const key = "synthetic-transport-key";
+function bundleUrl() {
+  const date = new Date()
+    .toISOString()
+    .replace(/[-:]/g, "")
+    .replace(/\.\d{3}Z$/, "Z");
+  return `https://fixture.s3.us-east-1.amazonaws.com/bundle.gz?X-Amz-Date=${date}&X-Amz-Expires=900&X-Amz-Signature=${"a".repeat(64)}`;
+}
+function handoff(count = 3) {
+  const hmacs = Array.from({ length: count }, (_, i) =>
+    transportSha(`synthetic-subject-${i}`),
+  ).toSorted((a, b) => a.localeCompare(b));
+  const candidateBytes = JSON.stringify({ version: 2, hmacs }) + "\n";
+  const authorityBytes =
+    JSON.stringify({
+      version: 1,
+      approval: `axiom-query:${transportSha("synthetic-query")}`,
+      records: hmacs.map((hmac, i) => ({
+        hmac,
+        erasedAt: new Date(Date.UTC(2026, 1, 6) + i * 100003003).toISOString(),
+        source: "axiom-deletion-started",
+      })),
+    }) + "\n";
+  return { candidateBytes, authorityBytes, publicPem: pair.publicKey, key };
+}
+void test("Ruby and Node authenticate recipient-only OAEP/GCM transport; tampering and wrong recipients refuse", async () => {
+  const result = await run(
+    "ruby",
+    [
+      "-r",
+      helper,
+      "-e",
+      "puts ErasureCbSupport.transport(ErasureCbSupport.seal({ synthetic: true }, ErasureCbSupport.suppression_key), ErasureCbSupport.recipient_key(ENV.fetch('ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM')))",
+    ],
+    {
+      env: {
+        ...process.env,
+        ERASURE_SUPPRESSION_HMAC_KEY: key,
+        EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: key,
+        ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM: pair.publicKey,
+      },
+    },
+  );
+  assert.equal(result.stderr, "");
+  assert.match(result.stdout, /^[A-Za-z0-9+/]+=*\n$/);
+  const plaintext = decryptTransport(result.stdout, pair.privateKey);
+  assert.deepEqual(openPlan(plaintext.toString(), key, "rails-evidence"), { synthetic: true });
+  const envelope = z
+    .record(z.string(), z.unknown())
+    .parse(JSON.parse(Buffer.from(result.stdout, "base64").toString()));
+  const ciphertext = z.string().parse(envelope["ciphertext"]);
+  const tampered = Buffer.from(
+    JSON.stringify({
+      ...envelope,
+      ciphertext: (ciphertext.startsWith("A") ? "B" : "A") + ciphertext.slice(1),
+    }),
+  ).toString("base64");
+  assert.throws(() => decryptTransport(tampered, pair.privateKey));
+  const wrong = generateKeyPairSync("rsa", {
+    modulusLength: 3072,
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+  assert.throws(
+    () => decryptTransport(result.stdout, wrong.privateKey),
+    /TRANSPORT_RECIPIENT_MISMATCH/,
+  );
+  const small = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+  assert.throws(() => recipientFingerprint(small.publicKey), /RECIPIENT_RSA_3072_REQUIRED/);
+  assert.throws(() => recipientFingerprint(pair.privateKey), /RECIPIENT_PUBLIC_KEY_FORMAT_INVALID/);
+  assert.throws(() => recipientFingerprint(""), /RECIPIENT_PUBLIC_KEY_FORMAT_INVALID/);
+  const encoded = result.stdout.trim();
+  assert.throws(
+    () =>
+      transportLineFromCapture(
+        JSON.stringify({
+          events: [{ message: encoded.slice(0, 100) }, { message: encoded.slice(100) }],
+        }),
+      ),
+    /TRANSPORT_ENVELOPE_LINE_COUNT_INVALID/,
+  );
+});
+void test("task input preserves exact candidate and authority bytes and binds the recipient", async () => {
+  const input = handoff();
+  const encoded = sealTaskInput(input);
+  assert.equal(encoded.includes(key), false);
+  const result = await run(
+    "ruby",
+    [
+      "-r",
+      helper,
+      "-e",
+      "r=ErasureCbSupport.task_input(ENV.fetch('ERASURE_TASK_INPUT_B64'),ErasureCbSupport.suppression_key,ErasureCbSupport.recipient_key(ENV.fetch('ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM')));raise 'candidate' unless Digest::SHA256.hexdigest(r.fetch(:candidate))==ENV.fetch('EXPECTED_CANDIDATE_SHA');raise 'authority' unless Digest::SHA256.hexdigest(r.fetch(:authority))==ENV.fetch('EXPECTED_AUTHORITY_SHA');puts 'verified'",
+    ],
+    {
+      env: {
+        ...process.env,
+        ERASURE_SUPPRESSION_HMAC_KEY: key,
+        EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: key,
+        ERASURE_TASK_INPUT_B64: encoded,
+        ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM: pair.publicKey,
+        EXPECTED_CANDIDATE_SHA: transportSha(input.candidateBytes),
+        EXPECTED_AUTHORITY_SHA: transportSha(input.authorityBytes),
+      },
+    },
+  );
+  assert.equal(result.stdout, "verified\n");
+  assert.equal(result.stderr, "");
+  const candidates = candidateHandoffSchema.parse(JSON.parse(input.candidateBytes));
+  assert.throws(
+    () =>
+      sealTaskInput({
+        ...input,
+        candidateBytes: JSON.stringify({
+          version: 2,
+          hmacs: [...candidates.hmacs, ...candidates.hmacs],
+        }),
+      }),
+    /CANDIDATE_HANDOFF_DUPLICATE/,
+  );
+});
+void test("113-subject S3 bundle keeps input encrypted and the whole override bounded", async () => {
+  const sourceNames = [
+    "rails-erasure-cb-task.rb",
+    "rails-erasure-cb-support.rb",
+    "rails-erasure-cb-evidence.rb",
+  ] as const;
+  const [bootstrap, support, evidence] = await Promise.all(
+    sourceNames.map((name) => readFile(new URL(name, import.meta.url), "utf8")),
+  );
+  assert.ok(bootstrap && support && evidence);
+  const input = handoff(113);
+  const bundle = buildTaskBundle({
+    ...input,
+    revision: "a".repeat(40),
+    sources: [bootstrap, support, evidence],
+  });
+  const readable = gunzipSync(bundle).toString();
+  assert.equal(readable.includes(key), false);
+  const first = candidateHandoffSchema.parse(JSON.parse(input.candidateBytes)).hmacs[0];
+  assert.ok(first);
+  assert.equal(readable.includes(first), false);
+  const url = bundleUrl();
+  const result = makeTaskOverrides({
+    bundleSha: transportSha(bundle),
+    bundleUrl: url,
+    publicPem: pair.publicKey,
+    container: "rails-app",
+  });
+  assert.ok(result.length <= 8192);
+  assert.equal(result.overrides.containerOverrides[0]?.command.length, 1);
+  assert.equal(result.overrides.containerOverrides[0]?.command[0]?.includes(url), false);
+  assert.equal(result.bytes.includes(input.candidateBytes), false);
+  assert.equal(result.bytes.includes(input.authorityBytes), false);
+  console.log(
+    JSON.stringify({
+      event: "synthetic_113_transport_budget",
+      bundleBytes: bundle.length,
+      overrideBytes: result.length,
+      limit: 8192,
+    }),
+  );
+  assert.throws(
+    () =>
+      makeTaskOverrides({
+        bundleSha: transportSha(bundle),
+        bundleUrl: url + "&X-Amz-Security-Token=" + randomBytes(5000).toString("hex"),
+        publicPem: pair.publicKey,
+        container: "rails-app",
+      }),
+    /ECS_OVERRIDE_BUDGET_EXCEEDED/,
+  );
+  assert.throws(
+    () =>
+      makeTaskOverrides({
+        bundleSha: transportSha(bundle),
+        bundleUrl: url.replace("Expires=900", "Expires=901"),
+        publicPem: pair.publicKey,
+        container: "rails-app",
+      }),
+    /BUNDLE_URL_EXPIRY_INVALID/,
+  );
+  assert.throws(
+    () =>
+      makeTaskOverrides({
+        bundleSha: transportSha(bundle),
+        bundleUrl: url.replace("https:", "http:"),
+        publicPem: pair.publicKey,
+        container: "rails-app",
+      }),
+    /BUNDLE_HTTPS_S3_URL_REQUIRED/,
+  );
+});
+void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise, and local decrypt writes only sealed bytes", async () => {
+  const dir = await mkdtemp(
+    path.join(process.env["TMPDIR"] ?? path.join(homedir(), ".cache"), "erasure-bootstrap-"),
+  );
+  await mkdir(path.join(dir, "config"), { mode: 0o700 });
+  const fixture = new URL("fixtures/erasure-cb/", import.meta.url);
+  const vectors = z
+    .object({ key: z.string() })
+    .parse(JSON.parse(await readFile(new URL("normalization-vectors.json", fixture), "utf8")));
+  const candidates = candidateHandoffSchema.parse(
+    JSON.parse(await readFile(new URL("candidates.json", fixture), "utf8")),
+  );
+  const authority = z
+    .object({
+      version: z.literal(1),
+      approval: z.string(),
+      records: z.array(
+        z.object({
+          hmac: z.string(),
+          erasedAt: z.iso.datetime().transform((value) => new Date(value).toISOString()),
+          source: z.literal("axiom-deletion-started"),
+        }),
+      ),
+    })
+    .parse(JSON.parse(await readFile(new URL("authority.json", fixture), "utf8")));
+  const candidateBytes = JSON.stringify({ version: 2, hmacs: candidates.hmacs.toSorted() }) + "\n";
+  const authorityBytes =
+    JSON.stringify({
+      version: 1,
+      approval: authority.approval,
+      records: authority.records.toSorted((a, b) => a.hmac.localeCompare(b.hmac)),
+    }) + "\n";
+  const [bootstrap, support, evidence] = await Promise.all(
+    ["rails-erasure-cb-task.rb", "rails-erasure-cb-support.rb", "rails-erasure-cb-evidence.rb"].map(
+      (name) => readFile(new URL(name, import.meta.url), "utf8"),
+    ),
+  );
+  assert.ok(bootstrap && support && evidence);
+  const bundle = buildTaskBundle({
+    candidateBytes,
+    authorityBytes,
+    key: vectors.key,
+    publicPem: pair.publicKey,
+    revision: "a".repeat(40),
+    sources: [bootstrap, support, evidence],
+  });
+  const bundleFile = path.join(dir, "task.bundle.gz");
+  await writeFile(bundleFile, bundle, { mode: 0o600 });
+  const result = makeTaskOverrides({
+    bundleSha: transportSha(bundle),
+    bundleUrl: bundleUrl(),
+    publicPem: pair.publicKey,
+    container: "rails-app",
+  });
+  const container = result.overrides.containerOverrides[0];
+  assert.ok(container);
+  const command = container.command[0];
+  assert.ok(command);
+  assert.equal(container.command.length, 1);
+  const bin = path.join(dir, "bin");
+  await mkdir(bin, { mode: 0o700 });
+  await writeFile(
+    path.join(bin, "bundle"),
+    '#!/bin/sh\n[ "$1" = exec ] || exit 2\nshift\nexec "$@"\n',
+    { mode: 0o700 },
+  );
+  const bashEnv = path.join(dir, "bash-env");
+  const quotedPath = "'" + (bin + ":" + (process.env["PATH"] ?? "")).replaceAll("'", "'\\''") + "'";
+  await writeFile(bashEnv, `export PATH=${quotedPath}\n`, { mode: 0o600 });
+  await writeFile(path.join(dir, ".bash_profile"), "", { mode: 0o600 });
+  await writeFile(
+    path.join(dir, "config/environment.rb"),
+    "puts 'fixture_private_boot';STDOUT.puts 'fixture_private_direct';STDERR.puts 'fixture_private_stderr';raise 'read_only_boot' unless ENV.fetch('PGOPTIONS').end_with?('default_transaction_read_only=on');require " +
+      JSON.stringify(fileURLToPath(new URL("rails-runner.rb", fixture))),
+    { mode: 0o600 },
+  );
+  const env = {
+    ...process.env,
+    ...Object.fromEntries(container.environment.map((entry) => [entry.name, entry.value])),
+    ERASURE_SUPPRESSION_HMAC_KEY: vectors.key,
+    EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: vectors.key,
+    ERASURE_FIXTURE_BUNDLE_FILE: bundleFile,
+    ERASURE_FIXTURE_MODELS_ONLY: "1",
+    HOME: dir,
+    BASH_ENV: bashEnv,
+    RUBYOPT: "-r" + fileURLToPath(new URL("bootstrap-http.rb", fixture)),
+  };
+  const produced = await run("/bin/bash", ["-l", "-c", command], { cwd: dir, env });
+  assert.match(produced.stdout, /^[A-Za-z0-9+/]+=*\n$/);
+  assert.equal(produced.stderr, "");
+  const sealed = decryptTransport(produced.stdout, pair.privateKey);
+  const facts = railsEvidenceSchema.parse(
+    openPlan(sealed.toString(), vectors.key, "rails-evidence"),
+  );
+  assert.equal(facts.candidateSha256, transportSha(candidateBytes));
+  assert.equal(facts.erasureAuthoritySha256, transportSha(authorityBytes));
+  assert.equal(facts.facts.length, 3);
+  const capture = path.join(dir, "cloudwatch.json"),
+    privateKey = path.join(dir, "recipient.private.pem"),
+    out = path.join(dir, "rails.sealed");
+  await writeFile(
+    capture,
+    JSON.stringify({
+      events: [
+        { message: "profile startup noise" },
+        { message: produced.stdout },
+        { message: "bundler warning" },
+      ],
+    }),
+    {
+      mode: 0o600,
+    },
+  );
+  await writeFile(privateKey, pair.privateKey, { mode: 0o600 });
+  assert.equal(await decryptRailsFile({ capture, privateKey, out }), transportSha(sealed));
+  assert.equal(await readFile(out, "utf8"), sealed.toString());
+  await assert.rejects(decryptRailsFile({ capture, privateKey, out }), /EEXIST/);
+  await assert.rejects(
+    run("/bin/bash", ["-l", "-c", command], {
+      cwd: dir,
+      env: { ...env, ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM: undefined },
+    }),
+    (error: unknown) => {
+      const failed = z.object({ stdout: z.string(), stderr: z.string() }).parse(error);
+      assert.equal(failed.stdout, "");
+      assert.match(failed.stderr, /RAILS_TASK_BOOTSTRAP_INVALID/);
+      assert.equal(failed.stderr.includes("fixture_private"), false);
+      return true;
+    },
+  );
+  await assert.rejects(
+    run("/bin/bash", ["-l", "-c", command], {
+      cwd: dir,
+      env: { ...env, ERASURE_FIXTURE_CORRUPT_BUNDLE: "1" },
+    }),
+    (error: unknown) => {
+      const failed = z.object({ stdout: z.string(), stderr: z.string() }).parse(error);
+      assert.equal(failed.stdout, "");
+      assert.match(failed.stderr, /RAILS_BUNDLE_FETCH_OR_SHA_INVALID/);
+      assert.equal(failed.stderr.includes("fixture_private"), false);
+      return true;
+    },
+  );
+  await assert.rejects(
+    run("/bin/bash", ["-l", "-c", command], {
+      cwd: dir,
+      env: { ...env, ERASURE_FIXTURE_HTTP_STATUS: "503" },
+    }),
+    (error: unknown) => {
+      const failed = z.object({ stdout: z.string(), stderr: z.string() }).parse(error);
+      assert.equal(failed.stdout, "");
+      assert.match(failed.stderr, /RAILS_BUNDLE_FETCH_OR_SHA_INVALID/);
+      return true;
+    },
+  );
+});
+void test("task overrides disable Honeybadger report data and Scout monitoring", () => {
+  const result = makeTaskOverrides({
+    bundleSha: transportSha("synthetic-bundle"),
+    bundleUrl: bundleUrl(),
+    publicPem: pair.publicKey,
+    container: "rails-app",
+  });
+  const env = new Map(
+    result.overrides.containerOverrides[0]?.environment.map((entry) => [entry.name, entry.value]),
+  );
+  assert.equal(env.get("HONEYBADGER_REPORT_DATA"), "false");
+  assert.equal(env.get("SCOUT_MONITOR"), "false");
+});
+void test("capture selects exactly one structural envelope line and never joins profile noise or fragments", () => {
+  const line = Buffer.from(
+    JSON.stringify({
+      version: 1,
+      algorithm: "RSA-3072-OAEP-SHA256+AES-256-GCM",
+      recipientSha256: "0".repeat(64),
+      plaintextSha256: "1".repeat(64),
+      wrappedKey: Buffer.alloc(384).toString("base64"),
+      iv: "0".repeat(24),
+      tag: "0".repeat(32),
+      ciphertext: Buffer.from("synthetic-ciphertext").toString("base64"),
+    }),
+  ).toString("base64");
+  assert.equal(
+    transportLineFromCapture('{"profile":"noise"}\nBundler warning\n' + line + "\nmore noise\n"),
+    line,
+  );
+  assert.equal(
+    transportLineFromCapture(
+      JSON.stringify({
+        events: [
+          { message: "profile noise" },
+          { message: line + "\n" },
+          { message: "bundler warning" },
+        ],
+      }),
+    ),
+    line,
+  );
+  assert.throws(
+    () => transportLineFromCapture("noise only"),
+    /TRANSPORT_ENVELOPE_LINE_COUNT_INVALID/,
+  );
+  assert.throws(
+    () => transportLineFromCapture(line + "\n" + line),
+    /TRANSPORT_ENVELOPE_LINE_COUNT_INVALID/,
+  );
+  assert.throws(
+    () =>
+      transportLineFromCapture(
+        JSON.stringify({
+          events: [
+            { message: line.slice(0, line.length / 2) },
+            { message: line.slice(line.length / 2) },
+          ],
+        }),
+      ),
+    /TRANSPORT_ENVELOPE_LINE_COUNT_INVALID/,
+  );
+});
+void test("key resolution uses production name first, supports fallback, and rejects conflicts and missing bytes", () => {
+  assert.equal(suppressionKey({ ERASURE_SUPPRESSION_HMAC_KEY: key }), key);
+  assert.equal(suppressionKey({ EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: key }), key);
+  assert.equal(
+    suppressionKey({
+      ERASURE_SUPPRESSION_HMAC_KEY: key,
+      EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: key,
+    }),
+    key,
+  );
+  assert.throws(
+    () =>
+      suppressionKey({
+        ERASURE_SUPPRESSION_HMAC_KEY: key,
+        EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "other",
+      }),
+    /SUPPRESSION_KEY_ENV_CONFLICT/,
+  );
+  assert.throws(() => suppressionKey({}), /SUPPRESSION_KEY_REQUIRED/);
+});

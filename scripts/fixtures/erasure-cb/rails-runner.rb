@@ -1,7 +1,7 @@
 # Plain-Ruby fixture runner. All model/connection boundaries are in-memory stubs.
 require 'json'
 require 'time'
-require_relative '../../rails-erasure-cb-support'
+require_relative '../../rails-erasure-cb-support' unless defined?(ErasureCbSupport)
 
 vectors = JSON.parse(File.read(File.join(__dir__, 'normalization-vectors.json')))
 vectors.fetch('cases').each do |row|
@@ -60,4 +60,4 @@ class AccountSubscription < FixtureModel; end
 class SellablePurchase < FixtureModel; end
 class Gift < FixtureModel; end
 at_exit { raise 'logger_not_restored' unless ActiveRecord::Base.logger == :fixture_logger }
-load File.expand_path('../../rails-erasure-cb-evidence.rb', __dir__)
+load File.expand_path('../../rails-erasure-cb-evidence.rb', __dir__) unless ENV['ERASURE_FIXTURE_MODELS_ONLY'] == '1'

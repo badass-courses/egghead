@@ -1,4 +1,4 @@
-# Run with `rails runner /approved/path/rails-erasure-cb-evidence.rb` in Rails.
+# Invoke through the approved ECS bootstrap so Rails boot output is suppressed.
 # Read-only Postgres transaction, no callbacks, saves, provider calls or stdout rows.
 require 'json'
 require 'openssl'
@@ -7,8 +7,12 @@ require 'time'
 require_relative 'rails-erasure-cb-support'
 
 begin
+  transport_output = defined?(ERASURE_CB_TRANSPORT_OUTPUT) ? ERASURE_CB_TRANSPORT_OUTPUT : STDOUT.dup
+  STDOUT.reopen(File::NULL, 'w')
+  $stdout = STDOUT
   old_logger = defined?(ActiveRecord::Base) ? ActiveRecord::Base.logger : nil
-  key = ENV.fetch('EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY')
+  recipient = ErasureCbSupport.recipient_key(ENV['ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM'])
+  key = ErasureCbSupport.suppression_key
   candidate_bytes = File.binread(ENV.fetch('ERASURE_CANDIDATE_FILE'))
   request = JSON.parse(candidate_bytes)
   raise 'candidate_version' unless request.fetch('version') == 2
@@ -98,10 +102,12 @@ begin
   payload = { version: 2, capturedAt: Time.now.utc.iso8601(3), candidateSha256: Digest::SHA256.hexdigest(candidate_bytes), erasureDateAuthority: authority.fetch('approval'), erasureAuthoritySha256: Digest::SHA256.hexdigest(authority_bytes), facts: facts }
   sealed = ErasureCbSupport.seal(payload, key)
   File.open(ENV.fetch('ERASURE_RAILS_EVIDENCE_OUT'), File::WRONLY | File::CREAT | File::EXCL, 0600) { |file| file.write(sealed) }
-  puts JSON.generate({ event: 'rails_erasure_evidence', candidates: facts.length, partial: facts.count { |f| f[:evidence][:coverage] == 'partial' }, unknownErasureDates: facts.count { |f| f[:evidence][:erasureAt].nil? }, sha256: Digest::SHA256.hexdigest(sealed) })
+  transport_output.write(ErasureCbSupport.transport(sealed, recipient) + "\n")
+  transport_output.flush
 rescue
   warn JSON.generate({ event: 'rails_erasure_evidence_failed', code: 'RAILS_READ_OR_AUTHORITY_INVALID' })
   exit 1
 ensure
   ActiveRecord::Base.logger = old_logger if defined?(ActiveRecord::Base) && defined?(old_logger)
+  transport_output.close if defined?(transport_output) && transport_output && !transport_output.closed?
 end

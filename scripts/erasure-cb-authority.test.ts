@@ -1,0 +1,159 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { z } from "zod";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import {
+  collectAuthority,
+  authorityQueries,
+  AUTHORITY_START,
+  verifyAuthorityRequery,
+} from "./erasure-cb-authority";
+import { sha } from "./erasure-cb-model";
+import { sequence } from "./erasure-cb-sequence";
+
+const key = "synthetic-authority-key";
+const endTime = "2026-03-01T00:00:00.000Z";
+const rows = [
+  {
+    _time: "2026-02-06T00:00:00Z",
+    event_time: "2026-02-06T00:00:00Z",
+    email: "erase@example.invalid",
+  },
+  {
+    _time: "2026-02-07T00:00:00Z",
+    event_time: "2026-02-07T00:00:00Z",
+    email: " ERASE@EXAMPLE.INVALID ",
+  },
+  {
+    _time: "2026-02-08T00:00:00Z",
+    event_time: "2026-02-08T00:00:00Z",
+    email: "other@example.invalid",
+  },
+  { _time: "2026-02-09T00:00:00Z", event_time: "2026-02-09T00:00:00Z", email: null },
+  { _time: "2026-02-10T00:00:00Z", event_time: "2026-02-10T00:00:00Z", email: "  " },
+];
+function tabular(data: Record<string, unknown>[], fields: string[], partial = false) {
+  return {
+    format: "tabular",
+    status: { isPartial: partial, isEstimate: false },
+    tables: [
+      {
+        fields: fields.map((name) => ({ name })),
+        columns: fields.map((name) => data.map((row) => row[name])),
+      },
+    ],
+  };
+}
+function httpFor(
+  data: Record<string, unknown>[],
+  count = data.length,
+  partial = false,
+): typeof fetch {
+  return (raw, options) => {
+    const url = new URL(raw instanceof Request ? raw.url : raw);
+    assert.equal(url.origin, "https://api.axiom.co");
+    assert.equal(url.pathname, "/v1/datasets/_apl");
+    assert.equal(url.searchParams.get("nocache"), "true");
+    assert.equal(options?.method, "POST");
+    assert.equal(options?.redirect, "error");
+    assert.equal(typeof options?.body, "string");
+    const request = z
+      .object({ apl: z.string(), startTime: z.string(), endTime: z.string() })
+      .parse(JSON.parse(typeof options?.body === "string" ? options.body : "null"));
+    assert.equal(request.startTime, AUTHORITY_START);
+    assert.equal(request.endTime, endTime);
+    assert.ok(request.apl.includes("['unknown.event']"));
+    assert.equal(request.apl.includes("message"), false);
+    return Promise.resolve(
+      Response.json(
+        request.apl.includes("summarize row_count")
+          ? tabular([{ row_count: count }], ["row_count"])
+          : tabular(data, ["_time", "event_time", "email"], partial),
+      ),
+    );
+  };
+}
+async function input() {
+  const hmac = await suppressionHmac("erase@example.invalid", key);
+  const candidateBytes = JSON.stringify({ version: 2, hmacs: [hmac] }) + "\n";
+  return {
+    candidateBytes,
+    candidateSha: sha(candidateBytes),
+    endTime,
+    key,
+    token: "synthetic-query-token",
+  };
+}
+void test("authority pins api.axiom.co and refuses every alternate host before HTTP", async () => {
+  const args = await input();
+  let calls = 0;
+  const http: typeof fetch = (url, options) => {
+    calls++;
+    return httpFor(rows)(url, options);
+  };
+  await sequence(
+    ["api.eu.axiom.co", "api.axiom.co.evil.invalid", "https://api.axiom.co", ""],
+    async (apiHost) => {
+      await assert.rejects(collectAuthority({ ...args, apiHost, http }), /AXIOM_API_HOST_REFUSED/);
+    },
+  );
+  assert.equal(calls, 0);
+  const accepted = await collectAuthority({ ...args, apiHost: "api.axiom.co", http });
+  assert.equal(accepted.receipt.apiHost, "api.axiom.co");
+  assert.equal(calls, 2);
+});
+void test("authority uses exact confirmed columns, counts missing email, reduces duplicate starts and re-queries deterministically", async () => {
+  const args = await input();
+  const first = await collectAuthority({ ...args, http: httpFor(rows) });
+  const second = await collectAuthority({ ...args, http: httpFor(rows.toReversed()) });
+  assert.equal(first.authorityBytes, second.authorityBytes);
+  verifyAuthorityRequery(first.receipt, second.receipt);
+  assert.throws(
+    () =>
+      verifyAuthorityRequery(first.receipt, { ...second.receipt, authoritySha256: "0".repeat(64) }),
+    /AUTHORITY_REQUERY_MISMATCH/,
+  );
+  assert.equal(first.receipt.authoritySha256, sha(first.authorityBytes));
+  assert.equal(first.receipt.rowCount, 5);
+  assert.equal(first.receipt.no_email, 2);
+  assert.equal(first.receipt.matchedEvents, 2);
+  assert.equal(first.receipt.authorityRecords, 1);
+  assert.equal(first.authorityBytes.includes("2026-02-07T00:00:00.000Z"), true);
+  assert.equal(first.authorityBytes.includes("example.invalid"), false);
+  assert.equal(JSON.stringify(first.receipt).includes("example.invalid"), false);
+  assert.match(first.authorityBytes, /axiom-query:/);
+});
+void test("authority refuses incomplete query results and candidate pin drift", async () => {
+  const args = await input();
+  await assert.rejects(
+    collectAuthority({ ...args, http: httpFor(rows, 6) }),
+    /AXIOM_RESULT_COUNT_MISMATCH/,
+  );
+  await assert.rejects(
+    collectAuthority({ ...args, http: httpFor(rows, 5, true) }),
+    /AXIOM_RESULT_PARTIAL_OR_ESTIMATED/,
+  );
+  await assert.rejects(
+    collectAuthority({ ...args, candidateSha: "0".repeat(64), http: httpFor(rows) }),
+    /AUTHORITY_CANDIDATE_PIN_MISMATCH/,
+  );
+  await assert.rejects(
+    collectAuthority({
+      ...args,
+      http: () => Promise.resolve(new Response("do not echo raw source", { status: 403 })),
+    }),
+    /AXIOM_QUERY_HTTP_403/,
+  );
+});
+void test("authority refuses invalid timestamps even without email, and rejects out-of-window source times", async () => {
+  const args = await input();
+  await sequence(
+    ["not-a-time", "2026-02-06T12:00:00", "2026-04-01T00:00:00Z"],
+    async (event_time) => {
+      await assert.rejects(
+        collectAuthority({ ...args, http: httpFor([{ ...rows[3], event_time }]) }),
+      );
+    },
+  );
+  assert.throws(() => authorityQueries("2026-02-01T00:00:00Z"), /AUTHORITY_RANGE_INVALID/);
+});
