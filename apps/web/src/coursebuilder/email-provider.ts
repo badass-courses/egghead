@@ -5,7 +5,8 @@ import PostmarkProvider from "next-auth/providers/postmark";
 
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { getCourseBuilderAdapter } from "../db/adapter";
-import { getBetaAuthStorage } from "../server/beta-auth-storage";
+import { getBetaAuthStorage, getLoginOnlyAuthStorage } from "../server/beta-auth-storage";
+import { isLoginOnlyCanary } from "./login-only-canary";
 import { normalizeBetaAuthEmail } from "./beta-auth-email-identity";
 import { isAuthEnabled, isBetaAuthEnabled } from "./auth-capability";
 import { formatMagicSignInLink, sendEmail, sendSignInEmail } from "./email-delivery";
@@ -21,6 +22,9 @@ type VerificationAuthorization =
   | { kind: "self_service"; allowance: SelfServiceAllowance; secret: string };
 
 async function hasSignInIdentity(identifier: string, betaAuth: boolean) {
+  if (isLoginOnlyCanary()) {
+    return Boolean(await getLoginOnlyAuthStorage().getUserByEmail?.(identifier));
+  }
   if (!betaAuth) {
     const adapter = getCourseBuilderAdapter();
     const user =
@@ -61,17 +65,20 @@ export function createPostmarkEmailProvider(
       render(email),
       render(email, { plainText: true }),
     ]);
-    const deliverEmail = betaAuth ? sendSignInEmail : sendEmail;
+    const deliverEmail = betaAuth || isLoginOnlyCanary() ? sendSignInEmail : sendEmail;
     const result = await deliverEmail(
       { from, to: identifier, subject: EGGHEAD_SIGN_IN_SUBJECT, text: textBody, html: htmlBody },
       { apiKey, isSuppressed: check },
     );
-    if (result.status === "suppressed") console.info(formatMagicSignInLink(url));
+    if (result.status === "suppressed" && !isLoginOnlyCanary())
+      console.info(formatMagicSignInLink(url));
   };
   return PostmarkProvider({
     apiKey: apiKey ?? SUPPRESSED_EMAIL_API_KEY,
     from,
-    ...(isBetaAuthEnabled() ? { normalizeIdentifier: normalizeBetaAuthEmail } : {}),
+    ...(isBetaAuthEnabled() || isLoginOnlyCanary()
+      ? { normalizeIdentifier: normalizeBetaAuthEmail }
+      : {}),
     ...(authorization.kind === "self_service" ? { maxAge: SELF_SIGN_IN_ALLOWANCE_MS / 1000 } : {}),
     sendVerificationRequest:
       authorization.kind === "strict"

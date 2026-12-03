@@ -1,4 +1,10 @@
 import NextAuth from "next-auth";
+import { isRedirectError } from "next/dist/client/components/redirect-error";
+import {
+  isLoginOnlyCanary,
+  requireConstrainedAuth,
+  LoginOnlySignInRefused,
+} from "../coursebuilder/login-only-canary";
 import PostmarkProvider from "next-auth/providers/postmark";
 import { authConfig, isEmailAuthConfigured } from "../coursebuilder/auth-config";
 import { createPostmarkEmailProvider } from "../coursebuilder/email-provider";
@@ -16,6 +22,17 @@ export async function signInFromOwnForm(input: { email: string; form: FormData }
   if (!isEmailAuthConfigured()) throw new Error("Email sign-in is disabled");
   const secret = authConfig.secret;
   if (!secret) throw new Error("Email sign-in secret is missing");
+  if (isLoginOnlyCanary()) {
+    requireConstrainedAuth();
+    try {
+      return await signIn("postmark", input.form);
+    } catch (error) {
+      if (isRedirectError(error)) throw error;
+      // Server actions rethrow Auth.js causes to their platform logger. Keep
+      // that second error surface closed too, not only Auth.js own logger.
+      throw new LoginOnlySignInRefused();
+    }
+  }
   if (isBetaAuthEnabled()) {
     // Reclaim is not part of this capability. Support must lift tombstones;
     // both initial requests and callbacks use the ordinary strict adapter.

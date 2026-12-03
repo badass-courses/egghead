@@ -1,6 +1,7 @@
 import type { SuppressionCheck } from "@egghead/core/erasure-suppression";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { getEnv } from "../env";
+import { isLoginOnlyCanary, requireConstrainedAuth } from "./login-only-canary";
 import { isReadOnlyBeta } from "../runtime";
 import { isAuthEnabled, isBetaAuthEnabled, requireBetaAuthSuppressionKey } from "./auth-capability";
 
@@ -63,6 +64,7 @@ export async function sendEmail(email: OutboundEmail, options: SendEmailOptions)
 export async function sendSignInEmail(email: OutboundEmail, options: SendEmailOptions) {
   if (!isAuthEnabled()) return { status: "disabled" } as const;
   requireBetaAuthSuppressionKey();
+  if (isLoginOnlyCanary()) requireConstrainedAuth();
   if (isBetaAuthEnabled() && !isEmailDeliveryEnabled(getEnv("SEND_EMAILS"))) {
     return { status: "disabled" } as const;
   }
@@ -85,6 +87,7 @@ async function deliverEmail(
   }
 
   if (!deliveryEnabled) {
+    if (isLoginOnlyCanary()) throw new Error("Login-only email delivery is disabled");
     log(formatSuppressedEmail(email));
     return { status: "suppressed" } as const;
   }

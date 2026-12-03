@@ -3,7 +3,8 @@ import type { NextAuthConfig } from "next-auth";
 import { logger } from "@coursebuilder/utils/logger";
 
 import { getCourseBuilderAdapter } from "../db/adapter";
-import { getBetaAuthStorage } from "../server/beta-auth-storage";
+import { getBetaAuthStorage, getLoginOnlyAuthStorage } from "../server/beta-auth-storage";
+import { isLoginOnlyCanary, requireConstrainedAuth } from "./login-only-canary";
 import { normalizeBetaAuthEmail } from "./beta-auth-email-identity";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { isAuthEnabled, isBetaAuthEnabled, requireBetaAuthSuppressionKey } from "./auth-capability";
@@ -22,7 +23,7 @@ const LOCAL_EMAIL_FROM = "egghead development <no-reply@egghead.local>";
 const authSecret = getAuthSecret();
 
 export function isGithubAuthConfigured() {
-  if (!isAuthEnabled()) return false;
+  if (!isAuthEnabled() || isLoginOnlyCanary()) return false;
   const githubClientId = getEnv("GITHUB_CLIENT_ID");
   const githubClientSecret = getEnv("GITHUB_CLIENT_SECRET");
 
@@ -50,7 +51,7 @@ function getAuthProviders(): NextAuthConfig["providers"] {
   const postmarkFromEmail = getEnv("POSTMARK_FROM_EMAIL");
   const providers: NextAuthConfig["providers"] = [];
 
-  if (githubClientId && githubClientSecret) {
+  if (!isLoginOnlyCanary() && githubClientId && githubClientSecret) {
     providers.push(
       createGithubProvider({
         clientId: githubClientId,
@@ -86,24 +87,32 @@ async function claimAnonymousProgressOnSignIn(userId: string) {
 const adapter = createAuthJsAdapter(getCourseBuilderAdapter());
 const readOnlyBeta = isReadOnlyBeta();
 const betaAuth = isBetaAuthEnabled();
+const loginOnly = isLoginOnlyCanary();
+const loginOnlyStorage = loginOnly ? getLoginOnlyAuthStorage() : undefined;
 const checkSuppression = runtimeSuppressionCheck("send");
 const resolvedAuthConfig = createAuthConfig({
-  adapter: betaAuth
-    ? getBetaAuthStorage()
-    : readOnlyBeta
-      ? createBetaSessionAdapter(adapter)
-      : adapter,
+  adapter:
+    loginOnlyStorage ??
+    (betaAuth ? getBetaAuthStorage() : readOnlyBeta ? createBetaSessionAdapter(adapter) : adapter),
   providers: getAuthProviders(),
-  ...(betaAuth
+  ...(loginOnlyStorage
     ? {
         allowNewUsers: false,
         authorizeSignIn: async (email: string | null | undefined) => {
-          requireBetaAuthSuppressionKey();
-          return !(await checkSuppression(email ?? ""));
+          requireConstrainedAuth();
+          return Boolean(email && (await loginOnlyStorage.getUserByEmail?.(email)));
         },
       }
-    : {}),
-  ...(readOnlyBeta
+    : betaAuth
+      ? {
+          allowNewUsers: false,
+          authorizeSignIn: async (email: string | null | undefined) => {
+            requireBetaAuthSuppressionKey();
+            return !(await checkSuppression(email ?? ""));
+          },
+        }
+      : {}),
+  ...(readOnlyBeta || loginOnly
     ? {}
     : {
         onSignIn: claimAnonymousProgressOnSignIn,
@@ -114,13 +123,19 @@ const resolvedAuthConfig = createAuthConfig({
 
 export const authConfig = {
   ...resolvedAuthConfig,
-  ...(betaAuth
+  ...(betaAuth || loginOnly
     ? {
         // Auth.js defaults include Error causes and adapter arguments. A failed
-        // beta sign-in must not log credentials, link tokens or private mailboxes.
+        // constrained sign-in must not log credentials, links or private mailboxes.
         logger: {
-          error: () => console.error("[auth] Beta authentication failed"),
-          warn: () => console.warn("[auth] Beta authentication warning"),
+          error: () =>
+            console.error(
+              loginOnly ? "[auth] Sign-in failed" : "[auth] Beta authentication failed",
+            ),
+          warn: () =>
+            console.warn(
+              loginOnly ? "[auth] Sign-in warning" : "[auth] Beta authentication warning",
+            ),
           debug: () => undefined,
         },
       }

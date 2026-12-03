@@ -6,7 +6,7 @@ import { drizzle, type MySql2Database } from "drizzle-orm/mysql2";
 
 import { getEggheadMysqlPool } from "./local-docker";
 import { getAuthMysqlPool } from "./auth-database";
-import { isBetaAuthEnabled } from "../coursebuilder/auth-capability";
+import { isConstrainedAuthEnabled } from "../coursebuilder/login-only-canary";
 import { mysqlTable } from "./mysql-table";
 import * as schema from "./schema";
 
@@ -59,9 +59,9 @@ export function getCourseBuilderAdapter() {
 
 let authAdapter: CourseBuilderAuthAdapter | undefined;
 
-/** Only the opted-in beta auth facade receives this separately guarded writer. */
+/** Only opted-in constrained auth facades receive this separately guarded writer. */
 export function getAuthCourseBuilderAdapter() {
-  if (!isBetaAuthEnabled()) return getCourseBuilderAdapter();
+  if (!isConstrainedAuthEnabled()) return getCourseBuilderAdapter();
   authAdapter ??= createGuardedAdapter(drizzle(getAuthMysqlPool(), { mode: "default", schema }));
   return authAdapter;
 }
