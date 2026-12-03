@@ -1,7 +1,8 @@
 import mysql from "mysql2/promise";
 import { AUTH_QUERY_FINGERPRINTS, authQueryFingerprint } from "./auth-query-fingerprints";
 
-import { requireConstrainedAuth } from "../coursebuilder/login-only-canary";
+import { isLoginOnlyCanary, requireConstrainedAuth } from "../coursebuilder/login-only-canary";
+import { getEggheadRuntime } from "../runtime";
 import { getEnv } from "../env";
 import { assertDatabaseUrlForRuntime, mysqlConnectionOptionsFromUrl } from "./local-docker";
 
@@ -124,6 +125,11 @@ export function getAuthMysqlPool() {
   pool = guardAuthConnection(
     mysql.createPool({
       ...mysqlConnectionOptionsFromUrl(raw),
+      // PlanetScale/Vitess supported tablet target; credentials still bind the
+      // approved branch. Do not inherit a replica/default target for auth.
+      ...(isLoginOnlyCanary() && getEggheadRuntime() === "production"
+        ? { database: "@primary" }
+        : {}),
       multipleStatements: false,
     }),
   );

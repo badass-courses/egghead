@@ -98,9 +98,14 @@ const resolvedAuthConfig = createAuthConfig({
   ...(loginOnlyStorage
     ? {
         allowNewUsers: false,
-        authorizeSignIn: async (email: string | null | undefined) => {
+        authorizeSignIn: async (email: string | null | undefined, phase) => {
           requireConstrainedAuth();
-          return Boolean(email && (await loginOnlyStorage.getUserByEmail?.(email)));
+          // Initial requests acknowledge every identity identically. Storage
+          // and delivery independently refuse ineligible identities silently.
+          return (
+            phase === "request" ||
+            Boolean(email && (await loginOnlyStorage.getUserByEmail?.(email)))
+          );
         },
       }
     : betaAuth

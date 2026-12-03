@@ -1,3 +1,5 @@
+import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
+import { isLoginOnlySuppressed } from "./login-only-suppression";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { isBetaAuthEnabled, requireBetaAuthSuppressionKey } from "../coursebuilder/auth-capability";
 import { requireConstrainedAuth } from "../coursebuilder/login-only-canary";
@@ -6,20 +8,58 @@ import { consumeLoginOnlyToken } from "./login-only-token";
 import { createAuthJsAdapter } from "./auth-js-adapter";
 import { createBetaAuthAdapter } from "./beta-auth-adapter";
 
+function loginOnlyAdapter() {
+  return createAuthJsAdapter(getAuthCourseBuilderAdapter());
+}
+
 /** Login-only uses the same narrow existing-user facade, without OAuth linking. */
 export function getLoginOnlyAuthStorage() {
-  const adapter = createBetaAuthAdapter(
-    () => ({
-      ...createAuthJsAdapter(getAuthCourseBuilderAdapter()),
-      useVerificationToken: consumeLoginOnlyToken,
-    }),
-    {
-      assertConfigured: requireConstrainedAuth,
-      isSuppressed: runtimeSuppressionCheck("send"),
-    },
-  );
+  const adapter = createBetaAuthAdapter(loginOnlyAdapter, {
+    assertConfigured: requireConstrainedAuth,
+    isSuppressed: isLoginOnlySuppressed,
+  });
+  async function eligibleUser(email: string) {
+    requireConstrainedAuth();
+    try {
+      if (await isLoginOnlySuppressed(email)) return null;
+      const user = await loginOnlyAdapter().getUserByEmail?.(email);
+      if (
+        !user ||
+        normalizeSuppressionEmail(email) !== normalizeSuppressionEmail(user.email) ||
+        (await isLoginOnlySuppressed(user.email))
+      )
+        return null;
+      return user;
+    } catch {
+      console.error("[auth] Login-only identity lookup failed");
+      return null;
+    }
+  }
   return {
     ...adapter,
+    // Auth.js performs this lookup before the request callback. A refusal is
+    // null, not an exception revealing suppression through a different page.
+    getUserByEmail: eligibleUser,
+    async createVerificationToken(
+      token: Parameters<NonNullable<typeof adapter.createVerificationToken>>[0],
+    ) {
+      if (!(await eligibleUser(token.identifier))) return token;
+      try {
+        const storage = loginOnlyAdapter();
+        if (!storage.createVerificationToken) throw new Error("Auth token storage is unavailable");
+        return await storage.createVerificationToken(token);
+      } catch {
+        console.error("[auth] Login-only token persistence failed");
+        return token;
+      }
+    },
+    async useVerificationToken(token: Parameters<typeof consumeLoginOnlyToken>[0]) {
+      requireConstrainedAuth();
+      // Burn the exact pair BEFORE eligibility checks, even when it is refused
+      // now. Only a successful one-row DELETE can ever reach a session.
+      const claimed = await consumeLoginOnlyToken(token);
+      return claimed && (await eligibleUser(token.identifier)) ? claimed : null;
+    },
     async createUser() {
       throw new Error("Login-only registration is closed");
     },

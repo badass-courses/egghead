@@ -16,7 +16,10 @@ const fixture = vi.hoisted(() => ({
   responseHeaders: new Headers(),
   headers: new Headers({ host: "login-canary.example.test", "x-forwarded-proto": "https" }),
   failSql: false,
+  failTokenInsert: false,
   disappearOnConsume: false,
+  pools: new Array<{ user?: string; database?: string }>(),
+  staleReader: false,
 }));
 vi.mock("next/headers", () => ({
   headers: async () => fixture.headers,
@@ -34,7 +37,8 @@ vi.mock("next/headers", () => ({
 }));
 vi.mock("mysql2/promise", () => ({
   default: {
-    createPool: (options: { user?: string }) => {
+    createPool: (options: { user?: string; database?: string }) => {
+      fixture.pools.push(options);
       const reader = options.user === "reader";
       async function query(
         input: string | { sql: string; rowsAsArray?: boolean },
@@ -46,7 +50,8 @@ vi.mock("mysql2/promise", () => ({
         if (reader && !/^select /i.test(sql)) throw new Error("Reader cannot write");
         let rows: Array<Record<string, unknown>> = [];
         if (sql.includes("from `egghead_ErasureSuppression`")) {
-          if (fixture.suppressed.has(String(values[0]))) rows = [{ hmac: values[0] }];
+          if (!(reader && fixture.staleReader) && fixture.suppressed.has(String(values[0])))
+            rows = [{ hmac: values[0] }];
         } else if (sql.includes("from `egghead_User`")) {
           rows = [...fixture.users.values()].filter((user) =>
             sql.includes("where `egghead_User`.`email`")
@@ -58,6 +63,7 @@ vi.mock("mysql2/promise", () => ({
           if (user) user["emailVerified"] = values[1];
           return [{ affectedRows: user ? 1 : 0 }, []];
         } else if (sql.startsWith("insert into `egghead_VerificationToken`")) {
+          if (fixture.failTokenInsert) throw new Error(`${MEMBER} ${LINK_MATERIAL}`);
           fixture.tokens.set(String(values[0]), {
             identifier: values[0],
             token: values[1],
@@ -126,7 +132,10 @@ beforeEach(async () => {
   fixture.responseHeaders.delete("set-cookie");
   fixture.headers.delete("cookie");
   fixture.failSql = false;
+  fixture.failTokenInsert = false;
   fixture.disappearOnConsume = false;
+  fixture.pools.length = 0;
+  fixture.staleReader = false;
   sent.length = 0;
   logs.length = 0;
   providerFails = false;
@@ -275,6 +284,7 @@ it("unknown requests and an already-issued now-unknown callback cannot mail or c
   expect(sent).toHaveLength(0);
   await noSession();
   expect(fixture.users.size).toBe(0);
+  expect(fixture.tokens.size).toBe(0);
   assertPrivateLogs();
 });
 it("suppressed requests and a link issued before suppression cannot send, reclaim or authenticate", async () => {
@@ -287,6 +297,7 @@ it("suppressed requests and a link issued before suppression cannot send, reclai
   expect(sent).toHaveLength(0);
   await noSession();
   expect(fixture.suppressed.size).toBe(1);
+  expect(fixture.tokens.size).toBe(0);
   assertPrivateLogs();
 });
 async function ownForm(email: string) {
@@ -298,16 +309,107 @@ async function ownForm(email: string) {
   form.set("email", email);
   form.set("redirectTo", "/profile");
   try {
-    await actionAsyncStorage.run({ isAction: true }, () => signInFromOwnForm({ email, form }));
+    return await actionAsyncStorage.run({ isAction: true }, () =>
+      signInFromOwnForm({ email, form }),
+    );
   } catch (error) {
     // Server action redirects and Auth.js access refusals are expected outcomes.
-    if (
-      !isRedirectError(error) &&
-      !(error instanceof Error && error.message === "Login-only sign-in failed")
-    )
-      throw error;
+    if (isRedirectError(error)) return { redirect: error.digest };
+    if (error instanceof Error && error.message === "Login-only sign-in failed")
+      return { error: error.message };
+    throw error;
   }
 }
+function outwardCookies(values: string[]) {
+  return values.map((value) => {
+    const [pair = ""] = value.split(";");
+    const separator = pair.indexOf("=");
+    if (!pair.slice(0, separator).endsWith("authjs.csrf-token")) return value;
+    // Only the random CSRF token/hash varies; all other cookie values and
+    // attributes compare exactly, so masking cannot hide identity markers.
+    expect(decodeURIComponent(pair.slice(separator + 1))).toMatch(/^[a-f0-9]{64}\|[a-f0-9]{64}$/);
+    return value.replace(/=[^;]*/, "=<csrf-nonce>");
+  });
+}
+it.each([
+  ["public", "healthy"],
+  ["own-form", "healthy"],
+  ["public", "provider"],
+  ["own-form", "provider"],
+  ["public", "sql"],
+  ["own-form", "sql"],
+  ["public", "token-store"],
+  ["own-form", "token-store"],
+])(
+  "%s %s: member, unknown and suppressed requests have the same outward response",
+  async (surface, failure) => {
+    providerFails = failure === "provider";
+    fixture.failSql = failure === "sql";
+    fixture.failTokenInsert = failure === "token-store";
+    async function outcome(identity: "member" | "unknown" | "suppressed") {
+      fixture.cookies.clear();
+      fixture.responseHeaders.delete("set-cookie");
+      fixture.tokens.clear();
+      fixture.suppressed.clear();
+      sent.length = 0;
+      if (identity === "suppressed") fixture.suppressed.add(await suppressionHmac(MEMBER, KEY));
+      const email = identity === "unknown" ? UNKNOWN : MEMBER;
+      let result: unknown;
+      if (surface === "public") {
+        const response = await signIn(email);
+        result = {
+          status: response.status,
+          headers: [...response.headers].filter(([name]) => name !== "set-cookie"),
+          body: await response.text(),
+          cookies: outwardCookies(response.headers.getSetCookie()),
+        };
+      } else {
+        result = {
+          result: await ownForm(email),
+          cookies: outwardCookies(fixture.responseHeaders.getSetCookie()),
+        };
+      }
+      expect(sent.length).toBe(
+        identity === "member" && (failure === "healthy" || failure === "token-store") ? 1 : 0,
+      );
+      expect(fixture.tokens.size).toBe(
+        identity === "member" && (failure === "healthy" || failure === "provider") ? 1 : 0,
+      );
+      expect(fixture.sessions.size).toBe(0);
+      return result;
+    }
+    // These share an isolated fixture: exercise each state sequentially.
+    const outcomes = [
+      await outcome("member"),
+      await outcome("unknown"),
+      await outcome("suppressed"),
+    ];
+    expect(outcomes[1]).toEqual(outcomes[0]);
+    expect(outcomes[2]).toEqual(outcomes[0]);
+    if (failure === "provider") {
+      const signals = logs.filter((args) => args[0] === "[auth] Login-only email delivery failed");
+      expect(signals).toEqual([["[auth] Login-only email delivery failed"]]);
+    }
+    if (failure === "token-store") {
+      expect(
+        logs.filter((args) => args[0] === "[auth] Login-only token persistence failed"),
+      ).toEqual([["[auth] Login-only token persistence failed"]]);
+    }
+    assertPrivateLogs();
+  },
+);
+it("canary suppression is authoritative on the primary auth pool even if the reader is stale", async () => {
+  fixture.staleReader = true;
+  fixture.suppressed.add(await suppressionHmac(MEMBER, KEY));
+  await signIn(MEMBER);
+  expect(sent).toHaveLength(0);
+  expect(fixture.tokens.size).toBe(0);
+  const reads = fixture.sql.filter((query) => query.sql.includes("egghead_ErasureSuppression"));
+  expect(reads.length).toBeGreaterThan(0);
+  expect(reads.every((query) => !query.reader)).toBe(true);
+  expect(fixture.pools.find((pool) => pool.user === "auth")?.database).toBe("@primary");
+  assertPrivateLogs();
+});
 it("the assembled own form signs in only an existing identity and never reclaims suppression", async () => {
   await ownForm(UNKNOWN);
   expect(sent).toHaveLength(0);
