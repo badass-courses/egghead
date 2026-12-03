@@ -40,6 +40,7 @@ const explainedReasons = new Set<string>([
  * are deliberately not accepted here. The observation clock stays fixed.
  */
 export async function replayGrantCopy(input: {
+  erasureSupportKey: string;
   events: ShadowEvent[];
   stripe: ShadowStripeReader;
   catalogue?: TenantCatalogue;
@@ -51,13 +52,20 @@ export async function replayGrantCopy(input: {
   rails: RailsGrantSnapshot[];
   now: number;
 }) {
+  if (!input.erasureSupportKey)
+    throw new Error("Configured replay requires the suppression HMAC key");
   const store = new MemoryGrantStore(input.mapping, input.grants);
   const counts: Record<string, number> = {};
   const log = (summary: { counts: Record<string, number> }) => {
     for (const [key, value] of Object.entries(summary.counts))
       counts[key] = (counts[key] ?? 0) + value;
   };
-  const deps: GrantDependencies = { stripe: input.stripe, store, log };
+  const deps: GrantDependencies = {
+    stripe: input.stripe,
+    store,
+    log,
+    erasureSupportKey: input.erasureSupportKey,
+  };
   if (input.catalogue) deps.catalogue = input.catalogue;
   if (input.pauseWaivers) deps.pauseWaivers = input.pauseWaivers;
   if (input.readTeamPeriod) deps.readTeamPeriod = input.readTeamPeriod;

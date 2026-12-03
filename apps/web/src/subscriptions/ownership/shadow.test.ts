@@ -695,6 +695,9 @@ describe("signed POST and isolation fences", () => {
           ts.isStringLiteral(node.moduleSpecifier)
         ) {
           const specifier = node.moduleSpecifier.text;
+          // Deliberate narrow infrastructure seam: only the dedicated shadow
+          // claim/receipt adapter may import the driver. Pure projection/policy
+          // imports and every other recursive path still reject database drivers.
           if (specifier === "mysql2/promise") {
             expect(path).toBe(resolve(here, "mysql-store.ts"));
           } else {
@@ -718,7 +721,7 @@ describe("signed POST and isolation fences", () => {
     );
   });
 
-  it("fences the grant route to its one fixed SQL store, never app DB, Rails tooling or native writers", () => {
+  it("fences the grant route, catch-up and reconciliation to the fixed SQL store, never app DB or native writers", () => {
     const grants = resolve(dirname(fileURLToPath(import.meta.url)), "../grants");
     const shadow = resolve(grants, "../shadow");
     const visited = new Set<string>();
@@ -740,12 +743,28 @@ describe("signed POST and isolation fences", () => {
           ts.isStringLiteral(node.moduleSpecifier)
         ) {
           const specifier = node.moduleSpecifier.text;
-          if (specifier === "mysql2/promise") expect(path).toBe(resolve(grants, "mysql-store.ts"));
+          if (
+            specifier === "./client" &&
+            path === resolve(grants, "../../inngest/grant-configuration-recovery.ts")
+          ) {
+            // Only the cron entry imports the existing Inngest client, never commerce writers.
+            expect(specifier).toBe("./client");
+          } else if (specifier === "mysql2/promise")
+            expect(path).toBe(resolve(grants, "mysql-store.ts"));
           else {
             expect(specifier).not.toMatch(
               /mysql2|drizzle|\/db|inngest|coursebuilder|mailer|ownership-seam|stripe-billing|child_process|node:fs/,
             );
-            if (specifier.startsWith(".")) walk(resolve(dirname(path), `${specifier}.ts`));
+            if (specifier === "@egghead/core/erasure-sentinel")
+              walk(resolve(grants, "../../../../../packages/core/src/erasure-sentinel.ts"));
+            else if (specifier.startsWith(".")) walk(resolve(dirname(path), `${specifier}.ts`));
+            else if (specifier === "node:timers/promises")
+              expect(path).toBe(resolve(grants, "replay-fetch.ts"));
+            else if (specifier === "node:util")
+              expect([
+                resolve(grants, "catch-up.ts"),
+                resolve(grants, "reconcile-parked.ts"),
+              ]).toContain(path);
             else expect(["zod", "node:crypto", "node:url"]).toContain(specifier);
           }
         }
@@ -754,6 +773,10 @@ describe("signed POST and isolation fences", () => {
       inspect(source);
     };
     walk(resolve(grants, "../../app/api/stripe/subscription-grants/route.ts"));
+    walk(resolve(grants, "catch-up.ts"));
+    walk(resolve(grants, "reconcile-parked.ts"));
+    walk(resolve(grants, "scheduled-recovery.ts"));
+    walk(resolve(grants, "../../inngest/grant-configuration-recovery.ts"));
     expect(visited.has(resolve(grants, "mysql-store.ts"))).toBe(true);
     expect(visited.has(resolve(shadow, "mysql-store.ts"))).toBe(false);
     expect(visited.has(resolve(grants, "read-snapshot.ts"))).toBe(false);

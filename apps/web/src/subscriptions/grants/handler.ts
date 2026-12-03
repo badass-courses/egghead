@@ -1,3 +1,4 @@
+import { erasureSentinelSupportFault } from "@egghead/core/erasure-sentinel";
 import { z } from "zod";
 import { shadowEventSchema, type ShadowEvent, type ShadowSubscription } from "../shadow/projection";
 import { verifyShadowSignature } from "../shadow/handler";
@@ -12,7 +13,11 @@ import {
 } from "./policy";
 import { projectFreshGrantEvent, type PaidEvidence } from "./projection";
 import { mapInOrder } from "./in-order";
-import type { GrantOutcome, GrantReceipt, GrantStore } from "./store";
+import { GrantIdentityDrift } from "./store";
+import { identityDriftFault, configurationParkedFault } from "./parked-fault";
+import { GrantSchemaMissing, GrantStoreUnavailable } from "./schema";
+import { reportGrantWriterAlarm } from "./readiness";
+import type { GrantOutcome, GrantReceipt, GrantStore, GrantResolutionOptions } from "./store";
 import type { PauseWaiverPolicy } from "./pause-waivers";
 import type { TeamPeriodEvidence, TeamPeriodReader } from "./team-period";
 
@@ -69,7 +74,9 @@ function beneficiaryCounts(rows: GrantBoundary[]) {
 }
 function extensionCandidates(rows: GrantBoundary[]) {
   const counts = beneficiaryCounts(rows);
-  return rows.filter((row) => !row.deleted && counts.get(row.beneficiary) === 1);
+  return rows.filter(
+    (row) => !row.deleted && !row.erasureSentinel && counts.get(row.beneficiary) === 1,
+  );
 }
 function sourceRoster(
   rows: GrantBoundary[],
@@ -87,26 +94,60 @@ function sourceRoster(
     period,
   };
 }
+function accessSubjects(
+  snapshot: Awaited<ReturnType<typeof projectFreshGrantEvent>>,
+  event: ShadowEvent,
+) {
+  return snapshot.record.reason === "rails-owner"
+    ? snapshot.record.subscriptions.filter(
+        (sub) =>
+          terminalGrantEvent(event.type, sub.status) ||
+          (!event.type.startsWith("charge.") && (sub.billingAccess || sub.status === "past_due")),
+      )
+    : [];
+}
 const missingLineage: TeamPeriodEvidence = {
   kind: "refused",
   reason: "team_period_lineage_missing",
 };
 
+/** Retry transient discovery/lock drift for three days of event age. */
+export const IDENTITY_DRIFT_RETRY_SECONDS = 3 * 86400;
 export interface GrantDependencies {
   stripe: ShadowStripeReader;
   store: GrantStore;
+  erasureSupportKey?: string | undefined;
   catalogue?: TenantCatalogue;
   pauseWaivers?: PauseWaiverPolicy;
   readTeamPeriod?: TeamPeriodReader;
-  log: (summary: { name: "subscription.grants.complete"; counts: Record<string, number> }) => void;
+  log: (summary: {
+    name:
+      | "subscription.grants.complete"
+      | "subscription.grants.parked"
+      | "subscription.grants.parked_duplicate";
+    counts: Record<string, number>;
+  }) => void;
 }
 
 /** Internal dispatcher for signature-verified delivery or explicit offline replay.
  * No HTTP caller can supply observations or bypass fresh reads through this API.
  */
-export async function dispatchGrantEvent(raw: unknown, deps: GrantDependencies, now = Date.now()) {
+export async function dispatchGrantEvent(
+  raw: unknown,
+  deps: GrantDependencies,
+  now = Date.now(),
+  resolution?: GrantResolutionOptions,
+) {
   const event = shadowEventSchema.safeParse(raw);
   if (!event.success) return { status: "ignored" as const };
+  const assertBinding = (snapshot: Awaited<ReturnType<typeof projectFreshGrantEvent>>) => {
+    if (resolution?.expectedCustomerId) {
+      const ids = snapshot.resolvedCustomerIds();
+      if (ids.length !== 1 || ids[0] !== resolution.expectedCustomerId)
+        throw new Error("Fresh resolution customer binding changed");
+    }
+  };
+  let preparation: "pending" | "identity_only" | "ready" = "pending";
   let preflight: Awaited<ReturnType<typeof projectFreshGrantEvent>> | undefined;
   const periods = new Map<
     string,
@@ -117,11 +158,76 @@ export async function dispatchGrantEvent(raw: unknown, deps: GrantDependencies, 
     async (transaction): Promise<GrantReceipt> => {
       const first = preflight;
       if (!first) throw new Error("Grant preflight missing");
+      assertBinding(first);
+      // Lock financial identity before grant rows, including the no-grant case.
+      // Erasure has no shared global order: apply requires the grant writer
+      // paused, attested by the operator. A parked receipt never updates access.
+      const customers = first.customerIds();
+      const park = async (
+        customerId: string | null,
+        reason:
+          | "erasure_sentinel_user"
+          | "config_missing_key"
+          | "identity_drift" = "erasure_sentinel_user",
+      ): Promise<GrantReceipt> => {
+        const parked =
+          reason === "config_missing_key"
+            ? configurationParkedFault()
+            : deps.erasureSupportKey
+              ? await erasureSentinelSupportFault({ customerId, key: deps.erasureSupportKey })
+              : {
+                  ...(await erasureSentinelSupportFault({ customerId: null, key: undefined })),
+                  customerRef: "unavailable",
+                };
+        return {
+          eventId: event.data.id,
+          observedAt: now,
+          parked: reason === "identity_drift" ? identityDriftFault(parked.customerRef) : parked,
+          projectionReason: first.record.reason,
+          terminalZeroSeatSubscriptions: [],
+          outcomes: [],
+          skippedSubscriptions: 0,
+          ownershipSkips: 0,
+          tenantMetadataConflicts: 0,
+          unresolvedDeletedCustomers: 0,
+        };
+      };
+      const affected = accessSubjects(first, event.data);
+      const accessCustomers = affected.flatMap((sub) => {
+        const customer = first.customerForSubscription(sub.stripeSubscriptionId);
+        return customer ? [customer] : [];
+      });
+      if (affected.length && !deps.erasureSupportKey)
+        return park(accessCustomers[0] ?? null, "config_missing_key");
+      try {
+        const erasedCustomer = (await transaction.sentinelCustomers(accessCustomers))[0];
+        if (erasedCustomer) return park(erasedCustomer);
+      } catch (error) {
+        if (error instanceof GrantIdentityDrift) {
+          if (Math.floor(now / 1000) - event.data.created <= IDENTITY_DRIFT_RETRY_SECONDS)
+            throw error;
+          return park(error.customerId, "identity_drift");
+        }
+        throw error;
+      }
+      if (preparation !== "ready")
+        throw new Error("Identity preview changed before locks; retry with full lineage");
       const mapping = new Map<string, string[]>();
       await mapInOrder(first.record.subscriptions, async (sub) => {
         mapping.set(sub.stripeSubscriptionId, await transaction.mappings(sub.stripeSubscriptionId));
       });
       const grants = await transaction.lockGrants([...mapping.values()].flat());
+      if (first.record.reason === "rails-owner") {
+        for (const sub of affected) {
+          const sources = mapping.get(sub.stripeSubscriptionId) ?? [];
+          if (
+            sources.some((source) => (grants.get(source) ?? []).some((row) => row.erasureSentinel))
+          ) {
+            const customer = first.customerForSubscription(sub.stripeSubscriptionId);
+            if (customer) return park(customer);
+          }
+        }
+      }
       // Crucial ordering: serialize on existing grant rows THEN re-read Stripe.
       // Reading before waiting for locks lets an old paid worker overwrite a
       // newer cancellation. Event creation time is ownership evidence, not order.
@@ -132,6 +238,15 @@ export async function dispatchGrantEvent(raw: unknown, deps: GrantDependencies, 
         deps.catalogue,
         deps.pauseWaivers,
       );
+      assertBinding(fresh);
+      if (
+        fresh.customerIds().some((id) => !customers.includes(id)) ||
+        accessSubjects(fresh, event.data).some((sub) => {
+          const customer = fresh.customerForSubscription(sub.stripeSubscriptionId);
+          return customer !== null && !accessCustomers.includes(customer);
+        })
+      )
+        throw new Error("Fresh customer identity changed while locking; retry");
       const outcomes: GrantOutcome[] = [];
       await mapInOrder(fresh.record.subscriptions, async (sub) => {
         const id = sub.stripeSubscriptionId;
@@ -274,6 +389,20 @@ export async function dispatchGrantEvent(raw: unknown, deps: GrantDependencies, 
         deps.pauseWaivers,
       );
       const snapshot = preflight;
+      // Avoid paid/lineage reads for known erased financial identities. This is
+      // only an optimization: the authoritative check takes locks in work().
+      assertBinding(snapshot);
+      const accessCustomers = accessSubjects(snapshot, event.data).flatMap((sub) => {
+        const customer = snapshot.customerForSubscription(sub.stripeSubscriptionId);
+        return customer ? [customer] : [];
+      });
+      if (
+        (!deps.erasureSupportKey && accessSubjects(snapshot, event.data).length) ||
+        (await read.sentinelCustomers(accessCustomers)).length
+      ) {
+        preparation = "identity_only";
+        return;
+      }
       const sources = new Map<string, string[]>();
       await mapInOrder(snapshot.record.subscriptions, async (sub) => {
         sources.set(sub.stripeSubscriptionId, await read.mappings(sub.stripeSubscriptionId));
@@ -316,10 +445,26 @@ export async function dispatchGrantEvent(raw: unknown, deps: GrantDependencies, 
             : missingLineage;
         periods.set(id, { start, needed, evidence });
       });
+      preparation = "ready";
     },
+    resolution,
   );
-  if (result.status === "complete") {
+  const parked = result.status === "complete" ? result.receipt.parked : result.parked;
+  if (parked) {
+    console.error(JSON.stringify({ ...parked, stripeEventId: event.data.id }));
+    deps.log({
+      name:
+        result.status === "duplicate"
+          ? "subscription.grants.parked_duplicate"
+          : "subscription.grants.parked",
+      counts: {
+        parked: result.status === "complete" ? 1 : 0,
+        parked_duplicate: result.status === "duplicate" ? 1 : 0,
+      },
+    });
+  } else if (result.status === "complete") {
     const counts: Record<string, number> = {
+      parked: 0,
       not_subscription: result.receipt.projectionReason === "not-subscription" ? 1 : 0,
       terminal_zero_seats: result.receipt.terminalZeroSeatSubscriptions.length,
       quantity_changed: result.receipt.quantityChangedSubscriptions?.length ?? 0,
@@ -375,10 +520,33 @@ export async function handleGrantRequest(
   }
   try {
     const result = await dispatchGrantEvent(event, configure(), now);
-    return Response.json({ received: true, status: result.status });
-  } catch {
+    const parked =
+      result.status === "complete"
+        ? result.receipt.parked
+        : result.status === "duplicate"
+          ? result.parked
+          : undefined;
+    // Intentional 2xx ONLY after durable typed parking: Stripe must not retry
+    // forever and disable delivery for unrelated customers.
+    return Response.json({
+      received: true,
+      status: parked ? "parked" : result.status,
+      ...(parked ? { code: parked.code, retryable: false } : {}),
+    });
+  } catch (error) {
+    if (error instanceof GrantSchemaMissing) reportGrantWriterAlarm("grant_schema_missing");
+    if (error instanceof GrantStoreUnavailable) reportGrantWriterAlarm("grant_store_unavailable");
     console.error(
-      JSON.stringify({ name: "subscription.grants.error", reason: "processing_failed", count: 1 }),
+      JSON.stringify({
+        name: "subscription.grants.error",
+        reason:
+          error instanceof GrantSchemaMissing
+            ? "grant_schema_missing"
+            : error instanceof GrantStoreUnavailable
+              ? "grant_store_unavailable"
+              : "processing_failed",
+        count: 1,
+      }),
     );
     return Response.json({ received: false }, { status: 503 });
   }

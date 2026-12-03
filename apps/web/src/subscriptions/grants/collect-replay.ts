@@ -10,7 +10,9 @@ import { planGrantMapping } from "./mapping";
 import { replayGrantCopy } from "./replay";
 import { ReplayLineageFacts } from "./replay-lineage";
 import { replayGetFetch } from "./replay-fetch";
-import { requireApprovedPauseWaivers } from "./pause-waivers";
+import { requireApprovedPauseWaivers, type PauseWaiverPolicy } from "./pause-waivers";
+import type { TenantCatalogue } from "../shadow/tenant";
+import type { GrantConnection } from "./mysql-store";
 
 const FROM = Date.parse("2026-11-30T18:16:00Z");
 const TO = Date.parse("2026-12-01T20:56:00Z");
@@ -85,28 +87,53 @@ function snapshotStripe(reader: ShadowStripeReader) {
   } satisfies ShadowStripeReader;
 }
 
-export async function collectGrantReplay(env: Record<string, string | undefined>) {
+/** Explicit local harness ports; never accepted from HTTP or environment flags.
+ * Normal CLI keeps its custody, TLS URL and approved-manifest requirements. */
+export type ReplayCollectionTestPorts = {
+  connect(
+    options: ReturnType<typeof snapshotMysqlOptions>,
+  ): Promise<Pick<GrantConnection, "execute" | "end">>;
+  readRails: typeof readRailsGrantMapping;
+  request: typeof fetch;
+  pauseWaivers: PauseWaiverPolicy;
+  catalogue: TenantCatalogue;
+};
+export async function collectGrantReplay(
+  env: Record<string, string | undefined>,
+  testPorts?: ReplayCollectionTestPorts,
+) {
   const shadow = env["GRANT_REPLAY_SHADOW_READER_URL"];
   const main = env["GRANT_REPLAY_CB_READER_URL"];
   const railsUrl = env["GRANT_REPLAY_RAILS_READER_URL"];
   const certificate = env["GRANT_REPLAY_RAILS_CA"];
   const key = env["GRANT_REPLAY_STRIPE_KEY"];
+  const erasureSupportKey = env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
   const output = env["GRANT_REPLAY_OUTPUT_PATH"];
-  if (!shadow || !main || !railsUrl || !certificate || !key || !output)
+  if (!shadow || !main || !railsUrl || !certificate || !key || !output || !erasureSupportKey)
     throw new Error("Replay read-only configuration missing");
   const waiverFile = env["GRANT_REPLAY_PAUSE_WAIVERS_FILE"];
-  const pauseWaivers = requireApprovedPauseWaivers(
-    env["GRANT_WRITER_PAUSE_WAIVERS"] ??
-      (waiverFile ? await readFile(waiverFile, "utf8") : undefined),
-  );
+  const pauseWaivers =
+    testPorts?.pauseWaivers ??
+    requireApprovedPauseWaivers(
+      env["GRANT_WRITER_PAUSE_WAIVERS"] ??
+        (waiverFile ? await readFile(waiverFile, "utf8") : undefined),
+    );
   const startedAt = Date.now();
-  const db = await mysql.createConnection(snapshotMysqlOptions(shadow));
+  const shadowOptions = snapshotMysqlOptions(shadow);
+  snapshotMysqlOptions(main);
+  const db = testPorts
+    ? await testPorts.connect(shadowOptions)
+    : await mysql.createConnection(shadowOptions);
   let ids: string[];
   try {
-    const [raw] = await db.execute(
-      "SELECT stripeEventId FROM ShadowRecord WHERE observedAt >= ? AND observedAt < ? ORDER BY observedAt, stripeEventId",
-      [FROM, TO],
-    );
+    const [raw] = z
+      .tuple([z.unknown(), z.unknown()])
+      .parse(
+        await db.execute(
+          "SELECT stripeEventId FROM ShadowRecord WHERE observedAt >= ? AND observedAt < ? ORDER BY observedAt, stripeEventId",
+          [FROM, TO],
+        ),
+      );
     ids = z
       .array(z.object({ stripeEventId: eventId }))
       .parse(raw)
@@ -117,11 +144,14 @@ export async function collectGrantReplay(env: Record<string, string | undefined>
   if (!ids.length || new Set(ids).size !== ids.length)
     throw new Error("Recorded window empty or duplicated");
   console.info(JSON.stringify({ phase: "recorded_window", records: ids.length }));
-  const read = replayGetFetch();
+  const read = replayGetFetch(testPorts?.request);
   const events = await concurrentMap(ids, (id) => readRecordedStripeEvent(id, key, read));
   console.info(JSON.stringify({ phase: "events_refetched", events: events.length }));
-  const grants = await readImportedGrants(main);
-  const rails = readRailsGrantMapping(
+  const grants = await readImportedGrants(
+    main,
+    testPorts ? () => testPorts.connect(snapshotMysqlOptions(main)) : undefined,
+  );
+  const rails = (testPorts?.readRails ?? readRailsGrantMapping)(
     railsUrl,
     certificate,
     grants.map((grant) => grant.sourceId),
@@ -140,6 +170,8 @@ export async function collectGrantReplay(env: Record<string, string | undefined>
   );
   const lineageFacts = new ReplayLineageFacts();
   const proof = await replayGrantCopy({
+    erasureSupportKey,
+    ...(testPorts ? { catalogue: testPorts.catalogue } : {}),
     events,
     stripe,
     mapping: plan.mapping,

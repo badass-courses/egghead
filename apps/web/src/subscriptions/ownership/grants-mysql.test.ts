@@ -11,8 +11,13 @@ import {
   assertSameGrantDatabase,
   type GrantConnection,
 } from "../grants/mysql-store";
-import { grantDependencies } from "../grants/configuration";
+import { grantDependencies as productionGrantDependencies } from "../grants/configuration";
+// These fixtures isolate other guards with the now-required synthetic HMAC key.
+const grantDependencies = (env: Record<string, string | undefined>) =>
+  productionGrantDependencies({ EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "synthetic_hmac", ...env });
 import { handleGrantRequest } from "../grants/handler";
+import { snapshotMysqlOptions } from "../grants/read-snapshot";
+import { GRANT_SCHEMA_QUERY, GRANT_SCHEMA_COLUMNS } from "../grants/schema";
 import { createShadowStripeReader } from "../shadow/stripe-reader";
 import { createHmac } from "node:crypto";
 import * as pauseManifestModule from "../grants/pause-waivers";
@@ -60,14 +65,21 @@ function setup() {
           ],
           [],
         ];
-      if (sql.startsWith("SELECT stripeEventId"))
+      if (sql.startsWith("SELECT r.stripeEventId"))
         return calls.includes("BEGIN") ? [[{ stripeEventId: receipt.eventId }], []] : [[], []];
-      if (sql.includes("FROM egghead_OrganizationMembership")) return [[], []];
+      if (
+        sql.includes("FROM egghead_OrganizationMembership") ||
+        sql.includes("FROM egghead_MerchantCustomer")
+      )
+        return [[], []];
       return [{ affectedRows: 1 }, []];
     },
   );
   const db: GrantConnection = {
-    execute,
+    execute: (sql, values) =>
+      sql === GRANT_SCHEMA_QUERY
+        ? Promise.resolve([GRANT_SCHEMA_COLUMNS, []])
+        : execute(sql, values),
     beginTransaction: async () => {
       calls.push("BEGIN");
     },
@@ -159,7 +171,7 @@ describe("grant SQL transaction and credential boundary", () => {
     });
     expect(prepare).toHaveBeenCalledOnce();
     expect(work).not.toHaveBeenCalled();
-    expect(fixture.calls.filter((sql) => sql.startsWith("SELECT stripeEventId"))).toHaveLength(2);
+    expect(fixture.calls.filter((sql) => sql.startsWith("SELECT r.stripeEventId"))).toHaveLength(2);
     expect(fixture.calls).toContain("ROLLBACK");
     expect(fixture.calls).not.toContain("COMMIT");
     expect(fixture.calls.at(-1)).toBe("END");
@@ -422,6 +434,7 @@ describe("grant SQL transaction and credential boundary", () => {
       () => ({
         stripe,
         store: fixture.store,
+        erasureSupportKey: "synthetic_configured_key",
         catalogue: { products: ["prod_synthetic"], prices: ["price_synthetic"] },
         log: () => {},
       }),
@@ -437,7 +450,7 @@ describe("grant SQL transaction and credential boundary", () => {
     );
     expect(fixture.calls.some((sql) => sql.startsWith("UPDATE egghead_Entitlement"))).toBe(false);
   });
-  it("main TLS identity is pinned and timezone is UTC", () => {
+  it("remote writer TLS verifies the hostname, enforces TLS1.2 and keeps UTC", () => {
     expect(
       grantDatabaseOptions(
         "mysql://writer:synthetic@aws.connect.psdb.cloud/egghead?sslaccept=strict&ssl=true",
@@ -446,7 +459,7 @@ describe("grant SQL transaction and credential boundary", () => {
       ),
     ).toMatchObject({
       timezone: "Z",
-      ssl: { rejectUnauthorized: true },
+      ssl: { rejectUnauthorized: true, verifyIdentity: true, minVersion: "TLSv1.2" },
       multipleStatements: false,
     });
     expect(() =>
@@ -459,6 +472,19 @@ describe("grant SQL transaction and credential boundary", () => {
     expect(() =>
       grantDatabaseOptions("mysql://writer:synthetic@localhost/production", "writer", "production"),
     ).toThrow();
+  });
+  it("remote snapshot TLS verifies the hostname and cannot inherit insecure URI TLS options", () => {
+    const options = snapshotMysqlOptions(
+      "mysql://reader:synthetic@aws.connect.psdb.cloud/egghead?sslaccept=accept_invalid_certs&ssl=false",
+    );
+    expect(options.ssl).toEqual({
+      rejectUnauthorized: true,
+      verifyIdentity: true,
+      minVersion: "TLSv1.2",
+    });
+    expect(new URL(options.uri).searchParams.has("sslaccept")).toBe(false);
+    expect(new URL(options.uri).searchParams.has("ssl")).toBe(false);
+    expect(options).toMatchObject({ timezone: "Z", multipleStatements: false });
   });
   it("refuses beta production deployments even with the other production inputs", () => {
     vi.stubEnv("VERCEL_PROJECT_NAME", "beta-egghead");

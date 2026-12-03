@@ -14,6 +14,7 @@ const details = z.object({
   ended_at: z.number().int().nonnegative().nullish(),
   current_period_start: z.number().int().nonnegative().nullish(),
   latest_invoice: reference,
+  customer: reference,
   pause_collection: z.object({ behavior: z.string() }).nullable().optional(),
 });
 const invoice = z.object({
@@ -111,6 +112,26 @@ export async function projectFreshGrantEvent(
   const record = await projectShadowEvent(input, reader, observedAt, catalogue);
   return {
     record,
+    customerForSubscription: (id: string) => referenceId(subscriptions.get(id)?.customer) ?? null,
+    // Includes freshly resolved subjects skipped by tenant/ownership projection.
+    resolvedCustomerIds: () =>
+      [
+        ...new Set(
+          [...subscriptions.values()].flatMap((sub) => {
+            const customer = referenceId(sub.customer);
+            return customer ? [customer] : [];
+          }),
+        ),
+      ].toSorted(),
+    customerIds: () =>
+      [
+        ...new Set(
+          record.subscriptions.flatMap((sub) => {
+            const customer = referenceId(subscriptions.get(sub.stripeSubscriptionId)?.customer);
+            return customer ? [customer] : [];
+          }),
+        ),
+      ].toSorted(),
     endedAt: (id: string) => subscriptions.get(id)?.ended_at ?? null,
     currentPeriodStart: (id: string) => periodStarts.get(id) ?? null,
     paidEvidence: async (id: string, periodEnd: number | null): Promise<PaidEvidence> => {

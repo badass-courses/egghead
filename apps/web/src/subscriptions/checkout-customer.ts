@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { assertCheckoutNotErasureSentinel } from "./erasure-sentinel";
 import type { MerchantPort } from "@coursebuilder/core/ports/merchant";
 import { z } from "zod";
 import { FixedMessageError } from "./alerts";
@@ -38,18 +39,28 @@ type Customers = {
 
 /** Stripe locks the email only when Checkout receives an existing Customer with an email. */
 export async function getCheckoutCustomer(input: {
-  user: { id: string; email: string };
+  user: { id: string; email: string | null };
   merchantAccountId: string;
   live: boolean;
   adapter: Pick<MerchantPort, "getMerchantCustomerForUserId" | "createMerchantCustomer">;
   customers: Customers;
+  /** Lookup by immutable Stripe id, not the returning actor's user id. */
+  findCustomerOwner(customerId: string): Promise<{ userId: string } | null>;
   /** Epoch seconds; defaults to now. */
   now?: number;
 }) {
   const { user, merchantAccountId, live, adapter, customers } = input;
+  await assertCheckoutNotErasureSentinel(user);
   const now = input.now ?? Math.floor(Date.now() / 1000);
-  const email = z.email().parse(user.email);
+  const parsedEmail = z.email().safeParse(user.email);
+  if (!parsedEmail.success) throw new FixedMessageError("Checkout requires a valid account email");
+  const email = parsedEmail.data;
   const mapping = await adapter.getMerchantCustomerForUserId(user.id);
+  if (mapping) {
+    await assertCheckoutNotErasureSentinel({ id: mapping.userId }, mapping.identifier);
+    const owner = await input.findCustomerOwner(mapping.identifier);
+    if (owner) await assertCheckoutNotErasureSentinel({ id: owner.userId }, mapping.identifier);
+  }
   if (
     mapping &&
     (mapping.userId !== user.id ||
@@ -69,6 +80,13 @@ export async function getCheckoutCustomer(input: {
         { email, metadata: { userId: user.id, ...cbBornCustomerMetadata() } },
         { idempotencyKey: `membership-customer-${key}-cb-born` },
       );
+  const owner = await input.findCustomerOwner(customer.id);
+  if (owner) await assertCheckoutNotErasureSentinel({ id: owner.userId }, customer.id);
+  if (!customer.deleted)
+    await assertCheckoutNotErasureSentinel(
+      { id: customer.metadata["userId"] ?? null, email: customer.email },
+      customer.id,
+    );
   if (
     customer.deleted ||
     customer.livemode !== live ||

@@ -199,7 +199,14 @@ export async function runPlanetScaleSmoke(
     // dev custody is required; this additional empty-schema guard refuses any
     // pre-existing data before the first insert, especially accidental main.
     await mapInOrder(
-      ["egghead_Entitlement", "GrantSubscriptionMap", "GrantEventClaim", "GrantEventReceipt"],
+      [
+        "egghead_Entitlement",
+        "GrantSubscriptionMap",
+        "GrantEventClaim",
+        "GrantEventReceipt",
+        "GrantEventParked",
+        "GrantEventResolution",
+      ],
       async (table) => {
         const rows = z
           .tuple([numericalRows, z.unknown()])
@@ -414,7 +421,13 @@ export async function runPlanetScaleSmoke(
             headers: { "stripe-signature": `t=${now},v1=${signature}` },
           }),
           "synthetic_smoke",
-          () => ({ store: store(), stripe, catalogue, log: () => {} }),
+          () => ({
+            store: store(),
+            stripe,
+            catalogue,
+            erasureSupportKey: "synthetic_smoke_support",
+            log: () => {},
+          }),
           now * 1000,
           true,
         );
@@ -442,7 +455,13 @@ export async function runPlanetScaleSmoke(
       const input = {
         mode: "apply" as const,
         approved: true as const,
-        configure: () => ({ store: store(), stripe, catalogue, log: () => {} }),
+        configure: () => ({
+          store: store(),
+          stripe,
+          catalogue,
+          erasureSupportKey: "synthetic_smoke_support",
+          log: () => {},
+        }),
         stripe,
         from: now - 1,
         to: now + 1,
@@ -456,6 +475,8 @@ export async function runPlanetScaleSmoke(
     if (owned !== "none") {
       try {
         await mapInOrder([...eventIds], async (id) => {
+          await sql.execute("DELETE FROM GrantEventResolution WHERE stripeEventId = ?", [id]);
+          await sql.execute("DELETE FROM GrantEventParked WHERE stripeEventId = ?", [id]);
           await sql.execute("DELETE FROM GrantEventReceipt WHERE stripeEventId = ?", [id]);
           await sql.execute("DELETE FROM GrantEventClaim WHERE stripeEventId = ?", [id]);
         });

@@ -727,6 +727,7 @@ await test("a billing-elsewhere refusal releases its reservation, so the next at
       user: { id: "synthetic-user", email: "account@example.invalid" },
       merchantAccountId: "merchant",
       live: false,
+      findCustomerOwner: async () => ({ userId: "synthetic-user" }),
       adapter: {
         getMerchantCustomerForUserId: async () => ({
           id: "mapping",

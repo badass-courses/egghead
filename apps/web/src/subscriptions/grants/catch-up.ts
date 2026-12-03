@@ -6,6 +6,9 @@ import { createShadowStripeEventsReader, type ShadowStripeReader } from "../shad
 import { dispatchGrantEvent, type GrantDependencies } from "./handler";
 import { grantDependencies } from "./configuration";
 import { replayGetFetch } from "./replay-fetch";
+import { GrantMissingRefusal } from "./store";
+import { GrantSchemaMissing } from "./schema";
+import { reportGrantWriterAlarm } from "./readiness";
 
 const supported = new Set<string>(SHADOW_STRIPE_EVENTS);
 const envelope = z.object({ type: z.string() });
@@ -16,7 +19,7 @@ type CatchUpMode =
   | { mode: "apply"; approved: true; configure: () => GrantDependencies };
 
 /** validated -> pages -> (count | dispatch atomic transaction) -> next -> complete.
- * Failure aborts. Restart the same bounded window: real event claims dedupe both
+ * Event failures accumulate; CLI exits nonzero after the bounded window. Restart: real event claims dedupe both
  * this command and live delivery. Never synthesize event ids or delete claims.
  */
 export async function catchUpGrantEvents(
@@ -25,6 +28,9 @@ export async function catchUpGrantEvents(
     from: number;
     to: number;
     now?: number;
+    onlyConfiguration?: boolean;
+    /** Exact authenticated Event GET only; bulk enumeration retains the 29-day margin. */
+    retainedConfigurationEventId?: string;
   },
 ) {
   const now = input.now ?? Date.now();
@@ -32,12 +38,15 @@ export async function catchUpGrantEvents(
   if (
     !Number.isSafeInteger(input.from) ||
     !Number.isSafeInteger(input.to) ||
-    input.from < second - retentionSeconds ||
+    (input.retainedConfigurationEventId &&
+      (input.mode !== "apply" || !input.onlyConfiguration || input.to !== input.from + 1)) ||
+    input.from < second - (input.retainedConfigurationEventId ? 30 * 86400 : retentionSeconds) ||
     input.from >= input.to ||
     input.to > second + 1
   )
     throw new CatchUpWindowError("Catch-up window outside Stripe event retention or invalid");
   const outcomes: Record<string, number> = {};
+  const parkedEvents: string[] = [];
   const result = {
     mode: input.mode,
     enumerated: 0,
@@ -45,30 +54,106 @@ export async function catchUpGrantEvents(
     ignored: 0,
     complete: 0,
     duplicate: 0,
+    parked: parkedEvents,
+    failures: [] as {
+      eventId: string;
+      reason: "grant_missing" | "grant_schema_missing" | "event_processing_failed";
+    }[],
     outcomes,
   };
   for await (const raw of input.stripe.events(input.from, input.to)) {
     result.enumerated++;
-    if (!supported.has(envelope.parse(raw).type)) {
-      result.ignored++;
-      continue;
+    const reference = z.object({ id: z.string().regex(/^evt_[A-Za-z0-9_]+$/) }).safeParse(raw);
+    const eventId = reference.success ? reference.data.id : "unavailable";
+    let indexedParked = false;
+    try {
+      if (!supported.has(envelope.parse(raw).type)) {
+        result.ignored++;
+        continue;
+      }
+      const event = shadowEventSchema.parse(raw);
+      if (input.retainedConfigurationEventId && event.id !== input.retainedConfigurationEventId)
+        throw new CatchUpWindowError("Exact recovery event changed");
+      if (event.created < input.from || event.created >= input.to)
+        throw new CatchUpWindowError("Catch-up event outside requested window");
+      result.supported++;
+      if (input.mode === "dry-run") continue;
+      // Fresh deadline-bearing deps for EACH event, never a 12-second dependency
+      // object reused across an entire catch-up. No backoff while holding locks.
+      const dependencies = input.configure();
+      const run = async (store: GrantDependencies["store"]) => {
+        const original = await store.inspectParked(event.id);
+        indexedParked = Boolean(original?.index && !original.resolution);
+        if (
+          input.onlyConfiguration &&
+          (!indexedParked || original?.index?.reason !== "config_missing_key")
+        ) {
+          result.ignored++;
+          return;
+        }
+        const recover = Boolean(
+          dependencies.erasureSupportKey &&
+          original?.index?.reason === "config_missing_key" &&
+          !original.resolution,
+        );
+        const applied = await dispatchGrantEvent(
+          event,
+          { ...dependencies, store },
+          input.now ?? Date.now(),
+          recover
+            ? { operator: "automatic_config_recovery", kind: "config_recovery", source: "catch_up" }
+            : undefined,
+        );
+        const parked =
+          applied.status === "complete"
+            ? applied.receipt.parked
+            : applied.status === "duplicate"
+              ? applied.parked
+              : undefined;
+        if (parked) {
+          const retained = await store.inspectParked(event.id);
+          if (retained?.resolution) result.duplicate++;
+          else if (!result.parked.includes(event.id)) result.parked.push(event.id);
+          return;
+        }
+        if (applied.status === "duplicate") result.duplicate++;
+        else if (applied.status === "complete") {
+          result.complete++;
+          for (const row of applied.receipt.outcomes)
+            result.outcomes[row.reason] = (result.outcomes[row.reason] ?? 0) + 1;
+        } else throw new Error("Supported catch-up event was not receipted");
+      };
+      if (dependencies.store.withEventConnection) await dependencies.store.withEventConnection(run);
+      else await run(dependencies.store);
+    } catch (error) {
+      if (error instanceof CatchUpWindowError) throw error;
+      if (error instanceof GrantSchemaMissing) reportGrantWriterAlarm("grant_schema_missing");
+      const reason =
+        error instanceof GrantSchemaMissing
+          ? "grant_schema_missing"
+          : error instanceof GrantMissingRefusal
+            ? "grant_missing"
+            : "event_processing_failed";
+      result.failures.push({ eventId, reason });
+      console.error(
+        JSON.stringify({
+          event: "support_fault",
+          name: "subscription.grants.catch_up.event_failed",
+          code: reason,
+          reason,
+          stripeEventId: eventId,
+          retryable: reason !== "grant_missing",
+        }),
+      );
+      if (indexedParked && !result.parked.includes(eventId)) result.parked.push(eventId);
+      // Failure is reported at the end, never a reason to starve later renewals.
     }
-    const event = shadowEventSchema.parse(raw);
-    if (event.created < input.from || event.created >= input.to)
-      throw new Error("Catch-up event outside requested window");
-    result.supported++;
-    if (input.mode === "dry-run") continue;
-    // Fresh deadline-bearing deps for EACH event, never a 12-second dependency
-    // object reused across an entire catch-up. No backoff while holding locks.
-    const applied = await dispatchGrantEvent(event, input.configure(), input.now ?? Date.now());
-    if (applied.status === "duplicate") result.duplicate++;
-    else if (applied.status === "complete") {
-      result.complete++;
-      for (const row of applied.receipt.outcomes)
-        result.outcomes[row.reason] = (result.outcomes[row.reason] ?? 0) + 1;
-    } else throw new Error("Supported catch-up event was not receipted");
   }
   return result;
+}
+
+export function grantCatchUpExitCode(result: { failures: readonly unknown[] }): 0 | 1 {
+  return result.failures.length ? 1 : 0;
 }
 
 export async function runGrantCatchUp(env: Record<string, string | undefined>, args: string[]) {
@@ -108,7 +193,9 @@ export async function runGrantCatchUp(env: Record<string, string | undefined>, a
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    console.info(JSON.stringify(await runGrantCatchUp(process.env, process.argv.slice(2))));
+    const result = await runGrantCatchUp(process.env, process.argv.slice(2));
+    console.info(JSON.stringify(result));
+    process.exitCode = grantCatchUpExitCode(result);
   } catch (error) {
     console.error(
       JSON.stringify({
