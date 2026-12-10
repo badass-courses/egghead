@@ -197,6 +197,95 @@ describe("installed adapter exact-email patch through web's auth writer", () => 
   });
 });
 
+describe("account lift versus persistent erasure tombstone", () => {
+  it("permits account access but refuses generic send and imports for the same lifted identity", async () => {
+    const { suppressionHmac } = await import("@egghead/core/erasure-suppression");
+    const hmac = await suppressionHmac("payer@example.invalid", "synthetic-erasure-key");
+    driver.query.mockImplementation(async (statement) => {
+      const sql = typeof statement === "string" ? statement : Reflect.get(Object(statement), "sql");
+      return [
+        typeof sql === "string" &&
+        sql.includes("egghead_ErasureSuppression") &&
+        !sql.toLowerCase().includes("is null")
+          ? [[hmac]]
+          : [],
+      ];
+    });
+    const { runtimeSuppressionCheck } = await import("../access/erasure-suppression");
+    expect(await runtimeSuppressionCheck("access")("payer@example.invalid")).toBe(false);
+    expect(await runtimeSuppressionCheck("send")("payer@example.invalid")).toBe(true);
+    expect(await runtimeSuppressionCheck("import")("payer@example.invalid")).toBe(true);
+  });
+  it("keeps generic mail suppressed while the private fixed-template requested-link provider honours the lift", async () => {
+    vi.stubEnv("EGGHEAD_RUNTIME", "production");
+    vi.stubEnv("SEND_EMAILS", "true");
+    const { suppressionHmac } = await import("@egghead/core/erasure-suppression");
+    const hmac = await suppressionHmac("payer@example.invalid", "synthetic-erasure-key");
+    driver.query.mockImplementation(async (statement) => {
+      const sql = typeof statement === "string" ? statement : Reflect.get(Object(statement), "sql");
+      return [
+        typeof sql === "string" &&
+        sql.includes("egghead_ErasureSuppression") &&
+        !sql.toLowerCase().includes("is null")
+          ? [[hmac]]
+          : [],
+      ];
+    });
+    const { sendEmail } = await import("../coursebuilder/email-delivery");
+    const { createPostmarkEmailProvider } = await import("../coursebuilder/email-provider");
+    vi.stubEnv("CREATE_USER_ON_LOGIN", "false");
+    driver.query.mockImplementation(async (statement) => {
+      const sql: unknown =
+        typeof statement === "string" ? statement : Reflect.get(Object(statement), "sql");
+      return [
+        typeof sql === "string" && sql.includes("egghead_ErasureSuppression")
+          ? sql.toLowerCase().includes("is null")
+            ? []
+            : [[hmac]]
+          : adapterEmailRows(["payer@example.invalid"]),
+      ];
+    });
+    const fetchEmail = vi.fn(async () => new Response(null, { status: 200 }));
+    const email = {
+      from: "fixture@example.invalid",
+      to: "payer@example.invalid",
+      subject: "fixture",
+      text: "fixture",
+      html: "fixture",
+    };
+    const options = {
+      apiKey: "synthetic",
+      deliveryEnabled: true,
+      fetchEmail,
+      log: () => undefined,
+    };
+    expect((await sendEmail(email, options)).status).toBe("erased");
+    expect(fetchEmail).not.toHaveBeenCalled();
+    const network = vi.spyOn(globalThis, "fetch").mockImplementation(fetchEmail);
+    try {
+      const raw = createPostmarkEmailProvider({ from: email.from, apiKey: "synthetic" });
+      const provider = { ...raw, ...raw.options };
+      await provider.sendVerificationRequest({
+        identifier: email.to,
+        url: "https://fixture.example.test/api/auth/callback/postmark?token=synthetic",
+        provider,
+        token: "synthetic",
+        expires: new Date(),
+        request: new Request("https://fixture.example.test"),
+        theme: {},
+      });
+      expect(fetchEmail).toHaveBeenCalledTimes(1);
+      const requestBody = network.mock.calls[0]?.[1]?.body;
+      if (typeof requestBody !== "string") throw new Error("Expected synthetic provider JSON body");
+      expect(JSON.parse(requestBody)).toMatchObject({
+        Subject: "Log in to egghead",
+      });
+    } finally {
+      network.mockRestore();
+    }
+  });
+});
+
 describe("auth SQL boundary", () => {
   it("pins every independently compiled published-adapter shape to the shared runtime list", async () => {
     const { assertAuthStatement } = await import("./auth-database");

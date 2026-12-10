@@ -1,0 +1,325 @@
+[
+  {
+    "capability": "apps/web/src/db/adapter.ts",
+    "file": "apps/web/src/coursebuilder/email-provider.ts",
+    "statement": "async function hasSignInIdentity(identifier: string, betaAuth: boolean) {\n    if (isLoginOnlyCanary()) {\n        return Boolean(await getLoginOnlyAuthStorage().getUserByEmail?.(identifier));\n    }\n    if (!betaAuth) {\n        const adapter = getAuthCourseBuilderAdapter();\n        const user = process.env[\"CREATE_USER_ON_LOGIN\"] === \"false\"\n            ? await adapter.getUserByEmail?.(identifier)\n            : await adapter.findOrCreateUser(identifier);\n        return Boolean(user);\n    }\n    const adapter = getBetaAuthStorage();\n    if (!adapter.getUserByEmail)\n        throw new Error(\"Auth identity storage is unavailable\");\n    return Boolean(await adapter.getUserByEmail(identifier));\n}",
+    "reason": "Piston approved preserving this exact existing use while PR 121 owns deferred adapters and pool phases. Any AST change or duplicate requires renewed review; tighten after PR 121 merges.",
+    "bindings": [],
+    "references": [
+      {
+        "local": "isLoginOnlyCanary",
+        "module": "./login-only-canary",
+        "export": "isLoginOnlyCanary"
+      },
+      {
+        "local": "getLoginOnlyAuthStorage",
+        "module": "../server/beta-auth-storage",
+        "export": "getLoginOnlyAuthStorage"
+      },
+      {
+        "local": "getAuthCourseBuilderAdapter",
+        "module": "../db/adapter",
+        "export": "getAuthCourseBuilderAdapter"
+      },
+      {
+        "local": "getBetaAuthStorage",
+        "module": "../server/beta-auth-storage",
+        "export": "getBetaAuthStorage"
+      }
+    ]
+  },
+  {
+    "capability": "apps/web/src/server/beta-auth-storage.ts",
+    "file": "apps/web/src/coursebuilder/email-provider.ts",
+    "statement": "async function hasSignInIdentity(identifier: string, betaAuth: boolean) {\n    if (isLoginOnlyCanary()) {\n        return Boolean(await getLoginOnlyAuthStorage().getUserByEmail?.(identifier));\n    }\n    if (!betaAuth) {\n        const adapter = getAuthCourseBuilderAdapter();\n        const user = process.env[\"CREATE_USER_ON_LOGIN\"] === \"false\"\n            ? await adapter.getUserByEmail?.(identifier)\n            : await adapter.findOrCreateUser(identifier);\n        return Boolean(user);\n    }\n    const adapter = getBetaAuthStorage();\n    if (!adapter.getUserByEmail)\n        throw new Error(\"Auth identity storage is unavailable\");\n    return Boolean(await adapter.getUserByEmail(identifier));\n}",
+    "reason": "Piston approved preserving this exact existing use while PR 121 owns deferred adapters and pool phases. Any AST change or duplicate requires renewed review; tighten after PR 121 merges.",
+    "bindings": [],
+    "references": [
+      {
+        "local": "isLoginOnlyCanary",
+        "module": "./login-only-canary",
+        "export": "isLoginOnlyCanary"
+      },
+      {
+        "local": "getLoginOnlyAuthStorage",
+        "module": "../server/beta-auth-storage",
+        "export": "getLoginOnlyAuthStorage"
+      },
+      {
+        "local": "getAuthCourseBuilderAdapter",
+        "module": "../db/adapter",
+        "export": "getAuthCourseBuilderAdapter"
+      },
+      {
+        "local": "getBetaAuthStorage",
+        "module": "../server/beta-auth-storage",
+        "export": "getBetaAuthStorage"
+      }
+    ]
+  },
+  {
+    "capability": "apps/web/src/server/beta-auth-storage.ts",
+    "file": "apps/web/src/coursebuilder/auth-config.ts",
+    "statement": "const loginOnlyStorage = loginOnly ? getLoginOnlyAuthStorage() : undefined;",
+    "reason": "Piston approved preserving this exact existing use while PR 121 owns deferred adapters and pool phases. Any AST change or duplicate requires renewed review; tighten after PR 121 merges.",
+    "bindings": [
+      {
+        "name": "loginOnlyStorage",
+        "usage": "auth-config"
+      }
+    ],
+    "references": [
+      {
+        "local": "getLoginOnlyAuthStorage",
+        "module": "../server/beta-auth-storage",
+        "export": "getLoginOnlyAuthStorage"
+      }
+    ]
+  },
+  {
+    "capability": "apps/web/src/server/beta-auth-storage.ts",
+    "file": "apps/web/src/coursebuilder/auth-config.ts",
+    "statement": "const resolvedAuthConfig = createAuthConfig({\n    adapter: loginOnlyStorage ??\n        (betaAuth ? getBetaAuthStorage() : readOnlyBeta ? createBetaSessionAdapter(adapter) : adapter),\n    providers: getAuthProviders(),\n    ...(loginOnlyStorage\n        ? {\n            allowNewUsers: false,\n            authorizeSignIn: async (email: string | null | undefined, phase) => {\n                requireConstrainedAuth();\n                return (phase === \"request\" ||\n                    Boolean(email && (await loginOnlyStorage.getUserByEmail?.(email))));\n            },\n        }\n        : betaAuth\n            ? {\n                allowNewUsers: false,\n                authorizeSignIn: async (email: string | null | undefined) => {\n                    requireBetaAuthSuppressionKey();\n                    return !(await checkSuppression(email ?? \"\"));\n                },\n            }\n            : {}),\n    ...(readOnlyBeta || loginOnly\n        ? {}\n        : {\n            onSignIn: claimAnonymousProgressOnSignIn,\n            onVerifiedEmailSignIn: async (email: string) => getErasureSelfService().complete(email),\n        }),\n    secret: authSecret,\n}) satisfies NextAuthConfig;",
+    "reason": "Piston approved preserving this exact existing use while PR 121 owns deferred adapters and pool phases. Any AST change or duplicate requires renewed review; tighten after PR 121 merges.",
+    "bindings": [],
+    "references": [
+      {
+        "local": "createAuthConfig",
+        "module": "./auth-config-factory",
+        "export": "createAuthConfig"
+      },
+      {
+        "local": "getBetaAuthStorage",
+        "module": "../server/beta-auth-storage",
+        "export": "getBetaAuthStorage"
+      },
+      {
+        "local": "createBetaSessionAdapter",
+        "module": "../server/auth-js-adapter",
+        "export": "createBetaSessionAdapter"
+      },
+      {
+        "local": "requireConstrainedAuth",
+        "module": "./login-only-canary",
+        "export": "requireConstrainedAuth"
+      },
+      {
+        "local": "requireBetaAuthSuppressionKey",
+        "module": "./auth-capability",
+        "export": "requireBetaAuthSuppressionKey"
+      },
+      {
+        "local": "getErasureSelfService",
+        "module": "./self-service-runtime",
+        "export": "getErasureSelfService"
+      }
+    ]
+  },
+  {
+    "capability": "apps/web/src/coursebuilder/email-provider.ts",
+    "file": "apps/web/src/coursebuilder/auth-config.ts",
+    "statement": "function getAuthProviders(): NextAuthConfig[\"providers\"] {\n    if (!isAuthEnabled())\n        return [];\n    const githubClientId = getEnv(\"GITHUB_CLIENT_ID\");\n    const githubClientSecret = getEnv(\"GITHUB_CLIENT_SECRET\");\n    const postmarkApiKey = getEnv(\"POSTMARK_API_KEY\");\n    const postmarkFromEmail = getEnv(\"POSTMARK_FROM_EMAIL\");\n    const providers: NextAuthConfig[\"providers\"] = [];\n    if (!isLoginOnlyCanary() && githubClientId && githubClientSecret) {\n        providers.push(createGithubProvider({\n            clientId: githubClientId,\n            clientSecret: githubClientSecret,\n            ...(isBetaAuthEnabled() ? { normalizeIdentifier: normalizeBetaAuthEmail } : {}),\n        }));\n    }\n    if (isEmailAuthConfigured()) {\n        providers.push(createPostmarkEmailProvider({\n            apiKey: postmarkApiKey,\n            from: postmarkFromEmail ?? LOCAL_EMAIL_FROM,\n        }));\n    }\n    return providers;\n}",
+    "reason": "Piston approved preserving this exact existing use while PR 121 owns deferred adapters and pool phases. Any AST change or duplicate requires renewed review; tighten after PR 121 merges.",
+    "bindings": [
+      {
+        "name": "getAuthProviders",
+        "usage": "auth-factory"
+      }
+    ],
+    "references": [
+      {
+        "local": "isAuthEnabled",
+        "module": "./auth-capability",
+        "export": "isAuthEnabled"
+      },
+      {
+        "local": "getEnv",
+        "module": "../env",
+        "export": "getEnv"
+      },
+      {
+        "local": "isLoginOnlyCanary",
+        "module": "./login-only-canary",
+        "export": "isLoginOnlyCanary"
+      },
+      {
+        "local": "createGithubProvider",
+        "module": "./github-provider",
+        "export": "createGithubProvider"
+      },
+      {
+        "local": "isBetaAuthEnabled",
+        "module": "./auth-capability",
+        "export": "isBetaAuthEnabled"
+      },
+      {
+        "local": "normalizeBetaAuthEmail",
+        "module": "./beta-auth-email-identity",
+        "export": "normalizeBetaAuthEmail"
+      },
+      {
+        "local": "createPostmarkEmailProvider",
+        "module": "./email-provider",
+        "export": "createPostmarkEmailProvider"
+      }
+    ]
+  },
+  {
+    "capability": "apps/web/src/coursebuilder/auth-config-factory.ts",
+    "file": "apps/web/src/coursebuilder/auth-config.ts",
+    "statement": "const resolvedAuthConfig = createAuthConfig({\n    adapter: loginOnlyStorage ??\n        (betaAuth ? getBetaAuthStorage() : readOnlyBeta ? createBetaSessionAdapter(adapter) : adapter),\n    providers: getAuthProviders(),\n    ...(loginOnlyStorage\n        ? {\n            allowNewUsers: false,\n            authorizeSignIn: async (email: string | null | undefined, phase) => {\n                requireConstrainedAuth();\n                return (phase === \"request\" ||\n                    Boolean(email && (await loginOnlyStorage.getUserByEmail?.(email))));\n            },\n        }\n        : betaAuth\n            ? {\n                allowNewUsers: false,\n                authorizeSignIn: async (email: string | null | undefined) => {\n                    requireBetaAuthSuppressionKey();\n                    return !(await checkSuppression(email ?? \"\"));\n                },\n            }\n            : {}),\n    ...(readOnlyBeta || loginOnly\n        ? {}\n        : {\n            onSignIn: claimAnonymousProgressOnSignIn,\n            onVerifiedEmailSignIn: async (email: string) => getErasureSelfService().complete(email),\n        }),\n    secret: authSecret,\n}) satisfies NextAuthConfig;",
+    "reason": "Piston approved preserving this exact existing use while PR 121 owns deferred adapters and pool phases. Any AST change or duplicate requires renewed review; tighten after PR 121 merges.",
+    "bindings": [
+      {
+        "name": "resolvedAuthConfig",
+        "usage": "auth-config"
+      }
+    ],
+    "references": [
+      {
+        "local": "createAuthConfig",
+        "module": "./auth-config-factory",
+        "export": "createAuthConfig"
+      },
+      {
+        "local": "getBetaAuthStorage",
+        "module": "../server/beta-auth-storage",
+        "export": "getBetaAuthStorage"
+      },
+      {
+        "local": "createBetaSessionAdapter",
+        "module": "../server/auth-js-adapter",
+        "export": "createBetaSessionAdapter"
+      },
+      {
+        "local": "requireConstrainedAuth",
+        "module": "./login-only-canary",
+        "export": "requireConstrainedAuth"
+      },
+      {
+        "local": "requireBetaAuthSuppressionKey",
+        "module": "./auth-capability",
+        "export": "requireBetaAuthSuppressionKey"
+      },
+      {
+        "local": "getErasureSelfService",
+        "module": "./self-service-runtime",
+        "export": "getErasureSelfService"
+      }
+    ]
+  },
+  {
+    "capability": "apps/web/src/coursebuilder/auth-config-factory.ts",
+    "file": "apps/web/src/coursebuilder/auth-config.ts",
+    "statement": "export const authConfig = {\n    ...resolvedAuthConfig,\n    ...(betaAuth || loginOnly\n        ? {\n            logger: {\n                error: () => console.error(loginOnly ? \"[auth] Sign-in failed\" : \"[auth] Beta authentication failed\"),\n                warn: () => console.warn(loginOnly ? \"[auth] Sign-in warning\" : \"[auth] Beta authentication warning\"),\n                debug: () => undefined,\n            },\n        }\n        : {}),\n} satisfies NextAuthConfig;",
+    "reason": "Piston approved preserving this exact existing use while PR 121 owns deferred adapters and pool phases. Any AST change or duplicate requires renewed review; tighten after PR 121 merges.",
+    "bindings": [],
+    "references": []
+  },
+  {
+    "capability": "apps/web/src/coursebuilder/auth-config.ts",
+    "file": "apps/web/src/server/self-service-sign-in.ts",
+    "statement": "export async function signInFromOwnForm(input: {\n    email: string;\n    form: FormData;\n}) {\n    if (!isEmailAuthConfigured())\n        throw new Error(\"Email sign-in is disabled\");\n    const secret = authConfig.secret;\n    if (!secret)\n        throw new Error(\"Email sign-in secret is missing\");\n    if (isLoginOnlyCanary()) {\n        requireConstrainedAuth();\n        try {\n            return await signIn(\"postmark\", input.form);\n        }\n        catch (error) {\n            if (isRedirectError(error))\n                throw error;\n            throw new LoginOnlySignInRefused();\n        }\n    }\n    if (isBetaAuthEnabled()) {\n        requireBetaAuthSuppressionKey();\n        return signIn(\"postmark\", input.form);\n    }\n    return runOwnFormEmailSignIn({\n        email: input.email,\n        service: getErasureSelfService(),\n        checkEmail: async () => {\n            const quiet = NextAuth({\n                ...authConfig,\n                adapter: {\n                    ...authConfig.adapter,\n                    createVerificationToken: async (token) => token,\n                },\n                providers: [\n                    PostmarkProvider({\n                        sendVerificationRequest: async () => { },\n                    }),\n                ],\n            });\n            return quiet.signIn(\"postmark\", input.form);\n        },\n        signIn: async (allowance) => {\n            if (!allowance)\n                return signIn(\"postmark\", input.form);\n            const scoped = NextAuth({\n                ...authConfig,\n                adapter: { ...authConfig.adapter, createVerificationToken: allowance.issue },\n                providers: [\n                    createPostmarkEmailProvider({\n                        apiKey: getEnv(\"POSTMARK_API_KEY\"),\n                        from: getEnv(\"POSTMARK_FROM_EMAIL\") ?? \"egghead <no-reply@egghead.local>\",\n                    }, { kind: \"self_service\", allowance, secret }),\n                ],\n            });\n            return scoped.signIn(\"postmark\", input.form);\n        },\n    });\n}",
+    "reason": "Piston approved preserving this exact existing use while PR 121 owns deferred adapters and pool phases. Any AST change or duplicate requires renewed review; tighten after PR 121 merges.",
+    "bindings": [],
+    "references": [
+      {
+        "local": "isEmailAuthConfigured",
+        "module": "../coursebuilder/auth-config",
+        "export": "isEmailAuthConfigured"
+      },
+      {
+        "local": "authConfig",
+        "module": "../coursebuilder/auth-config",
+        "export": "authConfig"
+      },
+      {
+        "local": "isLoginOnlyCanary",
+        "module": "../coursebuilder/login-only-canary",
+        "export": "isLoginOnlyCanary"
+      },
+      {
+        "local": "requireConstrainedAuth",
+        "module": "../coursebuilder/login-only-canary",
+        "export": "requireConstrainedAuth"
+      },
+      {
+        "local": "signIn",
+        "module": "./auth",
+        "export": "signIn"
+      },
+      {
+        "local": "isRedirectError",
+        "module": "next/dist/client/components/redirect-error",
+        "export": "isRedirectError"
+      },
+      {
+        "local": "LoginOnlySignInRefused",
+        "module": "../coursebuilder/login-only-canary",
+        "export": "LoginOnlySignInRefused"
+      },
+      {
+        "local": "isBetaAuthEnabled",
+        "module": "../coursebuilder/auth-capability",
+        "export": "isBetaAuthEnabled"
+      },
+      {
+        "local": "requireBetaAuthSuppressionKey",
+        "module": "../coursebuilder/auth-capability",
+        "export": "requireBetaAuthSuppressionKey"
+      },
+      {
+        "local": "runOwnFormEmailSignIn",
+        "module": "../coursebuilder/erasure-self-service",
+        "export": "runOwnFormEmailSignIn"
+      },
+      {
+        "local": "getErasureSelfService",
+        "module": "../coursebuilder/self-service-runtime",
+        "export": "getErasureSelfService"
+      },
+      {
+        "local": "NextAuth",
+        "module": "next-auth",
+        "export": "default"
+      },
+      {
+        "local": "PostmarkProvider",
+        "module": "next-auth/providers/postmark",
+        "export": "default"
+      },
+      {
+        "local": "createPostmarkEmailProvider",
+        "module": "../coursebuilder/email-provider",
+        "export": "createPostmarkEmailProvider"
+      },
+      {
+        "local": "getEnv",
+        "module": "../env",
+        "export": "getEnv"
+      }
+    ]
+  },
+  {
+    "capability": "apps/builder-egghead/src/server/auth.ts",
+    "file": "apps/builder-egghead/src/server/auth.ts",
+    "statement": "export function getProviders(): Record<string, Provider> | null {\n    const providerKeys: (keyof Provider)[] = ['id', 'name', 'type', 'style'];\n    return authOptions.providers.reduce((acc, provider) => {\n        return {\n            ...acc,\n            [provider.id]: {\n                ...getKeyValuesFromObject<Provider>(provider, providerKeys),\n                signinUrl: `/api/auth/signin/${provider.id}`,\n            },\n        };\n    }, {});\n}",
+    "reason": "Reviewed existing Auth-owned UI metadata projection: selects id, name, type and style only, not callbacks or an adapter. Any change to this exact function requires renewed review.",
+    "bindings": [],
+    "references": []
+  },
+  {
+    "capability": "apps/builder-egghead/src/server/auth.ts",
+    "file": "apps/builder-egghead/src/server/auth.ts",
+    "statement": "export function getSdkAuthConfig() {\n    return sdkAuthConfigFromSecret(authOptions.secret);\n}",
+    "reason": "Installed SDK, middleware and commerce source audit proves only secret is consumed. This fixed projection preserves the actual Auth.js-selected secret, including rotation arrays, without forwarding callbacks, adapter or config. Both native flows are regression-tested.",
+    "bindings": [],
+    "references": [
+      {
+        "local": "sdkAuthConfigFromSecret",
+        "module": "./sdk-auth-config",
+        "export": "sdkAuthConfigFromSecret"
+      }
+    ]
+  }
+]

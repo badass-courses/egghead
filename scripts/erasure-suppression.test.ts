@@ -182,7 +182,7 @@ void test("access preflight checks NBSP and BOM identities that Ruby strip prese
     }),
   );
 });
-void test("missing key imports nothing, sends fail open with address-free warning", async () => {
+void test("missing key refuses imports and sends with a counted address-free warning", async () => {
   const warnings: string[] = [];
   const input = {
     key: () => undefined,
@@ -199,6 +199,7 @@ void test("missing key imports nothing, sends fail open with address-free warnin
     [],
   );
   const sendCheck = createSuppressionCheck({ ...input, purpose: "send" });
+  assert.equal(await sendCheck(address), true);
   let sends = 0;
   const result = await sendEmail(
     {
@@ -218,9 +219,9 @@ void test("missing key imports nothing, sends fail open with address-free warnin
       },
     },
   );
-  assert.equal(result.status, "sent");
-  assert.equal(sends, 1);
-  assert.equal(warnings.length, 1);
+  assert.equal(result.status, "erased");
+  assert.equal(sends, 0);
+  assert.deepEqual(warnings, ["erasure_suppression_key_missing: send_refused count=1"]);
   assert.ok(warnings.every((message) => !message.includes(address) && !message.includes(key)));
 });
 void test("suppressed send refuses before network or development content logging", async () => {
@@ -366,7 +367,7 @@ void test("registration stays allowed by default; optional switch refuses erased
   await assert.rejects(blocked(address), /erasure_suppression/);
   assert.equal(registrations, 1);
 });
-void test("missing key still permits login-token creation even with the identity switch enabled", async () => {
+void test("missing key refuses generic SDK tokens and explicitly guarded identity operations", async () => {
   const warnings: string[] = [];
   const missing = createSuppressionCheck({
     purpose: "send",
@@ -377,13 +378,13 @@ void test("missing key still permits login-token creation even with the identity
     warn: (message) => warnings.push(message),
   });
   const mint = guardVerificationToken(missing, async (token) => token);
-  assert.deepEqual(await mint({ identifier: address }), { identifier: address });
+  await assert.rejects(mint({ identifier: address }), /erasure_suppression: verification refused/);
   const register = guardEmailOperation(
     missing,
     async () => "synthetic-user",
     () => true,
   );
-  assert.equal(await register(address), "synthetic-user");
+  await assert.rejects(register(address), /erasure_suppression: identity operation refused/);
   assert.equal(warnings.length, 2);
 });
 void test("loader dry-run validates without a target connection; apply without approval refuses", () => {

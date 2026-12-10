@@ -1,12 +1,13 @@
 import NextCourseBuilder, { type NextCourseBuilderConfig } from "@coursebuilder/next";
 import { getCourseBuilderAdapter } from "../db/adapter";
 import { getEnv } from "../env";
-import { authConfig } from "./auth-config";
+import { getAuthSecret } from "./auth-secret";
 import { getCurrentUser } from "./current-user";
 import { inngest } from "../inngest/client";
 import { getStripeProvider } from "./stripe-provider";
 
 const stripeProvider = getStripeProvider();
+const sdkAuthSecret = getAuthSecret();
 
 export const courseBuilderConfig = {
   baseUrl: getEnv("COURSEBUILDER_URL") ?? getEnv("NEXT_PUBLIC_APP_URL") ?? "http://localhost:3008",
@@ -25,7 +26,9 @@ export const courseBuilderConfig = {
       organizationRoles: [],
     };
   },
-  authConfig,
+  // The SDK contract needs only the shared secret. Never hand its generic
+  // producers the Auth.js access adapter or private requested-link callbacks.
+  authConfig: sdkAuthSecret ? { secret: sdkAuthSecret } : {},
   callbacks: {
     session: async (request) => ({
       ...request,

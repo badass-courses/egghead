@@ -5,8 +5,11 @@ import { Auth, skipCSRFCheck } from "@auth/core";
 import type { VerificationToken } from "@auth/core/adapters";
 import type { NextAuthConfig } from "next-auth";
 import PostmarkProvider from "next-auth/providers/postmark";
-import { suppressionHmac, unsuppressedRows } from "@egghead/core/erasure-suppression";
-import { sendEmail } from "../../src/coursebuilder/email-delivery";
+import {
+  createSuppressionCheck,
+  suppressionHmac,
+  unsuppressedRows,
+} from "@egghead/core/erasure-suppression";
 import { guardVerificationToken } from "@egghead/core/erasure-verification";
 import { createAuthConfig } from "../../src/coursebuilder/auth-config-factory";
 import {
@@ -231,50 +234,40 @@ void test("public Auth.js email endpoint cannot consume even a pending own-form 
   assert.equal(f.state.tokenHash, null);
   assert.equal(f.state.liftedAt, null);
 });
-void test("invites, lifecycle mail and imports remain blocked until the verified click, then normal mail resumes", async () => {
+void test("the verified self-service click lifts account access, not generic SDK mail or imports", async () => {
   const f = await fixture();
   await f.submit();
-  const createToken = f.config.adapter?.createVerificationToken?.bind(f.config.adapter);
-  assert.ok(createToken);
-  await assert.rejects(
-    async () =>
-      createToken({
-        identifier: EMAIL,
-        token: "synthetic-invite",
-        expires: new Date(Date.now() + 1000),
-      }),
-    /verification refused/,
-  );
-  let network = 0;
-  const ordinaryMail = () =>
-    sendEmail(
-      {
-        from: "fixture@example.test",
-        to: EMAIL,
-        subject: "synthetic lifecycle",
-        html: "fixture",
-        text: "fixture",
-      },
-      {
-        apiKey: "synthetic",
-        deliveryEnabled: true,
-        isSuppressed: f.isSuppressed,
-        log: () => {},
-        fetchEmail: async () => {
-          network++;
-          return new Response(null, { status: 200 });
-        },
-      },
-    );
-  assert.equal((await ordinaryMail()).status, "erased");
-  assert.equal(network, 0);
-  assert.deepEqual(await unsuppressedRows([{ email: EMAIL }], f.isSuppressed), []);
+  const digest = await suppressionHmac(EMAIL, KEY);
+  const ledger = {
+    key: () => KEY,
+    // The tombstone remains present after the account-access lift.
+    contains: async (hmac: string) => hmac === digest,
+  };
+  const strict = createSuppressionCheck({ ...ledger, purpose: "send" });
+  const importCheck = createSuppressionCheck({ ...ledger, purpose: "import" });
+  let genericTokens = 0;
+  const createGenericToken = guardVerificationToken(strict, async (token: VerificationToken) => {
+    genericTokens++;
+    return token;
+  });
+  const token = {
+    identifier: EMAIL,
+    token: "synthetic-invite",
+    expires: new Date(Date.now() + 1000),
+  };
+  await assert.rejects(createGenericToken(token), /verification refused/);
+  assert.deepEqual(await unsuppressedRows([{ email: EMAIL }], importCheck), []);
   const link = f.links[0];
   assert.ok(link);
   await Auth(new Request(link), f.config);
-  assert.equal((await ordinaryMail()).status, "sent");
-  assert.equal(network, 1);
-  assert.deepEqual(await unsuppressedRows([{ email: EMAIL }], f.isSuppressed), [{ email: EMAIL }]);
+  assert.ok(f.state.liftedAt);
+  assert.equal(await f.isSuppressed(), false, "the named account-access capability is restored");
+  await assert.rejects(createGenericToken(token), /verification refused/);
+  assert.equal(genericTokens, 0);
+  assert.deepEqual(await unsuppressedRows([{ email: EMAIL }], importCheck), []);
+  assert.deepEqual(await unsuppressedRows([{ email: "ordinary@example.test" }], importCheck), [
+    { email: "ordinary@example.test" },
+  ]);
 });
 void test("one capability permits exactly one token and one email under concurrent callbacks", async () => {
   const f = await fixture();

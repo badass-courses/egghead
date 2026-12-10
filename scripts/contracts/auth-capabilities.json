@@ -1,0 +1,96 @@
+[
+  {
+    "module": "apps/web/src/db/adapter.ts",
+    "exports": ["getAuthCourseBuilderAdapter"],
+    "usage": "auth-factory",
+    "callers": {
+      "apps/web/src/coursebuilder/auth-config.ts": "Construct the Auth.js adapter, not a generic SDK mail adapter.",
+      "apps/web/src/coursebuilder/email-provider.ts": "Preserve only the exact existing Auth.js identity lookup reviewed under PR 121 ownership.",
+      "apps/web/src/server/beta-auth-storage.ts": "Build lazy, configuration-checked constrained Auth.js storage facades."
+    },
+    "consumers": [
+      {
+        "module": "apps/web/src/server/auth-js-adapter.ts",
+        "export": "createAuthJsAdapter",
+        "argument": 0
+      }
+    ]
+  },
+  {
+    "module": "apps/web/src/coursebuilder/email-provider.ts",
+    "exports": ["createPostmarkEmailProvider"],
+    "usage": "auth-factory",
+    "callers": {
+      "apps/web/src/coursebuilder/auth-config.ts": "Install the ordinary fixed-template provider directly in the Auth.js config.",
+      "apps/web/src/server/self-service-sign-in.ts": "Install the nonce-bound provider directly in the private own-form config."
+    },
+    "consumers": [
+      {
+        "module": "apps/web/src/coursebuilder/auth-config-factory.ts",
+        "export": "createAuthConfig",
+        "argument": 0,
+        "property": "providers"
+      },
+      {
+        "module": "next-auth",
+        "export": "default",
+        "argument": 0,
+        "property": "providers"
+      }
+    ]
+  },
+  {
+    "module": "apps/web/src/server/beta-auth-storage.ts",
+    "exports": ["getBetaAuthStorage", "getLoginOnlyAuthStorage"],
+    "usage": "auth-factory",
+    "callers": {
+      "apps/web/src/coursebuilder/auth-config.ts": "Install constrained Auth.js storage at the exact existing PR 121 reviewed sites.",
+      "apps/web/src/coursebuilder/email-provider.ts": "Preserve the exact existing constrained identity lookup that PR 121 owns."
+    },
+    "consumers": [
+      {
+        "module": "apps/web/src/coursebuilder/auth-config-factory.ts",
+        "export": "createAuthConfig",
+        "argument": 0,
+        "property": "adapter"
+      }
+    ]
+  },
+  {
+    "module": "apps/web/src/coursebuilder/auth-config.ts",
+    "exports": ["authConfig"],
+    "usage": "auth-config",
+    "callers": {
+      "apps/web/src/server/auth.ts": "Install the full config directly in Auth.js.",
+      "apps/web/src/server/self-service-sign-in.ts": "Preserve only the exact existing private own-form construction that PR 121 owns; never lend the config to a generic SDK."
+    },
+    "consumers": [
+      {
+        "module": "next-auth",
+        "export": "default",
+        "argument": 0
+      }
+    ]
+  },
+  {
+    "module": "apps/web/src/coursebuilder/auth-config-factory.ts",
+    "exports": ["createAuthConfig"],
+    "usage": "auth-factory",
+    "callers": {
+      "apps/web/src/coursebuilder/auth-config.ts": "Publish exactly the named, fenced Auth.js config producer."
+    }
+  },
+  {
+    "module": "apps/builder-egghead/src/server/auth.ts",
+    "exports": ["authOptions"],
+    "usage": "auth-config",
+    "callers": {},
+    "consumers": [
+      {
+        "module": "next-auth",
+        "export": "default",
+        "argument": 0
+      }
+    ]
+  }
+]

@@ -2,7 +2,7 @@ import { createAuthJsAdapter, createBetaSessionAdapter } from "../server/auth-js
 import type { NextAuthConfig } from "next-auth";
 import { logger } from "@coursebuilder/utils/logger";
 
-import { getCourseBuilderAdapter } from "../db/adapter";
+import { getCourseBuilderAdapter, getAuthCourseBuilderAdapter } from "../db/adapter";
 import { getBetaAuthStorage, getLoginOnlyAuthStorage } from "../server/beta-auth-storage";
 import { isLoginOnlyCanary, requireConstrainedAuth } from "./login-only-canary";
 import { normalizeBetaAuthEmail } from "./beta-auth-email-identity";
@@ -84,12 +84,17 @@ async function claimAnonymousProgressOnSignIn(userId: string) {
   }
 }
 
-const adapter = createAuthJsAdapter(getCourseBuilderAdapter());
+// Constrained storage opens its primary writer lazily after configuration guards.
+const adapter = createAuthJsAdapter(
+  isBetaAuthEnabled() || isLoginOnlyCanary()
+    ? getCourseBuilderAdapter()
+    : getAuthCourseBuilderAdapter(),
+);
 const readOnlyBeta = isReadOnlyBeta();
 const betaAuth = isBetaAuthEnabled();
 const loginOnly = isLoginOnlyCanary();
 const loginOnlyStorage = loginOnly ? getLoginOnlyAuthStorage() : undefined;
-const checkSuppression = runtimeSuppressionCheck("send");
+const checkSuppression = runtimeSuppressionCheck("access");
 const resolvedAuthConfig = createAuthConfig({
   adapter:
     loginOnlyStorage ??
