@@ -29,6 +29,26 @@ async function fixture(run: (db: mysql.Connection) => Promise<void>) {
   try {
     await db.query("USE `" + database + "`");
     await db.query(schema);
+    const [engine] = await db.query<mysql.RowDataPacket[]>(
+      "SELECT VERSION() AS version, ENGINE AS engine FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'GrantSubscriptionMap'",
+    );
+    assert.equal(engine[0]?.["engine"], "InnoDB");
+    const [indexes] = await db.query<mysql.RowDataPacket[]>("SHOW INDEX FROM GrantSubscriptionMap");
+    const uniqueKeys = indexes
+      .filter((row) => Number(row["Non_unique"]) === 0)
+      .map((row) => String(row["Key_name"]) + ":" + String(row["Column_name"]));
+    assert.deepEqual(
+      new Set(uniqueKeys),
+      new Set(["PRIMARY:stripeSubscriptionId", "grant_map_source_id:sourceId"]),
+    );
+    console.info(
+      JSON.stringify({
+        event: "grant-fill-native-engine",
+        version: engine[0]?.["version"],
+        engine: engine[0]?.["engine"],
+        uniqueKeys,
+      }),
+    );
     await run(db);
   } finally {
     await db.query("DROP DATABASE `" + database + "`");
@@ -65,6 +85,38 @@ function observed(db: mysql.Connection) {
       },
     };
   return { connection, events, sizes };
+}
+for (const { total, batches } of [
+  { total: 250, batches: [250] },
+  { total: 251, batches: [250, 1] },
+  { total: 500, batches: [250, 250] },
+]) {
+  void test(`${total} additions use exact batches ${batches.join("/")} and persist the complete total`, async () =>
+    fixture(async (db) => {
+      const additions = rows.slice(0, total);
+      const expected = planGrantMapping(
+        additions.map((row) => row.sourceId),
+        additions,
+      );
+      const seen = observed(db);
+      assert.equal(await fillGrantMapTransaction(seen.connection, expected), total);
+      assert.deepEqual(seen.sizes, batches);
+      assert.deepEqual(seen.events, ["BEGIN", ...batches.map(() => "INSERT"), "COUNT", "COMMIT"]);
+      const [actual] = await db.query<mysql.RowDataPacket[]>(
+        "SELECT stripeSubscriptionId, sourceId FROM GrantSubscriptionMap ORDER BY stripeSubscriptionId",
+      );
+      assert.equal(actual.length, total);
+      assert.deepEqual(
+        actual.map((row) => ({
+          stripeSubscriptionId: row["stripeSubscriptionId"],
+          sourceId: row["sourceId"],
+        })),
+        additions.map((row) => ({
+          stripeSubscriptionId: row.stripeSubscriptionId,
+          sourceId: row.sourceId,
+        })),
+      );
+    }));
 }
 void test("501 parameterized additions use 250/250/1 inside one transaction and count existing rows correctly", async () =>
   fixture(async (db) => {

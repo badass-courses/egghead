@@ -35,6 +35,12 @@ it.each([undefined, "0", "true"])("apply approval must be exactly 1, not %s", as
   );
   expect(mysql.createConnection).not.toHaveBeenCalled();
 });
+it("approval value 1 reaches the writer only after the same-database guards", async () => {
+  await expect(fillGrantMap({ ...env, GRANT_MAP_APPLY_APPROVED: "1" }, true)).rejects.toThrow(
+    "Writer must not open",
+  );
+  expect(mysql.createConnection).toHaveBeenCalledOnce();
+});
 it("duplicate identities refuse even with apply approval, without opening a writer", async () => {
   vi.mocked(snapshots.readRailsGrantMapping).mockReturnValue([
     { sourceId: "1", stripeSubscriptionId: "sub_synthetic", status: "active", periodEnd: null },
