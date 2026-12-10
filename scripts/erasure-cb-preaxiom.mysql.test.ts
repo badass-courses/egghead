@@ -7,6 +7,7 @@ import mysql from "mysql2/promise";
 import { sequence } from "./erasure-cb-sequence";
 import { fixtureStatements } from "./fixtures/erasure-cb/schema";
 import { fixture } from "./erasure-cb-preaxiom.fixtures";
+import { preAxiomHold } from "./erasure-cb-preaxiom";
 import { buildPlan } from "./erasure-cb-model";
 import { targeted, discover } from "./erasure-cb-reads";
 import { inventory, identifier, type Db } from "./erasure-cb-store";
@@ -70,6 +71,7 @@ void test("native bounded closure classifies binding, every activity table, impo
     source: "synthetic",
     createdAt: "2020-01-01 00:00:00",
   });
+  let latestSnapshot: Awaited<ReturnType<typeof targeted>> | undefined;
   const evaluate = async () => {
     const discovery = await discover(db, columns, "synthetic-pre-axiom-key");
     const match = discovery.matches.get("synthetic");
@@ -82,6 +84,7 @@ void test("native bounded closure classifies binding, every activity table, impo
       discovery,
       lock: false,
     });
+    latestSnapshot = snapshot;
     return buildPlan({
       snapshot,
       columns,
@@ -228,6 +231,11 @@ void test("native bounded closure classifies binding, every activity table, impo
     merchantCustomerId: "customer",
     merchantProductId: "product",
   });
+  assert.equal(
+    (await evaluate()).candidates[0]?.holdReason,
+    "stripe_unknown",
+    "native integer MerchantSubscription status is not a proven terminal state",
+  );
   await insert("Subscription", {
     id: "trial",
     productId: "product",
@@ -235,6 +243,49 @@ void test("native bounded closure classifies binding, every activity table, impo
     status: "trialing",
   });
   assert.equal((await evaluate()).candidates[0]?.holdReason, "paid");
+  await sequence(
+    [
+      "",
+      "unexpected",
+      "active",
+      "past_due",
+      "trialing",
+      "unpaid",
+      "incomplete",
+      "paused",
+      "canceled",
+      "incomplete_expired",
+    ],
+    async (status) => {
+      await db.execute("UPDATE egghead_Subscription SET status = ? WHERE id = 'trial'", [status]);
+      const actualPlan = await evaluate();
+      assert.ok(latestSnapshot);
+      const user = latestSnapshot["egghead_User"]?.find((row) => row["id"] === "synthetic");
+      assert.ok(user);
+      // Both tables are read by the real bounded closure. Isolate the status
+      // predicate so the integer merchant status cannot mask a Subscription bug.
+      const reason = preAxiomHold({
+        user,
+        rails: input.facts,
+        selected: new Map([["egghead_Subscription", latestSnapshot["egghead_Subscription"] ?? []]]),
+        stripe: input.stripe.get("synthetic"),
+      });
+      assert.equal(
+        reason,
+        ["canceled", "incomplete_expired"].includes(status)
+          ? null
+          : status === "" || status === "unexpected"
+            ? "stripe_unknown"
+            : "paid",
+        status,
+      );
+      assert.equal(
+        actualPlan.candidates[0]?.group === "delete",
+        false,
+        "unknown native merchant status still holds even with a terminal Subscription",
+      );
+    },
+  );
   await db.execute("DELETE FROM egghead_Subscription");
   await db.execute("DELETE FROM egghead_MerchantSubscription");
   await db.execute("DELETE FROM egghead_MerchantCustomer");

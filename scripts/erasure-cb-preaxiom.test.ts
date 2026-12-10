@@ -319,6 +319,54 @@ void test("complete but ambiguous binding holds only that person; actual partial
   );
 });
 
+void test("CB subscription status must be recognized; only explicit terminal states are not live", async () => {
+  await sequence(["Subscription", "MerchantSubscription"], async (table) => {
+    await sequence(
+      [
+        undefined,
+        "",
+        "unexpected",
+        0,
+        "active",
+        "past_due",
+        "trialing",
+        "unpaid",
+        "incomplete",
+        "paused",
+        "canceled",
+        "incomplete_expired",
+      ],
+      async (status) => {
+        const input = await fixture();
+        input.snapshot[`egghead_${table}`] = [
+          {
+            id: "status-fixture",
+            userId: "synthetic",
+            ...(status === undefined ? {} : { status }),
+          },
+        ];
+        const plan = await planFixture(input);
+        const terminal = status === "canceled" || status === "incomplete_expired";
+        const unknown =
+          status === undefined || status === "" || status === "unexpected" || status === 0;
+        assert.equal(
+          plan.candidates[0]?.group === "delete",
+          terminal,
+          `${table}: ${String(status)}`,
+        );
+        if (!terminal) {
+          const reason = unknown ? "stripe_unknown" : "paid";
+          assert.equal(plan.candidates[0]?.holdReason, reason);
+          assert.deepEqual(
+            publicReceipt({ plan, key, source: "fixture", schema: "fixture", asOf: 0 }).holdReasons,
+            { [reason]: 1 },
+          );
+        }
+      },
+    );
+  });
+});
+
 void test("dispute permission failure is stripe_unknown; open disputed guest identity is paid, GET-only", async () => {
   await sequence([true, false], async (denied) => {
     const input = await fixture();

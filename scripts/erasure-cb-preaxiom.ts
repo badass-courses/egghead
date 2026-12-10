@@ -147,15 +147,28 @@ export function preAxiomHold(input: {
   // No live/deleted flag in the reviewed org schema: an extant org is live.
   if (get("OrganizationMembership").some((row) => row["userId"] === user["id"]))
     return "cb_activity:OrganizationMembership";
-  if (
-    [...get("Subscription"), ...get("MerchantSubscription")].some((row) => {
-      const status = row["status"] ?? object(row["fields"])?.["status"];
-      return (
-        typeof status === "string" && ["active", "past_due", "trialing", "unpaid"].includes(status)
-      );
-    })
-  )
-    return "paid";
+  let unknownSubscription = false;
+  for (const row of [...get("Subscription"), ...get("MerchantSubscription")]) {
+    const status = row["status"] ?? object(row["fields"])?.["status"];
+    if (
+      typeof status !== "string" ||
+      ![
+        "active",
+        "past_due",
+        "trialing",
+        "unpaid",
+        "incomplete",
+        "paused",
+        "canceled",
+        "incomplete_expired",
+      ].includes(status)
+    ) {
+      unknownSubscription = true;
+    } else if (!["canceled", "incomplete_expired"].includes(status)) {
+      return "paid";
+    }
+  }
+  if (unknownSubscription) return "stripe_unknown";
   if (
     !stripe ||
     stripe.complete !== true ||
