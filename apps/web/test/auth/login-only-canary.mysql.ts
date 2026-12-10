@@ -15,6 +15,14 @@ let admin: mysql.Connection;
 let fetches = 0;
 let mailFails = false;
 const safeLogs: unknown[][] = [];
+const platform = vi.hoisted(() => ({ afterTasks: new Array<() => Promise<void>>() }));
+vi.mock("next/server", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  after: (task: () => Promise<void>) => platform.afterTasks.push(task),
+}));
+async function flushAfter() {
+  await Promise.all(platform.afterTasks.splice(0).map((task) => task()));
+}
 
 beforeAll(async () => {
   const raw = process.env["LOGIN_CANARY_MYSQL_URL"];
@@ -115,6 +123,7 @@ beforeEach(async () => {
   fetches = 0;
   mailFails = false;
   safeLogs.length = 0;
+  platform.afterTasks.length = 0;
   await Promise.all(
     ["Session", "VerificationToken", "ErasureSuppression", "User"].map((table) =>
       admin.query(`DELETE FROM egghead_${table}`),
@@ -135,7 +144,7 @@ afterAll(async () => {
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
 });
-async function request(path: string, body?: URLSearchParams, jar = cookies) {
+async function request(path: string, body?: URLSearchParams, jar = cookies, runAfter = true) {
   const { NextRequest } = await import("next/server");
   const { GET, POST } = await import("../../src/app/api/auth/[...nextauth]/route");
   const req = new NextRequest(path.startsWith("https:") ? path : `${BASE}/api/auth/${path}`, {
@@ -152,15 +161,18 @@ async function request(path: string, body?: URLSearchParams, jar = cookies) {
     const index = first?.indexOf("=") ?? -1;
     if (first && index > 0) jar.set(first.slice(0, index), first.slice(index + 1));
   }
+  if (runAfter) await flushAfter();
   return response;
 }
-async function signIn(email: string) {
+async function signIn(email: string, runAfter = true) {
   const json: unknown = await (await request("csrf")).json();
   const csrf = json && typeof json === "object" ? Reflect.get(json, "csrfToken") : null;
   if (typeof csrf !== "string") throw new Error("Missing physical CSRF");
   return request(
     "signin/postmark",
     new URLSearchParams({ email, csrfToken: csrf, callbackUrl: `${BASE}/profile` }),
+    cookies,
+    runAfter,
   );
 }
 async function count(table: "User" | "Session" | "VerificationToken") {
@@ -204,6 +216,22 @@ it("real MySQL callback consumes one token, verifies existing user and reads its
   await request(link);
   expect(await (await request("session")).json()).toBeNull();
   expect(await count("Session")).toBe(1);
+});
+it("the token and issuing-id binding commit before the response; only mail waits for after", async () => {
+  await signIn(EMAIL, false);
+  expect(fetches).toBe(0);
+  expect(platform.afterTasks).toHaveLength(1);
+  expect(await count("VerificationToken")).toBe(2);
+  expect(await count("Session")).toBe(0);
+  await flushAfter();
+  expect(fetches).toBe(1);
+  const link = links.at(-1);
+  if (!link) throw new Error("Missing synthetic link");
+  await request(link);
+  expect(await (await request("session")).json()).toMatchObject({
+    user: { id: "physical-member" },
+  });
+  expect(await count("VerificationToken")).toBe(0);
 });
 it("unknown and preissued-then-suppressed identities produce no session/mail", async () => {
   cookies.clear();

@@ -21,6 +21,16 @@ const fixture = vi.hoisted(() => ({
   disappearOnConsume: false,
   pools: new Array<{ user?: string; database?: string }>(),
   staleReader: false,
+  afterTasks: new Array<() => Promise<void>>(),
+  failAfterSchedule: false,
+  providerDelayMs: 0,
+}));
+vi.mock("next/server", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  after: (task: () => Promise<void>) => {
+    if (fixture.failAfterSchedule) throw new Error(`${MEMBER} ${LINK_MATERIAL}`);
+    fixture.afterTasks.push(task);
+  },
 }));
 vi.mock("next/headers", () => ({
   headers: async () => fixture.headers,
@@ -164,6 +174,9 @@ beforeEach(async () => {
   fixture.disappearOnConsume = false;
   fixture.pools.length = 0;
   fixture.staleReader = false;
+  fixture.afterTasks.length = 0;
+  fixture.failAfterSchedule = false;
+  fixture.providerDelayMs = 0;
   sent.length = 0;
   logs.length = 0;
   providerFails = false;
@@ -202,6 +215,8 @@ beforeEach(async () => {
       "https://api.postmarkapp.com/email"
     )
       throw new Error("Unexpected network");
+    if (fixture.providerDelayMs)
+      await new Promise((resolve) => setTimeout(resolve, fixture.providerDelayMs));
     if (providerFails) throw new Error(`${MEMBER} ${LINK_MATERIAL}`);
     if (typeof init?.body !== "string") throw new Error("Missing synthetic mail body");
     const body: unknown = JSON.parse(init.body);
@@ -225,7 +240,21 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-async function request(path: string, options: { method?: string; body?: URLSearchParams } = {}) {
+function median(values: number[]) {
+  expect(values).toHaveLength(30);
+  const sorted = values.toSorted((a, b) => a - b);
+  const left = sorted[14];
+  const right = sorted[15];
+  if (left === undefined || right === undefined) throw new Error("Missing timing samples");
+  return (left + right) / 2;
+}
+async function flushAfter() {
+  await Promise.all(fixture.afterTasks.splice(0).map((task) => task()));
+}
+async function request(
+  path: string,
+  options: { method?: string; body?: URLSearchParams; flushAfter?: boolean } = {},
+) {
   const { NextRequest } = await import("next/server");
   const route = await import("../../src/app/api/auth/[...nextauth]/route");
   const cookie = [...fixture.cookies].map(([key, value]) => `${key}=${value}`).join("; ");
@@ -240,15 +269,17 @@ async function request(path: string, options: { method?: string; body?: URLSearc
     const index = first?.indexOf("=") ?? -1;
     if (first && index > 0) fixture.cookies.set(first.slice(0, index), first.slice(index + 1));
   }
+  if (options.flushAfter !== false) await flushAfter();
   return res;
 }
-async function signIn(email: string) {
+async function signIn(email: string, runAfter = true) {
   const csrf: unknown = await (await request("csrf")).json();
   const token = csrf && typeof csrf === "object" ? Reflect.get(csrf, "csrfToken") : null;
   if (typeof token !== "string") throw new Error("Missing real CSRF");
   return request("signin/postmark", {
     method: "POST",
     body: new URLSearchParams({ email, csrfToken: token, callbackUrl: `${BASE}/profile` }),
+    flushAfter: runAfter,
   });
 }
 function capturedLink() {
@@ -326,6 +357,100 @@ it.each([-5000, 5000])(
     assertPrivateLogs();
   },
 );
+it("mail failure after the response keeps the fixed redacted operational signal", async () => {
+  providerFails = true;
+  const response = await signIn(MEMBER, false);
+  expect(response.headers.get("location")).toBe(
+    `${BASE}/api/auth/verify-request?provider=postmark&type=email`,
+  );
+  expect(fixture.tokens.size).toBe(2);
+  expect(sent).toHaveLength(0);
+  expect(logs).toEqual([]);
+  await flushAfter();
+  expect(logs).toEqual([["[auth] Login-only email delivery failed"]]);
+  assertPrivateLogs();
+});
+it("the assembled synthetic preview failure logs only after the acknowledgment", async () => {
+  vi.stubEnv("VERCEL_ENV", "preview");
+  vi.stubEnv("EGGHEAD_LOGIN_ONLY_FORCE_SYNTHETIC_SEND_FAILURE", "1");
+  const email = "sec-test+eh-after@qa.ratking.sh";
+  const user = fixture.users.get("existing");
+  if (!user) throw new Error("Missing synthetic member");
+  fixture.users.set("existing", { ...user, email });
+  await signIn(email, false);
+  expect(fixture.tokens.size).toBe(2);
+  expect(logs).toEqual([]);
+  expect(sent).toHaveLength(0);
+  await flushAfter();
+  expect(logs).toEqual([["[auth] Login-only email delivery failed"]]);
+  expect(sent).toHaveLength(0);
+  expect(JSON.stringify(logs)).not.toContain(email);
+  assertPrivateLogs();
+});
+it("suppression is rechecked after the response before any mail is sent", async () => {
+  await signIn(MEMBER, false);
+  expect(fixture.tokens.size).toBe(2);
+  fixture.suppressed.add(await suppressionHmac(MEMBER, KEY));
+  await flushAfter();
+  expect(sent).toHaveLength(0);
+  expect(fixture.sessions.size).toBe(0);
+  assertPrivateLogs();
+});
+it("failed after scheduling stays generic and emits the same fixed signal", async () => {
+  fixture.failAfterSchedule = true;
+  await signIn(MEMBER);
+  expect(fixture.tokens.size).toBe(2);
+  expect(sent).toHaveLength(0);
+  expect(logs).toEqual([["[auth] Login-only email delivery failed"]]);
+  assertPrivateLogs();
+});
+it.each(["public", "own-form"])(
+  "%s: 30 warm requests per identity stay within 20ms with 250ms Postmark latency",
+  async (surface) => {
+    type Identity = "member" | "unknown" | "suppressed" | "erased";
+    const identities: Identity[] = ["member", "unknown", "suppressed", "erased"];
+    const samples: Record<Identity, number[]> = {
+      member: [],
+      unknown: [],
+      suppressed: [],
+      erased: [],
+    };
+    const user = fixture.users.get("existing");
+    if (!user) throw new Error("Missing synthetic member");
+    const hash = await suppressionHmac(MEMBER, KEY);
+    fixture.providerDelayMs = 250;
+    const sample = async (index: number): Promise<void> => {
+      if (index === 140) return;
+      const identity = identities[index % identities.length];
+      if (!identity) throw new Error("Missing timing identity");
+      fixture.users.set("existing", user);
+      fixture.tokens.clear();
+      fixture.suppressed.clear();
+      if (identity === "suppressed" || identity === "erased") fixture.suppressed.add(hash);
+      if (identity === "erased") fixture.users.delete("existing");
+      const email = identity === "unknown" ? UNKNOWN : MEMBER;
+      const start = performance.now();
+      if (surface === "public") await signIn(email, false);
+      else await ownForm(email, false);
+      const elapsed = performance.now() - start;
+      if (index >= 20) samples[identity].push(elapsed);
+      expect(fixture.tokens.size).toBe(identity === "member" ? 2 : 0);
+      await flushAfter();
+      return sample(index + 1);
+    };
+    await sample(0);
+    const medians = identities.map((identity) => ({ identity, ms: median(samples[identity]) }));
+    const gap =
+      Math.max(...medians.map((result) => result.ms)) -
+      Math.min(...medians.map((result) => result.ms));
+    process.stdout.write(
+      `CANARY_TIMING ${JSON.stringify({ surface, delayMs: 250, samples: 30, medians, gapMs: gap })}\n`,
+    );
+    expect(gap).toBeLessThan(20);
+    assertPrivateLogs();
+  },
+  60_000,
+);
 it("binding insertion failure rolls back the ordinary token and keeps its fixed signal", async () => {
   fixture.failBindingInsert = true;
   await signIn(MEMBER);
@@ -361,6 +486,74 @@ it("the non-email binding row cannot be presented as a sign-in token", async () 
   expect(fixture.tokens.size).toBe(0);
   assertPrivateLogs();
 });
+it.each([
+  {
+    deployment: "preview",
+    runtime: "production",
+    flag: "1",
+    recipient: "sec-test+eh-after@qa.ratking.sh",
+    outcome: "failure",
+  },
+  {
+    deployment: undefined,
+    runtime: "local",
+    flag: "1",
+    recipient: "sec-test+eh-after@qa.ratking.sh",
+    outcome: "failure",
+  },
+  {
+    deployment: "production",
+    runtime: "production",
+    flag: "1",
+    recipient: "sec-test+eh-after@qa.ratking.sh",
+    outcome: "refused",
+  },
+  {
+    deployment: "preview",
+    runtime: "production",
+    flag: undefined,
+    recipient: "sec-test+eh-after@qa.ratking.sh",
+    outcome: "sent",
+  },
+  { deployment: "preview", runtime: "production", flag: "1", recipient: MEMBER, outcome: "sent" },
+  {
+    deployment: "preview",
+    runtime: "production",
+    flag: "1",
+    recipient: "sec-test+eh-after@other.example.test",
+    outcome: "sent",
+  },
+])(
+  "synthetic failure probe $deployment/$runtime/$flag/$recipient: $outcome",
+  async ({ deployment, runtime, flag, recipient, outcome }) => {
+    vi.stubEnv("VERCEL_ENV", deployment);
+    vi.stubEnv("EGGHEAD_RUNTIME", runtime);
+    vi.stubEnv("EGGHEAD_LOGIN_ONLY_FORCE_SYNTHETIC_SEND_FAILURE", flag);
+    const { sendSignInEmail } = await import("../../src/coursebuilder/email-delivery");
+    const fetchEmail = vi.fn(async () => Response.json({ MessageID: "synthetic" }));
+    const result = sendSignInEmail(
+      {
+        from: "fixture@example.test",
+        to: recipient,
+        subject: "synthetic",
+        html: "synthetic",
+        text: "synthetic",
+      },
+      { apiKey: "synthetic", isSuppressed: async () => false, fetchEmail },
+    );
+    if (outcome === "sent") {
+      await expect(result).resolves.toEqual({ status: "sent" });
+      expect(fetchEmail).toHaveBeenCalledOnce();
+    } else {
+      await expect(result).rejects.toThrow(
+        outcome === "failure"
+          ? "Synthetic mail delivery failure"
+          : "Synthetic mail probe is unavailable",
+      );
+      expect(fetchEmail).not.toHaveBeenCalled();
+    }
+  },
+);
 it("a legacy token without a bound user id refuses and is burned", async () => {
   await signIn(MEMBER);
   const link = capturedLink();
@@ -398,7 +591,7 @@ it("suppressed requests and a link issued before suppression cannot send, reclai
   expect(fixture.tokens.size).toBe(0);
   assertPrivateLogs();
 });
-async function ownForm(email: string) {
+async function ownForm(email: string, runAfter = true) {
   const { actionAsyncStorage } =
     await import("next/dist/server/app-render/action-async-storage.external");
   const { isRedirectError } = await import("next/dist/client/components/redirect-error");
@@ -416,6 +609,8 @@ async function ownForm(email: string) {
     if (error instanceof Error && error.message === "Login-only sign-in failed")
       return { error: error.message };
     throw error;
+  } finally {
+    if (runAfter) await flushAfter();
   }
 }
 function outwardCookies(values: string[]) {
