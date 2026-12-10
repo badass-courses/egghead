@@ -17,6 +17,7 @@ const fixture = vi.hoisted(() => ({
   headers: new Headers({ host: "login-canary.example.test", "x-forwarded-proto": "https" }),
   failSql: false,
   failTokenInsert: false,
+  failBindingInsert: false,
   disappearOnConsume: false,
   pools: new Array<{ user?: string; database?: string }>(),
   staleReader: false,
@@ -63,11 +64,18 @@ vi.mock("mysql2/promise", () => ({
           if (user) user["emailVerified"] = values[1];
           return [{ affectedRows: user ? 1 : 0 }, []];
         } else if (sql.startsWith("insert into `egghead_VerificationToken`")) {
-          if (fixture.failTokenInsert) throw new Error(`${MEMBER} ${LINK_MATERIAL}`);
+          if (
+            fixture.failTokenInsert ||
+            (fixture.failBindingInsert && String(values[0]).startsWith("login-only-user:"))
+          )
+            throw new Error(`${MEMBER} ${LINK_MATERIAL}`);
           fixture.tokens.set(String(values[0]), {
             identifier: values[0],
             token: values[1],
-            expires: values[2],
+            expires:
+              values[2] instanceof Date
+                ? values[2].toISOString().replace("T", " ").replace("Z", "")
+                : values[2],
             createdAt: new Date(),
           });
           return [{ affectedRows: 1 }, []];
@@ -107,7 +115,26 @@ vi.mock("mysql2/promise", () => ({
           [],
         ];
       }
-      return { query, execute: query, end: async () => {} };
+      return {
+        query,
+        execute: query,
+        end: async () => {},
+        pool: { on: () => {} },
+        getConnection: async () => {
+          const saved = new Map(fixture.tokens);
+          return {
+            query,
+            execute: query,
+            beginTransaction: async () => {},
+            commit: async () => {},
+            rollback: async () => {
+              fixture.tokens.clear();
+              for (const [key, value] of saved) fixture.tokens.set(key, value);
+            },
+            release: () => {},
+          };
+        },
+      };
     },
   },
 }));
@@ -133,6 +160,7 @@ beforeEach(async () => {
   fixture.headers.delete("cookie");
   fixture.failSql = false;
   fixture.failTokenInsert = false;
+  fixture.failBindingInsert = false;
   fixture.disappearOnConsume = false;
   fixture.pools.length = 0;
   fixture.staleReader = false;
@@ -256,7 +284,7 @@ it("assembled canary exposes only magic links even with GitHub credentials prese
 it("actual callback signs in the unchanged existing member once and reads the session", async () => {
   await signIn(MEMBER);
   expect(sent).toHaveLength(1);
-  expect(fixture.tokens.size).toBe(1);
+  expect(fixture.tokens.size).toBe(2);
   const link = capturedLink();
   const callback = await request(link);
   expect(callback.headers.get("location")).toBe(`${BASE}/profile`);
@@ -272,20 +300,14 @@ it("actual callback signs in the unchanged existing member once and reads the se
   expect(fixture.sql.filter((q) => q.reader).every((q) => /^select /i.test(q.sql))).toBe(true);
   assertPrivateLogs();
 });
-it.each(["newer", "equal", "missing", "invalid", "rounded-expiry"])(
-  "an unused link refuses a replacement with %s creation time and burns its token",
-  async (creation) => {
+it.each([-5000, 5000])(
+  "an unused link refuses a replacement with %sms app-clock skew and burns its token",
+  async (skew) => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now + skew);
     await signIn(MEMBER);
+    clock.mockRestore();
     const link = capturedLink();
-    const stored = fixture.tokens.get(MEMBER);
-    const expires = stored?.["expires"];
-    if (!stored || typeof expires !== "string") throw new Error("Missing synthetic expiry");
-    let expiryTime = new Date(`${expires.replace(" ", "T")}Z`).getTime();
-    if (creation === "rounded-expiry") {
-      expiryTime = Math.ceil(expiryTime / 1000) * 1000;
-      stored["expires"] = new Date(expiryTime).toISOString().replace("T", " ").replace("Z", "");
-    }
-    const issuedAt = expiryTime - 86_400_000 - 1000;
     fixture.users.clear();
     fixture.users.set("replacement", {
       id: "replacement",
@@ -293,14 +315,7 @@ it.each(["newer", "equal", "missing", "invalid", "rounded-expiry"])(
       role: "user",
       fields: "{}",
       emailVerified: null,
-      createdAt:
-        creation === "missing"
-          ? null
-          : creation === "invalid"
-            ? "0000-00-00 00:00:00"
-            : new Date(
-                issuedAt + (creation === "rounded-expiry" ? 500 : creation === "newer" ? 1 : 0),
-              ),
+      createdAt: new Date(now + 100),
     });
     const response = await request(link);
     expect(response.headers.get("location")).toBe(`${BASE}/login?error=Verification`);
@@ -311,6 +326,50 @@ it.each(["newer", "equal", "missing", "invalid", "rounded-expiry"])(
     assertPrivateLogs();
   },
 );
+it("binding insertion failure rolls back the ordinary token and keeps its fixed signal", async () => {
+  fixture.failBindingInsert = true;
+  await signIn(MEMBER);
+  expect(fixture.tokens.size).toBe(0);
+  expect(logs.filter((args) => args[0] === "[auth] Login-only token persistence failed")).toEqual([
+    ["[auth] Login-only token persistence failed"],
+  ]);
+  await noSession();
+  assertPrivateLogs();
+});
+it("the non-email binding row cannot be presented as a sign-in token", async () => {
+  await signIn(MEMBER);
+  const link = capturedLink();
+  const binding = [...fixture.tokens.values()].find((row) => row["identifier"] !== MEMBER);
+  if (typeof binding?.["identifier"] !== "string" || typeof binding["token"] !== "string")
+    throw new Error("Missing synthetic binding");
+  expect(binding["identifier"]).not.toContain("@");
+  const { authConfig } = await import("../../src/coursebuilder/auth-config");
+  await expect(
+    authConfig.adapter?.useVerificationToken?.({
+      identifier: binding["identifier"],
+      token: binding["token"],
+    }),
+  ).resolves.toBeNull();
+  const forged = new URL(link);
+  forged.searchParams.set("email", binding["identifier"]);
+  forged.searchParams.set("token", binding["token"]);
+  await request(forged.href);
+  await noSession();
+  expect(fixture.tokens.size).toBe(2);
+  await request(link);
+  expect(fixture.sessions.size).toBe(1);
+  expect(fixture.tokens.size).toBe(0);
+  assertPrivateLogs();
+});
+it("a legacy token without a bound user id refuses and is burned", async () => {
+  await signIn(MEMBER);
+  const link = capturedLink();
+  for (const key of fixture.tokens.keys()) if (key !== MEMBER) fixture.tokens.delete(key);
+  await request(link);
+  await noSession();
+  expect(fixture.tokens.size).toBe(0);
+  assertPrivateLogs();
+});
 it("unknown requests and an already-issued now-unknown callback cannot mail or create a session", async () => {
   await signIn(UNKNOWN);
   expect(sent).toHaveLength(0);
@@ -412,7 +471,7 @@ it.each([
         identity === "member" && (failure === "healthy" || failure === "token-store") ? 1 : 0,
       );
       expect(fixture.tokens.size).toBe(
-        identity === "member" && (failure === "healthy" || failure === "provider") ? 1 : 0,
+        identity === "member" && (failure === "healthy" || failure === "provider") ? 2 : 0,
       );
       expect(fixture.sessions.size).toBe(0);
       return result;

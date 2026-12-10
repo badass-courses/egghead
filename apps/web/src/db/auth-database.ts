@@ -122,16 +122,27 @@ export function getAuthMysqlPool() {
     // Never include a malformed credential-bearing URL or transport error.
     throw new Error("Beta auth database is not approved for this runtime");
   }
-  pool = guardAuthConnection(
-    mysql.createPool({
-      ...mysqlConnectionOptionsFromUrl(raw),
-      // PlanetScale/Vitess supported tablet target; credentials still bind the
-      // approved branch. Do not inherit a replica/default target for auth.
-      ...(isLoginOnlyCanary() && getEggheadRuntime() === "production"
-        ? { database: "@primary" }
-        : {}),
-      multipleStatements: false,
-    }),
-  );
+  const authPool = mysql.createPool({
+    ...mysqlConnectionOptionsFromUrl(raw),
+    // PlanetScale/Vitess supported tablet target; credentials still bind the
+    // approved branch. Do not inherit a replica/default target for auth.
+    ...(isLoginOnlyCanary() && getEggheadRuntime() === "production"
+      ? { database: "@primary" }
+      : {}),
+    multipleStatements: false,
+    ...(isLoginOnlyCanary() ? { timezone: "Z" } : {}),
+  });
+  // Drizzle decodes timestamps as UTC; the SQL session must agree, even when
+  // MySQL's global default is non-UTC. mysql2 queues this before borrower work.
+  // PromisePool's event typing incorrectly describes a promise connection;
+  // the exposed underlying pool emits the actual callback-based connection.
+  if (isLoginOnlyCanary()) {
+    authPool.pool.on("connection", (connection) => {
+      connection.query("SET time_zone = '+00:00'", (error) => {
+        if (error) connection.destroy();
+      });
+    });
+  }
+  pool = guardAuthConnection(authPool);
   return pool;
 }

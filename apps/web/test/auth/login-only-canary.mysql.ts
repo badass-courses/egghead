@@ -29,6 +29,8 @@ beforeAll(async () => {
   const server = new URL(target);
   server.pathname = "/";
   admin = await mysql.createConnection({ uri: server.toString(), multipleStatements: true });
+  await admin.query("SET GLOBAL time_zone = '-07:00'");
+  await admin.query("SET SESSION time_zone = '-07:00'");
   await admin.query("CREATE DATABASE login_canary_test");
   await admin.changeUser({ database: "login_canary_test" });
   await admin.query(
@@ -188,7 +190,7 @@ it("physical reader stays SELECT-only and constrained writer cannot create users
 it("real MySQL callback consumes one token, verifies existing user and reads its real session", async () => {
   await signIn(EMAIL);
   expect(fetches).toBe(1);
-  expect(await count("VerificationToken")).toBe(1);
+  expect(await count("VerificationToken")).toBe(2);
   const link = links.at(-1);
   if (!link) throw new Error("No synthetic link");
   expect((await request(link)).headers.get("location")).toBe(`${BASE}/profile`);
@@ -329,22 +331,85 @@ it("a refused link burns only its exact pair and cannot revive when suppression 
   expect(await count("Session")).toBe(0);
   expect(await count("VerificationToken")).toBe(1);
 });
-it("an unused link cannot sign in a replacement created before its first click", async () => {
+it.each([-5000, 5000])(
+  "a replacement before first click refuses with %sms app-clock skew",
+  async (skew) => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now + skew);
+    await signIn(EMAIL);
+    clock.mockRestore();
+    const link = links.at(-1);
+    if (!link) throw new Error("Missing synthetic link");
+    await admin.execute("DELETE FROM egghead_User");
+    await admin.execute(
+      "INSERT INTO egghead_User (id,email,fields) VALUES ('replacement',?,'{}')",
+      [EMAIL],
+    );
+    const refused = await request(link);
+    expect(refused.headers.get("location")).toBe(`${BASE}/login?error=Verification`);
+    expect(await (await request("session")).json()).toBeNull();
+    expect(await count("Session")).toBe(0);
+    expect(await count("VerificationToken")).toBe(0);
+    await request(link);
+    expect(await (await request("session")).json()).toBeNull();
+    expect(await count("Session")).toBe(0);
+  },
+);
+it("the physical binding row cannot be used as a sign-in token", async () => {
   await signIn(EMAIL);
   const link = links.at(-1);
   if (!link) throw new Error("Missing synthetic link");
-  await admin.execute("DELETE FROM egghead_User");
-  await admin.execute("INSERT INTO egghead_User (id,email,fields) VALUES ('replacement',?,'{}')", [
-    EMAIL,
-  ]);
-  const refused = await request(link);
-  expect(refused.headers.get("location")).toBe(`${BASE}/login?error=Verification`);
+  const [rows] = await admin.execute<
+    Array<mysql.RowDataPacket & { identifier: string; token: string }>
+  >("SELECT identifier,token FROM egghead_VerificationToken WHERE identifier <> ?", [EMAIL]);
+  const binding = rows[0];
+  if (!binding) throw new Error("Missing physical binding");
+  expect(binding.identifier).not.toContain("@");
+  expect(binding.token).toBe("physical-member");
+  const { authConfig } = await import("../../src/coursebuilder/auth-config");
+  await expect(authConfig.adapter?.useVerificationToken?.(binding)).resolves.toBeNull();
+  const forged = new URL(link);
+  forged.searchParams.set("email", binding.identifier);
+  forged.searchParams.set("token", binding.token);
+  await request(forged.href);
   expect(await (await request("session")).json()).toBeNull();
-  expect(await count("Session")).toBe(0);
+  expect(await count("VerificationToken")).toBe(2);
+  await request(link);
+  expect(await (await request("session")).json()).toMatchObject({
+    user: { id: "physical-member" },
+  });
   expect(await count("VerificationToken")).toBe(0);
+});
+it("a bound link remains valid with a different token lifetime", async () => {
+  await signIn(EMAIL);
+  const link = links.at(-1);
+  if (!link) throw new Error("Missing synthetic link");
+  await admin.execute(
+    "UPDATE egghead_VerificationToken SET expires=DATE_ADD(NOW(), INTERVAL 10 MINUTE)",
+  );
+  await request(link);
+  expect(await (await request("session")).json()).toMatchObject({
+    user: { id: "physical-member" },
+  });
+  expect(await count("VerificationToken")).toBe(0);
+});
+it("an unbound token is refused and burned", async () => {
+  await signIn(EMAIL);
+  const link = links.at(-1);
+  if (!link) throw new Error("Missing synthetic link");
+  await admin.execute("DELETE FROM egghead_VerificationToken WHERE identifier <> ?", [EMAIL]);
   await request(link);
   expect(await (await request("session")).json()).toBeNull();
   expect(await count("Session")).toBe(0);
+  expect(await count("VerificationToken")).toBe(0);
+});
+it("auth reads UTC instants when the MySQL default and admin session are non-UTC", async () => {
+  await admin.execute("UPDATE egghead_User SET emailVerified='2030-01-01 00:00:00' WHERE email=?", [
+    EMAIL,
+  ]);
+  const { getAuthCourseBuilderAdapter } = await import("../../src/db/adapter");
+  const user = await getAuthCourseBuilderAdapter().getUserByEmail?.(EMAIL);
+  expect(user?.emailVerified).toEqual(new Date("2030-01-01T07:00:00.000Z"));
 });
 it("a link refused for a now-missing user is burned before a replacement identity can exist", async () => {
   await signIn(EMAIL);
