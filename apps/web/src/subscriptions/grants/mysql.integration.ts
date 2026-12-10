@@ -13,7 +13,12 @@ import { ACCESS_ENTITLEMENT_ROWS_SQL } from "../../access/evaluate";
 import { mapInOrder } from "./in-order";
 import { reconcileParkedGrant, StripeEventExpired } from "./reconcile-parked";
 import type { ShadowStripeReader } from "../shadow/stripe-reader";
-import { verifyGrantSchema, GrantSchemaMissing } from "./schema";
+import {
+  verifyGrantSchema,
+  GrantSchemaMissing,
+  GRANT_SCHEMA_QUERY,
+  GRANT_SCHEMA_TABLES_QUERY,
+} from "./schema";
 
 // Explicit-only Node suite, not a skipped Vitest test. Fresh local *_test DB:
 // pnpm exec tsx --test apps/web/src/subscriptions/grants/mysql.integration.ts
@@ -1692,14 +1697,32 @@ void test("0002 engine assertion and runtime check refuse each MyISAM table", as
   );
   const assertions = ddl.split(";").filter((sql) => sql.includes("SELECT /*vt+"));
   assert.equal(assertions.length, 2);
+  const [columnsAssertion, enginesAssertion] = assertions;
+  assert.ok(columnsAssertion);
+  assert.ok(enginesAssertion);
   await mapInOrder(["GrantEventParked", "GrantEventResolution"], async (table) => {
     await db().execute(`ALTER TABLE ${table} ENGINE=MyISAM`);
     try {
+      const queries: string[] = [];
       await assert.rejects(
-        () => verifyGrantSchema({ execute: (sql, values) => db().execute(sql, values) }),
+        () =>
+          verifyGrantSchema({
+            execute: (sql, values) => {
+              queries.push(sql);
+              return db().execute(sql, values);
+            },
+          }),
         GrantSchemaMissing,
       );
-      await assert.rejects(() => mapInOrder(assertions, (sql) => db().execute(sql)));
+      // Reaching TABLES proves the runtime column comparison already passed.
+      assert.deepEqual(queries, [GRANT_SCHEMA_QUERY, GRANT_SCHEMA_TABLES_QUERY]);
+      const [columnRows] = await db().execute(columnsAssertion);
+      assert.deepEqual(
+        z.array(z.object({ grant_schema_verified: z.coerce.number() })).parse(columnRows),
+        [{ grant_schema_verified: 1 }],
+      );
+      // Execute only the engine assertion: a column-stage error cannot satisfy this.
+      await assert.rejects(() => db().execute(enginesAssertion));
     } finally {
       await db().execute(`ALTER TABLE ${table} ENGINE=InnoDB`);
     }
