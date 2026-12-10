@@ -253,9 +253,9 @@ it("physical pre-ack traces are read-only and identical; member token transactio
     if (!marker) throw new Error("Missing physical trace cursor");
     await signIn(identity === "unknown" ? "physical-unknown@example.test" : EMAIL, false);
     const [rows] = await admin.execute<
-      Array<mysql.RowDataPacket & { shape: string | null; event: string }>
+      Array<mysql.RowDataPacket & { shape: string | null; event: string; thread: number }>
     >(
-      "SELECT DIGEST_TEXT AS shape, EVENT_NAME AS event FROM performance_schema.events_statements_history_long WHERE THREAD_ID IN (SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_USER='canary_auth') AND TIMER_START > ? ORDER BY TIMER_START",
+      "SELECT DIGEST_TEXT AS shape, EVENT_NAME AS event, THREAD_ID AS thread FROM performance_schema.events_statements_history_long WHERE THREAD_ID IN (SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_USER='canary_auth') AND TIMER_START > ? ORDER BY TIMER_START",
       [marker],
     );
     const shapes = rows.flatMap((row) =>
@@ -287,9 +287,9 @@ it("physical pre-ack traces are read-only and identical; member token transactio
     );
     await flushAfter();
     const [postRows] = await admin.execute<
-      Array<mysql.RowDataPacket & { shape: string | null; event: string }>
+      Array<mysql.RowDataPacket & { shape: string | null; event: string; thread: number }>
     >(
-      "SELECT DIGEST_TEXT AS shape, EVENT_NAME AS event FROM performance_schema.events_statements_history_long WHERE THREAD_ID IN (SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_USER='canary_auth') AND TIMER_START > ? ORDER BY TIMER_START",
+      "SELECT DIGEST_TEXT AS shape, EVENT_NAME AS event, THREAD_ID AS thread FROM performance_schema.events_statements_history_long WHERE THREAD_ID IN (SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_USER='canary_auth') AND TIMER_START > ? ORDER BY TIMER_START",
       [marker],
     );
     const postShapes = postRows
@@ -308,7 +308,31 @@ it("physical pre-ack traces are read-only and identical; member token transactio
         executions: Number(row.executions) - (previousExecutions.get(row.shape) ?? 0),
       }))
       .filter((row) => row.executions > 0);
+    const preReadThreads = new Set(
+      rows.filter((row) => row.shape?.startsWith("SELECT")).map((row) => row.thread),
+    );
+    const postReadRows = postRows
+      .slice(rows.length)
+      .filter((row) => row.shape?.startsWith("SELECT"));
+    const readsUseSeparateConnections = postReadRows.every(
+      (row) => !preReadThreads.has(row.thread),
+    );
+    expect(readsUseSeparateConnections).toBe(true);
     if (identity === "member") {
+      // Three eligibility reads before persistence and again before delivery,
+      // plus the token-writer and final-send suppression guards: all deferred.
+      expect(
+        postReadRows.map((row) => (row.shape?.includes("egghead_User") ? "user" : "suppression")),
+      ).toEqual([
+        "suppression",
+        "user",
+        "suppression",
+        "suppression",
+        "suppression",
+        "user",
+        "suppression",
+        "suppression",
+      ]);
       expect(postTransaction).toEqual([
         expect.stringMatching(/^(START TRANSACTION|BEGIN)/i),
         "EXECUTE PREPARED",
@@ -327,7 +351,7 @@ it("physical pre-ack traces are read-only and identical; member token transactio
       expect(postShapes).toEqual([]);
     }
     process.stdout.write(
-      `CANARY_SQL_TRACE ${JSON.stringify({ identity, phase: "post-ack", reads: postShapes.filter((shape) => /^SELECT\b/i.test(shape)), transaction: postTransaction, prepared: postExecutions })}\n`,
+      `CANARY_SQL_TRACE ${JSON.stringify({ identity, phase: "post-ack", reads: postShapes.filter((shape) => /^SELECT\b/i.test(shape)), readsUseSeparateConnections, transaction: postTransaction, prepared: postExecutions })}\n`,
     );
     return sample(index + 1);
   };

@@ -91,23 +91,42 @@ function snapshotActiveAuthQuery(statement: unknown, direct: unknown) {
   };
 }
 
-function guardAuthConnection<T extends mysql.Connection | mysql.Pool>(connection: T): T {
+type AuthPoolPurpose = "request" | "deferred-token";
+
+// A cached Drizzle adapter retains its original pool. Enforce the phase at
+// every use, not just at construction, so deferred reads cannot contend with
+// foreground eligibility and foreground requests cannot borrow deferred work.
+function assertAuthPoolPhase(purpose: AuthPoolPurpose) {
+  if (isLoginOnlyDeferredExecution() !== (purpose === "deferred-token"))
+    throw new Error("Auth pool cannot cross the acknowledgment boundary");
+}
+
+function guardAuthConnection<T extends mysql.Connection | mysql.Pool>(
+  connection: T,
+  purpose: AuthPoolPurpose,
+): T {
   return new Proxy(connection, {
     get(target, property, receiver) {
+      if (purpose === "request" && isLoginOnlyDeferredExecution()) assertAuthPoolPhase(purpose);
       if (property === "query") {
         return (...args: Parameters<typeof target.query>) => {
+          assertAuthPoolPhase(purpose);
           const snapshot = snapshotActiveAuthQuery(args[0], args[1]);
           return target.query(snapshot.options, snapshot.values);
         };
       }
       if (property === "execute") {
         return (...args: Parameters<typeof target.execute>) => {
+          assertAuthPoolPhase(purpose);
           const snapshot = snapshotActiveAuthQuery(args[0], args[1]);
           return target.execute(snapshot.options, snapshot.values);
         };
       }
       if (property === "getConnection" && "getConnection" in target) {
-        return async () => guardAuthConnection(await target.getConnection());
+        return async () => {
+          assertAuthPoolPhase(purpose);
+          return guardAuthConnection(await target.getConnection(), purpose);
+        };
       }
       return Reflect.get(target, property, receiver);
     },
@@ -120,6 +139,7 @@ export function getAuthMysqlPool(
     : "request",
 ) {
   requireConstrainedAuth();
+  if (purpose === "request" && isLoginOnlyDeferredExecution()) assertAuthPoolPhase(purpose);
   const cached = purpose === "deferred-token" ? deferredTokenPool : pool;
   if (cached) return cached;
   const raw = getEnv("AUTH_DATABASE_URL");
@@ -158,7 +178,7 @@ export function getAuthMysqlPool(
       });
     });
   }
-  const guarded = guardAuthConnection(authPool);
+  const guarded = guardAuthConnection(authPool, purpose);
   if (purpose === "deferred-token") deferredTokenPool = guarded;
   else pool = guarded;
   return guarded;

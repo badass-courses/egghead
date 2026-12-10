@@ -3,7 +3,7 @@
   "result": "15 passed",
   "image": "mysql@sha256:8c233bad33d520a7aae1c1e619c3a9775f4a1ba2d463d692fada04ec7f40be00",
   "serverVersion": "8.4.13",
-  "logSha256": "a09bab5d02b5fa72fb1ed4ccb8287a3e7cca466ce9bd16359ee7976c45448b64",
+  "logSha256": "23a09ef9747719090d6af528d325eff3eeab35c5896efba35f34908d9f48d0e8",
   "sourceBlobs": {
     "apps/web/src/coursebuilder/login-only-deferred-work.ts": "f2569439d58346b10e7269f62d2dd368c5f68109",
     "apps/web/src/coursebuilder/login-only-request-body.ts": "353d13e48d70fd0050c0327c8b9a3795d0b9f943",
@@ -13,9 +13,10 @@
     "apps/web/src/server/beta-auth-storage.ts": "aa1a5e154ab17b4e31f751dd155f139754bba45d",
     "apps/web/src/server/login-only-token.ts": "bb54496366e0086d76b9caebced7b7f7d10d7cd0",
     "apps/web/src/server/self-service-sign-in.ts": "2a0415e1f9230c1b863c3cadb4b4ffae4a044b2e",
-    "apps/web/src/db/auth-database.ts": "1cad157359dd1a0101f3dd41c531f1bac64b8d0f",
+    "apps/web/src/db/auth-database.ts": "5858f6a289c5a2a89e840244b2b5eb046d072ace",
     "apps/web/src/app/api/auth/[...nextauth]/route.ts": "e96f951dc9777188d68cbcda3c55e3f7edd0d05f",
-    "apps/web/test/auth/login-only-canary.mysql.ts": "1513a290e2540130170d61b9deedb5601245aa17"
+    "apps/web/test/auth/login-only-canary.mysql.ts": "12d3bfec386bb7a5e42f0cf4ff8d7cdb28b3baa9",
+    "apps/web/src/db/adapter.ts": "a16d73f857ba66d59635b065714cb609fb71aa8e"
   },
   "command": "LOGIN_CANARY_MYSQL_URL=<fresh-loopback-disposable-root-url>/login_canary_test pnpm auth:canary:mysql",
   "scope": "Physical MySQL transport, schema and auth/reader grants. Next after and outbound provider transport replaced. Not a hosted lifetime, TLS, Vitess or live-delivery proof.",
@@ -23,7 +24,8 @@
     "All four pre-ack traces are identical six-SELECT sequences with zero transactions, prepared executions and token rows.",
     "Member-only token and issuing-id binding transaction commits after acknowledgment, before delivery.",
     "Unknown, suppressed and erased post-ack traces have no SQL or token rows.",
-    "Existing burn, replay, exact-pair, binding, replacement, clock-skew, timezone and concurrent-callback checks passed."
+    "Existing burn, replay, exact-pair, binding, replacement, clock-skew, timezone and concurrent-callback checks passed.",
+    "All eight member post-ack reads use physical connections disjoint from its six pre-ack reads; connection identifiers are checked but not emitted."
   ],
   "traces": [
     {
@@ -53,6 +55,7 @@
         "SELECT `hmac` FROM `egghead_ErasureSuppression` WHERE ( `egghead_ErasureSuppression` . `hmac` = ? AND `egghead_ErasureSuppression` . `liftedAt` IS NULL ) LIMIT ?",
         "SELECT `hmac` FROM `egghead_ErasureSuppression` WHERE ( `egghead_ErasureSuppression` . `hmac` = ? AND `egghead_ErasureSuppression` . `liftedAt` IS NULL ) LIMIT ?"
       ],
+      "readsUseSeparateConnections": true,
       "transaction": ["START TRANSACTION", "EXECUTE PREPARED", "EXECUTE PREPARED", "COMMIT"],
       "prepared": [
         {
@@ -79,6 +82,7 @@
       "identity": "unknown",
       "phase": "post-ack",
       "reads": [],
+      "readsUseSeparateConnections": true,
       "transaction": [],
       "prepared": []
     },
@@ -100,6 +104,7 @@
       "identity": "suppressed",
       "phase": "post-ack",
       "reads": [],
+      "readsUseSeparateConnections": true,
       "transaction": [],
       "prepared": []
     },
@@ -121,6 +126,7 @@
       "identity": "erased",
       "phase": "post-ack",
       "reads": [],
+      "readsUseSeparateConnections": true,
       "transaction": [],
       "prepared": []
     }

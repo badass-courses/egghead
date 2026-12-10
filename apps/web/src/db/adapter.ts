@@ -6,6 +6,7 @@ import { drizzle, type MySql2Database } from "drizzle-orm/mysql2";
 
 import { getEggheadMysqlPool } from "./local-docker";
 import { getAuthMysqlPool } from "./auth-database";
+import { isLoginOnlyDeferredExecution } from "../coursebuilder/login-only-deferred-work";
 import {
   isConstrainedAuthEnabled,
   isLoginOnlyCanary,
@@ -63,6 +64,14 @@ export function getCourseBuilderAdapter() {
 
 let authAdapter: CourseBuilderAuthAdapter | undefined;
 let eligibilityAdapter: CourseBuilderAuthAdapter | undefined;
+let deferredEligibilityAdapter: CourseBuilderAuthAdapter | undefined;
+
+function createEligibilityAdapter(purpose: "request" | "deferred-token") {
+  return mySqlDrizzleAdapter(
+    drizzle(getAuthMysqlPool(purpose), { mode: "default", schema }),
+    mysqlTable,
+  );
+}
 
 /** Raw exact identity lookup only for the canary's fixed three-read eligibility
  * sequence. Its caller must perform BOTH authoritative suppression reads before
@@ -71,17 +80,19 @@ let eligibilityAdapter: CourseBuilderAuthAdapter | undefined;
 export async function getAuthUserForLoginOnlyEligibility(email: string) {
   requireConstrainedAuth();
   if (!isLoginOnlyCanary()) throw new Error("Login-only identity capability is disabled");
-  eligibilityAdapter ??= mySqlDrizzleAdapter(
-    drizzle(getAuthMysqlPool(), { mode: "default", schema }),
-    mysqlTable,
-  );
-  if (!eligibilityAdapter.getUserByEmail) throw new Error("Auth identity lookup is unavailable");
-  return eligibilityAdapter.getUserByEmail(email);
+  // Drizzle retains its client: never reuse a foreground adapter after ack.
+  const target = isLoginOnlyDeferredExecution()
+    ? (deferredEligibilityAdapter ??= createEligibilityAdapter("deferred-token"))
+    : (eligibilityAdapter ??= createEligibilityAdapter("request"));
+  if (!target.getUserByEmail) throw new Error("Auth identity lookup is unavailable");
+  return target.getUserByEmail(email);
 }
 
 /** Only opted-in constrained auth facades receive this separately guarded writer. */
 export function getAuthCourseBuilderAdapter() {
   if (!isConstrainedAuthEnabled()) return getCourseBuilderAdapter();
-  authAdapter ??= createGuardedAdapter(drizzle(getAuthMysqlPool(), { mode: "default", schema }));
+  authAdapter ??= createGuardedAdapter(
+    drizzle(getAuthMysqlPool("request"), { mode: "default", schema }),
+  );
   return authAdapter;
 }

@@ -12,7 +12,12 @@ const fixture = vi.hoisted(() => ({
   tokens: new Map<string, Record<string, unknown>>(),
   sessions: new Map<string, Record<string, unknown>>(),
   suppressed: new Set<string>(),
-  sql: new Array<{ sql: string; values: readonly unknown[]; reader: boolean }>(),
+  sql: new Array<{
+    sql: string;
+    values: readonly unknown[];
+    reader: boolean;
+    deferredPool: boolean;
+  }>(),
   cookies: new Map<string, string>(),
   responseHeaders: new Headers(),
   headers: new Headers({ host: "login-canary.example.test", "x-forwarded-proto": "https" }),
@@ -33,6 +38,9 @@ const fixture = vi.hoisted(() => ({
   dbDelayMs: 0,
   tokenGate: Promise.resolve(),
   onTokenInsert: () => {},
+  deferredReadGate: Promise.resolve(),
+  onDeferredUserRead: () => {},
+  stallDeferredUserRead: false,
 }));
 vi.mock("node:timers/promises", async (importOriginal) => ({
   ...(await importOriginal<typeof import("node:timers/promises")>()),
@@ -78,7 +86,16 @@ vi.mock("mysql2/promise", () => ({
         values: readonly unknown[] = [],
       ) {
         const sql = typeof input === "string" ? input : input.sql;
-        fixture.sql.push({ sql, values, reader });
+        const deferredPool = options.connectionLimit === 2;
+        fixture.sql.push({ sql, values, reader, deferredPool });
+        if (fixture.stallDeferredUserRead && sql.includes("from `egghead_User`")) {
+          const { isLoginOnlyDeferredExecution } =
+            await import("../../src/coursebuilder/login-only-deferred-work");
+          if (isLoginOnlyDeferredExecution()) {
+            fixture.onDeferredUserRead();
+            await fixture.deferredReadGate;
+          }
+        }
         await dbLatency();
         if (fixture.failSql) throw new Error(`synthetic SQL failure ${MEMBER} ${LINK_MATERIAL}`);
         if (reader && !/^select /i.test(sql)) throw new Error("Reader cannot write");
@@ -206,6 +223,9 @@ beforeEach(async () => {
   fixture.dbDelayMs = 0;
   fixture.tokenGate = Promise.resolve();
   fixture.onTokenInsert = () => {};
+  fixture.deferredReadGate = Promise.resolve();
+  fixture.onDeferredUserRead = () => {};
+  fixture.stallDeferredUserRead = false;
   sent.length = 0;
   logs.length = 0;
   providerFails = false;
@@ -497,7 +517,12 @@ it.each(["public", "own-form"])(
     fixture.dbDelayMs = 30;
     const sample = async (index: number): Promise<void> => {
       if (index === 140) return;
-      const identity = identities[index % identities.length];
+      // Counterbalance both position and predecessor across four-request blocks.
+      const order = [0, 1, 3, 2];
+      const offset = order[index % identities.length];
+      if (offset === undefined) throw new Error("Missing timing order");
+      const identity =
+        identities[(offset + Math.floor(index / identities.length)) % identities.length];
       if (!identity) throw new Error("Missing timing identity");
       fixture.users.set("existing", user);
       fixture.tokens.clear();
@@ -552,6 +577,43 @@ it.each(["public", "own-form"])(
     process.stdout.write(
       `CANARY_BUCKETS ${JSON.stringify({ surface, buckets, p99GapMs: p99Gap })}\n`,
     );
+    const quantiles = [0, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 1];
+    const table = identities.map((identity) => ({
+      identity,
+      n: samples[identity].length,
+      // Residual within the first bucket, not a cropped/filtered sample set.
+      residualMs: quantiles.map(
+        (q) =>
+          percentile(samples[identity], q || 1 / samples[identity].length) -
+          LOGIN_ONLY_RESPONSE_FLOOR_MS,
+      ),
+    }));
+    const pairs = identities.flatMap((left, index) =>
+      identities.slice(index + 1).map((right) => {
+        const a = samples[left];
+        const b = samples[right];
+        const points = new Set([...a, ...b]);
+        const d = Math.max(
+          ...Array.from(points, (point) =>
+            Math.abs(
+              a.filter((x) => x <= point).length / a.length -
+                b.filter((x) => x <= point).length / b.length,
+            ),
+          ),
+        );
+        return { left, right, d };
+      }),
+    );
+    const ksReference = Math.sqrt(-0.5 * Math.log(0.05 / (2 * pairs.length))) * Math.sqrt(2 / 30);
+    process.stdout.write(
+      `CANARY_IN_BUCKET ${JSON.stringify({ surface, quantiles, table, pairs, ksReference, note: "30/class; asymptotic Bonferroni 5% reference only, not proof of equal tails" })}\n`,
+    );
+    // Bulk quantiles share the already-declared 20 ms tolerance. Retain all
+    // observations and report p95/p99/max, even when their gaps exceed it.
+    for (const q of [0.25, 0.5, 0.75, 0.9]) {
+      const values = identities.map((identity) => percentile(samples[identity], q));
+      expect(Math.max(...values) - Math.min(...values)).toBeLessThan(20);
+    }
     for (const values of Object.values(samples))
       expect(Math.min(...values)).toBeGreaterThanOrEqual(LOGIN_ONLY_RESPONSE_FLOOR_MS);
     assertPrivateLogs();
@@ -689,24 +751,37 @@ it("a slow tail returns at the exact next bucket and logs only in after", async 
   await flushAfter();
   expect(logs).toEqual([[LOGIN_ONLY_RESPONSE_FLOOR_EXCEEDED]]);
 });
-it.each(["public", "own-form"])(
-  "%s: a non-member keeps its first bucket while the previous member transaction is stalled",
-  async (surface) => {
+it.each([
+  ["public", "transaction"],
+  ["own-form", "transaction"],
+  ["public", "eligibility"],
+  ["own-form", "eligibility"],
+])(
+  "%s: a non-member keeps its first bucket while the previous member %s is stalled",
+  async (surface, stalled) => {
     fixture.dbDelayMs = 30;
     await (surface === "public" ? signIn(MEMBER, false) : ownForm(MEMBER, false));
     expect(fixture.tokens.size).toBe(0);
     let release = fixture.onTokenInsert;
     let reached = fixture.onTokenInsert;
-    fixture.tokenGate = new Promise<void>((resolve) => {
+    const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
+    if (stalled === "eligibility") {
+      fixture.stallDeferredUserRead = true;
+      fixture.deferredReadGate = gate;
+    } else fixture.tokenGate = gate;
     const started = new Promise<void>((resolve) => {
       reached = resolve;
     });
-    fixture.onTokenInsert = reached;
+    if (stalled === "eligibility") fixture.onDeferredUserRead = reached;
+    else fixture.onTokenInsert = reached;
     const background = flushAfter();
     try {
       await started;
+      const deferredQueries = fixture.sql.slice(6);
+      expect(deferredQueries.length).toBeGreaterThan(0);
+      expect(deferredQueries.every(({ deferredPool }) => deferredPool)).toBe(true);
       const before = performance.now();
       await (surface === "public" ? signIn(UNKNOWN, false) : ownForm(UNKNOWN, false));
       const elapsed = performance.now() - before;
@@ -726,6 +801,40 @@ it.each(["public", "own-form"])(
     expect(sent).toHaveLength(1);
   },
 );
+it("cached foreground clients and captured methods cannot be used after acknowledgment", async () => {
+  const { getAuthMysqlPool } = await import("../../src/db/auth-database");
+  const { AUTH_QUERY_FINGERPRINTS } = await import("../../src/db/auth-query-fingerprints");
+  const { withLoginOnlyDeferredWork, deferLoginOnlyToken, deferLoginOnlyDelivery } =
+    await import("../../src/coursebuilder/login-only-deferred-work");
+  const foreground = getAuthMysqlPool("request");
+  const query = foreground.query.bind(foreground);
+  const execute = foreground.execute.bind(foreground);
+  const acquire = foreground.getConnection.bind(foreground);
+  let guarded = false;
+  await withLoginOnlyDeferredWork(async () => {
+    deferLoginOnlyToken(async () => {
+      expect(() => getAuthMysqlPool("request")).toThrow("acknowledgment boundary");
+      expect(() => foreground.pool).toThrow("acknowledgment boundary");
+      expect(() => query(AUTH_QUERY_FINGERPRINTS.suppressionByHash, ["synthetic", 1])).toThrow(
+        "acknowledgment boundary",
+      );
+      expect(() => execute(AUTH_QUERY_FINGERPRINTS.suppressionByHash, ["synthetic", 1])).toThrow(
+        "acknowledgment boundary",
+      );
+      await expect(acquire()).rejects.toThrow("acknowledgment boundary");
+      guarded = true;
+      return false;
+    });
+    deferLoginOnlyDelivery(() => {
+      throw new Error("Unexpected delivery");
+    });
+  });
+  await flushAfter();
+  expect(guarded).toBe(true);
+  expect(fixture.sql).toEqual([]);
+  expect(logs).toEqual([]);
+});
+
 it.each(["abort", "stall"])("all 50 slots return after %s with no writes or mail", async (mode) => {
   await request("csrf");
   const { NextRequest } = await import("next/server");
