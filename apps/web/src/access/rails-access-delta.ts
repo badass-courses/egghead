@@ -650,7 +650,8 @@ function compact(record: Record<string, unknown>): JsonRecord {
   return result;
 }
 
-function newUserRow(user: RailsUser): NewUser {
+/** Shared exact importer user shape; callers must authorize identity creation separately. */
+export function newUserRow(user: RailsUser): NewUser {
   return {
     id: projectionIds.user(user.railsUserId),
     email: normalizeEmail(user.email),

@@ -1,0 +1,627 @@
+import { z } from "zod";
+import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
+import { validateBridgeCustody } from "./access-bridge-plan";
+import { railsTimestampToIso } from "./rails-access-delta";
+import {
+  bridgeMysqlStore,
+  bridgeRows,
+  readBridgeSnapshot,
+  type BridgeDb,
+} from "./access-bridge-mysql";
+import {
+  bridgeUserSchema,
+  canonicalBridge,
+  sequenceBridge,
+  sameGrant,
+  assertBridgeFresh,
+  bridgeHash,
+  hmacSchema,
+  type BridgeInputs,
+  type BridgeSnapshot,
+} from "./access-bridge-model";
+import {
+  buildNewPaidPlan,
+  paidPlanSchema,
+  paidOrganizationSchema,
+  paidMembershipSchema,
+  type PaidOp,
+  paidUserSchema,
+  requireNewPaidApproval,
+  type PaidPlan,
+  type PaidHeld,
+  type PaidContext,
+  type PaidEvidence,
+  type CardTesting,
+} from "./access-bridge-new-paid";
+
+const iso = z.iso.datetime({ offset: true });
+const dbDate = z.preprocess(
+  (value) =>
+    typeof value === "string"
+      ? new Date(`${value.replace(" ", "T")}Z`.replace(/ZZ$/, "Z")).toISOString()
+      : value,
+  iso.nullable(),
+);
+async function readPaidSuppression(db: BridgeDb, lock: boolean) {
+  return z
+    .array(z.strictObject({ hmac: hmacSchema, liftedAt: dbDate }))
+    .parse(
+      await bridgeRows(
+        db,
+        `SELECT hmac, liftedAt FROM egghead_ErasureSuppression ORDER BY hmac${lock ? " FOR UPDATE" : ""}`,
+      ),
+    );
+}
+const dbUser = paidUserSchema.extend({
+  role: z.string(),
+  email: z.string().nullable(),
+  name: z.string().nullable(),
+  createdAt: dbDate,
+  emailVerified: dbDate,
+  fields: z.preprocess(
+    (value) => (typeof value === "string" ? JSON.parse(value) : value),
+    z.record(z.string(), z.unknown()).nullable(),
+  ),
+});
+const affectedOne = z.tuple([z.object({ affectedRows: z.literal(1) }), z.unknown()]);
+const sqlTime = (value: string | null) =>
+  value === null ? null : new Date(value).toISOString().slice(0, 23).replace("T", " ");
+export async function readPaidUser(db: BridgeDb, id: string, lock: boolean) {
+  const rows = await bridgeRows(
+    db,
+    `SELECT id, email, name, role, fields, emailVerified, image, createdAt FROM egghead_User WHERE id = ?${lock ? " FOR UPDATE" : ""}`,
+    [id],
+  );
+  if (rows.length > 1) throw new Error("duplicate paid user row");
+  return rows[0] ? dbUser.parse(rows[0]) : null;
+}
+export async function readPaidBindings(db: BridgeDb, lock: boolean) {
+  return z
+    .array(bridgeUserSchema.extend({ blocked: z.union([z.literal(0), z.literal(1)]) }))
+    .parse(
+      await bridgeRows(
+        db,
+        `SELECT id, email, legacyRailsUserId, CASE WHEN role = 'banned' OR JSON_UNQUOTE(JSON_EXTRACT(fields, '$.isBanned')) IN ('true', '1') THEN 1 ELSE 0 END AS blocked FROM egghead_User ORDER BY id${lock ? " FOR UPDATE" : ""}`,
+      ),
+    );
+}
+export async function readPaidOrganization(db: BridgeDb, id: string, lock: boolean) {
+  const rows = await bridgeRows(
+    db,
+    `SELECT id, name, personalOrganizationUserId, fields, createdAt FROM egghead_Organization WHERE id = ?${lock ? " FOR UPDATE" : ""}`,
+    [id],
+  );
+  if (!rows[0]) return null;
+  const parsed = paidOrganizationSchema
+    .extend({ createdAt: dbDate, fields: dbUser.shape.fields })
+    .parse(rows[0]);
+  return Object.assign({}, parsed, { fields: parsed.fields ?? {} });
+}
+export async function readPaidMembership(db: BridgeDb, id: string, lock: boolean) {
+  const rows = await bridgeRows(
+    db,
+    `SELECT id, organizationId, userId, invitedById, personalOrganizationUserId, role, fields, createdAt FROM egghead_OrganizationMembership WHERE id = ?${lock ? " FOR UPDATE" : ""}`,
+    [id],
+  );
+  return rows[0] ? paidMembershipSchema.extend({ createdAt: dbDate }).parse(rows[0]) : null;
+}
+export async function paidUserMatches(db: BridgeDb, op: PaidOp, lock: boolean) {
+  const row = await readPaidUser(db, op.user.id, lock);
+  if (
+    !row ||
+    row.role === "banned" ||
+    row.fields?.["isBanned"] === true ||
+    row.fields?.["isBanned"] === "true"
+  )
+    return false;
+  return op.kind === "create_user"
+    ? canonicalBridge(row) === canonicalBridge(op.user)
+    : row.fields?.["legacyRailsUserId"] === op.railsUserId &&
+        normalizeSuppressionEmail(row.email ?? "") === normalizeSuppressionEmail(op.user.email);
+}
+export function requirePaidRollbackApproval(flag: boolean, approval: string | undefined) {
+  if (!flag || approval !== "1")
+    throw new Error("receipt rollback requires its own explicit approval");
+}
+class PaidCollision extends Error {}
+export const paidEntrySchema = z.strictObject({
+  userId: z.string().min(1),
+  grantId: z.string().min(1),
+  emailHmac: hmacSchema,
+  opHash: hmacSchema,
+  insertedAt: iso,
+});
+export type PaidEntry = z.infer<typeof paidEntrySchema>;
+export const paidJournalEvent = z.discriminatedUnion("type", [
+  z.strictObject({
+    type: z.literal("header"),
+    format: z.literal("egghead-new-paid-receipt/v2"),
+    receiptId: z.uuid(),
+    target: z.string(),
+    planHash: z.string(),
+    startedAt: iso,
+  }),
+  z.strictObject({ type: z.literal("prepared"), entry: paidEntrySchema }),
+  z.strictObject({ type: z.literal("committed"), userId: z.string(), at: iso }),
+]);
+export type PaidJournalEvent = z.infer<typeof paidJournalEvent>;
+
+/** Lifecycle: Planned -> Revalidated -> Prepared -> Committed. Any precommit
+ * fault -> RolledBack. Missing commit acknowledgement -> Uncertain (manual).
+ * Rollback -> GrantsEnded -> UserKept. Identity deletion belongs to erasure. */
+export async function applyNewPaidPlan(input: {
+  flag: boolean;
+  approval: string | undefined;
+  plan: PaidPlan;
+  context: Pick<PaidContext, "rails" | "target">;
+  db: BridgeDb;
+  writerEnabled: boolean;
+  loadInputs(): Promise<BridgeInputs>;
+  readPaid(): Promise<{ evidence: PaidEvidence; cardTesting: CardTesting }>;
+  journal(event: PaidJournalEvent): Promise<void>;
+}) {
+  requireNewPaidApproval(input.flag, input.approval);
+  const { context, db } = input;
+  const plan = paidPlanSchema.parse(input.plan);
+  if (
+    plan.target !== context.target ||
+    plan.exportSha256 !== context.rails.sha256 ||
+    plan.exportedAt !== context.rails.manifest.exportedAt
+  )
+    throw new Error("new paid plan target/source mismatch");
+  const held: PaidHeld[] = [];
+  let created = 0;
+  let createAccountForExistingUser = 0;
+  // Packet 1 keeps its original locking behavior. Here suppression is read
+  // consistently first, then fenced with a current locking read before commit.
+  const store = bridgeMysqlStore(db, input.writerEnabled, { lockSuppression: false });
+  // Empty plans still require fresh source and all custody preflights.
+  const initial = structuredClone(await input.loadInputs());
+  assertBridgeFresh(plan.exportedAt, initial.now, plan.maxAgeMs);
+  if (!plan.ops.length) {
+    await store.transaction(async (tx) => {
+      const snapshot = await tx.snapshot([]);
+      await buildNewPaidPlan(
+        Object.assign({}, context, await input.readPaid(), {
+          snapshot,
+          inputs: initial,
+          cutoff: plan.cutoff,
+        }),
+      );
+    });
+  }
+  await sequenceBridge(plan.ops, async (op) => {
+    const inputs = structuredClone(await input.loadInputs());
+    inputs.maxAgeMs = plan.maxAgeMs;
+    if (Date.parse(inputs.pending.generatedAt) <= Date.parse(plan.generatedAt))
+      throw new Error("new paid apply needs new pending capture");
+    assertBridgeFresh(plan.exportedAt, inputs.now, plan.maxAgeMs);
+    try {
+      const outcome = await store.transaction(
+        async (
+          tx,
+        ): Promise<{ kind: "held"; held: PaidHeld } | { kind: "created"; entry: PaidEntry }> => {
+          // Reuse packet 1's locking suppression/map/membership and grant reads.
+          const scope = {
+            kind: "add" as const,
+            subject: { railsUserId: op.railsUserId, userId: op.user.id, email: op.user.email },
+            before: null,
+            after: op.grant,
+          };
+          const locked = await tx.snapshot([scope]);
+          const suppressionBefore = await readPaidSuppression(db, false);
+          // Indexed equality is broader than canonical email equality under CB's
+          // collation. The unique email and Rails-id keys arbitrate concurrent signup.
+          const collision = await bridgeRows(
+            db,
+            "SELECT id FROM egghead_User WHERE id = ? OR email = ? OR legacyRailsUserId = ? FOR UPDATE",
+            [op.user.id, op.user.email, op.railsUserId],
+          );
+          if (op.kind === "create_user" && collision.length)
+            return {
+              kind: "held",
+              held: {
+                railsUserId: op.railsUserId,
+                email: op.user.email,
+                reason: "identity-collision",
+              },
+            };
+          // Canonical normalization also catches unusual stored whitespace; do not
+          // treat SQL collation as the suppression identity contract.
+          const allUsers = await readPaidBindings(db, true);
+          const snapshot: BridgeSnapshot = Object.assign({}, locked, { users: allUsers });
+          // The read-only Rails/Stripe producer runs INSIDE this transaction and
+          // must provide a new capture, not replay the approved plan's proof.
+          const organizationRows =
+            op.kind === "create_account_for_existing_user"
+              ? [await readPaidOrganization(db, op.organization.id, true)].filter(
+                  (row) => row !== null,
+                )
+              : [];
+          if (
+            op.kind === "create_account_for_existing_user" &&
+            !(await paidUserMatches(db, op, true))
+          )
+            return {
+              kind: "held",
+              held: {
+                railsUserId: op.railsUserId,
+                email: op.user.email,
+                reason: "identity-collision",
+              },
+            };
+          const fresh = await input.readPaid();
+          if (Date.parse(fresh.evidence.capturedAt) <= Date.parse(plan.generatedAt))
+            throw new Error("new paid apply needs new live paid evidence");
+          inputs.now = Date.now();
+          const current = await buildNewPaidPlan(
+            Object.assign({}, context, fresh, {
+              snapshot,
+              inputs,
+              cutoff: plan.cutoff,
+              organizationRows,
+            }),
+          );
+          const candidate = current.ops.find((row) => row.user.id === op.user.id);
+          // The importer's fallback creation clock is frozen with the approved
+          // proposal when Rails has no timestamp. Never invent a new identity.
+          const sourceUser = context.rails.users.find((row) => row.railsUserId === op.railsUserId);
+          const allowed =
+            candidate?.kind === "create_user" &&
+            op.kind === "create_user" &&
+            sourceUser &&
+            railsTimestampToIso(sourceUser.createdAt) === null
+              ? Object.assign({}, candidate, {
+                  user: Object.assign({}, candidate.user, { createdAt: op.user.createdAt }),
+                })
+              : candidate;
+          if (!allowed || canonicalBridge(allowed) !== canonicalBridge(op)) {
+            const reason =
+              current.held.find((row) => row.railsUserId === op.railsUserId)?.reason ??
+              "source-drift";
+            return {
+              kind: "held",
+              held: { railsUserId: op.railsUserId, email: op.user.email, reason },
+            };
+          }
+          try {
+            if (op.kind === "create_user") {
+              // Exactly the importer's eight fields from newUserRow; generated
+              // legacyRailsUserId is never assigned independently. No upsert/merge.
+              affectedOne.parse(
+                await db.execute(
+                  "INSERT INTO egghead_User (id, email, name, role, fields, emailVerified, image, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                  [
+                    op.user.id,
+                    op.user.email,
+                    op.user.name,
+                    op.user.role,
+                    JSON.stringify(op.user.fields),
+                    sqlTime(op.user.emailVerified),
+                    op.user.image,
+                    sqlTime(op.user.createdAt),
+                  ],
+                ),
+              );
+            } else {
+              if (
+                canonicalBridge(await readPaidOrganization(db, op.organization.id, true)) !==
+                canonicalBridge(op.organizationBefore)
+              )
+                throw new Error("account before-image changed");
+              const peers = await bridgeRows(
+                db,
+                "SELECT id FROM egghead_OrganizationMembership WHERE organizationId = ? OR id = ? FOR UPDATE",
+                [op.organization.id, op.membership.id],
+              );
+              if (peers.length) throw new PaidCollision();
+              if (op.organizationBefore === null)
+                affectedOne.parse(
+                  await db.execute(
+                    "INSERT INTO egghead_Organization (id, name, fields, createdAt) VALUES (?, ?, ?, ?)",
+                    [
+                      op.organization.id,
+                      op.organization.name,
+                      JSON.stringify(op.organization.fields),
+                      sqlTime(op.organization.createdAt),
+                    ],
+                  ),
+                );
+              const member = op.membership;
+              affectedOne.parse(
+                await db.execute(
+                  "INSERT INTO egghead_OrganizationMembership (id, organizationId, userId, invitedById, role, fields, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                  [
+                    member.id,
+                    member.organizationId,
+                    member.userId,
+                    member.invitedById,
+                    member.role,
+                    JSON.stringify(member.fields),
+                    sqlTime(member.createdAt),
+                  ],
+                ),
+              );
+            }
+          } catch (error) {
+            if (
+              typeof error === "object" &&
+              error !== null &&
+              "code" in error &&
+              error.code === "ER_DUP_ENTRY"
+            )
+              throw new PaidCollision();
+            throw error;
+          }
+          if ((await tx.write(scope)) !== "written")
+            throw new Error("new paid grant insertion held");
+          if (
+            op.kind === "create_account_for_existing_user" &&
+            (canonicalBridge(await readPaidOrganization(db, op.organization.id, true)) !==
+              canonicalBridge(op.organization) ||
+              canonicalBridge(await readPaidMembership(db, op.membership.id, true)) !==
+                canonicalBridge(op.membership))
+          )
+            throw new Error("new account write readback mismatch");
+          if (
+            !(await paidUserMatches(db, op, true)) ||
+            !sameGrant(await tx.read(op.grant.id), op.grant)
+          )
+            throw new Error("new paid write readback mismatch");
+          const hmac = await suppressionHmac(op.user.email, inputs.key);
+          const entry: PaidEntry = {
+            userId: op.user.id,
+            grantId: op.grant.id,
+            emailHmac: hmac,
+            opHash: bridgeHash(canonicalBridge(op)),
+            insertedAt: new Date().toISOString(),
+          };
+          await input.journal({ type: "prepared", entry });
+          // Recheck paid/fraud/account/card facts while SQL scope remains locked.
+          // Use the locked BEFORE snapshot: our own inserts are already verified.
+          const finalPaid = await input.readPaid();
+          inputs.now = Date.now();
+          const finalDraft = await buildNewPaidPlan(
+            Object.assign({}, context, finalPaid, {
+              snapshot,
+              inputs,
+              cutoff: plan.cutoff,
+              organizationRows,
+            }),
+          );
+          const finalCandidate = finalDraft.ops.find((row) => row.user.id === op.user.id);
+          const finalAllowed =
+            finalCandidate?.kind === "create_user" &&
+            op.kind === "create_user" &&
+            sourceUser &&
+            railsTimestampToIso(sourceUser.createdAt) === null
+              ? Object.assign({}, finalCandidate, {
+                  user: Object.assign({}, finalCandidate.user, { createdAt: op.user.createdAt }),
+                })
+              : finalCandidate;
+          if (!finalAllowed || canonicalBridge(finalAllowed) !== canonicalBridge(op))
+            throw new Error("paid source or card-testing evidence changed before commit");
+          if (
+            canonicalBridge(await readPaidSuppression(db, true)) !==
+            canonicalBridge(suppressionBefore)
+          )
+            throw new Error("suppression state changed before paid commit");
+          const canaryProof = canonicalBridge(inputs.canaries);
+          // Final pending/open capture comes AFTER every crypto, external paid
+          // read and journal fsync. Only synchronous comparison precedes COMMIT.
+          // A deletion arriving in the remaining cross-system gap is detected
+          // next run; the separate erasure path owns revocation.
+          const beforeCommit = await input.loadInputs();
+          beforeCommit.maxAgeMs = plan.maxAgeMs;
+          validateBridgeCustody(beforeCommit, context.rails.manifest.exportedAt);
+          if (
+            beforeCommit.key !== inputs.key ||
+            canonicalBridge(beforeCommit.canaries) !== canaryProof ||
+            inputs.pending.hmacs.includes(hmac) !== beforeCommit.pending.hmacs.includes(hmac) ||
+            inputs.open.hmacs.includes(hmac) !== beforeCommit.open.hmacs.includes(hmac) ||
+            beforeCommit.exhausted.pairs.some(
+              (pair) => pair.railsAccountSubscriptionId === op.grant.sourceId,
+            )
+          )
+            throw new Error("deletion custody changed before paid commit");
+          return { kind: "created", entry };
+        },
+      );
+      if (outcome.kind === "held") held.push(outcome.held);
+      else {
+        await input.journal({
+          type: "committed",
+          userId: outcome.entry.userId,
+          at: new Date().toISOString(),
+        });
+        if (op.kind === "create_user") created++;
+        else createAccountForExistingUser++;
+      }
+    } catch (error) {
+      const code =
+        typeof error === "object" && error !== null && "code" in error ? error.code : null;
+      if (
+        !(error instanceof PaidCollision) &&
+        code !== "ER_DUP_ENTRY" &&
+        code !== "ER_LOCK_DEADLOCK" &&
+        code !== "ER_LOCK_WAIT_TIMEOUT"
+      )
+        throw error;
+      held.push({
+        railsUserId: op.railsUserId,
+        email: op.user.email,
+        reason: error instanceof PaidCollision ? "identity-collision" : "concurrent-change",
+      });
+    }
+  });
+  return { created, createAccountForExistingUser, held };
+}
+
+export function parsePaidReceipt(
+  text: string,
+  receiptId: string,
+  hash: string,
+  target: string,
+  plan: PaidPlan,
+  planHash: string,
+) {
+  const events = text
+    .trimEnd()
+    .split("\n")
+    .map((line) => paidJournalEvent.parse(JSON.parse(line)));
+  const header = events[0];
+  if (
+    header?.type !== "header" ||
+    header.receiptId !== receiptId ||
+    header.target !== target ||
+    header.planHash !== hmacSchema.parse(planHash) ||
+    plan.target !== target
+  )
+    throw new Error("paid receipt identity mismatch");
+  // Frozen whole-file approval, not a checksum inferred from the mutable input.
+  if (bridgeHash(text) !== hmacSchema.parse(hash)) throw new Error("paid receipt hash mismatch");
+  const operations = new Map<string, PaidOp>();
+  plan.ops.forEach((op) => operations.set(bridgeHash(canonicalBridge(op)), op));
+  const prepared = new Map<string, PaidEntry>();
+  const committed = new Map<string, PaidEntry>();
+  events.slice(1).forEach((event) => {
+    if (event.type === "header") throw new Error("repeated paid receipt header");
+    if (event.type === "prepared") {
+      if (prepared.has(event.entry.userId)) throw new Error("duplicate prepared paid user");
+      const op = operations.get(event.entry.opHash);
+      if (!op || op.user.id !== event.entry.userId || op.grant.id !== event.entry.grantId)
+        throw new Error("paid journal operation differs from approved plan");
+      prepared.set(event.entry.userId, event.entry);
+    } else {
+      const entry = prepared.get(event.userId);
+      if (!entry || committed.has(event.userId))
+        throw new Error("invalid paid commit acknowledgement");
+      committed.set(event.userId, entry);
+    }
+  });
+  return {
+    header,
+    entries: [...committed.values()].map((entry) => {
+      const op = operations.get(entry.opHash);
+      if (!op) throw new Error("paid journal operation missing from plan");
+      return { op, insertedAt: entry.insertedAt };
+    }),
+    uncertain: [...prepared.keys()].filter((key) => !committed.has(key)).length,
+  };
+}
+
+// mysql2 cannot prepare START TRANSACTION WITH CONSISTENT SNAPSHOT. Keep the
+// text-query capability local to this read-only seam, not every writer adapter.
+export type PaidPreviewDb = BridgeDb & { query(sql: string): Promise<unknown> };
+export async function previewPaidRollback(input: {
+  db: PaidPreviewDb;
+  writerEnabled: boolean;
+  receipt: ReturnType<typeof parsePaidReceipt>;
+}) {
+  // The CLI supplies a dedicated repeatable-read connection. A session's
+  // READ ONLY default alone does not bind paginated SELECTs to one view.
+  try {
+    // Include startup in cleanup: the server may have started a transaction
+    // even if the connection fails before its acknowledgement reaches us.
+    await input.db.query("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY");
+    const current = await readBridgeSnapshot(input.db, input.writerEnabled);
+    const result = {
+      command: "rollback" as const,
+      dryRun: true,
+      checked: input.receipt.entries.length,
+      drift: input.receipt.entries.filter(
+        ({ op }) =>
+          current.mappedSourceIds.includes(op.grant.sourceId) ||
+          !sameGrant(current.entitlements.find((row) => row.id === op.grant.id) ?? null, op.grant),
+      ).length,
+      uncertain: input.receipt.uncertain,
+    };
+    await input.db.commit();
+    return result;
+  } catch (error) {
+    await input.db.rollback();
+    throw error;
+  }
+}
+export type RollbackKept = { userId: string; reason: string };
+/** Access rollback has no identity-deletion capability, regardless of activity. */
+export async function rollbackNewPaid(input: {
+  flag: boolean;
+  approval: string | undefined;
+  db: BridgeDb;
+  writerEnabled: boolean;
+  receipt: ReturnType<typeof parsePaidReceipt>;
+  journal(event: {
+    userId: string;
+    state: "grants-ended" | "user-kept";
+    at: string;
+  }): Promise<void>;
+}) {
+  requirePaidRollbackApproval(input.flag, input.approval);
+  const kept: RollbackKept[] = [];
+  let grantsEnded = 0;
+  let grantsAlreadyExpired = 0;
+  const store = bridgeMysqlStore(input.db, input.writerEnabled);
+  await sequenceBridge(input.receipt.entries, async ({ op }) => {
+    const scope = {
+      kind: "add" as const,
+      subject: { railsUserId: op.railsUserId, userId: op.user.id, email: op.user.email },
+      before: null,
+      after: op.grant,
+    };
+    const endedGrant = await store.transaction(async (tx) => {
+      const locked = await tx.snapshot([scope]);
+      if (
+        locked.mappedSourceIds.includes(op.grant.sourceId) ||
+        !sameGrant(await tx.read(op.grant.id), op.grant)
+      )
+        return null;
+      if (op.grant.expiresAt !== null && Date.parse(op.grant.expiresAt) <= Date.now())
+        return op.grant;
+      const after = Object.assign({}, op.grant, { expiresAt: new Date().toISOString() });
+      // Separate, receipt-approved expiry seam. Never the monotonic writer.
+      const mutation = z
+        .tuple([z.object({ affectedRows: z.union([z.literal(0), z.literal(1)]) }), z.unknown()])
+        .parse(
+          await input.db.execute(
+            "UPDATE egghead_Entitlement SET expiresAt = ?, updatedAt = UTC_TIMESTAMP(3) WHERE BINARY id = BINARY ? AND BINARY userId <=> BINARY ? AND BINARY organizationId <=> BINARY ? AND BINARY organizationMembershipId <=> BINARY ? AND BINARY sourceType = BINARY ? AND BINARY sourceId = BINARY ? AND BINARY entitlementType = BINARY ? AND metadata <=> CAST(? AS JSON) AND expiresAt <=> ? AND deletedAt IS NULL",
+            [
+              sqlTime(after.expiresAt),
+              op.grant.id,
+              op.grant.userId,
+              op.grant.organizationId,
+              op.grant.organizationMembershipId,
+              op.grant.sourceType,
+              op.grant.sourceId,
+              op.grant.entitlementType,
+              JSON.stringify(op.grant.metadata),
+              sqlTime(op.grant.expiresAt),
+            ],
+          ),
+        );
+      if (mutation[0].affectedRows !== 1) return null;
+      if (!sameGrant(await tx.read(op.grant.id), after))
+        throw new Error("rollback grant end readback failed");
+      return after;
+    });
+    if (endedGrant) {
+      if (sameGrant(endedGrant, op.grant)) grantsAlreadyExpired++;
+      else grantsEnded++;
+      await input.journal({
+        userId: op.user.id,
+        state: "grants-ended",
+        at: new Date().toISOString(),
+      });
+    }
+    kept.push({
+      userId: op.user.id,
+      reason: !endedGrant
+        ? "grant-drift-mapped-or-missing"
+        : op.kind === "create_account_for_existing_user"
+          ? "existing_user_and_account_kept"
+          : "user_kept_access_rollback",
+    });
+    await input.journal({ userId: op.user.id, state: "user-kept", at: new Date().toISOString() });
+  });
+  return { grantsEnded, grantsAlreadyExpired, kept, uncertain: input.receipt.uncertain };
+}

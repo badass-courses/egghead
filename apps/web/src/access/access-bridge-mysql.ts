@@ -105,7 +105,11 @@ async function readGrant(db: BridgeDb, id: string): Promise<BridgeGrant | null> 
   if (found.length > 1) throw new Error("bridge duplicate grant identity");
   return found[0] ? dbGrant.parse(found[0]) : null;
 }
-export function bridgeMysqlStore(db: BridgeDb, writerEnabled: boolean): BridgeStore {
+export function bridgeMysqlStore(
+  db: BridgeDb,
+  writerEnabled: boolean,
+  options: { lockSuppression?: boolean } = {},
+): BridgeStore {
   return {
     async transaction(work) {
       await db.beginTransaction();
@@ -168,7 +172,7 @@ export function bridgeMysqlStore(db: BridgeDb, writerEnabled: boolean): BridgeSt
             // range locks so a source cannot transfer to the Stripe writer mid-batch.
             const suppression = await bridgeRows(
               db,
-              "SELECT /*vt+ QUERY_TIMEOUT_MS=5000 */ hmac FROM egghead_ErasureSuppression ORDER BY hmac FOR UPDATE",
+              `SELECT /*vt+ QUERY_TIMEOUT_MS=5000 */ hmac FROM egghead_ErasureSuppression ORDER BY hmac${options.lockSuppression === false ? "" : " FOR UPDATE"}`,
             );
             const mapping = await bridgeRows(
               db,
