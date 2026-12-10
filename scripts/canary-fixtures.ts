@@ -60,7 +60,13 @@ export function canaryTarget(env: Readonly<Record<string, string | undefined>>) 
   return { raw, target };
 }
 
-async function rows(connection: Connection, sql: string, values: unknown[] = []) {
+// Keep the read boundary minimal so metadata edge cases can be tested without
+// constructing a live database connection. Row contents are parsed below.
+type QueryConnection = {
+  query: (sql: string, values: unknown[]) => Promise<[unknown, unknown]>;
+};
+
+async function rows(connection: QueryConnection, sql: string, values: unknown[] = []) {
   const [result] = await connection.query(sql, values);
   return rowsSchema.parse(result);
 }
@@ -172,10 +178,10 @@ class CleanupSchemaRefusal extends Error {
 
 // Keep plan, create and cleanup on the same schema guard: never create fixtures
 // when their cleanup would be forbidden. This is a read-only metadata query.
-export async function assertCleanupSchema(connection: Connection) {
+export async function assertCleanupSchema(connection: QueryConnection) {
   const unsafeReferences = await rows(
     connection,
-    "SELECT TABLE_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME IN (?,?,?,?) AND DELETE_RULE NOT IN ('RESTRICT','NO ACTION')",
+    "SELECT TABLE_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME IN (?,?,?,?) AND COALESCE(DELETE_RULE, '') NOT IN ('RESTRICT','NO ACTION')",
     tables.map((table) => table.name),
   );
   if (unsafeReferences.length) throw new CleanupSchemaRefusal();

@@ -4,7 +4,14 @@ import { randomBytes } from "node:crypto";
 import { mock, test } from "node:test";
 import mysql from "mysql2/promise";
 import { z } from "zod";
-import { applyCanary, canaryPlan, canaryTarget, main, readback } from "./canary-fixtures";
+import {
+  applyCanary,
+  assertCleanupSchema,
+  canaryPlan,
+  canaryTarget,
+  main,
+  readback,
+} from "./canary-fixtures";
 import { mysqlConnectionOptionsFromUrl } from "../apps/web/src/db/local-docker";
 
 const run = () => `test-${randomBytes(8).toString("hex")}`;
@@ -61,6 +68,37 @@ await test("offline plan and help need no target; named plan preflights its targ
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /plain user with no grant/);
   assert.match(help.stdout, /only counts as a pass if eh-paid received its link\nin the same run/);
+});
+
+async function refusesMetadataRule(rule: string | null) {
+  let calls = 0;
+  await assert.rejects(
+    assertCleanupSchema({
+      query: async (sql, values) => {
+        calls += 1;
+        // A synthetic returned row alone would not catch SQL's NULL filtering:
+        // assert the real predicate also selects unknown rules fail-closed.
+        assert.ok(sql.includes("COALESCE(DELETE_RULE, '') NOT IN ('RESTRICT','NO ACTION')"));
+        assert.deepEqual(values, [
+          "egghead_User",
+          "egghead_Organization",
+          "egghead_OrganizationMembership",
+          "egghead_Entitlement",
+        ]);
+        return [[{ TABLE_NAME: "qa_foreign_metadata_probe", DELETE_RULE: rule }], []];
+      },
+    }),
+    /foreign keys can modify unowned rows/,
+  );
+  assert.equal(calls, 1);
+}
+
+await test("metadata guard refuses NULL and SET DEFAULT delete rules without a live connection", async () => {
+  await refusesMetadataRule(null);
+  await refusesMetadataRule("SET DEFAULT");
+  console.log(
+    "PASS metadata guard: NULL and SET DEFAULT rows both refuse; SQL coalesces unknown rules",
+  );
 });
 
 const rawUrl = process.env["CANARY_MYSQL_TEST_URL"];
