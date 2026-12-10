@@ -18,10 +18,12 @@ import { buildNewPaidPlan, freezePaidPlan } from "../apps/web/src/access/access-
 import {
   applyNewPaidPlan,
   parsePaidReceipt,
+  previewPaidRollback,
   rollbackNewPaid,
   readPaidUser,
   readPaidOrganization,
   type PaidJournalEvent,
+  type PaidPreviewDb,
   paidJournalEvent,
 } from "../apps/web/src/access/access-bridge-new-paid-store";
 import {
@@ -929,6 +931,7 @@ await test("physical CLI defaults off; approved plan, apply, private receipt, re
     assert.equal(text.includes(p.op.user.email), false);
     assert.equal(text.includes('"op":'), false);
     assert.equal(text.includes('"fields":'), false);
+    assert.equal(text.includes('"railsUserId":'), false);
     const preparedEntry = text
       .split("\n")
       .filter(Boolean)
@@ -937,7 +940,7 @@ await test("physical CLI defaults off; approved plan, apply, private receipt, re
     assert.ok(preparedEntry?.type === "prepared");
     assert.deepEqual(
       Object.keys(preparedEntry.entry).toSorted(),
-      ["userId", "railsUserId", "grantId", "emailHmac", "opHash", "insertedAt"].toSorted(),
+      ["userId", "grantId", "emailHmac", "opHash", "insertedAt"].toSorted(),
     );
     assert.equal(
       preparedEntry.entry.emailHmac,
@@ -994,6 +997,20 @@ await test("physical CLI defaults off; approved plan, apply, private receipt, re
       if (rollbackApproval !== undefined)
         process.env["EGGHEAD_ACCESS_BRIDGE_ROLLBACK_NEW_PAID_USERS_APPROVED"] = rollbackApproval;
     }
+    const rollbackPreview = await capture(
+      rollbackArgs.filter((arg) => arg !== "--apply"),
+      { EGGHEAD_ACCESS_BRIDGE_ROLLBACK_NEW_PAID_USERS_APPROVED: "1" },
+      "scripts/access-bridge-new-paid-rollback.ts",
+    );
+    noLeak(rollbackPreview);
+    assert.equal(rollbackPreview.code, 0);
+    z.object({
+      command: z.literal("rollback"),
+      dryRun: z.literal(true),
+      checked: z.literal(1),
+      drift: z.literal(0),
+      uncertain: z.literal(0),
+    }).parse(JSON.parse(rollbackPreview.stdout));
     const rollbackProcess = await capture(
       rollbackArgs,
       { EGGHEAD_ACCESS_BRIDGE_ROLLBACK_NEW_PAID_USERS_APPROVED: "1" },
@@ -1295,6 +1312,141 @@ await test("packet-1 valid CLI plan is byte-identical to the 31a25a9 golden arti
       z.object({ hash: z.string() }).parse(JSON.parse(result.stdout)).hash,
       bridgeHash(actual),
     );
+  } finally {
+    await p.db.end();
+  }
+});
+
+await test("rollback preview keeps one read-only snapshot across concurrent mapping and paginated grant changes", async () => {
+  const p = await physical();
+  const other = await secondConnection(p.db);
+  try {
+    assert.equal((await p.apply()).created, 1);
+    await sequenceBridge(
+      Array.from({ length: 500 }, (_, index) => index),
+      (index) =>
+        p.db.execute(
+          "INSERT INTO egghead_Entitlement (id, entitlementType, userId, organizationId, organizationMembershipId, sourceType, sourceId, metadata, expiresAt, deletedAt) SELECT ?, entitlementType, userId, organizationId, organizationMembershipId, sourceType, ?, metadata, expiresAt, deletedAt FROM egghead_Entitlement WHERE id = ?",
+          [
+            "000-synthetic-page-" + String(index).padStart(3, "0"),
+            String(800000 + index),
+            p.op.grant.id,
+          ],
+        ),
+    );
+    assert.ok("000-synthetic-page-499" < p.op.grant.id);
+    let changed = false;
+    let commits = 0;
+    let rollbacks = 0;
+    const statements: string[] = [];
+    const reader: PaidPreviewDb = {
+      query: async (sql) => {
+        statements.push(sql);
+        const result = await p.db.query(sql);
+        await assert.rejects(
+          p.db.execute("UPDATE egghead_Entitlement SET expiresAt = expiresAt WHERE id = ?", [
+            p.op.grant.id,
+          ]),
+          { code: "ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION" },
+        );
+        return result;
+      },
+      execute: async (sql, values) => {
+        statements.push(sql);
+        const result = await p.db.execute(sql, values);
+        if (
+          !changed &&
+          sql.includes("FROM egghead_Entitlement WHERE id > ?") &&
+          values?.[0] === ""
+        ) {
+          assert.equal(z.tuple([z.array(z.unknown()), z.unknown()]).parse(result)[0].length, 500);
+          await other.beginTransaction();
+          await other.execute(
+            "INSERT INTO GrantSubscriptionMap (stripeSubscriptionId, sourceId) VALUES ('sub_synthetic_preview_race', ?)",
+            [p.op.grant.sourceId],
+          );
+          await other.execute(
+            "UPDATE egghead_Entitlement SET expiresAt = DATE_SUB(UTC_TIMESTAMP(3), INTERVAL 1 DAY) WHERE id = ?",
+            [p.op.grant.id],
+          );
+          await other.commit();
+          changed = true;
+        }
+        return result;
+      },
+      beginTransaction: () => p.db.beginTransaction(),
+      commit: async () => {
+        commits++;
+        await p.db.commit();
+      },
+      rollback: async () => {
+        rollbacks++;
+        await p.db.rollback();
+      },
+    };
+    const receipt = p.receipt();
+    const preview = await previewPaidRollback({ db: reader, writerEnabled: false, receipt });
+    assert.equal(changed, true);
+    assert.deepEqual(preview, {
+      command: "rollback",
+      dryRun: true,
+      checked: 1,
+      drift: 0,
+      uncertain: 0,
+    });
+    assert.equal(statements[0], "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY");
+    assert.equal(commits, 1);
+    assert.equal(rollbacks, 0);
+    const fresh = await previewPaidRollback({ db: p.db, writerEnabled: false, receipt });
+    assert.deepEqual(fresh, {
+      command: "rollback",
+      dryRun: true,
+      checked: 1,
+      drift: 1,
+      uncertain: 0,
+    });
+    const after = await readBridgeSnapshot(p.db, false);
+    assert.ok(after.mappedSourceIds.includes(p.op.grant.sourceId));
+    assert.notEqual(
+      after.entitlements.find((row) => row.id === p.op.grant.id)?.expiresAt,
+      p.op.grant.expiresAt,
+    );
+    assert.equal(after.entitlements.length, 501);
+  } finally {
+    await other.rollback();
+    await other.end();
+    await p.db.end();
+  }
+});
+await test("rollback preview rolls back its read transaction on a page-read failure", async () => {
+  const p = await physical();
+  try {
+    await p.apply();
+    let commits = 0;
+    let rollbacks = 0;
+    const reader: PaidPreviewDb = {
+      query: (sql) => p.db.query(sql),
+      execute: (sql, values) => {
+        if (sql.includes("LIMIT 500"))
+          return Promise.reject(new Error("synthetic-page-reader-failure"));
+        return p.db.execute(sql, values);
+      },
+      beginTransaction: () => p.db.beginTransaction(),
+      commit: async () => {
+        commits++;
+        await p.db.commit();
+      },
+      rollback: async () => {
+        rollbacks++;
+        await p.db.rollback();
+      },
+    };
+    await assert.rejects(
+      previewPaidRollback({ db: reader, writerEnabled: false, receipt: p.receipt() }),
+      /synthetic-page-reader-failure/,
+    );
+    assert.equal(commits, 0);
+    assert.equal(rollbacks, 1);
   } finally {
     await p.db.end();
   }

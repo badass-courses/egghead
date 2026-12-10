@@ -527,7 +527,6 @@ await test("PII-free v2 receipt resolves only the hash-pinned frozen plan operat
   };
   const entry = {
     userId: op.user.id,
-    railsUserId: op.railsUserId,
     grantId: op.grant.id,
     emailHmac: await suppressionHmac(op.user.email, f.inputs.key),
     opHash: bridgeHash(canonicalBridge(op)),
@@ -544,6 +543,7 @@ await test("PII-free v2 receipt resolves only the hash-pinned frozen plan operat
   const text = serialize(entry);
   assert.equal(text.includes(op.user.email), false);
   assert.equal(text.includes('"fields":'), false);
+  assert.equal(text.includes('"railsUserId":'), false);
   assert.equal(text.includes('"op":'), false);
   const resolved = parsePaidReceipt(
     text,
@@ -554,6 +554,7 @@ await test("PII-free v2 receipt resolves only the hash-pinned frozen plan operat
     frozen.hash,
   );
   assert.deepEqual(resolved.entries[0]?.op, op);
+  assert.equal(resolved.entries[0]?.op.railsUserId, op.railsUserId);
   for (const patch of [
     { opHash: "0".repeat(64) },
     { grantId: "not-the-created-grant" },

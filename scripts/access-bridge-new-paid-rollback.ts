@@ -4,16 +4,12 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { z } from "zod";
 import { readPaidPrivate, reservePaidOutputs } from "./access-bridge-private";
-import {
-  canonicalBridge,
-  bridgeHash,
-  sequenceBridge,
-  sameGrant,
-} from "../apps/web/src/access/access-bridge-model";
+import { canonicalBridge, bridgeHash } from "../apps/web/src/access/access-bridge-model";
 import { parsePaidPlan } from "../apps/web/src/access/access-bridge-new-paid";
-import { connectBridge, readBridgeSnapshot } from "../apps/web/src/access/access-bridge-mysql";
+import { connectBridge } from "../apps/web/src/access/access-bridge-mysql";
 import {
   parsePaidReceipt,
+  previewPaidRollback,
   rollbackNewPaid,
   requirePaidRollbackApproval,
 } from "../apps/web/src/access/access-bridge-new-paid-store";
@@ -62,20 +58,7 @@ export async function runNewPaidRollback(argv: string[]) {
         required(values["plan-hash"]),
       );
       if (!values.apply) {
-        const current = await readBridgeSnapshot(db, writerEnabled);
-        const checks = await sequenceBridge(
-          receipt.entries,
-          async ({ op }) =>
-            !current.mappedSourceIds.includes(op.grant.sourceId) &&
-            sameGrant(current.entitlements.find((row) => row.id === op.grant.id) ?? null, op.grant),
-        );
-        return {
-          command: "rollback",
-          dryRun: true,
-          checked: checks.length,
-          drift: checks.filter((valid) => !valid).length,
-          uncertain: receipt.uncertain,
-        };
+        return await previewPaidRollback({ db, writerEnabled, receipt });
       }
       await outputs.append("receipt", {
         type: "rollback-header",

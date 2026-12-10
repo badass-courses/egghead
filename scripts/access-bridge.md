@@ -649,7 +649,10 @@ pnpm exec tsx --tsconfig apps/web/tsconfig.json scripts/access-bridge.ts \
 ```
 
 The v2 receipt contains only ids, keyed email HMAC, operation hash, timestamps,
-the approved plan hash and commit acknowledgements. It contains no plaintext
+the approved plan hash and commit acknowledgements. Prepared entries contain
+`userId`, `grantId`, `emailHmac`, `opHash` and `insertedAt`. They do not duplicate
+`railsUserId`: both readback and rollback recover the Rails source id from the
+frozen operation selected by `opHash`, then verify its user and grant ids. It contains no plaintext
 email, User profile, graph after-image or full operation. The original frozen
 plan remains the sole source of those after-images. Readback and rollback
 require both that artifact's independently approved hash and the independently
@@ -699,7 +702,12 @@ pnpm exec tsx --tsconfig apps/web/tsconfig.json scripts/access-bridge-new-paid-r
 ```
 
 Omit `--apply` with the reader for a non-mutating receipt/drift check; it still
-requires its own rollback approval. Use new paths. A repeated rollback never
+requires its own rollback approval. The dry-run uses one
+`START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY` transaction on the
+repeatable-read connection. Ownership mappings and every page of the snapshot
+come from that same view, even if another connection changes rows mid-read.
+Success commits the read transaction; a read failure rolls it back. No grant is
+ended by the dry-run. Use new paths. A repeated rollback never
 assumes old ended grants still match the creation receipt. Stop and inspect
 private journals/readback on any uncertainty, rather than recreating identities.
 

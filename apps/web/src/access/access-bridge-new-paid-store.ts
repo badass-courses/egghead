@@ -2,7 +2,12 @@ import { z } from "zod";
 import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
 import { validateBridgeCustody } from "./access-bridge-plan";
 import { railsTimestampToIso } from "./rails-access-delta";
-import { bridgeMysqlStore, bridgeRows, type BridgeDb } from "./access-bridge-mysql";
+import {
+  bridgeMysqlStore,
+  bridgeRows,
+  readBridgeSnapshot,
+  type BridgeDb,
+} from "./access-bridge-mysql";
 import {
   bridgeUserSchema,
   canonicalBridge,
@@ -121,7 +126,6 @@ export function requirePaidRollbackApproval(flag: boolean, approval: string | un
 class PaidCollision extends Error {}
 export const paidEntrySchema = z.strictObject({
   userId: z.string().min(1),
-  railsUserId: z.string().regex(/^[1-9]\d*$/),
   grantId: z.string().min(1),
   emailHmac: hmacSchema,
   opHash: hmacSchema,
@@ -367,7 +371,6 @@ export async function applyNewPaidPlan(input: {
           const hmac = await suppressionHmac(op.user.email, inputs.key);
           const entry: PaidEntry = {
             userId: op.user.id,
-            railsUserId: op.railsUserId,
             grantId: op.grant.id,
             emailHmac: hmac,
             opHash: bridgeHash(canonicalBridge(op)),
@@ -477,19 +480,16 @@ export function parsePaidReceipt(
     throw new Error("paid receipt identity mismatch");
   // Frozen whole-file approval, not a checksum inferred from the mutable input.
   if (bridgeHash(text) !== hmacSchema.parse(hash)) throw new Error("paid receipt hash mismatch");
+  const operations = new Map<string, PaidOp>();
+  plan.ops.forEach((op) => operations.set(bridgeHash(canonicalBridge(op)), op));
   const prepared = new Map<string, PaidEntry>();
   const committed = new Map<string, PaidEntry>();
   events.slice(1).forEach((event) => {
     if (event.type === "header") throw new Error("repeated paid receipt header");
     if (event.type === "prepared") {
       if (prepared.has(event.entry.userId)) throw new Error("duplicate prepared paid user");
-      const op = plan.ops.find((candidate) => candidate.user.id === event.entry.userId);
-      if (
-        !op ||
-        op.railsUserId !== event.entry.railsUserId ||
-        op.grant.id !== event.entry.grantId ||
-        bridgeHash(canonicalBridge(op)) !== event.entry.opHash
-      )
+      const op = operations.get(event.entry.opHash);
+      if (!op || op.user.id !== event.entry.userId || op.grant.id !== event.entry.grantId)
         throw new Error("paid journal operation differs from approved plan");
       prepared.set(event.entry.userId, event.entry);
     } else {
@@ -502,7 +502,7 @@ export function parsePaidReceipt(
   return {
     header,
     entries: [...committed.values()].map((entry) => {
-      const op = plan.ops.find((candidate) => candidate.user.id === entry.userId);
+      const op = operations.get(entry.opHash);
       if (!op) throw new Error("paid journal operation missing from plan");
       return { op, insertedAt: entry.insertedAt };
     }),
@@ -510,6 +510,37 @@ export function parsePaidReceipt(
   };
 }
 
+// mysql2 cannot prepare START TRANSACTION WITH CONSISTENT SNAPSHOT. Keep the
+// text-query capability local to this read-only seam, not every writer adapter.
+export type PaidPreviewDb = BridgeDb & { query(sql: string): Promise<unknown> };
+export async function previewPaidRollback(input: {
+  db: PaidPreviewDb;
+  writerEnabled: boolean;
+  receipt: ReturnType<typeof parsePaidReceipt>;
+}) {
+  // The CLI supplies a dedicated repeatable-read connection. A session's
+  // READ ONLY default alone does not bind paginated SELECTs to one view.
+  await input.db.query("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY");
+  try {
+    const current = await readBridgeSnapshot(input.db, input.writerEnabled);
+    const result = {
+      command: "rollback" as const,
+      dryRun: true,
+      checked: input.receipt.entries.length,
+      drift: input.receipt.entries.filter(
+        ({ op }) =>
+          current.mappedSourceIds.includes(op.grant.sourceId) ||
+          !sameGrant(current.entitlements.find((row) => row.id === op.grant.id) ?? null, op.grant),
+      ).length,
+      uncertain: input.receipt.uncertain,
+    };
+    await input.db.commit();
+    return result;
+  } catch (error) {
+    await input.db.rollback();
+    throw error;
+  }
+}
 export type RollbackKept = { userId: string; railsUserId: string; reason: string };
 /** Access rollback has no identity-deletion capability, regardless of activity. */
 export async function rollbackNewPaid(input: {
