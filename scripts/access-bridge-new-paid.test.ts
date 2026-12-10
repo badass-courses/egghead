@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { bridgeFixture } from "./access-bridge.test";
+import type { BridgeDb } from "../apps/web/src/access/access-bridge-mysql";
 import { projectionIds } from "../apps/web/src/access/rails-access-delta";
 import {
   parsePaidReceipt,
+  readPaidBindings,
   paidJournalEvent,
 } from "../apps/web/src/access/access-bridge-new-paid-store";
 import {
@@ -113,6 +115,43 @@ export async function existingPaidFixture() {
   f.snapshot.memberships = [];
   return f;
 }
+const blockedDriver = (blocked: unknown): BridgeDb => ({
+  execute: async () => [
+    [
+      {
+        id: projectionIds.user("105"),
+        email: "u105@example.test",
+        legacyRailsUserId: "105",
+        blocked,
+      },
+    ],
+    [],
+  ],
+  beginTransaction: async () => {},
+  commit: async () => {},
+  rollback: async () => {},
+});
+await test("binary blocked driver values are strictly normalized before the banned-user hold", async () => {
+  await sequenceBridge([0, 1, "0", "1"], async (blocked) => {
+    const f = await existingPaidFixture();
+    const bindings = await readPaidBindings(blockedDriver(blocked), false);
+    assert.equal(bindings[0]?.blocked, Number(blocked));
+    assert.equal(typeof bindings[0]?.blocked, "number");
+    f.snapshot.users = bindings;
+    const plan = await buildNewPaidPlan(f);
+    if (Number(blocked) === 1) {
+      assert.equal(plan.ops.length, 0);
+      assert.ok(plan.held.some((row) => row.reason === "source-ineligible"));
+    } else assert.equal(plan.ops[0]?.kind, "create_account_for_existing_user");
+  });
+  await sequenceBridge(
+    ["", "01", "true", "false", " 1", 2, -1, true, false, null, undefined, {}],
+    async (blocked) => {
+      await assert.rejects(readPaidBindings(blockedDriver(blocked), false));
+    },
+  );
+});
+
 export async function threePaidFixture() {
   const f = await newPaidFixture();
   const sourceUser = f.rails.users.find((user) => user.railsUserId === "105");

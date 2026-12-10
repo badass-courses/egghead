@@ -613,6 +613,21 @@ new user or account graph. The remaining cross-system capture/COMMIT gap is the
 same as in the default mode: a later deletion is detected next run and handled
 by the separate erasure workflow, not revoked by this creation command.
 
+### Numeric driver boundary
+
+Custody connections preserve BIGINT as strings. Packet 2's computed `blocked`
+CASE can therefore arrive as `"0"` or `"1"`, even when native MySQL reports
+numbers. The binding reader accepts only numeric `0`/`1` and those two exact
+strings, then normalizes them to numbers before the planner's banned-user hold.
+A string `"1"` must never pass through unnormalized. Other representations are
+rejected, not repaired.
+
+The packet-1 store has no computed numeric SELECT columns: it reads string ids,
+JSON and dates. Its `affectedRows` checks are small OK-packet mutation counts,
+not BIGINT result columns. The packet-2 store's only computed integer projection
+is this CASE. Native bridge connections share the custody big-number options;
+a driver-string regression also covers the Vitess/native metadata difference.
+
 ### Custody commands
 
 Keep input evidence in its own owned `0700` bundle directory, `EVIDENCE_DIR`,

@@ -75,9 +75,15 @@ export async function readPaidUser(db: BridgeDb, id: string, lock: boolean) {
   if (rows.length > 1) throw new Error("duplicate paid user row");
   return rows[0] ? dbUser.parse(rows[0]) : null;
 }
+// Vitess can expose CASE as BIGINT; custody preserves big integers as strings.
+// Validate the exact bit wire forms, then normalize before the numeric ban hold.
+// Generic coercion would incorrectly accept booleans, empty/whitespace strings, etc.
+const dbBit = z
+  .union([z.literal(0), z.literal(1), z.enum(["0", "1"])])
+  .transform((value) => (value === 1 || value === "1" ? 1 : 0));
 export async function readPaidBindings(db: BridgeDb, lock: boolean) {
   return z
-    .array(bridgeUserSchema.extend({ blocked: z.union([z.literal(0), z.literal(1)]) }))
+    .array(bridgeUserSchema.extend({ blocked: dbBit }))
     .parse(
       await bridgeRows(
         db,
