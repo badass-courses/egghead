@@ -23,7 +23,10 @@ const digest = z.string().regex(/^[a-f0-9]{64}$/);
 export const candidateHandoffSchema = z
   .object({ version: z.literal(2), hmacs: z.array(digest) })
   .strict();
-import { parseCompletedAuthority } from "./erasure-cb-authority-contract";
+import {
+  parseCompletedAuthority,
+  authorityValidationInstant,
+} from "./erasure-cb-authority-contract";
 const envelopeSchema = z
   .object({
     version: z.literal(1),
@@ -101,11 +104,13 @@ export function sealTaskInput(input: {
   authorityBytes: string;
   publicPem: string;
   key: string;
+  validationNowMs?: number;
 }) {
+  const validationNowMs = authorityValidationInstant(input.validationNowMs);
   const candidates = candidateHandoffSchema.parse(JSON.parse(input.candidateBytes));
   if (new Set(candidates.hmacs).size !== candidates.hmacs.length)
     refuse("CANDIDATE_HANDOFF_DUPLICATE");
-  const authority = parseCompletedAuthority(input.authorityBytes);
+  const authority = parseCompletedAuthority(input.authorityBytes, validationNowMs);
   if (authority.receipt.candidateSha256 !== sha(input.candidateBytes))
     refuse("AUTHORITY_RECEIPT_CANDIDATE_MISMATCH");
   if (

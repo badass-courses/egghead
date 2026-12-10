@@ -7,9 +7,24 @@ export const AUTHORITY_POLICY = "completed-deletion-start-v2";
 const iso = z.iso.datetime().refine((value) => new Date(value).toISOString() === value);
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const count = z.number().int().nonnegative();
-export function authorityQueries(endTime: string) {
+// A transform captures once per parse; z.lazy would cache its first clock forever.
+function withAuthorityValidationInstant<T extends z.ZodType>(factory: (now: number) => T) {
+  return z.unknown().transform((value, ctx) => {
+    const parsed = factory(authorityValidationInstant()).safeParse(value);
+    if (parsed.success) return parsed.data;
+    for (const issue of parsed.error.issues) ctx.addIssue({ ...issue });
+    return z.NEVER;
+  });
+}
+export function authorityValidationInstant(value = Date.now()): number {
+  return z.number().int().nonnegative().max(8.64e15).parse(value);
+}
+export function authorityQueries(endTime: string, validationNowMs = Date.now()) {
   const end = new Date(z.iso.datetime({ offset: true }).parse(endTime)).toISOString();
-  if (Date.parse(end) <= Date.parse(AUTHORITY_START) || Date.parse(end) > Date.now())
+  if (
+    Date.parse(end) <= Date.parse(AUTHORITY_START) ||
+    Date.parse(end) > authorityValidationInstant(validationNowMs)
+  )
     refuse("AUTHORITY_RANGE_INVALID");
   const filter = `['egghead-rails']\n| where _time >= datetime(${AUTHORITY_START}) and _time < datetime(${end})\n| where ['unknown.event'] in ("user.deletion_started", "user.deletion_completed")`;
   return {
@@ -44,58 +59,311 @@ export const completedDeletionReceiptSchema = z
       .strict(),
   })
   .strict();
-export const authorityReceiptSchema = completedDeletionReceiptSchema.extend({
+export const axiomAuthorityReceiptSchema = completedDeletionReceiptSchema.extend({
   authoritySha256: digest,
 });
-export const authoritySchema = z
+export function axiomAuthoritySchemaAt(validationNowMs: number) {
+  validationNowMs = authorityValidationInstant(validationNowMs);
+  return z
+    .object({
+      version: z.literal(2),
+      approval: z.string().min(1),
+      receipt: completedDeletionReceiptSchema,
+      records: z.array(
+        z
+          .object({
+            hmac: digest,
+            erasedAt: iso,
+            completedAt: iso,
+            source: z.literal("axiom-completed-deletion-start"),
+          })
+          .strict(),
+      ),
+    })
+    .strict()
+    .superRefine((authority, ctx) => {
+      const receipt = authority.receipt;
+      const queries = authorityQueries(receipt.endTime, validationNowMs);
+      const querySha = createHash("sha256")
+        .update(
+          JSON.stringify({
+            dataset: receipt.dataset,
+            apiHost: receipt.apiHost,
+            ...queries,
+            startTime: receipt.startTime,
+            endTime: receipt.endTime,
+          }),
+        )
+        .digest("hex");
+      if (
+        receipt.apl !== queries.apl ||
+        receipt.countApl !== queries.countApl ||
+        receipt.querySha256 !== querySha ||
+        authority.approval !== `axiom-query:${querySha}` ||
+        receipt.authorityRecords !== authority.records.length ||
+        receipt.matchedEvents > receipt.rowCount ||
+        receipt.authorityRecords > receipt.matchedEvents ||
+        authority.records.some(
+          (record) =>
+            record.erasedAt < receipt.startTime ||
+            record.completedAt <= record.erasedAt ||
+            record.completedAt >= receipt.endTime,
+        )
+      ) {
+        ctx.addIssue({ code: "custom", message: "AUTHORITY_COMPLETION_RECEIPT_INVALID" });
+      }
+    });
+}
+export const axiomAuthoritySchema = withAuthorityValidationInstant(axiomAuthoritySchemaAt);
+export const CUSTODY_AUTHORITY_POLICY = "completed-deletion-or-custody-v3";
+export const AUTHORITY_SOURCE_TOLERANCE_MS = 1000;
+// Permit small producer/validator clock differences, never evidence from a later run.
+export const CUSTODY_EVIDENCE_CLOCK_SKEW_MS = 60_000;
+export function custodyLowerBound(evidence: { recordedAt: string }[]): string | undefined {
+  if (evidence.length === 0) return undefined;
+  const earliest = Math.min(...evidence.map((item) => Date.parse(item.recordedAt)));
+  if (!Number.isFinite(earliest)) return undefined;
+  return new Date(earliest - CUSTODY_EVIDENCE_CLOCK_SKEW_MS).toISOString();
+}
+const custodyPayloadSchema = z
   .object({
-    version: z.literal(2),
-    approval: z.string().min(1),
-    receipt: completedDeletionReceiptSchema,
-    records: z.array(
+    hmac: digest,
+    source: z.literal("custody-erase-receipt"),
+    erasedAt: iso,
+    completedAt: iso.nullable(),
+    checksCompletedAt: iso,
+    completionBasis: z.enum([
+      "emitted-completion",
+      "run-start-lower-bound",
+      "readback-upper-bound",
+    ]),
+    timeEvidence: z.array(
       z
         .object({
-          hmac: digest,
-          erasedAt: iso,
-          completedAt: iso,
-          source: z.literal("axiom-completed-deletion-start"),
+          source: z.enum(["issued-command", "cloudtrail-execute-command"]),
+          recordedAt: iso,
+          receiptSha256: digest,
         })
         .strict(),
     ),
+    postErase: z
+      .object({
+        email_scrambled: z.literal(true),
+        name_clear: z.literal(true),
+        cannot_contact: z.literal(true),
+        contacts_scrambled: z.literal(true),
+        optouts_hashed: z.literal(true),
+      })
+      .strict(),
+    phaseBClean: z.literal(true),
+    customerIoClean: z.literal(true),
   })
-  .strict()
-  .superRefine((authority, ctx) => {
-    const receipt = authority.receipt;
-    const queries = authorityQueries(receipt.endTime);
-    const querySha = createHash("sha256")
-      .update(
-        JSON.stringify({
-          dataset: receipt.dataset,
-          apiHost: receipt.apiHost,
-          ...queries,
-          startTime: receipt.startTime,
-          endTime: receipt.endTime,
-        }),
-      )
-      .digest("hex");
+  .strict();
+export function custodyReceiptSha256(payload: unknown): string {
+  return createHash("sha256")
+    .update(canonicalAuthorityBytes(custodyPayloadSchema.parse(payload)))
+    .digest("hex");
+}
+export function custodyEraseRecordSchemaAt(validationNowMs: number) {
+  validationNowMs = authorityValidationInstant(validationNowMs);
+  return custodyPayloadSchema.extend({ receiptSha256: digest }).superRefine((record, ctx) => {
+    const { receiptSha256, ...payload } = record;
+    const lowerBoundEvidence = record.timeEvidence;
+    const latestEvidenceTime = record.completedAt ?? record.checksCompletedAt;
+    const nowWithSkew = validationNowMs + CUSTODY_EVIDENCE_CLOCK_SKEW_MS;
+    for (const item of lowerBoundEvidence) {
+      if (Date.parse(item.recordedAt) > nowWithSkew)
+        ctx.addIssue({ code: "custom", message: "CUSTODY_EVIDENCE_FUTURE" });
+      if (item.recordedAt > latestEvidenceTime)
+        ctx.addIssue({ code: "custom", message: "CUSTODY_EVIDENCE_AFTER_COMPLETION" });
+    }
+    const evidenceInvalid =
+      record.completionBasis === "run-start-lower-bound"
+        ? !lowerBoundEvidence.some((item) => item.source === "issued-command") ||
+          new Set(lowerBoundEvidence.map((item) => item.source)).size !==
+            lowerBoundEvidence.length ||
+          record.erasedAt !== custodyLowerBound(lowerBoundEvidence)
+        : lowerBoundEvidence.length !== 0;
     if (
-      receipt.apl !== queries.apl ||
-      receipt.countApl !== queries.countApl ||
-      receipt.querySha256 !== querySha ||
-      authority.approval !== `axiom-query:${querySha}` ||
-      receipt.authorityRecords !== authority.records.length ||
-      receipt.matchedEvents > receipt.rowCount ||
-      receipt.authorityRecords > receipt.matchedEvents ||
-      authority.records.some(
-        (record) =>
-          record.erasedAt < receipt.startTime ||
-          record.completedAt <= record.erasedAt ||
-          record.completedAt >= receipt.endTime,
-      )
+      evidenceInvalid ||
+      (record.completionBasis === "emitted-completion" &&
+        (record.completedAt === null || record.erasedAt !== record.completedAt)) ||
+      (record.completedAt !== null && record.completedAt < record.erasedAt) ||
+      record.checksCompletedAt < (record.completedAt ?? record.erasedAt) ||
+      receiptSha256 !== custodyReceiptSha256(payload)
     ) {
-      ctx.addIssue({ code: "custom", message: "AUTHORITY_COMPLETION_RECEIPT_INVALID" });
+      ctx.addIssue({ code: "custom", message: "CUSTODY_ERASE_RECEIPT_INVALID" });
     }
   });
+}
+export const custodyEraseRecordSchema = withAuthorityValidationInstant(custodyEraseRecordSchemaAt);
+export function custodyEraseInputSchemaAt(validationNowMs: number) {
+  validationNowMs = authorityValidationInstant(validationNowMs);
+  return z
+    .object({
+      version: z.literal(1),
+      records: z.array(custodyEraseRecordSchemaAt(validationNowMs)),
+    })
+    .strict()
+    .superRefine((input, ctx) => {
+      if (new Set(input.records.map((record) => record.hmac)).size !== input.records.length)
+        ctx.addIssue({ code: "custom", message: "CUSTODY_RECEIPT_DUPLICATE_HMAC" });
+    });
+}
+export const custodyEraseInputSchema = withAuthorityValidationInstant(custodyEraseInputSchemaAt);
+export type CustodyEraseRecord = z.infer<typeof custodyEraseRecordSchema>;
+const axiomRecordSchema = z
+  .object({
+    hmac: digest,
+    erasedAt: iso,
+    completedAt: iso,
+    source: z.literal("axiom-completed-deletion-start"),
+  })
+  .strict();
+export function resolveCustodyAuthority(
+  axiom: z.infer<typeof axiomAuthoritySchema>,
+  custody: CustodyEraseRecord[],
+) {
+  const byHmac = new Map(axiom.records.map((record) => [record.hmac, record]));
+  const records: (z.infer<typeof axiomRecordSchema> | CustodyEraseRecord)[] = [...axiom.records];
+  const held = {
+    AUTHORITY_SOURCE_CONFLICT: 0,
+    CUSTODY_ERASURE_TIME_UNPROVEN: 0,
+    ERASURE_TIME_UNKNOWN: 0,
+  };
+  for (const record of custody) {
+    const previous = byHmac.get(record.hmac);
+    const conflict =
+      previous &&
+      (record.completionBasis === "emitted-completion"
+        ? Math.abs(
+            Date.parse(previous.completedAt) - Date.parse(record.completedAt ?? record.erasedAt),
+          )
+        : Date.parse(record.erasedAt) - Date.parse(previous.erasedAt)) >
+        AUTHORITY_SOURCE_TOLERANCE_MS;
+    if (record.completionBasis === "readback-upper-bound" || conflict) {
+      const index = records.findIndex((row) => row.hmac === record.hmac);
+      if (index >= 0) records.splice(index, 1);
+      if (record.completionBasis === "readback-upper-bound") held.CUSTODY_ERASURE_TIME_UNPROVEN++;
+      else held.AUTHORITY_SOURCE_CONFLICT++;
+    } else if (!previous) records.push(record);
+    else if (record.erasedAt < previous.erasedAt) {
+      const index = records.findIndex((row) => row.hmac === record.hmac);
+      records.splice(index, 1, record);
+    }
+    // Agreement never advances the earlier activity boundary.
+  }
+  records.sort((a, b) => a.hmac.localeCompare(b.hmac));
+  const candidates =
+    axiom.records.length + Object.values(axiom.receipt.held).reduce((sum, value) => sum + value, 0);
+  held.ERASURE_TIME_UNKNOWN =
+    candidates -
+    records.length -
+    held.AUTHORITY_SOURCE_CONFLICT -
+    held.CUSTODY_ERASURE_TIME_UNPROVEN;
+  return {
+    records,
+    held,
+    authoritySources: {
+      axiomCompletedDeletionStart: records.filter(
+        (record) => record.source === "axiom-completed-deletion-start",
+      ).length,
+      custodyEraseReceipt: records.filter((record) => record.source === "custody-erase-receipt")
+        .length,
+    },
+    custodyTimeBases: {
+      emittedCompletion: records.filter(
+        (record) =>
+          record.source === "custody-erase-receipt" &&
+          record.completionBasis === "emitted-completion",
+      ).length,
+      runStartLowerBound: records.filter(
+        (record) =>
+          record.source === "custody-erase-receipt" &&
+          record.completionBasis === "run-start-lower-bound",
+      ).length,
+    },
+  };
+}
+const mixedReceiptSchema = completedDeletionReceiptSchema.extend({
+  version: z.literal(3),
+  policy: z.literal(CUSTODY_AUTHORITY_POLICY),
+  custodySha256: digest,
+  authoritySources: z
+    .object({ axiomCompletedDeletionStart: count, custodyEraseReceipt: count })
+    .strict(),
+  custodyTimeBases: z.object({ emittedCompletion: count, runStartLowerBound: count }).strict(),
+  held: z
+    .object({
+      AUTHORITY_SOURCE_CONFLICT: count,
+      CUSTODY_ERASURE_TIME_UNPROVEN: count,
+      ERASURE_TIME_UNKNOWN: count,
+    })
+    .strict(),
+});
+function mixedAuthoritySchemaAt(validationNowMs: number) {
+  validationNowMs = authorityValidationInstant(validationNowMs);
+  return z
+    .object({
+      version: z.literal(3),
+      approval: z.string().min(1),
+      receipt: mixedReceiptSchema,
+      records: z.array(z.union([axiomRecordSchema, custodyEraseRecordSchemaAt(validationNowMs)])),
+      sources: z
+        .object({
+          axiom: axiomAuthoritySchemaAt(validationNowMs),
+          custody: custodyEraseInputSchemaAt(validationNowMs),
+        })
+        .strict(),
+    })
+    .strict()
+    .superRefine((authority, ctx) => {
+      const { axiom, custody } = authority.sources;
+      if (
+        custody.records.some((record) =>
+          record.timeEvidence.some((item) => item.recordedAt >= axiom.receipt.endTime),
+        )
+      )
+        ctx.addIssue({ code: "custom", message: "CUSTODY_EVIDENCE_AFTER_QUERY_END" });
+      const resolved = resolveCustodyAuthority(axiom, custody.records);
+      const expectedReceipt = {
+        ...axiom.receipt,
+        version: 3,
+        policy: CUSTODY_AUTHORITY_POLICY,
+        custodySha256: createHash("sha256").update(canonicalAuthorityBytes(custody)).digest("hex"),
+        authorityRecords: resolved.records.length,
+        authoritySources: resolved.authoritySources,
+        custodyTimeBases: resolved.custodyTimeBases,
+        held: resolved.held,
+      };
+      if (
+        authority.approval !== axiom.approval ||
+        canonicalAuthorityBytes(authority.records) !== canonicalAuthorityBytes(resolved.records) ||
+        canonicalAuthorityBytes(authority.receipt) !== canonicalAuthorityBytes(expectedReceipt) ||
+        custody.records.some(
+          (record) =>
+            record.erasedAt < axiom.receipt.startTime ||
+            record.checksCompletedAt >= axiom.receipt.endTime,
+        ) ||
+        new Set(axiom.records.map((record) => record.hmac)).size !== axiom.records.length
+      ) {
+        ctx.addIssue({ code: "custom", message: "CUSTODY_AUTHORITY_RESOLUTION_INVALID" });
+      }
+    });
+}
+
+export function authoritySchemaAt(validationNowMs: number) {
+  return z.union([
+    axiomAuthoritySchemaAt(validationNowMs),
+    mixedAuthoritySchemaAt(validationNowMs),
+  ]);
+}
+export const authoritySchema = withAuthorityValidationInstant(authoritySchemaAt);
+export const authorityReceiptSchema = z.union([
+  axiomAuthorityReceiptSchema,
+  mixedReceiptSchema.extend({ authoritySha256: digest }),
+]);
+
 /** Authority/receipt wire form: recursively sorted ASCII schema keys, two-space
  * JSON indentation, standard JSON separators, UTF-8 without BOM, exactly one LF.
  * Arrays retain order; empty arrays/objects stay []/{}. Schema strings are ASCII.
@@ -121,11 +389,11 @@ export function parseAuthorityReceipt(bytes: string) {
   if (bytes !== canonicalAuthorityBytes(receipt)) refuse("AUTHORITY_RECEIPT_NONCANONICAL");
   return receipt;
 }
-export function parseCompletedAuthority(bytes: string) {
+export function parseCompletedAuthority(bytes: string, validationNowMs = Date.now()) {
   const value: unknown = JSON.parse(bytes);
   if (z.object({ version: z.literal(1) }).safeParse(value).success)
     refuse("AUTHORITY_V1_START_ONLY_REFUSED");
-  const authority = authoritySchema.parse(value);
+  const authority = authoritySchemaAt(validationNowMs).parse(value);
   if (bytes !== canonicalAuthorityBytes(authority)) refuse("AUTHORITY_NONCANONICAL");
   return authority;
 }

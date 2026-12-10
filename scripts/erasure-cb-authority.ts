@@ -5,6 +5,7 @@ import { z } from "zod";
 import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
 import { sha } from "./erasure-cb-model";
 import { sequence } from "./erasure-cb-sequence";
+import { mergeCustodyAuthority } from "./erasure-cb-custody-authority";
 import { errorCode, refuse } from "./erasure-cb-evidence";
 import { candidateHandoffSchema, suppressionKey } from "./erasure-cb-transport";
 
@@ -13,7 +14,9 @@ import {
   AUTHORITY_POLICY,
   authorityQueries,
   authorityReceiptSchema,
-  authoritySchema,
+  axiomAuthorityReceiptSchema,
+  axiomAuthoritySchemaAt,
+  authorityValidationInstant,
   canonicalAuthorityBytes,
   parseAuthorityReceipt,
 } from "./erasure-cb-authority-contract";
@@ -47,7 +50,7 @@ function queryRows(body: unknown): Record<string, unknown>[] {
     Object.fromEntries(table.fields.map((f, j) => [f.name, table.columns[j]?.[i]])),
   );
 }
-export async function collectAuthority(input: {
+type AuthorityInput = {
   candidateBytes: string;
   candidateSha: string;
   endTime: string;
@@ -55,13 +58,41 @@ export async function collectAuthority(input: {
   token: string;
   apiHost?: string;
   http?: typeof fetch;
-}) {
+  validationNowMs?: number;
+};
+type CustodyInput = AuthorityInput & { custody?: { bytes: string; sha256: string } | undefined };
+export function collectAuthority(
+  input: AuthorityInput & { custody?: undefined },
+): Promise<Awaited<ReturnType<typeof collectAxiomAuthority>>>;
+export function collectAuthority(
+  input: CustodyInput,
+): Promise<
+  Awaited<ReturnType<typeof collectAxiomAuthority>> | ReturnType<typeof mergeCustodyAuthority>
+>;
+export async function collectAuthority(
+  input: CustodyInput,
+): Promise<
+  Awaited<ReturnType<typeof collectAxiomAuthority>> | ReturnType<typeof mergeCustodyAuthority>
+> {
+  const validationNowMs = authorityValidationInstant(input.validationNowMs);
+  const result = await collectAxiomAuthority({ ...input, validationNowMs });
+  if (!input.custody) return result;
+  return mergeCustodyAuthority({
+    axiom: axiomAuthoritySchemaAt(validationNowMs).parse(JSON.parse(result.authorityBytes)),
+    validationNowMs,
+    candidateBytes: input.candidateBytes,
+    custodyBytes: input.custody.bytes,
+    custodySha256: input.custody.sha256,
+  });
+}
+async function collectAxiomAuthority(input: AuthorityInput & { validationNowMs: number }) {
+  const validationNowMs = input.validationNowMs;
   if (sha(input.candidateBytes) !== input.candidateSha) refuse("AUTHORITY_CANDIDATE_PIN_MISMATCH");
   const candidates = candidateHandoffSchema.parse(JSON.parse(input.candidateBytes));
   if (new Set(candidates.hmacs).size !== candidates.hmacs.length)
     refuse("AUTHORITY_CANDIDATE_DUPLICATE");
   const endTime = new Date(iso.parse(input.endTime)).toISOString();
-  const queries = authorityQueries(endTime);
+  const queries = authorityQueries(endTime, validationNowMs);
   const apiHost = "api.axiom.co";
   if (input.apiHost !== undefined && input.apiHost !== apiHost) refuse("AXIOM_API_HOST_REFUSED");
   const query = async (apl: string) => {
@@ -225,14 +256,14 @@ export async function collectAuthority(input: {
     authorityRecords: records.length,
     held,
   };
-  const authority = authoritySchema.parse({
+  const authority = axiomAuthoritySchemaAt(validationNowMs).parse({
     version: 2,
     approval: `axiom-query:${querySha256}`,
     receipt: completionReceipt,
     records,
   });
   const authorityBytes = canonicalAuthorityBytes(authority);
-  const receipt = authorityReceiptSchema.parse({
+  const receipt = axiomAuthorityReceiptSchema.parse({
     ...completionReceipt,
     authoritySha256: sha(authorityBytes),
   });
@@ -241,6 +272,11 @@ export async function collectAuthority(input: {
 export function verifyAuthorityRequery(previous: unknown, current: unknown) {
   const before = authorityReceiptSchema.parse(previous),
     after = authorityReceiptSchema.parse(current);
+  if (
+    before.version !== after.version ||
+    (before.version === 3 && canonicalAuthorityBytes(before) !== canonicalAuthorityBytes(after))
+  )
+    refuse("AUTHORITY_REQUERY_MISMATCH");
   for (const field of [
     "apiHost",
     "apl",
@@ -264,8 +300,18 @@ async function main() {
       out: { type: "string" },
       "receipt-out": { type: "string" },
       "verify-receipt": { type: "string" },
+      "custody-file": { type: "string" },
+      "custody-sha": { type: "string" },
     },
   }).values;
+  if (Boolean(args["custody-file"]) !== Boolean(args["custody-sha"]))
+    refuse("CUSTODY_RECEIPT_PIN_REQUIRED");
+  const custody = args["custody-file"]
+    ? {
+        bytes: await readFile(args["custody-file"], "utf8"),
+        sha256: z.string().parse(args["custody-sha"]),
+      }
+    : undefined;
   const result = await collectAuthority({
     candidateBytes: await readFile(z.string().parse(args["candidate-file"]), "utf8"),
     candidateSha: z.string().parse(args["candidate-sha"]),
@@ -273,6 +319,7 @@ async function main() {
     key: suppressionKey(process.env),
     token: z.string().min(1).parse(process.env["AXIOM_QUERY_TOKEN"]),
     apiHost: process.env["AXIOM_API_HOST"] ?? "api.axiom.co",
+    ...(custody ? { custody } : {}),
   });
   if (args["verify-receipt"]) {
     verifyAuthorityRequery(
@@ -293,6 +340,12 @@ async function main() {
       no_email: result.receipt.no_email,
       authorityRecords: result.receipt.authorityRecords,
       held: result.receipt.held,
+      ...(result.receipt.version === 3
+        ? {
+            authoritySources: result.receipt.authoritySources,
+            custodyTimeBases: result.receipt.custodyTimeBases,
+          }
+        : {}),
       requeryVerified: Boolean(args["verify-receipt"]),
     }),
   );

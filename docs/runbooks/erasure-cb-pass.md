@@ -100,7 +100,7 @@ Always use new output paths. Existing files are never overwritten. Candidate han
 
 The desk confirmed Axiom dataset `egghead-rails` begins on 2026-02-04. Deletion events use top-level CloudWatch-flattened columns `['unknown.event']`, `['unknown.email']`, and `['unknown.timestamp']`, not assumed root `email`/`event` fields. The Rails worker and service can both log `user.deletion_started` before scrambling. The service logs `user.deletion_completed` with `user_id` but without email. Authority queries both events and joins them by the same Rails `user_id` in memory; IDs are never written to authority or receipts. The timestamp is a string and must parse strictly with a timezone. Missing email cannot authorize anyone's erasure; it is counted as `no_email`. This code lane has not queried production Axiom.
 
-Authority is **version 2**. Its strict contract is `scripts/erasure-cb-authority-contract.ts`; `scripts/fixtures/erasure-cb/authority.json` is a complete synthetic example, not custody approval.
+Axiom-only authority remains **version 2**, byte-for-byte unchanged. Mixed Axiom/custody authority is **version 3**. Both strict contracts live in `scripts/erasure-cb-authority-contract.ts`; `scripts/fixtures/erasure-cb/authority.json` remains the complete synthetic v2 example, not custody approval.
 
 - The root contains `version`, `approval`, `receipt` and `records`.
 - Authority and external receipt files use one exact canonical wire form: UTF-8 without a BOM; recursively ascending ASCII object keys; preserved array order; two-space JSON indentation; a colon followed by one space; commas followed by a newline between entries; no trailing commas; empty arrays/objects as `[]`/`{}`; and exactly one trailing LF. Non-empty containers put each entry on its own indented line. Strings use standard JSON escaping; all strings in the validated authority schema are ASCII. Node and Ruby must produce identical bytes. Node sealing, Ruby bootstrap/direct export and the receipt requery reader compare the original file bytes to this serialization after parsing/validation. Duplicate members, reordered keys, extra whitespace and alternate spellings refuse rather than being silently normalized. Generators write this form directly. Regenerate old noncanonical v2 files; do not hand-edit custody bytes. The separate compact fixed-order query-descriptor hash format is unchanged. Legacy v1 authority retains its explicit refusal code before canonical checking.
@@ -150,6 +150,90 @@ pnpm erasure:cb:authority \
 ```
 
 Set `CANDIDATE_SHA` from the reviewed exact candidate bytes. The second command must succeed with the same authority SHA; changed APL/range/candidates/authority refuses. The unsigned receipt contains version, dataset, APL/count APL, bounds, query/candidate/file SHA commitments, row count, `no_email` (starts only), matched-start count, authority-record count and aggregate hold-reason counts. Keep these receipts and authority files private. `AUTHORITY_SHA` is the verified authority file SHA used below. No traceable event means safe holds; 113 matches is not a promised delete count.
+
+### Custody erase receipts as a second authority source
+
+Some operator erasures have no Axiom deletion events. Lockjaw can supply a second, HMAC-keyed source in the **same** authority file. Use the same private run directory, custody review and external signed receipt binding, exact file pins, encryption and fresh Rails read as above. The JSON source label and SHA do not authenticate an operator or independently prove an erasure. This adds no issuer/signature scheme and bypasses none of the existing custody gates.
+
+The strict custody input format is version 1 with a `records` array. No email, raw user ID, arbitrary flag or free-form source description is accepted. Every field below is required, including nullable `completedAt` and the possibly empty `timeEvidence` array:
+
+```ts
+{
+  version: 1,
+  records: [{
+    hmac: "64 lowercase hex characters",
+    source: "custody-erase-receipt",
+    erasedAt: "canonical millisecond UTC boundary",
+    completedAt: "canonical millisecond UTC scramble completion, or null",
+    checksCompletedAt: "canonical millisecond UTC later clean-check time",
+    completionBasis: "emitted-completion | run-start-lower-bound | readback-upper-bound",
+    timeEvidence: [{
+      source: "issued-command | cloudtrail-execute-command",
+      recordedAt: "canonical millisecond UTC evidence timestamp",
+      receiptSha256: "SHA-256 of the exact source evidence bytes",
+    }],
+    postErase: {
+      email_scrambled: true,
+      name_clear: true,
+      cannot_contact: true,
+      contacts_scrambled: true,
+      optouts_hashed: true,
+    },
+    phaseBClean: true,
+    customerIoClean: true,
+    receiptSha256: "SHA-256 of the canonical record excluding this field",
+  }],
+}
+```
+
+The format block describes allowed alternatives, not literal timestamp/hash values. Missing/unknown fields, any non-true post flag or clean marker, duplicate HMACs, changed file pins, noncanonical bytes, invalid record hashes, and records outside the candidate handoff refuse. `cannot_contact` is the explicit adapter of the script readback's `can_contact === false`; never copy or accept arbitrary booleans from its raw output. The other four flags retain the operator readback's exact names. Phase B and Customer.io checks are later separate operations: `checksCompletedAt` is their later verified per-subject clean readback, not an invented scramble time.
+
+- **Emitted completion:** `completionBasis` is `emitted-completion`; `erasedAt` equals a non-null `completedAt`, and `timeEvidence` is empty. This is the forward producer's per-subject time after `DeleteUserService` returns and post flags pass.
+- **Conservative lower bound:** `run-start-lower-bound` requires one `issued-command` evidence item and optionally one `cloudtrail-execute-command` item. `erasedAt` must equal the **earliest recorded time minus `CUSTODY_EVIDENCE_CLOCK_SKEW_MS` (60,000 ms)**. This moves the “deleted no earlier than” boundary one full allowed skew earlier; a producer clock up to 60 seconds fast must not hide a real return between true erasure and its fast timestamp. CloudTrail remains allowed as corroboration and participates in the minimum; neither source is restricted. The issued command must precede that subject's erase call. Its evidence SHA hashes the exact transcript JSONL tool-call line bytes, without the trailing newline. CloudTrail evidence SHA hashes the exact returned `CloudTrailEvent` JSON string bytes; select the earliest matching execution event. `completedAt` may be null when no historical completion time was recorded. If known, it cannot precede the bound. Activity between the bound and actual erase remains visible as post-bound activity and holds the subject; this is the safe direction.
+- **Readback upper bound:** `readback-upper-bound` is represented but supplies **no authority record**. The subject holds as `CUSTODY_ERASURE_TIME_UNPROVEN`. A later bound could hide a return between real erasure and readback; never substitute it for a deletion boundary.
+
+All recorded times use the same strict canonical UTC form as v2. The clean-check time must follow the known completion or lower bound and fall before the fixed query end. Every individual evidence timestamp must be at or before the known `completedAt` (or `checksCompletedAt` when exact historical completion is unknown), strictly before the fixed query end, and no later than validator time plus `CUSTODY_EVIDENCE_CLOCK_SKEW_MS` (60,000 ms in both Node and Ruby). Checking only the earliest time would let a future issued-command item hide behind an earlier CloudTrail item; both validators check every item. Record SHA covers `canonicalAuthorityBytes` of the full record excluding only its own `receiptSha256`; nested evidence hashes remain. Input-file SHA covers its exact canonical version-1 bytes. These are commitments to independently reviewed custody evidence, not a way to manufacture successful clean checks.
+
+Each authority operation captures one validation instant, which is passed to every nested Node validator. Explicit schema factories accept that instant; default schemas capture it afresh for each parse, never at module load or first use. The Ruby ECS bootstrap passes the same instant into task-input validation and post-boot exporter revalidation. Ruby parses complete timestamps without consulting the clock for timezone defaults and compares integer/rational epoch milliseconds, not floats. The same fixed-instant boundary tests cover exactly 60,000 ms and 60,001 ms in Node and Ruby.
+
+This shared instant is **authority validation only**. CB plan/apply's live backup, source, lock, HTTP and round-trip expiry/deadline checks keep reading the real clock. Freezing those checks across an apply could accept an expired condition. Source capture-completion timestamps also retain their live-clock meaning.
+
+Previously issued lower-bound receipts with unadjusted `erasedAt = min(recordedAt)` now refuse. Custody must recompute the conservative boundary, record hash, file commitment and reviewed downstream pins; validators never silently rewrite signed/reviewed input bytes.
+
+HMAC uses the existing suppression key (`egghead::erasure_suppression_hmac_key` in custody), SHA-256, lowercase hex, and shared normalization. Match the deployed primary `ERASURE_SUPPRESSION_HMAC_KEY`; conflicting legacy `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY` refuses. Strip Ruby ASCII whitespace/NUL at the ends, then lowercase per code point; keep plus tags. Use the shared helper or Ruby `normalize_email`/`hash_email` and check `normalization-vectors.json`. Do not use JavaScript Unicode `trim` or change key bytes.
+
+Supply both pinned arguments on **both** the initial collection and same-query requery:
+
+```sh
+pnpm erasure:cb:authority \
+  --candidate-file "$PRIVATE_RUN/prepare.json.candidates.json" --candidate-sha "$CANDIDATE_SHA" \
+  --end "$FIXED_QUERY_END_UTC" \
+  --custody-file "$PRIVATE_RUN/custody.json" --custody-sha "$CUSTODY_SHA" \
+  --out "$PRIVATE_RUN/authority.json" --receipt-out "$PRIVATE_RUN/authority.receipt.json"
+```
+
+For requery add `--verify-receipt` and use new output paths as in the v2 example. The same-query requery recomputes v3 resolution, source/basis counts and all SHA commitments. Without custody arguments, the existing v2 bytes and command behavior are unchanged.
+
+The canonical v3 authority has `version`, `approval`, `receipt`, `records`, and `sources`. `sources.axiom` is the original complete canonical v2 authority; `sources.custody` is the pinned custody input. `records` contains **one resolved record per HMAC**, never one record per source. Both Node and Ruby independently reconstruct resolution from those retained sources before accepting the file. The embedded receipt retains the original query descriptor and Axiom event counts, switches to policy `completed-deletion-or-custody-v3`, adds `custodySha256`, and records:
+
+```ts
+{
+  authorityRecords: "resolved count",
+  authoritySources: { axiomCompletedDeletionStart: "count", custodyEraseReceipt: "count" },
+  custodyTimeBases: { emittedCompletion: "count", runStartLowerBound: "count" },
+  held: {
+    AUTHORITY_SOURCE_CONFLICT: "count",
+    CUSTODY_ERASURE_TIME_UNPROVEN: "count",
+    ERASURE_TIME_UNKNOWN: "count",
+  },
+}
+```
+
+The external receipt adds the final authority SHA exactly as before. Original Axiom hold reasons remain in `sources.axiom.receipt.held`; v3 top-level holds count the final unresolved candidates. Accepted source counts sum to resolved records; accepted custody basis counts sum to accepted custody records. Conflicted subjects have no resolved record and therefore retain the existing downstream unknown-time hold.
+
+For two emitted completion sources, absolute completion-time difference over **1,000 ms** holds as `AUTHORITY_SOURCE_CONFLICT`. A corroborated custody lower bound may precede the Axiom start by any amount; only a bound more than 1,000 ms **after** that start contradicts it and holds. Agreement always preserves the earlier activity boundary, never advances it. A readback upper bound always holds, even with another source present. The actual timestamp, not the later clean-check time, participates in conflict comparison.
+
+Only authority supplies the boundary. Activity, returns, paid checks, hold resolution, source/schema pins, writer locking, delete set, recount and the fresh Rails read before apply remain unchanged. No historical time is inferred from an output file's modification time.
 
 The approved ECS bootstrap fetches the private pinned bundle, checks its SHA before loading code, and restores the exact candidate and authority files in a temporary mode-0700 directory, verifies both original file SHAs, and supplies `ERASURE_CANDIDATE_FILE`, `ERASURE_DATE_AUTHORITY_FILE`, `ERASURE_DATE_AUTHORITY_SHA256` and a new `ERASURE_RAILS_EVIDENCE_OUT` internally. Production Rails uses `ERASURE_SUPPRESSION_HMAC_KEY` from its already deployed secret environment. `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY` is legacy fallback only; if both names are set and differ, the exporter refuses before reading models. Neither name's bytes are trimmed or changed.
 

@@ -29,6 +29,7 @@ export function buildTaskBundle(input: {
   candidateBytes: string;
   authorityBytes: string;
   sources: readonly [string, string, string];
+  validationNowMs?: number;
 }) {
   const revision = z
     .string()

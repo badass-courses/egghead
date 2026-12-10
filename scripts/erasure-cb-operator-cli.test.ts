@@ -11,6 +11,8 @@ import { gunzipSync } from "node:zlib";
 import { z } from "zod";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { transportSha } from "./erasure-cb-transport";
+import { parseCompletedAuthority } from "./erasure-cb-authority-contract";
+import { fixtureCustodyRecord, fixtureCustodyBytes } from "./fixtures/erasure-cb/custody-authority";
 
 const run = promisify(execFile);
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -153,6 +155,64 @@ void test("documented pnpm authority, reviewed-source bundle, overrides and decr
     httpEnv,
   );
   assert.equal(await readFile(path.join(dir, "requery.json"), "utf8"), authorityBytes);
+  const custodyFile = path.join(dir, "custody.json");
+  const custodyBytes = fixtureCustodyBytes([
+    fixtureCustodyRecord(await suppressionHmac("fixture@example.invalid", key)),
+  ]);
+  await writeFile(custodyFile, custodyBytes);
+  const emptyRows = path.join(dir, "empty-axiom.json");
+  await writeFile(emptyRows, "[]");
+  const mixedEnv = { ...httpEnv, ERASURE_AUTHORITY_FIXTURE: emptyRows };
+  const mixedArgs = [
+    ...authorityArgs,
+    "--custody-file",
+    custodyFile,
+    "--custody-sha",
+    transportSha(custodyBytes),
+  ];
+  const mixedOutput = path.join(dir, "mixed.json"),
+    mixedReceipt = path.join(dir, "mixed.receipt.json");
+  const mixed = await pnpm(
+    "erasure:cb:authority",
+    [...mixedArgs, "--out", mixedOutput, "--receipt-out", mixedReceipt],
+    mixedEnv,
+  );
+  assert.match(mixed.stdout, /custodyEraseReceipt/);
+  const mixedBytes = await readFile(mixedOutput, "utf8");
+  const mixedAuthority = parseCompletedAuthority(mixedBytes);
+  assert.ok(mixedAuthority.version === 3);
+  assert.equal(mixedAuthority.records[0]?.source, "custody-erase-receipt");
+  assert.equal(mixedAuthority.receipt.authoritySources.custodyEraseReceipt, 1);
+  await pnpm(
+    "erasure:cb:authority",
+    [
+      ...mixedArgs,
+      "--verify-receipt",
+      mixedReceipt,
+      "--out",
+      path.join(dir, "mixed-requery.json"),
+      "--receipt-out",
+      path.join(dir, "mixed-requery.receipt.json"),
+    ],
+    mixedEnv,
+  );
+  assert.equal(await readFile(path.join(dir, "mixed-requery.json"), "utf8"), mixedBytes);
+  await assert.rejects(
+    pnpm(
+      "erasure:cb:authority",
+      [
+        ...authorityArgs,
+        "--custody-file",
+        custodyFile,
+        "--out",
+        path.join(dir, "unpinned.json"),
+        "--receipt-out",
+        path.join(dir, "unpinned.receipt.json"),
+      ],
+      mixedEnv,
+    ),
+    /CUSTODY_RECEIPT_PIN_REQUIRED/,
+  );
   await assert.rejects(
     pnpm(
       "erasure:cb:authority",
