@@ -72,14 +72,16 @@ Source attestation JSON, mode 0600 in a private directory:
 
 `credentialBinding` is the exported `keyed(connectionUrl, suppressionKey)` calculation, done in custody memory without printing either value. It binds the exact credential-bearing URL, not just its host. For `.psdb.cloud`, `connect()` requires `rejectUnauthorized: true`, `verifyIdentity: true` and minimum `TLSv1.2`: both the CA chain and intended hostname must verify before credentials are trusted to that connection. Factory tests assert this exact policy for reader and writer modes; they do not claim a live TLS handshake. The role, branch and credential ID are Lockjaw's control-plane-verified facts. The script does not query PlanetScale's control plane or treat an environment label as authentication. An attestation is at most one hour old, unexpired, and pinned by its file SHA. Dry run requires `reader` and the connection issues `SET SESSION TRANSACTION READ ONLY` before inventory/discovery, even if fixture grants could write; failure to set it stops the read. Apply requires a separately minted `readwriter` attestation and does not set read-only mode.
 
-Choose a fresh absolute `PRIVATE_RUN` path in Lockjaw's approved private storage. Create it **once, before the preparatory read**, then populate `reader.json` and inject the leased environment described above. Do not use the repository, a shared directory or a public artifact store. These are Bash snippets; `set -C` prevents shell redirects from overwriting existing captures.
+Choose a fresh absolute `PRIVATE_RUN` path in Lockjaw's approved private storage. Create it **once, before the preparatory read** (or reuse the mode-0700 folder already made for this run's recipient keypair), then populate `reader.json` and inject the leased environment described above. Do not use the repository, a shared directory or a public artifact store. These are Bash snippets; `set -C` prevents shell redirects from overwriting existing captures.
 
 ```sh
 : "${PRIVATE_RUN:?Set a new absolute private custody directory}"
 case "$PRIVATE_RUN" in /*) ;; *) printf 'PRIVATE_RUN must be absolute\n' >&2; exit 1 ;; esac
 umask 077
 set -C
-mkdir -m 700 -- "$PRIVATE_RUN" || exit 1
+set -e
+if [ ! -e "$PRIVATE_RUN" ]; then mkdir -m 700 -- "$PRIVATE_RUN" || exit 1; fi
+node -e 'const s=require("node:fs").lstatSync(process.argv[1]);if(!s.isDirectory()||(s.mode&63)!==0||s.uid!==process.getuid())process.exit(1)' "$PRIVATE_RUN" || exit 1
 # Lockjaw supplies reader.json, its approved SHA and the leased environment here.
 prepare_status=0
 pnpm erasure:cb \
@@ -92,52 +94,153 @@ printf '%s\n' "$prepare_status" > "$PRIVATE_RUN/prepare.exit-code"
 
 This intentionally returns exit 2 (`SCHEMA_AND_RAILS_EVIDENCE_REQUIRED`). It creates a HMAC-only `<out>.candidates.json` and a fresh `<out>.live-schema.sql`. The latter comes from `SHOW CREATE TABLE`, with data-only auto-increment counters removed. **Lockjaw must compare it with the checked-in `apps/builder-egghead/test/fixtures/live-schema.sql` and have any schema drift reviewed.** Do not silently refresh the fixture in code. The second read takes the approved capture as `--schema-file` and refuses if the current schema differs. The approved receipt pins that schema again for apply.
 
-Always use new output paths. Existing files are never overwritten. Candidate handoffs contain full HMACs because Rails needs them; aggregate receipts use keyed prefixes. Both are private operator artifacts, not outward publications. Keep the sealed plan, Rails evidence, transport captures and handoff files only in Lockjaw's mode-0700 private run directory, with mode-0600 files. Do not upload them to tickets, Brain, logs, CI artifacts or a shared file store. After verified readback/recount establishes every commit outcome and any needed fresh remainder handoff exists, Lockjaw deletes these sensitive working artifacts and verifies their removal. Do not discard them while a commit remains uncertain. Retain aggregate receipts/journals, approval references and SHA commitments; backup retention remains its separate seven-day policy.
+Always use new output paths. Existing files are never overwritten. Candidate handoffs contain full HMACs because Rails needs them; aggregate receipts use keyed prefixes. Both are private operator artifacts, not outward publications. Keep the sealed plan, Rails evidence, transport captures and handoff files only in Lockjaw's mode-0700 private run directory, with mode-0600 files. Do not upload them to tickets, Brain, logs, CI artifacts or a shared file store. The sole reviewed transport exception below is a private S3 bundle containing public code and authenticated ciphertext input, with a short-lived GET URL and verified object deletion after the run. Never upload plaintext handoffs, authority data, shared keys or the recipient private key. After verified readback/recount establishes every commit outcome and any needed fresh remainder handoff exists, Lockjaw deletes these sensitive working artifacts and verifies their removal. Do not discard them while a commit remains uncertain. Retain aggregate receipts/journals, approval references and SHA commitments; backup retention remains its separate seven-day policy.
 
 ## Rails read and erasure-date authority
 
-The desk reports that Axiom `egghead-rails` retains `user.deletion_started` events from February 2026 onward. Those events contain the original email before scrambling. The desk/Lockjaw hashes in memory and emits only HMAC/time rows. This packet does not query Axiom.
+The desk confirmed Axiom dataset `egghead-rails` begins on 2026-02-04. Deletion events use top-level CloudWatch-flattened columns `['unknown.event']`, `['unknown.email']`, and `['unknown.timestamp']`, not assumed root `email`/`event` fields. The Rails worker and service can both log `user.deletion_started` before scrambling. The service logs `user.deletion_completed` with `user_id` but without email. Authority queries both events and joins them by the same Rails `user_id` in memory; IDs are never written to authority or receipts. The timestamp is a string and must parse strictly with a timezone. Missing email cannot authorize anyone's erasure; it is counted as `no_email`. This code lane has not queried production Axiom.
 
-The custody authority format is:
+Authority is **version 2**. Its strict contract is `scripts/erasure-cb-authority-contract.ts`; `scripts/fixtures/erasure-cb/authority.json` is a complete synthetic example, not custody approval.
 
-```json
-{
-  "version": 1,
-  "approval": "<custody review reference>",
-  "records": [
-    {
-      "hmac": "<64 lowercase hex characters>",
-      "erasedAt": "2026-06-01T12:34:56.000Z",
-      "source": "axiom-deletion-started"
-    }
-  ]
-}
+- The root contains `version`, `approval`, `receipt` and `records`.
+- Authority and external receipt files use one exact canonical wire form: UTF-8 without a BOM; recursively ascending ASCII object keys; preserved array order; two-space JSON indentation; a colon followed by one space; commas followed by a newline between entries; no trailing commas; empty arrays/objects as `[]`/`{}`; and exactly one trailing LF. Non-empty containers put each entry on its own indented line. Strings use standard JSON escaping; all strings in the validated authority schema are ASCII. Node and Ruby must produce identical bytes. Node sealing, Ruby bootstrap/direct export and the receipt requery reader compare the original file bytes to this serialization after parsing/validation. Duplicate members, reordered keys, extra whitespace and alternate spellings refuse rather than being silently normalized. Generators write this form directly. Regenerate old noncanonical v2 files; do not hand-edit custody bytes. The separate compact fixed-order query-descriptor hash format is unchanged. Legacy v1 authority retains its explicit refusal code before canonical checking.
+- Every record contains HMAC, canonical `erasedAt` and `completedAt`, and source `axiom-completed-deletion-start`. Completion must follow the start and precede the query end.
+- The embedded completion receipt is version 2 with policy `completed-deletion-start-v2`. It carries the exact dataset, pinned API host, both APL queries, start/end bounds, query-descriptor SHA, candidate-file SHA, row/start/record counts and hold counters. The separate receipt adds the authority-file SHA, avoiding a self-referential digest.
+- The Node task sealer, Ruby bootstrap before boot, and direct Ruby exporter validate this contract and its query/candidate bindings. A real v1 start-only file refuses with `AUTHORITY_V1_START_ONLY_REFUSED`; regenerate it through the collector. Adding a label or a completion-looking field to old bytes is not an upgrade.
+
+There is **no signature or invented issuer scheme**. `pnpm erasure:cb:authority` reads the exact preparatory candidate file and its SHA, queries Axiom with the custody token in `AXIOM_QUERY_TOKEN`, normalizes/HMACs start-event email in memory using the shared contract, selects only completed deletion episodes, sorts by HMAC and writes canonical version-2 authority bytes with the embedded completion receipt.
+
+The chosen date is the latest unambiguous completed episode's **start**, not its completion, so activity during deletion cannot be hidden by a later timestamp. Only starts with the same Rails user ID, canonical time and normalized email HMAC are duplicates. Different normalized emails at the same time remain distinct starts and force review. Completion duplicates deduplicate by user ID and time; an extra completion before a later start cannot complete that start. Omit the subject's authority record and increment its aggregate `held` reason when:
+
+- Different starts precede one completion. Do not guess that a worker/service double-start is one episode.
+- One HMAC maps to different Rails user IDs, or a start has no valid user ID.
+- No completed deletion can be matched.
+- The latest start has no completion. The collector has no CB activity input, so a possible return must hold.
+
+A completion must be strictly after its start and within the fixed query window; equal timestamps cannot prove ordering. Starts under other or scrubbed addresses for the same user also participate in ambiguity checks, so their completions cannot close an unrelated earlier start. A later retry without completion never advances the date.
+
+No tombstone-to-deletion-instance custody source exists in the current schema: its `createdAt` is a load time, not erasure evidence. This completed-episode rule is the owner-approved fallback, not proof of a tombstone instance binding. The subsequent CB dry read and custody review must still check every activity/sign-in signal after the chosen start; returned users must remain held, never erased.
+
+The collector never prints or persists raw query rows/emails/IDs. Starts without email increment `no_email`; completions need no email. Invalid/out-of-window timestamps refuse. Absence of an event means unknown time, never a synthesized date.
+
+The fixed start is `2026-02-04T00:00:00.000Z`. Choose an explicit UTC end once and retain it for the re-query; do not use a moving `now()` in APL. Exact APL for an example frozen end of `2026-12-02T18:00:00.000Z`:
+
+```apl
+['egghead-rails']
+| where _time >= datetime(2026-02-04T00:00:00.000Z) and _time < datetime(2026-12-02T18:00:00.000Z)
+| where ['unknown.event'] in ("user.deletion_started", "user.deletion_completed")
+| project _time, event_time = ['unknown.timestamp'], email = ['unknown.email'], event = ['unknown.event'], user_id = ['unknown.user_id']
+| order by _time asc
 ```
 
-One reviewed record per HMAC. Omit untraceable/expired events; absence means unknown time. Preserve the original event-to-person review in custody, not emails or raw user IDs in this artifact. Pin the exact file SHA. The authority file is signed via the Lockjaw custody receipt, which binds that SHA to the reviewed Axiom evidence and approval. The Ruby exporter checks source/shape/SHA, not that signature itself. Before handoff, Lockjaw verifies the receipt signature against its enrolled issuer and checks its exact authority SHA and reviewed source/approval binding; record the verification result, not merely the receipt's presence. Missing/failed signature verification stops handoff until custody resolves it. No source date is synthesized for older tombstones. Expect many safe holds: older events can be unavailable and scrambled Rails identities can be incomplete. The desk takes the actual group/blocker counts to Switchboard; 113 matches is not a promised delete count.
+The companion completeness query uses the identical dataset, time filter and event filter, replacing the final two lines with `| summarize row_count = count()`. The script records **both actual APL strings and exact start/end** in `authority.receipt.json`. It requests uncached tabular results, refuses partial/estimated data and requires returned row count to match the separate count query. Truncation is a refusal, not missing authority silently interpreted as zero. There is no hard-coded expected event count; missing-email and matching counts are measured on each read.
 
-After review, Lockjaw copies `scripts/rails-erasure-cb-evidence.rb` and its sibling `rails-erasure-cb-support.rb` together, then runs the exporter with `rails runner` in the approved Rails environment, with:
+After preparation, lease `AXIOM_QUERY_TOKEN` and the unchanged suppression key into the custody process. The API host is pinned to `api.axiom.co`; any different `AXIOM_API_HOST`, including the EU endpoint, refuses before HTTP. Node tools accept `ERASURE_SUPPRESSION_HMAC_KEY` or the existing prefixed name, rejecting different dual values. The CB CLI itself still needs `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY`. Use fresh output names for the verification read:
 
-- `ERASURE_CANDIDATE_FILE`: the exact first handoff.
-- `ERASURE_DATE_AUTHORITY_FILE` and `ERASURE_DATE_AUTHORITY_SHA256`.
-- `ERASURE_RAILS_EVIDENCE_OUT`: a new private output path.
-- The existing suppression HMAC key in environment.
+```sh
+FIXED_QUERY_END_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+pnpm erasure:cb:authority \
+  --candidate-file "$PRIVATE_RUN/prepare.json.candidates.json" --candidate-sha "$CANDIDATE_SHA" \
+  --end "$FIXED_QUERY_END_UTC" \
+  --out "$PRIVATE_RUN/authority.json" --receipt-out "$PRIVATE_RUN/authority.receipt.json"
+pnpm erasure:cb:authority \
+  --candidate-file "$PRIVATE_RUN/prepare.json.candidates.json" --candidate-sha "$CANDIDATE_SHA" \
+  --end "$FIXED_QUERY_END_UTC" --verify-receipt "$PRIVATE_RUN/authority.receipt.json" \
+  --out "$PRIVATE_RUN/authority.requery.json" --receipt-out "$PRIVATE_RUN/authority.requery.receipt.json"
+```
+
+Set `CANDIDATE_SHA` from the reviewed exact candidate bytes. The second command must succeed with the same authority SHA; changed APL/range/candidates/authority refuses. The unsigned receipt contains version, dataset, APL/count APL, bounds, query/candidate/file SHA commitments, row count, `no_email` (starts only), matched-start count, authority-record count and aggregate hold-reason counts. Keep these receipts and authority files private. `AUTHORITY_SHA` is the verified authority file SHA used below. No traceable event means safe holds; 113 matches is not a promised delete count.
+
+The approved ECS bootstrap fetches the private pinned bundle, checks its SHA before loading code, and restores the exact candidate and authority files in a temporary mode-0700 directory, verifies both original file SHAs, and supplies `ERASURE_CANDIDATE_FILE`, `ERASURE_DATE_AUTHORITY_FILE`, `ERASURE_DATE_AUTHORITY_SHA256` and a new `ERASURE_RAILS_EVIDENCE_OUT` internally. Production Rails uses `ERASURE_SUPPRESSION_HMAC_KEY` from its already deployed secret environment. `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY` is legacy fallback only; if both names are set and differ, the exporter refuses before reading models. Neither name's bytes are trimmed or changed.
 
 The script uses a read-only Postgres transaction and silences SQL logging for the read. It resolves users from current email HMACs and the original Mailkick identity association, never SQL email equality. It inspects `users.stripe_customer_id` **if that column exists**; the checked-in Rails schema has no such column. It also reads legacy subscriptions, owned accounts and their subscriptions, sellable purchases and gifts. It exports no emails, names or Rails user IDs. Customer/subscription lineage is inside an AES-GCM-encrypted evidence file, bound to the candidate-file SHA. Missing/ambiguous people or dates remain explicit. Gift/refund ambiguity is held conservatively, not treated as a proven refund. `Gift::Claim` assigns Gift.user to the recipient, so a gift does not certify that this person paid or came back. The exporter marks sellable purchases as self-initiated and gifts as not proved self-initiated; post-erasure purchases without checkout/intent evidence remain `PURCHASE_ORIGIN_UNRESOLVED` rather than an invented return.
 
-### Exact custody transport (not executed here)
+### Exact ECS custody transport (operator-only; not launched by this lane)
 
-The candidate file goes **in via non-TTY stdin**, not shell arguments or a public upload. Lockjaw prepares/reviews a private `rails-read-driver.rb` containing the exact approved bytes of `prepare.json.candidates.json`, the signed-receipt-verified authority JSON, exporter and sibling support module, with their SHA commitments. It contains **no key**. The driver creates a mode-0700 temporary directory in the one-off Rails context, writes those four files mode 0600, verifies the embedded SHA pins, sets the file-path variables above and loads the exporter. The existing dyno secret environment supplies the unchanged suppression key. Never use `heroku run -e` for it, print it, or embed it in the driver. If the key is not already available through the approved secret environment, stop for Lockjaw rather than changing app config here.
+Rails runs on ECS, **not Heroku**. Confirmed deployment shape: EC2 capacity provider, `awsvpc`, `awslogs`, image entrypoint `["/bin/bash", "-l", "-c"]`, working directory `/app/`. Therefore the command override is **one string**, not several argv elements. Use a one-off task, never exec into a serving task. At launch Lockjaw reads the current deployed web task definition/revision, existing capacity-provider strategy, subnets/security groups and log configuration through the approved AWS executor/profile. Save those metadata and the exact revision-qualified ARN in the private launch receipt; never use an unversioned family/latest guess, register a definition, change roles, or switch to Fargate. The existing SSM secrets attach unchanged. Never use `heroku run -e`, print a shared key, or put secret values in arguments.
 
-The reviewed driver redirects the exporter's aggregate output to stderr and emits only a uniquely framed `ERASURE_SEALED_BEGIN` / `ERASURE_SEALED_END` envelope to stdout after successful sealing. No plaintext evidence leaves Rails. The custody invocation is:
+Capture the current service and revision at launch. `APPROVED_CLUSTER`, `APPROVED_RAILS_WEB_SERVICE`, region and container name are custody-verified metadata, never guessed from this example. Copy its exact strategy/network into the named private JSON files; all captures inherit the private umask. If the deployed image/entrypoint differs from the reviewed `/app` login-bash shape, stop for review.
 
 ```sh
-heroku run --no-tty --app "$APPROVED_RAILS_APP" 'bundle exec rails runner -' \
-  < "$PRIVATE_RUN/rails-read-driver.rb" \
-  > "$PRIVATE_RUN/rails-return.txt" 2> "$PRIVATE_RUN/rails-read.log"
+aws --profile egghead --region "$APPROVED_AWS_REGION" ecs describe-services \
+  --cluster "$APPROVED_CLUSTER" --services "$APPROVED_RAILS_WEB_SERVICE" \
+  > "$PRIVATE_RUN/service-before.json"
+DEPLOYED_TASK_DEFINITION_ARN="$(node -e 'const r=require("node:fs").readFileSync(process.argv[1],"utf8");const v=JSON.parse(r);if(v.failures?.length||v.services?.length!==1||!/:\d+$/.test(v.services[0].taskDefinition))process.exit(1);process.stdout.write(v.services[0].taskDefinition)' "$PRIVATE_RUN/service-before.json")"
+aws --profile egghead --region "$APPROVED_AWS_REGION" ecs describe-task-definition \
+  --task-definition "$DEPLOYED_TASK_DEFINITION_ARN" > "$PRIVATE_RUN/task-definition-before.json"
+node --input-type=module - "$PRIVATE_RUN" <<'NODE'
+import fs from 'node:fs';
+const dir=process.argv[2];
+const service=JSON.parse(fs.readFileSync(dir+'/service-before.json','utf8')).services[0];
+if(!service.capacityProviderStrategy?.length||!service.networkConfiguration?.awsvpcConfiguration)throw new Error('EC2 strategy/network metadata required');
+fs.writeFileSync(dir+'/approved-capacity-providers.json',JSON.stringify(service.capacityProviderStrategy),{mode:0o600,flag:'wx'});
+fs.writeFileSync(dir+'/approved-awsvpc.json',JSON.stringify(service.networkConfiguration),{mode:0o600,flag:'wx'});
+NODE
 ```
 
-The sealed output comes **out through that captured stdout stream**. Lockjaw extracts the one framed JSON envelope to a new mode-0600 `rails.sealed`, preserving its original bytes, verifies its SHA against the exporter's aggregate receipt, authenticates/decrypts it with `openPlan(bytes, key, 'rails-evidence')` in custody memory and checks candidate/authority bindings. Reject missing/duplicate frames, unexpected output or failed authentication. Keep driver/return/log only in the private directory and dispose of them with the working evidence after verified recount. The driver and Heroku/app identity must be reviewed before this command; this packet neither implements a privileged uploader nor claims a live transport rehearsal.
+Lockjaw verifies the captured task definition requires EC2/awsvpc and the selected container uses awslogs, and records the image/entrypoint/working-directory check. These snapshots are operator evidence, not authentication just because a JSON field says approved.
+
+**Recipient keypair:** reuse the pair already created for this private run. Public key is RSA-3072 SubjectPublicKeyInfo PEM (`BEGIN PUBLIC KEY`); private key is PKCS#8 PEM, mode 0600, never outside `PRIVATE_RUN`. Set `RECIPIENT_PUBLIC_KEY`, `RECIPIENT_PRIVATE_KEY` and the approved exact public-file `RECIPIENT_PUBLIC_SHA` to those existing paths/pin. Do not regenerate/overwrite it. The task receives only `ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM`. RSA OAEP-SHA256/MGF1-SHA256 wraps a fresh random AES-256-GCM key; output AAD is `egghead-erasure-rails-transport-v1`, with recipient SPKI fingerprint and plaintext SHA. There is no outer HKDF. The encrypted incoming handoff uses the unchanged shared key with HKDF info `rails-task-input-v1`, separate from existing Rails evidence sealing. Public-file SHA and SPKI-DER fingerprint are different commitments and are named separately in the receipt.
+
+**Bundle:** the sources do not exist in the Rails image. The builder reads all three files from the reviewed merged commit, encrypts the exact candidate/authority bytes, and writes one private gzip bundle plus its receipt. It contains public source and ciphertext input only, no readable handoff or key. The source SHA must be on freshly fetched main. The failed inline-only experiment needed over 13 KiB at 113 subjects; do not truncate or split subjects, add a deploy, or bypass the 8192-byte guard.
+
+```sh
+pnpm erasure:cb:prepare-rails-task --mode bundle \
+  --revision "$REVIEWED_MERGED_SHA" \
+  --public-key "$RECIPIENT_PUBLIC_KEY" --recipient-sha "$RECIPIENT_PUBLIC_SHA" \
+  --candidates "$PRIVATE_RUN/prepare.json.candidates.json" --candidate-sha "$CANDIDATE_SHA" \
+  --authority "$PRIVATE_RUN/authority.json" --authority-sha "$AUTHORITY_SHA" \
+  --out "$PRIVATE_RUN/rails-task.bundle.gz"
+```
+
+Set `BUNDLE_SHA` from the resulting `rails-task.bundle.gz.receipt.json`, retaining its input/source/recipient commitments. Lockjaw verifies an existing private bucket in the egghead AWS account, with public access blocked and the account/owner checked. Choose a random run-specific object key, never an email/ID/HMAC. Confirm **the task network**, not merely the operator's host, can reach this S3 HTTPS endpoint through the approved route; record a read-only probe if needed before launch. Do not weaken TLS or silently change networks. Upload only this bundle. Generate the presigned GET immediately before launch, expiry at most 900 seconds; keep its bearer URL in a private file, never mail, command arguments, CI artifacts or a public document.
+
+```sh
+aws --profile egghead --region "$APPROVED_AWS_REGION" s3api put-object \
+  --bucket "$APPROVED_BUNDLE_BUCKET" --key "$BUNDLE_OBJECT_KEY" \
+  --expected-bucket-owner "$APPROVED_AWS_ACCOUNT_ID" \
+  --body "$PRIVATE_RUN/rails-task.bundle.gz" > "$PRIVATE_RUN/bundle-upload.json"
+aws --profile egghead --region "$APPROVED_AWS_REGION" s3 presign \
+  "s3://$APPROVED_BUNDLE_BUCKET/$BUNDLE_OBJECT_KEY" --expires-in 900 \
+  > "$PRIVATE_RUN/bundle.url"
+pnpm erasure:cb:prepare-rails-task --mode overrides \
+  --container "$APPROVED_RAILS_CONTAINER" \
+  --bundle "$PRIVATE_RUN/rails-task.bundle.gz" --bundle-sha "$BUNDLE_SHA" \
+  --bundle-url-file "$PRIVATE_RUN/bundle.url" \
+  --public-key "$RECIPIENT_PUBLIC_KEY" --recipient-sha "$RECIPIENT_PUBLIC_SHA" \
+  --out "$PRIVATE_RUN/rails-task-overrides.json"
+```
+
+Task overrides also force `HONEYBADGER_REPORT_DATA=false` and `SCOUT_MONITOR=false`, so this read does not send model data to those monitoring paths. The whole overrides JSON still must fit **8192 bytes**, including the one-string command, expiring URL and public key. Oversize/invalid/expired URL refuses before writing a launch artifact, with required/limit bytes on oversize. The inline bootstrap enforces HTTPS certificate/hostname checks and TLS 1.2, rejects redirects/fetch errors, checks the bundle SHA **pinned in the command** before parsing/loading code, and verifies source-file hashes. Only then can it access the shared key, authenticate the input and read models. It suppresses raw boot/model output before Rails loads, forces read-only PG defaults before boot plus the existing read-only transaction, and writes only one base64 recipient-envelope line to saved stdout. Other failures emit fixed non-subject error codes to stderr. No plaintext evidence goes to CloudWatch.
+
+The following private JSON files are exact snapshots reviewed from the running service: `approved-capacity-providers.json` is its capacity-provider strategy array; `approved-awsvpc.json` contains its `awsvpcConfiguration` with the same subnets/security groups and disabled public IP. Use the deployed revision-qualified task definition, not a new definition. A stable run-specific client token makes an identical retry identifiable; do not change parameters and relaunch blindly.
+
+```sh
+aws --profile egghead --region "$APPROVED_AWS_REGION" ecs run-task \
+  --cluster "$APPROVED_CLUSTER" --task-definition "$DEPLOYED_TASK_DEFINITION_ARN" \
+  --capacity-provider-strategy "file://$PRIVATE_RUN/approved-capacity-providers.json" \
+  --network-configuration "file://$PRIVATE_RUN/approved-awsvpc.json" \
+  --overrides "file://$PRIVATE_RUN/rails-task-overrides.json" \
+  --client-token "$CUSTODY_TASK_CLIENT_TOKEN" --count 1 > "$PRIVATE_RUN/task-start.json"
+```
+
+Lockjaw verifies no placement failures, waits for that exact one-off task to stop, and captures its revision/container exit code and exact task log stream. A failed/missing exit code is not success. Fetch **only that task's stream** with the CLI's normal pagination enabled; never sample just the first event or collect serving-task logs. Late/missing/truncated logs mean preserve state and retrieve the existing task's complete stream, not relaunch the export to manufacture a green result.
+
+```sh
+aws --profile egghead --region "$APPROVED_AWS_REGION" ecs wait tasks-stopped \
+  --cluster "$APPROVED_CLUSTER" --tasks "$TASK_ARN"
+aws --profile egghead --region "$APPROVED_AWS_REGION" ecs describe-tasks \
+  --cluster "$APPROVED_CLUSTER" --tasks "$TASK_ARN" > "$PRIVATE_RUN/task-complete.json"
+aws --profile egghead --region "$APPROVED_AWS_REGION" logs filter-log-events \
+  --log-group-name "$APPROVED_TASK_LOG_GROUP" --log-stream-names "$EXACT_TASK_LOG_STREAM" \
+  --output json > "$PRIVATE_RUN/task-stdout.json"
+pnpm erasure:cb:decrypt-rails --capture "$PRIVATE_RUN/task-stdout.json" \
+  --private-key "$RECIPIENT_PRIVATE_KEY" --out "$PRIVATE_RUN/rails.sealed"
+```
+
+After successful task exit and authenticated local decryption, retain the printed `RAILS_EVIDENCE_SHA`. The decrypt helper verifies OAEP/GCM, the recipient fingerprint and the SHA of the restored **inner sealed bytes**, then writes exclusively mode 0600; it never prints facts. Authenticate the inner Rails evidence with the existing key and check candidate/authority bindings before the CB dry read (the CLI enforces these too). The capture selector ignores profile/bundler noise and selects exactly one line that structurally decodes as a transport envelope; decryption then authenticates it. Zero or multiple candidate lines refuse, even identical duplicates. It never joins messages or fragments to manufacture an envelope. Incomplete output or bad authentication refuses, not partial evidence.
+
+The private upload receipt records bucket, object key, account/region, bundle SHA, upload time, VersionId if returned, URL expiry and capture references. Never substitute a fresh key/bucket during cleanup. After the run, delete **only the uploaded object/version from this run**, and record deletion in that receipt. If `bundle-upload.json` has a VersionId, delete that exact version; a delete marker alone does not erase a versioned object. Verify the named object/version is gone; access errors are not proof of absence. Preserve ciphertext/log receipts and local sensitive artifacts until verified readback/recount, then verify their disposal, including the recipient private key. Keep only aggregates, references and SHA commitments. No public URL or subject data goes in mail.
 
 ### Rails compatibility before custody
 
@@ -153,15 +256,15 @@ This Ruby read has not been executed against production in this packet. Schema d
 
 Custody inputs, by exact name:
 
-| Input                                                | What Lockjaw supplies/verifies                                                                                                                                                                                                                                 |
-| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ERASURE_CB_DATABASE_URL`                            | Branch-scoped reader URL leased from `egghead-cb::live_reader_url`; actual grants, TLS certificate chain/hostname and API-pinned branch/credential identity verified. No writer/admin/app credential.                                                          |
-| `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY`               | The unchanged existing suppression key, leased into environment. Never an argument or a printed value.                                                                                                                                                         |
-| `ERASURE_STRIPE_READ_KEY`                            | `egghead::stripe_read_key`, leased into environment after verifying read-only grants. Stripe calls are GET-only.                                                                                                                                               |
-| `$PRIVATE_RUN/reader.json` and `READER_PROOF_SHA`    | Lockjaw's fresh reader attestation and its independently approved exact-byte SHA-256. Binding must match this URL/key; verified within one hour and still unexpired. Renew the custody attestation if preparation consumed its lifetime.                       |
-| `$PRIVATE_RUN/approved-live-schema.sql`              | The reviewed bytes of `prepare.json.live-schema.sql`, compared against the checked-in schema. No silent fixture refresh or DDL. There is no separate `--schema-sha` flag.                                                                                      |
-| `$PRIVATE_RUN/rails.sealed` and `RAILS_EVIDENCE_SHA` | Authenticated Rails evidence, no more than 24 hours old for dry run, bound to the exact `prepare.json.candidates.json` SHA and immutable authority SHA. The pin comes from verified custody/exporter evidence, not blind approval of whatever file is present. |
-| Authority and transport custody records              | The reviewed Axiom authority file, its signed SHA-binding receipt/signature verification, approved Rails driver and framed-return checks described above. They are upstream evidence, not extra CB CLI flags.                                                  |
+| Input                                                | What Lockjaw supplies/verifies                                                                                                                                                                                                                                                                   |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ERASURE_CB_DATABASE_URL`                            | Branch-scoped reader URL leased from `egghead-cb::live_reader_url`; actual grants, TLS certificate chain/hostname and API-pinned branch/credential identity verified. No writer/admin/app credential.                                                                                            |
+| `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY`               | The unchanged existing suppression key, leased into environment. Never an argument or a printed value.                                                                                                                                                                                           |
+| `ERASURE_STRIPE_READ_KEY`                            | `egghead::stripe_read_key`, leased into environment after verifying read-only grants. Stripe calls are GET-only.                                                                                                                                                                                 |
+| `$PRIVATE_RUN/reader.json` and `READER_PROOF_SHA`    | Lockjaw's fresh reader attestation and its independently approved exact-byte SHA-256. Binding must match this URL/key; verified within one hour and still unexpired. Renew the custody attestation if preparation consumed its lifetime.                                                         |
+| `$PRIVATE_RUN/approved-live-schema.sql`              | The reviewed bytes of `prepare.json.live-schema.sql`, compared against the checked-in schema. No silent fixture refresh or DDL. There is no separate `--schema-sha` flag.                                                                                                                        |
+| `$PRIVATE_RUN/rails.sealed` and `RAILS_EVIDENCE_SHA` | Authenticated Rails evidence, no more than 24 hours old for dry run, bound to the exact `prepare.json.candidates.json` SHA and immutable authority SHA. The pin comes from verified custody/exporter evidence, not blind approval of whatever file is present.                                   |
+| Authority and transport custody records              | The reproducible Axiom authority/receipt and successful same-query SHA verification, approved private S3 bundle/upload/deletion records, deployed ECS revision/network metadata and authenticated recipient-envelope checks described above. They are upstream evidence, not extra CB CLI flags. |
 
 No secret values belong in a shell command, log, ticket or this runbook. Set the two SHA variables from verified custody pins, not from unreviewed replacement files. Supply all three leased environment variables even for preparation; the entry point requires them before it reaches discovery.
 
@@ -266,8 +369,8 @@ The inspected payout source `scripts/egghead-source.sql:26-28,55-99,107-116` emi
 
 ```sh
 EGGHEAD_ERASURE_OPERATOR=Lockjaw pnpm erasure:cb --apply \
-  --sentinel-guard-live <full-PR-110-merge-sha> \
-  --grant-writer-paused <Lockjaw-env-readback-id> \
+  --sentinel-guard-live "<full-PR-110-merge-sha>" \
+  --grant-writer-paused "<Lockjaw-env-readback-id>" \
   --source-proof "$PRIVATE_RUN/writer.json" --source-sha "$WRITER_PROOF_SHA" \
   --schema-file "$PRIVATE_RUN/approved-live-schema.sql" \
   --rails-evidence "$PRIVATE_RUN/fresh-rails.sealed" --rails-sha "$FRESH_RAILS_EVIDENCE_SHA" \
@@ -303,10 +406,10 @@ After acknowledged commits and a slow per-user readback, the journal records `re
 With a fresh read-only source proof, rerun **only checks**, not the old apply:
 
 ```sh
-pnpm erasure:cb --readback-only <apply.jsonl.readback-sealed> \
-  --readback-sha <exact-file-sha> \
-  --source-proof <fresh-reader.json> --source-sha <reader-file-sha> \
-  --out <new-readback.jsonl>
+pnpm erasure:cb --readback-only "<apply.jsonl.readback-sealed>" \
+  --readback-sha "<exact-file-sha>" \
+  --source-proof "<fresh-reader.json>" --source-sha "<reader-file-sha>" \
+  --out "<new-readback.jsonl>"
 ```
 
 The version-2 authenticated readback plan binds source/schema, original receipt SHA, prior guard/pause evidence and a captured journal. Resume validates that its approved subjects and commit acknowledgments account for the exact saved deleted set. It computes `remainingDeleteUsers` from those journal events, not a hard-coded zero. Deferred, retry-held and vanished approved subjects without a commit acknowledgment still count. They produce `readback_incomplete`, exit 2 (or fault exit 4), no `clean_readback`, no cleanup permission and no destruction date, even if all completed deletes verify cleanly. Resume verifies deleted-key absence, current full email/user-ID rediscovery and unchanged held data. Budget expiry stays pending; drift refuses. This path opens read-only, has no mutation calls, does not retry deferred deletes, and cannot resolve an uncertain COMMIT. Successful resumed DB readback records `heldBillingChecked:false`; it does not invent a new Stripe proof. Deferred/rolled-back subjects need a fresh dry plan and specific authorization to delete. A new full data-discovery pass can still exhaust a global source/scan window; per-user holding does not certify a partial global census.
@@ -320,7 +423,7 @@ A native 500-progress-row user now passes the default cap and actual apply; low 
 - **Paging/query plans (Q2.3):** native fixtures are not Vitess proof. Lockjaw measures first/middle/later keyset pages, examined rows versus returned rows, range/index use (including composite row-constructor predicates), per-target lock cost and complete scan time on the actual read-only dry run. Record findings and lower the row cap/stop for a revised plan if the assumptions fail; no production-scale paging performance is claimed here.
 - **Outside this scanner (Q2.10):** unprefixed tables other than the six named owned writer tables, opaque/hashed view identities, Redis/outboxes, Typesense and analytics are not certified by CB clean readback. The desk assigns their coverage to the Rails erasure path and suppression owner. Obtain their own coverage/unlink receipts; do not interpret this app-scoped receipt as proof of those stores. The existing suppress → drain → outbox purge → view unlink dependency still belongs to those owners.
 - **Quiescence (Q2.11):** owners stop/drain writers and DDL externally and verify that state. Preflight counts/row locks cannot prevent inserts after a snapshot. Any loss of quiet invalidates the execution assumptions; no automatic pause/restart mechanism was added here.
-- **Custody authenticity/transport (Q1.6/Q1.7):** a JSON `role`, `verifiedBy` or environment operator label is not authentication. Lockjaw independently verifies the actual credential grants/branch, TLS, backup/restore/readback existence and binding, and the signed source authority. Lockjaw also prepares and verifies the documented private stdin/stdout transport during the dry-run rehearsal. These have not been performed by this code lane; file SHA checks alone do not prove them.
+- **Custody authenticity/transport (Q1.6/Q1.7):** a JSON `role`, `verifiedBy` or environment operator label is not authentication. Lockjaw independently verifies the actual credential grants/branch, TLS, backup/restore/readback existence and binding, and the re-query-verified source authority. Lockjaw also prepares and verifies the documented encrypted private-bundle/ECS transport during the dry-run rehearsal. These have not been performed by this code lane; file SHA checks alone do not prove them.
 - **Shared runtime guard (Q2.7):** Gratis owns PR 110's sentinel checkout/webhook/grant integration. The desk allows this lane's verified local import of `11abd4e` while PR 110 is still in review. At landing, **whichever PR merges second** merges main without rewriting history and proves an empty diff for `packages/core/src/erasure-sentinel.ts`, its test and `packages/core/package.json`. The desk enforces this; do not wait for PR 110 merely to report the code packet. No runtime guard implementation belongs to this erasure lane.
 
 ## Verification and boundaries

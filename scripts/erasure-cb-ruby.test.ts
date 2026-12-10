@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
+import { decryptTransport } from "./erasure-cb-transport";
 import { test } from "node:test";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -14,8 +16,37 @@ import { sha } from "./erasure-cb-model";
 import { sequence } from "./erasure-cb-sequence";
 
 const run = promisify(execFile);
+const recipient = generateKeyPairSync("rsa", {
+  modulusLength: 3072,
+  publicKeyEncoding: { type: "spki", format: "pem" },
+  privateKeyEncoding: { type: "pkcs8", format: "pem" },
+});
 const root = new URL("./fixtures/erasure-cb/", import.meta.url);
 const file = (name: string) => fileURLToPath(new URL(name, root));
+void test("Ruby production key, legacy fallback, equality and conflict refusal", async () => {
+  const synthetic = "synthetic-env-resolution-key";
+  await sequence(
+    [
+      { ERASURE_SUPPRESSION_HMAC_KEY: synthetic, EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: undefined },
+      { ERASURE_SUPPRESSION_HMAC_KEY: undefined, EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: synthetic },
+      { ERASURE_SUPPRESSION_HMAC_KEY: synthetic, EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: synthetic },
+    ],
+    async (names) => {
+      const result = await run(
+        "ruby",
+        [
+          "-r",
+          fileURLToPath(new URL("rails-erasure-cb-support.rb", import.meta.url)),
+          "-e",
+          "puts Digest::SHA256.hexdigest(ErasureCbSupport.suppression_key)",
+        ],
+        { env: { ...process.env, ...names } },
+      );
+      assert.equal(result.stdout.trim(), sha(synthetic));
+      assert.equal(result.stderr, "");
+    },
+  );
+});
 const vectorsSchema = z.object({
   key: z.string(),
   cases: z.array(z.object({ input: z.string(), normalized: z.string(), hmac: z.string() })),
@@ -47,7 +78,9 @@ void test("actual Ruby exporter runs read-only model fixture and Node opens its 
   const dir = await mkdtemp(path.join(process.env["TMPDIR"] ?? tmpdir(), "cb-erasure-ruby-"));
   const env = {
     ...process.env,
+    ERASURE_SUPPRESSION_HMAC_KEY: vectors.key,
     EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: vectors.key,
+    ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM: recipient.publicKey,
     ERASURE_CANDIDATE_FILE: file("candidates.json"),
     ERASURE_DATE_AUTHORITY_FILE: file("authority.json"),
     ERASURE_DATE_AUTHORITY_SHA256: sha(await readFile(file("authority.json"), "utf8")),
@@ -56,7 +89,32 @@ void test("actual Ruby exporter runs read-only model fixture and Node opens its 
   };
   const result = await run("ruby", [file("rails-runner.rb")], { env });
   assert.equal(result.stderr, "");
+  assert.match(result.stdout, /^[A-Za-z0-9+/]+=*\n$/);
   assert.equal(result.stdout.includes("example.invalid"), false);
+  assert.equal(
+    decryptTransport(result.stdout, recipient.privateKey).toString(),
+    await readFile(env.ERASURE_RAILS_EVIDENCE_OUT, "utf8"),
+  );
+  await sequence(
+    [
+      { ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM: undefined },
+      { ERASURE_SUPPRESSION_HMAC_KEY: "different-synthetic-key" },
+    ],
+    async (invalid) => {
+      await assert.rejects(
+        run("ruby", [file("rails-runner.rb")], {
+          env: { ...env, ...invalid, ERASURE_RAILS_EVIDENCE_OUT: path.join(dir, "invalid.sealed") },
+        }),
+        (error: unknown) => {
+          const failure = z.object({ stdout: z.string(), stderr: z.string() }).parse(error);
+          assert.equal(failure.stdout, "");
+          assert.match(failure.stderr, /RAILS_READ_OR_AUTHORITY_INVALID/);
+          assert.equal(failure.stderr.includes("different-synthetic-key"), false);
+          return true;
+        },
+      );
+    },
+  );
   const fresh = railsEvidenceSchema.parse(
     openPlan(await readFile(env.ERASURE_RAILS_EVIDENCE_OUT, "utf8"), vectors.key, "rails-evidence"),
   );
