@@ -73,19 +73,6 @@ void test("newsletter stays unregistered and the web SDK has no generic email pr
   assert.doesNotMatch(readSource("apps/web/src/coursebuilder/config.ts"), /\bemailProvider\b/);
 });
 
-void test("only the Auth.js email provider may call the named sign-in sender", () => {
-  const callers = sources().filter(
-    (path) =>
-      path !== "apps/web/src/coursebuilder/email-delivery.ts" &&
-      /\bsendSignInEmail\b/.test(readSource(path)),
-  );
-  assert.deepEqual(
-    callers,
-    ["apps/web/src/coursebuilder/email-provider.ts"],
-    "The named sender may carry nonce-authorized self-service permission; generic mail, SDKs and producers must not borrow it.",
-  );
-});
-
 void test("every dynamic outbound transport has a current reviewed file and reason", () => {
   const inventory = new URL("scripts/contracts/dynamic-outbound-transports.json", root);
   const reasons = z
@@ -108,6 +95,13 @@ void test("every dynamic outbound transport has a current reviewed file and reas
 
 void test("dynamic outbound transports require a reviewed file inventory, not a hash re-pin", () => {
   for (const source of [
+    "const net = await import(process.env.NETWORK_MODULE); net.request(runtimeUrl)",
+    'const net = await import("node:https"); net.request(runtimeUrl)',
+    'import("node:https").then(({ request }) => request(runtimeUrl))',
+    'const { request: send } = await import("node:https"); send(runtimeUrl)',
+    'export { request } from "node:https"',
+    "const { fetch: send } = globalThis; send(runtimeUrl)",
+    "const browser = globalThis; const { fetch: send } = browser; send(runtimeUrl)",
     "fetch(process.env.MARKETING_URL)",
     'const endpoint = "https://owned.example.test"; function send(endpoint: string) { fetch(endpoint) }',
     'const endpoint = "https://owned.example.test"; function send() { let endpoint = runtimeUrl; fetch(endpoint) }',

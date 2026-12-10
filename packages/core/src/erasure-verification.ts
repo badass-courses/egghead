@@ -10,14 +10,21 @@ export function guardSdkVerificationToken<Token extends { identifier: string }, 
   operation: (token: Token) => Promise<Result>;
 }) {
   return async (token: Token): Promise<Result> => {
-    if (await input.check(token.identifier)) {
-      throw new Error("erasure_suppression: verification refused");
-    }
-    const target = await input.lookup(token.identifier);
-    if (target && (target.email === null || (await input.check(target.email)))) {
-      throw new Error("erasure_suppression: verification refused");
-    }
-    return input.operation(token);
+    const assertPermission = async () => {
+      if (await input.check(token.identifier)) {
+        throw new Error("erasure_suppression: verification refused");
+      }
+      const target = await input.lookup(token.identifier);
+      if (target && (target.email === null || (await input.check(target.email)))) {
+        throw new Error("erasure_suppression: verification refused");
+      }
+    };
+    await assertPermission();
+    const result = await input.operation(token);
+    // The SDK sends after this promise resolves. Persistence/enqueue can race
+    // a confirmed erasure; do not return a deliverable token on stale consent.
+    await assertPermission();
+    return result;
   };
 }
 

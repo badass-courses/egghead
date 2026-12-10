@@ -13,6 +13,7 @@
   "apps/builder-egghead/src/lib/posts/playlists.ts": "Playlist sync calls the configured Rails API for add/remove operations.",
   "apps/builder-egghead/src/server/egghead-auth-provider.ts": "Rails OAuth reads user information at its provider-configured endpoint.",
   "apps/builder-egghead/src/video-uploader/upload-to-s3.ts": "Media upload obtains an S3 signing URL and uploads to the returned presigned URL.",
+  "scripts/course-curriculum-audit.ts": "Read-only local audit dynamically loads its temporary baseline course-reader module, built from checked repository source; no marketing transport.",
   "scripts/erasure-cb-stripe.ts": "Read-only erasure billing evidence queries Stripe paths and pagination parameters.",
   "scripts/not-found-status-smoke.ts": "HTTP smoke probes resolve route cases against the explicitly supplied app base URL.",
   "scripts/redirect-targets-check.ts": "Redirect verification resolves inventory destinations against the explicitly supplied base URL.",

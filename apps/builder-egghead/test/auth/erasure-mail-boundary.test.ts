@@ -6,6 +6,7 @@ import { createVerificationUrl } from "@coursebuilder/email/send-server-email";
 const ledger = vi.hoisted(() => ({
   digest: "",
   reads: 0,
+  sql: 0,
   resolved: "",
   tokenWrites: 0,
   sends: 0,
@@ -21,6 +22,7 @@ vi.mock("@coursebuilder/utils/send-an-email", () => ({
 vi.mock("@planetscale/database", () => ({
   Client: class {
     async execute(sql: string, params: readonly unknown[] = []) {
+      ledger.sql++;
       if (sql.startsWith("insert into `egghead_VerificationToken`")) {
         ledger.tokenWrites++;
         return { rows: [], rowsAffected: 1, insertId: "0" };
@@ -176,6 +178,37 @@ it("builder missing-key refusal never reaches SQL or the external sender", async
     ).toEqual({ status: "erased" });
     expect(ledger.reads).toBe(reads);
     expect(ledger.sends).toBe(sends);
+    expect(warning.mock.calls).toEqual([
+      ["erasure_suppression_key_missing: send_refused count=1"],
+    ]);
+  } finally {
+    warning.mockRestore();
+    vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", KEY);
+  }
+});
+
+it("builder SDK missing-key refusal precedes every SQL statement", async () => {
+  vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
+  const sql = ledger.sql;
+  const writes = ledger.tokenWrites;
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const { courseBuilderAdapter } = await import("@/db");
+    await expect(
+      createVerificationUrl({
+        email: recipient,
+        adapter: courseBuilderAdapter,
+        emailProvider: {
+          id: "fixture",
+          type: "email",
+          generateVerificationToken: async () => "synthetic-token",
+        },
+        authOptions: { secret: "synthetic" },
+        baseUrl: "https://builder.example.test",
+      }),
+    ).rejects.toThrow("verification refused");
+    expect(ledger.sql).toBe(sql);
+    expect(ledger.tokenWrites).toBe(writes);
     expect(warning.mock.calls).toEqual([
       ["erasure_suppression_key_missing: send_refused count=1"],
     ]);

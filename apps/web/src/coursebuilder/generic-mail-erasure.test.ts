@@ -4,16 +4,44 @@ import { mysqlSuppressionLookup } from "../access/erasure-suppression";
 import { getEggheadMysqlPool } from "../db/local-docker";
 import { formatMagicSignInLink, formatSuppressedEmail, sendEmail } from "./email-delivery";
 import { getCourseBuilderAdapter } from "../db/adapter";
-import { createVerificationUrl } from "@coursebuilder/email/send-server-email";
+import { createVerificationUrl, sendServerEmail } from "@coursebuilder/email/send-server-email";
 
 // Only the external SQL and HTTP boundaries are replaced. The actual app
 // sender, suppression predicate and Drizzle adapter execute unchanged.
-const ledger = vi.hoisted(() => ({ digest: "", reads: 0, resolved: "", tokenWrites: 0 }));
+const ledger = vi.hoisted(() => ({
+  digest: "",
+  reads: 0,
+  sql: 0,
+  resolved: "",
+  tokenWrites: 0,
+  lifted: true,
+  liftWrites: 0,
+  failRead: false,
+  eraseOnToken: false,
+}));
 vi.mock("mysql2/promise", () => {
   const query = async (input: string | { sql: string }, params: readonly unknown[] = []) => {
     const sql = typeof input === "string" ? input : input.sql;
+    ledger.sql++;
+    if (["begin", "commit", "rollback"].includes(sql)) return [[], []];
+    if (sql.includes("egghead_ErasureSuppression") && ledger.failRead)
+      throw new Error("synthetic ledger unavailable");
+    if (
+      sql.startsWith("update `egghead_ErasureSuppression`") &&
+      sql.includes("set `liftedAt` = ?")
+    ) {
+      expect(params).toContain(ledger.digest);
+      ledger.lifted = true;
+      ledger.liftWrites++;
+      return [{ affectedRows: 1 }, []];
+    }
+    if (sql.startsWith("update `egghead_ErasureSuppression`") && sql.includes("selfSignIn")) {
+      expect(params).toContain(ledger.digest);
+      return [{ affectedRows: 1 }, []];
+    }
     if (sql.startsWith("insert into `egghead_VerificationToken`")) {
       ledger.tokenWrites++;
+      if (ledger.eraseOnToken) ledger.digest = await suppressionHmac(recipient, KEY);
       return [{ affectedRows: 1 }, []];
     }
     if (sql.includes("from `egghead_VerificationToken`")) return [[], []];
@@ -38,7 +66,10 @@ vi.mock("mysql2/promise", () => {
     }
     if (sql.startsWith("SELECT hmac FROM egghead_ErasureSuppression")) {
       ledger.reads++;
-      return [/WHERE liftedAt IS NULL/.test(sql) ? [] : [{ hmac: ledger.digest }], []];
+      return [
+        /WHERE liftedAt IS NULL/.test(sql) && ledger.lifted ? [] : [{ hmac: ledger.digest }],
+        [],
+      ];
     }
     if (!sql.includes("from `egghead_ErasureSuppression`")) {
       throw new Error("Unexpected SQL outside the synthetic suppression fixture");
@@ -47,9 +78,17 @@ vi.mock("mysql2/promise", () => {
     // The fixture row IS lifted. An old active-only query must not magically
     // find it; only the generic all-tombstone lookup can return this row.
     const activeOnly = /`liftedAt`\s+is\s+null/i.test(sql);
-    return [!activeOnly && params.includes(ledger.digest) ? [[ledger.digest]] : [], []];
+    return [
+      (!activeOnly || !ledger.lifted) && params.includes(ledger.digest) ? [[ledger.digest]] : [],
+      [],
+    ];
   };
-  return { default: { createPool: () => ({ query, execute: query }) } };
+  const connection = { query, execute: query, release: () => {} };
+  return {
+    default: {
+      createPool: () => ({ query, execute: query, getConnection: async () => connection }),
+    },
+  };
 });
 
 const KEY = "synthetic-generic-mail-key";
@@ -71,10 +110,16 @@ beforeEach(async () => {
   ledger.reads = 0;
   ledger.resolved = "";
   ledger.tokenWrites = 0;
+  ledger.sql = 0;
+  ledger.lifted = true;
+  ledger.liftWrites = 0;
+  ledger.failRead = false;
+  ledger.eraseOnToken = false;
   fetchEmail.mockClear();
 });
 afterEach(() => {
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -254,4 +299,111 @@ it("a false caller callback cannot permit generic mail to a lifted tombstone", a
   expect(ledger.reads).toBeGreaterThan(0);
   expect(fetchEmail).not.toHaveBeenCalled();
   expect(logs.join(" ")).not.toContain(recipient);
+});
+
+function sdkMail() {
+  return sendServerEmail({
+    email: recipient,
+    adapter: getCourseBuilderAdapter(),
+    emailProvider: {
+      id: "fixture",
+      type: "email",
+      from: "fixture@example.test",
+      generateVerificationToken: async () => "synthetic-fixed-token",
+    },
+    authOptions: { secret: "synthetic-auth-secret" },
+    baseUrl: "https://fixture.example.test",
+    callbackUrl: "https://fixture.example.test/welcome",
+    html: async () => "<p>Synthetic</p>",
+    text: async () => "Synthetic",
+  });
+}
+
+it("a ledger failure remains a refusal through the published SDK outer catch, never a fallback send", async () => {
+  vi.stubGlobal("fetch", fetchEmail);
+  vi.stubEnv("CREATE_USER_ON_LOGIN", "false");
+  vi.stubEnv("POSTMARK_API_TOKEN", "synthetic-provider-key");
+  vi.stubEnv("SKIP_EMAIL", "false");
+  ledger.resolved = recipient;
+  ledger.digest = "unlisted";
+  ledger.failRead = true;
+  await expect(sdkMail()).rejects.toThrow("Unable to sendVerificationRequest");
+  expect(ledger.tokenWrites).toBe(0);
+  expect(fetchEmail).not.toHaveBeenCalled();
+  ledger.failRead = false;
+  await sdkMail();
+  expect(fetchEmail).toHaveBeenCalledOnce();
+});
+
+it("suppression added during token persistence is refused through the actual SDK before delivery", async () => {
+  vi.stubGlobal("fetch", fetchEmail);
+  ledger.resolved = recipient;
+  ledger.digest = "unlisted";
+  ledger.eraseOnToken = true;
+  await expect(sdkMail()).rejects.toThrow("Unable to sendVerificationRequest");
+  expect(ledger.tokenWrites).toBe(1);
+  expect(fetchEmail).not.toHaveBeenCalled();
+});
+
+it("the generic SDK refuses a missing key before any SQL or token writes", async () => {
+  vi.stubGlobal("fetch", fetchEmail);
+  vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  await expect(sdkMail()).rejects.toThrow("Unable to sendVerificationRequest");
+  expect(ledger.sql).toBe(0);
+  expect(ledger.tokenWrites).toBe(0);
+  expect(fetchEmail).not.toHaveBeenCalled();
+});
+
+it("an awaited enqueue callback cannot preserve stale delivery permission", async () => {
+  ledger.digest = "unlisted";
+  const result = await sendEmail(outbound, {
+    apiKey: "synthetic",
+    deliveryEnabled: true,
+    fetchEmail,
+    isSuppressed: async () => {
+      ledger.digest = await suppressionHmac(recipient, KEY);
+      return false;
+    },
+  });
+  expect(result.status).toBe("erased");
+  expect(fetchEmail).not.toHaveBeenCalled();
+});
+
+it("the real self-service SQL lift restores access but never generic delivery", async () => {
+  ledger.lifted = false;
+  const { runtimeSuppressionCheck } = await import("../access/erasure-suppression");
+  const access = runtimeSuppressionCheck("access");
+  expect(await access(recipient)).toBe(true);
+  const { getErasureSelfService } = await import("./self-service-runtime");
+  const service = getErasureSelfService();
+  const prepared = await service.prepare(recipient);
+  expect(prepared.kind).toBe("allowed");
+  if (prepared.kind !== "allowed") throw new Error("Synthetic nonce reservation failed");
+  vi.stubEnv("SEND_EMAILS", "true");
+  vi.stubGlobal("fetch", fetchEmail);
+  const { createPostmarkEmailProvider } = await import("./email-provider");
+  const raw = createPostmarkEmailProvider(
+    { apiKey: "synthetic", from: outbound.from },
+    { kind: "self_service", allowance: prepared.allowance, secret: "synthetic-secret" },
+  );
+  const provider = { ...raw, ...raw.options };
+  await provider.sendVerificationRequest({
+    identifier: recipient,
+    url: "https://fixture.example.test/callback?token=synthetic",
+    provider,
+    token: "synthetic",
+    expires: new Date(Date.now() + 60_000),
+    request: new Request("https://fixture.example.test"),
+    theme: {},
+  });
+  expect(ledger.tokenWrites).toBe(1);
+  expect(fetchEmail).toHaveBeenCalledOnce();
+  await service.complete(recipient);
+  expect(ledger.liftWrites).toBe(1);
+  expect(await access(recipient)).toBe(false);
+  expect(
+    (await sendEmail(outbound, { apiKey: "synthetic", deliveryEnabled: true, fetchEmail })).status,
+  ).toBe("erased");
+  expect(fetchEmail).toHaveBeenCalledOnce();
 });

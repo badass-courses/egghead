@@ -41,8 +41,19 @@ function parsed(code: string) {
       }
       entries.set(name.text, entries.has(name.text) ? undefined : value);
     } else {
-      for (const element of name.elements)
-        if (ts.isBindingElement(element)) bind(scope, element.name, undefined);
+      for (const element of name.elements) {
+        if (!ts.isBindingElement(element)) continue;
+        const property = element.propertyName ?? element.name;
+        const field =
+          ts.isIdentifier(property) || ts.isStringLiteral(property) ? property.text : undefined;
+        bind(
+          scope,
+          element.name,
+          value && field && ts.isObjectBindingPattern(name)
+            ? ts.factory.createPropertyAccessExpression(value, field)
+            : undefined,
+        );
+      }
     }
   };
   const collect = (node: ts.Node) => {
@@ -231,6 +242,26 @@ export function hasDynamicOutboundTransport(code: string): boolean {
   };
   let found = false;
   const visit = (node: ts.Node) => {
+    // A dynamically acquired network module is itself an unproved capability,
+    // regardless of await/then/destructuring or where its method is called.
+    if (
+      ts.isCallExpression(node) &&
+      node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+      (text(node.arguments[0]) === undefined || networkModule.test(text(node.arguments[0]) ?? ""))
+    )
+      found = true;
+    if (
+      ts.isExportDeclaration(node) &&
+      !node.isTypeOnly &&
+      node.moduleSpecifier &&
+      networkModule.test(text(node.moduleSpecifier) ?? "") &&
+      (!node.exportClause ||
+        !ts.isNamedExports(node.exportClause) ||
+        node.exportClause.elements.some(
+          (item) => !item.isTypeOnly && httpMethods.has(item.propertyName?.text ?? item.name.text),
+        ))
+    )
+      found = true;
     if (
       (ts.isCallExpression(node) || ts.isNewExpression(node)) &&
       transport(node.expression) &&

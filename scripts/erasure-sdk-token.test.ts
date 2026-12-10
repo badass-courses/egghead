@@ -27,3 +27,19 @@ void test("generic SDK token creation refuses the stored recipient even if the r
   });
   assert.equal(persisted, false);
 });
+
+void test("a token persisted before a new erasure is not returned as a deliverable SDK link", async () => {
+  let erased = false;
+  let writes = 0;
+  const create = guardSdkVerificationToken({
+    check: async () => erased,
+    lookup: async () => ({ email: "synthetic@example.test" }),
+    operation: async (token: { identifier: string }) => {
+      writes++;
+      erased = true;
+      return token;
+    },
+  });
+  await assert.rejects(create({ identifier: "synthetic@example.test" }), /verification refused/);
+  assert.equal(writes, 1);
+});

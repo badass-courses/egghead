@@ -289,11 +289,15 @@ it("the app's production CourseBuilder adapter refuses an unallowed token withou
 it("the published CourseBuilder sender uses the app's guarded config and refuses before sending", async () => {
   const { courseBuilderConfig } = await import("../../src/coursebuilder/config");
   const { sendServerEmail } = await import("@coursebuilder/email/send-server-email");
-  const provider = courseBuilderConfig.authConfig.providers
-    .map((value) => (typeof value === "function" ? value() : value))
-    .find((value) => value.type === "email");
-  if (!provider || provider.type !== "email") throw new Error("Production email provider missing");
-  const configuredProvider = { ...provider, ...provider.options };
+  expect(courseBuilderConfig.authConfig).not.toHaveProperty("adapter");
+  expect(courseBuilderConfig.authConfig).not.toHaveProperty("providers");
+  // A synthetic provider exercises the actual SDK token path without lending
+  // it a production Auth.js requested-link callback or changing registration.
+  const configuredProvider = {
+    id: "fixture",
+    type: "email" as const,
+    from: "fixture@example.test",
+  };
   const secret = courseBuilderConfig.authConfig.secret;
   if (!secret) throw new Error("Production auth secret missing");
   await expect(
@@ -307,6 +311,47 @@ it("the published CourseBuilder sender uses the app's guarded config and refuses
     }),
   ).rejects.toThrow("Unable to sendVerificationRequest");
   expect(await tokenCount()).toBe(0);
+  expect(fetchEmail).not.toHaveBeenCalled();
+});
+
+it("the installed SDK magic-link action uses the reduced secret-only config and the generic adapter", async () => {
+  const { courseBuilderConfig } = await import("../../src/coursebuilder/config");
+  const { CourseBuilder } = await import("@coursebuilder/server/http");
+  expect(Object.keys(courseBuilderConfig.authConfig)).toEqual(["secret"]);
+  vi.stubEnv("SKILL_SECRET", "synthetic-skill-secret");
+  const reads: string[] = [];
+  const authOptions = new Proxy(courseBuilderConfig.authConfig, {
+    get(target, field) {
+      if (field !== "secret")
+        throw new Error(`SDK read outside minimal auth contract: ${String(field)}`);
+      reads.push(field);
+      return target.secret;
+    },
+  });
+  const emailProvider = {
+    id: "fixture",
+    type: "email" as const,
+    from: "fixture@example.test",
+    options: {},
+    generateVerificationToken: async () => "synthetic-sdk-token",
+  };
+  const request = (email: string) =>
+    new Request(`${BASE}/api/coursebuilder/create-magic-link`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-skill-secret": "synthetic-skill-secret" },
+      body: JSON.stringify({ email }),
+    });
+  const options = { ...courseBuilderConfig, providers: [emailProvider], authConfig: authOptions };
+  const ordinary = await CourseBuilder(request(NORMAL), options);
+  expect(ordinary.status, await ordinary.clone().text()).toBe(200);
+  expect(await ordinary.json()).toMatchObject({
+    url: expect.stringContaining("/api/auth/callback/fixture?"),
+  });
+  expect(await tokenCount(NORMAL)).toBe(1);
+  expect(reads).toEqual(["secret"]);
+  const erased = await CourseBuilder(request(EMAIL), options);
+  expect(erased.status).toBe(500);
+  expect(await tokenCount(EMAIL)).toBe(0);
   expect(fetchEmail).not.toHaveBeenCalled();
 });
 

@@ -1,9 +1,8 @@
 import type { SuppressionCheck } from "@egghead/core/erasure-suppression";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { getEnv } from "../env";
-import { isLoginOnlyCanary, requireConstrainedAuth } from "./login-only-canary";
+import { isLoginOnlyCanary } from "./login-only-canary";
 import { isReadOnlyBeta } from "../runtime";
-import { isAuthEnabled, isBetaAuthEnabled, requireBetaAuthSuppressionKey } from "./auth-capability";
 
 const POSTMARK_EMAIL_ENDPOINT = "https://api.postmarkapp.com/email";
 
@@ -41,24 +40,13 @@ export async function sendEmail(email: OutboundEmail, options: SendEmailOptions)
   return deliverEmail(email, {
     ...options,
     // A caller may restrict generic mail further, never replace the ledger.
-    isSuppressed: async (recipient) =>
-      (await requiredCheck(recipient)) || Boolean(await options.isSuppressed?.(recipient)),
-  });
-}
-
-/** Only the sign-in provider uses this boundary; general beta mail stays disabled. */
-export async function sendSignInEmail(email: OutboundEmail, options: SendEmailOptions) {
-  if (!isAuthEnabled()) return { status: "disabled" } as const;
-  requireBetaAuthSuppressionKey();
-  if (isLoginOnlyCanary()) requireConstrainedAuth();
-  if (isBetaAuthEnabled() && !isEmailDeliveryEnabled(getEnv("SEND_EMAILS"))) {
-    return { status: "disabled" } as const;
-  }
-  // The sole provider caller may supply its nonce-bound self-service capability.
-  // Generic mail never receives this requested-link permission boundary.
-  return deliverEmail(email, {
-    ...options,
-    isSuppressed: options.isSuppressed ?? runtimeSuppressionCheck("access"),
+    isSuppressed: async (recipient) => {
+      if (await requiredCheck(recipient)) return true;
+      if (!options.isSuppressed) return false;
+      if (await options.isSuppressed(recipient)) return true;
+      // An awaited caller/enqueue hook cannot preserve stale permission.
+      return requiredCheck(recipient);
+    },
   });
 }
 

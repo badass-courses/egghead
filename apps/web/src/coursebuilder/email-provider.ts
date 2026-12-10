@@ -9,8 +9,9 @@ import { getBetaAuthStorage, getLoginOnlyAuthStorage } from "../server/beta-auth
 import { isLoginOnlyCanary, requireConstrainedAuth } from "./login-only-canary";
 import { isLoginOnlySuppressed } from "../server/login-only-suppression";
 import { normalizeBetaAuthEmail } from "./beta-auth-email-identity";
-import { isAuthEnabled, isBetaAuthEnabled } from "./auth-capability";
-import { formatMagicSignInLink, sendSignInEmail } from "./email-delivery";
+import { isAuthEnabled, isBetaAuthEnabled, requireBetaAuthSuppressionKey } from "./auth-capability";
+import { getEnv } from "../env";
+import { formatMagicSignInLink, isEmailDeliveryEnabled } from "./email-delivery";
 import { SELF_SIGN_IN_ALLOWANCE_MS, type SelfServiceAllowance } from "./erasure-self-service";
 import { bindSelfServiceVerification } from "./self-service-verification";
 
@@ -45,16 +46,25 @@ export function createPostmarkEmailProvider(
 ) {
   // The self-service branch is private to the capability-bound callback below.
   // No public endpoint, global provider or server-email helper gets that closure.
-  const deliver: EmailConfig["sendVerificationRequest"] = async ({ identifier, url }) => {
-    if (!isAuthEnabled()) throw new Error("Beta sign-in is disabled");
+  async function sendSignInEmail(identifier: string, url: string) {
+    if (!isAuthEnabled()) return;
+    requireBetaAuthSuppressionKey();
+    if (isLoginOnlyCanary()) requireConstrainedAuth();
     const betaAuth = isBetaAuthEnabled();
+    if (betaAuth && !isEmailDeliveryEnabled(getEnv("SEND_EMAILS"))) return;
     const check = isLoginOnlyCanary()
       ? isLoginOnlySuppressed
       : betaAuth || authorization.kind === "strict"
         ? runtimeSuppressionCheck("access")
         : async () => false;
     if (await check(identifier)) return;
-    if (!(await hasSignInIdentity(identifier, betaAuth))) return;
+    // The private nonce allowance is itself the identity capability, including
+    // approved re-registration. Ordinary/beta/canary links still need storage.
+    if (
+      (authorization.kind === "strict" || betaAuth || isLoginOnlyCanary()) &&
+      !(await hasSignInIdentity(identifier, betaAuth))
+    )
+      return;
     const { host } = new URL(url);
     const email = PostPurchaseLoginEmail({
       email: identifier,
@@ -67,13 +77,35 @@ export function createPostmarkEmailProvider(
       render(email),
       render(email, { plainText: true }),
     ]);
-    const result = await sendSignInEmail(
-      { from, to: identifier, subject: EGGHEAD_SIGN_IN_SUBJECT, text: textBody, html: htmlBody },
-      { apiKey, isSuppressed: check },
-    );
-    if (result.status === "suppressed" && !isLoginOnlyCanary())
+    // Rendering/token issuance is not permission to deliver later. Re-read the
+    // applicable ledger immediately before the external transport.
+    if (await check(identifier)) return;
+    if (!isEmailDeliveryEnabled(getEnv("SEND_EMAILS"))) {
+      if (isLoginOnlyCanary()) throw new Error("Login-only email delivery is disabled");
       console.info(formatMagicSignInLink(url));
-  };
+      return;
+    }
+    if (!apiKey) throw new Error("SEND_EMAILS=true requires POSTMARK_API_KEY");
+    const response = await fetch("https://api.postmarkapp.com/email", {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "X-Postmark-Server-Token": apiKey,
+      },
+      body: JSON.stringify({
+        From: from,
+        To: identifier,
+        Subject: EGGHEAD_SIGN_IN_SUBJECT,
+        TextBody: textBody,
+        HtmlBody: htmlBody,
+        MessageStream: "outbound",
+      }),
+    });
+    if (!response.ok) throw new Error(`Postmark request failed with status ${response.status}`);
+  }
+  const deliver: EmailConfig["sendVerificationRequest"] = ({ identifier, url }) =>
+    sendSignInEmail(identifier, url);
   const strictDeliver: EmailConfig["sendVerificationRequest"] = async (request) => {
     if (!isLoginOnlyCanary()) return deliver(request);
     requireConstrainedAuth();

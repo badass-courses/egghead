@@ -1,0 +1,27 @@
+[
+  {
+    "module": "apps/web/src/db/adapter.ts",
+    "exports": ["getAuthCourseBuilderAdapter"],
+    "callers": {
+      "apps/web/src/coursebuilder/auth-config.ts": "Construct the Auth.js adapter, not a generic SDK mail adapter.",
+      "apps/web/src/coursebuilder/email-provider.ts": "Resolve identity only for Auth.js requested sign-in links.",
+      "apps/web/src/server/beta-auth-storage.ts": "Build lazy, configuration-checked constrained Auth.js storage facades."
+    }
+  },
+  {
+    "module": "apps/web/src/coursebuilder/email-provider.ts",
+    "exports": ["createPostmarkEmailProvider"],
+    "callers": {
+      "apps/web/src/coursebuilder/auth-config.ts": "Configure the ordinary fixed-template Auth.js sign-in provider.",
+      "apps/web/src/server/self-service-sign-in.ts": "Bind the nonce-authorized own-form allowance to its private Auth.js instance."
+    }
+  },
+  {
+    "module": "apps/web/src/server/beta-auth-storage.ts",
+    "exports": ["getBetaAuthStorage", "getLoginOnlyAuthStorage"],
+    "callers": {
+      "apps/web/src/coursebuilder/auth-config.ts": "Install constrained storage only in Auth.js.",
+      "apps/web/src/coursebuilder/email-provider.ts": "Apply the same constrained eligibility rules immediately before requested-link delivery."
+    }
+  }
+]

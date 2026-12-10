@@ -23,7 +23,7 @@
     "checkout:customer:smoke": "tsx --tsconfig apps/web/tsconfig.json scripts/checkout-customer-smoke.ts",
     "membership:config:smoke": "tsx --tsconfig apps/web/tsconfig.json scripts/membership-configuration-smoke.ts",
     "profile:contract": "tsx --tsconfig apps/web/tsconfig.json scripts/profile-contract.ts",
-    "erasure:test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/erasure-suppression.test.ts scripts/erasure-cb-contract.test.ts scripts/erasure-cb-ruby.test.ts scripts/erasure-cb-authority.test.ts scripts/erasure-cb-transport.test.ts scripts/erasure-cb-operator-cli.test.ts scripts/customer-io-producer-fence.test.ts scripts/erasure-sdk-token.test.ts",
+    "erasure:test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/erasure-suppression.test.ts scripts/erasure-cb-contract.test.ts scripts/erasure-cb-ruby.test.ts scripts/erasure-cb-authority.test.ts scripts/erasure-cb-transport.test.ts scripts/erasure-cb-operator-cli.test.ts scripts/customer-io-producer-fence.test.ts scripts/erasure-sdk-token.test.ts scripts/auth-capability-fence.test.ts",
     "erasure:cb": "tsx --tsconfig apps/web/tsconfig.json scripts/erasure-cb-pass.ts",
     "erasure:cb:authority": "tsx --tsconfig apps/web/tsconfig.json scripts/erasure-cb-authority.ts",
     "erasure:cb:prepare-rails-task": "tsx --tsconfig apps/web/tsconfig.json scripts/erasure-cb-prepare-rails-task.ts",
