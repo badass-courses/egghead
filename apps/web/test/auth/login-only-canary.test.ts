@@ -1,0 +1,643 @@
+import { inspect } from "node:util";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { ResponseCookie } from "next/dist/compiled/@edge-runtime/cookies";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
+
+// Only platform context, SQL transport and outgoing HTTP are replaced. Auth.js,
+// the assembled providers, both storage guards and application routes are real.
+const fixture = vi.hoisted(() => ({
+  users: new Map<string, Record<string, unknown>>(),
+  tokens: new Map<string, Record<string, unknown>>(),
+  sessions: new Map<string, Record<string, unknown>>(),
+  suppressed: new Set<string>(),
+  sql: new Array<{ sql: string; values: readonly unknown[]; reader: boolean }>(),
+  cookies: new Map<string, string>(),
+  responseHeaders: new Headers(),
+  headers: new Headers({ host: "login-canary.example.test", "x-forwarded-proto": "https" }),
+  failSql: false,
+  failTokenInsert: false,
+  failBindingInsert: false,
+  disappearOnConsume: false,
+  pools: new Array<{ user?: string; database?: string }>(),
+  staleReader: false,
+}));
+vi.mock("next/headers", () => ({
+  headers: async () => fixture.headers,
+  cookies: async () => {
+    const { ResponseCookies } = await import("next/dist/compiled/@edge-runtime/cookies");
+    const jar = new ResponseCookies(fixture.responseHeaders);
+    return {
+      getAll: () => [...fixture.cookies].map(([name, value]) => ({ name, value })),
+      set: (name: string, value: string, options: Partial<ResponseCookie>) => {
+        fixture.cookies.set(name, value);
+        jar.set(name, value, options);
+      },
+    };
+  },
+}));
+vi.mock("mysql2/promise", () => ({
+  default: {
+    createPool: (options: { user?: string; database?: string }) => {
+      fixture.pools.push(options);
+      const reader = options.user === "reader";
+      async function query(
+        input: string | { sql: string; rowsAsArray?: boolean },
+        values: readonly unknown[] = [],
+      ) {
+        const sql = typeof input === "string" ? input : input.sql;
+        fixture.sql.push({ sql, values, reader });
+        if (fixture.failSql) throw new Error(`synthetic SQL failure ${MEMBER} ${LINK_MATERIAL}`);
+        if (reader && !/^select /i.test(sql)) throw new Error("Reader cannot write");
+        let rows: Array<Record<string, unknown>> = [];
+        if (sql.includes("from `egghead_ErasureSuppression`")) {
+          if (!(reader && fixture.staleReader) && fixture.suppressed.has(String(values[0])))
+            rows = [{ hmac: values[0] }];
+        } else if (sql.includes("from `egghead_User`")) {
+          rows = [...fixture.users.values()].filter((user) =>
+            sql.includes("where `egghead_User`.`email`")
+              ? user["email"] === values[0]
+              : user["id"] === values[0],
+          );
+        } else if (sql.startsWith("update `egghead_User`")) {
+          const user = fixture.users.get(String(values[0]));
+          if (user) user["emailVerified"] = values[1];
+          return [{ affectedRows: user ? 1 : 0 }, []];
+        } else if (sql.startsWith("insert into `egghead_VerificationToken`")) {
+          if (
+            fixture.failTokenInsert ||
+            (fixture.failBindingInsert && String(values[0]).startsWith("login-only-user:"))
+          )
+            throw new Error(`${MEMBER} ${LINK_MATERIAL}`);
+          fixture.tokens.set(String(values[0]), {
+            identifier: values[0],
+            token: values[1],
+            expires:
+              values[2] instanceof Date
+                ? values[2].toISOString().replace("T", " ").replace("Z", "")
+                : values[2],
+            createdAt: new Date(),
+          });
+          return [{ affectedRows: 1 }, []];
+        } else if (sql.startsWith("select ") && sql.includes("from `egghead_VerificationToken`")) {
+          const token = fixture.tokens.get(String(values[0]));
+          if (token && (values.length === 1 || token["token"] === values[1])) rows = [token];
+        } else if (sql.startsWith("delete from `egghead_VerificationToken`")) {
+          fixture.tokens.delete(String(values[0]));
+          if (fixture.disappearOnConsume) fixture.users.clear();
+          return [{ affectedRows: 1 }, []];
+        } else if (sql.startsWith("insert into `egghead_Session`")) {
+          fixture.sessions.set(String(values[0]), {
+            sessionToken: values[0],
+            userId: values[1],
+            expires: values[2],
+          });
+          return [{ affectedRows: 1 }, []];
+        } else if (sql.includes("from `egghead_Session`")) {
+          const session = fixture.sessions.get(String(values[0]));
+          const user = session && fixture.users.get(String(session["userId"]));
+          rows = session ? [{ ...session, ...(sql.includes("join") ? user : {}) }] : [];
+        } else {
+          throw new Error("Unexpected synthetic SQL shape");
+        }
+        if (typeof input === "string" || !input.rowsAsArray) return [rows, []];
+        const projection = sql.slice(7, sql.indexOf(" from "));
+        return [
+          rows.map((row) =>
+            projection.split(", ").map((column) => {
+              const key = [...column.matchAll(/`([^`]+)`/g)].at(-1)?.[1];
+              const value = key ? row[key] : null;
+              return value instanceof Date
+                ? value.toISOString().replace("T", " ").replace("Z", "")
+                : value;
+            }),
+          ),
+          [],
+        ];
+      }
+      return {
+        query,
+        execute: query,
+        end: async () => {},
+        pool: { on: () => {} },
+        getConnection: async () => {
+          const saved = new Map(fixture.tokens);
+          return {
+            query,
+            execute: query,
+            beginTransaction: async () => {},
+            commit: async () => {},
+            rollback: async () => {
+              fixture.tokens.clear();
+              for (const [key, value] of saved) fixture.tokens.set(key, value);
+            },
+            release: () => {},
+          };
+        },
+      };
+    },
+  },
+}));
+
+const BASE = "https://login-canary.example.test";
+const MEMBER = "existing-canary@example.test";
+const UNKNOWN = "unknown-canary@example.test";
+const KEY = "synthetic-login-canary-suppression";
+const LINK_MATERIAL = "synthetic-private-token-material";
+const sent: string[] = [];
+const logs: unknown[][] = [];
+let providerFails = false;
+
+beforeEach(async () => {
+  vi.resetModules();
+  fixture.users.clear();
+  fixture.tokens.clear();
+  fixture.sessions.clear();
+  fixture.suppressed.clear();
+  fixture.sql.length = 0;
+  fixture.cookies.clear();
+  fixture.responseHeaders.delete("set-cookie");
+  fixture.headers.delete("cookie");
+  fixture.failSql = false;
+  fixture.failTokenInsert = false;
+  fixture.failBindingInsert = false;
+  fixture.disappearOnConsume = false;
+  fixture.pools.length = 0;
+  fixture.staleReader = false;
+  sent.length = 0;
+  logs.length = 0;
+  providerFails = false;
+  fixture.users.set("existing", {
+    id: "existing",
+    name: "Synthetic",
+    role: "user",
+    email: MEMBER,
+    fields: "{}",
+    emailVerified: null,
+    image: null,
+    createdAt: "2026-12-01 00:00:00",
+  });
+  for (const [name, value] of Object.entries({
+    EGGHEAD_RUNTIME: "production",
+    EGGHEAD_LOGIN_ONLY_CANARY: "1",
+    DATABASE_URL: "mysql://reader:synthetic@aws.connect.psdb.cloud/egghead",
+    AUTH_DATABASE_URL: "mysql://auth:synthetic@aws.connect.psdb.cloud/egghead",
+    EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: KEY,
+    AUTH_SECRET: "synthetic-login-canary-secret",
+    AUTH_URL: BASE,
+    POSTMARK_API_KEY: "synthetic",
+    POSTMARK_FROM_EMAIL: "fixture@example.test",
+    SEND_EMAILS: "true",
+    GITHUB_CLIENT_ID: "synthetic-github",
+    GITHUB_CLIENT_SECRET: "synthetic-github-secret",
+    CREATE_USER_ON_LOGIN: "true",
+    EGGHEAD_ERASURE_BLOCK_REGISTRATION: "false",
+  }))
+    vi.stubEnv(name, value);
+  vi.stubEnv("EGGHEAD_AUTH_ENABLED", undefined);
+  vi.stubGlobal("AsyncLocalStorage", AsyncLocalStorage);
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (
+      (typeof input === "string" ? input : input instanceof URL ? input.href : input.url) !==
+      "https://api.postmarkapp.com/email"
+    )
+      throw new Error("Unexpected network");
+    if (providerFails) throw new Error(`${MEMBER} ${LINK_MATERIAL}`);
+    if (typeof init?.body !== "string") throw new Error("Missing synthetic mail body");
+    const body: unknown = JSON.parse(init.body);
+    const text = typeof body === "object" && body ? Reflect.get(body, "TextBody") : null;
+    if (typeof text !== "string") throw new Error("Missing synthetic text");
+    const link = text.match(
+      /https:\/\/login-canary\.example\.test\/api\/auth\/callback\/postmark\?[^\s<>]+/,
+    )?.[0];
+    if (!link) throw new Error("Missing synthetic sign-in link");
+    sent.push(link.replaceAll("&amp;", "&"));
+    return Response.json({ MessageID: "synthetic" });
+  });
+  for (const method of ["error", "warn", "info", "log", "debug"] as const)
+    vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
+      logs.push(args);
+    });
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
+
+async function request(path: string, options: { method?: string; body?: URLSearchParams } = {}) {
+  const { NextRequest } = await import("next/server");
+  const route = await import("../../src/app/api/auth/[...nextauth]/route");
+  const cookie = [...fixture.cookies].map(([key, value]) => `${key}=${value}`).join("; ");
+  const req = new NextRequest(path.startsWith("https:") ? path : `${BASE}/api/auth/${path}`, {
+    method: options.method ?? "GET",
+    headers: { cookie, "content-type": "application/x-www-form-urlencoded" },
+    ...(options.body ? { body: options.body } : {}),
+  });
+  const res = options.method === "POST" ? await route.POST(req) : await route.GET(req);
+  for (const header of res.headers.getSetCookie()) {
+    const first = header.split(";")[0];
+    const index = first?.indexOf("=") ?? -1;
+    if (first && index > 0) fixture.cookies.set(first.slice(0, index), first.slice(index + 1));
+  }
+  return res;
+}
+async function signIn(email: string) {
+  const csrf: unknown = await (await request("csrf")).json();
+  const token = csrf && typeof csrf === "object" ? Reflect.get(csrf, "csrfToken") : null;
+  if (typeof token !== "string") throw new Error("Missing real CSRF");
+  return request("signin/postmark", {
+    method: "POST",
+    body: new URLSearchParams({ email, csrfToken: token, callbackUrl: `${BASE}/profile` }),
+  });
+}
+function capturedLink() {
+  const link = sent.at(-1);
+  if (!link) throw new Error("No synthetic link");
+  return link;
+}
+function assertPrivateLogs() {
+  const output = inspect(logs, { depth: 8 });
+  for (const value of [
+    MEMBER,
+    UNKNOWN,
+    LINK_MATERIAL,
+    ...sent,
+    ...sent.map((url) => new URL(url).searchParams.get("token") ?? LINK_MATERIAL),
+  ])
+    expect(output).not.toContain(value);
+  expect(output).not.toContain("/callback/postmark?");
+}
+async function noSession() {
+  expect(await (await request("session")).json()).toBeNull();
+  expect(fixture.sessions.size).toBe(0);
+}
+
+it("assembled canary exposes only magic links even with GitHub credentials present", async () => {
+  expect(Object.keys(await (await request("providers")).json())).toEqual(["postmark"]);
+  await request("signin/github");
+  await request("callback/github?code=synthetic");
+  expect(sent).toEqual([]);
+  await noSession();
+  assertPrivateLogs();
+});
+it("actual callback signs in the unchanged existing member once and reads the session", async () => {
+  await signIn(MEMBER);
+  expect(sent).toHaveLength(1);
+  expect(fixture.tokens.size).toBe(2);
+  const link = capturedLink();
+  const callback = await request(link);
+  expect(callback.headers.get("location")).toBe(`${BASE}/profile`);
+  expect(await (await request("session")).json()).toMatchObject({
+    user: { id: "existing", email: MEMBER },
+  });
+  expect(fixture.tokens.size).toBe(0);
+  expect(fixture.users.size).toBe(1);
+  expect(fixture.sessions.size).toBe(1);
+  fixture.cookies.clear();
+  await request(link);
+  expect(fixture.sessions.size).toBe(1);
+  expect(fixture.sql.filter((q) => q.reader).every((q) => /^select /i.test(q.sql))).toBe(true);
+  assertPrivateLogs();
+});
+it.each([-5000, 5000])(
+  "an unused link refuses a replacement with %sms app-clock skew and burns its token",
+  async (skew) => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now + skew);
+    await signIn(MEMBER);
+    clock.mockRestore();
+    const link = capturedLink();
+    fixture.users.clear();
+    fixture.users.set("replacement", {
+      id: "replacement",
+      email: MEMBER,
+      role: "user",
+      fields: "{}",
+      emailVerified: null,
+      createdAt: new Date(now + 100),
+    });
+    const response = await request(link);
+    expect(response.headers.get("location")).toBe(`${BASE}/login?error=Verification`);
+    await noSession();
+    expect(fixture.tokens.size).toBe(0);
+    await request(link);
+    await noSession();
+    assertPrivateLogs();
+  },
+);
+it("binding insertion failure rolls back the ordinary token and keeps its fixed signal", async () => {
+  fixture.failBindingInsert = true;
+  await signIn(MEMBER);
+  expect(fixture.tokens.size).toBe(0);
+  expect(logs.filter((args) => args[0] === "[auth] Login-only token persistence failed")).toEqual([
+    ["[auth] Login-only token persistence failed"],
+  ]);
+  await noSession();
+  assertPrivateLogs();
+});
+it("the non-email binding row cannot be presented as a sign-in token", async () => {
+  await signIn(MEMBER);
+  const link = capturedLink();
+  const binding = [...fixture.tokens.values()].find((row) => row["identifier"] !== MEMBER);
+  if (typeof binding?.["identifier"] !== "string" || typeof binding["token"] !== "string")
+    throw new Error("Missing synthetic binding");
+  expect(binding["identifier"]).not.toContain("@");
+  const { authConfig } = await import("../../src/coursebuilder/auth-config");
+  await expect(
+    authConfig.adapter?.useVerificationToken?.({
+      identifier: binding["identifier"],
+      token: binding["token"],
+    }),
+  ).resolves.toBeNull();
+  const forged = new URL(link);
+  forged.searchParams.set("email", binding["identifier"]);
+  forged.searchParams.set("token", binding["token"]);
+  await request(forged.href);
+  await noSession();
+  expect(fixture.tokens.size).toBe(2);
+  await request(link);
+  expect(fixture.sessions.size).toBe(1);
+  expect(fixture.tokens.size).toBe(0);
+  assertPrivateLogs();
+});
+it("a legacy token without a bound user id refuses and is burned", async () => {
+  await signIn(MEMBER);
+  const link = capturedLink();
+  for (const key of fixture.tokens.keys()) if (key !== MEMBER) fixture.tokens.delete(key);
+  await request(link);
+  await noSession();
+  expect(fixture.tokens.size).toBe(0);
+  assertPrivateLogs();
+});
+it("unknown requests and an already-issued now-unknown callback cannot mail or create a session", async () => {
+  await signIn(UNKNOWN);
+  expect(sent).toHaveLength(0);
+  expect(fixture.tokens.size).toBe(0);
+  await signIn(MEMBER);
+  const link = capturedLink();
+  sent.length = 0;
+  fixture.users.clear();
+  await request(link);
+  expect(sent).toHaveLength(0);
+  await noSession();
+  expect(fixture.users.size).toBe(0);
+  expect(fixture.tokens.size).toBe(0);
+  assertPrivateLogs();
+});
+it("suppressed requests and a link issued before suppression cannot send, reclaim or authenticate", async () => {
+  await signIn(MEMBER);
+  const link = capturedLink();
+  sent.length = 0;
+  fixture.suppressed.add(await suppressionHmac(MEMBER, KEY));
+  await signIn(MEMBER);
+  await request(link);
+  expect(sent).toHaveLength(0);
+  await noSession();
+  expect(fixture.suppressed.size).toBe(1);
+  expect(fixture.tokens.size).toBe(0);
+  assertPrivateLogs();
+});
+async function ownForm(email: string) {
+  const { actionAsyncStorage } =
+    await import("next/dist/server/app-render/action-async-storage.external");
+  const { isRedirectError } = await import("next/dist/client/components/redirect-error");
+  const { signInFromOwnForm } = await import("../../src/server/self-service-sign-in");
+  const form = new FormData();
+  form.set("email", email);
+  form.set("redirectTo", "/profile");
+  try {
+    return await actionAsyncStorage.run({ isAction: true }, () =>
+      signInFromOwnForm({ email, form }),
+    );
+  } catch (error) {
+    // Server action redirects and Auth.js access refusals are expected outcomes.
+    if (isRedirectError(error)) return { redirect: error.digest };
+    if (error instanceof Error && error.message === "Login-only sign-in failed")
+      return { error: error.message };
+    throw error;
+  }
+}
+function outwardCookies(values: string[]) {
+  return values.map((value) => {
+    const [pair = ""] = value.split(";");
+    const separator = pair.indexOf("=");
+    if (!pair.slice(0, separator).endsWith("authjs.csrf-token")) return value;
+    // Only the random CSRF token/hash varies; all other cookie values and
+    // attributes compare exactly, so masking cannot hide identity markers.
+    expect(decodeURIComponent(pair.slice(separator + 1))).toMatch(/^[a-f0-9]{64}\|[a-f0-9]{64}$/);
+    return value.replace(/=[^;]*/, "=<csrf-nonce>");
+  });
+}
+it.each([
+  ["public", "healthy"],
+  ["own-form", "healthy"],
+  ["public", "provider"],
+  ["own-form", "provider"],
+  ["public", "sql"],
+  ["own-form", "sql"],
+  ["public", "token-store"],
+  ["own-form", "token-store"],
+])(
+  "%s %s: member, unknown and suppressed requests have the same outward response",
+  async (surface, failure) => {
+    providerFails = failure === "provider";
+    fixture.failSql = failure === "sql";
+    fixture.failTokenInsert = failure === "token-store";
+    async function outcome(identity: "member" | "unknown" | "suppressed") {
+      fixture.cookies.clear();
+      fixture.responseHeaders.delete("set-cookie");
+      fixture.tokens.clear();
+      fixture.suppressed.clear();
+      sent.length = 0;
+      if (identity === "suppressed") fixture.suppressed.add(await suppressionHmac(MEMBER, KEY));
+      const email = identity === "unknown" ? UNKNOWN : MEMBER;
+      let result: unknown;
+      if (surface === "public") {
+        const response = await signIn(email);
+        result = {
+          status: response.status,
+          headers: [...response.headers].filter(([name]) => name !== "set-cookie"),
+          body: await response.text(),
+          cookies: outwardCookies(response.headers.getSetCookie()),
+        };
+      } else {
+        result = {
+          result: await ownForm(email),
+          cookies: outwardCookies(fixture.responseHeaders.getSetCookie()),
+        };
+      }
+      expect(sent.length).toBe(
+        identity === "member" && (failure === "healthy" || failure === "token-store") ? 1 : 0,
+      );
+      expect(fixture.tokens.size).toBe(
+        identity === "member" && (failure === "healthy" || failure === "provider") ? 2 : 0,
+      );
+      expect(fixture.sessions.size).toBe(0);
+      return result;
+    }
+    // These share an isolated fixture: exercise each state sequentially.
+    const outcomes = [
+      await outcome("member"),
+      await outcome("unknown"),
+      await outcome("suppressed"),
+    ];
+    expect(outcomes[1]).toEqual(outcomes[0]);
+    expect(outcomes[2]).toEqual(outcomes[0]);
+    if (failure === "provider") {
+      const signals = logs.filter((args) => args[0] === "[auth] Login-only email delivery failed");
+      expect(signals).toEqual([["[auth] Login-only email delivery failed"]]);
+    }
+    if (failure === "token-store") {
+      expect(
+        logs.filter((args) => args[0] === "[auth] Login-only token persistence failed"),
+      ).toEqual([["[auth] Login-only token persistence failed"]]);
+    }
+    assertPrivateLogs();
+  },
+);
+it("canary suppression is authoritative on the primary auth pool even if the reader is stale", async () => {
+  fixture.staleReader = true;
+  fixture.suppressed.add(await suppressionHmac(MEMBER, KEY));
+  await signIn(MEMBER);
+  expect(sent).toHaveLength(0);
+  expect(fixture.tokens.size).toBe(0);
+  const reads = fixture.sql.filter((query) => query.sql.includes("egghead_ErasureSuppression"));
+  expect(reads.length).toBeGreaterThan(0);
+  expect(reads.every((query) => !query.reader)).toBe(true);
+  expect(fixture.pools.find((pool) => pool.user === "auth")?.database).toBe("@primary");
+  assertPrivateLogs();
+});
+it("the assembled own form signs in only an existing identity and never reclaims suppression", async () => {
+  await ownForm(UNKNOWN);
+  expect(sent).toHaveLength(0);
+  expect(fixture.tokens.size).toBe(0);
+  await ownForm(MEMBER);
+  expect(sent).toHaveLength(1);
+  const link = capturedLink();
+  sent.length = 0;
+  fixture.suppressed.add(await suppressionHmac(MEMBER, KEY));
+  await ownForm(MEMBER);
+  await request(link);
+  expect(sent).toHaveLength(0);
+  await noSession();
+  expect(fixture.suppressed.size).toBe(1);
+  expect(
+    fixture.sql.some((q) => /update `egghead_ErasureSuppression`|SelfSignIn/i.test(q.sql)),
+  ).toBe(false);
+  assertPrivateLogs();
+});
+it("storage rejects creation and a disappearing user cannot register during callback", async () => {
+  const { authConfig } = await import("../../src/coursebuilder/auth-config");
+  await expect(
+    authConfig.adapter?.createUser?.({
+      id: "must-not-be-created",
+      email: UNKNOWN,
+      emailVerified: null,
+    }),
+  ).rejects.toThrow();
+  await signIn(MEMBER);
+  fixture.disappearOnConsume = true;
+  await request(capturedLink());
+  await noSession();
+  expect(fixture.users.size).toBe(0);
+  assertPrivateLogs();
+});
+it.each([
+  "AUTH_SECRET",
+  "AUTH_DATABASE_URL",
+  "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY",
+  "SEND_EMAILS",
+  "POSTMARK_API_KEY",
+  "POSTMARK_FROM_EMAIL",
+])("missing %s refuses before delivery and leaks no auth material", async (name) => {
+  vi.stubEnv(name, undefined);
+  if (name === "AUTH_SECRET") {
+    expect((await request("csrf")).status).toBe(500);
+  } else await signIn(MEMBER);
+  expect(sent).toHaveLength(0);
+  expect(fixture.sessions.size).toBe(0);
+  assertPrivateLogs();
+});
+it.each(["sql", "provider"])(
+  "%s errors stay closed and do not log addresses/links",
+  async (where) => {
+    fixture.failSql = where === "sql";
+    providerFails = where === "provider";
+    await signIn(MEMBER);
+    expect(fixture.sessions.size).toBe(0);
+    assertPrivateLogs();
+  },
+);
+it("a newly suppressed existing session is no longer readable without revoking its row", async () => {
+  await signIn(MEMBER);
+  await request(capturedLink());
+  fixture.suppressed.add(await suppressionHmac(MEMBER, KEY));
+  expect(await (await request("session")).json()).toBeNull();
+  expect(fixture.sessions.size).toBe(1);
+  assertPrivateLogs();
+});
+it("the own form closes SQL/provider causes before the server-action error surface", async () => {
+  fixture.failSql = true;
+  await ownForm(MEMBER);
+  assertPrivateLogs();
+  fixture.failSql = false;
+  providerFails = true;
+  await ownForm(MEMBER);
+  assertPrivateLogs();
+  expect(fixture.sessions.size).toBe(0);
+});
+it.each([
+  "mysql://reader:synthetic@aws.connect.psdb.cloud/egghead",
+  "mysql://auth:synthetic@other.connect.psdb.cloud/egghead",
+  "mysql://auth:synthetic@aws.connect.psdb.cloud/other",
+])("the writer refuses reader identity reuse or wrong target %s", async (writer) => {
+  vi.stubEnv("AUTH_DATABASE_URL", writer);
+  await signIn(MEMBER);
+  expect(sent).toHaveLength(0);
+  expect(fixture.tokens.size).toBe(0);
+  assertPrivateLogs();
+});
+it("local-on-Vercel cannot open the production canary", async () => {
+  vi.stubEnv("EGGHEAD_RUNTIME", "local");
+  vi.stubEnv("DATABASE_URL", "mysql://reader@127.0.0.1:3307/canary_test");
+  vi.stubEnv("VERCEL", "1");
+  const { isLoginOnlyCanary } = await import("../../src/coursebuilder/login-only-canary");
+  expect(isLoginOnlyCanary()).toBe(false);
+  expect((await request("providers")).status).toBe(404);
+});
+it("claims a stored exact token once at the selected storage boundary", async () => {
+  await signIn(MEMBER);
+  const token = fixture.tokens.get(MEMBER)?.["token"];
+  if (typeof token !== "string") throw new Error("Missing stored synthetic token");
+  const { authConfig } = await import("../../src/coursebuilder/auth-config");
+  await expect(
+    authConfig.adapter?.useVerificationToken?.({ identifier: MEMBER, token }),
+  ).resolves.toMatchObject({ identifier: MEMBER, token });
+  await expect(
+    authConfig.adapter?.useVerificationToken?.({ identifier: MEMBER, token }),
+  ).resolves.toBeNull();
+});
+it.each([undefined, "0", "true", " 1"])(
+  "off or malformed flag %s preserves standard behavior",
+  async (flag) => {
+    vi.stubEnv("EGGHEAD_LOGIN_ONLY_CANARY", flag);
+    const { authConfig } = await import("../../src/coursebuilder/auth-config");
+    expect(authConfig.logger).toBeUndefined();
+    expect(Object.keys(await (await request("providers")).json())).toEqual(["github", "postmark"]);
+    const { getCourseBuilderAdapter } = await import("../../src/db/adapter");
+    expect(Object.getOwnPropertyDescriptor(authConfig.adapter ?? {}, "createUser")?.value).toBe(
+      Object.getOwnPropertyDescriptor(getCourseBuilderAdapter(), "createUser")?.value,
+    );
+  },
+);
+it("beta ignores the production canary flag and retains its own opt-in", async () => {
+  vi.stubEnv("EGGHEAD_RUNTIME", "beta");
+  vi.stubEnv("EGGHEAD_BETA_DB_APPROVED", "true");
+  const { isLoginOnlyCanary } = await import("../../src/coursebuilder/login-only-canary");
+  expect(isLoginOnlyCanary()).toBe(false);
+  expect((await request("providers")).status).toBe(404);
+  vi.stubEnv("EGGHEAD_AUTH_ENABLED", "1");
+  vi.resetModules();
+  expect(Object.keys(await (await request("providers")).json())).toEqual(["github", "postmark"]);
+});

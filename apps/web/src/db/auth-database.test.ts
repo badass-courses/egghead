@@ -8,7 +8,11 @@ const driver = vi.hoisted(() => {
   const query = vi.fn(async (_sql: unknown, _params?: unknown[]): Promise<[unknown[][]]> => [[]]);
   const execute = vi.fn(async (_sql: unknown, _params?: unknown[]): Promise<[unknown[][]]> => [[]]);
   const connection = { query, execute };
-  const pool = { ...connection, getConnection: async () => connection };
+  const pool = {
+    ...connection,
+    pool: { on: vi.fn<(event: string, listener: unknown) => void>() },
+    getConnection: async () => connection,
+  };
   return { query, execute, pool, createPool: vi.fn<(options: unknown) => typeof pool>(() => pool) };
 });
 vi.mock("mysql2/promise", () => ({ default: { createPool: driver.createPool } }));
@@ -88,6 +92,36 @@ describe("separate auth database capability", () => {
       ssl: { rejectUnauthorized: true, verifyIdentity: true, minVersion: "TLSv1.2" },
     });
     expect(driver.execute).toHaveBeenCalledOnce();
+    // Canary-unset beta retains its existing connection setup byte-for-byte.
+    expect(driver.pool.pool.on).not.toHaveBeenCalled();
+    expect(driver.createPool.mock.calls[0]?.[0]).not.toHaveProperty("timezone");
+  });
+
+  it("initializes canary SQL connections to UTC and closes failed setup without exposing causes", async () => {
+    vi.stubEnv("EGGHEAD_RUNTIME", "production");
+    vi.stubEnv("EGGHEAD_LOGIN_ONLY_CANARY", "1");
+    vi.stubEnv("AUTH_SECRET", "synthetic");
+    vi.stubEnv("SEND_EMAILS", "true");
+    vi.stubEnv("POSTMARK_API_KEY", "synthetic");
+    vi.stubEnv("POSTMARK_FROM_EMAIL", "fixture@example.test");
+    const { getAuthMysqlPool } = await import("./auth-database");
+    getAuthMysqlPool();
+    expect(driver.createPool.mock.calls[0]?.[0]).toMatchObject({ timezone: "Z" });
+    const [event, listener] = driver.pool.pool.on.mock.calls[0] ?? [];
+    expect(event).toBe("connection");
+    if (typeof listener !== "function") throw new Error("Missing auth connection setup");
+    const raw = {
+      query: vi.fn<(sql: string, callback: (error: Error | null) => void) => void>(),
+      destroy: vi.fn(),
+    };
+    Reflect.apply(listener, undefined, [raw]);
+    expect(raw.query).toHaveBeenCalledWith("SET time_zone = '+00:00'", expect.any(Function));
+    const callback = raw.query.mock.calls[0]?.[1];
+    if (!callback) throw new Error("Missing UTC setup callback");
+    callback(null);
+    expect(raw.destroy).not.toHaveBeenCalled();
+    callback(new Error("synthetic private SQL cause"));
+    expect(raw.destroy).toHaveBeenCalledOnce();
   });
 
   it("never falls back to the main database credential", async () => {

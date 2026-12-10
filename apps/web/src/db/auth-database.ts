@@ -1,7 +1,8 @@
 import mysql from "mysql2/promise";
 import { AUTH_QUERY_FINGERPRINTS, authQueryFingerprint } from "./auth-query-fingerprints";
 
-import { isBetaAuthEnabled, requireBetaAuthSuppressionKey } from "../coursebuilder/auth-capability";
+import { isLoginOnlyCanary, requireConstrainedAuth } from "../coursebuilder/login-only-canary";
+import { getEggheadRuntime } from "../runtime";
 import { getEnv } from "../env";
 import { assertDatabaseUrlForRuntime, mysqlConnectionOptionsFromUrl } from "./local-docker";
 
@@ -78,8 +79,7 @@ function snapshotAuthValues(sql: string, embedded: unknown, direct: unknown) {
 }
 
 function snapshotActiveAuthQuery(statement: unknown, direct: unknown) {
-  if (!isBetaAuthEnabled()) throw new Error("Beta auth writer is disabled");
-  requireBetaAuthSuppressionKey();
+  requireConstrainedAuth();
   const snapshot = snapshotAuthStatement(statement);
   assertAuthStatement(snapshot.sql);
   return {
@@ -112,8 +112,7 @@ function guardAuthConnection<T extends mysql.Connection | mysql.Pool>(connection
 }
 
 export function getAuthMysqlPool() {
-  if (!isBetaAuthEnabled()) throw new Error("Beta auth writer is disabled");
-  requireBetaAuthSuppressionKey();
+  requireConstrainedAuth();
   if (pool) return pool;
   const raw = getEnv("AUTH_DATABASE_URL");
   if (!raw) throw new Error("Beta auth requires AUTH_DATABASE_URL");
@@ -123,11 +122,27 @@ export function getAuthMysqlPool() {
     // Never include a malformed credential-bearing URL or transport error.
     throw new Error("Beta auth database is not approved for this runtime");
   }
-  pool = guardAuthConnection(
-    mysql.createPool({
-      ...mysqlConnectionOptionsFromUrl(raw),
-      multipleStatements: false,
-    }),
-  );
+  const authPool = mysql.createPool({
+    ...mysqlConnectionOptionsFromUrl(raw),
+    // PlanetScale/Vitess supported tablet target; credentials still bind the
+    // approved branch. Do not inherit a replica/default target for auth.
+    ...(isLoginOnlyCanary() && getEggheadRuntime() === "production"
+      ? { database: "@primary" }
+      : {}),
+    multipleStatements: false,
+    ...(isLoginOnlyCanary() ? { timezone: "Z" } : {}),
+  });
+  // Drizzle decodes timestamps as UTC; the SQL session must agree, even when
+  // MySQL's global default is non-UTC. mysql2 queues this before borrower work.
+  // PromisePool's event typing incorrectly describes a promise connection;
+  // the exposed underlying pool emits the actual callback-based connection.
+  if (isLoginOnlyCanary()) {
+    authPool.pool.on("connection", (connection) => {
+      connection.query("SET time_zone = '+00:00'", (error) => {
+        if (error) connection.destroy();
+      });
+    });
+  }
+  pool = guardAuthConnection(authPool);
   return pool;
 }

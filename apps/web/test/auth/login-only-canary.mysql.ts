@@ -1,0 +1,428 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { readFile } from "node:fs/promises";
+import mysql from "mysql2/promise";
+import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
+
+// Explicit separate physical proof: no database/application modules mocked.
+// This command requires a new suite-owned DB in a disposable loopback MySQL.
+const BASE = "https://local-canary.example.test";
+const EMAIL = "physical-member@example.test";
+const KEY = "synthetic-physical-canary-key";
+const cookies = new Map<string, string>();
+const links: string[] = [];
+let admin: mysql.Connection;
+let fetches = 0;
+let mailFails = false;
+const safeLogs: unknown[][] = [];
+
+beforeAll(async () => {
+  const raw = process.env["LOGIN_CANARY_MYSQL_URL"];
+  if (!raw) throw new Error("LOGIN_CANARY_MYSQL_URL is required for this explicit physical proof");
+  const target = new URL(raw);
+  if (
+    target.protocol !== "mysql:" ||
+    !["127.0.0.1", "localhost"].includes(target.hostname) ||
+    target.pathname !== "/login_canary_test"
+  )
+    throw new Error("Physical canary proof requires a new loopback login_canary_test database");
+  const server = new URL(target);
+  server.pathname = "/";
+  admin = await mysql.createConnection({ uri: server.toString(), multipleStatements: true });
+  await admin.query("SET GLOBAL time_zone = '-07:00'");
+  await admin.query("SET SESSION time_zone = '-07:00'");
+  await admin.query("CREATE DATABASE login_canary_test");
+  await admin.changeUser({ database: "login_canary_test" });
+  await admin.query(
+    await readFile(
+      new URL("../../../builder-egghead/test/fixtures/live-schema.sql", import.meta.url),
+      "utf8",
+    ),
+  );
+  await admin.query(
+    await readFile(
+      new URL("../../../../scripts/sql/erasure-suppression.sql", import.meta.url),
+      "utf8",
+    ),
+  );
+  await admin.query("CREATE USER 'canary_reader'@'%' IDENTIFIED BY ''");
+  await admin.query("CREATE USER 'canary_auth'@'%' IDENTIFIED BY ''");
+  await admin.query("GRANT SELECT ON login_canary_test.* TO 'canary_reader'@'%'");
+  await admin.query(
+    "GRANT SELECT, UPDATE (id, emailVerified) ON login_canary_test.egghead_User TO 'canary_auth'@'%'",
+  );
+  await admin.query(
+    "GRANT SELECT, INSERT, UPDATE, DELETE ON login_canary_test.egghead_Session TO 'canary_auth'@'%'",
+  );
+  await admin.query(
+    "GRANT SELECT, INSERT, DELETE ON login_canary_test.egghead_VerificationToken TO 'canary_auth'@'%'",
+  );
+  await admin.query(
+    "GRANT SELECT ON login_canary_test.egghead_ErasureSuppression TO 'canary_auth'@'%'",
+  );
+  await admin.query(
+    "INSERT INTO egghead_User (id,email,fields,createdAt) VALUES ('physical-member',?,'{}','2026-12-01 00:00:00')",
+    [EMAIL],
+  );
+  const reader = new URL(target);
+  reader.username = "canary_reader";
+  reader.password = "";
+  const auth = new URL(target);
+  auth.username = "canary_auth";
+  auth.password = "";
+  for (const [name, value] of Object.entries({
+    EGGHEAD_RUNTIME: "local",
+    EGGHEAD_LOGIN_ONLY_CANARY: "1",
+    DATABASE_URL: reader.toString(),
+    AUTH_DATABASE_URL: auth.toString(),
+    AUTH_SECRET: "synthetic-physical-secret",
+    EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: KEY,
+    AUTH_URL: BASE,
+    SEND_EMAILS: "true",
+    POSTMARK_API_KEY: "synthetic",
+    POSTMARK_FROM_EMAIL: "fixture@example.test",
+    GITHUB_CLIENT_ID: "synthetic",
+    GITHUB_CLIENT_SECRET: "synthetic",
+    CREATE_USER_ON_LOGIN: "true",
+  }))
+    vi.stubEnv(name, value);
+  vi.stubGlobal("AsyncLocalStorage", AsyncLocalStorage);
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url !== "https://api.postmarkapp.com/email")
+      throw new Error("Unexpected physical-proof network");
+    if (typeof init?.body !== "string") throw new Error("Missing synthetic mail");
+    const body: unknown = JSON.parse(init.body);
+    const text = body && typeof body === "object" ? Reflect.get(body, "TextBody") : null;
+    if (typeof text !== "string") throw new Error("Missing text body");
+    const link = text.match(
+      /https:\/\/local-canary\.example\.test\/api\/auth\/callback\/postmark\?[^\s<>]+/,
+    )?.[0];
+    if (!link) throw new Error("No synthetic callback link");
+    if (mailFails) throw new Error(`${EMAIL} ${link}`);
+    fetches++;
+    links.push(link.replaceAll("&amp;", "&"));
+    return Response.json({ MessageID: "synthetic" });
+  });
+  for (const name of ["info", "warn", "error", "log", "debug"] as const)
+    vi.spyOn(console, name).mockImplementation((...args: unknown[]) => {
+      safeLogs.push(args);
+    });
+});
+beforeEach(async () => {
+  cookies.clear();
+  links.length = 0;
+  fetches = 0;
+  mailFails = false;
+  safeLogs.length = 0;
+  await Promise.all(
+    ["Session", "VerificationToken", "ErasureSuppression", "User"].map((table) =>
+      admin.query(`DELETE FROM egghead_${table}`),
+    ),
+  );
+  await admin.execute(
+    "INSERT INTO egghead_User (id,email,fields,createdAt) VALUES ('physical-member',?,'{}','2026-12-01 00:00:00')",
+    [EMAIL],
+  );
+});
+afterAll(async () => {
+  const { getEggheadMysqlPool } = await import("../../src/db/local-docker");
+  const { getAuthMysqlPool } = await import("../../src/db/auth-database");
+  await getEggheadMysqlPool().end();
+  await getAuthMysqlPool().end();
+  await admin?.end();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
+async function request(path: string, body?: URLSearchParams, jar = cookies) {
+  const { NextRequest } = await import("next/server");
+  const { GET, POST } = await import("../../src/app/api/auth/[...nextauth]/route");
+  const req = new NextRequest(path.startsWith("https:") ? path : `${BASE}/api/auth/${path}`, {
+    method: body ? "POST" : "GET",
+    headers: {
+      cookie: [...jar].map(([k, v]) => `${k}=${v}`).join("; "),
+      "content-type": "application/x-www-form-urlencoded",
+    },
+    ...(body ? { body } : {}),
+  });
+  const response = body ? await POST(req) : await GET(req);
+  for (const cookie of response.headers.getSetCookie()) {
+    const first = cookie.split(";")[0];
+    const index = first?.indexOf("=") ?? -1;
+    if (first && index > 0) jar.set(first.slice(0, index), first.slice(index + 1));
+  }
+  return response;
+}
+async function signIn(email: string) {
+  const json: unknown = await (await request("csrf")).json();
+  const csrf = json && typeof json === "object" ? Reflect.get(json, "csrfToken") : null;
+  if (typeof csrf !== "string") throw new Error("Missing physical CSRF");
+  return request(
+    "signin/postmark",
+    new URLSearchParams({ email, csrfToken: csrf, callbackUrl: `${BASE}/profile` }),
+  );
+}
+async function count(table: "User" | "Session" | "VerificationToken") {
+  const [rows] = await admin.query<Array<mysql.RowDataPacket & { n: number }>>(
+    `SELECT COUNT(*) AS n FROM egghead_${table}`,
+  );
+  return Number(rows[0]?.n);
+}
+it("physical reader stays SELECT-only and constrained writer cannot create users", async () => {
+  const { getEggheadMysqlPool } = await import("../../src/db/local-docker");
+  const { getAuthMysqlPool } = await import("../../src/db/auth-database");
+  await expect(
+    getEggheadMysqlPool().execute("UPDATE egghead_User SET emailVerified=NOW()"),
+  ).rejects.toMatchObject({ code: "ER_TABLEACCESS_DENIED_ERROR" });
+  expect(() =>
+    getAuthMysqlPool().execute("INSERT INTO egghead_User (id,email) VALUES (?,?)", [
+      "no",
+      "no@example.test",
+    ]),
+  ).toThrow("outside the beta auth capability");
+  const { authConfig } = await import("../../src/coursebuilder/auth-config");
+  await expect(
+    authConfig.adapter?.createUser?.({ id: "no", email: "no@example.test", emailVerified: null }),
+  ).rejects.toThrow("registration is closed");
+  expect(await count("User")).toBe(1);
+});
+it("real MySQL callback consumes one token, verifies existing user and reads its real session", async () => {
+  await signIn(EMAIL);
+  expect(fetches).toBe(1);
+  expect(await count("VerificationToken")).toBe(2);
+  const link = links.at(-1);
+  if (!link) throw new Error("No synthetic link");
+  expect((await request(link)).headers.get("location")).toBe(`${BASE}/profile`);
+  expect(await (await request("session")).json()).toMatchObject({
+    user: { id: "physical-member", email: EMAIL },
+  });
+  expect(await count("VerificationToken")).toBe(0);
+  expect(await count("Session")).toBe(1);
+  expect(await count("User")).toBe(1);
+  cookies.clear();
+  await request(link);
+  expect(await (await request("session")).json()).toBeNull();
+  expect(await count("Session")).toBe(1);
+});
+it("unknown and preissued-then-suppressed identities produce no session/mail", async () => {
+  cookies.clear();
+  const baseline = fetches;
+  await signIn("physical-unknown@example.test");
+  expect(fetches).toBe(baseline);
+  expect(await count("VerificationToken")).toBe(0);
+  await signIn(EMAIL);
+  const link = links.at(-1);
+  if (!link) throw new Error("Missing synthetic link");
+  const hash = await suppressionHmac(EMAIL, KEY);
+  await admin.execute(
+    "INSERT INTO egghead_ErasureSuppression (hmac,source) VALUES (?,'local_canary_proof')",
+    [hash],
+  );
+  await signIn(EMAIL);
+  expect(fetches).toBe(baseline + 1);
+  await request(link);
+  expect(await (await request("session")).json()).toBeNull();
+  expect(await count("Session")).toBe(0);
+  expect(await count("VerificationToken")).toBe(0);
+  expect(await count("User")).toBe(1);
+  expect(Object.keys(await (await request("providers")).json())).toEqual(["postmark"]);
+  const output = JSON.stringify(safeLogs);
+  expect(output).not.toContain(EMAIL);
+  for (const url of links) expect(output).not.toContain(url);
+});
+it("a delivery outage stays generic and emits only the fixed redacted operational failure", async () => {
+  mailFails = true;
+  const response = await signIn(EMAIL);
+  expect(response.headers.get("location")).toBe(
+    `${BASE}/api/auth/verify-request?provider=postmark&type=email`,
+  );
+  expect(fetches).toBe(0);
+  expect(await count("Session")).toBe(0);
+  expect(safeLogs.filter((args) => args[0] === "[auth] Login-only email delivery failed")).toEqual([
+    ["[auth] Login-only email delivery failed"],
+  ]);
+  expect(JSON.stringify(safeLogs)).not.toContain(EMAIL);
+  expect(JSON.stringify(safeLogs)).not.toContain("/callback/postmark?");
+});
+it("two physically overlapping callbacks claim one token and the losing browser never authenticates", async () => {
+  await signIn(EMAIL);
+  const link = links.at(-1);
+  if (!link) throw new Error("Missing synthetic concurrent link");
+  const [rows] = await admin.execute<Array<mysql.RowDataPacket & { token: string }>>(
+    "SELECT token FROM egghead_VerificationToken WHERE identifier=?",
+    [EMAIL],
+  );
+  const token = rows[0]?.token;
+  if (!token) throw new Error("Missing stored token");
+  const jars = [new Map(cookies), new Map(cookies)];
+  await admin.beginTransaction();
+  await admin.execute(
+    "SELECT token FROM egghead_VerificationToken WHERE identifier=? AND token=? FOR UPDATE",
+    [EMAIL, token],
+  );
+  const pending = Promise.all(jars.map((jar) => request(link, undefined, jar)));
+  try {
+    // Both real auth connections have read the token and are blocked deleting
+    // the held row. This proves overlap, not a sequential replay or sleep race.
+    await vi.waitFor(
+      async () => {
+        const [waiting] = await admin.query<Array<mysql.RowDataPacket & { n: number }>>(
+          "SELECT COUNT(DISTINCT w.REQUESTING_ENGINE_TRANSACTION_ID) AS n " +
+            "FROM performance_schema.data_lock_waits AS w " +
+            "JOIN performance_schema.data_locks AS l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID " +
+            "WHERE l.OBJECT_SCHEMA='login_canary_test' AND l.OBJECT_NAME='egghead_VerificationToken'",
+        );
+        expect(Number(waiting[0]?.n)).toBe(2);
+      },
+      { timeout: 3000, interval: 20 },
+    );
+  } catch (error) {
+    await admin.rollback();
+    await pending;
+    throw error;
+  }
+  await admin.rollback();
+  const responses = await pending;
+  const winners = responses.filter(
+    (response) => response.headers.get("location") === `${BASE}/profile`,
+  );
+  expect(winners).toHaveLength(1);
+  expect(await count("Session")).toBe(1);
+  expect(await count("VerificationToken")).toBe(0);
+  await Promise.all(
+    responses.map(async (response, index) => {
+      const jar = jars[index];
+      if (!jar) throw new Error("Missing isolated browser");
+      const session: unknown = await (await request("session", undefined, jar)).json();
+      if (response.headers.get("location") === `${BASE}/profile`) {
+        expect(session).toMatchObject({ user: { id: "physical-member", email: EMAIL } });
+      } else {
+        expect(session).toBeNull();
+        await request(link, undefined, jar);
+        expect(await (await request("session", undefined, jar)).json()).toBeNull();
+      }
+    }),
+  );
+  expect(await count("Session")).toBe(1);
+});
+it("a refused link burns only its exact pair and cannot revive when suppression is lifted", async () => {
+  await signIn(EMAIL);
+  const link = links.at(-1);
+  if (!link) throw new Error("Missing synthetic link");
+  await admin.execute(
+    "INSERT INTO egghead_VerificationToken (identifier,token,expires) VALUES (?,?,?)",
+    [EMAIL, "other-synthetic-pair", new Date(Date.now() + 60_000)],
+  );
+  await admin.execute(
+    "INSERT INTO egghead_ErasureSuppression (hmac,source) VALUES (?,'local_canary_proof')",
+    [await suppressionHmac(EMAIL, KEY)],
+  );
+  await request(link);
+  expect(await count("Session")).toBe(0);
+  const [remaining] = await admin.execute<Array<mysql.RowDataPacket & { token: string }>>(
+    "SELECT token FROM egghead_VerificationToken WHERE identifier=?",
+    [EMAIL],
+  );
+  expect(remaining.map((row) => row.token)).toEqual(["other-synthetic-pair"]);
+  await admin.execute("UPDATE egghead_ErasureSuppression SET liftedAt=NOW(3)");
+  await request(link);
+  expect(await (await request("session")).json()).toBeNull();
+  expect(await count("Session")).toBe(0);
+  expect(await count("VerificationToken")).toBe(1);
+});
+it.each([-5000, 5000])(
+  "a replacement before first click refuses with %sms app-clock skew",
+  async (skew) => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now + skew);
+    await signIn(EMAIL);
+    clock.mockRestore();
+    const link = links.at(-1);
+    if (!link) throw new Error("Missing synthetic link");
+    await admin.execute("DELETE FROM egghead_User");
+    await admin.execute(
+      "INSERT INTO egghead_User (id,email,fields) VALUES ('replacement',?,'{}')",
+      [EMAIL],
+    );
+    const refused = await request(link);
+    expect(refused.headers.get("location")).toBe(`${BASE}/login?error=Verification`);
+    expect(await (await request("session")).json()).toBeNull();
+    expect(await count("Session")).toBe(0);
+    expect(await count("VerificationToken")).toBe(0);
+    await request(link);
+    expect(await (await request("session")).json()).toBeNull();
+    expect(await count("Session")).toBe(0);
+  },
+);
+it("the physical binding row cannot be used as a sign-in token", async () => {
+  await signIn(EMAIL);
+  const link = links.at(-1);
+  if (!link) throw new Error("Missing synthetic link");
+  const [rows] = await admin.execute<
+    Array<mysql.RowDataPacket & { identifier: string; token: string }>
+  >("SELECT identifier,token FROM egghead_VerificationToken WHERE identifier <> ?", [EMAIL]);
+  const binding = rows[0];
+  if (!binding) throw new Error("Missing physical binding");
+  expect(binding.identifier).not.toContain("@");
+  expect(binding.token).toBe("physical-member");
+  const { authConfig } = await import("../../src/coursebuilder/auth-config");
+  await expect(authConfig.adapter?.useVerificationToken?.(binding)).resolves.toBeNull();
+  const forged = new URL(link);
+  forged.searchParams.set("email", binding.identifier);
+  forged.searchParams.set("token", binding.token);
+  await request(forged.href);
+  expect(await (await request("session")).json()).toBeNull();
+  expect(await count("VerificationToken")).toBe(2);
+  await request(link);
+  expect(await (await request("session")).json()).toMatchObject({
+    user: { id: "physical-member" },
+  });
+  expect(await count("VerificationToken")).toBe(0);
+});
+it("a bound link remains valid with a different token lifetime", async () => {
+  await signIn(EMAIL);
+  const link = links.at(-1);
+  if (!link) throw new Error("Missing synthetic link");
+  await admin.execute(
+    "UPDATE egghead_VerificationToken SET expires=DATE_ADD(NOW(), INTERVAL 10 MINUTE)",
+  );
+  await request(link);
+  expect(await (await request("session")).json()).toMatchObject({
+    user: { id: "physical-member" },
+  });
+  expect(await count("VerificationToken")).toBe(0);
+});
+it("an unbound token is refused and burned", async () => {
+  await signIn(EMAIL);
+  const link = links.at(-1);
+  if (!link) throw new Error("Missing synthetic link");
+  await admin.execute("DELETE FROM egghead_VerificationToken WHERE identifier <> ?", [EMAIL]);
+  await request(link);
+  expect(await (await request("session")).json()).toBeNull();
+  expect(await count("Session")).toBe(0);
+  expect(await count("VerificationToken")).toBe(0);
+});
+it("auth reads UTC instants when the MySQL default and admin session are non-UTC", async () => {
+  await admin.execute("UPDATE egghead_User SET emailVerified='2030-01-01 00:00:00' WHERE email=?", [
+    EMAIL,
+  ]);
+  const { getAuthCourseBuilderAdapter } = await import("../../src/db/adapter");
+  const user = await getAuthCourseBuilderAdapter().getUserByEmail?.(EMAIL);
+  expect(user?.emailVerified).toEqual(new Date("2030-01-01T07:00:00.000Z"));
+});
+it("a link refused for a now-missing user is burned before a replacement identity can exist", async () => {
+  await signIn(EMAIL);
+  const link = links.at(-1);
+  if (!link) throw new Error("Missing synthetic link");
+  await admin.execute("DELETE FROM egghead_User");
+  await request(link);
+  expect(await count("VerificationToken")).toBe(0);
+  expect(await count("Session")).toBe(0);
+  await admin.execute("INSERT INTO egghead_User (id,email,fields) VALUES ('replacement',?,'{}')", [
+    EMAIL,
+  ]);
+  await request(link);
+  expect(await (await request("session")).json()).toBeNull();
+  expect(await count("Session")).toBe(0);
+});
