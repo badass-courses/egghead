@@ -38,7 +38,7 @@ const opSchema = z.strictObject({
   cbUserId: z.string().min(1),
   proofSha256: hmacSchema,
   paid: z.boolean(),
-  before: liftRowSchema,
+  before: z.strictObject({ hmac: hmacSchema, stateSha256: hmacSchema }),
 });
 const planSchema = z.strictObject({
   format: z.literal("egghead-returned-payer-lift/v1"),
@@ -191,7 +191,7 @@ export async function planReturnedLifts(input: {
       cbUserId: user.id,
       proofSha256: bridgeHash(canonicalBridge(subject)),
       paid: subject.paid,
-      before,
+      before: { hmac: before.hmac, stateSha256: bridgeHash(canonicalBridge(before)) },
     });
     counts.planned++;
     if (subject.paid) counts.paidPlanned++;
@@ -297,7 +297,7 @@ export async function applyReturnedLifts(input: {
         result.alreadyApplied++;
         return;
       }
-      if (canonicalBridge(row) !== canonicalBridge(op.before))
+      if (bridgeHash(canonicalBridge(row)) !== op.before.stateSha256)
         throw new Error("lift target changed after plan");
       const at = new Date(input.now()).toISOString();
       const after = {

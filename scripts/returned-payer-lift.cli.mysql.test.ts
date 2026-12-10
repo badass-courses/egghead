@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { chmod, readFile, writeFile } from "node:fs/promises";
+import { chmod, readFile, writeFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
@@ -32,6 +32,8 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
     dateStrings: true,
   });
   const previous = new Map<string, string | undefined>();
+  const readerUser = `lift_reader_${Date.now()}`;
+  const errorStreams: string[] = [];
   try {
     await db.execute(`CREATE DATABASE \`${schema}\``);
     await db.changeUser({ database: schema });
@@ -44,8 +46,8 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
       [JSON.stringify({ legacyRailsUserId: "20" })],
     );
     await db.execute(
-      "INSERT INTO egghead_ErasureSuppression (hmac,source,createdAt) VALUES (?,'rails_mailkick','2026-01-01')",
-      [f.hash],
+      "INSERT INTO egghead_ErasureSuppression (hmac,source,createdAt) VALUES (?,?,'2026-01-01')",
+      [f.hash, "Sensitive Person payer@example.invalid"],
     );
     const captured = await capture(f.rows, f.hash);
     const dir = join(captured.fixturePaths.data, "..");
@@ -78,6 +80,111 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
       previous.set(name, process.env[name]);
       process.env[name] = value;
     }
+    await db.query(`CREATE USER '${readerUser}'@'%' IDENTIFIED BY 'synthetic'`);
+    await db.query(`GRANT SELECT ON \`${schema}\`.* TO '${readerUser}'@'%'`);
+    const readEnv = {
+      RETURNED_LIFT_DATABASE_URL: `mysql://${readerUser}:synthetic@127.0.0.1:${guarded.url.port}/${schema}`,
+      RETURNED_LIFT_READER_USERNAME: readerUser,
+    };
+    const hashes = join(dir, "confirmed-hashes.txt");
+    await writeFile(hashes, `${f.hash}\n`, { mode: 0o600 });
+    const checkProcess = async (
+      path: string,
+      expected: number,
+      override: Record<string, string> = {},
+    ) => {
+      const ledgerBeforeCheck = canonicalBridge(
+        await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac"),
+      );
+      const auditBeforeCheck = canonicalBridge(
+        await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppressionAudit ORDER BY id"),
+      );
+      let status = 0;
+      let stdout = "";
+      let stderr = "";
+      try {
+        const result = await promisify(execFile)(
+          "pnpm",
+          ["--silent", "erasure:lift-check", "--hashes", path],
+          { env: { ...process.env, ...readEnv, ...override } },
+        );
+        stdout = result.stdout;
+        stderr = result.stderr;
+      } catch (error) {
+        assert.ok(error instanceof Error);
+        const code: unknown = Reflect.get(error, "code");
+        assert.equal(typeof code, "number");
+        status = Number(code);
+        stdout = String(Reflect.get(error, "stdout"));
+        stderr = String(Reflect.get(error, "stderr"));
+      }
+      errorStreams.push(stdout, stderr);
+      assert.equal(status, expected);
+      assert.equal(
+        canonicalBridge(
+          await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac"),
+        ),
+        ledgerBeforeCheck,
+      );
+      assert.equal(
+        canonicalBridge(
+          await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppressionAudit ORDER BY id"),
+        ),
+        auditBeforeCheck,
+      );
+      if (expected === 1) {
+        assert.equal(stdout, "");
+        assert.equal(stderr.includes("RETURNED_LIFT_FAILED"), true);
+      } else
+        assert.deepEqual(JSON.parse(stdout), {
+          command: "lift-check",
+          dryRun: true,
+          checked: 1,
+          present: 1,
+          activeLifts: expected === 2 ? 1 : 0,
+          missing: 0,
+          nextCommand: expected === 2 ? "pnpm erasure:rearm" : null,
+        });
+    };
+    await t.test(
+      "lift-check exit 0 and DB/parse exit 1 use SELECT-only credentials and never write",
+      async () => {
+        const before = canonicalBridge(
+          await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac"),
+        );
+        await checkProcess(hashes, 0);
+        await checkProcess(hashes, 1, {
+          RETURNED_LIFT_DATABASE_URL: `${readEnv.RETURNED_LIFT_DATABASE_URL}_missing`,
+        });
+        const malformed = join(dir, "malformed-hashes.txt");
+        await writeFile(malformed, "Sensitive Person payer@example.invalid\n", { mode: 0o600 });
+        await checkProcess(malformed, 1);
+        const readonly = await mysql.createConnection({
+          host: "127.0.0.1",
+          port: Number(guarded.url.port),
+          user: readerUser,
+          password: "synthetic",
+          database: schema,
+        });
+        try {
+          await assert.rejects(
+            readonly.execute("UPDATE egghead_ErasureSuppression SET liftedAt=NULL"),
+          );
+        } finally {
+          await readonly.end();
+        }
+        assert.equal(
+          canonicalBridge(
+            await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac"),
+          ),
+          before,
+        );
+        assert.equal(
+          (await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppressionAudit")).length,
+          0,
+        );
+      },
+    );
     await runReturnedPayerLift(["--command", "candidates", "--candidates", candidatePath]);
     const report = await runReturnedPayerLift([
       "--proof",
@@ -105,6 +212,40 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
         assert.equal(
           (await bridgeRows(db, "SELECT id FROM egghead_ErasureSuppressionAudit")).length,
           0,
+        );
+      },
+    );
+    await t.test(
+      "bad hash is the sole invalid field of a complete writer invocation and changes no ledger or audit row",
+      async () => {
+        const before = canonicalBridge(
+          await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac"),
+        );
+        const audits = canonicalBridge(
+          await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppressionAudit ORDER BY id"),
+        );
+        await assert.rejects(
+          runReturnedPayerLift([
+            ...base.map((value) => (value === hash ? "f".repeat(64) : value)),
+            "--apply",
+            "--proof-reader",
+            reader,
+            "--receipt",
+            join(dir, "bad-hash-receipt.json"),
+          ]),
+          /hash mismatch/,
+        );
+        assert.equal(
+          canonicalBridge(
+            await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac"),
+          ),
+          before,
+        );
+        assert.equal(
+          canonicalBridge(
+            await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppressionAudit ORDER BY id"),
+          ),
+          audits,
         );
       },
     );
@@ -161,18 +302,28 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
       },
     );
     await t.test(
-      "historical replay preserves the lift and reports its count; explicit approved event re-arms it",
-      async () => {
-        const before = await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression");
+      "historical replay preserves lifted and non-lifted metadata; explicit approved event re-arms it",
+      async (history) => {
+        const adjacent = "b".repeat(64);
+        await db.execute(
+          "INSERT INTO egghead_ErasureSuppression (hmac,source,createdAt,liftedSource,railsReturnedAt,railsReturnedUserId,reErasedAt,selfSignInNonce) VALUES (?,?,'2026-01-01',?,'2026-02-01','99','2026-03-01','synthetic-kept-nonce')",
+          [adjacent, "Sensitive Person", "Sensitive Person payer@example.invalid"],
+        );
+        const before = await bridgeRows(
+          db,
+          "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac",
+        );
         await db.beginTransaction();
-        assert.deepEqual(await appendSuppressionHashes(db, [f.hash]), {
-          verified: 1,
+        assert.deepEqual(await appendSuppressionHashes(db, [f.hash, adjacent]), {
+          verified: 2,
           liftedInReplay: 1,
         });
         await db.commit();
-        assert.deepEqual(await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression"), before);
-        const hashes = join(dir, "confirmed-hashes.txt");
-        await writeFile(hashes, `${f.hash}\n`, { mode: 0o600 });
+        assert.deepEqual(
+          await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac"),
+          before,
+        );
+        await checkProcess(hashes, 2);
         const checked = await runReturnedPayerLift(["--command", "lift-check", "--hashes", hashes]);
         assert.equal("activeLifts" in checked && checked.activeLifts, 1);
         await assert.rejects(
@@ -190,6 +341,7 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
             assert.equal(Reflect.get(error, "code"), 2);
             const stdout: unknown = Reflect.get(error, "stdout");
             assert.equal(typeof stdout, "string");
+            errorStreams.push(String(stdout), String(Reflect.get(error, "stderr")));
             assert.equal(String(stdout).includes(f.hash), false);
             assert.equal(String(stdout).includes("pnpm erasure:rearm"), true);
             return true;
@@ -209,6 +361,49 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
         ];
         await runReturnedPayerLift([...sourceArgs, "--hashes", hashes, "--plan", rearmPlan]);
         const approvedHash = bridgeHash(await readFile(rearmPlan, "utf8"));
+        await history.test(
+          "confirmed re-erasure audit failure rolls back all row and allowance changes",
+          async () => {
+            const priorLedger = canonicalBridge(
+              await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac"),
+            );
+            const auditBefore = canonicalBridge(
+              await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppressionAudit ORDER BY id"),
+            );
+            await db.query(
+              "CREATE TRIGGER confirmed_audit_refusal BEFORE INSERT ON egghead_ErasureSuppressionAudit FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='synthetic audit failure'",
+            );
+            try {
+              await assert.rejects(
+                runReturnedPayerLift([
+                  ...sourceArgs,
+                  "--plan",
+                  rearmPlan,
+                  "--hash",
+                  approvedHash,
+                  "--apply",
+                  "--receipt",
+                  join(dir, "failed-rearm-receipt.json"),
+                ]),
+                /synthetic audit failure/,
+              );
+              assert.equal(
+                canonicalBridge(
+                  await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac"),
+                ),
+                priorLedger,
+              );
+              assert.equal(
+                canonicalBridge(
+                  await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppressionAudit ORDER BY id"),
+                ),
+                auditBefore,
+              );
+            } finally {
+              await db.query("DROP TRIGGER confirmed_audit_refusal");
+            }
+          },
+        );
         const rearmed = await runReturnedPayerLift([
           ...sourceArgs,
           "--plan",
@@ -249,7 +444,30 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
         );
       },
     );
+    await t.test(
+      "all generated plans, held files, receipts and subprocess streams exclude source names and addresses",
+      async () => {
+        const inputs = new Set([
+          proofPath,
+          captured.fixturePaths.data,
+          captured.fixturePaths.trace,
+        ]);
+        const paths = (await readdir(dir))
+          .map((name) => join(dir, name))
+          .filter((path) => path.endsWith(".json") && !inputs.has(path));
+        assert.ok(paths.includes(planPath));
+        assert.ok(paths.includes(heldPath));
+        assert.ok(paths.includes(join(dir, "applied.json")));
+        assert.ok(paths.includes(join(dir, "rearmed.json")));
+        const contents = await Promise.all(paths.map((path) => readFile(path, "utf8")));
+        for (const bytes of [...contents, ...errorStreams]) {
+          assert.equal(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i.test(bytes), false);
+          assert.equal(bytes.includes("Sensitive Person"), false);
+        }
+      },
+    );
   } finally {
+    await db.query(`DROP USER IF EXISTS '${readerUser}'@'%'`);
     for (const [name, value] of previous) {
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;

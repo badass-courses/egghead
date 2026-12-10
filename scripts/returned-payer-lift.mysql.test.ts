@@ -11,7 +11,18 @@ import {
   returnedLiftMysqlStore,
   rearmErasureRows,
 } from "../apps/web/src/access/returned-payer-mysql";
-import { renewalSuppression } from "../apps/web/src/subscriptions/renewal/delivery";
+import {
+  renewalSuppression,
+  renewalEmail,
+  sendRenewalNotice,
+} from "../apps/web/src/subscriptions/renewal/delivery";
+import { sendEmail } from "../apps/web/src/coursebuilder/email-delivery";
+import { getEggheadMysqlPool } from "../apps/web/src/db/local-docker";
+import {
+  importProgressBatch,
+  emptyProgressImportReceipt,
+  UnmappedContentTally,
+} from "../apps/web/src/progress/import";
 import { liftFixture } from "./returned-payer-lift.test";
 import { FIXTURE_DDL } from "./access-delta.fixtures";
 
@@ -101,6 +112,43 @@ await test("native MySQL: fresh proof, lift-only update, audit, retry, rollback 
       }
       assert.equal(canonicalBridge(await readLiftSnapshot(db)), before);
     });
+    await t.test(
+      "confirmed re-arm committed between planning and FIRST lift apply wins",
+      async () => {
+        const baseline = (await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression"))[0];
+        assert.ok(baseline);
+        try {
+          await db.beginTransaction();
+          await rearmErasureRows(db, {
+            hmacs: [hash],
+            evidenceSha256: "c".repeat(64),
+            approvalSha256: "b".repeat(64),
+            at: new Date(now).toISOString(),
+            source: "confirmed_erasure",
+            authority: "custody_erase_receipt",
+          });
+          await db.commit();
+          const before = canonicalBridge(
+            await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression"),
+          );
+          const audits = canonicalBridge(
+            await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppressionAudit"),
+          );
+          await assert.rejects(applyReturnedLifts(input), /target changed/);
+          assert.equal(
+            canonicalBridge(await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression")),
+            before,
+          );
+          assert.equal(
+            canonicalBridge(await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppressionAudit")),
+            audits,
+          );
+        } finally {
+          await db.query("UPDATE egghead_ErasureSuppression SET ? WHERE hmac=?", [baseline, hash]);
+          await db.execute("DELETE FROM egghead_ErasureSuppressionAudit");
+        }
+      },
+    );
     await t.test("an audit write failure rolls back the preceding lift update", async () => {
       const before = canonicalBridge(await readLiftSnapshot(db));
       await db.query(
@@ -150,6 +198,134 @@ await test("native MySQL: fresh proof, lift-only update, audit, retry, rollback 
           (await bridgeRows(db, "SELECT id FROM egghead_ErasureSuppressionAudit")).length,
           1,
         );
+      },
+    );
+    await t.test(
+      "a genuinely lifted payer cannot receive generic mail or be imported; only the fixed renewal path sends",
+      async () => {
+        const noticeDb = await mysql.createConnection({ ...options, database: schema });
+        const names = [
+          "DATABASE_URL",
+          "EGGHEAD_RUNTIME",
+          "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY",
+          "SEND_EMAILS",
+          "EGGHEAD_RENEWAL_SEND_ENABLED",
+        ];
+        const previous = names.map((name) => [name, process.env[name]] as const);
+        try {
+          process.env["EGGHEAD_RUNTIME"] = "local";
+          process.env["DATABASE_URL"] = raw;
+          process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] = f.key;
+          process.env["SEND_EMAILS"] = "true";
+          process.env["EGGHEAD_RENEWAL_SEND_ENABLED"] = "true";
+          const recipient = {
+            userId: "cb20",
+            legacyUserId: "20",
+            firstName: "Synthetic",
+            email: "payer@example.invalid",
+          };
+          let sends = 0;
+          let envelope = "";
+          const fetchEmail: typeof fetch = async (_url, request) => {
+            sends++;
+            assert.equal(typeof request?.body, "string");
+            envelope = typeof request?.body === "string" ? request.body : "";
+            return Response.json({ ErrorCode: 0, MessageID: "synthetic" });
+          };
+          await Promise.all(
+            [
+              renewalEmail(recipient),
+              {
+                from: "test@example.invalid",
+                to: recipient.email,
+                subject: "caller template",
+                text: "caller body",
+                html: "caller body",
+              },
+            ].map(async (email) =>
+              assert.deepEqual(
+                await sendEmail(email, {
+                  apiKey: "synthetic",
+                  deliveryEnabled: true,
+                  fetchEmail,
+                  log: () => {},
+                }),
+                { status: "erased" },
+              ),
+            ),
+          );
+          assert.equal(sends, 0);
+          const catalog = {
+            lessonByRailsId: new Map(),
+            lessonBySlug: new Map(),
+            courseByRailsPlaylistId: new Map(),
+            courseBySlug: new Map(),
+            stats: {
+              lessonRows: 0,
+              lessonRowsWithRailsId: 0,
+              duplicateLessonRowsForRailsId: 0,
+              courseRows: 0,
+              courseRowsWithRailsPlaylistId: 0,
+            },
+          };
+          const receipt = emptyProgressImportReceipt({
+            mode: "apply",
+            runId: "synthetic",
+            source: "fixture",
+            afterRailsUserId: 0,
+            catalog,
+            startedAt: new Date(now),
+          });
+          const before = canonicalBridge(await bridgeRows(db, "SELECT * FROM egghead_User"));
+          await importProgressBatch({
+            db,
+            catalog,
+            receipt,
+            unmapped: new UnmappedContentTally(),
+            apply: true,
+            now: new Date(now),
+            users: [
+              {
+                railsUserId: 20,
+                email: recipient.email,
+                lastActiveAt: new Date(now),
+                lessons: [],
+                series: [],
+              },
+            ],
+          });
+          assert.equal(receipt.users.suppressedByErasure, 1);
+          assert.equal(receipt.users.matchedByLegacyRailsUserId, 0);
+          assert.equal(receipt.users.matchedByEmail, 0);
+          assert.equal(receipt.transactions, 0);
+          assert.equal(receipt.rows.inserted, 0);
+          assert.equal(receipt.rows.updated, 0);
+          assert.equal(canonicalBridge(await bridgeRows(db, "SELECT * FROM egghead_User")), before);
+          const callerInput = {
+            recipient,
+            db: noticeDb,
+            subscriptionCreated: Math.floor((now + 1000) / 1000),
+            now: () => now + 10000,
+            apiKey: "synthetic",
+            enabled: true,
+            fetchEmail,
+            template: "caller template",
+            subject: "caller template",
+            html: "caller body",
+          };
+          assert.deepEqual(await sendRenewalNotice(callerInput), { status: "sent" });
+          assert.equal(sends, 1);
+          assert.equal(envelope.includes("caller template"), false);
+          assert.equal(envelope.includes("caller body"), false);
+          assert.equal(envelope.includes("RenewalMailer.reminder"), true);
+        } finally {
+          await noticeDb.end();
+          await getEggheadMysqlPool().end();
+          for (const [name, value] of previous) {
+            if (value === undefined) delete process.env[name];
+            else process.env[name] = value;
+          }
+        }
       },
     );
     renewalDb = await mysql.createConnection({ ...options, database: schema });

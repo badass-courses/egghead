@@ -31,19 +31,33 @@ export const returnedSubjectSchema = z.strictObject({
   ),
   oauthOnly: z.boolean(),
 });
-export const returnedProofSchema = z.strictObject({
-  format: z.literal("egghead-returned-payer-proof/v1"),
-  capturedAt: proofTime,
-  challenge: z.string().min(1),
-  complete: z.literal(true),
-  coverage: z.tuple([
-    z.literal("users"),
-    z.literal("mailkick_opt_outs"),
-    z.literal("contacts"),
-    z.literal("oauth"),
-  ]),
-  subjects: z.array(returnedSubjectSchema),
-});
+export const returnedProofSchema = z
+  .strictObject({
+    format: z.literal("egghead-returned-payer-proof/v1"),
+    capturedAt: proofTime,
+    challenge: z.string().min(1),
+    complete: z.literal(true),
+    coverage: z.tuple([
+      z.literal("users"),
+      z.literal("mailkick_opt_outs"),
+      z.literal("contacts"),
+      z.literal("oauth"),
+    ]),
+    subjects: z.array(returnedSubjectSchema),
+  })
+  .superRefine((proof, context) => {
+    const subjectsBySource = new Map<string, string>();
+    for (const subject of proof.subjects)
+      for (const live of subject.liveUsers) {
+        const previous = subjectsBySource.get(live.railsUserId);
+        if (previous !== undefined && previous !== subject.hmac)
+          context.addIssue({
+            code: "custom",
+            message: "Returned source bound to multiple subjects",
+          });
+        subjectsBySource.set(live.railsUserId, subject.hmac);
+      }
+  });
 export type ReturnedSubject = z.infer<typeof returnedSubjectSchema>;
 export type ReturnedProof = z.infer<typeof returnedProofSchema>;
 export type ReturnedClassification =
