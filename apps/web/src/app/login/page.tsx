@@ -12,6 +12,9 @@ import { signInEmailAction } from "../../server/self-service-sign-in";
 import { safeCallbackPath } from "../../server/auth-callback-path";
 import { LoginErrorAlert } from "./login-error";
 
+// Server Actions inherit their page duration, including after() work.
+export const maxDuration = 300;
+
 type LoginSearchParams = {
   callbackUrl?: string | string[];
   error?: string | string[];

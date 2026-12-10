@@ -139,8 +139,17 @@ afterAll(async () => {
   const { getEggheadMysqlPool } = await import("../../src/db/local-docker");
   const { getAuthMysqlPool } = await import("../../src/db/auth-database");
   await getEggheadMysqlPool().end();
-  await getAuthMysqlPool().end();
-  await getAuthMysqlPool("deferred-token").end();
+  const { withLoginOnlyDeferredWork, deferLoginOnlyToken, deferLoginOnlyDelivery } =
+    await import("../../src/coursebuilder/login-only-deferred-work");
+  await withLoginOnlyDeferredWork(async () => {
+    await getAuthMysqlPool("request").end();
+    deferLoginOnlyToken(async () => {
+      await getAuthMysqlPool("deferred-token").end();
+      return false;
+    });
+    deferLoginOnlyDelivery(() => {});
+  });
+  await flushAfter();
   await admin?.end();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -189,12 +198,16 @@ it("physical reader stays SELECT-only and constrained writer cannot create users
   await expect(
     getEggheadMysqlPool().execute("UPDATE egghead_User SET emailVerified=NOW()"),
   ).rejects.toMatchObject({ code: "ER_TABLEACCESS_DENIED_ERROR" });
-  expect(() =>
-    getAuthMysqlPool().execute("INSERT INTO egghead_User (id,email) VALUES (?,?)", [
-      "no",
-      "no@example.test",
-    ]),
-  ).toThrow("outside the beta auth capability");
+  const { withLoginOnlyRequestPhase } =
+    await import("../../src/coursebuilder/login-only-deferred-work");
+  await withLoginOnlyRequestPhase(async () => {
+    expect(() =>
+      getAuthMysqlPool("request").execute("INSERT INTO egghead_User (id,email) VALUES (?,?)", [
+        "no",
+        "no@example.test",
+      ]),
+    ).toThrow("outside the beta auth capability");
+  });
   const { authConfig } = await import("../../src/coursebuilder/auth-config");
   await expect(
     authConfig.adapter?.createUser?.({ id: "no", email: "no@example.test", emailVerified: null }),
@@ -576,7 +589,11 @@ it("auth reads UTC instants when the MySQL default and admin session are non-UTC
     EMAIL,
   ]);
   const { getAuthCourseBuilderAdapter } = await import("../../src/db/adapter");
-  const user = await getAuthCourseBuilderAdapter().getUserByEmail?.(EMAIL);
+  const { withLoginOnlyRequestPhase } =
+    await import("../../src/coursebuilder/login-only-deferred-work");
+  const user = await withLoginOnlyRequestPhase(async () =>
+    getAuthCourseBuilderAdapter().getUserByEmail?.(EMAIL),
+  );
   expect(user?.emailVerified).toEqual(new Date("2030-01-01T07:00:00.000Z"));
 });
 it("a link refused for a now-missing user is burned before a replacement identity can exist", async () => {

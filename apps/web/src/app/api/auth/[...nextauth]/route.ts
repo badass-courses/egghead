@@ -13,6 +13,9 @@ import {
 } from "../../../../coursebuilder/login-only-request-body";
 import { GET as authGet, POST as authPost } from "../../../../server/auth";
 
+// Statically analyzable deployment contract; queue tests pin the shared budget.
+export const maxDuration = 300;
+
 async function dispatch(request: Parameters<typeof authGet>[0], handler: typeof authGet) {
   const canary = isLoginOnlyCanary();
   const path = new URL(request.url).pathname.replace(/\/+$/, "");

@@ -105,7 +105,10 @@ describe("separate auth database capability", () => {
     vi.stubEnv("POSTMARK_API_KEY", "synthetic");
     vi.stubEnv("POSTMARK_FROM_EMAIL", "fixture@example.test");
     const { getAuthMysqlPool } = await import("./auth-database");
-    getAuthMysqlPool();
+    const { withLoginOnlyRequestPhase } = await import("../coursebuilder/login-only-deferred-work");
+    await withLoginOnlyRequestPhase(async () => {
+      getAuthMysqlPool();
+    });
     expect(driver.createPool.mock.calls[0]?.[0]).toMatchObject({ timezone: "Z" });
     const [event, listener] = driver.pool.pool.on.mock.calls[0] ?? [];
     expect(event).toBe("connection");
@@ -208,15 +211,12 @@ describe("auth SQL boundary", () => {
   });
 
   it("executes the published adapter's real queries through the guarded fake driver", async () => {
-    const { drizzle } = await import("drizzle-orm/mysql2");
+    const { createAuthDatabase } = await import("./adapter");
     const { mySqlDrizzleAdapter } = await import("@coursebuilder/adapter-drizzle/mysql");
     const { mysqlTable } = await import("./mysql-table");
     const { getAuthMysqlPool } = await import("./auth-database");
     const { createAuthJsAdapter } = await import("../server/auth-js-adapter");
-    const adapter = mySqlDrizzleAdapter(
-      drizzle(getAuthMysqlPool(), { mode: "default" }),
-      mysqlTable,
-    );
+    const adapter = mySqlDrizzleAdapter(createAuthDatabase(getAuthMysqlPool()), mysqlTable);
     const id = "synthetic";
     const at = new Date("2030-01-01");
     await adapter.getUser?.(id);

@@ -3,6 +3,8 @@ import type { Session } from "next-auth";
 
 import { evaluateContentAccessForUser, normalizeRequestCountry } from "../access/evaluate";
 import { auth } from "../server/auth";
+import { isLoginOnlyCanary } from "./login-only-canary";
+import { withLoginOnlyRequestPhase } from "./login-only-deferred-work";
 
 type CurrentUserContext = {
   legacyRailsPlaylistId?: number | null;
@@ -51,7 +53,7 @@ export async function getCurrentUser() {
   let session: Session | null = null;
 
   try {
-    session = await auth();
+    session = await (isLoginOnlyCanary() ? withLoginOnlyRequestPhase(() => auth()) : auth());
   } catch {
     session = null;
   }

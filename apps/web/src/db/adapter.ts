@@ -3,10 +3,11 @@ import { guardEmailOperation } from "@egghead/core/erasure-identity";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { mySqlDrizzleAdapter } from "@coursebuilder/adapter-drizzle/mysql";
 import { drizzle, type MySql2Database } from "drizzle-orm/mysql2";
+// Load the narrow transport overload for every TS entry, including root scripts.
+import type { AuthDrizzleTransport } from "./auth-drizzle-transport";
 
 import { getEggheadMysqlPool } from "./local-docker";
-import { getAuthMysqlPool } from "./auth-database";
-import { isLoginOnlyDeferredExecution } from "../coursebuilder/login-only-deferred-work";
+import { getAuthMysqlPool, type AuthSqlPool } from "./auth-database";
 import {
   isConstrainedAuthEnabled,
   isLoginOnlyCanary,
@@ -64,13 +65,16 @@ export function getCourseBuilderAdapter() {
 
 let authAdapter: CourseBuilderAuthAdapter | undefined;
 let eligibilityAdapter: CourseBuilderAuthAdapter | undefined;
-let deferredEligibilityAdapter: CourseBuilderAuthAdapter | undefined;
+// auth-drizzle-transport.d.ts documents the installed driver's overly broad
+// constructor type. No raw handle or unsafe assertion crosses this boundary.
+export function createAuthDatabase(client: AuthDrizzleTransport) {
+  return drizzle(client, { mode: "default", schema });
+}
 
-function createEligibilityAdapter(purpose: "request" | "deferred-token") {
-  return mySqlDrizzleAdapter(
-    drizzle(getAuthMysqlPool(purpose), { mode: "default", schema }),
-    mysqlTable,
-  );
+export function createLoginOnlyEligibilityLookup(client: AuthSqlPool) {
+  const target = mySqlDrizzleAdapter(createAuthDatabase(client), mysqlTable);
+  if (!target.getUserByEmail) throw new Error("Auth identity lookup is unavailable");
+  return target.getUserByEmail.bind(target);
 }
 
 /** Raw exact identity lookup only for the canary's fixed three-read eligibility
@@ -80,10 +84,11 @@ function createEligibilityAdapter(purpose: "request" | "deferred-token") {
 export async function getAuthUserForLoginOnlyEligibility(email: string) {
   requireConstrainedAuth();
   if (!isLoginOnlyCanary()) throw new Error("Login-only identity capability is disabled");
-  // Drizzle retains its client: never reuse a foreground adapter after ack.
-  const target = isLoginOnlyDeferredExecution()
-    ? (deferredEligibilityAdapter ??= createEligibilityAdapter("deferred-token"))
-    : (eligibilityAdapter ??= createEligibilityAdapter("request"));
+  // Request-only facade. Deferred work receives a separately built lookup.
+  const target = (eligibilityAdapter ??= mySqlDrizzleAdapter(
+    createAuthDatabase(getAuthMysqlPool("request")),
+    mysqlTable,
+  ));
   if (!target.getUserByEmail) throw new Error("Auth identity lookup is unavailable");
   return target.getUserByEmail(email);
 }
@@ -91,8 +96,6 @@ export async function getAuthUserForLoginOnlyEligibility(email: string) {
 /** Only opted-in constrained auth facades receive this separately guarded writer. */
 export function getAuthCourseBuilderAdapter() {
   if (!isConstrainedAuthEnabled()) return getCourseBuilderAdapter();
-  authAdapter ??= createGuardedAdapter(
-    drizzle(getAuthMysqlPool("request"), { mode: "default", schema }),
-  );
+  authAdapter ??= createGuardedAdapter(createAuthDatabase(getAuthMysqlPool("request")));
   return authAdapter;
 }

@@ -1,8 +1,11 @@
 import { inspect } from "node:util";
-import { AsyncLocalStorage } from "node:async_hooks";
+import { fileURLToPath } from "node:url";
+import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
+import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ResponseCookie } from "next/dist/compiled/@edge-runtime/cookies";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { z } from "zod";
 import { LOGIN_ONLY_RESPONSE_FLOOR_MS } from "../../src/coursebuilder/login-only-response-floor";
 
 // Only platform context, SQL transport and outgoing HTTP are replaced. Auth.js,
@@ -41,6 +44,7 @@ const fixture = vi.hoisted(() => ({
   deferredReadGate: Promise.resolve(),
   onDeferredUserRead: () => {},
   stallDeferredUserRead: false,
+  foregroundReadGate: Promise.resolve(),
 }));
 vi.mock("node:timers/promises", async (importOriginal) => ({
   ...(await importOriginal<typeof import("node:timers/promises")>()),
@@ -88,6 +92,7 @@ vi.mock("mysql2/promise", () => ({
         const sql = typeof input === "string" ? input : input.sql;
         const deferredPool = options.connectionLimit === 2;
         fixture.sql.push({ sql, values, reader, deferredPool });
+        if (values[0] === "delayed-phase-probe") await fixture.foregroundReadGate;
         if (fixture.stallDeferredUserRead && sql.includes("from `egghead_User`")) {
           const { isLoginOnlyDeferredExecution } =
             await import("../../src/coursebuilder/login-only-deferred-work");
@@ -144,6 +149,9 @@ vi.mock("mysql2/promise", () => ({
             userId: values[1],
             expires: values[2],
           });
+          return [{ affectedRows: 1 }, []];
+        } else if (sql.startsWith("delete from `egghead_Session`")) {
+          fixture.sessions.delete(String(values[0]));
           return [{ affectedRows: 1 }, []];
         } else if (sql.includes("from `egghead_Session`")) {
           const session = fixture.sessions.get(String(values[0]));
@@ -226,6 +234,7 @@ beforeEach(async () => {
   fixture.deferredReadGate = Promise.resolve();
   fixture.onDeferredUserRead = () => {};
   fixture.stallDeferredUserRead = false;
+  fixture.foregroundReadGate = Promise.resolve();
   sent.length = 0;
   logs.length = 0;
   providerFails = false;
@@ -478,8 +487,10 @@ it.each(["member", "unknown", "suppressed", "erased", "failed-read"])(
     fixture.failSql = identity === "failed-read";
     const { getLoginOnlyAuthStorage } = await import("../../src/server/beta-auth-storage");
     fixture.sql.length = 0;
-    const user = await getLoginOnlyAuthStorage().getUserByEmail(
-      identity === "unknown" ? UNKNOWN : MEMBER,
+    const { withLoginOnlyRequestPhase } =
+      await import("../../src/coursebuilder/login-only-deferred-work");
+    const user = await withLoginOnlyRequestPhase(() =>
+      getLoginOnlyAuthStorage().getUserByEmail(identity === "unknown" ? UNKNOWN : MEMBER),
     );
     expect(Boolean(user)).toBe(identity === "member");
     expect(
@@ -515,6 +526,7 @@ it.each(["public", "own-form"])(
     const hash = await suppressionHmac(MEMBER, KEY);
     fixture.providerDelayMs = 250;
     fixture.dbDelayMs = 30;
+    const pipelineTimes: number[] = [];
     const sample = async (index: number): Promise<void> => {
       if (index === 140) return;
       // Counterbalance both position and predecessor across four-request blocks.
@@ -543,10 +555,39 @@ it.each(["public", "own-form"])(
           .filter(({ sql }) => sql.startsWith("select "))
           .map(({ sql }) => (sql.includes("from `egghead_User`") ? "user" : "suppression")),
       ).toEqual(["suppression", "user", "suppression", "suppression", "user", "suppression"]);
+      const afterStart = performance.now();
       await flushAfter();
+      if (identity === "member" && index >= 20) pipelineTimes.push(performance.now() - afterStart);
       return sample(index + 1);
     };
     await sample(0);
+    const queue = await import("../../src/coursebuilder/login-only-deferred-queue");
+    expect(pipelineTimes).toHaveLength(30);
+    const pipelineP99Ms = percentile(pipelineTimes, 0.99);
+    const waves =
+      Math.ceil(queue.LOGIN_ONLY_DEFERRED_QUEUE_LIMIT / queue.LOGIN_ONLY_DEFERRED_CONCURRENCY) + 1;
+    process.stdout.write(
+      "CANARY_PIPELINE " +
+        JSON.stringify({
+          surface,
+          samples: pipelineTimes.length,
+          pipelineP99Ms,
+          fullQueueWaves: waves,
+          p99PlanningMs: waves * pipelineP99Ms,
+          maxQueueWaitMs: queue.LOGIN_ONLY_DEFERRED_MAX_WAIT_MS,
+          pipelineReserveMs: queue.LOGIN_ONLY_PIPELINE_RESERVE_MS,
+          lifetimeMarginMs: queue.LOGIN_ONLY_LIFETIME_MARGIN_MS,
+          maxDurationSeconds: queue.LOGIN_ONLY_MAX_DURATION_SECONDS,
+          note: "synthetic full pipeline after response; includes dispatch, no queue backlog; p99 at n=30 is max, not a worst-case bound",
+        }) +
+        "\n",
+    );
+    expect(pipelineP99Ms).toBeLessThan(queue.LOGIN_ONLY_PIPELINE_RESERVE_MS);
+    expect(
+      queue.LOGIN_ONLY_DEFERRED_MAX_WAIT_MS +
+        queue.LOGIN_ONLY_PIPELINE_RESERVE_MS +
+        queue.LOGIN_ONLY_LIFETIME_MARGIN_MS,
+    ).toBeLessThan(queue.LOGIN_ONLY_MAX_DURATION_SECONDS * 1000);
     const medians = identities.map((identity) => ({ identity, ms: median(samples[identity]) }));
     const p90 = identities.map((identity) => ({
       identity,
@@ -801,27 +842,298 @@ it.each([
     expect(sent).toHaveLength(1);
   },
 );
+
+it("explicit session-read and sign-out entries keep authenticated sessions working", async () => {
+  await signIn(MEMBER);
+  await request(capturedLink());
+  fixture.headers.set(
+    "cookie",
+    [...fixture.cookies].map(([name, value]) => name + "=" + value).join("; "),
+  );
+  const { getCurrentUser } = await import("../../src/coursebuilder/current-user");
+  expect((await getCurrentUser())?.id).toBe("existing");
+  const { signOut } = await import("../../src/server/auth");
+  await signOut({ redirect: false });
+  expect(fixture.sessions.size).toBe(0);
+  assertPrivateLogs();
+});
+
+it.each(["public", "own-form"])(
+  "%s: forced foreground handle in deferred code is refused",
+  async (surface) => {
+    const db = await import("../../src/db/auth-database");
+    const original = db.getAuthMysqlPool;
+    let foreground: ReturnType<typeof original> | undefined;
+    vi.spyOn(db, "getAuthMysqlPool").mockImplementation((purpose = "request") => {
+      if (purpose === "deferred-token") {
+        if (!foreground) throw new Error("No captured request handle");
+        return foreground;
+      }
+      foreground = original(purpose);
+      return foreground;
+    });
+    await (surface === "public" ? signIn(MEMBER, false) : ownForm(MEMBER, false));
+    expect(fixture.sql).toHaveLength(6);
+    await flushAfter();
+    expect(fixture.sql).toHaveLength(6);
+    expect(fixture.tokens.size).toBe(0);
+    expect(sent).toHaveLength(0);
+    expect(logs).toContainEqual(["[auth] Login-only identity lookup failed"]);
+    assertPrivateLogs();
+  },
+);
+
+it.each(
+  ["public", "own-form"].flatMap((surface) =>
+    ["lost context", "pre-ack promise", "in-flight query", "timer", "event emitter"].map(
+      (mode) => ({
+        surface,
+        mode,
+      }),
+    ),
+  ),
+)("$surface: foreground guard refuses $mode after acknowledgment", async ({ surface, mode }) => {
+  const db = await import("../../src/db/auth-database");
+  const { AUTH_QUERY_FINGERPRINTS } = await import("../../src/db/auth-query-fingerprints");
+  const { createDeferredLoginOnlyStorage } = await import("../../src/server/beta-auth-storage");
+  const outside = new AsyncResource("login-only-lost-context");
+  const original = db.getAuthMysqlPool;
+  let probe: (() => Promise<void>) | undefined;
+  vi.spyOn(db, "getAuthMysqlPool").mockImplementation((purpose = "request") => {
+    const client = original(purpose);
+    if (purpose !== "request" || probe) return client;
+    const captured = client.pool;
+    const attempt = () =>
+      expect(() =>
+        captured.query(AUTH_QUERY_FINGERPRINTS.suppressionByHash, ["synthetic", 1]),
+      ).toThrow("acknowledgment boundary");
+    if (mode === "lost context") {
+      probe = async () =>
+        outside.runInAsyncScope(() => {
+          attempt();
+          expect(() => original("request")).toThrow("acknowledgment boundary");
+          expect(createDeferredLoginOnlyStorage).toThrow("acknowledgment boundary");
+        });
+    } else if (mode === "in-flight query") {
+      let release = fixture.onTokenInsert;
+      fixture.foregroundReadGate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const pending = client
+        .query(AUTH_QUERY_FINGERPRINTS.suppressionByHash, ["delayed-phase-probe", 1])
+        .then(
+          () => {
+            throw new Error("Late foreground rows escaped");
+          },
+          (error: unknown) => {
+            expect(error).toBeInstanceOf(Error);
+            expect(String(error)).toContain("acknowledgment boundary");
+          },
+        );
+      probe = async () => {
+        release();
+        await pending;
+      };
+    } else if (mode === "event emitter") {
+      const emitter = new EventEmitter();
+      emitter.once("probe", attempt);
+      probe = async () => {
+        emitter.emit("probe");
+      };
+    } else {
+      let resume = fixture.onTokenInsert;
+      const gate = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      const done =
+        mode === "pre-ack promise"
+          ? gate.then(attempt)
+          : new Promise<void>((resolve, reject) => {
+              setTimeout(() => {
+                void gate.then(attempt).then(resolve, reject);
+              }, 0);
+            });
+      probe = async () => {
+        resume();
+        await done;
+      };
+    }
+    return client;
+  });
+  try {
+    await (surface === "public" ? signIn(MEMBER, false) : ownForm(MEMBER, false));
+    if (!probe) throw new Error("Request handle was not captured");
+    const before = fixture.sql.length;
+    await probe();
+    expect(fixture.sql).toHaveLength(before);
+    await flushAfter();
+    expect(fixture.sql.slice(before).every((row) => row.deferredPool)).toBe(true);
+    expect(fixture.tokens.size).toBe(2);
+    expect(sent).toHaveLength(1);
+  } finally {
+    outside.emitDestroy();
+  }
+});
+
+it.each(["public", "own-form"])(
+  "%s: bounded deferred queue waits FIFO, alarms overflow, never changes acknowledgment",
+  async (surface) => {
+    const queue = await import("../../src/coursebuilder/login-only-deferred-queue");
+    let release = fixture.onTokenInsert;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const started: number[] = [];
+    const work = Array.from({ length: 52 }, (_, i) =>
+      queue.runBoundedLoginOnlyDeferredWork(async () => {
+        started.push(i);
+        if (i < 2) await gate;
+      }),
+    );
+    await Promise.resolve();
+    expect(queue.getLoginOnlyDeferredWorkStats()).toEqual({ active: 2, queued: 50, dropped: 0 });
+    expect(started).toEqual([0, 1]);
+    try {
+      await [MEMBER, UNKNOWN].reduce(async (previous, email) => {
+        await previous;
+        const before = performance.now();
+        if (surface === "public") {
+          const csrf: unknown = await (await request("csrf", { flushAfter: false })).json();
+          const token = csrf && typeof csrf === "object" ? Reflect.get(csrf, "csrfToken") : null;
+          if (typeof token !== "string") throw new Error("Missing CSRF");
+          await request("signin/postmark", {
+            method: "POST",
+            flushAfter: false,
+            body: new URLSearchParams({ email, csrfToken: token, callbackUrl: BASE + "/profile" }),
+          });
+        } else await ownForm(email, false);
+        expect(Math.floor((performance.now() - before) / LOGIN_ONLY_RESPONSE_FLOOR_MS)).toBe(1);
+      }, Promise.resolve());
+      expect(queue.getLoginOnlyDeferredWorkStats()).toEqual({ active: 2, queued: 50, dropped: 0 });
+      expect(fixture.tokens.size).toBe(0);
+      // Overflow happens only when the member's after callback runs, not during
+      // its admission/response. Its mail is lost, and is explicitly alarmed.
+      await flushAfter();
+      expect(queue.getLoginOnlyDeferredWorkStats()).toEqual({ active: 2, queued: 50, dropped: 1 });
+      expect(logs).toEqual([[queue.LOGIN_ONLY_DEFERRED_OVERFLOW]]);
+      expect(sent).toHaveLength(0);
+      expect(started).toEqual([0, 1]);
+    } finally {
+      release();
+      await Promise.all(work);
+    }
+    expect(started).toEqual(Array.from({ length: 52 }, (_, i) => i));
+    expect(queue.getLoginOnlyDeferredWorkStats()).toEqual({ active: 0, queued: 0, dropped: 1 });
+    assertPrivateLogs();
+  },
+);
+
+it("queued deadlines alarm and release waiters while both workers stay stalled", async () => {
+  const queue = await import("../../src/coursebuilder/login-only-deferred-queue");
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  let release = fixture.onTokenInsert;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const active = Array.from({ length: 2 }, () => queue.runBoundedLoginOnlyDeferredWork(() => gate));
+  const queuedRun = vi.fn(async () => {});
+  const queued = queue.runBoundedLoginOnlyDeferredWork(queuedRun);
+  await vi.advanceTimersByTimeAsync(queue.LOGIN_ONLY_DEFERRED_MAX_WAIT_MS - 1);
+  expect(queue.getLoginOnlyDeferredWorkStats()).toEqual({ active: 2, queued: 1, dropped: 0 });
+  await vi.advanceTimersByTimeAsync(1);
+  await queued;
+  expect(queuedRun).not.toHaveBeenCalled();
+  expect(queue.getLoginOnlyDeferredWorkStats()).toEqual({ active: 2, queued: 0, dropped: 1 });
+  expect(logs).toEqual([[queue.LOGIN_ONLY_DEFERRED_OVERFLOW]]);
+  release();
+  await Promise.all(active);
+  expect(queue.getLoginOnlyDeferredWorkStats()).toEqual({ active: 0, queued: 0, dropped: 1 });
+});
+
+it("late after entry refuses work without consuming the reserved pipeline lifetime", async () => {
+  const life = await import("../../src/coursebuilder/login-only-deferred-work");
+  const queue = await import("../../src/coursebuilder/login-only-deferred-queue");
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  const persist = vi.fn(async () => true);
+  const deliver = vi.fn();
+  await life.withLoginOnlyDeferredWork(async () => {
+    life.deferLoginOnlyToken(persist);
+    life.deferLoginOnlyDelivery(deliver);
+    const latestStart =
+      queue.LOGIN_ONLY_MAX_DURATION_SECONDS * 1000 -
+      queue.LOGIN_ONLY_PIPELINE_RESERVE_MS -
+      queue.LOGIN_ONLY_LIFETIME_MARGIN_MS;
+    await vi.advanceTimersByTimeAsync(latestStart + 1);
+  });
+  await flushAfter();
+  expect(persist).not.toHaveBeenCalled();
+  expect(deliver).not.toHaveBeenCalled();
+  expect(fixture.sql).toEqual([]);
+  expect(queue.getLoginOnlyDeferredWorkStats().dropped).toBe(1);
+  expect(logs).toEqual([[queue.LOGIN_ONLY_DEFERRED_OVERFLOW]]);
+});
+
+it("route and own-form action statically configure the same 300-second after lifetime", async () => {
+  const queue = await import("../../src/coursebuilder/login-only-deferred-queue");
+  const { getAppPageStaticInfo } = await import("next/dist/build/analysis/get-page-static-info");
+  const { loadBindings } = await import("next/dist/build/swc");
+  await loadBindings();
+  const info = await Promise.all(
+    [
+      ["../../src/app/api/auth/[...nextauth]/route.ts", "/api/auth/[...nextauth]"],
+      ["../../src/app/login/page.tsx", "/login"],
+    ].map(async ([source, page]) => {
+      if (!source || !page) throw new Error("Missing duration probe source");
+      // The installed App analyzer ignores pageType, but its shared d.ts
+      // requires an ambient const enum forbidden by verbatimModuleSyntax.
+      // Treat that internal JS boundary as unknown and validate its result.
+      const result: unknown = await Reflect.apply(getAppPageStaticInfo, undefined, [
+        {
+          pageFilePath: fileURLToPath(new URL(source, import.meta.url)),
+          nextConfig: { cacheComponents: true },
+          isDev: false,
+          page,
+        },
+      ]);
+      return z.object({ maxDuration: z.number() }).parse(result);
+    }),
+  );
+  expect(info.map((result) => result.maxDuration)).toEqual([
+    queue.LOGIN_ONLY_MAX_DURATION_SECONDS,
+    queue.LOGIN_ONLY_MAX_DURATION_SECONDS,
+  ]);
+});
+
 it("cached foreground clients and captured methods cannot be used after acknowledgment", async () => {
   const { getAuthMysqlPool } = await import("../../src/db/auth-database");
   const { AUTH_QUERY_FINGERPRINTS } = await import("../../src/db/auth-query-fingerprints");
   const { withLoginOnlyDeferredWork, deferLoginOnlyToken, deferLoginOnlyDelivery } =
     await import("../../src/coursebuilder/login-only-deferred-work");
-  const foreground = getAuthMysqlPool("request");
-  const query = foreground.query.bind(foreground);
-  const execute = foreground.execute.bind(foreground);
-  const acquire = foreground.getConnection.bind(foreground);
   let guarded = false;
   await withLoginOnlyDeferredWork(async () => {
+    const foreground = getAuthMysqlPool("request");
+    const poolBeforeAck = foreground.pool;
+    const connectionBeforeAck = await foreground.getConnection();
+    const query = foreground.query.bind(foreground);
+    const execute = foreground.execute.bind(foreground);
+    const acquire = foreground.getConnection.bind(foreground);
+    expect(poolBeforeAck).toBe(foreground);
+    expect(Reflect.get(connectionBeforeAck, "connection")).toBeUndefined();
+    expect(Reflect.get(foreground, "on")).toBeUndefined();
+    expect(Object.getOwnPropertyDescriptor(foreground, "pool")?.value).toBeUndefined();
     deferLoginOnlyToken(async () => {
       expect(() => getAuthMysqlPool("request")).toThrow("acknowledgment boundary");
-      expect(() => foreground.pool).toThrow("acknowledgment boundary");
-      expect(() => query(AUTH_QUERY_FINGERPRINTS.suppressionByHash, ["synthetic", 1])).toThrow(
-        "acknowledgment boundary",
-      );
-      expect(() => execute(AUTH_QUERY_FINGERPRINTS.suppressionByHash, ["synthetic", 1])).toThrow(
-        "acknowledgment boundary",
-      );
+      for (const operation of [
+        () => poolBeforeAck.query(AUTH_QUERY_FINGERPRINTS.suppressionByHash, ["synthetic", 1]),
+        () =>
+          connectionBeforeAck.query(AUTH_QUERY_FINGERPRINTS.suppressionByHash, ["synthetic", 1]),
+        () => connectionBeforeAck.commit(),
+        () => query(AUTH_QUERY_FINGERPRINTS.suppressionByHash, ["synthetic", 1]),
+        () => execute(AUTH_QUERY_FINGERPRINTS.suppressionByHash, ["synthetic", 1]),
+      ])
+        expect(operation).toThrow("acknowledgment boundary");
       await expect(acquire()).rejects.toThrow("acknowledgment boundary");
+      connectionBeforeAck.release();
       guarded = true;
       return false;
     });
@@ -907,12 +1219,18 @@ it("a replacement identity before deferred persistence gets neither token nor ma
 it("token writes cannot run outside the deferred phase", async () => {
   const { createLoginOnlyToken } = await import("../../src/server/login-only-token");
   fixture.sql.length = 0;
-  await expect(
-    createLoginOnlyToken(
-      { identifier: MEMBER, token: "synthetic", expires: new Date() },
-      "existing",
-    ),
-  ).rejects.toThrow("requires deferred work");
+  const { getAuthMysqlPool } = await import("../../src/db/auth-database");
+  const { withLoginOnlyRequestPhase } =
+    await import("../../src/coursebuilder/login-only-deferred-work");
+  await withLoginOnlyRequestPhase(async () => {
+    await expect(
+      createLoginOnlyToken(
+        { identifier: MEMBER, token: "synthetic", expires: new Date() },
+        "existing",
+        getAuthMysqlPool("request"),
+      ),
+    ).rejects.toThrow("requires deferred work");
+  });
   expect(fixture.sql).toEqual([]);
 });
 it("an abort during the response bucket discards deferred issuance", async () => {
@@ -1336,12 +1654,19 @@ it("claims a stored exact token once at the selected storage boundary", async ()
   const token = fixture.tokens.get(MEMBER)?.["token"];
   if (typeof token !== "string") throw new Error("Missing stored synthetic token");
   const { authConfig } = await import("../../src/coursebuilder/auth-config");
+  const { withLoginOnlyRequestPhase } =
+    await import("../../src/coursebuilder/login-only-deferred-work");
   await expect(
     authConfig.adapter?.useVerificationToken?.({ identifier: MEMBER, token }),
-  ).resolves.toMatchObject({ identifier: MEMBER, token });
-  await expect(
-    authConfig.adapter?.useVerificationToken?.({ identifier: MEMBER, token }),
-  ).resolves.toBeNull();
+  ).rejects.toThrow("acknowledgment boundary");
+  await withLoginOnlyRequestPhase(async () => {
+    await expect(
+      authConfig.adapter?.useVerificationToken?.({ identifier: MEMBER, token }),
+    ).resolves.toMatchObject({ identifier: MEMBER, token });
+    await expect(
+      authConfig.adapter?.useVerificationToken?.({ identifier: MEMBER, token }),
+    ).resolves.toBeNull();
+  });
 });
 it.each([undefined, "0", "true", " 1"])(
   "off or malformed flag %s preserves standard behavior",
