@@ -4,15 +4,16 @@ import { Suspense } from "react";
 import { Button } from "@egghead/ui/button";
 import { Container } from "@egghead/ui/container";
 import { isEggheadFreeMode } from "../../free-mode";
-import { isBetaAuthEnabled } from "../../coursebuilder/auth-capability";
-import { parseBetaAuthEmail } from "../../coursebuilder/beta-auth-email-identity";
-import { z } from "zod";
 
 import { isEmailAuthConfigured, isGithubAuthConfigured } from "../../coursebuilder/auth-config";
 import { getCurrentUserFromRequest } from "../../coursebuilder/current-user";
 import { signIn, signOut } from "../../server/auth";
-import { signInFromOwnForm } from "../../server/self-service-sign-in";
+import { signInEmailAction } from "../../server/self-service-sign-in";
+import { safeCallbackPath } from "../../server/auth-callback-path";
 import { LoginErrorAlert } from "./login-error";
+
+// Server Actions inherit their page duration, including after() work.
+export const maxDuration = 300;
 
 type LoginSearchParams = {
   callbackUrl?: string | string[];
@@ -74,22 +75,6 @@ function firstSearchParam(value: string | string[] | undefined) {
   return Array.isArray(value) ? value[0] : value;
 }
 
-function safeCallbackPath(value: unknown) {
-  if (typeof value !== "string" || !value.startsWith("/") || value.startsWith("//")) {
-    return "/";
-  }
-
-  try {
-    const url = new URL(value, "http://egghead.local");
-
-    if (url.origin !== "http://egghead.local") return "/";
-
-    return `${url.pathname}${url.search}${url.hash}`;
-  } catch {
-    return "/";
-  }
-}
-
 async function signInWithGithub(callbackUrl: string) {
   "use server";
 
@@ -99,25 +84,7 @@ async function signInWithGithub(callbackUrl: string) {
 async function signInWithEmail(callbackUrl: string, formData: FormData) {
   "use server";
 
-  const emailValue = formData.get("email");
-  const returnPath = safeCallbackPath(callbackUrl);
-  const email = isBetaAuthEnabled()
-    ? parseBetaAuthEmail(emailValue)
-    : z.email().safeParse(typeof emailValue === "string" ? emailValue.trim() : emailValue);
-
-  if (!email.success) {
-    const searchParams = new URLSearchParams({
-      callbackUrl: returnPath,
-      error: "EmailSignin",
-    });
-    redirect(`/login?${searchParams.toString()}`);
-  }
-
-  const signInForm = new FormData();
-  signInForm.set("email", email.data);
-  signInForm.set("redirectTo", returnPath);
-
-  await signInFromOwnForm({ email: email.data, form: signInForm });
+  return signInEmailAction(callbackUrl, formData);
 }
 
 async function signOutOfEgghead() {

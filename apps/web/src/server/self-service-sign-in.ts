@@ -13,12 +13,59 @@ import { getErasureSelfService } from "../coursebuilder/self-service-runtime";
 import { getEnv } from "../env";
 import { signIn } from "./auth";
 import { isBetaAuthEnabled, requireBetaAuthSuppressionKey } from "../coursebuilder/auth-capability";
+import { admitLoginOnlyRequest } from "../coursebuilder/login-only-response-floor";
+import { withLoginOnlyDeferredWork } from "../coursebuilder/login-only-deferred-work";
+import { redirect } from "next/navigation";
+import { z } from "zod";
+import { parseBetaAuthEmail } from "../coursebuilder/beta-auth-email-identity";
+import { safeCallbackPath } from "./auth-callback-path";
 
 /** Only signInWithEmail's validated server action calls this function. The
  * public Auth.js route keeps its ordinary config and strict token adapter.
  * There is no client-provided purpose flag or process-wide bypass state.
  */
-export async function signInFromOwnForm(input: { email: string; form: FormData }) {
+async function withOwnFormAdmission<T>(operation: () => Promise<T>) {
+  const canary = isLoginOnlyCanary();
+  const finish = canary ? admitLoginOnlyRequest() : undefined;
+  if (canary && !finish) redirect("/login?error=EmailSignin");
+  const run = async () => {
+    try {
+      return await operation();
+    } finally {
+      await finish?.();
+    }
+  };
+  return canary ? withLoginOnlyDeferredWork(run) : run();
+}
+
+export function signInFromOwnForm(input: { email: string; form: FormData }) {
+  return withOwnFormAdmission(() => performOwnFormSignIn(input));
+}
+
+/** Action entry: admission/timer precede FormData.get, callback validation,
+ * normalization and identity work. Next has already decoded the multipart body,
+ * independently of membership, under its effective 1 MiB server-action limit
+ * (no project override). Edge Firewall rules protect that pre-action work.
+ */
+export function signInEmailAction(callbackUrl: string, formData: FormData) {
+  return withOwnFormAdmission(async () => {
+    const emailValue = formData.get("email");
+    const returnPath = safeCallbackPath(callbackUrl);
+    const email = isBetaAuthEnabled()
+      ? parseBetaAuthEmail(emailValue)
+      : z.email().safeParse(typeof emailValue === "string" ? emailValue.trim() : emailValue);
+    if (!email.success) {
+      const searchParams = new URLSearchParams({ callbackUrl: returnPath, error: "EmailSignin" });
+      redirect(`/login?${searchParams.toString()}`);
+    }
+    const form = new FormData();
+    form.set("email", email.data);
+    form.set("redirectTo", returnPath);
+    return performOwnFormSignIn({ email: email.data, form });
+  });
+}
+
+async function performOwnFormSignIn(input: { email: string; form: FormData }) {
   if (!isEmailAuthConfigured()) throw new Error("Email sign-in is disabled");
   const secret = authConfig.secret;
   if (!secret) throw new Error("Email sign-in secret is missing");

@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import mysql from "mysql2/promise";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { AUTH_QUERY_FINGERPRINTS } from "../../src/db/auth-query-fingerprints";
 
 // Explicit separate physical proof: no database/application modules mocked.
 // This command requires a new suite-owned DB in a disposable loopback MySQL.
@@ -15,6 +16,14 @@ let admin: mysql.Connection;
 let fetches = 0;
 let mailFails = false;
 const safeLogs: unknown[][] = [];
+const platform = vi.hoisted(() => ({ afterTasks: new Array<() => Promise<void>>() }));
+vi.mock("next/server", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  after: (task: () => Promise<void>) => platform.afterTasks.push(task),
+}));
+async function flushAfter() {
+  await Promise.all(platform.afterTasks.splice(0).map((task) => task()));
+}
 
 beforeAll(async () => {
   const raw = process.env["LOGIN_CANARY_MYSQL_URL"];
@@ -115,6 +124,7 @@ beforeEach(async () => {
   fetches = 0;
   mailFails = false;
   safeLogs.length = 0;
+  platform.afterTasks.length = 0;
   await Promise.all(
     ["Session", "VerificationToken", "ErasureSuppression", "User"].map((table) =>
       admin.query(`DELETE FROM egghead_${table}`),
@@ -129,13 +139,23 @@ afterAll(async () => {
   const { getEggheadMysqlPool } = await import("../../src/db/local-docker");
   const { getAuthMysqlPool } = await import("../../src/db/auth-database");
   await getEggheadMysqlPool().end();
-  await getAuthMysqlPool().end();
+  const { withLoginOnlyDeferredWork, deferLoginOnlyToken, deferLoginOnlyDelivery } =
+    await import("../../src/coursebuilder/login-only-deferred-work");
+  await withLoginOnlyDeferredWork(async () => {
+    await getAuthMysqlPool("request").end();
+    deferLoginOnlyToken(async () => {
+      await getAuthMysqlPool("deferred-token").end();
+      return false;
+    });
+    deferLoginOnlyDelivery(() => {});
+  });
+  await flushAfter();
   await admin?.end();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
 });
-async function request(path: string, body?: URLSearchParams, jar = cookies) {
+async function request(path: string, body?: URLSearchParams, jar = cookies, runAfter = true) {
   const { NextRequest } = await import("next/server");
   const { GET, POST } = await import("../../src/app/api/auth/[...nextauth]/route");
   const req = new NextRequest(path.startsWith("https:") ? path : `${BASE}/api/auth/${path}`, {
@@ -152,15 +172,18 @@ async function request(path: string, body?: URLSearchParams, jar = cookies) {
     const index = first?.indexOf("=") ?? -1;
     if (first && index > 0) jar.set(first.slice(0, index), first.slice(index + 1));
   }
+  if (runAfter) await flushAfter();
   return response;
 }
-async function signIn(email: string) {
+async function signIn(email: string, runAfter = true) {
   const json: unknown = await (await request("csrf")).json();
   const csrf = json && typeof json === "object" ? Reflect.get(json, "csrfToken") : null;
   if (typeof csrf !== "string") throw new Error("Missing physical CSRF");
   return request(
     "signin/postmark",
     new URLSearchParams({ email, csrfToken: csrf, callbackUrl: `${BASE}/profile` }),
+    cookies,
+    runAfter,
   );
 }
 async function count(table: "User" | "Session" | "VerificationToken") {
@@ -175,12 +198,16 @@ it("physical reader stays SELECT-only and constrained writer cannot create users
   await expect(
     getEggheadMysqlPool().execute("UPDATE egghead_User SET emailVerified=NOW()"),
   ).rejects.toMatchObject({ code: "ER_TABLEACCESS_DENIED_ERROR" });
-  expect(() =>
-    getAuthMysqlPool().execute("INSERT INTO egghead_User (id,email) VALUES (?,?)", [
-      "no",
-      "no@example.test",
-    ]),
-  ).toThrow("outside the beta auth capability");
+  const { withLoginOnlyRequestPhase } =
+    await import("../../src/coursebuilder/login-only-deferred-work");
+  await withLoginOnlyRequestPhase(async () => {
+    expect(() =>
+      getAuthMysqlPool("request").execute("INSERT INTO egghead_User (id,email) VALUES (?,?)", [
+        "no",
+        "no@example.test",
+      ]),
+    ).toThrow("outside the beta auth capability");
+  });
   const { authConfig } = await import("../../src/coursebuilder/auth-config");
   await expect(
     authConfig.adapter?.createUser?.({ id: "no", email: "no@example.test", emailVerified: null }),
@@ -204,6 +231,160 @@ it("real MySQL callback consumes one token, verifies existing user and reads its
   await request(link);
   expect(await (await request("session")).json()).toBeNull();
   expect(await count("Session")).toBe(1);
+});
+it("physical pre-ack traces are read-only and identical; member token transaction runs after acknowledgment", async () => {
+  await admin.query(
+    "UPDATE performance_schema.setup_consumers SET ENABLED='YES' WHERE NAME IN ('events_statements_current','events_statements_history_long')",
+  );
+  await signIn(EMAIL); // warm the auth connection and its one-time UTC setup
+  const identities = ["member", "unknown", "suppressed", "erased"];
+  let expectedReads: string[] | undefined;
+  const sample = async (index: number): Promise<void> => {
+    const identity = identities[index];
+    if (!identity) return;
+    await admin.query("DELETE FROM egghead_VerificationToken");
+    await admin.query("DELETE FROM egghead_ErasureSuppression");
+    if (identity === "suppressed" || identity === "erased")
+      await admin.execute(
+        "INSERT INTO egghead_ErasureSuppression (hmac,source) VALUES (?,'local_canary_proof')",
+        [await suppressionHmac(EMAIL, KEY)],
+      );
+    if (identity === "erased") await admin.query("DELETE FROM egghead_User");
+    const [markerRows] = await admin.query<Array<mysql.RowDataPacket & { marker: string }>>(
+      "SELECT CAST(COALESCE(MAX(TIMER_START),0) AS CHAR) AS marker FROM performance_schema.events_statements_history_long WHERE THREAD_ID IN (SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_USER='canary_auth')",
+    );
+    const preparedSql =
+      "SELECT SQL_TEXT AS shape, CAST(SUM(COUNT_EXECUTE) AS CHAR) AS executions FROM performance_schema.prepared_statements_instances WHERE OWNER_THREAD_ID IN (SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_USER='canary_auth') GROUP BY SQL_TEXT";
+    const [beforePrepared] =
+      await admin.query<Array<mysql.RowDataPacket & { shape: string; executions: string }>>(
+        preparedSql,
+      );
+    const previousExecutions = new Map(
+      beforePrepared.map((row) => [row.shape, Number(row.executions)]),
+    );
+    const marker = markerRows[0]?.marker;
+    if (!marker) throw new Error("Missing physical trace cursor");
+    await signIn(identity === "unknown" ? "physical-unknown@example.test" : EMAIL, false);
+    const [rows] = await admin.execute<
+      Array<mysql.RowDataPacket & { shape: string | null; event: string; thread: number }>
+    >(
+      "SELECT DIGEST_TEXT AS shape, EVENT_NAME AS event, THREAD_ID AS thread FROM performance_schema.events_statements_history_long WHERE THREAD_ID IN (SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_USER='canary_auth') AND TIMER_START > ? ORDER BY TIMER_START",
+      [marker],
+    );
+    const shapes = rows.flatMap((row) =>
+      row.shape ? [row.shape] : row.event === "statement/com/Execute" ? ["EXECUTE PREPARED"] : [],
+    );
+    const [afterPrepared] =
+      await admin.query<Array<mysql.RowDataPacket & { shape: string; executions: string }>>(
+        preparedSql,
+      );
+    const prepared = afterPrepared
+      .map((row) => ({
+        shape: row.shape,
+        executions: Number(row.executions) - (previousExecutions.get(row.shape) ?? 0),
+      }))
+      .filter((row) => row.executions > 0);
+    const reads = shapes.filter((shape) => /^SELECT\b/i.test(shape));
+    const transaction = shapes.filter((shape) => !/^(SELECT|SET)\b/i.test(shape));
+    expect(reads).toHaveLength(6);
+    if (expectedReads) expect(reads).toEqual(expectedReads);
+    else expectedReads = reads;
+    expect(reads.map((shape) => (shape.includes("egghead_User") ? "user" : "suppression"))).toEqual(
+      ["suppression", "user", "suppression", "suppression", "user", "suppression"],
+    );
+    expect(transaction).toEqual([]);
+    expect(prepared).toEqual([]);
+    expect(await count("VerificationToken")).toBe(0);
+    process.stdout.write(
+      `CANARY_SQL_TRACE ${JSON.stringify({ identity, phase: "pre-ack", reads, transaction, prepared })}\n`,
+    );
+    await flushAfter();
+    const [postRows] = await admin.execute<
+      Array<mysql.RowDataPacket & { shape: string | null; event: string; thread: number }>
+    >(
+      "SELECT DIGEST_TEXT AS shape, EVENT_NAME AS event, THREAD_ID AS thread FROM performance_schema.events_statements_history_long WHERE THREAD_ID IN (SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_USER='canary_auth') AND TIMER_START > ? ORDER BY TIMER_START",
+      [marker],
+    );
+    const postShapes = postRows
+      .flatMap((row) =>
+        row.shape ? [row.shape] : row.event === "statement/com/Execute" ? ["EXECUTE PREPARED"] : [],
+      )
+      .slice(shapes.length);
+    const postTransaction = postShapes.filter((shape) => !/^(SELECT|SET)\b/i.test(shape));
+    const [postPrepared] =
+      await admin.query<Array<mysql.RowDataPacket & { shape: string; executions: string }>>(
+        preparedSql,
+      );
+    const postExecutions = postPrepared
+      .map((row) => ({
+        shape: row.shape,
+        executions: Number(row.executions) - (previousExecutions.get(row.shape) ?? 0),
+      }))
+      .filter((row) => row.executions > 0);
+    const preReadThreads = new Set(
+      rows.filter((row) => row.shape?.startsWith("SELECT")).map((row) => row.thread),
+    );
+    const postReadRows = postRows
+      .slice(rows.length)
+      .filter((row) => row.shape?.startsWith("SELECT"));
+    const readsUseSeparateConnections = postReadRows.every(
+      (row) => !preReadThreads.has(row.thread),
+    );
+    expect(readsUseSeparateConnections).toBe(true);
+    if (identity === "member") {
+      // Three eligibility reads before persistence and again before delivery,
+      // plus the token-writer and final-send suppression guards: all deferred.
+      expect(
+        postReadRows.map((row) => (row.shape?.includes("egghead_User") ? "user" : "suppression")),
+      ).toEqual([
+        "suppression",
+        "user",
+        "suppression",
+        "suppression",
+        "suppression",
+        "user",
+        "suppression",
+        "suppression",
+      ]);
+      expect(postTransaction).toEqual([
+        expect.stringMatching(/^(START TRANSACTION|BEGIN)/i),
+        "EXECUTE PREPARED",
+        "EXECUTE PREPARED",
+        expect.stringMatching(/^COMMIT/i),
+      ]);
+      expect(postExecutions).toEqual([
+        { shape: AUTH_QUERY_FINGERPRINTS.createToken, executions: 2 },
+      ]);
+      expect(await count("VerificationToken")).toBe(2);
+      expect(fetches).toBe(2); // warm delivery, then the deferred member delivery
+    } else {
+      expect(postTransaction).toEqual([]);
+      expect(postExecutions).toEqual([]);
+      expect(await count("VerificationToken")).toBe(0);
+      expect(postShapes).toEqual([]);
+    }
+    process.stdout.write(
+      `CANARY_SQL_TRACE ${JSON.stringify({ identity, phase: "post-ack", reads: postShapes.filter((shape) => /^SELECT\b/i.test(shape)), readsUseSeparateConnections, transaction: postTransaction, prepared: postExecutions })}\n`,
+    );
+    return sample(index + 1);
+  };
+  await sample(0);
+}, 15_000);
+it("token and issuing-id binding commit after the response, ahead of mail", async () => {
+  await signIn(EMAIL, false);
+  expect(fetches).toBe(0);
+  expect(platform.afterTasks).toHaveLength(1);
+  expect(await count("VerificationToken")).toBe(0);
+  expect(await count("Session")).toBe(0);
+  await flushAfter();
+  expect(fetches).toBe(1);
+  const link = links.at(-1);
+  if (!link) throw new Error("Missing synthetic link");
+  await request(link);
+  expect(await (await request("session")).json()).toMatchObject({
+    user: { id: "physical-member" },
+  });
+  expect(await count("VerificationToken")).toBe(0);
 });
 it("unknown and preissued-then-suppressed identities produce no session/mail", async () => {
   cookies.clear();
@@ -408,7 +589,11 @@ it("auth reads UTC instants when the MySQL default and admin session are non-UTC
     EMAIL,
   ]);
   const { getAuthCourseBuilderAdapter } = await import("../../src/db/adapter");
-  const user = await getAuthCourseBuilderAdapter().getUserByEmail?.(EMAIL);
+  const { withLoginOnlyRequestPhase } =
+    await import("../../src/coursebuilder/login-only-deferred-work");
+  const user = await withLoginOnlyRequestPhase(async () =>
+    getAuthCourseBuilderAdapter().getUserByEmail?.(EMAIL),
+  );
   expect(user?.emailVerified).toEqual(new Date("2030-01-01T07:00:00.000Z"));
 });
 it("a link refused for a now-missing user is burned before a replacement identity can exist", async () => {

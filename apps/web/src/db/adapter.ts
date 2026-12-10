@@ -3,10 +3,16 @@ import { guardEmailOperation } from "@egghead/core/erasure-identity";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { mySqlDrizzleAdapter } from "@coursebuilder/adapter-drizzle/mysql";
 import { drizzle, type MySql2Database } from "drizzle-orm/mysql2";
+// Load the narrow transport overload for every TS entry, including root scripts.
+import type { AuthDrizzleTransport } from "./auth-drizzle-transport";
 
 import { getEggheadMysqlPool } from "./local-docker";
-import { getAuthMysqlPool } from "./auth-database";
-import { isConstrainedAuthEnabled } from "../coursebuilder/login-only-canary";
+import { getAuthMysqlPool, type AuthSqlPool } from "./auth-database";
+import {
+  isConstrainedAuthEnabled,
+  isLoginOnlyCanary,
+  requireConstrainedAuth,
+} from "../coursebuilder/login-only-canary";
 import { mysqlTable } from "./mysql-table";
 import * as schema from "./schema";
 
@@ -58,10 +64,38 @@ export function getCourseBuilderAdapter() {
 }
 
 let authAdapter: CourseBuilderAuthAdapter | undefined;
+let eligibilityAdapter: CourseBuilderAuthAdapter | undefined;
+// auth-drizzle-transport.d.ts documents the installed driver's overly broad
+// constructor type. No raw handle or unsafe assertion crosses this boundary.
+export function createAuthDatabase(client: AuthDrizzleTransport) {
+  return drizzle(client, { mode: "default", schema });
+}
+
+export function createLoginOnlyEligibilityLookup(client: AuthSqlPool) {
+  const target = mySqlDrizzleAdapter(createAuthDatabase(client), mysqlTable);
+  if (!target.getUserByEmail) throw new Error("Auth identity lookup is unavailable");
+  return target.getUserByEmail.bind(target);
+}
+
+/** Raw exact identity lookup only for the canary's fixed three-read eligibility
+ * sequence. Its caller must perform BOTH authoritative suppression reads before
+ * accepting the result; the generic guarded lookup can short-circuit too early.
+ */
+export async function getAuthUserForLoginOnlyEligibility(email: string) {
+  requireConstrainedAuth();
+  if (!isLoginOnlyCanary()) throw new Error("Login-only identity capability is disabled");
+  // Request-only facade. Deferred work receives a separately built lookup.
+  const target = (eligibilityAdapter ??= mySqlDrizzleAdapter(
+    createAuthDatabase(getAuthMysqlPool("request")),
+    mysqlTable,
+  ));
+  if (!target.getUserByEmail) throw new Error("Auth identity lookup is unavailable");
+  return target.getUserByEmail(email);
+}
 
 /** Only opted-in constrained auth facades receive this separately guarded writer. */
 export function getAuthCourseBuilderAdapter() {
   if (!isConstrainedAuthEnabled()) return getCourseBuilderAdapter();
-  authAdapter ??= createGuardedAdapter(drizzle(getAuthMysqlPool(), { mode: "default", schema }));
+  authAdapter ??= createGuardedAdapter(createAuthDatabase(getAuthMysqlPool("request")));
   return authAdapter;
 }
