@@ -12,6 +12,10 @@ The named renewal notice is separate. Its fixed renewal template can deliver onl
 
 Apply `scripts/sql/returned-payer-lift.sql` only after checking the target's existing columns and obtaining DDL approval. It adds nullable `railsReturnedAt`, `railsReturnedUserId`, `reErasedAt` and the audit table. Do not rerun an ALTER already applied. Builds and CLIs never apply DDL. For a new suppression table, the existing base/self-service schema must exist first.
 
+Before applying **any lift**, the operator erase script from Dummy's migrate-egghead packet must be integrated and verified to call the read-only `lift-check`, stop on active/unreadable state, and require explicit approved re-arm before erasing. Until that dependency is deployed and checked, no lift is applied. This prevents a later confirmed erasure from leaving restored access active; merging this code is not proof the dependency is ready.
+
+Private plans retain opaque CB account IDs and old/new Rails account IDs. They are customer-linked identifiers, not anonymous telemetry, and stay in mode-0600 custody outside the repo and Brain. Plans contain a row-state fingerprint for exact drift detection, never raw free-text suppression or lift provenance. Regenerate pre-review plans with the new shape.
+
 Deploy the schema before enabling code that reads the new columns. A missing column fails closed, including renewal notices. That is not a successful migration or evidence that mail works. Beta commerce and the builder production write block are unchanged.
 
 ## Reader snapshot, proof and frozen lift plan
@@ -62,7 +66,7 @@ A new erasure produces the **same HMAC**. A full ledger capture and its capture 
 Use the HMACs of the newly confirmed subject, not the full historical ledger:
 
 ```sh
-pnpm erasure:lift-check --hashes "$PRIVATE/subject-hashes.txt"
+pnpm --silent erasure:lift-check --hashes "$PRIVATE/subject-hashes.txt"
 ```
 
 The command opens a read-only connection, reads suppression state only and reports counts. Exit 2 means at least one active lift; it names `pnpm erasure:rearm` as the next command. Other errors also refuse. Do not erase until the active lift has been explicitly re-armed with this erasure's authority receipt. The desk must call this check from its external erase wrapper; the CB pass operator must run it before erase apply.

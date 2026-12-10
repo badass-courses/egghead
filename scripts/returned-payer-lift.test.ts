@@ -289,6 +289,48 @@ void test("a bounded review batch takes paying subjects first and holds the rema
   assert.equal(result.held[0]?.reason, "review_batch_limit");
 });
 
+void test("private plans contain no free-text provenance, names or addresses but retain drift detection", async () => {
+  const f = await liftFixture();
+  const row = f.snapshot.rows[0];
+  assert.ok(row);
+  row.source = "Sensitive Person payer@example.invalid";
+  row.liftedSource = "Sensitive Person";
+  const planned = await planReturnedLifts(f);
+  assert.equal(planned.text.includes("Sensitive Person"), false);
+  assert.equal(planned.text.includes("payer@example.invalid"), false);
+  row.source = "changed provenance";
+  const now = Date.parse("2026-12-10T00:01:00.000Z");
+  await assert.rejects(
+    applyReturnedLifts({
+      ...f,
+      plan: planned.plan,
+      hash: planned.hash,
+      store: memoryLiftStore(f.snapshot),
+      now: () => now,
+      loadProof: async (challenge) => ({
+        ...f.proof,
+        challenge,
+        capturedAt: new Date(now).toISOString(),
+      }),
+    }),
+    /target changed/,
+  );
+});
+void test("one returned Rails source cannot be asserted for two distinct HMAC subjects", async () => {
+  const f = await liftFixture();
+  const first = f.proof.subjects[0];
+  assert.ok(first);
+  const other = structuredClone(first);
+  other.hmac = "b".repeat(64);
+  const live = other.liveUsers[0];
+  assert.ok(live);
+  live.identityHmac = other.hmac;
+  assert.equal(
+    returnedProofSchema.safeParse({ ...f.proof, subjects: [first, other] }).success,
+    false,
+  );
+});
+
 export async function liftFixture() {
   const key = "synthetic-returned-key";
   const hash = await suppressionHmac("payer@example.invalid", key);

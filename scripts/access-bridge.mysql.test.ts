@@ -27,6 +27,7 @@ import {
   sequenceBridge,
   parseBridgePlan,
   bridgeHash,
+  canonicalBridge,
 } from "../apps/web/src/access/access-bridge-model";
 const exec = promisify(execFile);
 
@@ -1026,7 +1027,7 @@ await test("physical MySQL grant-only refresh: exclusions, concurrent custody ch
       },
     );
     await t.test(
-      "source-bound returned provenance enables only access; re-arm between plan and locks wins",
+      "source-bound returned provenance enables only access; re-arm before FIRST apply wins",
       async () => {
         const hash = await suppressionHmac("u101@example.test", BRIDGE_KEY);
         const at = new Date(f.inputs.now).toISOString().slice(0, 23).replace("T", " ");
@@ -1044,7 +1045,15 @@ await test("physical MySQL grant-only refresh: exclusions, concurrent custody ch
           "UPDATE egghead_ErasureSuppression SET liftedAt=NULL,railsReturnedAt=NULL,railsReturnedUserId=NULL,reErasedAt=? WHERE hmac=?",
           [at, hash],
         );
-        assert.equal((await apply(frozen)).excluded, 1);
+        assert.equal(
+          (await read()).entitlements.some((row) => row.userId === ids.user("101")),
+          false,
+        );
+        const beforeFirstApply = canonicalBridge(await read());
+        const refused = await apply(frozen);
+        assert.equal(refused.excluded, 1);
+        assert.equal(refused.written, 0);
+        assert.equal(canonicalBridge(await read()), beforeFirstApply);
         assert.equal(
           (await read()).entitlements.some((row) => row.userId === ids.user("101")),
           false,
