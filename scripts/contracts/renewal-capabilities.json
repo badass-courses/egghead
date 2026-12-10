@@ -11,8 +11,15 @@
     "module": "apps/web/src/subscriptions/renewal/runtime.ts",
     "exports": ["renewalDependencies"],
     "callers": {
-      "apps/web/src/inngest/subscription-renewal.ts": "The scheduled renewal job and its candidate retries own eligibility, journal handling and the provider dependency lifecycle.",
-      "scripts/subscription-renewal-dry-run.ts": "The renewal-only reader command explicitly requests dry-run dependencies; delivery is disabled and it never obtains writer configuration."
+      "apps/web/src/inngest/subscription-renewal.ts": "The scheduled renewal job and its candidate retries own eligibility, journal handling and the provider dependency lifecycle."
+    },
+    "usage": "direct-call"
+  },
+  {
+    "module": "apps/web/src/subscriptions/renewal/runtime.ts",
+    "exports": ["renewalReadDependencies"],
+    "callers": {
+      "scripts/subscription-renewal-dry-run.ts": "The renewal-only read command obtains eligibility and suppression reads, with no sender, journal, raw database or writer/provider configuration."
     },
     "usage": "direct-call"
   }

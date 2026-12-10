@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { chmod, readFile, writeFile, readdir } from "node:fs/promises";
+import { chmod, readFile, writeFile, readdir, mkdir } from "node:fs/promises";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
@@ -12,11 +12,29 @@ import {
   bridgeHash,
   canonicalBridge,
 } from "../apps/web/src/access/access-bridge-model";
-import { runReturnedPayerLift } from "./returned-payer-lift";
+import { runReturnedPayerLift as invokeOperator } from "./returned-payer-lift";
 import { fixture, capture } from "./returned-payer-proof.test";
+import { parseLiftPlan } from "../apps/web/src/access/returned-payer-lift";
 import { FIXTURE_DDL } from "./access-delta.fixtures";
 import { appendSuppressionHashes } from "./erasure-suppression-load";
 
+const sourceCanaries = {
+  ownerId: 7143001,
+  returnedId: 8254003,
+  contactId: 9365007,
+  accountId: 6476009,
+  adjacentReturnedId: 5739001,
+  normalisedAddress: "returned.canary.48217@example.invalid",
+  hmacInput: "  Returned.Canary.48217@Example.Invalid  ",
+  cbAccount: "cb-private-account-canary",
+};
+function assertPrivateOutput(bytes: string) {
+  assert.equal(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i.test(bytes), false, "Email in output");
+  for (const [label, canary] of Object.entries(sourceCanaries))
+    assert.equal(bytes.includes(String(canary)), false, `Private source ${label} in output`);
+  assert.equal(bytes.includes("Sensitive Person"), false);
+  assert.equal(bytes.includes("raw-provenance-canary"), false);
+}
 const raw = process.env["RETURNED_LIFT_MYSQL_URL"];
 if (!raw) throw new Error("RETURNED_LIFT_MYSQL_URL must name a fresh disposable test schema");
 const guarded = bridgeTarget(raw, "root", "root");
@@ -34,6 +52,12 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
   const previous = new Map<string, string | undefined>();
   const readerUser = `lift_reader_${Date.now()}`;
   const errorStreams: string[] = [];
+  const operatorResults: string[] = [];
+  const runReturnedPayerLift = async (argv: string[]) => {
+    const result = await invokeOperator(argv);
+    operatorResults.push(canonicalBridge(result));
+    return result;
+  };
   const rejectedErrors: { label: string; message: string; stack: string }[] = [];
   const streamInventory: string[] = [];
   const captureRejected = (label: string, error: unknown) => {
@@ -60,22 +84,28 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
     await sequenceBridge(FIXTURE_DDL, (ddl) => db.execute(ddl));
     const ddl = await readFile(new URL("./sql/returned-payer-lift.sql", import.meta.url), "utf8");
     await db.execute(ddl.slice(ddl.indexOf("CREATE TABLE egghead_ErasureSuppressionAudit")));
-    const f = await fixture();
-    await db.execute(
-      "INSERT INTO egghead_User (id,email,fields) VALUES ('cb20','payer@example.invalid',?)",
-      [JSON.stringify({ legacyRailsUserId: "20" })],
-    );
+    const f = await fixture({ ...sourceCanaries, email: sourceCanaries.normalisedAddress });
+    const binding = f.rows.optouts[0];
+    assert.ok(binding);
+    binding.email = sourceCanaries.hmacInput;
+    await db.execute("INSERT INTO egghead_User (id,email,fields) VALUES (?,?,?)", [
+      sourceCanaries.cbAccount,
+      sourceCanaries.normalisedAddress,
+      JSON.stringify({ legacyRailsUserId: String(sourceCanaries.returnedId) }),
+    ]);
     await db.execute(
       "INSERT INTO egghead_ErasureSuppression (hmac,source,createdAt) VALUES (?,?,'2026-01-01')",
       [f.hash, "Sensitive Person payer@example.invalid raw-provenance-canary"],
     );
     const captured = await capture(f.rows, f.hash);
-    const dir = join(captured.fixturePaths.data, "..");
+    const inputDir = join(captured.fixturePaths.data, "..");
+    const dir = join(inputDir, "operator-output");
+    await mkdir(dir, { mode: 0o700 });
     const candidatePath = join(dir, "operator-candidates.json");
-    const proofPath = join(dir, "operator-proof.json");
+    const proofPath = join(inputDir, "operator-proof.json");
     const planPath = join(dir, "operator-plan.json");
     const heldPath = join(dir, "operator-held.json");
-    const reader = join(dir, "source-reader.cjs");
+    const reader = join(inputDir, "source-reader.cjs");
     await writeFile(proofPath, captured.stdout, { mode: 0o600 });
     const runner = fileURLToPath(
       new URL("./fixtures/erasure-cb/returned-proof-runner.rb", import.meta.url),
@@ -106,7 +136,7 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
       RETURNED_LIFT_DATABASE_URL: `mysql://${readerUser}:synthetic@127.0.0.1:${guarded.url.port}/${schema}`,
       RETURNED_LIFT_READER_USERNAME: readerUser,
     };
-    const hashes = join(dir, "confirmed-hashes.txt");
+    const hashes = join(inputDir, "confirmed-hashes.txt");
     await writeFile(hashes, `${f.hash}\n`, { mode: 0o600 });
     const checkProcess = async (
       path: string,
@@ -184,7 +214,7 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
         await checkProcess(hashes, 1, {
           RETURNED_LIFT_DATABASE_URL: `${readEnv.RETURNED_LIFT_DATABASE_URL}_missing`,
         });
-        const malformed = join(dir, "malformed-hashes.txt");
+        const malformed = join(inputDir, "malformed-hashes.txt");
         await writeFile(malformed, "Sensitive Person payer@example.invalid\n", { mode: 0o600 });
         await checkProcess(malformed, 1);
         const readonly = await mysql.createConnection({
@@ -226,6 +256,149 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
     assert.equal("currentPayers" in report && report.currentPayers?.planned, 1);
     const hash = bridgeHash(await readFile(planPath, "utf8"));
     const base = ["--command", "apply", "--plan", planPath, "--hash", hash];
+    await t.test(
+      "every reachable dispatcher refusal is captured without changing ledger or audit",
+      async () => {
+        const state = () =>
+          Promise.all([
+            bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac"),
+            bridgeRows(db, "SELECT * FROM egghead_ErasureSuppressionAudit ORDER BY id"),
+          ]).then(canonicalBridge);
+        const before = await state();
+        const empty = join(inputDir, "empty-hashes.txt");
+        await writeFile(empty, "", { mode: 0o600 });
+        const driftPath = join(inputDir, "drift-input-plan.json");
+        const driftText = `${canonicalBridge({ ...parseLiftPlan(await readFile(planPath, "utf8"), hash), target: "f".repeat(64) })}\n`;
+        await writeFile(driftPath, driftText, { mode: 0o600 });
+        const diagnosticReader = join(inputDir, "diagnostic-reader.cjs");
+        const failedReader = join(inputDir, "failed-reader.cjs");
+        await writeFile(
+          diagnosticReader,
+          "#!/usr/bin/env node\nprocess.stderr.write('unexpected diagnostic');\n",
+          { mode: 0o700 },
+        );
+        await writeFile(
+          failedReader,
+          `#!/usr/bin/env node\nprocess.stderr.write(${JSON.stringify(sourceCanaries.normalisedAddress)}); process.exit(1);\n`,
+          { mode: 0o700 },
+        );
+        const planning = ["--proof", proofPath, "--plan", planPath, "--held", heldPath];
+        const cases: { label: string; argv: string[]; missing?: string; match: RegExp }[] = [
+          {
+            label: "nonregular-proof",
+            argv: ["--proof", inputDir, "--plan", planPath, "--held", heldPath],
+            match: /private regular file/,
+          },
+          { label: "unknown-command", argv: ["--command", "unknown"], match: /Invalid/ },
+          { label: "unknown-option", argv: ["--unknown"], match: /Unknown option/ },
+          {
+            label: "apply-nonwrite-command",
+            argv: ["--command", "candidates", "--apply"],
+            match: /write command/,
+          },
+          ...[
+            "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY",
+            "RETURNED_LIFT_DATABASE_URL",
+            "RETURNED_LIFT_READER_USERNAME",
+            "RETURNED_LIFT_WRITER_USERNAME",
+          ].map((name) => ({
+            label: `missing-env-${name}`,
+            argv: planning,
+            missing: name,
+            match: /required input/,
+          })),
+          {
+            label: "missing-apply-plan",
+            argv: ["--command", "apply", "--hash", hash],
+            match: /required input/,
+          },
+          {
+            label: "missing-apply-hash",
+            argv: ["--command", "apply", "--plan", planPath],
+            match: /required input/,
+          },
+          {
+            label: "missing-plan-proof",
+            argv: ["--plan", planPath, "--held", heldPath],
+            match: /required input/,
+          },
+          {
+            label: "missing-plan-output",
+            argv: ["--proof", proofPath, "--held", heldPath],
+            match: /required input/,
+          },
+          {
+            label: "missing-held-output",
+            argv: ["--proof", proofPath, "--plan", planPath],
+            match: /required input/,
+          },
+          {
+            label: "missing-candidates-output",
+            argv: ["--command", "candidates"],
+            match: /required input/,
+          },
+          {
+            label: "empty-lift-check",
+            argv: ["--command", "lift-check", "--hashes", empty],
+            match: /Empty lift check/,
+          },
+          {
+            label: "target-drift",
+            argv: ["--command", "apply", "--plan", driftPath, "--hash", bridgeHash(driftText)],
+            match: /target drift/,
+          },
+          {
+            label: "relative-proof-reader",
+            argv: [
+              ...base,
+              "--apply",
+              "--proof-reader",
+              "relative.cjs",
+              "--receipt",
+              join(dir, "relative-refused.json"),
+            ],
+            match: /absolute path/,
+          },
+          {
+            label: "proof-reader-diagnostics",
+            argv: [
+              ...base,
+              "--apply",
+              "--proof-reader",
+              diagnosticReader,
+              "--receipt",
+              join(dir, "diagnostics-refused.json"),
+            ],
+            match: /unexpected diagnostics/,
+          },
+          {
+            label: "proof-reader-failure",
+            argv: [
+              ...base,
+              "--apply",
+              "--proof-reader",
+              failedReader,
+              "--receipt",
+              join(dir, "source-failure-refused.json"),
+            ],
+            match: /proof reader unavailable/,
+          },
+        ];
+        await sequenceBridge(cases, async (entry) => {
+          const previousValue = entry.missing ? process.env[entry.missing] : undefined;
+          if (entry.missing) delete process.env[entry.missing];
+          try {
+            await rejectExpected(entry.label, runReturnedPayerLift(entry.argv), entry.match);
+          } finally {
+            if (entry.missing) {
+              if (previousValue === undefined) delete process.env[entry.missing];
+              else process.env[entry.missing] = previousValue;
+            }
+          }
+          assert.equal(await state(), before);
+        });
+      },
+    );
     await t.test(
       "dry run and bad hash cannot lift; missing receipt refuses before writes",
       async () => {
@@ -344,8 +517,13 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
       async (history) => {
         const adjacent = "b".repeat(64);
         await db.execute(
-          "INSERT INTO egghead_ErasureSuppression (hmac,source,createdAt,liftedSource,railsReturnedAt,railsReturnedUserId,reErasedAt,selfSignInNonce) VALUES (?,?,'2026-01-01',?,'2026-02-01','99','2026-03-01','synthetic-kept-nonce')",
-          [adjacent, "Sensitive Person", "Sensitive Person payer@example.invalid"],
+          "INSERT INTO egghead_ErasureSuppression (hmac,source,createdAt,liftedSource,railsReturnedAt,railsReturnedUserId,reErasedAt,selfSignInNonce) VALUES (?,?,'2026-01-01',?,'2026-02-01',?,'2026-03-01','synthetic-kept-nonce')",
+          [
+            adjacent,
+            "Sensitive Person",
+            "Sensitive Person payer@example.invalid",
+            String(sourceCanaries.adjacentReturnedId),
+          ],
         );
         const before = await bridgeRows(
           db,
@@ -387,7 +565,7 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
             return true;
           },
         );
-        const authority = join(dir, "custody-event.json");
+        const authority = join(inputDir, "custody-event.json");
         const authorityBytes = `${canonicalBridge({ format: "egghead-custody-erasure-receipt/v1", approvalRef: "synthetic-approved-erase", confirmed: true, confirmedAt: new Date().toISOString(), target: guarded.hash, hmacs: [f.hash] })}\n`;
         await writeFile(authority, authorityBytes, { mode: 0o600 });
         const rearmPlan = join(dir, "confirmed-plan.json");
@@ -401,6 +579,73 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
         ];
         await runReturnedPayerLift([...sourceArgs, "--hashes", hashes, "--plan", rearmPlan]);
         const approvedHash = bridgeHash(await readFile(rearmPlan, "utf8"));
+        await history.test(
+          "re-arm event and authority drift refusals are scanned and write nothing",
+          async () => {
+            const ledger = canonicalBridge(
+              await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac"),
+            );
+            const audits = canonicalBridge(
+              await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppressionAudit ORDER BY id"),
+            );
+            const earlyPath = join(inputDir, "early-authority.json");
+            const earlyBytes = `${canonicalBridge({ format: "egghead-custody-erasure-receipt/v1", approvalRef: "synthetic-early-erase", confirmed: true, confirmedAt: "2026-01-01T00:00:00.000Z", target: guarded.hash, hmacs: [f.hash] })}\n`;
+            await writeFile(earlyPath, earlyBytes, { mode: 0o600 });
+            await rejectExpected(
+              "rearm-before-active-lift",
+              runReturnedPayerLift([
+                "--command",
+                "rearm",
+                "--hashes",
+                hashes,
+                "--authority",
+                earlyPath,
+                "--authority-hash",
+                bridgeHash(earlyBytes),
+                "--plan",
+                rearmPlan,
+              ]),
+              /strictly after the active lift/,
+            );
+            const driftPath = join(inputDir, "drift-authority.json");
+            const driftBytes = authorityBytes.replace(
+              "synthetic-approved-erase",
+              "synthetic-different-approval",
+            );
+            await writeFile(driftPath, driftBytes, { mode: 0o600 });
+            await rejectExpected(
+              "rearm-authority-drift",
+              runReturnedPayerLift([
+                "--command",
+                "rearm",
+                "--authority",
+                driftPath,
+                "--authority-hash",
+                bridgeHash(driftBytes),
+                "--plan",
+                rearmPlan,
+                "--hash",
+                approvedHash,
+                "--apply",
+                "--receipt",
+                join(dir, "authority-drift-refused.json"),
+              ]),
+              /scope or source drift/,
+            );
+            assert.equal(
+              canonicalBridge(
+                await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac"),
+              ),
+              ledger,
+            );
+            assert.equal(
+              canonicalBridge(
+                await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppressionAudit ORDER BY id"),
+              ),
+              audits,
+            );
+          },
+        );
         await history.test(
           "confirmed re-erasure audit failure rolls back all row and allowance changes",
           async () => {
@@ -489,20 +734,45 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
     await t.test(
       "all artifacts, subprocess streams and expected rejection messages/stacks exclude names, addresses and provenance",
       async () => {
-        const inputs = new Set([
-          proofPath,
-          captured.fixturePaths.data,
-          captured.fixturePaths.trace,
-        ]);
-        const paths = (await readdir(dir))
-          .map((name) => join(dir, name))
-          .filter((path) => path.endsWith(".json") && !inputs.has(path));
-        assert.ok(paths.includes(planPath));
+        const outputPaths = (await readdir(dir)).map((name) => join(dir, name));
+        const excluded = outputPaths.filter((path) => path === planPath);
+        assert.deepEqual(excluded, [planPath]);
+        const paths = outputPaths.filter((path) => path !== planPath);
+        assert.ok(!paths.includes(planPath));
+        // The exclusion is an exact custody path, never a name pattern or fixture exemption.
+        const approvedPlan = await readFile(planPath, "utf8");
+        assert.ok(approvedPlan.includes(String(sourceCanaries.returnedId)));
+        assert.throws(() => assertPrivateOutput(approvedPlan), /Private source/);
+        for (const canary of Object.values(sourceCanaries))
+          assert.throws(() => assertPrivateOutput(String(canary)), /in output/);
         assert.ok(paths.includes(heldPath));
         assert.ok(paths.includes(join(dir, "applied.json")));
         assert.ok(paths.includes(join(dir, "rearmed.json")));
         const contents = await Promise.all(paths.map((path) => readFile(path, "utf8")));
         const expectedLabels = [
+          "nonregular-proof",
+          "unknown-command",
+          "unknown-option",
+          "apply-nonwrite-command",
+          ...[
+            "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY",
+            "RETURNED_LIFT_DATABASE_URL",
+            "RETURNED_LIFT_READER_USERNAME",
+            "RETURNED_LIFT_WRITER_USERNAME",
+          ].map((name) => `missing-env-${name}`),
+          "missing-apply-plan",
+          "missing-apply-hash",
+          "missing-plan-proof",
+          "missing-plan-output",
+          "missing-held-output",
+          "missing-candidates-output",
+          "empty-lift-check",
+          "target-drift",
+          "relative-proof-reader",
+          "proof-reader-diagnostics",
+          "proof-reader-failure",
+          "rearm-before-active-lift",
+          "rearm-authority-drift",
           "readonly-write-denied",
           "bad-hash-preflight",
           "missing-receipt",
@@ -525,20 +795,22 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
         );
         const inventory = {
           artifacts: paths.map((path) => basename(path)).toSorted(),
+          excludedInputCustody: [basename(planPath)],
+          forbiddenSourceLabels: Object.keys(sourceCanaries),
           streams: streamInventory.toSorted(),
           rejections: expectedLabels.toSorted(),
           scannedErrorFields: ["message", "stack"],
+          inProcessResults: operatorResults.length,
         };
         const inventoryBytes = `${canonicalBridge(inventory)}\n`;
         for (const bytes of [
           ...contents,
           ...errorStreams,
+          ...operatorResults,
           ...rejectedErrors.flatMap((error) => [error.message, error.stack]),
           inventoryBytes,
         ]) {
-          assert.equal(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i.test(bytes), false);
-          assert.equal(bytes.includes("Sensitive Person"), false);
-          assert.equal(bytes.includes("raw-provenance-canary"), false);
+          assertPrivateOutput(bytes);
         }
         const inventoryPath = process.env["RETURNED_LIFT_PRIVACY_INVENTORY_PATH"];
         if (inventoryPath)

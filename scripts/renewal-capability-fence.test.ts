@@ -94,6 +94,11 @@ const transportBoundary = boundaries.find((entry) => entry.exports.includes("ren
 assert.ok(transportBoundary);
 for (const fixture of [
   {
+    name: "the read-only command acquiring the send-capable factory",
+    file: "scripts/subscription-renewal-dry-run.ts",
+    code: "import { renewalDependencies } from '../apps/web/src/subscriptions/renewal/runtime'; await renewalDependencies();",
+  },
+  {
     name: "generic mail acquiring the transport factory",
     file: "apps/web/src/coursebuilder/other-mail.ts",
     code: "import { renewalDependencies } from '../subscriptions/renewal/runtime'; const runtime = await renewalDependencies(); runtime.deps.send(recipient, candidate);",

@@ -70,6 +70,12 @@ export async function runReturnedPayerLift(argv: string[]) {
     command === "plan" || command === "apply"
       ? required(process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"])
       : "";
+  // Validate the complete plan output contract before creating any custody artifact.
+  if (command === "plan") {
+    required(values.proof);
+    required(values.plan);
+    required(values.held);
+  }
   const plan =
     command === "apply"
       ? parseLiftPlan(await custodyFile(required(values.plan)), required(values.hash))
@@ -199,6 +205,8 @@ export async function runReturnedPayerLift(argv: string[]) {
               },
               timeout: 60_000,
               maxBuffer: 32 * 1024 * 1024,
+            }).catch(() => {
+              throw new Error("Returned proof reader unavailable");
             });
             if (captured.stderr.trim())
               throw new Error("Proof reader emitted unexpected diagnostics");

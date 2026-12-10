@@ -16,40 +16,55 @@ const runner = fileURLToPath(
 );
 const script = fileURLToPath(new URL("./rails-returned-payer-proof.rb", import.meta.url));
 const key = "synthetic-returned-proof-key";
-export async function fixture() {
-  const hash = await suppressionHmac("payer@example.invalid", key);
+export async function fixture(
+  input: {
+    ownerId?: number;
+    returnedId?: number;
+    contactId?: number;
+    accountId?: number;
+    email?: string;
+  } = {},
+) {
+  const {
+    ownerId = 10,
+    returnedId = 20,
+    contactId = 99,
+    accountId = 100,
+    email = "payer@example.invalid",
+  } = input;
+  const hash = await suppressionHmac(email, key);
   return {
     hash,
     rows: {
       users: [
         {
-          id: 10,
-          email: "user_10_aabb0011@example.com",
+          id: ownerId,
+          email: `user_${ownerId}_aabb0011@example.com`,
           created_at: "2025-01-01 00:00:00",
           updated_at: "2026-11-01 00:00:00",
           is_banned: false,
           provider: null,
         },
         {
-          id: 20,
-          email: "payer@example.invalid",
+          id: returnedId,
+          email,
           created_at: "2026-12-01 00:00:00",
           updated_at: "2026-12-01 00:00:00",
           is_banned: false,
           provider: null,
         },
       ],
-      contacts: [{ id: 99, user_id: 10 }],
+      contacts: [{ id: contactId, user_id: ownerId }],
       optouts: [
         {
-          id: 100,
-          user_id: 10,
+          id: accountId,
+          user_id: ownerId,
           user_type: "User",
           email_hmac: hash,
-          email: "payer@example.invalid",
+          email,
         },
       ],
-      paid: [{ user_id: 20 }],
+      paid: [{ user_id: returnedId }],
     },
   };
 }
