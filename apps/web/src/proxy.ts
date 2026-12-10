@@ -3,7 +3,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { retiredMemberFeed } from "./feeds/retired";
 import { contentGapDestination } from "./routing/legacy-redirects";
 import { isLegacyShortLinkPath, legacyShortLinkGone } from "./routing/legacy-short-links";
-import { isRailsHost, railsHostRoute } from "./routing/rails-host";
+import { EGGHEAD_ORIGIN, isRailsHost, railsHostRoute } from "./routing/rails-host";
 
 const PRIVATE_HEADERS = { "cache-control": "no-store", "referrer-policy": "no-referrer" };
 
@@ -19,7 +19,7 @@ export function proxy(request: NextRequest) {
     ) {
       // Drop old query strings rather than copying tokens or stale filters to
       // the fallback page. Never turn a POST/server action into a home redirect.
-      return NextResponse.redirect(new URL(destination, request.url), {
+      return NextResponse.redirect(new URL(destination, EGGHEAD_ORIGIN), {
         status: 307,
         headers: PRIVATE_HEADERS,
       });

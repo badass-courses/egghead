@@ -490,10 +490,14 @@ export function retiredRouteDestination(id: string) {
 // /topics/ would take two hops (/topics/ -> /topics -> /q). next.config.ts
 // sets skipTrailingSlashRedirect and this list puts it back in three parts:
 // 1. each legacy rule with a trailing slash, so /topics/ -> /q in one hop;
-// 2. Next's generic rule (/:path+/ -> /:path+), unchanged, for everything else;
+// 2. the generic slash rule for everything except /forever/, which the map
+//    handles directly so free-mode pricing cannot add a third hop;
 // 3. the legacy rules themselves.
 // Part 2 sits above part 3 so catch-all rules never see a trailing slash.
-export const TRAILING_SLASH_REDIRECT = { source: "/:path+/", destination: "/:path+" } as const;
+export const TRAILING_SLASH_REDIRECT = {
+  source: "/:path((?!forever/$).+)/",
+  destination: "/:path",
+} as const;
 
 function nextRule(source: string, destination: string, temporary?: true) {
   return { source, destination, permanent: temporary !== true };

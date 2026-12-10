@@ -11,6 +11,7 @@ import { z } from "zod";
 import nextConfig from "../../next.config";
 import { config, proxy } from "../../src/proxy";
 import { CONTENT_GAP_REDIRECTS, contentGapDestination } from "../../src/routing/legacy-redirects";
+import { EGGHEAD_ORIGIN } from "../../src/routing/rails-host";
 import { firstMatch, redirects, resolveAppRoute } from "./route-table";
 import { readNativeRedirectGraph } from "./content-gap-native-graph";
 import { readContentGapAccounting } from "./content-gap-accounting";
@@ -184,6 +185,66 @@ void test("every finite gap is safe, matched, temporary, and non-looping", () =>
   }
 });
 
+void test("map redirects ignore forged request origins, Host, and X-Forwarded-Host", () => {
+  for (const origin of ["https://egghead.io", "https://attacker.invalid"]) {
+    for (const pathname of ["/forever", "/forever/"]) {
+      const response = proxy(
+        new NextRequest(`${origin}${pathname}?token=discard-this`, {
+          headers: { host: "attacker.invalid", "x-forwarded-host": "other-attacker.invalid" },
+        }),
+      );
+      assert.equal(response.status, 307);
+      assert.equal(response.headers.get("location"), "https://egghead.io/pricing");
+      assert.equal(response.headers.get("cache-control"), "no-store");
+    }
+  }
+});
+
+void test("only the pricing gap bypasses the generic trailing-slash redirect", () => {
+  assert.equal(firstMatch(redirects, "/forever/"), undefined);
+  for (const source of ["/forever-other", "/nested/forever", "/forever/other", "/nested/path"]) {
+    assert.equal(firstMatch(redirects, `${source}/`)?.destination, source);
+  }
+});
+
+void test("map lookup does not decode or normalize unlisted boundary paths", () => {
+  for (const pathname of [
+    "/FOREVER",
+    "/Forever",
+    "/%66orever",
+    "/forever%2F",
+    "/%2Fforever",
+    "/for%2Eever",
+    "/%2e/forever",
+    "/forever/%2e%2e",
+    "/forever\\\\",
+    "/\\\\forever",
+    "\\\\forever",
+    "//forever",
+    "//forever/",
+    "/forever//",
+    "/api/auth/callback/github",
+    "/auth/callback/github",
+    "/login/callback/forever",
+    "/api/auth/callback/github?callbackUrl=/forever",
+  ]) {
+    assert.equal(contentGapDestination(pathname), undefined, pathname);
+  }
+  for (const pathname of [
+    "/FOREVER",
+    "/forever%2F",
+    "/for%2Eever",
+    "//forever",
+    "/api/auth/callback/github",
+  ]) {
+    assert.equal(
+      proxy(new NextRequest(`https://egghead.io${pathname}`)).headers.get("x-middleware-next"),
+      "1",
+      pathname,
+    );
+  }
+});
+
 void test("unknown URLs, native content, writes, actions, and Rails host keep their owners", () => {
   for (const path of ["/", "/q/react", "/lessons/not-in-the-census", "/api/stripe/webhook"]) {
     assert.equal(contentGapDestination(path), undefined);
@@ -302,12 +363,13 @@ void test("the pricing graph preserves main's free-mode branch without changing 
   assert.ok(freeModeSource.includes('process.env["EGGHEAD_FREE_MODE"] === "1"'));
   assert.deepEqual(predictedChains("/forever", false), [["/forever", "/pricing"]]);
   assert.deepEqual(predictedChains("/forever", true), [["/forever", "/pricing", "/courses"]]);
+  assert.deepEqual(predictedChains("/forever/", true), [["/forever/", "/pricing", "/courses"]]);
   assert.equal(contentGapDestination("/forever"), "/pricing");
 });
 
 void test("all keys terminate within two hops through Next, the map, and native aliases", (t) => {
   const sources = [
-    ...CONTENT_GAP_REDIRECTS.map(({ source }) => source),
+    ...CONTENT_GAP_REDIRECTS.flatMap(({ source }) => [source, `${source}/`]),
     ...Object.keys(nativeGraph.nativeRedirects),
   ];
   for (const freeMode of [false, true]) {
@@ -321,6 +383,7 @@ void test("all keys terminate within two hops through Next, the map, and native 
         redirectGraph: {
           freeMode,
           keys: CONTENT_GAP_REDIRECTS.length,
+          trailingSlashKeys: CONTENT_GAP_REDIRECTS.length,
           nativeAliases: Object.keys(nativeGraph.nativeRedirects).length,
           maximumHops: maximum,
         },
@@ -463,13 +526,17 @@ if (graphProofBase) {
   }
   void describe("runtime graph equals fixture prediction", { concurrency: 5 }, () => {
     for (const row of [
-      ...selected.map(({ source }) => ({ source, kind: "sample" })),
+      ...selected.flatMap(({ source }) => [
+        { source, kind: "sample" },
+        { source: `${source}/`, kind: "trailing-slash sample" },
+      ]),
       ...controls.map((source) => ({ source, kind: "native alias control" })),
     ]) {
       void test(`runtime graph ${row.kind}: ${row.source}`, async (t) => {
         const expected = predictedChains(row.source).map((chain) => chain.map(normalizedPath));
         const observed = [normalizedPath(row.source)];
         const statuses: number[] = [];
+        const locations: string[] = [];
         async function follow(url: URL, remaining: number): Promise<void> {
           assert.equal(url.origin, base.origin);
           const response = await readOnlyRequest(url);
@@ -480,8 +547,20 @@ if (graphProofBase) {
             const location = response.headers.get("location");
             assert.ok(location);
             const nextUrl = new URL(location, url);
+            assert.ok(
+              nextUrl.origin === base.origin || nextUrl.origin === EGGHEAD_ORIGIN,
+              `off-origin runtime redirect: ${nextUrl}`,
+            );
+            if (!firstMatch(redirects, url.pathname) && contentGapDestination(url.pathname)) {
+              assert.equal(nextUrl.origin, EGGHEAD_ORIGIN);
+              assert.equal(response.status, 307);
+              assert.equal(response.headers.get("cache-control"), "no-store");
+            }
+            locations.push(nextUrl.toString());
             observed.push(normalizedPath(nextUrl.pathname + nextUrl.search));
-            return follow(nextUrl, remaining - 1);
+            // Inspect the real Location first, then keep transport on this
+            // candidate: the public canonical host may not run this code yet.
+            return follow(new URL(nextUrl.pathname + nextUrl.search, base), remaining - 1);
           }
           assert.equal(response.status, 200, `${row.source} -> ${url.pathname}`);
           assert.ok(!body.includes("NEXT_HTTP_ERROR_FALLBACK;404"), `streamed 404: ${row.source}`);
@@ -513,6 +592,7 @@ if (graphProofBase) {
                 observed,
                 hops: observed.length - 1,
                 statuses,
+                locations,
                 renderedCards,
                 searchProofOrigin: renderedCards === undefined ? undefined : searchProofUrl.origin,
               },
