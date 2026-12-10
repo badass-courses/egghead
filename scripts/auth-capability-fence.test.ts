@@ -191,7 +191,19 @@ void test("direct-call mode protects its defining module as well as its callers"
     ),
     [],
   );
+  assert.deepEqual(
+    authCapabilityViolations(
+      "export function sendNotice() {}; sendNotice()",
+      boundary.module,
+      Object.assign({}, boundary, {
+        callers: { [boundary.module]: "Explicitly reviewed producer self-call." },
+      }),
+    ),
+    [],
+  );
   for (const suffix of [
+    "export function otherMail(input) { return sendNotice(input) }",
+    "sendNotice()",
     "export const escape = sendNotice",
     "export function leak() { return sendNotice }",
     "const alias = sendNotice",

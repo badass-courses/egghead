@@ -391,6 +391,8 @@ export function authCapabilityViolations(
     }
     if (ts.isIdentifier(node) && names.has(node.text) && !declarations.has(node)) {
       const parent = node.parent;
+      if (names.get(node.text) === "direct-call" && !boundary.callers[file]?.trim())
+        failures.add("direct invocation requires a reviewed caller, including the defining module");
       const permitted =
         explicitlyReviewed(node) ||
         (names.get(node.text) === "auth-config"
