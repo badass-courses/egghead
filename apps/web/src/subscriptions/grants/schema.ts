@@ -1,6 +1,13 @@
 import { z } from "zod";
 export const GRANT_SCHEMA_QUERY =
-  "SELECT /*vt+ QUERY_TIMEOUT_MS=2000 */ TABLE_NAME AS tableName, COLUMN_NAME AS columnName, ORDINAL_POSITION AS position, COLUMN_TYPE AS columnType, IS_NULLABLE AS nullable, CHARACTER_SET_NAME AS charset, COLLATION_NAME AS collation, COLUMN_KEY AS `key`, COLUMN_DEFAULT AS defaultValue, EXTRA AS extra FROM information_schema.COLUMNS c WHERE TABLE_SCHEMA = DATABASE() AND BINARY TABLE_NAME IN ('GrantEventParked', 'GrantEventResolution') AND EXISTS (SELECT 1 FROM information_schema.TABLES t WHERE t.TABLE_SCHEMA = DATABASE() AND BINARY t.TABLE_NAME = BINARY c.TABLE_NAME AND t.ENGINE = 'InnoDB') ORDER BY TABLE_NAME, ORDINAL_POSITION";
+  "SELECT /*vt+ QUERY_TIMEOUT_MS=2000 */ TABLE_NAME AS tableName, COLUMN_NAME AS columnName, ORDINAL_POSITION AS position, COLUMN_TYPE AS columnType, IS_NULLABLE AS nullable, CHARACTER_SET_NAME AS charset, COLLATION_NAME AS collation, COLUMN_KEY AS `key`, COLUMN_DEFAULT AS defaultValue, EXTRA AS extra FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND BINARY TABLE_NAME IN ('GrantEventParked', 'GrantEventResolution') ORDER BY TABLE_NAME, ORDINAL_POSITION";
+export const GRANT_SCHEMA_TABLES_QUERY =
+  "SELECT /*vt+ QUERY_TIMEOUT_MS=2000 */ TABLE_NAME AS tableName, ENGINE AS engine FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND BINARY TABLE_NAME IN ('GrantEventParked', 'GrantEventResolution')";
+const table = z.object({ tableName: z.string(), engine: z.string().nullable() });
+export const GRANT_SCHEMA_TABLES: readonly z.infer<typeof table>[] = [
+  { tableName: "GrantEventParked", engine: "InnoDB" },
+  { tableName: "GrantEventResolution", engine: "InnoDB" },
+];
 const column = z.object({
   tableName: z.string(),
   columnName: z.string(),
@@ -134,6 +141,21 @@ async function checkGrantSchema(db: {
     if (
       JSON.stringify(semanticColumns(rows)) !==
       JSON.stringify(semanticColumns(GRANT_SCHEMA_COLUMNS))
+    )
+      throw new GrantSchemaMissing();
+    // Separate metadata reads avoid Vitess's correlated information_schema planner.
+    const tables = z
+      .tuple([z.array(table), z.unknown()])
+      .parse(await db.execute(GRANT_SCHEMA_TABLES_QUERY, []))[0];
+    if (
+      tables.length !== GRANT_SCHEMA_TABLES.length ||
+      !GRANT_SCHEMA_TABLES.every(
+        (expected) =>
+          tables.filter(
+            (actual) =>
+              actual.tableName === expected.tableName && actual.engine === expected.engine,
+          ).length === 1,
+      )
     )
       throw new GrantSchemaMissing();
   } catch (error) {
