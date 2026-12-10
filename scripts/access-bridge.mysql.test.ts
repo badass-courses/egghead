@@ -697,6 +697,7 @@ await test("physical MySQL grant-only refresh: exclusions, concurrent custody ch
             notify,
           );
           assert.ok("applied" in applyResult);
+          assert.ok("counts" in planResult);
           assert.equal(planResult.counts.add, 1);
           assert.equal(applyResult.applied?.written, 1);
           assert.equal(applyResult.mismatch?.alarm, false);

@@ -1,11 +1,13 @@
-# Grant-only Rails access refresh and bridge
+# Rails access bridge
 
-This is an operator CLI, not an application import or a scheduled job yet. It
-creates no User, Account, Organization or OrganizationMembership. The first
-approved run is the writer's final access top-up. Later runs use the same code.
-Nothing in this packet arms a timer, reads production, or changes writer flags.
+This is an operator CLI, not an application import or an armed scheduled job.
+The **default grant-only mode** creates no User, Account, Organization or
+OrganizationMembership. Its first approved run is the writer's final access
+top-up. The separately approved new-paid mode is documented below; neither
+mode changes writer flags or arms a timer.
 
-**Add or extend only.** There is no end/revoke operation. Existing grants can
+**Default mode: add or extend only.** There is no end/revoke operation in that
+writer. Existing grants can
 only move from a finite expiry to a strictly later finite expiry. They are never
 shortened, and an existing NULL/open-ended expiry is never replaced with a date.
 Rails shortenings and seat removals increment `would-shorten-or-end` and go to a
@@ -13,7 +15,8 @@ separate private list for desk review. Longer access is deliberately preserved.
 Dated-to-NULL transitions are held as `would_become_open_ended`, with a distinct
 count in plan/readback and private Support rows; the desk must resolve them
 before their current expiry. New permanent grants may still be added. A real
-revocation tool would require its own separate approval.
+revocation is never part of the default mode. The one non-monotonic path is the
+separately invoked, receipt-hash-approved rollback command below.
 
 Plans now use `egghead-access-bridge-plan/v2`. Re-plan old v1 artifacts; they
 cannot authorize this implementation.
@@ -390,5 +393,327 @@ that shorter, NULL-replacement and scope-drift updates affect zero rows.
 
 The reviewed SQL backing `createdAt` additions from candidate `97303b378c21`
 are transplanted onto the current main base. Progress/feed import changes and
-historical import-epoch machinery are deliberately left out: this packet
-neither creates identities nor imports progress or feed tokens.
+historical import-epoch machinery are deliberately left out. The default mode
+never creates identities. Neither mode imports progress or feed tokens.
+
+## Separately approved new-paid mode
+
+This is default off. It requires **both** `--create-new-paid-users` and
+`EGGHEAD_ACCESS_BRIDGE_CREATE_NEW_PAID_USERS_APPROVED=1`, including for planning.
+Without the flag, the default grant-only path is unchanged. There is no web
+runtime import, checkout activation, automatic identity creation or timer.
+
+The frozen `egghead-new-paid-plan/v1` lists each operation explicitly:
+
+- `create_user`: exactly the importer's eight User fields, then one purchased
+  subscription grant. `emailVerified` copies Rails `confirmedAt`, or stays NULL.
+  No organization/account/membership is created for an individual purchase. A
+  team grant requires an already existing exact membership and remains direct.
+- `create_account_for_existing_user`: an already bound CB user, with BOTH Rails
+  id and suppression-normalized email matching, needs a new single-seat Rails
+  account. Its account creation time must also be after the cutoff. Insert only
+  the missing Organization and one Membership, plus a direct grant. An existing
+  empty organization is reused only when its deterministic id and stored Rails
+  source/account metadata match, with no personal-organization owner. It is
+  never updated. Any existing membership, other member, multi-seat account,
+  conflicting identity, personal organization or pre-existing target grant
+  stays held/ambiguous. There is no merge, reparenting or scope repair.
+
+Both counts are printed separately. Frozen approval never authorizes extra
+subjects discovered later. Applying an already-created identity is a hold, not
+an upsert. Grants are inserted with NULL organization scope, never shared reach;
+existing grant rows are not overwritten by this creation tool.
+
+### Cutoff proposal and custody gate
+
+**Proposed cutoff: `2026-11-21T08:00:00.000Z`, midnight Pacific on Nov 21.**
+This is a proposal for Piston's review, not a claim about the exact import
+completion time. Custody must use the instant confirmed in review. There is no
+implicit cutoff: `--import-cutoff` is required at plan and apply, is frozen in
+its approved hash, and must match verbatim. Stripe subscription creation AND
+first paid-invoice payment must be strictly later. Rails User creation time is
+never substituted for either. The new-account case additionally requires the
+live Rails account creation time after that cutoff.
+
+All implementation proof uses synthetic data and owned loopback MySQL. Live
+inputs never enter the implementation session. After review and merge, Lockjaw
+assembles the private evidence and runs a SELECT-only plan; Yolk supplies the
+October card-testing list. The initial acceptance target is exactly **3**:
+**2 `create_user` and 1 `create_account_for_existing_user`**, with zero suppressed,
+pending or open subjects selected. That is a required live readback, not a claim
+that the synthetic suite certified production. Any different counts go back to
+the desk before approving a write.
+
+### Exact private inputs
+
+Use the existing custody-attested reader/writer usernames and target binding,
+canonical suppression key, repeatable-read Rails export, known-suppressed
+canaries, complete pending-deletion capture, explicit open-erasure list and
+exhausted source pairs from the default mode. Historical suppression rows remain
+excluded even if lifted. All mapped writer sources remain excluded even when
+the writer is disabled. Missing tables, failed readers or incomplete captures
+are not empty lists.
+
+New-paid input/output files must be owned, private files in an owned mode-0700
+run directory outside checkout, Git and Brain. Files have no group/other bits;
+outputs are exclusive mode 0600 and never overwritten. Input leaf symlinks are
+refused. All output files are reserved before connecting, so a reused output
+name fails before SQL mutation. Keep plaintext evidence, Support holds and
+receipts in custody, never in PRs, logs, tickets or Rat King.
+
+`--paid-evidence` is this exact strict JSON shape. The following values are
+**synthetic examples**, not customer records or source attestations:
+
+```json
+{
+  "capturedAt": "2026-12-10T12:00:00.000Z",
+  "coverage": [
+    "stripe-subscription",
+    "first-paid-invoice",
+    "latest-invoice",
+    "latest-charge",
+    "disputes",
+    "early-fraud-warnings",
+    "rails-user",
+    "rails-account",
+    "rails-membership",
+    "rails-email-changes"
+  ],
+  "subjects": [
+    {
+      "railsUserId": "105",
+      "railsAccountSubscriptionId": "9001",
+      "emailHmac": "0000000000000000000000000000000000000000000000000000000000000000",
+      "railsUserExists": true,
+      "railsUserBanned": false,
+      "railsEmailScrubbed": false,
+      "railsConfirmedAt": null,
+      "railsAccountId": "7001",
+      "railsAccountCreatedAt": "2026-11-27T12:00:00.000Z",
+      "railsAccountMemberCount": 1,
+      "railsAccountUserId": "8005",
+      "stripeSubscriptionId": "sub_synthetic_paid",
+      "stripeCustomerId": "cus_synthetic_paid",
+      "stripeStatus": "active",
+      "railsStatus": "active",
+      "railsHasMemberRole": true,
+      "railsHasOwnerRole": true,
+      "railsQuantity": 1,
+      "railsPeriodEnd": "2026-12-27T12:00:00.000Z",
+      "stripeCreatedAt": "2026-11-27T12:00:00.000Z",
+      "firstPaidInvoicePaidAt": "2026-11-27T12:00:00.000Z",
+      "latestInvoiceStatus": "paid",
+      "stripePeriodEnd": "2026-12-27T12:00:00.000Z",
+      "disputed": false,
+      "earlyFraudWarning": false,
+      "riskLevel": "normal",
+      "amountRefunded": 0,
+      "refunded": false,
+      "emailChangedAt": null,
+      "emailHistoryAvailable": false
+    }
+  ]
+}
+```
+
+The coverage array is required in exactly that order. Rails ids are canonical
+positive-decimal **strings**, never numeric conversions or trimmed aliases.
+`emailHmac` uses the unchanged canonical key/normalizer, not a guessed email
+binding. Rails account/user/member ids, role flags, count, quantity, confirmation
+and email HMAC must agree with the frozen export. Unknown Rails existence,
+ban/scrub state, paid history or fraud coverage must fail the producer, not be
+invented as false. `railsAccountCreatedAt` may be null for a new-user proposal,
+but not for account creation. `railsAccountUserId` may be null only for an
+exported scoped-role membership. Period-end fields may parse null, but a
+candidate with either null is held, not made permanent.
+
+Stripe must be active, Rails active and paid-through, and the latest invoice
+paid. The first paid invoice cannot predate Stripe subscription creation. Both
+cutoff clocks must be in the past. The grant expires at the earliest of the
+exported boundary, live Rails boundary and live Stripe boundary. Duplicate or
+inconsistent Stripe/Rails source bindings refuse; no email-only Stripe lookup
+establishes ownership. Each capture is at most **60 seconds** old (or the
+shorter export bound), and apply needs new captures after plan generation.
+
+`riskLevel` is one of `normal`, `not_assessed`, `elevated`, `highest`. The last
+two hold. Any dispute, early fraud warning, full refund or positive refunded
+amount also holds. A missing/failed latest-charge or history read cannot be
+represented by empty fraud flags. The custody executable must read Rails and
+Stripe without writes, emit only this JSON on its captured stdout, and fail
+nonzero on unavailable coverage. `--paid-reader` is an absolute executable with
+no arguments; its credential leases stay in its environment, not command args.
+It has a 30-second timeout and 16-MiB output bound. Reader stderr and exceptions
+are never forwarded to public output. This packet defines the producer contract,
+not a production producer or permission to acquire live credentials.
+
+`--card-testing` is a **required** Yolk-supplied October list snapshot, not an
+optional empty default. Its exact strict format is:
+
+```json
+{
+  "capturedAt": "2026-12-10T12:00:00.000Z",
+  "railsAccountIds": [],
+  "stripeCustomerIds": [],
+  "emailHmacs": []
+}
+```
+
+The empty arrays above show syntax only; they do not attest an empty cohort.
+Rails account ids use the same positive-decimal strings; Stripe ids are exact,
+case-sensitive values and email HMACs are lowercase 64-hex canonical digests.
+Any hit holds. The capture must be within the frozen export-age bound. The file
+is reread before each write and again before commit, not cached from the plan.
+An updated list can stop a proposal; it never adds an unapproved subject.
+
+**Known email-history gap:** Rails destroys a consumed email-change request.
+An empty request table does not prove no post-import change. The producer must
+report `emailHistoryAvailable: false` when no complete history exists; the CLI
+surfaces `emailHistoryGaps`. Any recorded change after cutoff holds. Do not
+synthesize historical certainty from `updated_at`, a current address or an
+empty Session/Account table. The exact current email is checked again at apply.
+
+### State and transaction boundaries
+
+Lifecycle sketch: `Planned -> Locked -> Revalidated -> Prepared -> Committed`.
+A failure before commit rolls the SQL transaction back. `Prepared` is fsynced to
+the private journal before commit; `Committed` is acknowledged afterward. Any
+prepared entry without an acknowledgement is `Uncertain`, including a failed
+run whose caller cannot establish the final database outcome. It is never
+silently replayed or treated as proof of absence.
+
+One subject commits per transaction. Current identity rows and canonical email
+candidates are locked, alongside suppression/map/account/member scope. The
+unique email, generated Rails id and primary keys arbitrate concurrent signup;
+a collision is a private hold, never a merge. The canonical-email check locks
+the User range, not just the exact SQL spelling: this is an operator-only cost,
+not a hot request path. Native proof is not a PlanetScale lock/query-time proof.
+A source-reader timeout or database transaction limit refuses; previous subjects
+may already be committed, so inspect the durable receipt and independent
+readback before retrying with fresh output names.
+
+Live paid/fraud/account facts and the October list are checked inside the
+transaction before inserts and again after exact SQL readback. All crypto,
+paid-reader I/O and journal fsync finish before the final pending/open capture.
+Only synchronous validation/comparison then precede COMMIT. A new pending/open
+subject or exhausted source rolls that subject back atomically, including a
+new user or account graph. The remaining cross-system capture/COMMIT gap is the
+same as in the default mode: a later deletion is detected next run and handled
+by the separate erasure workflow, not revoked by this creation command.
+
+### Custody commands
+
+After the exact cutoff is confirmed, lease the reader and unchanged key; use
+fresh private paths. Export the explicit approval flag only in the operator
+process that is authorized for this counted mode:
+
+```sh
+export EGGHEAD_ACCESS_BRIDGE_CREATE_NEW_PAID_USERS_APPROVED=1
+IMPORT_CUTOFF='2026-11-21T08:00:00.000Z' # proposal; replace if review confirms another instant
+pnpm exec tsx --tsconfig apps/web/tsconfig.json scripts/access-bridge.ts \
+  --create-new-paid-users --command plan --import-cutoff "$IMPORT_CUTOFF" \
+  --export "$RUN_DIR/rails-access-export.jsonl" --pending "$RUN_DIR/pending-plan.json" \
+  --open "$RUN_DIR/open-erasure.json" --canaries "$RUN_DIR/suppression-canaries.json" \
+  --exhausted "$RUN_DIR/exhausted-retries.json" --paid-evidence "$RUN_DIR/paid-plan.json" \
+  --card-testing "$RUN_DIR/october-card-testing.json" --plan "$RUN_DIR/new-paid-plan.json" \
+  --held-for-support "$RUN_DIR/new-paid-plan-held.json"
+```
+
+Save the printed plan hash separately, review both counts and the private
+`held-for-support` list, and obtain approval for that exact frozen file. Route
+holds to the desk for manual repair within a day. A collision or changed email
+is not permission for an automatic merge. For a separately approved write,
+use the attested writer and new pending/paid capture executables:
+
+```sh
+pnpm exec tsx --tsconfig apps/web/tsconfig.json scripts/access-bridge.ts \
+  --create-new-paid-users --command apply --apply --hash "$PLAN_SHA256" \
+  --import-cutoff "$IMPORT_CUTOFF" --plan "$RUN_DIR/new-paid-plan.json" \
+  --export "$RUN_DIR/rails-access-export.jsonl" --pending-reader "$CUSTODY_PENDING_READER" \
+  --paid-reader "$CUSTODY_PAID_READER" --open "$RUN_DIR/open-erasure.json" \
+  --canaries "$RUN_DIR/suppression-canaries.json" --exhausted "$RUN_DIR/exhausted-retries.json" \
+  --card-testing "$RUN_DIR/october-card-testing.json" --receipt "$RUN_DIR/new-paid-receipt.jsonl" \
+  --held-for-support "$RUN_DIR/new-paid-apply-held.json"
+```
+
+The receipt is private and contains plaintext addresses, actual new User ids,
+Rails ids, graph after-images and each commit acknowledgement. Read its receipt
+id privately; do not send it or any row to Rat King. Independently approve the
+whole-file receipt hash from custody, then switch back to the attested reader:
+
+```sh
+pnpm exec tsx --tsconfig apps/web/tsconfig.json scripts/access-bridge.ts \
+  --create-new-paid-users --command readback --receipt "$RUN_DIR/new-paid-receipt.jsonl" \
+  --receipt-id "$RECEIPT_ID" --hash "$RECEIPT_SHA256"
+```
+
+Readback prints counts only and alarms on drift or uncertain commits. The
+approved-plan hash is the only public approval token; receipt ids and per-person
+rows remain private. No automatic retry, deployment or writer activation follows.
+
+### Separate receipt rollback: the only non-monotonic path
+
+Rollback is **not** a command of the monotonic bridge. It has a separate
+entrypoint, explicit flag, receipt-id/whole-file-hash approval and environment
+approval. Creation approval does not authorize it. The owner approved this
+narrow exception: end only a receipt-created grant whose entire after-image
+still matches; a writer-owned, extended, changed or pre-existing grant is never
+touched. The grant expiry commits before attempting any user deletion. An
+already expired matching grant is not extended or rewritten.
+
+Users are **kept by default**. There is no durable CB JWT sign-in audit and no
+real complete audit producer today, so production cannot satisfy deletion proof.
+The private reason/public count is `user_kept_no_signin_audit`. Empty Session,
+Account or Progress tables do not substitute for that proof. The optional
+`--auth-audit` contract is `paidAuthAuditSchema` in the store: complete,
+receipt-scoped, fresh within 60 seconds, auth quiesced under an explicit custody
+reference, and zero sign-ins covering creation through capture. Even then exact
+User equality, no sessions/accounts/progress, no other ownership/grants and no
+unreviewed referential actions are required. Synthetic tests exercise that path;
+no live proof is supplied or inferred here.
+
+An existing-user account operation **always** keeps its User, Organization and
+Membership, even with a synthetic complete audit. Rollback only ends its exact
+receipt-created grant. Changed rows stay untouched in the private kept list.
+Grant removal and later user-deletion transactions have separate durable events;
+a later fault cannot roll back an already committed access removal.
+
+After separately approving the exact receipt hash and the rollback action,
+lease the writer and set the rollback-only approval, then run the separate CLI:
+
+```sh
+export EGGHEAD_ACCESS_BRIDGE_ROLLBACK_NEW_PAID_USERS_APPROVED=1
+pnpm exec tsx --tsconfig apps/web/tsconfig.json scripts/access-bridge-new-paid-rollback.ts \
+  --rollback-created-paid-users --apply --receipt "$RUN_DIR/new-paid-receipt.jsonl" \
+  --receipt-id "$RECEIPT_ID" --hash "$RECEIPT_SHA256" \
+  --rollback-kept "$RUN_DIR/new-paid-rollback-kept.json" \
+  --rollback-receipt "$RUN_DIR/new-paid-rollback.jsonl"
+```
+
+Omit `--apply` with the reader for a non-mutating receipt/drift check; it still
+requires its own rollback approval. Use new paths. A repeated rollback never
+assumes old ended grants still match the creation receipt. Stop and inspect
+private journals/readback on any uncertainty, rather than recreating identities.
+
+### Erasure coverage and proof
+
+The native suite creates a user, adds a later synthetic suppression, and calls
+the existing CB erasure inventory/discovery and planner against those actual
+rows. It finds the same normalized HMAC and proposes deleting that exact User
+and grant when separately supplied complete authority/billing facts permit it.
+This is fixture coverage, not a production erasure approval or a replacement
+for the erasure runbook. No erasure code is changed. The existing JWT sign-in
+coverage gap remains explicit.
+
+```sh
+pnpm access:bridge:test # also included in root pnpm check
+ACCESS_BRIDGE_MYSQL_URL='<owned newly named loopback *_test URL>' \
+  pnpm exec tsx --tsconfig apps/web/tsconfig.json --test scripts/access-bridge-new-paid.mysql.test.ts
+pnpm check
+```
+
+The suite covers the separate approvals, every exclusion, fresh source failures,
+concurrent identity collision, unchanged confirmation, exact grant/graph rows,
+final pending/open/card/fraud races, graph/member ambiguity, independent rollback
+approval, kept users without a real audit, activity/schema refusals, and actual
+subprocess stdout/stderr privacy. Email-like strings, URLs and long hex are
+swept from both streams, with only the verified public plan hash exempted.

@@ -150,7 +150,7 @@ function bridgeProjection(
     now,
   );
 }
-function directGrant(
+export function directGrant(
   row: ExpectedEntitlement,
   existing: ReadonlyMap<string, readonly BridgeGrant[]>,
 ): BridgeGrant {
@@ -174,7 +174,7 @@ function directGrant(
     deletedAt: null,
   };
 }
-function exactMembership(
+export function exactMembership(
   row: BridgeGrant,
   index: {
     memberships: ReadonlyMap<string, BridgeSnapshot["memberships"]>;

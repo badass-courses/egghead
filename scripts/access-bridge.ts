@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-import { constants } from "node:fs";
-import { open, readFile, realpath } from "node:fs/promises";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { readFile } from "node:fs/promises";
+import { isAbsolute, resolve } from "node:path";
+import { privateBridgePath, writeBridgePrivate } from "./access-bridge-private";
+export { privateBridgePath, writeBridgePrivate } from "./access-bridge-private";
 import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
 import { execFile } from "node:child_process";
@@ -27,7 +28,6 @@ import {
 } from "../apps/web/src/access/access-bridge-mysql";
 
 const exec = promisify(execFile);
-const repo = fileURLToPath(new URL("../", import.meta.url));
 const options = {
   command: { type: "string", default: "plan" },
   export: { type: "string" },
@@ -52,34 +52,6 @@ function required(value: string | undefined) {
 async function jsonFile(path: string) {
   return JSON.parse(await readFile(path, "utf8")) as unknown;
 }
-export async function privateBridgePath(path: string, root: string = repo) {
-  if (!isAbsolute(path)) throw new Error("bridge custody path must be absolute");
-  // Resolve the parent, not just lexical segments: symlinks cannot smuggle a
-  // held list into the checkout or Brain. O_EXCL/O_NOFOLLOW below protects leafs.
-  const parent = await realpath(dirname(path));
-  const canonicalRoot = await realpath(root);
-  const destination = resolve(parent, path.split("/").at(-1) ?? "");
-  const inside = relative(canonicalRoot, destination);
-  if (inside !== ".." && !inside.startsWith("../") && !isAbsolute(inside))
-    throw new Error("bridge custody output cannot be in repository");
-  if (destination.split("/").some((part) => part === ".brain" || part === ".git"))
-    throw new Error("bridge custody output cannot be Brain or Git");
-  return destination;
-}
-export async function writeBridgePrivate(path: string, text: string) {
-  const checked = await privateBridgePath(path);
-  const file = await open(
-    checked,
-    constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
-    0o600,
-  );
-  try {
-    await file.writeFile(text);
-    await file.sync();
-  } finally {
-    await file.close();
-  }
-}
 async function notifyMismatch(counts: Awaited<ReturnType<typeof bridgeMismatch>>) {
   if (!counts.alarm) return;
   // Fixed recipient, fixed fields. Never serialize a plan, exception, URL or subject.
@@ -99,6 +71,12 @@ async function notifyMismatch(counts: Awaited<ReturnType<typeof bridgeMismatch>>
   );
 }
 export async function runAccessBridge(argv: string[], notify = notifyMismatch) {
+  // Identity creation is a separate, doubly approved operator mode. With no
+  // explicit flag, packet 1's grant-only path is unchanged.
+  if (argv.includes("--create-new-paid-users")) {
+    const { runNewPaidBridge } = await import("./access-bridge-new-paid");
+    return runNewPaidBridge(argv);
+  }
   const { values } = parseArgs({ args: argv, options, strict: true });
   const command = z.enum(["plan", "apply", "readback"]).parse(values.command);
   if (values.apply && command !== "apply") throw new Error("apply flag requires apply command");
@@ -267,7 +245,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   try {
     const result = await runAccessBridge(process.argv.slice(2));
     console.log(JSON.stringify(result));
-    if ("mismatch" in result && result.mismatch?.alarm) process.exitCode = 2;
+    if (("mismatch" in result && result.mismatch?.alarm) || ("alarm" in result && result.alarm))
+      process.exitCode = 2;
   } catch {
     // DB drivers, Zod and child-process errors can include private values.
     console.error(
