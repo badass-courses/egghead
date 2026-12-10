@@ -3273,14 +3273,14 @@ async function custodyRailsFixture(
   f: Awaited<ReturnType<typeof setup>>,
   options: {
     basis: "emitted-completion" | "run-start-lower-bound" | "readback-upper-bound";
-    conflict?: boolean;
+    withAxiom?: boolean;
   },
 ) {
   const candidateBytes = JSON.stringify({ version: 2, hmacs: [f.hmac] }) + "\n";
   const axiomBytes = fixtureAuthority({
     candidateBytes,
     candidateCount: 1,
-    records: options.conflict ? [{ hmac: f.hmac, erasedAt: "2026-02-05T00:00:00.000Z" }] : [],
+    records: options.withAxiom ? [{ hmac: f.hmac, erasedAt: "2026-02-05T00:00:00.000Z" }] : [],
   });
   const bound = "2026-02-06T00:00:00.000Z";
   const custody = fixtureCustodyBytes([
@@ -3410,8 +3410,13 @@ void test("custody/Axiom conflicts and upper bounds retain the unknown-time hold
       const authority = await custodyRailsFixture(
         f,
         kind === "conflict"
-          ? { basis: "emitted-completion", conflict: true }
-          : { basis: "readback-upper-bound" },
+          ? { basis: "emitted-completion", withAxiom: true }
+          : { basis: "readback-upper-bound", withAxiom: true },
+      );
+      assert.equal(
+        authority.sources.axiom.records.length,
+        1,
+        "otherwise valid Axiom authority is present",
       );
       assert.equal(
         authority.receipt.held[

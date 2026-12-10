@@ -32,7 +32,11 @@ import {
 import { fixtureAuthority } from "./fixtures/erasure-cb/completed-authority";
 import { sequence } from "./erasure-cb-sequence";
 import { mergeCustodyAuthority } from "./erasure-cb-custody-authority";
-import { fixtureCustodyRecord, fixtureCustodyBytes } from "./fixtures/erasure-cb/custody-authority";
+import {
+  fixtureCustodyRecord,
+  fixtureCustodyBytes,
+  fixtureRehashedCustodyRecord,
+} from "./fixtures/erasure-cb/custody-authority";
 
 const run = promisify(execFile);
 const pair = generateKeyPairSync("rsa", {
@@ -42,6 +46,9 @@ const pair = generateKeyPairSync("rsa", {
 });
 const helper = fileURLToPath(new URL("rails-erasure-cb-support.rb", import.meta.url));
 const key = "synthetic-transport-key";
+function golden(file: string) {
+  return readFile(new URL("fixtures/erasure-cb/v2-golden/" + file, import.meta.url), "utf8");
+}
 function bundleUrl() {
   const date = new Date()
     .toISOString()
@@ -235,7 +242,7 @@ void test("Node and the real Ruby exporter reject the same malformed authority f
     });
   });
 });
-void test("mixed authority seals through the same transport and Node/Ruby reject altered custody provenance before reads", async () => {
+void test("mixed authority seals through the same transport and Node/Ruby reject altered custody provenance before reads", async (t) => {
   const input = handoff(1);
   const hmac = candidateHandoffSchema.parse(JSON.parse(input.candidateBytes)).hmacs[0];
   assert.ok(hmac);
@@ -271,53 +278,196 @@ void test("mixed authority seals through the same transport and Node/Ruby reject
     candidatesPath,
   ]);
   assert.equal(accepted.stdout, canonicalAuthorityBytes(authority.records));
-  const invalidRecords = [
-    ...Object.keys(record.postErase).map((name) =>
-      Object.assign({}, record, {
-        postErase: { ...record.postErase, [name]: false },
-      }),
-    ),
-    { ...record, phaseBClean: false },
-    { ...record, customerIoClean: false },
-    { ...record, receiptSha256: "0".repeat(64) },
-    { ...record, rawUserId: "forbidden" },
-    { ...record, postErase: { ...record.postErase, unexpected: true } },
-  ];
-  const invalidAuthorities = invalidRecords.map((row) =>
-    Object.assign({}, authority, {
-      sources: { ...authority.sources, custody: { version: 1, records: [row] } },
-    }),
-  );
-  const cases = [
-    ...invalidAuthorities,
-    { ...authority, records: [] },
-    { ...authority, records: [...authority.records, ...authority.records] },
-    {
+  const sources = authority.sources;
+  const lower = fixtureCustodyRecord(hmac, {
+    completionBasis: "run-start-lower-bound",
+    erasedAt: "2026-02-06T00:00:00.000Z",
+    timeEvidence: [
+      {
+        source: "cloudtrail-execute-command",
+        recordedAt: "2026-02-06T00:00:00.000Z",
+        receiptSha256: "1".repeat(64),
+      },
+      {
+        source: "issued-command",
+        recordedAt: "2026-02-06T00:00:01.000Z",
+        receiptSha256: "2".repeat(64),
+      },
+    ],
+  });
+  function commitRecord(row: Record<string, unknown>) {
+    const committedCustody = { version: 1, records: [row] };
+    return {
       ...authority,
+      records: [row],
+      sources: { ...sources, custody: committedCustody },
       receipt: {
         ...authority.receipt,
-        authoritySources: { axiomCompletedDeletionStart: 1, custodyEraseReceipt: 0 },
+        custodySha256: transportSha(canonicalAuthorityBytes(committedCustody)),
+        custodyTimeBases: {
+          emittedCompletion: row["completionBasis"] === "emitted-completion" ? 1 : 0,
+          runStartLowerBound: row["completionBasis"] === "run-start-lower-bound" ? 1 : 0,
+        },
       },
+    };
+  }
+  // Prove the rebuilding helper itself is accepted, before testing malformed fields.
+  const lowerBytes = canonicalAuthorityBytes(commitRecord(lower));
+  sealTaskInput({ ...input, authorityBytes: lowerBytes });
+  await writeFile(good, lowerBytes);
+  await run("ruby", [
+    "-r",
+    helper,
+    "-e",
+    "ErasureCbSupport.completed_authority(File.binread(ARGV[0]), File.binread(ARGV[1]))",
+    good,
+    candidatesPath,
+  ]);
+  const invalidRecords = [
+    ...Object.keys(record.postErase).map((name) => ({
+      row: Object.assign({}, record, { postErase: { ...record.postErase, [name]: false } }),
+      reason: /custody_not_clean/,
+    })),
+    { row: { ...record, phaseBClean: false }, reason: /custody_not_clean/ },
+    { row: { ...record, customerIoClean: false }, reason: /custody_not_clean/ },
+    { row: { ...record, rawUserId: "forbidden" }, reason: /custody_record_keys/ },
+    { row: { ...record, email: "forbidden" }, reason: /custody_record_keys/ },
+    {
+      row: {
+        ...record,
+        postErase: Object.fromEntries(
+          Object.entries(record.postErase).filter(([name]) => name !== "name_clear"),
+        ),
+      },
+      reason: /custody_post_flags/,
+    },
+    {
+      row: { ...record, postErase: { ...record.postErase, unexpected: true } },
+      reason: /custody_post_flags/,
+    },
+    {
+      row: {
+        ...lower,
+        completedAt: null,
+        timeEvidence: lower.timeEvidence.map((item) =>
+          item.source === "issued-command"
+            ? Object.assign({}, item, { recordedAt: "2026-02-06T04:00:00.000Z" })
+            : item,
+        ),
+      },
+      reason: /custody_time_evidence_after_completion/,
+    },
+    ...[
+      { time: "2026-02-06T02:00:00.000Z", reason: /custody_time_evidence_after_completion/ },
+      {
+        time: new Date(Date.parse(axiom.receipt.endTime) + 1).toISOString(),
+        reason: /custody_time_evidence_after_query_end/,
+      },
+      {
+        time: new Date(Date.now() + 86_400_000).toISOString(),
+        reason: /custody_time_evidence_future/,
+      },
+    ].map(({ time, reason }) => ({
+      row: Object.assign({}, lower, {
+        timeEvidence: lower.timeEvidence.map((item) =>
+          item.source === "issued-command" ? Object.assign({}, item, { recordedAt: time }) : item,
+        ),
+      }),
+      reason,
+    })),
+  ];
+  const cases = [
+    ...invalidRecords.map(({ row, reason }) => ({
+      invalid: commitRecord(fixtureRehashedCustodyRecord(row)),
+      reason,
+    })),
+    {
+      invalid: commitRecord({ ...record, receiptSha256: "0".repeat(64) }),
+      reason: /custody_receipt_sha/,
+    },
+    { invalid: { ...authority, records: [] }, reason: /custody_resolution/ },
+    {
+      invalid: { ...authority, records: [...authority.records, ...authority.records] },
+      reason: /custody_resolution/,
+    },
+    {
+      invalid: {
+        ...authority,
+        receipt: {
+          ...authority.receipt,
+          authoritySources: { axiomCompletedDeletionStart: 1, custodyEraseReceipt: 0 },
+        },
+      },
+      reason: /custody_resolution/,
     },
   ];
-  await sequence([...cases.entries()], async ([index, invalid]) => {
-    const bytes = canonicalAuthorityBytes(invalid);
-    assert.throws(() => sealTaskInput({ ...input, authorityBytes: bytes }));
-    const file = path.join(dir, `bad-${index}.json`);
-    await writeFile(file, bytes);
-    await assert.rejects(
-      run("ruby", [
-        "-r",
-        helper,
-        "-e",
-        "ErasureCbSupport.completed_authority(File.binread(ARGV[0]), File.binread(ARGV[1]))",
-        file,
-        candidatesPath,
-      ]),
-    );
+  await sequence([...cases.entries()], async ([index, { invalid, reason }]) => {
+    await t.test(`${index}: ${reason.source}`, async () => {
+      const bytes = canonicalAuthorityBytes(invalid);
+      assert.throws(() => sealTaskInput({ ...input, authorityBytes: bytes }), reason.source);
+      const file = path.join(dir, `bad-${index}.json`);
+      await writeFile(file, bytes);
+      await assert.rejects(
+        run("ruby", [
+          "-r",
+          helper,
+          "-e",
+          "ErasureCbSupport.completed_authority(File.binread(ARGV[0]), File.binread(ARGV[1]))",
+          file,
+          candidatesPath,
+        ]),
+        reason,
+      );
+    });
   });
 });
 
+void test("Node and Ruby v2 bytes match immutable collector, empty and populated goldens from 31a25a9", async () => {
+  const provenance = z
+    .object({
+      baseRevision: z.literal("31a25a94018f87231121a1b02ebd674fe9ef7e73"),
+      files: z.record(z.string(), z.string()),
+    })
+    .parse(JSON.parse(await golden("provenance.json")));
+  const dir = await mkdtemp(path.join(process.env["TMPDIR"] ?? homedir(), "erasure-v2-golden-"));
+  await sequence(["collector", "empty", "populated"], async (prefix) => {
+    const candidates = await golden(prefix + ".candidates.golden");
+    const bytes = await golden(prefix + ".authority.golden");
+    const receipt = await golden(prefix + ".receipt.golden");
+    for (const [kind, value] of [
+      ["candidates", candidates],
+      ["authority", bytes],
+      ["receipt", receipt],
+    ]) {
+      assert.ok(kind && value);
+      assert.equal(transportSha(value), provenance.files[prefix + "." + kind + ".golden"]);
+    }
+    assert.equal(canonicalAuthorityBytes(parseCompletedAuthority(bytes)), bytes);
+    assert.equal(canonicalAuthorityBytes(parseAuthorityReceipt(receipt)), receipt);
+    sealTaskInput({
+      candidateBytes: candidates,
+      authorityBytes: bytes,
+      publicPem: pair.publicKey,
+      key,
+    });
+    const file = path.join(dir, prefix + ".json");
+    const candidateFile = path.join(dir, prefix + ".candidates.json");
+    const receiptFile = path.join(dir, prefix + ".receipt.json");
+    await writeFile(file, bytes);
+    await writeFile(candidateFile, candidates);
+    await writeFile(receiptFile, receipt);
+    const ruby = await run("ruby", [
+      "-r",
+      helper,
+      "-e",
+      "ErasureCbSupport.completed_authority(File.binread(ARGV[0]), File.binread(ARGV[1])); STDOUT.write(ErasureCbSupport.canonical_authority_bytes(JSON.parse(File.binread(ARGV[0])))); STDOUT.write(ErasureCbSupport.canonical_authority_bytes(JSON.parse(File.binread(ARGV[2]))))",
+      file,
+      candidateFile,
+      receiptFile,
+    ]);
+    assert.equal(ruby.stdout, bytes + receipt);
+  });
+});
 void test("Node and Ruby canonical bytes agree for populated and empty authority; receipt bytes are also canonical", async () => {
   const dir = await mkdtemp(path.join(process.env["TMPDIR"] ?? homedir(), "erasure-canonical-"));
   await sequence([0, 3], async (count) => {

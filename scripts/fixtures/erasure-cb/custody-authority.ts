@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   canonicalAuthorityBytes,
   custodyEraseRecordSchema,
@@ -32,6 +33,16 @@ export function fixtureCustodyRecord(
     ...payload,
     receiptSha256: custodyReceiptSha256(payload),
   });
+}
+/** Negative fixtures must retain valid commitments even when their fields are invalid. */
+export function fixtureRehashedCustodyRecord(record: Record<string, unknown>) {
+  const payload = Object.fromEntries(
+    Object.entries(record).filter(([name]) => name !== "receiptSha256"),
+  );
+  return { ...payload, receiptSha256: custodyReceiptForInvalidFixture(payload) };
+}
+function custodyReceiptForInvalidFixture(payload: unknown): string {
+  return createHash("sha256").update(canonicalAuthorityBytes(payload)).digest("hex");
 }
 export function fixtureCustodyBytes(records: CustodyEraseRecord[]) {
   return canonicalAuthorityBytes({ version: 1, records });

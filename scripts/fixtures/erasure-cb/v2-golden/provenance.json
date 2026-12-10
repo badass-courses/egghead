@@ -1,0 +1,23 @@
+{
+  "baseRevision": "31a25a94018f87231121a1b02ebd674fe9ef7e73",
+  "producers": [
+    "base Node collector/serializer",
+    "base Ruby canonical serializer and authority validation"
+  ],
+  "sourceSha256": {
+    "scripts/erasure-cb-authority.ts": "3021f7bdd0d63861574ccb09d519728102dd17d819ad1013b0415cd78d073458",
+    "scripts/erasure-cb-authority-contract.ts": "4319376319df3730b9aa200c7c0c8a32f9cf3bed78b0df5c28b15e99cb10833a",
+    "scripts/rails-erasure-cb-support.rb": "2dd44dfdbac3b6de271b38fe6223a0e897315b21e780de8829cd54a28f84d0de"
+  },
+  "files": {
+    "collector.authority.golden": "4b385eb2952bf959b58a62b032e785730899872b9f21bc22956b295459ede1fd",
+    "collector.candidates.golden": "73af22dceb9b5a9744b587ff1527516dfae2566c5b43f34a5c77128c45c2190d",
+    "collector.receipt.golden": "df9d1ba41f9d4522dd38ee1aa14ae4158e68c2d5df8a0f57c5886ba4b2f0356b",
+    "empty.authority.golden": "4fcefbf7283fe43e87c334e741151e47807f30ccd359334024ae8ccc9ca891b0",
+    "empty.candidates.golden": "3dc3bee872e1fe6f2ac87138125bf993b4911b56dbd67e138a72d7e80f98717a",
+    "empty.receipt.golden": "e3d07771ec2bb10820304da7f360fe36cd5b0cef4c7a923097265c8dd7372012",
+    "populated.authority.golden": "5b6071fae77063b71ca926a6331b71d6a0ede101d4d180e74b334c958c0e499f",
+    "populated.candidates.golden": "aa542702ef9e97990bfccb0c8d17a239fa0af3ac3f986cd4a9ab6dcec402ed3a",
+    "populated.receipt.golden": "c5cf1952f0321b201f5858257cb56d798fa5a154e0901b70415ae07d8faf856e"
+  }
+}

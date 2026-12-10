@@ -98,6 +98,8 @@ export const axiomAuthoritySchema = z
   });
 export const CUSTODY_AUTHORITY_POLICY = "completed-deletion-or-custody-v3";
 export const AUTHORITY_SOURCE_TOLERANCE_MS = 1000;
+// Permit small producer/validator clock differences, never evidence from a later run.
+export const CUSTODY_EVIDENCE_CLOCK_SKEW_MS = 60_000;
 const custodyPayloadSchema = z
   .object({
     hmac: digest,
@@ -142,6 +144,14 @@ export const custodyEraseRecordSchema = custodyPayloadSchema
   .superRefine((record, ctx) => {
     const { receiptSha256, ...payload } = record;
     const lowerBoundEvidence = record.timeEvidence;
+    const latestEvidenceTime = record.completedAt ?? record.checksCompletedAt;
+    const nowWithSkew = Date.now() + CUSTODY_EVIDENCE_CLOCK_SKEW_MS;
+    for (const item of lowerBoundEvidence) {
+      if (Date.parse(item.recordedAt) > nowWithSkew)
+        ctx.addIssue({ code: "custom", message: "CUSTODY_EVIDENCE_FUTURE" });
+      if (item.recordedAt > latestEvidenceTime)
+        ctx.addIssue({ code: "custom", message: "CUSTODY_EVIDENCE_AFTER_COMPLETION" });
+    }
     const evidenceInvalid =
       record.completionBasis === "run-start-lower-bound"
         ? !lowerBoundEvidence.some((item) => item.source === "issued-command") ||
@@ -271,6 +281,12 @@ const mixedAuthoritySchema = z
   .strict()
   .superRefine((authority, ctx) => {
     const { axiom, custody } = authority.sources;
+    if (
+      custody.records.some((record) =>
+        record.timeEvidence.some((item) => item.recordedAt >= axiom.receipt.endTime),
+      )
+    )
+      ctx.addIssue({ code: "custom", message: "CUSTODY_EVIDENCE_AFTER_QUERY_END" });
     const resolved = resolveCustodyAuthority(axiom, custody.records);
     const expectedReceipt = {
       ...axiom.receipt,

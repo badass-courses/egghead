@@ -1,0 +1,24 @@
+{
+  "apiHost": "api.axiom.co",
+  "apl": "['egghead-rails']\n| where _time >= datetime(2026-02-04T00:00:00.000Z) and _time < datetime(2026-03-01T00:00:00.000Z)\n| where ['unknown.event'] in (\"user.deletion_started\", \"user.deletion_completed\")\n| project _time, event_time = ['unknown.timestamp'], email = ['unknown.email'], event = ['unknown.event'], user_id = ['unknown.user_id']\n| order by _time asc",
+  "authorityRecords": 1,
+  "authoritySha256": "4b385eb2952bf959b58a62b032e785730899872b9f21bc22956b295459ede1fd",
+  "candidateSha256": "73af22dceb9b5a9744b587ff1527516dfae2566c5b43f34a5c77128c45c2190d",
+  "countApl": "['egghead-rails']\n| where _time >= datetime(2026-02-04T00:00:00.000Z) and _time < datetime(2026-03-01T00:00:00.000Z)\n| where ['unknown.event'] in (\"user.deletion_started\", \"user.deletion_completed\")\n| summarize row_count = count()",
+  "dataset": "egghead-rails",
+  "endTime": "2026-03-01T00:00:00.000Z",
+  "held": {
+    "ambiguousStarts": 0,
+    "conflictingUserIds": 0,
+    "missingUserId": 0,
+    "noCompletedDeletion": 0,
+    "uncompletedLatestStart": 0
+  },
+  "matchedEvents": 1,
+  "no_email": 0,
+  "policy": "completed-deletion-start-v2",
+  "querySha256": "91fc6f7d69de788c2f3e8caa5cd0416f959a7ec89056c741e41f0c9b4e3b56b5",
+  "rowCount": 2,
+  "startTime": "2026-02-04T00:00:00.000Z",
+  "version": 2
+}

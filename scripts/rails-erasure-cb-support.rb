@@ -10,6 +10,8 @@ require 'time'
 module ErasureCbSupport
   TRANSPORT_PURPOSE = 'egghead-erasure-rails-transport-v1'.freeze
   TASK_INPUT_PURPOSE = 'rails-task-input-v1'.freeze
+  # Match Node: allow only small producer/validator clock differences.
+  CUSTODY_EVIDENCE_CLOCK_SKEW_MS = 60_000
 
   def self.normalize_email(email)
     email.to_s.strip.downcase
@@ -170,11 +172,15 @@ module ErasureCbSupport
       raise 'custody_emitted_time' if basis == 'emitted-completion' && (completed.nil? || completed != erased)
       evidence = row.fetch('timeEvidence')
       raise 'custody_time_evidence' unless evidence.is_a?(Array)
+      now_with_skew_ms = Time.now.to_f * 1000 + CUSTODY_EVIDENCE_CLOCK_SKEW_MS
       evidence.each do |item|
         exact_keys(item, %w[source recordedAt receiptSha256], 'custody_time_evidence_keys')
         raise 'custody_time_evidence_source' unless %w[issued-command cloudtrail-execute-command].include?(item.fetch('source'))
         value = item.fetch('recordedAt')
         raise 'custody_time_evidence_time' unless value.is_a?(String) && Time.iso8601(value).utc.iso8601(3) == value
+        raise 'custody_time_evidence_future' if Time.iso8601(value).to_f * 1000 > now_with_skew_ms
+        raise 'custody_time_evidence_after_query_end' if value >= axiom.fetch('receipt').fetch('endTime')
+        raise 'custody_time_evidence_after_completion' if value > (completed || checked)
         raise 'custody_time_evidence_sha' unless item.fetch('receiptSha256').match?(/\A[a-f0-9]{64}\z/)
       end
       if basis == 'run-start-lower-bound'
