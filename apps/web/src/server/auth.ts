@@ -1,4 +1,4 @@
-import NextAuth, { type DefaultSession, type NextAuthConfig } from "next-auth";
+import NextAuth, { type DefaultSession } from "next-auth";
 
 import { authConfig } from "../coursebuilder/auth-config";
 
@@ -15,11 +15,9 @@ declare module "next-auth" {
   }
 }
 
-export const authOptions = authConfig satisfies NextAuthConfig;
-
 export const {
   handlers: { GET, POST },
   auth,
   signIn,
   signOut,
-} = NextAuth(authOptions);
+} = NextAuth(authConfig);

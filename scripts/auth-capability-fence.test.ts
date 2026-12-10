@@ -4,23 +4,62 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import ts from "typescript";
 import { z } from "zod";
-import { authCapabilityViolations } from "./auth-capability-fence";
+import { authCapabilityViolations, nonLiteralModuleViolations } from "./auth-capability-fence";
 
 const root = new URL("../", import.meta.url);
+const reviewedSites = z
+  .array(
+    z.object({
+      capability: z.string(),
+      file: z.string(),
+      statement: z.string(),
+      reason: z.string().trim().min(1),
+      bindings: z.array(
+        z.object({ name: z.string(), usage: z.enum(["auth-factory", "auth-config"]) }),
+      ),
+    }),
+  )
+  .parse(
+    JSON.parse(
+      readFileSync(new URL("scripts/contracts/auth-capability-reviewed-sites.json", root), "utf8"),
+    ),
+  );
 const boundaries = z
   .array(
     z.object({
       module: z.string(),
       exports: z.array(z.string()),
       callers: z.record(z.string(), z.string().trim().min(1)),
+      usage: z.enum(["auth-factory", "auth-config", "direct-call"]),
+      consumers: z
+        .array(
+          z.object({
+            module: z.string(),
+            export: z.string(),
+            argument: z.number().int().nonnegative(),
+            property: z.string().optional(),
+          }),
+        )
+        .optional(),
+      producers: z.array(z.object({ module: z.string(), export: z.string() })).optional(),
     }),
   )
   .parse(
     JSON.parse(readFileSync(new URL("scripts/contracts/auth-capabilities.json", root), "utf8")),
+  )
+  .map((boundary) =>
+    Object.assign({}, boundary, {
+      reviews: reviewedSites.filter((review) => review.capability === boundary.module),
+    }),
   );
 function files(directory: string): string[] {
   return readdirSync(new URL(directory, root), { withFileTypes: true }).flatMap((entry) => {
     const path = join(directory, entry.name);
+    if (
+      entry.name.startsWith(".") ||
+      ["node_modules", "dist", "coverage", "test", "tests", "fixtures"].includes(entry.name)
+    )
+      return [];
     return entry.isDirectory()
       ? files(path)
       : /\.[cm]?[jt]sx?$/.test(path) && !/\.(test|spec)\./.test(path)
@@ -29,8 +68,13 @@ function files(directory: string): string[] {
   });
 }
 void test("only explicit Auth-owned modules acquire access capabilities, without forwarding them", () => {
-  for (const file of files("apps/web/src")) {
+  for (const file of [...files("apps"), ...files("packages")]) {
     const code = readFileSync(new URL(file, root), "utf8");
+    assert.deepEqual(
+      nonLiteralModuleViolations(code, file),
+      [],
+      file + " unknown module acquisition",
+    );
     for (const boundary of boundaries)
       assert.deepEqual(
         authCapabilityViolations(code, file, boundary),
@@ -87,6 +131,223 @@ void test("even an allowlisted Auth module cannot export or hand out its raw cap
       code,
     );
 });
+void test("unrecognised capability uses fail closed, not just known leak patterns", () => {
+  const boundary = boundaries[0];
+  assert.ok(boundary);
+  const prefix = 'import { getAuthCourseBuilderAdapter } from "../db/adapter"; ';
+  for (const code of [
+    prefix + "export function leak() { return getAuthCourseBuilderAdapter.call(null) }",
+    prefix + "getAuthCourseBuilderAdapter.apply(null, [])",
+    prefix + "getAuthCourseBuilderAdapter.bind(null)",
+    prefix + "const alias = getAuthCourseBuilderAdapter",
+    prefix + "const raw = getAuthCourseBuilderAdapter()",
+    prefix + "const object = { ...getAuthCourseBuilderAdapter }",
+    prefix + "const object = { ...getAuthCourseBuilderAdapter() }",
+    prefix + "getAuthCourseBuilderAdapter.call(null)",
+    prefix + "consume(getAuthCourseBuilderAdapter)",
+    prefix + "consume(getAuthCourseBuilderAdapter())",
+    'const p = "../db/adapter"; const { getAuthCourseBuilderAdapter } = require(p)',
+    'const p = "../db/adapter"; const raw = await import(p)',
+  ])
+    assert.ok(
+      authCapabilityViolations(code, "apps/web/src/coursebuilder/auth-config.ts", boundary).length,
+      code,
+    );
+  const fullConfig = {
+    module: "apps/web/src/coursebuilder/auth-config.ts",
+    exports: ["authConfig"],
+    callers: { "apps/web/src/server/auth.ts": "Install directly into Auth.js." },
+    usage: "auth-config" as const,
+  };
+  assert.ok(
+    authCapabilityViolations(
+      'import { authConfig } from "../coursebuilder/auth-config"; const leaked = { ...authConfig }',
+      "apps/web/src/server/auth.ts",
+      fullConfig,
+    ).length,
+  );
+});
+
+void test("direct-call mode protects its defining module as well as its callers", () => {
+  const boundary = {
+    module: "packages/mail/src/delivery.ts",
+    exports: ["sendNotice"],
+    callers: { "packages/mail/src/job.ts": "Reviewed job only." },
+    usage: "direct-call" as const,
+  };
+  assert.deepEqual(
+    authCapabilityViolations(
+      "export async function sendNotice() { return { status: 'sent' } }",
+      boundary.module,
+      boundary,
+    ),
+    [],
+  );
+  assert.deepEqual(
+    authCapabilityViolations(
+      'import { sendNotice } from "./delivery"; await sendNotice()',
+      "packages/mail/src/job.ts",
+      boundary,
+    ),
+    [],
+  );
+  for (const suffix of [
+    "export const escape = sendNotice",
+    "export function leak() { return sendNotice }",
+    "const alias = sendNotice",
+    "sendNotice.call(null)",
+    "sendNotice.apply(null, [])",
+    "sendNotice.bind(null)",
+    "const object = { ...sendNotice }",
+    "consume(sendNotice)",
+    "export { sendNotice as forwarded }",
+  ])
+    assert.ok(
+      authCapabilityViolations(
+        "export function sendNotice() {} ; " + suffix,
+        boundary.module,
+        boundary,
+      ).length,
+      suffix,
+    );
+});
+
+void test("full config and its factory cannot be borrowed, spread or aliased", () => {
+  const boundary = boundaries.find((entry) => entry.exports.includes("authConfig"));
+  assert.ok(boundary);
+  const prefix =
+    'import NextAuth from "next-auth"; import { authConfig } from "../coursebuilder/auth-config"; ';
+  assert.deepEqual(
+    authCapabilityViolations(
+      prefix + "NextAuth(authConfig)",
+      "apps/web/src/server/auth.ts",
+      boundary,
+    ),
+    [],
+  );
+  for (const suffix of [
+    "const raw = authConfig",
+    "const raw = {...authConfig}",
+    "const raw = authConfig.adapter",
+    "publish(authConfig)",
+    "export {authConfig}",
+    "NextAuth({ ...authConfig })",
+  ])
+    assert.ok(
+      authCapabilityViolations(prefix + suffix, "apps/web/src/server/auth.ts", boundary).length,
+      suffix,
+    );
+  const factory = boundaries.find((entry) => entry.exports.includes("createAuthConfig"));
+  assert.ok(factory);
+  assert.ok(
+    authCapabilityViolations(
+      'import { createAuthConfig } from "../coursebuilder/auth-config-factory"; createAuthConfig({})',
+      "apps/web/src/server/fourth.ts",
+      factory,
+    ).length,
+  );
+});
+
+void test("reviewed statements cannot authorise changed, duplicated or downstream alias use", () => {
+  const file = "apps/web/src/consumer.ts";
+  const statement = "const raw = make();";
+  const tree = ts.createSourceFile(file, statement, ts.ScriptTarget.Latest, true);
+  const node = tree.statements[0];
+  assert.ok(node);
+  const boundary = {
+    module: "apps/web/src/secure.ts",
+    exports: ["make"],
+    callers: { [file]: "Auth producer." },
+    usage: "auth-factory" as const,
+    reviews: [
+      {
+        file,
+        statement: ts
+          .createPrinter({ removeComments: true })
+          .printNode(ts.EmitHint.Unspecified, node, tree),
+        reason: "Temporary reviewed binding; PR 121 owns replacement.",
+        bindings: [{ name: "raw", usage: "auth-config" as const }],
+      },
+    ],
+  };
+  const prefix = 'import { make } from "./secure"; ';
+  assert.deepEqual(authCapabilityViolations(prefix + statement, file, boundary), []);
+  for (const code of [
+    prefix + statement + "publish(raw)",
+    prefix + statement + "function second() { const raw = make(); }",
+    prefix + "const raw = make.call(null)",
+  ])
+    assert.ok(authCapabilityViolations(code, file, boundary).length, code);
+});
+
+void test("unknown module acquisition fails in every source tree, with no capability import required", () => {
+  for (const file of [
+    "apps/web/src/unknown.ts",
+    "apps/builder-egghead/src/unknown.ts",
+    "packages/mail/src/unknown.ts",
+  ])
+    for (const code of ['const p = "./secure"; require(p)', 'const p = "./secure"; import(p)'])
+      assert.ok(nonLiteralModuleViolations(code, file).length, file + code);
+  for (const code of [
+    "const load = require; load(path)",
+    'import {createRequire} from "node:module"; const load = createRequire(import.meta.url); load(path)',
+    'import * as moduleApi from "node:module"; moduleApi.createRequire(import.meta.url)(path)',
+  ])
+    assert.ok(nonLiteralModuleViolations(code, "packages/mail/src/unknown.ts").length, code);
+  assert.deepEqual(
+    nonLiteralModuleViolations(
+      'import {createRequire} from "node:module"; const load = createRequire(import.meta.url); load("node:path")',
+      "packages/mail/src/known.ts",
+    ),
+    [],
+  );
+  assert.deepEqual(
+    nonLiteralModuleViolations(
+      'require("node:path"); import("node:fs")',
+      "packages/mail/src/known.ts",
+    ),
+    [],
+  );
+});
+
+void test("builder SDK and middleware keep the audited secret-only getter wired", () => {
+  for (const [file, property, call] of [
+    ["apps/builder-egghead/src/coursebuilder/course-builder-config.ts", "authConfig", true],
+    ["apps/builder-egghead/src/inngest/inngest.server.ts", "getAuthConfig", false],
+  ] as const) {
+    const tree = ts.createSourceFile(
+      file,
+      readFileSync(new URL(file, root), "utf8"),
+      ts.ScriptTarget.Latest,
+      true,
+    );
+    let count = 0;
+    const visit = (node: ts.Node) => {
+      if (
+        ts.isPropertyAssignment(node) &&
+        ts.isIdentifier(node.name) &&
+        node.name.text === property
+      ) {
+        count++;
+        if (call)
+          assert.ok(
+            ts.isCallExpression(node.initializer) &&
+              ts.isIdentifier(node.initializer.expression) &&
+              node.initializer.expression.text === "getSdkAuthConfig" &&
+              node.initializer.arguments.length === 0,
+          );
+        else
+          assert.ok(
+            ts.isIdentifier(node.initializer) && node.initializer.text === "getSdkAuthConfig",
+          );
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(tree);
+    assert.equal(count, 1, file);
+  }
+});
+
 void test("installed core runtime has no authConfig readers to broaden the secret-only SDK contract", () => {
   const runtime = files("node_modules/@coursebuilder/core/dist").filter((file) =>
     /\.(?:js|cjs)$/.test(file),

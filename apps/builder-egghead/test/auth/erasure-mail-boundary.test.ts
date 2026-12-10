@@ -2,6 +2,11 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { createElement } from "react";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { createVerificationUrl } from "@coursebuilder/email/send-server-email";
+import { CourseBuilder } from "@coursebuilder/server/http";
+import { createInngestMiddleware } from "@coursebuilder/server/create-inngest-middleware";
+import DeepgramProvider from "@coursebuilder/core/providers/deepgram";
+import { MockOpenAIProvider } from "@coursebuilder/core/providers/openai";
+import { MockPartykitProvider } from "@coursebuilder/core/providers/partykit";
 
 const ledger = vi.hoisted(() => ({
   digest: "",
@@ -11,6 +16,7 @@ const ledger = vi.hoisted(() => ({
   tokenWrites: 0,
   sends: 0,
 }));
+vi.mock("@/inngest/inngest.server", () => ({ inngest: { send: async () => ({ ids: [] }) } }));
 vi.mock("@coursebuilder/utils/send-an-email", () => ({
   sendAnEmail: async () => {
     ledger.sends++;
@@ -157,6 +163,64 @@ it("the durable generic send re-reads suppression before each external SDK deliv
   ledger.digest = await suppressionHmac(recipient, KEY);
   expect(await sendAnEmail(input)).toEqual({ status: "erased" });
   expect(ledger.sends).toBe(1);
+});
+
+it("the SDK projection preserves Auth.js-selected secrets and rotation arrays without adding capabilities", async () => {
+  const { sdkAuthConfigFromSecret } = await import("@/server/sdk-auth-config");
+  const rotation = ["synthetic-current-secret", "synthetic-prior-secret"];
+  expect(sdkAuthConfigFromSecret(rotation)).toEqual({ secret: rotation });
+  expect(sdkAuthConfigFromSecret(rotation).secret).toBe(rotation);
+  expect(sdkAuthConfigFromSecret(undefined)).toEqual({});
+});
+
+it("the installed builder SDK token action reads only the shared secret", async () => {
+  const { courseBuilderAdapter } = await import("@/db");
+  vi.stubEnv("AUTH_SECRET", "synthetic-builder-secret");
+  vi.stubEnv("NEXTAUTH_SECRET", "synthetic-legacy-secret");
+  vi.stubEnv("SKILL_SECRET", "synthetic-skill-secret");
+  const { getSdkAuthConfig } = await import("@/server/auth");
+  expect(getSdkAuthConfig()).toEqual({ secret: "synthetic-builder-secret" });
+  const reads: string[] = [];
+  const authConfig = new Proxy(getSdkAuthConfig(), { get(target, field) {
+    if (field !== "secret") throw new Error(`Unexpected builder SDK auth field: ${String(field)}`);
+    reads.push(field); return target.secret;
+  } });
+  const baseUrl = "https://builder.example.test";
+  const options = { baseUrl, basePath: "/api/coursebuilder", adapter: courseBuilderAdapter, authConfig, providers: [{ id: "fixture", type: "email" as const, options: {}, generateVerificationToken: async () => "synthetic-sdk-token" }] };
+  const request = (email: string) => new Request(`${baseUrl}/api/coursebuilder/create-magic-link`, { method: "POST", headers: { "content-type": "application/json", "x-skill-secret": "synthetic-skill-secret" }, body: JSON.stringify({ email }) });
+  ledger.digest = "not-listed";
+  ledger.resolved = "ordinary-builder-sdk@example.test";
+  const writes = ledger.tokenWrites;
+  const ordinary = await CourseBuilder(request(ledger.resolved), options);
+  expect(ordinary.status, await ordinary.clone().text()).toBe(200);
+  expect(ledger.tokenWrites).toBe(writes + 1);
+  expect(reads).toEqual(["secret"]);
+  ledger.resolved = recipient;
+  ledger.digest = await suppressionHmac(recipient, KEY);
+  expect((await CourseBuilder(request(recipient), options)).status).toBe(500);
+  expect(ledger.tokenWrites).toBe(writes + 1);
+});
+
+it("the installed middleware lifecycle forwards the reduced getter into a real SDK token flow", async () => {
+  vi.stubEnv("AUTH_SECRET", "synthetic-middleware-secret");
+  const { courseBuilderAdapter } = await import("@/db");
+  const { getSdkAuthConfig } = await import("@/server/auth");
+  const reads: string[] = [];
+  const authConfig = new Proxy(getSdkAuthConfig(), { get(target, field) {
+    if (field !== "secret") throw new Error(`Unexpected middleware auth field: ${String(field)}`);
+    reads.push(field); return target.secret;
+  } });
+  const middleware = createInngestMiddleware({ db: courseBuilderAdapter, siteRootUrl: "https://builder.example.test", transcriptProvider: DeepgramProvider({ apiKey: "synthetic", callbackUrl: "https://builder.example.test/callback" }), openaiProvider: MockOpenAIProvider, partyProvider: MockPartykitProvider, getAuthConfig: () => authConfig, mediaUploadProvider: { deleteFiles: async () => ({ success: true }) } });
+  const context = middleware.init().onFunctionRun().transformInput().ctx;
+  expect(reads).toEqual([]);
+  expect(Object.keys(context.getAuthConfig())).toEqual(["secret"]);
+  ledger.digest = "not-listed";
+  ledger.resolved = "ordinary-middleware@example.test";
+  const writes = ledger.tokenWrites;
+  const result = await createVerificationUrl({ email: ledger.resolved, adapter: context.db, authOptions: context.getAuthConfig(), baseUrl: context.siteRootUrl, emailProvider: { id: "fixture", type: "email", generateVerificationToken: async () => "synthetic-middleware-token" } });
+  expect(result?.url).toContain("/api/auth/callback/fixture?");
+  expect(ledger.tokenWrites).toBe(writes + 1);
+  expect(reads).toEqual(["secret"]);
 });
 
 it("builder missing-key refusal never reaches SQL or the external sender", async () => {
