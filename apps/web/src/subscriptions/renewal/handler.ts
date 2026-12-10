@@ -10,19 +10,21 @@ const customer = z.object({
   deleted: z.boolean().optional(),
   metadata: z.record(z.string(), z.string()).optional(),
 });
-export interface RenewalDeps {
-  enabled(): boolean;
+export interface RenewalReadDeps {
   subscriptions(day: string): Promise<unknown[]>;
   retrieveSubscription(id: string): Promise<unknown>;
   retrieveCustomer(id: string): Promise<unknown>;
   recipient(id: string, customerId: string): Promise<RenewalRecipient | null>;
+  catalogue?: TenantCatalogue;
+}
+export interface RenewalDeps extends RenewalReadDeps {
+  enabled(): boolean;
   journal: RenewalJournal;
   send(
     recipient: RenewalRecipient,
     candidate: RenewalCandidate,
   ): Promise<{ status: Exclude<TerminalState, "ambiguous"> }>;
   log(record: { name: string; suffix: string; status: string }): void;
-  catalogue?: TenantCatalogue;
 }
 export async function renewalCandidates(
   deps: Pick<RenewalDeps, "subscriptions" | "catalogue">,

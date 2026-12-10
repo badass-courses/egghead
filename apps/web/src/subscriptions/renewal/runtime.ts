@@ -2,11 +2,11 @@ import mysql from "mysql2/promise";
 import { isReadOnlyBeta } from "../../runtime";
 import { grantDatabaseOptions } from "../grants/mysql-store";
 import { createShadowStripeReader } from "../shadow/stripe-reader";
-import { sendRenewalNotice } from "./delivery";
+import { sendRenewalNotice, renewalSuppression } from "./delivery";
 import { renewalStripeSubscriptions } from "./stripe";
 import { createRenewalJournal } from "./journal";
 import { renewalRecipient } from "./recipient";
-import type { RenewalDeps } from "./handler";
+import type { RenewalDeps, RenewalReadDeps } from "./handler";
 
 export function renewalSendingEnabled(env: Record<string, string | undefined> = process.env) {
   return (
@@ -15,33 +15,66 @@ export function renewalSendingEnabled(env: Record<string, string | undefined> = 
     !isReadOnlyBeta()
   );
 }
-/** No connection, configuration read or write is needed while the cron is disabled. */
-export async function renewalDependencies(
-  env: Record<string, string | undefined> = process.env,
-  dryRun = false,
-) {
-  const raw = env[dryRun ? "RENEWAL_READER_DATABASE_URL" : "RENEWAL_DATABASE_URL"];
-  const key = env["STRIPE_SECRET_TOKEN"];
-  if (!raw || !key) throw new Error("Renewal read configuration missing");
-  if (!dryRun && (!env["POSTMARK_API_KEY"] || !env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]))
-    throw new Error("Renewal delivery configuration missing");
+async function renewalConnection(raw: string) {
   const url = new URL(raw);
-  const db = await mysql.createConnection(
+  return mysql.createConnection(
     grantDatabaseOptions(
       raw,
       decodeURIComponent(url.username),
       decodeURIComponent(url.pathname.slice(1)),
     ),
   );
-  // Explicit autocommit: a journal INSERT must be durable before the provider call.
-  if (!dryRun) await db.execute("SET autocommit = 1");
+}
+function renewalReadPorts(db: mysql.Connection, key: string): RenewalReadDeps {
   const stripe = createShadowStripeReader(key);
-  const deps: RenewalDeps = {
-    enabled: () => !dryRun && renewalSendingEnabled(env),
+  return {
     subscriptions: renewalStripeSubscriptions(key),
     retrieveSubscription: (id) => stripe.retrieve("subscriptions", id),
     retrieveCustomer: (id) => stripe.retrieve("customers", id),
     recipient: (id, customerId) => renewalRecipient(db, id, customerId),
+  };
+}
+/** Read capability: no writer/provider configuration, raw connection, sender or journal escapes. */
+export async function renewalReadDependencies(
+  env: Record<string, string | undefined> = process.env,
+) {
+  const raw = env["RENEWAL_READER_DATABASE_URL"];
+  const key = env["STRIPE_SECRET_TOKEN"];
+  if (!raw || !key) throw new Error("Renewal read configuration missing");
+  const hmacKey = env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+  const db = await renewalConnection(raw);
+  try {
+    await db.execute("SET SESSION TRANSACTION READ ONLY");
+    return {
+      deps: renewalReadPorts(db, key),
+      suppressed: (email: string, created: number) =>
+        renewalSuppression({ db, key: hmacKey, subscriptionCreated: created, now: Date.now })(
+          email,
+        ),
+      close: () => db.end(),
+    };
+  } catch (error) {
+    await db.end();
+    throw error;
+  }
+}
+/** Send capability. Old boolean dry-run invocations refuse instead of selecting a writer. */
+export async function renewalDependencies(
+  env: Record<string, string | undefined> = process.env,
+  ...obsoleteMode: never[]
+) {
+  if (obsoleteMode.length) throw new Error("Use the read-only renewal constructor for dry run");
+  const raw = env["RENEWAL_DATABASE_URL"];
+  const key = env["STRIPE_SECRET_TOKEN"];
+  if (!raw || !key) throw new Error("Renewal write configuration missing");
+  if (!env["POSTMARK_API_KEY"] || !env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"])
+    throw new Error("Renewal delivery configuration missing");
+  const db = await renewalConnection(raw);
+  // Explicit autocommit: a journal INSERT must be durable before the provider call.
+  await db.execute("SET autocommit = 1");
+  const deps: RenewalDeps = {
+    ...renewalReadPorts(db, key),
+    enabled: () => renewalSendingEnabled(env),
     journal: createRenewalJournal(db),
     send: (recipient, candidate) =>
       sendRenewalNotice({

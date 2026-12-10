@@ -65,6 +65,14 @@ export type BridgeSnapshot = {
   organizationIds: string[];
   /** All rows, including lifted rows. Never filter liftedAt. */
   suppressionHmacs: string[];
+  /** Missing capability fails closed. Provenance must bind the actual source id. */
+  accountLifts?: {
+    hmac: string;
+    liftedAt: string;
+    railsReturnedAt: string;
+    railsReturnedUserId: string;
+    reErasedAt: string | null;
+  }[];
   /** Skip mappings even while the writer is off, so activation cannot overlap. */
   mappedSourceIds: string[];
   writerEnabled: boolean;

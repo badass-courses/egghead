@@ -205,6 +205,88 @@ await test("all suppression rows, including lifted, are exclusions; pending and 
     );
 });
 
+await test("source-bound returned account lifts allow bridge access but retain pending and open exclusions", async () => {
+  const f = await bridgeFixture();
+  const hash = await suppressionHmac("u101@example.test", BRIDGE_KEY);
+  f.snapshot.suppressionHmacs.push(hash);
+  Object.assign(f.snapshot, {
+    accountLifts: [
+      {
+        hmac: hash,
+        liftedAt: NOW_ISO,
+        railsReturnedAt: NOW_ISO,
+        railsReturnedUserId: "101",
+        reErasedAt: null,
+      },
+    ],
+  });
+  const planned = await buildBridgePlan(f);
+  assert.equal(
+    planned.ops.some((op) => op.subject.railsUserId === "101"),
+    true,
+  );
+  f.inputs.pending.hmacs.push(hash);
+  assert.equal(
+    (await buildBridgePlan(f)).ops.some((op) => op.subject.railsUserId === "101"),
+    false,
+  );
+  f.inputs.pending.hmacs = [];
+  f.inputs.open.hmacs.push(hash);
+  assert.equal(
+    (await buildBridgePlan(f)).ops.some((op) => op.subject.railsUserId === "101"),
+    false,
+  );
+});
+await test("bridge locking apply rechecks a re-armed lift and will not borrow another Rails source lift", async () => {
+  const f = await bridgeFixture();
+  const hash = await suppressionHmac("u101@example.test", BRIDGE_KEY);
+  f.snapshot.suppressionHmacs.push(hash);
+  Object.assign(f.snapshot, {
+    accountLifts: [
+      {
+        hmac: hash,
+        liftedAt: NOW_ISO,
+        railsReturnedAt: NOW_ISO,
+        railsReturnedUserId: "101",
+        reErasedAt: null,
+      },
+    ],
+  });
+  const frozen = freezeBridgePlan(await buildBridgePlan(f));
+  assert.equal(
+    frozen.plan.ops.some((op) => op.subject.railsUserId === "101"),
+    true,
+  );
+  Object.assign(f.snapshot, { accountLifts: [] });
+  await applyBridgePlan({
+    plan: frozen.plan,
+    rails: f.rails,
+    target: f.target,
+    store: memoryBridgeStore(f.snapshot),
+    loadInputs: async () => f.inputs,
+    apply: true,
+  });
+  assert.equal(
+    f.snapshot.entitlements.some((op) => op.userId === ids.user("101")),
+    false,
+  );
+  Object.assign(f.snapshot, {
+    accountLifts: [
+      {
+        hmac: hash,
+        liftedAt: NOW_ISO,
+        railsReturnedAt: NOW_ISO,
+        railsReturnedUserId: "999",
+        reErasedAt: null,
+      },
+    ],
+  });
+  assert.equal(
+    (await buildBridgePlan(f)).ops.some((op) => op.subject.railsUserId === "101"),
+    false,
+  );
+});
+
 await test("scrubbed Rails row cannot regrant the original CB address through the Rails id", async () => {
   const f = await bridgeFixture();
   f.rails = {
