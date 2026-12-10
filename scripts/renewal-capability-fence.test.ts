@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync, readdirSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import {
@@ -63,20 +63,31 @@ void test("the fixed renewal transport is reachable only by reasoned renewal job
       );
   }
 });
+const virtualPath = (path: string) => join("apps/__renewal_policy_virtual__", path);
 function fixtureViolations(code: string, file: string, entry: CapabilityBoundary) {
+  const virtualFile = virtualPath(file);
+  const virtualBoundary = {
+    ...entry,
+    module: virtualPath(entry.module),
+    callers: Object.fromEntries(
+      Object.entries(entry.callers).map(([path, reason]) => [virtualPath(path), reason]),
+    ),
+  };
+  for (const path of [virtualFile, virtualBoundary.module, ...Object.keys(virtualBoundary.callers)])
+    assert.equal(existsSync(path), false, `Fixture path must not exist: ${path}`);
   const sources = new Map([
     [
-      entry.module,
+      virtualBoundary.module,
       entry.exports
         .map(
           (name) => `export async function ${name}(input: unknown) { return { status: 'sent' }; }`,
         )
         .join("\n") + "\nexport function renewalEmail(input: unknown) { return input; }",
     ],
-    [file, code],
+    [virtualFile, code],
   ]);
-  const program = createCapabilityProgram([file, entry.module], sources);
-  return authCapabilityViolations(code, file, entry, program);
+  const program = createCapabilityProgram([virtualFile, virtualBoundary.module], sources);
+  return authCapabilityViolations(code, virtualFile, virtualBoundary, program);
 }
 void test("an approved direct renewal call returns an ordinary receipt, not a capability", () => {
   const caller = "apps/web/src/subscriptions/renewal/runtime.ts";
@@ -133,12 +144,37 @@ for (const fixture of [
   },
 ])
   void test(`renewal transport refuses ${fixture.name}`, () => {
+    const failures = fixtureViolations(fixture.code, fixture.file, transportBoundary);
+    const expected = fixture.name.includes("re-exporting")
+      ? /^unrecognised capability reference/
+      : /^non-Auth caller$/;
     assert.ok(
-      fixtureViolations(fixture.code, fixture.file, transportBoundary).length > 0,
-      fixture.name,
+      failures.some((failure) => expected.test(failure)),
+      `${fixture.name}: ${failures.join(", ")}`,
     );
+    assert.ok(!failures.some((failure) => /overlay|unresolved/.test(failure)), fixture.name);
   });
 for (const fixture of negatives)
   void test(`renewal capability refuses ${fixture.name}`, () => {
-    assert.ok(fixtureViolations(fixture.code, fixture.file, boundary).length > 0, fixture.name);
+    const failures = fixtureViolations(fixture.code, fixture.file, boundary);
+    const expected = fixture.name.includes("unproved variable")
+      ? /module acquisition|loader/
+      : fixture.name === "another mail path imports the exception"
+        ? /^non-Auth caller$/
+        : fixture.name.includes("renames the import")
+          ? /^capability import alias$/
+          : fixture.name.includes("namespace")
+            ? /^capability requires explicit named imports$/
+            : fixture.name.includes("acquisition")
+              ? /dynamic capability acquisition|loader/
+              : ["re-export", "star re-export"].includes(fixture.name)
+                ? /^capability re-export$/
+                : fixture.name.includes("calls its own exception")
+                  ? /^direct invocation requires a reviewed caller/
+                  : /^unrecognised capability reference/;
+    assert.ok(
+      failures.some((failure) => expected.test(failure)),
+      `${fixture.name}: ${failures.join(", ")}`,
+    );
+    assert.ok(!failures.some((failure) => /overlay|unresolved/.test(failure)), fixture.name);
   });
