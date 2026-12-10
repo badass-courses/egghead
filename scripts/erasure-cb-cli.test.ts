@@ -175,12 +175,8 @@ async function setup() {
     new URL("../apps/builder-egghead/test/fixtures/live-schema.sql", import.meta.url),
     "utf8",
   );
-  const suppression = await readFile(
-    new URL("sql/erasure-suppression.sql", import.meta.url),
-    "utf8",
-  );
   await sequence(
-    `${ddl}\n${suppression}`
+    ddl
       .split(";")
       .map((s) => s.trim())
       .filter(Boolean),
@@ -1843,10 +1839,7 @@ void test("unattributed paid guests are a global receipt count, never universal 
   }));
 async function writerTables(f: Awaited<ReturnType<typeof setup>>) {
   await sequence(
-    [
-      "../apps/web/src/subscriptions/grants/migrations/0001-imported-grant-mirror.sql",
-      "../apps/web/src/subscriptions/renewal/migrations/0001-renewal-notice-claim.sql",
-    ],
+    ["../apps/web/src/subscriptions/renewal/migrations/0001-renewal-notice-claim.sql"],
     async (file) => {
       const sql = await readFile(new URL(file, import.meta.url), "utf8");
       await sequence(
@@ -1861,8 +1854,6 @@ async function writerTables(f: Awaited<ReturnType<typeof setup>>) {
       );
     },
   );
-  // Future-name synthetic table: scope/retention proof, not PR110 schema compatibility.
-  await f.db.query("CREATE TABLE GrantEventResolution (id varchar(255) PRIMARY KEY,payload json)");
   await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
 }
 for (const personal of ["email", "user-id"])
@@ -1916,10 +1907,10 @@ void test("all six named writer tables are retained, maps preserve provider/sour
       JSON.stringify({ subjectRef: sha("synthetic-keyed-ref") }),
     ]);
     await f.db.execute("INSERT INTO GrantSubscriptionMap VALUES ('sub_retained','legacy-source')");
-    await f.db.execute("INSERT INTO GrantEventResolution VALUES (?,?)", [
-      "resolution",
-      JSON.stringify({ subjectRef: sha("synthetic-keyed-ref") }),
-    ]);
+    await f.db.execute(
+      "INSERT INTO GrantEventResolution(stripeEventId,resolvedAt,operator,receipt) VALUES (?,1,'fixture',?)",
+      ["resolution", JSON.stringify({ subjectRef: sha("synthetic-keyed-ref") })],
+    );
     await f.db.execute("INSERT INTO RenewalNoticeSubscription VALUES ('sub_retained')");
     await f.db.execute(
       "INSERT INTO RenewalNoticeClaim(subscriptionId,periodEnd,state) VALUES ('sub_retained',1,'erased')",

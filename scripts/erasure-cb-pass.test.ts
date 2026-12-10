@@ -86,12 +86,8 @@ before(async () => {
     new URL("../apps/builder-egghead/test/fixtures/live-schema.sql", import.meta.url),
     "utf8",
   );
-  const suppressionDdl = await readFile(
-    new URL("sql/erasure-suppression.sql", import.meta.url),
-    "utf8",
-  );
   await sequence(
-    `${ddl}\n${suppressionDdl}`
+    ddl
       .split(";")
       .map((s) => s.trim())
       .filter(Boolean),

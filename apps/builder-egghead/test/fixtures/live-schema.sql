@@ -1,3 +1,32 @@
+CREATE TABLE `GrantEventClaim` (
+  `stripeEventId` varchar(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  `createdAt` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  PRIMARY KEY (`stripeEventId`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE `GrantEventReceipt` (
+  `stripeEventId` varchar(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  `observedAt` bigint unsigned NOT NULL,
+  `receipt` json NOT NULL,
+  PRIMARY KEY (`stripeEventId`),
+  KEY `grant_receipt_observed_at` (`observedAt`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE `GrantEventResolution` (
+  `stripeEventId` varchar(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  `resolvedAt` bigint unsigned NOT NULL,
+  `operator` varchar(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  `receipt` json NOT NULL,
+  PRIMARY KEY (`stripeEventId`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE `GrantSubscriptionMap` (
+  `stripeSubscriptionId` varchar(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  `sourceId` varchar(191) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  PRIMARY KEY (`stripeSubscriptionId`),
+  UNIQUE KEY `grant_map_source_id` (`sourceId`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
 CREATE TABLE `egghead_Account` (
   `userId` varchar(255) NOT NULL,
   `type` varchar(255) NOT NULL,
@@ -257,6 +286,19 @@ CREATE TABLE `egghead_Entitlement` (
   KEY `source_idx` (`sourceType`,`sourceId`),
   KEY `type_idx` (`entitlementType`),
   KEY `idx_Entitlement_on_userId_type_deletedAt` (`userId`,`entitlementType`,`deletedAt`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE `egghead_ErasureSuppression` (
+  `hmac` varchar(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  `source` varchar(64) NOT NULL,
+  `createdAt` timestamp(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  `liftedAt` timestamp(3) NULL DEFAULT NULL,
+  `liftedSource` varchar(64) DEFAULT NULL,
+  `selfSignInRequestedAt` timestamp(3) NULL DEFAULT NULL,
+  `selfSignInExpiresAt` timestamp(3) NULL DEFAULT NULL,
+  `selfSignInNonce` varchar(64) DEFAULT NULL,
+  `selfSignInTokenHash` varchar(255) DEFAULT NULL,
+  PRIMARY KEY (`hmac`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 CREATE TABLE `egghead_EntitlementType` (
