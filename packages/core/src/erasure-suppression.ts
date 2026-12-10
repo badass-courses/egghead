@@ -50,9 +50,9 @@ export async function isSuppressedEmail(
   return input.hashes.has(await suppressionHmac(email, input.key));
 }
 
-/** Only missing configuration fails open for sends, preserving login links.
- * Lookup failures propagate: an unavailable list must not silently permit a known erasure.
- * Imports fail closed before querying or writing when the key is absent.
+/** Missing configuration never supplies permission. Generic sends refuse with
+ * a counted, address-free warning; named account access has its own capability.
+ * Lookup failures propagate rather than silently permitting a known erasure.
  */
 export function createSuppressionCheck(input: {
   purpose: SuppressionPurpose;
@@ -69,9 +69,9 @@ export function createSuppressionCheck(input: {
     const key = input.key();
     if (!key) {
       if (input.purpose === "send") {
-        (input.warn ?? console.warn)("erasure_suppression_key_missing: send allowed");
+        (input.warn ?? console.warn)("erasure_suppression_key_missing: send_refused count=1");
       }
-      return input.purpose !== "send";
+      return true;
     }
     if (cachedKey?.raw !== key) cachedKey = { raw: key, imported: importHmacKey(key) };
     return input.contains(await digestEmail(email, cachedKey.imported));

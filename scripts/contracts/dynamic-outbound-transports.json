@@ -1,0 +1,20 @@
+{
+  "apps/web/src/app/q/[[...all]]/search-instructor-filter.tsx": "Same-origin instructor search builds the query string from user input.",
+  "apps/web/src/coursebuilder/github-provider.ts": "GitHub OAuth reads user and verified-email endpoints through a URL-taking helper.",
+  "apps/web/src/profile/data.ts": "Avatar discovery sends a HEAD request to the generated Gravatar URL.",
+  "apps/web/src/subscriptions/grants/configuration.ts": "Grant-writer configuration wraps approved provider reads with deadline signals.",
+  "apps/web/src/subscriptions/grants/stripe-read.ts": "Stripe read endpoints interpolate a validated resource kind and escaped object identifier.",
+  "apps/web/src/workshops/local-preview.ts": "Development-only workshop preview calls a validated configured local MCP endpoint.",
+  "apps/builder-egghead/src/app/(user)/login/actions.ts": "Builder login obtains CSRF state from its configured app URL.",
+  "apps/builder-egghead/src/app/api/cron/route.ts": "Builder cron refreshes Inngest registration at its configured app URL.",
+  "apps/builder-egghead/src/lib/egghead/auth.ts": "Legacy Rails identity reads interpolate an address in an owned API path.",
+  "apps/builder-egghead/src/lib/egghead/course.ts": "Legacy course sync uses the configured Rails API base and playlist identifier.",
+  "apps/builder-egghead/src/lib/egghead/lesson.ts": "Legacy lesson reads and sync use Rails lesson identifiers and configured API base.",
+  "apps/builder-egghead/src/lib/posts/playlists.ts": "Playlist sync calls the configured Rails API for add/remove operations.",
+  "apps/builder-egghead/src/server/egghead-auth-provider.ts": "Rails OAuth reads user information at its provider-configured endpoint.",
+  "apps/builder-egghead/src/video-uploader/upload-to-s3.ts": "Media upload obtains an S3 signing URL and uploads to the returned presigned URL.",
+  "scripts/erasure-cb-stripe.ts": "Read-only erasure billing evidence queries Stripe paths and pagination parameters.",
+  "scripts/not-found-status-smoke.ts": "HTTP smoke probes resolve route cases against the explicitly supplied app base URL.",
+  "scripts/redirect-targets-check.ts": "Redirect verification resolves inventory destinations against the explicitly supplied base URL.",
+  "scripts/search-pagination-smoke.ts": "Search smoke probes resolve pages and instructor queries against the supplied app base URL."
+}

@@ -1,4 +1,7 @@
-import { guardVerificationToken } from "@egghead/core/erasure-verification";
+import {
+  guardSdkVerificationToken,
+  guardVerificationToken,
+} from "@egghead/core/erasure-verification";
 import { guardEmailOperation } from "@egghead/core/erasure-identity";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { mySqlDrizzleAdapter } from "@coursebuilder/adapter-drizzle/mysql";
@@ -35,9 +38,14 @@ function createGuardedAdapter(
   const check = runtimeSuppressionCheck(purpose);
   const createToken = unguarded.createVerificationToken?.bind(unguarded);
   if (!createToken) throw new Error("Erasure mail guard requires the verification token adapter");
+  const lookup = unguarded.getUserByEmail?.bind(unguarded);
+  if (!lookup) throw new Error("Erasure mail guard requires the recipient lookup adapter");
   return {
     ...unguarded,
-    createVerificationToken: guardVerificationToken(check, createToken),
+    createVerificationToken:
+      purpose === "send"
+        ? guardSdkVerificationToken({ check, lookup, operation: createToken })
+        : guardVerificationToken(check, createToken),
     findOrCreateUser: guardEmailOperation(
       check,
       unguarded.findOrCreateUser.bind(unguarded),

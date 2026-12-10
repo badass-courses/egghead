@@ -27,37 +27,23 @@ export function isEmailDeliveryEnabled(rawValue?: string) {
   return rawValue?.trim().toLowerCase() === "true";
 }
 
-export function formatSuppressedEmail(email: OutboundEmail) {
-  return [
-    "",
-    "^^^^^^^^^^^^^^^^ EMAIL DELIVERY SUPPRESSED ^^^^^^^^^^^^^^^^",
-    `From: ${email.from}`,
-    `To: ${email.to}`,
-    `Subject: ${email.subject}`,
-    "",
-    email.text,
-    "^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
-    "",
-  ].join("\n");
+export function formatSuppressedEmail(_email: OutboundEmail) {
+  return "EMAIL DELIVERY SUPPRESSED: preview withheld count=1";
 }
 
-export function formatMagicSignInLink(url: string) {
-  return [
-    "",
-    "^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
-    "",
-    "                    MAGIC SIGN-IN LINK",
-    "",
-    url,
-    "",
-    "^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
-    "",
-  ].join("\n");
+export function formatMagicSignInLink(_url: string) {
+  return "MAGIC SIGN-IN LINK SUPPRESSED: credential logging disabled count=1";
 }
 
 export async function sendEmail(email: OutboundEmail, options: SendEmailOptions) {
   if (isReadOnlyBeta()) return { status: "disabled" } as const;
-  return deliverEmail(email, options);
+  const requiredCheck = runtimeSuppressionCheck("send");
+  return deliverEmail(email, {
+    ...options,
+    // A caller may restrict generic mail further, never replace the ledger.
+    isSuppressed: async (recipient) =>
+      (await requiredCheck(recipient)) || Boolean(await options.isSuppressed?.(recipient)),
+  });
 }
 
 /** Only the sign-in provider uses this boundary; general beta mail stays disabled. */
