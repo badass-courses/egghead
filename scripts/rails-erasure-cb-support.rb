@@ -99,6 +99,7 @@ module ErasureCbSupport
   # duplicate members before the canonical-byte check can see them.
   def self.completed_authority(authority_bytes, candidate_bytes)
     authority = JSON.parse(authority_bytes)
+    return custody_authority(authority_bytes, authority, candidate_bytes) if authority['version'] == 3
     raise 'AUTHORITY_V1_START_ONLY_REFUSED' if authority.fetch('version') == 1
     exact_keys(authority, %w[version approval receipt records], 'date_authority_keys')
     raise 'date_authority_version' unless authority.fetch('version').is_a?(Integer) && authority.fetch('version') == 2
@@ -136,6 +137,75 @@ module ErasureCbSupport
     end
     raise 'AUTHORITY_NONCANONICAL' unless authority_bytes.b == canonical_authority_bytes(authority).b
     events
+  end
+
+  def self.custody_authority(bytes, authority, candidate_bytes)
+    exact_keys(authority, %w[version approval receipt records sources], 'custody_authority_keys')
+    raise 'custody_authority_version' unless authority.fetch('version').is_a?(Integer) && authority.fetch('version') == 3
+    sources = authority.fetch('sources')
+    exact_keys(sources, %w[axiom custody], 'custody_sources_keys')
+    axiom = sources.fetch('axiom')
+    raise 'custody_axiom_version' unless axiom.fetch('version') == 2
+    records = completed_authority(canonical_authority_bytes(axiom), candidate_bytes).dup
+    original = records.to_h { |record| [record.fetch('hmac'), record] }
+    targets = JSON.parse(candidate_bytes).fetch('hmacs')
+    custody = sources.fetch('custody')
+    exact_keys(custody, %w[version records], 'custody_input_keys')
+    raise 'custody_input_version' unless custody.fetch('version').is_a?(Integer) && custody.fetch('version') == 1
+    rows = custody.fetch('records')
+    raise 'custody_duplicate_hmac' unless rows.is_a?(Array) && rows.map { |row| row.fetch('hmac') }.uniq.length == rows.length
+    held = { 'AUTHORITY_SOURCE_CONFLICT' => 0, 'CUSTODY_ERASURE_TIME_UNPROVEN' => 0, 'ERASURE_TIME_UNKNOWN' => 0 }
+    rows.each do |row|
+      exact_keys(row, %w[hmac source erasedAt completedAt checksCompletedAt completionBasis timeEvidence postErase phaseBClean customerIoClean receiptSha256], 'custody_record_keys')
+      raise 'custody_record_source' unless row.fetch('source') == 'custody-erase-receipt' && targets.include?(row.fetch('hmac'))
+      flags = row.fetch('postErase')
+      exact_keys(flags, %w[email_scrambled name_clear cannot_contact contacts_scrambled optouts_hashed], 'custody_post_flags')
+      raise 'custody_not_clean' unless flags.values.all? { |value| value == true } && row.fetch('phaseBClean') == true && row.fetch('customerIoClean') == true
+      erased = row.fetch('erasedAt')
+      completed = row.fetch('completedAt')
+      checked = row.fetch('checksCompletedAt')
+      basis = row.fetch('completionBasis')
+      raise 'custody_basis' unless %w[emitted-completion run-start-lower-bound readback-upper-bound].include?(basis)
+      raise 'custody_time' unless [erased, checked, completed].compact.all? { |value| value.is_a?(String) && Time.iso8601(value).utc.iso8601(3) == value } && erased >= axiom.fetch('receipt').fetch('startTime') && checked < axiom.fetch('receipt').fetch('endTime') && checked >= (completed || erased) && (completed.nil? || completed >= erased)
+      raise 'custody_emitted_time' if basis == 'emitted-completion' && (completed.nil? || completed != erased)
+      evidence = row.fetch('timeEvidence')
+      raise 'custody_time_evidence' unless evidence.is_a?(Array)
+      evidence.each do |item|
+        exact_keys(item, %w[source recordedAt receiptSha256], 'custody_time_evidence_keys')
+        raise 'custody_time_evidence_source' unless %w[issued-command cloudtrail-execute-command].include?(item.fetch('source'))
+        value = item.fetch('recordedAt')
+        raise 'custody_time_evidence_time' unless value.is_a?(String) && Time.iso8601(value).utc.iso8601(3) == value
+        raise 'custody_time_evidence_sha' unless item.fetch('receiptSha256').match?(/\A[a-f0-9]{64}\z/)
+      end
+      if basis == 'run-start-lower-bound'
+        raise 'custody_lower_bound' unless evidence.any? { |item| item.fetch('source') == 'issued-command' } && evidence.map { |item| item.fetch('source') }.uniq.length == evidence.length && erased == evidence.map { |item| item.fetch('recordedAt') }.min
+      else
+        raise 'custody_time_evidence_unexpected' unless evidence.empty?
+      end
+      payload = row.reject { |name, _| name == 'receiptSha256' }
+      raise 'custody_receipt_sha' unless row.fetch('receiptSha256') == Digest::SHA256.hexdigest(canonical_authority_bytes(payload))
+      previous = original[row.fetch('hmac')]
+      compared = basis == 'emitted-completion' ? [previous&.fetch('completedAt'), completed] : [previous&.fetch('erasedAt'), erased]
+      conflict = previous && (basis == 'emitted-completion' ? (Time.iso8601(compared[0]) - Time.iso8601(compared[1])).abs : Time.iso8601(erased) - Time.iso8601(previous.fetch('erasedAt'))) > 1
+      if basis == 'readback-upper-bound' || conflict
+        records.reject! { |item| item.fetch('hmac') == row.fetch('hmac') }
+        held[basis == 'readback-upper-bound' ? 'CUSTODY_ERASURE_TIME_UNPROVEN' : 'AUTHORITY_SOURCE_CONFLICT'] += 1
+      elsif previous.nil?
+        records << row
+      elsif erased < previous.fetch('erasedAt')
+        records.reject! { |item| item.fetch('hmac') == row.fetch('hmac') }
+        records << row
+      end
+    end
+    records.sort_by! { |row| row.fetch('hmac') }
+    held['ERASURE_TIME_UNKNOWN'] = targets.length - records.length - held.fetch('AUTHORITY_SOURCE_CONFLICT') - held.fetch('CUSTODY_ERASURE_TIME_UNPROVEN')
+    raise 'custody_coverage' unless held.values.all? { |value| value >= 0 }
+    source_counts = { 'axiomCompletedDeletionStart' => records.count { |row| row.fetch('source') == 'axiom-completed-deletion-start' }, 'custodyEraseReceipt' => records.count { |row| row.fetch('source') == 'custody-erase-receipt' } }
+    basis_counts = { 'emittedCompletion' => records.count { |row| row['completionBasis'] == 'emitted-completion' }, 'runStartLowerBound' => records.count { |row| row['completionBasis'] == 'run-start-lower-bound' } }
+    expected = axiom.fetch('receipt').merge('version' => 3, 'policy' => 'completed-deletion-or-custody-v3', 'custodySha256' => Digest::SHA256.hexdigest(canonical_authority_bytes(custody)), 'authorityRecords' => records.length, 'authoritySources' => source_counts, 'custodyTimeBases' => basis_counts, 'held' => held)
+    raise 'custody_resolution' unless canonical_authority_bytes(authority.fetch('receipt')) == canonical_authority_bytes(expected) && authority.fetch('approval') == axiom.fetch('approval') && authority.fetch('records') == records
+    raise 'AUTHORITY_NONCANONICAL' unless bytes.b == canonical_authority_bytes(authority).b
+    records
   end
 
   # Restore exact original bytes and verify pins before any model is read.

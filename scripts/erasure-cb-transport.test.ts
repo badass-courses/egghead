@@ -24,12 +24,15 @@ import { railsEvidenceSchema } from "./erasure-cb-evidence";
 import { decryptRailsFile } from "./erasure-cb-decrypt-rails";
 import {
   authorityQueries,
+  axiomAuthoritySchema,
   parseCompletedAuthority,
   canonicalAuthorityBytes,
   parseAuthorityReceipt,
 } from "./erasure-cb-authority-contract";
 import { fixtureAuthority } from "./fixtures/erasure-cb/completed-authority";
 import { sequence } from "./erasure-cb-sequence";
+import { mergeCustodyAuthority } from "./erasure-cb-custody-authority";
+import { fixtureCustodyRecord, fixtureCustodyBytes } from "./fixtures/erasure-cb/custody-authority";
 
 const run = promisify(execFile);
 const pair = generateKeyPairSync("rsa", {
@@ -232,6 +235,89 @@ void test("Node and the real Ruby exporter reject the same malformed authority f
     });
   });
 });
+void test("mixed authority seals through the same transport and Node/Ruby reject altered custody provenance before reads", async () => {
+  const input = handoff(1);
+  const hmac = candidateHandoffSchema.parse(JSON.parse(input.candidateBytes)).hmacs[0];
+  assert.ok(hmac);
+  const axiom = axiomAuthoritySchema.parse(
+    JSON.parse(
+      fixtureAuthority({ candidateBytes: input.candidateBytes, candidateCount: 1, records: [] }),
+    ),
+  );
+  const record = fixtureCustodyRecord(hmac);
+  const custody = fixtureCustodyBytes([record]);
+  const merged = mergeCustodyAuthority({
+    axiom,
+    candidateBytes: input.candidateBytes,
+    custodyBytes: custody,
+    custodySha256: transportSha(custody),
+  });
+  const authority = parseCompletedAuthority(merged.authorityBytes);
+  assert.ok(authority.version === 3);
+  assert.ok(sealTaskInput({ ...input, authorityBytes: merged.authorityBytes }));
+  const dir = await mkdtemp(
+    path.join(process.env["TMPDIR"] ?? homedir(), "erasure-custody-parity-"),
+  );
+  const candidatesPath = path.join(dir, "candidates.json");
+  await writeFile(candidatesPath, input.candidateBytes);
+  const good = path.join(dir, "good.json");
+  await writeFile(good, merged.authorityBytes);
+  const accepted = await run("ruby", [
+    "-r",
+    helper,
+    "-e",
+    "STDOUT.write(ErasureCbSupport.canonical_authority_bytes(ErasureCbSupport.completed_authority(File.binread(ARGV[0]), File.binread(ARGV[1]))))",
+    good,
+    candidatesPath,
+  ]);
+  assert.equal(accepted.stdout, canonicalAuthorityBytes(authority.records));
+  const invalidRecords = [
+    ...Object.keys(record.postErase).map((name) =>
+      Object.assign({}, record, {
+        postErase: { ...record.postErase, [name]: false },
+      }),
+    ),
+    { ...record, phaseBClean: false },
+    { ...record, customerIoClean: false },
+    { ...record, receiptSha256: "0".repeat(64) },
+    { ...record, rawUserId: "forbidden" },
+    { ...record, postErase: { ...record.postErase, unexpected: true } },
+  ];
+  const invalidAuthorities = invalidRecords.map((row) =>
+    Object.assign({}, authority, {
+      sources: { ...authority.sources, custody: { version: 1, records: [row] } },
+    }),
+  );
+  const cases = [
+    ...invalidAuthorities,
+    { ...authority, records: [] },
+    { ...authority, records: [...authority.records, ...authority.records] },
+    {
+      ...authority,
+      receipt: {
+        ...authority.receipt,
+        authoritySources: { axiomCompletedDeletionStart: 1, custodyEraseReceipt: 0 },
+      },
+    },
+  ];
+  await sequence([...cases.entries()], async ([index, invalid]) => {
+    const bytes = canonicalAuthorityBytes(invalid);
+    assert.throws(() => sealTaskInput({ ...input, authorityBytes: bytes }));
+    const file = path.join(dir, `bad-${index}.json`);
+    await writeFile(file, bytes);
+    await assert.rejects(
+      run("ruby", [
+        "-r",
+        helper,
+        "-e",
+        "ErasureCbSupport.completed_authority(File.binread(ARGV[0]), File.binread(ARGV[1]))",
+        file,
+        candidatesPath,
+      ]),
+    );
+  });
+});
+
 void test("Node and Ruby canonical bytes agree for populated and empty authority; receipt bytes are also canonical", async () => {
   const dir = await mkdtemp(path.join(process.env["TMPDIR"] ?? homedir(), "erasure-canonical-"));
   await sequence([0, 3], async (count) => {

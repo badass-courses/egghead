@@ -41,7 +41,10 @@ import { sequence } from "./erasure-cb-sequence";
 import { ErasureError, temporalEvidence, railsEvidenceSchema } from "./erasure-cb-evidence";
 import { decryptTransport } from "./erasure-cb-transport";
 import { collectAuthority } from "./erasure-cb-authority";
-import { parseCompletedAuthority } from "./erasure-cb-authority-contract";
+import { axiomAuthoritySchema, parseCompletedAuthority } from "./erasure-cb-authority-contract";
+import { mergeCustodyAuthority } from "./erasure-cb-custody-authority";
+import { fixtureAuthority } from "./fixtures/erasure-cb/completed-authority";
+import { fixtureCustodyRecord, fixtureCustodyBytes } from "./fixtures/erasure-cb/custody-authority";
 
 import { fixtureConnect as connect } from "./fixtures/erasure-cb/connection";
 import { guardFixture, createGuardFixture } from "./fixtures/erasure-cb/guard-repo";
@@ -3265,3 +3268,168 @@ void test("round9 apply validates dry candidateSha256 against authenticated seal
       /PINNED_CANDIDATE_SHA_MISMATCH/,
     );
   }));
+
+async function custodyRailsFixture(
+  f: Awaited<ReturnType<typeof setup>>,
+  options: {
+    basis: "emitted-completion" | "run-start-lower-bound" | "readback-upper-bound";
+    conflict?: boolean;
+  },
+) {
+  const candidateBytes = JSON.stringify({ version: 2, hmacs: [f.hmac] }) + "\n";
+  const axiomBytes = fixtureAuthority({
+    candidateBytes,
+    candidateCount: 1,
+    records: options.conflict ? [{ hmac: f.hmac, erasedAt: "2026-02-05T00:00:00.000Z" }] : [],
+  });
+  const bound = "2026-02-06T00:00:00.000Z";
+  const custody = fixtureCustodyBytes([
+    fixtureCustodyRecord(
+      f.hmac,
+      options.basis === "run-start-lower-bound"
+        ? {
+            completionBasis: options.basis,
+            erasedAt: bound,
+            completedAt: "2026-02-06T01:00:00.000Z",
+            timeEvidence: [
+              { source: "issued-command", recordedAt: bound, receiptSha256: "1".repeat(64) },
+            ],
+          }
+        : options.basis === "readback-upper-bound"
+          ? { completionBasis: options.basis, completedAt: null }
+          : {},
+    ),
+  ]);
+  const authority = mergeCustodyAuthority({
+    axiom: axiomAuthoritySchema.parse(JSON.parse(axiomBytes)),
+    candidateBytes,
+    custodyBytes: custody,
+    custodySha256: sha(custody),
+  });
+  const recipient = generateKeyPairSync("rsa", {
+    modulusLength: 3072,
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+  const candidatePath = path.join(f.dir, "custody-candidates.json");
+  const authorityPath = path.join(f.dir, "custody-authority.json");
+  const modelsPath = path.join(f.dir, "custody-models.json");
+  const outputPath = path.join(f.dir, "custody-rails.sealed");
+  await writeFile(candidatePath, candidateBytes);
+  await writeFile(authorityPath, authority.authorityBytes);
+  await writeFile(
+    modelsPath,
+    JSON.stringify({
+      User: [
+        {
+          id: 42,
+          email: "erase@example.invalid",
+          created_at: "2020-01-01T00:00:00.000Z",
+          current_sign_in_at: null,
+          last_sign_in_at: null,
+        },
+      ],
+      "Mailkick::OptOut": [],
+      Contact: [],
+      Subscription: [],
+      Account: [],
+      AccountSubscription: [],
+      SellablePurchase: [],
+      Gift: [],
+    }),
+  );
+  const result = await promisify(execFile)(
+    "ruby",
+    [fileURLToPath(new URL("fixtures/erasure-cb/rails-runner.rb", import.meta.url))],
+    {
+      env: {
+        ...process.env,
+        ERASURE_SUPPRESSION_HMAC_KEY: key,
+        EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: key,
+        ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM: recipient.publicKey,
+        ERASURE_CANDIDATE_FILE: candidatePath,
+        ERASURE_DATE_AUTHORITY_FILE: authorityPath,
+        ERASURE_DATE_AUTHORITY_SHA256: sha(authority.authorityBytes),
+        ERASURE_RAILS_EVIDENCE_OUT: outputPath,
+        ERASURE_FIXTURE_MODELS: modelsPath,
+        ERASURE_FIXTURE_RAISE: "0",
+      },
+    },
+  );
+  assert.equal(result.stderr, "");
+  const bytes = await readFile(outputPath, "utf8");
+  assert.equal(decryptTransport(result.stdout, recipient.privateKey).toString(), bytes);
+  const evidence = railsEvidenceSchema.parse(openPlan(bytes, key, "rails-evidence"));
+  assert.equal(evidence.erasureAuthoritySha256, sha(authority.authorityBytes));
+  assert.equal(evidence.candidateSha256, sha(candidateBytes));
+  const parsed = parseCompletedAuthority(authority.authorityBytes);
+  assert.ok(parsed.version === 3);
+  assert.equal(evidence.facts[0]?.evidence.erasureAt, parsed.records[0]?.erasedAt ?? null);
+  await writeFile(f.railsPath, bytes);
+  f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
+  return parsed;
+}
+void test("custody-only v3 traverses the real Ruby exporter, native MySQL read and unchanged CB dry-run delete classification", async () =>
+  fixture(async (f) => {
+    const authority = await custodyRailsFixture(f, { basis: "emitted-completion" });
+    assert.equal(authority.receipt.authoritySources.custodyEraseReceipt, 1);
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
+      0,
+    );
+    assert.equal((await receiptData(f.out)).expectedDeleteCount, 1);
+    assert.equal(
+      (await queryRows(f.db, "SELECT id FROM egghead_User WHERE id='target'")).length,
+      1,
+      "dry run never deletes",
+    );
+  }));
+void test("activity between a custody lower bound and actual completion holds the returner in the native CB dry run", async () =>
+  fixture(async (f) => {
+    await custodyRailsFixture(f, { basis: "run-start-lower-bound" });
+    await f.db.query("ALTER TABLE egghead_Account ADD createdAt timestamp NULL");
+    await f.db.execute(
+      "INSERT INTO egghead_Account(userId,type,provider,providerAccountId,createdAt) VALUES ('target','oauth','fixture','custody-returner','2026-02-06 00:30:00')",
+    );
+    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
+      3,
+    );
+    const receipt = await receiptData(f.out);
+    assert.equal(receipt.expectedDeleteCount, 0);
+    assert.equal(receipt.groups["returned"], 1);
+    assert.equal(
+      (await queryRows(f.db, "SELECT id FROM egghead_User WHERE id='target'")).length,
+      1,
+    );
+  }));
+void test("custody/Axiom conflicts and upper bounds retain the unknown-time hold through Ruby and native CB dry run", async () => {
+  await sequence(["conflict", "upper-bound"] as const, async (kind) =>
+    fixture(async (f) => {
+      const authority = await custodyRailsFixture(
+        f,
+        kind === "conflict"
+          ? { basis: "emitted-completion", conflict: true }
+          : { basis: "readback-upper-bound" },
+      );
+      assert.equal(
+        authority.receipt.held[
+          kind === "conflict" ? "AUTHORITY_SOURCE_CONFLICT" : "CUSTODY_ERASURE_TIME_UNPROVEN"
+        ],
+        1,
+      );
+      assert.equal(
+        await runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
+        3,
+      );
+      const receipt = await receiptData(f.out);
+      assert.equal(receipt.expectedDeleteCount, 0);
+      assert.equal(receipt.groups["erasure-time-unknown"], 1);
+      assert.equal(
+        (await queryRows(f.db, "SELECT id FROM egghead_User WHERE id='target'")).length,
+        1,
+      );
+    }),
+  );
+});

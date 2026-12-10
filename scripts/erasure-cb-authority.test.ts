@@ -10,6 +10,15 @@ import {
 } from "./erasure-cb-authority";
 import { sha } from "./erasure-cb-model";
 import { sequence } from "./erasure-cb-sequence";
+import { readFile } from "node:fs/promises";
+import {
+  axiomAuthoritySchema,
+  canonicalAuthorityBytes,
+  custodyEraseRecordSchema,
+  parseCompletedAuthority,
+} from "./erasure-cb-authority-contract";
+import { mergeCustodyAuthority } from "./erasure-cb-custody-authority";
+import { fixtureCustodyRecord, fixtureCustodyBytes } from "./fixtures/erasure-cb/custody-authority";
 
 const key = "synthetic-authority-key";
 const endTime = "2026-03-01T00:00:00.000Z";
@@ -309,4 +318,212 @@ void test("authority refuses invalid timestamps even without email, and rejects 
     },
   );
   assert.throws(() => authorityQueries("2026-02-01T00:00:00Z"), /AUTHORITY_RANGE_INVALID/);
+});
+
+void test("Axiom-only v2 authority and canonical fixture bytes remain unchanged", async () => {
+  const bytes = await readFile(
+    new URL("fixtures/erasure-cb/authority.json", import.meta.url),
+    "utf8",
+  );
+  assert.equal(canonicalAuthorityBytes(parseCompletedAuthority(bytes)), bytes);
+  const args = await input();
+  const result = await collectAuthority({ ...args, http: httpFor([rows[0] ?? {}, completed()]) });
+  const descriptor = {
+    dataset: "egghead-rails",
+    apiHost: "api.axiom.co",
+    ...authorityQueries(endTime),
+    startTime: AUTHORITY_START,
+    endTime,
+  };
+  const querySha256 = sha(JSON.stringify(descriptor));
+  const expected = {
+    version: 2,
+    approval: `axiom-query:${querySha256}`,
+    receipt: {
+      version: 2,
+      policy: "completed-deletion-start-v2",
+      ...descriptor,
+      querySha256,
+      candidateSha256: args.candidateSha,
+      rowCount: 2,
+      no_email: 0,
+      matchedEvents: 1,
+      authorityRecords: 1,
+      held: {
+        noCompletedDeletion: 0,
+        uncompletedLatestStart: 0,
+        conflictingUserIds: 0,
+        ambiguousStarts: 0,
+        missingUserId: 0,
+      },
+    },
+    records: [
+      {
+        hmac: await suppressionHmac("erase@example.invalid", key),
+        source: "axiom-completed-deletion-start",
+        erasedAt: "2026-02-06T00:00:00.000Z",
+        completedAt: "2026-02-06T01:00:00.000Z",
+      },
+    ],
+  };
+  assert.equal(result.authorityBytes, canonicalAuthorityBytes(expected));
+  assert.equal(
+    canonicalAuthorityBytes(result.receipt),
+    canonicalAuthorityBytes({ ...expected.receipt, authoritySha256: sha(result.authorityBytes) }),
+  );
+});
+
+async function mixed(
+  data: Record<string, unknown>[],
+  records: Parameters<typeof fixtureCustodyBytes>[0],
+) {
+  const args = await input();
+  const bytes = fixtureCustodyBytes(records);
+  const result = await collectAuthority({
+    ...args,
+    http: httpFor(data),
+    custody: { bytes, sha256: sha(bytes) },
+  });
+  const parsed = parseCompletedAuthority(result.authorityBytes);
+  assert.ok(parsed.version === 3);
+  return { ...result, parsed };
+}
+void test("custody-only authority supplies a time with source and basis counts", async () => {
+  const hmac = await suppressionHmac("erase@example.invalid", key);
+  const record = fixtureCustodyRecord(hmac);
+  const result = await mixed([], [record]);
+  assert.deepEqual(result.parsed.records, [record]);
+  assert.deepEqual(result.parsed.receipt.authoritySources, {
+    axiomCompletedDeletionStart: 0,
+    custodyEraseReceipt: 1,
+  });
+  assert.deepEqual(result.parsed.receipt.custodyTimeBases, {
+    emittedCompletion: 1,
+    runStartLowerBound: 0,
+  });
+  assert.equal(result.parsed.receipt.held.ERASURE_TIME_UNKNOWN, 0);
+});
+void test("post-erase flags, clean markers, unknown fields, pins and receipt hashes are strict", async () => {
+  const args = await input();
+  const record = fixtureCustodyRecord(await suppressionHmac("erase@example.invalid", key));
+  for (const name of Object.keys(record.postErase)) {
+    assert.equal(
+      custodyEraseRecordSchema.safeParse({
+        ...record,
+        postErase: { ...record.postErase, [name]: false },
+      }).success,
+      false,
+    );
+    const missing = Object.fromEntries(
+      Object.entries(record.postErase).filter(([flag]) => flag !== name),
+    );
+    assert.equal(
+      custodyEraseRecordSchema.safeParse({ ...record, postErase: missing }).success,
+      false,
+    );
+  }
+  for (const invalid of [
+    { ...record, phaseBClean: false },
+    { ...record, customerIoClean: false },
+    { ...record, rawUserId: "not-allowed" },
+    { ...record, email: "not-allowed" },
+    { ...record, postErase: { ...record.postErase, can_contact: false } },
+    { ...record, receiptSha256: "0".repeat(64) },
+  ])
+    assert.equal(custodyEraseRecordSchema.safeParse(invalid).success, false);
+  const base = await collectAuthority({ ...args, http: httpFor([]) });
+  const axiom = axiomAuthoritySchema.parse(JSON.parse(base.authorityBytes));
+  const bytes = fixtureCustodyBytes([record]);
+  assert.throws(
+    () =>
+      mergeCustodyAuthority({
+        axiom,
+        candidateBytes: args.candidateBytes,
+        custodyBytes: bytes,
+        custodySha256: "0".repeat(64),
+      }),
+    /CUSTODY_RECEIPT_PIN_MISMATCH/,
+  );
+  const duplicate = fixtureCustodyBytes([record, record]);
+  assert.throws(() =>
+    mergeCustodyAuthority({
+      axiom,
+      candidateBytes: args.candidateBytes,
+      custodyBytes: duplicate,
+      custodySha256: sha(duplicate),
+    }),
+  );
+  const outside = fixtureCustodyBytes([fixtureCustodyRecord("0".repeat(64))]);
+  assert.throws(
+    () =>
+      mergeCustodyAuthority({
+        axiom,
+        candidateBytes: args.candidateBytes,
+        custodyBytes: outside,
+        custodySha256: sha(outside),
+      }),
+    /CUSTODY_RECEIPT_OUTSIDE_CANDIDATES/,
+  );
+});
+void test("disagreeing completions hold; tolerance never advances the Axiom activity boundary", async () => {
+  const hmac = await suppressionHmac("erase@example.invalid", key);
+  const conflict = await mixed(
+    [rows[0] ?? {}, completed("2026-02-06T01:01:00Z")],
+    [fixtureCustodyRecord(hmac)],
+  );
+  assert.deepEqual(conflict.parsed.records, []);
+  assert.equal(conflict.parsed.receipt.held.AUTHORITY_SOURCE_CONFLICT, 1);
+  const agrees = await mixed(
+    [rows[0] ?? {}, completed("2026-02-06T01:00:00.500Z")],
+    [fixtureCustodyRecord(hmac)],
+  );
+  assert.equal(agrees.parsed.records[0]?.erasedAt, "2026-02-06T00:00:00.000Z");
+  assert.equal(agrees.parsed.records[0]?.source, "axiom-completed-deletion-start");
+});
+void test("lower bound uses earliest corroboration, keeps earlier activity visible and rejects a later contradiction", async () => {
+  const hmac = await suppressionHmac("erase@example.invalid", key);
+  const record = fixtureCustodyRecord(hmac, {
+    completionBasis: "run-start-lower-bound",
+    completedAt: null,
+    erasedAt: "2026-02-05T23:59:00.000Z",
+    timeEvidence: [
+      {
+        source: "issued-command",
+        recordedAt: "2026-02-05T23:59:10.000Z",
+        receiptSha256: "1".repeat(64),
+      },
+      {
+        source: "cloudtrail-execute-command",
+        recordedAt: "2026-02-05T23:59:00.000Z",
+        receiptSha256: "2".repeat(64),
+      },
+    ],
+  });
+  const earlier = await mixed([rows[0] ?? {}, completed()], [record]);
+  assert.equal(earlier.parsed.records[0]?.erasedAt, record.erasedAt);
+  assert.equal(earlier.parsed.receipt.custodyTimeBases.runStartLowerBound, 1);
+  const contradiction = fixtureCustodyRecord(hmac, {
+    completionBasis: "run-start-lower-bound",
+    completedAt: null,
+    erasedAt: "2026-02-06T00:00:02.000Z",
+    timeEvidence: [
+      {
+        source: "issued-command",
+        recordedAt: "2026-02-06T00:00:02.000Z",
+        receiptSha256: "1".repeat(64),
+      },
+    ],
+  });
+  const held = await mixed([rows[0] ?? {}, completed()], [contradiction]);
+  assert.deepEqual(held.parsed.records, []);
+  assert.equal(held.parsed.receipt.held.AUTHORITY_SOURCE_CONFLICT, 1);
+});
+void test("readback upper bounds are represented but never authorize a time", async () => {
+  const hmac = await suppressionHmac("erase@example.invalid", key);
+  const result = await mixed(
+    [],
+    [fixtureCustodyRecord(hmac, { completionBasis: "readback-upper-bound", completedAt: null })],
+  );
+  assert.deepEqual(result.parsed.records, []);
+  assert.equal(result.parsed.receipt.held.CUSTODY_ERASURE_TIME_UNPROVEN, 1);
 });
