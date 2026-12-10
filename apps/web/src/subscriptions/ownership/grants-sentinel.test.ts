@@ -6,7 +6,12 @@ import { mapInOrder } from "../grants/in-order";
 import { MemoryGrantStore } from "../grants/store";
 import { catchUpGrantEvents } from "../grants/catch-up";
 import { createMysqlGrantStore, type GrantConnection } from "../grants/mysql-store";
-import { GRANT_SCHEMA_QUERY, GRANT_SCHEMA_COLUMNS } from "../grants/schema";
+import {
+  GRANT_SCHEMA_QUERY,
+  GRANT_SCHEMA_COLUMNS,
+  GRANT_SCHEMA_TABLES_QUERY,
+  GRANT_SCHEMA_TABLES,
+} from "../grants/schema";
 
 const now = 1_800_000_000;
 const event = {
@@ -209,6 +214,7 @@ describe("erased financial sentinel parks grant delivery", () => {
       const db: GrantConnection = {
         execute: async (sql) => {
           if (sql === GRANT_SCHEMA_QUERY) return [GRANT_SCHEMA_COLUMNS, []];
+          if (sql === GRANT_SCHEMA_TABLES_QUERY) return [GRANT_SCHEMA_TABLES, []];
           calls.push(sql);
           if (sql.startsWith("INSERT"))
             throw Object.assign(new Error("duplicate"), { code: "ER_DUP_ENTRY" });

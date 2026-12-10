@@ -1667,7 +1667,7 @@ void test("0002 assertion fails on pre-existing wrong columns and succeeds after
   );
   const statements = ddl
     .split(";")
-    .filter((sql) => sql.includes("CREATE TABLE") || sql.includes("SELECT CASE"));
+    .filter((sql) => sql.includes("CREATE TABLE") || sql.includes("SELECT /*vt+"));
   await db().execute(
     "ALTER TABLE GrantEventResolution MODIFY operator VARCHAR(63) CHARACTER SET ascii COLLATE ascii_bin NOT NULL",
   );
@@ -1684,6 +1684,28 @@ void test("0002 assertion fails on pre-existing wrong columns and succeeds after
   }
   await mapInOrder(statements, (sql) => db().execute(sql));
   await verifyGrantSchema({ execute: (sql, values) => db().execute(sql, values) });
+});
+void test("0002 engine assertion and runtime check refuse each MyISAM table", async () => {
+  const ddl = await readFile(
+    new URL("./migrations/0002-parked-resolution.sql", import.meta.url),
+    "utf8",
+  );
+  const assertions = ddl.split(";").filter((sql) => sql.includes("SELECT /*vt+"));
+  assert.equal(assertions.length, 2);
+  await mapInOrder(["GrantEventParked", "GrantEventResolution"], async (table) => {
+    await db().execute(`ALTER TABLE ${table} ENGINE=MyISAM`);
+    try {
+      await assert.rejects(
+        () => verifyGrantSchema({ execute: (sql, values) => db().execute(sql, values) }),
+        GrantSchemaMissing,
+      );
+      await assert.rejects(() => mapInOrder(assertions, (sql) => db().execute(sql)));
+    } finally {
+      await db().execute(`ALTER TABLE ${table} ENGINE=InnoDB`);
+    }
+    await mapInOrder(assertions, (sql) => db().execute(sql));
+    await verifyGrantSchema({ execute: (sql, values) => db().execute(sql, values) });
+  });
 });
 void test("catch-up apply uses the real dispatcher and SQL store; rerun is a duplicate", async () => {
   const input = {
