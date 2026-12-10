@@ -11,6 +11,7 @@ import {
   writerSqlFiles,
 } from "./erasure-writer-schema-guard";
 import { sequence } from "./erasure-cb-sequence";
+import { fixtureStatements } from "./fixtures/erasure-cb/schema";
 import { connect } from "./erasure-cb-store";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { readStripe, createGuestLedger, type BillingIdentity } from "./erasure-cb-stripe";
@@ -83,12 +84,14 @@ void test("nested migrations and scripts/sql are discovered; node_modules is exc
   const root = await mkdtemp(join(tmpdir(), "erasure-guard-tree-"));
   try {
     await Promise.all(
-      ["area/migrations/nested/deeper", "scripts/sql", "node_modules/pkg/migrations"].map(
-        (directory) => mkdir(join(root, directory), { recursive: true }),
-      ),
+      [
+        "area/migrations/nested/deeper",
+        "scripts/sql/nested/deeper",
+        "node_modules/pkg/migrations",
+      ].map((directory) => mkdir(join(root, directory), { recursive: true })),
     );
     const nested = join(root, "area/migrations/nested/deeper/new.sql");
-    const script = join(root, "scripts/sql/new.sql");
+    const script = join(root, "scripts/sql/nested/deeper/new.sql");
     await writeFile(nested, 'CREATE TABLE "db"."NestedMissing" (id int);');
     await writeFile(script, "CREATE TABLE ScriptMissing (id int);");
     await writeFile(
@@ -121,8 +124,7 @@ void test("fixture comments preserve native semicolon-split CREATE statements", 
     new URL("../apps/builder-egghead/test/fixtures/live-schema.sql", import.meta.url),
     "utf8",
   );
-  const statements = sql
-    .split(";")
+  const statements = fixtureStatements(sql)
     .map((part) => part.replace(/--[^\r\n]*/g, "").trim())
     .filter(Boolean);
   assert.equal(statements.length, createdTables(sql, "live-schema.sql").length);

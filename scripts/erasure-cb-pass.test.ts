@@ -6,6 +6,7 @@ import { after, before, mock, test } from "node:test";
 import mysql from "mysql2/promise";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { sequence } from "./erasure-cb-sequence";
+import { fixtureStatements } from "./fixtures/erasure-cb/schema";
 import { discover } from "./erasure-cb-reads";
 import { isSuppressionRead } from "./erasure-writer-schema-guard";
 import {
@@ -87,15 +88,9 @@ before(async () => {
     new URL("../apps/builder-egghead/test/fixtures/live-schema.sql", import.meta.url),
     "utf8",
   );
-  await sequence(
-    ddl
-      .split(";")
-      .map((s) => s.trim())
-      .filter(Boolean),
-    async (sql) => {
-      await db.query(sql);
-    },
-  );
+  await sequence(fixtureStatements(ddl), async (sql) => {
+    await db.query(sql);
+  });
   stripe = new Map();
   await sequence(["erase", "returned", "paid", "recent", "unknown"], async (id) => {
     const email = `${id}@example.invalid`;

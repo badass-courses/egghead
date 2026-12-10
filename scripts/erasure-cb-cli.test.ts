@@ -38,6 +38,7 @@ import {
   lockPrimaryRows,
 } from "./erasure-cb-reads";
 import { sequence } from "./erasure-cb-sequence";
+import { fixtureStatements } from "./fixtures/erasure-cb/schema";
 import { ErasureError, temporalEvidence, railsEvidenceSchema } from "./erasure-cb-evidence";
 import { decryptTransport } from "./erasure-cb-transport";
 import { collectAuthority } from "./erasure-cb-authority";
@@ -175,15 +176,9 @@ async function setup() {
     new URL("../apps/builder-egghead/test/fixtures/live-schema.sql", import.meta.url),
     "utf8",
   );
-  await sequence(
-    ddl
-      .split(";")
-      .map((s) => s.trim())
-      .filter(Boolean),
-    async (sql) => {
-      await db.query(sql);
-    },
-  );
+  await sequence(fixtureStatements(ddl), async (sql) => {
+    await db.query(sql);
+  });
   const hmac = await suppressionHmac("erase@example.invalid", key);
   await db.execute(
     "INSERT INTO egghead_User (id,email,name,createdAt) VALUES ('target','erase@example.invalid','Synthetic','2020-01-02 00:00:00')",

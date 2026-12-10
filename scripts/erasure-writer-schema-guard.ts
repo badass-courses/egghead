@@ -41,7 +41,7 @@ export async function writerSqlFiles(root: string): Promise<string[]> {
         const parts = relative(root, path).split(sep);
         if (
           parts.slice(0, -1).includes("migrations") ||
-          (parts.length === 3 && parts[0] === "scripts" && parts[1] === "sql")
+          (parts.length >= 3 && parts[0] === "scripts" && parts[1] === "sql")
         )
           found.push(path);
       }
