@@ -202,9 +202,18 @@ void test("suppression ledger text columns are inventoried, contain no email-sha
         return typeof options === "string" ? options : options.sql;
       })
       .filter(isSuppressionRead);
-    assert.ok(ledgerQueries.length > 0);
+    const payloadPrefix = "SELECT `hmac`,`createdAt`,`liftedAt` FROM";
+    const windowPrefix = "SELECT `hmac` FROM";
+    assert.ok(ledgerQueries.some((sql) => sql.startsWith(payloadPrefix)));
+    assert.ok(ledgerQueries.some((sql) => sql.startsWith(windowPrefix)));
     for (const sql of ledgerQueries) {
-      assert.ok(sql.startsWith("SELECT `hmac`,`createdAt`,`liftedAt` FROM"));
+      assert.ok(sql.startsWith(payloadPrefix) || sql.startsWith(windowPrefix));
+      assert.ok(sql.includes("FORCE INDEX (`PRIMARY`)"));
+      assert.ok(sql.includes("LIMIT 250"));
+      if (sql.startsWith(payloadPrefix)) {
+        assert.ok(sql.includes("`hmac` IN ("));
+        assert.ok(sql.includes("liftedAt IS NULL"));
+      }
       for (const column of textColumns.filter((name) => name !== "hmac"))
         assert.ok(!sql.includes(identifier(column)));
     }

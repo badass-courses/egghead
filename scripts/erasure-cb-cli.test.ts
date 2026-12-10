@@ -36,10 +36,18 @@ import {
   findingsFor,
   heldOwnSnapshot,
   lockPrimaryRows,
+  walk,
 } from "./erasure-cb-reads";
 import { sequence } from "./erasure-cb-sequence";
 import { fixtureStatements } from "./fixtures/erasure-cb/schema";
-import { ErasureError, temporalEvidence, railsEvidenceSchema } from "./erasure-cb-evidence";
+import {
+  ErasureError,
+  ReadTimeoutError,
+  errorCode,
+  temporalEvidence,
+  railsEvidenceSchema,
+} from "./erasure-cb-evidence";
+import { readAccess, afterKey, pageSql, READ_PAGE_SIZE } from "./erasure-cb-page";
 import { decryptTransport } from "./erasure-cb-transport";
 import { collectAuthority } from "./erasure-cb-authority";
 import { axiomAuthoritySchema, parseCompletedAuthority } from "./erasure-cb-authority-contract";
@@ -335,6 +343,400 @@ async function setup() {
     sourceProof,
   };
 }
+void test("bounded pages use actual live indexes and visit composite and empty-filter windows without gaps", async () =>
+  fixture(async (f) => {
+    const count = 4000;
+    await sequence(
+      Array.from({ length: count / 250 }, (_, batch) => batch),
+      async (batch) => {
+        const ids = Array.from({ length: 250 }, (_, index) =>
+          String(batch * 250 + index).padStart(6, "0"),
+        );
+        await f.db.query(
+          "INSERT INTO egghead_MerchantCharge(id,userId,identifier,merchantAccountId,merchantProductId,merchantCustomerId) VALUES " +
+            ids.map(() => "(?, 'unrelated', ?, 'fixture', 'fixture', 'fixture')").join(","),
+          ids.flatMap((id) => ["charge_" + id, "ch_" + id]),
+        );
+        await f.db.query(
+          "INSERT INTO egghead_Account(provider,providerAccountId,userId,type) VALUES " +
+            ids.map(() => "(?,?,?,'oauth')").join(","),
+          ids.flatMap((id) => ["provider_" + (Number(id) % 3), id, "unrelated"]),
+        );
+        await f.db.query(
+          "INSERT INTO egghead_Purchase(id,userId,productId,totalAmount,status) VALUES " +
+            ids.map(() => "(?,?,?,0,?)").join(","),
+          ids.flatMap((id) => [
+            "purchase_" + id,
+            Number(id) % 2 ? "unrelated" : "TaRgEt",
+            "product_" + (Number(id) % 7),
+            Number(id) % 3 ? "Valid" : "Refunded",
+          ]),
+        );
+      },
+    );
+    const columns = await inventory(f.db);
+    const slow = await readAccess(f.db, "egghead_MerchantCharge", ["id"], "`userId` IN (?)");
+    assert.equal(slow.windowed, true);
+    const boundary = afterKey(["id"], ["charge_000250"]);
+    const windowSql = pageSql({
+      table: "egghead_MerchantCharge",
+      select: ["id"],
+      order: ["id"],
+      index: "PRIMARY",
+      where: boundary.where,
+    });
+    const windowPlan = await queryRows(f.db, "EXPLAIN " + windowSql, boundary.values);
+    assert.equal(windowPlan[0]?.["key"], "PRIMARY");
+    assert.equal(windowPlan[0]?.["type"], "range");
+    const keys = await queryRows(f.db, windowSql, boundary.values);
+    assert.equal(keys.length, READ_PAGE_SIZE);
+    const batches = primaryKeyBatches(columns, "egghead_MerchantCharge", keys);
+    const filterSql = pageSql({
+      table: "egghead_MerchantCharge",
+      select: ["id"],
+      order: ["id"],
+      index: "PRIMARY",
+      where: "(" + batches.map((batch) => batch.where).join(" OR ") + ") AND `userId` IN (?)",
+    });
+    const filteredPlan = await queryRows(f.db, "EXPLAIN " + filterSql, [
+      ...batches.flatMap((batch) => batch.values),
+      "missing",
+    ]);
+    assert.equal(filteredPlan[0]?.["key"], "PRIMARY");
+    assert.equal(filteredPlan[0]?.["type"], "range");
+    assert.ok(Number(filteredPlan[0]?.["rows"]) <= READ_PAGE_SIZE * 2);
+    let empty = 0;
+    await walk({
+      db: f.db,
+      columns,
+      table: "egghead_MerchantCharge",
+      select: ["id"],
+      filter: "`userId` IN (?)",
+      values: ["missing"],
+      page: async (rows) => {
+        empty += rows.length;
+      },
+    });
+    assert.equal(empty, 0);
+    const ids: string[] = [];
+    await walk({
+      db: f.db,
+      columns,
+      table: "egghead_Account",
+      select: ["providerAccountId"],
+      page: async (rows) => {
+        ids.push(...rows.map((row) => z.string().parse(row["providerAccountId"])));
+      },
+    });
+    assert.equal(ids.length, count);
+    assert.equal(new Set(ids).size, count);
+    const composite = afterKey(["provider", "providerAccountId"], ["provider_1", "000100"]);
+    const compositePlan = await queryRows(
+      f.db,
+      "EXPLAIN " +
+        pageSql({
+          table: "egghead_Account",
+          select: ["provider", "providerAccountId"],
+          index: "PRIMARY",
+          order: ["provider", "providerAccountId"],
+          where: composite.where,
+        }),
+      composite.values,
+    );
+    assert.equal(compositePlan[0]?.["type"], "range");
+    assert.equal(compositePlan[0]?.["key"], "PRIMARY");
+    assert.ok(Number(compositePlan[0]?.["key_len"]) > 1000);
+    const fast = await readAccess(f.db, "egghead_Purchase", ["id"], "`userId` IN (?)");
+    assert.equal(fast.windowed, false);
+    assert.equal(fast.index, "idx_Purchase_on_userId_status_productId");
+    const fastSql = pageSql({
+      table: "egghead_Purchase",
+      select: ["id", ...fast.order.map(identifier)],
+      order: fast.order,
+      index: fast.index,
+      where: "`userId` IN (?)",
+    });
+    const fastPlan = await queryRows(f.db, "EXPLAIN " + fastSql, ["target"]);
+    assert.equal(fastPlan[0]?.["key"], fast.index);
+    assert.equal(z.string().parse(fastPlan[0]?.["Extra"]).includes("filesort"), false);
+    const purchases: string[] = [];
+    await walk({
+      db: f.db,
+      columns,
+      table: "egghead_Purchase",
+      select: ["id"],
+      filter: "`userId` IN (?)",
+      values: ["target"],
+      page: async (rows) => {
+        purchases.push(...rows.map((row) => z.string().parse(row["id"])));
+      },
+    });
+    assert.equal(purchases.length, count / 2 + 1);
+    assert.equal(new Set(purchases).size, purchases.length);
+    assert.deepEqual(afterKey(["a", "b"], ["x", null]), {
+      where: "((`a` > ?) OR (`a` <=> ? AND `b` IS NOT NULL))",
+      values: ["x", "x"],
+    });
+  }));
+void test("composite keysets replace a forty-thousand-row tuple scan with a true primary range", async () =>
+  fixture(async (f) => {
+    await sequence(
+      Array.from({ length: 40 }, (_, batch) => batch),
+      async (batch) => {
+        const values = Array.from({ length: 1000 }, (_, index) => batch * 1000 + index);
+        await f.db.query(
+          "INSERT INTO egghead_ResourceProgress(userId,resourceId,fields) VALUES " +
+            values.map(() => "(?,?,'{}')").join(","),
+          values.flatMap((value) => [
+            "scan_" + String(Math.floor(value / 400)).padStart(4, "0"),
+            "resource_" + String(value).padStart(6, "0"),
+          ]),
+        );
+      },
+    );
+    await f.db.query(
+      "INSERT INTO egghead_ContentResourceResource(resourceOfId,resourceId) SELECT userId,resourceId FROM egghead_ResourceProgress",
+    );
+    await sequence(
+      [
+        {
+          table: "egghead_ResourceProgress",
+          keys: ["userId", "resourceId"],
+          select: ["userId", "resourceId", "fields", "organizationId", "organizationMembershipId"],
+        },
+        {
+          table: "egghead_ContentResourceResource",
+          keys: ["resourceOfId", "resourceId"],
+          select: ["resourceOfId", "resourceId", "metadata", "organizationId"],
+        },
+      ],
+      async ({ table, keys, select }) => {
+        const cursor = ["scan_0075", "resource_030100"];
+        const oldSql =
+          "SELECT " +
+          select.map(identifier).join(",") +
+          " FROM " +
+          identifier(table) +
+          " WHERE 1=1 AND (" +
+          keys.map(identifier).join(",") +
+          ") > (?,?) ORDER BY " +
+          keys.map(identifier).join(",") +
+          " LIMIT 250";
+        const oldPlan = await queryRows(f.db, "EXPLAIN " + oldSql, cursor);
+        // Red control: the old production shape scans PRIMARY, rather than seeking a range.
+        assert.equal(oldPlan[0]?.["key"], "PRIMARY");
+        assert.equal(oldPlan[0]?.["type"], "index");
+        const boundary = afterKey(keys, cursor);
+        const sql = pageSql({
+          table,
+          select: select.map(identifier),
+          index: "PRIMARY",
+          order: keys,
+          where: "1=1 AND " + boundary.where,
+        });
+        const plan = await queryRows(f.db, "EXPLAIN " + sql, boundary.values);
+        assert.equal(plan[0]?.["type"], "range");
+        assert.equal(plan[0]?.["key"], "PRIMARY");
+        assert.ok(Number(plan[0]?.["key_len"]) > 1000);
+        // Insights normalizes the original literal 1=1 to ?=?. It is not a hidden filter.
+        const parameterSql = pageSql({
+          table,
+          select: select.map(identifier),
+          index: "PRIMARY",
+          order: keys,
+          where: "? = ? AND " + boundary.where,
+        });
+        const constantPlan = await queryRows(f.db, "EXPLAIN " + parameterSql, [
+          1,
+          1,
+          ...boundary.values,
+        ]);
+        assert.equal(constantPlan[0]?.["type"], "range");
+        assert.equal(constantPlan[0]?.["key"], "PRIMARY");
+        const reads = async () =>
+          Number(
+            (await queryRows(f.db, "SHOW SESSION STATUS LIKE 'Handler_read_next'"))[0]?.["Value"],
+          );
+        const beforeOld = await reads();
+        const oldRows = await queryRows(f.db, oldSql, cursor);
+        const oldNext = (await reads()) - beforeOld;
+        const beforeNew = await reads();
+        const newRows = await queryRows(f.db, sql, boundary.values);
+        const newNext = (await reads()) - beforeNew;
+        assert.deepEqual(newRows, oldRows);
+        assert.equal(newRows.length, READ_PAGE_SIZE);
+        assert.ok(oldNext > 20_000, "red control must actually advance over the old prefix");
+        assert.ok(
+          newNext <= READ_PAGE_SIZE + 4,
+          "the replacement must seek, not merely claim PRIMARY while rescanning",
+        );
+        console.log(
+          JSON.stringify({
+            event: "keyset_range_probe",
+            table,
+            syntheticRows: 40_000,
+            oldAccess: oldPlan[0]?.["type"],
+            newAccess: plan[0]?.["type"],
+            oldHandlerNext: oldNext,
+            newHandlerNext: newNext,
+            constantTrueAccess: constantPlan[0]?.["type"],
+          }),
+        );
+      },
+    );
+  }));
+void test("bounded pages honor physical primary order and nullable secondary cursors", async () =>
+  fixture(async (f) => {
+    await f.db.query(
+      "CREATE TABLE egghead_PageProbe(z varchar(16) NOT NULL,a varchar(16) NOT NULL,owner varchar(16) NOT NULL,maybe varchar(16) NULL,PRIMARY KEY(a,z),KEY owner_sort(owner,maybe))",
+    );
+    await sequence([0, 1, 2], async (batch) => {
+      const values = Array.from({ length: 200 }, (_, index) => batch * 200 + index);
+      await f.db.query(
+        "INSERT INTO egghead_PageProbe(z,a,owner,maybe) VALUES " +
+          values.map(() => "(?,?,'target',?)").join(","),
+        values.flatMap((value) => [
+          String(value).padStart(6, "0"),
+          value % 2 ? "b" : "a",
+          value < 300 ? null : "later",
+        ]),
+      );
+    });
+    const columns = await inventory(f.db);
+    const keys = columns
+      .filter((column) => column.table === "egghead_PageProbe" && column.primary)
+      .map((column) => column.column);
+    assert.deepEqual(keys, ["z", "a"]);
+    const access = await readAccess(f.db, "egghead_PageProbe", keys, "`owner` IN (?)");
+    assert.deepEqual(access.primary, ["a", "z"]);
+    assert.deepEqual(access.order, ["owner", "maybe", "a", "z"]);
+    const visited: string[] = [];
+    await walk({
+      db: f.db,
+      columns,
+      table: "egghead_PageProbe",
+      select: ["z", "a", "maybe"],
+      filter: "`owner` IN (?)",
+      values: ["target"],
+      page: async (rows) => {
+        visited.push(...rows.map((row) => JSON.stringify([row["a"], row["z"]])));
+      },
+    });
+    assert.equal(visited.length, 600);
+    assert.equal(new Set(visited).size, 600);
+    const full: string[] = [];
+    await walk({
+      db: f.db,
+      columns,
+      table: "egghead_PageProbe",
+      select: ["z", "a"],
+      page: async (rows) => {
+        full.push(...rows.map((row) => JSON.stringify([row["a"], row["z"]])));
+      },
+    });
+    assert.equal(full.length, 600);
+    assert.equal(new Set(full).size, 600);
+  }));
+void test("named timeout strips SQL and parameters from the real mysql2 failure", async () =>
+  fixture(async (f) => {
+    const reader = await connect(f.raw);
+    try {
+      await assert.rejects(
+        queryRows(
+          reader,
+          "SELECT IF(? IS NULL,0,SLEEP(0.1)) AS waitValue",
+          ["sensitive@example.invalid"],
+          5,
+          "probe.slow_read",
+        ),
+        (error: unknown) => {
+          assert.ok(error instanceof ReadTimeoutError);
+          assert.equal(errorCode(error), "DB_READ_TIMEOUT:probe.slow_read");
+          assert.equal(JSON.stringify(error).includes("sensitive"), false);
+          assert.equal(error.message.includes("SELECT"), false);
+          return true;
+        },
+      );
+    } finally {
+      await reader.end().catch(() => undefined);
+    }
+  }));
+void test("named timeout holds one candidate and reconnects so another candidate finishes", async () =>
+  fixture(async (f) => {
+    await addCleanSubject(f);
+    await refreshEvidence(f);
+    const events: unknown[] = [];
+    let injected = false;
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, {
+        http: f.http,
+        emit: (event) => {
+          events.push(event);
+        },
+        beforeRead: async (phase, id, db) => {
+          if (phase === "initial" && id === "target" && !injected) {
+            injected = true;
+            await queryRows(db, "SELECT SLEEP(0.1) AS waitValue", [], 5, "probe.candidate_read");
+          }
+        },
+      }),
+      0,
+    );
+    assert.equal(injected, true);
+    const receipt = await receiptData(f.out);
+    assert.equal(receipt.expectedDeleteCount, 1);
+    assert.equal(receipt.blockerCounts["TRANSACTION_READ_BUDGET_EXCEEDED"], 1);
+    assert.ok(
+      events
+        .map((event) => JSON.stringify(event))
+        .join("\n")
+        .includes("DB_READ_TIMEOUT:probe.candidate_read"),
+    );
+    assert.equal(
+      (await queryRows(f.db, "SELECT id FROM egghead_User WHERE id IN ('target','clean')")).length,
+      2,
+    );
+  }));
+void test("named discovery timeout holds established candidates instead of claiming an unread page is empty", async () =>
+  fixture(async (f) => {
+    const reader = await connect(f.raw);
+    const columns = await inventory(reader);
+    await readAccess(reader, "egghead_MerchantCharge", ["id"], "`userId` IN (?)");
+    await f.db.query("LOCK TABLES egghead_MerchantCharge WRITE");
+    try {
+      const errors: string[] = [];
+      const result = await discover(reader, columns, key, {
+        onReadTimeout: async (error) => {
+          errors.push(errorCode(error));
+        },
+      });
+      assert.equal(result.matches.size, 1);
+      assert.equal(errors.length, 1);
+      assert.match(errors[0] ?? "", /^DB_READ_TIMEOUT:walk.egghead_MerchantCharge.window$/);
+      assert.ok(
+        result.userBlockers.get("target")?.some((code) => code.includes(errors[0] ?? "missing")),
+      );
+      assert.ok(result.blockers.some((code) => code.startsWith("DISCOVERY_READ_BUDGET_EXCEEDED:")));
+    } finally {
+      await f.db.query("UNLOCK TABLES");
+      await reader.end().catch(() => undefined);
+    }
+  }));
+void test("named timeout during an incomplete census writes an explicit zero-delete non-approval diagnostic", async () =>
+  fixture(async (f) => {
+    await f.db.query("LOCK TABLES egghead_Account WRITE");
+    try {
+      assert.equal(await runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit }), 3);
+      const diagnostic = JSON.parse(await readFile(f.out, "utf8"));
+      assert.equal(diagnostic.mode, "held: incomplete read");
+      assert.equal(diagnostic.expectedDeleteCount, 0);
+      assert.equal(diagnostic.readyForApply, false);
+      assert.match(diagnostic.code, /^DB_READ_TIMEOUT:/);
+      await assert.rejects(readFile(f.out + ".sealed-plan"), /ENOENT/);
+    } finally {
+      await f.db.query("UNLOCK TABLES");
+    }
+  }));
 void test("retained metadata, Invite fields, and other membership fields hold only their user; malformed JSON is local", async () => {
   await sequence(["money", "invite", "membership", "malformed"], async (kind) =>
     fixture(async (f) => {
