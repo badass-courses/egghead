@@ -6,6 +6,7 @@ import PostmarkProvider from "next-auth/providers/postmark";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { getCourseBuilderAdapter } from "../db/adapter";
 import { getBetaAuthStorage, getLoginOnlyAuthStorage } from "../server/beta-auth-storage";
+import { LOGIN_ONLY_TOKEN_MAX_AGE_SECONDS } from "../server/login-only-token";
 import { isLoginOnlyCanary, requireConstrainedAuth } from "./login-only-canary";
 import { isLoginOnlySuppressed } from "../server/login-only-suppression";
 import { normalizeBetaAuthEmail } from "./beta-auth-email-identity";
@@ -92,7 +93,11 @@ export function createPostmarkEmailProvider(
     ...(isBetaAuthEnabled() || isLoginOnlyCanary()
       ? { normalizeIdentifier: normalizeBetaAuthEmail }
       : {}),
-    ...(authorization.kind === "self_service" ? { maxAge: SELF_SIGN_IN_ALLOWANCE_MS / 1000 } : {}),
+    ...(isLoginOnlyCanary()
+      ? { maxAge: LOGIN_ONLY_TOKEN_MAX_AGE_SECONDS }
+      : authorization.kind === "self_service"
+        ? { maxAge: SELF_SIGN_IN_ALLOWANCE_MS / 1000 }
+        : {}),
     sendVerificationRequest:
       authorization.kind === "strict"
         ? strictDeliver

@@ -272,6 +272,45 @@ it("actual callback signs in the unchanged existing member once and reads the se
   expect(fixture.sql.filter((q) => q.reader).every((q) => /^select /i.test(q.sql))).toBe(true);
   assertPrivateLogs();
 });
+it.each(["newer", "equal", "missing", "invalid", "rounded-expiry"])(
+  "an unused link refuses a replacement with %s creation time and burns its token",
+  async (creation) => {
+    await signIn(MEMBER);
+    const link = capturedLink();
+    const stored = fixture.tokens.get(MEMBER);
+    const expires = stored?.["expires"];
+    if (!stored || typeof expires !== "string") throw new Error("Missing synthetic expiry");
+    let expiryTime = new Date(`${expires.replace(" ", "T")}Z`).getTime();
+    if (creation === "rounded-expiry") {
+      expiryTime = Math.ceil(expiryTime / 1000) * 1000;
+      stored["expires"] = new Date(expiryTime).toISOString().replace("T", " ").replace("Z", "");
+    }
+    const issuedAt = expiryTime - 86_400_000 - 1000;
+    fixture.users.clear();
+    fixture.users.set("replacement", {
+      id: "replacement",
+      email: MEMBER,
+      role: "user",
+      fields: "{}",
+      emailVerified: null,
+      createdAt:
+        creation === "missing"
+          ? null
+          : creation === "invalid"
+            ? "0000-00-00 00:00:00"
+            : new Date(
+                issuedAt + (creation === "rounded-expiry" ? 500 : creation === "newer" ? 1 : 0),
+              ),
+    });
+    const response = await request(link);
+    expect(response.headers.get("location")).toBe(`${BASE}/login?error=Verification`);
+    await noSession();
+    expect(fixture.tokens.size).toBe(0);
+    await request(link);
+    await noSession();
+    assertPrivateLogs();
+  },
+);
 it("unknown requests and an already-issued now-unknown callback cannot mail or create a session", async () => {
   await signIn(UNKNOWN);
   expect(sent).toHaveLength(0);
@@ -489,8 +528,12 @@ it("the own form closes SQL/provider causes before the server-action error surfa
   assertPrivateLogs();
   expect(fixture.sessions.size).toBe(0);
 });
-it("the writer cannot reuse the reader identity or a different target", async () => {
-  vi.stubEnv("AUTH_DATABASE_URL", process.env["DATABASE_URL"]);
+it.each([
+  "mysql://reader:synthetic@aws.connect.psdb.cloud/egghead",
+  "mysql://auth:synthetic@other.connect.psdb.cloud/egghead",
+  "mysql://auth:synthetic@aws.connect.psdb.cloud/other",
+])("the writer refuses reader identity reuse or wrong target %s", async (writer) => {
+  vi.stubEnv("AUTH_DATABASE_URL", writer);
   await signIn(MEMBER);
   expect(sent).toHaveLength(0);
   expect(fixture.tokens.size).toBe(0);

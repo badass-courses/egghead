@@ -59,7 +59,7 @@ beforeAll(async () => {
     "GRANT SELECT ON login_canary_test.egghead_ErasureSuppression TO 'canary_auth'@'%'",
   );
   await admin.query(
-    "INSERT INTO egghead_User (id,email,fields) VALUES ('physical-member',?,'{}')",
+    "INSERT INTO egghead_User (id,email,fields,createdAt) VALUES ('physical-member',?,'{}','2026-12-01 00:00:00')",
     [EMAIL],
   );
   const reader = new URL(target);
@@ -119,7 +119,7 @@ beforeEach(async () => {
     ),
   );
   await admin.execute(
-    "INSERT INTO egghead_User (id,email,fields) VALUES ('physical-member',?,'{}')",
+    "INSERT INTO egghead_User (id,email,fields,createdAt) VALUES ('physical-member',?,'{}','2026-12-01 00:00:00')",
     [EMAIL],
   );
 });
@@ -328,6 +328,23 @@ it("a refused link burns only its exact pair and cannot revive when suppression 
   expect(await (await request("session")).json()).toBeNull();
   expect(await count("Session")).toBe(0);
   expect(await count("VerificationToken")).toBe(1);
+});
+it("an unused link cannot sign in a replacement created before its first click", async () => {
+  await signIn(EMAIL);
+  const link = links.at(-1);
+  if (!link) throw new Error("Missing synthetic link");
+  await admin.execute("DELETE FROM egghead_User");
+  await admin.execute("INSERT INTO egghead_User (id,email,fields) VALUES ('replacement',?,'{}')", [
+    EMAIL,
+  ]);
+  const refused = await request(link);
+  expect(refused.headers.get("location")).toBe(`${BASE}/login?error=Verification`);
+  expect(await (await request("session")).json()).toBeNull();
+  expect(await count("Session")).toBe(0);
+  expect(await count("VerificationToken")).toBe(0);
+  await request(link);
+  expect(await (await request("session")).json()).toBeNull();
+  expect(await count("Session")).toBe(0);
 });
 it("a link refused for a now-missing user is burned before a replacement identity can exist", async () => {
   await signIn(EMAIL);
