@@ -1027,6 +1027,9 @@ void test("fresh v2 authority through the real Ruby exporter and native CB pass 
     assert.equal(evidence.candidateSha256, sha(candidateBytes));
     assert.equal(evidence.facts[0]?.evidence.erasureAt, record.erasedAt);
     assert.equal(evidence.facts[0]?.evidence.coverage, "complete");
+    await f.db.execute(
+      "UPDATE egghead_User SET fields = JSON_SET(fields, '$.legacyRailsUserId', '42') WHERE id = 'target'",
+    );
     await writeFile(f.railsPath, bytes);
     f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
     await f.db.query("ALTER TABLE egghead_Account ADD createdAt timestamp NULL");
@@ -3762,6 +3765,9 @@ async function custodyRailsFixture(
   const parsed = parseCompletedAuthority(authority.authorityBytes);
   assert.ok(parsed.version === 3);
   assert.equal(evidence.facts[0]?.evidence.erasureAt, parsed.records[0]?.erasedAt ?? null);
+  await f.db.execute(
+    "UPDATE egghead_User SET fields = JSON_SET(fields, '$.legacyRailsUserId', '42') WHERE id = 'target'",
+  );
   await writeFile(f.railsPath, bytes);
   f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
   return parsed;

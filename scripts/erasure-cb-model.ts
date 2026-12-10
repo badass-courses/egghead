@@ -7,6 +7,13 @@ import {
   isErasureSentinelUser,
 } from "@egghead/core/erasure-sentinel";
 import { extractEmails } from "./erasure-cb-email";
+import {
+  boundRailsId,
+  preAxiomHold,
+  type PreAxiomBinding,
+  type PreAxiomHold,
+  type AuthoritySource,
+} from "./erasure-cb-preaxiom";
 
 const binaryCell = z.object({
   kind: z.literal("binary"),
@@ -44,6 +51,8 @@ export type Candidate = {
   paidChargesAfterErasure: number;
   paidChargeIdsAfterErasure: string[];
   authorityCommitment: string;
+  authoritySource?: AuthoritySource;
+  holdReason?: PreAxiomHold | "AUTHORITY_SOURCE_CONFLICT";
   blockers: string[];
   changes: Change[];
 };
@@ -54,6 +63,7 @@ export type StripeEvidence = Map<
     latest: number;
     recentPaid?: boolean;
     complete?: boolean;
+    openDisputes?: number;
     paidChargesAfterErasure?: number;
     paidChargeIdsAfterErasure?: string[];
     returnedChargeIds?: string[];
@@ -62,6 +72,14 @@ export type StripeEvidence = Map<
 >;
 export type Match = { hmac: string; rawEmails: string[] };
 export type RailsFacts = {
+  // Zod optional boundary fields may be explicitly undefined in parsed v2 evidence.
+  preAxiomBindings?: PreAxiomBinding[] | undefined;
+  preAxiomReadComplete?: boolean | undefined;
+  preAxiomLiveSubscriptions?: number | undefined;
+  authoritySource?: Exclude<AuthoritySource, "pre-axiom-binding"> | undefined;
+  authorityConflict?: boolean | undefined;
+  custodyUnresolvedUpperBound?: boolean | undefined;
+  resolvedRailsUserId?: string | null | undefined;
   subscriptionIds?: string[];
   importedAt?: string | null;
   erasureAt: string | null;
@@ -234,6 +252,15 @@ export async function buildPlan(input: {
 }): Promise<{ candidates: Candidate[]; blockers: string[] }> {
   const { snapshot, columns, key, asOf, stripe } = input;
   const blockers: string[] = [];
+  if (
+    [...input.rails.values()].some(
+      (facts) =>
+        facts.preAxiomBindings !== undefined &&
+        facts.erasureAt === null &&
+        facts.preAxiomReadComplete !== true,
+    )
+  )
+    blockers.push("PRE_AXIOM_PARTIAL_READ");
   for (const table of ["egghead_User", "egghead_ErasureSuppression"]) {
     if (!snapshot[table]) throw new Error("required erasure source table missing");
   }
@@ -325,6 +352,9 @@ export async function buildPlan(input: {
       ),
       blockers: [...(input.findings?.get(hmac) ?? [])],
       changes: [],
+      ...(timeUnknown
+        ? {}
+        : { authoritySource: rail?.authoritySource ?? "axiom-completed-deletion-start" }),
     };
     if (!user || !email) {
       candidate.blockers.push(!user ? "USER_ROW_MISSING" : "USER_EMAIL_MISSING");
@@ -441,7 +471,7 @@ export async function buildPlan(input: {
     // Session has no createdAt. An extant session is unprovable historical activity: preserve.
     let returned = sessions.length > 0;
     const userCreated = date(user["createdAt"]);
-    if (userCreated === null) candidate.blockers.push("missing user creation date");
+    if (!timeUnknown && userCreated === null) candidate.blockers.push("missing user creation date");
     if (afterErasure(userCreated)) returned = true;
     for (const table of [
       "LessonProgress",
@@ -482,11 +512,11 @@ export async function buildPlan(input: {
     }
     for (const row of [...subscriptions, ...merchantSubscriptions]) {
       const created = date(row["createdAt"]);
-      if (created === null) candidate.blockers.push("missing financial event date");
+      if (!timeUnknown && created === null) candidate.blockers.push("missing financial event date");
       else if (afterErasure(created)) returned = true;
     }
     const stripeState = stripe.get(id);
-    if (!stripeState || stripeState.complete === false)
+    if (!timeUnknown && (!stripeState || stripeState.complete === false))
       candidate.blockers.push("Stripe evidence missing");
     candidate.blockers.push(...(stripeState?.coverageGaps ?? []));
     const selfInitiatedPurchase = (purchase: Row) =>
@@ -807,6 +837,45 @@ export async function buildPlan(input: {
         candidate.changes.push({ table, key: keyRow, before: row, set });
       }
     }
+    const bindingConflict =
+      rail?.resolvedRailsUserId &&
+      boundRailsId(user) &&
+      rail.resolvedRailsUserId !== boundRailsId(user);
+    if (
+      rail?.authorityConflict ||
+      candidate.blockers.includes("AUTHORITY_SOURCE_CONFLICT") ||
+      (!timeUnknown && bindingConflict)
+    ) {
+      candidate.holdReason = "AUTHORITY_SOURCE_CONFLICT";
+      candidate.blockers.push("AUTHORITY_SOURCE_CONFLICT");
+      candidate.group = timeUnknown ? "erasure-time-unknown" : "held: unresolved coverage";
+    } else if (rail?.custodyUnresolvedUpperBound) {
+      candidate.holdReason = "custody_unresolved_upper_bound";
+      candidate.group = "erasure-time-unknown";
+    } else if (
+      !timeUnknown &&
+      rail?.preAxiomBindings !== undefined &&
+      (!rail.resolvedRailsUserId || !boundRailsId(user))
+    ) {
+      candidate.holdReason = "binding_unclear";
+      candidate.blockers.push("binding_unclear");
+      candidate.group = "held: unresolved coverage";
+    } else if (timeUnknown) {
+      const reason = preAxiomHold({ user, rails: rail, selected, stripe: stripeState });
+      if (reason) candidate.holdReason = reason;
+      else {
+        candidate.authoritySource = "pre-axiom-binding";
+        candidate.group = "delete";
+        candidate.authorityCommitment = keyed(
+          {
+            source: candidate.authoritySource,
+            bindings: rail?.preAxiomBindings,
+            railsUserId: boundRailsId(user),
+          },
+          key,
+        );
+      }
+    }
     candidate.changes = candidate.changes.toSorted(
       (a, b) => a.table.localeCompare(b.table) || sha(a.key).localeCompare(sha(b.key)),
     );
@@ -925,6 +994,34 @@ export function publicReceipt(input: {
         (c) => c.group === "erasure-time-unknown" && c.activity.noneSinceImport === null,
       ).length,
     },
+    authoritySources: Object.fromEntries(
+      [
+        ...new Set(
+          plan.candidates.flatMap((candidate) =>
+            candidate.authoritySource ? [candidate.authoritySource] : [],
+          ),
+        ),
+      ]
+        .toSorted()
+        .map((source) => [
+          source,
+          plan.candidates.filter((candidate) => candidate.authoritySource === source).length,
+        ]),
+    ),
+    holdReasons: Object.fromEntries(
+      [
+        ...new Set(
+          plan.candidates.flatMap((candidate) =>
+            candidate.holdReason ? [candidate.holdReason] : [],
+          ),
+        ),
+      ]
+        .toSorted()
+        .map((reason) => [
+          reason,
+          plan.candidates.filter((candidate) => candidate.holdReason === reason).length,
+        ]),
+    ),
     blockerCounts: Object.fromEntries(
       [...coverageCodes].toSorted(
         ([a, countA], [b, countB]) => countB - countA || a.localeCompare(b),

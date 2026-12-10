@@ -121,7 +121,28 @@ void test("actual Ruby exporter runs read-only model fixture and Node opens its 
   const committed = railsEvidenceSchema.parse(
     openPlan(await readFile(file("ruby-sealed.json"), "utf8"), vectors.key, "rails-evidence"),
   );
-  assert.deepEqual(fresh.facts, committed.facts);
+  // Old sealed v2 evidence remains readable; new capture adds authenticated,
+  // address-free binding facts without changing the existing financial facts.
+  assert.deepEqual(
+    fresh.facts.map((fact) => ({
+      ...fact,
+      evidence: Object.fromEntries(
+        Object.entries(fact.evidence).filter(
+          ([name]) =>
+            ![
+              "preAxiomBindings",
+              "preAxiomReadComplete",
+              "preAxiomLiveSubscriptions",
+              "resolvedRailsUserId",
+              "authoritySource",
+              "authorityConflict",
+              "custodyUnresolvedUpperBound",
+            ].includes(name),
+        ),
+      ),
+    })),
+    committed.facts,
+  );
   assert.equal(committed.candidateSha256, fresh.candidateSha256);
   assert.equal(committed.erasureAuthoritySha256, fresh.erasureAuthoritySha256);
   assert.equal(fresh.candidateSha256, sha(await readFile(file("candidates.json"), "utf8")));
