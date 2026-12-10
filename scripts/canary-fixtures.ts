@@ -165,7 +165,7 @@ async function assertNoForeignReferences(connection: Connection, plan: CanaryPla
 class CleanupSchemaRefusal extends Error {
   constructor() {
     super(
-      "Existing cascading foreign keys prevent safe cleanup. Refusing plan/create/cleanup; review dependencies before retrying.",
+      "Existing foreign keys can modify unowned rows during cleanup (DELETE_RULE outside RESTRICT/NO ACTION). Refusing plan/create/cleanup; review dependencies before retrying.",
     );
   }
 }
@@ -173,12 +173,12 @@ class CleanupSchemaRefusal extends Error {
 // Keep plan, create and cleanup on the same schema guard: never create fixtures
 // when their cleanup would be forbidden. This is a read-only metadata query.
 export async function assertCleanupSchema(connection: Connection) {
-  const cascades = await rows(
+  const unsafeReferences = await rows(
     connection,
-    "SELECT TABLE_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME IN (?,?,?,?) AND DELETE_RULE = 'CASCADE'",
+    "SELECT TABLE_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME IN (?,?,?,?) AND DELETE_RULE NOT IN ('RESTRICT','NO ACTION')",
     tables.map((table) => table.name),
   );
-  if (cascades.length) throw new CleanupSchemaRefusal();
+  if (unsafeReferences.length) throw new CleanupSchemaRefusal();
 }
 
 export async function applyCanary(

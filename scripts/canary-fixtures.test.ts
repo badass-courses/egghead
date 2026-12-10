@@ -124,14 +124,44 @@ await test(
       try {
         await assert.rejects(
           main(["plan", "--run-id", plan.runId], targetEnv),
-          /cascading foreign keys/,
+          /foreign keys can modify unowned rows/,
         );
-        await assert.rejects(applyCanary(connection, plan, "create"), /cascading foreign keys/);
-        await assert.rejects(applyCanary(connection, plan, "cleanup"), /cascading foreign keys/);
+        await assert.rejects(
+          applyCanary(connection, plan, "create"),
+          /foreign keys can modify unowned rows/,
+        );
+        await assert.rejects(
+          applyCanary(connection, plan, "cleanup"),
+          /foreign keys can modify unowned rows/,
+        );
         assert.deepEqual(await readback(connection, plan, false), zero);
         console.log("PASS cascading FK: named plan/create/cleanup all refuse; zero fixture rows");
       } finally {
         await connection.query(`DROP TABLE ${probeTable}`);
+      }
+      // SET NULL is also a foreign-row mutation, even though it does not delete
+      // that dependent row. Refuse it consistently before any fixture exists.
+      const nullProbeTable = `qa_canary_set_null_${randomBytes(8).toString("hex")}`;
+      await connection.query(
+        `CREATE TABLE ${nullProbeTable} (userId varchar(255), FOREIGN KEY (userId) REFERENCES egghead_User(id) ON DELETE SET NULL)`,
+      );
+      try {
+        await assert.rejects(
+          main(["plan", "--run-id", plan.runId], targetEnv),
+          /foreign keys can modify unowned rows/,
+        );
+        await assert.rejects(
+          applyCanary(connection, plan, "create"),
+          /foreign keys can modify unowned rows/,
+        );
+        await assert.rejects(
+          applyCanary(connection, plan, "cleanup"),
+          /foreign keys can modify unowned rows/,
+        );
+        assert.deepEqual(await readback(connection, plan, false), zero);
+        console.log("PASS SET NULL FK: named plan/create/cleanup all refuse; zero fixture rows");
+      } finally {
+        await connection.query(`DROP TABLE ${nullProbeTable}`);
       }
       const created = await applyCanary(connection, plan, "create");
       assert.deepEqual(created, {
