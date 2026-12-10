@@ -7,6 +7,7 @@ import mysql from "mysql2/promise";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { sequence } from "./erasure-cb-sequence";
 import { discover } from "./erasure-cb-reads";
+import { isSuppressionRead } from "./erasure-writer-schema-guard";
 import {
   buildPlan as rawBuildPlan,
   mergePlans,
@@ -205,7 +206,7 @@ void test("suppression ledger text columns are inventoried, contain no email-sha
         const options = call.arguments[0];
         return typeof options === "string" ? options : options.sql;
       })
-      .filter((sql) => sql.includes("FROM `egghead_ErasureSuppression`"));
+      .filter(isSuppressionRead);
     assert.ok(ledgerQueries.length > 0);
     for (const sql of ledgerQueries) {
       assert.ok(sql.startsWith("SELECT `hmac`,`createdAt`,`liftedAt` FROM"));

@@ -1,3 +1,5 @@
+-- Grant table defaults utf8mb4/utf8mb4_0900_ai_ci: verified against production schema, 2026-12-10 (Lockjaw schema-only readback).
+-- Key columns explicitly override with ascii_bin per migrations; table-default case/accent folding does not apply to those keys.
 CREATE TABLE `GrantEventClaim` (
   `stripeEventId` varchar(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   `createdAt` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),

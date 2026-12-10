@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readdir, readFile } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  assertWriterCoverage,
+  createdTables,
+  isSuppressionRead,
+  writerSqlFiles,
+} from "./erasure-writer-schema-guard";
 import { sequence } from "./erasure-cb-sequence";
 import { connect } from "./erasure-cb-store";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
@@ -8,7 +17,6 @@ import { readStripe, createGuestLedger, type BillingIdentity } from "./erasure-c
 import { openPlan, sealPlan } from "./erasure-cb-pass";
 import {
   sha,
-  retainedWriterPolicies,
   publicReceipt,
   buildPlan,
   type Candidate,
@@ -17,39 +25,96 @@ import {
 } from "./erasure-cb-model";
 import { purchaseSchema } from "@coursebuilder/core/schemas";
 const key = "synthetic-contract-key";
-void test("every grant and renewal migration table has an explicit retained-writer policy", async () => {
-  const directories = [
-    new URL("../apps/web/src/subscriptions/grants/migrations/", import.meta.url),
-    new URL("../apps/web/src/subscriptions/renewal/migrations/", import.meta.url),
-  ];
-  const tables = new Set<string>();
-  await Promise.all(
-    directories.map(async (directory) => {
-      const files = (await readdir(directory)).filter((name) => name.endsWith(".sql"));
-      assert.ok(files.length > 0);
-      await Promise.all(
-        files.map(async (file) => {
-          const sql = (await readFile(new URL(file, directory), "utf8")).replace(/^\s*--.*$/gm, "");
-          const creates = [
-            ...sql.matchAll(
-              /\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?`?([A-Za-z_][A-Za-z0-9_]*)`?\s*\(/gi,
-            ),
-          ];
-          assert.ok(creates.length > 0, `No CREATE TABLE parsed from ${file}`);
-          for (const match of creates) {
-            const name = match[1];
-            assert.ok(name);
-            assert.ok(
-              retainedWriterPolicies.has(name),
-              `Missing retained-writer policy for ${name} (${file})`,
-            );
-            tables.add(name);
-          }
-        }),
-      );
-    }),
+void test("all recursive migration and scripts/sql CREATEs have explicit erasure ownership", async () => {
+  const result = await assertWriterCoverage(fileURLToPath(new URL("../", import.meta.url)));
+  assert.equal(result.tables, 10);
+  assert.ok(result.files >= 10);
+});
+void test("CREATE parser handles quotes, qualifiers and IF NOT EXISTS; never silently misses a second CREATE", () => {
+  assert.deepEqual(
+    createdTables(
+      'CREATE TABLE IF NOT EXISTS "public"."Quoted" (id int); CREATE TABLE `db`.`Backtick` (id int); CREATE TABLE bare.Qualified (id int);',
+      "fixture.sql",
+    ),
+    ["Quoted", "Backtick", "Qualified"],
   );
-  assert.deepEqual([...tables].toSorted(), [...retainedWriterPolicies.keys()].toSorted());
+  assert.throws(
+    () => createdTables("CREATE TABLE Known (id int); CREATE TABLE [Missed] (id int);", "two.sql"),
+    /counted 2, parsed 1/,
+  );
+  assert.deepEqual(
+    createdTables(
+      "/* CREATE TABLE Fake (id int); */ -- CREATE TABLE AlsoFake (id int);\nCREATE TABLE Real (id int);",
+      "comments.sql",
+    ),
+    ["Real"],
+  );
+});
+void test("unknown double-quoted, qualified, second and block-comment-hidden writer names fail coverage", async () => {
+  const root = await mkdtemp(join(tmpdir(), "erasure-guard-"));
+  try {
+    await mkdir(join(root, "migrations"));
+    const file = join(root, "migrations", "fixture.sql");
+    await sequence(
+      [
+        'CREATE TABLE "MissingQuoted" (id int);',
+        'CREATE TABLE "main"."MissingQualified" (id int);',
+        'CREATE TABLE Known (id int); CREATE TABLE "MissingSecond" (id int);',
+        "/* CREATE TABLE Known (id int); */ CREATE TABLE MissingReal (id int);",
+      ],
+      async (sql) => {
+        await writeFile(file, sql);
+        await assert.rejects(
+          assertWriterCoverage(root, new Map([["Known", "fixture"]])),
+          /Missing retained-writer policy/,
+        );
+      },
+    );
+    await writeFile(file, "/* CREATE TABLE Known (id int); */");
+    await assert.rejects(
+      assertWriterCoverage(root, new Map([["Known", "fixture"]])),
+      /no discovered CREATE TABLE/,
+    );
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+void test("nested migrations and scripts/sql are discovered; node_modules is excluded", async () => {
+  const root = await mkdtemp(join(tmpdir(), "erasure-guard-tree-"));
+  try {
+    await Promise.all(
+      ["area/migrations/nested/deeper", "scripts/sql", "node_modules/pkg/migrations"].map(
+        (directory) => mkdir(join(root, directory), { recursive: true }),
+      ),
+    );
+    const nested = join(root, "area/migrations/nested/deeper/new.sql");
+    const script = join(root, "scripts/sql/new.sql");
+    await writeFile(nested, 'CREATE TABLE "db"."NestedMissing" (id int);');
+    await writeFile(script, "CREATE TABLE ScriptMissing (id int);");
+    await writeFile(
+      join(root, "node_modules/pkg/migrations/ignore.sql"),
+      "CREATE TABLE Ignored (id int);",
+    );
+    assert.deepEqual(await writerSqlFiles(root), [nested, script]);
+    await assert.rejects(assertWriterCoverage(root, new Map()), /NestedMissing/);
+    await writeFile(nested, "CREATE TABLE egghead_PrefixOwned (id int);");
+    await assert.rejects(assertWriterCoverage(root, new Map()), /ScriptMissing/);
+    await writeFile(script, "CREATE TABLE ShadowRecord (id int);");
+    assert.deepEqual(await assertWriterCoverage(root, new Map()), { files: 2, tables: 2 });
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+void test("suppression spy detects unquoted, quoted and schema-qualified ledger reads", () => {
+  for (const name of [
+    "egghead_ErasureSuppression",
+    "`egghead_ErasureSuppression`",
+    "db.egghead_ErasureSuppression",
+    "`db`.`egghead_ErasureSuppression`",
+    '"db"."egghead_ErasureSuppression"',
+  ])
+    assert.ok(isSuppressionRead("SELECT hmac FROM " + name + " WHERE 1=1"));
+  assert.equal(isSuppressionRead("SELECT hmac FROM egghead_ErasureSuppressionOther"), false);
 });
 void test("published CourseBuilder purchase schema accepts retained money with NULL buyer/user", () => {
   const parsed = purchaseSchema.safeParse({
