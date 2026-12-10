@@ -515,6 +515,116 @@ it.each(["public", "own-form"])(
   },
   180_000,
 );
+it.each([
+  { method: "GET", path: "signin/postmark" },
+  { method: "POST", path: "signin/postmark" }, // absent CSRF
+  { method: "GET", path: "callback/postmark?email=unknown%40example.test&token=invalid" },
+  { method: "GET", path: "signin" },
+  { method: "GET", path: "error" },
+  { method: "GET", path: "signout" },
+  { method: "GET", path: "session" },
+  { method: "POST", path: "unknown-action" },
+  { method: "PUT", path: "signin/postmark" },
+  { method: "HEAD", path: "signin/postmark" },
+  { method: "OPTIONS", path: "signin/postmark" },
+  { method: "GET", path: "csrf" },
+  { method: "GET", path: "providers" },
+])("dispatch $method $path is bucketed or performs no identity work", async ({ method, path }) => {
+  fixture.sql.length = 0;
+  const start = performance.now();
+  await request(path, { method });
+  const elapsed = performance.now() - start;
+  if (path === "csrf" || path === "providers") expect(fixture.sql).toEqual([]);
+  else expect(elapsed).toBeGreaterThanOrEqual(LOGIN_ONLY_RESPONSE_FLOOR_MS);
+  assertPrivateLogs();
+});
+it.each(["not-an-email", MEMBER])(
+  "own-form validation and odd callback are fenced: %s",
+  async (email) => {
+    fixture.sql.length = 0;
+    const start = performance.now();
+    const result = await ownForm(email, false, "//elsewhere.example.test/odd");
+    expect(performance.now() - start).toBeGreaterThanOrEqual(LOGIN_ONLY_RESPONSE_FLOOR_MS);
+    expect(JSON.stringify(result)).not.toContain("elsewhere.example.test");
+    if (email !== MEMBER) expect(fixture.sql).toEqual([]);
+    await flushAfter();
+  },
+);
+it("public admission/timer precedes body parsing and email normalization", async () => {
+  const csrf: unknown = await (await request("csrf")).json();
+  const token = csrf && typeof csrf === "object" ? Reflect.get(csrf, "csrfToken") : null;
+  if (typeof token !== "string") throw new Error("Missing CSRF");
+  const floor = await import("../../src/coursebuilder/login-only-response-floor");
+  const admit = vi.spyOn(floor, "admitLoginOnlyRequest");
+  const body = vi.spyOn(Request.prototype, "text");
+  const normalize = vi.spyOn(String.prototype, "normalize");
+  await request("signin/postmark", {
+    method: "POST",
+    body: new URLSearchParams({ email: MEMBER, csrfToken: token }),
+    flushAfter: false,
+  });
+  const timerOrder = admit.mock.invocationCallOrder[0];
+  const bodyOrder = body.mock.invocationCallOrder[0];
+  const index = normalize.mock.contexts.findIndex((context) => String(context) === MEMBER);
+  const normalizeOrder = normalize.mock.invocationCallOrder[index];
+  if (timerOrder === undefined || bodyOrder === undefined || normalizeOrder === undefined)
+    throw new Error("Missing timer/body/normalization observation");
+  expect(bodyOrder).toBeGreaterThan(timerOrder);
+  expect(normalizeOrder).toBeGreaterThan(bodyOrder);
+  await flushAfter();
+});
+it("own-form timer precedes FormData access and normalization", async () => {
+  const floor = await import("../../src/coursebuilder/login-only-response-floor");
+  const admit = vi.spyOn(floor, "admitLoginOnlyRequest");
+  const form = new FormData();
+  const body = vi.spyOn(form, "get");
+  const trim = vi.spyOn(String.prototype, "trim");
+  await ownForm(MEMBER, false, "/profile", form);
+  const timerOrder = admit.mock.invocationCallOrder[0];
+  const bodyOrder = body.mock.invocationCallOrder[0];
+  const index = trim.mock.contexts.findIndex((context) => String(context) === MEMBER);
+  const normalizeOrder = trim.mock.invocationCallOrder[index];
+  if (timerOrder === undefined || bodyOrder === undefined || normalizeOrder === undefined)
+    throw new Error("Missing timer/body/normalization observation");
+  expect(bodyOrder).toBeGreaterThan(timerOrder);
+  expect(normalizeOrder).toBeGreaterThan(bodyOrder);
+  await flushAfter();
+});
+it("saturated public and own-form entries refuse before body or identity work", async () => {
+  const { admitLoginOnlyRequest, LOGIN_ONLY_MAX_HELD_REQUESTS } =
+    await import("../../src/coursebuilder/login-only-response-floor");
+  const releases = Array.from({ length: LOGIN_ONLY_MAX_HELD_REQUESTS }, () =>
+    admitLoginOnlyRequest(),
+  );
+  expect(releases.filter(Boolean)).toHaveLength(50);
+  expect(admitLoginOnlyRequest()).toBeNull();
+  try {
+    const form = new FormData();
+    const get = vi.spyOn(form, "get");
+    const readBody = vi.spyOn(Request.prototype, "text");
+    const started = performance.now();
+    fixture.sql.length = 0;
+    const responses = await Promise.all(
+      [MEMBER, UNKNOWN].map((email) =>
+        request("signin/postmark", {
+          method: "POST",
+          body: new URLSearchParams({ email }),
+          flushAfter: false,
+        }),
+      ),
+    );
+    expect(responses.map((response) => response.status)).toEqual([429, 429]);
+    expect(await responses[0]?.text()).toBe(await responses[1]?.text());
+    const action = await ownForm(MEMBER, false, "/profile", form);
+    expect(action).toEqual({ redirect: expect.stringContaining("/login?error=EmailSignin") });
+    expect(get).not.toHaveBeenCalled();
+    expect(readBody).not.toHaveBeenCalled();
+    expect(performance.now() - started).toBeLessThan(LOGIN_ONLY_RESPONSE_FLOOR_MS);
+    expect(fixture.sql).toEqual([]);
+  } finally {
+    await Promise.all(releases.map((release) => (release ? release() : Promise.resolve())));
+  }
+});
 it("binding insertion failure rolls back the ordinary token and keeps its fixed signal", async () => {
   fixture.failBindingInsert = true;
   await signIn(MEMBER);
@@ -677,17 +787,21 @@ it("suppressed requests and a link issued before suppression cannot send, reclai
   expect(fixture.tokens.size).toBe(0);
   assertPrivateLogs();
 });
-async function ownForm(email: string, runAfter = true) {
+async function ownForm(
+  email: string,
+  runAfter = true,
+  callbackUrl = "/profile",
+  suppliedForm?: FormData,
+) {
   const { actionAsyncStorage } =
     await import("next/dist/server/app-render/action-async-storage.external");
   const { isRedirectError } = await import("next/dist/client/components/redirect-error");
-  const { signInFromOwnForm } = await import("../../src/server/self-service-sign-in");
-  const form = new FormData();
+  const { signInEmailAction } = await import("../../src/server/self-service-sign-in");
+  const form = suppliedForm ?? new FormData();
   form.set("email", email);
-  form.set("redirectTo", "/profile");
   try {
     return await actionAsyncStorage.run({ isAction: true }, () =>
-      signInFromOwnForm({ email, form }),
+      signInEmailAction(callbackUrl, form),
     );
   } catch (error) {
     // Server action redirects and Auth.js access refusals are expected outcomes.

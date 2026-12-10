@@ -11,6 +11,7 @@ const sdkRequire = createRequire(require.resolve("@coursebuilder/commerce/stripe
 export default defineConfig({
   resolve: { alias: { stripe: sdkRequire.resolve("stripe") } },
   test: {
+    testTimeout: 15_000,
     include: [
       "test/auth/erasure-production-wiring.test.ts",
       "test/auth/login-only-canary.test.ts",

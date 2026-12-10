@@ -1,29 +1,48 @@
 import { setTimeout } from "node:timers/promises";
 
-// Calibration: 100 warm member requests, 30 ms per SQL/connection/transaction
-// step, yielded p99 464.47 ms. 550 ms adds 85.53 ms (~18%) scheduling margin.
-// This covers the fixed eligibility reads AND the member-only transaction.
-// Outlier stalls can exceed p99; signal them below. See LOGIN-ONLY-CANARY.md.
-// Mail is excluded: it remains in after(). Never move token issuance there.
-export const LOGIN_ONLY_RESPONSE_FLOOR_MS = 550;
+// Warm calibration: p99 464.47 ms, max 594.93 ms with 30 ms per SQL,
+// connection and transaction step. 700 ms covers that max plus 105.07 ms.
+// Re-measure preview p99 AND max before public traffic. Mail stays in after().
+export const LOGIN_ONLY_RESPONSE_FLOOR_MS = 700;
 export const LOGIN_ONLY_RESPONSE_FLOOR_EXCEEDED = "[auth] Login-only response floor exceeded";
+export const LOGIN_ONLY_MAX_HELD_REQUESTS = 50;
 
-async function waitForFloor(startedAt: number): Promise<void> {
-  const remaining = LOGIN_ONLY_RESPONSE_FLOOR_MS - (performance.now() - startedAt);
+// Admission lifecycle: available -> held -> released; at 50 held, refuse
+// immediately without parsing an address or touching identity storage. Slots
+// are instance-local, not a distributed rate limiter. No waiting admission queue.
+const held = new Set<symbol>();
+
+async function waitUntil(deadline: number): Promise<void> {
+  const remaining = deadline - performance.now();
   if (remaining > 0) {
     await setTimeout(Math.ceil(remaining));
-    return waitForFloor(startedAt);
+    return waitUntil(deadline);
   }
 }
 
-/** Start at the surface entry, finish in finally before returning/redirecting.
- * Use monotonic time; wall-clock adjustments cannot shorten the floor.
- */
 export function startLoginOnlyResponseFloor() {
   const startedAt = performance.now();
   return async () => {
     const elapsed = performance.now() - startedAt;
     if (elapsed > LOGIN_ONLY_RESPONSE_FLOOR_MS) console.error(LOGIN_ONLY_RESPONSE_FLOOR_EXCEEDED);
-    await waitForFloor(startedAt);
+    const bucket = Math.max(1, Math.ceil(elapsed / LOGIN_ONLY_RESPONSE_FLOOR_MS));
+    await waitUntil(startedAt + bucket * LOGIN_ONLY_RESPONSE_FLOOR_MS);
+  };
+}
+
+/** Acquire BEFORE body parsing/normalization. Release only after the bucket
+ * wait, even on error. Calling finish twice cannot release someone else's slot.
+ */
+export function admitLoginOnlyRequest() {
+  if (held.size >= LOGIN_ONLY_MAX_HELD_REQUESTS) return null;
+  const slot = Symbol();
+  held.add(slot);
+  const finish = startLoginOnlyResponseFloor();
+  return async () => {
+    try {
+      await finish();
+    } finally {
+      held.delete(slot);
+    }
   };
 }

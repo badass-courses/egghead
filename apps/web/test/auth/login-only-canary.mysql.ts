@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import mysql from "mysql2/promise";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { AUTH_QUERY_FINGERPRINTS } from "../../src/db/auth-query-fingerprints";
 
 // Explicit separate physical proof: no database/application modules mocked.
 // This command requires a new suite-owned DB in a disposable loopback MySQL.
@@ -217,6 +218,89 @@ it("real MySQL callback consumes one token, verifies existing user and reads its
   expect(await (await request("session")).json()).toBeNull();
   expect(await count("Session")).toBe(1);
 });
+it("physical pre-ack eligibility traces match; only members run the token transaction", async () => {
+  await admin.query(
+    "UPDATE performance_schema.setup_consumers SET ENABLED='YES' WHERE NAME IN ('events_statements_current','events_statements_history_long')",
+  );
+  await signIn(EMAIL); // warm the auth connection and its one-time UTC setup
+  const identities = ["member", "unknown", "suppressed", "erased"];
+  let expectedReads: string[] | undefined;
+  const sample = async (index: number): Promise<void> => {
+    const identity = identities[index];
+    if (!identity) return;
+    await admin.query("DELETE FROM egghead_VerificationToken");
+    await admin.query("DELETE FROM egghead_ErasureSuppression");
+    if (identity === "suppressed" || identity === "erased")
+      await admin.execute(
+        "INSERT INTO egghead_ErasureSuppression (hmac,source) VALUES (?,'local_canary_proof')",
+        [await suppressionHmac(EMAIL, KEY)],
+      );
+    if (identity === "erased") await admin.query("DELETE FROM egghead_User");
+    const [markerRows] = await admin.query<Array<mysql.RowDataPacket & { marker: string }>>(
+      "SELECT CAST(COALESCE(MAX(TIMER_START),0) AS CHAR) AS marker FROM performance_schema.events_statements_history_long WHERE THREAD_ID IN (SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_USER='canary_auth')",
+    );
+    const preparedSql =
+      "SELECT SQL_TEXT AS shape, CAST(SUM(COUNT_EXECUTE) AS CHAR) AS executions FROM performance_schema.prepared_statements_instances WHERE OWNER_THREAD_ID IN (SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_USER='canary_auth') GROUP BY SQL_TEXT";
+    const [beforePrepared] =
+      await admin.query<Array<mysql.RowDataPacket & { shape: string; executions: string }>>(
+        preparedSql,
+      );
+    const previousExecutions = new Map(
+      beforePrepared.map((row) => [row.shape, Number(row.executions)]),
+    );
+    const marker = markerRows[0]?.marker;
+    if (!marker) throw new Error("Missing physical trace cursor");
+    await signIn(identity === "unknown" ? "physical-unknown@example.test" : EMAIL, false);
+    const [rows] = await admin.execute<
+      Array<mysql.RowDataPacket & { shape: string | null; event: string }>
+    >(
+      "SELECT DIGEST_TEXT AS shape, EVENT_NAME AS event FROM performance_schema.events_statements_history_long WHERE THREAD_ID IN (SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_USER='canary_auth') AND TIMER_START > ? ORDER BY TIMER_START",
+      [marker],
+    );
+    const shapes = rows.flatMap((row) =>
+      row.shape ? [row.shape] : row.event === "statement/com/Execute" ? ["EXECUTE PREPARED"] : [],
+    );
+    const [afterPrepared] =
+      await admin.query<Array<mysql.RowDataPacket & { shape: string; executions: string }>>(
+        preparedSql,
+      );
+    const prepared = afterPrepared
+      .map((row) => ({
+        shape: row.shape,
+        executions: Number(row.executions) - (previousExecutions.get(row.shape) ?? 0),
+      }))
+      .filter((row) => row.executions > 0);
+    const reads = shapes.filter((shape) => /^SELECT\b/i.test(shape));
+    const transaction = shapes.filter((shape) => !/^(SELECT|SET)\b/i.test(shape));
+    expect(reads).toHaveLength(6);
+    if (expectedReads) expect(reads).toEqual(expectedReads);
+    else expectedReads = reads;
+    expect(reads.map((shape) => (shape.includes("egghead_User") ? "user" : "suppression"))).toEqual(
+      ["suppression", "user", "suppression", "suppression", "user", "suppression"],
+    );
+    if (identity === "member") {
+      expect(transaction).toEqual([
+        expect.stringMatching(/^(START TRANSACTION|BEGIN)/i),
+        "EXECUTE PREPARED",
+        "EXECUTE PREPARED",
+        expect.stringMatching(/^COMMIT/i),
+      ]);
+      expect(prepared).toEqual([{ shape: AUTH_QUERY_FINGERPRINTS.createToken, executions: 2 }]);
+      expect(await count("VerificationToken")).toBe(2);
+    } else {
+      expect(prepared).toEqual([]);
+      expect(transaction).toEqual([]);
+      expect(await count("VerificationToken")).toBe(0);
+    }
+    // Server-generated DIGEST_TEXT contains statement shapes, never bound values.
+    process.stdout.write(
+      `CANARY_SQL_TRACE ${JSON.stringify({ identity, reads, transaction, prepared })}\n`,
+    );
+    await flushAfter();
+    return sample(index + 1);
+  };
+  await sample(0);
+}, 15_000);
 it("the token and issuing-id binding commit before the response; only mail waits for after", async () => {
   await signIn(EMAIL, false);
   expect(fetches).toBe(0);
