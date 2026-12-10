@@ -1,0 +1,230 @@
+import { createHash } from "node:crypto";
+import { z } from "zod";
+
+const text = z.string().min(1);
+export function indexBridgeRows<T>(items: readonly T[], key: (item: T) => string) {
+  const index = new Map<string, T[]>();
+  for (const item of items) {
+    const id = key(item);
+    const bucket = index.get(id) ?? [];
+    bucket.push(item);
+    index.set(id, bucket);
+  }
+  return index;
+}
+/** Serial I/O on one MySQL connection; never parallelize transaction statements. */
+export async function sequenceBridge<T, R>(
+  items: readonly T[],
+  task: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results: R[] = [];
+  await items.reduce(
+    (previous, item) =>
+      previous.then(async () => {
+        results.push(await task(item));
+        return undefined;
+      }),
+    Promise.resolve(),
+  );
+  return results;
+}
+export const hmacSchema = z.string().regex(/^[a-f0-9]{64}$/);
+const iso = z.iso.datetime({ offset: true });
+const record = z.record(z.string(), z.unknown());
+export const bridgeUserSchema = z.strictObject({
+  id: text,
+  email: z.string(),
+  legacyRailsUserId: text.nullable(),
+});
+export const bridgeGrantSchema = z.strictObject({
+  id: text,
+  entitlementType: text,
+  userId: text.nullable(),
+  organizationId: text.nullable(),
+  organizationMembershipId: text.nullable(),
+  sourceType: text,
+  sourceId: text,
+  metadata: record,
+  expiresAt: iso.nullable(),
+  deletedAt: iso.nullable(),
+});
+export const bridgeMembershipSchema = z.strictObject({
+  id: text,
+  organizationId: text.nullable(),
+  userId: text,
+  role: text,
+  fields: record,
+});
+export type BridgeUser = z.infer<typeof bridgeUserSchema>;
+export type BridgeGrant = z.infer<typeof bridgeGrantSchema>;
+export type BridgeMembership = z.infer<typeof bridgeMembershipSchema>;
+export type BridgeSnapshot = {
+  users: BridgeUser[];
+  entitlements: BridgeGrant[];
+  memberships: BridgeMembership[];
+  organizationIds: string[];
+  /** All rows, including lifted rows. Never filter liftedAt. */
+  suppressionHmacs: string[];
+  /** Skip mappings even while the writer is off, so activation cannot overlap. */
+  mappedSourceIds: string[];
+  writerEnabled: boolean;
+};
+export const pendingSchema = z.strictObject({
+  format: z.literal("egghead-bridge-pending/v1"),
+  generatedAt: iso,
+  coverage: z.tuple([
+    z.literal("queues"),
+    z.literal("scheduled"),
+    z.literal("retry"),
+    z.literal("dead"),
+  ]),
+  hmacs: z.array(hmacSchema),
+});
+export const openSchema = z.strictObject({
+  format: z.literal("egghead-bridge-open/v1"),
+  generatedAt: iso,
+  hmacs: z.array(hmacSchema),
+});
+export const exhaustedSchema = z.strictObject({
+  capturedAt: iso,
+  pairs: z.array(
+    z.strictObject({
+      stripeSubscriptionId: z.string().regex(/^sub_[A-Za-z0-9_]+$/),
+      railsAccountSubscriptionId: z.string().regex(/^[1-9]\d*$/),
+    }),
+  ),
+});
+export const canariesSchema = z.array(z.strictObject({ email: text, hmac: hmacSchema })).min(1);
+export type BridgeInputs = {
+  key: string;
+  now: number;
+  maxAgeMs: number;
+  pending: z.infer<typeof pendingSchema>;
+  open: z.infer<typeof openSchema>;
+  exhausted: z.infer<typeof exhaustedSchema>;
+  canaries: z.infer<typeof canariesSchema>;
+};
+export const bucketNames = [
+  "add",
+  "extend",
+  "end",
+  "unchanged",
+  "excluded-suppressed",
+  "excluded-pending",
+  "excluded-open",
+  "excluded-exhausted",
+  "unmatched",
+  "writer-owned-skipped",
+  "ambiguous",
+] as const;
+export type BridgeBucket = (typeof bucketNames)[number];
+export const countsSchema = z.strictObject({
+  add: z.number().int().nonnegative(),
+  extend: z.number().int().nonnegative(),
+  end: z.number().int().nonnegative(),
+  unchanged: z.number().int().nonnegative(),
+  "excluded-suppressed": z.number().int().nonnegative(),
+  "excluded-pending": z.number().int().nonnegative(),
+  "excluded-open": z.number().int().nonnegative(),
+  "excluded-exhausted": z.number().int().nonnegative(),
+  unmatched: z.number().int().nonnegative(),
+  "writer-owned-skipped": z.number().int().nonnegative(),
+  ambiguous: z.number().int().nonnegative(),
+});
+const subjectSchema = z.strictObject({
+  railsUserId: text,
+  userId: text,
+  email: text,
+});
+const opSchema = z.strictObject({
+  kind: z.enum(["add", "extend", "end"]),
+  subject: subjectSchema,
+  before: bridgeGrantSchema.nullable(),
+  after: bridgeGrantSchema,
+});
+export type BridgeOp = z.infer<typeof opSchema>;
+export const heldSchema = z.strictObject({
+  railsUserId: text.nullable(),
+  userId: text.nullable(),
+  email: z.string().nullable(),
+  reason: z.enum(bucketNames),
+  paidSubscription: z.boolean().optional(),
+});
+export type BridgeHeld = z.infer<typeof heldSchema>;
+const planSchema = z.strictObject({
+  format: z.literal("egghead-access-bridge-plan/v1"),
+  target: hmacSchema,
+  exportSha256: hmacSchema,
+  exportedAt: iso,
+  generatedAt: iso,
+  maxAgeMs: z.number().int().positive(),
+  /** Frozen custody evidence hashes, never the key or raw queues. */
+  pendingSha256: hmacSchema,
+  openSha256: hmacSchema,
+  exhaustedSha256: hmacSchema,
+  counts: countsSchema,
+  mappedExpiringWriterOff: z.number().int().nonnegative(),
+  exhaustedOutsideScope: z.number().int().nonnegative(),
+  unmatchedPaid: z.number().int().nonnegative(),
+  ops: z.array(opSchema),
+});
+export type BridgePlan = z.infer<typeof planSchema>;
+export type BridgeDraft = BridgePlan & { held: BridgeHeld[] };
+
+export function bridgeHash(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+/** Stable comparison for MySQL JSON objects, independent of key order. */
+export function canonicalBridge(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalBridge).join(",")}]`;
+  if (typeof value === "object" && value !== null) {
+    return `{${Object.entries(value)
+      .toSorted(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => `${JSON.stringify(k)}:${canonicalBridge(v)}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+export function sameGrant(a: BridgeGrant | null, b: BridgeGrant | null): boolean {
+  return canonicalBridge(a) === canonicalBridge(b);
+}
+export function freezeBridgePlan(draft: BridgeDraft) {
+  const { held: _held, ...data } = draft;
+  const plan = planSchema.parse(data);
+  const serialized = `${canonicalBridge(plan)}\n`;
+  return { plan, text: serialized, hash: bridgeHash(serialized) };
+}
+export function parseBridgePlan(serialized: string, expectedHash: string): BridgePlan {
+  hmacSchema.parse(expectedHash);
+  if (bridgeHash(serialized) !== expectedHash) throw new Error("plan hash mismatch");
+  const plan = planSchema.parse(JSON.parse(serialized));
+  if (new Set(plan.ops.map((op) => op.after.id)).size !== plan.ops.length)
+    throw new Error("duplicate plan grant");
+  return plan;
+}
+export function assertBridgeFresh(at: string, now: number, maxAgeMs: number) {
+  const timestamp = Date.parse(iso.parse(at));
+  if (
+    !Number.isFinite(now) ||
+    !Number.isSafeInteger(maxAgeMs) ||
+    maxAgeMs <= 0 ||
+    timestamp > now ||
+    now - timestamp > maxAgeMs
+  )
+    throw new Error("stale or future bridge evidence");
+}
+export function emptyBridgeCounts(): z.infer<typeof countsSchema> {
+  return {
+    add: 0,
+    extend: 0,
+    end: 0,
+    unchanged: 0,
+    "excluded-suppressed": 0,
+    "excluded-pending": 0,
+    "excluded-open": 0,
+    "excluded-exhausted": 0,
+    unmatched: 0,
+    "writer-owned-skipped": 0,
+    ambiguous: 0,
+  };
+}
