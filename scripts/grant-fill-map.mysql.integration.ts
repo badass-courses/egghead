@@ -1,0 +1,154 @@
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import mysql from "mysql2/promise";
+import { fillGrantMapTransaction } from "../apps/web/src/subscriptions/grants/fill-map-transaction";
+import { planGrantMapping } from "../apps/web/src/subscriptions/grants/mapping";
+import type { GrantConnection } from "../apps/web/src/subscriptions/grants/mysql-store";
+
+const socketPath = process.env["GRANT_FILL_MYSQL_SOCKET"] ?? "";
+if (!socketPath) throw new Error("Explicit local GRANT_FILL_MYSQL_SOCKET required");
+const schema =
+  (await readFile("apps/builder-egghead/test/fixtures/live-schema.sql", "utf8")).match(
+    /^CREATE TABLE `GrantSubscriptionMap`[\s\S]*?;/m,
+  )?.[0] ?? "";
+if (!schema) throw new Error("Checked-in GrantSubscriptionMap fixture missing");
+const rows = Array.from({ length: 501 }, (_, index) => ({
+  sourceId: String(index + 1),
+  stripeSubscriptionId: "sub_batch_" + String(index + 1).padStart(4, "0"),
+}));
+const plan = planGrantMapping(
+  rows.map((row) => row.sourceId),
+  rows,
+);
+async function fixture(run: (db: mysql.Connection) => Promise<void>) {
+  const db = await mysql.createConnection({ socketPath, user: "root", multipleStatements: false });
+  const database = "grant_fill_" + randomBytes(8).toString("hex");
+  await db.query("CREATE DATABASE `" + database + "`");
+  try {
+    await db.query("USE `" + database + "`");
+    await db.query(schema);
+    await run(db);
+  } finally {
+    await db.query("DROP DATABASE `" + database + "`");
+    await db.end();
+  }
+}
+function observed(db: mysql.Connection) {
+  const events: string[] = [];
+  const sizes: number[] = [];
+  const connection: Pick<GrantConnection, "execute" | "beginTransaction" | "commit" | "rollback"> =
+    {
+      execute: async (sql, values) => {
+        if (sql.startsWith("INSERT")) {
+          events.push("INSERT");
+          sizes.push(values.length / 2);
+          assert.equal((sql.match(/\?/g) ?? []).length, values.length);
+          assert.ok(values.length <= 500);
+          assert.ok(!sql.includes("sub_batch_"));
+        }
+        if (sql.startsWith("SELECT COUNT(*)")) events.push("COUNT");
+        return db.execute(sql, values);
+      },
+      beginTransaction: async () => {
+        events.push("BEGIN");
+        await db.beginTransaction();
+      },
+      commit: async () => {
+        events.push("COMMIT");
+        await db.commit();
+      },
+      rollback: async () => {
+        events.push("ROLLBACK");
+        await db.rollback();
+      },
+    };
+  return { connection, events, sizes };
+}
+void test("501 parameterized additions use 250/250/1 inside one transaction and count existing rows correctly", async () =>
+  fixture(async (db) => {
+    await db.execute("INSERT INTO GrantSubscriptionMap VALUES (?, ?)", ["sub_retained", "9000"]);
+    const complete = [...rows, { stripeSubscriptionId: "sub_retained", sourceId: "9000" }];
+    const expected = planGrantMapping(
+      complete.map((row) => row.sourceId),
+      complete,
+    );
+    const seen = observed(db);
+    assert.equal(await fillGrantMapTransaction(seen.connection, expected), 501);
+    assert.deepEqual(seen.sizes, [250, 250, 1]);
+    assert.deepEqual(seen.events, ["BEGIN", "INSERT", "INSERT", "INSERT", "COUNT", "COMMIT"]);
+    const [actual] = await db.query<mysql.RowDataPacket[]>(
+      "SELECT COUNT(*) AS n FROM GrantSubscriptionMap",
+    );
+    assert.equal(Number(actual[0]?.["n"]), 502);
+    const replay = observed(db);
+    assert.equal(await fillGrantMapTransaction(replay.connection, expected), 0);
+    assert.deepEqual(replay.events, ["BEGIN", "COUNT", "COMMIT"]);
+  }));
+void test("conflicting existing identity refuses with no additions or rewrites", async () =>
+  fixture(async (db) => {
+    await db.execute("INSERT INTO GrantSubscriptionMap VALUES (?, ?)", ["sub_batch_0001", "9000"]);
+    const [before] = await db.query("SELECT * FROM GrantSubscriptionMap");
+    const seen = observed(db);
+    await assert.rejects(fillGrantMapTransaction(seen.connection, plan), /Existing map conflicts/);
+    assert.deepEqual(seen.events, ["BEGIN", "ROLLBACK"]);
+    const [after] = await db.query("SELECT * FROM GrantSubscriptionMap");
+    assert.deepEqual(after, before);
+  }));
+void test("a real duplicate-key error in batch two rolls back batch one as well", async () =>
+  fixture(async (db) => {
+    const seen = observed(db);
+    let inserts = 0;
+    const connection = {
+      ...seen.connection,
+      execute: async (sql: string, values: (string | number | null)[]) => {
+        if (sql.startsWith("INSERT") && ++inserts === 2)
+          await db.execute("INSERT INTO GrantSubscriptionMap VALUES (?, ?)", [
+            "sub_batch_0251",
+            "9000",
+          ]);
+        return seen.connection.execute(sql, values);
+      },
+    };
+    await assert.rejects(fillGrantMapTransaction(connection, plan), { code: "ER_DUP_ENTRY" });
+    assert.deepEqual(seen.events, ["BEGIN", "INSERT", "INSERT", "ROLLBACK"]);
+    const [actual] = await db.query<mysql.RowDataPacket[]>(
+      "SELECT COUNT(*) AS n FROM GrantSubscriptionMap",
+    );
+    assert.equal(Number(actual[0]?.["n"]), 0);
+  }));
+void test("an unexpected final COUNT rolls back every batch before commit", async () =>
+  fixture(async (db) => {
+    const seen = observed(db);
+    const connection = {
+      ...seen.connection,
+      execute: async (sql: string, values: (string | number | null)[]) => {
+        const result = await seen.connection.execute(sql, values);
+        return sql.startsWith("SELECT COUNT(*)") ? [[{ rowCount: "0" }], []] : result;
+      },
+    };
+    await assert.rejects(fillGrantMapTransaction(connection, plan), /Grant map count mismatch/);
+    assert.deepEqual(seen.events, ["BEGIN", "INSERT", "INSERT", "INSERT", "COUNT", "ROLLBACK"]);
+    const [actual] = await db.query<mysql.RowDataPacket[]>(
+      "SELECT COUNT(*) AS n FROM GrantSubscriptionMap",
+    );
+    assert.equal(Number(actual[0]?.["n"]), 0);
+  }));
+void test("duplicate source mappings refuse before starting a native transaction", async () =>
+  fixture(async (db) => {
+    const seen = observed(db);
+    const duplicates = planGrantMapping(
+      ["1", "2"],
+      [
+        { sourceId: "1", stripeSubscriptionId: "sub_duplicate" },
+        { sourceId: "2", stripeSubscriptionId: "sub_duplicate" },
+      ],
+    );
+    await assert.rejects(fillGrantMapTransaction(seen.connection, duplicates), /Duplicate mapping/);
+    assert.deepEqual(seen.events, []);
+    const [actual] = await db.query<mysql.RowDataPacket[]>(
+      "SELECT COUNT(*) AS n FROM GrantSubscriptionMap",
+    );
+    assert.equal(Number(actual[0]?.["n"]), 0);
+  }));
