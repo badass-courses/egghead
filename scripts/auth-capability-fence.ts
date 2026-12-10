@@ -49,6 +49,21 @@ const options: ts.CompilerOptions = {
   types: ["node"],
 };
 const parsed = new Map<string, { code: string; tree: ts.SourceFile }>();
+const referenceSymbol = (checker: ts.TypeChecker, node: ts.Node): ts.Symbol | undefined => {
+  if (
+    ts.isIdentifier(node) &&
+    ts.isShorthandPropertyAssignment(node.parent) &&
+    node.parent.name === node
+  )
+    return checker.getShorthandAssignmentValueSymbol(node.parent);
+  if (
+    ts.isIdentifier(node) &&
+    ts.isExportSpecifier(node.parent) &&
+    !node.parent.parent.parent.moduleSpecifier
+  )
+    return checker.getExportSpecifierLocalTargetSymbol(node.parent);
+  return checker.getSymbolAtLocation(node);
+};
 const isCapabilityDeclaration = (node: ts.Identifier, symbol: ts.Symbol) =>
   symbol.declarations?.some(
     (declaration) =>
@@ -67,13 +82,17 @@ const resolvedModule = (name: string, file: string) =>
   ).resolvedModule;
 
 /** A real compiler program with explicit virtual overlays. Supplied text wins over
- * disk even when its filename exists. Extra fixture modules must be supplied, not
- * invented from policy names. Share one program for a production scan. */
+ * caller disk text even when its filename exists. Installed files cannot be
+ * overlaid. The fence verifies producer and consumer declarations against disk;
+ * extra synthetic fixture modules must use nonexistent paths. Share a production Program. */
 export function createCapabilityProgram(
   files: readonly string[],
   overrides: ReadonlyMap<string, string> = new Map(),
 ): ts.Program {
   const overlay = new Map([...overrides].map(([file, code]) => [resolve(file), code]));
+  for (const file of overlay.keys())
+    if (/[\\/]node_modules[\\/]/.test(file))
+      throw new Error("Installed declarations cannot be replaced by an overlay");
   const host = ts.createCompilerHost(options, true);
   const originalExists = host.fileExists.bind(host);
   const originalRead = host.readFile.bind(host);
@@ -218,7 +237,11 @@ type NativeLoaders = {
   globals: Set<ts.Type>;
 };
 const nativeLoaders = new WeakMap<ts.Program, NativeLoaders>();
-function nativeLoaderReferenceViolations(program: ts.Program, tree: ts.SourceFile): string[] {
+function nativeLoaderReferenceViolations(
+  program: ts.Program,
+  tree: ts.SourceFile,
+  allowed: (node: ts.Node) => boolean = () => false,
+): string[] {
   const checker = program.getTypeChecker();
   let registry = nativeLoaders.get(program);
   if (!registry) {
@@ -272,6 +295,10 @@ function nativeLoaderReferenceViolations(program: ts.Program, tree: ts.SourceFil
   const nativeCallable = (type: ts.Type) =>
     type.getCallSignatures().some((signature) => known.signatures.has(signature.getDeclaration()));
   const visit = (node: ts.Node) => {
+    if (allowed(node)) {
+      ts.forEachChild(node, visit);
+      return;
+    }
     if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
       const base = checker.getTypeAtLocation(node.expression);
       if (
@@ -338,19 +365,40 @@ export function authCapabilityViolations(
       return undefined;
     }
   };
-  const at = (node: ts.Node) => canonical(checker.getSymbolAtLocation(node));
+  const at = (node: ts.Node) => canonical(referenceSymbol(checker, node));
+  const trustedDeclaration = (source: ts.SourceFile, path = source.fileName) => {
+    const disk = ts.sys.readFile(path);
+    if (
+      (disk !== undefined && disk !== source.text) ||
+      (/[\\/]node_modules[\\/]/.test(path) && disk === undefined)
+    )
+      failures.add("overlay cannot replace a trusted producer or consumer declaration");
+  };
   const moduleSymbol = (name: string) => {
     const path =
       name.startsWith("apps/") || name.startsWith("packages/")
         ? resolve(name)
         : (resolvedModule(name, file) ?? resolvedModule(name, boundary.module))?.resolvedFileName;
     const source = path ? program.getSourceFile(path) : undefined;
+    if (source && path) trustedDeclaration(source, path);
     return source ? checker.getSymbolAtLocation(source) : undefined;
   };
-  const exportSymbol = (module: ts.Symbol | undefined, name: string) =>
-    module
+  const exportSymbol = (module: ts.Symbol | undefined, name: string) => {
+    const symbol = module
       ? canonical(checker.getExportsOfModule(module).find((entry) => entry.name === name))
       : undefined;
+    if (symbol)
+      for (const declaration of symbol.declarations ?? []) {
+        trustedDeclaration(declaration.getSourceFile());
+        for (const signature of checker
+          .getTypeOfSymbolAtLocation(symbol, declaration)
+          .getCallSignatures()) {
+          const implementation = signature.getDeclaration();
+          if (implementation) trustedDeclaration(implementation.getSourceFile());
+        }
+      }
+    return symbol;
+  };
   const producerModule = moduleSymbol(boundary.module);
   const capabilities = new Map<ts.Symbol, "auth-factory" | "auth-config" | "direct-call">();
   for (const name of boundary.exports) {
@@ -693,11 +741,105 @@ export function excludedConfigViolations(
       return;
     }
     if (tree.isDeclarationFile) return;
+    const pathLoaders = new Set<ts.Symbol>();
+    const collectLoaders = (node: ts.Node) => {
+      if (
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        node.initializer &&
+        ts.isCallExpression(node.initializer)
+      ) {
+        const factory = canonical(checker.getSymbolAtLocation(node.initializer.expression));
+        const binding = canonical(checker.getSymbolAtLocation(node.name));
+        if (factory && binding && loaderFactories.has(factory)) pathLoaders.add(binding);
+      }
+      ts.forEachChild(node, collectLoaders);
+    };
+    collectLoaders(tree);
+    const approvedNativeSite = (node: ts.Node) => {
+      if (
+        ts.isPropertyAccessExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "module" &&
+        node.name.text === "exports" &&
+        ts.isBinaryExpression(node.parent) &&
+        node.parent.left === node &&
+        node.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
+      )
+        return true;
+      if (!ts.isCallExpression(node)) return false;
+      const factory = canonical(checker.getSymbolAtLocation(node.expression));
+      return Boolean(
+        factory &&
+        loaderFactories.has(factory) &&
+        ts.isVariableDeclaration(node.parent) &&
+        node.parent.initializer === node &&
+        ts.isIdentifier(node.parent.name) &&
+        ts.isVariableDeclarationList(node.parent.parent) &&
+        node.parent.parent.flags & ts.NodeFlags.Const,
+      );
+    };
+    for (const failure of nativeLoaderReferenceViolations(program, tree, approvedNativeSite))
+      failures.add(failure);
     const visit = (node: ts.Node) => {
       if (ts.isIdentifier(node)) {
-        const symbol = canonical(checker.getSymbolAtLocation(node));
+        const symbol = canonical(referenceSymbol(checker, node));
         if (symbol && symbols.has(symbol))
           failures.add("excluded config references a capability symbol");
+        const parent = node.parent;
+        const key =
+          (ts.isPropertyAccessExpression(parent) && parent.name === node) ||
+          ((ts.isPropertyAssignment(parent) ||
+            ts.isPropertySignature(parent) ||
+            ts.isMethodSignature(parent)) &&
+            parent.name === node);
+        const literalCall =
+          ts.isCallExpression(parent) &&
+          parent.expression === node &&
+          parent.arguments.length === 1 &&
+          parent.arguments[0] &&
+          ts.isStringLiteralLike(parent.arguments[0]);
+        const exportsWrite =
+          node.text === "module" &&
+          ts.isPropertyAccessExpression(parent) &&
+          parent.expression === node &&
+          parent.name.text === "exports" &&
+          ts.isBinaryExpression(parent.parent) &&
+          parent.parent.left === parent &&
+          parent.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken;
+        if (
+          !key &&
+          ["module", "require", "globalThis", "global"].includes(node.text) &&
+          !exportsWrite &&
+          !(node.text === "require" && literalCall)
+        )
+          failures.add("excluded config references a forbidden loader global");
+        if (symbol && loaderFactories.has(symbol)) {
+          const definition = ts.isImportSpecifier(parent);
+          const call =
+            ts.isCallExpression(parent) &&
+            parent.expression === node &&
+            ts.isVariableDeclaration(parent.parent) &&
+            parent.parent.initializer === parent &&
+            ts.isIdentifier(parent.parent.name) &&
+            ts.isVariableDeclarationList(parent.parent.parent) &&
+            Boolean(parent.parent.parent.flags & ts.NodeFlags.Const);
+          if (!definition && !call) failures.add("excluded config aliases a loader factory");
+        }
+        if (symbol && pathLoaders.has(symbol)) {
+          const definition = ts.isVariableDeclaration(parent) && parent.name === node;
+          const resolution =
+            ts.isPropertyAccessExpression(parent) &&
+            parent.expression === node &&
+            parent.name.text === "resolve" &&
+            ts.isCallExpression(parent.parent) &&
+            parent.parent.expression === parent &&
+            parent.parent.arguments.length === 1 &&
+            parent.parent.arguments[0] &&
+            ts.isStringLiteralLike(parent.parent.arguments[0]);
+          if (!definition && !resolution)
+            failures.add("excluded config aliases or executes a path-only loader");
+        }
       }
       const specifier =
         ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly
@@ -711,9 +853,25 @@ export function excludedConfigViolations(
         if (!ts.isStringLiteralLike(specifier))
           failures.add("unresolved dynamic dependency in excluded config");
         else {
-          const dependency = checker.getSymbolAtLocation(specifier);
+          const dependency =
+            checker.getSymbolAtLocation(specifier) ??
+            checker
+              .getAmbientModules()
+              .find((entry) => entry.name === JSON.stringify(specifier.text));
           const targets =
             dependency?.declarations?.map((declaration) => declaration.getSourceFile()) ?? [];
+          if (!targets.length) {
+            const resolved = resolvedModule(specifier.text, tree.fileName)?.resolvedFileName;
+            const source = resolved ? program.getSourceFile(resolved) : undefined;
+            const virtualPath = modulePath(specifier, tree.fileName);
+            if (source) targets.push(source);
+            else if (virtualPath)
+              for (const candidate of program.getSourceFiles()) {
+                const path = resolve(candidate.fileName).replace(/\.[cm]?[jt]sx?$/, "");
+                if (path === virtualPath || path === virtualPath + "/index")
+                  targets.push(candidate);
+              }
+          }
           if (!targets.length) failures.add("unresolved dependency in excluded config");
           for (const target of targets) scan(target);
         }
@@ -728,7 +886,17 @@ export function excludedConfigViolations(
       // may not execute a module from an excluded configuration.
       if (ts.isCallExpression(node)) {
         const signature = checker.getResolvedSignature(node)?.getDeclaration();
-        if (signature && loaderSignatures.has(signature))
+        if (
+          signature &&
+          loaderSignatures.has(signature) &&
+          !(
+            ts.isIdentifier(node.expression) &&
+            node.expression.text === "require" &&
+            node.arguments.length === 1 &&
+            node.arguments[0] &&
+            ts.isStringLiteralLike(node.arguments[0])
+          )
+        )
           failures.add("excluded config executes a module loader");
         const callee = canonical(checker.getSymbolAtLocation(node.expression));
         if (

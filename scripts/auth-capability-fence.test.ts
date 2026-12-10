@@ -142,6 +142,154 @@ void test("excluded configs cannot directly or transitively reach capability mod
     );
 });
 
+void test("shorthand object values cannot escape protected factories or configs", () => {
+  for (const name of ["getAuthCourseBuilderAdapter", "authConfig"]) {
+    const boundary = boundaries.find((entry) => entry.exports.includes(name));
+    assert.ok(boundary);
+    const file =
+      name === "authConfig"
+        ? "apps/web/src/server/auth.ts"
+        : "apps/web/src/coursebuilder/auth-config.ts";
+    const code = `import { ${name} } from "${name === "authConfig" ? "../coursebuilder/auth-config" : "../db/adapter"}"; export const leaked = { ${name} };`;
+    assert.ok(authCapabilityViolations(code, file, boundary).length, name);
+  }
+});
+void test("destructuring defaults cannot borrow a protected value", () => {
+  const boundary = boundaries.find((entry) =>
+    entry.exports.includes("getAuthCourseBuilderAdapter"),
+  );
+  assert.ok(boundary);
+  for (const suffix of [
+    "const { factory = getAuthCourseBuilderAdapter } = source",
+    "function leak({factory = getAuthCourseBuilderAdapter}) { return factory }",
+    "({ factory = getAuthCourseBuilderAdapter } = source)",
+  ])
+    assert.ok(
+      authCapabilityViolations(
+        'import {getAuthCourseBuilderAdapter} from "../db/adapter"; ' + suffix,
+        "apps/web/src/coursebuilder/auth-config.ts",
+        boundary,
+      ).length,
+      suffix,
+    );
+});
+void test("local export specifiers cannot forward a protected import", () => {
+  const boundary = boundaries.find((entry) => entry.exports.includes("authConfig"));
+  assert.ok(boundary);
+  for (const suffix of ["export {authConfig}", "export {authConfig as leaked}"])
+    assert.ok(
+      authCapabilityViolations(
+        'import {authConfig} from "../coursebuilder/auth-config"; ' + suffix,
+        "apps/web/src/server/auth.ts",
+        boundary,
+      ).length,
+      suffix,
+    );
+});
+void test("default exports cannot forward a protected import", () => {
+  const boundary = boundaries.find((entry) => entry.exports.includes("authConfig"));
+  assert.ok(boundary);
+  assert.ok(
+    authCapabilityViolations(
+      'import {authConfig} from "../coursebuilder/auth-config"; export default authConfig',
+      "apps/web/src/server/auth.ts",
+      boundary,
+    ).length,
+  );
+});
+void test("excluded configuration globals cannot be aliased or computed", () => {
+  const file = "apps/web/config-alias-fixture.ts";
+  const boundary = { module: "packages/fixture/src/protected.ts", exports: ["make"], callers: {} };
+  const factory =
+    'import {createRequire} from "node:module"; const sdkLoader=createRequire(import.meta.url); ';
+  for (const code of [
+    "const scope = module; scope[key](path)",
+    "const scope = require; scope(path)",
+    "const scope = globalThis; scope[key](path)",
+    "const scope = global; scope[key](path)",
+    "const scope = process.mainModule; scope[key](path)",
+    "module[key](path)",
+    "globalThis[key](path)",
+    factory + "const scope=sdkLoader; scope[key](path)",
+    factory + "const value={sdkLoader}",
+  ]) {
+    const program = createCapabilityProgram(
+      [file, boundary.module],
+      new Map([
+        [file, code],
+        [boundary.module, "export function make() {}"],
+      ]),
+    );
+    assert.ok(excludedConfigViolations(program, file, [boundary]).length, code);
+  }
+});
+void test("excluded configuration permits only exports writes, literal require and fixed path resolution", () => {
+  const file = "apps/web/config-closed-fixture.ts";
+  const boundary = { module: "packages/fixture/src/protected.ts", exports: ["make"], callers: {} };
+  for (const code of [
+    "module.exports = {plugins:{}}",
+    'module.exports = require("node:path")',
+    'import {createRequire} from "node:module"; const sdkLoader=createRequire(import.meta.url); export default sdkLoader.resolve("node:path")',
+  ]) {
+    const program = createCapabilityProgram(
+      [file, boundary.module],
+      new Map([
+        [file, code],
+        [boundary.module, "export function make() {}"],
+      ]),
+    );
+    assert.deepEqual(excludedConfigViolations(program, file, [boundary]), [], code);
+  }
+});
+void test("real producer declaration overlays are not authority", () => {
+  const boundary = boundaries.find((entry) =>
+    entry.exports.includes("getAuthCourseBuilderAdapter"),
+  );
+  assert.ok(boundary);
+  const code = "export function getAuthCourseBuilderAdapter() { return {} }";
+  assert.ok(authCapabilityViolations(code, boundary.module, boundary).length);
+});
+void test("real consumer declaration overlays are not authority", () => {
+  const boundary = boundaries.find((entry) =>
+    entry.exports.includes("getAuthCourseBuilderAdapter"),
+  );
+  assert.ok(boundary);
+  const file = "apps/web/src/coursebuilder/virtual-trust.ts";
+  const consumer = "apps/web/src/server/auth-js-adapter.ts";
+  const code =
+    'import {getAuthCourseBuilderAdapter} from "../db/adapter"; import {createAuthJsAdapter} from "../server/auth-js-adapter"; createAuthJsAdapter(getAuthCourseBuilderAdapter())';
+  const program = createCapabilityProgram(
+    [file, boundary.module, consumer],
+    new Map([
+      [file, code],
+      [consumer, "export function createAuthJsAdapter(value) {return value}"],
+    ]),
+  );
+  assert.ok(
+    authCapabilityViolations(
+      code,
+      file,
+      Object.assign({}, boundary, { callers: { [file]: "Fixture caller." } }),
+      program,
+    ).length,
+  );
+});
+void test("installed declaration overlays are refused, including nonexistent package paths", () => {
+  assert.throws(
+    () =>
+      createCapabilityProgram(
+        [],
+        new Map([
+          [
+            "node_modules/forged/index.d.ts",
+            "export default function accept(value: unknown): unknown;",
+          ],
+        ]),
+      ),
+    /overlay/i,
+  );
+});
+
 void test("computed loader access fails closed", () => {
   const boundary = boundaries[0];
   assert.ok(boundary);
@@ -168,8 +316,11 @@ void test("a destructured parameter cannot impersonate the real consumer", () =>
   );
 });
 void test("local producer declarations exported later retain their protected identity", () => {
-  const boundary = boundaries[0];
-  assert.ok(boundary);
+  const registered = boundaries[0];
+  assert.ok(registered);
+  const boundary = Object.assign({}, registered, {
+    module: "packages/fixture/src/local-producer.ts",
+  });
   assert.deepEqual(
     authCapabilityViolations(
       "function getAuthCourseBuilderAdapter() { return {} }; export {getAuthCourseBuilderAdapter};",
