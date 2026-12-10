@@ -21,11 +21,20 @@ import {
   deadlineTimeout,
   primaryKeyBatches,
   PRIMARY_KEY_BATCH_SIZE,
+  isReadBudgetError,
   type Db,
 } from "./erasure-cb-store";
 import { sequence } from "./erasure-cb-sequence";
 import { refuse } from "./erasure-cb-evidence";
 import { extractEmails } from "./erasure-cb-email";
+import {
+  readAccess,
+  invalidateReadAccess,
+  afterKey,
+  pageSql,
+  READ_PAGE_SIZE,
+} from "./erasure-cb-page";
+import { errorCode } from "./erasure-cb-evidence";
 
 export type Hit = {
   hmac: string;
@@ -56,29 +65,102 @@ export async function walk(input: {
   lock?: boolean;
   deadlineAt?: number;
   decodeBinary?: boolean;
-  page: (rows: Row[]) => Promise<void>;
+  page: (rows: Row[]) => Promise<void | false>;
 }) {
-  const keys = primary(input.columns, input.table);
-  if (!keys.length) refuse("TABLE_PRIMARY_KEY_MISSING");
-  const selected = [...new Set([...keys, ...input.select])];
+  const declaredKeys = primary(input.columns, input.table);
+  if (!declaredKeys.length) refuse("TABLE_PRIMARY_KEY_MISSING");
+  let access = await readAccess(
+    input.db,
+    input.table,
+    declaredKeys,
+    input.filter,
+    input.deadlineAt,
+  );
+  if (
+    input.decodeBinary &&
+    access.order.some((key) =>
+      input.columns.some(
+        (column) =>
+          column.table === input.table &&
+          column.column === key &&
+          binaryType(column) &&
+          !column.primary,
+      ),
+    )
+  )
+    access = {
+      index: "PRIMARY",
+      primary: access.primary,
+      order: access.primary,
+      windowed: input.filter !== undefined,
+    };
+  const keys = access.primary;
+  const pageColumns = keys.map((key) => {
+    const foundColumn = input.columns.find(
+      (column) => column.table === input.table && column.column === key && column.primary,
+    );
+    if (!foundColumn) refuse("PRIMARY_INDEX_LAYOUT_DRIFT");
+    return foundColumn;
+  });
+  const selected = [...new Set([...keys, ...access.order, ...input.select])];
   const next = async (cursor: Cell[] | null): Promise<void> => {
-    const where = [input.filter ?? "1=1"];
-    const values = [...(input.values ?? [])];
-    if (cursor) {
-      where.push(`(${keys.map(identifier).join(",")}) > (${keys.map(() => "?").join(",")})`);
-      values.push(...cursor);
+    const boundary = afterKey(access.order, cursor);
+    const where = [boundary.where];
+    const values = [...boundary.values];
+    let window: Row[] | undefined;
+    if (access.windowed) {
+      // Find at most one physical PK window before applying a sparse/unindexed filter.
+      window = await queryRows(
+        input.db,
+        pageSql({
+          table: input.table,
+          select: keys.map(identifier),
+          order: keys,
+          index: "PRIMARY",
+          where: boundary.where,
+        }),
+        boundary.values,
+        deadlineTimeout(input.deadlineAt, "TRANSACTION_READ_BUDGET_EXCEEDED"),
+        `walk.${input.table}.window`,
+      );
+      if (!window.length) return;
+      const batches = primaryKeyBatches(pageColumns, input.table, window);
+      where.length = 0;
+      values.length = 0;
+      where.push("(" + batches.map((batch) => batch.where).join(" OR ") + ")");
+      values.push(...batches.flatMap((batch) => batch.values));
+    }
+    if (input.filter) {
+      where.push(input.filter);
+      values.push(...(input.values ?? []));
     }
     const rows = await queryRows(
       input.db,
-      `SELECT ${selected.map((name) => (input.decodeBinary && input.columns.some((c) => c.table === input.table && c.column === name && binaryType(c) && !c.primary) ? `CONVERT(${identifier(name)} USING utf8mb4) AS ${identifier(name)}` : identifier(name))).join(",")} FROM ${identifier(input.table)} WHERE ${where.join(" AND ")} ORDER BY ${keys.map(identifier).join(",")} LIMIT 250${input.lock ? " FOR UPDATE" : ""}`,
+      pageSql({
+        table: input.table,
+        select: selected.map((name) =>
+          input.decodeBinary &&
+          input.columns.some(
+            (c) => c.table === input.table && c.column === name && binaryType(c) && !c.primary,
+          )
+            ? `CONVERT(${identifier(name)} USING utf8mb4) AS ${identifier(name)}`
+            : identifier(name),
+        ),
+        order: access.order,
+        index: access.index,
+        where: where.join(" AND "),
+        ...(input.lock ? { lock: true } : {}),
+      }),
       values,
       deadlineTimeout(input.deadlineAt, "TRANSACTION_READ_BUDGET_EXCEEDED"),
+      `walk.${input.table}.${access.windowed ? "window_filter" : "index_page"}`,
     );
-    await input.page(rows);
-    if (rows.length === 250) {
-      const last = rows.at(-1);
+    if ((await input.page(rows)) === false) return;
+    const progress = window ?? rows;
+    if (progress.length === READ_PAGE_SIZE) {
+      const last = progress.at(-1);
       if (!last) refuse("PAGE_CURSOR_MISSING");
-      return next(keys.map((k) => last[k] ?? null));
+      return next(access.order.map((k) => last[k] ?? null));
     }
   };
   await next(null);
@@ -113,6 +195,7 @@ export async function discover(
     expectedCandidateSha?: string;
     requiredHashes?: string[];
     requiredSubjects?: { id: string; hmac: string }[];
+    onReadTimeout?: (error: unknown) => Promise<void>;
   } = {},
 ): Promise<Discovery> {
   columns = columns.filter((column) => isOwnedTable(column.table));
@@ -231,61 +314,74 @@ export async function discover(
     }
   for (const [id, owners] of options.references ?? [])
     for (const hmac of owners) if (matchedHashes.has(hmac)) reference(id, hmac);
-  // Bootstrap retained provider/local financial references with bounded, candidate-key reads.
-  const relation = async (
-    table: string,
-    column: string,
-    values: string[],
-    owners: (row: Row) => Set<string>,
-  ) => {
-    if (!columns.some((c) => c.table === table && c.column === column)) return;
-    const chunks = Array.from({ length: Math.ceil(values.length / 100) }, (_, i) =>
-      values.slice(i * 100, (i + 1) * 100),
+  try {
+    // Bootstrap retained provider/local financial references with bounded, candidate-key reads.
+    const relation = async (
+      table: string,
+      column: string,
+      values: string[],
+      owners: (row: Row) => Set<string>,
+    ) => {
+      if (!columns.some((c) => c.table === table && c.column === column)) return;
+      const chunks = Array.from({ length: Math.ceil(values.length / 100) }, (_, i) =>
+        values.slice(i * 100, (i + 1) * 100),
+      );
+      await sequence(chunks, async (chunk) =>
+        walk({
+          db,
+          table,
+          columns,
+          select: columns.filter((c) => c.table === table && textType(c)).map((c) => c.column),
+          filter: identifier(column) + " IN (" + chunk.map(() => "?").join(",") + ")",
+          values: chunk,
+          page: async (rows) => {
+            for (const row of rows)
+              for (const hmac of owners(row)) {
+                reference(row["id"], hmac);
+                reference(row["identifier"], hmac);
+              }
+          },
+        }),
+      );
+    };
+    await relation("egghead_MerchantCustomer", "userId", [...result.matches.keys()], (row) => {
+      const match =
+        typeof row["userId"] === "string" ? result.matches.get(row["userId"]) : undefined;
+      return new Set(match ? [match.hmac] : []);
+    });
+    const ownedReferences = () => [...references.keys()];
+    await relation("egghead_MerchantCharge", "userId", [...result.matches.keys()], (row) =>
+      typeof row["userId"] === "string"
+        ? (references.get(row["userId"]) ?? new Set<string>())
+        : new Set<string>(),
     );
-    await sequence(chunks, async (chunk) =>
-      walk({
-        db,
-        table,
-        columns,
-        select: columns.filter((c) => c.table === table && textType(c)).map((c) => c.column),
-        filter: identifier(column) + " IN (" + chunk.map(() => "?").join(",") + ")",
-        values: chunk,
-        page: async (rows) => {
-          for (const row of rows)
-            for (const hmac of owners(row)) {
-              reference(row["id"], hmac);
-              reference(row["identifier"], hmac);
-            }
-        },
-      }),
+    await relation("egghead_MerchantSubscription", "merchantCustomerId", ownedReferences(), (row) =>
+      typeof row["merchantCustomerId"] === "string"
+        ? (references.get(row["merchantCustomerId"]) ?? new Set<string>())
+        : new Set<string>(),
     );
-  };
-  await relation("egghead_MerchantCustomer", "userId", [...result.matches.keys()], (row) => {
-    const match = typeof row["userId"] === "string" ? result.matches.get(row["userId"]) : undefined;
-    return new Set(match ? [match.hmac] : []);
-  });
-  const ownedReferences = () => [...references.keys()];
-  await relation("egghead_MerchantCharge", "userId", [...result.matches.keys()], (row) =>
-    typeof row["userId"] === "string"
-      ? (references.get(row["userId"]) ?? new Set<string>())
-      : new Set<string>(),
-  );
-  await relation("egghead_MerchantSubscription", "merchantCustomerId", ownedReferences(), (row) =>
-    typeof row["merchantCustomerId"] === "string"
-      ? (references.get(row["merchantCustomerId"]) ?? new Set<string>())
-      : new Set<string>(),
-  );
-  // This ledger defines the erased identities: broad payload discovery must not
-  // treat its own suppression hashes as copied identity data. Read tombstones above.
-  await sequence(
-    [...new Set(columns.map((c) => c.table))]
-      .filter((t) => t !== "egghead_ErasureSuppression")
-      .toSorted(),
-    (table) => scan(table, false),
-  );
+    // This ledger defines the erased identities: broad payload discovery must not
+    // treat its own suppression hashes as copied identity data. Read tombstones above.
+    await sequence(
+      [...new Set(columns.map((c) => c.table))]
+        .filter((t) => t !== "egghead_ErasureSuppression")
+        .toSorted(),
+      (table) => scan(table, false),
+    );
+  } catch (error) {
+    if (!isReadBudgetError(error) || !options.onReadTimeout) throw error;
+    // Incomplete broad discovery cannot prove any candidate unaffected. Hold every
+    // established identity rather than treating an unread page as absence.
+    const reason = "DISCOVERY_READ_BUDGET_EXCEEDED:" + errorCode(error);
+    result.blockers.push(reason);
+    for (const id of result.matches.keys())
+      result.userBlockers.set(id, [...(result.userBlockers.get(id) ?? []), reason]);
+    await options.onReadTimeout(error);
+  }
   return result;
 }
 export async function schemaSql(db: Db, columns: Column[]) {
+  invalidateReadAccess(db);
   const parts: string[] = [];
   await sequence([...new Set(columns.map((c) => c.table))].toSorted(), async (table) => {
     const row = (await queryRows(db, `SHOW CREATE TABLE ${identifier(table)}`))[0];

@@ -7,6 +7,13 @@ export class ErasureError extends Error {
     this.name = "ErasureError";
   }
 }
+// Only schema/query names reach this error. Never attach SQL, parameters or driver causes.
+export class ReadTimeoutError extends ErasureError {
+  constructor(readonly queryName: string) {
+    if (!/^[A-Za-z0-9_.-]{1,160}$/.test(queryName)) throw new Error("unsafe query name");
+    super("DB_READ_TIMEOUT:" + queryName);
+  }
+}
 export function refuse(code: string): never {
   throw new ErasureError(code);
 }
