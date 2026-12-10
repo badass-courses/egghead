@@ -478,6 +478,113 @@ void test("bounded pages use actual live indexes and visit composite and empty-f
       values: ["x", "x"],
     });
   }));
+void test("composite keysets replace a forty-thousand-row tuple scan with a true primary range", async () =>
+  fixture(async (f) => {
+    await sequence(
+      Array.from({ length: 40 }, (_, batch) => batch),
+      async (batch) => {
+        const values = Array.from({ length: 1000 }, (_, index) => batch * 1000 + index);
+        await f.db.query(
+          "INSERT INTO egghead_ResourceProgress(userId,resourceId,fields) VALUES " +
+            values.map(() => "(?,?,'{}')").join(","),
+          values.flatMap((value) => [
+            "scan_" + String(Math.floor(value / 400)).padStart(4, "0"),
+            "resource_" + String(value).padStart(6, "0"),
+          ]),
+        );
+      },
+    );
+    await f.db.query(
+      "INSERT INTO egghead_ContentResourceResource(resourceOfId,resourceId) SELECT userId,resourceId FROM egghead_ResourceProgress",
+    );
+    await sequence(
+      [
+        {
+          table: "egghead_ResourceProgress",
+          keys: ["userId", "resourceId"],
+          select: ["userId", "resourceId", "fields", "organizationId", "organizationMembershipId"],
+        },
+        {
+          table: "egghead_ContentResourceResource",
+          keys: ["resourceOfId", "resourceId"],
+          select: ["resourceOfId", "resourceId", "metadata", "organizationId"],
+        },
+      ],
+      async ({ table, keys, select }) => {
+        const cursor = ["scan_0075", "resource_030100"];
+        const oldSql =
+          "SELECT " +
+          select.map(identifier).join(",") +
+          " FROM " +
+          identifier(table) +
+          " WHERE 1=1 AND (" +
+          keys.map(identifier).join(",") +
+          ") > (?,?) ORDER BY " +
+          keys.map(identifier).join(",") +
+          " LIMIT 250";
+        const oldPlan = await queryRows(f.db, "EXPLAIN " + oldSql, cursor);
+        // Red control: the old production shape scans PRIMARY, rather than seeking a range.
+        assert.equal(oldPlan[0]?.["key"], "PRIMARY");
+        assert.equal(oldPlan[0]?.["type"], "index");
+        const boundary = afterKey(keys, cursor);
+        const sql = pageSql({
+          table,
+          select: select.map(identifier),
+          index: "PRIMARY",
+          order: keys,
+          where: "1=1 AND " + boundary.where,
+        });
+        const plan = await queryRows(f.db, "EXPLAIN " + sql, boundary.values);
+        assert.equal(plan[0]?.["type"], "range");
+        assert.equal(plan[0]?.["key"], "PRIMARY");
+        assert.ok(Number(plan[0]?.["key_len"]) > 1000);
+        // Insights normalizes the original literal 1=1 to ?=?. It is not a hidden filter.
+        const parameterSql = pageSql({
+          table,
+          select: select.map(identifier),
+          index: "PRIMARY",
+          order: keys,
+          where: "? = ? AND " + boundary.where,
+        });
+        const constantPlan = await queryRows(f.db, "EXPLAIN " + parameterSql, [
+          1,
+          1,
+          ...boundary.values,
+        ]);
+        assert.equal(constantPlan[0]?.["type"], "range");
+        assert.equal(constantPlan[0]?.["key"], "PRIMARY");
+        const reads = async () =>
+          Number(
+            (await queryRows(f.db, "SHOW SESSION STATUS LIKE 'Handler_read_next'"))[0]?.["Value"],
+          );
+        const beforeOld = await reads();
+        const oldRows = await queryRows(f.db, oldSql, cursor);
+        const oldNext = (await reads()) - beforeOld;
+        const beforeNew = await reads();
+        const newRows = await queryRows(f.db, sql, boundary.values);
+        const newNext = (await reads()) - beforeNew;
+        assert.deepEqual(newRows, oldRows);
+        assert.equal(newRows.length, READ_PAGE_SIZE);
+        assert.ok(oldNext > 20_000, "red control must actually advance over the old prefix");
+        assert.ok(
+          newNext <= READ_PAGE_SIZE + 4,
+          "the replacement must seek, not merely claim PRIMARY while rescanning",
+        );
+        console.log(
+          JSON.stringify({
+            event: "keyset_range_probe",
+            table,
+            syntheticRows: 40_000,
+            oldAccess: oldPlan[0]?.["type"],
+            newAccess: plan[0]?.["type"],
+            oldHandlerNext: oldNext,
+            newHandlerNext: newNext,
+            constantTrueAccess: constantPlan[0]?.["type"],
+          }),
+        );
+      },
+    );
+  }));
 void test("bounded pages honor physical primary order and nullable secondary cursors", async () =>
   fixture(async (f) => {
     await f.db.query(
