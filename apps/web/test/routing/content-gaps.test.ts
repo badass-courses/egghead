@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { get as httpGet } from "node:http";
 import { describe, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -205,6 +206,37 @@ void test("only the pricing gap bypasses the generic trailing-slash redirect", (
   for (const source of ["/forever-other", "/nested/forever", "/forever/other", "/nested/path"]) {
     assert.equal(firstMatch(redirects, `${source}/`)?.destination, source);
   }
+});
+
+void test("case siblings of the pricing slash exemption keep ordinary slash normalization", () => {
+  for (const pathname of ["/FOREVER/", "/Forever/", "/fOrEvEr/"]) {
+    assert.equal(firstMatch(redirects, pathname), undefined);
+    const response = proxy(new NextRequest(`https://egghead.io${pathname}?page=2`));
+    assert.equal(response.status, 308);
+    assert.equal(
+      response.headers.get("location"),
+      `https://egghead.io${pathname.slice(0, -1)}?page=2`,
+    );
+    assert.equal(contentGapDestination(pathname), undefined);
+    assert.equal(contentGapDestination(pathname.slice(0, -1)), undefined);
+    for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+      assert.equal(
+        proxy(new NextRequest(`https://egghead.io${pathname}`, { method })).headers.get(
+          "x-middleware-next",
+        ),
+        "1",
+      );
+    }
+    assert.equal(
+      proxy(
+        new NextRequest(`https://egghead.io${pathname}`, {
+          headers: { "next-action": "synthetic" },
+        }),
+      ).headers.get("x-middleware-next"),
+      "1",
+    );
+  }
+  assert.equal(proxy(new NextRequest("https://egghead.io/forever/")).status, 307);
 });
 
 void test("map lookup does not decode or normalize unlisted boundary paths", () => {
@@ -601,6 +633,139 @@ if (graphProofBase) {
           return;
         }
         return follow(new URL(row.source, base), 3);
+      });
+    }
+  });
+}
+
+// Raw HTTP preserves the request target: WHATWG URL construction would erase
+// dot segments or backslashes before Next could exercise its own normalization.
+const rawHttpProofBase = process.env["EGGHEAD_REDIRECT_RAW_HTTP_BASE"];
+if (rawHttpProofBase) {
+  const base = new URL(rawHttpProofBase);
+  assert.equal(base.protocol, "http:");
+  assert.equal(base.hostname, "127.0.0.1", "raw proof must target the owned loopback server");
+  async function rawRequest(path: string): Promise<{
+    status: number;
+    location: string | undefined;
+    streamed404: boolean;
+  }> {
+    return new Promise((resolve, reject) => {
+      const request = httpGet(
+        {
+          hostname: base.hostname,
+          port: base.port,
+          path,
+          headers: { "User-Agent": "Egghead-Desk-Redirect-Proof/1.0 (+https://egghead.io)" },
+        },
+        (response) => {
+          let body = "";
+          response.setEncoding("utf8");
+          response.on("data", (chunk: string) => {
+            body += chunk;
+          });
+          response.on("error", reject);
+          response.on("end", () =>
+            resolve({
+              status: response.statusCode ?? 0,
+              location: response.headers.location,
+              streamed404: body.includes("NEXT_HTTP_ERROR_FALLBACK;404"),
+            }),
+          );
+        },
+      );
+      request.setTimeout(45_000, () => request.destroy(new Error("raw HTTP proof timed out")));
+      request.on("error", reject);
+    });
+  }
+  const boundaryRows = [
+    {
+      source: "/FOREVER/",
+      category: "case variant",
+      paths: ["/FOREVER/", "/FOREVER"],
+      statuses: [308, 404],
+    },
+    {
+      source: "/Forever/",
+      category: "case variant",
+      paths: ["/Forever/", "/Forever"],
+      statuses: [308, 404],
+    },
+    {
+      source: "/unmapped-slash-control/",
+      category: "unmapped slash control",
+      paths: ["/unmapped-slash-control/", "/unmapped-slash-control"],
+      statuses: [308, 404],
+    },
+    { source: "/for%2Eever", category: "encoded dot", paths: ["/for%2Eever"], statuses: [404] },
+    {
+      source: "/%2e-not-a-gap",
+      category: "encoded dot",
+      paths: ["/%2e-not-a-gap"],
+      statuses: [404],
+    },
+    {
+      source: "/for\\ever",
+      category: "backslash",
+      paths: ["/for\\ever", "/for/ever"],
+      statuses: [308, 404],
+    },
+    { source: "/for%5Cever", category: "backslash", paths: ["/for%5Cever"], statuses: [404] },
+    {
+      source: "/api/auth/callback/github",
+      category: "auth callback",
+      paths: ["/api/auth/callback/github"],
+      statuses: [404],
+    },
+    {
+      source: "/api/auth/callback/github/",
+      category: "auth callback",
+      paths: ["/api/auth/callback/github/", "/api/auth/callback/github"],
+      statuses: [308, 404],
+    },
+  ];
+  void describe("owned HTTP boundary behavior", { concurrency: 1 }, () => {
+    for (const row of boundaryRows) {
+      void test(`raw HTTP ${row.category}: ${row.source}`, async (t) => {
+        const observed = [row.source];
+        const statuses: number[] = [];
+        async function follow(index: number): Promise<void> {
+          const path = row.paths[index];
+          assert.ok(path);
+          const response = await rawRequest(path);
+          statuses.push(response.status);
+          assert.equal(response.status, row.statuses[index], path);
+          const next = row.paths[index + 1];
+          if (next) {
+            assert.ok(response.location);
+            const target = new URL(response.location, base);
+            assert.ok(target.origin === base.origin || target.origin === EGGHEAD_ORIGIN);
+            assert.equal(target.pathname + target.search, next);
+            observed.push(next);
+            return follow(index + 1);
+          } else {
+            assert.equal(
+              response.location,
+              undefined,
+              "unmapped terminal must not redirect into the map",
+            );
+            assert.equal(response.streamed404, false, "expected an actual 404, not a streamed 200");
+          }
+        }
+        await follow(0);
+        assert.deepEqual(observed, row.paths);
+        assert.deepEqual(statuses, row.statuses);
+        t.diagnostic(
+          JSON.stringify({
+            runtimeBoundary: {
+              category: row.category,
+              source: row.source,
+              observed,
+              statuses,
+              hops: observed.length - 1,
+            },
+          }),
+        );
       });
     }
   });

@@ -11,12 +11,20 @@ export function proxy(request: NextRequest) {
   // Use Host, not a client-supplied X-Forwarded-Host. This must match the host
   // condition in next.config.ts; platform ingress must preserve Host.
   if (!isRailsHost(request)) {
-    const destination = contentGapDestination(request.nextUrl.pathname);
-    if (
-      destination &&
+    const pathname = request.nextUrl.pathname;
+    const publicRead =
       (request.method === "GET" || request.method === "HEAD") &&
-      !request.headers.has("next-action")
-    ) {
+      !request.headers.has("next-action");
+    // Next matches custom redirects case-insensitively, including the slash
+    // rule's pricing exemption. Only the exact lowercase path belongs to the
+    // map; its case siblings must retain ordinary slash stripping instead.
+    if (publicRead && pathname !== "/forever/" && pathname.toLowerCase() === "/forever/") {
+      const target = new URL(pathname.slice(0, -1), EGGHEAD_ORIGIN);
+      target.search = request.nextUrl.search;
+      return NextResponse.redirect(target, { status: 308, headers: PRIVATE_HEADERS });
+    }
+    const destination = contentGapDestination(pathname);
+    if (destination && publicRead) {
       // Drop old query strings rather than copying tokens or stale filters to
       // the fallback page. Never turn a POST/server action into a home redirect.
       return NextResponse.redirect(new URL(destination, EGGHEAD_ORIGIN), {
