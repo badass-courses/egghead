@@ -4,13 +4,13 @@ import { render } from "@react-email/components";
 import PostmarkProvider from "next-auth/providers/postmark";
 
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
-import { getCourseBuilderAdapter } from "../db/adapter";
+import { getAuthCourseBuilderAdapter } from "../db/adapter";
 import { getBetaAuthStorage, getLoginOnlyAuthStorage } from "../server/beta-auth-storage";
 import { isLoginOnlyCanary, requireConstrainedAuth } from "./login-only-canary";
 import { isLoginOnlySuppressed } from "../server/login-only-suppression";
 import { normalizeBetaAuthEmail } from "./beta-auth-email-identity";
 import { isAuthEnabled, isBetaAuthEnabled } from "./auth-capability";
-import { formatMagicSignInLink, sendEmail, sendSignInEmail } from "./email-delivery";
+import { formatMagicSignInLink, sendSignInEmail } from "./email-delivery";
 import { SELF_SIGN_IN_ALLOWANCE_MS, type SelfServiceAllowance } from "./erasure-self-service";
 import { bindSelfServiceVerification } from "./self-service-verification";
 
@@ -27,7 +27,7 @@ async function hasSignInIdentity(identifier: string, betaAuth: boolean) {
     return Boolean(await getLoginOnlyAuthStorage().getUserByEmail?.(identifier));
   }
   if (!betaAuth) {
-    const adapter = getCourseBuilderAdapter();
+    const adapter = getAuthCourseBuilderAdapter();
     const user =
       process.env["CREATE_USER_ON_LOGIN"] === "false"
         ? await adapter.getUserByEmail?.(identifier)
@@ -51,7 +51,7 @@ export function createPostmarkEmailProvider(
     const check = isLoginOnlyCanary()
       ? isLoginOnlySuppressed
       : betaAuth || authorization.kind === "strict"
-        ? runtimeSuppressionCheck("send")
+        ? runtimeSuppressionCheck("access")
         : async () => false;
     if (await check(identifier)) return;
     if (!(await hasSignInIdentity(identifier, betaAuth))) return;
@@ -67,8 +67,7 @@ export function createPostmarkEmailProvider(
       render(email),
       render(email, { plainText: true }),
     ]);
-    const deliverEmail = betaAuth || isLoginOnlyCanary() ? sendSignInEmail : sendEmail;
-    const result = await deliverEmail(
+    const result = await sendSignInEmail(
       { from, to: identifier, subject: EGGHEAD_SIGN_IN_SUBJECT, text: textBody, html: htmlBody },
       { apiKey, isSuppressed: check },
     );

@@ -1,5 +1,8 @@
 export type SuppressionCheck = (email: string) => Promise<boolean>;
-export type SuppressionPurpose = "import" | "send";
+/** Only explicitly requested account access may honour an account lift.
+ * Sends and imports retain the tombstone, irrespective of lift provenance.
+ */
+export type SuppressionPurpose = "access" | "import" | "send";
 
 const isStripChar = (code: number) => code === 0 || code === 32 || (code >= 9 && code <= 13);
 
@@ -68,7 +71,7 @@ export function createSuppressionCheck(input: {
       if (input.purpose === "send") {
         (input.warn ?? console.warn)("erasure_suppression_key_missing: send allowed");
       }
-      return input.purpose === "import";
+      return input.purpose !== "send";
     }
     if (cachedKey?.raw !== key) cachedKey = { raw: key, imported: importHmacKey(key) };
     return input.contains(await digestEmail(email, cachedKey.imported));

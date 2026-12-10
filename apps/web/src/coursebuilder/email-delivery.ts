@@ -68,7 +68,12 @@ export async function sendSignInEmail(email: OutboundEmail, options: SendEmailOp
   if (isBetaAuthEnabled() && !isEmailDeliveryEnabled(getEnv("SEND_EMAILS"))) {
     return { status: "disabled" } as const;
   }
-  return deliverEmail(email, options);
+  // The sole provider caller may supply its nonce-bound self-service capability.
+  // Generic mail never receives this requested-link permission boundary.
+  return deliverEmail(email, {
+    ...options,
+    isSuppressed: options.isSuppressed ?? runtimeSuppressionCheck("access"),
+  });
 }
 
 async function deliverEmail(

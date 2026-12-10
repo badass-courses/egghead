@@ -7,7 +7,7 @@ import { AUTH_QUERY_FINGERPRINTS } from "../db/auth-query-fingerprints";
 // The canary's separate auth pool pins production connections to @primary.
 // Never consult the content pool or cache an absence across requests.
 const check = createSuppressionCheck({
-  purpose: "send",
+  purpose: "access",
   key: () => process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
   contains: async (hmac) => {
     // Match Drizzle's text-protocol binding: mysql2 binary execute encodes

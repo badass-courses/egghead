@@ -14,6 +14,7 @@ type CourseBuilderAuthAdapter = ReturnType<typeof mySqlDrizzleAdapter>;
 type EggheadDatabase = MySql2Database<typeof schema>;
 
 let adapter: CourseBuilderAuthAdapter | null = null;
+let contentAdapterRaw: CourseBuilderAuthAdapter | undefined;
 let database: EggheadDatabase | null = null;
 const blockRegistration = () => process.env["EGGHEAD_ERASURE_BLOCK_REGISTRATION"] === "true";
 
@@ -27,9 +28,11 @@ export function getEggheadDatabase() {
   return database;
 }
 
-function createGuardedAdapter(targetDatabase: EggheadDatabase) {
-  const unguarded = mySqlDrizzleAdapter(targetDatabase, mysqlTable);
-  const check = runtimeSuppressionCheck("send");
+function createGuardedAdapter(
+  unguarded: CourseBuilderAuthAdapter,
+  purpose: "access" | "send" = "send",
+) {
+  const check = runtimeSuppressionCheck(purpose);
   const createToken = unguarded.createVerificationToken?.bind(unguarded);
   if (!createToken) throw new Error("Erasure mail guard requires the verification token adapter");
   return {
@@ -53,7 +56,8 @@ function createGuardedAdapter(targetDatabase: EggheadDatabase) {
 }
 
 export function getCourseBuilderAdapter() {
-  adapter ??= createGuardedAdapter(getEggheadDatabase());
+  contentAdapterRaw ??= mySqlDrizzleAdapter(getEggheadDatabase(), mysqlTable);
+  adapter ??= createGuardedAdapter(contentAdapterRaw);
   return adapter;
 }
 
@@ -61,7 +65,11 @@ let authAdapter: CourseBuilderAuthAdapter | undefined;
 
 /** Only opted-in constrained auth facades receive this separately guarded writer. */
 export function getAuthCourseBuilderAdapter() {
-  if (!isConstrainedAuthEnabled()) return getCourseBuilderAdapter();
-  authAdapter ??= createGuardedAdapter(drizzle(getAuthMysqlPool(), { mode: "default", schema }));
+  if (!authAdapter) {
+    const raw = isConstrainedAuthEnabled()
+      ? mySqlDrizzleAdapter(drizzle(getAuthMysqlPool(), { mode: "default", schema }), mysqlTable)
+      : (contentAdapterRaw ??= mySqlDrizzleAdapter(getEggheadDatabase(), mysqlTable));
+    authAdapter = createGuardedAdapter(raw, "access");
+  }
   return authAdapter;
 }
