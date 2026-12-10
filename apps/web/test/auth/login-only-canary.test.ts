@@ -45,6 +45,7 @@ const fixture = vi.hoisted(() => ({
   onDeferredUserRead: () => {},
   stallDeferredUserRead: false,
   foregroundReadGate: Promise.resolve(),
+  requestReadGate: Promise.resolve(),
 }));
 vi.mock("node:timers/promises", async (importOriginal) => ({
   ...(await importOriginal<typeof import("node:timers/promises")>()),
@@ -93,6 +94,7 @@ vi.mock("mysql2/promise", () => ({
         const deferredPool = options.connectionLimit === 2;
         fixture.sql.push({ sql, values, reader, deferredPool });
         if (values[0] === "delayed-phase-probe") await fixture.foregroundReadGate;
+        if (!deferredPool) await fixture.requestReadGate;
         if (fixture.stallDeferredUserRead && sql.includes("from `egghead_User`")) {
           const { isLoginOnlyDeferredExecution } =
             await import("../../src/coursebuilder/login-only-deferred-work");
@@ -235,6 +237,7 @@ beforeEach(async () => {
   fixture.onDeferredUserRead = () => {};
   fixture.stallDeferredUserRead = false;
   fixture.foregroundReadGate = Promise.resolve();
+  fixture.requestReadGate = Promise.resolve();
   sent.length = 0;
   logs.length = 0;
   providerFails = false;
@@ -1049,6 +1052,113 @@ it("queued deadlines alarm and release waiters while both workers stay stalled",
   await Promise.all(active);
   expect(queue.getLoginOnlyDeferredWorkStats()).toEqual({ active: 0, queued: 0, dropped: 1 });
 });
+
+it.each(["public", "own-form"])(
+  "%s: foreground time consumes the stored application-entry deadline, not a fresh enqueue budget",
+  async (surface) => {
+    const queue = await import("../../src/coursebuilder/login-only-deferred-queue");
+    const db = await import("../../src/db/auth-database");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    // Nonzero origin catches implementations that accidentally store zero.
+    await vi.advanceTimersByTimeAsync(10_000);
+    const enteredAt = performance.now();
+    let release = fixture.onTokenInsert;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const active = Array.from({ length: 2 }, () =>
+      queue.runBoundedLoginOnlyDeferredWork(() => held),
+    );
+    const original = db.getAuthMysqlPool;
+    let reached = fixture.onTokenInsert;
+    const reading = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    vi.spyOn(db, "getAuthMysqlPool").mockImplementation((purpose = "request") => {
+      const client = original(purpose);
+      if (purpose === "request") reached();
+      return client;
+    });
+    let releaseRead = fixture.onTokenInsert;
+    fixture.requestReadGate = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    const floor = await import("../../src/coursebuilder/login-only-response-floor");
+    const admit = floor.admitLoginOnlyRequest;
+    let foregroundDone = fixture.onTokenInsert;
+    const foregroundComplete = new Promise<void>((resolve) => {
+      foregroundDone = resolve;
+    });
+    vi.spyOn(floor, "admitLoginOnlyRequest").mockImplementation(() => {
+      const complete = admit();
+      return complete
+        ? () => {
+            foregroundDone();
+            return complete();
+          }
+        : null;
+    });
+    let background: Promise<void> | undefined;
+    try {
+      // Real route/action entry and coordinator. Hold the first native-transport
+      // read for 120 seconds; observe completion before advancing the bucket.
+      // Barriers let real crypto settle without assuming timer/microtask order.
+      const response = surface === "public" ? signIn(MEMBER, false) : ownForm(MEMBER, false);
+      await reading;
+      expect(performance.now()).toBe(enteredAt);
+      const foregroundMs = 120_000;
+      const bucketMs =
+        Math.ceil(foregroundMs / LOGIN_ONLY_RESPONSE_FLOOR_MS) * LOGIN_ONLY_RESPONSE_FLOOR_MS;
+      await vi.advanceTimersByTimeAsync(foregroundMs);
+      releaseRead();
+      await foregroundComplete;
+      await vi.advanceTimersByTimeAsync(bucketMs - foregroundMs);
+      await response;
+      expect(performance.now()).toBe(enteredAt + bucketMs);
+      expect(fixture.sql).toHaveLength(6);
+      expect(
+        fixture.sql.every(({ sql, deferredPool }) => sql.startsWith("select ") && !deferredPool),
+      ).toBe(true);
+      expect(fixture.tokens.size).toBe(0);
+      expect(queue.getLoginOnlyDeferredWorkStats()).toEqual({ active: 2, queued: 0, dropped: 0 });
+      // Include a separate post-ack dispatch delay: entry, ack, and enqueue
+      // are distinct clocks. Neither later timestamp may reset the budget.
+      await vi.advanceTimersByTimeAsync(3_000);
+      const enqueuedAt = performance.now();
+      const entryDeadline =
+        enteredAt +
+        queue.LOGIN_ONLY_MAX_DURATION_SECONDS * 1000 -
+        queue.LOGIN_ONLY_PIPELINE_RESERVE_MS -
+        queue.LOGIN_ONLY_LIFETIME_MARGIN_MS;
+      expect(entryDeadline).toBeLessThan(enqueuedAt + queue.LOGIN_ONLY_DEFERRED_MAX_WAIT_MS);
+      fixture.dbDelayMs = 0;
+      background = flushAfter();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(queue.getLoginOnlyDeferredWorkStats()).toEqual({ active: 2, queued: 1, dropped: 0 });
+      await vi.advanceTimersByTimeAsync(entryDeadline - performance.now() - 1);
+      expect(queue.getLoginOnlyDeferredWorkStats()).toEqual({ active: 2, queued: 1, dropped: 0 });
+      expect(logs.filter(([line]) => line === queue.LOGIN_ONLY_DEFERRED_OVERFLOW)).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      await background;
+      expect(performance.now()).toBe(entryDeadline);
+      expect(queue.getLoginOnlyDeferredWorkStats()).toEqual({ active: 2, queued: 0, dropped: 1 });
+      expect(logs.filter(([line]) => line === queue.LOGIN_ONLY_DEFERRED_OVERFLOW)).toEqual([
+        [queue.LOGIN_ONLY_DEFERRED_OVERFLOW],
+      ]);
+      expect(fixture.sql).toHaveLength(6);
+      expect(fixture.tokens.size).toBe(0);
+      expect(sent).toHaveLength(0);
+      assertPrivateLogs();
+    } finally {
+      fixture.dbDelayMs = 0;
+      releaseRead();
+      release();
+      await Promise.all(active);
+      await background;
+    }
+    expect(queue.getLoginOnlyDeferredWorkStats()).toEqual({ active: 0, queued: 0, dropped: 1 });
+  },
+);
 
 it("late after entry refuses work without consuming the reserved pipeline lifetime", async () => {
   const life = await import("../../src/coursebuilder/login-only-deferred-work");
