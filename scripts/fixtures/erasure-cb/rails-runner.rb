@@ -31,7 +31,13 @@ class FixtureRelation
 end
 class FixtureModel
   DATA = JSON.parse(File.read(ENV.fetch('ERASURE_FIXTURE_MODELS', File.join(__dir__, 'rails-models.json'))))
-  def self.all; FixtureRelation.new(DATA.fetch(name)); end
+  def self.all
+    if ENV['ERASURE_FIXTURE_QUERY_MARKER']
+      File.write(ENV.fetch('ERASURE_FIXTURE_QUERY_MARKER'), 'query attempted')
+      raise 'fixture_query_forbidden'
+    end
+    FixtureRelation.new(DATA.fetch(name))
+  end
   def self.select(*fields); all.select(*fields); end
   def self.where(conditions); all.where(conditions); end
   def self.column_names; DATA.fetch(name).flat_map(&:keys).uniq; end

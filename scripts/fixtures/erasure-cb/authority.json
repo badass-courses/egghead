@@ -1,41 +1,41 @@
 {
-  "version": 2,
   "approval": "axiom-query:206687e2b5fa5fb55d84d79c37079579ff9bd2d33d7c0995db06dc43b36755bb",
   "receipt": {
-    "version": 2,
-    "policy": "completed-deletion-start-v2",
-    "dataset": "egghead-rails",
     "apiHost": "api.axiom.co",
     "apl": "['egghead-rails']\n| where _time >= datetime(2026-02-04T00:00:00.000Z) and _time < datetime(2026-12-02T18:00:00.000Z)\n| where ['unknown.event'] in (\"user.deletion_started\", \"user.deletion_completed\")\n| project _time, event_time = ['unknown.timestamp'], email = ['unknown.email'], event = ['unknown.event'], user_id = ['unknown.user_id']\n| order by _time asc",
-    "countApl": "['egghead-rails']\n| where _time >= datetime(2026-02-04T00:00:00.000Z) and _time < datetime(2026-12-02T18:00:00.000Z)\n| where ['unknown.event'] in (\"user.deletion_started\", \"user.deletion_completed\")\n| summarize row_count = count()",
-    "startTime": "2026-02-04T00:00:00.000Z",
-    "endTime": "2026-12-02T18:00:00.000Z",
-    "querySha256": "206687e2b5fa5fb55d84d79c37079579ff9bd2d33d7c0995db06dc43b36755bb",
-    "candidateSha256": "60c083d64f4916c89a9ece33e2d9e09b8523a2af76ffe6d3ee81bcd0f0766156",
-    "rowCount": 4,
-    "no_email": 0,
-    "matchedEvents": 2,
     "authorityRecords": 2,
+    "candidateSha256": "60c083d64f4916c89a9ece33e2d9e09b8523a2af76ffe6d3ee81bcd0f0766156",
+    "countApl": "['egghead-rails']\n| where _time >= datetime(2026-02-04T00:00:00.000Z) and _time < datetime(2026-12-02T18:00:00.000Z)\n| where ['unknown.event'] in (\"user.deletion_started\", \"user.deletion_completed\")\n| summarize row_count = count()",
+    "dataset": "egghead-rails",
+    "endTime": "2026-12-02T18:00:00.000Z",
     "held": {
-      "noCompletedDeletion": 1,
-      "uncompletedLatestStart": 0,
-      "conflictingUserIds": 0,
       "ambiguousStarts": 0,
-      "missingUserId": 0
-    }
+      "conflictingUserIds": 0,
+      "missingUserId": 0,
+      "noCompletedDeletion": 1,
+      "uncompletedLatestStart": 0
+    },
+    "matchedEvents": 2,
+    "no_email": 0,
+    "policy": "completed-deletion-start-v2",
+    "querySha256": "206687e2b5fa5fb55d84d79c37079579ff9bd2d33d7c0995db06dc43b36755bb",
+    "rowCount": 4,
+    "startTime": "2026-02-04T00:00:00.000Z",
+    "version": 2
   },
   "records": [
     {
-      "hmac": "47d05b9fb6d0705283c00b57807b499c2d8e968c4df7af6e2c6195fe63c89a86",
-      "erasedAt": "2026-02-06T00:00:00.000Z",
       "completedAt": "2026-02-06T00:00:01.000Z",
+      "erasedAt": "2026-02-06T00:00:00.000Z",
+      "hmac": "47d05b9fb6d0705283c00b57807b499c2d8e968c4df7af6e2c6195fe63c89a86",
       "source": "axiom-completed-deletion-start"
     },
     {
-      "hmac": "c25a79ef5f77019e0d488292ba3d816553775693d3fe1af0251ed4ec950acc39",
-      "erasedAt": "2026-02-06T00:00:00.000Z",
       "completedAt": "2026-02-06T00:00:01.000Z",
+      "erasedAt": "2026-02-06T00:00:00.000Z",
+      "hmac": "c25a79ef5f77019e0d488292ba3d816553775693d3fe1af0251ed4ec950acc39",
       "source": "axiom-completed-deletion-start"
     }
-  ]
+  ],
+  "version": 2
 }

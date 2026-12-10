@@ -23,7 +23,7 @@ begin
   authority_bytes = File.binread(ENV.fetch('ERASURE_DATE_AUTHORITY_FILE'))
   raise 'date_authority_sha' unless Digest::SHA256.hexdigest(authority_bytes) == ENV.fetch('ERASURE_DATE_AUTHORITY_SHA256')
   authority = JSON.parse(authority_bytes)
-  events = ErasureCbSupport.completed_authority(authority, candidate_bytes)
+  events = ErasureCbSupport.completed_authority(authority_bytes, candidate_bytes)
   dates = events.to_h { |row| [row.fetch('hmac'), row.fetch('erasedAt')] }
   ActiveRecord::Base.logger = nil
   hash_email = ->(email) { ErasureCbSupport.hash_email(email, key) }

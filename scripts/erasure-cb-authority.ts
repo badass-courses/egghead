@@ -14,6 +14,8 @@ import {
   authorityQueries,
   authorityReceiptSchema,
   authoritySchema,
+  canonicalAuthorityBytes,
+  parseAuthorityReceipt,
 } from "./erasure-cb-authority-contract";
 export { AUTHORITY_START, authorityQueries } from "./erasure-cb-authority-contract";
 const iso = z.iso.datetime({ offset: true });
@@ -229,7 +231,7 @@ export async function collectAuthority(input: {
     receipt: completionReceipt,
     records,
   });
-  const authorityBytes = JSON.stringify(authority) + "\n";
+  const authorityBytes = canonicalAuthorityBytes(authority);
   const receipt = authorityReceiptSchema.parse({
     ...completionReceipt,
     authoritySha256: sha(authorityBytes),
@@ -274,16 +276,15 @@ async function main() {
   });
   if (args["verify-receipt"]) {
     verifyAuthorityRequery(
-      JSON.parse(await readFile(args["verify-receipt"], "utf8")),
+      parseAuthorityReceipt(await readFile(args["verify-receipt"], "utf8")),
       result.receipt,
     );
   }
   await writeFile(z.string().parse(args.out), result.authorityBytes, { flag: "wx", mode: 0o600 });
-  await writeFile(
-    z.string().parse(args["receipt-out"]),
-    JSON.stringify(result.receipt, null, 2) + "\n",
-    { flag: "wx", mode: 0o600 },
-  );
+  await writeFile(z.string().parse(args["receipt-out"]), canonicalAuthorityBytes(result.receipt), {
+    flag: "wx",
+    mode: 0o600,
+  });
   console.log(
     JSON.stringify({
       event: "erasure_authority_written",

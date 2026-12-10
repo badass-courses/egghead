@@ -96,9 +96,36 @@ export const authoritySchema = z
       ctx.addIssue({ code: "custom", message: "AUTHORITY_COMPLETION_RECEIPT_INVALID" });
     }
   });
+/** Authority/receipt wire form: recursively sorted ASCII schema keys, two-space
+ * JSON indentation, standard JSON separators, UTF-8 without BOM, exactly one LF.
+ * Arrays retain order; empty arrays/objects stay []/{}. Schema strings are ASCII.
+ * Query descriptor hashing is a separate, unchanged compact fixed-order format.
+ */
+function sortedAuthorityValue(input: unknown): unknown {
+  if (Array.isArray(input)) return input.map((item: unknown) => sortedAuthorityValue(item));
+  if (input !== null && typeof input === "object") {
+    const object = z.record(z.string(), z.unknown()).parse(input);
+    return Object.fromEntries(
+      Object.keys(object)
+        .toSorted()
+        .map((key) => [key, sortedAuthorityValue(object[key])]),
+    );
+  }
+  return input;
+}
+export function canonicalAuthorityBytes(value: unknown): string {
+  return JSON.stringify(sortedAuthorityValue(value), null, 2) + "\n";
+}
+export function parseAuthorityReceipt(bytes: string) {
+  const receipt = authorityReceiptSchema.parse(JSON.parse(bytes));
+  if (bytes !== canonicalAuthorityBytes(receipt)) refuse("AUTHORITY_RECEIPT_NONCANONICAL");
+  return receipt;
+}
 export function parseCompletedAuthority(bytes: string) {
   const value: unknown = JSON.parse(bytes);
   if (z.object({ version: z.literal(1) }).safeParse(value).success)
     refuse("AUTHORITY_V1_START_ONLY_REFUSED");
-  return authoritySchema.parse(value);
+  const authority = authoritySchema.parse(value);
+  if (bytes !== canonicalAuthorityBytes(authority)) refuse("AUTHORITY_NONCANONICAL");
+  return authority;
 }

@@ -22,7 +22,12 @@ import { makeTaskOverrides, buildTaskBundle } from "./erasure-cb-prepare-rails-t
 import { openPlan } from "./erasure-cb-pass";
 import { railsEvidenceSchema } from "./erasure-cb-evidence";
 import { decryptRailsFile } from "./erasure-cb-decrypt-rails";
-import { authorityQueries, parseCompletedAuthority } from "./erasure-cb-authority-contract";
+import {
+  authorityQueries,
+  parseCompletedAuthority,
+  canonicalAuthorityBytes,
+  parseAuthorityReceipt,
+} from "./erasure-cb-authority-contract";
 import { fixtureAuthority } from "./fixtures/erasure-cb/completed-authority";
 import { sequence } from "./erasure-cb-sequence";
 
@@ -115,7 +120,7 @@ void test("Node and the real Ruby exporter reject the same malformed authority f
       }),
     ),
   };
-  const cases = [
+  const malformedValues = [
     { name: "unknown authority root key", value: { ...authority, unexpected: true } },
     {
       name: "unknown receipt key",
@@ -150,6 +155,39 @@ void test("Node and the real Ruby exporter reject the same malformed authority f
       value: { ...authority, receipt: otherWindowReceipt },
     },
   ];
+  const cases = [
+    ...malformedValues.map(({ name, value }) => ({ name, bytes: canonicalAuthorityBytes(value) })),
+    {
+      name: "raw duplicated erasedAt",
+      bytes: input.authorityBytes.replace(
+        '"erasedAt":',
+        '"erasedAt": "2020-01-01T00:00:00.000Z", "erasedAt":',
+      ),
+    },
+    {
+      name: "raw duplicated receipt version",
+      bytes: input.authorityBytes.replace('"version": 2', '"version": 1, "version": 2'),
+    },
+    {
+      name: "raw duplicated authority version",
+      bytes: input.authorityBytes.replace('  "version": 2\n}', '  "version": 1, "version": 2\n}'),
+    },
+    {
+      name: "raw reordered keys",
+      bytes:
+        JSON.stringify(
+          {
+            version: authority.version,
+            approval: authority.approval,
+            receipt: authority.receipt,
+            records: authority.records,
+          },
+          null,
+          2,
+        ) + "\n",
+    },
+    { name: "raw extra whitespace", bytes: input.authorityBytes + "\n" },
+  ];
   const dir = await mkdtemp(
     path.join(process.env["TMPDIR"] ?? homedir(), "erasure-authority-parity-"),
   );
@@ -157,10 +195,11 @@ void test("Node and the real Ruby exporter reject the same malformed authority f
   await writeFile(candidate, input.candidateBytes);
   await sequence([...cases.entries()], async ([index, item]) => {
     await t.test(item.name, async () => {
-      const bytes = JSON.stringify(item.value);
+      const bytes = item.bytes;
       assert.throws(() => sealTaskInput({ ...input, authorityBytes: bytes }));
       const authorityPath = path.join(dir, `authority-${index}.json`);
       const output = path.join(dir, `output-${index}.sealed`);
+      const queryMarker = path.join(dir, `query-${index}.attempted`);
       await writeFile(authorityPath, bytes);
       await assert.rejects(
         run(
@@ -177,6 +216,7 @@ void test("Node and the real Ruby exporter reject the same malformed authority f
               ERASURE_DATE_AUTHORITY_SHA256: transportSha(bytes),
               ERASURE_RAILS_EVIDENCE_OUT: output,
               ERASURE_FIXTURE_RAISE: "0",
+              ERASURE_FIXTURE_QUERY_MARKER: queryMarker,
             },
           },
         ),
@@ -188,7 +228,41 @@ void test("Node and the real Ruby exporter reject the same malformed authority f
         },
       );
       await assert.rejects(stat(output), { code: "ENOENT" });
+      await assert.rejects(stat(queryMarker), { code: "ENOENT" });
     });
+  });
+});
+void test("Node and Ruby canonical bytes agree for populated and empty authority; receipt bytes are also canonical", async () => {
+  const dir = await mkdtemp(path.join(process.env["TMPDIR"] ?? homedir(), "erasure-canonical-"));
+  await sequence([0, 3], async (count) => {
+    const input = handoff(count);
+    const authority = parseCompletedAuthority(input.authorityBytes);
+    assert.equal(canonicalAuthorityBytes(authority), input.authorityBytes);
+    const file = path.join(dir, `authority-${count}.json`);
+    await writeFile(file, input.authorityBytes);
+    const result = await run("ruby", [
+      "-r",
+      helper,
+      "-e",
+      "STDOUT.write(ErasureCbSupport.canonical_authority_bytes(JSON.parse(File.binread(ARGV[0]))))",
+      file,
+    ]);
+    assert.equal(result.stdout, input.authorityBytes);
+    sealTaskInput(input);
+    const receiptBytes = canonicalAuthorityBytes({
+      ...authority.receipt,
+      authoritySha256: transportSha(input.authorityBytes),
+    });
+    parseAuthorityReceipt(receiptBytes);
+    assert.throws(
+      () =>
+        parseAuthorityReceipt(receiptBytes.replace('"version": 2', '"version": 1, "version": 2')),
+      /AUTHORITY_RECEIPT_NONCANONICAL/,
+    );
+    assert.throws(
+      () => parseAuthorityReceipt(receiptBytes + "\n"),
+      /AUTHORITY_RECEIPT_NONCANONICAL/,
+    );
   });
 });
 void test("Ruby also rejects legacy authority before model reads", async () => {
@@ -199,7 +273,7 @@ void test("Ruby also rejects legacy authority before model reads", async () => {
       "-r",
       helper,
       "-e",
-      "ErasureCbSupport.completed_authority(JSON.parse(File.read(ARGV[0])), File.read(ARGV[1]))",
+      "ErasureCbSupport.completed_authority(File.binread(ARGV[0]), File.binread(ARGV[1]))",
       legacy,
       candidate,
     ]),

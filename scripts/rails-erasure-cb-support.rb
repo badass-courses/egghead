@@ -72,14 +72,39 @@ module ErasureCbSupport
     raise error unless value.is_a?(Hash) && value.keys.sort == keys.sort
   end
 
-  # Reject pre-completion authority even if a caller bypasses the Node sealer.
-  def self.completed_authority(authority, candidate_bytes)
+  # Identical to Node's canonicalAuthorityBytes for the ASCII authority schema:
+  # recursively sorted keys, two-space indentation, preserved array order,
+  # standard JSON escaping/separators, empty []/{}, and one trailing LF.
+  def self.canonical_authority_value(value, depth = 0)
+    indent = '  ' * depth
+    child_indent = '  ' * (depth + 1)
+    if value.is_a?(Hash)
+      return '{}' if value.empty?
+      parts = value.keys.sort.map { |key| child_indent + JSON.generate(key) + ': ' + canonical_authority_value(value.fetch(key), depth + 1) }
+      "{\n#{parts.join(",\n")}\n#{indent}}"
+    elsif value.is_a?(Array)
+      return '[]' if value.empty?
+      parts = value.map { |item| child_indent + canonical_authority_value(item, depth + 1) }
+      "[\n#{parts.join(",\n")}\n#{indent}]"
+    else
+      JSON.generate(value)
+    end
+  end
+
+  def self.canonical_authority_bytes(value)
+    canonical_authority_value(value) + "\n"
+  end
+
+  # Parse original bytes here: accepting an already parsed object would lose
+  # duplicate members before the canonical-byte check can see them.
+  def self.completed_authority(authority_bytes, candidate_bytes)
+    authority = JSON.parse(authority_bytes)
     raise 'AUTHORITY_V1_START_ONLY_REFUSED' if authority.fetch('version') == 1
     exact_keys(authority, %w[version approval receipt records], 'date_authority_keys')
-    raise 'date_authority_version' unless authority.fetch('version') == 2
+    raise 'date_authority_version' unless authority.fetch('version').is_a?(Integer) && authority.fetch('version') == 2
     receipt = authority.fetch('receipt')
     exact_keys(receipt, %w[version policy dataset apiHost apl countApl startTime endTime querySha256 candidateSha256 rowCount no_email matchedEvents authorityRecords held], 'date_authority_receipt_keys')
-    raise 'date_authority_policy' unless receipt.fetch('version') == 2 && receipt.fetch('policy') == 'completed-deletion-start-v2'
+    raise 'date_authority_policy' unless receipt.fetch('version').is_a?(Integer) && receipt.fetch('version') == 2 && receipt.fetch('policy') == 'completed-deletion-start-v2'
     start_time = '2026-02-04T00:00:00.000Z'
     end_time = receipt.fetch('endTime')
     raise 'date_authority_range' unless receipt.fetch('startTime') == start_time && Time.iso8601(end_time).utc.iso8601(3) == end_time && end_time > start_time && Time.iso8601(end_time) <= Time.now
@@ -99,7 +124,7 @@ module ErasureCbSupport
     counters = %w[rowCount no_email matchedEvents authorityRecords].map { |name| receipt.fetch(name) }
     held = receipt.fetch('held')
     reasons = %w[noCompletedDeletion uncompletedLatestStart conflictingUserIds ambiguousStarts missingUserId]
-    raise 'date_authority_counts' unless held.keys.sort == reasons.sort && (counters + held.values).all? { |value| value.is_a?(Integer) && value >= 0 }
+    raise 'date_authority_counts' unless held.keys.sort == reasons.sort && (counters + held.values).all? { |value| value.is_a?(Integer) && value >= 0 && value <= 9007199254740991 }
     raise 'date_authority_coverage' unless receipt.fetch('authorityRecords') == events.length && receipt.fetch('matchedEvents') <= receipt.fetch('rowCount') && events.length <= receipt.fetch('matchedEvents') && held.values.sum + events.length == targets.length
     raise 'date_authority_duplicates' unless events.map { |row| row.fetch('hmac') }.uniq.length == events.length
     events.each do |row|
@@ -109,6 +134,7 @@ module ErasureCbSupport
       completed = row.fetch('completedAt')
       raise 'date_authority_time' unless [erased, completed].all? { |value| Time.iso8601(value).utc.iso8601(3) == value } && erased >= start_time && completed > erased && completed < end_time
     end
+    raise 'AUTHORITY_NONCANONICAL' unless authority_bytes.b == canonical_authority_bytes(authority).b
     events
   end
 
@@ -132,7 +158,7 @@ module ErasureCbSupport
     raise 'task_input_bytes' unless candidate.is_a?(String) && authority.is_a?(String)
     raise 'task_candidate_sha' unless Digest::SHA256.hexdigest(candidate) == data.fetch('candidateSha256')
     raise 'task_authority_sha' unless Digest::SHA256.hexdigest(authority) == data.fetch('authoritySha256')
-    completed_authority(JSON.parse(authority), candidate)
+    completed_authority(authority, candidate)
     { candidate: candidate, authority: authority, authority_sha: data.fetch('authoritySha256') }
   end
 end
