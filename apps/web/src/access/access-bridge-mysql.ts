@@ -280,6 +280,12 @@ export function bridgeTarget(raw: string, readerUsername: string, writerUsername
     ),
   };
 }
+// Keep native proofs on the same numeric wire contract as custody connections.
+export const BRIDGE_MYSQL_INTEGER_OPTIONS = {
+  supportBigNumbers: true,
+  bigNumberStrings: true,
+} as const;
+
 export async function connectBridge(input: {
   raw: string;
   readerUsername: string;
@@ -301,8 +307,7 @@ export async function connectBridge(input: {
     multipleStatements: false,
     timezone: "Z",
     dateStrings: true,
-    supportBigNumbers: true,
-    bigNumberStrings: true,
+    ...BRIDGE_MYSQL_INTEGER_OPTIONS,
     connectTimeout: 10_000,
     ...(!target.local
       ? { ssl: { rejectUnauthorized: true, verifyIdentity: true, minVersion: "TLSv1.2" } }

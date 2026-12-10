@@ -21,6 +21,7 @@ import {
   previewPaidRollback,
   rollbackNewPaid,
   readPaidUser,
+  readPaidBindings,
   readPaidOrganization,
   type PaidJournalEvent,
   type PaidPreviewDb,
@@ -28,6 +29,7 @@ import {
 } from "../apps/web/src/access/access-bridge-new-paid-store";
 import {
   bridgeTarget,
+  BRIDGE_MYSQL_INTEGER_OPTIONS,
   readBridgeSnapshot,
   bridgeRows,
   type BridgeDb,
@@ -58,6 +60,7 @@ async function physical(
     port: Number(guarded.url.port || 3306),
     user: decodeURIComponent(guarded.url.username),
     password: decodeURIComponent(guarded.url.password),
+    ...BRIDGE_MYSQL_INTEGER_OPTIONS,
     multipleStatements: false,
     dateStrings: true,
     timezone: "Z",
@@ -605,6 +608,7 @@ await test("the existing CB erasure path discovers the new user and handles the 
       database: dbName,
       dateStrings: true,
       jsonStrings: true,
+      ...BRIDGE_MYSQL_INTEGER_OPTIONS,
       timezone: "Z",
     });
     await reader.execute("SET time_zone = '+00:00'");
@@ -1179,7 +1183,10 @@ async function observedLockWait(
   await new Promise<void>((resume) => setTimeout(resume, 5));
   return observedLockWait(db, threadId, deadline);
 }
-async function secondConnection(db: mysql.Connection) {
+async function secondConnection(
+  db: mysql.Connection,
+  options: Pick<mysql.ConnectionOptions, "typeCast"> = {},
+) {
   const selected = await bridgeRows(db, "SELECT DATABASE() AS name");
   const database = z.string().parse(selected[0]?.["name"]);
   return mysql.createConnection({
@@ -1188,10 +1195,39 @@ async function secondConnection(db: mysql.Connection) {
     user: decodeURIComponent(guarded.url.username),
     password: decodeURIComponent(guarded.url.password),
     database,
+    ...BRIDGE_MYSQL_INTEGER_OPTIONS,
+    ...options,
     dateStrings: true,
     timezone: "Z",
   });
 }
+await test("production string-returning blocked CASE still holds a banned bound user", async () => {
+  const p = await physical(undefined, "105");
+  // Native MySQL and Vitess can report different integer metadata for CASE.
+  // Model its decimal-string output after normal wire decoding, without
+  // changing SQL, while retaining connectBridge's big-number options.
+  const driver = await secondConnection(p.db, {
+    typeCast: (field, next) => (field.name === "blocked" ? String(next()) : next()),
+  });
+  try {
+    const probe = await bridgeRows(driver, "SELECT CAST(1 AS SIGNED) AS blocked");
+    assert.equal(probe[0]?.["blocked"], "1");
+    await p.db.execute("UPDATE egghead_User SET role = 'banned' WHERE id = ?", [p.op.user.id]);
+    p.f.snapshot.users = await readPaidBindings(driver, false);
+    const bound = p.f.snapshot.users.find((user) => user.id === p.op.user.id);
+    assert.equal(z.object({ blocked: z.literal(1) }).parse(bound).blocked, 1);
+    const banned = await buildNewPaidPlan(p.f);
+    assert.equal(banned.ops.length, 0);
+    assert.ok(banned.held.some((row) => row.reason === "source-ineligible"));
+    await p.db.execute("UPDATE egghead_User SET role = 'user' WHERE id = ?", [p.op.user.id]);
+    p.f.snapshot.users = await readPaidBindings(driver, false);
+    const clear = await buildNewPaidPlan(p.f);
+    assert.equal(clear.ops[0]?.kind, "create_account_for_existing_user");
+  } finally {
+    await driver.end();
+    await p.db.end();
+  }
+});
 await test("two connections: a suppression insert or lift after snapshot refuses before COMMIT", async (t) => {
   await sequenceBridge(["insert", "lift"], (kind) =>
     t.test(kind, async () => {

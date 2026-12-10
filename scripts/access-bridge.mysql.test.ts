@@ -18,6 +18,7 @@ import { applyBridgePlan, type BridgeStore } from "../apps/web/src/access/access
 import { buildBridgePlan, bridgeMismatch } from "../apps/web/src/access/access-bridge-plan";
 import {
   bridgeTarget,
+  BRIDGE_MYSQL_INTEGER_OPTIONS,
   readBridgeSnapshot,
   bridgeMysqlStore,
 } from "../apps/web/src/access/access-bridge-mysql";
@@ -41,6 +42,7 @@ await test("physical MySQL grant-only refresh: exclusions, concurrent custody ch
     port: Number(guarded.url.port || 3306),
     user: decodeURIComponent(guarded.url.username),
     password: decodeURIComponent(guarded.url.password),
+    ...BRIDGE_MYSQL_INTEGER_OPTIONS,
     multipleStatements: false,
     dateStrings: true,
     timezone: "Z",
