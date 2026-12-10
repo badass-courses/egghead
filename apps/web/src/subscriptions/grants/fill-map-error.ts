@@ -1,4 +1,4 @@
-export type GrantMapFailureStage = "begin" | "read" | "insert" | "count" | "commit";
+export type GrantMapFailureStage = "plan" | "begin" | "read" | "insert" | "count" | "commit";
 export interface GrantMapDriverMetadata {
   readonly code?: string;
   readonly errno?: number;

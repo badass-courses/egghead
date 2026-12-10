@@ -190,7 +190,13 @@ for (const rollbackFails of [false, true]) {
           error.rollback,
           rollbackFails ? { code: "ER_LOCK_WAIT_TIMEOUT", errno: 1205 } : undefined,
         );
-        for (const rendered of [error.message, JSON.stringify(error), String(error)]) {
+        assert.equal(error.stack?.split("\n")[0], error.name + ": " + error.message);
+        for (const rendered of [
+          error.message,
+          JSON.stringify(error),
+          String(error),
+          error.stack ?? "",
+        ]) {
           for (const value of ["sub_batch_0251", "251", "9000"])
             assert.ok(!rendered.includes(value));
         }
@@ -228,14 +234,29 @@ void test("an unexpected final COUNT rolls back every batch before commit", asyn
 void test("duplicate source mappings refuse before starting a native transaction", async () =>
   fixture(async (db) => {
     const seen = observed(db);
+    const sources = ["9000000000004242", "9000000000004243"];
+    const stripe = "sub_plan_private_fixture";
     const duplicates = planGrantMapping(
-      ["1", "2"],
-      [
-        { sourceId: "1", stripeSubscriptionId: "sub_duplicate" },
-        { sourceId: "2", stripeSubscriptionId: "sub_duplicate" },
-      ],
+      sources,
+      sources.map((sourceId) => ({ sourceId, stripeSubscriptionId: stripe })),
     );
-    await assert.rejects(fillGrantMapTransaction(seen.connection, duplicates), /Duplicate mapping/);
+    await assert.rejects(fillGrantMapTransaction(seen.connection, duplicates), (error: unknown) => {
+      assert.ok(error instanceof GrantMapTransactionError);
+      assert.equal(error.stage, "plan");
+      assert.equal(error.batchIndex, null);
+      assert.equal(error.code, undefined);
+      assert.equal(error.errno, undefined);
+      assert.equal(error.stack?.split("\n")[0], error.name + ": " + error.message);
+      for (const rendered of [
+        error.message,
+        JSON.stringify(error),
+        String(error),
+        error.stack ?? "",
+      ]) {
+        for (const value of [stripe, ...sources]) assert.ok(!rendered.includes(value));
+      }
+      return true;
+    });
     assert.deepEqual(seen.events, []);
     const [actual] = await db.query<mysql.RowDataPacket[]>(
       "SELECT COUNT(*) AS n FROM GrantSubscriptionMap",

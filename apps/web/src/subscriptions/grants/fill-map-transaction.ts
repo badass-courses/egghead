@@ -11,8 +11,8 @@ export async function fillGrantMapTransaction(
   db: Pick<GrantConnection, "execute" | "beginTransaction" | "commit" | "rollback">,
   plan: ReturnType<typeof planGrantMapping>,
 ): Promise<number> {
-  if (plan.counts.duplicates) throw new Error("Duplicate mapping identities exist");
-  // begin -> read -> insert[0..n] -> count -> commit.
+  if (plan.counts.duplicates) throw new GrantMapTransactionError("plan", null, undefined);
+  // plan -> begin -> read -> insert[0..n] -> count -> commit.
   // An active failure rolls back, then exposes only sanitized stage metadata.
   let stage: GrantMapFailureStage = "begin";
   let batchIndex: number | null = null;

@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { fillGrantMapTransaction } from "../grants/fill-map-transaction";
 import { GrantMapTransactionError, type GrantMapFailureStage } from "../grants/fill-map-error";
 import { planGrantMapping } from "../grants/mapping";
@@ -109,13 +109,13 @@ it.each(failureStages)("sanitizes a row-bearing driver failure at %s", async (fa
   expect(error.code).toBe("ER_DUP_ENTRY");
   expect(error.errno).toBe(1062);
   expect(rollbacks).toBe(failureStage === "begin" ? 0 : 1);
-  for (const rendered of [error.message, JSON.stringify(error), String(error)]) {
+  expect(error.stack?.split("\n")[0]).toBe(error.name + ": " + error.message);
+  for (const rendered of [error.message, JSON.stringify(error), String(error), error.stack ?? ""]) {
     expect(rendered).not.toContain(stripe);
     expect(rendered).not.toContain(source);
   }
-  for (const field of ["message", "sqlMessage", "sql", "cause", "stack"]) {
-    if (field !== "message" && field !== "stack") expect(Object.hasOwn(error, field)).toBe(false);
-  }
+  for (const field of ["sqlMessage", "sql", "cause"])
+    expect(Object.hasOwn(error, field)).toBe(false);
 });
 
 it("sanitizes rollback failure without replacing the original insert stage", async () => {
@@ -152,6 +152,40 @@ it("sanitizes rollback failure without replacing the original insert stage", asy
   expect(error.code).toBe("ER_DUP_ENTRY");
   expect(error.errno).toBe(1062);
   expect(error.rollback).toEqual({ code: "ER_LOCK_WAIT_TIMEOUT", errno: 1205 });
-  expect(JSON.stringify(error)).not.toContain(payload);
-  expect(String(error)).not.toContain(payload);
+  expect(error.stack?.split("\n")[0]).toBe(error.name + ": " + error.message);
+  for (const rendered of [error.message, JSON.stringify(error), String(error), error.stack ?? ""]) {
+    for (const value of payload.split(" ")) expect(rendered).not.toContain(value);
+  }
+});
+
+it("duplicate plan refuses with a typed sanitized plan error before any database call", async () => {
+  const stripe = "sub_plan_private_fixture";
+  const sources = ["9000000000004242", "9000000000004243"];
+  const db: Pick<GrantConnection, "execute" | "beginTransaction" | "commit" | "rollback"> = {
+    execute: vi.fn(async () => [[], []]),
+    beginTransaction: vi.fn(async () => {}),
+    commit: vi.fn(async () => {}),
+    rollback: vi.fn(async () => {}),
+  };
+  const plan = planGrantMapping(
+    sources,
+    sources.map((sourceId) => ({ sourceId, stripeSubscriptionId: stripe })),
+  );
+  const error: unknown = await fillGrantMapTransaction(db, plan).catch((caught: unknown) => caught);
+  expect(error).toBeInstanceOf(GrantMapTransactionError);
+  if (!(error instanceof GrantMapTransactionError))
+    throw new Error("Expected sanitized plan error");
+  expect(error.stage).toBe("plan");
+  expect(error.batchIndex).toBeNull();
+  expect(error.code).toBeUndefined();
+  expect(error.errno).toBeUndefined();
+  expect(error.rollback).toBeUndefined();
+  expect(error.stack?.split("\n")[0]).toBe(error.name + ": " + error.message);
+  for (const rendered of [error.message, JSON.stringify(error), String(error), error.stack ?? ""]) {
+    for (const value of [stripe, ...sources]) expect(rendered).not.toContain(value);
+  }
+  expect(db.execute).not.toHaveBeenCalled();
+  expect(db.beginTransaction).not.toHaveBeenCalled();
+  expect(db.commit).not.toHaveBeenCalled();
+  expect(db.rollback).not.toHaveBeenCalled();
 });
