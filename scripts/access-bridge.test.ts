@@ -12,6 +12,7 @@ import {
 import { applyBridgePlan, type BridgeStore } from "../apps/web/src/access/access-bridge-apply";
 import {
   freezeBridgePlan,
+  sameGrant,
   sequenceBridge,
   parseBridgePlan,
   pendingSchema,
@@ -695,6 +696,65 @@ await test("every nonempty batch gets both custody reads; a SQL guard miss is a 
   assert.equal(held.written, 0);
   assert.equal(held.heldCount, 5);
   assert.ok(held.held.every((row) => row.detail === "sql-boundary-or-scope-guard"));
+});
+
+await test("op schema rejects organization adds and every extension scope change", async () => {
+  const f = await bridgeFixture();
+  const additions = await buildBridgePlan(f);
+  const badAdd = structuredClone(additions);
+  const added = badAdd.ops[0];
+  assert.ok(added);
+  added.after.organizationId = ids.org("7001");
+  assert.throws(() => freezeBridgePlan(badAdd), /subject-only/);
+  await runApply(additions, f);
+  const seat = f.snapshot.entitlements.find(
+    (row) => row.sourceType === "rails_account_subscription",
+  );
+  assert.ok(seat);
+  seat.expiresAt = "2026-11-20T12:00:00.000Z";
+  const extension = await buildBridgePlan(f);
+  assert.equal(extension.ops.length, 1);
+  (
+    [
+      "organizationId",
+      "organizationMembershipId",
+      "userId",
+      "sourceType",
+      "sourceId",
+      "entitlementType",
+    ] as const
+  ).forEach((field) => {
+    const invalid = structuredClone(extension);
+    const op = invalid.ops[0];
+    assert.ok(op);
+    op.after[field] = "synthetic-scope-drift";
+    assert.throws(() => freezeBridgePlan(invalid), /subject-only/);
+  });
+  const invalidMetadata = structuredClone(extension);
+  const modified = invalidMetadata.ops[0];
+  assert.ok(modified);
+  modified.after.metadata = Object.assign({}, modified.after.metadata, {
+    bridgeOrganizationId: ids.org("7999"),
+  });
+  assert.throws(() => freezeBridgePlan(invalidMetadata), /unchanged scope/);
+});
+
+await test("equivalent expiry instants are unchanged regardless of ISO spelling", async () => {
+  const f = await bridgeFixture();
+  const original = await buildBridgePlan(f);
+  await runApply(original, f);
+  const seat = f.snapshot.entitlements.find(
+    (row) => row.sourceType === "rails_account_subscription",
+  );
+  assert.ok(seat);
+  const expected = original.ops.find((op) => op.after.id === seat.id);
+  assert.ok(expected);
+  seat.expiresAt = "2026-12-19T04:00:00-08:00";
+  assert.equal(sameGrant(seat, expected.after), true);
+  const plan = await buildBridgePlan(f);
+  assert.equal(plan.counts.unchanged, 5);
+  assert.equal(plan.ops.length, 0);
+  assert.equal((await runApply(original, f)).alreadyApplied, 5);
 });
 
 const readMapped = (sourceId: string) =>

@@ -8,7 +8,6 @@ import {
   hmacSchema,
   type BridgeGrant,
   type BridgeSnapshot,
-  bridgeLaterBoundary,
 } from "./access-bridge-model";
 import type { BridgeStore } from "./access-bridge-apply";
 
@@ -40,6 +39,7 @@ export async function bridgeRows(
 ) {
   return rows.parse(await db.execute(sql, values))[0];
 }
+const sqlTime = (at: string) => new Date(at).toISOString().slice(0, 23).replace("T", " ");
 const grantColumns =
   "id, entitlementType, userId, organizationId, organizationMembershipId, sourceType, sourceId, metadata, expiresAt, deletedAt";
 // Same canonical positive decimal string as the grant writer's map boundary.
@@ -204,16 +204,17 @@ export function bridgeMysqlStore(db: BridgeDb, writerEnabled: boolean): BridgeSt
                     row.sourceType,
                     row.sourceId,
                     JSON.stringify(row.metadata),
-                    row.expiresAt === null ? null : row.expiresAt.slice(0, 23).replace("T", " "),
+                    row.expiresAt === null ? null : sqlTime(row.expiresAt),
                   ],
                 ),
               );
               return "written";
             }
             const before = op.before;
-            if (!before || !bridgeLaterBoundary(before, row) || row.expiresAt === null)
-              return "held";
-            const expiry = row.expiresAt.slice(0, 23).replace("T", " ");
+            if (!before) return "held";
+            // Even an invalid direct caller reaches the independent SQL guard:
+            // an earlier or NULL target compares false and affects zero rows.
+            const expiry = row.expiresAt === null ? null : sqlTime(row.expiresAt);
             const mutation = z
               .tuple([
                 z.object({ affectedRows: z.union([z.literal(0), z.literal(1)]) }),
@@ -226,9 +227,7 @@ export function bridgeMysqlStore(db: BridgeDb, writerEnabled: boolean): BridgeSt
                     expiry,
                     row.id,
                     expiry,
-                    before.expiresAt === null
-                      ? null
-                      : before.expiresAt.slice(0, 23).replace("T", " "),
+                    before.expiresAt === null ? null : sqlTime(before.expiresAt),
                     before.id,
                     before.userId,
                     before.organizationId,

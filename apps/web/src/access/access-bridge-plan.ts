@@ -22,6 +22,7 @@ import {
   canariesSchema,
   exhaustedSchema,
   sequenceBridge,
+  sameBridgeExpiry,
   indexBridgeRows,
   type BridgeBucket,
   type BridgeDraft,
@@ -58,11 +59,7 @@ export function bridgeWriterOwned(
     snapshot.mappedSourceIds.includes(row.sourceId)
   );
 }
-export async function validateBridgeInputs(
-  snapshot: BridgeSnapshot,
-  inputs: BridgeInputs,
-  exportedAt: string,
-) {
+export function validateBridgeCustody(inputs: BridgeInputs, exportedAt: string) {
   if (!inputs.key) throw new Error("bridge suppression key missing");
   const pending = pendingSchema.parse(inputs.pending);
   const open = openSchema.parse(inputs.open);
@@ -79,6 +76,13 @@ export async function validateBridgeInputs(
     throw new Error("ambiguous exhausted retry binding");
   assertBridgeFresh(pending.generatedAt, inputs.now, Math.min(inputs.maxAgeMs, 300_000));
   assertBridgeFresh(open.generatedAt, inputs.now, Math.min(inputs.maxAgeMs, 300_000));
+}
+export async function validateBridgeInputs(
+  snapshot: BridgeSnapshot,
+  inputs: BridgeInputs,
+  exportedAt: string,
+) {
+  validateBridgeCustody(inputs, exportedAt);
   await sequenceBridge(canariesSchema.parse(inputs.canaries), async (probe) => {
     if (
       (await suppressionHmac(probe.email, inputs.key)) !== probe.hmac ||
@@ -341,7 +345,11 @@ export async function analyzeBridge(
           !currentSeat ||
           currentSeat.deletedAt !== null ||
           !sameIdentity(expectedSeat, currentSeat) ||
-          !sameAccessScope(expectedSeat, currentSeat)
+          !sameAccessScope(expectedSeat, currentSeat) ||
+          (currentSeat.metadata["bridgeOrganizationId"] !== undefined &&
+            currentSeat.metadata["bridgeOrganizationId"] !==
+              (expectedSeat.organizationId ?? expectedSeat.metadata["bridgeOrganizationId"])) ||
+          !exactMembership(currentSeat, memberScope)
         );
       }));
   const mappedExpiringWriterOff = snapshot.writerEnabled
@@ -464,7 +472,7 @@ export async function buildBridgePlan(input: {
       ambiguous(user);
       continue;
     }
-    if (current && current.expiresAt === expected.expiresAt) {
+    if (current && sameBridgeExpiry(current.expiresAt, expected.expiresAt)) {
       counts.unchanged++;
       continue;
     }

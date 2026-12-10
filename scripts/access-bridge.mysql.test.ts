@@ -21,7 +21,11 @@ import {
   readBridgeSnapshot,
   bridgeMysqlStore,
 } from "../apps/web/src/access/access-bridge-mysql";
-import { sequenceBridge, parseBridgePlan } from "../apps/web/src/access/access-bridge-model";
+import {
+  sequenceBridge,
+  parseBridgePlan,
+  bridgeHash,
+} from "../apps/web/src/access/access-bridge-model";
 const exec = promisify(execFile);
 
 const raw = process.env["ACCESS_BRIDGE_MYSQL_URL"];
@@ -230,6 +234,59 @@ await test("physical MySQL grant-only refresh: exclusions, concurrent custody ch
         const plan = await buildBridgePlan(f);
         const op = plan.ops.find((row) => row.after.id === seatId);
         assert.ok(op?.before);
+        assert.deepEqual(
+          (await read()).entitlements.find((row) => row.id === seatId),
+          op.before,
+        );
+        const affected: number[] = [];
+        const boundary = bridgeMysqlStore(
+          {
+            execute: async (sql, values) => {
+              const reply = await db.execute(sql, values);
+              if (sql.startsWith("UPDATE egghead_Entitlement"))
+                affected.push(
+                  z.tuple([z.object({ affectedRows: z.number() }), z.unknown()]).parse(reply)[0]
+                    .affectedRows,
+                );
+              return reply;
+            },
+            beginTransaction: () => db.beginTransaction(),
+            commit: () => db.commit(),
+            rollback: () => db.rollback(),
+          },
+          false,
+        );
+        await sequenceBridge(["2026-11-19T12:00:00.000Z", null], async (expiresAt) => {
+          assert.equal(
+            await boundary.transaction((tx) =>
+              tx.write({ ...op, after: { ...op.after, expiresAt } }),
+            ),
+            "held",
+          );
+          assert.deepEqual(
+            (await read()).entitlements.find((row) => row.id === seatId),
+            op.before,
+          );
+        });
+        assert.deepEqual(affected, [0, 0]);
+        const orgAdd = {
+          ...op,
+          kind: "add" as const,
+          before: null,
+          after: {
+            ...op.after,
+            id: "synthetic-forbidden-org-add",
+            organizationId: ids.org("7001"),
+          },
+        };
+        await assert.rejects(
+          boundary.transaction((tx) => tx.write(orgAdd)),
+          /organization-scoped/,
+        );
+        assert.equal(
+          (await read()).entitlements.some((row) => row.id === orgAdd.after.id),
+          false,
+        );
         await db.execute("UPDATE egghead_Entitlement SET expiresAt = NULL WHERE id = ?", [seatId]);
         f.snapshot = await read();
         assert.equal((await buildBridgePlan(f)).counts["would-shorten-or-end"], 1);
@@ -417,9 +474,23 @@ await test("physical MySQL grant-only refresh: exclusions, concurrent custody ch
             )?.expiresAt,
             "2026-11-20T12:00:00.000Z",
           );
-          await db.execute("UPDATE egghead_Entitlement SET deletedAt = NULL WHERE id = ?", [
-            peerSeat,
-          ]);
+          await db.execute(
+            "UPDATE egghead_Entitlement SET deletedAt = NULL, metadata = JSON_SET(metadata, '$.bridgeOrganizationId', ?) WHERE id = ?",
+            [ids.org("7999"), peerSeat],
+          );
+          const driftedOrg = await apply(plan);
+          assert.equal(driftedOrg.written, 0);
+          assert.equal(driftedOrg.heldCount, 1);
+          assert.equal(
+            (await read()).entitlements.find(
+              (row) => row.id === ids.seatEntitlement("9001", "8005"),
+            )?.expiresAt,
+            "2026-11-20T12:00:00.000Z",
+          );
+          await db.execute(
+            "UPDATE egghead_Entitlement SET metadata = JSON_SET(metadata, '$.bridgeOrganizationId', ?) WHERE id = ?",
+            [ids.org("7001"), peerSeat],
+          );
           assert.equal((await apply(plan)).written, 1);
         } finally {
           f.rails = originalRails;
@@ -698,11 +769,25 @@ await test("physical MySQL grant-only refresh: exclusions, concurrent custody ch
             const output = result.stdout + result.stderr;
             [
               marker,
+              "PRIVATE_LEAK_MARKER",
               BRIDGE_KEY,
               "sub_synthetic_suffix_ABC123",
               "u104@example.test",
               ids.user("104"),
             ].forEach((privateValue) => assert.equal(output.includes(privateValue), false));
+            const parsed = result.stdout
+              ? z.record(z.string(), z.unknown()).parse(JSON.parse(result.stdout))
+              : {};
+            const { hash: publicHash, ...payload } = parsed;
+            // Only the explicitly public approved-plan hash is exempt. Every
+            // other field and all stderr are swept, not just seeded values.
+            const swept =
+              (typeof publicHash === "string" && /^[a-f0-9]{64}$/.test(publicHash)
+                ? JSON.stringify(payload)
+                : result.stdout) + result.stderr;
+            assert.doesNotMatch(swept, /[^\s"'<>@]+@[^\s"'<>@]+\.[^\s"'<>@]+/);
+            assert.doesNotMatch(swept, /[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/i);
+            assert.doesNotMatch(swept, /[a-f0-9]{32,}/i);
           };
           const refused = (result: { code: number; stdout: string; stderr: string }) => {
             noLeak(result);
@@ -728,6 +813,7 @@ await test("physical MySQL grant-only refresh: exclusions, concurrent custody ch
           const approved = z
             .object({ hash: z.string(), counts: z.object({ add: z.literal(1) }) })
             .parse(JSON.parse(planned.stdout));
+          assert.equal(approved.hash, bridgeHash(await readFile(executablePlan, "utf8")));
           const applyArgs = [...cliBase, "--command", "apply", "--apply"];
           refused(
             await capture([
@@ -741,6 +827,18 @@ await test("physical MySQL grant-only refresh: exclusions, concurrent custody ch
           );
           refused(
             await capture([...applyArgs, "--pending-reader", reader, ...outputs("missing-hash")]),
+          );
+          refused(
+            await capture([
+              ...applyArgs,
+              "--hash",
+              approved.hash,
+              "--pending-reader",
+              reader,
+              "--batch-size",
+              "51",
+              ...outputs("oversized-batch"),
+            ]),
           );
           assert.equal(
             (await read()).entitlements.some((row) => row.userId === ids.user("104")),

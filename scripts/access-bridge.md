@@ -47,8 +47,11 @@ its organization is excluded, unbound, removed, or lacks a paid seat for the
 same Rails subscription. This check is recomputed inside each apply transaction
 from locked current members, their actual seat rows, identity bindings, source
 scope and exclusions. A missing, deleted or scope-drifted peer seat also holds
-the extension; an old paid-period expiry alone does not mean Rails stopped
-billing. Never reuse the plan's shared-roster verdict. Organization-only grants are never written. The reason
+the extension. The stored `metadata.bridgeOrganizationId` must agree with the
+source organization, and membership is checked against that stored scope, not
+only a reconstructed expected row. An old paid-period expiry alone does not mean
+Rails stopped billing. Never reuse the plan's shared-roster verdict.
+Organization-only grants are never written. The reason
 is concrete: the current access query inherits **any** organization-scoped row,
 including a row that also has a user, through the member flag. The dry-run
 `baseline.sharedReach` measures those unsafe reach relationships. A nonzero
@@ -117,6 +120,11 @@ Required inputs:
   before its COMMIT. The final read occurs while the DB scope is still locked.
   Any pending/open membership change for a locked subject or reached peer rolls
   back that batch. A failed or stale final producer read also rolls it back.
+  Roster HMACs and canary proof are computed before the final read; afterward
+  only synchronous validation and comparison precede COMMIT. A deletion arriving
+  in the remaining few milliseconds between final capture and COMMIT is detected
+  on the next run. This is not cross-system atomicity or a measured latency bound.
+  The separate erasure workflow removes access; this tool never revokes it.
   A stale plan-time file is not an apply-time deletion read.
 
 The open-erasure and exhausted files are re-read at both batch boundaries too. Custody

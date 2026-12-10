@@ -154,10 +154,14 @@ const opSchema = z
   })
   .refine(
     (op) =>
-      op.kind === "add"
-        ? op.before === null
-        : op.before !== null && bridgeLaterBoundary(op.before, op.after),
-    "bridge only adds or strictly extends dated boundaries",
+      op.after.userId === op.subject.userId &&
+      op.after.deletedAt === null &&
+      (op.kind === "add"
+        ? op.before === null && op.after.organizationId === null
+        : op.before !== null &&
+          bridgeLaterBoundary(op.before, op.after) &&
+          sameGrantScope(op.before, op.after)),
+    "bridge requires subject-only adds or strictly later dated boundaries with unchanged scope",
   );
 export type BridgeOp = z.infer<typeof opSchema>;
 export const heldSchema = z.strictObject({
@@ -210,8 +214,18 @@ export function canonicalBridge(value: unknown): string {
   }
   return JSON.stringify(value) ?? "null";
 }
+export function sameBridgeExpiry(a: string | null, b: string | null): boolean {
+  return a === null || b === null ? a === null && b === null : Date.parse(a) === Date.parse(b);
+}
+export function sameGrantScope(a: BridgeGrant, b: BridgeGrant): boolean {
+  const { expiresAt: _aExpiry, ...aScope } = a;
+  const { expiresAt: _bExpiry, ...bScope } = b;
+  return canonicalBridge(aScope) === canonicalBridge(bScope);
+}
 export function sameGrant(a: BridgeGrant | null, b: BridgeGrant | null): boolean {
-  return canonicalBridge(a) === canonicalBridge(b);
+  return a === null || b === null
+    ? a === null && b === null
+    : sameBridgeExpiry(a.expiresAt, b.expiresAt) && sameGrantScope(a, b);
 }
 export function freezeBridgePlan(draft: BridgeDraft) {
   const { held: _held, would: _would, ...data } = draft;

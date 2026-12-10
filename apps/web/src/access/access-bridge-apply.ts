@@ -16,6 +16,7 @@ import {
   bridgeWriterOwned,
   buildBridgePlan,
   validateBridgeInputs,
+  validateBridgeCustody,
 } from "./access-bridge-plan";
 import type { RailsAccessExport } from "./rails-access-delta";
 import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
@@ -135,7 +136,7 @@ export async function applyBridgePlan(input: {
         const allowed = fresh.ops.find(
           (candidate) => candidate.after.id === op.after.id && candidate.kind === op.kind,
         );
-        if (!allowed || canonicalBridge(op.after) !== canonicalBridge(allowed.after)) {
+        if (!allowed || !sameGrant(op.after, allowed.after)) {
           held.push({ ...op.subject, reason: "ambiguous", detail: "source-no-longer-authorized" });
           counts.heldCount++;
           return;
@@ -151,21 +152,32 @@ export async function applyBridgePlan(input: {
         counts.written++;
         counts.readback++;
       });
-      // Last external check while the DB scope is still locked, directly
-      // before this callback returns to the store's COMMIT. Check every locked
-      // peer too: an old org-scoped grant reaches more than its beneficiary.
+      // Hash every reached peer BEFORE the last custody read. After that read
+      // only synchronous validation/comparison runs before COMMIT: no crypto
+      // or external I/O. Cross-system atomicity is impossible here. A deletion
+      // arriving in the few ms from final capture to COMMIT is caught on the
+      // next run; erasure handling, not this grant-only tool, removes access.
+      const rosterHmacs = await sequenceBridge(
+        snapshot.users.filter((user) => normalizeSuppressionEmail(user.email)),
+        (user) => suppressionHmac(user.email, inputs.key),
+      );
+      const verifiedCanaries = canonicalBridge(inputs.canaries);
       const beforeCommit = await input.loadInputs();
       beforeCommit.maxAgeMs = plan.maxAgeMs;
-      await validateBridgeInputs(snapshot, beforeCommit, rails.manifest.exportedAt);
-      await sequenceBridge(snapshot.users, async (user) => {
-        if (!normalizeSuppressionEmail(user.email)) return;
-        const hmac = await suppressionHmac(user.email, inputs.key);
-        if (
-          inputs.pending.hmacs.includes(hmac) !== beforeCommit.pending.hmacs.includes(hmac) ||
-          inputs.open.hmacs.includes(hmac) !== beforeCommit.open.hmacs.includes(hmac)
+      validateBridgeCustody(beforeCommit, rails.manifest.exportedAt);
+      if (
+        beforeCommit.key !== inputs.key ||
+        canonicalBridge(beforeCommit.canaries) !== verifiedCanaries
+      )
+        throw new Error("custody identity proof changed before commit");
+      if (
+        rosterHmacs.some(
+          (hmac) =>
+            inputs.pending.hmacs.includes(hmac) !== beforeCommit.pending.hmacs.includes(hmac) ||
+            inputs.open.hmacs.includes(hmac) !== beforeCommit.open.hmacs.includes(hmac),
         )
-          throw new Error("deletion or open-erasure custody changed before commit");
-      });
+      )
+        throw new Error("deletion or open-erasure custody changed before commit");
       if (
         batch.some(
           (op) =>
