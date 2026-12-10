@@ -5,7 +5,7 @@ import {
   hmacSchema,
 } from "../apps/web/src/access/access-bridge-model";
 import { proofTime } from "../apps/web/src/access/returned-payer-proof";
-import { parseCompletedAuthority } from "./erasure-cb-authority-contract";
+import { axiomAuthoritySchema, canonicalAuthorityBytes } from "./erasure-cb-authority-contract";
 
 /** A custody receipt is a custodian-issued artifact, not a timestamp supplied
  * on the command line. Its original bytes and resulting scope both need review.
@@ -75,7 +75,12 @@ export function planConfirmedErasure(input: {
       authority: "custody_erase_receipt",
     }));
   } else {
-    const authority = parseCompletedAuthority(input.authorityBytes);
+    // PR 125's generic parser also admits custody/mixed records, including
+    // lower-bound evidence without a completion event. This route is Axiom-only;
+    // the separately reviewed custody-receipt adapter above stays independent.
+    const authority = axiomAuthoritySchema.parse(raw);
+    if (input.authorityBytes !== canonicalAuthorityBytes(authority))
+      throw new Error("AUTHORITY_NONCANONICAL");
     events = authority.records.map((row) => ({
       hmac: row.hmac,
       at: row.completedAt,

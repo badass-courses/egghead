@@ -28,7 +28,14 @@ import { purchaseSchema } from "@coursebuilder/core/schemas";
 const key = "synthetic-contract-key";
 void test("all recursive migration and scripts/sql CREATEs have explicit erasure ownership", async () => {
   const result = await assertWriterCoverage(fileURLToPath(new URL("../", import.meta.url)));
-  assert.equal(result.tables, 10);
+  const auditDdl = await readFile(
+    new URL("./sql/returned-payer-lift.sql", import.meta.url),
+    "utf8",
+  );
+  assert.deepEqual(createdTables(auditDdl, "scripts/sql/returned-payer-lift.sql"), [
+    "egghead_ErasureSuppressionAudit",
+  ]);
+  assert.equal(result.tables, 11);
   assert.ok(result.files >= 10);
 });
 void test("CREATE parser handles quotes, qualifiers and IF NOT EXISTS; never silently misses a second CREATE", () => {

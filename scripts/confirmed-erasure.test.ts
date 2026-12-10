@@ -3,6 +3,9 @@ import { test } from "node:test";
 import { canonicalBridge, bridgeHash } from "../apps/web/src/access/access-bridge-model";
 import { planConfirmedErasure, parseRearmPlan } from "./erasure-rearm-authority";
 import { fixtureAuthority } from "./fixtures/erasure-cb/completed-authority";
+import { axiomAuthoritySchema, parseCompletedAuthority } from "./erasure-cb-authority-contract";
+import { mergeCustodyAuthority } from "./erasure-cb-custody-authority";
+import { fixtureCustodyBytes, fixtureCustodyRecord } from "./fixtures/erasure-cb/custody-authority";
 const hmac = "a".repeat(64);
 const target = "b".repeat(64);
 const now = Date.parse("2026-12-10T00:00:00.000Z");
@@ -40,6 +43,31 @@ void test("Axiom adapter selects completed episode time, never capture time or t
   const frozen = plan(bytes);
   assert.equal(frozen.plan.ops[0]?.at, "2026-11-01T00:00:01.000Z");
   assert.equal(frozen.plan.ops[0]?.authority, "axiom_completed_episode");
+});
+void test("Axiom re-arm refuses valid mixed and custody-only PR 125 authorities", () => {
+  const other = "c".repeat(64);
+  const candidateBytes = JSON.stringify({ version: 2, hmacs: [hmac, other] });
+  const custodyBytes = fixtureCustodyBytes([fixtureCustodyRecord(hmac)]);
+  for (const records of [[], [{ hmac: other, erasedAt: "2026-11-01T00:00:00.000Z" }]]) {
+    const axiom = axiomAuthoritySchema.parse(
+      JSON.parse(
+        fixtureAuthority({
+          candidateBytes,
+          records,
+          candidateCount: 2,
+        }),
+      ),
+    );
+    const { authorityBytes } = mergeCustodyAuthority({
+      axiom,
+      candidateBytes,
+      custodyBytes,
+      custodySha256: bridgeHash(custodyBytes),
+      validationNowMs: now,
+    });
+    assert.equal(parseCompletedAuthority(authorityBytes, now).version, 3);
+    assert.throws(() => plan(authorityBytes), /version/);
+  }
 });
 void test("incomplete, noncanonical, duplicate, unrelated, changed or future authority cannot become a re-arm", () => {
   const base = receipt();

@@ -3,7 +3,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFile } from "node:fs/promises";
 import mysql from "mysql2/promise";
-import { bridgeRows, bridgeTarget } from "../apps/web/src/access/access-bridge-mysql";
+import {
+  bridgeRows,
+  bridgeTarget,
+  type BridgeDb,
+} from "../apps/web/src/access/access-bridge-mysql";
 import { sequenceBridge, canonicalBridge } from "../apps/web/src/access/access-bridge-model";
 import { planReturnedLifts, applyReturnedLifts } from "../apps/web/src/access/returned-payer-lift";
 import {
@@ -66,7 +70,18 @@ await test("native MySQL: fresh proof, lift-only update, audit, retry, rollback 
     const planned = await planReturnedLifts({ ...f, snapshot: await readLiftSnapshot(db) });
     assert.equal(planned.counts.paidPlanned, 1);
     const now = Date.parse("2026-12-10T00:01:00.000Z");
-    const store = returnedLiftMysqlStore(db);
+    const liftStatements: string[] = [];
+    const rearmStatements: string[] = [];
+    const capture = (statements: string[]): BridgeDb => ({
+      async execute(sql, values) {
+        statements.push(sql);
+        return db.execute(sql, values);
+      },
+      beginTransaction: () => db.beginTransaction(),
+      commit: () => db.commit(),
+      rollback: () => db.rollback(),
+    });
+    const store = returnedLiftMysqlStore(capture(liftStatements));
     const input = {
       ...f,
       plan: planned.plan,
@@ -340,7 +355,7 @@ await test("native MySQL: fresh proof, lift-only update, audit, retry, rollback 
       "re-arm is atomic and audited; old source return cannot authorize replay or a new plan",
       async () => {
         await db.beginTransaction();
-        await rearmErasureRows(db, {
+        await rearmErasureRows(capture(rearmStatements), {
           hmacs: [hash],
           evidenceSha256: "e".repeat(64),
           approvalSha256: "a".repeat(64),
@@ -378,6 +393,24 @@ await test("native MySQL: fresh proof, lift-only update, audit, retry, rollback 
         );
       },
     );
+    await t.test("lift and re-erasure writes lock suppression rows before mutation", () => {
+      for (const statements of [liftStatements, rearmStatements]) {
+        const reads = statements.filter(
+          (sql) =>
+            sql.startsWith("SELECT hmac, source,") &&
+            sql.includes("FROM egghead_ErasureSuppression"),
+        );
+        assert.ok(reads.length >= 2, "locked snapshot and readback must both execute");
+        assert.ok(reads.every((sql) => sql.endsWith("FOR UPDATE")));
+        const firstLock = statements.findIndex(
+          (sql) => sql.includes("FROM egghead_ErasureSuppression") && sql.endsWith("FOR UPDATE"),
+        );
+        const firstWrite = statements.findIndex((sql) =>
+          /^(UPDATE|INSERT INTO) egghead_ErasureSuppression /.test(sql),
+        );
+        assert.ok(firstLock >= 0 && firstWrite > firstLock, "lock precedes the first write");
+      }
+    });
   } finally {
     await renewalDb?.end();
     await db.end();
