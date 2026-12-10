@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 
 import { retiredMemberFeed } from "./feeds/retired";
+import { contentGapDestination } from "./routing/legacy-redirects";
 import { isLegacyShortLinkPath, legacyShortLinkGone } from "./routing/legacy-short-links";
 import { isRailsHost, railsHostRoute } from "./routing/rails-host";
 
@@ -10,6 +11,19 @@ export function proxy(request: NextRequest) {
   // Use Host, not a client-supplied X-Forwarded-Host. This must match the host
   // condition in next.config.ts; platform ingress must preserve Host.
   if (!isRailsHost(request)) {
+    const destination = contentGapDestination(request.nextUrl.pathname);
+    if (
+      destination &&
+      (request.method === "GET" || request.method === "HEAD") &&
+      !request.headers.has("next-action")
+    ) {
+      // Drop old query strings rather than copying tokens or stale filters to
+      // the fallback page. Never turn a POST/server action into a home redirect.
+      return NextResponse.redirect(new URL(destination, request.url), {
+        status: 307,
+        headers: PRIVATE_HEADERS,
+      });
+    }
     return NextResponse.next();
   }
 
@@ -44,5 +58,8 @@ export function proxy(request: NextRequest) {
 }
 
 export const config = {
-  matcher: [{ source: "/:path*", has: [{ type: "host", value: "app\\.egghead\\.io" }] }],
+  matcher: [
+    { source: "/:path*", has: [{ type: "host", value: "app\\.egghead\\.io" }] },
+    "/((?!api(?:/|$)|_next(?:/|$)).*)",
+  ],
 };

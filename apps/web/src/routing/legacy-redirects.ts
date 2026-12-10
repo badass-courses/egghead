@@ -32,6 +32,28 @@ export type RetiredRoute = {
 };
 
 import { FEED_RSS_SUFFIX_REWRITES } from "../feeds/rewrites";
+import contentGaps from "./content-gap-redirects.json";
+
+// Finite public content gaps captured from the live sitemaps and 720h request
+// paths on 2026-11-30. The public proxy uses this lookup after Next's existing
+// redirects, but before generic content pages can return a 404. Keeping the
+// census out of Next's redirect manifest avoids thousands of platform routes.
+// These are temporary redirects: a future content import can remove an entry
+// without fighting a browser's permanently cached redirect. Unknown URLs,
+// API/auth/account routes, feeds, and writes keep their existing semantics.
+export const CONTENT_GAP_REDIRECTS: readonly Pick<LegacyRedirect, "source" | "destination">[] = [
+  ...contentGaps.home.map((source) => ({ source, destination: "/" })),
+  ...Object.entries(contentGaps.targets).map(([source, destination]) => ({ source, destination })),
+];
+
+const contentGapRedirects = new Map<string, string>(
+  CONTENT_GAP_REDIRECTS.map(({ source, destination }) => [source, destination] as const),
+);
+
+export function contentGapDestination(pathname: string): string | undefined {
+  const path = pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
+  return contentGapRedirects.get(path);
+}
 
 export const RETIRED_ROUTE_HANDLER_PREFIX = "/api/retired";
 

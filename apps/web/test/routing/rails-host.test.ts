@@ -29,7 +29,7 @@ void test("Next reserves the legacy host for the host map, including trailing sl
       assert.equal(response.status, host === legacyHost ? 200 : 308);
       assert.equal(
         unstable_doesMiddlewareMatch({ config, url, headers, nextConfig }),
-        host === legacyHost,
+        true, // Public page requests also run the finite content-gap lookup.
       );
     }),
   );
@@ -84,7 +84,10 @@ void test("non-legacy Host ignores a spoofed legacy X-Forwarded-Host", () => {
       const response = proxy(new NextRequest(url, { headers }));
       assert.equal(response.headers.get("x-middleware-next"), "1");
       assert.equal(response.headers.get("location"), null);
-      assert.equal(unstable_doesMiddlewareMatch({ config, url, headers, nextConfig }), false);
+      assert.equal(
+        unstable_doesMiddlewareMatch({ config, url, headers, nextConfig }),
+        unstable_doesMiddlewareMatch({ config, url, headers: { host }, nextConfig }),
+      );
     }
   }
 });
