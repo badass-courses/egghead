@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
-import { readFile, mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { readFile, mkdtemp, mkdir, writeFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { homedir } from "node:os";
 import { gunzipSync } from "node:zlib";
@@ -22,8 +22,9 @@ import { makeTaskOverrides, buildTaskBundle } from "./erasure-cb-prepare-rails-t
 import { openPlan } from "./erasure-cb-pass";
 import { railsEvidenceSchema } from "./erasure-cb-evidence";
 import { decryptRailsFile } from "./erasure-cb-decrypt-rails";
-import { parseCompletedAuthority } from "./erasure-cb-authority-contract";
+import { authorityQueries, parseCompletedAuthority } from "./erasure-cb-authority-contract";
 import { fixtureAuthority } from "./fixtures/erasure-cb/completed-authority";
+import { sequence } from "./erasure-cb-sequence";
 
 const run = promisify(execFile);
 const pair = generateKeyPairSync("rsa", {
@@ -92,6 +93,103 @@ void test("v2 authority requires completed provenance, exact query descriptor an
     },
   ])
     assert.throws(() => sealTaskInput({ ...input, authorityBytes: JSON.stringify(invalid) }));
+});
+void test("Node and the real Ruby exporter reject the same malformed authority files without output", async (t) => {
+  const input = handoff();
+  const authority = parseCompletedAuthority(input.authorityBytes);
+  const record = authority.records[0];
+  assert.ok(record);
+  const endTime = "2026-11-02T18:00:00.000Z";
+  const queries = authorityQueries(endTime);
+  const otherWindowReceipt = {
+    ...authority.receipt,
+    ...queries,
+    endTime,
+    querySha256: transportSha(
+      JSON.stringify({
+        dataset: authority.receipt.dataset,
+        apiHost: authority.receipt.apiHost,
+        ...queries,
+        startTime: authority.receipt.startTime,
+        endTime,
+      }),
+    ),
+  };
+  const cases = [
+    { name: "unknown authority root key", value: { ...authority, unexpected: true } },
+    {
+      name: "unknown receipt key",
+      value: { ...authority, receipt: { ...authority.receipt, unexpected: true } },
+    },
+    {
+      name: "unknown record key",
+      value: {
+        ...authority,
+        records: [{ ...record, unexpected: true }, ...authority.records.slice(1)],
+      },
+    },
+    {
+      name: "unknown held counter key",
+      value: {
+        ...authority,
+        receipt: { ...authority.receipt, held: { ...authority.receipt.held, unexpected: 0 } },
+      },
+    },
+    { name: "missing authority version", value: { ...authority, version: undefined } },
+    { name: "string authority version", value: { ...authority, version: "2" } },
+    {
+      name: "missing receipt version",
+      value: { ...authority, receipt: { ...authority.receipt, version: undefined } },
+    },
+    {
+      name: "string receipt version",
+      value: { ...authority, receipt: { ...authority.receipt, version: "2" } },
+    },
+    {
+      name: "receipt from a different window",
+      value: { ...authority, receipt: otherWindowReceipt },
+    },
+  ];
+  const dir = await mkdtemp(
+    path.join(process.env["TMPDIR"] ?? homedir(), "erasure-authority-parity-"),
+  );
+  const candidate = path.join(dir, "candidates.json");
+  await writeFile(candidate, input.candidateBytes);
+  await sequence([...cases.entries()], async ([index, item]) => {
+    await t.test(item.name, async () => {
+      const bytes = JSON.stringify(item.value);
+      assert.throws(() => sealTaskInput({ ...input, authorityBytes: bytes }));
+      const authorityPath = path.join(dir, `authority-${index}.json`);
+      const output = path.join(dir, `output-${index}.sealed`);
+      await writeFile(authorityPath, bytes);
+      await assert.rejects(
+        run(
+          "ruby",
+          [fileURLToPath(new URL("fixtures/erasure-cb/rails-runner.rb", import.meta.url))],
+          {
+            env: {
+              ...process.env,
+              ERASURE_SUPPRESSION_HMAC_KEY: key,
+              EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: key,
+              ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM: pair.publicKey,
+              ERASURE_CANDIDATE_FILE: candidate,
+              ERASURE_DATE_AUTHORITY_FILE: authorityPath,
+              ERASURE_DATE_AUTHORITY_SHA256: transportSha(bytes),
+              ERASURE_RAILS_EVIDENCE_OUT: output,
+              ERASURE_FIXTURE_RAISE: "0",
+            },
+          },
+        ),
+        (error: unknown) => {
+          const failure = z.object({ stdout: z.string(), stderr: z.string() }).parse(error);
+          assert.equal(failure.stdout, "");
+          assert.match(failure.stderr, /RAILS_READ_OR_AUTHORITY_INVALID/);
+          return true;
+        },
+      );
+      await assert.rejects(stat(output), { code: "ENOENT" });
+    });
+  });
 });
 void test("Ruby also rejects legacy authority before model reads", async () => {
   const legacy = fileURLToPath(new URL("fixtures/erasure-cb/authority-v1.json", import.meta.url));

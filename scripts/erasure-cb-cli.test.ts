@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID, createHash } from "node:crypto";
+import { randomUUID, createHash, generateKeyPairSync } from "node:crypto";
 import { readFile, writeFile, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -38,7 +38,8 @@ import {
   lockPrimaryRows,
 } from "./erasure-cb-reads";
 import { sequence } from "./erasure-cb-sequence";
-import { ErasureError, temporalEvidence } from "./erasure-cb-evidence";
+import { ErasureError, temporalEvidence, railsEvidenceSchema } from "./erasure-cb-evidence";
+import { decryptTransport } from "./erasure-cb-transport";
 import { collectAuthority } from "./erasure-cb-authority";
 import { parseCompletedAuthority } from "./erasure-cb-authority-contract";
 
@@ -519,7 +520,7 @@ const receiptData = async (file: string) =>
       ),
     })
     .parse(JSON.parse(await readFile(file, "utf8")));
-void test("fresh completed-deletion authority drives native CB returner hold after the chosen start", async () =>
+void test("fresh v2 authority through the real Ruby exporter and native CB pass preserves a returner active during deletion", async () =>
   fixture(async (f) => {
     const candidateBytes = JSON.stringify({ version: 2, hmacs: [f.hmac] }) + "\n";
     const rows = [
@@ -569,20 +570,67 @@ void test("fresh completed-deletion authority drives native CB returner hold aft
     });
     const parsed = parseCompletedAuthority(authority.authorityBytes);
     const record = parsed.records[0];
-    const template = f.evidence.facts[0];
-    assert.ok(record && template);
-    // This is the Rails evidence boundary fixture; actual Ruby exporter parity
-    // and v2 validation are covered by the Ruby and bootstrap round-trip suites.
-    const bytes = sealPlan(
-      {
-        ...f.evidence,
-        erasureDateAuthority: parsed.approval,
-        erasureAuthoritySha256: sha(authority.authorityBytes),
-        facts: [{ hmac: f.hmac, evidence: { ...template.evidence, erasureAt: record.erasedAt } }],
-      },
-      key,
-      "rails-evidence",
+    assert.ok(record);
+    const recipient = generateKeyPairSync("rsa", {
+      modulusLength: 3072,
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    const candidatePath = path.join(f.dir, "fresh-candidates.json");
+    const authorityPath = path.join(f.dir, "fresh-authority.json");
+    const modelsPath = path.join(f.dir, "fresh-rails-models.json");
+    const exportedPath = path.join(f.dir, "fresh-ruby-export.sealed");
+    await writeFile(candidatePath, candidateBytes);
+    await writeFile(authorityPath, authority.authorityBytes);
+    // Only ActiveRecord/model access is stubbed: execute the actual exporter,
+    // authority validation, read-only transaction and recipient encryption.
+    await writeFile(
+      modelsPath,
+      JSON.stringify({
+        User: [
+          {
+            id: 42,
+            email: "erase@example.invalid",
+            created_at: "2020-01-01T00:00:00.000Z",
+            current_sign_in_at: null,
+            last_sign_in_at: null,
+          },
+        ],
+        "Mailkick::OptOut": [],
+        Contact: [],
+        Subscription: [],
+        Account: [],
+        AccountSubscription: [],
+        SellablePurchase: [],
+        Gift: [],
+      }),
     );
+    const result = await promisify(execFile)(
+      "ruby",
+      [fileURLToPath(new URL("fixtures/erasure-cb/rails-runner.rb", import.meta.url))],
+      {
+        env: {
+          ...process.env,
+          ERASURE_SUPPRESSION_HMAC_KEY: key,
+          EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: key,
+          ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM: recipient.publicKey,
+          ERASURE_CANDIDATE_FILE: candidatePath,
+          ERASURE_DATE_AUTHORITY_FILE: authorityPath,
+          ERASURE_DATE_AUTHORITY_SHA256: sha(authority.authorityBytes),
+          ERASURE_RAILS_EVIDENCE_OUT: exportedPath,
+          ERASURE_FIXTURE_MODELS: modelsPath,
+          ERASURE_FIXTURE_RAISE: "0",
+        },
+      },
+    );
+    assert.equal(result.stderr, "");
+    const bytes = await readFile(exportedPath, "utf8");
+    assert.equal(decryptTransport(result.stdout, recipient.privateKey).toString(), bytes);
+    const evidence = railsEvidenceSchema.parse(openPlan(bytes, key, "rails-evidence"));
+    assert.equal(evidence.erasureAuthoritySha256, sha(authority.authorityBytes));
+    assert.equal(evidence.candidateSha256, sha(candidateBytes));
+    assert.equal(evidence.facts[0]?.evidence.erasureAt, record.erasedAt);
+    assert.equal(evidence.facts[0]?.evidence.coverage, "complete");
     await writeFile(f.railsPath, bytes);
     f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
     await f.db.query("ALTER TABLE egghead_Account ADD createdAt timestamp NULL");

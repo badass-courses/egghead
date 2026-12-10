@@ -68,11 +68,17 @@ module ErasureCbSupport
     Base64.strict_encode64(JSON.generate({ version: 1, algorithm: 'RSA-3072-OAEP-SHA256+AES-256-GCM', recipientSha256: fingerprint, plaintextSha256: plaintext_sha, wrappedKey: Base64.strict_encode64(wrapped), iv: iv.unpack1('H*'), tag: cipher.auth_tag.unpack1('H*'), ciphertext: Base64.strict_encode64(ciphertext) }))
   end
 
+  def self.exact_keys(value, keys, error)
+    raise error unless value.is_a?(Hash) && value.keys.sort == keys.sort
+  end
+
   # Reject pre-completion authority even if a caller bypasses the Node sealer.
   def self.completed_authority(authority, candidate_bytes)
     raise 'AUTHORITY_V1_START_ONLY_REFUSED' if authority.fetch('version') == 1
+    exact_keys(authority, %w[version approval receipt records], 'date_authority_keys')
     raise 'date_authority_version' unless authority.fetch('version') == 2
     receipt = authority.fetch('receipt')
+    exact_keys(receipt, %w[version policy dataset apiHost apl countApl startTime endTime querySha256 candidateSha256 rowCount no_email matchedEvents authorityRecords held], 'date_authority_receipt_keys')
     raise 'date_authority_policy' unless receipt.fetch('version') == 2 && receipt.fetch('policy') == 'completed-deletion-start-v2'
     start_time = '2026-02-04T00:00:00.000Z'
     end_time = receipt.fetch('endTime')
@@ -97,6 +103,7 @@ module ErasureCbSupport
     raise 'date_authority_coverage' unless receipt.fetch('authorityRecords') == events.length && receipt.fetch('matchedEvents') <= receipt.fetch('rowCount') && events.length <= receipt.fetch('matchedEvents') && held.values.sum + events.length == targets.length
     raise 'date_authority_duplicates' unless events.map { |row| row.fetch('hmac') }.uniq.length == events.length
     events.each do |row|
+      exact_keys(row, %w[hmac erasedAt completedAt source], 'date_authority_record_keys')
       raise 'date_authority_source' unless row.fetch('source') == 'axiom-completed-deletion-start' && targets.include?(row.fetch('hmac'))
       erased = row.fetch('erasedAt')
       completed = row.fetch('completedAt')

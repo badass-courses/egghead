@@ -213,9 +213,16 @@ void test("documented pnpm authority, reviewed-source bundle, overrides and decr
       "--out",
       path.join(dir, "legacy.gz"),
     ]),
-    /AUTHORITY_V1_START_ONLY_REFUSED/,
+    (error: unknown) => {
+      const failure = z.object({ stderr: z.string() }).parse(error);
+      const refusal = failure.stderr.match(/AUTHORITY_V1_START_ONLY_REFUSED/)?.[0];
+      assert.equal(refusal, "AUTHORITY_V1_START_ONLY_REFUSED");
+      console.log(`v1 pnpm bundle stderr (code only): ${refusal}`);
+      return true;
+    },
   );
   await assert.rejects(stat(path.join(dir, "legacy.gz")), { code: "ENOENT" });
+  console.log("v1 pnpm bundle output: not written (stat ENOENT)");
   assert.equal(await git("rev-parse", "origin/main"), revision);
   const bytes = await readFile(bundle);
   const unpacked = z
