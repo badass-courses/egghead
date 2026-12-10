@@ -275,6 +275,8 @@ export async function discover(
       ? (references.get(row["merchantCustomerId"]) ?? new Set<string>())
       : new Set<string>(),
   );
+  // This ledger defines the erased identities: broad payload discovery must not
+  // treat its own suppression hashes as copied identity data. Read tombstones above.
   await sequence(
     [...new Set(columns.map((c) => c.table))]
       .filter((t) => t !== "egghead_ErasureSuppression")

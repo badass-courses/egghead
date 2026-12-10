@@ -119,6 +119,7 @@ export const retainedWriterPolicies = new Map([
   ["GrantEventReceipt", "keyed-receipt"],
   ["GrantSubscriptionMap", "provider-source-map"],
   ["GrantEventResolution", "keyed-resolution"],
+  ["GrantEventParked", "keyed-parked"],
   ["RenewalNoticeSubscription", "provider-mutex"],
   ["RenewalNoticeClaim", "keyed-claim"],
 ]);

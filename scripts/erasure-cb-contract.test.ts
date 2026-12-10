@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { readdir, readFile } from "node:fs/promises";
 import { sequence } from "./erasure-cb-sequence";
 import { connect } from "./erasure-cb-store";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
@@ -7,6 +8,7 @@ import { readStripe, createGuestLedger, type BillingIdentity } from "./erasure-c
 import { openPlan, sealPlan } from "./erasure-cb-pass";
 import {
   sha,
+  retainedWriterPolicies,
   publicReceipt,
   buildPlan,
   type Candidate,
@@ -15,6 +17,40 @@ import {
 } from "./erasure-cb-model";
 import { purchaseSchema } from "@coursebuilder/core/schemas";
 const key = "synthetic-contract-key";
+void test("every grant and renewal migration table has an explicit retained-writer policy", async () => {
+  const directories = [
+    new URL("../apps/web/src/subscriptions/grants/migrations/", import.meta.url),
+    new URL("../apps/web/src/subscriptions/renewal/migrations/", import.meta.url),
+  ];
+  const tables = new Set<string>();
+  await Promise.all(
+    directories.map(async (directory) => {
+      const files = (await readdir(directory)).filter((name) => name.endsWith(".sql"));
+      assert.ok(files.length > 0);
+      await Promise.all(
+        files.map(async (file) => {
+          const sql = (await readFile(new URL(file, directory), "utf8")).replace(/^\s*--.*$/gm, "");
+          const creates = [
+            ...sql.matchAll(
+              /\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?`?([A-Za-z_][A-Za-z0-9_]*)`?\s*\(/gi,
+            ),
+          ];
+          assert.ok(creates.length > 0, `No CREATE TABLE parsed from ${file}`);
+          for (const match of creates) {
+            const name = match[1];
+            assert.ok(name);
+            assert.ok(
+              retainedWriterPolicies.has(name),
+              `Missing retained-writer policy for ${name} (${file})`,
+            );
+            tables.add(name);
+          }
+        }),
+      );
+    }),
+  );
+  assert.deepEqual([...tables].toSorted(), [...retainedWriterPolicies.keys()].toSorted());
+});
 void test("published CourseBuilder purchase schema accepts retained money with NULL buyer/user", () => {
   const parsed = purchaseSchema.safeParse({
     id: "retained",

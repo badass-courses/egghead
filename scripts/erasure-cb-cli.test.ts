@@ -1891,7 +1891,7 @@ for (const personal of ["email", "user-id"])
         1,
       );
     }));
-void test("all six named writer tables are retained, maps preserve provider/source IDs and other prefixes stay ignored", async () =>
+void test("all seven named writer tables are retained, maps preserve provider/source IDs and other prefixes stay ignored", async () =>
   fixture(async (f) => {
     await writerTables(f);
     await f.db.query(
@@ -1902,6 +1902,9 @@ void test("all six named writer tables are retained, maps preserve provider/sour
       JSON.stringify({ email: "erase@example.invalid" }),
     ]);
     await f.db.execute("INSERT INTO GrantEventClaim VALUES ('evt_retained','2020-01-01 00:00:00')");
+    await f.db.execute(
+      "INSERT INTO GrantEventParked(stripeEventId,parkedAt,reason) VALUES ('evt_retained',1,'fixture')",
+    );
     await f.db.execute("INSERT INTO GrantEventReceipt VALUES (?,1,?)", [
       "evt_retained",
       JSON.stringify({ subjectRef: sha("synthetic-keyed-ref") }),
@@ -1946,6 +1949,7 @@ void test("all six named writer tables are retained, maps preserve provider/sour
       "GrantEventReceipt",
       "GrantSubscriptionMap",
       "GrantEventResolution",
+      "GrantEventParked",
       "RenewalNoticeSubscription",
       "RenewalNoticeClaim",
     ];
@@ -1964,6 +1968,7 @@ void test("all six named writer tables are retained, maps preserve provider/sour
       .parse(JSON.parse(await readFile(f.out, "utf8")));
     assert.ok(audit.ignoredTables.includes("unrelated_GrantEventReceipt"));
     assert.deepEqual(Object.keys(audit.retainedWriterPolicies).toSorted(), tables.toSorted());
+    assert.equal(audit.retainedWriterPolicies["GrantEventParked"], "keyed-parked");
     assert.ok(tables.every((table) => !audit.ignoredTables.includes(table)));
     assert.equal((await receiptData(f.out)).expectedDeleteCount, 1);
     const forbidden = {

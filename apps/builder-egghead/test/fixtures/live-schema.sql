@@ -4,6 +4,13 @@ CREATE TABLE `GrantEventClaim` (
   PRIMARY KEY (`stripeEventId`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
+CREATE TABLE `GrantEventParked` (
+  `stripeEventId` varchar(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  `parkedAt` bigint unsigned NOT NULL,
+  `reason` varchar(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  PRIMARY KEY (`stripeEventId`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
 CREATE TABLE `GrantEventReceipt` (
   `stripeEventId` varchar(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   `observedAt` bigint unsigned NOT NULL,
