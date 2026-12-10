@@ -6,7 +6,11 @@ import { drizzle, type MySql2Database } from "drizzle-orm/mysql2";
 
 import { getEggheadMysqlPool } from "./local-docker";
 import { getAuthMysqlPool } from "./auth-database";
-import { isConstrainedAuthEnabled } from "../coursebuilder/login-only-canary";
+import {
+  isConstrainedAuthEnabled,
+  isLoginOnlyCanary,
+  requireConstrainedAuth,
+} from "../coursebuilder/login-only-canary";
 import { mysqlTable } from "./mysql-table";
 import * as schema from "./schema";
 
@@ -58,6 +62,22 @@ export function getCourseBuilderAdapter() {
 }
 
 let authAdapter: CourseBuilderAuthAdapter | undefined;
+let eligibilityAdapter: CourseBuilderAuthAdapter | undefined;
+
+/** Raw exact identity lookup only for the canary's fixed three-read eligibility
+ * sequence. Its caller must perform BOTH authoritative suppression reads before
+ * accepting the result; the generic guarded lookup can short-circuit too early.
+ */
+export async function getAuthUserForLoginOnlyEligibility(email: string) {
+  requireConstrainedAuth();
+  if (!isLoginOnlyCanary()) throw new Error("Login-only identity capability is disabled");
+  eligibilityAdapter ??= mySqlDrizzleAdapter(
+    drizzle(getAuthMysqlPool(), { mode: "default", schema }),
+    mysqlTable,
+  );
+  if (!eligibilityAdapter.getUserByEmail) throw new Error("Auth identity lookup is unavailable");
+  return eligibilityAdapter.getUserByEmail(email);
+}
 
 /** Only opted-in constrained auth facades receive this separately guarded writer. */
 export function getAuthCourseBuilderAdapter() {

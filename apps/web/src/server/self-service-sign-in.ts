@@ -13,12 +13,22 @@ import { getErasureSelfService } from "../coursebuilder/self-service-runtime";
 import { getEnv } from "../env";
 import { signIn } from "./auth";
 import { isBetaAuthEnabled, requireBetaAuthSuppressionKey } from "../coursebuilder/auth-capability";
+import { startLoginOnlyResponseFloor } from "../coursebuilder/login-only-response-floor";
 
 /** Only signInWithEmail's validated server action calls this function. The
  * public Auth.js route keeps its ordinary config and strict token adapter.
  * There is no client-provided purpose flag or process-wide bypass state.
  */
 export async function signInFromOwnForm(input: { email: string; form: FormData }) {
+  const finish = isLoginOnlyCanary() ? startLoginOnlyResponseFloor() : undefined;
+  try {
+    return await performOwnFormSignIn(input);
+  } finally {
+    await finish?.();
+  }
+}
+
+async function performOwnFormSignIn(input: { email: string; form: FormData }) {
   if (!isEmailAuthConfigured()) throw new Error("Email sign-in is disabled");
   const secret = authConfig.secret;
   if (!secret) throw new Error("Email sign-in secret is missing");

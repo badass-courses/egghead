@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ResponseCookie } from "next/dist/compiled/@edge-runtime/cookies";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { LOGIN_ONLY_RESPONSE_FLOOR_MS } from "../../src/coursebuilder/login-only-response-floor";
 
 // Only platform context, SQL transport and outgoing HTTP are replaced. Auth.js,
 // the assembled providers, both storage guards and application routes are real.
@@ -24,6 +25,7 @@ const fixture = vi.hoisted(() => ({
   afterTasks: new Array<() => Promise<void>>(),
   failAfterSchedule: false,
   providerDelayMs: 0,
+  dbDelayMs: 0,
 }));
 vi.mock("next/server", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
@@ -57,6 +59,7 @@ vi.mock("mysql2/promise", () => ({
       ) {
         const sql = typeof input === "string" ? input : input.sql;
         fixture.sql.push({ sql, values, reader });
+        await dbLatency();
         if (fixture.failSql) throw new Error(`synthetic SQL failure ${MEMBER} ${LINK_MATERIAL}`);
         if (reader && !/^select /i.test(sql)) throw new Error("Reader cannot write");
         let rows: Array<Record<string, unknown>> = [];
@@ -131,12 +134,13 @@ vi.mock("mysql2/promise", () => ({
         end: async () => {},
         pool: { on: () => {} },
         getConnection: async () => {
+          await dbLatency();
           const saved = new Map(fixture.tokens);
           return {
             query,
             execute: query,
-            beginTransaction: async () => {},
-            commit: async () => {},
+            beginTransaction: dbLatency,
+            commit: dbLatency,
             rollback: async () => {
               fixture.tokens.clear();
               for (const [key, value] of saved) fixture.tokens.set(key, value);
@@ -177,6 +181,7 @@ beforeEach(async () => {
   fixture.afterTasks.length = 0;
   fixture.failAfterSchedule = false;
   fixture.providerDelayMs = 0;
+  fixture.dbDelayMs = 0;
   sent.length = 0;
   logs.length = 0;
   providerFails = false;
@@ -240,6 +245,15 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
+async function dbLatency() {
+  if (fixture.dbDelayMs) await new Promise((resolve) => setTimeout(resolve, fixture.dbDelayMs));
+}
+function percentile(values: number[], quantile: number) {
+  const sorted = values.toSorted((a, b) => a - b);
+  const result = sorted[Math.ceil(quantile * sorted.length) - 1];
+  if (result === undefined) throw new Error("Missing timing samples");
+  return result;
+}
 function median(values: number[]) {
   expect(values).toHaveLength(30);
   const sorted = values.toSorted((a, b) => a - b);
@@ -404,8 +418,38 @@ it("failed after scheduling stays generic and emits the same fixed signal", asyn
   expect(logs).toEqual([["[auth] Login-only email delivery failed"]]);
   assertPrivateLogs();
 });
+it.each(["member", "unknown", "suppressed", "erased", "failed-read"])(
+  "%s always performs suppression, exact user lookup, suppression on the auth pool",
+  async (identity) => {
+    if (identity === "suppressed" || identity === "erased")
+      fixture.suppressed.add(await suppressionHmac(MEMBER, KEY));
+    if (identity === "erased") fixture.users.clear();
+    fixture.failSql = identity === "failed-read";
+    const { getLoginOnlyAuthStorage } = await import("../../src/server/beta-auth-storage");
+    fixture.sql.length = 0;
+    const user = await getLoginOnlyAuthStorage().getUserByEmail(
+      identity === "unknown" ? UNKNOWN : MEMBER,
+    );
+    expect(Boolean(user)).toBe(identity === "member");
+    expect(
+      fixture.sql.map(({ sql, reader }) => ({
+        table: sql.includes("from `egghead_ErasureSuppression`")
+          ? "suppression"
+          : sql.includes("from `egghead_User`")
+            ? "user"
+            : "unexpected",
+        reader,
+      })),
+    ).toEqual([
+      { table: "suppression", reader: false },
+      { table: "user", reader: false },
+      { table: "suppression", reader: false },
+    ]);
+    assertPrivateLogs();
+  },
+);
 it.each(["public", "own-form"])(
-  "%s: 30 warm requests per identity stay within 20ms with 250ms Postmark latency",
+  "%s: 30 warm requests per identity stay within 20ms at median and p90 with DB latency",
   async (surface) => {
     type Identity = "member" | "unknown" | "suppressed" | "erased";
     const identities: Identity[] = ["member", "unknown", "suppressed", "erased"];
@@ -419,12 +463,14 @@ it.each(["public", "own-form"])(
     if (!user) throw new Error("Missing synthetic member");
     const hash = await suppressionHmac(MEMBER, KEY);
     fixture.providerDelayMs = 250;
+    fixture.dbDelayMs = 30;
     const sample = async (index: number): Promise<void> => {
       if (index === 140) return;
       const identity = identities[index % identities.length];
       if (!identity) throw new Error("Missing timing identity");
       fixture.users.set("existing", user);
       fixture.tokens.clear();
+      fixture.sql.length = 0;
       fixture.suppressed.clear();
       if (identity === "suppressed" || identity === "erased") fixture.suppressed.add(hash);
       if (identity === "erased") fixture.users.delete("existing");
@@ -435,21 +481,39 @@ it.each(["public", "own-form"])(
       const elapsed = performance.now() - start;
       if (index >= 20) samples[identity].push(elapsed);
       expect(fixture.tokens.size).toBe(identity === "member" ? 2 : 0);
+      expect(
+        fixture.sql
+          .filter(({ sql }) => sql.startsWith("select "))
+          .map(({ sql }) => (sql.includes("from `egghead_User`") ? "user" : "suppression")),
+      ).toEqual(["suppression", "user", "suppression", "suppression", "user", "suppression"]);
       await flushAfter();
       return sample(index + 1);
     };
     await sample(0);
     const medians = identities.map((identity) => ({ identity, ms: median(samples[identity]) }));
+    const p90 = identities.map((identity) => ({
+      identity,
+      ms: percentile(samples[identity], 0.9),
+    }));
+    const p99 = identities.map((identity) => ({
+      identity,
+      ms: percentile(samples[identity], 0.99),
+    }));
     const gap =
       Math.max(...medians.map((result) => result.ms)) -
       Math.min(...medians.map((result) => result.ms));
+    const p90Gap =
+      Math.max(...p90.map((result) => result.ms)) - Math.min(...p90.map((result) => result.ms));
     process.stdout.write(
-      `CANARY_TIMING ${JSON.stringify({ surface, delayMs: 250, samples: 30, medians, gapMs: gap })}\n`,
+      `CANARY_TIMING ${JSON.stringify({ surface, mailDelayMs: 250, dbDelayMs: 30, samples: 30, medians, p90, p99, gapMs: gap, p90GapMs: p90Gap })}\n`,
     );
     expect(gap).toBeLessThan(20);
+    expect(p90Gap).toBeLessThan(20);
+    for (const values of Object.values(samples))
+      expect(Math.min(...values)).toBeGreaterThanOrEqual(LOGIN_ONLY_RESPONSE_FLOOR_MS);
     assertPrivateLogs();
   },
-  60_000,
+  180_000,
 );
 it("binding insertion failure rolls back the ordinary token and keeps its fixed signal", async () => {
   fixture.failBindingInsert = true;
@@ -515,13 +579,33 @@ it.each([
     recipient: "sec-test+eh-after@qa.ratking.sh",
     outcome: "sent",
   },
-  { deployment: "preview", runtime: "production", flag: "1", recipient: MEMBER, outcome: "sent" },
+  {
+    deployment: "preview",
+    runtime: "production",
+    flag: "1",
+    recipient: MEMBER,
+    outcome: "nonfixture",
+  },
+  {
+    deployment: "preview",
+    runtime: "production",
+    flag: undefined,
+    recipient: MEMBER,
+    outcome: "sent",
+  },
+  {
+    deployment: undefined,
+    runtime: "production",
+    flag: "1",
+    recipient: "sec-test+eh-after@qa.ratking.sh",
+    outcome: "refused",
+  },
   {
     deployment: "preview",
     runtime: "production",
     flag: "1",
     recipient: "sec-test+eh-after@other.example.test",
-    outcome: "sent",
+    outcome: "nonfixture",
   },
 ])(
   "synthetic failure probe $deployment/$runtime/$flag/$recipient: $outcome",
@@ -548,7 +632,9 @@ it.each([
       await expect(result).rejects.toThrow(
         outcome === "failure"
           ? "Synthetic mail delivery failure"
-          : "Synthetic mail probe is unavailable",
+          : outcome === "nonfixture"
+            ? "Synthetic mail probe requires a fixture address"
+            : "Synthetic mail probe is unavailable",
       );
       expect(fetchEmail).not.toHaveBeenCalled();
     }
