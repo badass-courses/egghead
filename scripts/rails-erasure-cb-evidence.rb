@@ -23,14 +23,7 @@ begin
   authority_bytes = File.binread(ENV.fetch('ERASURE_DATE_AUTHORITY_FILE'))
   raise 'date_authority_sha' unless Digest::SHA256.hexdigest(authority_bytes) == ENV.fetch('ERASURE_DATE_AUTHORITY_SHA256')
   authority = JSON.parse(authority_bytes)
-  raise 'date_authority' unless authority.fetch('version') == 1 && !authority.fetch('approval').to_s.empty?
-  events = authority.fetch('records')
-  raise 'date_authority_duplicates' unless events.map { |row| row.fetch('hmac') }.uniq.length == events.length
-  events.each do |row|
-    raise 'date_authority_source' unless row.fetch('source') == 'axiom-deletion-started' && row.fetch('hmac').match?(/\A[a-f0-9]{64}\z/)
-    raise 'date_authority_timezone' unless row.fetch('erasedAt').match?(/(?:Z|[+-]\d{2}:\d{2})\z/)
-    Time.iso8601(row.fetch('erasedAt'))
-  end
+  events = ErasureCbSupport.completed_authority(authority, candidate_bytes)
   dates = events.to_h { |row| [row.fetch('hmac'), row.fetch('erasedAt')] }
   ActiveRecord::Base.logger = nil
   hash_email = ->(email) { ErasureCbSupport.hash_email(email, key) }

@@ -22,6 +22,8 @@ import { makeTaskOverrides, buildTaskBundle } from "./erasure-cb-prepare-rails-t
 import { openPlan } from "./erasure-cb-pass";
 import { railsEvidenceSchema } from "./erasure-cb-evidence";
 import { decryptRailsFile } from "./erasure-cb-decrypt-rails";
+import { parseCompletedAuthority } from "./erasure-cb-authority-contract";
+import { fixtureAuthority } from "./fixtures/erasure-cb/completed-authority";
 
 const run = promisify(execFile);
 const pair = generateKeyPairSync("rsa", {
@@ -43,18 +45,69 @@ function handoff(count = 3) {
     transportSha(`synthetic-subject-${i}`),
   ).toSorted((a, b) => a.localeCompare(b));
   const candidateBytes = JSON.stringify({ version: 2, hmacs }) + "\n";
-  const authorityBytes =
-    JSON.stringify({
-      version: 1,
-      approval: `axiom-query:${transportSha("synthetic-query")}`,
-      records: hmacs.map((hmac, i) => ({
-        hmac,
-        erasedAt: new Date(Date.UTC(2026, 1, 6) + i * 100003003).toISOString(),
-        source: "axiom-deletion-started",
-      })),
-    }) + "\n";
+  const authorityBytes = fixtureAuthority({
+    candidateBytes,
+    candidateCount: hmacs.length,
+    records: hmacs.map((hmac, i) => ({
+      hmac,
+      erasedAt: new Date(Date.UTC(2026, 1, 6) + i * 100003003).toISOString(),
+    })),
+  });
   return { candidateBytes, authorityBytes, publicPem: pair.publicKey, key };
 }
+void test("a real legacy v1 start-only authority file cannot be sealed", async () => {
+  const legacy = await readFile(
+    new URL("fixtures/erasure-cb/authority-v1.json", import.meta.url),
+    "utf8",
+  );
+  assert.equal(JSON.parse(legacy).version, 1);
+  assert.throws(
+    () => sealTaskInput({ ...handoff(), authorityBytes: legacy }),
+    /AUTHORITY_V1_START_ONLY_REFUSED/,
+  );
+});
+void test("v2 authority requires completed provenance, exact query descriptor and candidate binding", () => {
+  const input = handoff();
+  const authority = parseCompletedAuthority(input.authorityBytes);
+  for (const invalid of [
+    { ...authority, receipt: undefined },
+    { ...authority, receipt: { ...authority.receipt, policy: "start-only" } },
+    {
+      ...authority,
+      receipt: {
+        ...authority.receipt,
+        apl: authority.receipt.apl.replace("user.deletion_completed", "user.deleted"),
+      },
+    },
+    { ...authority, receipt: { ...authority.receipt, countApl: "different query" } },
+    { ...authority, receipt: { ...authority.receipt, candidateSha256: "0".repeat(64) } },
+    {
+      ...authority,
+      records: authority.records.map(({ hmac, erasedAt, source }) => ({
+        hmac,
+        erasedAt,
+        source,
+        completedAt: erasedAt,
+      })),
+    },
+  ])
+    assert.throws(() => sealTaskInput({ ...input, authorityBytes: JSON.stringify(invalid) }));
+});
+void test("Ruby also rejects legacy authority before model reads", async () => {
+  const legacy = fileURLToPath(new URL("fixtures/erasure-cb/authority-v1.json", import.meta.url));
+  const candidate = fileURLToPath(new URL("fixtures/erasure-cb/candidates.json", import.meta.url));
+  await assert.rejects(
+    run("ruby", [
+      "-r",
+      helper,
+      "-e",
+      "ErasureCbSupport.completed_authority(JSON.parse(File.read(ARGV[0])), File.read(ARGV[1]))",
+      legacy,
+      candidate,
+    ]),
+    /AUTHORITY_V1_START_ONLY_REFUSED/,
+  );
+});
 void test("Ruby and Node authenticate recipient-only OAEP/GCM transport; tampering and wrong recipients refuse", async () => {
   const result = await run(
     "ruby",
@@ -239,26 +292,13 @@ void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise,
   const candidates = candidateHandoffSchema.parse(
     JSON.parse(await readFile(new URL("candidates.json", fixture), "utf8")),
   );
-  const authority = z
-    .object({
-      version: z.literal(1),
-      approval: z.string(),
-      records: z.array(
-        z.object({
-          hmac: z.string(),
-          erasedAt: z.iso.datetime().transform((value) => new Date(value).toISOString()),
-          source: z.literal("axiom-deletion-started"),
-        }),
-      ),
-    })
-    .parse(JSON.parse(await readFile(new URL("authority.json", fixture), "utf8")));
   const candidateBytes = JSON.stringify({ version: 2, hmacs: candidates.hmacs.toSorted() }) + "\n";
-  const authorityBytes =
-    JSON.stringify({
-      version: 1,
-      approval: authority.approval,
-      records: authority.records.toSorted((a, b) => a.hmac.localeCompare(b.hmac)),
-    }) + "\n";
+  const authorityBytes = fixtureAuthority({
+    candidateBytes,
+    candidateCount: candidates.hmacs.length,
+    records: parseCompletedAuthority(await readFile(new URL("authority.json", fixture), "utf8"))
+      .records,
+  });
   const [bootstrap, support, evidence] = await Promise.all(
     ["rails-erasure-cb-task.rb", "rails-erasure-cb-support.rb", "rails-erasure-cb-evidence.rb"].map(
       (name) => readFile(new URL(name, import.meta.url), "utf8"),

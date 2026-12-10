@@ -68,6 +68,43 @@ module ErasureCbSupport
     Base64.strict_encode64(JSON.generate({ version: 1, algorithm: 'RSA-3072-OAEP-SHA256+AES-256-GCM', recipientSha256: fingerprint, plaintextSha256: plaintext_sha, wrappedKey: Base64.strict_encode64(wrapped), iv: iv.unpack1('H*'), tag: cipher.auth_tag.unpack1('H*'), ciphertext: Base64.strict_encode64(ciphertext) }))
   end
 
+  # Reject pre-completion authority even if a caller bypasses the Node sealer.
+  def self.completed_authority(authority, candidate_bytes)
+    raise 'AUTHORITY_V1_START_ONLY_REFUSED' if authority.fetch('version') == 1
+    raise 'date_authority_version' unless authority.fetch('version') == 2
+    receipt = authority.fetch('receipt')
+    raise 'date_authority_policy' unless receipt.fetch('version') == 2 && receipt.fetch('policy') == 'completed-deletion-start-v2'
+    start_time = '2026-02-04T00:00:00.000Z'
+    end_time = receipt.fetch('endTime')
+    raise 'date_authority_range' unless receipt.fetch('startTime') == start_time && Time.iso8601(end_time).utc.iso8601(3) == end_time && end_time > start_time && Time.iso8601(end_time) <= Time.now
+    filter = "['egghead-rails']\n| where _time >= datetime(#{start_time}) and _time < datetime(#{end_time})\n| where ['unknown.event'] in (\"user.deletion_started\", \"user.deletion_completed\")"
+    apl = "#{filter}\n| project _time, event_time = ['unknown.timestamp'], email = ['unknown.email'], event = ['unknown.event'], user_id = ['unknown.user_id']\n| order by _time asc"
+    count_apl = "#{filter}\n| summarize row_count = count()"
+    descriptor = { dataset: 'egghead-rails', apiHost: 'api.axiom.co', apl: apl, countApl: count_apl, startTime: start_time, endTime: end_time }
+    raise 'date_authority_query' unless descriptor.all? { |name, value| receipt.fetch(name.to_s) == value }
+    query_sha = Digest::SHA256.hexdigest(JSON.generate(descriptor))
+    raise 'date_authority_query_sha' unless receipt.fetch('querySha256') == query_sha && authority.fetch('approval') == "axiom-query:#{query_sha}"
+    raise 'date_authority_candidate' unless receipt.fetch('candidateSha256') == Digest::SHA256.hexdigest(candidate_bytes)
+    candidates = JSON.parse(candidate_bytes)
+    raise 'candidate_version' unless candidates.fetch('version') == 2
+    targets = candidates.fetch('hmacs')
+    raise 'candidate_hash' unless targets.uniq == targets && targets.all? { |h| h.match?(/\A[a-f0-9]{64}\z/) }
+    events = authority.fetch('records')
+    counters = %w[rowCount no_email matchedEvents authorityRecords].map { |name| receipt.fetch(name) }
+    held = receipt.fetch('held')
+    reasons = %w[noCompletedDeletion uncompletedLatestStart conflictingUserIds ambiguousStarts missingUserId]
+    raise 'date_authority_counts' unless held.keys.sort == reasons.sort && (counters + held.values).all? { |value| value.is_a?(Integer) && value >= 0 }
+    raise 'date_authority_coverage' unless receipt.fetch('authorityRecords') == events.length && receipt.fetch('matchedEvents') <= receipt.fetch('rowCount') && events.length <= receipt.fetch('matchedEvents') && held.values.sum + events.length == targets.length
+    raise 'date_authority_duplicates' unless events.map { |row| row.fetch('hmac') }.uniq.length == events.length
+    events.each do |row|
+      raise 'date_authority_source' unless row.fetch('source') == 'axiom-completed-deletion-start' && targets.include?(row.fetch('hmac'))
+      erased = row.fetch('erasedAt')
+      completed = row.fetch('completedAt')
+      raise 'date_authority_time' unless [erased, completed].all? { |value| Time.iso8601(value).utc.iso8601(3) == value } && erased >= start_time && completed > erased && completed < end_time
+    end
+    events
+  end
+
   # Restore exact original bytes and verify pins before any model is read.
   # The bundle contains ciphertext input, never readable customer handoff data.
   def self.task_input(encoded, key, recipient)
@@ -88,6 +125,7 @@ module ErasureCbSupport
     raise 'task_input_bytes' unless candidate.is_a?(String) && authority.is_a?(String)
     raise 'task_candidate_sha' unless Digest::SHA256.hexdigest(candidate) == data.fetch('candidateSha256')
     raise 'task_authority_sha' unless Digest::SHA256.hexdigest(authority) == data.fetch('authoritySha256')
+    completed_authority(JSON.parse(authority), candidate)
     { candidate: candidate, authority: authority, authority_sha: data.fetch('authoritySha256') }
   end
 end

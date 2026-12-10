@@ -151,7 +151,8 @@ void test("one completed episode uses its start, not the later completion", asyn
     {
       hmac: await suppressionHmac("erase@example.invalid", key),
       erasedAt: "2026-02-06T00:00:00.000Z",
-      source: "axiom-deletion-started",
+      completedAt: "2026-02-06T01:00:00.000Z",
+      source: "axiom-completed-deletion-start",
     },
   ]);
   assert.equal(
@@ -210,6 +211,38 @@ void test("ambiguous starts and conflicting or missing user IDs are explicit hol
       assert.equal(result.receipt.held[reason], 1);
     },
   );
+});
+void test("same user and time with different normalized emails are distinct starts and hold", async () => {
+  const args = await input();
+  const result = await collectAuthority({
+    ...args,
+    http: httpFor([rows[0] ?? {}, { ...rows[0], email: "another@example.invalid" }, completed()]),
+  });
+  assert.deepEqual(JSON.parse(result.authorityBytes).records, []);
+  assert.equal(result.receipt.held.ambiguousStarts, 1);
+});
+void test("exact duplicate normalized starts and duplicate completions authorize just one episode", async () => {
+  const args = await input();
+  const result = await collectAuthority({
+    ...args,
+    http: httpFor([
+      rows[0] ?? {},
+      { ...rows[0], email: " ERASE@EXAMPLE.INVALID " },
+      completed(),
+      completed(),
+    ]),
+  });
+  assert.equal(JSON.parse(result.authorityBytes).records.length, 1);
+  assert.equal(result.receipt.held.ambiguousStarts, 0);
+});
+void test("an extra completion interleaved before the next start cannot complete that later start", async () => {
+  const args = await input();
+  const result = await collectAuthority({
+    ...args,
+    http: httpFor([rows[0] ?? {}, completed(), completed("2026-02-06T02:00:00Z"), rows[1] ?? {}]),
+  });
+  assert.deepEqual(JSON.parse(result.authorityBytes).records, []);
+  assert.equal(result.receipt.held.uncompletedLatestStart, 1);
 });
 void test("completion at the same instant or before start cannot prove completion", async () => {
   const args = await input();

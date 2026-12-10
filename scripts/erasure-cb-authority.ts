@@ -8,31 +8,15 @@ import { sequence } from "./erasure-cb-sequence";
 import { errorCode, refuse } from "./erasure-cb-evidence";
 import { candidateHandoffSchema, suppressionKey } from "./erasure-cb-transport";
 
-export const AUTHORITY_START = "2026-02-04T00:00:00.000Z";
+import {
+  AUTHORITY_START,
+  AUTHORITY_POLICY,
+  authorityQueries,
+  authorityReceiptSchema,
+  authoritySchema,
+} from "./erasure-cb-authority-contract";
+export { AUTHORITY_START, authorityQueries } from "./erasure-cb-authority-contract";
 const iso = z.iso.datetime({ offset: true });
-export const authorityReceiptSchema = z.object({
-  version: z.literal(1),
-  dataset: z.literal("egghead-rails"),
-  apiHost: z.literal("api.axiom.co"),
-  apl: z.string(),
-  countApl: z.string(),
-  startTime: iso,
-  endTime: iso,
-  querySha256: z.string().regex(/^[a-f0-9]{64}$/),
-  candidateSha256: z.string().regex(/^[a-f0-9]{64}$/),
-  authoritySha256: z.string().regex(/^[a-f0-9]{64}$/),
-  rowCount: z.number().int().nonnegative(),
-  no_email: z.number().int().nonnegative(),
-  matchedEvents: z.number().int().nonnegative(),
-  authorityRecords: z.number().int().nonnegative(),
-  held: z.object({
-    noCompletedDeletion: z.number().int().nonnegative(),
-    uncompletedLatestStart: z.number().int().nonnegative(),
-    conflictingUserIds: z.number().int().nonnegative(),
-    ambiguousStarts: z.number().int().nonnegative(),
-    missingUserId: z.number().int().nonnegative(),
-  }),
-});
 const resultSchema = z.object({
   format: z.literal("tabular"),
   status: z.object({ isPartial: z.boolean(), isEstimate: z.boolean().optional() }),
@@ -43,16 +27,6 @@ const resultSchema = z.object({
     }),
   ),
 });
-export function authorityQueries(endTime: string) {
-  const end = iso.parse(endTime);
-  if (Date.parse(end) <= Date.parse(AUTHORITY_START) || Date.parse(end) > Date.now())
-    refuse("AUTHORITY_RANGE_INVALID");
-  const filter = `['egghead-rails']\n| where _time >= datetime(${AUTHORITY_START}) and _time < datetime(${end})\n| where ['unknown.event'] in ("user.deletion_started", "user.deletion_completed")`;
-  return {
-    apl: `${filter}\n| project _time, event_time = ['unknown.timestamp'], email = ['unknown.email'], event = ['unknown.event'], user_id = ['unknown.user_id']\n| order by _time asc`,
-    countApl: `${filter}\n| summarize row_count = count()`,
-  };
-}
 function queryRows(body: unknown): Record<string, unknown>[] {
   const result = resultSchema.parse(body);
   if (result.status.isPartial || result.status.isEstimate)
@@ -109,7 +83,7 @@ export async function collectAuthority(input: {
   if (rows.length !== expected) refuse("AXIOM_RESULT_COUNT_MISMATCH");
   const starts = new Map<string, { time: string; userId: string | null }[]>();
   const completions = new Map<string, Set<string>>();
-  const startsByUser = new Map<string, Set<string>>();
+  const startsByUser = new Map<string, Map<string, { time: string; hmac: string | null }>>();
   const held = {
     noCompletedDeletion: 0,
     uncompletedLatestStart: 0,
@@ -146,18 +120,22 @@ export async function collectAuthority(input: {
       }
       return;
     }
-    if (userId !== null) {
-      const times = startsByUser.get(userId) ?? new Set<string>();
-      times.add(eventTime);
-      startsByUser.set(userId, times);
-    }
     const email = z.string().nullable().parse(row["email"]);
+    const hmac =
+      email !== null && normalizeSuppressionEmail(email)
+        ? await suppressionHmac(email, input.key)
+        : null;
+    if (userId !== null) {
+      const events =
+        startsByUser.get(userId) ?? new Map<string, { time: string; hmac: string | null }>();
+      events.set(JSON.stringify([eventTime, hmac]), { time: eventTime, hmac });
+      startsByUser.set(userId, events);
+    }
     if (email === null || !normalizeSuppressionEmail(email)) {
       noEmail++;
       return;
     }
-    const hmac = await suppressionHmac(email, input.key);
-    if (!candidates.hmacs.includes(hmac)) return;
+    if (hmac === null || !candidates.hmacs.includes(hmac)) return;
     matchedEvents++;
     const events = starts.get(hmac) ?? [];
     events.push({ time: eventTime, userId });
@@ -172,7 +150,12 @@ export async function collectAuthority(input: {
       endTime,
     }),
   );
-  const records: { hmac: string; erasedAt: string; source: "axiom-deletion-started" }[] = [];
+  const records: {
+    hmac: string;
+    erasedAt: string;
+    completedAt: string;
+    source: "axiom-completed-deletion-start";
+  }[] = [];
   for (const hmac of candidates.hmacs.toSorted()) {
     const events = starts.get(hmac) ?? [];
     if (events.some((event) => event.userId === null)) {
@@ -187,36 +170,46 @@ export async function collectAuthority(input: {
     const userId = events[0]?.userId;
     // Include starts under other/scrubbed addresses for this user: their
     // completions must not accidentally close this HMAC's earlier start.
-    const times = userId ? [...(startsByUser.get(userId) ?? [])].toSorted() : [];
+    const times = userId
+      ? [...(startsByUser.get(userId)?.values() ?? [])].toSorted((a, b) =>
+          a.time.localeCompare(b.time),
+        )
+      : [];
     const finished = userId ? [...(completions.get(userId) ?? [])].toSorted() : [];
     // A completion can close only the immediately preceding episode. Two
     // different starts before it are ambiguous, not a license to choose the later one.
-    let pending: string[] = [];
-    let erasedAt: string | undefined;
+    let pending: { time: string; hmac: string | null }[] = [];
+    let chosen: { time: string; hmac: string | null; completedAt: string } | undefined;
     let ambiguous = false;
     let cursor = 0;
     for (const completedAt of finished) {
-      while (cursor < times.length && (times[cursor] ?? "") < completedAt) {
+      while (cursor < times.length && (times[cursor]?.time ?? "") < completedAt) {
         const time = times[cursor++];
         if (time !== undefined) pending.push(time);
       }
       if (pending.length > 1) ambiguous = true;
-      if (pending.length === 1) erasedAt = pending[0];
+      const start = pending[0];
+      if (pending.length === 1 && start) chosen = { ...start, completedAt };
       pending = [];
     }
     if (ambiguous) held.ambiguousStarts++;
-    else if (erasedAt === undefined) held.noCompletedDeletion++;
+    else if (chosen === undefined) held.noCompletedDeletion++;
     // No CB activity is supplied here. An uncompleted later retry must hold,
     // never advance authority past a possible return. CB grouping separately
     // checks all activity/sign-in after the chosen *start*, not completion time.
     else if (cursor < times.length) held.uncompletedLatestStart++;
-    else if (!events.some((event) => event.time === erasedAt)) held.ambiguousStarts++;
-    else records.push({ hmac, erasedAt, source: "axiom-deletion-started" });
+    else if (chosen.hmac !== hmac) held.ambiguousStarts++;
+    else
+      records.push({
+        hmac,
+        erasedAt: chosen.time,
+        completedAt: chosen.completedAt,
+        source: "axiom-completed-deletion-start",
+      });
   }
-  const authorityBytes =
-    JSON.stringify({ version: 1, approval: `axiom-query:${querySha256}`, records }) + "\n";
-  const receipt = {
-    version: 1,
+  const completionReceipt = {
+    version: 2,
+    policy: AUTHORITY_POLICY,
     dataset: "egghead-rails",
     apiHost,
     ...queries,
@@ -229,8 +222,18 @@ export async function collectAuthority(input: {
     matchedEvents,
     authorityRecords: records.length,
     held,
-    authoritySha256: sha(authorityBytes),
   };
+  const authority = authoritySchema.parse({
+    version: 2,
+    approval: `axiom-query:${querySha256}`,
+    receipt: completionReceipt,
+    records,
+  });
+  const authorityBytes = JSON.stringify(authority) + "\n";
+  const receipt = authorityReceiptSchema.parse({
+    ...completionReceipt,
+    authoritySha256: sha(authorityBytes),
+  });
   return { authorityBytes, receipt };
 }
 export function verifyAuthorityRequery(previous: unknown, current: unknown) {

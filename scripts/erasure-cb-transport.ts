@@ -23,21 +23,7 @@ const digest = z.string().regex(/^[a-f0-9]{64}$/);
 export const candidateHandoffSchema = z
   .object({ version: z.literal(2), hmacs: z.array(digest) })
   .strict();
-export const authoritySchema = z
-  .object({
-    version: z.literal(1),
-    approval: z.string().min(1),
-    records: z.array(
-      z
-        .object({
-          hmac: digest,
-          erasedAt: z.iso.datetime().refine((value) => new Date(value).toISOString() === value),
-          source: z.literal("axiom-deletion-started"),
-        })
-        .strict(),
-    ),
-  })
-  .strict();
+import { parseCompletedAuthority } from "./erasure-cb-authority-contract";
 const envelopeSchema = z
   .object({
     version: z.literal(1),
@@ -117,9 +103,16 @@ export function sealTaskInput(input: {
   key: string;
 }) {
   const candidates = candidateHandoffSchema.parse(JSON.parse(input.candidateBytes));
-  const authority = authoritySchema.parse(JSON.parse(input.authorityBytes));
   if (new Set(candidates.hmacs).size !== candidates.hmacs.length)
     refuse("CANDIDATE_HANDOFF_DUPLICATE");
+  const authority = parseCompletedAuthority(input.authorityBytes);
+  if (authority.receipt.candidateSha256 !== sha(input.candidateBytes))
+    refuse("AUTHORITY_RECEIPT_CANDIDATE_MISMATCH");
+  if (
+    Object.values(authority.receipt.held).reduce((a, b) => a + b, 0) + authority.records.length !==
+    candidates.hmacs.length
+  )
+    refuse("AUTHORITY_RECEIPT_COVERAGE_MISMATCH");
   const records = authority.records.toSorted((a, b) => a.hmac.localeCompare(b.hmac));
   if (
     new Set(records.map((r) => r.hmac)).size !== records.length ||

@@ -100,25 +100,16 @@ Always use new output paths. Existing files are never overwritten. Candidate han
 
 The desk confirmed Axiom dataset `egghead-rails` begins on 2026-02-04. Deletion events use top-level CloudWatch-flattened columns `['unknown.event']`, `['unknown.email']`, and `['unknown.timestamp']`, not assumed root `email`/`event` fields. The Rails worker and service can both log `user.deletion_started` before scrambling. The service logs `user.deletion_completed` with `user_id` but without email. Authority queries both events and joins them by the same Rails `user_id` in memory; IDs are never written to authority or receipts. The timestamp is a string and must parse strictly with a timezone. Missing email cannot authorize anyone's erasure; it is counted as `no_email`. This code lane has not queried production Axiom.
 
-The custody authority format is:
+Authority is **version 2**. Its strict contract is `scripts/erasure-cb-authority-contract.ts`; `scripts/fixtures/erasure-cb/authority.json` is a complete synthetic example, not custody approval.
 
-```json
-{
-  "version": 1,
-  "approval": "axiom-query:<SHA256 of the fixed query descriptor>",
-  "records": [
-    {
-      "hmac": "<64 lowercase hex characters>",
-      "erasedAt": "2026-06-01T12:34:56.000Z",
-      "source": "axiom-deletion-started"
-    }
-  ]
-}
-```
+- The root contains `version`, `approval`, `receipt` and `records`.
+- Every record contains HMAC, canonical `erasedAt` and `completedAt`, and source `axiom-completed-deletion-start`. Completion must follow the start and precede the query end.
+- The embedded completion receipt is version 2 with policy `completed-deletion-start-v2`. It carries the exact dataset, pinned API host, both APL queries, start/end bounds, query-descriptor SHA, candidate-file SHA, row/start/record counts and hold counters. The separate receipt adds the authority-file SHA, avoiding a self-referential digest.
+- The Node task sealer, Ruby bootstrap before boot, and direct Ruby exporter validate this contract and its query/candidate bindings. A real v1 start-only file refuses with `AUTHORITY_V1_START_ONLY_REFUSED`; regenerate it through the collector. Adding a label or a completion-looking field to old bytes is not an upgrade.
 
-There is **no signature or invented issuer scheme**. `pnpm erasure:cb:authority` reads the exact preparatory candidate file and its SHA, queries Axiom with the custody token in `AXIOM_QUERY_TOKEN`, normalizes/HMACs start-event email in memory using the shared contract, selects only completed deletion episodes, sorts by HMAC and writes canonical version-1 authority bytes.
+There is **no signature or invented issuer scheme**. `pnpm erasure:cb:authority` reads the exact preparatory candidate file and its SHA, queries Axiom with the custody token in `AXIOM_QUERY_TOKEN`, normalizes/HMACs start-event email in memory using the shared contract, selects only completed deletion episodes, sorts by HMAC and writes canonical version-2 authority bytes with the embedded completion receipt.
 
-The chosen date is the latest unambiguous completed episode's **start**, not its completion, so activity during deletion cannot be hidden by a later timestamp. Exact duplicate starts are deduplicated. Omit the subject's authority record and increment its aggregate `held` reason when:
+The chosen date is the latest unambiguous completed episode's **start**, not its completion, so activity during deletion cannot be hidden by a later timestamp. Only starts with the same Rails user ID, canonical time and normalized email HMAC are duplicates. Different normalized emails at the same time remain distinct starts and force review. Completion duplicates deduplicate by user ID and time; an extra completion before a later start cannot complete that start. Omit the subject's authority record and increment its aggregate `held` reason when:
 
 - Different starts precede one completion. Do not guess that a worker/service double-start is one episode.
 - One HMAC maps to different Rails user IDs, or a start has no valid user ID.

@@ -39,6 +39,8 @@ import {
 } from "./erasure-cb-reads";
 import { sequence } from "./erasure-cb-sequence";
 import { ErasureError, temporalEvidence } from "./erasure-cb-evidence";
+import { collectAuthority } from "./erasure-cb-authority";
+import { parseCompletedAuthority } from "./erasure-cb-authority-contract";
 
 import { fixtureConnect as connect } from "./fixtures/erasure-cb/connection";
 import { guardFixture, createGuardFixture } from "./fixtures/erasure-cb/guard-repo";
@@ -517,6 +519,90 @@ const receiptData = async (file: string) =>
       ),
     })
     .parse(JSON.parse(await readFile(file, "utf8")));
+void test("fresh completed-deletion authority drives native CB returner hold after the chosen start", async () =>
+  fixture(async (f) => {
+    const candidateBytes = JSON.stringify({ version: 2, hmacs: [f.hmac] }) + "\n";
+    const rows = [
+      {
+        _time: "2026-02-06T00:00:00Z",
+        event_time: "2026-02-06T00:00:00Z",
+        email: "erase@example.invalid",
+        event: "user.deletion_started",
+        user_id: 42,
+      },
+      {
+        _time: "2026-02-06T01:00:00Z",
+        event_time: "2026-02-06T01:00:00Z",
+        email: null,
+        event: "user.deletion_completed",
+        user_id: 42,
+      },
+    ];
+    const authority = await collectAuthority({
+      candidateBytes,
+      candidateSha: sha(candidateBytes),
+      endTime: "2026-03-01T00:00:00.000Z",
+      key,
+      token: "synthetic-token",
+      http: (_url, options) => {
+        const { apl } = z
+          .object({ apl: z.string() })
+          .parse(JSON.parse(typeof options?.body === "string" ? options.body : "null"));
+        const counted = apl.includes("summarize row_count");
+        const fields = counted
+          ? ["row_count"]
+          : ["_time", "event_time", "email", "event", "user_id"];
+        const data: Record<string, unknown>[] = counted ? [{ row_count: rows.length }] : rows;
+        return Promise.resolve(
+          Response.json({
+            format: "tabular",
+            status: { isPartial: false },
+            tables: [
+              {
+                fields: fields.map((name) => ({ name })),
+                columns: fields.map((name) => data.map((row) => row[name])),
+              },
+            ],
+          }),
+        );
+      },
+    });
+    const parsed = parseCompletedAuthority(authority.authorityBytes);
+    const record = parsed.records[0];
+    const template = f.evidence.facts[0];
+    assert.ok(record && template);
+    // This is the Rails evidence boundary fixture; actual Ruby exporter parity
+    // and v2 validation are covered by the Ruby and bootstrap round-trip suites.
+    const bytes = sealPlan(
+      {
+        ...f.evidence,
+        erasureDateAuthority: parsed.approval,
+        erasureAuthoritySha256: sha(authority.authorityBytes),
+        facts: [{ hmac: f.hmac, evidence: { ...template.evidence, erasureAt: record.erasedAt } }],
+      },
+      key,
+      "rails-evidence",
+    );
+    await writeFile(f.railsPath, bytes);
+    f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
+    await f.db.query("ALTER TABLE egghead_Account ADD createdAt timestamp NULL");
+    // Activity during deletion is after the selected start but before completion.
+    await f.db.execute(
+      "INSERT INTO egghead_Account(userId,type,provider,providerAccountId,createdAt) VALUES ('target','oauth','fixture','returner','2026-02-06 00:30:00')",
+    );
+    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
+      3,
+    );
+    const receipt = await receiptData(f.out);
+    assert.equal(receipt.expectedDeleteCount, 0);
+    assert.equal(receipt.groups["returned"], 1);
+    assert.equal(
+      (await queryRows(f.db, "SELECT id FROM egghead_User WHERE id='target'")).length,
+      1,
+    );
+  }));
 void test("OAuth holds use Axiom erasure plus Account creation; the production closures classify before and after dates", async () =>
   fixture(async (f) => {
     await f.db.query("ALTER TABLE egghead_Account ADD createdAt timestamp NULL");

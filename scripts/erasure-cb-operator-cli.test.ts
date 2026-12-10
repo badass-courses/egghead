@@ -202,6 +202,20 @@ void test("documented pnpm authority, reviewed-source bundle, overrides and decr
   ];
   const prepared = await pnpm("erasure:cb:prepare-rails-task", [...bundleArgs, "--out", bundle]);
   assert.match(prepared.stdout, /rails_bundle_prepared/);
+  const legacyAuthority = path.join(root, "scripts/fixtures/erasure-cb/authority-v1.json");
+  await assert.rejects(
+    pnpm("erasure:cb:prepare-rails-task", [
+      ...bundleArgs,
+      "--authority",
+      legacyAuthority,
+      "--authority-sha",
+      transportSha(await readFile(legacyAuthority)),
+      "--out",
+      path.join(dir, "legacy.gz"),
+    ]),
+    /AUTHORITY_V1_START_ONLY_REFUSED/,
+  );
+  await assert.rejects(stat(path.join(dir, "legacy.gz")), { code: "ENOENT" });
   assert.equal(await git("rev-parse", "origin/main"), revision);
   const bytes = await readFile(bundle);
   const unpacked = z
