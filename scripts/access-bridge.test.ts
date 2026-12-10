@@ -1,0 +1,776 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { mkdir, mkdtemp, readFile, stat, symlink } from "node:fs/promises";
+import { resolve } from "node:path";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { parseRailsAccessExport } from "../apps/web/src/access/rails-access-delta";
+import {
+  buildBridgePlan,
+  bridgeMismatch,
+  bridgeBinding,
+} from "../apps/web/src/access/access-bridge-plan";
+import { applyBridgePlan, type BridgeStore } from "../apps/web/src/access/access-bridge-apply";
+import {
+  freezeBridgePlan,
+  sameGrant,
+  sequenceBridge,
+  parseBridgePlan,
+  pendingSchema,
+  openSchema,
+  type BridgeSnapshot,
+  type BridgeInputs,
+  type BridgePlan,
+} from "../apps/web/src/access/access-bridge-model";
+import {
+  bridgeMysqlStore,
+  readBridgeSnapshot,
+  bridgeTarget,
+  type BridgeDb,
+} from "../apps/web/src/access/access-bridge-mysql";
+import { ids, railsUser, NOW_ISO } from "./access-delta.fixtures";
+import { privateBridgePath, writeBridgePrivate } from "./access-bridge";
+
+export const BRIDGE_NOW = Date.parse(NOW_ISO);
+export const BRIDGE_KEY = "synthetic-only-bridge-hmac-key";
+export const BRIDGE_TARGET = "a".repeat(64);
+export async function bridgeFixture() {
+  const people = ["101", "102", "103", "104", "105"];
+  const lines = [
+    ...people.map((id) => railsUser(id)),
+    ...people.slice(0, 4).map((railsUserId) => ({ kind: "basic_grant", railsUserId })),
+    {
+      kind: "subscription",
+      railsAccountSubscriptionId: "9001",
+      railsAccountId: "7001",
+      accountName: "Synthetic team",
+      accountSlug: null,
+      accountGuid: null,
+      status: "active",
+      quantity: 2,
+      currentPeriodStart: "2026-11-01T00:00:00Z",
+      currentPeriodEnd: "2026-12-19T12:00:00Z",
+      cancelAtPeriodEnd: false,
+      createdAt: null,
+      stripeCustomerIdPresent: true,
+      stripeSubscriptionIdPresent: true,
+      members: [
+        {
+          railsAccountUserId: "8005",
+          railsUserId: "105",
+          hasMemberRole: true,
+          hasOwnerRole: false,
+          createdAt: null,
+        },
+      ],
+    },
+    {
+      kind: "manifest",
+      format: "egghead-rails-access-export/v3",
+      exportedAt: NOW_ISO,
+      counts: {
+        user: 5,
+        basic_grant: 4,
+        subscription: 1,
+        role_grant: 0,
+        purchase: 0,
+        pro_holder: 0,
+        backing_grant: 0,
+      },
+    },
+  ];
+  const rails = parseRailsAccessExport(lines.map((line) => JSON.stringify(line)).join("\n"));
+  const canary = {
+    email: "Canary@Example.test",
+    hmac: await suppressionHmac("canary@example.test", BRIDGE_KEY),
+  };
+  const snapshot: BridgeSnapshot = {
+    users: people.map((id) => ({
+      id: ids.user(id),
+      email: `u${id}@example.test`,
+      legacyRailsUserId: id,
+    })),
+    entitlements: [],
+    memberships: [
+      {
+        id: ids.membership("8005"),
+        userId: ids.user("105"),
+        organizationId: ids.org("7001"),
+        role: "member",
+        fields: {
+          legacyRailsUserId: "105",
+          legacyRailsAccountId: "7001",
+          hasAccountMemberRole: true,
+        },
+      },
+    ],
+    organizationIds: [ids.org("7001")],
+    suppressionHmacs: [canary.hmac],
+    mappedSourceIds: [],
+    writerEnabled: false,
+  };
+  const inputs: BridgeInputs = {
+    key: BRIDGE_KEY,
+    now: BRIDGE_NOW,
+    maxAgeMs: 7_200_000,
+    pending: {
+      format: "egghead-bridge-pending/v1",
+      generatedAt: NOW_ISO,
+      coverage: ["queues", "scheduled", "retry", "dead"],
+      hmacs: [],
+    },
+    open: { format: "egghead-bridge-open/v1", generatedAt: NOW_ISO, hmacs: [] },
+    exhausted: { capturedAt: NOW_ISO, pairs: [] },
+    canaries: [canary],
+  };
+  return { rails, snapshot, inputs, target: BRIDGE_TARGET };
+}
+export function memoryBridgeStore(snapshot: BridgeSnapshot, corruptReadback = false): BridgeStore {
+  return {
+    async transaction(work) {
+      const before = structuredClone(snapshot.entitlements);
+      try {
+        return await work({
+          snapshot: async () => snapshot,
+          read: async (id) => {
+            const row = snapshot.entitlements.find((item) => item.id === id) ?? null;
+            return corruptReadback && row ? { ...row, sourceId: "corrupt-synthetic" } : row;
+          },
+          write: async (op) => {
+            snapshot.entitlements = [
+              ...snapshot.entitlements.filter((row) => row.id !== op.after.id),
+              structuredClone(op.after),
+            ];
+            return "written";
+          },
+        });
+      } catch (error) {
+        snapshot.entitlements = before;
+        throw error;
+      }
+    },
+  };
+}
+async function runApply(
+  plan: BridgePlan,
+  f: Awaited<ReturnType<typeof bridgeFixture>>,
+  overrides: Partial<Parameters<typeof applyBridgePlan>[0]> = {},
+) {
+  return applyBridgePlan({
+    plan,
+    rails: f.rails,
+    target: f.target,
+    store: memoryBridgeStore(f.snapshot),
+    loadInputs: async () => f.inputs,
+    apply: true,
+    ...overrides,
+  });
+}
+
+await test("fresh bridge adds only bound subject grants and existing team seats", async () => {
+  const f = await bridgeFixture();
+  const p = await buildBridgePlan(f);
+  assert.equal(p.counts.add, 5);
+  assert.ok(p.ops.some((op) => op.after.id === ids.seatEntitlement("9001", "8005")));
+  assert.ok(p.ops.every((op) => op.after.userId));
+  assert.equal(
+    p.ops.some((op) => op.after.id === ids.subOrgEntitlement("9001", "7001")),
+    false,
+  );
+  const result = await runApply(p, f);
+  assert.equal(result.written, 5);
+  assert.equal(result.readback, 5);
+  const seat = f.snapshot.entitlements.find(
+    (row) => row.sourceType === "rails_account_subscription",
+  );
+  assert.ok(seat);
+  assert.equal(seat.organizationId, null);
+  assert.equal(seat.metadata["bridgeOrganizationId"], ids.org("7001"));
+  assert.equal((await bridgeMismatch(f)).alarm, false);
+});
+
+await test("all suppression rows, including lifted, are exclusions; pending and open asks also hold", async () => {
+  const f = await bridgeFixture();
+  f.snapshot.suppressionHmacs.push(await suppressionHmac("u101@example.test", BRIDGE_KEY));
+  f.inputs.pending.hmacs.push(await suppressionHmac("u102@example.test", BRIDGE_KEY));
+  f.inputs.open.hmacs.push(await suppressionHmac("u103@example.test", BRIDGE_KEY));
+  const p = await buildBridgePlan(f);
+  assert.equal(p.counts["excluded-suppressed"], 1);
+  assert.equal(p.counts["excluded-pending"], 1);
+  assert.equal(p.counts["excluded-open"], 1);
+  assert.equal(p.counts.add, 2);
+  for (const id of ["101", "102", "103"])
+    assert.equal(
+      p.ops.some((op) => op.subject.railsUserId === id),
+      false,
+    );
+});
+
+await test("scrubbed Rails row cannot regrant the original CB address through the Rails id", async () => {
+  const f = await bridgeFixture();
+  f.rails = {
+    ...f.rails,
+    users: f.rails.users.map((u) =>
+      u.railsUserId === "101" ? { ...u, email: "scrubbed@example.test" } : u,
+    ),
+  };
+  const p = await buildBridgePlan(f);
+  assert.equal(p.counts.unmatched, 1);
+  assert.equal(
+    p.ops.some((op) => op.subject.railsUserId === "101"),
+    false,
+  );
+  const cb = f.snapshot.users[0];
+  assert.ok(cb);
+  assert.equal(
+    bridgeBinding(cb, { ...f.rails, users: f.rails.users.filter((u) => u.railsUserId !== "101") }),
+    "unmatched",
+  );
+  assert.equal(
+    bridgeBinding(cb, {
+      ...f.rails,
+      users: f.rails.users.map((u) =>
+        u.railsUserId === "101" ? Object.assign({}, u, { email: null }) : u,
+      ),
+    }),
+    "unmatched",
+  );
+});
+
+await test("a copied Rails scrub address is never a real bound identity", async () => {
+  const f = await bridgeFixture();
+  const scrub = "user_101_abcdef12@example.com";
+  f.rails = {
+    ...f.rails,
+    users: f.rails.users.map((u) =>
+      u.railsUserId === "101" ? Object.assign({}, u, { email: scrub }) : u,
+    ),
+  };
+  f.snapshot.users = f.snapshot.users.map((u) =>
+    u.legacyRailsUserId === "101" ? Object.assign({}, u, { email: scrub }) : u,
+  );
+  const p = await buildBridgePlan(f);
+  assert.equal(p.counts.unmatched, 1);
+  assert.equal(
+    p.ops.some((op) => op.subject.railsUserId === "101"),
+    false,
+  );
+});
+
+await test("email-only and duplicate bindings are not identities to create or repair", async () => {
+  const f = await bridgeFixture();
+  const first = f.snapshot.users[0];
+  assert.ok(first);
+  f.snapshot.users.push({ ...first, id: "duplicate-synthetic" });
+  f.snapshot.users = f.snapshot.users.map((u) =>
+    u.legacyRailsUserId === "102" ? { ...u, legacyRailsUserId: null } : u,
+  );
+  const p = await buildBridgePlan(f);
+  assert.equal(p.counts.ambiguous, 2);
+  assert.ok(p.counts.unmatched >= 1);
+  assert.equal(
+    p.ops.some((op) => ["101", "102"].includes(op.subject.railsUserId)),
+    false,
+  );
+});
+
+await test("unmatched paid seats have a distinct count and a private Support priority marker", async () => {
+  const f = await bridgeFixture();
+  f.snapshot.users = f.snapshot.users.filter((user) => user.legacyRailsUserId !== "105");
+  const p = await buildBridgePlan(f);
+  assert.equal(p.unmatchedPaid, 1);
+  const subject = p.held.find((row) => row.railsUserId === "105");
+  assert.equal(subject?.reason, "unmatched");
+  assert.equal(subject?.paidSubscription, true);
+  assert.equal(
+    p.ops.some((op) => op.subject.railsUserId === "105"),
+    false,
+  );
+});
+
+await test("canonical HMAC canary proves key, normalization and table coverage", async () => {
+  const f = await bridgeFixture();
+  await assert.rejects(
+    buildBridgePlan({ ...f, inputs: { ...f.inputs, key: "wrong-key" } }),
+    /canary/,
+  );
+  await assert.rejects(buildBridgePlan({ ...f, inputs: { ...f.inputs, key: "" } }), /key missing/);
+  await assert.rejects(
+    buildBridgePlan({ ...f, snapshot: { ...f.snapshot, suppressionHmacs: [] } }),
+    /canary/,
+  );
+  await assert.rejects(buildBridgePlan({ ...f, inputs: { ...f.inputs, canaries: [] } }));
+  f.inputs.canaries[0] = {
+    email: "\0\tCANARY@example.test\r ",
+    hmac: await suppressionHmac("canary@example.test", BRIDGE_KEY),
+  };
+  await buildBridgePlan(f);
+});
+
+await test("stale or future export, stale pending evidence, missing dead-set coverage, missing open list refuse", async () => {
+  const f = await bridgeFixture();
+  await assert.rejects(
+    buildBridgePlan({ ...f, inputs: { ...f.inputs, now: BRIDGE_NOW + 7_200_001 } }),
+    /stale/,
+  );
+  await assert.rejects(
+    buildBridgePlan({ ...f, inputs: { ...f.inputs, now: BRIDGE_NOW - 1 } }),
+    /future/,
+  );
+  await assert.rejects(
+    buildBridgePlan({ ...f, inputs: { ...f.inputs, now: BRIDGE_NOW + 300_001 } }),
+    /stale/,
+  );
+  assert.equal(
+    pendingSchema.safeParse({ ...f.inputs.pending, coverage: ["queues", "scheduled", "retry"] })
+      .success,
+    false,
+  );
+  assert.equal(openSchema.safeParse(undefined).success, false);
+});
+
+await test("mapped grants untouched even with writer off, with the seven-day lapse count", async () => {
+  const f = await bridgeFixture();
+  const draft = await buildBridgePlan(f);
+  const seat = draft.ops.find((op) => op.subject.railsUserId === "105");
+  assert.ok(seat);
+  f.snapshot.entitlements.push({ ...seat.after, expiresAt: "2026-11-20T12:00:00.000Z" });
+  f.snapshot.mappedSourceIds = ["9001"];
+  const p = await buildBridgePlan(f);
+  assert.equal(p.counts["writer-owned-skipped"], 1);
+  assert.equal(p.mappedExpiringWriterOff, 1);
+  assert.equal(
+    p.ops.some((op) => op.subject.railsUserId === "105"),
+    false,
+  );
+  f.snapshot.writerEnabled = true;
+  assert.equal((await buildBridgePlan(f)).mappedExpiringWriterOff, 0);
+});
+
+await test("exhausted-retry sources are held, including newly supplied pairs at apply", async () => {
+  const f = await bridgeFixture();
+  const p = await buildBridgePlan(f);
+  f.inputs.exhausted.pairs = [
+    { stripeSubscriptionId: "sub_synthetic_exhausted", railsAccountSubscriptionId: "9001" },
+  ];
+  const result = await runApply(p, f);
+  assert.equal(result.exhausted, 1);
+  assert.equal(result.written, 4);
+  const held = await buildBridgePlan(f);
+  assert.equal(held.counts["excluded-exhausted"], 1);
+  assert.equal(held.ops.length, 0);
+  assert.equal((await bridgeMismatch(f)).paidUnderGrant, 0);
+  f.inputs.exhausted.pairs.push({
+    stripeSubscriptionId: "sub_synthetic_outside",
+    railsAccountSubscriptionId: "9999",
+  });
+  assert.equal((await buildBridgePlan(f)).exhaustedOutsideScope, 1);
+  f.inputs.exhausted.pairs.push({
+    stripeSubscriptionId: "sub_synthetic_exhausted",
+    railsAccountSubscriptionId: "9998",
+  });
+  await assert.rejects(buildBridgePlan(f), /ambiguous exhausted/);
+});
+
+await test("exhausted-retry capture must precede Rails snapshot and stay fresh", async () => {
+  const f = await bridgeFixture();
+  f.inputs.exhausted.capturedAt = new Date(BRIDGE_NOW + 1).toISOString();
+  f.inputs.now++;
+  await assert.rejects(buildBridgePlan(f), /later than Rails/);
+  f.inputs.exhausted.capturedAt = new Date(BRIDGE_NOW - 7_200_001).toISOString();
+  await assert.rejects(buildBridgePlan(f), /stale/);
+});
+
+await test("a source mapped between scheduled runs is skipped by the second run", async () => {
+  const f = await bridgeFixture();
+  await runApply(await buildBridgePlan(f), f);
+  f.snapshot.mappedSourceIds.push("9001");
+  f.rails = {
+    ...f.rails,
+    subscriptions: f.rails.subscriptions.map((sub) =>
+      Object.assign({}, sub, { currentPeriodEnd: "2027-01-19T12:00:00Z" }),
+    ),
+  };
+  const next = await buildBridgePlan(f);
+  assert.equal(next.counts["writer-owned-skipped"], 1);
+  assert.equal(next.ops.length, 0);
+});
+
+await test("seat removal only signals and never ends its direct grant; lingering reach alarms", async () => {
+  const f = await bridgeFixture();
+  const initial = await buildBridgePlan(f);
+  await runApply(initial, f);
+  f.rails = {
+    ...f.rails,
+    subscriptions: f.rails.subscriptions.map((s) => ({
+      ...s,
+      members: s.members.map((m) => ({ ...m, hasMemberRole: false })),
+    })),
+  };
+  const p = await buildBridgePlan(f);
+  assert.equal(p.counts["would-shorten-or-end"], 1);
+  assert.equal(p.would[0]?.reason, "seat-removal");
+  assert.equal(p.ops.length, 0);
+  assert.equal(p.counts.unchanged, 4);
+  const beforeRemoval = structuredClone(f.snapshot.entitlements);
+  await runApply(p, f);
+  assert.deepEqual(f.snapshot.entitlements, beforeRemoval);
+  assert.equal((await bridgeMismatch(f)).wouldShortenOrEnd, 1);
+  const oldSeat = initial.ops.find((op) => op.subject.railsUserId === "105");
+  assert.ok(oldSeat);
+  f.snapshot.entitlements.push({
+    ...oldSeat.after,
+    id: ids.subOrgEntitlement("9001", "7001"),
+    userId: null,
+    organizationId: ids.org("7001"),
+    organizationMembershipId: null,
+  });
+  assert.ok((await bridgeMismatch(f)).sharedReach > 0);
+});
+
+await test("missing or drifted existing team membership is ambiguous and never created", async () => {
+  const f = await bridgeFixture();
+  f.snapshot.memberships = [];
+  const p = await buildBridgePlan(f);
+  assert.equal(p.counts.ambiguous, 1);
+  assert.equal(
+    p.ops.some((op) => op.subject.railsUserId === "105"),
+    false,
+  );
+  assert.ok((await bridgeMismatch(f)).paidUnderGrant > 0);
+});
+
+await test("existing shared seat scope is preserved; excluded or nonpaying flagged peers hold expiry writes", async () => {
+  const f = await bridgeFixture();
+  const baseline = await buildBridgePlan(f);
+  await runApply(baseline, f);
+  f.snapshot.entitlements = f.snapshot.entitlements.map((row) =>
+    row.sourceType === "rails_account_subscription"
+      ? Object.assign({}, row, {
+          organizationId: ids.org("7001"),
+          expiresAt: "2026-11-20T12:00:00.000Z",
+        })
+      : row,
+  );
+  const safe = await buildBridgePlan(f);
+  assert.equal(safe.counts.extend, 1);
+  assert.equal(safe.ops[0]?.after.organizationId, ids.org("7001"));
+  f.snapshot.memberships.push({
+    id: "synthetic-extra-member",
+    organizationId: ids.org("7001"),
+    userId: ids.user("104"),
+    role: "member",
+    fields: {
+      hasAccountMemberRole: "true",
+      legacyRailsUserId: "104",
+      legacyRailsAccountId: "7001",
+    },
+  });
+  const held = await buildBridgePlan(f);
+  assert.equal(held.counts.ambiguous, 1);
+  assert.equal(held.counts.extend, 0);
+  assert.ok((await bridgeMismatch(f)).sharedReach > 0);
+  const before = structuredClone(f.snapshot.entitlements);
+  assert.equal((await runApply(safe, f)).heldCount, 1);
+  assert.deepEqual(f.snapshot.entitlements, before);
+});
+
+await test("expiry refresh, unchanged and idempotent rerun", async () => {
+  const f = await bridgeFixture();
+  const p = await buildBridgePlan(f);
+  await runApply(p, f);
+  assert.equal((await runApply(p, f)).written, 0);
+  assert.equal((await runApply(p, f)).alreadyApplied, 5);
+  assert.equal((await buildBridgePlan(f)).ops.length, 0);
+  f.snapshot.entitlements = f.snapshot.entitlements.map((row) =>
+    row.sourceType === "rails_account_subscription"
+      ? { ...row, expiresAt: "2026-11-20T12:00:00.000Z" }
+      : row,
+  );
+  const refresh = await buildBridgePlan(f);
+  assert.equal(refresh.counts.extend, 1);
+  await runApply(refresh, f);
+  assert.equal((await buildBridgePlan(f)).ops.length, 0);
+});
+
+await test("apply rechecks new pending/open/suppression exclusions and new writer mappings", async () => {
+  const f = await bridgeFixture();
+  const p = await buildBridgePlan(f);
+  f.inputs.pending.hmacs.push(await suppressionHmac("u101@example.test", BRIDGE_KEY));
+  f.inputs.open.hmacs.push(await suppressionHmac("u102@example.test", BRIDGE_KEY));
+  f.snapshot.suppressionHmacs.push(await suppressionHmac("u103@example.test", BRIDGE_KEY));
+  f.snapshot.mappedSourceIds.push("9001");
+  const result = await runApply(p, f, { batchSize: 1 });
+  assert.equal(result.excluded, 3);
+  assert.equal(result.writerOwned, 1);
+  assert.equal(result.written, 1);
+});
+
+await test("dry run, target binding, drift and readback rollback", async () => {
+  const f = await bridgeFixture();
+  const p = await buildBridgePlan(f);
+  assert.equal((await runApply(p, f, { apply: false })).written, 0);
+  assert.equal(f.snapshot.entitlements.length, 0);
+  await assert.rejects(runApply(p, f, { target: "wrong-target" }), /target/);
+  await assert.rejects(runApply(p, f, { store: memoryBridgeStore(f.snapshot, true) }), /readback/);
+  assert.equal(f.snapshot.entitlements.length, 0);
+  const first = p.ops[0];
+  assert.ok(first);
+  f.snapshot.entitlements.push({ ...first.after, sourceId: "drifted-synthetic" });
+  await assert.rejects(runApply(p, f), /drift/);
+});
+
+await test("frozen plan hash covers source, target, policy and ops", async () => {
+  const f = await bridgeFixture();
+  const file = freezeBridgePlan(await buildBridgePlan(f));
+  assert.deepEqual(parseBridgePlan(file.text, file.hash), file.plan);
+  for (const replacement of [
+    file.text.replace(BRIDGE_TARGET, "b".repeat(64)),
+    file.text.replace('"add"', '"end"'),
+  ])
+    assert.throws(() => parseBridgePlan(replacement, file.hash));
+});
+
+await test("any live grant on a suppressed subject alarms, including native and org reach", async () => {
+  const f = await bridgeFixture();
+  const p = await buildBridgePlan(f);
+  await runApply(p, f);
+  f.snapshot.suppressionHmacs.push(await suppressionHmac("u105@example.test", BRIDGE_KEY));
+  const seat = f.snapshot.entitlements.find((row) => row.userId === ids.user("105"));
+  assert.ok(seat);
+  f.snapshot.entitlements.push({
+    ...seat,
+    id: "synthetic-native",
+    sourceType: "stripe_subscription",
+  });
+  f.snapshot.entitlements.push({
+    ...seat,
+    id: "synthetic-org",
+    userId: null,
+    organizationId: ids.org("7001"),
+    organizationMembershipId: null,
+  });
+  const alarm = await bridgeMismatch(f);
+  assert.equal(alarm.suppressedGrants, 3);
+  assert.ok(alarm.sharedReach > 0);
+  assert.equal(/example|eh_user|9001|hmac/.test(JSON.stringify(alarm)), false);
+});
+
+await test("private files are exclusive, 0600 and outside repository, including symlink parents", async () => {
+  const dir = await mkdtemp(
+    resolve(process.env["TMPDIR"] ?? "/home/joel/.cache", "access-bridge-test-"),
+  );
+  const root = resolve(dir, "repo");
+  await mkdir(root);
+  await symlink(root, resolve(dir, "repo-link"));
+  await assert.rejects(privateBridgePath(resolve(root, "held.json"), root), /repository/);
+  await assert.rejects(privateBridgePath(resolve(dir, "repo-link/held.json"), root), /repository/);
+  const file = resolve(dir, "held.json");
+  await writeBridgePrivate(file, "[]\n");
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  await assert.rejects(writeBridgePrivate(file, "overwrite"));
+  assert.equal(await readFile(file, "utf8"), "[]\n");
+});
+
+await test("target pins reader and writer identities; local non-test targets refused", () => {
+  const base = "mysql://reader:synthetic@127.0.0.1:3307/bridge_test";
+  assert.notEqual(
+    bridgeTarget(base, "reader", "writer").hash,
+    bridgeTarget(base, "other-reader", "writer").hash,
+  );
+  assert.throws(() => bridgeTarget("mysql://reader@127.0.0.1/production", "reader", "writer"));
+});
+
+await test("missing suppression/map table or any query error refuses snapshot", async () => {
+  const db: BridgeDb = {
+    execute: async () => {
+      throw new Error("synthetic query error");
+    },
+    beginTransaction: async () => {},
+    commit: async () => {},
+    rollback: async () => {},
+  };
+  await assert.rejects(readBridgeSnapshot(db, false), /query error/);
+});
+
+await test("SQL adapter rolls back readback failure and never writes an identity table", async () => {
+  const sql: string[] = [];
+  const db: BridgeDb = {
+    execute: async (statement) => {
+      sql.push(statement);
+      throw new Error("synthetic query error");
+    },
+    beginTransaction: async () => {
+      sql.push("BEGIN");
+    },
+    commit: async () => {
+      sql.push("COMMIT");
+    },
+    rollback: async () => {
+      sql.push("ROLLBACK");
+    },
+  };
+  const f = await bridgeFixture();
+  await assert.rejects(
+    runApply(await buildBridgePlan(f), f, { store: bridgeMysqlStore(db, false) }),
+  );
+  assert.equal(sql.at(-1), "ROLLBACK");
+  assert.equal(
+    sql.some((s) => /INSERT|UPDATE|DELETE/.test(s.replaceAll("FOR UPDATE", ""))),
+    false,
+  );
+});
+
+await test("shortenings and NULL replacement are signals only; dated-to-NULL has its own Support hold", async () => {
+  const f = await bridgeFixture();
+  await runApply(await buildBridgePlan(f), f);
+  const seat = f.snapshot.entitlements.find(
+    (row) => row.sourceType === "rails_account_subscription",
+  );
+  assert.ok(seat);
+  await sequenceBridge(["2026-12-30T00:00:00.000Z", null], async (expiry) => {
+    seat.expiresAt = expiry;
+    const before = structuredClone(f.snapshot.entitlements);
+    const plan = await buildBridgePlan(f);
+    assert.equal(plan.ops.length, 0);
+    assert.equal(plan.counts["would-shorten-or-end"], 1);
+    assert.equal(plan.would[0]?.reason, "shortening");
+    assert.equal((await runApply(plan, f)).written, 0);
+    assert.deepEqual(f.snapshot.entitlements, before);
+  });
+  seat.expiresAt = "2026-12-19T12:00:00.000Z";
+  const basic = f.snapshot.entitlements.find((row) => row.userId === ids.user("104"));
+  assert.ok(basic);
+  basic.expiresAt = "2026-12-01T00:00:00.000Z";
+  const permanent = await buildBridgePlan(f);
+  assert.equal(permanent.ops.length, 0);
+  assert.equal(permanent.counts.would_become_open_ended, 1);
+  assert.equal(
+    permanent.held.find((row) => row.userId === basic.userId)?.reason,
+    "would_become_open_ended",
+  );
+  assert.equal((await bridgeMismatch(f)).wouldBecomeOpenEnded, 1);
+});
+
+await test("pending and open custody are reread immediately before commit; any new exclusion rolls the batch back", async () => {
+  await sequenceBridge(["pending", "open"] as const, async (kind) => {
+    const f = await bridgeFixture();
+    const plan = await buildBridgePlan(f);
+    const subject = plan.ops[0];
+    assert.ok(subject);
+    const hmac = await suppressionHmac(subject.subject.email, f.inputs.key);
+    let captures = 0;
+    await assert.rejects(
+      runApply(plan, f, {
+        loadInputs: async () => {
+          captures++;
+          const frame = structuredClone(f.inputs);
+          if (captures === 3) frame[kind].hmacs.push(hmac);
+          return frame;
+        },
+      }),
+      /before commit/,
+    );
+    assert.equal(captures, 3);
+    assert.equal(f.snapshot.entitlements.length, 0);
+  });
+});
+
+await test("every nonempty batch gets both custody reads; a SQL guard miss is a reasoned hold", async () => {
+  const f = await bridgeFixture();
+  const plan = await buildBridgePlan(f);
+  let captures = 0;
+  await runApply(plan, f, {
+    batchSize: 2,
+    loadInputs: async () => {
+      captures++;
+      return structuredClone(f.inputs);
+    },
+  });
+  assert.equal(captures, 7);
+  const empty = await bridgeFixture();
+  const base = memoryBridgeStore(empty.snapshot);
+  const guarded: BridgeStore = {
+    transaction: (work) => base.transaction((tx) => work({ ...tx, write: async () => "held" })),
+  };
+  const held = await runApply(await buildBridgePlan(empty), empty, { store: guarded });
+  assert.equal(held.written, 0);
+  assert.equal(held.heldCount, 5);
+  assert.ok(held.held.every((row) => row.detail === "sql-boundary-or-scope-guard"));
+});
+
+await test("op schema rejects organization adds and every extension scope change", async () => {
+  const f = await bridgeFixture();
+  const additions = await buildBridgePlan(f);
+  const badAdd = structuredClone(additions);
+  const added = badAdd.ops[0];
+  assert.ok(added);
+  added.after.organizationId = ids.org("7001");
+  assert.throws(() => freezeBridgePlan(badAdd), /subject-only/);
+  await runApply(additions, f);
+  const seat = f.snapshot.entitlements.find(
+    (row) => row.sourceType === "rails_account_subscription",
+  );
+  assert.ok(seat);
+  seat.expiresAt = "2026-11-20T12:00:00.000Z";
+  const extension = await buildBridgePlan(f);
+  assert.equal(extension.ops.length, 1);
+  (
+    [
+      "organizationId",
+      "organizationMembershipId",
+      "userId",
+      "sourceType",
+      "sourceId",
+      "entitlementType",
+    ] as const
+  ).forEach((field) => {
+    const invalid = structuredClone(extension);
+    const op = invalid.ops[0];
+    assert.ok(op);
+    op.after[field] = "synthetic-scope-drift";
+    assert.throws(() => freezeBridgePlan(invalid), /subject-only/);
+  });
+  const invalidMetadata = structuredClone(extension);
+  const modified = invalidMetadata.ops[0];
+  assert.ok(modified);
+  modified.after.metadata = Object.assign({}, modified.after.metadata, {
+    bridgeOrganizationId: ids.org("7999"),
+  });
+  assert.throws(() => freezeBridgePlan(invalidMetadata), /unchanged scope/);
+});
+
+await test("equivalent expiry instants are unchanged regardless of ISO spelling", async () => {
+  const f = await bridgeFixture();
+  const original = await buildBridgePlan(f);
+  await runApply(original, f);
+  const seat = f.snapshot.entitlements.find(
+    (row) => row.sourceType === "rails_account_subscription",
+  );
+  assert.ok(seat);
+  const expected = original.ops.find((op) => op.after.id === seat.id);
+  assert.ok(expected);
+  seat.expiresAt = "2026-12-19T04:00:00-08:00";
+  assert.equal(sameGrant(seat, expected.after), true);
+  const plan = await buildBridgePlan(f);
+  assert.equal(plan.counts.unchanged, 5);
+  assert.equal(plan.ops.length, 0);
+  assert.equal((await runApply(original, f)).alreadyApplied, 5);
+});
+
+const readMapped = (sourceId: string) =>
+  readBridgeSnapshot(
+    {
+      execute: async (sql) => [sql.includes("FROM GrantSubscriptionMap") ? [{ sourceId }] : [], []],
+      beginTransaction: async () => {},
+      commit: async () => {},
+      rollback: async () => {},
+    },
+    false,
+  );
+await test("writer map identifiers are exact canonical decimal strings, never trimmed or normalized", async () => {
+  assert.deepEqual((await readMapped("9001")).mappedSourceIds, ["9001"]);
+  assert.deepEqual((await readMapped("9007199254740993")).mappedSourceIds, ["9007199254740993"]);
+  await assert.rejects(readMapped("09001"));
+  await assert.rejects(readMapped("9001 "));
+  await assert.rejects(readMapped("SUB_9001"));
+});
