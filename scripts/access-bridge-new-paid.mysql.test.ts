@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { z } from "zod";
-import { mkdtemp, readFile, writeFile, stat } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile, stat, readdir, lstat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { homedir } from "node:os";
 import mysql from "mysql2/promise";
@@ -663,7 +663,59 @@ await test("the existing CB erasure path discovers the new user and handles the 
   }
 });
 await test("physical CLI defaults off; approved plan, apply, private receipt, readback and grant-first rollback", async () => {
-  const p = await physical();
+  // Long canonical decimal sentinels avoid accidental matches in timestamps
+  // or digests while checking raw values rather than just JSON field names.
+  const railsIds = {
+    user: "684297530864209101",
+    account: "684297530864209102",
+    subscription: "684297530864209103",
+    member: "684297530864209104",
+  };
+  const p = await physical((f) => {
+    const user = f.rails.users.find((row) => row.railsUserId === "105");
+    const sub = f.rails.subscriptions[0];
+    const member = sub?.members.find((row) => row.railsUserId === "105");
+    assert.ok(user && sub && member);
+    f.rails = Object.assign({}, f.rails, {
+      users: [Object.assign({}, user, { railsUserId: railsIds.user })],
+      roleGrants: [],
+      basicGrants: [],
+      purchases: [],
+      proHolders: [],
+      backingGrants: [],
+      subscriptions: [
+        Object.assign({}, sub, {
+          railsAccountId: railsIds.account,
+          railsAccountSubscriptionId: railsIds.subscription,
+          members: [
+            Object.assign({}, member, {
+              railsUserId: railsIds.user,
+              railsAccountUserId: railsIds.member,
+            }),
+          ],
+        }),
+      ],
+      manifest: Object.assign({}, f.rails.manifest, {
+        counts: {
+          user: 1,
+          role_grant: 0,
+          basic_grant: 0,
+          subscription: 1,
+          purchase: 0,
+          pro_holder: 0,
+          backing_grant: 0,
+        },
+      }),
+    });
+    f.evidence.subjects = f.evidence.subjects.map((proof) =>
+      Object.assign({}, proof, {
+        railsUserId: railsIds.user,
+        railsAccountId: railsIds.account,
+        railsAccountSubscriptionId: railsIds.subscription,
+        railsAccountUserId: railsIds.member,
+      }),
+    );
+  });
   const directory = await mkdtemp(
     resolve(process.env["TMPDIR"] ?? resolve(homedir(), ".cache"), "access-bridge-paid-cli."),
   );
@@ -683,7 +735,24 @@ await test("physical CLI defaults off; approved plan, apply, private receipt, re
   };
   const original = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
   Object.assign(process.env, env);
-  const path = (name: string) => resolve(directory, name);
+  const inputEvidence = await mkdtemp(
+    resolve(process.env["TMPDIR"] ?? resolve(homedir(), ".cache"), "access-bridge-paid-input."),
+  );
+  const inputNames = new Set([
+    "rails.jsonl",
+    "pending.json",
+    "open.json",
+    "canaries.json",
+    "exhausted.json",
+    "paid.json",
+    "cards.json",
+    "pending-reader",
+    "paid-reader",
+    "bad-paid.json",
+    "failing-paid-reader",
+  ]);
+  const path = (name: string) => resolve(inputNames.has(name) ? inputEvidence : directory, name);
+  const streams: { name: string; content: string }[] = [];
   const put = (name: string, value: object) =>
     writeFile(path(name), JSON.stringify(value), { mode: 0o600, flag: "wx" });
   try {
@@ -743,6 +812,7 @@ await test("physical CLI defaults off; approved plan, apply, private receipt, re
       override: Partial<NodeJS.ProcessEnv> = {},
       program = "scripts/access-bridge.ts",
     ) => {
+      let captured: { code: number; stdout: string; stderr: string };
       try {
         const result = await execute(
           process.execPath,
@@ -755,10 +825,17 @@ await test("physical CLI defaults off; approved plan, apply, private receipt, re
           ],
           { env: Object.assign({}, process.env, override), timeout: 15_000, maxBuffer: 1_048_576 },
         );
-        return Object.assign({ code: 0 }, result);
+        captured = Object.assign({ code: 0 }, result);
       } catch (error) {
-        return z.object({ code: z.number(), stdout: z.string(), stderr: z.string() }).parse(error);
+        captured = z
+          .object({ code: z.number(), stdout: z.string(), stderr: z.string() })
+          .parse(error);
       }
+      streams.push(
+        { name: "stdout-" + streams.length, content: captured.stdout },
+        { name: "stderr-" + streams.length, content: captured.stderr },
+      );
+      return captured;
     };
     const noLeak = (result: { stdout: string; stderr: string }) => {
       const output = result.stdout + result.stderr;
@@ -786,7 +863,7 @@ await test("physical CLI defaults off; approved plan, apply, private receipt, re
     refused(
       await capture(base, { EGGHEAD_ACCESS_BRIDGE_CREATE_NEW_PAID_USERS_APPROVED: undefined }),
     );
-    const execBase = base.map((arg) => (arg === path("plan.json") ? path("exec-plan.json") : arg));
+    const execBase = base;
     const executablePlan = await capture([
       ...execBase,
       "--held-for-support",
@@ -801,7 +878,7 @@ await test("physical CLI defaults off; approved plan, apply, private receipt, re
         create_account_for_existing_user: z.literal(0),
       })
       .parse(JSON.parse(executablePlan.stdout));
-    assert.equal(execApproved.hash, bridgeHash(await readFile(path("exec-plan.json"), "utf8")));
+    assert.equal(execApproved.hash, bridgeHash(await readFile(path("plan.json"), "utf8")));
     await put("bad-paid.json", {
       email: "PRIVATE_PAID_LEAK@example.test",
       url: "https://example.test/",
@@ -877,9 +954,7 @@ await test("physical CLI defaults off; approved plan, apply, private receipt, re
     await assert.rejects(runAccessBridge(base), /approval/);
     assert.equal(await readPaidUser(p.db, p.op.user.id, false), null);
     Object.assign(process.env, env);
-    const planned = await runAccessBridge([...base, "--held-for-support", path("plan-held.json")]);
-    if (!("hash" in planned) || typeof planned.hash !== "string")
-      throw new Error("new paid CLI plan missing hash");
+    const planned = execApproved;
     const changed = structuredClone(p.f);
     const changedProof = changed.evidence.subjects[0];
     assert.ok(changedProof);
@@ -1033,6 +1108,53 @@ await test("physical CLI defaults off; approved plan, apply, private receipt, re
     assert.ok(
       (await readFile(path("rollback-kept.json"), "utf8")).includes("user_kept_access_rollback"),
     );
+    // The only exceptions are two exact private-source paths, never a glob
+    // such as *plan*. Every other file (including failed-run reservations) and
+    // every CLI stream is swept together, so a new output cannot be forgotten.
+    const excluded = new Set([path("plan.json"), inputEvidence]);
+    const emitted = async (root: string): Promise<{ name: string; content: string }[]> => {
+      if (excluded.has(root)) return [];
+      const info = await lstat(root);
+      assert.equal(info.isSymbolicLink(), false);
+      if (info.isDirectory()) {
+        const children = await sequenceBridge(await readdir(root), (name) =>
+          emitted(resolve(root, name)),
+        );
+        return children.flat();
+      }
+      assert.equal(info.isFile(), true);
+      assert.equal(info.mode & 0o777, 0o600);
+      return [{ name: root, content: await readFile(root, "utf8") }];
+    };
+    const artifacts = (await sequenceBridge([directory, inputEvidence], emitted)).flat();
+    for (const required of [
+      "receipt.jsonl",
+      "rollback.jsonl",
+      "rollback-kept.json",
+      "apply-held.json",
+      "exec-plan-held.json",
+    ])
+      assert.ok(artifacts.some((artifact) => artifact.name === path(required)));
+    assert.equal((await stat(path("plan.json"))).mode & 0o777, 0o600);
+    assert.equal((await stat(inputEvidence)).mode & 0o777, 0o700);
+    const frozenText = await readFile(path("plan.json"), "utf8");
+    assert.ok(frozenText.includes(p.op.user.email));
+    assert.ok(frozenText.includes(railsIds.user));
+    const forbidden = [
+      ...Object.values(railsIds),
+      p.op.user.email,
+      frozenText,
+      JSON.stringify(frozenText),
+    ];
+    [...artifacts, ...streams].forEach((artifact) => {
+      forbidden.forEach((value) =>
+        assert.equal(
+          artifact.content.includes(value),
+          false,
+          artifact.name + " leaked private source data",
+        ),
+      );
+    });
   } finally {
     Object.entries(original).forEach(([key, value]) => {
       if (value === undefined) delete process.env[key];
@@ -1450,4 +1572,48 @@ await test("rollback preview rolls back its read transaction on a page-read fail
   } finally {
     await p.db.end();
   }
+});
+await test("rollback preview transaction-start errors leave no live read transaction", async (t) => {
+  await sequenceBridge(["rejected", "ack-lost"], (phase) =>
+    t.test(phase, async () => {
+      const p = await physical();
+      try {
+        await p.apply();
+        let commits = 0;
+        let rollbacks = 0;
+        const reader: PaidPreviewDb = {
+          query: async (sql) => {
+            assert.equal(sql, "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY");
+            if (phase === "ack-lost") {
+              await p.db.query(sql);
+              await p.db.execute("SELECT id FROM egghead_User WHERE id = ?", [p.op.user.id]);
+            }
+            throw new Error("synthetic-transaction-start-" + phase);
+          },
+          execute: (sql, values) => p.db.execute(sql, values),
+          beginTransaction: () => p.db.beginTransaction(),
+          commit: async () => {
+            commits++;
+            await p.db.commit();
+          },
+          rollback: async () => {
+            rollbacks++;
+            await p.db.rollback();
+          },
+        };
+        await assert.rejects(
+          previewPaidRollback({ db: reader, writerEnabled: false, receipt: p.receipt() }),
+          /synthetic-transaction-start/,
+        );
+        assert.equal(commits, 0);
+        assert.equal(rollbacks, 1);
+        // No new START or session reset: this would fail if the read-only
+        // transaction from an acknowledged-lost START were still live.
+        await p.db.execute("UPDATE egghead_User SET name = name WHERE id = ?", [p.op.user.id]);
+        assert.ok(await readPaidUser(p.db, p.op.user.id, false));
+      } finally {
+        await p.db.end();
+      }
+    }),
+  );
 });

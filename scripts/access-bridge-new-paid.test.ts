@@ -15,6 +15,7 @@ import {
 import {
   buildNewPaidPlan,
   freezePaidPlan,
+  parsePaidPlan,
   requireNewPaidApproval,
   type PaidEvidence,
   type CardTesting,
@@ -516,6 +517,12 @@ await test("PII-free v2 receipt resolves only the hash-pinned frozen plan operat
   const frozen = freezePaidPlan(await buildNewPaidPlan(f));
   const op = frozen.plan.ops[0];
   assert.ok(op);
+  assert.deepEqual(parsePaidPlan(frozen.text, frozen.hash), frozen.plan);
+  const changedPlan = structuredClone(frozen.plan);
+  const changedOp = changedPlan.ops[0];
+  assert.ok(changedOp?.kind === "create_user");
+  changedOp.user.name = "Synthetic tampered plan";
+  assert.throws(() => parsePaidPlan(canonicalBridge(changedPlan) + "\n", frozen.hash), /hash/);
   const receiptId = "00000000-0000-4000-8000-000000000001";
   const header = {
     type: "header",

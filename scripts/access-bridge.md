@@ -615,6 +615,20 @@ by the separate erasure workflow, not revoked by this creation command.
 
 ### Custody commands
 
+Keep input evidence in its own owned `0700` bundle directory, `EVIDENCE_DIR`,
+separate from operational outputs in `RUN_DIR`. Evidence data files and the
+approved frozen plan are `0600`; approved reader executables remain private
+`0700` producers. Custody holds these sources and disposes of them with the
+run. Never copy the frozen plan, including a JSON-encoded copy, into a receipt,
+journal, log, stdout or stderr.
+
+The physical end-to-end privacy assertion excludes only two exact source paths:
+the single frozen-plan file and the input-evidence bundle directory. It uses no
+filename patterns or extra plan-file exemptions. It scans every other emitted
+file, including failed-run reservations, kept lists and rollback journals,
+together with stdout and stderr from every CLI invocation. Rails identifier
+values and the subject's email must be absent throughout that audited output.
+
 After the exact cutoff is confirmed, lease the reader and unchanged key; use
 fresh private paths. Export the explicit approval flag only in the operator
 process that is authorized for this counted mode:
@@ -624,10 +638,10 @@ export EGGHEAD_ACCESS_BRIDGE_CREATE_NEW_PAID_USERS_APPROVED=1
 IMPORT_CUTOFF='2026-11-21T08:00:00.000Z' # confirmed cutoff
 pnpm exec tsx --tsconfig apps/web/tsconfig.json scripts/access-bridge.ts \
   --create-new-paid-users --command plan --import-cutoff "$IMPORT_CUTOFF" \
-  --export "$RUN_DIR/rails-access-export.jsonl" --pending "$RUN_DIR/pending-plan.json" \
-  --open "$RUN_DIR/open-erasure.json" --canaries "$RUN_DIR/suppression-canaries.json" \
-  --exhausted "$RUN_DIR/exhausted-retries.json" --paid-evidence "$RUN_DIR/paid-plan.json" \
-  --card-testing "$RUN_DIR/october-card-testing.json" --plan "$RUN_DIR/new-paid-plan.json" \
+  --export "$EVIDENCE_DIR/rails-access-export.jsonl" --pending "$EVIDENCE_DIR/pending-plan.json" \
+  --open "$EVIDENCE_DIR/open-erasure.json" --canaries "$EVIDENCE_DIR/suppression-canaries.json" \
+  --exhausted "$EVIDENCE_DIR/exhausted-retries.json" --paid-evidence "$EVIDENCE_DIR/paid-plan.json" \
+  --card-testing "$EVIDENCE_DIR/october-card-testing.json" --plan "$RUN_DIR/new-paid-plan.json" \
   --held-for-support "$RUN_DIR/new-paid-plan-held.json"
 ```
 
@@ -641,10 +655,10 @@ use the attested writer and new pending/paid capture executables:
 pnpm exec tsx --tsconfig apps/web/tsconfig.json scripts/access-bridge.ts \
   --create-new-paid-users --command apply --apply --hash "$PLAN_SHA256" \
   --import-cutoff "$IMPORT_CUTOFF" --plan "$RUN_DIR/new-paid-plan.json" \
-  --export "$RUN_DIR/rails-access-export.jsonl" --pending-reader "$CUSTODY_PENDING_READER" \
-  --paid-reader "$CUSTODY_PAID_READER" --open "$RUN_DIR/open-erasure.json" \
-  --canaries "$RUN_DIR/suppression-canaries.json" --exhausted "$RUN_DIR/exhausted-retries.json" \
-  --card-testing "$RUN_DIR/october-card-testing.json" --receipt "$RUN_DIR/new-paid-receipt.jsonl" \
+  --export "$EVIDENCE_DIR/rails-access-export.jsonl" --pending-reader "$CUSTODY_PENDING_READER" \
+  --paid-reader "$CUSTODY_PAID_READER" --open "$EVIDENCE_DIR/open-erasure.json" \
+  --canaries "$EVIDENCE_DIR/suppression-canaries.json" --exhausted "$EVIDENCE_DIR/exhausted-retries.json" \
+  --card-testing "$EVIDENCE_DIR/october-card-testing.json" --receipt "$RUN_DIR/new-paid-receipt.jsonl" \
   --held-for-support "$RUN_DIR/new-paid-apply-held.json"
 ```
 
@@ -687,7 +701,8 @@ contract. Identity deletion belongs exclusively to the erasure workflow.
 The private reason is `user_kept_access_rollback`, or
 `existing_user_and_account_kept` for the existing-user account case. A changed
 or writer-mapped grant remains untouched and is listed by id. The expired grant
-row is retained as evidence, never deleted.
+row is retained as evidence, never deleted. The kept list contains only the CB
+user id and reason; it does not serialize the Rails user id.
 
 After separately approving the exact receipt hash and the rollback action,
 lease the writer and set the rollback-only approval, then run the separate CLI:
@@ -706,8 +721,10 @@ requires its own rollback approval. The dry-run uses one
 `START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY` transaction on the
 repeatable-read connection. Ownership mappings and every page of the snapshot
 come from that same view, even if another connection changes rows mid-read.
-Success commits the read transaction; a read failure rolls it back. No grant is
-ended by the dry-run. Use new paths. A repeated rollback never
+Success commits the read transaction; a read or startup failure attempts
+rollback, including a lost startup acknowledgement after the server has opened
+the snapshot. The CLI closes its dedicated connection in `finally` on every
+path, including a failed rollback. No grant is ended by the dry-run. Use new paths. A repeated rollback never
 assumes old ended grants still match the creation receipt. Stop and inspect
 private journals/readback on any uncertainty, rather than recreating identities.
 

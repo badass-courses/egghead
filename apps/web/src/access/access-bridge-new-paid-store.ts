@@ -520,8 +520,10 @@ export async function previewPaidRollback(input: {
 }) {
   // The CLI supplies a dedicated repeatable-read connection. A session's
   // READ ONLY default alone does not bind paginated SELECTs to one view.
-  await input.db.query("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY");
   try {
+    // Include startup in cleanup: the server may have started a transaction
+    // even if the connection fails before its acknowledgement reaches us.
+    await input.db.query("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY");
     const current = await readBridgeSnapshot(input.db, input.writerEnabled);
     const result = {
       command: "rollback" as const,
@@ -541,7 +543,7 @@ export async function previewPaidRollback(input: {
     throw error;
   }
 }
-export type RollbackKept = { userId: string; railsUserId: string; reason: string };
+export type RollbackKept = { userId: string; reason: string };
 /** Access rollback has no identity-deletion capability, regardless of activity. */
 export async function rollbackNewPaid(input: {
   flag: boolean;
@@ -613,7 +615,6 @@ export async function rollbackNewPaid(input: {
     }
     kept.push({
       userId: op.user.id,
-      railsUserId: op.railsUserId,
       reason: !endedGrant
         ? "grant-drift-mapped-or-missing"
         : op.kind === "create_account_for_existing_user"
