@@ -38,6 +38,7 @@ import {
   lockPrimaryRows,
 } from "./erasure-cb-reads";
 import { sequence } from "./erasure-cb-sequence";
+import { fixtureStatements } from "./fixtures/erasure-cb/schema";
 import { ErasureError, temporalEvidence, railsEvidenceSchema } from "./erasure-cb-evidence";
 import { decryptTransport } from "./erasure-cb-transport";
 import { collectAuthority } from "./erasure-cb-authority";
@@ -178,19 +179,9 @@ async function setup() {
     new URL("../apps/builder-egghead/test/fixtures/live-schema.sql", import.meta.url),
     "utf8",
   );
-  const suppression = await readFile(
-    new URL("sql/erasure-suppression.sql", import.meta.url),
-    "utf8",
-  );
-  await sequence(
-    `${ddl}\n${suppression}`
-      .split(";")
-      .map((s) => s.trim())
-      .filter(Boolean),
-    async (sql) => {
-      await db.query(sql);
-    },
-  );
+  await sequence(fixtureStatements(ddl), async (sql) => {
+    await db.query(sql);
+  });
   const hmac = await suppressionHmac("erase@example.invalid", key);
   await db.execute(
     "INSERT INTO egghead_User (id,email,name,createdAt) VALUES ('target','erase@example.invalid','Synthetic','2020-01-02 00:00:00')",
@@ -1846,10 +1837,7 @@ void test("unattributed paid guests are a global receipt count, never universal 
   }));
 async function writerTables(f: Awaited<ReturnType<typeof setup>>) {
   await sequence(
-    [
-      "../apps/web/src/subscriptions/grants/migrations/0001-imported-grant-mirror.sql",
-      "../apps/web/src/subscriptions/renewal/migrations/0001-renewal-notice-claim.sql",
-    ],
+    ["../apps/web/src/subscriptions/renewal/migrations/0001-renewal-notice-claim.sql"],
     async (file) => {
       const sql = await readFile(new URL(file, import.meta.url), "utf8");
       await sequence(
@@ -1864,8 +1852,6 @@ async function writerTables(f: Awaited<ReturnType<typeof setup>>) {
       );
     },
   );
-  // Future-name synthetic table: scope/retention proof, not PR110 schema compatibility.
-  await f.db.query("CREATE TABLE GrantEventResolution (id varchar(255) PRIMARY KEY,payload json)");
   await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
 }
 for (const personal of ["email", "user-id"])
@@ -1903,7 +1889,7 @@ for (const personal of ["email", "user-id"])
         1,
       );
     }));
-void test("all six named writer tables are retained, maps preserve provider/source IDs and other prefixes stay ignored", async () =>
+void test("all seven named writer tables are retained, maps preserve provider/source IDs and other prefixes stay ignored", async () =>
   fixture(async (f) => {
     await writerTables(f);
     await f.db.query(
@@ -1914,15 +1900,18 @@ void test("all six named writer tables are retained, maps preserve provider/sour
       JSON.stringify({ email: "erase@example.invalid" }),
     ]);
     await f.db.execute("INSERT INTO GrantEventClaim VALUES ('evt_retained','2020-01-01 00:00:00')");
+    await f.db.execute(
+      "INSERT INTO GrantEventParked(stripeEventId,parkedAt,reason) VALUES ('evt_retained',1,'fixture')",
+    );
     await f.db.execute("INSERT INTO GrantEventReceipt VALUES (?,1,?)", [
       "evt_retained",
       JSON.stringify({ subjectRef: sha("synthetic-keyed-ref") }),
     ]);
     await f.db.execute("INSERT INTO GrantSubscriptionMap VALUES ('sub_retained','legacy-source')");
-    await f.db.execute("INSERT INTO GrantEventResolution VALUES (?,?)", [
-      "resolution",
-      JSON.stringify({ subjectRef: sha("synthetic-keyed-ref") }),
-    ]);
+    await f.db.execute(
+      "INSERT INTO GrantEventResolution(stripeEventId,resolvedAt,operator,receipt) VALUES (?,1,'fixture',?)",
+      ["resolution", JSON.stringify({ subjectRef: sha("synthetic-keyed-ref") })],
+    );
     await f.db.execute("INSERT INTO RenewalNoticeSubscription VALUES ('sub_retained')");
     await f.db.execute(
       "INSERT INTO RenewalNoticeClaim(subscriptionId,periodEnd,state) VALUES ('sub_retained',1,'erased')",
@@ -1958,6 +1947,7 @@ void test("all six named writer tables are retained, maps preserve provider/sour
       "GrantEventReceipt",
       "GrantSubscriptionMap",
       "GrantEventResolution",
+      "GrantEventParked",
       "RenewalNoticeSubscription",
       "RenewalNoticeClaim",
     ];
@@ -1976,6 +1966,7 @@ void test("all six named writer tables are retained, maps preserve provider/sour
       .parse(JSON.parse(await readFile(f.out, "utf8")));
     assert.ok(audit.ignoredTables.includes("unrelated_GrantEventReceipt"));
     assert.deepEqual(Object.keys(audit.retainedWriterPolicies).toSorted(), tables.toSorted());
+    assert.equal(audit.retainedWriterPolicies["GrantEventParked"], "keyed-parked");
     assert.ok(tables.every((table) => !audit.ignoredTables.includes(table)));
     assert.equal((await receiptData(f.out)).expectedDeleteCount, 1);
     const forbidden = {

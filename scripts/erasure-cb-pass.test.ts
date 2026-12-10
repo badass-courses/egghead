@@ -2,11 +2,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
-import { after, before, test } from "node:test";
+import { after, before, mock, test } from "node:test";
 import mysql from "mysql2/promise";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { sequence } from "./erasure-cb-sequence";
+import { fixtureStatements } from "./fixtures/erasure-cb/schema";
 import { discover } from "./erasure-cb-reads";
+import { isSuppressionRead } from "./erasure-writer-schema-guard";
 import {
   buildPlan as rawBuildPlan,
   mergePlans,
@@ -86,19 +88,9 @@ before(async () => {
     new URL("../apps/builder-egghead/test/fixtures/live-schema.sql", import.meta.url),
     "utf8",
   );
-  const suppressionDdl = await readFile(
-    new URL("sql/erasure-suppression.sql", import.meta.url),
-    "utf8",
-  );
-  await sequence(
-    `${ddl}\n${suppressionDdl}`
-      .split(";")
-      .map((s) => s.trim())
-      .filter(Boolean),
-    async (sql) => {
-      await db.query(sql);
-    },
-  );
+  await sequence(fixtureStatements(ddl), async (sql) => {
+    await db.query(sql);
+  });
   stripe = new Map();
   await sequence(["erase", "returned", "paid", "recent", "unknown"], async (id) => {
     const email = `${id}@example.invalid`;
@@ -175,6 +167,55 @@ before(async () => {
   });
   columns = await inventory(db);
 });
+void test("suppression ledger text columns are inventoried, contain no email-shaped data and stay outside broad payload discovery", async () => {
+  const textColumns = columns
+    .filter(
+      (column) =>
+        column.table === "egghead_ErasureSuppression" &&
+        /char|text|json|enum/.test(column.dataType),
+    )
+    .map((column) => column.column)
+    .toSorted();
+  assert.deepEqual(textColumns, [
+    "hmac",
+    "liftedSource",
+    "selfSignInNonce",
+    "selfSignInTokenHash",
+    "source",
+  ]);
+  const ledger = await queryRows(db, "SELECT * FROM egghead_ErasureSuppression");
+  assert.ok(ledger.length > 0);
+  for (const row of ledger) {
+    for (const column of textColumns) {
+      const value = row[column];
+      if (typeof value === "string") assert.doesNotMatch(value, /[^\s@]+@[^\s@]+\.[^\s@]+/u);
+    }
+  }
+  const query = mock.method(db, "query");
+  try {
+    const discovery = await discover(db, columns, key);
+    assert.equal(discovery.tombstones.length, ledger.length);
+    assert.ok(discovery.hits.every((hit) => hit.table !== "egghead_ErasureSuppression"));
+    const ledgerQueries = query.mock.calls
+      .map((call) => {
+        const options = call.arguments[0];
+        return typeof options === "string" ? options : options.sql;
+      })
+      .filter(isSuppressionRead);
+    assert.ok(ledgerQueries.length > 0);
+    for (const sql of ledgerQueries) {
+      assert.ok(sql.startsWith("SELECT `hmac`,`createdAt`,`liftedAt` FROM"));
+      for (const column of textColumns.filter((name) => name !== "hmac"))
+        assert.ok(!sql.includes(identifier(column)));
+    }
+    console.log(
+      "PASS suppression ledger: five text columns inventoried; no email-shaped data; tombstone-only reads, no broad payload scan",
+    );
+  } finally {
+    query.mock.restore();
+  }
+});
+
 after(async () => {
   if (db) {
     await db.query(`DROP DATABASE ${identifier(database)}`);
