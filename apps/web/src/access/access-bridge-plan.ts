@@ -6,6 +6,7 @@ import {
   partitionBackingGrants,
   railsProEligible,
   subscriptionPaidThrough,
+  membershipGrants,
   type IdentityOutcome,
   type RailsAccessExport,
   type RailsUser,
@@ -306,7 +307,7 @@ export async function analyzeBridge(
   );
   const flaggedByOrg = indexBridgeRows(
     snapshot.memberships.filter(
-      (member) => member.organizationId !== null && member.fields["hasAccountMemberRole"] === true,
+      (member) => member.organizationId !== null && membershipGrants(member),
     ),
     (member) => member.organizationId ?? "",
   );

@@ -452,7 +452,11 @@ await test("existing shared seat scope is preserved; excluded or nonpaying flagg
     organizationId: ids.org("7001"),
     userId: ids.user("104"),
     role: "member",
-    fields: { hasAccountMemberRole: true, legacyRailsUserId: "104", legacyRailsAccountId: "7001" },
+    fields: {
+      hasAccountMemberRole: "true",
+      legacyRailsUserId: "104",
+      legacyRailsAccountId: "7001",
+    },
   });
   const held = await buildBridgePlan(f);
   assert.equal(held.counts.ambiguous, 1);

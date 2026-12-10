@@ -232,7 +232,7 @@ await test("physical MySQL grant-only refresh: exclusions, concurrent custody ch
             ids.user("104"),
             ids.user("104"),
             JSON.stringify({
-              hasAccountMemberRole: true,
+              hasAccountMemberRole: "true",
               legacyRailsUserId: "104",
               legacyRailsAccountId: "7001",
             }),
