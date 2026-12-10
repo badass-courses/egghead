@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -115,6 +115,21 @@ void test("suppression spy detects unquoted, quoted and schema-qualified ledger 
   ])
     assert.ok(isSuppressionRead("SELECT hmac FROM " + name + " WHERE 1=1"));
   assert.equal(isSuppressionRead("SELECT hmac FROM egghead_ErasureSuppressionOther"), false);
+});
+void test("fixture comments preserve native semicolon-split CREATE statements", async () => {
+  const sql = await readFile(
+    new URL("../apps/builder-egghead/test/fixtures/live-schema.sql", import.meta.url),
+    "utf8",
+  );
+  const statements = sql
+    .split(";")
+    .map((part) => part.replace(/--[^\r\n]*/g, "").trim())
+    .filter(Boolean);
+  assert.equal(statements.length, createdTables(sql, "live-schema.sql").length);
+  assert.ok(
+    statements.every((statement) => /^CREATE\s+TABLE\b/i.test(statement)),
+    "A comment delimiter must not become executable fixture SQL",
+  );
 });
 void test("published CourseBuilder purchase schema accepts retained money with NULL buyer/user", () => {
   const parsed = purchaseSchema.safeParse({
