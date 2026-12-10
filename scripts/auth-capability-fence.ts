@@ -1,5 +1,10 @@
+/** Threat model: accidental misuse and ordinary refactors, plus obvious aliases,
+ * re-exports, wrappers and dynamic loading. Capability and consumer identity comes
+ * from the TypeScript checker, never an identifier's spelling. Unresolved identity
+ * fails closed. Deliberate obfuscation beyond this scope remains code review's job.
+ */
 import ts from "typescript";
-import { dirname, join, normalize } from "node:path";
+import { dirname, join, normalize, resolve } from "node:path";
 
 export type CapabilityConsumer = {
   module: string;
@@ -12,6 +17,7 @@ export type CapabilityUseReview = {
   statement: string;
   reason: string;
   bindings?: readonly { name: string; usage: "auth-factory" | "auth-config" }[];
+  references?: readonly { local: string; module: string; export: string }[] | undefined;
 };
 export type CapabilityBoundary = {
   module: string;
@@ -26,73 +32,106 @@ export type ModuleAcquisitionReview = { file: string; expression: string; reason
 const exported = (node: ts.Node) =>
   ts.canHaveModifiers(node) &&
   Boolean(ts.getModifiers(node)?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword));
-const modulePath = (node: ts.Node | undefined, file: string) => {
-  if (!node || !ts.isStringLiteralLike(node)) return undefined;
-  const sourceRoot =
-    file.startsWith("apps/") || file.startsWith("packages/")
-      ? file.split("/").slice(0, 2).join("/") + "/src"
-      : "apps/web/src";
-  return normalize(
-    node.text.startsWith("@/")
-      ? join(sourceRoot, node.text.slice(2))
-      : node.text.startsWith(".")
-        ? join(dirname(file), node.text)
-        : node.text,
-  )
-    .replace(/[?#].*$/, "")
-    .replace(/\.[cm]?[jt]sx?$/, "");
+const sourceRoot = (file: string) => {
+  const relative = normalize(file).replace(resolve(process.cwd()) + "/", "");
+  return relative.startsWith("apps/") || relative.startsWith("packages/")
+    ? resolve(relative.split("/").slice(0, 2).join("/"), "src")
+    : resolve("apps/web/src");
 };
-const requireFactories = (tree: ts.SourceFile) =>
-  new Set(
-    tree.statements.flatMap((node) =>
-      ts.isImportDeclaration(node) &&
-      ts.isStringLiteralLike(node.moduleSpecifier) &&
-      ["node:module", "module"].includes(node.moduleSpecifier.text) &&
-      !node.importClause?.isTypeOnly &&
-      node.importClause?.namedBindings &&
-      ts.isNamedImports(node.importClause.namedBindings)
-        ? node.importClause.namedBindings.elements
-            .filter(
-              (entry) =>
-                !entry.isTypeOnly &&
-                (entry.propertyName?.text ?? entry.name.text) === "createRequire",
-            )
-            .map((entry) => entry.name.text)
-        : [],
-    ),
+const options: ts.CompilerOptions = {
+  target: ts.ScriptTarget.ESNext,
+  module: ts.ModuleKind.ESNext,
+  moduleResolution: ts.ModuleResolutionKind.Bundler,
+  jsx: ts.JsxEmit.Preserve,
+  allowJs: true,
+  esModuleInterop: true,
+  skipLibCheck: true,
+  types: ["node"],
+};
+const parsed = new Map<string, { code: string; tree: ts.SourceFile }>();
+const isCapabilityDeclaration = (node: ts.Identifier, symbol: ts.Symbol) =>
+  symbol.declarations?.some(
+    (declaration) =>
+      (ts.isFunctionDeclaration(declaration) || ts.isVariableDeclaration(declaration)) &&
+      declaration.name === node,
   );
-const moduleLoaders = (tree: ts.SourceFile) => {
-  const names = new Map([["require", true]]);
-  const factories = requireFactories(tree);
-  const visit = (node: ts.Node) => {
-    if (
-      ts.isVariableDeclaration(node) &&
-      ts.isIdentifier(node.name) &&
-      node.initializer &&
-      ts.isCallExpression(node.initializer) &&
-      ts.isIdentifier(node.initializer.expression) &&
-      factories.has(node.initializer.expression.text)
-    )
-      names.set(node.name.text, node.initializer.arguments[0]?.getText(tree) === "import.meta.url");
-    ts.forEachChild(node, visit);
+const resolvedModule = (name: string, file: string) =>
+  ts.resolveModuleName(
+    name,
+    resolve(file),
+    Object.assign({}, options, {
+      baseUrl: process.cwd(),
+      paths: { "@/*": [sourceRoot(file) + "/*"] },
+    }),
+    ts.sys,
+  ).resolvedModule;
+
+/** A real compiler program with explicit virtual overlays. Supplied text wins over
+ * disk even when its filename exists. Extra fixture modules must be supplied, not
+ * invented from policy names. Share one program for a production scan. */
+export function createCapabilityProgram(
+  files: readonly string[],
+  overrides: ReadonlyMap<string, string> = new Map(),
+): ts.Program {
+  const overlay = new Map([...overrides].map(([file, code]) => [resolve(file), code]));
+  const host = ts.createCompilerHost(options, true);
+  const originalExists = host.fileExists.bind(host);
+  const originalRead = host.readFile.bind(host);
+  const originalDirectoryExists = host.directoryExists?.bind(host);
+  host.directoryExists = (directory) =>
+    [...overlay.keys()].some((file) => file.startsWith(resolve(directory) + "/")) ||
+    Boolean(originalDirectoryExists?.(directory));
+  host.fileExists = (file) => overlay.has(resolve(file)) || originalExists(file);
+  host.readFile = (file) => overlay.get(resolve(file)) ?? originalRead(file);
+  host.getSourceFile = (file, languageVersion) => {
+    const code = host.readFile(file);
+    if (code === undefined) return undefined;
+    const key = resolve(file);
+    const cached = parsed.get(key);
+    if (cached?.code === code) return cached.tree;
+    const tree = ts.createSourceFile(file, code, languageVersion, true);
+    parsed.set(key, { code, tree });
+    return tree;
   };
-  visit(tree);
-  return names;
-};
-const acquisition = (
-  node: ts.Node,
-  loaders: ReadonlyMap<string, boolean> = new Map([["require", true]]),
-): node is ts.CallExpression =>
+  host.resolveModuleNames = (names, containing) =>
+    names.map(
+      (name) =>
+        ts.resolveModuleName(
+          name,
+          containing,
+          Object.assign({}, options, {
+            baseUrl: process.cwd(),
+            paths: { "@/*": [sourceRoot(containing) + "/*"] },
+          }),
+          host,
+        ).resolvedModule,
+    );
+  return ts.createProgram({
+    rootNames: [...new Set([...files.map((file) => resolve(file)), ...overlay.keys()])],
+    options,
+    host,
+  });
+}
+const modulePath = (node: ts.Node | undefined, file: string) =>
+  !node || !ts.isStringLiteralLike(node)
+    ? undefined
+    : normalize(
+        node.text.startsWith("@/")
+          ? join(sourceRoot(file), node.text.slice(2))
+          : node.text.startsWith(".")
+            ? resolve(dirname(resolve(file)), node.text)
+            : node.text,
+      )
+        .replace(/[?#].*$/, "")
+        .replace(/\.[cm]?[jt]sx?$/, "");
+const acquisition = (node: ts.Node): node is ts.CallExpression =>
   ts.isCallExpression(node) &&
   (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
-    (ts.isIdentifier(node.expression) && loaders.has(node.expression.text)) ||
-    (ts.isPropertyAccessExpression(node.expression) &&
-      node.expression.name.text === "require" &&
-      ts.isIdentifier(node.expression.expression) &&
-      ["globalThis", "module"].includes(node.expression.expression.text)));
+    (ts.isIdentifier(node.expression) && node.expression.text === "require"));
 
-/** No expression evaluation or guessed module names. Every exception is an exact,
- * reasoned review, not permission for an entire file to acquire unknown modules. */
+/** Loader syntax is closed: only bare require("literal") and import("literal").
+ * No computed loader access, loader aliases, module objects or Node loader factories.
+ * A property named require on an ordinary domain object is not the global loader. */
 export function nonLiteralModuleViolations(
   code: string,
   file: string,
@@ -100,167 +139,249 @@ export function nonLiteralModuleViolations(
 ): string[] {
   const tree = ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true);
   const failures: string[] = [];
-  const loaders = moduleLoaders(tree);
-  const factories = requireFactories(tree);
   const visit = (node: ts.Node) => {
+    if (
+      ts.isIdentifier(node) &&
+      node.text === "module" &&
+      !(
+        (ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) ||
+        ((ts.isPropertyAssignment(node.parent) || ts.isPropertySignature(node.parent)) &&
+          node.parent.name === node)
+      )
+    )
+      failures.push("module object reference is not permitted");
+    if (
+      (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === "globalThis" &&
+      (ts.isElementAccessExpression(node) || ["require", "module"].includes(node.name.text))
+    )
+      failures.push("global loader access is not permitted");
+    if (ts.isIdentifier(node) && node.text === "require") {
+      const p = node.parent;
+      const property =
+        (ts.isPropertyAccessExpression(p) &&
+          p.name === node &&
+          !(
+            ts.isIdentifier(p.expression) && ["globalThis", "module"].includes(p.expression.text)
+          )) ||
+        ((ts.isPropertyAssignment(p) || ts.isPropertySignature(p) || ts.isMethodSignature(p)) &&
+          p.name === node);
+      if (
+        !property &&
+        !(
+          ts.isCallExpression(p) &&
+          p.expression === node &&
+          p.arguments.length === 1 &&
+          p.arguments[0] &&
+          ts.isStringLiteralLike(p.arguments[0])
+        )
+      )
+        failures.push("unrecognised require reference");
+    }
     if (
       (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
       node.moduleSpecifier &&
       ts.isStringLiteralLike(node.moduleSpecifier) &&
-      /^(?:\/|file:|https?:)/.test(node.moduleSpecifier.text)
+      (["node:module", "module"].includes(node.moduleSpecifier.text) ||
+        /^(?:\/|file:|https?:)/.test(node.moduleSpecifier.text))
     )
-      failures.push("unproved static module target");
+      failures.push("unreviewed module-loader or absolute module acquisition");
     if (
-      ts.isImportDeclaration(node) &&
-      ts.isStringLiteralLike(node.moduleSpecifier) &&
-      ["node:module", "module"].includes(node.moduleSpecifier.text) &&
-      !node.importClause?.isTypeOnly &&
-      (!node.importClause?.namedBindings ||
-        !ts.isNamedImports(node.importClause.namedBindings) ||
-        node.importClause.namedBindings.elements.some(
-          (entry) =>
-            !entry.isTypeOnly && (entry.propertyName?.text ?? entry.name.text) !== "createRequire",
-        ))
-    )
-      failures.push("unrecognised module-loader acquisition");
-    if (
-      acquisition(node, loaders) &&
-      node.arguments[0] &&
-      ts.isStringLiteralLike(node.arguments[0]) &&
-      (["node:module", "module"].includes(node.arguments[0].text) ||
-        /^(?:\/|file:|https?:)/.test(node.arguments[0].text) ||
-        (ts.isIdentifier(node.expression) &&
-          loaders.get(node.expression.text) === false &&
-          node.arguments[0].text.startsWith(".")))
-    )
-      failures.push("unproved module-loader target");
-    if (ts.isIdentifier(node) && (loaders.has(node.text) || factories.has(node.text))) {
-      const parent = node.parent;
-      const declaration =
-        (ts.isImportSpecifier(parent) && (parent.name === node || parent.propertyName === node)) ||
-        (ts.isVariableDeclaration(parent) &&
-          parent.name === node &&
-          Boolean(
-            parent.initializer &&
-            ts.isCallExpression(parent.initializer) &&
-            ts.isIdentifier(parent.initializer.expression) &&
-            factories.has(parent.initializer.expression.text),
-          ));
-      const propertyName =
-        (ts.isPropertyAccessExpression(parent) && parent.name === node) ||
-        (ts.isPropertySignature(parent) && parent.name === node) ||
-        (ts.isPropertyAssignment(parent) && parent.name === node);
-      const direct =
-        ts.isCallExpression(parent) &&
-        parent.expression === node &&
-        (!factories.has(node.text) ||
-          (ts.isVariableDeclaration(parent.parent) &&
-            parent.parent.initializer === parent &&
-            ts.isIdentifier(parent.parent.name)));
-      const resolver =
-        loaders.has(node.text) &&
-        ts.isPropertyAccessExpression(parent) &&
-        parent.expression === node &&
-        parent.name.text === "resolve" &&
-        ts.isCallExpression(parent.parent) &&
-        parent.parent.expression === parent &&
-        parent.parent.arguments[0] !== undefined &&
-        ts.isStringLiteralLike(parent.parent.arguments[0]);
-      if (!declaration && !propertyName && !direct && !resolver)
-        failures.push("unrecognised module-loader use");
-    }
-    if (
-      acquisition(node, loaders) &&
-      (!node.arguments[0] || !ts.isStringLiteralLike(node.arguments[0])) &&
+      acquisition(node) &&
+      (!node.arguments[0] ||
+        !ts.isStringLiteralLike(node.arguments[0]) ||
+        node.arguments.length !== 1) &&
       !reviews.some(
         (review) =>
           review.file === file && review.expression === node.getText(tree) && review.reason.trim(),
       )
     )
-      failures.push(
-        `unreviewed non-literal module acquisition at line ${tree.getLineAndCharacterOfPosition(node.getStart(tree)).line + 1}`,
-      );
+      failures.push("unreviewed non-literal module acquisition");
+    if (
+      acquisition(node) &&
+      node.arguments[0] &&
+      ts.isStringLiteralLike(node.arguments[0]) &&
+      (["node:module", "module"].includes(node.arguments[0].text) ||
+        /^(?:\/|file:|https?:)/.test(node.arguments[0].text))
+    )
+      failures.push("unreviewed loader target");
     ts.forEachChild(node, visit);
   };
   visit(tree);
   return failures;
 }
 
-/** Capabilities have a closed grammar of permitted references. Unknown syntax is
- * refused; no partial taint propagation or list of recognised escape patterns. */
+type NativeLoaders = {
+  signatures: Set<ts.SignatureDeclaration>;
+  modules: Set<ts.Symbol>;
+  globals: Set<ts.Type>;
+};
+const nativeLoaders = new WeakMap<ts.Program, NativeLoaders>();
+function nativeLoaderReferenceViolations(program: ts.Program, tree: ts.SourceFile): string[] {
+  const checker = program.getTypeChecker();
+  let registry = nativeLoaders.get(program);
+  if (!registry) {
+    registry = { signatures: new Set(), modules: new Set(), globals: new Set() };
+    const current = registry;
+    for (const source of program.getSourceFiles())
+      if (/[\\/]@types[\\/]node[\\/](?:module|globals)\.d\.ts$/.test(source.fileName)) {
+        const collect = (node: ts.Node) => {
+          if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
+            const type = checker.getTypeAtLocation(node.name);
+            if (node.name.text === "require")
+              for (const signature of type.getCallSignatures()) {
+                const declaration = signature.getDeclaration();
+                if (declaration) current.signatures.add(declaration);
+              }
+            if (node.name.text === "module") {
+              const symbol = type.getSymbol();
+              if (symbol) current.modules.add(symbol);
+            }
+            if (node.name.text === "global") current.globals.add(type);
+          }
+          if (
+            (ts.isClassDeclaration(node) || ts.isInterfaceDeclaration(node)) &&
+            node.name?.text === "Module"
+          ) {
+            const symbol = checker.getSymbolAtLocation(node.name);
+            if (symbol) current.modules.add(symbol);
+          }
+          if (
+            ((ts.isMethodDeclaration(node) || ts.isMethodSignature(node)) &&
+              ts.isIdentifier(node.name) &&
+              node.name.text === "require") ||
+            (ts.isFunctionDeclaration(node) && node.name?.text === "createRequire")
+          )
+            current.signatures.add(node);
+          ts.forEachChild(node, collect);
+        };
+        collect(source);
+      }
+    nativeLoaders.set(program, registry);
+  }
+  if (!registry.signatures.size || !registry.modules.size)
+    return ["unresolved native loader declarations"];
+  const known = registry;
+  const failures = new Set<string>();
+  const nativeModule = (type: ts.Type): boolean => {
+    if (type.isUnion()) return type.types.some(nativeModule);
+    const symbol = type.getSymbol();
+    return Boolean(symbol && known.modules.has(symbol));
+  };
+  const nativeCallable = (type: ts.Type) =>
+    type.getCallSignatures().some((signature) => known.signatures.has(signature.getDeclaration()));
+  const visit = (node: ts.Node) => {
+    if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+      const base = checker.getTypeAtLocation(node.expression);
+      if (
+        nativeModule(base) ||
+        nativeModule(checker.getTypeAtLocation(node)) ||
+        nativeCallable(checker.getTypeAtLocation(node)) ||
+        (ts.isElementAccessExpression(node) && known.globals.has(base))
+      )
+        failures.add("native loader or module reference outside the closed grammar");
+    }
+    if (
+      ts.isCallExpression(node) &&
+      nativeCallable(checker.getTypeAtLocation(node.expression)) &&
+      !(
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "require" &&
+        node.arguments.length === 1 &&
+        node.arguments[0] &&
+        ts.isStringLiteralLike(node.arguments[0])
+      )
+    )
+      failures.add("native loader invocation is not a bare literal require");
+    ts.forEachChild(node, visit);
+  };
+  visit(tree);
+  return [...failures];
+}
+
 export function authCapabilityViolations(
   code: string,
   file: string,
   boundary: CapabilityBoundary,
+  suppliedProgram?: ts.Program,
 ): string[] {
-  const tree = ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true);
-  const names = new Map<string, "auth-factory" | "auth-config" | "direct-call">();
-  const declarations = new Set<ts.Node>();
-  const failures = new Set(nonLiteralModuleViolations(code, file));
-  const consumers = new Map<string, CapabilityConsumer[]>();
-  const loaders = moduleLoaders(tree);
-  const matches = (node: ts.Node | undefined) =>
-    modulePath(node, file) === boundary.module.replace(/\.[cm]?[jt]sx?$/, "");
-  for (const statement of tree.statements) {
-    if (!ts.isImportDeclaration(statement) || statement.importClause?.isTypeOnly) continue;
-    const clause = statement.importClause;
-    if (matches(statement.moduleSpecifier)) {
-      if (clause?.name || (clause?.namedBindings && ts.isNamespaceImport(clause.namedBindings)))
-        failures.add("capability requires explicit named imports");
-      if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings))
-        for (const entry of clause.namedBindings.elements) {
+  const roots = [
+    file,
+    boundary.module,
+    ...(boundary.consumers ?? []).flatMap((consumer) => {
+      const target =
+        consumer.module.startsWith("apps/") || consumer.module.startsWith("packages/")
+          ? consumer.module
+          : (
+              resolvedModule(consumer.module, file) ??
+              resolvedModule(consumer.module, boundary.module)
+            )?.resolvedFileName;
+      return target ? [target] : [];
+    }),
+  ];
+  const program = suppliedProgram ?? createCapabilityProgram(roots, new Map([[file, code]]));
+  const tree = program.getSourceFile(resolve(file));
+  if (!tree || tree.text !== code) return ["program does not contain the exact supplied source"];
+  const checker = program.getTypeChecker();
+  const failures = new Set([
+    ...nonLiteralModuleViolations(code, file),
+    ...nativeLoaderReferenceViolations(program, tree),
+  ]);
+  const canonical = (symbol: ts.Symbol | undefined): ts.Symbol | undefined => {
+    if (!symbol) return undefined;
+    try {
+      const target =
+        symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+      return target.declarations?.length ? target : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const at = (node: ts.Node) => canonical(checker.getSymbolAtLocation(node));
+  const moduleSymbol = (name: string) => {
+    const path =
+      name.startsWith("apps/") || name.startsWith("packages/")
+        ? resolve(name)
+        : (resolvedModule(name, file) ?? resolvedModule(name, boundary.module))?.resolvedFileName;
+    const source = path ? program.getSourceFile(path) : undefined;
+    return source ? checker.getSymbolAtLocation(source) : undefined;
+  };
+  const exportSymbol = (module: ts.Symbol | undefined, name: string) =>
+    module
+      ? canonical(checker.getExportsOfModule(module).find((entry) => entry.name === name))
+      : undefined;
+  const producerModule = moduleSymbol(boundary.module);
+  const capabilities = new Map<ts.Symbol, "auth-factory" | "auth-config" | "direct-call">();
+  for (const name of boundary.exports) {
+    const symbol = exportSymbol(producerModule, name);
+    if (!symbol) failures.add("unresolved capability declaration");
+    else {
+      const usage = boundary.usage ?? "auth-factory";
+      capabilities.set(symbol, usage);
+      const declaration = symbol.valueDeclaration ?? symbol.declarations?.[0];
+      if (declaration && usage !== "auth-config")
+        for (const signature of checker
+          .getTypeOfSymbolAtLocation(symbol, declaration)
+          .getCallSignatures()) {
+          const implementation = signature.getDeclaration();
           if (
-            entry.isTypeOnly ||
-            !boundary.exports.includes(entry.propertyName?.text ?? entry.name.text)
-          )
-            continue;
-          names.set(entry.name.text, boundary.usage ?? "auth-factory");
-          declarations.add(entry.name);
-          if (entry.propertyName) {
-            declarations.add(entry.propertyName);
-            if (entry.propertyName.text !== entry.name.text)
-              failures.add("capability import alias");
+            implementation &&
+            (ts.isFunctionDeclaration(implementation) || ts.isFunctionExpression(implementation)) &&
+            implementation.name
+          ) {
+            const target = at(implementation.name);
+            if (target) capabilities.set(target, usage);
           }
         }
     }
-    for (const consumer of boundary.consumers ?? []) {
-      if (
-        modulePath(statement.moduleSpecifier, file) !==
-        consumer.module.replace(/\.[cm]?[jt]sx?$/, "")
-      )
-        continue;
-      const add = (name: string) => consumers.set(name, [...(consumers.get(name) ?? []), consumer]);
-      if (clause?.name && consumer.export === "default") add(clause.name.text);
-      if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings))
-        for (const entry of clause.namedBindings.elements)
-          if (
-            !entry.isTypeOnly &&
-            (entry.propertyName?.text ?? entry.name.text) === consumer.export
-          )
-            add(entry.name.text);
-    }
   }
-  if (file === boundary.module)
-    for (const statement of tree.statements) {
-      if (
-        ts.isFunctionDeclaration(statement) &&
-        exported(statement) &&
-        statement.name &&
-        boundary.exports.includes(statement.name.text)
-      ) {
-        names.set(statement.name.text, boundary.usage ?? "auth-factory");
-        declarations.add(statement.name);
-      }
-      if (ts.isVariableStatement(statement) && exported(statement))
-        for (const declaration of statement.declarationList.declarations)
-          if (
-            ts.isIdentifier(declaration.name) &&
-            boundary.exports.includes(declaration.name.text)
-          ) {
-            names.set(declaration.name.text, boundary.usage ?? "auth-factory");
-            declarations.add(declaration.name);
-          }
-    }
+  const consumers = new Map<ts.Symbol, CapabilityConsumer[]>();
+  for (const consumer of boundary.consumers ?? []) {
+    const symbol = exportSymbol(moduleSymbol(consumer.module), consumer.export);
+    if (!symbol) failures.add("unresolved consumer declaration");
+    else consumers.set(symbol, [...(consumers.get(symbol) ?? []), consumer]);
+  }
   const printer = ts.createPrinter({ removeComments: true });
   const reviewed = new Set<ts.Node>();
   for (const review of boundary.reviews ?? []) {
@@ -275,37 +396,60 @@ export function authCapabilityViolations(
       ts.forEachChild(node, find);
     };
     find(tree);
-    if (!review.reason.trim() || matched.length !== 1)
+    if (!review.reason.trim() || matched.length !== 1) {
       failures.add("reviewed use site changed or duplicated");
-    else {
-      for (const node of matched) reviewed.add(node);
-      for (const binding of review.bindings ?? []) names.set(binding.name, binding.usage);
+      continue;
+    }
+    for (const statement of matched) {
+      reviewed.add(statement);
+      for (const reference of review.references ?? []) {
+        const expected = exportSymbol(moduleSymbol(reference.module), reference.export);
+        if (!expected) failures.add("unresolved reviewed dependency");
+        const validate = (node: ts.Node) => {
+          if (ts.isIdentifier(node) && node.text === reference.local) {
+            const parent = node.parent;
+            const key =
+              (ts.isPropertyAccessExpression(parent) && parent.name === node) ||
+              ((ts.isPropertyAssignment(parent) ||
+                ts.isMethodDeclaration(parent) ||
+                ts.isPropertySignature(parent)) &&
+                parent.name === node);
+            if (!key && at(node) !== expected)
+              failures.add("reviewed dependency changed symbol identity");
+          }
+          ts.forEachChild(node, validate);
+        };
+        validate(statement);
+      }
+      for (const binding of review.bindings ?? []) {
+        const found: ts.Symbol[] = [];
+        const search = (node: ts.Node) => {
+          if (
+            (ts.isVariableDeclaration(node) || ts.isFunctionDeclaration(node)) &&
+            node.name &&
+            ts.isIdentifier(node.name) &&
+            node.name.text === binding.name
+          ) {
+            const symbol = at(node.name);
+            if (symbol) found.push(symbol);
+          }
+          ts.forEachChild(node, search);
+        };
+        search(statement);
+        if (found.length !== 1) failures.add("unresolved reviewed binding");
+        else for (const symbol of found) capabilities.set(symbol, binding.usage);
+      }
     }
   }
   const explicitlyReviewed = (node: ts.Node): boolean =>
     reviewed.has(node) || (!ts.isSourceFile(node) && explicitlyReviewed(node.parent));
-  // A same-spelling local parameter or binding cannot impersonate an imported
-  // consumer. Reject conservatively rather than trusting its textual name.
-  const shadowed = (node: ts.Node) => {
-    if (
-      (ts.isVariableDeclaration(node) ||
-        ts.isParameter(node) ||
-        ts.isFunctionDeclaration(node) ||
-        ts.isClassDeclaration(node)) &&
-      node.name &&
-      ts.isIdentifier(node.name)
-    )
-      consumers.delete(node.name.text);
-    ts.forEachChild(node, shadowed);
-  };
-  shadowed(tree);
   const consumerAccepts = (expression: ts.Expression): boolean => {
     let value: ts.Node = expression;
-    const unwrapParentheses = () => {
+    const unwrap = () => {
       while (ts.isParenthesizedExpression(value.parent) && value.parent.expression === value)
         value = value.parent;
     };
-    unwrapParentheses();
+    unwrap();
     while (
       ts.isConditionalExpression(value.parent) &&
       (value.parent.whenTrue === value || value.parent.whenFalse === value)
@@ -314,13 +458,12 @@ export function authCapabilityViolations(
     let property: string | undefined;
     if (ts.isArrayLiteralExpression(value.parent)) {
       value = value.parent;
-      // Conditional provider arrays may be spread, never a capability object.
       while (
         ts.isConditionalExpression(value.parent) &&
         (value.parent.whenTrue === value || value.parent.whenFalse === value)
       )
         value = value.parent;
-      unwrapParentheses();
+      unwrap();
       if (ts.isSpreadElement(value.parent) && ts.isArrayLiteralExpression(value.parent.parent))
         value = value.parent.parent;
     }
@@ -334,17 +477,18 @@ export function authCapabilityViolations(
       value = value.parent.parent;
     }
     const parent = value.parent;
-    if (ts.isCallExpression(parent) && ts.isIdentifier(parent.expression))
+    if (ts.isCallExpression(parent)) {
+      const callee = at(parent.expression);
       return Boolean(
+        callee &&
         consumers
-          .get(parent.expression.text)
+          .get(callee)
           ?.some(
             (consumer) =>
               consumer.property === property && parent.arguments[consumer.argument] === value,
           ),
       );
-    // Only a declared producer may publish its constructor's result. This is
-    // not permission for an Auth caller to invent another export or alias.
+    }
     if (
       ts.isVariableDeclaration(parent) &&
       parent.initializer === value &&
@@ -355,26 +499,68 @@ export function authCapabilityViolations(
     )
       return Boolean(
         boundary.producers?.some(
-          (producer) => producer.module === file && producer.export === parent.name.getText(tree),
+          (producer) =>
+            at(parent.name) === exportSymbol(moduleSymbol(producer.module), producer.export),
         ),
       );
     return false;
   };
+  const sameModule = (node: ts.Node | undefined) =>
+    node &&
+    ts.isStringLiteralLike(node) &&
+    ((producerModule && checker.getSymbolAtLocation(node) === producerModule) ||
+      modulePath(node, file) === resolve(boundary.module).replace(/\.[cm]?[jt]sx?$/, ""));
+  const ownExport = (node: ts.Identifier, symbol: ts.Symbol) => {
+    const parent = node.parent;
+    return (
+      file === boundary.module &&
+      ts.isExportSpecifier(parent) &&
+      !parent.parent.parent.moduleSpecifier &&
+      boundary.exports.some(
+        (name) => parent.name.text === name && exportSymbol(producerModule, name) === symbol,
+      )
+    );
+  };
+  let acquired = false;
   const visit = (node: ts.Node) => {
     if (
-      ts.isExportDeclaration(node) &&
-      !node.isTypeOnly &&
-      matches(node.moduleSpecifier) &&
-      (!node.exportClause ||
-        !ts.isNamedExports(node.exportClause) ||
-        node.exportClause.elements.some(
-          (entry) =>
-            !entry.isTypeOnly &&
-            boundary.exports.includes(entry.propertyName?.text ?? entry.name.text),
-        ))
-    )
-      failures.add("capability re-export");
-    if (acquisition(node, loaders) && matches(node.arguments[0])) {
+      ts.isImportDeclaration(node) &&
+      !node.importClause?.isTypeOnly &&
+      sameModule(node.moduleSpecifier)
+    ) {
+      const clause = node.importClause;
+      if (!clause?.namedBindings || !ts.isNamedImports(clause.namedBindings) || clause.name)
+        failures.add("capability requires explicit named imports");
+      if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings))
+        for (const entry of clause.namedBindings.elements) {
+          const symbol = at(entry.name);
+          if (symbol && capabilities.has(symbol)) {
+            acquired = true;
+            if (entry.propertyName && entry.propertyName.text !== entry.name.text)
+              failures.add("capability import alias");
+          } else if (boundary.exports.includes(entry.propertyName?.text ?? entry.name.text))
+            failures.add("unresolved capability import");
+        }
+    }
+    if (ts.isExportDeclaration(node) && !node.isTypeOnly && node.moduleSpecifier) {
+      const target = checker.getSymbolAtLocation(node.moduleSpecifier);
+      const exportsCapability =
+        node.exportClause && ts.isNamedExports(node.exportClause)
+          ? node.exportClause.elements.some((entry) => {
+              const symbol = at(entry.name);
+              return Boolean(symbol && capabilities.has(symbol));
+            })
+          : Boolean(
+              target &&
+              checker.getExportsOfModule(target).some((entry) => {
+                const symbol = canonical(entry);
+                return Boolean(symbol && capabilities.has(symbol));
+              }),
+            );
+      if (exportsCapability || (!target && sameModule(node.moduleSpecifier)))
+        failures.add("capability re-export");
+    }
+    if (acquisition(node) && sameModule(node.arguments[0])) {
       const value = ts.isAwaitExpression(node.parent) ? node.parent : node;
       const binding = value.parent;
       const publicOnly =
@@ -389,26 +575,182 @@ export function authCapabilityViolations(
         });
       if (!publicOnly) failures.add("dynamic capability acquisition");
     }
-    if (ts.isIdentifier(node) && names.has(node.text) && !declarations.has(node)) {
-      const parent = node.parent;
-      if (names.get(node.text) === "direct-call" && !boundary.callers[file]?.trim())
-        failures.add("direct invocation requires a reviewed caller, including the defining module");
-      const permitted =
-        explicitlyReviewed(node) ||
-        (names.get(node.text) === "auth-config"
-          ? consumerAccepts(node)
-          : ts.isCallExpression(parent) &&
-            parent.expression === node &&
-            (names.get(node.text) === "direct-call" || consumerAccepts(parent)));
-      if (!permitted)
-        failures.add(
-          `unrecognised capability use at line ${tree.getLineAndCharacterOfPosition(node.getStart(tree)).line + 1}`,
-        );
+    if (ts.isIdentifier(node)) {
+      const symbol = at(node);
+      const usage = symbol ? capabilities.get(symbol) : undefined;
+      if (symbol && usage && !isCapabilityDeclaration(node, symbol) && !ownExport(node, symbol)) {
+        const parent = node.parent;
+        const imported =
+          ts.isImportSpecifier(parent) && (parent.name === node || parent.propertyName === node);
+        if (imported) {
+          acquired = true;
+          if (parent.propertyName && parent.propertyName.text !== parent.name.text)
+            failures.add("capability import alias");
+        } else {
+          acquired = true;
+          if (usage === "direct-call" && !boundary.callers[file]?.trim())
+            failures.add(
+              "direct invocation requires a reviewed caller, including the defining module",
+            );
+          const permitted =
+            explicitlyReviewed(node) ||
+            (usage === "auth-config"
+              ? consumerAccepts(node)
+              : ts.isCallExpression(parent) &&
+                parent.expression === node &&
+                (usage === "direct-call" || consumerAccepts(parent)));
+          if (!permitted)
+            failures.add(
+              `unrecognised capability reference at line ${tree.getLineAndCharacterOfPosition(node.getStart(tree)).line + 1}`,
+            );
+        }
+      }
     }
     ts.forEachChild(node, visit);
   };
   visit(tree);
-  if ((names.size || failures.size) && !boundary.callers[file] && file !== boundary.module)
+  if (acquired && !boundary.callers[file]?.trim() && file !== boundary.module)
     failures.add("non-Auth caller");
+  return [...failures];
+}
+
+/** Exact config exclusions are not runtime escape hatches. The checker follows
+ * their module graph and rejects capability definitions, consumers and references.
+ * Declaration-only dependency internals do not execute; their entry is still checked.
+ */
+export function excludedConfigViolations(
+  program: ts.Program,
+  file: string,
+  boundaries: readonly CapabilityBoundary[],
+): string[] {
+  const checker = program.getTypeChecker();
+  const failures = new Set<string>();
+  const blocked = new Set<string>();
+  const symbols = new Set<ts.Symbol>();
+  const canonical = (symbol: ts.Symbol | undefined) => {
+    if (!symbol) return undefined;
+    try {
+      return symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+    } catch {
+      return undefined;
+    }
+  };
+  for (const boundary of boundaries) {
+    blocked.add(resolve(boundary.module));
+    const tree = program.getSourceFile(resolve(boundary.module));
+    const declarationModule = tree ? checker.getSymbolAtLocation(tree) : undefined;
+    if (!declarationModule) failures.add("unresolved capability module in excluded-config proof");
+    for (const name of boundary.exports) {
+      const symbol = canonical(
+        declarationModule
+          ? checker.getExportsOfModule(declarationModule).find((entry) => entry.name === name)
+          : undefined,
+      );
+      if (symbol?.declarations?.length) symbols.add(symbol);
+      else failures.add("unresolved capability symbol in excluded-config proof");
+    }
+    for (const consumer of boundary.consumers ?? []) {
+      const target =
+        consumer.module.startsWith("apps/") || consumer.module.startsWith("packages/")
+          ? resolve(consumer.module)
+          : resolvedModule(consumer.module, boundary.module)?.resolvedFileName;
+      if (target) blocked.add(resolve(target));
+      else failures.add("unresolved consumer module in excluded-config proof");
+    }
+  }
+  const loaderFactories = new Set<ts.Symbol>();
+  for (const ambientModule of checker.getAmbientModules())
+    if (['"node:module"', '"module"'].includes(ambientModule.name)) {
+      const factory = canonical(
+        checker.getExportsOfModule(ambientModule).find((entry) => entry.name === "createRequire"),
+      );
+      if (factory) loaderFactories.add(factory);
+    }
+  const loaderSignatures = new Set<ts.SignatureDeclaration>();
+  for (const source of program.getSourceFiles())
+    if (/[\\/]@types[\\/]node[\\/]module\.d\.ts$/.test(source.fileName)) {
+      const collect = (node: ts.Node) => {
+        if (
+          (ts.isCallSignatureDeclaration(node) &&
+            ts.isInterfaceDeclaration(node.parent) &&
+            ["Require", "NodeRequire"].includes(node.parent.name.text)) ||
+          ((ts.isMethodDeclaration(node) || ts.isMethodSignature(node)) &&
+            node.name &&
+            ts.isIdentifier(node.name) &&
+            node.name.text === "require")
+        )
+          loaderSignatures.add(node);
+        ts.forEachChild(node, collect);
+      };
+      collect(source);
+    }
+  const visited = new Set<string>();
+  const scan = (tree: ts.SourceFile) => {
+    if (visited.has(tree.fileName)) return;
+    visited.add(tree.fileName);
+    if (blocked.has(resolve(tree.fileName))) {
+      failures.add("excluded config reaches a capability definition or consumer");
+      return;
+    }
+    if (tree.isDeclarationFile) return;
+    const visit = (node: ts.Node) => {
+      if (ts.isIdentifier(node)) {
+        const symbol = canonical(checker.getSymbolAtLocation(node));
+        if (symbol && symbols.has(symbol))
+          failures.add("excluded config references a capability symbol");
+      }
+      const specifier =
+        ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly
+          ? node.moduleSpecifier
+          : ts.isExportDeclaration(node) && !node.isTypeOnly
+            ? node.moduleSpecifier
+            : acquisition(node)
+              ? node.arguments[0]
+              : undefined;
+      if (specifier) {
+        if (!ts.isStringLiteralLike(specifier))
+          failures.add("unresolved dynamic dependency in excluded config");
+        else {
+          const dependency = checker.getSymbolAtLocation(specifier);
+          const targets =
+            dependency?.declarations?.map((declaration) => declaration.getSourceFile()) ?? [];
+          if (!targets.length) failures.add("unresolved dependency in excluded config");
+          for (const target of targets) scan(target);
+        }
+      }
+      if (
+        ts.isElementAccessExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        ["module", "globalThis"].includes(node.expression.text)
+      )
+        failures.add("computed loader access in excluded config");
+      // A loader returned by createRequire may resolve dependency paths, but it
+      // may not execute a module from an excluded configuration.
+      if (ts.isCallExpression(node)) {
+        const signature = checker.getResolvedSignature(node)?.getDeclaration();
+        if (signature && loaderSignatures.has(signature))
+          failures.add("excluded config executes a module loader");
+        const callee = canonical(checker.getSymbolAtLocation(node.expression));
+        if (
+          callee?.declarations?.some(
+            (declaration) =>
+              ts.isVariableDeclaration(declaration) &&
+              declaration.initializer &&
+              ts.isCallExpression(declaration.initializer) &&
+              loaderFactories.has(
+                canonical(checker.getSymbolAtLocation(declaration.initializer.expression)) ??
+                  callee,
+              ),
+          )
+        )
+          failures.add("excluded config executes a custom module loader");
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(tree);
+  };
+  const entry = program.getSourceFile(resolve(file));
+  if (entry) scan(entry);
+  else failures.add("excluded config source is unresolved");
   return [...failures];
 }

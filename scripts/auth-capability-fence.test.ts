@@ -4,9 +4,24 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import ts from "typescript";
 import { z } from "zod";
-import { authCapabilityViolations, nonLiteralModuleViolations } from "./auth-capability-fence";
+import {
+  authCapabilityViolations,
+  nonLiteralModuleViolations,
+  createCapabilityProgram,
+  excludedConfigViolations,
+} from "./auth-capability-fence";
 
 const root = new URL("../", import.meta.url);
+const configExclusions = z
+  .array(z.object({ file: z.string(), reason: z.string().trim().min(1) }))
+  .parse(
+    JSON.parse(
+      readFileSync(
+        new URL("scripts/contracts/auth-capability-config-exclusions.json", root),
+        "utf8",
+      ),
+    ),
+  );
 const reviewedSites = z
   .array(
     z.object({
@@ -17,6 +32,9 @@ const reviewedSites = z
       bindings: z.array(
         z.object({ name: z.string(), usage: z.enum(["auth-factory", "auth-config"]) }),
       ),
+      references: z
+        .array(z.object({ local: z.string(), module: z.string(), export: z.string() }))
+        .optional(),
     }),
   )
   .parse(
@@ -67,8 +85,127 @@ function files(directory: string): string[] {
         : [];
   });
 }
+void test("virtual source resolves the installed Auth.js consumer, not a same-name parameter", () => {
+  const original = boundaries.find((entry) => entry.exports.includes("authConfig"));
+  assert.ok(original);
+  const file = "apps/web/src/server/virtual-auth-symbols.ts";
+  const boundary = Object.assign({}, original, {
+    callers: { [file]: "Reviewed virtual Auth.js installation." },
+  });
+  const prefix =
+    'import NextAuth from "next-auth"; import {authConfig} from "../coursebuilder/auth-config"; ';
+  assert.deepEqual(authCapabilityViolations(prefix + "NextAuth(authConfig)", file, boundary), []);
+  assert.ok(
+    authCapabilityViolations(
+      prefix + "function leak({NextAuth}) { return NextAuth(authConfig) }",
+      file,
+      boundary,
+    ).length,
+  );
+});
+
+void test("excluded configs cannot directly or transitively reach capability modules or consumers", () => {
+  const file = "packages/mail/config.ts";
+  const boundary = {
+    module: "packages/mail/delivery.ts",
+    exports: ["sendNotice"],
+    callers: {},
+    usage: "direct-call" as const,
+    consumers: [{ module: "packages/mail/consumer.ts", export: "installAuth", argument: 0 }],
+  };
+  const fixtures = new Map([
+    [boundary.module, "export function sendNotice() {}"],
+    ["packages/mail/consumer.ts", "export function installAuth(value) {}"],
+    ["packages/mail/proxy.ts", 'export {sendNotice} from "./delivery"'],
+  ]);
+  const safe = "export default {}";
+  assert.deepEqual(
+    excludedConfigViolations(
+      createCapabilityProgram([file], new Map([...fixtures, [file, safe]])),
+      file,
+      [boundary],
+    ),
+    [],
+  );
+  for (const code of [
+    'import {sendNotice} from "./delivery"',
+    'import {sendNotice} from "./proxy"',
+    'import {installAuth} from "./consumer"',
+  ])
+    assert.ok(
+      excludedConfigViolations(
+        createCapabilityProgram([file], new Map([...fixtures, [file, code]])),
+        file,
+        [boundary],
+      ).length,
+      code,
+    );
+});
+
+void test("computed loader access fails closed", () => {
+  const boundary = boundaries[0];
+  assert.ok(boundary);
+  for (const code of [
+    'const scope = globalThis; scope["require"](p)',
+    'const scope = globalThis; scope["module"][key](p)',
+  ])
+    assert.ok(authCapabilityViolations(code, "apps/web/src/computed.ts", boundary).length, code);
+  for (const code of [
+    'module["require"](p)',
+    "module[key](p)",
+    'globalThis["require"](p)',
+    'const loader = module["require"]',
+  ])
+    assert.ok(nonLiteralModuleViolations(code, "apps/web/src/computed.ts").length, code);
+});
+void test("a destructured parameter cannot impersonate the real consumer", () => {
+  const boundary = boundaries[0];
+  assert.ok(boundary);
+  const code =
+    'import {getAuthCourseBuilderAdapter} from "../db/adapter"; import {createAuthJsAdapter} from "../server/auth-js-adapter"; function leak({createAuthJsAdapter}) { return createAuthJsAdapter(getAuthCourseBuilderAdapter()) }';
+  assert.ok(
+    authCapabilityViolations(code, "apps/web/src/coursebuilder/auth-config.ts", boundary).length,
+  );
+});
+void test("local producer declarations exported later retain their protected identity", () => {
+  const boundary = boundaries[0];
+  assert.ok(boundary);
+  assert.deepEqual(
+    authCapabilityViolations(
+      "function getAuthCourseBuilderAdapter() { return {} }; export {getAuthCourseBuilderAdapter};",
+      boundary.module,
+      boundary,
+    ),
+    [],
+  );
+  for (const suffix of [
+    "const alias = getAuthCourseBuilderAdapter",
+    "export function leak() { return getAuthCourseBuilderAdapter() }",
+  ])
+    assert.ok(
+      authCapabilityViolations(
+        "function getAuthCourseBuilderAdapter() { return {} }; export {getAuthCourseBuilderAdapter}; " +
+          suffix,
+        boundary.module,
+        boundary,
+      ).length,
+      suffix,
+    );
+});
+
 void test("only explicit Auth-owned modules acquire access capabilities, without forwarding them", () => {
-  for (const file of [...files("apps"), ...files("packages")]) {
+  const sourceFiles = [...files("apps"), ...files("packages")];
+  const program = createCapabilityProgram(sourceFiles);
+  assert.equal(new Set(configExclusions.map((entry) => entry.file)).size, configExclusions.length);
+  for (const file of sourceFiles) {
+    if (configExclusions.some((entry) => entry.file === file)) {
+      assert.deepEqual(
+        excludedConfigViolations(program, file, boundaries),
+        [],
+        file + " excluded config reachability",
+      );
+      continue;
+    }
     const code = readFileSync(new URL(file, root), "utf8");
     assert.deepEqual(
       nonLiteralModuleViolations(code, file),
@@ -77,7 +214,7 @@ void test("only explicit Auth-owned modules acquire access capabilities, without
     );
     for (const boundary of boundaries)
       assert.deepEqual(
-        authCapabilityViolations(code, file, boundary),
+        authCapabilityViolations(code, file, boundary, program),
         [],
         file + " -> " + boundary.module,
       );
@@ -188,6 +325,16 @@ void test("direct-call mode protects its defining module as well as its callers"
       'import { sendNotice } from "./delivery"; await sendNotice()',
       "packages/mail/src/job.ts",
       boundary,
+      createCapabilityProgram(
+        [boundary.module, "packages/mail/src/job.ts"],
+        new Map([
+          [boundary.module, "export function sendNotice() {}"],
+          [
+            "packages/mail/src/job.ts",
+            'import { sendNotice } from "./delivery"; await sendNotice()',
+          ],
+        ]),
+      ),
     ),
     [],
   );
@@ -283,7 +430,21 @@ void test("reviewed statements cannot authorise changed, duplicated or downstrea
     ],
   };
   const prefix = 'import { make } from "./secure"; ';
-  assert.deepEqual(authCapabilityViolations(prefix + statement, file, boundary), []);
+  assert.deepEqual(
+    authCapabilityViolations(
+      prefix + statement,
+      file,
+      boundary,
+      createCapabilityProgram(
+        [file, boundary.module],
+        new Map([
+          [file, prefix + statement],
+          [boundary.module, "export function make() { return {} }"],
+        ]),
+      ),
+    ),
+    [],
+  );
   for (const code of [
     prefix + statement + "publish(raw)",
     prefix + statement + "function second() { const raw = make(); }",
@@ -306,12 +467,11 @@ void test("unknown module acquisition fails in every source tree, with no capabi
     'import * as moduleApi from "node:module"; moduleApi.createRequire(import.meta.url)(path)',
   ])
     assert.ok(nonLiteralModuleViolations(code, "packages/mail/src/unknown.ts").length, code);
-  assert.deepEqual(
+  assert.ok(
     nonLiteralModuleViolations(
       'import {createRequire} from "node:module"; const load = createRequire(import.meta.url); load("node:path")',
       "packages/mail/src/known.ts",
-    ),
-    [],
+    ).length,
   );
   assert.deepEqual(
     nonLiteralModuleViolations(
