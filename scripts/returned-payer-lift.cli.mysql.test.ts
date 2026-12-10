@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { chmod, readFile, writeFile, readdir, mkdir } from "node:fs/promises";
+import { chmod, readFile, writeFile, readdir, mkdir, unlink } from "node:fs/promises";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
@@ -14,7 +14,8 @@ import {
 } from "../apps/web/src/access/access-bridge-model";
 import { runReturnedPayerLift as invokeOperator } from "./returned-payer-lift";
 import { fixture, capture } from "./returned-payer-proof.test";
-import { parseLiftPlan } from "../apps/web/src/access/returned-payer-lift";
+import { parseLiftPlan, parseReturnedProof } from "../apps/web/src/access/returned-payer-lift";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { FIXTURE_DDL } from "./access-delta.fixtures";
 import { appendSuppressionHashes } from "./erasure-suppression-load";
 
@@ -27,6 +28,9 @@ const sourceCanaries = {
   normalisedAddress: "returned.canary.48217@example.invalid",
   hmacInput: "  Returned.Canary.48217@Example.Invalid  ",
   cbAccount: "cb-private-account-canary",
+  heldRailsId: 4682009,
+  heldEmail: "held.canary.4682009@example.invalid",
+  heldStripeId: "cus_held_private_canary_4682009",
 };
 function assertPrivateOutput(bytes: string) {
   assert.equal(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i.test(bytes), false, "Email in output");
@@ -242,6 +246,109 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
           (await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppressionAudit")).length,
           0,
         );
+      },
+    );
+    await t.test(
+      "non-empty held CLI output uses only HMAC and an opaque CB reference",
+      async () => {
+        const heldHash = await suppressionHmac(
+          sourceCanaries.heldEmail,
+          env.EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY,
+        );
+        const proof = parseReturnedProof(captured.stdout);
+        const first = proof.subjects[0];
+        const live = first?.liveUsers[0];
+        assert.ok(first && live);
+        const mixedProofPath = join(inputDir, "mixed-held-proof.json");
+        const mixedHeldPath = join(dir, "nonempty-held.json");
+        const receiptPath = join(dir, "nonempty-held-receipt.json");
+        await db.execute("INSERT INTO egghead_User (id,email,fields) VALUES (?,?,?)", [
+          "cb-held-opaque-ref",
+          sourceCanaries.heldEmail,
+          JSON.stringify({
+            legacyRailsUserId: String(sourceCanaries.heldRailsId),
+            stripeCustomerId: sourceCanaries.heldStripeId,
+          }),
+        ]);
+        await db.execute("INSERT INTO egghead_ErasureSuppression (hmac,source) VALUES (?,?)", [
+          heldHash,
+          "synthetic-held",
+        ]);
+        await writeFile(
+          mixedProofPath,
+          `${canonicalBridge({
+            ...proof,
+            subjects: [
+              ...proof.subjects,
+              {
+                ...first,
+                hmac: heldHash,
+                liveUsers: [
+                  {
+                    ...live,
+                    railsUserId: String(sourceCanaries.heldRailsId),
+                    identityHmac: heldHash,
+                  },
+                ],
+                bindings: [],
+              },
+            ],
+          })}\n`,
+          { mode: 0o600 },
+        );
+        try {
+          const { stdout, stderr } = await promisify(execFile)(
+            "pnpm",
+            [
+              "--silent",
+              "returned:lift",
+              "--proof",
+              mixedProofPath,
+              "--plan",
+              planPath,
+              "--held",
+              mixedHeldPath,
+            ],
+            { env: process.env },
+          );
+          streamInventory.push("nonempty-held:stdout", "nonempty-held:stderr");
+          errorStreams.push(stdout, stderr);
+          assertPrivateOutput(stdout);
+          assertPrivateOutput(stderr);
+          await writeFile(receiptPath, stdout, { mode: 0o600 });
+          const heldBytes = await readFile(mixedHeldPath, "utf8");
+          assertPrivateOutput(heldBytes);
+          assert.deepEqual(JSON.parse(heldBytes), [
+            {
+              hmac: heldHash,
+              userId: "cb-held-opaque-ref",
+              paid: first.paid,
+              kind: "unproven",
+              reason: "missing_owner_link",
+            },
+          ]);
+          const result: unknown = JSON.parse(stdout);
+          assert.ok(typeof result === "object" && result !== null);
+          assert.deepEqual(Reflect.get(result, "currentPayers"), {
+            listed: 2,
+            planned: 1,
+            held: 1,
+            alreadyLifted: 0,
+          });
+          operatorResults.push(canonicalBridge(result));
+          assert.equal(
+            parseLiftPlan(
+              await readFile(planPath, "utf8"),
+              bridgeHash(await readFile(planPath, "utf8")),
+            ).ops.length,
+            1,
+          );
+        } finally {
+          // Only this subtest's approved plan is removed; subsequent workflow creates its own.
+          await unlink(planPath);
+          await db.execute("DELETE FROM egghead_User WHERE id=?", ["cb-held-opaque-ref"]);
+          await db.execute("DELETE FROM egghead_ErasureSuppression WHERE hmac=?", [heldHash]);
+        }
       },
     );
     await runReturnedPayerLift(["--command", "candidates", "--candidates", candidatePath]);

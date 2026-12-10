@@ -51,7 +51,8 @@ const planSchema = z.strictObject({
 export type LiftPlan = z.infer<typeof planSchema>;
 export type LiftOp = LiftPlan["ops"][number];
 export type LiftHeld = {
-  railsUserId: string | null;
+  hmac: string;
+  userId: string | null;
   paid: boolean;
   kind: ReturnedClassification["kind"] | "identity_held";
   reason:
@@ -132,12 +133,11 @@ export async function planReturnedLifts(input: {
     const result = classifyReturnedSubject(subject);
     const hold = (reason: LiftHeld["reason"], kind: LiftHeld["kind"] = result.kind) => {
       held.push({
-        railsUserId:
-          result.kind === "proven_return"
-            ? result.returnedUserId
-            : subject.liveUsers.length === 1
-              ? (subject.liveUsers[0]?.railsUserId ?? null)
-              : null,
+        hmac: subject.hmac,
+        userId:
+          usersByHmac.get(subject.hmac)?.length === 1
+            ? (usersByHmac.get(subject.hmac)?.[0]?.id ?? null)
+            : null,
         paid: subject.paid,
         kind,
         reason,
