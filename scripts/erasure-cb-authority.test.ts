@@ -18,19 +18,37 @@ const rows = [
     _time: "2026-02-06T00:00:00Z",
     event_time: "2026-02-06T00:00:00Z",
     email: "erase@example.invalid",
+    event: "user.deletion_started",
+    user_id: 42,
   },
   {
     _time: "2026-02-07T00:00:00Z",
     event_time: "2026-02-07T00:00:00Z",
     email: " ERASE@EXAMPLE.INVALID ",
+    event: "user.deletion_started",
+    user_id: 42,
   },
   {
     _time: "2026-02-08T00:00:00Z",
     event_time: "2026-02-08T00:00:00Z",
     email: "other@example.invalid",
+    event: "user.deletion_started",
+    user_id: 43,
   },
-  { _time: "2026-02-09T00:00:00Z", event_time: "2026-02-09T00:00:00Z", email: null },
-  { _time: "2026-02-10T00:00:00Z", event_time: "2026-02-10T00:00:00Z", email: "  " },
+  {
+    _time: "2026-02-09T00:00:00Z",
+    event_time: "2026-02-09T00:00:00Z",
+    email: null,
+    event: "user.deletion_started",
+    user_id: 44,
+  },
+  {
+    _time: "2026-02-10T00:00:00Z",
+    event_time: "2026-02-10T00:00:00Z",
+    email: "  ",
+    event: "user.deletion_started",
+    user_id: 45,
+  },
 ];
 function tabular(data: Record<string, unknown>[], fields: string[], partial = false) {
   return {
@@ -68,7 +86,7 @@ function httpFor(
       Response.json(
         request.apl.includes("summarize row_count")
           ? tabular([{ row_count: count }], ["row_count"])
-          : tabular(data, ["_time", "event_time", "email"], partial),
+          : tabular(data, ["_time", "event_time", "email", "event", "user_id"], partial),
       ),
     );
   };
@@ -102,7 +120,7 @@ void test("authority pins api.axiom.co and refuses every alternate host before H
   assert.equal(accepted.receipt.apiHost, "api.axiom.co");
   assert.equal(calls, 2);
 });
-void test("authority uses exact confirmed columns, counts missing email, reduces duplicate starts and re-queries deterministically", async () => {
+void test("authority counts source starts but holds missing completions deterministically", async () => {
   const args = await input();
   const first = await collectAuthority({ ...args, http: httpFor(rows) });
   const second = await collectAuthority({ ...args, http: httpFor(rows.toReversed()) });
@@ -117,11 +135,113 @@ void test("authority uses exact confirmed columns, counts missing email, reduces
   assert.equal(first.receipt.rowCount, 5);
   assert.equal(first.receipt.no_email, 2);
   assert.equal(first.receipt.matchedEvents, 2);
-  assert.equal(first.receipt.authorityRecords, 1);
-  assert.equal(first.authorityBytes.includes("2026-02-07T00:00:00.000Z"), true);
+  assert.equal(first.receipt.authorityRecords, 0);
+  assert.equal(first.authorityBytes.includes("2026-02-07T00:00:00.000Z"), false);
   assert.equal(first.authorityBytes.includes("example.invalid"), false);
   assert.equal(JSON.stringify(first.receipt).includes("example.invalid"), false);
   assert.match(first.authorityBytes, /axiom-query:/);
+});
+function completed(time = "2026-02-06T01:00:00Z", user_id = 42) {
+  return { _time: time, event_time: time, email: null, event: "user.deletion_completed", user_id };
+}
+void test("one completed episode uses its start, not the later completion", async () => {
+  const args = await input();
+  const result = await collectAuthority({ ...args, http: httpFor([rows[0] ?? {}, completed()]) });
+  assert.deepEqual(JSON.parse(result.authorityBytes).records, [
+    {
+      hmac: await suppressionHmac("erase@example.invalid", key),
+      erasedAt: "2026-02-06T00:00:00.000Z",
+      source: "axiom-deletion-started",
+    },
+  ]);
+  assert.equal(
+    Object.values(result.receipt.held).reduce((a, b) => a + b, 0),
+    0,
+  );
+});
+void test("retry after a return never moves the erasure date forward", async () => {
+  const args = await input();
+  // Customer returned February 6 at noon. A February 7 retry must not
+  // make that activity look older than the deletion responsible for the tombstone.
+  const result = await collectAuthority({
+    ...args,
+    http: httpFor([rows[0] ?? {}, completed(), rows[1] ?? {}]),
+  });
+  assert.deepEqual(JSON.parse(result.authorityBytes).records, []);
+  assert.equal(result.receipt.held.uncompletedLatestStart, 1);
+});
+void test("two starts with only the first completed hold when activity cannot be read here", async () => {
+  const args = await input();
+  const result = await collectAuthority({
+    ...args,
+    http: httpFor([
+      { ...rows[0], event: "user.deletion_started", user_id: 42 },
+      completed(),
+      { ...rows[1], event: "user.deletion_started", user_id: 42 },
+    ]),
+  });
+  assert.deepEqual(JSON.parse(result.authorityBytes).records, []);
+});
+void test("a start with no completion never authorizes erasure", async () => {
+  const args = await input();
+  const result = await collectAuthority({ ...args, http: httpFor(rows.slice(0, 1)) });
+  assert.deepEqual(JSON.parse(result.authorityBytes).records, []);
+});
+void test("ambiguous starts and conflicting or missing user IDs are explicit holds", async () => {
+  const args = await input();
+  await sequence(
+    [
+      [[rows[0] ?? {}, rows[1] ?? {}, completed("2026-02-08T00:00:00Z")], "ambiguousStarts"],
+      [
+        [
+          rows[0] ?? {},
+          { ...rows[1], user_id: 99 },
+          completed(),
+          completed("2026-02-08T00:00:00Z", 99),
+        ],
+        "conflictingUserIds",
+      ],
+      [[{ ...rows[0], user_id: null }, completed()], "missingUserId"],
+      [[rows[0] ?? {}, completed("2026-02-06T01:00:00Z", 99)], "noCompletedDeletion"],
+    ] as const,
+    async ([data, reason]) => {
+      const result = await collectAuthority({ ...args, http: httpFor([...data]) });
+      assert.deepEqual(JSON.parse(result.authorityBytes).records, []);
+      assert.equal(result.receipt.held[reason], 1);
+    },
+  );
+});
+void test("completion at the same instant or before start cannot prove completion", async () => {
+  const args = await input();
+  await sequence(["2026-02-06T00:00:00Z", "2026-02-05T00:00:00Z"], async (time) => {
+    const result = await collectAuthority({
+      ...args,
+      http: httpFor([rows[0] ?? {}, completed(time)]),
+    });
+    assert.deepEqual(JSON.parse(result.authorityBytes).records, []);
+    assert.equal(result.receipt.held.noCompletedDeletion, 1);
+  });
+});
+void test("a completion for a later scrubbed-address retry never closes an earlier unmatched start", async () => {
+  const args = await input();
+  const result = await collectAuthority({
+    ...args,
+    http: httpFor([
+      rows[0] ?? {},
+      { ...rows[1], email: "scrubbed@example.invalid" },
+      completed("2026-02-08T00:00:00Z"),
+    ]),
+  });
+  assert.deepEqual(JSON.parse(result.authorityBytes).records, []);
+  assert.equal(result.receipt.held.ambiguousStarts, 1);
+});
+void test("separate completed episodes use the latest completed start, independent of row order", async () => {
+  const args = await input();
+  const data = [rows[0] ?? {}, completed(), rows[1] ?? {}, completed("2026-02-07T01:00:00Z")];
+  const result = await collectAuthority({ ...args, http: httpFor(data) });
+  const reversed = await collectAuthority({ ...args, http: httpFor(data.toReversed()) });
+  assert.equal(result.authorityBytes, reversed.authorityBytes);
+  assert.equal(JSON.parse(result.authorityBytes).records[0].erasedAt, "2026-02-07T00:00:00.000Z");
 });
 void test("authority refuses incomplete query results and candidate pin drift", async () => {
   const args = await input();

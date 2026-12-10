@@ -98,7 +98,7 @@ Always use new output paths. Existing files are never overwritten. Candidate han
 
 ## Rails read and erasure-date authority
 
-The desk confirmed Axiom dataset `egghead-rails` begins on 2026-02-04. Deletion events use top-level CloudWatch-flattened columns `['unknown.event']`, `['unknown.email']`, and `['unknown.timestamp']`, not assumed root `email`/`event` fields. The Rails worker and service can both log `user.deletion_started` before scrambling. The timestamp is a string and must parse strictly with a timezone. Missing email cannot authorize anyone's erasure; it is counted as `no_email`. This code lane has not queried production Axiom.
+The desk confirmed Axiom dataset `egghead-rails` begins on 2026-02-04. Deletion events use top-level CloudWatch-flattened columns `['unknown.event']`, `['unknown.email']`, and `['unknown.timestamp']`, not assumed root `email`/`event` fields. The Rails worker and service can both log `user.deletion_started` before scrambling. The service logs `user.deletion_completed` with `user_id` but without email. Authority queries both events and joins them by the same Rails `user_id` in memory; IDs are never written to authority or receipts. The timestamp is a string and must parse strictly with a timezone. Missing email cannot authorize anyone's erasure; it is counted as `no_email`. This code lane has not queried production Axiom.
 
 The custody authority format is:
 
@@ -116,15 +116,28 @@ The custody authority format is:
 }
 ```
 
-There is **no signature or invented issuer scheme**. `pnpm erasure:cb:authority` reads the exact preparatory candidate file and its SHA, queries Axiom with the custody token in `AXIOM_QUERY_TOKEN`, normalizes/HMACs email in memory using the shared contract, keeps the latest source event per candidate HMAC, sorts by HMAC and writes canonical version-1 authority bytes. It never prints or persists raw query rows/emails/IDs. Events without email only increment `no_email`; invalid/out-of-window timestamps refuse. Absence of an event means unknown time, never a synthesized date.
+There is **no signature or invented issuer scheme**. `pnpm erasure:cb:authority` reads the exact preparatory candidate file and its SHA, queries Axiom with the custody token in `AXIOM_QUERY_TOKEN`, normalizes/HMACs start-event email in memory using the shared contract, selects only completed deletion episodes, sorts by HMAC and writes canonical version-1 authority bytes.
+
+The chosen date is the latest unambiguous completed episode's **start**, not its completion, so activity during deletion cannot be hidden by a later timestamp. Exact duplicate starts are deduplicated. Omit the subject's authority record and increment its aggregate `held` reason when:
+
+- Different starts precede one completion. Do not guess that a worker/service double-start is one episode.
+- One HMAC maps to different Rails user IDs, or a start has no valid user ID.
+- No completed deletion can be matched.
+- The latest start has no completion. The collector has no CB activity input, so a possible return must hold.
+
+A completion must be strictly after its start and within the fixed query window; equal timestamps cannot prove ordering. Starts under other or scrubbed addresses for the same user also participate in ambiguity checks, so their completions cannot close an unrelated earlier start. A later retry without completion never advances the date.
+
+No tombstone-to-deletion-instance custody source exists in the current schema: its `createdAt` is a load time, not erasure evidence. This completed-episode rule is the owner-approved fallback, not proof of a tombstone instance binding. The subsequent CB dry read and custody review must still check every activity/sign-in signal after the chosen start; returned users must remain held, never erased.
+
+The collector never prints or persists raw query rows/emails/IDs. Starts without email increment `no_email`; completions need no email. Invalid/out-of-window timestamps refuse. Absence of an event means unknown time, never a synthesized date.
 
 The fixed start is `2026-02-04T00:00:00.000Z`. Choose an explicit UTC end once and retain it for the re-query; do not use a moving `now()` in APL. Exact APL for an example frozen end of `2026-12-02T18:00:00.000Z`:
 
 ```apl
 ['egghead-rails']
 | where _time >= datetime(2026-02-04T00:00:00.000Z) and _time < datetime(2026-12-02T18:00:00.000Z)
-| where ['unknown.event'] == "user.deletion_started"
-| project _time, event_time = ['unknown.timestamp'], email = ['unknown.email']
+| where ['unknown.event'] in ("user.deletion_started", "user.deletion_completed")
+| project _time, event_time = ['unknown.timestamp'], email = ['unknown.email'], event = ['unknown.event'], user_id = ['unknown.user_id']
 | order by _time asc
 ```
 
@@ -144,7 +157,7 @@ pnpm erasure:cb:authority \
   --out "$PRIVATE_RUN/authority.requery.json" --receipt-out "$PRIVATE_RUN/authority.requery.receipt.json"
 ```
 
-Set `CANDIDATE_SHA` from the reviewed exact candidate bytes. The second command must succeed with the same authority SHA; changed APL/range/candidates/authority refuses. The unsigned receipt contains version, dataset, APL/count APL, bounds, query/candidate/file SHA commitments, row count, `no_email`, matched-event count and authority-record count. Keep these receipts and authority files private. `AUTHORITY_SHA` is the verified authority file SHA used below. No traceable event means safe holds; 113 matches is not a promised delete count.
+Set `CANDIDATE_SHA` from the reviewed exact candidate bytes. The second command must succeed with the same authority SHA; changed APL/range/candidates/authority refuses. The unsigned receipt contains version, dataset, APL/count APL, bounds, query/candidate/file SHA commitments, row count, `no_email` (starts only), matched-start count, authority-record count and aggregate hold-reason counts. Keep these receipts and authority files private. `AUTHORITY_SHA` is the verified authority file SHA used below. No traceable event means safe holds; 113 matches is not a promised delete count.
 
 The approved ECS bootstrap fetches the private pinned bundle, checks its SHA before loading code, and restores the exact candidate and authority files in a temporary mode-0700 directory, verifies both original file SHAs, and supplies `ERASURE_CANDIDATE_FILE`, `ERASURE_DATE_AUTHORITY_FILE`, `ERASURE_DATE_AUTHORITY_SHA256` and a new `ERASURE_RAILS_EVIDENCE_OUT` internally. Production Rails uses `ERASURE_SUPPRESSION_HMAC_KEY` from its already deployed secret environment. `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY` is legacy fallback only; if both names are set and differ, the exporter refuses before reading models. Neither name's bytes are trimmed or changed.
 
