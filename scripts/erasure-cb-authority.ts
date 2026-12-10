@@ -15,7 +15,8 @@ import {
   authorityQueries,
   authorityReceiptSchema,
   axiomAuthorityReceiptSchema,
-  axiomAuthoritySchema,
+  axiomAuthoritySchemaAt,
+  authorityValidationInstant,
   canonicalAuthorityBytes,
   parseAuthorityReceipt,
 } from "./erasure-cb-authority-contract";
@@ -57,6 +58,7 @@ type AuthorityInput = {
   token: string;
   apiHost?: string;
   http?: typeof fetch;
+  validationNowMs?: number;
 };
 type CustodyInput = AuthorityInput & { custody?: { bytes: string; sha256: string } | undefined };
 export function collectAuthority(
@@ -72,22 +74,25 @@ export async function collectAuthority(
 ): Promise<
   Awaited<ReturnType<typeof collectAxiomAuthority>> | ReturnType<typeof mergeCustodyAuthority>
 > {
-  const result = await collectAxiomAuthority(input);
+  const validationNowMs = authorityValidationInstant(input.validationNowMs);
+  const result = await collectAxiomAuthority({ ...input, validationNowMs });
   if (!input.custody) return result;
   return mergeCustodyAuthority({
-    axiom: axiomAuthoritySchema.parse(JSON.parse(result.authorityBytes)),
+    axiom: axiomAuthoritySchemaAt(validationNowMs).parse(JSON.parse(result.authorityBytes)),
+    validationNowMs,
     candidateBytes: input.candidateBytes,
     custodyBytes: input.custody.bytes,
     custodySha256: input.custody.sha256,
   });
 }
-async function collectAxiomAuthority(input: AuthorityInput) {
+async function collectAxiomAuthority(input: AuthorityInput & { validationNowMs: number }) {
+  const validationNowMs = input.validationNowMs;
   if (sha(input.candidateBytes) !== input.candidateSha) refuse("AUTHORITY_CANDIDATE_PIN_MISMATCH");
   const candidates = candidateHandoffSchema.parse(JSON.parse(input.candidateBytes));
   if (new Set(candidates.hmacs).size !== candidates.hmacs.length)
     refuse("AUTHORITY_CANDIDATE_DUPLICATE");
   const endTime = new Date(iso.parse(input.endTime)).toISOString();
-  const queries = authorityQueries(endTime);
+  const queries = authorityQueries(endTime, validationNowMs);
   const apiHost = "api.axiom.co";
   if (input.apiHost !== undefined && input.apiHost !== apiHost) refuse("AXIOM_API_HOST_REFUSED");
   const query = async (apl: string) => {
@@ -251,7 +256,7 @@ async function collectAxiomAuthority(input: AuthorityInput) {
     authorityRecords: records.length,
     held,
   };
-  const authority = axiomAuthoritySchema.parse({
+  const authority = axiomAuthoritySchemaAt(validationNowMs).parse({
     version: 2,
     approval: `axiom-query:${querySha256}`,
     receipt: completionReceipt,

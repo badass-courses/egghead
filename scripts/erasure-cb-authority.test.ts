@@ -16,6 +16,8 @@ import {
   canonicalAuthorityBytes,
   custodyEraseRecordSchema,
   CUSTODY_EVIDENCE_CLOCK_SKEW_MS,
+  custodyEraseRecordSchemaAt,
+  authoritySchema,
   parseCompletedAuthority,
 } from "./erasure-cb-authority-contract";
 import { mergeCustodyAuthority } from "./erasure-cb-custody-authority";
@@ -23,6 +25,7 @@ import {
   fixtureCustodyRecord,
   fixtureCustodyBytes,
   fixtureRehashedCustodyRecord,
+  FIXTURE_VALIDATION_NOW,
 } from "./fixtures/erasure-cb/custody-authority";
 
 const key = "synthetic-authority-key";
@@ -351,26 +354,58 @@ async function mixed(
   assert.ok(parsed.version === 3);
   return { ...result, parsed };
 }
-void test("custody evidence clock bound accepts exactly the named skew but rejects one millisecond later", (t) => {
-  const now = Date.parse("2026-12-10T00:00:00.000Z");
-  t.mock.method(Date, "now", () => now);
+void test("default authority schema captures one fresh instant per parse rather than caching its first clock", async (t) => {
+  const hmac = await suppressionHmac("erase@example.invalid", key);
+  const result = await mixed([], [fixtureCustodyRecord(hmac)]);
+  let reads = 0;
+  t.mock.method(Date, "now", () => {
+    reads++;
+    return Date.parse(FIXTURE_VALIDATION_NOW) + reads;
+  });
+  authoritySchema.parse(JSON.parse(result.authorityBytes));
+  assert.equal(reads, 1);
+  authoritySchema.parse(JSON.parse(result.authorityBytes));
+  assert.equal(reads, 2);
+});
+void test("collector and nested mixed validators reuse the injected instant without reading the wall clock", async (t) => {
+  const now = Date.parse(FIXTURE_VALIDATION_NOW);
+  const args = await input();
+  const record = fixtureCustodyRecord(await suppressionHmac("erase@example.invalid", key), {}, now);
+  const bytes = fixtureCustodyBytes([record]);
+  t.mock.method(Date, "now", () => {
+    throw new Error("unexpected wall clock read");
+  });
+  const result = await collectAuthority({
+    ...args,
+    validationNowMs: now,
+    http: httpFor([]),
+    custody: { bytes, sha256: sha(bytes) },
+  });
+  assert.equal(parseCompletedAuthority(result.authorityBytes, now).records.length, 1);
+});
+void test("custody evidence clock bound accepts exactly the named skew but rejects one millisecond later", () => {
+  const now = Date.parse(FIXTURE_VALIDATION_NOW);
   assert.equal(CUSTODY_EVIDENCE_CLOCK_SKEW_MS, 60_000);
   const time = new Date(now + CUSTODY_EVIDENCE_CLOCK_SKEW_MS).toISOString();
-  const record = fixtureCustodyRecord("a".repeat(64), {
-    completionBasis: "run-start-lower-bound",
-    erasedAt: "2026-02-06T00:00:00.000Z",
-    completedAt: new Date(now + CUSTODY_EVIDENCE_CLOCK_SKEW_MS + 1000).toISOString(),
-    checksCompletedAt: new Date(now + CUSTODY_EVIDENCE_CLOCK_SKEW_MS + 2000).toISOString(),
-    timeEvidence: [
-      {
-        source: "cloudtrail-execute-command",
-        recordedAt: "2026-02-06T00:00:00.000Z",
-        receiptSha256: "1".repeat(64),
-      },
-      { source: "issued-command", recordedAt: time, receiptSha256: "2".repeat(64) },
-    ],
-  });
-  assert.ok(custodyEraseRecordSchema.safeParse(record).success);
+  const record = fixtureCustodyRecord(
+    "a".repeat(64),
+    {
+      completionBasis: "run-start-lower-bound",
+      erasedAt: "2026-02-05T23:59:00.000Z",
+      completedAt: new Date(now + CUSTODY_EVIDENCE_CLOCK_SKEW_MS + 1000).toISOString(),
+      checksCompletedAt: new Date(now + CUSTODY_EVIDENCE_CLOCK_SKEW_MS + 2000).toISOString(),
+      timeEvidence: [
+        {
+          source: "cloudtrail-execute-command",
+          recordedAt: "2026-02-06T00:00:00.000Z",
+          receiptSha256: "1".repeat(64),
+        },
+        { source: "issued-command", recordedAt: time, receiptSha256: "2".repeat(64) },
+      ],
+    },
+    now,
+  );
+  assert.ok(custodyEraseRecordSchemaAt(now).safeParse(record).success);
   const late = fixtureRehashedCustodyRecord({
     ...record,
     timeEvidence: record.timeEvidence.map((item) =>
@@ -381,7 +416,9 @@ void test("custody evidence clock bound accepts exactly the named skew but rejec
         : item,
     ),
   });
-  assert.throws(() => custodyEraseRecordSchema.parse(late), /CUSTODY_EVIDENCE_FUTURE/);
+  assert.throws(() => custodyEraseRecordSchemaAt(now).parse(late), {
+    message: /CUSTODY_EVIDENCE_FUTURE/,
+  });
 });
 void test("custody-only authority supplies a time with source and basis counts", async () => {
   const hmac = await suppressionHmac("erase@example.invalid", key);
@@ -490,7 +527,7 @@ void test("lower bound uses earliest corroboration, keeps earlier activity visib
   const record = fixtureCustodyRecord(hmac, {
     completionBasis: "run-start-lower-bound",
     completedAt: null,
-    erasedAt: "2026-02-05T23:59:00.000Z",
+    erasedAt: "2026-02-05T23:58:00.000Z",
     timeEvidence: [
       {
         source: "issued-command",
@@ -514,7 +551,7 @@ void test("lower bound uses earliest corroboration, keeps earlier activity visib
     timeEvidence: [
       {
         source: "issued-command",
-        recordedAt: "2026-02-06T00:00:02.000Z",
+        recordedAt: "2026-02-06T00:01:02.000Z",
         receiptSha256: "1".repeat(64),
       },
     ],

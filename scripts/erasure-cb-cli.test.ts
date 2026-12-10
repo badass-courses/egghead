@@ -3274,6 +3274,7 @@ async function custodyRailsFixture(
   options: {
     basis: "emitted-completion" | "run-start-lower-bound" | "readback-upper-bound";
     withAxiom?: boolean;
+    producerClockFastMs?: number;
   },
 ) {
   const candidateBytes = JSON.stringify({ version: 2, hmacs: [f.hmac] }) + "\n";
@@ -3282,15 +3283,18 @@ async function custodyRailsFixture(
     candidateCount: 1,
     records: options.withAxiom ? [{ hmac: f.hmac, erasedAt: "2026-02-05T00:00:00.000Z" }] : [],
   });
-  const bound = "2026-02-06T00:00:00.000Z";
+  const bound = new Date(
+    Date.parse("2026-02-06T00:00:00.000Z") + (options.producerClockFastMs ?? 0),
+  ).toISOString();
   const custody = fixtureCustodyBytes([
     fixtureCustodyRecord(
       f.hmac,
       options.basis === "run-start-lower-bound"
         ? {
             completionBasis: options.basis,
-            erasedAt: bound,
-            completedAt: "2026-02-06T01:00:00.000Z",
+            erasedAt: new Date(Date.parse(bound) - 60_000).toISOString(),
+            completedAt:
+              options.producerClockFastMs === undefined ? "2026-02-06T01:00:00.000Z" : bound,
             timeEvidence: [
               { source: "issued-command", recordedAt: bound, receiptSha256: "1".repeat(64) },
             ],
@@ -3390,6 +3394,30 @@ void test("activity between a custody lower bound and actual completion holds th
     await f.db.query("ALTER TABLE egghead_Account ADD createdAt timestamp NULL");
     await f.db.execute(
       "INSERT INTO egghead_Account(userId,type,provider,providerAccountId,createdAt) VALUES ('target','oauth','fixture','custody-returner','2026-02-06 00:30:00')",
+    );
+    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
+      3,
+    );
+    const receipt = await receiptData(f.out);
+    assert.equal(receipt.expectedDeleteCount, 0);
+    assert.equal(receipt.groups["returned"], 1);
+    assert.equal(
+      (await queryRows(f.db, "SELECT id FROM egghead_User WHERE id='target'")).length,
+      1,
+    );
+  }));
+void test("a producer clock 59 seconds fast cannot hide a return 30 seconds after true erasure", async () =>
+  fixture(async (f) => {
+    const authority = await custodyRailsFixture(f, {
+      basis: "run-start-lower-bound",
+      producerClockFastMs: 59_000,
+    });
+    assert.equal(authority.records[0]?.erasedAt, "2026-02-05T23:59:59.000Z");
+    await f.db.query("ALTER TABLE egghead_Account ADD createdAt timestamp NULL");
+    await f.db.execute(
+      "INSERT INTO egghead_Account(userId,type,provider,providerAccountId,createdAt) VALUES ('target','oauth','fixture','fast-clock-returner','2026-02-06 00:00:30')",
     );
     await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
     assert.equal(

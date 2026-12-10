@@ -2,13 +2,16 @@ import { createHash } from "node:crypto";
 import {
   canonicalAuthorityBytes,
   custodyEraseRecordSchema,
+  custodyEraseRecordSchemaAt,
   custodyReceiptSha256,
   type CustodyEraseRecord,
 } from "../../erasure-cb-authority-contract";
 
+export const FIXTURE_VALIDATION_NOW = "2026-12-10T00:00:00.123Z";
 export function fixtureCustodyRecord(
   hmac: string,
   overrides: Partial<Omit<CustodyEraseRecord, "receiptSha256" | "hmac" | "source">> = {},
+  validationNowMs?: number,
 ): CustodyEraseRecord {
   const payload = {
     hmac,
@@ -29,7 +32,11 @@ export function fixtureCustodyRecord(
     customerIoClean: true,
     ...overrides,
   };
-  return custodyEraseRecordSchema.parse({
+  const schema =
+    validationNowMs === undefined
+      ? custodyEraseRecordSchema
+      : custodyEraseRecordSchemaAt(validationNowMs);
+  return schema.parse({
     ...payload,
     receiptSha256: custodyReceiptSha256(payload),
   });

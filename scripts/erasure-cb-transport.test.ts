@@ -36,6 +36,7 @@ import {
   fixtureCustodyRecord,
   fixtureCustodyBytes,
   fixtureRehashedCustodyRecord,
+  FIXTURE_VALIDATION_NOW,
 } from "./fixtures/erasure-cb/custody-authority";
 
 const run = promisify(execFile);
@@ -281,7 +282,7 @@ void test("mixed authority seals through the same transport and Node/Ruby reject
   const sources = authority.sources;
   const lower = fixtureCustodyRecord(hmac, {
     completionBasis: "run-start-lower-bound",
-    erasedAt: "2026-02-06T00:00:00.000Z",
+    erasedAt: "2026-02-05T23:59:00.000Z",
     timeEvidence: [
       {
         source: "cloudtrail-execute-command",
@@ -345,6 +346,7 @@ void test("mixed authority seals through the same transport and Node/Ruby reject
       row: { ...record, postErase: { ...record.postErase, unexpected: true } },
       reason: /custody_post_flags/,
     },
+    { row: { ...lower, erasedAt: "2026-02-06T00:00:00.000Z" }, reason: /custody_lower_bound/ },
     {
       row: {
         ...lower,
@@ -404,7 +406,22 @@ void test("mixed authority seals through the same transport and Node/Ruby reject
   await sequence([...cases.entries()], async ([index, { invalid, reason }]) => {
     await t.test(`${index}: ${reason.source}`, async () => {
       const bytes = canonicalAuthorityBytes(invalid);
-      assert.throws(() => sealTaskInput({ ...input, authorityBytes: bytes }), reason.source);
+      const nodeReasons: Record<string, RegExp> = {
+        custody_not_clean: /expected true/,
+        custody_record_keys: /Unrecognized key/,
+        custody_post_flags: /expected true|Unrecognized key/,
+        custody_time_evidence_after_completion: /CUSTODY_EVIDENCE_AFTER_COMPLETION/,
+        custody_time_evidence_after_query_end: /CUSTODY_EVIDENCE_AFTER_QUERY_END/,
+        custody_time_evidence_future: /CUSTODY_EVIDENCE_FUTURE/,
+        custody_receipt_sha: /CUSTODY_ERASE_RECEIPT_INVALID/,
+        custody_lower_bound: /CUSTODY_ERASE_RECEIPT_INVALID/,
+        custody_resolution: /CUSTODY_AUTHORITY_RESOLUTION_INVALID/,
+      };
+      const nodeReason = nodeReasons[reason.source];
+      assert.ok(nodeReason, "each negative must name its Node validation reason");
+      assert.throws(() => sealTaskInput({ ...input, authorityBytes: bytes }), {
+        message: nodeReason,
+      });
       const file = path.join(dir, `bad-${index}.json`);
       await writeFile(file, bytes);
       await assert.rejects(
@@ -422,6 +439,74 @@ void test("mixed authority seals through the same transport and Node/Ruby reject
   });
 });
 
+void test("Ruby clock boundary matches Node at the shared fixed instant and refuses skew plus one millisecond", async () => {
+  const now = Date.parse(FIXTURE_VALIDATION_NOW);
+  await Promise.all(
+    [60_000, 60_001].map(async (delta) => {
+      const value = new Date(now + delta).toISOString();
+      const action = run("ruby", [
+        "-r",
+        helper,
+        "-e",
+        "STDOUT.write(ErasureCbSupport.custody_evidence_time(ARGV[0], validation_now: Time.iso8601(ARGV[1])).utc.iso8601(3))",
+        value,
+        FIXTURE_VALIDATION_NOW,
+      ]);
+      if (delta === 60_000) assert.equal((await action).stdout, value);
+      else await assert.rejects(action, /custody_time_evidence_future/);
+    }),
+  );
+});
+void test("Node sealing and both Ruby authority passes use one injected validation instant", async (t) => {
+  const input = handoff(1);
+  const now = Date.parse(FIXTURE_VALIDATION_NOW);
+  const hmac = candidateHandoffSchema.parse(JSON.parse(input.candidateBytes)).hmacs[0];
+  assert.ok(hmac);
+  const axiom = axiomAuthoritySchema.parse(JSON.parse(input.authorityBytes));
+  const custody = fixtureCustodyBytes([fixtureCustodyRecord(hmac)]);
+  const merged = mergeCustodyAuthority({
+    axiom,
+    candidateBytes: input.candidateBytes,
+    custodyBytes: custody,
+    custodySha256: transportSha(custody),
+    validationNowMs: now,
+  });
+  const dir = await mkdtemp(
+    path.join(process.env["TMPDIR"] ?? homedir(), "erasure-fixed-instant-"),
+  );
+  const pub = path.join(dir, "recipient.pem");
+  const task = path.join(dir, "task.txt");
+  await writeFile(pub, pair.publicKey);
+  t.mock.method(Date, "now", () => {
+    throw new Error("unexpected wall clock read");
+  });
+  const encoded = sealTaskInput({
+    ...input,
+    authorityBytes: merged.authorityBytes,
+    validationNowMs: now,
+  });
+  buildTaskBundle({
+    ...input,
+    authorityBytes: merged.authorityBytes,
+    validationNowMs: now,
+    revision: "a".repeat(40),
+    sources: ["task", "support", "evidence"],
+  });
+  await writeFile(task, encoded);
+  const ruby = await run("ruby", [
+    "-r",
+    helper,
+    "-e",
+    "now = Time.iso8601(ARGV[2]); Time.define_singleton_method(:now) { raise 'unexpected_wall_clock_read' }; recipient = ErasureCbSupport.recipient_key(File.binread(ARGV[1])); input = ErasureCbSupport.task_input(File.binread(ARGV[0]), 'synthetic-transport-key', recipient, validation_now: now); records = ErasureCbSupport.completed_authority(input.fetch(:authority), input.fetch(:candidate), validation_now: now); STDOUT.write(ErasureCbSupport.canonical_authority_bytes(records))",
+    task,
+    pub,
+    FIXTURE_VALIDATION_NOW,
+  ]);
+  assert.equal(
+    ruby.stdout,
+    canonicalAuthorityBytes(parseCompletedAuthority(merged.authorityBytes, now).records),
+  );
+});
 void test("Node and Ruby v2 bytes match immutable collector, empty and populated goldens from 31a25a9", async () => {
   const provenance = z
     .object({
