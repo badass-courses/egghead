@@ -10,12 +10,11 @@ import {
   sequenceBridge,
   sameGrant,
 } from "../apps/web/src/access/access-bridge-model";
+import { parsePaidPlan } from "../apps/web/src/access/access-bridge-new-paid";
 import { connectBridge, readBridgeSnapshot } from "../apps/web/src/access/access-bridge-mysql";
 import {
   parsePaidReceipt,
   rollbackNewPaid,
-  paidAuthAuditSchema,
-  paidUserMatches,
   requirePaidRollbackApproval,
 } from "../apps/web/src/access/access-bridge-new-paid-store";
 const options = {
@@ -24,7 +23,8 @@ const options = {
   receipt: { type: "string" },
   "receipt-id": { type: "string" },
   hash: { type: "string" },
-  "auth-audit": { type: "string" },
+  plan: { type: "string" },
+  "plan-hash": { type: "string" },
   "rollback-kept": { type: "string" },
   "rollback-receipt": { type: "string" },
 } as const;
@@ -58,13 +58,15 @@ export async function runNewPaidRollback(argv: string[]) {
         required(values["receipt-id"]),
         required(values.hash),
         target,
+        parsePaidPlan(await readPaidPrivate(required(values.plan)), required(values["plan-hash"])),
+        required(values["plan-hash"]),
       );
       if (!values.apply) {
         const current = await readBridgeSnapshot(db, writerEnabled);
         const checks = await sequenceBridge(
           receipt.entries,
           async ({ op }) =>
-            (await paidUserMatches(db, op, false)) &&
+            !current.mappedSourceIds.includes(op.grant.sourceId) &&
             sameGrant(current.entitlements.find((row) => row.id === op.grant.id) ?? null, op.grant),
         );
         return {
@@ -75,10 +77,6 @@ export async function runNewPaidRollback(argv: string[]) {
           uncertain: receipt.uncertain,
         };
       }
-      const parsedAudit = values["auth-audit"]
-        ? paidAuthAuditSchema.safeParse(JSON.parse(await readPaidPrivate(values["auth-audit"])))
-        : null;
-      const audit = parsedAudit?.success ? parsedAudit.data : null;
       await outputs.append("receipt", {
         type: "rollback-header",
         receiptId: receipt.header.receiptId,
@@ -92,7 +90,6 @@ export async function runNewPaidRollback(argv: string[]) {
         db,
         writerEnabled,
         receipt,
-        audit,
         journal: (event) => outputs.append("receipt", event),
       });
       await outputs.append("kept", result.kept);
@@ -100,11 +97,8 @@ export async function runNewPaidRollback(argv: string[]) {
         command: "rollback",
         grantsEnded: result.grantsEnded,
         grantsAlreadyExpired: result.grantsAlreadyExpired,
-        usersDeleted: result.usersDeleted,
         kept: result.kept.length,
-        user_kept_no_signin_audit: result.kept.filter(
-          (row) => row.reason === "user_kept_no_signin_audit",
-        ).length,
+        usersKept: result.kept.length,
         uncertain: result.uncertain,
       };
     } finally {

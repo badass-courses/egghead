@@ -44,6 +44,7 @@ const options = {
   export: { type: "string" },
   plan: { type: "string" },
   hash: { type: "string" },
+  "plan-hash": { type: "string" },
   "held-for-support": { type: "string" },
   pending: { type: "string" },
   "pending-reader": { type: "string" },
@@ -101,6 +102,11 @@ export async function runNewPaidBridge(argv: string[]) {
           required(values["receipt-id"]),
           required(values.hash),
           target,
+          parsePaidPlan(
+            await readPaidPrivate(required(values.plan)),
+            required(values["plan-hash"]),
+          ),
+          required(values["plan-hash"]),
         );
         await db.beginTransaction();
         try {
@@ -144,6 +150,27 @@ export async function runNewPaidBridge(argv: string[]) {
           : parsePaidPlan(await readPaidPrivate(required(values.plan)), required(values.hash));
       if (frozen && frozen.cutoff !== cutoff)
         throw new Error("import cutoff differs from frozen plan");
+      if (frozen && !write) {
+        if (
+          frozen.target !== target ||
+          frozen.exportSha256 !== rails.sha256 ||
+          frozen.exportedAt !== rails.manifest.exportedAt
+        )
+          throw new Error("frozen preview target/source mismatch");
+        await outputs.append("held", []);
+        return {
+          command,
+          mode: "new-paid-users",
+          dryRun: true,
+          artifactOnly: true,
+          candidates: frozen.ops.length,
+          create_user: frozen.ops.filter((op) => op.kind === "create_user").length,
+          create_account_for_existing_user: frozen.ops.filter(
+            (op) => op.kind === "create_account_for_existing_user",
+          ).length,
+          emailHistoryGaps: frozen.emailHistoryGaps,
+        };
+      }
       const maxAgeMs =
         frozen?.maxAgeMs ??
         z.coerce.number().int().positive().parse(values["max-age-seconds"]) * 1000;
@@ -217,22 +244,10 @@ export async function runNewPaidBridge(argv: string[]) {
         };
       }
       if (!frozen) throw new Error("new paid apply requires frozen plan");
-      if (!write) {
-        await outputs.append("held", draft.held);
-        return {
-          command,
-          mode: "new-paid-users",
-          dryRun: true,
-          candidates: draft.ops.length,
-          ...counts,
-          held: draft.held.length,
-          emailHistoryGaps: draft.emailHistoryGaps,
-        };
-      }
       const receiptId = randomUUID();
       await outputs.append("receipt", {
         type: "header",
-        format: "egghead-new-paid-receipt/v1",
+        format: "egghead-new-paid-receipt/v2",
         receiptId,
         target,
         planHash: required(values.hash),

@@ -10,6 +10,7 @@ import { resolve } from "node:path";
 import { homedir } from "node:os";
 import mysql from "mysql2/promise";
 import { FIXTURE_DDL } from "./access-delta.fixtures";
+import { bridgeFixture, BRIDGE_NOW, BRIDGE_TARGET } from "./access-bridge.test";
 import { newPaidFixture, threePaidFixture } from "./access-bridge-new-paid.test";
 import { runAccessBridge } from "./access-bridge";
 import { runNewPaidRollback } from "./access-bridge-new-paid-rollback";
@@ -21,13 +22,13 @@ import {
   readPaidUser,
   readPaidOrganization,
   type PaidJournalEvent,
-  type PaidAuthAudit,
   paidJournalEvent,
 } from "../apps/web/src/access/access-bridge-new-paid-store";
 import {
   bridgeTarget,
   readBridgeSnapshot,
   bridgeRows,
+  type BridgeDb,
 } from "../apps/web/src/access/access-bridge-mysql";
 import {
   bridgeHash,
@@ -104,10 +105,10 @@ async function physical(
   const events: PaidJournalEvent[] = [
     {
       type: "header",
-      format: "egghead-new-paid-receipt/v1",
+      format: "egghead-new-paid-receipt/v2",
       receiptId,
       target: f.target,
-      planHash: "b".repeat(64),
+      planHash: freezePaidPlan(Object.assign({}, plan, { held: [] })).hash,
       startedAt: new Date().toISOString(),
     },
   ];
@@ -125,7 +126,7 @@ async function physical(
     evidence: Object.assign({}, f.evidence, { capturedAt: new Date().toISOString() }),
     cardTesting: f.cardTesting,
   });
-  const apply = (selected: typeof db = db, chosenPlan = plan) =>
+  const apply = (selected: BridgeDb = db, chosenPlan = plan) =>
     applyNewPaidPlan({
       flag: true,
       approval: "1",
@@ -142,29 +143,25 @@ async function physical(
     });
   const receipt = () => {
     const text = `${events.map(canonicalBridge).join("\n")}\n`;
-    return parsePaidReceipt(text, receiptId, bridgeHash(text), f.target);
+    return parsePaidReceipt(
+      text,
+      receiptId,
+      bridgeHash(text),
+      f.target,
+      plan,
+      freezePaidPlan(Object.assign({}, plan, { held: [] })).hash,
+    );
   };
-  const audit = (): PaidAuthAudit => ({
-    receiptId,
-    capturedAt: new Date().toISOString(),
-    complete: true,
-    authQuiesced: true,
-    quiescenceReference: "synthetic-auth-fence",
-    users: [
-      { userId: op.user.id, from: plan.generatedAt, through: new Date().toISOString(), signIns: 0 },
-    ],
-  });
-  const rollback = (proof: PaidAuthAudit | null) =>
+  const rollback = (selected: BridgeDb = db) =>
     rollbackNewPaid({
       flag: true,
       approval: "1",
-      db,
+      db: selected,
       writerEnabled: false,
       receipt: receipt(),
-      audit: proof,
       journal: async () => {},
     });
-  return { db, f, plan, op, apply, events, receipt, audit, rollback, hooks };
+  return { db, f, plan, op, apply, events, receipt, rollback, hooks };
 }
 
 await test("physical paid-user creation is atomic, collision-safe and reversible only with proof", async (t) => {
@@ -340,67 +337,46 @@ await test("physical paid-user creation is atomic, collision-safe and reversible
       }
     },
   );
+  await t.test("rollback ends only its grants and always keeps users", async () => {
+    const p = await physical();
+    try {
+      await p.apply();
+      const statements: string[] = [];
+      const result = await p.rollback({
+        execute: (sql, values) => {
+          statements.push(sql);
+          return p.db.execute(sql, values);
+        },
+        beginTransaction: () => p.db.beginTransaction(),
+        commit: () => p.db.commit(),
+        rollback: () => p.db.rollback(),
+      });
+      assert.ok(statements.every((sql) => !/\bDELETE\b/i.test(sql)));
+      assert.equal(result.grantsEnded, 1);
+      assert.equal("usersDeleted" in result, false);
+      assert.equal(result.kept[0]?.reason, "user_kept_access_rollback");
+      assert.ok(await readPaidUser(p.db, p.op.user.id, false));
+      const grant = (await readBridgeSnapshot(p.db, false)).entitlements[0];
+      assert.ok(grant?.expiresAt && Date.parse(grant.expiresAt) <= Date.now());
+    } finally {
+      await p.db.end();
+    }
+  });
   await t.test(
-    "rollback ends its grants and keeps users when JWT sign-in absence is unproved",
-    async () => {
-      const p = await physical();
-      try {
-        await p.apply();
-        const result = await p.rollback(null);
-        assert.equal(result.grantsEnded, 1);
-        assert.equal(result.usersDeleted, 0);
-        assert.equal(result.kept[0]?.reason, "user_kept_no_signin_audit");
-        assert.ok(await readPaidUser(p.db, p.op.user.id, false));
-        const grant = (await readBridgeSnapshot(p.db, false)).entitlements[0];
-        assert.ok(grant?.expiresAt && Date.parse(grant.expiresAt) <= Date.now());
-      } finally {
-        await p.db.end();
-      }
-    },
-  );
-  await t.test(
-    "complete quiesced audit plus no activity permits deletion of only its untouched user",
-    async () => {
-      const p = await physical();
-      try {
-        await p.apply();
-        await p.db.execute(
-          "INSERT INTO egghead_User (id, email, fields) VALUES ('unrelated', 'unrelated@example.test', JSON_OBJECT())",
-        );
-        const result = await p.rollback(p.audit());
-        assert.equal(result.grantsEnded, 1);
-        assert.equal(result.usersDeleted, 1);
-        assert.equal(await readPaidUser(p.db, p.op.user.id, false), null);
-        assert.equal(
-          (await bridgeRows(p.db, "SELECT id FROM egghead_User WHERE id = 'unrelated'")).length,
-          1,
-        );
-      } finally {
-        await p.db.end();
-      }
-    },
-  );
-  await t.test(
-    "session, progress, account, sign-in, user drift and grant drift all prevent user deletion",
+    "rollback keeps all users and activity; grant drift prevents even grant expiry",
     async (st) => {
       await sequenceBridge(
-        ["Session", "Account", "ResourceProgress", "signin", "user-drift", "grant-drift"],
+        ["Session", "Account", "ResourceProgress", "user-drift", "grant-drift"],
         (kind) =>
           st.test(kind, async () => {
             const p = await physical();
             try {
               await p.apply();
-              const proof = p.audit();
               if (["Session", "Account", "ResourceProgress"].includes(kind))
                 await p.db.execute(
                   `INSERT INTO egghead_${kind} (id, userId) VALUES ('synthetic', ?)`,
                   [p.op.user.id],
                 );
-              if (kind === "signin") {
-                const auditUser = proof.users[0];
-                assert.ok(auditUser);
-                auditUser.signIns = 1;
-              }
               if (kind === "user-drift")
                 await p.db.execute("UPDATE egghead_User SET name = 'Changed' WHERE id = ?", [
                   p.op.user.id,
@@ -410,8 +386,8 @@ await test("physical paid-user creation is atomic, collision-safe and reversible
                   "UPDATE egghead_Entitlement SET metadata = JSON_OBJECT('changed', true) WHERE id = ?",
                   [p.op.grant.id],
                 );
-              const result = await p.rollback(proof);
-              assert.equal(result.usersDeleted, 0);
+              const result = await p.rollback();
+              assert.equal("usersDeleted" in result, false);
               assert.equal(result.kept.length, 1);
               assert.equal(result.grantsEnded, kind === "grant-drift" ? 0 : 1);
               assert.ok(await readPaidUser(p.db, p.op.user.id, false));
@@ -471,10 +447,10 @@ await test("physical target: two people plus one bound person's new account; rol
     assert.equal(after.memberships.length, 1);
     assert.equal(after.entitlements.length, 3);
     assert.ok(after.entitlements.every((row) => row.organizationId === null));
-    const rolled = await p.rollback(null);
+    const rolled = await p.rollback();
     assert.equal(rolled.grantsEnded, 3);
-    assert.equal(rolled.usersDeleted, 0);
-    assert.equal(rolled.kept.filter((row) => row.reason === "user_kept_no_signin_audit").length, 2);
+    assert.equal("usersDeleted" in rolled, false);
+    assert.equal(rolled.kept.filter((row) => row.reason === "user_kept_access_rollback").length, 2);
     assert.equal((await readBridgeSnapshot(p.db, false)).organizationIds.length, 1);
     assert.equal((await readBridgeSnapshot(p.db, false)).memberships.length, 1);
     assert.deepEqual(await readPaidUser(p.db, existingId, false), before);
@@ -579,7 +555,7 @@ await test("an empty existing exact-account organization is reused without chang
     await p.db.end();
   }
 });
-await test("rollback fails closed on an unreviewed FK or other owned rows after committing grant expiry", async (t) => {
+await test("rollback preserves FK-related and owned rows without identity deletion capability", async (t) => {
   await sequenceBridge(["fk", "ownership"], (kind) =>
     t.test(kind, async () => {
       const p = await physical();
@@ -595,9 +571,9 @@ await test("rollback fails closed on an unreviewed FK or other owned rows after 
           );
           await p.db.execute("INSERT INTO egghead_RollbackOwner VALUES (?)", [p.op.user.id]);
         }
-        const result = await p.rollback(p.audit());
+        const result = await p.rollback();
         assert.equal(result.grantsEnded, 1);
-        assert.equal(result.usersDeleted, 0);
+        assert.equal("usersDeleted" in result, false);
         assert.equal(result.kept.length, 1);
         assert.ok(await readPaidUser(p.db, p.op.user.id, false));
       } finally {
@@ -902,6 +878,28 @@ await test("physical CLI defaults off; approved plan, apply, private receipt, re
     const planned = await runAccessBridge([...base, "--held-for-support", path("plan-held.json")]);
     if (!("hash" in planned) || typeof planned.hash !== "string")
       throw new Error("new paid CLI plan missing hash");
+    const changed = structuredClone(p.f);
+    const changedProof = changed.evidence.subjects[0];
+    assert.ok(changedProof);
+    changedProof.riskLevel = "highest";
+    assert.equal((await buildNewPaidPlan(changed)).ops.length, 0);
+    await writeFile(path("paid.json"), JSON.stringify(changed.evidence), { mode: 0o600 });
+    const preview = await capture([
+      ...base,
+      "--command",
+      "apply",
+      "--hash",
+      planned.hash,
+      "--held-for-support",
+      path("preview-held.json"),
+    ]);
+    noLeak(preview);
+    assert.equal(preview.code, 0);
+    z.object({
+      artifactOnly: z.literal(true),
+      candidates: z.literal(1),
+      create_user: z.literal(1),
+    }).parse(JSON.parse(preview.stdout));
     const appliedProcess = await capture([
       ...base,
       "--command",
@@ -928,10 +926,30 @@ await test("physical CLI defaults off; approved plan, apply, private receipt, re
     if (header.type !== "header") throw new Error("receipt header missing");
     assert.equal((await stat(path("receipt.jsonl"))).mode & 0o777, 0o600);
     assert.ok(text.includes(p.op.user.id));
-    assert.ok(text.includes(p.op.user.email));
+    assert.equal(text.includes(p.op.user.email), false);
+    assert.equal(text.includes('"op":'), false);
+    assert.equal(text.includes('"fields":'), false);
+    const preparedEntry = text
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => paidJournalEvent.parse(JSON.parse(line)))
+      .find((event) => event.type === "prepared");
+    assert.ok(preparedEntry?.type === "prepared");
+    assert.deepEqual(
+      Object.keys(preparedEntry.entry).toSorted(),
+      ["userId", "railsUserId", "grantId", "emailHmac", "opHash", "insertedAt"].toSorted(),
+    );
+    assert.equal(
+      preparedEntry.entry.emailHmac,
+      await suppressionHmac(p.op.user.email, p.f.inputs.key),
+    );
     assert.equal(JSON.stringify(applied).includes(p.op.user.id), false);
     assert.equal(JSON.stringify(applied).includes(p.op.user.email), false);
     const receiptArgs = [
+      "--plan",
+      path("plan.json"),
+      "--plan-hash",
+      planned.hash,
       "--create-new-paid-users",
       "--receipt",
       path("receipt.jsonl"),
@@ -951,6 +969,10 @@ await test("physical CLI defaults off; approved plan, apply, private receipt, re
       0,
     );
     const rollbackArgs = [
+      "--plan",
+      path("plan.json"),
+      "--plan-hash",
+      planned.hash,
       "--rollback-created-paid-users",
       "--receipt",
       path("receipt.jsonl"),
@@ -983,7 +1005,7 @@ await test("physical CLI defaults off; approved plan, apply, private receipt, re
       .object({
         grantsEnded: z.literal(1),
         kept: z.literal(1),
-        user_kept_no_signin_audit: z.literal(1),
+        usersKept: z.literal(1),
       })
       .parse(JSON.parse(rollbackProcess.stdout));
     assert.ok("grantsEnded" in rolled);
@@ -992,13 +1014,288 @@ await test("physical CLI defaults off; approved plan, apply, private receipt, re
     assert.equal(rolled.kept, 1);
     assert.ok(await readPaidUser(p.db, p.op.user.id, false));
     assert.ok(
-      (await readFile(path("rollback-kept.json"), "utf8")).includes("user_kept_no_signin_audit"),
+      (await readFile(path("rollback-kept.json"), "utf8")).includes("user_kept_access_rollback"),
     );
   } finally {
     Object.entries(original).forEach(([key, value]) => {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     });
+    await p.db.end();
+  }
+});
+
+async function observedLockWait(
+  db: BridgeDb,
+  threadId: number,
+  deadline: number,
+): Promise<boolean> {
+  const waits = await bridgeRows(
+    db,
+    "SELECT COUNT(*) AS n FROM performance_schema.data_lock_waits w JOIN performance_schema.threads t ON t.THREAD_ID = w.REQUESTING_THREAD_ID WHERE t.PROCESSLIST_ID = ?",
+    [threadId],
+  );
+  if (Number(waits[0]?.["n"]) > 0) return true;
+  if (Date.now() >= deadline) return false;
+  await new Promise<void>((resume) => setTimeout(resume, 5));
+  return observedLockWait(db, threadId, deadline);
+}
+async function secondConnection(db: mysql.Connection) {
+  const selected = await bridgeRows(db, "SELECT DATABASE() AS name");
+  const database = z.string().parse(selected[0]?.["name"]);
+  return mysql.createConnection({
+    host: guarded.url.hostname,
+    port: Number(guarded.url.port || 3306),
+    user: decodeURIComponent(guarded.url.username),
+    password: decodeURIComponent(guarded.url.password),
+    database,
+    dateStrings: true,
+    timezone: "Z",
+  });
+}
+await test("two connections: a suppression insert or lift after snapshot refuses before COMMIT", async (t) => {
+  await sequenceBridge(["insert", "lift"], (kind) =>
+    t.test(kind, async () => {
+      const p = await physical();
+      const other = await secondConnection(p.db);
+      try {
+        const canary = p.f.inputs.canaries[0];
+        assert.ok(canary);
+        if (kind === "lift")
+          await other.execute(
+            "UPDATE egghead_ErasureSuppression SET liftedAt = NULL WHERE hmac = ?",
+            [canary.hmac],
+          );
+        p.hooks.afterJournal = async (event) => {
+          if (event.type !== "prepared") return;
+          await other.beginTransaction();
+          if (kind === "insert")
+            await other.execute(
+              "INSERT INTO egghead_ErasureSuppression (hmac, source) VALUES (?, 'synthetic-race')",
+              [await suppressionHmac(p.op.user.email, p.f.inputs.key)],
+            );
+          else
+            await other.execute(
+              "UPDATE egghead_ErasureSuppression SET liftedAt = UTC_TIMESTAMP(3) WHERE hmac = ?",
+              [canary.hmac],
+            );
+          await other.commit();
+        };
+        await assert.rejects(p.apply(), /suppression state changed/);
+        assert.equal(await readPaidUser(p.db, p.op.user.id, false), null);
+        const after = await readBridgeSnapshot(p.db, false);
+        assert.equal(after.entitlements.length, 0);
+        assert.equal(after.organizationIds.length, 0);
+        assert.equal(after.memberships.length, 0);
+        assert.equal(p.events.filter((event) => event.type === "committed").length, 0);
+        assert.equal(p.receipt().uncertain, 1);
+      } finally {
+        await other.end();
+        await p.db.end();
+      }
+    }),
+  );
+});
+await test("two overlapping transactions: canonical same-email signup refuses with no partial graph", async (t) => {
+  await sequenceBridge(["new-user", "existing-account"], (kind) =>
+    t.test(kind, async () => {
+      const p = await physical(undefined, kind === "existing-account" ? "105" : undefined);
+      const other = await secondConnection(p.db);
+      try {
+        let plan = p.plan;
+        if (kind === "existing-account") {
+          await p.db.execute("UPDATE egghead_User SET email = ? WHERE id = ?", [
+            " " + p.op.user.email,
+            p.op.user.id,
+          ]);
+          plan = freezePaidPlan(
+            await buildNewPaidPlan(
+              Object.assign({}, p.f, { snapshot: await readBridgeSnapshot(p.db, false) }),
+            ),
+          ).plan;
+          assert.equal(plan.ops[0]?.kind, "create_account_for_existing_user");
+        }
+        await other.beginTransaction();
+        await other.execute(
+          "INSERT INTO egghead_User (id, email, fields) VALUES ('synthetic-overlapping-signup', ?, JSON_OBJECT())",
+          [p.op.user.email],
+        );
+        const applying = p.apply(p.db, plan).then(
+          (result) => ({ kind: "ok" as const, result }),
+          (error: unknown) => ({ kind: "error" as const, error }),
+        );
+        // Prove a real InnoDB wait, not a sequential insert before apply. Two
+        // connections only; the signup connection observes the blocked worker.
+        const waited = await observedLockWait(other, p.db.threadId, Date.now() + 10_000);
+        await other.commit();
+        const settled = await applying;
+        assert.equal(waited, true, "must observe an actual overlapping lock wait");
+        if (settled.kind === "error") throw settled.error;
+        assert.equal(settled.result.created, 0);
+        assert.equal(settled.result.createAccountForExistingUser, 0);
+        assert.equal(settled.result.held.length, 1);
+        assert.ok(
+          ["identity-collision", "concurrent-change"].includes(
+            settled.result.held[0]?.reason ?? "",
+          ),
+        );
+        const after = await readBridgeSnapshot(p.db, false);
+        assert.equal(after.entitlements.length, 0);
+        assert.equal(after.organizationIds.length, 0);
+        assert.equal(after.memberships.length, 0);
+        assert.equal(after.users.length, kind === "existing-account" ? 2 : 1);
+        assert.equal(p.events.filter((event) => event.type === "committed").length, 0);
+      } finally {
+        await other.rollback();
+        await other.end();
+        await p.db.end();
+      }
+    }),
+  );
+});
+await test("each of exported, live Rails and live Stripe boundaries independently caps the SQL grant", async (t) => {
+  await sequenceBridge(["export", "rails", "stripe"], (earliest) =>
+    t.test(earliest, async () => {
+      const small = new Date(Date.now() + 7 * 86400000).toISOString();
+      const large = new Date(Date.now() + 14 * 86400000).toISOString();
+      const p = await physical((f) => {
+        const sub = f.rails.subscriptions[0];
+        const proof = f.evidence.subjects[0];
+        assert.ok(sub && proof);
+        sub.currentPeriodEnd = earliest === "export" ? small : large;
+        proof.railsPeriodEnd = earliest === "rails" ? small : large;
+        proof.stripePeriodEnd = earliest === "stripe" ? small : large;
+      });
+      try {
+        assert.equal(p.op.grant.expiresAt, small);
+        assert.equal((await p.apply()).created, 1);
+        assert.equal((await readBridgeSnapshot(p.db, false)).entitlements[0]?.expiresAt, small);
+      } finally {
+        await p.db.end();
+      }
+    }),
+  );
+});
+
+await test("packet-1 valid CLI plan is byte-identical to the 31a25a9 golden artifact", async () => {
+  const p = await physical();
+  const f = await bridgeFixture();
+  const dir = await mkdtemp(
+    resolve(process.env["TMPDIR"] ?? resolve(homedir(), ".cache"), "bridge-golden."),
+  );
+  const file = (name: string) => resolve(dir, name);
+  const put = (name: string, value: unknown) =>
+    writeFile(file(name), JSON.stringify(value), { mode: 0o600, flag: "wx" });
+  try {
+    await sequenceBridge(f.snapshot.users, (user) =>
+      p.db.execute("INSERT INTO egghead_User (id, email, fields) VALUES (?, ?, ?)", [
+        user.id,
+        user.email,
+        JSON.stringify({ legacyRailsUserId: user.legacyRailsUserId }),
+      ]),
+    );
+    await sequenceBridge(f.snapshot.organizationIds, (id) =>
+      p.db.execute(
+        "INSERT INTO egghead_Organization (id, name, fields) VALUES (?, 'Synthetic team', JSON_OBJECT())",
+        [id],
+      ),
+    );
+    await sequenceBridge(f.snapshot.memberships, (member) =>
+      p.db.execute(
+        "INSERT INTO egghead_OrganizationMembership (id, organizationId, userId, invitedById, role, fields) VALUES (?, ?, ?, ?, ?, ?)",
+        [
+          member.id,
+          member.organizationId,
+          member.userId,
+          member.userId,
+          member.role,
+          JSON.stringify(member.fields),
+        ],
+      ),
+    );
+    const source = [
+      ...f.rails.users,
+      ...f.rails.roleGrants,
+      ...f.rails.basicGrants,
+      ...f.rails.subscriptions,
+      ...f.rails.purchases,
+      ...f.rails.proHolders,
+      ...f.rails.backingGrants,
+      f.rails.manifest,
+    ]
+      .map((row) => JSON.stringify(row))
+      .join("\n");
+    await writeFile(file("rails.jsonl"), source, { mode: 0o600, flag: "wx" });
+    await put("pending.json", f.inputs.pending);
+    await put("open.json", f.inputs.open);
+    await put("exhausted.json", f.inputs.exhausted);
+    await put("canaries.json", f.inputs.canaries);
+    await writeFile(file("clock.mjs"), "Date.now = () => " + BRIDGE_NOW + ";\n", {
+      mode: 0o600,
+      flag: "wx",
+    });
+    const url = new URL(raw ?? "");
+    url.pathname =
+      "/" + z.string().parse((await bridgeRows(p.db, "SELECT DATABASE() AS name"))[0]?.["name"]);
+    const result = await promisify(execFile)(
+      process.execPath,
+      [
+        createRequire(import.meta.url).resolve("tsx/cli"),
+        "--tsconfig",
+        "apps/web/tsconfig.json",
+        resolve("scripts/access-bridge.ts"),
+        "--command",
+        "plan",
+        "--export",
+        file("rails.jsonl"),
+        "--pending",
+        file("pending.json"),
+        "--open",
+        file("open.json"),
+        "--exhausted",
+        file("exhausted.json"),
+        "--canaries",
+        file("canaries.json"),
+        "--plan",
+        file("plan.json"),
+        "--held",
+        file("held.json"),
+        "--would-shorten-or-end",
+        file("shorten.json"),
+        "--receipt",
+        file("receipt.json"),
+      ],
+      {
+        env: Object.assign({}, process.env, {
+          ACCESS_BRIDGE_DATABASE_URL: url.toString(),
+          ACCESS_BRIDGE_READER_USERNAME: "root",
+          ACCESS_BRIDGE_WRITER_USERNAME: "root",
+          EGGHEAD_GRANT_WRITER_ENABLED: "0",
+          EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: f.inputs.key,
+          NODE_OPTIONS: (process.env["NODE_OPTIONS"] ?? "") + " --import=" + file("clock.mjs"),
+        }),
+        timeout: 30000,
+      },
+    );
+    const actual = await readFile(file("plan.json"), "utf8");
+    const target = z
+      .object({ target: z.string(), ops: z.array(z.unknown()) })
+      .parse(JSON.parse(actual));
+    assert.equal(target.ops.length, 5);
+    const golden = await readFile(
+      resolve("scripts/fixtures/access-bridge/packet1-plan.golden.txt"),
+      "utf8",
+    );
+    assert.equal(
+      actual,
+      golden.replace('"target":"' + BRIDGE_TARGET + '"', '"target":"' + target.target + '"'),
+    );
+    assert.equal(result.stderr, "");
+    assert.equal(
+      z.object({ hash: z.string() }).parse(JSON.parse(result.stdout)).hash,
+      bridgeHash(actual),
+    );
+  } finally {
     await p.db.end();
   }
 });

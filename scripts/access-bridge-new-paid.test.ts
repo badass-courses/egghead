@@ -3,9 +3,18 @@ import { test } from "node:test";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { bridgeFixture } from "./access-bridge.test";
 import { projectionIds } from "../apps/web/src/access/rails-access-delta";
-import { sequenceBridge } from "../apps/web/src/access/access-bridge-model";
+import {
+  parsePaidReceipt,
+  paidJournalEvent,
+} from "../apps/web/src/access/access-bridge-new-paid-store";
+import {
+  sequenceBridge,
+  canonicalBridge,
+  bridgeHash,
+} from "../apps/web/src/access/access-bridge-model";
 import {
   buildNewPaidPlan,
+  freezePaidPlan,
   requireNewPaidApproval,
   type PaidEvidence,
   type CardTesting,
@@ -500,4 +509,75 @@ await test("stale proof, missing fraud coverage, stale card list and ambiguous b
   f.cardTesting.capturedAt = f.evidence.capturedAt;
   f.evidence.subjects.push(structuredClone(paidProof(f)));
   await assert.rejects(buildNewPaidPlan(f), /duplicate/);
+});
+
+await test("PII-free v2 receipt resolves only the hash-pinned frozen plan operation", async () => {
+  const f = await newPaidFixture();
+  const frozen = freezePaidPlan(await buildNewPaidPlan(f));
+  const op = frozen.plan.ops[0];
+  assert.ok(op);
+  const receiptId = "00000000-0000-4000-8000-000000000001";
+  const header = {
+    type: "header",
+    format: "egghead-new-paid-receipt/v2",
+    receiptId,
+    target: f.target,
+    planHash: frozen.hash,
+    startedAt: frozen.plan.generatedAt,
+  };
+  const entry = {
+    userId: op.user.id,
+    railsUserId: op.railsUserId,
+    grantId: op.grant.id,
+    emailHmac: await suppressionHmac(op.user.email, f.inputs.key),
+    opHash: bridgeHash(canonicalBridge(op)),
+    insertedAt: frozen.plan.generatedAt,
+  };
+  const serialize = (selected: typeof entry) =>
+    [
+      header,
+      { type: "prepared", entry: selected },
+      { type: "committed", userId: entry.userId, at: entry.insertedAt },
+    ]
+      .map(canonicalBridge)
+      .join("\n") + "\n";
+  const text = serialize(entry);
+  assert.equal(text.includes(op.user.email), false);
+  assert.equal(text.includes('"fields":'), false);
+  assert.equal(text.includes('"op":'), false);
+  const resolved = parsePaidReceipt(
+    text,
+    receiptId,
+    bridgeHash(text),
+    f.target,
+    frozen.plan,
+    frozen.hash,
+  );
+  assert.deepEqual(resolved.entries[0]?.op, op);
+  for (const patch of [
+    { opHash: "0".repeat(64) },
+    { grantId: "not-the-created-grant" },
+    { userId: "not-the-plan-user" },
+    { railsUserId: "999999" },
+  ]) {
+    const changed = serialize(Object.assign({}, entry, patch));
+    assert.throws(() =>
+      parsePaidReceipt(changed, receiptId, bridgeHash(changed), f.target, frozen.plan, frozen.hash),
+    );
+  }
+  assert.throws(() =>
+    parsePaidReceipt(text, receiptId, "0".repeat(64), f.target, frozen.plan, frozen.hash),
+  );
+  assert.throws(() =>
+    parsePaidReceipt(text, receiptId, bridgeHash(text), f.target, frozen.plan, "0".repeat(64)),
+  );
+  assert.throws(() =>
+    paidJournalEvent.parse({
+      type: "prepared",
+      entry: Object.assign({}, entry, { email: op.user.email }),
+    }),
+  );
+  assert.throws(() =>
+    paidJournalEvent.parse(Object.assign({}, header, { format: "egghead-new-paid-receipt/v1" })),
+  );
 });

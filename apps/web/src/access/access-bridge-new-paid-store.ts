@@ -16,7 +16,6 @@ import {
 } from "./access-bridge-model";
 import {
   buildNewPaidPlan,
-  paidOpSchema,
   paidPlanSchema,
   paidOrganizationSchema,
   paidMembershipSchema,
@@ -38,6 +37,16 @@ const dbDate = z.preprocess(
       : value,
   iso.nullable(),
 );
+async function readPaidSuppression(db: BridgeDb, lock: boolean) {
+  return z
+    .array(z.strictObject({ hmac: hmacSchema, liftedAt: dbDate }))
+    .parse(
+      await bridgeRows(
+        db,
+        `SELECT hmac, liftedAt FROM egghead_ErasureSuppression ORDER BY hmac${lock ? " FOR UPDATE" : ""}`,
+      ),
+    );
+}
 const dbUser = paidUserSchema.extend({
   role: z.string(),
   email: z.string().nullable(),
@@ -110,12 +119,19 @@ export function requirePaidRollbackApproval(flag: boolean, approval: string | un
     throw new Error("receipt rollback requires its own explicit approval");
 }
 class PaidCollision extends Error {}
-export const paidEntrySchema = z.strictObject({ op: paidOpSchema, insertedAt: iso });
+export const paidEntrySchema = z.strictObject({
+  userId: z.string().min(1),
+  railsUserId: z.string().regex(/^[1-9]\d*$/),
+  grantId: z.string().min(1),
+  emailHmac: hmacSchema,
+  opHash: hmacSchema,
+  insertedAt: iso,
+});
 export type PaidEntry = z.infer<typeof paidEntrySchema>;
 export const paidJournalEvent = z.discriminatedUnion("type", [
   z.strictObject({
     type: z.literal("header"),
-    format: z.literal("egghead-new-paid-receipt/v1"),
+    format: z.literal("egghead-new-paid-receipt/v2"),
     receiptId: z.uuid(),
     target: z.string(),
     planHash: z.string(),
@@ -128,7 +144,7 @@ export type PaidJournalEvent = z.infer<typeof paidJournalEvent>;
 
 /** Lifecycle: Planned -> Revalidated -> Prepared -> Committed. Any precommit
  * fault -> RolledBack. Missing commit acknowledgement -> Uncertain (manual).
- * Rollback -> GrantsEnded -> UserKept | UserDeleted, never an implicit resume. */
+ * Rollback -> GrantsEnded -> UserKept. Identity deletion belongs to erasure. */
 export async function applyNewPaidPlan(input: {
   flag: boolean;
   approval: string | undefined;
@@ -152,7 +168,9 @@ export async function applyNewPaidPlan(input: {
   const held: PaidHeld[] = [];
   let created = 0;
   let createAccountForExistingUser = 0;
-  const store = bridgeMysqlStore(db, input.writerEnabled);
+  // Packet 1 keeps its original locking behavior. Here suppression is read
+  // consistently first, then fenced with a current locking read before commit.
+  const store = bridgeMysqlStore(db, input.writerEnabled, { lockSuppression: false });
   // Empty plans still require fresh source and all custody preflights.
   const initial = structuredClone(await input.loadInputs());
   assertBridgeFresh(plan.exportedAt, initial.now, plan.maxAgeMs);
@@ -187,6 +205,7 @@ export async function applyNewPaidPlan(input: {
             after: op.grant,
           };
           const locked = await tx.snapshot([scope]);
+          const suppressionBefore = await readPaidSuppression(db, false);
           // Indexed equality is broader than canonical email equality under CB's
           // collation. The unique email and Rails-id keys arbitrate concurrent signup.
           const collision = await bridgeRows(
@@ -345,7 +364,15 @@ export async function applyNewPaidPlan(input: {
             !sameGrant(await tx.read(op.grant.id), op.grant)
           )
             throw new Error("new paid write readback mismatch");
-          const entry: PaidEntry = { op, insertedAt: new Date().toISOString() };
+          const hmac = await suppressionHmac(op.user.email, inputs.key);
+          const entry: PaidEntry = {
+            userId: op.user.id,
+            railsUserId: op.railsUserId,
+            grantId: op.grant.id,
+            emailHmac: hmac,
+            opHash: bridgeHash(canonicalBridge(op)),
+            insertedAt: new Date().toISOString(),
+          };
           await input.journal({ type: "prepared", entry });
           // Recheck paid/fraud/account/card facts while SQL scope remains locked.
           // Use the locked BEFORE snapshot: our own inserts are already verified.
@@ -371,7 +398,11 @@ export async function applyNewPaidPlan(input: {
               : finalCandidate;
           if (!finalAllowed || canonicalBridge(finalAllowed) !== canonicalBridge(op))
             throw new Error("paid source or card-testing evidence changed before commit");
-          const hmac = await suppressionHmac(op.user.email, inputs.key);
+          if (
+            canonicalBridge(await readPaidSuppression(db, true)) !==
+            canonicalBridge(suppressionBefore)
+          )
+            throw new Error("suppression state changed before paid commit");
           const canaryProof = canonicalBridge(inputs.canaries);
           // Final pending/open capture comes AFTER every crypto, external paid
           // read and journal fsync. Only synchronous comparison precedes COMMIT.
@@ -397,10 +428,10 @@ export async function applyNewPaidPlan(input: {
       else {
         await input.journal({
           type: "committed",
-          userId: outcome.entry.op.user.id,
+          userId: outcome.entry.userId,
           at: new Date().toISOString(),
         });
-        if (outcome.entry.op.kind === "create_user") created++;
+        if (op.kind === "create_user") created++;
         else createAccountForExistingUser++;
       }
     } catch (error) {
@@ -423,13 +454,26 @@ export async function applyNewPaidPlan(input: {
   return { created, createAccountForExistingUser, held };
 }
 
-export function parsePaidReceipt(text: string, receiptId: string, hash: string, target: string) {
+export function parsePaidReceipt(
+  text: string,
+  receiptId: string,
+  hash: string,
+  target: string,
+  plan: PaidPlan,
+  planHash: string,
+) {
   const events = text
     .trimEnd()
     .split("\n")
     .map((line) => paidJournalEvent.parse(JSON.parse(line)));
   const header = events[0];
-  if (header?.type !== "header" || header.receiptId !== receiptId || header.target !== target)
+  if (
+    header?.type !== "header" ||
+    header.receiptId !== receiptId ||
+    header.target !== target ||
+    header.planHash !== hmacSchema.parse(planHash) ||
+    plan.target !== target
+  )
     throw new Error("paid receipt identity mismatch");
   // Frozen whole-file approval, not a checksum inferred from the mutable input.
   if (bridgeHash(text) !== hmacSchema.parse(hash)) throw new Error("paid receipt hash mismatch");
@@ -438,8 +482,16 @@ export function parsePaidReceipt(text: string, receiptId: string, hash: string, 
   events.slice(1).forEach((event) => {
     if (event.type === "header") throw new Error("repeated paid receipt header");
     if (event.type === "prepared") {
-      if (prepared.has(event.entry.op.user.id)) throw new Error("duplicate prepared paid user");
-      prepared.set(event.entry.op.user.id, event.entry);
+      if (prepared.has(event.entry.userId)) throw new Error("duplicate prepared paid user");
+      const op = plan.ops.find((candidate) => candidate.user.id === event.entry.userId);
+      if (
+        !op ||
+        op.railsUserId !== event.entry.railsUserId ||
+        op.grant.id !== event.entry.grantId ||
+        bridgeHash(canonicalBridge(op)) !== event.entry.opHash
+      )
+        throw new Error("paid journal operation differs from approved plan");
+      prepared.set(event.entry.userId, event.entry);
     } else {
       const entry = prepared.get(event.userId);
       if (!entry || committed.has(event.userId))
@@ -449,39 +501,26 @@ export function parsePaidReceipt(text: string, receiptId: string, hash: string, 
   });
   return {
     header,
-    entries: [...committed.values()],
+    entries: [...committed.values()].map((entry) => {
+      const op = plan.ops.find((candidate) => candidate.user.id === entry.userId);
+      if (!op) throw new Error("paid journal operation missing from plan");
+      return { op, insertedAt: entry.insertedAt };
+    }),
     uncertain: [...prepared.keys()].filter((key) => !committed.has(key)).length,
   };
 }
 
-export const paidAuthAuditSchema = z.strictObject({
-  receiptId: z.uuid(),
-  capturedAt: iso,
-  complete: z.literal(true),
-  authQuiesced: z.literal(true),
-  quiescenceReference: z.string().min(1),
-  users: z.array(
-    z.strictObject({
-      userId: z.string(),
-      from: iso,
-      through: iso,
-      signIns: z.number().int().nonnegative(),
-    }),
-  ),
-});
-export type PaidAuthAudit = z.infer<typeof paidAuthAuditSchema>;
-export type RollbackKept = { userId: string; railsUserId: string; email: string; reason: string };
-const keep = (reason: string) => ({ reason, deleted: false });
+export type RollbackKept = { userId: string; railsUserId: string; reason: string };
+/** Access rollback has no identity-deletion capability, regardless of activity. */
 export async function rollbackNewPaid(input: {
   flag: boolean;
   approval: string | undefined;
   db: BridgeDb;
   writerEnabled: boolean;
   receipt: ReturnType<typeof parsePaidReceipt>;
-  audit: PaidAuthAudit | null;
   journal(event: {
     userId: string;
-    state: "grants-ended" | "user-deleted" | "user-kept";
+    state: "grants-ended" | "user-kept";
     at: string;
   }): Promise<void>;
 }) {
@@ -489,29 +528,25 @@ export async function rollbackNewPaid(input: {
   const kept: RollbackKept[] = [];
   let grantsEnded = 0;
   let grantsAlreadyExpired = 0;
-  let usersDeleted = 0;
   const store = bridgeMysqlStore(input.db, input.writerEnabled);
-  await sequenceBridge(input.receipt.entries, async ({ op, insertedAt }) => {
-    const rollbackScope = {
+  await sequenceBridge(input.receipt.entries, async ({ op }) => {
+    const scope = {
       kind: "add" as const,
       subject: { railsUserId: op.railsUserId, userId: op.user.id, email: op.user.email },
       before: null,
       after: op.grant,
     };
-    // Commit access removal FIRST. A later auth/schema/user-delete failure
-    // must never roll back the already-verified grant expiry.
     const endedGrant = await store.transaction(async (tx) => {
-      const locked = await tx.snapshot([rollbackScope]);
+      const locked = await tx.snapshot([scope]);
       if (
         locked.mappedSourceIds.includes(op.grant.sourceId) ||
         !sameGrant(await tx.read(op.grant.id), op.grant)
       )
         return null;
-      const after = Object.assign({}, op.grant, { expiresAt: new Date().toISOString() });
-      // Explicit receipt-hash-approved revocation seam. NEVER call the
-      // monotonic bridge writer here. The locked receipt after-image must match.
       if (op.grant.expiresAt !== null && Date.parse(op.grant.expiresAt) <= Date.now())
         return op.grant;
+      const after = Object.assign({}, op.grant, { expiresAt: new Date().toISOString() });
+      // Separate, receipt-approved expiry seam. Never the monotonic writer.
       const mutation = z
         .tuple([z.object({ affectedRows: z.union([z.literal(0), z.literal(1)]) }), z.unknown()])
         .parse(
@@ -536,148 +571,25 @@ export async function rollbackNewPaid(input: {
         throw new Error("rollback grant end readback failed");
       return after;
     });
-    if (!endedGrant) {
-      kept.push({
-        userId: op.user.id,
-        railsUserId: op.railsUserId,
-        email: op.user.email,
-        reason: "grant-drift-mapped-or-missing",
-      });
-      await input.journal({ userId: op.user.id, state: "user-kept", at: new Date().toISOString() });
-      return;
-    }
-    if (sameGrant(endedGrant, op.grant)) grantsAlreadyExpired++;
-    else grantsEnded++;
-    await input.journal({
-      userId: op.user.id,
-      state: "grants-ended",
-      at: new Date().toISOString(),
-    });
-    const result = await store.transaction(async (tx) => {
-      const scope = {
-        kind: "add" as const,
-        subject: { railsUserId: op.railsUserId, userId: op.user.id, email: op.user.email },
-        before: null,
-        after: op.grant,
-      };
-      const currentScope = await tx.snapshot([scope]);
-      if (currentScope.mappedSourceIds.includes(op.grant.sourceId))
-        return keep("writer-owned-after-expiry");
-      if (op.kind === "create_account_for_existing_user")
-        return keep("existing_user_and_account_kept");
-      if (!sameGrant(await tx.read(op.grant.id), endedGrant))
-        return keep("grant-drift-after-expiry");
-      const user = await readPaidUser(input.db, op.user.id, true);
-      if (canonicalBridge(user) !== canonicalBridge(op.user)) return keep("user-drift-or-missing");
-      const parsedAudit = paidAuthAuditSchema.safeParse(input.audit);
-      const audit = parsedAudit.success ? parsedAudit.data : null;
-      if (!audit || audit.receiptId !== input.receipt.header.receiptId)
-        return keep("user_kept_no_signin_audit");
-      try {
-        assertBridgeFresh(audit.capturedAt, Date.now(), 60_000);
-      } catch {
-        return keep("auth-audit-stale");
-      }
-      const matches = audit.users.filter((candidate) => candidate.userId === op.user.id);
-      const proof = matches[0];
-      if (
-        matches.length !== 1 ||
-        !proof ||
-        Date.parse(proof.from) > Date.parse(insertedAt) ||
-        Date.parse(proof.through) < Date.parse(audit.capturedAt) ||
-        proof.signIns !== 0
-      )
-        return keep("sign-in-or-audit-coverage");
-      const related = await sequenceBridge(
-        [
-          "egghead_Session",
-          "egghead_Account",
-          "egghead_ResourceProgress",
-          "egghead_OrganizationMembership",
-          "egghead_Purchase",
-          "egghead_MerchantCustomer",
-        ],
-        (table) =>
-          bridgeRows(input.db, `SELECT userId FROM ${table} WHERE userId = ? LIMIT 1 FOR UPDATE`, [
-            op.user.id,
-          ]),
-      );
-      if (related.some((rows) => rows.length)) return keep("related-activity-or-ownership");
-      const otherGrants = await bridgeRows(
-        input.db,
-        "SELECT id FROM egghead_Entitlement WHERE userId = ? AND id <> ? LIMIT 1 FOR UPDATE",
-        [op.user.id, op.grant.id],
-      );
-      if (otherGrants.length) return keep("other-grants");
-      const actions = await bridgeRows(
-        input.db,
-        "SELECT CONSTRAINT_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE() AND (TABLE_NAME IN ('egghead_User', 'egghead_Entitlement') OR REFERENCED_TABLE_NAME IN ('egghead_User', 'egghead_Entitlement')) AND DELETE_RULE IN ('CASCADE', 'SET NULL')",
-      );
-      if (actions.length) return keep("unreviewed-referential-action");
-      const ownership = await bridgeRows(
-        input.db,
-        "SELECT TABLE_NAME AS tableName, COLUMN_NAME AS columnName FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND LEFT(TABLE_NAME, 8) = 'egghead_' AND TABLE_NAME NOT IN ('egghead_User', 'egghead_Entitlement') AND COLUMN_NAME IN ('userId', 'invitedById', 'createdById', 'authorId', 'sourceUserId', 'targetUserId', 'verifiedByUserId', 'personalOrganizationUserId') ORDER BY TABLE_NAME, COLUMN_NAME",
-      );
-      const extra = await sequenceBridge(ownership, (row) => {
-        const table = z
-          .string()
-          .regex(/^egghead_[A-Za-z0-9_]+$/)
-          .parse(row["tableName"]);
-        const column = z
-          .enum([
-            "userId",
-            "invitedById",
-            "createdById",
-            "authorId",
-            "sourceUserId",
-            "targetUserId",
-            "verifiedByUserId",
-            "personalOrganizationUserId",
-          ])
-          .parse(row["columnName"]);
-        return bridgeRows(
-          input.db,
-          `SELECT \`${column}\` FROM \`${table}\` WHERE \`${column}\` = ? LIMIT 1 FOR UPDATE`,
-          [op.user.id],
-        );
-      });
-      if (extra.some((rows) => rows.length)) return keep("other-owned-rows");
-      // Delete only the receipt's now-ended grant before its untouched parent.
-      affectedOne.parse(
-        await input.db.execute("DELETE FROM egghead_Entitlement WHERE id = ? AND userId = ?", [
-          op.grant.id,
-          op.user.id,
-        ]),
-      );
-      affectedOne.parse(
-        await input.db.execute("DELETE FROM egghead_User WHERE id = ?", [op.user.id]),
-      );
-      if ((await readPaidUser(input.db, op.user.id, true)) || (await tx.read(op.grant.id)))
-        throw new Error("rollback delete readback failed");
-      return { reason: "", deleted: true };
-    });
-    if (result.deleted) {
-      usersDeleted++;
+    if (endedGrant) {
+      if (sameGrant(endedGrant, op.grant)) grantsAlreadyExpired++;
+      else grantsEnded++;
       await input.journal({
         userId: op.user.id,
-        state: "user-deleted",
+        state: "grants-ended",
         at: new Date().toISOString(),
       });
-    } else {
-      kept.push({
-        userId: op.user.id,
-        railsUserId: op.railsUserId,
-        email: op.user.email,
-        reason: result.reason,
-      });
-      await input.journal({ userId: op.user.id, state: "user-kept", at: new Date().toISOString() });
     }
+    kept.push({
+      userId: op.user.id,
+      railsUserId: op.railsUserId,
+      reason: !endedGrant
+        ? "grant-drift-mapped-or-missing"
+        : op.kind === "create_account_for_existing_user"
+          ? "existing_user_and_account_kept"
+          : "user_kept_access_rollback",
+    });
+    await input.journal({ userId: op.user.id, state: "user-kept", at: new Date().toISOString() });
   });
-  return {
-    grantsEnded,
-    grantsAlreadyExpired,
-    usersDeleted,
-    kept,
-    uncertain: input.receipt.uncertain,
-  };
+  return { grantsEnded, grantsAlreadyExpired, kept, uncertain: input.receipt.uncertain };
 }
