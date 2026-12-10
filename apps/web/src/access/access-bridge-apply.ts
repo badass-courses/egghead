@@ -109,7 +109,15 @@ export async function applyBridgePlan(input: {
           bridgeBinding(user, scopedRails)
         )
           throw new Error("bridge subject binding drift");
-        if (await bridgeExclusion(user.email, snapshot, inputs)) {
+        if (
+          await bridgeExclusion(
+            user.email,
+            snapshot,
+            inputs,
+            undefined,
+            user.legacyRailsUserId ?? undefined,
+          )
+        ) {
           counts.excluded++;
           return;
         }

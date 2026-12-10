@@ -18,6 +18,7 @@ import { applyBridgePlan, type BridgeStore } from "../apps/web/src/access/access
 import { buildBridgePlan, bridgeMismatch } from "../apps/web/src/access/access-bridge-plan";
 import {
   bridgeTarget,
+  bridgeRows,
   readBridgeSnapshot,
   bridgeMysqlStore,
 } from "../apps/web/src/access/access-bridge-mysql";
@@ -1019,6 +1020,48 @@ await test("physical MySQL grant-only refresh: exclusions, concurrent custody ch
             else process.env[name] = value;
           }
         }
+      },
+    );
+    await t.test(
+      "source-bound returned provenance enables only access; re-arm between plan and locks wins",
+      async () => {
+        const hash = await suppressionHmac("u101@example.test", BRIDGE_KEY);
+        const at = new Date(f.inputs.now).toISOString().slice(0, 23).replace("T", " ");
+        await db.execute(
+          "UPDATE egghead_ErasureSuppression SET liftedAt=?,railsReturnedAt=?,railsReturnedUserId='101',reErasedAt=NULL WHERE hmac=?",
+          [at, at, hash],
+        );
+        f.snapshot = await read();
+        const frozen = await buildBridgePlan(f);
+        assert.equal(
+          frozen.ops.some((op) => op.subject.railsUserId === "101"),
+          true,
+        );
+        await db.execute(
+          "UPDATE egghead_ErasureSuppression SET liftedAt=NULL,railsReturnedAt=NULL,railsReturnedUserId=NULL,reErasedAt=? WHERE hmac=?",
+          [at, hash],
+        );
+        assert.equal((await apply(frozen)).excluded, 1);
+        assert.equal(
+          (await read()).entitlements.some((row) => row.userId === ids.user("101")),
+          false,
+        );
+        await db.execute(
+          "UPDATE egghead_ErasureSuppression SET liftedAt=?,railsReturnedAt=?,railsReturnedUserId='101',reErasedAt=NULL WHERE hmac=?",
+          [at, at, hash],
+        );
+        f.snapshot = await read();
+        const authorized = await buildBridgePlan(f);
+        assert.equal((await apply(authorized)).written, 1);
+        assert.equal(
+          (await read()).entitlements.some((row) => row.userId === ids.user("101")),
+          true,
+        );
+        assert.equal(
+          (await bridgeRows(db, "SELECT hmac FROM egghead_ErasureSuppression WHERE hmac=?", [hash]))
+            .length,
+          1,
+        );
       },
     );
     await t.test("missing suppression table refuses the entire SELECT snapshot", async () => {

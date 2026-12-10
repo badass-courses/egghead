@@ -100,11 +100,28 @@ export async function bridgeExclusion(
     pending: ReadonlySet<string>;
     open: ReadonlySet<string>;
   },
+  railsUserId?: string,
 ): Promise<BridgeBucket | null> {
   if (!normalizeSuppressionEmail(email)) return "unmatched";
   const hmac = await suppressionHmac(email, inputs.key);
-  if (sets ? sets.suppression.has(hmac) : snapshot.suppressionHmacs.includes(hmac))
-    return "excluded-suppressed";
+  if (sets ? sets.suppression.has(hmac) : snapshot.suppressionHmacs.includes(hmac)) {
+    const lifted =
+      railsUserId &&
+      snapshot.accountLifts?.some(
+        (row) =>
+          row.hmac === hmac &&
+          row.railsReturnedUserId === railsUserId &&
+          Number.isFinite(Date.parse(row.liftedAt)) &&
+          Date.parse(row.liftedAt) <= inputs.now &&
+          Number.isFinite(Date.parse(row.railsReturnedAt)) &&
+          Date.parse(row.railsReturnedAt) <= inputs.now &&
+          (row.reErasedAt === null ||
+            (Number.isFinite(Date.parse(row.reErasedAt)) &&
+              Date.parse(row.reErasedAt) < Date.parse(row.liftedAt) &&
+              Date.parse(row.reErasedAt) < Date.parse(row.railsReturnedAt))),
+      );
+    if (!lifted) return "excluded-suppressed";
+  }
   if (sets ? sets.pending.has(hmac) : inputs.pending.hmacs.includes(hmac))
     return "excluded-pending";
   if (sets ? sets.open.has(hmac) : inputs.open.hmacs.includes(hmac)) return "excluded-open";
@@ -220,11 +237,16 @@ export async function analyzeBridge(
     pending: new Set(inputs.pending.hmacs),
     open: new Set(inputs.open.hmacs),
   };
+  const identityByEmail = indexBridgeRows(snapshot.users, (user) =>
+    normalizeSuppressionEmail(user.email),
+  );
   const exclusions = new Map(
-    await sequenceBridge(
-      emails,
-      async (email) => [email, await bridgeExclusion(email, snapshot, inputs, sets)] as const,
-    ),
+    await sequenceBridge(emails, async (email) => {
+      const bindings = identityByEmail.get(normalizeSuppressionEmail(email)) ?? [];
+      const source =
+        bindings.length === 1 ? (bindings[0]?.legacyRailsUserId ?? undefined) : undefined;
+      return [email, await bridgeExclusion(email, snapshot, inputs, sets, source)] as const;
+    }),
   );
   const counts = emptyBridgeCounts();
   const held: BridgeHeld[] = [];

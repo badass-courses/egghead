@@ -45,6 +45,35 @@ const grantColumns =
 // Same canonical positive decimal string as the grant writer's map boundary.
 // Never trim, lowercase, parseInt or otherwise repair an ownership identifier.
 const mappedSourceId = z.string().regex(/^[1-9]\d*$/);
+const suppressionColumns = "hmac, liftedAt, railsReturnedAt, railsReturnedUserId, reErasedAt";
+const suppressionState = z.object({
+  hmac: hmacSchema,
+  liftedAt: date,
+  railsReturnedAt: date,
+  reErasedAt: date,
+  railsReturnedUserId: z
+    .string()
+    .regex(/^[1-9]\d*$/)
+    .nullable(),
+});
+function accountLifts(states: Record<string, unknown>[]) {
+  return z
+    .array(suppressionState)
+    .parse(states)
+    .flatMap((row) =>
+      row.liftedAt !== null && row.railsReturnedAt !== null && row.railsReturnedUserId !== null
+        ? [
+            {
+              hmac: row.hmac,
+              liftedAt: row.liftedAt,
+              railsReturnedAt: row.railsReturnedAt,
+              railsReturnedUserId: row.railsReturnedUserId,
+              reErasedAt: row.reErasedAt,
+            },
+          ]
+        : [],
+    );
+}
 const userColumns = "id, email, legacyRailsUserId";
 const membershipColumns = "id, organizationId, userId, role, fields";
 const tables = {
@@ -76,10 +105,11 @@ export async function readBridgeSnapshot(
   writerEnabled: boolean,
 ): Promise<BridgeSnapshot> {
   // Fixed SELECTs only. Caller supplies a read-only transaction for a coherent plan/alarm.
-  const suppression = await pages(db, tables.suppression, "hmac", "hmac");
+  const suppression = await pages(db, tables.suppression, suppressionColumns, "hmac");
   const mappings = await pages(db, tables.map, "sourceId", "sourceId");
   return {
     suppressionHmacs: suppression.map((row) => hmacSchema.parse(row["hmac"])),
+    accountLifts: accountLifts(suppression),
     mappedSourceIds: mappings.map((row) => mappedSourceId.parse(row["sourceId"])),
     writerEnabled,
     users: z.array(bridgeUserSchema).parse(await pages(db, tables.users, userColumns)),
@@ -168,7 +198,7 @@ export function bridgeMysqlStore(db: BridgeDb, writerEnabled: boolean): BridgeSt
             // range locks so a source cannot transfer to the Stripe writer mid-batch.
             const suppression = await bridgeRows(
               db,
-              "SELECT /*vt+ QUERY_TIMEOUT_MS=5000 */ hmac FROM egghead_ErasureSuppression ORDER BY hmac FOR UPDATE",
+              `SELECT /*vt+ QUERY_TIMEOUT_MS=5000 */ ${suppressionColumns} FROM egghead_ErasureSuppression ORDER BY hmac FOR UPDATE`,
             );
             const mapping = await bridgeRows(
               db,
@@ -180,6 +210,7 @@ export function bridgeMysqlStore(db: BridgeDb, writerEnabled: boolean): BridgeSt
               memberships,
               organizationIds: organizations.map((row) => z.string().parse(row["id"])),
               suppressionHmacs: suppression.map((row) => hmacSchema.parse(row["hmac"])),
+              accountLifts: accountLifts(suppression),
               mappedSourceIds: mapping.map((row) => mappedSourceId.parse(row["sourceId"])),
               writerEnabled,
             };
