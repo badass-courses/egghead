@@ -8,6 +8,7 @@ import {
   hmacSchema,
   type BridgeGrant,
   type BridgeSnapshot,
+  bridgeLaterBoundary,
 } from "./access-bridge-model";
 import type { BridgeStore } from "./access-bridge-apply";
 
@@ -41,6 +42,9 @@ export async function bridgeRows(
 }
 const grantColumns =
   "id, entitlementType, userId, organizationId, organizationMembershipId, sourceType, sourceId, metadata, expiresAt, deletedAt";
+// Same canonical positive decimal string as the grant writer's map boundary.
+// Never trim, lowercase, parseInt or otherwise repair an ownership identifier.
+const mappedSourceId = z.string().regex(/^[1-9]\d*$/);
 const userColumns = "id, email, legacyRailsUserId";
 const membershipColumns = "id, organizationId, userId, role, fields";
 const tables = {
@@ -76,7 +80,7 @@ export async function readBridgeSnapshot(
   const mappings = await pages(db, tables.map, "sourceId", "sourceId");
   return {
     suppressionHmacs: suppression.map((row) => hmacSchema.parse(row["hmac"])),
-    mappedSourceIds: mappings.map((row) => z.string().parse(row["sourceId"])),
+    mappedSourceIds: mappings.map((row) => mappedSourceId.parse(row["sourceId"])),
     writerEnabled,
     users: z.array(bridgeUserSchema).parse(await pages(db, tables.users, userColumns)),
     entitlements: z.array(dbGrant).parse(await pages(db, tables.entitlements, grantColumns)),
@@ -146,16 +150,18 @@ export function bridgeMysqlStore(db: BridgeDb, writerEnabled: boolean): BridgeSt
             const users = z
               .array(bridgeUserSchema)
               .parse(await selectIds(db, tables.users, userColumns, userIds));
-            const entitlements = z
-              .array(dbGrant)
-              .parse(
-                await selectIds(
-                  db,
-                  tables.entitlements,
-                  grantColumns,
-                  ops.map((op) => op.after.id).toSorted(),
-                ),
-              );
+            const grantIds = ops.map((op) => op.after.id).toSorted();
+            // Read/lock the roster's actual seats too, not merely the row this
+            // batch proposes to extend. Shared reach depends on every peer.
+            const entitlementRows =
+              grantIds.length || orgs.length || userIds.length
+                ? await bridgeRows(
+                    db,
+                    `SELECT /*vt+ QUERY_TIMEOUT_MS=5000 */ ${grantColumns} FROM egghead_Entitlement WHERE id IN (${grantIds.length ? grantIds.map(() => "?").join(",") : "NULL"}) OR organizationId IN (${orgs.length ? orgs.map(() => "?").join(",") : "NULL"}) OR userId IN (${userIds.length ? userIds.map(() => "?").join(",") : "NULL"}) ORDER BY id FOR UPDATE`,
+                    [...grantIds, ...orgs, ...userIds],
+                  )
+                : [];
+            const entitlements = z.array(dbGrant).parse(entitlementRows);
             const organizations = await selectIds(db, tables.organizations, "id", orgs);
             // Current locking reads. Empty/missing tables and every SQL error fail closed.
             // Deliberately all suppression rows, including lifted entries, plus map
@@ -174,7 +180,7 @@ export function bridgeMysqlStore(db: BridgeDb, writerEnabled: boolean): BridgeSt
               memberships,
               organizationIds: organizations.map((row) => z.string().parse(row["id"])),
               suppressionHmacs: suppression.map((row) => hmacSchema.parse(row["hmac"])),
-              mappedSourceIds: mapping.map((row) => z.string().parse(row["sourceId"])),
+              mappedSourceIds: mapping.map((row) => mappedSourceId.parse(row["sourceId"])),
               writerEnabled,
             };
           },
@@ -184,6 +190,8 @@ export function bridgeMysqlStore(db: BridgeDb, writerEnabled: boolean): BridgeSt
             if (!row.userId || row.userId !== op.subject.userId || row.deletedAt !== null)
               throw new Error("bridge cannot write non-subject or deleted grant");
             if (op.kind === "add") {
+              if (row.organizationId !== null)
+                throw new Error("bridge cannot insert an organization-scoped grant");
               changed.parse(
                 await db.execute(
                   "INSERT INTO egghead_Entitlement (id, entitlementType, userId, organizationId, organizationMembershipId, sourceType, sourceId, metadata, expiresAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -200,21 +208,39 @@ export function bridgeMysqlStore(db: BridgeDb, writerEnabled: boolean): BridgeSt
                   ],
                 ),
               );
-            } else {
-              changed.parse(
+              return "written";
+            }
+            const before = op.before;
+            if (!before || !bridgeLaterBoundary(before, row) || row.expiresAt === null)
+              return "held";
+            const expiry = row.expiresAt.slice(0, 23).replace("T", " ");
+            const mutation = z
+              .tuple([
+                z.object({ affectedRows: z.union([z.literal(0), z.literal(1)]) }),
+                z.unknown(),
+              ])
+              .parse(
                 await db.execute(
-                  "UPDATE egghead_Entitlement SET expiresAt = ?, updatedAt = UTC_TIMESTAMP(3) WHERE id = ? AND BINARY id = ? AND BINARY userId = ? AND BINARY sourceType = ? AND BINARY sourceId = ? AND deletedAt IS NULL",
+                  "UPDATE egghead_Entitlement SET expiresAt = ?, updatedAt = UTC_TIMESTAMP(3) WHERE id = ? AND expiresAt IS NOT NULL AND expiresAt < ? AND expiresAt <=> ? AND BINARY id = BINARY ? AND BINARY userId <=> BINARY ? AND BINARY organizationId <=> BINARY ? AND BINARY organizationMembershipId <=> BINARY ? AND BINARY sourceType = BINARY ? AND BINARY sourceId = BINARY ? AND BINARY entitlementType = BINARY ? AND metadata <=> CAST(? AS JSON) AND deletedAt IS NULL",
                   [
-                    row.expiresAt === null ? null : row.expiresAt.slice(0, 23).replace("T", " "),
+                    expiry,
                     row.id,
-                    row.id,
-                    row.userId,
-                    row.sourceType,
-                    row.sourceId,
+                    expiry,
+                    before.expiresAt === null
+                      ? null
+                      : before.expiresAt.slice(0, 23).replace("T", " "),
+                    before.id,
+                    before.userId,
+                    before.organizationId,
+                    before.organizationMembershipId,
+                    before.sourceType,
+                    before.sourceId,
+                    before.entitlementType,
+                    JSON.stringify(before.metadata),
                   ],
                 ),
               );
-            }
+            return mutation[0].affectedRows === 1 ? "written" : "held";
           },
         });
         await db.commit();

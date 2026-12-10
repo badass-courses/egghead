@@ -4,7 +4,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import mysql from "mysql2/promise";
-import { mkdtemp, writeFile, readFile } from "node:fs/promises";
+import { mkdtemp, writeFile, readFile, mkdir } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
+import { z } from "zod";
 import { resolve } from "node:path";
 import { runAccessBridge } from "./access-bridge";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
@@ -17,7 +21,8 @@ import {
   readBridgeSnapshot,
   bridgeMysqlStore,
 } from "../apps/web/src/access/access-bridge-mysql";
-import { sequenceBridge } from "../apps/web/src/access/access-bridge-model";
+import { sequenceBridge, parseBridgePlan } from "../apps/web/src/access/access-bridge-model";
+const exec = promisify(execFile);
 
 const raw = process.env["ACCESS_BRIDGE_MYSQL_URL"];
 if (!raw)
@@ -163,7 +168,7 @@ await test("physical MySQL grant-only refresh: exclusions, concurrent custody ch
         await db.execute("SET SESSION TRANSACTION READ WRITE");
         await db.execute(
           "UPDATE egghead_Entitlement SET expiresAt = '2026-11-20 12:00:00' WHERE userId = ?",
-          [ids.user("104")],
+          [ids.user("105")],
         );
         f.snapshot = await read();
         const p = await buildBridgePlan(f);
@@ -183,7 +188,7 @@ await test("physical MySQL grant-only refresh: exclusions, concurrent custody ch
         await assert.rejects(apply(p, failing), /post-write/);
         f.snapshot = await read();
         assert.equal(
-          f.snapshot.entitlements.find((row) => row.userId === ids.user("104"))?.expiresAt,
+          f.snapshot.entitlements.find((row) => row.userId === ids.user("105"))?.expiresAt,
           "2026-11-20T12:00:00.000Z",
         );
         await apply(p);
@@ -214,6 +219,66 @@ await test("physical MySQL grant-only refresh: exclusions, concurrent custody ch
       },
     );
     await t.test(
+      "SQL and planner both refuse shortening and NULL replacement; SQL also pins org and membership scope",
+      async () => {
+        const seatId = ids.seatEntitlement("9001", "8005");
+        await db.execute(
+          "UPDATE egghead_Entitlement SET expiresAt = '2026-11-20 12:00:00' WHERE id = ?",
+          [seatId],
+        );
+        f.snapshot = await read();
+        const plan = await buildBridgePlan(f);
+        const op = plan.ops.find((row) => row.after.id === seatId);
+        assert.ok(op?.before);
+        await db.execute("UPDATE egghead_Entitlement SET expiresAt = NULL WHERE id = ?", [seatId]);
+        f.snapshot = await read();
+        assert.equal((await buildBridgePlan(f)).counts["would-shorten-or-end"], 1);
+        assert.equal(await store.transaction((tx) => tx.write(op)), "held");
+        assert.equal((await read()).entitlements.find((row) => row.id === seatId)?.expiresAt, null);
+        await db.execute(
+          "UPDATE egghead_Entitlement SET expiresAt = '2027-01-01 00:00:00' WHERE id = ?",
+          [seatId],
+        );
+        f.snapshot = await read();
+        assert.equal((await buildBridgePlan(f)).counts["would-shorten-or-end"], 1);
+        assert.equal(await store.transaction((tx) => tx.write(op)), "held");
+        assert.equal(
+          (await read()).entitlements.find((row) => row.id === seatId)?.expiresAt,
+          "2027-01-01T00:00:00.000Z",
+        );
+        await db.execute(
+          "UPDATE egghead_Entitlement SET expiresAt = '2026-11-20 12:00:00', organizationId = ? WHERE id = ?",
+          [ids.org("7001"), seatId],
+        );
+        assert.equal(await store.transaction((tx) => tx.write(op)), "held");
+        await db.execute(
+          "UPDATE egghead_Entitlement SET organizationId = NULL, organizationMembershipId = NULL WHERE id = ?",
+          [seatId],
+        );
+        assert.equal(await store.transaction((tx) => tx.write(op)), "held");
+        await db.execute(
+          "UPDATE egghead_Entitlement SET organizationMembershipId = ? WHERE id = ?",
+          [ids.membership("8005"), seatId],
+        );
+        assert.equal(await store.transaction((tx) => tx.write(op)), "written");
+        await db.execute(
+          "UPDATE egghead_Entitlement SET expiresAt = '2026-11-20 12:00:00' WHERE userId = ?",
+          [ids.user("104")],
+        );
+        f.snapshot = await read();
+        const openEnded = await buildBridgePlan(f);
+        assert.equal(openEnded.counts.would_become_open_ended, 1);
+        assert.equal(
+          openEnded.held.find((row) => row.userId === ids.user("104"))?.reason,
+          "would_become_open_ended",
+        );
+        // Restore only this test's synthetic permanent grant; not a bridge write.
+        await db.execute("UPDATE egghead_Entitlement SET expiresAt = NULL WHERE userId = ?", [
+          ids.user("104"),
+        ]);
+      },
+    );
+    await t.test(
       "existing shared seats retain organization scope, but a new nonpaying flagged peer holds the frozen update",
       async () => {
         const seat = ids.seatEntitlement("9001", "8005");
@@ -238,7 +303,7 @@ await test("physical MySQL grant-only refresh: exclusions, concurrent custody ch
             }),
           ],
         );
-        await assert.rejects(apply(p), /authorized/);
+        assert.equal((await apply(p)).heldCount, 1);
         f.snapshot = await read();
         assert.equal((await buildBridgePlan(f)).counts.ambiguous, 1);
         assert.ok((await bridgeMismatch(f)).sharedReach > 0);
@@ -280,6 +345,164 @@ await test("physical MySQL grant-only refresh: exclusions, concurrent custody ch
           "2026-11-20T12:00:00.000Z",
         );
         assert.equal((await buildBridgePlan(f)).mappedExpiringWriterOff, 1);
+      },
+    );
+    await t.test(
+      "shared-org apply rechecks a paying peer's fresh exclusion and locked seat, not the plan verdict",
+      async () => {
+        const originalRails = f.rails;
+        const originalOpen = structuredClone(f.inputs.open);
+        const subscription = f.rails.subscriptions[0];
+        assert.ok(subscription);
+        const memberId = ids.membership("8004");
+        const peerSeat = ids.seatEntitlement("9001", "8004");
+        try {
+          // This case exercises bridge ownership; restore the preceding
+          // mapping-race fixture after its assertions finish.
+          await db.execute("DELETE FROM GrantSubscriptionMap WHERE sourceId = '9001'");
+          f.rails = Object.assign({}, f.rails, {
+            subscriptions: [
+              Object.assign({}, subscription, {
+                members: [
+                  ...subscription.members,
+                  {
+                    railsAccountUserId: "8004",
+                    railsUserId: "104",
+                    hasMemberRole: true,
+                    hasOwnerRole: false,
+                    createdAt: null,
+                  },
+                ],
+              }),
+            ],
+          });
+          await db.execute(
+            "INSERT INTO egghead_OrganizationMembership (id, organizationId, userId, invitedById, role, fields) VALUES (?, ?, ?, ?, 'member', ?)",
+            [
+              memberId,
+              ids.org("7001"),
+              ids.user("104"),
+              ids.user("104"),
+              JSON.stringify({
+                legacyRailsUserId: "104",
+                legacyRailsAccountId: "7001",
+                hasAccountMemberRole: true,
+              }),
+            ],
+          );
+          f.snapshot = await read();
+          await apply(await buildBridgePlan(f));
+          await db.execute(
+            "UPDATE egghead_Entitlement SET expiresAt = '2026-11-20 12:00:00', organizationId = ? WHERE id = ?",
+            [ids.org("7001"), ids.seatEntitlement("9001", "8005")],
+          );
+          f.snapshot = await read();
+          const plan = await buildBridgePlan(f);
+          assert.equal(plan.counts.extend, 1);
+          f.inputs.open.hmacs.push(await suppressionHmac("u104@example.test", BRIDGE_KEY));
+          const excluded = await apply(plan);
+          assert.equal(excluded.written, 0);
+          assert.equal(excluded.heldCount, 1);
+          f.inputs.open = structuredClone(originalOpen);
+          await db.execute(
+            "UPDATE egghead_Entitlement SET deletedAt = UTC_TIMESTAMP(3) WHERE id = ?",
+            [peerSeat],
+          );
+          const changedSeat = await apply(plan);
+          assert.equal(changedSeat.written, 0);
+          assert.equal(changedSeat.heldCount, 1);
+          assert.equal(
+            (await read()).entitlements.find(
+              (row) => row.id === ids.seatEntitlement("9001", "8005"),
+            )?.expiresAt,
+            "2026-11-20T12:00:00.000Z",
+          );
+          await db.execute("UPDATE egghead_Entitlement SET deletedAt = NULL WHERE id = ?", [
+            peerSeat,
+          ]);
+          assert.equal((await apply(plan)).written, 1);
+        } finally {
+          f.rails = originalRails;
+          f.inputs.open = originalOpen;
+          await db.execute("DELETE FROM egghead_Entitlement WHERE id = ?", [peerSeat]);
+          await db.execute("DELETE FROM egghead_OrganizationMembership WHERE id = ?", [memberId]);
+          await db.execute("UPDATE egghead_Entitlement SET organizationId = NULL WHERE id = ?", [
+            ids.seatEntitlement("9001", "8005"),
+          ]);
+          await db.execute(
+            "INSERT INTO GrantSubscriptionMap VALUES ('sub_synthetic_bridge', '9001')",
+          );
+        }
+      },
+    );
+    await t.test(
+      "a new pre-COMMIT open erasure rolls back the physical batch; a deletion between batches preserves the first commit",
+      async () => {
+        await db.execute("DELETE FROM egghead_Entitlement WHERE userId = ?", [ids.user("104")]);
+        f.snapshot = await read();
+        const plan = await buildBridgePlan(f);
+        const hmac = await suppressionHmac("u104@example.test", BRIDGE_KEY);
+        const changing: BridgeStore = {
+          transaction: (work) =>
+            store.transaction((tx) =>
+              work({
+                ...tx,
+                write: async (op) => {
+                  const result = await tx.write(op);
+                  f.inputs.open.hmacs.push(hmac);
+                  return result;
+                },
+              }),
+            ),
+        };
+        await assert.rejects(apply(plan, changing), /before commit/);
+        assert.equal(
+          (await read()).entitlements.some((row) => row.userId === ids.user("104")),
+          false,
+        );
+        f.inputs.open.hmacs = [];
+        await apply(plan);
+        await db.execute("DELETE FROM egghead_Entitlement WHERE userId IN (?, ?)", [
+          ids.user("102"),
+          ids.user("103"),
+        ]);
+        f.snapshot = await read();
+        const race = await buildBridgePlan(f);
+        assert.equal(race.ops.length, 2);
+        const second = race.ops[1];
+        assert.ok(second);
+        let commits = 0;
+        const interleaved: BridgeStore = {
+          transaction: async (work) => {
+            const value = await store.transaction(work);
+            commits++;
+            if (commits === 1)
+              f.inputs.pending.hmacs.push(await suppressionHmac(second.subject.email, BRIDGE_KEY));
+            return value;
+          },
+        };
+        const result = await applyBridgePlan({
+          plan: race,
+          rails: f.rails,
+          target: f.target,
+          store: interleaved,
+          loadInputs: async () => f.inputs,
+          apply: true,
+          batchSize: 1,
+        });
+        assert.equal(result.written, 1);
+        assert.equal(result.excluded, 1);
+        const after = await read();
+        assert.equal(
+          after.entitlements.some((row) => row.id === race.ops[0]?.after.id),
+          true,
+        );
+        assert.equal(
+          after.entitlements.some((row) => row.id === second.after.id),
+          false,
+        );
+        f.inputs.pending.hmacs = [];
+        await apply(race);
       },
     );
     await t.test(
@@ -347,6 +570,7 @@ await test("physical MySQL grant-only refresh: exclusions, concurrent custody ch
         );
         Object.assign(process.env, environment);
         try {
+          await db.execute("DELETE FROM egghead_Entitlement WHERE userId = ?", [ids.user("104")]);
           const base = [
             "--export",
             resolve(directory, "rails.jsonl"),
@@ -370,6 +594,8 @@ await test("physical MySQL grant-only refresh: exclusions, concurrent custody ch
               ...base,
               "--held",
               resolve(directory, "plan-held.json"),
+              "--would-shorten-or-end",
+              resolve(directory, "plan-would.json"),
               "--receipt",
               resolve(directory, "plan-receipt.json"),
             ],
@@ -392,13 +618,16 @@ await test("physical MySQL grant-only refresh: exclusions, concurrent custody ch
               reader,
               "--held",
               resolve(directory, "apply-held.json"),
+              "--would-shorten-or-end",
+              resolve(directory, "apply-would.json"),
               "--receipt",
               resolve(directory, "apply-receipt.json"),
             ],
             notify,
           );
           assert.ok("applied" in applyResult);
-          assert.equal(applyResult.applied?.written, 0);
+          assert.equal(planResult.counts.add, 1);
+          assert.equal(applyResult.applied?.written, 1);
           assert.equal(applyResult.mismatch?.alarm, false);
           const readback = await runAccessBridge(
             [
@@ -409,6 +638,8 @@ await test("physical MySQL grant-only refresh: exclusions, concurrent custody ch
               hash,
               "--held",
               resolve(directory, "readback-held.json"),
+              "--would-shorten-or-end",
+              resolve(directory, "readback-would.json"),
               "--receipt",
               resolve(directory, "readback-receipt.json"),
             ],
@@ -426,6 +657,264 @@ await test("physical MySQL grant-only refresh: exclusions, concurrent custody ch
           assert.equal(receipt.includes("sub_synthetic_suffix"), false);
           assert.equal(applyResult.railsRepeatableReadAt, asOf);
           assert.deepEqual(alarms, [false, false]);
+
+          // Exercise the actual executable and capture BOTH real output streams.
+          // A fake Rat King is first in PATH, so no test can send outward mail.
+          const marker = "PRIVATE_LEAK_MARKER_customer@example.test";
+          const bin = resolve(directory, "bin");
+          await mkdir(bin);
+          await writeFile(
+            resolve(bin, "ratking"),
+            `#!/usr/bin/env node\nconsole.error(${JSON.stringify(marker)}); process.exit(9);\n`,
+            { mode: 0o700 },
+          );
+          const executable = fileURLToPath(import.meta.resolve("tsx/cli"));
+          const childEnv = {
+            ...process.env,
+            ...environment,
+            PATH: `${bin}:${process.env["PATH"] ?? ""}`,
+          };
+          const capture = async (args: string[], env: NodeJS.ProcessEnv = childEnv) => {
+            try {
+              const result = await exec(
+                process.execPath,
+                [
+                  executable,
+                  "--tsconfig",
+                  "apps/web/tsconfig.json",
+                  "scripts/access-bridge.ts",
+                  ...args,
+                ],
+                { env, timeout: 30_000, maxBuffer: 65536 },
+              );
+              return { code: 0, ...result };
+            } catch (error) {
+              return z
+                .object({ code: z.number(), stdout: z.string(), stderr: z.string() })
+                .parse(error);
+            }
+          };
+          const noLeak = (result: { stdout: string; stderr: string }) => {
+            const output = result.stdout + result.stderr;
+            [
+              marker,
+              BRIDGE_KEY,
+              "sub_synthetic_suffix_ABC123",
+              "u104@example.test",
+              ids.user("104"),
+            ].forEach((privateValue) => assert.equal(output.includes(privateValue), false));
+          };
+          const refused = (result: { code: number; stdout: string; stderr: string }) => {
+            noLeak(result);
+            assert.equal(result.code, 1);
+            assert.equal(result.stdout, "");
+            assert.match(result.stderr, /earlier batches may have committed/);
+            assert.match(result.stderr, /readback/);
+          };
+          const outputs = (name: string) => [
+            "--held",
+            resolve(directory, `${name}-held.json`),
+            "--would-shorten-or-end",
+            resolve(directory, `${name}-would.json`),
+            "--receipt",
+            resolve(directory, `${name}-receipt.json`),
+          ];
+          const executablePlan = resolve(directory, "executable-plan.json");
+          const cliBase = [...base.slice(0, -2), "--plan", executablePlan];
+          await db.execute("DELETE FROM egghead_Entitlement WHERE userId = ?", [ids.user("104")]);
+          const planned = await capture([...cliBase, ...outputs("executable-plan")]);
+          noLeak(planned);
+          assert.equal(planned.code, 0);
+          const approved = z
+            .object({ hash: z.string(), counts: z.object({ add: z.literal(1) }) })
+            .parse(JSON.parse(planned.stdout));
+          const applyArgs = [...cliBase, "--command", "apply", "--apply"];
+          refused(
+            await capture([
+              ...applyArgs,
+              "--hash",
+              "0".repeat(64),
+              "--pending-reader",
+              reader,
+              ...outputs("wrong-hash"),
+            ]),
+          );
+          refused(
+            await capture([...applyArgs, "--pending-reader", reader, ...outputs("missing-hash")]),
+          );
+          assert.equal(
+            (await read()).entitlements.some((row) => row.userId === ids.user("104")),
+            false,
+          );
+          const brokenExport = resolve(directory, "bad-export.jsonl");
+          await writeFile(brokenExport, JSON.stringify({ email: marker }), { mode: 0o600 });
+          refused(
+            await capture([
+              ...cliBase.map((arg) =>
+                arg === resolve(directory, "rails.jsonl") ? brokenExport : arg,
+              ),
+              ...outputs("bad-input"),
+            ]),
+          );
+          const denied = new URL(raw);
+          denied.username = "PRIVATE_LEAK_MARKER";
+          denied.password = marker;
+          refused(
+            await capture([...cliBase, ...outputs("driver-error")], {
+              ...childEnv,
+              ACCESS_BRIDGE_DATABASE_URL: denied.toString(),
+              ACCESS_BRIDGE_READER_USERNAME: denied.username,
+            }),
+          );
+          type ReaderScenario =
+            | { kind: "steady" }
+            | { kind: "fail"; at: number }
+            | { kind: "race"; at: number; hmac: string };
+          const makeReader = async (name: string, scenario: ReaderScenario) => {
+            const counter = resolve(directory, `${name}-counter`);
+            const path = resolve(directory, name);
+            const program = `#!/usr/bin/env node\nimport fs from 'node:fs';\nconst counter = ${JSON.stringify(counter)}; const rule = ${JSON.stringify(scenario)}; const n = fs.existsSync(counter) ? Number(fs.readFileSync(counter, 'utf8')) + 1 : 1; fs.writeFileSync(counter, String(n), { mode: 0o600 }); if (rule.kind === 'fail' && n === rule.at) { console.error(${JSON.stringify(marker)}); process.exit(1); } const frame = ${JSON.stringify(f.inputs.pending)}; frame.generatedAt = new Date().toISOString(); if (rule.kind === 'race' && n >= rule.at) frame.hmacs.push(rule.hmac); console.log(JSON.stringify(frame));\n`;
+            await writeFile(path, program, { mode: 0o700 });
+            return { path, counter };
+          };
+          const initialFailure = await makeReader("initial-failing-reader.mjs", {
+            kind: "fail",
+            at: 1,
+          });
+          refused(
+            await capture([
+              ...applyArgs,
+              "--hash",
+              approved.hash,
+              "--pending-reader",
+              initialFailure.path,
+              ...outputs("reader-failure"),
+            ]),
+          );
+          const commitFailure = await makeReader("commit-failing-reader.mjs", {
+            kind: "fail",
+            at: 4,
+          });
+          refused(
+            await capture([
+              ...applyArgs,
+              "--hash",
+              approved.hash,
+              "--pending-reader",
+              commitFailure.path,
+              ...outputs("commit-reader-failure"),
+            ]),
+          );
+          assert.equal(await readFile(commitFailure.counter, "utf8"), "4");
+          assert.equal(
+            (await read()).entitlements.some((row) => row.userId === ids.user("104")),
+            false,
+          );
+          const steady = await makeReader("steady-reader.mjs", { kind: "steady" });
+          const written = await capture([
+            ...applyArgs,
+            "--hash",
+            approved.hash,
+            "--pending-reader",
+            steady.path,
+            "--batch-size",
+            "1",
+            ...outputs("executable-apply"),
+          ]);
+          noLeak(written);
+          assert.equal(written.code, 0);
+          assert.equal(
+            z
+              .object({ applied: z.object({ written: z.number() }) })
+              .parse(JSON.parse(written.stdout)).applied.written,
+            1,
+          );
+          assert.equal(await readFile(steady.counter, "utf8"), "5");
+
+          // Two real batches: the second subject becomes pending only after
+          // the first batch has committed. The first remains, the second skips.
+          await db.execute("DELETE FROM egghead_Entitlement WHERE userId IN (?, ?)", [
+            ids.user("102"),
+            ids.user("103"),
+          ]);
+          const racePlanPath = resolve(directory, "executable-race-plan.json");
+          const raceBase = cliBase.map((arg) => (arg === executablePlan ? racePlanPath : arg));
+          const racePlanning = await capture([...raceBase, ...outputs("race-plan")]);
+          noLeak(racePlanning);
+          assert.equal(racePlanning.code, 0);
+          const raceHash = z
+            .object({ hash: z.string() })
+            .parse(JSON.parse(racePlanning.stdout)).hash;
+          const racePlan = parseBridgePlan(await readFile(racePlanPath, "utf8"), raceHash);
+          assert.equal(racePlan.ops.length, 2);
+          const second = racePlan.ops[1];
+          assert.ok(second);
+          const raceReader = await makeReader("racing-reader.mjs", {
+            kind: "race",
+            at: 5,
+            hmac: await suppressionHmac(second.subject.email, BRIDGE_KEY),
+          });
+          const raced = await capture([
+            ...raceBase,
+            "--command",
+            "apply",
+            "--apply",
+            "--hash",
+            raceHash,
+            "--pending-reader",
+            raceReader.path,
+            "--batch-size",
+            "1",
+            ...outputs("race-apply"),
+          ]);
+          noLeak(raced);
+          assert.equal(raced.code, 0);
+          const raceCounts = z
+            .object({ applied: z.object({ written: z.number(), excluded: z.number() }) })
+            .parse(JSON.parse(raced.stdout));
+          assert.equal(raceCounts.applied.written, 1);
+          assert.equal(raceCounts.applied.excluded, 1);
+          assert.equal(await readFile(raceReader.counter, "utf8"), "7");
+          const racedRows = await read();
+          assert.equal(
+            racedRows.entitlements.some((row) => row.id === racePlan.ops[0]?.after.id),
+            true,
+          );
+          assert.equal(
+            racedRows.entitlements.some((row) => row.id === second.after.id),
+            false,
+          );
+          const completed = await capture([
+            ...raceBase,
+            "--command",
+            "apply",
+            "--apply",
+            "--hash",
+            raceHash,
+            "--pending-reader",
+            reader,
+            ...outputs("race-completion"),
+          ]);
+          noLeak(completed);
+          assert.equal(completed.code, 0);
+
+          // Transport stderr may contain customer-shaped data; none escapes.
+          const suppressed = await suppressionHmac("u104@example.test", BRIDGE_KEY);
+          await db.execute(
+            "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt) VALUES (?, 'synthetic-leak-test', UTC_TIMESTAMP(3))",
+            [suppressed],
+          );
+          refused(
+            await capture([
+              ...cliBase,
+              "--command",
+              "readback",
+              "--hash",
+              approved.hash,
+              ...outputs("ratking-failure"),
+            ]),
+          );
+          await db.execute("DELETE FROM egghead_ErasureSuppression WHERE hmac = ?", [suppressed]);
         } finally {
           for (const [name, value] of Object.entries(previous)) {
             if (value === undefined) delete process.env[name];

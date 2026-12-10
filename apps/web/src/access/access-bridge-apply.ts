@@ -8,6 +8,7 @@ import {
   type BridgeOp,
   type BridgePlan,
   type BridgeSnapshot,
+  type BridgeHeld,
 } from "./access-bridge-model";
 import {
   bridgeBinding,
@@ -17,11 +18,12 @@ import {
   validateBridgeInputs,
 } from "./access-bridge-plan";
 import type { RailsAccessExport } from "./rails-access-delta";
+import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
 
 export interface BridgeTransaction {
   /** Current locking read of subjects, relevant grants, memberships, suppression and writer map. */
   snapshot(ops: readonly BridgeOp[]): Promise<BridgeSnapshot>;
-  write(op: BridgeOp): Promise<void>;
+  write(op: BridgeOp): Promise<"written" | "held">;
   read(id: string): Promise<BridgeGrant | null>;
 }
 export interface BridgeStore {
@@ -38,7 +40,7 @@ export async function applyBridgePlan(input: {
   rails: RailsAccessExport;
   target: string;
   store: BridgeStore;
-  /** Called for EACH batch before opening its DB transaction. Never uses plan-time custody sets. */
+  /** Called before each transaction AND immediately before its COMMIT. Never uses plan-time custody sets. */
   loadInputs(): Promise<BridgeInputs>;
   batchSize?: number;
   apply?: boolean;
@@ -46,9 +48,10 @@ export async function applyBridgePlan(input: {
   const { plan, rails } = input;
   if (plan.target !== input.target || plan.exportSha256 !== rails.sha256)
     throw new Error("bridge plan target or source mismatch");
-  const batchSize = input.batchSize ?? 50;
-  if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 100)
-    throw new Error("bridge batch size must be 1 through 100");
+  const batchSize = input.batchSize ?? 25;
+  if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 50)
+    throw new Error("bridge batch size must be 1 through 50");
+  const held: BridgeHeld[] = [];
   const result = {
     written: 0,
     readback: 0,
@@ -56,6 +59,8 @@ export async function applyBridgePlan(input: {
     excluded: 0,
     writerOwned: 0,
     exhausted: 0,
+    heldCount: 0,
+    held,
     dryRun: !input.apply,
   };
   // Even an empty plan validates fresh custody and the embedded export clock.
@@ -66,7 +71,7 @@ export async function applyBridgePlan(input: {
     (_, index) => plan.ops.slice(index * batchSize, (index + 1) * batchSize),
   );
   await sequenceBridge(batches, async (batch) => {
-    const inputs = await input.loadInputs();
+    const inputs = structuredClone(await input.loadInputs());
     inputs.maxAgeMs = plan.maxAgeMs;
     const outcome = await input.store.transaction(async (tx) => {
       assertBridgeFresh(plan.exportedAt, inputs.now, plan.maxAgeMs);
@@ -90,6 +95,7 @@ export async function applyBridgePlan(input: {
         excluded: 0,
         writerOwned: 0,
         exhausted: 0,
+        heldCount: 0,
       };
       await sequenceBridge(batch, async (op) => {
         const users = snapshot.users.filter((user) => user.id === op.subject.userId);
@@ -129,22 +135,49 @@ export async function applyBridgePlan(input: {
         const allowed = fresh.ops.find(
           (candidate) => candidate.after.id === op.after.id && candidate.kind === op.kind,
         );
-        // Fresh ends use today's clock; the reviewed end must equal the frozen plan clock.
-        const reviewedAfter =
-          op.kind === "end" ? { ...op.after, expiresAt: allowed?.after.expiresAt } : op.after;
-        if (
-          !allowed ||
-          canonicalBridge(reviewedAfter) !== canonicalBridge(allowed.after) ||
-          (op.kind === "end" && op.after.expiresAt !== plan.generatedAt)
-        )
-          throw new Error("bridge operation no longer authorized by source");
+        if (!allowed || canonicalBridge(op.after) !== canonicalBridge(allowed.after)) {
+          held.push({ ...op.subject, reason: "ambiguous", detail: "source-no-longer-authorized" });
+          counts.heldCount++;
+          return;
+        }
         if (!input.apply) return;
-        await tx.write(op);
+        if ((await tx.write(op)) === "held") {
+          held.push({ ...op.subject, reason: "ambiguous", detail: "sql-boundary-or-scope-guard" });
+          counts.heldCount++;
+          return;
+        }
         const readback = await tx.read(op.after.id);
         if (!sameGrant(readback, op.after)) throw new Error("bridge readback mismatch");
         counts.written++;
         counts.readback++;
       });
+      // Last external check while the DB scope is still locked, directly
+      // before this callback returns to the store's COMMIT. Check every locked
+      // peer too: an old org-scoped grant reaches more than its beneficiary.
+      const beforeCommit = await input.loadInputs();
+      beforeCommit.maxAgeMs = plan.maxAgeMs;
+      await validateBridgeInputs(snapshot, beforeCommit, rails.manifest.exportedAt);
+      await sequenceBridge(snapshot.users, async (user) => {
+        if (!normalizeSuppressionEmail(user.email)) return;
+        const hmac = await suppressionHmac(user.email, inputs.key);
+        if (
+          inputs.pending.hmacs.includes(hmac) !== beforeCommit.pending.hmacs.includes(hmac) ||
+          inputs.open.hmacs.includes(hmac) !== beforeCommit.open.hmacs.includes(hmac)
+        )
+          throw new Error("deletion or open-erasure custody changed before commit");
+      });
+      if (
+        batch.some(
+          (op) =>
+            inputs.exhausted.pairs.some(
+              (pair) => pair.railsAccountSubscriptionId === op.after.sourceId,
+            ) !==
+            beforeCommit.exhausted.pairs.some(
+              (pair) => pair.railsAccountSubscriptionId === op.after.sourceId,
+            ),
+        )
+      )
+        throw new Error("exhausted custody changed before commit");
       return counts;
     });
     result.written += outcome.written;
@@ -153,6 +186,7 @@ export async function applyBridgePlan(input: {
     result.excluded += outcome.excluded;
     result.writerOwned += outcome.writerOwned;
     result.exhausted += outcome.exhausted;
+    result.heldCount += outcome.heldCount;
   });
   return result;
 }

@@ -25,6 +25,7 @@ import {
   indexBridgeRows,
   type BridgeBucket,
   type BridgeDraft,
+  type BridgeWould,
   type BridgeGrant,
   type BridgeHeld,
   type BridgeInputs,
@@ -201,6 +202,8 @@ export async function analyzeBridge(
   inputs: BridgeInputs,
 ) {
   assertBridgeFresh(rails.manifest.exportedAt, inputs.now, inputs.maxAgeMs);
+  if (rails.subscriptions.some((sub) => !/^[1-9]\d*$/.test(sub.railsAccountSubscriptionId)))
+    throw new Error("noncanonical Rails subscription source id");
   await validateBridgeInputs(snapshot, inputs, rails.manifest.exportedAt);
   const emails = [
     ...new Set([
@@ -311,13 +314,36 @@ export async function analyzeBridge(
     ),
     (member) => member.organizationId ?? "",
   );
+  const seatIndex = indexBridgeRows(desired, (row) => JSON.stringify([row.userId, row.sourceId]));
+  const currentSeatIndex = indexBridgeRows(snapshot.entitlements, (row) => row.id);
+  const memberScope = {
+    memberships: indexBridgeRows(snapshot.memberships, (member) => member.id),
+    subscriptions: indexBridgeRows(rails.subscriptions, (sub) => sub.railsAccountSubscriptionId),
+    organizationIds: new Set(snapshot.organizationIds),
+  };
   const sharedUnsafe = (row: BridgeGrant) =>
     row.organizationId !== null &&
-    (flaggedByOrg.get(row.organizationId) ?? []).some(
-      (member) =>
-        !eligible.has(member.userId) ||
-        !payingSeats.has(JSON.stringify([member.userId, row.sourceId])),
-    );
+    (bridgeWriterOwned(row, snapshot) ||
+      (flaggedByOrg.get(row.organizationId) ?? []).some((member) => {
+        if (
+          !eligible.has(member.userId) ||
+          !payingSeats.has(JSON.stringify([member.userId, row.sourceId]))
+        )
+          return true;
+        const expectedSeat = (
+          seatIndex.get(JSON.stringify([member.userId, row.sourceId])) ?? []
+        ).find((seat) => seat.organizationMembershipId === member.id);
+        if (!expectedSeat || !exactMembership(expectedSeat, memberScope)) return true;
+        const currentSeats = currentSeatIndex.get(expectedSeat.id) ?? [];
+        const currentSeat = currentSeats[0];
+        return (
+          currentSeats.length !== 1 ||
+          !currentSeat ||
+          currentSeat.deletedAt !== null ||
+          !sameIdentity(expectedSeat, currentSeat) ||
+          !sameAccessScope(expectedSeat, currentSeat)
+        );
+      }));
   const mappedExpiringWriterOff = snapshot.writerEnabled
     ? 0
     : snapshot.entitlements.filter(
@@ -357,6 +383,7 @@ export async function buildBridgePlan(input: {
   const desiredIds = new Set(desired.map((row) => row.id));
   const skipped = new Set<string>();
   const grantsById = indexBridgeRows(snapshot.entitlements, (row) => row.id);
+  const would: BridgeWould[] = [];
   const membershipIndex = {
     memberships: indexBridgeRows(snapshot.memberships, (row) => row.id),
     subscriptions: indexBridgeRows(rails.subscriptions, (row) => row.railsAccountSubscriptionId),
@@ -409,6 +436,30 @@ export async function buildBridgePlan(input: {
       ambiguous(user);
       continue;
     }
+    if (
+      current &&
+      expected.expiresAt !== null &&
+      (current.expiresAt === null || Date.parse(expected.expiresAt) < Date.parse(current.expiresAt))
+    ) {
+      counts["would-shorten-or-end"]++;
+      would.push({
+        subject: { userId: user.id, railsUserId: user.legacyRailsUserId, email: user.email },
+        reason: "shortening",
+        before: current,
+        proposedExpiresAt: expected.expiresAt,
+      });
+      continue;
+    }
+    if (current && current.expiresAt !== null && expected.expiresAt === null) {
+      counts.would_become_open_ended++;
+      held.push({
+        userId: user.id,
+        railsUserId: user.legacyRailsUserId,
+        email: user.email,
+        reason: "would_become_open_ended",
+      });
+      continue;
+    }
     if (current && analysis.sharedUnsafe(current)) {
       ambiguous(user);
       continue;
@@ -417,7 +468,7 @@ export async function buildBridgePlan(input: {
       counts.unchanged++;
       continue;
     }
-    // "extend" is reconciliation of a live boundary, including a Rails shortening.
+    // Only finite-to-strictly-later finite updates. NULL is never replaced.
     const kind = current === null ? "add" : "extend";
     counts[kind]++;
     ops.push({
@@ -454,29 +505,22 @@ export async function buildBridgePlan(input: {
       });
       continue;
     }
-    if (
-      current.metadata["railsUserId"] !== user.legacyRailsUserId ||
-      analysis.sharedUnsafe(current)
-    ) {
+    if (current.metadata["railsUserId"] !== user.legacyRailsUserId) {
       ambiguous(user);
       continue;
     }
-    counts.end++;
-    ops.push({
-      kind: "end",
+    counts["would-shorten-or-end"]++;
+    would.push({
       subject: { userId: user.id, railsUserId: user.legacyRailsUserId, email: user.email },
+      reason: "seat-removal",
       before: current,
-      after: { ...current, expiresAt: new Date(inputs.now).toISOString() },
+      proposedExpiresAt: new Date(inputs.now).toISOString(),
     });
   }
   counts["writer-owned-skipped"] = skipped.size;
-  // Additions/extensions precede ends. A crash cannot end someone's old grant first.
-  ops.sort(
-    (a, b) =>
-      Number(a.kind === "end") - Number(b.kind === "end") || a.after.id.localeCompare(b.after.id),
-  );
+  ops.sort((a, b) => a.after.id.localeCompare(b.after.id));
   return {
-    format: "egghead-access-bridge-plan/v1",
+    format: "egghead-access-bridge-plan/v2",
     target: input.target,
     exportSha256: rails.sha256,
     exportedAt: rails.manifest.exportedAt,
@@ -499,6 +543,7 @@ export async function buildBridgePlan(input: {
         .map((row) => row.railsUserId),
     ).size,
     ops,
+    would,
     held: held.map((row) =>
       Object.assign({}, row, {
         paidSubscription: row.railsUserId !== null && analysis.paidRailsUsers.has(row.railsUserId),
@@ -516,6 +561,8 @@ export async function bridgeMismatch(input: {
   const { rails, snapshot, inputs } = input;
   const analysis = await analyzeBridge(rails, snapshot, inputs);
   let paidUnderGrant = 0;
+  let wouldBecomeOpenEnded = 0;
+  const wouldShortenIds = new Set<string>();
   const grantsById = new Map(snapshot.entitlements.map((row) => [row.id, row]));
   for (const expected of analysis.desired) {
     if (
@@ -525,6 +572,14 @@ export async function bridgeMismatch(input: {
     )
       continue;
     const current = grantsById.get(expected.id);
+    if (
+      current &&
+      expected.expiresAt !== null &&
+      (current.expiresAt === null || Date.parse(expected.expiresAt) < Date.parse(current.expiresAt))
+    )
+      wouldShortenIds.add(current.id);
+    if (current && current.expiresAt !== null && expected.expiresAt === null)
+      wouldBecomeOpenEnded++;
     if (
       !current ||
       !sameIdentity(current, expected) ||
@@ -544,6 +599,19 @@ export async function bridgeMismatch(input: {
   for (const row of snapshot.entitlements) {
     if (!bridgeLive(row, inputs.now) || row.entitlementType === "egghead_legacy_pro_quarantine")
       continue;
+    const directUser = row.userId ? analysis.eligible.get(row.userId) : undefined;
+    if (
+      directUser &&
+      sourceOwned(row) &&
+      !wanted.has(row.id) &&
+      row.metadata["railsUserId"] === directUser.legacyRailsUserId &&
+      !bridgeWriterOwned(row, snapshot) &&
+      !(
+        row.sourceType === "rails_account_subscription" &&
+        analysis.exhaustedSources.has(row.sourceId)
+      )
+    )
+      wouldShortenIds.add(row.id);
     const sharedUsers = new Set(
       (analysis.flaggedByOrg.get(row.organizationId ?? "") ?? []).map((member) => member.userId),
     );
@@ -575,6 +643,8 @@ export async function bridgeMismatch(input: {
   return {
     alarm,
     paidUnderGrant,
+    wouldShortenOrEnd: wouldShortenIds.size,
+    wouldBecomeOpenEnded,
     suppressedGrants,
     sharedReach,
     mappedExpiringWriterOff: analysis.mappedExpiringWriterOff,

@@ -107,7 +107,8 @@ export type BridgeInputs = {
 export const bucketNames = [
   "add",
   "extend",
-  "end",
+  "would-shorten-or-end",
+  "would_become_open_ended",
   "unchanged",
   "excluded-suppressed",
   "excluded-pending",
@@ -121,7 +122,8 @@ export type BridgeBucket = (typeof bucketNames)[number];
 export const countsSchema = z.strictObject({
   add: z.number().int().nonnegative(),
   extend: z.number().int().nonnegative(),
-  end: z.number().int().nonnegative(),
+  "would-shorten-or-end": z.number().int().nonnegative(),
+  would_become_open_ended: z.number().int().nonnegative(),
   unchanged: z.number().int().nonnegative(),
   "excluded-suppressed": z.number().int().nonnegative(),
   "excluded-pending": z.number().int().nonnegative(),
@@ -136,12 +138,27 @@ const subjectSchema = z.strictObject({
   userId: text,
   email: text,
 });
-const opSchema = z.strictObject({
-  kind: z.enum(["add", "extend", "end"]),
-  subject: subjectSchema,
-  before: bridgeGrantSchema.nullable(),
-  after: bridgeGrantSchema,
-});
+export function bridgeLaterBoundary(before: BridgeGrant, after: BridgeGrant): boolean {
+  return (
+    before.expiresAt !== null &&
+    after.expiresAt !== null &&
+    Date.parse(after.expiresAt) > Date.parse(before.expiresAt)
+  );
+}
+const opSchema = z
+  .strictObject({
+    kind: z.enum(["add", "extend"]),
+    subject: subjectSchema,
+    before: bridgeGrantSchema.nullable(),
+    after: bridgeGrantSchema,
+  })
+  .refine(
+    (op) =>
+      op.kind === "add"
+        ? op.before === null
+        : op.before !== null && bridgeLaterBoundary(op.before, op.after),
+    "bridge only adds or strictly extends dated boundaries",
+  );
 export type BridgeOp = z.infer<typeof opSchema>;
 export const heldSchema = z.strictObject({
   railsUserId: text.nullable(),
@@ -149,10 +166,18 @@ export const heldSchema = z.strictObject({
   email: z.string().nullable(),
   reason: z.enum(bucketNames),
   paidSubscription: z.boolean().optional(),
+  detail: z.enum(["sql-boundary-or-scope-guard", "source-no-longer-authorized"]).optional(),
 });
+export const wouldBridgeSchema = z.strictObject({
+  subject: subjectSchema,
+  reason: z.enum(["shortening", "seat-removal"]),
+  before: bridgeGrantSchema,
+  proposedExpiresAt: iso.nullable(),
+});
+export type BridgeWould = z.infer<typeof wouldBridgeSchema>;
 export type BridgeHeld = z.infer<typeof heldSchema>;
 const planSchema = z.strictObject({
-  format: z.literal("egghead-access-bridge-plan/v1"),
+  format: z.literal("egghead-access-bridge-plan/v2"),
   target: hmacSchema,
   exportSha256: hmacSchema,
   exportedAt: iso,
@@ -169,7 +194,7 @@ const planSchema = z.strictObject({
   ops: z.array(opSchema),
 });
 export type BridgePlan = z.infer<typeof planSchema>;
-export type BridgeDraft = BridgePlan & { held: BridgeHeld[] };
+export type BridgeDraft = BridgePlan & { held: BridgeHeld[]; would: BridgeWould[] };
 
 export function bridgeHash(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -189,7 +214,7 @@ export function sameGrant(a: BridgeGrant | null, b: BridgeGrant | null): boolean
   return canonicalBridge(a) === canonicalBridge(b);
 }
 export function freezeBridgePlan(draft: BridgeDraft) {
-  const { held: _held, ...data } = draft;
+  const { held: _held, would: _would, ...data } = draft;
   const plan = planSchema.parse(data);
   const serialized = `${canonicalBridge(plan)}\n`;
   return { plan, text: serialized, hash: bridgeHash(serialized) };
@@ -217,7 +242,8 @@ export function emptyBridgeCounts(): z.infer<typeof countsSchema> {
   return {
     add: 0,
     extend: 0,
-    end: 0,
+    "would-shorten-or-end": 0,
+    would_become_open_ended: 0,
     unchanged: 0,
     "excluded-suppressed": 0,
     "excluded-pending": 0,

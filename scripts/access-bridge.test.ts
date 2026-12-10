@@ -12,6 +12,7 @@ import {
 import { applyBridgePlan, type BridgeStore } from "../apps/web/src/access/access-bridge-apply";
 import {
   freezeBridgePlan,
+  sequenceBridge,
   parseBridgePlan,
   pendingSchema,
   openSchema,
@@ -138,6 +139,7 @@ export function memoryBridgeStore(snapshot: BridgeSnapshot, corruptReadback = fa
               ...snapshot.entitlements.filter((row) => row.id !== op.after.id),
               structuredClone(op.after),
             ];
+            return "written";
           },
         });
       } catch (error) {
@@ -392,7 +394,7 @@ await test("a source mapped between scheduled runs is skipped by the second run"
   assert.equal(next.ops.length, 0);
 });
 
-await test("seat removal ends only its direct grant and alarms on lingering shared reach", async () => {
+await test("seat removal only signals and never ends its direct grant; lingering reach alarms", async () => {
   const f = await bridgeFixture();
   const initial = await buildBridgePlan(f);
   await runApply(initial, f);
@@ -404,10 +406,14 @@ await test("seat removal ends only its direct grant and alarms on lingering shar
     })),
   };
   const p = await buildBridgePlan(f);
-  assert.equal(p.counts.end, 1);
+  assert.equal(p.counts["would-shorten-or-end"], 1);
+  assert.equal(p.would[0]?.reason, "seat-removal");
+  assert.equal(p.ops.length, 0);
   assert.equal(p.counts.unchanged, 4);
+  const beforeRemoval = structuredClone(f.snapshot.entitlements);
   await runApply(p, f);
-  assert.equal((await bridgeMismatch(f)).alarm, false);
+  assert.deepEqual(f.snapshot.entitlements, beforeRemoval);
+  assert.equal((await bridgeMismatch(f)).wouldShortenOrEnd, 1);
   const oldSeat = initial.ops.find((op) => op.subject.railsUserId === "105");
   assert.ok(oldSeat);
   f.snapshot.entitlements.push({
@@ -463,7 +469,7 @@ await test("existing shared seat scope is preserved; excluded or nonpaying flagg
   assert.equal(held.counts.extend, 0);
   assert.ok((await bridgeMismatch(f)).sharedReach > 0);
   const before = structuredClone(f.snapshot.entitlements);
-  await assert.rejects(runApply(safe, f), /authorized/);
+  assert.equal((await runApply(safe, f)).heldCount, 1);
   assert.deepEqual(f.snapshot.entitlements, before);
 });
 
@@ -611,4 +617,100 @@ await test("SQL adapter rolls back readback failure and never writes an identity
     sql.some((s) => /INSERT|UPDATE|DELETE/.test(s.replaceAll("FOR UPDATE", ""))),
     false,
   );
+});
+
+await test("shortenings and NULL replacement are signals only; dated-to-NULL has its own Support hold", async () => {
+  const f = await bridgeFixture();
+  await runApply(await buildBridgePlan(f), f);
+  const seat = f.snapshot.entitlements.find(
+    (row) => row.sourceType === "rails_account_subscription",
+  );
+  assert.ok(seat);
+  await sequenceBridge(["2026-12-30T00:00:00.000Z", null], async (expiry) => {
+    seat.expiresAt = expiry;
+    const before = structuredClone(f.snapshot.entitlements);
+    const plan = await buildBridgePlan(f);
+    assert.equal(plan.ops.length, 0);
+    assert.equal(plan.counts["would-shorten-or-end"], 1);
+    assert.equal(plan.would[0]?.reason, "shortening");
+    assert.equal((await runApply(plan, f)).written, 0);
+    assert.deepEqual(f.snapshot.entitlements, before);
+  });
+  seat.expiresAt = "2026-12-19T12:00:00.000Z";
+  const basic = f.snapshot.entitlements.find((row) => row.userId === ids.user("104"));
+  assert.ok(basic);
+  basic.expiresAt = "2026-12-01T00:00:00.000Z";
+  const permanent = await buildBridgePlan(f);
+  assert.equal(permanent.ops.length, 0);
+  assert.equal(permanent.counts.would_become_open_ended, 1);
+  assert.equal(
+    permanent.held.find((row) => row.userId === basic.userId)?.reason,
+    "would_become_open_ended",
+  );
+  assert.equal((await bridgeMismatch(f)).wouldBecomeOpenEnded, 1);
+});
+
+await test("pending and open custody are reread immediately before commit; any new exclusion rolls the batch back", async () => {
+  await sequenceBridge(["pending", "open"] as const, async (kind) => {
+    const f = await bridgeFixture();
+    const plan = await buildBridgePlan(f);
+    const subject = plan.ops[0];
+    assert.ok(subject);
+    const hmac = await suppressionHmac(subject.subject.email, f.inputs.key);
+    let captures = 0;
+    await assert.rejects(
+      runApply(plan, f, {
+        loadInputs: async () => {
+          captures++;
+          const frame = structuredClone(f.inputs);
+          if (captures === 3) frame[kind].hmacs.push(hmac);
+          return frame;
+        },
+      }),
+      /before commit/,
+    );
+    assert.equal(captures, 3);
+    assert.equal(f.snapshot.entitlements.length, 0);
+  });
+});
+
+await test("every nonempty batch gets both custody reads; a SQL guard miss is a reasoned hold", async () => {
+  const f = await bridgeFixture();
+  const plan = await buildBridgePlan(f);
+  let captures = 0;
+  await runApply(plan, f, {
+    batchSize: 2,
+    loadInputs: async () => {
+      captures++;
+      return structuredClone(f.inputs);
+    },
+  });
+  assert.equal(captures, 7);
+  const empty = await bridgeFixture();
+  const base = memoryBridgeStore(empty.snapshot);
+  const guarded: BridgeStore = {
+    transaction: (work) => base.transaction((tx) => work({ ...tx, write: async () => "held" })),
+  };
+  const held = await runApply(await buildBridgePlan(empty), empty, { store: guarded });
+  assert.equal(held.written, 0);
+  assert.equal(held.heldCount, 5);
+  assert.ok(held.held.every((row) => row.detail === "sql-boundary-or-scope-guard"));
+});
+
+const readMapped = (sourceId: string) =>
+  readBridgeSnapshot(
+    {
+      execute: async (sql) => [sql.includes("FROM GrantSubscriptionMap") ? [{ sourceId }] : [], []],
+      beginTransaction: async () => {},
+      commit: async () => {},
+      rollback: async () => {},
+    },
+    false,
+  );
+await test("writer map identifiers are exact canonical decimal strings, never trimmed or normalized", async () => {
+  assert.deepEqual((await readMapped("9001")).mappedSourceIds, ["9001"]);
+  assert.deepEqual((await readMapped("9007199254740993")).mappedSourceIds, ["9007199254740993"]);
+  await assert.rejects(readMapped("09001"));
+  await assert.rejects(readMapped("9001 "));
+  await assert.rejects(readMapped("SUB_9001"));
 });

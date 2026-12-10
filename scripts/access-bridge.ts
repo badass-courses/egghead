@@ -34,6 +34,7 @@ const options = {
   plan: { type: "string" },
   hash: { type: "string" },
   held: { type: "string" },
+  "would-shorten-or-end": { type: "string" },
   receipt: { type: "string" },
   exhausted: { type: "string" },
   pending: { type: "string" },
@@ -41,7 +42,7 @@ const options = {
   open: { type: "string" },
   canaries: { type: "string" },
   "max-age-seconds": { type: "string", default: "7200" },
-  "batch-size": { type: "string", default: "50" },
+  "batch-size": { type: "string", default: "25" },
   apply: { type: "boolean", default: false },
 } as const;
 function required(value: string | undefined) {
@@ -82,7 +83,7 @@ export async function writeBridgePrivate(path: string, text: string) {
 async function notifyMismatch(counts: Awaited<ReturnType<typeof bridgeMismatch>>) {
   if (!counts.alarm) return;
   // Fixed recipient, fixed fields. Never serialize a plan, exception, URL or subject.
-  const body = `Access bridge alarm. Paid under-grants: ${counts.paidUnderGrant}. Suppressed grants: ${counts.suppressedGrants}. Shared or stale reach: ${counts.sharedReach}. Mapped expiring with writer off: ${counts.mappedExpiringWriterOff}.`;
+  const body = `Access bridge alarm. Paid under-grants: ${counts.paidUnderGrant}. Suppressed grants: ${counts.suppressedGrants}. Shared or stale reach: ${counts.sharedReach}. Mapped expiring with writer off: ${counts.mappedExpiringWriterOff}. Would shorten or end: ${counts.wouldShortenOrEnd}. Would become open-ended: ${counts.wouldBecomeOpenEnded}.`;
   await exec(
     "ratking",
     [
@@ -110,6 +111,7 @@ export async function runAccessBridge(argv: string[], notify = notifyMismatch) {
   const openPath = required(values.open);
   const exhaustedPath = await privateBridgePath(required(values.exhausted));
   const receiptPath = await privateBridgePath(required(values.receipt));
+  const wouldPath = await privateBridgePath(required(values["would-shorten-or-end"]));
   const frozen =
     command === "plan"
       ? null
@@ -187,6 +189,7 @@ export async function runAccessBridge(argv: string[], notify = notifyMismatch) {
       const baseline = await bridgeMismatch({ rails: exported, snapshot: current, inputs });
       const frozenPlan = freezeBridgePlan(draft);
       await writeBridgePrivate(required(values.held), `${canonicalBridge(draft.held)}\n`);
+      await writeBridgePrivate(wouldPath, `${canonicalBridge(draft.would)}\n`);
       await writeBridgePrivate(required(values.plan), frozenPlan.text);
       return finish(
         {
@@ -204,14 +207,14 @@ export async function runAccessBridge(argv: string[], notify = notifyMismatch) {
     if (!frozen || frozen.target !== target || frozen.exportSha256 !== exported.sha256)
       throw new Error("frozen bridge plan target or export mismatch");
     if (command === "apply" && values.apply) {
-      const applied = await applyBridgePlan({
+      const { held: applyHeld, ...applied } = await applyBridgePlan({
         plan: frozen,
         rails: exported,
         target,
         store: bridgeMysqlStore(db, writerEnabled),
         loadInputs,
         apply: true,
-        batchSize: z.coerce.number().int().positive().max(100).parse(values["batch-size"]),
+        batchSize: z.coerce.number().int().positive().max(50).parse(values["batch-size"]),
       });
       // READ ONLY for the independent whole-scope recomputation after commit.
       await db.execute("SET SESSION TRANSACTION READ ONLY");
@@ -228,7 +231,11 @@ export async function runAccessBridge(argv: string[], notify = notifyMismatch) {
         snapshot: afterSnapshot,
         inputs: afterInputs,
       });
-      await writeBridgePrivate(required(values.held), `${canonicalBridge(after.held)}\n`);
+      await writeBridgePrivate(
+        required(values.held),
+        `${canonicalBridge([...after.held, ...applyHeld])}\n`,
+      );
+      await writeBridgePrivate(wouldPath, `${canonicalBridge(after.would)}\n`);
       await notify(mismatch);
       return finish(
         {
@@ -246,6 +253,7 @@ export async function runAccessBridge(argv: string[], notify = notifyMismatch) {
     const mismatch = await bridgeMismatch({ rails: exported, snapshot: current, inputs });
     const draft = await buildBridgePlan({ rails: exported, snapshot: current, inputs, target });
     await writeBridgePrivate(required(values.held), `${canonicalBridge(draft.held)}\n`);
+    await writeBridgePrivate(wouldPath, `${canonicalBridge(draft.would)}\n`);
     if (command === "readback") await notify(mismatch);
     return finish(
       { command, dryRun: true, counts: draft.counts, unmatchedPaid: draft.unmatchedPaid, mismatch },
@@ -263,7 +271,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   } catch {
     // DB drivers, Zod and child-process errors can include private values.
     console.error(
-      "ACCESS_BRIDGE_FAILED: run refused or batch rolled back; custody must inspect inputs and database health. No private error details logged.",
+      "ACCESS_BRIDGE_FAILED: this run failed; earlier batches may have committed. Run independent readback before retrying. No private error details logged.",
     );
     process.exitCode = 1;
   }
