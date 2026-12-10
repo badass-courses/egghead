@@ -6,7 +6,10 @@ import { getEggheadRuntime } from "../runtime";
 import { getEnv } from "../env";
 import { assertDatabaseUrlForRuntime, mysqlConnectionOptionsFromUrl } from "./local-docker";
 
+import { isLoginOnlyDeferredExecution } from "../coursebuilder/login-only-deferred-work";
+
 let pool: mysql.Pool | undefined;
+let deferredTokenPool: mysql.Pool | undefined;
 const refusal = "Refusing a statement outside the beta auth capability";
 const permittedQueries = new Set<string>(Object.values(AUTH_QUERY_FINGERPRINTS));
 
@@ -111,9 +114,14 @@ function guardAuthConnection<T extends mysql.Connection | mysql.Pool>(connection
   });
 }
 
-export function getAuthMysqlPool() {
+export function getAuthMysqlPool(
+  purpose: "request" | "deferred-token" = isLoginOnlyDeferredExecution()
+    ? "deferred-token"
+    : "request",
+) {
   requireConstrainedAuth();
-  if (pool) return pool;
+  const cached = purpose === "deferred-token" ? deferredTokenPool : pool;
+  if (cached) return cached;
   const raw = getEnv("AUTH_DATABASE_URL");
   if (!raw) throw new Error("Beta auth requires AUTH_DATABASE_URL");
   try {
@@ -129,6 +137,13 @@ export function getAuthMysqlPool() {
     ...(isLoginOnlyCanary() && getEggheadRuntime() === "production"
       ? { database: "@primary" }
       : {}),
+    // Deferred transactions cannot exhaust the request eligibility pool.
+    // Same principal, primary target and statement guard; no broader writer.
+    ...(purpose === "deferred-token" ? { connectionLimit: 2 } : {}),
+    // An aborted caller may release admission before an in-flight SELECT
+    // finishes. Bound both driver waiting queues so aborts cannot grow them
+    // without limit. Overflow is refused through the existing private signals.
+    ...(isLoginOnlyCanary() ? { queueLimit: 50 } : {}),
     multipleStatements: false,
     ...(isLoginOnlyCanary() ? { timezone: "Z" } : {}),
   });
@@ -143,6 +158,8 @@ export function getAuthMysqlPool() {
       });
     });
   }
-  pool = guardAuthConnection(authPool);
-  return pool;
+  const guarded = guardAuthConnection(authPool);
+  if (purpose === "deferred-token") deferredTokenPool = guarded;
+  else pool = guarded;
+  return guarded;
 }

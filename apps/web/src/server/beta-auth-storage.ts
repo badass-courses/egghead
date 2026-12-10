@@ -1,3 +1,4 @@
+import { deferLoginOnlyToken } from "../coursebuilder/login-only-deferred-work";
 import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { isLoginOnlySuppressed } from "./login-only-suppression";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
@@ -60,12 +61,15 @@ export function getLoginOnlyAuthStorage() {
     ) {
       const user = await eligibleUser(token.identifier);
       if (!user) return token;
-      try {
-        return await createLoginOnlyToken(token, user.id);
-      } catch {
-        console.error("[auth] Login-only token persistence failed");
-        return token;
-      }
+      const userId = user.id;
+      deferLoginOnlyToken(async () => {
+        // Recheck the captured issuing identity after the response. A replaced
+        // or newly suppressed user must not get a token or mail.
+        if (!(await eligibleUser(token.identifier, userId))) return false;
+        await createLoginOnlyToken(token, userId);
+        return true;
+      });
+      return token;
     },
     async useVerificationToken(token: Parameters<typeof consumeLoginOnlyToken>[0]) {
       requireConstrainedAuth();

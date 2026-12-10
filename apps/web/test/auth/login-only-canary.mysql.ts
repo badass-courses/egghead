@@ -140,6 +140,7 @@ afterAll(async () => {
   const { getAuthMysqlPool } = await import("../../src/db/auth-database");
   await getEggheadMysqlPool().end();
   await getAuthMysqlPool().end();
+  await getAuthMysqlPool("deferred-token").end();
   await admin?.end();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -218,7 +219,7 @@ it("real MySQL callback consumes one token, verifies existing user and reads its
   expect(await (await request("session")).json()).toBeNull();
   expect(await count("Session")).toBe(1);
 });
-it("physical pre-ack eligibility traces match; only members run the token transaction", async () => {
+it("physical pre-ack traces are read-only and identical; member token transaction runs after acknowledgment", async () => {
   await admin.query(
     "UPDATE performance_schema.setup_consumers SET ENABLED='YES' WHERE NAME IN ('events_statements_current','events_statements_history_long')",
   );
@@ -278,34 +279,65 @@ it("physical pre-ack eligibility traces match; only members run the token transa
     expect(reads.map((shape) => (shape.includes("egghead_User") ? "user" : "suppression"))).toEqual(
       ["suppression", "user", "suppression", "suppression", "user", "suppression"],
     );
+    expect(transaction).toEqual([]);
+    expect(prepared).toEqual([]);
+    expect(await count("VerificationToken")).toBe(0);
+    process.stdout.write(
+      `CANARY_SQL_TRACE ${JSON.stringify({ identity, phase: "pre-ack", reads, transaction, prepared })}\n`,
+    );
+    await flushAfter();
+    const [postRows] = await admin.execute<
+      Array<mysql.RowDataPacket & { shape: string | null; event: string }>
+    >(
+      "SELECT DIGEST_TEXT AS shape, EVENT_NAME AS event FROM performance_schema.events_statements_history_long WHERE THREAD_ID IN (SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_USER='canary_auth') AND TIMER_START > ? ORDER BY TIMER_START",
+      [marker],
+    );
+    const postShapes = postRows
+      .flatMap((row) =>
+        row.shape ? [row.shape] : row.event === "statement/com/Execute" ? ["EXECUTE PREPARED"] : [],
+      )
+      .slice(shapes.length);
+    const postTransaction = postShapes.filter((shape) => !/^(SELECT|SET)\b/i.test(shape));
+    const [postPrepared] =
+      await admin.query<Array<mysql.RowDataPacket & { shape: string; executions: string }>>(
+        preparedSql,
+      );
+    const postExecutions = postPrepared
+      .map((row) => ({
+        shape: row.shape,
+        executions: Number(row.executions) - (previousExecutions.get(row.shape) ?? 0),
+      }))
+      .filter((row) => row.executions > 0);
     if (identity === "member") {
-      expect(transaction).toEqual([
+      expect(postTransaction).toEqual([
         expect.stringMatching(/^(START TRANSACTION|BEGIN)/i),
         "EXECUTE PREPARED",
         "EXECUTE PREPARED",
         expect.stringMatching(/^COMMIT/i),
       ]);
-      expect(prepared).toEqual([{ shape: AUTH_QUERY_FINGERPRINTS.createToken, executions: 2 }]);
+      expect(postExecutions).toEqual([
+        { shape: AUTH_QUERY_FINGERPRINTS.createToken, executions: 2 },
+      ]);
       expect(await count("VerificationToken")).toBe(2);
+      expect(fetches).toBe(2); // warm delivery, then the deferred member delivery
     } else {
-      expect(prepared).toEqual([]);
-      expect(transaction).toEqual([]);
+      expect(postTransaction).toEqual([]);
+      expect(postExecutions).toEqual([]);
       expect(await count("VerificationToken")).toBe(0);
+      expect(postShapes).toEqual([]);
     }
-    // Server-generated DIGEST_TEXT contains statement shapes, never bound values.
     process.stdout.write(
-      `CANARY_SQL_TRACE ${JSON.stringify({ identity, reads, transaction, prepared })}\n`,
+      `CANARY_SQL_TRACE ${JSON.stringify({ identity, phase: "post-ack", reads: postShapes.filter((shape) => /^SELECT\b/i.test(shape)), transaction: postTransaction, prepared: postExecutions })}\n`,
     );
-    await flushAfter();
     return sample(index + 1);
   };
   await sample(0);
 }, 15_000);
-it("the token and issuing-id binding commit before the response; only mail waits for after", async () => {
+it("token and issuing-id binding commit after the response, ahead of mail", async () => {
   await signIn(EMAIL, false);
   expect(fetches).toBe(0);
   expect(platform.afterTasks).toHaveLength(1);
-  expect(await count("VerificationToken")).toBe(2);
+  expect(await count("VerificationToken")).toBe(0);
   expect(await count("Session")).toBe(0);
   await flushAfter();
   expect(fetches).toBe(1);

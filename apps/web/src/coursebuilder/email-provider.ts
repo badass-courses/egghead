@@ -7,7 +7,7 @@ import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { getCourseBuilderAdapter } from "../db/adapter";
 import { getBetaAuthStorage, getLoginOnlyAuthStorage } from "../server/beta-auth-storage";
 import { isLoginOnlyCanary, requireConstrainedAuth } from "./login-only-canary";
-import { scheduleLoginOnlyEmail } from "./login-only-email";
+import { deferLoginOnlyDelivery } from "./login-only-deferred-work";
 import { isLoginOnlySuppressed } from "../server/login-only-suppression";
 import { normalizeBetaAuthEmail } from "./beta-auth-email-identity";
 import { isAuthEnabled, isBetaAuthEnabled } from "./auth-capability";
@@ -79,9 +79,9 @@ export function createPostmarkEmailProvider(
   const strictDeliver: EmailConfig["sendVerificationRequest"] = async (request) => {
     if (!isLoginOnlyCanary()) return deliver(request);
     requireConstrainedAuth();
-    // Auth.js still awaits its separate token + user-id-binding transaction.
-    // Defer the delivery work, not that transaction or its failure signal.
-    scheduleLoginOnlyEmail(() => deliver(request));
+    // Join Auth.js's parallel provider/adapter calls in the current request.
+    // Its one after task commits token + binding before rendering or sending.
+    deferLoginOnlyDelivery(() => deliver(request));
   };
   return PostmarkProvider({
     apiKey: apiKey ?? SUPPRESSED_EMAIL_API_KEY,

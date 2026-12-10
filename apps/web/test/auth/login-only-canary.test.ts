@@ -20,20 +20,35 @@ const fixture = vi.hoisted(() => ({
   failTokenInsert: false,
   failBindingInsert: false,
   disappearOnConsume: false,
-  pools: new Array<{ user?: string; database?: string }>(),
+  pools: new Array<{
+    user?: string;
+    database?: string;
+    connectionLimit?: number;
+    queueLimit?: number;
+  }>(),
   staleReader: false,
   afterTasks: new Array<() => Promise<void>>(),
   failAfterSchedule: false,
   providerDelayMs: 0,
   dbDelayMs: 0,
+  tokenGate: Promise.resolve(),
+  onTokenInsert: () => {},
 }));
-vi.mock("next/server", async (importOriginal) => ({
-  ...(await importOriginal<Record<string, unknown>>()),
-  after: (task: () => Promise<void>) => {
-    if (fixture.failAfterSchedule) throw new Error(`${MEMBER} ${LINK_MATERIAL}`);
-    fixture.afterTasks.push(task);
-  },
+vi.mock("node:timers/promises", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:timers/promises")>()),
+  setTimeout: (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
 }));
+vi.mock("next/server", async (importOriginal) => {
+  const { AsyncLocalStorage: NativeAsyncLocalStorage } = await import("node:async_hooks");
+  vi.stubGlobal("AsyncLocalStorage", NativeAsyncLocalStorage);
+  return {
+    ...(await importOriginal<Record<string, unknown>>()),
+    after: (task: () => Promise<void>) => {
+      if (fixture.failAfterSchedule) throw new Error(`${MEMBER} ${LINK_MATERIAL}`);
+      fixture.afterTasks.push(task);
+    },
+  };
+});
 vi.mock("next/headers", () => ({
   headers: async () => fixture.headers,
   cookies: async () => {
@@ -50,7 +65,12 @@ vi.mock("next/headers", () => ({
 }));
 vi.mock("mysql2/promise", () => ({
   default: {
-    createPool: (options: { user?: string; database?: string }) => {
+    createPool: (options: {
+      user?: string;
+      database?: string;
+      connectionLimit?: number;
+      queueLimit?: number;
+    }) => {
       fixture.pools.push(options);
       const reader = options.user === "reader";
       async function query(
@@ -77,6 +97,8 @@ vi.mock("mysql2/promise", () => ({
           if (user) user["emailVerified"] = values[1];
           return [{ affectedRows: user ? 1 : 0 }, []];
         } else if (sql.startsWith("insert into `egghead_VerificationToken`")) {
+          fixture.onTokenInsert();
+          await fixture.tokenGate;
           if (
             fixture.failTokenInsert ||
             (fixture.failBindingInsert && String(values[0]).startsWith("login-only-user:"))
@@ -182,6 +204,8 @@ beforeEach(async () => {
   fixture.failAfterSchedule = false;
   fixture.providerDelayMs = 0;
   fixture.dbDelayMs = 0;
+  fixture.tokenGate = Promise.resolve();
+  fixture.onTokenInsert = () => {};
   sent.length = 0;
   logs.length = 0;
   providerFails = false;
@@ -240,6 +264,7 @@ beforeEach(async () => {
     });
 });
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
@@ -267,7 +292,12 @@ async function flushAfter() {
 }
 async function request(
   path: string,
-  options: { method?: string; body?: URLSearchParams; flushAfter?: boolean } = {},
+  options: {
+    method?: string;
+    body?: URLSearchParams | ReadableStream<Uint8Array>;
+    signal?: AbortSignal;
+    flushAfter?: boolean;
+  } = {},
 ) {
   const { NextRequest } = await import("next/server");
   const route = await import("../../src/app/api/auth/[...nextauth]/route");
@@ -276,6 +306,7 @@ async function request(
     method: options.method ?? "GET",
     headers: { cookie, "content-type": "application/x-www-form-urlencoded" },
     ...(options.body ? { body: options.body } : {}),
+    ...(options.signal ? { signal: options.signal } : {}),
   });
   const res = options.method === "POST" ? await route.POST(req) : await route.GET(req);
   for (const header of res.headers.getSetCookie()) {
@@ -377,7 +408,7 @@ it("mail failure after the response keeps the fixed redacted operational signal"
   expect(response.headers.get("location")).toBe(
     `${BASE}/api/auth/verify-request?provider=postmark&type=email`,
   );
-  expect(fixture.tokens.size).toBe(2);
+  expect(fixture.tokens.size).toBe(0);
   expect(sent).toHaveLength(0);
   expect(logs).toEqual([]);
   await flushAfter();
@@ -392,7 +423,7 @@ it("the assembled synthetic preview failure logs only after the acknowledgment",
   if (!user) throw new Error("Missing synthetic member");
   fixture.users.set("existing", { ...user, email });
   await signIn(email, false);
-  expect(fixture.tokens.size).toBe(2);
+  expect(fixture.tokens.size).toBe(0);
   expect(logs).toEqual([]);
   expect(sent).toHaveLength(0);
   await flushAfter();
@@ -403,7 +434,7 @@ it("the assembled synthetic preview failure logs only after the acknowledgment",
 });
 it("suppression is rechecked after the response before any mail is sent", async () => {
   await signIn(MEMBER, false);
-  expect(fixture.tokens.size).toBe(2);
+  expect(fixture.tokens.size).toBe(0);
   fixture.suppressed.add(await suppressionHmac(MEMBER, KEY));
   await flushAfter();
   expect(sent).toHaveLength(0);
@@ -413,7 +444,7 @@ it("suppression is rechecked after the response before any mail is sent", async 
 it("failed after scheduling stays generic and emits the same fixed signal", async () => {
   fixture.failAfterSchedule = true;
   await signIn(MEMBER);
-  expect(fixture.tokens.size).toBe(2);
+  expect(fixture.tokens.size).toBe(0);
   expect(sent).toHaveLength(0);
   expect(logs).toEqual([["[auth] Login-only email delivery failed"]]);
   assertPrivateLogs();
@@ -449,7 +480,7 @@ it.each(["member", "unknown", "suppressed", "erased", "failed-read"])(
   },
 );
 it.each(["public", "own-form"])(
-  "%s: 30 warm requests per identity stay within 20ms at median and p90 with DB latency",
+  "%s: 30 warm requests per identity share the first bucket and stay within 20ms at median/p90",
   async (surface) => {
     type Identity = "member" | "unknown" | "suppressed" | "erased";
     const identities: Identity[] = ["member", "unknown", "suppressed", "erased"];
@@ -480,7 +511,8 @@ it.each(["public", "own-form"])(
       else await ownForm(email, false);
       const elapsed = performance.now() - start;
       if (index >= 20) samples[identity].push(elapsed);
-      expect(fixture.tokens.size).toBe(identity === "member" ? 2 : 0);
+      expect(fixture.tokens.size).toBe(0);
+      expect(fixture.sql.some(({ sql }) => !sql.startsWith("select "))).toBe(false);
       expect(
         fixture.sql
           .filter(({ sql }) => sql.startsWith("select "))
@@ -509,6 +541,17 @@ it.each(["public", "own-form"])(
     );
     expect(gap).toBeLessThan(20);
     expect(p90Gap).toBeLessThan(20);
+    const p99Gap =
+      Math.max(...p99.map((result) => result.ms)) - Math.min(...p99.map((result) => result.ms));
+    const buckets = identities.map((identity) =>
+      Array.from(
+        new Set(samples[identity].map((ms) => Math.floor(ms / LOGIN_ONLY_RESPONSE_FLOOR_MS))),
+      ),
+    );
+    expect(buckets).toEqual([[1], [1], [1], [1]]);
+    process.stdout.write(
+      `CANARY_BUCKETS ${JSON.stringify({ surface, buckets, p99GapMs: p99Gap })}\n`,
+    );
     for (const values of Object.values(samples))
       expect(Math.min(...values)).toBeGreaterThanOrEqual(LOGIN_ONLY_RESPONSE_FLOOR_MS);
     assertPrivateLogs();
@@ -625,10 +668,190 @@ it("saturated public and own-form entries refuse before body or identity work", 
     await Promise.all(releases.map((release) => (release ? release() : Promise.resolve())));
   }
 });
+it("a slow tail returns at the exact next bucket and logs only in after", async () => {
+  const { startLoginOnlyResponseFloor, LOGIN_ONLY_RESPONSE_FLOOR_EXCEEDED } =
+    await import("../../src/coursebuilder/login-only-response-floor");
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  const finish = startLoginOnlyResponseFloor();
+  await vi.advanceTimersByTimeAsync(LOGIN_ONLY_RESPONSE_FLOOR_MS + 100);
+  let completedAt: number | undefined;
+  const waiting = finish().then(() => {
+    completedAt = performance.now();
+    return completedAt;
+  });
+  expect(logs).toEqual([]);
+  await vi.advanceTimersByTimeAsync(LOGIN_ONLY_RESPONSE_FLOOR_MS - 101);
+  expect(completedAt).toBeUndefined();
+  await vi.advanceTimersByTimeAsync(1);
+  await waiting;
+  expect(completedAt).toBe(2 * LOGIN_ONLY_RESPONSE_FLOOR_MS);
+  expect(logs).toEqual([]);
+  await flushAfter();
+  expect(logs).toEqual([[LOGIN_ONLY_RESPONSE_FLOOR_EXCEEDED]]);
+});
+it.each(["public", "own-form"])(
+  "%s: a non-member keeps its first bucket while the previous member transaction is stalled",
+  async (surface) => {
+    fixture.dbDelayMs = 30;
+    await (surface === "public" ? signIn(MEMBER, false) : ownForm(MEMBER, false));
+    expect(fixture.tokens.size).toBe(0);
+    let release = fixture.onTokenInsert;
+    let reached = fixture.onTokenInsert;
+    fixture.tokenGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const started = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    fixture.onTokenInsert = reached;
+    const background = flushAfter();
+    try {
+      await started;
+      const before = performance.now();
+      await (surface === "public" ? signIn(UNKNOWN, false) : ownForm(UNKNOWN, false));
+      const elapsed = performance.now() - before;
+      expect(Math.floor(elapsed / LOGIN_ONLY_RESPONSE_FLOOR_MS)).toBe(1);
+      expect(fixture.tokens.size).toBe(0);
+      expect(sent).toHaveLength(0);
+      const authPools = fixture.pools.filter((pool) => pool.user === "auth");
+      expect(authPools.some((pool) => pool.connectionLimit === 2)).toBe(true);
+      expect(authPools.some((pool) => pool.connectionLimit === undefined)).toBe(true);
+      expect(authPools.every((pool) => pool.queueLimit === 50)).toBe(true);
+    } finally {
+      release();
+      await background;
+      await flushAfter();
+    }
+    expect(fixture.tokens.size).toBe(2);
+    expect(sent).toHaveLength(1);
+  },
+);
+it.each(["abort", "stall"])("all 50 slots return after %s with no writes or mail", async (mode) => {
+  await request("csrf");
+  const { NextRequest } = await import("next/server");
+  const route = await import("../../src/app/api/auth/[...nextauth]/route");
+  const { admitLoginOnlyRequest } =
+    await import("../../src/coursebuilder/login-only-response-floor");
+  const { LOGIN_ONLY_BODY_TIMEOUT_MS } =
+    await import("../../src/coursebuilder/login-only-request-body");
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  const controllers = Array.from({ length: 50 }, () => new AbortController());
+  const cancelled = vi.fn();
+  fixture.sql.length = 0;
+  const requests = controllers.map((controller) =>
+    route.POST(
+      new NextRequest(`${BASE}/api/auth/signin/postmark`, {
+        method: "POST",
+        signal: controller.signal,
+        body: new ReadableStream<Uint8Array>({ cancel: cancelled }),
+      }),
+    ),
+  );
+  expect(admitLoginOnlyRequest()).toBeNull();
+  if (mode === "abort") controllers.forEach((controller) => controller.abort());
+  const deadline =
+    mode === "abort"
+      ? LOGIN_ONLY_RESPONSE_FLOOR_MS
+      : Math.ceil(LOGIN_ONLY_BODY_TIMEOUT_MS / LOGIN_ONLY_RESPONSE_FLOOR_MS) *
+        LOGIN_ONLY_RESPONSE_FLOOR_MS;
+  await vi.advanceTimersByTimeAsync(deadline);
+  const responses = await Promise.all(requests);
+  expect(responses.map((response) => response.status)).toEqual(
+    Array.from({ length: 50 }, () => (mode === "abort" ? 499 : 408)),
+  );
+  expect(cancelled).toHaveBeenCalledTimes(50);
+  expect(fixture.sql).toEqual([]);
+  expect(fixture.tokens.size).toBe(0);
+  expect(sent).toHaveLength(0);
+  const released = Array.from({ length: 50 }, () => admitLoginOnlyRequest());
+  expect(released.every(Boolean)).toBe(true);
+  const waiting = Promise.all(released.map((finish) => (finish ? finish() : Promise.resolve())));
+  await vi.advanceTimersByTimeAsync(LOGIN_ONLY_RESPONSE_FLOOR_MS);
+  await waiting;
+});
+it("an abort after acknowledgment cannot discard committed delivery work", async () => {
+  const controller = new AbortController();
+  const csrf: unknown = await (await request("csrf")).json();
+  const token = csrf && typeof csrf === "object" ? Reflect.get(csrf, "csrfToken") : null;
+  if (typeof token !== "string") throw new Error("Missing CSRF");
+  await request("signin/postmark", {
+    method: "POST",
+    body: new URLSearchParams({ email: MEMBER, csrfToken: token }),
+    signal: controller.signal,
+    flushAfter: false,
+  });
+  expect(fixture.tokens.size).toBe(0);
+  controller.abort();
+  await flushAfter();
+  expect(fixture.tokens.size).toBe(2);
+  expect(sent).toHaveLength(1);
+});
+it("a replacement identity before deferred persistence gets neither token nor mail", async () => {
+  await signIn(MEMBER, false);
+  const user = fixture.users.get("existing");
+  if (!user) throw new Error("Missing fixture");
+  fixture.users.set("existing", { ...user, id: "replacement-id" });
+  await flushAfter();
+  expect(fixture.tokens.size).toBe(0);
+  expect(sent).toHaveLength(0);
+});
+it("token writes cannot run outside the deferred phase", async () => {
+  const { createLoginOnlyToken } = await import("../../src/server/login-only-token");
+  fixture.sql.length = 0;
+  await expect(
+    createLoginOnlyToken(
+      { identifier: MEMBER, token: "synthetic", expires: new Date() },
+      "existing",
+    ),
+  ).rejects.toThrow("requires deferred work");
+  expect(fixture.sql).toEqual([]);
+});
+it("an abort during the response bucket discards deferred issuance", async () => {
+  const controller = new AbortController();
+  const csrf: unknown = await (await request("csrf")).json();
+  const token = csrf && typeof csrf === "object" ? Reflect.get(csrf, "csrfToken") : null;
+  if (typeof token !== "string") throw new Error("Missing CSRF");
+  const floor = await import("../../src/coursebuilder/login-only-response-floor");
+  const admit = floor.admitLoginOnlyRequest;
+  let enter = fixture.onTokenInsert;
+  const entered = new Promise<void>((resolve) => {
+    enter = resolve;
+  });
+  vi.spyOn(floor, "admitLoginOnlyRequest").mockImplementation(() => {
+    const finish = admit();
+    return finish
+      ? () => {
+          enter();
+          return finish();
+        }
+      : null;
+  });
+  const response = request("signin/postmark", {
+    method: "POST",
+    body: new URLSearchParams({ email: MEMBER, csrfToken: token }),
+    signal: controller.signal,
+    flushAfter: false,
+  });
+  await entered;
+  // Abort only after the operation completes and before its padded ack. This
+  // barrier is a lifecycle event, not a sleep or an identity-based condition.
+  expect(fixture.sql.filter(({ sql }) => sql.startsWith("select "))).toHaveLength(6);
+  expect(fixture.tokens.size).toBe(0);
+  controller.abort();
+  await response;
+  await flushAfter();
+  expect(fixture.tokens.size).toBe(0);
+  expect(sent).toHaveLength(0);
+});
 it("binding insertion failure rolls back the ordinary token and keeps its fixed signal", async () => {
   fixture.failBindingInsert = true;
-  await signIn(MEMBER);
+  await signIn(MEMBER, false);
   expect(fixture.tokens.size).toBe(0);
+  expect(logs).toEqual([]);
+  expect(sent).toHaveLength(0);
+  await flushAfter();
+  expect(fixture.tokens.size).toBe(0);
+  expect(sent).toHaveLength(0);
   expect(logs.filter((args) => args[0] === "[auth] Login-only token persistence failed")).toEqual([
     ["[auth] Login-only token persistence failed"],
   ]);
@@ -862,9 +1085,7 @@ it.each([
           cookies: outwardCookies(fixture.responseHeaders.getSetCookie()),
         };
       }
-      expect(sent.length).toBe(
-        identity === "member" && (failure === "healthy" || failure === "token-store") ? 1 : 0,
-      );
+      expect(sent.length).toBe(identity === "member" && failure === "healthy" ? 1 : 0);
       expect(fixture.tokens.size).toBe(
         identity === "member" && (failure === "healthy" || failure === "provider") ? 2 : 0,
       );

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isLoginOnlyDeferredExecution } from "../coursebuilder/login-only-deferred-work";
 import { z } from "zod";
 import type { VerificationToken } from "@auth/core/adapters";
 import type { PoolConnection } from "mysql2/promise";
@@ -25,8 +26,11 @@ function bindingIdentifier(input: { identifier: string; token: string }) {
     .digest("hex")}`;
 }
 
-async function tokenTransaction<T>(operation: (connection: PoolConnection) => Promise<T>) {
-  const connection = await getAuthMysqlPool().getConnection();
+async function tokenTransaction<T>(
+  operation: (connection: PoolConnection) => Promise<T>,
+  purpose: "request" | "deferred-token" = "request",
+) {
+  const connection = await getAuthMysqlPool(purpose).getConnection();
   try {
     await connection.beginTransaction();
     const result = await operation(connection);
@@ -45,6 +49,7 @@ async function tokenTransaction<T>(operation: (connection: PoolConnection) => Pr
  * issuing CB user id. No schema change or dependence on app/DB clock agreement.
  */
 export async function createLoginOnlyToken(token: VerificationToken, userId: string) {
+  if (!isLoginOnlyDeferredExecution()) throw new Error("Token issuance requires deferred work");
   if (!parseBetaAuthEmail(token.identifier).success || !userId)
     throw new Error("Invalid token binding");
   await tokenTransaction(async (connection) => {
@@ -58,7 +63,7 @@ export async function createLoginOnlyToken(token: VerificationToken, userId: str
       userId,
       token.expires,
     ]);
-  });
+  }, "deferred-token");
   return token;
 }
 
