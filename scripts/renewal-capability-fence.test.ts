@@ -3,7 +3,11 @@ import { test } from "node:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { authCapabilityViolations } from "./auth-capability-fence";
+import {
+  authCapabilityViolations,
+  createCapabilityProgram,
+  type CapabilityBoundary,
+} from "./auth-capability-fence";
 
 const root = new URL("../", import.meta.url);
 const repoPath = z.string().regex(/^(?!\/)(?!.*\.\.)[a-zA-Z0-9_./-]+\.[cm]?[jt]sx?$/);
@@ -45,16 +49,35 @@ void test("the fixed renewal transport is reachable only by reasoned renewal job
     ...["apps/web/src", "apps/builder-egghead/src", "packages"].flatMap(files),
     ...boundaries.flatMap((entry) => Object.keys(entry.callers)),
   ]);
+  const program = createCapabilityProgram([
+    ...productionFiles,
+    ...boundaries.map((entry) => entry.module),
+  ]);
   for (const file of productionFiles) {
     const code = readFileSync(new URL(file, root), "utf8");
     for (const entry of boundaries)
       assert.deepEqual(
-        authCapabilityViolations(code, file, entry),
+        authCapabilityViolations(code, file, entry, program),
         [],
         `${file} -> ${entry.module}`,
       );
   }
 });
+function fixtureViolations(code: string, file: string, entry: CapabilityBoundary) {
+  const sources = new Map([
+    [
+      entry.module,
+      entry.exports
+        .map(
+          (name) => `export async function ${name}(input: unknown) { return { status: 'sent' }; }`,
+        )
+        .join("\n") + "\nexport function renewalEmail(input: unknown) { return input; }",
+    ],
+    [file, code],
+  ]);
+  const program = createCapabilityProgram([file, entry.module], sources);
+  return authCapabilityViolations(code, file, entry, program);
+}
 void test("an approved direct renewal call returns an ordinary receipt, not a capability", () => {
   const caller = "apps/web/src/subscriptions/renewal/runtime.ts";
   for (const code of [
@@ -62,11 +85,11 @@ void test("an approved direct renewal call returns an ordinary receipt, not a ca
     "import { sendRenewalNotice } from './delivery'; export async function job(input) { return sendRenewalNotice(input); }",
     "import { sendRenewalNotice } from './delivery'; export const job = async (input) => sendRenewalNotice(input);",
   ])
-    assert.deepEqual(authCapabilityViolations(code, caller, boundary), [], code);
+    assert.deepEqual(fixtureViolations(code, caller, boundary), [], code);
 });
 void test("non-capability renewal rendering and the sole defining declaration remain allowed", () => {
   assert.deepEqual(
-    authCapabilityViolations(
+    fixtureViolations(
       "import { renewalEmail } from '../subscriptions/renewal/delivery'; renewalEmail(recipient);",
       "apps/web/src/coursebuilder/other-mail.ts",
       boundary,
@@ -74,7 +97,7 @@ void test("non-capability renewal rendering and the sole defining declaration re
     [],
   );
   assert.deepEqual(
-    authCapabilityViolations(
+    fixtureViolations(
       "export async function sendRenewalNotice(input) { return { status: 'sent' }; }",
       boundary.module,
       boundary,
@@ -111,14 +134,11 @@ for (const fixture of [
 ])
   void test(`renewal transport refuses ${fixture.name}`, () => {
     assert.ok(
-      authCapabilityViolations(fixture.code, fixture.file, transportBoundary).length > 0,
+      fixtureViolations(fixture.code, fixture.file, transportBoundary).length > 0,
       fixture.name,
     );
   });
 for (const fixture of negatives)
   void test(`renewal capability refuses ${fixture.name}`, () => {
-    assert.ok(
-      authCapabilityViolations(fixture.code, fixture.file, boundary).length > 0,
-      fixture.name,
-    );
+    assert.ok(fixtureViolations(fixture.code, fixture.file, boundary).length > 0, fixture.name);
   });
