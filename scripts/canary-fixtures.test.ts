@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import mysql from "mysql2/promise";
 import { z } from "zod";
 import { applyCanary, canaryPlan, canaryTarget, main, readback } from "./canary-fixtures";
@@ -17,6 +17,24 @@ await test("explicit dedicated target, run id and --apply are required", async (
   assert.throws(() => canaryTarget({ DATABASE_URL: env.EGGHEAD_CANARY_DATABASE_URL }));
   assert.throws(() => canaryTarget({ ...env, EGGHEAD_CANARY_TARGET: "other/test" }));
   assert.throws(() => canaryTarget({ ...env, EGGHEAD_CANARY_DATABASE_URL: "not a url" }));
+  assert.throws(
+    () =>
+      canaryTarget({
+        ...env,
+        EGGHEAD_CANARY_DATABASE_URL: "mysql:///canary_test",
+        EGGHEAD_CANARY_TARGET: "/canary_test",
+      }),
+    /hostname/,
+  );
+  assert.throws(
+    () =>
+      canaryTarget({
+        ...env,
+        EGGHEAD_CANARY_DATABASE_URL: "mysql:/canary_test",
+        EGGHEAD_CANARY_TARGET: "/canary_test",
+      }),
+    /hostname/,
+  );
   assert.throws(() => canaryPlan("unsafe_%"));
   await assert.rejects(main(["create", "--run-id", run()], env), /--apply/);
   await assert.rejects(main(["cleanup", "--run-id", run()], env), /--apply/);
@@ -24,16 +42,25 @@ await test("explicit dedicated target, run id and --apply are required", async (
   assert.equal(canaryPlan(run()).users.length, 4);
 });
 
-await test("default plan succeeds without a reachable database or credentials in output", async () => {
-  // Port 1 cannot serve this test: successful plan proves no connection was attempted.
-  await main(["--run-id", run()], env);
+await test("offline plan and help need no target; named plan preflights its target", async () => {
+  await main(["--run-id", run()], {});
+  // A named target now must connect for the read-only metadata guard.
+  await assert.rejects(main(["--run-id", run()], env), /ECONNREFUSED/);
   const cli = spawnSync("pnpm", ["canary:fixtures", "--run-id", run()], {
     encoding: "utf8",
-    env: { ...process.env, ...env },
+    env: {
+      ...process.env,
+      EGGHEAD_CANARY_DATABASE_URL: undefined,
+      EGGHEAD_CANARY_TARGET: undefined,
+    },
   });
   assert.equal(cli.status, 0, cli.stderr);
   assert.match(cli.stdout, /sec-test\+eh-erased@qa.ratking.sh/);
   assert.doesNotMatch(cli.stdout + cli.stderr, /withheld|unused/);
+  const help = spawnSync("pnpm", ["canary:fixtures", "--help"], { encoding: "utf8" });
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /plain user with no grant/);
+  assert.match(help.stdout, /only counts as a pass if eh-paid received its link\nin the same run/);
 });
 
 const rawUrl = process.env["CANARY_MYSQL_TEST_URL"];
@@ -65,6 +92,47 @@ await test(
         egghead_OrganizationMembership: 0,
         egghead_Entitlement: 0,
       });
+      // An injected failure after two real successful inserts must roll back every row.
+      const execute = mock.method(connection, "execute");
+      execute.mock.mockImplementationOnce(async () => {
+        const [partial] = await connection.query(
+          "SELECT COUNT(*) AS n FROM egghead_User WHERE JSON_UNQUOTE(JSON_EXTRACT(fields, '$.canaryRunId')) = ?",
+          [plan.runId],
+        );
+        assert.equal(counts.parse(partial)[0]?.n, 2);
+        throw new Error("injected failure after second insert");
+      }, 2);
+      try {
+        await assert.rejects(applyCanary(connection, plan, "create"), /injected failure/);
+        assert.equal(execute.mock.callCount(), 3);
+      } finally {
+        execute.mock.restore();
+      }
+      const zero = await readback(connection, plan, false);
+      assert.ok(Object.values(zero).every((n) => n === 0));
+      assert.deepEqual(await applyCanary(connection, plan, "cleanup"), zero);
+      console.log(
+        "PASS failure after second insert: rollback zero; same-run cleanup is a clean no-op",
+      );
+
+      // Even an empty cascading dependent table makes the conservative cleanup
+      // guard refuse. Plan must reveal that and create must write nothing.
+      const probeTable = `qa_canary_cascade_${randomBytes(8).toString("hex")}`;
+      await connection.query(
+        `CREATE TABLE ${probeTable} (userId varchar(255), FOREIGN KEY (userId) REFERENCES egghead_User(id) ON DELETE CASCADE)`,
+      );
+      try {
+        await assert.rejects(
+          main(["plan", "--run-id", plan.runId], targetEnv),
+          /cascading foreign keys/,
+        );
+        await assert.rejects(applyCanary(connection, plan, "create"), /cascading foreign keys/);
+        await assert.rejects(applyCanary(connection, plan, "cleanup"), /cascading foreign keys/);
+        assert.deepEqual(await readback(connection, plan, false), zero);
+        console.log("PASS cascading FK: named plan/create/cleanup all refuse; zero fixture rows");
+      } finally {
+        await connection.query(`DROP TABLE ${probeTable}`);
+      }
       const created = await applyCanary(connection, plan, "create");
       assert.deepEqual(created, {
         egghead_User: 4,

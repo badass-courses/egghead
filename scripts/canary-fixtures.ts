@@ -1,5 +1,6 @@
 // Synthetic fixtures only. Lockjaw owns live execution and separate suppression writes.
-// plan never connects. Apply requires both the dedicated URL and its exact host/database.
+// Plan is offline without a target; a named target gets read-only cleanup preflight.
+// Apply requires both the dedicated URL and its exact host/database.
 import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
 import mysql, { type Connection } from "mysql2/promise";
@@ -50,6 +51,7 @@ export function canaryTarget(env: Readonly<Record<string, string | undefined>>) 
   } catch {
     throw new Error("Invalid EGGHEAD_CANARY_DATABASE_URL (value withheld)");
   }
+  if (!url.hostname.trim()) throw new Error("Expected mysql URL with an explicit hostname");
   if (url.protocol !== "mysql:" || !/^[a-zA-Z0-9_-]+$/.test(url.pathname.slice(1)))
     throw new Error("Expected mysql URL with an explicit database");
   const target = `${url.host}/${url.pathname.slice(1)}`;
@@ -158,14 +160,25 @@ async function assertNoForeignReferences(connection: Connection, plan: CanaryPla
     );
     for (const row of foreign) assertOwned(table, row, plan);
   });
-  // Refuse cascading FK deletes of unowned dependent rows, including future schema additions.
+}
+
+class CleanupSchemaRefusal extends Error {
+  constructor() {
+    super(
+      "Existing cascading foreign keys prevent safe cleanup. Refusing plan/create/cleanup; review dependencies before retrying.",
+    );
+  }
+}
+
+// Keep plan, create and cleanup on the same schema guard: never create fixtures
+// when their cleanup would be forbidden. This is a read-only metadata query.
+export async function assertCleanupSchema(connection: Connection) {
   const cascades = await rows(
     connection,
     "SELECT TABLE_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME IN (?,?,?,?) AND DELETE_RULE = 'CASCADE'",
     tables.map((table) => table.name),
   );
-  if (cascades.length)
-    throw new Error("Refusing cleanup with cascading foreign keys; review dependencies first");
+  if (cascades.length) throw new CleanupSchemaRefusal();
 }
 
 export async function applyCanary(
@@ -173,6 +186,7 @@ export async function applyCanary(
   plan: CanaryPlan,
   action: "create" | "cleanup",
 ) {
+  await assertCleanupSchema(connection);
   await connection.beginTransaction();
   try {
     if (action === "create") {
@@ -257,6 +271,15 @@ export async function applyCanary(
   return readback(connection, plan, action === "create");
 }
 
+export const CANARY_HELP = `Usage: pnpm canary:fixtures [plan|create --apply|cleanup --apply] --run-id <id>
+Without a target, plan prints an offline inventory. With EGGHEAD_CANARY_DATABASE_URL
+and exact EGGHEAD_CANARY_TARGET=host[:port]/database, plan checks cleanup schema
+read-only before create. Create and cleanup both enforce that same schema guard.
+The eh-erased CB fixture is a plain user with no grant. It is only erased for
+sign-in once the custodian separately adds its ErasureSuppression row.
+An empty eh-erased mailbox only counts as a pass if eh-paid received its link
+in the same run. This script never writes suppression or checks mailboxes.`;
+
 export async function main(
   args = process.argv.slice(2),
   env: Readonly<Record<string, string | undefined>> = process.env,
@@ -264,15 +287,27 @@ export async function main(
   const { values, positionals } = parseArgs({
     args,
     allowPositionals: true,
-    options: { apply: { type: "boolean", default: false }, "run-id": { type: "string" } },
+    options: {
+      apply: { type: "boolean", default: false },
+      "run-id": { type: "string" },
+      help: { type: "boolean", default: false },
+    },
   });
+  if (values.help) {
+    console.log(CANARY_HELP);
+    return;
+  }
   const action = z.enum(["plan", "create", "cleanup"]).parse(positionals[0] ?? "plan");
   if (positionals.length > 1 || (action === "plan" && values.apply))
     throw new Error("Usage: canary:fixtures [plan|create --apply|cleanup --apply] --run-id <id>");
   if (action !== "plan" && !values.apply) throw new Error("Writes require --apply");
   const plan = canaryPlan(runSchema.parse(values["run-id"]));
-  const target = canaryTarget(env);
-  console.log(`Target host/database: ${target.target}; run=${plan.runId}`);
+  const hasTarget =
+    env["EGGHEAD_CANARY_DATABASE_URL"] !== undefined || env["EGGHEAD_CANARY_TARGET"] !== undefined;
+  const target = action === "plan" && !hasTarget ? null : canaryTarget(env);
+  console.log(
+    `Target host/database: ${target?.target ?? "offline (no connection)"}; run=${plan.runId}`,
+  );
   console.log(
     JSON.stringify(
       {
@@ -291,9 +326,14 @@ export async function main(
       2,
     ),
   );
-  if (action === "plan") return;
+  if (!target) return;
   const connection = await mysql.createConnection(mysqlConnectionOptionsFromUrl(target.raw));
   try {
+    if (action === "plan") {
+      await assertCleanupSchema(connection);
+      console.log("PASS plan cleanup-schema preflight (read-only)");
+      return;
+    }
     const counts = await applyCanary(connection, plan, action);
     console.log(JSON.stringify(counts));
     console.log(`PASS ${action} readback${action === "cleanup" ? ": zero rows for run id" : ""}`);
@@ -303,7 +343,12 @@ export async function main(
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().catch(() => {
+  main().catch((error: unknown) => {
+    if (error instanceof CleanupSchemaRefusal) {
+      console.error(`FAIL canary fixtures: ${error.message}`);
+      process.exitCode = 1;
+      return;
+    }
     // Driver errors can contain connection details or SQL values. Never print them here.
     console.error(
       "FAIL canary fixtures: operation refused or readback failed; no credentials printed. Check target, run id, existing fixture addresses, ownership markers and DB permissions.",
