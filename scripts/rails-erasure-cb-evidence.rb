@@ -31,6 +31,7 @@ begin
   user_ids = Hash.new { |h, k| h[k] = [] }
   facts = []
   optout_bindings = Hash.new { |h, k| h[k] = [] }
+  unresolved_bindings = Hash.new(0)
   live_users = Hash.new { |h, k| h[k] = [] }
   scrambled = ->(email) { /\Auser_\d+_[0-9a-f]{8}@example\.com\z/.match?(email.to_s) }
   iso = ->(value) { value&.utc&.iso8601(3) }
@@ -60,6 +61,8 @@ begin
         if contact&.user_id
           user_ids[digest] << contact.user_id
           optout_bindings[digest] << [contact.user_id, 'contact']
+        else
+          unresolved_bindings[digest] += 1
         end
       end
     end
@@ -103,12 +106,14 @@ begin
           purchases << { createdAt: iso.call(gift.created_at), unrefunded: true, selfInitiated: false } if gift.created_at
         end
       end
-      bindings = optout_bindings[digest].uniq.filter_map do |bound_id, source|
+      bindings = optout_bindings[digest].uniq.map do |bound_id, source|
         owner = users.find { |user| user.id == bound_id }
-        next unless owner
-        { railsUserId: bound_id.to_s, optOutSource: source, scrambled: scrambled.call(owner.email),
-          namesClear: %w[first_name last_name].all? { |name| owner.has_attribute?(name) && owner[name].to_s.strip.empty? },
-          canContact: owner.has_attribute?(:can_contact) ? owner[:can_contact] : nil,
+        unresolved_bindings[digest] += 1 unless owner
+        # A dangling identity is unresolved evidence, not permission to discard
+        # one side of a collision and authorize the surviving identity.
+        { railsUserId: bound_id.to_s, optOutSource: source, scrambled: !!owner && scrambled.call(owner.email),
+          namesClear: !!owner && %w[first_name last_name].all? { |name| owner.has_attribute?(name) && owner[name].to_s.strip.empty? },
+          canContact: owner && owner.has_attribute?(:can_contact) ? owner[:can_contact] : nil,
           otherLiveUsers: live_users[digest].uniq.count { |id| id != bound_id } }
       end
       source_record = events.find { |row| row.fetch('hmac') == digest }
@@ -120,7 +125,7 @@ begin
       authority_conflict = !!unresolved_custody && !upper_bound
       # Every association read above must succeed. Any error aborts this read-only
       # transaction and emits no evidence; temporal ambiguity does not flip this.
-      extra = { preAxiomReadComplete: true, preAxiomLiveSubscriptions: live_subscription_count, preAxiomBindings: bindings, resolvedRailsUserId: users.length == 1 ? users.first.id.to_s : nil, authorityConflict: authority_conflict, custodyUnresolvedUpperBound: !!upper_bound }
+      extra = { preAxiomReadComplete: true, preAxiomLiveSubscriptions: live_subscription_count, preAxiomUnresolvedBindings: unresolved_bindings[digest], preAxiomBindings: bindings, resolvedRailsUserId: users.length == 1 ? users.first.id.to_s : nil, authorityConflict: authority_conflict, custodyUnresolvedUpperBound: !!upper_bound }
       extra[:authoritySource] = source_record.fetch('source') if source_record
       erasure_at = dates[digest]
       erasure_at = Time.iso8601(erasure_at).utc.iso8601(3) if erasure_at

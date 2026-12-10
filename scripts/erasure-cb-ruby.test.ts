@@ -132,6 +132,7 @@ void test("actual Ruby exporter runs read-only model fixture and Node opens its 
             ![
               "preAxiomBindings",
               "preAxiomReadComplete",
+              "preAxiomUnresolvedBindings",
               "preAxiomLiveSubscriptions",
               "resolvedRailsUserId",
               "authoritySource",

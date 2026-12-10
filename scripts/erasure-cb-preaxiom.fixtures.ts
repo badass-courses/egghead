@@ -33,6 +33,7 @@ export async function fixture() {
     purchases: [],
     coverage: "complete",
     preAxiomReadComplete: true,
+    preAxiomUnresolvedBindings: 0,
     preAxiomLiveSubscriptions: 0,
     resolvedRailsUserId: "17",
     preAxiomBindings: [
@@ -51,7 +52,10 @@ export async function fixture() {
   ]);
   return { hmac, snapshot, facts, stripe };
 }
-export async function planFixture(input: Awaited<ReturnType<typeof fixture>>) {
+export async function planFixture(
+  input: Awaited<ReturnType<typeof fixture>>,
+  suppressionKey = key,
+) {
   const columns: Column[] = Object.entries(input.snapshot).flatMap(([table, rows]) =>
     [...new Set(rows.flatMap((row) => Object.keys(row)))].map((column) => ({
       table,
@@ -69,7 +73,7 @@ export async function planFixture(input: Awaited<ReturnType<typeof fixture>>) {
   return buildPlan({
     snapshot: input.snapshot,
     columns,
-    key,
+    key: suppressionKey,
     asOf: Date.parse("2026-12-10T18:00:00Z"),
     stripe: input.stripe,
     rails: new Map([[input.hmac, input.facts]]),

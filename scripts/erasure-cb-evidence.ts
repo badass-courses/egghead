@@ -79,6 +79,7 @@ export const backupSchema = z.object({
 export const railsFactSchema = z.object({
   preAxiomBindings: z.array(preAxiomBindingSchema).optional(),
   preAxiomReadComplete: z.boolean().optional(),
+  preAxiomUnresolvedBindings: z.number().int().nonnegative().optional(),
   preAxiomLiveSubscriptions: z.number().int().nonnegative().optional(),
   authoritySource: z.enum(["axiom-completed-deletion-start", "custody-erase-receipt"]).optional(),
   authorityConflict: z.boolean().optional(),

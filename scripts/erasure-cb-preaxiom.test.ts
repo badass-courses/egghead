@@ -296,7 +296,11 @@ void test("complete but ambiguous binding holds only that person; actual partial
   const plan = mergePlans([await planFixture(ambiguous), await planFixture(clean)]);
   assert.equal(
     plan.candidates.find((candidate) => candidate.id === "synthetic")?.holdReason,
-    "binding_unclear",
+    "AUTHORITY_SOURCE_CONFLICT",
+  );
+  assert.deepEqual(
+    publicReceipt({ plan, key, source: "fixture", schema: "fixture", asOf: 0 }).holdReasons,
+    { AUTHORITY_SOURCE_CONFLICT: 1 },
   );
   assert.equal(plan.candidates.find((candidate) => candidate.id === "second")?.group, "delete");
   const matches = new Map([
@@ -317,6 +321,67 @@ void test("complete but ambiguous binding holds only that person; actual partial
     ),
     false,
   );
+});
+
+void test("clockless authority cannot override existing paid or coverage holds", async () => {
+  await sequence(["stripe-recent-paid", "rails-purchase", "coverage"] as const, async (kind) => {
+    const input = await fixture();
+    if (kind === "stripe-recent-paid")
+      input.stripe.set("synthetic", {
+        live: 0,
+        latest: 0,
+        complete: true,
+        openDisputes: 0,
+        recentPaid: true,
+      });
+    else if (kind === "rails-purchase")
+      input.facts.purchases.push({
+        createdAt: "2026-12-01T00:00:00Z",
+        unrefunded: true,
+        selfInitiated: false,
+      });
+    else
+      input.snapshot["egghead_UnreviewedNativeActivity"] = [
+        { id: "unmapped", userId: "synthetic" },
+      ];
+    const plan = await planFixture(input);
+    assert.notEqual(plan.candidates[0]?.group, "delete", kind);
+    assert.equal(
+      plan.candidates[0]?.authoritySource,
+      undefined,
+      "a held candidate gets no clockless deletion commitment",
+    );
+    if (kind !== "coverage") {
+      assert.equal(plan.candidates[0]?.holdReason, "paid");
+      assert.deepEqual(
+        publicReceipt({ plan, key, source: "fixture", schema: "fixture", asOf: 0 }).holdReasons,
+        { paid: 1 },
+      );
+    }
+  });
+});
+
+void test("missing and blank subscription status in both sources, or an unknown JSON status, holds", async () => {
+  await sequence(["Subscription", "MerchantSubscription"], async (table) => {
+    await sequence(
+      [
+        {},
+        { status: null, fields: "{}" },
+        { status: "", fields: '{"status":""}' },
+        { fields: '{"status":"unknown"}' },
+        { status: "", fields: '{"status":"canceled"}' },
+      ],
+      async (statusFields) => {
+        const input = await fixture();
+        input.snapshot[`egghead_${table}`] = [
+          { id: "fallback-status", userId: "synthetic", ...statusFields },
+        ];
+        const plan = await planFixture(input);
+        assert.notEqual(plan.candidates[0]?.group, "delete");
+        assert.equal(plan.candidates[0]?.holdReason, "stripe_unknown");
+      },
+    );
+  });
 });
 
 void test("CB subscription status must be recognized; only explicit terminal states are not live", async () => {

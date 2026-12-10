@@ -75,6 +75,7 @@ export type RailsFacts = {
   // Zod optional boundary fields may be explicitly undefined in parsed v2 evidence.
   preAxiomBindings?: PreAxiomBinding[] | undefined;
   preAxiomReadComplete?: boolean | undefined;
+  preAxiomUnresolvedBindings?: number | undefined;
   preAxiomLiveSubscriptions?: number | undefined;
   authoritySource?: Exclude<AuthoritySource, "pre-axiom-binding"> | undefined;
   authorityConflict?: boolean | undefined;
@@ -615,15 +616,18 @@ export async function buildPlan(input: {
             ? Math.max(...activityDates) <= importedAt
             : null,
     };
-    candidate.group = timeUnknown
-      ? "erasure-time-unknown"
-      : candidate.paidChargesAfterErasure > 0
+    // Preserve the existing safety classification independently of whether a
+    // time authority exists. A new authority may fill only the missing authority,
+    // never erase an already established money, return or coverage hold.
+    const reviewedGroup =
+      candidate.paidChargesAfterErasure > 0
         ? "charged after erasure"
         : candidate.liveSubscriptions > 0 || railsPaid || recent || stripeState?.recentPaid
           ? "paid"
           : selfPurchase || returned
             ? "returned"
             : "delete";
+    candidate.group = timeUnknown ? "erasure-time-unknown" : reviewedGroup;
     // Scan email columns using the same HMAC, never SQL collation/equality. JSON strings are
     // matched exactly to known IDs/emails, not substrings or LIKE. Unmapped matches stop apply.
     for (const [table, source] of Object.entries(snapshot)) {
@@ -844,11 +848,16 @@ export async function buildPlan(input: {
     if (
       rail?.authorityConflict ||
       candidate.blockers.includes("AUTHORITY_SOURCE_CONFLICT") ||
-      (!timeUnknown && bindingConflict)
+      new Set(rail?.preAxiomBindings?.map((binding) => binding.railsUserId)).size > 1 ||
+      bindingConflict
     ) {
       candidate.holdReason = "AUTHORITY_SOURCE_CONFLICT";
       candidate.blockers.push("AUTHORITY_SOURCE_CONFLICT");
       candidate.group = timeUnknown ? "erasure-time-unknown" : "held: unresolved coverage";
+    } else if ((rail?.preAxiomUnresolvedBindings ?? 0) > 0) {
+      candidate.holdReason = "binding_unclear";
+      candidate.group = timeUnknown ? "erasure-time-unknown" : "held: unresolved coverage";
+      candidate.blockers.push("binding_unclear");
     } else if (rail?.custodyUnresolvedUpperBound) {
       candidate.holdReason = "custody_unresolved_upper_bound";
       candidate.group = "erasure-time-unknown";
@@ -863,7 +872,13 @@ export async function buildPlan(input: {
     } else if (timeUnknown) {
       const reason = preAxiomHold({ user, rails: rail, selected, stripe: stripeState });
       if (reason) candidate.holdReason = reason;
-      else {
+      else if (reviewedGroup !== "delete") {
+        candidate.holdReason = reviewedGroup === "returned" ? "returned" : "paid";
+      } else if (
+        candidate.group === "erasure-time-unknown" &&
+        !candidate.blockers.length &&
+        !blockers.length
+      ) {
         candidate.authoritySource = "pre-axiom-binding";
         candidate.group = "delete";
         candidate.authorityCommitment = keyed(

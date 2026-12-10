@@ -17,6 +17,7 @@ export type AuthoritySource =
   | "custody-erase-receipt"
   | "pre-axiom-binding";
 export type PreAxiomHold =
+  | "AUTHORITY_SOURCE_CONFLICT"
   | "binding_unclear"
   | "returned"
   | `cb_activity:${string}`
@@ -101,7 +102,9 @@ export function preAxiomHold(input: {
   const binding = bindings?.find(
     (item) => item.railsUserId === id && item.optOutSource === "login",
   );
-  if (!id || !bindings || new Set(bindings.map((item) => item.railsUserId)).size !== 1 || !binding)
+  if (bindings && new Set(bindings.map((item) => item.railsUserId)).size > 1)
+    return "AUTHORITY_SOURCE_CONFLICT";
+  if (!id || !bindings || !binding || rails?.preAxiomUnresolvedBindings !== 0)
     return "binding_unclear";
   if (binding.otherLiveUsers > 0) return "returned";
   if (!binding.scrambled || !binding.namesClear || binding.canContact !== false)
@@ -178,7 +181,13 @@ export function preAxiomHold(input: {
     rails.preAxiomLiveSubscriptions === undefined
   )
     return "stripe_unknown";
-  if (stripe.live > 0 || stripe.openDisputes > 0 || rails.preAxiomLiveSubscriptions > 0)
+  if (
+    stripe.live > 0 ||
+    stripe.openDisputes > 0 ||
+    stripe.recentPaid ||
+    (stripe.paidChargesAfterErasure ?? 0) > 0 ||
+    rails.preAxiomLiveSubscriptions > 0
+  )
     return "paid";
   return null;
 }

@@ -7,8 +7,8 @@ import mysql from "mysql2/promise";
 import { sequence } from "./erasure-cb-sequence";
 import { fixtureStatements } from "./fixtures/erasure-cb/schema";
 import { fixture } from "./erasure-cb-preaxiom.fixtures";
-import { preAxiomHold } from "./erasure-cb-preaxiom";
-import { buildPlan } from "./erasure-cb-model";
+import { preAxiomHold, preAxiomCoverageBlockers } from "./erasure-cb-preaxiom";
+import { buildPlan, publicReceipt, resolveHolds } from "./erasure-cb-model";
 import { targeted, discover } from "./erasure-cb-reads";
 import { inventory, identifier, type Db } from "./erasure-cb-store";
 
@@ -96,6 +96,55 @@ void test("native bounded closure classifies binding, every activity table, impo
     });
   };
   assert.equal((await evaluate()).candidates[0]?.group, "delete");
+  const ownBinding = input.facts.preAxiomBindings?.[0];
+  assert.ok(ownBinding);
+  input.facts.preAxiomBindings?.push({ ...ownBinding, railsUserId: "18" });
+  input.facts.resolvedRailsUserId = null;
+  const collision = await evaluate();
+  assert.notEqual(collision.candidates[0]?.group, "delete");
+  assert.equal(collision.candidates[0]?.holdReason, "AUTHORITY_SOURCE_CONFLICT");
+  assert.deepEqual(
+    publicReceipt({
+      plan: collision,
+      key: "synthetic-pre-axiom-key",
+      source: "fixture",
+      schema: "fixture",
+      asOf: 0,
+    }).holdReasons,
+    { AUTHORITY_SOURCE_CONFLICT: 1 },
+  );
+  input.facts.preAxiomBindings?.pop();
+  input.facts.resolvedRailsUserId = "17";
+  const budgetDiscovery = await discover(db, columns, "synthetic-pre-axiom-key"),
+    budgetMatch = budgetDiscovery.matches.get("synthetic");
+  assert.ok(budgetMatch);
+  let escaped: Awaited<ReturnType<typeof targeted>> | undefined;
+  await assert.rejects(async () => {
+    escaped = await targeted({
+      db,
+      columns,
+      id: "synthetic",
+      match: budgetMatch,
+      discovery: budgetDiscovery,
+      lock: false,
+      deadlineAt: performance.now() - 1,
+    });
+  }, /TRANSACTION_READ_BUDGET_EXCEEDED/);
+  assert.equal(escaped, undefined, "failed bounded read returns no candidate evidence");
+  const freshPlan = await evaluate();
+  const budgetBlockers = preAxiomCoverageBlockers({
+    rails: new Map([[input.hmac, input.facts]]),
+    stripe: input.stripe,
+    matches: budgetDiscovery.matches,
+    incompleteReads: 1,
+  });
+  const held = resolveHolds({ candidates: freshPlan.candidates, blockers: budgetBlockers });
+  assert.equal(
+    held.candidates.some((candidate) => candidate.group === "delete"),
+    false,
+    "a fresh later read cannot wash away a batch read failure",
+  );
+  assert.deepEqual(held.blockers, ["PRE_AXIOM_PARTIAL_READ"]);
   await insert("ResourceProgress", {
     userId: "synthetic",
     resourceId: "imported",

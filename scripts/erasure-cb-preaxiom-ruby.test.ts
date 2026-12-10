@@ -11,11 +11,13 @@ import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { openPlan } from "./erasure-cb-pass";
 import { railsEvidenceSchema } from "./erasure-cb-evidence";
 import { decryptTransport } from "./erasure-cb-transport";
-import { sha } from "./erasure-cb-model";
+import { sha, publicReceipt } from "./erasure-cb-model";
+import { fixture, planFixture } from "./erasure-cb-preaxiom.fixtures";
 import { sequence } from "./erasure-cb-sequence";
 import { axiomAuthoritySchema } from "./erasure-cb-authority-contract";
 import { mergeCustodyAuthority } from "./erasure-cb-custody-authority";
 import { fixtureCustodyRecord, fixtureCustodyBytes } from "./fixtures/erasure-cb/custody-authority";
+import { fixtureAuthority } from "./fixtures/erasure-cb/completed-authority";
 
 const run = promisify(execFile);
 const file = (name: string) =>
@@ -25,6 +27,124 @@ const recipient = generateKeyPairSync("rsa", {
   publicKeyEncoding: { type: "spki", format: "pem" },
   privateKeyEncoding: { type: "pkcs8", format: "pem" },
 });
+void test("actual Ruby retains dangling own-login identities and the plan holds their collision", async () => {
+  const vectors = z
+    .object({ key: z.string() })
+    .parse(JSON.parse(await readFile(file("normalization-vectors.json"), "utf8")));
+  const email = "original@example.invalid",
+    hmac = await suppressionHmac(email, vectors.key);
+  const base = z
+    .record(z.string(), z.array(z.record(z.string(), z.unknown())))
+    .parse(JSON.parse(await readFile(file("rails-models.json"), "utf8")));
+  const owner = base["User"]?.find((row) => row["id"] === 2);
+  assert.ok(owner);
+  Object.assign(owner, {
+    email: "user_2_abcdef12@example.com",
+    first_name: null,
+    last_name: null,
+    can_contact: false,
+  });
+  const dir = await mkdtemp(`${process.env["TMPDIR"] ?? tmpdir()}/preaxiom-dangling-`);
+  const candidateBytes = await readFile(file("candidates.json"), "utf8"),
+    candidates = z.object({ hmacs: z.array(z.string()) }).parse(JSON.parse(candidateBytes));
+  const clocklessAuthority = fixtureAuthority({
+      candidateBytes,
+      candidateCount: candidates.hmacs.length,
+      records: [],
+    }),
+    authorityPath = `${dir}/clockless-authority.json`;
+  await writeFile(authorityPath, clocklessAuthority, { mode: 0o600, flag: "wx" });
+  await sequence(
+    ["clean", "dangling-owner", "dangling-contact", "ownerless-contact"] as const,
+    async (kind) => {
+      const models = structuredClone(base),
+        optouts = models["Mailkick::OptOut"];
+      assert.ok(optouts);
+      optouts.push({
+        active: true,
+        list: null,
+        email,
+        email_hmac: hmac,
+        user_type: "User",
+        user_id: 2,
+      });
+      if (kind === "dangling-owner")
+        optouts.push({
+          active: true,
+          list: null,
+          email,
+          email_hmac: hmac,
+          user_type: "User",
+          user_id: 999,
+        });
+      else if (kind === "dangling-contact" || kind === "ownerless-contact") {
+        optouts.push({
+          active: true,
+          list: null,
+          email,
+          email_hmac: hmac,
+          user_type: "Contact",
+          user_id: 999,
+        });
+        if (kind === "ownerless-contact") models["Contact"]?.push({ id: 999, user_id: null });
+      }
+      const modelPath = `${dir}/models-${kind}.json`,
+        output = `${dir}/sealed-${kind}`;
+      await writeFile(modelPath, JSON.stringify(models), { mode: 0o600, flag: "wx" });
+      const result = await run("ruby", [file("rails-runner.rb")], {
+        env: {
+          ...process.env,
+          ERASURE_FIXTURE_RAISE: "0",
+          ERASURE_FIXTURE_MODELS: modelPath,
+          ERASURE_SUPPRESSION_HMAC_KEY: vectors.key,
+          EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: vectors.key,
+          ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM: recipient.publicKey,
+          ERASURE_CANDIDATE_FILE: file("candidates.json"),
+          ERASURE_DATE_AUTHORITY_FILE: authorityPath,
+          ERASURE_DATE_AUTHORITY_SHA256: sha(clocklessAuthority),
+          ERASURE_RAILS_EVIDENCE_OUT: output,
+        },
+      });
+      const facts = railsEvidenceSchema.parse(
+        openPlan(
+          decryptTransport(result.stdout, recipient.privateKey).toString(),
+          vectors.key,
+          "rails-evidence",
+        ),
+      );
+      const evidence = facts.facts.find((fact) => fact.hmac === hmac)?.evidence;
+      assert.ok(evidence);
+      assert.equal(evidence.erasureAt, null);
+      assert.equal(evidence.preAxiomReadComplete, true);
+      assert.equal(evidence.preAxiomUnresolvedBindings, kind === "clean" ? 0 : 1);
+      if (kind === "dangling-owner")
+        assert.ok(
+          evidence.preAxiomBindings?.some((binding) => binding.railsUserId === "999"),
+          "unresolvable identity must not disappear",
+        );
+      const input = await fixture();
+      input.hmac = hmac;
+      input.facts = evidence;
+      const user = input.snapshot["egghead_User"]?.[0],
+        tombstone = input.snapshot["egghead_ErasureSuppression"]?.[0];
+      assert.ok(user && tombstone);
+      Object.assign(user, { email, legacyRailsUserId: "2", fields: '{"legacyRailsUserId":"2"}' });
+      tombstone["hmac"] = hmac;
+      const plan = await planFixture(input, vectors.key);
+      assert.equal(plan.candidates[0]?.group === "delete", kind === "clean");
+      if (kind !== "clean") {
+        const reason = kind === "dangling-owner" ? "AUTHORITY_SOURCE_CONFLICT" : "binding_unclear";
+        assert.equal(plan.candidates[0]?.holdReason, reason);
+        assert.deepEqual(
+          publicReceipt({ plan, key: vectors.key, source: "fixture", schema: "fixture", asOf: 0 })
+            .holdReasons,
+          { [reason]: 1 },
+        );
+      }
+    },
+  );
+});
+
 void test("actual Ruby sealed binding facts use own opt-out HMAC after scramble, distinguish contacts and count live twins", async () => {
   const vectors = z
     .object({ key: z.string() })
