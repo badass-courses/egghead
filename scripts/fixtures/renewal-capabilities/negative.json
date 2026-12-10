@@ -1,0 +1,112 @@
+[
+  {
+    "name": "unproved variable import",
+    "file": "apps/web/src/subscriptions/renewal/runtime.ts",
+    "code": "const path = './delivery'; const transport = await import(path); transport.sendRenewalNotice(input);"
+  },
+  {
+    "name": "unproved variable require",
+    "file": "apps/web/src/subscriptions/renewal/runtime.ts",
+    "code": "const path = './delivery'; const transport = require(path); transport.sendRenewalNotice(input);"
+  },
+  {
+    "name": "another mail path imports the exception",
+    "file": "apps/web/src/coursebuilder/other-mail.ts",
+    "code": "import { sendRenewalNotice } from '../subscriptions/renewal/delivery'; await sendRenewalNotice(input);"
+  },
+  {
+    "name": "approved caller renames the import",
+    "file": "apps/web/src/subscriptions/renewal/runtime.ts",
+    "code": "import { sendRenewalNotice as send } from './delivery'; await send(input);"
+  },
+  {
+    "name": "approved caller aliases the function",
+    "file": "apps/web/src/subscriptions/renewal/runtime.ts",
+    "code": "import { sendRenewalNotice } from './delivery'; const send = sendRenewalNotice; await send(input);"
+  },
+  {
+    "name": "approved caller returns the capability",
+    "file": "apps/web/src/subscriptions/renewal/runtime.ts",
+    "code": "import { sendRenewalNotice } from './delivery'; function leak() { return sendRenewalNotice; }"
+  },
+  {
+    "name": "approved caller stashes the capability",
+    "file": "apps/web/src/subscriptions/renewal/runtime.ts",
+    "code": "import { sendRenewalNotice } from './delivery'; const transport = { send: sendRenewalNotice };"
+  },
+  {
+    "name": "approved caller forwards to another function",
+    "file": "apps/web/src/subscriptions/renewal/runtime.ts",
+    "code": "import { sendRenewalNotice } from './delivery'; accept(sendRenewalNotice);"
+  },
+  {
+    "name": "re-export",
+    "file": "apps/web/src/subscriptions/renewal/runtime.ts",
+    "code": "export { sendRenewalNotice } from './delivery';"
+  },
+  {
+    "name": "star re-export",
+    "file": "apps/web/src/subscriptions/renewal/runtime.ts",
+    "code": "export * from './delivery';"
+  },
+  {
+    "name": "local re-export",
+    "file": "apps/web/src/subscriptions/renewal/runtime.ts",
+    "code": "import { sendRenewalNotice } from './delivery'; export { sendRenewalNotice };"
+  },
+  {
+    "name": "namespace acquisition",
+    "file": "apps/web/src/subscriptions/renewal/runtime.ts",
+    "code": "import * as transport from './delivery'; await transport.sendRenewalNotice(input);"
+  },
+  {
+    "name": "dynamic acquisition",
+    "file": "apps/web/src/subscriptions/renewal/runtime.ts",
+    "code": "const { sendRenewalNotice } = await import('./delivery'); await sendRenewalNotice(input);"
+  },
+  {
+    "name": "require acquisition",
+    "file": "apps/web/src/subscriptions/renewal/runtime.ts",
+    "code": "const { sendRenewalNotice } = require('./delivery'); sendRenewalNotice(input);"
+  },
+  {
+    "name": "call",
+    "file": "apps/web/src/subscriptions/renewal/runtime.ts",
+    "code": "import { sendRenewalNotice } from './delivery'; sendRenewalNotice.call(null, input);"
+  },
+  {
+    "name": "apply",
+    "file": "apps/web/src/subscriptions/renewal/runtime.ts",
+    "code": "import { sendRenewalNotice } from './delivery'; sendRenewalNotice.apply(null, [input]);"
+  },
+  {
+    "name": "bind",
+    "file": "apps/web/src/subscriptions/renewal/runtime.ts",
+    "code": "import { sendRenewalNotice } from './delivery'; const send = sendRenewalNotice.bind(null);"
+  },
+  {
+    "name": "Reflect apply",
+    "file": "apps/web/src/subscriptions/renewal/runtime.ts",
+    "code": "import { sendRenewalNotice } from './delivery'; Reflect.apply(sendRenewalNotice, null, [input]);"
+  },
+  {
+    "name": "definition module aliases the capability",
+    "file": "apps/web/src/subscriptions/renewal/delivery.ts",
+    "code": "export async function sendRenewalNotice(input) { return {}; } export const escape = sendRenewalNotice;"
+  },
+  {
+    "name": "definition module returns the capability",
+    "file": "apps/web/src/subscriptions/renewal/delivery.ts",
+    "code": "export async function sendRenewalNotice(input) { return {}; } export function escape() { return sendRenewalNotice; }"
+  },
+  {
+    "name": "definition module calls its own exception through a new export",
+    "file": "apps/web/src/subscriptions/renewal/delivery.ts",
+    "code": "export async function sendRenewalNotice(input) { return {}; } export function otherMail(input) { return sendRenewalNotice(input); }"
+  },
+  {
+    "name": "definition module adds a default capability export",
+    "file": "apps/web/src/subscriptions/renewal/delivery.ts",
+    "code": "export async function sendRenewalNotice(input) { return {}; } export default sendRenewalNotice;"
+  }
+]

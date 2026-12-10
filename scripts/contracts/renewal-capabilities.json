@@ -1,0 +1,19 @@
+[
+  {
+    "module": "apps/web/src/subscriptions/renewal/delivery.ts",
+    "exports": ["sendRenewalNotice"],
+    "callers": {
+      "apps/web/src/subscriptions/renewal/runtime.ts": "The renewal job's provider adapter invokes the fixed-template transport only after renewal eligibility and journal handling. No other mail path acquires this exception."
+    },
+    "usage": "direct-call"
+  },
+  {
+    "module": "apps/web/src/subscriptions/renewal/runtime.ts",
+    "exports": ["renewalDependencies"],
+    "callers": {
+      "apps/web/src/inngest/subscription-renewal.ts": "The scheduled renewal job and its candidate retries own eligibility, journal handling and the provider dependency lifecycle.",
+      "scripts/subscription-renewal-dry-run.ts": "The renewal-only reader command explicitly requests dry-run dependencies; delivery is disabled and it never obtains writer configuration."
+    },
+    "usage": "direct-call"
+  }
+]

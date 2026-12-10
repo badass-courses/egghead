@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chmod, readFile, writeFile, readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -34,6 +34,26 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
   const previous = new Map<string, string | undefined>();
   const readerUser = `lift_reader_${Date.now()}`;
   const errorStreams: string[] = [];
+  const rejectedErrors: { label: string; message: string; stack: string }[] = [];
+  const streamInventory: string[] = [];
+  const captureRejected = (label: string, error: unknown) => {
+    assert.ok(error instanceof Error);
+    rejectedErrors.push({ label, message: error.message, stack: error.stack ?? "" });
+  };
+  const rejectExpected = async (
+    label: string,
+    action: Promise<unknown>,
+    matcher?: RegExp | ((error: unknown) => boolean),
+  ) => {
+    await assert.rejects(action, (error: unknown) => {
+      captureRejected(label, error);
+      if (matcher instanceof RegExp) {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, matcher);
+      } else if (matcher) return matcher(error);
+      return true;
+    });
+  };
   try {
     await db.execute(`CREATE DATABASE \`${schema}\``);
     await db.changeUser({ database: schema });
@@ -47,7 +67,7 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
     );
     await db.execute(
       "INSERT INTO egghead_ErasureSuppression (hmac,source,createdAt) VALUES (?,?,'2026-01-01')",
-      [f.hash, "Sensitive Person payer@example.invalid"],
+      [f.hash, "Sensitive Person payer@example.invalid raw-provenance-canary"],
     );
     const captured = await capture(f.rows, f.hash);
     const dir = join(captured.fixturePaths.data, "..");
@@ -111,6 +131,10 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
         stdout = result.stdout;
         stderr = result.stderr;
       } catch (error) {
+        captureRejected(
+          `lift-check-${expected === 2 ? "active" : override["RETURNED_LIFT_DATABASE_URL"] ? "db-error" : "parse-error"}`,
+          error,
+        );
         assert.ok(error instanceof Error);
         const code: unknown = Reflect.get(error, "code");
         assert.equal(typeof code, "number");
@@ -118,6 +142,10 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
         stdout = String(Reflect.get(error, "stdout"));
         stderr = String(Reflect.get(error, "stderr"));
       }
+      streamInventory.push(
+        `lift-check-${expected === 0 ? "clear" : expected === 2 ? "active" : override["RETURNED_LIFT_DATABASE_URL"] ? "db-error" : "parse-error"}:stdout`,
+        `lift-check-${expected === 0 ? "clear" : expected === 2 ? "active" : override["RETURNED_LIFT_DATABASE_URL"] ? "db-error" : "parse-error"}:stderr`,
+      );
       errorStreams.push(stdout, stderr);
       assert.equal(status, expected);
       assert.equal(
@@ -167,7 +195,8 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
           database: schema,
         });
         try {
-          await assert.rejects(
+          await rejectExpected(
+            "readonly-write-denied",
             readonly.execute("UPDATE egghead_ErasureSuppression SET liftedAt=NULL"),
           );
         } finally {
@@ -201,8 +230,14 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
       "dry run and bad hash cannot lift; missing receipt refuses before writes",
       async () => {
         assert.equal((await runReturnedPayerLift(base)).dryRun, true);
-        await assert.rejects(runReturnedPayerLift([...base, "--hash", "f".repeat(64), "--apply"]));
-        await assert.rejects(runReturnedPayerLift([...base, "--apply", "--proof-reader", reader]));
+        await rejectExpected(
+          "bad-hash-preflight",
+          runReturnedPayerLift([...base, "--hash", "f".repeat(64), "--apply"]),
+        );
+        await rejectExpected(
+          "missing-receipt",
+          runReturnedPayerLift([...base, "--apply", "--proof-reader", reader]),
+        );
         assert.equal(
           (await bridgeRows(db, "SELECT liftedAt FROM egghead_ErasureSuppression"))[0]?.[
             "liftedAt"
@@ -224,7 +259,8 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
         const audits = canonicalBridge(
           await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppressionAudit ORDER BY id"),
         );
-        await assert.rejects(
+        await rejectExpected(
+          "bad-hash-complete-writer",
           runReturnedPayerLift([
             ...base.map((value) => (value === hash ? "f".repeat(64) : value)),
             "--apply",
@@ -251,7 +287,8 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
     );
     await t.test("world-readable proof and overwriting custody files refuse", async () => {
       await chmod(proofPath, 0o644);
-      await assert.rejects(
+      await rejectExpected(
+        "world-readable-proof",
         runReturnedPayerLift([
           "--proof",
           proofPath,
@@ -262,7 +299,8 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
         ]),
       );
       await chmod(proofPath, 0o600);
-      await assert.rejects(
+      await rejectExpected(
+        "overwrite-plan",
         runReturnedPayerLift(["--proof", proofPath, "--plan", planPath, "--held", heldPath]),
       );
     });
@@ -326,7 +364,8 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
         await checkProcess(hashes, 2);
         const checked = await runReturnedPayerLift(["--command", "lift-check", "--hashes", hashes]);
         assert.equal("activeLifts" in checked && checked.activeLifts, 1);
-        await assert.rejects(
+        await rejectExpected(
+          "node-active-exit-2",
           promisify(execFile)(process.execPath, [
             "--import",
             "tsx",
@@ -341,6 +380,7 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
             assert.equal(Reflect.get(error, "code"), 2);
             const stdout: unknown = Reflect.get(error, "stdout");
             assert.equal(typeof stdout, "string");
+            streamInventory.push("node-active:stdout", "node-active:stderr");
             errorStreams.push(String(stdout), String(Reflect.get(error, "stderr")));
             assert.equal(String(stdout).includes(f.hash), false);
             assert.equal(String(stdout).includes("pnpm erasure:rearm"), true);
@@ -374,7 +414,8 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
               "CREATE TRIGGER confirmed_audit_refusal BEFORE INSERT ON egghead_ErasureSuppressionAudit FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='synthetic audit failure'",
             );
             try {
-              await assert.rejects(
+              await rejectExpected(
+                "confirmed-rearm-audit-failure",
                 runReturnedPayerLift([
                   ...sourceArgs,
                   "--plan",
@@ -432,7 +473,8 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
           (await bridgeRows(db, "SELECT id FROM egghead_ErasureSuppressionAudit")).length,
           2,
         );
-        await assert.rejects(
+        await rejectExpected(
+          "old-return-after-rearm",
           runReturnedPayerLift([
             ...base,
             "--apply",
@@ -445,7 +487,7 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
       },
     );
     await t.test(
-      "all generated plans, held files, receipts and subprocess streams exclude source names and addresses",
+      "all artifacts, subprocess streams and expected rejection messages/stacks exclude names, addresses and provenance",
       async () => {
         const inputs = new Set([
           proofPath,
@@ -460,10 +502,47 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
         assert.ok(paths.includes(join(dir, "applied.json")));
         assert.ok(paths.includes(join(dir, "rearmed.json")));
         const contents = await Promise.all(paths.map((path) => readFile(path, "utf8")));
-        for (const bytes of [...contents, ...errorStreams]) {
+        const expectedLabels = [
+          "readonly-write-denied",
+          "bad-hash-preflight",
+          "missing-receipt",
+          "bad-hash-complete-writer",
+          "world-readable-proof",
+          "overwrite-plan",
+          "node-active-exit-2",
+          "confirmed-rearm-audit-failure",
+          "old-return-after-rearm",
+          "lift-check-db-error",
+          "lift-check-parse-error",
+          "lift-check-active",
+        ];
+        assert.deepEqual(
+          rejectedErrors.map((error) => error.label).toSorted(),
+          expectedLabels.toSorted(),
+        );
+        assert.ok(
+          rejectedErrors.every((error) => error.message.length > 0 && error.stack.length > 0),
+        );
+        const inventory = {
+          artifacts: paths.map((path) => basename(path)).toSorted(),
+          streams: streamInventory.toSorted(),
+          rejections: expectedLabels.toSorted(),
+          scannedErrorFields: ["message", "stack"],
+        };
+        const inventoryBytes = `${canonicalBridge(inventory)}\n`;
+        for (const bytes of [
+          ...contents,
+          ...errorStreams,
+          ...rejectedErrors.flatMap((error) => [error.message, error.stack]),
+          inventoryBytes,
+        ]) {
           assert.equal(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i.test(bytes), false);
           assert.equal(bytes.includes("Sensitive Person"), false);
+          assert.equal(bytes.includes("raw-provenance-canary"), false);
         }
+        const inventoryPath = process.env["RETURNED_LIFT_PRIVACY_INVENTORY_PATH"];
+        if (inventoryPath)
+          await writeFile(inventoryPath, inventoryBytes, { mode: 0o600, flag: "wx" });
       },
     );
   } finally {

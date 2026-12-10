@@ -1,0 +1,119 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { z } from "zod";
+import { authCapabilityViolations } from "./auth-capability-fence";
+
+const root = new URL("../", import.meta.url);
+const repoPath = z.string().regex(/^(?!\/)(?!.*\.\.)[a-zA-Z0-9_./-]+\.[cm]?[jt]sx?$/);
+const boundarySchema = z.strictObject({
+  module: repoPath,
+  exports: z.array(z.string().min(1)).min(1),
+  callers: z.record(repoPath, z.string().trim().min(1)),
+  usage: z.literal("direct-call"),
+});
+const boundaries = z
+  .array(boundarySchema)
+  .min(1)
+  .parse(
+    JSON.parse(readFileSync(new URL("scripts/contracts/renewal-capabilities.json", root), "utf8")),
+  );
+const boundary = boundaries[0];
+assert.ok(boundary);
+function files(directory: string): string[] {
+  return readdirSync(new URL(directory, root), { withFileTypes: true }).flatMap((entry) => {
+    if (["node_modules", "dist", ".next", ".turbo", "coverage"].includes(entry.name)) return [];
+    const path = join(directory, entry.name);
+    return entry.isDirectory()
+      ? files(path)
+      : /\.[cm]?[jt]sx?$/.test(path) && !/\.(test|spec)\./.test(path)
+        ? [path]
+        : [];
+  });
+}
+void test("the fixed renewal transport is reachable only by reasoned renewal job callers", () => {
+  for (const entry of boundaries) {
+    assert.ok(Object.keys(entry.callers).length > 0);
+    readFileSync(new URL(entry.module, root), "utf8");
+    for (const caller of Object.keys(entry.callers)) readFileSync(new URL(caller, root), "utf8");
+  }
+  // Runtime application and package sources, including JS and cross-app imports.
+  // Explicit renewal operator callers are scanned too; unrelated operator scripts
+  // and test fixtures are not production module entrypoints.
+  const productionFiles = new Set([
+    ...["apps/web/src", "apps/builder-egghead/src", "packages"].flatMap(files),
+    ...boundaries.flatMap((entry) => Object.keys(entry.callers)),
+  ]);
+  for (const file of productionFiles) {
+    const code = readFileSync(new URL(file, root), "utf8");
+    for (const entry of boundaries)
+      assert.deepEqual(
+        authCapabilityViolations(code, file, entry),
+        [],
+        `${file} -> ${entry.module}`,
+      );
+  }
+});
+void test("an approved direct renewal call returns an ordinary receipt, not a capability", () => {
+  const caller = "apps/web/src/subscriptions/renewal/runtime.ts";
+  for (const code of [
+    "import { sendRenewalNotice } from './delivery'; const receipt = await sendRenewalNotice(input); export const result = receipt;",
+    "import { sendRenewalNotice } from './delivery'; export async function job(input) { return sendRenewalNotice(input); }",
+    "import { sendRenewalNotice } from './delivery'; export const job = async (input) => sendRenewalNotice(input);",
+  ])
+    assert.deepEqual(authCapabilityViolations(code, caller, boundary), [], code);
+});
+void test("non-capability renewal rendering and the sole defining declaration remain allowed", () => {
+  assert.deepEqual(
+    authCapabilityViolations(
+      "import { renewalEmail } from '../subscriptions/renewal/delivery'; renewalEmail(recipient);",
+      "apps/web/src/coursebuilder/other-mail.ts",
+      boundary,
+    ),
+    [],
+  );
+  assert.deepEqual(
+    authCapabilityViolations(
+      "export async function sendRenewalNotice(input) { return { status: 'sent' }; }",
+      boundary.module,
+      boundary,
+    ),
+    [],
+  );
+});
+const negatives = z
+  .array(z.strictObject({ name: z.string(), file: repoPath, code: z.string() }))
+  .min(1)
+  .parse(
+    JSON.parse(
+      readFileSync(new URL("scripts/fixtures/renewal-capabilities/negative.json", root), "utf8"),
+    ),
+  );
+const transportBoundary = boundaries.find((entry) => entry.exports.includes("renewalDependencies"));
+assert.ok(transportBoundary);
+for (const fixture of [
+  {
+    name: "generic mail acquiring the transport factory",
+    file: "apps/web/src/coursebuilder/other-mail.ts",
+    code: "import { renewalDependencies } from '../subscriptions/renewal/runtime'; const runtime = await renewalDependencies(); runtime.deps.send(recipient, candidate);",
+  },
+  {
+    name: "the approved renewal job re-exporting the transport factory",
+    file: "apps/web/src/inngest/subscription-renewal.ts",
+    code: "import { renewalDependencies } from '../subscriptions/renewal/runtime'; export const leak = renewalDependencies;",
+  },
+])
+  void test(`renewal transport refuses ${fixture.name}`, () => {
+    assert.ok(
+      authCapabilityViolations(fixture.code, fixture.file, transportBoundary).length > 0,
+      fixture.name,
+    );
+  });
+for (const fixture of negatives)
+  void test(`renewal capability refuses ${fixture.name}`, () => {
+    assert.ok(
+      authCapabilityViolations(fixture.code, fixture.file, boundary).length > 0,
+      fixture.name,
+    );
+  });
