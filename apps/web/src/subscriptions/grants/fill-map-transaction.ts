@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { planGrantMapping } from "./mapping";
 import type { GrantConnection } from "./mysql-store";
 import { mapInOrder } from "./in-order";
+import { GrantMapTransactionError, type GrantMapFailureStage } from "./fill-map-error";
 
 const INSERT_BATCH_SIZE = 250;
 
@@ -11,8 +12,13 @@ export async function fillGrantMapTransaction(
   plan: ReturnType<typeof planGrantMapping>,
 ): Promise<number> {
   if (plan.counts.duplicates) throw new Error("Duplicate mapping identities exist");
-  await db.beginTransaction();
+  // begin -> read -> insert[0..n] -> count -> commit.
+  // An active failure rolls back, then exposes only sanitized stage metadata.
+  let stage: GrantMapFailureStage = "begin";
+  let batchIndex: number | null = null;
   try {
+    await db.beginTransaction();
+    stage = "read";
     const [raw] = z
       .tuple([z.unknown(), z.unknown()])
       .parse(
@@ -29,20 +35,27 @@ export async function fillGrantMapTransaction(
     const additions = [...plan.mapping].filter(([id]) => !prior.has(id));
     const batches = Array.from(
       { length: Math.ceil(additions.length / INSERT_BATCH_SIZE) },
-      (_, batch) => additions.slice(batch * INSERT_BATCH_SIZE, (batch + 1) * INSERT_BATCH_SIZE),
+      (_, batch) => ({
+        index: batch,
+        rows: additions.slice(batch * INSERT_BATCH_SIZE, (batch + 1) * INSERT_BATCH_SIZE),
+      }),
     );
     await mapInOrder(batches, async (batch) => {
-      const values = batch.flatMap(([id, sources]) => {
+      stage = "insert";
+      batchIndex = batch.index;
+      const values = batch.rows.flatMap(([id, sources]) => {
         const source = sources[0];
         if (!source) throw new Error("Empty mapping");
         return [id, source];
       });
       await db.execute(
         "INSERT INTO GrantSubscriptionMap (stripeSubscriptionId, sourceId) VALUES " +
-          batch.map(() => "(?, ?)").join(", "),
+          batch.rows.map(() => "(?, ?)").join(", "),
         values,
       );
     });
+    stage = "count";
+    batchIndex = null;
     const [countRows] = z
       .tuple([
         z.array(z.object({ rowCount: z.coerce.number().int().nonnegative() })).length(1),
@@ -52,10 +65,18 @@ export async function fillGrantMapTransaction(
     // Existing rows are retained. The count delta must equal the planned additions.
     if (countRows[0]?.rowCount !== existing.length + additions.length)
       throw new Error("Grant map count mismatch");
+    stage = "commit";
     await db.commit();
     return additions.length;
   } catch (error) {
-    await db.rollback();
-    throw error;
+    let rollbackFailure: { error: unknown } | undefined;
+    if (stage !== "begin") {
+      try {
+        await db.rollback();
+      } catch (rollbackError) {
+        rollbackFailure = { error: rollbackError };
+      }
+    }
+    throw new GrantMapTransactionError(stage, batchIndex, error, rollbackFailure);
   }
 }

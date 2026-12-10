@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import { fillGrantMapTransaction } from "../grants/fill-map-transaction";
+import { GrantMapTransactionError, type GrantMapFailureStage } from "../grants/fill-map-error";
 import { planGrantMapping } from "../grants/mapping";
 import type { GrantConnection } from "../grants/mysql-store";
 
@@ -63,3 +64,94 @@ it.each([
     expect(events).toEqual(["BEGIN", ...batches.map(() => "INSERT"), "COUNT", "COMMIT"]);
   },
 );
+
+const failureStages: GrantMapFailureStage[] = ["begin", "read", "insert", "count", "commit"];
+it.each(failureStages)("sanitizes a row-bearing driver failure at %s", async (failureStage) => {
+  const stripe = "sub_error_fixture_private";
+  const source = "9000000000004242";
+  const raw = Object.assign(new Error(stripe + " " + source), {
+    code: "ER_DUP_ENTRY",
+    errno: 1062,
+    sqlMessage: stripe + source,
+    sql: stripe + source,
+    cause: new Error(stripe + source),
+  });
+  let rollbacks = 0;
+  const db: Pick<GrantConnection, "execute" | "beginTransaction" | "commit" | "rollback"> = {
+    beginTransaction: async () => {
+      if (failureStage === "begin") throw raw;
+    },
+    execute: async (sql) => {
+      if (sql.startsWith("INSERT")) {
+        if (failureStage === "insert") throw raw;
+        return [{}, []];
+      }
+      if (sql.startsWith("SELECT COUNT(*)")) {
+        if (failureStage === "count") throw raw;
+        return [[{ rowCount: 1 }], []];
+      }
+      if (failureStage === "read") throw raw;
+      return [[], []];
+    },
+    commit: async () => {
+      if (failureStage === "commit") throw raw;
+    },
+    rollback: async () => {
+      rollbacks += 1;
+    },
+  };
+  const plan = planGrantMapping([source], [{ sourceId: source, stripeSubscriptionId: stripe }]);
+  const error: unknown = await fillGrantMapTransaction(db, plan).catch((caught: unknown) => caught);
+  expect(error).toBeInstanceOf(GrantMapTransactionError);
+  if (!(error instanceof GrantMapTransactionError)) throw new Error("Expected sanitized error");
+  expect(error.stage).toBe(failureStage);
+  expect(error.batchIndex).toBe(failureStage === "insert" ? 0 : null);
+  expect(error.code).toBe("ER_DUP_ENTRY");
+  expect(error.errno).toBe(1062);
+  expect(rollbacks).toBe(failureStage === "begin" ? 0 : 1);
+  for (const rendered of [error.message, JSON.stringify(error), String(error)]) {
+    expect(rendered).not.toContain(stripe);
+    expect(rendered).not.toContain(source);
+  }
+  for (const field of ["message", "sqlMessage", "sql", "cause", "stack"]) {
+    if (field !== "message" && field !== "stack") expect(Object.hasOwn(error, field)).toBe(false);
+  }
+});
+
+it("sanitizes rollback failure without replacing the original insert stage", async () => {
+  const payload = "sub_rollback_private 9000000000004242";
+  const raw = Object.assign(new Error(payload), {
+    code: "ER_DUP_ENTRY",
+    errno: 1062,
+    sql: payload,
+  });
+  const rollbackRaw = Object.assign(new Error(payload), {
+    code: "ER_LOCK_WAIT_TIMEOUT",
+    errno: 1205,
+    cause: raw,
+  });
+  const db: Pick<GrantConnection, "execute" | "beginTransaction" | "commit" | "rollback"> = {
+    beginTransaction: async () => {},
+    execute: async (sql) => {
+      if (sql.startsWith("INSERT")) throw raw;
+      return [[], []];
+    },
+    commit: async () => {},
+    rollback: async () => {
+      throw rollbackRaw;
+    },
+  };
+  const error: unknown = await fillGrantMapTransaction(
+    db,
+    planGrantMapping(["1"], [{ sourceId: "1", stripeSubscriptionId: "sub_fixture" }]),
+  ).catch((caught: unknown) => caught);
+  expect(error).toBeInstanceOf(GrantMapTransactionError);
+  if (!(error instanceof GrantMapTransactionError)) throw new Error("Expected sanitized error");
+  expect(error.stage).toBe("insert");
+  expect(error.batchIndex).toBe(0);
+  expect(error.code).toBe("ER_DUP_ENTRY");
+  expect(error.errno).toBe(1062);
+  expect(error.rollback).toEqual({ code: "ER_LOCK_WAIT_TIMEOUT", errno: 1205 });
+  expect(JSON.stringify(error)).not.toContain(payload);
+  expect(String(error)).not.toContain(payload);
+});

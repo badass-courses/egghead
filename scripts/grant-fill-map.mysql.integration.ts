@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import mysql from "mysql2/promise";
 import { fillGrantMapTransaction } from "../apps/web/src/subscriptions/grants/fill-map-transaction";
+import { GrantMapTransactionError } from "../apps/web/src/subscriptions/grants/fill-map-error";
 import { planGrantMapping } from "../apps/web/src/subscriptions/grants/mapping";
 import type { GrantConnection } from "../apps/web/src/subscriptions/grants/mysql-store";
 
@@ -143,33 +144,66 @@ void test("conflicting existing identity refuses with no additions or rewrites",
     await db.execute("INSERT INTO GrantSubscriptionMap VALUES (?, ?)", ["sub_batch_0001", "9000"]);
     const [before] = await db.query("SELECT * FROM GrantSubscriptionMap");
     const seen = observed(db);
-    await assert.rejects(fillGrantMapTransaction(seen.connection, plan), /Existing map conflicts/);
+    await assert.rejects(fillGrantMapTransaction(seen.connection, plan), {
+      name: "GrantMapTransactionError",
+      stage: "read",
+      batchIndex: null,
+    });
     assert.deepEqual(seen.events, ["BEGIN", "ROLLBACK"]);
     const [after] = await db.query("SELECT * FROM GrantSubscriptionMap");
     assert.deepEqual(after, before);
   }));
-void test("a real duplicate-key error in batch two rolls back batch one as well", async () =>
-  fixture(async (db) => {
-    const seen = observed(db);
-    let inserts = 0;
-    const connection = {
-      ...seen.connection,
-      execute: async (sql: string, values: (string | number | null)[]) => {
-        if (sql.startsWith("INSERT") && ++inserts === 2)
-          await db.execute("INSERT INTO GrantSubscriptionMap VALUES (?, ?)", [
-            "sub_batch_0251",
-            "9000",
-          ]);
-        return seen.connection.execute(sql, values);
-      },
-    };
-    await assert.rejects(fillGrantMapTransaction(connection, plan), { code: "ER_DUP_ENTRY" });
-    assert.deepEqual(seen.events, ["BEGIN", "INSERT", "INSERT", "ROLLBACK"]);
-    const [actual] = await db.query<mysql.RowDataPacket[]>(
-      "SELECT COUNT(*) AS n FROM GrantSubscriptionMap",
-    );
-    assert.equal(Number(actual[0]?.["n"]), 0);
-  }));
+for (const rollbackFails of [false, true]) {
+  void test(`real batch-two duplicate sanitizes values and rolls back; rollback failure=${rollbackFails}`, async () =>
+    fixture(async (db) => {
+      const seen = observed(db);
+      let inserts = 0;
+      const connection = {
+        ...seen.connection,
+        rollback: async () => {
+          await seen.connection.rollback();
+          if (rollbackFails)
+            throw Object.assign(new Error("rollback sub_batch_0251 source 9000"), {
+              code: "ER_LOCK_WAIT_TIMEOUT",
+              errno: 1205,
+              sqlMessage: "sub_batch_0251 9000",
+              sql: "sub_batch_0251 9000",
+              cause: new Error("sub_batch_0251 9000"),
+            });
+        },
+        execute: async (sql: string, values: (string | number | null)[]) => {
+          if (sql.startsWith("INSERT") && ++inserts === 2)
+            await db.execute("INSERT INTO GrantSubscriptionMap VALUES (?, ?)", [
+              "sub_batch_0251",
+              "9000",
+            ]);
+          return seen.connection.execute(sql, values);
+        },
+      };
+      await assert.rejects(fillGrantMapTransaction(connection, plan), (error: unknown) => {
+        assert.ok(error instanceof GrantMapTransactionError);
+        assert.equal(error.stage, "insert");
+        assert.equal(error.batchIndex, 1);
+        assert.equal(error.code, "ER_DUP_ENTRY");
+        assert.equal(error.errno, 1062);
+        assert.deepEqual(
+          error.rollback,
+          rollbackFails ? { code: "ER_LOCK_WAIT_TIMEOUT", errno: 1205 } : undefined,
+        );
+        for (const rendered of [error.message, JSON.stringify(error), String(error)]) {
+          for (const value of ["sub_batch_0251", "251", "9000"])
+            assert.ok(!rendered.includes(value));
+        }
+        for (const field of ["sql", "sqlMessage", "cause"]) assert.ok(!Object.hasOwn(error, field));
+        return true;
+      });
+      assert.deepEqual(seen.events, ["BEGIN", "INSERT", "INSERT", "ROLLBACK"]);
+      const [actual] = await db.query<mysql.RowDataPacket[]>(
+        "SELECT COUNT(*) AS n FROM GrantSubscriptionMap",
+      );
+      assert.equal(Number(actual[0]?.["n"]), 0);
+    }));
+}
 void test("an unexpected final COUNT rolls back every batch before commit", async () =>
   fixture(async (db) => {
     const seen = observed(db);
@@ -180,7 +214,11 @@ void test("an unexpected final COUNT rolls back every batch before commit", asyn
         return sql.startsWith("SELECT COUNT(*)") ? [[{ rowCount: "0" }], []] : result;
       },
     };
-    await assert.rejects(fillGrantMapTransaction(connection, plan), /Grant map count mismatch/);
+    await assert.rejects(fillGrantMapTransaction(connection, plan), {
+      name: "GrantMapTransactionError",
+      stage: "count",
+      batchIndex: null,
+    });
     assert.deepEqual(seen.events, ["BEGIN", "INSERT", "INSERT", "INSERT", "COUNT", "ROLLBACK"]);
     const [actual] = await db.query<mysql.RowDataPacket[]>(
       "SELECT COUNT(*) AS n FROM GrantSubscriptionMap",
