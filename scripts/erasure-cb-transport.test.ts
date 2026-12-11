@@ -47,6 +47,32 @@ const pair = generateKeyPairSync("rsa", {
 });
 const helper = fileURLToPath(new URL("rails-erasure-cb-support.rb", import.meta.url));
 const key = "synthetic-transport-key";
+function captureFrames(frames: readonly unknown[]) {
+  return frames.map((frame) => JSON.stringify(frame)).join("\n") + "\n";
+}
+function chunkLog(line: string, size = 149_000) {
+  const count = Math.ceil(line.length / size);
+  return (
+    [
+      JSON.stringify({
+        event: "rails_evidence_transport",
+        version: 1,
+        count,
+        bytes: Buffer.byteLength(line),
+        sha256: transportSha(line),
+      }),
+      ...Array.from({ length: count }, (_, index) =>
+        JSON.stringify({
+          event: "rails_evidence_chunk",
+          version: 1,
+          index,
+          count,
+          data: line.slice(index * size, (index + 1) * size),
+        }),
+      ),
+    ].join("\n") + "\n"
+  );
+}
 function golden(file: string) {
   return readFile(new URL("fixtures/erasure-cb/v2-golden/" + file, import.meta.url), "utf8");
 }
@@ -659,7 +685,7 @@ void test("Ruby and Node authenticate recipient-only OAEP/GCM transport; tamperi
           events: [{ message: encoded.slice(0, 100) }, { message: encoded.slice(100) }],
         }),
       ),
-    /TRANSPORT_ENVELOPE_LINE_COUNT_INVALID/,
+    /TRANSPORT_HEADER_MISSING/,
   );
 });
 void test("task input preserves exact candidate and authority bytes and binds the recipient", async () => {
@@ -773,7 +799,7 @@ void test("113-subject S3 bundle keeps input encrypted and the whole override bo
     /BUNDLE_HTTPS_S3_URL_REQUIRED/,
   );
 });
-void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise, and local decrypt writes only sealed bytes", async () => {
+void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise, and local decrypt writes only sealed bytes", async (t) => {
   const dir = await mkdtemp(
     path.join(process.env["TMPDIR"] ?? path.join(homedir(), ".cache"), "erasure-bootstrap-"),
   );
@@ -830,12 +856,10 @@ void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise,
   const quotedPath = "'" + (bin + ":" + (process.env["PATH"] ?? "")).replaceAll("'", "'\\''") + "'";
   await writeFile(bashEnv, `export PATH=${quotedPath}\n`, { mode: 0o600 });
   await writeFile(path.join(dir, ".bash_profile"), "", { mode: 0o600 });
-  await writeFile(
-    path.join(dir, "config/environment.rb"),
+  const bootSource =
     "puts 'fixture_private_boot';STDOUT.puts 'fixture_private_direct';STDERR.puts 'fixture_private_stderr';raise 'read_only_boot' unless ENV.fetch('PGOPTIONS').end_with?('default_transaction_read_only=on');require " +
-      JSON.stringify(fileURLToPath(new URL("rails-runner.rb", fixture))),
-    { mode: 0o600 },
-  );
+    JSON.stringify(fileURLToPath(new URL("rails-runner.rb", fixture)));
+  await writeFile(path.join(dir, "config/environment.rb"), bootSource, { mode: 0o600 });
   const env = {
     ...process.env,
     ...Object.fromEntries(container.environment.map((entry) => [entry.name, entry.value])),
@@ -848,15 +872,248 @@ void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise,
     RUBYOPT: "-r" + fileURLToPath(new URL("bootstrap-http.rb", fixture)),
   };
   const produced = await run("/bin/bash", ["-l", "-c", command], { cwd: dir, env });
-  assert.match(produced.stdout, /^[A-Za-z0-9+/]+=*\n$/);
+  assert.ok(produced.stdout.includes('"rails_evidence_transport"'));
   assert.equal(produced.stderr, "");
-  const sealed = decryptTransport(produced.stdout, pair.privateKey);
+  const sealed = decryptTransport(transportLineFromCapture(produced.stdout), pair.privateKey);
   const facts = railsEvidenceSchema.parse(
     openPlan(sealed.toString(), vectors.key, "rails-evidence"),
   );
   assert.equal(facts.candidateSha256, transportSha(candidateBytes));
   assert.equal(facts.erasureAuthoritySha256, transportSha(authorityBytes));
   assert.equal(facts.facts.length, 3);
+  const privateMessage =
+    "sensitive.fixture@example.invalid subject=9876543210912345 " + "f".repeat(64);
+  const quoted = JSON.stringify(privateMessage);
+  const failures = [
+    { name: "input", stage: "input", patch: "", input: privateMessage },
+    { name: "boot", stage: "boot", patch: "raise KeyError, " + quoted },
+    {
+      name: "users",
+      stage: "read",
+      family: "users",
+      exception: "KeyError",
+      patch: "User.define_singleton_method(:select) { |*args| raise KeyError, " + quoted + " }",
+    },
+    {
+      name: "contacts",
+      stage: "read",
+      family: "contacts",
+      exception: "TypeError",
+      patch: "Contact.define_singleton_method(:select) { |*args| raise TypeError, " + quoted + " }",
+    },
+    {
+      name: "subscriptions",
+      stage: "read",
+      family: "subscriptions",
+      exception: "RuntimeError",
+      patch:
+        "Subscription.define_singleton_method(:where) { |*args| raise RuntimeError, " +
+        quoted +
+        " }",
+    },
+    {
+      name: "accounts_timeout",
+      stage: "read",
+      family: "accounts",
+      exception: "Timeout::Error",
+      patch:
+        "require 'timeout'; Account.define_singleton_method(:with_role) { |*args| raise Timeout::Error, " +
+        quoted +
+        " }",
+    },
+    {
+      name: "bindings",
+      stage: "read",
+      family: "bindings",
+      exception: "ArgumentError",
+      patch:
+        "FixtureRow.prepend(Module.new { define_method(:has_attribute?) { |name| raise ArgumentError, " +
+        quoted +
+        " if name.to_s == 'first_name'; super(name) } })",
+    },
+    {
+      name: "unknown",
+      stage: "read",
+      family: "other",
+      exception: "other",
+      patch:
+        "StageSensitive987654321 = Class.new(StandardError); User.define_singleton_method(:select) { |*args| ERASURE_CB_TASK_PROGRESS.family = " +
+        quoted +
+        "; raise StageSensitive987654321, " +
+        quoted +
+        " }",
+    },
+    {
+      name: "encode",
+      stage: "encode",
+      patch:
+        "ErasureCbSupport.define_singleton_method(:seal) { |*args| raise KeyError, " +
+        quoted +
+        " }",
+    },
+    {
+      name: "transport",
+      stage: "transport",
+      patch:
+        "ErasureCbSupport.define_singleton_method(:transport) { |*args| raise IOError, " +
+        quoted +
+        " }",
+    },
+    {
+      name: "write",
+      stage: "transport",
+      patch:
+        "ERASURE_CB_TRANSPORT_OUTPUT.define_singleton_method(:write) { |*args| raise IOError, " +
+        quoted +
+        " }",
+    },
+    {
+      name: "short_write",
+      stage: "transport",
+      patch: "ERASURE_CB_TRANSPORT_OUTPUT.define_singleton_method(:write) { |*args| 0 }",
+    },
+  ];
+  await sequence(failures, async (item) => {
+    await t.test("sanitized task failure: " + item.name, async () => {
+      const source = item.name === "boot" ? item.patch : bootSource + "\n" + item.patch;
+      await writeFile(path.join(dir, "config/environment.rb"), source, { mode: 0o600 });
+      await assert.rejects(
+        run("/bin/bash", ["-l", "-c", command], {
+          cwd: dir,
+          env: {
+            ...env,
+            ...(item.input ? { ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM: item.input } : {}),
+          },
+        }),
+        (error: unknown) => {
+          const failed = z
+            .object({ code: z.literal(1), stdout: z.string(), stderr: z.string() })
+            .parse(error);
+          assert.equal(failed.stdout, "");
+          assert.equal(failed.stderr.trim().split("\n").length, 1);
+          const event = z
+            .object({
+              event: z.literal("rails_task_failed"),
+              code: z.literal("RAILS_TASK_BOOTSTRAP_INVALID"),
+              stage: z.string(),
+              elapsed_ms: z.number().int().nonnegative(),
+              fact_family: z.string().optional(),
+              exception_class: z.string().optional(),
+            })
+            .strict()
+            .parse(JSON.parse(failed.stderr));
+          assert.equal(event.stage, item.stage);
+          assert.equal(event.fact_family, item.family);
+          assert.equal(event.exception_class, item.exception);
+          for (const secret of [
+            privateMessage,
+            "sensitive.fixture@example.invalid",
+            "9876543210912345",
+            "f".repeat(64),
+            "fixture_private",
+            "StageSensitive",
+          ])
+            assert.equal(failed.stderr.includes(secret), false);
+          console.log(
+            JSON.stringify({
+              ...event,
+              proof_event: "rails_stage_failure_proof",
+              proof_case: item.name,
+            }),
+          );
+          return true;
+        },
+      );
+    });
+  });
+  await writeFile(path.join(dir, "config/environment.rb"), bootSource, { mode: 0o600 });
+  await sequence([1, 115, 500], async (count) => {
+    await t.test("real Ruby sealed chunk round trip: " + count + " subjects", async () => {
+      const firstHmac = candidates.hmacs[0];
+      assert.ok(firstHmac);
+      const hmacs =
+        count === 1
+          ? [firstHmac]
+          : [
+              ...candidates.hmacs,
+              ...Array.from({ length: count - candidates.hmacs.length }, (_, i) =>
+                transportSha("synthetic-chunk-subject-" + i),
+              ),
+            ].toSorted((a, b) => a.localeCompare(b));
+      const roundCandidateBytes = JSON.stringify({ version: 2, hmacs }) + "\n";
+      const roundAuthorityBytes = fixtureAuthority({
+        candidateBytes: roundCandidateBytes,
+        candidateCount: count,
+        records: parseCompletedAuthority(
+          await readFile(new URL("authority.json", fixture), "utf8"),
+        ).records.filter((row) => hmacs.includes(row.hmac)),
+      });
+      const nextBundle = buildTaskBundle({
+        candidateBytes: roundCandidateBytes,
+        authorityBytes: roundAuthorityBytes,
+        key: vectors.key,
+        publicPem: pair.publicKey,
+        revision: "a".repeat(40),
+        sources: [bootstrap, support, evidence],
+      });
+      await writeFile(bundleFile, nextBundle, { mode: 0o600 });
+      const nextContainer = makeTaskOverrides({
+        bundleSha: transportSha(nextBundle),
+        bundleUrl: bundleUrl(),
+        publicPem: pair.publicKey,
+        container: "rails-app",
+      }).overrides.containerOverrides[0];
+      assert.ok(nextContainer?.command[0]);
+      const reference = path.join(dir, "sealed-reference-" + count);
+      // Capture the actual seal() return before framing, not a reconstructed payload.
+      await writeFile(
+        path.join(dir, "config/environment.rb"),
+        bootSource +
+          "\n" +
+          "module ErasureCbSupport; class << self; alias_method :original_seal_for_fixture, :seal; def seal(payload, key); bytes=original_seal_for_fixture(payload,key); File.binwrite(" +
+          JSON.stringify(reference) +
+          ",bytes); bytes; end; alias_method :original_write_transport_for_fixture, :write_transport; def write_transport(output, transported); File.binwrite(" +
+          JSON.stringify(reference + ".on-disk") +
+          ",File.binread(ENV.fetch('ERASURE_RAILS_EVIDENCE_OUT'))); original_write_transport_for_fixture(output, transported); end; end; end",
+        { mode: 0o600 },
+      );
+      const roundTrip = await run("/bin/bash", ["-l", "-c", nextContainer.command[0]], {
+        cwd: dir,
+        env,
+        maxBuffer: 8 * 1024 * 1024,
+      });
+      assert.equal(roundTrip.stderr, "");
+      const restored = decryptTransport(
+        transportLineFromCapture(roundTrip.stdout),
+        pair.privateKey,
+      );
+      assert.equal(restored.toString(), await readFile(reference, "utf8"));
+      assert.equal(restored.toString(), await readFile(reference + ".on-disk", "utf8"));
+      const roundFacts = railsEvidenceSchema.parse(
+        openPlan(restored.toString(), vectors.key, "rails-evidence"),
+      );
+      assert.equal(roundFacts.facts.length, count);
+      assert.equal(roundFacts.candidateSha256, transportSha(roundCandidateBytes));
+      const lines = roundTrip.stdout.trimEnd().split("\n");
+      assert.ok(lines.every((line) => Buffer.byteLength(line) + 1 <= 150_000));
+      if (count === 1) assert.equal(lines.length, 2);
+      if (count >= 115) assert.ok(lines.length >= 3);
+      console.log(
+        JSON.stringify({
+          event: "rails_chunk_roundtrip_proof",
+          subjects: count,
+          chunks: lines.length - 1,
+          maxLineBytes: Math.max(...lines.map((line) => Buffer.byteLength(line) + 1)),
+          sealedBytes: restored.length,
+          identicalToOriginalSeal: true,
+          identicalToOutputFile: true,
+        }),
+      );
+    });
+  });
+  // Restore the original bundle and boot file for the pre-existing refusal checks.
+  await writeFile(bundleFile, bundle, { mode: 0o600 });
+  await writeFile(path.join(dir, "config/environment.rb"), bootSource, { mode: 0o600 });
   const capture = path.join(dir, "cloudwatch.json"),
     privateKey = path.join(dir, "recipient.private.pem"),
     out = path.join(dir, "rails.sealed");
@@ -886,6 +1143,16 @@ void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise,
       const failed = z.object({ stdout: z.string(), stderr: z.string() }).parse(error);
       assert.equal(failed.stdout, "");
       assert.match(failed.stderr, /RAILS_TASK_BOOTSTRAP_INVALID/);
+      const event = z
+        .object({
+          event: z.literal("rails_task_failed"),
+          code: z.literal("RAILS_TASK_BOOTSTRAP_INVALID"),
+          stage: z.literal("input"),
+          elapsed_ms: z.number().int().nonnegative(),
+        })
+        .strict()
+        .parse(JSON.parse(failed.stderr));
+      assert.equal(event.stage, "input");
       assert.equal(failed.stderr.includes("fixture_private"), false);
       return true;
     },
@@ -929,7 +1196,7 @@ void test("task overrides disable Honeybadger report data and Scout monitoring",
   assert.equal(env.get("HONEYBADGER_REPORT_DATA"), "false");
   assert.equal(env.get("SCOUT_MONITOR"), "false");
 });
-void test("capture selects exactly one structural envelope line and never joins profile noise or fragments", () => {
+void test("chunk capture refuses every incomplete or conflicting frame before decryption", async () => {
   const line = Buffer.from(
     JSON.stringify({
       version: 1,
@@ -942,42 +1209,98 @@ void test("capture selects exactly one structural envelope line and never joins 
       ciphertext: Buffer.from("synthetic-ciphertext").toString("base64"),
     }),
   ).toString("base64");
-  assert.equal(
-    transportLineFromCapture('{"profile":"noise"}\nBundler warning\n' + line + "\nmore noise\n"),
-    line,
-  );
+  const records = chunkLog(line, 60)
+    .trim()
+    .split("\n")
+    .map((part) => z.record(z.string(), z.unknown()).parse(JSON.parse(part)));
+  const [header, first, ...rest] = records;
+  assert.ok(header && first);
+  const count = records.length - 1;
+  assert.equal(transportLineFromCapture(captureFrames(records)), line);
   assert.equal(
     transportLineFromCapture(
       JSON.stringify({
         events: [
-          { message: "profile noise" },
-          { message: line + "\n" },
+          { message: '{"profile":"noise"}' },
+          ...records.toReversed().map((frame) => ({ message: JSON.stringify(frame) })),
           { message: "bundler warning" },
         ],
       }),
     ),
     line,
   );
-  assert.throws(
-    () => transportLineFromCapture("noise only"),
-    /TRANSPORT_ENVELOPE_LINE_COUNT_INVALID/,
+  const invalid = [
+    { code: "TRANSPORT_HEADER_MISSING", text: line + "\n" },
+    { code: "TRANSPORT_HEADER_DUPLICATE", text: captureFrames([header, ...records]) },
+    {
+      code: "TRANSPORT_HEADER_INVALID",
+      text: captureFrames([{ ...header, version: 2 }, first, ...rest]),
+    },
+    { code: "TRANSPORT_CHUNK_MISSING", text: captureFrames([header, ...rest]) },
+    { code: "TRANSPORT_CHUNK_DUPLICATE", text: captureFrames([...records, first]) },
+    {
+      code: "TRANSPORT_CHUNK_INDEX_INVALID",
+      text: captureFrames([header, { ...first, index: count }, ...rest]),
+    },
+    {
+      code: "TRANSPORT_CHUNK_INDEX_INVALID",
+      text: captureFrames([header, { ...first, index: -1 }, ...rest]),
+    },
+    {
+      code: "TRANSPORT_CHUNK_EXTRA",
+      text: captureFrames([...records, { ...first, index: count }]),
+    },
+    {
+      code: "TRANSPORT_CHUNK_COUNT_MISMATCH",
+      text: captureFrames([header, { ...first, count: count + 1 }, ...rest]),
+    },
+    {
+      code: "TRANSPORT_BYTE_COUNT_MISMATCH",
+      text: captureFrames([{ ...header, bytes: line.length + 1 }, first, ...rest]),
+    },
+    {
+      code: "TRANSPORT_SHA_MISMATCH",
+      text: captureFrames([{ ...header, sha256: "f".repeat(64) }, first, ...rest]),
+    },
+    {
+      code: "TRANSPORT_CHUNK_INVALID",
+      text: captureFrames([header, { ...first, data: "not a chunk @" }, ...rest]),
+    },
+    {
+      code: "TRANSPORT_CHUNK_INVALID",
+      text: captureFrames(records) + '{"event":"rails_evidence_chunk",\n',
+    },
+    {
+      code: "TRANSPORT_LINE_TOO_LARGE",
+      text: captureFrames([header, { ...first, data: "A".repeat(150_000) }, ...rest]),
+    },
+  ];
+  const dir = await mkdtemp(
+    path.join(process.env["TMPDIR"] ?? path.join(homedir(), ".cache"), "chunk-refusals-"),
   );
-  assert.throws(
-    () => transportLineFromCapture(line + "\n" + line),
-    /TRANSPORT_ENVELOPE_LINE_COUNT_INVALID/,
-  );
-  assert.throws(
-    () =>
-      transportLineFromCapture(
-        JSON.stringify({
-          events: [
-            { message: line.slice(0, line.length / 2) },
-            { message: line.slice(line.length / 2) },
-          ],
-        }),
-      ),
-    /TRANSPORT_ENVELOPE_LINE_COUNT_INVALID/,
-  );
+  const privateKey = path.join(dir, "not-a-key"),
+    source = path.join(dir, "capture");
+  await writeFile(privateKey, "intentionally not a private key", { mode: 0o600 });
+  await sequence(invalid, async ({ code, text }) => {
+    await writeFile(source, text, { mode: 0o600 });
+    const out = path.join(dir, "must-not-exist");
+    await assert.rejects(
+      decryptRailsFile({ capture: source, privateKey, out }),
+      (error: unknown) => error instanceof Error && error.message === code,
+    );
+    await assert.rejects(stat(out), /ENOENT/);
+  });
+});
+void test("chunk capture rejects a missing declared chunk before any decryption", () => {
+  const capture =
+    JSON.stringify({
+      event: "rails_evidence_transport",
+      version: 1,
+      count: 1,
+      bytes: 4,
+      sha256: transportSha("abcd"),
+    }) + "\n";
+  assert.throws(() => transportLineFromCapture(capture), /TRANSPORT_CHUNK_MISSING/);
 });
 void test("key resolution uses production name first, supports fallback, and rejects conflicts and missing bytes", () => {
   assert.equal(suppressionKey({ ERASURE_SUPPRESSION_HMAC_KEY: key }), key);

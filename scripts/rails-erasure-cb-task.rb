@@ -13,6 +13,7 @@ STDOUT.reopen(File::NULL, 'w')
 STDERR.reopen(File::NULL, 'w')
 $stdout = STDOUT
 $stderr = STDERR
+ERASURE_CB_TASK_PROGRESS = ErasureCbSupport::TaskProgress.new
 begin
   recipient = ErasureCbSupport.recipient_key(ENV['ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM'])
   input = ErasureCbSupport.task_input(ENV.fetch('ERASURE_TASK_INPUT_B64'), ErasureCbSupport.suppression_key, recipient, validation_now: ERASURE_CB_VALIDATION_NOW)
@@ -27,11 +28,13 @@ begin
     ENV['ERASURE_RAILS_EVIDENCE_OUT'] = File.join(dir, 'rails.sealed')
     # Also refuse accidental database writes made during Rails boot.
     ENV['PGOPTIONS'] = [ENV['PGOPTIONS'], '-c default_transaction_read_only=on'].compact.join(' ')
+    ErasureCbSupport.task_stage('boot')
     require File.join(Dir.pwd, 'config', 'environment')
+    ErasureCbSupport.task_stage('read')
     load File.join(__dir__, 'rails-erasure-cb-evidence.rb')
   end
-rescue StandardError, SystemExit
-  error_output.write(JSON.generate({ event: 'rails_task_failed', code: 'RAILS_TASK_BOOTSTRAP_INVALID' }) + "\n")
+rescue StandardError, SystemExit => error
+  error_output.write(JSON.generate(ERASURE_CB_TASK_PROGRESS.failure(error)) + "\n")
   error_output.flush
   exit 1
 ensure

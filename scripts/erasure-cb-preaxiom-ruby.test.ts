@@ -10,7 +10,7 @@ import { z } from "zod";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { openPlan } from "./erasure-cb-pass";
 import { railsEvidenceSchema } from "./erasure-cb-evidence";
-import { decryptTransport } from "./erasure-cb-transport";
+import { decryptTransport, transportLineFromCapture } from "./erasure-cb-transport";
 import { sha, publicReceipt } from "./erasure-cb-model";
 import { fixture, planFixture } from "./erasure-cb-preaxiom.fixtures";
 import { sequence } from "./erasure-cb-sequence";
@@ -107,7 +107,10 @@ void test("actual Ruby retains dangling own-login identities and the plan holds 
       });
       const facts = railsEvidenceSchema.parse(
         openPlan(
-          decryptTransport(result.stdout, recipient.privateKey).toString(),
+          decryptTransport(
+            transportLineFromCapture(result.stdout),
+            recipient.privateKey,
+          ).toString(),
           vectors.key,
           "rails-evidence",
         ),
@@ -206,9 +209,17 @@ void test("actual Ruby sealed binding facts use own opt-out HMAC after scramble,
       },
     });
     assert.equal(result.stderr, "");
-    assert.ok(Buffer.byteLength(result.stdout) <= 150_000);
+    assert.ok(
+      result.stdout
+        .trim()
+        .split("\n")
+        .every((line) => Buffer.byteLength(line) + 1 <= 150_000),
+    );
     assert.equal(result.stdout.includes(original), false);
-    const sealed = decryptTransport(result.stdout, recipient.privateKey).toString();
+    const sealed = decryptTransport(
+      transportLineFromCapture(result.stdout),
+      recipient.privateKey,
+    ).toString();
     assert.equal(sealed, await readFile(output, "utf8"));
     const facts = railsEvidenceSchema.parse(openPlan(sealed, vectors.key, "rails-evidence"));
     const evidence = facts.facts.find((fact) => fact.hmac === hmac)?.evidence;
@@ -283,7 +294,7 @@ void test("actual Ruby sealed binding facts use own opt-out HMAC after scramble,
     });
     const facts = railsEvidenceSchema.parse(
       openPlan(
-        decryptTransport(result.stdout, recipient.privateKey).toString(),
+        decryptTransport(transportLineFromCapture(result.stdout), recipient.privateKey).toString(),
         vectors.key,
         "rails-evidence",
       ),
@@ -342,26 +353,39 @@ void test("actual Ruby sealed binding facts use own opt-out HMAC after scramble,
   const oversizedPath = `${dir}/oversized-models.json`,
     oversizedOut = `${dir}/oversized.sealed`;
   await writeFile(oversizedPath, JSON.stringify(oversized), { mode: 0o600, flag: "wx" });
-  await assert.rejects(
-    run("ruby", [file("rails-runner.rb")], {
-      env: {
-        ...process.env,
-        ERASURE_FIXTURE_MODELS: oversizedPath,
-        ERASURE_SUPPRESSION_HMAC_KEY: vectors.key,
-        EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: vectors.key,
-        ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM: recipient.publicKey,
-        ERASURE_CANDIDATE_FILE: file("candidates.json"),
-        ERASURE_DATE_AUTHORITY_FILE: file("authority.json"),
-        ERASURE_DATE_AUTHORITY_SHA256: sha(await readFile(file("authority.json"), "utf8")),
-        ERASURE_RAILS_EVIDENCE_OUT: oversizedOut,
-      },
-    }),
-    (error: unknown) => {
-      const result = z.object({ stdout: z.string(), stderr: z.string() }).parse(error);
-      assert.equal(result.stdout, "");
-      assert.match(result.stderr, /RAILS_READ_OR_AUTHORITY_INVALID/);
-      return true;
+  const oversizedResult = await run("ruby", [file("rails-runner.rb")], {
+    env: {
+      ...process.env,
+      ERASURE_FIXTURE_MODELS: oversizedPath,
+      ERASURE_SUPPRESSION_HMAC_KEY: vectors.key,
+      EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: vectors.key,
+      ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM: recipient.publicKey,
+      ERASURE_CANDIDATE_FILE: file("candidates.json"),
+      ERASURE_DATE_AUTHORITY_FILE: file("authority.json"),
+      ERASURE_DATE_AUTHORITY_SHA256: sha(await readFile(file("authority.json"), "utf8")),
+      ERASURE_RAILS_EVIDENCE_OUT: oversizedOut,
     },
+  });
+  // The authorized chunk protocol replaces the obsolete whole-envelope rejection.
+  assert.equal(oversizedResult.stderr, "");
+  const oversizedEnvelope = transportLineFromCapture(oversizedResult.stdout);
+  assert.ok(Buffer.byteLength(oversizedEnvelope) > 150_000);
+  const oversizedLines = oversizedResult.stdout.trimEnd().split("\n");
+  assert.ok(oversizedLines.length >= 3);
+  assert.ok(oversizedLines.every((line) => Buffer.byteLength(line) + 1 <= 150_000));
+  const oversizedSealed = decryptTransport(oversizedEnvelope, recipient.privateKey).toString();
+  assert.equal(oversizedSealed, await readFile(oversizedOut, "utf8"));
+  const oversizedFacts = railsEvidenceSchema.parse(
+    openPlan(oversizedSealed, vectors.key, "rails-evidence"),
   );
-  await assert.rejects(readFile(oversizedOut));
+  const oversizedEvidence = oversizedFacts.facts.find((fact) => fact.hmac === hmac)?.evidence;
+  assert.ok(oversizedEvidence?.preAxiomReadComplete);
+  const bindingIds = new Set(
+    oversizedEvidence.preAxiomBindings?.map((binding) => binding.railsUserId),
+  );
+  assert.ok(
+    Array.from({ length: 1000 }, (_, index) => String(index + 100)).every((id) =>
+      bindingIds.has(id),
+    ),
+  );
 });

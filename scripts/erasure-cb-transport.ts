@@ -146,6 +146,24 @@ export function sealTaskInput(input: {
   const encrypted = Buffer.concat([cipher.update(gzipSync(payload, { level: 9 })), cipher.final()]);
   return Buffer.concat([iv, cipher.getAuthTag(), encrypted]).toString("base64");
 }
+const headerSchema = z
+  .object({
+    event: z.literal("rails_evidence_transport"),
+    version: z.literal(1),
+    count: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+    bytes: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+    sha256: digest,
+  })
+  .strict();
+const chunkSchema = z
+  .object({
+    event: z.literal("rails_evidence_chunk"),
+    version: z.literal(1),
+    index: z.number().int().min(Number.MIN_SAFE_INTEGER).max(Number.MAX_SAFE_INTEGER),
+    count: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+    data: z.string().regex(/^[A-Za-z0-9+/]+={0,2}$/),
+  })
+  .strict();
 export function transportLineFromCapture(bytes: string): string {
   let text = bytes;
   try {
@@ -154,22 +172,55 @@ export function transportLineFromCapture(bytes: string): string {
       .safeParse(JSON.parse(bytes));
     if (capture.success) text = capture.data.events.map((event) => event.message).join("\n");
   } catch {
-    // A raw log can start with a JSON profile line without being a JSON capture.
+    // Raw logs may contain several JSON records and unrelated profile noise.
   }
-  const candidates = text
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => {
-      if (!line) return false;
-      try {
-        parseTransportEnvelope(line);
-        return true;
-      } catch {
-        return false;
-      }
-    });
-  const [line] = candidates;
-  if (candidates.length !== 1 || line === undefined)
-    refuse("TRANSPORT_ENVELOPE_LINE_COUNT_INVALID");
+  let header: z.infer<typeof headerSchema> | undefined;
+  const chunks: z.infer<typeof chunkSchema>[] = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    let value: unknown;
+    try {
+      value = JSON.parse(line);
+    } catch {
+      if (line.includes('"rails_evidence_transport"')) refuse("TRANSPORT_HEADER_INVALID");
+      if (line.includes('"rails_evidence_chunk"')) refuse("TRANSPORT_CHUNK_INVALID");
+      continue;
+    }
+    const tag = z.object({ event: z.string() }).safeParse(value);
+    if (
+      !tag.success ||
+      !["rails_evidence_transport", "rails_evidence_chunk"].includes(tag.data.event)
+    )
+      continue;
+    if (Buffer.byteLength(raw) + 1 > 150_000) refuse("TRANSPORT_LINE_TOO_LARGE");
+    if (tag.data.event === "rails_evidence_transport") {
+      const parsed = headerSchema.safeParse(value);
+      if (!parsed.success) refuse("TRANSPORT_HEADER_INVALID");
+      if (header) refuse("TRANSPORT_HEADER_DUPLICATE");
+      header = parsed.data;
+    } else {
+      const parsed = chunkSchema.safeParse(value);
+      if (!parsed.success) refuse("TRANSPORT_CHUNK_INVALID");
+      chunks.push(parsed.data);
+    }
+  }
+  if (!header) refuse("TRANSPORT_HEADER_MISSING");
+  const indexes = new Set<number>();
+  for (const chunk of chunks) {
+    if (indexes.has(chunk.index)) refuse("TRANSPORT_CHUNK_DUPLICATE");
+    indexes.add(chunk.index);
+    if (chunk.count !== header.count) refuse("TRANSPORT_CHUNK_COUNT_MISMATCH");
+  }
+  if (chunks.length > header.count) refuse("TRANSPORT_CHUNK_EXTRA");
+  if (chunks.some((chunk) => chunk.index < 0 || chunk.index >= header.count))
+    refuse("TRANSPORT_CHUNK_INDEX_INVALID");
+  if (chunks.length < header.count) refuse("TRANSPORT_CHUNK_MISSING");
+  const line = chunks
+    .toSorted((a, b) => a.index - b.index)
+    .map((chunk) => chunk.data)
+    .join("");
+  if (Buffer.byteLength(line) !== header.bytes) refuse("TRANSPORT_BYTE_COUNT_MISMATCH");
+  if (sha(line) !== header.sha256) refuse("TRANSPORT_SHA_MISMATCH");
+  parseTransportEnvelope(line);
   return line;
 }

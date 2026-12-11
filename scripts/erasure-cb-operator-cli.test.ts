@@ -346,7 +346,7 @@ void test("documented pnpm authority, reviewed-source bundle, overrides and decr
       "-r",
       path.join(root, "scripts/rails-erasure-cb-support.rb"),
       "-e",
-      "puts ErasureCbSupport.transport(ENV.fetch('FIXTURE_SEALED'), ErasureCbSupport.recipient_key(ENV.fetch('ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM')))",
+      "ErasureCbSupport.write_transport(STDOUT, ErasureCbSupport.transport(ENV.fetch('FIXTURE_SEALED'), ErasureCbSupport.recipient_key(ENV.fetch('ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM'))))",
     ],
     {
       env: {
