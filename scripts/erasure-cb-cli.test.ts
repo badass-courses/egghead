@@ -824,6 +824,262 @@ void test("old receipts and sealed plans cannot cross indexed schema deployment 
     );
   }));
 
+async function subjectFixture(f: Awaited<ReturnType<typeof setup>>) {
+  await f.db.execute("DELETE FROM egghead_Purchase WHERE id='money'");
+  await addCleanSubject(f);
+  await f.db.execute(
+    "INSERT INTO egghead_User(id,email,createdAt) VALUES ('second','second@example.invalid','2020-01-04 00:00:00')",
+  );
+  const peerHmacs = await Promise.all(
+    ["clean@example.invalid", "second@example.invalid"].map((email) => suppressionHmac(email, key)),
+  );
+  assert.ok(peerHmacs[1]);
+  await f.db.execute(
+    "INSERT INTO egghead_ErasureSuppression(hmac,source,createdAt) VALUES (?,'fixture','2023-01-02 00:00:00')",
+    [peerHmacs[1]],
+  );
+  const hmacs = [f.hmac, ...peerHmacs].toSorted();
+  const fullEvidence = {
+    ...f.evidence,
+    candidateSha256: sha(JSON.stringify({ version: 2, hmacs }) + "\n"),
+    facts: hmacs.map((hmac) => ({ hmac, evidence: f.evidence.facts[0]?.evidence })),
+  };
+  const setEvidence = async (selected: boolean, claimedOnly = false) => {
+    const bytes = sealPlan(
+      {
+        ...fullEvidence,
+        ...(selected
+          ? {
+              candidateSha256: sha(JSON.stringify({ version: 2, hmacs: [f.hmac] }) + "\n"),
+              facts: claimedOnly
+                ? fullEvidence.facts
+                : fullEvidence.facts.filter((row) => row.hmac === f.hmac),
+            }
+          : {}),
+      },
+      key,
+      "rails-evidence",
+    );
+    await writeFile(f.railsPath, bytes);
+    f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
+  };
+  const subjectPath = path.join(f.dir, "subjects.json");
+  const subjectBytes = JSON.stringify({ version: 1, hmacs: [f.hmac, f.hmac] }) + "\n";
+  await writeFile(subjectPath, subjectBytes);
+  const filterArgs = ["--subject-file", subjectPath, "--subject-sha", sha(subjectBytes)];
+  await setEvidence(true);
+  return { setEvidence, filterArgs, subjectSha: sha(subjectBytes), hmacs };
+}
+
+async function subjectChecksums(f: Awaited<ReturnType<typeof setup>>, excludeTarget: boolean) {
+  const tables = await queryRows(
+    f.db,
+    "SELECT TABLE_NAME AS tableName FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' ORDER BY TABLE_NAME",
+  );
+  const contents: { table: string; rowCount: number; sha256: string }[] = [];
+  await sequence(tables, async (entry) => {
+    const table = z.string().parse(entry["tableName"]);
+    const rows = (await queryRows(f.db, "SELECT * FROM " + identifier(table))).filter(
+      (row) =>
+        !excludeTarget ||
+        (!(table === "egghead_User" && row["id"] === "target") &&
+          !(table === "egghead_Account" && row["userId"] === "target")),
+    );
+    contents.push({
+      table,
+      rowCount: rows.length,
+      sha256: sha(rows.map((row) => sha(row)).toSorted()),
+    });
+  });
+  return contents;
+}
+
+void test("subject filter native plans and applies exactly one of three candidates", async () =>
+  fixture(async (f) => {
+    const scoped = await subjectFixture(f);
+    const before = await subjectChecksums(f, true);
+    assert.equal(
+      await runCli([...f.args, ...scoped.filterArgs, "--out", f.out], f.env, {
+        http: emptyHttp,
+        emit: f.emit,
+      }),
+      0,
+    );
+    const receipt = z
+      .object({
+        subjectSha256: z.string(),
+        expectedDeleteCount: z.number(),
+        targets: z.array(z.object({ subject: z.string(), prefix: z.string() })),
+      })
+      .parse(JSON.parse(await readFile(f.out, "utf8")));
+    assert.equal(receipt.subjectSha256, scoped.subjectSha);
+    assert.equal(receipt.expectedDeleteCount, 1);
+    assert.deepEqual(
+      receipt.targets.map((row) => row.subject),
+      [keyed("target", key).slice(0, 16)],
+    );
+    const sealed = z
+      .object({ subjectSha256: z.string(), targets: z.array(z.object({ id: z.string() })) })
+      .parse(openPlan(await readFile(f.out + ".sealed-plan", "utf8"), key));
+    assert.equal(sealed.subjectSha256, scoped.subjectSha);
+    assert.deepEqual(
+      sealed.targets.map((row) => row.id),
+      ["target"],
+    );
+    assert.deepEqual(JSON.parse(await readFile(f.out + ".candidates.json", "utf8")), {
+      version: 2,
+      hmacs: [f.hmac],
+    });
+    const apply = await f.applyArgs();
+    assert.equal(
+      await runCli([...apply.argv, ...scoped.filterArgs], f.env, { http: emptyHttp, emit: f.emit }),
+      0,
+    );
+    assert.deepEqual(
+      (await queryRows(f.db, "SELECT id FROM egghead_User ORDER BY id")).map((row) => row["id"]),
+      ["clean", "second"],
+    );
+    assert.deepEqual(
+      await subjectChecksums(f, true),
+      before,
+      "whole-table canonical checksums prove every non-subject row and every untouched table unchanged",
+    );
+    console.log(
+      JSON.stringify({
+        event: "subject_filter_apply",
+        candidates: 3,
+        selected: 1,
+        remaining: 2,
+        untouchedTableChecksums: before.length,
+      }),
+    );
+  }));
+
+void test("subject filter native refuses non-candidates, full Rails sets and apply pin drift without writes", async (t) => {
+  await sequence(
+    [
+      "noncandidate",
+      "full-evidence",
+      "lying-full-evidence",
+      "apply-changed",
+      "apply-removed",
+      "sealed-changed",
+      "missing-pin",
+      "empty",
+      "malformed",
+    ] as const,
+    async (mode) => {
+      await t.test(mode, async () =>
+        fixture(async (f) => {
+          const scoped = await subjectFixture(f);
+          const before = await subjectChecksums(f, false);
+          let argv = [...f.args, ...scoped.filterArgs, "--out", f.out],
+            code = "SUBJECT_FILE_INVALID";
+          if (mode === "noncandidate") {
+            const p = path.join(f.dir, "noncandidate.json"),
+              bytes = JSON.stringify({ version: 1, hmacs: [sha("not-a-candidate")] });
+            await writeFile(p, bytes);
+            argv = [...f.args, "--subject-file", p, "--subject-sha", sha(bytes), "--out", f.out];
+            code = "SUBJECT_NOT_CANDIDATE";
+          } else if (mode === "full-evidence" || mode === "lying-full-evidence") {
+            await scoped.setEvidence(mode === "lying-full-evidence", true);
+            argv = [...f.args, ...scoped.filterArgs, "--out", f.out];
+            code = "RAILS_CANDIDATE_SET_MISMATCH";
+          } else if (mode.startsWith("apply-") || mode === "sealed-changed") {
+            assert.equal(await runCli(argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+            argv = (await f.applyArgs()).argv;
+            if (mode !== "apply-removed") argv.push(...scoped.filterArgs);
+            if (mode === "apply-changed") {
+              const p = path.join(f.dir, "changed.json"),
+                bytes = JSON.stringify({ version: 1, hmacs: [f.hmac] });
+              await writeFile(p, bytes);
+              argv[argv.indexOf("--subject-file") + 1] = p;
+              argv[argv.indexOf("--subject-sha") + 1] = sha(bytes);
+            }
+            if (mode === "sealed-changed") {
+              const p = f.out + ".sealed-plan",
+                value = z
+                  .record(z.string(), z.unknown())
+                  .parse(openPlan(await readFile(p, "utf8"), key));
+              await writeFile(p, sealPlan({ ...value, subjectSha256: sha("different") }, key));
+            }
+            code = "SUBJECT_SHA_MISMATCH";
+          } else if (mode === "missing-pin") {
+            argv = [...f.args, "--subject-file", scoped.filterArgs[1] ?? "", "--out", f.out];
+            code = "SUBJECT_FILE_PIN_REQUIRED";
+          } else {
+            const p = path.join(f.dir, "invalid.json"),
+              bytes = mode === "empty" ? '{"version":1,"hmacs":[]}' : "not-json";
+            await writeFile(p, bytes);
+            argv = [...f.args, "--subject-file", p, "--subject-sha", sha(bytes), "--out", f.out];
+          }
+          await assert.rejects(
+            runCli(argv, f.env, { http: emptyHttp, emit: f.emit }),
+            (error: unknown) => error instanceof ErasureError && error.code === code,
+          );
+          assert.deepEqual(await subjectChecksums(f, false), before);
+        }),
+      );
+    },
+  );
+});
+
+void test("subject filter native preserves global payload discovery and its holds", async () =>
+  fixture(async (f) => {
+    const scoped = await subjectFixture(f);
+    await f.db.execute(
+      "INSERT INTO egghead_ContentResource(id,type,createdById,fields,createdAt,updatedAt) VALUES ('outside-target','lesson','second',?,'2020-01-01','2020-01-01')",
+      [JSON.stringify({ copiedIdentity: "erase@example.invalid" })],
+    );
+    const before = await subjectChecksums(f, false);
+    assert.equal(
+      await runCli([...f.args, ...scoped.filterArgs, "--out", f.out], f.env, {
+        http: emptyHttp,
+        emit: f.emit,
+      }),
+      3, // Existing all-held outcome: this is a candidate-local payload hold.
+    );
+    const receipt = await receiptData(f.out);
+    assert.equal(receipt.expectedDeleteCount, 0);
+    assert.equal(receipt.targets.length, 1);
+    assert.ok(receipt.targets[0]?.blockers.includes("authored content requires individual review"));
+    assert.deepEqual(await subjectChecksums(f, false), before);
+  }));
+
+void test("subject filter native unfiltered output remains the complete original three-subject plan", async () =>
+  fixture(async (f) => {
+    const scoped = await subjectFixture(f);
+    await scoped.setEvidence(false);
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
+      0,
+    );
+    const receipt = z
+      .object({
+        expectedDeleteCount: z.number(),
+        candidateSha256: z.string(),
+        targets: z.array(z.object({ subject: z.string() })),
+      })
+      .passthrough()
+      .parse(JSON.parse(await readFile(f.out, "utf8")));
+    assert.equal(receipt.expectedDeleteCount, 3);
+    assert.equal("subjectSha256" in receipt, false);
+    assert.deepEqual(
+      receipt.targets.map((row) => row.subject).toSorted(),
+      ["target", "clean", "second"].map((id) => keyed(id, key).slice(0, 16)).toSorted(),
+    );
+    const sealed = z
+      .object({ targets: z.array(z.object({ id: z.string() })) })
+      .passthrough()
+      .parse(openPlan(await readFile(f.out + ".sealed-plan", "utf8"), key));
+    assert.equal("subjectSha256" in sealed, false);
+    assert.equal(sealed.targets.length, 3);
+    assert.equal(
+      receipt.candidateSha256,
+      sha(JSON.stringify({ version: 2, hmacs: scoped.hmacs }) + "\n"),
+    );
+  }));
+
 void test("preaxiom r4 native plan to apply refuses incomplete closure and batch blockers with zero deletes", async (t) => {
   await sequence(["closure", "stripe"] as const, async (mode) => {
     await t.test(mode, async () =>

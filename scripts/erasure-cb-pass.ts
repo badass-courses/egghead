@@ -73,6 +73,8 @@ import {
   ErasureError,
 } from "./erasure-cb-evidence";
 
+import { assertSubjectPin, parseSubjects, selectSubjects } from "./erasure-cb-subjects";
+
 const groupSchema = z.enum([
   "returned",
   "paid",
@@ -84,6 +86,10 @@ const groupSchema = z.enum([
 const receiptSchema = z.object({
   version: z.literal(9),
   candidateSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  subjectSha256: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
   maxDeleteUsers: z.number().int().positive().nullable(),
   writerWindowMs: z.number().int().positive(),
   maxLockRoundTrips: z.number().int().positive(),
@@ -111,6 +117,10 @@ const receiptSchema = z.object({
 const sealedSchema = z.object({ iv: z.string(), tag: z.string(), ciphertext: z.string() });
 const pinnedPlanSchema = z.object({
   receiptSha256: z.string(),
+  subjectSha256: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
   targets: z.array(
     z.object({
       id: z.string(),
@@ -439,6 +449,8 @@ export async function runCli(
       "schema-file": { type: "string" },
       "rails-evidence": { type: "string" },
       "rails-sha": { type: "string" },
+      "subject-file": { type: "string" },
+      "subject-sha": { type: "string" },
       "backup-proof": { type: "string" },
       "backup-sha": { type: "string" },
       out: { type: "string" },
@@ -460,6 +472,13 @@ export async function runCli(
   const stripeKey = z.string().min(1).parse(env["ERASURE_STRIPE_READ_KEY"]);
   const out = z.string().min(1).parse(args.out);
   const now = Date.now();
+  const subjectBytes =
+    args["subject-file"] !== undefined || args["subject-sha"] !== undefined
+      ? await pinnedFile(args["subject-file"], args["subject-sha"], "SUBJECT_FILE_PIN_REQUIRED")
+      : null;
+  const subjects = subjectBytes !== null ? parseSubjects(subjectBytes) : null;
+  const subjectSha256 = subjectBytes !== null ? sha(subjectBytes) : undefined;
+  const subjectPin = subjectSha256 !== undefined ? { subjectSha256 } : {};
   const sourceBytes = await pinnedFile(
     args["source-proof"],
     args["source-sha"],
@@ -489,6 +508,12 @@ export async function runCli(
         openPlan(await readFile(z.string().parse(args["sealed-plan"]), "utf8"), key),
       )
     : null;
+  if (sealed && pinned)
+    assertSubjectPin({
+      actual: subjectSha256,
+      receipt: pinned.subjectSha256,
+      sealed: sealed.subjectSha256,
+    });
   if (sealed && sealed.receiptSha256 !== sha(pinnedBytes)) refuse("SEALED_PLAN_RECEIPT_MISMATCH");
   if (
     sealed &&
@@ -632,25 +657,30 @@ export async function runCli(
       },
       fullPayloads: railsFile !== null,
       references,
-      ...(railsFile ? { expectedCandidateSha: railsFile.candidateSha256 } : {}),
+      // A scoped Rails chain cannot validate the global census. With a filter,
+      // validate its exact candidate set below, after unchanged global discovery.
+      ...(railsFile && subjects === null
+        ? { expectedCandidateSha: railsFile.candidateSha256 }
+        : {}),
     });
     const scannedMs = monotonicNow() - began;
     const findings = findingsFor(discovery);
+    const matches = selectSubjects(discovery.matches, subjects);
     const candidateBytes =
       JSON.stringify({
         version: 2,
-        hmacs: [...new Set([...discovery.matches.values()].map((m) => m.hmac))].toSorted(),
+        hmacs: [...new Set([...matches.values()].map((m) => m.hmac))].toSorted(),
       }) + "\n";
     const candidateSha = sha(candidateBytes);
     if (
       sealed &&
-      [...discovery.matches].some(
+      [...matches].some(
         ([id, match]) =>
           !sealed.targets.some((target) => target.id === id && target.hmac === match.hmac),
       )
     )
       refuse("CANDIDATE_SET_WIDENED");
-    const vanished = sealed?.targets.filter((target) => !discovery.matches.has(target.id)) ?? [];
+    const vanished = sealed?.targets.filter((target) => !matches.has(target.id)) ?? [];
     if (!args.apply) {
       await writeFile(`${out}.candidates.json`, candidateBytes, { mode: 0o600, flag: "wx" });
       await writeFile(`${out}.live-schema.sql`, ddl, { mode: 0o600, flag: "wx" });
@@ -663,7 +693,8 @@ export async function runCli(
           version: 2,
           mode: "evidence-required",
           code: "SCHEMA_AND_RAILS_EVIDENCE_REQUIRED",
-          matched: discovery.matches.size,
+          matched: matches.size,
+          ...subjectPin,
           candidateSha,
           source,
           schema,
@@ -675,12 +706,19 @@ export async function runCli(
       emit({
         event: "evidence_required",
         code: "SCHEMA_AND_RAILS_EVIDENCE_REQUIRED",
-        matched: discovery.matches.size,
+        matched: matches.size,
       });
       return 2;
     }
     if (!railsFile || !railsBytes) refuse("RAILS_EVIDENCE_PIN_REQUIRED");
     if (railsFile.candidateSha256 !== candidateSha) refuse("RAILS_CANDIDATE_SET_MISMATCH");
+    if (
+      subjects !== null &&
+      (railsFile.facts.length !== subjects.size ||
+        new Set(railsFile.facts.map((row) => row.hmac)).size !== subjects.size ||
+        railsFile.facts.some((row) => !subjects.has(row.hmac)))
+    )
+      refuse("RAILS_CANDIDATE_SET_MISMATCH");
     const rails = new Map(railsFile.facts.map((row) => [row.hmac, row.evidence]));
     const targetData: Snapshot[] = [],
       targetById = new Map<string, Snapshot>();
@@ -715,7 +753,7 @@ export async function runCli(
       mutationRoundTrips: number;
       lockCostCountComplete: boolean;
     }[] = [];
-    await sequence([...discovery.matches], async ([id, match]) => {
+    await sequence([...matches], async ([id, match]) => {
       const start = monotonicNow();
       let lockedRows = 0,
         lockingRoundTrips = 0;
@@ -773,7 +811,7 @@ export async function runCli(
     const data = combine(targetData, columns);
     const dates = temporalEvidence({
       data,
-      matches: discovery.matches,
+      matches,
       rails,
       key,
       reviewedSubjects: new Set(exceptions?.subjects ?? []),
@@ -788,7 +826,7 @@ export async function runCli(
       ...(deps.http ? { http: deps.http } : {}),
       ...(deps.wait ? { wait: deps.wait } : {}),
     };
-    const identities = billing(data, discovery, rails);
+    const identities = billing(data, { ...discovery, matches }, rails);
     for (const identity of identities)
       if (slowSubjects.has(identity.id))
         identity.coverageGaps = [
@@ -804,7 +842,7 @@ export async function runCli(
     const stripeMs = monotonicNow() - stripeBegan;
     const planningStart = monotonicNow();
     const pieces: Awaited<ReturnType<typeof buildPlan>>[] = [];
-    await sequence([...discovery.matches], async ([id, match]) => {
+    await sequence([...matches], async ([id, match]) => {
       const snapshot = targetById.get(id);
       if (!snapshot) refuse("TARGET_CLOSURE_MISSING");
       pieces.push(
@@ -837,7 +875,7 @@ export async function runCli(
         ...preAxiomCoverageBlockers({
           rails,
           stripe,
-          matches: discovery.matches,
+          matches,
           incompleteReads: slowSubjects.size + oversizedSubjects.size,
         }),
       ],
@@ -962,6 +1000,7 @@ export async function runCli(
       railsEvidenceSha256: sha(railsBytes),
       erasureAuthoritySha256: railsFile.erasureAuthoritySha256,
       candidateSha256: candidateSha,
+      ...subjectPin,
       dates,
       timings,
       planningMs: monotonicNow() - planningStart,
@@ -1028,6 +1067,7 @@ export async function runCli(
         sealPlan(
           {
             receiptSha256: sha(bytes),
+            ...subjectPin,
             targets: plan.candidates.map(({ id, hmac, group }) => ({ id, hmac, group })),
           },
           key,
