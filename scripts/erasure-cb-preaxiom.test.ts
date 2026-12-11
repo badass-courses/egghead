@@ -1,13 +1,298 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { publicReceipt, resolveHolds, mergePlans } from "./erasure-cb-model";
+import { publicReceipt, resolveHolds, mergePlans, type StripeEvidence } from "./erasure-cb-model";
 import { temporalEvidence } from "./erasure-cb-evidence";
 import { preAxiomHold, preAxiomCoverageBlockers } from "./erasure-cb-preaxiom";
 import { fixture, planFixture, subscriptionStatusCases } from "./erasure-cb-preaxiom.fixtures";
-import { readStripe } from "./erasure-cb-stripe";
+import { readStripe, createGuestLedger } from "./erasure-cb-stripe";
 import { sequence } from "./erasure-cb-sequence";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 const key = "synthetic-pre-axiom-key";
+
+async function r4Batch() {
+  const target = await fixture(),
+    peer = await fixture();
+  const peerEmail = "r4-peer@example.invalid";
+  peer.hmac = await suppressionHmac(peerEmail, key);
+  const user = peer.snapshot["egghead_User"]?.[0],
+    tombstone = peer.snapshot["egghead_ErasureSuppression"]?.[0];
+  assert.ok(user && tombstone);
+  Object.assign(user, {
+    id: "peer",
+    email: peerEmail,
+    legacyRailsUserId: "18",
+    fields: '{"legacyRailsUserId":"18"}',
+  });
+  tombstone["hmac"] = peer.hmac;
+  peer.facts.resolvedRailsUserId = "18";
+  for (const binding of peer.facts.preAxiomBindings ?? []) binding.railsUserId = "18";
+  // Distinct own-login bindings can share the Rails account's Stripe customer.
+  // A real open dispute on that customer affects both, without a fake blocker.
+  target.facts.customerIds = ["cus_shared"];
+  peer.facts.customerIds = ["cus_shared"];
+  return {
+    inputs: [target, peer] as const,
+    identities: [
+      {
+        id: "synthetic",
+        hmac: target.hmac,
+        emails: ["preaxiom@example.invalid"],
+        customerIds: ["cus_shared"],
+        rails: target.facts,
+      },
+      {
+        id: "peer",
+        hmac: peer.hmac,
+        emails: [peerEmail],
+        customerIds: ["cus_shared"],
+        rails: peer.facts,
+      },
+    ],
+  };
+}
+
+async function r4Plan(batch: Awaited<ReturnType<typeof r4Batch>>, stripe: StripeEvidence) {
+  const pieces = await Promise.all(
+    batch.inputs.map(async (input) => {
+      input.stripe = stripe;
+      return planFixture(input);
+    }),
+  );
+  const merged = mergePlans(pieces);
+  return resolveHolds({
+    candidates: merged.candidates,
+    blockers: [
+      ...merged.blockers,
+      ...preAxiomCoverageBlockers({
+        rails: new Map(batch.identities.map((identity) => [identity.hmac, identity.rails])),
+        matches: new Map(
+          batch.identities.map((identity) => [
+            identity.id,
+            { hmac: identity.hmac, rawEmails: identity.emails },
+          ]),
+        ),
+        stripe,
+        incompleteReads: 0,
+      }),
+    ],
+  });
+}
+
+void test("preaxiom r4 dispute pagination and read failures hold the affected batch", async (t) => {
+  await sequence(["page-two", "unknown-owner", "timeout", "page-budget"] as const, async (mode) => {
+    await t.test(mode, async () => {
+      const batch = await r4Batch();
+      let disputePages = 0;
+      const stripe = await readStripe({
+        key: "synthetic-stripe-key",
+        hmacKey: key,
+        identities: batch.identities,
+        asOf: Date.parse("2026-12-10T18:00:00Z"),
+        onFault: () => {},
+        http: async (raw, init) => {
+          assert.equal(init?.method, "GET");
+          assert.ok(init?.signal instanceof AbortSignal);
+          const url = new URL(raw instanceof Request ? raw.url : raw);
+          if (url.pathname !== "/v1/disputes") return Response.json({ data: [], has_more: false });
+          assert.equal(
+            url.searchParams.has("created[gte]"),
+            false,
+            "disputes have no historical cutoff",
+          );
+          disputePages++;
+          if (mode === "timeout")
+            throw new DOMException("synthetic dispute timeout", "TimeoutError");
+          if (mode === "page-budget") {
+            assert.equal(
+              url.searchParams.get("starting_after"),
+              disputePages === 1 ? null : `dp_${disputePages - 1}`,
+            );
+            return Response.json({
+              data: [{ id: `dp_${disputePages}`, status: "won", charge: "ch_closed" }],
+              has_more: true,
+            });
+          }
+          if (mode === "page-two" && disputePages === 1)
+            return Response.json({
+              data: [{ id: "dp_closed", status: "won", charge: "ch_closed" }],
+              has_more: true,
+            });
+          if (mode === "page-two")
+            assert.equal(url.searchParams.get("starting_after"), "dp_closed");
+          return Response.json({
+            data: [
+              {
+                id: "dp_open",
+                status: "needs_response",
+                charge: {
+                  id: "ch_open",
+                  created: 1,
+                  paid: true,
+                  refunded: false,
+                  customer: mode === "unknown-owner" ? null : "cus_shared",
+                },
+              },
+            ],
+            has_more: false,
+          });
+        },
+      });
+      const plan = await r4Plan(batch, stripe),
+        receipt = publicReceipt({ plan, key, source: "fixture", schema: "fixture", asOf: 0 });
+      const reason = mode === "page-two" ? "paid" : "stripe_unknown";
+      assert.equal(plan.candidates.length, 2);
+      assert.ok(
+        plan.candidates.every(
+          (candidate) => candidate.group !== "delete" && candidate.holdReason === reason,
+        ),
+      );
+      assert.equal(receipt.groups.delete, 0);
+      assert.deepEqual(receipt.holdReasons, { [reason]: 2 });
+      if (mode === "page-two") {
+        assert.equal(disputePages, 2);
+        assert.ok(
+          [...stripe.values()].every((value) => value.openDisputes === 1 && value.complete),
+        );
+      } else {
+        assert.deepEqual(plan.blockers, ["PRE_AXIOM_PARTIAL_READ"]);
+        assert.ok(
+          plan.candidates.every((candidate) =>
+            candidate.blockers.includes("PRE_AXIOM_PARTIAL_READ"),
+          ),
+        );
+        assert.ok(
+          [...stripe.values()].every(
+            (value) =>
+              value.complete === false && value.coverageGaps?.includes("STRIPE_DISPUTES_UNKNOWN"),
+          ),
+        );
+      }
+      if (mode === "page-budget")
+        assert.equal(disputePages, 100, "budget fails before GET101, not on a malformed cursor");
+      console.log(
+        JSON.stringify({
+          event: "preaxiom_r4_dispute_probe",
+          mode,
+          disputePages,
+          heldUsers: plan.candidates.length,
+          deletedUsers: receipt.groups.delete,
+          batchBlockers: plan.blockers,
+          holdReasons: receipt.holdReasons,
+        }),
+      );
+    });
+  });
+});
+
+void test("preaxiom r4 Stripe failures survive later successful GETs and refresh", async (t) => {
+  await t.test("unresolved direct GET then successful GET in the same read", async () => {
+    const batch = await r4Batch(),
+      calls: string[] = [];
+    const stripe = await readStripe({
+      key: "synthetic-stripe-key",
+      hmacKey: key,
+      identities: batch.identities.map((identity) => ({
+        ...identity,
+        ...(identity.id === "synthetic"
+          ? { subscriptionIds: ["sub_missing", "sub_recovered"] }
+          : {}),
+      })),
+      asOf: Date.parse("2026-12-10T18:00:00Z"),
+      onFault: () => {},
+      http: async (raw, init) => {
+        assert.equal(init?.method, "GET");
+        const url = new URL(raw instanceof Request ? raw.url : raw);
+        calls.push(url.pathname);
+        if (url.pathname === "/v1/subscriptions/sub_missing")
+          return Response.json({}, { status: 404 });
+        if (url.pathname === "/v1/subscriptions/sub_recovered")
+          return Response.json({
+            id: "sub_recovered",
+            created: 1,
+            status: "canceled",
+            customer: "cus_recovered",
+          });
+        return Response.json({ data: [], has_more: false });
+      },
+    });
+    assert.ok(
+      calls.indexOf("/v1/subscriptions/sub_recovered") >
+        calls.indexOf("/v1/subscriptions/sub_missing"),
+    );
+    assert.equal(stripe.get("synthetic")?.complete, false);
+    assert.ok(stripe.get("synthetic")?.coverageGaps?.includes("STRIPE_ID_UNRESOLVED"));
+    assert.equal(stripe.get("peer")?.complete, true, "the clean peer's own reads succeeded");
+    const plan = await r4Plan(batch, stripe);
+    assert.deepEqual(plan.blockers, ["PRE_AXIOM_PARTIAL_READ"]);
+    assert.ok(
+      plan.candidates.every(
+        (candidate) =>
+          candidate.group !== "delete" && candidate.blockers.includes("PRE_AXIOM_PARTIAL_READ"),
+      ),
+    );
+    console.log(
+      JSON.stringify({
+        event: "preaxiom_r4_sticky_get",
+        earlierFailure: 404,
+        laterSuccess: 200,
+        heldUsers: plan.candidates.length,
+        deletedUsers: 0,
+      }),
+    );
+  });
+  await t.test(
+    "failed guest scan cannot be washed away by a later successful refresh",
+    async () => {
+      const batch = await r4Batch(),
+        guestLedger = createGuestLedger();
+      let guestReads = 0,
+        successfulReads = 0;
+      const http: typeof fetch = async (raw, init) => {
+        assert.equal(init?.method, "GET");
+        const url = new URL(raw instanceof Request ? raw.url : raw);
+        if (url.pathname === "/v1/charges" && !url.searchParams.has("customer")) {
+          guestReads++;
+          throw new DOMException("synthetic guest timeout", "TimeoutError");
+        }
+        successfulReads++;
+        return Response.json({ data: [], has_more: false });
+      };
+      const input = {
+        key: "synthetic-stripe-key",
+        hmacKey: key,
+        identities: batch.identities,
+        asOf: Date.parse("2026-12-10T18:00:00Z"),
+        onFault: () => {},
+        guestLedger,
+        http,
+      };
+      const first = await readStripe(input),
+        before = successfulReads;
+      assert.ok(first.get("synthetic")?.coverageGaps?.includes("GUEST_CHARGES_UNCHECKED"));
+      const refreshed = await readStripe(input);
+      assert.ok(successfulReads > before);
+      assert.equal(guestReads, 1);
+      assert.equal(guestLedger.state.kind, "unavailable");
+      assert.ok(
+        [...refreshed.values()].every((value) =>
+          value.coverageGaps?.includes("GUEST_CHARGES_UNCHECKED"),
+        ),
+      );
+      const plan = await r4Plan(batch, refreshed);
+      assert.deepEqual(plan.blockers, ["PRE_AXIOM_PARTIAL_READ"]);
+      assert.ok(plan.candidates.every((candidate) => candidate.group !== "delete"));
+      console.log(
+        JSON.stringify({
+          event: "preaxiom_r4_sticky_refresh",
+          guestReads,
+          successfulLaterReads: successfulReads - before,
+          heldUsers: plan.candidates.length,
+          deletedUsers: 0,
+        }),
+      );
+    },
+  );
+});
 
 void test("clockless own-login binding admits only the existing delete scope", async () => {
   const input = await fixture();
