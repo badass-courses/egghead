@@ -18,7 +18,7 @@ import {
   inspectSentinel,
   type CliDependencies,
 } from "./erasure-cb-pass";
-import { keyed, sha } from "./erasure-cb-model";
+import { keyed, sha, type Row } from "./erasure-cb-model";
 import {
   inventory,
   identifier,
@@ -271,8 +271,8 @@ async function setup() {
   const out = path.join(dir, "dry.json");
   const dry = async (options: string[] = []) =>
     assert.equal(await runCli([...args, ...options, "--out", out], env, { http, emit }), 0);
-  const applyArgs = async () => {
-    const bytes = await readFile(out, "utf8");
+  const applyArgs = async (receiptPath = out) => {
+    const bytes = await readFile(receiptPath, "utf8");
     const writerPath = path.join(dir, "writer.json"),
       writer = JSON.stringify({
         ...sourceProof,
@@ -307,11 +307,11 @@ async function setup() {
         (await guardFixture()).sha,
         ...writerArgs,
         "--receipt",
-        out,
+        receiptPath,
         "--receipt-sha",
         sha(bytes),
         "--sealed-plan",
-        `${out}.sealed-plan`,
+        `${receiptPath}.sealed-plan`,
         "--backup-proof",
         backupPath,
         "--backup-sha",
@@ -429,6 +429,26 @@ void test("all thirteen approved predicates use current secondary ranges and exc
       const keys = columns
         .filter((column) => column.table === table && column.primary)
         .map((column) => column.column);
+      const expectedKey = Object.fromEntries(
+        keys.map((primaryColumn) => {
+          const value = fields[primaryColumn];
+          assert.notEqual(value, undefined);
+          return [
+            primaryColumn,
+            value === "ROW" ? "fixture-000001" : value === "REFERENCE" ? "reference-000001" : value,
+          ];
+        }),
+      );
+      const assertMatch = (rows: Row[], column: string) => {
+        assert.equal(rows.length, 1);
+        assert.deepEqual(
+          Object.fromEntries(
+            keys.map((primaryColumn) => [primaryColumn, rows[0]?.[primaryColumn]]),
+          ),
+          expectedKey,
+        );
+        assert.equal(rows[0]?.[column], "reference-000001");
+      };
       await sequence(Object.entries(indexes), async ([indexName, column]) => {
         const filter = identifier(column) + " IN (?)";
         const access = await readAccess(f.db, table, keys, filter);
@@ -445,7 +465,7 @@ void test("all thirteen approved predicates use current secondary ranges and exc
         assert.equal(explain[0]?.["key"], indexName);
         const accessType = z.enum(["range", "ref"]).parse(explain[0]?.["type"]);
         const rows = await queryRows(f.db, sql, ["reference-000001"]);
-        assert.equal(rows.length, 1);
+        assertMatch(rows, column);
         await f.db.beginTransaction();
         try {
           const lockedSql = pageSql({
@@ -459,7 +479,7 @@ void test("all thirteen approved predicates use current secondary ranges and exc
           const lockedPlan = await queryRows(f.db, "EXPLAIN " + lockedSql, ["reference-000001"]);
           assert.equal(lockedPlan[0]?.["key"], indexName);
           z.enum(["range", "ref"]).parse(lockedPlan[0]?.["type"]);
-          assert.equal((await queryRows(f.db, lockedSql, ["reference-000001"])).length, 1);
+          assertMatch(await queryRows(f.db, lockedSql, ["reference-000001"]), column);
         } finally {
           await f.db.rollback();
         }
@@ -467,6 +487,8 @@ void test("all thirteen approved predicates use current secondary ranges and exc
           JSON.stringify({
             event: "erasure-index-proof",
             lockedRangeVerified: true,
+            ordinaryPrimaryKeyAndReferenceVerified: true,
+            lockedPrimaryKeyAndReferenceVerified: true,
             table,
             column,
             index: access.index,
@@ -494,6 +516,85 @@ void test("all thirteen approved predicates use current secondary ranges and exc
         emit: f.emit,
       }),
       (error: unknown) => error instanceof ErasureError && error.code === "SCHEMA_MISMATCH",
+    );
+  }));
+
+void test("old receipts and sealed plans cannot cross indexed schema deployment or reversal", async () =>
+  fixture(async (f) => {
+    const userBefore = await queryRows(f.db, "SELECT * FROM egghead_User WHERE id='target'");
+    await f.dry();
+    const oldReceipt = await readFile(f.out, "utf8");
+    const oldPlan = await readFile(f.out + ".sealed-plan", "utf8");
+    const oldSchema = await readFile(f.schemaPath, "utf8");
+    const oldApply = await f.applyArgs();
+    await applyFixtureReadIndexes(f.db);
+    const indexedSchema = await schemaSql(f.db, await inventory(f.db));
+    assert.notEqual(sha(oldSchema), sha(indexedSchema));
+    // Supply the correct CURRENT schema; it is the old authenticated artifacts that must fail.
+    await writeFile(f.schemaPath, indexedSchema);
+    let transactions = 0;
+    const noTransaction = async () => {
+      transactions++;
+    };
+    await assert.rejects(
+      runCli(oldApply.argv, f.env, {
+        http: f.http,
+        emit: f.emit,
+        beforeTransaction: noTransaction,
+      }),
+      (error: unknown) => error instanceof ErasureError && error.code === "SCHEMA_MISMATCH",
+    );
+    assert.equal(await readFile(f.out, "utf8"), oldReceipt);
+    assert.equal(await readFile(f.out + ".sealed-plan", "utf8"), oldPlan);
+    assert.equal(transactions, 0);
+    console.info(
+      JSON.stringify({
+        event: "erasure-index-old-artifacts",
+        direction: "old-to-indexed",
+        code: "SCHEMA_MISMATCH",
+        transactions,
+      }),
+    );
+    const indexedOut = path.join(f.dir, "indexed.json");
+    assert.equal(
+      await runCli([...f.args, "--out", indexedOut], f.env, { http: f.http, emit: f.emit }),
+      0,
+    );
+    const indexedReceipt = await readFile(indexedOut, "utf8");
+    const indexedPlan = await readFile(indexedOut + ".sealed-plan", "utf8");
+    const indexedApply = await f.applyArgs(indexedOut);
+    await sequence(Object.entries(ERASURE_READ_INDEXES), async ([name, indexes]) => {
+      await sequence(Object.keys(indexes), async (indexName) => {
+        await f.db.query(
+          "ALTER TABLE " + identifier("egghead_" + name) + " DROP INDEX " + identifier(indexName),
+        );
+      });
+    });
+    const revertedSchema = await schemaSql(f.db, await inventory(f.db));
+    assert.equal(sha(revertedSchema), sha(oldSchema));
+    await writeFile(f.schemaPath, revertedSchema);
+    await assert.rejects(
+      runCli(indexedApply.argv, f.env, {
+        http: f.http,
+        emit: f.emit,
+        beforeTransaction: noTransaction,
+      }),
+      (error: unknown) => error instanceof ErasureError && error.code === "SCHEMA_MISMATCH",
+    );
+    assert.equal(await readFile(indexedOut, "utf8"), indexedReceipt);
+    assert.equal(await readFile(indexedOut + ".sealed-plan", "utf8"), indexedPlan);
+    assert.equal(transactions, 0);
+    assert.deepEqual(
+      await queryRows(f.db, "SELECT * FROM egghead_User WHERE id='target'"),
+      userBefore,
+    );
+    console.info(
+      JSON.stringify({
+        event: "erasure-index-old-artifacts",
+        direction: "indexed-to-old",
+        code: "SCHEMA_MISMATCH",
+        transactions,
+      }),
     );
   }));
 
