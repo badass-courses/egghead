@@ -14,15 +14,23 @@ import { targeted, discover } from "./erasure-cb-reads";
 import { inventory, identifier, type Db } from "./erasure-cb-store";
 
 const socketPath = process.env["ERASURE_MYSQL_FIXTURE_SOCKET"];
-if (!socketPath?.startsWith("/") || socketPath.includes(":"))
-  throw new Error("explicit local socket fixture required");
+const fixtureUrl = new URL(process.env["ERASURE_MYSQL_FIXTURE_URL"] ?? "mysql://root@localhost/");
+if (
+  (!socketPath && !process.env["ERASURE_MYSQL_FIXTURE_URL"]) ||
+  (socketPath && (!socketPath.startsWith("/") || socketPath.includes(":"))) ||
+  !["localhost", "127.0.0.1"].includes(fixtureUrl.hostname)
+)
+  throw new Error("explicit local fixture required");
 const database = `preaxiom_${randomUUID().replaceAll("-", "")}`;
 let db: Db;
 let columns: Awaited<ReturnType<typeof inventory>>;
 before(async () => {
   db = await mysql.createConnection({
-    socketPath,
-    user: "root",
+    ...(socketPath
+      ? { socketPath }
+      : { host: fixtureUrl.hostname, port: Number(fixtureUrl.port || 3306) }),
+    user: decodeURIComponent(fixtureUrl.username),
+    password: decodeURIComponent(fixtureUrl.password),
     dateStrings: true,
     jsonStrings: true,
     timezone: "Z",
@@ -31,6 +39,7 @@ before(async () => {
     `CREATE DATABASE ${identifier(database)} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci`,
   );
   await db.query(`USE ${identifier(database)}`);
+  await db.query("SET time_zone='+00:00'");
   await sequence(
     fixtureStatements(
       await readFile(
