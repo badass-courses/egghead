@@ -117,6 +117,10 @@ export function pageSql(input: {
   index: string;
   where: string;
   lock?: boolean;
+  pageSize?: number;
 }) {
-  return `SELECT ${input.select.join(",")} FROM ${identifier(input.table)} FORCE INDEX (${identifier(input.index)}) WHERE ${input.where} ORDER BY ${input.order.map(identifier).join(",")} LIMIT ${READ_PAGE_SIZE}${input.lock ? " FOR UPDATE" : ""}`;
+  const pageSize = input.pageSize ?? READ_PAGE_SIZE;
+  if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > READ_PAGE_SIZE)
+    refuse("INVALID_READ_PAGE_SIZE");
+  return `SELECT ${input.select.join(",")} FROM ${identifier(input.table)} FORCE INDEX (${identifier(input.index)}) WHERE ${input.where} ORDER BY ${input.order.map(identifier).join(",")} LIMIT ${pageSize}${input.lock ? " FOR UPDATE" : ""}`;
 }

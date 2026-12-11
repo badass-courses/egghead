@@ -3,7 +3,7 @@ import { randomUUID, createHash, generateKeyPairSync } from "node:crypto";
 import { readFile, writeFile, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { test, mock } from "node:test";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
@@ -346,6 +346,202 @@ async function setup() {
     sourceProof,
   };
 }
+void test("heavy ContentResource discovery keeps every payload with smaller bounded pages", async () =>
+  fixture(async (f) => {
+    const payload = "x ".repeat(16_384);
+    await sequence(
+      Array.from({ length: 61 }, (_, index) => index),
+      async (index) => {
+        await f.db.query(
+          "INSERT INTO egghead_ContentResource(id,type,createdById,fields) VALUES (?,'fixture','unrelated',?)",
+          [
+            "heavy_" + String(index).padStart(3, "0"),
+            JSON.stringify({ payload, email: index === 60 ? "erase@example.invalid" : "none" }),
+          ],
+        );
+      },
+    );
+    const columns = await inventory(f.db);
+    const spy = mock.method(f.db, "query");
+    try {
+      const found = await discover(f.db, columns, key);
+      assert.ok(
+        found.hits.some(
+          (hit) =>
+            hit.table === "egghead_ContentResource" &&
+            hit.key["id"] === "heavy_060" &&
+            hit.column === "fields",
+        ),
+      );
+      const pages = spy.mock.calls
+        .map((call) => {
+          const option = call.arguments[0];
+          return typeof option === "string" ? option : option.sql;
+        })
+        .filter((sql) => sql.includes("FROM `egghead_ContentResource` FORCE INDEX"));
+      assert.equal(pages.length, 3);
+      assert.ok(pages.every((sql) => sql.includes("LIMIT 25") && sql.includes("`fields`")));
+    } finally {
+      spy.mock.restore();
+    }
+  }));
+void test("ContentResource later-page timeout holds every census candidate and refuses apply", async () =>
+  fixture(async (f) => {
+    await addCleanSubject(f);
+    await f.db.query(
+      "INSERT INTO egghead_User(id,email,createdAt) VALUES ('second','second@example.invalid','2020-01-03')",
+    );
+    await f.db.query(
+      "INSERT INTO egghead_ErasureSuppression(hmac,source,createdAt) VALUES (?,'fixture','2023-01-01')",
+      [await suppressionHmac("second@example.invalid", key)],
+    );
+    await sequence(
+      Array.from({ length: 31 }, (_, index) => index),
+      async (index) => {
+        await f.db.query(
+          "INSERT INTO egghead_ContentResource(id,type,createdById,fields) VALUES (?,'fixture','unrelated',?)",
+          [
+            "late_" + String(index).padStart(3, "0"),
+            JSON.stringify({
+              email:
+                index === 0
+                  ? "erase@example.invalid"
+                  : index === 30
+                    ? "second@example.invalid"
+                    : "none",
+            }),
+          ],
+        );
+      },
+    );
+    await refreshEvidence(f);
+    const before = await queryRows(f.db, "SELECT id,email FROM egghead_User ORDER BY id");
+    let payloadCalls = 0,
+      injected = false,
+      transactions = 0;
+    let firstPage: string[] = [];
+    const restore: (() => void)[] = [];
+    const faultConnect: typeof connect = async (raw, mode) => {
+      const reader = await connect(raw, mode);
+      if (mode !== "read-only") return reader;
+      const original = reader.query.bind(reader);
+      const spy = mock.method(
+        reader,
+        "query",
+        async (
+          option: string | mysql.QueryOptions,
+          values?: Parameters<typeof reader.query>[1],
+        ) => {
+          const sql = typeof option === "string" ? option : option.sql;
+          const payload =
+            !injected &&
+            sql.includes("FROM `egghead_ContentResource` FORCE INDEX") &&
+            sql.includes("`fields`");
+          if (payload && ++payloadCalls === 2) {
+            assert.equal(firstPage.length, 25);
+            assert.ok(firstPage.includes("late_000"));
+            assert.ok(!firstPage.includes("late_030"));
+            injected = true;
+            // The first page came from MySQL. Fault only the next transport read,
+            // using an actual mysql2 client timeout, not a mocked discovery module.
+            await original({ sql: "SELECT SLEEP(0.1)", timeout: 5 });
+            assert.fail("expected genuine mysql2 timeout");
+          }
+          const result = await original(
+            typeof option === "string" ? { sql: option } : option,
+            values,
+          );
+          if (payload)
+            firstPage = z
+              .array(z.object({ id: z.string() }))
+              .parse(result[0])
+              .map((row) => row.id);
+          return result;
+        },
+      );
+      restore.push(() => spy.mock.restore());
+      return reader;
+    };
+    try {
+      assert.equal(
+        await runCli([...f.args, "--out", f.out], f.env, {
+          http: f.http,
+          emit: f.emit,
+          connect: faultConnect,
+        }),
+        2,
+      );
+      assert.equal(injected, true);
+      assert.equal(payloadCalls, 2);
+      assert.equal(firstPage.length, 25);
+      const receipt = await receiptData(f.out);
+      assert.equal(receipt.targets.length, 3);
+      assert.equal(receipt.expectedDeleteCount, 0);
+      assert.ok(
+        receipt.targets.every(
+          (target) =>
+            target.group === "held: unresolved coverage" &&
+            target.blockers.some((code) =>
+              code.startsWith(
+                "DISCOVERY_READ_BUDGET_EXCEEDED:DB_READ_TIMEOUT:walk.egghead_ContentResource.index_page",
+              ),
+            ),
+        ),
+      );
+      assert.equal(
+        z.object({ readyForApply: z.boolean() }).parse(JSON.parse(await readFile(f.out, "utf8")))
+          .readyForApply,
+        false,
+      );
+      const apply = await f.applyArgs();
+      await assert.rejects(
+        runCli(apply.argv, f.env, {
+          http: f.http,
+          emit: f.emit,
+          beforeTransaction: async () => {
+            transactions++;
+          },
+        }),
+        (error: unknown) => error instanceof ErasureError && error.code === "NOTHING_DELETABLE",
+      );
+      assert.equal(transactions, 0);
+      assert.deepEqual(
+        await queryRows(f.db, "SELECT id,email FROM egghead_User ORDER BY id"),
+        before,
+      );
+      console.info(
+        JSON.stringify({
+          event: "content-resource-late-page-hold",
+          completedPageRows: firstPage.length,
+          failedPage: 2,
+          heldCandidates: receipt.targets.length,
+          approvedDeletes: receipt.expectedDeleteCount,
+          transactions,
+        }),
+      );
+    } finally {
+      restore.forEach((restoreQuery) => restoreQuery());
+    }
+  }));
+void test("page SQL accepts only bounded integer sizes and preserves its default and lock", () => {
+  const input = {
+    table: "egghead_ContentResource",
+    select: ["`id`"],
+    order: ["id"],
+    index: "PRIMARY",
+    where: "TRUE",
+  };
+  assert.match(pageSql(input), /LIMIT 250$/);
+  assert.match(pageSql({ ...input, pageSize: 1 }), /LIMIT 1$/);
+  assert.match(pageSql({ ...input, pageSize: 25, lock: true }), /LIMIT 25 FOR UPDATE$/);
+  assert.match(pageSql({ ...input, pageSize: 250 }), /LIMIT 250$/);
+  for (const pageSize of [0, -1, 1.5, 251, NaN, Infinity])
+    assert.throws(
+      () => pageSql({ ...input, pageSize }),
+      (error: unknown) => error instanceof ErasureError && error.code === "INVALID_READ_PAGE_SIZE",
+    );
+});
+
 void test("all thirteen approved predicates use current secondary ranges and exclude old schema pins", async () =>
   fixture(async (f) => {
     // Opt in here; existing and shared-dry regressions retain their unindexed baseline.
