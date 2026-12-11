@@ -65,8 +65,10 @@ export async function walk(input: {
   lock?: boolean;
   deadlineAt?: number;
   decodeBinary?: boolean;
+  pageSize?: number;
   page: (rows: Row[]) => Promise<void | false>;
 }) {
+  const pageSize = input.pageSize ?? READ_PAGE_SIZE;
   const declaredKeys = primary(input.columns, input.table);
   if (!declaredKeys.length) refuse("TABLE_PRIMARY_KEY_MISSING");
   let access = await readAccess(
@@ -118,6 +120,7 @@ export async function walk(input: {
           order: keys,
           index: "PRIMARY",
           where: boundary.where,
+          pageSize,
         }),
         boundary.values,
         deadlineTimeout(input.deadlineAt, "TRANSACTION_READ_BUDGET_EXCEEDED"),
@@ -149,6 +152,7 @@ export async function walk(input: {
         order: access.order,
         index: access.index,
         where: where.join(" AND "),
+        pageSize,
         ...(input.lock ? { lock: true } : {}),
       }),
       values,
@@ -157,7 +161,7 @@ export async function walk(input: {
     );
     if ((await input.page(rows)) === false) return;
     const progress = window ?? rows;
-    if (progress.length === READ_PAGE_SIZE) {
+    if (progress.length === pageSize) {
       const last = progress.at(-1);
       if (!last) refuse("PAGE_CURSOR_MISSING");
       return next(access.order.map((k) => last[k] ?? null));
@@ -253,6 +257,7 @@ export async function discover(
       columns,
       select,
       decodeBinary: true,
+      ...(table === "egghead_ContentResource" ? { pageSize: 25 } : {}),
       page: async (rows) => {
         result.scannedRows += rows.length;
         await sequence(rows, async (row) => {
