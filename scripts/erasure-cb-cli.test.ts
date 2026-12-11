@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import mysql from "mysql2/promise";
 import { z } from "zod";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { ERASURE_READ_INDEXES } from "@egghead/core/erasure-read-indexes";
 import {
   runCli as productionRunCli,
   sealPlan,
@@ -40,6 +41,7 @@ import {
 } from "./erasure-cb-reads";
 import { sequence } from "./erasure-cb-sequence";
 import { fixtureStatements } from "./fixtures/erasure-cb/schema";
+import { applyFixtureReadIndexes } from "./fixtures/erasure-cb/read-indexes";
 import {
   ErasureError,
   ReadTimeoutError,
@@ -343,6 +345,158 @@ async function setup() {
     sourceProof,
   };
 }
+void test("all thirteen approved predicates use current secondary ranges and exclude old schema pins", async () =>
+  fixture(async (f) => {
+    // Opt in here; existing and shared-dry regressions retain their unindexed baseline.
+    await applyFixtureReadIndexes(f.db);
+    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+    const server = z
+      .object({ version: z.string() })
+      .parse((await queryRows(f.db, "SELECT VERSION() version"))[0]);
+    assert.match(server.version, /^8\./);
+    const tables = Object.keys(ERASURE_READ_INDEXES).map((name) => "egghead_" + name);
+    const engines = z
+      .array(z.object({ tableName: z.string(), engine: z.literal("InnoDB") }))
+      .parse(
+        await queryRows(
+          f.db,
+          "SELECT TABLE_NAME tableName,ENGINE engine FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (" +
+            tables.map(() => "?").join(",") +
+            ") ORDER BY TABLE_NAME",
+          tables,
+        ),
+      );
+    assert.equal(engines.length, 8);
+    console.info(JSON.stringify({ event: "erasure-index-server", ...server, engines }));
+    const templates: Record<string, Record<string, string | number>> = {
+      Entitlement: {
+        id: "ROW",
+        entitlementType: "fixture",
+        sourceType: "fixture",
+        sourceId: "fixture",
+      },
+      OrganizationMembership: { id: "ROW" },
+      ContentResourceVersion: { id: "ROW", resourceId: "ROW", versionNumber: 1 },
+      DeviceAccessToken: { token: "ROW", userId: "fixture" },
+      DeviceVerification: {
+        deviceCode: "ROW",
+        userCode: "fixture",
+        expires: "2030-01-01 00:00:00",
+      },
+      Invite: { id: "ROW", inviteEmail: "fixture@example.invalid" },
+      MerchantCharge: {
+        id: "ROW",
+        identifier: "ROW",
+        merchantAccountId: "fixture",
+        merchantProductId: "fixture",
+      },
+      PurchaseUserTransfer: { id: "ROW" },
+    };
+    const columns = await inventory(f.db);
+    const before = sha(await schemaSql(f.db, columns));
+    let proved = 0;
+    await sequence(Object.entries(ERASURE_READ_INDEXES), async ([name, indexes]) => {
+      const table = "egghead_" + name;
+      const template = templates[name];
+      assert.ok(template);
+      const fields = {
+        ...template,
+        ...Object.fromEntries(Object.values(indexes).map((column) => [column, "REFERENCE"])),
+      };
+      const names = Object.keys(fields);
+      await sequence([0, 1, 2, 3], async (batch) => {
+        const values = Array.from({ length: 250 }, (_, offset) => {
+          const suffix = String(batch * 250 + offset).padStart(6, "0");
+          return Object.values(fields).map((value) =>
+            value === "ROW"
+              ? "fixture-" + suffix
+              : value === "REFERENCE"
+                ? "reference-" + suffix
+                : value,
+          );
+        });
+        await f.db.query(
+          "INSERT INTO " +
+            identifier(table) +
+            " (" +
+            names.map(identifier).join(",") +
+            ") VALUES " +
+            values.map(() => "(" + names.map(() => "?").join(",") + ")").join(","),
+          values.flat(),
+        );
+      });
+      await f.db.query("ANALYZE TABLE " + identifier(table));
+      const keys = columns
+        .filter((column) => column.table === table && column.primary)
+        .map((column) => column.column);
+      await sequence(Object.entries(indexes), async ([indexName, column]) => {
+        const filter = identifier(column) + " IN (?)";
+        const access = await readAccess(f.db, table, keys, filter);
+        assert.equal(access.windowed, false);
+        assert.equal(access.index, indexName);
+        const sql = pageSql({
+          table,
+          select: ["*"],
+          order: access.order,
+          index: access.index,
+          where: filter + " AND 1=1",
+        });
+        const explain = await queryRows(f.db, "EXPLAIN " + sql, ["reference-000001"]);
+        assert.equal(explain[0]?.["key"], indexName);
+        const accessType = z.enum(["range", "ref"]).parse(explain[0]?.["type"]);
+        const rows = await queryRows(f.db, sql, ["reference-000001"]);
+        assert.equal(rows.length, 1);
+        await f.db.beginTransaction();
+        try {
+          const lockedSql = pageSql({
+            table,
+            select: ["*"],
+            order: access.order,
+            index: access.index,
+            where: filter + " AND 1=1",
+            lock: true,
+          });
+          const lockedPlan = await queryRows(f.db, "EXPLAIN " + lockedSql, ["reference-000001"]);
+          assert.equal(lockedPlan[0]?.["key"], indexName);
+          z.enum(["range", "ref"]).parse(lockedPlan[0]?.["type"]);
+          assert.equal((await queryRows(f.db, lockedSql, ["reference-000001"])).length, 1);
+        } finally {
+          await f.db.rollback();
+        }
+        console.info(
+          JSON.stringify({
+            event: "erasure-index-proof",
+            lockedRangeVerified: true,
+            table,
+            column,
+            index: access.index,
+            type: accessType,
+            rows: rows.length,
+          }),
+        );
+        proved++;
+      });
+    });
+    assert.equal(proved, 13);
+    await f.dry();
+    // The approved indexed pin must reject the exact pre-deployment key layout.
+    await sequence(Object.entries(ERASURE_READ_INDEXES), async ([name, indexes]) => {
+      await sequence(Object.keys(indexes), async (indexName) => {
+        await f.db.query(
+          "ALTER TABLE " + identifier("egghead_" + name) + " DROP INDEX " + identifier(indexName),
+        );
+      });
+    });
+    assert.notEqual(sha(await schemaSql(f.db, columns)), before);
+    await assert.rejects(
+      runCli([...f.args, "--out", path.join(f.dir, "undeployed-layout.json")], f.env, {
+        http: f.http,
+        emit: f.emit,
+      }),
+      (error: unknown) => error instanceof ErasureError && error.code === "SCHEMA_MISMATCH",
+    );
+  }));
+
 void test("bounded pages use actual live indexes and visit composite and empty-filter windows without gaps", async () =>
   fixture(async (f) => {
     const count = 4000;
