@@ -6,7 +6,8 @@ import { before, after, test } from "node:test";
 import mysql from "mysql2/promise";
 import { sequence } from "./erasure-cb-sequence";
 import { fixtureStatements } from "./fixtures/erasure-cb/schema";
-import { fixture } from "./erasure-cb-preaxiom.fixtures";
+import { fixture, subscriptionStatusCases } from "./erasure-cb-preaxiom.fixtures";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { preAxiomHold, preAxiomCoverageBlockers } from "./erasure-cb-preaxiom";
 import { buildPlan, publicReceipt, resolveHolds } from "./erasure-cb-model";
 import { targeted, discover } from "./erasure-cb-reads";
@@ -342,4 +343,88 @@ void test("native bounded closure classifies binding, every activity table, impo
   assert.equal((await evaluate()).candidates[0]?.holdReason, "paid");
   input.stripe.clear();
   assert.equal((await evaluate()).candidates[0]?.holdReason, "stripe_unknown");
+});
+
+void test("native independent subscription status sources cannot mask a hold", async (t) => {
+  const input = await fixture(),
+    id = "paired-status-user",
+    key = "synthetic-pre-axiom-key",
+    email = "paired-status@example.invalid";
+  const hmac = await suppressionHmac(email, key);
+  input.facts.resolvedRailsUserId = "18";
+  for (const binding of input.facts.preAxiomBindings ?? []) binding.railsUserId = "18";
+  await insert("User", {
+    id,
+    email,
+    fields: '{"legacyRailsUserId":"18"}',
+    createdAt: "2020-01-01 00:00:00",
+  });
+  await insert("ErasureSuppression", {
+    hmac,
+    source: "synthetic",
+    createdAt: "2020-01-01 00:00:00",
+  });
+  await insert("MerchantCustomer", {
+    id: "paired-customer",
+    userId: id,
+    identifier: "cus_paired",
+    merchantAccountId: "paired-account",
+  });
+  await insert("MerchantSubscription", {
+    id: "paired-merchant",
+    merchantAccountId: "paired-account",
+    merchantCustomerId: "paired-customer",
+    merchantProductId: "paired-product",
+  });
+  // Production's column is NOT NULL. This private test database alone permits
+  // NULL to exercise defensive validation of a missing top-level status. The
+  // fixture file and production schema are unchanged; the column is restored.
+  await db.query(
+    "ALTER TABLE egghead_Subscription MODIFY COLUMN status varchar(191) COLLATE utf8mb4_unicode_ci NULL DEFAULT 'active'",
+  );
+  try {
+    await sequence(subscriptionStatusCases, async (entry) => {
+      await t.test(entry.name, async () => {
+        await insert("Subscription", {
+          id: "paired-subscription",
+          productId: "paired-product",
+          merchantSubscriptionId: "paired-merchant",
+          status: entry.top,
+          fields: entry.fields,
+        });
+        try {
+          const discovery = await discover(db, columns, key),
+            match = discovery.matches.get(id);
+          assert.ok(match);
+          const snapshot = await targeted({ db, columns, id, match, discovery, lock: false });
+          const user = snapshot["egghead_User"]?.find((row) => row["id"] === id),
+            row = snapshot["egghead_Subscription"]?.find(
+              (value) => value["id"] === "paired-subscription",
+            );
+          assert.ok(user && row);
+          assert.equal(row["status"], entry.top, "actual MySQL value reaches the bounded snapshot");
+          // Isolate the row's predicate after the real bounded read: the real
+          // MerchantSubscription integer status is independently unknown and
+          // must not mask unsafe Subscription classification in either direction.
+          assert.equal(
+            preAxiomHold({
+              user,
+              rails: input.facts,
+              selected: new Map([["egghead_Subscription", [row]]]),
+              stripe: input.stripe.get("synthetic"),
+            }),
+            entry.reason,
+          );
+        } finally {
+          await db.execute("DELETE FROM egghead_Subscription WHERE id = ?", [
+            "paired-subscription",
+          ]);
+        }
+      });
+    });
+  } finally {
+    await db.query(
+      "ALTER TABLE egghead_Subscription MODIFY COLUMN status varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'active'",
+    );
+  }
 });

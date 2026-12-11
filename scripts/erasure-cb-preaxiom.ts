@@ -152,24 +152,29 @@ export function preAxiomHold(input: {
     return "cb_activity:OrganizationMembership";
   let unknownSubscription = false;
   for (const row of [...get("Subscription"), ...get("MerchantSubscription")]) {
-    const status = row["status"] ?? object(row["fields"])?.["status"];
+    const fields = object(row["fields"]);
+    const statuses: unknown[] = [row["status"]];
+    // The top-level status is mandatory. JSON may omit its status key, but a
+    // present key is independent evidence: neither source may mask the other.
+    if (fields && Object.hasOwn(fields, "status")) statuses.push(fields["status"]);
     if (
-      typeof status !== "string" ||
-      ![
-        "active",
-        "past_due",
-        "trialing",
-        "unpaid",
-        "incomplete",
-        "paused",
-        "canceled",
-        "incomplete_expired",
-      ].includes(status)
-    ) {
-      unknownSubscription = true;
-    } else if (!["canceled", "incomplete_expired"].includes(status)) {
+      statuses.some(
+        (status) =>
+          typeof status === "string" &&
+          ["active", "past_due", "trialing", "unpaid", "incomplete", "paused"].includes(status),
+      )
+    )
       return "paid";
-    }
+    if (
+      (row["fields"] != null && fields === null) ||
+      statuses.some(
+        (status) =>
+          typeof status !== "string" ||
+          !["canceled", "incomplete_expired"].includes(status) ||
+          status !== row["status"],
+      )
+    )
+      unknownSubscription = true;
   }
   if (unknownSubscription) return "stripe_unknown";
   if (

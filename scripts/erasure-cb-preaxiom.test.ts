@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { publicReceipt, resolveHolds, mergePlans } from "./erasure-cb-model";
 import { temporalEvidence } from "./erasure-cb-evidence";
-import { preAxiomCoverageBlockers } from "./erasure-cb-preaxiom";
-import { fixture, planFixture } from "./erasure-cb-preaxiom.fixtures";
+import { preAxiomHold, preAxiomCoverageBlockers } from "./erasure-cb-preaxiom";
+import { fixture, planFixture, subscriptionStatusCases } from "./erasure-cb-preaxiom.fixtures";
 import { readStripe } from "./erasure-cb-stripe";
 import { sequence } from "./erasure-cb-sequence";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
@@ -381,6 +381,47 @@ void test("missing and blank subscription status in both sources, or an unknown 
         assert.equal(plan.candidates[0]?.holdReason, "stripe_unknown");
       },
     );
+  });
+});
+
+void test("independent subscription status sources cannot mask a hold", async (t) => {
+  await sequence(["Subscription", "MerchantSubscription"], async (table) => {
+    await sequence(subscriptionStatusCases, async (entry) => {
+      await t.test(`${table}: ${entry.name}`, async () => {
+        const input = await fixture();
+        input.snapshot[`egghead_${table}`] = [
+          { id: "paired-status", userId: "synthetic", status: entry.top, fields: entry.fields },
+        ];
+        const user = input.snapshot["egghead_User"]?.[0];
+        assert.ok(user);
+        assert.equal(
+          preAxiomHold({
+            user,
+            rails: input.facts,
+            selected: new Map(Object.entries(input.snapshot)),
+            stripe: input.stripe.get("synthetic"),
+          }),
+          entry.reason,
+        );
+        const plan = await planFixture(input);
+        // A terminal predicate is not permission to clear the independently
+        // reviewed financial-metadata hold on nonempty fields.status objects.
+        if (entry.reason !== null || (entry.fields !== null && entry.fields !== "{}")) {
+          assert.notEqual(plan.candidates[0]?.group, "delete");
+          if (entry.reason === null)
+            assert.ok(
+              plan.candidates[0]?.blockers.includes(
+                `unreviewed financial metadata: egghead_${table}`,
+              ),
+            );
+        } else assert.equal(plan.candidates[0]?.group, "delete");
+        assert.equal(plan.candidates[0]?.holdReason, entry.reason ?? undefined);
+        assert.deepEqual(
+          publicReceipt({ plan, key, source: "fixture", schema: "fixture", asOf: 0 }).holdReasons,
+          entry.reason === null ? {} : { [entry.reason]: 1 },
+        );
+      });
+    });
   });
 });
 

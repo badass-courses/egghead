@@ -7,6 +7,82 @@ import {
   type StripeEvidence,
 } from "./erasure-cb-model";
 
+export const subscriptionStatusCases: readonly {
+  name: string;
+  top: string | null;
+  fields: string | null;
+  reason: "stripe_unknown" | "paid" | null;
+}[] = [
+  {
+    name: "null top cannot inherit terminal JSON",
+    top: null,
+    fields: '{"status":"canceled"}',
+    reason: "stripe_unknown",
+  },
+  {
+    name: "terminal top cannot mask unknown JSON",
+    top: "canceled",
+    fields: '{"status":"unknown"}',
+    reason: "stripe_unknown",
+  },
+  {
+    name: "terminal top cannot mask numeric JSON",
+    top: "canceled",
+    fields: '{"status":0}',
+    reason: "stripe_unknown",
+  },
+  {
+    name: "terminal top cannot mask blank JSON",
+    top: "canceled",
+    fields: '{"status":""}',
+    reason: "stripe_unknown",
+  },
+  {
+    name: "terminal top cannot mask null JSON status",
+    top: "canceled",
+    fields: '{"status":null}',
+    reason: "stripe_unknown",
+  },
+  {
+    name: "different terminal statuses disagree",
+    top: "canceled",
+    fields: '{"status":"incomplete_expired"}',
+    reason: "stripe_unknown",
+  },
+  {
+    name: "equal canceled statuses clear",
+    top: "canceled",
+    fields: '{"status":"canceled"}',
+    reason: null,
+  },
+  {
+    name: "equal expired statuses clear",
+    top: "incomplete_expired",
+    fields: '{"status":"incomplete_expired"}',
+    reason: null,
+  },
+  {
+    name: "terminal top cannot mask live JSON",
+    top: "canceled",
+    fields: '{"status":"active"}',
+    reason: "paid",
+  },
+  {
+    name: "live top with terminal JSON is paid",
+    top: "active",
+    fields: '{"status":"canceled"}',
+    reason: "paid",
+  },
+  { name: "absent JSON status clears terminal top", top: "canceled", fields: "{}", reason: null },
+  { name: "SQL NULL fields has no JSON status", top: "canceled", fields: null, reason: null },
+  {
+    name: "invalid top cannot inherit terminal JSON",
+    top: "unknown",
+    fields: '{"status":"canceled"}',
+    reason: "stripe_unknown",
+  },
+];
+
 const key = "synthetic-pre-axiom-key";
 export async function fixture() {
   const hmac = await suppressionHmac("preaxiom@example.invalid", key);
