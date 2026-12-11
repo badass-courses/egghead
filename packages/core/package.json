@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./erasure-read-indexes": "./src/erasure-read-indexes.ts",
     "./erasure-sentinel": "./src/erasure-sentinel.ts",
     "./erasure-suppression": "./src/erasure-suppression.ts",
     "./erasure-identity": "./src/erasure-identity.ts",

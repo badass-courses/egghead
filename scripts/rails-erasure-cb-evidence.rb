@@ -30,35 +30,51 @@ begin
   hash_email = ->(email) { ErasureCbSupport.hash_email(email, key) }
   user_ids = Hash.new { |h, k| h[k] = [] }
   facts = []
+  optout_bindings = Hash.new { |h, k| h[k] = [] }
+  unresolved_bindings = Hash.new(0)
+  live_users = Hash.new { |h, k| h[k] = [] }
+  scrambled = ->(email) { /\Auser_\d+_[0-9a-f]{8}@example\.com\z/.match?(email.to_s) }
   iso = ->(value) { value&.utc&.iso8601(3) }
   ActiveRecord::Base.transaction do
     ActiveRecord::Base.connection.execute('SET TRANSACTION READ ONLY')
     User.select(:id, :email).find_each do |user|
       next if ErasureCbSupport.normalize_email(user.email).empty?
       digest = hash_email.call(user.email)
-      user_ids[digest] << user.id if targets.include?(digest)
+      if targets.include?(digest)
+        user_ids[digest] << user.id
+        live_users[digest] << user.id unless scrambled.call(user.email)
+      end
     end
     # Resolve the stable person from the original opt-out, even after Rails has
     # scrambled User.email. Match by HMAC in Ruby, never SQL email collation.
     Mailkick::OptOut.where(active: true, list: nil).find_each do |optout|
-      next if ErasureCbSupport.normalize_email(optout.email).empty?
-      digest = hash_email.call(optout.email)
+      stored_hmac = optout.has_attribute?(:email_hmac) ? optout[:email_hmac] : nil
+      next if stored_hmac.to_s.empty? && ErasureCbSupport.normalize_email(optout.email).empty?
+      digest = stored_hmac.to_s.empty? ? hash_email.call(optout.email) : stored_hmac
+      raise 'optout_hmac_invalid' unless /\A[a-f0-9]{64}\z/.match?(digest)
       next unless targets.include?(digest)
       if optout.user_type == 'User'
         user_ids[digest] << optout.user_id
+        optout_bindings[digest] << [optout.user_id, 'login']
       elsif optout.user_type == 'Contact'
         contact = Contact.select(:id, :user_id).find_by(id: optout.user_id)
-        user_ids[digest] << contact.user_id if contact&.user_id
+        if contact&.user_id
+          user_ids[digest] << contact.user_id
+          optout_bindings[digest] << [contact.user_id, 'contact']
+        else
+          unresolved_bindings[digest] += 1
+        end
       end
     end
     targets.each do |digest|
-      user_fields = %w[id created_at current_sign_in_at last_sign_in_at]
+      user_fields = %w[id email first_name last_name can_contact created_at current_sign_in_at last_sign_in_at]
       user_fields << 'stripe_customer_id' if User.column_names.include?('stripe_customer_id')
       users = User.where(id: user_ids[digest].compact.uniq).select(user_fields).to_a
       customers = []
       subscriptions = []
       subscription_ids = []
       purchases = []
+      live_subscription_count = 0
       complete = users.length == 1
       users.each do |user|
         # Present in some live revisions, absent in the checked-in Rails schema.
@@ -66,6 +82,7 @@ begin
         Subscription.where(user_id: user.id).find_each do |sub|
           customers << sub.stripe_id if sub.stripe_id.to_s.start_with?('cus_')
           subscription_ids << sub.stripe_subscription_id if sub.stripe_subscription_id.to_s.start_with?('sub_')
+          live_subscription_count += 1 if sub.cancelled_on.nil? && sub.state.to_s != 'canceled'
           complete = false if sub.created_at.nil?
           subscriptions << { createdAt: iso.call(sub.created_at), live: sub.cancelled_on.nil? && sub.state.to_s != 'canceled' } if sub.created_at
         end
@@ -73,8 +90,9 @@ begin
           customers << account.stripe_customer_id
           AccountSubscription.where(account_id: account.id).find_each do |subscription|
             subscription_ids << subscription.stripe_subscription_id if subscription.stripe_subscription_id.to_s.start_with?('sub_')
+            live_subscription_count += 1 unless %w[canceled incomplete_expired].include?(subscription.status.to_s)
             complete = false if subscription.created_at.nil?
-            subscriptions << { createdAt: iso.call(subscription.created_at), live: subscription.status == 'active' } if subscription.created_at
+            subscriptions << { createdAt: iso.call(subscription.created_at), live: !%w[canceled incomplete_expired].include?(subscription.status.to_s) } if subscription.created_at
           end
         end
         SellablePurchase.where(user_id: user.id).find_each do |purchase|
@@ -88,15 +106,38 @@ begin
           purchases << { createdAt: iso.call(gift.created_at), unrefunded: true, selfInitiated: false } if gift.created_at
         end
       end
+      bindings = optout_bindings[digest].uniq.map do |bound_id, source|
+        owner = users.find { |user| user.id == bound_id }
+        unresolved_bindings[digest] += 1 unless owner
+        # A dangling identity is unresolved evidence, not permission to discard
+        # one side of a collision and authorize the surviving identity.
+        { railsUserId: bound_id.to_s, optOutSource: source, scrambled: !!owner && scrambled.call(owner.email),
+          namesClear: !!owner && %w[first_name last_name].all? { |name| owner.has_attribute?(name) && owner[name].to_s.strip.empty? },
+          canContact: owner && owner.has_attribute?(:can_contact) ? owner[:can_contact] : nil,
+          otherLiveUsers: live_users[digest].uniq.count { |id| id != bound_id } }
+      end
+      source_record = events.find { |row| row.fetch('hmac') == digest }
+      custody_records = authority.dig('sources', 'custody', 'records') || []
+      # A custody row rejected by the existing resolver must not be reopened by
+      # the clockless fallback (including unresolved upper-bound evidence).
+      unresolved_custody = source_record.nil? && custody_records.find { |row| row.fetch('hmac') == digest }
+      upper_bound = unresolved_custody && unresolved_custody.fetch('completionBasis') == 'readback-upper-bound'
+      authority_conflict = !!unresolved_custody && !upper_bound
+      # Every association read above must succeed. Any error aborts this read-only
+      # transaction and emits no evidence; temporal ambiguity does not flip this.
+      extra = { preAxiomReadComplete: true, preAxiomLiveSubscriptions: live_subscription_count, preAxiomUnresolvedBindings: unresolved_bindings[digest], preAxiomBindings: bindings, resolvedRailsUserId: users.length == 1 ? users.first.id.to_s : nil, authorityConflict: authority_conflict, custodyUnresolvedUpperBound: !!upper_bound }
+      extra[:authoritySource] = source_record.fetch('source') if source_record
       erasure_at = dates[digest]
       erasure_at = Time.iso8601(erasure_at).utc.iso8601(3) if erasure_at
-      facts << { hmac: digest, evidence: { erasureAt: erasure_at, userCreatedAt: iso.call(users.first&.created_at), lastSignInAt: iso.call(users.flat_map { |u| [u.current_sign_in_at, u.last_sign_in_at] }.compact.max), subscriptionIds: subscription_ids.compact.uniq, customerIds: customers.compact.uniq.select { |id| id.match?(/\Acus_[A-Za-z0-9]+\z/) }, subscriptions: subscriptions, purchases: purchases, coverage: complete ? 'complete' : 'partial' } }
+      facts << { hmac: digest, evidence: extra.merge({ erasureAt: erasure_at, userCreatedAt: iso.call(users.first&.created_at), lastSignInAt: iso.call(users.flat_map { |u| [u.current_sign_in_at, u.last_sign_in_at] }.compact.max), subscriptionIds: subscription_ids.compact.uniq, customerIds: customers.compact.uniq.select { |id| id.match?(/\Acus_[A-Za-z0-9]+\z/) }, subscriptions: subscriptions, purchases: purchases, coverage: complete ? 'complete' : 'partial' }) }
     end
   end
   payload = { version: 2, capturedAt: Time.now.utc.iso8601(3), candidateSha256: Digest::SHA256.hexdigest(candidate_bytes), erasureDateAuthority: authority.fetch('approval'), erasureAuthoritySha256: Digest::SHA256.hexdigest(authority_bytes), facts: facts }
   sealed = ErasureCbSupport.seal(payload, key)
+  transported = ErasureCbSupport.transport(sealed, recipient)
+  raise 'evidence_envelope_budget_exceeded' if transported.bytesize + 1 > 150_000
   File.open(ENV.fetch('ERASURE_RAILS_EVIDENCE_OUT'), File::WRONLY | File::CREAT | File::EXCL, 0600) { |file| file.write(sealed) }
-  transport_output.write(ErasureCbSupport.transport(sealed, recipient) + "\n")
+  transport_output.write(transported + "\n")
   transport_output.flush
 rescue
   warn JSON.generate({ event: 'rails_erasure_evidence_failed', code: 'RAILS_READ_OR_AUTHORITY_INVALID' })

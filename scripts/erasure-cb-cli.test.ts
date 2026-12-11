@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import mysql from "mysql2/promise";
 import { z } from "zod";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { ERASURE_READ_INDEXES } from "@egghead/core/erasure-read-indexes";
 import {
   runCli as productionRunCli,
   sealPlan,
@@ -17,7 +18,7 @@ import {
   inspectSentinel,
   type CliDependencies,
 } from "./erasure-cb-pass";
-import { keyed, sha } from "./erasure-cb-model";
+import { keyed, sha, type Row } from "./erasure-cb-model";
 import {
   inventory,
   identifier,
@@ -40,6 +41,8 @@ import {
 } from "./erasure-cb-reads";
 import { sequence } from "./erasure-cb-sequence";
 import { fixtureStatements } from "./fixtures/erasure-cb/schema";
+import { applyFixtureReadIndexes } from "./fixtures/erasure-cb/read-indexes";
+import { fixture as clocklessFixture } from "./erasure-cb-preaxiom.fixtures";
 import {
   ErasureError,
   ReadTimeoutError,
@@ -269,8 +272,8 @@ async function setup() {
   const out = path.join(dir, "dry.json");
   const dry = async (options: string[] = []) =>
     assert.equal(await runCli([...args, ...options, "--out", out], env, { http, emit }), 0);
-  const applyArgs = async () => {
-    const bytes = await readFile(out, "utf8");
+  const applyArgs = async (receiptPath = out) => {
+    const bytes = await readFile(receiptPath, "utf8");
     const writerPath = path.join(dir, "writer.json"),
       writer = JSON.stringify({
         ...sourceProof,
@@ -305,11 +308,11 @@ async function setup() {
         (await guardFixture()).sha,
         ...writerArgs,
         "--receipt",
-        out,
+        receiptPath,
         "--receipt-sha",
         sha(bytes),
         "--sealed-plan",
-        `${out}.sealed-plan`,
+        `${receiptPath}.sealed-plan`,
         "--backup-proof",
         backupPath,
         "--backup-sha",
@@ -538,6 +541,414 @@ void test("page SQL accepts only bounded integer sizes and preserves its default
       (error: unknown) => error instanceof ErasureError && error.code === "INVALID_READ_PAGE_SIZE",
     );
 });
+
+void test("all thirteen approved predicates use current secondary ranges and exclude old schema pins", async () =>
+  fixture(async (f) => {
+    // Opt in here; existing and shared-dry regressions retain their unindexed baseline.
+    await applyFixtureReadIndexes(f.db);
+    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+    const server = z
+      .object({ version: z.string() })
+      .parse((await queryRows(f.db, "SELECT VERSION() version"))[0]);
+    assert.match(server.version, /^8\./);
+    const tables = Object.keys(ERASURE_READ_INDEXES).map((name) => "egghead_" + name);
+    const engines = z
+      .array(z.object({ tableName: z.string(), engine: z.literal("InnoDB") }))
+      .parse(
+        await queryRows(
+          f.db,
+          "SELECT TABLE_NAME tableName,ENGINE engine FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (" +
+            tables.map(() => "?").join(",") +
+            ") ORDER BY TABLE_NAME",
+          tables,
+        ),
+      );
+    assert.equal(engines.length, 8);
+    console.info(JSON.stringify({ event: "erasure-index-server", ...server, engines }));
+    const templates: Record<string, Record<string, string | number>> = {
+      Entitlement: {
+        id: "ROW",
+        entitlementType: "fixture",
+        sourceType: "fixture",
+        sourceId: "fixture",
+      },
+      OrganizationMembership: { id: "ROW" },
+      ContentResourceVersion: { id: "ROW", resourceId: "ROW", versionNumber: 1 },
+      DeviceAccessToken: { token: "ROW", userId: "fixture" },
+      DeviceVerification: {
+        deviceCode: "ROW",
+        userCode: "fixture",
+        expires: "2030-01-01 00:00:00",
+      },
+      Invite: { id: "ROW", inviteEmail: "fixture@example.invalid" },
+      MerchantCharge: {
+        id: "ROW",
+        identifier: "ROW",
+        merchantAccountId: "fixture",
+        merchantProductId: "fixture",
+      },
+      PurchaseUserTransfer: { id: "ROW" },
+    };
+    const columns = await inventory(f.db);
+    const before = sha(await schemaSql(f.db, columns));
+    let proved = 0;
+    await sequence(Object.entries(ERASURE_READ_INDEXES), async ([name, indexes]) => {
+      const table = "egghead_" + name;
+      const template = templates[name];
+      assert.ok(template);
+      const fields = {
+        ...template,
+        ...Object.fromEntries(Object.values(indexes).map((column) => [column, "REFERENCE"])),
+      };
+      const names = Object.keys(fields);
+      await sequence([0, 1, 2, 3], async (batch) => {
+        const values = Array.from({ length: 250 }, (_, offset) => {
+          const suffix = String(batch * 250 + offset).padStart(6, "0");
+          return Object.values(fields).map((value) =>
+            value === "ROW"
+              ? "fixture-" + suffix
+              : value === "REFERENCE"
+                ? "reference-" + suffix
+                : value,
+          );
+        });
+        await f.db.query(
+          "INSERT INTO " +
+            identifier(table) +
+            " (" +
+            names.map(identifier).join(",") +
+            ") VALUES " +
+            values.map(() => "(" + names.map(() => "?").join(",") + ")").join(","),
+          values.flat(),
+        );
+      });
+      await f.db.query("ANALYZE TABLE " + identifier(table));
+      const keys = columns
+        .filter((column) => column.table === table && column.primary)
+        .map((column) => column.column);
+      const expectedKey = Object.fromEntries(
+        keys.map((primaryColumn) => {
+          const value = fields[primaryColumn];
+          assert.notEqual(value, undefined);
+          return [
+            primaryColumn,
+            value === "ROW" ? "fixture-000001" : value === "REFERENCE" ? "reference-000001" : value,
+          ];
+        }),
+      );
+      const assertMatch = (rows: Row[], column: string) => {
+        assert.equal(rows.length, 1);
+        assert.deepEqual(
+          Object.fromEntries(
+            keys.map((primaryColumn) => [primaryColumn, rows[0]?.[primaryColumn]]),
+          ),
+          expectedKey,
+        );
+        assert.equal(rows[0]?.[column], "reference-000001");
+      };
+      await sequence(Object.entries(indexes), async ([indexName, column]) => {
+        const filter = identifier(column) + " IN (?)";
+        const access = await readAccess(f.db, table, keys, filter);
+        assert.equal(access.windowed, false);
+        assert.equal(access.index, indexName);
+        const sql = pageSql({
+          table,
+          select: ["*"],
+          order: access.order,
+          index: access.index,
+          where: filter + " AND 1=1",
+        });
+        const explain = await queryRows(f.db, "EXPLAIN " + sql, ["reference-000001"]);
+        assert.equal(explain[0]?.["key"], indexName);
+        const accessType = z.enum(["range", "ref"]).parse(explain[0]?.["type"]);
+        const rows = await queryRows(f.db, sql, ["reference-000001"]);
+        assertMatch(rows, column);
+        await f.db.beginTransaction();
+        try {
+          const lockedSql = pageSql({
+            table,
+            select: ["*"],
+            order: access.order,
+            index: access.index,
+            where: filter + " AND 1=1",
+            lock: true,
+          });
+          const lockedPlan = await queryRows(f.db, "EXPLAIN " + lockedSql, ["reference-000001"]);
+          assert.equal(lockedPlan[0]?.["key"], indexName);
+          z.enum(["range", "ref"]).parse(lockedPlan[0]?.["type"]);
+          assertMatch(await queryRows(f.db, lockedSql, ["reference-000001"]), column);
+        } finally {
+          await f.db.rollback();
+        }
+        console.info(
+          JSON.stringify({
+            event: "erasure-index-proof",
+            lockedRangeVerified: true,
+            ordinaryPrimaryKeyAndReferenceVerified: true,
+            lockedPrimaryKeyAndReferenceVerified: true,
+            table,
+            column,
+            index: access.index,
+            type: accessType,
+            rows: rows.length,
+          }),
+        );
+        proved++;
+      });
+    });
+    assert.equal(proved, 13);
+    await f.dry();
+    // The approved indexed pin must reject the exact pre-deployment key layout.
+    await sequence(Object.entries(ERASURE_READ_INDEXES), async ([name, indexes]) => {
+      await sequence(Object.keys(indexes), async (indexName) => {
+        await f.db.query(
+          "ALTER TABLE " + identifier("egghead_" + name) + " DROP INDEX " + identifier(indexName),
+        );
+      });
+    });
+    assert.notEqual(sha(await schemaSql(f.db, columns)), before);
+    await assert.rejects(
+      runCli([...f.args, "--out", path.join(f.dir, "undeployed-layout.json")], f.env, {
+        http: f.http,
+        emit: f.emit,
+      }),
+      (error: unknown) => error instanceof ErasureError && error.code === "SCHEMA_MISMATCH",
+    );
+  }));
+
+void test("old receipts and sealed plans cannot cross indexed schema deployment or reversal", async () =>
+  fixture(async (f) => {
+    const databaseContents = async () => {
+      const tables = await queryRows(
+        f.db,
+        "SELECT TABLE_NAME AS tableName FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' ORDER BY TABLE_NAME",
+      );
+      const contents: { table: string; rowCount: number; sha256: string }[] = [];
+      await sequence(tables, async (entry) => {
+        const table = z.string().parse(entry["tableName"]);
+        const count = await queryRows(
+          f.db,
+          "SELECT COUNT(*) AS rowCount FROM " + identifier(table),
+        );
+        const rowCount = z.coerce.number().int().nonnegative().parse(count[0]?.["rowCount"]);
+        const rows = await queryRows(f.db, "SELECT * FROM " + identifier(table));
+        assert.equal(rows.length, rowCount);
+        // Canonical row hashes are sorted, retaining duplicates and every cell,
+        // so the content checksum does not depend on physical row order or a PK.
+        contents.push({ table, rowCount, sha256: sha(rows.map((row) => sha(row)).toSorted()) });
+      });
+      assert.ok(contents.length > 0);
+      return contents;
+    };
+    await f.dry();
+    const oldReceipt = await readFile(f.out, "utf8");
+    const oldPlan = await readFile(f.out + ".sealed-plan", "utf8");
+    const oldSchema = await readFile(f.schemaPath, "utf8");
+    const oldApply = await f.applyArgs();
+    await applyFixtureReadIndexes(f.db);
+    const indexedSchema = await schemaSql(f.db, await inventory(f.db));
+    assert.notEqual(sha(oldSchema), sha(indexedSchema));
+    // Supply the correct CURRENT schema; it is the old authenticated artifacts that must fail.
+    await writeFile(f.schemaPath, indexedSchema);
+    let transactions = 0;
+    const noTransaction = async () => {
+      transactions++;
+    };
+    const indexedBefore = await databaseContents();
+    await assert.rejects(
+      runCli(oldApply.argv, f.env, {
+        http: f.http,
+        emit: f.emit,
+        beforeTransaction: noTransaction,
+      }),
+      (error: unknown) => error instanceof ErasureError && error.code === "SCHEMA_MISMATCH",
+    );
+    const indexedAfter = await databaseContents();
+    assert.deepEqual(indexedAfter, indexedBefore);
+    assert.equal(await readFile(f.out, "utf8"), oldReceipt);
+    assert.equal(await readFile(f.out + ".sealed-plan", "utf8"), oldPlan);
+    assert.equal(transactions, 0);
+    console.info(
+      JSON.stringify({
+        event: "erasure-index-old-artifacts",
+        direction: "old-to-indexed",
+        code: "SCHEMA_MISMATCH",
+        transactions,
+        databaseBefore: indexedBefore,
+        databaseAfter: indexedAfter,
+        allTablesUnchanged: true,
+      }),
+    );
+    const indexedOut = path.join(f.dir, "indexed.json");
+    assert.equal(
+      await runCli([...f.args, "--out", indexedOut], f.env, { http: f.http, emit: f.emit }),
+      0,
+    );
+    const indexedReceipt = await readFile(indexedOut, "utf8");
+    const indexedPlan = await readFile(indexedOut + ".sealed-plan", "utf8");
+    const indexedApply = await f.applyArgs(indexedOut);
+    await sequence(Object.entries(ERASURE_READ_INDEXES), async ([name, indexes]) => {
+      await sequence(Object.keys(indexes), async (indexName) => {
+        await f.db.query(
+          "ALTER TABLE " + identifier("egghead_" + name) + " DROP INDEX " + identifier(indexName),
+        );
+      });
+    });
+    const revertedSchema = await schemaSql(f.db, await inventory(f.db));
+    assert.equal(sha(revertedSchema), sha(oldSchema));
+    await writeFile(f.schemaPath, revertedSchema);
+    const revertedBefore = await databaseContents();
+    await assert.rejects(
+      runCli(indexedApply.argv, f.env, {
+        http: f.http,
+        emit: f.emit,
+        beforeTransaction: noTransaction,
+      }),
+      (error: unknown) => error instanceof ErasureError && error.code === "SCHEMA_MISMATCH",
+    );
+    const revertedAfter = await databaseContents();
+    assert.deepEqual(revertedAfter, revertedBefore);
+    assert.equal(await readFile(indexedOut, "utf8"), indexedReceipt);
+    assert.equal(await readFile(indexedOut + ".sealed-plan", "utf8"), indexedPlan);
+    assert.equal(transactions, 0);
+    console.info(
+      JSON.stringify({
+        event: "erasure-index-old-artifacts",
+        direction: "indexed-to-old",
+        code: "SCHEMA_MISMATCH",
+        transactions,
+        databaseBefore: revertedBefore,
+        databaseAfter: revertedAfter,
+        allTablesUnchanged: true,
+      }),
+    );
+  }));
+
+void test("preaxiom r4 native plan to apply refuses incomplete closure and batch blockers with zero deletes", async (t) => {
+  await sequence(["closure", "stripe"] as const, async (mode) => {
+    await t.test(mode, async () =>
+      fixture(async (f) => {
+        await f.db.execute("DELETE FROM egghead_Purchase WHERE id='money'");
+        await addCleanSubject(f);
+        await f.db.execute("UPDATE egghead_User SET fields=? WHERE id='target'", [
+          '{"legacyRailsUserId":"17"}',
+        ]);
+        await f.db.execute("UPDATE egghead_User SET fields=? WHERE id='clean'", [
+          '{"legacyRailsUserId":"18"}',
+        ]);
+        const peerHmac = await suppressionHmac("clean@example.invalid", key);
+        const clockless = await clocklessFixture(),
+          binding = clockless.facts.preAxiomBindings?.[0];
+        assert.ok(binding);
+        const subjects = [
+          { hmac: f.hmac, railsId: "17" },
+          { hmac: peerHmac, railsId: "18" },
+        ];
+        const bytes = sealPlan(
+          {
+            ...f.evidence,
+            capturedAt: new Date().toISOString(),
+            candidateSha256: sha(
+              JSON.stringify({
+                version: 2,
+                hmacs: subjects.map((subject) => subject.hmac).toSorted(),
+              }) + "\n",
+            ),
+            facts: subjects.map((subject) => ({
+              hmac: subject.hmac,
+              evidence: {
+                ...clockless.facts,
+                resolvedRailsUserId: subject.railsId,
+                preAxiomBindings: [{ ...binding, railsUserId: subject.railsId }],
+              },
+            })),
+          },
+          key,
+          "rails-evidence",
+        );
+        await writeFile(f.railsPath, bytes);
+        f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
+        assert.equal(
+          await runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
+          0,
+        );
+        assert.equal(
+          (await receiptData(f.out)).expectedDeleteCount,
+          2,
+          "real clean baseline approves both clockless subjects",
+        );
+        const apply = await f.applyArgs();
+        const before = await queryRows(
+          f.db,
+          "SELECT id,email,fields FROM egghead_User WHERE id IN ('target','clean') ORDER BY id",
+        );
+        let mutationCalls = 0,
+          closureFailures = 0;
+        const deps: CliDependencies = {
+          emit: f.emit,
+          http: async (raw, init) => {
+            assert.equal(init?.method, "GET");
+            const url = new URL(raw instanceof Request ? raw.url : raw);
+            if (mode === "stripe" && url.pathname === "/v1/disputes")
+              return Response.json({}, { status: 403 });
+            return Response.json({ data: [], has_more: false });
+          },
+          beforeRead: async (phase, id) => {
+            if (mode === "closure" && phase === "initial" && id === "target") {
+              closureFailures++;
+              throw new ReadTimeoutError("r4.incomplete_closure");
+            }
+          },
+          beforeMutations: async () => {
+            mutationCalls++;
+          },
+        };
+        const heldOut = path.join(f.dir, `${mode}-held.json`);
+        assert.equal(await runCli([...f.args, "--out", heldOut], f.env, deps), 2);
+        const held = await receiptData(heldOut),
+          diagnostic = z
+            .object({ blockers: z.array(z.string()), readyForApply: z.boolean() })
+            .parse(JSON.parse(await readFile(heldOut, "utf8")));
+        assert.equal(held.expectedDeleteCount, 0);
+        assert.equal(held.targets.length, 2);
+        assert.ok(
+          held.targets.every(
+            (target) =>
+              target.group !== "delete" && target.blockers.includes("PRE_AXIOM_PARTIAL_READ"),
+          ),
+        );
+        assert.ok(diagnostic.blockers.includes("PRE_AXIOM_PARTIAL_READ"));
+        assert.equal(diagnostic.readyForApply, false);
+        await assert.rejects(
+          runCli(apply.argv, f.env, deps),
+          mode === "closure" ? /COVERAGE_UNRESOLVED/ : /NOTHING_DELETABLE/,
+        );
+        const after = await queryRows(
+          f.db,
+          "SELECT id,email,fields FROM egghead_User WHERE id IN ('target','clean') ORDER BY id",
+        );
+        assert.equal(before.length, 2);
+        assert.deepEqual(after, before);
+        assert.equal(mutationCalls, 0);
+        assert.equal(closureFailures, mode === "closure" ? 2 : 0);
+        console.log(
+          JSON.stringify({
+            event: "preaxiom_r4_native_apply_guard",
+            mode,
+            baselineDeletes: 2,
+            heldDeletes: held.expectedDeleteCount,
+            batchBlockers: diagnostic.blockers,
+            mutationCalls,
+            deletedRows: before.length - after.length,
+            retainedUsers: after.length,
+            applyRefused: true,
+          }),
+        );
+      }),
+    );
+  });
+});
+
 void test("bounded pages use actual live indexes and visit composite and empty-filter windows without gaps", async () =>
   fixture(async (f) => {
     const count = 4000;
@@ -1222,6 +1633,9 @@ void test("fresh v2 authority through the real Ruby exporter and native CB pass 
     assert.equal(evidence.candidateSha256, sha(candidateBytes));
     assert.equal(evidence.facts[0]?.evidence.erasureAt, record.erasedAt);
     assert.equal(evidence.facts[0]?.evidence.coverage, "complete");
+    await f.db.execute(
+      "UPDATE egghead_User SET fields = JSON_SET(fields, '$.legacyRailsUserId', '42') WHERE id = 'target'",
+    );
     await writeFile(f.railsPath, bytes);
     f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
     await f.db.query("ALTER TABLE egghead_Account ADD createdAt timestamp NULL");
@@ -3957,6 +4371,9 @@ async function custodyRailsFixture(
   const parsed = parseCompletedAuthority(authority.authorityBytes);
   assert.ok(parsed.version === 3);
   assert.equal(evidence.facts[0]?.evidence.erasureAt, parsed.records[0]?.erasedAt ?? null);
+  await f.db.execute(
+    "UPDATE egghead_User SET fields = JSON_SET(fields, '$.legacyRailsUserId', '42') WHERE id = 'target'",
+  );
   await writeFile(f.railsPath, bytes);
   f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
   return parsed;
