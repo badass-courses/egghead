@@ -40,6 +40,7 @@ import {
 } from "./erasure-cb-reads";
 import { sequence } from "./erasure-cb-sequence";
 import { fixtureStatements } from "./fixtures/erasure-cb/schema";
+import { fixture as clocklessFixture } from "./erasure-cb-preaxiom.fixtures";
 import {
   ErasureError,
   ReadTimeoutError,
@@ -343,6 +344,131 @@ async function setup() {
     sourceProof,
   };
 }
+void test("preaxiom r4 native plan to apply refuses incomplete closure and batch blockers with zero deletes", async (t) => {
+  await sequence(["closure", "stripe"] as const, async (mode) => {
+    await t.test(mode, async () =>
+      fixture(async (f) => {
+        await f.db.execute("DELETE FROM egghead_Purchase WHERE id='money'");
+        await addCleanSubject(f);
+        await f.db.execute("UPDATE egghead_User SET fields=? WHERE id='target'", [
+          '{"legacyRailsUserId":"17"}',
+        ]);
+        await f.db.execute("UPDATE egghead_User SET fields=? WHERE id='clean'", [
+          '{"legacyRailsUserId":"18"}',
+        ]);
+        const peerHmac = await suppressionHmac("clean@example.invalid", key);
+        const clockless = await clocklessFixture(),
+          binding = clockless.facts.preAxiomBindings?.[0];
+        assert.ok(binding);
+        const subjects = [
+          { hmac: f.hmac, railsId: "17" },
+          { hmac: peerHmac, railsId: "18" },
+        ];
+        const bytes = sealPlan(
+          {
+            ...f.evidence,
+            capturedAt: new Date().toISOString(),
+            candidateSha256: sha(
+              JSON.stringify({
+                version: 2,
+                hmacs: subjects.map((subject) => subject.hmac).toSorted(),
+              }) + "\n",
+            ),
+            facts: subjects.map((subject) => ({
+              hmac: subject.hmac,
+              evidence: {
+                ...clockless.facts,
+                resolvedRailsUserId: subject.railsId,
+                preAxiomBindings: [{ ...binding, railsUserId: subject.railsId }],
+              },
+            })),
+          },
+          key,
+          "rails-evidence",
+        );
+        await writeFile(f.railsPath, bytes);
+        f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
+        assert.equal(
+          await runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
+          0,
+        );
+        assert.equal(
+          (await receiptData(f.out)).expectedDeleteCount,
+          2,
+          "real clean baseline approves both clockless subjects",
+        );
+        const apply = await f.applyArgs();
+        const before = await queryRows(
+          f.db,
+          "SELECT id,email,fields FROM egghead_User WHERE id IN ('target','clean') ORDER BY id",
+        );
+        let mutationCalls = 0,
+          closureFailures = 0;
+        const deps: CliDependencies = {
+          emit: f.emit,
+          http: async (raw, init) => {
+            assert.equal(init?.method, "GET");
+            const url = new URL(raw instanceof Request ? raw.url : raw);
+            if (mode === "stripe" && url.pathname === "/v1/disputes")
+              return Response.json({}, { status: 403 });
+            return Response.json({ data: [], has_more: false });
+          },
+          beforeRead: async (phase, id) => {
+            if (mode === "closure" && phase === "initial" && id === "target") {
+              closureFailures++;
+              throw new ReadTimeoutError("r4.incomplete_closure");
+            }
+          },
+          beforeMutations: async () => {
+            mutationCalls++;
+          },
+        };
+        const heldOut = path.join(f.dir, `${mode}-held.json`);
+        assert.equal(await runCli([...f.args, "--out", heldOut], f.env, deps), 2);
+        const held = await receiptData(heldOut),
+          diagnostic = z
+            .object({ blockers: z.array(z.string()), readyForApply: z.boolean() })
+            .parse(JSON.parse(await readFile(heldOut, "utf8")));
+        assert.equal(held.expectedDeleteCount, 0);
+        assert.equal(held.targets.length, 2);
+        assert.ok(
+          held.targets.every(
+            (target) =>
+              target.group !== "delete" && target.blockers.includes("PRE_AXIOM_PARTIAL_READ"),
+          ),
+        );
+        assert.ok(diagnostic.blockers.includes("PRE_AXIOM_PARTIAL_READ"));
+        assert.equal(diagnostic.readyForApply, false);
+        await assert.rejects(
+          runCli(apply.argv, f.env, deps),
+          mode === "closure" ? /COVERAGE_UNRESOLVED/ : /NOTHING_DELETABLE/,
+        );
+        const after = await queryRows(
+          f.db,
+          "SELECT id,email,fields FROM egghead_User WHERE id IN ('target','clean') ORDER BY id",
+        );
+        assert.equal(before.length, 2);
+        assert.deepEqual(after, before);
+        assert.equal(mutationCalls, 0);
+        assert.equal(closureFailures, mode === "closure" ? 2 : 0);
+        console.log(
+          JSON.stringify({
+            event: "preaxiom_r4_native_apply_guard",
+            mode,
+            baselineDeletes: 2,
+            heldDeletes: held.expectedDeleteCount,
+            batchBlockers: diagnostic.blockers,
+            mutationCalls,
+            deletedRows: before.length - after.length,
+            retainedUsers: after.length,
+            applyRefused: true,
+          }),
+        );
+      }),
+    );
+  });
+});
+
 void test("bounded pages use actual live indexes and visit composite and empty-filter windows without gaps", async () =>
   fixture(async (f) => {
     const count = 4000;
@@ -1027,6 +1153,9 @@ void test("fresh v2 authority through the real Ruby exporter and native CB pass 
     assert.equal(evidence.candidateSha256, sha(candidateBytes));
     assert.equal(evidence.facts[0]?.evidence.erasureAt, record.erasedAt);
     assert.equal(evidence.facts[0]?.evidence.coverage, "complete");
+    await f.db.execute(
+      "UPDATE egghead_User SET fields = JSON_SET(fields, '$.legacyRailsUserId', '42') WHERE id = 'target'",
+    );
     await writeFile(f.railsPath, bytes);
     f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
     await f.db.query("ALTER TABLE egghead_Account ADD createdAt timestamp NULL");
@@ -3762,6 +3891,9 @@ async function custodyRailsFixture(
   const parsed = parseCompletedAuthority(authority.authorityBytes);
   assert.ok(parsed.version === 3);
   assert.equal(evidence.facts[0]?.evidence.erasureAt, parsed.records[0]?.erasedAt ?? null);
+  await f.db.execute(
+    "UPDATE egghead_User SET fields = JSON_SET(fields, '$.legacyRailsUserId', '42') WHERE id = 'target'",
+  );
   await writeFile(f.railsPath, bytes);
   f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
   return parsed;

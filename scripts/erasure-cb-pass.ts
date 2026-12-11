@@ -6,6 +6,7 @@ import { basename } from "node:path";
 import { lookupIndexes, foreignKeys, orderChanges } from "./erasure-cb-schema";
 import { checkCascades, checkWriteConstraints } from "./erasure-cb-constraints";
 import { rediscoveryFindings } from "./erasure-cb-rediscovery";
+import { preAxiomCoverageBlockers } from "./erasure-cb-preaxiom";
 import { verifySentinelGuard } from "./erasure-cb-guard";
 import { readbackSchema, anchorsOnly, finishReadback } from "./erasure-cb-readback";
 import { parseArgs } from "node:util";
@@ -829,7 +830,18 @@ export async function runCli(
             slowReadReasons.get(candidate.id) ?? "TRANSACTION_READ_BUDGET_EXCEEDED",
           );
       }
-    const plan = resolveHolds({ ...mergePlans(pieces), blockers: discovery.blockers });
+    const plan = resolveHolds({
+      ...mergePlans(pieces),
+      blockers: [
+        ...discovery.blockers,
+        ...preAxiomCoverageBlockers({
+          rails,
+          stripe,
+          matches: discovery.matches,
+          incompleteReads: slowSubjects.size + oversizedSubjects.size,
+        }),
+      ],
+    });
     for (const candidate of plan.candidates) {
       const timing = timings.find((row) => row.subject === keyed(candidate.id, key).slice(0, 16));
       if (timing) timing.mutationRoundTrips = changeBatches(candidate.changes).length;

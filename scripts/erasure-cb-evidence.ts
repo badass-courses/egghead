@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { date, keyed, type Match, type RailsFacts, type Snapshot } from "./erasure-cb-model";
 
+import { preAxiomBindingSchema } from "./erasure-cb-preaxiom";
+
 export class ErasureError extends Error {
   constructor(readonly code: string) {
     super(code);
@@ -75,6 +77,18 @@ export const backupSchema = z.object({
   destroyPolicy: z.literal("7 days after clean readback"),
 });
 export const railsFactSchema = z.object({
+  preAxiomBindings: z.array(preAxiomBindingSchema).optional(),
+  preAxiomReadComplete: z.boolean().optional(),
+  preAxiomUnresolvedBindings: z.number().int().nonnegative().optional(),
+  preAxiomLiveSubscriptions: z.number().int().nonnegative().optional(),
+  authoritySource: z.enum(["axiom-completed-deletion-start", "custody-erase-receipt"]).optional(),
+  authorityConflict: z.boolean().optional(),
+  custodyUnresolvedUpperBound: z.boolean().optional(),
+  resolvedRailsUserId: z
+    .string()
+    .regex(/^[1-9][0-9]*$/)
+    .nullable()
+    .optional(),
   importedAt: z.iso.datetime().nullable().default(null),
   erasureAt: z.iso.datetime().nullable(),
   userCreatedAt: z.iso.datetime().nullable(),
@@ -181,7 +195,14 @@ export function temporalEvidence(input: {
     erasures: (number | null)[] = [];
   const userVsTombstone = { before: 0, equal: 0, after: 0, unknown: 0 };
   const tombstoneVsErasure = { before: 0, equal: 0, after: 0, unknown: 0 };
+  const clockless = (hmac: string) => {
+    const facts = input.rails.get(hmac);
+    return facts?.preAxiomBindings !== undefined && facts.erasureAt === null;
+  };
   for (const [id, match] of input.matches) {
+    // These subjects are judged by the four-condition predicate, never a date
+    // or an import-cluster exception. Known-time authority retains its old gate.
+    if (clockless(match.hmac)) continue;
     const tombstone = input.data["egghead_ErasureSuppression"]?.find(
       (r) => r["hmac"] === match.hmac,
     );
@@ -200,7 +221,8 @@ export function temporalEvidence(input: {
   const codes: string[] = [];
   // Unknown erasure times are an explicitly held fourth group, never a fallback date.
   if (
-    [...input.matches.keys()].some((id) => {
+    [...input.matches].some(([id, match]) => {
+      if (clockless(match.hmac)) return false;
       const row = input.data["egghead_User"]?.find((user) => user["id"] === id);
       return row !== undefined && date(row["createdAt"]) === null;
     })
@@ -211,13 +233,14 @@ export function temporalEvidence(input: {
       !input.key ||
       [...input.matches]
         .filter(
-          ([id]) =>
+          ([id, match]) =>
+            !clockless(match.hmac) &&
             Math.floor(
               (date(input.data["egghead_User"]?.find((row) => row["id"] === id)?.["createdAt"]) ??
                 -Infinity) / 1000,
             ) *
               1000 ===
-            cluster.timestamp,
+              cluster.timestamp,
         )
         .some(([id]) => !input.reviewedSubjects?.has(keyed(id, input.key ?? "").slice(0, 16))),
   );
