@@ -521,7 +521,28 @@ void test("all thirteen approved predicates use current secondary ranges and exc
 
 void test("old receipts and sealed plans cannot cross indexed schema deployment or reversal", async () =>
   fixture(async (f) => {
-    const userBefore = await queryRows(f.db, "SELECT * FROM egghead_User WHERE id='target'");
+    const databaseContents = async () => {
+      const tables = await queryRows(
+        f.db,
+        "SELECT TABLE_NAME AS tableName FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' ORDER BY TABLE_NAME",
+      );
+      const contents: { table: string; rowCount: number; sha256: string }[] = [];
+      await sequence(tables, async (entry) => {
+        const table = z.string().parse(entry["tableName"]);
+        const count = await queryRows(
+          f.db,
+          "SELECT COUNT(*) AS rowCount FROM " + identifier(table),
+        );
+        const rowCount = z.coerce.number().int().nonnegative().parse(count[0]?.["rowCount"]);
+        const rows = await queryRows(f.db, "SELECT * FROM " + identifier(table));
+        assert.equal(rows.length, rowCount);
+        // Canonical row hashes are sorted, retaining duplicates and every cell,
+        // so the content checksum does not depend on physical row order or a PK.
+        contents.push({ table, rowCount, sha256: sha(rows.map((row) => sha(row)).toSorted()) });
+      });
+      assert.ok(contents.length > 0);
+      return contents;
+    };
     await f.dry();
     const oldReceipt = await readFile(f.out, "utf8");
     const oldPlan = await readFile(f.out + ".sealed-plan", "utf8");
@@ -536,6 +557,7 @@ void test("old receipts and sealed plans cannot cross indexed schema deployment 
     const noTransaction = async () => {
       transactions++;
     };
+    const indexedBefore = await databaseContents();
     await assert.rejects(
       runCli(oldApply.argv, f.env, {
         http: f.http,
@@ -544,6 +566,8 @@ void test("old receipts and sealed plans cannot cross indexed schema deployment 
       }),
       (error: unknown) => error instanceof ErasureError && error.code === "SCHEMA_MISMATCH",
     );
+    const indexedAfter = await databaseContents();
+    assert.deepEqual(indexedAfter, indexedBefore);
     assert.equal(await readFile(f.out, "utf8"), oldReceipt);
     assert.equal(await readFile(f.out + ".sealed-plan", "utf8"), oldPlan);
     assert.equal(transactions, 0);
@@ -553,6 +577,9 @@ void test("old receipts and sealed plans cannot cross indexed schema deployment 
         direction: "old-to-indexed",
         code: "SCHEMA_MISMATCH",
         transactions,
+        databaseBefore: indexedBefore,
+        databaseAfter: indexedAfter,
+        allTablesUnchanged: true,
       }),
     );
     const indexedOut = path.join(f.dir, "indexed.json");
@@ -573,6 +600,7 @@ void test("old receipts and sealed plans cannot cross indexed schema deployment 
     const revertedSchema = await schemaSql(f.db, await inventory(f.db));
     assert.equal(sha(revertedSchema), sha(oldSchema));
     await writeFile(f.schemaPath, revertedSchema);
+    const revertedBefore = await databaseContents();
     await assert.rejects(
       runCli(indexedApply.argv, f.env, {
         http: f.http,
@@ -581,19 +609,20 @@ void test("old receipts and sealed plans cannot cross indexed schema deployment 
       }),
       (error: unknown) => error instanceof ErasureError && error.code === "SCHEMA_MISMATCH",
     );
+    const revertedAfter = await databaseContents();
+    assert.deepEqual(revertedAfter, revertedBefore);
     assert.equal(await readFile(indexedOut, "utf8"), indexedReceipt);
     assert.equal(await readFile(indexedOut + ".sealed-plan", "utf8"), indexedPlan);
     assert.equal(transactions, 0);
-    assert.deepEqual(
-      await queryRows(f.db, "SELECT * FROM egghead_User WHERE id='target'"),
-      userBefore,
-    );
     console.info(
       JSON.stringify({
         event: "erasure-index-old-artifacts",
         direction: "indexed-to-old",
         code: "SCHEMA_MISMATCH",
         transactions,
+        databaseBefore: revertedBefore,
+        databaseAfter: revertedAfter,
+        allTablesUnchanged: true,
       }),
     );
   }));
