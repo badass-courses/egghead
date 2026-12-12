@@ -341,6 +341,11 @@ async function request(
     ...(options.signal ? { signal: options.signal } : {}),
   });
   const res = options.method === "POST" ? await route.POST(req) : await route.GET(req);
+  // Assert the exported route wrapper's FINAL response, not raw Auth.js.
+  // Covers every request in this suite, including admission/body errors,
+  // successful callbacks, cookie-setting replies, redirects and replay.
+  expect(res.headers.get("cache-control")).toBe("no-store");
+  expect(res.headers.get("pragma")).toBe("no-cache");
   for (const header of res.headers.getSetCookie()) {
     const first = header.split(";")[0];
     const index = first?.indexOf("=") ?? -1;
@@ -380,6 +385,96 @@ async function noSession() {
   expect(await (await request("session")).json()).toBeNull();
   expect(fixture.sessions.size).toBe(0);
 }
+
+it.each(["GET", "POST"] as const)(
+  "%s: final wrapper overrides public policy and preserves immutable redirects and separate cookies",
+  async (method) => {
+    vi.stubEnv("EGGHEAD_LOGIN_ONLY_CANARY", undefined);
+    const auth = await import("../../src/server/auth");
+    const { NextRequest } = await import("next/server");
+    const route = await import("../../src/app/api/auth/[...nextauth]/route");
+    const cookies = new Headers({
+      "Cache-Control": "public, max-age=3600",
+      Location: "/unchanged",
+    });
+    cookies.append("Set-Cookie", "first=one; HttpOnly; Path=/");
+    cookies.append("Set-Cookie", "second=two; Secure; Path=/");
+    await [
+      new Response("unchanged body", { status: 200, headers: cookies }),
+      Response.redirect(`${BASE}/unchanged`, 302),
+      Response.json({ error: "unchanged" }, { status: 400 }),
+      new Response(null, { status: 500 }),
+    ].reduce(async (previous, raw) => {
+      await previous;
+      const expectedCookies = raw.headers.getSetCookie();
+      const expectedLocation = raw.headers.get("location");
+      const expectedBody = await raw.clone().text();
+      vi.spyOn(auth, method).mockResolvedValue(raw);
+      const response = await route[method](new NextRequest(`${BASE}/api/auth/csrf`, { method }));
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(response.headers.get("pragma")).toBe("no-cache");
+      expect(response.status).toBe(raw.status);
+      expect(response.headers.get("location")).toBe(expectedLocation);
+      expect(response.headers.getSetCookie()).toEqual(expectedCookies);
+      expect(await response.text()).toBe(expectedBody);
+    }, Promise.resolve());
+  },
+);
+
+it.each(["member", "unknown", "suppressed", "erased"])(
+  "%s: every anonymous auth path and sign-in response is no-store at the final wrapper",
+  async (identity) => {
+    if (identity === "erased") fixture.users.clear();
+    if (identity === "suppressed" || identity === "erased")
+      fixture.suppressed.add(await suppressionHmac(MEMBER, KEY));
+    const email = identity === "unknown" ? UNKNOWN : MEMBER;
+    await [
+      "csrf",
+      "providers",
+      "session",
+      "signin",
+      "signout",
+      "verify-request",
+      "signin/postmark",
+      "signin/github",
+      "callback/github?code=synthetic",
+      `callback/postmark?email=${encodeURIComponent(email)}&token=invalid`,
+      "error?error=Verification",
+    ].reduce(async (previous, path) => {
+      await previous;
+      fixture.cookies.clear();
+      const response = await request(path);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(response.headers.get("pragma")).toBe("no-cache");
+      if (path === "csrf") expect(response.headers.getSetCookie().length).toBeGreaterThan(0);
+      if (path.startsWith("callback/postmark") || path.startsWith("error?")) {
+        expect(response.status).toBe(302);
+        expect(response.headers.get("location")).toBeTruthy();
+      }
+    }, Promise.resolve());
+    fixture.cookies.clear();
+    const missingCsrf = await request("signin/postmark", {
+      method: "POST",
+      body: new URLSearchParams({ email, callbackUrl: `${BASE}/profile` }),
+    });
+    // Auth.js locally redirects MissingCSRF; the deployed fenced error can
+    // instead be 400. The cache guarantee is asserted on the final response.
+    expect(missingCsrf.status).toBe(302);
+    const signInResponse = await signIn(email);
+    expect(signInResponse.status).toBe(302);
+    expect(signInResponse.headers.get("cache-control")).toBe("no-store");
+    if (identity === "member") {
+      const callback = await request(capturedLink());
+      expect(callback.status).toBe(302);
+      expect(callback.headers.getSetCookie().length).toBeGreaterThan(0);
+      expect(await (await request("session")).json()).not.toBeNull();
+    } else {
+      expect(fixture.tokens.size).toBe(0);
+      expect(sent).toHaveLength(0);
+    }
+    assertPrivateLogs();
+  },
+);
 
 it("assembled canary exposes only magic links even with GitHub credentials present", async () => {
   expect(Object.keys(await (await request("providers")).json())).toEqual(["postmark"]);
