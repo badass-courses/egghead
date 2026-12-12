@@ -422,6 +422,49 @@ it("unexpected route errors log only fixed class, code and reason", async () => 
   assertPrivateLogs();
 });
 
+it("a throwing error-code getter still cancels work and emits one bounded refusal", async () => {
+  const reader = await import("../../src/coursebuilder/login-only-request-body");
+  const failure = Object.defineProperty(new Error("private error"), "code", {
+    get() {
+      throw new Error("private getter failure");
+    },
+  });
+  vi.spyOn(reader, "readLoginOnlyRequest").mockRejectedValueOnce(failure);
+  const response = await request("signin/postmark", {
+    method: "POST",
+    body: new URLSearchParams({ email: MEMBER }),
+    flushAfter: false,
+  });
+  expect(response.status).toBe(400);
+  expect(await response.json()).toEqual({ error: "Sign-in unavailable" });
+  expect(logs).toEqual([
+    [
+      "[auth] Login-only request refused",
+      {
+        class: "unknown",
+        code: "unknown",
+        reason: "request-body",
+      },
+    ],
+  ]);
+  expect(fixture.afterTasks).toHaveLength(0);
+  expect(fixture.tokens.size).toBe(0);
+  expect(sent).toHaveLength(0);
+  assertPrivateLogs();
+});
+
+it("a mismatched incoming length is replaced by the actual buffered byte count", async () => {
+  const { readLoginOnlyRequest } = await import("../../src/coursebuilder/login-only-request-body");
+  const original = new Request(`${BASE}/api/auth/signin/postmark`, {
+    method: "POST",
+    headers: { "content-length": "999" },
+    body: "email=value",
+  });
+  const rebuilt = await readLoginOnlyRequest(original);
+  expect(rebuilt.headers.get("content-length")).toBe("11");
+  expect(await rebuilt.text()).toBe("email=value");
+});
+
 it("native proxy reconstruction preserves every header and the live original abort signal", async () => {
   const { readLoginOnlyRequest } = await import("../../src/coursebuilder/login-only-request-body");
   const controller = new AbortController();

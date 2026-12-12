@@ -34,10 +34,13 @@ export async function untilLoginOnlyAbort<T>(operation: Promise<T>, signal: Abor
  */
 export async function readLoginOnlyRequest(request: Request) {
   if (request.signal.aborted) throw new LoginOnlyRequestInterrupted(499);
+  const headers = new Headers(request.headers);
+  // The replacement body is authoritative, never the incoming length claim.
+  headers.delete("content-length");
   if (!request.body)
     return new NextRequest(request.url, {
       method: request.method,
-      headers: new Headers(request.headers),
+      headers,
       signal: request.signal,
     });
   const controller = new AbortController();
@@ -65,10 +68,11 @@ export async function readLoginOnlyRequest(request: Request) {
     );
     // Next's production route request is a proxy around the native Request.
     // Passing that proxy as Request input invokes Undici private-brand access.
-    // Rebuild explicitly instead; retain all headers and the original abort.
+    // Rebuild explicitly; retain headers except the corrected body length.
+    headers.set("content-length", String(size));
     return new NextRequest(request.url, {
       method: request.method,
-      headers: new Headers(request.headers),
+      headers,
       body: buffer.slice(0, size),
       signal: request.signal,
     });
