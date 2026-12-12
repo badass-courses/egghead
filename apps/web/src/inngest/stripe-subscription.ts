@@ -1,4 +1,4 @@
-import type { GetStepTools } from "inngest";
+import { RetryAfterError, type GetStepTools } from "inngest";
 import { NEW_SUBSCRIPTION_CREATED_EVENT } from "@coursebuilder/core/events/commerce";
 import { STRIPE_CHECKOUT_SESSION_COMPLETED_EVENT } from "@coursebuilder/core/events/stripe";
 import { STRIPE_CUSTOMER_SUBSCRIPTION_UPDATED_EVENT } from "@coursebuilder/core/events/stripe";
@@ -335,11 +335,16 @@ export async function runCheckoutCreation(
         if (await hasCheckoutReceipt("announcement", sessionId)) return false;
         if (!(await hasCheckoutSeat(rows.userId, rows.subscriptionId, stripeSubscriptionId)))
           return "missing-seat" as const;
-        return claimCheckoutReceipt(
+        const claim = await claimCheckoutReceipt(
           "activation",
           sessionId,
           checkoutReceiptId("activation", runId),
         );
+        // A different run still holds the claim. Retry this step at expiry
+        // so it checks both the sent receipt and the buyer's current seat.
+        if (typeof claim === "object")
+          throw new RetryAfterError("Checkout announcement pending", new Date(claim.retryAt));
+        return claim;
       });
       if (first === "missing-seat") return first;
       if (!first) return "already-announced";

@@ -1739,7 +1739,9 @@ await test("a replay can recover an abandoned activation but never repeat a conf
   const clock = mock.method(Date, "now", () => timestamp);
   try {
     assert.equal(await claimCheckoutReceipt("activation", session, "first"), true);
-    assert.equal(await claimCheckoutReceipt("activation", session, "other"), false);
+    assert.deepEqual(await claimCheckoutReceipt("activation", session, "other"), {
+      retryAt: timestamp + 15 * 60 * 1000,
+    });
     assert.equal(await claimCheckoutReceipt("activation", session, "first"), true);
     clock.mock.mockImplementation(() => timestamp + 16 * 60 * 1000);
     assert.equal(await claimCheckoutReceipt("activation", session, "other"), true);
@@ -2013,6 +2015,7 @@ async function exerciseCheckout(
     | "wrong-customer"
     | "missing-buyer"
     | "interrupted"
+    | "abandoned"
     | "late-cancellation"
     | "no-seat",
 ) {
@@ -2183,7 +2186,7 @@ async function exerciseCheckout(
         assert.equal(await hasCheckoutReceipt("access-alarm", id.session), false);
         return;
       }
-      if (scenario === "interrupted") {
+      if (scenario === "interrupted" || scenario === "abandoned") {
         const { alertOnCheckoutRetriesExhausted } =
           await import("../apps/web/src/inngest/stripe-subscription");
         interrupt = "before";
@@ -2199,16 +2202,46 @@ async function exerciseCheckout(
         assert.equal(await hasCheckoutReceipt("announcement", id.session), false);
         assert.equal(sent.length, 0);
         interrupt = null;
-        await runCheckoutCreation(event, steps, "first");
+        let deadline = 0;
+        await assert.rejects(runCheckoutCreation(event, steps, "second"), (error) => {
+          const pending = z
+            .object({ name: z.literal("RetryAfterError"), retryAfter: z.string() })
+            .parse(error);
+          deadline = Date.parse(pending.retryAfter);
+          assert.ok(deadline > Date.now() && deadline <= Date.now() + 15 * 60 * 1000);
+          return true;
+        });
+        assert.equal(sent.length, 0);
+        const clock = mock.method(Date, "now", () =>
+          scenario === "abandoned" ? deadline : deadline - 1,
+        );
+        try {
+          await runCheckoutCreation(event, steps, scenario === "abandoned" ? "second" : "first");
+        } finally {
+          clock.mock.restore();
+        }
         await runCheckoutCreation(event, steps, "second");
+        await runCheckoutCreation(event, steps, "first");
         assert.equal(sent.length, 1);
         assert.equal(await hasCheckoutReceipt("announcement", id.session), true);
         return;
       }
-      const attempts = await Promise.all([
-        runCheckoutCreation(event, steps, "first"),
-        runCheckoutCreation(event, steps, "second"),
-      ]);
+      // A concurrent delivery can observe the pending claim just before
+      // the winning run records its send. Replay it after that run finishes.
+      const runs = ["first", "second"];
+      const outcomes = await Promise.allSettled(
+        runs.map((runId) => runCheckoutCreation(event, steps, runId)),
+      );
+      const attempts = await Promise.all(
+        outcomes.map(async (outcome, index) => {
+          if (outcome.status === "fulfilled") return outcome.value;
+          if (outcome.reason?.name !== "RetryAfterError") throw outcome.reason;
+          assert.equal(sent.length, 1);
+          const runId = runs[index];
+          assert.ok(runId);
+          return runCheckoutCreation(event, steps, runId);
+        }),
+      );
       const held =
         scenario === "offer-mismatch" ||
         scenario === "erased-after-payment" ||
@@ -2324,6 +2357,7 @@ async function exerciseCheckout(
 await exerciseCheckout("monthly");
 await exerciseCheckout("annual-team");
 await exerciseCheckout("interrupted");
+await exerciseCheckout("abandoned");
 await exerciseCheckout("late-cancellation");
 await exerciseCheckout("erased-after-payment");
 await exerciseCheckout("wrong-customer");

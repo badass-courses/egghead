@@ -72,7 +72,8 @@ export async function claimCheckoutReceipt(
           .object({ reason: z.string(), claimedAt: z.number() })
           .parse(existing.payload);
         if (claim.reason === reason) return true;
-        if (Date.now() < claim.claimedAt + 15 * 60 * 1000) return false;
+        const retryAt = claim.claimedAt + 15 * 60 * 1000;
+        if (Date.now() < retryAt) return { retryAt };
         await tx.update(merchantEvents).set({ payload }).where(eq(merchantEvents.id, id));
         return true;
       }
