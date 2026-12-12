@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "provenance": {
+    "revision": "6484c6e7d8d27063dc64370b1f5ac1591e7caf34",
+    "kind": "review-evidence-parent-differential"
+  },
+  "clock": "2026-12-10T00:00:00.123Z",
+  "nonceByteHex": "4e",
+  "inputs": {
+    "normalizationVectorsSha256": "30a502eb1886c7633d13194e7f9443b7ef4f8014bc9e0383053413ba6d10e72d",
+    "candidatesSha256": "60c083d64f4916c89a9ece33e2d9e09b8523a2af76ffe6d3ee81bcd0f0766156",
+    "authoritySha256": "75fa06626fb5cb3b3f81aebd0a356f6c579aecb0cffa4b08457e250e1ea019ce"
+  },
+  "expected": {
+    "payloadSha256": "ca624d5f75ae41540e08221a4f7bc2ea88ae6cd2036c73fe15d83cf497981d1e",
+    "sealedSha256": "44f0f481ba126c40137315f8b8fc50c27c2b426058e5ce2fb164e0dd81862c09",
+    "sealedBytes": 4730
+  }
+}

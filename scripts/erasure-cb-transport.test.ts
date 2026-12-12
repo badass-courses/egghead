@@ -1735,94 +1735,102 @@ void test("strict failure schema enforces Ruby class and stage-specific family a
     }),
   );
 });
-void test("actual parent and revised Rails evidence produce byte-identical sealed files with fixed clock and nonce", async () => {
+void test("current Rails evidence reproduces committed golden payload and sealed bytes with fixed clock and nonce", async () => {
   const root = fileURLToPath(new URL("../", import.meta.url));
   const fixture = fileURLToPath(new URL("fixtures/erasure-cb/", import.meta.url));
-  const dir = await mkdtemp(
-    path.join(
-      process.env["TMPDIR"] ?? path.join(homedir(), ".cache"),
-      "rails-parent-differential-",
-    ),
+  const sha = z.string().regex(/^[a-f0-9]{64}$/);
+  // These commitments came from the reviewed parent/head differential. History
+  // belongs in review evidence, never in this shallow-checkout-compatible test.
+  const byteGolden = z
+    .object({
+      version: z.literal(1),
+      provenance: z
+        .object({
+          revision: z.string().regex(/^[a-f0-9]{40}$/),
+          kind: z.literal("review-evidence-parent-differential"),
+        })
+        .strict(),
+      clock: z.string().datetime(),
+      nonceByteHex: z.string().regex(/^[a-f0-9]{2}$/),
+      inputs: z
+        .object({ normalizationVectorsSha256: sha, candidatesSha256: sha, authoritySha256: sha })
+        .strict(),
+      expected: z
+        .object({ payloadSha256: sha, sealedSha256: sha, sealedBytes: z.number().int().positive() })
+        .strict(),
+    })
+    .strict()
+    .parse(JSON.parse(await readFile(path.join(fixture, "rails-evidence-golden.json"), "utf8")));
+  await sequence(
+    [
+      ["normalization-vectors.json", byteGolden.inputs.normalizationVectorsSha256],
+      ["candidates.json", byteGolden.inputs.candidatesSha256],
+      ["authority.json", byteGolden.inputs.authoritySha256],
+    ],
+    async ([name, expected]) => {
+      assert.ok(name && expected);
+      assert.equal(transportSha(await readFile(path.join(fixture, name))), expected);
+    },
   );
   const vectors = z
     .object({ key: z.string() })
     .parse(JSON.parse(await readFile(path.join(fixture, "normalization-vectors.json"), "utf8")));
-  const artifacts: { sealed: string; payload: string }[] = [];
-  const revisedRevision = (await run("git", ["rev-parse", "HEAD"], { cwd: root })).stdout.trim();
-  await sequence(
-    ["6484c6e7d8d27063dc64370b1f5ac1591e7caf34", revisedRevision],
-    async (revision) => {
-      const revisionDir = path.join(dir, revision);
-      await mkdir(revisionDir);
-      const supportPath = path.join(revisionDir, "rails-erasure-cb-support.rb");
-      const evidencePath = path.join(revisionDir, "rails-erasure-cb-evidence.rb");
-      await sequence(
-        [
-          ["support", supportPath],
-          ["evidence", evidencePath],
-        ],
-        async ([name, target]) => {
-          assert.ok(target);
-          const source = (
-            await run("git", ["show", revision + ":scripts/rails-erasure-cb-" + name + ".rb"], {
-              cwd: root,
-            })
-          ).stdout;
-          await writeFile(target, source, { mode: 0o600 });
-        },
-      );
-      const out = path.join(dir, revision + "-sealed");
-      const payload = path.join(dir, revision + "-payload");
-      const originalSeal = path.join(dir, revision + "-original-seal");
-      const script = [
-        "require 'time'; require " + JSON.stringify(supportPath),
-        "Time.define_singleton_method(:now) { Time.utc(2026, 12, 10, 0, 0, 0, 123000) }",
-        "OpenSSL::Random.define_singleton_method(:random_bytes) { |size| 'N'.b * size }",
-        "module ErasureCbSupport; class << self; alias_method :differential_original_seal, :seal; def seal(payload, key); bytes = differential_original_seal(payload, key); File.binwrite(ENV.fetch('DIFFERENTIAL_PAYLOAD'), JSON.generate(payload)); File.binwrite(ENV.fetch('DIFFERENTIAL_SEAL'), bytes); bytes; end; end; end",
-        "require " + JSON.stringify(path.join(fixture, "rails-runner.rb")),
-        "load " + JSON.stringify(evidencePath),
-      ].join("\n");
-      const result = await run("ruby", ["-e", script], {
-        cwd: root,
-        env: {
-          ...process.env,
-          ERASURE_FIXTURE_MODELS_ONLY: "1",
-          ERASURE_SUPPRESSION_HMAC_KEY: vectors.key,
-          EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: vectors.key,
-          ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM: pair.publicKey,
-          ERASURE_CANDIDATE_FILE: path.join(fixture, "candidates.json"),
-          ERASURE_DATE_AUTHORITY_FILE: path.join(fixture, "authority.json"),
-          ERASURE_DATE_AUTHORITY_SHA256: transportSha(
-            await readFile(path.join(fixture, "authority.json")),
-          ),
-          ERASURE_RAILS_EVIDENCE_OUT: out,
-          DIFFERENTIAL_PAYLOAD: payload,
-          DIFFERENTIAL_SEAL: originalSeal,
-        },
-      });
-      assert.equal(result.stderr, "");
-      const sealedBytes = await readFile(out, "utf8");
-      assert.equal(sealedBytes, await readFile(originalSeal, "utf8"));
-      const envelope = transportLineFromCapture(result.stdout);
-      assert.equal(decryptTransport(envelope, pair.privateKey).toString(), sealedBytes);
-      artifacts.push({ sealed: sealedBytes, payload: await readFile(payload, "utf8") });
-    },
+  const dir = await mkdtemp(
+    path.join(process.env["TMPDIR"] ?? path.join(homedir(), ".cache"), "rails-golden-"),
   );
-  const [parent, revised] = artifacts;
-  assert.ok(parent && revised);
-  assert.equal(revised.payload, parent.payload);
-  assert.equal(revised.sealed, parent.sealed);
+  const out = path.join(dir, "sealed"),
+    payload = path.join(dir, "payload"),
+    originalSeal = path.join(dir, "original-seal");
+  const script = [
+    "require 'time'; require " +
+      JSON.stringify(path.join(root, "scripts/rails-erasure-cb-support.rb")),
+    "golden_clock = Time.iso8601(ENV.fetch('GOLDEN_CLOCK')); Time.define_singleton_method(:now) { golden_clock }",
+    "OpenSSL::Random.define_singleton_method(:random_bytes) { |size| [ENV.fetch('GOLDEN_NONCE_HEX')].pack('H*') * size }",
+    "module ErasureCbSupport; class << self; alias_method :golden_original_seal, :seal; def seal(payload, key); bytes = golden_original_seal(payload, key); File.binwrite(ENV.fetch('GOLDEN_PAYLOAD'), JSON.generate(payload)); File.binwrite(ENV.fetch('GOLDEN_SEAL'), bytes); bytes; end; end; end",
+    "require " + JSON.stringify(path.join(fixture, "rails-runner.rb")),
+    "load " + JSON.stringify(path.join(root, "scripts/rails-erasure-cb-evidence.rb")),
+  ].join("\n");
+  const result = await run("ruby", ["-e", script], {
+    cwd: root,
+    env: {
+      ...process.env,
+      ERASURE_FIXTURE_MODELS_ONLY: "1",
+      ERASURE_SUPPRESSION_HMAC_KEY: vectors.key,
+      EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: vectors.key,
+      ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM: pair.publicKey,
+      ERASURE_CANDIDATE_FILE: path.join(fixture, "candidates.json"),
+      ERASURE_DATE_AUTHORITY_FILE: path.join(fixture, "authority.json"),
+      ERASURE_DATE_AUTHORITY_SHA256: byteGolden.inputs.authoritySha256,
+      ERASURE_RAILS_EVIDENCE_OUT: out,
+      GOLDEN_CLOCK: byteGolden.clock,
+      GOLDEN_NONCE_HEX: byteGolden.nonceByteHex,
+      GOLDEN_PAYLOAD: payload,
+      GOLDEN_SEAL: originalSeal,
+    },
+  });
+  assert.equal(result.stderr, "");
+  const sealedBytes = await readFile(out, "utf8");
+  const payloadSha256 = transportSha(await readFile(payload));
+  const sealedSha256 = transportSha(sealedBytes);
+  assert.equal(payloadSha256, byteGolden.expected.payloadSha256);
+  assert.equal(sealedSha256, byteGolden.expected.sealedSha256);
+  assert.equal(Buffer.byteLength(sealedBytes), byteGolden.expected.sealedBytes);
+  assert.equal(sealedBytes, await readFile(originalSeal, "utf8"));
+  assert.equal(
+    decryptTransport(transportLineFromCapture(result.stdout), pair.privateKey).toString(),
+    sealedBytes,
+  );
   console.log(
     JSON.stringify({
-      event: "rails_parent_byte_differential",
-      parent: "6484c6e7d8d27063dc64370b1f5ac1591e7caf34",
-      revised: revisedRevision,
-      clock: "2026-12-10T00:00:00.123Z",
-      nonceInjection: "test process only; fixed N bytes",
-      payloadSha256: transportSha(parent.payload),
-      sealedSha256: transportSha(parent.sealed),
-      sealedBytes: Buffer.byteLength(parent.sealed),
-      payloadIdentical: true,
+      event: "rails_golden_byte_proof",
+      provenance: byteGolden.provenance,
+      clock: byteGolden.clock,
+      nonceInjection: "test process only; fixture byte repeated N times",
+      payloadSha256,
+      sealedSha256,
+      sealedBytes: Buffer.byteLength(sealedBytes),
+      payloadMatchesGolden: true,
+      sealedMatchesGolden: true,
       originalSealIdentical: true,
       evidenceFileIdentical: true,
     }),
