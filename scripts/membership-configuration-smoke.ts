@@ -61,11 +61,12 @@ assert.throws(() =>
     STRIPE_SECRET_TOKEN: "sk_live_synthetic",
   }),
 );
-assert.throws(() =>
+assert.equal(
   membershipConfiguration({
     EGGHEAD_LOCAL_MEMBERSHIP: "true",
     STRIPE_SECRET_TOKEN: "rk_test_synthetic",
-  }),
+  })?.live,
+  false,
 );
 assert.equal(
   membershipCheckoutOrigin("https://egghead.io", "https://egghead.io", "production"),

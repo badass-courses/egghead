@@ -1,4 +1,6 @@
+import { PRO_PRODUCT } from "./public-offer";
 import type { EggheadRuntime } from "../db/local-docker";
+import { productionSalesConfigured, productionWriterRequested } from "./production";
 import { FixedMessageError } from "./alerts";
 
 type MembershipEnvironment = Record<string, string | undefined>;
@@ -10,6 +12,8 @@ export function subscriptionCheckoutEnabled(env: MembershipEnvironment = process
 
 /** Local price preview can run without delivery. Taking a payment cannot. */
 export function subscriptionCheckoutReady(env: MembershipEnvironment = process.env) {
+  if (env["EGGHEAD_RUNTIME"]?.trim().toLowerCase() === "production")
+    return subscriptionCheckoutEnabled(env) && productionSalesConfigured(env);
   return (
     subscriptionCheckoutEnabled(env) &&
     Boolean(env["STRIPE_WEBHOOK_SECRET"]?.trim()) &&
@@ -24,10 +28,14 @@ export function membershipConfiguration(env: MembershipEnvironment) {
     env["EGGHEAD_LOCAL_MEMBERSHIP"] === "true" &&
     env["NODE_ENV"] !== "production" &&
     runtime === "local";
-  const token = env["STRIPE_SECRET_TOKEN"];
-  const webhookSecret = env["STRIPE_WEBHOOK_SECRET"];
+  const dedicated = productionWriterRequested(env);
+  const token = env[dedicated ? "SUBSCRIPTION_STRIPE_READ_KEY" : "STRIPE_SECRET_TOKEN"];
+  const webhookSecret =
+    env[dedicated ? "SUBSCRIPTION_STRIPE_WEBHOOK_SECRET" : "STRIPE_WEBHOOK_SECRET"];
   const productId = localPreview
-    ? "local-multiple-price-membership"
+    ? env["EGGHEAD_SUBSCRIPTION_PRODUCT_ID"] === PRO_PRODUCT
+      ? PRO_PRODUCT
+      : "local-multiple-price-membership"
     : env["EGGHEAD_SUBSCRIPTION_PRODUCT_ID"]?.trim();
   if (!token || (!localPreview && !webhookSecret)) return null;
   if (
@@ -43,7 +51,7 @@ export function membershipConfiguration(env: MembershipEnvironment) {
   const live = token.startsWith("sk_live_") || token.startsWith("rk_live_");
   const test = token.startsWith("sk_test_") || token.startsWith("rk_test_");
   if (!live && !test) throw new FixedMessageError("A Stripe secret or restricted key is required");
-  if (localPreview && !token.startsWith("sk_test_"))
+  if (localPreview && !test)
     throw new FixedMessageError("Local membership preview requires a Stripe test secret key");
   return {
     productId,

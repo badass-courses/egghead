@@ -1,8 +1,8 @@
 # Keeping subscription sales open during the Rails move
 
-A signed-in buyer can choose monthly or annual billing and buy 1–100 seats. After payment the buyer gets one seat. A five-seat purchase leaves four for the owner to assign on `/team`. The payment return page waits for access. Returning from Stripe alone cannot grant a lesson.
+The production pilot offers one Pro seat to an existing, verified, signed-in free member at `/pricing?checkout=individual`. Prices match the main site at $25 monthly, $70 every three months and $150 yearly. An existing plan, imported grant, ambiguous billing history or suppressed identity stops checkout. The return page waits for a verified seat. Returning from Stripe cannot grant a lesson.
 
-**Local only.** Beta and production still block new membership writes. No switch in this change authorizes live charges, changes a Stripe customer’s owner, creates a price or promotion code, or moves a domain.
+The default is closed. Local Docker can rehearse teams and seat assignment. Production and beta keep team changes closed.
 
 ## What changed
 
@@ -11,7 +11,7 @@ The app already offered hosted checkout, reservations, an ownership timeline and
 - `/pricing` checks the sales switch on each request. The server action checks it again. Existing native subscribers and users with current imported access, including assigned team members, cannot buy again. Erased accounts go to Support.
 - The generic CourseBuilder checkout redirects membership buyers to `/pricing` before creating a customer or a payment session. Its Stripe adapter refuses subscription mode even for a recurring price on a mislabeled product. One-time purchases keep their existing path.
 - Before sending a buyer to Stripe, checkout verifies the offer, recurring price, merchant mapping, Egghead catalogue and product site. A new Stripe customer starts with `cb@0` and site `egghead.io`. Reuse requires CourseBuilder ownership through any scheduled change and an explicit Egghead site so the daily Rails billing job agrees. An unverified site or a legacy `client_id` goes to Support before payment. Checkout saves the buyer and organization on the Stripe session and subscription and reuses a reservation on retry.
-- Stripe signs deliveries to `/api/coursebuilder/webhook/stripe`. In the allowed runtime the app checks the catalogue and site metadata before forwarding subscription events to CourseBuilder. The customer timeline determines who owns each event at its creation time. Other properties and Rails-owned subscriptions get no native grant. One-time workshop purchases keep their own handling.
+- Production membership events use `/api/stripe/subscriptions`. The separate local and generic path uses `/api/coursebuilder/webhook/stripe`. The app checks the catalogue, customer and site metadata. The customer timeline determines who owns each event at its creation time. Other properties and Rails-owned subscriptions get no native grant. One-time workshop purchases keep their own handling.
 - A completed paid or no-payment-required subscription must match a fresh Stripe read and the existing account, customer, personal organization, membership and offer. Delivery rechecks erasure suppression. It never matches by email or silently replaces a missing buyer. The app locks the customer, stores the session and subscription, and saves the initial seat with the subscription. Existing rosters stay intact.
 - The subscription starts as incomplete. The app reads Stripe again once the row is visible, so a cancellation that arrived before the row cannot leave the buyer with stale access. A hold for conflicting identities blocks grants and still allows cancellation and nonpayment to revoke seats.
 - The first reconciliation writes `stripe_subscription` access. A separate writer handles imported `rails_account_subscription` grants. The app checks the buyer’s seat even when an invoice granted it first. An activation receipt lets the same worker resume a pending announcement. A different run retries when the 15-minute claim expires and checks the seat and sent receipt again. The announcement uses a stable event ID and gets its own receipt after Inngest accepts it. Closing new sales leaves both in-flight checkout and renewal handling running.
@@ -38,9 +38,117 @@ Run `pnpm check` and `pnpm subscription:mysql-test` from the app repository. The
 
 ## Before taking a real sale
 
-1. Rehearse [hosted Stripe test checkout](../../../../README.md#stripe-subscriptions) with a running Inngest server, signed delivery and the existing test offer mappings. Check one individual and one team, a duplicate, a renewal and a final cancellation. Verify paid lessons from the buyer’s account and check the Support path.
-2. Confirm the existing Egghead products, monthly and annual prices, database indexes, suppression data, approved runtime credentials and Inngest registration. Verify the native endpoint and its event list in `pnpm --filter @egghead/web dev:stripe`. Keep the imported-grant endpoint and the Rails endpoints for their existing subscriptions.
-3. With Joel’s approval, enable the Rails guard (`EGGHEAD_CB_CHECKOUT_GUARD=1`) on web and worker processes before any native sale. Verify both Rails webhook routes skip the new customer and that the daily job leaves its invoice alone. Test an existing Rails subscriber through the old path as a control.
-4. Review and enable the native production writer before accepting the first payment. Verify it can finish a session and renew access on an address that will keep receiving Stripe events through the domain move. Keep the old sales path available until the new one works. Opening sales and moving the domain each need their own go.
+**Deploy with sales, the writer, setup and the payment adapter off.** A release
+alone must leave both pricing URLs closed. Keep the existing egghead.io site
+selling, including teams, people without an account and anyone with prior
+billing. This pilot does not transfer existing customers, start a campaign,
+change DNS, grant team seats or replace imported subscription grants.
 
-To pause **new** checkout, unset `EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED`. Keep the Rails guard, native endpoint, signing keys, worker and access writer running for open sessions and existing subscribers, even on a domain rollback. Do not flip imported customer markers as a rollback step.
+1. Verify the [existing-account sign-in proof](../../LOGIN-ONLY-CANARY.md)
+   on egghead-web, including a persisted verified email, return to the opt-in
+   page, a valid session and paid lesson checks. Prove rollback before taking
+   sales. Retain sign-in for members once a session exists. No cold registration.
+2. On the primary database, confirm the session identifier index and a single
+   active Stripe merchant account. Register the existing Pro product and three
+   prices once. Read back one Product, one MerchantProduct, three Prices and
+   three MerchantPrices. Do not change an existing row or a Stripe price.
+   The local fixture documents the shape. In production use live identifiers
+   and live mode, with the generic per-unit resolver disabled. Check the
+   active, licensed USD volume prices and all seven tiers against Stripe.
+   Check the existing native customers and sessions before enabling writes.
+3. Use a separate PlanetScale writer with strict TLS on this same database.
+   Set `SUBSCRIPTION_WRITER_DATABASE_URL` and `SUBSCRIPTION_WRITER_USERNAME`
+   on egghead-web production only. The app limits this pool to the reviewed
+   Drizzle statements. Its database role itself has broader access. Verify the
+   executed statements under that identity in Insights. The auth, content,
+   renewal and imported grant identities stay separate. No migrations run.
+4. Set the dedicated Stripe reader in `SUBSCRIPTION_STRIPE_READ_KEY` on
+   egghead-web. It supports the required GETs on 2024-06-20 and also has
+   coupon write permission that this integration does not use. Do not set a
+   generic Stripe write credential on web. Use Egghead's Inngest keys with
+   app ID `egghead-web` and the `egghead-web/` events. Confirm function
+   registration and that no existing handler subscribes to the new names.
+5. Confirm the dedicated route refuses unsigned input. Register
+   `https://egghead-web.vercel.app/api/stripe/subscriptions` in live mode,
+   API 2024-06-20. Include only `checkout.session.completed`,
+   `customer.subscription.updated`, `customer.subscription.deleted`,
+   `customer.deleted` and all events in [billing-signals.ts](billing-signals.ts).
+   Store its unique secret as `SUBSCRIPTION_STRIPE_WEBHOOK_SECRET`. Without
+   the secret the route returns 503. With it, a bad signature returns 400.
+   Keep the generic commerce route and `/api/stripe/subscription-grants`
+   independent. Verify a legitimate delivery and its disposition. Avoid
+   sending an invented payment to a live endpoint.
+6. Set `EGGHEAD_SUBSCRIPTION_WRITER_ENABLED=1` only on egghead-web production.
+   Confirm the writer can reconcile a signed delivery while pricing stays
+   closed. The production project, runtime, site, read credential, erasure
+   suppression key, Inngest and constrained writer are all checked together.
+   The sales switch does not gate webhook delivery or portal access.
+
+### Payment service and cancellation
+
+The Stripe write credential stays in the existing CourseBuilder builder
+project. Keep Vercel protection enabled. After review of independent builder
+authentication, allow only the egghead-web production project to call the
+builder production project through Trusted Sources. Verify the rule scope,
+including rejection of preview sources. The rule spans the project. The
+staff area must keep its editor check. Invitees use their own same-origin
+JSON route with a valid invitation. A legacy unsubscribe URL requires the
+matching signed-in account. The membership handler also requires a fresh
+signed POST. It accepts no caller-provided redirects, arbitrary Stripe calls,
+amounts, quantities, plan switches or modifications to existing customers.
+
+1. With the regular adapter and sales disabled and no profile configured,
+   the billing operator can temporarily set `EGGHEAD_MEMBERSHIP_PORTAL_SETUP=1`
+   and a separate builder-only `SUBSCRIPTION_PORTAL_SETUP_KEY`. Keep both
+   out of web, previews and local files. Use [the request signer](../../../../packages/core/src/membership-request.ts)
+   with the setup path and only `{"action":"create-membership-portal"}`
+   through authorized operator access. Do not log headers or response IDs.
+   The create-only operation requires an existing live default, reuses the
+   tagged profile on retry and refuses duplicates. Verify the default stayed
+   unchanged. The individual profile allows payment-method changes and
+   cancellation at period end without proration. It disables plan switching,
+   buyer changes and invoice history. The member's latest invoice is on
+   `/profile`.
+2. Remove the setup flag and key. Deploy again and verify a fresh POST to
+   `/api/egghead/membership-setup` returns 404 at the handler. Set
+   `SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION` to the verified non-default
+   profile and `SUBSCRIPTION_BUILDER_HMAC_KEY` to a new independent random
+   32-byte key in lower-case hex on both production projects. Use sensitive
+   server-only settings and verify names and targets without printing values.
+3. Pin the existing Stripe references on builder in `EGGHEAD_PRO_PRODUCT`,
+   `EGGHEAD_PRO_ANNUAL_PRICE`, `EGGHEAD_PRO_QUARTERLY_PRICE` and
+   `EGGHEAD_PRO_MONTHLY_PRICE`. Set `EGGHEAD_MEMBERSHIP_ADAPTER=1`.
+   Verify a signed request while sales are closed refuses to create a session.
+   If builder cannot create the independent portal or the remaining operations
+   lack permission, keep sales closed. Never substitute a key from another site.
+4. Confirm a separate review of the enabled Rails guard. Set
+   `EGGHEAD_CB_CHECKOUT_GUARD=1` on all five Rails services. Read back the
+   settled versions and healthy old checkout, Stripe deliveries and queues.
+   Legacy subscribers remain with Rails. Confirm the native grant writer and
+   suppression checks are healthy independently.
+5. After those checks, enable `EGGHEAD_MEMBERSHIP_SALES=1` on builder.
+   On web use `EGGHEAD_SUBSCRIPTION_PRODUCT_ID=egghead-pro`, the verified
+   login-only configuration, the exact origin `https://egghead-web.vercel.app`
+   and finally `EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED=1`. Verify the deployed
+   origin, prices and the opt-in URL. Open only that URL for individual sales.
+   The root pricing URL must stay closed in the pilot. No live test charges.
+
+### Monitor and pause
+
+From before activation, check the first ten real payments once a minute.
+Match Stripe's paid sessions to `checkout-opened`, `checkout-delivered` and
+`checkout-seat-verified` using the first 12 hex digits of SHA-256 of the session
+ID. Check the actual paid seat and lesson access independently. Inspect
+Stripe delivery failures, long-running work, access alarms, Rails skips and
+holds, and any duplicate provisioning or invoice. Reconcile the first ten
+even when the log counts match. A quiet log window cannot prove the checkout works.
+
+For a missing paid seat, second charge, unexpected hold or delivery failure,
+unset `EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED` on web first and
+`EGGHEAD_MEMBERSHIP_SALES` on builder. Verify both pricing URLs close and
+no new session can start. Keep the default domain selling as before. Preserve
+sign-in, the profile, the adapter, webhook, Inngest, writer and Rails guard for
+open sessions and members. No customer ownership changes on rollback. Check
+already-open sessions in Stripe until expired or fulfilled. Send the redacted
+reference to Support, confirm current access and payment, and never ask a
+paid buyer to purchase again. A domain move is separate.

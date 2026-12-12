@@ -2,10 +2,9 @@
  * Who may reach which path on the builder. Pure, so it can be tested without
  * a request, a database or a session store; `src/proxy.ts` applies it.
  *
- * Server actions are dispatched by their `Next-Action` id whatever the URL,
- * so a path rule can't gate them. Requests carrying that header from anyone
- * but an editor are refused except on invite pages, and every exported action
- * still checks its caller itself; that per-action check is the real gate.
+ * Server actions always require an editor. Non-editors can read public
+ * pages and submit to designated route handlers, never POST to a page.
+ * The invite forms have their own same-origin JSON handler.
  *
  * The builder is a staff and instructor tool. Everything is closed to anyone
  * without a contributor or admin role, except:
@@ -16,7 +15,7 @@
  *   own tokens);
  * - API routes called with a bearer device token, which check it themselves;
  * - instructor invite pages, which invitees open before they have an account;
- *   the invite actions check the invite itself (admin-created, unexpired,
+ *   the invite handler checks the invite itself (admin-created, unexpired,
  *   accepted only for the invited email);
  * - device-activation pages, which any signed-in account may open.
  */
@@ -30,6 +29,7 @@ export type Requester = {
 	preflight?: boolean
 	/** The request invokes a server action (`Next-Action` header). */
 	serverAction?: boolean
+	post?: boolean
 }
 
 const PUBLIC_PREFIXES = [
@@ -89,10 +89,15 @@ const PUBLIC_FILES = new Set([
 export function decideAccess(pathname: string, requester: Requester): Access {
 	const isEditor = requester.signedIn && requester.roles.some((r) => EDITOR_ROLES.has(r))
 
-	if (requester.serverAction) {
-		return isEditor || matches(pathname, '/invites/') ? 'allow' : 'deny'
+	if (requester.serverAction) return isEditor ? 'allow' : 'deny'
+
+	// A native HTML form POST can invoke a page action without that header.
+	if (requester.post && !isEditor && !pathname.startsWith('/api/') && !pathname.startsWith('/oauth/')) {
+		return pathname === '/invites/respond' ? 'allow' : 'deny'
 	}
 
+	// Only these exact machine routes authenticate the signed request body.
+	if (pathname === '/api/egghead/membership' || pathname === '/api/egghead/membership-setup') return 'allow'
 	if (PUBLIC_FILES.has(pathname)) return 'allow'
 	if (PUBLIC_PREFIXES.some((p) => matches(pathname, p))) return 'allow'
 

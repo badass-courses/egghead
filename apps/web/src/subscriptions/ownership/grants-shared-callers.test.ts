@@ -1,11 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 const data = vi.hoisted(() => {
-  const state = { quantity: 1 };
+  const state = { quantity: 1, customer: "cus_synthetic" };
   class SyntheticAdapter {
     async getSubscription() {
       return {
         id: "sub_synthetic",
-        customer: "cus_synthetic",
+        customer: state.customer,
         status: "active",
         current_period_end: 2_000_000_000,
         cancel_at_period_end: false,
@@ -42,12 +42,16 @@ vi.mock("../../db/adapter", () => ({
           merchantCustomerId: "mc_synthetic",
         }),
       },
-      merchantCustomer: { findFirst: async () => ({ id: "mc_synthetic" }) },
+      merchantCustomer: {
+        findFirst: async () => ({ id: "mc_synthetic", identifier: "cus_synthetic" }),
+      },
     },
   }),
 }));
 vi.mock("../../coursebuilder/stripe-provider", () => ({
-  getStripeProvider: () => ({ options: { paymentsAdapter: new data.SyntheticAdapter() } }),
+  getMembershipStripeProvider: () => ({
+    options: { paymentsAdapter: new data.SyntheticAdapter() },
+  }),
   getSiteUrl: () => "https://synthetic.invalid",
   retrieveStripeEventCreatedAt: async () => 1,
 }));
@@ -56,11 +60,16 @@ import { normalizeStripeBillingSnapshot } from "../stripe-billing";
 
 beforeEach(() => {
   data.state.quantity = 1;
+  data.state.customer = "cus_synthetic";
 });
 describe("non-grant shared helper callers retain their contract", () => {
   it("production membership billing summary remains absent for zero quantity", async () => {
     expect(await getMembershipBillingSummary("user_synthetic")).not.toBeNull();
     data.state.quantity = 0;
+    expect(await getMembershipBillingSummary("user_synthetic")).toBeNull();
+  });
+  it("hides the billing summary when the Stripe customer differs from the saved owner", async () => {
+    data.state.customer = "cus_other";
     expect(await getMembershipBillingSummary("user_synthetic")).toBeNull();
   });
   it("native billing normalizer still rejects zero quantity before lifecycle access", async () => {

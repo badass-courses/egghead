@@ -55,6 +55,9 @@ const fixture = vi.hoisted(() => {
     },
   };
 });
+vi.mock("../../src/subscriptions/database", () => ({
+  getMembershipDatabase: () => ({ transaction: fixture.transaction }),
+}));
 vi.mock("../../src/db/adapter", () => ({
   getEggheadDatabase: () => ({ transaction: fixture.transaction }),
 }));

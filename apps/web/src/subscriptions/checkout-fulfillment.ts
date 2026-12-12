@@ -1,9 +1,12 @@
+import { matchesProPurchase } from "./pro-fulfillment";
+import { PRO_PRODUCT } from "./public-offer";
+import { productionWriterRequested } from "./production";
 import { createHash } from "node:crypto";
 import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
-import { getEggheadDatabase } from "../db/adapter";
+import { getMembershipDatabase } from "./database";
 import {
   merchantAccount,
   merchantCustomer,
@@ -78,6 +81,12 @@ export async function fulfillMembershipCheckout(
   const { userId, organizationId, productId, priceId } = session.metadata;
   const stripeSub = session.subscription;
   if (
+    (productionWriterRequested() || productId === PRO_PRODUCT) &&
+    (signed.livemode !== productionWriterRequested() ||
+      !matchesProPurchase(expanded, signed.livemode, snapshot.seats))
+  )
+    holdBuyer();
+  if (
     session.id !== signed.id ||
     session.livemode !== signed.livemode ||
     session.customer !== signed.customer ||
@@ -94,7 +103,7 @@ export async function fulfillMembershipCheckout(
     holdBuyer();
 
   const price = stripeSub.items.data[0].price;
-  return getEggheadDatabase().transaction(async (tx) => {
+  return getMembershipDatabase().transaction(async (tx) => {
     // This row exists before we redirect to Stripe. It serializes competing
     // deliveries even though the session and subscription references are not unique.
     const [customer] = await tx

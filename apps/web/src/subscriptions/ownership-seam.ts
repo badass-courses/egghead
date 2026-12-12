@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { getStripeProvider } from "../coursebuilder/stripe-provider";
+import { getMembershipStripeProvider } from "../coursebuilder/stripe-provider";
 import { reportSubscriptionAlert } from "./alerts";
 import { readDeletedCustomerRecord, type DeletedCustomerRecord } from "./deleted-customers";
 import { readOwnerMarker } from "./ownership/marker";
@@ -36,7 +36,7 @@ const retrievedCustomerSchema = z.union([
  */
 export const readStripeCustomerMarker: ReadCustomerMarker = async (stripeCustomerId) => {
   const customers = objectField(
-    objectField(getStripeProvider()?.options.paymentsAdapter, "stripe"),
+    objectField(getMembershipStripeProvider()?.options.paymentsAdapter, "stripe"),
     "customers",
   );
   const retrieve = objectField(customers, "retrieve");

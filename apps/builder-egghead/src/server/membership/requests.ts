@@ -1,0 +1,128 @@
+import { z } from 'zod'
+import { isErasureSentinelUser } from '@egghead/core/erasure-sentinel'
+import {
+	MEMBER_PATH,
+	SETUP_PATH,
+	verifyMembershipRequest,
+	isMembershipKey,
+	type MembershipRequest,
+} from '@egghead/core/membership-request'
+import type { StripePaymentAdapter } from '@coursebuilder/commerce/stripe-provider'
+import { runPayment } from './stripe'
+import { setupPortal } from './portal'
+
+const userId = z
+	.string()
+	.min(1)
+	.max(191)
+	.regex(/^[a-zA-Z0-9._:-]+$/)
+	.refine((id) => !isErasureSentinelUser(id))
+const customerId = z.string().regex(/^cus_[a-zA-Z0-9]+$/)
+const buyer = { userId, customerId }
+const order = {
+	...buyer,
+	organizationId: z
+		.string()
+		.min(1)
+		.max(191)
+		.regex(/^[a-zA-Z0-9._:-]+$/),
+	attempt: z.uuidv4(),
+}
+const payment = z.discriminatedUnion('action', [
+	z.strictObject({
+		action: z.literal('customer'),
+		userId,
+		email: z
+			.email()
+			.max(254)
+			.refine((email) => !isErasureSentinelUser({ email })),
+	}),
+	z.strictObject({
+		action: z.literal('checkout'),
+		...order,
+		priceId: z.enum(['egghead-pro-annual', 'egghead-pro-monthly', 'egghead-pro-quarterly']),
+		stripePriceId: z.string().regex(/^price_[a-zA-Z0-9]+$/),
+		country: z.string().regex(/^[A-Z]{2}$/),
+	}),
+	z.strictObject({
+		action: z.literal('expire'),
+		...order,
+		sessionId: z.string().regex(/^cs_live_[a-zA-Z0-9]+$/),
+	}),
+	z.strictObject({
+		action: z.literal('portal'),
+		...buyer,
+		subscriptionId: z.string().regex(/^sub_[a-zA-Z0-9]+$/),
+	}),
+])
+const setup = z.strictObject({ action: z.literal('create-membership-portal') })
+export type Client = StripePaymentAdapter['stripe']
+export type Environment = Record<string, string | undefined>
+type Path = typeof MEMBER_PATH | typeof SETUP_PATH
+const noStore = { 'Cache-Control': 'private, no-store' }
+const refuse = (status: number) => new Response(null, { status, headers: noStore })
+
+function configuredKey(path: Path, env: Environment) {
+	if (
+		env['VERCEL_ENV'] !== 'production' ||
+		env['VERCEL_PROJECT_ID'] !== 'prj_OtARiXifs2peRMefbLqjN0PxguRg' ||
+		!/^[sr]k_live_\S+$/.test(env['STRIPE_SECRET_TOKEN'] ?? '')
+	)
+		return
+	const regular = env['SUBSCRIPTION_BUILDER_HMAC_KEY']
+	const operator = env['SUBSCRIPTION_PORTAL_SETUP_KEY']
+	if (path === SETUP_PATH) {
+		if (
+			env['EGGHEAD_MEMBERSHIP_PORTAL_SETUP'] !== '1' ||
+			env['EGGHEAD_MEMBERSHIP_ADAPTER'] === '1' ||
+			env['EGGHEAD_MEMBERSHIP_SALES'] === '1' ||
+			operator === regular ||
+			env['SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION']
+		)
+			return
+		return operator
+	}
+	if (
+		env['EGGHEAD_MEMBERSHIP_ADAPTER'] !== '1' ||
+		operator ||
+		env['EGGHEAD_MEMBERSHIP_PORTAL_SETUP']
+	)
+		return
+	return regular
+}
+
+/** Load the existing Stripe integration only after authentication, scope and
+ * environment checks. No database, generic fulfillment or mail from this route.
+ */
+export async function handleMembershipRequest(
+	request: Request,
+	path: Path,
+	stripe: () => Promise<Client>,
+	env: Environment = process.env
+) {
+	const key = configuredKey(path, env)
+	if (!isMembershipKey(key)) return refuse(404)
+	const signed = await verifyMembershipRequest(request, path, key).catch(() => null)
+	if (!signed) return refuse(401)
+	const { requestId, input } = signed
+	try {
+		if (path === SETUP_PATH) {
+			if (!setup.safeParse(input).success) return refuse(400)
+			const id = await setupPortal(await stripe())
+			return Response.json({ id }, { headers: noStore })
+		}
+		const parsed = payment.safeParse(input)
+		if (!parsed.success) return refuse(400)
+		const operation: MembershipRequest = parsed.data
+		// Pausing new sales keeps the existing member's portal available.
+		if (operation.action !== 'portal' && env['EGGHEAD_MEMBERSHIP_SALES'] !== '1') return refuse(503)
+		const result = await runPayment(await stripe(), operation, requestId, env)
+		return Response.json(result, { headers: noStore })
+	} catch {
+		console.warn('Egghead membership request refused', {
+			requestId,
+			stage: path === SETUP_PATH ? 'setup' : 'payments',
+		})
+		return refuse(503)
+	}
+}

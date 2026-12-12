@@ -10,7 +10,7 @@ import { getCurrentUser } from "../../coursebuilder/current-user";
 import { getSiteUrl } from "../../coursebuilder/stripe-provider";
 import { getOwnedTeamSubscription } from "../../subscriptions/team";
 import { createTeamInviteToken } from "../../subscriptions/team-invite-token";
-import { membershipWritesAllowed } from "../../subscriptions/write-policy";
+import { teamWritesAllowed } from "../../subscriptions/write-policy";
 import {
   claimTeamSeat,
   inviteTeamMember,
@@ -95,7 +95,7 @@ async function TeamContent({ searchParams }: { searchParams: Promise<TeamSearchP
 
   const team = await getOwnedTeamSubscription(currentUser.id);
   // The same gate as checkout and the Stripe/Inngest writer.
-  const writesAllowed = membershipWritesAllowed();
+  const writesAllowed = teamWritesAllowed();
   const errorMessage = teamErrorMessage(firstParam(resolvedSearchParams.error));
   const noticeMessage = teamNoticeMessage(firstParam(resolvedSearchParams.notice));
 

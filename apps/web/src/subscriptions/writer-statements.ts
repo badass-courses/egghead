@@ -1,0 +1,71 @@
+// Exact parameterized SQL emitted by the membership Drizzle adapter, reviewed
+// against a disposable MySQL rehearsal. Only identical VALUES rows and IN
+// placeholder counts may vary. Do not learn new statements in production.
+const membershipStatements = new Set([
+  "begin",
+  "commit",
+  "delete from `egghead_OrganizationMembership` where `egghead_OrganizationMembership`.`id` in (?)",
+  "insert into `egghead_Entitlement` (`id`, `entitlementType`, `userId`, `organizationId`, `organizationMembershipId`, `sourceType`, `sourceId`, `metadata`, `expiresAt`, `createdAt`, `updatedAt`, `deletedAt`) values (?, ?, ?, ?, ?, ?, ?, ?, ?, default, ?, ?) on duplicate key update `entitlementType` = ?, `userId` = VALUES(`egghead_Entitlement`.`userId`), `organizationId` = VALUES(`egghead_Entitlement`.`organizationId`), `organizationMembershipId` = VALUES(`egghead_Entitlement`.`organizationMembershipId`), `sourceType` = ?, `sourceId` = ?, `metadata` = VALUES(`egghead_Entitlement`.`metadata`), `expiresAt` = VALUES(`egghead_Entitlement`.`expiresAt`), `updatedAt` = ?, `deletedAt` = ?",
+  "insert into `egghead_MerchantCustomer` (`id`, `organizationId`, `userId`, `merchantAccountId`, `identifier`, `createdAt`, `status`) values (?, default, ?, ?, ?, default, ?)",
+  "insert into `egghead_MerchantEvents` (`id`, `merchantAccountId`, `identifier`, `payload`, `createdAt`) values (?, ?, ?, ?, default)",
+  "insert into `egghead_MerchantSession` (`id`, `organizationId`, `identifier`, `merchantAccountId`) values (?, ?, ?, ?)",
+  "insert into `egghead_MerchantSubscription` (`id`, `organizationId`, `merchantAccountId`, `status`, `createdAt`, `label`, `identifier`, `merchantCustomerId`, `merchantProductId`) values (?, default, ?, default, default, default, ?, ?, ?)",
+  "insert into `egghead_OrganizationMembershipRole` (`organizationMembershipId`, `roleId`, `active`, `organizationId`, `createdAt`, `updatedAt`, `deletedAt`) values (?, ?, default, ?, default, default, default) on duplicate key update `active` = ?, `organizationId` = ?, `deletedAt` = ?",
+  "insert into `egghead_OrganizationMembership` (`id`, `organizationId`, `role`, `invitedById`, `userId`, `personalOrganizationUserId`, `fields`, `createdAt`) values (?, ?, default, ?, ?, default, default, default) on duplicate key update `organizationId` = ?, `invitedById` = ?, `userId` = ?",
+  "insert into `egghead_OrganizationMembership` (`id`, `organizationId`, `role`, `invitedById`, `userId`, `personalOrganizationUserId`, `fields`, `createdAt`) values (?, ?, default, ?, ?, default, default, default) on duplicate key update `userId` = VALUES(`egghead_OrganizationMembership`.`userId`)",
+  "insert into `egghead_Organization` (`id`, `name`, `personalOrganizationUserId`, `fields`, `image`, `createdAt`) values (?, ?, default, default, default, default) on duplicate key update `name` = ?",
+  "insert into `egghead_Role` (`id`, `organizationId`, `name`, `description`, `active`, `createdAt`, `updatedAt`, `deletedAt`) values (?, ?, ?, default, default, default, default, default) on duplicate key update `active` = ?, `deletedAt` = ?",
+  "insert into `egghead_Subscription` (`id`, `organizationId`, `productId`, `createdAt`, `merchantSubscriptionId`, `status`, `fields`) values (?, ?, ?, default, ?, ?, ?) on duplicate key update `id` = `egghead_Subscription`.`id`",
+  "rollback",
+  "select `egghead_MerchantProduct`.`id` from `egghead_MerchantProduct` inner join `egghead_MerchantAccount` on `egghead_MerchantAccount`.`id` = `egghead_MerchantProduct`.`merchantAccountId` inner join `egghead_MerchantPrice` on `egghead_MerchantPrice`.`merchantProductId` = `egghead_MerchantProduct`.`id` where (`egghead_MerchantAccount`.`id` = ? and `egghead_MerchantAccount`.`status` = ? and `egghead_MerchantProduct`.`status` = ? and `egghead_MerchantProduct`.`productId` = ? and `egghead_MerchantProduct`.`identifier` = ? and `egghead_MerchantPrice`.`merchantAccountId` = ? and `egghead_MerchantPrice`.`priceId` = ? and `egghead_MerchantPrice`.`identifier` = ?) limit ?",
+  "select `egghead_MerchantSubscription`.`identifier`, `egghead_MerchantCustomer`.`identifier` from `egghead_Subscription` inner join `egghead_MerchantSubscription` on `egghead_MerchantSubscription`.`id` = `egghead_Subscription`.`merchantSubscriptionId` left join `egghead_MerchantCustomer` on `egghead_MerchantCustomer`.`id` = `egghead_MerchantSubscription`.`merchantCustomerId` where `egghead_Subscription`.`id` = ? limit ?",
+  "select `egghead_MerchantSubscription`.`identifier`, `egghead_MerchantCustomer`.`userId`, `egghead_MerchantCustomer`.`identifier` from `egghead_MerchantSubscription` left join `egghead_MerchantCustomer` on `egghead_MerchantCustomer`.`id` = `egghead_MerchantSubscription`.`merchantCustomerId` where `egghead_MerchantSubscription`.`id` = ? limit ?",
+  "select `egghead_Subscription`.`id` from `egghead_MerchantSubscription` inner join `egghead_Subscription` on `egghead_Subscription`.`merchantSubscriptionId` = `egghead_MerchantSubscription`.`id` where `egghead_MerchantSubscription`.`identifier` = ? order by `egghead_Subscription`.`createdAt` asc, `egghead_Subscription`.`id` asc limit ?",
+  "select `egghead_Subscription`.`id` from `egghead_Subscription` inner join `egghead_MerchantSubscription` on `egghead_MerchantSubscription`.`id` = `egghead_Subscription`.`merchantSubscriptionId` inner join `egghead_MerchantCustomer` on `egghead_MerchantCustomer`.`id` = `egghead_MerchantSubscription`.`merchantCustomerId` where `egghead_MerchantCustomer`.`identifier` = ? limit ?",
+  "select `egghead_User`.`id`, `egghead_User`.`email` from `egghead_User` inner join `egghead_OrganizationMembership` on `egghead_OrganizationMembership`.`userId` = `egghead_User`.`id` inner join `egghead_Organization` on `egghead_Organization`.`id` = `egghead_OrganizationMembership`.`organizationId` where (`egghead_User`.`id` = ? and `egghead_Organization`.`id` = ? and `egghead_Organization`.`name` = ?) limit ? for update",
+  "select `fields` from `egghead_Organization` where `egghead_Organization`.`id` = ? for update",
+  "select `fields` from `egghead_Subscription` where `egghead_Subscription`.`id` in (?)",
+  "select `hmac` from `egghead_ErasureSuppression` where (`egghead_ErasureSuppression`.`hmac` = ? and `egghead_ErasureSuppression`.`liftedAt` is null) limit ?",
+  "select `id` from `egghead_MerchantAccount` where `egghead_MerchantAccount`.`label` in (?) order by `egghead_MerchantAccount`.`id` limit ? for update",
+  "select `id` from `egghead_MerchantEvents` where `egghead_MerchantEvents`.`id` = ?",
+  "select `id` from `egghead_MerchantEvents` where `egghead_MerchantEvents`.`id` = ? limit ?",
+  "select `id` from `egghead_MerchantSubscription` where `egghead_MerchantSubscription`.`id` = ? for update",
+  "select `id`, `fields` from `egghead_Subscription` where `egghead_Subscription`.`id` in (?) for update",
+  "select `id`, `name`, `personalOrganizationUserId`, `fields`, `image`, `createdAt` from `egghead_Organization` `organization` where `organization`.`name` = ? limit ?",
+  "select `id`, `organizationId`, `identifier`, `merchantAccountId` from `egghead_MerchantSession` where `egghead_MerchantSession`.`identifier` = ? limit ?",
+  "select `id`, `organizationId`, `merchantAccountId`, `merchantProductId`, `status`, `identifier`, `createdAt`, `priceId` from `egghead_MerchantPrice` where (`egghead_MerchantPrice`.`merchantProductId` = ? and `egghead_MerchantPrice`.`priceId` = ? and `egghead_MerchantPrice`.`status` = ?)",
+  "select `id`, `organizationId`, `merchantAccountId`, `productId`, `status`, `identifier`, `createdAt` from `egghead_MerchantProduct` `merchantProduct` where `merchantProduct`.`productId` = ? limit ?",
+  "select `id`, `organizationId`, `merchantAccountId`, `status`, `createdAt`, `label`, `identifier`, `merchantCustomerId`, `merchantProductId` from `egghead_MerchantSubscription` where `egghead_MerchantSubscription`.`identifier` = ? limit ?",
+  "select `id`, `organizationId`, `name`, `description`, `active`, `createdAt`, `updatedAt`, `deletedAt` from `egghead_Role` `roles` where (`roles`.`organizationId` = ? and `roles`.`name` = ?) limit ?",
+  "select `id`, `organizationId`, `name`, `key`, `type`, `fields`, `createdAt`, `status`, `quantityAvailable` from `egghead_Product` where `egghead_Product`.`id` = ?",
+  "select `id`, `organizationId`, `productId`, `createdAt`, `merchantSubscriptionId`, `status`, `fields` from `egghead_Subscription` `subscription` where `subscription`.`merchantSubscriptionId` = ? limit ?",
+  "select `id`, `organizationId`, `productId`, `createdAt`, `merchantSubscriptionId`, `status`, `fields` from `egghead_Subscription` where `egghead_Subscription`.`id` = ? for update",
+  "select `id`, `organizationId`, `status`, `createdAt`, `label`, `identifier` from `egghead_MerchantAccount` `merchantAccount` where (`merchantAccount`.`id` = ? and `merchantAccount`.`status` = ?) limit ?",
+  "select `id`, `organizationId`, `userId`, `merchantAccountId`, `identifier`, `createdAt`, `status` from `egghead_MerchantCustomer` `merchantCustomer` where (`merchantCustomer`.`userId` = ? and `merchantCustomer`.`merchantAccountId` = ?) limit ?",
+  "select `id`, `organizationId`, `userId`, `merchantAccountId`, `identifier`, `createdAt`, `status` from `egghead_MerchantCustomer` `merchantCustomer` where `merchantCustomer`.`identifier` = ? limit ?",
+  "select `id`, `organizationId`, `userId`, `merchantAccountId`, `identifier`, `createdAt`, `status` from `egghead_MerchantCustomer` where `egghead_MerchantCustomer`.`identifier` = ? for update",
+  "select `id`, `productId`, `organizationId`, `nickname`, `status`, `unitAmount`, `createdAt`, `fields` from `egghead_Price` where `egghead_Price`.`productId` = ?",
+  "select `id`, `userId` from `egghead_OrganizationMembership` where (`egghead_OrganizationMembership`.`organizationId` = ? and `egghead_OrganizationMembership`.`userId` in (?)) order by `egghead_OrganizationMembership`.`createdAt` asc, `egghead_OrganizationMembership`.`id` asc limit ? for update",
+  "select `organizationMembershipId` from `egghead_Entitlement` where (`egghead_Entitlement`.`userId` in (?) and `egghead_Entitlement`.`organizationId` = ? and `egghead_Entitlement`.`organizationMembershipId` in (?) and `egghead_Entitlement`.`deletedAt` is null and (`egghead_Entitlement`.`sourceId` <> ? or `egghead_Entitlement`.`sourceType` <> ?)) limit ? for share",
+  "select `id`, `organizationId`, `role`, `invitedById`, `userId`, `personalOrganizationUserId`, `fields`, `createdAt`, (select json_array(`id`, `name`, `personalOrganizationUserId`, `fields`, `image`, `createdAt`) from (select * from `egghead_Organization` `organizationMemberships_organization` where `organizationMemberships_organization`.`id` = `organizationMemberships`.`organizationId` limit ?) `organizationMemberships_organization`) as `organization` from `egghead_OrganizationMembership` `organizationMemberships` where (`organizationMemberships`.`organizationId` = ? and `organizationMemberships`.`userId` = ?) limit ?",
+  "select `id`, `organizationId`, `role`, `invitedById`, `userId`, `personalOrganizationUserId`, `fields`, `createdAt`, (select json_array(`id`, `name`, `personalOrganizationUserId`, `fields`, `image`, `createdAt`) from (select * from `egghead_Organization` `organizationMemberships_organization` where `organizationMemberships_organization`.`id` = `organizationMemberships`.`organizationId` limit ?) `organizationMemberships_organization`) as `organization` from `egghead_OrganizationMembership` `organizationMemberships` where `organizationMemberships`.`id` = ? limit ?",
+  "select `payload` from `egghead_MerchantEvents` where `egghead_MerchantEvents`.`id` = ?",
+  'select `id`, `organizationId`, `name`, `key`, `type`, `fields`, `createdAt`, `status`, `quantityAvailable`, (select json_array(`id`, `productId`, `organizationId`, `nickname`, `status`, `unitAmount`, `createdAt`, `fields`) from (select * from `egghead_Price` `products_price` where `products_price`.`productId` = `products`.`id` limit ?) `products_price`) as `price` from `egghead_Product` `products` where (JSON_EXTRACT (`products`.`fields`, "$.slug") = ? or `products`.`id` = ?) limit ?',
+  "select `userId`, `createdAt`, `deletedAt`, `expiresAt`, `metadata` from `egghead_Entitlement` where (`egghead_Entitlement`.`sourceId` = ? and `egghead_Entitlement`.`sourceType` = ?) limit ?",
+  "update `egghead_Entitlement` set `expiresAt` = ?, `updatedAt` = ?, `deletedAt` = ? where (`egghead_Entitlement`.`sourceId` = ? and `egghead_Entitlement`.`sourceType` = ? and `egghead_Entitlement`.`deletedAt` is null)",
+  "update `egghead_MerchantEvents` set `payload` = ? where `egghead_MerchantEvents`.`id` = ?",
+  "update `egghead_Organization` set `fields` = ? where `egghead_Organization`.`id` = ?",
+  "update `egghead_Subscription` set `fields` = ? where `egghead_Subscription`.`id` = ?",
+  "update `egghead_Subscription` set `status` = ?, `fields` = ? where `egghead_Subscription`.`id` = ?",
+]);
+
+export function allowedMembershipStatement(sql: string) {
+  if (sql.length > 16_384) return false;
+  const template = sql
+    .replaceAll(/ in \(\?(?:, \?){1,99}\)/g, " in (?)")
+    .replace(
+      / values (\((?:\?|default)(?:, (?:\?|default))*\))(?:, \1){1,99}(?= on duplicate key update )/,
+      " values $1",
+    );
+  return membershipStatements.has(template);
+}

@@ -1,7 +1,7 @@
 import { eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 
-import { getEggheadDatabase } from "../db/adapter";
+import { getMembershipDatabase } from "./database";
 import { merchantCustomer, merchantSubscription, subscription } from "../db/schema";
 import {
   OWNER_GENERATION_METADATA_KEY,
@@ -40,7 +40,7 @@ export function deletedCustomerMarker(metadata: unknown): Record<string, string>
 /** The local subscription rows that belong to one Stripe customer. */
 const LOCAL_ROW_LIMIT = 100;
 
-type Database = ReturnType<typeof getEggheadDatabase>;
+type Database = ReturnType<typeof getMembershipDatabase>;
 
 async function customerSubscriptionIds(database: Database, stripeCustomerId: string) {
   const rows = await database
@@ -63,7 +63,7 @@ async function customerSubscriptionIds(database: Database, stripeCustomerId: str
  */
 export async function recordDeletedCustomer(
   input: { stripeCustomerId: string; metadata: unknown },
-  database: Database = getEggheadDatabase(),
+  database: Database = getMembershipDatabase(),
 ) {
   const ids = await customerSubscriptionIds(database, input.stripeCustomerId);
   if (ids.length === 0) return 0;
@@ -106,7 +106,7 @@ export type DeletedCustomerRecord =
 
 export async function readDeletedCustomerRecord(
   stripeCustomerId: string,
-  database: Database = getEggheadDatabase(),
+  database: Database = getMembershipDatabase(),
 ): Promise<DeletedCustomerRecord> {
   const ids = await customerSubscriptionIds(database, stripeCustomerId);
   if (ids.length === 0) return { status: "no-local-rows" };

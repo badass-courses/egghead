@@ -27,7 +27,8 @@ export function getLocalMembershipServices() {
     throw new Error("Local membership testing is disabled");
   }
   const stripeToken = process.env["STRIPE_SECRET_TOKEN"];
-  if (!stripeToken?.startsWith("sk_test_")) throw new Error("A Stripe test secret key is required");
+  if (!stripeToken || !/^(?:sk|rk)_test_\S+$/.test(stripeToken))
+    throw new Error("A Stripe test secret key is required");
   const db = drizzle(getEggheadMysqlPool(), {
     schema: eggheadCourseBuilderSchema,
     mode: "default",

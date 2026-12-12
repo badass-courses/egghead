@@ -1,4 +1,7 @@
+import { membershipTopic, publishMembershipEvent } from "./membership-events";
 import { z } from "zod";
+import type { PaymentsProviderConfig } from "@coursebuilder/core/types";
+import { productionWriterRequested } from "./production";
 import { getStripeProvider } from "../coursebuilder/stripe-provider";
 import { inngest } from "../inngest/client";
 import {
@@ -336,7 +339,11 @@ export async function handleSubscriptionDeletion(
   // Every other Stripe event still belongs to the CourseBuilder handler, so this
   // seam must not fail them: missing config, a missing signature or one this
   // secret cannot verify all fall through, and CourseBuilder verifies again.
-  const verifier = stripeWebhookVerifier(getStripeProvider()?.options.paymentsAdapter);
+  // The dedicated subscription endpoint has its own key. The generic
+  // checkout route never acquires its write authority.
+  if (productionWriterRequested()) return null;
+  const provider = getStripeProvider();
+  const verifier = stripeWebhookVerifier(provider?.options.paymentsAdapter);
   if (!verifier) return null;
   const signature = request.headers.get("stripe-signature");
   if (!signature) return null;
@@ -347,11 +354,29 @@ export async function handleSubscriptionDeletion(
   } catch {
     return null;
   }
+  return handleVerifiedSubscription({ verified, rawBody, signature, provider, forward });
+}
+
+/** Both Stripe transports use the same tenant checks and ownership decisions.
+ * The caller has verified the original request with its own endpoint secret.
+ */
+export async function handleVerifiedSubscription({
+  verified,
+  rawBody,
+  signature,
+  provider,
+  forward,
+}: {
+  verified: unknown;
+  rawBody: string;
+  signature: string;
+  provider: PaymentsProviderConfig | null;
+  forward: ForwardToCourseBuilder;
+}) {
   const stripeEventId = z.object({ id: z.string() }).safeParse(verified).data?.id;
   let resolvedSignal: ResolvedBillingSignal | undefined;
   // The runtime block still wins; never allocate tenant clients for blocked membership writes.
   if (membershipWritesAllowed()) {
-    const provider = getStripeProvider();
     if (!provider) return Response.json({ received: false }, { status: 503 });
     try {
       if (knownWorkshopEvent(verified)) return null;
@@ -399,7 +424,13 @@ export async function handleSubscriptionDeletion(
       }
       try {
         await recordCustomerDeletion(verified, recordDeletedCustomer, (event) =>
-          inngest.send(event),
+          publishMembershipEvent(() =>
+            inngest.send({
+              ...event,
+              name: membershipTopic(event.name),
+              ...(stripeEventId ? { id: membershipTopic(stripeEventId) } : {}),
+            }),
+          ),
         );
         return null;
       } catch (error) {
@@ -418,7 +449,7 @@ export async function handleSubscriptionDeletion(
         reportSubscriptionSkip("writes-blocked", { source: "stripe-webhook", stripeEventId });
         return null;
       }
-      const stripe = objectField(getStripeProvider()?.options.paymentsAdapter, "stripe");
+      const stripe = objectField(provider?.options.paymentsAdapter, "stripe");
       try {
         await dispatchBillingSignal(verified, {
           resolve: async (event) =>
@@ -429,7 +460,14 @@ export async function handleSubscriptionDeletion(
               eventCreated: signal.created,
               stripeCustomerId: signal.stripeCustomerId,
             }),
-          publish: (event) => inngest.send(event),
+          publish: (event) =>
+            publishMembershipEvent(() =>
+              inngest.send({
+                ...event,
+                name: membershipTopic(event.name),
+                ...(stripeEventId ? { id: membershipTopic(stripeEventId) } : {}),
+              }),
+            ),
         });
         return null;
       } catch (error) {
@@ -442,9 +480,7 @@ export async function handleSubscriptionDeletion(
       }
     });
   if (!isSubscriptionDeletion(verified)) return null;
-  // Only final cancellations enter the membership writer, which stays local-only.
-  // Where it is blocked (beta and production today) a deletion is acknowledged
-  // and skipped: Stripe must never see a 5xx for an environment that cannot write.
+  // A disabled generic receiver does not own subscription cancellations.
   if (!membershipWritesAllowed()) {
     reportSubscriptionSkip("writes-blocked", {
       source: "stripe-webhook",
@@ -464,7 +500,14 @@ export async function handleSubscriptionDeletion(
           eventCreated: deletion.created,
           stripeCustomerId: deletionCustomerId(deletion),
         }),
-      publish: (event) => inngest.send(event),
+      publish: (event) =>
+        publishMembershipEvent(() =>
+          inngest.send({
+            ...event,
+            name: membershipTopic(event.name),
+            ...(stripeEventId ? { id: membershipTopic(stripeEventId) } : {}),
+          }),
+        ),
     });
   } catch (error) {
     // The marker read or the publish failed. Never act by default (ADR §3): answer

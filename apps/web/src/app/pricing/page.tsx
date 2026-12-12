@@ -11,6 +11,8 @@ import {
 import { getOwnedTeamSubscription } from "../../subscriptions/team";
 import { membershipIntervalLabel } from "../../subscriptions/billing";
 import { getCurrentUser } from "../../coursebuilder/current-user";
+import { productionWriterRequested } from "../../subscriptions/production";
+import { proOffer } from "../../subscriptions/public-offer";
 import { pricingPanel } from "../../subscriptions/pricing-state";
 import { membershipWritesAllowed } from "../../subscriptions/write-policy";
 import { subscriptionCheckoutAtRequest } from "../../subscriptions/request-checkout";
@@ -43,7 +45,12 @@ function ClosedMembershipPricing() {
 async function ResolvedPricingState({ searchParams }: PricingProps) {
   const checkoutAvailable = await subscriptionCheckoutAtRequest();
   // No product/price, account or Stripe reads are needed to announce closed sales.
-  if (!membershipWritesAllowed()) return <ClosedMembershipPricing />;
+  const individual = productionWriterRequested();
+  if (
+    !membershipWritesAllowed() ||
+    (individual && (!checkoutAvailable || (await searchParams)["checkout"] !== "individual"))
+  )
+    return <ClosedMembershipPricing />;
   const [products, user, query] = await Promise.all([
     getActiveMembershipProducts(),
     getCurrentUser(),
@@ -69,12 +76,17 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
             : null);
         if (!recurring || !product) return [];
         const currency = price.fields.stripe?.currency ?? "usd";
-        const label =
-          price.fields.offer?.label ??
-          membershipIntervalLabel(recurring.interval, recurring.intervalCount);
+        const volume = proOffer(price);
+        const label = volume
+          ? volume === "quarterly"
+            ? "Quarterly"
+            : membershipIntervalLabel(recurring.interval, recurring.intervalCount)
+          : (price.fields.offer?.label ??
+            membershipIntervalLabel(recurring.interval, recurring.intervalCount));
         return [
           {
             productId: product.id,
+            volume,
             priceId: price.id,
             name: product.name,
             description: product.fields.description ?? null,
@@ -102,7 +114,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
     query["error"] === "missing-email"
       ? "Your account needs a valid email address before checkout."
       : query["error"] === "billing-elsewhere"
-        ? "Your egghead billing is managed on the current egghead site, so a new membership can’t start here yet."
+        ? "You may already have an egghead subscription. Check your account at egghead.io or contact support before buying again."
         : query["error"] === "checkout-pending"
           ? "Another checkout is still open or being processed. Try again shortly."
           : query["cancelled"]
@@ -149,6 +161,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
       ) : panel === "options" ? (
         <div aria-label="Subscription options" className="mx-auto w-full max-w-[32rem]">
           <SubscriptionOptions
+            individual={individual}
             checkoutAvailable={checkoutAvailable}
             configured
             options={options}

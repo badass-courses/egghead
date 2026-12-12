@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import { and, asc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 
-import { getEggheadDatabase } from "../db/adapter";
-import { assertLocalDockerDatabaseUrl } from "../db/local-docker";
+import { getMembershipDatabase } from "./database";
+import { assertMembershipWritesAllowed, assertTeamWritesAllowed } from "./write-policy";
 import {
   entitlements,
   merchantCustomer,
@@ -39,7 +39,7 @@ import type { Owner } from "./ownership/marker";
 import { courseBuilderOwnsSubscription, type CommandOwnership } from "./ownership-seam";
 import { MAX_TEAM_SEATS, subscriptionCheckoutQuantitySchema } from "./team-contracts";
 
-type Database = ReturnType<typeof getEggheadDatabase>;
+type Database = ReturnType<typeof getMembershipDatabase>;
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 const fieldsSchema = z.record(z.string(), z.unknown());
 const idSchema = z.string().min(1).max(191);
@@ -427,7 +427,7 @@ export function createSubscriptionStore(
      * decided once by the caller: anything but CB is acknowledged before any read.
      */
     async reconcile(input: SubscriptionSnapshot, ownership: ReconcileOwnership) {
-      assertLocalDockerDatabaseUrl();
+      assertMembershipWritesAllowed();
       const snapshot = subscriptionSnapshotSchema.parse(input);
       if (ownership.owner !== "cb") return { status: "not-owner", subscriptionId: null } as const;
       // Outside the transaction on purpose: a plain read inside it would fix the
@@ -488,11 +488,11 @@ export function createSubscriptionStore(
     },
     /** Whether CourseBuilder may act on this subscription now (for actions without writes). */
     async owns(input: { subscriptionId: string }) {
-      assertLocalDockerDatabaseUrl();
+      assertTeamWritesAllowed();
       return (await owned(idSchema.parse(input.subscriptionId))) !== null;
     },
     async assignSeat(input: z.infer<typeof commandSchema>) {
-      assertLocalDockerDatabaseUrl();
+      assertTeamWritesAllowed();
       const parsed = commandSchema.parse(input);
       return command(parsed.subscriptionId, async (transaction, stored) => {
         const now = clock();
@@ -506,7 +506,7 @@ export function createSubscriptionStore(
       });
     },
     async removeSeat(input: z.infer<typeof commandSchema>) {
-      assertLocalDockerDatabaseUrl();
+      assertTeamWritesAllowed();
       const parsed = commandSchema.parse(input);
       return command(parsed.subscriptionId, async (transaction, stored) => {
         const result = removeSubscriptionSeat(stored.state, parsed.ownerId, parsed.userId);
@@ -515,7 +515,7 @@ export function createSubscriptionStore(
       });
     },
     async prepareReduction(input: z.infer<typeof reductionSchema>) {
-      assertLocalDockerDatabaseUrl();
+      assertTeamWritesAllowed();
       const parsed = reductionSchema.parse(input);
       return command(parsed.subscriptionId, async (transaction, stored) => {
         const now = clock();
@@ -534,5 +534,5 @@ export function createSubscriptionStore(
 }
 
 export function getSubscriptionStore() {
-  return createSubscriptionStore(getEggheadDatabase());
+  return createSubscriptionStore(getMembershipDatabase());
 }

@@ -8,7 +8,9 @@ import { z } from "zod";
 
 import { expireStripeSubscriptionCheckoutSession } from "../coursebuilder/stripe-provider";
 import { getEggheadDatabase } from "../db/adapter";
+import { getMembershipDatabase } from "./database";
 import {
+  users,
   organization as organizationTable,
   merchantCustomer,
   merchantAccount as merchantAccountTable,
@@ -24,13 +26,27 @@ import {
 } from "./checkout-reservation";
 import { getActiveMembershipProduct, getMembershipServices } from "./catalog";
 import { ensurePersonalOrganization } from "./personal-organization";
-import { FixedMessageError, safeErrorSummary } from "./alerts";
+import {
+  checkoutSupportReference,
+  reportSubscriptionReceipt,
+  FixedMessageError,
+  safeErrorSummary,
+} from "./alerts";
 import { getCurrentSubscriptionForUser, hasImportedSubscriptionAccess } from "./status";
 import { subscriptionCheckoutQuantitySchema } from "./team-contracts";
 
+import { productionWriterRequested } from "./production";
+import {
+  isIndividualSelection,
+  hasOverlappingBilling,
+  membershipPortalConfiguration,
+} from "./pilot";
+import { PRO_PRODUCT } from "./public-offer";
+import { resolveProPrice } from "./volume-price";
 import { resolveCheckoutPrice } from "@coursebuilder/commerce/resolve-checkout-price";
 import { CheckoutCustomerRefusedError, getCheckoutCustomer } from "./checkout-customer";
-import { cbPaymentIntentFlag } from "./ownership/routing";
+import { builderCheckout, builderCustomers, expireBuilderCheckout } from "./builder-payments";
+import { hostedMembershipCheckout } from "@egghead/core/membership-offer";
 import { membershipCheckoutOrigin, subscriptionCheckoutReady } from "./configuration";
 import { allowsEggheadSite, isEggheadSubscription } from "./shadow/tenant";
 import { assertMembershipWritesAllowed } from "./write-policy";
@@ -38,6 +54,7 @@ import { assertMembershipWritesAllowed } from "./write-policy";
 const organizationFieldsSchema = z.record(z.string(), z.unknown());
 
 async function reserveSubscriptionCheckout(
+  userId: string,
   organizationId: string,
   productId: string,
   priceId: string,
@@ -45,7 +62,7 @@ async function reserveSubscriptionCheckout(
   country: string,
   payments: StripePaymentAdapter,
 ) {
-  const db = getEggheadDatabase();
+  const db = getMembershipDatabase();
   const decide = (confirmedExpiredSessionId?: string) =>
     db.transaction(async (transaction) => {
       const [storedOrganization] = await transaction
@@ -61,8 +78,9 @@ async function reserveSubscriptionCheckout(
 
       const parsedFields = organizationFieldsSchema.safeParse(storedOrganization.fields ?? {});
       const fields = parsedFields.success ? parsedFields.data : {};
+      const current = readCheckoutReservation(fields[CHECKOUT_RESERVATION_FIELD]);
       const decision = decideCheckoutReservation({
-        current: readCheckoutReservation(fields[CHECKOUT_RESERVATION_FIELD]),
+        current,
         country,
         now: Math.floor(Date.now() / 1000),
         productId,
@@ -71,6 +89,10 @@ async function reserveSubscriptionCheckout(
         token: randomUUID(),
         ...(confirmedExpiredSessionId ? { confirmedExpiredSessionId } : {}),
       });
+      if (decision.kind === "expire") {
+        if (!current) throw new FixedMessageError("Missing checkout reservation");
+        return { ...decision, attempt: current.token };
+      }
       if (decision.kind !== "replace") return decision;
 
       await transaction
@@ -90,7 +112,29 @@ async function reserveSubscriptionCheckout(
   if (first.kind !== "expire") return first;
 
   try {
-    const result = await expireStripeSubscriptionCheckoutSession(first.sessionId, payments);
+    const expireLive = async () => {
+      const previous = await payments.stripe.checkout.sessions.retrieve(first.sessionId);
+      const customerId =
+        typeof previous.customer === "string" ? previous.customer : previous.customer?.id;
+      if (
+        !customerId ||
+        previous.metadata?.["userId"] !== userId ||
+        previous.metadata["organizationId"] !== organizationId ||
+        previous.metadata["egghead_checkout_id"] !== first.attempt
+      )
+        throw new FixedMessageError("Cannot verify the prior checkout");
+      return expireBuilderCheckout({
+        action: "expire",
+        userId,
+        customerId,
+        organizationId,
+        attempt: first.attempt,
+        sessionId: first.sessionId,
+      });
+    };
+    const result = productionWriterRequested()
+      ? await expireLive()
+      : await expireStripeSubscriptionCheckoutSession(first.sessionId, payments);
     if (result !== "expired") return { kind: "pending" } as const;
   } catch (error) {
     console.warn("Unable to expire Stripe checkout session", {
@@ -108,7 +152,7 @@ async function reserveSubscriptionCheckout(
 
 /** Drop a sessionless reservation after a refusal, so the next attempt is not "pending". */
 async function releaseSubscriptionCheckout(organizationId: string, reservationToken: string) {
-  const db = getEggheadDatabase();
+  const db = getMembershipDatabase();
   await db.transaction(async (transaction) => {
     const [storedOrganization] = await transaction
       .select({ fields: organizationTable.fields })
@@ -133,7 +177,7 @@ async function storeSubscriptionCheckoutSession(
   reservationToken: string,
   session: { expiresAt: number; id: string },
 ) {
-  const db = getEggheadDatabase();
+  const db = getMembershipDatabase();
 
   await db.transaction(async (transaction) => {
     const [storedOrganization] = await transaction
@@ -176,11 +220,16 @@ export async function createMembershipCheckout(input: {
   productId: string;
   priceId: string;
   quantity: number;
+  offer?: unknown;
+  quotedCents?: unknown;
   requestOrigin: string | null;
   country: string;
 }) {
   assertMembershipWritesAllowed();
-  if (!subscriptionCheckoutReady())
+  if (
+    !subscriptionCheckoutReady() ||
+    (productionWriterRequested() && !isIndividualSelection(input.offer, input.quantity))
+  )
     return { status: "refused", reason: "checkout-closed" } as const;
   const { user, productId, priceId, quantity, country } = input;
   await assertCheckoutNotErasureSentinel(user);
@@ -189,6 +238,21 @@ export async function createMembershipCheckout(input: {
   }
   if (await runtimeSuppressionCheck("access")(user.email))
     return { status: "refused", reason: "contact-support" } as const;
+  if (productionWriterRequested()) {
+    // Login-only links establish control of the inbox. Only the imported,
+    // verified account behind that session is eligible for a first payment.
+    const [account] = await getEggheadDatabase()
+      .select({
+        email: users.email,
+        verified: users.emailVerified,
+        imported: users.legacyRailsUserId,
+      })
+      .from(users)
+      .where(eq(users.id, user.id))
+      .limit(1);
+    if (!account?.verified || !account.imported || account.email !== user.email)
+      return { status: "refused", reason: "contact-support" } as const;
+  }
   const currentSubscription = await getCurrentSubscriptionForUser(user.id);
   if (currentSubscription) {
     return { status: "refused", reason: "existing" } as const;
@@ -203,7 +267,8 @@ export async function createMembershipCheckout(input: {
   const { adapter, payments, configuration, db } = services;
   const product = await getActiveMembershipProduct(productId);
 
-  if (!product || !product.prices.some((price) => price.id === priceId)) {
+  const price = product?.prices.find((candidate) => candidate.id === priceId);
+  if (!price || (configuration.live && productId !== PRO_PRODUCT)) {
     return { status: "refused", reason: "invalid-product" } as const;
   }
 
@@ -213,11 +278,31 @@ export async function createMembershipCheckout(input: {
     getEggheadRuntime(),
   );
 
+  // Check the entire price and the amount shown in the submitted form before
+  // creating an organization, reserving a checkout or contacting a customer.
+  const volume =
+    productId === PRO_PRODUCT
+      ? await resolveProPrice(services, price, quantity, input.quotedCents)
+      : null;
+  if (configuration.live) {
+    if (!productionWriterRequested())
+      return { status: "refused", reason: "checkout-closed" } as const;
+    const customer = await db.query.merchantCustomer.findFirst({
+      where: and(
+        eq(merchantCustomer.userId, user.id),
+        eq(merchantCustomer.merchantAccountId, volume?.merchantProduct.merchantAccountId ?? ""),
+      ),
+    });
+    if (await hasOverlappingBilling(payments.stripe, user.email, customer?.identifier))
+      return { status: "refused", reason: "billing-elsewhere" } as const;
+    await membershipPortalConfiguration(payments.stripe);
+  }
   const { organization } = await ensurePersonalOrganization({
     id: user.id,
     email: user.email,
   });
   const checkoutDecision = await reserveSubscriptionCheckout(
+    user.id,
     organization.id,
     productId,
     priceId,
@@ -232,12 +317,14 @@ export async function createMembershipCheckout(input: {
   let checkoutRedirect: string;
 
   try {
-    const { stripePrice, merchantProduct } = await resolveCheckoutPrice({
-      productId,
-      priceId,
-      adapter,
-      paymentsAdapter: payments,
-    });
+    const { stripePrice, merchantProduct } =
+      volume ??
+      (await resolveCheckoutPrice({
+        productId,
+        priceId,
+        adapter: { ...adapter, getProduct: (id) => adapter.getProduct(id, false) },
+        paymentsAdapter: payments,
+      }));
     const merchantAccount = await db.query.merchantAccount.findFirst({
       where: and(
         eq(merchantAccountTable.id, merchantProduct.merchantAccountId),
@@ -269,7 +356,14 @@ export async function createMembershipCheckout(input: {
       throw new FixedMessageError("Membership price is outside the egghead catalogue");
     // Avoid taking payment for a product that the signed webhook would refuse.
     const stripeProduct = await payments.stripe.products.retrieve(merchantProduct.identifier);
-    if (stripeProduct.deleted || !allowsEggheadSite(stripeProduct.metadata["site"]))
+    if (
+      stripeProduct.deleted ||
+      !allowsEggheadSite(stripeProduct.metadata["site"]) ||
+      (volume &&
+        (!stripeProduct.active ||
+          stripeProduct.livemode !== configuration.live ||
+          stripeProduct.id !== stripeProductId))
+    )
       throw new FixedMessageError("Membership product is outside the egghead site");
     const customerId = await getCheckoutCustomer({
       user: { id: user.id, email: user.email },
@@ -287,7 +381,9 @@ export async function createMembershipCheckout(input: {
         },
         createMerchantCustomer: adapter.createMerchantCustomer.bind(adapter),
       },
-      customers: payments.stripe.customers,
+      customers: configuration.live
+        ? builderCustomers(payments.stripe, user.id)
+        : payments.stripe.customers,
       findCustomerOwner: async (resolvedCustomerId) => {
         const saved = await db.query.merchantCustomer.findFirst({
           where: eq(merchantCustomer.identifier, resolvedCustomerId),
@@ -295,37 +391,41 @@ export async function createMembershipCheckout(input: {
         return saved ? { userId: saved.userId } : null;
       },
     });
-    const metadata = {
-      site: "egghead.io",
-      country: checkoutReservation.country,
-      productId,
-      priceId,
+    const order = {
       userId: user.id,
       organizationId: organization.id,
-      bulk: String(quantity > 1),
-      // ADR-0001 §11.2. Subscription-mode Checkout rejects payment_intent_data, so
-      // the flag goes on the session and the subscription.
-      ...cbPaymentIntentFlag(),
+      productId,
+      priceId,
+      country: checkoutReservation.country,
+      token: checkoutReservation.token,
+      stripePriceId: stripePrice.id,
+      customerId,
+      quantity,
+      origin,
+      live: configuration.live,
     };
-    const params = {
-      mode: "subscription" as const,
-      payment_method_types: ["card"] satisfies ["card"],
-      line_items: [{ price: stripePrice.id, quantity }],
-      customer: customerId,
-      client_reference_id: user.id,
-      metadata,
-      subscription_data: { metadata },
-      success_url: `${origin}/thanks/subscription?session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url: `${origin}/pricing?cancelled=1`,
-    };
-    const session = await payments.stripe.checkout.sessions.create(params, {
-      idempotencyKey: subscriptionCheckoutIdempotencyKey(checkoutReservation.token),
-    });
+    const session = configuration.live
+      ? await builderCheckout({
+          action: "checkout",
+          userId: user.id,
+          organizationId: organization.id,
+          priceId,
+          customerId,
+          stripePriceId: stripePrice.id,
+          country: checkoutReservation.country,
+          attempt: checkoutReservation.token,
+        })
+      : await payments.stripe.checkout.sessions.create(hostedMembershipCheckout(order), {
+          idempotencyKey: subscriptionCheckoutIdempotencyKey(checkoutReservation.token),
+        });
     if (!session.url || session.livemode !== configuration.live)
       throw new FixedMessageError("Invalid Stripe checkout session");
     await storeSubscriptionCheckoutSession(organization.id, checkoutReservation.token, {
       id: session.id,
       expiresAt: session.expires_at,
+    });
+    reportSubscriptionReceipt("checkout-opened", {
+      reference: checkoutSupportReference(session.id),
     });
     checkoutRedirect = session.url;
   } catch (error) {

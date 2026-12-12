@@ -1,6 +1,10 @@
+import { membershipTopic } from "../subscriptions/membership-events";
 import { z } from "zod";
 
-import { retrieveStripeEventCreatedAt, getStripeProvider } from "../coursebuilder/stripe-provider";
+import {
+  retrieveStripeEventCreatedAt,
+  getMembershipStripeProvider,
+} from "../coursebuilder/stripe-provider";
 import {
   reportSubscriptionAlert,
   reportSubscriptionSkip,
@@ -21,7 +25,7 @@ import {
   BILLING_SIGNAL_EVENT,
   SUBSCRIPTION_DELETED_EVENT,
 } from "../subscriptions/webhook-contract";
-import { membershipWritesAllowed } from "../subscriptions/write-policy";
+import { membershipDeliveryAllowed } from "../subscriptions/write-policy";
 import { hasCheckoutReceipt } from "../subscriptions/checkout-receipts";
 import { stripeSubscriptionGrantsAccess } from "../subscriptions/access";
 
@@ -66,9 +70,9 @@ const subscriptionCustomerSchema = z.object({
 });
 
 export const defaultSubscriptionBillingDeps: SubscriptionBillingDeps = {
-  writesAllowed: membershipWritesAllowed,
+  writesAllowed: membershipDeliveryAllowed,
   routeEvent: async ({ eventId, eventCreated, stripeSubscriptionId, stripeCustomerId }) => {
-    const provider = getStripeProvider();
+    const provider = getMembershipStripeProvider();
     if (!provider) throw new Error("Stripe is not configured");
     // Published update events omit their creation time; read it at this boundary.
     const created = eventCreated ?? (await retrieveStripeEventCreatedAt(provider, eventId));
@@ -84,7 +88,7 @@ export const defaultSubscriptionBillingDeps: SubscriptionBillingDeps = {
     });
   },
   loadSnapshot: (stripeSubscriptionId, event) => {
-    const provider = getStripeProvider();
+    const provider = getMembershipStripeProvider();
     if (!provider) throw new Error("Stripe is not configured");
     return loadStripeSubscriptionSnapshot(provider, stripeSubscriptionId, event);
   },
@@ -291,8 +295,8 @@ export async function handleSubscriptionBillingEvent(
   const detail = { stripeEventId: stripeEvent.id, stripeSubscriptionId };
   const blocked = skipBlockedWrites(deps.writesAllowed, detail);
   if (blocked) return blocked;
-  const deleted = event.name === SUBSCRIPTION_DELETED_EVENT;
-  const signal = event.name === BILLING_SIGNAL_EVENT;
+  const deleted = event.name === membershipTopic(SUBSCRIPTION_DELETED_EVENT);
+  const signal = event.name === membershipTopic(BILLING_SIGNAL_EVENT);
   // Deletions were routed at receipt; updates come from CourseBuilder's handler,
   // so they are routed here, once, in a memoized step.
   const carried = routedEventSchema.safeParse(event.data.routing);

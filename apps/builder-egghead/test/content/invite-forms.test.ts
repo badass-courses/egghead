@@ -1,0 +1,109 @@
+import { beforeEach, expect, it, vi } from 'vitest'
+import { POST } from '../../src/app/(user)/invites/respond/route'
+import Unsubscribe from '../../src/app/(email-list)/unsubscribed/page'
+import { decideAccess } from '../../src/server/access-policy'
+
+const mocks = vi.hoisted(() => ({
+	find: vi.fn(),
+	write: vi.fn(),
+	where: vi.fn(),
+	loadPreference: vi.fn(),
+	send: vi.fn(),
+	auth: vi.fn(),
+}))
+vi.mock('@/db', () => ({
+	db: {
+		query: {
+			invites: { findFirst: mocks.find },
+			communicationPreferenceTypes: { findFirst: mocks.loadPreference },
+		},
+		update: () => ({ set: mocks.write }),
+	},
+}))
+vi.mock('@/server/auth', () => ({ auth: mocks.auth }))
+vi.mock('@/db/schema', () => ({ invites: {}, communicationPreferences: {} }))
+vi.mock('@/inngest/inngest.server', () => ({ inngest: { send: mocks.send } }))
+const origin = 'https://builder.egghead.io'
+const inviteId = 'syntheticinvite'
+const path = '/invites/respond'
+const inviteEmail = 'Invited@example.invalid'
+const fresh = { inviteEmail, inviteState: 'INITIATED', expiresAt: new Date(Date.now() + 86400000) }
+const first = { step: 'accept', email: inviteEmail.toLowerCase() }
+const profile = {
+	step: 'profile',
+	email: first.email,
+	firstName: 'Example',
+	lastName: 'Instructor',
+	website: '',
+	bio: '',
+	twitter: '',
+	bluesky: '',
+	profileImageUrl: 'https://res.cloudinary.com/egghead/image/upload/synthetic.png',
+}
+function post(input: unknown, headers: Record<string, string> = {}) {
+	const req = new Request(origin + path, {
+		method: 'POST',
+		headers: { origin, 'content-type': 'application/json', ...headers },
+		body: JSON.stringify({ inviteId, input }),
+	})
+	return POST(req)
+}
+beforeEach(() => {
+	vi.resetAllMocks()
+	mocks.find.mockResolvedValue(fresh)
+	mocks.write.mockReturnValue({ where: mocks.where })
+	mocks.where.mockResolvedValue({ rowsAffected: 1 })
+})
+it('allows a signed-out invitee to accept once and submit a profile only for the verified address', async () => {
+	expect(decideAccess(path, { signedIn: false, roles: [], hasBearer: false, post: true })).toBe(
+		'allow'
+	)
+	expect((await post(first)).status).toBe(204)
+	expect(mocks.write).toHaveBeenCalledWith({
+		acceptedEmail: inviteEmail,
+		inviteState: 'VERIFIED',
+		confirmedAt: expect.any(Date),
+	})
+	expect((await post(profile)).status).toBe(409)
+	mocks.find.mockResolvedValue({ ...fresh, inviteState: 'VERIFIED', acceptedEmail: inviteEmail })
+	expect((await post(first)).status).toBe(409)
+	expect((await post({ ...profile, email: 'other@example.invalid' })).status).toBe(409)
+	expect((await post(profile)).status).toBe(204)
+	expect(mocks.send).toHaveBeenCalledTimes(1)
+	expect(mocks.send).toHaveBeenCalledWith(
+		expect.objectContaining({
+			id: expect.stringMatching(/^instructor-profile-[0-9a-f]{64}$/),
+			data: expect.objectContaining({ email: inviteEmail, inviteId }),
+		})
+	)
+})
+it('refuses a stale concurrent accept', async () => {
+	mocks.where.mockResolvedValue({ rowsAffected: 0 })
+	expect((await post(first)).status).toBe(409)
+})
+it.each([
+	null,
+	{ ...fresh, inviteState: 'COMPLETED' },
+	{ ...fresh, expiresAt: new Date(0) },
+	{ ...fresh, inviteEmail: 'other@example.invalid' },
+])('rejects an unknown, completed, expired or wrong-address invitation', async (record) => {
+	mocks.find.mockResolvedValue(record)
+	expect((await post(first)).status).toBe(409)
+	expect((await post(profile)).status).toBe(409)
+	expect(mocks.write).not.toHaveBeenCalled()
+	expect(mocks.send).not.toHaveBeenCalled()
+})
+it('accepts same-origin JSON only and requires the expected form fields', async () => {
+	expect((await post(first, { origin: 'https://other.invalid' })).status).toBe(403)
+	expect((await post(first, { 'content-type': 'text/plain' })).status).toBe(403)
+	expect((await post({ ...first, role: 'admin' })).status).toBe(400)
+	expect(mocks.find).not.toHaveBeenCalled()
+})
+it('does not read or alter newsletter preferences from a bare id or another account', async () => {
+	for (const id of [undefined, 'other']) {
+		mocks.auth.mockResolvedValue({ user: { id } })
+		await Unsubscribe({ searchParams: Promise.resolve({ userId: 'one' }) })
+	}
+	expect(mocks.loadPreference).not.toHaveBeenCalled()
+	expect(mocks.write).not.toHaveBeenCalled()
+})

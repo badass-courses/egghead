@@ -17,6 +17,7 @@ import type { MySqlColumnBuilders } from "drizzle-orm/mysql-core/columns/all";
  * name; each entry is index name → column.
  */
 export const LIFECYCLE_INDEXES: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  MerchantSession: { identifier_idx: "identifier" },
   Subscription: { merchantSubscriptionId_idx: "merchantSubscriptionId" },
   MerchantSubscription: {
     merchantCustomerId_idx: "merchantCustomerId",

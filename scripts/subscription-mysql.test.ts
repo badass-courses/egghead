@@ -38,7 +38,7 @@ const safety = localDocker.assertLocalDockerDatabaseUrl(rawUrl);
 if (!safety.database.endsWith("_test") || !/^[a-z0-9_]+$/.test(safety.database))
   throw new Error("The native subscription suite needs a database named *_test");
 
-const { getEggheadDatabase } = await import("../apps/web/src/db/adapter");
+const { getMembershipDatabase } = await import("../apps/web/src/subscriptions/database");
 const { createSubscriptionStore } = await import("../apps/web/src/subscriptions/store");
 const { subscriptionGrantId } = await import("../apps/web/src/subscriptions/access");
 const { normalizeStripeBillingSnapshot } =
@@ -71,7 +71,7 @@ function prepareDatabase() {
 
 prepareDatabase();
 const pool = localDocker.getEggheadMysqlPool();
-const database = getEggheadDatabase();
+const database = getMembershipDatabase();
 await pool.query(
   "INSERT IGNORE INTO egghead_MerchantAccount (id, label, identifier, status) VALUES ('it-account', 'stripe', 'it-stripe', 1)",
 );
@@ -1181,11 +1181,12 @@ await test("query plans for the four read paths: the shipped join indexes remove
     );
   // `drizzle-kit push` created the lifecycle indexes (`db/lifecycle-indexes.ts`).
   const shipped = await rows(
-    `SELECT TABLE_NAME AS tableName, INDEX_NAME AS indexName, COLUMN_NAME AS columnName FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND INDEX_NAME IN ('merchantSubscriptionId_idx', 'merchantCustomerId_idx', 'identifier_idx') AND TABLE_NAME IN ('egghead_Subscription', 'egghead_MerchantSubscription') ORDER BY TABLE_NAME, INDEX_NAME`,
+    `SELECT TABLE_NAME AS tableName, INDEX_NAME AS indexName, COLUMN_NAME AS columnName FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND INDEX_NAME IN ('merchantSubscriptionId_idx', 'merchantCustomerId_idx', 'identifier_idx') AND TABLE_NAME IN ('egghead_Subscription', 'egghead_MerchantSubscription', 'egghead_MerchantSession') ORDER BY TABLE_NAME, INDEX_NAME`,
   );
   assert.deepEqual(
     shipped.map((row) => `${String(row["tableName"])}.${String(row["columnName"])}`),
     [
+      "egghead_MerchantSession.identifier",
       "egghead_MerchantSubscription.identifier",
       "egghead_MerchantSubscription.merchantCustomerId",
       "egghead_Subscription.merchantSubscriptionId",
@@ -1928,6 +1929,13 @@ const sessionRequest = z.object({
   line_items: z.tuple([z.object({ price: z.string(), quantity: z.number() })]),
 });
 
+const { installProFixture, proFixturePrice, proFixtureProduct } =
+  await import("./subscription-pro-fixture");
+const { proSeatCents, PRO_PRODUCT } = await import("../apps/web/src/subscriptions/public-offer");
+const { handleMembershipWebhook } =
+  await import("../apps/web/src/subscriptions/membership-webhook");
+await installProFixture(pool);
+
 const { handleSubscriptionBillingEvent: reconcileDeliveredBilling } =
   await import("../apps/web/src/inngest/subscription-billing");
 async function signedDelivery(event: {
@@ -1936,16 +1944,22 @@ async function signedDelivery(event: {
   created: number;
   data: { object: unknown };
 }) {
-  const body = JSON.stringify({ ...event, object: "event" });
+  const dedicated = process.env["EGGHEAD_SUBSCRIPTION_PRODUCT_ID"] === PRO_PRODUCT;
+  const body = JSON.stringify({ ...event, object: "event", livemode: false });
   const signature = paymentFixture.stripe.webhooks.generateTestHeaderString({
     payload: body,
     secret: providerSecret,
   });
-  const request = new Request("http://localhost:3008/api/coursebuilder/webhook/stripe", {
-    method: "POST",
-    headers: { "content-type": "application/json", "stripe-signature": signature },
-    body,
-  });
+  const request = new Request(
+    dedicated
+      ? "http://localhost:3008/api/stripe/subscriptions"
+      : "http://localhost:3008/api/coursebuilder/webhook/stripe",
+    {
+      method: "POST",
+      headers: { "content-type": "application/json", "stripe-signature": signature },
+      body,
+    },
+  );
   const dispatched: unknown[] = [];
   const send = mock.method(courseBuilderConfig.inngest, "send", async (payload: unknown) => {
     dispatched.push(payload);
@@ -1953,7 +1967,9 @@ async function signedDelivery(event: {
   });
   try {
     const forward = () => CourseBuilder(request, courseBuilderConfig);
-    const response = (await handleSubscriptionDeletion(request, forward)) ?? (await forward());
+    const response = dedicated
+      ? await handleMembershipWebhook(request)
+      : ((await handleSubscriptionDeletion(request, forward)) ?? (await forward()));
     assert.equal(response.status, 200);
     const [record] = await rows(
       "SELECT COUNT(*) AS n FROM egghead_MerchantEvents WHERE identifier = ?",
@@ -1961,10 +1977,15 @@ async function signedDelivery(event: {
     );
     assert.equal(
       Number(record?.["n"]),
-      event.type === "customer.subscription.deleted" ? 0 : 1,
+      dedicated || event.type === "customer.subscription.deleted" ? 0 : 1,
       "CourseBuilder logs every forwarded event",
     );
     assert.equal(dispatched.length, 1);
+    if (dedicated) {
+      const published = z.object({ id: z.string(), name: z.string() }).parse(dispatched[0]);
+      assert.equal(published.id, `egghead-web/${event.id}`);
+      assert.ok(published.name.startsWith("egghead-web/"));
+    }
     const dispatchedEvent = z
       .object({
         name: z.string(),
@@ -2009,6 +2030,12 @@ await test("generic checkout recognizes a membership while sales are paused", as
 async function exerciseCheckout(
   scenario:
     | "monthly"
+    | "pro-monthly"
+    | "pro-quarterly"
+    | "pro-annual"
+    | "pro-team"
+    | "pro-wrong-amount"
+    | "pro-wrong-stamp"
     | "annual-team"
     | "erased-after-payment"
     | "offer-mismatch"
@@ -2023,14 +2050,24 @@ async function exerciseCheckout(
     const key = `${RUN}-${scenario}`;
     const user = { id: `buyer-${key}`, email: `buyer-${key}@example.test` };
     const tier = scenario === "annual-team" ? "year" : "month";
-    const price = fixturePrice(tier);
-    const quantity = tier === "month" ? 1 : 5;
+    const pro = scenario.startsWith("pro-");
+    const cadence =
+      scenario === "pro-annual" || scenario === "pro-team"
+        ? "annual"
+        : scenario === "pro-quarterly"
+          ? "quarterly"
+          : "monthly";
+    if (pro) process.env["EGGHEAD_SUBSCRIPTION_PRODUCT_ID"] = PRO_PRODUCT;
+    const price = pro ? proFixturePrice(cadence) : fixturePrice(tier);
+    const quantity = scenario === "pro-team" || tier === "year" ? 5 : 1;
+    const total = pro ? proSeatCents(cadence, quantity) * quantity : 1000;
     const id = { session: `cs_${key}`, customer: `cus_${key}`, subscription: `sub_${key}` };
     await pool.query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [user.id, user.email]);
     const input = {
       user,
-      productId: LOCAL_MEMBERSHIP_ID,
-      priceId: `it-price-${tier}`,
+      productId: pro ? PRO_PRODUCT : LOCAL_MEMBERSHIP_ID,
+      priceId: pro ? `${PRO_PRODUCT}-${cadence}` : `it-price-${tier}`,
+      quotedCents: String(total),
       quantity,
       requestOrigin: "http://localhost:3008",
       country: "US",
@@ -2040,6 +2077,7 @@ async function exerciseCheckout(
     const item = { id: `si_${key}`, price, quantity, current_period_end: now + 2592000 };
     const stripeSub = {
       id: id.subscription,
+      livemode: false,
       created: now,
       customer: id.customer,
       status: scenario === "no-seat" ? "trialing" : "active",
@@ -2049,6 +2087,8 @@ async function exerciseCheckout(
     };
     const session = {
       ...completedCheckout.data.object,
+      amount_subtotal: total,
+      amount_total: scenario === "pro-wrong-amount" ? total - 1 : total,
       payment_status: scenario === "no-seat" ? "no_payment_required" : "paid",
       id: id.session,
       customer: id.customer,
@@ -2074,7 +2114,7 @@ async function exerciseCheckout(
         return customer;
       }),
       replaceStripeMethod(stripe.customers, "retrieve", () => customer),
-      replaceStripeMethod(stripe.products, "retrieve", () => product),
+      replaceStripeMethod(stripe.products, "retrieve", () => (pro ? proFixtureProduct : product)),
       replaceStripeMethod(stripe.events, "retrieve", (eventId) => ({
         id: eventId,
         created: now + 2,
@@ -2090,7 +2130,10 @@ async function exerciseCheckout(
         assert.deepEqual(request.line_items, [{ price: price.id, quantity }]);
         session.metadata = request.metadata;
         session.client_reference_id = request.client_reference_id;
-        stripeSub.metadata = request.subscription_data.metadata;
+        stripeSub.metadata =
+          scenario === "pro-wrong-stamp"
+            ? { ...request.subscription_data.metadata, egghead_checkout_id: "other" }
+            : request.subscription_data.metadata;
         return {
           id: id.session,
           livemode: false,
@@ -2139,6 +2182,13 @@ async function exerciseCheckout(
     try {
       process.env["EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED"] = "1";
       assert.equal((await access()).granted, false);
+      if (pro) {
+        await assert.rejects(
+          createMembershipCheckout({ ...input, quotedCents: String(total - 1) }),
+          /Pro pricing/,
+        );
+        assert.equal(sessionsCreated, 0);
+      }
       assert.deepEqual(await createMembershipCheckout(input), {
         status: "ready",
         url: "https://checkout.example.test",
@@ -2243,6 +2293,8 @@ async function exerciseCheckout(
         }),
       );
       const held =
+        scenario === "pro-wrong-amount" ||
+        scenario === "pro-wrong-stamp" ||
         scenario === "offer-mismatch" ||
         scenario === "erased-after-payment" ||
         scenario === "wrong-customer" ||
@@ -2349,6 +2401,7 @@ async function exerciseCheckout(
       assert.equal(await hasCheckoutReceipt("access-alarm", id.session), false);
     } finally {
       delete process.env["EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED"];
+      delete process.env["EGGHEAD_SUBSCRIPTION_PRODUCT_ID"];
       restore.toReversed().forEach((undo) => undo());
     }
   });
@@ -2364,6 +2417,12 @@ await exerciseCheckout("wrong-customer");
 await exerciseCheckout("offer-mismatch");
 await exerciseCheckout("missing-buyer");
 await exerciseCheckout("no-seat");
+await exerciseCheckout("pro-monthly");
+await exerciseCheckout("pro-quarterly");
+await exerciseCheckout("pro-annual");
+await exerciseCheckout("pro-team");
+await exerciseCheckout("pro-wrong-amount");
+await exerciseCheckout("pro-wrong-stamp");
 await test("retry exhaustion leaves one redacted hold, never for an already activated sale", async () => {
   const { alertOnCheckoutRetriesExhausted } =
     await import("../apps/web/src/inngest/stripe-subscription");

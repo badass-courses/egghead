@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { assertCheckoutNotErasureSentinel } from "./erasure-sentinel";
 import type { MerchantPort } from "@coursebuilder/core/ports/merchant";
 import { z } from "zod";
+import { isMembershipCustomer } from "./pilot";
 import { FixedMessageError } from "./alerts";
 import { cbBornCustomerMetadata, readOwnerMarker } from "./ownership/marker";
 import { checkoutCustomerDecision } from "./ownership/routing";
@@ -81,7 +82,15 @@ export async function getCheckoutCustomer(input: {
     ? await customers.retrieve(mapping.identifier)
     : await customers.create(
         // A customer CourseBuilder creates is CourseBuilder's from the start (cb@0).
-        { email, metadata: { userId: user.id, site: "egghead.io", ...cbBornCustomerMetadata() } },
+        {
+          email,
+          metadata: {
+            userId: user.id,
+            site: "egghead.io",
+            egghead_checkout: "membership-v1",
+            ...cbBornCustomerMetadata(),
+          },
+        },
         { idempotencyKey: `membership-customer-${key}-cb-born` },
       );
   const owner = await input.findCustomerOwner(customer.id);
@@ -107,8 +116,13 @@ export async function getCheckoutCustomer(input: {
   // The Rails daily invoice job requires an explicit Egghead site. Only
   // Rails can resolve a legacy client_id, so ask Support before reusing one.
   const site = customer.metadata["site"];
-  if ((site !== "egghead" && site !== "egghead.io") || customer.metadata["client_id"])
+  if (
+    (site !== "egghead" && site !== "egghead.io") ||
+    customer.metadata["client_id"] ||
+    (live && !isMembershipCustomer(customer.metadata, user.id))
+  )
     throw new CheckoutCustomerRefusedError("unverified_site");
+  if (live && customer.email !== email) throw new CheckoutCustomerRefusedError("unverified_site");
   if (customer.email !== email) customer = await customers.update(customer.id, { email });
   if (customer.email !== email)
     throw new FixedMessageError("Could not bind checkout to the account email");
