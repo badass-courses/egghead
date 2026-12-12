@@ -2,19 +2,14 @@
   {
     "capability": "apps/web/src/db/adapter.ts",
     "file": "apps/web/src/coursebuilder/email-provider.ts",
-    "statement": "async function hasSignInIdentity(identifier: string, betaAuth: boolean) {\n    if (isLoginOnlyCanary()) {\n        return Boolean(await getLoginOnlyAuthStorage().getUserByEmail?.(identifier));\n    }\n    if (!betaAuth) {\n        const adapter = getAuthCourseBuilderAdapter();\n        const user = process.env[\"CREATE_USER_ON_LOGIN\"] === \"false\"\n            ? await adapter.getUserByEmail?.(identifier)\n            : await adapter.findOrCreateUser(identifier);\n        return Boolean(user);\n    }\n    const adapter = getBetaAuthStorage();\n    if (!adapter.getUserByEmail)\n        throw new Error(\"Auth identity storage is unavailable\");\n    return Boolean(await adapter.getUserByEmail(identifier));\n}",
-    "reason": "Piston approved preserving this exact existing use while PR 121 owns deferred adapters and pool phases. Any AST change or duplicate requires renewed review; tighten after PR 121 merges.",
+    "statement": "async function hasSignInIdentity(identifier: string, betaAuth: boolean, deferred?: DeferredLoginOnlyStorage) {\n    if (isLoginOnlyCanary()) {\n        if (!deferred)\n            throw new Error(\"Deferred login-only storage is required\");\n        return Boolean(await deferred.getUserByEmail(identifier));\n    }\n    if (!betaAuth) {\n        const adapter = getAuthCourseBuilderAdapter();\n        const user = process.env[\"CREATE_USER_ON_LOGIN\"] === \"false\"\n            ? await adapter.getUserByEmail?.(identifier)\n            : await adapter.findOrCreateUser(identifier);\n        return Boolean(user);\n    }\n    const adapter = getBetaAuthStorage();\n    if (!adapter.getUserByEmail)\n        throw new Error(\"Auth identity storage is unavailable\");\n    return Boolean(await adapter.getUserByEmail(identifier));\n}",
+    "reason": "Piston approved this exact merged PR 121 identity helper: canary requires explicit deferred storage and refuses its absence; ordinary Auth uses the access adapter and beta uses its constrained storage. No new callers. Re-review any AST or dependency change.",
     "bindings": [],
     "references": [
       {
         "local": "isLoginOnlyCanary",
         "module": "./login-only-canary",
         "export": "isLoginOnlyCanary"
-      },
-      {
-        "local": "getLoginOnlyAuthStorage",
-        "module": "../server/beta-auth-storage",
-        "export": "getLoginOnlyAuthStorage"
       },
       {
         "local": "getAuthCourseBuilderAdapter",
@@ -31,19 +26,14 @@
   {
     "capability": "apps/web/src/server/beta-auth-storage.ts",
     "file": "apps/web/src/coursebuilder/email-provider.ts",
-    "statement": "async function hasSignInIdentity(identifier: string, betaAuth: boolean) {\n    if (isLoginOnlyCanary()) {\n        return Boolean(await getLoginOnlyAuthStorage().getUserByEmail?.(identifier));\n    }\n    if (!betaAuth) {\n        const adapter = getAuthCourseBuilderAdapter();\n        const user = process.env[\"CREATE_USER_ON_LOGIN\"] === \"false\"\n            ? await adapter.getUserByEmail?.(identifier)\n            : await adapter.findOrCreateUser(identifier);\n        return Boolean(user);\n    }\n    const adapter = getBetaAuthStorage();\n    if (!adapter.getUserByEmail)\n        throw new Error(\"Auth identity storage is unavailable\");\n    return Boolean(await adapter.getUserByEmail(identifier));\n}",
-    "reason": "Piston approved preserving this exact existing use while PR 121 owns deferred adapters and pool phases. Any AST change or duplicate requires renewed review; tighten after PR 121 merges.",
+    "statement": "async function hasSignInIdentity(identifier: string, betaAuth: boolean, deferred?: DeferredLoginOnlyStorage) {\n    if (isLoginOnlyCanary()) {\n        if (!deferred)\n            throw new Error(\"Deferred login-only storage is required\");\n        return Boolean(await deferred.getUserByEmail(identifier));\n    }\n    if (!betaAuth) {\n        const adapter = getAuthCourseBuilderAdapter();\n        const user = process.env[\"CREATE_USER_ON_LOGIN\"] === \"false\"\n            ? await adapter.getUserByEmail?.(identifier)\n            : await adapter.findOrCreateUser(identifier);\n        return Boolean(user);\n    }\n    const adapter = getBetaAuthStorage();\n    if (!adapter.getUserByEmail)\n        throw new Error(\"Auth identity storage is unavailable\");\n    return Boolean(await adapter.getUserByEmail(identifier));\n}",
+    "reason": "Piston approved this exact merged PR 121 identity helper: canary requires explicit deferred storage and refuses its absence; ordinary Auth uses the access adapter and beta uses its constrained storage. No new callers. Re-review any AST or dependency change.",
     "bindings": [],
     "references": [
       {
         "local": "isLoginOnlyCanary",
         "module": "./login-only-canary",
         "export": "isLoginOnlyCanary"
-      },
-      {
-        "local": "getLoginOnlyAuthStorage",
-        "module": "../server/beta-auth-storage",
-        "export": "getLoginOnlyAuthStorage"
       },
       {
         "local": "getAuthCourseBuilderAdapter",
@@ -219,8 +209,8 @@
   {
     "capability": "apps/web/src/coursebuilder/auth-config.ts",
     "file": "apps/web/src/server/self-service-sign-in.ts",
-    "statement": "export async function signInFromOwnForm(input: {\n    email: string;\n    form: FormData;\n}) {\n    if (!isEmailAuthConfigured())\n        throw new Error(\"Email sign-in is disabled\");\n    const secret = authConfig.secret;\n    if (!secret)\n        throw new Error(\"Email sign-in secret is missing\");\n    if (isLoginOnlyCanary()) {\n        requireConstrainedAuth();\n        try {\n            return await signIn(\"postmark\", input.form);\n        }\n        catch (error) {\n            if (isRedirectError(error))\n                throw error;\n            throw new LoginOnlySignInRefused();\n        }\n    }\n    if (isBetaAuthEnabled()) {\n        requireBetaAuthSuppressionKey();\n        return signIn(\"postmark\", input.form);\n    }\n    return runOwnFormEmailSignIn({\n        email: input.email,\n        service: getErasureSelfService(),\n        checkEmail: async () => {\n            const quiet = NextAuth({\n                ...authConfig,\n                adapter: {\n                    ...authConfig.adapter,\n                    createVerificationToken: async (token) => token,\n                },\n                providers: [\n                    PostmarkProvider({\n                        sendVerificationRequest: async () => { },\n                    }),\n                ],\n            });\n            return quiet.signIn(\"postmark\", input.form);\n        },\n        signIn: async (allowance) => {\n            if (!allowance)\n                return signIn(\"postmark\", input.form);\n            const scoped = NextAuth({\n                ...authConfig,\n                adapter: { ...authConfig.adapter, createVerificationToken: allowance.issue },\n                providers: [\n                    createPostmarkEmailProvider({\n                        apiKey: getEnv(\"POSTMARK_API_KEY\"),\n                        from: getEnv(\"POSTMARK_FROM_EMAIL\") ?? \"egghead <no-reply@egghead.local>\",\n                    }, { kind: \"self_service\", allowance, secret }),\n                ],\n            });\n            return scoped.signIn(\"postmark\", input.form);\n        },\n    });\n}",
-    "reason": "Piston approved preserving this exact existing use while PR 121 owns deferred adapters and pool phases. Any AST change or duplicate requires renewed review; tighten after PR 121 merges.",
+    "statement": "async function performOwnFormSignIn(input: {\n    email: string;\n    form: FormData;\n}) {\n    if (!isEmailAuthConfigured())\n        throw new Error(\"Email sign-in is disabled\");\n    const secret = authConfig.secret;\n    if (!secret)\n        throw new Error(\"Email sign-in secret is missing\");\n    if (isLoginOnlyCanary()) {\n        requireConstrainedAuth();\n        try {\n            return await signIn(\"postmark\", input.form);\n        }\n        catch (error) {\n            if (isRedirectError(error))\n                throw error;\n            throw new LoginOnlySignInRefused();\n        }\n    }\n    if (isBetaAuthEnabled()) {\n        requireBetaAuthSuppressionKey();\n        return signIn(\"postmark\", input.form);\n    }\n    return runOwnFormEmailSignIn({\n        email: input.email,\n        service: getErasureSelfService(),\n        checkEmail: async () => {\n            const quiet = NextAuth({\n                ...authConfig,\n                adapter: {\n                    ...authConfig.adapter,\n                    createVerificationToken: async (token) => token,\n                },\n                providers: [\n                    PostmarkProvider({\n                        sendVerificationRequest: async () => { },\n                    }),\n                ],\n            });\n            return quiet.signIn(\"postmark\", input.form);\n        },\n        signIn: async (allowance) => {\n            if (!allowance)\n                return signIn(\"postmark\", input.form);\n            const scoped = NextAuth({\n                ...authConfig,\n                adapter: { ...authConfig.adapter, createVerificationToken: allowance.issue },\n                providers: [\n                    createPostmarkEmailProvider({\n                        apiKey: getEnv(\"POSTMARK_API_KEY\"),\n                        from: getEnv(\"POSTMARK_FROM_EMAIL\") ?? \"egghead <no-reply@egghead.local>\",\n                    }, { kind: \"self_service\", allowance, secret }),\n                ],\n            });\n            return scoped.signIn(\"postmark\", input.form);\n        },\n    });\n}",
+    "reason": "Piston approved this exact PR 121 merge statement: private helper rename and comments only; existing executable auth body and dependencies are unchanged. Separate entry wrappers add admission, deferred work and form validation, not a new sender or allowance. Re-review any further AST or dependency change.",
     "bindings": [],
     "references": [
       {

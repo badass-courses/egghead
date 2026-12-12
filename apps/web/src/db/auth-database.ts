@@ -6,7 +6,13 @@ import { getEggheadRuntime } from "../runtime";
 import { getEnv } from "../env";
 import { assertDatabaseUrlForRuntime, mysqlConnectionOptionsFromUrl } from "./local-docker";
 
-let pool: mysql.Pool | undefined;
+import {
+  assertLoginOnlyRequestPhase,
+  isLoginOnlyDeferredExecution,
+} from "../coursebuilder/login-only-deferred-work";
+
+let pool: AuthSqlPool | undefined;
+let deferredTokenPool: AuthSqlPool | undefined;
 const refusal = "Refusing a statement outside the beta auth capability";
 const permittedQueries = new Set<string>(Object.values(AUTH_QUERY_FINGERPRINTS));
 
@@ -88,32 +94,119 @@ function snapshotActiveAuthQuery(statement: unknown, direct: unknown) {
   };
 }
 
-function guardAuthConnection<T extends mysql.Connection | mysql.Pool>(connection: T): T {
-  return new Proxy(connection, {
-    get(target, property, receiver) {
-      if (property === "query") {
-        return (...args: Parameters<typeof target.query>) => {
-          const snapshot = snapshotActiveAuthQuery(args[0], args[1]);
-          return target.query(snapshot.options, snapshot.values);
-        };
-      }
-      if (property === "execute") {
-        return (...args: Parameters<typeof target.execute>) => {
-          const snapshot = snapshotActiveAuthQuery(args[0], args[1]);
-          return target.execute(snapshot.options, snapshot.values);
-        };
-      }
-      if (property === "getConnection" && "getConnection" in target) {
-        return async () => guardAuthConnection(await target.getConnection());
-      }
-      return Reflect.get(target, property, receiver);
-    },
-  });
+type AuthPoolPurpose = "request" | "deferred-token";
+
+export type AuthSqlConnection = Pick<
+  mysql.PoolConnection,
+  "query" | "execute" | "beginTransaction" | "commit" | "rollback" | "release"
+>;
+export type AuthSqlPool = Pick<mysql.Pool, "query" | "execute" | "end"> & {
+  getConnection: () => Promise<AuthSqlConnection>;
+  readonly pool: AuthSqlPool;
+};
+
+// Positive request authority, never "not deferred". Missing ALS is not proof
+// of a request. Pool selection is explicit and does not consult this guard.
+function assertAuthPoolPhase(purpose: AuthPoolPurpose) {
+  if (!isLoginOnlyCanary()) return;
+  if (purpose === "request") assertLoginOnlyRequestPhase();
+  else if (!isLoginOnlyDeferredExecution())
+    throw new Error("Auth pool cannot cross the acknowledgment boundary");
 }
 
-export function getAuthMysqlPool() {
+function guardQueries(
+  connection: Pick<mysql.Connection, "query" | "execute">,
+  assertPhase: () => void,
+) {
+  return {
+    query: new Proxy(connection.query, {
+      apply(_method, _receiver, args) {
+        assertPhase();
+        const snapshot = snapshotActiveAuthQuery(args[0], args[1]);
+        return connection.query(snapshot.options, snapshot.values).then((result) => {
+          assertPhase();
+          return result;
+        });
+      },
+    }),
+    execute: new Proxy(connection.execute, {
+      apply(_method, _receiver, args) {
+        assertPhase();
+        const snapshot = snapshotActiveAuthQuery(args[0], args[1]);
+        return connection.execute(snapshot.options, snapshot.values).then((result) => {
+          assertPhase();
+          return result;
+        });
+      },
+    }),
+  };
+}
+
+// Plain frozen allowlisted facades: no raw object is a Proxy target, property,
+// prototype, descriptor or method result. Even .pool aliases the safe facade.
+function guardAuthPool(raw: mysql.Pool, purpose: AuthPoolPurpose): AuthSqlPool {
+  const assertPhase = () => assertAuthPoolPhase(purpose);
+  const facade: AuthSqlPool = {
+    ...guardQueries(raw, assertPhase),
+    get pool() {
+      return facade;
+    },
+    end: () => {
+      assertPhase();
+      return raw.end();
+    },
+    async getConnection() {
+      assertPhase();
+      const requestAuthority =
+        purpose === "request" && isLoginOnlyCanary() ? assertLoginOnlyRequestPhase() : undefined;
+      let lease: "leased" | "released" = "leased";
+      const assertLease = () => {
+        if (lease !== "leased") throw new Error("Auth connection lease is closed");
+        assertPhase();
+        requestAuthority?.();
+        requireConstrainedAuth();
+      };
+      const connection = await raw.getConnection();
+      try {
+        assertLease();
+      } catch (error) {
+        connection.release();
+        throw error;
+      }
+      return Object.freeze({
+        ...guardQueries(connection, assertLease),
+        beginTransaction: () => {
+          assertLease();
+          return connection.beginTransaction();
+        },
+        commit: () => {
+          assertLease();
+          return connection.commit();
+        },
+        // Roll back only our still-owned lease even if abort revoked request
+        // authority; otherwise cancellation could return an open transaction.
+        rollback: () => {
+          if (lease !== "leased") throw new Error("Auth connection lease is closed");
+          return connection.rollback();
+        },
+        // Releasing is safe even after cancellation; it never performs SQL.
+        release: () => {
+          if (lease === "leased") {
+            lease = "released";
+            connection.release();
+          }
+        },
+      });
+    },
+  };
+  return Object.freeze(facade);
+}
+
+export function getAuthMysqlPool(purpose: AuthPoolPurpose = "request") {
   requireConstrainedAuth();
-  if (pool) return pool;
+  assertAuthPoolPhase(purpose);
+  const cached = purpose === "deferred-token" ? deferredTokenPool : pool;
+  if (cached) return cached;
   const raw = getEnv("AUTH_DATABASE_URL");
   if (!raw) throw new Error("Beta auth requires AUTH_DATABASE_URL");
   try {
@@ -129,6 +222,13 @@ export function getAuthMysqlPool() {
     ...(isLoginOnlyCanary() && getEggheadRuntime() === "production"
       ? { database: "@primary" }
       : {}),
+    // Deferred transactions cannot exhaust the request eligibility pool.
+    // Same principal, primary target and statement guard; no broader writer.
+    ...(purpose === "deferred-token" ? { connectionLimit: 2 } : {}),
+    // An aborted caller may release admission before an in-flight SELECT
+    // finishes. Bound both driver waiting queues so aborts cannot grow them
+    // without limit. Overflow is refused through the existing private signals.
+    ...(isLoginOnlyCanary() ? { queueLimit: 50 } : {}),
     multipleStatements: false,
     ...(isLoginOnlyCanary() ? { timezone: "Z" } : {}),
   });
@@ -143,6 +243,8 @@ export function getAuthMysqlPool() {
       });
     });
   }
-  pool = guardAuthConnection(authPool);
-  return pool;
+  const guarded = guardAuthPool(authPool, purpose);
+  if (purpose === "deferred-token") deferredTokenPool = guarded;
+  else pool = guarded;
+  return guarded;
 }

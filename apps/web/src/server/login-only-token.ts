@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
+import { isLoginOnlyDeferredExecution } from "../coursebuilder/login-only-deferred-work";
 import { z } from "zod";
 import type { VerificationToken } from "@auth/core/adapters";
-import type { PoolConnection } from "mysql2/promise";
-import { getAuthMysqlPool } from "../db/auth-database";
+import { getAuthMysqlPool, type AuthSqlConnection, type AuthSqlPool } from "../db/auth-database";
 import { AUTH_QUERY_FINGERPRINTS } from "../db/auth-query-fingerprints";
 import { parseBetaAuthEmail } from "../coursebuilder/beta-auth-email-identity";
 
@@ -25,8 +25,11 @@ function bindingIdentifier(input: { identifier: string; token: string }) {
     .digest("hex")}`;
 }
 
-async function tokenTransaction<T>(operation: (connection: PoolConnection) => Promise<T>) {
-  const connection = await getAuthMysqlPool().getConnection();
+async function tokenTransaction<T>(
+  operation: (connection: AuthSqlConnection) => Promise<T>,
+  client: AuthSqlPool,
+) {
+  const connection = await client.getConnection();
   try {
     await connection.beginTransaction();
     const result = await operation(connection);
@@ -44,7 +47,12 @@ async function tokenTransaction<T>(operation: (connection: PoolConnection) => Pr
  * The ordinary pair is Auth.js's email/hash; its non-email sibling holds the
  * issuing CB user id. No schema change or dependence on app/DB clock agreement.
  */
-export async function createLoginOnlyToken(token: VerificationToken, userId: string) {
+export async function createLoginOnlyToken(
+  token: VerificationToken,
+  userId: string,
+  client: AuthSqlPool,
+) {
+  if (!isLoginOnlyDeferredExecution()) throw new Error("Token issuance requires deferred work");
   if (!parseBetaAuthEmail(token.identifier).success || !userId)
     throw new Error("Invalid token binding");
   await tokenTransaction(async (connection) => {
@@ -58,7 +66,7 @@ export async function createLoginOnlyToken(token: VerificationToken, userId: str
       userId,
       token.expires,
     ]);
-  });
+  }, client);
   return token;
 }
 
@@ -101,5 +109,5 @@ export async function consumeLoginOnlyToken(input: {
     return binding?.identifier === identifier && binding.token
       ? { ...token, userId: binding.token }
       : null;
-  });
+  }, getAuthMysqlPool("request"));
 }

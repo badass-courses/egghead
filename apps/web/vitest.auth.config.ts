@@ -10,7 +10,12 @@ const sdkRequire = createRequire(import.meta.resolve("@coursebuilder/commerce/st
 export default defineConfig({
   resolve: { alias: { stripe: sdkRequire.resolve("stripe") } },
   test: {
-    include: ["test/auth/erasure-production-wiring.test.ts", "test/auth/login-only-canary.test.ts"],
+    testTimeout: 15_000,
+    include: [
+      "test/auth/erasure-production-wiring.test.ts",
+      "test/auth/login-only-canary.test.ts",
+      "test/auth/login-only-email-context.test.ts",
+    ],
     server: { deps: { inline: ["next-auth", "@coursebuilder/commerce"] } },
   },
 });

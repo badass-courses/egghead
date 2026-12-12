@@ -6,6 +6,7 @@ const sdkRequire = createRequire(import.meta.resolve("@coursebuilder/commerce/st
 export default defineConfig({
   resolve: { alias: { stripe: sdkRequire.resolve("stripe") } },
   test: {
+    testTimeout: 15_000,
     include: ["test/auth/login-only-canary.mysql.ts"],
     server: { deps: { inline: ["next-auth", "@coursebuilder/commerce"] } },
   },

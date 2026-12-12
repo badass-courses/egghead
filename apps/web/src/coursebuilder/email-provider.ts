@@ -5,13 +5,17 @@ import PostmarkProvider from "next-auth/providers/postmark";
 
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { getAuthCourseBuilderAdapter } from "../db/adapter";
-import { getBetaAuthStorage, getLoginOnlyAuthStorage } from "../server/beta-auth-storage";
+import { getBetaAuthStorage, type DeferredLoginOnlyStorage } from "../server/beta-auth-storage";
 import { isLoginOnlyCanary, requireConstrainedAuth } from "./login-only-canary";
-import { isLoginOnlySuppressed } from "../server/login-only-suppression";
+import { deferLoginOnlyDelivery } from "./login-only-deferred-work";
 import { normalizeBetaAuthEmail } from "./beta-auth-email-identity";
 import { isAuthEnabled, isBetaAuthEnabled, requireBetaAuthSuppressionKey } from "./auth-capability";
 import { getEnv } from "../env";
-import { formatMagicSignInLink, isEmailDeliveryEnabled } from "./email-delivery";
+import {
+  formatMagicSignInLink,
+  isEmailDeliveryEnabled,
+  refuseSyntheticLoginOnlyDelivery,
+} from "./email-delivery";
 import { SELF_SIGN_IN_ALLOWANCE_MS, type SelfServiceAllowance } from "./erasure-self-service";
 import { bindSelfServiceVerification } from "./self-service-verification";
 
@@ -23,9 +27,14 @@ type VerificationAuthorization =
   | { kind: "strict" }
   | { kind: "self_service"; allowance: SelfServiceAllowance; secret: string };
 
-async function hasSignInIdentity(identifier: string, betaAuth: boolean) {
+async function hasSignInIdentity(
+  identifier: string,
+  betaAuth: boolean,
+  deferred?: DeferredLoginOnlyStorage,
+) {
   if (isLoginOnlyCanary()) {
-    return Boolean(await getLoginOnlyAuthStorage().getUserByEmail?.(identifier));
+    if (!deferred) throw new Error("Deferred login-only storage is required");
+    return Boolean(await deferred.getUserByEmail(identifier));
   }
   if (!betaAuth) {
     const adapter = getAuthCourseBuilderAdapter();
@@ -46,23 +55,28 @@ export function createPostmarkEmailProvider(
 ) {
   // The self-service branch is private to the capability-bound callback below.
   // No public endpoint, global provider or server-email helper gets that closure.
-  async function sendSignInEmail(identifier: string, url: string) {
+  async function deliverWithStorage(
+    identifier: string,
+    url: string,
+    deferred?: DeferredLoginOnlyStorage,
+  ) {
     if (!isAuthEnabled()) return;
     requireBetaAuthSuppressionKey();
     if (isLoginOnlyCanary()) requireConstrainedAuth();
     const betaAuth = isBetaAuthEnabled();
     if (betaAuth && !isEmailDeliveryEnabled(getEnv("SEND_EMAILS"))) return;
     const check = isLoginOnlyCanary()
-      ? isLoginOnlySuppressed
+      ? deferred?.isSuppressed
       : betaAuth || authorization.kind === "strict"
         ? runtimeSuppressionCheck("access")
         : async () => false;
+    if (!check) throw new Error("Deferred login-only storage is required");
     if (await check(identifier)) return;
-    // The private nonce allowance is itself the identity capability, including
-    // approved re-registration. Ordinary/beta/canary links still need storage.
+    // Preserve the private nonce allowance for approved re-registration.
+    // Canary identity reads still require the explicit deferred capability.
     if (
       (authorization.kind === "strict" || betaAuth || isLoginOnlyCanary()) &&
-      !(await hasSignInIdentity(identifier, betaAuth))
+      !(await hasSignInIdentity(identifier, betaAuth, deferred))
     )
       return;
     const { host } = new URL(url);
@@ -86,6 +100,7 @@ export function createPostmarkEmailProvider(
       return;
     }
     if (!apiKey) throw new Error("SEND_EMAILS=true requires POSTMARK_API_KEY");
+    await refuseSyntheticLoginOnlyDelivery(identifier);
     const response = await fetch("https://api.postmarkapp.com/email", {
       method: "POST",
       headers: {
@@ -104,18 +119,19 @@ export function createPostmarkEmailProvider(
     });
     if (!response.ok) throw new Error(`Postmark request failed with status ${response.status}`);
   }
+  async function sendSignInEmail(identifier: string, url: string) {
+    return deliverWithStorage(identifier, url);
+  }
   const deliver: EmailConfig["sendVerificationRequest"] = ({ identifier, url }) =>
     sendSignInEmail(identifier, url);
   const strictDeliver: EmailConfig["sendVerificationRequest"] = async (request) => {
     if (!isLoginOnlyCanary()) return deliver(request);
     requireConstrainedAuth();
-    try {
-      await deliver(request);
-    } catch {
-      // Generic acknowledgment is not a delivered-mail receipt. Operators must
-      // hold the flip on this fixed signal; never attach provider/private data.
-      console.error("[auth] Login-only email delivery failed");
-    }
+    // Join Auth.js's parallel provider/adapter calls in the current request.
+    // Its one after task commits token + binding before rendering or sending.
+    deferLoginOnlyDelivery((storage) =>
+      deliverWithStorage(request.identifier, request.url, storage),
+    );
   };
   return PostmarkProvider({
     apiKey: apiKey ?? SUPPRESSED_EMAIL_API_KEY,

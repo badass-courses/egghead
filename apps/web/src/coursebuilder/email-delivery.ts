@@ -1,8 +1,9 @@
+import { setTimeout } from "node:timers/promises";
 import type { SuppressionCheck } from "@egghead/core/erasure-suppression";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { getEnv } from "../env";
 import { isLoginOnlyCanary } from "./login-only-canary";
-import { isReadOnlyBeta } from "../runtime";
+import { getEggheadRuntime, isReadOnlyBeta } from "../runtime";
 
 const POSTMARK_EMAIL_ENDPOINT = "https://api.postmarkapp.com/email";
 
@@ -50,6 +51,24 @@ export async function sendEmail(email: OutboundEmail, options: SendEmailOptions)
   });
 }
 
+/** Shared fixture-only refusal; no storage access and never provider HTTP. */
+export async function refuseSyntheticLoginOnlyDelivery(recipient: string) {
+  // A preview-only, synthetic-address failure probe for Vercel after() proof.
+  // Never send the probe to Postmark, and never enable it for ordinary users.
+  if (isLoginOnlyCanary() && getEnv("EGGHEAD_LOGIN_ONLY_FORCE_SYNTHETIC_SEND_FAILURE") === "1") {
+    const preview = process.env["VERCEL_ENV"] === "preview";
+    const local =
+      getEggheadRuntime() === "local" &&
+      process.env["VERCEL"] !== "1" &&
+      process.env["VERCEL_ENV"] === undefined;
+    if (!preview && !local) throw new Error("Synthetic mail probe is unavailable");
+    if (!/^sec-test\+eh-[a-z0-9._-]+@qa\.ratking\.sh$/i.test(recipient))
+      throw new Error("Synthetic mail probe requires a fixture address");
+    await setTimeout(250);
+    throw new Error("Synthetic mail delivery failure");
+  }
+}
+
 async function deliverEmail(
   email: OutboundEmail,
   {
@@ -74,6 +93,8 @@ async function deliverEmail(
   if (!apiKey) {
     throw new Error("SEND_EMAILS=true requires POSTMARK_API_KEY");
   }
+
+  await refuseSyntheticLoginOnlyDelivery(email.to);
 
   const response = await fetchEmail(POSTMARK_EMAIL_ENDPOINT, {
     method: "POST",

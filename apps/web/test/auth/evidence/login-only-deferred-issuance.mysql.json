@@ -1,0 +1,140 @@
+{
+  "schema": "egghead.login-only-mysql-proof.v1",
+  "result": "15 passed",
+  "image": "mysql@sha256:8c233bad33d520a7aae1c1e619c3a9775f4a1ba2d463d692fada04ec7f40be00",
+  "serverVersion": "8.4.13",
+  "logSha256": "e0db9f29f541c7a34533be00453bf3959105dc91e6e8bbbfacc83f71af12f7d0",
+  "sourceBlobs": {
+    "apps/web/src/coursebuilder/login-only-deferred-work.ts": "abbee8558e845d1c277594aac7d6c9b83230185f",
+    "apps/web/src/coursebuilder/login-only-request-body.ts": "353d13e48d70fd0050c0327c8b9a3795d0b9f943",
+    "apps/web/src/coursebuilder/login-only-email.ts": "47198f465e2f148cebd5f28c87b8b1f8f71f9f96",
+    "apps/web/src/coursebuilder/login-only-response-floor.ts": "1dff884a61fb863ae2259156058ccbe4087b649e",
+    "apps/web/src/coursebuilder/email-provider.ts": "400b45c7553517b6b145ab5f40d26fb0c8a7d7aa",
+    "apps/web/src/server/beta-auth-storage.ts": "d4f18018f0e50ca082d6fb227f2c743e4ecaba51",
+    "apps/web/src/server/login-only-token.ts": "e46e87a0f45103cf0c923c2683ca3878502cfc82",
+    "apps/web/src/server/self-service-sign-in.ts": "2a0415e1f9230c1b863c3cadb4b4ffae4a044b2e",
+    "apps/web/src/db/auth-database.ts": "ae19043d9857275c6816b033a7808631c7379f26",
+    "apps/web/src/app/api/auth/[...nextauth]/route.ts": "2fa0f4a23e546cff03b7262d78a19f08f86fa2ec",
+    "apps/web/test/auth/login-only-canary.mysql.ts": "ec021e46956f6645af8ab30dd9f5c73a52cbb9eb",
+    "apps/web/src/db/adapter.ts": "fce0a3a774fe19566cc2e2bf47f719b22e4dfa6e",
+    "apps/web/src/coursebuilder/login-only-deferred-queue.ts": "830019926249ba8fef1328708faf81b5f94d23c2",
+    "apps/web/src/server/login-only-suppression.ts": "e1998c45e8be57d26bf0b34c4136d6cde24f9f53",
+    "apps/web/src/coursebuilder/auth-config.ts": "7ffd1befa67aa67d0f92d0cb319a7ead7a8c3bad",
+    "apps/web/src/server/auth.ts": "6cd5a9aa5d882b3cb86df113b2b130150a0a7362",
+    "apps/web/src/access/erasure-suppression.ts": "e9d70447b42bc66697a59c843e2354372724c529",
+    "apps/web/src/db/auth-drizzle-transport.d.ts": "c0f0b893d364116245290daa519f8e51f6603d9b"
+  },
+  "command": "LOGIN_CANARY_MYSQL_URL=<fresh-loopback-disposable-root-url>/login_canary_test pnpm auth:canary:mysql",
+  "scope": "Physical MySQL transport, schema and auth/reader grants. Next after and outbound provider transport replaced. Not a hosted lifetime, TLS, Vitess or live-delivery proof.",
+  "assertions": [
+    "All four pre-ack traces are identical six-SELECT sequences with zero transactions, prepared executions and token rows.",
+    "Member-only token and issuing-id binding transaction commits after acknowledgment, before delivery.",
+    "Unknown, suppressed and erased post-ack traces have no SQL or token rows.",
+    "Existing burn, replay, exact-pair, binding, replacement, clock-skew, timezone and concurrent-callback checks passed.",
+    "All eight member post-ack reads use physical connections disjoint from its six pre-ack reads; connection identifiers are checked but not emitted."
+  ],
+  "traces": [
+    {
+      "identity": "member",
+      "phase": "pre-ack",
+      "reads": [
+        "SELECT `hmac` FROM `egghead_ErasureSuppression` WHERE ( `egghead_ErasureSuppression` . `hmac` = ? AND `egghead_ErasureSuppression` . `liftedAt` IS NULL ) LIMIT ?",
+        "SELECT `id` , `name` , `role` , `email` , `fields` , `emailVerified` , `image` , `createdAt` FROM `egghead_User` WHERE `egghead_User` . `email` = ?",
+        "SELECT `hmac` FROM `egghead_ErasureSuppression` WHERE ( `egghead_ErasureSuppression` . `hmac` = ? AND `egghead_ErasureSuppression` . `liftedAt` IS NULL ) LIMIT ?",
+        "SELECT `hmac` FROM `egghead_ErasureSuppression` WHERE ( `egghead_ErasureSuppression` . `hmac` = ? AND `egghead_ErasureSuppression` . `liftedAt` IS NULL ) LIMIT ?",
+        "SELECT `id` , `name` , `role` , `email` , `fields` , `emailVerified` , `image` , `createdAt` FROM `egghead_User` WHERE `egghead_User` . `email` = ?",
+        "SELECT `hmac` FROM `egghead_ErasureSuppression` WHERE ( `egghead_ErasureSuppression` . `hmac` = ? AND `egghead_ErasureSuppression` . `liftedAt` IS NULL ) LIMIT ?"
+      ],
+      "transaction": [],
+      "prepared": []
+    },
+    {
+      "identity": "member",
+      "phase": "post-ack",
+      "reads": [
+        "SELECT `hmac` FROM `egghead_ErasureSuppression` WHERE ( `egghead_ErasureSuppression` . `hmac` = ? AND `egghead_ErasureSuppression` . `liftedAt` IS NULL ) LIMIT ?",
+        "SELECT `id` , `name` , `role` , `email` , `fields` , `emailVerified` , `image` , `createdAt` FROM `egghead_User` WHERE `egghead_User` . `email` = ?",
+        "SELECT `hmac` FROM `egghead_ErasureSuppression` WHERE ( `egghead_ErasureSuppression` . `hmac` = ? AND `egghead_ErasureSuppression` . `liftedAt` IS NULL ) LIMIT ?",
+        "SELECT `hmac` FROM `egghead_ErasureSuppression` WHERE ( `egghead_ErasureSuppression` . `hmac` = ? AND `egghead_ErasureSuppression` . `liftedAt` IS NULL ) LIMIT ?",
+        "SELECT `hmac` FROM `egghead_ErasureSuppression` WHERE ( `egghead_ErasureSuppression` . `hmac` = ? AND `egghead_ErasureSuppression` . `liftedAt` IS NULL ) LIMIT ?",
+        "SELECT `id` , `name` , `role` , `email` , `fields` , `emailVerified` , `image` , `createdAt` FROM `egghead_User` WHERE `egghead_User` . `email` = ?",
+        "SELECT `hmac` FROM `egghead_ErasureSuppression` WHERE ( `egghead_ErasureSuppression` . `hmac` = ? AND `egghead_ErasureSuppression` . `liftedAt` IS NULL ) LIMIT ?",
+        "SELECT `hmac` FROM `egghead_ErasureSuppression` WHERE ( `egghead_ErasureSuppression` . `hmac` = ? AND `egghead_ErasureSuppression` . `liftedAt` IS NULL ) LIMIT ?"
+      ],
+      "readsUseSeparateConnections": true,
+      "transaction": ["START TRANSACTION", "EXECUTE PREPARED", "EXECUTE PREPARED", "COMMIT"],
+      "prepared": [
+        {
+          "shape": "insert into `egghead_VerificationToken` (`identifier`, `token`, `expires`, `createdAt`) values (?, ?, ?, default)",
+          "executions": 2
+        }
+      ]
+    },
+    {
+      "identity": "unknown",
+      "phase": "pre-ack",
+      "reads": [
+        "SELECT `hmac` FROM `egghead_ErasureSuppression` WHERE ( `egghead_ErasureSuppression` . `hmac` = ? AND `egghead_ErasureSuppression` . `liftedAt` IS NULL ) LIMIT ?",
+        "SELECT `id` , `name` , `role` , `email` , `fields` , `emailVerified` , `image` , `createdAt` FROM `egghead_User` WHERE `egghead_User` . `email` = ?",
+        "SELECT `hmac` FROM `egghead_ErasureSuppression` WHERE ( `egghead_ErasureSuppression` . `hmac` = ? AND `egghead_ErasureSuppression` . `liftedAt` IS NULL ) LIMIT ?",
+        "SELECT `hmac` FROM `egghead_ErasureSuppression` WHERE ( `egghead_ErasureSuppression` . `hmac` = ? AND `egghead_ErasureSuppression` . `liftedAt` IS NULL ) LIMIT ?",
+        "SELECT `id` , `name` , `role` , `email` , `fields` , `emailVerified` , `image` , `createdAt` FROM `egghead_User` WHERE `egghead_User` . `email` = ?",
+        "SELECT `hmac` FROM `egghead_ErasureSuppression` WHERE ( `egghead_ErasureSuppression` . `hmac` = ? AND `egghead_ErasureSuppression` . `liftedAt` IS NULL ) LIMIT ?"
+      ],
+      "transaction": [],
+      "prepared": []
+    },
+    {
+      "identity": "unknown",
+      "phase": "post-ack",
+      "reads": [],
+      "readsUseSeparateConnections": true,
+      "transaction": [],
+      "prepared": []
+    },
+    {
+      "identity": "suppressed",
+      "phase": "pre-ack",
+      "reads": [
+        "SELECT `hmac` FROM `egghead_ErasureSuppression` WHERE ( `egghead_ErasureSuppression` . `hmac` = ? AND `egghead_ErasureSuppression` . `liftedAt` IS NULL ) LIMIT ?",
+        "SELECT `id` , `name` , `role` , `email` , `fields` , `emailVerified` , `image` , `createdAt` FROM `egghead_User` WHERE `egghead_User` . `email` = ?",
+        "SELECT `hmac` FROM `egghead_ErasureSuppression` WHERE ( `egghead_ErasureSuppression` . `hmac` = ? AND `egghead_ErasureSuppression` . `liftedAt` IS NULL ) LIMIT ?",
+        "SELECT `hmac` FROM `egghead_ErasureSuppression` WHERE ( `egghead_ErasureSuppression` . `hmac` = ? AND `egghead_ErasureSuppression` . `liftedAt` IS NULL ) LIMIT ?",
+        "SELECT `id` , `name` , `role` , `email` , `fields` , `emailVerified` , `image` , `createdAt` FROM `egghead_User` WHERE `egghead_User` . `email` = ?",
+        "SELECT `hmac` FROM `egghead_ErasureSuppression` WHERE ( `egghead_ErasureSuppression` . `hmac` = ? AND `egghead_ErasureSuppression` . `liftedAt` IS NULL ) LIMIT ?"
+      ],
+      "transaction": [],
+      "prepared": []
+    },
+    {
+      "identity": "suppressed",
+      "phase": "post-ack",
+      "reads": [],
+      "readsUseSeparateConnections": true,
+      "transaction": [],
+      "prepared": []
+    },
+    {
+      "identity": "erased",
+      "phase": "pre-ack",
+      "reads": [
+        "SELECT `hmac` FROM `egghead_ErasureSuppression` WHERE ( `egghead_ErasureSuppression` . `hmac` = ? AND `egghead_ErasureSuppression` . `liftedAt` IS NULL ) LIMIT ?",
+        "SELECT `id` , `name` , `role` , `email` , `fields` , `emailVerified` , `image` , `createdAt` FROM `egghead_User` WHERE `egghead_User` . `email` = ?",
+        "SELECT `hmac` FROM `egghead_ErasureSuppression` WHERE ( `egghead_ErasureSuppression` . `hmac` = ? AND `egghead_ErasureSuppression` . `liftedAt` IS NULL ) LIMIT ?",
+        "SELECT `hmac` FROM `egghead_ErasureSuppression` WHERE ( `egghead_ErasureSuppression` . `hmac` = ? AND `egghead_ErasureSuppression` . `liftedAt` IS NULL ) LIMIT ?",
+        "SELECT `id` , `name` , `role` , `email` , `fields` , `emailVerified` , `image` , `createdAt` FROM `egghead_User` WHERE `egghead_User` . `email` = ?",
+        "SELECT `hmac` FROM `egghead_ErasureSuppression` WHERE ( `egghead_ErasureSuppression` . `hmac` = ? AND `egghead_ErasureSuppression` . `liftedAt` IS NULL ) LIMIT ?"
+      ],
+      "transaction": [],
+      "prepared": []
+    },
+    {
+      "identity": "erased",
+      "phase": "post-ack",
+      "reads": [],
+      "readsUseSeparateConnections": true,
+      "transaction": [],
+      "prepared": []
+    }
+  ]
+}
