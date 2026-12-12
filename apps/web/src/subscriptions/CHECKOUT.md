@@ -96,8 +96,8 @@ change DNS, grant team seats or replace imported subscription grants.
 The Stripe write credential stays in the existing CourseBuilder builder
 project. Keep Vercel protection enabled. The existing invite forms and
 their server actions still handle invitations in this release. Before
-setting up Trusted Sources, switch both forms to the staged same-origin
-`/invites/respond` handler and restrict page actions to editors. Verify
+setting up Trusted Sources, ship the same-origin `/invites/respond`
+handler, switch both forms to it and restrict page actions to editors. Verify
 an unexpired invitation, one-time acceptance, the invited address and
 the profile event's stable ID. The worker checks the verified state again.
 
