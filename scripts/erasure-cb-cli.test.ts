@@ -867,7 +867,7 @@ async function subjectFixture(f: Awaited<ReturnType<typeof setup>>) {
   const subjectBytes = JSON.stringify({ version: 1, hmacs: [f.hmac, f.hmac] }) + "\n";
   await writeFile(subjectPath, subjectBytes);
   const filterArgs = ["--subject-file", subjectPath, "--subject-sha", sha(subjectBytes)];
-  await setEvidence(true);
+  await setEvidence(false);
   return { setEvidence, filterArgs, subjectSha: sha(subjectBytes), hmacs };
 }
 
@@ -928,7 +928,7 @@ void test("subject filter native plans and applies exactly one of three candidat
     );
     assert.deepEqual(JSON.parse(await readFile(f.out + ".candidates.json", "utf8")), {
       version: 2,
-      hmacs: [f.hmac],
+      hmacs: scoped.hmacs,
     });
     const apply = await f.applyArgs();
     assert.equal(
@@ -955,11 +955,11 @@ void test("subject filter native plans and applies exactly one of three candidat
     );
   }));
 
-void test("subject filter native refuses non-candidates, full Rails sets and apply pin drift without writes", async (t) => {
+void test("subject filter native refuses non-candidates, subset Rails sets and apply pin drift without writes", async (t) => {
   await sequence(
     [
       "noncandidate",
-      "full-evidence",
+      "subset-evidence",
       "lying-full-evidence",
       "apply-changed",
       "apply-removed",
@@ -981,8 +981,8 @@ void test("subject filter native refuses non-candidates, full Rails sets and app
             await writeFile(p, bytes);
             argv = [...f.args, "--subject-file", p, "--subject-sha", sha(bytes), "--out", f.out];
             code = "SUBJECT_NOT_CANDIDATE";
-          } else if (mode === "full-evidence" || mode === "lying-full-evidence") {
-            await scoped.setEvidence(mode === "lying-full-evidence", true);
+          } else if (mode === "subset-evidence" || mode === "lying-full-evidence") {
+            await scoped.setEvidence(true, mode === "lying-full-evidence");
             argv = [...f.args, ...scoped.filterArgs, "--out", f.out];
             code = "RAILS_CANDIDATE_SET_MISMATCH";
           } else if (mode.startsWith("apply-") || mode === "sealed-changed") {
@@ -1070,7 +1070,12 @@ void test("subject r2 filtered guard matrix", async (t) => {
               openPlan(await readFile(f.railsPath, "utf8"), key, "rails-evidence"),
             );
             const bytes = sealPlan(
-              { ...current, facts: [{ hmac: f.hmac, evidence }] },
+              {
+                ...current,
+                facts: current.facts.map((row) =>
+                  row.hmac === f.hmac ? { hmac: row.hmac, evidence } : row,
+                ),
+              },
               key,
               "rails-evidence",
             );

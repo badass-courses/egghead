@@ -657,14 +657,13 @@ export async function runCli(
       },
       fullPayloads: railsFile !== null,
       references,
-      // A scoped Rails chain cannot validate the global census. With a filter,
-      // validate its exact candidate set below, after unchanged global discovery.
-      ...(railsFile && subjects === null
-        ? { expectedCandidateSha: railsFile.candidateSha256 }
-        : {}),
+      ...(railsFile ? { expectedCandidateSha: railsFile.candidateSha256 } : {}),
     });
     const scannedMs = monotonicNow() - began;
     const findings = findingsFor(discovery);
+    const fullHmacs = new Set([...discovery.matches.values()].map((match) => match.hmac));
+    const fullCandidateBytes =
+      JSON.stringify({ version: 2, hmacs: [...fullHmacs].toSorted() }) + "\n";
     const matches = selectSubjects(discovery.matches, subjects);
     const candidateBytes =
       JSON.stringify({
@@ -682,7 +681,7 @@ export async function runCli(
       refuse("CANDIDATE_SET_WIDENED");
     const vanished = sealed?.targets.filter((target) => !matches.has(target.id)) ?? [];
     if (!args.apply) {
-      await writeFile(`${out}.candidates.json`, candidateBytes, { mode: 0o600, flag: "wx" });
+      await writeFile(`${out}.candidates.json`, fullCandidateBytes, { mode: 0o600, flag: "wx" });
       await writeFile(`${out}.live-schema.sql`, ddl, { mode: 0o600, flag: "wx" });
     }
     if (!args["schema-file"] || !args["rails-evidence"]) {
@@ -711,12 +710,12 @@ export async function runCli(
       return 2;
     }
     if (!railsFile || !railsBytes) refuse("RAILS_EVIDENCE_PIN_REQUIRED");
-    if (railsFile.candidateSha256 !== candidateSha) refuse("RAILS_CANDIDATE_SET_MISMATCH");
+    if (railsFile.candidateSha256 !== sha(fullCandidateBytes))
+      refuse("RAILS_CANDIDATE_SET_MISMATCH");
     if (
-      subjects !== null &&
-      (railsFile.facts.length !== subjects.size ||
-        new Set(railsFile.facts.map((row) => row.hmac)).size !== subjects.size ||
-        railsFile.facts.some((row) => !subjects.has(row.hmac)))
+      railsFile.facts.length !== fullHmacs.size ||
+      new Set(railsFile.facts.map((row) => row.hmac)).size !== fullHmacs.size ||
+      railsFile.facts.some((row) => !fullHmacs.has(row.hmac))
     )
       refuse("RAILS_CANDIDATE_SET_MISMATCH");
     const rails = new Map(railsFile.facts.map((row) => [row.hmac, row.evidence]));
