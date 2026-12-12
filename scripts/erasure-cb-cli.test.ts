@@ -1079,7 +1079,11 @@ void test("subject r2 filtered guard matrix", async (t) => {
           };
           const known = f.evidence.facts[0]?.evidence;
           assert.ok(known);
-          if (mode === "authority-held") await rewriteFacts({ ...known, erasureAt: null });
+          if (mode === "authority-held")
+            await rewriteFacts({
+              ...known,
+              subscriptions: [{ createdAt: "2020-01-01T00:00:00.000Z", live: true }],
+            });
           if (mode.startsWith("preaxiom") || mode === "budget") {
             await f.db.execute("UPDATE egghead_User SET fields=? WHERE id='target'", [
               '{"legacyRailsUserId":"17"}',
@@ -1150,14 +1154,15 @@ void test("subject r2 filtered guard matrix", async (t) => {
           assert.equal(receipt.expectedDeleteCount, allowed ? 1 : 0);
           assert.equal(exit, allowed ? 0 : mode === "budget" ? 2 : 3);
           assert.equal(receipt.targets.length, mode === "max-delete" ? 3 : 1);
-          if (mode === "authority-held")
-            assert.equal(receipt.targets[0]?.group, "erasure-time-unknown");
+          if (mode === "authority-held") assert.equal(receipt.targets[0]?.group, "paid");
           const authority = z
             .object({
               holdReasons: z.record(z.string(), z.number()),
               authoritySources: z.record(z.string(), z.number()),
             })
             .parse(JSON.parse(await readFile(f.out, "utf8")));
+          if (mode === "authority-allowed" || mode === "authority-held")
+            assert.equal(authority.authoritySources["axiom-completed-deletion-start"], 1);
           if (mode === "preaxiom-held")
             assert.equal(authority.holdReasons["cb_activity:Session"], 1);
           if (mode === "preaxiom-allowed")
@@ -1195,6 +1200,8 @@ void test("subject r2 filtered guard matrix", async (t) => {
               expectedDeleteCount: receipt.expectedDeleteCount,
               groups: receipt.groups,
               blockers: receipt.targets.map((row) => row.blockers),
+              authoritySources: authority.authoritySources,
+              holdReasons: authority.holdReasons,
               sentinelApplyRefused: mode === "sentinel",
               selectedCapEnforced: mode === "max-delete",
             }),
