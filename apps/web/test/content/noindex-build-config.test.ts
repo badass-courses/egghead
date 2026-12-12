@@ -5,12 +5,23 @@ afterEach(() => {
   vi.resetModules();
 });
 
-it.each([undefined, ""])("leaves responses unchanged when EGGHEAD_NOINDEX is %j", async (value) => {
-  vi.stubEnv("EGGHEAD_NOINDEX", value);
-  vi.resetModules();
-  const { default: config } = await import("../../next.config");
-  expect(await config.headers?.()).toEqual([]);
-});
+const privateAuthHeaders = ["/api/auth/:path*", "/login"].map((source) => ({
+  source,
+  headers: [
+    { key: "Cache-Control", value: "no-store" },
+    { key: "Pragma", value: "no-cache" },
+  ],
+}));
+
+it.each([undefined, ""])(
+  "keeps auth/login no-store without noindex when EGGHEAD_NOINDEX is %j",
+  async (value) => {
+    vi.stubEnv("EGGHEAD_NOINDEX", value);
+    vi.resetModules();
+    const { default: config } = await import("../../next.config");
+    expect(await config.headers?.()).toEqual(privateAuthHeaders);
+  },
+);
 
 it("adds the robots header to every path and captures the build-time flag", async () => {
   vi.stubEnv("EGGHEAD_NOINDEX", "1");
@@ -22,6 +33,7 @@ it("adds the robots header to every path and captures the build-time flag", asyn
       source: "/:path*",
       headers: [{ key: "X-Robots-Tag", value: "noindex, nofollow" }],
     },
+    ...privateAuthHeaders,
   ]);
 });
 

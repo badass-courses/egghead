@@ -61,5 +61,22 @@ async function dispatch(request: Parameters<typeof authGet>[0], handler: typeof 
   return canary && finish ? withLoginOnlyDeferredWork(run) : run();
 }
 
-export const GET: typeof authGet = (request) => dispatch(request, authGet);
-export const POST: typeof authPost = (request) => dispatch(request, authPost);
+/** Auth.js does not set cache policy on every response. Apply it at the final
+ * wrapper boundary, including identity-free GETs, redirects and admission
+ * errors. Copy headers so even immutable redirect responses are safe; preserve
+ * the body stream, status, Location and each Set-Cookie unchanged.
+ */
+async function uncachedDispatch(request: Parameters<typeof authGet>[0], handler: typeof authGet) {
+  const response = await dispatch(request, handler);
+  const headers = new Headers(response.headers);
+  headers.set("Cache-Control", "no-store");
+  headers.set("Pragma", "no-cache");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+export const GET: typeof authGet = (request) => uncachedDispatch(request, authGet);
+export const POST: typeof authPost = (request) => uncachedDispatch(request, authPost);
