@@ -61,6 +61,7 @@ import {
   type BillingFault,
 } from "./erasure-cb-stripe";
 import { sequence } from "./erasure-cb-sequence";
+import { readCreationCensus } from "./erasure-cb-temporal";
 import {
   backupSchema,
   sourceProofSchema,
@@ -820,6 +821,14 @@ export async function runCli(
       rails,
       key,
       reviewedSubjects: new Set(exceptions?.subjects ?? []),
+      ...(subjects !== null
+        ? {
+            creationCensus: {
+              data: await readCreationCensus(db, discovery.matches, performance.now() + 10000),
+              matches: discovery.matches,
+            },
+          }
+        : {}),
     });
     const guestLedger = createGuestLedger();
     const stripeInput = {
@@ -950,7 +959,7 @@ export async function runCli(
           10000 +
           2 * (guestLedger.customerReadMs.get(candidate.id) ?? 0) +
           2 * guestLedger.maxPageMs,
-        0,
+        subjects !== null ? 10000 : 0,
       );
     const projectedApplyMs = (args.apply ? 0 : scannedMs) + remainingApplyMs;
     const availableWindowMs = args.apply

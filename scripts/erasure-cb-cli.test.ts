@@ -18,6 +18,7 @@ import {
   inspectSentinel,
   type CliDependencies,
 } from "./erasure-cb-pass";
+import { readCreationCensus } from "./erasure-cb-temporal";
 import { keyed, sha, type Row } from "./erasure-cb-model";
 import {
   inventory,
@@ -1265,6 +1266,140 @@ void test("subject r2 filtered guard matrix", async (t) => {
     },
   );
 });
+
+void test("subject creation census refuses expired budgets and missing discovered users", async () =>
+  fixture(async (f) => {
+    await subjectFixture(f);
+    const census = await discover(f.db, await inventory(f.db), key);
+    await assert.rejects(
+      readCreationCensus(f.db, census.matches, -1),
+      /TEMPORAL_CENSUS_READ_BUDGET_EXCEEDED/,
+    );
+    const complete = await readCreationCensus(f.db, census.matches, performance.now() + 10000);
+    assert.equal(complete["egghead_User"]?.length, 3);
+    assert.ok(
+      complete["egghead_User"]?.every(
+        (row) => Object.keys(row).toSorted().join(",") === "createdAt,id",
+      ),
+    );
+    await f.db.execute("DELETE FROM egghead_User WHERE id='second'");
+    await assert.rejects(
+      readCreationCensus(f.db, census.matches, performance.now() + 10000),
+      /TEMPORAL_CENSUS_INCOMPLETE/,
+    );
+  }));
+
+void test("subject filter keeps global creation clusters while reviewing only selected subjects", async () =>
+  fixture(async (f) => {
+    const scoped = await subjectFixture(f);
+    await f.db.execute("UPDATE egghead_User SET createdAt='2020-01-02 00:00:00'");
+    const before = await subjectChecksums(f, false);
+    await sequence([1, 2, 3], async (count) => {
+      const selected =
+        count === 1
+          ? [f.hmac]
+          : count === 2
+            ? [f.hmac, scoped.hmacs.find((hmac) => hmac !== f.hmac)]
+            : scoped.hmacs;
+      const bytes = JSON.stringify({ version: 1, hmacs: selected });
+      const file = path.join(f.dir, `cluster-subjects-${count}.json`),
+        out = path.join(f.dir, `cluster-${count}.json`);
+      await writeFile(file, bytes);
+      assert.equal(
+        await runCli(
+          [...f.args, "--subject-file", file, "--subject-sha", sha(bytes), "--out", out],
+          f.env,
+          { http: emptyHttp, emit: f.emit },
+        ),
+        2,
+      );
+      const result = z
+        .object({ code: z.string(), mode: z.string() })
+        .parse(JSON.parse(await readFile(out, "utf8")));
+      assert.equal(result.code, "IMPORT_SHAPED_DATES_REQUIRE_REVIEW");
+      assert.equal(result.mode, "dates-refused");
+      await assert.rejects(readFile(out + ".sealed-plan"), { code: "ENOENT" });
+    });
+    const unfiltered = path.join(f.dir, "cluster-unfiltered.json");
+    assert.equal(
+      await runCli([...f.args, "--out", unfiltered], f.env, { http: emptyHttp, emit: f.emit }),
+      2,
+    );
+    assert.ok((await readFile(unfiltered, "utf8")).includes("IMPORT_SHAPED_DATES_REQUIRE_REVIEW"));
+    const exceptions = path.join(f.dir, "cluster-reviewed.json"),
+      bytes = JSON.stringify({
+        version: 1,
+        approval: "desk-fixture-review",
+        subjects: [keyed("target", key).slice(0, 16)],
+      });
+    await writeFile(exceptions, bytes);
+    const reviewed = [
+      ...f.args,
+      ...scoped.filterArgs,
+      "--creation-exceptions",
+      exceptions,
+      "--creation-exceptions-sha",
+      sha(bytes),
+    ];
+    assert.equal(
+      await runCli([...reviewed, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
+      0,
+    );
+    const audit = await receiptData(f.out);
+    assert.equal(audit.expectedDeleteCount, 1);
+    assert.equal(audit.targets.length, 1);
+    assert.deepEqual(await subjectChecksums(f, false), before);
+    const apply = await f.applyArgs();
+    assert.equal(
+      await runCli(
+        [
+          ...apply.argv,
+          ...scoped.filterArgs,
+          "--creation-exceptions",
+          exceptions,
+          "--creation-exceptions-sha",
+          sha(bytes),
+        ],
+        f.env,
+        { http: emptyHttp, emit: f.emit },
+      ),
+      0,
+    );
+    assert.deepEqual(
+      (await queryRows(f.db, "SELECT id FROM egghead_User ORDER BY id")).map((row) => row["id"]),
+      ["clean", "second"],
+    );
+  }));
+
+void test("subject filter apply freshly catches a creation cluster formed after dry run", async () =>
+  fixture(async (f) => {
+    const scoped = await subjectFixture(f);
+    await f.db.execute(
+      "UPDATE egghead_User SET createdAt='2020-01-02 00:00:00' WHERE id IN ('target','clean')",
+    );
+    assert.equal(
+      await runCli([...f.args, ...scoped.filterArgs, "--out", f.out], f.env, {
+        http: emptyHttp,
+        emit: f.emit,
+      }),
+      0,
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_User(id,email,createdAt) VALUES ('new-peer','new-peer@example.invalid','2020-01-02 00:00:00')",
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_ErasureSuppression(hmac,source,createdAt) VALUES (?,'fixture','2023-01-01')",
+      [await suppressionHmac("new-peer@example.invalid", key)],
+    );
+    await refreshEvidence(f);
+    const before = await subjectChecksums(f, false),
+      apply = await f.applyArgs();
+    await assert.rejects(
+      runCli([...apply.argv, ...scoped.filterArgs], f.env, { http: emptyHttp, emit: f.emit }),
+      /IMPORT_SHAPED_DATES_REQUIRE_REVIEW/,
+    );
+    assert.deepEqual(await subjectChecksums(f, false), before);
+  }));
 
 void test("subject filter native unfiltered output remains the complete original three-subject plan", async () =>
   fixture(async (f) => {

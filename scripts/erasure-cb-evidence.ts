@@ -189,6 +189,7 @@ export function temporalEvidence(input: {
   rails: Map<string, RailsFacts>;
   key?: string;
   reviewedSubjects?: ReadonlySet<string>;
+  creationCensus?: { data: Snapshot; matches: Map<string, Match> };
 }) {
   const tombstones: (number | null)[] = [],
     users: (number | null)[] = [],
@@ -217,7 +218,15 @@ export function temporalEvidence(input: {
     compare(u, t, userVsTombstone);
     compare(t, e, tombstoneVsErasure);
   }
-  const importClusters = { tombstones: clusters(tombstones), users: clusters(users) };
+  const census = input.creationCensus;
+  const creationTimes = census
+    ? [...census.matches]
+        .filter(([, match]) => !clockless(match.hmac))
+        .map(([id]) =>
+          date(census.data["egghead_User"]?.find((row) => row["id"] === id)?.["createdAt"]),
+        )
+    : users;
+  const importClusters = { tombstones: clusters(tombstones), users: clusters(creationTimes) };
   const codes: string[] = [];
   // Unknown erasure times are an explicitly held fourth group, never a fallback date.
   if (
@@ -228,21 +237,24 @@ export function temporalEvidence(input: {
     })
   )
     codes.push("SOURCE_DATE_MISSING");
-  const unreviewedCreationClusters = importClusters.users.filter(
-    (cluster) =>
-      !input.key ||
-      [...input.matches]
-        .filter(
-          ([id, match]) =>
-            !clockless(match.hmac) &&
-            Math.floor(
-              (date(input.data["egghead_User"]?.find((row) => row["id"] === id)?.["createdAt"]) ??
-                -Infinity) / 1000,
-            ) *
-              1000 ===
-              cluster.timestamp,
-        )
-        .some(([id]) => !input.reviewedSubjects?.has(keyed(id, input.key ?? "").slice(0, 16))),
+  const unreviewedCreationClusters = importClusters.users.filter((cluster) =>
+    [...input.matches]
+      .filter(
+        ([id, match]) =>
+          !clockless(match.hmac) &&
+          Math.floor(
+            (date(
+              (census?.data ?? input.data)["egghead_User"]?.find((row) => row["id"] === id)?.[
+                "createdAt"
+              ],
+            ) ?? -Infinity) / 1000,
+          ) *
+            1000 ===
+            cluster.timestamp,
+      )
+      .some(
+        ([id]) => !input.key || !input.reviewedSubjects?.has(keyed(id, input.key).slice(0, 16)),
+      ),
   );
   if (unreviewedCreationClusters.length) codes.push("IMPORT_SHAPED_DATES_REQUIRE_REVIEW");
   const warnings: string[] = [];

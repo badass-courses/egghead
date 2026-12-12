@@ -10,7 +10,8 @@ import {
   assertSubjectPin,
   readPinnedSubjects,
 } from "./erasure-cb-subjects";
-import type { Match } from "./erasure-cb-model";
+import { keyed, type Match } from "./erasure-cb-model";
+import { temporalEvidence } from "./erasure-cb-evidence";
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const a = "a".repeat(64),
   b = "b".repeat(64),
@@ -79,6 +80,39 @@ void test("subject selection keeps all own-login identities and never mutates gl
   assert.deepEqual([...matches], before);
   assert.throws(() => selectSubjects(matches, new Set([a, c])), /SUBJECT_NOT_CANDIDATE/);
 });
+void test("subject temporal cluster count is global but review membership is selected", () => {
+  const all = new Map<string, Match>(
+    ["a", "b", "c", "outside"].map((id) => [id, { hmac: a, rawEmails: [] }]),
+  );
+  const rows = ["a", "b", "c"].map((id) => ({ id, createdAt: "2020-01-01T00:00:00.000Z" }));
+  const data = {
+    egghead_User: [...rows, { id: "outside", createdAt: "2020-01-02T00:00:00.000Z" }],
+  };
+  const key = "synthetic-cluster-key";
+  const selected = selectSubjects(
+    new Map([...all].map(([id, match]) => [id, { ...match, hmac: id === "a" ? a : b }])),
+    new Set([a]),
+  );
+  const base = {
+    data,
+    matches: selected,
+    rails: new Map(),
+    key,
+    creationCensus: { data, matches: all },
+  };
+  assert.ok(temporalEvidence(base).codes.includes("IMPORT_SHAPED_DATES_REQUIRE_REVIEW"));
+  assert.deepEqual(
+    temporalEvidence({ ...base, reviewedSubjects: new Set([keyed("a", key).slice(0, 16)]) }).codes,
+    [],
+  );
+  assert.deepEqual(
+    temporalEvidence({ ...base, matches: new Map([...all].filter(([id]) => id === "outside")) })
+      .codes,
+    [],
+  );
+  assert.equal(temporalEvidence(base).importClusters.users[0]?.count, 3);
+});
+
 void test("subject pin cannot be dropped, added or changed across args, receipt and sealed plan", () => {
   assert.doesNotThrow(() =>
     assertSubjectPin({ actual: undefined, receipt: undefined, sealed: undefined }),
