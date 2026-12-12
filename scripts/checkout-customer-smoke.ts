@@ -57,6 +57,7 @@ assert.equal(created, 1);
 assert.deepEqual(createdMetadata, [
   {
     userId: user.id,
+    site: "egghead.io",
     egghead_owner: "cb",
     egghead_owner_timeline: "cb@0",
     egghead_owner_generation: "1",
@@ -102,6 +103,8 @@ assert.equal(
   "accepted",
   "handed over before now",
 );
+customer = { ...customer, metadata: { ...bornMetadata, site: "another-property" } };
+await assert.rejects(getCheckoutCustomer(input));
 customer = { ...customer, metadata: bornMetadata };
 customer.metadata = { ...customer.metadata, userId: "another-user" };
 await assert.rejects(getCheckoutCustomer(input));

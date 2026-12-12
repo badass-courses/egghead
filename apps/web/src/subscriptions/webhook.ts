@@ -25,9 +25,59 @@ import {
 import { recordDeletedCustomer } from "./deleted-customers";
 import { decideEventOwnership, type RoutedEvent } from "./ownership-seam";
 import { membershipWritesAllowed } from "./write-policy";
+import { loadTenantStripeSubscription, deletedCustomerBelongsToEgghead } from "./stripe-billing";
+import { SubscriptionDataError, subscriptionTransportFailure } from "./alerts";
+import { reportCheckoutFailure } from "./checkout-receipts";
+import { hasEggheadCustomerRecord } from "./customer-records";
 
 function objectField(value: unknown, key: string): unknown {
   return typeof value === "object" && value !== null ? Reflect.get(value, key) : undefined;
+}
+
+/** Recognized workshop/non-subscription payloads never enter tenant parsing. */
+export function knownWorkshopEvent(event: unknown) {
+  const object = objectField(objectField(event, "data"), "object");
+  const type = objectField(event, "type");
+  if (typeof type !== "string") return false;
+  if (
+    (type.startsWith("checkout.") || type.startsWith("charge.") || type.startsWith("invoice.")) &&
+    typeof objectField(objectField(object, "metadata"), "workshopId") === "string"
+  )
+    return true;
+  if (
+    type.startsWith("checkout.session.") &&
+    ["payment", "setup"].includes(String(objectField(object, "mode")))
+  )
+    return true;
+  if (type.startsWith("charge.") && objectField(object, "invoice") === null) return true;
+  return (
+    type.startsWith("invoice.") &&
+    objectField(object, "subscription") === null &&
+    !objectField(objectField(objectField(object, "parent"), "subscription_details"), "subscription")
+  );
+}
+
+export async function subscriptionFailureResponse(
+  error: unknown,
+  event: unknown,
+  source: string,
+): Promise<Response> {
+  const result = subscriptionTransportFailure(error);
+  reportSubscriptionAlert(
+    result.retry ? "transient-subscription-failure" : "permanent-subscription-failure",
+    { source, reason: result.reason },
+  );
+  if (result.retry) return Response.json({ received: false }, { status: 503 });
+  try {
+    await reportCheckoutFailure(event, result.reason);
+  } catch (receiptError) {
+    if (subscriptionTransportFailure(receiptError).retry)
+      return Response.json({ received: false }, { status: 503 });
+    reportSubscriptionAlert("checkout-alarm-record-failed", {
+      reason: subscriptionTransportFailure(receiptError).reason,
+    });
+  }
+  return Response.json({ received: true, skipped: result.reason });
 }
 
 /**
@@ -103,6 +153,56 @@ export async function dispatchBillingSignal(
     },
   });
   return "dispatched" as const;
+}
+
+/** Before forwarding to CourseBuilder (which itself records events), classify the
+ * subscription using fresh Stripe reads. No other property's subscription gets
+ * an event row, checkout row, or native entitlement from this endpoint.
+ */
+export async function checkSubscriptionEventTenant(
+  verified: unknown,
+  boundary: {
+    resolve: (event: unknown) => Promise<ResolvedBillingSignal>;
+    load: (subscriptionId: string) => Promise<unknown>;
+  },
+) {
+  const type = objectField(verified, "type");
+  if (
+    typeof type !== "string" ||
+    (!type.startsWith("customer.subscription.") &&
+      type !== "checkout.session.completed" &&
+      !isBillingSignal(verified))
+  )
+    return "not-subscription" as const;
+  if (knownWorkshopEvent(verified)) return "not-subscription" as const;
+  const event = z
+    .object({
+      type: z.string(),
+      data: z.object({ object: z.object({ id: z.string() }).passthrough() }),
+    })
+    .parse(verified);
+  let subscriptionId: string | null = null;
+  if (event.type.startsWith("customer.subscription.")) subscriptionId = event.data.object.id;
+  else if (
+    event.type === "checkout.session.completed" &&
+    event.data.object["mode"] === "subscription"
+  ) {
+    if (event.data.object["subscription"] == null) return "missing-subscription" as const;
+    const ref = z
+      .union([z.string().min(1), z.object({ id: z.string().min(1) })])
+      .parse(event.data.object["subscription"]);
+    subscriptionId = typeof ref === "string" ? ref : ref.id;
+  } else if (isBillingSignal(verified))
+    subscriptionId = (await boundary.resolve(verified)).stripeSubscriptionId;
+  if (subscriptionId === null) return "not-subscription" as const;
+  try {
+    await boundary.load(subscriptionId);
+    return "egghead" as const;
+  } catch (error) {
+    if (error instanceof SubscriptionDataError && error.code === "not-egghead")
+      return "not-egghead" as const;
+    throw error;
+  }
 }
 
 /** The configured Stripe client's invoice and charge readers, found by shape. */
@@ -248,6 +348,45 @@ export async function handleSubscriptionDeletion(
     return null;
   }
   const stripeEventId = z.object({ id: z.string() }).safeParse(verified).data?.id;
+  let resolvedSignal: ResolvedBillingSignal | undefined;
+  // The runtime block still wins; never allocate tenant clients for blocked membership writes.
+  if (membershipWritesAllowed()) {
+    const provider = getStripeProvider();
+    if (!provider) return Response.json({ received: false }, { status: 503 });
+    try {
+      if (knownWorkshopEvent(verified)) return null;
+      if (isBillingSignal(verified)) {
+        resolvedSignal = await resolveBillingSignal(
+          verified,
+          billingSignalStripe(objectField(provider.options.paymentsAdapter, "stripe")),
+        );
+        if (resolvedSignal.stripeSubscriptionId === null) return null;
+      }
+      if (isCustomerDeletion(verified)) {
+        const deletion = customerDeletedEventSchema.parse(verified).data.object;
+        if (
+          !(await hasEggheadCustomerRecord(deletion.id)) &&
+          !(await deletedCustomerBelongsToEgghead(provider, deletion.id, deletion.metadata ?? {}))
+        )
+          return Response.json({ received: true, skipped: "not-egghead" });
+      }
+      const tenant = await checkSubscriptionEventTenant(verified, {
+        resolve: async (event) =>
+          resolvedSignal ??
+          resolveBillingSignal(
+            event,
+            billingSignalStripe(objectField(provider.options.paymentsAdapter, "stripe")),
+          ),
+        load: (id) => loadTenantStripeSubscription(provider, id),
+      });
+      if (tenant === "not-egghead" || tenant === "missing-subscription") {
+        if (tenant === "missing-subscription") await reportCheckoutFailure(verified, tenant);
+        return Response.json({ received: true, skipped: tenant });
+      }
+    } catch (error) {
+      return subscriptionFailureResponse(error, verified, "tenant");
+    }
+  }
   if (isCustomerDeletion(verified))
     return forwardThen(forward, async () => {
       // Recording the marker is a membership write. Where writes are blocked, CB
@@ -268,7 +407,7 @@ export async function handleSubscriptionDeletion(
           errorName: safeErrorSummary(error).name,
           errorCode: safeErrorSummary(error).code,
         });
-        return Response.json({ received: false }, { status: 503 });
+        return subscriptionFailureResponse(error, verified, "customer-deletion");
       }
     });
   if (isBillingSignal(verified))
@@ -281,7 +420,8 @@ export async function handleSubscriptionDeletion(
       const stripe = objectField(getStripeProvider()?.options.paymentsAdapter, "stripe");
       try {
         await dispatchBillingSignal(verified, {
-          resolve: (event) => resolveBillingSignal(event, billingSignalStripe(stripe)),
+          resolve: async (event) =>
+            resolvedSignal ?? resolveBillingSignal(event, billingSignalStripe(stripe)),
           route: (signal) =>
             decideEventOwnership({
               eventId: signal.eventId,
@@ -297,7 +437,7 @@ export async function handleSubscriptionDeletion(
           errorName: safeErrorSummary(error).name,
           errorCode: safeErrorSummary(error).code,
         });
-        return Response.json({ received: false }, { status: 503 });
+        return subscriptionFailureResponse(error, verified, "billing-signal");
       }
     });
   if (!isSubscriptionDeletion(verified)) return null;
@@ -333,7 +473,7 @@ export async function handleSubscriptionDeletion(
       errorName: safeErrorSummary(error).name,
       errorCode: safeErrorSummary(error).code,
     });
-    return Response.json({ received: false }, { status: 503 });
+    return subscriptionFailureResponse(error, verified, "ownership");
   }
   if (outcome === "not-owner") return Response.json({ received: true, skipped: "not-owner" });
   return outcome === "dispatched" ? Response.json({ received: true }) : null;

@@ -11,9 +11,17 @@
 // It deletes nothing.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { test } from "node:test";
+import { test, mock } from "node:test";
+import { drizzle } from "drizzle-orm/mysql2";
+import { sql as checkoutSql } from "drizzle-orm";
+import * as checkoutSchema from "../apps/web/src/db/schema";
+import { readFileSync } from "node:fs";
+import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
+import { CourseBuilder } from "@coursebuilder/server/http";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
+import type { StepRun } from "../apps/web/src/inngest/subscription-billing";
+import { completedSubscriptionCheckout as completedCheckout } from "./subscription-checkout-fixture";
 
 const rawUrl = process.env["SUBSCRIPTION_MYSQL_URL"];
 if (!rawUrl)
@@ -42,24 +50,32 @@ type SubscriptionSnapshot = z.infer<typeof lifecycle.subscriptionSnapshotSchema>
 const NOW = Date.parse("2026-11-18T12:00:00.000Z");
 const PERIOD_END = NOW / 1000 + 30 * 24 * 3600;
 const rowsSchema = z.array(z.record(z.string(), z.unknown()));
-// Every row this run writes carries RUN, so reruns never collide or clean up.
+// Each synthetic buyer and subscription carries RUN. Reuse the fixture catalog.
 const RUN = `it${Date.now().toString(36)}`;
 
 function prepareDatabase() {
   const webDir = fileURLToPath(new URL("../apps/web", import.meta.url));
-  const push = spawnSync("pnpm", ["exec", "drizzle-kit", "push"], {
-    cwd: webDir,
-    env: { ...process.env, DATABASE_URL: rawUrl },
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-    timeout: 120_000,
-  });
+  const push = spawnSync(
+    "pnpm",
+    ["exec", "drizzle-kit", "push", "--config=test/subscription-drizzle.config.ts"],
+    {
+      cwd: webDir,
+      env: { ...process.env, DATABASE_URL: rawUrl },
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 120_000,
+    },
+  );
   if (push.status !== 0) throw new Error(`drizzle-kit push failed:\n${push.stdout}${push.stderr}`);
 }
 
 prepareDatabase();
 const pool = localDocker.getEggheadMysqlPool();
 const database = getEggheadDatabase();
+await pool.query(
+  "INSERT IGNORE INTO egghead_MerchantAccount (id, label, identifier, status) VALUES ('it-account', 'stripe', 'it-stripe', 1)",
+);
+process.env["STRIPE_WEBHOOK_SECRET"] = "synthetic-webhook-secret";
 // The marker seam reads Stripe; these tests own every seeded subscription and
 // prove the seam's call shape separately below.
 const store = createSubscriptionStore(
@@ -86,6 +102,7 @@ type Seeded = { subscriptionId: string; stripeSubscriptionId: string; organizati
 async function seed(input: {
   seats: number;
   assigned: string[];
+  insertSubscription?: boolean;
   kind?: "individual" | "team";
   status?: SubscriptionState["status"];
   organizationId?: string;
@@ -119,21 +136,22 @@ async function seed(input: {
     revision: null,
     reduction: null,
   };
-  await pool.query(
-    `INSERT INTO egghead_Subscription (id, organizationId, productId, merchantSubscriptionId, status, fields) VALUES (?, ?, 'it-product', ?, ?, ?)`,
-    [
-      ids.subscriptionId,
-      ids.organizationId,
-      `merchant-subscription-${n}`,
-      state.status,
-      JSON.stringify({
-        ownerId,
-        seats: state.seats,
-        membershipKind: state.kind,
-        membershipState: state,
-      }),
-    ],
-  );
+  if (input.insertSubscription !== false)
+    await pool.query(
+      `INSERT INTO egghead_Subscription (id, organizationId, productId, merchantSubscriptionId, status, fields) VALUES (?, ?, 'it-product', ?, ?, ?)`,
+      [
+        ids.subscriptionId,
+        ids.organizationId,
+        `merchant-subscription-${n}`,
+        state.status,
+        JSON.stringify({
+          ownerId,
+          seats: state.seats,
+          membershipKind: state.kind,
+          membershipState: state,
+        }),
+      ],
+    );
   return ids;
 }
 
@@ -1197,4 +1215,1037 @@ await test("query plans for the four read paths: the shipped join indexes remove
   }
 });
 
+await test("native checkout event matrix keeps buyer seat and imported grant separate on real MySQL", async () => {
+  const { initialCheckoutState } = await import("../apps/web/src/subscriptions/checkout-state");
+  await Promise.all(
+    [
+      "checkout.session.completed",
+      "customer.subscription.created",
+      "customer.subscription.updated",
+      "customer.subscription.deleted",
+      "invoice.paid",
+      "invoice.payment_succeeded",
+    ].map(async (type) => {
+      const userId = `buyer-${RUN}-${type}`;
+      const seeded = await seed({ seats: 5, assigned: [userId] });
+      const observation = billing(seeded, {
+        seats: 5,
+        status: type === "customer.subscription.deleted" ? "canceled" : "active",
+        event: {
+          id: `evt-${RUN}-${type}`,
+          createdAt: 100,
+          observedAt: NOW,
+          kind:
+            type === "checkout.session.completed"
+              ? "checkout"
+              : type === "customer.subscription.deleted"
+                ? "subscription_deleted"
+                : "subscription_update",
+        },
+      });
+      const initial = initialCheckoutState(userId, observation, NOW - 1000);
+      await pool.query("UPDATE egghead_Subscription SET fields = ? WHERE id = ?", [
+        JSON.stringify({ membershipState: initial }),
+        seeded.subscriptionId,
+      ]);
+      const importedId = `imported-${seeded.subscriptionId}`;
+      await pool.query(
+        "INSERT INTO egghead_Entitlement (id, entitlementType, userId, sourceType, sourceId, expiresAt) VALUES (?, 'egghead_all_access_subscription', ?, 'rails_account_subscription', '7', FROM_UNIXTIME(?))",
+        [importedId, userId, PERIOD_END - 100],
+      );
+      assert.equal((await reconcileAs(observation)).status, "applied");
+      assert.deepEqual(
+        await activeGrantUsers(seeded),
+        type === "customer.subscription.deleted" ? [] : [userId],
+      );
+      const state = await storedState(seeded);
+      assert.equal(state.assignments.length, 1);
+      assert.equal(
+        lifecycle.subscriptionAvailableSeats(state, NOW),
+        type === "customer.subscription.deleted" ? 0 : 4,
+      );
+      assert.equal((await reconcileAs(observation)).status, "unchanged");
+      assert.equal(
+        (
+          await reconcileAs({
+            ...observation,
+            event: { ...observation.event, id: `older-${RUN}-${type}`, observedAt: NOW - 1 },
+          })
+        ).status,
+        "unchanged",
+      );
+      const [imported] = await rows(
+        "SELECT UNIX_TIMESTAMP(expiresAt) AS expiry, deletedAt FROM egghead_Entitlement WHERE id = ?",
+        [importedId],
+      );
+      assert.equal(Number(imported?.["expiry"]), PERIOD_END - 100);
+      assert.equal(imported?.["deletedAt"], null);
+    }),
+  );
+});
+
+const { persistCheckoutSubscription } = await import("../apps/web/src/subscriptions/checkout-row");
+const merchantIdFor = (seeded: Seeded) =>
+  seeded.stripeSubscriptionId.replace(/^sub_/, "merchant-subscription-");
+const persist = (seeded: Seeded, snapshot: SubscriptionSnapshot, buyerId: string) =>
+  persistCheckoutSubscription(
+    {
+      merchantSubscriptionId: merchantIdFor(seeded),
+      organizationId: seeded.organizationId,
+      productId: "it-product",
+      buyerId,
+      snapshot,
+    },
+    database,
+  );
+
+await test("real checkout INSERT: all statuses, 71-character id, retry, concurrent commit and legacy merchant collision", async () => {
+  const [column] = await rows(
+    "SELECT CHARACTER_MAXIMUM_LENGTH AS width FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'egghead_Subscription' AND COLUMN_NAME = 'id'",
+  );
+  assert.equal(Number(column?.["width"]), 191);
+  await Promise.all(
+    lifecycle.subscriptionSnapshotSchema.shape.status.options.map(async (status) => {
+      const buyerId = `buyer-${RUN}-${status}`;
+      const seeded = await seed({ seats: 5, assigned: [], insertSubscription: false });
+      const observation = billing(seeded, {
+        status,
+        seats: 5,
+        event: { id: `evt-${RUN}-${status}`, createdAt: 100, kind: "checkout" },
+      });
+      const [first, concurrent] = await Promise.all([
+        persist(seeded, observation, buyerId),
+        persist(seeded, observation, buyerId),
+      ]);
+      seeded.subscriptionId = first.id;
+      assert.equal(first.id.length, 71);
+      assert.equal(concurrent.id, first.id);
+      assert.equal(first.status, status);
+      const initial = await storedState(seeded);
+      assert.deepEqual(
+        initial.assignments.map((assignment) => assignment.userId),
+        [buyerId],
+      );
+      // A committed INSERT whose memoized reply was lost must load the original
+      // row, not reset its roster or replace its state with a later retry's input.
+      const retried = await persist(seeded, { ...observation, seats: 9 }, "different-retry-buyer");
+      assert.equal(retried.id, first.id);
+      assert.deepEqual(await storedState(seeded), initial);
+      const [count] = await rows(
+        "SELECT COUNT(*) AS total FROM egghead_Subscription WHERE merchantSubscriptionId = ?",
+        [merchantIdFor(seeded)],
+      );
+      assert.equal(Number(count?.["total"]), 1);
+    }),
+  );
+  const legacy = await seed({ seats: 5, assigned: [`legacy-${RUN}`] });
+  const before = await storedState(legacy);
+  const found = await persist(
+    legacy,
+    billing(legacy, { seats: 5, event: { id: `evt-legacy-${RUN}`, createdAt: 100 } }),
+    "new-buyer",
+  );
+  assert.equal(
+    found.id,
+    legacy.subscriptionId,
+    "merchant collision returns the persisted legacy id, never a fabricated deterministic id",
+  );
+  assert.deepEqual(
+    await storedState(legacy),
+    before,
+    "in-flight old rows are never silently reseated",
+  );
+});
+
+await test("ambiguous existing subscriptions cannot be adopted as a new buyer's checkout", async () => {
+  const buyer = `original-owner-${RUN}`;
+  const seeded = await seed({ seats: 1, assigned: [buyer] });
+  const before = await storedState(seeded);
+  await pool.query(
+    `INSERT INTO egghead_Subscription (id, organizationId, productId, merchantSubscriptionId, status, fields)
+     SELECT ?, organizationId, productId, merchantSubscriptionId, status, fields
+     FROM egghead_Subscription WHERE id = ?`,
+    [`duplicate-${seeded.subscriptionId}`, seeded.subscriptionId],
+  );
+  const snapshot = billing(seeded, {
+    event: { id: `evt-ambiguous-${RUN}`, kind: "checkout", createdAt: 100 },
+  });
+  await assert.rejects(persist(seeded, snapshot, buyer), {
+    code: "subscription-identity-collision",
+  });
+  assert.deepEqual(await storedState(seeded), before);
+});
+
+await test("real checkout INSERT: one-seat individual owns exactly one native grant", async () => {
+  const buyerId = `individual-${RUN}`;
+  const seeded = await seed({ seats: 1, assigned: [], insertSubscription: false });
+  const snapshot = billing(seeded, {
+    event: { id: `evt-individual-${RUN}`, createdAt: 100, kind: "checkout" },
+  });
+  seeded.subscriptionId = (await persist(seeded, snapshot, buyerId)).id;
+  assert.equal((await reconcileAs(snapshot)).status, "applied");
+  assert.deepEqual(await activeGrantUsers(seeded), [buyerId]);
+  const state = await storedState(seeded);
+  assert.equal(state.kind, "individual");
+  assert.equal(state.assignments.length, 1);
+  assert.deepEqual(await membershipUsers(seeded), [buyerId]);
+  assert.equal(lifecycle.subscriptionAvailableSeats(state, NOW), 0);
+});
+
+const run: StepRun = async (_name, work) => JSON.parse(JSON.stringify(await work()));
+
+await test("each required event enters its real handler and real MySQL native projection", async () => {
+  const { handleCheckoutSessionCompleted } =
+    await import("../apps/web/src/inngest/stripe-subscription");
+  const { handleSubscriptionBillingEvent } =
+    await import("../apps/web/src/inngest/subscription-billing");
+  const { BILLING_SIGNAL_EVENT, SUBSCRIPTION_DELETED_EVENT } =
+    await import("../apps/web/src/subscriptions/webhook-contract");
+  await Promise.all(
+    [
+      "checkout.session.completed",
+      "customer.subscription.created",
+      "customer.subscription.updated",
+      "customer.subscription.deleted",
+      "invoice.paid",
+      "invoice.payment_succeeded",
+      "invoice.payment_failed",
+    ].map(async (type) => {
+      const buyerId = `handler-${RUN}-${type}`;
+      const seeded = await seed({ seats: 5, assigned: [], insertSubscription: false });
+      const snapshot = billing(seeded, {
+        seats: 5,
+        status: type.endsWith(".deleted")
+          ? "canceled"
+          : type === "invoice.payment_failed"
+            ? "past_due"
+            : "active",
+        event: {
+          id: `evt-handler-${RUN}-${type}`,
+          createdAt: 100,
+          kind:
+            type === "checkout.session.completed"
+              ? "checkout"
+              : type.endsWith(".deleted")
+                ? "subscription_deleted"
+                : "subscription_update",
+        },
+      });
+      // Non-checkout signals race an already committed checkout row.
+      if (type !== "checkout.session.completed")
+        seeded.subscriptionId = (await persist(seeded, snapshot, buyerId)).id;
+      const routed = {
+        stamp: {
+          eventId: snapshot.event.id,
+          owner: "cb",
+          basis: "customer_timeline",
+          markerGeneration: 1,
+          decidedAt: 1,
+        },
+        eventCreated: 100,
+        stripeCustomerId: customerFor(seeded.stripeSubscriptionId),
+      } as const;
+      const importedId = `handler-imported-${RUN}-${type}`;
+      await pool.query(
+        "INSERT INTO egghead_Entitlement (id, entitlementType, userId, sourceType, sourceId, expiresAt) VALUES (?, 'egghead_all_access_subscription', ?, 'rails_account_subscription', '7', FROM_UNIXTIME(?))",
+        [importedId, buyerId, PERIOD_END - 100],
+      );
+      if (type === "checkout.session.completed") {
+        let announced = 0;
+        const outcome = await handleCheckoutSessionCompleted(
+          {
+            ...completedCheckout,
+            id: snapshot.event.id,
+            data: {
+              object: {
+                ...completedCheckout.data.object,
+                customer: customerFor(seeded.stripeSubscriptionId),
+                subscription: seeded.stripeSubscriptionId,
+              },
+            },
+          },
+          run,
+          {
+            writesAllowed: () => true,
+            routeEvent: async () => routed,
+            loadSnapshot: async () => snapshot,
+            createRows: async (_session, observation) => {
+              seeded.subscriptionId = (await persist(seeded, observation, buyerId)).id;
+              return { subscriptionId: seeded.subscriptionId, userId: buyerId };
+            },
+            announce: async () => {
+              announced++;
+              return "announced";
+            },
+            reconcile: reconcileAs,
+          },
+        );
+        assert.equal(outcome?.status, "active");
+        assert.equal(announced, 1);
+      } else {
+        const signal =
+          type !== "customer.subscription.updated" && type !== "customer.subscription.deleted";
+        const outcome = await handleSubscriptionBillingEvent(
+          {
+            name: signal
+              ? BILLING_SIGNAL_EVENT
+              : type.endsWith(".deleted")
+                ? SUBSCRIPTION_DELETED_EVENT
+                : "stripe/customer-subscription-updated",
+            data: {
+              stripeEvent: {
+                id: snapshot.event.id,
+                created: 100,
+                data: {
+                  object: {
+                    id: seeded.stripeSubscriptionId,
+                    customer: customerFor(seeded.stripeSubscriptionId),
+                  },
+                },
+              },
+              routing: routed,
+              ...(signal ? { signal: { type } } : {}),
+            },
+          },
+          run,
+          {
+            writesAllowed: () => true,
+            routeEvent: async () => routed,
+            loadSnapshot: async () => snapshot,
+            reconcile: reconcileAs,
+          },
+        );
+        assert.equal(outcome.status, "applied", type);
+      }
+      assert.deepEqual(
+        await activeGrantUsers(seeded),
+        type.endsWith(".deleted") ? [] : [buyerId],
+        type,
+      );
+      const [imported] = await rows(
+        "SELECT UNIX_TIMESTAMP(expiresAt) AS expiry, deletedAt FROM egghead_Entitlement WHERE id = ?",
+        [importedId],
+      );
+      assert.equal(Number(imported?.["expiry"]), PERIOD_END - 100);
+      assert.equal(imported?.["deletedAt"], null);
+      assert.equal((await reconcileAs(snapshot)).status, "unchanged");
+    }),
+  );
+});
+
+function deferredCheckoutStep() {
+  let resolve: (() => void) | undefined;
+  const promise = new Promise<void>((ready) => {
+    resolve = ready;
+  });
+  return {
+    promise,
+    resolve: () => {
+      if (!resolve) throw new Error("Test gate is not initialized");
+      resolve();
+    },
+  };
+}
+
+async function observeLockWait(threadId: number, deadline = Date.now() + 3000): Promise<void> {
+  const [row] = await rows(
+    "SELECT COUNT(*) AS n FROM performance_schema.data_lock_waits w JOIN performance_schema.threads t ON t.THREAD_ID = w.REQUESTING_THREAD_ID WHERE t.PROCESSLIST_ID = ?",
+    [threadId],
+  );
+  if (Number(row?.["n"]) > 0) return;
+  if (Date.now() >= deadline) throw new Error("Expected a real pooled-connection lock wait");
+  await new Promise<void>((resolve) => setTimeout(resolve, 10));
+  return observeLockWait(threadId, deadline);
+}
+
+await test("checkout FOR UPDATE is contended by two distinct pooled connections without identity collision", async () => {
+  const seeded = await seed({ seats: 5, assigned: [], insertSubscription: false });
+  const snapshot = billing(seeded, { seats: 5, event: { id: `evt-lock-${RUN}`, createdAt: 100 } });
+  const input = {
+    merchantSubscriptionId: merchantIdFor(seeded),
+    organizationId: seeded.organizationId,
+    productId: "it-product",
+    buyerId: `pooled-${RUN}`,
+    snapshot,
+  };
+  const [a, b] = await Promise.all([pool.getConnection(), pool.getConnection()]);
+  assert.notEqual(a.threadId, b.threadId);
+  const firstDb = drizzle(a, { schema: checkoutSchema, mode: "default" });
+  const secondDb = drizzle(b, { schema: checkoutSchema, mode: "default" });
+  const held = deferredCheckoutStep();
+  const release = deferredCheckoutStep();
+  const first = firstDb.transaction(async (tx) => {
+    await tx.execute(
+      checkoutSql`SELECT id FROM egghead_MerchantSubscription WHERE id = ${input.merchantSubscriptionId} FOR UPDATE`,
+    );
+    held.resolve();
+    await release.promise;
+    return persistCheckoutSubscription(input, { transaction: (work) => work(tx) });
+  });
+  const second = held.promise.then(() => persistCheckoutSubscription(input, secondDb));
+  try {
+    await held.promise;
+    await observeLockWait(b.threadId);
+    release.resolve();
+    const results = await Promise.all([first, second]);
+    assert.equal(results[0].id, results[1].id);
+    const [count] = await rows(
+      "SELECT COUNT(*) AS n FROM egghead_Subscription WHERE merchantSubscriptionId = ?",
+      [input.merchantSubscriptionId],
+    );
+    assert.equal(Number(count?.["n"]), 1);
+  } finally {
+    release.resolve();
+    await Promise.allSettled([first, second]);
+    a.release();
+    b.release();
+  }
+});
+
+await test("durable trial/paid alarm claims survive duplicate sessions and later collision signals acknowledge", async () => {
+  const { claimCheckoutReceipt, reportCheckoutFailure, hasCheckoutReceipt } =
+    await import("../apps/web/src/subscriptions/checkout-receipts");
+  const { defaultSubscriptionBillingDeps, handleSubscriptionBillingEvent } =
+    await import("../apps/web/src/inngest/subscription-billing");
+  const { handleCheckoutSessionCompleted } =
+    await import("../apps/web/src/inngest/stripe-subscription");
+  const first = await seed({ seats: 5, assigned: [], insertSubscription: false });
+  const snapshot = billing(first, {
+    seats: 5,
+    event: { id: `evt-collision-${RUN}`, createdAt: 100, kind: "checkout" },
+  });
+  await persist(first, snapshot, `first-${RUN}`);
+  const second = await seed({ seats: 5, assigned: [], insertSubscription: false });
+  const event = {
+    ...completedCheckout,
+    id: snapshot.event.id,
+    data: {
+      object: {
+        ...completedCheckout.data.object,
+        id: `cs-collision-${RUN}`,
+        customer: customerFor(first.stripeSubscriptionId),
+        subscription: snapshot.stripeSubscriptionId,
+        payment_status: "no_payment_required",
+      },
+    },
+  };
+  const routing = {
+    stamp: {
+      eventId: snapshot.event.id,
+      owner: "cb",
+      basis: "customer_timeline",
+      markerGeneration: 1,
+      decidedAt: 1,
+    },
+    eventCreated: 100,
+    stripeCustomerId: customerFor(first.stripeSubscriptionId),
+  } as const;
+  const alarms = mock.method(console, "error", () => {});
+  try {
+    const outcome = await handleCheckoutSessionCompleted(event, run, {
+      writesAllowed: () => true,
+      announce: async () => assert.fail("A collision cannot announce"),
+      routeEvent: async () => routing,
+      loadSnapshot: async () => snapshot,
+      createRows: async () => {
+        await persist(second, snapshot, `second-${RUN}`);
+        throw new Error("Collision was not detected");
+      },
+      reconcile: reconcileAs,
+    });
+    assert.equal(outcome?.status, "skipped");
+    assert.equal(
+      await hasCheckoutReceipt("identity-collision", snapshot.stripeSubscriptionId),
+      true,
+    );
+    await reportCheckoutFailure(event, "duplicate");
+    assert.equal(
+      alarms.mock.calls.filter((call) =>
+        String(call.arguments[0]).includes("alert=paid-checkout-without-access"),
+      ).length,
+      1,
+    );
+    assert.equal(await claimCheckoutReceipt("access-alarm", event.data.object.id, "repeat"), false);
+    const later = await handleSubscriptionBillingEvent(
+      {
+        name: "egghead/stripe-billing-signal",
+        data: {
+          stripeEvent: {
+            id: `evt-later-${RUN}`,
+            created: 100,
+            data: { object: { id: snapshot.stripeSubscriptionId } },
+          },
+          routing,
+          signal: { type: "invoice.paid" },
+        },
+      },
+      run,
+      {
+        ...defaultSubscriptionBillingDeps,
+        writesAllowed: () => true,
+        loadSnapshot: async () => ({
+          ...snapshot,
+          checkoutCreatedAt: Math.floor(Date.now() / 1000),
+        }),
+      },
+    );
+    assert.deepEqual(later, { status: "skipped", reason: "subscription-identity-collision" });
+  } finally {
+    alarms.mock.restore();
+  }
+});
+
+// The deployed schema export intentionally excludes this manual table. Use
+// the existing test fixture DDL only inside the guarded, disposable *_test DB.
+const suppressionDDL = readFileSync(
+  new URL("sql/erasure-suppression.sql", import.meta.url),
+  "utf8",
+);
+await pool.query(suppressionDDL.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "));
+process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] = "synthetic-membership-fixture-key";
+process.env["EGGHEAD_LOCAL_MEMBERSHIP"] = "true";
+process.env["NEXT_PUBLIC_APP_URL"] = "http://localhost:3008";
+const { LOCAL_MEMBERSHIP_ID } = await import("../apps/web/src/local-membership/catalog");
+const { isMembershipProduct } = await import("../apps/web/src/subscriptions/catalog");
+const { createMembershipCheckout } = await import("../apps/web/src/subscriptions/checkout");
+const { evaluateContentAccessForUser } = await import("../apps/web/src/access/evaluate");
+const { runCheckoutCreation } = await import("../apps/web/src/inngest/stripe-subscription");
+const { handleSubscriptionDeletion } = await import("../apps/web/src/subscriptions/webhook");
+const { courseBuilderConfig } = await import("../apps/web/src/coursebuilder/config");
+const { hasCheckoutReceipt } = await import("../apps/web/src/subscriptions/checkout-receipts");
+const { suppressionHmac } = await import("@egghead/core/erasure-suppression");
+
+await test("imported direct and team members cannot buy again, while expired and unassigned accounts stay eligible", async () => {
+  const { hasImportedSubscriptionAccess } = await import("../apps/web/src/subscriptions/status");
+  const organizationId = `imported-team-${RUN}`;
+  const teamUser = `imported-seat-${RUN}`;
+  const directUser = `imported-direct-${RUN}`;
+  const observer = `imported-unassigned-${RUN}`;
+  await pool.query("INSERT INTO egghead_User (id, email) VALUES ?", [
+    [directUser, teamUser, observer].map((id) => [id, `${id}@example.test`]),
+  ]);
+  await pool.query("INSERT INTO egghead_Organization (id, name) VALUES (?, 'Imported fixture')", [
+    organizationId,
+  ]);
+  await pool.query(
+    "INSERT INTO egghead_OrganizationMembership (id,organizationId,userId,fields,invitedById) VALUES (?,?,?,?,'fixture-owner'), (?,?,?,?,'fixture-owner')",
+    [
+      teamUser,
+      organizationId,
+      teamUser,
+      JSON.stringify({ hasAccountMemberRole: true }),
+      observer,
+      organizationId,
+      observer,
+      JSON.stringify({ hasAccountMemberRole: false }),
+    ],
+  );
+  await pool.query(
+    `INSERT INTO egghead_Entitlement (id, entitlementType, userId, organizationId, sourceType, sourceId, expiresAt)
+     VALUES (?, 'egghead_all_access_subscription', ?, NULL, 'rails_account_subscription', ?, DATE_ADD(NOW(), INTERVAL 1 DAY)),
+            (?, 'egghead_all_access_subscription', NULL, ?, 'rails_account_subscription', ?, DATE_ADD(NOW(), INTERVAL 1 DAY))`,
+    [directUser, directUser, directUser, organizationId, organizationId, organizationId],
+  );
+  process.env["EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED"] = "1";
+  try {
+    await Promise.all(
+      [directUser, teamUser].map(async (userId) => {
+        assert.equal((await evaluateContentAccessForUser({ userId })).granted, true);
+        assert.deepEqual(
+          await createMembershipCheckout({
+            user: { id: userId, email: `${userId}@example.test` },
+            productId: LOCAL_MEMBERSHIP_ID,
+            priceId: "it-price-month",
+            quantity: 1,
+            country: "US",
+            requestOrigin: "http://localhost:3008",
+          }),
+          { status: "refused", reason: "already-covered" },
+        );
+      }),
+    );
+    assert.equal(await hasImportedSubscriptionAccess(observer), false);
+    await pool.query(
+      "UPDATE egghead_Entitlement SET expiresAt = DATE_SUB(NOW(), INTERVAL 1 DAY) WHERE id = ?",
+      [directUser],
+    );
+    await pool.query("UPDATE egghead_Entitlement SET deletedAt = NOW() WHERE id = ?", [
+      organizationId,
+    ]);
+    assert.equal(await hasImportedSubscriptionAccess(directUser), false);
+    assert.equal(await hasImportedSubscriptionAccess(teamUser), false);
+  } finally {
+    delete process.env["EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED"];
+  }
+});
+
+const providerSecret = "synthetic-webhook-secret";
+const paymentFixture = new StripePaymentAdapter({
+  stripeToken: "sk_test_synthetic",
+  stripeWebhookSecret: providerSecret,
+});
+const product = { id: "prod_synthetic_local_membership", metadata: { site: "egghead.io" } };
+const fixturePrice = (interval: "month" | "year") => ({
+  id: `price_synthetic_${interval}`,
+  product: product.id,
+  livemode: false,
+  currency: "usd",
+  active: true,
+  type: "recurring",
+  billing_scheme: "per_unit",
+  recurring: { interval, interval_count: 1, usage_type: "licensed" },
+  unit_amount: interval === "month" ? 2000 : 20000,
+});
+await pool.query(
+  "INSERT IGNORE INTO egghead_MerchantAccount (id,label,identifier,status) VALUES ('it-preview','stripe-local-membership','it-preview-stripe',1)",
+);
+await pool.query(
+  "INSERT IGNORE INTO egghead_Product (id,name,type,status,fields) VALUES (?, 'Synthetic membership','membership',1,?)",
+  [LOCAL_MEMBERSHIP_ID, JSON.stringify({ slug: LOCAL_MEMBERSHIP_ID })],
+);
+await pool.query(
+  "INSERT IGNORE INTO egghead_MerchantProduct (id,merchantAccountId,productId,identifier,status) VALUES ('it-preview-mp','it-preview',?,?,1)",
+  [LOCAL_MEMBERSHIP_ID, product.id],
+);
+await Promise.all(
+  (["month", "year"] as const).map(async (interval) => {
+    const price = fixturePrice(interval);
+    const fields = {
+      offer: { offered: true, position: interval === "month" ? 1 : 2 },
+      stripe: {
+        identifier: price.id,
+        productIdentifier: product.id,
+        active: true,
+        supported: true,
+        currency: "usd",
+        livemode: false,
+        type: "recurring",
+        lookupKey: null,
+        unitAmountMinor: price.unit_amount,
+        recurring: { interval, intervalCount: 1 },
+      },
+    };
+    await pool.query(
+      "INSERT IGNORE INTO egghead_Price (id,productId,status,unitAmount,fields) VALUES (?,?,1,?,?)",
+      [
+        `it-price-${interval}`,
+        LOCAL_MEMBERSHIP_ID,
+        price.unit_amount / 100,
+        JSON.stringify(fields),
+      ],
+    );
+    await pool.query(
+      "INSERT IGNORE INTO egghead_MerchantPrice (id,merchantAccountId,merchantProductId,priceId,identifier,status) VALUES (?,'it-preview','it-preview-mp',?,?,1)",
+      [`it-preview-price-${interval}`, `it-price-${interval}`, price.id],
+    );
+  }),
+);
+
+// The app constructs fresh adapters for checkout, tenant and lifecycle reads.
+// Intercept the Stripe resource methods on all those adapters, never the app.
+function replaceStripeMethod(
+  resource: object,
+  method: "retrieve" | "create",
+  reply: (input: unknown) => unknown,
+) {
+  const prototype: unknown = Object.getPrototypeOf(resource);
+  assert.ok(typeof prototype === "object" && prototype !== null);
+  const original = Object.getOwnPropertyDescriptor(prototype, method);
+  assert.ok(original);
+  Object.defineProperty(prototype, method, {
+    configurable: true,
+    writable: true,
+    value: async (input: unknown) => reply(input),
+  });
+  return () => Object.defineProperty(prototype, method, original);
+}
+
+const sessionRequest = z.object({
+  mode: z.literal("subscription"),
+  customer: z.string(),
+  client_reference_id: z.string(),
+  metadata: z.record(z.string(), z.string()),
+  subscription_data: z.object({ metadata: z.record(z.string(), z.string()) }),
+  line_items: z.tuple([z.object({ price: z.string(), quantity: z.number() })]),
+});
+
+const { handleSubscriptionBillingEvent: reconcileDeliveredBilling } =
+  await import("../apps/web/src/inngest/subscription-billing");
+async function signedDelivery(event: {
+  id: string;
+  type: string;
+  created: number;
+  data: { object: unknown };
+}) {
+  const body = JSON.stringify({ ...event, object: "event" });
+  const signature = paymentFixture.stripe.webhooks.generateTestHeaderString({
+    payload: body,
+    secret: providerSecret,
+  });
+  const request = new Request("http://localhost:3008/api/coursebuilder/webhook/stripe", {
+    method: "POST",
+    headers: { "content-type": "application/json", "stripe-signature": signature },
+    body,
+  });
+  const dispatched: unknown[] = [];
+  const send = mock.method(courseBuilderConfig.inngest, "send", async (payload: unknown) => {
+    dispatched.push(payload);
+    return { ids: ["fixture"] };
+  });
+  try {
+    const forward = () => CourseBuilder(request, courseBuilderConfig);
+    const response = (await handleSubscriptionDeletion(request, forward)) ?? (await forward());
+    assert.equal(response.status, 200);
+    const [record] = await rows(
+      "SELECT COUNT(*) AS n FROM egghead_MerchantEvents WHERE identifier = ?",
+      [event.id],
+    );
+    assert.equal(
+      Number(record?.["n"]),
+      event.type === "customer.subscription.deleted" ? 0 : 1,
+      "CourseBuilder logs every forwarded event",
+    );
+    assert.equal(dispatched.length, 1);
+    const dispatchedEvent = z
+      .object({
+        name: z.string(),
+        data: z.object({
+          stripeEvent: z
+            .object({
+              id: z.string(),
+              created: z.number().optional(),
+              data: z.object({ object: z.object({ id: z.string() }).passthrough() }),
+            })
+            .passthrough(),
+          routing: z.unknown().optional(),
+          signal: z.object({ type: z.string() }).optional(),
+        }),
+      })
+      .parse(dispatched[0]);
+    // The published update schema omits created. Preserve that omission through
+    // the same JSON boundary as Inngest, so the handler reads the event time.
+    const { created, ...stripeEvent } = dispatchedEvent.data.stripeEvent;
+    const { routing, signal } = dispatchedEvent.data;
+    return {
+      name: dispatchedEvent.name,
+      data: {
+        stripeEvent: created === undefined ? stripeEvent : { ...stripeEvent, created },
+        ...(routing ? { routing } : {}),
+        ...(signal ? { signal } : {}),
+      },
+    };
+  } finally {
+    send.mock.restore();
+  }
+}
+
+const { hasCheckoutSeat } = await import("../apps/web/src/subscriptions/status");
+
+await test("generic checkout recognizes a membership while sales are paused", async () => {
+  assert.equal(process.env["EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED"], undefined);
+  assert.equal(await isMembershipProduct(LOCAL_MEMBERSHIP_ID), true);
+  assert.equal(await isMembershipProduct(`unknown-${RUN}`), false);
+});
+
+async function exerciseCheckout(
+  scenario:
+    | "monthly"
+    | "annual-team"
+    | "erased-after-payment"
+    | "offer-mismatch"
+    | "wrong-customer"
+    | "missing-buyer"
+    | "no-seat",
+) {
+  await test(`${scenario}: select a plan, verify Stripe delivery, check actual lesson access and replay`, async () => {
+    const key = `${RUN}-${scenario}`;
+    const user = { id: `buyer-${key}`, email: `buyer-${key}@example.test` };
+    const tier = scenario === "annual-team" ? "year" : "month";
+    const price = fixturePrice(tier);
+    const quantity = tier === "month" ? 1 : 5;
+    const id = { session: `cs_${key}`, customer: `cus_${key}`, subscription: `sub_${key}` };
+    await pool.query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [user.id, user.email]);
+    const input = {
+      user,
+      productId: LOCAL_MEMBERSHIP_ID,
+      priceId: `it-price-${tier}`,
+      quantity,
+      requestOrigin: "http://localhost:3008",
+      country: "US",
+    };
+    const now = Math.floor(Date.now() / 1000);
+    const customer = { id: id.customer, email: user.email, livemode: false, metadata: {} };
+    const item = { id: `si_${key}`, price, quantity, current_period_end: now + 2592000 };
+    const stripeSub = {
+      id: id.subscription,
+      created: now,
+      customer: id.customer,
+      status: scenario === "no-seat" ? "trialing" : "active",
+      metadata: {},
+      object: "subscription",
+      items: { data: [item] },
+    };
+    const session = {
+      ...completedCheckout.data.object,
+      payment_status: scenario === "no-seat" ? "no_payment_required" : "paid",
+      id: id.session,
+      customer: id.customer,
+      subscription: id.subscription,
+      created: now,
+      metadata: {} as Record<string, string>,
+      client_reference_id: "",
+    };
+    let sessionsCreated = 0;
+    const stripe = paymentFixture.stripe;
+    const restore = [
+      replaceStripeMethod(stripe.prices, "retrieve", (ref) => {
+        assert.equal(ref, price.id);
+        return price;
+      }),
+      replaceStripeMethod(stripe.customers, "create", (params) => {
+        const request = z
+          .object({ email: z.string(), metadata: z.record(z.string(), z.string()) })
+          .parse(params);
+        assert.equal(request.email, user.email);
+        assert.equal(request.metadata["egghead_owner_timeline"], "cb@0");
+        customer.metadata = request.metadata;
+        return customer;
+      }),
+      replaceStripeMethod(stripe.customers, "retrieve", () => customer),
+      replaceStripeMethod(stripe.products, "retrieve", () => product),
+      replaceStripeMethod(stripe.events, "retrieve", (eventId) => ({
+        id: eventId,
+        created: now + 2,
+      })),
+      replaceStripeMethod(stripe.subscriptions, "retrieve", () => stripeSub),
+      replaceStripeMethod(stripe.checkout.sessions, "create", (params) => {
+        sessionsCreated++;
+        const request = sessionRequest.parse(params);
+        assert.equal(request.customer, id.customer);
+        assert.equal(request.client_reference_id, user.id);
+        assert.equal(request.metadata["egghead_owner"], "cb");
+        assert.equal(request.metadata["site"], "egghead.io");
+        assert.deepEqual(request.line_items, [{ price: price.id, quantity }]);
+        session.metadata = request.metadata;
+        session.client_reference_id = request.client_reference_id;
+        stripeSub.metadata = request.subscription_data.metadata;
+        return {
+          id: id.session,
+          livemode: false,
+          url: "https://checkout.example.test",
+          expires_at: now + 3600,
+        };
+      }),
+      replaceStripeMethod(stripe.checkout.sessions, "retrieve", () => ({
+        ...session,
+        customer,
+        subscription: stripeSub,
+      })),
+    ];
+    const sent: unknown[] = [];
+    const steps: Parameters<typeof runCheckoutCreation>[1] = {
+      run: async (_name, work, ...args) => JSON.parse(JSON.stringify(await work(...args))),
+      sendEvent: async (_name, payload) => {
+        sent.push(payload);
+        return { ids: ["synthetic"] };
+      },
+      waitForEvent: async () => assert.fail("Unexpected deleted-customer wait"),
+    };
+    const access = () => evaluateContentAccessForUser({ userId: user.id });
+    try {
+      process.env["EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED"] = "1";
+      assert.equal((await access()).granted, false);
+      assert.deepEqual(await createMembershipCheckout(input), {
+        status: "ready",
+        url: "https://checkout.example.test",
+      });
+      assert.equal(sessionsCreated, 1);
+      assert.equal((await access()).granted, false, "a redirect alone never grants access");
+      if (scenario === "erased-after-payment") {
+        const digest = await suppressionHmac(user.email, "synthetic-membership-fixture-key");
+        await pool.query(
+          "INSERT INTO egghead_ErasureSuppression (hmac, source) VALUES (?, 'fixture')",
+          [digest],
+        );
+        assert.deepEqual(await createMembershipCheckout(input), {
+          status: "refused",
+          reason: "contact-support",
+        });
+      }
+      if (scenario === "wrong-customer") {
+        await pool.query("UPDATE egghead_MerchantCustomer SET userId = ? WHERE identifier = ?", [
+          `other-${key}`,
+          id.customer,
+        ]);
+      }
+      if (scenario === "offer-mismatch") {
+        // Same Egghead product, but the actual recurring price differs from the offer.
+        price.id = "price_unmapped";
+      }
+      if (scenario === "missing-buyer") {
+        // A different account now has the original email. Never grant by email.
+        await pool.query("UPDATE egghead_User SET id = ? WHERE id = ?", [`other-${key}`, user.id]);
+      }
+      // A pause can happen after Stripe takes payment but before delivery.
+      delete process.env["EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED"];
+      const delivery = await signedDelivery({
+        ...completedCheckout,
+        id: `evt_${key}`,
+        created: now,
+        data: { object: session },
+      });
+      const event = delivery.data.stripeEvent;
+      const attempts = await Promise.all([
+        runCheckoutCreation(event, steps),
+        runCheckoutCreation(event, steps),
+      ]);
+      const held =
+        scenario === "offer-mismatch" ||
+        scenario === "erased-after-payment" ||
+        scenario === "wrong-customer" ||
+        scenario === "missing-buyer";
+      if (scenario === "no-seat") {
+        assert.equal(sent.length, 0);
+        assert.equal((await access()).granted, false);
+        assert.equal(await hasCheckoutReceipt("access-alarm", id.session), true);
+        assert.ok(
+          attempts.some(
+            (result) =>
+              result?.status === "skipped" &&
+              "reason" in result &&
+              result.reason === "checkout-seat-missing",
+          ),
+        );
+        return;
+      }
+      assert.equal(await hasCheckoutReceipt("access-alarm", id.session), held);
+      const [sessions] = await rows(
+        "SELECT COUNT(*) AS n FROM egghead_MerchantSession WHERE identifier = ?",
+        [id.session],
+      );
+      const [subscriptions] = await rows(
+        "SELECT COUNT(*) AS n FROM egghead_MerchantSubscription WHERE identifier = ?",
+        [id.subscription],
+      );
+      assert.equal(Number(sessions?.["n"]), held ? 0 : 1);
+      assert.equal(Number(subscriptions?.["n"]), held ? 0 : 1);
+      assert.equal(sent.length, held ? 0 : 1);
+      if (held) {
+        const reason =
+          scenario === "offer-mismatch" ? "checkout-offer-mismatch" : "checkout-buyer-unverified";
+        for (const attempt of attempts) assert.deepEqual(attempt, { status: "skipped", reason });
+        assert.equal((await access()).granted, false);
+        assert.equal(
+          (await evaluateContentAccessForUser({ userId: `other-${key}` })).granted,
+          false,
+        );
+        return;
+      }
+      const first = z
+        .object({ status: z.literal("active"), subscriptionId: z.string() })
+        .parse(attempts.find((outcome) => outcome?.status === "active"));
+      const seeded = {
+        subscriptionId: first.subscriptionId,
+        stripeSubscriptionId: id.subscription,
+        organizationId: z.string().parse(session.metadata["organizationId"]),
+      };
+      assert.deepEqual(await activeGrantUsers(seeded), [user.id]);
+      assert.deepEqual(await membershipUsers(seeded), [user.id]);
+      assert.equal(await hasCheckoutSeat(user.id, first.subscriptionId, id.subscription), true);
+      assert.equal(await hasCheckoutSeat(user.id, first.subscriptionId, "sub_unrelated"), false);
+      assert.deepEqual((await access()).sourceTypes, ["stripe_subscription"]);
+      const state = await storedState(seeded);
+      assert.equal(state.seats, quantity);
+      assert.deepEqual(
+        state.assignments.map((seat) => seat.userId),
+        [user.id],
+      );
+      process.env["EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED"] = "1";
+      assert.deepEqual(await createMembershipCheckout(input), {
+        status: "refused",
+        reason: "existing",
+      });
+      assert.equal(sessionsCreated, 1);
+      delete process.env["EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED"];
+      item.current_period_end += 2592000;
+      const renewal = await signedDelivery({
+        id: `evt_renew_${key}`,
+        created: now + 1,
+        type: "invoice.paid",
+        data: { object: { id: `in_${key}`, subscription: id.subscription, customer: id.customer } },
+      });
+      assert.equal((await reconcileDeliveredBilling(renewal, run)).status, "applied");
+      assert.equal((await reconcileDeliveredBilling(renewal, run)).status, "unchanged");
+      assert.equal((await storedState(seeded)).currentPeriodEnd, item.current_period_end);
+      assert.deepEqual((await access()).sourceTypes, ["stripe_subscription"]);
+      stripeSub.status = "past_due";
+      const dunning = await signedDelivery({
+        id: `evt_update_${key}`,
+        created: now + 2,
+        type: "customer.subscription.updated",
+        data: { object: stripeSub },
+      });
+      assert.equal((await reconcileDeliveredBilling(dunning, run)).status, "applied");
+      assert.equal((await storedState(seeded)).status, "past_due");
+      assert.equal((await access()).granted, true);
+      stripeSub.status = "canceled";
+      const cancellation = await signedDelivery({
+        id: `evt_end_${key}`,
+        created: now + 3,
+        type: "customer.subscription.deleted",
+        data: { object: stripeSub },
+      });
+      assert.equal((await reconcileDeliveredBilling(cancellation, run)).status, "applied");
+      assert.equal((await access()).granted, false);
+      // Out-of-order delivery cannot reopen a terminal subscription or announce again.
+      await runCheckoutCreation(event, steps);
+      await reconcileDeliveredBilling(renewal, run);
+      assert.equal((await storedState(seeded)).status, "canceled");
+      assert.equal((await access()).granted, false);
+      assert.equal(sent.length, 1);
+      assert.equal(await hasCheckoutReceipt("access-alarm", id.session), false);
+    } finally {
+      delete process.env["EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED"];
+      restore.toReversed().forEach((undo) => undo());
+    }
+  });
+}
+// These share Stripe resource prototypes, so keep the scenarios sequential.
+await exerciseCheckout("monthly");
+await exerciseCheckout("annual-team");
+await exerciseCheckout("erased-after-payment");
+await exerciseCheckout("wrong-customer");
+await exerciseCheckout("offer-mismatch");
+await exerciseCheckout("missing-buyer");
+await exerciseCheckout("no-seat");
+await test("retry exhaustion leaves one redacted hold, never for an already activated sale", async () => {
+  const { alertOnCheckoutRetriesExhausted } =
+    await import("../apps/web/src/inngest/stripe-subscription");
+  const id = `cs_exhausted_${RUN}`;
+  const fail = (sessionId: string) => {
+    const stripeEvent = {
+      ...completedCheckout,
+      data: { object: { ...completedCheckout.data.object, id: sessionId } },
+    };
+    return alertOnCheckoutRetriesExhausted({
+      event: { data: { event: { data: { stripeEvent } } } },
+      error: new Error("synthetic"),
+    });
+  };
+  const alerts = mock.method(console, "error", () => {});
+  try {
+    await fail(id);
+    await fail(id);
+    await fail(`cs_${RUN}-monthly`);
+    assert.equal(await hasCheckoutReceipt("access-alarm", id), true);
+    assert.equal(await hasCheckoutReceipt("access-alarm", `cs_${RUN}-monthly`), false);
+    const logged = alerts.mock.calls
+      .map((call) => String(call.arguments[0]))
+      .filter((line) => line.includes("alert=paid-checkout-without-access"));
+    assert.equal(logged.length, 1);
+    assert.equal(logged[0]?.includes(id), false);
+  } finally {
+    alerts.mock.restore();
+  }
+});
 await pool.end();

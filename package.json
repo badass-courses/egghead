@@ -77,7 +77,7 @@
     "search:pagination:contract": "node --experimental-test-module-mocks --import tsx --test scripts/search-pagination.test.ts scripts/search-readers.test.ts scripts/readiness-regression/search-fallback.test.ts",
     "search:pagination:smoke": "tsx --tsconfig apps/web/tsconfig.json scripts/search-pagination-smoke.ts",
     "routing:redirect-targets": "tsx --tsconfig apps/web/tsconfig.json scripts/redirect-targets-check.ts",
-    "subscription:behaviors": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --experimental-test-module-mocks --import tsx --test scripts/subscription-lifecycle.test.ts scripts/subscription-boundary.test.ts scripts/subscription-store.test.ts scripts/subscription-inngest.test.ts scripts/subscription-route.test.ts && node --import tsx scripts/subscription-boundaries.ts",
+    "subscription:behaviors": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --experimental-test-module-mocks --import tsx --test scripts/subscription-lifecycle.test.ts scripts/subscription-boundary.test.ts scripts/subscription-store.test.ts scripts/subscription-inngest.test.ts scripts/subscription-route.test.ts scripts/subscription-native-checkout.test.ts && node --import tsx scripts/subscription-boundaries.ts",
     "grants:fill-map:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/grant-fill-map.mysql.integration.ts",
     "subscription:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test --test-concurrency=1 scripts/subscription-mysql.test.ts",
     "subscription:shadow:mysql-test": "tsx --tsconfig apps/web/tsconfig.json scripts/subscription-shadow-mysql-test.ts"

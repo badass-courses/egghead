@@ -1,4 +1,5 @@
 import { isEggheadFreeMode } from "../../../../free-mode";
+import { isMembershipProduct } from "../../../../subscriptions/catalog";
 import { handleSubscriptionDeletion } from "../../../../subscriptions/webhook";
 import { handlers } from "../../../../coursebuilder/config";
 import { NextRequest } from "next/server";
@@ -15,13 +16,19 @@ function courseBuilderPath(request: Request) {
   return new URL(request.url).pathname.replace(/\/+$/, "");
 }
 
-async function workshopCheckoutBypass(request: NextRequest) {
+async function dedicatedCheckoutResponse(request: NextRequest) {
+  if (courseBuilderPath(request).split("/")[3] !== "checkout") return null;
   const url = new URL(request.url);
-  if (!url.pathname.endsWith("/checkout/stripe")) return false;
   const productIds = url.searchParams.getAll("productId");
   const productId = productIds[0];
-  if (productIds.length !== 1 || !productId) return true;
-  return isWorkshopProduct(productId);
+  if (productIds.length !== 1 || !productId)
+    return Response.json({ error: "Choose one product to purchase" }, { status: 403 });
+  if (await isWorkshopProduct(productId))
+    return Response.json({ error: "Use the Workshop landing page to purchase" }, { status: 403 });
+  // The SDK creates a session before redirecting to its login page. Start
+  // memberships on /pricing so ownership and the existing seat are checked first.
+  if (await isMembershipProduct(productId)) return Response.redirect(new URL("/pricing", url), 303);
+  return null;
 }
 function freeModeCommerceResponse(request: Request): Response | null {
   const action = courseBuilderPath(request).split("/")[3];
@@ -36,8 +43,8 @@ export async function GET(request: NextRequest) {
   if (isReadOnlyBeta() && courseBuilderPath(request) !== "/api/coursebuilder/session") {
     return new Response(null, { status: 404 });
   }
-  if (await workshopCheckoutBypass(request))
-    return Response.json({ error: "Use the Workshop landing page to purchase" }, { status: 403 });
+  const dedicatedCheckout = await dedicatedCheckoutResponse(request);
+  if (dedicatedCheckout) return dedicatedCheckout;
   return handlers.GET(request);
 }
 export async function POST(request: NextRequest) {
@@ -48,8 +55,8 @@ export async function POST(request: NextRequest) {
       ? Response.json({ received: true, skipped: "writes-blocked" })
       : new Response(null, { status: 404 });
   }
-  if (await workshopCheckoutBypass(request))
-    return Response.json({ error: "Use the Workshop landing page to purchase" }, { status: 403 });
+  const dedicatedCheckout = await dedicatedCheckoutResponse(request);
+  if (dedicatedCheckout) return dedicatedCheckout;
   if (
     localWorkshopPurchasesEnabled() &&
     new URL(request.url).pathname.endsWith("/webhook/stripe")

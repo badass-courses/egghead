@@ -3,22 +3,27 @@ import { and, eq, isNull } from "drizzle-orm";
 import type { Connection, RowDataPacket } from "mysql2/promise";
 import { erasureSuppression } from "../db/erasure-suppression";
 import { requireBetaAuthSuppressionKey } from "../coursebuilder/auth-capability";
+import type { getEggheadDatabase } from "../db/adapter";
 
-export function runtimeSuppressionCheck(purpose: SuppressionPurpose) {
+export function runtimeSuppressionCheck(
+  purpose: SuppressionPurpose,
+  reader?: Pick<ReturnType<typeof getEggheadDatabase>, "select">,
+) {
   let snapshot: Promise<ReadonlySet<string>> | undefined;
   const check = createSuppressionCheck({
     purpose,
     key: () => process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
     contains: async (hmac) => {
       const { getEggheadDatabase } = await import("../db/adapter");
+      const db = reader ?? getEggheadDatabase();
       if (purpose === "import") {
-        snapshot ??= getEggheadDatabase()
+        snapshot ??= db
           .select({ hmac: erasureSuppression.hmac })
           .from(erasureSuppression)
           .then((rows) => new Set(rows.map((row) => row.hmac)));
         return (await snapshot).has(hmac);
       }
-      const rows = await getEggheadDatabase()
+      const rows = await db
         .select({ hmac: erasureSuppression.hmac })
         .from(erasureSuppression)
         .where(

@@ -1,0 +1,204 @@
+import { createHash } from "node:crypto";
+import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
+import { and, eq } from "drizzle-orm";
+import { z } from "zod";
+import { runtimeSuppressionCheck } from "../access/erasure-suppression";
+import { getEggheadDatabase } from "../db/adapter";
+import {
+  merchantAccount,
+  merchantCustomer,
+  merchantPrice,
+  merchantProduct,
+  merchantSession,
+  merchantSubscription,
+  organization,
+  organizationMemberships,
+  users,
+} from "../db/schema";
+import { SubscriptionDataError } from "./alerts";
+import { persistCheckoutSubscription } from "./checkout-row";
+import type { SubscriptionSnapshot } from "./lifecycle";
+import { assertMembershipWritesAllowed } from "./write-policy";
+
+const id = z.string().min(1).max(191);
+const reference = z.union([id, z.object({ id }).transform((value) => value.id)]);
+const buyer = z.object({
+  egghead_owner: z.literal("cb"),
+  userId: id,
+  organizationId: id,
+  productId: id,
+  priceId: id,
+});
+const expandedSession = z.object({
+  id,
+  status: z.literal("complete"),
+  mode: z.literal("subscription"),
+  payment_status: z.enum(["paid", "no_payment_required"]),
+  livemode: z.boolean(),
+  customer: reference,
+  client_reference_id: id,
+  metadata: buyer,
+  subscription: z.object({
+    id,
+    customer: reference,
+    metadata: buyer,
+    items: z.object({
+      data: z.tuple([z.object({ price: z.object({ id, product: reference }) })]),
+    }),
+  }),
+});
+export type CheckoutReferences = {
+  id: string;
+  customer: string;
+  subscription: string;
+  livemode: boolean;
+};
+
+function holdBuyer(): never {
+  throw new SubscriptionDataError("checkout-buyer-unverified", "Checkout needs buyer review");
+}
+
+function collision(): never {
+  throw new SubscriptionDataError("subscription-identity-collision", "Conflicting checkout rows");
+}
+
+/** Checkout already bound the signed-in account and Stripe customer before payment.
+ * Never recreate either one or match by email during delivery. Keep the expanded
+ * Stripe response out of step results and read the item price on new Stripe versions.
+ */
+export async function fulfillMembershipCheckout(
+  signed: CheckoutReferences,
+  snapshot: SubscriptionSnapshot,
+  expanded: unknown,
+) {
+  assertMembershipWritesAllowed();
+  const parsed = expandedSession.safeParse(expanded);
+  if (!parsed.success) holdBuyer();
+  const session = parsed.data;
+  const { userId, organizationId, productId, priceId } = session.metadata;
+  const stripeSub = session.subscription;
+  if (
+    session.id !== signed.id ||
+    session.livemode !== signed.livemode ||
+    session.customer !== signed.customer ||
+    stripeSub.customer !== signed.customer ||
+    stripeSub.id !== signed.subscription ||
+    snapshot.stripeSubscriptionId !== signed.subscription ||
+    snapshot.stripeCustomerId !== signed.customer ||
+    session.client_reference_id !== userId ||
+    stripeSub.metadata.userId !== userId ||
+    stripeSub.metadata.organizationId !== organizationId ||
+    stripeSub.metadata.productId !== productId ||
+    stripeSub.metadata.priceId !== priceId
+  )
+    holdBuyer();
+
+  const price = stripeSub.items.data[0].price;
+  return getEggheadDatabase().transaction(async (tx) => {
+    // This row exists before we redirect to Stripe. It serializes competing
+    // deliveries even though the session and subscription references are not unique.
+    const [customer] = await tx
+      .select()
+      .from(merchantCustomer)
+      .where(eq(merchantCustomer.identifier, signed.customer))
+      .for("update");
+    if (!customer || customer.userId !== userId || customer.status !== 1) holdBuyer();
+    const [user] = await tx
+      .select({ id: users.id, email: users.email })
+      .from(users)
+      .innerJoin(organizationMemberships, eq(organizationMemberships.userId, users.id))
+      .innerJoin(organization, eq(organization.id, organizationMemberships.organizationId))
+      .where(
+        and(
+          eq(users.id, userId),
+          eq(organization.id, organizationId),
+          eq(organization.name, `egghead-personal:${userId}`),
+        ),
+      )
+      .limit(1)
+      .for("update");
+    if (
+      !user ||
+      isErasureSentinelUser(user) ||
+      (await runtimeSuppressionCheck("access", tx)(user.email))
+    )
+      holdBuyer();
+
+    const [product] = await tx
+      .select({ id: merchantProduct.id })
+      .from(merchantProduct)
+      .innerJoin(merchantAccount, eq(merchantAccount.id, merchantProduct.merchantAccountId))
+      .innerJoin(merchantPrice, eq(merchantPrice.merchantProductId, merchantProduct.id))
+      .where(
+        and(
+          eq(merchantAccount.id, customer.merchantAccountId),
+          eq(merchantAccount.status, 1),
+          eq(merchantProduct.status, 1),
+          eq(merchantProduct.productId, productId),
+          eq(merchantProduct.identifier, price.product),
+          eq(merchantPrice.merchantAccountId, customer.merchantAccountId),
+          eq(merchantPrice.priceId, priceId),
+          eq(merchantPrice.identifier, price.id),
+        ),
+      )
+      .limit(1);
+    if (!product)
+      throw new SubscriptionDataError("checkout-offer-mismatch", "Checkout needs offer review");
+
+    const [stored, duplicateSession] = await tx
+      .select()
+      .from(merchantSession)
+      .where(eq(merchantSession.identifier, session.id))
+      .limit(2);
+    if (
+      duplicateSession ||
+      (stored &&
+        (stored.organizationId !== organizationId ||
+          stored.merchantAccountId !== customer.merchantAccountId))
+    )
+      collision();
+    if (!stored)
+      await tx.insert(merchantSession).values({
+        id: `ms_${createHash("sha256").update(session.id).digest("hex")}`,
+        identifier: session.id,
+        merchantAccountId: customer.merchantAccountId,
+        organizationId,
+      });
+
+    const [merchant, duplicate] = await tx
+      .select()
+      .from(merchantSubscription)
+      .where(eq(merchantSubscription.identifier, stripeSub.id))
+      .limit(2);
+    if (
+      duplicate ||
+      (merchant &&
+        (merchant.merchantCustomerId !== customer.id ||
+          merchant.merchantProductId !== product.id ||
+          merchant.merchantAccountId !== customer.merchantAccountId))
+    )
+      collision();
+    const merchantSubscriptionId =
+      merchant?.id ?? `cb_ms_${createHash("sha256").update(stripeSub.id).digest("hex")}`;
+    if (!merchant)
+      await tx.insert(merchantSubscription).values({
+        id: merchantSubscriptionId,
+        identifier: stripeSub.id,
+        merchantAccountId: customer.merchantAccountId,
+        merchantCustomerId: customer.id,
+        merchantProductId: product.id,
+      });
+    const row = await persistCheckoutSubscription(
+      { merchantSubscriptionId, organizationId, productId, buyerId: userId, snapshot },
+      { transaction: (work) => work(tx) },
+    );
+    const owner = z.object({ ownerId: id.optional() }).safeParse(row.fields);
+    if (
+      row.organizationId !== organizationId ||
+      row.productId !== productId ||
+      (owner.success && owner.data.ownerId && owner.data.ownerId !== userId)
+    )
+      collision();
+    return { subscriptionId: row.id, userId };
+  });
+}

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import {
   handleCheckoutSessionCompleted,
   type CheckoutCompletedDeps,
@@ -12,7 +12,12 @@ import {
 } from "../apps/web/src/inngest/subscription-billing";
 import type { RoutedEvent } from "../apps/web/src/subscriptions/ownership-seam";
 import { normalizeStripeBillingSnapshot } from "../apps/web/src/subscriptions/stripe-billing";
-import { SUBSCRIPTION_DELETED_EVENT } from "../apps/web/src/subscriptions/webhook-contract";
+import {
+  BILLING_SIGNAL_EVENT,
+  SUBSCRIPTION_DELETED_EVENT,
+} from "../apps/web/src/subscriptions/webhook-contract";
+
+import { reportCheckoutFailure } from "../apps/web/src/subscriptions/checkout-receipts";
 
 process.env["EGGHEAD_RUNTIME"] = "local";
 const UPDATED = "stripe/customer-subscription-updated";
@@ -51,6 +56,7 @@ function harness(overrides: Partial<SubscriptionBillingDeps> = {}, owner: "rails
     return JSON.parse(JSON.stringify(await work()));
   };
   const deps: SubscriptionBillingDeps = {
+    now: () => 100_000,
     writesAllowed: () => true,
     routeEvent: async (input) => {
       routes.push({
@@ -63,10 +69,13 @@ function harness(overrides: Partial<SubscriptionBillingDeps> = {}, owner: "rails
     loadSnapshot: async (stripeSubscriptionId, event) => {
       loads.push(event);
       assert.equal(stripeSubscriptionId, "sub_synthetic");
-      return normalizeStripeBillingSnapshot(
-        stripeSubscription(event.kind === "subscription_deleted" ? "canceled" : "active"),
-        { ...event, createdAt: event.createdAt ?? 50, observedAt: 1000 },
-      );
+      return {
+        ...normalizeStripeBillingSnapshot(
+          stripeSubscription(event.kind === "subscription_deleted" ? "canceled" : "active"),
+          { ...event, createdAt: event.createdAt ?? 50, observedAt: 1000 },
+        ),
+        checkoutCreatedAt: 100,
+      };
     },
     reconcile: async (snapshot, ownership) => {
       reconciled.push({
@@ -356,6 +365,15 @@ await test("a marker read failure at the deletion seam answers 503, so Stripe re
     payload: body,
     secret: "synthetic-webhook-secret",
   });
+  const { EGGHEAD_STRIPE_CATALOGUE } =
+    await import("../apps/web/src/subscriptions/shadow/catalogue");
+  const subscriptionStub = stubResource("subscriptions", "retrieve", (id) => ({
+    id,
+    customer: "cus_synthetic",
+    items: {
+      data: [{ price: { id: "price_synthetic", product: EGGHEAD_STRIPE_CATALOGUE.products[0] } }],
+    },
+  }));
   const stub = stubResource("customers", "retrieve", () => {
     throw Object.assign(new Error("connect ECONNRESET for someone@example.test"), {
       type: "StripeConnectionError",
@@ -381,9 +399,10 @@ await test("a marker read failure at the deletion seam answers 503, so Stripe re
   } finally {
     console.error = original;
     stub.restore();
+    subscriptionStub.restore();
   }
   assert.equal(stub.calls.length, 1);
-  assert.match(lines.join("\n"), /alert=deletion-dispatch-failed/);
+  assert.match(lines.join("\n"), /alert=transient-subscription-failure/);
   assert.equal(lines.join("\n").includes("example.test"), false, "no message is logged");
 });
 
@@ -465,35 +484,7 @@ await test("a CB-owned billing signal reconciles its subscription; without a loc
   assert.match(lines.join("\n"), /alert=unmatched-billing-signal/);
 });
 
-const completedCheckout = {
-  id: "evt_checkout",
-  created: 700,
-  type: "checkout.session.completed",
-  data: {
-    object: {
-      id: "cs_synthetic",
-      object: "checkout.session",
-      amount_subtotal: 1000,
-      amount_total: 1000,
-      created: 690,
-      currency: "usd",
-      custom_fields: [],
-      customer: "cus_synthetic",
-      customer_details: { address: null, email: null, name: null },
-      livemode: false,
-      metadata: {},
-      payment_method_collection: "always",
-      payment_status: "paid",
-      phone_number_collection: { enabled: false },
-      status: "complete",
-      success_url: "https://example.test/thanks",
-      total_details: { amount_discount: 0, amount_shipping: 0, amount_tax: 0 },
-      mode: "subscription",
-      payment_intent: null,
-      subscription: "sub_synthetic",
-    },
-  },
-};
+import { completedSubscriptionCheckout as completedCheckout } from "./subscription-checkout-fixture";
 
 function checkoutHarness(input: {
   owner?: "rails" | "cb";
@@ -503,29 +494,31 @@ function checkoutHarness(input: {
   const steps: string[] = [];
   const created: string[] = [];
   const announced: string[] = [];
-  const loaded: string[] = [];
+  const claims = new Set<string>();
+  const collisions: string[] = [];
   const run: StepRun = async (name, work) => {
     steps.push(name);
     return JSON.parse(JSON.stringify(await work()));
   };
-  const deps: CheckoutCompletedDeps<{
-    customerIdentifier: string;
-    subscriptionIdentifier: string;
-  }> = {
+  const deps: CheckoutCompletedDeps = {
     writesAllowed: () => input.writesAllowed ?? true,
-    loadSubscriptionInfo: async (sessionId) => {
-      loaded.push(sessionId);
-      return { customerIdentifier: "cus_synthetic", subscriptionIdentifier: "sub_synthetic" };
+    reportFailure: (event, reason) =>
+      reportCheckoutFailure(event, reason, async (_kind, key) => {
+        if (claims.has(key)) return false;
+        claims.add(key);
+        return true;
+      }),
+    recordCollision: async (id) => {
+      collisions.push(id);
     },
     routeEvent: async (route) => routed(input.owner ?? "cb", route.eventCreated),
-    createRows: async (_info, sessionId) => {
-      created.push(sessionId);
-      return {
-        subscriptionId: "local-subscription",
-        announce: async () => {
-          announced.push("local-subscription");
-        },
-      };
+    createRows: async (session) => {
+      created.push(session.id);
+      return { subscriptionId: "local-subscription", userId: "local-buyer" };
+    },
+    announce: async (_sessionId, rows) => {
+      announced.push(rows.subscriptionId);
+      return "announced";
     },
     loadSnapshot: async (_stripeSubscriptionId, snapshotEvent) =>
       normalizeStripeBillingSnapshot(stripeSubscription("active"), {
@@ -536,8 +529,172 @@ function checkoutHarness(input: {
       input.reconcile ??
       (async () => ({ status: "applied", subscriptionId: "local-subscription", assignedSeats: 1 })),
   };
-  return { run, deps, steps, created, announced, loaded };
+  return { run, deps, steps, created, announced, claims, collisions };
 }
+
+for (const type of ["invoice.paid", "invoice.payment_succeeded", "customer.subscription.created"]) {
+  void test(`${type}: unknown rows ack, checkout races retry only inside their bounded window`, async () => {
+    let clock = 100_000;
+    let ready = false;
+    const h = harness({
+      now: () => clock,
+      reconcile: async () =>
+        ready
+          ? { status: "applied", subscriptionId: "local-subscription", assignedSeats: 1 }
+          : { status: "not-ready" },
+    });
+    const input = {
+      ...updated(100),
+      name: BILLING_SIGNAL_EVENT,
+      data: { ...updated(100).data, signal: { type } },
+    };
+    const load = h.deps.loadSnapshot;
+    h.deps.loadSnapshot = async (...args) => ({
+      ...(await load(...args)),
+      checkoutCreatedAt: undefined,
+    });
+    assert.deepEqual(await handleSubscriptionBillingEvent(input, h.run, h.deps), {
+      status: "skipped",
+      reason: "no-local-subscription",
+    });
+    h.deps.loadSnapshot = load;
+    await assert.rejects(handleSubscriptionBillingEvent(input, h.run, h.deps), {
+      name: "SubscriptionNotReadyError",
+    });
+    ready = true;
+    assert.equal(
+      (await handleSubscriptionBillingEvent(input, h.run, h.deps)).status,
+      "applied",
+      "billing before checkout converges after the row appears",
+    );
+    ready = false;
+    clock += 15 * 60 * 1000 + 1;
+    const alerts = mock.method(console, "error", () => {});
+    try {
+      assert.deepEqual(await handleSubscriptionBillingEvent(input, h.run, h.deps), {
+        status: "skipped",
+        reason: "no-local-subscription",
+      });
+      assert.ok(
+        alerts.mock.calls.some((call) =>
+          String(call.arguments[0]).includes("checkout-row-window-expired"),
+        ),
+      );
+    } finally {
+      alerts.mock.restore();
+    }
+  });
+}
+
+await test("unpaid checkout cannot create a membership, announce or raise a paid access alarm", async () => {
+  const fixture = checkoutHarness({});
+  const result = await handleCheckoutSessionCompleted(
+    {
+      ...completedCheckout,
+      data: { object: { ...completedCheckout.data.object, payment_status: "unpaid" } },
+    },
+    fixture.run,
+    fixture.deps,
+  );
+  assert.deepEqual(result, { status: "skipped", reason: "unpaid-or-other-mode" });
+  assert.deepEqual(fixture.steps, []);
+  assert.equal(fixture.claims.size, 0);
+});
+
+await test("duplicate checkout delivery announces only the first applied reconciliation", async () => {
+  let delivered = false;
+  const fixture = checkoutHarness({
+    reconcile: async () => {
+      if (delivered)
+        return { status: "unchanged", subscriptionId: "local-subscription", assignedSeats: 1 };
+      delivered = true;
+      return { status: "applied", subscriptionId: "local-subscription", assignedSeats: 1 };
+    },
+  });
+  await handleCheckoutSessionCompleted(completedCheckout, fixture.run, fixture.deps);
+  await handleCheckoutSessionCompleted(completedCheckout, fixture.run, fixture.deps);
+  assert.deepEqual(fixture.announced, ["local-subscription"]);
+});
+
+await test("trial and paid checkout skips alarm once per session, including identity collisions", async () => {
+  const { SubscriptionDataError } = await import("../apps/web/src/subscriptions/alerts");
+  const fixture = checkoutHarness({});
+  fixture.deps.createRows = async () => {
+    throw new SubscriptionDataError("subscription-identity-collision", "fixture collision");
+  };
+  const alerts = mock.method(console, "error", () => {});
+  const event = {
+    ...completedCheckout,
+    data: { object: { ...completedCheckout.data.object, payment_status: "no_payment_required" } },
+  };
+  try {
+    await handleCheckoutSessionCompleted(event, fixture.run, fixture.deps);
+    await handleCheckoutSessionCompleted(event, fixture.run, fixture.deps);
+    assert.equal(
+      alerts.mock.calls.filter((call) =>
+        String(call.arguments[0]).includes("alert=paid-checkout-without-access"),
+      ).length,
+      1,
+    );
+    assert.deepEqual(fixture.collisions, ["sub_synthetic", "sub_synthetic"]);
+    assert.deepEqual(fixture.announced, []);
+  } finally {
+    alerts.mock.restore();
+  }
+});
+
+await test("completed checkout with null subscription acknowledges before reads and alerts if paid", async () => {
+  const fixture = checkoutHarness({});
+  const alerts = mock.method(console, "error", () => {});
+  try {
+    assert.deepEqual(
+      await handleCheckoutSessionCompleted(
+        {
+          ...completedCheckout,
+          data: { object: { ...completedCheckout.data.object, subscription: null } },
+        },
+        fixture.run,
+        fixture.deps,
+      ),
+      { status: "skipped", reason: "missing-subscription" },
+    );
+    assert.deepEqual(fixture.steps, ["record checkout access hold"]);
+    assert.deepEqual(fixture.created, []);
+    assert.ok(
+      alerts.mock.calls.some((call) =>
+        String(call.arguments[0]).includes("alert=paid-checkout-without-access"),
+      ),
+    );
+  } finally {
+    alerts.mock.restore();
+  }
+});
+
+await test("checkout tenant refusal happens before merchant, organization, subscription and announcement writes", async () => {
+  const { SubscriptionDataError } = await import("../apps/web/src/subscriptions/alerts");
+  const fixture = checkoutHarness({});
+  fixture.deps.loadSnapshot = async () => {
+    throw new SubscriptionDataError("not-egghead", "tenant fixture");
+  };
+  const alerts = mock.method(console, "error", () => {});
+  try {
+    assert.deepEqual(
+      await handleCheckoutSessionCompleted(completedCheckout, fixture.run, fixture.deps),
+      { status: "skipped", reason: "not-egghead" },
+    );
+    assert.equal(fixture.claims.size, 0);
+    assert.equal(
+      alerts.mock.calls.some((call) =>
+        String(call.arguments[0]).includes("alert=paid-checkout-without-access"),
+      ),
+      false,
+    );
+  } finally {
+    alerts.mock.restore();
+  }
+  assert.deepEqual(fixture.created, []);
+  assert.deepEqual(fixture.announced, []);
+});
 
 await test("checkout completion: blocked or Rails-owned creates no rows; only an applied reconcile announces", async () => {
   // Writes blocked: nothing read, routed, created or announced.
@@ -549,10 +706,7 @@ await test("checkout completion: blocked or Rails-owned creates no rows; only an
       reason: "writes-blocked",
     },
   );
-  assert.deepEqual(
-    [blocked.steps, blocked.loaded, blocked.created, blocked.announced],
-    [[], [], [], []],
-  );
+  assert.deepEqual([blocked.steps, blocked.created, blocked.announced], [[], [], []]);
   // Rails owns the customer: routed before any row exists, then acknowledged.
   const rails = checkoutHarness({ owner: "rails" });
   assert.deepEqual(await handleCheckoutSessionCompleted(completedCheckout, rails.run, rails.deps), {
@@ -560,6 +714,7 @@ await test("checkout completion: blocked or Rails-owned creates no rows; only an
     owner: "rails",
   });
   assert.deepEqual(rails.steps, ["route event ownership"]);
+  assert.equal(rails.claims.size, 0);
   assert.deepEqual([rails.created, rails.announced], [[], []]);
   // Reconcile skips undecodable data or finds another owner: rows exist, no announcement.
   const { SubscriptionDataError } = await import("../apps/web/src/subscriptions/alerts");
@@ -584,7 +739,7 @@ await test("checkout completion: blocked or Rails-owned creates no rows; only an
     "not-owner",
   );
   assert.deepEqual(foreign.announced, []);
-  // Unchanged (an update event applied first): still the creation, so announced.
+  // Unchanged observations do not send another announcement.
   const unchanged = checkoutHarness({
     reconcile: async () => ({
       status: "unchanged",
@@ -595,9 +750,9 @@ await test("checkout completion: blocked or Rails-owned creates no rows; only an
   assert.equal(
     (await handleCheckoutSessionCompleted(completedCheckout, unchanged.run, unchanged.deps))
       ?.status,
-    "active",
+    "unchanged",
   );
-  assert.deepEqual(unchanged.announced, ["local-subscription"]);
+  assert.deepEqual(unchanged.announced, []);
   // Applied: rows created once, announced once.
   const applied = checkoutHarness({});
   const result = await handleCheckoutSessionCompleted(completedCheckout, applied.run, applied.deps);
@@ -613,6 +768,7 @@ await test("checkout completion: blocked or Rails-owned creates no rows; only an
   assert.deepEqual(applied.steps, [
     "route event ownership",
     "load current subscription billing",
+    "store signed-in subscription checkout",
     "reconcile initial subscription",
   ]);
 });

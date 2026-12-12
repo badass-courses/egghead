@@ -5,6 +5,7 @@ import { z } from "zod";
 import { FixedMessageError } from "./alerts";
 import { cbBornCustomerMetadata, readOwnerMarker } from "./ownership/marker";
 import { checkoutCustomerDecision } from "./ownership/routing";
+import { allowsEggheadSite } from "./shadow/tenant";
 
 type RefusalReason = "customer_owned_by_rails" | "customer_flip_scheduled" | "marker_unrecognized";
 
@@ -77,7 +78,7 @@ export async function getCheckoutCustomer(input: {
     ? await customers.retrieve(mapping.identifier)
     : await customers.create(
         // A customer CourseBuilder creates is CourseBuilder's from the start (cb@0).
-        { email, metadata: { userId: user.id, ...cbBornCustomerMetadata() } },
+        { email, metadata: { userId: user.id, site: "egghead.io", ...cbBornCustomerMetadata() } },
         { idempotencyKey: `membership-customer-${key}-cb-born` },
       );
   const owner = await input.findCustomerOwner(customer.id);
@@ -89,6 +90,7 @@ export async function getCheckoutCustomer(input: {
     );
   if (
     customer.deleted ||
+    !allowsEggheadSite(customer.metadata["site"]) ||
     customer.livemode !== live ||
     (customer.metadata["userId"] && customer.metadata["userId"] !== user.id)
   )
