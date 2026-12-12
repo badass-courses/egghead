@@ -1024,8 +1024,8 @@ void test("subject filter native refuses non-candidates, subset Rails sets and a
   );
 });
 
-void test("subject full fact set is checked with and without a schema file", async (t) => {
-  await sequence(["schema", "no-schema"] as const, async (pathMode) => {
+void test("subject full fact set refusals leave no handoffs, and readback rejects unused Rails evidence", async (t) => {
+  await sequence(["schema", "no-schema", "readback"] as const, async (pathMode) => {
     await sequence(["missing", "extra", "duplicate"] as const, async (mode) => {
       await t.test(`${pathMode}:${mode}`, async () =>
         fixture(async (f) => {
@@ -1046,15 +1046,27 @@ void test("subject full fact set is checked with and without a schema file", asy
           const argv = [...f.args];
           argv[argv.indexOf("--rails-sha") + 1] = sha(bytes);
           if (pathMode === "no-schema") argv.splice(argv.indexOf("--schema-file"), 2);
+          if (pathMode === "readback")
+            argv.push(
+              "--readback-only",
+              path.join(f.dir, "unused-readback.sealed"),
+              "--readback-sha",
+              sha("unused"),
+            );
           const before = await subjectChecksums(f, false);
           await assert.rejects(
             runCli([...argv, ...scoped.filterArgs, "--out", f.out], f.env, {
               http: emptyHttp,
               emit: f.emit,
             }),
-            /RAILS_CANDIDATE_SET_MISMATCH/,
+            pathMode === "readback"
+              ? /READBACK_RAILS_EVIDENCE_NOT_USED/
+              : /RAILS_CANDIDATE_SET_MISMATCH/,
           );
           assert.deepEqual(await subjectChecksums(f, false), before);
+          await assert.rejects(readFile(f.out + ".candidates.json"), { code: "ENOENT" });
+          await assert.rejects(readFile(f.out + ".live-schema.sql"), { code: "ENOENT" });
+          await assert.rejects(readFile(f.out), { code: "ENOENT" });
         }),
       );
     });

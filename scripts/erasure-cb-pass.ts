@@ -462,6 +462,12 @@ export async function runCli(
   if (args.apply && env["EGGHEAD_ERASURE_OPERATOR"] !== "Lockjaw")
     refuse("LOCKJAW_OPERATOR_REQUIRED");
   if (args.apply && args["readback-only"]) refuse("READBACK_ONLY_NOT_APPLY");
+  // Readback verifies the saved plan and current DB state, not fresh Rails facts.
+  if (
+    args["readback-only"] &&
+    (args["rails-evidence"] !== undefined || args["rails-sha"] !== undefined)
+  )
+    refuse("READBACK_RAILS_EVIDENCE_NOT_USED");
   if (args.apply && !/^[A-Za-z0-9][A-Za-z0-9:._/-]{7,199}$/.test(args["grant-writer-paused"] ?? ""))
     refuse("GRANT_WRITER_PAUSED_ATTESTATION_REQUIRED");
   const sentinelGuardLive = args.apply
@@ -680,10 +686,6 @@ export async function runCli(
     )
       refuse("CANDIDATE_SET_WIDENED");
     const vanished = sealed?.targets.filter((target) => !matches.has(target.id)) ?? [];
-    if (!args.apply) {
-      await writeFile(`${out}.candidates.json`, fullCandidateBytes, { mode: 0o600, flag: "wx" });
-      await writeFile(`${out}.live-schema.sql`, ddl, { mode: 0o600, flag: "wx" });
-    }
     if (
       railsFile &&
       (railsFile.candidateSha256 !== sha(fullCandidateBytes) ||
@@ -692,6 +694,10 @@ export async function runCli(
         railsFile.facts.some((row) => !fullHmacs.has(row.hmac)))
     )
       refuse("RAILS_CANDIDATE_SET_MISMATCH");
+    if (!args.apply) {
+      await writeFile(`${out}.candidates.json`, fullCandidateBytes, { mode: 0o600, flag: "wx" });
+      await writeFile(`${out}.live-schema.sql`, ddl, { mode: 0o600, flag: "wx" });
+    }
     if (!args["schema-file"] || !args["rails-evidence"]) {
       if (args.apply) refuse("SCHEMA_AND_RAILS_EVIDENCE_REQUIRED");
       await writeFile(
