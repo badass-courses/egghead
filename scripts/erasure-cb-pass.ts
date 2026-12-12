@@ -73,7 +73,7 @@ import {
   ErasureError,
 } from "./erasure-cb-evidence";
 
-import { assertSubjectPin, parseSubjects, selectSubjects } from "./erasure-cb-subjects";
+import { assertSubjectPin, readPinnedSubjects, selectSubjects } from "./erasure-cb-subjects";
 
 const groupSchema = z.enum([
   "returned",
@@ -472,12 +472,12 @@ export async function runCli(
   const stripeKey = z.string().min(1).parse(env["ERASURE_STRIPE_READ_KEY"]);
   const out = z.string().min(1).parse(args.out);
   const now = Date.now();
-  const subjectBytes =
+  const subjectFile =
     args["subject-file"] !== undefined || args["subject-sha"] !== undefined
-      ? await pinnedFile(args["subject-file"], args["subject-sha"], "SUBJECT_FILE_PIN_REQUIRED")
+      ? await readPinnedSubjects(args["subject-file"], args["subject-sha"])
       : null;
-  const subjects = subjectBytes !== null ? parseSubjects(subjectBytes) : null;
-  const subjectSha256 = subjectBytes !== null ? sha(subjectBytes) : undefined;
+  const subjects = subjectFile?.subjects ?? null;
+  const subjectSha256 = subjectFile?.sha256;
   const subjectPin = subjectSha256 !== undefined ? { subjectSha256 } : {};
   const sourceBytes = await pinnedFile(
     args["source-proof"],
@@ -684,6 +684,14 @@ export async function runCli(
       await writeFile(`${out}.candidates.json`, fullCandidateBytes, { mode: 0o600, flag: "wx" });
       await writeFile(`${out}.live-schema.sql`, ddl, { mode: 0o600, flag: "wx" });
     }
+    if (
+      railsFile &&
+      (railsFile.candidateSha256 !== sha(fullCandidateBytes) ||
+        railsFile.facts.length !== fullHmacs.size ||
+        new Set(railsFile.facts.map((row) => row.hmac)).size !== fullHmacs.size ||
+        railsFile.facts.some((row) => !fullHmacs.has(row.hmac)))
+    )
+      refuse("RAILS_CANDIDATE_SET_MISMATCH");
     if (!args["schema-file"] || !args["rails-evidence"]) {
       if (args.apply) refuse("SCHEMA_AND_RAILS_EVIDENCE_REQUIRED");
       await writeFile(
@@ -710,14 +718,6 @@ export async function runCli(
       return 2;
     }
     if (!railsFile || !railsBytes) refuse("RAILS_EVIDENCE_PIN_REQUIRED");
-    if (railsFile.candidateSha256 !== sha(fullCandidateBytes))
-      refuse("RAILS_CANDIDATE_SET_MISMATCH");
-    if (
-      railsFile.facts.length !== fullHmacs.size ||
-      new Set(railsFile.facts.map((row) => row.hmac)).size !== fullHmacs.size ||
-      railsFile.facts.some((row) => !fullHmacs.has(row.hmac))
-    )
-      refuse("RAILS_CANDIDATE_SET_MISMATCH");
     const rails = new Map(railsFile.facts.map((row) => [row.hmac, row.evidence]));
     const targetData: Snapshot[] = [],
       targetById = new Map<string, Snapshot>();

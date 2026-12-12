@@ -1024,6 +1024,43 @@ void test("subject filter native refuses non-candidates, subset Rails sets and a
   );
 });
 
+void test("subject full fact set is checked with and without a schema file", async (t) => {
+  await sequence(["schema", "no-schema"] as const, async (pathMode) => {
+    await sequence(["missing", "extra", "duplicate"] as const, async (mode) => {
+      await t.test(`${pathMode}:${mode}`, async () =>
+        fixture(async (f) => {
+          const scoped = await subjectFixture(f);
+          const full = railsEvidenceSchema.parse(
+            openPlan(await readFile(f.railsPath, "utf8"), key, "rails-evidence"),
+          );
+          const first = full.facts[0];
+          assert.ok(first);
+          const facts =
+            mode === "missing"
+              ? full.facts.slice(1)
+              : mode === "extra"
+                ? [...full.facts, { ...first, hmac: sha("extra-subject") }]
+                : [...full.facts, first];
+          const bytes = sealPlan({ ...full, facts }, key, "rails-evidence");
+          await writeFile(f.railsPath, bytes);
+          const argv = [...f.args];
+          argv[argv.indexOf("--rails-sha") + 1] = sha(bytes);
+          if (pathMode === "no-schema") argv.splice(argv.indexOf("--schema-file"), 2);
+          const before = await subjectChecksums(f, false);
+          await assert.rejects(
+            runCli([...argv, ...scoped.filterArgs, "--out", f.out], f.env, {
+              http: emptyHttp,
+              emit: f.emit,
+            }),
+            /RAILS_CANDIDATE_SET_MISMATCH/,
+          );
+          assert.deepEqual(await subjectChecksums(f, false), before);
+        }),
+      );
+    });
+  });
+});
+
 void test("subject filter native preserves global payload discovery and its holds", async () =>
   fixture(async (f) => {
     const scoped = await subjectFixture(f);

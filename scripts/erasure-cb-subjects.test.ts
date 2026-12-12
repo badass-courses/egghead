@@ -1,7 +1,17 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { test } from "node:test";
-import { parseSubjects, selectSubjects, assertSubjectPin } from "./erasure-cb-subjects";
+import {
+  parseSubjects,
+  selectSubjects,
+  assertSubjectPin,
+  readPinnedSubjects,
+} from "./erasure-cb-subjects";
 import type { Match } from "./erasure-cb-model";
+const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const a = "a".repeat(64),
   b = "b".repeat(64),
   c = "c".repeat(64);
@@ -23,6 +33,36 @@ void test("subject manifest refuses empty, malformed, loose and non-HMAC inputs"
   ])
     assert.throws(() => parseSubjects(value), /SUBJECT_FILE_INVALID/);
 });
+void test("subject manifest refuses duplicate members including escaped key spellings", () => {
+  for (const text of [
+    `{"version":1,"version":1,"hmacs":["${a}"]}`,
+    `{"version":1,"hmacs":["${a}"],"hmacs":["${b}"]}`,
+    `{"version":1,"hmacs":["${a}"],"hmac\\u0073":["${b}"]}`,
+  ])
+    assert.throws(() => parseSubjects(text), /SUBJECT_FILE_INVALID/);
+});
+void test("subject raw-byte pins reject invalid UTF-8 and change with one byte", async () => {
+  const dir = await mkdtemp(path.join(process.env["TMPDIR"] ?? tmpdir(), "subject-byte-pin-"));
+  const file = path.join(dir, "manifest.json");
+  const original = Buffer.from(JSON.stringify({ version: 1, hmacs: [a] }));
+  const changed = Buffer.concat([original, Buffer.from("\n")]);
+  assert.notEqual(hash(original), hash(changed));
+  await writeFile(file, original);
+  assert.equal((await readPinnedSubjects(file, hash(original))).sha256, hash(original));
+  await writeFile(file, changed);
+  await assert.rejects(readPinnedSubjects(file, hash(original)), /SUBJECT_FILE_PIN_REQUIRED/);
+  assert.equal((await readPinnedSubjects(file, hash(changed))).sha256, hash(changed));
+  const invalidA = Buffer.concat([original, Buffer.from([0x80])]);
+  const invalidB = Buffer.concat([original, Buffer.from([0x81])]);
+  assert.equal(invalidA.toString("utf8"), invalidB.toString("utf8"));
+  assert.notEqual(hash(invalidA), hash(invalidB));
+  await writeFile(file, invalidA);
+  await assert.rejects(readPinnedSubjects(file, hash(invalidA)), /SUBJECT_FILE_INVALID/);
+  await writeFile(file, invalidB);
+  await assert.rejects(readPinnedSubjects(file, hash(invalidA)), /SUBJECT_FILE_PIN_REQUIRED/);
+  await assert.rejects(readPinnedSubjects(file, hash(invalidB)), /SUBJECT_FILE_INVALID/);
+});
+
 void test("subject selection keeps all own-login identities and never mutates global discovery", () => {
   const matches = new Map<string, Match>([
     ["one", { hmac: a, rawEmails: [] }],
