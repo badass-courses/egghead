@@ -885,8 +885,21 @@ void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise,
     "sensitive.fixture@example.invalid subject=9876543210912345 " + "f".repeat(64);
   const quoted = JSON.stringify(privateMessage);
   const failures = [
-    { name: "input", stage: "input", patch: "", input: privateMessage },
-    { name: "boot", stage: "boot", patch: "raise KeyError, " + quoted },
+    {
+      name: "input",
+      stage: "input",
+      family: "none",
+      exception: "RuntimeError",
+      patch: "",
+      input: privateMessage,
+    },
+    {
+      name: "boot",
+      stage: "boot",
+      family: "none",
+      exception: "KeyError",
+      patch: "raise KeyError, " + quoted,
+    },
     {
       name: "users",
       stage: "read",
@@ -946,14 +959,28 @@ void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise,
     {
       name: "encode",
       stage: "encode",
+      family: "none",
+      exception: "KeyError",
       patch:
         "ErasureCbSupport.define_singleton_method(:seal) { |*args| raise KeyError, " +
         quoted +
         " }",
     },
     {
+      name: "encode_unknown",
+      stage: "encode",
+      family: "none",
+      exception: "other",
+      patch:
+        "StageSensitive987654321 = Class.new(StandardError); ErasureCbSupport.define_singleton_method(:seal) { |*args| raise StageSensitive987654321, " +
+        quoted +
+        " }",
+    },
+    {
       name: "transport",
       stage: "transport",
+      family: "none",
+      exception: "IOError",
       patch:
         "ErasureCbSupport.define_singleton_method(:transport) { |*args| raise IOError, " +
         quoted +
@@ -962,6 +989,8 @@ void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise,
     {
       name: "write",
       stage: "transport",
+      family: "none",
+      exception: "IOError",
       patch:
         "ERASURE_CB_TRANSPORT_OUTPUT.define_singleton_method(:write) { |*args| raise IOError, " +
         quoted +
@@ -970,6 +999,8 @@ void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise,
     {
       name: "short_write",
       stage: "transport",
+      family: "none",
+      exception: "IOError",
       patch: "ERASURE_CB_TRANSPORT_OUTPUT.define_singleton_method(:write) { |*args| 0 }",
     },
   ];
@@ -995,10 +1026,10 @@ void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise,
             .object({
               event: z.literal("rails_task_failed"),
               code: z.literal("RAILS_TASK_BOOTSTRAP_INVALID"),
-              stage: z.string(),
+              stage: z.enum(["input", "boot", "read", "encode", "transport"]),
               elapsed_ms: z.number().int().nonnegative(),
-              fact_family: z.string().optional(),
-              exception_class: z.string().optional(),
+              fact_family: z.string(),
+              exception_class: z.string(),
             })
             .strict()
             .parse(JSON.parse(failed.stderr));
@@ -1149,6 +1180,8 @@ void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise,
           code: z.literal("RAILS_TASK_BOOTSTRAP_INVALID"),
           stage: z.literal("input"),
           elapsed_ms: z.number().int().nonnegative(),
+          fact_family: z.literal("none"),
+          exception_class: z.literal("RuntimeError"),
         })
         .strict()
         .parse(JSON.parse(failed.stderr));
@@ -1231,6 +1264,24 @@ void test("chunk capture refuses every incomplete or conflicting frame before de
   );
   const invalid = [
     { code: "TRANSPORT_HEADER_MISSING", text: line + "\n" },
+    { code: "TRANSPORT_MIXED_CAPTURE", text: line + "\n" + captureFrames(records) },
+    { code: "TRANSPORT_MIXED_CAPTURE", text: captureFrames(records) + line + "\n" },
+    {
+      code: "TRANSPORT_MIXED_CAPTURE",
+      text: JSON.stringify({
+        events: [line, ...captureFrames(records).trim().split("\n")].map((message) => ({
+          message,
+        })),
+      }),
+    },
+    {
+      code: "TRANSPORT_MIXED_CAPTURE",
+      text: JSON.stringify({
+        events: [...captureFrames(records).trim().split("\n"), line].map((message) => ({
+          message,
+        })),
+      }),
+    },
     { code: "TRANSPORT_HEADER_DUPLICATE", text: captureFrames([header, ...records]) },
     {
       code: "TRANSPORT_HEADER_INVALID",
@@ -1289,6 +1340,14 @@ void test("chunk capture refuses every incomplete or conflicting frame before de
       (error: unknown) => error instanceof Error && error.message === code,
     );
     await assert.rejects(stat(out), /ENOENT/);
+    console.log(
+      JSON.stringify({
+        event: "rails_chunk_refusal_proof",
+        code,
+        beforePrivateKeyHandling: true,
+        outputAbsent: true,
+      }),
+    );
   });
 });
 void test("chunk capture rejects a missing declared chunk before any decryption", () => {
@@ -1321,4 +1380,97 @@ void test("key resolution uses production name first, supports fallback, and rej
     /SUPPRESSION_KEY_ENV_CONFLICT/,
   );
   assert.throws(() => suppressionKey({}), /SUPPRESSION_KEY_REQUIRED/);
+});
+
+void test("actual parent and revised Rails evidence produce byte-identical sealed files with fixed clock and nonce", async () => {
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const fixture = fileURLToPath(new URL("fixtures/erasure-cb/", import.meta.url));
+  const dir = await mkdtemp(
+    path.join(
+      process.env["TMPDIR"] ?? path.join(homedir(), ".cache"),
+      "rails-parent-differential-",
+    ),
+  );
+  const vectors = z
+    .object({ key: z.string() })
+    .parse(JSON.parse(await readFile(path.join(fixture, "normalization-vectors.json"), "utf8")));
+  const artifacts: { sealed: string; payload: string }[] = [];
+  await sequence(["88bb729dc3627e64c2c1dcdcdf613baed0d1c48f", "working-tree"], async (revision) => {
+    const revisionDir = path.join(dir, revision);
+    await mkdir(revisionDir);
+    const supportPath = path.join(revisionDir, "rails-erasure-cb-support.rb");
+    const evidencePath = path.join(revisionDir, "rails-erasure-cb-evidence.rb");
+    await sequence(
+      [
+        ["support", supportPath],
+        ["evidence", evidencePath],
+      ],
+      async ([name, target]) => {
+        assert.ok(target);
+        const source =
+          revision === "working-tree"
+            ? await readFile(path.join(root, "scripts/rails-erasure-cb-" + name + ".rb"), "utf8")
+            : (
+                await run("git", ["show", revision + ":scripts/rails-erasure-cb-" + name + ".rb"], {
+                  cwd: root,
+                })
+              ).stdout;
+        await writeFile(target, source, { mode: 0o600 });
+      },
+    );
+    const out = path.join(dir, revision + "-sealed");
+    const payload = path.join(dir, revision + "-payload");
+    const originalSeal = path.join(dir, revision + "-original-seal");
+    const script = [
+      "require 'time'; require " + JSON.stringify(supportPath),
+      "Time.define_singleton_method(:now) { Time.utc(2026, 12, 10, 0, 0, 0, 123000) }",
+      "OpenSSL::Random.define_singleton_method(:random_bytes) { |size| 'N'.b * size }",
+      "module ErasureCbSupport; class << self; alias_method :differential_original_seal, :seal; def seal(payload, key); bytes = differential_original_seal(payload, key); File.binwrite(ENV.fetch('DIFFERENTIAL_PAYLOAD'), JSON.generate(payload)); File.binwrite(ENV.fetch('DIFFERENTIAL_SEAL'), bytes); bytes; end; end; end",
+      "require " + JSON.stringify(path.join(fixture, "rails-runner.rb")),
+      "load " + JSON.stringify(evidencePath),
+    ].join("\n");
+    const result = await run("ruby", ["-e", script], {
+      cwd: root,
+      env: {
+        ...process.env,
+        ERASURE_FIXTURE_MODELS_ONLY: "1",
+        ERASURE_SUPPRESSION_HMAC_KEY: vectors.key,
+        EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: vectors.key,
+        ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM: pair.publicKey,
+        ERASURE_CANDIDATE_FILE: path.join(fixture, "candidates.json"),
+        ERASURE_DATE_AUTHORITY_FILE: path.join(fixture, "authority.json"),
+        ERASURE_DATE_AUTHORITY_SHA256: transportSha(
+          await readFile(path.join(fixture, "authority.json")),
+        ),
+        ERASURE_RAILS_EVIDENCE_OUT: out,
+        DIFFERENTIAL_PAYLOAD: payload,
+        DIFFERENTIAL_SEAL: originalSeal,
+      },
+    });
+    assert.equal(result.stderr, "");
+    const sealedBytes = await readFile(out, "utf8");
+    assert.equal(sealedBytes, await readFile(originalSeal, "utf8"));
+    const envelope =
+      revision === "working-tree" ? transportLineFromCapture(result.stdout) : result.stdout.trim();
+    assert.equal(decryptTransport(envelope, pair.privateKey).toString(), sealedBytes);
+    artifacts.push({ sealed: sealedBytes, payload: await readFile(payload, "utf8") });
+  });
+  const [parent, revised] = artifacts;
+  assert.ok(parent && revised);
+  assert.equal(revised.payload, parent.payload);
+  assert.equal(revised.sealed, parent.sealed);
+  console.log(
+    JSON.stringify({
+      event: "rails_parent_byte_differential",
+      parent: "88bb729dc3627e64c2c1dcdcdf613baed0d1c48f",
+      clock: "2026-12-10T00:00:00.123Z",
+      nonceInjection: "test process only; fixed N bytes",
+      payloadSha256: transportSha(parent.payload),
+      sealedSha256: transportSha(parent.sealed),
+      sealedBytes: Buffer.byteLength(parent.sealed),
+      payloadIdentical: true,
+      originalSealIdentical: true,
+      evidenceFileIdentical: true,
+    }),
+  );
 });

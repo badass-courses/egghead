@@ -176,8 +176,20 @@ export function transportLineFromCapture(bytes: string): string {
   }
   let header: z.infer<typeof headerSchema> | undefined;
   const chunks: z.infer<typeof chunkSchema>[] = [];
+  let hasUnframedEnvelope = false;
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim();
+    // A legacy recipient envelope is not profile noise, even if it is malformed.
+    // Detect it independently of frame order and refuse mixed evidence before crypto.
+    if (/^[A-Za-z0-9+/]+={0,2}$/.test(line)) {
+      try {
+        const legacy = z.object({ algorithm: z.literal("RSA-3072-OAEP-SHA256+AES-256-GCM") });
+        if (legacy.safeParse(JSON.parse(Buffer.from(line, "base64").toString("utf8"))).success)
+          hasUnframedEnvelope = true;
+      } catch {
+        // Non-envelope startup text remains ignorable.
+      }
+    }
     let value: unknown;
     try {
       value = JSON.parse(line);
@@ -204,6 +216,7 @@ export function transportLineFromCapture(bytes: string): string {
       chunks.push(parsed.data);
     }
   }
+  if (hasUnframedEnvelope && (header || chunks.length > 0)) refuse("TRANSPORT_MIXED_CAPTURE");
   if (!header) refuse("TRANSPORT_HEADER_MISSING");
   const indexes = new Set<number>();
   for (const chunk of chunks) {

@@ -38,11 +38,9 @@ module ErasureCbSupport
     def failure(error)
       event = { event: 'rails_task_failed', code: 'RAILS_TASK_BOOTSTRAP_INVALID',
         stage: @stage, elapsed_ms: Process.clock_gettime(Process::CLOCK_MONOTONIC, :millisecond) - @started_ms }
-      if @stage == 'read'
-        event[:fact_family] = @family
-        name = error.class.name
-        event[:exception_class] = EXCEPTIONS.include?(name) ? name : 'other'
-      end
+      event[:fact_family] = @stage == 'read' ? @family : 'none'
+      name = error.class.name
+      event[:exception_class] = EXCEPTIONS.include?(name) ? name : 'other'
       event
     end
   end
