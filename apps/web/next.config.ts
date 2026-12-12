@@ -15,9 +15,20 @@ if (noindex !== "" && noindex !== "1") {
 const nextConfig: NextConfig = {
   cacheComponents: true,
   async headers() {
-    return noindex === "1"
-      ? [{ source: "/:path*", headers: [{ key: "X-Robots-Tag", value: "noindex, nofollow" }] }]
-      : [];
+    return [
+      ...(noindex === "1"
+        ? [{ source: "/:path*", headers: [{ key: "X-Robots-Tag", value: "noindex, nofollow" }] }]
+        : []),
+      // Cover login HTML/redirects as well as progressive and fetch actions.
+      // Next already sets no-store for actions; keep page responses explicit.
+      ...["/api/auth/:path*", "/login"].map((source) => ({
+        source,
+        headers: [
+          { key: "Cache-Control", value: "no-store" },
+          { key: "Pragma", value: "no-cache" },
+        ],
+      })),
+    ];
   },
   // legacyRedirectsForNextConfig() puts Next's trailing-slash redirect back
   // after one-hop trailing-slash twins of the legacy rules.
