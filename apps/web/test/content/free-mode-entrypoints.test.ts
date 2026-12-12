@@ -128,3 +128,25 @@ it("subscription checkout retains the existing sign-in gate with the flag off", 
   expect(calls.currentUser).toHaveBeenCalledOnce();
   expect(calls.checkout).not.toHaveBeenCalled();
 });
+
+it.each([undefined, "0", "1"])(
+  "refuses direct pilot submissions when sales are unavailable (%s)",
+  async (flag) => {
+    vi.stubEnv("EGGHEAD_FREE_MODE", undefined);
+    vi.stubEnv("EGGHEAD_RUNTIME", "production");
+    vi.stubEnv("EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED", flag);
+    vi.stubEnv("EGGHEAD_SUBSCRIPTION_WRITER_ENABLED", undefined);
+    const form = new FormData();
+    form.set("checkout", "individual");
+    form.set("productId", "egghead-pro");
+    form.set("priceId", "egghead-pro-annual");
+    form.set("quantity", "1");
+    form.set("quotedCents", "15000");
+    await expect(startSubscriptionCheckout(form)).rejects.toThrow(
+      "redirect:/pricing?checkout=individual",
+    );
+    expect(calls.currentUser).not.toHaveBeenCalled();
+    expect(calls.writes).not.toHaveBeenCalled();
+    expect(calls.checkout).not.toHaveBeenCalled();
+  },
+);

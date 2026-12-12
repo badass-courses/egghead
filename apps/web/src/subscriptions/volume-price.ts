@@ -1,3 +1,4 @@
+import { matchesProTiers } from "@egghead/core/membership-offer";
 import type { Price } from "@coursebuilder/core/schemas/price-schema";
 import { z } from "zod";
 import { FixedMessageError } from "./alerts";
@@ -44,16 +45,7 @@ export function verifiedVolumePrice(raw: unknown) {
   if (!facts.success) unavailable();
   const stripe = facts.data;
   const cadence = proInterval(stripe.recurring.interval, stripe.recurring.interval_count);
-  if (!cadence) unavailable();
-  for (const [index, tier] of stripe.tiers.entries()) {
-    if (
-      tier.up_to !== PRO_BANDS[index] ||
-      tier.unit_amount !== proSeatCents(cadence, tier.up_to ?? 100) ||
-      (tier.unit_amount_decimal != null && Number(tier.unit_amount_decimal) !== tier.unit_amount) ||
-      (tier.flat_amount_decimal != null && Number(tier.flat_amount_decimal) !== 0)
-    )
-      unavailable();
-  }
+  if (!cadence || !matchesProTiers(cadence, stripe.tiers)) unavailable();
   return { stripePrice: stripe, cadence };
 }
 
@@ -108,6 +100,12 @@ export async function resolveProPrice(
     merchantProduct.identifier,
     configuration.live,
   );
+  if (
+    configuration.live &&
+    (stripePrice.product !== process.env["EGGHEAD_PRO_PRODUCT"] ||
+      stripePrice.id !== process.env["EGGHEAD_PRO_" + cadence.toUpperCase() + "_PRICE"])
+  )
+    unavailable();
   if (quote !== String(proSeatCents(cadence, quantity) * quantity)) unavailable();
   return { stripePrice, merchantProduct };
 }

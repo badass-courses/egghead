@@ -6,6 +6,7 @@ import { redirect } from "next/navigation";
 import { getCurrentUser } from "../../coursebuilder/current-user";
 import { safeErrorSummary } from "../../subscriptions/alerts";
 import { createMembershipCheckout } from "../../subscriptions/checkout";
+import { subscriptionCheckoutReady } from "../../subscriptions/configuration";
 import { parseCheckoutSelection } from "../../subscriptions/checkout-selection";
 import { ErasureSentinelRefusal } from "@egghead/core/erasure-sentinel";
 
@@ -14,6 +15,9 @@ export async function startSubscriptionCheckout(formData: FormData) {
   const offer = formData.get("checkout");
   const pricing = offer === "individual" ? "/pricing?checkout=individual" : "/pricing";
   const failureUrl = offer === "individual" ? pricing + "&error=" : pricing + "?error=";
+  // A submitted form may predate a pause. Refuse the pilot action before
+  // auth, data access or a provider call, including on an empty preview.
+  if (offer === "individual" && !subscriptionCheckoutReady()) redirect(pricing);
   const user = await getCurrentUser();
   if (!user?.id)
     redirect(

@@ -1,4 +1,4 @@
-import { eq, inArray } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 
 import { getMembershipDatabase } from "./database";
@@ -50,7 +50,10 @@ async function customerSubscriptionIds(database: Database, stripeCustomerId: str
       merchantSubscription,
       eq(merchantSubscription.id, subscription.merchantSubscriptionId),
     )
-    .innerJoin(merchantCustomer, eq(merchantCustomer.id, merchantSubscription.merchantCustomerId))
+    .innerJoin(
+      merchantCustomer,
+      eq(merchantSubscription.merchantCustomerId, sql`CAST(${merchantCustomer.id} AS BINARY)`),
+    )
     .where(eq(merchantCustomer.identifier, stripeCustomerId))
     .limit(LOCAL_ROW_LIMIT);
   return rows.map((row) => row.id);

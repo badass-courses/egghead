@@ -350,11 +350,11 @@ export async function runCheckoutCreation(
         // so it checks both the sent receipt and the buyer's current seat.
         if (typeof claim === "object")
           throw new RetryAfterError("Checkout announcement pending", new Date(claim.retryAt));
-        if (claim)
-          reportSubscriptionReceipt("checkout-seat-verified", {
-            reference: checkoutSupportReference(sessionId),
-          });
-        return claim;
+        if (!claim) return false;
+        reportSubscriptionReceipt("checkout-seat-verified", {
+          reference: checkoutSupportReference(sessionId),
+        });
+        return true;
       });
       if (first === "missing-seat") return first;
       if (!first) return "already-announced";

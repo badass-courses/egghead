@@ -8,6 +8,7 @@ import { inngest } from '@/inngest/inngest.server'
 import { acceptanceProblem, profileCreationProblem } from '@/lib/invites/invite-rules'
 
 const email = z.string().trim().pipe(z.email().max(254))
+const maxBody = 32768
 const response = z.discriminatedUnion('step', [
 	z.strictObject({ step: z.literal('accept'), email }),
 	z.strictObject({
@@ -22,10 +23,13 @@ const response = z.discriminatedUnion('step', [
 		profileImageUrl: z
 			.url()
 			.max(2048)
-			.refine((url) => new URL(url).origin === 'https://res.cloudinary.com'),
+			.refine((url) => URL.canParse(url) && new URL(url).origin === 'https://res.cloudinary.com'),
 	}),
 ])
-const submission = z.strictObject({ inviteId: z.string().regex(/^[a-zA-Z0-9_-]{1,191}$/), input: response })
+const submission = z.strictObject({
+	inviteId: z.string().regex(/^[a-zA-Z0-9_-]{1,191}$/),
+	input: response,
+})
 const reply = (status: number) =>
 	new Response(null, { status, headers: { 'Cache-Control': 'private, no-store' } })
 
@@ -35,10 +39,33 @@ export async function POST(request: Request) {
 		request.headers.get('origin') !== new URL(request.url).origin ||
 		request.headers.get('content-type') !== 'application/json' ||
 		request.headers.has('next-action') ||
-		Number(request.headers.get('content-length') ?? '0') > 32768
+		request.headers.has('content-encoding')
 	)
 		return reply(403)
-	const parsed = submission.safeParse(await request.json().catch(() => null))
+	if (!request.body) return reply(400)
+	if (Number(request.headers.get('content-length') ?? '0') > maxBody) return reply(413)
+	const chunks: Uint8Array[] = []
+	let bytes = 0
+	const reader = request.body.getReader()
+	try {
+		while (true) {
+			const { value, done } = await reader.read()
+			if (done) break
+			bytes += value.byteLength
+			if (bytes > maxBody) {
+				await reader.cancel().catch(() => {})
+				return reply(413)
+			}
+			chunks.push(value)
+		}
+	} catch {
+		return reply(400)
+	} finally {
+		reader.releaseLock()
+	}
+	const parsed = submission.safeParse(
+		await new Response(Buffer.concat(chunks)).json().catch(() => null)
+	)
 	if (!parsed.success) return reply(400)
 	const { inviteId, input } = parsed.data
 	const invite = await db.query.invites.findFirst({

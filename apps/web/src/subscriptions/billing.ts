@@ -207,14 +207,17 @@ export async function getMembershipBillingPortalUrl(userId: string) {
     const customerId = typeof customer === "string" ? customer : customer.id;
 
     if (productionWriterRequested())
-      return membershipPortal(
+      return await membershipPortal(
         membership.paymentsAdapter.stripe,
         customerId,
         membership.stripeSubscription.id,
         userId,
         `${getSiteUrl()}/profile`,
       );
-    return membership.paymentsAdapter.getBillingPortalUrl(customerId, `${getSiteUrl()}/profile`);
+    return await membership.paymentsAdapter.getBillingPortalUrl(
+      customerId,
+      `${getSiteUrl()}/profile`,
+    );
   } catch {
     return null;
   }

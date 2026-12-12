@@ -4,6 +4,7 @@ import {
 	MEMBERSHIP_ORIGIN,
 	MEMBERSHIP_PROFILE,
 	PORTAL_LABEL,
+	PRO_BANDS,
 	membershipCustomerMetadata,
 	hostedMembershipCheckout,
 	proSeatCents,
@@ -14,6 +15,7 @@ import {
 	MEMBER_PATH,
 	SETUP_PATH,
 	signMembershipRequest,
+	openMembershipReply,
 } from '@egghead/core/membership-request'
 import { handleMembershipRequest, type Environment } from '../../src/server/membership/requests'
 import { decideAccess } from '../../src/server/access-policy'
@@ -109,7 +111,11 @@ function fixture(interval: ProInterval = 'annual') {
 			interval_count: interval === 'quarterly' ? 3 : 1,
 			usage_type: 'licensed',
 		},
-		tiers: [{ up_to: 4, unit_amount: cents, unit_amount_decimal: String(cents) }],
+		unit_amount: null,
+		tiers: PRO_BANDS.map((up_to) => {
+			const unit_amount = proSeatCents(interval, up_to ?? 100)
+			return { up_to, unit_amount, unit_amount_decimal: String(unit_amount), flat_amount: null }
+		}),
 	}
 	const order = hostedMembershipCheckout({
 		userId,
@@ -176,8 +182,13 @@ function fixture(interval: ProInterval = 'annual') {
 		retrieve: getProfile,
 	})
 	const provider = vi.fn(async () => stripe)
-	const send = (input: unknown, env: Environment = live) =>
-		handleMembershipRequest(signed(input), MEMBER_PATH, provider, env)
+	const send = async (input: unknown, env: Environment = live) => {
+		const request = signed(input)
+		const response = await handleMembershipRequest(request, MEMBER_PATH, provider, env)
+		if (!response.ok) return response
+		const sealed = await response.json()
+		return Response.json(openMembershipReply(sealed, key, request.headers))
+	}
 	const provision = (env: Environment = setup) =>
 		handleMembershipRequest(signed(setupRequest, SETUP_PATH, operator), SETUP_PATH, provider, env)
 	return {
@@ -295,6 +306,35 @@ it('refuses generic operations, injected Stripe parameters and erased identities
 		expect((await send(input)).status).toBe(400)
 	expect(provider).not.toHaveBeenCalled()
 })
+it('repeated portal requests return no readable URL and use the original Stripe operation', async () => {
+	const f = fixture()
+	f.plans.mockResolvedValue({ has_more: false, data: [f.plan] })
+	const request = signed(portal)
+	const captures = await Promise.all(
+		[request.clone(), request].map(async (copy) => {
+			const result = await handleMembershipRequest(copy, MEMBER_PATH, f.provider, live)
+			expect(result.status).toBe(200)
+			expect(result.headers.get('cache-control')).toContain('no-store')
+			const sealed = await result.json()
+			expect(typeof sealed).toBe('string')
+			expect(sealed).not.toContain('billing.stripe.com')
+			expect(sealed).not.toContain(customerId)
+			expect(openMembershipReply(sealed, key, request.headers)).toEqual({
+				url: 'https://billing.stripe.com/p/session/synthetic',
+			})
+			expect(() => openMembershipReply(sealed, operator, request.headers)).toThrow()
+			expect(() => openMembershipReply(sealed, key, signed(sale).headers)).toThrow()
+			const other = new Headers(request.headers)
+			other.set('x-membership-id', '8a0b4864-c40d-45df-a13f-0df520369e64')
+			expect(() => openMembershipReply(sealed, key, other)).toThrow()
+			expect(() => openMembershipReply(sealed.slice(1), key, request.headers)).toThrow()
+			return sealed
+		})
+	)
+	expect(captures[0]).not.toBe(captures[1])
+	expect(f.openPortal.mock.calls[0]).toEqual(f.openPortal.mock.calls[1])
+	expect(f.openPortal.mock.calls[0]?.[1]).toEqual({ idempotencyKey: 'egghead-pro-portal-' + id })
+})
 it('creates only the marked customer and retries with the identical idempotency key', async () => {
 	const { send, createCustomer } = fixture()
 	for (let i = 0; i < 2; i++)
@@ -333,6 +373,34 @@ it.each(['annual', 'quarterly', 'monthly'] as const)(
 		expect(order.success_url.startsWith(MEMBERSHIP_ORIGIN + '/thanks/subscription?')).toBe(true)
 	}
 )
+it.each(['annual', 'quarterly', 'monthly'] as const)(
+	'checks each %s volume tier, flat fees and decimals',
+	async (interval) => {
+		const f = fixture(interval)
+		for (const index of PRO_BANDS.keys()) {
+			for (const change of [
+				{ up_to: 0 },
+				{ unit_amount: 1 },
+				{ unit_amount_decimal: '0.001' },
+				{ flat_amount: 1 },
+				{ flat_amount_decimal: '1' },
+			]) {
+				const tiers = f.price.tiers.map((tier, n) => (n === index ? { ...tier, ...change } : tier))
+				f.readPrice.mockResolvedValueOnce({ ...f.price, tiers })
+				expect(
+					(
+						await f.send({
+							...sale,
+							priceId: 'egghead-pro-' + interval,
+							stripePriceId: 'price_' + interval,
+						})
+					).status
+				).toBe(503)
+			}
+		}
+		expect(f.open).not.toHaveBeenCalled()
+	}
+)
 it('rejects mismatched prices, owners, live modes and existing subscriptions before starting checkout', async () => {
 	const f = fixture()
 	const refused = async (input = sale) => expect((await f.send(input)).status).toBe(503)
@@ -359,6 +427,8 @@ it('rejects mismatched prices, owners, live modes and existing subscriptions bef
 	f.plans.mockResolvedValueOnce({ has_more: false, data: [f.plan] })
 	await refused()
 	f.plans.mockResolvedValueOnce({ has_more: true, data: [] })
+	await refused()
+	f.plans.mockResolvedValueOnce({ has_more: false, data: [{ ...f.plan, status: 'canceled' }] })
 	await refused()
 	expect(f.open).not.toHaveBeenCalled()
 })

@@ -71,6 +71,17 @@ function prepareDatabase() {
 
 prepareDatabase();
 const pool = localDocker.getEggheadMysqlPool();
+// Match the two older, differently collated production tables. This only
+// runs on the disposable loopback *_test database checked above. All other
+// tables in a fresh MySQL 8 fixture use utf8mb4_0900_ai_ci.
+await Promise.all([
+  pool.query(
+    "ALTER TABLE egghead_Subscription CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci",
+  ),
+  pool.query(
+    "ALTER TABLE egghead_MerchantSubscription CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci",
+  ),
+]);
 const database = getMembershipDatabase();
 await pool.query(
   "INSERT IGNORE INTO egghead_MerchantAccount (id, label, identifier, status) VALUES ('it-account', 'stripe', 'it-stripe', 1)",
@@ -2178,6 +2189,7 @@ async function exerciseCheckout(
       },
       waitForEvent: async () => assert.fail("Unexpected deleted-customer wait"),
     };
+    const receipts = mock.method(console, "info");
     const access = () => evaluateContentAccessForUser({ userId: user.id });
     try {
       process.env["EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED"] = "1";
@@ -2299,7 +2311,11 @@ async function exerciseCheckout(
         scenario === "erased-after-payment" ||
         scenario === "wrong-customer" ||
         scenario === "missing-buyer";
+      const seatReceipts = receipts.mock.calls.filter(({ arguments: args }) =>
+        String(args[0]).includes("receipt=checkout-seat-verified"),
+      );
       if (scenario === "no-seat") {
+        assert.equal(seatReceipts.length, 0);
         assert.equal(sent.length, 0);
         assert.equal((await access()).granted, false);
         assert.equal(await hasCheckoutReceipt("access-alarm", id.session), true);
@@ -2325,6 +2341,7 @@ async function exerciseCheckout(
       assert.equal(Number(sessions?.["n"]), held ? 0 : 1);
       assert.equal(Number(subscriptions?.["n"]), held ? 0 : 1);
       assert.equal(sent.length, held ? 0 : 1);
+      assert.equal(seatReceipts.length, held ? 0 : 1);
       if (held) {
         const reason =
           scenario === "offer-mismatch" ? "checkout-offer-mismatch" : "checkout-buyer-unverified";
@@ -2336,9 +2353,24 @@ async function exerciseCheckout(
         );
         return;
       }
-      const first = z
-        .object({ status: z.literal("active"), subscriptionId: z.string() })
-        .parse(attempts.find((outcome) => outcome?.status === "active"));
+      // If one delivery applies the state and the other claims the announcement,
+      // the first can retry and both final responses can be "unchanged".
+      // Check the single committed active row as well as both outcomes.
+      const [first] = z
+        .tuple([z.object({ status: z.literal("active"), subscriptionId: z.string() })])
+        .parse(
+          await rows(
+            "SELECT s.id AS subscriptionId, s.status FROM egghead_Subscription s JOIN egghead_MerchantSubscription ms ON ms.id = s.merchantSubscriptionId WHERE ms.identifier = ?",
+            [id.subscription],
+          ),
+        );
+      for (const attempt of attempts) {
+        assert.ok(attempt?.status === "active" || attempt?.status === "unchanged");
+        if (attempt.status === "active") assert.equal(attempt.subscriptionId, first.subscriptionId);
+      }
+      if (outcomes.every((result) => result.status === "fulfilled"))
+        assert.ok(attempts.some((attempt) => attempt?.status === "active"));
+      assert.equal(await hasCheckoutReceipt("announcement", id.session), true);
       const seeded = {
         subscriptionId: first.subscriptionId,
         stripeSubscriptionId: id.subscription,
@@ -2400,6 +2432,7 @@ async function exerciseCheckout(
       assert.equal(sent.length, 1);
       assert.equal(await hasCheckoutReceipt("access-alarm", id.session), false);
     } finally {
+      receipts.mock.restore();
       delete process.env["EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED"];
       delete process.env["EGGHEAD_SUBSCRIPTION_PRODUCT_ID"];
       restore.toReversed().forEach((undo) => undo());

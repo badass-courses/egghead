@@ -5,6 +5,7 @@ import type { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provid
 import {
   MEMBER_PATH,
   signMembershipRequest,
+  openMembershipReply,
   isMembershipKey,
   type MembershipRequest,
 } from "@egghead/core/membership-request";
@@ -33,7 +34,7 @@ async function submit(input: MembershipRequest): Promise<unknown> {
       signal: AbortSignal.timeout(15_000),
     });
     if (result.ok && result.headers.get("content-type")?.startsWith("application/json"))
-      return await result.json();
+      return openMembershipReply(await result.json(), key, new Headers(headers));
   } catch {
     // Never report a URL, customer or response body to application logs.
   }
@@ -48,7 +49,9 @@ type Client = StripePaymentAdapter["stripe"];
 const customerReference = z.object({ id: z.string().regex(/^cus_[a-zA-Z0-9]+$/) });
 const hostedSession = z.object({
   id: z.string().regex(/^cs_live_[a-zA-Z0-9]+$/),
-  url: z.url().refine((url) => new URL(url).origin === "https://checkout.stripe.com"),
+  url: z
+    .url()
+    .refine((url) => URL.canParse(url) && new URL(url).origin === "https://checkout.stripe.com"),
   expires_at: z.number().int().positive(),
   livemode: z.literal(true),
 });
@@ -96,7 +99,9 @@ export async function expireBuilderCheckout(
 export async function builderPortal(input: Extract<MembershipRequest, { action: "portal" }>) {
   const result = z
     .object({
-      url: z.url().refine((url) => new URL(url).origin === "https://billing.stripe.com"),
+      url: z
+        .url()
+        .refine((url) => URL.canParse(url) && new URL(url).origin === "https://billing.stripe.com"),
     })
     .safeParse(await submit(input));
   if (!result.success) unavailable();

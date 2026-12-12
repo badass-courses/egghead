@@ -62,6 +62,13 @@ it("denies arbitrary access on the pool before opening a connection", async () =
   try {
     const guarded = membershipConnection(pool);
     expect(guarded.pool).toBeUndefined();
+    expect(Object.getOwnPropertyDescriptors(guarded)).toEqual({});
+    expect(Reflect.ownKeys(guarded)).toEqual([]);
+    expect(Object.getPrototypeOf(guarded)).toBeNull();
+    expect("pool" in guarded).toBe(false);
+    expect("getConnection" in guarded).toBe(true);
+    expect(Reflect.set(guarded, "pool", pool)).toBe(false);
+    expect(Reflect.defineProperty(guarded, "query", { value: vi.fn() })).toBe(false);
     expect(Reflect.get(guarded, "connection")).toBeUndefined();
     expect(() => guarded.query("SELECT * FROM egghead_User")).toThrow("outside");
     expect(() => guarded.execute("DELETE FROM egghead_Entitlement")).toThrow("outside");

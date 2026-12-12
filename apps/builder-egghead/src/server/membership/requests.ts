@@ -4,6 +4,7 @@ import {
 	MEMBER_PATH,
 	SETUP_PATH,
 	verifyMembershipRequest,
+	sealMembershipReply,
 	isMembershipKey,
 	type MembershipRequest,
 } from '@egghead/core/membership-request'
@@ -117,7 +118,7 @@ export async function handleMembershipRequest(
 		// Pausing new sales keeps the existing member's portal available.
 		if (operation.action !== 'portal' && env['EGGHEAD_MEMBERSHIP_SALES'] !== '1') return refuse(503)
 		const result = await runPayment(await stripe(), operation, requestId, env)
-		return Response.json(result, { headers: noStore })
+		return Response.json(sealMembershipReply(result, key, request.headers), { headers: noStore })
 	} catch {
 		console.warn('Egghead membership request refused', {
 			requestId,
