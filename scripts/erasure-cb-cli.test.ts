@@ -1046,6 +1046,165 @@ void test("subject filter native preserves global payload discovery and its hold
     assert.deepEqual(await subjectChecksums(f, false), before);
   }));
 
+void test("subject r2 filtered guard matrix", async (t) => {
+  await sequence(
+    [
+      "authority-allowed",
+      "authority-held",
+      "preaxiom-allowed",
+      "preaxiom-held",
+      "returned-payer",
+      "activity",
+      "schema",
+      "budget",
+      "sentinel",
+      "max-delete",
+    ] as const,
+    async (mode) => {
+      await t.test(mode, async () =>
+        fixture(async (f) => {
+          const scoped = await subjectFixture(f);
+          let filter = scoped.filterArgs;
+          const rewriteFacts = async (evidence: unknown) => {
+            const current = railsEvidenceSchema.parse(
+              openPlan(await readFile(f.railsPath, "utf8"), key, "rails-evidence"),
+            );
+            const bytes = sealPlan(
+              { ...current, facts: [{ hmac: f.hmac, evidence }] },
+              key,
+              "rails-evidence",
+            );
+            await writeFile(f.railsPath, bytes);
+            f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
+          };
+          const known = f.evidence.facts[0]?.evidence;
+          assert.ok(known);
+          if (mode === "authority-held") await rewriteFacts({ ...known, erasureAt: null });
+          if (mode.startsWith("preaxiom") || mode === "budget") {
+            await f.db.execute("UPDATE egghead_User SET fields=? WHERE id='target'", [
+              '{"legacyRailsUserId":"17"}',
+            ]);
+            await rewriteFacts((await clocklessFixture()).facts);
+            if (mode === "preaxiom-held")
+              await f.db.execute(
+                "INSERT INTO egghead_Session(sessionToken,userId,expires) VALUES ('subject-r2-session','target','2030-01-01')",
+              );
+          }
+          if (mode === "returned-payer") {
+            await f.db.execute(
+              "UPDATE egghead_User SET emailVerified='2024-01-01' WHERE id='target'",
+            );
+            await rewriteFacts({
+              ...known,
+              subscriptions: [{ createdAt: "2020-01-01T00:00:00.000Z", live: true }],
+            });
+          }
+          if (mode === "activity")
+            await f.db.execute(
+              "UPDATE egghead_User SET emailVerified='2024-01-01' WHERE id='target'",
+            );
+          if (mode === "schema")
+            await writeFile(
+              f.schemaPath,
+              (await readFile(f.schemaPath, "utf8")) + "\n-- stale pin\n",
+            );
+          if (mode === "sentinel")
+            await f.db.execute(
+              "INSERT INTO egghead_Invite(id,inviteEmail,invitedById,createdAt) VALUES ('subject-sentinel','other@example.invalid','target','2020-01-01')",
+            );
+          if (mode === "max-delete") {
+            await scoped.setEvidence(false);
+            const p = path.join(f.dir, "all-subjects.json"),
+              bytes = JSON.stringify({ version: 1, hmacs: scoped.hmacs });
+            await writeFile(p, bytes);
+            filter = ["--subject-file", p, "--subject-sha", sha(bytes), "--max-delete-users", "1"];
+          }
+          const before = await subjectChecksums(f, false);
+          const argv = [...f.args, ...filter, "--out", f.out];
+          const beforeRead: NonNullable<CliDependencies["beforeRead"]> = async (phase, id, db) => {
+            if (mode === "budget" && phase === "initial" && id === "target")
+              await db.query("SELECT SLEEP(0.03)");
+          };
+          const deps: CliDependencies = {
+            http: emptyHttp,
+            emit: f.emit,
+            beforeRead,
+            ...(mode === "budget" ? { readBudgetMs: 1 } : {}),
+          };
+          if (mode === "schema") {
+            await assert.rejects(runCli(argv, f.env, deps), /SCHEMA_MISMATCH/);
+            assert.deepEqual(await subjectChecksums(f, false), before);
+            console.log(
+              JSON.stringify({
+                event: "subject_r2_guard",
+                guard: mode,
+                refused: "SCHEMA_MISMATCH",
+                rowsChanged: 0,
+              }),
+            );
+            return;
+          }
+          const exit = await runCli(argv, f.env, deps),
+            receipt = await receiptData(f.out);
+          const allowed = mode.endsWith("allowed") || mode === "sentinel" || mode === "max-delete";
+          assert.equal(receipt.expectedDeleteCount, allowed ? 1 : 0);
+          assert.equal(exit, allowed ? 0 : mode === "budget" ? 2 : 3);
+          assert.equal(receipt.targets.length, mode === "max-delete" ? 3 : 1);
+          if (mode === "authority-held")
+            assert.equal(receipt.targets[0]?.group, "erasure-time-unknown");
+          const authority = z
+            .object({
+              holdReasons: z.record(z.string(), z.number()),
+              authoritySources: z.record(z.string(), z.number()),
+            })
+            .parse(JSON.parse(await readFile(f.out, "utf8")));
+          if (mode === "preaxiom-held")
+            assert.equal(authority.holdReasons["cb_activity:Session"], 1);
+          if (mode === "preaxiom-allowed")
+            assert.equal(authority.authoritySources["pre-axiom-binding"], 1);
+          if (mode === "returned-payer") assert.equal(receipt.targets[0]?.group, "paid");
+          if (mode === "activity") assert.equal(receipt.targets[0]?.group, "returned");
+          if (mode === "budget")
+            assert.ok(receipt.targets[0]?.blockers.includes("PRE_AXIOM_PARTIAL_READ"));
+          assert.deepEqual(await subjectChecksums(f, false), before);
+          if (mode === "sentinel") {
+            const apply = await f.applyArgs();
+            await f.db.execute(
+              "INSERT INTO egghead_User(id,email,createdAt) VALUES ('erased','collision@example.invalid','2020-01-01')",
+            );
+            const collisionBefore = await subjectChecksums(f, false);
+            await assert.rejects(
+              runCli([...apply.argv, ...filter], f.env, deps),
+              /SENTINEL_COLLISION/,
+            );
+            assert.deepEqual(await subjectChecksums(f, false), collisionBefore);
+          }
+          if (mode === "max-delete") {
+            assert.equal(
+              receipt.targets.filter((row) => row.blockers.includes("BATCH_DEFERRED")).length,
+              2,
+            );
+            const apply = await f.applyArgs();
+            assert.equal(await runCli([...apply.argv, ...filter], f.env, deps), 0);
+            assert.equal((await queryRows(f.db, "SELECT id FROM egghead_User")).length, 2);
+          }
+          console.log(
+            JSON.stringify({
+              event: "subject_r2_guard",
+              guard: mode,
+              expectedDeleteCount: receipt.expectedDeleteCount,
+              groups: receipt.groups,
+              blockers: receipt.targets.map((row) => row.blockers),
+              sentinelApplyRefused: mode === "sentinel",
+              selectedCapEnforced: mode === "max-delete",
+            }),
+          );
+        }),
+      );
+    },
+  );
+});
+
 void test("subject filter native unfiltered output remains the complete original three-subject plan", async () =>
   fixture(async (f) => {
     const scoped = await subjectFixture(f);
