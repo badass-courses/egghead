@@ -5,11 +5,21 @@ import { getEggheadRuntime } from "../db/local-docker";
 import { getEnv } from "../env";
 import { assertEggheadSubscriptionTenant } from "../subscriptions/tenant";
 import type { TenantCatalogue } from "../subscriptions/shadow/tenant";
-import { SubscriptionDataError } from "../subscriptions/alerts";
+import { FixedMessageError, SubscriptionDataError } from "../subscriptions/alerts";
 
 const TRAILING_SLASH = /\/$/;
 
 class EggheadStripePaymentAdapter extends StripePaymentAdapter {
+  // The generic SDK chooses the mode from Stripe's price, even if the product
+  // is mislabeled. Only the signed-in checkout on /pricing can start a plan.
+  override async createCheckoutSession(
+    ...args: Parameters<StripePaymentAdapter["createCheckoutSession"]>
+  ) {
+    if (args[0].mode === "subscription")
+      throw new FixedMessageError("Start a membership on /pricing");
+    return super.createCheckoutSession(...args);
+  }
+
   async getTenantSubscription(subscriptionId: string, catalogue?: TenantCatalogue) {
     const raw = await this.getSubscription(subscriptionId);
     await assertEggheadSubscriptionTenant(

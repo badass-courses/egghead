@@ -336,11 +336,13 @@ export async function createMembershipCheckout(input: {
       throw error;
     }
     if (error instanceof CheckoutCustomerRefusedError) {
-      console.warn("Subscription checkout refused for a customer CourseBuilder does not own", {
+      console.warn("Subscription checkout customer could not be verified", {
         reason: error.reason,
         organizationId: organization.id,
       });
       await releaseSubscriptionCheckout(organization.id, checkoutReservation.token);
+      if (error.reason === "unverified_site")
+        return { status: "refused", reason: "contact-support" } as const;
       return { status: "refused", reason: "billing-elsewhere" } as const;
     }
     console.error("Subscription checkout failed", {

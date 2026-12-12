@@ -5,9 +5,12 @@ import { z } from "zod";
 import { FixedMessageError } from "./alerts";
 import { cbBornCustomerMetadata, readOwnerMarker } from "./ownership/marker";
 import { checkoutCustomerDecision } from "./ownership/routing";
-import { allowsEggheadSite } from "./shadow/tenant";
 
-type RefusalReason = "customer_owned_by_rails" | "customer_flip_scheduled" | "marker_unrecognized";
+type RefusalReason =
+  | "customer_owned_by_rails"
+  | "customer_flip_scheduled"
+  | "marker_unrecognized"
+  | "unverified_site";
 
 /**
  * Checkout on a Stripe customer CourseBuilder does not own now and after every
@@ -90,7 +93,6 @@ export async function getCheckoutCustomer(input: {
     );
   if (
     customer.deleted ||
-    !allowsEggheadSite(customer.metadata["site"]) ||
     customer.livemode !== live ||
     (customer.metadata["userId"] && customer.metadata["userId"] !== user.id)
   )
@@ -102,6 +104,11 @@ export async function getCheckoutCustomer(input: {
     now,
   });
   if (decision.action === "refuse") throw new CheckoutCustomerRefusedError(decision.reason);
+  // The Rails daily invoice job requires an explicit Egghead site. Only
+  // Rails can resolve a legacy client_id, so ask Support before reusing one.
+  const site = customer.metadata["site"];
+  if ((site !== "egghead" && site !== "egghead.io") || customer.metadata["client_id"])
+    throw new CheckoutCustomerRefusedError("unverified_site");
   if (customer.email !== email) customer = await customers.update(customer.id, { email });
   if (customer.email !== email)
     throw new FixedMessageError("Could not bind checkout to the account email");

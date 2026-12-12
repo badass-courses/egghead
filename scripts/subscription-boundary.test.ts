@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import { z } from "zod";
 
 // A fake live-mode key, built so no literal live-key prefix sits in the source.
@@ -282,6 +282,8 @@ await test("the deletion seam leaves other webhooks to CourseBuilder and acknowl
 });
 
 const envKeys = [
+  "VERCEL",
+  "EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED",
   "EGGHEAD_RUNTIME",
   "EGGHEAD_BETA_DB_APPROVED",
   "DATABASE_URL",
@@ -309,6 +311,66 @@ const localDocker = {
   STRIPE_WEBHOOK_SECRET: "synthetic-webhook-secret",
 };
 const planetScale = "mysql://synthetic:synthetic@aws.connect.psdb.cloud/synthetic";
+
+await test("production, Vercel defaults and missing configuration cannot enable native writes", async () => {
+  await withEnv({}, () => assert.equal(membershipWritesAllowed(), false));
+  await withEnv({ VERCEL: "1", STRIPE_SECRET_TOKEN: "sk_test_synthetic" }, () =>
+    assert.equal(membershipWritesAllowed(), false),
+  );
+  await withEnv({ EGGHEAD_RUNTIME: "production", DATABASE_URL: planetScale }, () => {
+    assert.equal(membershipWritesAllowed(), false);
+    for (const token of ["sk_test_synthetic", FAKE_LIVE_STRIPE_KEY]) {
+      process.env["STRIPE_SECRET_TOKEN"] = token;
+      delete process.env["EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED"];
+      assert.equal(membershipWritesAllowed(), false);
+      process.env["EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED"] = "1";
+      assert.equal(membershipWritesAllowed(), false);
+    }
+  });
+});
+
+// The app and test runner can load different peer builds of the SDK.
+function isStripeAdapter(adapter: unknown): adapter is StripePaymentAdapter {
+  return (
+    typeof adapter === "object" &&
+    adapter !== null &&
+    "stripe" in adapter &&
+    "createCheckoutSession" in adapter
+  );
+}
+
+await test("generic Stripe checkout preserves one-time purchases and refuses any recurring session", async () => {
+  await withEnv(
+    {
+      EGGHEAD_RUNTIME: "production",
+      DATABASE_URL: planetScale,
+      NEXT_PUBLIC_APP_URL: "https://example.test",
+      STRIPE_SECRET_TOKEN: "sk_test_synthetic",
+      STRIPE_WEBHOOK_SECRET: "synthetic-webhook-secret",
+    },
+    async () => {
+      const adapter = getStripeProvider()?.options.paymentsAdapter;
+      assert.ok(isStripeAdapter(adapter));
+      const create = mock.method(adapter.stripe.checkout.sessions, "create", async () => ({
+        id: "cs_fixture",
+      }));
+      try {
+        const options = { idempotencyKey: "fixture" };
+        const payment = {
+          mode: "payment" as const,
+          line_items: [{ price: "price_fixture", quantity: 1 }],
+        };
+        const session = await adapter.createCheckoutSession(payment, options);
+        assert.equal(session.id, "cs_fixture");
+        await assert.rejects(adapter.createCheckoutSession({ mode: "subscription" }), /pricing/);
+        assert.equal(create.mock.callCount(), 1);
+        assert.deepEqual(create.mock.calls[0]?.arguments, [payment, options]);
+      } finally {
+        create.mock.restore();
+      }
+    },
+  );
+});
 
 await test("the pricing page shows the closed state wherever checkout is blocked", async () => {
   await withEnv(

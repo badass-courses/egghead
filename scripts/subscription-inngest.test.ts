@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import {
+  alertOnCheckoutRetriesExhausted,
   handleCheckoutSessionCompleted,
+  runCheckoutCreation,
   type CheckoutCompletedDeps,
 } from "../apps/web/src/inngest/stripe-subscription";
 import {
@@ -485,6 +487,59 @@ await test("a CB-owned billing signal reconciles its subscription; without a loc
 });
 
 import { completedSubscriptionCheckout as completedCheckout } from "./subscription-checkout-fixture";
+
+const unreachable = async () => assert.fail("Production must skip before executing any step");
+
+await test("production leaves checkout, billing events and exhausted retries outside native storage", async () => {
+  const production = {
+    EGGHEAD_RUNTIME: "production",
+    DATABASE_URL: "mysql://synthetic:synthetic@fixture.connect.psdb.cloud/synthetic",
+    NEXT_PUBLIC_APP_URL: "https://example.test",
+    STRIPE_SECRET_TOKEN: "sk_test_synthetic",
+    STRIPE_WEBHOOK_SECRET: "synthetic-webhook-secret",
+  };
+  const saved = new Map(Object.keys(production).map((key) => [key, process.env[key]]));
+  const steps = { run: unreachable, sendEvent: unreachable, waitForEvent: unreachable };
+  const blocked = { status: "skipped", reason: "writes-blocked" };
+  try {
+    Object.assign(process.env, production);
+    const missingReference = {
+      ...completedCheckout,
+      data: { object: { ...completedCheckout.data.object, subscription: null } },
+    };
+    assert.deepEqual(await runCheckoutCreation(completedCheckout, steps, "fixture"), blocked);
+    assert.deepEqual(await runCheckoutCreation(missingReference, steps, "fixture"), blocked);
+    const signal = {
+      name: BILLING_SIGNAL_EVENT,
+      data: { ...updated(100).data, signal: { type: "invoice.paid" } },
+    };
+    const results = await Promise.all(
+      [updated(), deletion(), signal].map((event) =>
+        handleSubscriptionBillingEvent(event, unreachable),
+      ),
+    );
+    assert.deepEqual(results, [blocked, blocked, blocked]);
+    const failed = {
+      error: new Error("fixture"),
+      event: { data: { event: { data: { stripeEvent: completedCheckout } } } },
+    };
+    const logs = mock.method(console, "error", () => {});
+    try {
+      await alertOnCheckoutRetriesExhausted(failed);
+      alertOnRetriesExhausted(failed);
+      assert.equal(logs.mock.callCount(), 2);
+      for (const call of logs.mock.calls)
+        assert.match(String(call.arguments[0]), /alert=retries-exhausted/);
+    } finally {
+      logs.mock.restore();
+    }
+  } finally {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
 
 function checkoutHarness(input: {
   owner?: "rails" | "cb";
