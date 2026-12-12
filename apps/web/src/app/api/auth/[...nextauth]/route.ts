@@ -34,10 +34,13 @@ async function dispatch(request: Parameters<typeof authGet>[0], handler: typeof 
   const run = async () => {
     const onAbort = canary && finish ? captureLoginOnlyCancellation() : undefined;
     if (onAbort) request.signal.addEventListener("abort", onAbort);
+    let reason: "request-body" | "auth-handler" | "configuration" = "configuration";
     try {
       if (isAuthEnabled()) {
         if (!canary || !finish) return await handler(request);
+        reason = "request-body";
         const buffered = await readLoginOnlyRequest(request);
+        reason = "auth-handler";
         return await untilLoginOnlyAbort(handler(buffered), request.signal);
       }
       if (request.method === "GET" && path === "/api/auth/session")
@@ -45,6 +48,21 @@ async function dispatch(request: Parameters<typeof authGet>[0], handler: typeof 
       return new Response(null, { status: 404 });
     } catch (error) {
       if (!canary || !finish) throw error;
+      // Never log message, stack, constructor name or arbitrary error codes:
+      // they can carry credentials, request URLs or recipient identities.
+      const code = error instanceof Error && "code" in error ? error.code : undefined;
+      console.error("[auth] Login-only request refused", {
+        class:
+          error instanceof LoginOnlyRequestInterrupted
+            ? "interrupted"
+            : error instanceof TypeError
+              ? "TypeError"
+              : error instanceof Error
+                ? "Error"
+                : "unknown",
+        code: code === "ERR_INVALID_STATE" || code === "ABORT_ERR" ? code : "unclassified",
+        reason,
+      });
       cancelLoginOnlyRequest();
       return Response.json(
         { error: "Sign-in unavailable" },

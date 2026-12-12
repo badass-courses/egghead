@@ -32,9 +32,14 @@ export async function untilLoginOnlyAbort<T>(operation: Promise<T>, signal: Abor
  * Own the reader so a stalled Auth.js Request.text cannot strand a held slot.
  * Raw route buffering is capped at 1 MiB, matching the action's effective cap.
  */
-export async function readLoginOnlyRequest(request: NextRequest) {
+export async function readLoginOnlyRequest(request: Request) {
   if (request.signal.aborted) throw new LoginOnlyRequestInterrupted(499);
-  if (!request.body) return request;
+  if (!request.body)
+    return new NextRequest(request.url, {
+      method: request.method,
+      headers: new Headers(request.headers),
+      signal: request.signal,
+    });
   const controller = new AbortController();
   const buffer = new Uint8Array(LOGIN_ONLY_BODY_LIMIT_BYTES);
   let size = 0;
@@ -58,7 +63,15 @@ export async function readLoginOnlyRequest(request: NextRequest) {
       Promise.race([request.body.pipeTo(sink, { signal: controller.signal }), timeout]),
       request.signal,
     );
-    return new NextRequest(request, { body: buffer.slice(0, size) });
+    // Next's production route request is a proxy around the native Request.
+    // Passing that proxy as Request input invokes Undici private-brand access.
+    // Rebuild explicitly instead; retain all headers and the original abort.
+    return new NextRequest(request.url, {
+      method: request.method,
+      headers: new Headers(request.headers),
+      body: buffer.slice(0, size),
+      signal: request.signal,
+    });
   } finally {
     clearTimeout(timer);
     // pipeTo owns/cancels its reader. Race cancellation independently of a
