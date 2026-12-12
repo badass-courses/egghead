@@ -4,6 +4,7 @@ import { retrieveStripeEventCreatedAt, getStripeProvider } from "../coursebuilde
 import {
   reportSubscriptionAlert,
   reportSubscriptionSkip,
+  reportSubscriptionReceipt,
   SUBSCRIPTION_DATA_ERROR_CODES,
   SubscriptionDataError,
 } from "../subscriptions/alerts";
@@ -21,6 +22,9 @@ import {
   SUBSCRIPTION_DELETED_EVENT,
 } from "../subscriptions/webhook-contract";
 import { membershipWritesAllowed } from "../subscriptions/write-policy";
+import { hasCheckoutReceipt } from "../subscriptions/checkout-receipts";
+
+export const CHECKOUT_ROW_WAIT_MS = 15 * 60 * 1000;
 
 /** The part of an Inngest step these handlers use; outputs are re-parsed after memoization. */
 export type StepRun = (name: string, work: () => Promise<unknown>) => Promise<unknown>;
@@ -37,6 +41,7 @@ export class SubscriptionNotReadyError extends Error {
 }
 
 export type SubscriptionBillingDeps = {
+  now?: () => number;
   writesAllowed: () => boolean;
   /** Decide the event's owner once (ADR-0001 §3); runs inside a memoized step. */
   routeEvent: (input: {
@@ -82,7 +87,14 @@ export const defaultSubscriptionBillingDeps: SubscriptionBillingDeps = {
     if (!provider) throw new Error("Stripe is not configured");
     return loadStripeSubscriptionSnapshot(provider, stripeSubscriptionId, event);
   },
-  reconcile: (snapshot, ownership) => getSubscriptionStore().reconcile(snapshot, ownership),
+  reconcile: async (snapshot, ownership) => {
+    if (await hasCheckoutReceipt("identity-collision", snapshot.stripeSubscriptionId))
+      throw new SubscriptionDataError(
+        "subscription-identity-collision",
+        "Subscription needs identity repair",
+      );
+    return getSubscriptionStore().reconcile(snapshot, ownership);
+  },
 };
 
 const dataCodeSchema = z.enum(SUBSCRIPTION_DATA_ERROR_CODES);
@@ -100,7 +112,7 @@ const reconciledSchema = z.union([
 ]);
 
 /** Data errors become a value, so the step completes instead of retrying. */
-async function captureDataError<T>(work: () => Promise<T>) {
+export async function captureDataError<T>(work: () => Promise<T>) {
   try {
     return { ok: true as const, value: await work() };
   } catch (error) {
@@ -249,6 +261,7 @@ export type SubscriptionBillingEvent = {
       data: { object: { id: string; customer?: unknown } };
     };
     routing?: unknown;
+    signal?: { type: string };
   };
 };
 
@@ -308,18 +321,32 @@ export async function handleSubscriptionBillingEvent(
     detail,
   );
   if (!snapshot) return skipped;
+  // Only a new checkout can still be writing its first local row. Refunds,
+  // disputes and dunning can refer to charges from before the handover.
+  const canRaceCheckout =
+    !signal ||
+    ["invoice.paid", "invoice.payment_succeeded", "customer.subscription.created"].includes(
+      event.data.signal?.type ?? "",
+    );
+  const checkoutWindowExpired =
+    snapshot.checkoutCreatedAt !== undefined &&
+    (deps.now?.() ?? Date.now()) >= snapshot.checkoutCreatedAt * 1000 + CHECKOUT_ROW_WAIT_MS;
   const reconciled = await reconcileStep(
     run,
     "reconcile subscription",
     () => deps.reconcile(snapshot, { owner: "cb", stripeCustomerId: routing.stripeCustomerId }),
     detail,
-    // A signal only prompts a fresh read. With no local row (a charge from before
-    // CB held this subscription, ADR §12), leave a receipt instead of retrying;
-    // the subscription's own update events still retry while checkout catches up.
-    signal ? "acknowledge" : "retry",
+    canRaceCheckout && snapshot.checkoutCreatedAt !== undefined && !checkoutWindowExpired
+      ? "retry"
+      : "acknowledge",
   );
-  if (signal && reconciled.status === "not-ready") {
-    reportSubscriptionAlert("unmatched-billing-signal", detail);
+  if (reconciled.status === "not-ready") {
+    reportSubscriptionReceipt("no-local-subscription", {
+      ...detail,
+      signal: event.data.signal?.type,
+    });
+    if (checkoutWindowExpired) reportSubscriptionAlert("checkout-row-window-expired", detail);
+    else if (!canRaceCheckout) reportSubscriptionAlert("unmatched-billing-signal", detail);
     return { status: "skipped", reason: "no-local-subscription" } as const;
   }
   return reconciled;

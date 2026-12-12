@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { ErasureSentinelRefusal } from "@egghead/core/erasure-sentinel";
 import { assertCheckoutNotErasureSentinel } from "./erasure-sentinel";
+import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
@@ -24,13 +25,14 @@ import {
 import { getActiveMembershipProduct, getMembershipServices } from "./catalog";
 import { ensurePersonalOrganization } from "./personal-organization";
 import { FixedMessageError, safeErrorSummary } from "./alerts";
-import { getCurrentSubscriptionForUser } from "./status";
+import { getCurrentSubscriptionForUser, hasImportedSubscriptionAccess } from "./status";
 import { subscriptionCheckoutQuantitySchema } from "./team-contracts";
 
 import { resolveCheckoutPrice } from "@coursebuilder/commerce/resolve-checkout-price";
 import { CheckoutCustomerRefusedError, getCheckoutCustomer } from "./checkout-customer";
 import { cbPaymentIntentFlag } from "./ownership/routing";
-import { membershipCheckoutOrigin } from "./configuration";
+import { membershipCheckoutOrigin, subscriptionCheckoutReady } from "./configuration";
+import { allowsEggheadSite, isEggheadSubscription } from "./shadow/tenant";
 import { assertMembershipWritesAllowed } from "./write-policy";
 
 const organizationFieldsSchema = z.record(z.string(), z.unknown());
@@ -178,15 +180,21 @@ export async function createMembershipCheckout(input: {
   country: string;
 }) {
   assertMembershipWritesAllowed();
+  if (!subscriptionCheckoutReady())
+    return { status: "refused", reason: "checkout-closed" } as const;
   const { user, productId, priceId, quantity, country } = input;
   await assertCheckoutNotErasureSentinel(user);
   if (!user.email || !z.email().safeParse(user.email).success) {
     return { status: "refused", reason: "missing-email" } as const;
   }
+  if (await runtimeSuppressionCheck("access")(user.email))
+    return { status: "refused", reason: "contact-support" } as const;
   const currentSubscription = await getCurrentSubscriptionForUser(user.id);
   if (currentSubscription) {
     return { status: "refused", reason: "existing" } as const;
   }
+  if (await hasImportedSubscriptionAccess(user.id))
+    return { status: "refused", reason: "already-covered" } as const;
 
   if (!subscriptionCheckoutQuantitySchema.safeParse(quantity).success)
     return { status: "refused", reason: "invalid-seats" } as const;
@@ -241,6 +249,28 @@ export async function createMembershipCheckout(input: {
     }
     if (!stripePrice.recurring || stripePrice.livemode !== configuration.live)
       throw new FixedMessageError("Membership price must match the configured Stripe mode");
+    const stripeProductId =
+      typeof stripePrice.product === "string" ? stripePrice.product : stripePrice.product?.id;
+    if (stripeProductId !== merchantProduct.identifier)
+      throw new FixedMessageError(
+        "Membership Stripe price product does not match its merchant mapping",
+      );
+    if (
+      !isEggheadSubscription(
+        {
+          items: { data: [{ price: { id: stripePrice.id, product: stripeProductId } }] },
+        },
+        {},
+        configuration.localPreview
+          ? { products: [merchantProduct.identifier], prices: [] }
+          : undefined,
+      )
+    )
+      throw new FixedMessageError("Membership price is outside the egghead catalogue");
+    // Avoid taking payment for a product that the signed webhook would refuse.
+    const stripeProduct = await payments.stripe.products.retrieve(merchantProduct.identifier);
+    if (stripeProduct.deleted || !allowsEggheadSite(stripeProduct.metadata["site"]))
+      throw new FixedMessageError("Membership product is outside the egghead site");
     const customerId = await getCheckoutCustomer({
       user: { id: user.id, email: user.email },
       merchantAccountId: merchantProduct.merchantAccountId,
@@ -266,6 +296,7 @@ export async function createMembershipCheckout(input: {
       },
     });
     const metadata = {
+      site: "egghead.io",
       country: checkoutReservation.country,
       productId,
       priceId,
@@ -278,6 +309,7 @@ export async function createMembershipCheckout(input: {
     };
     const params = {
       mode: "subscription" as const,
+      payment_method_types: ["card"] satisfies ["card"],
       line_items: [{ price: stripePrice.id, quantity }],
       customer: customerId,
       client_reference_id: user.id,

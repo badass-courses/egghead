@@ -171,7 +171,11 @@ export function SubscriptionOptions({
           </div>
         </div>
 
-        {signedIn ? (
+        {!checkoutAvailable ? (
+          <p className="text-sm font-semibold">
+            New memberships are closed. Plans are shown for reference.
+          </p>
+        ) : signedIn ? (
           <form action={startSubscriptionCheckout} className="grid gap-3">
             <input name="productId" type="hidden" value={selectedOption.productId} />
             <input name="priceId" type="hidden" value={selectedOption.priceId} />

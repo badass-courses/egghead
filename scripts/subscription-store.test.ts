@@ -6,6 +6,12 @@ import { getTableColumns } from "drizzle-orm";
 import { z } from "zod";
 import { subscription } from "../apps/web/src/db/schema";
 import {
+  GRANT_SCHEMA_COLUMNS,
+  GRANT_SCHEMA_QUERY,
+  GRANT_SCHEMA_TABLES,
+  GRANT_SCHEMA_TABLES_QUERY,
+} from "../apps/web/src/subscriptions/grants/schema";
+import {
   subscriptionStateSchema,
   type SubscriptionSnapshot,
   type SubscriptionState,
@@ -15,6 +21,7 @@ process.env["EGGHEAD_RUNTIME"] = "local";
 process.env["DATABASE_URL"] = "mysql://root:root@127.0.0.1:3307/coursebuilder_test";
 const now = 2_000_000;
 const statements: string[] = [];
+let entitlementMutations: Array<{ sql: string; input: unknown[] }> = [];
 let lastGrantBindings: unknown[] = [];
 let fields: Record<string, unknown> = {};
 let grantUsers: string[] = [];
@@ -40,6 +47,7 @@ const stringSchema = z.string();
 async function query(options: { sql: string }, input: unknown[]) {
   const sql = options.sql;
   statements.push(sql);
+  if (sql.startsWith("update `egghead_Entitlement`")) entitlementMutations.push({ sql, input });
   if (sql === "begin")
     transactionStart = { fields: structuredClone(fields), grantUsers: [...grantUsers] };
   else if (sql === "rollback") {
@@ -139,6 +147,7 @@ function seed(count: number) {
   fields = { ownerId: "owner", seats: 100, membershipKind: "team", membershipState: state };
   grantUsers = state.assignments.map((assignment) => assignment.userId);
   statements.length = 0;
+  entitlementMutations = [];
   lastGrantBindings = [];
   failProjection = false;
   legacyGrants = [];
@@ -178,6 +187,57 @@ async function measureReconciliation(count: number) {
   assert.equal(state.currentPeriodEnd, 6000);
   assert.equal(state.assignments.length, count);
   return statements.length;
+}
+
+for (const eventType of [
+  "checkout.session.completed",
+  "customer.subscription.created",
+  "customer.subscription.updated",
+  "customer.subscription.deleted",
+  "invoice.paid",
+  "invoice.payment_succeeded",
+] as const) {
+  void test(`${eventType}: native grants converge once and preserve the imported source fence`, async () => {
+    seed(1);
+    const observation: SubscriptionSnapshot = {
+      ...snapshot,
+      status: eventType === "customer.subscription.deleted" ? "canceled" : "active",
+      event: {
+        id: `fixture_${eventType}`,
+        createdAt: 100,
+        observedAt: 100,
+        kind:
+          eventType === "checkout.session.completed"
+            ? "checkout"
+            : eventType === "customer.subscription.deleted"
+              ? "subscription_deleted"
+              : "subscription_update",
+      },
+    };
+    assert.equal((await store.reconcile(observation, cb)).status, "applied");
+    assert.deepEqual(grantUsers, eventType === "customer.subscription.deleted" ? [] : ["member-0"]);
+    const mutations = statements.filter((sql) => sql.startsWith("update `egghead_Entitlement`"));
+    assert.equal(mutations.length, 1);
+    assert.match(mutations[0] ?? "", /`sourceType` = \?/);
+    if (eventType !== "customer.subscription.deleted")
+      assert.ok(lastGrantBindings.includes("stripe_subscription"));
+    assert.equal(lastGrantBindings.includes("rails_account_subscription"), false);
+    statements.length = 0;
+    assert.equal((await store.reconcile(observation, cb)).status, "unchanged");
+    assert.equal(
+      (
+        await store.reconcile(
+          { ...observation, event: { ...observation.event, id: "fixture_older", observedAt: 99 } },
+          cb,
+        )
+      ).status,
+      "unchanged",
+    );
+    assert.equal(
+      statements.some((sql) => sql.startsWith("update") || sql.startsWith("insert")),
+      false,
+    );
+  });
 }
 
 await test("reconciliation batches 100 grants with the same statement budget as one grant", async () => {
@@ -254,6 +314,95 @@ await test("strict lifecycle renews the existing expiresAt column, suspends unpa
       (value) => typeof value === "string" && value.startsWith("stripe_seat_"),
     ),
     firstIds,
+  );
+});
+
+await test("native and imported grants for the same beneficiary coexist behind disjoint SQL source fences", async () => {
+  seed(1);
+  const imported = { id: "imported_fixture", sourceId: "7", userId: "member-0", expiresAt: 3000 };
+  await store.reconcile(snapshot, cb);
+  const nativeId = lastGrantBindings.find(
+    (value) => typeof value === "string" && value.startsWith("stripe_seat_"),
+  );
+  assert.ok(typeof nativeId === "string");
+  assert.notEqual(nativeId, imported.id);
+  for (const mutation of entitlementMutations) {
+    assert.match(mutation.sql, /`sourceType` = \?/);
+    assert.ok(mutation.input.includes("stripe_subscription"));
+    assert.equal(mutation.input.includes("rails_account_subscription"), false);
+  }
+  assert.deepEqual(grantUsers, [imported.userId]);
+  const { createMysqlGrantStore } =
+    await import("../apps/web/src/subscriptions/grants/mysql-store");
+  const mirroredUpdates: string[] = [];
+  const mirror = createMysqlGrantStore(
+    "mysql://fixture@127.0.0.1:3307/coursebuilder_test",
+    "fixture",
+    "coursebuilder_test",
+    async () => ({
+      beginTransaction: async () => undefined,
+      commit: async () => undefined,
+      rollback: async () => undefined,
+      end: async () => undefined,
+      execute: async (sql, values): Promise<unknown> => {
+        if (sql === GRANT_SCHEMA_QUERY) return [GRANT_SCHEMA_COLUMNS, []];
+        if (sql === GRANT_SCHEMA_TABLES_QUERY) return [GRANT_SCHEMA_TABLES, []];
+        if (sql.includes("FROM egghead_OrganizationMembership")) {
+          assert.deepEqual(values, ["member"]);
+          return [
+            [{ id: "member", userId: imported.userId, organizationId: "organization", fields: {} }],
+            [],
+          ];
+        }
+        if (sql.includes("FROM egghead_Entitlement")) {
+          assert.ok(values.includes("rails_account_subscription"));
+          assert.equal(values.includes("stripe_subscription"), false);
+          return [
+            [
+              {
+                ...imported,
+                organizationId: "organization",
+                organizationMembershipId: "member",
+                expiresAt: new Date(imported.expiresAt * 1000),
+                deletedAt: null,
+                metadata: {},
+              },
+            ],
+            [],
+          ];
+        }
+        if (sql.startsWith("UPDATE egghead_Entitlement")) {
+          assert.equal(values[1], imported.id);
+          mirroredUpdates.push(imported.id);
+          assert.ok(values.includes("rails_account_subscription"));
+          assert.equal(values.includes("stripe_subscription"), false);
+          assert.equal(values.includes(nativeId), false);
+        }
+        return [{ affectedRows: 1 }, []];
+      },
+    }),
+  );
+  await mirror.process("evt_coexist_fixture", async (transaction) => {
+    const grant = (await transaction.lockGrants([imported.sourceId])).get(imported.sourceId)?.[0];
+    assert.ok(grant);
+    await transaction.update(grant, 7000);
+    return {
+      eventId: "evt_coexist_fixture",
+      observedAt: now,
+      projectionReason: "rails-owner",
+      terminalZeroSeatSubscriptions: [],
+      outcomes: [],
+      skippedSubscriptions: 0,
+      ownershipSkips: 0,
+      tenantMetadataConflicts: 0,
+      unresolvedDeletedCustomers: 0,
+    };
+  });
+  assert.deepEqual(mirroredUpdates, [imported.id]);
+  assert.deepEqual(
+    grantUsers,
+    [imported.userId],
+    "mirror never receives the native grant identity",
   );
 });
 

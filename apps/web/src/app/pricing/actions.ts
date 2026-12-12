@@ -33,6 +33,8 @@ export async function startSubscriptionCheckout(formData: FormData) {
     redirect("/pricing?error=checkout");
   }
   if (result.status === "refused") {
+    if (result.reason === "contact-support") redirect("/checkout/support");
+    if (result.reason === "already-covered") redirect("/courses");
     if (result.reason === "existing") redirect("/thanks/subscription?existing=true");
     redirect(`/pricing?error=${result.reason}`);
   }

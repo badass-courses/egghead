@@ -1,4 +1,5 @@
 import { and, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
+import { readAccessEntitlementsForUser } from "../access/evaluate";
 import { getCourseBuilderAdapter, getEggheadDatabase } from "../db/adapter";
 import { entitlements, merchantCustomer, merchantSubscription, subscription } from "../db/schema";
 import {
@@ -7,6 +8,48 @@ import {
   STRIPE_SUBSCRIPTION_SOURCE,
 } from "./access";
 import { isTeamSubscription, teamSubscriptionFieldsSchema } from "./team-contracts";
+import { IMPORTED_GRANT_SOURCE } from "./grants/policy";
+
+/** Imported members can already play lessons without a native billing row.
+ * Use the lesson reader's expiry, deletion and team rules for both entry points.
+ */
+export async function hasImportedSubscriptionAccess(userId: string) {
+  const rows = await readAccessEntitlementsForUser(userId);
+  return rows.some(
+    (row) =>
+      row.entitlementType === EGGHEAD_SUBSCRIPTION_ENTITLEMENT &&
+      row.sourceType === IMPORTED_GRANT_SOURCE,
+  );
+}
+
+/** A paid checkout is ready only when this subscription has granted this buyer a seat. */
+export async function hasCheckoutSeat(
+  userId: string,
+  subscriptionId: string,
+  stripeSubscriptionId: string,
+) {
+  const [row] = await getEggheadDatabase()
+    .select({ id: entitlements.id })
+    .from(entitlements)
+    .innerJoin(subscription, eq(subscription.id, entitlements.sourceId))
+    .innerJoin(
+      merchantSubscription,
+      eq(merchantSubscription.id, subscription.merchantSubscriptionId),
+    )
+    .where(
+      and(
+        eq(merchantSubscription.identifier, stripeSubscriptionId),
+        eq(entitlements.userId, userId),
+        eq(entitlements.sourceId, subscriptionId),
+        eq(entitlements.sourceType, STRIPE_SUBSCRIPTION_SOURCE),
+        eq(entitlements.entitlementType, EGGHEAD_SUBSCRIPTION_ENTITLEMENT),
+        isNull(entitlements.deletedAt),
+        or(isNull(entitlements.expiresAt), gt(entitlements.expiresAt, sql`CURRENT_TIMESTAMP(3)`)),
+      ),
+    )
+    .limit(1);
+  return Boolean(row);
+}
 
 /**
  * The subscription whose billing this user manages. A current row (active,

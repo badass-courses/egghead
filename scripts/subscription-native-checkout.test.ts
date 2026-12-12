@@ -1,0 +1,179 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { subscriptionCheckoutEnabled } from "../apps/web/src/subscriptions/configuration";
+import { assertEggheadSubscriptionTenant } from "../apps/web/src/subscriptions/tenant";
+import { resolveBillingSignal } from "../apps/web/src/subscriptions/billing-signals";
+import { initialCheckoutState } from "../apps/web/src/subscriptions/checkout-state";
+import {
+  reconcileBilling,
+  removeSubscriptionSeat,
+  subscriptionAvailableSeats,
+  subscriptionBeneficiaries,
+  type SubscriptionSnapshot,
+} from "../apps/web/src/subscriptions/lifecycle";
+
+await test("team checkout assigns the buyer exactly one of five seats across duplicate and older initial events", () => {
+  const snapshot: SubscriptionSnapshot = {
+    stripeSubscriptionId: "sub_fixture",
+    status: "active",
+    seats: 5,
+    currentPeriodEnd: 5000,
+    initialKind: "team",
+    event: { id: "evt_fixture", createdAt: 100, observedAt: 100, kind: "checkout" },
+  };
+  const initial = initialCheckoutState("buyer_fixture", snapshot, 1000);
+  const reconciled = reconcileBilling(initial, snapshot);
+  assert.equal(reconciled.status, "applied");
+  const duplicate = reconcileBilling(reconciled.state, snapshot);
+  assert.equal(duplicate.status, "unchanged");
+  const older = reconcileBilling(duplicate.state, {
+    ...snapshot,
+    event: { id: "evt_older", createdAt: 99, observedAt: 99, kind: "subscription_update" },
+  });
+  assert.equal(older.status, "unchanged");
+  assert.deepEqual(subscriptionBeneficiaries(older.state, 2000), ["buyer_fixture"]);
+  assert.equal(subscriptionAvailableSeats(older.state, 2000), 4);
+  const release = removeSubscriptionSeat(older.state, "buyer_fixture", "buyer_fixture");
+  assert.equal(release.status, "owner");
+  assert.deepEqual(release.state.assignments, older.state.assignments);
+});
+
+await test("one-seat checkout counts its buyer once and leaves no spare seats", () => {
+  const snapshot: SubscriptionSnapshot = {
+    stripeSubscriptionId: "sub_individual",
+    status: "active",
+    seats: 1,
+    currentPeriodEnd: 6000,
+    event: { id: "evt_one", kind: "checkout", createdAt: 100, observedAt: 1000 },
+  };
+  const initial = initialCheckoutState("buyer", snapshot, 1000);
+  const applied = reconcileBilling(initial, snapshot);
+  assert.equal(applied.state.kind, "individual");
+  assert.deepEqual(subscriptionBeneficiaries(applied.state, 2000), ["buyer"]);
+  assert.equal(applied.state.assignments.length, 1);
+  assert.equal(subscriptionAvailableSeats(applied.state, 2000), 0);
+});
+
+await test("only app-born checkout metadata supplies a bounded row-creation window", async () => {
+  const { normalizeStripeBillingSnapshot } =
+    await import("../apps/web/src/subscriptions/stripe-billing");
+  const raw = {
+    id: "sub_fixture",
+    status: "active",
+    created: 100,
+    metadata: { egghead_owner: "cb", organizationId: "org", userId: "buyer" },
+    items: { data: [{ quantity: 1, current_period_end: 6000 }] },
+  };
+  const event = {
+    id: "evt_created",
+    createdAt: 100,
+    observedAt: 100000,
+    kind: "subscription_update",
+  } as const;
+  assert.equal(normalizeStripeBillingSnapshot(raw, event).checkoutCreatedAt, 100);
+  assert.equal(
+    normalizeStripeBillingSnapshot({ ...raw, metadata: {} }, event).checkoutCreatedAt,
+    undefined,
+  );
+});
+
+await test("checkout flag is exact, default off and independent of the imported grant flag", () => {
+  for (const flag of [undefined, "0", "true", "false"]) {
+    assert.equal(
+      subscriptionCheckoutEnabled({
+        EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED: flag,
+        EGGHEAD_GRANT_WRITER_ENABLED: "1",
+      }),
+      false,
+    );
+  }
+  assert.equal(
+    subscriptionCheckoutEnabled({
+      EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED: "1",
+      EGGHEAD_GRANT_WRITER_ENABLED: "0",
+    }),
+    true,
+  );
+});
+
+await test("tenant accepts catalogue membership and vetoes conflicting customer or product metadata", async () => {
+  const raw = {
+    customer: "cus_fixture",
+    items: { data: [{ price: { id: "price_fixture", product: "prod_fixture" } }] },
+  };
+  const catalogue = { products: ["prod_fixture"], prices: [] };
+  await assertEggheadSubscriptionTenant(
+    raw,
+    async () => ({ metadata: { site: "egghead.io" } }),
+    catalogue,
+  );
+  await Promise.all(
+    ["customers", "products"].map((veto) =>
+      assert.rejects(
+        assertEggheadSubscriptionTenant(
+          raw,
+          async (resource) => ({
+            metadata: { site: resource === veto ? "another-property" : "egghead.io" },
+          }),
+          catalogue,
+        ),
+        { code: "not-egghead" },
+      ),
+    ),
+  );
+  await assert.rejects(
+    assertEggheadSubscriptionTenant(
+      { ...raw, metadata: { site: "another-property" } },
+      async () => assert.fail("A foreign subscription needs no more reads"),
+      catalogue,
+    ),
+    { code: "not-egghead" },
+  );
+  let reads = 0;
+  await assert.rejects(
+    assertEggheadSubscriptionTenant(
+      raw,
+      async () => {
+        reads++;
+        return {};
+      },
+      { products: [], prices: [] },
+    ),
+    { code: "not-egghead" },
+  );
+  assert.equal(reads, 0, "metadata cannot establish a tenant outside the catalogue");
+});
+
+for (const type of [
+  "invoice.paid",
+  "invoice.payment_succeeded",
+  "customer.subscription.created",
+] as const) {
+  void test(`${type} resolves the subscription without a charge lookup`, async () => {
+    const object =
+      type === "customer.subscription.created"
+        ? { id: "sub_fixture", customer: "cus_fixture" }
+        : {
+            id: "in_fixture",
+            customer: "cus_fixture",
+            parent: { subscription_details: { subscription: "sub_fixture" } },
+          };
+    const signal = await resolveBillingSignal(
+      { id: "evt_fixture", type, created: 100, data: { object } },
+      {
+        invoices: {
+          retrieve: async () => {
+            throw new Error("unexpected invoice read");
+          },
+        },
+        charges: {
+          retrieve: async () => {
+            throw new Error("unexpected charge read");
+          },
+        },
+      },
+    );
+    assert.equal(signal.stripeSubscriptionId, "sub_fixture");
+    assert.equal(signal.stripeCustomerId, "cus_fixture");
+  });
+}

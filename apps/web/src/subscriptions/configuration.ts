@@ -3,6 +3,20 @@ import { FixedMessageError } from "./alerts";
 
 type MembershipEnvironment = Record<string, string | undefined>;
 
+/** Sales can pause without disabling reconciliation for already purchased access. */
+export function subscriptionCheckoutEnabled(env: MembershipEnvironment = process.env) {
+  return env["EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED"] === "1";
+}
+
+/** Local price preview can run without delivery. Taking a payment cannot. */
+export function subscriptionCheckoutReady(env: MembershipEnvironment = process.env) {
+  return (
+    subscriptionCheckoutEnabled(env) &&
+    Boolean(env["STRIPE_WEBHOOK_SECRET"]?.trim()) &&
+    Boolean(env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]?.trim())
+  );
+}
+
 /** The explicit local preview is separate from normal test/live Stripe configuration. */
 export function membershipConfiguration(env: MembershipEnvironment) {
   const runtime = (env["EGGHEAD_RUNTIME"] ?? "local").trim().toLowerCase();

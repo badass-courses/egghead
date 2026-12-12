@@ -3,15 +3,87 @@ import type { PaymentsProviderConfig } from "@coursebuilder/core/types";
 
 import { getEggheadRuntime } from "../db/local-docker";
 import { getEnv } from "../env";
+import { assertEggheadSubscriptionTenant } from "../subscriptions/tenant";
+import type { TenantCatalogue } from "../subscriptions/shadow/tenant";
+import { SubscriptionDataError } from "../subscriptions/alerts";
 
 const TRAILING_SLASH = /\/$/;
 
 class EggheadStripePaymentAdapter extends StripePaymentAdapter {
+  async getTenantSubscription(subscriptionId: string, catalogue?: TenantCatalogue) {
+    const raw = await this.getSubscription(subscriptionId);
+    await assertEggheadSubscriptionTenant(
+      raw,
+      async (resource, id) =>
+        resource === "products"
+          ? this.stripe.products.retrieve(id)
+          : this.stripe.customers.retrieve(id),
+      catalogue,
+    );
+    return raw;
+  }
+  async customerBelongsToEgghead(
+    customerId: string,
+    metadata: Record<string, string>,
+    catalogue?: TenantCatalogue,
+  ) {
+    let matched = false;
+    let hasSubscriptions = false;
+    await this.stripe.subscriptions
+      .list({ customer: customerId, status: "all", limit: 100 })
+      .autoPagingEach(async (raw) => {
+        hasSubscriptions = true;
+        try {
+          await assertEggheadSubscriptionTenant(
+            raw,
+            async (resource, id) =>
+              resource === "customers" ? { metadata } : this.stripe.products.retrieve(id),
+            catalogue,
+          );
+          matched = true;
+          return false;
+        } catch (error) {
+          if (!(error instanceof SubscriptionDataError && error.code === "not-egghead"))
+            throw error;
+          return undefined;
+        }
+      });
+    // Preserve the workshop-only deletion transport. With no subscription there
+    // are no membership rows to write; an explicit foreign site still vetoes it.
+    return (
+      matched ||
+      (!hasSubscriptions &&
+        (!metadata["site"] || ["egghead", "egghead.io"].includes(metadata["site"])))
+    );
+  }
   async retrieveStripeEventCreatedAt(eventId: string) {
     const event = await this.stripe.events.retrieve(eventId);
     return event.created;
   }
 }
+export async function retrieveEggheadStripeSubscription(
+  provider: PaymentsProviderConfig,
+  subscriptionId: string,
+  catalogue?: TenantCatalogue,
+) {
+  const adapter = provider.options.paymentsAdapter;
+  if (!(adapter instanceof EggheadStripePaymentAdapter))
+    throw new Error("Stripe is not configured.");
+  return adapter.getTenantSubscription(subscriptionId, catalogue);
+}
+
+export async function stripeCustomerBelongsToEgghead(
+  provider: PaymentsProviderConfig,
+  customerId: string,
+  metadata: Record<string, string>,
+  catalogue?: TenantCatalogue,
+) {
+  const adapter = provider.options.paymentsAdapter;
+  if (!(adapter instanceof EggheadStripePaymentAdapter))
+    throw new Error("Stripe is not configured.");
+  return adapter.customerBelongsToEgghead(customerId, metadata, catalogue);
+}
+
 export async function expireStripeSubscriptionCheckoutSession(
   sessionId: string,
   suppliedPaymentsAdapter?: StripePaymentAdapter,

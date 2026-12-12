@@ -1,6 +1,15 @@
 import type { PaymentsProviderConfig } from "@coursebuilder/core/types";
 import { z } from "zod";
-import { retrieveStripeEventCreatedAt } from "../coursebuilder/stripe-provider";
+import {
+  retrieveStripeEventCreatedAt,
+  retrieveEggheadStripeSubscription,
+  stripeCustomerBelongsToEgghead,
+} from "../coursebuilder/stripe-provider";
+import {
+  getLocalMembershipServices,
+  isLocalMembershipEnabled,
+  LOCAL_MEMBERSHIP_ID,
+} from "../local-membership/catalog";
 import { SubscriptionDataError } from "./alerts";
 import { billingEventSchema, subscriptionSnapshotSchema } from "./lifecycle";
 import { getStripeSubscriptionCurrentPeriodEnd, getStripeSubscriptionQuantity } from "./stripe";
@@ -9,6 +18,7 @@ const stripeBillingShapeSchema = z
   .object({
     id: z.string().min(1),
     status: subscriptionSnapshotSchema.shape.status,
+    created: z.number().int().nonnegative().optional(),
     customer: z
       .union([z.string().min(1), z.object({ id: z.string().min(1) }).passthrough()])
       .optional(),
@@ -48,6 +58,12 @@ export function normalizeStripeBillingSnapshot(
       ? { initialKind: billing.metadata.bulk === "true" ? "team" : "individual" }
       : {}),
     status: billing.status,
+    ...(billing.created !== undefined &&
+    billing.metadata?.["egghead_owner"] === "cb" &&
+    typeof billing.metadata["organizationId"] === "string" &&
+    typeof billing.metadata["userId"] === "string"
+      ? { checkoutCreatedAt: billing.created }
+      : {}),
     seats: getStripeSubscriptionQuantity(rawSubscription),
     seatsReported: typeof quantity === "number",
     currentPeriodEnd: getStripeSubscriptionCurrentPeriodEnd(rawSubscription),
@@ -61,6 +77,38 @@ export function normalizeStripeBillingSnapshot(
   return snapshot.data;
 }
 
+/** Local preview uses only its existing test-mode merchant mapping, never a metadata-only tenant claim. */
+async function localTenantCatalogue() {
+  if (isLocalMembershipEnabled()) {
+    const { adapter } = getLocalMembershipServices();
+    const merchant = await adapter.getMerchantProductForProductId(LOCAL_MEMBERSHIP_ID);
+    if (!merchant?.identifier)
+      throw new SubscriptionDataError("not-egghead", "Local membership mapping is missing");
+    return { products: [merchant.identifier], prices: [] };
+  }
+  return undefined;
+}
+
+export async function loadTenantStripeSubscription(
+  provider: PaymentsProviderConfig,
+  subscriptionId: string,
+) {
+  return retrieveEggheadStripeSubscription(provider, subscriptionId, await localTenantCatalogue());
+}
+
+export async function deletedCustomerBelongsToEgghead(
+  provider: PaymentsProviderConfig,
+  customerId: string,
+  metadata: Record<string, string>,
+) {
+  return stripeCustomerBelongsToEgghead(
+    provider,
+    customerId,
+    metadata,
+    await localTenantCatalogue(),
+  );
+}
+
 export async function loadStripeSubscriptionSnapshot(
   provider: PaymentsProviderConfig,
   subscriptionId: string,
@@ -69,6 +117,6 @@ export async function loadStripeSubscriptionSnapshot(
   // Published update events omit creation time; retrieve the original event at this boundary.
   const createdAt = event.createdAt ?? (await retrieveStripeEventCreatedAt(provider, event.id));
   const observedAt = Date.now();
-  const billing = await provider.options.paymentsAdapter.getSubscription(subscriptionId);
+  const billing = await loadTenantStripeSubscription(provider, subscriptionId);
   return normalizeStripeBillingSnapshot(billing, { ...event, createdAt, observedAt });
 }
