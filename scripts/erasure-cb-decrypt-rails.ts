@@ -11,15 +11,13 @@ export async function decryptRailsFile(input: {
   privateKey: string;
   out: string;
 }) {
+  const envelope = transportLineFromCapture(await readFile(input.capture, "utf8"));
   const keyStat = await stat(input.privateKey);
   const directory = await stat(dirname(input.out));
   if (!keyStat.isFile() || (keyStat.mode & 0o077) !== 0) refuse("PRIVATE_KEY_PERMISSIONS_REQUIRED");
   if (!directory.isDirectory() || (directory.mode & 0o077) !== 0)
     refuse("PRIVATE_OUTPUT_DIRECTORY_REQUIRED");
-  const bytes = decryptTransport(
-    transportLineFromCapture(await readFile(input.capture, "utf8")),
-    await readFile(input.privateKey, "utf8"),
-  );
+  const bytes = decryptTransport(envelope, await readFile(input.privateKey, "utf8"));
   await writeFile(input.out, bytes, { flag: "wx", mode: 0o600 });
   return transportSha(bytes);
 }

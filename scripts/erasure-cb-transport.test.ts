@@ -47,6 +47,70 @@ const pair = generateKeyPairSync("rsa", {
 });
 const helper = fileURLToPath(new URL("rails-erasure-cb-support.rb", import.meta.url));
 const key = "synthetic-transport-key";
+const failureExceptionSchema = z.enum([
+  "StandardError",
+  "RuntimeError",
+  "ArgumentError",
+  "TypeError",
+  "KeyError",
+  "NoMethodError",
+  "NameError",
+  "RangeError",
+  "IOError",
+  "EOFError",
+  "SystemExit",
+  "Timeout::Error",
+  "JSON::ParserError",
+  "JSON::GeneratorError",
+  "Encoding::CompatibilityError",
+  "Encoding::InvalidByteSequenceError",
+  "Encoding::UndefinedConversionError",
+  "ActiveRecord::StatementInvalid",
+  "ActiveRecord::RecordNotFound",
+  "ActiveRecord::QueryCanceled",
+  "ActiveRecord::ConnectionTimeoutError",
+  "ActiveRecord::ConnectionNotEstablished",
+  "PG::Error",
+  "PG::QueryCanceled",
+  "PG::ConnectionBad",
+  "PG::InvalidTextRepresentation",
+  "PG::CharacterNotInRepertoire",
+  "Errno::EPIPE",
+  "other",
+]);
+const readFamilySchema = z.enum([
+  "setup",
+  "authority",
+  "transaction",
+  "users",
+  "optouts",
+  "contacts",
+  "bound_users",
+  "subscriptions",
+  "accounts",
+  "account_subscriptions",
+  "purchases",
+  "gifts",
+  "bindings",
+  "facts",
+  "other",
+]);
+const failureFields = {
+  event: z.literal("rails_task_failed"),
+  code: z.literal("RAILS_TASK_BOOTSTRAP_INVALID"),
+  elapsed_ms: z.number().int().nonnegative(),
+  exception_class: failureExceptionSchema,
+};
+const taskFailureSchema = z.discriminatedUnion("stage", [
+  z.object({ ...failureFields, stage: z.literal("read"), fact_family: readFamilySchema }).strict(),
+  z
+    .object({
+      ...failureFields,
+      stage: z.enum(["input", "boot", "encode", "transport"]),
+      fact_family: z.literal("none"),
+    })
+    .strict(),
+]);
 function captureFrames(frames: readonly unknown[]) {
   return frames.map((frame) => JSON.stringify(frame)).join("\n") + "\n";
 }
@@ -1022,17 +1086,7 @@ void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise,
             .parse(error);
           assert.equal(failed.stdout, "");
           assert.equal(failed.stderr.trim().split("\n").length, 1);
-          const event = z
-            .object({
-              event: z.literal("rails_task_failed"),
-              code: z.literal("RAILS_TASK_BOOTSTRAP_INVALID"),
-              stage: z.enum(["input", "boot", "read", "encode", "transport"]),
-              elapsed_ms: z.number().int().nonnegative(),
-              fact_family: z.string(),
-              exception_class: z.string(),
-            })
-            .strict()
-            .parse(JSON.parse(failed.stderr));
+          const event = taskFailureSchema.parse(JSON.parse(failed.stderr));
           assert.equal(event.stage, item.stage);
           assert.equal(event.fact_family, item.family);
           assert.equal(event.exception_class, item.exception);
@@ -1174,17 +1228,7 @@ void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise,
       const failed = z.object({ stdout: z.string(), stderr: z.string() }).parse(error);
       assert.equal(failed.stdout, "");
       assert.match(failed.stderr, /RAILS_TASK_BOOTSTRAP_INVALID/);
-      const event = z
-        .object({
-          event: z.literal("rails_task_failed"),
-          code: z.literal("RAILS_TASK_BOOTSTRAP_INVALID"),
-          stage: z.literal("input"),
-          elapsed_ms: z.number().int().nonnegative(),
-          fact_family: z.literal("none"),
-          exception_class: z.literal("RuntimeError"),
-        })
-        .strict()
-        .parse(JSON.parse(failed.stderr));
+      const event = taskFailureSchema.parse(JSON.parse(failed.stderr));
       assert.equal(event.stage, "input");
       assert.equal(failed.stderr.includes("fixture_private"), false);
       return true;
@@ -1198,8 +1242,21 @@ void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise,
     (error: unknown) => {
       const failed = z.object({ stdout: z.string(), stderr: z.string() }).parse(error);
       assert.equal(failed.stdout, "");
-      assert.match(failed.stderr, /RAILS_BUNDLE_FETCH_OR_SHA_INVALID/);
+      const event = z
+        .object({
+          event: z.literal("rails_bundle_failed"),
+          code: z.literal("RAILS_BUNDLE_FETCH_OR_SHA_INVALID"),
+        })
+        .strict()
+        .parse(JSON.parse(failed.stderr));
       assert.equal(failed.stderr.includes("fixture_private"), false);
+      console.log(
+        JSON.stringify({
+          proof_event: "rails_pre_task_bundle_failure_proof",
+          failure: "bundle_verification",
+          ...event,
+        }),
+      );
       return true;
     },
   );
@@ -1211,7 +1268,20 @@ void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise,
     (error: unknown) => {
       const failed = z.object({ stdout: z.string(), stderr: z.string() }).parse(error);
       assert.equal(failed.stdout, "");
-      assert.match(failed.stderr, /RAILS_BUNDLE_FETCH_OR_SHA_INVALID/);
+      const event = z
+        .object({
+          event: z.literal("rails_bundle_failed"),
+          code: z.literal("RAILS_BUNDLE_FETCH_OR_SHA_INVALID"),
+        })
+        .strict()
+        .parse(JSON.parse(failed.stderr));
+      console.log(
+        JSON.stringify({
+          proof_event: "rails_pre_task_bundle_failure_proof",
+          failure: "fetch",
+          ...event,
+        }),
+      );
       return true;
     },
   );
@@ -1329,26 +1399,75 @@ void test("chunk capture refuses every incomplete or conflicting frame before de
   const dir = await mkdtemp(
     path.join(process.env["TMPDIR"] ?? path.join(homedir(), ".cache"), "chunk-refusals-"),
   );
-  const privateKey = path.join(dir, "not-a-key"),
-    source = path.join(dir, "capture");
-  await writeFile(privateKey, "intentionally not a private key", { mode: 0o600 });
+  const privateKey = path.join(dir, "missing-private-key"),
+    source = path.join(dir, "capture"),
+    out = path.join(dir, "must-not-exist");
+  const missingKeyStatError = await stat(privateKey).then(
+    () => "unexpected_existing_key",
+    (error: unknown) => z.object({ code: z.literal("ENOENT") }).parse(error).code,
+  );
+  assert.equal(missingKeyStatError, "ENOENT");
   await sequence(invalid, async ({ code, text }) => {
     await writeFile(source, text, { mode: 0o600 });
-    const out = path.join(dir, "must-not-exist");
-    await assert.rejects(
-      decryptRailsFile({ capture: source, privateKey, out }),
-      (error: unknown) => error instanceof Error && error.message === code,
+    const observedRefusal = await decryptRailsFile({ capture: source, privateKey, out }).then(
+      () => "unexpected_success",
+      (error: unknown) => (error instanceof Error ? error.message : "non_error"),
     );
+    assert.equal(observedRefusal, code);
     await assert.rejects(stat(out), /ENOENT/);
+    if (code === "TRANSPORT_MIXED_CAPTURE") {
+      await assert.rejects(
+        run(process.execPath, [
+          "--import",
+          "tsx",
+          fileURLToPath(new URL("erasure-cb-decrypt-rails.ts", import.meta.url)),
+          "--capture",
+          source,
+          "--private-key",
+          privateKey,
+          "--out",
+          out,
+        ]),
+        (error: unknown) => {
+          const failed = z.object({ code: z.literal(1), stderr: z.string() }).parse(error);
+          const event = z
+            .object({
+              event: z.literal("rails_evidence_decrypt_failed"),
+              code: z.literal("TRANSPORT_MIXED_CAPTURE"),
+            })
+            .strict()
+            .parse(JSON.parse(failed.stderr));
+          console.log(
+            JSON.stringify({
+              event: "rails_missing_key_cli_proof",
+              observedRefusal: event.code,
+              missingKeyStatError,
+            }),
+          );
+          return true;
+        },
+      );
+    }
     console.log(
       JSON.stringify({
         event: "rails_chunk_refusal_proof",
         code,
-        beforePrivateKeyHandling: true,
+        observedRefusal,
+        missingKeyStatError,
         outputAbsent: true,
       }),
     );
   });
+  await writeFile(source, captureFrames(records), { mode: 0o600 });
+  const validCaptureError = await decryptRailsFile({ capture: source, privateKey, out }).then(
+    () => "unexpected_success",
+    (error: unknown) => z.object({ code: z.literal("ENOENT") }).parse(error).code,
+  );
+  assert.equal(validCaptureError, "ENOENT");
+  await assert.rejects(stat(out), /ENOENT/);
+  console.log(
+    JSON.stringify({ event: "rails_key_order_control", validCaptureError, missingKeyStatError }),
+  );
 });
 void test("chunk capture rejects a missing declared chunk before any decryption", () => {
   const capture =
@@ -1382,6 +1501,70 @@ void test("key resolution uses production name first, supports fallback, and rej
   assert.throws(() => suppressionKey({}), /SUPPRESSION_KEY_REQUIRED/);
 });
 
+void test("strict failure schema enforces Ruby class and stage-specific family allowlists", async () => {
+  const result = await run("ruby", [
+    "-r",
+    helper,
+    "-e",
+    "puts JSON.generate({ exceptions: ErasureCbSupport::TaskProgress::EXCEPTIONS, families: ErasureCbSupport::TaskProgress::FAMILIES })",
+  ]);
+  const allowed = z
+    .object({ exceptions: z.array(z.string()), families: z.array(z.string()) })
+    .strict()
+    .parse(JSON.parse(result.stdout));
+  assert.deepEqual(
+    failureExceptionSchema.options.filter((name) => name !== "other"),
+    allowed.exceptions,
+  );
+  assert.deepEqual(
+    readFamilySchema.options.filter((name) => name !== "other"),
+    allowed.families,
+  );
+  const valid = {
+    event: "rails_task_failed",
+    code: "RAILS_TASK_BOOTSTRAP_INVALID",
+    stage: "read",
+    elapsed_ms: 0,
+    fact_family: "users",
+    exception_class: "other",
+  };
+  assert.equal(taskFailureSchema.safeParse(valid).success, true);
+  for (const value of [
+    { ...valid, exception_class: "not_allowlisted" },
+    { ...valid, fact_family: "not_allowlisted" },
+    { ...valid, fact_family: "none" },
+    { ...valid, exception_class: undefined },
+    { ...valid, fact_family: undefined },
+    { ...valid, stage: "not_allowlisted" },
+    { ...valid, extra: true },
+  ])
+    assert.equal(taskFailureSchema.safeParse(value).success, false);
+  for (const stage of ["input", "boot", "encode", "transport"]) {
+    assert.equal(
+      taskFailureSchema.safeParse({ ...valid, stage, fact_family: "none" }).success,
+      true,
+    );
+    assert.equal(taskFailureSchema.safeParse({ ...valid, stage }).success, false);
+    assert.equal(
+      taskFailureSchema.safeParse({
+        ...valid,
+        stage,
+        fact_family: "none",
+        exception_class: "not_allowlisted",
+      }).success,
+      false,
+    );
+  }
+  console.log(
+    JSON.stringify({
+      event: "rails_failure_schema_allowlist_proof",
+      exceptionValues: allowed.exceptions.length + 1,
+      readFamilyValues: allowed.families.length + 1,
+      invalidValuesRejected: true,
+      matchesRubyAllowlists: true,
+    }),
+  );
+});
 void test("actual parent and revised Rails evidence produce byte-identical sealed files with fixed clock and nonce", async () => {
   const root = fileURLToPath(new URL("../", import.meta.url));
   const fixture = fileURLToPath(new URL("fixtures/erasure-cb/", import.meta.url));
