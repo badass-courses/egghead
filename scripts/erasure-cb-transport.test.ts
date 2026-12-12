@@ -47,6 +47,96 @@ const pair = generateKeyPairSync("rsa", {
 });
 const helper = fileURLToPath(new URL("rails-erasure-cb-support.rb", import.meta.url));
 const key = "synthetic-transport-key";
+const failureExceptionSchema = z.enum([
+  "StandardError",
+  "RuntimeError",
+  "ArgumentError",
+  "TypeError",
+  "KeyError",
+  "NoMethodError",
+  "NameError",
+  "RangeError",
+  "IOError",
+  "EOFError",
+  "SystemExit",
+  "Timeout::Error",
+  "JSON::ParserError",
+  "JSON::GeneratorError",
+  "Encoding::CompatibilityError",
+  "Encoding::InvalidByteSequenceError",
+  "Encoding::UndefinedConversionError",
+  "ActiveRecord::StatementInvalid",
+  "ActiveRecord::RecordNotFound",
+  "ActiveRecord::QueryCanceled",
+  "ActiveRecord::ConnectionTimeoutError",
+  "ActiveRecord::ConnectionNotEstablished",
+  "PG::Error",
+  "PG::QueryCanceled",
+  "PG::ConnectionBad",
+  "PG::InvalidTextRepresentation",
+  "PG::CharacterNotInRepertoire",
+  "Errno::EPIPE",
+  "other",
+]);
+const readFamilySchema = z.enum([
+  "setup",
+  "authority",
+  "transaction",
+  "users",
+  "optouts",
+  "contacts",
+  "bound_users",
+  "subscriptions",
+  "accounts",
+  "account_subscriptions",
+  "purchases",
+  "gifts",
+  "bindings",
+  "facts",
+  "other",
+]);
+const failureFields = {
+  event: z.literal("rails_task_failed"),
+  code: z.literal("RAILS_TASK_BOOTSTRAP_INVALID"),
+  elapsed_ms: z.number().int().nonnegative(),
+  exception_class: failureExceptionSchema,
+};
+const taskFailureSchema = z.discriminatedUnion("stage", [
+  z.object({ ...failureFields, stage: z.literal("read"), fact_family: readFamilySchema }).strict(),
+  z
+    .object({
+      ...failureFields,
+      stage: z.enum(["input", "boot", "encode", "transport"]),
+      fact_family: z.literal("none"),
+    })
+    .strict(),
+]);
+function captureFrames(frames: readonly unknown[]) {
+  return frames.map((frame) => JSON.stringify(frame)).join("\n") + "\n";
+}
+function chunkLog(line: string, size = 149_000) {
+  const count = Math.ceil(line.length / size);
+  return (
+    [
+      JSON.stringify({
+        event: "rails_evidence_transport",
+        version: 1,
+        count,
+        bytes: Buffer.byteLength(line),
+        sha256: transportSha(line),
+      }),
+      ...Array.from({ length: count }, (_, index) =>
+        JSON.stringify({
+          event: "rails_evidence_chunk",
+          version: 1,
+          index,
+          count,
+          data: line.slice(index * size, (index + 1) * size),
+        }),
+      ),
+    ].join("\n") + "\n"
+  );
+}
 function golden(file: string) {
   return readFile(new URL("fixtures/erasure-cb/v2-golden/" + file, import.meta.url), "utf8");
 }
@@ -659,7 +749,7 @@ void test("Ruby and Node authenticate recipient-only OAEP/GCM transport; tamperi
           events: [{ message: encoded.slice(0, 100) }, { message: encoded.slice(100) }],
         }),
       ),
-    /TRANSPORT_ENVELOPE_LINE_COUNT_INVALID/,
+    /TRANSPORT_HEADER_MISSING/,
   );
 });
 void test("task input preserves exact candidate and authority bytes and binds the recipient", async () => {
@@ -773,7 +863,7 @@ void test("113-subject S3 bundle keeps input encrypted and the whole override bo
     /BUNDLE_HTTPS_S3_URL_REQUIRED/,
   );
 });
-void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise, and local decrypt writes only sealed bytes", async () => {
+void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise, and local decrypt writes only sealed bytes", async (t) => {
   const dir = await mkdtemp(
     path.join(process.env["TMPDIR"] ?? path.join(homedir(), ".cache"), "erasure-bootstrap-"),
   );
@@ -830,12 +920,10 @@ void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise,
   const quotedPath = "'" + (bin + ":" + (process.env["PATH"] ?? "")).replaceAll("'", "'\\''") + "'";
   await writeFile(bashEnv, `export PATH=${quotedPath}\n`, { mode: 0o600 });
   await writeFile(path.join(dir, ".bash_profile"), "", { mode: 0o600 });
-  await writeFile(
-    path.join(dir, "config/environment.rb"),
+  const bootSource =
     "puts 'fixture_private_boot';STDOUT.puts 'fixture_private_direct';STDERR.puts 'fixture_private_stderr';raise 'read_only_boot' unless ENV.fetch('PGOPTIONS').end_with?('default_transaction_read_only=on');require " +
-      JSON.stringify(fileURLToPath(new URL("rails-runner.rb", fixture))),
-    { mode: 0o600 },
-  );
+    JSON.stringify(fileURLToPath(new URL("rails-runner.rb", fixture)));
+  await writeFile(path.join(dir, "config/environment.rb"), bootSource, { mode: 0o600 });
   const env = {
     ...process.env,
     ...Object.fromEntries(container.environment.map((entry) => [entry.name, entry.value])),
@@ -848,15 +936,310 @@ void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise,
     RUBYOPT: "-r" + fileURLToPath(new URL("bootstrap-http.rb", fixture)),
   };
   const produced = await run("/bin/bash", ["-l", "-c", command], { cwd: dir, env });
-  assert.match(produced.stdout, /^[A-Za-z0-9+/]+=*\n$/);
+  assert.ok(produced.stdout.includes('"rails_evidence_transport"'));
   assert.equal(produced.stderr, "");
-  const sealed = decryptTransport(produced.stdout, pair.privateKey);
+  const sealed = decryptTransport(transportLineFromCapture(produced.stdout), pair.privateKey);
   const facts = railsEvidenceSchema.parse(
     openPlan(sealed.toString(), vectors.key, "rails-evidence"),
   );
   assert.equal(facts.candidateSha256, transportSha(candidateBytes));
   assert.equal(facts.erasureAuthoritySha256, transportSha(authorityBytes));
   assert.equal(facts.facts.length, 3);
+  const privateMessage =
+    "sensitive.fixture@example.invalid subject=9876543210912345 " + "f".repeat(64);
+  const quoted = JSON.stringify(privateMessage);
+  const failures = [
+    {
+      name: "input",
+      stage: "input",
+      family: "none",
+      exception: "RuntimeError",
+      patch: "",
+      input: privateMessage,
+    },
+    {
+      name: "boot",
+      stage: "boot",
+      family: "none",
+      exception: "KeyError",
+      patch: "raise KeyError, " + quoted,
+    },
+    {
+      name: "users",
+      stage: "read",
+      family: "users",
+      exception: "KeyError",
+      patch: "User.define_singleton_method(:select) { |*args| raise KeyError, " + quoted + " }",
+    },
+    {
+      name: "contacts",
+      stage: "read",
+      family: "contacts",
+      exception: "TypeError",
+      patch: "Contact.define_singleton_method(:select) { |*args| raise TypeError, " + quoted + " }",
+    },
+    {
+      name: "subscriptions",
+      stage: "read",
+      family: "subscriptions",
+      exception: "RuntimeError",
+      patch:
+        "Subscription.define_singleton_method(:where) { |*args| raise RuntimeError, " +
+        quoted +
+        " }",
+    },
+    {
+      name: "accounts_timeout",
+      stage: "read",
+      family: "accounts",
+      exception: "Timeout::Error",
+      patch:
+        "require 'timeout'; Account.define_singleton_method(:with_role) { |*args| raise Timeout::Error, " +
+        quoted +
+        " }",
+    },
+    {
+      name: "bindings",
+      stage: "read",
+      family: "bindings",
+      exception: "ArgumentError",
+      patch:
+        "FixtureRow.prepend(Module.new { define_method(:has_attribute?) { |name| raise ArgumentError, " +
+        quoted +
+        " if name.to_s == 'first_name'; super(name) } })",
+    },
+    {
+      name: "unknown",
+      stage: "read",
+      family: "other",
+      exception: "other",
+      patch:
+        "StageSensitive987654321 = Class.new(StandardError); User.define_singleton_method(:select) { |*args| ERASURE_CB_TASK_PROGRESS.family = " +
+        quoted +
+        "; raise StageSensitive987654321, " +
+        quoted +
+        " }",
+    },
+    {
+      name: "encode",
+      stage: "encode",
+      family: "none",
+      exception: "KeyError",
+      patch:
+        "ErasureCbSupport.define_singleton_method(:seal) { |*args| raise KeyError, " +
+        quoted +
+        " }",
+    },
+    {
+      name: "encode_unknown",
+      stage: "encode",
+      family: "none",
+      exception: "other",
+      patch:
+        "StageSensitive987654321 = Class.new(StandardError); ErasureCbSupport.define_singleton_method(:seal) { |*args| raise StageSensitive987654321, " +
+        quoted +
+        " }",
+    },
+    {
+      name: "transport",
+      stage: "transport",
+      family: "none",
+      exception: "IOError",
+      patch:
+        "ErasureCbSupport.define_singleton_method(:transport) { |*args| raise IOError, " +
+        quoted +
+        " }",
+    },
+    {
+      name: "write",
+      stage: "transport",
+      family: "none",
+      exception: "IOError",
+      patch:
+        "ERASURE_CB_TRANSPORT_OUTPUT.define_singleton_method(:write) { |*args| raise IOError, " +
+        quoted +
+        " }",
+    },
+    {
+      name: "short_write",
+      stage: "transport",
+      family: "none",
+      exception: "IOError",
+      patch: "ERASURE_CB_TRANSPORT_OUTPUT.define_singleton_method(:write) { |*args| 0 }",
+    },
+  ];
+  await sequence(failures, async (item) => {
+    await t.test("sanitized task failure: " + item.name, async () => {
+      const source = item.name === "boot" ? item.patch : bootSource + "\n" + item.patch;
+      await writeFile(path.join(dir, "config/environment.rb"), source, { mode: 0o600 });
+      await assert.rejects(
+        run("/bin/bash", ["-l", "-c", command], {
+          cwd: dir,
+          env: {
+            ...env,
+            ...(item.input ? { ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM: item.input } : {}),
+          },
+        }),
+        (error: unknown) => {
+          const failed = z
+            .object({ code: z.literal(1), stdout: z.string(), stderr: z.string() })
+            .parse(error);
+          assert.equal(failed.stdout, "");
+          assert.equal(failed.stderr.trim().split("\n").length, 1);
+          const event = taskFailureSchema.parse(JSON.parse(failed.stderr));
+          assert.equal(event.stage, item.stage);
+          assert.equal(event.fact_family, item.family);
+          assert.equal(event.exception_class, item.exception);
+          for (const secret of [
+            privateMessage,
+            "sensitive.fixture@example.invalid",
+            "9876543210912345",
+            "f".repeat(64),
+            "fixture_private",
+            "StageSensitive",
+          ])
+            assert.equal(failed.stderr.includes(secret), false);
+          console.log(
+            JSON.stringify({
+              ...event,
+              proof_event: "rails_stage_failure_proof",
+              proof_case: item.name,
+            }),
+          );
+          return true;
+        },
+      );
+    });
+  });
+  await writeFile(path.join(dir, "config/environment.rb"), bootSource, { mode: 0o600 });
+  await sequence([1, 115, 500], async (count) => {
+    await t.test("real Ruby sealed chunk round trip: " + count + " subjects", async () => {
+      const firstHmac = candidates.hmacs[0];
+      assert.ok(firstHmac);
+      const hmacs =
+        count === 1
+          ? [firstHmac]
+          : [
+              ...candidates.hmacs,
+              ...Array.from({ length: count - candidates.hmacs.length }, (_, i) =>
+                transportSha("synthetic-chunk-subject-" + i),
+              ),
+            ].toSorted((a, b) => a.localeCompare(b));
+      const roundCandidateBytes = JSON.stringify({ version: 2, hmacs }) + "\n";
+      const roundAuthorityBytes = fixtureAuthority({
+        candidateBytes: roundCandidateBytes,
+        candidateCount: count,
+        records: parseCompletedAuthority(
+          await readFile(new URL("authority.json", fixture), "utf8"),
+        ).records.filter((row) => hmacs.includes(row.hmac)),
+      });
+      const nextBundle = buildTaskBundle({
+        candidateBytes: roundCandidateBytes,
+        authorityBytes: roundAuthorityBytes,
+        key: vectors.key,
+        publicPem: pair.publicKey,
+        revision: "a".repeat(40),
+        sources: [bootstrap, support, evidence],
+      });
+      await writeFile(bundleFile, nextBundle, { mode: 0o600 });
+      const nextContainer = makeTaskOverrides({
+        bundleSha: transportSha(nextBundle),
+        bundleUrl: bundleUrl(),
+        publicPem: pair.publicKey,
+        container: "rails-app",
+      }).overrides.containerOverrides[0];
+      assert.ok(nextContainer?.command[0]);
+      const reference = path.join(dir, "sealed-reference-" + count);
+      // Capture the actual seal() return before framing, not a reconstructed payload.
+      await writeFile(
+        path.join(dir, "config/environment.rb"),
+        bootSource +
+          "\n" +
+          "module ErasureCbSupport; class << self; alias_method :original_seal_for_fixture, :seal; def seal(payload, key); bytes=original_seal_for_fixture(payload,key); File.binwrite(" +
+          JSON.stringify(reference) +
+          ",bytes); bytes; end; alias_method :original_write_transport_for_fixture, :write_transport; def write_transport(output, transported); File.binwrite(" +
+          JSON.stringify(reference + ".on-disk") +
+          ",File.binread(ENV.fetch('ERASURE_RAILS_EVIDENCE_OUT'))); original_write_transport_for_fixture(output, transported); end; end; end",
+        { mode: 0o600 },
+      );
+      const roundTrip = await run("/bin/bash", ["-l", "-c", nextContainer.command[0]], {
+        cwd: dir,
+        env,
+        maxBuffer: 8 * 1024 * 1024,
+      });
+      assert.equal(roundTrip.stderr, "");
+      const restored = decryptTransport(
+        transportLineFromCapture(roundTrip.stdout),
+        pair.privateKey,
+      );
+      assert.equal(restored.toString(), await readFile(reference, "utf8"));
+      assert.equal(restored.toString(), await readFile(reference + ".on-disk", "utf8"));
+      const roundFacts = railsEvidenceSchema.parse(
+        openPlan(restored.toString(), vectors.key, "rails-evidence"),
+      );
+      assert.equal(roundFacts.facts.length, count);
+      assert.equal(roundFacts.candidateSha256, transportSha(roundCandidateBytes));
+      const lines = roundTrip.stdout.trimEnd().split("\n");
+      assert.ok(lines.every((line) => Buffer.byteLength(line) + 1 <= 150_000));
+      if (count === 1) assert.equal(lines.length, 2);
+      if (count >= 115) assert.ok(lines.length >= 3);
+      console.log(
+        JSON.stringify({
+          event: "rails_chunk_roundtrip_proof",
+          subjects: count,
+          chunks: lines.length - 1,
+          maxLineBytes: Math.max(...lines.map((line) => Buffer.byteLength(line) + 1)),
+          sealedBytes: restored.length,
+          identicalToOriginalSeal: true,
+          identicalToOutputFile: true,
+        }),
+      );
+      const shuffleKey = path.join(dir, "shuffle-key-" + count);
+      await writeFile(shuffleKey, pair.privateKey, { mode: 0o600 });
+      await sequence(["raw", "cloudwatch"], async (inputFormat) => {
+        const shuffled = lines.toReversed();
+        const shuffledSource = path.join(dir, "shuffle-capture-" + count + "-" + inputFormat);
+        const shuffledOut = path.join(dir, "shuffle-sealed-" + count + "-" + inputFormat);
+        await writeFile(
+          shuffledSource,
+          inputFormat === "raw"
+            ? shuffled.join("\n") + "\n"
+            : JSON.stringify({ events: shuffled.map((message) => ({ message })) }),
+          { mode: 0o600 },
+        );
+        const missingKeyResult = await decryptRailsFile({
+          capture: shuffledSource,
+          privateKey: shuffleKey + ".missing",
+          out: shuffledOut,
+        }).then(
+          () => "unexpected_success",
+          (error: unknown) => z.object({ code: z.literal("ENOENT") }).parse(error).code,
+        );
+        assert.equal(missingKeyResult, "ENOENT");
+        const restoredSha = await decryptRailsFile({
+          capture: shuffledSource,
+          privateKey: shuffleKey,
+          out: shuffledOut,
+        });
+        assert.equal(restoredSha, transportSha(restored));
+        assert.equal(await readFile(shuffledOut, "utf8"), restored.toString());
+        console.log(
+          JSON.stringify({
+            event: "rails_shuffled_decrypt_proof",
+            subjects: count,
+            chunks: lines.length - 1,
+            inputFormat,
+            missingKeyResult,
+            restoredSha,
+            identicalBytes: true,
+          }),
+        );
+      });
+    });
+  });
+  // Restore the original bundle and boot file for the pre-existing refusal checks.
+  await writeFile(bundleFile, bundle, { mode: 0o600 });
+  await writeFile(path.join(dir, "config/environment.rb"), bootSource, { mode: 0o600 });
   const capture = path.join(dir, "cloudwatch.json"),
     privateKey = path.join(dir, "recipient.private.pem"),
     out = path.join(dir, "rails.sealed");
@@ -886,6 +1269,8 @@ void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise,
       const failed = z.object({ stdout: z.string(), stderr: z.string() }).parse(error);
       assert.equal(failed.stdout, "");
       assert.match(failed.stderr, /RAILS_TASK_BOOTSTRAP_INVALID/);
+      const event = taskFailureSchema.parse(JSON.parse(failed.stderr));
+      assert.equal(event.stage, "input");
       assert.equal(failed.stderr.includes("fixture_private"), false);
       return true;
     },
@@ -898,8 +1283,21 @@ void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise,
     (error: unknown) => {
       const failed = z.object({ stdout: z.string(), stderr: z.string() }).parse(error);
       assert.equal(failed.stdout, "");
-      assert.match(failed.stderr, /RAILS_BUNDLE_FETCH_OR_SHA_INVALID/);
+      const event = z
+        .object({
+          event: z.literal("rails_bundle_failed"),
+          code: z.literal("RAILS_BUNDLE_FETCH_OR_SHA_INVALID"),
+        })
+        .strict()
+        .parse(JSON.parse(failed.stderr));
       assert.equal(failed.stderr.includes("fixture_private"), false);
+      console.log(
+        JSON.stringify({
+          proof_event: "rails_pre_task_bundle_failure_proof",
+          failure: "bundle_verification",
+          ...event,
+        }),
+      );
       return true;
     },
   );
@@ -911,10 +1309,75 @@ void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise,
     (error: unknown) => {
       const failed = z.object({ stdout: z.string(), stderr: z.string() }).parse(error);
       assert.equal(failed.stdout, "");
-      assert.match(failed.stderr, /RAILS_BUNDLE_FETCH_OR_SHA_INVALID/);
+      const event = z
+        .object({
+          event: z.literal("rails_bundle_failed"),
+          code: z.literal("RAILS_BUNDLE_FETCH_OR_SHA_INVALID"),
+        })
+        .strict()
+        .parse(JSON.parse(failed.stderr));
+      console.log(
+        JSON.stringify({
+          proof_event: "rails_pre_task_bundle_failure_proof",
+          failure: "fetch",
+          ...event,
+        }),
+      );
       return true;
     },
   );
+  await t.test("verified task load failure is not mislabeled as a bundle failure", async () => {
+    const marker = path.join(dir, "task-startup-entered");
+    await assert.rejects(stat(marker), /ENOENT/);
+    const startupBundle = buildTaskBundle({
+      candidateBytes,
+      authorityBytes,
+      key: vectors.key,
+      publicPem: pair.publicKey,
+      revision: "a".repeat(40),
+      sources: [
+        "File.binwrite(" +
+          JSON.stringify(marker) +
+          ", 'entered'); raise 'fixture_task_startup_failure'",
+        support,
+        evidence,
+      ],
+    });
+    await writeFile(bundleFile, startupBundle, { mode: 0o600 });
+    const startupContainer = makeTaskOverrides({
+      bundleSha: transportSha(startupBundle),
+      bundleUrl: bundleUrl(),
+      publicPem: pair.publicKey,
+      container: "rails-app",
+    }).overrides.containerOverrides[0];
+    assert.ok(startupContainer?.command[0]);
+    await assert.rejects(
+      run("/bin/bash", ["-l", "-c", startupContainer.command[0]], { cwd: dir, env }),
+      (error: unknown) => {
+        const failed = z
+          .object({ code: z.literal(1), stdout: z.string(), stderr: z.string() })
+          .parse(error);
+        assert.equal(failed.stdout, "");
+        assert.match(failed.stderr, /fixture_task_startup_failure/);
+        const bundleEventPresent =
+          failed.stderr.includes("rails_bundle_failed") ||
+          failed.stderr.includes("RAILS_BUNDLE_FETCH_OR_SHA_INVALID");
+        assert.equal(bundleEventPresent, false);
+        console.log(
+          JSON.stringify({
+            event: "rails_task_load_failure_proof",
+            observedExitCode: failed.code,
+            bundleEventPresent,
+            plainStartupFailureSeen: failed.stderr.includes("fixture_task_startup_failure"),
+          }),
+        );
+        return true;
+      },
+    );
+    const entered = await readFile(marker, "utf8");
+    assert.equal(entered, "entered");
+    console.log(JSON.stringify({ event: "rails_verified_task_entry_proof", marker: entered }));
+  });
 });
 void test("task overrides disable Honeybadger report data and Scout monitoring", () => {
   const result = makeTaskOverrides({
@@ -929,7 +1392,7 @@ void test("task overrides disable Honeybadger report data and Scout monitoring",
   assert.equal(env.get("HONEYBADGER_REPORT_DATA"), "false");
   assert.equal(env.get("SCOUT_MONITOR"), "false");
 });
-void test("capture selects exactly one structural envelope line and never joins profile noise or fragments", () => {
+void test("chunk capture refuses every incomplete or conflicting frame before decryption", async () => {
   const line = Buffer.from(
     JSON.stringify({
       version: 1,
@@ -942,42 +1405,250 @@ void test("capture selects exactly one structural envelope line and never joins 
       ciphertext: Buffer.from("synthetic-ciphertext").toString("base64"),
     }),
   ).toString("base64");
-  assert.equal(
-    transportLineFromCapture('{"profile":"noise"}\nBundler warning\n' + line + "\nmore noise\n"),
-    line,
-  );
+  const records = chunkLog(line, 60)
+    .trim()
+    .split("\n")
+    .map((part) => z.record(z.string(), z.unknown()).parse(JSON.parse(part)));
+  const [header, first, ...rest] = records;
+  assert.ok(header && first);
+  const count = records.length - 1;
+  assert.equal(transportLineFromCapture(captureFrames(records)), line);
   assert.equal(
     transportLineFromCapture(
       JSON.stringify({
         events: [
-          { message: "profile noise" },
-          { message: line + "\n" },
+          { message: '{"profile":"noise"}' },
+          ...records.toReversed().map((frame) => ({ message: JSON.stringify(frame) })),
           { message: "bundler warning" },
         ],
       }),
     ),
     line,
   );
-  assert.throws(
-    () => transportLineFromCapture("noise only"),
-    /TRANSPORT_ENVELOPE_LINE_COUNT_INVALID/,
+  const invalid = [
+    { code: "TRANSPORT_HEADER_MISSING", text: line + "\n" },
+    { code: "TRANSPORT_MIXED_CAPTURE", text: line + "\n" + captureFrames(records) },
+    { code: "TRANSPORT_MIXED_CAPTURE", text: captureFrames(records) + line + "\n" },
+    {
+      code: "TRANSPORT_MIXED_CAPTURE",
+      text: JSON.stringify({
+        events: [line, ...captureFrames(records).trim().split("\n")].map((message) => ({
+          message,
+        })),
+      }),
+    },
+    {
+      code: "TRANSPORT_MIXED_CAPTURE",
+      text: JSON.stringify({
+        events: [...captureFrames(records).trim().split("\n"), line].map((message) => ({
+          message,
+        })),
+      }),
+    },
+    { code: "TRANSPORT_HEADER_DUPLICATE", text: captureFrames([header, ...records]) },
+    {
+      code: "TRANSPORT_HEADER_INVALID",
+      text: captureFrames([{ ...header, version: 2 }, first, ...rest]),
+    },
+    { code: "TRANSPORT_CHUNK_MISSING", text: captureFrames([header, ...rest]) },
+    { code: "TRANSPORT_CHUNK_DUPLICATE", text: captureFrames([...records, first]) },
+    {
+      code: "TRANSPORT_CHUNK_INDEX_INVALID",
+      text: captureFrames([header, { ...first, index: count }, ...rest]),
+    },
+    {
+      code: "TRANSPORT_CHUNK_INDEX_INVALID",
+      text: captureFrames([header, { ...first, index: -1 }, ...rest]),
+    },
+    {
+      code: "TRANSPORT_CHUNK_EXTRA",
+      text: captureFrames([...records, { ...first, index: count }]),
+    },
+    {
+      code: "TRANSPORT_CHUNK_COUNT_MISMATCH",
+      text: captureFrames([header, { ...first, count: count + 1 }, ...rest]),
+    },
+    {
+      code: "TRANSPORT_BYTE_COUNT_MISMATCH",
+      text: captureFrames([{ ...header, bytes: line.length + 1 }, first, ...rest]),
+    },
+    {
+      code: "TRANSPORT_SHA_MISMATCH",
+      text: captureFrames([{ ...header, sha256: "f".repeat(64) }, first, ...rest]),
+    },
+    {
+      code: "TRANSPORT_CHUNK_INVALID",
+      text: captureFrames([header, { ...first, data: "not a chunk @" }, ...rest]),
+    },
+    {
+      code: "TRANSPORT_CHUNK_INVALID",
+      text: captureFrames(records) + '{"event":"rails_evidence_chunk",\n',
+    },
+    {
+      code: "TRANSPORT_LINE_TOO_LARGE",
+      text: captureFrames([header, { ...first, data: "A".repeat(150_000) }, ...rest]),
+    },
+  ];
+  const dir = await mkdtemp(
+    path.join(process.env["TMPDIR"] ?? path.join(homedir(), ".cache"), "chunk-refusals-"),
   );
-  assert.throws(
-    () => transportLineFromCapture(line + "\n" + line),
-    /TRANSPORT_ENVELOPE_LINE_COUNT_INVALID/,
+  const privateKey = path.join(dir, "missing-private-key"),
+    source = path.join(dir, "capture"),
+    out = path.join(dir, "must-not-exist");
+  const missingKeyStatError = await stat(privateKey).then(
+    () => "unexpected_existing_key",
+    (error: unknown) => z.object({ code: z.literal("ENOENT") }).parse(error).code,
   );
-  assert.throws(
-    () =>
-      transportLineFromCapture(
-        JSON.stringify({
-          events: [
-            { message: line.slice(0, line.length / 2) },
-            { message: line.slice(line.length / 2) },
-          ],
-        }),
+  assert.equal(missingKeyStatError, "ENOENT");
+  const foreignEnvelope = z
+    .record(z.string(), z.unknown())
+    .parse(JSON.parse(Buffer.from(line, "base64").toString("utf8")));
+  const foreignLine = Buffer.from(
+    JSON.stringify({ ...foreignEnvelope, plaintextSha256: "2".repeat(64) }),
+  ).toString("base64");
+  const foreignRecords = chunkLog(foreignLine, 60)
+    .trim()
+    .split("\n")
+    .map((part) => z.record(z.string(), z.unknown()).parse(JSON.parse(part)));
+  const foreignChunk = foreignRecords.find(
+    (frame) =>
+      frame["event"] === "rails_evidence_chunk" &&
+      frame["data"] !== records.find((original) => original["index"] === frame["index"])?.["data"],
+  );
+  assert.ok(foreignChunk);
+  const matrixCases = [
+    { caseId: "base64_invalid", code: "TRANSPORT_BASE64_INVALID", text: chunkLog("AAAAA", 60) },
+    {
+      caseId: "wrapped_key_invalid",
+      code: "TRANSPORT_WRAPPED_KEY_INVALID",
+      text: chunkLog(
+        Buffer.from(
+          JSON.stringify({ ...foreignEnvelope, wrappedKey: Buffer.alloc(383).toString("base64") }),
+        ).toString("base64"),
+        60,
       ),
-    /TRANSPORT_ENVELOPE_LINE_COUNT_INVALID/,
+    },
+    {
+      caseId: "ciphertext_empty",
+      code: "TRANSPORT_CIPHERTEXT_EMPTY",
+      text: chunkLog(
+        Buffer.from(JSON.stringify({ ...foreignEnvelope, ciphertext: "" })).toString("base64"),
+        60,
+      ),
+    },
+    ...invalid.map((item, index) => ({
+      code: item.code,
+      text: item.text,
+      caseId: "case-" + index,
+    })),
+    {
+      caseId: "foreign_session",
+      code: "TRANSPORT_SHA_MISMATCH",
+      text: captureFrames(
+        records.map((frame) =>
+          frame["event"] === "rails_evidence_chunk" && frame["index"] === foreignChunk["index"]
+            ? foreignChunk
+            : frame,
+        ),
+      ),
+    },
+  ];
+  await sequence(matrixCases, async ({ caseId, code, text }) => {
+    let raw = text;
+    try {
+      const wrapped = z
+        .object({ events: z.array(z.object({ message: z.string() })) })
+        .safeParse(JSON.parse(text));
+      if (wrapped.success) raw = wrapped.data.events.map((event) => event.message).join("\n");
+    } catch {
+      /* Already raw, including deliberately malformed frame JSON. */
+    }
+    await sequence(["raw", "cloudwatch"], async (inputFormat) => {
+      const captureBytes =
+        inputFormat === "raw"
+          ? raw
+          : JSON.stringify({
+              events: raw
+                .trimEnd()
+                .split("\n")
+                .map((message) => ({ message })),
+            });
+      await writeFile(source, captureBytes, { mode: 0o600 });
+      const observedRefusal = await decryptRailsFile({ capture: source, privateKey, out }).then(
+        () => "unexpected_success",
+        (error: unknown) => (error instanceof Error ? error.message : "non_error"),
+      );
+      assert.equal(observedRefusal, code);
+      await assert.rejects(stat(out), /ENOENT/);
+      if (code === "TRANSPORT_MIXED_CAPTURE") {
+        await assert.rejects(
+          run(process.execPath, [
+            "--import",
+            "tsx",
+            fileURLToPath(new URL("erasure-cb-decrypt-rails.ts", import.meta.url)),
+            "--capture",
+            source,
+            "--private-key",
+            privateKey,
+            "--out",
+            out,
+          ]),
+          (error: unknown) => {
+            const failed = z.object({ code: z.literal(1), stderr: z.string() }).parse(error);
+            const event = z
+              .object({
+                event: z.literal("rails_evidence_decrypt_failed"),
+                code: z.literal("TRANSPORT_MIXED_CAPTURE"),
+              })
+              .strict()
+              .parse(JSON.parse(failed.stderr));
+            console.log(
+              JSON.stringify({
+                event: "rails_missing_key_cli_proof",
+                observedRefusal: event.code,
+                missingKeyStatError,
+                caseId,
+                inputFormat,
+              }),
+            );
+            return true;
+          },
+        );
+      }
+      console.log(
+        JSON.stringify({
+          event: "rails_chunk_refusal_proof",
+          caseId,
+          inputFormat,
+          code,
+          observedRefusal,
+          missingKeyStatError,
+          outputAbsent: true,
+        }),
+      );
+    });
+  });
+  await writeFile(source, captureFrames(records), { mode: 0o600 });
+  const validCaptureError = await decryptRailsFile({ capture: source, privateKey, out }).then(
+    () => "unexpected_success",
+    (error: unknown) => z.object({ code: z.literal("ENOENT") }).parse(error).code,
   );
+  assert.equal(validCaptureError, "ENOENT");
+  await assert.rejects(stat(out), /ENOENT/);
+  console.log(
+    JSON.stringify({ event: "rails_key_order_control", validCaptureError, missingKeyStatError }),
+  );
+});
+void test("chunk capture rejects a missing declared chunk before any decryption", () => {
+  const capture =
+    JSON.stringify({
+      event: "rails_evidence_transport",
+      version: 1,
+      count: 1,
+      bytes: 4,
+      sha256: transportSha("abcd"),
+    }) + "\n";
+  assert.throws(() => transportLineFromCapture(capture), /TRANSPORT_CHUNK_MISSING/);
 });
 void test("key resolution uses production name first, supports fallback, and rejects conflicts and missing bytes", () => {
   assert.equal(suppressionKey({ ERASURE_SUPPRESSION_HMAC_KEY: key }), key);
@@ -998,4 +1669,170 @@ void test("key resolution uses production name first, supports fallback, and rej
     /SUPPRESSION_KEY_ENV_CONFLICT/,
   );
   assert.throws(() => suppressionKey({}), /SUPPRESSION_KEY_REQUIRED/);
+});
+
+void test("strict failure schema enforces Ruby class and stage-specific family allowlists", async () => {
+  const result = await run("ruby", [
+    "-r",
+    helper,
+    "-e",
+    "puts JSON.generate({ exceptions: ErasureCbSupport::TaskProgress::EXCEPTIONS, families: ErasureCbSupport::TaskProgress::FAMILIES })",
+  ]);
+  const allowed = z
+    .object({ exceptions: z.array(z.string()), families: z.array(z.string()) })
+    .strict()
+    .parse(JSON.parse(result.stdout));
+  assert.deepEqual(
+    failureExceptionSchema.options.filter((name) => name !== "other"),
+    allowed.exceptions,
+  );
+  assert.deepEqual(
+    readFamilySchema.options.filter((name) => name !== "other"),
+    allowed.families,
+  );
+  const valid = {
+    event: "rails_task_failed",
+    code: "RAILS_TASK_BOOTSTRAP_INVALID",
+    stage: "read",
+    elapsed_ms: 0,
+    fact_family: "users",
+    exception_class: "other",
+  };
+  assert.equal(taskFailureSchema.safeParse(valid).success, true);
+  for (const value of [
+    { ...valid, exception_class: "not_allowlisted" },
+    { ...valid, fact_family: "not_allowlisted" },
+    { ...valid, fact_family: "none" },
+    { ...valid, exception_class: undefined },
+    { ...valid, fact_family: undefined },
+    { ...valid, stage: "not_allowlisted" },
+    { ...valid, extra: true },
+  ])
+    assert.equal(taskFailureSchema.safeParse(value).success, false);
+  for (const stage of ["input", "boot", "encode", "transport"]) {
+    assert.equal(
+      taskFailureSchema.safeParse({ ...valid, stage, fact_family: "none" }).success,
+      true,
+    );
+    assert.equal(taskFailureSchema.safeParse({ ...valid, stage }).success, false);
+    assert.equal(
+      taskFailureSchema.safeParse({
+        ...valid,
+        stage,
+        fact_family: "none",
+        exception_class: "not_allowlisted",
+      }).success,
+      false,
+    );
+  }
+  console.log(
+    JSON.stringify({
+      event: "rails_failure_schema_allowlist_proof",
+      exceptionValues: allowed.exceptions.length + 1,
+      readFamilyValues: allowed.families.length + 1,
+      invalidValuesRejected: true,
+      matchesRubyAllowlists: true,
+    }),
+  );
+});
+void test("current Rails evidence reproduces committed golden payload and sealed bytes with fixed clock and nonce", async () => {
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const fixture = fileURLToPath(new URL("fixtures/erasure-cb/", import.meta.url));
+  const sha = z.string().regex(/^[a-f0-9]{64}$/);
+  // These commitments came from the reviewed parent/head differential. History
+  // belongs in review evidence, never in this shallow-checkout-compatible test.
+  const byteGolden = z
+    .object({
+      version: z.literal(1),
+      provenance: z
+        .object({
+          revision: z.string().regex(/^[a-f0-9]{40}$/),
+          kind: z.literal("review-evidence-parent-differential"),
+        })
+        .strict(),
+      clock: z.string().datetime(),
+      nonceByteHex: z.string().regex(/^[a-f0-9]{2}$/),
+      inputs: z
+        .object({ normalizationVectorsSha256: sha, candidatesSha256: sha, authoritySha256: sha })
+        .strict(),
+      expected: z
+        .object({ payloadSha256: sha, sealedSha256: sha, sealedBytes: z.number().int().positive() })
+        .strict(),
+    })
+    .strict()
+    .parse(JSON.parse(await readFile(path.join(fixture, "rails-evidence-golden.json"), "utf8")));
+  await sequence(
+    [
+      ["normalization-vectors.json", byteGolden.inputs.normalizationVectorsSha256],
+      ["candidates.json", byteGolden.inputs.candidatesSha256],
+      ["authority.json", byteGolden.inputs.authoritySha256],
+    ],
+    async ([name, expected]) => {
+      assert.ok(name && expected);
+      assert.equal(transportSha(await readFile(path.join(fixture, name))), expected);
+    },
+  );
+  const vectors = z
+    .object({ key: z.string() })
+    .parse(JSON.parse(await readFile(path.join(fixture, "normalization-vectors.json"), "utf8")));
+  const dir = await mkdtemp(
+    path.join(process.env["TMPDIR"] ?? path.join(homedir(), ".cache"), "rails-golden-"),
+  );
+  const out = path.join(dir, "sealed"),
+    payload = path.join(dir, "payload"),
+    originalSeal = path.join(dir, "original-seal");
+  const script = [
+    "require 'time'; require " +
+      JSON.stringify(path.join(root, "scripts/rails-erasure-cb-support.rb")),
+    "golden_clock = Time.iso8601(ENV.fetch('GOLDEN_CLOCK')); Time.define_singleton_method(:now) { golden_clock }",
+    "OpenSSL::Random.define_singleton_method(:random_bytes) { |size| [ENV.fetch('GOLDEN_NONCE_HEX')].pack('H*') * size }",
+    "module ErasureCbSupport; class << self; alias_method :golden_original_seal, :seal; def seal(payload, key); bytes = golden_original_seal(payload, key); File.binwrite(ENV.fetch('GOLDEN_PAYLOAD'), JSON.generate(payload)); File.binwrite(ENV.fetch('GOLDEN_SEAL'), bytes); bytes; end; end; end",
+    "require " + JSON.stringify(path.join(fixture, "rails-runner.rb")),
+    "load " + JSON.stringify(path.join(root, "scripts/rails-erasure-cb-evidence.rb")),
+  ].join("\n");
+  const result = await run("ruby", ["-e", script], {
+    cwd: root,
+    env: {
+      ...process.env,
+      ERASURE_FIXTURE_MODELS_ONLY: "1",
+      ERASURE_SUPPRESSION_HMAC_KEY: vectors.key,
+      EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: vectors.key,
+      ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM: pair.publicKey,
+      ERASURE_CANDIDATE_FILE: path.join(fixture, "candidates.json"),
+      ERASURE_DATE_AUTHORITY_FILE: path.join(fixture, "authority.json"),
+      ERASURE_DATE_AUTHORITY_SHA256: byteGolden.inputs.authoritySha256,
+      ERASURE_RAILS_EVIDENCE_OUT: out,
+      GOLDEN_CLOCK: byteGolden.clock,
+      GOLDEN_NONCE_HEX: byteGolden.nonceByteHex,
+      GOLDEN_PAYLOAD: payload,
+      GOLDEN_SEAL: originalSeal,
+    },
+  });
+  assert.equal(result.stderr, "");
+  const sealedBytes = await readFile(out, "utf8");
+  const payloadSha256 = transportSha(await readFile(payload));
+  const sealedSha256 = transportSha(sealedBytes);
+  assert.equal(payloadSha256, byteGolden.expected.payloadSha256);
+  assert.equal(sealedSha256, byteGolden.expected.sealedSha256);
+  assert.equal(Buffer.byteLength(sealedBytes), byteGolden.expected.sealedBytes);
+  assert.equal(sealedBytes, await readFile(originalSeal, "utf8"));
+  assert.equal(
+    decryptTransport(transportLineFromCapture(result.stdout), pair.privateKey).toString(),
+    sealedBytes,
+  );
+  console.log(
+    JSON.stringify({
+      event: "rails_golden_byte_proof",
+      provenance: byteGolden.provenance,
+      clock: byteGolden.clock,
+      nonceInjection: "test process only; fixture byte repeated N times",
+      payloadSha256,
+      sealedSha256,
+      sealedBytes: Buffer.byteLength(sealedBytes),
+      payloadMatchesGolden: true,
+      sealedMatchesGolden: true,
+      originalSealIdentical: true,
+      evidenceFileIdentical: true,
+    }),
+  );
 });

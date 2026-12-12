@@ -14,6 +14,45 @@ module ErasureCbSupport
   # Match Node: allow only small producer/validator clock differences.
   CUSTODY_EVIDENCE_CLOCK_SKEW_MS = 60_000
 
+  # Diagnostic-only state: input -> boot -> read -> encode -> transport.
+  # Never copy exception messages, arbitrary class names or subject values.
+  class TaskProgress
+    STAGES = %w[input boot read encode transport].freeze
+    FAMILIES = %w[setup authority transaction users optouts contacts bound_users subscriptions accounts account_subscriptions purchases gifts bindings facts].freeze
+    EXCEPTIONS = %w[StandardError RuntimeError ArgumentError TypeError KeyError NoMethodError NameError RangeError IOError EOFError SystemExit Timeout::Error JSON::ParserError JSON::GeneratorError Encoding::CompatibilityError Encoding::InvalidByteSequenceError Encoding::UndefinedConversionError ActiveRecord::StatementInvalid ActiveRecord::RecordNotFound ActiveRecord::QueryCanceled ActiveRecord::ConnectionTimeoutError ActiveRecord::ConnectionNotEstablished PG::Error PG::QueryCanceled PG::ConnectionBad PG::InvalidTextRepresentation PG::CharacterNotInRepertoire Errno::EPIPE].freeze
+
+    def initialize
+      @started_ms = Process.clock_gettime(Process::CLOCK_MONOTONIC, :millisecond)
+      @stage = 'input'
+      @family = 'other'
+    end
+
+    def stage=(value)
+      @stage = value if STAGES.include?(value)
+    end
+
+    def family=(value)
+      @family = FAMILIES.include?(value) ? value : 'other'
+    end
+
+    def failure(error)
+      event = { event: 'rails_task_failed', code: 'RAILS_TASK_BOOTSTRAP_INVALID',
+        stage: @stage, elapsed_ms: Process.clock_gettime(Process::CLOCK_MONOTONIC, :millisecond) - @started_ms }
+      event[:fact_family] = @stage == 'read' ? @family : 'none'
+      name = error.class.name
+      event[:exception_class] = EXCEPTIONS.include?(name) ? name : 'other'
+      event
+    end
+  end
+
+  def self.task_stage(value)
+    ERASURE_CB_TASK_PROGRESS.stage = value if defined?(ERASURE_CB_TASK_PROGRESS)
+  end
+
+  def self.fact_family(value)
+    ERASURE_CB_TASK_PROGRESS.family = value if defined?(ERASURE_CB_TASK_PROGRESS)
+  end
+
   def self.normalize_email(email)
     email.to_s.strip.downcase
   end
@@ -69,6 +108,25 @@ module ErasureCbSupport
     ciphertext = cipher.update(sealed) + cipher.final
     wrapped = recipient.encrypt(content_key, 'rsa_padding_mode' => 'oaep', 'rsa_oaep_md' => 'sha256', 'rsa_mgf1_md' => 'sha256')
     Base64.strict_encode64(JSON.generate({ version: 1, algorithm: 'RSA-3072-OAEP-SHA256+AES-256-GCM', recipientSha256: fingerprint, plaintextSha256: plaintext_sha, wrappedKey: Base64.strict_encode64(wrapped), iv: iv.unpack1('H*'), tag: cipher.auth_tag.unpack1('H*'), ciphertext: Base64.strict_encode64(ciphertext) }))
+  end
+
+  # Framing only: never alter the sealed bytes or the recipient envelope.
+  # Leave headroom for JSON metadata; enforce the original cap including LF.
+  def self.write_transport(output, transported)
+    count = (transported.bytesize + 148_999) / 149_000
+    header = { event: 'rails_evidence_transport', version: 1, count: count,
+      bytes: transported.bytesize, sha256: Digest::SHA256.hexdigest(transported) }
+    write_line = lambda do |record|
+      line = JSON.generate(record) + "\n"
+      raise 'evidence_transport_line_budget_exceeded' if line.bytesize > 150_000
+      raise IOError, 'evidence_transport_short_write' unless output.write(line) == line.bytesize
+    end
+    write_line.call(header)
+    count.times do |index|
+      write_line.call({ event: 'rails_evidence_chunk', version: 1, index: index, count: count,
+        data: transported.byteslice(index * 149_000, 149_000) })
+    end
+    output.flush
   end
 
   def self.exact_keys(value, keys, error)

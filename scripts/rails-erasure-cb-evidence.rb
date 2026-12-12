@@ -7,12 +7,14 @@ require 'time'
 require_relative 'rails-erasure-cb-support'
 
 begin
+  ErasureCbSupport.fact_family('setup')
   transport_output = defined?(ERASURE_CB_TRANSPORT_OUTPUT) ? ERASURE_CB_TRANSPORT_OUTPUT : STDOUT.dup
   STDOUT.reopen(File::NULL, 'w')
   $stdout = STDOUT
   old_logger = defined?(ActiveRecord::Base) ? ActiveRecord::Base.logger : nil
   recipient = ErasureCbSupport.recipient_key(ENV['ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM'])
   key = ErasureCbSupport.suppression_key
+  ErasureCbSupport.fact_family('authority')
   candidate_bytes = File.binread(ENV.fetch('ERASURE_CANDIDATE_FILE'))
   request = JSON.parse(candidate_bytes)
   raise 'candidate_version' unless request.fetch('version') == 2
@@ -35,8 +37,10 @@ begin
   live_users = Hash.new { |h, k| h[k] = [] }
   scrambled = ->(email) { /\Auser_\d+_[0-9a-f]{8}@example\.com\z/.match?(email.to_s) }
   iso = ->(value) { value&.utc&.iso8601(3) }
+  ErasureCbSupport.fact_family('transaction')
   ActiveRecord::Base.transaction do
     ActiveRecord::Base.connection.execute('SET TRANSACTION READ ONLY')
+    ErasureCbSupport.fact_family('users')
     User.select(:id, :email).find_each do |user|
       next if ErasureCbSupport.normalize_email(user.email).empty?
       digest = hash_email.call(user.email)
@@ -47,7 +51,9 @@ begin
     end
     # Resolve the stable person from the original opt-out, even after Rails has
     # scrambled User.email. Match by HMAC in Ruby, never SQL email collation.
+    ErasureCbSupport.fact_family('optouts')
     Mailkick::OptOut.where(active: true, list: nil).find_each do |optout|
+      ErasureCbSupport.fact_family('optouts')
       stored_hmac = optout.has_attribute?(:email_hmac) ? optout[:email_hmac] : nil
       next if stored_hmac.to_s.empty? && ErasureCbSupport.normalize_email(optout.email).empty?
       digest = stored_hmac.to_s.empty? ? hash_email.call(optout.email) : stored_hmac
@@ -57,6 +63,7 @@ begin
         user_ids[digest] << optout.user_id
         optout_bindings[digest] << [optout.user_id, 'login']
       elsif optout.user_type == 'Contact'
+        ErasureCbSupport.fact_family('contacts')
         contact = Contact.select(:id, :user_id).find_by(id: optout.user_id)
         if contact&.user_id
           user_ids[digest] << contact.user_id
@@ -65,8 +72,10 @@ begin
           unresolved_bindings[digest] += 1
         end
       end
+      ErasureCbSupport.fact_family('optouts')
     end
     targets.each do |digest|
+      ErasureCbSupport.fact_family('bound_users')
       user_fields = %w[id email first_name last_name can_contact created_at current_sign_in_at last_sign_in_at]
       user_fields << 'stripe_customer_id' if User.column_names.include?('stripe_customer_id')
       users = User.where(id: user_ids[digest].compact.uniq).select(user_fields).to_a
@@ -77,8 +86,10 @@ begin
       live_subscription_count = 0
       complete = users.length == 1
       users.each do |user|
+        ErasureCbSupport.fact_family('bound_users')
         # Present in some live revisions, absent in the checked-in Rails schema.
         customers << user[:stripe_customer_id] if user.has_attribute?(:stripe_customer_id)
+        ErasureCbSupport.fact_family('subscriptions')
         Subscription.where(user_id: user.id).find_each do |sub|
           customers << sub.stripe_id if sub.stripe_id.to_s.start_with?('cus_')
           subscription_ids << sub.stripe_subscription_id if sub.stripe_subscription_id.to_s.start_with?('sub_')
@@ -86,8 +97,11 @@ begin
           complete = false if sub.created_at.nil?
           subscriptions << { createdAt: iso.call(sub.created_at), live: sub.cancelled_on.nil? && sub.state.to_s != 'canceled' } if sub.created_at
         end
+        ErasureCbSupport.fact_family('accounts')
         Account.with_role(:account_owner, user).each do |account|
+          ErasureCbSupport.fact_family('accounts')
           customers << account.stripe_customer_id
+          ErasureCbSupport.fact_family('account_subscriptions')
           AccountSubscription.where(account_id: account.id).find_each do |subscription|
             subscription_ids << subscription.stripe_subscription_id if subscription.stripe_subscription_id.to_s.start_with?('sub_')
             live_subscription_count += 1 unless %w[canceled incomplete_expired].include?(subscription.status.to_s)
@@ -95,10 +109,12 @@ begin
             subscriptions << { createdAt: iso.call(subscription.created_at), live: !%w[canceled incomplete_expired].include?(subscription.status.to_s) } if subscription.created_at
           end
         end
+        ErasureCbSupport.fact_family('purchases')
         SellablePurchase.where(user_id: user.id).find_each do |purchase|
           complete = false if purchase.created_at.nil?
           purchases << { createdAt: iso.call(purchase.created_at), unrefunded: purchase.purchase_state != 'refunded', selfInitiated: true } if purchase.created_at
         end
+        ErasureCbSupport.fact_family('gifts')
         Gift.where(user_id: user.id).find_each do |gift|
           complete = false if gift.created_at.nil?
           # Gift.user is the recipient assigned by Gift::Claim, not proof of who paid.
@@ -106,6 +122,7 @@ begin
           purchases << { createdAt: iso.call(gift.created_at), unrefunded: true, selfInitiated: false } if gift.created_at
         end
       end
+      ErasureCbSupport.fact_family('bindings')
       bindings = optout_bindings[digest].uniq.map do |bound_id, source|
         owner = users.find { |user| user.id == bound_id }
         unresolved_bindings[digest] += 1 unless owner
@@ -116,6 +133,7 @@ begin
           canContact: owner && owner.has_attribute?(:can_contact) ? owner[:can_contact] : nil,
           otherLiveUsers: live_users[digest].uniq.count { |id| id != bound_id } }
       end
+      ErasureCbSupport.fact_family('authority')
       source_record = events.find { |row| row.fetch('hmac') == digest }
       custody_records = authority.dig('sources', 'custody', 'records') || []
       # A custody row rejected by the existing resolver must not be reopened by
@@ -129,17 +147,22 @@ begin
       extra[:authoritySource] = source_record.fetch('source') if source_record
       erasure_at = dates[digest]
       erasure_at = Time.iso8601(erasure_at).utc.iso8601(3) if erasure_at
+      ErasureCbSupport.fact_family('facts')
       facts << { hmac: digest, evidence: extra.merge({ erasureAt: erasure_at, userCreatedAt: iso.call(users.first&.created_at), lastSignInAt: iso.call(users.flat_map { |u| [u.current_sign_in_at, u.last_sign_in_at] }.compact.max), subscriptionIds: subscription_ids.compact.uniq, customerIds: customers.compact.uniq.select { |id| id.match?(/\Acus_[A-Za-z0-9]+\z/) }, subscriptions: subscriptions, purchases: purchases, coverage: complete ? 'complete' : 'partial' }) }
     end
+    ErasureCbSupport.fact_family('transaction')
   end
+  ErasureCbSupport.task_stage('encode')
   payload = { version: 2, capturedAt: Time.now.utc.iso8601(3), candidateSha256: Digest::SHA256.hexdigest(candidate_bytes), erasureDateAuthority: authority.fetch('approval'), erasureAuthoritySha256: Digest::SHA256.hexdigest(authority_bytes), facts: facts }
   sealed = ErasureCbSupport.seal(payload, key)
+  ErasureCbSupport.task_stage('transport')
   transported = ErasureCbSupport.transport(sealed, recipient)
-  raise 'evidence_envelope_budget_exceeded' if transported.bytesize + 1 > 150_000
   File.open(ENV.fetch('ERASURE_RAILS_EVIDENCE_OUT'), File::WRONLY | File::CREAT | File::EXCL, 0600) { |file| file.write(sealed) }
-  transport_output.write(transported + "\n")
-  transport_output.flush
+  ErasureCbSupport.write_transport(transport_output, transported)
 rescue
+  # The bootstrap owns the single sanitized event and needs the original class,
+  # not the SystemExit that the standalone reader uses for its legacy failure.
+  raise if defined?(ERASURE_CB_TASK_PROGRESS)
   warn JSON.generate({ event: 'rails_erasure_evidence_failed', code: 'RAILS_READ_OR_AUTHORITY_INVALID' })
   exit 1
 ensure

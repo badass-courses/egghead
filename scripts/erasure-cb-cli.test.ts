@@ -51,7 +51,7 @@ import {
   railsEvidenceSchema,
 } from "./erasure-cb-evidence";
 import { readAccess, afterKey, pageSql, READ_PAGE_SIZE } from "./erasure-cb-page";
-import { decryptTransport } from "./erasure-cb-transport";
+import { decryptTransport, transportLineFromCapture } from "./erasure-cb-transport";
 import { collectAuthority } from "./erasure-cb-authority";
 import { axiomAuthoritySchema, parseCompletedAuthority } from "./erasure-cb-authority-contract";
 import { mergeCustodyAuthority } from "./erasure-cb-custody-authority";
@@ -1627,7 +1627,10 @@ void test("fresh v2 authority through the real Ruby exporter and native CB pass 
     );
     assert.equal(result.stderr, "");
     const bytes = await readFile(exportedPath, "utf8");
-    assert.equal(decryptTransport(result.stdout, recipient.privateKey).toString(), bytes);
+    assert.equal(
+      decryptTransport(transportLineFromCapture(result.stdout), recipient.privateKey).toString(),
+      bytes,
+    );
     const evidence = railsEvidenceSchema.parse(openPlan(bytes, key, "rails-evidence"));
     assert.equal(evidence.erasureAuthoritySha256, sha(authority.authorityBytes));
     assert.equal(evidence.candidateSha256, sha(candidateBytes));
@@ -4364,7 +4367,10 @@ async function custodyRailsFixture(
   );
   assert.equal(result.stderr, "");
   const bytes = await readFile(outputPath, "utf8");
-  assert.equal(decryptTransport(result.stdout, recipient.privateKey).toString(), bytes);
+  assert.equal(
+    decryptTransport(transportLineFromCapture(result.stdout), recipient.privateKey).toString(),
+    bytes,
+  );
   const evidence = railsEvidenceSchema.parse(openPlan(bytes, key, "rails-evidence"));
   assert.equal(evidence.erasureAuthoritySha256, sha(authority.authorityBytes));
   assert.equal(evidence.candidateSha256, sha(candidateBytes));

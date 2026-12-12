@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
-import { decryptTransport } from "./erasure-cb-transport";
+import { decryptTransport, transportLineFromCapture } from "./erasure-cb-transport";
 import { test } from "node:test";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -89,10 +89,10 @@ void test("actual Ruby exporter runs read-only model fixture and Node opens its 
   };
   const result = await run("ruby", [file("rails-runner.rb")], { env });
   assert.equal(result.stderr, "");
-  assert.match(result.stdout, /^[A-Za-z0-9+/]+=*\n$/);
+  assert.ok(result.stdout.includes('"rails_evidence_transport"'));
   assert.equal(result.stdout.includes("example.invalid"), false);
   assert.equal(
-    decryptTransport(result.stdout, recipient.privateKey).toString(),
+    decryptTransport(transportLineFromCapture(result.stdout), recipient.privateKey).toString(),
     await readFile(env.ERASURE_RAILS_EVIDENCE_OUT, "utf8"),
   );
   await sequence(
