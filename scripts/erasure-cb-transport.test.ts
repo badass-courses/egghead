@@ -1194,6 +1194,47 @@ void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise,
           identicalToOutputFile: true,
         }),
       );
+      const shuffleKey = path.join(dir, "shuffle-key-" + count);
+      await writeFile(shuffleKey, pair.privateKey, { mode: 0o600 });
+      await sequence(["raw", "cloudwatch"], async (inputFormat) => {
+        const shuffled = lines.toReversed();
+        const shuffledSource = path.join(dir, "shuffle-capture-" + count + "-" + inputFormat);
+        const shuffledOut = path.join(dir, "shuffle-sealed-" + count + "-" + inputFormat);
+        await writeFile(
+          shuffledSource,
+          inputFormat === "raw"
+            ? shuffled.join("\n") + "\n"
+            : JSON.stringify({ events: shuffled.map((message) => ({ message })) }),
+          { mode: 0o600 },
+        );
+        const missingKeyResult = await decryptRailsFile({
+          capture: shuffledSource,
+          privateKey: shuffleKey + ".missing",
+          out: shuffledOut,
+        }).then(
+          () => "unexpected_success",
+          (error: unknown) => z.object({ code: z.literal("ENOENT") }).parse(error).code,
+        );
+        assert.equal(missingKeyResult, "ENOENT");
+        const restoredSha = await decryptRailsFile({
+          capture: shuffledSource,
+          privateKey: shuffleKey,
+          out: shuffledOut,
+        });
+        assert.equal(restoredSha, transportSha(restored));
+        assert.equal(await readFile(shuffledOut, "utf8"), restored.toString());
+        console.log(
+          JSON.stringify({
+            event: "rails_shuffled_decrypt_proof",
+            subjects: count,
+            chunks: lines.length - 1,
+            inputFormat,
+            missingKeyResult,
+            restoredSha,
+            identicalBytes: true,
+          }),
+        );
+      });
     });
   });
   // Restore the original bundle and boot file for the pre-existing refusal checks.
@@ -1285,6 +1326,58 @@ void test("ECS bootstrap runs the exact reviewed command, suppresses boot noise,
       return true;
     },
   );
+  await t.test("verified task load failure is not mislabeled as a bundle failure", async () => {
+    const marker = path.join(dir, "task-startup-entered");
+    await assert.rejects(stat(marker), /ENOENT/);
+    const startupBundle = buildTaskBundle({
+      candidateBytes,
+      authorityBytes,
+      key: vectors.key,
+      publicPem: pair.publicKey,
+      revision: "a".repeat(40),
+      sources: [
+        "File.binwrite(" +
+          JSON.stringify(marker) +
+          ", 'entered'); raise 'fixture_task_startup_failure'",
+        support,
+        evidence,
+      ],
+    });
+    await writeFile(bundleFile, startupBundle, { mode: 0o600 });
+    const startupContainer = makeTaskOverrides({
+      bundleSha: transportSha(startupBundle),
+      bundleUrl: bundleUrl(),
+      publicPem: pair.publicKey,
+      container: "rails-app",
+    }).overrides.containerOverrides[0];
+    assert.ok(startupContainer?.command[0]);
+    await assert.rejects(
+      run("/bin/bash", ["-l", "-c", startupContainer.command[0]], { cwd: dir, env }),
+      (error: unknown) => {
+        const failed = z
+          .object({ code: z.literal(1), stdout: z.string(), stderr: z.string() })
+          .parse(error);
+        assert.equal(failed.stdout, "");
+        assert.match(failed.stderr, /fixture_task_startup_failure/);
+        const bundleEventPresent =
+          failed.stderr.includes("rails_bundle_failed") ||
+          failed.stderr.includes("RAILS_BUNDLE_FETCH_OR_SHA_INVALID");
+        assert.equal(bundleEventPresent, false);
+        console.log(
+          JSON.stringify({
+            event: "rails_task_load_failure_proof",
+            observedExitCode: failed.code,
+            bundleEventPresent,
+            plainStartupFailureSeen: failed.stderr.includes("fixture_task_startup_failure"),
+          }),
+        );
+        return true;
+      },
+    );
+    const entered = await readFile(marker, "utf8");
+    assert.equal(entered, "entered");
+    console.log(JSON.stringify({ event: "rails_verified_task_entry_proof", marker: entered }));
+  });
 });
 void test("task overrides disable Honeybadger report data and Scout monitoring", () => {
   const result = makeTaskOverrides({
@@ -1407,56 +1500,133 @@ void test("chunk capture refuses every incomplete or conflicting frame before de
     (error: unknown) => z.object({ code: z.literal("ENOENT") }).parse(error).code,
   );
   assert.equal(missingKeyStatError, "ENOENT");
-  await sequence(invalid, async ({ code, text }) => {
-    await writeFile(source, text, { mode: 0o600 });
-    const observedRefusal = await decryptRailsFile({ capture: source, privateKey, out }).then(
-      () => "unexpected_success",
-      (error: unknown) => (error instanceof Error ? error.message : "non_error"),
-    );
-    assert.equal(observedRefusal, code);
-    await assert.rejects(stat(out), /ENOENT/);
-    if (code === "TRANSPORT_MIXED_CAPTURE") {
-      await assert.rejects(
-        run(process.execPath, [
-          "--import",
-          "tsx",
-          fileURLToPath(new URL("erasure-cb-decrypt-rails.ts", import.meta.url)),
-          "--capture",
-          source,
-          "--private-key",
-          privateKey,
-          "--out",
-          out,
-        ]),
-        (error: unknown) => {
-          const failed = z.object({ code: z.literal(1), stderr: z.string() }).parse(error);
-          const event = z
-            .object({
-              event: z.literal("rails_evidence_decrypt_failed"),
-              code: z.literal("TRANSPORT_MIXED_CAPTURE"),
-            })
-            .strict()
-            .parse(JSON.parse(failed.stderr));
-          console.log(
-            JSON.stringify({
-              event: "rails_missing_key_cli_proof",
-              observedRefusal: event.code,
-              missingKeyStatError,
-            }),
-          );
-          return true;
-        },
-      );
+  const foreignEnvelope = z
+    .record(z.string(), z.unknown())
+    .parse(JSON.parse(Buffer.from(line, "base64").toString("utf8")));
+  const foreignLine = Buffer.from(
+    JSON.stringify({ ...foreignEnvelope, plaintextSha256: "2".repeat(64) }),
+  ).toString("base64");
+  const foreignRecords = chunkLog(foreignLine, 60)
+    .trim()
+    .split("\n")
+    .map((part) => z.record(z.string(), z.unknown()).parse(JSON.parse(part)));
+  const foreignChunk = foreignRecords.find(
+    (frame) =>
+      frame["event"] === "rails_evidence_chunk" &&
+      frame["data"] !== records.find((original) => original["index"] === frame["index"])?.["data"],
+  );
+  assert.ok(foreignChunk);
+  const matrixCases = [
+    { caseId: "base64_invalid", code: "TRANSPORT_BASE64_INVALID", text: chunkLog("AAAAA", 60) },
+    {
+      caseId: "wrapped_key_invalid",
+      code: "TRANSPORT_WRAPPED_KEY_INVALID",
+      text: chunkLog(
+        Buffer.from(
+          JSON.stringify({ ...foreignEnvelope, wrappedKey: Buffer.alloc(383).toString("base64") }),
+        ).toString("base64"),
+        60,
+      ),
+    },
+    {
+      caseId: "ciphertext_empty",
+      code: "TRANSPORT_CIPHERTEXT_EMPTY",
+      text: chunkLog(
+        Buffer.from(JSON.stringify({ ...foreignEnvelope, ciphertext: "" })).toString("base64"),
+        60,
+      ),
+    },
+    ...invalid.map((item, index) => ({
+      code: item.code,
+      text: item.text,
+      caseId: "case-" + index,
+    })),
+    {
+      caseId: "foreign_session",
+      code: "TRANSPORT_SHA_MISMATCH",
+      text: captureFrames(
+        records.map((frame) =>
+          frame["event"] === "rails_evidence_chunk" && frame["index"] === foreignChunk["index"]
+            ? foreignChunk
+            : frame,
+        ),
+      ),
+    },
+  ];
+  await sequence(matrixCases, async ({ caseId, code, text }) => {
+    let raw = text;
+    try {
+      const wrapped = z
+        .object({ events: z.array(z.object({ message: z.string() })) })
+        .safeParse(JSON.parse(text));
+      if (wrapped.success) raw = wrapped.data.events.map((event) => event.message).join("\n");
+    } catch {
+      /* Already raw, including deliberately malformed frame JSON. */
     }
-    console.log(
-      JSON.stringify({
-        event: "rails_chunk_refusal_proof",
-        code,
-        observedRefusal,
-        missingKeyStatError,
-        outputAbsent: true,
-      }),
-    );
+    await sequence(["raw", "cloudwatch"], async (inputFormat) => {
+      const captureBytes =
+        inputFormat === "raw"
+          ? raw
+          : JSON.stringify({
+              events: raw
+                .trimEnd()
+                .split("\n")
+                .map((message) => ({ message })),
+            });
+      await writeFile(source, captureBytes, { mode: 0o600 });
+      const observedRefusal = await decryptRailsFile({ capture: source, privateKey, out }).then(
+        () => "unexpected_success",
+        (error: unknown) => (error instanceof Error ? error.message : "non_error"),
+      );
+      assert.equal(observedRefusal, code);
+      await assert.rejects(stat(out), /ENOENT/);
+      if (code === "TRANSPORT_MIXED_CAPTURE") {
+        await assert.rejects(
+          run(process.execPath, [
+            "--import",
+            "tsx",
+            fileURLToPath(new URL("erasure-cb-decrypt-rails.ts", import.meta.url)),
+            "--capture",
+            source,
+            "--private-key",
+            privateKey,
+            "--out",
+            out,
+          ]),
+          (error: unknown) => {
+            const failed = z.object({ code: z.literal(1), stderr: z.string() }).parse(error);
+            const event = z
+              .object({
+                event: z.literal("rails_evidence_decrypt_failed"),
+                code: z.literal("TRANSPORT_MIXED_CAPTURE"),
+              })
+              .strict()
+              .parse(JSON.parse(failed.stderr));
+            console.log(
+              JSON.stringify({
+                event: "rails_missing_key_cli_proof",
+                observedRefusal: event.code,
+                missingKeyStatError,
+                caseId,
+                inputFormat,
+              }),
+            );
+            return true;
+          },
+        );
+      }
+      console.log(
+        JSON.stringify({
+          event: "rails_chunk_refusal_proof",
+          caseId,
+          inputFormat,
+          code,
+          observedRefusal,
+          missingKeyStatError,
+          outputAbsent: true,
+        }),
+      );
+    });
   });
   await writeFile(source, captureFrames(records), { mode: 0o600 });
   const validCaptureError = await decryptRailsFile({ capture: source, privateKey, out }).then(
@@ -1578,66 +1748,66 @@ void test("actual parent and revised Rails evidence produce byte-identical seale
     .object({ key: z.string() })
     .parse(JSON.parse(await readFile(path.join(fixture, "normalization-vectors.json"), "utf8")));
   const artifacts: { sealed: string; payload: string }[] = [];
-  await sequence(["88bb729dc3627e64c2c1dcdcdf613baed0d1c48f", "working-tree"], async (revision) => {
-    const revisionDir = path.join(dir, revision);
-    await mkdir(revisionDir);
-    const supportPath = path.join(revisionDir, "rails-erasure-cb-support.rb");
-    const evidencePath = path.join(revisionDir, "rails-erasure-cb-evidence.rb");
-    await sequence(
-      [
-        ["support", supportPath],
-        ["evidence", evidencePath],
-      ],
-      async ([name, target]) => {
-        assert.ok(target);
-        const source =
-          revision === "working-tree"
-            ? await readFile(path.join(root, "scripts/rails-erasure-cb-" + name + ".rb"), "utf8")
-            : (
-                await run("git", ["show", revision + ":scripts/rails-erasure-cb-" + name + ".rb"], {
-                  cwd: root,
-                })
-              ).stdout;
-        await writeFile(target, source, { mode: 0o600 });
-      },
-    );
-    const out = path.join(dir, revision + "-sealed");
-    const payload = path.join(dir, revision + "-payload");
-    const originalSeal = path.join(dir, revision + "-original-seal");
-    const script = [
-      "require 'time'; require " + JSON.stringify(supportPath),
-      "Time.define_singleton_method(:now) { Time.utc(2026, 12, 10, 0, 0, 0, 123000) }",
-      "OpenSSL::Random.define_singleton_method(:random_bytes) { |size| 'N'.b * size }",
-      "module ErasureCbSupport; class << self; alias_method :differential_original_seal, :seal; def seal(payload, key); bytes = differential_original_seal(payload, key); File.binwrite(ENV.fetch('DIFFERENTIAL_PAYLOAD'), JSON.generate(payload)); File.binwrite(ENV.fetch('DIFFERENTIAL_SEAL'), bytes); bytes; end; end; end",
-      "require " + JSON.stringify(path.join(fixture, "rails-runner.rb")),
-      "load " + JSON.stringify(evidencePath),
-    ].join("\n");
-    const result = await run("ruby", ["-e", script], {
-      cwd: root,
-      env: {
-        ...process.env,
-        ERASURE_FIXTURE_MODELS_ONLY: "1",
-        ERASURE_SUPPRESSION_HMAC_KEY: vectors.key,
-        EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: vectors.key,
-        ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM: pair.publicKey,
-        ERASURE_CANDIDATE_FILE: path.join(fixture, "candidates.json"),
-        ERASURE_DATE_AUTHORITY_FILE: path.join(fixture, "authority.json"),
-        ERASURE_DATE_AUTHORITY_SHA256: transportSha(
-          await readFile(path.join(fixture, "authority.json")),
-        ),
-        ERASURE_RAILS_EVIDENCE_OUT: out,
-        DIFFERENTIAL_PAYLOAD: payload,
-        DIFFERENTIAL_SEAL: originalSeal,
-      },
-    });
-    assert.equal(result.stderr, "");
-    const sealedBytes = await readFile(out, "utf8");
-    assert.equal(sealedBytes, await readFile(originalSeal, "utf8"));
-    const envelope =
-      revision === "working-tree" ? transportLineFromCapture(result.stdout) : result.stdout.trim();
-    assert.equal(decryptTransport(envelope, pair.privateKey).toString(), sealedBytes);
-    artifacts.push({ sealed: sealedBytes, payload: await readFile(payload, "utf8") });
-  });
+  const revisedRevision = (await run("git", ["rev-parse", "HEAD"], { cwd: root })).stdout.trim();
+  await sequence(
+    ["6484c6e7d8d27063dc64370b1f5ac1591e7caf34", revisedRevision],
+    async (revision) => {
+      const revisionDir = path.join(dir, revision);
+      await mkdir(revisionDir);
+      const supportPath = path.join(revisionDir, "rails-erasure-cb-support.rb");
+      const evidencePath = path.join(revisionDir, "rails-erasure-cb-evidence.rb");
+      await sequence(
+        [
+          ["support", supportPath],
+          ["evidence", evidencePath],
+        ],
+        async ([name, target]) => {
+          assert.ok(target);
+          const source = (
+            await run("git", ["show", revision + ":scripts/rails-erasure-cb-" + name + ".rb"], {
+              cwd: root,
+            })
+          ).stdout;
+          await writeFile(target, source, { mode: 0o600 });
+        },
+      );
+      const out = path.join(dir, revision + "-sealed");
+      const payload = path.join(dir, revision + "-payload");
+      const originalSeal = path.join(dir, revision + "-original-seal");
+      const script = [
+        "require 'time'; require " + JSON.stringify(supportPath),
+        "Time.define_singleton_method(:now) { Time.utc(2026, 12, 10, 0, 0, 0, 123000) }",
+        "OpenSSL::Random.define_singleton_method(:random_bytes) { |size| 'N'.b * size }",
+        "module ErasureCbSupport; class << self; alias_method :differential_original_seal, :seal; def seal(payload, key); bytes = differential_original_seal(payload, key); File.binwrite(ENV.fetch('DIFFERENTIAL_PAYLOAD'), JSON.generate(payload)); File.binwrite(ENV.fetch('DIFFERENTIAL_SEAL'), bytes); bytes; end; end; end",
+        "require " + JSON.stringify(path.join(fixture, "rails-runner.rb")),
+        "load " + JSON.stringify(evidencePath),
+      ].join("\n");
+      const result = await run("ruby", ["-e", script], {
+        cwd: root,
+        env: {
+          ...process.env,
+          ERASURE_FIXTURE_MODELS_ONLY: "1",
+          ERASURE_SUPPRESSION_HMAC_KEY: vectors.key,
+          EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: vectors.key,
+          ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM: pair.publicKey,
+          ERASURE_CANDIDATE_FILE: path.join(fixture, "candidates.json"),
+          ERASURE_DATE_AUTHORITY_FILE: path.join(fixture, "authority.json"),
+          ERASURE_DATE_AUTHORITY_SHA256: transportSha(
+            await readFile(path.join(fixture, "authority.json")),
+          ),
+          ERASURE_RAILS_EVIDENCE_OUT: out,
+          DIFFERENTIAL_PAYLOAD: payload,
+          DIFFERENTIAL_SEAL: originalSeal,
+        },
+      });
+      assert.equal(result.stderr, "");
+      const sealedBytes = await readFile(out, "utf8");
+      assert.equal(sealedBytes, await readFile(originalSeal, "utf8"));
+      const envelope = transportLineFromCapture(result.stdout);
+      assert.equal(decryptTransport(envelope, pair.privateKey).toString(), sealedBytes);
+      artifacts.push({ sealed: sealedBytes, payload: await readFile(payload, "utf8") });
+    },
+  );
   const [parent, revised] = artifacts;
   assert.ok(parent && revised);
   assert.equal(revised.payload, parent.payload);
@@ -1645,7 +1815,8 @@ void test("actual parent and revised Rails evidence produce byte-identical seale
   console.log(
     JSON.stringify({
       event: "rails_parent_byte_differential",
-      parent: "88bb729dc3627e64c2c1dcdcdf613baed0d1c48f",
+      parent: "6484c6e7d8d27063dc64370b1f5ac1591e7caf34",
+      revised: revisedRevision,
       clock: "2026-12-10T00:00:00.123Z",
       nonceInjection: "test process only; fixed N bytes",
       payloadSha256: transportSha(parent.payload),
