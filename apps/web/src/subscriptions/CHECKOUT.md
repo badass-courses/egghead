@@ -94,14 +94,17 @@ change DNS, grant team seats or replace imported subscription grants.
 ### Payment service and cancellation
 
 The Stripe write credential stays in the existing CourseBuilder builder
-project. Keep Vercel protection enabled. After review of independent builder
-authentication, allow only the egghead-web production project to call the
-builder production project through Trusted Sources. Verify the rule scope,
-including rejection of preview sources. The rule spans the project. The
-staff area must keep its editor check. Invitees use their own same-origin
-JSON route with a valid invitation, one-time acceptance and the invited
-address. Both shipped forms use `/invites/respond`. The profile event uses
-one stable ID per invite and the worker checks the verified state again.
+project. Keep Vercel protection enabled. The existing invite forms and
+their server actions still handle invitations in this release. Before
+setting up Trusted Sources, switch both forms to the staged same-origin
+`/invites/respond` handler and restrict page actions to editors. Verify
+an unexpired invitation, one-time acceptance, the invited address and
+the profile event's stable ID. The worker checks the verified state again.
+
+Only after that change and review of builder authentication, allow the
+egghead-web production project to call the builder production project.
+Verify the rule scope, including rejection of preview sources. The rule
+spans the project. The staff area must keep its editor check.
 Keep legacy newsletter opt-outs unchanged. Retire the builder's unsigned
 `/unsubscribed?userId=…` separately. Web never sends requests there.
 

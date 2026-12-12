@@ -97,14 +97,12 @@ describe("builder access gate (sec-20261121-008)", () => {
     );
   });
 
-  it("reserves all server actions for editors", () => {
+  it("refuses server-action calls from non-editors except on invite pages", () => {
     for (const path of [
       "/login",
       "/privacy",
       "/api/inngest",
       "/posts/x/edit",
-      "/invites/abc",
-      "/invites/respond",
       "/activate",
     ]) {
       expect(decideAccess(path, { ...anon, serverAction: true }), path).toBe(
@@ -118,18 +116,9 @@ describe("builder access gate (sec-20261121-008)", () => {
         path,
       ).toBe("allow");
     }
-  });
-
-  it("accepts non-editor invite posts only at the dedicated JSON handler", () => {
-    for (const requester of [anon, learner]) {
-      const who = { ...requester, post: true };
-      for (const path of ["/invites/abc", "/invites/abc/onboarding", "/login", "/privacy", "/unsubscribed"]) {
-        expect(decideAccess(path, who)).toBe("deny");
-      }
-      for (const path of ["/invites/respond", "/api/auth/signin", "/api/inngest", "/oauth/token"]) {
-        expect(decideAccess(path, who)).toBe("allow");
-      }
-    }
+    expect(decideAccess("/invites/abc", { ...anon, serverAction: true })).toBe(
+      "allow",
+    );
   });
 
   it("does not let a lookalike path ride an exemption", () => {
