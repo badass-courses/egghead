@@ -413,14 +413,24 @@ await test("local development: workshop and subscription refunds and disputes re
           }),
           signedEvent("charge.dispute.created", { id: "dp_sub", charge: "ch_sub" }),
         ];
+        const alerts: string[] = [];
         const original = console.error;
-        console.error = () => {};
+        console.error = (line: unknown) => {
+          alerts.push(String(line));
+        };
         let replies;
         try {
           replies = await Promise.all(events.map((event) => route.POST(event.request())));
         } finally {
           console.error = original;
         }
+        assert.equal(
+          alerts.filter(
+            (line) =>
+              line.includes("alert=unmatched-refund-or-dispute") && line.includes("dp_workshop"),
+          ).length,
+          1,
+        );
         assert.deepEqual(
           replies.map((reply) => reply.status),
           [200, 200, 200, 200],

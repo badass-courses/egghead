@@ -1695,6 +1695,63 @@ await test("durable trial/paid alarm claims survive duplicate sessions and later
   }
 });
 
+async function exerciseHeldRevocation(status: "canceled" | "unpaid") {
+  await test(`an identity hold still revokes an existing ${status} subscription`, async () => {
+    const { claimCheckoutReceipt } =
+      await import("../apps/web/src/subscriptions/checkout-receipts");
+    const { defaultSubscriptionBillingDeps } =
+      await import("../apps/web/src/inngest/subscription-billing");
+    const buyer = `held-${status}-${RUN}`;
+    const seeded = await seed({ seats: 1, assigned: [buyer], kind: "individual" });
+    const ownership = {
+      owner: "cb",
+      stripeCustomerId: customerFor(seeded.stripeSubscriptionId),
+    } as const;
+    const active = billing(seeded, {
+      currentPeriodEnd: Math.floor(Date.now() / 1000) + 86_400,
+      event: { id: "active", createdAt: 1 },
+    });
+    await defaultSubscriptionBillingDeps.reconcile(active, ownership);
+    assert.deepEqual(await activeGrantUsers(seeded), [buyer]);
+    await claimCheckoutReceipt("identity-collision", seeded.stripeSubscriptionId, "fixture");
+    const ended = billing(seeded, {
+      status,
+      event: { id: "end", createdAt: 2, observedAt: NOW + 1 },
+    });
+    assert.equal(
+      (await defaultSubscriptionBillingDeps.reconcile(ended, ownership)).status,
+      "applied",
+    );
+    assert.deepEqual(await activeGrantUsers(seeded), []);
+    await assert.rejects(defaultSubscriptionBillingDeps.reconcile(active, ownership), {
+      code: "subscription-identity-collision",
+    });
+  });
+}
+
+await exerciseHeldRevocation("canceled");
+await exerciseHeldRevocation("unpaid");
+
+await test("a replay can recover an abandoned activation but never repeat a confirmed send", async () => {
+  const { claimCheckoutReceipt } = await import("../apps/web/src/subscriptions/checkout-receipts");
+  const session = `cs_abandoned_${RUN}`;
+  const timestamp = Date.now();
+  const clock = mock.method(Date, "now", () => timestamp);
+  try {
+    assert.equal(await claimCheckoutReceipt("activation", session, "first"), true);
+    assert.equal(await claimCheckoutReceipt("activation", session, "other"), false);
+    assert.equal(await claimCheckoutReceipt("activation", session, "first"), true);
+    clock.mock.mockImplementation(() => timestamp + 16 * 60 * 1000);
+    assert.equal(await claimCheckoutReceipt("activation", session, "other"), true);
+    assert.equal(await claimCheckoutReceipt("announcement", session, "sent"), true);
+    assert.equal(await claimCheckoutReceipt("activation", session, "other"), false);
+    clock.mock.mockImplementation(() => timestamp + 32 * 60 * 1000);
+    assert.equal(await claimCheckoutReceipt("activation", session, "third"), false);
+  } finally {
+    clock.mock.restore();
+  }
+});
+
 // The deployed schema export intentionally excludes this manual table. Use
 // the existing test fixture DDL only inside the guarded, disposable *_test DB.
 const suppressionDDL = readFileSync(
@@ -1955,6 +2012,8 @@ async function exerciseCheckout(
     | "offer-mismatch"
     | "wrong-customer"
     | "missing-buyer"
+    | "interrupted"
+    | "late-cancellation"
     | "no-seat",
 ) {
   await test(`${scenario}: select a plan, verify Stripe delivery, check actual lesson access and replay`, async () => {
@@ -2043,8 +2102,30 @@ async function exerciseCheckout(
       })),
     ];
     const sent: unknown[] = [];
+    let interrupt: "before" | "after" | null = null;
     const steps: Parameters<typeof runCheckoutCreation>[1] = {
-      run: async (_name, work, ...args) => JSON.parse(JSON.stringify(await work(...args))),
+      run: async (name, work, ...args) => {
+        if (name === "claim checkout announcement" && interrupt === "before")
+          throw new Error("stopped before announcement claim");
+        const result = await work(...args);
+        if (name === "claim checkout announcement" && interrupt === "after")
+          throw new Error("lost announcement claim response");
+        if (scenario === "late-cancellation" && name === "load current subscription billing") {
+          stripeSub.status = "canceled";
+          stripeSub.created = now - 3_600;
+          const cancellation = await signedDelivery({
+            id: `evt_late_end_${key}`,
+            type: "customer.subscription.deleted",
+            created: now + 1,
+            data: { object: stripeSub },
+          });
+          assert.deepEqual(await reconcileDeliveredBilling(cancellation, run), {
+            status: "skipped",
+            reason: "no-local-subscription",
+          });
+        }
+        return JSON.parse(JSON.stringify(result));
+      },
       sendEvent: async (_name, payload) => {
         sent.push(payload);
         return { ids: ["synthetic"] };
@@ -2095,9 +2176,38 @@ async function exerciseCheckout(
         data: { object: session },
       });
       const event = delivery.data.stripeEvent;
+      if (scenario === "late-cancellation") {
+        await runCheckoutCreation(event, steps, "late");
+        assert.equal((await access()).granted, false);
+        assert.equal(sent.length, 0);
+        assert.equal(await hasCheckoutReceipt("access-alarm", id.session), false);
+        return;
+      }
+      if (scenario === "interrupted") {
+        const { alertOnCheckoutRetriesExhausted } =
+          await import("../apps/web/src/inngest/stripe-subscription");
+        interrupt = "before";
+        await assert.rejects(runCheckoutCreation(event, steps, "first"), /stopped before/);
+        assert.equal((await access()).granted, true);
+        await alertOnCheckoutRetriesExhausted({
+          event: { data: { event: { data: { stripeEvent: event } } } },
+          error: new Error("worker interrupted"),
+        });
+        assert.equal(await hasCheckoutReceipt("access-alarm", id.session), false);
+        interrupt = "after";
+        await assert.rejects(runCheckoutCreation(event, steps, "first"), /lost announcement/);
+        assert.equal(await hasCheckoutReceipt("announcement", id.session), false);
+        assert.equal(sent.length, 0);
+        interrupt = null;
+        await runCheckoutCreation(event, steps, "first");
+        await runCheckoutCreation(event, steps, "second");
+        assert.equal(sent.length, 1);
+        assert.equal(await hasCheckoutReceipt("announcement", id.session), true);
+        return;
+      }
       const attempts = await Promise.all([
-        runCheckoutCreation(event, steps),
-        runCheckoutCreation(event, steps),
+        runCheckoutCreation(event, steps, "first"),
+        runCheckoutCreation(event, steps, "second"),
       ]);
       const held =
         scenario === "offer-mismatch" ||
@@ -2198,7 +2308,7 @@ async function exerciseCheckout(
       assert.equal((await reconcileDeliveredBilling(cancellation, run)).status, "applied");
       assert.equal((await access()).granted, false);
       // Out-of-order delivery cannot reopen a terminal subscription or announce again.
-      await runCheckoutCreation(event, steps);
+      await runCheckoutCreation(event, steps, "replay");
       await reconcileDeliveredBilling(renewal, run);
       assert.equal((await storedState(seeded)).status, "canceled");
       assert.equal((await access()).granted, false);
@@ -2213,6 +2323,8 @@ async function exerciseCheckout(
 // These share Stripe resource prototypes, so keep the scenarios sequential.
 await exerciseCheckout("monthly");
 await exerciseCheckout("annual-team");
+await exerciseCheckout("interrupted");
+await exerciseCheckout("late-cancellation");
 await exerciseCheckout("erased-after-payment");
 await exerciseCheckout("wrong-customer");
 await exerciseCheckout("offer-mismatch");

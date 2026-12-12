@@ -188,8 +188,16 @@ export async function fulfillMembershipCheckout(
         merchantCustomerId: customer.id,
         merchantProductId: product.id,
       });
+    // A cached pre-insert read cannot authorize invitations or access. Publish
+    // the buyer and roster first, then reconcile a fresh read against this row.
     const row = await persistCheckoutSubscription(
-      { merchantSubscriptionId, organizationId, productId, buyerId: userId, snapshot },
+      {
+        merchantSubscriptionId,
+        organizationId,
+        productId,
+        buyerId: userId,
+        snapshot: { ...snapshot, status: "incomplete", currentPeriodEnd: null },
+      },
       { transaction: (work) => work(tx) },
     );
     const owner = z.object({ ownerId: id.optional() }).safeParse(row.fields);

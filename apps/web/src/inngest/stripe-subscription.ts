@@ -19,7 +19,7 @@ import {
   checkoutReceiptId,
   hasCheckoutReceipt,
 } from "../subscriptions/checkout-receipts";
-import { hasCheckoutSeat } from "../subscriptions/status";
+import { hasCheckoutSeat, hasCheckoutSeatForCustomer } from "../subscriptions/status";
 
 import { getStripeProvider } from "../coursebuilder/stripe-provider";
 import type { SubscriptionSnapshot } from "../subscriptions/lifecycle";
@@ -106,8 +106,8 @@ export type CheckoutCompletedDeps = {
  * A completed subscription checkout: route by the customer's marker before any
  * row exists, create the rows, reconcile the first observation, and announce the
  * subscription unless that reconciliation found another owner or skipped
- * undecodable data. An unchanged observation never announces again. The durable
- * session receipt also deduplicates a fresh replay after later lifecycle updates.
+ * undecodable data. A newer invoice can grant the first seat before checkout
+ * reconciles. The session receipt determines whether we still owe an announcement.
  */
 export async function handleCheckoutSessionCompleted(
   stripeEventInput: unknown,
@@ -177,16 +177,13 @@ export async function handleCheckoutSessionCompleted(
   );
   const notOwned = skipNotOwned(routing, detail);
   if (notOwned) return notOwned;
-  const { snapshot, skipped } = await loadSnapshotStep(
-    run,
-    () =>
-      deps.loadSnapshot(stripeCheckoutSession.subscription, {
-        id: stripeEvent.id,
-        createdAt: stripeEvent.created,
-        kind: "checkout",
-      }),
-    detail,
-  );
+  const loadBilling = () =>
+    deps.loadSnapshot(stripeCheckoutSession.subscription, {
+      id: stripeEvent.id,
+      createdAt: stripeEvent.created,
+      kind: "checkout",
+    });
+  const { snapshot, skipped } = await loadSnapshotStep(run, loadBilling, detail);
   if (!snapshot) {
     if (skipped.reason !== "not-egghead") await reportFailure(skipped.reason);
     return skipped;
@@ -213,10 +210,31 @@ export async function handleCheckoutSessionCompleted(
     return { status: "skipped", reason: result.code } as const;
   }
   const rows = result.value;
+  // A cancellation can reach the end of its retry window before the checkout
+  // row exists. Once it is visible, refresh Stripe in a separate durable step.
+  // Later cancellations can now find and lock the row themselves.
+  const refreshed = await loadSnapshotStep(
+    run,
+    loadBilling,
+    detail,
+    "refresh billing after checkout commit",
+  );
+  if (!refreshed.snapshot) {
+    if (refreshed.skipped.reason !== "not-egghead") await reportFailure(refreshed.skipped.reason);
+    return refreshed.skipped;
+  }
+  const current = refreshed.snapshot;
+  if (
+    current.stripeSubscriptionId !== snapshot.stripeSubscriptionId ||
+    current.stripeCustomerId !== snapshot.stripeCustomerId
+  ) {
+    await reportFailure("checkout-buyer-unverified");
+    return { status: "skipped", reason: "checkout-buyer-unverified" } as const;
+  }
   const reconciliation = await reconcileStep(
     run,
     "reconcile initial subscription",
-    () => deps.reconcile(snapshot, { owner: "cb", stripeCustomerId: routing.stripeCustomerId }),
+    () => deps.reconcile(current, { owner: "cb", stripeCustomerId: routing.stripeCustomerId }),
     detail,
   );
   // Not owned or undecodable: acknowledge without announcing access.
@@ -224,7 +242,8 @@ export async function handleCheckoutSessionCompleted(
     if ("reason" in reconciliation) await reportFailure(reconciliation.reason);
     return reconciliation;
   }
-  if (reconciliation.status === "unchanged") return reconciliation;
+  if (current.status === "canceled" || current.status === "incomplete_expired")
+    return reconciliation;
   if (
     (await deps.announce(stripeCheckoutSession.id, rows, stripeCheckoutSession.subscription)) ===
     "missing-seat"
@@ -232,10 +251,11 @@ export async function handleCheckoutSessionCompleted(
     await reportFailure("checkout-seat-missing");
     return { status: "skipped", reason: "checkout-seat-missing" } as const;
   }
+  if (reconciliation.status === "unchanged") return reconciliation;
   return {
-    seatCount: snapshot.seats,
+    seatCount: current.seats,
     subscriptionId: rows.subscriptionId,
-    status: snapshot.status,
+    status: current.status,
   };
 }
 
@@ -255,8 +275,25 @@ export async function alertOnCheckoutRetriesExhausted(input: { error: unknown; e
   if (!failed.success) return;
   const event = failed.data.data.event.data.stripeEvent;
   const session = checkoutFailureSession(event);
-  if (session && !(await hasCheckoutReceipt("announcement", session)))
-    await reportCheckoutFailure(event, "retries-exhausted");
+  if (!session || (await hasCheckoutReceipt("announcement", session))) return;
+  // Reconciliation may commit immediately before the worker loses its response.
+  // No announcement receipt exists yet, but the buyer can already play lessons.
+  const paid = z
+    .object({
+      data: z.object({
+        object: z.object({
+          metadata: z.object({ userId: z.string().min(1) }),
+          customer: z.string().min(1),
+          subscription: z.string().min(1),
+        }),
+      }),
+    })
+    .safeParse(event);
+  if (paid.success) {
+    const { metadata, customer, subscription } = paid.data.data.object;
+    if (await hasCheckoutSeatForCustomer(metadata.userId, customer, subscription)) return;
+  }
+  await reportCheckoutFailure(event, "retries-exhausted");
 }
 
 export const stripeSubscriptionCheckoutSessionComplete = inngest.createFunction(
@@ -270,12 +307,13 @@ export const stripeSubscriptionCheckoutSessionComplete = inngest.createFunction(
     event: STRIPE_CHECKOUT_SESSION_COMPLETED_EVENT,
     if: "event.data.stripeEvent.data.object.mode == 'subscription'",
   },
-  async ({ event, step }) => runCheckoutCreation(event.data.stripeEvent, step),
+  async ({ event, step, runId }) => runCheckoutCreation(event.data.stripeEvent, step, runId),
 );
 
 export async function runCheckoutCreation(
   stripeEventInput: unknown,
   step: Pick<GetStepTools<typeof inngest>, "run" | "sendEvent" | "waitForEvent">,
+  runId: string,
 ) {
   const stripeProvider = getStripeProvider();
   const requireProvider = () => {
@@ -297,7 +335,11 @@ export async function runCheckoutCreation(
         if (await hasCheckoutReceipt("announcement", sessionId)) return false;
         if (!(await hasCheckoutSeat(rows.userId, rows.subscriptionId, stripeSubscriptionId)))
           return "missing-seat" as const;
-        return claimCheckoutReceipt("announcement", sessionId, "reconciled");
+        return claimCheckoutReceipt(
+          "activation",
+          sessionId,
+          checkoutReceiptId("activation", runId),
+        );
       });
       if (first === "missing-seat") return first;
       if (!first) return "already-announced";
@@ -307,6 +349,9 @@ export async function runCheckoutCreation(
         data: { subscriptionId: rows.subscriptionId, checkoutSessionId: sessionId },
         user: { id: rows.userId },
       });
+      await step.run("record checkout announcement", () =>
+        claimCheckoutReceipt("announcement", sessionId, "sent"),
+      );
       return "announced";
     },
     loadSnapshot: (stripeSubscriptionId, snapshotEvent) =>

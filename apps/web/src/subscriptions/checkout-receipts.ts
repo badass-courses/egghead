@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { eq, inArray } from "drizzle-orm";
+import { z } from "zod";
 import { isLocalMembershipEnabled } from "../local-membership/catalog";
 import { getEggheadDatabase } from "../db/adapter";
 import { merchantAccount, merchantEvents } from "../db/schema";
@@ -10,7 +11,11 @@ import {
   reportPaidCheckoutWithoutAccess,
 } from "./alerts";
 
-export type CheckoutReceiptKind = "access-alarm" | "announcement" | "identity-collision";
+export type CheckoutReceiptKind =
+  | "access-alarm"
+  | "announcement"
+  | "activation"
+  | "identity-collision";
 export const checkoutReceiptId = (kind: CheckoutReceiptKind, key: string) =>
   `cb_checkout_${createHash("sha256").update(`${kind}:${key}`).digest("hex")}`;
 
@@ -43,20 +48,41 @@ export async function claimCheckoutReceipt(
       );
     const id = checkoutReceiptId(kind, key);
     const [existing] = await tx
-      .select({ id: merchantEvents.id })
+      .select({ payload: merchantEvents.payload })
       .from(merchantEvents)
       .where(eq(merchantEvents.id, id));
+    const payload = {
+      type: "egghead/subscription-receipt",
+      kind,
+      suffix: checkoutSupportReference(key),
+      reason,
+      ...(kind === "activation" ? { claimedAt: Date.now() } : {}),
+    };
+    if (kind === "activation") {
+      // A verified seat is a pending send. The same Inngest run can resume
+      // after a lost commit response. An abandoned claim can be taken over
+      // on replay. The event id remains the same across attempts.
+      const [sent] = await tx
+        .select({ id: merchantEvents.id })
+        .from(merchantEvents)
+        .where(eq(merchantEvents.id, checkoutReceiptId("announcement", key)));
+      if (sent) return false;
+      if (existing) {
+        const claim = z
+          .object({ reason: z.string(), claimedAt: z.number() })
+          .parse(existing.payload);
+        if (claim.reason === reason) return true;
+        if (Date.now() < claim.claimedAt + 15 * 60 * 1000) return false;
+        await tx.update(merchantEvents).set({ payload }).where(eq(merchantEvents.id, id));
+        return true;
+      }
+    }
     if (existing) return false;
     await tx.insert(merchantEvents).values({
       id,
       identifier: id,
       merchantAccountId: account.id,
-      payload: {
-        type: "egghead/subscription-receipt",
-        kind,
-        suffix: checkoutSupportReference(key),
-        reason,
-      },
+      payload,
     });
     return true;
   });

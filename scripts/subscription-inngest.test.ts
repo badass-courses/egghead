@@ -494,6 +494,7 @@ function checkoutHarness(input: {
   const steps: string[] = [];
   const created: string[] = [];
   const announced: string[] = [];
+  const sentSessions = new Set<string>();
   const claims = new Set<string>();
   const collisions: string[] = [];
   const run: StepRun = async (name, work) => {
@@ -516,7 +517,9 @@ function checkoutHarness(input: {
       created.push(session.id);
       return { subscriptionId: "local-subscription", userId: "local-buyer" };
     },
-    announce: async (_sessionId, rows) => {
+    announce: async (sessionId, rows) => {
+      if (sentSessions.has(sessionId)) return "already-announced";
+      sentSessions.add(sessionId);
       announced.push(rows.subscriptionId);
       return "announced";
     },
@@ -601,7 +604,7 @@ await test("unpaid checkout cannot create a membership, announce or raise a paid
   assert.equal(fixture.claims.size, 0);
 });
 
-await test("duplicate checkout delivery announces only the first applied reconciliation", async () => {
+await test("duplicate checkout delivery announces only once by session", async () => {
   let delivered = false;
   const fixture = checkoutHarness({
     reconcile: async () => {
@@ -614,6 +617,27 @@ await test("duplicate checkout delivery announces only the first applied reconci
   await handleCheckoutSessionCompleted(completedCheckout, fixture.run, fixture.deps);
   await handleCheckoutSessionCompleted(completedCheckout, fixture.run, fixture.deps);
   assert.deepEqual(fixture.announced, ["local-subscription"]);
+});
+
+await test("a cancellation before checkout commits its row wins over the first Stripe read", async () => {
+  const fixture = checkoutHarness({});
+  const observations: string[] = [];
+  fixture.deps.loadSnapshot = async (_id, event) => {
+    const status = fixture.created.length === 0 ? "active" : "canceled";
+    observations.push(status);
+    return normalizeStripeBillingSnapshot(stripeSubscription(status), {
+      ...event,
+      observedAt: 1_000 + observations.length,
+    });
+  };
+  fixture.deps.reconcile = async (snapshot) => {
+    assert.equal(snapshot.status, "canceled");
+    return { status: "applied", subscriptionId: "local-subscription", assignedSeats: 1 };
+  };
+  await handleCheckoutSessionCompleted(completedCheckout, fixture.run, fixture.deps);
+  assert.deepEqual(observations, ["active", "canceled"]);
+  assert.deepEqual(fixture.announced, []);
+  assert.equal(fixture.claims.size, 0);
 });
 
 await test("trial and paid checkout skips alarm once per session, including identity collisions", async () => {
@@ -696,7 +720,7 @@ await test("checkout tenant refusal happens before merchant, organization, subsc
   assert.deepEqual(fixture.announced, []);
 });
 
-await test("checkout completion: blocked or Rails-owned creates no rows; only an applied reconcile announces", async () => {
+await test("checkout completion: blocked or Rails-owned creates no rows and a newer invoice can grant the first seat", async () => {
   // Writes blocked: nothing read, routed, created or announced.
   const blocked = checkoutHarness({ writesAllowed: false });
   assert.deepEqual(
@@ -739,7 +763,7 @@ await test("checkout completion: blocked or Rails-owned creates no rows; only an
     "not-owner",
   );
   assert.deepEqual(foreign.announced, []);
-  // Unchanged observations do not send another announcement.
+  // An invoice can reconcile first. The checkout still owes its announcement.
   const unchanged = checkoutHarness({
     reconcile: async () => ({
       status: "unchanged",
@@ -752,7 +776,7 @@ await test("checkout completion: blocked or Rails-owned creates no rows; only an
       ?.status,
     "unchanged",
   );
-  assert.deepEqual(unchanged.announced, []);
+  assert.deepEqual(unchanged.announced, ["local-subscription"]);
   // Applied: rows created once, announced once.
   const applied = checkoutHarness({});
   const result = await handleCheckoutSessionCompleted(completedCheckout, applied.run, applied.deps);
@@ -769,6 +793,7 @@ await test("checkout completion: blocked or Rails-owned creates no rows; only an
     "route event ownership",
     "load current subscription billing",
     "store signed-in subscription checkout",
+    "refresh billing after checkout commit",
     "reconcile initial subscription",
   ]);
 });
