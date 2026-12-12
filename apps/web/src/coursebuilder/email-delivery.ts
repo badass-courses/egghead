@@ -2,9 +2,8 @@ import { setTimeout } from "node:timers/promises";
 import type { SuppressionCheck } from "@egghead/core/erasure-suppression";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { getEnv } from "../env";
-import { isLoginOnlyCanary, requireConstrainedAuth } from "./login-only-canary";
+import { isLoginOnlyCanary } from "./login-only-canary";
 import { getEggheadRuntime, isReadOnlyBeta } from "../runtime";
-import { isAuthEnabled, isBetaAuthEnabled, requireBetaAuthSuppressionKey } from "./auth-capability";
 
 const POSTMARK_EMAIL_ENDPOINT = "https://api.postmarkapp.com/email";
 
@@ -28,48 +27,46 @@ export function isEmailDeliveryEnabled(rawValue?: string) {
   return rawValue?.trim().toLowerCase() === "true";
 }
 
-export function formatSuppressedEmail(email: OutboundEmail) {
-  return [
-    "",
-    "^^^^^^^^^^^^^^^^ EMAIL DELIVERY SUPPRESSED ^^^^^^^^^^^^^^^^",
-    `From: ${email.from}`,
-    `To: ${email.to}`,
-    `Subject: ${email.subject}`,
-    "",
-    email.text,
-    "^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
-    "",
-  ].join("\n");
+export function formatSuppressedEmail(_email: OutboundEmail) {
+  return "EMAIL DELIVERY SUPPRESSED: preview withheld count=1";
 }
 
-export function formatMagicSignInLink(url: string) {
-  return [
-    "",
-    "^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
-    "",
-    "                    MAGIC SIGN-IN LINK",
-    "",
-    url,
-    "",
-    "^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
-    "",
-  ].join("\n");
+export function formatMagicSignInLink(_url: string) {
+  return "MAGIC SIGN-IN LINK SUPPRESSED: credential logging disabled count=1";
 }
 
 export async function sendEmail(email: OutboundEmail, options: SendEmailOptions) {
   if (isReadOnlyBeta()) return { status: "disabled" } as const;
-  return deliverEmail(email, options);
+  const requiredCheck = runtimeSuppressionCheck("send");
+  return deliverEmail(email, {
+    ...options,
+    // A caller may restrict generic mail further, never replace the ledger.
+    isSuppressed: async (recipient) => {
+      if (await requiredCheck(recipient)) return true;
+      if (!options.isSuppressed) return false;
+      if (await options.isSuppressed(recipient)) return true;
+      // An awaited caller/enqueue hook cannot preserve stale permission.
+      return requiredCheck(recipient);
+    },
+  });
 }
 
-/** Only the sign-in provider uses this boundary; general beta mail stays disabled. */
-export async function sendSignInEmail(email: OutboundEmail, options: SendEmailOptions) {
-  if (!isAuthEnabled()) return { status: "disabled" } as const;
-  requireBetaAuthSuppressionKey();
-  if (isLoginOnlyCanary()) requireConstrainedAuth();
-  if (isBetaAuthEnabled() && !isEmailDeliveryEnabled(getEnv("SEND_EMAILS"))) {
-    return { status: "disabled" } as const;
+/** Shared fixture-only refusal; no storage access and never provider HTTP. */
+export async function refuseSyntheticLoginOnlyDelivery(recipient: string) {
+  // A preview-only, synthetic-address failure probe for Vercel after() proof.
+  // Never send the probe to Postmark, and never enable it for ordinary users.
+  if (isLoginOnlyCanary() && getEnv("EGGHEAD_LOGIN_ONLY_FORCE_SYNTHETIC_SEND_FAILURE") === "1") {
+    const preview = process.env["VERCEL_ENV"] === "preview";
+    const local =
+      getEggheadRuntime() === "local" &&
+      process.env["VERCEL"] !== "1" &&
+      process.env["VERCEL_ENV"] === undefined;
+    if (!preview && !local) throw new Error("Synthetic mail probe is unavailable");
+    if (!/^sec-test\+eh-[a-z0-9._-]+@qa\.ratking\.sh$/i.test(recipient))
+      throw new Error("Synthetic mail probe requires a fixture address");
+    await setTimeout(250);
+    throw new Error("Synthetic mail delivery failure");
   }
-  return deliverEmail(email, options);
 }
 
 async function deliverEmail(
@@ -97,20 +94,7 @@ async function deliverEmail(
     throw new Error("SEND_EMAILS=true requires POSTMARK_API_KEY");
   }
 
-  // A preview-only, synthetic-address failure probe for Vercel after() proof.
-  // Never send the probe to Postmark, and never enable it for ordinary users.
-  if (isLoginOnlyCanary() && getEnv("EGGHEAD_LOGIN_ONLY_FORCE_SYNTHETIC_SEND_FAILURE") === "1") {
-    const preview = process.env["VERCEL_ENV"] === "preview";
-    const local =
-      getEggheadRuntime() === "local" &&
-      process.env["VERCEL"] !== "1" &&
-      process.env["VERCEL_ENV"] === undefined;
-    if (!preview && !local) throw new Error("Synthetic mail probe is unavailable");
-    if (!/^sec-test\+eh-[a-z0-9._-]+@qa\.ratking\.sh$/i.test(email.to))
-      throw new Error("Synthetic mail probe requires a fixture address");
-    await setTimeout(250);
-    throw new Error("Synthetic mail delivery failure");
-  }
+  await refuseSyntheticLoginOnlyDelivery(email.to);
 
   const response = await fetchEmail(POSTMARK_EMAIL_ENDPOINT, {
     method: "POST",

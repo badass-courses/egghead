@@ -1,5 +1,5 @@
 import { mapInOrder } from "../grants/in-order";
-import type { RenewalDeps } from "./handler";
+import type { RenewalReadDeps } from "./handler";
 import { renewalCandidates } from "./handler";
 
 export type RenewalDryRow = {
@@ -12,7 +12,7 @@ export type RenewalDryRow = {
  * useful before the operator has applied DDL, but not an authorization to enable.
  */
 export async function dryRunRenewals(
-  deps: RenewalDeps,
+  deps: RenewalReadDeps,
   day: string,
   suppressed: (email: string, created: number) => Promise<boolean>,
 ): Promise<RenewalDryRow[]> {

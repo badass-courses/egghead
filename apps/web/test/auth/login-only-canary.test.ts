@@ -862,6 +862,29 @@ it("explicit session-read and sign-out entries keep authenticated sessions worki
 });
 
 it.each(["public", "own-form"])(
+  "%s: missing deferred storage refuses before any identity SQL or mail",
+  async (surface) => {
+    const life = await import("../../src/coursebuilder/login-only-deferred-work");
+    let invoke: (() => void | PromiseLike<void>) | undefined;
+    vi.spyOn(life, "deferLoginOnlyDelivery").mockImplementation((deliver) => {
+      // Deliberate malformed runtime injection, not a widened typed capability.
+      invoke = () => Reflect.apply(deliver, undefined, [undefined]);
+    });
+    await (surface === "public" ? signIn(MEMBER, false) : ownForm(MEMBER, false));
+    expect(fixture.sql).toHaveLength(6);
+    if (!invoke) throw new Error("Missing captured deferred delivery");
+    await expect(Promise.resolve().then(invoke)).rejects.toThrow(
+      "Deferred login-only storage is required",
+    );
+    await flushAfter();
+    expect(fixture.sql).toHaveLength(6);
+    expect(fixture.tokens.size).toBe(0);
+    expect(sent).toHaveLength(0);
+    assertPrivateLogs();
+  },
+);
+
+it.each(["public", "own-form"])(
   "%s: forced foreground handle in deferred code is refused",
   async (surface) => {
     const db = await import("../../src/db/auth-database");
@@ -1483,21 +1506,16 @@ it.each([
     vi.stubEnv("VERCEL_ENV", deployment);
     vi.stubEnv("EGGHEAD_RUNTIME", runtime);
     vi.stubEnv("EGGHEAD_LOGIN_ONLY_FORCE_SYNTHETIC_SEND_FAILURE", flag);
-    const { sendSignInEmail } = await import("../../src/coursebuilder/email-delivery");
+    const { refuseSyntheticLoginOnlyDelivery } =
+      await import("../../src/coursebuilder/email-delivery");
     const fetchEmail = vi.fn(async () => Response.json({ MessageID: "synthetic" }));
-    const result = sendSignInEmail(
-      {
-        from: "fixture@example.test",
-        to: recipient,
-        subject: "synthetic",
-        html: "synthetic",
-        text: "synthetic",
-      },
-      { apiKey: "synthetic", isSuppressed: async () => false, fetchEmail },
-    );
+    vi.stubGlobal("fetch", fetchEmail);
+    const result = refuseSyntheticLoginOnlyDelivery(recipient);
+    // This guard is not a sender. The real provider ordering/failure is proved
+    // by the deferred sign-in tests; disabled probing grants no HTTP itself.
     if (outcome === "sent") {
-      await expect(result).resolves.toEqual({ status: "sent" });
-      expect(fetchEmail).toHaveBeenCalledOnce();
+      await expect(result).resolves.toBeUndefined();
+      expect(fetchEmail).not.toHaveBeenCalled();
     } else {
       await expect(result).rejects.toThrow(
         outcome === "failure"

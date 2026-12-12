@@ -1,7 +1,7 @@
 # Plain-Ruby fixture runner. All model/connection boundaries are in-memory stubs.
 require 'json'
 require 'time'
-require_relative '../../rails-erasure-cb-support'
+require_relative '../../rails-erasure-cb-support' unless defined?(ErasureCbSupport)
 
 vectors = JSON.parse(File.read(File.join(__dir__, 'normalization-vectors.json')))
 vectors.fetch('cases').each do |row|
@@ -31,7 +31,13 @@ class FixtureRelation
 end
 class FixtureModel
   DATA = JSON.parse(File.read(ENV.fetch('ERASURE_FIXTURE_MODELS', File.join(__dir__, 'rails-models.json'))))
-  def self.all; FixtureRelation.new(DATA.fetch(name)); end
+  def self.all
+    if ENV['ERASURE_FIXTURE_QUERY_MARKER']
+      File.write(ENV.fetch('ERASURE_FIXTURE_QUERY_MARKER'), 'query attempted')
+      raise 'fixture_query_forbidden'
+    end
+    FixtureRelation.new(DATA.fetch(name))
+  end
   def self.select(*fields); all.select(*fields); end
   def self.where(conditions); all.where(conditions); end
   def self.column_names; DATA.fetch(name).flat_map(&:keys).uniq; end
@@ -60,4 +66,4 @@ class AccountSubscription < FixtureModel; end
 class SellablePurchase < FixtureModel; end
 class Gift < FixtureModel; end
 at_exit { raise 'logger_not_restored' unless ActiveRecord::Base.logger == :fixture_logger }
-load File.expand_path('../../rails-erasure-cb-evidence.rb', __dir__)
+load File.expand_path('../../rails-erasure-cb-evidence.rb', __dir__) unless ENV['ERASURE_FIXTURE_MODELS_ONLY'] == '1'

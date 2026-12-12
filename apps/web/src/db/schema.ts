@@ -88,6 +88,7 @@ export const {
 } = eggheadCourseBuilderSchema;
 
 export { legacyFeedTokens } from "./legacy-feed-tokens";
+export { invites } from "./invites";
 
 export const users = eggheadCourseBuilderSchema.users;
 export const usersRelations = eggheadCourseBuilderSchema.usersRelations;

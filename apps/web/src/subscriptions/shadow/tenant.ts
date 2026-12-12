@@ -16,6 +16,11 @@ const tenantSubscriptionSchema = z.object({
   items: z.object({ data: z.array(itemSchema).min(1) }),
 });
 
+/** Older Egghead records can lack a site. An explicit different site vetoes a match. */
+export function allowsEggheadSite(site: string | undefined) {
+  return !site || site === "egghead" || site === "egghead.io";
+}
+
 /** Metadata can corroborate or veto a catalogue match, never establish one. */
 export function isEggheadSubscription(
   raw: unknown,
@@ -24,7 +29,7 @@ export function isEggheadSubscription(
 ) {
   const parsed = tenantSubscriptionSchema.safeParse(raw);
   if (!parsed.success) return false;
-  if (metadata["site"] && !["egghead", "egghead.io"].includes(metadata["site"])) return false;
+  if (!allowsEggheadSite(metadata["site"])) return false;
   return parsed.data.items.data.every((item) => {
     const price = item.price ?? item.plan;
     if (!price) return false;

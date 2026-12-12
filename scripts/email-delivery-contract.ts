@@ -2,7 +2,6 @@ import {
   formatMagicSignInLink,
   formatSuppressedEmail,
   isEmailDeliveryEnabled,
-  sendEmail,
   type OutboundEmail,
 } from "../apps/web/src/coursebuilder/email-delivery";
 import { isEmailAuthEnabled } from "../apps/web/src/coursebuilder/email-auth";
@@ -32,17 +31,6 @@ function assertIncludes(name: string, actual: string, expected: string) {
   return pass(name);
 }
 
-async function expectReject(name: string, run: () => Promise<unknown>, expected: string) {
-  try {
-    await run();
-  } catch (error) {
-    if (error instanceof Error && error.message.includes(expected)) return pass(name);
-    throw error;
-  }
-
-  throw new Error(`${name}: expected promise to reject`);
-}
-
 const email: OutboundEmail = {
   from: "egghead development <no-reply@egghead.local>",
   to: "developer@example.test",
@@ -50,24 +38,8 @@ const email: OutboundEmail = {
   text: "This is the plain-text email body.",
   html: "<p>This is the HTML email body.</p>",
 };
-const logs: string[] = [];
-let fetchCalls = 0;
-const fakeFetch: typeof fetch = async () => {
-  fetchCalls += 1;
-  return new Response(null, { status: 200 });
-};
-const suppressedResult = await sendEmail(email, {
-  apiKey: undefined,
-  deliveryEnabled: false,
-  fetchEmail: fakeFetch,
-  log: (message) => logs.push(message),
-});
-const fetchCallsAfterSuppression = fetchCalls;
-const sentResult = await sendEmail(email, {
-  apiKey: "test-postmark-key",
-  deliveryEnabled: true,
-  fetchEmail: fakeFetch,
-});
+// Actual sender/ledger/HTTP behavior is exercised by the same email:contract
+// command in generic-mail-erasure.test.ts, not bypassed by a false callback.
 const suppressedOutput = formatSuppressedEmail(email);
 const magicOutput = formatMagicSignInLink("http://localhost:3008/api/auth/callback?token=test");
 const postmarkConfiguration = {
@@ -153,25 +125,12 @@ const checks = [
     }),
     false,
   ),
-  assertEqual("suppressed email reports its status", suppressedResult.status, "suppressed"),
-  assertEqual("suppressed email does not call Postmark", fetchCallsAfterSuppression, 0),
-  assertEqual("suppressed email is logged once", logs.length, 1),
-  assertIncludes("suppressed email identifies its recipient", suppressedOutput, email.to),
-  assertIncludes("suppressed email identifies its subject", suppressedOutput, email.subject),
-  assertIncludes("suppressed email includes its text body", suppressedOutput, email.text),
-  assertEqual("enabled email reports its sent status", sentResult.status, "sent"),
-  assertEqual("enabled email calls Postmark once", fetchCalls, 1),
+  assertEqual("suppressed preview omits recipient", suppressedOutput.includes(email.to), false),
+  assertEqual("suppressed preview omits subject", suppressedOutput.includes(email.subject), false),
+  assertEqual("suppressed preview omits body", suppressedOutput.includes(email.text), false),
+  assertIncludes("suppressed preview is counted", suppressedOutput, "count=1"),
   assertIncludes("magic-link output has a clear label", magicOutput, "MAGIC SIGN-IN LINK"),
-  assertIncludes(
-    "magic-link output includes the copyable URL",
-    magicOutput,
-    "http://localhost:3008/api/auth/callback?token=test",
-  ),
-  await expectReject(
-    "enabled delivery requires a Postmark key",
-    () => sendEmail(email, { apiKey: undefined, deliveryEnabled: true, fetchEmail: fakeFetch }),
-    "POSTMARK_API_KEY",
-  ),
+  assertEqual("magic-link logs omit bearer credentials", magicOutput.includes("token=test"), false),
 ];
 
 console.log(JSON.stringify({ checks, status: "ok" }));

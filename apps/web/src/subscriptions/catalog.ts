@@ -5,11 +5,24 @@ import { merchantAccount as merchantAccountTable, products } from "../db/schema"
 import { mySqlDrizzleAdapter } from "@coursebuilder/adapter-drizzle/mysql";
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import { drizzle } from "drizzle-orm/mysql2";
+import { getEggheadDatabase } from "../db/adapter";
 import { getEggheadMysqlPool } from "../db/local-docker";
 import { mysqlTable } from "../db/mysql-table";
 import { eggheadCourseBuilderSchema } from "../db/schema";
 import { getLocalMembershipServices } from "../local-membership/catalog";
 import { membershipConfiguration } from "./configuration";
+
+/** Generic checkout cannot bind a subscription to our signed-in buyer.
+ * Identify memberships even when the sales switch or an offer is disabled.
+ */
+export async function isMembershipProduct(productId: string) {
+  const [row] = await getEggheadDatabase()
+    .select({ id: products.id })
+    .from(products)
+    .where(and(eq(products.id, productId), eq(products.type, "membership")))
+    .limit(1);
+  return Boolean(row);
+}
 
 export function getMembershipServices() {
   const configuration = membershipConfiguration(process.env);

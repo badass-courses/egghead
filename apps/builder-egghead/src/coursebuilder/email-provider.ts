@@ -1,4 +1,4 @@
-import { isSuppressedRecipient } from '@/coursebuilder/erasure-suppression'
+import { isSuppressedAccountAccess } from '@/coursebuilder/erasure-suppression'
 import { env } from '@/env.mjs'
 import EmailProvider from 'next-auth/providers/nodemailer'
 
@@ -17,7 +17,7 @@ const smtpProvider = EmailProvider({
 export const emailProvider = {
 	...smtpProvider,
 	async sendVerificationRequest(params: Parameters<typeof smtpProvider.sendVerificationRequest>[0]) {
-		if (await isSuppressedRecipient(params.identifier)) return
+		if (await isSuppressedAccountAccess(params.identifier)) return
 		return smtpProvider.sendVerificationRequest(params)
 	},
 }

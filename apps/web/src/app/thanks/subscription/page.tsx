@@ -6,8 +6,9 @@ import { redirect } from "next/navigation";
 import { Container } from "@egghead/ui/container";
 import { getCurrentUser } from "../../../coursebuilder/current-user";
 import { getMembershipServices } from "../../../subscriptions/catalog";
+import { checkoutSupportReference } from "../../../subscriptions/alerts";
 
-import { getCurrentSubscriptionForUser } from "../../../subscriptions/status";
+import { getCurrentSubscriptionForUser, hasCheckoutSeat } from "../../../subscriptions/status";
 import { getOwnedTeamSubscription } from "../../../subscriptions/team";
 import { formatMembershipCost, getMembershipBillingSummary } from "../../../subscriptions/billing";
 import { MembershipStatusRefresh } from "./membership-status-refresh";
@@ -30,13 +31,11 @@ async function SubscriptionThanks({ searchParams }: Props) {
     const callbackUrl = `/thanks/subscription?session_id=${encodeURIComponent(sessionId)}`;
     redirect(`/login?callbackUrl=${encodeURIComponent(callbackUrl)}`);
   }
-  const [subscription, teamCandidate, billing] = await Promise.all([
+  const [current, teamCandidate, billing] = await Promise.all([
     getCurrentSubscriptionForUser(user.id),
     getOwnedTeamSubscription(user.id),
     getMembershipBillingSummary(user.id),
   ]);
-  const teamSubscription =
-    subscription && subscription.id === teamCandidate?.id ? teamCandidate : null;
   const services = getMembershipServices();
   const session =
     services && /^cs_(test_|live_)?[A-Za-z0-9]+$/.test(sessionId)
@@ -63,6 +62,20 @@ async function SubscriptionThanks({ searchParams }: Props) {
     complete &&
     (ownedSession.payment_status === "paid" ||
       ownedSession.payment_status === "no_payment_required");
+  // An existing team seat cannot confirm a different subscription purchase.
+  const purchasedId =
+    typeof ownedSession?.subscription === "string"
+      ? ownedSession.subscription
+      : ownedSession?.subscription?.id;
+  const subscription = !sessionId
+    ? current
+    : paid && purchasedId && current && (await hasCheckoutSeat(user.id, current.id, purchasedId))
+      ? current
+      : null;
+  const teamSubscription =
+    subscription && subscription.id === teamCandidate?.id ? teamCandidate : null;
+  const reference = paid && !subscription ? checkoutSupportReference(sessionId) : null;
+  const awaitingConfirmation = !subscription && Boolean(sessionId) && (!ownedSession || complete);
   const title = subscription
     ? teamSubscription
       ? "Your team is ready."
@@ -79,10 +92,24 @@ async function SubscriptionThanks({ searchParams }: Props) {
       ? `Your team has ${teamSubscription.totalSeats} full-library seats.`
       : "Your membership is active and the full egghead library is ready for you."
     : paid
-      ? "Your payment is confirmed. We’re activating your membership."
+      ? "Your checkout is complete. We’re activating your membership."
       : complete
         ? "Stripe is still confirming your payment. Your membership is not active yet."
-        : "Return to pricing to try again, or refresh this page if you just completed checkout.";
+        : awaitingConfirmation
+          ? "Refresh this page or contact Support before starting another checkout."
+          : "Return to pricing to choose a membership.";
+  const nextLink = awaitingConfirmation
+    ? {
+        href: reference
+          ? `mailto:support@egghead.io?subject=Membership%20access%20${reference}`
+          : "mailto:support@egghead.io",
+        text: "Email support",
+      }
+    : teamSubscription
+      ? { href: "/team", text: "Assign team seats" }
+      : subscription
+        ? { href: "/courses", text: "Browse courses" }
+        : { href: "/pricing", text: "Back to pricing" };
   return (
     <section aria-labelledby="subscription-thanks-heading" className={panel}>
       <div>
@@ -104,7 +131,15 @@ async function SubscriptionThanks({ searchParams }: Props) {
           .
         </p>
       ) : null}
-      {paid && !subscription ? <MembershipStatusRefresh /> : null}
+      {reference ? (
+        <div className="grid gap-3">
+          <MembershipStatusRefresh />
+          <p className="text-sm font-semibold text-muted-foreground">
+            You don’t need to pay again. If you need help, give Support reference{" "}
+            <code>{reference}</code>.
+          </p>
+        </div>
+      ) : null}
       {invoice ? (
         <section
           aria-labelledby="invoice-heading"
@@ -206,14 +241,10 @@ async function SubscriptionThanks({ searchParams }: Props) {
           Your account
         </Link>
         <Link
-          href={teamSubscription ? "/team" : subscription ? "/courses" : "/pricing"}
+          href={nextLink.href}
           className="press inline-flex items-center justify-center rounded-xl border border-yolk-shadow/40 bg-yolk-grad px-7 pt-[15px] pb-[13px] font-extrabold text-yolk-foreground shadow-btn hover:shadow-btn-hover"
         >
-          {teamSubscription
-            ? "Assign team seats"
-            : subscription
-              ? "Browse courses"
-              : "Back to pricing"}
+          {nextLink.text}
         </Link>
       </div>
     </section>

@@ -6,6 +6,11 @@ local Docker plus a Stripe test key. The `/team` page enables its forms by the s
 `scripts/subscription-boundaries.ts` fails if a `/team` action skips the gate. This change does not add production writer ownership, a data import, a new
 customer access promise, a table migration, or a dependency.
 
+New sales also require `EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED=1`, a webhook secret and
+the erasure suppression key. Pausing sales leaves paid sessions and renewals running.
+See the [checkout runbook](../../src/subscriptions/CHECKOUT.md) for buyer verification,
+ownership and Support handling.
+
 ## Precondition for the production block
 
 Blocking membership writes outside local Docker strands nothing only because no CourseBuilder
@@ -34,11 +39,10 @@ seam").
 - Entitlements are the access projection. The store locks the subscription, loads its current
   roster, and atomically updates that projection and the authoritative state. Both prior grant
   identity schemes are retired in favor of one subscription/beneficiary ID.
-- Inngest owns durable delivery and retries. A missing local row for a subscription we own, or a
-  broken execution, throws and retries. Blocked environments, subscriptions the other system
-  owns, and data no retry can fix are acknowledged instead (see "Never retry what cannot
-  succeed"). Duplicate or older observations
-  leave the locked state untouched. Final cancellation cannot reactivate the same subscription.
+- Inngest retries transient failures. A subscription event or paid invoice arriving before
+  the first checkout row can retry within 15 minutes of a known checkout subscription's
+  creation. Other missing rows leave a receipt. Duplicate or older observations leave the
+  locked state untouched. Final cancellation cannot reactivate the same subscription.
 - Billing ownership is read separately from access eligibility, so an unpaid or canceled owner
   can still open billing. Team beneficiaries do not receive another person's billing portal.
 
@@ -218,14 +222,12 @@ any flip to CB while CB's membership writes are blocked (the cutover rule).
 Dunning, refunds and disputes (ADR §14 L4). CourseBuilder's published handler acts on some of
 these: `@coursebuilder/commerce` 0.2.3 records every event as a `MerchantEvent`, marks a fully
 refunded purchase `Refunded` on `charge.refunded` and a purchase `Disputed` on
-`charge.dispute.created`, workshops included. So the webhook seam forwards every
-`invoice.payment_failed`, `charge.refunded`, `charge.dispute.*` and `customer.deleted` event to
-CourseBuilder first, in every runtime and whatever it decides. A CourseBuilder failure is returned
-as is (Stripe retries, the seam does nothing); a seam failure after a good forward answers 503, so
-Stripe retries and CourseBuilder's idempotent status update runs again. Where writes are blocked
-the seam does nothing more. Otherwise it reads the verified event, finds the customer and subscription (`billing-signals.ts`: from the payload when
-present, else through the pinned Stripe client: charge, then invoice, then subscription), and
-routes at receipt like any event:
+`charge.dispute.created`, workshops included. Where membership writes are allowed, the app
+first verifies that subscription events belong to Egghead. Workshop and one-time payments
+keep their existing transport. A failed CourseBuilder forward stops handling. A transient
+failure after forwarding returns 503 so Stripe can retry. Where membership writes are
+blocked, the app skips native handling. The app resolves the subscription from the signed
+payload or the related charge and invoice and routes the event by ownership.
 
 - Rails-owned: acknowledged, nothing published.
 - CB-owned with a subscription: published as `egghead/stripe-billing-signal`, shaped like a
@@ -235,11 +237,10 @@ routes at receipt like any event:
   strictly future, then suspends at that boundary; `unpaid` suspends immediately. The Rails
   access delta uses the same rule. Refunds and disputes log `receipt=billing-signal-receipt` at info
   with Stripe ids only, for support.
-- CB-owned with no subscription (a one-off charge), or a signal whose subscription has no local
-  row (a charge from before CB held it, ADR §12): an unmatched receipt
-  (`alert=unmatched-refund-or-dispute`, `unmatched-payment-failure` or
-  `unmatched-billing-signal`), no retry.
-- A Stripe read or routing failure answers 503; blocked environments acknowledge and skip.
+- An unmatched refund, dispute or failed payment with no local subscription row leaves a
+  receipt. It never creates access.
+- Unknown dependency failures return 503. Recognized permanent data errors receive a 2xx
+  acknowledgment and a reason.
 
 A refund or dispute does not itself revoke access: that would be a new access promise, and this
 lane does not decide it. Every CB Stripe endpoint must subscribe to these event types.
@@ -258,8 +259,7 @@ Open, with sizes (agent hours; each can run in parallel unless noted):
   subscription, a Rails status outside the lifecycle enum, non-object grant metadata, a stored
   state that no longer decodes, a row without an organization, Stripe subscription or owner, a
   locked row that belongs to another Stripe subscription, and either roster budget overrun. The
-  step completes with `skipped: <code>`; a seat command reads them as `not-found`. Only a missing
-  local row for a subscription we own still retries, because checkout writes it.
+  step completes with `skipped: <code>`. A seat command reads them as `not-found`.
 - If one Stripe subscription ID matches more than one local row, the lookup reconciles the oldest
   (`ORDER BY createdAt, id`) and logs `alert=duplicate-stripe-subscription`.
 - Checkout failures (including the pricing action's catch) log `safeErrorSummary`: the error's
@@ -275,10 +275,10 @@ Open, with sizes (agent hours; each can run in parallel unless noted):
 
 ## Webhook seam
 
-The deletion seam in front of the CourseBuilder Stripe handler only claims verified
-`customer.subscription.deleted` events. Any other event, a missing signature, missing Stripe
-configuration, or a signature its secret cannot verify falls through to the CourseBuilder handler,
-which verifies again. It finds Stripe verification by shape (`webhookSecret` plus
+The app handles verified `customer.subscription.deleted` events directly and forwards
+accepted subscription checkouts, updates and billing signals to CourseBuilder.
+Missing configuration or a missing or invalid signature falls through to CourseBuilder,
+which verifies again. The app finds Stripe verification by shape (`webhookSecret` plus
 `stripe.webhooks.constructEvent`), not by `instanceof`, so a second bundled copy of
 `@coursebuilder/commerce` cannot silently disable it. The writer guard reads the same
 `STRIPE_SECRET_TOKEN` key, through `getEnv`, as the CourseBuilder Stripe provider. The workshop relay, the seam and the CourseBuilder provider all read the same
@@ -305,8 +305,9 @@ unmarked legacy rows use main's seat-count rule. A NULL
 `getBillingSubscriptionForUser` prefers a current row (active, past_due, trialing) over a newer
 non-current one. `getTeamMembershipForUser` uses the same NULL-expiry rule.
 
-The pricing page offers Subscribe only where the membership writer can fulfil checkout
-(`pricingPanel`); in beta and production it shows a plain closed state.
+The pricing page and checkout action also check current imported access through the lesson
+reader. An assigned imported seat or a direct grant blocks repurchase. Expired, deleted and
+unassigned grants leave checkout available. Beta and production show a closed state.
 
 Grant metadata readers: `access/evaluate.ts` reads `status`, `sellableId`, `sellableType` and
 `restrictedToCountry`; `persist` writes `status`, `productId` and `stripeSubscriptionId`. Nothing in
@@ -330,6 +331,13 @@ The URL must pass the local Docker guard. The plan test toggles `general_log`, w
 `SYSTEM_VARIABLES_ADMIN` or `SUPER`; run it as the fixture's root user. It applies the schema with a non-forced `drizzle-kit push`, writes run-unique rows
 next to 2,000 unrelated filler subscriptions, and deletes nothing. On MySQL 8.4.11 it proves:
 
+- A monthly purchase and an annual five-seat purchase reach the lesson reader after signed
+  delivery, even when new sales close mid-checkout. Concurrent deliveries produce a single
+  buyer seat. Renewal extends access and a late event cannot undo final cancellation.
+- Suppression after payment, a missing or mismatched buyer and a missing seat leave a redacted
+  Support receipt. The handler never reassigns access to an account with a reused email.
+- The generic CourseBuilder checkout identifies membership products even with sales paused.
+  It sends buyers to `/pricing` before the SDK can open a session.
 - 12 concurrent claims on a five-seat team with one assigned seat: exactly 4 `assigned` and 8
   `full`, and the roster, grants and memberships match.
 - A transaction holding the subscription row `FOR UPDATE` blocks both a removal and a renewal for

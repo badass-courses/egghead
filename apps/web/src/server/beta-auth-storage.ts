@@ -127,7 +127,7 @@ export function getBetaAuthStorage() {
         if (!isBetaAuthEnabled()) throw new Error("Beta auth writer is disabled");
         requireBetaAuthSuppressionKey();
       },
-      isSuppressed: runtimeSuppressionCheck("send"),
+      isSuppressed: runtimeSuppressionCheck("access"),
     },
   );
 }

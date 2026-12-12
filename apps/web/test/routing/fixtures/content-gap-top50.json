@@ -1,0 +1,252 @@
+[
+  {
+    "source": "/courses/build-an-app-with-the-aws-cloud-development-kit",
+    "destination": "/q?instructor=Tomasz%20%C5%81akomy",
+    "rank": 1
+  },
+  {
+    "source": "/courses/getting-started-with-redux",
+    "destination": "/fundamentals-of-redux-course-from-dan-abramov-bd5cc867",
+    "rank": 2
+  },
+  {
+    "source": "/lessons/tools-http-response-codes-3xx-redirection",
+    "destination": "/",
+    "rank": 3
+  },
+  {
+    "source": "/courses/the-beginner-s-guide-to-reactjs",
+    "destination": "/the-beginner-s-guide-to-react",
+    "rank": 4
+  },
+  {
+    "source": "/courses/advanced-react-component-patterns",
+    "destination": "/react-class-component-patterns",
+    "rank": 5
+  },
+  {
+    "source": "/courses/build-an-eleventy-11ty-site-from-scratch-bfd3",
+    "destination": "/q?instructor=Stephanie%20Eckles",
+    "rank": 6
+  },
+  {
+    "source": "/courses/react-fundamentals",
+    "destination": "/q/react",
+    "rank": 7
+  },
+  {
+    "source": "/courses/start-learning-react",
+    "destination": "/",
+    "rank": 8
+  },
+  {
+    "source": "/courses/null",
+    "destination": "/",
+    "rank": 9
+  },
+  {
+    "source": "/workshop/claude-code",
+    "destination": "/q/claude-code",
+    "rank": 10
+  },
+  {
+    "source": "/lessons/javascript-use-jest-s-snapshot-testing-feature",
+    "destination": "/q/javascript",
+    "rank": 11
+  },
+  {
+    "source": "/talks/javascript-drawing-the-invisible-react-explained-in-five-visual-metaphors",
+    "destination": "/talks/javascript-drawing-the-invisible-react-explained-in-five-visual-metaphors",
+    "rank": 12
+  },
+  {
+    "source": "/playlists/build-an-eleventy-11ty-site-from-scratch-bfd3",
+    "destination": "/q?instructor=Stephanie%20Eckles",
+    "rank": 13
+  },
+  {
+    "source": "/courses/build-a-desktop-application-with-electron",
+    "destination": "/",
+    "rank": 14
+  },
+  {
+    "source": "/lessons/egghead-implement-inversion-of-control/embed",
+    "destination": "/lessons/javascript-implement-inversion-of-control/embed",
+    "rank": 15
+  },
+  {
+    "source": "/courses/using-webpack-for-production-javascript-applications",
+    "destination": "/",
+    "rank": 16
+  },
+  {
+    "source": "/talks/egghead-what-if-the-real-10x-developer-is-the-friends-we-made-along-the-way",
+    "destination": "/talks/egghead-what-if-the-real-10x-developer-is-the-friends-we-made-along-the-way",
+    "rank": 17
+  },
+  {
+    "source": "/courses/introduction-to-reactive-programming",
+    "destination": "/introduction-to-reactive-programming-using-rxjs-5",
+    "rank": 18
+  },
+  {
+    "source": "/courses/react-native-fundamentals",
+    "destination": "/q/react-native",
+    "rank": 19
+  },
+  {
+    "source": "/talks/egghead-authenticating-react-apps-using-auth0",
+    "destination": "/talks/egghead-authenticating-react-apps-using-auth0",
+    "rank": 20
+  },
+  {
+    "source": "/talks/egghead-save-your-hands-and-save-your-time-rethinking-how-to-use-a-keyboard",
+    "destination": "/talks/egghead-save-your-hands-and-save-your-time-rethinking-how-to-use-a-keyboard",
+    "rank": 21
+  },
+  {
+    "source": "/lessons/html-5-use-the-border-radius-css-property-to-add-rounded-corners-to-elements",
+    "destination": "/q/html",
+    "rank": 22
+  },
+  {
+    "source": "/lessons/javascript-use-a-status-enum-instead-of-booleans/embed",
+    "destination": "/lessons/react-use-a-status-enum-instead-of-booleans/embed",
+    "rank": 23
+  },
+  {
+    "source": "/lessons/react-use-the-key-prop-when-rendering-a-list-with-react-3a0661b6/embed",
+    "destination": "/lessons/react-use-the-key-prop-when-rendering-a-list-with-react-b31bfa42/embed",
+    "rank": 24
+  },
+  {
+    "source": "/talks/egghead-data-driven-salary-negotiation",
+    "destination": "/talks/egghead-data-driven-salary-negotiation",
+    "rank": 25
+  },
+  {
+    "source": "/courses/testing-javascript-with-jest-a36c4074",
+    "destination": "/",
+    "rank": 26
+  },
+  {
+    "source": "/courses/up-and-running-with-remix-b82b6bb6",
+    "destination": "/",
+    "rank": 27
+  },
+  {
+    "source": "/lessons/egghead-when-to-usereducer-instead-of-usestate/embed",
+    "destination": "/lessons/react-when-to-usereducer-instead-of-usestate/embed",
+    "rank": 28
+  },
+  {
+    "source": "/lessons/javascript-sync-the-ui-with-the-app-state-using-mobx-observable-and-observer-in-react/embed",
+    "destination": "/lessons/react-sync-the-ui-with-the-app-state-using-mobx-observable-and-observer-in-react/embed",
+    "rank": 29
+  },
+  {
+    "source": "/talks/react-getting-personal-with-ecommerce-react-the-static-web",
+    "destination": "/talks/react-getting-personal-with-ecommerce-react-the-static-web",
+    "rank": 30
+  },
+  {
+    "source": "/lessons/javascript-how-to-write-a-javascript-library-automating-releases-with-semantic-release",
+    "destination": "/how-to-write-an-open-source-javascript-library/javascript-automating-releases-with-semantic-release",
+    "rank": 31
+  },
+  {
+    "source": "/lessons/cloudflare-set-up-cloudflare-workers-locally-with-cloudflare-wrangler",
+    "destination": "/q/cloudflare",
+    "rank": 32
+  },
+  {
+    "source": "/courses/practical-git-for-everyday-professional-use",
+    "destination": "/",
+    "rank": 33
+  },
+  {
+    "source": "/talks/egghead-networking-it-s-not-just-for-extroverts-anymore",
+    "destination": "/talks/egghead-networking-it-s-not-just-for-extroverts-anymore",
+    "rank": 34
+  },
+  {
+    "source": "/talks/git-how-to-make-your-first-open-source-contribution",
+    "destination": "/talks/git-how-to-make-your-first-open-source-contribution",
+    "rank": 35
+  },
+  {
+    "source": "/talks/egghead-containers-for-software-developers",
+    "destination": "/talks/egghead-containers-for-software-developers",
+    "rank": 36
+  },
+  {
+    "source": "/lessons/javascript-introducing-the-observable",
+    "destination": "/asynchronous-programming-the-end-of-the-loop/rxjs-introducing-the-observable",
+    "rank": 37
+  },
+  {
+    "source": "/talks/egghead-marketing-tactics-for-software-developers",
+    "destination": "/talks/egghead-marketing-tactics-for-software-developers",
+    "rank": 38
+  },
+  {
+    "source": "/talks/egghead-salary-negotiation-for-software-developers",
+    "destination": "/talks/egghead-salary-negotiation-for-software-developers",
+    "rank": 39
+  },
+  {
+    "source": "/talks/egghead-things-you-should-know-about-neurodiversity",
+    "destination": "/talks/egghead-things-you-should-know-about-neurodiversity",
+    "rank": 40
+  },
+  {
+    "source": "/courses/understand-the-basics-of-http",
+    "destination": "/",
+    "rank": 41
+  },
+  {
+    "source": "/forever",
+    "destination": "/pricing",
+    "rank": 42
+  },
+  {
+    "source": "/talks/graphql-securing-graphql-backends-with-jwts",
+    "destination": "/talks/graphql-securing-graphql-backends-with-jwts",
+    "rank": 43
+  },
+  {
+    "source": "/courses/building-angular-components",
+    "destination": "/q?instructor=John%20Lindquist",
+    "rank": 44
+  },
+  {
+    "source": "/courses/develop-web-apps-with-vue-js",
+    "destination": "/",
+    "rank": 45
+  },
+  {
+    "source": "/lessons/supabase-create-a-new-supabase-project",
+    "destination": "/q/supabase",
+    "rank": 46
+  },
+  {
+    "source": "/talks/egghead-put-down-the-javascript-level-up-with-the-fundamentals-of-web-development",
+    "destination": "/talks/egghead-put-down-the-javascript-level-up-with-the-fundamentals-of-web-development",
+    "rank": 47
+  },
+  {
+    "source": "/courses/build-a-blog-with-react-and-markdown-using-gatsby",
+    "destination": "/q?instructor=Taylor%20Bell",
+    "rank": 48
+  },
+  {
+    "source": "/talks/egghead-standing-out-as-a-non-traditional-applicant",
+    "destination": "/talks/egghead-standing-out-as-a-non-traditional-applicant",
+    "rank": 49
+  },
+  {
+    "source": "/talks/egghead-i-m-stuck-and-i-don-t-know-what-to-do",
+    "destination": "/talks/egghead-i-m-stuck-and-i-don-t-know-what-to-do",
+    "rank": 50
+  }
+]

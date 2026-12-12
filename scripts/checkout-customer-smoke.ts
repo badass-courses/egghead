@@ -57,6 +57,7 @@ assert.equal(created, 1);
 assert.deepEqual(createdMetadata, [
   {
     userId: user.id,
+    site: "egghead.io",
     egghead_owner: "cb",
     egghead_owner_timeline: "cb@0",
     egghead_owner_generation: "1",
@@ -79,7 +80,9 @@ const refusedFor = async (metadata: Record<string, string>) => {
     () => null,
     (caught: unknown) => caught,
   );
-  return error instanceof CheckoutCustomerRefusedError ? error.reason : "accepted";
+  if (error instanceof CheckoutCustomerRefusedError) return error.reason;
+  if (error) throw error;
+  return "accepted";
 };
 assert.equal(await refusedFor({}), "customer_owned_by_rails", "no marker is a Rails customer");
 assert.equal(
@@ -98,10 +101,18 @@ assert.equal(
 );
 assert.equal(await refusedFor({ egghead_owner: "cb" }), "marker_unrecognized");
 assert.equal(
-  await refusedFor({ egghead_owner: "cb", egghead_owner_timeline: "rails@0;cb@1000" }),
+  await refusedFor({
+    site: "egghead.io",
+    egghead_owner: "cb",
+    egghead_owner_timeline: "rails@0;cb@1000",
+  }),
   "accepted",
   "handed over before now",
 );
+assert.equal(await refusedFor({ egghead_owner_timeline: "cb@0" }), "unverified_site");
+assert.equal(await refusedFor({ ...bornMetadata, site: "another-property" }), "unverified_site");
+assert.equal(await refusedFor({ ...bornMetadata, site: "" }), "unverified_site");
+assert.equal(await refusedFor({ ...bornMetadata, client_id: "unverified" }), "unverified_site");
 customer = { ...customer, metadata: bornMetadata };
 customer.metadata = { ...customer.metadata, userId: "another-user" };
 await assert.rejects(getCheckoutCustomer(input));

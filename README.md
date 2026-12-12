@@ -33,25 +33,32 @@ pnpm --filter @egghead/web dev
 
 ## Stripe subscriptions
 
-The subscription flow uses hosted Stripe Checkout. CourseBuilder verifies Stripe webhook
-signatures and publishes the events to the app's Inngest endpoint; the Egghead handler then
-creates the local subscription records and grants the all-access entitlement. A checkout quantity
-of two or more creates a team subscription: the seat count and owner are stored on the local
-subscription, and access is assigned from `/team` rather than granted to the purchaser implicitly.
+The subscription flow uses hosted Stripe Checkout. The app verifies delivery, confirms the
+signed-in buyer and grants lesson access through Inngest. A purchase of two or more seats starts
+a team with the buyer assigned. The owner manages the remaining seats on `/team`.
 
-Configure these values in `apps/web/.env.local`:
+For a hosted test, use the local database with the existing
+[`egghead_ErasureSuppression` table](scripts/sql/erasure-suppression.sql) and a local-only
+suppression key. Set the following in `apps/web/.env.local` for the named test catalogue.
 
 ```bash
+EGGHEAD_RUNTIME=local
+EGGHEAD_LOCAL_MEMBERSHIP=true
+EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY=<local-test-value>
 STRIPE_SECRET_TOKEN=sk_test_...
 STRIPE_WEBHOOK_SECRET=whsec_...
 INNGEST_EVENT_KEY=
 INNGEST_SIGNING_KEY=
+EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED=1
 ```
 
-Subscription checkout, webhook reconciliation, and team-seat mutations in this branch require
-`EGGHEAD_RUNTIME=local`, a local Docker database, and a Stripe test key. The existing production
-configuration checks remain, but they do not authorize these lifecycle writes. Production rollout
-requires a separate review of writer ownership and native database evidence.
+New sales default to closed. The flag opens checkout only with the webhook and suppression
+keys, a local Docker database and a Stripe test key. The local preview uses the existing
+`local-multiple-price-membership` merchant mapping in development. Outside that preview, the
+reviewed Egghead catalogue applies. Beta and production still block membership writes.
+Unset the checkout flag to pause new sales while preserving delivery for paid sessions
+and renewals. See the [checkout runbook](apps/web/src/subscriptions/CHECKOUT.md) for
+the offline rehearsal, Support lookup and remaining activation checks.
 
 The pricing page discovers active CourseBuilder products whose type is `membership`. Each offered
 recurring price must be connected through active `MerchantProduct` and `MerchantPrice` rows. The
@@ -68,7 +75,7 @@ pnpm dlx inngest-cli@latest dev --no-discovery -u http://localhost:3008/api/inng
 Forward Stripe test-mode webhooks to the CourseBuilder endpoint:
 
 ```bash
-stripe listen --events checkout.session.completed,customer.subscription.updated,customer.subscription.deleted,customer.deleted,invoice.payment_failed,charge.refunded,charge.dispute.created,charge.dispute.updated,charge.dispute.closed,charge.dispute.funds_withdrawn,charge.dispute.funds_reinstated \
+stripe listen --events checkout.session.completed,customer.subscription.created,invoice.paid,invoice.payment_succeeded,customer.subscription.updated,customer.subscription.deleted,customer.deleted,invoice.payment_failed,charge.refunded,charge.dispute.created,charge.dispute.updated,charge.dispute.closed,charge.dispute.funds_withdrawn,charge.dispute.funds_reinstated \
   --forward-to http://localhost:3008/api/coursebuilder/webhook/stripe
 ```
 
@@ -76,7 +83,7 @@ Copy the `whsec_...` value printed by Stripe CLI into `STRIPE_WEBHOOK_SECRET`, r
 web app, sign in, and open `/pricing`. Use the **Seats** input to select two or more seats, then
 click **Subscribe for {quantity} seats** to send that quantity to Stripe Checkout. The checkout
 success page waits for the durable webhook handler to create the
-subscription, then links to `/team`, where the owner can claim, invite, remove, and add seats.
+subscription with the buyer already assigned, then links to `/team` for member administration.
 
 Ownership follows the Stripe customer's marker (`docs/adr/0001-subscription-ownership-handover.md`).
 Checkout creates new Stripe customers as CourseBuilder-born (`cb@0`), so their events route to
@@ -98,12 +105,11 @@ Stripe reports that capacity. An unplanned reduction below the assigned roster p
 team access until the owner selects retained members. Increasing capacity never restores
 members removed by a prior reduction.
 
-Checkout and webhook writes require local Docker and a Stripe test key. Published
-CourseBuilder handles normal webhooks; the app intercepts verified final cancellation
-events because the installed package only logs them. Refunds, disputes, dunning and customer
-deletions always reach CourseBuilder (it marks refunded and disputed purchases); the subscription
-seam handles them in addition. This does not activate production
-commerce. `pnpm subscription:behaviors` runs lifecycle histories, signed-webhook checks,
+The app handles verified final cancellation events because the installed CourseBuilder package
+only logs them. Created subscriptions and paid invoices also prompt current-state reconciliation.
+With membership writes enabled, subscription events must match the Egghead catalogue and site
+metadata before forwarding. Workshop purchases keep their own delivery path.
+`pnpm subscription:behaviors` runs lifecycle histories, signed-webhook checks,
 blocked-checkout checks, and the Drizzle transaction/batching receipt tests offline.
 
 Then from `migrate-egghead`:

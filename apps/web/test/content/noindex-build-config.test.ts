@@ -1,0 +1,35 @@
+import { afterEach, expect, it, vi } from "vitest";
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.resetModules();
+});
+
+it.each([undefined, ""])("leaves responses unchanged when EGGHEAD_NOINDEX is %j", async (value) => {
+  vi.stubEnv("EGGHEAD_NOINDEX", value);
+  vi.resetModules();
+  const { default: config } = await import("../../next.config");
+  expect(await config.headers?.()).toEqual([]);
+});
+
+it("adds the robots header to every path and captures the build-time flag", async () => {
+  vi.stubEnv("EGGHEAD_NOINDEX", "1");
+  vi.resetModules();
+  const { default: config } = await import("../../next.config");
+  vi.stubEnv("EGGHEAD_NOINDEX", undefined);
+  expect(await config.headers?.()).toEqual([
+    {
+      source: "/:path*",
+      headers: [{ key: "X-Robots-Tag", value: "noindex, nofollow" }],
+    },
+  ]);
+});
+
+it.each(["0", "true", "false", "yes", " 1", "1 ", "\n"])(
+  "rejects invalid EGGHEAD_NOINDEX=%j while loading build configuration",
+  async (value) => {
+    vi.stubEnv("EGGHEAD_NOINDEX", value);
+    vi.resetModules();
+    await expect(import("../../next.config")).rejects.toThrow("EGGHEAD_NOINDEX must be 1 or empty");
+  },
+);

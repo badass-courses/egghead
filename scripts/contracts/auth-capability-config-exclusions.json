@@ -1,0 +1,18 @@
+[
+  {
+    "file": "apps/builder-egghead/postcss.config.cjs",
+    "reason": "Build-only static PostCSS configuration uses CommonJS module.exports. It must not import or reference any capability-bearing runtime module."
+  },
+  {
+    "file": "apps/web/postcss.config.cjs",
+    "reason": "Build-only static PostCSS configuration uses CommonJS module.exports. It must not import or reference any capability-bearing runtime module."
+  },
+  {
+    "file": "apps/web/vitest.auth.config.ts",
+    "reason": "Test-runner configuration resolves the installed SDK Stripe dependency with Node loader utilities. It must not import or reference capability-bearing runtime modules."
+  },
+  {
+    "file": "apps/web/vitest.login-canary-mysql.config.ts",
+    "reason": "Test-runner configuration resolves the installed SDK Stripe dependency with Node loader utilities. It must not import or reference capability-bearing runtime modules."
+  }
+]

@@ -2,15 +2,18 @@ import Link from "next/link";
 import { isEggheadFreeMode } from "../../free-mode";
 import { isAuthEnabled } from "../../coursebuilder/auth-capability";
 import { redirect } from "next/navigation";
-import { connection } from "next/server";
 import { Suspense } from "react";
 import { Container } from "@egghead/ui/container";
-import { getCurrentSubscriptionForUser } from "../../subscriptions/status";
+import {
+  getCurrentSubscriptionForUser,
+  hasImportedSubscriptionAccess,
+} from "../../subscriptions/status";
 import { getOwnedTeamSubscription } from "../../subscriptions/team";
 import { membershipIntervalLabel } from "../../subscriptions/billing";
 import { getCurrentUser } from "../../coursebuilder/current-user";
 import { pricingPanel } from "../../subscriptions/pricing-state";
 import { membershipWritesAllowed } from "../../subscriptions/write-policy";
+import { subscriptionCheckoutAtRequest } from "../../subscriptions/request-checkout";
 import { getActiveMembershipProducts, membershipPrices } from "../../subscriptions/catalog";
 import { SubscriptionOptions, type SubscriptionOption } from "./subscription-options";
 
@@ -38,7 +41,7 @@ function ClosedMembershipPricing() {
 }
 
 async function ResolvedPricingState({ searchParams }: PricingProps) {
-  await connection();
+  const checkoutAvailable = await subscriptionCheckoutAtRequest();
   // No product/price, account or Stripe reads are needed to announce closed sales.
   if (!membershipWritesAllowed()) return <ClosedMembershipPricing />;
   const [products, user, query] = await Promise.all([
@@ -48,9 +51,13 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   ]);
   if (typeof query["session_id"] === "string")
     redirect(`/thanks/subscription?session_id=${encodeURIComponent(query["session_id"])}`);
-  const [currentSubscription, teamSubscription] = user?.id
-    ? await Promise.all([getCurrentSubscriptionForUser(user.id), getOwnedTeamSubscription(user.id)])
-    : [null, null];
+  const [currentSubscription, teamSubscription, importedAccess] = user?.id
+    ? await Promise.all([
+        getCurrentSubscriptionForUser(user.id),
+        getOwnedTeamSubscription(user.id),
+        hasImportedSubscriptionAccess(user.id),
+      ])
+    : [null, null, false];
   const options: SubscriptionOption[] = products.flatMap((product) =>
     membershipPrices(product)
       .toSorted((a, b) => (a.fields.offer?.position ?? 0) - (b.fields.offer?.position ?? 0))
@@ -84,7 +91,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
       }),
   );
   const panel = pricingPanel({
-    hasCurrentSubscription: Boolean(currentSubscription),
+    hasCurrentSubscription: Boolean(currentSubscription) || importedAccess,
     optionCount: options.length,
     ownedTeamPaused:
       teamSubscription !== null &&
@@ -142,7 +149,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
       ) : panel === "options" ? (
         <div aria-label="Subscription options" className="mx-auto w-full max-w-[32rem]">
           <SubscriptionOptions
-            checkoutAvailable
+            checkoutAvailable={checkoutAvailable}
             configured
             options={options}
             defaultPriceId={products.at(0)?.price?.id}

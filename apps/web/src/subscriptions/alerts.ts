@@ -3,8 +3,15 @@
 // environment where writes are blocked, a retry only burns the budget and pages
 // nobody. These helpers log a stable, grep-able line instead.
 
+import { createHash } from "node:crypto";
+import { z } from "zod";
+
 export const SUBSCRIPTION_DATA_ERROR_CODES = [
+  "checkout-buyer-unverified",
+  "checkout-offer-mismatch",
+  "subscription-identity-collision",
   "unsupported-stripe-shape",
+  "not-egghead",
   "unknown-subscription-status",
   "invalid-grant-metadata",
   "invalid-subscription-state",
@@ -46,6 +53,52 @@ export function reportSubscriptionWarning(code: string, detail: Detail = {}) {
 /** Record something worth a human look that does not stop the event. */
 export function reportSubscriptionAlert(code: string, detail: Detail = {}) {
   console.error(`[egghead-subscriptions] alert=${code} ${JSON.stringify(detail)}`);
+}
+
+/** Shared by the buyer's help link, operator receipt and log, never an access token. */
+export function checkoutSupportReference(sessionId: string) {
+  return createHash("sha256").update(sessionId).digest("hex").slice(0, 12);
+}
+
+/** Eligible sessions include trials. The durable caller deduplicates by session. */
+export function checkoutFailureSession(event: unknown): string | null {
+  if (typeof event !== "object" || event === null) return null;
+  const data: unknown = Reflect.get(event, "data");
+  if (typeof data !== "object" || data === null) return null;
+  const session: unknown = Reflect.get(data, "object");
+  if (typeof session !== "object" || session === null) return null;
+  const metadata: unknown = Reflect.get(session, "metadata");
+  if (
+    typeof metadata !== "object" ||
+    metadata === null ||
+    stringField(metadata, "site") !== "egghead.io" ||
+    stringField(metadata, "egghead_owner") !== "cb" ||
+    stringField(event, "type") !== "checkout.session.completed" ||
+    stringField(session, "mode") !== "subscription" ||
+    !["paid", "no_payment_required"].includes(stringField(session, "payment_status") ?? "")
+  )
+    return null;
+  return stringField(session, "id");
+}
+export function reportPaidCheckoutWithoutAccess(event: unknown, reason: string) {
+  const id = checkoutFailureSession(event);
+  if (id)
+    reportSubscriptionAlert("paid-checkout-without-access", {
+      sessionSuffix: checkoutSupportReference(id),
+      reason,
+    });
+}
+
+/** Only acknowledge known permanent failures. Unknown publish or storage errors must retry. */
+export function subscriptionTransportFailure(error: unknown): { retry: boolean; reason: string } {
+  if (error instanceof SubscriptionDataError) return { retry: false, reason: error.code };
+  if (error instanceof z.ZodError) return { retry: false, reason: "invalid-event-shape" };
+  const info = safeErrorSummary(error);
+  const status =
+    typeof error === "object" && error !== null ? Reflect.get(error, "statusCode") : null;
+  if (info.type === "StripeInvalidRequestError" && (status === 400 || status === 404))
+    return { retry: false, reason: "invalid-stripe-reference" };
+  return { retry: true, reason: "dependency-unavailable" };
 }
 
 function stringField(value: object, key: string) {

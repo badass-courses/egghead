@@ -32,6 +32,28 @@ export type RetiredRoute = {
 };
 
 import { FEED_RSS_SUFFIX_REWRITES } from "../feeds/rewrites";
+import contentGaps from "./content-gap-redirects.json";
+
+// Finite public content gaps captured from the live sitemaps and 720h request
+// paths on 2026-11-30. The public proxy uses this lookup after Next's existing
+// redirects, but before generic content pages can return a 404. Keeping the
+// census out of Next's redirect manifest avoids thousands of platform routes.
+// These are temporary redirects: a future content import can remove an entry
+// without fighting a browser's permanently cached redirect. Unknown URLs,
+// API/auth/account routes, feeds, and writes keep their existing semantics.
+export const CONTENT_GAP_REDIRECTS: readonly Pick<LegacyRedirect, "source" | "destination">[] = [
+  ...contentGaps.home.map((source) => ({ source, destination: "/" })),
+  ...Object.entries(contentGaps.targets).map(([source, destination]) => ({ source, destination })),
+];
+
+const contentGapRedirects = new Map<string, string>(
+  CONTENT_GAP_REDIRECTS.map(({ source, destination }) => [source, destination] as const),
+);
+
+export function contentGapDestination(pathname: string): string | undefined {
+  const path = pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
+  return contentGapRedirects.get(path);
+}
 
 export const RETIRED_ROUTE_HANDLER_PREFIX = "/api/retired";
 
@@ -468,10 +490,15 @@ export function retiredRouteDestination(id: string) {
 // /topics/ would take two hops (/topics/ -> /topics -> /q). next.config.ts
 // sets skipTrailingSlashRedirect and this list puts it back in three parts:
 // 1. each legacy rule with a trailing slash, so /topics/ -> /q in one hop;
-// 2. Next's generic rule (/:path+/ -> /:path+), unchanged, for everything else;
+// 2. the generic slash rule except the /forever/ case family (Next's custom
+//    matchers are case-insensitive). Proxy strips its non-lowercase siblings;
+//    only exact /forever/ reaches the map, avoiding a third free-mode hop;
 // 3. the legacy rules themselves.
 // Part 2 sits above part 3 so catch-all rules never see a trailing slash.
-export const TRAILING_SLASH_REDIRECT = { source: "/:path+/", destination: "/:path+" } as const;
+export const TRAILING_SLASH_REDIRECT = {
+  source: "/:path((?!forever/$).+)/",
+  destination: "/:path",
+} as const;
 
 function nextRule(source: string, destination: string, temporary?: true) {
   return { source, destination, permanent: temporary !== true };

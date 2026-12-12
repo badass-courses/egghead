@@ -2,7 +2,7 @@ import mysql from "mysql2/promise";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { performance } from "node:perf_hooks";
-import { refuse } from "./erasure-cb-evidence";
+import { refuse, ReadTimeoutError } from "./erasure-cb-evidence";
 import { sequence } from "./erasure-cb-sequence";
 import {
   policyTables,
@@ -23,7 +23,6 @@ const metadataRow = z.object({
   dataType: z.string(),
   primary: z.number(),
 });
-const metadataRows = z.tuple([z.array(metadataRow), z.unknown()]);
 export type Db = mysql.Connection;
 export function identifier(name: string): string {
   if (!/^[A-Za-z0-9_]+$/.test(name)) throw new Error("unsafe identifier");
@@ -76,8 +75,25 @@ export async function queryRows(
   sql: string,
   values: CellValues = [],
   timeout = 5000,
+  queryName = readQueryName(sql),
 ): Promise<Row[]> {
-  return resultRows.parse(await db.query({ sql, timeout }, sqlParams(values)))[0];
+  try {
+    return resultRows.parse(await db.query({ sql, timeout }, sqlParams(values)))[0];
+  } catch (error) {
+    if (isReadBudgetError(error)) {
+      // mysql2's client timer need not cancel the server query. Do not queue QUIT
+      // behind a blocked read; discard this connection before a hold/reconnect.
+      db.destroy();
+      throw new ReadTimeoutError(queryName);
+    }
+    throw error;
+  }
+}
+function readQueryName(sql: string): string {
+  const operation = /^\s*(SELECT|SHOW)/i.exec(sql)?.[1]?.toLowerCase() ?? "read";
+  const table = /(?:FROM|SHOW CREATE TABLE)\s+`?([A-Za-z0-9_.]+)/i.exec(sql)?.[1] ?? "constant";
+  const column = /WHERE\s+`?([A-Za-z0-9_]+)`?\s*(?:IN|IS|=|<=>|>|<)/i.exec(sql)?.[1] ?? "page";
+  return `${operation}.${table}.${column}`;
 }
 type CellValues = Cell[];
 function sqlParams(values: CellValues) {
@@ -88,16 +104,18 @@ function sqlParams(values: CellValues) {
 }
 export function isReadBudgetError(error: unknown) {
   return (
-    error instanceof Error &&
-    ("code" in error
-      ? [
-          "TRANSACTION_READ_BUDGET_EXCEEDED",
-          "TRANSACTION_READBACK_BUDGET_EXCEEDED",
-          "PROTOCOL_SEQUENCE_TIMEOUT",
-          "ETIMEDOUT",
-          "ER_QUERY_TIMEOUT",
-        ].includes(String(error.code))
-      : false)
+    error instanceof ReadTimeoutError ||
+    (error instanceof Error &&
+      ("code" in error
+        ? [
+            "TRANSACTION_READ_BUDGET_EXCEEDED",
+            "TRANSACTION_READBACK_BUDGET_EXCEEDED",
+            "PROTOCOL_SEQUENCE_TIMEOUT",
+            "IO_PROTOCOL_SEQUENCE_TIMEOUT",
+            "ETIMEDOUT",
+            "ER_QUERY_TIMEOUT",
+          ].includes(String(error.code))
+        : false))
   );
 }
 export const PRIMARY_KEY_BATCH_SIZE = 100;
@@ -215,13 +233,17 @@ export async function ignoredTables(db: Db): Promise<string[]> {
     .filter((name) => !isOwnedTable(name));
 }
 export async function inventory(db: Db): Promise<Column[]> {
-  return metadataRows
+  return z
+    .array(metadataRow)
     .parse(
-      await db.query(
+      await queryRows(
+        db,
         `SELECT TABLE_NAME AS \`table\`, COLUMN_NAME AS \`column\`, DATA_TYPE AS dataType, (COLUMN_KEY = 'PRI') AS \`primary\` FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND (LEFT(TABLE_NAME,8) = 'egghead_' OR TABLE_NAME IN (${[...retainedWriterPolicies].map(() => "?").join(",")})) ORDER BY TABLE_NAME, ORDINAL_POSITION`,
         [...retainedWriterPolicies.keys()],
+        5000,
+        "metadata.inventory",
       ),
-    )[0]
+    )
     .filter((row) => isOwnedTable(row.table))
     .map((r) => ({
       table: r.table,

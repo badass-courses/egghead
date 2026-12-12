@@ -6,6 +6,7 @@ import { basename } from "node:path";
 import { lookupIndexes, foreignKeys, orderChanges } from "./erasure-cb-schema";
 import { checkCascades, checkWriteConstraints } from "./erasure-cb-constraints";
 import { rediscoveryFindings } from "./erasure-cb-rediscovery";
+import { preAxiomCoverageBlockers } from "./erasure-cb-preaxiom";
 import { verifySentinelGuard } from "./erasure-cb-guard";
 import { readbackSchema, anchorsOnly, finishReadback } from "./erasure-cb-readback";
 import { parseArgs } from "node:util";
@@ -45,6 +46,7 @@ import {
 import {
   discover,
   schemaSql,
+  walk,
   targeted,
   findingsFor,
   heldOwnSnapshot,
@@ -352,14 +354,25 @@ export async function inspectSentinel(
     ],
     async (table) => {
       const tableName = "egghead_" + table;
-      const found = await queryRows(
+      await walk({
         db,
-        "SELECT * FROM " + identifier(tableName) + " WHERE userId = ? LIMIT 1",
-        [TOMBSTONE],
-        deadlineTimeout(deadlineAt, "TRANSACTION_WRITE_BUDGET_EXCEEDED"),
-      );
-      if (lock) await lockPrimaryRows(db, columns, tableName, found, deadlineAt);
-      if (found.length) authCollision = true;
+        columns,
+        table: tableName,
+        select: columns
+          .filter((column) => column.table === tableName)
+          .map((column) => column.column),
+        filter: "`userId` IN (?)",
+        values: [TOMBSTONE],
+        deadlineAt: deadlineAt ?? performance.now() + 10000,
+        page: async (found) => {
+          if (lock) await lockPrimaryRows(db, columns, tableName, found, deadlineAt);
+          if (found.length) {
+            authCollision = true;
+            return false;
+          }
+          return undefined;
+        },
+      });
     },
   );
   return authCollision ? "collision" : row ? "valid" : "absent";
@@ -613,6 +626,10 @@ export async function runCli(
       });
     }
     const discovery = await discover(db, columns, key, {
+      onReadTimeout: async (error) => {
+        emit({ event: "discovery_read_held", code: errorCode(error) });
+        await reconnect();
+      },
       fullPayloads: railsFile !== null,
       references,
       ...(railsFile ? { expectedCandidateSha: railsFile.candidateSha256 } : {}),
@@ -669,6 +686,7 @@ export async function runCli(
       targetById = new Map<string, Snapshot>();
     const oversizedSubjects = new Set<string>(),
       slowSubjects = new Set<string>();
+    const slowReadReasons = new Map<string, string>();
     const readBudget = Math.min(10000, deps.readBudgetMs ?? 10000);
     const budgetRead = async (
       phase: "initial" | "preflight" | "held-readback",
@@ -720,6 +738,8 @@ export async function runCli(
         });
       } catch (error) {
         if (isReadBudgetError(error)) {
+          emit({ event: "candidate_read_held", code: errorCode(error) });
+          slowReadReasons.set(id, errorCode(error));
           slowSubjects.add(id);
           await reconnect();
         } else if (errorCode(error) === "TOO_LARGE_FOR_ONE_TRANSACTION") oversizedSubjects.add(id);
@@ -805,9 +825,23 @@ export async function runCli(
       for (const candidate of piece.candidates) {
         candidate.blockers.push(...(discovery.userBlockers.get(candidate.id) ?? []));
         if (slowSubjects.has(candidate.id))
-          candidate.blockers.push("TRANSACTION_READ_BUDGET_EXCEEDED");
+          candidate.blockers.push(
+            "TRANSACTION_READ_BUDGET_EXCEEDED",
+            slowReadReasons.get(candidate.id) ?? "TRANSACTION_READ_BUDGET_EXCEEDED",
+          );
       }
-    const plan = resolveHolds({ ...mergePlans(pieces), blockers: discovery.blockers });
+    const plan = resolveHolds({
+      ...mergePlans(pieces),
+      blockers: [
+        ...discovery.blockers,
+        ...preAxiomCoverageBlockers({
+          rails,
+          stripe,
+          matches: discovery.matches,
+          incompleteReads: slowSubjects.size + oversizedSubjects.size,
+        }),
+      ],
+    });
     for (const candidate of plan.candidates) {
       const timing = timings.find((row) => row.subject === keyed(candidate.id, key).slice(0, 16));
       if (timing) timing.mutationRoundTrips = changeBatches(candidate.changes).length;
@@ -1507,9 +1541,24 @@ export async function runCli(
       }
       throw error;
     }
+  } catch (error) {
+    if (args.apply || args["readback-only"] || !isReadBudgetError(error)) throw error;
+    // Before the identity census completes there is no trustworthy candidate set.
+    // Emit a non-approval diagnostic, never a partial census masquerading as a dry receipt.
+    const diagnostic = {
+      version: 1,
+      mode: "held: incomplete read",
+      code: errorCode(error),
+      expectedDeleteCount: 0,
+      readyForApply: false,
+      candidateCoverage: "unverified",
+    };
+    await writeFile(out, JSON.stringify(diagnostic) + "\n", { flag: "wx", mode: 0o600 });
+    emit({ event: "dry_read_held", code: diagnostic.code });
+    return 3;
   } finally {
     if (faultFd !== undefined) closeSync(faultFd);
-    await db.end();
+    await db.end().catch(() => undefined);
   }
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)

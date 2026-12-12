@@ -1,8 +1,7 @@
 import { pathToFileURL } from "node:url";
 import mysql from "mysql2/promise";
-import { z } from "zod";
 import { planGrantMapping } from "./mapping";
-import { mapInOrder } from "./in-order";
+import { fillGrantMapTransaction } from "./fill-map-transaction";
 import { assertSameGrantDatabase, grantDatabaseOptions } from "./mysql-store";
 import { readImportedGrants, readRailsGrantMapping } from "./read-snapshot";
 
@@ -36,35 +35,8 @@ export async function fillGrantMap(env: Record<string, string | undefined>, appl
   assertSameGrantDatabase(reader, writer);
   const db = await mysql.createConnection(grantDatabaseOptions(writer, username, database));
   try {
-    await db.beginTransaction();
-    try {
-      const [raw] = await db.execute(
-        "SELECT stripeSubscriptionId, sourceId FROM GrantSubscriptionMap",
-      );
-      const existing = z
-        .array(z.object({ stripeSubscriptionId: z.string(), sourceId: z.string() }))
-        .parse(raw);
-      const prior = new Map(existing.map((row) => [row.stripeSubscriptionId, row.sourceId]));
-      // Never rewrite or delete existing identity. A different snapshot needs a
-      // reviewed cutover reconciliation, not an upsert or partial replacement.
-      for (const row of existing)
-        if (plan.mapping.get(row.stripeSubscriptionId)?.[0] !== row.sourceId)
-          throw new Error("Existing map conflicts with snapshot");
-      const additions = [...plan.mapping].filter(([id]) => !prior.has(id));
-      await mapInOrder(additions, async ([id, sources]) => {
-        const source = sources[0];
-        if (!source) throw new Error("Empty mapping");
-        await db.execute(
-          "INSERT INTO GrantSubscriptionMap (stripeSubscriptionId, sourceId) VALUES (?, ?)",
-          [id, source],
-        );
-      });
-      await db.commit();
-      return { mode: "apply", ...plan.counts, inserted: additions.length };
-    } catch (error) {
-      await db.rollback();
-      throw error;
-    }
+    const inserted = await fillGrantMapTransaction(db, plan);
+    return { mode: "apply", ...plan.counts, inserted };
   } finally {
     await db.end();
   }

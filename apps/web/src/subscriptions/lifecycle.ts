@@ -28,6 +28,7 @@ export const subscriptionSnapshotSchema = z
     // A team never reconciles such a snapshot (the store raises a data error).
     seatsReported: z.boolean().optional(),
     initialKind: z.enum(["individual", "team"]).optional(),
+    checkoutCreatedAt: z.number().int().nonnegative().optional(),
     currentPeriodEnd: z.number().int().positive().nullable(),
     // The Stripe customer, for the ownership seam. Absent on older observations.
     stripeCustomerId: z.string().min(1).max(191).nullable().optional(),

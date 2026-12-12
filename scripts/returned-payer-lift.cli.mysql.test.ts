@@ -1,0 +1,935 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { chmod, readFile, writeFile, readdir, mkdir, unlink } from "node:fs/promises";
+import { join, basename } from "node:path";
+import { fileURLToPath } from "node:url";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import mysql from "mysql2/promise";
+import { bridgeTarget, bridgeRows } from "../apps/web/src/access/access-bridge-mysql";
+import {
+  sequenceBridge,
+  bridgeHash,
+  canonicalBridge,
+} from "../apps/web/src/access/access-bridge-model";
+import { runReturnedPayerLift as invokeOperator } from "./returned-payer-lift";
+import { fixture, capture } from "./returned-payer-proof.test";
+import { parseLiftPlan, parseReturnedProof } from "../apps/web/src/access/returned-payer-lift";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { FIXTURE_DDL } from "./access-delta.fixtures";
+import { appendSuppressionHashes } from "./erasure-suppression-load";
+
+const sourceCanaries = {
+  ownerId: 7143001,
+  returnedId: 8254003,
+  contactId: 9365007,
+  accountId: 6476009,
+  adjacentReturnedId: 5739001,
+  normalisedAddress: "returned.canary.48217@example.invalid",
+  hmacInput: "  Returned.Canary.48217@Example.Invalid  ",
+  cbAccount: "cb-private-account-canary",
+  heldRailsId: 4682009,
+  heldEmail: "held.canary.4682009@example.invalid",
+  heldStripeId: "cus_held_private_canary_4682009",
+};
+function assertPrivateOutput(bytes: string) {
+  assert.equal(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i.test(bytes), false, "Email in output");
+  for (const [label, canary] of Object.entries(sourceCanaries))
+    assert.equal(bytes.includes(String(canary)), false, `Private source ${label} in output`);
+  assert.equal(bytes.includes("Sensitive Person"), false);
+  assert.equal(bytes.includes("raw-provenance-canary"), false);
+}
+const raw = process.env["RETURNED_LIFT_MYSQL_URL"];
+if (!raw) throw new Error("RETURNED_LIFT_MYSQL_URL must name a fresh disposable test schema");
+const guarded = bridgeTarget(raw, "root", "root");
+const schema = guarded.url.pathname.slice(1);
+if (!guarded.local || !/^returned_lift_[a-z0-9_]+_test$/.test(schema))
+  throw new Error("CLI physical suite refuses nonlocal or non-test schemas");
+await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fresh proof, lift, retry", async (t) => {
+  const db = await mysql.createConnection({
+    host: guarded.url.hostname,
+    port: Number(guarded.url.port),
+    user: "root",
+    timezone: "Z",
+    dateStrings: true,
+  });
+  const previous = new Map<string, string | undefined>();
+  const readerUser = `lift_reader_${Date.now()}`;
+  const errorStreams: string[] = [];
+  const operatorResults: string[] = [];
+  const runReturnedPayerLift = async (argv: string[]) => {
+    const result = await invokeOperator(argv);
+    operatorResults.push(canonicalBridge(result));
+    return result;
+  };
+  const rejectedErrors: { label: string; message: string; stack: string }[] = [];
+  const streamInventory: string[] = [];
+  const captureRejected = (label: string, error: unknown) => {
+    assert.ok(error instanceof Error);
+    rejectedErrors.push({ label, message: error.message, stack: error.stack ?? "" });
+  };
+  const rejectExpected = async (
+    label: string,
+    action: Promise<unknown>,
+    matcher?: RegExp | ((error: unknown) => boolean),
+  ) => {
+    await assert.rejects(action, (error: unknown) => {
+      captureRejected(label, error);
+      if (matcher instanceof RegExp) {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, matcher);
+      } else if (matcher) return matcher(error);
+      return true;
+    });
+  };
+  try {
+    await db.execute(`CREATE DATABASE \`${schema}\``);
+    await db.changeUser({ database: schema });
+    await sequenceBridge(FIXTURE_DDL, (ddl) => db.execute(ddl));
+    const ddl = await readFile(new URL("./sql/returned-payer-lift.sql", import.meta.url), "utf8");
+    await db.execute(ddl.slice(ddl.indexOf("CREATE TABLE egghead_ErasureSuppressionAudit")));
+    const f = await fixture({ ...sourceCanaries, email: sourceCanaries.normalisedAddress });
+    const binding = f.rows.optouts[0];
+    assert.ok(binding);
+    binding.email = sourceCanaries.hmacInput;
+    await db.execute("INSERT INTO egghead_User (id,email,fields) VALUES (?,?,?)", [
+      sourceCanaries.cbAccount,
+      sourceCanaries.normalisedAddress,
+      JSON.stringify({ legacyRailsUserId: String(sourceCanaries.returnedId) }),
+    ]);
+    await db.execute(
+      "INSERT INTO egghead_ErasureSuppression (hmac,source,createdAt) VALUES (?,?,'2026-01-01')",
+      [f.hash, "Sensitive Person payer@example.invalid raw-provenance-canary"],
+    );
+    const captured = await capture(f.rows, f.hash);
+    const inputDir = join(captured.fixturePaths.data, "..");
+    const dir = join(inputDir, "operator-output");
+    await mkdir(dir, { mode: 0o700 });
+    const candidatePath = join(dir, "operator-candidates.json");
+    const proofPath = join(inputDir, "operator-proof.json");
+    const planPath = join(dir, "operator-plan.json");
+    const heldPath = join(dir, "operator-held.json");
+    const reader = join(inputDir, "source-reader.cjs");
+    await writeFile(proofPath, captured.stdout, { mode: 0o600 });
+    const runner = fileURLToPath(
+      new URL("./fixtures/erasure-cb/returned-proof-runner.rb", import.meta.url),
+    );
+    const source = fileURLToPath(new URL("./rails-returned-payer-proof.rb", import.meta.url));
+    await writeFile(
+      reader,
+      `#!/usr/bin/env node\nconst {spawnSync}=require('node:child_process');\nif(process.env.RETURNED_LIFT_DATABASE_URL){process.stderr.write('target capability leaked');process.exit(1)}\nconst r=spawnSync(${JSON.stringify(process.env["RUBY_BIN"] ?? "ruby")},${JSON.stringify([runner, source])},{env:process.env,encoding:'utf8'});process.stdout.write(r.stdout||'');process.stderr.write(r.stderr||'');process.exit(r.status??1);\n`,
+      { mode: 0o700 },
+    );
+    const env = {
+      RETURNED_LIFT_DATABASE_URL: raw,
+      RETURNED_LIFT_READER_USERNAME: "root",
+      RETURNED_LIFT_WRITER_USERNAME: "root",
+      EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "synthetic-returned-proof-key",
+      ERASURE_SUPPRESSION_HMAC_KEY: "synthetic-returned-proof-key",
+      RETURNED_PROOF_FIXTURE: captured.fixturePaths.data,
+      RETURNED_PROOF_TRACE: captured.fixturePaths.trace,
+      RETURNED_LIFT_CANDIDATES_FILE: candidatePath,
+    };
+    for (const [name, value] of Object.entries(env)) {
+      previous.set(name, process.env[name]);
+      process.env[name] = value;
+    }
+    await db.query(`CREATE USER '${readerUser}'@'%' IDENTIFIED BY 'synthetic'`);
+    await db.query(`GRANT SELECT ON \`${schema}\`.* TO '${readerUser}'@'%'`);
+    const readEnv = {
+      RETURNED_LIFT_DATABASE_URL: `mysql://${readerUser}:synthetic@127.0.0.1:${guarded.url.port}/${schema}`,
+      RETURNED_LIFT_READER_USERNAME: readerUser,
+    };
+    const hashes = join(inputDir, "confirmed-hashes.txt");
+    await writeFile(hashes, `${f.hash}\n`, { mode: 0o600 });
+    const checkProcess = async (
+      path: string,
+      expected: number,
+      override: Record<string, string> = {},
+    ) => {
+      const ledgerBeforeCheck = canonicalBridge(
+        await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac"),
+      );
+      const auditBeforeCheck = canonicalBridge(
+        await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppressionAudit ORDER BY id"),
+      );
+      let status = 0;
+      let stdout = "";
+      let stderr = "";
+      try {
+        const result = await promisify(execFile)(
+          "pnpm",
+          ["--silent", "erasure:lift-check", "--hashes", path],
+          { env: { ...process.env, ...readEnv, ...override } },
+        );
+        stdout = result.stdout;
+        stderr = result.stderr;
+      } catch (error) {
+        captureRejected(
+          `lift-check-${expected === 2 ? "active" : override["RETURNED_LIFT_DATABASE_URL"] ? "db-error" : "parse-error"}`,
+          error,
+        );
+        assert.ok(error instanceof Error);
+        const code: unknown = Reflect.get(error, "code");
+        assert.equal(typeof code, "number");
+        status = Number(code);
+        stdout = String(Reflect.get(error, "stdout"));
+        stderr = String(Reflect.get(error, "stderr"));
+      }
+      streamInventory.push(
+        `lift-check-${expected === 0 ? "clear" : expected === 2 ? "active" : override["RETURNED_LIFT_DATABASE_URL"] ? "db-error" : "parse-error"}:stdout`,
+        `lift-check-${expected === 0 ? "clear" : expected === 2 ? "active" : override["RETURNED_LIFT_DATABASE_URL"] ? "db-error" : "parse-error"}:stderr`,
+      );
+      errorStreams.push(stdout, stderr);
+      assert.equal(status, expected);
+      assert.equal(
+        canonicalBridge(
+          await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac"),
+        ),
+        ledgerBeforeCheck,
+      );
+      assert.equal(
+        canonicalBridge(
+          await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppressionAudit ORDER BY id"),
+        ),
+        auditBeforeCheck,
+      );
+      if (expected === 1) {
+        assert.equal(stdout, "");
+        assert.equal(stderr.includes("RETURNED_LIFT_FAILED"), true);
+      } else
+        assert.deepEqual(JSON.parse(stdout), {
+          command: "lift-check",
+          dryRun: true,
+          checked: 1,
+          present: 1,
+          activeLifts: expected === 2 ? 1 : 0,
+          missing: 0,
+          nextCommand: expected === 2 ? "pnpm erasure:rearm" : null,
+        });
+    };
+    await t.test(
+      "lift-check exit 0 and DB/parse exit 1 use SELECT-only credentials and never write",
+      async () => {
+        const before = canonicalBridge(
+          await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac"),
+        );
+        await checkProcess(hashes, 0);
+        await checkProcess(hashes, 1, {
+          RETURNED_LIFT_DATABASE_URL: `${readEnv.RETURNED_LIFT_DATABASE_URL}_missing`,
+        });
+        const malformed = join(inputDir, "malformed-hashes.txt");
+        await writeFile(malformed, "Sensitive Person payer@example.invalid\n", { mode: 0o600 });
+        await checkProcess(malformed, 1);
+        const readonly = await mysql.createConnection({
+          host: "127.0.0.1",
+          port: Number(guarded.url.port),
+          user: readerUser,
+          password: "synthetic",
+          database: schema,
+        });
+        try {
+          await rejectExpected(
+            "readonly-write-denied",
+            readonly.execute("UPDATE egghead_ErasureSuppression SET liftedAt=NULL"),
+          );
+        } finally {
+          await readonly.end();
+        }
+        assert.equal(
+          canonicalBridge(
+            await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac"),
+          ),
+          before,
+        );
+        assert.equal(
+          (await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppressionAudit")).length,
+          0,
+        );
+      },
+    );
+    await t.test(
+      "non-empty held CLI output uses only HMAC and an opaque CB reference",
+      async () => {
+        const heldHash = await suppressionHmac(
+          sourceCanaries.heldEmail,
+          env.EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY,
+        );
+        const proof = parseReturnedProof(captured.stdout);
+        const first = proof.subjects[0];
+        const live = first?.liveUsers[0];
+        assert.ok(first && live);
+        const mixedProofPath = join(inputDir, "mixed-held-proof.json");
+        const mixedHeldPath = join(dir, "nonempty-held.json");
+        const receiptPath = join(dir, "nonempty-held-receipt.json");
+        await db.execute("INSERT INTO egghead_User (id,email,fields) VALUES (?,?,?)", [
+          "cb-held-opaque-ref",
+          sourceCanaries.heldEmail,
+          JSON.stringify({
+            legacyRailsUserId: String(sourceCanaries.heldRailsId),
+            stripeCustomerId: sourceCanaries.heldStripeId,
+          }),
+        ]);
+        await db.execute("INSERT INTO egghead_ErasureSuppression (hmac,source) VALUES (?,?)", [
+          heldHash,
+          "synthetic-held",
+        ]);
+        await writeFile(
+          mixedProofPath,
+          `${canonicalBridge({
+            ...proof,
+            subjects: [
+              ...proof.subjects,
+              {
+                ...first,
+                hmac: heldHash,
+                liveUsers: [
+                  {
+                    ...live,
+                    railsUserId: String(sourceCanaries.heldRailsId),
+                    identityHmac: heldHash,
+                  },
+                ],
+                bindings: [],
+              },
+            ],
+          })}\n`,
+          { mode: 0o600 },
+        );
+        try {
+          const { stdout, stderr } = await promisify(execFile)(
+            "pnpm",
+            [
+              "--silent",
+              "returned:lift",
+              "--proof",
+              mixedProofPath,
+              "--plan",
+              planPath,
+              "--held",
+              mixedHeldPath,
+            ],
+            { env: process.env },
+          );
+          streamInventory.push("nonempty-held:stdout", "nonempty-held:stderr");
+          errorStreams.push(stdout, stderr);
+          assertPrivateOutput(stdout);
+          assertPrivateOutput(stderr);
+          await writeFile(receiptPath, stdout, { mode: 0o600 });
+          const heldBytes = await readFile(mixedHeldPath, "utf8");
+          assertPrivateOutput(heldBytes);
+          assert.deepEqual(JSON.parse(heldBytes), [
+            {
+              hmac: heldHash,
+              userId: "cb-held-opaque-ref",
+              paid: first.paid,
+              kind: "unproven",
+              reason: "missing_owner_link",
+            },
+          ]);
+          const result: unknown = JSON.parse(stdout);
+          assert.ok(typeof result === "object" && result !== null);
+          assert.deepEqual(Reflect.get(result, "currentPayers"), {
+            listed: 2,
+            planned: 1,
+            held: 1,
+            alreadyLifted: 0,
+          });
+          operatorResults.push(canonicalBridge(result));
+          assert.equal(
+            parseLiftPlan(
+              await readFile(planPath, "utf8"),
+              bridgeHash(await readFile(planPath, "utf8")),
+            ).ops.length,
+            1,
+          );
+        } finally {
+          // Only this subtest's approved plan is removed; subsequent workflow creates its own.
+          await unlink(planPath);
+          await db.execute("DELETE FROM egghead_User WHERE id=?", ["cb-held-opaque-ref"]);
+          await db.execute("DELETE FROM egghead_ErasureSuppression WHERE hmac=?", [heldHash]);
+        }
+      },
+    );
+    await runReturnedPayerLift(["--command", "candidates", "--candidates", candidatePath]);
+    const report = await runReturnedPayerLift([
+      "--proof",
+      proofPath,
+      "--plan",
+      planPath,
+      "--held",
+      heldPath,
+    ]);
+    assert.equal("currentPayers" in report && report.currentPayers?.planned, 1);
+    const hash = bridgeHash(await readFile(planPath, "utf8"));
+    const base = ["--command", "apply", "--plan", planPath, "--hash", hash];
+    await t.test(
+      "every reachable dispatcher refusal is captured without changing ledger or audit",
+      async () => {
+        const state = () =>
+          Promise.all([
+            bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac"),
+            bridgeRows(db, "SELECT * FROM egghead_ErasureSuppressionAudit ORDER BY id"),
+          ]).then(canonicalBridge);
+        const before = await state();
+        const empty = join(inputDir, "empty-hashes.txt");
+        await writeFile(empty, "", { mode: 0o600 });
+        const driftPath = join(inputDir, "drift-input-plan.json");
+        const driftText = `${canonicalBridge({ ...parseLiftPlan(await readFile(planPath, "utf8"), hash), target: "f".repeat(64) })}\n`;
+        await writeFile(driftPath, driftText, { mode: 0o600 });
+        const diagnosticReader = join(inputDir, "diagnostic-reader.cjs");
+        const failedReader = join(inputDir, "failed-reader.cjs");
+        await writeFile(
+          diagnosticReader,
+          "#!/usr/bin/env node\nprocess.stderr.write('unexpected diagnostic');\n",
+          { mode: 0o700 },
+        );
+        await writeFile(
+          failedReader,
+          `#!/usr/bin/env node\nprocess.stderr.write(${JSON.stringify(sourceCanaries.normalisedAddress)}); process.exit(1);\n`,
+          { mode: 0o700 },
+        );
+        const planning = ["--proof", proofPath, "--plan", planPath, "--held", heldPath];
+        const cases: { label: string; argv: string[]; missing?: string; match: RegExp }[] = [
+          {
+            label: "nonregular-proof",
+            argv: ["--proof", inputDir, "--plan", planPath, "--held", heldPath],
+            match: /private regular file/,
+          },
+          { label: "unknown-command", argv: ["--command", "unknown"], match: /Invalid/ },
+          { label: "unknown-option", argv: ["--unknown"], match: /Unknown option/ },
+          {
+            label: "apply-nonwrite-command",
+            argv: ["--command", "candidates", "--apply"],
+            match: /write command/,
+          },
+          ...[
+            "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY",
+            "RETURNED_LIFT_DATABASE_URL",
+            "RETURNED_LIFT_READER_USERNAME",
+            "RETURNED_LIFT_WRITER_USERNAME",
+          ].map((name) => ({
+            label: `missing-env-${name}`,
+            argv: planning,
+            missing: name,
+            match: /required input/,
+          })),
+          {
+            label: "missing-apply-plan",
+            argv: ["--command", "apply", "--hash", hash],
+            match: /required input/,
+          },
+          {
+            label: "missing-apply-hash",
+            argv: ["--command", "apply", "--plan", planPath],
+            match: /required input/,
+          },
+          {
+            label: "missing-plan-proof",
+            argv: ["--plan", planPath, "--held", heldPath],
+            match: /required input/,
+          },
+          {
+            label: "missing-plan-output",
+            argv: ["--proof", proofPath, "--held", heldPath],
+            match: /required input/,
+          },
+          {
+            label: "missing-held-output",
+            argv: ["--proof", proofPath, "--plan", planPath],
+            match: /required input/,
+          },
+          {
+            label: "missing-candidates-output",
+            argv: ["--command", "candidates"],
+            match: /required input/,
+          },
+          {
+            label: "empty-lift-check",
+            argv: ["--command", "lift-check", "--hashes", empty],
+            match: /Empty lift check/,
+          },
+          {
+            label: "target-drift",
+            argv: ["--command", "apply", "--plan", driftPath, "--hash", bridgeHash(driftText)],
+            match: /target drift/,
+          },
+          {
+            label: "relative-proof-reader",
+            argv: [
+              ...base,
+              "--apply",
+              "--proof-reader",
+              "relative.cjs",
+              "--receipt",
+              join(dir, "relative-refused.json"),
+            ],
+            match: /absolute path/,
+          },
+          {
+            label: "proof-reader-diagnostics",
+            argv: [
+              ...base,
+              "--apply",
+              "--proof-reader",
+              diagnosticReader,
+              "--receipt",
+              join(dir, "diagnostics-refused.json"),
+            ],
+            match: /unexpected diagnostics/,
+          },
+          {
+            label: "proof-reader-failure",
+            argv: [
+              ...base,
+              "--apply",
+              "--proof-reader",
+              failedReader,
+              "--receipt",
+              join(dir, "source-failure-refused.json"),
+            ],
+            match: /proof reader unavailable/,
+          },
+        ];
+        await sequenceBridge(cases, async (entry) => {
+          const previousValue = entry.missing ? process.env[entry.missing] : undefined;
+          if (entry.missing) delete process.env[entry.missing];
+          try {
+            await rejectExpected(entry.label, runReturnedPayerLift(entry.argv), entry.match);
+          } finally {
+            if (entry.missing) {
+              if (previousValue === undefined) delete process.env[entry.missing];
+              else process.env[entry.missing] = previousValue;
+            }
+          }
+          assert.equal(await state(), before);
+        });
+      },
+    );
+    await t.test(
+      "dry run and bad hash cannot lift; missing receipt refuses before writes",
+      async () => {
+        assert.equal((await runReturnedPayerLift(base)).dryRun, true);
+        await rejectExpected(
+          "bad-hash-preflight",
+          runReturnedPayerLift([...base, "--hash", "f".repeat(64), "--apply"]),
+        );
+        await rejectExpected(
+          "missing-receipt",
+          runReturnedPayerLift([...base, "--apply", "--proof-reader", reader]),
+        );
+        assert.equal(
+          (await bridgeRows(db, "SELECT liftedAt FROM egghead_ErasureSuppression"))[0]?.[
+            "liftedAt"
+          ],
+          null,
+        );
+        assert.equal(
+          (await bridgeRows(db, "SELECT id FROM egghead_ErasureSuppressionAudit")).length,
+          0,
+        );
+      },
+    );
+    await t.test(
+      "bad hash is the sole invalid field of a complete writer invocation and changes no ledger or audit row",
+      async () => {
+        const before = canonicalBridge(
+          await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac"),
+        );
+        const audits = canonicalBridge(
+          await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppressionAudit ORDER BY id"),
+        );
+        await rejectExpected(
+          "bad-hash-complete-writer",
+          runReturnedPayerLift([
+            ...base.map((value) => (value === hash ? "f".repeat(64) : value)),
+            "--apply",
+            "--proof-reader",
+            reader,
+            "--receipt",
+            join(dir, "bad-hash-receipt.json"),
+          ]),
+          /hash mismatch/,
+        );
+        assert.equal(
+          canonicalBridge(
+            await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac"),
+          ),
+          before,
+        );
+        assert.equal(
+          canonicalBridge(
+            await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppressionAudit ORDER BY id"),
+          ),
+          audits,
+        );
+      },
+    );
+    await t.test("world-readable proof and overwriting custody files refuse", async () => {
+      await chmod(proofPath, 0o644);
+      await rejectExpected(
+        "world-readable-proof",
+        runReturnedPayerLift([
+          "--proof",
+          proofPath,
+          "--plan",
+          join(dir, "bad-plan.json"),
+          "--held",
+          join(dir, "bad-held.json"),
+        ]),
+      );
+      await chmod(proofPath, 0o600);
+      await rejectExpected(
+        "overwrite-plan",
+        runReturnedPayerLift(["--proof", proofPath, "--plan", planPath, "--held", heldPath]),
+      );
+    });
+    await t.test(
+      "genuinely fresh source child lifts once; repeat returns an audited no-op",
+      async () => {
+        const first = await runReturnedPayerLift([
+          ...base,
+          "--apply",
+          "--proof-reader",
+          reader,
+          "--receipt",
+          join(dir, "applied.json"),
+        ]);
+        assert.equal("lifted" in first && first.lifted, 1);
+        assert.equal(
+          (await bridgeRows(db, "SELECT id FROM egghead_ErasureSuppressionAudit")).length,
+          1,
+        );
+        const second = await runReturnedPayerLift([
+          ...base,
+          "--apply",
+          "--proof-reader",
+          reader,
+          "--receipt",
+          join(dir, "repeated.json"),
+        ]);
+        assert.equal("alreadyApplied" in second && second.alreadyApplied, 1);
+        assert.equal(
+          (await bridgeRows(db, "SELECT hmac FROM egghead_ErasureSuppression")).length,
+          1,
+        );
+        assert.equal((await bridgeRows(db, "SELECT id FROM egghead_Entitlement")).length, 0);
+        assert.equal((await bridgeRows(db, "SELECT id FROM egghead_User")).length, 1);
+        assert.equal(JSON.stringify(first).includes(f.hash), false);
+        assert.equal(JSON.stringify(first).includes("payer@example.invalid"), false);
+      },
+    );
+    await t.test(
+      "historical replay preserves lifted and non-lifted metadata; explicit approved event re-arms it",
+      async (history) => {
+        const adjacent = "b".repeat(64);
+        await db.execute(
+          "INSERT INTO egghead_ErasureSuppression (hmac,source,createdAt,liftedSource,railsReturnedAt,railsReturnedUserId,reErasedAt,selfSignInNonce) VALUES (?,?,'2026-01-01',?,'2026-02-01',?,'2026-03-01','synthetic-kept-nonce')",
+          [
+            adjacent,
+            "Sensitive Person",
+            "Sensitive Person payer@example.invalid",
+            String(sourceCanaries.adjacentReturnedId),
+          ],
+        );
+        const before = await bridgeRows(
+          db,
+          "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac",
+        );
+        await db.beginTransaction();
+        assert.deepEqual(await appendSuppressionHashes(db, [f.hash, adjacent]), {
+          verified: 2,
+          liftedInReplay: 1,
+        });
+        await db.commit();
+        assert.deepEqual(
+          await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac"),
+          before,
+        );
+        await checkProcess(hashes, 2);
+        const checked = await runReturnedPayerLift(["--command", "lift-check", "--hashes", hashes]);
+        assert.equal("activeLifts" in checked && checked.activeLifts, 1);
+        await rejectExpected(
+          "node-active-exit-2",
+          promisify(execFile)(process.execPath, [
+            "--import",
+            "tsx",
+            fileURLToPath(new URL("./returned-payer-lift.ts", import.meta.url)),
+            "--command",
+            "lift-check",
+            "--hashes",
+            hashes,
+          ]),
+          (error: unknown) => {
+            assert.ok(error instanceof Error);
+            assert.equal(Reflect.get(error, "code"), 2);
+            const stdout: unknown = Reflect.get(error, "stdout");
+            assert.equal(typeof stdout, "string");
+            streamInventory.push("node-active:stdout", "node-active:stderr");
+            errorStreams.push(String(stdout), String(Reflect.get(error, "stderr")));
+            assert.equal(String(stdout).includes(f.hash), false);
+            assert.equal(String(stdout).includes("pnpm erasure:rearm"), true);
+            return true;
+          },
+        );
+        const authority = join(inputDir, "custody-event.json");
+        const authorityBytes = `${canonicalBridge({ format: "egghead-custody-erasure-receipt/v1", approvalRef: "synthetic-approved-erase", confirmed: true, confirmedAt: new Date().toISOString(), target: guarded.hash, hmacs: [f.hash] })}\n`;
+        await writeFile(authority, authorityBytes, { mode: 0o600 });
+        const rearmPlan = join(dir, "confirmed-plan.json");
+        const sourceArgs = [
+          "--command",
+          "rearm",
+          "--authority",
+          authority,
+          "--authority-hash",
+          bridgeHash(authorityBytes),
+        ];
+        await runReturnedPayerLift([...sourceArgs, "--hashes", hashes, "--plan", rearmPlan]);
+        const approvedHash = bridgeHash(await readFile(rearmPlan, "utf8"));
+        await history.test(
+          "re-arm event and authority drift refusals are scanned and write nothing",
+          async () => {
+            const ledger = canonicalBridge(
+              await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac"),
+            );
+            const audits = canonicalBridge(
+              await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppressionAudit ORDER BY id"),
+            );
+            const earlyPath = join(inputDir, "early-authority.json");
+            const earlyBytes = `${canonicalBridge({ format: "egghead-custody-erasure-receipt/v1", approvalRef: "synthetic-early-erase", confirmed: true, confirmedAt: "2026-01-01T00:00:00.000Z", target: guarded.hash, hmacs: [f.hash] })}\n`;
+            await writeFile(earlyPath, earlyBytes, { mode: 0o600 });
+            await rejectExpected(
+              "rearm-before-active-lift",
+              runReturnedPayerLift([
+                "--command",
+                "rearm",
+                "--hashes",
+                hashes,
+                "--authority",
+                earlyPath,
+                "--authority-hash",
+                bridgeHash(earlyBytes),
+                "--plan",
+                rearmPlan,
+              ]),
+              /strictly after the active lift/,
+            );
+            const driftPath = join(inputDir, "drift-authority.json");
+            const driftBytes = authorityBytes.replace(
+              "synthetic-approved-erase",
+              "synthetic-different-approval",
+            );
+            await writeFile(driftPath, driftBytes, { mode: 0o600 });
+            await rejectExpected(
+              "rearm-authority-drift",
+              runReturnedPayerLift([
+                "--command",
+                "rearm",
+                "--authority",
+                driftPath,
+                "--authority-hash",
+                bridgeHash(driftBytes),
+                "--plan",
+                rearmPlan,
+                "--hash",
+                approvedHash,
+                "--apply",
+                "--receipt",
+                join(dir, "authority-drift-refused.json"),
+              ]),
+              /scope or source drift/,
+            );
+            assert.equal(
+              canonicalBridge(
+                await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac"),
+              ),
+              ledger,
+            );
+            assert.equal(
+              canonicalBridge(
+                await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppressionAudit ORDER BY id"),
+              ),
+              audits,
+            );
+          },
+        );
+        await history.test(
+          "confirmed re-erasure audit failure rolls back all row and allowance changes",
+          async () => {
+            const priorLedger = canonicalBridge(
+              await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac"),
+            );
+            const auditBefore = canonicalBridge(
+              await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppressionAudit ORDER BY id"),
+            );
+            await db.query(
+              "CREATE TRIGGER confirmed_audit_refusal BEFORE INSERT ON egghead_ErasureSuppressionAudit FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='synthetic audit failure'",
+            );
+            try {
+              await rejectExpected(
+                "confirmed-rearm-audit-failure",
+                runReturnedPayerLift([
+                  ...sourceArgs,
+                  "--plan",
+                  rearmPlan,
+                  "--hash",
+                  approvedHash,
+                  "--apply",
+                  "--receipt",
+                  join(dir, "failed-rearm-receipt.json"),
+                ]),
+                /synthetic audit failure/,
+              );
+              assert.equal(
+                canonicalBridge(
+                  await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppression ORDER BY hmac"),
+                ),
+                priorLedger,
+              );
+              assert.equal(
+                canonicalBridge(
+                  await bridgeRows(db, "SELECT * FROM egghead_ErasureSuppressionAudit ORDER BY id"),
+                ),
+                auditBefore,
+              );
+            } finally {
+              await db.query("DROP TRIGGER confirmed_audit_refusal");
+            }
+          },
+        );
+        const rearmed = await runReturnedPayerLift([
+          ...sourceArgs,
+          "--plan",
+          rearmPlan,
+          "--hash",
+          approvedHash,
+          "--apply",
+          "--receipt",
+          join(dir, "rearmed.json"),
+        ]);
+        assert.equal("rearmed" in rearmed && rearmed.rearmed, 1);
+        const cleared = await runReturnedPayerLift(["--command", "lift-check", "--hashes", hashes]);
+        assert.equal("activeLifts" in cleared && cleared.activeLifts, 0);
+        const repeated = await runReturnedPayerLift([
+          ...sourceArgs,
+          "--plan",
+          rearmPlan,
+          "--hash",
+          approvedHash,
+          "--apply",
+          "--receipt",
+          join(dir, "rearmed-repeat.json"),
+        ]);
+        assert.equal("alreadyArmed" in repeated && repeated.alreadyArmed, 1);
+        assert.equal(
+          (await bridgeRows(db, "SELECT id FROM egghead_ErasureSuppressionAudit")).length,
+          2,
+        );
+        await rejectExpected(
+          "old-return-after-rearm",
+          runReturnedPayerLift([
+            ...base,
+            "--apply",
+            "--proof-reader",
+            reader,
+            "--receipt",
+            join(dir, "old-return-refused.json"),
+          ]),
+        );
+      },
+    );
+    await t.test(
+      "all artifacts, subprocess streams and expected rejection messages/stacks exclude names, addresses and provenance",
+      async () => {
+        const outputPaths = (await readdir(dir)).map((name) => join(dir, name));
+        const excluded = outputPaths.filter((path) => path === planPath);
+        assert.deepEqual(excluded, [planPath]);
+        const paths = outputPaths.filter((path) => path !== planPath);
+        assert.ok(!paths.includes(planPath));
+        // The exclusion is an exact custody path, never a name pattern or fixture exemption.
+        const approvedPlan = await readFile(planPath, "utf8");
+        assert.ok(approvedPlan.includes(String(sourceCanaries.returnedId)));
+        assert.throws(() => assertPrivateOutput(approvedPlan), /Private source/);
+        for (const canary of Object.values(sourceCanaries))
+          assert.throws(() => assertPrivateOutput(String(canary)), /in output/);
+        assert.ok(paths.includes(heldPath));
+        assert.ok(paths.includes(join(dir, "applied.json")));
+        assert.ok(paths.includes(join(dir, "rearmed.json")));
+        const contents = await Promise.all(paths.map((path) => readFile(path, "utf8")));
+        const expectedLabels = [
+          "nonregular-proof",
+          "unknown-command",
+          "unknown-option",
+          "apply-nonwrite-command",
+          ...[
+            "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY",
+            "RETURNED_LIFT_DATABASE_URL",
+            "RETURNED_LIFT_READER_USERNAME",
+            "RETURNED_LIFT_WRITER_USERNAME",
+          ].map((name) => `missing-env-${name}`),
+          "missing-apply-plan",
+          "missing-apply-hash",
+          "missing-plan-proof",
+          "missing-plan-output",
+          "missing-held-output",
+          "missing-candidates-output",
+          "empty-lift-check",
+          "target-drift",
+          "relative-proof-reader",
+          "proof-reader-diagnostics",
+          "proof-reader-failure",
+          "rearm-before-active-lift",
+          "rearm-authority-drift",
+          "readonly-write-denied",
+          "bad-hash-preflight",
+          "missing-receipt",
+          "bad-hash-complete-writer",
+          "world-readable-proof",
+          "overwrite-plan",
+          "node-active-exit-2",
+          "confirmed-rearm-audit-failure",
+          "old-return-after-rearm",
+          "lift-check-db-error",
+          "lift-check-parse-error",
+          "lift-check-active",
+        ];
+        assert.deepEqual(
+          rejectedErrors.map((error) => error.label).toSorted(),
+          expectedLabels.toSorted(),
+        );
+        assert.ok(
+          rejectedErrors.every((error) => error.message.length > 0 && error.stack.length > 0),
+        );
+        const inventory = {
+          artifacts: paths.map((path) => basename(path)).toSorted(),
+          excludedInputCustody: [basename(planPath)],
+          forbiddenSourceLabels: Object.keys(sourceCanaries),
+          streams: streamInventory.toSorted(),
+          rejections: expectedLabels.toSorted(),
+          scannedErrorFields: ["message", "stack"],
+          inProcessResults: operatorResults.length,
+        };
+        const inventoryBytes = `${canonicalBridge(inventory)}\n`;
+        for (const bytes of [
+          ...contents,
+          ...errorStreams,
+          ...operatorResults,
+          ...rejectedErrors.flatMap((error) => [error.message, error.stack]),
+          inventoryBytes,
+        ]) {
+          assertPrivateOutput(bytes);
+        }
+        const inventoryPath = process.env["RETURNED_LIFT_PRIVACY_INVENTORY_PATH"];
+        if (inventoryPath)
+          await writeFile(inventoryPath, inventoryBytes, { mode: 0o600, flag: "wx" });
+      },
+    );
+  } finally {
+    await db.query(`DROP USER IF EXISTS '${readerUser}'@'%'`);
+    for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await db.end();
+  }
+});

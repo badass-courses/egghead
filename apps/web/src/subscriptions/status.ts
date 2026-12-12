@@ -1,4 +1,5 @@
 import { and, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
+import { readAccessEntitlementsForUser } from "../access/evaluate";
 import { getCourseBuilderAdapter, getEggheadDatabase } from "../db/adapter";
 import { entitlements, merchantCustomer, merchantSubscription, subscription } from "../db/schema";
 import {
@@ -7,6 +8,71 @@ import {
   STRIPE_SUBSCRIPTION_SOURCE,
 } from "./access";
 import { isTeamSubscription, teamSubscriptionFieldsSchema } from "./team-contracts";
+import { IMPORTED_GRANT_SOURCE } from "./grants/policy";
+
+/** Imported members can already play lessons without a native billing row.
+ * Use the lesson reader's expiry, deletion and team rules for both entry points.
+ */
+export async function hasImportedSubscriptionAccess(userId: string) {
+  const rows = await readAccessEntitlementsForUser(userId);
+  return rows.some(
+    (row) =>
+      row.entitlementType === EGGHEAD_SUBSCRIPTION_ENTITLEMENT &&
+      row.sourceType === IMPORTED_GRANT_SOURCE,
+  );
+}
+
+/** A paid checkout is ready only when this subscription has granted this buyer a seat. */
+export function hasCheckoutSeat(
+  userId: string,
+  subscriptionId: string,
+  stripeSubscriptionId: string,
+) {
+  return checkoutSeatExists(userId, stripeSubscriptionId, { subscriptionId });
+}
+
+/** A failed run may have committed access before receiving the local row id. */
+export function hasCheckoutSeatForCustomer(
+  userId: string,
+  stripeCustomerId: string,
+  stripeSubscriptionId: string,
+) {
+  return checkoutSeatExists(userId, stripeSubscriptionId, { stripeCustomerId });
+}
+
+async function checkoutSeatExists(
+  userId: string,
+  stripeSubscriptionId: string,
+  identity: { subscriptionId: string } | { stripeCustomerId: string },
+) {
+  const [row] = await getEggheadDatabase()
+    .select({ id: entitlements.id })
+    .from(entitlements)
+    .innerJoin(subscription, eq(subscription.id, entitlements.sourceId))
+    .innerJoin(
+      merchantSubscription,
+      eq(merchantSubscription.id, subscription.merchantSubscriptionId),
+    )
+    .innerJoin(merchantCustomer, eq(merchantCustomer.id, merchantSubscription.merchantCustomerId))
+    .where(
+      and(
+        eq(merchantSubscription.identifier, stripeSubscriptionId),
+        eq(entitlements.userId, userId),
+        "subscriptionId" in identity
+          ? eq(entitlements.sourceId, identity.subscriptionId)
+          : and(
+              eq(merchantCustomer.identifier, identity.stripeCustomerId),
+              eq(merchantCustomer.userId, userId),
+            ),
+        eq(entitlements.sourceType, STRIPE_SUBSCRIPTION_SOURCE),
+        eq(entitlements.entitlementType, EGGHEAD_SUBSCRIPTION_ENTITLEMENT),
+        isNull(entitlements.deletedAt),
+        or(isNull(entitlements.expiresAt), gt(entitlements.expiresAt, sql`CURRENT_TIMESTAMP(3)`)),
+      ),
+    )
+    .limit(1);
+  return Boolean(row);
+}
 
 /**
  * The subscription whose billing this user manages. A current row (active,

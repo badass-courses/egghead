@@ -5,7 +5,7 @@ import { transcriptProvider } from '@/coursebuilder/transcript-provider'
 import { courseBuilderAdapter } from '@/db'
 import { env } from '@/env.mjs'
 import { inngest } from '@/inngest/inngest.server'
-import { authOptions, getServerAuthSession } from '@/server/auth'
+import { getSdkAuthConfig, getServerAuthSession } from '@/server/auth'
 
 import { userSchema } from '@coursebuilder/core/schemas'
 import NextCourseBuilder, {
@@ -29,7 +29,7 @@ export const courseBuilderConfig: NextCourseBuilderConfig = {
 
 		return userSchema.parse(session.user)
 	},
-	authConfig: authOptions,
+	authConfig: getSdkAuthConfig(),
 }
 
 export const {

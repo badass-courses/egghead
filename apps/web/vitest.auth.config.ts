@@ -2,8 +2,7 @@ import { createRequire } from "node:module";
 import { defineConfig } from "vitest/config";
 
 // Stripe is the published commerce SDK's dependency, not a new app dependency.
-const require = createRequire(import.meta.url);
-const sdkRequire = createRequire(require.resolve("@coursebuilder/commerce/stripe-provider"));
+const sdkRequire = createRequire(import.meta.resolve("@coursebuilder/commerce/stripe-provider"));
 
 // NextAuth's published ESM imports extensionless Next subpaths. Next resolves
 // those in production; the test runner must transform that package too so it

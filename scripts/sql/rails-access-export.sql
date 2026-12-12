@@ -174,14 +174,14 @@ pro_holders AS (
 -- Legacy subscriptions: Subscription.active (cancelled_on IS NULL and
 -- willCancelAfterPeriod = FALSE; NULL is not false, as in Rails' where(... false)).
 all_backing AS (
-  SELECT 'gift' AS source, g.id AS source_id, g.user_id,
+  SELECT 'gift' AS source, g.id AS source_id, g.user_id, g.created_at,
          g.claimed_at + (COALESCE(g.duration_months, 12) || ' months')::interval AS expires_at,
          NULL::date AS current_period_end, NULL::text AS held_reason
   FROM gifts g
   WHERE g.user_id IS NOT NULL
     AND g.claimed_at >= NOW() - (COALESCE(g.duration_months, 12) || ' months')::interval
   UNION ALL
-  SELECT 'managed_subscription', ms.id, u.id, NULL::timestamp, ls."currentPeriodEnd",
+  SELECT 'managed_subscription', ms.id, u.id, ms.created_at, NULL::timestamp, ls."currentPeriodEnd",
          CASE WHEN ls.id IS NULL THEN 'no_subscription'
               WHEN ls.cancelled_on IS NOT NULL THEN 'cancelled'
               WHEN ls."currentPeriodEnd" IS NULL THEN 'no_period_end'
@@ -192,7 +192,7 @@ all_backing AS (
   LEFT JOIN subscriptions ls ON ls.id = ms.subscription_id
   WHERE ms.is_active
   UNION ALL
-  SELECT 'legacy_subscription', ls.id, ls.user_id, NULL::timestamp, ls."currentPeriodEnd", NULL::text
+  SELECT 'legacy_subscription', ls.id, ls.user_id, ls.created_at, NULL::timestamp, ls."currentPeriodEnd", NULL::text
   FROM subscriptions ls
   WHERE ls.user_id IS NOT NULL
     AND ls.cancelled_on IS NULL
@@ -315,6 +315,7 @@ backing_lines AS (
     'source', b.source,
     'railsSourceId', b.source_id::text,
     'railsUserId', b.user_id::text,
+    'createdAt', b.created_at,
     'expiresAt', b.expires_at,
     'currentPeriodEnd', b.current_period_end,
     'heldReason', b.held_reason

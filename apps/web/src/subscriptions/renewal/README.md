@@ -169,6 +169,11 @@ no rendered recipient preview, Stripe reads, connection, journal claim or send.
 
 Inject STRIPE_SECRET_TOKEN (GET-only), RENEWAL_READER_DATABASE_URL (SELECT-only),
 and EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY. No writer credential is needed.
+The command calls `renewalReadDependencies`, not the send-capable constructor.
+Its object contains eligibility/recipient read ports, a suppression predicate and
+close; it has no sender, journal or raw database handle. Construction reads no
+writer URL, Postmark key or delivery-enable flag and requires a read-only database
+session. An old boolean-mode call to the send constructor refuses before connecting.
 The journal is explicitly **not checked**, allowing this probe before its DDL.
 Output is IDs and suffixes only, never email, name, HMAC, tokens or Stripe rows.
 Save live output privately with mode 600, not in fixtures or Brain.

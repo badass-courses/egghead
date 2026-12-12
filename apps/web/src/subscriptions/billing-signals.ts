@@ -11,6 +11,9 @@ import { z } from "zod";
 // decision this lane does not make; access follows the subscription's status.
 
 export const BILLING_SIGNAL_TYPES = [
+  "invoice.paid",
+  "invoice.payment_succeeded",
+  "customer.subscription.created",
   "invoice.payment_failed",
   "charge.refunded",
   "charge.dispute.created",
@@ -95,7 +98,17 @@ export async function resolveBillingSignal(
     type: event.type,
     objectId: event.data.object.id,
   };
-  if (event.type === "invoice.payment_failed") {
+  if (event.type === "customer.subscription.created") {
+    const subscription = z
+      .object({ id: z.string().min(1), customer: idOf })
+      .parse(event.data.object);
+    return {
+      ...base,
+      stripeCustomerId: subscription.customer,
+      stripeSubscriptionId: subscription.id,
+    };
+  }
+  if (event.type.startsWith("invoice.")) {
     const invoice = invoiceSchema.parse(event.data.object);
     const fromPayload = invoiceSubscription(invoice);
     return {

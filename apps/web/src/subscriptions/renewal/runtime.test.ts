@@ -1,0 +1,96 @@
+import { afterEach, beforeEach, expect, expectTypeOf, it, vi } from "vitest";
+import { renewalDependencies, renewalReadDependencies } from "./runtime";
+import { dryRunRenewals } from "./dry-run";
+import type { RenewalReadDeps } from "./handler";
+
+const mocks = vi.hoisted(() => {
+  const execute = vi.fn<(sql: string, values?: readonly unknown[]) => Promise<unknown>>(
+    async () => [[], []],
+  );
+  const end = vi.fn(async () => undefined);
+  const connect = vi.fn<
+    (options: unknown) => Promise<{ execute: typeof execute; end: typeof end }>
+  >(async () => ({ execute, end }));
+  return { execute, end, connect };
+});
+vi.mock("mysql2/promise", () => ({ default: { createConnection: mocks.connect } }));
+vi.mock("./stripe", () => ({ renewalStripeSubscriptions: () => async () => [] }));
+beforeEach(() => vi.clearAllMocks());
+afterEach(() => vi.unstubAllGlobals());
+const readerUrl = "mysql://reader:synthetic@127.0.0.1:3307/renewal_reader_test";
+it("dry-run dependencies expose no sender, journal, raw database or writer/provider configuration", async () => {
+  const reads: string[] = [];
+  const values: Record<string, string | undefined> = {
+    RENEWAL_READER_DATABASE_URL: readerUrl,
+    STRIPE_SECRET_TOKEN: "sk_test_synthetic_reader",
+    EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "synthetic-reader-hmac-key",
+  };
+  const env = new Proxy(values, {
+    get(target, name) {
+      if (typeof name !== "string" || !Object.hasOwn(target, name))
+        throw new Error("Non-reader configuration accessed");
+      reads.push(name);
+      return target[name];
+    },
+  });
+  const network = vi.fn(async () => {
+    throw new Error("Dry constructor must not contact a provider");
+  });
+  vi.stubGlobal("fetch", network);
+  const runtime = await renewalReadDependencies(env);
+  try {
+    expect(Object.keys(runtime).toSorted()).toEqual(["close", "deps", "suppressed"]);
+    expect(Object.keys(runtime.deps).toSorted()).toEqual([
+      "recipient",
+      "retrieveCustomer",
+      "retrieveSubscription",
+      "subscriptions",
+    ]);
+    expectTypeOf<
+      Extract<keyof RenewalReadDeps, "send" | "journal" | "db" | "execute" | "enabled" | "log">
+    >().toEqualTypeOf<never>();
+    expect(reads).toEqual([
+      "RENEWAL_READER_DATABASE_URL",
+      "STRIPE_SECRET_TOKEN",
+      "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY",
+    ]);
+    expect(mocks.connect).toHaveBeenCalledWith(expect.objectContaining({ uri: readerUrl }));
+    expect(await dryRunRenewals(runtime.deps, "2026-02-21", runtime.suppressed)).toEqual([]);
+    expect(await runtime.suppressed("reader-canary@example.invalid", 1)).toBe(false);
+    expect(mocks.execute.mock.calls[0]).toEqual(["SET SESSION TRANSACTION READ ONLY"]);
+    expect(
+      mocks.execute.mock.calls.every(([sql]) =>
+        /^(SET SESSION TRANSACTION READ ONLY|SELECT )/.test(sql),
+      ),
+    ).toBe(true);
+    expect(network).not.toHaveBeenCalled();
+  } finally {
+    await runtime.close();
+  }
+  expect(mocks.end).toHaveBeenCalledTimes(1);
+});
+it("refuses a reader session that cannot become read-only and closes it", async () => {
+  mocks.execute.mockRejectedValueOnce(new Error("Read-only session refused"));
+  await expect(
+    renewalReadDependencies({
+      RENEWAL_READER_DATABASE_URL: readerUrl,
+      STRIPE_SECRET_TOKEN: "sk_test_synthetic_reader",
+    }),
+  ).rejects.toThrow("Read-only session refused");
+  expect(mocks.end).toHaveBeenCalledTimes(1);
+});
+it("does not fall back to writer configuration when reader configuration is missing", async () => {
+  await expect(
+    renewalReadDependencies({
+      RENEWAL_DATABASE_URL: "must-not-use-writer",
+      POSTMARK_API_KEY: "must-not-use-provider",
+      STRIPE_SECRET_TOKEN: "sk_test_synthetic_reader",
+    }),
+  ).rejects.toThrow("Renewal read configuration missing");
+  expect(mocks.connect).not.toHaveBeenCalled();
+});
+it("obsolete boolean invocations refuse before obtaining any writer capability", async () => {
+  const legacy: unknown = Reflect.apply(renewalDependencies, undefined, [{}, true]);
+  await expect(legacy).rejects.toThrow("Use the read-only renewal constructor");
+  expect(mocks.connect).not.toHaveBeenCalled();
+});

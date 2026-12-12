@@ -8,11 +8,10 @@ import { AUTH_QUERY_FINGERPRINTS } from "../db/auth-query-fingerprints";
 // Never consult the content pool or cache an absence across requests.
 export function createLoginOnlySuppressionCheck(client: Pick<AuthSqlPool, "query">) {
   return createSuppressionCheck({
-    purpose: "send",
+    purpose: "access",
     key: () => process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
     contains: async (hmac) => {
-      // Match Drizzle's text-protocol binding: mysql2 binary execute encodes
-      // numeric LIMIT parameters as DOUBLE, which MySQL 8.4 refuses.
+      // Numeric binary LIMIT parameters are refused by MySQL 8.4; use text protocol.
       const [rows] = await client.query(AUTH_QUERY_FINGERPRINTS.suppressionByHash, [hmac, 1]);
       return z.array(z.object({ hmac: z.string() })).parse(rows).length > 0;
     },

@@ -287,12 +287,29 @@ describe("subscription-renewal tombstone exception", () => {
     });
   it("allows no tombstone, or only a strictly later subscription after lift", async () => {
     expect(await check([])(owner.email)).toBe(false);
-    expect(await check([{ liftedAt: new Date(100_000) }])(owner.email)).toBe(false);
+    expect(await check([{ liftedAt: new Date(100_000), reErasedAt: null }])(owner.email)).toBe(
+      false,
+    );
+  });
+  it("re-erasure defeats a newer subscription even if stale lift metadata remains", async () => {
+    expect(
+      await Promise.all(
+        [new Date(100_000), new Date(150_000), new Date(600_000)].map((reErasedAt) =>
+          check([{ liftedAt: new Date(100_000), reErasedAt }])(owner.email),
+        ),
+      ),
+    ).toEqual([true, true, true]);
+    expect(
+      await check([{ liftedAt: new Date(100_000), reErasedAt: new Date(50_000) }])(owner.email),
+    ).toBe(false);
+    expect(
+      await check([{ liftedAt: new Date(100_000), reErasedAt: "unreadable" }])(owner.email),
+    ).toBe(true);
   });
   it.each([null, new Date(200_000), new Date(300_000), new Date(600_000), "malformed"])(
     "suppresses active/equal/older/invalid lift %s",
     async (liftedAt) => {
-      expect(await check([{ liftedAt }])(owner.email)).toBe(true);
+      expect(await check([{ liftedAt, reErasedAt: null }])(owner.email)).toBe(true);
     },
   );
   it("fails closed for missing key, identity, invalid clock, and DB failure", async () => {
@@ -317,7 +334,7 @@ describe("subscription-renewal tombstone exception", () => {
     const execute = vi
       .fn()
       .mockResolvedValueOnce([[], []])
-      .mockResolvedValueOnce([[{ liftedAt: null }], []]);
+      .mockResolvedValueOnce([[{ liftedAt: null, reErasedAt: null }], []]);
     const suppressed = renewalSuppression({
       db: { execute },
       subscriptionCreated: 200,
@@ -338,7 +355,7 @@ describe("subscription-renewal tombstone exception", () => {
     const input = {
       recipient: owner,
       subscriptionCreated: 200,
-      db: { execute: async () => [[{ liftedAt: null }], []] },
+      db: { execute: async () => [[{ liftedAt: null, reErasedAt: null }], []] },
       apiKey: "synthetic-key",
       now: () => now,
       enabled: false,
@@ -352,7 +369,7 @@ describe("subscription-renewal tombstone exception", () => {
       await sendRenewalNotice({
         ...input,
         enabled: true,
-        db: { execute: async () => [[{ liftedAt: new Date(100_000) }], []] },
+        db: { execute: async () => [[{ liftedAt: new Date(100_000), reErasedAt: null }], []] },
       }),
     ).toEqual({ status: "sent" });
     expect(fetchEmail).toHaveBeenCalledTimes(1);

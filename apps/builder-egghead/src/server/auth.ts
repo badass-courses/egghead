@@ -1,4 +1,5 @@
 import { createAuthJsAdapter } from './auth-js-adapter'
+import { sdkAuthConfigFromSecret } from './sdk-auth-config'
 import { getAbility } from '@/ability'
 import { courseBuilderAdapter, db } from '@/db'
 import { accounts } from '@/db/schema'
@@ -143,6 +144,11 @@ export const {
 	auth,
 	signIn,
 } = NextAuth(authOptions)
+
+/** Share only the secret selected by Auth.js, never its adapter or callbacks. */
+export function getSdkAuthConfig() {
+	return sdkAuthConfigFromSecret(authOptions.secret)
+}
 
 export const getServerAuthSession = async () => {
 	const session = await auth()

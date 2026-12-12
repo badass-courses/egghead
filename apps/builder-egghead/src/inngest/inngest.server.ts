@@ -18,7 +18,7 @@ import {
 	VideoAttached,
 	VideoDetached,
 } from '@/inngest/events/video-attachment'
-import { authOptions } from '@/server/auth'
+import { getSdkAuthConfig } from '@/server/auth'
 import { EventSchemas, Inngest } from 'inngest'
 import { UTApi } from 'uploadthing/server'
 
@@ -95,7 +95,7 @@ const middleware = createInngestMiddleware({
 		callbackUrl: `${callbackBase}/api/coursebuilder/webhook/deepgram`,
 	}),
 	notificationProvider: slackProvider,
-	getAuthConfig: () => authOptions,
+	getAuthConfig: getSdkAuthConfig,
 })
 
 export const inngest = new Inngest({

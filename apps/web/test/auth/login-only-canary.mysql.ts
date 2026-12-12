@@ -48,12 +48,29 @@ beforeAll(async () => {
       "utf8",
     ),
   );
-  await admin.query(
-    await readFile(
-      new URL("../../../../scripts/sql/erasure-suppression.sql", import.meta.url),
-      "utf8",
-    ),
+  // The current live-schema fixture already includes suppression. Compare its
+  // full native shape against the canonical DDL rather than double-creating it
+  // or swallowing an existing-table error. This reference table is suite-owned.
+  const expectedTable = "canary_expected_suppression";
+  const expectedDdl = await readFile(
+    new URL("../../../../scripts/sql/erasure-suppression.sql", import.meta.url),
+    "utf8",
   );
+  await admin.query(
+    expectedDdl.replace("CREATE TABLE egghead_ErasureSuppression", `CREATE TABLE ${expectedTable}`),
+  );
+  const definitions = await Promise.all(
+    ["egghead_ErasureSuppression", expectedTable].map(async (table) => {
+      const [rows] = await admin.query<Array<mysql.RowDataPacket & { "Create Table": string }>>(
+        `SHOW CREATE TABLE \`${table}\``,
+      );
+      const definition = rows[0]?.["Create Table"];
+      if (!definition) throw new Error("Missing native suppression schema");
+      return definition.replace(`CREATE TABLE \`${table}\``, "CREATE TABLE suppression_schema");
+    }),
+  );
+  expect(definitions[0]).toBe(definitions[1]);
+  await admin.query(`DROP TABLE ${expectedTable}`);
   await admin.query("CREATE USER 'canary_reader'@'%' IDENTIFIED BY ''");
   await admin.query("CREATE USER 'canary_auth'@'%' IDENTIFIED BY ''");
   await admin.query("GRANT SELECT ON login_canary_test.* TO 'canary_reader'@'%'");

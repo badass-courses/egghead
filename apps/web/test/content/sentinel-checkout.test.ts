@@ -2,6 +2,7 @@ import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ErasureSentinelRefusal } from "@egghead/core/erasure-sentinel";
+import { EGGHEAD_STRIPE_CATALOGUE } from "../../src/subscriptions/shadow/catalogue";
 const deps = vi.hoisted(() => ({
   origin: vi.fn(),
   checkoutOrigin: vi.fn(() => "https://synthetic.invalid"),
@@ -44,6 +45,10 @@ vi.mock("../../src/subscriptions/personal-organization", () => ({
 }));
 vi.mock("../../src/subscriptions/status", () => ({
   getCurrentSubscriptionForUser: deps.subscription,
+  hasImportedSubscriptionAccess: async () => false,
+}));
+vi.mock("../../src/access/erasure-suppression", () => ({
+  runtimeSuppressionCheck: () => async () => false,
 }));
 vi.mock("../../src/coursebuilder/current-user", () => ({ getCurrentUser: deps.user }));
 vi.mock("../../src/workshops/catalog", () => ({
@@ -71,6 +76,9 @@ import {
 } from "../../src/subscriptions/checkout-reservation";
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.stubEnv("EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED", "1");
+  vi.stubEnv("STRIPE_WEBHOOK_SECRET", "synthetic-webhook");
+  vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "synthetic-key");
   deps.checkoutOrigin.mockReturnValue("https://synthetic.invalid");
 });
 afterEach(() => {
@@ -410,6 +418,7 @@ it("membership mapping refusal releases its sessionless reservation before the s
     adapter: { createMerchantCustomer: vi.fn() },
     payments: {
       stripe: {
+        products: { retrieve: async () => ({ metadata: { site: "egghead.io" } }) },
         customers: { create, retrieve: vi.fn(), update: vi.fn() },
         checkout: { sessions: { create } },
       },
@@ -419,8 +428,16 @@ it("membership mapping refusal releases its sessionless reservation before the s
   deps.product.mockResolvedValue({ id: "synthetic", prices: [{ id: "synthetic" }] });
   deps.organization.mockResolvedValue({ organization: { id: "org_synthetic" } });
   deps.price.mockResolvedValue({
-    stripePrice: { id: "price_synthetic", recurring: { interval: "month" }, livemode: false },
-    merchantProduct: { merchantAccountId: "ma_synthetic" },
+    stripePrice: {
+      id: "price_synthetic",
+      product: EGGHEAD_STRIPE_CATALOGUE.products[0],
+      recurring: { interval: "month" },
+      livemode: false,
+    },
+    merchantProduct: {
+      merchantAccountId: "ma_synthetic",
+      identifier: EGGHEAD_STRIPE_CATALOGUE.products[0],
+    },
   });
   await expect(
     createMembershipCheckout({

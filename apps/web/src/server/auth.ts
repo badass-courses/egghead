@@ -1,4 +1,4 @@
-import NextAuth, { type DefaultSession, type NextAuthConfig } from "next-auth";
+import NextAuth, { type DefaultSession } from "next-auth";
 
 import { authConfig } from "../coursebuilder/auth-config";
 import { isLoginOnlyCanary } from "../coursebuilder/login-only-canary";
@@ -17,14 +17,12 @@ declare module "next-auth" {
   }
 }
 
-export const authOptions = authConfig satisfies NextAuthConfig;
-
 export const {
   handlers: { GET, POST },
   auth,
   signIn,
   signOut: requestSignOut,
-} = NextAuth(authOptions);
+} = NextAuth(authConfig);
 
 // Trusted server-action entry; never a fallback inside a DB getter.
 export const signOut = new Proxy(requestSignOut, {

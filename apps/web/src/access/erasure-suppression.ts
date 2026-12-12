@@ -3,26 +3,34 @@ import { and, eq, isNull } from "drizzle-orm";
 import type { Connection, RowDataPacket } from "mysql2/promise";
 import { erasureSuppression } from "../db/erasure-suppression";
 import { requireBetaAuthSuppressionKey } from "../coursebuilder/auth-capability";
+import type { getEggheadDatabase } from "../db/adapter";
 
-export function runtimeSuppressionCheck(purpose: SuppressionPurpose) {
+export function runtimeSuppressionCheck(
+  purpose: SuppressionPurpose,
+  reader?: Pick<ReturnType<typeof getEggheadDatabase>, "select">,
+) {
   let snapshot: Promise<ReadonlySet<string>> | undefined;
   const check = createSuppressionCheck({
     purpose,
     key: () => process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
     contains: async (hmac) => {
       const { getEggheadDatabase } = await import("../db/adapter");
+      const db = reader ?? getEggheadDatabase();
       if (purpose === "import") {
-        snapshot ??= getEggheadDatabase()
+        snapshot ??= db
           .select({ hmac: erasureSuppression.hmac })
           .from(erasureSuppression)
-          .where(isNull(erasureSuppression.liftedAt))
           .then((rows) => new Set(rows.map((row) => row.hmac)));
         return (await snapshot).has(hmac);
       }
-      const rows = await getEggheadDatabase()
+      const rows = await db
         .select({ hmac: erasureSuppression.hmac })
         .from(erasureSuppression)
-        .where(and(eq(erasureSuppression.hmac, hmac), isNull(erasureSuppression.liftedAt)))
+        .where(
+          purpose === "access"
+            ? and(eq(erasureSuppression.hmac, hmac), isNull(erasureSuppression.liftedAt))
+            : eq(erasureSuppression.hmac, hmac),
+        )
         .limit(1);
       return rows.length > 0;
     },
@@ -41,7 +49,7 @@ export function mysqlSuppressionLookup(db: Pick<Connection, "execute">) {
     if (!process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]) return true;
     snapshot ??= db
       .execute<Array<RowDataPacket & { hmac: string }>>(
-        "SELECT hmac FROM egghead_ErasureSuppression WHERE liftedAt IS NULL",
+        "SELECT hmac FROM egghead_ErasureSuppression",
       )
       .then(([rows]) => new Set(rows.map((row) => row.hmac)));
     return (await snapshot).has(hmac);

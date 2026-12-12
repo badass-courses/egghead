@@ -6,8 +6,19 @@ import {
 } from "./src/routing/legacy-redirects";
 import { RAILS_HOST_CONDITION } from "./src/routing/rails-host";
 
+// Captured while Next builds the routes manifest, not from each request's env.
+const noindex = process.env["EGGHEAD_NOINDEX"] ?? "";
+if (noindex !== "" && noindex !== "1") {
+  throw new Error("EGGHEAD_NOINDEX must be 1 or empty");
+}
+
 const nextConfig: NextConfig = {
   cacheComponents: true,
+  async headers() {
+    return noindex === "1"
+      ? [{ source: "/:path*", headers: [{ key: "X-Robots-Tag", value: "noindex, nofollow" }] }]
+      : [];
+  },
   // legacyRedirectsForNextConfig() puts Next's trailing-slash redirect back
   // after one-hop trailing-slash twins of the legacy rules.
   skipTrailingSlashRedirect: true,

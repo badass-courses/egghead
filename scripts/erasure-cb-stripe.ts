@@ -210,6 +210,63 @@ export async function readStripe(input: {
     }
     if (!refresh) ledger.fullScanMs = performance.now() - start;
   }
+  // Clockless authority needs current open disputes, not a one-year charge
+  // window. One bounded, GET-only scan covers both customers and guest charges.
+  let disputes: { customer: string | null; hashes: string[] }[] | null = [];
+  if (
+    input.identities.some(
+      (identity) => identity.rails?.preAxiomBindings !== undefined && !identity.rails.erasureAt,
+    )
+  ) {
+    try {
+      const open = new Array<{ customer: string | null; hashes: string[] }>();
+      const closed = new Set(["won", "lost", "warning_closed"]);
+      const scanDisputes = async (cursor: string, pages: number): Promise<void> => {
+        if (pages >= 100) refuse("STRIPE_DISPUTE_READ_BUDGET_EXCEEDED");
+        const params = new URLSearchParams({ limit: "100", "expand[]": "data.charge" });
+        if (cursor) params.set("starting_after", cursor);
+        const page = z
+          .object({
+            data: z.array(
+              z.object({
+                id: z.string(),
+                status: z.string(),
+                charge: z.union([z.string(), chargeRecord]),
+              }),
+            ),
+            has_more: z.boolean(),
+          })
+          .parse(await get("disputes", params));
+        await sequence(page.data, async (dispute) => {
+          if (closed.has(dispute.status)) return;
+          const charge =
+            typeof dispute.charge === "string"
+              ? chargeRecord.parse(
+                  await get(`charges/${encodeURIComponent(dispute.charge)}`, new URLSearchParams()),
+                )
+              : dispute.charge;
+          const hashes = await Promise.all(
+            [charge.billing_details?.email, charge.receipt_email].flatMap((email) =>
+              typeof email === "string" && normalizeSuppressionEmail(email)
+                ? [suppressionHmac(email, input.hmacKey)]
+                : [],
+            ),
+          );
+          if (!charge.customer && !hashes.length) refuse("STRIPE_DISPUTE_OWNER_UNKNOWN");
+          open.push({ customer: charge.customer ?? null, hashes });
+        });
+        if (!page.has_more) return;
+        const next = page.data.at(-1)?.id;
+        if (!next || next === cursor) refuse("STRIPE_PAGINATION_INVALID");
+        await scanDisputes(next, pages + 1);
+      };
+      await scanDisputes("", 0);
+      disputes = open;
+    } catch {
+      // Missing permission, timeout, malformed data or budget is never empty.
+      disputes = null;
+    }
+  }
   await sequence(input.identities, async (identity) => {
     const readStarted = performance.now();
     // No seeded zero: a partial/unmatched Rails source cannot prove absence of paid access.
@@ -223,7 +280,13 @@ export async function readStripe(input: {
       latest: 0,
       recentPaid: false,
       paidChargesAfterErasure: 0,
-      complete: identity.rails?.coverage === "complete",
+      complete:
+        identity.rails?.preAxiomBindings !== undefined && !identity.rails.erasureAt
+          ? identity.rails.preAxiomReadComplete === true
+          : identity.rails?.coverage === "complete",
+      ...(identity.rails?.preAxiomBindings !== undefined && !identity.rails.erasureAt
+        ? { openDisputes: 0 }
+        : {}),
       paidChargeIdsAfterErasure: new Array<string>(),
       returnedChargeIds: new Array<string>(),
       coverageGaps: [...(identity.coverageGaps ?? [])],
@@ -452,6 +515,17 @@ export async function readStripe(input: {
         throw error;
       state.complete = false;
       state.coverageGaps.push("STRIPE_READ_TIMEOUT");
+    }
+    if (identity.rails?.preAxiomBindings !== undefined && !identity.rails.erasureAt) {
+      if (disputes === null) {
+        state.complete = false;
+        state.coverageGaps.push("STRIPE_DISPUTES_UNKNOWN");
+      } else
+        state.openDisputes = disputes.filter(
+          (dispute) =>
+            (dispute.customer !== null && customers.has(dispute.customer)) ||
+            dispute.hashes.includes(identity.hmac),
+        ).length;
     }
     for (const charge of ledger.matches.get(identity.id) ?? []) observeCharge(charge);
     if (ledger.state.kind === "unavailable") state.coverageGaps.push("GUEST_CHARGES_UNCHECKED");

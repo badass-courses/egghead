@@ -1,0 +1,302 @@
+[
+  {
+    "source": "/",
+    "destination": "/",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/q",
+    "destination": "/q",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/build-an-app-with-the-aws-cloud-development-kit",
+    "destination": "/q?instructor=Tomasz%20%C5%81akomy",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/lessons/redux-course-introduction-and-application-walk-through-for-rtk-query-basics/embed",
+    "destination": "/lessons/redux-course-introduction-and-application-walk-through-for-rtk-query-basics/embed",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/getting-started-with-redux",
+    "destination": "/fundamentals-of-redux-course-from-dan-abramov-bd5cc867",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/q/claude-code",
+    "destination": "/q/claude-code",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/q/react",
+    "destination": "/q/react",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/q/javascript",
+    "destination": "/q/javascript",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/q/resources-by-stephanie-eckles",
+    "destination": "/q",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/lessons/yarn-install-yarn-2",
+    "destination": "/yarn-2-4526/yarn-install-yarn-2",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/q/cursor",
+    "destination": "/q/cursor",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/q/typescript",
+    "destination": "/q/typescript",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/how-to-contribute-to-an-open-source-project-on-github",
+    "destination": "/how-to-contribute-to-an-open-source-project-on-github",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/q/resources-by-john-lindquist",
+    "destination": "/q",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/q/ai-sdk",
+    "destination": "/q/ai-sdk",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/the-beginner-s-guide-to-react",
+    "destination": "/the-beginner-s-guide-to-react",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/q/next",
+    "destination": "/q/next",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/q/tanstack",
+    "destination": "/q/tanstack",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/lessons/tools-http-response-codes-3xx-redirection",
+    "destination": "/",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/advanced-typescript-fundamentals-579c174f",
+    "destination": "/advanced-typescript-fundamentals-579c174f",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/build-a-sanity-cms-powered-sveltekit-blog-a15d9e1f",
+    "destination": "/build-a-sanity-cms-powered-sveltekit-blog-a15d9e1f",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/q/resources-by-kent-c-dodds",
+    "destination": "/q",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/fundamentals-of-redux-course-from-dan-abramov-bd5cc867",
+    "destination": "/fundamentals-of-redux-course-from-dan-abramov-bd5cc867",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/the-beginner-s-guide-to-reactjs",
+    "destination": "/the-beginner-s-guide-to-react",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/the-essential-guide-to-claude-code-skills~7349k",
+    "destination": "/the-essential-guide-to-claude-code-skills~7349k",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/claude-code-tools-deep-dive~e58tr",
+    "destination": "/claude-code-tools-deep-dive~e58tr",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/modern-three-js-course~cp18c",
+    "destination": "/modern-three-js-course~cp18c",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/building-react-applications-with-idiomatic-redux",
+    "destination": "/building-react-applications-with-idiomatic-redux",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/professor-frisby-introduces-composable-functional-javascript",
+    "destination": "/professor-frisby-introduces-composable-functional-javascript",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/q/resources-by-alvaro-saburido",
+    "destination": "/q",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/advanced-react-component-patterns",
+    "destination": "/react-class-component-patterns",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/build-an-eleventy-11ty-site-from-scratch-bfd3",
+    "destination": "/q?instructor=Stephanie%20Eckles",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/start-building-accessible-web-applications-today",
+    "destination": "/start-building-accessible-web-applications-today",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/introduction-to-cloudflare-workers-5aa3",
+    "destination": "/introduction-to-cloudflare-workers-5aa3",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/lessons/svelte-query-a-sanity-cms-from-a-sveltekit-blog-frontend-with-page-server-js",
+    "destination": "/build-a-sanity-cms-powered-sveltekit-blog-a15d9e1f/svelte-query-a-sanity-cms-from-a-sveltekit-blog-frontend-with-page-server-js",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/create-a-landing-page-with-css-grid-and-flexbox-6048",
+    "destination": "/create-a-landing-page-with-css-grid-and-flexbox-6048",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/advanced-cursor-hooks~swp89",
+    "destination": "/advanced-cursor-hooks~swp89",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/build-an-app-with-react-suspense",
+    "destination": "/build-an-app-with-react-suspense",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/react-fundamentals",
+    "destination": "/q/react",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/data-structures-and-algorithms-in-javascript",
+    "destination": "/data-structures-and-algorithms-in-javascript",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/lessons/react-redux-implementing-store-from-scratch",
+    "destination": "/fundamentals-of-redux-course-from-dan-abramov-bd5cc867/react-redux-implementing-store-from-scratch",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/how-to-write-an-open-source-javascript-library",
+    "destination": "/how-to-write-an-open-source-javascript-library",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/build-a-react-native-todo-application",
+    "destination": "/build-a-react-native-todo-application",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/understand-javascript-s-this-keyword-in-depth",
+    "destination": "/understand-javascript-s-this-keyword-in-depth",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/accessible-cross-browser-css-form-styling-7297",
+    "destination": "/accessible-cross-browser-css-form-styling-7297",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/manage-application-state-with-jotai-atoms-2c3a29f0",
+    "destination": "/manage-application-state-with-jotai-atoms-2c3a29f0",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/start-learning-react",
+    "destination": "/",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/build-a-saas-product-with-next-js-supabase-and-stripe-61f2bc20",
+    "destination": "/build-a-saas-product-with-next-js-supabase-and-stripe-61f2bc20",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/just-enough-functional-programming-in-javascript",
+    "destination": "/just-enough-functional-programming-in-javascript",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/lessons/react-a-beginners-guide-to-react-introduction",
+    "destination": "/the-beginner-s-guide-to-react/react-a-beginners-guide-to-react-introduction",
+    "sample": "high-traffic"
+  },
+  {
+    "source": "/courses/animate-angular-web-applications",
+    "destination": "/q?instructor=John%20Lindquist",
+    "sample": "tail"
+  },
+  {
+    "source": "/lessons/angular-2-add-native-mobile-page-navigation-using-angular-router",
+    "destination": "/q/angular",
+    "sample": "tail"
+  },
+  {
+    "source": "/answer/online-presence",
+    "destination": "/",
+    "sample": "tail"
+  },
+  {
+    "source": "/playlists",
+    "destination": "/courses",
+    "sample": "tail"
+  },
+  {
+    "source": "/talks/egghead-level-up-your-career-with-podcasting",
+    "destination": "/talks/egghead-level-up-your-career-with-podcasting",
+    "sample": "tail"
+  },
+  {
+    "source": "/courses/array-goodness-061118ff",
+    "destination": "/",
+    "sample": "tail"
+  },
+  {
+    "source": "/courses/basics-of-chrome-s-performance-devtools-324c",
+    "destination": "/",
+    "sample": "tail"
+  },
+  {
+    "source": "/courses/build-a-crud-ready-graphql-api-admin-ui-with-keystonejs-86fa4eea",
+    "destination": "/",
+    "sample": "tail"
+  },
+  {
+    "source": "/courses/build-a-digital-garden-with-nuxt-and-nuxt-content-module-9b67f0de",
+    "destination": "/",
+    "sample": "tail"
+  },
+  {
+    "source": "/courses/build-a-full-stack-jamstack-application-with-gatsby-c6f8",
+    "destination": "/",
+    "sample": "tail"
+  }
+]
