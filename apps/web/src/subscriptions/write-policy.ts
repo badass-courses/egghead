@@ -2,7 +2,13 @@ import { assertCommerceWritesAllowed } from "../db/local-docker";
 import { getEnv } from "../env";
 import { FixedMessageError } from "./alerts";
 
+import { productionWriterRequested, subscriptionWriterOptions } from "./production";
+
 export function assertMembershipWritesAllowed() {
+  if (productionWriterRequested()) {
+    subscriptionWriterOptions();
+    return;
+  }
   const safety = assertCommerceWritesAllowed();
   if (safety.runtime !== "local" || !safety.localDockerOnly)
     throw new FixedMessageError("Membership lifecycle writes require local Docker");
@@ -12,11 +18,8 @@ export function assertMembershipWritesAllowed() {
     throw new FixedMessageError("Local membership writes require a Stripe test key");
 }
 
-/**
- * Non-throwing form for event handlers. Where writes are blocked (beta and
- * production today) Stripe and Inngest events are acknowledged and skipped,
- * because a blocked environment is a no-op, not an error to retry.
- */
+/** UI checks fail closed. A live delivery with broken configuration must
+ * retry instead of quietly acknowledging and dropping the event. */
 export function membershipWritesAllowed() {
   try {
     assertMembershipWritesAllowed();
@@ -24,4 +27,20 @@ export function membershipWritesAllowed() {
   } catch {
     return false;
   }
+}
+
+export function membershipDeliveryAllowed() {
+  if (!productionWriterRequested()) return membershipWritesAllowed();
+  assertMembershipWritesAllowed();
+  return true;
+}
+
+/** The individual rollout never authorizes team mutations or invitations. */
+export function assertTeamWritesAllowed() {
+  if (productionWriterRequested()) throw new FixedMessageError("Team changes are closed");
+  assertMembershipWritesAllowed();
+}
+
+export function teamWritesAllowed() {
+  return !productionWriterRequested() && membershipWritesAllowed();
 }

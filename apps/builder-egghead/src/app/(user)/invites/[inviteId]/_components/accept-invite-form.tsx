@@ -4,7 +4,7 @@ import { useState } from 'react'
 
 import { Button, Input, Label, useToast } from '@coursebuilder/ui'
 
-import { acceptInstructorInvite } from '../actions'
+import { respondToInvite } from '../respond-to-invite'
 
 interface AcceptInviteFormProps {
 	inviteId: string
@@ -24,20 +24,13 @@ export function AcceptInviteForm({
 		setIsSubmitting(true)
 
 		try {
-			await acceptInstructorInvite({ inviteId, email })
-		} catch (error) {
-			if ((error as Error).message === 'NEXT_REDIRECT') {
-				toast({
-					title: 'Invitation accepted!',
-					description: 'You will be redirected to complete your profile.',
-				})
-			} else {
-				toast({
-					title: 'Error',
-					description: 'Failed to accept invitation. Please try again.',
-					variant: 'destructive',
-				})
-			}
+			await respondToInvite(inviteId, { step: 'accept', email })
+		} catch {
+			toast({
+				title: 'Error',
+				description: 'Failed to save your invitation. Please try again.',
+				variant: 'destructive',
+			})
 		} finally {
 			setIsSubmitting(false)
 		}

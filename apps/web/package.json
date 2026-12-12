@@ -25,6 +25,7 @@
     "@egghead/workshops": "workspace:*",
     "@mux/mux-player-react": "3.13.0",
     "@react-email/components": "0.0.27",
+    "@vercel/oidc": "3.2.0",
     "drizzle-orm": "0.36.0",
     "effect": "4.0.0",
     "effect-v3": "npm:effect@3.11.5",

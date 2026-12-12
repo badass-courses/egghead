@@ -58,6 +58,7 @@ assert.deepEqual(createdMetadata, [
   {
     userId: user.id,
     site: "egghead.io",
+    egghead_checkout: "membership-v1",
     egghead_owner: "cb",
     egghead_owner_timeline: "cb@0",
     egghead_owner_generation: "1",

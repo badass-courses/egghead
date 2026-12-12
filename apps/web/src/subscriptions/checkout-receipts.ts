@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { isLocalMembershipEnabled } from "../local-membership/catalog";
-import { getEggheadDatabase } from "../db/adapter";
+import { getMembershipDatabase } from "./database";
 import { merchantAccount, merchantEvents } from "../db/schema";
 import {
   SubscriptionDataError,
@@ -26,7 +26,7 @@ export async function claimCheckoutReceipt(
   kind: CheckoutReceiptKind,
   key: string,
   reason: string,
-  db = getEggheadDatabase(),
+  db = getMembershipDatabase(),
 ) {
   return db.transaction(async (tx) => {
     const [account] = await tx
@@ -91,7 +91,7 @@ export async function claimCheckoutReceipt(
 export async function hasCheckoutReceipt(
   kind: CheckoutReceiptKind,
   key: string,
-  db = getEggheadDatabase(),
+  db = getMembershipDatabase(),
 ) {
   const [row] = await db
     .select({ id: merchantEvents.id })

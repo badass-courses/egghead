@@ -1,3 +1,4 @@
+import { PRO_PRODUCT } from "./public-offer";
 import type { PaymentsProviderConfig } from "@coursebuilder/core/types";
 import { z } from "zod";
 import {
@@ -81,7 +82,11 @@ export function normalizeStripeBillingSnapshot(
 async function localTenantCatalogue() {
   if (isLocalMembershipEnabled()) {
     const { adapter } = getLocalMembershipServices();
-    const merchant = await adapter.getMerchantProductForProductId(LOCAL_MEMBERSHIP_ID);
+    const merchant = await adapter.getMerchantProductForProductId(
+      process.env["EGGHEAD_SUBSCRIPTION_PRODUCT_ID"] === PRO_PRODUCT
+        ? PRO_PRODUCT
+        : LOCAL_MEMBERSHIP_ID,
+    );
     if (!merchant?.identifier)
       throw new SubscriptionDataError("not-egghead", "Local membership mapping is missing");
     return { products: [merchant.identifier], prices: [] };

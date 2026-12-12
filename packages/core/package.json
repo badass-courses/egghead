@@ -3,6 +3,8 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./membership-offer": "./src/membership-offer.ts",
+    "./membership-request": "./src/membership-request.ts",
     "./erasure-read-indexes": "./src/erasure-read-indexes.ts",
     "./erasure-sentinel": "./src/erasure-sentinel.ts",
     "./erasure-suppression": "./src/erasure-suppression.ts",

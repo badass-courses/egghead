@@ -32,8 +32,7 @@ assert.equal(
   "The pricing action must delegate checkout to the subscription capability",
 );
 
-// One gate for every membership write: checkout, the Stripe/Inngest writer and
-// the /team seat actions all require local Docker plus a Stripe test key.
+// Individual sales never enable team mutations. Each team command requires the narrower gate.
 const teamPage =
   (await readFile(new URL("../apps/web/src/app/team/page.tsx", import.meta.url), "utf8")) +
   (await readFile(
@@ -46,12 +45,12 @@ assert.ok(exportedActions.length >= 5, "found the /team server actions");
 for (const action of exportedActions)
   assert.match(
     action,
-    /assertMembershipWritesAllowed\(\);$/,
+    /assertTeamWritesAllowed\(\);$/,
     `Every /team action must open with the membership write gate: ${action.split("(")[0]}`,
   );
 assert.equal(
   /assertLocalDockerDatabaseUrl|commerceWritesAreAllowed/.test(teamActions + teamPage),
   false,
 );
-assert.match(teamPage, /membershipWritesAllowed\(\)/, "/team forms follow the membership gate");
+assert.match(teamPage, /teamWritesAllowed\(\)/, "/team forms follow the membership gate");
 console.log("Subscription boundary checks passed.");

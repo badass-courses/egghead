@@ -1,3 +1,5 @@
+import { membershipTopic } from "../subscriptions/membership-events";
+import { reportSubscriptionReceipt, checkoutSupportReference } from "../subscriptions/alerts";
 import { RetryAfterError, type GetStepTools } from "inngest";
 import { NEW_SUBSCRIPTION_CREATED_EVENT } from "@coursebuilder/core/events/commerce";
 import { STRIPE_CHECKOUT_SESSION_COMPLETED_EVENT } from "@coursebuilder/core/events/stripe";
@@ -21,7 +23,7 @@ import {
 } from "../subscriptions/checkout-receipts";
 import { hasCheckoutSeat, hasCheckoutSeatForCustomer } from "../subscriptions/status";
 
-import { getStripeProvider } from "../coursebuilder/stripe-provider";
+import { getMembershipStripeProvider } from "../coursebuilder/stripe-provider";
 import type { SubscriptionSnapshot } from "../subscriptions/lifecycle";
 import { decideEventOwnership, type RoutedEvent } from "../subscriptions/ownership-seam";
 import { loadStripeSubscriptionSnapshot } from "../subscriptions/stripe-billing";
@@ -31,7 +33,7 @@ import {
   DELETED_CUSTOMER_RECORDED_EVENT,
   SUBSCRIPTION_DELETED_EVENT,
 } from "../subscriptions/webhook-contract";
-import { membershipWritesAllowed } from "../subscriptions/write-policy";
+import { membershipDeliveryAllowed } from "../subscriptions/write-policy";
 import { inngest } from "./client";
 import {
   alertOnRetriesExhausted,
@@ -53,14 +55,18 @@ function waitForDeletionRecord(
   step: {
     waitForEvent: (
       name: string,
-      options: { event: typeof DELETED_CUSTOMER_RECORDED_EVENT; timeout: string; if: string },
+      options: {
+        event: ReturnType<typeof membershipTopic<typeof DELETED_CUSTOMER_RECORDED_EVENT>>;
+        timeout: string;
+        if: string;
+      },
     ) => Promise<unknown>;
   },
   stripeCustomerId: string,
   attempt: number,
 ) {
   return step.waitForEvent(`wait for deleted customer record ${attempt}`, {
-    event: DELETED_CUSTOMER_RECORDED_EVENT,
+    event: membershipTopic(DELETED_CUSTOMER_RECORDED_EVENT),
     timeout: "1h",
     if: `async.data.stripeCustomerId == ${JSON.stringify(stripeCustomerId)}`,
   });
@@ -148,7 +154,7 @@ export async function handleCheckoutSessionCompleted(
     stripeEventId: stripeEvent.id,
     stripeCheckoutSessionId: stripeCheckoutSession.id,
   };
-  // Beta and production cannot write memberships: acknowledge, never retry.
+  // A disabled writer acknowledges the event. Damaged active configuration retries.
   const blocked = skipBlockedWrites(deps.writesAllowed, checkoutDetail);
   if (blocked) return blocked;
   if (
@@ -264,7 +270,7 @@ export async function handleCheckoutSessionCompleted(
  */
 export async function alertOnCheckoutRetriesExhausted(input: { error: unknown; event: unknown }) {
   alertOnRetriesExhausted(input);
-  if (!membershipWritesAllowed()) return;
+  if (!membershipDeliveryAllowed()) return;
   const failed = z
     .object({
       data: z.object({
@@ -304,7 +310,7 @@ export const stripeSubscriptionCheckoutSessionComplete = inngest.createFunction(
     onFailure: alertOnCheckoutRetriesExhausted,
   },
   {
-    event: STRIPE_CHECKOUT_SESSION_COMPLETED_EVENT,
+    event: membershipTopic(STRIPE_CHECKOUT_SESSION_COMPLETED_EVENT),
     if: "event.data.stripeEvent.data.object.mode == 'subscription'",
   },
   async ({ event, step, runId }) => runCheckoutCreation(event.data.stripeEvent, step, runId),
@@ -315,13 +321,13 @@ export async function runCheckoutCreation(
   step: Pick<GetStepTools<typeof inngest>, "run" | "sendEvent" | "waitForEvent">,
   runId: string,
 ) {
-  const stripeProvider = getStripeProvider();
+  const stripeProvider = getMembershipStripeProvider();
   const requireProvider = () => {
     if (!stripeProvider) throw new Error("Stripe is not configured.");
     return stripeProvider;
   };
   return handleCheckoutSessionCompleted(stripeEventInput, (name, work) => step.run(name, work), {
-    writesAllowed: membershipWritesAllowed,
+    writesAllowed: membershipDeliveryAllowed,
     routeEvent: (input) => decideEventOwnership(input),
     createRows: async (session, snapshot) => {
       const expanded = await requireProvider().options.paymentsAdapter.getCheckoutSession(
@@ -344,13 +350,17 @@ export async function runCheckoutCreation(
         // so it checks both the sent receipt and the buyer's current seat.
         if (typeof claim === "object")
           throw new RetryAfterError("Checkout announcement pending", new Date(claim.retryAt));
+        if (claim)
+          reportSubscriptionReceipt("checkout-seat-verified", {
+            reference: checkoutSupportReference(sessionId),
+          });
         return claim;
       });
       if (first === "missing-seat") return first;
       if (!first) return "already-announced";
       await step.sendEvent("announce new subscription", {
-        id: checkoutReceiptId("announcement", sessionId),
-        name: NEW_SUBSCRIPTION_CREATED_EVENT,
+        id: membershipTopic(checkoutReceiptId("announcement", sessionId)),
+        name: membershipTopic(NEW_SUBSCRIPTION_CREATED_EVENT),
         data: { subscriptionId: rows.subscriptionId, checkoutSessionId: sessionId },
         user: { id: rows.userId },
       });
@@ -379,9 +389,9 @@ export const stripeCustomerSubscriptionUpdated = inngest.createFunction(
     },
   },
   [
-    { event: STRIPE_CUSTOMER_SUBSCRIPTION_UPDATED_EVENT },
-    { event: SUBSCRIPTION_DELETED_EVENT },
-    { event: BILLING_SIGNAL_EVENT },
+    { event: membershipTopic(STRIPE_CUSTOMER_SUBSCRIPTION_UPDATED_EVENT) },
+    { event: membershipTopic(SUBSCRIPTION_DELETED_EVENT) },
+    { event: membershipTopic(BILLING_SIGNAL_EVENT) },
   ],
   async ({ event, step }) =>
     handleSubscriptionBillingEvent(

@@ -1,0 +1,458 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { StripePaymentAdapter } from '@coursebuilder/commerce/stripe-provider'
+import {
+	MEMBERSHIP_ORIGIN,
+	MEMBERSHIP_PROFILE,
+	PORTAL_LABEL,
+	membershipCustomerMetadata,
+	hostedMembershipCheckout,
+	proSeatCents,
+	type ProInterval,
+} from '@egghead/core/membership-offer'
+import {
+	BUILDER_HOST,
+	MEMBER_PATH,
+	SETUP_PATH,
+	signMembershipRequest,
+} from '@egghead/core/membership-request'
+import { handleMembershipRequest, type Environment } from '../../src/server/membership/requests'
+import { decideAccess } from '../../src/server/access-policy'
+
+const key = 'a'.repeat(64)
+const operator = 'b'.repeat(64)
+const id = '0171fbbe-645d-44b0-b159-eea87485c685'
+const userId = 'user_synthetic'
+const customerId = 'cus_synthetic'
+const organizationId = 'egghead-personal-org:synthetic'
+const customer = {
+	id: customerId,
+	email: 'synthetic@example.invalid',
+	livemode: true,
+	metadata: membershipCustomerMetadata(userId),
+}
+const sale = {
+	action: 'checkout',
+	userId,
+	customerId,
+	organizationId,
+	attempt: id,
+	country: 'US',
+	priceId: 'egghead-pro-annual',
+	stripePriceId: 'price_annual',
+}
+const customerRequest = { action: 'customer', userId, email: customer.email }
+const setupRequest = { action: 'create-membership-portal' }
+const portal = { action: 'portal', userId, customerId, subscriptionId: 'sub_synthetic' }
+const expire = {
+	action: 'expire',
+	userId,
+	customerId,
+	organizationId,
+	attempt: id,
+	sessionId: 'cs_live_synthetic',
+}
+const profile = {
+	id: 'bpc_dedicated',
+	is_default: false,
+	active: true,
+	livemode: true,
+	default_return_url: MEMBERSHIP_PROFILE,
+	metadata: { egghead_portal: PORTAL_LABEL },
+	features: {
+		invoice_history: { enabled: false },
+		customer_update: { enabled: false },
+		subscription_update: { enabled: false },
+		payment_method_update: { enabled: true },
+		subscription_cancel: { enabled: true, mode: 'at_period_end', proration_behavior: 'none' },
+	},
+}
+const project = {
+	VERCEL_ENV: 'production',
+	VERCEL_PROJECT_ID: 'prj_OtARiXifs2peRMefbLqjN0PxguRg',
+	STRIPE_SECRET_TOKEN: 'sk_live_synthetic',
+}
+const live: Environment = {
+	...project,
+	SUBSCRIPTION_BUILDER_HMAC_KEY: key,
+	EGGHEAD_MEMBERSHIP_ADAPTER: '1',
+	EGGHEAD_MEMBERSHIP_SALES: '1',
+	EGGHEAD_PRO_PRODUCT: 'prod_synthetic',
+	EGGHEAD_PRO_MONTHLY_PRICE: 'price_monthly',
+	EGGHEAD_PRO_QUARTERLY_PRICE: 'price_quarterly',
+	EGGHEAD_PRO_ANNUAL_PRICE: 'price_annual',
+	SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION: profile.id,
+}
+const setup = {
+	...project,
+	SUBSCRIPTION_PORTAL_SETUP_KEY: operator,
+	EGGHEAD_MEMBERSHIP_PORTAL_SETUP: '1',
+}
+
+function fixture(interval: ProInterval = 'annual') {
+	const { stripe } = new StripePaymentAdapter({
+		stripeToken: 'sk_test_synthetic',
+		stripeWebhookSecret: 'whsec_synthetic',
+	})
+	const priceId = 'price_' + interval
+	const cents = proSeatCents(interval, 1)
+	const price = {
+		id: priceId,
+		active: true,
+		livemode: true,
+		product: 'prod_synthetic',
+		type: 'recurring',
+		currency: 'usd',
+		tiers_mode: 'volume',
+		billing_scheme: 'tiered',
+		recurring: {
+			interval: interval === 'annual' ? 'year' : 'month',
+			interval_count: interval === 'quarterly' ? 3 : 1,
+			usage_type: 'licensed',
+		},
+		tiers: [{ up_to: 4, unit_amount: cents, unit_amount_decimal: String(cents) }],
+	}
+	const order = hostedMembershipCheckout({
+		userId,
+		organizationId,
+		customerId,
+		priceId: 'egghead-pro-' + interval,
+		productId: 'egghead-pro',
+		stripePriceId: priceId,
+		quantity: 1,
+		origin: MEMBERSHIP_ORIGIN,
+		country: 'US',
+		token: id,
+		live: true,
+	})
+	const session = {
+		id: expire.sessionId,
+		customer: customerId,
+		client_reference_id: userId,
+		livemode: true,
+		status: 'open',
+		mode: 'subscription',
+		metadata: order.metadata,
+		amount_total: cents,
+		currency: 'usd',
+		url: 'https://checkout.stripe.com/c/pay/synthetic',
+		expires_at: 2020000000,
+		payment_status: 'unpaid',
+		payment_intent: null,
+		subscription: null,
+		line_items: { has_more: false, data: [{ quantity: 1, price }] },
+	}
+	const plan = {
+		livemode: true,
+		id: portal.subscriptionId,
+		customer: customerId,
+		metadata: order.metadata,
+		status: 'active',
+	}
+	const readCustomer = vi.fn().mockResolvedValue(customer)
+	const createCustomer = vi.fn().mockResolvedValue(customer)
+	const plans = vi.fn().mockResolvedValue({ data: [], has_more: false })
+	const readPrice = vi.fn().mockResolvedValue(price)
+	const open = vi.fn().mockResolvedValue(session)
+	const lookup = vi.fn().mockResolvedValue(session)
+	const close = vi.fn().mockResolvedValue({ ...session, status: 'expired' })
+	const getProfile = vi.fn().mockResolvedValue(profile)
+	const createProfile = vi.fn().mockResolvedValue(profile)
+	const existing = { id: 'bpc_default', is_default: true, active: true, livemode: true }
+	const listProfiles = vi.fn().mockResolvedValue({ has_more: false, data: [existing] })
+	const openPortal = vi.fn().mockResolvedValue({
+		configuration: profile.id,
+		customer: customerId,
+		livemode: true,
+		url: 'https://billing.stripe.com/p/session/synthetic',
+	})
+	Object.assign(stripe.customers, { retrieve: readCustomer, create: createCustomer })
+	Object.assign(stripe.subscriptions, { list: plans })
+	Object.assign(stripe.prices, { retrieve: readPrice })
+	Object.assign(stripe.checkout.sessions, { create: open, retrieve: lookup, expire: close })
+	Object.assign(stripe.billingPortal.sessions, { create: openPortal })
+	Object.assign(stripe.billingPortal.configurations, {
+		list: listProfiles,
+		create: createProfile,
+		retrieve: getProfile,
+	})
+	const provider = vi.fn(async () => stripe)
+	const send = (input: unknown, env: Environment = live) =>
+		handleMembershipRequest(signed(input), MEMBER_PATH, provider, env)
+	const provision = (env: Environment = setup) =>
+		handleMembershipRequest(signed(setupRequest, SETUP_PATH, operator), SETUP_PATH, provider, env)
+	return {
+		price,
+		readPrice,
+		session,
+		order,
+		open,
+		lookup,
+		close,
+		createCustomer,
+		readCustomer,
+		plans,
+		plan,
+		provider,
+		send,
+		provision,
+		listProfiles,
+		createProfile,
+		getProfile,
+		existing,
+		openPortal,
+	}
+}
+function signed(
+	input: unknown,
+	path: typeof MEMBER_PATH | typeof SETUP_PATH = MEMBER_PATH,
+	secret = key,
+	secondsAgo = 0
+) {
+	const body = JSON.stringify(input)
+	const headers = signMembershipRequest(
+		path,
+		body,
+		secret,
+		Math.floor(Date.now() / 1000) - secondsAgo,
+		id
+	)
+	return new Request(BUILDER_HOST + path, { method: 'POST', headers, body })
+}
+beforeEach(() => {
+	vi.spyOn(console, 'warn').mockImplementation(() => {})
+})
+afterEach(() => {
+	vi.restoreAllMocks()
+})
+
+it('only the two exact machine paths reach their own handler without a staff session', () => {
+	const guest = { signedIn: false, roles: [], hasBearer: false }
+	for (const path of [MEMBER_PATH, SETUP_PATH]) {
+		expect(decideAccess(path, guest)).toBe('allow')
+		expect(decideAccess(path + '/extra', guest)).toBe('deny')
+		expect(decideAccess(path, { ...guest, serverAction: true })).toBe('deny')
+	}
+	expect(decideAccess('/api/egghead', guest)).toBe('deny')
+})
+
+it('does not initialize Stripe outside the active production builder', async () => {
+	const { send, provider } = fixture()
+	for (const env of [
+		{},
+		project,
+		{ ...live, VERCEL_ENV: 'preview' },
+		{ ...live, VERCEL_PROJECT_ID: 'web' },
+		{ ...live, STRIPE_SECRET_TOKEN: 'sk_test_synthetic' },
+		{ ...live, SUBSCRIPTION_BUILDER_HMAC_KEY: 'bad' },
+		{ ...live, SUBSCRIPTION_PORTAL_SETUP_KEY: operator },
+		{ ...live, EGGHEAD_MEMBERSHIP_ADAPTER: undefined },
+	])
+		expect((await send(sale, env)).status).toBe(404)
+	expect(provider).not.toHaveBeenCalled()
+})
+it('requires an intact signed POST path, body, timestamp and request id before loading Stripe', async () => {
+	const { provider } = fixture()
+	const good = signed(sale)
+	const headers = good.headers
+	const body = JSON.stringify(sale)
+	const changed = new Headers(headers)
+	changed.set('x-membership-id', 'c73c542d-9d25-43a4-90ea-999bfe24b682')
+	for (const req of [
+		signed(sale, MEMBER_PATH, operator),
+		signed(sale, MEMBER_PATH, key, 33),
+		signed(sale, MEMBER_PATH, key, -33),
+		new Request(good.url, { method: 'POST', body }),
+		new Request(good.url, { method: 'PUT', headers, body }),
+		new Request(good.url, { method: 'POST', headers: changed, body }),
+		new Request(good.url, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ ...sale, userId: 'other' }),
+		}),
+		new Request(good.url, { method: 'POST', headers, body: 'a'.repeat(5000) }),
+		new Request(good.url + '?fixture=yes', { method: 'POST', headers, body }),
+		new Request(good.url, { method: 'POST', headers: signed(sale, SETUP_PATH).headers, body }),
+	]) {
+		const result = await handleMembershipRequest(req, MEMBER_PATH, provider, live)
+		expect(result.status).toBe(401)
+		expect(await result.text()).toBe('')
+	}
+	expect(provider).not.toHaveBeenCalled()
+})
+it('refuses generic operations, injected Stripe parameters and erased identities', async () => {
+	const { send, provider } = fixture()
+	for (const input of [
+		setupRequest,
+		{ action: 'refund' },
+		{ ...sale, quantity: 2 },
+		{ ...sale, metadata: {} },
+		{ ...sale, success_url: 'https://example.invalid' },
+		{ ...sale, priceId: 'workshop' },
+		{ ...sale, attempt: 'x' },
+		{ ...sale, userId: 'erased' },
+		{ ...customerRequest, email: 'erased@users.invalid' },
+	])
+		expect((await send(input)).status).toBe(400)
+	expect(provider).not.toHaveBeenCalled()
+})
+it('creates only the marked customer and retries with the identical idempotency key', async () => {
+	const { send, createCustomer } = fixture()
+	for (let i = 0; i < 2; i++)
+		expect(await (await send(customerRequest)).json()).toEqual({ id: customerId })
+	expect(createCustomer.mock.calls[0]).toEqual([
+		{ email: customer.email, metadata: customer.metadata },
+		{ idempotencyKey: expect.stringMatching(/^egghead-pro-customer-[a-f0-9]{64}$/) },
+	])
+	expect(createCustomer.mock.calls[1]).toEqual(createCustomer.mock.calls[0])
+})
+it.each(['annual', 'quarterly', 'monthly'] as const)(
+	'builds only one server-priced %s seat and the same session on a retry',
+	async (interval) => {
+		const { order, session, send, open } = fixture(interval)
+		for (let i = 0; i < 2; i++) {
+			const result = await send({
+				...sale,
+				priceId: 'egghead-pro-' + interval,
+				stripePriceId: 'price_' + interval,
+			})
+			expect(result.status).toBe(200)
+			expect(await result.json()).toEqual({
+				id: session.id,
+				url: session.url,
+				expires_at: session.expires_at,
+				livemode: true,
+			})
+		}
+		expect(open.mock.calls[0]).toEqual([
+			order,
+			{ idempotencyKey: 'egghead-subscription-checkout:' + id },
+		])
+		expect(open.mock.calls[1]).toEqual(open.mock.calls[0])
+		expect(order.line_items).toEqual([{ price: 'price_' + interval, quantity: 1 }])
+		expect(order.metadata).toEqual(order.subscription_data.metadata)
+		expect(order.success_url.startsWith(MEMBERSHIP_ORIGIN + '/thanks/subscription?')).toBe(true)
+	}
+)
+it('rejects mismatched prices, owners, live modes and existing subscriptions before starting checkout', async () => {
+	const f = fixture()
+	const refused = async (input = sale) => expect((await f.send(input)).status).toBe(503)
+	await refused({ ...sale, stripePriceId: 'price_other' })
+	for (const patch of [
+		{ active: false },
+		{ livemode: false },
+		{ product: 'prod_other' },
+		{ tiers: [{ up_to: 4, unit_amount: 1 }] },
+		{ recurring: { ...f.price.recurring, interval: 'month' } },
+	]) {
+		f.readPrice.mockResolvedValueOnce({ ...f.price, ...patch })
+		await refused()
+	}
+	for (const patch of [
+		{ livemode: false },
+		{ id: 'cus_other' },
+		{ deleted: true },
+		{ metadata: { ...customer.metadata, userId: 'other' } },
+	]) {
+		f.readCustomer.mockResolvedValueOnce({ ...customer, ...patch })
+		await refused()
+	}
+	f.plans.mockResolvedValueOnce({ has_more: false, data: [f.plan] })
+	await refused()
+	f.plans.mockResolvedValueOnce({ has_more: true, data: [] })
+	await refused()
+	expect(f.open).not.toHaveBeenCalled()
+})
+it('expires only the same open unpaid session, after a fresh check', async () => {
+	const f = fixture()
+	for (const patch of [
+		{ status: 'complete' },
+		{ status: 'expired' },
+		{ customer: 'cus_other' },
+		{ mode: 'payment' },
+		{ payment_intent: 'pi_processing' },
+		{ payment_status: 'paid' },
+		{ subscription: 'sub_created' },
+		{ metadata: { ...f.session.metadata, organizationId: 'another' } },
+		{ metadata: { ...f.session.metadata, egghead_checkout_id: 'another' } },
+		{ line_items: { ...f.session.line_items, data: [{ quantity: 2, price: f.price }] } },
+	]) {
+		f.lookup.mockResolvedValueOnce({ ...f.session, ...patch })
+		expect((await f.send(expire)).status).toBe('status' in patch ? 200 : 503)
+	}
+	expect(f.close).not.toHaveBeenCalled()
+	expect(await (await f.send(expire)).json()).toEqual({ status: 'expired' })
+	expect(f.close).toHaveBeenCalledOnce()
+})
+it("keeps billing available while sales are paused and limits it to the member's own plan", async () => {
+	const f = fixture()
+	const paused = { ...live, EGGHEAD_MEMBERSHIP_SALES: undefined }
+	for (const input of [sale, customerRequest, expire])
+		expect((await f.send(input, paused)).status).toBe(503)
+	expect(f.provider).not.toHaveBeenCalled()
+	f.plans.mockResolvedValue({ has_more: false, data: [f.plan] })
+	expect((await f.send(portal, paused)).status).toBe(200)
+	expect(f.openPortal).toHaveBeenCalledWith(
+		{ configuration: profile.id, customer: customerId, return_url: MEMBERSHIP_PROFILE },
+		{ idempotencyKey: 'egghead-pro-portal-' + id }
+	)
+	for (const patch of [
+		{ is_default: true },
+		{ active: false },
+		{ metadata: {} },
+		{ features: { ...profile.features, subscription_update: { enabled: true } } },
+	]) {
+		f.getProfile.mockResolvedValueOnce({ ...profile, ...patch })
+		expect((await f.send(portal)).status).toBe(503)
+	}
+	expect((await f.send({ ...portal, subscriptionId: 'sub_other' })).status).toBe(503)
+	f.plans.mockResolvedValueOnce({ has_more: false, data: [f.plan, { ...f.plan, id: 'sub_other' }] })
+	expect((await f.send(portal)).status).toBe(503)
+	expect(f.openPortal).toHaveBeenCalledOnce()
+})
+it('requires a separate operator, refuses ambiguous profiles and creates at most one new non-default profile', async () => {
+	const f = fixture()
+	expect(
+		(
+			await handleMembershipRequest(
+				signed(setupRequest, SETUP_PATH, key),
+				SETUP_PATH,
+				f.provider,
+				setup
+			)
+		).status
+	).toBe(401)
+	for (const override of [
+		live,
+		{ ...setup, EGGHEAD_MEMBERSHIP_ADAPTER: '1' },
+		{ ...setup, SUBSCRIPTION_PORTAL_SETUP_KEY: undefined },
+		{ ...setup, SUBSCRIPTION_BUILDER_HMAC_KEY: operator },
+		{ ...setup, EGGHEAD_MEMBERSHIP_SALES: '1' },
+	])
+		expect((await f.provision(override)).status).toBe(404)
+	expect(f.provider).not.toHaveBeenCalled()
+	for (const response of [
+		{ data: [], has_more: false },
+		{ data: [f.existing], has_more: true },
+		{ data: [f.existing, profile, profile], has_more: false },
+	]) {
+		f.listProfiles.mockResolvedValueOnce(response)
+		expect((await f.provision()).status).toBe(503)
+	}
+	expect(f.createProfile).not.toHaveBeenCalled()
+	expect(await (await f.provision()).json()).toEqual({ id: profile.id })
+	f.listProfiles.mockResolvedValueOnce({ data: [f.existing, profile], has_more: false })
+	expect(await (await f.provision()).json()).toEqual({ id: profile.id })
+	expect(f.createProfile).toHaveBeenCalledOnce()
+	expect(f.createProfile.mock.calls[0]?.[0]).not.toHaveProperty('is_default')
+	expect(f.createProfile.mock.calls[0]?.[0]).toMatchObject({
+		features: { subscription_cancel: { mode: 'at_period_end', proration_behavior: 'none' } },
+	})
+})
+it('keeps request and provider details out of failures', async () => {
+	const f = fixture()
+	f.createCustomer.mockRejectedValueOnce(new Error(customer.email))
+	const response = await f.send(customerRequest)
+	expect(response.status).toBe(503)
+	expect(await response.text()).toBe('')
+	expect(JSON.stringify(vi.mocked(console.warn).mock.calls)).not.toContain(customer.email)
+})

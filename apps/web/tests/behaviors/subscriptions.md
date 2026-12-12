@@ -1,28 +1,17 @@
 # Subscription lifecycle seam
 
-The writer remains local Docker only. Every membership write (checkout, Stripe/Inngest
-reconciliation and the `/team` seat actions) passes one gate, `assertMembershipWritesAllowed`:
-local Docker plus a Stripe test key. The `/team` page enables its forms by the same rule, and
-`scripts/subscription-boundaries.ts` fails if a `/team` action skips the gate. This change does not add production writer ownership, a data import, a new
-customer access promise, a table migration, or a dependency.
+Local Docker uses test-mode Stripe. Beta and previews have no production membership writer.
+The production writer is opt-in on egghead-web only. It needs an independent, constrained
+database connection, dedicated signed Stripe deliveries, erasure suppression, the
+membership reader and namespaced Inngest events. Team mutations remain local.
+The app checks a verified, signed-in account, the current grant and billing history,
+one seat and the exact offer before starting an individual checkout.
 
-New sales also require `EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED=1`, a webhook secret and
-the erasure suppression key. Pausing sales leaves paid sessions and renewals running.
-See the [checkout runbook](../../src/subscriptions/CHECKOUT.md) for buyer verification,
-ownership and Support handling.
-
-## Precondition for the production block
-
-Blocking membership writes outside local Docker strands nothing only because no CourseBuilder
-subscription exists yet. Desk evidence, 2026-11-18: CourseBuilder checkout has never run live;
-no recent live Stripe checkout session came from CourseBuilder; the only live
-CourseBuilder Stripe endpoint is beta's (`checkout.session.completed`,
-`customer.subscription.created/updated/deleted`), and beta runs with `commerceWritesAllowed=false`.
-So there are no CourseBuilder subscriptions to renew and no open CourseBuilder checkout sessions.
-Re-check this before any deploy that lets CourseBuilder sell, and lift the block only through the
-cutover gate. Lifting the block does not make CourseBuilder the writer for every subscription:
-each event and command still routes by the Stripe customer's ownership marker (see "Ownership
-seam").
+New sales are separately gated on web and builder. Pausing them must preserve delivery,
+renewals, the billing portal and the buyer’s access. The first session makes disabling
+the writer unsafe. See the [checkout runbook](../../src/subscriptions/CHECKOUT.md) for
+production checks, the individual pilot, rollback and support. No imported customer
+changes ownership at checkout.
 
 ## Ownership
 

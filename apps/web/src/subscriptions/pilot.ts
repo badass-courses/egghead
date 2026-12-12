@@ -1,0 +1,157 @@
+import {
+  isMembershipCustomer,
+  MEMBERSHIP_PROFILE,
+  PORTAL_LABEL,
+} from "@egghead/core/membership-offer";
+export { isMembershipCustomer } from "@egghead/core/membership-offer";
+import type { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
+import { z } from "zod";
+import { builderPortal } from "./builder-payments";
+import { productionWriterRequested } from "./production";
+import { FixedMessageError } from "./alerts";
+import { isEggheadSubscription } from "./shadow/tenant";
+
+type StripeClient = StripePaymentAdapter["stripe"];
+
+export function isIndividualSelection(offer: unknown, seats: unknown) {
+  return offer === "individual" && seats === 1;
+}
+
+/** Stripe list is current but case-sensitive. Search additionally finds old
+ * mixed-case spellings. Never reuse a result as proof of identity or ownership.
+ */
+export async function hasOverlappingBilling(
+  stripe: StripeClient,
+  email: string,
+  customerId?: string,
+) {
+  const ids = new Set<string>();
+  if (customerId) ids.add(customerId);
+  const normalized = email.trim().toLowerCase();
+  const exact = [...new Set([email, normalized])];
+  const pages = await Promise.all(
+    exact.map((value) => stripe.customers.list({ email: value, limit: 25 })),
+  );
+  for (const page of pages) {
+    if (page.has_more) return true;
+    for (const customer of page.data) ids.add(customer.id);
+  }
+  const match = await stripe.customers.search({
+    query: `email:${JSON.stringify(normalized)}`,
+    limit: 25,
+  });
+  if (match.has_more) return true;
+  for (const customer of match.data) ids.add(customer.id);
+  // Very large histories and incomplete reads require review before checkout.
+  if (ids.size > 10) return true;
+  const histories = await Promise.all(
+    Array.from(ids, async (customer) => ({
+      customer,
+      page: await stripe.subscriptions.list({ customer, status: "all", limit: 100 }),
+    })),
+  );
+  for (const { customer, page } of histories) {
+    if (page.has_more) return true;
+    for (const sub of page.data) {
+      if (sub.status === "canceled" || sub.status === "incomplete_expired") continue;
+      if (
+        customer === customerId ||
+        sub.items.has_more ||
+        sub.items.data.length === 0 ||
+        sub.metadata["site"] === "egghead.io" ||
+        sub.metadata["site"] === "egghead" ||
+        sub.items.data.some((item) => isEggheadSubscription({ items: { data: [item] } }, {}))
+      )
+        return true;
+    }
+  }
+  return false;
+}
+
+const disabled = z.object({ enabled: z.literal(false) });
+const portalSettings = z.object({
+  id: z.string(),
+  active: z.literal(true),
+  livemode: z.literal(true),
+  is_default: z.literal(false),
+  default_return_url: z.literal(MEMBERSHIP_PROFILE),
+  metadata: z.object({ egghead_portal: z.literal(PORTAL_LABEL) }),
+  features: z.object({
+    subscription_cancel: z.object({
+      enabled: z.literal(true),
+      mode: z.literal("at_period_end"),
+      proration_behavior: z.literal("none"),
+    }),
+    payment_method_update: z.object({ enabled: z.literal(true) }),
+    subscription_update: disabled,
+    customer_update: disabled,
+    invoice_history: disabled,
+  }),
+});
+
+export async function membershipPortalConfiguration(stripe: StripeClient) {
+  const id = process.env["SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION"];
+  if (!id) throw new FixedMessageError("Membership portal is not configured");
+  const config = portalSettings.safeParse(await stripe.billingPortal.configurations.retrieve(id));
+  if (!config.success || config.data.id !== id)
+    throw new FixedMessageError("Unsafe membership portal configuration");
+  return id;
+}
+
+export async function membershipPortal(
+  stripe: StripeClient,
+  customerId: string,
+  subscriptionId: string,
+  userId: string,
+  returnUrl: string,
+) {
+  const record = await stripe.customers.retrieve(customerId);
+  if (
+    record.deleted ||
+    !record.livemode ||
+    record.id !== customerId ||
+    !isMembershipCustomer(record.metadata, userId)
+  )
+    return null;
+  const history = await stripe.subscriptions.list({
+    customer: customerId,
+    status: "all",
+    limit: 100,
+  });
+  if (
+    history.has_more ||
+    !history.data.length ||
+    !history.data.some((row) => row.id === subscriptionId) ||
+    !history.data.every(
+      (row) =>
+        row.customer === customerId &&
+        row.livemode &&
+        row.metadata["userId"] === userId &&
+        row.metadata["productId"] === "egghead-pro" &&
+        z.uuid().safeParse(row.metadata["egghead_checkout_id"]).success &&
+        row.metadata["egghead_checkout"] === "membership-v1" &&
+        row.metadata["egghead_owner"] === "cb" &&
+        row.metadata["site"] === "egghead.io" &&
+        (row.id === subscriptionId ||
+          row.status === "canceled" ||
+          row.status === "incomplete_expired"),
+    )
+  )
+    return null;
+  const configuration = await membershipPortalConfiguration(stripe);
+  if (productionWriterRequested())
+    return builderPortal({ action: "portal", customerId, subscriptionId, userId });
+  const session = await stripe.billingPortal.sessions.create({
+    customer: customerId,
+    configuration,
+    return_url: returnUrl,
+  });
+  return session.livemode &&
+    session.customer === customerId &&
+    (typeof session.configuration === "string"
+      ? session.configuration
+      : session.configuration?.id) === configuration &&
+    new URL(session.url).origin === "https://billing.stripe.com"
+    ? session.url
+    : null;
+}

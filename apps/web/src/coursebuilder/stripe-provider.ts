@@ -2,6 +2,7 @@ import StripeProvider, { StripePaymentAdapter } from "@coursebuilder/commerce/st
 import type { PaymentsProviderConfig } from "@coursebuilder/core/types";
 
 import { getEggheadRuntime } from "../db/local-docker";
+import { productionWriterRequested, subscriptionWriterOptions } from "../subscriptions/production";
 import { getEnv } from "../env";
 import { assertEggheadSubscriptionTenant } from "../subscriptions/tenant";
 import type { TenantCatalogue } from "../subscriptions/shadow/tenant";
@@ -144,10 +145,35 @@ export function getSiteUrl() {
   return (configuredUrl ?? "http://localhost:3008").replace(TRAILING_SLASH, "");
 }
 
-export function getStripeProvider() {
-  const stripeToken = getEnv("STRIPE_SECRET_TOKEN");
-  const stripeWebhookSecret = getEnv("STRIPE_WEBHOOK_SECRET");
+// Keep the restricted membership reader's expansions separate from purchases.
+class MembershipStripePaymentAdapter extends EggheadStripePaymentAdapter {
+  override async getCheckoutSession(sessionId: string) {
+    return this.stripe.checkout.sessions.retrieve(sessionId, {
+      expand: ["customer", "subscription"],
+    });
+  }
+}
 
+export function getStripeProvider() {
+  return configuredProvider(getEnv("STRIPE_SECRET_TOKEN"), getEnv("STRIPE_WEBHOOK_SECRET"));
+}
+
+/** Keep the live membership key out of generic checkout and workshop handlers. */
+export function getMembershipStripeProvider() {
+  if (!productionWriterRequested()) return getStripeProvider();
+  subscriptionWriterOptions();
+  return configuredProvider(
+    process.env["SUBSCRIPTION_STRIPE_READ_KEY"],
+    process.env["SUBSCRIPTION_STRIPE_WEBHOOK_SECRET"],
+    MembershipStripePaymentAdapter,
+  );
+}
+
+function configuredProvider(
+  stripeToken: string | undefined,
+  stripeWebhookSecret: string | undefined,
+  Adapter = EggheadStripePaymentAdapter,
+) {
   if (!stripeToken || !stripeWebhookSecret) {
     return null;
   }
@@ -158,7 +184,7 @@ export function getStripeProvider() {
     errorRedirectUrl: `${siteUrl}/pricing?error=checkout`,
     baseSuccessUrl: siteUrl,
     cancelUrl: `${siteUrl}/pricing`,
-    paymentsAdapter: new EggheadStripePaymentAdapter({
+    paymentsAdapter: new Adapter({
       stripeToken,
       stripeWebhookSecret,
     }),

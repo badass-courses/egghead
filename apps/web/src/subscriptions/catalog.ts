@@ -4,12 +4,11 @@ import { and, eq } from "drizzle-orm";
 import { merchantAccount as merchantAccountTable, products } from "../db/schema";
 import { mySqlDrizzleAdapter } from "@coursebuilder/adapter-drizzle/mysql";
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
-import { drizzle } from "drizzle-orm/mysql2";
 import { getEggheadDatabase } from "../db/adapter";
-import { getEggheadMysqlPool } from "../db/local-docker";
 import { mysqlTable } from "../db/mysql-table";
-import { eggheadCourseBuilderSchema } from "../db/schema";
-import { getLocalMembershipServices } from "../local-membership/catalog";
+import { productionWriterRequested } from "./production";
+import { getMembershipDatabase } from "./database";
+import { PRO_PRODUCT, proOffer } from "./public-offer";
 import { membershipConfiguration } from "./configuration";
 
 /** Generic checkout cannot bind a subscription to our signed-in buyer.
@@ -27,11 +26,10 @@ export async function isMembershipProduct(productId: string) {
 export function getMembershipServices() {
   const configuration = membershipConfiguration(process.env);
   if (!configuration) return null;
-  if (configuration.localPreview) return { ...getLocalMembershipServices(), configuration };
-  const db = drizzle(getEggheadMysqlPool(), {
-    schema: eggheadCourseBuilderSchema,
-    mode: "default",
-  });
+  const db =
+    configuration.localPreview || productionWriterRequested()
+      ? getMembershipDatabase()
+      : getEggheadDatabase();
   return {
     db,
     configuration,
@@ -80,6 +78,7 @@ export function isActiveMembershipProduct(
 }
 
 export function membershipPrices(product: Product) {
+  if (product.id === PRO_PRODUCT) return (product.prices ?? []).filter((price) => proOffer(price));
   return (product.prices ?? (product.price ? [product.price] : [])).filter(
     (price) =>
       isPriceAvailable(price) &&
@@ -95,7 +94,16 @@ export async function getActiveMembershipProduct(productId: string) {
   )
     return null;
   const product = await services.adapter.getProduct(productId, false);
-  if (!isActiveMembershipProduct(product)) return null;
+  if (!product || product.id !== productId) return null;
+  if (productId === PRO_PRODUCT) {
+    if (
+      product.status !== 1 ||
+      product.type !== "membership" ||
+      product.fields.state !== "published" ||
+      product.fields.stripeLivemode !== services.configuration.live
+    )
+      return null;
+  } else if (!isActiveMembershipProduct(product)) return null;
   const merchantProduct = await services.adapter.getMerchantProductForProductId(productId);
   if (merchantProduct?.status !== 1 || !merchantProduct.identifier) return null;
   const merchantAccount = await services.db.query.merchantAccount.findFirst({
@@ -119,6 +127,17 @@ export async function getActiveMembershipProduct(productId: string) {
     }),
   );
   const prices = mappedPrices.filter((price) => price !== null);
+  if (
+    productId === PRO_PRODUCT &&
+    (prices.length !== 3 ||
+      new Set(prices.map(proOffer)).size !== 3 ||
+      prices.some(
+        (price) =>
+          price.fields.stripe?.productIdentifier !== merchantProduct.identifier ||
+          price.fields.stripe?.livemode !== services.configuration.live,
+      ))
+  )
+    return null;
   return prices.length ? { ...product, prices } : null;
 }
 

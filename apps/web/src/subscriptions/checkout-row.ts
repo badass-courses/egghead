@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
-import { getEggheadDatabase } from "../db/adapter";
+import { getMembershipDatabase } from "./database";
 import { merchantSubscription, subscription } from "../db/schema";
 import { FixedMessageError, SubscriptionDataError } from "./alerts";
 import { initialCheckoutState } from "./checkout-state";
@@ -18,7 +18,7 @@ export async function persistCheckoutSubscription(
     buyerId: string;
     snapshot: SubscriptionSnapshot;
   },
-  db: Pick<ReturnType<typeof getEggheadDatabase>, "transaction"> = getEggheadDatabase(),
+  db: Pick<ReturnType<typeof getMembershipDatabase>, "transaction"> = getMembershipDatabase(),
 ) {
   return db.transaction(async (transaction) => {
     const [merchant] = await transaction

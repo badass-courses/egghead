@@ -6,7 +6,7 @@ import { Button } from "@egghead/ui/button";
 import { Container } from "@egghead/ui/container";
 
 import { getCurrentUser } from "../../../../coursebuilder/current-user";
-import { membershipWritesAllowed } from "../../../../subscriptions/write-policy";
+import { teamWritesAllowed } from "../../../../subscriptions/write-policy";
 import { getTeamInviteDetails, getTeamMembershipForUser } from "../../../../subscriptions/team";
 import {
   teamInviteMatchesEmail,
@@ -158,7 +158,7 @@ async function TeamInviteContent({
   const emailMatches = !currentUser?.id || teamInviteMatchesEmail(payload, currentUser.email ?? "");
   const callbackParams = new URLSearchParams({ callbackUrl: invitePath(token) });
   // The same gate the accept action enforces.
-  const writesAllowed = membershipWritesAllowed();
+  const writesAllowed = teamWritesAllowed();
 
   return (
     <Container

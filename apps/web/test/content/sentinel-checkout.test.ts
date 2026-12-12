@@ -25,6 +25,10 @@ vi.mock("next/navigation", () => ({
     throw new Error(`NEXT_REDIRECT:${path}`);
   },
 }));
+vi.mock("../../src/subscriptions/database", () => ({
+  getMembershipDatabase: deps.database,
+  getCourseBuilderAdapter: deps.database,
+}));
 vi.mock("../../src/db/adapter", () => ({
   getEggheadDatabase: deps.database,
   getCourseBuilderAdapter: deps.database,

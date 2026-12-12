@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 import { and, eq } from "drizzle-orm";
 
-import { getEggheadDatabase } from "../db/adapter";
+import { getMembershipDatabase } from "./database";
 import {
   organization,
   organizationMembershipRoles,
@@ -17,7 +17,7 @@ type PersonalOrganizationUser = {
 };
 
 export async function ensurePersonalOrganization(user: PersonalOrganizationUser) {
-  const db = getEggheadDatabase();
+  const db = getMembershipDatabase();
   const organizationName = `egghead-personal:${user.id}`;
   const key = createHash("sha256").update(user.id).digest("hex");
 

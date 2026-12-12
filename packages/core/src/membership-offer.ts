@@ -1,0 +1,109 @@
+// The current public Pro prices, checked against Stripe and /api/pricing.
+// Each band sets the price of *every* seat in cents. There is no flat fee.
+export const PRO_PRODUCT = "egghead-pro";
+export const PRO_BANDS = [4, 9, 29, 49, 79, 99, null] as const;
+const rates = {
+  annual: [15000, 14200, 13500, 12700, 11200, 9700, 8200],
+  quarterly: [7000, 6600, 6300, 5900, 5200, 4500, 3800],
+  monthly: [2500, 2300, 2200, 2100, 1800, 1600, 1300],
+} as const;
+export type ProInterval = keyof typeof rates;
+
+export function proInterval(interval: string, count: number): ProInterval | null {
+  if (interval === "year" && count === 1) return "annual";
+  if (interval === "month" && count === 3) return "quarterly";
+  if (interval === "month" && count === 1) return "monthly";
+  return null;
+}
+
+export function proSeatCents(interval: ProInterval, seats: number) {
+  if (!Number.isInteger(seats) || seats < 1 || seats > 100)
+    throw new Error("Invalid membership quantity");
+  const band = PRO_BANDS.findIndex((end) => end === null || seats <= end);
+  const cents = rates[interval][band];
+  if (!cents) throw new Error("No matching Pro price");
+  return cents;
+}
+
+/** Only a new, single-purpose customer can enter the membership portal. */
+export function isMembershipCustomer(metadata: Record<string, string>, userId: string) {
+  return (
+    metadata["userId"] === userId &&
+    metadata["site"] === "egghead.io" &&
+    !metadata["client_id"] &&
+    metadata["egghead_checkout"] === "membership-v1" &&
+    metadata["egghead_owner_timeline"] === "cb@0" &&
+    metadata["egghead_owner"] === "cb" &&
+    metadata["egghead_owner_generation"] === "1"
+  );
+}
+
+/** The server supplies every reference and sets the same provenance on the
+ * session and subscription. A customer cannot supply Stripe metadata.
+ */
+export function hostedMembershipCheckout({
+  userId,
+  organizationId,
+  productId,
+  priceId,
+  country,
+  token,
+  stripePriceId,
+  customerId,
+  quantity,
+  origin,
+  live,
+}: {
+  userId: string;
+  organizationId: string;
+  productId: string;
+  priceId: string;
+  country: string;
+  token: string;
+  stripePriceId: string;
+  customerId: string;
+  quantity: number;
+  origin: string;
+  live: boolean;
+}) {
+  const metadata = {
+    site: "egghead.io",
+    country,
+    productId,
+    priceId,
+    userId,
+    organizationId,
+    bulk: String(quantity > 1),
+    // ADR-0001 §11.2. Subscription-mode Checkout rejects payment_intent_data, so
+    // the flag goes on the session and the subscription.
+    egghead_owner: "cb",
+    egghead_checkout: "membership-v1",
+    egghead_checkout_id: token,
+  };
+  return {
+    mode: "subscription" as const,
+    payment_method_types: ["card"] satisfies ["card"],
+    line_items: [{ price: stripePriceId, quantity }],
+    customer: customerId,
+    client_reference_id: userId,
+    metadata,
+    subscription_data: { metadata },
+    success_url: `${origin}/thanks/subscription?session_id={CHECKOUT_SESSION_ID}`,
+    cancel_url: `${origin}/pricing?${live ? "checkout=individual&" : ""}cancelled=1`,
+  };
+}
+
+export function membershipCustomerMetadata(userId: string) {
+  return {
+    userId,
+    site: "egghead.io",
+    egghead_checkout: "membership-v1",
+    egghead_owner: "cb",
+    egghead_owner_timeline: "cb@0",
+    egghead_owner_generation: "1",
+  };
+}
+
+export const MEMBERSHIP_ORIGIN = "https://egghead-web.vercel.app";
+export const MEMBERSHIP_PROFILE = MEMBERSHIP_ORIGIN + "/profile";
+export const PORTAL_LABEL = "egghead-individual-v1";

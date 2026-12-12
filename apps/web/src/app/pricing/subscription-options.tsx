@@ -6,11 +6,13 @@ import { Button } from "@egghead/ui/button";
 
 import { startSubscriptionCheckout } from "./actions";
 
+import { proSeatCents, type ProInterval } from "../../subscriptions/public-offer";
 import { MAX_TEAM_SEATS, MIN_TEAM_SEATS } from "../../subscriptions/team-contracts";
 
 export type SubscriptionOption = {
   productId: string;
   priceId: string;
+  volume?: ProInterval | null;
   label: string;
   intervalCount: number;
   name: string;
@@ -22,6 +24,7 @@ export type SubscriptionOption = {
 };
 
 type SubscriptionOptionsProps = {
+  individual?: boolean;
   checkoutAvailable: boolean;
   configured: boolean;
   options: SubscriptionOption[];
@@ -49,6 +52,7 @@ function IncludedIcon() {
 }
 
 export function SubscriptionOptions({
+  individual = false,
   checkoutAvailable,
   configured,
   options,
@@ -71,11 +75,18 @@ export function SubscriptionOptions({
       : `${selectedOption.intervalCount} ${selectedOption.billingInterval}s`;
   const membershipName = options.at(0)?.name ?? selectedOption.name;
   const teamPurchase = quantity >= MIN_TEAM_SEATS;
+  const unitCents = selectedOption.volume
+    ? proSeatCents(selectedOption.volume, quantity)
+    : Math.round(selectedOption.unitAmount * 100);
+  const quotedCents = unitCents * quantity;
+  const pricePerSeat = selectedOption.volume
+    ? new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(unitCents / 100)
+    : selectedOption.price;
   const totalPrice = new Intl.NumberFormat("en-US", {
     style: "currency",
     currency: selectedOption.currency,
     maximumFractionDigits: Number.isInteger(selectedOption.unitAmount) ? 0 : 2,
-  }).format(selectedOption.unitAmount * quantity);
+  }).format(quotedCents / 100);
 
   return (
     <article className="overflow-hidden rounded-2xl bg-well shadow-well">
@@ -134,41 +145,52 @@ export function SubscriptionOptions({
               <span className="mb-2 text-lg font-extrabold text-muted-foreground">/{cadence}</span>
             </p>
             <p className="text-xs font-bold text-muted-foreground">
-              {selectedOption.price} per seat. Billed every {cadence}. Cancel anytime.
+              {pricePerSeat} per seat. Billed every {cadence}. Cancel anytime.
             </p>
           </div>
 
-          <div className="mx-auto grid w-full max-w-[24rem] gap-2">
-            <div className="flex items-center justify-center gap-3">
-              <label className="text-sm font-extrabold" htmlFor="subscription-seats">
-                Seats
-              </label>
-              <input
-                aria-describedby="subscription-seats-help"
-                aria-label="Seats"
-                className="h-12 w-24 rounded-xl border border-border-strong bg-well px-3 text-center text-lg font-black tabular-nums shadow-well focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-                id="subscription-seats"
-                max={MAX_TEAM_SEATS}
-                min={1}
-                onChange={(event) => {
-                  const nextQuantity = event.currentTarget.valueAsNumber;
-                  if (Number.isInteger(nextQuantity)) {
-                    setQuantity(Math.min(MAX_TEAM_SEATS, Math.max(1, nextQuantity)));
-                  }
-                }}
-                type="number"
-                value={quantity}
-              />
+          {individual ? (
+            <div className="grid gap-2 text-sm">
+              <p>
+                For existing egghead accounts. Sign in and watch your paid lessons on this site.
+              </p>
+              <a className="underline" href="https://egghead.io/pricing">
+                New to egghead or buying for a team? Use the main site.
+              </a>
             </div>
-            <p
-              className="whitespace-nowrap text-xs font-semibold text-muted-foreground"
-              id="subscription-seats-help"
-            >
-              {teamPurchase
-                ? "Team account created after checkout."
-                : "2+ seats create a team account."}
-            </p>
-          </div>
+          ) : (
+            <div className="mx-auto grid w-full max-w-[24rem] gap-2">
+              <div className="flex items-center justify-center gap-3">
+                <label className="text-sm font-extrabold" htmlFor="subscription-seats">
+                  Seats
+                </label>
+                <input
+                  aria-describedby="subscription-seats-help"
+                  aria-label="Seats"
+                  className="h-12 w-24 rounded-xl border border-border-strong bg-well px-3 text-center text-lg font-black tabular-nums shadow-well focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                  id="subscription-seats"
+                  max={MAX_TEAM_SEATS}
+                  min={1}
+                  onChange={(event) => {
+                    const nextQuantity = event.currentTarget.valueAsNumber;
+                    if (Number.isInteger(nextQuantity)) {
+                      setQuantity(Math.min(MAX_TEAM_SEATS, Math.max(1, nextQuantity)));
+                    }
+                  }}
+                  type="number"
+                  value={quantity}
+                />
+              </div>
+              <p
+                className="whitespace-nowrap text-xs font-semibold text-muted-foreground"
+                id="subscription-seats-help"
+              >
+                {teamPurchase
+                  ? "Team account created after checkout."
+                  : "2+ seats create a team account."}
+              </p>
+            </div>
+          )}
         </div>
 
         {!checkoutAvailable ? (
@@ -177,8 +199,10 @@ export function SubscriptionOptions({
           </p>
         ) : signedIn ? (
           <form action={startSubscriptionCheckout} className="grid gap-3">
+            {individual ? <input name="checkout" type="hidden" value="individual" /> : null}
             <input name="productId" type="hidden" value={selectedOption.productId} />
             <input name="priceId" type="hidden" value={selectedOption.priceId} />
+            <input name="quotedCents" type="hidden" value={quotedCents} />
             <input name="quantity" type="hidden" value={quantity} />
             <Button className="w-full" disabled={!checkoutAvailable} size="lg" type="submit">
               {teamPurchase
@@ -194,7 +218,11 @@ export function SubscriptionOptions({
         ) : (
           <Link
             className="press inline-flex items-center justify-center rounded-full border border-yolk-shadow/40 bg-yolk-grad px-9 pt-[17px] pb-[15px] text-lg font-extrabold text-yolk-foreground shadow-btn hover:shadow-btn-hover"
-            href="/login?callbackUrl=/pricing"
+            href={
+              individual
+                ? "/login?callbackUrl=%2Fpricing%3Fcheckout%3Dindividual"
+                : "/login?callbackUrl=/pricing"
+            }
           >
             Sign in to subscribe
           </Link>

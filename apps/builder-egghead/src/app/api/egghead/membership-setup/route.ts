@@ -1,0 +1,9 @@
+import { SETUP_PATH } from '@egghead/core/membership-request'
+import { handleMembershipRequest } from '@/server/membership/requests'
+import { membershipStripe } from '@/server/membership/provider'
+
+export const runtime = 'nodejs'
+
+export async function POST(request: Request) {
+	return handleMembershipRequest(request, SETUP_PATH, membershipStripe)
+}

@@ -20,7 +20,7 @@ import {
   teamInviteMatchesEmail,
   verifyTeamInviteToken,
 } from "../../subscriptions/team-invite-token";
-import { assertMembershipWritesAllowed } from "../../subscriptions/write-policy";
+import { assertTeamWritesAllowed } from "../../subscriptions/write-policy";
 
 const subscriptionIdSchema = z.string().min(1).max(191);
 const userIdSchema = z.string().min(1).max(255);
@@ -48,7 +48,7 @@ function teamInvitePath(token: string) {
 }
 
 export async function acceptTeamInvite(formData: FormData) {
-  assertMembershipWritesAllowed();
+  assertTeamWritesAllowed();
 
   const token = formData.get("token");
   if (typeof token !== "string") redirect("/team");
@@ -89,7 +89,7 @@ export async function acceptTeamInvite(formData: FormData) {
 }
 
 export async function claimTeamSeat(formData: FormData) {
-  assertMembershipWritesAllowed();
+  assertTeamWritesAllowed();
 
   const currentUser = await getCurrentUser();
   if (!currentUser?.id) redirect("/login?callbackUrl=%2Fteam");
@@ -111,7 +111,7 @@ export async function claimTeamSeat(formData: FormData) {
 }
 
 export async function inviteTeamMember(formData: FormData) {
-  assertMembershipWritesAllowed();
+  assertTeamWritesAllowed();
 
   const currentUser = await getCurrentUser();
   if (!currentUser?.id) redirect("/login?callbackUrl=%2Fteam");
@@ -156,7 +156,7 @@ export async function inviteTeamMember(formData: FormData) {
 }
 
 export async function removeTeamMember(formData: FormData) {
-  assertMembershipWritesAllowed();
+  assertTeamWritesAllowed();
 
   const currentUser = await getCurrentUser();
   if (!currentUser?.id) redirect("/login?callbackUrl=%2Fteam");
@@ -177,7 +177,7 @@ export async function removeTeamMember(formData: FormData) {
 }
 
 export async function prepareTeamSeatReduction(formData: FormData) {
-  assertMembershipWritesAllowed();
+  assertTeamWritesAllowed();
   const user = await getCurrentUser();
   if (!user?.id) redirect("/login?callbackUrl=%2Fteam");
   const selection = z

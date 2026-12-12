@@ -1,0 +1,236 @@
+import { createHash } from 'node:crypto'
+import {
+	hostedMembershipCheckout,
+	isMembershipCustomer,
+	membershipCustomerMetadata,
+	MEMBERSHIP_ORIGIN,
+	MEMBERSHIP_PROFILE,
+	PRO_PRODUCT,
+	proInterval,
+	proSeatCents,
+	type ProInterval,
+} from '@egghead/core/membership-offer'
+import type { MembershipRequest } from '@egghead/core/membership-request'
+import { isErasureSentinelUser } from '@egghead/core/erasure-sentinel'
+import type { Client, Environment } from './requests'
+import { checkProfile } from './portal'
+
+function refuse(): never {
+	throw new Error('Membership operation unavailable')
+}
+function hash(value: string) {
+	return createHash('sha256').update(value).digest('hex')
+}
+function priceFor(id: string, env: Environment) {
+	const interval = (['annual', 'quarterly', 'monthly'] as const).find(
+		(term) => id === PRO_PRODUCT + '-' + term
+	)
+	if (!interval) refuse()
+	const price = env['EGGHEAD_PRO_' + interval.toUpperCase() + '_PRICE']
+	if (!price || !/^price_[a-zA-Z0-9]+$/.test(price)) refuse()
+	return { interval, price }
+}
+function sameOrder(tags: Record<string, string> | null, userId: string) {
+	return (
+		tags &&
+		tags['site'] === 'egghead.io' &&
+		tags['egghead_checkout'] === 'membership-v1' &&
+		tags['egghead_owner'] === 'cb' &&
+		!tags['client_id'] &&
+		tags['userId'] === userId &&
+		tags['organizationId'] &&
+		tags['bulk'] === 'false' &&
+		tags['productId'] === PRO_PRODUCT &&
+		tags['priceId'] &&
+		tags['egghead_checkout_id']
+	)
+}
+async function profile(stripe: Client, env: Environment) {
+	const id = env['SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION']
+	if (!id || !/^bpc_[a-zA-Z0-9]+$/.test(id)) refuse()
+	return checkProfile(await stripe.billingPortal.configurations.retrieve(id), id)
+}
+async function verifyPrice(
+	stripe: Client,
+	priceId: string,
+	interval: ProInterval,
+	env: Environment
+) {
+	const row = await stripe.prices.retrieve(priceId, { expand: ['tiers'] })
+	const first = row.tiers?.[0]
+	const cents = proSeatCents(interval, 1)
+	if (
+		!row.active ||
+		!row.livemode ||
+		row.id !== priceId ||
+		row.type !== 'recurring' ||
+		!row.recurring ||
+		!env['EGGHEAD_PRO_PRODUCT'] ||
+		row.product !== env['EGGHEAD_PRO_PRODUCT'] ||
+		row.currency !== 'usd' ||
+		row.billing_scheme !== 'tiered' ||
+		row.tiers_mode !== 'volume' ||
+		row.transform_quantity ||
+		row.recurring.usage_type !== 'licensed' ||
+		row.recurring.trial_period_days ||
+		proInterval(row.recurring.interval, row.recurring.interval_count) !== interval ||
+		!first ||
+		first.up_to !== 4 ||
+		first.unit_amount !== cents ||
+		first.flat_amount ||
+		(first.unit_amount_decimal !== null && Number(first.unit_amount_decimal) !== cents) ||
+		(first.flat_amount_decimal != null && Number(first.flat_amount_decimal) !== 0)
+	)
+		refuse()
+}
+type WithCustomer = Exclude<MembershipRequest, { action: 'customer' }>
+async function authorizedCustomer(stripe: Client, input: WithCustomer) {
+	const customer = await stripe.customers.retrieve(input.customerId)
+	if (
+		customer.deleted ||
+		!customer.livemode ||
+		customer.id !== input.customerId ||
+		!customer.email ||
+		isErasureSentinelUser({ email: customer.email }) ||
+		!isMembershipCustomer(customer.metadata, input.userId)
+	)
+		refuse()
+}
+async function expire(
+	stripe: Client,
+	input: Extract<MembershipRequest, { action: 'expire' }>,
+	env: Environment
+) {
+	const session = await stripe.checkout.sessions.retrieve(input.sessionId, {
+		expand: ['line_items'],
+	})
+	const tags = session.metadata
+	const lines = session.line_items
+	if (
+		session.id !== input.sessionId ||
+		session.customer !== input.customerId ||
+		!session.livemode ||
+		session.mode !== 'subscription' ||
+		session.client_reference_id !== input.userId ||
+		!tags ||
+		!sameOrder(tags, input.userId) ||
+		tags['organizationId'] !== input.organizationId ||
+		tags['egghead_checkout_id'] !== input.attempt ||
+		!lines ||
+		lines.has_more ||
+		lines.data.length !== 1 ||
+		lines.data[0]?.quantity !== 1 ||
+		lines.data[0].price?.id !== priceFor(tags['priceId'] ?? '', env).price
+	)
+		refuse()
+	if (session.status === 'complete' || session.status === 'expired')
+		return { status: session.status }
+	if (
+		session.status !== 'open' ||
+		session.payment_status !== 'unpaid' ||
+		session.payment_intent ||
+		session.subscription
+	)
+		refuse()
+	const closed = await stripe.checkout.sessions.expire(
+		session.id,
+		{},
+		{
+			idempotencyKey: 'egghead-expire-' + input.attempt,
+		}
+	)
+	if (closed.id !== session.id || closed.status !== 'expired' || !closed.livemode) refuse()
+	return { status: closed.status }
+}
+
+/** No arbitrary Stripe methods, parameters, redirects, quantities or updates.
+ * Recheck the account and the configured price even for an authenticated caller.
+ */
+export async function runPayment(
+	stripe: Client,
+	input: MembershipRequest,
+	requestId: string,
+	env: Environment
+) {
+	if (input.action === 'customer') {
+		const customer = await stripe.customers.create(
+			{ email: input.email, metadata: membershipCustomerMetadata(input.userId) },
+			{
+				idempotencyKey: 'egghead-pro-customer-' + hash(input.userId),
+			}
+		)
+		if (
+			!customer.livemode ||
+			customer.email !== input.email ||
+			!isMembershipCustomer(customer.metadata, input.userId)
+		)
+			refuse()
+		return { id: customer.id }
+	}
+	await authorizedCustomer(stripe, input)
+	if (input.action === 'expire') return expire(stripe, input, env)
+	const subscriptions = await stripe.subscriptions.list({
+		customer: input.customerId,
+		status: 'all',
+		limit: 100,
+	})
+	if (subscriptions.has_more) refuse()
+	const configuration = await profile(stripe, env)
+	for (const row of subscriptions.data) {
+		if (
+			!row.livemode ||
+			row.customer !== input.customerId ||
+			!sameOrder(row.metadata, input.userId)
+		)
+			refuse()
+		if (input.action === 'portal' && row.id === input.subscriptionId) continue
+		if (row.status !== 'canceled' && row.status !== 'incomplete_expired') refuse()
+	}
+	if (input.action === 'portal') {
+		if (!subscriptions.data.some((row) => row.id === input.subscriptionId)) refuse()
+		const session = await stripe.billingPortal.sessions.create(
+			{ customer: input.customerId, configuration, return_url: MEMBERSHIP_PROFILE },
+			{ idempotencyKey: 'egghead-pro-portal-' + requestId }
+		)
+		if (
+			!session.livemode ||
+			session.customer !== input.customerId ||
+			session.configuration !== configuration ||
+			new URL(session.url).origin !== 'https://billing.stripe.com'
+		)
+			refuse()
+		return { url: session.url }
+	}
+	const { price, interval } = priceFor(input.priceId, env)
+	if (price !== input.stripePriceId) refuse()
+	await verifyPrice(stripe, price, interval, env)
+	const params = hostedMembershipCheckout({
+		userId: input.userId,
+		organizationId: input.organizationId,
+		customerId: input.customerId,
+		country: input.country,
+		token: input.attempt,
+		productId: PRO_PRODUCT,
+		priceId: input.priceId,
+		stripePriceId: price,
+		quantity: 1,
+		live: true,
+		origin: MEMBERSHIP_ORIGIN,
+	})
+	const session = await stripe.checkout.sessions.create(params, {
+		idempotencyKey: 'egghead-subscription-checkout:' + input.attempt,
+	})
+	if (
+		!session.livemode ||
+		session.status !== 'open' ||
+		session.mode !== 'subscription' ||
+		session.customer !== input.customerId ||
+		session.metadata?.['egghead_checkout_id'] !== input.attempt ||
+		session.amount_total !== proSeatCents(interval, 1) ||
+		session.currency !== 'usd' ||
+		!session.url ||
+		new URL(session.url).origin !== 'https://checkout.stripe.com'
+	)
+		refuse()
+	return { id: session.id, url: session.url, expires_at: session.expires_at, livemode: true }
+}

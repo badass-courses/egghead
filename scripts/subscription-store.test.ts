@@ -18,6 +18,7 @@ import {
 } from "../apps/web/src/subscriptions/lifecycle";
 
 process.env["EGGHEAD_RUNTIME"] = "local";
+process.env["STRIPE_SECRET_TOKEN"] = "sk_test_synthetic";
 process.env["DATABASE_URL"] = "mysql://root:root@127.0.0.1:3307/coursebuilder_test";
 const now = 2_000_000;
 const statements: string[] = [];

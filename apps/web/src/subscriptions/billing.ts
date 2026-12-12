@@ -1,11 +1,15 @@
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import { and, eq } from "drizzle-orm";
 
-import { getStripeProvider, getSiteUrl } from "../coursebuilder/stripe-provider";
+import { getMembershipStripeProvider, getSiteUrl } from "../coursebuilder/stripe-provider";
 import { getEggheadDatabase } from "../db/adapter";
 import { merchantCustomer, merchantSubscription } from "../db/schema";
 import { isReadOnlyBeta } from "../runtime";
 import { getBillingSubscriptionForUser } from "./status";
+import { membershipPortal } from "./pilot";
+import { productionWriterRequested } from "./production";
+import { verifiedVolumePrice } from "./volume-price";
+import { proSeatCents } from "./public-offer";
 import { getStripeSubscriptionCurrentPeriodEnd } from "./stripe";
 
 export type MembershipBillingSummary = {
@@ -95,7 +99,7 @@ async function getStripeMembershipForUser(userId: string) {
   const storedMerchantSubscription = await db.query.merchantSubscription.findFirst({
     where: eq(merchantSubscription.id, currentSubscription.merchantSubscriptionId),
   });
-  const stripeProvider = getStripeProvider();
+  const stripeProvider = getMembershipStripeProvider();
   const paymentsAdapter = stripeProvider?.options.paymentsAdapter;
 
   if (
@@ -117,6 +121,12 @@ async function getStripeMembershipForUser(userId: string) {
     storedMerchantSubscription.identifier,
   );
 
+  const customer = stripeSubscription.customer;
+  if (
+    stripeSubscription.id !== storedMerchantSubscription.identifier ||
+    (typeof customer === "string" ? customer : customer.id) !== ownedMerchantCustomer.identifier
+  )
+    return null;
   return { paymentsAdapter, stripeSubscription };
 }
 
@@ -154,13 +164,27 @@ export async function getMembershipBillingSummary(
       membership.stripeSubscription.latest_invoice,
     );
 
+    let seatCents = price?.unit_amount ?? null;
+    if (price?.billing_scheme === "tiered" && subscriptionItem?.quantity) {
+      try {
+        const expanded = await membership.paymentsAdapter.stripe.prices.retrieve(price.id, {
+          expand: ["tiers"],
+        });
+        const { cadence, stripePrice } = verifiedVolumePrice(expanded);
+        if (stripePrice.id === price.id && stripePrice.currency === price.currency)
+          seatCents = proSeatCents(cadence, subscriptionItem.quantity);
+      } catch {
+        // Leave cost unknown without hiding the paid invoice or renewal date.
+        seatCents = null;
+      }
+    }
     return {
       billingInterval: membershipIntervalLabel(
         price?.recurring?.interval ?? null,
         price?.recurring?.interval_count ?? null,
       ),
       cost: formatMembershipCost(
-        price?.unit_amount ?? null,
+        seatCents,
         price?.currency ?? null,
         subscriptionItem?.quantity ?? null,
       ),
@@ -182,6 +206,14 @@ export async function getMembershipBillingPortalUrl(userId: string) {
     const customer = membership.stripeSubscription.customer;
     const customerId = typeof customer === "string" ? customer : customer.id;
 
+    if (productionWriterRequested())
+      return membershipPortal(
+        membership.paymentsAdapter.stripe,
+        customerId,
+        membership.stripeSubscription.id,
+        userId,
+        `${getSiteUrl()}/profile`,
+      );
     return membership.paymentsAdapter.getBillingPortalUrl(customerId, `${getSiteUrl()}/profile`);
   } catch {
     return null;
