@@ -23,10 +23,27 @@ export async function hasImportedSubscriptionAccess(userId: string) {
 }
 
 /** A paid checkout is ready only when this subscription has granted this buyer a seat. */
-export async function hasCheckoutSeat(
+export function hasCheckoutSeat(
   userId: string,
   subscriptionId: string,
   stripeSubscriptionId: string,
+) {
+  return checkoutSeatExists(userId, stripeSubscriptionId, { subscriptionId });
+}
+
+/** A failed run may have committed access before receiving the local row id. */
+export function hasCheckoutSeatForCustomer(
+  userId: string,
+  stripeCustomerId: string,
+  stripeSubscriptionId: string,
+) {
+  return checkoutSeatExists(userId, stripeSubscriptionId, { stripeCustomerId });
+}
+
+async function checkoutSeatExists(
+  userId: string,
+  stripeSubscriptionId: string,
+  identity: { subscriptionId: string } | { stripeCustomerId: string },
 ) {
   const [row] = await getEggheadDatabase()
     .select({ id: entitlements.id })
@@ -36,11 +53,17 @@ export async function hasCheckoutSeat(
       merchantSubscription,
       eq(merchantSubscription.id, subscription.merchantSubscriptionId),
     )
+    .innerJoin(merchantCustomer, eq(merchantCustomer.id, merchantSubscription.merchantCustomerId))
     .where(
       and(
         eq(merchantSubscription.identifier, stripeSubscriptionId),
         eq(entitlements.userId, userId),
-        eq(entitlements.sourceId, subscriptionId),
+        "subscriptionId" in identity
+          ? eq(entitlements.sourceId, identity.subscriptionId)
+          : and(
+              eq(merchantCustomer.identifier, identity.stripeCustomerId),
+              eq(merchantCustomer.userId, userId),
+            ),
         eq(entitlements.sourceType, STRIPE_SUBSCRIPTION_SOURCE),
         eq(entitlements.entitlementType, EGGHEAD_SUBSCRIPTION_ENTITLEMENT),
         isNull(entitlements.deletedAt),

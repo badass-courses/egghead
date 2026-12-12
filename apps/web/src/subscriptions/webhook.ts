@@ -360,7 +360,8 @@ export async function handleSubscriptionDeletion(
           verified,
           billingSignalStripe(objectField(provider.options.paymentsAdapter, "stripe")),
         );
-        if (resolvedSignal.stripeSubscriptionId === null) return null;
+        // An unresolved dispute still goes through ownership after forwarding.
+        // Only a CourseBuilder-owned customer gets the unmatched support receipt.
       }
       if (isCustomerDeletion(verified)) {
         const deletion = customerDeletedEventSchema.parse(verified).data.object;

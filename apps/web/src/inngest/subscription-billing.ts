@@ -23,6 +23,7 @@ import {
 } from "../subscriptions/webhook-contract";
 import { membershipWritesAllowed } from "../subscriptions/write-policy";
 import { hasCheckoutReceipt } from "../subscriptions/checkout-receipts";
+import { stripeSubscriptionGrantsAccess } from "../subscriptions/access";
 
 export const CHECKOUT_ROW_WAIT_MS = 15 * 60 * 1000;
 
@@ -88,7 +89,12 @@ export const defaultSubscriptionBillingDeps: SubscriptionBillingDeps = {
     return loadStripeSubscriptionSnapshot(provider, stripeSubscriptionId, event);
   },
   reconcile: async (snapshot, ownership) => {
-    if (await hasCheckoutReceipt("identity-collision", snapshot.stripeSubscriptionId))
+    // A hold prevents a grant or renewal. A verified cancellation or loss of
+    // payment still has to retire existing seats under the store's identity lock.
+    if (
+      stripeSubscriptionGrantsAccess(snapshot.status) &&
+      (await hasCheckoutReceipt("identity-collision", snapshot.stripeSubscriptionId))
+    )
       throw new SubscriptionDataError(
         "subscription-identity-collision",
         "Subscription needs identity repair",
@@ -187,10 +193,9 @@ export async function loadSnapshotStep(
   run: StepRun,
   load: () => Promise<SubscriptionSnapshot>,
   detail: Detail,
+  name = "load current subscription billing",
 ) {
-  const loaded = loadedSchema.parse(
-    await run("load current subscription billing", () => captureDataError(load)),
-  );
+  const loaded = loadedSchema.parse(await run(name, () => captureDataError(load)));
   if (loaded.ok) return { snapshot: loaded.value, skipped: null };
   reportSubscriptionSkip(loaded.code, detail);
   return { snapshot: null, skipped: { status: "skipped", reason: loaded.code } as const };
