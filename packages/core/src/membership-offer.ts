@@ -25,6 +25,40 @@ export function proSeatCents(interval: ProInterval, seats: number) {
   return cents;
 }
 
+const exactCents = (value: string | null | undefined, cents: number) =>
+  value == null || (value.split(".")[0] === String(cents) && /^\d+(?:\.0+)?$/.test(value));
+
+/** The checkout reader and the service creating the session must agree on
+ * every volume band, even while the public pilot offers only one seat.
+ */
+export function matchesProTiers(
+  interval: ProInterval,
+  tiers:
+    | ReadonlyArray<{
+        up_to: number | null;
+        unit_amount: number | null;
+        unit_amount_decimal?: string | null | undefined;
+        flat_amount?: number | null | undefined;
+        flat_amount_decimal?: string | null | undefined;
+      }>
+    | null
+    | undefined,
+) {
+  return (
+    tiers?.length === PRO_BANDS.length &&
+    tiers.every((tier, index) => {
+      const amount = proSeatCents(interval, PRO_BANDS[index] ?? 100);
+      return (
+        tier.up_to === PRO_BANDS[index] &&
+        tier.unit_amount === amount &&
+        (tier.flat_amount == null || tier.flat_amount === 0) &&
+        exactCents(tier.unit_amount_decimal, amount) &&
+        exactCents(tier.flat_amount_decimal, 0)
+      );
+    })
+  );
+}
+
 /** Only a new, single-purpose customer can enter the membership portal. */
 export function isMembershipCustomer(metadata: Record<string, string>, userId: string) {
   return (

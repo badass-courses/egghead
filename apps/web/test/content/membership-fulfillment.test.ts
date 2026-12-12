@@ -1,0 +1,153 @@
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { membershipCustomerMetadata } from "@egghead/core/membership-offer";
+import { fulfillMembershipCheckout } from "../../src/subscriptions/checkout-fulfillment";
+
+const calls = vi.hoisted(() => ({
+  transaction: vi.fn(),
+  plans: vi.fn(),
+  imported: vi.fn(),
+  announced: vi.fn(),
+}));
+vi.mock("../../src/subscriptions/catalog", () => ({
+  getMembershipServices: () => ({
+    configuration: { live: true },
+    payments: {
+      stripe: {
+        customers: {
+          list: async () => ({ data: [{ id: "cus_legacy" }], has_more: false }),
+          search: async () => ({ data: [], has_more: false }),
+        },
+        subscriptions: { list: calls.plans },
+      },
+    },
+  }),
+}));
+vi.mock("../../src/subscriptions/write-policy", () => ({
+  assertMembershipWritesAllowed: () => {},
+}));
+vi.mock("../../src/subscriptions/database", () => ({
+  getMembershipDatabase: () => ({ transaction: calls.transaction }),
+}));
+vi.mock("../../src/subscriptions/checkout-receipts", () => ({
+  hasCheckoutReceipt: calls.announced,
+}));
+vi.mock("../../src/subscriptions/status", () => ({
+  hasImportedSubscriptionAccess: calls.imported,
+}));
+
+const signed = {
+  id: "cs_live_synthetic",
+  customer: "cus_new",
+  subscription: "sub_new",
+  livemode: true,
+};
+const snapshot = {
+  stripeSubscriptionId: signed.subscription,
+  stripeCustomerId: signed.customer,
+  seats: 1,
+  status: "active",
+  currentPeriodEnd: 1999999999,
+  event: { id: "evt_synthetic", createdAt: 10, observedAt: 11, kind: "checkout" },
+} as const;
+const userId = "buyer";
+const metadata = {
+  site: "egghead.io",
+  userId,
+  organizationId: "org",
+  egghead_owner: "cb",
+  productId: "egghead-pro",
+  priceId: "egghead-pro-annual",
+  bulk: "false",
+  egghead_checkout: "membership-v1",
+  egghead_checkout_id: "67b90cae-38f5-432f-9d2e-db8ef844438d",
+};
+const plan = {
+  id: signed.subscription,
+  customer: signed.customer,
+  livemode: true,
+  metadata,
+  status: "active",
+  items: {
+    has_more: false,
+    data: [
+      {
+        quantity: 1,
+        price: {
+          id: "price_annual",
+          product: "prod_plan",
+          currency: "usd",
+          livemode: true,
+          recurring: { interval: "year", interval_count: 1 },
+        },
+      },
+    ],
+  },
+};
+const expanded = {
+  id: signed.id,
+  mode: "subscription",
+  status: "complete",
+  payment_status: "paid",
+  currency: "usd",
+  client_reference_id: userId,
+  livemode: true,
+  amount_total: 15000,
+  amount_subtotal: 15000,
+  metadata,
+  customer: {
+    id: signed.customer,
+    email: "buyer@example.invalid",
+    metadata: membershipCustomerMetadata(userId),
+    livemode: true,
+  },
+  subscription: plan,
+};
+const fulfill = () => fulfillMembershipCheckout(signed, snapshot, expanded);
+beforeEach(() => {
+  vi.stubEnv("EGGHEAD_RUNTIME", "production");
+  vi.stubEnv("EGGHEAD_SUBSCRIPTION_WRITER_ENABLED", "1");
+  vi.stubEnv("EGGHEAD_PRO_PRODUCT", "prod_plan");
+  vi.stubEnv("EGGHEAD_PRO_ANNUAL_PRICE", "price_annual");
+  calls.announced.mockResolvedValue(false);
+  calls.imported.mockResolvedValue(false);
+  calls.transaction.mockResolvedValue("committed");
+  calls.plans.mockImplementation(async ({ customer }) => ({
+    has_more: false,
+    data: customer === signed.customer ? [plan] : [],
+  }));
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.resetAllMocks();
+});
+it("holds a second payment on Rails between opening checkout and delivery before any grant", async () => {
+  calls.plans.mockImplementation(async ({ customer }) => ({
+    has_more: false,
+    data:
+      customer === signed.customer
+        ? [plan]
+        : [{ ...plan, id: "sub_old", customer, metadata: { site: "egghead.io" } }],
+  }));
+  await expect(fulfill()).rejects.toMatchObject({ code: "checkout-billing-overlap" });
+  expect(calls.transaction).not.toHaveBeenCalled();
+});
+it("holds a new imported grant even when only the paid Stripe subscription exists", async () => {
+  calls.imported.mockResolvedValue(true);
+  await expect(fulfill()).rejects.toMatchObject({ code: "checkout-billing-overlap" });
+  expect(calls.transaction).not.toHaveBeenCalled();
+});
+it("retries a transient history failure and only then starts the local transaction", async () => {
+  calls.plans.mockRejectedValueOnce(new Error("read unavailable"));
+  await expect(fulfill()).rejects.toThrow("read unavailable");
+  expect(calls.transaction).not.toHaveBeenCalled();
+  await expect(fulfill()).resolves.toBe("committed");
+  expect(calls.transaction).toHaveBeenCalledTimes(1);
+});
+it("an already announced delivery still checks the payment but ignores later plan history", async () => {
+  calls.announced.mockResolvedValue(true);
+  await expect(fulfill()).resolves.toBe("committed");
+  expect(calls.plans).not.toHaveBeenCalled();
+  vi.stubEnv("EGGHEAD_PRO_ANNUAL_PRICE", "price_other");
+  await expect(fulfill()).rejects.toMatchObject({ code: "checkout-buyer-unverified" });
+  expect(calls.transaction).toHaveBeenCalledTimes(1);
+});

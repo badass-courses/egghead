@@ -57,8 +57,16 @@ export function membershipQuery(statement: unknown, direct?: unknown) {
 export function membershipConnection<T extends mysql.Pool | mysql.PoolConnection>(
   connection: T,
 ): T {
-  return new Proxy(connection, {
-    get(target, property) {
+  // A frozen empty target keeps descriptors, own keys, prototypes and
+  // mutations away from the driver. Only these bound operations see it.
+  const target = connection;
+  return new Proxy<T>(Object.freeze(Object.create(null)), {
+    // Drizzle tests this capability with `in` to pin each transaction
+    // to one pooled connection. Never advertise it on a checked-out connection.
+    has(_facade, property) {
+      return property === "getConnection" && "getConnection" in target;
+    },
+    get(_facade, property) {
       if (property === "constructor") return target.constructor;
       if (property === "getConnection" && "getConnection" in target)
         return async () => membershipConnection(await target.getConnection());

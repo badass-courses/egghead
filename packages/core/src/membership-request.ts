@@ -1,6 +1,15 @@
 // Server-only. The two production apps share this request format, never a
 // Stripe write key. The operator path uses a distinct, temporary signing key.
-import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  createHmac,
+  hkdfSync,
+  randomBytes,
+  randomUUID,
+  timingSafeEqual,
+} from "node:crypto";
 
 export const BUILDER_HOST = "https://builder.egghead.io";
 export const MEMBER_PATH = "/api/egghead/membership";
@@ -111,4 +120,47 @@ export async function verifyMembershipRequest(
     return null;
   const input: unknown = JSON.parse(body);
   return { requestId, input };
+}
+
+// A copied signed request is not authorization to see its reply. Bind the
+// reply to the original method, path, nonce and signature (including the
+// exact request body and timestamp). Only the two payment servers can read
+// it. A retry is still the same, idempotent Stripe operation.
+function replyContext(key: string, headers: Headers) {
+  const id = headers.get("x-membership-id");
+  const signature = headers.get("x-membership-signature");
+  if (!isMembershipKey(key) || !id || !signature || !/^[a-f0-9]{64}$/.test(signature))
+    throw new Error("Membership reply unavailable");
+  const aad = Buffer.from(["membership-reply-v1", "POST", MEMBER_PATH, id, signature].join("\n"));
+  const derived = hkdfSync(
+    "sha256",
+    Buffer.from(key, "hex"),
+    Buffer.from(signature, "hex"),
+    aad,
+    32,
+  );
+  return { aad, derived: Buffer.from(derived) };
+}
+
+export function sealMembershipReply(value: unknown, key: string, headers: Headers) {
+  const { aad, derived } = replyContext(key, headers);
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", derived, iv);
+  cipher.setAAD(aad);
+  const data = Buffer.concat([cipher.update(JSON.stringify(value), "utf8"), cipher.final()]);
+  return Buffer.concat([iv, cipher.getAuthTag(), data]).toString("base64url");
+}
+
+export function openMembershipReply(value: unknown, key: string, headers: Headers): unknown {
+  if (typeof value !== "string" || value.length > 16384 || !/^[a-zA-Z0-9_-]+$/.test(value))
+    throw new Error("Membership reply unavailable");
+  const sealed = Buffer.from(value, "base64url");
+  if (sealed.length <= 28 || sealed.toString("base64url") !== value)
+    throw new Error("Membership reply unavailable");
+  const { aad, derived } = replyContext(key, headers);
+  const decipher = createDecipheriv("aes-256-gcm", derived, sealed.subarray(0, 12));
+  decipher.setAAD(aad);
+  decipher.setAuthTag(sealed.subarray(12, 28));
+  const data = Buffer.concat([decipher.update(sealed.subarray(28)), decipher.final()]);
+  return JSON.parse(data.toString("utf8"));
 }

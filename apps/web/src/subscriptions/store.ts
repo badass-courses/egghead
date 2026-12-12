@@ -124,7 +124,10 @@ async function readIdentity(database: Database, subscriptionId: string) {
       merchantSubscription,
       eq(merchantSubscription.id, subscription.merchantSubscriptionId),
     )
-    .leftJoin(merchantCustomer, eq(merchantCustomer.id, merchantSubscription.merchantCustomerId))
+    .leftJoin(
+      merchantCustomer,
+      eq(merchantCustomer.id, sql`CAST(${merchantSubscription.merchantCustomerId} AS BINARY)`),
+    )
     .where(eq(subscription.id, subscriptionId))
     .limit(1);
   return identity?.stripeSubscriptionId
@@ -150,7 +153,10 @@ async function lockRow(transaction: Transaction, subscriptionId: string) {
       customerIdentifier: merchantCustomer.identifier,
     })
     .from(merchantSubscription)
-    .leftJoin(merchantCustomer, eq(merchantCustomer.id, merchantSubscription.merchantCustomerId))
+    .leftJoin(
+      merchantCustomer,
+      eq(merchantCustomer.id, sql`CAST(${merchantSubscription.merchantCustomerId} AS BINARY)`),
+    )
     .where(eq(merchantSubscription.id, row.merchantSubscriptionId))
     .limit(1);
   return { row, merchant: merchant ?? null };

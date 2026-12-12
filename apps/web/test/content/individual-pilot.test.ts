@@ -166,7 +166,7 @@ it("refuses a default, inactive, immediate-cancel or plan-changing portal", asyn
     }),
   );
 });
-it.each(["active", "trialing", "past_due", "unpaid", "incomplete", "paused"])(
+it.each(["active", "trialing", "past_due", "unpaid", "incomplete", "paused", "canceled"])(
   "blocks another %s Egghead subscription, including legacy mixed-case email",
   async (status) => {
     const { stripe, subscriptions, search, list } = fixture();
@@ -185,7 +185,36 @@ it("checks known customer ids and never assumes an incomplete or failed search i
   list.mockResolvedValue({ data: [], has_more: false });
   expect(await run()).toBe(true);
   subscriptions.mockResolvedValue({ data: [{ ...plan, status: "canceled" }], has_more: false });
+  expect(await run()).toBe(true);
+  subscriptions.mockResolvedValue({
+    data: [{ ...plan, status: "incomplete_expired" }],
+    has_more: false,
+  });
   expect(await run()).toBe(false);
+});
+it("checks for another payment after the buyer returns and ignores only the matching purchase", async () => {
+  const { stripe, subscriptions, list } = fixture();
+  list.mockResolvedValue({ data: [], has_more: false });
+  const run = () => hasOverlappingBilling(stripe, "buyer@example.test", customer.id, plan.id);
+  expect(await run()).toBe(false);
+  subscriptions.mockResolvedValueOnce({
+    data: [plan, { ...plan, id: "sub_other" }],
+    has_more: false,
+  });
+  expect(await run()).toBe(true);
+  subscriptions.mockResolvedValueOnce({
+    data: [{ ...plan, customer: "cus_other" }],
+    has_more: false,
+  });
+  expect(await run()).toBe(true);
+  subscriptions.mockResolvedValueOnce({ data: [], has_more: false });
+  await expect(run()).rejects.toThrow("not visible yet");
+  list.mockResolvedValueOnce({ data: [{ id: "old" }], has_more: false });
+  subscriptions.mockResolvedValueOnce({ data: [plan], has_more: false }).mockResolvedValueOnce({
+    data: [{ ...plan, id: "sub_rails", customer: "old", metadata: {} }],
+    has_more: false,
+  });
+  expect(await run()).toBe(true);
 });
 it.each(["list", "search", "subscriptions"] as const)(
   "treats an incomplete %s as a conflict",

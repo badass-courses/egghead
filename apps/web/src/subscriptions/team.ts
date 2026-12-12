@@ -85,7 +85,6 @@ export async function getTeamMembershipForUser(
       inArray(subscription.id, subscriptionIds),
       inArray(subscription.status, CURRENT_SUBSCRIPTION_STATUSES),
     ),
-    with: { product: true },
   });
   const teamSubscription = subscriptions.find((candidate) => {
     const fields = teamSubscriptionFieldsSchema.safeParse(candidate.fields);
@@ -94,13 +93,16 @@ export async function getTeamMembershipForUser(
   const fields = teamSubscriptionFieldsSchema.safeParse(teamSubscription?.fields);
   if (!teamSubscription || !fields.success) return null;
 
-  const owner = await adapter.getUserById(fields.data.ownerId);
+  const [owner, product] = await Promise.all([
+    adapter.getUserById(fields.data.ownerId),
+    db.query.products.findFirst({ where: eq(products.id, teamSubscription.productId) }),
+  ]);
 
   return {
     ownerEmail: owner?.email ?? null,
     ownerId: fields.data.ownerId,
     ownerName: owner?.name ?? null,
-    productName: teamSubscription.product?.name ?? "egghead team membership",
+    productName: product?.name ?? "egghead team membership",
     subscriptionId: teamSubscription.id,
   };
 }
@@ -113,14 +115,14 @@ export async function getTeamInviteDetails(
   // Any status: a suspended team's invite says "paused", an ended one "closed".
   const teamSubscription = await db.query.subscription.findFirst({
     where: eq(subscription.id, subscriptionId),
-    with: { product: true },
   });
   const fields = teamSubscriptionFieldsSchema.safeParse(teamSubscription?.fields);
   if (!teamSubscription || !fields.success || !isTeamSubscription(teamSubscription.fields))
     return null;
 
-  const [owner, grants] = await Promise.all([
+  const [owner, product, grants] = await Promise.all([
     adapter.getUserById(fields.data.ownerId),
+    db.query.products.findFirst({ where: eq(products.id, teamSubscription.productId) }),
     // Every grant, removed ones included: legacy adoption needs the same rows the
     // seat writer reads, so this page and the writer agree on availability.
     db
@@ -154,7 +156,7 @@ export async function getTeamInviteDetails(
     ownerEmail: owner?.email ?? null,
     ownerId: fields.data.ownerId,
     ownerName: owner?.name ?? null,
-    productName: teamSubscription.product?.name ?? "egghead team membership",
+    productName: product?.name ?? "egghead team membership",
     subscriptionId: teamSubscription.id,
     totalSeats: fields.data.seats,
   };

@@ -8,6 +8,7 @@ import { z } from "zod";
 
 export const SUBSCRIPTION_DATA_ERROR_CODES = [
   "checkout-buyer-unverified",
+  "checkout-billing-overlap",
   "checkout-offer-mismatch",
   "subscription-identity-collision",
   "unsupported-stripe-shape",

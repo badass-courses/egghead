@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
 import { readAccessEntitlementsForUser } from "../access/evaluate";
 import { getCourseBuilderAdapter, getEggheadDatabase } from "../db/adapter";
 import { entitlements, merchantCustomer, merchantSubscription, subscription } from "../db/schema";
@@ -9,6 +9,14 @@ import {
 } from "./access";
 import { isTeamSubscription, teamSubscriptionFieldsSchema } from "./team-contracts";
 import { IMPORTED_GRANT_SOURCE } from "./grants/policy";
+
+// The two subscription tables use utf8mb4_unicode_ci. Customer and grant
+// IDs use utf8mb4_0900_ai_ci. Compare exact IDs without casting the indexed
+// subscription lookup column. A plain equality can fail with MySQL 1267.
+// The first equality uses the index. The second rejects case-only matches.
+function subscriptionLink(indexed: SQLWrapper, reference: SQLWrapper) {
+  return sql`(${indexed} = ${reference} COLLATE utf8mb4_unicode_ci AND ${indexed} = CAST(${reference} AS BINARY))`;
+}
 
 /** Imported members can already play lessons without a native billing row.
  * Use the lesson reader's expiry, deletion and team rules for both entry points.
@@ -48,12 +56,15 @@ async function checkoutSeatExists(
   const [row] = await getEggheadDatabase()
     .select({ id: entitlements.id })
     .from(entitlements)
-    .innerJoin(subscription, eq(subscription.id, entitlements.sourceId))
+    .innerJoin(subscription, subscriptionLink(subscription.id, entitlements.sourceId))
     .innerJoin(
       merchantSubscription,
       eq(merchantSubscription.id, subscription.merchantSubscriptionId),
     )
-    .innerJoin(merchantCustomer, eq(merchantCustomer.id, merchantSubscription.merchantCustomerId))
+    .innerJoin(
+      merchantCustomer,
+      subscriptionLink(merchantSubscription.merchantCustomerId, merchantCustomer.id),
+    )
     .where(
       and(
         eq(merchantSubscription.identifier, stripeSubscriptionId),
@@ -88,7 +99,10 @@ export async function getBillingSubscriptionForUser(userId: string) {
       merchantSubscription,
       eq(merchantSubscription.id, subscription.merchantSubscriptionId),
     )
-    .innerJoin(merchantCustomer, eq(merchantCustomer.id, merchantSubscription.merchantCustomerId))
+    .innerJoin(
+      merchantCustomer,
+      subscriptionLink(merchantSubscription.merchantCustomerId, merchantCustomer.id),
+    )
     .where(eq(merchantCustomer.userId, userId))
     .orderBy(
       sql`case when ${inArray(subscription.status, CURRENT_SUBSCRIPTION_STATUSES)} then 0 else 1 end`,
@@ -148,7 +162,10 @@ export async function getCurrentSubscriptionForUser(userId: string) {
       merchantSubscription,
       eq(merchantSubscription.id, subscription.merchantSubscriptionId),
     )
-    .innerJoin(merchantCustomer, eq(merchantCustomer.id, merchantSubscription.merchantCustomerId))
+    .innerJoin(
+      merchantCustomer,
+      subscriptionLink(merchantSubscription.merchantCustomerId, merchantCustomer.id),
+    )
     .where(
       and(
         eq(merchantCustomer.userId, userId),
@@ -163,7 +180,7 @@ export async function getCurrentSubscriptionForUser(userId: string) {
   const [assigned] = await db
     .select({ subscription })
     .from(entitlements)
-    .innerJoin(subscription, eq(subscription.id, entitlements.sourceId))
+    .innerJoin(subscription, subscriptionLink(subscription.id, entitlements.sourceId))
     .where(
       and(
         eq(entitlements.sourceType, STRIPE_SUBSCRIPTION_SOURCE),

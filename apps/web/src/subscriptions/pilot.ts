@@ -24,6 +24,7 @@ export async function hasOverlappingBilling(
   stripe: StripeClient,
   email: string,
   customerId?: string,
+  paidSubscriptionId?: string,
 ) {
   const ids = new Set<string>();
   if (customerId) ids.add(customerId);
@@ -50,10 +51,23 @@ export async function hasOverlappingBilling(
       page: await stripe.subscriptions.list({ customer, status: "all", limit: 100 }),
     })),
   );
+  let foundPurchase = false;
   for (const { customer, page } of histories) {
     if (page.has_more) return true;
     for (const sub of page.data) {
-      if (sub.status === "canceled" || sub.status === "incomplete_expired") continue;
+      if (
+        paidSubscriptionId &&
+        customer === customerId &&
+        sub.id === paidSubscriptionId &&
+        sub.customer === customerId &&
+        !foundPurchase
+      ) {
+        foundPurchase = true;
+        continue;
+      }
+      // Incomplete, expired attempts never became memberships. A former
+      // subscriber with a canceled plan still uses the existing sales path.
+      if (sub.status === "incomplete_expired") continue;
       if (
         customer === customerId ||
         sub.items.has_more ||
@@ -65,6 +79,10 @@ export async function hasOverlappingBilling(
         return true;
     }
   }
+  // Stripe list can lag a just-completed checkout. Retry the read rather
+  // than treating a missing purchase as evidence of no other billing.
+  if (paidSubscriptionId && !foundPurchase)
+    throw new FixedMessageError("Membership payment not visible yet");
   return false;
 }
 

@@ -4,7 +4,8 @@ import { PRO_PRODUCT, proInterval, proSeatCents } from "./public-offer";
 
 const stamp = z.object({
   egghead_checkout: z.literal("membership-v1"),
-  egghead_checkout_id: z.uuid(),
+  egghead_checkout_id: z.uuidv4(),
+  client_id: z.literal("").optional(),
   egghead_owner: z.literal("cb"),
   site: z.literal("egghead.io"),
   productId: z.literal(PRO_PRODUCT),
@@ -30,6 +31,11 @@ const purchase = z.object({
         z.object({
           quantity: z.number().int().min(1).max(100),
           price: z.object({
+            id: z.string().min(1),
+            product: z.union([
+              z.string().min(1),
+              z.object({ id: z.string().min(1) }).transform((p) => p.id),
+            ]),
             currency: z.literal("usd"),
             livemode: z.boolean(),
             recurring: z.object({ interval: z.string(), interval_count: z.number().int() }),
@@ -43,7 +49,12 @@ const purchase = z.object({
 /** Compare the Stripe-fetched checkout against the price actually accepted,
  * even if the public offer later closes. Never look up the buyer by email.
  */
-export function matchesProPurchase(expanded: unknown, live: boolean, seats: number) {
+export function matchesProPurchase(
+  expanded: unknown,
+  live: boolean,
+  seats: number,
+  env: Record<string, string | undefined> = process.env,
+) {
   const parsed = purchase.safeParse(expanded);
   if (!parsed.success) return false;
   const { subscription, customer, metadata, amount_subtotal, amount_total, livemode } = parsed.data;
@@ -51,7 +62,10 @@ export function matchesProPurchase(expanded: unknown, live: boolean, seats: numb
   const cadence = proInterval(price.recurring.interval, price.recurring.interval_count);
   return Boolean(
     cadence &&
-    (!live || quantity === 1) &&
+    (!live ||
+      (quantity === 1 &&
+        price.product === env["EGGHEAD_PRO_PRODUCT"] &&
+        price.id === env["EGGHEAD_PRO_" + cadence.toUpperCase() + "_PRICE"])) &&
     quantity === seats &&
     [livemode, subscription.livemode, customer.livemode, price.livemode].every(
       (mode) => mode === live,
@@ -60,6 +74,9 @@ export function matchesProPurchase(expanded: unknown, live: boolean, seats: numb
     metadata.priceId === `${PRO_PRODUCT}-${cadence}` &&
     metadata.egghead_checkout_id === subscription.metadata.egghead_checkout_id &&
     metadata.bulk === subscription.metadata.bulk &&
+    metadata.userId === subscription.metadata.userId &&
+    metadata.organizationId === subscription.metadata.organizationId &&
+    metadata.priceId === subscription.metadata.priceId &&
     isMembershipCustomer(customer.metadata, metadata.userId) &&
     amount_total === amount_subtotal &&
     amount_total === proSeatCents(cadence, quantity) * quantity,

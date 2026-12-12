@@ -1,3 +1,7 @@
+import { hasOverlappingBilling } from "./pilot";
+import { hasImportedSubscriptionAccess } from "./status";
+import { getMembershipServices } from "./catalog";
+import { hasCheckoutReceipt } from "./checkout-receipts";
 import { matchesProPurchase } from "./pro-fulfillment";
 import { PRO_PRODUCT } from "./public-offer";
 import { productionWriterRequested } from "./production";
@@ -102,6 +106,26 @@ export async function fulfillMembershipCheckout(
   )
     holdBuyer();
 
+  // Recheck the gap between opening Stripe and the payment completing.
+  // Never hold a SQL lock during the external reads. An announced replay
+  // still validates the original payment, without treating later history
+  // as another purchase at checkout time.
+  if (signed.livemode && !(await hasCheckoutReceipt("announcement", signed.id))) {
+    const services = getMembershipServices();
+    const payer = z.object({ customer: z.object({ email: z.email() }) }).safeParse(expanded);
+    if (!services?.configuration.live || !payer.success) holdBuyer();
+    if (
+      (await hasOverlappingBilling(
+        services.payments.stripe,
+        payer.data.customer.email,
+        signed.customer,
+        signed.subscription,
+      )) ||
+      (await hasImportedSubscriptionAccess(userId))
+    ) {
+      throw new SubscriptionDataError("checkout-billing-overlap", "Checkout needs billing review");
+    }
+  }
   const price = stripeSub.items.data[0].price;
   return getMembershipDatabase().transaction(async (tx) => {
     // This row exists before we redirect to Stripe. It serializes competing

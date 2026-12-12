@@ -6,6 +6,7 @@ import {
 	MEMBERSHIP_ORIGIN,
 	MEMBERSHIP_PROFILE,
 	PRO_PRODUCT,
+	matchesProTiers,
 	proInterval,
 	proSeatCents,
 	type ProInterval,
@@ -57,8 +58,6 @@ async function verifyPrice(
 	env: Environment
 ) {
 	const row = await stripe.prices.retrieve(priceId, { expand: ['tiers'] })
-	const first = row.tiers?.[0]
-	const cents = proSeatCents(interval, 1)
 	if (
 		!row.active ||
 		!row.livemode ||
@@ -74,12 +73,8 @@ async function verifyPrice(
 		row.recurring.usage_type !== 'licensed' ||
 		row.recurring.trial_period_days ||
 		proInterval(row.recurring.interval, row.recurring.interval_count) !== interval ||
-		!first ||
-		first.up_to !== 4 ||
-		first.unit_amount !== cents ||
-		first.flat_amount ||
-		(first.unit_amount_decimal !== null && Number(first.unit_amount_decimal) !== cents) ||
-		(first.flat_amount_decimal != null && Number(first.flat_amount_decimal) !== 0)
+		row.unit_amount != null ||
+		!matchesProTiers(interval, row.tiers)
 	)
 		refuse()
 }
@@ -184,7 +179,13 @@ export async function runPayment(
 		)
 			refuse()
 		if (input.action === 'portal' && row.id === input.subscriptionId) continue
-		if (row.status !== 'canceled' && row.status !== 'incomplete_expired') refuse()
+		// A previous subscription is outside the new-buyer pilot, even if
+		// it has ended. An expired incomplete attempt never became a plan.
+		if (
+			row.status !== 'incomplete_expired' &&
+			(input.action !== 'portal' || row.status !== 'canceled')
+		)
+			refuse()
 	}
 	if (input.action === 'portal') {
 		if (!subscriptions.data.some((row) => row.id === input.subscriptionId)) refuse()

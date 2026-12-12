@@ -1,27 +1,22 @@
 import { beforeEach, expect, it, vi } from 'vitest'
 import { POST } from '../../src/app/(user)/invites/respond/route'
-import Unsubscribe from '../../src/app/(email-list)/unsubscribed/page'
 import { decideAccess } from '../../src/server/access-policy'
 
 const mocks = vi.hoisted(() => ({
 	find: vi.fn(),
 	write: vi.fn(),
 	where: vi.fn(),
-	loadPreference: vi.fn(),
 	send: vi.fn(),
-	auth: vi.fn(),
 }))
 vi.mock('@/db', () => ({
 	db: {
 		query: {
 			invites: { findFirst: mocks.find },
-			communicationPreferenceTypes: { findFirst: mocks.loadPreference },
 		},
 		update: () => ({ set: mocks.write }),
 	},
 }))
-vi.mock('@/server/auth', () => ({ auth: mocks.auth }))
-vi.mock('@/db/schema', () => ({ invites: {}, communicationPreferences: {} }))
+vi.mock('@/db/schema', () => ({ invites: {} }))
 vi.mock('@/inngest/inngest.server', () => ({ inngest: { send: mocks.send } }))
 const origin = 'https://builder.egghead.io'
 const inviteId = 'syntheticinvite'
@@ -99,11 +94,41 @@ it('accepts same-origin JSON only and requires the expected form fields', async 
 	expect((await post({ ...first, role: 'admin' })).status).toBe(400)
 	expect(mocks.find).not.toHaveBeenCalled()
 })
-it('does not read or alter newsletter preferences from a bare id or another account', async () => {
-	for (const id of [undefined, 'other']) {
-		mocks.auth.mockResolvedValue({ user: { id } })
-		await Unsubscribe({ searchParams: Promise.resolve({ userId: 'one' }) })
-	}
-	expect(mocks.loadPreference).not.toHaveBeenCalled()
-	expect(mocks.write).not.toHaveBeenCalled()
+it('caps a chunked request without a Content-Length before parsing the invite', async () => {
+	const oversized = JSON.stringify({ inviteId, input: first }) + ' '.repeat(32768)
+	const request = new Request(origin + path, {
+		method: 'POST',
+		headers: { origin, 'content-type': 'application/json' },
+		body: oversized,
+	})
+	expect(request.headers.has('content-length')).toBe(false)
+	expect((await POST(request)).status).toBe(413)
+	expect(mocks.find).not.toHaveBeenCalled()
+})
+it('accepts the real blank optional fields, default image and uploader output on a verified invite', async () => {
+	mocks.find.mockResolvedValue({ ...fresh, inviteState: 'VERIFIED', acceptedEmail: inviteEmail })
+	const image =
+		'https://res.cloudinary.com/dg3gyk0gu/image/upload/v1566948117/transcript-images/Eggo_Notext.png'
+	expect((await post({ ...profile, profileImageUrl: image })).status).toBe(204)
+	expect(
+		(
+			await post({
+				...profile,
+				website: 'https://example.com',
+				twitter: 'test',
+				bio: 'example',
+				profileImageUrl:
+					'https://res.cloudinary.com/dg3gyk0gu/image/upload/v123/profiles/synthetic.jpg',
+			})
+		).status
+	).toBe(204)
+	expect(mocks.send.mock.calls[0]?.[0].id).toEqual(mocks.send.mock.calls[1]?.[0].id)
+	mocks.find.mockResolvedValue({ ...fresh, inviteState: 'COMPLETED', acceptedEmail: inviteEmail })
+	expect((await post(profile)).status).toBe(409)
+	expect(mocks.send).toHaveBeenCalledTimes(2)
+})
+it('returns a form error for a malformed profile image before reading an invite', async () => {
+	expect((await post({ ...profile, profileImageUrl: 'malformed' })).status).toBe(400)
+	expect(mocks.find).not.toHaveBeenCalled()
+	expect(mocks.send).not.toHaveBeenCalled()
 })

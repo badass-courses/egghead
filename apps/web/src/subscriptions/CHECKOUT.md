@@ -1,6 +1,6 @@
 # Keeping subscription sales open during the Rails move
 
-The production pilot offers one Pro seat to an existing, verified, signed-in free member at `/pricing?checkout=individual`. Prices match the main site at $25 monthly, $70 every three months and $150 yearly. An existing plan, imported grant, ambiguous billing history or suppressed identity stops checkout. The return page waits for a verified seat. Returning from Stripe cannot grant a lesson.
+The production pilot offers one Pro seat to an existing, verified, signed-in free member at `/pricing?checkout=individual`. Prices match the main site at $25 monthly, $70 every three months and $150 yearly. An existing or canceled Egghead subscription, current imported grant, ambiguous billing history or suppressed identity stops checkout. An expired incomplete attempt never became a plan. The return page waits for a verified seat. Returning from Stripe cannot grant a lesson.
 
 The default is closed. Local Docker can rehearse teams and seat assignment. Production and beta keep team changes closed.
 
@@ -12,7 +12,7 @@ The app already offered hosted checkout, reservations, an ownership timeline and
 - The generic CourseBuilder checkout redirects membership buyers to `/pricing` before creating a customer or a payment session. Its Stripe adapter refuses subscription mode even for a recurring price on a mislabeled product. One-time purchases keep their existing path.
 - Before sending a buyer to Stripe, checkout verifies the offer, recurring price, merchant mapping, Egghead catalogue and product site. A new Stripe customer starts with `cb@0` and site `egghead.io`. Reuse requires CourseBuilder ownership through any scheduled change and an explicit Egghead site so the daily Rails billing job agrees. An unverified site or a legacy `client_id` goes to Support before payment. Checkout saves the buyer and organization on the Stripe session and subscription and reuses a reservation on retry.
 - Production membership events use `/api/stripe/subscriptions`. The separate local and generic path uses `/api/coursebuilder/webhook/stripe`. The app checks the catalogue, customer and site metadata. The customer timeline determines who owns each event at its creation time. Other properties and Rails-owned subscriptions get no native grant. One-time workshop purchases keep their own handling.
-- A completed paid or no-payment-required subscription must match a fresh Stripe read and the existing account, customer, personal organization, membership and offer. Delivery rechecks erasure suppression. It never matches by email or silently replaces a missing buyer. The app locks the customer, stores the session and subscription, and saves the initial seat with the subscription. Existing rosters stay intact.
+- A completed paid or no-payment-required subscription must match a fresh Stripe read and the existing account, customer, personal organization, membership and offer. Delivery rechecks erasure suppression, the exact Stripe price and product, matching account and organization stamps, and other Egghead billing that appeared while the buyer was on Stripe. Only the purchased subscription on its original customer is excluded from the second billing check. It never matches by email or silently replaces a missing buyer. The app locks the customer, stores the session and subscription, and saves the initial seat with the subscription. Existing rosters stay intact.
 - The subscription starts as incomplete. The app reads Stripe again once the row is visible, so a cancellation that arrived before the row cannot leave the buyer with stale access. A hold for conflicting identities blocks grants and still allows cancellation and nonpayment to revoke seats.
 - The first reconciliation writes `stripe_subscription` access. A separate writer handles imported `rails_account_subscription` grants. The app checks the buyer’s seat even when an invoice granted it first. An activation receipt lets the same worker resume a pending announcement. A different run retries when the 15-minute claim expires and checks the seat and sent receipt again. The announcement uses a stable event ID and gets its own receipt after Inngest accepts it. Closing new sales leaves both in-flight checkout and renewal handling running.
 - Subscription creation, updates, final cancellation and paid invoice events prompt a current Stripe read. A missing row can retry for up to 15 minutes from the creation of a known checkout subscription. Older and duplicate observations leave the stored access alone. A past-due subscriber keeps access through the paid period. Final cancellation closes access.
@@ -55,7 +55,14 @@ change DNS, grant team seats or replace imported subscription grants.
    The local fixture documents the shape. In production use live identifiers
    and live mode, with the generic per-unit resolver disabled. Check the
    active, licensed USD volume prices and all seven tiers against Stripe.
+   Pin the same Stripe references in both production projects using
+   `EGGHEAD_PRO_PRODUCT`, `EGGHEAD_PRO_MONTHLY_PRICE`,
+   `EGGHEAD_PRO_QUARTERLY_PRICE` and `EGGHEAD_PRO_ANNUAL_PRICE`. Leave these
+   in place on a pause so a paid, in-flight checkout can still finish.
    Check the existing native customers and sessions before enabling writes.
+   The two subscription tables use a different collation from Customer and
+   Entitlement. Run the mixed-collation MySQL suite before release. The
+   production joins compare exact IDs without a table conversion.
 3. Use a separate PlanetScale writer with strict TLS on this same database.
    Set `SUBSCRIPTION_WRITER_DATABASE_URL` and `SUBSCRIPTION_WRITER_USERNAME`
    on egghead-web production only. The app limits this pool to the reviewed
@@ -92,10 +99,20 @@ authentication, allow only the egghead-web production project to call the
 builder production project through Trusted Sources. Verify the rule scope,
 including rejection of preview sources. The rule spans the project. The
 staff area must keep its editor check. Invitees use their own same-origin
-JSON route with a valid invitation. A legacy unsubscribe URL requires the
-matching signed-in account. The membership handler also requires a fresh
-signed POST. It accepts no caller-provided redirects, arbitrary Stripe calls,
-amounts, quantities, plan switches or modifications to existing customers.
+JSON route with a valid invitation, one-time acceptance and the invited
+address. Both shipped forms use `/invites/respond`. The profile event uses
+one stable ID per invite and the worker checks the verified state again.
+Keep legacy newsletter opt-outs unchanged. Retire the builder's unsigned
+`/unsubscribed?userId=…` separately. Web never sends requests there.
+
+The payment handler accepts only fresh signed POSTs. It accepts no caller
+redirects, arbitrary Stripe calls, amounts, quantities, plan switches or
+changes to existing customers. Stripe creation keys are stable across retries.
+The service encrypts each reply using AES-256-GCM and a per-request HKDF key.
+The method, path, request ID and signature bind it to the caller. A repeat
+request within the clock tolerance can return only encrypted data. The caller
+refuses plaintext, mismatched replies and failed decryption. It never tries
+a second payment route. Keep server headers and replies out of logs.
 
 1. With the regular adapter and sales disabled and no profile configured,
    the billing operator can temporarily set `EGGHEAD_MEMBERSHIP_PORTAL_SETUP=1`
@@ -115,9 +132,8 @@ amounts, quantities, plan switches or modifications to existing customers.
    profile and `SUBSCRIPTION_BUILDER_HMAC_KEY` to a new independent random
    32-byte key in lower-case hex on both production projects. Use sensitive
    server-only settings and verify names and targets without printing values.
-3. Pin the existing Stripe references on builder in `EGGHEAD_PRO_PRODUCT`,
-   `EGGHEAD_PRO_ANNUAL_PRICE`, `EGGHEAD_PRO_QUARTERLY_PRICE` and
-   `EGGHEAD_PRO_MONTHLY_PRICE`. Set `EGGHEAD_MEMBERSHIP_ADAPTER=1`.
+3. Confirm the same product and prices on both projects. Set
+   `EGGHEAD_MEMBERSHIP_ADAPTER=1` only on builder.
    Verify a signed request while sales are closed refuses to create a session.
    If builder cannot create the independent portal or the remaining operations
    lack permission, keep sales closed. Never substitute a key from another site.
@@ -136,6 +152,14 @@ amounts, quantities, plan switches or modifications to existing customers.
 ### Monitor and pause
 
 From before activation, check the first ten real payments once a minute.
+From the migration repository, have the operator run
+`bun tools/me.ts subscriptions checkout-health --since "$PILOT_START_UTC" --json`.
+Keep the start time before the first session opened. This reads Stripe
+independently of webhook delivery, counts matching current seats and checks
+Rails logs. The operator can report a short reference and counts. The
+`no-paid-sample` result gives no proof that a buyer has access. Use Vercel
+for web runtime logs because the legacy Axiom drain lacks the new app.
+
 Match Stripe's paid sessions to `checkout-opened`, `checkout-delivered` and
 `checkout-seat-verified` using the first 12 hex digits of SHA-256 of the session
 ID. Check the actual paid seat and lesson access independently. Inspect
@@ -152,3 +176,13 @@ open sessions and members. No customer ownership changes on rollback. Check
 already-open sessions in Stripe until expired or fulfilled. Send the redacted
 reference to Support, confirm current access and payment, and never ask a
 paid buyer to purchase again. A domain move is separate.
+
+A `checkout-billing-overlap` alarm means a second plan or imported access
+appeared before fulfillment. Check for concurrent purchases on Rails even
+when the alarm is absent, since either payment can arrive last. The Egghead
+desk owns the case until resolved. Verify identity, both payments, any
+cancellations and current lesson access. The billing operator (Lockjaw)
+performs the approved access repair or refund after the desk identifies
+the duplicate or unfulfilled purchase. Confirm exactly one intended plan,
+one source of ongoing billing and working access. The front desk records
+the outcome. Do not automatically issue a refund or contact the customer.

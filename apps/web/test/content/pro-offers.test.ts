@@ -124,3 +124,72 @@ it("rejects a foreign account, broken mapping, new interval, extra fee or tier c
       "Pro pricing",
     );
 });
+
+it.each(offers)(
+  "binds a paid %s order to the exact live Stripe price, product, buyer and organization",
+  async (term, interval, interval_count, amounts) => {
+    const { matchesProPurchase } = await import("../../src/subscriptions/pro-fulfillment");
+    const { membershipCustomerMetadata } = await import("@egghead/core/membership-offer");
+    const env = {
+      EGGHEAD_PRO_PRODUCT: "prod_fixture",
+      EGGHEAD_PRO_MONTHLY_PRICE: "price_monthly",
+      EGGHEAD_PRO_QUARTERLY_PRICE: "price_quarterly",
+      EGGHEAD_PRO_ANNUAL_PRICE: "price_annual",
+    };
+    const userId = "test";
+    const metadata = {
+      egghead_checkout: "membership-v1",
+      egghead_owner: "cb",
+      site: "egghead.io",
+      userId,
+      organizationId: "org",
+      egghead_checkout_id: "71f8a9bf-bcfb-4577-8270-26a4289e1ad4",
+      priceId: "egghead-pro-" + term,
+      productId: "egghead-pro",
+      bulk: "false",
+    };
+    const price = {
+      id: "price_" + term,
+      product: env.EGGHEAD_PRO_PRODUCT,
+      livemode: true,
+      currency: "usd",
+      recurring: { interval, interval_count },
+    };
+    const test = (patch: object = {}, extra: object = {}) =>
+      matchesProPurchase(
+        {
+          metadata,
+          livemode: true,
+          currency: "usd",
+          payment_status: "paid",
+          amount_total: amounts[0] * 100,
+          amount_subtotal: amounts[0] * 100,
+          customer: { livemode: true, metadata: membershipCustomerMetadata(userId) },
+          subscription: {
+            livemode: true,
+            metadata: { ...metadata, ...extra },
+            items: { data: [{ quantity: 1, price: { ...price, ...patch } }] },
+          },
+        },
+        true,
+        1,
+        env,
+      );
+    expect(test()).toBe(true);
+    expect(test({ product: { id: price.product } })).toBe(true);
+    for (const patch of [
+      { id: "price_different" },
+      { product: "prod_other" },
+      { product: { id: "prod_other" } },
+    ])
+      expect(test(patch)).toBe(false);
+    for (const extra of [
+      { userId: "other" },
+      { organizationId: "other" },
+      { priceId: "other" },
+      { client_id: "legacy" },
+      { egghead_checkout_id: "8a0b4864-c40d-45df-a13f-0df520369e64" },
+    ])
+      expect(test({}, extra)).toBe(false);
+  },
+);

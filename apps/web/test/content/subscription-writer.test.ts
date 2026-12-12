@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getVercelOidcToken } from "@vercel/oidc";
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
-import { verifyMembershipRequest, MEMBER_PATH } from "@egghead/core/membership-request";
+import {
+  verifyMembershipRequest,
+  sealMembershipReply,
+  MEMBER_PATH,
+} from "@egghead/core/membership-request";
 import { membershipCustomerMetadata } from "@egghead/core/membership-offer";
 import {
   builderCheckout,
@@ -37,6 +41,10 @@ const env = {
   SUBSCRIPTION_STRIPE_WEBHOOK_SECRET: "whsec_synthetic",
   EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "synthetic",
   NEXT_PUBLIC_APP_URL: "https://egghead-web.vercel.app",
+  EGGHEAD_PRO_PRODUCT: "prod_fixture",
+  EGGHEAD_PRO_MONTHLY_PRICE: "price_monthly",
+  EGGHEAD_PRO_QUARTERLY_PRICE: "price_quarterly",
+  EGGHEAD_PRO_ANNUAL_PRICE: "price_annual",
   INNGEST_EVENT_KEY: "synthetic-event",
   INNGEST_SIGNING_KEY: "signkey-prod-synthetic",
 };
@@ -105,6 +113,8 @@ describe("Production membership activation", () => {
     expect(() => assertMembershipWritesAllowed()).toThrow();
   });
   it.each([
+    ["EGGHEAD_PRO_PRODUCT", "price_unexpected"],
+    ["EGGHEAD_PRO_QUARTERLY_PRICE", "price_annual"],
     ["EGGHEAD_RUNTIME", "beta"],
     ["VERCEL_ENV", "preview"],
     ["VERCEL_PROJECT_NAME", "beta-egghead"],
@@ -153,6 +163,8 @@ describe("Payments from the production membership writer", () => {
   const key = "6".repeat(64);
   const oidc = vi.mocked(getVercelOidcToken);
   const send = vi.fn<typeof fetch>();
+  const reply = (value: unknown) => async (_url: Parameters<typeof fetch>[0], init?: RequestInit) =>
+    Response.json(sealMembershipReply(value, key, new Headers(init?.headers)));
   const buyer = { userId: "buyer", customerId: "cus_synthetic" };
   const email = "buyer@example.invalid";
   const order = {
@@ -203,10 +215,10 @@ describe("Payments from the production membership writer", () => {
 
   it("posts only the four signed operations to the production builder without forwarding cookies or following redirects", async () => {
     send
-      .mockResolvedValueOnce(Response.json({ id: buyer.customerId }))
-      .mockResolvedValueOnce(Response.json(hosted))
-      .mockResolvedValueOnce(Response.json({ status: "expired" }))
-      .mockResolvedValueOnce(Response.json({ url: portalUrl }));
+      .mockImplementationOnce(reply({ id: buyer.customerId }))
+      .mockImplementationOnce(reply(hosted))
+      .mockImplementationOnce(reply({ status: "expired" }))
+      .mockImplementationOnce(reply({ url: portalUrl }));
     expect(await customers().create({ email })).toEqual(customer);
     expect(await builderCheckout(checkout)).toEqual(hosted);
     expect(await expireBuilderCheckout(expire)).toBe("expired");
@@ -242,7 +254,7 @@ describe("Payments from the production membership writer", () => {
     { email: "other@example.invalid" },
     { metadata: membershipCustomerMetadata("different") },
   ])("refuses a customer outside this account or environment", async (patch) => {
-    send.mockResolvedValueOnce(Response.json({ id: buyer.customerId }));
+    send.mockImplementationOnce(reply({ id: buyer.customerId }));
     await expect(customers({ ...customer, ...patch }).create({ email })).rejects.toThrow(
       "Membership payments are unavailable",
     );
@@ -259,11 +271,25 @@ describe("Payments from the production membership writer", () => {
     expect(JSON.stringify(log.mock.calls)).not.toContain("synthetic-identity-error");
     expect(send).not.toHaveBeenCalled();
   });
+  it("refuses a plaintext or swapped reply without another request", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    let saved: unknown;
+    send.mockImplementationOnce(async (_url, init) => {
+      saved = sealMembershipReply({ url: portalUrl }, key, new Headers(init?.headers));
+      return Response.json(saved);
+    });
+    expect(await builderPortal(portal)).toBe(portalUrl);
+    send.mockResolvedValueOnce(Response.json(saved));
+    await expect(builderPortal(portal)).rejects.toThrow("Membership payments are unavailable");
+    send.mockResolvedValueOnce(Response.json({ url: portalUrl }));
+    await expect(builderPortal(portal)).rejects.toThrow("Membership payments are unavailable");
+    expect(send).toHaveBeenCalledTimes(3);
+  });
   it("rejects other destinations, HTML and upstream failures without disclosing the customer or response", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     send
-      .mockResolvedValueOnce(Response.json({ ...hosted, url: "https://example.invalid/" }))
-      .mockResolvedValueOnce(Response.json({ url: hosted.url }))
+      .mockImplementationOnce(reply({ ...hosted, url: "https://example.invalid/" }))
+      .mockImplementationOnce(reply({ url: hosted.url }))
       .mockResolvedValueOnce(new Response("<p>synthetic upstream body</p>"))
       .mockResolvedValueOnce(Response.json({ detail: "synthetic upstream body" }, { status: 503 }));
     await expect(builderCheckout(checkout)).rejects.toThrow();

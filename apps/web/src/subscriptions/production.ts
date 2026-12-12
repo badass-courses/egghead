@@ -57,6 +57,16 @@ export function subscriptionWriterOptions(env: Environment = process.env) {
       env["INNGEST_EVENT_API_BASE_URL"]
     )
       unavailable();
+    const product = env["EGGHEAD_PRO_PRODUCT"] ?? "";
+    const prices = ["MONTHLY", "QUARTERLY", "ANNUAL"].map(
+      (term) => env["EGGHEAD_PRO_" + term + "_PRICE"] ?? "",
+    );
+    if (
+      !/^prod_[A-Za-z0-9]+$/.test(product) ||
+      new Set(prices).size !== 3 ||
+      prices.some((price) => !/^price_[A-Za-z0-9]+$/.test(price))
+    )
+      unavailable();
     const reader = target(env["DATABASE_URL"]);
     const writer = target(env["SUBSCRIPTION_WRITER_DATABASE_URL"]);
     const user = decodeURIComponent(writer.username);
