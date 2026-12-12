@@ -50,7 +50,7 @@ beforeEach(() => {
 	mocks.where.mockResolvedValue({ rowsAffected: 1 })
 })
 it('allows a signed-out invitee to accept once and submit a profile only for the verified address', async () => {
-	expect(decideAccess(path, { signedIn: false, roles: [], hasBearer: false, post: true })).toBe(
+	expect(decideAccess(path, { signedIn: false, roles: [], hasBearer: false })).toBe(
 		'allow'
 	)
 	expect((await post(first)).status).toBe(204)
