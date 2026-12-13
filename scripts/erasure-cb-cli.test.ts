@@ -18,6 +18,7 @@ import {
   inspectSentinel,
   type CliDependencies,
 } from "./erasure-cb-pass";
+import { readCreationCensus } from "./erasure-cb-temporal";
 import { keyed, sha, type Row } from "./erasure-cb-model";
 import {
   inventory,
@@ -821,6 +822,928 @@ void test("old receipts and sealed plans cannot cross indexed schema deployment 
         databaseAfter: revertedAfter,
         allTablesUnchanged: true,
       }),
+    );
+  }));
+
+async function subjectFixture(f: Awaited<ReturnType<typeof setup>>) {
+  await f.db.execute("DELETE FROM egghead_Purchase WHERE id='money'");
+  await addCleanSubject(f);
+  await f.db.execute(
+    "INSERT INTO egghead_User(id,email,createdAt) VALUES ('second','second@example.invalid','2020-01-04 00:00:00')",
+  );
+  const peerHmacs = await Promise.all(
+    ["clean@example.invalid", "second@example.invalid"].map((email) => suppressionHmac(email, key)),
+  );
+  assert.ok(peerHmacs[1]);
+  await f.db.execute(
+    "INSERT INTO egghead_ErasureSuppression(hmac,source,createdAt) VALUES (?,'fixture','2023-01-02 00:00:00')",
+    [peerHmacs[1]],
+  );
+  const hmacs = [f.hmac, ...peerHmacs].toSorted();
+  const fullEvidence = {
+    ...f.evidence,
+    candidateSha256: sha(JSON.stringify({ version: 2, hmacs }) + "\n"),
+    facts: hmacs.map((hmac) => ({ hmac, evidence: f.evidence.facts[0]?.evidence })),
+  };
+  const setEvidence = async (selected: boolean, claimedOnly = false) => {
+    const bytes = sealPlan(
+      {
+        ...fullEvidence,
+        ...(selected
+          ? {
+              candidateSha256: sha(JSON.stringify({ version: 2, hmacs: [f.hmac] }) + "\n"),
+              facts: claimedOnly
+                ? fullEvidence.facts
+                : fullEvidence.facts.filter((row) => row.hmac === f.hmac),
+            }
+          : {}),
+      },
+      key,
+      "rails-evidence",
+    );
+    await writeFile(f.railsPath, bytes);
+    f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
+  };
+  const subjectPath = path.join(f.dir, "subjects.json");
+  const subjectBytes = JSON.stringify({ version: 1, hmacs: [f.hmac, f.hmac] }) + "\n";
+  await writeFile(subjectPath, subjectBytes);
+  const filterArgs = ["--subject-file", subjectPath, "--subject-sha", sha(subjectBytes)];
+  await setEvidence(false);
+  return { setEvidence, filterArgs, subjectSha: sha(subjectBytes), hmacs };
+}
+
+async function subjectChecksums(f: Awaited<ReturnType<typeof setup>>, excludeTarget: boolean) {
+  const tables = await queryRows(
+    f.db,
+    "SELECT TABLE_NAME AS tableName FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' ORDER BY TABLE_NAME",
+  );
+  const contents: { table: string; rowCount: number; sha256: string }[] = [];
+  await sequence(tables, async (entry) => {
+    const table = z.string().parse(entry["tableName"]);
+    const rows = (await queryRows(f.db, "SELECT * FROM " + identifier(table))).filter(
+      (row) =>
+        !excludeTarget ||
+        (!(table === "egghead_User" && row["id"] === "target") &&
+          !(table === "egghead_Account" && row["userId"] === "target")),
+    );
+    contents.push({
+      table,
+      rowCount: rows.length,
+      sha256: sha(rows.map((row) => sha(row)).toSorted()),
+    });
+  });
+  return contents;
+}
+
+void test("subject filtered handoff reports the full artifact hash separately from the selected hash", async () =>
+  fixture(async (f) => {
+    const scoped = await subjectFixture(f);
+    const args = [...f.args];
+    args.splice(args.indexOf("--schema-file"), 2);
+    await sequence([[], scoped.filterArgs], async (filter) => {
+      const out = path.join(f.dir, `handoff-${filter.length}.json`);
+      assert.equal(
+        await runCli([...args, ...filter, "--out", out], f.env, { http: emptyHttp, emit: f.emit }),
+        2,
+      );
+      const report = z
+        .object({
+          mode: z.literal("evidence-required"),
+          candidateSha: z.string(),
+          selectedCandidateSha: z.string().optional(),
+        })
+        .parse(JSON.parse(await readFile(out, "utf8")));
+      const bytes = await readFile(out + ".candidates.json");
+      assert.equal(report.candidateSha, createHash("sha256").update(bytes).digest("hex"));
+      assert.equal(
+        report.candidateSha,
+        sha(JSON.stringify({ version: 2, hmacs: scoped.hmacs }) + "\n"),
+      );
+      if (filter.length) {
+        assert.equal(
+          report.selectedCandidateSha,
+          sha(JSON.stringify({ version: 2, hmacs: [f.hmac] }) + "\n"),
+        );
+        assert.notEqual(report.selectedCandidateSha, report.candidateSha);
+      } else assert.equal(report.selectedCandidateSha, undefined);
+    });
+  }));
+
+void test("subject filtered and unfiltered plans preserve shared provider and retained-owner conflicts", async (t) => {
+  await sequence(["shared-provider", "overlapping-closure"] as const, async (mode) =>
+    t.test(mode, async () =>
+      fixture(async (f) => {
+        const scoped = await subjectFixture(f);
+        await scoped.setEvidence(false);
+        let pairedHttp: typeof fetch = emptyHttp;
+        if (mode === "shared-provider") {
+          const full = railsEvidenceSchema.parse(
+            openPlan(await readFile(f.railsPath, "utf8"), key, "rails-evidence"),
+          );
+          const peer = await suppressionHmac("second@example.invalid", key);
+          const bytes = sealPlan(
+            {
+              ...full,
+              facts: full.facts.map((row) =>
+                [f.hmac, peer].includes(row.hmac)
+                  ? {
+                      hmac: row.hmac,
+                      evidence: Object.assign({}, row.evidence, {
+                        customerIds: ["cus_subjectShared"],
+                      }),
+                    }
+                  : row,
+              ),
+            },
+            key,
+            "rails-evidence",
+          );
+          await writeFile(f.railsPath, bytes);
+          f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
+          pairedHttp = async (raw) => {
+            const url = new URL(raw instanceof Request ? raw.url : raw);
+            if (url.searchParams.has("customer"))
+              assert.equal(url.searchParams.get("customer"), "cus_subjectShared");
+            return Response.json(
+              url.pathname === "/v1/subscriptions"
+                ? {
+                    data: [
+                      {
+                        id: "sub_sharedFixture",
+                        customer: "cus_subjectShared",
+                        created: 100,
+                        status: "active",
+                      },
+                    ],
+                    has_more: false,
+                  }
+                : { data: [], has_more: false },
+            );
+          };
+        } else {
+          await f.db.execute(
+            "INSERT INTO egghead_ContentResource(id,type,createdById,fields,createdAt,updatedAt) VALUES ('shared-retained-row','lesson','second',?,'2020-01-01','2020-01-01')",
+            [JSON.stringify({ copiedIdentity: "erase@example.invalid" })],
+          );
+        }
+        const before = await subjectChecksums(f, false);
+        const outcomes: {
+          group: string;
+          blockers: string[];
+          commitment: string;
+          holdReasons: Record<string, number>;
+        }[] = [];
+        await sequence([[], scoped.filterArgs], async (filter) => {
+          const out = path.join(f.dir, `paired-${mode}-${filter.length}.json`);
+          const exit = await runCli([...f.args, ...filter, "--out", out], f.env, {
+            http: pairedHttp,
+            emit: f.emit,
+          });
+          assert.equal(exit, mode === "shared-provider" ? 4 : filter.length ? 3 : 0);
+          const report = z
+            .object({
+              holdReasons: z.record(z.string(), z.number()),
+              targets: z.array(
+                z.object({
+                  subject: z.string(),
+                  group: z.string(),
+                  blockers: z.array(z.string()),
+                  commitment: z.string(),
+                }),
+              ),
+            })
+            .parse(JSON.parse(await readFile(out, "utf8")));
+          const target = report.targets.find(
+            (row) => row.subject === keyed("target", key).slice(0, 16),
+          );
+          assert.ok(target);
+          // Commitment binds the full selected Candidate, including its private holdReason.
+          outcomes.push({
+            group: target.group,
+            blockers: target.blockers,
+            commitment: target.commitment,
+            holdReasons: report.holdReasons,
+          });
+          assert.deepEqual(
+            report.holdReasons,
+            {},
+            "These clocked fixtures have no pre-Axiom hold reason to conflate with peer totals",
+          );
+        });
+        assert.equal(outcomes.length, 2);
+        assert.deepEqual(outcomes[1], outcomes[0]);
+        const selected = outcomes[1];
+        assert.ok(selected);
+        if (mode === "shared-provider") assert.equal(selected.group, "paid");
+        else {
+          assert.equal(selected.group, "held: unresolved coverage");
+          assert.ok(
+            selected.blockers.includes("shared content ownership: egghead_ContentResource"),
+          );
+          assert.ok(selected.blockers.includes("authored content requires individual review"));
+        }
+        console.log(
+          JSON.stringify({
+            event: "subject_r8_pair",
+            mode,
+            unfiltered: outcomes[0],
+            filtered: selected,
+            identical: true,
+          }),
+        );
+        assert.deepEqual(await subjectChecksums(f, false), before);
+      }),
+    ),
+  );
+});
+
+void test("subject filter native plans and applies exactly one of three candidates", async () =>
+  fixture(async (f) => {
+    const scoped = await subjectFixture(f);
+    const before = await subjectChecksums(f, true);
+    assert.equal(
+      await runCli([...f.args, ...scoped.filterArgs, "--out", f.out], f.env, {
+        http: emptyHttp,
+        emit: f.emit,
+      }),
+      0,
+    );
+    const receipt = z
+      .object({
+        subjectSha256: z.string(),
+        expectedDeleteCount: z.number(),
+        targets: z.array(z.object({ subject: z.string(), prefix: z.string() })),
+      })
+      .parse(JSON.parse(await readFile(f.out, "utf8")));
+    assert.equal(receipt.subjectSha256, scoped.subjectSha);
+    assert.equal(receipt.expectedDeleteCount, 1);
+    assert.deepEqual(
+      receipt.targets.map((row) => row.subject),
+      [keyed("target", key).slice(0, 16)],
+    );
+    const sealed = z
+      .object({ subjectSha256: z.string(), targets: z.array(z.object({ id: z.string() })) })
+      .parse(openPlan(await readFile(f.out + ".sealed-plan", "utf8"), key));
+    assert.equal(sealed.subjectSha256, scoped.subjectSha);
+    assert.deepEqual(
+      sealed.targets.map((row) => row.id),
+      ["target"],
+    );
+    assert.deepEqual(JSON.parse(await readFile(f.out + ".candidates.json", "utf8")), {
+      version: 2,
+      hmacs: scoped.hmacs,
+    });
+    const apply = await f.applyArgs();
+    assert.equal(
+      await runCli([...apply.argv, ...scoped.filterArgs], f.env, { http: emptyHttp, emit: f.emit }),
+      0,
+    );
+    assert.deepEqual(
+      (await queryRows(f.db, "SELECT id FROM egghead_User ORDER BY id")).map((row) => row["id"]),
+      ["clean", "second"],
+    );
+    assert.deepEqual(
+      await subjectChecksums(f, true),
+      before,
+      "whole-table canonical checksums prove every non-subject row and every untouched table unchanged",
+    );
+    console.log(
+      JSON.stringify({
+        event: "subject_filter_apply",
+        candidates: 3,
+        selected: 1,
+        remaining: 2,
+        untouchedTableChecksums: before.length,
+      }),
+    );
+  }));
+
+void test("subject filter native refuses non-candidates, subset Rails sets and apply pin drift without writes", async (t) => {
+  await sequence(
+    [
+      "noncandidate",
+      "subset-evidence",
+      "lying-full-evidence",
+      "apply-changed",
+      "apply-removed",
+      "sealed-changed",
+      "missing-pin",
+      "empty",
+      "malformed",
+    ] as const,
+    async (mode) => {
+      await t.test(mode, async () =>
+        fixture(async (f) => {
+          const scoped = await subjectFixture(f);
+          const before = await subjectChecksums(f, false);
+          let argv = [...f.args, ...scoped.filterArgs, "--out", f.out],
+            code = "SUBJECT_FILE_INVALID";
+          if (mode === "noncandidate") {
+            const p = path.join(f.dir, "noncandidate.json"),
+              bytes = JSON.stringify({ version: 1, hmacs: [sha("not-a-candidate")] });
+            await writeFile(p, bytes);
+            argv = [...f.args, "--subject-file", p, "--subject-sha", sha(bytes), "--out", f.out];
+            code = "SUBJECT_NOT_CANDIDATE";
+          } else if (mode === "subset-evidence" || mode === "lying-full-evidence") {
+            await scoped.setEvidence(true, mode === "lying-full-evidence");
+            argv = [...f.args, ...scoped.filterArgs, "--out", f.out];
+            code = "RAILS_CANDIDATE_SET_MISMATCH";
+          } else if (mode.startsWith("apply-") || mode === "sealed-changed") {
+            assert.equal(await runCli(argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+            argv = (await f.applyArgs()).argv;
+            if (mode !== "apply-removed") argv.push(...scoped.filterArgs);
+            if (mode === "apply-changed") {
+              const p = path.join(f.dir, "changed.json"),
+                bytes = JSON.stringify({ version: 1, hmacs: [f.hmac] });
+              await writeFile(p, bytes);
+              argv[argv.indexOf("--subject-file") + 1] = p;
+              argv[argv.indexOf("--subject-sha") + 1] = sha(bytes);
+            }
+            if (mode === "sealed-changed") {
+              const p = f.out + ".sealed-plan",
+                value = z
+                  .record(z.string(), z.unknown())
+                  .parse(openPlan(await readFile(p, "utf8"), key));
+              await writeFile(p, sealPlan({ ...value, subjectSha256: sha("different") }, key));
+            }
+            code = "SUBJECT_SHA_MISMATCH";
+          } else if (mode === "missing-pin") {
+            argv = [...f.args, "--subject-file", scoped.filterArgs[1] ?? "", "--out", f.out];
+            code = "SUBJECT_FILE_PIN_REQUIRED";
+          } else {
+            const p = path.join(f.dir, "invalid.json"),
+              bytes = mode === "empty" ? '{"version":1,"hmacs":[]}' : "not-json";
+            await writeFile(p, bytes);
+            argv = [...f.args, "--subject-file", p, "--subject-sha", sha(bytes), "--out", f.out];
+          }
+          await assert.rejects(
+            runCli(argv, f.env, { http: emptyHttp, emit: f.emit }),
+            (error: unknown) => error instanceof ErasureError && error.code === code,
+          );
+          assert.deepEqual(await subjectChecksums(f, false), before);
+        }),
+      );
+    },
+  );
+});
+
+void test("subject full fact set refusals leave no handoffs, and readback rejects unused Rails evidence", async (t) => {
+  await sequence(["schema", "no-schema", "readback"] as const, async (pathMode) => {
+    await sequence(["missing", "extra", "duplicate"] as const, async (mode) => {
+      await t.test(`${pathMode}:${mode}`, async () =>
+        fixture(async (f) => {
+          const scoped = await subjectFixture(f);
+          const full = railsEvidenceSchema.parse(
+            openPlan(await readFile(f.railsPath, "utf8"), key, "rails-evidence"),
+          );
+          const first = full.facts[0];
+          assert.ok(first);
+          const facts =
+            mode === "missing"
+              ? full.facts.slice(1)
+              : mode === "extra"
+                ? [...full.facts, { ...first, hmac: sha("extra-subject") }]
+                : [...full.facts, first];
+          const bytes = sealPlan({ ...full, facts }, key, "rails-evidence");
+          await writeFile(f.railsPath, bytes);
+          const argv = [...f.args];
+          argv[argv.indexOf("--rails-sha") + 1] = sha(bytes);
+          if (pathMode === "no-schema") argv.splice(argv.indexOf("--schema-file"), 2);
+          if (pathMode === "readback")
+            argv.push(
+              "--readback-only",
+              path.join(f.dir, "unused-readback.sealed"),
+              "--readback-sha",
+              sha("unused"),
+            );
+          const before = await subjectChecksums(f, false);
+          await assert.rejects(
+            runCli([...argv, ...scoped.filterArgs, "--out", f.out], f.env, {
+              http: emptyHttp,
+              emit: f.emit,
+            }),
+            pathMode === "readback"
+              ? /READBACK_RAILS_EVIDENCE_NOT_USED/
+              : /RAILS_CANDIDATE_SET_MISMATCH/,
+          );
+          assert.deepEqual(await subjectChecksums(f, false), before);
+          await assert.rejects(readFile(f.out + ".candidates.json"), { code: "ENOENT" });
+          await assert.rejects(readFile(f.out + ".live-schema.sql"), { code: "ENOENT" });
+          await assert.rejects(readFile(f.out), { code: "ENOENT" });
+        }),
+      );
+    });
+  });
+});
+
+void test("subject filter native preserves global payload discovery and its holds", async () =>
+  fixture(async (f) => {
+    const scoped = await subjectFixture(f);
+    await f.db.execute(
+      "INSERT INTO egghead_ContentResource(id,type,createdById,fields,createdAt,updatedAt) VALUES ('outside-target','lesson','second',?,'2020-01-01','2020-01-01')",
+      [JSON.stringify({ copiedIdentity: "erase@example.invalid" })],
+    );
+    const before = await subjectChecksums(f, false);
+    assert.equal(
+      await runCli([...f.args, ...scoped.filterArgs, "--out", f.out], f.env, {
+        http: emptyHttp,
+        emit: f.emit,
+      }),
+      3, // Existing all-held outcome: this is a candidate-local payload hold.
+    );
+    const receipt = await receiptData(f.out);
+    assert.equal(receipt.expectedDeleteCount, 0);
+    assert.equal(receipt.targets.length, 1);
+    assert.ok(receipt.targets[0]?.blockers.includes("authored content requires individual review"));
+    assert.deepEqual(await subjectChecksums(f, false), before);
+  }));
+
+void test("subject r2 filtered guard matrix", async (t) => {
+  await sequence(
+    [
+      "authority-allowed",
+      "authority-held",
+      "preaxiom-allowed",
+      "preaxiom-held",
+      "returned-payer",
+      "activity",
+      "schema",
+      "budget",
+      "sentinel",
+      "max-delete",
+    ] as const,
+    async (mode) => {
+      await t.test(mode, async () =>
+        fixture(async (f) => {
+          const scoped = await subjectFixture(f);
+          let filter = scoped.filterArgs;
+          const rewriteFacts = async (evidence: unknown) => {
+            const current = railsEvidenceSchema.parse(
+              openPlan(await readFile(f.railsPath, "utf8"), key, "rails-evidence"),
+            );
+            const bytes = sealPlan(
+              {
+                ...current,
+                facts: current.facts.map((row) =>
+                  row.hmac === f.hmac ? { hmac: row.hmac, evidence } : row,
+                ),
+              },
+              key,
+              "rails-evidence",
+            );
+            await writeFile(f.railsPath, bytes);
+            f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
+          };
+          const known = f.evidence.facts[0]?.evidence;
+          assert.ok(known);
+          if (mode === "authority-held")
+            await rewriteFacts({
+              ...known,
+              subscriptions: [{ createdAt: "2020-01-01T00:00:00.000Z", live: true }],
+            });
+          if (mode.startsWith("preaxiom") || mode === "budget") {
+            await f.db.execute("UPDATE egghead_User SET fields=? WHERE id='target'", [
+              '{"legacyRailsUserId":"17"}',
+            ]);
+            await rewriteFacts((await clocklessFixture()).facts);
+            if (mode === "preaxiom-held")
+              await f.db.execute(
+                "INSERT INTO egghead_Session(sessionToken,userId,expires) VALUES ('subject-r2-session','target','2030-01-01')",
+              );
+          }
+          if (mode === "returned-payer") {
+            await f.db.execute(
+              "UPDATE egghead_User SET emailVerified='2024-01-01' WHERE id='target'",
+            );
+            await rewriteFacts({
+              ...known,
+              subscriptions: [{ createdAt: "2020-01-01T00:00:00.000Z", live: true }],
+            });
+          }
+          if (mode === "activity")
+            await f.db.execute(
+              "UPDATE egghead_User SET emailVerified='2024-01-01' WHERE id='target'",
+            );
+          if (mode === "schema")
+            await writeFile(
+              f.schemaPath,
+              (await readFile(f.schemaPath, "utf8")) + "\n-- stale pin\n",
+            );
+          if (mode === "sentinel")
+            await f.db.execute(
+              "INSERT INTO egghead_Invite(id,inviteEmail,invitedById,createdAt) VALUES ('subject-sentinel','other@example.invalid','target','2020-01-01')",
+            );
+          if (mode === "max-delete" || mode === "budget") {
+            if (mode === "max-delete") await scoped.setEvidence(false);
+            const p = path.join(f.dir, "all-subjects.json"),
+              bytes = JSON.stringify({ version: 1, hmacs: scoped.hmacs });
+            await writeFile(p, bytes);
+            filter = [
+              "--subject-file",
+              p,
+              "--subject-sha",
+              sha(bytes),
+              ...(mode === "max-delete" ? ["--max-delete-users", "1"] : []),
+            ];
+          }
+          const before = await subjectChecksums(f, false);
+          const argv = [...f.args, ...filter, "--out", f.out];
+          const beforeRead: NonNullable<CliDependencies["beforeRead"]> = async (phase, id, db) => {
+            if (mode === "budget" && phase === "initial" && id === "target")
+              await db.query("SELECT SLEEP(0.03)");
+          };
+          const deps: CliDependencies = {
+            http: emptyHttp,
+            emit: f.emit,
+            beforeRead,
+            ...(mode === "budget" ? { readBudgetMs: 1 } : {}),
+          };
+          if (mode.startsWith("preaxiom")) {
+            await assert.rejects(runCli(argv, f.env, deps), /PRE_AXIOM_UNSELECTED_CLOSURES_UNREAD/);
+            assert.deepEqual(await subjectChecksums(f, false), before);
+            await assert.rejects(readFile(f.out), { code: "ENOENT" });
+            console.log(
+              JSON.stringify({
+                event: "subject_r7_guard",
+                guard: mode,
+                refused: "PRE_AXIOM_UNSELECTED_CLOSURES_UNREAD",
+                rowsChanged: 0,
+              }),
+            );
+            return;
+          }
+          if (mode === "schema") {
+            await assert.rejects(runCli(argv, f.env, deps), /SCHEMA_MISMATCH/);
+            assert.deepEqual(await subjectChecksums(f, false), before);
+            console.log(
+              JSON.stringify({
+                event: "subject_r2_guard",
+                guard: mode,
+                refused: "SCHEMA_MISMATCH",
+                rowsChanged: 0,
+              }),
+            );
+            return;
+          }
+          const exit = await runCli(argv, f.env, deps),
+            receipt = await receiptData(f.out);
+          const allowed = mode.endsWith("allowed") || mode === "sentinel" || mode === "max-delete";
+          assert.equal(receipt.expectedDeleteCount, allowed ? 1 : 0);
+          assert.equal(exit, allowed ? 0 : mode === "budget" ? 2 : 3);
+          assert.equal(receipt.targets.length, mode === "max-delete" || mode === "budget" ? 3 : 1);
+          if (mode === "authority-held") assert.equal(receipt.targets[0]?.group, "paid");
+          const authority = z
+            .object({
+              holdReasons: z.record(z.string(), z.number()),
+              authoritySources: z.record(z.string(), z.number()),
+            })
+            .parse(JSON.parse(await readFile(f.out, "utf8")));
+          if (mode === "authority-allowed" || mode === "authority-held")
+            assert.equal(authority.authoritySources["axiom-completed-deletion-start"], 1);
+          if (mode === "returned-payer") assert.equal(receipt.targets[0]?.group, "paid");
+          if (mode === "activity") assert.equal(receipt.targets[0]?.group, "returned");
+          if (mode === "budget")
+            assert.ok(receipt.targets[0]?.blockers.includes("PRE_AXIOM_PARTIAL_READ"));
+          assert.deepEqual(await subjectChecksums(f, false), before);
+          if (mode === "sentinel") {
+            const apply = await f.applyArgs();
+            await f.db.execute(
+              "INSERT INTO egghead_User(id,email,createdAt) VALUES ('erased','collision@example.invalid','2020-01-01')",
+            );
+            const collisionBefore = await subjectChecksums(f, false);
+            await assert.rejects(
+              runCli([...apply.argv, ...filter], f.env, deps),
+              /SENTINEL_COLLISION/,
+            );
+            assert.deepEqual(await subjectChecksums(f, false), collisionBefore);
+          }
+          if (mode === "max-delete") {
+            assert.equal(
+              receipt.targets.filter((row) => row.blockers.includes("BATCH_DEFERRED")).length,
+              2,
+            );
+            const apply = await f.applyArgs();
+            assert.equal(await runCli([...apply.argv, ...filter], f.env, deps), 0);
+            assert.equal((await queryRows(f.db, "SELECT id FROM egghead_User")).length, 2);
+          }
+          console.log(
+            JSON.stringify({
+              event: "subject_r2_guard",
+              guard: mode,
+              expectedDeleteCount: receipt.expectedDeleteCount,
+              groups: receipt.groups,
+              blockers: receipt.targets.map((row) => row.blockers),
+              authoritySources: authority.authoritySources,
+              holdReasons: authority.holdReasons,
+              sentinelApplyRefused: mode === "sentinel",
+              selectedCapEnforced: mode === "max-delete",
+            }),
+          );
+        }),
+      );
+    },
+  );
+});
+
+void test("subject filter refuses unread clockless peers even for a clocked target; full selection keeps batch coverage", async () =>
+  fixture(async (f) => {
+    const scoped = await subjectFixture(f);
+    await scoped.setEvidence(false);
+    const full = railsEvidenceSchema.parse(
+      openPlan(await readFile(f.railsPath, "utf8"), key, "rails-evidence"),
+    );
+    const peerHmac = await suppressionHmac("second@example.invalid", key);
+    await f.db.execute("UPDATE egghead_User SET fields=? WHERE id='second'", [
+      '{"legacyRailsUserId":"17"}',
+    ]);
+    const clockless = (await clocklessFixture()).facts;
+    const bytes = sealPlan(
+      {
+        ...full,
+        facts: full.facts.map((row) =>
+          row.hmac === peerHmac ? { hmac: row.hmac, evidence: clockless } : row,
+        ),
+      },
+      key,
+      "rails-evidence",
+    );
+    await writeFile(f.railsPath, bytes);
+    f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
+    const before = await subjectChecksums(f, false);
+    await assert.rejects(
+      runCli([...f.args, ...scoped.filterArgs, "--out", f.out], f.env, {
+        http: emptyHttp,
+        emit: f.emit,
+      }),
+      /PRE_AXIOM_UNSELECTED_CLOSURES_UNREAD/,
+    );
+    await assert.rejects(readFile(f.out), { code: "ENOENT" });
+    await assert.rejects(readFile(f.out + ".candidates.json"), { code: "ENOENT" });
+    assert.deepEqual(await subjectChecksums(f, false), before);
+    const file = path.join(f.dir, "full-selection.json"),
+      manifest = JSON.stringify({ version: 1, hmacs: scoped.hmacs });
+    await writeFile(file, manifest);
+    assert.equal(
+      await runCli(
+        [...f.args, "--subject-file", file, "--subject-sha", sha(manifest), "--out", f.out],
+        f.env,
+        { http: emptyHttp, emit: f.emit },
+      ),
+      0,
+    );
+    assert.equal((await receiptData(f.out)).targets.length, 3);
+    assert.equal((await receiptData(f.out)).expectedDeleteCount, 3);
+    assert.deepEqual(await subjectChecksums(f, false), before);
+  }));
+
+void test("subject creation census validates multiple batches, duplicate identities and a late final result", async (t) => {
+  await sequence(["complete", "duplicate", "late-final"] as const, async (mode) =>
+    t.test(mode, async () =>
+      fixture(async (f) => {
+        const ids = Array.from(
+          { length: 101 },
+          (_, i) => `census-${i.toString().padStart(3, "0")}`,
+        );
+        await f.db.execute(
+          `INSERT INTO egghead_User(id,email,createdAt) VALUES ${ids.map(() => "(?,?,'2020-01-01')").join(",")}`,
+          ids.flatMap((id) => [id, `${id}@example.invalid`]),
+        );
+        const matches = new Map(ids.map((id) => [id, { hmac: f.hmac, rawEmails: [] }]));
+        const original = f.db.query.bind(f.db),
+          deadlineAt = performance.now() + 10000;
+        let clock = deadlineAt - 10000,
+          calls = 0;
+        const sizes: number[] = [];
+        const timer = mock.method(performance, "now", () => clock);
+        const spy = mock.method(
+          f.db,
+          "query",
+          async (
+            option: string | mysql.QueryOptions,
+            values?: Parameters<typeof f.db.query>[1],
+          ) => {
+            calls++;
+            sizes.push(Array.isArray(values) ? values.length : 0);
+            const result =
+              mode === "duplicate" && calls === 2
+                ? await original("SELECT id,createdAt FROM egghead_User WHERE id='census-000'")
+                : await original(typeof option === "string" ? { sql: option } : option, values);
+            if (mode === "late-final" && calls === 2) clock = deadlineAt + 1;
+            return result;
+          },
+        );
+        try {
+          if (mode === "complete")
+            assert.equal(
+              (await readCreationCensus(f.db, matches, deadlineAt))["egghead_User"]?.length,
+              101,
+            );
+          else
+            await assert.rejects(
+              readCreationCensus(f.db, matches, deadlineAt),
+              mode === "duplicate"
+                ? /TEMPORAL_CENSUS_INCOMPLETE/
+                : /TEMPORAL_CENSUS_READ_BUDGET_EXCEEDED/,
+            );
+          assert.equal(calls, 2);
+          assert.deepEqual(sizes, [100, 1]);
+        } finally {
+          spy.mock.restore();
+          timer.mock.restore();
+        }
+      }),
+    ),
+  );
+});
+
+void test("subject filter SOURCE_DATE_MISSING includes an unselected malformed census date", async () =>
+  fixture(async (f) => {
+    const scoped = await subjectFixture(f);
+    await f.db.query("ALTER TABLE egghead_User MODIFY createdAt varchar(40) NULL");
+    await f.db.execute("UPDATE egghead_User SET createdAt='unparseable-date' WHERE id='second'");
+    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+    const before = await subjectChecksums(f, false);
+    await sequence([[], scoped.filterArgs], async (filter) => {
+      const out = path.join(f.dir, `missing-census-${filter.length}.json`);
+      assert.equal(
+        await runCli([...f.args, ...filter, "--out", out], f.env, {
+          http: emptyHttp,
+          emit: f.emit,
+        }),
+        2,
+      );
+      const result = z.object({ code: z.string() }).parse(JSON.parse(await readFile(out, "utf8")));
+      assert.equal(result.code, "SOURCE_DATE_MISSING");
+      await assert.rejects(readFile(out + ".sealed-plan"), { code: "ENOENT" });
+    });
+    assert.deepEqual(await subjectChecksums(f, false), before);
+  }));
+
+void test("subject creation census refuses expired budgets and missing discovered users", async () =>
+  fixture(async (f) => {
+    await subjectFixture(f);
+    const census = await discover(f.db, await inventory(f.db), key);
+    await assert.rejects(
+      readCreationCensus(f.db, census.matches, -1),
+      /TEMPORAL_CENSUS_READ_BUDGET_EXCEEDED/,
+    );
+    const complete = await readCreationCensus(f.db, census.matches, performance.now() + 10000);
+    assert.equal(complete["egghead_User"]?.length, 3);
+    assert.ok(
+      complete["egghead_User"]?.every(
+        (row) => Object.keys(row).toSorted().join(",") === "createdAt,id",
+      ),
+    );
+    await f.db.execute("DELETE FROM egghead_User WHERE id='second'");
+    await assert.rejects(
+      readCreationCensus(f.db, census.matches, performance.now() + 10000),
+      /TEMPORAL_CENSUS_INCOMPLETE/,
+    );
+  }));
+
+void test("subject filter keeps global creation clusters while reviewing only selected subjects", async () =>
+  fixture(async (f) => {
+    const scoped = await subjectFixture(f);
+    await f.db.execute("UPDATE egghead_User SET createdAt='2020-01-02 00:00:00'");
+    const before = await subjectChecksums(f, false);
+    await sequence([1, 2, 3], async (count) => {
+      const selected =
+        count === 1
+          ? [f.hmac]
+          : count === 2
+            ? [f.hmac, scoped.hmacs.find((hmac) => hmac !== f.hmac)]
+            : scoped.hmacs;
+      const bytes = JSON.stringify({ version: 1, hmacs: selected });
+      const file = path.join(f.dir, `cluster-subjects-${count}.json`),
+        out = path.join(f.dir, `cluster-${count}.json`);
+      await writeFile(file, bytes);
+      assert.equal(
+        await runCli(
+          [...f.args, "--subject-file", file, "--subject-sha", sha(bytes), "--out", out],
+          f.env,
+          { http: emptyHttp, emit: f.emit },
+        ),
+        2,
+      );
+      const result = z
+        .object({ code: z.string(), mode: z.string() })
+        .parse(JSON.parse(await readFile(out, "utf8")));
+      assert.equal(result.code, "IMPORT_SHAPED_DATES_REQUIRE_REVIEW");
+      assert.equal(result.mode, "dates-refused");
+      await assert.rejects(readFile(out + ".sealed-plan"), { code: "ENOENT" });
+    });
+    const unfiltered = path.join(f.dir, "cluster-unfiltered.json");
+    assert.equal(
+      await runCli([...f.args, "--out", unfiltered], f.env, { http: emptyHttp, emit: f.emit }),
+      2,
+    );
+    assert.ok((await readFile(unfiltered, "utf8")).includes("IMPORT_SHAPED_DATES_REQUIRE_REVIEW"));
+    const exceptions = path.join(f.dir, "cluster-reviewed.json"),
+      bytes = JSON.stringify({
+        version: 1,
+        approval: "desk-fixture-review",
+        subjects: [keyed("target", key).slice(0, 16)],
+      });
+    await writeFile(exceptions, bytes);
+    const reviewed = [
+      ...f.args,
+      ...scoped.filterArgs,
+      "--creation-exceptions",
+      exceptions,
+      "--creation-exceptions-sha",
+      sha(bytes),
+    ];
+    assert.equal(
+      await runCli([...reviewed, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
+      0,
+    );
+    const audit = await receiptData(f.out);
+    assert.equal(audit.expectedDeleteCount, 1);
+    assert.equal(audit.targets.length, 1);
+    assert.deepEqual(await subjectChecksums(f, false), before);
+    const apply = await f.applyArgs();
+    assert.equal(
+      await runCli(
+        [
+          ...apply.argv,
+          ...scoped.filterArgs,
+          "--creation-exceptions",
+          exceptions,
+          "--creation-exceptions-sha",
+          sha(bytes),
+        ],
+        f.env,
+        { http: emptyHttp, emit: f.emit },
+      ),
+      0,
+    );
+    assert.deepEqual(
+      (await queryRows(f.db, "SELECT id FROM egghead_User ORDER BY id")).map((row) => row["id"]),
+      ["clean", "second"],
+    );
+  }));
+
+void test("subject filter apply freshly catches a creation cluster formed after dry run", async () =>
+  fixture(async (f) => {
+    const scoped = await subjectFixture(f);
+    await f.db.execute(
+      "UPDATE egghead_User SET createdAt='2020-01-02 00:00:00' WHERE id IN ('target','clean')",
+    );
+    assert.equal(
+      await runCli([...f.args, ...scoped.filterArgs, "--out", f.out], f.env, {
+        http: emptyHttp,
+        emit: f.emit,
+      }),
+      0,
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_User(id,email,createdAt) VALUES ('new-peer','new-peer@example.invalid','2020-01-02 00:00:00')",
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_ErasureSuppression(hmac,source,createdAt) VALUES (?,'fixture','2023-01-01')",
+      [await suppressionHmac("new-peer@example.invalid", key)],
+    );
+    await refreshEvidence(f);
+    const before = await subjectChecksums(f, false),
+      apply = await f.applyArgs();
+    await assert.rejects(
+      runCli([...apply.argv, ...scoped.filterArgs], f.env, { http: emptyHttp, emit: f.emit }),
+      /IMPORT_SHAPED_DATES_REQUIRE_REVIEW/,
+    );
+    assert.deepEqual(await subjectChecksums(f, false), before);
+  }));
+
+void test("subject filter native unfiltered output remains the complete original three-subject plan", async () =>
+  fixture(async (f) => {
+    const scoped = await subjectFixture(f);
+    await scoped.setEvidence(false);
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
+      0,
+    );
+    const receipt = z
+      .object({
+        expectedDeleteCount: z.number(),
+        candidateSha256: z.string(),
+        targets: z.array(z.object({ subject: z.string() })),
+      })
+      .passthrough()
+      .parse(JSON.parse(await readFile(f.out, "utf8")));
+    assert.equal(receipt.expectedDeleteCount, 3);
+    assert.equal("subjectSha256" in receipt, false);
+    assert.deepEqual(
+      receipt.targets.map((row) => row.subject).toSorted(),
+      ["target", "clean", "second"].map((id) => keyed(id, key).slice(0, 16)).toSorted(),
+    );
+    const sealed = z
+      .object({ targets: z.array(z.object({ id: z.string() })) })
+      .passthrough()
+      .parse(openPlan(await readFile(f.out + ".sealed-plan", "utf8"), key));
+    assert.equal("subjectSha256" in sealed, false);
+    assert.equal(sealed.targets.length, 3);
+    assert.equal(
+      receipt.candidateSha256,
+      sha(JSON.stringify({ version: 2, hmacs: scoped.hmacs }) + "\n"),
     );
   }));
 
