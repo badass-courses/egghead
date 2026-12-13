@@ -20,6 +20,11 @@ const tables = [
   { name: "egghead_OrganizationMembership", marker: "fields", keys: ["member"] },
   { name: "egghead_Entitlement", marker: "metadata", keys: ["paid-grant", "team-grant"] },
 ] as const;
+const authTables = [
+  { name: "egghead_Session", column: "userId" },
+  { name: "egghead_Account", column: "userId" },
+  { name: "egghead_VerificationToken", column: "identifier" },
+] as const;
 const rowsSchema = z.array(z.record(z.string(), z.unknown()));
 type Table = (typeof tables)[number];
 export type CanaryPlan = ReturnType<typeof canaryPlan>;
@@ -106,6 +111,41 @@ async function serial<T>(items: readonly T[], work: (item: T) => Promise<unknown
   }, Promise.resolve());
 }
 
+function authValues(table: (typeof authTables)[number], plan: CanaryPlan) {
+  return plan.users.map((user) => (table.column === "identifier" ? user.email : user.id));
+}
+
+// Token identifiers are email addresses, not user IDs. These addresses are reused
+// between runs: never claim a newer run's tokens while cleaning an older run.
+async function assertAuthOwners(connection: Connection, plan: CanaryPlan, lock = false) {
+  const users = await rows(
+    connection,
+    `SELECT * FROM egghead_User WHERE email IN (${plan.users.map(() => "?").join(",")}) OR id IN (${plan.users.map(() => "?").join(",")})${lock ? " FOR UPDATE" : ""}`,
+    [...plan.users.map((user) => user.email), ...plan.users.map((user) => user.id)],
+  );
+  for (const user of users) {
+    assertOwned(tables[0], user, plan);
+    if (
+      !plan.users.some((expected) => user["id"] === expected.id && user["email"] === expected.email)
+    )
+      throw new Error("Refusing changed fixture auth identity");
+  }
+}
+
+async function authCounts(connection: Connection, plan: CanaryPlan) {
+  const counts: Record<string, number> = {};
+  await serial(authTables, async (table) => {
+    const values = authValues(table, plan);
+    const found = await rows(
+      connection,
+      `SELECT COUNT(*) AS n FROM ${table.name} WHERE ${table.column} IN (${values.map(() => "?").join(",")})`,
+      values,
+    );
+    counts[table.name] = z.object({ n: z.number().int().nonnegative() }).parse(found[0]).n;
+  });
+  return counts;
+}
+
 export async function readback(connection: Connection, plan: CanaryPlan, present: boolean) {
   const counts: Record<string, number> = {};
   await serial(tables, async (table) => {
@@ -115,6 +155,12 @@ export async function readback(connection: Connection, plan: CanaryPlan, present
     if (found.length !== (present ? table.keys.length : 0))
       throw new Error(`FAIL readback ${table.name}: count=${found.length}`);
   });
+  await assertAuthOwners(connection, plan);
+  const auth = await authCounts(connection, plan);
+  for (const [table, count] of Object.entries(auth)) {
+    counts[table] = count;
+    if (!present && count !== 0) throw new Error(`FAIL readback ${table}: count=${count}`);
+  }
   if (present) {
     const users = await ownedRows(connection, tables[0], plan);
     await serial(plan.users, async (user) => {
@@ -179,10 +225,11 @@ class CleanupSchemaRefusal extends Error {
 // Keep plan, create and cleanup on the same schema guard: never create fixtures
 // when their cleanup would be forbidden. This is a read-only metadata query.
 export async function assertCleanupSchema(connection: QueryConnection) {
+  const parents = [...tables.map((table) => table.name), ...authTables.map((table) => table.name)];
   const unsafeReferences = await rows(
     connection,
-    "SELECT TABLE_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME IN (?,?,?,?) AND COALESCE(DELETE_RULE, '') NOT IN ('RESTRICT','NO ACTION')",
-    tables.map((table) => table.name),
+    `SELECT TABLE_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME IN (${parents.map(() => "?").join(",")}) AND COALESCE(DELETE_RULE, '') NOT IN ('RESTRICT','NO ACTION')`,
+    parents,
   );
   if (unsafeReferences.length) throw new CleanupSchemaRefusal();
 }
@@ -206,6 +253,8 @@ export async function applyCanary(
         if ((await ownedRows(connection, table, plan, true)).length)
           throw new Error(`Refusing create: run or fixture ID already exists in ${table.name}`);
       });
+      if (Object.values(await authCounts(connection, plan)).some((count) => count !== 0))
+        throw new Error("Refusing create: auth rows already exist for fixture identities");
       const fields = JSON.stringify(plan.fields);
       await serial(plan.users, async (user) => {
         await connection.execute(
@@ -258,6 +307,14 @@ export async function applyCanary(
           assertOwned(table, row, plan);
       });
       await assertNoForeignReferences(connection, plan);
+      await assertAuthOwners(connection, plan, true);
+      await serial(authTables, async (table) => {
+        const values = authValues(table, plan);
+        await connection.execute(
+          `DELETE FROM ${table.name} WHERE ${table.column} IN (${values.map(() => "?").join(",")})`,
+          values,
+        );
+      });
       await serial(tables.toReversed(), async (table) => {
         await serial(table.keys, async (key) => {
           await connection.execute(
@@ -320,6 +377,15 @@ export async function main(
         action,
         users: plan.users,
         rows: Object.fromEntries(tables.map((table) => [table.name, table.keys.map(plan.id)])),
+        authRows: Object.fromEntries(
+          authTables.map((table) => [
+            table.name,
+            {
+              column: table.column,
+              values: authValues(table, plan),
+            },
+          ]),
+        ),
         grants: {
           type: "egghead_all_access_subscription",
           renewedAt: plan.now.toISOString(),
@@ -337,6 +403,8 @@ export async function main(
   try {
     if (action === "plan") {
       await assertCleanupSchema(connection);
+      await assertAuthOwners(connection, plan);
+      console.log(JSON.stringify({ authRows: await authCounts(connection, plan) }));
       console.log("PASS plan cleanup-schema preflight (read-only)");
       return;
     }
