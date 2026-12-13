@@ -94,14 +94,14 @@ change DNS, grant team seats or replace imported subscription grants.
 ### Payment service and cancellation
 
 The Stripe write credential stays in the existing CourseBuilder builder
-project. Keep Vercel protection enabled. The existing invite forms and
-their server actions still handle invitations in this release. Before
-setting up Trusted Sources, ship the same-origin `/invites/respond`
-handler, switch both forms to it and restrict page actions to editors. Verify
-an unexpired invitation, one-time acceptance, the invited address and
-the profile event's stable ID. The worker checks the verified state again.
+project. Keep Vercel protection enabled. Both instructor forms use the
+same-origin `/invites/respond` handler. Page actions require an editor.
+Anyone with an invitation already open during the deploy may need to reload
+the original link and reenter unsaved fields. Acceptance is single-use.
+The handler checks the invited address and expiry. The profile event has
+a stable ID and the worker checks the verified state again.
 
-Only after that change and review of builder authentication, allow the
+After verifying sign-in, invitation handling and the staff access rules, allow the
 egghead-web production project to call the builder production project.
 Verify the rule scope, including rejection of preview sources. The rule
 spans the project. The staff area must keep its editor check.
@@ -154,7 +154,10 @@ a second payment route. Keep server headers and replies out of logs.
 
 ### Monitor and pause
 
-From before activation, check the first ten real payments once a minute.
+Take a baseline before activation. Keep the Egghead desk and billing
+operator available for the first real buyer. Check every few minutes while
+a pilot checkout is open and every minute after payment until the receipt,
+seat and paid lesson agree. Do this for the first ten real payments.
 From the migration repository, have the operator run
 `bun tools/me.ts subscriptions checkout-health --since "$PILOT_START_UTC" --json`.
 Keep the start time before the first session opened. This reads Stripe
@@ -169,6 +172,9 @@ ID. Check the actual paid seat and lesson access independently. Inspect
 Stripe delivery failures, long-running work, access alarms, Rails skips and
 holds, and any duplicate provisioning or invoice. Reconcile the first ten
 even when the log counts match. A quiet log window cannot prove the checkout works.
+The billing operator confirms delivery and the desk verifies access. If a
+payment lacks access, pause new sessions immediately and escalate for an
+approved repair or refund within the hour. Never wait for another sale.
 
 For a missing paid seat, second charge, unexpected hold or delivery failure,
 unset `EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED` on web first and
@@ -179,6 +185,19 @@ open sessions and members. No customer ownership changes on rollback. Check
 already-open sessions in Stripe until expired or fulfilled. Send the redacted
 reference to Support, confirm current access and payment, and never ask a
 paid buyer to purchase again. A domain move is separate.
+
+The builder sales switch also closes the app's session-expiry operation.
+Keep it closed. For a routine pause, follow every outstanding checkout
+through Stripe's recorded expiry or successful payment. If a wrong offer
+or duplicate risk requires earlier closure, the billing operator can use
+Stripe's session-expiry operation with separate approval. Immediately before
+acting, read the live session and its line items again. Require an open,
+unpaid, single-seat subscription with no payment intent or subscription yet.
+Match the customer, buyer reference, organization, membership-v1 order ID
+and configured Pro price against the original reservation. Leave unmatched
+or processing sessions for review. Confirm expiry in Stripe. If payment won
+the race, verify fulfillment and access instead. Never disable delivery or
+turn new sales back on to clean up an existing checkout.
 
 A `checkout-billing-overlap` alarm means a second plan or imported access
 appeared before fulfillment. Check for concurrent purchases on Rails even

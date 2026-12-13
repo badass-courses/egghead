@@ -5,7 +5,7 @@ import Image from 'next/image'
 
 import { Button, Input, Label, Textarea, useToast } from '@coursebuilder/ui'
 
-import { createInstructorProfile } from '../actions'
+import { respondToInvite } from '../../respond-to-invite'
 import { CloudinaryUploadButton } from './cloudinary-profile-uploader'
 
 interface InstructorOnboardingFormProps {
@@ -30,30 +30,23 @@ export function InstructorOnboardingForm({
 		const formData = new FormData(e.currentTarget)
 
 		try {
-			await createInstructorProfile({
-				inviteId,
+			await respondToInvite(inviteId, {
+				step: 'profile',
 				firstName: formData.get('firstName') as string,
 				lastName: formData.get('lastName') as string,
-				email: formData.get('email') as string,
+				email: acceptedEmail,
 				twitter: formData.get('twitter') as string,
 				bluesky: formData.get('bluesky') as string,
 				website: formData.get('website') as string,
 				bio: formData.get('bio') as string,
 				profileImageUrl: imageUrl,
 			})
-		} catch (error) {
-			if ((error as Error).message === 'NEXT_REDIRECT') {
-				toast({
-					title: 'Invitation accepted!',
-					description: 'Your instructor profile has been created successfully.',
-				})
-			} else {
-				toast({
-					title: 'Error',
-					description: 'Failed to accept invitation. Please try again.',
-					variant: 'destructive',
-				})
-			}
+		} catch {
+			toast({
+				title: 'Error',
+				description: 'Failed to accept invitation. Please try again.',
+				variant: 'destructive',
+			})
 		} finally {
 			setIsSubmitting(false)
 		}

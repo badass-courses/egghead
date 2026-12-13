@@ -1,6 +1,6 @@
 /**
  * Rules for the instructor invite chain. Pure, so the security rules are
- * tested directly; the server actions load the invite and apply these.
+ * tested directly. The form handler loads the invite and applies these.
  */
 export type InviteForRules = {
 	inviteState: 'INITIATED' | 'VERIFIED' | 'CANCELED' | 'EXPIRED' | 'COMPLETED'
