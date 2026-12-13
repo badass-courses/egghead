@@ -44,14 +44,14 @@ async function dispatch(request: Parameters<typeof authGet>[0], handler: typeof 
           request.method === "GET" &&
           path === "/api/auth/callback/postmark" &&
           (!url.searchParams.get("token") || !url.searchParams.get("email"))
-        )
-          return Response.redirect(
-            new URL(
-              "/login?error=Verification",
-              process.env["AUTH_URL"] || process.env["NEXTAUTH_URL"] || url,
-            ),
-            302,
-          );
+        ) {
+          // Mirror next-auth@5.0.0-beta.25 reqWithEnvURL (not publicly exported):
+          // select with ?? first, then keep the request origin if it is empty.
+          // Core's Verification catch uses this origin, not forwarded headers.
+          const authUrl = process.env["AUTH_URL"] ?? process.env["NEXTAUTH_URL"];
+          const origin = new URL(authUrl || url).origin;
+          return Response.redirect(new URL("/login?error=Verification", origin), 302);
+        }
         if (!canary || !finish) return await handler(request);
         reason = "request-body";
         const buffered = await readLoginOnlyRequest(request);

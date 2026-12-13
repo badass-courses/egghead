@@ -326,6 +326,7 @@ async function request(
   path: string,
   options: {
     method?: string;
+    headers?: Record<string, string>;
     body?: URLSearchParams | ReadableStream<Uint8Array>;
     signal?: AbortSignal;
     flushAfter?: boolean;
@@ -338,7 +339,7 @@ async function request(
   const RequestClass = options.nativeRequest ? Request : NextRequest;
   const req = new RequestClass(path.startsWith("https:") ? path : `${BASE}/api/auth/${path}`, {
     method: options.method ?? "GET",
-    headers: { cookie, "content-type": "application/x-www-form-urlencoded" },
+    headers: { cookie, "content-type": "application/x-www-form-urlencoded", ...options.headers },
     ...(options.body ? { body: options.body } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
   });
@@ -644,6 +645,7 @@ it.each(["member", "unknown", "suppressed", "erased"])(
     const invalid = await request(`callback/postmark?email=${email}&token=invalid`);
     expect(invalid.status).toBe(302);
     expect(invalid.headers.get("location")).toBe(`${BASE}/login?error=Verification`);
+    const sqlBeforeMalformed = fixture.sql.length;
     await [
       `callback/postmark?email=${email}`,
       `callback/postmark?email=${email}&token=`,
@@ -657,6 +659,7 @@ it.each(["member", "unknown", "suppressed", "erased"])(
       expect(response.headers.get("location")).toBe(invalid.headers.get("location"));
       expect(response.headers.get("cache-control")).toBe("no-store");
       expect(response.headers.get("pragma")).toBe("no-cache");
+      expect(fixture.sql.length - sqlBeforeMalformed).toBe(0);
     }, Promise.resolve());
     expect(fixture.tokens.size).toBe(0);
     expect(fixture.sessions.size).toBe(0);
@@ -680,6 +683,77 @@ it.each([undefined, "1"])(
     assertPrivateLogs();
   },
 );
+
+it.each([
+  {
+    name: "AUTH_URL overrides both the internal URL and forwarded headers",
+    authUrl: "https://configured.example.test",
+    legacyUrl: undefined,
+    forwarded: true,
+    origin: "https://configured.example.test",
+  },
+  {
+    name: "unset AUTH_URL with a forwarded public host keeps Auth.js request origin",
+    authUrl: undefined,
+    legacyUrl: undefined,
+    forwarded: true,
+    origin: "https://internal.example.test",
+  },
+  {
+    name: "unset AUTH_URL selects NEXTAUTH_URL before the request origin",
+    authUrl: undefined,
+    legacyUrl: "https://legacy.example.test",
+    forwarded: true,
+    origin: "https://legacy.example.test",
+  },
+  {
+    name: "no configured origin or forwarded headers uses the request URL",
+    authUrl: undefined,
+    legacyUrl: undefined,
+    forwarded: false,
+    origin: "https://internal.example.test",
+  },
+  {
+    name: "configured URL origin drops userinfo like Auth.js",
+    authUrl: "https://ignored@configured.example.test",
+    legacyUrl: undefined,
+    forwarded: true,
+    origin: "https://configured.example.test",
+  },
+  {
+    name: "empty AUTH_URL does not fall through to NEXTAUTH_URL",
+    authUrl: "",
+    legacyUrl: "https://legacy.example.test",
+    forwarded: true,
+    origin: "https://internal.example.test",
+  },
+])("malformed callback matches real invalid-token Location: $name", async (config) => {
+  vi.stubEnv("AUTH_URL", config.authUrl);
+  vi.stubEnv("NEXTAUTH_URL", config.legacyUrl);
+  const headers = config.forwarded
+    ? { "x-forwarded-host": "public.example.test", "x-forwarded-proto": "http" }
+    : {};
+  const callback = "https://internal.example.test/api/auth/callback/postmark";
+  const email = encodeURIComponent(MEMBER);
+  const invalid = await request(`${callback}?email=${email}&token=invalid`, { headers });
+  expect(invalid.status).toBe(302);
+  expect(invalid.headers.get("location")).toBe(`${config.origin}/login?error=Verification`);
+  const sqlBeforeMalformed = fixture.sql.length;
+  await [`?email=${email}`, `?email=${email}&token=`, "?token=invalid", ""].reduce(
+    async (previous, query) => {
+      await previous;
+      const response = await request(`${callback}${query}`, { headers });
+      expect(response.status).toBe(invalid.status);
+      expect(response.headers.get("location")).toBe(invalid.headers.get("location"));
+      expect(fixture.sql.length - sqlBeforeMalformed).toBe(0);
+    },
+    Promise.resolve(),
+  );
+  expect(fixture.tokens.size).toBe(0);
+  expect(fixture.sessions.size).toBe(0);
+  expect(sent).toHaveLength(0);
+  assertPrivateLogs();
+});
 
 it("an incomplete callback does not consume the complete valid link", async () => {
   await signIn(MEMBER);
