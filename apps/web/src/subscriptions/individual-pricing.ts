@@ -6,24 +6,28 @@ export function individualPlan(value: unknown): ProInterval | null {
   return value === "monthly" || value === "quarterly" || value === "annual" ? value : null;
 }
 
-export function individualPricing(plan?: ProInterval | null) {
-  return "/pricing?checkout=individual" + (plan ? `&plan=${plan}` : "");
+export function individualPricing(plan?: ProInterval | null, intent: "start" | "resume" = "start") {
+  return (
+    "/pricing?checkout=individual" +
+    (plan ? `&plan=${plan}` : "") +
+    (intent === "resume" ? "&resume=1" : "")
+  );
 }
 
 export function classicPricing(plan?: ProInterval | null) {
   return "https://egghead.io/pricing?checkout=classic" + (plan ? `&plan=${plan}` : "");
 }
 
-export function individualSignIn(plan?: ProInterval | null) {
-  return `/login?callbackUrl=${encodeURIComponent(individualPricing(plan))}`;
+export function individualSignIn(plan?: ProInterval | null, intent: "start" | "resume" = "start") {
+  return `/login?callbackUrl=${encodeURIComponent(individualPricing(plan, intent))}`;
 }
 
-/** Only a purchase-page callback gets the alternate signup path. A payment
- * confirmation or a session in progress should never offer another checkout. */
-export function signupAlternative(callback: string) {
-  if (callback === individualPricing()) return classicPricing();
-  for (const plan of ["monthly", "quarterly", "annual"] as const) {
-    if (callback === individualPricing(plan)) return classicPricing(plan);
+// Only the initial visit may offer signup elsewhere. If a submitted form
+// lost its session, return to that plan without offering another payment.
+export function membershipLogin(callback: string) {
+  for (const plan of [null, "monthly", "quarterly", "annual"] as const) {
+    if (callback === individualPricing(plan)) return { signup: classicPricing(plan) };
+    if (callback === individualPricing(plan, "resume")) return { signup: null };
   }
   return null;
 }

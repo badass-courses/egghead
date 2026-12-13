@@ -103,7 +103,10 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   const requested = individual ? individualPlan(query["plan"]) : null;
   // A Stripe subscription can be visible before delivery grants the seat.
   // An ambiguous history is never proof that it is safe to pay elsewhere.
-  const interrupted = query["cancelled"] !== undefined || query["error"] !== undefined;
+  const interrupted =
+    query["cancelled"] !== undefined ||
+    query["error"] !== undefined ||
+    query["resume"] !== undefined;
   const checkBilling =
     individual && (query["error"] === "billing-elsewhere" || (!user && interrupted));
   const selection = requested ? options.find((option) => option.volume === requested) : null;
