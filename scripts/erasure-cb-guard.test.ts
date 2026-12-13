@@ -299,18 +299,23 @@ void test("sentinel core runtime named export allowlist excludes non-runtime and
     "export const sentinelCheck = other;",
     "const sentinelCheck = () => {};",
     "export default () => {};",
-  ])
-    assert.equal(guardValueCalled(consumer, "", moduleText), false, moduleText);
-  for (const moduleText of [
-    "export function sentinelCheck() {}",
-    "export async function sentinelCheck() {}",
-    "export function sentinelCheck(): void; export function sentinelCheck() {}",
     "export const sentinelCheck = () => {};",
     "export let sentinelCheck = () => {};",
     "export const sentinelCheck = function() {};",
     "export let sentinelCheck = function named() {};",
     "export const sentinelCheck = async () => {};",
     "export let sentinelCheck = async function() {};",
+    "export using sentinelCheck = () => {};",
+    "export using sentinelCheck = function() {};",
+    "export await using sentinelCheck = () => {};",
+    "export await using sentinelCheck = function() {};",
+    "export var sentinelCheck = function() {};",
+  ])
+    assert.equal(guardValueCalled(consumer, "", moduleText), false, moduleText);
+  for (const moduleText of [
+    "export function sentinelCheck() {}",
+    "export async function sentinelCheck() {}",
+    "export function sentinelCheck(): void; export function sentinelCheck() {}",
   ])
     assert.equal(guardValueCalled(consumer, "", moduleText), true, moduleText);
 });

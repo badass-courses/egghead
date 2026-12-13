@@ -32,25 +32,6 @@ function guardExports(moduleContent: string) {
       )
     )
       exports.add(node.name.text);
-  for (const node of guardModule.statements)
-    if (
-      ts.isVariableStatement(node) &&
-      (node.declarationList.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let)) !== 0 &&
-      node.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) &&
-      !node.modifiers.some(
-        (m) => m.kind === ts.SyntaxKind.DefaultKeyword || m.kind === ts.SyntaxKind.DeclareKeyword,
-      )
-    )
-      for (const declaration of node.declarationList.declarations)
-        if (
-          ts.isIdentifier(declaration.name) &&
-          /guard|sentinel|erased/i.test(declaration.name.text) &&
-          declaration.initializer &&
-          (ts.isArrowFunction(declaration.initializer) ||
-            (ts.isFunctionExpression(declaration.initializer) &&
-              !declaration.initializer.asteriskToken))
-        )
-          exports.add(declaration.name.text);
   return exports;
 }
 function guardValueEvidence(
