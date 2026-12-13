@@ -134,6 +134,7 @@ it.each(offers)(
     expect(signed).toContain('name="quantity" value="1"');
     expect(signed).toContain('name="quotedCents" value="' + amount * 100 + '"');
     expect(signed).not.toContain('id="subscription-seats"');
+    expect(signed).not.toContain("checkout=classic");
     mocks.start.mockResolvedValue({ status: "refused", reason: "checkout-pending" });
     await expect(startSubscriptionCheckout(fields)).rejects.toThrow(
       "redirect:" + individualPricing(plan) + "&error=checkout-pending",
@@ -161,14 +162,31 @@ it.each(["checkout", "checkout-pending", "invalid-product"])(
 it("keeps a canceled session on its existing payment path", async () => {
   expect(await page({ checkout: "individual", cancelled: "1" })).not.toContain("checkout=classic");
 });
-it("keeps a separate route for prior subscribers", async () => {
-  const html = await page({
-    checkout: "individual",
-    plan: "quarterly",
-    error: "billing-elsewhere",
-  });
-  expect(html).toContain("https://egghead.io/pricing?checkout=classic&amp;plan=quarterly");
-});
+it.each([null, { id: "member" }])(
+  "keeps a possible prior charge away from both checkouts for %j",
+  async (user) => {
+    mocks.user.mockResolvedValue(user);
+    const html = await page({
+      checkout: "individual",
+      plan: "quarterly",
+      error: "billing-elsewhere",
+    });
+    expect(html).toContain('href="/profile"');
+    expect(html).toContain('href="/checkout/support"');
+    expect(html).not.toContain("checkout=classic");
+    expect(html).not.toContain('name="priceId"');
+    expect(html).not.toContain("Sign in to subscribe");
+  },
+);
+it.each([{ error: "checkout-pending" }, { error: "checkout" }, { cancelled: "1" }, { error: "" }])(
+  "a lost session after an attempt cannot re-enter the signup path via login %j",
+  async (query) => {
+    const html = await page({ checkout: "individual", plan: "monthly", ...query });
+    expect(html).toContain('href="/profile"');
+    expect(html).not.toContain("checkout=classic");
+    expect(html).not.toContain("callbackUrl=");
+  },
+);
 it.each([{ plan: "monthly" }, { plan: "unlisted" }, { plan: ["monthly", "annual"] }])(
   "does not substitute the annual default for an unavailable or malformed plan ($plan)",
   async ({ plan }) => {
