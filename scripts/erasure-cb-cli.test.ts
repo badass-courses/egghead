@@ -2911,6 +2911,70 @@ void test("native CLI end to end: pinned backup, transaction, money readback and
     assert.ok(JSON.stringify(lines).includes("fixture-writer"));
     assert.equal(JSON.stringify(lines).includes("erase@example"), false);
   }));
+void test("CLI grant receipt liveness enforces strict backup time, emptiness and both unit errors", async () =>
+  sequence(["newer", "older", "equal", "empty", "seconds", "multiplied"] as const, async (kind) =>
+    fixture(async (f) => {
+      const backupAt = Math.floor(Date.now() / 1000) * 1000 - 3600000;
+      const stamps = {
+        newer: backupAt + 1,
+        older: backupAt - 1,
+        equal: backupAt,
+        empty: null,
+        seconds: backupAt / 1000,
+        multiplied: backupAt * 1000,
+      };
+      const stamp = stamps[kind];
+      if (stamp !== null)
+        await f.db.execute(
+          "INSERT INTO GrantEventReceipt(stripeEventId,observedAt,receipt) VALUES ('evt_fixture_liveness',?,JSON_OBJECT())",
+          [stamp],
+        );
+      f.sourceProof.livenessTable = "GrantEventReceipt";
+      const reader = JSON.stringify(f.sourceProof);
+      await writeFile(f.sourcePath, reader);
+      f.args[f.args.indexOf("--source-sha") + 1] = sha(reader);
+      await f.dry();
+      const apply = await f.applyArgs();
+      const backup = JSON.stringify({
+        ...apply.backup,
+        createdAt: new Date(backupAt).toISOString(),
+      });
+      await writeFile(apply.backupPath, backup);
+      apply.argv[apply.argv.indexOf("--backup-sha") + 1] = sha(backup);
+      const before = await queryRows(f.db, "SELECT * FROM egghead_User WHERE id='target'");
+      const receiptBefore = await queryRows(f.db, "SELECT * FROM GrantEventReceipt");
+      if (kind === "newer") {
+        assert.equal(await runCli(apply.argv, f.env, { http: f.http, emit: f.emit }), 0);
+        assert.equal(
+          (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.[
+            "n"
+          ],
+          0,
+        );
+      } else {
+        const code =
+          kind === "empty"
+            ? "PRODUCTION_LIVENESS_UNKNOWN"
+            : "PRODUCTION_LIVENESS_NOT_NEWER_THAN_BACKUP";
+        await assert.rejects(
+          runCli(apply.argv, f.env, { http: f.http, emit: f.emit }),
+          (error: unknown) => error instanceof ErasureError && error.code === code,
+        );
+        assert.deepEqual(
+          await queryRows(f.db, "SELECT * FROM egghead_User WHERE id='target'"),
+          before,
+        );
+      }
+      assert.deepEqual(await queryRows(f.db, "SELECT * FROM GrantEventReceipt"), receiptBefore);
+      console.log(
+        JSON.stringify({
+          event: "grant_receipt_liveness_fixture",
+          kind,
+          outcome: kind === "newer" ? "applied" : "refused",
+        }),
+      );
+    }),
+  ));
 void test("CLI gates operator, receipt expiry/future, source/schema and backup identity/liveness", async () =>
   fixture(async (f) => {
     await f.dry();

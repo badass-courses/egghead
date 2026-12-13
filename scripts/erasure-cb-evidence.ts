@@ -55,6 +55,7 @@ export const sourceProofSchema = z.object({
       "egghead_LessonProgress",
       "egghead_ResourceProgress",
       "egghead_MerchantEvents",
+      "GrantEventReceipt",
     ])
     .default("egghead_LessonProgress"),
   branch: z.string().min(1),
@@ -114,6 +115,27 @@ export const railsEvidenceSchema = z.object({
   facts: z.array(z.object({ hmac: z.string().regex(/^[a-f0-9]{64}$/), evidence: railsFactSchema })),
 });
 export type SourceProof = z.infer<typeof sourceProofSchema>;
+export const livenessColumns = {
+  egghead_User: "updatedAt",
+  egghead_LessonProgress: "updatedAt",
+  egghead_ResourceProgress: "updatedAt",
+  egghead_MerchantEvents: "createdAt",
+  GrantEventReceipt: "observedAt",
+} satisfies Record<SourceProof["livenessTable"], "updatedAt" | "createdAt" | "observedAt">;
+export function livenessTimestamp(
+  table: SourceProof["livenessTable"],
+  value: unknown,
+): number | null {
+  if (table !== "GrantEventReceipt") return typeof value === "string" ? date(value) : null;
+  // Grant handler stores Date.now() unchanged: epoch milliseconds, never epoch seconds.
+  const timestamp =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && /^\d+$/.test(value)
+        ? Number(value)
+        : NaN;
+  return Number.isSafeInteger(timestamp) && timestamp >= 0 ? timestamp : null;
+}
 export function checkSource(
   proof: SourceProof,
   raw: string,
