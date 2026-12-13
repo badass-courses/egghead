@@ -37,6 +37,27 @@ async function dispatch(request: Parameters<typeof authGet>[0], handler: typeof 
     let reason: "request-body" | "auth-handler" | "configuration" = "configuration";
     try {
       if (isAuthEnabled()) {
+        // A cut-off email link is a verification failure, not an Auth.js
+        // configuration outage. Keep this inside admission/floor handling.
+        const url = new URL(request.url);
+        // Core toInternalRequest keeps the last occurrence of repeated keys.
+        const query = Object.fromEntries(url.searchParams);
+        if (
+          request.method === "GET" &&
+          path === "/api/auth/callback/postmark" &&
+          (!query["token"] || !query["email"])
+        ) {
+          // Mirror next-auth@5.0.0-beta.25 reqWithEnvURL (not publicly exported):
+          // select with ?? first, then keep the request origin if it is empty.
+          // Core's Verification catch uses this origin, not forwarded headers.
+          const authUrl = process.env["AUTH_URL"] ?? process.env["NEXTAUTH_URL"];
+          const origin = new URL(authUrl || url).origin;
+          const location = new URL("/login?error=Verification", origin);
+          // Core's return-redirect mode is header-driven, including on GET.
+          if (request.headers.has("X-Auth-Return-Redirect"))
+            return Response.json({ url: location.href });
+          return Response.redirect(location, 302);
+        }
         if (!canary || !finish) return await handler(request);
         reason = "request-body";
         const buffered = await readLoginOnlyRequest(request);
