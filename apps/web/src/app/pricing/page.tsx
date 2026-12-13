@@ -4,10 +4,8 @@ import { isAuthEnabled } from "../../coursebuilder/auth-capability";
 import { redirect } from "next/navigation";
 import { Suspense } from "react";
 import { Container } from "@egghead/ui/container";
-import {
-  getCurrentSubscriptionForUser,
-  hasImportedSubscriptionAccess,
-} from "../../subscriptions/status";
+import { getCurrentSubscriptionForUser, hasLibraryAccess } from "../../subscriptions/status";
+import { individualPlan, individualPricing } from "../../subscriptions/individual-pricing";
 import { getOwnedTeamSubscription } from "../../subscriptions/team";
 import { membershipIntervalLabel } from "../../subscriptions/billing";
 import { getCurrentUser } from "../../coursebuilder/current-user";
@@ -58,11 +56,11 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   ]);
   if (typeof query["session_id"] === "string")
     redirect(`/thanks/subscription?session_id=${encodeURIComponent(query["session_id"])}`);
-  const [currentSubscription, teamSubscription, importedAccess] = user?.id
+  const [currentSubscription, teamSubscription, libraryAccess] = user?.id
     ? await Promise.all([
         getCurrentSubscriptionForUser(user.id),
         getOwnedTeamSubscription(user.id),
-        hasImportedSubscriptionAccess(user.id),
+        hasLibraryAccess(user.id),
       ])
     : [null, null, false];
   const options: SubscriptionOption[] = products.flatMap((product) =>
@@ -102,8 +100,11 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
         ];
       }),
   );
+  const requested = individual ? individualPlan(query["plan"]) : null;
+  const selection = requested ? options.find((option) => option.volume === requested) : null;
+  const unavailablePlan = individual && query["plan"] !== undefined && !selection;
   const panel = pricingPanel({
-    hasCurrentSubscription: Boolean(currentSubscription) || importedAccess,
+    hasCurrentSubscription: Boolean(currentSubscription) || libraryAccess,
     optionCount: options.length,
     ownedTeamPaused:
       teamSubscription !== null &&
@@ -135,13 +136,18 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
       ) : null}
       {panel === "current" ? (
         <div className="grid gap-3 rounded-2xl bg-sage-wash p-5 text-center shadow-well">
-          <p className="font-extrabold text-sage-foreground">Your membership is active.</p>
+          <p className="font-extrabold text-sage-foreground">Your account already has access.</p>
           <Link
             className="press inline-flex items-center justify-center rounded-xl border border-border-strong bg-surface-grad px-7 pt-[15px] pb-[13px] font-extrabold shadow-btn-ghost"
             href={teamSubscription ? "/team" : "/courses"}
           >
             {teamSubscription ? "Manage team seats" : "Browse courses"}
           </Link>
+          {individual ? (
+            <Link className="underline" href="/profile">
+              View your account and billing
+            </Link>
+          ) : null}
         </div>
       ) : panel === "paused" ? (
         <div className="grid gap-3 rounded-2xl bg-well p-5 text-center shadow-well">
@@ -158,14 +164,25 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
         </div>
       ) : panel === "closed" ? (
         <ClosedMembershipPricing />
+      ) : unavailablePlan ? (
+        <p className="text-center">
+          That billing option is unavailable.{" "}
+          <Link className="underline" href={individualPricing()}>
+            See available plans
+          </Link>
+        </p>
       ) : panel === "options" ? (
         <div aria-label="Subscription options" className="mx-auto w-full max-w-[32rem]">
           <SubscriptionOptions
+            key={selection?.priceId ?? "default"}
             individual={individual}
+            allowClassic={
+              !query["cancelled"] && (!query["error"] || query["error"] === "billing-elsewhere")
+            }
             checkoutAvailable={checkoutAvailable}
             configured
             options={options}
-            defaultPriceId={products.at(0)?.price?.id}
+            defaultPriceId={selection?.priceId ?? products.at(0)?.price?.id}
             signedIn={Boolean(user)}
           />
         </div>

@@ -11,6 +11,7 @@ import { signIn, signOut } from "../../server/auth";
 import { signInEmailAction } from "../../server/self-service-sign-in";
 import { safeCallbackPath } from "../../server/auth-callback-path";
 import { LoginErrorAlert } from "./login-error";
+import { signupAlternative } from "../../subscriptions/individual-pricing";
 
 // Server Actions inherit their page duration, including after() work.
 export const maxDuration = 300;
@@ -108,6 +109,7 @@ async function AccountState({
   const currentUser = await getCurrentUserFromRequest(
     new Request("http://egghead.local/login", { headers: requestHeaders }),
   );
+  const signup = signupAlternative(callbackUrl);
 
   if (currentUser.user) {
     return (
@@ -122,6 +124,11 @@ async function AccountState({
           title="You're signed in"
         />
 
+        {signup ? (
+          <a className="text-center font-bold underline" href={callbackUrl}>
+            Continue to membership
+          </a>
+        ) : null}
         <form action={signOutOfEgghead}>
           <Button className="w-full" type="submit" variant="ghost">
             Sign out
@@ -147,6 +154,16 @@ async function AccountState({
       <AuthHeader description={description} eyebrow="Welcome back" title="Sign in to egghead" />
 
       <LoginErrorAlert error={error} />
+
+      {signup ? (
+        <p className="text-sm text-muted-foreground">
+          Only existing accounts can receive a sign-in link here.{" "}
+          <a className="underline" href={signup}>
+            Create an account or restart a membership on egghead.io
+          </a>
+          .
+        </p>
+      ) : null}
 
       {emailAuthConfigured ? (
         <form action={signInWithEmailAndCallback} className="grid gap-4">

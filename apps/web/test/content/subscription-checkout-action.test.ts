@@ -67,7 +67,7 @@ vi.mock("../../src/subscriptions/catalog", () => ({
 }));
 vi.mock("../../src/subscriptions/status", () => ({
   getCurrentSubscriptionForUser: fixture.current,
-  hasImportedSubscriptionAccess: fixture.imported,
+  hasLibraryAccess: fixture.imported,
 }));
 vi.mock("../../src/access/erasure-suppression", () => ({
   runtimeSuppressionCheck: (purpose: string) => {

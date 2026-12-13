@@ -15,6 +15,9 @@ import { gravatarUrlForEmail } from "../../profile/gravatar";
 import { EGGHEAD_BUILDER_URL, staffAccountPresentation } from "../../profile/account-role";
 import { getEnv } from "../../env";
 import { getMembershipBillingSummary } from "../../subscriptions/billing";
+import { subscriptionCheckoutReady } from "../../subscriptions/configuration";
+import { individualPricing } from "../../subscriptions/individual-pricing";
+import { productionWriterRequested } from "../../subscriptions/production";
 import { getOwnedTeamSubscription, getTeamMembershipForUser } from "../../subscriptions/team";
 import { manageMembership, signOutOfEgghead, updateProfileName } from "./actions";
 import {
@@ -71,7 +74,10 @@ function getPricingHref() {
   const siteUrl = getEnv("NEXT_PUBLIC_APP_URL");
   if (!siteUrl) throw new Error("NEXT_PUBLIC_APP_URL is required for the profile subscribe link.");
 
-  return new URL("/pricing", siteUrl).toString();
+  return new URL(
+    productionWriterRequested() && subscriptionCheckoutReady() ? individualPricing() : "/pricing",
+    siteUrl,
+  ).toString();
 }
 
 function ProfileFallback() {

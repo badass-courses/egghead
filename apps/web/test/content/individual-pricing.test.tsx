@@ -1,0 +1,209 @@
+import * as React from "react";
+import { renderToReadableStream } from "react-dom/server";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import {
+  individualPricing,
+  individualSignIn,
+  signupAlternative,
+} from "../../src/subscriptions/individual-pricing";
+import { safeCallbackPath } from "../../src/server/auth-callback-path";
+
+const mocks = vi.hoisted(() => ({
+  user: vi.fn(),
+  coverage: vi.fn(),
+  products: vi.fn(),
+  start: vi.fn(),
+  ready: vi.fn(),
+}));
+vi.mock("next/headers", () => ({
+  headers: async () => new Headers({ origin: "https://egghead-web.vercel.app" }),
+}));
+vi.mock("next/navigation", () => ({
+  redirect: (path: string) => {
+    throw new Error("redirect:" + path);
+  },
+}));
+vi.mock("../../src/coursebuilder/current-user", () => ({ getCurrentUser: mocks.user }));
+vi.mock("../../src/coursebuilder/auth-capability", () => ({ isAuthEnabled: () => true }));
+vi.mock("../../src/subscriptions/configuration", () => ({
+  subscriptionCheckoutReady: mocks.ready,
+}));
+vi.mock("../../src/subscriptions/request-checkout", () => ({
+  subscriptionCheckoutAtRequest: mocks.ready,
+}));
+vi.mock("../../src/subscriptions/checkout", () => ({ createMembershipCheckout: mocks.start }));
+vi.mock("../../src/subscriptions/production", () => ({ productionWriterRequested: () => true }));
+vi.mock("../../src/subscriptions/write-policy", () => ({ membershipWritesAllowed: () => true }));
+vi.mock("../../src/subscriptions/status", () => ({
+  getCurrentSubscriptionForUser: async () => null,
+  hasLibraryAccess: mocks.coverage,
+}));
+vi.mock("../../src/subscriptions/team", () => ({ getOwnedTeamSubscription: async () => null }));
+vi.mock("../../src/subscriptions/billing", () => ({
+  membershipIntervalLabel: (interval: string) => interval,
+}));
+vi.mock("../../src/subscriptions/catalog", () => ({
+  getActiveMembershipProducts: mocks.products,
+  membershipPrices: (product: { prices: unknown[] }) => product.prices,
+}));
+import PricingPage from "../../src/app/pricing/page";
+import { startSubscriptionCheckout } from "../../src/app/pricing/actions";
+
+const offers = [
+  { plan: "annual", interval: "year", intervalCount: 1, amount: 150 },
+  { plan: "quarterly", interval: "month", intervalCount: 3, amount: 70 },
+  { plan: "monthly", interval: "month", intervalCount: 1, amount: 25 },
+] as const;
+const product = {
+  id: "egghead-pro",
+  name: "Pro",
+  fields: {},
+  price: { id: "egghead-pro-annual" },
+  prices: offers.map(({ plan, interval, intervalCount, amount }) => ({
+    id: "egghead-pro-" + plan,
+    productId: "egghead-pro",
+    status: 1,
+    unitAmount: amount,
+    fields: {
+      offer: { offered: true },
+      stripe: {
+        active: true,
+        supported: false,
+        type: "recurring",
+        currency: "usd",
+        unitAmountMinor: null,
+        recurring: { interval, intervalCount },
+      },
+    },
+  })),
+};
+async function page(query: Record<string, string | string[]>) {
+  const stream = await renderToReadableStream(
+    <PricingPage searchParams={Promise.resolve(query)} />,
+  );
+  await stream.allReady;
+  return new Response(stream).text();
+}
+function form(plan: string, amount: number) {
+  const values = new FormData();
+  values.set("checkout", "individual");
+  values.set("productId", "egghead-pro");
+  values.set("priceId", "egghead-pro-" + plan);
+  values.set("quantity", "1");
+  values.set("quotedCents", String(amount * 100));
+  return values;
+}
+beforeEach(() => {
+  vi.resetAllMocks();
+  vi.stubGlobal("React", React);
+  vi.stubEnv("EGGHEAD_FREE_MODE", undefined);
+  mocks.user.mockResolvedValue(null);
+  mocks.coverage.mockResolvedValue(false);
+  mocks.products.mockResolvedValue([product]);
+  mocks.ready.mockReturnValue(true);
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
+
+it.each(offers)(
+  "preserves $plan through sign-in, selection, expired auth and a refused checkout",
+  async ({ plan, amount }) => {
+    const offer = { checkout: "individual", plan };
+    const anon = await page(offer);
+    const signIn = individualSignIn(plan);
+    expect(anon).toContain('href="' + signIn + '"');
+    expect(anon).not.toContain('name="quotedCents"');
+    expect(anon).toContain("https://egghead.io/pricing?checkout=classic&amp;plan=" + plan);
+    const callback = safeCallbackPath(
+      new URL(signIn, "https://egghead-web.vercel.app").searchParams.get("callbackUrl"),
+    );
+    expect(callback).toBe("/pricing?checkout=individual&plan=" + plan);
+    expect(signupAlternative(callback)).toBe(
+      "https://egghead.io/pricing?checkout=classic&plan=" + plan,
+    );
+    const fields = form(plan, amount);
+    await expect(startSubscriptionCheckout(fields)).rejects.toThrow("redirect:" + signIn);
+    expect(mocks.start).not.toHaveBeenCalled();
+    mocks.user.mockResolvedValue({ id: "member", email: "test@example.invalid" });
+    const signed = await page(
+      Object.fromEntries(new URL(callback, "https://egghead-web.vercel.app").searchParams),
+    );
+    expect(signed).toContain('name="priceId" value="egghead-pro-' + plan + '"');
+    expect(signed).toContain('name="quantity" value="1"');
+    expect(signed).toContain('name="quotedCents" value="' + amount * 100 + '"');
+    expect(signed).not.toContain('id="subscription-seats"');
+    mocks.start.mockResolvedValue({ status: "refused", reason: "checkout-pending" });
+    await expect(startSubscriptionCheckout(fields)).rejects.toThrow(
+      "redirect:" + individualPricing(plan) + "&error=checkout-pending",
+    );
+    expect(mocks.start).toHaveBeenCalledOnce();
+    expect(mocks.start).toHaveBeenCalledWith(
+      expect.objectContaining({
+        priceId: "egghead-pro-" + plan,
+        quantity: 1,
+        quotedCents: String(amount * 100),
+      }),
+    );
+  },
+);
+
+it.each(["checkout", "checkout-pending", "invalid-product"])(
+  "does not suggest a second payment path after %s",
+  async (error) => {
+    mocks.user.mockResolvedValue({ id: "member" });
+    const html = await page({ checkout: "individual", plan: "monthly", error });
+    expect(html).not.toContain("checkout=classic");
+    expect(html).toContain("/checkout/support");
+  },
+);
+it("keeps a canceled session on its existing payment path", async () => {
+  expect(await page({ checkout: "individual", cancelled: "1" })).not.toContain("checkout=classic");
+});
+it("keeps a separate route for prior subscribers", async () => {
+  const html = await page({
+    checkout: "individual",
+    plan: "quarterly",
+    error: "billing-elsewhere",
+  });
+  expect(html).toContain("https://egghead.io/pricing?checkout=classic&amp;plan=quarterly");
+});
+it.each([{ plan: "monthly" }, { plan: "unlisted" }, { plan: ["monthly", "annual"] }])(
+  "does not substitute the annual default for an unavailable or malformed plan ($plan)",
+  async ({ plan }) => {
+    mocks.user.mockResolvedValue({ id: "user" });
+    mocks.products.mockResolvedValue([{ ...product, prices: product.prices.slice(0, 2) }]);
+    const html = await page({ checkout: "individual", plan });
+    expect(html).toContain("That billing option is unavailable.");
+    expect(html).not.toContain('name="priceId"');
+  },
+);
+it("existing library access wins over any plan and never shows a purchase form", async () => {
+  mocks.user.mockResolvedValue({ id: "user" });
+  mocks.coverage.mockResolvedValue(true);
+  const html = await page({ checkout: "individual", plan: "annual" });
+  expect(html).toContain('href="/courses"');
+  expect(html).toContain('href="/profile"');
+  expect(html).not.toContain('name="priceId"');
+  expect(html).not.toContain("checkout=classic");
+});
+it("the checkout switch, root and team routes remain closed without reading product or user", async () => {
+  expect(await page({})).toContain("New memberships are closed.");
+  expect(await page({ checkout: "team" })).toContain("New memberships are closed.");
+  mocks.ready.mockReturnValue(false);
+  expect(await page({ checkout: "individual", plan: "monthly" })).toContain(
+    "New memberships are closed.",
+  );
+  expect(mocks.user).not.toHaveBeenCalled();
+  expect(mocks.products).not.toHaveBeenCalled();
+});
+it.each([
+  "/profile",
+  "/thanks/subscription?session_id=synthetic",
+  "/pricing?checkout=individual&error=checkout",
+  "/pricing?checkout=individual&plan=monthly&plan=annual",
+  "//example.invalid/pricing?checkout=individual&plan=annual",
+])("does not add a checkout to callback %s", (path) => {
+  expect(signupAlternative(path)).toBeNull();
+});

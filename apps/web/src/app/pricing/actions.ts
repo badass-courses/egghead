@@ -8,23 +8,29 @@ import { safeErrorSummary } from "../../subscriptions/alerts";
 import { createMembershipCheckout } from "../../subscriptions/checkout";
 import { subscriptionCheckoutReady } from "../../subscriptions/configuration";
 import { parseCheckoutSelection } from "../../subscriptions/checkout-selection";
+import {
+  individualPlan,
+  individualPricing,
+  individualSignIn,
+} from "../../subscriptions/individual-pricing";
 import { ErasureSentinelRefusal } from "@egghead/core/erasure-sentinel";
 
 export async function startSubscriptionCheckout(formData: FormData) {
   if (isEggheadFreeMode()) redirect("/courses");
   const offer = formData.get("checkout");
-  const pricing = offer === "individual" ? "/pricing?checkout=individual" : "/pricing";
-  const failureUrl = offer === "individual" ? pricing + "&error=" : pricing + "?error=";
   // A submitted form may predate a pause. Refuse the pilot action before
   // auth, data access or a provider call, including on an empty preview.
-  if (offer === "individual" && !subscriptionCheckoutReady()) redirect(pricing);
+  if (offer === "individual" && !subscriptionCheckoutReady()) redirect(individualPricing());
+  const priceId = formData.get("priceId");
+  const plan =
+    typeof priceId === "string" && priceId.startsWith("egghead-pro-")
+      ? individualPlan(priceId.slice("egghead-pro-".length))
+      : null;
+  const failureUrl =
+    offer === "individual" ? individualPricing(plan) + "&error=" : "/pricing?error=";
   const user = await getCurrentUser();
   if (!user?.id)
-    redirect(
-      offer === "individual"
-        ? `/login?callbackUrl=${encodeURIComponent(pricing)}`
-        : "/login?callbackUrl=/pricing",
-    );
+    redirect(offer === "individual" ? individualSignIn(plan) : "/login?callbackUrl=/pricing");
   if (!user.email) redirect(failureUrl + "missing-email");
   const parsed = parseCheckoutSelection(formData);
   if (parsed.status === "invalid") redirect(failureUrl + parsed.error);
