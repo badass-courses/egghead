@@ -20,6 +20,11 @@ const tables = [
   { name: "egghead_OrganizationMembership", marker: "fields", keys: ["member"] },
   { name: "egghead_Entitlement", marker: "metadata", keys: ["paid-grant", "team-grant"] },
 ] as const;
+const authTables = [
+  { name: "egghead_Session", column: "userId" },
+  { name: "egghead_Account", column: "userId" },
+  { name: "egghead_VerificationToken", column: "identifier" },
+] as const;
 const rowsSchema = z.array(z.record(z.string(), z.unknown()));
 type Table = (typeof tables)[number];
 export type CanaryPlan = ReturnType<typeof canaryPlan>;
@@ -106,6 +111,41 @@ async function serial<T>(items: readonly T[], work: (item: T) => Promise<unknown
   }, Promise.resolve());
 }
 
+function authValues(table: (typeof authTables)[number], plan: CanaryPlan) {
+  return plan.users.map((user) => (table.column === "identifier" ? user.email : user.id));
+}
+
+// Token identifiers are email addresses, not user IDs. These addresses are reused
+// between runs: never claim a newer run's tokens while cleaning an older run.
+async function assertAuthOwners(connection: Connection, plan: CanaryPlan, lock = false) {
+  const users = await rows(
+    connection,
+    `SELECT * FROM egghead_User WHERE email IN (${plan.users.map(() => "?").join(",")}) OR id IN (${plan.users.map(() => "?").join(",")})${lock ? " FOR UPDATE" : ""}`,
+    [...plan.users.map((user) => user.email), ...plan.users.map((user) => user.id)],
+  );
+  for (const user of users) {
+    assertOwned(tables[0], user, plan);
+    if (
+      !plan.users.some((expected) => user["id"] === expected.id && user["email"] === expected.email)
+    )
+      throw new Error("Refusing changed fixture auth identity");
+  }
+}
+
+async function authCounts(connection: Connection, plan: CanaryPlan) {
+  const counts: Record<string, number> = {};
+  await serial(authTables, async (table) => {
+    const values = authValues(table, plan);
+    const found = await rows(
+      connection,
+      `SELECT COUNT(*) AS n FROM ${table.name} WHERE ${table.column} IN (${values.map(() => "?").join(",")})`,
+      values,
+    );
+    counts[table.name] = z.object({ n: z.number().int().nonnegative() }).parse(found[0]).n;
+  });
+  return counts;
+}
+
 export async function readback(connection: Connection, plan: CanaryPlan, present: boolean) {
   const counts: Record<string, number> = {};
   await serial(tables, async (table) => {
@@ -115,6 +155,12 @@ export async function readback(connection: Connection, plan: CanaryPlan, present
     if (found.length !== (present ? table.keys.length : 0))
       throw new Error(`FAIL readback ${table.name}: count=${found.length}`);
   });
+  await assertAuthOwners(connection, plan);
+  const auth = await authCounts(connection, plan);
+  for (const [table, count] of Object.entries(auth)) {
+    counts[table] = count;
+    if (!present && count !== 0) throw new Error(`FAIL readback ${table}: count=${count}`);
+  }
   if (present) {
     const users = await ownedRows(connection, tables[0], plan);
     await serial(plan.users, async (user) => {
@@ -179,18 +225,28 @@ class CleanupSchemaRefusal extends Error {
 // Keep plan, create and cleanup on the same schema guard: never create fixtures
 // when their cleanup would be forbidden. This is a read-only metadata query.
 export async function assertCleanupSchema(connection: QueryConnection) {
+  const parents = [...tables.map((table) => table.name), ...authTables.map((table) => table.name)];
   const unsafeReferences = await rows(
     connection,
-    "SELECT TABLE_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME IN (?,?,?,?) AND COALESCE(DELETE_RULE, '') NOT IN ('RESTRICT','NO ACTION')",
-    tables.map((table) => table.name),
+    `SELECT TABLE_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME IN (${parents.map(() => "?").join(",")}) AND COALESCE(DELETE_RULE, '') NOT IN ('RESTRICT','NO ACTION')`,
+    parents,
   );
   if (unsafeReferences.length) throw new CleanupSchemaRefusal();
+}
+
+class TokenPurgeRefusal extends Error {
+  constructor() {
+    super(
+      "Unattributed verification tokens at reused fixture addresses. Cleanup refused to protect other runs. Only when no other fixture window is open, rerun cleanup with --purge-fixture-tokens to explicitly authorize purging those identifiers.",
+    );
+  }
 }
 
 export async function applyCanary(
   connection: Connection,
   plan: CanaryPlan,
   action: "create" | "cleanup",
+  options: { purgeFixtureTokens: boolean } = { purgeFixtureTokens: false },
 ) {
   await assertCleanupSchema(connection);
   await connection.beginTransaction();
@@ -206,6 +262,8 @@ export async function applyCanary(
         if ((await ownedRows(connection, table, plan, true)).length)
           throw new Error(`Refusing create: run or fixture ID already exists in ${table.name}`);
       });
+      if (Object.values(await authCounts(connection, plan)).some((count) => count !== 0))
+        throw new Error("Refusing create: auth rows already exist for fixture identities");
       const fields = JSON.stringify(plan.fields);
       await serial(plan.users, async (user) => {
         await connection.execute(
@@ -258,6 +316,29 @@ export async function applyCanary(
           assertOwned(table, row, plan);
       });
       await assertNoForeignReferences(connection, plan);
+      await assertAuthOwners(connection, plan, true);
+      if (!options.purgeFixtureTokens) {
+        const identifiers = plan.users.map((user) => user.email);
+        const tokens = await rows(
+          connection,
+          `SELECT identifier FROM egghead_VerificationToken WHERE identifier IN (${identifiers.map(() => "?").join(",")}) FOR UPDATE`,
+          identifiers,
+        );
+        if (tokens.length) throw new TokenPurgeRefusal();
+      }
+      // The default path NEVER deletes tokens, even if a concurrent insert occurs
+      // after the check. Only the operator's explicit sole-window attestation
+      // permits an email-keyed purge; it does not claim per-run provenance.
+      await serial(
+        authTables.filter((table) => options.purgeFixtureTokens || table.column === "userId"),
+        async (table) => {
+          const values = authValues(table, plan);
+          await connection.execute(
+            `DELETE FROM ${table.name} WHERE ${table.column} IN (${values.map(() => "?").join(",")})`,
+            values,
+          );
+        },
+      );
       await serial(tables.toReversed(), async (table) => {
         await serial(table.keys, async (key) => {
           await connection.execute(
@@ -277,10 +358,13 @@ export async function applyCanary(
   return readback(connection, plan, action === "create");
 }
 
-export const CANARY_HELP = `Usage: pnpm canary:fixtures [plan|create --apply|cleanup --apply] --run-id <id>
+export const CANARY_HELP = `Usage: pnpm canary:fixtures [plan|create --apply|cleanup --apply] --run-id <id> [--purge-fixture-tokens]
 Without a target, plan prints an offline inventory. With EGGHEAD_CANARY_DATABASE_URL
 and exact EGGHEAD_CANARY_TARGET=host[:port]/database, plan checks cleanup schema
 read-only before create. Create and cleanup both enforce that same schema guard.
+Cleanup refuses unattributed verification tokens by default. --purge-fixture-tokens
+attests that no other fixture window is open and authorizes deleting tokens at the
+four exact fixture email identifiers. Plan prints its count and attestation.
 The eh-erased CB fixture is a plain user with no grant. It is only erased for
 sign-in once the custodian separately adds its ErasureSuppression row.
 An empty eh-erased mailbox only counts as a pass if eh-paid received its link
@@ -296,6 +380,7 @@ export async function main(
     options: {
       apply: { type: "boolean", default: false },
       "run-id": { type: "string" },
+      "purge-fixture-tokens": { type: "boolean", default: false },
       help: { type: "boolean", default: false },
     },
   });
@@ -307,6 +392,16 @@ export async function main(
   if (positionals.length > 1 || (action === "plan" && values.apply))
     throw new Error("Usage: canary:fixtures [plan|create --apply|cleanup --apply] --run-id <id>");
   if (action !== "plan" && !values.apply) throw new Error("Writes require --apply");
+  if (action === "create" && values["purge-fixture-tokens"])
+    throw new Error("--purge-fixture-tokens is only valid for plan or cleanup");
+  const tokenPurge = {
+    enabled: values["purge-fixture-tokens"],
+    attestation: values["purge-fixture-tokens"]
+      ? "Operator attests no other fixture window is open"
+      : "Not supplied; token cleanup will refuse while matching tokens exist",
+    scope:
+      "Only the four exact fixture email identifiers; may delete another synthetic run's pending links",
+  };
   const plan = canaryPlan(runSchema.parse(values["run-id"]));
   const hasTarget =
     env["EGGHEAD_CANARY_DATABASE_URL"] !== undefined || env["EGGHEAD_CANARY_TARGET"] !== undefined;
@@ -318,8 +413,18 @@ export async function main(
     JSON.stringify(
       {
         action,
+        verificationTokenPurge: tokenPurge,
         users: plan.users,
         rows: Object.fromEntries(tables.map((table) => [table.name, table.keys.map(plan.id)])),
+        authRows: Object.fromEntries(
+          authTables.map((table) => [
+            table.name,
+            {
+              column: table.column,
+              values: authValues(table, plan),
+            },
+          ]),
+        ),
         grants: {
           type: "egghead_all_access_subscription",
           renewedAt: plan.now.toISOString(),
@@ -337,10 +442,20 @@ export async function main(
   try {
     if (action === "plan") {
       await assertCleanupSchema(connection);
+      await assertAuthOwners(connection, plan);
+      const counts = await authCounts(connection, plan);
+      console.log(
+        JSON.stringify({
+          authRows: counts,
+          verificationTokenPurge: { ...tokenPurge, count: counts["egghead_VerificationToken"] },
+        }),
+      );
       console.log("PASS plan cleanup-schema preflight (read-only)");
       return;
     }
-    const counts = await applyCanary(connection, plan, action);
+    const counts = await applyCanary(connection, plan, action, {
+      purgeFixtureTokens: tokenPurge.enabled,
+    });
     console.log(JSON.stringify(counts));
     console.log(`PASS ${action} readback${action === "cleanup" ? ": zero rows for run id" : ""}`);
   } finally {
@@ -350,7 +465,7 @@ export async function main(
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((error: unknown) => {
-    if (error instanceof CleanupSchemaRefusal) {
+    if (error instanceof CleanupSchemaRefusal || error instanceof TokenPurgeRefusal) {
       console.error(`FAIL canary fixtures: ${error.message}`);
       process.exitCode = 1;
       return;

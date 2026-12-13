@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { mock, test } from "node:test";
 import mysql from "mysql2/promise";
 import { z } from "zod";
@@ -46,6 +47,10 @@ await test("explicit dedicated target, run id and --apply are required", async (
   await assert.rejects(main(["create", "--run-id", run()], env), /--apply/);
   await assert.rejects(main(["cleanup", "--run-id", run()], env), /--apply/);
   await assert.rejects(main(["plan", "--apply", "--run-id", run()], env), /Usage/);
+  await assert.rejects(
+    main(["create", "--apply", "--purge-fixture-tokens", "--run-id", run()], env),
+    /only valid for plan or cleanup/,
+  );
   assert.equal(canaryPlan(run()).users.length, 4);
 });
 
@@ -63,10 +68,14 @@ await test("offline plan and help need no target; named plan preflights its targ
   });
   assert.equal(cli.status, 0, cli.stderr);
   assert.match(cli.stdout, /sec-test\+eh-erased@qa.ratking.sh/);
+  for (const table of ["egghead_Session", "egghead_Account", "egghead_VerificationToken"])
+    assert.ok(cli.stdout.includes(table), `offline plan must list ${table}`);
   assert.doesNotMatch(cli.stdout + cli.stderr, /withheld|unused/);
   const help = spawnSync("pnpm", ["canary:fixtures", "--help"], { encoding: "utf8" });
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /plain user with no grant/);
+  assert.match(help.stdout, /--purge-fixture-tokens/);
+  assert.match(help.stdout, /no other fixture window is open/);
   assert.match(help.stdout, /only counts as a pass if eh-paid received its link\nin the same run/);
 });
 
@@ -84,6 +93,9 @@ async function refusesMetadataRule(rule: string | null) {
           "egghead_Organization",
           "egghead_OrganizationMembership",
           "egghead_Entitlement",
+          "egghead_Session",
+          "egghead_Account",
+          "egghead_VerificationToken",
         ]);
         return [[{ TABLE_NAME: "qa_foreign_metadata_probe", DELETE_RULE: rule }], []];
       },
@@ -103,11 +115,11 @@ await test("metadata guard refuses NULL and SET DEFAULT delete rules without a l
 
 const rawUrl = process.env["CANARY_MYSQL_TEST_URL"];
 await test(
-  "native MySQL: plan → create → access readback → refusals → cleanup → zero",
+  "native MySQL: plan → create → access readback → refusals → session/account/token cleanup → zero",
   {
     skip: rawUrl ? false : "set CANARY_MYSQL_TEST_URL to disposable loopback *_test database",
   },
-  async () => {
+  async (t) => {
     assert.ok(rawUrl);
     const url = new URL(rawUrl);
     assert.ok(["127.0.0.1", "localhost"].includes(url.hostname), "local MySQL only");
@@ -122,13 +134,34 @@ await test(
     const connection = await mysql.createConnection(mysqlConnectionOptionsFromUrl(rawUrl));
     const foreignId = `qa-foreign-${run()}`;
     const counts = z.array(z.object({ n: z.number() }));
+    const suppressionHmac = createHmac("sha256", randomBytes(32))
+      .update("sec-test+eh-erased@qa.ratking.sh")
+      .digest("hex");
     try {
+      const [existingSuppression] = await connection.query(
+        "SHOW TABLES LIKE 'egghead_ErasureSuppression'",
+      );
+      if (z.array(z.unknown()).parse(existingSuppression).length === 0)
+        await connection.query(
+          await readFile(new URL("./sql/erasure-suppression.sql", import.meta.url), "utf8"),
+        );
+      await connection.execute(
+        "INSERT INTO egghead_ErasureSuppression(hmac,source) VALUES (?,'qa-native-eh-erased')",
+        [suppressionHmac],
+      );
+      const [suppressionBefore] = await connection.query(
+        "SELECT * FROM egghead_ErasureSuppression WHERE hmac = ?",
+        [suppressionHmac],
+      );
       await main(["plan", "--run-id", plan.runId], targetEnv);
       assert.deepEqual(await readback(connection, plan, false), {
         egghead_User: 0,
         egghead_Organization: 0,
         egghead_OrganizationMembership: 0,
         egghead_Entitlement: 0,
+        egghead_Session: 0,
+        egghead_Account: 0,
+        egghead_VerificationToken: 0,
       });
       // An injected failure after two real successful inserts must roll back every row.
       const execute = mock.method(connection, "execute");
@@ -207,7 +240,63 @@ await test(
         egghead_Organization: 1,
         egghead_OrganizationMembership: 1,
         egghead_Entitlement: 2,
+        egghead_Session: 0,
+        egghead_Account: 0,
+        egghead_VerificationToken: 0,
       });
+      // Real sign-in rows have no run marker or cascade; auth ownership follows
+      // exact fixture user IDs, or the fixture email for verification tokens.
+      await plan.users.reduce(async (previous, user) => {
+        await previous;
+        await connection.execute(
+          "INSERT INTO egghead_Session(sessionToken,userId,expires) VALUES (?,?,?)",
+          [user.id, user.id, plan.expiresAt],
+        );
+        await connection.execute(
+          "INSERT INTO egghead_Account(userId,type,provider,providerAccountId) VALUES (?,'oauth','qa-native',?)",
+          [user.id, user.id],
+        );
+        await connection.execute(
+          "INSERT INTO egghead_VerificationToken(identifier,token,expires) VALUES (?,?,?)",
+          [user.email, user.id, plan.expiresAt],
+        );
+      }, Promise.resolve());
+      assert.deepEqual(await readback(connection, plan, true), {
+        ...created,
+        egghead_Session: 4,
+        egghead_Account: 4,
+        egghead_VerificationToken: 4,
+      });
+      const planLog = mock.method(console, "log");
+      try {
+        await main(["plan", "--run-id", plan.runId], targetEnv);
+        const logged = planLog.mock.calls.find(
+          (call) =>
+            typeof call.arguments[0] === "string" && call.arguments[0].startsWith('{"authRows":'),
+        );
+        assert.ok(logged);
+        z.object({
+          authRows: z.object({
+            egghead_Session: z.literal(4),
+            egghead_Account: z.literal(4),
+            egghead_VerificationToken: z.literal(4),
+          }),
+          verificationTokenPurge: z.object({
+            enabled: z.literal(false),
+            count: z.literal(4),
+            attestation: z.string().regex(/Not supplied/),
+          }),
+        }).parse(JSON.parse(z.string().parse(logged.arguments[0])));
+      } finally {
+        planLog.mock.restore();
+      }
+      // Old-run cleanup must not remove the active run's email-keyed tokens.
+      await assert.rejects(main(["plan", "--run-id", run()], targetEnv), /foreign or unmarked/);
+      await assert.rejects(
+        applyCanary(connection, canaryPlan(run()), "cleanup"),
+        /foreign or unmarked/,
+      );
+      assert.equal((await readback(connection, plan, true))["egghead_VerificationToken"], 4);
       // readback executes the real evaluate.ts SQL and evaluator for all four users.
       console.log(
         `PASS create/access: ${JSON.stringify(created)}; paid/team granted; nonpayer/erased denied`,
@@ -233,6 +322,18 @@ await test(
         plan.id("eh-nonpayer"),
       ]);
       console.log("PASS missing marker refused before any delete");
+      await connection.execute("UPDATE egghead_User SET email = ? WHERE id = ?", [
+        `drift-${plan.runId}@example.invalid`,
+        plan.id("eh-nonpayer"),
+      ]);
+      await assert.rejects(
+        applyCanary(connection, plan, "cleanup"),
+        /changed fixture auth identity/,
+      );
+      await connection.execute("UPDATE egghead_User SET email = ? WHERE id = ?", [
+        "sec-test+eh-nonpayer@qa.ratking.sh",
+        plan.id("eh-nonpayer"),
+      ]);
 
       // A foreign dependent row must block deletion of its canary parent, not disappear.
       await connection.execute(
@@ -244,6 +345,11 @@ await test(
         foreignId,
       ]);
 
+      assert.equal(
+        (await readback(connection, plan, true))["egghead_Session"],
+        4,
+        "cleanup refusals must leave auth rows intact",
+      );
       // An unrelated row using the fixture domain must survive cleanup byte-for-byte.
       await connection.execute(
         "INSERT INTO egghead_User (id,email,name,role,fields) VALUES (?,?,?,'user','{}')",
@@ -252,7 +358,143 @@ await test(
       const [before] = await connection.query("SELECT * FROM egghead_User WHERE id = ?", [
         foreignId,
       ]);
-      const cleaned = await applyCanary(connection, plan, "cleanup");
+      await connection.execute(
+        "INSERT INTO egghead_Session(sessionToken,userId,expires) VALUES (?,?,?)",
+        [foreignId, foreignId, plan.expiresAt],
+      );
+      await connection.execute(
+        "INSERT INTO egghead_Account(userId,type,provider,providerAccountId) VALUES (?,'oauth','qa-native',?)",
+        [foreignId, foreignId],
+      );
+      await connection.execute(
+        "INSERT INTO egghead_VerificationToken(identifier,token,expires) VALUES (?,?,?)",
+        [`sec-test+${foreignId}@qa.ratking.sh`, foreignId, plan.expiresAt],
+      );
+      const foreignAuth = async () => {
+        const [sessions] = await connection.query(
+          "SELECT * FROM egghead_Session WHERE userId = ?",
+          [foreignId],
+        );
+        const [accounts] = await connection.query(
+          "SELECT * FROM egghead_Account WHERE userId = ?",
+          [foreignId],
+        );
+        const [tokens] = await connection.query(
+          "SELECT * FROM egghead_VerificationToken WHERE identifier = ?",
+          [`sec-test+${foreignId}@qa.ratking.sh`],
+        );
+        return { sessions, accounts, tokens };
+      };
+      const authBefore = await foreignAuth();
+      const peer = canaryPlan(run());
+      const sharedEmail = "sec-test+eh-paid@qa.ratking.sh";
+      await connection.execute(
+        "INSERT INTO egghead_VerificationToken(identifier,token,expires) VALUES (?,?,?)",
+        [sharedEmail, peer.id("pending-token"), peer.expiresAt],
+      );
+      const [allTokensBefore] = await connection.query(
+        "SELECT * FROM egghead_VerificationToken ORDER BY identifier,token",
+      );
+      await t.test(
+        "default cleanup refuses fixture and peer tokens without deleting any auth rows",
+        async () => {
+          await assert.rejects(
+            applyCanary(connection, plan, "cleanup"),
+            /Unattributed verification tokens/,
+          );
+          const [tokensAfterRefusal] = await connection.query(
+            "SELECT * FROM egghead_VerificationToken ORDER BY identifier,token",
+          );
+          assert.deepEqual(tokensAfterRefusal, allTokensBefore);
+          const held = await readback(connection, plan, true);
+          assert.equal(held["egghead_Session"], 4);
+          assert.equal(held["egghead_Account"], 4);
+          assert.equal(held["egghead_VerificationToken"], 5);
+          console.log(
+            "PASS default token guard: fixture and peer tokens unchanged; sessions/accounts intact",
+          );
+        },
+      );
+      const cleaned = await applyCanary(connection, plan, "cleanup", { purgeFixtureTokens: true });
+      assert.equal(cleaned["egghead_Session"], 0);
+      assert.equal(cleaned["egghead_Account"], 0);
+      assert.equal(cleaned["egghead_VerificationToken"], 0);
+      assert.deepEqual(await foreignAuth(), authBefore);
+      const [suppressionAfter] = await connection.query(
+        "SELECT * FROM egghead_ErasureSuppression WHERE hmac = ?",
+        [suppressionHmac],
+      );
+      assert.deepEqual(suppressionAfter, suppressionBefore);
+      console.log(
+        "PASS explicit sole-window purge: four sessions, four accounts and five fixture-address tokens reach zero; unrelated auth rows and standing erased suppression unchanged",
+      );
+      await t.test(
+        "userless old run preserves peer token by default; explicit CLI purge is identifier-scoped",
+        async () => {
+          await connection.execute(
+            "INSERT INTO egghead_VerificationToken(identifier,token,expires) VALUES (?,?,?)",
+            [sharedEmail, peer.id("later-token"), peer.expiresAt],
+          );
+          const [beforeRefusal] = await connection.query(
+            "SELECT * FROM egghead_VerificationToken ORDER BY identifier,token",
+          );
+          await assert.rejects(
+            main(["cleanup", "--apply", "--run-id", plan.runId], targetEnv),
+            /Unattributed verification tokens/,
+          );
+          const [afterRefusal] = await connection.query(
+            "SELECT * FROM egghead_VerificationToken ORDER BY identifier,token",
+          );
+          assert.deepEqual(afterRefusal, beforeRefusal);
+          await assert.rejects(
+            readback(connection, plan, false),
+            /FAIL readback egghead_VerificationToken: count=1/,
+          );
+          const loggedPlan = mock.method(console, "log");
+          try {
+            await main(["plan", "--purge-fixture-tokens", "--run-id", plan.runId], targetEnv);
+            const logged = loggedPlan.mock.calls.find(
+              (call) =>
+                typeof call.arguments[0] === "string" &&
+                call.arguments[0].startsWith('{"authRows":'),
+            );
+            assert.ok(logged);
+            z.object({
+              verificationTokenPurge: z.object({
+                enabled: z.literal(true),
+                count: z.literal(1),
+                attestation: z.string().regex(/no other fixture window is open/),
+              }),
+            }).parse(JSON.parse(z.string().parse(logged.arguments[0])));
+          } finally {
+            loggedPlan.mock.restore();
+          }
+          await main(
+            ["cleanup", "--apply", "--purge-fixture-tokens", "--run-id", plan.runId],
+            targetEnv,
+          );
+          const zeroAfterPurge = await readback(connection, plan, false);
+          assert.ok(Object.values(zeroAfterPurge).every((n) => n === 0));
+          assert.deepEqual(await foreignAuth(), authBefore);
+          console.log(
+            "PASS userless old run: peer token survives default refusal; attested CLI purge reaches zero and preserves non-fixture identifier",
+          );
+        },
+      );
+      // Detect old-tool leftovers even when their parent user has already gone.
+      await connection.execute(
+        "INSERT INTO egghead_Session(sessionToken,userId,expires) VALUES (?,?,?)",
+        [plan.id("leftover-session"), plan.id("eh-paid"), plan.expiresAt],
+      );
+      await assert.rejects(
+        readback(connection, plan, false),
+        /FAIL readback egghead_Session: count=1/,
+      );
+      const recovered = await applyCanary(connection, plan, "cleanup");
+      assert.equal(recovered["egghead_Session"], 0);
+      console.log(
+        "PASS orphan session: zero-row readback refuses leftover; same-run cleanup removes it",
+      );
       assert.ok(Object.values(cleaned).every((n) => n === 0));
       const [after] = await connection.query("SELECT * FROM egghead_User WHERE id = ?", [
         foreignId,
@@ -283,8 +525,16 @@ await test(
         JSON.stringify(plan.fields),
         plan.id("eh-nonpayer"),
       ]);
-      await applyCanary(connection, plan, "cleanup");
+      await applyCanary(connection, plan, "cleanup", { purgeFixtureTokens: true });
+      await connection.execute("DELETE FROM egghead_Session WHERE userId = ?", [foreignId]);
+      await connection.execute("DELETE FROM egghead_Account WHERE userId = ?", [foreignId]);
+      await connection.execute("DELETE FROM egghead_VerificationToken WHERE identifier = ?", [
+        `sec-test+${foreignId}@qa.ratking.sh`,
+      ]);
       await connection.execute("DELETE FROM egghead_User WHERE id = ?", [foreignId]);
+      await connection.execute("DELETE FROM egghead_ErasureSuppression WHERE hmac = ?", [
+        suppressionHmac,
+      ]);
       await connection.end();
     }
   },
