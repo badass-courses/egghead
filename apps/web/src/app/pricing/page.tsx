@@ -101,6 +101,11 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
       }),
   );
   const requested = individual ? individualPlan(query["plan"]) : null;
+  // A Stripe subscription can be visible before delivery grants the seat.
+  // An ambiguous history is never proof that it is safe to pay elsewhere.
+  const interrupted = query["cancelled"] !== undefined || query["error"] !== undefined;
+  const checkBilling =
+    individual && (query["error"] === "billing-elsewhere" || (!user && interrupted));
   const selection = requested ? options.find((option) => option.volume === requested) : null;
   const unavailablePlan = individual && query["plan"] !== undefined && !selection;
   const panel = pricingPanel({
@@ -115,7 +120,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
     query["error"] === "missing-email"
       ? "Your account needs a valid email address before checkout."
       : query["error"] === "billing-elsewhere"
-        ? "You may already have an egghead subscription. Check your account at egghead.io or contact support before buying again."
+        ? "You may already have an egghead subscription. Check your membership or contact support before paying again."
         : query["error"] === "checkout-pending"
           ? "Another checkout is still open or being processed. Try again shortly."
           : query["cancelled"]
@@ -164,6 +169,15 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
         </div>
       ) : panel === "closed" ? (
         <ClosedMembershipPricing />
+      ) : checkBilling ? (
+        <div className="grid gap-3 text-center">
+          <Link className="underline" href="/profile">
+            Check your membership
+          </Link>
+          <Link className="underline" href="/checkout/support">
+            Get help with a payment
+          </Link>
+        </div>
       ) : unavailablePlan ? (
         <p className="text-center">
           That billing option is unavailable.{" "}
@@ -176,9 +190,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
           <SubscriptionOptions
             key={selection?.priceId ?? "default"}
             individual={individual}
-            allowClassic={
-              !query["cancelled"] && (!query["error"] || query["error"] === "billing-elsewhere")
-            }
+            allowClassic={!user && !interrupted}
             checkoutAvailable={checkoutAvailable}
             configured
             options={options}
