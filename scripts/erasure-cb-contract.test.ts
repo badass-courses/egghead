@@ -37,7 +37,82 @@ import {
   type Snapshot,
 } from "./erasure-cb-model";
 import { purchaseSchema } from "@coursebuilder/core/schemas";
+import {
+  sourceProofSchema,
+  checkBackup,
+  livenessColumns,
+  livenessTimestamp,
+} from "./erasure-cb-evidence";
 const key = "synthetic-contract-key";
+void test("grant receipt is an allowlisted production liveness witness", () => {
+  assert.equal(sourceProofSchema.shape.livenessTable.safeParse("GrantEventReceipt").success, true);
+  assert.equal(sourceProofSchema.shape.livenessTable.parse(undefined), "egghead_LessonProgress");
+  assert.deepEqual(livenessColumns, {
+    egghead_User: "updatedAt",
+    egghead_LessonProgress: "updatedAt",
+    egghead_ResourceProgress: "updatedAt",
+    egghead_MerchantEvents: "createdAt",
+    GrantEventReceipt: "observedAt",
+  });
+});
+void test("grant receipt liveness uses exact epoch milliseconds and refuses both unit errors", () => {
+  const now = Date.parse("2026-12-13T04:00:00.000Z");
+  const backupAt = now - 3600000;
+  const source = sourceProofSchema.parse({
+    verifiedBy: "Lockjaw",
+    livenessTable: "GrantEventReceipt",
+    branch: "main",
+    credentialId: "synthetic-writer",
+    credentialBinding: "a".repeat(64),
+    role: "readwriter",
+    verifiedAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + 3600000).toISOString(),
+  });
+  const backup = {
+    verifiedBy: "Lockjaw" as const,
+    sourceBranch: "main",
+    sourceCredentialId: "synthetic-writer",
+    branch: "erasure-backup-synthetic",
+    createdAt: new Date(backupAt).toISOString(),
+    verifiedAt: new Date(now).toISOString(),
+    restoredFromBackup: true as const,
+    dataReadbackSha256: "b".repeat(64),
+    approval: "synthetic",
+    destroyPolicy: "7 days after clean readback" as const,
+  };
+  for (const raw of [backupAt + 1, String(backupAt + 1)]) {
+    const newest = livenessTimestamp("GrantEventReceipt", raw);
+    assert.equal(newest, backupAt + 1);
+    assert.ok(newest !== null);
+    assert.doesNotThrow(() => checkBackup(backup, source, now, newest));
+  }
+  for (const raw of [backupAt - 1, backupAt, backupAt / 1000, backupAt * 1000]) {
+    const newest = livenessTimestamp("GrantEventReceipt", raw);
+    assert.equal(newest, raw);
+    assert.ok(newest !== null);
+    assert.throws(
+      () => checkBackup(backup, source, now, newest),
+      /PRODUCTION_LIVENESS_NOT_NEWER_THAN_BACKUP/,
+    );
+  }
+  for (const raw of [undefined, null, "", "bad", "1.5", 1.5, -1, "9007199254740993", true]) {
+    assert.equal(livenessTimestamp("GrantEventReceipt", raw), null);
+  }
+});
+void test("existing liveness tables keep their original date parsing", () => {
+  const timestamp = "2026-12-13 03:00:00.001";
+  for (const table of [
+    "egghead_User",
+    "egghead_LessonProgress",
+    "egghead_ResourceProgress",
+    "egghead_MerchantEvents",
+  ] as const) {
+    assert.equal(sourceProofSchema.shape.livenessTable.parse(table), table);
+    assert.equal(livenessTimestamp(table, timestamp), Date.parse("2026-12-13T03:00:00.001Z"));
+    assert.equal(livenessTimestamp(table, null), null);
+    assert.equal(livenessTimestamp(table, Date.parse("2026-12-13T03:00:00.001Z")), null);
+  }
+});
 void test("all recursive migration and scripts/sql CREATEs have explicit erasure ownership", async () => {
   const result = await assertWriterCoverage(fileURLToPath(new URL("../", import.meta.url)));
   const auditDdl = await readFile(

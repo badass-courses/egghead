@@ -74,6 +74,8 @@ import {
   railsEvidenceSchema,
   checkSource,
   checkBackup,
+  livenessColumns,
+  livenessTimestamp,
   temporalEvidence,
   refuse,
   errorCode,
@@ -1180,9 +1182,9 @@ export async function runCli(
     );
     const backup = backupSchema.parse(JSON.parse(backupBytes));
     // This is an aggregate liveness probe, not a client-side full-table snapshot.
-    const livenessColumn =
-      sourceProof.livenessTable === "egghead_MerchantEvents" ? "createdAt" : "updatedAt";
-    const newest = date(
+    const livenessColumn = livenessColumns[sourceProof.livenessTable];
+    const newest = livenessTimestamp(
+      sourceProof.livenessTable,
       (
         await queryRows(
           db,
