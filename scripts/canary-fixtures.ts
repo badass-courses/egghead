@@ -234,10 +234,19 @@ export async function assertCleanupSchema(connection: QueryConnection) {
   if (unsafeReferences.length) throw new CleanupSchemaRefusal();
 }
 
+class TokenPurgeRefusal extends Error {
+  constructor() {
+    super(
+      "Unattributed verification tokens at reused fixture addresses. Cleanup refused to protect other runs. Only when no other fixture window is open, rerun cleanup with --purge-fixture-tokens to explicitly authorize purging those identifiers.",
+    );
+  }
+}
+
 export async function applyCanary(
   connection: Connection,
   plan: CanaryPlan,
   action: "create" | "cleanup",
+  options: { purgeFixtureTokens: boolean } = { purgeFixtureTokens: false },
 ) {
   await assertCleanupSchema(connection);
   await connection.beginTransaction();
@@ -308,13 +317,28 @@ export async function applyCanary(
       });
       await assertNoForeignReferences(connection, plan);
       await assertAuthOwners(connection, plan, true);
-      await serial(authTables, async (table) => {
-        const values = authValues(table, plan);
-        await connection.execute(
-          `DELETE FROM ${table.name} WHERE ${table.column} IN (${values.map(() => "?").join(",")})`,
-          values,
+      if (!options.purgeFixtureTokens) {
+        const identifiers = plan.users.map((user) => user.email);
+        const tokens = await rows(
+          connection,
+          `SELECT identifier FROM egghead_VerificationToken WHERE identifier IN (${identifiers.map(() => "?").join(",")}) FOR UPDATE`,
+          identifiers,
         );
-      });
+        if (tokens.length) throw new TokenPurgeRefusal();
+      }
+      // The default path NEVER deletes tokens, even if a concurrent insert occurs
+      // after the check. Only the operator's explicit sole-window attestation
+      // permits an email-keyed purge; it does not claim per-run provenance.
+      await serial(
+        authTables.filter((table) => options.purgeFixtureTokens || table.column === "userId"),
+        async (table) => {
+          const values = authValues(table, plan);
+          await connection.execute(
+            `DELETE FROM ${table.name} WHERE ${table.column} IN (${values.map(() => "?").join(",")})`,
+            values,
+          );
+        },
+      );
       await serial(tables.toReversed(), async (table) => {
         await serial(table.keys, async (key) => {
           await connection.execute(
@@ -334,10 +358,13 @@ export async function applyCanary(
   return readback(connection, plan, action === "create");
 }
 
-export const CANARY_HELP = `Usage: pnpm canary:fixtures [plan|create --apply|cleanup --apply] --run-id <id>
+export const CANARY_HELP = `Usage: pnpm canary:fixtures [plan|create --apply|cleanup --apply] --run-id <id> [--purge-fixture-tokens]
 Without a target, plan prints an offline inventory. With EGGHEAD_CANARY_DATABASE_URL
 and exact EGGHEAD_CANARY_TARGET=host[:port]/database, plan checks cleanup schema
 read-only before create. Create and cleanup both enforce that same schema guard.
+Cleanup refuses unattributed verification tokens by default. --purge-fixture-tokens
+attests that no other fixture window is open and authorizes deleting tokens at the
+four exact fixture email identifiers. Plan prints its count and attestation.
 The eh-erased CB fixture is a plain user with no grant. It is only erased for
 sign-in once the custodian separately adds its ErasureSuppression row.
 An empty eh-erased mailbox only counts as a pass if eh-paid received its link
@@ -353,6 +380,7 @@ export async function main(
     options: {
       apply: { type: "boolean", default: false },
       "run-id": { type: "string" },
+      "purge-fixture-tokens": { type: "boolean", default: false },
       help: { type: "boolean", default: false },
     },
   });
@@ -364,6 +392,16 @@ export async function main(
   if (positionals.length > 1 || (action === "plan" && values.apply))
     throw new Error("Usage: canary:fixtures [plan|create --apply|cleanup --apply] --run-id <id>");
   if (action !== "plan" && !values.apply) throw new Error("Writes require --apply");
+  if (action === "create" && values["purge-fixture-tokens"])
+    throw new Error("--purge-fixture-tokens is only valid for plan or cleanup");
+  const tokenPurge = {
+    enabled: values["purge-fixture-tokens"],
+    attestation: values["purge-fixture-tokens"]
+      ? "Operator attests no other fixture window is open"
+      : "Not supplied; token cleanup will refuse while matching tokens exist",
+    scope:
+      "Only the four exact fixture email identifiers; may delete another synthetic run's pending links",
+  };
   const plan = canaryPlan(runSchema.parse(values["run-id"]));
   const hasTarget =
     env["EGGHEAD_CANARY_DATABASE_URL"] !== undefined || env["EGGHEAD_CANARY_TARGET"] !== undefined;
@@ -375,6 +413,7 @@ export async function main(
     JSON.stringify(
       {
         action,
+        verificationTokenPurge: tokenPurge,
         users: plan.users,
         rows: Object.fromEntries(tables.map((table) => [table.name, table.keys.map(plan.id)])),
         authRows: Object.fromEntries(
@@ -404,11 +443,19 @@ export async function main(
     if (action === "plan") {
       await assertCleanupSchema(connection);
       await assertAuthOwners(connection, plan);
-      console.log(JSON.stringify({ authRows: await authCounts(connection, plan) }));
+      const counts = await authCounts(connection, plan);
+      console.log(
+        JSON.stringify({
+          authRows: counts,
+          verificationTokenPurge: { ...tokenPurge, count: counts["egghead_VerificationToken"] },
+        }),
+      );
       console.log("PASS plan cleanup-schema preflight (read-only)");
       return;
     }
-    const counts = await applyCanary(connection, plan, action);
+    const counts = await applyCanary(connection, plan, action, {
+      purgeFixtureTokens: tokenPurge.enabled,
+    });
     console.log(JSON.stringify(counts));
     console.log(`PASS ${action} readback${action === "cleanup" ? ": zero rows for run id" : ""}`);
   } finally {
@@ -418,7 +465,7 @@ export async function main(
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((error: unknown) => {
-    if (error instanceof CleanupSchemaRefusal) {
+    if (error instanceof CleanupSchemaRefusal || error instanceof TokenPurgeRefusal) {
       console.error(`FAIL canary fixtures: ${error.message}`);
       process.exitCode = 1;
       return;
