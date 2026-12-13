@@ -237,6 +237,28 @@ void test("sentinel core competing binding forms conservatively invalidate the i
     true,
   );
 });
+void test("sentinel core web imports refuse trailing slash and dot suffixes", async () => {
+  await sequence(["./erasure-sentinel/.", "./erasure-sentinel/"], async (specifier) => {
+    const repo = await changedGuardFixture({
+      [SENTINEL_GUARD_FILES.module]: await realWeb(),
+      "apps/web/src/subscriptions/checkout-customer.ts": `import { assertCheckoutNotErasureSentinel } from '${specifier}'; assertCheckoutNotErasureSentinel();`,
+    });
+    await assert.rejects(verifySentinelGuard(repo.sha, repo.dir), /SENTINEL_GUARD_IMPORT_MISSING/);
+  });
+});
+void test("sentinel core default declarations are not named guard exports", async () => {
+  const repo = await changedGuardFixture({
+    "packages/core/src/erasure-sentinel.ts": "export default function sentinelCheck() {}",
+    "apps/web/src/subscriptions/checkout-customer.ts":
+      "import { sentinelCheck } from '@egghead/core/erasure-sentinel'; sentinelCheck();",
+  });
+  await assert.rejects(verifySentinelGuard(repo.sha, repo.dir), /SENTINEL_GUARD_IMPORT_MISSING/);
+  const content = "import { sentinelCheck } from './erasure-sentinel'; sentinelCheck();";
+  assert.equal(
+    guardValueCalled(content, "export default function sentinelCheck() {}", await realCore()),
+    false,
+  );
+});
 void test("sentinel core empty pinned module refuses with files missing", async () => {
   const repo = await changedGuardFixture({ "packages/core/src/erasure-sentinel.ts": "" });
   await assert.rejects(verifySentinelGuard(repo.sha, repo.dir), /SENTINEL_GUARD_FILES_MISSING/);

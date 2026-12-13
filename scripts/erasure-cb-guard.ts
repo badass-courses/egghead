@@ -24,13 +24,15 @@ function guardExports(moduleContent: string) {
       ts.isFunctionDeclaration(node) &&
       node.name &&
       /sentinel|erased/i.test(node.name.text) &&
-      node.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
+      node.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) &&
+      !node.modifiers.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword)
     )
       exports.add(node.name.text);
   for (const node of guardModule.statements)
     if (
       ts.isVariableStatement(node) &&
-      node.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
+      node.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) &&
+      !node.modifiers.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword)
     )
       for (const declaration of node.declarationList.declarations)
         if (
@@ -61,6 +63,7 @@ function guardValueEvidence(
       moduleSpecifier === "@egghead/core/erasure-sentinel"
         ? coreExports
         : moduleSpecifier.startsWith(".") &&
+            moduleSpecifier.endsWith("/erasure-sentinel") &&
             path.posix.normalize(path.posix.join(path.posix.dirname(file), moduleSpecifier)) ===
               SENTINEL_GUARD_FILES.module.slice(0, -3)
           ? webExports
