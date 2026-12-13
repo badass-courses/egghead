@@ -37,6 +37,21 @@ async function dispatch(request: Parameters<typeof authGet>[0], handler: typeof 
     let reason: "request-body" | "auth-handler" | "configuration" = "configuration";
     try {
       if (isAuthEnabled()) {
+        // A cut-off email link is a verification failure, not an Auth.js
+        // configuration outage. Keep this inside admission/floor handling.
+        const url = new URL(request.url);
+        if (
+          request.method === "GET" &&
+          path === "/api/auth/callback/postmark" &&
+          (!url.searchParams.get("token") || !url.searchParams.get("email"))
+        )
+          return Response.redirect(
+            new URL(
+              "/login?error=Verification",
+              process.env["AUTH_URL"] || process.env["NEXTAUTH_URL"] || url,
+            ),
+            302,
+          );
         if (!canary || !finish) return await handler(request);
         reason = "request-body";
         const buffered = await readLoginOnlyRequest(request);

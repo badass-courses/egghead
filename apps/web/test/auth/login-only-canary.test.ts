@@ -634,6 +634,69 @@ it("actual callback signs in the unchanged existing member once and reads the se
   expect(fixture.sql.filter((q) => q.reader).every((q) => /^select /i.test(q.sql))).toBe(true);
   assertPrivateLogs();
 });
+it.each(["member", "unknown", "suppressed", "erased"])(
+  "%s: incomplete email callbacks match invalid-token verification responses",
+  async (identity) => {
+    if (identity === "erased") fixture.users.clear();
+    if (identity === "suppressed" || identity === "erased")
+      fixture.suppressed.add(await suppressionHmac(MEMBER, KEY));
+    const email = encodeURIComponent(identity === "unknown" ? UNKNOWN : MEMBER);
+    const invalid = await request(`callback/postmark?email=${email}&token=invalid`);
+    expect(invalid.status).toBe(302);
+    expect(invalid.headers.get("location")).toBe(`${BASE}/login?error=Verification`);
+    await [
+      `callback/postmark?email=${email}`,
+      `callback/postmark?email=${email}&token=`,
+      "callback/postmark?token=invalid",
+      "callback/postmark?email=&token=invalid",
+      "callback/postmark",
+    ].reduce(async (previous, path) => {
+      await previous;
+      const response = await request(path);
+      expect(response.status).toBe(invalid.status);
+      expect(response.headers.get("location")).toBe(invalid.headers.get("location"));
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(response.headers.get("pragma")).toBe("no-cache");
+    }, Promise.resolve());
+    expect(fixture.tokens.size).toBe(0);
+    expect(fixture.sessions.size).toBe(0);
+    expect(sent).toHaveLength(0);
+    assertPrivateLogs();
+  },
+);
+
+it.each([undefined, "1"])(
+  "incomplete callback uses the configured Auth origin, not the internal host (canary=%s)",
+  async (canary) => {
+    vi.stubEnv("EGGHEAD_LOGIN_ONLY_CANARY", canary);
+    const response = await request(
+      "https://internal.example.test/api/auth/callback/postmark?token=",
+    );
+    expect(response.status).toBe(302);
+    expect(response.headers.get("location")).toBe(`${BASE}/login?error=Verification`);
+    expect(fixture.sql).toHaveLength(0);
+    expect(fixture.tokens.size).toBe(0);
+    expect(fixture.sessions.size).toBe(0);
+    assertPrivateLogs();
+  },
+);
+
+it("an incomplete callback does not consume the complete valid link", async () => {
+  await signIn(MEMBER);
+  const complete = capturedLink();
+  const incomplete = new URL(complete);
+  incomplete.searchParams.delete("email");
+  const response = await request(incomplete.toString());
+  expect(response.status).toBe(302);
+  expect(response.headers.get("location")).toBe(`${BASE}/login?error=Verification`);
+  expect(fixture.sessions.size).toBe(0);
+  expect(fixture.tokens.size).toBe(2);
+  await request(complete);
+  expect(fixture.sessions.size).toBe(1);
+  expect(fixture.tokens.size).toBe(0);
+  assertPrivateLogs();
+});
+
 it.each([-5000, 5000])(
   "an unused link refuses a replacement with %sms app-clock skew and burns its token",
   async (skew) => {
