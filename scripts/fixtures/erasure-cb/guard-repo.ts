@@ -14,6 +14,7 @@ export async function createGuardFixture() {
   await git(["remote", "add", "origin", dir]);
   const files = [
     SENTINEL_GUARD_FILES.module,
+    SENTINEL_GUARD_FILES.coreModule,
     SENTINEL_GUARD_FILES.migration,
     ...SENTINEL_GUARD_FILES.consumers,
   ];
@@ -24,7 +25,9 @@ export async function createGuardFixture() {
         path.join(dir, file),
         file.endsWith(".sql")
           ? "-- synthetic guard migration\nSELECT 1;\n"
-          : `import { isErasureSentinelUser } from '@egghead/core/erasure-sentinel';\nexport const check = (id: string) => isErasureSentinelUser(id);\n`,
+          : file === SENTINEL_GUARD_FILES.coreModule
+            ? "export function isErasureSentinelUser(id: string) { return id === 'erased'; }\n"
+            : `import { isErasureSentinelUser } from '@egghead/core/erasure-sentinel';\nexport const check = (id: string) => isErasureSentinelUser(id);\n`,
       );
     }),
   );

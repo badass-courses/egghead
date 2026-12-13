@@ -5,6 +5,7 @@ import { sequence } from "./erasure-cb-sequence";
 import { refuse } from "./erasure-cb-evidence";
 export const SENTINEL_GUARD_FILES = {
   module: "apps/web/src/subscriptions/erasure-sentinel.ts",
+  coreModule: "packages/core/src/erasure-sentinel.ts",
   migration: "apps/web/src/subscriptions/grants/migrations/0002-parked-resolution.sql",
   consumers: [
     "apps/web/src/subscriptions/checkout-customer.ts",
@@ -14,8 +15,7 @@ export const SENTINEL_GUARD_FILES = {
     "apps/web/src/subscriptions/grants/mysql-store.ts",
   ],
 };
-function guardValueEvidence(content: string, moduleContent: string) {
-  const source = ts.createSourceFile("consumer.ts", content, ts.ScriptTarget.Latest, true);
+function guardExports(moduleContent: string) {
   const guardModule = ts.createSourceFile("guard.ts", moduleContent, ts.ScriptTarget.Latest, true);
   const exports = new Set(["isErasureSentinelUser"]);
   for (const node of guardModule.statements)
@@ -40,14 +40,23 @@ function guardValueEvidence(content: string, moduleContent: string) {
             ts.isFunctionExpression(declaration.initializer))
         )
           exports.add(declaration.name.text);
+  return exports;
+}
+function guardValueEvidence(content: string, moduleContent: string, coreModuleContent: string) {
+  const source = ts.createSourceFile("consumer.ts", content, ts.ScriptTarget.Latest, true);
+  const coreExports = guardExports(coreModuleContent);
+  const webExports = guardExports(moduleContent);
   const locals = new Set<string>();
   for (const node of source.statements) {
-    if (
-      !ts.isImportDeclaration(node) ||
-      !ts.isStringLiteral(node.moduleSpecifier) ||
-      !/(?:\/erasure-sentinel|@egghead\/core\/erasure-sentinel)$/.test(node.moduleSpecifier.text)
-    )
-      continue;
+    if (!ts.isImportDeclaration(node) || !ts.isStringLiteral(node.moduleSpecifier)) continue;
+    const moduleSpecifier = node.moduleSpecifier.text;
+    const exports =
+      moduleSpecifier === "@egghead/core/erasure-sentinel"
+        ? coreExports
+        : /^\.\.?\/(?:.*\/)?erasure-sentinel$/.test(moduleSpecifier)
+          ? webExports
+          : undefined;
+    if (!exports) continue;
     const clause = node.importClause;
     if (
       !clause ||
@@ -73,8 +82,8 @@ function guardValueEvidence(content: string, moduleContent: string) {
   visit(source);
   return { imported: locals.size > 0, called };
 }
-export function guardValueCalled(content: string, moduleContent: string) {
-  const evidence = guardValueEvidence(content, moduleContent);
+export function guardValueCalled(content: string, moduleContent: string, coreModuleContent = "") {
+  const evidence = guardValueEvidence(content, moduleContent, coreModuleContent);
   return evidence.imported && evidence.called;
 }
 export async function verifySentinelGuard(sha: string | undefined, cwd = process.cwd()) {
@@ -100,14 +109,19 @@ export async function verifySentinelGuard(sha: string | undefined, cwd = process
     ["show", `${sha}:${SENTINEL_GUARD_FILES.module}`],
     "SENTINEL_GUARD_FILES_MISSING",
   );
+  const coreModuleContent = await git(
+    ["show", `${sha}:${SENTINEL_GUARD_FILES.coreModule}`],
+    "SENTINEL_GUARD_FILES_MISSING",
+  );
   const migration = await git(
     ["show", `${sha}:${SENTINEL_GUARD_FILES.migration}`],
     "SENTINEL_GUARD_FILES_MISSING",
   );
-  if (!moduleContent.trim() || !migration.trim()) refuse("SENTINEL_GUARD_FILES_MISSING");
+  if (!moduleContent.trim() || !coreModuleContent.trim() || !migration.trim())
+    refuse("SENTINEL_GUARD_FILES_MISSING");
   await sequence(SENTINEL_GUARD_FILES.consumers, async (file) => {
     const content = await git(["show", `${sha}:${file}`], "SENTINEL_GUARD_FILES_MISSING");
-    const evidence = guardValueEvidence(content, moduleContent);
+    const evidence = guardValueEvidence(content, moduleContent, coreModuleContent);
     if (!evidence.imported) refuse("SENTINEL_GUARD_IMPORT_MISSING");
     if (!evidence.called) refuse("SENTINEL_GUARD_CALL_MISSING");
   });
