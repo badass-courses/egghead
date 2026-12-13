@@ -895,6 +895,168 @@ async function subjectChecksums(f: Awaited<ReturnType<typeof setup>>, excludeTar
   return contents;
 }
 
+void test("subject filtered handoff reports the full artifact hash separately from the selected hash", async () =>
+  fixture(async (f) => {
+    const scoped = await subjectFixture(f);
+    const args = [...f.args];
+    args.splice(args.indexOf("--schema-file"), 2);
+    await sequence([[], scoped.filterArgs], async (filter) => {
+      const out = path.join(f.dir, `handoff-${filter.length}.json`);
+      assert.equal(
+        await runCli([...args, ...filter, "--out", out], f.env, { http: emptyHttp, emit: f.emit }),
+        2,
+      );
+      const report = z
+        .object({
+          mode: z.literal("evidence-required"),
+          candidateSha: z.string(),
+          selectedCandidateSha: z.string().optional(),
+        })
+        .parse(JSON.parse(await readFile(out, "utf8")));
+      const bytes = await readFile(out + ".candidates.json");
+      assert.equal(report.candidateSha, createHash("sha256").update(bytes).digest("hex"));
+      assert.equal(
+        report.candidateSha,
+        sha(JSON.stringify({ version: 2, hmacs: scoped.hmacs }) + "\n"),
+      );
+      if (filter.length) {
+        assert.equal(
+          report.selectedCandidateSha,
+          sha(JSON.stringify({ version: 2, hmacs: [f.hmac] }) + "\n"),
+        );
+        assert.notEqual(report.selectedCandidateSha, report.candidateSha);
+      } else assert.equal(report.selectedCandidateSha, undefined);
+    });
+  }));
+
+void test("subject filtered and unfiltered plans preserve shared provider and retained-owner conflicts", async (t) => {
+  await sequence(["shared-provider", "overlapping-closure"] as const, async (mode) =>
+    t.test(mode, async () =>
+      fixture(async (f) => {
+        const scoped = await subjectFixture(f);
+        await scoped.setEvidence(false);
+        let pairedHttp: typeof fetch = emptyHttp;
+        if (mode === "shared-provider") {
+          const full = railsEvidenceSchema.parse(
+            openPlan(await readFile(f.railsPath, "utf8"), key, "rails-evidence"),
+          );
+          const peer = await suppressionHmac("second@example.invalid", key);
+          const bytes = sealPlan(
+            {
+              ...full,
+              facts: full.facts.map((row) =>
+                [f.hmac, peer].includes(row.hmac)
+                  ? {
+                      hmac: row.hmac,
+                      evidence: Object.assign({}, row.evidence, {
+                        customerIds: ["cus_subjectShared"],
+                      }),
+                    }
+                  : row,
+              ),
+            },
+            key,
+            "rails-evidence",
+          );
+          await writeFile(f.railsPath, bytes);
+          f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
+          pairedHttp = async (raw) => {
+            const url = new URL(raw instanceof Request ? raw.url : raw);
+            if (url.searchParams.has("customer"))
+              assert.equal(url.searchParams.get("customer"), "cus_subjectShared");
+            return Response.json(
+              url.pathname === "/v1/subscriptions"
+                ? {
+                    data: [
+                      {
+                        id: "sub_sharedFixture",
+                        customer: "cus_subjectShared",
+                        created: 100,
+                        status: "active",
+                      },
+                    ],
+                    has_more: false,
+                  }
+                : { data: [], has_more: false },
+            );
+          };
+        } else {
+          await f.db.execute(
+            "INSERT INTO egghead_ContentResource(id,type,createdById,fields,createdAt,updatedAt) VALUES ('shared-retained-row','lesson','second',?,'2020-01-01','2020-01-01')",
+            [JSON.stringify({ copiedIdentity: "erase@example.invalid" })],
+          );
+        }
+        const before = await subjectChecksums(f, false);
+        const outcomes: {
+          group: string;
+          blockers: string[];
+          commitment: string;
+          holdReasons: Record<string, number>;
+        }[] = [];
+        await sequence([[], scoped.filterArgs], async (filter) => {
+          const out = path.join(f.dir, `paired-${mode}-${filter.length}.json`);
+          const exit = await runCli([...f.args, ...filter, "--out", out], f.env, {
+            http: pairedHttp,
+            emit: f.emit,
+          });
+          assert.equal(exit, mode === "shared-provider" ? 4 : filter.length ? 3 : 0);
+          const report = z
+            .object({
+              holdReasons: z.record(z.string(), z.number()),
+              targets: z.array(
+                z.object({
+                  subject: z.string(),
+                  group: z.string(),
+                  blockers: z.array(z.string()),
+                  commitment: z.string(),
+                }),
+              ),
+            })
+            .parse(JSON.parse(await readFile(out, "utf8")));
+          const target = report.targets.find(
+            (row) => row.subject === keyed("target", key).slice(0, 16),
+          );
+          assert.ok(target);
+          // Commitment binds the full selected Candidate, including its private holdReason.
+          outcomes.push({
+            group: target.group,
+            blockers: target.blockers,
+            commitment: target.commitment,
+            holdReasons: report.holdReasons,
+          });
+          assert.deepEqual(
+            report.holdReasons,
+            {},
+            "These clocked fixtures have no pre-Axiom hold reason to conflate with peer totals",
+          );
+        });
+        assert.equal(outcomes.length, 2);
+        assert.deepEqual(outcomes[1], outcomes[0]);
+        const selected = outcomes[1];
+        assert.ok(selected);
+        if (mode === "shared-provider") assert.equal(selected.group, "paid");
+        else {
+          assert.equal(selected.group, "held: unresolved coverage");
+          assert.ok(
+            selected.blockers.includes("shared content ownership: egghead_ContentResource"),
+          );
+          assert.ok(selected.blockers.includes("authored content requires individual review"));
+        }
+        console.log(
+          JSON.stringify({
+            event: "subject_r8_pair",
+            mode,
+            unfiltered: outcomes[0],
+            filtered: selected,
+            identical: true,
+          }),
+        );
+        assert.deepEqual(await subjectChecksums(f, false), before);
+      }),
+    ),
+  );
+});
+
 void test("subject filter native plans and applies exactly one of three candidates", async () =>
   fixture(async (f) => {
     const scoped = await subjectFixture(f);

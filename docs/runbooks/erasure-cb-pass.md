@@ -84,6 +84,8 @@ Discovery and payload coverage still run globally. Only after discovery does the
 
 Pre-Axiom coverage is also run-wide. If full authenticated Rails facts enable clockless pre-Axiom authority for any discovered identity and the filter omits any discovered identity's closure, the run refuses with `PRE_AXIOM_UNSELECTED_CLOSURES_UNREAD`, even when the selected subject is custody- or Axiom-clocked. A peer's unread CB relationships or provider coverage cannot be treated as absent; full Rails facts and global reference discovery do not certify those unread closures. Selecting every discovered identity retains the existing complete-batch coverage checks. There is no filtered full-read mode in this implementation.
 
+The evidence-required handoff reports `candidateSha` for the full `.candidates.json` file that Rails evidence must bind. With a subject file it also reports `selectedCandidateSha` for the selected set. The dry-run receipt and apply journal keep their selected-set candidate hash, matching the selected sealed targets.
+
 The receipt and sealed plan record `subjectSha256`; apply requires the identical pin from its arguments, receipt and sealed plan. Removing the filter or changing its bytes requires a new reviewed plan. No filter retains the existing all-candidate output, without adding a subject field.
 
 This is not an approval or a hold bypass. Authority, pre-Axiom checks, global discovery blockers, returned-payer lift checks, schema pins, budgets, sentinel and `--max-delete-users` still apply. Suppression rows remain unchanged.
