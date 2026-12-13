@@ -11,7 +11,7 @@ import { signIn, signOut } from "../../server/auth";
 import { signInEmailAction } from "../../server/self-service-sign-in";
 import { safeCallbackPath } from "../../server/auth-callback-path";
 import { LoginErrorAlert } from "./login-error";
-import { signupAlternative } from "../../subscriptions/individual-pricing";
+import { membershipLogin } from "../../subscriptions/individual-pricing";
 
 // Server Actions inherit their page duration, including after() work.
 export const maxDuration = 300;
@@ -109,7 +109,7 @@ async function AccountState({
   const currentUser = await getCurrentUserFromRequest(
     new Request("http://egghead.local/login", { headers: requestHeaders }),
   );
-  const signup = signupAlternative(callbackUrl);
+  const membership = membershipLogin(callbackUrl);
 
   if (currentUser.user) {
     return (
@@ -124,7 +124,7 @@ async function AccountState({
           title="You're signed in"
         />
 
-        {signup ? (
+        {membership ? (
           <a className="text-center font-bold underline" href={callbackUrl}>
             Continue to membership
           </a>
@@ -155,10 +155,10 @@ async function AccountState({
 
       <LoginErrorAlert error={error} />
 
-      {signup ? (
+      {membership?.signup ? (
         <p className="text-sm text-muted-foreground">
           Only existing accounts can receive a sign-in link here.{" "}
-          <a className="underline" href={signup}>
+          <a className="underline" href={membership.signup}>
             Create an account or restart a membership on egghead.io
           </a>
           .

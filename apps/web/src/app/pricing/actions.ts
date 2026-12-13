@@ -30,7 +30,9 @@ export async function startSubscriptionCheckout(formData: FormData) {
     offer === "individual" ? individualPricing(plan) + "&error=" : "/pricing?error=";
   const user = await getCurrentUser();
   if (!user?.id)
-    redirect(offer === "individual" ? individualSignIn(plan) : "/login?callbackUrl=/pricing");
+    redirect(
+      offer === "individual" ? individualSignIn(plan, "resume") : "/login?callbackUrl=/pricing",
+    );
   if (!user.email) redirect(failureUrl + "missing-email");
   const parsed = parseCheckoutSelection(formData);
   if (parsed.status === "invalid") redirect(failureUrl + parsed.error);

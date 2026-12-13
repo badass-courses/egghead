@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   individualPricing,
   individualSignIn,
-  signupAlternative,
+  membershipLogin,
 } from "../../src/subscriptions/individual-pricing";
 import { safeCallbackPath } from "../../src/server/auth-callback-path";
 
@@ -23,7 +23,16 @@ vi.mock("next/navigation", () => ({
     throw new Error("redirect:" + path);
   },
 }));
-vi.mock("../../src/coursebuilder/current-user", () => ({ getCurrentUser: mocks.user }));
+vi.mock("../../src/coursebuilder/current-user", () => ({
+  getCurrentUser: mocks.user,
+  getCurrentUserFromRequest: async () => ({ user: await mocks.user() }),
+}));
+vi.mock("../../src/coursebuilder/auth-config", () => ({
+  isEmailAuthConfigured: () => true,
+  isGithubAuthConfigured: () => false,
+}));
+vi.mock("../../src/server/auth", () => ({ signIn: vi.fn(), signOut: vi.fn() }));
+vi.mock("../../src/server/self-service-sign-in", () => ({ signInEmailAction: vi.fn() }));
 vi.mock("../../src/coursebuilder/auth-capability", () => ({ isAuthEnabled: () => true }));
 vi.mock("../../src/subscriptions/configuration", () => ({
   subscriptionCheckoutReady: mocks.ready,
@@ -46,6 +55,7 @@ vi.mock("../../src/subscriptions/catalog", () => ({
   getActiveMembershipProducts: mocks.products,
   membershipPrices: (product: { prices: unknown[] }) => product.prices,
 }));
+import LoginPage from "../../src/app/login/page";
 import PricingPage from "../../src/app/pricing/page";
 import { startSubscriptionCheckout } from "../../src/app/pricing/actions";
 
@@ -80,6 +90,13 @@ const product = {
 async function page(query: Record<string, string | string[]>) {
   const stream = await renderToReadableStream(
     <PricingPage searchParams={Promise.resolve(query)} />,
+  );
+  await stream.allReady;
+  return new Response(stream).text();
+}
+async function login(callbackUrl: string) {
+  const stream = await renderToReadableStream(
+    <LoginPage searchParams={Promise.resolve({ callbackUrl })} />,
   );
   await stream.allReady;
   return new Response(stream).text();
@@ -120,15 +137,21 @@ it.each(offers)(
       new URL(signIn, "https://egghead-web.vercel.app").searchParams.get("callbackUrl"),
     );
     expect(callback).toBe("/pricing?checkout=individual&plan=" + plan);
-    expect(signupAlternative(callback)).toBe(
+    expect(membershipLogin(callback)?.signup).toBe(
       "https://egghead.io/pricing?checkout=classic&plan=" + plan,
     );
     const fields = form(plan, amount);
-    await expect(startSubscriptionCheckout(fields)).rejects.toThrow("redirect:" + signIn);
+    const resume = individualSignIn(plan, "resume");
+    await expect(startSubscriptionCheckout(fields)).rejects.toThrow("redirect:" + resume);
+    const resumeCallback = safeCallbackPath(
+      new URL(resume, "https://egghead-web.vercel.app").searchParams.get("callbackUrl"),
+    );
+    expect(resumeCallback).toBe(callback + "&resume=1");
+    expect(membershipLogin(resumeCallback)).toEqual({ signup: null });
     expect(mocks.start).not.toHaveBeenCalled();
     mocks.user.mockResolvedValue({ id: "member", email: "test@example.invalid" });
     const signed = await page(
-      Object.fromEntries(new URL(callback, "https://egghead-web.vercel.app").searchParams),
+      Object.fromEntries(new URL(resumeCallback, "https://egghead-web.vercel.app").searchParams),
     );
     expect(signed).toContain('name="priceId" value="egghead-pro-' + plan + '"');
     expect(signed).toContain('name="quantity" value="1"');
@@ -178,7 +201,13 @@ it.each([null, { id: "member" }])(
     expect(html).not.toContain("Sign in to subscribe");
   },
 );
-it.each([{ error: "checkout-pending" }, { error: "checkout" }, { cancelled: "1" }, { error: "" }])(
+it.each([
+  { resume: "1" },
+  { error: "checkout-pending" },
+  { error: "checkout" },
+  { cancelled: "1" },
+  { error: "" },
+])(
   "a lost session after an attempt cannot re-enter the signup path via login %j",
   async (query) => {
     const html = await page({ checkout: "individual", plan: "monthly", ...query });
@@ -223,5 +252,30 @@ it.each([
   "/pricing?checkout=individual&plan=monthly&plan=annual",
   "//example.invalid/pricing?checkout=individual&plan=annual",
 ])("does not add a checkout to callback %s", (path) => {
-  expect(signupAlternative(path)).toBeNull();
+  expect(membershipLogin(path)).toBeNull();
+});
+
+it("an expired login on a pending checkout keeps the plan without offering another purchase", async () => {
+  const start = individualPricing("monthly");
+  expect(await login(start)).toContain("checkout=classic");
+  mocks.user.mockResolvedValue({ id: "member", access: { granted: false } });
+  const pending = await page({
+    checkout: "individual",
+    plan: "monthly",
+    error: "checkout-pending",
+  });
+  expect(pending).toContain('name="priceId" value="egghead-pro-monthly"');
+  mocks.user.mockResolvedValue(null);
+  const retry = individualPricing("monthly", "resume");
+  await expect(startSubscriptionCheckout(form("monthly", 25))).rejects.toThrow(
+    "redirect:/login?callbackUrl=" + encodeURIComponent(retry),
+  );
+  const reauth = await login(retry);
+  expect(reauth).toContain("Send my sign-in link");
+  expect(reauth).not.toContain("checkout=classic");
+  expect(mocks.start).not.toHaveBeenCalled();
+  mocks.user.mockResolvedValue({ id: "member", access: { granted: false } });
+  const resumed = await login(retry);
+  expect(resumed).toContain('href="/pricing?checkout=individual&amp;plan=monthly&amp;resume=1"');
+  expect(resumed).not.toContain("checkout=classic");
 });
