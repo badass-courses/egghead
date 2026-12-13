@@ -1260,6 +1260,7 @@ void test("reviewed exceptions parse only direct requests for the single allowed
     { reviewer: "   " },
     { requestedAt: "2026-02-30" },
     { requestedAt: "2026-12-11T12:00:00" },
+    { requestedAt: "2026-12-11T00:00:00.0011Z" },
     { subject: "short" },
     { arbitrary: true },
   ]) {
@@ -1270,6 +1271,22 @@ void test("reviewed exceptions parse only direct requests for the single allowed
   }
   assert.equal(
     creationExceptionsSchema.safeParse({ ...file, entries: [entry, entry] }).success,
+    false,
+  );
+});
+
+void test("reviewed request rejects submillisecond future precision before Date.parse truncates it", () => {
+  const value = "2026-12-11T00:00:00.0011Z";
+  const asOf = Date.parse("2026-12-11T00:00:00.001Z");
+  assert.equal(Date.parse(value), asOf);
+  assert.equal(
+    reviewedBlockerExceptionSchema.safeParse({
+      subject: "a".repeat(16),
+      code: "OAUTH_ACCOUNT_CREATION_UNKNOWN",
+      reason: "direct_request",
+      requestedAt: value,
+      reviewer: "fixture-reviewer",
+    }).success,
     false,
   );
 });
@@ -1293,7 +1310,7 @@ void test("reviewed request comparison preserves milliseconds and conservative m
       asOf: Date.parse("2026-12-12T00:00:00Z"),
     });
   assert.equal(check("2026-12-10T23:59:59.998Z"), "EXCEPTION_REQUEST_BEFORE_ERASURE");
-  assert.equal(check("2026-12-10T23:59:59.999Z"), null);
+  assert.equal(check("2026-12-10T23:59:59.999Z"), "EXCEPTION_REQUEST_BEFORE_ERASURE");
   assert.equal(check("2026-12-11T00:00:00.000Z"), null);
   assert.equal(check("2026-12-10"), "EXCEPTION_REQUEST_BEFORE_ERASURE");
   assert.equal(check("2026-12-11"), null);
@@ -1330,6 +1347,7 @@ void test("direct request clears only its subject's unknown Account creation, ne
     [
       { ...entry, subject: keyed("another-subject", key).slice(0, 16) },
       { ...entry, requestedAt: "1970-01-01T00:04:59.999Z" },
+      { ...entry, requestedAt: "1970-01-01T00:05:00.000Z" },
       { ...entry, requestedAt: "1970-01-01T00:09:00.000Z" },
     ],
     async (invalid) => {

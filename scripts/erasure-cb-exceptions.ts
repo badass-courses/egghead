@@ -5,7 +5,10 @@ export const reviewedBlockerExceptionSchema = z.strictObject({
   subject: subjectSchema,
   code: z.literal("OAUTH_ACCOUNT_CREATION_UNKNOWN"),
   reason: z.literal("direct_request"),
-  requestedAt: z.union([z.iso.date(), z.iso.datetime()]),
+  requestedAt: z.union([
+    z.iso.date(),
+    z.iso.datetime().refine((value) => !/\.\d{4,}Z$/.test(value)),
+  ]),
   reviewer: z.string().trim().min(1),
 });
 export type ReviewedBlockerException = z.infer<typeof reviewedBlockerExceptionSchema>;
@@ -38,7 +41,7 @@ export function reviewedExceptionFailure(input: {
     const requestedAt = Date.parse(entry.requestedAt);
     if (!Number.isFinite(requestedAt) || requestedAt > input.asOf)
       return "EXCEPTION_REQUEST_DATE_INVALID";
-    if (requestedAt < erasedAt) return "EXCEPTION_REQUEST_BEFORE_ERASURE";
+    if (requestedAt <= erasedAt) return "EXCEPTION_REQUEST_BEFORE_ERASURE";
   }
   return null;
 }
@@ -57,7 +60,7 @@ export function reviewedUnknownAccount(input: {
         entry.subject === input.subject &&
         entry.code === "OAUTH_ACCOUNT_CREATION_UNKNOWN" &&
         entry.reason === "direct_request" &&
-        Date.parse(entry.requestedAt) >= erasedAt &&
+        Date.parse(entry.requestedAt) > erasedAt &&
         Date.parse(entry.requestedAt) <= input.asOf,
     )
   );

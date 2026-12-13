@@ -4267,6 +4267,7 @@ void test("CLI direct-request exception refuses new, edited, removed or differen
       [
         { ...sealed, reviewedBlockerExceptions: [] },
         { ...sealed, creationExceptionSha256: sha("different-approved-file") },
+        { ...sealed, creationExceptionSha256: undefined },
       ],
       async (edited) => {
         await writeFile(sealedPath, sealPlan(edited, key));
@@ -4361,6 +4362,132 @@ void test("CLI direct-request exception cannot hide a fresh return during locked
     assert.equal(
       (await readFile(path.join(f.dir, "apply.jsonl"), "utf8")).includes("clean_readback"),
       false,
+    );
+  }));
+
+void test("CLI direct-request exception filtered run still refuses unread pre-Axiom peer closures", async () =>
+  fixture(async (f) => {
+    const scoped = await subjectFixture(f);
+    await f.db.execute(
+      "INSERT INTO egghead_Account(userId,type,provider,providerAccountId) VALUES ('target','oauth','github','synthetic-filtered-request')",
+    );
+    const file = path.join(f.dir, "reviewed-filtered.json");
+    const bytes = JSON.stringify({
+      version: 1,
+      approval: "fixture-review",
+      subjects: [],
+      entries: [
+        {
+          subject: keyed("target", key).slice(0, 16),
+          code: "OAUTH_ACCOUNT_CREATION_UNKNOWN",
+          reason: "direct_request",
+          requestedAt: "2023-01-02T00:00:00.001Z",
+          reviewer: "fixture-reviewer",
+        },
+      ],
+    });
+    await writeFile(file, bytes);
+    f.args.push("--creation-exceptions", file, "--creation-exceptions-sha", sha(bytes));
+    await f.dry();
+    const accepted = await receiptData(f.out);
+    assert.equal(
+      accepted.targets.find((row) => row.subject === keyed("target", key).slice(0, 16))?.group,
+      "delete",
+    );
+    const rails = railsEvidenceSchema.parse(
+      openPlan(await readFile(f.railsPath, "utf8"), key, "rails-evidence"),
+    );
+    const clockless = (await clocklessFixture()).facts;
+    const updated = sealPlan(
+      {
+        ...rails,
+        facts: rails.facts.map((row) =>
+          row.hmac === f.hmac ? row : { hmac: row.hmac, evidence: clockless },
+        ),
+      },
+      key,
+      "rails-evidence",
+    );
+    await writeFile(f.railsPath, updated);
+    f.args[f.args.indexOf("--rails-sha") + 1] = sha(updated);
+    const before = await subjectChecksums(f, false);
+    const out = path.join(f.dir, "filtered-refused.json");
+    await assert.rejects(
+      runCli([...f.args, ...scoped.filterArgs, "--out", out], f.env, {
+        http: emptyHttp,
+        emit: f.emit,
+      }),
+      { code: "PRE_AXIOM_UNSELECTED_CLOSURES_UNREAD" },
+    );
+    assert.deepEqual(await subjectChecksums(f, false), before);
+    await assert.rejects(readFile(out), { code: "ENOENT" });
+    console.log(
+      JSON.stringify({
+        event: "reviewed_exception_filtered_guard",
+        validExceptionProvedByUnfilteredDry: true,
+        code: "PRE_AXIOM_UNSELECTED_CLOSURES_UNREAD",
+        rowsChanged: 0,
+      }),
+    );
+  }));
+
+void test("CLI direct-request exception malformed file prints only its boundary code", async () =>
+  fixture(async (f) => {
+    const reviewer = "PRIVATE_REVIEWER_TEXT_MUST_NOT_APPEAR";
+    const request = "PRIVATE_REQUEST_TEXT_MUST_NOT_APPEAR";
+    const file = path.join(f.dir, "malformed-review.json");
+    const bytes = JSON.stringify({
+      version: 1,
+      approval: "fixture-review",
+      subjects: [],
+      entries: [
+        {
+          subject: keyed("target", key).slice(0, 16),
+          code: "OAUTH_ACCOUNT_CREATION_UNKNOWN",
+          reason: "direct_request",
+          requestedAt: request,
+          reviewer,
+        },
+      ],
+    });
+    await writeFile(file, bytes);
+    const child = await promisify(execFile)(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        fileURLToPath(new URL("fixtures/erasure-cb/cli-runner.ts", import.meta.url)),
+        ...f.args,
+        "--creation-exceptions",
+        file,
+        "--creation-exceptions-sha",
+        sha(bytes),
+        "--out",
+        f.out,
+      ],
+      {
+        env: { ...f.env, ERASURE_TEST_GUARD_REPO: (await guardFixture()).dir },
+        timeout: 30000,
+      },
+    ).then(
+      () => assert.fail("malformed exception must refuse"),
+      (error: unknown) =>
+        z.object({ code: z.literal(1), stdout: z.string(), stderr: z.string() }).parse(error),
+    );
+    assert.equal(child.stdout, "");
+    assert.deepEqual(JSON.parse(child.stderr), {
+      event: "erasure_cb_pass_failed",
+      code: "BOUNDARY_DATA_INVALID",
+    });
+    assert.equal((child.stdout + child.stderr).includes(reviewer), false);
+    assert.equal((child.stdout + child.stderr).includes(request), false);
+    console.log(
+      JSON.stringify({
+        event: "reviewed_exception_malformed_cli",
+        exit: child.code,
+        stdout: child.stdout,
+        stderr: child.stderr,
+      }),
     );
   }));
 

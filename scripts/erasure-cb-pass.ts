@@ -592,7 +592,8 @@ export async function runCli(
     refuse("CREATION_EXCEPTION_CHANGED");
   if (
     sealed &&
-    ((sealed.creationExceptionSha256 !== undefined &&
+    (((sealed.creationExceptionSha256 !== undefined ||
+      sealed.reviewedBlockerExceptions.length > 0) &&
       sealed.creationExceptionSha256 !== creationExceptionSha256) ||
       sha(sealed.reviewedBlockerExceptions) !== sha(reviewedBlockerExceptions))
   )
