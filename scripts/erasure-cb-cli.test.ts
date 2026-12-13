@@ -4364,6 +4364,118 @@ void test("CLI direct-request exception cannot hide a fresh return during locked
     );
   }));
 
+void test("CLI direct-request exception in an unfiltered full batch changes only its reviewed subject", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "INSERT INTO egghead_User(id,email,createdAt) VALUES ('second','second@example.invalid','2019-07-02 00:00:00'),('returner','clean@example.invalid','2018-06-03 00:00:00')",
+    );
+    await sequence(["second@example.invalid", "clean@example.invalid"], async (email) => {
+      await f.db.execute(
+        "INSERT INTO egghead_ErasureSuppression(hmac,source,createdAt) VALUES (?,'fixture','2023-01-01 00:00:00')",
+        [await suppressionHmac(email, key)],
+      );
+    });
+    await f.db.execute(
+      "INSERT INTO egghead_Account(userId,type,provider,providerAccountId) VALUES ('target','oauth','github','synthetic-target'),('second','oauth','github','synthetic-second'),('returner','oauth','github','synthetic-returner')",
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_Session(sessionToken,userId,expires) VALUES ('synthetic-return-session','returner','2030-01-01 00:00:00')",
+    );
+    await refreshEvidence(f);
+    assert.equal(
+      f.args.some((arg) => arg.startsWith("--subject")),
+      false,
+    );
+    const baselinePath = path.join(f.dir, "full-unreviewed.json");
+    assert.equal(
+      await runCli([...f.args, "--out", baselinePath], f.env, { http: emptyHttp, emit: f.emit }),
+      3,
+    );
+    const before = await receiptData(baselinePath);
+    assert.equal(before.targets.length, 3);
+    assert.equal(before.blockerCounts["OAUTH_ACCOUNT_CREATION_UNKNOWN"], 3);
+    const entry = {
+      subject: keyed("target", key).slice(0, 16),
+      code: "OAUTH_ACCOUNT_CREATION_UNKNOWN",
+      reason: "direct_request",
+      requestedAt: "2023-01-02T00:00:00.001Z",
+      reviewer: "fixture-reviewer",
+    };
+    const file = path.join(f.dir, "full-reviewed.json");
+    const bytes = JSON.stringify({
+      version: 1,
+      approval: "fixture-review",
+      subjects: [],
+      entries: [entry],
+    });
+    await writeFile(file, bytes);
+    f.args.push("--creation-exceptions", file, "--creation-exceptions-sha", sha(bytes));
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
+      0,
+    );
+    const after = await receiptData(f.out);
+    assert.equal(after.targets.length, 3);
+    assert.equal(after.expectedDeleteCount, 1);
+    assert.equal(after.blockerCounts[entry.code], 2);
+    assert.deepEqual(after.groups, {
+      returned: 1,
+      paid: 0,
+      delete: 1,
+      "erasure-time-unknown": 0,
+      "held: unresolved coverage": 1,
+      "charged after erasure": 0,
+    });
+    const originalTarget = before.targets.find((target) => target.subject === entry.subject);
+    const reviewedTarget = after.targets.find((target) => target.subject === entry.subject);
+    assert.ok(originalTarget && reviewedTarget);
+    assert.equal(originalTarget.group, "held: unresolved coverage");
+    assert.equal(reviewedTarget.group, "delete");
+    assert.deepEqual(
+      reviewedTarget.blockers,
+      originalTarget.blockers.filter((code) => code !== entry.code),
+    );
+    for (const id of ["second", "returner"]) {
+      const subject = keyed(id, key).slice(0, 16);
+      const original = before.targets.find((target) => target.subject === subject);
+      const current = after.targets.find((target) => target.subject === subject);
+      assert.ok(original && current);
+      assert.deepEqual(current, original);
+      assert.ok(current.blockers.includes(entry.code));
+      assert.equal(current.group, id === "second" ? "held: unresolved coverage" : "returned");
+    }
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+      0,
+    );
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_Account WHERE userId='target'"))[0]?.[
+        "n"
+      ],
+      0,
+    );
+    await sequence(["second", "returner"], async (id) => {
+      assert.equal(
+        (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id=?", [id]))[0]?.["n"],
+        1,
+      );
+      assert.equal(
+        (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_Account WHERE userId=?", [id]))[0]?.[
+          "n"
+        ],
+        1,
+      );
+    });
+    assert.equal(
+      (
+        await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_Session WHERE userId='returner'")
+      )[0]?.["n"],
+      1,
+    );
+  }));
+
 void test("CLI dates_refused has no plan; reviewed creation exceptions must cover every clustered subject", async () =>
   fixture(async (f) => {
     await f.db.execute(
