@@ -259,6 +259,61 @@ void test("sentinel core default declarations are not named guard exports", asyn
     false,
   );
 });
+void test("sentinel core ambient function has no runtime named export", async () => {
+  const repo = await changedGuardFixture({
+    "packages/core/src/erasure-sentinel.ts": "export declare function sentinelCheck(): void;",
+    "apps/web/src/subscriptions/checkout-customer.ts":
+      "import { sentinelCheck } from '@egghead/core/erasure-sentinel'; sentinelCheck();",
+  });
+  await assert.rejects(verifySentinelGuard(repo.sha, repo.dir), /SENTINEL_GUARD_IMPORT_MISSING/);
+});
+void test("sentinel core runtime named export allowlist excludes non-runtime and indirect forms", () => {
+  const consumer =
+    "import { sentinelCheck } from '@egghead/core/erasure-sentinel'; sentinelCheck();";
+  for (const moduleText of [
+    "export declare function sentinelCheck(): void;",
+    "export function sentinelCheck(): void;",
+    "export default function sentinelCheck() {}",
+    "function sentinelCheck() {} export { sentinelCheck };",
+    "export { sentinelCheck } from 'other';",
+    "export * from 'other';",
+    "export * as sentinelCheck from 'other';",
+    "function sentinelCheck() {} export = sentinelCheck;",
+    "export namespace sentinelCheck { export function guard() {} }",
+    "declare module 'nested' { export function sentinelCheck() {} }",
+    "export import sentinelCheck = require('other');",
+    "export type sentinelCheck = () => void;",
+    "export interface sentinelCheck {}",
+    "export type { sentinelCheck } from 'other';",
+    "export function* sentinelCheck() {}",
+    "export async function* sentinelCheck() {}",
+    "export class sentinelCheck { guard() {} }",
+    "export class Other { sentinelCheck() {} }",
+    "export declare const sentinelCheck: () => void;",
+    "export declare const sentinelCheck = () => {};",
+    "export declare let sentinelCheck = function() {};",
+    "export var sentinelCheck = () => {};",
+    "export const sentinelCheck = function*() {};",
+    "export let sentinelCheck = async function*() {};",
+    "export const sentinelCheck = { guard() {} };",
+    "export const sentinelCheck = other;",
+    "const sentinelCheck = () => {};",
+    "export default () => {};",
+  ])
+    assert.equal(guardValueCalled(consumer, "", moduleText), false, moduleText);
+  for (const moduleText of [
+    "export function sentinelCheck() {}",
+    "export async function sentinelCheck() {}",
+    "export function sentinelCheck(): void; export function sentinelCheck() {}",
+    "export const sentinelCheck = () => {};",
+    "export let sentinelCheck = () => {};",
+    "export const sentinelCheck = function() {};",
+    "export let sentinelCheck = function named() {};",
+    "export const sentinelCheck = async () => {};",
+    "export let sentinelCheck = async function() {};",
+  ])
+    assert.equal(guardValueCalled(consumer, "", moduleText), true, moduleText);
+});
 void test("sentinel core empty pinned module refuses with files missing", async () => {
   const repo = await changedGuardFixture({ "packages/core/src/erasure-sentinel.ts": "" });
   await assert.rejects(verifySentinelGuard(repo.sha, repo.dir), /SENTINEL_GUARD_FILES_MISSING/);
