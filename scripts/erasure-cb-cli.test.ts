@@ -3712,6 +3712,92 @@ void test("dry connection is session read-only even with fixture writer grants; 
       await writer.end();
     }
   }));
+
+for (const failure of ["timeout", "503", "pagination"] as const)
+  void test(`guest ledger dry receipt preserves ${failure} cause and reports unchecked unattributed counts as null`, async () =>
+    fixture(async (f) => {
+      await addCleanSubject(f);
+      await refreshEvidence(f);
+      const cursors: string[] = [],
+        waits: number[] = [];
+      const guestFailureHttp: typeof fetch = async (raw, init) => {
+        const url = new URL(raw instanceof Request ? raw.url : raw);
+        if (url.pathname !== "/v1/charges" || url.searchParams.has("customer"))
+          return f.http(raw, init);
+        const cursor = url.searchParams.get("starting_after") ?? "";
+        cursors.push(cursor);
+        if (!cursor)
+          return Response.json({
+            data: [
+              {
+                id: "ch_partial",
+                customer: null,
+                created: Math.floor(Date.now() / 1000),
+                paid: true,
+                refunded: false,
+              },
+            ],
+            has_more: true,
+          });
+        if (failure === "timeout") throw new DOMException("private fixture detail", "TimeoutError");
+        if (failure === "503") return new Response("private body", { status: 503 });
+        return Response.json({ data: [], has_more: true });
+      };
+      await runCli([...f.args, "--out", f.out], f.env, {
+        http: guestFailureHttp,
+        emit: f.emit,
+        wait: async (ms) => {
+          waits.push(ms);
+        },
+      });
+      const audit = z
+        .object({
+          unattributedPaidGuestCharges: z.null(),
+          guestFullScans: z.number(),
+          guestDeltaScans: z.number(),
+          guestMaxPageMs: z.number(),
+          guestFullScanMs: z.number(),
+          guestCursorSeconds: z.null(),
+          guestFailure: z.object({
+            code: z.enum(["timeout", "http", "pagination_invalid"]),
+            status: z.number().optional(),
+            pagesRead: z.number(),
+            elapsedMs: z.number(),
+            failingPageMs: z.number(),
+          }),
+        })
+        .parse(JSON.parse(await readFile(f.out, "utf8")));
+      assert.equal(audit.unattributedPaidGuestCharges, null);
+      assert.equal(audit.guestFullScans, 1);
+      assert.equal(audit.guestDeltaScans, 0);
+      assert.equal(
+        audit.guestFailure.code,
+        failure === "503" ? "http" : failure === "timeout" ? "timeout" : "pagination_invalid",
+      );
+      assert.equal(audit.guestFailure.status, failure === "503" ? 503 : undefined);
+      assert.equal(audit.guestFailure.pagesRead, 1);
+      assert.ok(audit.guestFailure.elapsedMs >= audit.guestFailure.failingPageMs);
+      assert.ok(audit.guestMaxPageMs >= audit.guestFailure.failingPageMs);
+      assert.ok(audit.guestFullScanMs >= audit.guestFailure.elapsedMs);
+      assert.deepEqual(
+        cursors,
+        failure === "pagination"
+          ? ["", "ch_partial"]
+          : ["", "ch_partial", "ch_partial", "ch_partial", "ch_partial"],
+      );
+      assert.deepEqual(waits, failure === "pagination" ? [] : [250, 500, 1000]);
+      const receipt = await receiptData(f.out);
+      assert.equal(receipt.expectedDeleteCount, 0);
+      assert.equal(receipt.targets.length, 2);
+      assert.ok(
+        receipt.targets.every(
+          (target) =>
+            target.group !== "delete" && target.blockers.includes("GUEST_CHARGES_UNCHECKED"),
+        ),
+      );
+      assert.doesNotMatch(JSON.stringify(audit), /private|ch_partial|example.invalid/);
+    }));
+
 void test("unattributed paid guests are a global receipt count, never universal holds or repeated history scans", async () =>
   fixture(async (f) => {
     await f.db.execute(

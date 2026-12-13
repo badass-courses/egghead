@@ -14,7 +14,12 @@ import { sequence } from "./erasure-cb-sequence";
 import { fixtureStatements } from "./fixtures/erasure-cb/schema";
 import { connect } from "./erasure-cb-store";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
-import { readStripe, createGuestLedger, type BillingIdentity } from "./erasure-cb-stripe";
+import {
+  readStripe,
+  createGuestLedger,
+  guestLedgerDiagnostics,
+  type BillingIdentity,
+} from "./erasure-cb-stripe";
 import { openPlan, sealPlan } from "./erasure-cb-pass";
 import {
   sha,
@@ -923,3 +928,327 @@ for (const created of [100, 350])
         if (newSubscription)
           assert.equal(candidate.blockers.includes("PURCHASE_ORIGIN_UNRESOLVED"), false);
       });
+
+function guestRetryCharge(id: string) {
+  return {
+    id,
+    customer: null,
+    created: 400,
+    paid: true,
+    refunded: false,
+    billing_details: { email: "erase@example.invalid" },
+    invoice: null,
+  };
+}
+
+void test("guest page transient retry keeps the later cursor and attributes each charge once", async () => {
+  const target = await identity();
+  target.customerIds = [];
+  const ledger = createGuestLedger();
+  const cursors: string[] = [];
+  const waits: number[] = [];
+  const result = await readStripe({
+    key: "synthetic",
+    hmacKey: key,
+    identities: [target],
+    asOf: 500000,
+    guestLedger: ledger,
+    onFault: () => {},
+    wait: async (ms) => {
+      waits.push(ms);
+    },
+    http: async (raw) => {
+      const url = new URL(raw instanceof Request ? raw.url : raw);
+      if (url.pathname !== "/v1/charges") return Response.json({ data: [], has_more: false });
+      const cursor = url.searchParams.get("starting_after") ?? "";
+      cursors.push(cursor);
+      if (!cursor) return Response.json({ data: [guestRetryCharge("ch_first")], has_more: true });
+      if (cursors.length === 2) throw new DOMException("private fixture detail", "TimeoutError");
+      return Response.json({
+        data: [guestRetryCharge("ch_first"), guestRetryCharge("ch_second")],
+        has_more: false,
+      });
+    },
+  });
+  assert.equal(ledger.state.kind, "ready");
+  assert.deepEqual(cursors, ["", "ch_first", "ch_first"]);
+  assert.deepEqual(waits, [250]);
+  assert.equal(ledger.matches.get(target.id)?.length, 2);
+  assert.equal(ledger.seen.size, 2);
+  assert.equal(result.get(target.id)?.coverageGaps?.includes("GUEST_CHARGES_UNCHECKED"), false);
+});
+
+const guestFailureCases = [
+  {
+    name: "timeout",
+    fail: () => {
+      throw new DOMException("private fixture detail", "TimeoutError");
+    },
+    expected: { code: "timeout" },
+    attempts: 4,
+  },
+  {
+    name: "abort",
+    fail: () => {
+      throw new DOMException("private fixture detail", "AbortError");
+    },
+    expected: { code: "timeout" },
+    attempts: 4,
+  },
+  {
+    name: "nested network reset",
+    fail: () => {
+      throw new TypeError("private fixture detail", {
+        cause: Object.assign(new Error("private socket detail"), { code: "ECONNRESET" }),
+      });
+    },
+    expected: { code: "network" },
+    attempts: 4,
+  },
+  {
+    name: "undici timeout",
+    fail: () => {
+      throw Object.assign(new Error("private fixture detail"), { code: "UND_ERR_HEADERS_TIMEOUT" });
+    },
+    expected: { code: "timeout" },
+    attempts: 4,
+  },
+  {
+    name: "503",
+    fail: () => new Response("private response body", { status: 503 }),
+    expected: { code: "http", status: 503 },
+    attempts: 4,
+  },
+  {
+    name: "599",
+    fail: () => new Response("private response body", { status: 599 }),
+    expected: { code: "http", status: 599 },
+    attempts: 4,
+  },
+  {
+    name: "400",
+    fail: () => new Response("private response body", { status: 400 }),
+    expected: { code: "http", status: 400 },
+    attempts: 1,
+  },
+  {
+    name: "pagination invalid",
+    fail: () => Response.json({ data: [], has_more: true }),
+    expected: { code: "pagination_invalid" },
+    attempts: 1,
+  },
+  {
+    name: "unknown TypeError",
+    fail: () => {
+      throw new TypeError("private fixture detail");
+    },
+    expected: { code: "other" },
+    attempts: 1,
+  },
+  {
+    name: "untrusted transport code",
+    fail: () => {
+      throw Object.assign(new Error("private fixture detail"), { code: "PRIVATE_CUSTOMER_VALUE" });
+    },
+    expected: { code: "other" },
+    attempts: 1,
+  },
+];
+for (const scenario of guestFailureCases)
+  void test(`guest page failure ${scenario.name} is bounded, private and fail-closed`, async () => {
+    const target = await identity();
+    target.customerIds = [];
+    const ledger = createGuestLedger();
+    const waits: number[] = [],
+      cursors: string[] = [];
+    const input = {
+      key: "synthetic",
+      hmacKey: key,
+      identities: [target],
+      asOf: 500000,
+      guestLedger: ledger,
+      onFault: () => {},
+      wait: async (ms: number) => {
+        waits.push(ms);
+      },
+      http: async (raw: Parameters<typeof fetch>[0]) => {
+        const url = new URL(raw instanceof Request ? raw.url : raw);
+        if (url.pathname !== "/v1/charges") return Response.json({ data: [], has_more: false });
+        cursors.push(url.searchParams.get("starting_after") ?? "");
+        return scenario.fail();
+      },
+    };
+    const evidence = await readStripe(input);
+    assert.equal(ledger.state.kind, "unavailable");
+    assert.equal(cursors.length, scenario.attempts);
+    assert.ok(cursors.every((cursor) => cursor === ""));
+    assert.deepEqual(waits, scenario.attempts === 4 ? [250, 500, 1000] : []);
+    const diagnostics = guestLedgerDiagnostics(ledger);
+    assert.equal(diagnostics.unattributedPaidGuestCharges, null);
+    assert.equal(diagnostics.guestCursorSeconds, null);
+    assert.equal(diagnostics.guestFullScans, 1);
+    assert.equal(diagnostics.guestDeltaScans, 0);
+    const failure = diagnostics.guestFailure;
+    assert.ok(failure);
+    const { pagesRead, elapsedMs, failingPageMs, ...cause } = failure;
+    assert.deepEqual(cause, scenario.expected);
+    assert.equal(pagesRead, 0);
+    assert.ok(elapsedMs >= failingPageMs && failingPageMs >= 0);
+    assert.ok(diagnostics.guestMaxPageMs >= failingPageMs);
+    assert.ok(diagnostics.guestFullScanMs >= elapsedMs);
+    assert.doesNotMatch(JSON.stringify(diagnostics), /private|CUSTOMER|socket|response body/);
+    assert.ok(evidence.get(target.id)?.coverageGaps?.includes("GUEST_CHARGES_UNCHECKED"));
+    await readStripe(input);
+    assert.equal(cursors.length, scenario.attempts, "unavailable never starts another guest scan");
+    assert.deepEqual(guestLedgerDiagnostics(ledger).guestFailure, failure);
+  });
+
+for (const status of [503, 599])
+  void test(`guest page ${status} mid-scan retries the same cursor without duplicate attribution`, async () => {
+    const target = await identity();
+    target.customerIds = [];
+    const ledger = createGuestLedger();
+    const cursors: string[] = [],
+      windows: string[] = [],
+      waits: number[] = [];
+    await readStripe({
+      key: "synthetic",
+      hmacKey: key,
+      identities: [target],
+      asOf: 500000,
+      guestLedger: ledger,
+      onFault: () => {},
+      wait: async (ms) => {
+        waits.push(ms);
+      },
+      http: async (raw) => {
+        const url = new URL(raw instanceof Request ? raw.url : raw);
+        if (url.pathname !== "/v1/charges") return Response.json({ data: [], has_more: false });
+        const cursor = url.searchParams.get("starting_after") ?? "";
+        cursors.push(cursor);
+        windows.push(url.searchParams.get("created[gte]") ?? "");
+        if (!cursor) return Response.json({ data: [guestRetryCharge("ch_first")], has_more: true });
+        if (cursors.length === 2) return new Response("", { status });
+        return Response.json({
+          data: [guestRetryCharge("ch_first"), guestRetryCharge("ch_second")],
+          has_more: false,
+        });
+      },
+    });
+    assert.equal(ledger.state.kind, "ready");
+    assert.deepEqual(cursors, ["", "ch_first", "ch_first"]);
+    assert.equal(new Set(windows).size, 1);
+    assert.deepEqual(waits, [250]);
+    assert.equal(ledger.matches.get(target.id)?.length, 2);
+    assert.equal(ledger.seen.size, 2);
+  });
+
+void test("guest page exhaustion after a consumed page keeps partial counts private and every identity blocked", async () => {
+  const target = await identity();
+  target.customerIds = [];
+  const other = { ...target, id: "other" };
+  const ledger = createGuestLedger();
+  const cursors: string[] = [];
+  const evidence = await readStripe({
+    key: "synthetic",
+    hmacKey: key,
+    identities: [target, other],
+    asOf: 500000,
+    guestLedger: ledger,
+    onFault: () => {},
+    wait: async () => {},
+    http: async (raw) => {
+      const url = new URL(raw instanceof Request ? raw.url : raw);
+      if (url.pathname !== "/v1/charges") return Response.json({ data: [], has_more: false });
+      const cursor = url.searchParams.get("starting_after") ?? "";
+      cursors.push(cursor);
+      if (!cursor)
+        return Response.json({
+          data: [
+            { id: "ch_unattributed", customer: null, created: 400, paid: true, refunded: false },
+          ],
+          has_more: true,
+        });
+      return new Response("", { status: 503 });
+    },
+  });
+  assert.deepEqual(cursors, [
+    "",
+    "ch_unattributed",
+    "ch_unattributed",
+    "ch_unattributed",
+    "ch_unattributed",
+  ]);
+  assert.equal(ledger.unattributedPaidCharges, 1);
+  const diagnostics = guestLedgerDiagnostics(ledger);
+  assert.equal(diagnostics.unattributedPaidGuestCharges, null);
+  assert.equal(diagnostics.guestFailure?.pagesRead, 1);
+  assert.equal(diagnostics.guestFailure?.code, "http");
+  for (const subject of [target, other])
+    assert.ok(evidence.get(subject.id)?.coverageGaps?.includes("GUEST_CHARGES_UNCHECKED"));
+});
+
+void test("guest delta failure preserves its cause and never certifies a prior unattributed count", async () => {
+  const target = await identity();
+  target.customerIds = [];
+  const ledger = createGuestLedger();
+  assert.equal(guestLedgerDiagnostics(ledger).unattributedPaidGuestCharges, null);
+  let calls = 0;
+  const windows: number[] = [];
+  const input = {
+    key: "synthetic",
+    hmacKey: key,
+    identities: [target],
+    asOf: 500000,
+    guestLedger: ledger,
+    onFault: () => {},
+    wait: async () => {},
+    http: async (raw: Parameters<typeof fetch>[0]) => {
+      const url = new URL(raw instanceof Request ? raw.url : raw);
+      if (url.pathname !== "/v1/charges") return Response.json({ data: [], has_more: false });
+      calls++;
+      windows.push(Number(url.searchParams.get("created[gte]")));
+      if (calls > 1)
+        throw Object.assign(new Error("private fixture detail"), { code: "ECONNRESET" });
+      return Response.json({
+        data: [{ id: "ch_unknown", customer: null, created: 400, paid: true, refunded: false }],
+        has_more: false,
+      });
+    },
+  };
+  await readStripe(input);
+  const ready = guestLedgerDiagnostics(ledger);
+  assert.equal(ready.unattributedPaidGuestCharges, 1);
+  await readStripe(input);
+  const failed = guestLedgerDiagnostics(ledger);
+  assert.equal(failed.guestFullScans, 1);
+  assert.equal(failed.guestDeltaScans, 1);
+  assert.equal(failed.guestFailure?.code, "network");
+  assert.equal(failed.unattributedPaidGuestCharges, null);
+  assert.deepEqual(windows.slice(1), Array(4).fill(ready.guestCursorSeconds));
+});
+
+for (const status of [401, 403, 429])
+  void test(`guest page ${status} retains existing run-level behavior`, async () => {
+    let calls = 0;
+    await assert.rejects(
+      readStripe({
+        key: "synthetic",
+        hmacKey: key,
+        identities: [await identity()],
+        asOf: 500000,
+        onFault: () => {},
+        wait: async () => {},
+        http: async () => {
+          calls++;
+          return new Response("", { status });
+        },
+      }),
+      new RegExp(
+        status === 429
+          ? "STRIPE_RATE_LIMIT_RETRIES_EXHAUSTED"
+          : `STRIPE_READ_FAILED_HTTP_${status}`,
+      ),
+    );
+    assert.equal(calls, status === 429 ? 5 : 1);
+  });

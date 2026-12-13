@@ -56,6 +56,7 @@ import {
 import {
   readStripe,
   createGuestLedger,
+  guestLedgerDiagnostics,
   isRunLevelStripeFailure,
   type BillingIdentity,
   type BillingFault,
@@ -1009,11 +1010,7 @@ export async function runCli(
       retainedWriterPolicies: Object.fromEntries(retainedWriterPolicies),
       stripeMs,
       discoveryMs: scannedMs,
-      guestFullScans: guestLedger.fullScans,
-      guestFullScanMs: guestLedger.fullScanMs,
-      guestCursorSeconds:
-        guestLedger.state.kind === "ready" ? guestLedger.state.cursorSeconds : null,
-      unattributedPaidGuestCharges: guestLedger.unattributedPaidCharges,
+      ...guestLedgerDiagnostics(guestLedger),
       readyForApply:
         baseReceipt.groups.delete > 0 && !baseReceipt.blockers.length && !dates.codes.length,
       branch: sourceProof.branch,
@@ -1580,11 +1577,7 @@ export async function runCli(
       await journal({
         event: "clean_readback",
         remainingDeleteUsers: 0,
-        guestFullScans: guestLedger.fullScans,
-        guestDeltaScans: guestLedger.deltaScans,
-        guestCursorSeconds:
-          guestLedger.state.kind === "ready" ? guestLedger.state.cursorSeconds : null,
-        unattributedPaidGuestCharges: guestLedger.unattributedPaidCharges,
+        ...guestLedgerDiagnostics(guestLedger),
         heldBillingChecked: heldStripe !== null,
         backupBranch: backup.branch,
         destroyAfter: new Date(Date.now() + 7 * 86400000).toISOString(),

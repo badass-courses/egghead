@@ -65,10 +65,60 @@ const chargePage = z.object({ data: z.array(chargeRecord), has_more: z.boolean()
 const liveStates = new Set(["active", "trialing", "past_due", "unpaid"]);
 
 type Charge = z.infer<typeof chargeRecord>;
-// Lifecycle sketch: initial --full--> ready(cursor); ready --delta--> ready(cursor);
-// either read failure --> unavailable (never certified empty or replayed as a full scan).
+type GuestFailureCause =
+  | { code: "timeout" | "network" | "pagination_invalid" | "other" }
+  | { code: "http"; status: number };
+export type GuestScanFailure = GuestFailureCause & {
+  pagesRead: number;
+  elapsedMs: number;
+  failingPageMs: number;
+};
+const guestTimeoutCodes = new Set([
+  "HTTP_READ_TIMEOUT",
+  "OPERATION_ABORTED",
+  "IO_ETIMEDOUT",
+  "IO_UND_ERR_CONNECT_TIMEOUT",
+  "IO_UND_ERR_HEADERS_TIMEOUT",
+  "IO_UND_ERR_BODY_TIMEOUT",
+]);
+const guestNetworkCodes = new Set([
+  "IO_ECONNRESET",
+  "IO_ECONNREFUSED",
+  "IO_EPIPE",
+  "IO_ENETUNREACH",
+  "IO_EHOSTUNREACH",
+  "IO_EAI_AGAIN",
+  "IO_ENOTFOUND",
+  "IO_UND_ERR_SOCKET",
+]);
+function guestFailureCause(error: unknown): GuestFailureCause {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4; depth++) {
+    const code = errorCode(current);
+    if (guestTimeoutCodes.has(code)) return { code: "timeout" };
+    if (guestNetworkCodes.has(code)) return { code: "network" };
+    if (code === "STRIPE_PAGINATION_INVALID") return { code: "pagination_invalid" };
+    const status = /^STRIPE_READ_FAILED_HTTP_([45]\d{2})$/.exec(code)?.[1];
+    if (status) return { code: "http", status: Number(status) };
+    if (current === null || typeof current !== "object" || !("cause" in current)) break;
+    current = current.cause;
+  }
+  return { code: "other" };
+}
+function transientGuestFailure(cause: GuestFailureCause): boolean {
+  return (
+    cause.code === "timeout" ||
+    cause.code === "network" ||
+    (cause.code === "http" && cause.status >= 500)
+  );
+}
+// initial --full--> ready(cursor); ready --delta--> ready(cursor).
+// Page retries keep the cursor; exhausted failure is terminal unavailable.
 export type GuestLedger = {
-  state: { kind: "initial" } | { kind: "ready"; cursorSeconds: number } | { kind: "unavailable" };
+  state:
+    | { kind: "initial" }
+    | { kind: "ready"; cursorSeconds: number }
+    | { kind: "unavailable"; failure: GuestScanFailure };
   owners: Map<string, Set<string>>;
   matches: Map<string, Charge[]>;
   knownCustomers: Map<string, Set<string>>;
@@ -93,6 +143,19 @@ export function createGuestLedger(): GuestLedger {
     fullScanMs: 0,
     maxPageMs: 0,
     customerReadMs: new Map(),
+  };
+}
+
+export function guestLedgerDiagnostics(ledger: GuestLedger) {
+  return {
+    guestFullScans: ledger.fullScans,
+    guestDeltaScans: ledger.deltaScans,
+    guestFullScanMs: ledger.fullScanMs,
+    guestMaxPageMs: ledger.maxPageMs,
+    guestCursorSeconds: ledger.state.kind === "ready" ? ledger.state.cursorSeconds : null,
+    guestFailure: ledger.state.kind === "unavailable" ? ledger.state.failure : null,
+    unattributedPaidGuestCharges:
+      ledger.state.kind === "ready" ? ledger.unattributedPaidCharges : null,
   };
 }
 
@@ -160,6 +223,30 @@ export async function readStripe(input: {
           );
     if (refresh) ledger.deltaScans++;
     else ledger.fullScans++;
+    let pagesRead = 0;
+    let pageStarted = start;
+    const guestPage = async (
+      params: URLSearchParams,
+      attempt = 0,
+    ): Promise<z.infer<typeof chargePage>> => {
+      pageStarted = performance.now();
+      let outcome:
+        | { kind: "page"; page: z.infer<typeof chargePage> }
+        | { kind: "failure"; error: unknown };
+      try {
+        outcome = { kind: "page", page: chargePage.parse(await get("charges", params)) };
+      } catch (error) {
+        outcome = { kind: "failure", error };
+      } finally {
+        ledger.maxPageMs = Math.max(ledger.maxPageMs, performance.now() - pageStarted);
+      }
+      if (outcome.kind === "page") return outcome.page;
+      if (attempt < 3 && transientGuestFailure(guestFailureCause(outcome.error))) {
+        await wait(250 * 2 ** attempt);
+        return guestPage(params, attempt + 1);
+      }
+      throw outcome.error;
+    };
     try {
       const pages = async (cursor: string): Promise<void> => {
         const params = new URLSearchParams({
@@ -168,9 +255,7 @@ export async function readStripe(input: {
           "expand[]": "data.invoice",
         });
         if (cursor) params.set("starting_after", cursor);
-        const began = performance.now(),
-          page = chargePage.parse(await get("charges", params));
-        ledger.maxPageMs = Math.max(ledger.maxPageMs, performance.now() - began);
+        const page = await guestPage(params);
         await sequence(page.data, async (charge) => {
           if (
             charge.created < since ||
@@ -197,7 +282,12 @@ export async function readStripe(input: {
         if (page.has_more) {
           const next = page.data.at(-1)?.id;
           if (!next || next === cursor) refuse("STRIPE_PAGINATION_INVALID");
+          pagesRead++;
+          ledger.maxPageMs = Math.max(ledger.maxPageMs, performance.now() - pageStarted);
           await pages(next);
+        } else {
+          pagesRead++;
+          ledger.maxPageMs = Math.max(ledger.maxPageMs, performance.now() - pageStarted);
         }
       };
       await pages("");
@@ -205,8 +295,16 @@ export async function readStripe(input: {
     } catch (error) {
       if (["BOUNDARY_DATA_INVALID", "JSON_INVALID"].includes(errorCode(error)))
         refuse("STRIPE_GUEST_SHAPE_INVALID");
-      if (isRunLevelStripeFailure(error)) throw error;
-      ledger.state = { kind: "unavailable" };
+      const cause = guestFailureCause(error);
+      // Guest GET-only 5xx exhaustion is incomplete coverage. Customer reads
+      // still use the unchanged run-level predicate and never enter this retry.
+      if (isRunLevelStripeFailure(error) && !transientGuestFailure(cause)) throw error;
+      const failingPageMs = performance.now() - pageStarted;
+      ledger.maxPageMs = Math.max(ledger.maxPageMs, failingPageMs);
+      ledger.state = {
+        kind: "unavailable",
+        failure: { ...cause, pagesRead, elapsedMs: performance.now() - start, failingPageMs },
+      };
     }
     if (!refresh) ledger.fullScanMs = performance.now() - start;
   }

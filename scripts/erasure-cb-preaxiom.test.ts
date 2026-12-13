@@ -4,7 +4,7 @@ import { publicReceipt, resolveHolds, mergePlans, type StripeEvidence } from "./
 import { temporalEvidence } from "./erasure-cb-evidence";
 import { preAxiomHold, preAxiomCoverageBlockers } from "./erasure-cb-preaxiom";
 import { fixture, planFixture, subscriptionStatusCases } from "./erasure-cb-preaxiom.fixtures";
-import { readStripe, createGuestLedger } from "./erasure-cb-stripe";
+import { readStripe, createGuestLedger, guestLedgerDiagnostics } from "./erasure-cb-stripe";
 import { sequence } from "./erasure-cb-sequence";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 const key = "synthetic-pre-axiom-key";
@@ -247,6 +247,7 @@ void test("preaxiom r4 Stripe failures survive later successful GETs and refresh
         guestLedger = createGuestLedger();
       let guestReads = 0,
         successfulReads = 0;
+      const waits: number[] = [];
       const http: typeof fetch = async (raw, init) => {
         assert.equal(init?.method, "GET");
         const url = new URL(raw instanceof Request ? raw.url : raw);
@@ -265,14 +266,24 @@ void test("preaxiom r4 Stripe failures survive later successful GETs and refresh
         onFault: () => {},
         guestLedger,
         http,
+        wait: async (ms: number) => {
+          waits.push(ms);
+        },
       };
       const first = await readStripe(input),
         before = successfulReads;
       assert.ok(first.get("synthetic")?.coverageGaps?.includes("GUEST_CHARGES_UNCHECKED"));
       const refreshed = await readStripe(input);
       assert.ok(successfulReads > before);
-      assert.equal(guestReads, 1);
+      assert.equal(guestReads, 4, "four bounded attempts, never a scan restart on refresh");
+      assert.deepEqual(waits, [250, 500, 1000]);
       assert.equal(guestLedger.state.kind, "unavailable");
+      const diagnostics = guestLedgerDiagnostics(guestLedger);
+      assert.equal(diagnostics.guestFailure?.code, "timeout");
+      assert.equal(diagnostics.guestFailure?.pagesRead, 0);
+      assert.equal(diagnostics.unattributedPaidGuestCharges, null);
+      assert.equal(diagnostics.guestFullScans, 1);
+      assert.equal(diagnostics.guestDeltaScans, 0);
       assert.ok(
         [...refreshed.values()].every((value) =>
           value.coverageGaps?.includes("GUEST_CHARGES_UNCHECKED"),
