@@ -4,9 +4,8 @@ import { auth } from '@/server/auth'
 
 /**
  * Closes the builder's pages and API routes to anyone without a contributor or
- * admin session; see `src/server/access-policy.ts` for the exemptions. It can't
- * fully gate server actions (Next dispatches them by id, not path), so it only
- * narrows them; each action and route handler checks its caller itself.
+ * admin session. Only editors can submit page actions. The public route
+ * handlers listed in `src/server/access-policy.ts` check their own callers.
  */
 export const proxy = auth((req) => {
 	const { pathname } = req.nextUrl
@@ -23,7 +22,8 @@ export const proxy = auth((req) => {
 		roles,
 		hasBearer: /^Bearer\s+\S+/i.test(req.headers.get('authorization') ?? ''),
 		preflight: req.method === 'OPTIONS',
-		serverAction: Boolean(req.headers.get('next-action')),
+		serverAction: req.headers.has('next-action'),
+		post: req.method === 'POST',
 	})
 
 	if (access === 'allow') return NextResponse.next()
