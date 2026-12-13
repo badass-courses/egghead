@@ -98,7 +98,8 @@ jobs:
 
   access-delta:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # Access delta, erasure native and auth wiring run serially (about 14-15 minutes); 15 cut off the last step.
+    timeout-minutes: 25
     services:
       mysql:
         # The version the suite is run against locally.
