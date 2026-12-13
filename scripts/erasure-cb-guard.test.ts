@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { readFile, writeFile, mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -58,7 +58,12 @@ void test("sentinel core exports recognize the real handler and preserve the oth
     SENTINEL_GUARD_FILES.consumers.filter((file) => !file.endsWith("/handler.ts")),
     async (file) => {
       assert.equal(
-        guardValueCalled(await readFile(new URL(`../${file}`, import.meta.url), "utf8"), web, core),
+        guardValueCalled(
+          await readFile(new URL(`../${file}`, import.meta.url), "utf8"),
+          web,
+          core,
+          file,
+        ),
         true,
         file,
       );
@@ -69,7 +74,7 @@ void test("sentinel core exports recognize the real handler and preserve the oth
     "utf8",
   );
   assert.equal(
-    guardValueCalled(handler, web, core),
+    guardValueCalled(handler, web, core, "apps/web/src/subscriptions/grants/handler.ts"),
     true,
     "actual grant handler core import and call",
   );
@@ -113,4 +118,126 @@ void test("sentinel core aliases require calls and type-only or wrong-module imp
     "import {assertCheckoutNotErasureSentinel} from '@egghead/core/erasure-sentinel'; assertCheckoutNotErasureSentinel();",
   ])
     assert.equal(guardValueCalled(content, web, core), false, content);
+});
+
+async function changedGuardFixture(changes: Readonly<Record<string, string | null>>) {
+  const repo = await createGuardFixture();
+  const git = async (args: string[]) =>
+    (await promisify(execFile)("git", args, { cwd: repo.dir })).stdout.trim();
+  const commit = async (message: string) =>
+    git([
+      "-c",
+      "user.name=shitratgit[bot]",
+      "-c",
+      "user.email=286405550+shitratgit[bot]@users.noreply.github.com",
+      "commit",
+      "-m",
+      message,
+    ]);
+  // Track core first so removing it is a real missing-file revision on old and new fixtures.
+  const corePath = "packages/core/src/erasure-sentinel.ts";
+  await mkdir(path.dirname(path.join(repo.dir, corePath)), { recursive: true });
+  await writeFile(path.join(repo.dir, corePath), await realCore());
+  await git(["add", "--", corePath]);
+  await commit("test tracked core module");
+  await sequence(Object.entries(changes), async ([file, content]) => {
+    const target = path.join(repo.dir, file);
+    if (content === null) await rm(target);
+    else {
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, content);
+    }
+  });
+  await git(["add", "--", ...Object.keys(changes)]);
+  await commit("test sentinel module boundary");
+  return { dir: repo.dir, sha: await git(["rev-parse", "HEAD"]) };
+}
+void test("sentinel core rejects a same-named export from another relative module", async () => {
+  const repo = await changedGuardFixture({
+    [SENTINEL_GUARD_FILES.module]: await realWeb(),
+    "apps/web/src/subscriptions/other/erasure-sentinel.ts":
+      "export function assertCheckoutNotErasureSentinel() { return false; }",
+    "apps/web/src/subscriptions/checkout-customer.ts":
+      "import { assertCheckoutNotErasureSentinel } from './other/erasure-sentinel'; assertCheckoutNotErasureSentinel();",
+  });
+  await assert.rejects(verifySentinelGuard(repo.sha, repo.dir), /SENTINEL_GUARD_IMPORT_MISSING/);
+});
+void test("sentinel core resolves valid relative imports against each consumer directory", async () => {
+  const web = await realWeb();
+  const core = await realCore();
+  assert.equal(
+    guardValueCalled(
+      "import { assertCheckoutNotErasureSentinel } from './nested/../erasure-sentinel'; assertCheckoutNotErasureSentinel();",
+      web,
+      core,
+      "apps/web/src/subscriptions/checkout-customer.ts",
+    ),
+    true,
+  );
+  assert.equal(
+    guardValueCalled(
+      "import { assertCheckoutNotErasureSentinel } from '../subscriptions/erasure-sentinel'; assertCheckoutNotErasureSentinel();",
+      web,
+      core,
+      "apps/web/src/workshops/checkout.ts",
+    ),
+    true,
+  );
+});
+void test("sentinel core cannot import the builtin when its pinned module does not export it", async () => {
+  const repo = await changedGuardFixture({
+    "packages/core/src/erasure-sentinel.ts":
+      "export function unrelatedSentinelExport() { return false; }",
+  });
+  await assert.rejects(verifySentinelGuard(repo.sha, repo.dir), /SENTINEL_GUARD_IMPORT_MISSING/);
+});
+void test("sentinel core missing pinned module refuses with files missing", async () => {
+  const repo = await changedGuardFixture({ "packages/core/src/erasure-sentinel.ts": null });
+  await assert.rejects(verifySentinelGuard(repo.sha, repo.dir), /SENTINEL_GUARD_FILES_MISSING/);
+});
+void test("sentinel core shadowing block local refuses instead of calling the guard", async () => {
+  const repo = await realSentinelGuardFixture(
+    "import { erasureSentinelSupportFault as park } from '@egghead/core/erasure-sentinel'; { const park = () => {}; park(); }",
+  );
+  await assert.rejects(verifySentinelGuard(repo.sha, repo.dir), /SENTINEL_GUARD_CALL_MISSING/);
+});
+void test("sentinel core shadowing parameter refuses instead of calling the guard", async () => {
+  const repo = await realSentinelGuardFixture(
+    "import { erasureSentinelSupportFault as park } from '@egghead/core/erasure-sentinel'; function wrapper(park: () => void) { park(); }",
+  );
+  await assert.rejects(verifySentinelGuard(repo.sha, repo.dir), /SENTINEL_GUARD_CALL_MISSING/);
+});
+void test("sentinel core competing binding forms conservatively invalidate the imported local", async () => {
+  const web = await realWeb();
+  const core = await realCore();
+  const imported =
+    "import { erasureSentinelSupportFault as park } from '@egghead/core/erasure-sentinel';";
+  for (const body of [
+    "{ let park; park(); }",
+    "{ function park() {} park(); }",
+    "{ class park {} park(); }",
+    "function wrapper({park}: {park: () => void}) { park(); }",
+    "function wrapper([park]: (() => void)[]) { park(); }",
+    "try {} catch (park) { park(); }",
+    "const {other: park} = {}; park();",
+    "const [park] = []; park();",
+    "import {unrelated as park} from 'unrelated'; park();",
+    "import park from 'unrelated'; park();",
+    "import * as park from 'unrelated'; park();",
+    "import park = require('unrelated'); park();",
+    "const expression = function park() {}; park();",
+    "const expression = class park {}; park();",
+    "enum park { value } park();",
+    "namespace park {} park();",
+  ])
+    assert.equal(guardValueCalled(imported + body, web, core), false, body);
+  // An unrelated binding name must not cause a false refusal.
+  assert.equal(
+    guardValueCalled(imported + "{ const other = () => {}; other(); } park();", web, core),
+    true,
+  );
+});
+void test("sentinel core empty pinned module refuses with files missing", async () => {
+  const repo = await changedGuardFixture({ "packages/core/src/erasure-sentinel.ts": "" });
+  await assert.rejects(verifySentinelGuard(repo.sha, repo.dir), /SENTINEL_GUARD_FILES_MISSING/);
 });

@@ -5477,6 +5477,7 @@ void test("sentinel SHA gate requires origin/main ancestry and all guard content
 
 void test("round9 guard requires value imports and real calls, not comments, re-exports or type imports", () => {
   const from = "'@egghead/core/erasure-sentinel'";
+  const core = "export function isErasureSentinelUser() { return false; }";
   for (const content of [
     `import type {isErasureSentinelUser} from ${from}; isErasureSentinelUser("x");`,
     `import {type isErasureSentinelUser} from ${from}; isErasureSentinelUser("x");`,
@@ -5484,9 +5485,9 @@ void test("round9 guard requires value imports and real calls, not comments, re-
     `// import {isErasureSentinelUser} from ${from};\n // isErasureSentinelUser("x");`,
     `import {isErasureSentinelUser} from ${from}; export const unused=true;`,
   ])
-    assert.equal(guardValueCalled(content, ""), false, content);
+    assert.equal(guardValueCalled(content, "", core), false, content);
   assert.equal(
-    guardValueCalled(`import {isErasureSentinelUser as check} from ${from}; check("x");`, ""),
+    guardValueCalled(`import {isErasureSentinelUser as check} from ${from}; check("x");`, "", core),
     true,
   );
   assert.equal(

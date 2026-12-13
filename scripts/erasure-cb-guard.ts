@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import path from "node:path";
 import ts from "typescript";
 import { sequence } from "./erasure-cb-sequence";
 import { refuse } from "./erasure-cb-evidence";
@@ -17,7 +18,7 @@ export const SENTINEL_GUARD_FILES = {
 };
 function guardExports(moduleContent: string) {
   const guardModule = ts.createSourceFile("guard.ts", moduleContent, ts.ScriptTarget.Latest, true);
-  const exports = new Set(["isErasureSentinelUser"]);
+  const exports = new Set<string>();
   for (const node of guardModule.statements)
     if (
       ts.isFunctionDeclaration(node) &&
@@ -42,18 +43,26 @@ function guardExports(moduleContent: string) {
           exports.add(declaration.name.text);
   return exports;
 }
-function guardValueEvidence(content: string, moduleContent: string, coreModuleContent: string) {
-  const source = ts.createSourceFile("consumer.ts", content, ts.ScriptTarget.Latest, true);
+function guardValueEvidence(
+  content: string,
+  moduleContent: string,
+  coreModuleContent: string,
+  file: string,
+) {
+  const source = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true);
   const coreExports = guardExports(coreModuleContent);
   const webExports = guardExports(moduleContent);
   const locals = new Set<string>();
+  const guardImports = new Set<ts.ImportSpecifier>();
   for (const node of source.statements) {
     if (!ts.isImportDeclaration(node) || !ts.isStringLiteral(node.moduleSpecifier)) continue;
     const moduleSpecifier = node.moduleSpecifier.text;
     const exports =
       moduleSpecifier === "@egghead/core/erasure-sentinel"
         ? coreExports
-        : /^\.\.?\/(?:.*\/)?erasure-sentinel$/.test(moduleSpecifier)
+        : moduleSpecifier.startsWith(".") &&
+            path.posix.normalize(path.posix.join(path.posix.dirname(file), moduleSpecifier)) ===
+              SENTINEL_GUARD_FILES.module.slice(0, -3)
           ? webExports
           : undefined;
     if (!exports) continue;
@@ -66,9 +75,45 @@ function guardValueEvidence(content: string, moduleContent: string, coreModuleCo
     )
       continue;
     for (const specifier of clause.namedBindings.elements)
-      if (!specifier.isTypeOnly && exports.has((specifier.propertyName ?? specifier.name).text))
+      if (!specifier.isTypeOnly && exports.has((specifier.propertyName ?? specifier.name).text)) {
         locals.add(specifier.name.text);
+        guardImports.add(specifier);
+      }
   }
+  const imported = locals.size > 0;
+  const excludeBinding = (name: ts.BindingName) => {
+    if (ts.isIdentifier(name)) locals.delete(name.text);
+    else
+      for (const element of name.elements)
+        if (ts.isBindingElement(element)) excludeBinding(element.name);
+  };
+  // Conservatively reject a local with any competing binding anywhere in the file.
+  // Even an unrelated nested scope cannot stand in for calling the imported guard.
+  const bindings = (node: ts.Node) => {
+    if (ts.isImportSpecifier(node)) {
+      if (!guardImports.has(node)) excludeBinding(node.name);
+    } else if (
+      ts.isVariableDeclaration(node) ||
+      ts.isParameter(node) ||
+      ts.isBindingElement(node)
+    ) {
+      excludeBinding(node.name);
+    } else if (
+      ts.isFunctionDeclaration(node) ||
+      ts.isFunctionExpression(node) ||
+      ts.isClassDeclaration(node) ||
+      ts.isClassExpression(node) ||
+      ts.isEnumDeclaration(node) ||
+      ts.isModuleDeclaration(node) ||
+      ts.isImportEqualsDeclaration(node) ||
+      ts.isNamespaceImport(node) ||
+      ts.isImportClause(node)
+    ) {
+      if (node.name && ts.isIdentifier(node.name)) excludeBinding(node.name);
+    }
+    ts.forEachChild(node, bindings);
+  };
+  bindings(source);
   let called = false;
   const visit = (node: ts.Node) => {
     if (
@@ -80,10 +125,15 @@ function guardValueEvidence(content: string, moduleContent: string, coreModuleCo
     ts.forEachChild(node, visit);
   };
   visit(source);
-  return { imported: locals.size > 0, called };
+  return { imported, called };
 }
-export function guardValueCalled(content: string, moduleContent: string, coreModuleContent = "") {
-  const evidence = guardValueEvidence(content, moduleContent, coreModuleContent);
+export function guardValueCalled(
+  content: string,
+  moduleContent: string,
+  coreModuleContent = "",
+  file = SENTINEL_GUARD_FILES.module,
+) {
+  const evidence = guardValueEvidence(content, moduleContent, coreModuleContent, file);
   return evidence.imported && evidence.called;
 }
 export async function verifySentinelGuard(sha: string | undefined, cwd = process.cwd()) {
@@ -121,7 +171,7 @@ export async function verifySentinelGuard(sha: string | undefined, cwd = process
     refuse("SENTINEL_GUARD_FILES_MISSING");
   await sequence(SENTINEL_GUARD_FILES.consumers, async (file) => {
     const content = await git(["show", `${sha}:${file}`], "SENTINEL_GUARD_FILES_MISSING");
-    const evidence = guardValueEvidence(content, moduleContent, coreModuleContent);
+    const evidence = guardValueEvidence(content, moduleContent, coreModuleContent, file);
     if (!evidence.imported) refuse("SENTINEL_GUARD_IMPORT_MISSING");
     if (!evidence.called) refuse("SENTINEL_GUARD_CALL_MISSING");
   });
