@@ -755,6 +755,71 @@ it.each([
   assertPrivateLogs();
 });
 
+it.each(["token", "email"])(
+  "callback follows core's last repeated %s value without losing a valid link",
+  async (parameter) => {
+    await signIn(MEMBER);
+    const complete = new URL(capturedLink());
+    const value = complete.searchParams.get(parameter);
+    if (!value) throw new Error("Expected complete synthetic callback");
+    const invalid = await request(
+      `callback/postmark?email=${encodeURIComponent(MEMBER)}&token=invalid`,
+    );
+    const emptyLast = new URL(complete);
+    emptyLast.searchParams.append(parameter, "");
+    const sqlBeforeMalformed = fixture.sql.length;
+    const refused = await request(emptyLast.toString());
+    expect(refused.status).toBe(invalid.status);
+    expect(refused.headers.get("location")).toBe(invalid.headers.get("location"));
+    expect(fixture.sql.length - sqlBeforeMalformed).toBe(0);
+    expect(fixture.sessions.size).toBe(0);
+    expect(fixture.tokens.size).toBe(2);
+
+    const emptyFirst = new URL(complete);
+    emptyFirst.searchParams.delete(parameter);
+    emptyFirst.searchParams.append(parameter, "");
+    emptyFirst.searchParams.append(parameter, value);
+    await request(emptyFirst.toString());
+    expect(fixture.sessions.size).toBe(1);
+    expect(fixture.tokens.size).toBe(0);
+    assertPrivateLogs();
+  },
+);
+
+it.each(["", "1"])(
+  "GET malformed callback matches core redirect JSON when the return-redirect header is %j",
+  async (value) => {
+    const headers = { "X-Auth-Return-Redirect": value };
+    const invalid = await request(
+      `callback/postmark?email=${encodeURIComponent(MEMBER)}&token=invalid`,
+      { headers },
+    );
+    const body = await invalid.text();
+    expect(invalid.status).toBe(200);
+    expect(invalid.headers.get("location")).toBeNull();
+    expect(body).toBe(JSON.stringify({ url: `${BASE}/login?error=Verification` }));
+    const sqlBeforeMalformed = fixture.sql.length;
+    await [
+      `callback/postmark?email=${encodeURIComponent(MEMBER)}`,
+      `callback/postmark?email=${encodeURIComponent(MEMBER)}&token=`,
+      "callback/postmark?token=invalid",
+      "callback/postmark?token=invalid&token=",
+    ].reduce(async (previous, path) => {
+      await previous;
+      const response = await request(path, { headers });
+      expect(response.status).toBe(invalid.status);
+      expect(response.headers.get("location")).toBe(invalid.headers.get("location"));
+      expect(response.headers.get("content-type")).toBe(invalid.headers.get("content-type"));
+      expect(await response.text()).toBe(body);
+      expect(fixture.sql.length - sqlBeforeMalformed).toBe(0);
+    }, Promise.resolve());
+    expect(fixture.tokens.size).toBe(0);
+    expect(fixture.sessions.size).toBe(0);
+    expect(sent).toHaveLength(0);
+    assertPrivateLogs();
+  },
+);
+
 it("an incomplete callback does not consume the complete valid link", async () => {
   await signIn(MEMBER);
   const complete = capturedLink();
