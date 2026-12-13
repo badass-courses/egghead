@@ -329,18 +329,31 @@ async function request(
     body?: URLSearchParams | ReadableStream<Uint8Array>;
     signal?: AbortSignal;
     flushAfter?: boolean;
+    nativeRequest?: boolean;
   } = {},
 ) {
   const { NextRequest } = await import("next/server");
   const route = await import("../../src/app/api/auth/[...nextauth]/route");
   const cookie = [...fixture.cookies].map(([key, value]) => `${key}=${value}`).join("; ");
-  const req = new NextRequest(path.startsWith("https:") ? path : `${BASE}/api/auth/${path}`, {
+  const RequestClass = options.nativeRequest ? Request : NextRequest;
+  const req = new RequestClass(path.startsWith("https:") ? path : `${BASE}/api/auth/${path}`, {
     method: options.method ?? "GET",
     headers: { cookie, "content-type": "application/x-www-form-urlencoded" },
     ...(options.body ? { body: options.body } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
   });
-  const res = options.method === "POST" ? await route.POST(req) : await route.GET(req);
+  // Production Next wraps a real native Request. Accessors must use the
+  // native receiver, while passing the proxy itself to Request trips #state.
+  const input = options.nativeRequest
+    ? new Proxy(req, { get: (target, key) => Reflect.get(target, key, target) })
+    : req;
+  const result: unknown = await Reflect.apply(
+    options.method === "POST" ? route.POST : route.GET,
+    undefined,
+    [input],
+  );
+  if (!(result instanceof Response)) throw new Error("Expected route response");
+  const res = result;
   // Assert the exported route wrapper's FINAL response, not raw Auth.js.
   // Covers every request in this suite, including admission/body errors,
   // successful callbacks, cookie-setting replies, redirects and replay.
@@ -385,6 +398,124 @@ async function noSession() {
   expect(await (await request("session")).json()).toBeNull();
   expect(fixture.sessions.size).toBe(0);
 }
+
+it("unexpected route errors log only fixed class, code and reason", async () => {
+  const reader = await import("../../src/coursebuilder/login-only-request-body");
+  vi.spyOn(reader, "readLoginOnlyRequest").mockRejectedValueOnce(
+    Object.assign(new TypeError("private recipient secret https://private.example.test"), {
+      code: "private-code-recipient",
+    }),
+  );
+  const response = await request("signin/postmark", {
+    method: "POST",
+    body: new URLSearchParams({ email: MEMBER }),
+  });
+  expect(response.status).toBe(400);
+  expect(await response.json()).toEqual({ error: "Sign-in unavailable" });
+  expect(inspect(logs)).toContain("Login-only request refused");
+  expect(inspect(logs)).toContain("TypeError");
+  expect(inspect(logs)).toContain("unclassified");
+  expect(inspect(logs)).toContain("request-body");
+  expect(inspect(logs)).not.toContain("private recipient");
+  expect(inspect(logs)).not.toContain("private.example.test");
+  expect(inspect(logs)).not.toContain("private-code-recipient");
+  assertPrivateLogs();
+});
+
+it("a throwing error-code getter still cancels work and emits one bounded refusal", async () => {
+  const reader = await import("../../src/coursebuilder/login-only-request-body");
+  const failure = Object.defineProperty(new Error("private error"), "code", {
+    get() {
+      throw new Error("private getter failure");
+    },
+  });
+  vi.spyOn(reader, "readLoginOnlyRequest").mockRejectedValueOnce(failure);
+  const response = await request("signin/postmark", {
+    method: "POST",
+    body: new URLSearchParams({ email: MEMBER }),
+    flushAfter: false,
+  });
+  expect(response.status).toBe(400);
+  expect(await response.json()).toEqual({ error: "Sign-in unavailable" });
+  expect(logs).toEqual([
+    [
+      "[auth] Login-only request refused",
+      {
+        class: "unknown",
+        code: "unknown",
+        reason: "request-body",
+      },
+    ],
+  ]);
+  expect(fixture.afterTasks).toHaveLength(0);
+  expect(fixture.tokens.size).toBe(0);
+  expect(sent).toHaveLength(0);
+  assertPrivateLogs();
+});
+
+it("a mismatched incoming length is replaced by the actual buffered byte count", async () => {
+  const { readLoginOnlyRequest } = await import("../../src/coursebuilder/login-only-request-body");
+  const original = new Request(`${BASE}/api/auth/signin/postmark`, {
+    method: "POST",
+    headers: { "content-length": "999" },
+    body: "email=value",
+  });
+  const rebuilt = await readLoginOnlyRequest(original);
+  expect(rebuilt.headers.get("content-length")).toBe("11");
+  expect(await rebuilt.text()).toBe("email=value");
+});
+
+it("native proxy reconstruction preserves every header and the live original abort signal", async () => {
+  const { readLoginOnlyRequest } = await import("../../src/coursebuilder/login-only-request-body");
+  const controller = new AbortController();
+  const original = new Request(`${BASE}/api/auth/signin/postmark`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      "content-length": "11",
+      cookie: "synthetic=fixture",
+      host: "internal.example.test",
+      "x-forwarded-host": "production-wiring.example.test",
+      "x-forwarded-proto": "https",
+      "x-fixture-header": "unchanged",
+    },
+    body: "email=value",
+    signal: controller.signal,
+  });
+  const input = new Proxy(original, { get: (target, key) => Reflect.get(target, key, target) });
+  const rebuilt = await readLoginOnlyRequest(input);
+  expect([...rebuilt.headers]).toEqual([...original.headers]);
+  expect(rebuilt.method).toBe("POST");
+  expect(rebuilt.url).toBe(original.url);
+  expect(await rebuilt.text()).toBe("email=value");
+  expect(rebuilt.signal.aborted).toBe(false);
+  controller.abort();
+  expect(rebuilt.signal.aborted).toBe(true);
+});
+
+it.each(["member", "unknown", "suppressed", "erased"])(
+  "%s: native Node Request proxy preserves real CSRF through the final POST route",
+  async (identity) => {
+    if (identity === "erased") fixture.users.clear();
+    if (identity === "suppressed" || identity === "erased")
+      fixture.suppressed.add(await suppressionHmac(MEMBER, KEY));
+    const email = identity === "unknown" ? UNKNOWN : MEMBER;
+    const csrf: unknown = await (await request("csrf")).json();
+    const token = csrf && typeof csrf === "object" ? Reflect.get(csrf, "csrfToken") : null;
+    if (typeof token !== "string") throw new Error("Missing real CSRF");
+    const response = await request("signin/postmark", {
+      method: "POST",
+      nativeRequest: true,
+      body: new URLSearchParams({ email, csrfToken: token, callbackUrl: `${BASE}/profile` }),
+    });
+    expect(response.status).toBe(302);
+    expect(response.headers.get("location")).toBe(
+      `${BASE}/api/auth/verify-request?provider=postmark&type=email`,
+    );
+    expect(sent).toHaveLength(identity === "member" ? 1 : 0);
+    assertPrivateLogs();
+  },
+);
 
 it.each(["GET", "POST"] as const)(
   "%s: final wrapper overrides public policy and preserves immutable redirects and separate cookies",

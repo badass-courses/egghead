@@ -34,10 +34,13 @@ async function dispatch(request: Parameters<typeof authGet>[0], handler: typeof 
   const run = async () => {
     const onAbort = canary && finish ? captureLoginOnlyCancellation() : undefined;
     if (onAbort) request.signal.addEventListener("abort", onAbort);
+    let reason: "request-body" | "auth-handler" | "configuration" = "configuration";
     try {
       if (isAuthEnabled()) {
         if (!canary || !finish) return await handler(request);
+        reason = "request-body";
         const buffered = await readLoginOnlyRequest(request);
+        reason = "auth-handler";
         return await untilLoginOnlyAbort(handler(buffered), request.signal);
       }
       if (request.method === "GET" && path === "/api/auth/session")
@@ -45,11 +48,33 @@ async function dispatch(request: Parameters<typeof authGet>[0], handler: typeof 
       return new Response(null, { status: 404 });
     } catch (error) {
       if (!canary || !finish) throw error;
+      // Cancel first: even hostile error accessors cannot leave work active.
       cancelLoginOnlyRequest();
+      let classification = { class: "unknown", code: "unknown" };
+      let status = 400;
+      try {
+        // Never log message, stack, constructor name or arbitrary codes.
+        const code = error instanceof Error && "code" in error ? error.code : undefined;
+        classification = {
+          class:
+            error instanceof LoginOnlyRequestInterrupted
+              ? "interrupted"
+              : error instanceof TypeError
+                ? "TypeError"
+                : error instanceof Error
+                  ? "Error"
+                  : "unknown",
+          code: code === "ERR_INVALID_STATE" || code === "ABORT_ERR" ? code : "unclassified",
+        };
+        if (error instanceof LoginOnlyRequestInterrupted) status = error.status;
+      } catch {
+        // Classification is best effort, never a new refusal failure.
+      }
+      console.error("[auth] Login-only request refused", { ...classification, reason });
       return Response.json(
         { error: "Sign-in unavailable" },
         {
-          status: error instanceof LoginOnlyRequestInterrupted ? error.status : 400,
+          status,
           headers: { "Cache-Control": "no-store" },
         },
       );
