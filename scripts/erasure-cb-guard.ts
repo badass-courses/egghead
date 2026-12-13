@@ -40,6 +40,13 @@ function guardValueEvidence(
   coreModuleContent: string,
   file: string,
 ) {
+  const diagnostics = ts.transpileModule(content, {
+    fileName: file,
+    reportDiagnostics: true,
+    compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext },
+  }).diagnostics;
+  if (diagnostics?.some((diagnostic) => diagnostic.category === ts.DiagnosticCategory.Error))
+    return { imported: false, called: false };
   const source = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true);
   const coreExports = guardExports(coreModuleContent);
   const webExports = guardExports(moduleContent);
@@ -67,7 +74,13 @@ function guardValueEvidence(
     )
       continue;
     for (const specifier of clause.namedBindings.elements)
-      if (!specifier.isTypeOnly && exports.has((specifier.propertyName ?? specifier.name).text)) {
+      if (
+        !specifier.isTypeOnly &&
+        !specifier.propertyName &&
+        specifier.name.text !== "arguments" &&
+        specifier.name.text !== "eval" &&
+        exports.has(specifier.name.text)
+      ) {
         locals.add(specifier.name.text);
         guardImports.add(specifier);
       }

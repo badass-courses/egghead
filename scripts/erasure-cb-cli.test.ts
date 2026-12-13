@@ -5487,7 +5487,11 @@ void test("round9 guard requires value imports and real calls, not comments, re-
   ])
     assert.equal(guardValueCalled(content, "", core), false, content);
   assert.equal(
-    guardValueCalled(`import {isErasureSentinelUser as check} from ${from}; check("x");`, "", core),
+    guardValueCalled(
+      `import {isErasureSentinelUser} from ${from}; isErasureSentinelUser("x");`,
+      "",
+      core,
+    ),
     true,
   );
   assert.equal(

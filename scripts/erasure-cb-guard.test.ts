@@ -98,7 +98,7 @@ void test("sentinel core export names from unrelated packages still refuse", asy
     await assert.rejects(verifySentinelGuard(repo.sha, repo.dir), /SENTINEL_GUARD_IMPORT_MISSING/);
   });
 });
-void test("sentinel core aliases require calls and type-only or wrong-module imports refuse", async () => {
+void test("sentinel core aliases and type-only or wrong-module imports refuse", async () => {
   const web = await realWeb();
   const core = await realCore();
   const from = "'@egghead/core/erasure-sentinel'";
@@ -108,7 +108,7 @@ void test("sentinel core aliases require calls and type-only or wrong-module imp
       web,
       core,
     ),
-    true,
+    false,
   );
   for (const content of [
     `import type {erasureSentinelSupportFault} from ${from}; erasureSentinelSupportFault();`,
@@ -197,21 +197,21 @@ void test("sentinel core missing pinned module refuses with files missing", asyn
 });
 void test("sentinel core shadowing block local refuses instead of calling the guard", async () => {
   const repo = await realSentinelGuardFixture(
-    "import { erasureSentinelSupportFault as park } from '@egghead/core/erasure-sentinel'; { const park = () => {}; park(); }",
+    "import { erasureSentinelSupportFault } from '@egghead/core/erasure-sentinel'; { const erasureSentinelSupportFault = () => {}; erasureSentinelSupportFault(); }",
   );
   await assert.rejects(verifySentinelGuard(repo.sha, repo.dir), /SENTINEL_GUARD_CALL_MISSING/);
 });
 void test("sentinel core shadowing parameter refuses instead of calling the guard", async () => {
   const repo = await realSentinelGuardFixture(
-    "import { erasureSentinelSupportFault as park } from '@egghead/core/erasure-sentinel'; function wrapper(park: () => void) { park(); }",
+    "import { erasureSentinelSupportFault } from '@egghead/core/erasure-sentinel'; function wrapper(erasureSentinelSupportFault: () => void) { erasureSentinelSupportFault(); }",
   );
   await assert.rejects(verifySentinelGuard(repo.sha, repo.dir), /SENTINEL_GUARD_CALL_MISSING/);
 });
 void test("sentinel core competing binding forms conservatively invalidate the imported local", async () => {
   const web = await realWeb();
   const core = await realCore();
-  const imported =
-    "import { erasureSentinelSupportFault as park } from '@egghead/core/erasure-sentinel';";
+  const imported = "import { erasureSentinelSupportFault } from '@egghead/core/erasure-sentinel';";
+  const local = "erasureSentinelSupportFault";
   for (const body of [
     "{ let park; park(); }",
     "{ function park() {} park(); }",
@@ -230,10 +230,18 @@ void test("sentinel core competing binding forms conservatively invalidate the i
     "enum park { value } park();",
     "namespace park {} park();",
   ])
-    assert.equal(guardValueCalled(imported + body, web, core), false, body);
+    assert.equal(
+      guardValueCalled(imported + body.replaceAll("park", local), web, core),
+      false,
+      body,
+    );
   // An unrelated binding name must not cause a false refusal.
   assert.equal(
-    guardValueCalled(imported + "{ const other = () => {}; other(); } park();", web, core),
+    guardValueCalled(
+      imported + "{ const other = () => {}; other(); } erasureSentinelSupportFault();",
+      web,
+      core,
+    ),
     true,
   );
 });
@@ -318,6 +326,38 @@ void test("sentinel core runtime named export allowlist excludes non-runtime and
     "export function sentinelCheck(): void; export function sentinelCheck() {}",
   ])
     assert.equal(guardValueCalled(consumer, "", moduleText), true, moduleText);
+});
+void test("sentinel core arguments alias is not a guard import", async () => {
+  const repo = await changedGuardFixture({
+    "packages/core/src/erasure-sentinel.ts": "export function sentinelCheck() {}",
+    "apps/web/src/subscriptions/checkout-customer.ts":
+      "import { sentinelCheck as arguments } from '@egghead/core/erasure-sentinel'; function wrapper() { arguments(); }",
+  });
+  await assert.rejects(verifySentinelGuard(repo.sha, repo.dir), /SENTINEL_GUARD_IMPORT_MISSING/);
+});
+void test("sentinel core aliased real guard refuses as an import", async () => {
+  const repo = await realSentinelGuardFixture(
+    "import { erasureSentinelSupportFault as park } from '@egghead/core/erasure-sentinel'; park();",
+  );
+  await assert.rejects(verifySentinelGuard(repo.sha, repo.dir), /SENTINEL_GUARD_IMPORT_MISSING/);
+});
+void test("sentinel core syntactically invalid consumer refuses before import evidence", async () => {
+  const repo = await realSentinelGuardFixture(
+    "import { erasureSentinelSupportFault } from '@egghead/core/erasure-sentinel'; erasureSentinelSupportFault(); const = ;",
+  );
+  await assert.rejects(verifySentinelGuard(repo.sha, repo.dir), /SENTINEL_GUARD_IMPORT_MISSING/);
+});
+void test("sentinel core arguments and eval locals refuse even as unaliased exports", () => {
+  for (const name of ["arguments", "eval"]) {
+    assert.equal(
+      guardValueCalled(
+        `import { ${name} } from '@egghead/core/erasure-sentinel'; ${name}();`,
+        "",
+        `export function ${name}() {}`,
+      ),
+      false,
+    );
+  }
 });
 void test("sentinel core empty pinned module refuses with files missing", async () => {
   const repo = await changedGuardFixture({ "packages/core/src/erasure-sentinel.ts": "" });
