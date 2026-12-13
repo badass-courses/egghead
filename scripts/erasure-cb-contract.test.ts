@@ -22,7 +22,14 @@ import {
 } from "./erasure-cb-stripe";
 import { openPlan, sealPlan } from "./erasure-cb-pass";
 import {
+  creationExceptionsSchema,
+  reviewedBlockerExceptionSchema,
+  reviewedExceptionFailure,
+  type ReviewedBlockerException,
+} from "./erasure-cb-exceptions";
+import {
   sha,
+  keyed,
   publicReceipt,
   buildPlan,
   type Candidate,
@@ -760,6 +767,7 @@ async function billingCandidate(
   target: BillingIdentity,
   stripe: StripeEvidence,
   extra: Snapshot = {},
+  reviewedBlockerExceptions: readonly ReviewedBlockerException[] = [],
 ) {
   assert.ok(target.rails);
   const snapshot: Snapshot = {
@@ -776,13 +784,17 @@ async function billingCandidate(
         table,
         column,
         dataType: "varchar",
-        primary: column === "id" || column === "hmac",
+        primary:
+          column === "id" ||
+          column === "hmac" ||
+          (table === "egghead_Account" && ["provider", "providerAccountId"].includes(column)),
       })),
     ),
     key,
     asOf: 500000,
     stripe,
     rails: new Map([[target.hmac, target.rails]]),
+    reviewedBlockerExceptions,
   });
   const candidate = plan.candidates[0];
   assert.ok(candidate);
@@ -1226,6 +1238,191 @@ void test("guest delta failure preserves its cause and never certifies a prior u
   assert.equal(failed.guestFailure?.code, "network");
   assert.equal(failed.unattributedPaidGuestCharges, null);
   assert.deepEqual(windows.slice(1), Array(4).fill(ready.guestCursorSeconds));
+});
+
+void test("reviewed exceptions parse only direct requests for the single allowed code", () => {
+  const entry = {
+    subject: "a".repeat(16),
+    code: "OAUTH_ACCOUNT_CREATION_UNKNOWN",
+    reason: "direct_request",
+    requestedAt: "2026-12-11T00:00:00.001Z",
+    reviewer: "fixture-reviewer",
+  };
+  const file = { version: 1, approval: "fixture-approval", subjects: [], entries: [entry] };
+  assert.deepEqual(creationExceptionsSchema.parse(file).entries, [entry]);
+  assert.deepEqual(
+    creationExceptionsSchema.parse({ version: 1, approval: "legacy", subjects: [] }).entries,
+    [],
+  );
+  for (const change of [
+    { code: "SOURCE_DATE_MISSING" },
+    { reason: "imported" },
+    { reviewer: "   " },
+    { requestedAt: "2026-02-30" },
+    { requestedAt: "2026-12-11T12:00:00" },
+    { subject: "short" },
+    { arbitrary: true },
+  ]) {
+    assert.equal(
+      creationExceptionsSchema.safeParse({ ...file, entries: [{ ...entry, ...change }] }).success,
+      false,
+    );
+  }
+  assert.equal(
+    creationExceptionsSchema.safeParse({ ...file, entries: [entry, entry] }).success,
+    false,
+  );
+});
+
+void test("reviewed request comparison preserves milliseconds and conservative midnight UTC", () => {
+  const subject = "a".repeat(16);
+  const base = {
+    subject,
+    code: "OAUTH_ACCOUNT_CREATION_UNKNOWN",
+    reason: "direct_request",
+    reviewer: "fixture-reviewer",
+  };
+  const erasedAt = Date.parse("2026-12-10T23:59:59.999Z");
+  const check = (
+    requestedAt: string,
+    erasures: ReadonlyMap<string, number | null> = new Map([[subject, erasedAt]]),
+  ) =>
+    reviewedExceptionFailure({
+      entries: [reviewedBlockerExceptionSchema.parse({ ...base, requestedAt })],
+      erasures,
+      asOf: Date.parse("2026-12-12T00:00:00Z"),
+    });
+  assert.equal(check("2026-12-10T23:59:59.998Z"), "EXCEPTION_REQUEST_BEFORE_ERASURE");
+  assert.equal(check("2026-12-10T23:59:59.999Z"), null);
+  assert.equal(check("2026-12-11T00:00:00.000Z"), null);
+  assert.equal(check("2026-12-10"), "EXCEPTION_REQUEST_BEFORE_ERASURE");
+  assert.equal(check("2026-12-11"), null);
+  assert.equal(check("2026-12-13"), "EXCEPTION_REQUEST_DATE_INVALID");
+  assert.equal(check("2026-12-11", new Map()), "EXCEPTION_SUBJECT_NOT_DISCOVERED");
+  assert.equal(check("2026-12-11", new Map([[subject, null]])), "EXCEPTION_ERASURE_TIME_REQUIRED");
+});
+
+void test("direct request clears only its subject's unknown Account creation, never another hold or return", async () => {
+  const target = await identity();
+  const entry = reviewedBlockerExceptionSchema.parse({
+    subject: keyed(target.id, key).slice(0, 16),
+    code: "OAUTH_ACCOUNT_CREATION_UNKNOWN",
+    reason: "direct_request",
+    requestedAt: "1970-01-01T00:05:00.001Z",
+    reviewer: "fixture-reviewer",
+  });
+  const account = {
+    userId: target.id,
+    type: "oauth",
+    provider: "github",
+    providerAccountId: "synthetic-provider",
+  };
+  const extra: Snapshot = { egghead_Account: [account] };
+  const state = { live: 0, latest: 0, complete: true };
+  const stripe: StripeEvidence = new Map([[target.id, state]]);
+  const without = await billingCandidate(target, stripe, extra);
+  assert.deepEqual(without.blockers, ["OAUTH_ACCOUNT_CREATION_UNKNOWN"]);
+  assert.equal(without.group, "held: unresolved coverage");
+  const reviewed = await billingCandidate(target, stripe, extra, [entry]);
+  assert.deepEqual(reviewed.blockers, []);
+  assert.equal(reviewed.group, "delete");
+  await sequence(
+    [
+      { ...entry, subject: keyed("another-subject", key).slice(0, 16) },
+      { ...entry, requestedAt: "1970-01-01T00:04:59.999Z" },
+      { ...entry, requestedAt: "1970-01-01T00:09:00.000Z" },
+    ],
+    async (invalid) => {
+      assert.deepEqual(await billingCandidate(target, stripe, extra, [invalid]), without);
+    },
+  );
+
+  const variants: {
+    name: string;
+    extra: Snapshot;
+    state: NonNullable<ReturnType<StripeEvidence["get"]>>;
+  }[] = [
+    {
+      name: "emailVerified",
+      extra: {
+        egghead_User: [
+          {
+            id: target.id,
+            email: target.emails[0] ?? "",
+            createdAt: "1970-01-01T00:00:00Z",
+            emailVerified: "1970-01-01T00:06:00Z",
+          },
+        ],
+      },
+      state,
+    },
+    {
+      name: "session",
+      extra: {
+        egghead_Session: [
+          { userId: target.id, sessionToken: "synthetic-session", expires: "1970-01-01T00:06:00Z" },
+        ],
+      },
+      state,
+    },
+    {
+      name: "progress",
+      extra: {
+        egghead_LessonProgress: [
+          {
+            id: "fixture-progress",
+            userId: target.id,
+            lessonId: "fixture-lesson",
+            createdAt: "1970-01-01T00:06:00Z",
+          },
+        ],
+      },
+      state,
+    },
+    {
+      name: "Account update",
+      extra: { egghead_Account: [{ ...account, updatedAt: "1970-01-01T00:06:00Z" }] },
+      state,
+    },
+    {
+      name: "known Account creation",
+      extra: { egghead_Account: [{ ...account, createdAt: "1970-01-01T00:06:00Z" }] },
+      state,
+    },
+    {
+      name: "missing user date",
+      extra: { egghead_User: [{ id: target.id, email: target.emails[0] ?? "", createdAt: null }] },
+      state,
+    },
+    { name: "subscriptions", extra: {}, state: { ...state, live: 1 } },
+    {
+      name: "coverage",
+      extra: {},
+      state: { ...state, complete: false, coverageGaps: ["STRIPE_READ_TIMEOUT"] },
+    },
+    {
+      name: "paid charge",
+      extra: {},
+      state: {
+        ...state,
+        paidChargesAfterErasure: 1,
+        paidChargeIdsAfterErasure: ["synthetic-paid-charge"],
+      },
+    },
+  ];
+  await sequence(variants, async (variant) => {
+    const billing: StripeEvidence = new Map([[target.id, variant.state]]);
+    const snapshot = { ...extra, ...variant.extra };
+    const before = await billingCandidate(target, billing, snapshot);
+    const after = await billingCandidate(target, billing, snapshot, [entry]);
+    assert.notEqual(after.group, "delete", variant.name);
+    assert.equal(after.group, before.group, variant.name);
+    assert.deepEqual(
+      after.blockers,
+      before.blockers.filter((code) => code !== entry.code),
+      variant.name,
+    );
+  });
 });
 
 for (const status of [401, 403, 429])

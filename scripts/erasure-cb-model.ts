@@ -7,6 +7,7 @@ import {
   isErasureSentinelUser,
 } from "@egghead/core/erasure-sentinel";
 import { extractEmails } from "./erasure-cb-email";
+import { reviewedUnknownAccount, type ReviewedBlockerException } from "./erasure-cb-exceptions";
 import {
   boundRailsId,
   preAxiomHold,
@@ -249,6 +250,7 @@ export async function buildPlan(input: {
   matches?: Map<string, Match>;
   rails: Map<string, RailsFacts>;
   findings?: Map<string, string[]>;
+  reviewedBlockerExceptions?: readonly ReviewedBlockerException[];
   payloadMatches?: readonly { hmac: string; table: string; key: Row }[];
 }): Promise<{ candidates: Candidate[]; blockers: string[] }> {
   const { snapshot, columns, key, asOf, stripe } = input;
@@ -337,6 +339,12 @@ export async function buildPlan(input: {
     if (!tombstones.has(hmac)) continue;
     const erasedAt = date(rail?.erasureAt);
     const timeUnknown = erasedAt === null;
+    const reviewedAccount = reviewedUnknownAccount({
+      entries: input.reviewedBlockerExceptions ?? [],
+      subject: keyed(id, key).slice(0, 16),
+      erasedAt,
+      asOf,
+    });
     const afterErasure = (timestamp: number | null) =>
       timestamp !== null && erasedAt !== null && timestamp > erasedAt;
     const candidate: Candidate = {
@@ -495,7 +503,12 @@ export async function buildPlan(input: {
           const timestamp = date(row[name]);
           if (afterErasure(timestamp)) returned = true;
         }
-        if (table === "Account" && erasedAt !== null && date(row["createdAt"]) === null)
+        if (
+          table === "Account" &&
+          erasedAt !== null &&
+          date(row["createdAt"]) === null &&
+          !reviewedAccount
+        )
           candidate.blockers.push("OAUTH_ACCOUNT_CREATION_UNKNOWN");
       }
     }

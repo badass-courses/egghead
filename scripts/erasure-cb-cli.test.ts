@@ -4085,6 +4085,285 @@ void test("non-leading composite Account keys survive actual CLI locked drift co
     assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
     assert.equal((await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_Account"))[0]?.["n"], 0);
   }));
+void test("CLI direct-request exception clears only unknown OAuth creation and is sealed for apply", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "INSERT INTO egghead_Account(userId,type,provider,providerAccountId) VALUES ('target','oauth','github','synthetic-direct-request')",
+    );
+    const unreviewed = path.join(f.dir, "unreviewed.json");
+    assert.equal(
+      await runCli([...f.args, "--out", unreviewed], f.env, { http: emptyHttp, emit: f.emit }),
+      3,
+    );
+    const file = path.join(f.dir, "direct-request.json");
+    const entry = {
+      subject: keyed("target", key).slice(0, 16),
+      code: "OAUTH_ACCOUNT_CREATION_UNKNOWN",
+      reason: "direct_request",
+      requestedAt: "2023-01-02T00:00:00.001Z",
+      reviewer: "fixture-reviewer",
+    };
+    const bytes = JSON.stringify({
+      version: 1,
+      approval: "fixture-review",
+      subjects: [],
+      entries: [entry],
+    });
+    await writeFile(file, bytes);
+    f.args.push("--creation-exceptions", file, "--creation-exceptions-sha", sha(bytes));
+    await f.dry();
+    const receipt = z
+      .object({
+        creationExceptionSha256: z.string(),
+        reviewedBlockerExceptions: z.number(),
+        groups: z.object({ delete: z.number() }),
+        blockerCounts: z.record(z.string(), z.number()),
+      })
+      .parse(JSON.parse(await readFile(f.out, "utf8")));
+    assert.equal(receipt.creationExceptionSha256, sha(bytes));
+    assert.equal(receipt.reviewedBlockerExceptions, 1);
+    assert.equal(receipt.groups.delete, 1);
+    assert.equal(receipt.blockerCounts["OAUTH_ACCOUNT_CREATION_UNKNOWN"], undefined);
+    const plan = z
+      .object({
+        creationExceptionSha256: z.string(),
+        reviewedBlockerExceptions: z.array(z.unknown()),
+      })
+      .parse(openPlan(await readFile(f.out + ".sealed-plan", "utf8"), key));
+    assert.equal(plan.creationExceptionSha256, sha(bytes));
+    assert.deepEqual(plan.reviewedBlockerExceptions, [entry]);
+    assert.equal((await readFile(f.out, "utf8")).includes("fixture-reviewer"), false);
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+    assert.equal((await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_Account"))[0]?.["n"], 0);
+  }));
+void test("CLI direct-request exception refuses invalid code, intent, reviewer, subject and request time", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "INSERT INTO egghead_Account(userId,type,provider,providerAccountId) VALUES ('target','oauth','github','synthetic-direct-request')",
+    );
+    const entry = {
+      subject: keyed("target", key).slice(0, 16),
+      code: "OAUTH_ACCOUNT_CREATION_UNKNOWN",
+      reason: "direct_request",
+      requestedAt: "2023-01-02T00:00:00.001Z",
+      reviewer: "fixture-reviewer",
+    };
+    const cases = [
+      { name: "code", change: { code: "STRIPE_READ_TIMEOUT" }, code: null },
+      { name: "reason", change: { reason: "imported" }, code: null },
+      { name: "reviewer", change: { reviewer: " " }, code: null },
+      { name: "date-shape", change: { requestedAt: "2023-01-02T00:00:00" }, code: null },
+      {
+        name: "before-erasure",
+        change: { requestedAt: "2022-12-31T23:59:59.999Z" },
+        code: "EXCEPTION_REQUEST_BEFORE_ERASURE",
+      },
+      {
+        name: "date-only-before",
+        change: { requestedAt: "2022-12-31" },
+        code: "EXCEPTION_REQUEST_BEFORE_ERASURE",
+      },
+      {
+        name: "future",
+        change: { requestedAt: "2099-01-01" },
+        code: "EXCEPTION_REQUEST_DATE_INVALID",
+      },
+      {
+        name: "unknown-subject",
+        change: { subject: "f".repeat(16) },
+        code: "EXCEPTION_SUBJECT_NOT_DISCOVERED",
+      },
+    ];
+    await sequence(cases, async (scenario) => {
+      const file = path.join(f.dir, `${scenario.name}-exception.json`);
+      const bytes = JSON.stringify({
+        version: 1,
+        approval: "fixture-review",
+        subjects: [],
+        entries: [{ ...entry, ...scenario.change }],
+      });
+      await writeFile(file, bytes);
+      const out = path.join(f.dir, `${scenario.name}-out.json`);
+      await assert.rejects(
+        runCli(
+          [
+            ...f.args,
+            "--creation-exceptions",
+            file,
+            "--creation-exceptions-sha",
+            sha(bytes),
+            "--out",
+            out,
+          ],
+          f.env,
+          { http: emptyHttp, emit: f.emit },
+        ),
+        scenario.code === null ? z.ZodError : { code: scenario.code },
+      );
+      await assert.rejects(readFile(out + ".sealed-plan"), { code: "ENOENT" });
+    });
+  }));
+
+void test("CLI direct-request exception refuses new, edited, removed or differently sealed apply approvals", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "INSERT INTO egghead_Account(userId,type,provider,providerAccountId) VALUES ('target','oauth','github','synthetic-direct-request')",
+    );
+    const entry = {
+      subject: keyed("target", key).slice(0, 16),
+      code: "OAUTH_ACCOUNT_CREATION_UNKNOWN",
+      reason: "direct_request",
+      requestedAt: "2023-01-02T00:00:00.001Z",
+      reviewer: "fixture-reviewer",
+    };
+    const reviewed = { version: 1, approval: "fixture-review", subjects: [], entries: [entry] };
+    const file = path.join(f.dir, "reviewed.json");
+    const bytes = JSON.stringify(reviewed);
+    await writeFile(file, bytes);
+    f.args.push("--creation-exceptions", file, "--creation-exceptions-sha", sha(bytes));
+    await f.dry();
+    const apply = await f.applyArgs();
+    await sequence(
+      [
+        { ...reviewed, entries: [{ ...entry, reviewer: "different-reviewer" }] },
+        { ...reviewed, entries: [{ ...entry, requestedAt: "2023-01-03" }] },
+        { ...reviewed, entries: [...reviewed.entries, { ...entry, subject: "f".repeat(16) }] },
+        { ...reviewed, entries: [] },
+      ],
+      async (changed) => {
+        const next = JSON.stringify(changed);
+        await writeFile(file, next);
+        const argv = [...apply.argv];
+        argv[argv.indexOf("--creation-exceptions-sha") + 1] = sha(next);
+        await assert.rejects(runCli(argv, f.env, { http: emptyHttp, emit: f.emit }), {
+          code: "CREATION_EXCEPTION_CHANGED",
+        });
+      },
+    );
+    await writeFile(file, bytes);
+    const removed = new Set([
+      apply.argv.indexOf("--creation-exceptions"),
+      apply.argv.indexOf("--creation-exceptions") + 1,
+      apply.argv.indexOf("--creation-exceptions-sha"),
+      apply.argv.indexOf("--creation-exceptions-sha") + 1,
+    ]);
+    await assert.rejects(
+      runCli(
+        apply.argv.filter((_value, index) => !removed.has(index)),
+        f.env,
+        { http: emptyHttp, emit: f.emit },
+      ),
+      { code: "CREATION_EXCEPTION_CHANGED" },
+    );
+
+    const sealedPath = f.out + ".sealed-plan";
+    const original = await readFile(sealedPath, "utf8");
+    const sealed = z
+      .object({ receiptSha256: z.string() })
+      .passthrough()
+      .parse(openPlan(original, key));
+    await sequence(
+      [
+        { ...sealed, reviewedBlockerExceptions: [] },
+        { ...sealed, creationExceptionSha256: sha("different-approved-file") },
+      ],
+      async (edited) => {
+        await writeFile(sealedPath, sealPlan(edited, key));
+        await assert.rejects(runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), {
+          code: "SEALED_CREATION_EXCEPTION_CHANGED",
+        });
+      },
+    );
+    await writeFile(sealedPath, original);
+    assert.equal((await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_Account"))[0]?.["n"], 1);
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+      1,
+    );
+  }));
+
+void test("CLI direct-request exception cannot be introduced at apply after an unexcepted dry plan", async () =>
+  fixture(async (f) => {
+    await f.dry();
+    const file = path.join(f.dir, "new-exception.json");
+    const bytes = JSON.stringify({
+      version: 1,
+      approval: "fixture-review",
+      subjects: [],
+      entries: [
+        {
+          subject: keyed("target", key).slice(0, 16),
+          code: "OAUTH_ACCOUNT_CREATION_UNKNOWN",
+          reason: "direct_request",
+          requestedAt: "2023-01-02",
+          reviewer: "fixture-reviewer",
+        },
+      ],
+    });
+    await writeFile(file, bytes);
+    const apply = await f.applyArgs();
+    await assert.rejects(
+      runCli(
+        [...apply.argv, "--creation-exceptions", file, "--creation-exceptions-sha", sha(bytes)],
+        f.env,
+        { http: emptyHttp, emit: f.emit },
+      ),
+      { code: "CREATION_EXCEPTION_CHANGED" },
+    );
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+      1,
+    );
+  }));
+
+void test("CLI direct-request exception cannot hide a fresh return during locked apply recheck", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "INSERT INTO egghead_Account(userId,type,provider,providerAccountId) VALUES ('target','oauth','github','synthetic-direct-request')",
+    );
+    const file = path.join(f.dir, "reviewed.json");
+    const bytes = JSON.stringify({
+      version: 1,
+      approval: "fixture-review",
+      subjects: [],
+      entries: [
+        {
+          subject: keyed("target", key).slice(0, 16),
+          code: "OAUTH_ACCOUNT_CREATION_UNKNOWN",
+          reason: "direct_request",
+          requestedAt: "2023-01-02T00:00:00.001Z",
+          reviewer: "fixture-reviewer",
+        },
+      ],
+    });
+    await writeFile(file, bytes);
+    f.args.push("--creation-exceptions", file, "--creation-exceptions-sha", sha(bytes));
+    await f.dry();
+    const apply = await f.applyArgs();
+    await assert.rejects(
+      runCli(apply.argv, f.env, {
+        http: emptyHttp,
+        emit: f.emit,
+        beforeTransaction: async (_candidate, db) => {
+          await db.execute(
+            "INSERT INTO egghead_Session(sessionToken,userId,expires) VALUES ('synthetic-new-session','target','2030-01-01 00:00:00')",
+          );
+        },
+      }),
+      { code: "PER_USER_DELETE_DRIFT" },
+    );
+    assert.equal((await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_Account"))[0]?.["n"], 1);
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+      1,
+    );
+    assert.equal(
+      (await readFile(path.join(f.dir, "apply.jsonl"), "utf8")).includes("clean_readback"),
+      false,
+    );
+  }));
+
 void test("CLI dates_refused has no plan; reviewed creation exceptions must cover every clustered subject", async () =>
   fixture(async (f) => {
     await f.db.execute(

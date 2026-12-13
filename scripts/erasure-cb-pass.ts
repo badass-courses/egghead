@@ -10,6 +10,11 @@ import { preAxiomCoverageBlockers } from "./erasure-cb-preaxiom";
 import { verifySentinelGuard } from "./erasure-cb-guard";
 import { readbackSchema, anchorsOnly, finishReadback } from "./erasure-cb-readback";
 import { parseArgs } from "node:util";
+import {
+  creationExceptionsSchema,
+  reviewedBlockerExceptionSchema,
+  reviewedExceptionFailure,
+} from "./erasure-cb-exceptions";
 import { pathToFileURL } from "node:url";
 import { performance } from "node:perf_hooks";
 import { z } from "zod";
@@ -119,6 +124,8 @@ const receiptSchema = z.object({
 const sealedSchema = z.object({ iv: z.string(), tag: z.string(), ciphertext: z.string() });
 const pinnedPlanSchema = z.object({
   receiptSha256: z.string(),
+  creationExceptionSha256: z.string().nullable().optional(),
+  reviewedBlockerExceptions: z.array(reviewedBlockerExceptionSchema).default([]),
   subjectSha256: z
     .string()
     .regex(/^[a-f0-9]{64}$/)
@@ -577,17 +584,19 @@ export async function runCli(
         )
       : null;
   const exceptions = exceptionBytes
-    ? z
-        .object({
-          version: z.literal(1),
-          approval: z.string().min(1),
-          subjects: z.array(z.string().regex(/^[a-f0-9]{16}$/)),
-        })
-        .parse(JSON.parse(exceptionBytes))
+    ? creationExceptionsSchema.parse(JSON.parse(exceptionBytes))
     : null;
+  const reviewedBlockerExceptions = exceptions?.entries ?? [];
   const creationExceptionSha256 = exceptionBytes ? sha(exceptionBytes) : null;
   if (pinned && pinned.creationExceptionSha256 !== creationExceptionSha256)
     refuse("CREATION_EXCEPTION_CHANGED");
+  if (
+    sealed &&
+    ((sealed.creationExceptionSha256 !== undefined &&
+      sealed.creationExceptionSha256 !== creationExceptionSha256) ||
+      sha(sealed.reviewedBlockerExceptions) !== sha(reviewedBlockerExceptions))
+  )
+    refuse("SEALED_CREATION_EXCEPTION_CHANGED");
   const openConnection = deps.connect ?? connect;
   let db = await openConnection(
     raw,
@@ -735,6 +744,17 @@ export async function runCli(
     }
     if (!railsFile || !railsBytes) refuse("RAILS_EVIDENCE_PIN_REQUIRED");
     const rails = new Map(railsFile.facts.map((row) => [row.hmac, row.evidence]));
+    const exceptionFailure = reviewedExceptionFailure({
+      entries: reviewedBlockerExceptions,
+      erasures: new Map(
+        [...matches].map(([id, match]) => [
+          keyed(id, key).slice(0, 16),
+          date(rails.get(match.hmac)?.erasureAt),
+        ]),
+      ),
+      asOf,
+    });
+    if (exceptionFailure) refuse(exceptionFailure);
     const targetData: Snapshot[] = [],
       targetById = new Map<string, Snapshot>();
     const oversizedSubjects = new Set<string>(),
@@ -878,6 +898,7 @@ export async function runCli(
           matches: new Map([[id, match]]),
           rails,
           findings,
+          reviewedBlockerExceptions,
           payloadMatches: discovery.hits.filter((hit) => hit.hmac === match.hmac),
         }),
       );
@@ -1006,6 +1027,7 @@ export async function runCli(
       maxLockRowsUpperBound: maxLockRoundTrips * PRIMARY_KEY_BATCH_SIZE,
       creationExceptionSha256,
       reviewedCreationSubjects: exceptions?.subjects.length ?? 0,
+      reviewedBlockerExceptions: reviewedBlockerExceptions.length,
       ignoredTables: ignoredTableNames,
       retainedWriterPolicies: Object.fromEntries(retainedWriterPolicies),
       stripeMs,
@@ -1086,6 +1108,8 @@ export async function runCli(
         sealPlan(
           {
             receiptSha256: sha(bytes),
+            creationExceptionSha256,
+            reviewedBlockerExceptions,
             ...subjectPin,
             targets: plan.candidates.map(({ id, hmac, group }) => ({ id, hmac, group })),
           },
@@ -1229,6 +1253,8 @@ export async function runCli(
       deferredReadSubjects: slowSubjects.size,
       groups: publicReceipt({ plan, key, source, schema, asOf }).groups,
       receiptSha256: sha(pinnedBytes),
+      creationExceptionSha256,
+      reviewedBlockerExceptions: reviewedBlockerExceptions.length,
       sourceBranch: sourceProof.branch,
       sourceCredentialId: sourceProof.credentialId,
       livenessTable: sourceProof.livenessTable,
@@ -1301,6 +1327,7 @@ export async function runCli(
             matches: new Map([[candidate.id, match]]),
             rails,
             findings,
+            reviewedBlockerExceptions,
             payloadMatches: discovery.hits,
           });
           const observed = current.candidates.find((c) => c.id === candidate.id);
