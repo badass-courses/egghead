@@ -695,6 +695,13 @@ export async function runCli(
         railsFile.facts.some((row) => !fullHmacs.has(row.hmac)))
     )
       refuse("RAILS_CANDIDATE_SET_MISMATCH");
+    const preAxiomEnabled =
+      railsFile?.facts.some(
+        ({ evidence }) => evidence.preAxiomBindings !== undefined && evidence.erasureAt === null,
+      ) ?? false;
+    // A peer's unread closure is missing batch-wide coverage, not evidence of absence.
+    if (preAxiomEnabled && matches.size < discovery.matches.size)
+      refuse("PRE_AXIOM_UNSELECTED_CLOSURES_UNREAD");
     if (!args.apply) {
       await writeFile(`${out}.candidates.json`, fullCandidateBytes, { mode: 0o600, flag: "wx" });
       await writeFile(`${out}.live-schema.sql`, ddl, { mode: 0o600, flag: "wx" });

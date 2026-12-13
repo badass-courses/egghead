@@ -113,6 +113,47 @@ void test("subject temporal cluster count is global but review membership is sel
   assert.equal(temporalEvidence(base).importClusters.users[0]?.count, 3);
 });
 
+void test("subject missing-date refusal remains global and also checks selected snapshots", () => {
+  const matches = new Map<string, Match>([
+    ["selected", { hmac: a, rawEmails: [] }],
+    ["peer", { hmac: b, rawEmails: [] }],
+  ]);
+  const selected = new Map([...matches].filter(([id]) => id === "selected"));
+  for (const createdAt of [null, "unparseable-date"]) {
+    const data = {
+      egghead_User: [
+        { id: "selected", createdAt: "2020-01-01T00:00:00Z" },
+        { id: "peer", createdAt },
+      ],
+    };
+    const unfiltered = temporalEvidence({ data, matches, rails: new Map() });
+    const filtered = temporalEvidence({
+      data: { egghead_User: [data.egghead_User[0]].filter((row) => row !== undefined) },
+      matches: selected,
+      rails: new Map(),
+      creationCensus: { data, matches },
+    });
+    assert.deepEqual(unfiltered.codes, ["SOURCE_DATE_MISSING"]);
+    assert.deepEqual(filtered.codes, unfiltered.codes);
+  }
+  assert.ok(
+    temporalEvidence({
+      data: { egghead_User: [{ id: "selected", createdAt: null }] },
+      matches: selected,
+      rails: new Map(),
+      creationCensus: {
+        data: {
+          egghead_User: [
+            { id: "selected", createdAt: "2020-01-01T00:00:00Z" },
+            { id: "peer", createdAt: "2020-01-02T00:00:00Z" },
+          ],
+        },
+        matches,
+      },
+    }).codes.includes("SOURCE_DATE_MISSING"),
+  );
+});
+
 void test("subject pin cannot be dropped, added or changed across args, receipt and sealed plan", () => {
   assert.doesNotThrow(() =>
     assertSubjectPin({ actual: undefined, receipt: undefined, sealed: undefined }),

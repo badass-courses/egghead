@@ -28,8 +28,10 @@ export async function readCreationCensus(
       );
     },
   );
+  deadlineTimeout(deadlineAt, "TEMPORAL_CENSUS_READ_BUDGET_EXCEEDED");
   const found = new Set(users.map((row) => z.string().parse(row["id"])));
   if (found.size !== ids.length || users.length !== ids.length || ids.some((id) => !found.has(id)))
     refuse("TEMPORAL_CENSUS_INCOMPLETE");
+  deadlineTimeout(deadlineAt, "TEMPORAL_CENSUS_READ_BUDGET_EXCEEDED");
   return { egghead_User: users };
 }

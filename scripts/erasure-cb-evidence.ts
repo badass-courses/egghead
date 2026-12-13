@@ -200,6 +200,9 @@ export function temporalEvidence(input: {
     const facts = input.rails.get(hmac);
     return facts?.preAxiomBindings !== undefined && facts.erasureAt === null;
   };
+  const selectedCreation = new Map(
+    (input.data["egghead_User"] ?? []).map((row) => [row["id"], date(row["createdAt"])]),
+  );
   for (const [id, match] of input.matches) {
     // These subjects are judged by the four-condition predicate, never a date
     // or an import-cluster exception. Known-time authority retains its old gate.
@@ -207,10 +210,9 @@ export function temporalEvidence(input: {
     const tombstone = input.data["egghead_ErasureSuppression"]?.find(
       (r) => r["hmac"] === match.hmac,
     );
-    const user = input.data["egghead_User"]?.find((r) => r["id"] === id);
     const rail = input.rails.get(match.hmac);
     const t = date(tombstone?.["createdAt"]),
-      u = date(user?.["createdAt"]),
+      u = selectedCreation.get(id) ?? null,
       e = date(rail?.erasureAt);
     tombstones.push(t);
     users.push(u);
@@ -219,22 +221,26 @@ export function temporalEvidence(input: {
     compare(t, e, tombstoneVsErasure);
   }
   const census = input.creationCensus;
+  const censusCreation = census
+    ? new Map((census.data["egghead_User"] ?? []).map((row) => [row["id"], date(row["createdAt"])]))
+    : selectedCreation;
   const creationTimes = census
     ? [...census.matches]
         .filter(([, match]) => !clockless(match.hmac))
-        .map(([id]) =>
-          date(census.data["egghead_User"]?.find((row) => row["id"] === id)?.["createdAt"]),
-        )
+        .map(([id]) => censusCreation.get(id) ?? null)
     : users;
   const importClusters = { tombstones: clusters(tombstones), users: clusters(creationTimes) };
   const codes: string[] = [];
   // Unknown erasure times are an explicitly held fourth group, never a fallback date.
   if (
-    [...input.matches].some(([id, match]) => {
-      if (clockless(match.hmac)) return false;
-      const row = input.data["egghead_User"]?.find((user) => user["id"] === id);
-      return row !== undefined && date(row["createdAt"]) === null;
-    })
+    [...input.matches].some(
+      ([id, match]) =>
+        !clockless(match.hmac) && selectedCreation.has(id) && selectedCreation.get(id) === null,
+    ) ||
+    (census !== undefined &&
+      [...census.matches].some(
+        ([id, match]) => !clockless(match.hmac) && (censusCreation.get(id) ?? null) === null,
+      ))
   )
     codes.push("SOURCE_DATE_MISSING");
   const unreviewedCreationClusters = importClusters.users.filter((cluster) =>
@@ -242,15 +248,7 @@ export function temporalEvidence(input: {
       .filter(
         ([id, match]) =>
           !clockless(match.hmac) &&
-          Math.floor(
-            (date(
-              (census?.data ?? input.data)["egghead_User"]?.find((row) => row["id"] === id)?.[
-                "createdAt"
-              ],
-            ) ?? -Infinity) / 1000,
-          ) *
-            1000 ===
-            cluster.timestamp,
+          Math.floor((censusCreation.get(id) ?? -Infinity) / 1000) * 1000 === cluster.timestamp,
       )
       .some(
         ([id]) => !input.key || !input.reviewedSubjects?.has(keyed(id, input.key).slice(0, 16)),
