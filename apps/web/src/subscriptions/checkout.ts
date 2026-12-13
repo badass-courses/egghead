@@ -32,7 +32,7 @@ import {
   FixedMessageError,
   safeErrorSummary,
 } from "./alerts";
-import { getCurrentSubscriptionForUser, hasImportedSubscriptionAccess } from "./status";
+import { getCurrentSubscriptionForUser, hasLibraryAccess } from "./status";
 import { subscriptionCheckoutQuantitySchema } from "./team-contracts";
 
 import { productionWriterRequested } from "./production";
@@ -257,7 +257,7 @@ export async function createMembershipCheckout(input: {
   if (currentSubscription) {
     return { status: "refused", reason: "existing" } as const;
   }
-  if (await hasImportedSubscriptionAccess(user.id))
+  if (await hasLibraryAccess(user.id))
     return { status: "refused", reason: "already-covered" } as const;
 
   if (!subscriptionCheckoutQuantitySchema.safeParse(quantity).success)

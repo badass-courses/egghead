@@ -5,6 +5,7 @@ import { useState } from "react";
 import { Button } from "@egghead/ui/button";
 
 import { startSubscriptionCheckout } from "./actions";
+import { classicPricing, individualSignIn } from "../../subscriptions/individual-pricing";
 
 import { proSeatCents, type ProInterval } from "../../subscriptions/public-offer";
 import { MAX_TEAM_SEATS, MIN_TEAM_SEATS } from "../../subscriptions/team-contracts";
@@ -25,6 +26,7 @@ export type SubscriptionOption = {
 
 type SubscriptionOptionsProps = {
   individual?: boolean;
+  allowClassic?: boolean;
   checkoutAvailable: boolean;
   configured: boolean;
   options: SubscriptionOption[];
@@ -53,6 +55,7 @@ function IncludedIcon() {
 
 export function SubscriptionOptions({
   individual = false,
+  allowClassic = false,
   checkoutAvailable,
   configured,
   options,
@@ -152,11 +155,18 @@ export function SubscriptionOptions({
           {individual ? (
             <div className="grid gap-2 text-sm">
               <p>
-                For existing egghead accounts. Sign in and watch your paid lessons on this site.
+                For existing free accounts. Sign in, watch Pro lessons and manage your plan here on
+                the new egghead site.
               </p>
-              <a className="underline" href="https://egghead.io/pricing">
-                New to egghead or buying for a team? Use the main site.
-              </a>
+              {allowClassic ? (
+                <a className="underline" href={classicPricing(selectedOption.volume)}>
+                  New account, previous subscription or team? Continue on egghead.io.
+                </a>
+              ) : (
+                <Link className="underline" href="/checkout/support">
+                  Need help with a payment?
+                </Link>
+              )}
             </div>
           ) : (
             <div className="mx-auto grid w-full max-w-[24rem] gap-2">
@@ -219,9 +229,7 @@ export function SubscriptionOptions({
           <Link
             className="press inline-flex items-center justify-center rounded-full border border-yolk-shadow/40 bg-yolk-grad px-9 pt-[17px] pb-[15px] text-lg font-extrabold text-yolk-foreground shadow-btn hover:shadow-btn-hover"
             href={
-              individual
-                ? "/login?callbackUrl=%2Fpricing%3Fcheckout%3Dindividual"
-                : "/login?callbackUrl=/pricing"
+              individual ? individualSignIn(selectedOption.volume) : "/login?callbackUrl=/pricing"
             }
           >
             Sign in to subscribe

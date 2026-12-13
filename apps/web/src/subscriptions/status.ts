@@ -1,5 +1,5 @@
 import { and, desc, eq, gt, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
-import { readAccessEntitlementsForUser } from "../access/evaluate";
+import { evaluateAccessEntitlementRows, readAccessEntitlementsForUser } from "../access/evaluate";
 import { getCourseBuilderAdapter, getEggheadDatabase } from "../db/adapter";
 import { entitlements, merchantCustomer, merchantSubscription, subscription } from "../db/schema";
 import {
@@ -18,9 +18,14 @@ function subscriptionLink(indexed: SQLWrapper, reference: SQLWrapper) {
   return sql`(${indexed} = ${reference} COLLATE utf8mb4_unicode_ci AND ${indexed} = CAST(${reference} AS BINARY))`;
 }
 
-/** Imported members can already play lessons without a native billing row.
- * Use the lesson reader's expiry, deletion and team rules for both entry points.
- */
+/** Use the lesson reader without a playlist. Lifetime and staff access also
+ * cover the library, while a purchase of one course does not. */
+export async function hasLibraryAccess(userId: string) {
+  return evaluateAccessEntitlementRows(await readAccessEntitlementsForUser(userId), {}).granted;
+}
+
+/** Fulfillment can be replayed after the new seat exists. Never classify
+ * the seat this very payment created as a second subscription. */
 export async function hasImportedSubscriptionAccess(userId: string) {
   const rows = await readAccessEntitlementsForUser(userId);
   return rows.some(

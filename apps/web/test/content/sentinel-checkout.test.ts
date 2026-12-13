@@ -49,7 +49,7 @@ vi.mock("../../src/subscriptions/personal-organization", () => ({
 }));
 vi.mock("../../src/subscriptions/status", () => ({
   getCurrentSubscriptionForUser: deps.subscription,
-  hasImportedSubscriptionAccess: async () => false,
+  hasLibraryAccess: async () => false,
 }));
 vi.mock("../../src/access/erasure-suppression", () => ({
   runtimeSuppressionCheck: () => async () => false,
