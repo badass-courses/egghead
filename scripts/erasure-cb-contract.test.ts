@@ -122,10 +122,10 @@ void test("all recursive migration and scripts/sql CREATEs have explicit erasure
   assert.deepEqual(createdTables(auditDdl, "scripts/sql/returned-payer-lift.sql"), [
     "egghead_ErasureSuppressionAudit",
   ]);
-  // 13: egghead_LegacyIdentityIndex and its run table. The index's emailHmac and
+  // 14: egghead_LegacyIdentityIndex, its run table and its lock table. The index's emailHmac and
   // railsUserId are unmapped identity columns, so the pass refuses until an
   // erasure policy lands (erasure-cb-pass.test.ts proves the refusal natively).
-  assert.equal(result.tables, 13);
+  assert.equal(result.tables, 14);
   assert.ok(result.files >= 10);
 });
 void test("CREATE parser handles quotes, qualifiers and IF NOT EXISTS; never silently misses a second CREATE", () => {

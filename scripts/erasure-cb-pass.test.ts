@@ -383,7 +383,7 @@ void test("legacy identity index migration: unmapped identity columns refuse app
     .split(";")
     .map((statement) => statement.trim())
     .filter(Boolean);
-  assert.equal(statements.length, 2);
+  assert.equal(statements.length, 4);
   await sequence(statements, async (statement) => {
     await db.query(statement);
   });
@@ -401,8 +401,9 @@ void test("legacy identity index migration: unmapped identity columns refuse app
       "unmapped identity column: egghead_LegacyIdentityIndex.emailHmac",
       "unmapped identity column: egghead_LegacyIdentityIndex.railsUserId",
     ]);
-    // The run-marker table holds no identity column and adds no blocker.
+    // The run-marker and lock tables hold no identity column and add no blocker.
     assert.ok(!plan.blockers.some((b) => b.includes("egghead_LegacyIdentityIndexRun")));
+    assert.ok(!plan.blockers.some((b) => b.includes("egghead_LegacyIdentityIndexLock")));
     const receipt = publicReceipt({
       plan,
       key,
@@ -442,6 +443,7 @@ void test("legacy identity index migration: unmapped identity columns refuse app
   } finally {
     await db.query("DROP TABLE egghead_LegacyIdentityIndex");
     await db.query("DROP TABLE egghead_LegacyIdentityIndexRun");
+    await db.query("DROP TABLE egghead_LegacyIdentityIndexLock");
   }
 });
 void test("session without creation date preserves rather than guessing", async () => {

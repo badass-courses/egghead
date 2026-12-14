@@ -147,18 +147,17 @@ export async function applyLegacyIdentityLoad(
   if (!Number.isSafeInteger(run.batchSize) || run.batchSize < 1 || run.batchSize > 5000)
     throw new LegacyIdentityLoadRefused("batch_size_invalid");
   const runId = legacyIdentityRunId(run.inputSha256, run.startedAt);
-  await writer.startRun({
+  const started = await writer.startRun({
     runId,
     inputSha256: run.inputSha256,
     rowCount: plan.rows.length,
     startedAt: run.startedAt,
   });
-  const stampedRun = { runId, refreshedAt: run.startedAt };
   const batches = (
-    await mapInOrder(chunks(plan.rows, run.batchSize), (batch) => writer.upsert(batch, stampedRun))
+    await mapInOrder(chunks(plan.rows, run.batchSize), (batch) => writer.upsert(batch, started))
   ).length;
-  const stamped = await writer.countRun(runId);
+  const stamped = await writer.countRun(started);
   if (stamped !== plan.rows.length) throw new LegacyIdentityLoadRefused("readback_mismatch");
   await writer.completeRun(runId, (run.now ?? Date.now)());
-  return { runId, batches, upserted: plan.rows.length, stamped };
+  return { runId, seq: started.seq, batches, upserted: plan.rows.length, stamped };
 }

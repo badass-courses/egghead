@@ -62,7 +62,11 @@ export type LegacyIdentityStoreCode =
   | "index_run_complete_failed"
   | "index_run_abandon_failed"
   /** Another run is open and younger than OPEN_RUN_BOUND_MS: single writer. */
-  | "index_run_open";
+  | "index_run_open"
+  /** The run was abandoned by an operator: it can never write or complete. */
+  | "index_run_abandoned"
+  /** A completed run has a higher seq: this run can never write or complete. */
+  | "index_run_superseded";
 
 /** An open run younger than this blocks a new one. Older, it is presumed dead;
  * an operator can also abandon it explicitly at any age.
@@ -97,10 +101,10 @@ export type LegacyIdentityHit = {
 
 export type LegacyIdentityRow = LegacyIdentityHit & { readonly emailHmac: string };
 
-/** The newest fully loaded run. Rows count only if that run (or a later one)
- * stamped them: `refreshedAt >= startedAt`.
+/** The newest fully loaded run, newest by its database sequence. Rows count
+ * only if that run (or a later one) wrote them: `sourceRunSeq >= seq`.
  */
-export type CompletedRun = { readonly startedAt: number; readonly completedAt: number };
+export type CompletedRun = { readonly seq: number; readonly completedAt: number };
 
 const hitRows = z.array(
   z.object({
@@ -108,41 +112,56 @@ const hitRows = z.array(
     hasLiveRailsSubscription: z.union([z.literal(0), z.literal(1)]),
   }),
 );
-const millis = z
+const whole = z
   .string()
   .regex(/^[0-9]{1,15}$/)
   .transform(Number);
-const completedRows = z.array(z.object({ startedAt: millis, completedAt: millis }));
+const completedRows = z.array(z.object({ seq: whole, completedAt: whole }));
+const runStateRows = z.array(
+  z.object({
+    seq: whole,
+    completedAt: whole.nullable(),
+    abandonedAt: whole.nullable(),
+  }),
+);
 const countRows = z.array(z.object({ n: z.union([z.number(), z.string()]) }));
 const affected = z.object({ affectedRows: z.number() });
+const lockRows = z.array(z.object({ id: z.literal(1) })).length(1);
+
+function assertSeq(seq: number) {
+  if (!Number.isSafeInteger(seq) || seq < 1) throw new Error("invalid run sequence");
+  return seq;
+}
 
 /** Read side for start-time routing. SELECT only. */
 export function legacyIdentityIndexReader(client: SqlQueryClient) {
   return {
     /**
      * Only rows the newest completed run (or a later, possibly unfinished one)
-     * stamped. A row no full run has touched since, such as an address a Rails
+     * wrote. A row no full run has touched since, such as an address a Rails
      * user changed away from, is kept in the table but is no hit.
      */
-    lookup: (emailHmac: string, eligibleFrom: number): Promise<readonly LegacyIdentityHit[]> =>
+    lookup: (emailHmac: string, eligibleFromSeq: number): Promise<readonly LegacyIdentityHit[]> =>
       sanitized("index_lookup_failed", async () => {
         if (!EMAIL_HMAC.test(emailHmac)) throw new Error("invalid digest");
-        if (!Number.isSafeInteger(eligibleFrom)) throw new Error("invalid floor");
         // Text protocol: MySQL 8.4 refuses numeric binary LIMIT parameters.
         const [rows] = await client.query(
-          "SELECT CAST(railsUserId AS CHAR) AS railsUserId, hasLiveRailsSubscription FROM egghead_LegacyIdentityIndex WHERE emailHmac = ? AND refreshedAt >= ? ORDER BY railsUserId LIMIT 16",
-          [emailHmac, eligibleFrom],
+          "SELECT CAST(railsUserId AS CHAR) AS railsUserId, hasLiveRailsSubscription FROM egghead_LegacyIdentityIndex AS li WHERE li.emailHmac = ? AND li.sourceRunSeq >= ? ORDER BY li.railsUserId LIMIT 16",
+          [emailHmac, assertSeq(eligibleFromSeq)],
         );
         return hitRows.parse(rows).map((row) => ({
           railsUserId: parseRailsUserId(row.railsUserId),
           hasLiveRailsSubscription: row.hasLiveRailsSubscription === 1,
         }));
       }),
-    /** Newest completed run, or null. Incomplete runs never count. */
+    /** Newest completed run by seq, or null. Incomplete runs never count.
+     * ORDER BY names the table column: a bare `seq` would bind to the CHAR
+     * alias and sort as text, ranking run 9 above run 14.
+     */
     newestCompletedRun: (): Promise<CompletedRun | null> =>
       sanitized("index_run_read_failed", async () => {
         const [rows] = await client.query(
-          "SELECT CAST(startedAt AS CHAR) AS startedAt, CAST(completedAt AS CHAR) AS completedAt FROM egghead_LegacyIdentityIndexRun WHERE completedAt IS NOT NULL ORDER BY completedAt DESC LIMIT 1",
+          "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt FROM egghead_LegacyIdentityIndexRun AS run WHERE run.completedAt IS NOT NULL ORDER BY run.seq DESC LIMIT 1",
         );
         return completedRows.parse(rows)[0] ?? null;
       }),
@@ -158,25 +177,77 @@ export type LegacyIdentityRun = {
   readonly startedAt: number;
 };
 
+/** A started run: its id, its database sequence and its (informational) start. */
+export type StartedRun = {
+  readonly runId: string;
+  readonly seq: number;
+  readonly refreshedAt: number;
+};
+
+/** One transaction on the loader's dedicated connection (never a pool). */
+async function inTransaction<T>(client: SqlQueryClient, work: () => Promise<T>): Promise<T> {
+  await client.query("START TRANSACTION");
+  try {
+    const result = await work();
+    await client.query("COMMIT");
+    return result;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  }
+}
+
+/**
+ * Single writer: the singleton lock row, taken first. A plain row lock, so it
+ * serializes start, complete and abandon at READ COMMITTED and REPEATABLE READ
+ * alike. Every decision read after it is a locking read, which sees the latest
+ * committed rows whatever the isolation level or snapshot.
+ */
+function underLock<T>(client: SqlQueryClient, work: () => Promise<T>): Promise<T> {
+  return inTransaction(client, async () => {
+    const [rows] = await client.query(
+      "SELECT id FROM egghead_LegacyIdentityIndexLock WHERE id = 1 FOR UPDATE",
+    );
+    lockRows.parse(rows);
+    return work();
+  });
+}
+
+/** Locking read of one run's state, or a fixed refusal. */
+async function lockedRunState(client: SqlQueryClient, runId: string) {
+  const [rows] = await client.query(
+    "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt, CAST(abandonedAt AS CHAR) AS abandonedAt FROM egghead_LegacyIdentityIndexRun WHERE runId = ? FOR UPDATE",
+    [assertSourceRunId(runId)],
+  );
+  const state = runStateRows.parse(rows)[0];
+  if (!state) throw new Error("unknown run");
+  return state;
+}
+
+/** True when a completed run has a higher seq: this run can no longer move the floor. */
+async function superseded(client: SqlQueryClient, seq: number) {
+  const [rows] = await client.query(
+    "SELECT COUNT(*) AS n FROM egghead_LegacyIdentityIndexRun WHERE completedAt IS NOT NULL AND seq > ? FOR SHARE",
+    [seq],
+  );
+  return Number(countRows.parse(rows)[0]?.n ?? 0) > 0;
+}
+
 /** Loader write side. Upsert only, never delete. Idempotent: rerunning the same
  * input leaves the same (emailHmac, railsUserId, flag) set.
  */
 export function legacyIdentityIndexWriter(client: SqlQueryClient) {
   return {
-    /**
-     * Single writer. The open-run check and the insert share one transaction;
-     * FOR UPDATE takes next-key locks on the open range, so two loaders starting
-     * together cannot both pass: InnoDB rolls one back as a deadlock and it
-     * refuses. Needs a dedicated connection (the loader's), never a pool.
+    /** Under the lock: refuse while another run is open and younger than the
+     * bound, then insert. The database assigns seq.
      */
-    startRun: (run: LegacyIdentityRun) =>
+    startRun: (run: LegacyIdentityRun): Promise<StartedRun> =>
       sanitized("index_run_start_failed", async () => {
         assertSourceRunId(run.runId);
         if (!SHA256.test(run.inputSha256)) throw new Error("invalid digest");
-        await client.query("START TRANSACTION");
-        try {
+        return underLock(client, async () => {
           const [open] = await client.query(
-            "SELECT COUNT(*) AS n FROM egghead_LegacyIdentityIndexRun WHERE completedAt IS NULL AND abandonedAt IS NULL AND startedAt > ? FOR UPDATE",
+            "SELECT COUNT(*) AS n FROM egghead_LegacyIdentityIndexRun WHERE completedAt IS NULL AND abandonedAt IS NULL AND startedAt > ? FOR SHARE",
             [run.startedAt - OPEN_RUN_BOUND_MS],
           );
           if (Number(countRows.parse(open)[0]?.n ?? 0) > 0)
@@ -185,35 +256,39 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
             "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, completedAt, abandonedAt) VALUES (?, ?, ?, ?, NULL, NULL)",
             [run.runId, run.inputSha256, run.rowCount, run.startedAt],
           );
-          await client.query("COMMIT");
-        } catch (error) {
-          await client.query("ROLLBACK");
-          throw error;
-        }
+          const { seq } = await lockedRunState(client, run.runId);
+          return { runId: run.runId, seq, refreshedAt: run.startedAt };
+        });
       }),
-    /** Explicit operator action: marks an open run dead so a new one can start.
-     * An abandoned run can never complete, even if its process resumes.
+    /** Explicit operator action, under the lock: marks an open run dead so a
+     * new one can start. An abandoned run can never write or complete again.
      */
     abandonRun: (runId: string, abandonedAt: number) =>
-      sanitized("index_run_abandon_failed", async () => {
-        const [result] = await client.query(
-          "UPDATE egghead_LegacyIdentityIndexRun SET abandonedAt = ? WHERE runId = ? AND completedAt IS NULL AND abandonedAt IS NULL",
-          [abandonedAt, assertSourceRunId(runId)],
-        );
-        if (affected.parse(result).affectedRows !== 1) throw new Error("not open");
-      }),
-    /** refreshedAt is the run's startedAt, so every row a run touches is
-     * eligible once that run, or any earlier one, is the newest completed run.
+      sanitized("index_run_abandon_failed", () =>
+        underLock(client, async () => {
+          const [result] = await client.query(
+            "UPDATE egghead_LegacyIdentityIndexRun SET abandonedAt = ? WHERE runId = ? AND completedAt IS NULL AND abandonedAt IS NULL",
+            [abandonedAt, assertSourceRunId(runId)],
+          );
+          if (affected.parse(result).affectedRows !== 1) throw new Error("not open");
+        }),
+      ),
+    /**
+     * One batch, one transaction. It first locks its own run row (abandon and
+     * complete update that row, so they wait for the batch or it waits for
+     * them) and refuses if the run is abandoned or superseded. The upsert is
+     * then monotonic by seq: a row written by a higher seq is never replaced.
+     * MySQL applies these assignments left to right and later ones see earlier
+     * results, so sourceRunSeq is assigned last and the guarded columns compare
+     * against the stored value. No clock decides anything here.
+     * VALUES() rather than a row alias: Vitess parses the older form.
      */
-    upsert: (
-      rows: readonly LegacyIdentityRow[],
-      run: { readonly runId: string; readonly refreshedAt: number },
-    ) =>
+    upsert: (rows: readonly LegacyIdentityRow[], run: StartedRun) =>
       sanitized("index_upsert_failed", async () => {
         assertSourceRunId(run.runId);
+        assertSeq(run.seq);
         if (!Number.isSafeInteger(run.refreshedAt) || run.refreshedAt <= 0)
           throw new Error("invalid refresh time");
-        if (!rows.length) return;
         const values = rows.map((row) => {
           if (!EMAIL_HMAC.test(row.emailHmac)) throw new Error("invalid digest");
           return [
@@ -222,35 +297,52 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
             row.hasLiveRailsSubscription ? 1 : 0,
             run.refreshedAt,
             run.runId,
+            run.seq,
           ];
         });
-        // Monotonic: a row stamped by a newer run is never replaced, so a
-        // resumed older load cannot pull a current row below the eligibility
-        // floor or revert its live flag. MySQL applies these assignments left to
-        // right and later ones see earlier results, so refreshedAt is assigned
-        // last and the two guarded columns compare against the stored value.
-        // VALUES() rather than a row alias: Vitess parses the older form.
-        await client.query(
-          "INSERT INTO egghead_LegacyIdentityIndex (emailHmac, railsUserId, hasLiveRailsSubscription, refreshedAt, sourceRunId) VALUES ? ON DUPLICATE KEY UPDATE hasLiveRailsSubscription = IF(VALUES(refreshedAt) >= refreshedAt, VALUES(hasLiveRailsSubscription), hasLiveRailsSubscription), sourceRunId = IF(VALUES(refreshedAt) >= refreshedAt, VALUES(sourceRunId), sourceRunId), refreshedAt = GREATEST(refreshedAt, VALUES(refreshedAt))",
-          [values],
-        );
+        await inTransaction(client, async () => {
+          const state = await lockedRunState(client, run.runId);
+          if (state.seq !== run.seq) throw new Error("run sequence mismatch");
+          if (state.abandonedAt !== null)
+            throw new LegacyIdentityStoreFailed("index_run_abandoned");
+          if (await superseded(client, run.seq))
+            throw new LegacyIdentityStoreFailed("index_run_superseded");
+          if (!values.length) return;
+          const newer = "VALUES(sourceRunSeq) >= sourceRunSeq";
+          await client.query(
+            `INSERT INTO egghead_LegacyIdentityIndex (emailHmac, railsUserId, hasLiveRailsSubscription, refreshedAt, sourceRunId, sourceRunSeq) VALUES ? ON DUPLICATE KEY UPDATE hasLiveRailsSubscription = IF(${newer}, VALUES(hasLiveRailsSubscription), hasLiveRailsSubscription), refreshedAt = IF(${newer}, VALUES(refreshedAt), refreshedAt), sourceRunId = IF(${newer}, VALUES(sourceRunId), sourceRunId), sourceRunSeq = GREATEST(sourceRunSeq, VALUES(sourceRunSeq))`,
+            [values],
+          );
+        });
       }),
-    countRun: (runId: string): Promise<number> =>
+    countRun: (run: StartedRun): Promise<number> =>
       sanitized("index_count_failed", async () => {
         const [rows] = await client.query(
-          "SELECT COUNT(*) AS n FROM egghead_LegacyIdentityIndex WHERE sourceRunId = ?",
-          [assertSourceRunId(runId)],
+          "SELECT COUNT(*) AS n FROM egghead_LegacyIdentityIndex WHERE sourceRunSeq = ? AND sourceRunId = ?",
+          [assertSeq(run.seq), assertSourceRunId(run.runId)],
         );
         return Number(countRows.parse(rows)[0]?.n ?? 0);
       }),
-    /** Marks a run complete exactly once, after the caller's count readback. */
+    /**
+     * Under the lock, after the caller's count readback: completes the run only
+     * if it is open, not abandoned, and no completed run has a higher seq, so
+     * the eligibility floor never moves backwards.
+     */
     completeRun: (runId: string, completedAt: number) =>
-      sanitized("index_run_complete_failed", async () => {
-        const [result] = await client.query(
-          "UPDATE egghead_LegacyIdentityIndexRun SET completedAt = ? WHERE runId = ? AND completedAt IS NULL AND abandonedAt IS NULL",
-          [completedAt, assertSourceRunId(runId)],
-        );
-        if (affected.parse(result).affectedRows !== 1) throw new Error("not recorded");
-      }),
+      sanitized("index_run_complete_failed", () =>
+        underLock(client, async () => {
+          const state = await lockedRunState(client, runId);
+          if (state.abandonedAt !== null)
+            throw new LegacyIdentityStoreFailed("index_run_abandoned");
+          if (state.completedAt !== null) throw new Error("already complete");
+          if (await superseded(client, state.seq))
+            throw new LegacyIdentityStoreFailed("index_run_superseded");
+          const [result] = await client.query(
+            "UPDATE egghead_LegacyIdentityIndexRun SET completedAt = ? WHERE runId = ? AND completedAt IS NULL AND abandonedAt IS NULL",
+            [completedAt, assertSourceRunId(runId)],
+          );
+          if (affected.parse(result).affectedRows !== 1) throw new Error("not recorded");
+        }),
+      ),
   };
 }

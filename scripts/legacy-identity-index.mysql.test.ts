@@ -13,6 +13,7 @@ import { legacyIdentityHmac, legacyIdentityKey } from "../apps/web/src/signup/le
 import {
   LegacyIdentityStoreFailed,
   OPEN_RUN_BOUND_MS,
+  legacyIdentityIndexReader,
   legacyIdentityIndexWriter,
   legacyIdentityRunId,
   parseRailsUserId,
@@ -93,7 +94,8 @@ before(async () => {
   await db.query(`CREATE DATABASE \`${schema}\``);
   await db.changeUser({ database: schema });
   const statements = migrationStatements();
-  assert.equal(statements.length, 2);
+  // Three tables and the lock row seed.
+  assert.equal(statements.length, 4);
   await mapInOrder(statements, (statement) => db.query(statement));
   await db.query(liveTable("egghead_User"));
   await db.query(liveTable("egghead_ErasureSuppression"));
@@ -127,6 +129,7 @@ const rowsSchema = z.array(
     hasLiveRailsSubscription: z.number(),
     refreshedAt: z.string(),
     sourceRunId: z.string(),
+    sourceRunSeq: z.string(),
   }),
 );
 /** Row identity without the run stamp and refresh time, which every run advances. */
@@ -139,7 +142,7 @@ function identity(rows: z.infer<typeof rowsSchema>) {
 }
 async function indexRows() {
   const [rows] = await db.query(
-    "SELECT emailHmac, CAST(railsUserId AS CHAR) AS railsUserId, hasLiveRailsSubscription, CAST(refreshedAt AS CHAR) AS refreshedAt, sourceRunId FROM egghead_LegacyIdentityIndex ORDER BY emailHmac, railsUserId",
+    "SELECT emailHmac, CAST(railsUserId AS CHAR) AS railsUserId, hasLiveRailsSubscription, CAST(refreshedAt AS CHAR) AS refreshedAt, sourceRunId, CAST(sourceRunSeq AS CHAR) AS sourceRunSeq FROM egghead_LegacyIdentityIndex ORDER BY emailHmac, railsUserId",
   );
   return rowsSchema.parse(rows);
 }
@@ -150,11 +153,17 @@ const runRows = z.array(
     rowCount: z.number(),
     startedAt: z.string(),
     completedAt: z.string().nullable(),
+    seq: z.string(),
   }),
 );
+async function runSeq(runId: string) {
+  const run = (await runs()).find((candidate) => candidate.runId === runId);
+  assert.ok(run);
+  return Number(run.seq);
+}
 async function runs() {
   const [rows] = await db.query(
-    "SELECT runId, inputSha256, rowCount, CAST(startedAt AS CHAR) AS startedAt, CAST(completedAt AS CHAR) AS completedAt FROM egghead_LegacyIdentityIndexRun ORDER BY startedAt",
+    "SELECT runId, inputSha256, rowCount, CAST(startedAt AS CHAR) AS startedAt, CAST(completedAt AS CHAR) AS completedAt, CAST(seq AS CHAR) AS seq FROM egghead_LegacyIdentityIndexRun AS run ORDER BY run.seq",
   );
   return runRows.parse(rows);
 }
@@ -268,7 +277,7 @@ void test("a partial load never makes the index fresh: rows present, run incompl
   assert.match(again.stderr, /index_run_abandon_failed/);
   await assert.rejects(
     legacyIdentityIndexWriter(db).completeRun(legacyIdentityRunId(sha256, startedAt), Date.now()),
-    /index_run_complete_failed/,
+    /index_run_abandoned/,
   );
 });
 
@@ -363,12 +372,15 @@ void test("loader: dry-run counts, wrong targets refused, apply twice is idempot
       "egghead_LegacyIdentityIndex.hasLiveRailsSubscription",
       "egghead_LegacyIdentityIndex.refreshedAt",
       "egghead_LegacyIdentityIndex.sourceRunId",
+      "egghead_LegacyIdentityIndex.sourceRunSeq",
+      "egghead_LegacyIdentityIndexLock.id",
       "egghead_LegacyIdentityIndexRun.runId",
       "egghead_LegacyIdentityIndexRun.inputSha256",
       "egghead_LegacyIdentityIndexRun.rowCount",
       "egghead_LegacyIdentityIndexRun.startedAt",
       "egghead_LegacyIdentityIndexRun.completedAt",
       "egghead_LegacyIdentityIndexRun.abandonedAt",
+      "egghead_LegacyIdentityIndexRun.seq",
     ],
   );
 });
@@ -522,14 +534,16 @@ void test("overlapping loads: a resumed older run cannot revert rows a newer com
     kind: "rails",
     reason: "live_rails_subscription",
   });
-  // Run 2's process wakes up anyway: it writes every row with its older stamp,
-  // then crashes. Its completion is refused because it was abandoned.
-  await writer.upsert(plan2.rows, { runId: run2, refreshedAt: startedRun2 });
-  await assert.rejects(writer.completeRun(run2, Date.now()), /index_run_complete_failed/);
-  // Every run-3 row keeps run 3's stamp and flag: still eligible, still live.
+  // Run 2's process wakes up anyway, its clock now ahead of everyone's. It
+  // can't write and can't complete: it was abandoned.
+  const run2Started = { runId: run2, seq: await runSeq(run2), refreshedAt: Date.now() + 3_600_000 };
+  await assert.rejects(writer.upsert(plan2.rows, run2Started), /index_run_abandoned/);
+  await assert.rejects(writer.completeRun(run2, Date.now() + 3_600_000), /index_run_abandoned/);
+  // Every run-3 row keeps run 3's seq, stamp and flag: still eligible, still live.
   const rows = await indexRows();
   assert.equal(rows.length, EXPECTED_COUNTS.indexRows);
   assert.ok(rows.every((row) => row.sourceRunId === run3.runId));
+  assert.ok(rows.every((row) => row.sourceRunSeq === String(run3.seq)));
   assert.ok(rows.every((row) => row.refreshedAt === String(startedRun3)));
   assert.deepEqual(await routeFor(PEOPLE.linkable), {
     kind: "rails",
@@ -546,6 +560,57 @@ void test("overlapping loads: a resumed older run cannot revert rows a newer com
       { kind: "existing_cb_account" },
     ],
   );
+});
+
+void test("expired un-abandoned run: its late writes can't regress newer rows, and its completion can't move the floor back", async () => {
+  const writer = legacyIdentityIndexWriter(db);
+  // Run 2 started over 6 hours ago (by its clock), wrote one batch and stalled.
+  // It was never abandoned; past the bound it no longer blocks a new run.
+  const startedRun2 = Date.now() - OPEN_RUN_BOUND_MS - 60_000;
+  const run2Sha = "a".repeat(64);
+  const run2 = legacyIdentityRunId(run2Sha, startedRun2);
+  const plan2 = await plan();
+  await assert.rejects(
+    applyLegacyIdentityLoad(crashingAfter(1), plan2, {
+      inputSha256: run2Sha,
+      startedAt: startedRun2,
+      batchSize: 2,
+    }),
+    /simulated crash/,
+  );
+  // Run 3 starts and writes every row (the linkable user is now live), not yet complete.
+  const plan3 = await plan({ linkableLive: true });
+  await sleep(1100);
+  const run3 = await writer.startRun({
+    runId: legacyIdentityRunId("b".repeat(64), Date.now()),
+    inputSha256: "b".repeat(64),
+    rowCount: plan3.rows.length,
+    startedAt: Date.now(),
+  });
+  const run2Started = { runId: run2, seq: await runSeq(run2), refreshedAt: startedRun2 };
+  assert.ok(run3.seq > run2Started.seq);
+  await writer.upsert(plan3.rows, run3);
+  // Run 2 resumes with a clock far ahead and rewrites every row. Nothing has
+  // superseded it yet, so the batch runs, but seq ordering keeps run 3's rows.
+  await writer.upsert(plan2.rows, { ...run2Started, refreshedAt: Date.now() + 3_600_000 });
+  assert.equal(await writer.countRun(run3), EXPECTED_COUNTS.indexRows);
+  await writer.completeRun(run3.runId, Date.now());
+  // Now superseded: run 2 can neither write nor complete, whatever its clock says.
+  await assert.rejects(writer.completeRun(run2, Date.now() + 3_600_000), /index_run_superseded/);
+  await assert.rejects(writer.upsert(plan2.rows, run2Started), /index_run_superseded/);
+  const floor = await legacyIdentityIndexReader(db).newestCompletedRun();
+  assert.equal(floor?.seq, run3.seq);
+  const rows = await indexRows();
+  assert.ok(
+    rows.filter((row) => row.sourceRunSeq === String(run3.seq)).length ===
+      EXPECTED_COUNTS.indexRows,
+  );
+  assert.ok(!rows.some((row) => row.sourceRunId === run2));
+  assert.deepEqual(await routeFor(PEOPLE.linkable), {
+    kind: "rails",
+    reason: "live_rails_subscription",
+  });
+  assert.deepEqual(await routeFor(PEOPLE.fresh), { kind: "cb_new" });
 });
 
 void test("email change: the old address's row is kept but ineligible, so it is no hit, never a link", async () => {
@@ -581,49 +646,74 @@ void test("email change: the old address's row is kept but ineligible, so it is 
   );
 });
 
-void test("single writer: concurrent starts admit exactly one; an open run past the bound does not block", async () => {
-  const second = await mysql.createConnection({ uri: schemaUrl.href, timezone: "Z" });
+/** Two loaders racing to start, each on its own connection at `level`. */
+async function raceStarts(level: "READ COMMITTED" | "REPEATABLE READ", startedAt: number) {
+  const connections = await Promise.all(
+    [0, 1].map(() => mysql.createConnection({ uri: schemaUrl.href, timezone: "Z" })),
+  );
   try {
-    const startedAt = Date.now() + 10_000;
+    const levels = await Promise.all(
+      connections.map(async (connection) => {
+        await connection.query(`SET SESSION TRANSACTION ISOLATION LEVEL ${level}`);
+        const [rows] = await connection.query("SELECT @@transaction_isolation AS level");
+        return z.array(z.object({ level: z.string() })).parse(rows)[0]?.level;
+      }),
+    );
+    const expected = level.replace(" ", "-");
+    assert.deepEqual(levels, [expected, expected]);
+    console.info(`single-writer race: isolation ${levels.join(", ")}`);
+    const shas = ["1".repeat(64), "2".repeat(64)];
     const attempts = await Promise.allSettled(
-      [
-        { client: db, sha: "1".repeat(64) },
-        { client: second, sha: "2".repeat(64) },
-      ].map(({ client, sha }) =>
-        legacyIdentityIndexWriter(client).startRun({
+      connections.map((connection, index) => {
+        const sha = shas[index] ?? "";
+        return legacyIdentityIndexWriter(connection).startRun({
           runId: legacyIdentityRunId(sha, startedAt),
           inputSha256: sha,
           rowCount: 1,
           startedAt,
-        }),
-      ),
+        });
+      }),
     );
-    const won = attempts.filter((attempt) => attempt.status === "fulfilled");
-    const lost = attempts.filter((attempt) => attempt.status === "rejected");
+    const won = attempts.flatMap((attempt) =>
+      attempt.status === "fulfilled" ? [attempt.value] : [],
+    );
+    const lost = attempts.flatMap((attempt) =>
+      attempt.status === "rejected" ? [attempt.reason] : [],
+    );
     assert.equal(won.length, 1);
     assert.equal(lost.length, 1);
-    assert.ok(lost.every((attempt) => attempt.reason instanceof LegacyIdentityStoreFailed));
-    const winner = attempts[0]?.status === "fulfilled" ? "1".repeat(64) : "2".repeat(64);
-    abandonViaCli(legacyIdentityRunId(winner, startedAt));
-    // A run open longer than the bound is presumed dead and does not block.
-    const stale = Date.now() - OPEN_RUN_BOUND_MS - 60_000;
-    await legacyIdentityIndexWriter(db).startRun({
-      runId: legacyIdentityRunId("3".repeat(64), stale),
-      inputSha256: "3".repeat(64),
-      rowCount: 1,
-      startedAt: stale,
-    });
-    const fresh = Date.now();
-    await legacyIdentityIndexWriter(db).startRun({
-      runId: legacyIdentityRunId("4".repeat(64), fresh),
-      inputSha256: "4".repeat(64),
-      rowCount: 1,
-      startedAt: fresh,
-    });
-    abandonViaCli(legacyIdentityRunId("4".repeat(64), fresh));
+    // The loser waited on the lock row, then saw the winner's open run.
+    assert.ok(
+      lost.every(
+        (reason) => reason instanceof LegacyIdentityStoreFailed && reason.code === "index_run_open",
+      ),
+    );
+    const [winner] = won;
+    assert.ok(winner);
+    abandonViaCli(winner.runId);
   } finally {
-    await second.end();
+    await Promise.all(connections.map((connection) => connection.end()));
   }
+}
+
+void test("single writer: concurrent starts admit exactly one at READ COMMITTED and REPEATABLE READ; an open run past the bound does not block", async () => {
+  await raceStarts("READ COMMITTED", Date.now() + 10_000);
+  await raceStarts("REPEATABLE READ", Date.now() + 20_000);
+  // A run open longer than the bound (left by a dead loader) is presumed dead
+  // and does not block a new start.
+  const stale = Date.now() - OPEN_RUN_BOUND_MS - 60_000;
+  await db.query(
+    "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt) VALUES (?, ?, 1, ?)",
+    [legacyIdentityRunId("3".repeat(64), stale), "3".repeat(64), stale],
+  );
+  const fresh = Date.now();
+  await legacyIdentityIndexWriter(db).startRun({
+    runId: legacyIdentityRunId("4".repeat(64), fresh),
+    inputSha256: "4".repeat(64),
+    rowCount: 1,
+    startedAt: fresh,
+  });
+  abandonViaCli(legacyIdentityRunId("4".repeat(64), fresh));
 });
 
 void test("a completion in the future beyond the stated skew is not freshness", async () => {
@@ -633,6 +723,10 @@ void test("a completion in the future beyond the stated skew is not freshness", 
     "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, completedAt) VALUES (?, ?, 0, ?, ?)",
     [runId, "5".repeat(64), future - 1000, future],
   );
+  // Seqs here cross a digit boundary: newest must be numeric, not text order.
+  const insertedSeq = await runSeq(runId);
+  assert.ok(insertedSeq >= 10);
+  assert.equal((await legacyIdentityIndexReader(db).newestCompletedRun())?.seq, insertedSeq);
   try {
     assert.deepEqual(await routeFor(PEOPLE.fresh), { kind: "rails", reason: "index_unavailable" });
   } finally {

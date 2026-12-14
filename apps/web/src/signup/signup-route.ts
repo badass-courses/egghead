@@ -61,10 +61,10 @@ export type SignupRouteReaders = {
     emailNormalized: string,
   ) => Promise<boolean>;
   readonly legacyIndex: {
-    /** Rows stamped at or after `eligibleFrom` only. */
+    /** Rows written by run `eligibleFromSeq` or a later run only. */
     readonly lookup: (
       emailNormalized: string,
-      eligibleFrom: number,
+      eligibleFromSeq: number,
     ) => Promise<readonly LegacyIdentityHit[]>;
     readonly newestCompletedRun: () => Promise<CompletedRun | null>;
   };
@@ -115,7 +115,7 @@ async function readIndex(
       run.completedAt - now > LEGACY_INDEX_MAX_SKEW_MS
     )
       return { kind: "unavailable" };
-    return { kind: "hits", hits: await readers.legacyIndex.lookup(emailNormalized, run.startedAt) };
+    return { kind: "hits", hits: await readers.legacyIndex.lookup(emailNormalized, run.seq) };
   } catch {
     // Missing key, missing table or a failed read: keep the buyer moving on
     // Rails. The error is dropped, never surfaced.
@@ -214,11 +214,11 @@ export function mysqlSignupRouteReaders(client: SqlQueryClient): SignupRouteRead
       }),
     legacyIndex: {
       // Key parsed per call: a missing, malformed or reused key degrades to Rails.
-      lookup: (emailNormalized, eligibleFrom) =>
+      lookup: (emailNormalized, eligibleFromSeq) =>
         guarded("index_read_failed", async () =>
           index.lookup(
             await legacyIdentityHmac(emailNormalized, await legacyIdentityKey(process.env)),
-            eligibleFrom,
+            eligibleFromSeq,
           ),
         ),
       newestCompletedRun: () => guarded("index_read_failed", () => index.newestCompletedRun()),

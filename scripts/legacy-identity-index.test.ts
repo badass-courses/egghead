@@ -56,7 +56,7 @@ import {
 
 const env = { EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: LEGACY_KEY };
 const NOW = 1_800_000_000_000;
-const RUN: CompletedRun = { startedAt: NOW - 60_000, completedAt: NOW - 1000 };
+const RUN: CompletedRun = { seq: 41, completedAt: NOW - 1000 };
 const on = <T>(work: () => Promise<T>) => withEnv({ EGGHEAD_NATIVE_SIGNUP_ENABLED: "1" }, work);
 
 void test("key: missing, malformed or uppercase is refused, and the message carries no key", async () => {
@@ -277,24 +277,21 @@ void test("routing table: every route and reason, index before the CB account", 
     [{ indexError: true }, { kind: "rails", reason: "index_unavailable" }],
     [{ run: null }, { kind: "rails", reason: "index_unavailable" }],
     [
-      { run: { startedAt: 1, completedAt: NOW - LEGACY_INDEX_MAX_AGE_MS - 1 } },
+      { run: { seq: 1, completedAt: NOW - LEGACY_INDEX_MAX_AGE_MS - 1 } },
       { kind: "rails", reason: "index_unavailable" },
     ],
-    [
-      { run: { startedAt: 1, completedAt: NOW - LEGACY_INDEX_MAX_AGE_MS }, hits: [] },
-      { kind: "cb_new" },
-    ],
+    [{ run: { seq: 1, completedAt: NOW - LEGACY_INDEX_MAX_AGE_MS }, hits: [] }, { kind: "cb_new" }],
     // A completion in the future: within the stated skew it counts, beyond it never.
     [
-      { run: { startedAt: 1, completedAt: NOW + LEGACY_INDEX_MAX_SKEW_MS }, hits: [] },
+      { run: { seq: 1, completedAt: NOW + LEGACY_INDEX_MAX_SKEW_MS }, hits: [] },
       { kind: "cb_new" },
     ],
     [
-      { run: { startedAt: 1, completedAt: NOW + LEGACY_INDEX_MAX_SKEW_MS + 1 }, hits: [] },
+      { run: { seq: 1, completedAt: NOW + LEGACY_INDEX_MAX_SKEW_MS + 1 }, hits: [] },
       { kind: "rails", reason: "index_unavailable" },
     ],
     [
-      { run: { startedAt: 1, completedAt: NOW + 365 * 24 * 60 * 60 * 1000 }, hits: [] },
+      { run: { seq: 1, completedAt: NOW + 365 * 24 * 60 * 60 * 1000 }, hits: [] },
       { kind: "rails", reason: "index_unavailable" },
     ],
   ];
@@ -305,11 +302,11 @@ void test("routing table: every route and reason, index before the CB account", 
   );
 });
 
-void test("read order and eligibility floor: the index lookup is bounded by the newest completed run's start", async () => {
+void test("read order and eligibility floor: the index lookup is bounded by the newest completed run's seq", async () => {
   assert.deepEqual((await route({ suppressed: true, existing: true })).calls, ["suppression"]);
   const { calls, floors } = await route({ existing: true, hits: [hit(1)] });
   assert.deepEqual(calls, ["suppression", "freshness", "index", "cb-link", "cb-user"]);
-  assert.deepEqual(floors, [RUN.startedAt]);
+  assert.deepEqual(floors, [RUN.seq]);
 });
 
 const LEAK = "leaky.person@example.test";
@@ -353,9 +350,9 @@ function failingOn(pattern: RegExp): SqlQueryClient {
     query: async (sql: string) => {
       if (pattern.test(sql)) throw driverError();
       if (sql.includes("LegacyIdentityIndexRun"))
-        return [[{ startedAt: String(RUN.startedAt), completedAt: String(RUN.completedAt) }], []];
+        return [[{ seq: String(RUN.seq), completedAt: String(RUN.completedAt) }], []];
       // One Rails hit, so the linked-id read is reached too.
-      if (sql.includes("FROM egghead_LegacyIdentityIndex WHERE"))
+      if (sql.includes("FROM egghead_LegacyIdentityIndex AS li WHERE"))
         return [[{ railsUserId: "7001", hasLiveRailsSubscription: 0 }], []];
       return [[], []];
     },
@@ -384,11 +381,11 @@ void test("every exported store method rethrows a driver error as a value-free f
             hasLiveRailsSubscription: false,
           },
         ],
-        { runId, refreshedAt: NOW },
+        { runId, seq: 1, refreshedAt: NOW },
       ),
       "index_upsert_failed",
     ],
-    [writer.countRun(runId), "index_count_failed"],
+    [writer.countRun({ runId, seq: 1, refreshedAt: NOW }), "index_count_failed"],
     [writer.completeRun(runId, NOW), "index_run_complete_failed"],
     [writer.abandonRun(runId, NOW), "index_run_abandon_failed"],
   ];
@@ -442,7 +439,10 @@ void test("through the router, driver errors never surface; index failures route
   );
   // Ordered: process.env is shared, so cases must not overlap.
   assert.deepEqual(
-    await mapInOrder([/FROM egghead_LegacyIdentityIndex WHERE/, /LegacyIdentityIndexRun/], run),
+    await mapInOrder(
+      [/FROM egghead_LegacyIdentityIndex AS li WHERE/, /LegacyIdentityIndexRun/],
+      run,
+    ),
     Array.from({ length: 2 }, () => ({ kind: "rails", reason: "index_unavailable" })),
   );
 });

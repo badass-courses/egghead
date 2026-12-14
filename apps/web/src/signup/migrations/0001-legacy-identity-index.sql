@@ -7,12 +7,15 @@
 -- One email HMAC may map to several Rails users. The key is composite so an
 -- ambiguous HMAC is kept, not collapsed; start-time routing sends it to Rails.
 -- Runtime needs SELECT only. The loader upserts; it never deletes.
--- ELIGIBILITY: a row counts for routing only if refreshedAt >= startedAt of the
--- newest completed run. Each run stamps refreshedAt with its own startedAt.
--- Rows the last full run did not touch (vanished Rails users, addresses a Rails
--- user changed away from) are kept but ineligible, so they route as no hit and
--- can never link an old address to its former Rails user. Rows re-stamped by a
--- later unfinished run stay eligible, so a partial refresh never hides a user.
+-- ELIGIBILITY: ordering comes from the database, never a loader clock. Each
+-- run gets seq (AUTO_INCREMENT) at start, and every row it writes stores that
+-- run's seq in sourceRunSeq. A row counts for routing only if sourceRunSeq >=
+-- seq of the newest completed run (newest by seq). Rows the last full run did
+-- not touch (vanished Rails users, addresses a Rails user changed away from)
+-- are kept but ineligible, so they route as no hit and can never link an old
+-- address to its former Rails user. Rows re-stamped by a later unfinished run
+-- stay eligible, so a partial refresh never hides a user. refreshedAt is the
+-- writing run's startedAt, kept for information only; nothing orders by it.
 -- Vitess-safe: explicit primary keys, no foreign keys or triggers. Lockjaw's
 -- deploy request runs the Vitess schema check.
 -- PRECONDITION: do not apply before the CB erasure pass has a reviewed policy
@@ -25,22 +28,21 @@ CREATE TABLE egghead_LegacyIdentityIndex (
   hasLiveRailsSubscription TINYINT(1) NOT NULL,
   refreshedAt BIGINT UNSIGNED NOT NULL,
   sourceRunId VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  sourceRunSeq BIGINT UNSIGNED NOT NULL,
   PRIMARY KEY (emailHmac, railsUserId),
   KEY legacy_identity_rails_user (railsUserId),
-  KEY legacy_identity_refreshed_at (refreshedAt)
+  KEY legacy_identity_source_run_seq (sourceRunSeq)
 ) ENGINE=InnoDB;
 
 -- One row per loader run. completedAt is set only after the last batch and a
--- count readback. Routing trusts the index only while the newest completed
--- run is recent (72h; a completedAt over 5 minutes in the future is refused as
--- skew), and takes the eligibility floor from that run's startedAt; a
--- started-but-incomplete run never makes the index look fresh.
--- SINGLE WRITER: a new run refuses to start while another run is open (no
--- completedAt, no abandonedAt) and started within the last 6 hours. An operator
--- marks a dead run with --abandon-run, which stamps abandonedAt; an abandoned
--- run can never complete. Rows themselves are monotonic: an upsert never
--- replaces a row stamped by a newer run, so a resumed older load cannot pull a
--- current row back below the eligibility floor.
+-- count readback. Routing trusts the index only while the newest completed run
+-- (by seq) is recent: completedAt within 72h, and not over 5 minutes in the
+-- future (skew). A started-but-incomplete run never makes the index look fresh.
+-- MONOTONIC: a run completes only if no completed run has a higher seq, so the
+-- eligibility floor never moves backwards. A batch refuses if its run is
+-- abandoned or superseded, and an upsert never replaces a row written by a
+-- higher seq. An operator marks a dead run with --abandon-run (abandonedAt);
+-- an abandoned run can never write or complete again.
 CREATE TABLE egghead_LegacyIdentityIndexRun (
   runId VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   inputSha256 CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
@@ -48,6 +50,20 @@ CREATE TABLE egghead_LegacyIdentityIndexRun (
   startedAt BIGINT UNSIGNED NOT NULL,
   completedAt BIGINT UNSIGNED NULL,
   abandonedAt BIGINT UNSIGNED NULL,
+  seq BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   PRIMARY KEY (runId),
+  UNIQUE KEY legacy_identity_run_seq (seq),
   KEY legacy_identity_run_completed_at (completedAt)
 ) ENGINE=InnoDB;
+
+-- SINGLE WRITER: one row, id = 1. Starting, completing and abandoning a run
+-- each take SELECT ... FOR UPDATE on it first: a plain row lock, correct at
+-- READ COMMITTED and REPEATABLE READ alike, with no reliance on gap locks.
+-- Under it, a new run refuses while another run is open (no completedAt, no
+-- abandonedAt) and started within the last 6 hours. No data, no identity.
+CREATE TABLE egghead_LegacyIdentityIndexLock (
+  id TINYINT UNSIGNED NOT NULL,
+  PRIMARY KEY (id)
+) ENGINE=InnoDB;
+
+INSERT INTO egghead_LegacyIdentityIndexLock (id) VALUES (1);
