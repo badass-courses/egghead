@@ -5,8 +5,18 @@ import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
  */
 export const LEGACY_IDENTITY_KEY_ENV = "EGGHEAD_LEGACY_IDENTITY_HMAC_KEY";
 
+/** Both names the suppression key is read under (core and Node tools use the
+ * prefixed one; Rails and the custody tools also read the unprefixed one).
+ */
+const SUPPRESSION_KEY_ENVS = [
+  "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY",
+  "ERASURE_SUPPRESSION_HMAC_KEY",
+] as const;
+
 const KEY_FORMAT = /^[0-9a-f]{64}$/;
 const ANY_CASE_HEX_KEY = /^[0-9a-fA-F]{64}$/;
+/** HMAC-SHA256 block size. */
+const BLOCK_BYTES = 64;
 
 /** Refusal text never includes the key, the email or a digest. */
 export class LegacyIdentityKeyRefused extends Error {
@@ -18,7 +28,7 @@ export class LegacyIdentityKeyRefused extends Error {
 
 export type LegacyIdentityKey = {
   readonly kind: "legacy-identity-key";
-  readonly key: Promise<CryptoKey>;
+  readonly key: CryptoKey;
 };
 
 function hexBytes(hex: string): Uint8Array<ArrayBuffer> {
@@ -28,39 +38,64 @@ function hexBytes(hex: string): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
+/**
+ * The key HMAC-SHA256 actually uses (RFC 2104): a key longer than the 64-byte
+ * block is first replaced by its SHA-256, then the key is zero-padded to the
+ * block. Two byte strings with the same effective key produce identical HMACs,
+ * so reuse is compared here, never on env strings.
+ */
+async function effectiveHmacKey(bytes: Uint8Array<ArrayBuffer>): Promise<Uint8Array> {
+  const short =
+    bytes.length > BLOCK_BYTES
+      ? new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))
+      : bytes;
+  const block = new Uint8Array(BLOCK_BYTES);
+  block.set(short);
+  return block;
+}
+
 function sameBytes(a: Uint8Array, b: Uint8Array) {
   return a.length === b.length && a.every((byte, index) => byte === b[index]);
 }
 
-/** Every byte string the suppression key could act as. Core uses its raw UTF-8
- * bytes; a hex-shaped value is also treated as its decoded bytes, so neither
- * reading of it may equal the index key.
+/**
+ * Every byte string a configured suppression key could act as. Core
+ * (`importHmacKey`) and Rails (`OpenSSL::HMAC`) use the value's exact UTF-8
+ * bytes, untrimmed and unvalidated; a 64-hex value is also read as its decoded
+ * bytes, so neither reading may share an effective key with the index key.
  */
-function suppressionKeyReadings(raw: string | undefined): Uint8Array[] {
-  if (!raw) return [];
-  const readings = [new TextEncoder().encode(raw)];
-  if (ANY_CASE_HEX_KEY.test(raw)) readings.push(hexBytes(raw));
-  return readings;
+function suppressionKeyReadings(env: Readonly<Record<string, string | undefined>>) {
+  return SUPPRESSION_KEY_ENVS.flatMap((name) => {
+    const raw = env[name];
+    if (!raw) return [];
+    const readings = [new TextEncoder().encode(raw)];
+    if (ANY_CASE_HEX_KEY.test(raw)) readings.push(hexBytes(raw));
+    return readings;
+  });
 }
 
 /** The key is 32 random bytes written as lowercase hex and decoded before use.
- * Reuse of the suppression key's effective bytes is refused.
+ * Refused when missing, malformed, or when its effective HMAC key equals the
+ * suppression key's under any reading.
  */
-export function legacyIdentityKey(
+export async function legacyIdentityKey(
   env: Readonly<Record<string, string | undefined>>,
-): LegacyIdentityKey {
+): Promise<LegacyIdentityKey> {
   const raw = env[LEGACY_IDENTITY_KEY_ENV];
   if (raw === undefined || !KEY_FORMAT.test(raw)) throw new LegacyIdentityKeyRefused();
   const bytes = hexBytes(raw);
-  if (
-    suppressionKeyReadings(env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]).some((reading) =>
-      sameBytes(reading, bytes),
-    )
-  )
-    throw new LegacyIdentityKeyRefused();
+  const effective = await effectiveHmacKey(bytes);
+  const reused = await Promise.all(
+    suppressionKeyReadings(env).map(async (reading) =>
+      sameBytes(await effectiveHmacKey(reading), effective),
+    ),
+  );
+  if (reused.some(Boolean)) throw new LegacyIdentityKeyRefused();
   return {
     kind: "legacy-identity-key",
-    key: crypto.subtle.importKey("raw", bytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]),
+    key: await crypto.subtle.importKey("raw", bytes, { name: "HMAC", hash: "SHA-256" }, false, [
+      "sign",
+    ]),
   };
 }
 
@@ -73,10 +108,6 @@ export const normalizeLegacyIdentityEmail = normalizeSuppressionEmail;
 export async function legacyIdentityHmac(email: string, key: LegacyIdentityKey): Promise<string> {
   const normalized = normalizeLegacyIdentityEmail(email);
   if (!normalized) throw new Error("Legacy identity email missing");
-  const bytes = await crypto.subtle.sign(
-    "HMAC",
-    await key.key,
-    new TextEncoder().encode(normalized),
-  );
+  const bytes = await crypto.subtle.sign("HMAC", key.key, new TextEncoder().encode(normalized));
   return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }

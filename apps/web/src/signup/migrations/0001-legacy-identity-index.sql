@@ -6,9 +6,13 @@
 -- and never use egghead_ErasureSuppression for linking.
 -- One email HMAC may map to several Rails users. The key is composite so an
 -- ambiguous HMAC is kept, not collapsed; start-time routing sends it to Rails.
--- Runtime needs SELECT only. The loader upserts; it never deletes. A Rails
--- user absent from a later export keeps its row: linking to a stale but real
--- Rails id is harmless, while deleting could start a duplicate identity.
+-- Runtime needs SELECT only. The loader upserts; it never deletes.
+-- ELIGIBILITY: a row counts for routing only if refreshedAt >= startedAt of the
+-- newest completed run. Each run stamps refreshedAt with its own startedAt.
+-- Rows the last full run did not touch (vanished Rails users, addresses a Rails
+-- user changed away from) are kept but ineligible, so they route as no hit and
+-- can never link an old address to its former Rails user. Rows re-stamped by a
+-- later unfinished run stay eligible, so a partial refresh never hides a user.
 -- Vitess-safe: explicit primary keys, no foreign keys or triggers. Lockjaw's
 -- deploy request runs the Vitess schema check.
 -- PRECONDITION: do not apply before the CB erasure pass has a reviewed policy
@@ -28,7 +32,8 @@ CREATE TABLE egghead_LegacyIdentityIndex (
 
 -- One row per loader run. completedAt is set only after the last batch and a
 -- count readback. Routing trusts the index only while the newest completed
--- run is recent; a started-but-incomplete run never makes the index look fresh.
+-- run is recent (72h), and takes the eligibility floor from that run's
+-- startedAt; a started-but-incomplete run never makes the index look fresh.
 CREATE TABLE egghead_LegacyIdentityIndexRun (
   runId VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   inputSha256 CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,

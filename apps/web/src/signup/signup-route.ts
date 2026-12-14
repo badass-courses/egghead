@@ -7,6 +7,7 @@ import {
 } from "./legacy-identity-hmac";
 import {
   legacyIdentityIndexReader,
+  type CompletedRun,
   type LegacyIdentityHit,
   type RailsUserId,
   type SqlQueryClient,
@@ -15,9 +16,7 @@ import {
 /** Exactly "1" turns native sign-up routing on; anything else is off. */
 export const NATIVE_SIGNUP_FLAG_ENV = "EGGHEAD_NATIVE_SIGNUP_ENABLED";
 
-type Env = Readonly<Record<string, string | undefined>>;
-
-export function isNativeSignupEnabled(env: Env) {
+export function isNativeSignupEnabled(env: Readonly<Record<string, string | undefined>>) {
   return env[NATIVE_SIGNUP_FLAG_ENV] === "1";
 }
 
@@ -57,16 +56,25 @@ export type SignupRouteReaders = {
     emailNormalized: string,
   ) => Promise<boolean>;
   readonly legacyIndex: {
-    readonly lookup: (emailNormalized: string) => Promise<readonly LegacyIdentityHit[]>;
-    readonly newestCompletedRunAt: () => Promise<number | null>;
+    /** Rows stamped at or after `eligibleFrom` only. */
+    readonly lookup: (
+      emailNormalized: string,
+      eligibleFrom: number,
+    ) => Promise<readonly LegacyIdentityHit[]>;
+    readonly newestCompletedRun: () => Promise<CompletedRun | null>;
   };
 };
+
+export type SignupRouteReadCode =
+  | "suppression_read_failed"
+  | "cb_user_read_failed"
+  | "index_read_failed";
 
 /** A routing read failed. Carries a fixed code only: no message text, no
  * cause. Driver errors can quote SQL parameters, including the email.
  */
 export class SignupRouteReadFailed extends Error {
-  constructor(readonly code: "suppression_read_failed" | "cb_user_read_failed") {
+  constructor(readonly code: SignupRouteReadCode) {
     super(`signup_route_read_failed: ${code}`);
     this.name = "SignupRouteReadFailed";
   }
@@ -77,7 +85,7 @@ const rails = (reason: RailsRouteReason): SignupRoute => ({ kind: "rails", reaso
 /** Re-throws any failure as a value-free error. The original is dropped here
  * and never attached as a cause, logged or returned.
  */
-async function guarded<T>(code: SignupRouteReadFailed["code"], read: () => Promise<T>) {
+async function guarded<T>(code: SignupRouteReadCode, read: () => Promise<T>) {
   try {
     return await read();
   } catch {
@@ -95,9 +103,10 @@ async function readIndex(
   now: number,
 ): Promise<IndexResult> {
   try {
-    const newest = await readers.legacyIndex.newestCompletedRunAt();
-    if (newest === null || now - newest > LEGACY_INDEX_MAX_AGE_MS) return { kind: "unavailable" };
-    return { kind: "hits", hits: await readers.legacyIndex.lookup(emailNormalized) };
+    const run = await readers.legacyIndex.newestCompletedRun();
+    if (run === null || now - run.completedAt > LEGACY_INDEX_MAX_AGE_MS)
+      return { kind: "unavailable" };
+    return { kind: "hits", hits: await readers.legacyIndex.lookup(emailNormalized, run.startedAt) };
   } catch {
     // Missing key, missing table or a failed read: keep the buyer moving on
     // Rails. The error is dropped, never surfaced.
@@ -138,40 +147,33 @@ async function route(
   return only === undefined ? { kind: "cb_new" } : { kind: "cb_link", railsUserId: only };
 }
 
-export type SignupRouter = (input: {
-  readonly emailNormalized: string;
-  readonly now: number;
-}) => Promise<SignupRoute>;
-
 /**
- * The only way to route: the flag is read from the bound env on every call,
- * never accepted from the caller. Off unless the env says exactly "1".
- * Read-only: writes nothing, sends nothing. Suppression and CB user read
- * failures throw SignupRouteReadFailed (never evidence of permission); index
- * failures degrade to Rails.
+ * Read-only start-time routing. The flag is read from `process.env` on every
+ * call; there is no parameter or factory that can turn it on. Off unless the
+ * environment says exactly "1". Writes nothing, sends nothing. Suppression and
+ * CB user read failures throw SignupRouteReadFailed (never evidence of
+ * permission); index failures degrade to Rails.
  */
-export function createSignupRouter(env: Env, readers: SignupRouteReaders): SignupRouter {
-  return async (input) => (isNativeSignupEnabled(env) ? route(input, readers) : rails("flag_off"));
-}
-
-/** Process-env router: what runtime callers use. */
-export function resolveSignupRoute(
+export async function resolveSignupRoute(
   input: { readonly emailNormalized: string; readonly now: number },
   readers: SignupRouteReaders,
 ): Promise<SignupRoute> {
-  return createSignupRouter(process.env, readers)(input);
+  if (!isNativeSignupEnabled(process.env)) return rails("flag_off");
+  return route(input, readers);
 }
 
 const presence = z.array(z.object({ present: z.literal(1) }));
 
 /**
- * MySQL readers over one CB connection or pool. Pass the primary-pinned auth
- * pool in production, never a cached replica, so a fresh erasure is seen.
+ * MySQL readers over one CB connection or pool. Keys come from `process.env`.
+ * Pass the primary-pinned auth pool in production, never a cached replica, so a
+ * fresh erasure is seen. Every method rethrows any failure as a value-free
+ * SignupRouteReadFailed, independently of the router's own guards.
  */
-export function mysqlSignupRouteReaders(client: SqlQueryClient, env: Env): SignupRouteReaders {
+export function mysqlSignupRouteReaders(client: SqlQueryClient): SignupRouteReaders {
   const suppression = createSuppressionCheck({
     purpose: "access",
-    key: () => env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
+    key: () => process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
     // Deliberately ignores liftedAt: a lift restores Rails access, not CB sign-up.
     contains: async (hmac) => {
       const [rows] = await client.query(
@@ -183,27 +185,34 @@ export function mysqlSignupRouteReaders(client: SqlQueryClient, env: Env): Signu
   });
   const index = legacyIdentityIndexReader(client);
   return {
-    isSuppressed: suppression,
-    async cbUserExists(emailNormalized) {
-      const [rows] = await client.query(
-        "SELECT 1 AS present FROM egghead_User WHERE email = ? LIMIT 1",
-        [emailNormalized],
-      );
-      return presence.parse(rows).length > 0;
-    },
-    async railsIdHeldByOtherCbUser(railsUserId, emailNormalized) {
-      const [rows] = await client.query(
-        "SELECT 1 AS present FROM egghead_User WHERE legacyRailsUserId = ? AND email <> ? LIMIT 1",
-        [railsUserId, emailNormalized],
-      );
-      return presence.parse(rows).length > 0;
-    },
+    isSuppressed: (emailNormalized) =>
+      guarded("suppression_read_failed", () => suppression(emailNormalized)),
+    cbUserExists: (emailNormalized) =>
+      guarded("cb_user_read_failed", async () => {
+        const [rows] = await client.query(
+          "SELECT 1 AS present FROM egghead_User WHERE email = ? LIMIT 1",
+          [emailNormalized],
+        );
+        return presence.parse(rows).length > 0;
+      }),
+    railsIdHeldByOtherCbUser: (railsUserId, emailNormalized) =>
+      guarded("cb_user_read_failed", async () => {
+        const [rows] = await client.query(
+          "SELECT 1 AS present FROM egghead_User WHERE legacyRailsUserId = ? AND email <> ? LIMIT 1",
+          [railsUserId, emailNormalized],
+        );
+        return presence.parse(rows).length > 0;
+      }),
     legacyIndex: {
-      async lookup(emailNormalized) {
-        // Parsed per call: a missing or malformed key degrades to Rails, never to cb_new.
-        return index.lookup(await legacyIdentityHmac(emailNormalized, legacyIdentityKey(env)));
-      },
-      newestCompletedRunAt: () => index.newestCompletedRunAt(),
+      // Key parsed per call: a missing, malformed or reused key degrades to Rails.
+      lookup: (emailNormalized, eligibleFrom) =>
+        guarded("index_read_failed", async () =>
+          index.lookup(
+            await legacyIdentityHmac(emailNormalized, await legacyIdentityKey(process.env)),
+            eligibleFrom,
+          ),
+        ),
+      newestCompletedRun: () => guarded("index_read_failed", () => index.newestCompletedRun()),
     },
   };
 }

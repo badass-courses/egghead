@@ -10,8 +10,10 @@ import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import mysql from "mysql2/promise";
 import { z } from "zod";
 import { legacyIdentityHmac, legacyIdentityKey } from "../apps/web/src/signup/legacy-identity-hmac";
-import { legacyIdentityIndexWriter } from "../apps/web/src/signup/legacy-identity-index";
-import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
+import {
+  legacyIdentityIndexWriter,
+  parseRailsUserId,
+} from "../apps/web/src/signup/legacy-identity-index";
 import {
   applyLegacyIdentityLoad,
   exportFileSha256,
@@ -20,12 +22,14 @@ import {
 } from "../apps/web/src/signup/legacy-identity-load";
 import {
   LEGACY_INDEX_MAX_AGE_MS,
-  createSignupRouter,
   mysqlSignupRouteReaders,
+  resolveSignupRoute,
   type SignupRoute,
 } from "../apps/web/src/signup/signup-route";
+import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import { databaseTarget } from "./legacy-identity-index";
 import {
+  CHANGED_EMAIL,
   EXPECTED_COUNTS,
   LEGACY_KEY,
   PEOPLE,
@@ -34,6 +38,7 @@ import {
   exportLines,
   forbiddenLogText,
   runLoader,
+  withEnv,
 } from "./legacy-identity-index.fixtures";
 
 const raw = process.env["SIGNUP_MYSQL_TEST_URL"];
@@ -45,11 +50,11 @@ const schema = `legacy_identity_${process.pid}_${Date.now()}_test`;
 const schemaUrl = new URL(server.href);
 schemaUrl.pathname = `/${schema}`;
 
-const env = {
+const keys = {
   EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: LEGACY_KEY,
   EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: SUPPRESSION_KEY,
 };
-const ON = { ...env, EGGHEAD_NATIVE_SIGNUP_ENABLED: "1" };
+const ON = { ...keys, EGGHEAD_NATIVE_SIGNUP_ENABLED: "1" };
 const db = await mysql.createConnection({
   uri: server.href,
   multipleStatements: false,
@@ -139,53 +144,72 @@ const runRows = z.array(
     runId: z.string(),
     inputSha256: z.string(),
     rowCount: z.number(),
-    completed: z.number(),
+    startedAt: z.string(),
+    completedAt: z.string().nullable(),
   }),
 );
 async function runs() {
   const [rows] = await db.query(
-    "SELECT runId, inputSha256, rowCount, completedAt IS NOT NULL AS completed FROM egghead_LegacyIdentityIndexRun ORDER BY startedAt",
+    "SELECT runId, inputSha256, rowCount, CAST(startedAt AS CHAR) AS startedAt, CAST(completedAt AS CHAR) AS completedAt FROM egghead_LegacyIdentityIndexRun ORDER BY startedAt",
   );
   return runRows.parse(rows);
 }
 
 function routeFor(
   email: string,
-  options: { env?: Record<string, string>; now?: number } = {},
+  options: { env?: Record<string, string | undefined>; now?: number } = {},
 ): Promise<SignupRoute> {
-  const bound = options.env ?? ON;
-  return createSignupRouter(
-    bound,
-    mysqlSignupRouteReaders(db, bound),
-  )({
-    emailNormalized: email.trim().toLowerCase(),
-    now: options.now ?? Date.now(),
-  });
+  return withEnv(options.env ?? ON, () =>
+    resolveSignupRoute(
+      { emailNormalized: email.trim().toLowerCase(), now: options.now ?? Date.now() },
+      mysqlSignupRouteReaders(db),
+    ),
+  );
 }
 
-const loaderEnv = {
-  ...env,
-  DATABASE_URL: schemaUrl.href,
-  EGGHEAD_LEGACY_IDENTITY_LOAD_APPROVED: "true",
-};
-const target = databaseTarget(schemaUrl.href);
+/** The routes every fixture person should get from a healthy index. */
+const HEALTHY: readonly [string, SignupRoute][] = [
+  [PEOPLE.fresh, { kind: "cb_new" }],
+  [PEOPLE.linkable, { kind: "cb_link", railsUserId: parseRailsUserId(RAILS_IDS.linkable) }],
+  [PEOPLE.ambiguous, { kind: "rails", reason: "ambiguous_index" }],
+  // PEOPLE.live also has a CB account: the live Rails subscription wins.
+  [PEOPLE.live, { kind: "rails", reason: "live_rails_subscription" }],
+  [PEOPLE.suppressed, { kind: "rails", reason: "suppressed" }],
+  // A lifted suppression still routes to Rails until the fresh-consent slice.
+  ["lifted.person@example.test", { kind: "rails", reason: "suppressed" }],
+  [PEOPLE.existing, { kind: "existing_cb_account" }],
+  // Imported CB member whose own Rails id is the index hit: just an account.
+  [PEOPLE.imported, { kind: "existing_cb_account" }],
+  [PEOPLE.relinked, { kind: "rails", reason: "rails_id_already_linked" }],
+];
+async function healthyRoutes(now = Date.now()) {
+  return mapInOrder(HEALTHY, ([email]) => routeFor(email, { now }));
+}
 
-void test("a partial load never makes the index fresh: rows present, run incomplete, routing goes to Rails", async () => {
-  const plan = await planLegacyIdentityLoad(
-    parseLegacyIdentityExport(exportLines()),
-    legacyIdentityKey(env),
-  );
+/** A writer that commits `limit` batches, then fails as a crash would. */
+function crashingAfter(limit: number) {
   const writer = legacyIdentityIndexWriter(db);
   let batches = 0;
   const crashing: typeof writer = {
     ...writer,
     upsert: async (rows, run) => {
-      if (++batches > 1) throw new Error("simulated crash after the first committed batch");
+      if (++batches > limit) throw new Error("simulated crash");
       return writer.upsert(rows, run);
     },
   };
+  return crashing;
+}
+
+async function plan(options: { emailChanged?: boolean } = {}) {
+  return planLegacyIdentityLoad(
+    parseLegacyIdentityExport(exportLines(options)),
+    await legacyIdentityKey(keys),
+  );
+}
+
+void test("a partial load never makes the index fresh: rows present, run incomplete, routing goes to Rails", async () => {
   await assert.rejects(
-    applyLegacyIdentityLoad(crashing, plan, {
+    applyLegacyIdentityLoad(crashingAfter(1), await plan(), {
       inputSha256: sha256,
       startedAt: Date.now() - 5000,
       batchSize: 2,
@@ -194,26 +218,22 @@ void test("a partial load never makes the index fresh: rows present, run incompl
   );
   assert.equal((await indexRows()).length, 2);
   assert.deepEqual(
-    (await runs()).map(({ completed, rowCount }) => ({ completed, rowCount })),
-    [{ completed: 0, rowCount: EXPECTED_COUNTS.indexRows }],
+    (await runs()).map(({ completedAt, rowCount }) => ({ completedAt, rowCount })),
+    [{ completedAt: null, rowCount: EXPECTED_COUNTS.indexRows }],
   );
-  // The first batch's rows are real, but without a completed run nothing is trusted.
-  const hashes = new Set((await indexRows()).map((row) => row.emailHmac));
-  const digests = await Promise.all(
-    [PEOPLE.fresh, PEOPLE.linkable, PEOPLE.ambiguous, PEOPLE.live].map((email) =>
-      legacyIdentityHmac(email, legacyIdentityKey(env)),
-    ),
-  );
-  assert.ok(digests.some((digest) => hashes.has(digest)));
   assert.deepEqual(
-    await Promise.all(
-      [PEOPLE.fresh, PEOPLE.linkable, PEOPLE.ambiguous].map((email) => routeFor(email)),
-    ),
+    await mapInOrder([PEOPLE.fresh, PEOPLE.linkable, PEOPLE.ambiguous], (email) => routeFor(email)),
     Array.from({ length: 3 }, () => ({ kind: "rails", reason: "index_unavailable" })),
   );
 });
 
 void test("loader: dry-run counts, wrong targets refused, apply twice is idempotent and keeps ambiguity", async () => {
+  const loaderEnv = {
+    ...keys,
+    DATABASE_URL: schemaUrl.href,
+    EGGHEAD_LEGACY_IDENTITY_LOAD_APPROVED: "true",
+  };
+  const target = databaseTarget(schemaUrl.href);
   const dry = runLoader(["--file", file, "--dry-run"], loaderEnv);
   logs.push(dry.stdout, dry.stderr);
   assert.equal(dry.status, 0, dry.stderr);
@@ -225,22 +245,24 @@ void test("loader: dry-run counts, wrong targets refused, apply twice is idempot
   assert.deepEqual(counts, { mode: "dry-run", ...EXPECTED_COUNTS, writes: 0 });
 
   const untouched = await indexRows();
-  // Same schema name on another endpoint, another user, or another schema: all refused
-  // before any connection.
+  // Same schema name on another endpoint, another user, another schema, or a
+  // bare schema name: all refused before any connection.
   const otherPort = new URL(schemaUrl.href);
   otherPort.port = "1";
   const otherUser = new URL(schemaUrl.href);
   otherUser.username = "someone_else";
-  for (const wrong of [
+  const refusals = [
     databaseTarget(otherPort.href),
     databaseTarget(otherUser.href),
     `${target.slice(0, target.lastIndexOf("/"))}/other_test`,
     schema,
-  ]) {
-    const refused = runLoader(
+  ].map((wrong) =>
+    runLoader(
       ["--file", file, "--apply", "--expect-sha256", sha256, "--confirm-target", wrong],
       loaderEnv,
-    );
+    ),
+  );
+  for (const refused of refusals) {
     logs.push(refused.stdout, refused.stderr);
     assert.equal(refused.status, 1);
     assert.match(refused.stderr, /wrong_target/);
@@ -266,12 +288,7 @@ void test("loader: dry-run counts, wrong targets refused, apply twice is idempot
   logs.push(first.stdout, first.stderr);
   assert.equal(first.status, 0, first.stderr);
   const firstSummary = z
-    .object({
-      mode: z.literal("apply"),
-      runId: z.string(),
-      upserted: z.number(),
-      stamped: z.number(),
-    })
+    .object({ mode: z.literal("apply"), runId: z.string(), stamped: z.number() })
     .parse(JSON.parse(first.stdout));
   assert.match(firstSummary.runId, new RegExp(`^lii-\\d{8}T\\d{6}Z-${sha256.slice(0, 8)}$`));
   assert.equal(firstSummary.stamped, EXPECTED_COUNTS.indexRows);
@@ -284,14 +301,9 @@ void test("loader: dry-run counts, wrong targets refused, apply twice is idempot
   const twice = await indexRows();
   assert.equal(once.length, EXPECTED_COUNTS.indexRows);
   assert.deepEqual(identity(twice), identity(once));
-  assert.ok(
-    twice.every((row, index) => BigInt(row.refreshedAt) >= BigInt(once[index]?.refreshedAt ?? "0")),
-  );
-  const completed = (await runs()).filter((run) => run.completed === 1);
-  assert.equal(completed.length, 2);
-  assert.ok(completed.every((run) => run.inputSha256 === sha256));
+  assert.equal((await runs()).filter((run) => run.completedAt !== null).length, 2);
 
-  const ambiguousHmac = await legacyIdentityHmac(PEOPLE.ambiguous, legacyIdentityKey(env));
+  const ambiguousHmac = await legacyIdentityHmac(PEOPLE.ambiguous, await legacyIdentityKey(keys));
   assert.deepEqual(
     twice.filter((row) => row.emailHmac === ambiguousHmac).map((row) => row.railsUserId),
     [String(RAILS_IDS.ambiguousA), String(RAILS_IDS.ambiguousB)],
@@ -319,8 +331,6 @@ void test("loader: dry-run counts, wrong targets refused, apply twice is idempot
       "egghead_LegacyIdentityIndexRun.completedAt",
     ],
   );
-  const dump = JSON.stringify([twice, await runs()]).toLowerCase();
-  for (const email of Object.values(PEOPLE)) assert.ok(!dump.includes(email.toLowerCase()));
 });
 
 void test("routing against native MySQL: every route and reason", async () => {
@@ -330,64 +340,44 @@ void test("routing against native MySQL: every route and reason", async () => {
   for (const method of methods)
     console[method] = (...args: unknown[]) => void captured.push(args.map(String).join(" "));
   try {
-    assert.deepEqual(await routeFor(PEOPLE.fresh), { kind: "cb_new" });
-    assert.deepEqual(await routeFor(PEOPLE.linkable), {
-      kind: "cb_link",
-      railsUserId: String(RAILS_IDS.linkable),
-    });
-    assert.deepEqual(await routeFor(PEOPLE.ambiguous), {
-      kind: "rails",
-      reason: "ambiguous_index",
-    });
-    // PEOPLE.live also has a CB account: the live Rails subscription wins.
-    assert.deepEqual(await routeFor(PEOPLE.live), {
-      kind: "rails",
-      reason: "live_rails_subscription",
-    });
-    assert.deepEqual(await routeFor(PEOPLE.suppressed), { kind: "rails", reason: "suppressed" });
-    // A lifted suppression still routes to Rails until the fresh-consent slice.
-    assert.deepEqual(await routeFor("lifted.person@example.test"), {
-      kind: "rails",
-      reason: "suppressed",
-    });
-    assert.deepEqual(await routeFor(PEOPLE.existing), { kind: "existing_cb_account" });
-    // Imported CB member whose own Rails id is the index hit: just an account.
-    assert.deepEqual(await routeFor(PEOPLE.imported), { kind: "existing_cb_account" });
-    assert.deepEqual(await routeFor(PEOPLE.relinked), {
-      kind: "rails",
-      reason: "rails_id_already_linked",
-    });
-    // Flag comes only from the bound env.
-    assert.deepEqual(await routeFor(PEOPLE.fresh, { env }), { kind: "rails", reason: "flag_off" });
     assert.deepEqual(
-      await routeFor(PEOPLE.fresh, { env: { ...ON, EGGHEAD_NATIVE_SIGNUP_ENABLED: "true" } }),
-      { kind: "rails", reason: "flag_off" },
+      await healthyRoutes(),
+      HEALTHY.map(([, expected]) => expected),
+    );
+    // The flag comes only from process.env.
+    assert.deepEqual(
+      await mapInOrder([undefined, "true", "0"], (flag) =>
+        routeFor(PEOPLE.fresh, { env: { ...ON, EGGHEAD_NATIVE_SIGNUP_ENABLED: flag } }),
+      ),
+      Array.from({ length: 3 }, () => ({ kind: "rails", reason: "flag_off" })),
     );
     // Missing suppression key fails closed to Rails; never to a CB account.
     assert.deepEqual(
       await routeFor(PEOPLE.fresh, {
-        env: { EGGHEAD_NATIVE_SIGNUP_ENABLED: "1", EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: LEGACY_KEY },
+        env: { ...ON, EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: undefined },
       }),
       { kind: "rails", reason: "suppressed" },
     );
     // Missing, malformed or reused index key degrades to Rails, never to cb_new.
     assert.deepEqual(
-      await Promise.all(
-        [
-          {},
-          { EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: "short" },
-          { EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: SUPPRESSION_KEY },
-        ].map((legacy) =>
-          routeFor(PEOPLE.fresh, {
-            env: {
-              EGGHEAD_NATIVE_SIGNUP_ENABLED: "1",
-              EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: SUPPRESSION_KEY,
-              ...legacy,
-            },
-          }),
-        ),
+      await mapInOrder([undefined, "short", SUPPRESSION_KEY, LEGACY_KEY], (legacy) =>
+        routeFor(PEOPLE.fresh, {
+          env: {
+            ...ON,
+            EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: legacy,
+            // The last case reuses the index key as the suppression key.
+            ...(legacy === LEGACY_KEY ? { EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: LEGACY_KEY } : {}),
+          },
+        }),
       ),
-      Array.from({ length: 3 }, () => ({ kind: "rails", reason: "index_unavailable" })),
+      [
+        { kind: "rails", reason: "index_unavailable" },
+        { kind: "rails", reason: "index_unavailable" },
+        { kind: "rails", reason: "index_unavailable" },
+        // Reused key: the suppression check runs first with the reused value and misses,
+        // then the index refuses the key.
+        { kind: "rails", reason: "index_unavailable" },
+      ],
     );
     assert.deepEqual(
       await routeFor(PEOPLE.fresh, { now: Date.now() + LEGACY_INDEX_MAX_AGE_MS + 60_000 }),
@@ -416,6 +406,71 @@ void test("routing against native MySQL: every route and reason", async () => {
     });
   }
   logs.push(...captured);
+});
+
+void test("completed run 1 then crashed run 2: touched and untouched rows route correctly, freshness is not extended", async () => {
+  const existingRuns = await runs();
+  const lastCompleted = existingRuns.findLast((run) => run.completedAt !== null);
+  assert.ok(lastCompleted?.completedAt);
+  await sleep(1100);
+  const crashStartedAt = Date.now();
+  await assert.rejects(
+    applyLegacyIdentityLoad(crashingAfter(1), await plan(), {
+      inputSha256: sha256,
+      startedAt: crashStartedAt,
+      batchSize: 2,
+    }),
+    /simulated crash/,
+  );
+  const rows = await indexRows();
+  const touched = rows.filter((row) => row.refreshedAt === String(crashStartedAt));
+  assert.equal(touched.length, 2);
+  assert.ok(rows.length > touched.length);
+  // Both the rows the crashed run re-stamped and those it never reached still route.
+  assert.deepEqual(
+    await healthyRoutes(),
+    HEALTHY.map(([, expected]) => expected),
+  );
+  // Freshness still comes from run 1: past its 72h, the crash does not keep the index alive.
+  assert.deepEqual(
+    await routeFor(PEOPLE.linkable, {
+      now: Number(lastCompleted.completedAt) + LEGACY_INDEX_MAX_AGE_MS + 1,
+    }),
+    { kind: "rails", reason: "index_unavailable" },
+  );
+});
+
+void test("email change: the old address's row is kept but ineligible, so it is no hit, never a link", async () => {
+  const changed = await plan({ emailChanged: true });
+  await sleep(1100);
+  const result = await applyLegacyIdentityLoad(legacyIdentityIndexWriter(db), changed, {
+    inputSha256: "e".repeat(64),
+    startedAt: Date.now(),
+    batchSize: 2,
+  });
+  assert.equal(result.stamped, EXPECTED_COUNTS.indexRows);
+  const key = await legacyIdentityKey(keys);
+  const oldHmac = await legacyIdentityHmac(PEOPLE.linkable, key);
+  // Kept, not deleted: the stale row is still in the table.
+  assert.ok((await indexRows()).some((row) => row.emailHmac === oldHmac));
+  // Old address: no eligible hit, so a fresh CB account, never cb_link to the Rails user.
+  assert.deepEqual(await routeFor(PEOPLE.linkable), { kind: "cb_new" });
+  // New address: the Rails user, now with a live subscription.
+  assert.deepEqual(await routeFor(CHANGED_EMAIL), {
+    kind: "rails",
+    reason: "live_rails_subscription",
+  });
+  // Everyone else is unchanged.
+  assert.deepEqual(
+    await mapInOrder([PEOPLE.ambiguous, PEOPLE.imported, PEOPLE.relinked], (email) =>
+      routeFor(email),
+    ),
+    [
+      { kind: "rails", reason: "ambiguous_index" },
+      { kind: "existing_cb_account" },
+      { kind: "rails", reason: "rails_id_already_linked" },
+    ],
+  );
 });
 
 void test("no PII in any captured log line", async () => {

@@ -28,13 +28,19 @@ export const RAILS_IDS = {
  * ambiguous address differs only by case and surrounding whitespace, which the
  * suppression normaliser folds into one identity.
  */
-export function exportLines() {
+/** The linkable Rails user's address after an email change on Rails. */
+export const CHANGED_EMAIL = "dormant.moved@example.test";
+
+export function exportLines(options: { emailChanged?: boolean } = {}) {
   return [
-    {
-      railsUserId: RAILS_IDS.linkable,
-      email: "  dormant.rails@example.TEST ",
-      hasLiveRailsSubscription: false,
-    },
+    // After the change, Rails exports only the new address, now with a live sub.
+    options.emailChanged
+      ? { railsUserId: RAILS_IDS.linkable, email: CHANGED_EMAIL, hasLiveRailsSubscription: true }
+      : {
+          railsUserId: RAILS_IDS.linkable,
+          email: "  dormant.rails@example.TEST ",
+          hasLiveRailsSubscription: false,
+        },
     { railsUserId: RAILS_IDS.ambiguousA, email: PEOPLE.ambiguous, hasLiveRailsSubscription: false },
     {
       railsUserId: String(RAILS_IDS.ambiguousB),
@@ -52,6 +58,32 @@ export function exportLines() {
     .map((line) => JSON.stringify(line))
     .join("\n")
     .concat("\n");
+}
+
+/**
+ * Sets (or, for undefined, removes) process.env entries for one awaited call,
+ * then restores them. The router reads the flag only from process.env, so this
+ * is the only way a test turns it on. node:test runs a file's top-level tests
+ * one at a time, so no other test sees the change.
+ */
+function setEnv(values: Readonly<Record<string, string | undefined>>) {
+  for (const [name, value] of Object.entries(values)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+}
+
+export async function withEnv<T>(
+  vars: Readonly<Record<string, string | undefined>>,
+  work: () => Promise<T>,
+): Promise<T> {
+  const saved = Object.fromEntries(Object.keys(vars).map((name) => [name, process.env[name]]));
+  setEnv(vars);
+  try {
+    return await work();
+  } finally {
+    setEnv(saved);
+  }
 }
 
 export const EXPECTED_COUNTS = {
@@ -88,6 +120,7 @@ export function forbiddenLogText(hmacs: readonly string[]) {
     ...Object.values(PEOPLE).map((email) => email.toLowerCase()),
     "dormant.rails",
     "twice@",
+    CHANGED_EMAIL,
     LEGACY_KEY,
     SUPPRESSION_KEY,
     ...hmacs,

@@ -31,17 +31,23 @@ import {
   planLegacyIdentityLoad,
 } from "../apps/web/src/signup/legacy-identity-load";
 
-/** The endpoint identity an operator must type back. A schema name alone is
- * not enough: two servers (or two PlanetScale branches on one shared host)
- * can serve the same schema name. The username is per branch and password,
- * so user@host/database names one endpoint. No password is ever part of it.
+type ConnectionOptions = ReturnType<typeof mysqlConnectionOptionsFromUrl>;
+
+/** The endpoint identity an operator must type back, built from the very
+ * options object the loader connects with: user@host:port/database. A schema
+ * name alone is not enough: two servers, or two PlanetScale branches on one
+ * shared host, can serve the same schema name; the username is per branch and
+ * password. No password is ever part of it.
  */
-export function databaseTarget(rawUrl: string) {
-  const url = new URL(rawUrl);
-  return `${decodeURIComponent(url.username)}@${url.hostname}${url.port ? `:${url.port}` : ""}/${url.pathname.replace(/^\//, "")}`;
+export function connectionTarget(options: ConnectionOptions) {
+  return `${options.user}@${options.host}:${options.port}/${options.database}`;
 }
 
-function options() {
+export function databaseTarget(rawUrl: string) {
+  return connectionTarget(mysqlConnectionOptionsFromUrl(rawUrl));
+}
+
+function cliArguments() {
   try {
     return parseArgs({
       options: {
@@ -60,11 +66,11 @@ function options() {
 }
 
 async function main() {
-  const values = options();
+  const values = cliArguments();
   if (!values.file) throw new LegacyIdentityLoadRefused("file_missing");
   if (values.apply && values["dry-run"]) throw new LegacyIdentityLoadRefused("mode_conflict");
   // Refuse before reading the export: no key, no hashing, no counts.
-  const key = legacyIdentityKey(process.env);
+  const key = await legacyIdentityKey(process.env);
   const bytes = readFileSync(values.file);
   const sha256 = exportFileSha256(bytes);
   // A pinned digest is checked in either mode; apply requires one.
@@ -82,21 +88,23 @@ async function main() {
   if (!values["confirm-target"]) throw new LegacyIdentityLoadRefused("target_unconfirmed");
   // Operator maintenance capability: keep the runtime target allowlist, and
   // refuse a read-only request rather than silently writing nothing.
-  let target: string;
+  let connection: ConnectionOptions;
   try {
     assertDatabaseUrlForRuntime();
-    target = databaseTarget(getDatabaseUrl());
+    connection = mysqlConnectionOptionsFromUrl(getDatabaseUrl());
   } catch {
     throw new LegacyIdentityLoadRefused("database_target_refused");
   }
+  // Confirmed and connected with the same object: what is typed back is what is used.
+  const target = connectionTarget(connection);
   if (values["confirm-target"] !== target) throw new LegacyIdentityLoadRefused("wrong_target");
   if (process.env["EGGHEAD_DB_READ_ONLY"] === "true")
     throw new LegacyIdentityLoadRefused("read_only_requested");
-  const db = await mysql.createConnection(mysqlConnectionOptionsFromUrl(getDatabaseUrl()));
+  const db = await mysql.createConnection(connection);
   try {
     const [identity] = await db.query("SELECT DATABASE() AS databaseName");
     const name = z.array(z.object({ databaseName: z.string().nullable() })).parse(identity)[0];
-    if (`${target.slice(0, target.lastIndexOf("/") + 1)}${name?.databaseName ?? ""}` !== target)
+    if (name?.databaseName !== connection.database)
       throw new LegacyIdentityLoadRefused("wrong_target");
     const result = await applyLegacyIdentityLoad(legacyIdentityIndexWriter(db), plan, {
       inputSha256: sha256,
