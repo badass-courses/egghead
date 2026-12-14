@@ -369,6 +369,81 @@ void test("unknown email-bearing table blocks apply", async () => {
   }
 });
 
+void test("legacy identity index migration: unmapped identity columns refuse apply until an erasure policy lands", async () => {
+  // The reviewed migration file itself, not a hand-copied shape.
+  const statements = (
+    await readFile(
+      new URL("../apps/web/src/signup/migrations/0001-legacy-identity-index.sql", import.meta.url),
+      "utf8",
+    )
+  )
+    .split("\n")
+    .filter((line) => !line.startsWith("--"))
+    .join("\n")
+    .split(";")
+    .map((statement) => statement.trim())
+    .filter(Boolean);
+  assert.equal(statements.length, 2);
+  await sequence(statements, async (statement) => {
+    await db.query(statement);
+  });
+  try {
+    const allColumns = await inventory(db);
+    const plan = await buildPlan({
+      snapshot: await snapshot(db, allColumns),
+      columns: allColumns,
+      key,
+      asOf,
+      stripe,
+    });
+    const indexBlockers = plan.blockers.filter((b) => b.includes("egghead_LegacyIdentityIndex"));
+    assert.deepEqual(indexBlockers.toSorted(), [
+      "unmapped identity column: egghead_LegacyIdentityIndex.emailHmac",
+      "unmapped identity column: egghead_LegacyIdentityIndex.railsUserId",
+    ]);
+    // The run-marker table holds no identity column and adds no blocker.
+    assert.ok(!plan.blockers.some((b) => b.includes("egghead_LegacyIdentityIndexRun")));
+    const receipt = publicReceipt({
+      plan,
+      key,
+      source: "fixture-source",
+      schema: sha(allColumns),
+      asOf,
+    });
+    // Global blockers reach every candidate: the fixture's one deletable person is held.
+    assert.ok(
+      [
+        "unmapped identity column: egghead_LegacyIdentityIndex.emailHmac",
+        "unmapped identity column: egghead_LegacyIdentityIndex.railsUserId",
+      ].every((blocker) => receipt.blockers.includes(blocker)),
+    );
+    assert.equal(receipt.groups.delete, 0);
+    assert.ok(receipt.groups["held: unresolved coverage"] >= 1);
+    assert.throws(
+      () => assertApplicable({ receipt, pinned: receipt, actualSha: "same", expectedSha: "same" }),
+      /NOTHING_DELETABLE/,
+    );
+    // Even a receipt claiming a deletable person is refused on the coverage gate.
+    const claimed = {
+      ...receipt,
+      groups: { ...receipt.groups, delete: 1 },
+      expectedDeleteCount: 1,
+    };
+    assert.throws(
+      () =>
+        assertApplicable({
+          receipt: claimed,
+          pinned: claimed,
+          actualSha: "same",
+          expectedSha: "same",
+        }),
+      /COVERAGE_UNRESOLVED/,
+    );
+  } finally {
+    await db.query("DROP TABLE egghead_LegacyIdentityIndex");
+    await db.query("DROP TABLE egghead_LegacyIdentityIndexRun");
+  }
+});
 void test("session without creation date preserves rather than guessing", async () => {
   await insert("Session", {
     userId: "erase",

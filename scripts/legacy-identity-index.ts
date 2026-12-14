@@ -1,9 +1,12 @@
 // Legacy identity index loader. Dry-run by default: hashes the export in
 // process and prints counts only, without opening a database.
-// --apply needs EGGHEAD_LEGACY_IDENTITY_LOAD_APPROVED=true, --confirm-database
-// and --expect-sha256 matching the pinned export file. It upserts in batches
-// and never deletes. Output is counts and fixed refusal codes only: never an
-// email, a digest or a Rails id.
+// --apply needs EGGHEAD_LEGACY_IDENTITY_LOAD_APPROVED=true, --expect-sha256
+// matching the pinned export file, and --confirm-target user@host/database
+// matching both DATABASE_URL and the connected schema. It records a run marker,
+// upserts in batches, reads back, then marks the run complete. It never deletes.
+// Output is counts, the export file's sha256 and fixed refusal codes only;
+// never an email, a row digest or a Rails id. The file sha is the one allowed
+// digest: it covers the whole file and cannot be reversed to any address.
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,31 +22,45 @@ import {
   LegacyIdentityKeyRefused,
   legacyIdentityKey,
 } from "../apps/web/src/signup/legacy-identity-hmac";
-import {
-  assertSourceRunId,
-  legacyIdentityIndexWriter,
-} from "../apps/web/src/signup/legacy-identity-index";
+import { legacyIdentityIndexWriter } from "../apps/web/src/signup/legacy-identity-index";
 import {
   LegacyIdentityLoadRefused,
   applyLegacyIdentityLoad,
-  defaultLegacyIdentityRunId,
   exportFileSha256,
   parseLegacyIdentityExport,
   planLegacyIdentityLoad,
 } from "../apps/web/src/signup/legacy-identity-load";
 
+/** The endpoint identity an operator must type back. A schema name alone is
+ * not enough: two servers (or two PlanetScale branches on one shared host)
+ * can serve the same schema name. The username is per branch and password,
+ * so user@host/database names one endpoint. No password is ever part of it.
+ */
+export function databaseTarget(rawUrl: string) {
+  const url = new URL(rawUrl);
+  return `${decodeURIComponent(url.username)}@${url.hostname}${url.port ? `:${url.port}` : ""}/${url.pathname.replace(/^\//, "")}`;
+}
+
+function options() {
+  try {
+    return parseArgs({
+      options: {
+        file: { type: "string" },
+        "dry-run": { type: "boolean", default: false },
+        apply: { type: "boolean", default: false },
+        "confirm-target": { type: "string" },
+        "expect-sha256": { type: "string" },
+        "batch-size": { type: "string", default: "1000" },
+      },
+    }).values;
+  } catch {
+    // Unknown flags (including the retired --run-id) are refused, not ignored.
+    throw new LegacyIdentityLoadRefused("arguments_invalid");
+  }
+}
+
 async function main() {
-  const { values } = parseArgs({
-    options: {
-      file: { type: "string" },
-      "dry-run": { type: "boolean", default: false },
-      apply: { type: "boolean", default: false },
-      "confirm-database": { type: "string" },
-      "expect-sha256": { type: "string" },
-      "run-id": { type: "string" },
-      "batch-size": { type: "string", default: "1000" },
-    },
-  });
+  const values = options();
   if (!values.file) throw new LegacyIdentityLoadRefused("file_missing");
   if (values.apply && values["dry-run"]) throw new LegacyIdentityLoadRefused("mode_conflict");
   // Refuse before reading the export: no key, no hashing, no counts.
@@ -62,34 +79,31 @@ async function main() {
   }
   if (process.env["EGGHEAD_LEGACY_IDENTITY_LOAD_APPROVED"] !== "true")
     throw new LegacyIdentityLoadRefused("approval_missing");
-  if (!values["confirm-database"]) throw new LegacyIdentityLoadRefused("database_unconfirmed");
-  const runId = values["run-id"] ?? defaultLegacyIdentityRunId(sha256);
-  try {
-    assertSourceRunId(runId);
-  } catch {
-    throw new LegacyIdentityLoadRefused("run_id_invalid");
-  }
+  if (!values["confirm-target"]) throw new LegacyIdentityLoadRefused("target_unconfirmed");
   // Operator maintenance capability: keep the runtime target allowlist, and
   // refuse a read-only request rather than silently writing nothing.
+  let target: string;
   try {
     assertDatabaseUrlForRuntime();
+    target = databaseTarget(getDatabaseUrl());
   } catch {
     throw new LegacyIdentityLoadRefused("database_target_refused");
   }
+  if (values["confirm-target"] !== target) throw new LegacyIdentityLoadRefused("wrong_target");
   if (process.env["EGGHEAD_DB_READ_ONLY"] === "true")
     throw new LegacyIdentityLoadRefused("read_only_requested");
   const db = await mysql.createConnection(mysqlConnectionOptionsFromUrl(getDatabaseUrl()));
   try {
     const [identity] = await db.query("SELECT DATABASE() AS databaseName");
     const name = z.array(z.object({ databaseName: z.string().nullable() })).parse(identity)[0];
-    if (name?.databaseName !== values["confirm-database"])
-      throw new LegacyIdentityLoadRefused("wrong_database");
+    if (`${target.slice(0, target.lastIndexOf("/") + 1)}${name?.databaseName ?? ""}` !== target)
+      throw new LegacyIdentityLoadRefused("wrong_target");
     const result = await applyLegacyIdentityLoad(legacyIdentityIndexWriter(db), plan, {
-      runId,
-      refreshedAt: Date.now(),
+      inputSha256: sha256,
+      startedAt: Date.now(),
       batchSize: Number(values["batch-size"]),
     });
-    console.info(JSON.stringify({ mode: "apply", sha256, runId, ...plan.counts, ...result }));
+    console.info(JSON.stringify({ mode: "apply", sha256, ...plan.counts, ...result }));
   } finally {
     await db.end();
   }

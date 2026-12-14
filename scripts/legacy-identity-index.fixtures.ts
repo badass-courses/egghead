@@ -12,6 +12,7 @@ export const PEOPLE = {
   suppressed: "erased.person@example.test",
   existing: "already.cb@example.test",
   relinked: "renamed.elsewhere@example.test",
+  imported: "imported.member@example.test",
 } as const;
 
 export const RAILS_IDS = {
@@ -20,6 +21,7 @@ export const RAILS_IDS = {
   ambiguousB: 7003,
   live: 7004,
   relinked: 7005,
+  imported: 7008,
 } as const;
 
 /** One JSON line per Rails user, as Lockjaw's export will produce. The
@@ -43,6 +45,7 @@ export function exportLines() {
     // Duplicate export line for the same pair: folds into one live row.
     { railsUserId: RAILS_IDS.live, email: PEOPLE.live, hasLiveRailsSubscription: false },
     { railsUserId: RAILS_IDS.relinked, email: PEOPLE.relinked, hasLiveRailsSubscription: false },
+    { railsUserId: RAILS_IDS.imported, email: PEOPLE.imported, hasLiveRailsSubscription: false },
     { railsUserId: 7006, email: null, hasLiveRailsSubscription: false },
     { railsUserId: 7007, email: "   ", hasLiveRailsSubscription: false },
   ]
@@ -52,10 +55,10 @@ export function exportLines() {
 }
 
 export const EXPECTED_COUNTS = {
-  rows: 8,
+  rows: 9,
   skippedEmptyEmail: 2,
-  indexRows: 5,
-  distinctHmacs: 4,
+  indexRows: 6,
+  distinctHmacs: 5,
   ambiguousHmacs: 1,
   liveSubscriptionRows: 1,
 };

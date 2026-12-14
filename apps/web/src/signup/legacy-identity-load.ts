@@ -8,6 +8,7 @@ import {
 } from "./legacy-identity-hmac";
 import {
   legacyIdentityIndexWriter,
+  legacyIdentityRunId,
   parseRailsUserId,
   type LegacyIdentityRow,
 } from "./legacy-identity-index";
@@ -129,25 +130,35 @@ export async function planLegacyIdentityLoad(
   };
 }
 
-export function defaultLegacyIdentityRunId(sha256: string) {
-  return `legacy-identity-${sha256.slice(0, 16)}`;
-}
-
-/** Each batch commits on its own: a partial run is completed by rerunning the
- * same pinned file. Readback counts rows stamped with this run id.
+/** Order: run marker (incomplete) -> batches -> count readback -> completion.
+ * Each batch commits on its own. A run that stops part-way stays incomplete,
+ * so routing never treats it as freshness; rerun the pinned file to finish.
  */
 export async function applyLegacyIdentityLoad(
   writer: ReturnType<typeof legacyIdentityIndexWriter>,
   plan: LegacyIdentityLoadPlan,
-  run: { readonly runId: string; readonly refreshedAt: number; readonly batchSize: number },
+  run: {
+    readonly inputSha256: string;
+    readonly startedAt: number;
+    readonly batchSize: number;
+    readonly now?: () => number;
+  },
 ) {
   if (!Number.isSafeInteger(run.batchSize) || run.batchSize < 1 || run.batchSize > 5000)
     throw new LegacyIdentityLoadRefused("batch_size_invalid");
+  const runId = legacyIdentityRunId(run.inputSha256, run.startedAt);
+  await writer.startRun({
+    runId,
+    inputSha256: run.inputSha256,
+    rowCount: plan.rows.length,
+    startedAt: run.startedAt,
+  });
+  const stampedRun = { runId, refreshedAt: run.startedAt };
   const batches = (
-    await mapInOrder(chunks(plan.rows, run.batchSize), (batch) => writer.upsert(batch, run))
+    await mapInOrder(chunks(plan.rows, run.batchSize), (batch) => writer.upsert(batch, stampedRun))
   ).length;
-  const stamped = await writer.countRun(run.runId);
-  // More than planned means this run id was reused for another file.
+  const stamped = await writer.countRun(runId);
   if (stamped !== plan.rows.length) throw new LegacyIdentityLoadRefused("readback_mismatch");
-  return { batches, upserted: plan.rows.length, stamped };
+  await writer.completeRun(runId, (run.now ?? Date.now)());
+  return { runId, batches, upserted: plan.rows.length, stamped };
 }
