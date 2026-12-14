@@ -31,7 +31,7 @@ export const RAILS_IDS = {
 /** The linkable Rails user's address after an email change on Rails. */
 export const CHANGED_EMAIL = "dormant.moved@example.test";
 
-export function exportLines(options: { emailChanged?: boolean } = {}) {
+export function exportLines(options: { emailChanged?: boolean; linkableLive?: boolean } = {}) {
   return [
     // After the change, Rails exports only the new address, now with a live sub.
     options.emailChanged
@@ -39,7 +39,8 @@ export function exportLines(options: { emailChanged?: boolean } = {}) {
       : {
           railsUserId: RAILS_IDS.linkable,
           email: "  dormant.rails@example.TEST ",
-          hasLiveRailsSubscription: false,
+          // Same address, newly subscribed: the row an older load must not revert.
+          hasLiveRailsSubscription: options.linkableLive ?? false,
         },
     { railsUserId: RAILS_IDS.ambiguousA, email: PEOPLE.ambiguous, hasLiveRailsSubscription: false },
     {

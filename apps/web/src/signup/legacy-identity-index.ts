@@ -1,10 +1,19 @@
 import { z } from "zod";
 
-/** Decimal Rails users.id (BIGINT UNSIGNED). Kept as a string so it is never rounded. */
+const RAILS_USER_ID = /^[1-9][0-9]{0,19}$/;
+const MAX_BIGINT_UNSIGNED = 18446744073709551615n;
+
+/** Decimal Rails users.id (BIGINT UNSIGNED). Kept as a string so it is never rounded.
+ * One check, in order: zod runs refinements even after a failed .regex, and
+ * BigInt("<address>") throws a SyntaxError quoting its input. BigInt is reached
+ * only for digit strings, and every issue carries a fixed message.
+ */
 const railsUserIdSchema = z
-  .string()
-  .regex(/^[1-9][0-9]{0,19}$/)
-  .refine((text) => BigInt(text) <= 18446744073709551615n)
+  .string({ error: "invalid Rails user id" })
+  .superRefine((text, context) => {
+    if (!RAILS_USER_ID.test(text) || BigInt(text) > MAX_BIGINT_UNSIGNED)
+      context.addIssue({ code: "custom", message: "invalid Rails user id" });
+  })
   .brand<"RailsUserId">();
 export type RailsUserId = z.infer<typeof railsUserIdSchema>;
 
@@ -50,7 +59,15 @@ export type LegacyIdentityStoreCode =
   | "index_run_start_failed"
   | "index_upsert_failed"
   | "index_count_failed"
-  | "index_run_complete_failed";
+  | "index_run_complete_failed"
+  | "index_run_abandon_failed"
+  /** Another run is open and younger than OPEN_RUN_BOUND_MS: single writer. */
+  | "index_run_open";
+
+/** An open run younger than this blocks a new one. Older, it is presumed dead;
+ * an operator can also abandon it explicitly at any age.
+ */
+export const OPEN_RUN_BOUND_MS = 6 * 60 * 60 * 1000;
 
 /** Any failure inside a store method, as a fixed code: no message text, no
  * cause. Driver errors quote SQL parameters (digests, ids, addresses); they are
@@ -66,7 +83,9 @@ export class LegacyIdentityStoreFailed extends Error {
 async function sanitized<T>(code: LegacyIdentityStoreCode, work: () => Promise<T>): Promise<T> {
   try {
     return await work();
-  } catch {
+  } catch (error) {
+    // A store refusal is already value-free and keeps its own code.
+    if (error instanceof LegacyIdentityStoreFailed) throw error;
     throw new LegacyIdentityStoreFailed(code);
   }
 }
@@ -144,14 +163,44 @@ export type LegacyIdentityRun = {
  */
 export function legacyIdentityIndexWriter(client: SqlQueryClient) {
   return {
+    /**
+     * Single writer. The open-run check and the insert share one transaction;
+     * FOR UPDATE takes next-key locks on the open range, so two loaders starting
+     * together cannot both pass: InnoDB rolls one back as a deadlock and it
+     * refuses. Needs a dedicated connection (the loader's), never a pool.
+     */
     startRun: (run: LegacyIdentityRun) =>
       sanitized("index_run_start_failed", async () => {
         assertSourceRunId(run.runId);
         if (!SHA256.test(run.inputSha256)) throw new Error("invalid digest");
-        await client.query(
-          "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, completedAt) VALUES (?, ?, ?, ?, NULL)",
-          [run.runId, run.inputSha256, run.rowCount, run.startedAt],
+        await client.query("START TRANSACTION");
+        try {
+          const [open] = await client.query(
+            "SELECT COUNT(*) AS n FROM egghead_LegacyIdentityIndexRun WHERE completedAt IS NULL AND abandonedAt IS NULL AND startedAt > ? FOR UPDATE",
+            [run.startedAt - OPEN_RUN_BOUND_MS],
+          );
+          if (Number(countRows.parse(open)[0]?.n ?? 0) > 0)
+            throw new LegacyIdentityStoreFailed("index_run_open");
+          await client.query(
+            "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, completedAt, abandonedAt) VALUES (?, ?, ?, ?, NULL, NULL)",
+            [run.runId, run.inputSha256, run.rowCount, run.startedAt],
+          );
+          await client.query("COMMIT");
+        } catch (error) {
+          await client.query("ROLLBACK");
+          throw error;
+        }
+      }),
+    /** Explicit operator action: marks an open run dead so a new one can start.
+     * An abandoned run can never complete, even if its process resumes.
+     */
+    abandonRun: (runId: string, abandonedAt: number) =>
+      sanitized("index_run_abandon_failed", async () => {
+        const [result] = await client.query(
+          "UPDATE egghead_LegacyIdentityIndexRun SET abandonedAt = ? WHERE runId = ? AND completedAt IS NULL AND abandonedAt IS NULL",
+          [abandonedAt, assertSourceRunId(runId)],
         );
+        if (affected.parse(result).affectedRows !== 1) throw new Error("not open");
       }),
     /** refreshedAt is the run's startedAt, so every row a run touches is
      * eligible once that run, or any earlier one, is the newest completed run.
@@ -175,9 +224,14 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
             run.runId,
           ];
         });
+        // Monotonic: a row stamped by a newer run is never replaced, so a
+        // resumed older load cannot pull a current row below the eligibility
+        // floor or revert its live flag. MySQL applies these assignments left to
+        // right and later ones see earlier results, so refreshedAt is assigned
+        // last and the two guarded columns compare against the stored value.
         // VALUES() rather than a row alias: Vitess parses the older form.
         await client.query(
-          "INSERT INTO egghead_LegacyIdentityIndex (emailHmac, railsUserId, hasLiveRailsSubscription, refreshedAt, sourceRunId) VALUES ? ON DUPLICATE KEY UPDATE hasLiveRailsSubscription = VALUES(hasLiveRailsSubscription), refreshedAt = VALUES(refreshedAt), sourceRunId = VALUES(sourceRunId)",
+          "INSERT INTO egghead_LegacyIdentityIndex (emailHmac, railsUserId, hasLiveRailsSubscription, refreshedAt, sourceRunId) VALUES ? ON DUPLICATE KEY UPDATE hasLiveRailsSubscription = IF(VALUES(refreshedAt) >= refreshedAt, VALUES(hasLiveRailsSubscription), hasLiveRailsSubscription), sourceRunId = IF(VALUES(refreshedAt) >= refreshedAt, VALUES(sourceRunId), sourceRunId), refreshedAt = GREATEST(refreshedAt, VALUES(refreshedAt))",
           [values],
         );
       }),
@@ -193,7 +247,7 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
     completeRun: (runId: string, completedAt: number) =>
       sanitized("index_run_complete_failed", async () => {
         const [result] = await client.query(
-          "UPDATE egghead_LegacyIdentityIndexRun SET completedAt = ? WHERE runId = ? AND completedAt IS NULL",
+          "UPDATE egghead_LegacyIdentityIndexRun SET completedAt = ? WHERE runId = ? AND completedAt IS NULL AND abandonedAt IS NULL",
           [completedAt, assertSourceRunId(runId)],
         );
         if (affected.parse(result).affectedRows !== 1) throw new Error("not recorded");

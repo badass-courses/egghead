@@ -34,6 +34,7 @@ import {
 } from "../apps/web/src/signup/legacy-identity-load";
 import {
   LEGACY_INDEX_MAX_AGE_MS,
+  LEGACY_INDEX_MAX_SKEW_MS,
   SignupRouteReadFailed,
   isNativeSignupEnabled,
   mysqlSignupRouteReaders,
@@ -283,6 +284,19 @@ void test("routing table: every route and reason, index before the CB account", 
       { run: { startedAt: 1, completedAt: NOW - LEGACY_INDEX_MAX_AGE_MS }, hits: [] },
       { kind: "cb_new" },
     ],
+    // A completion in the future: within the stated skew it counts, beyond it never.
+    [
+      { run: { startedAt: 1, completedAt: NOW + LEGACY_INDEX_MAX_SKEW_MS }, hits: [] },
+      { kind: "cb_new" },
+    ],
+    [
+      { run: { startedAt: 1, completedAt: NOW + LEGACY_INDEX_MAX_SKEW_MS + 1 }, hits: [] },
+      { kind: "rails", reason: "index_unavailable" },
+    ],
+    [
+      { run: { startedAt: 1, completedAt: NOW + 365 * 24 * 60 * 60 * 1000 }, hits: [] },
+      { kind: "rails", reason: "index_unavailable" },
+    ],
   ];
   const results = await on(() => Promise.all(cases.map(([fake]) => route(fake))));
   assert.deepEqual(
@@ -376,6 +390,7 @@ void test("every exported store method rethrows a driver error as a value-free f
     ],
     [writer.countRun(runId), "index_count_failed"],
     [writer.completeRun(runId, NOW), "index_run_complete_failed"],
+    [writer.abandonRun(runId, NOW), "index_run_abandon_failed"],
   ];
   await Promise.all(
     cases.map(([pending, code]) =>
@@ -440,6 +455,38 @@ void test("input must already be normalised", async () => {
       ),
     ),
   );
+});
+
+void test("Rails id parser: refuses with a fixed message and never echoes its input", () => {
+  const bad: readonly unknown[] = [
+    LEAK,
+    `7001${LEAK}`,
+    "12a",
+    "",
+    "0",
+    "-1",
+    "1.5",
+    " 7001",
+    "18446744073709551616", // BIGINT UNSIGNED max + 1
+    "9".repeat(21),
+    1.5,
+    -1,
+    Number.MAX_SAFE_INTEGER + 2,
+    null,
+    { toString: () => LEAK },
+  ];
+  for (const value of bad)
+    assert.throws(
+      () => parseRailsUserId(value),
+      (error: unknown) =>
+        error instanceof Error &&
+        !(error instanceof SyntaxError) &&
+        error.message === "Invalid Rails user id" &&
+        error.cause === undefined &&
+        !String(error.stack).includes(LEAK),
+    );
+  assert.equal(parseRailsUserId("18446744073709551615"), "18446744073709551615");
+  assert.equal(parseRailsUserId(7001), "7001");
 });
 
 void test("run ids: only lii-<UTC second>-<8 hex>, derived from the input sha", () => {
@@ -568,6 +615,14 @@ void test("loader CLI: dry-run prints counts only; refuses a missing key, a bad 
       // The retired --run-id cannot carry a digest into the table or stdout.
       [["--file", file, "--run-id", digest], base, /arguments_invalid/],
       [["--file", file, "--apply", "--expect-sha256", sha256], base, /approval_missing/],
+      // Abandoning a run is approved, target-confirmed work, with a valid run id only.
+      [["--abandon-run", digest], base, /run_id_invalid/],
+      [["--abandon-run", legacyIdentityRunId(sha256, NOW)], base, /approval_missing/],
+      [
+        ["--abandon-run", legacyIdentityRunId(sha256, NOW), "--file", file],
+        { ...base, EGGHEAD_LEGACY_IDENTITY_LOAD_APPROVED: "true" },
+        /mode_conflict/,
+      ],
     ];
     const outputs = [dry.stdout, dry.stderr];
     for (const [args, childEnv, reason] of refusals) {

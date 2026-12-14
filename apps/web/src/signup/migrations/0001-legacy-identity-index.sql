@@ -32,14 +32,22 @@ CREATE TABLE egghead_LegacyIdentityIndex (
 
 -- One row per loader run. completedAt is set only after the last batch and a
 -- count readback. Routing trusts the index only while the newest completed
--- run is recent (72h), and takes the eligibility floor from that run's
--- startedAt; a started-but-incomplete run never makes the index look fresh.
+-- run is recent (72h; a completedAt over 5 minutes in the future is refused as
+-- skew), and takes the eligibility floor from that run's startedAt; a
+-- started-but-incomplete run never makes the index look fresh.
+-- SINGLE WRITER: a new run refuses to start while another run is open (no
+-- completedAt, no abandonedAt) and started within the last 6 hours. An operator
+-- marks a dead run with --abandon-run, which stamps abandonedAt; an abandoned
+-- run can never complete. Rows themselves are monotonic: an upsert never
+-- replaces a row stamped by a newer run, so a resumed older load cannot pull a
+-- current row back below the eligibility floor.
 CREATE TABLE egghead_LegacyIdentityIndexRun (
   runId VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   inputSha256 CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   rowCount INT UNSIGNED NOT NULL,
   startedAt BIGINT UNSIGNED NOT NULL,
   completedAt BIGINT UNSIGNED NULL,
+  abandonedAt BIGINT UNSIGNED NULL,
   PRIMARY KEY (runId),
   KEY legacy_identity_run_completed_at (completedAt)
 ) ENGINE=InnoDB;

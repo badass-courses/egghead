@@ -25,6 +25,11 @@ export function isNativeSignupEnabled(env: Readonly<Record<string, string | unde
  */
 export const LEGACY_INDEX_MAX_AGE_MS = 72 * 60 * 60 * 1000;
 
+/** Allowed clock skew between the loader host and this server. A completion
+ * further in the future than this is not evidence of freshness.
+ */
+export const LEGACY_INDEX_MAX_SKEW_MS = 5 * 60 * 1000;
+
 export type RailsRouteReason =
   | "flag_off"
   | "suppressed"
@@ -104,7 +109,11 @@ async function readIndex(
 ): Promise<IndexResult> {
   try {
     const run = await readers.legacyIndex.newestCompletedRun();
-    if (run === null || now - run.completedAt > LEGACY_INDEX_MAX_AGE_MS)
+    if (
+      run === null ||
+      now - run.completedAt > LEGACY_INDEX_MAX_AGE_MS ||
+      run.completedAt - now > LEGACY_INDEX_MAX_SKEW_MS
+    )
       return { kind: "unavailable" };
     return { kind: "hits", hits: await readers.legacyIndex.lookup(emailNormalized, run.startedAt) };
   } catch {
