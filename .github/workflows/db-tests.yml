@@ -17,6 +17,8 @@ on:
       - "scripts/progress-import*"
       - "scripts/sql/rails-progress-export*"
       - "apps/web/src/access/**"
+      - "apps/web/src/signup/**"
+      - "scripts/legacy-identity-index*"
       - "scripts/access-delta*"
       - "scripts/erasure-cb-*"
       - "packages/core/**"
@@ -131,6 +133,11 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Access delta (pure and MySQL)
         run: pnpm access:delta:test
+      # Creates and drops its own *_test schema on this throwaway server.
+      - name: Legacy identity index and sign-up routing (native MySQL)
+        env:
+          SIGNUP_MYSQL_TEST_URL: mysql://root:root@127.0.0.1:3306/
+        run: pnpm signup:mysql-test
       - name: Rails lockfile Ruby runtime
         uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4 # v1
         with:
