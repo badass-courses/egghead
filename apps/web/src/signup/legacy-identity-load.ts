@@ -7,10 +7,13 @@ import {
   type LegacyIdentityKey,
 } from "./legacy-identity-hmac";
 import {
+  LegacyIdentityStoreFailed,
+  isLegacyIdentityStoreCode,
   legacyIdentityIndexWriter,
   legacyIdentityRunId,
   parseRailsUserId,
   type LegacyIdentityRow,
+  type LegacyIdentityStoreCode,
 } from "./legacy-identity-index";
 
 /** Refusal reasons are fixed codes. None may carry input text, digests or ids. */
@@ -134,6 +137,30 @@ export async function planLegacyIdentityLoad(
  * Each batch commits on its own. A run that stops part-way stays incomplete,
  * so routing never treats it as freshness; rerun the pinned file to finish.
  */
+/** A writer failure during apply, as a fixed code. Whatever the writer threw
+ * (a driver error, a test double, an error quoting an address) is dropped: no
+ * message text, no cause. Only a genuine store failure with a known code keeps
+ * that code; anything else is `writer_failed`.
+ */
+export class LegacyIdentityLoadFailed extends Error {
+  constructor(readonly code: LegacyIdentityStoreCode | "writer_failed") {
+    super(`legacy_identity_load_failed: ${code}`);
+    this.name = "LegacyIdentityLoadFailed";
+  }
+}
+
+async function writerStep<T>(work: () => Promise<T>): Promise<T> {
+  try {
+    return await work();
+  } catch (error) {
+    throw new LegacyIdentityLoadFailed(
+      error instanceof LegacyIdentityStoreFailed && isLegacyIdentityStoreCode(error.code)
+        ? error.code
+        : "writer_failed",
+    );
+  }
+}
+
 export async function applyLegacyIdentityLoad(
   writer: ReturnType<typeof legacyIdentityIndexWriter>,
   plan: LegacyIdentityLoadPlan,
@@ -147,17 +174,22 @@ export async function applyLegacyIdentityLoad(
   if (!Number.isSafeInteger(run.batchSize) || run.batchSize < 1 || run.batchSize > 5000)
     throw new LegacyIdentityLoadRefused("batch_size_invalid");
   const runId = legacyIdentityRunId(run.inputSha256, run.startedAt);
-  const started = await writer.startRun({
-    runId,
-    inputSha256: run.inputSha256,
-    rowCount: plan.rows.length,
-    startedAt: run.startedAt,
-  });
+  const started = await writerStep(() =>
+    writer.startRun({
+      runId,
+      inputSha256: run.inputSha256,
+      rowCount: plan.rows.length,
+      startedAt: run.startedAt,
+    }),
+  );
   const batches = (
-    await mapInOrder(chunks(plan.rows, run.batchSize), (batch) => writer.upsert(batch, started))
+    await mapInOrder(chunks(plan.rows, run.batchSize), (batch) =>
+      writerStep(() => writer.upsert(batch, started)),
+    )
   ).length;
-  const stamped = await writer.countRun(started);
+  const stamped = await writerStep(() => writer.countRun(started));
   if (stamped !== plan.rows.length) throw new LegacyIdentityLoadRefused("readback_mismatch");
-  await writer.completeRun(runId, (run.now ?? Date.now)());
+  const completedAt = (run.now ?? Date.now)();
+  await writerStep(() => writer.completeRun(runId, completedAt));
   return { runId, seq: started.seq, batches, upserted: plan.rows.length, stamped };
 }

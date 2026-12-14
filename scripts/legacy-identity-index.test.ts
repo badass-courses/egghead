@@ -28,7 +28,9 @@ import {
   type SqlQueryClient,
 } from "../apps/web/src/signup/legacy-identity-index";
 import {
+  LegacyIdentityLoadFailed,
   LegacyIdentityLoadRefused,
+  applyLegacyIdentityLoad,
   parseLegacyIdentityExport,
   planLegacyIdentityLoad,
 } from "../apps/web/src/signup/legacy-identity-load";
@@ -361,9 +363,29 @@ function failingOn(pattern: RegExp): SqlQueryClient {
 
 const keyed = { ...env, EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: SUPPRESSION_KEY };
 
-void test("every exported store method rethrows a driver error as a value-free fixed code", async () => {
-  const reader = legacyIdentityIndexReader(broken);
-  const writer = legacyIdentityIndexWriter(broken);
+/** A store failure carrying an address, as an injected client might throw it. */
+function impostor() {
+  return Object.assign(new LegacyIdentityStoreFailed("index_run_open"), {
+    email: LEAK,
+    sqlMessage: `value '${LEAK}' digest '${LEAK_HMAC}'`,
+    cause: driverError(),
+  });
+}
+
+/** Throws a LegacyIdentityStoreFailed itself, not a driver error. */
+const impersonating: SqlQueryClient = {
+  query: async () => {
+    throw impostor();
+  },
+};
+
+void test("every exported store method throws a new value-free fixed error, even for a thrown store error", async () => {
+  await mapInOrder([broken, impersonating], (client) => storeCases(client));
+});
+
+async function storeCases(client: SqlQueryClient) {
+  const reader = legacyIdentityIndexReader(client);
+  const writer = legacyIdentityIndexWriter(client);
   const runId = legacyIdentityRunId("c".repeat(64), NOW);
   const cases: readonly [Promise<unknown>, string][] = [
     [reader.lookup(LEAK_HMAC, 1), "index_lookup_failed"],
@@ -389,10 +411,65 @@ void test("every exported store method rethrows a driver error as a value-free f
     [writer.completeRun(runId, NOW), "index_run_complete_failed"],
     [writer.abandonRun(runId, NOW), "index_run_abandon_failed"],
   ];
+  // Each method's own code: never the thrown error's code, object or properties.
   await Promise.all(
     cases.map(([pending, code]) =>
       assert.rejects(pending, (error) => assertValueFree(error, LegacyIdentityStoreFailed, code)),
     ),
+  );
+}
+
+void test("apply: whatever the writer throws, a new fixed value-free error comes out", async () => {
+  const key = await legacyIdentityKey(env);
+  const plan = await planLegacyIdentityLoad(parseLegacyIdentityExport(exportLines()), key);
+  const real = legacyIdentityIndexWriter(broken);
+  const started = { runId: legacyIdentityRunId("c".repeat(64), NOW), seq: 1, refreshedAt: NOW };
+  const healthy: typeof real = {
+    ...real,
+    startRun: async () => started,
+    upsert: async () => undefined,
+    countRun: async () => plan.rows.length,
+    completeRun: async () => undefined,
+  };
+  const leaky = async () => {
+    throw new Error(`write failed for ${LEAK} (${LEAK_HMAC})`);
+  };
+  // A store error whose code was overwritten with an address: not a known code.
+  const forged = async () => {
+    throw Object.assign(impostor(), { code: LEAK });
+  };
+  const genuine = async () => {
+    throw impostor();
+  };
+  const writers: readonly [typeof real, string][] = [
+    [{ ...healthy, startRun: leaky }, "writer_failed"],
+    [{ ...healthy, upsert: leaky }, "writer_failed"],
+    [{ ...healthy, countRun: leaky }, "writer_failed"],
+    [{ ...healthy, completeRun: leaky }, "writer_failed"],
+    [{ ...healthy, upsert: forged }, "writer_failed"],
+    // A genuine store failure keeps its known code, and nothing else.
+    [{ ...healthy, completeRun: genuine }, "index_run_open"],
+  ];
+  await mapInOrder(writers, ([writer, code]) =>
+    assert.rejects(
+      applyLegacyIdentityLoad(writer, plan, {
+        inputSha256: "c".repeat(64),
+        startedAt: NOW,
+        batchSize: 2,
+      }),
+      (error) => assertValueFree(error, LegacyIdentityLoadFailed, code),
+    ),
+  );
+  // The healthy double completes, so the wrapper adds nothing on success.
+  assert.equal(
+    (
+      await applyLegacyIdentityLoad(healthy, plan, {
+        inputSha256: "c".repeat(64),
+        startedAt: NOW,
+        batchSize: 2,
+      })
+    ).stamped,
+    plan.rows.length,
   );
 });
 

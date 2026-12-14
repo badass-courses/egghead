@@ -28,6 +28,7 @@ import {
   legacyIdentityIndexWriter,
 } from "../apps/web/src/signup/legacy-identity-index";
 import {
+  LegacyIdentityLoadFailed,
   LegacyIdentityLoadRefused,
   applyLegacyIdentityLoad,
   exportFileSha256,
@@ -168,9 +169,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         ? error.message
         : error instanceof LegacyIdentityKeyRefused
           ? "legacy_identity_load_refused: key_missing_or_malformed"
-          : error instanceof LegacyIdentityStoreFailed
-            ? `legacy_identity_load_refused: ${error.code}`
-            : "legacy_identity_load_failed: details withheld (no credentials or row data logged)";
+          : error instanceof LegacyIdentityLoadFailed
+            ? error.message
+            : error instanceof LegacyIdentityStoreFailed
+              ? `legacy_identity_load_refused: ${error.code}`
+              : "legacy_identity_load_failed: details withheld (no credentials or row data logged)";
     console.error(reason);
     process.exitCode = 1;
   });

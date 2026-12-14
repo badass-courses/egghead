@@ -53,23 +53,29 @@ export type SqlQueryClient = {
   readonly query: (sql: string, values?: unknown[]) => Promise<readonly [unknown, unknown]>;
 };
 
-export type LegacyIdentityStoreCode =
-  | "index_lookup_failed"
-  | "index_run_read_failed"
-  | "index_run_start_failed"
-  | "index_upsert_failed"
-  | "index_count_failed"
-  | "index_run_complete_failed"
-  | "index_run_abandon_failed"
+export const LEGACY_IDENTITY_STORE_CODES = [
+  "index_lookup_failed",
+  "index_run_read_failed",
+  "index_run_start_failed",
+  "index_upsert_failed",
+  "index_count_failed",
+  "index_run_complete_failed",
+  "index_run_abandon_failed",
   /** Another run is open and younger than OPEN_RUN_BOUND_MS: single writer. */
-  | "index_run_open"
+  "index_run_open",
   /** The run was abandoned by an operator: it can never write or complete. */
-  | "index_run_abandoned"
+  "index_run_abandoned",
   /** A completed run has a higher seq: this run can never write or complete. */
-  | "index_run_superseded";
+  "index_run_superseded",
+] as const;
+export type LegacyIdentityStoreCode = (typeof LEGACY_IDENTITY_STORE_CODES)[number];
 
-/** An open run younger than this blocks a new one. Older, it is presumed dead;
- * an operator can also abandon it explicitly at any age.
+export function isLegacyIdentityStoreCode(value: unknown): value is LegacyIdentityStoreCode {
+  return LEGACY_IDENTITY_STORE_CODES.some((code) => code === value);
+}
+
+/** An open run younger than this, by the database clock, blocks a new one.
+ * Older, it is presumed dead; an operator can also abandon it at any age.
  */
 export const OPEN_RUN_BOUND_MS = 6 * 60 * 60 * 1000;
 
@@ -84,13 +90,23 @@ export class LegacyIdentityStoreFailed extends Error {
   }
 }
 
+/** A refusal decided by this module. Module-private, so an injected client can
+ * never construct one; `sanitized` turns it into a new public error.
+ */
+class StoreRefusal {
+  constructor(readonly code: LegacyIdentityStoreCode) {}
+}
+
+/** Always a new, fixed error: nothing thrown inside (by a driver, an injected
+ * client, or even a LegacyIdentityStoreFailed carrying extra properties) is
+ * passed through, attached as a cause, or read beyond this module's own
+ * refusal code.
+ */
 async function sanitized<T>(code: LegacyIdentityStoreCode, work: () => Promise<T>): Promise<T> {
   try {
     return await work();
   } catch (error) {
-    // A store refusal is already value-free and keeps its own code.
-    if (error instanceof LegacyIdentityStoreFailed) throw error;
-    throw new LegacyIdentityStoreFailed(code);
+    throw new LegacyIdentityStoreFailed(error instanceof StoreRefusal ? error.code : code);
   }
 }
 
@@ -239,21 +255,24 @@ async function superseded(client: SqlQueryClient, seq: number) {
 export function legacyIdentityIndexWriter(client: SqlQueryClient) {
   return {
     /** Under the lock: refuse while another run is open and younger than the
-     * bound, then insert. The database assigns seq.
+     * bound by the database clock, then insert. The database assigns seq and
+     * startedDbAt; startedAt (the loader's clock) only names the run.
      */
     startRun: (run: LegacyIdentityRun): Promise<StartedRun> =>
       sanitized("index_run_start_failed", async () => {
         assertSourceRunId(run.runId);
         if (!SHA256.test(run.inputSha256)) throw new Error("invalid digest");
         return underLock(client, async () => {
+          // Age by the database clock, under the lock: a loader whose clock is
+          // wrong can neither hide a live run nor revive a dead one.
           const [open] = await client.query(
-            "SELECT COUNT(*) AS n FROM egghead_LegacyIdentityIndexRun WHERE completedAt IS NULL AND abandonedAt IS NULL AND startedAt > ? FOR SHARE",
-            [run.startedAt - OPEN_RUN_BOUND_MS],
+            "SELECT COUNT(*) AS n FROM egghead_LegacyIdentityIndexRun WHERE completedAt IS NULL AND abandonedAt IS NULL AND startedDbAt > UTC_TIMESTAMP(3) - INTERVAL ? MICROSECOND FOR SHARE",
+            [OPEN_RUN_BOUND_MS * 1000],
           );
           if (Number(countRows.parse(open)[0]?.n ?? 0) > 0)
-            throw new LegacyIdentityStoreFailed("index_run_open");
+            throw new StoreRefusal("index_run_open");
           await client.query(
-            "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, completedAt, abandonedAt) VALUES (?, ?, ?, ?, NULL, NULL)",
+            "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, completedAt, abandonedAt) VALUES (?, ?, ?, ?, UTC_TIMESTAMP(3), NULL, NULL)",
             [run.runId, run.inputSha256, run.rowCount, run.startedAt],
           );
           const { seq } = await lockedRunState(client, run.runId);
@@ -274,9 +293,9 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
         }),
       ),
     /**
-     * One batch, one transaction. It first locks its own run row (abandon and
-     * complete update that row, so they wait for the batch or it waits for
-     * them) and refuses if the run is abandoned or superseded. The upsert is
+     * One batch, one transaction, under the lock row like start, complete and
+     * abandon: a batch and a completion never interleave, at any isolation
+     * level. Under it the batch refuses if its run is abandoned or superseded. The upsert is
      * then monotonic by seq: a row written by a higher seq is never replaced.
      * MySQL applies these assignments left to right and later ones see earlier
      * results, so sourceRunSeq is assigned last and the guarded columns compare
@@ -300,13 +319,11 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
             run.seq,
           ];
         });
-        await inTransaction(client, async () => {
+        await underLock(client, async () => {
           const state = await lockedRunState(client, run.runId);
           if (state.seq !== run.seq) throw new Error("run sequence mismatch");
-          if (state.abandonedAt !== null)
-            throw new LegacyIdentityStoreFailed("index_run_abandoned");
-          if (await superseded(client, run.seq))
-            throw new LegacyIdentityStoreFailed("index_run_superseded");
+          if (state.abandonedAt !== null) throw new StoreRefusal("index_run_abandoned");
+          if (await superseded(client, run.seq)) throw new StoreRefusal("index_run_superseded");
           if (!values.length) return;
           const newer = "VALUES(sourceRunSeq) >= sourceRunSeq";
           await client.query(
@@ -332,11 +349,9 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
       sanitized("index_run_complete_failed", () =>
         underLock(client, async () => {
           const state = await lockedRunState(client, runId);
-          if (state.abandonedAt !== null)
-            throw new LegacyIdentityStoreFailed("index_run_abandoned");
+          if (state.abandonedAt !== null) throw new StoreRefusal("index_run_abandoned");
           if (state.completedAt !== null) throw new Error("already complete");
-          if (await superseded(client, state.seq))
-            throw new LegacyIdentityStoreFailed("index_run_superseded");
+          if (await superseded(client, state.seq)) throw new StoreRefusal("index_run_superseded");
           const [result] = await client.query(
             "UPDATE egghead_LegacyIdentityIndexRun SET completedAt = ? WHERE runId = ? AND completedAt IS NULL AND abandonedAt IS NULL",
             [completedAt, assertSourceRunId(runId)],

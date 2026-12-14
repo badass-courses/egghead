@@ -17,6 +17,7 @@ import {
   legacyIdentityIndexWriter,
   legacyIdentityRunId,
   parseRailsUserId,
+  type SqlQueryClient,
 } from "../apps/web/src/signup/legacy-identity-index";
 import {
   applyLegacyIdentityLoad,
@@ -227,6 +228,17 @@ const loaderEnv = {
 };
 const target = databaseTarget(schemaUrl.href);
 
+/** Time passes for one run, by the database clock only: its loader-supplied
+ * startedAt (and so its run id) is untouched.
+ */
+async function ageRun(runId: string, ageMs: number) {
+  const [result] = await db.query(
+    "UPDATE egghead_LegacyIdentityIndexRun SET startedDbAt = UTC_TIMESTAMP(3) - INTERVAL ? MICROSECOND WHERE runId = ?",
+    [ageMs * 1000, runId],
+  );
+  assert.equal(z.object({ affectedRows: z.number() }).parse(result).affectedRows, 1);
+}
+
 /** The audited operator path: mark a dead run abandoned through the CLI. */
 function abandonViaCli(runId: string) {
   const run = runLoader(["--abandon-run", runId, "--confirm-target", target], loaderEnv);
@@ -247,7 +259,7 @@ void test("a partial load never makes the index fresh: rows present, run incompl
       startedAt,
       batchSize: 2,
     }),
-    /simulated crash/,
+    /legacy_identity_load_failed: writer_failed/,
   );
   assert.equal((await indexRows()).length, 2);
   assert.deepEqual(
@@ -378,6 +390,7 @@ void test("loader: dry-run counts, wrong targets refused, apply twice is idempot
       "egghead_LegacyIdentityIndexRun.inputSha256",
       "egghead_LegacyIdentityIndexRun.rowCount",
       "egghead_LegacyIdentityIndexRun.startedAt",
+      "egghead_LegacyIdentityIndexRun.startedDbAt",
       "egghead_LegacyIdentityIndexRun.completedAt",
       "egghead_LegacyIdentityIndexRun.abandonedAt",
       "egghead_LegacyIdentityIndexRun.seq",
@@ -472,7 +485,7 @@ void test("completed run 1 then crashed run 2: touched and untouched rows route 
       startedAt: crashStartedAt,
       batchSize: 2,
     }),
-    /simulated crash/,
+    /legacy_identity_load_failed: writer_failed/,
   );
   const rows = await indexRows();
   const touched = rows.filter((row) => row.refreshedAt === String(crashStartedAt));
@@ -506,7 +519,7 @@ void test("overlapping loads: a resumed older run cannot revert rows a newer com
       startedAt: startedRun2,
       batchSize: 2,
     }),
-    /simulated crash/,
+    /legacy_identity_load_failed: writer_failed/,
   );
   // Single writer: run 3 cannot start while run 2 is open and young.
   const plan3 = await plan({ linkableLive: true });
@@ -564,9 +577,9 @@ void test("overlapping loads: a resumed older run cannot revert rows a newer com
 
 void test("expired un-abandoned run: its late writes can't regress newer rows, and its completion can't move the floor back", async () => {
   const writer = legacyIdentityIndexWriter(db);
-  // Run 2 started over 6 hours ago (by its clock), wrote one batch and stalled.
-  // It was never abandoned; past the bound it no longer blocks a new run.
-  const startedRun2 = Date.now() - OPEN_RUN_BOUND_MS - 60_000;
+  // Run 2 wrote one batch and stalled. It was never abandoned; once over 6
+  // hours old by the database clock, it no longer blocks a new run.
+  const startedRun2 = Date.now() - 60_000;
   const run2Sha = "a".repeat(64);
   const run2 = legacyIdentityRunId(run2Sha, startedRun2);
   const plan2 = await plan();
@@ -576,8 +589,9 @@ void test("expired un-abandoned run: its late writes can't regress newer rows, a
       startedAt: startedRun2,
       batchSize: 2,
     }),
-    /simulated crash/,
+    /legacy_identity_load_failed: writer_failed/,
   );
+  await ageRun(run2, OPEN_RUN_BOUND_MS + 60_000);
   // Run 3 starts and writes every row (the linkable user is now live), not yet complete.
   const plan3 = await plan({ linkableLive: true });
   await sleep(1100);
@@ -696,17 +710,45 @@ async function raceStarts(level: "READ COMMITTED" | "REPEATABLE READ", startedAt
   }
 }
 
-void test("single writer: concurrent starts admit exactly one at READ COMMITTED and REPEATABLE READ; an open run past the bound does not block", async () => {
+void test("single writer: concurrent starts admit exactly one at READ COMMITTED and REPEATABLE READ", async () => {
   await raceStarts("READ COMMITTED", Date.now() + 10_000);
   await raceStarts("REPEATABLE READ", Date.now() + 20_000);
-  // A run open longer than the bound (left by a dead loader) is presumed dead
-  // and does not block a new start.
-  const stale = Date.now() - OPEN_RUN_BOUND_MS - 60_000;
-  await db.query(
-    "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt) VALUES (?, ?, 1, ?)",
-    [legacyIdentityRunId("3".repeat(64), stale), "3".repeat(64), stale],
+});
+
+void test("open-run age is the database's clock, never the loader's", async () => {
+  const writer = legacyIdentityIndexWriter(db);
+  // A loader whose clock runs 7 hours behind starts a run. By the database
+  // clock it just started, so it blocks a new start.
+  const behind = Date.now() - OPEN_RUN_BOUND_MS - 3_600_000;
+  const lagging = await writer.startRun({
+    runId: legacyIdentityRunId("6".repeat(64), behind),
+    inputSha256: "6".repeat(64),
+    rowCount: 1,
+    startedAt: behind,
+  });
+  await assert.rejects(
+    writer.startRun({
+      runId: legacyIdentityRunId("7".repeat(64), Date.now()),
+      inputSha256: "7".repeat(64),
+      rowCount: 1,
+      startedAt: Date.now(),
+    }),
+    /index_run_open/,
   );
-  const fresh = Date.now();
+  abandonViaCli(lagging.runId);
+  // A run open past the bound by the database clock (left by a dead loader)
+  // does not block, even though its loader stamped it with today's time.
+  const stale = Date.now();
+  await db.query(
+    "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt) VALUES (?, ?, 1, ?, UTC_TIMESTAMP(3) - INTERVAL ? MICROSECOND)",
+    [
+      legacyIdentityRunId("3".repeat(64), stale),
+      "3".repeat(64),
+      stale,
+      (OPEN_RUN_BOUND_MS + 60_000) * 1000,
+    ],
+  );
+  const fresh = Date.now() + 1000;
   await legacyIdentityIndexWriter(db).startRun({
     runId: legacyIdentityRunId("4".repeat(64), fresh),
     inputSha256: "4".repeat(64),
@@ -716,11 +758,107 @@ void test("single writer: concurrent starts admit exactly one at READ COMMITTED 
   abandonViaCli(legacyIdentityRunId("4".repeat(64), fresh));
 });
 
+/**
+ * A batch of an older open run (past the bound, so a newer run could start)
+ * passes its checks while the newer run is still open. At that moment, on
+ * another connection, the newer run tries to complete. The batch holds the
+ * lock row, so completion must wait: the older run's row can never land after
+ * the newer run completed.
+ */
+async function raceBatchAgainstCompletion(
+  level: "READ COMMITTED" | "REPEATABLE READ",
+  tag: string,
+) {
+  const [batchConnection, completeConnection] = await Promise.all(
+    [0, 1].map(() => mysql.createConnection({ uri: schemaUrl.href, timezone: "Z" })),
+  );
+  if (!batchConnection || !completeConnection) throw new Error("connections");
+  try {
+    const levels = await mapInOrder([batchConnection, completeConnection], async (connection) => {
+      await connection.query(`SET SESSION TRANSACTION ISOLATION LEVEL ${level}`);
+      const [rows] = await connection.query("SELECT @@transaction_isolation AS level");
+      return z.array(z.object({ level: z.string() })).parse(rows)[0]?.level;
+    });
+    const expected = level.replace(" ", "-");
+    assert.deepEqual(levels, [expected, expected]);
+    console.info(`batch-vs-completion race: isolation ${levels.join(", ")}`);
+    // The older run: open, past the bound by the database clock.
+    const olderSha = tag.repeat(64);
+    const older = legacyIdentityRunId(olderSha, Date.now());
+    await db.query(
+      "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt) VALUES (?, ?, 1, ?, UTC_TIMESTAMP(3) - INTERVAL ? MICROSECOND)",
+      [older, olderSha, Date.now(), (OPEN_RUN_BOUND_MS + 60_000) * 1000],
+    );
+    const olderRun = {
+      runId: older,
+      seq: await runSeq(older),
+      refreshedAt: Date.now() + 3_600_000,
+    };
+    // The newer run starts normally: the older one no longer blocks it.
+    const newerSha = String.fromCharCode(tag.charCodeAt(0) + 1).repeat(64);
+    const newer = await legacyIdentityIndexWriter(db).startRun({
+      runId: legacyIdentityRunId(newerSha, Date.now()),
+      inputSha256: newerSha,
+      rowCount: 0,
+      startedAt: Date.now(),
+    });
+    assert.ok(newer.seq > olderRun.seq);
+    // A row only the older run knows about.
+    const oldOnly = {
+      emailHmac: tag === "8" ? "c".repeat(64) : "d".repeat(64),
+      railsUserId: parseRailsUserId(tag === "8" ? 9101 : 9102),
+      hasLiveRailsSubscription: true,
+    };
+    let completion: Promise<void> | undefined;
+    let completionSettled = false;
+    let completedBeforeWrite: boolean | undefined;
+    const paused: SqlQueryClient = {
+      query: async (sql, values) => {
+        if (sql.startsWith("INSERT INTO egghead_LegacyIdentityIndex (")) {
+          // The batch has passed its checks. Now the newer run tries to complete.
+          completion = legacyIdentityIndexWriter(completeConnection)
+            .completeRun(newer.runId, Date.now())
+            .finally(() => {
+              completionSettled = true;
+            });
+          await Promise.race([completion.catch(() => undefined), sleep(750)]);
+          completedBeforeWrite = completionSettled;
+        }
+        return batchConnection.query(sql, values);
+      },
+    };
+    await legacyIdentityIndexWriter(paused).upsert([oldOnly], olderRun);
+    assert.ok(completion);
+    await completion;
+    // Completion waited on the lock row the batch held: it never slipped in
+    // between the batch's checks and its write.
+    assert.equal(completedBeforeWrite, false);
+    const floor = await legacyIdentityIndexReader(db).newestCompletedRun();
+    assert.equal(floor?.seq, newer.seq);
+    // The row landed before completion, with the older seq: below the floor.
+    const landed = (await indexRows()).find((row) => row.emailHmac === oldOnly.emailHmac);
+    assert.equal(landed?.sourceRunSeq, String(olderRun.seq));
+    assert.ok(olderRun.seq < newer.seq);
+    // Now superseded, the older run can't write again.
+    await assert.rejects(
+      legacyIdentityIndexWriter(db).upsert([oldOnly], olderRun),
+      /index_run_superseded/,
+    );
+  } finally {
+    await Promise.all([batchConnection.end(), completeConnection.end()]);
+  }
+}
+
+void test("a batch and a completion never interleave, at READ COMMITTED and REPEATABLE READ", async () => {
+  await raceBatchAgainstCompletion("READ COMMITTED", "8");
+  await raceBatchAgainstCompletion("REPEATABLE READ", "a");
+});
+
 void test("a completion in the future beyond the stated skew is not freshness", async () => {
   const future = Date.now() + LEGACY_INDEX_MAX_SKEW_MS + 60_000;
   const runId = legacyIdentityRunId("5".repeat(64), future);
   await db.query(
-    "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, completedAt) VALUES (?, ?, 0, ?, ?)",
+    "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, completedAt) VALUES (?, ?, 0, ?, UTC_TIMESTAMP(3), ?)",
     [runId, "5".repeat(64), future - 1000, future],
   );
   // Seqs here cross a digit boundary: newest must be numeric, not text order.

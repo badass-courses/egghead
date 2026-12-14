@@ -48,6 +48,7 @@ CREATE TABLE egghead_LegacyIdentityIndexRun (
   inputSha256 CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   rowCount INT UNSIGNED NOT NULL,
   startedAt BIGINT UNSIGNED NOT NULL,
+  startedDbAt DATETIME(3) NOT NULL,
   completedAt BIGINT UNSIGNED NULL,
   abandonedAt BIGINT UNSIGNED NULL,
   seq BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -56,11 +57,13 @@ CREATE TABLE egghead_LegacyIdentityIndexRun (
   KEY legacy_identity_run_completed_at (completedAt)
 ) ENGINE=InnoDB;
 
--- SINGLE WRITER: one row, id = 1. Starting, completing and abandoning a run
--- each take SELECT ... FOR UPDATE on it first: a plain row lock, correct at
--- READ COMMITTED and REPEATABLE READ alike, with no reliance on gap locks.
--- Under it, a new run refuses while another run is open (no completedAt, no
--- abandonedAt) and started within the last 6 hours. No data, no identity.
+-- SINGLE WRITER: one row, id = 1. Starting, completing and abandoning a run,
+-- and every upsert batch, each take SELECT ... FOR UPDATE on it first: a plain
+-- row lock, correct at READ COMMITTED and REPEATABLE READ alike, with no
+-- reliance on gap locks. Under it, a new run refuses while another run is open
+-- (no completedAt, no abandonedAt) and started within the last 6 hours by the
+-- database clock: startedDbAt is UTC_TIMESTAMP(3) at insert and is compared
+-- with UTC_TIMESTAMP(3), never with a loader clock. No data, no identity.
 CREATE TABLE egghead_LegacyIdentityIndexLock (
   id TINYINT UNSIGNED NOT NULL,
   PRIMARY KEY (id)
