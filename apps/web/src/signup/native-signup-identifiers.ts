@@ -16,6 +16,12 @@ export const SIGNUP_LINK_TOKEN_NAMESPACE = "signup-link:";
 /** Unfulfilled intents are deleted this long after they expire. */
 export const NATIVE_SIGNUP_RETENTION_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 
+/** A parked intent expires this long after parking: Support has these days to
+ * use the address, then the normal expiry rules null it and delete the row.
+ * Erasure still removes it sooner.
+ */
+export const NATIVE_SIGNUP_PARKED_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
 /** The checkout token identifier for one identity. Pure string building:
  * the writer validates the HMAC before it stores one.
  */

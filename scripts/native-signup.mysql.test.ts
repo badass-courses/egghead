@@ -69,8 +69,11 @@ const { intentStoreReady, signupIdentityHmac } =
   await import("../apps/web/src/signup/native-signup-runtime");
 const { mysqlSignupRouteReaders, resolveSignupRoute } =
   await import("../apps/web/src/signup/signup-route");
-const { signupCheckoutIdentifier, NATIVE_SIGNUP_RETENTION_GRACE_MS } =
-  await import("../apps/web/src/signup/native-signup-identifiers");
+const {
+  signupCheckoutIdentifier,
+  NATIVE_SIGNUP_RETENTION_GRACE_MS,
+  NATIVE_SIGNUP_PARKED_RETENTION_MS,
+} = await import("../apps/web/src/signup/native-signup-identifiers");
 
 const writer = getMembershipDatabase();
 const NOW = new Date("2026-12-15T12:00:00.000Z");
@@ -146,29 +149,72 @@ void test("a parked intent issues nothing and keeps its row", async () => {
   assert.equal((await intent(id))?.state, "parked");
 });
 
+const sweep = (at: Date) => store.sweepNativeSignupIntents(writer, at);
+
 void test("retention: the email goes at expiry; the row and its token go after the 7-day grace", async () => {
   const id = hmac(4);
   issued(await issue(id));
-  const other = hmac(5);
+  // A start never sweeps (Sol r1 data-1): retention runs on its own schedule.
+  await issue(hmac(5), new Date(NOW.getTime() + DAY + NATIVE_SIGNUP_RETENTION_GRACE_MS + 1));
+  assert.notEqual((await intent(id))?.email, null);
   // Expired, but inside the grace: the email is nulled, the row and token stay.
-  await issue(other, new Date(NOW.getTime() + DAY + 1));
+  await sweep(new Date(NOW.getTime() + DAY + 1));
   assert.equal((await intent(id))?.email, null);
   assert.equal((await tokens(id)).length, 1);
   // Past expiry plus the grace: the row and its token are deleted.
-  await issue(other, new Date(NOW.getTime() + DAY + NATIVE_SIGNUP_RETENTION_GRACE_MS + 1));
+  await sweep(new Date(NOW.getTime() + DAY + NATIVE_SIGNUP_RETENTION_GRACE_MS + 1));
   assert.equal(await intent(id), null);
   assert.deepEqual(await tokens(id), []);
-  // Fulfilled and parked intents are never removed by the grace rule.
-  await mapInOrder(["fulfilled", "parked"] as const, async (state) => {
-    const kept = hmac(state === "fulfilled" ? 6 : 7);
-    issued(await issue(kept));
-    await db.query("UPDATE egghead_NativeSignupIntent SET state = ? WHERE identityHmac = ?", [
-      state,
-      kept,
-    ]);
-    await issue(other, new Date(NOW.getTime() + 30 * DAY));
-    assert.equal((await intent(kept))?.state, state);
-  });
+  // A fulfilled intent is never removed by the grace rule.
+  const kept = hmac(6);
+  issued(await issue(kept));
+  await db.query(
+    "UPDATE egghead_NativeSignupIntent SET state = 'fulfilled' WHERE identityHmac = ?",
+    [kept],
+  );
+  await sweep(new Date(NOW.getTime() + 365 * DAY));
+  assert.equal((await intent(kept))?.state, "fulfilled");
+});
+
+void test("retention (Sol r1 data-2): a parked intent keeps its email 30 days from parking, then goes", async () => {
+  const id = hmac(7);
+  issued(await issue(id));
+  // What recordPark writes: parked, expiring 30 days after the park.
+  const parkedAt = new Date(NOW.getTime() + 2 * DAY);
+  await db.query(
+    "UPDATE egghead_NativeSignupIntent SET state = 'parked', expiresAt = ? WHERE identityHmac = ?",
+    [new Date(parkedAt.getTime() + NATIVE_SIGNUP_PARKED_RETENTION_MS), id],
+  );
+  await sweep(new Date(parkedAt.getTime() + NATIVE_SIGNUP_PARKED_RETENTION_MS - 1000));
+  assert.notEqual((await intent(id))?.email, null);
+  await sweep(new Date(parkedAt.getTime() + NATIVE_SIGNUP_PARKED_RETENTION_MS + 1000));
+  assert.equal((await intent(id))?.state, "parked");
+  assert.equal((await intent(id))?.email, null);
+  await sweep(
+    new Date(
+      parkedAt.getTime() +
+        NATIVE_SIGNUP_PARKED_RETENTION_MS +
+        NATIVE_SIGNUP_RETENTION_GRACE_MS +
+        1000,
+    ),
+  );
+  assert.equal(await intent(id), null);
+  assert.deepEqual(await tokens(id), []);
+});
+
+void test("retention (Sol r1 data-1): one run clears a backlog larger than a batch", async () => {
+  const base = 5000;
+  const ids = Array.from({ length: 250 }, (_, i) => hmac(base + i));
+  await mapInOrder(ids, async (id) => issued(await issue(id)));
+  const result = await sweep(new Date(NOW.getTime() + DAY + NATIVE_SIGNUP_RETENTION_GRACE_MS + 1));
+  assert.equal(result.complete, true);
+  assert.ok(result.batches >= 3);
+  assert.ok(result.removed >= 250);
+  const [rows] = await db.query(
+    "SELECT COUNT(*) AS n FROM egghead_NativeSignupIntent WHERE identityHmac IN (?)",
+    [ids],
+  );
+  assert.equal(z.array(z.object({ n: z.number() })).parse(rows)[0]?.n, 0);
 });
 
 void test("suppression: an open intent and its token go at the next retention run, whatever the expiry", async () => {
@@ -186,7 +232,7 @@ void test("suppression: an open intent and its token go at the next retention ru
   );
   // Not yet: nothing has run retention since the suppression row landed.
   assert.notEqual(await intent(erased), null);
-  issued(await issue(hmac(10), new Date(NOW.getTime() + 1000)));
+  await sweep(new Date(NOW.getTime() + 1000));
   assert.equal(await intent(erased), null);
   assert.deepEqual(await tokens(erased), []);
   // A lifted suppression row is not an erasure.
@@ -317,9 +363,9 @@ void test("claim: burns the link once, opens attempt 1 and returns the email onl
   assert.equal(first?.identityHmac, id);
   assert.equal(first?.emailNormalized, "buyer-0065@example.invalid");
   assert.equal(first?.attempt, 1);
-  assert.equal(first?.openSessionId, null);
+  assert.deepEqual(first?.step, { kind: "open" });
   assert.deepEqual(await tokens(id), []);
-  assert.equal((await attemptOf(id))?.state, "session_open");
+  assert.equal((await attemptOf(id))?.state, "opening");
   assert.equal(await claim(link), null);
   assert.equal((await attemptOf(id))?.attempt, 1);
 });
@@ -354,7 +400,7 @@ void test("claim: a parked or fulfilled intent never opens a session", async () 
   assert.equal((await tokens(parked)).length, 1);
 });
 
-void test("record: keeps the session for its attempt, extends the intent, and the next claim sees it open", async () => {
+void test("record: keeps the session for its attempt, extends the intent, and the next claim reuses it", async () => {
   const id = hmac(105);
   const first = await claim(issued(await issue(id)));
   assert.ok(first);
@@ -374,12 +420,13 @@ void test("record: keeps the session for its attempt, extends the intent, and th
   });
   const later = new Date(NOW.getTime() + 60_000);
   const second = await claim(issued(await issue(id, later)), later);
-  assert.equal(second?.attempt, 2);
+  // Reuse: no new attempt, so no new Stripe idempotency keys.
+  assert.equal(second?.attempt, 1);
   assert.equal(second?.intentId, first.intentId);
-  assert.equal(second?.openSessionId, "cs_test_first");
-  // A late record from the superseded attempt changes nothing.
+  assert.deepEqual(second?.step, { kind: "reuse", sessionId: "cs_test_first" });
+  // A late record from a superseded attempt changes nothing.
   await store.recordSignupCheckoutSession(writer, {
-    claimed: first,
+    claimed: { ...first, attempt: 0 },
     sessionId: "cs_test_stale",
     sessionExpiresAt,
     now: later,
@@ -387,6 +434,189 @@ void test("record: keeps the session for its attempt, extends the intent, and th
   assert.equal((await attemptOf(id))?.sessionId, "cs_test_first");
   const past = new Date(NOW.getTime() + 3 * DAY);
   const third = await claim(issued(await issue(id, past)), past);
-  assert.equal(third?.attempt, 3);
-  assert.equal(third?.openSessionId, null);
+  assert.equal(third?.attempt, 2);
+  assert.deepEqual(third?.step, { kind: "open" });
+  assert.equal((await attemptOf(id))?.state, "opening");
+});
+
+void test("two fresh links while the first click is opening: the second recovers, never opens", async () => {
+  const id = hmac(106);
+  const first = await claim(issued(await issue(id)));
+  assert.deepEqual(first?.step, { kind: "open" });
+  const later = new Date(NOW.getTime() + 60_000);
+  const second = await claim(issued(await issue(id, later)), later);
+  assert.equal(second?.attempt, 1);
+  assert.deepEqual(second?.step, { kind: "recover", openingSince: NOW });
+  assert.deepEqual(await attemptOf(id), {
+    state: "opening",
+    attempt: 1,
+    sessionId: null,
+    expiresAt: "2026-12-16 12:01:00.000",
+  });
+  if (!first || !second) return;
+  // Taking over a dead attempt is conditional: only one click wins it.
+  const takeover = await store.beginSignupCheckoutAttempt(writer, { claimed: second, now: later });
+  assert.equal(takeover?.attempt, 2);
+  assert.deepEqual(takeover?.step, { kind: "open" });
+  assert.equal(
+    await store.beginSignupCheckoutAttempt(writer, { claimed: second, now: later }),
+    null,
+  );
+  assert.equal(
+    await store.beginSignupCheckoutAttempt(writer, { claimed: first, now: later }),
+    null,
+  );
+  // The superseded first attempt can no longer record a session.
+  await store.recordSignupCheckoutSession(writer, {
+    claimed: first,
+    sessionId: "cs_test_late",
+    sessionExpiresAt: new Date(NOW.getTime() + DAY),
+    now: later,
+  });
+  assert.equal((await attemptOf(id))?.sessionId, null);
+});
+
+const { continueSignupCheckout, openSignupSession, SIGNUP_OPENING_GRACE_MS } =
+  await import("../apps/web/src/signup/native-signup-checkout");
+type Claimed = import("../apps/web/src/signup/native-signup-intent-store").ClaimedSignupCheckout;
+type StripeSession = import("../apps/web/src/signup/native-signup-checkout").SignupStripeSession;
+
+/** In-memory Stripe: one session per (intent, attempt) idempotency key. */
+function fakeStripe(hooks: { beforeCreate?: () => Promise<void>; afterCreate?: () => void } = {}) {
+  const sessions: StripeSession[] = [];
+  const create = async (claimed: Claimed) => {
+    await hooks.beforeCreate?.();
+    const id = `cs_test_${claimed.intentId.slice(0, 8)}_${claimed.attempt}`;
+    let session = sessions.find((candidate) => candidate.id === id);
+    if (!session) {
+      session = {
+        id,
+        url: `https://checkout.stripe.com/c/pay/${id}`,
+        status: "open",
+        clientReferenceId: claimed.intentId,
+        metadataIntentId: claimed.intentId,
+        expiresAt: Math.floor((NOW.getTime() + DAY) / 1000),
+        livemode: false,
+      };
+      sessions.push(session);
+    }
+    hooks.afterCreate?.();
+    return session;
+  };
+  return { sessions, create };
+}
+
+function click(stripe: ReturnType<typeof fakeStripe>, at: Date) {
+  return (linkToken: string) =>
+    continueSignupCheckout(
+      {
+        linkToken,
+        selection: {
+          priceId: "egghead-pro-monthly",
+          quotedCents: "2500",
+          plan: "monthly",
+          origin: "https://egghead.example",
+          country: "US",
+        },
+      },
+      {
+        claim: (token, now) => store.claimSignupCheckoutLink(writer, { linkToken: token, now }),
+        route: async () => ({ kind: "cb_new" }),
+        restart: async () => undefined,
+        open: (claimed) =>
+          openSignupSession(claimed, {
+            live: false,
+            retrieve: async (id) => {
+              const found = stripe.sessions.find((session) => session.id === id);
+              if (!found) throw new Error("No such session");
+              return found;
+            },
+            findSessions: async (intentId) =>
+              stripe.sessions.filter((session) => session.clientReferenceId === intentId),
+            create: stripe.create,
+            billingElsewhere: async () => false,
+            begin: (owner) => store.beginSignupCheckoutAttempt(writer, { claimed: owner, now: at }),
+            alert: () => undefined,
+            now: () => at,
+          }),
+        record: (claimed, session, now) =>
+          store.recordSignupCheckoutSession(writer, {
+            claimed,
+            sessionId: session.id,
+            sessionExpiresAt: session.expiresAt,
+            now,
+          }),
+        now: () => at,
+      },
+    );
+}
+
+void test("a create interrupted after Stripe accepted it is found by the next click: one session", async () => {
+  const id = hmac(107);
+  let interrupt = true;
+  const stripe = fakeStripe({
+    afterCreate: () => {
+      if (interrupt) throw new Error("connection reset after Stripe replied");
+    },
+  });
+  await assert.rejects(click(stripe, NOW)(issued(await issue(id))));
+  assert.equal((await attemptOf(id))?.state, "opening");
+  interrupt = false;
+  const later = new Date(NOW.getTime() + 60_000);
+  const next = await click(stripe, later)(issued(await issue(id, later)));
+  assert.equal(stripe.sessions.length, 1);
+  assert.deepEqual(next, { kind: "redirect", url: stripe.sessions[0]?.url });
+  assert.equal((await attemptOf(id))?.state, "session_open");
+  assert.equal((await attemptOf(id))?.sessionId, stripe.sessions[0]?.id);
+});
+
+void test("two fresh links, the first create still in flight: the second click opens nothing", async () => {
+  const id = hmac(108);
+  let resolveGate: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => {
+    resolveGate = resolve;
+  });
+  const release = () => resolveGate?.();
+  // Only the first create waits: any later create (a bug) must show up as a
+  // second session, not hang the suite.
+  let creates = 0;
+  const stripe = fakeStripe({ beforeCreate: async () => (creates++ === 0 ? gate : undefined) });
+  const firstClick = click(stripe, NOW)(issued(await issue(id)));
+  // Let the first click claim and reach Stripe before the second start.
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const later = new Date(NOW.getTime() + 60_000);
+  // Release the first create whatever the second click does, so a failure
+  // fails this test instead of hanging the suite.
+  const second = await click(stripe, later)(issued(await issue(id, later))).finally(release);
+  const first = await firstClick;
+  assert.deepEqual(second, { kind: "refused", reason: "checkout-pending" });
+  assert.equal(first.kind, "redirect");
+  assert.equal(stripe.sessions.length, 1);
+  // Afterwards a new link reuses the one session.
+  const third = await click(stripe, later)(issued(await issue(id, later)));
+  assert.deepEqual(third, first);
+  assert.equal(stripe.sessions.length, 1);
+});
+
+void test("a create that never reached Stripe is replaced only after the grace window", async () => {
+  const id = hmac(109);
+  let fail = true;
+  const stripe = fakeStripe({
+    beforeCreate: async () => {
+      if (fail) throw new Error("request never sent");
+    },
+  });
+  await assert.rejects(click(stripe, NOW)(issued(await issue(id))));
+  fail = false;
+  const soon = new Date(NOW.getTime() + 60_000);
+  assert.deepEqual(await click(stripe, soon)(issued(await issue(id, soon))), {
+    kind: "refused",
+    reason: "checkout-pending",
+  });
+  assert.equal(stripe.sessions.length, 0);
+  const pastGrace = new Date(NOW.getTime() + SIGNUP_OPENING_GRACE_MS + 1000);
+  const replaced = await click(stripe, pastGrace)(issued(await issue(id, pastGrace)));
+  assert.equal(replaced.kind, "redirect");
+  assert.equal(stripe.sessions.length, 1);
+  assert.equal((await attemptOf(id))?.attempt, 2);
 });

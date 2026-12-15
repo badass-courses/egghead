@@ -62,7 +62,7 @@ const membershipStatements = new Set([
   "delete from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`identityHmac` in (?)",
   "delete from `egghead_VerificationToken` where `egghead_VerificationToken`.`identifier` = ?",
   "delete from `egghead_VerificationToken` where `egghead_VerificationToken`.`identifier` in (?)",
-  "insert into `egghead_NativeSignupIntent` (`identityHmac`, `intentId`, `email`, `state`, `attempt`, `sessionId`, `sessionExpiresAt`, `userId`, `expiresAt`, `createdAt`, `updatedAt`) values (?, ?, ?, ?, default, default, default, default, ?, ?, ?)",
+  "insert into `egghead_NativeSignupIntent` (`identityHmac`, `intentId`, `email`, `state`, `attempt`, `attemptStartedAt`, `sessionId`, `sessionExpiresAt`, `userId`, `expiresAt`, `createdAt`, `updatedAt`) values (?, ?, ?, ?, default, default, default, default, default, ?, ?, ?)",
   "insert into `egghead_VerificationToken` (`identifier`, `token`, `expires`, `createdAt`) values (?, ?, ?, ?)",
   "select `egghead_NativeSignupIntent`.`identityHmac` from `egghead_NativeSignupIntent` inner join `egghead_ErasureSuppression` on (`egghead_ErasureSuppression`.`hmac` = `egghead_NativeSignupIntent`.`identityHmac` and `egghead_ErasureSuppression`.`liftedAt` is null) limit ?",
   "select `identityHmac` from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`state` in (?) and `egghead_NativeSignupIntent`.`expiresAt` < ?) limit ?",
@@ -79,12 +79,15 @@ const membershipStatements = new Set([
   "select `id` from `egghead_User` where `egghead_User`.`email` = ? limit ?",
   "select `userId` from `egghead_MerchantCustomer` where `egghead_MerchantCustomer`.`identifier` = ? for update",
   "update `egghead_NativeSignupIntent` set `email` = ?, `state` = ?, `sessionId` = ?, `userId` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
-  "update `egghead_NativeSignupIntent` set `state` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`state` <> ?)",
+  "update `egghead_NativeSignupIntent` set `state` = ?, `expiresAt` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`state` <> ?)",
   // The continue-to-checkout click: burn the link once, then open or reuse a session.
   "delete from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` = ? and `egghead_VerificationToken`.`token` = ? and `egghead_VerificationToken`.`expires` > ?)",
-  "select `identityHmac`, `email`, `state`, `attempt`, `sessionId`, `sessionExpiresAt`, `expiresAt` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`intentId` = ? for update",
-  "update `egghead_NativeSignupIntent` set `state` = ?, `attempt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
-  "update `egghead_NativeSignupIntent` set `sessionId` = ?, `sessionExpiresAt` = ?, `expiresAt` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`attempt` = ? and `egghead_NativeSignupIntent`.`state` = ?)",
+  "select `identityHmac`, `email`, `state`, `attempt`, `sessionId`, `sessionExpiresAt`, `expiresAt`, `attemptStartedAt` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`intentId` = ? for update",
+  "update `egghead_NativeSignupIntent` set `state` = ?, `attempt` = ?, `attemptStartedAt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
+  "update `egghead_NativeSignupIntent` set `state` = ?, `sessionId` = ?, `sessionExpiresAt` = ?, `expiresAt` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`attempt` = ? and `egghead_NativeSignupIntent`.`state` in (?))",
+  // Take over a dead attempt (beginSignupCheckoutAttempt), and a restart after fulfilment.
+  "update `egghead_NativeSignupIntent` set `state` = ?, `attempt` = ?, `attemptStartedAt` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`attempt` = ? and `egghead_NativeSignupIntent`.`state` in (?))",
+  "update `egghead_NativeSignupIntent` set `intentId` = ?, `email` = ?, `state` = ?, `sessionId` = ?, `sessionExpiresAt` = ?, `expiresAt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
   // Slice 1's start-time route reads (signup-route.ts, legacy-identity-index.ts),
   // hand-written and read-only, sent on this primary pool by native signup.
   "SELECT 1 AS present FROM egghead_ErasureSuppression WHERE hmac = ? LIMIT 1",

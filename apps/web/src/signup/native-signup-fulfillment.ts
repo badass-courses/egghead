@@ -30,7 +30,7 @@ import {
   hasImportedSubscriptionAccess,
 } from "../subscriptions/status";
 import { assertMembershipWritesAllowed } from "../subscriptions/write-policy";
-import { expireNativeSignupIntents } from "./native-signup-intent-store";
+import { NATIVE_SIGNUP_PARKED_RETENTION_MS } from "./native-signup-identifiers";
 import { signupIdentityHmac } from "./native-signup-runtime";
 import {
   mysqlSignupRouteReaders,
@@ -240,9 +240,15 @@ async function recordPark(
   park: SignupPark,
 ): Promise<never> {
   // A fulfilled intent stays fulfilled: an overlap never touches the first seat.
+  // Support has NATIVE_SIGNUP_PARKED_RETENTION_MS; then retention clears it.
+  const now = deps.now();
   await deps.db
     .update(nativeSignupIntents)
-    .set({ state: "parked", updatedAt: deps.now() })
+    .set({
+      state: "parked",
+      expiresAt: new Date(now.getTime() + NATIVE_SIGNUP_PARKED_RETENTION_MS),
+      updatedAt: now,
+    })
     .where(
       and(eq(nativeSignupIntents.intentId, intentId), ne(nativeSignupIntents.state, "fulfilled")),
     );
@@ -302,7 +308,6 @@ export async function fulfillNativeSignupCheckout(
       throw new SignupPark("signup-park-existing-billing", "billing");
 
     return await deps.db.transaction(async (tx) => {
-      await expireNativeSignupIntents(tx, now);
       const [locked] = await tx
         .select({
           identityHmac: nativeSignupIntents.identityHmac,

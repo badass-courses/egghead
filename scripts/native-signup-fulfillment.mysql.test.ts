@@ -308,6 +308,13 @@ void test("parks write no user or seat: Rails route, existing member, then a lat
   );
   assert.equal((await usersFor(rails.email)).length, 0);
   assert.equal((await state(rails))?.["state"], "parked");
+  // Sol r1 data-2: the park bounds the address. It expires 30 days after
+  // parking, and retention then nulls the email and deletes the row.
+  const [bound] = await rows(
+    "SELECT TIMESTAMPDIFF(HOUR, UTC_TIMESTAMP(3), expiresAt) AS hours FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
+    [rails.identityHmac],
+  );
+  assert.ok(Math.abs(Number(bound?.["hours"]) - 30 * 24) <= 1);
   await rejectsWith(fulfil(rails), "signup-park-overlap");
   assert.equal((await usersFor(rails.email)).length, 0);
 

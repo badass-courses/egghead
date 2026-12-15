@@ -1,0 +1,73 @@
+import { afterEach, expect, it, vi } from "vitest";
+const io = vi.hoisted(() => ({ create: vi.fn() }));
+vi.mock("./client", () => ({ inngest: { createFunction: io.create } }));
+vi.mock("../subscriptions/database", () => ({
+  getMembershipDatabase: () => "writer",
+  getMembershipSqlClient: () => "sql",
+}));
+import {
+  NATIVE_SIGNUP_RETENTION_CRON,
+  NATIVE_SIGNUP_RETENTION_FUNCTION_ID,
+  runNativeSignupRetention,
+} from "./native-signup-retention";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+it("registers daily retention (Sol r1 data-1) on the existing client with one worker and retries", async () => {
+  vi.resetModules();
+  await import("./native-signup-retention");
+  expect(NATIVE_SIGNUP_RETENTION_CRON).toBe("TZ=UTC 23 9 * * *");
+  expect(io.create).toHaveBeenCalledWith(
+    expect.objectContaining({
+      id: NATIVE_SIGNUP_RETENTION_FUNCTION_ID,
+      retries: 3,
+      concurrency: { limit: 1 },
+      onFailure: expect.any(Function),
+    }),
+    { cron: NATIVE_SIGNUP_RETENTION_CRON },
+    expect.any(Function),
+  );
+});
+
+const NOW = new Date("2026-12-15T12:00:00.000Z");
+const sweepResult = (complete: boolean) => ({ batches: 3, removed: 250, complete });
+
+it("sweeps on the writer at the run's time, and alerts value-free when a run stops short", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const sweep = vi.fn(async () => sweepResult(true));
+  await expect(
+    runNativeSignupRetention({
+      writesAllowed: () => true,
+      ready: async () => true,
+      sweep,
+      now: () => NOW,
+    }),
+  ).resolves.toEqual({ kind: "swept", ...sweepResult(true) });
+  expect(sweep).toHaveBeenCalledWith("writer", NOW);
+  expect(log).not.toHaveBeenCalledWith(expect.stringContaining("alert="));
+
+  await runNativeSignupRetention({
+    writesAllowed: () => true,
+    ready: async () => true,
+    sweep: async () => sweepResult(false),
+    now: () => NOW,
+  });
+  expect(log).toHaveBeenCalledWith(
+    '[egghead-subscriptions] alert=native-signup-retention-incomplete {"batches":3}',
+  );
+});
+
+it("touches nothing where membership writes are blocked or the intent table is absent", async () => {
+  const sweep = vi.fn(async () => sweepResult(true));
+  const ready = vi.fn(async () => false);
+  await expect(
+    runNativeSignupRetention({ writesAllowed: () => false, ready, sweep, now: () => NOW }),
+  ).resolves.toEqual({ kind: "skipped", reason: "writes-blocked" });
+  expect(ready).not.toHaveBeenCalled();
+  await expect(
+    runNativeSignupRetention({ writesAllowed: () => true, ready, sweep, now: () => NOW }),
+  ).resolves.toEqual({ kind: "skipped", reason: "no-intent-table" });
+  expect(sweep).not.toHaveBeenCalled();
+});

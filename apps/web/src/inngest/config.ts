@@ -1,6 +1,7 @@
 import { isReadOnlyBeta } from "../runtime";
 import { inngest } from "./client";
 import { grantConfigurationRecovery } from "./grant-configuration-recovery";
+import { nativeSignupRetention } from "./native-signup-retention";
 import { yearlySubscriptionRenewal } from "./subscription-renewal";
 import { stripeWorkshopLocalPurchase } from "./stripe-workshop-local";
 import { localWorkshopPurchasesEnabled } from "../workshops/checkout-contract";
@@ -18,6 +19,7 @@ export const inngestConfig = {
         stripeCustomerSubscriptionUpdated,
         yearlySubscriptionRenewal,
         grantConfigurationRecovery,
+        nativeSignupRetention,
         ...(localWorkshopPurchasesEnabled() ? [stripeWorkshopLocalPurchase] : []),
       ],
 };

@@ -3,7 +3,11 @@ import {
   isSignupGuestCustomer,
   signupGuestCustomerMetadata,
 } from "@egghead/core/membership-offer";
-import { FixedMessageError } from "../subscriptions/alerts";
+import {
+  checkoutSupportReference,
+  FixedMessageError,
+  reportSubscriptionAlert,
+} from "../subscriptions/alerts";
 import { builderSignupCheckout } from "../subscriptions/builder-payments";
 import { getActiveMembershipProduct, getMembershipServices } from "../subscriptions/catalog";
 import { verifyHostedMembershipPrice } from "../subscriptions/checkout";
@@ -13,14 +17,18 @@ import { productionWriterRequested } from "../subscriptions/production";
 import { PRO_PRODUCT } from "../subscriptions/public-offer";
 import { resolveProPrice } from "../subscriptions/volume-price";
 import {
+  openSignupSession,
   signupCheckoutIdempotencyKey,
   signupCustomerIdempotencyKey,
   type SignupCheckoutDeps,
   type SignupCheckoutOpen,
   type SignupCheckoutSelection,
+  type SignupSessionPorts,
+  type SignupStripeSession,
 } from "./native-signup-checkout";
 import { deferSignupStart } from "./native-signup-defer";
 import {
+  beginSignupCheckoutAttempt,
   claimSignupCheckoutLink,
   recordSignupCheckoutSession,
   type ClaimedSignupCheckout,
@@ -68,7 +76,7 @@ async function openLocalSession(
 /** Live Stripe: the builder holds the write key and creates both objects. */
 function openLiveSession(
   claimed: ClaimedSignupCheckout,
-  body: Omit<SessionBody, "customerId" | "origin">,
+  body: Omit<SessionBody, "customerId">,
 ): Promise<Opened> {
   return builderSignupCheckout({
     action: "signup-checkout",
@@ -81,32 +89,86 @@ function openLiveSession(
   });
 }
 
-/** The session an earlier click opened for this identity: paid, still open
- * (returned as is, one payable session per identity), or gone.
+type StripeSession = Pick<
+  Awaited<ReturnType<Stripe["checkout"]["sessions"]["retrieve"]>>,
+  "id" | "url" | "status" | "client_reference_id" | "metadata" | "expires_at" | "livemode"
+>;
+
+function readSession(session: StripeSession): SignupStripeSession {
+  return {
+    id: session.id,
+    url: session.url,
+    status: session.status,
+    clientReferenceId: session.client_reference_id,
+    metadataIntentId: session.metadata?.["signup_intent_id"] ?? null,
+    expiresAt: session.expires_at,
+    livemode: session.livemode,
+  };
+}
+
+/** Stripe's `created` is its clock, the intent's is ours: list a little wider. */
+const LIST_SKEW_SECONDS = 10 * 60;
+/** Open sessions in a ten-minute window are far fewer than this. */
+const LIST_LIMIT = 1000;
+
+/** Stripe reads for the click, plus this attempt's create. Writes in live
+ * mode go through the builder, which holds the write key.
  */
-async function priorSession(stripe: Stripe, claimed: ClaimedSignupCheckout) {
-  if (!claimed.openSessionId) return null;
-  const prior = await stripe.checkout.sessions.retrieve(claimed.openSessionId);
-  if (prior.status === "complete") return "paid" as const;
-  if (
-    prior.status === "open" &&
-    prior.url &&
-    prior.metadata?.["signup_intent_id"] === claimed.intentId
-  )
-    return { id: prior.id, url: prior.url, expires_at: prior.expires_at, livemode: prior.livemode };
-  return null;
+export function signupSessionPorts(
+  services: Services,
+  body: Omit<SessionBody, "customerId" | "signupIntentId">,
+  begin: (claimed: ClaimedSignupCheckout) => Promise<ClaimedSignupCheckout | null>,
+): SignupSessionPorts {
+  const stripe = services.payments.stripe;
+  const live = services.configuration.live;
+  return {
+    live,
+    retrieve: async (sessionId) => readSession(await stripe.checkout.sessions.retrieve(sessionId)),
+    findSessions: async (intentId, since) => {
+      const listed = await stripe.checkout.sessions
+        .list({
+          created: { gte: Math.floor(since.getTime() / 1000) - LIST_SKEW_SECONDS },
+          limit: 100,
+        })
+        .autoPagingToArray({ limit: LIST_LIMIT });
+      return listed.filter((session) => session.client_reference_id === intentId).map(readSession);
+    },
+    create: async (claimed) => {
+      const order = { ...body, signupIntentId: claimed.intentId };
+      const created = live
+        ? await openLiveSession(claimed, order)
+        : await openLocalSession(stripe, claimed, order);
+      return {
+        id: created.id,
+        url: created.url,
+        status: "open",
+        clientReferenceId: claimed.intentId,
+        metadataIntentId: claimed.intentId,
+        expiresAt: created.expires_at,
+        livemode: created.livemode,
+      };
+    },
+    billingElsewhere: (emailNormalized) => hasOverlappingBilling(stripe, emailNormalized),
+    begin,
+    alert: (code, sessionId) =>
+      reportSubscriptionAlert(code, { reference: checkoutSupportReference(sessionId) }),
+    now: () => new Date(),
+  };
 }
 
 /**
  * Open the guest's hosted session with the same price, catalogue and site
- * checks as the signed-in pilot, plus its overlapping-billing read. An
- * unexpired open session for this identity is returned instead of a new one.
- * Live sessions need the production writer and go through the builder.
+ * checks as the signed-in pilot, plus its overlapping-billing read. Then the
+ * claim decides: open one session for a new attempt, reuse the recorded one,
+ * or recover an attempt another click owns (openSignupSession). Live sessions
+ * need the production writer and go through the builder.
  */
 export async function openSignupCheckout(
   claimed: ClaimedSignupCheckout,
   selection: SignupCheckoutSelection,
   services: Services | null = getMembershipServices(),
+  begin: (claimed: ClaimedSignupCheckout) => Promise<ClaimedSignupCheckout | null> = (owner) =>
+    beginSignupCheckoutAttempt(getMembershipDatabase(), { claimed: owner, now: new Date() }),
 ): Promise<SignupCheckoutOpen> {
   const live = services?.configuration.live ?? false;
   if (!services || (live && !productionWriterRequested()))
@@ -121,30 +183,20 @@ export async function openSignupCheckout(
     priceId: price.id,
     volume,
   });
-  const stripe = services.payments.stripe;
-  const prior = await priorSession(stripe, claimed);
-  if (prior === "paid") return { kind: "refused", reason: "already-paid" };
-  let session: Opened;
-  if (prior) session = prior;
-  else {
-    if (await hasOverlappingBilling(stripe, claimed.emailNormalized))
-      return { kind: "refused", reason: "billing-elsewhere" };
-    const body = {
-      signupIntentId: claimed.intentId,
-      productId: PRO_PRODUCT,
-      priceId: price.id,
-      country: selection.country,
-      stripePriceId: stripePrice.id,
-    };
-    session = live
-      ? await openLiveSession(claimed, body)
-      : await openLocalSession(stripe, claimed, { ...body, origin: selection.origin });
-  }
-  if (session.livemode !== live) throw new FixedMessageError("Invalid Stripe checkout session");
-  return {
-    kind: "opened",
-    session: { id: session.id, url: session.url, expiresAt: new Date(session.expires_at * 1000) },
-  };
+  return openSignupSession(
+    claimed,
+    signupSessionPorts(
+      services,
+      {
+        productId: PRO_PRODUCT,
+        priceId: price.id,
+        country: selection.country,
+        stripePriceId: stripePrice.id,
+        origin: selection.origin,
+      },
+      begin,
+    ),
+  );
 }
 
 /** Production wiring: the membership writer's guarded primary pool. */

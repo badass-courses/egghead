@@ -327,16 +327,25 @@ Keep the worker, writer and webhook running exactly as for a sales pause.
 
 ### Retention
 
-Every start and fulfilment runs the intent retention:
+The `native-signup-retention` Inngest function runs it daily on egghead-web,
+whatever the traffic and whether or not native signup is on. It works in
+batches of 100 until none are left:
 
 - an unpaid intent loses its address at link or session expiry;
 - it is deleted 7 days after that;
-- an intent whose address is erasure-suppressed is deleted at once.
+- an intent whose address is erasure-suppressed is deleted at once;
+- a parked intent keeps its address for 30 days after parking, so Support can
+  find the case, then follows the same two rules.
 
-No scheduled job runs it. If starts stop, abandoned addresses stay until the
-next start or fulfilment, or until an erasure pass. A parked intent keeps its
-address so Support can find the case. Clearing it after resolution is a manual
-step, with no tool yet.
+Starts and fulfilments never run it: a range sweep inside a buyer's
+transaction deadlocks with a fulfilment moving its own row.
+
+It skips, touching nothing, where membership writes are blocked or the intent
+table is absent. Watch for `native-signup-retention-incomplete` (a run stopped
+at 1,000 batches with work left; the next run continues) and
+`native-signup-retention-retries-exhausted` (the run failed three times; rerun
+it from the Inngest dashboard once the cause is fixed). Each completed run logs
+a `native-signup-retention` receipt with how many intents it removed.
 
 ### Proof
 

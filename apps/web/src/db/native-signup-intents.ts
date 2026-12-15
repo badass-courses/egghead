@@ -6,6 +6,8 @@ import { mysqlTable } from "./mysql-table";
 /** States a guest signup intent moves through. Only these strings are stored. */
 export const NATIVE_SIGNUP_INTENT_STATES = [
   "started",
+  /** A click owns the current attempt and is creating its Stripe session. */
+  "opening",
   "session_open",
   "fulfilled",
   "parked",
@@ -29,6 +31,10 @@ export const nativeSignupIntents = mysqlTable(
     email: varchar("email", { length: 255 }),
     state: varchar("state", { length: 16, enum: NATIVE_SIGNUP_INTENT_STATES }).notNull(),
     attempt: int("attempt", { unsigned: true }).notNull().default(0),
+    /** When the current attempt began opening. Only a claim that opens an
+     * attempt, or a takeover, writes it; a restart never moves it.
+     */
+    attemptStartedAt: datetime("attemptStartedAt", { mode: "date", fsp: 3 }),
     sessionId: varchar("sessionId", { length: 255 }),
     sessionExpiresAt: datetime("sessionExpiresAt", { mode: "date", fsp: 3 }),
     userId: varchar("userId", { length: 255 }),
