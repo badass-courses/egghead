@@ -4,7 +4,7 @@ import { getEggheadUserProfile } from "@/lib/egghead";
 import { NewPostSchema, PostActionSchema } from "@/lib/posts";
 import { ClientPostUpdateSchema, trustedPostUpdate } from "@/lib/posts/client-update";
 import { writeNewPostToDatabase } from "@/lib/posts-new-query";
-import { getAllPostsForUser, getPost } from "@/lib/posts-query";
+import { getAllPostsForUser, getPost } from "@/lib/posts/read";
 import {
   deletePostFromDatabase,
   writePostUpdateToDatabase,

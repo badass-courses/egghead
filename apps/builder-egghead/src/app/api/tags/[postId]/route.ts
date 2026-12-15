@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getPost } from "@/lib/posts-query";
+import { getPost } from "@/lib/posts/read";
 import { updatePostTags } from "@/lib/posts/write-internal";
 import { EggheadTagSchema } from "@/lib/tags";
 import { getUserAbilityForRequest } from "@/server/ability-for-request";

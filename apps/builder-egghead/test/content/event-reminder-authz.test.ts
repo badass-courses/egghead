@@ -58,6 +58,7 @@ vi.mock("@/server/auth", () => ({ getServerAuthSession: mocks.session }));
 vi.mock("@/server/ability-for-request", () => ({ getUserAbilityForRequest: mocks.requestIdentity }));
 vi.mock("@/inngest/inngest.server", () => ({ inngest: { send: mocks.send } }));
 vi.mock("@/lib/posts-query", () => ({ getMinimalProductInfoWithoutUser: vi.fn() }));
+vi.mock("@/lib/posts/read", () => ({ getMinimalProductInfoWithoutUser: vi.fn() }));
 vi.mock("@/lib/typesense-query", () => ({ upsertPostToTypeSense: vi.fn() }));
 vi.mock("@/db", () => {
   const db = {

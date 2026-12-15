@@ -30,7 +30,7 @@ import {
 import { inngest } from '../inngest/inngest.server'
 import { EmailSchema } from './emails'
 import { PostActionSchema as EventActionSchema } from './posts/schemas'
-import { getMinimalProductInfoWithoutUser } from './posts-query'
+import { getMinimalProductInfoWithoutUser } from './posts/read'
 import { upsertPostToTypeSense } from './typesense-query'
 
 export async function getEvent(eventIdOrSlug: string) {

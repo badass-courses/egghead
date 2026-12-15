@@ -1,5 +1,5 @@
 import { writeLegacyTaggingsToEgghead } from '@/lib/egghead'
-import { getPost } from '@/lib/posts-query'
+import { getPost } from '@/lib/posts/read'
 import { NonRetriableError } from 'inngest'
 import { z } from 'zod'
 

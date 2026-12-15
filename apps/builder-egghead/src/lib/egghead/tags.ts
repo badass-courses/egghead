@@ -3,7 +3,7 @@ import 'server-only'
 import { eggheadPgQuery, getEggheadPostgresClient } from '@/db/eggheadPostgres'
 import { EggheadResource, EggheadResourceType } from '@/lib/egghead/types'
 import { Post } from '@/lib/posts'
-import { getPost } from '@/lib/posts-query'
+import { getPost } from '@/lib/posts/read'
 
 /**
  * Gets resource info for a post
