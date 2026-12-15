@@ -48,7 +48,13 @@ const log = (
 ) => console[level](JSON.stringify({ event, ...details }))
 
 export const muxCaptions = inngest.createFunction(
-	{ id: MUX_CAPTIONS_FUNCTION_ID, name: 'Add signed captions to Mux asset' },
+	{
+		id: MUX_CAPTIONS_FUNCTION_ID,
+		name: 'Add signed captions to Mux asset',
+		// One run per video at a time: our temporary prefix counts as ours, so
+		// two overlapping runs could delete each other's new track.
+		concurrency: { key: 'event.data.videoResourceId', limit: 1 },
+	},
 	{ event: VIDEO_SRT_READY_EVENT },
 	async ({ event, step, runId }) => {
 		const parsed = z.string().min(1).safeParse(event.data.videoResourceId)
@@ -148,30 +154,34 @@ export const muxCaptions = inngest.createFunction(
 						}
 					}
 				})
-				// A failed rename leaves a working track under the temporary name,
-				// still better than the old state; the next run deletes it as ours.
-				const renamed = await step.run('name the captions track English', async () => {
-					let ok = true
-					try {
-						await renameMuxCaptionsTrack(assetId, added.trackId)
-					} catch {
-						ok = false
+				// The rename step throws on failure, so Inngest retries it (the PATCH
+				// is idempotent). Only once its retries are spent does the step's
+				// StepError reach here: the working track stays under its temporary
+				// name, which the next run deletes as ours.
+				try {
+					await step.run('name the captions track English', () =>
+						renameMuxCaptionsTrack(assetId, added.trackId),
+					)
+				} catch {
+					await step.run('record the failed rename', async () => {
 						log('error', 'mux.captions.rename-failed', {
 							assetId,
 							videoResourceId,
 							trackId: added.trackId,
+							removed: added.previousTrackIds.length,
 						})
-					}
+					})
+					return { status: 'replaced-unrenamed', trackId: added.trackId }
+				}
+				await step.run('record the replacement', async () => {
 					log('info', 'mux.captions.replaced', {
 						assetId,
 						videoResourceId,
 						trackId: added.trackId,
 						removed: added.previousTrackIds.length,
-						renamed: ok,
 					})
-					return ok
 				})
-				return { status: 'replaced', trackId: added.trackId, renamed }
+				return { status: 'replaced', trackId: added.trackId }
 			}
 			if (status === 'errored' || status === 'missing') {
 				failure = status
