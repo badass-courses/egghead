@@ -7092,12 +7092,15 @@ void test("record-index-suppression-key: proves the key with fresh Rails evidenc
         env,
         { http: f.http, emit: f.emit },
       );
-    // Without pinned Rails evidence there is no proof of the key.
+    // Without pinned Rails evidence there is no proof of the key. The refusal
+    // comes from the arguments, before the source proof or any database is read:
+    // even a wrong source pin is never reached.
     const withoutEvidence = (await readWriteArgs(f)).filter(
       (_, index, all) =>
         !["--rails-evidence", "--rails-sha"].includes(all[index] ?? "") &&
         !["--rails-evidence", "--rails-sha"].includes(all[index - 1] ?? ""),
     );
+    withoutEvidence[withoutEvidence.indexOf("--source-sha") + 1] = "0".repeat(64);
     await assert.rejects(
       runCli(
         [
