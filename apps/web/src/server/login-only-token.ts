@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
 import { isLoginOnlyDeferredExecution } from "../coursebuilder/login-only-deferred-work";
 import { z } from "zod";
 import type { VerificationToken } from "@auth/core/adapters";
@@ -204,6 +205,9 @@ export class ConsumedSignupLink {
     const users = linkUserRows.parse(rows).filter((user) => user.id === userId);
     const email = users.length === 1 ? parseBetaAuthEmail(users[0]?.email ?? "") : null;
     if (!email?.success || email.data !== users[0]?.email) return null;
+    // The erasure sentinel is never a login target, by its id or its address.
+    // Auth.js storage does not check it, so the link path refuses it here.
+    if (isErasureSentinelUser({ id: userId, email: email.data })) return null;
     const raw = randomBytes(32).toString("hex");
     const token: VerificationToken = {
       identifier: email.data,

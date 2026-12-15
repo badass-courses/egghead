@@ -2427,12 +2427,36 @@ it("native signup link: a cross-site or non-canary click reads and burns nothing
   expect(fixture.tokens.has(linkRow)).toBe(true);
   expect(fixture.sessions.size).toBe(0);
 });
-it.each(["expired", "suppressed", "erased", "malformed", "external-next"])(
+it.each([
+  "expired",
+  "suppressed",
+  "erased",
+  "sentinel-id",
+  "sentinel-email",
+  "malformed",
+  "external-next",
+])(
   "native signup link: %s is refused by the real path and leaves no usable token",
   async (variant) => {
     vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+    // Sol r1 auth: an actual erasure sentinel row, not a removed one. The
+    // reserved id, and a real id carrying the reserved address.
+    const { ERASURE_SENTINEL_EMAIL, ERASURE_SENTINEL_USER_ID } =
+      await import("@egghead/core/erasure-sentinel");
+    const member = fixture.users.get("existing");
+    if (variant === "sentinel-id" && member)
+      fixture.users.set(ERASURE_SENTINEL_USER_ID, {
+        ...member,
+        id: ERASURE_SENTINEL_USER_ID,
+        email: ERASURE_SENTINEL_EMAIL,
+      });
+    if (variant === "sentinel-email" && member) member["email"] = ERASURE_SENTINEL_EMAIL;
     const linkRow = await seedSignInLink(
-      variant === "expired" ? { expires: "2020-01-01 00:00:00.000" } : {},
+      variant === "expired"
+        ? { expires: "2020-01-01 00:00:00.000" }
+        : variant === "sentinel-id"
+          ? { userId: ERASURE_SENTINEL_USER_ID }
+          : {},
     );
     if (variant === "suppressed") fixture.suppressed.add(await suppressionHmac(MEMBER, KEY));
     if (variant === "erased") fixture.users.clear();

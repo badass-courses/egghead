@@ -32,10 +32,10 @@ function verificationFailed(origin: string) {
  * POST /signin/link/continue: the button on a native-signup sign-in link.
  *
  * The link row is burned first. Its user then gets a login-only token pair,
- * minted in the request phase through the one typed exemption, and the real
- * Auth.js email callback runs in-process with it. Auth.js applies the
- * configured eligibility (suppression, erasure sentinel, user binding), the
- * session strategy and the real cookie. The email and token never reach the
+ * minted in the request phase through the one typed exemption, which refuses
+ * the erasure sentinel. The real Auth.js email callback then runs in-process
+ * with it and applies the configured eligibility (suppression, user binding),
+ * the session strategy and the real cookie. The email and token never reach the
  * browser. Only the login-only canary has this storage (signInLinksAvailable);
  * every other mode goes to the ordinary sign-in page and a cross-site POST is
  * refused. The signup flag is not consulted: a paid buyer's welcome link keeps
