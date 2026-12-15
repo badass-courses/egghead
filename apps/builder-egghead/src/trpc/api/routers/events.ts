@@ -6,13 +6,16 @@ import {
 	attachReminderEmailToEvent,
 	createAndAttachReminderEmailToEvent,
 	detachReminderEmailFromEvent,
+	updateReminderEmailHours,
+} from '@/lib/event-reminders'
+import {
 	getActiveEvents,
 	getAllReminderEmails,
 	getEventReminderEmail,
 	getEventReminderEmails,
-	updateReminderEmailHours,
 } from '@/lib/events-query'
 import { getServerAuthSession } from '@/server/auth'
+import { requireCanUpdateContent } from '@/server/require-content-update'
 import {
 	createTRPCRouter,
 	protectedProcedure,
@@ -198,6 +201,11 @@ export const eventsRouter = createTRPCRouter({
 			}),
 		)
 		.mutation(async ({ ctx, input }) => {
+			// Check both rows before either write: retiming touches the event's
+			// link, and rewriting changes what its purchasers receive.
+			await requireCanUpdateContent(input.eventId)
+			await requireCanUpdateContent(input.emailId)
+
 			const email = await getEmail(input.emailId)
 
 			if (!email) {

@@ -5,6 +5,10 @@ import { courseBuilderAdapter, db } from '@/db'
 import { contentResource } from '@/db/schema'
 import { Email, EmailSchema, NewEmail } from '@/lib/emails'
 import { getServerAuthSession } from '@/server/auth'
+import {
+	canUpdateContentRow,
+	findContentRow,
+} from '@/server/require-content-update'
 import { guid } from '@coursebuilder/utils/guid'
 import slugify from '@sindresorhus/slugify'
 import { and, desc, eq, inArray, or, sql } from 'drizzle-orm'
@@ -82,9 +86,21 @@ export async function updateEmail(input: Email) {
 		throw new Error('Unauthorized')
 	}
 
+	// The type-level check above passes for any contributor; the stored row
+	// decides whose email this is (sec-20261214-041).
+	const storedEmail = await findContentRow(input.id)
+
+	if (storedEmail && !canUpdateContentRow(ability, storedEmail)) {
+		throw new Error('Unauthorized')
+	}
+
 	const currentEmail = await getEmail(input.id)
 
 	if (!currentEmail) {
+		// The id names a row that isn't an email: refuse rather than create.
+		if (storedEmail) {
+			throw new Error(`Content ${input.id} is not an email`)
+		}
 		return createEmail(input)
 	}
 
