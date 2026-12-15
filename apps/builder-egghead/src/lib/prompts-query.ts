@@ -5,6 +5,7 @@ import { courseBuilderAdapter, db } from '@/db'
 import { contentResource } from '@/db/schema'
 import { NewPrompt, Prompt, PromptSchema } from '@/lib/prompts'
 import { getServerAuthSession } from '@/server/auth'
+import { subject } from '@casl/ability'
 import { guid } from '@coursebuilder/utils/guid'
 import slugify from '@sindresorhus/slugify'
 import { and, eq, or, sql } from 'drizzle-orm'
@@ -56,14 +57,20 @@ export async function createPrompt(input: NewPrompt) {
 export async function updatePrompt(input: Prompt) {
 	const { session, ability } = await getServerAuthSession()
 	const user = session?.user
-	if (!user || !ability.can('update', 'Content')) {
+	if (!user) {
 		throw new Error('Unauthorized')
 	}
 
 	const currentPrompt = await getPrompt(input.id)
 
 	if (!currentPrompt) {
-		return createPrompt(input)
+		throw new Error(`Prompt with id ${input.id} not found.`)
+	}
+
+	// The type-level check passes for any contributor, whose manage rule is
+	// conditional on createdById; check this row so they can't edit others'.
+	if (!ability.can('update', subject('Content', currentPrompt))) {
+		throw new Error('Unauthorized')
 	}
 
 	let promptSlug = input.fields.slug
