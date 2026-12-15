@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { inngest } from '@/inngest/inngest.server'
 import { getUserAbilityForRequest } from '@/server/ability-for-request'
+import {
+	canUpdateContentRow,
+	findContentRow,
+} from '@/server/require-content-update'
 import { z } from 'zod'
 
 import { VIDEO_UPLOADED_EVENT } from '@coursebuilder/core/events/video'
@@ -41,6 +45,17 @@ export const POST = async (request: NextRequest) => {
 
 		// Validate the request body
 		const validatedBody = UploadBodySchema.parse(body)
+
+		// `create Content` says only that the caller is an editor. The video is
+		// attached to the parent they name, so they must be able to update that
+		// row too. Refuse before the upload event creates any record.
+		const parent = await findContentRow(validatedBody.metadata.parentResourceId)
+		if (!parent || !canUpdateContentRow(ability, parent)) {
+			return NextResponse.json(
+				{ error: 'Forbidden' },
+				{ status: 403, headers: corsHeaders },
+			)
+		}
 
 		await inngest.send({
 			name: VIDEO_UPLOADED_EVENT,

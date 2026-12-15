@@ -5,6 +5,11 @@ import { courseBuilderAdapter, db } from '@/db'
 import { contentResource } from '@/db/schema'
 import { Email, EmailSchema, NewEmail } from '@/lib/emails'
 import { getServerAuthSession } from '@/server/auth'
+import {
+	canUpdateContentRow,
+	canUpdateEveryEventUsingEmail,
+	loadContentRow,
+} from '@/server/require-content-update'
 import { guid } from '@coursebuilder/utils/guid'
 import slugify from '@sindresorhus/slugify'
 import { and, desc, eq, inArray, or, sql } from 'drizzle-orm'
@@ -82,10 +87,40 @@ export async function updateEmail(input: Email) {
 		throw new Error('Unauthorized')
 	}
 
+	// The type-level check above passes for any contributor; the stored row
+	// decides whose email this is (sec-20261214-041).
+	const stored = await loadContentRow(input.id)
+
+	// A row we can't parse can't be checked, so it can't be written either.
+	if (stored.status === 'unparseable') {
+		throw new Error('Unauthorized')
+	}
+
+	if (stored.status === 'found' && !canUpdateContentRow(ability, stored.row)) {
+		throw new Error('Unauthorized')
+	}
+
+	// Rewriting the email changes what every event it's attached to sends.
+	if (
+		stored.status === 'found' &&
+		!(await canUpdateEveryEventUsingEmail(ability, input.id))
+	) {
+		throw new Error('Unauthorized')
+	}
+
 	const currentEmail = await getEmail(input.id)
 
 	if (!currentEmail) {
+		// The id names a row that isn't an email: refuse rather than create.
+		if (stored.status === 'found') {
+			throw new Error(`Content ${input.id} is not an email`)
+		}
 		return createEmail(input)
+	}
+
+	// Only a row that passed the check above may be updated.
+	if (stored.status !== 'found') {
+		throw new Error('Unauthorized')
 	}
 
 	let emailSlug = input.fields.slug
