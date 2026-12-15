@@ -101,9 +101,14 @@ vi.mock("@/db", async () => {
                 },
               };
             }
-            if (name.endsWith("OrganizationMembership")) h.memberships.push(row);
-            if (name.endsWith("Profile")) h.profiles.push(row);
-            return Promise.resolve();
+            // Membership and profile: a primary-key clash with ON DUPLICATE KEY
+            // UPDATE changes nothing, as in MySQL.
+            const into = name.endsWith("OrganizationMembership") ? h.memberships : name.endsWith("Profile") ? h.profiles : null;
+            return {
+              onDuplicateKeyUpdate: async () => {
+                if (into && !into.some((existing) => existing["id"] === row["id"])) into.push(row);
+              },
+            };
           },
         };
       },
@@ -122,6 +127,7 @@ import { users } from "../../src/db/schema";
 import {
   builderUserIdForInvite,
   classifyEggheadLookup,
+  inviteDerivedId,
   railsUserIdForInvite,
 } from "../../src/lib/invites/invite-rails-identity";
 import "../../src/inngest/functions/instructor-invite-completed";
@@ -218,10 +224,8 @@ describe("identity rules", () => {
 
   it("classifyEggheadLookup: found, missing only when Rails names no user, refuse otherwise", () => {
     expect(classifyEggheadLookup({ id: 42, email: EMAIL }, EMAIL)).toEqual({ kind: "found", railsUserId: "42" });
-    for (const missing of [{}, null, undefined, { id: null }, { email: EMAIL }]) {
-      expect(classifyEggheadLookup(missing, EMAIL)).toEqual({ kind: "missing" });
-    }
-    for (const refuse of [{ id: 42, email: "someone.else@example.test" }, { id: "0042", email: EMAIL }, { id: 42 }, { id: -1, email: EMAIL }]) {
+    expect(classifyEggheadLookup({}, EMAIL)).toEqual({ kind: "missing" });
+    for (const refuse of [null, undefined, [], "", { id: null }, { email: EMAIL }, { error: "boom" }, { id: 42, email: "someone.else@example.test" }, { id: "0042", email: EMAIL }, { id: 42 }, { id: -1, email: EMAIL }]) {
       expect(classifyEggheadLookup(refuse, EMAIL)).toEqual({ kind: "refuse" });
     }
   });
@@ -229,6 +233,8 @@ describe("identity rules", () => {
   it("builderUserIdForInvite is stable per invite, distinct across invites and UUID-shaped", () => {
     expect(builderUserIdForInvite(INVITE_ID)).toBe(builderUserIdForInvite(INVITE_ID));
     expect(builderUserIdForInvite(INVITE_ID)).not.toBe(builderUserIdForInvite("invite_abd"));
+    const ids = new Set([builderUserIdForInvite(INVITE_ID), inviteDerivedId(INVITE_ID, "organization-membership"), inviteDerivedId(INVITE_ID, "instructor-profile")]);
+    expect(ids.size).toBe(3);
     expect(builderUserIdForInvite(INVITE_ID)).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-a[0-9a-f]{3}-[0-9a-f]{12}$/);
   });
 });
@@ -275,6 +281,10 @@ describe("instructor-invite-completed under Inngest replay", () => {
     ["another person's email", { id: RAILS_ID, email: "someone.else@example.test" }],
     ["a non-canonical id", { id: "0042", email: EMAIL }],
     ["an id with no email", { id: RAILS_ID }],
+    ["a null id", { id: null, email: EMAIL }],
+    ["an email with no id", { email: EMAIL }],
+    ["an error body", { error: "boom" }],
+    ["nothing (null)", null],
   ])("stops on a lookup naming %s: no Rails user created, no builder row, no grants", async (_label, user) => {
     h.egghead.getEggheadUserByEmail.mockResolvedValue(user);
     await expect(runLikeInngest()).rejects.toThrow("egghead user does not match the invite");
@@ -305,10 +315,12 @@ describe("instructor-invite-completed under Inngest replay", () => {
     expect([...h.usersById.values()].map((row) => row.email)).toEqual([EMAIL]);
   });
 
-  it("a retried builder insert creates no second row", async () => {
+  it("retried inserts create no second user, membership or profile", async () => {
     await runLikeInngest();
     await runLikeInngest();
     expect(h.usersById.size).toBe(1);
+    expect(h.memberships.map((m) => m["id"])).toEqual([inviteDerivedId(INVITE_ID, "organization-membership")]);
+    expect(h.profiles.map((p) => p["id"])).toEqual([inviteDerivedId(INVITE_ID, "instructor-profile")]);
   });
 
   it.each([

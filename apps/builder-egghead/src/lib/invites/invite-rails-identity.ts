@@ -44,9 +44,10 @@ export type EggheadLookup =
 /**
  * What a Rails lookup by email means for the invite. Rails answers 200 `{}`
  * when it has no user for the email (`set_user` finds nil and the support
- * partial renders nothing), so a result with no `id` is "no Rails user yet" and
- * only that may lead to creating one. A result that names a user but fails the
- * id or email check is refused: no Rails or builder write follows.
+ * partial renders nothing), so only that exact answer, a plain object with no
+ * keys, is "no Rails user yet" and may lead to creating one. Anything else that
+ * fails the id or email check (a null id, an email with no id, an error body,
+ * null) is refused: no Rails or builder write follows.
  */
 export function classifyEggheadLookup(
 	eggheadUser: unknown,
@@ -54,11 +55,17 @@ export function classifyEggheadLookup(
 ): EggheadLookup {
 	const railsUserId = railsUserIdForInvite(eggheadUser, acceptedEmail)
 	if (railsUserId) return { kind: 'found', railsUserId }
-	const id: unknown =
-		typeof eggheadUser === 'object' && eggheadUser !== null
-			? Reflect.get(eggheadUser, 'id')
-			: undefined
-	return id === undefined || id === null ? { kind: 'missing' } : { kind: 'refuse' }
+	return isEmptyPlainObject(eggheadUser) ? { kind: 'missing' } : { kind: 'refuse' }
+}
+
+function isEmptyPlainObject(value: unknown): boolean {
+	if (typeof value !== 'object' || value === null || Array.isArray(value))
+		return false
+	const proto: unknown = Reflect.getPrototypeOf(value)
+	return (
+		(proto === Object.prototype || proto === null) &&
+		Reflect.ownKeys(value).length === 0
+	)
 }
 
 /**
@@ -68,8 +75,20 @@ export function classifyEggheadLookup(
  * which also makes the insert idempotent. UUID-shaped like the other user ids.
  */
 export function builderUserIdForInvite(inviteId: string): string {
+	return inviteDerivedId(inviteId, 'builder-user')
+}
+
+/**
+ * A row id the invite job derives from the invite, so a step retried after its
+ * insert committed but its result was lost hits the same primary key instead
+ * of adding a second row.
+ */
+export function inviteDerivedId(
+	inviteId: string,
+	purpose: 'builder-user' | 'organization-membership' | 'instructor-profile',
+): string {
 	const h = createHash('sha256')
-		.update(`builder-user-for-instructor-invite:${inviteId}`)
+		.update(`${purpose}-for-instructor-invite:${inviteId}`)
 		.digest('hex')
 	return `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`
 }

@@ -14,6 +14,7 @@ import {
 import {
 	builderUserIdForInvite,
 	classifyEggheadLookup,
+	inviteDerivedId,
 } from '@/lib/invites/invite-rails-identity'
 import { addRoleToUser } from '@/lib/users'
 import { normalizeSuppressionEmail } from '@egghead/core/erasure-suppression'
@@ -125,30 +126,40 @@ export const instructorInviteCompleted = inngest.createFunction(
 			return await addRoleToUser(id, 'contributor')
 		})
 
+		// Membership and profile ids come from the invite too: a retry after an
+		// insert committed but its result was lost hits the same key and is a no-op.
 		await step.run('add user to egghead organization', async () => {
-			await db.insert(organizationMemberships).values({
-				id: crypto.randomUUID(),
-				organizationId: EGGHEAD_ORGANIZATION_ID,
-				userId: id,
-				role: 'instructor',
-				invitedById,
-				createdAt: new Date(),
-			})
+			await db
+				.insert(organizationMemberships)
+				.values({
+					id: inviteDerivedId(event.data.inviteId, 'organization-membership'),
+					organizationId: EGGHEAD_ORGANIZATION_ID,
+					userId: id,
+					role: 'instructor',
+					invitedById,
+					createdAt: new Date(),
+				})
+				.onDuplicateKeyUpdate({
+					set: { id: sql`${organizationMemberships.id}` },
+				})
 		})
 
 		await step.run('create builder instructor profile', async () => {
-			await db.insert(profiles).values({
-				id: crypto.randomUUID(),
-				userId: id,
-				type: 'instructor',
-				fields: {
-					blueSky: event.data.bluesky || null,
-					twitter: event.data.twitter || null,
-					website: event.data.website || null,
-					bio: event.data.bio || null,
-				},
-				createdAt: new Date(),
-			})
+			await db
+				.insert(profiles)
+				.values({
+					id: inviteDerivedId(event.data.inviteId, 'instructor-profile'),
+					userId: id,
+					type: 'instructor',
+					fields: {
+						blueSky: event.data.bluesky || null,
+						twitter: event.data.twitter || null,
+						website: event.data.website || null,
+						bio: event.data.bio || null,
+					},
+					createdAt: new Date(),
+				})
+				.onDuplicateKeyUpdate({ set: { id: sql`${profiles.id}` } })
 		})
 
 		// Rails grants go only to the checked Rails id resolved above.
