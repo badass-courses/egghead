@@ -5,17 +5,67 @@ import { eq } from "drizzle-orm";
 import { hri } from "human-readable-ids";
 import { v4 } from "uuid";
 import { DEVICE_GRANT_TTL_SECONDS } from "@/server/device-token-policy";
+import {
+  DEVICE_CODE_GLOBAL_CAP,
+  DEVICE_CODE_PER_CLIENT_CAP,
+  clientAddress,
+  clientBucket,
+  deviceCodeFor,
+  openDeviceGrantCount,
+  purgeExpiredDeviceGrants,
+} from "@/server/device-code-issuance";
 
-export async function POST() {
-  const expires = new Date(Date.now() + DEVICE_GRANT_TTL_SECONDS * 1000);
+const tooMany = () =>
+  NextResponse.json(
+    { error: "too_many_requests" },
+    { status: 429, headers: { "Cache-Control": "no-store", "Retry-After": "60" } },
+  );
+
+export async function POST(request: Request) {
+  const now = new Date();
+
+  // Clear dead grants before counting. It's housekeeping: if it fails, the
+  // counts below still bound the table, so carry on and say so.
+  try {
+    await purgeExpiredDeviceGrants(now);
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        event: "device-code.purge-failed",
+        message: error instanceof Error ? error.message : String(error),
+      }),
+    );
+  }
+
+  // Backstop: a ceiling across all clients, with its own alarm line.
+  const open = await openDeviceGrantCount(now);
+  if (open >= DEVICE_CODE_GLOBAL_CAP) {
+    console.error(
+      JSON.stringify({ event: "device-code.cap.global-hit", open, cap: DEVICE_CODE_GLOBAL_CAP }),
+    );
+    return tooMany();
+  }
+
+  // The main control: one client can hold only a few open grants, so a flood
+  // from one place can't crowd out editors signing in from elsewhere.
+  const bucket = clientBucket(clientAddress(request.headers));
+  const mine = await openDeviceGrantCount(now, bucket);
+  if (mine >= DEVICE_CODE_PER_CLIENT_CAP) {
+    console.warn(
+      JSON.stringify({ event: "device-code.cap.client-hit", bucket, open: mine, cap: DEVICE_CODE_PER_CLIENT_CAP }),
+    );
+    return tooMany();
+  }
+
+  const expires = new Date(now.getTime() + DEVICE_GRANT_TTL_SECONDS * 1000);
 
   const userCode = hri.random();
-  const deviceCode = v4();
+  const deviceCode = deviceCodeFor(bucket, v4());
 
   await db.insert(deviceVerifications).values({
     userCode,
     deviceCode,
-    createdAt: new Date(),
+    createdAt: now,
     expires,
   });
 
