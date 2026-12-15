@@ -182,8 +182,9 @@ const presence = z.array(z.object({ present: z.literal(1) }));
 
 /**
  * MySQL readers over one CB connection or pool. Keys come from `process.env`.
- * Pass the primary-pinned auth pool in production, never a cached replica, so a
- * fresh erasure is seen. Every method rethrows any failure as a value-free
+ * In production pass getMembershipSqlClient(): the membership writer's guarded
+ * primary pool, never a cached replica, so a fresh erasure is seen. Each
+ * statement here is in its reviewed list; the auth facade would refuse them. Every method rethrows any failure as a value-free
  * SignupRouteReadFailed, independently of the router's own guards.
  */
 export function mysqlSignupRouteReaders(client: SqlQueryClient): SignupRouteReaders {

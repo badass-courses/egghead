@@ -1,0 +1,90 @@
+import type { ProInterval } from "../subscriptions/public-offer";
+import { classicPricing, individualPricing } from "../subscriptions/individual-pricing";
+import type { IssueCheckoutLink } from "./native-signup-intent-store";
+import type { SignupStartEmailKind } from "./signup-emails";
+import type { SignupRoute } from "./signup-route";
+
+export type SignupStartPlanDeps = {
+  /** Slice 1's start-time route, read fresh. Throws on a suppression or CB read failure. */
+  readonly route: (emailNormalized: string) => Promise<SignupRoute>;
+  /** False while egghead_NativeSignupIntent is absent: route to Rails, never error. */
+  readonly intentStoreReady: () => Promise<boolean>;
+  readonly identityHmac: (emailNormalized: string) => Promise<string>;
+  readonly issueCheckoutLink: (input: {
+    readonly identityHmac: string;
+    readonly emailNormalized: string;
+    readonly now: Date;
+  }) => Promise<IssueCheckoutLink>;
+  readonly existingUserId: (emailNormalized: string) => Promise<string | null>;
+  readonly issueSignInLink: (input: {
+    readonly userId: string;
+    readonly now: Date;
+  }) => Promise<string>;
+  readonly now: () => Date;
+};
+
+export type SignupStartPlan = { readonly kind: SignupStartEmailKind; readonly url: string };
+
+/** Where a continue-to-checkout click lands. The token is the only identity. */
+export function signupCheckoutUrl(origin: string, linkToken: string, plan: ProInterval | null) {
+  const url = new URL("/signup/checkout", origin);
+  url.searchParams.set("t", linkToken);
+  if (plan) url.searchParams.set("plan", plan);
+  return url.href;
+}
+
+/** Where a sign-in click lands; after sign-in it returns to the pricing page. */
+export function signInLinkUrl(origin: string, secret: string, plan: ProInterval | null) {
+  const url = new URL("/signin/link", origin);
+  url.searchParams.set("t", secret);
+  url.searchParams.set("next", individualPricing(plan, "resume"));
+  return url.href;
+}
+
+/**
+ * Off the request path: choose exactly one email for a confirmed start and
+ * mint its token. The browser already has its neutral response. Returns null
+ * when nothing may be sent (a parked paid intent, which support owns).
+ * No URL ever carries the email or its HMAC.
+ */
+export async function planSignupStartEmail(
+  input: {
+    readonly emailNormalized: string;
+    readonly plan: ProInterval | null;
+    readonly origin: string;
+  },
+  deps: SignupStartPlanDeps,
+): Promise<SignupStartPlan | null> {
+  const rails = { kind: "rails_checkout", url: classicPricing(input.plan) } as const;
+  const route = await deps.route(input.emailNormalized);
+  if (route.kind === "rails") return rails;
+  const now = deps.now();
+  if (route.kind === "existing_cb_account") {
+    const userId = await deps.existingUserId(input.emailNormalized);
+    if (!userId) return rails;
+    const secret = await deps.issueSignInLink({ userId, now });
+    return { kind: "sign_in", url: signInLinkUrl(input.origin, secret, input.plan) };
+  }
+  if (!(await deps.intentStoreReady())) return rails;
+  const issued = await deps.issueCheckoutLink({
+    identityHmac: await deps.identityHmac(input.emailNormalized),
+    emailNormalized: input.emailNormalized,
+    now,
+  });
+  if (issued.kind === "parked") return null;
+  return {
+    kind: "continue_checkout",
+    url: signupCheckoutUrl(input.origin, issued.linkToken, input.plan),
+  };
+}
+
+/** The pricing page offers the native start only to a signed-out individual
+ * buyer with the flag on. Anything else renders exactly what main renders.
+ */
+export function nativeSignupOffered(input: {
+  readonly individual: boolean;
+  readonly signedIn: boolean;
+  readonly enabled: boolean;
+}) {
+  return input.individual && !input.signedIn && input.enabled;
+}

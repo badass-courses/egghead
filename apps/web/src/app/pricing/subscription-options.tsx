@@ -5,6 +5,7 @@ import { useState } from "react";
 import { Button } from "@egghead/ui/button";
 
 import { startSubscriptionCheckout } from "./actions";
+import { NativeSignupForm } from "./native-signup-form";
 import { classicPricing, individualSignIn } from "../../subscriptions/individual-pricing";
 
 import { proSeatCents, type ProInterval } from "../../subscriptions/public-offer";
@@ -27,6 +28,8 @@ export type SubscriptionOption = {
 type SubscriptionOptionsProps = {
   individual?: boolean;
   allowClassic?: boolean;
+  /** Signed-out buyers start a native CB signup (flag on). Off: today's sign-in link. */
+  nativeSignup?: boolean;
   checkoutAvailable: boolean;
   configured: boolean;
   options: SubscriptionOption[];
@@ -56,6 +59,7 @@ function IncludedIcon() {
 export function SubscriptionOptions({
   individual = false,
   allowClassic = false,
+  nativeSignup = false,
   checkoutAvailable,
   configured,
   options,
@@ -225,6 +229,8 @@ export function SubscriptionOptions({
               </p>
             ) : null}
           </form>
+        ) : individual && nativeSignup ? (
+          <NativeSignupForm plan={selectedOption.volume} />
         ) : (
           <Link
             className="press inline-flex items-center justify-center rounded-full border border-yolk-shadow/40 bg-yolk-grad px-9 pt-[17px] pb-[15px] text-lg font-extrabold text-yolk-foreground shadow-btn hover:shadow-btn-hover"

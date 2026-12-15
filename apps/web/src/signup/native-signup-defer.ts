@@ -1,0 +1,89 @@
+import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
+import { z } from "zod";
+import {
+  deferLoginOnlyDelivery,
+  deferLoginOnlyToken,
+  withLoginOnlyDeferredWork,
+} from "../coursebuilder/login-only-deferred-work";
+import { sendEmail } from "../coursebuilder/email-delivery";
+import { getEnv } from "../env";
+import type { ProInterval } from "../subscriptions/public-offer";
+import {
+  planSignupStartEmail,
+  type SignupStartPlan,
+  type SignupStartPlanDeps,
+} from "./native-signup-start";
+import { signupStartEmail } from "./signup-emails";
+
+/** Every accepted start lands here, whatever its route. */
+export const SIGNUP_CHECK_EMAIL_PATH = "/pricing/check-email";
+
+export const SIGNUP_START_FAILURE = "[signup] Native signup start failed";
+export const SIGNUP_EMAIL_FAILURE = "[signup] Native signup email failed";
+
+const email = z.email().max(254);
+
+/** The submitted start form: an email the buyer has seen and confirmed.
+ * Validation errors name a field, never the value.
+ */
+export function acceptSignupStart(
+  form: Pick<FormData, "get">,
+): { ok: true; emailNormalized: string } | { ok: false; error: "invalid-email" | "unconfirmed" } {
+  const raw = form.get("email");
+  const normalized = typeof raw === "string" ? normalizeSuppressionEmail(raw) : "";
+  if (!email.safeParse(normalized).success) return { ok: false, error: "invalid-email" };
+  if (form.get("confirmed") !== "1") return { ok: false, error: "unconfirmed" };
+  return { ok: true, emailNormalized: normalized };
+}
+
+export type SignupStartSend = (plan: SignupStartPlan, to: string) => Promise<void>;
+
+/** Postmark through the shared delivery path, which re-checks suppression. */
+export const sendSignupStartEmail: SignupStartSend = async (plan, to) => {
+  await sendEmail(
+    signupStartEmail({
+      kind: plan.kind,
+      to,
+      from: getEnv("POSTMARK_FROM_EMAIL") ?? "egghead <no-reply@egghead.local>",
+      url: plan.url,
+    }),
+    { apiKey: getEnv("POSTMARK_API_KEY") },
+  );
+};
+
+/**
+ * Hand the start to the bounded deferred pipeline and return at once: routing,
+ * token issuance and delivery all run after the response closes, so every
+ * email gets the same response in roughly the same time. Failures log a fixed
+ * line with no address, route or cause, and send nothing.
+ */
+export async function deferSignupStart(
+  input: {
+    readonly emailNormalized: string;
+    readonly plan: ProInterval | null;
+    readonly origin: string;
+  },
+  deps: () => SignupStartPlanDeps,
+  send: SignupStartSend = sendSignupStartEmail,
+) {
+  await withLoginOnlyDeferredWork(async () => {
+    let planned: SignupStartPlan | null = null;
+    deferLoginOnlyToken(async () => {
+      try {
+        planned = await planSignupStartEmail(input, deps());
+      } catch {
+        console.error(SIGNUP_START_FAILURE);
+        return false;
+      }
+      return planned !== null;
+    });
+    deferLoginOnlyDelivery(async () => {
+      if (!planned) return;
+      try {
+        await send(planned, input.emailNormalized);
+      } catch {
+        console.error(SIGNUP_EMAIL_FAILURE);
+      }
+    });
+  });
+}

@@ -57,6 +57,27 @@ const membershipStatements = new Set([
   "update `egghead_Organization` set `fields` = ? where `egghead_Organization`.`id` = ?",
   "update `egghead_Subscription` set `fields` = ? where `egghead_Subscription`.`id` = ?",
   "update `egghead_Subscription` set `status` = ?, `fields` = ? where `egghead_Subscription`.`id` = ?",
+  // Native signup (CB signup slice 2): the intent row and its signup-checkout:
+  // token only. Sign-in links and sessions stay on the auth facade.
+  "delete from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`identityHmac` in (?)",
+  "delete from `egghead_VerificationToken` where `egghead_VerificationToken`.`identifier` = ?",
+  "delete from `egghead_VerificationToken` where `egghead_VerificationToken`.`identifier` in (?)",
+  "insert into `egghead_NativeSignupIntent` (`identityHmac`, `intentId`, `email`, `state`, `attempt`, `sessionId`, `sessionExpiresAt`, `userId`, `expiresAt`, `createdAt`, `updatedAt`) values (?, ?, ?, ?, default, default, default, default, ?, ?, ?)",
+  "insert into `egghead_VerificationToken` (`identifier`, `token`, `expires`, `createdAt`) values (?, ?, ?, ?)",
+  "select `egghead_NativeSignupIntent`.`identityHmac` from `egghead_NativeSignupIntent` inner join `egghead_ErasureSuppression` on (`egghead_ErasureSuppression`.`hmac` = `egghead_NativeSignupIntent`.`identityHmac` and `egghead_ErasureSuppression`.`liftedAt` is null) limit ?",
+  "select `identityHmac` from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`state` in (?) and `egghead_NativeSignupIntent`.`expiresAt` < ?) limit ?",
+  "select `intentId`, `state` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`identityHmac` = ? for update",
+  "update `egghead_NativeSignupIntent` set `email` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`state` in (?) and `egghead_NativeSignupIntent`.`expiresAt` < ? and `egghead_NativeSignupIntent`.`email` is not null)",
+  "update `egghead_NativeSignupIntent` set `intentId` = ?, `email` = ?, `state` = ?, `expiresAt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
+  // Slice 1's start-time route reads (signup-route.ts, legacy-identity-index.ts),
+  // hand-written and read-only, sent on this primary pool by native signup.
+  "SELECT 1 AS present FROM egghead_ErasureSuppression WHERE hmac = ? LIMIT 1",
+  "SELECT 1 AS present FROM egghead_User WHERE email = ? LIMIT 1",
+  "SELECT 1 AS present FROM egghead_User WHERE legacyRailsUserId = ? AND email <> ? LIMIT 1",
+  "SELECT CAST(railsUserId AS CHAR) AS railsUserId, hasLiveRailsSubscription FROM egghead_LegacyIdentityIndex AS li WHERE li.emailHmac = ? AND li.sourceRunSeq >= ? ORDER BY li.railsUserId LIMIT 16",
+  "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt, keyFingerprint FROM egghead_LegacyIdentityIndexRun AS run WHERE run.completedAt IS NOT NULL ORDER BY run.seq DESC LIMIT 1",
+  // Native signup readiness: MySQL error 1146 means the intent table is not there yet.
+  "SELECT 1 AS present FROM egghead_NativeSignupIntent LIMIT 1",
 ]);
 
 export function allowedMembershipStatement(sql: string) {

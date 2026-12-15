@@ -1,0 +1,295 @@
+// Opt-in physical MySQL 8 proof for the native signup intent store (CB signup
+// slice 2). Creates and drops its own loopback *_test schema from the reviewed
+// DDL (the live-schema fixture plus migration 0002), then writes only through
+// the membership writer, so every statement is checked against its allowlist.
+// SIGNUP_MYSQL_TEST_URL=mysql://root@127.0.0.1:3306/ pnpm signup:mysql-test
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { after, test } from "node:test";
+import mysql from "mysql2/promise";
+import { z } from "zod";
+import { fixtureStatements } from "./fixtures/erasure-cb/schema";
+import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
+
+const raw = process.env["SIGNUP_MYSQL_TEST_URL"];
+if (!raw) throw new Error("SIGNUP_MYSQL_TEST_URL must name a disposable loopback MySQL server");
+const server = new URL(raw);
+if (server.protocol !== "mysql:" || !["127.0.0.1", "localhost"].includes(server.hostname))
+  throw new Error("Physical sign-up suite refuses nonlocal MySQL");
+const schema = `native_signup_${process.pid}_${Date.now()}_test`;
+const schemaUrl = new URL(server.href);
+schemaUrl.pathname = `/${schema}`;
+
+const admin = await mysql.createConnection({ uri: server.href, timezone: "Z" });
+await admin.query(`CREATE DATABASE \`${schema}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci`);
+const db = await mysql.createConnection({ uri: schemaUrl.href, timezone: "Z" });
+await db.query("SET time_zone = '+00:00'");
+await mapInOrder(
+  fixtureStatements(
+    await readFile(
+      new URL("../apps/builder-egghead/test/fixtures/live-schema.sql", import.meta.url),
+      "utf8",
+    ),
+  ),
+  (statement) => db.query(statement),
+);
+/** A reviewed migration file, comments stripped, one statement at a time. */
+async function migration(name: string) {
+  return (
+    await readFile(new URL(`../apps/web/src/signup/migrations/${name}`, import.meta.url), "utf8")
+  )
+    .replace(/^--.*$/gm, "")
+    .split(";")
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+await mapInOrder(
+  [
+    ...(await migration("0001-legacy-identity-index.sql")),
+    ...(await migration("0002-native-signup-intent.sql")),
+  ],
+  (statement) => db.query(statement),
+);
+
+process.env["EGGHEAD_RUNTIME"] = "local";
+process.env["DATABASE_URL"] = schemaUrl.href;
+process.env["STRIPE_SECRET_TOKEN"] = "sk_test_synthetic";
+const { getMembershipDatabase } = await import("../apps/web/src/subscriptions/database");
+const { getEggheadMysqlPool } = await import("../apps/web/src/db/local-docker");
+// One teardown, in dependency order: pools, then the disposable schema.
+after(async () => {
+  await getEggheadMysqlPool().end();
+  await db.end();
+  await admin.query(`DROP DATABASE IF EXISTS \`${schema}\``);
+  await admin.end();
+});
+const store = await import("../apps/web/src/signup/native-signup-intent-store");
+const { getMembershipSqlClient } = await import("../apps/web/src/subscriptions/database");
+const { intentStoreReady, signupIdentityHmac } =
+  await import("../apps/web/src/signup/native-signup-runtime");
+const { mysqlSignupRouteReaders, resolveSignupRoute } =
+  await import("../apps/web/src/signup/signup-route");
+const { signupCheckoutIdentifier, NATIVE_SIGNUP_RETENTION_GRACE_MS } =
+  await import("../apps/web/src/signup/native-signup-identifiers");
+
+const writer = getMembershipDatabase();
+const NOW = new Date("2026-12-15T12:00:00.000Z");
+const DAY = 24 * 60 * 60 * 1000;
+const hmac = (n: number) => n.toString(16).padStart(64, "0");
+
+const intentRow = z.object({
+  identityHmac: z.string(),
+  intentId: z.string(),
+  email: z.string().nullable(),
+  state: z.string(),
+  expiresAt: z.string(),
+});
+async function intent(identityHmac: string) {
+  const [rows] = await db.query(
+    "SELECT identityHmac, intentId, email, state, CAST(expiresAt AS CHAR) AS expiresAt FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
+    [identityHmac],
+  );
+  return z.array(intentRow).parse(rows)[0] ?? null;
+}
+async function tokens(identityHmac: string) {
+  const [rows] = await db.query(
+    "SELECT token FROM egghead_VerificationToken WHERE identifier = ? ORDER BY token",
+    [signupCheckoutIdentifier(identityHmac)],
+  );
+  return z
+    .array(z.object({ token: z.string() }))
+    .parse(rows)
+    .map((row) => row.token);
+}
+const issue = (
+  identityHmac: string,
+  at = NOW,
+  email = `buyer-${identityHmac.slice(-4)}@example.invalid`,
+) => store.issueSignupCheckoutLink(writer, { identityHmac, emailNormalized: email, now: at });
+const issued = (result: Awaited<ReturnType<typeof issue>>) => {
+  assert.equal(result.kind, "issued");
+  return result.kind === "issued" ? result.linkToken : "";
+};
+
+void test("issue: one intent and one hashed checkout token; the link holds neither email nor HMAC", async () => {
+  const id = hmac(1);
+  const link = issued(await issue(id));
+  const row = await intent(id);
+  assert.equal(row?.state, "started");
+  assert.equal(row?.email, "buyer-0001@example.invalid");
+  assert.equal(row?.expiresAt, "2026-12-16 12:00:00.000");
+  assert.ok(link.startsWith(`${row?.intentId}.`));
+  for (const secret of [id, "buyer-0001", "example.invalid"])
+    assert.equal(link.includes(secret), false);
+  const parsed = store.parseSignupLinkToken(link);
+  assert.deepEqual(await tokens(id), [parsed?.secretHash]);
+  assert.notEqual(parsed?.secretHash, link.split(".")[1]);
+});
+
+void test("reissue: same intent id, the earlier link's token is replaced, the expiry moves", async () => {
+  const id = hmac(2);
+  const first = issued(await issue(id));
+  const later = new Date(NOW.getTime() + 60_000);
+  const second = issued(await issue(id, later));
+  assert.equal(first.split(".")[0], second.split(".")[0]);
+  assert.deepEqual(await tokens(id), [store.parseSignupLinkToken(second)?.secretHash]);
+  assert.equal((await intent(id))?.expiresAt, "2026-12-16 12:01:00.000");
+});
+
+void test("a parked intent issues nothing and keeps its row", async () => {
+  const id = hmac(3);
+  issued(await issue(id));
+  await db.query("UPDATE egghead_NativeSignupIntent SET state = 'parked' WHERE identityHmac = ?", [
+    id,
+  ]);
+  assert.deepEqual(await issue(id), { kind: "parked" });
+  assert.equal((await intent(id))?.state, "parked");
+});
+
+void test("retention: the email goes at expiry; the row and its token go after the 7-day grace", async () => {
+  const id = hmac(4);
+  issued(await issue(id));
+  const other = hmac(5);
+  // Expired, but inside the grace: the email is nulled, the row and token stay.
+  await issue(other, new Date(NOW.getTime() + DAY + 1));
+  assert.equal((await intent(id))?.email, null);
+  assert.equal((await tokens(id)).length, 1);
+  // Past expiry plus the grace: the row and its token are deleted.
+  await issue(other, new Date(NOW.getTime() + DAY + NATIVE_SIGNUP_RETENTION_GRACE_MS + 1));
+  assert.equal(await intent(id), null);
+  assert.deepEqual(await tokens(id), []);
+  // Fulfilled and parked intents are never removed by the grace rule.
+  await mapInOrder(["fulfilled", "parked"] as const, async (state) => {
+    const kept = hmac(state === "fulfilled" ? 6 : 7);
+    issued(await issue(kept));
+    await db.query("UPDATE egghead_NativeSignupIntent SET state = ? WHERE identityHmac = ?", [
+      state,
+      kept,
+    ]);
+    await issue(other, new Date(NOW.getTime() + 30 * DAY));
+    assert.equal((await intent(kept))?.state, state);
+  });
+});
+
+void test("suppression: an open intent and its token go at the next retention run, whatever the expiry", async () => {
+  const erased = hmac(8);
+  issued(await issue(erased));
+  const lifted = hmac(9);
+  issued(await issue(lifted));
+  await db.query(
+    "INSERT INTO egghead_ErasureSuppression (hmac, source, createdAt) VALUES (?, 'fixture', '2026-12-15 12:00:00'), (?, 'fixture', '2026-12-15 12:00:00')",
+    [erased, lifted],
+  );
+  await db.query(
+    "UPDATE egghead_ErasureSuppression SET liftedAt = '2026-12-15 12:00:01' WHERE hmac = ?",
+    [lifted],
+  );
+  // Not yet: nothing has run retention since the suppression row landed.
+  assert.notEqual(await intent(erased), null);
+  issued(await issue(hmac(10), new Date(NOW.getTime() + 1000)));
+  assert.equal(await intent(erased), null);
+  assert.deepEqual(await tokens(erased), []);
+  // A lifted suppression row is not an erasure.
+  assert.notEqual(await intent(lifted), null);
+  assert.equal((await tokens(lifted)).length, 1);
+});
+
+void test("concurrent starts for one identity serialise on the intent row: one intent, one token", async () => {
+  const id = hmac(11);
+  const links = await Promise.all(Array.from({ length: 6 }, () => issue(id)));
+  const values = links.map(issued);
+  assert.equal(new Set(values.map((value) => value.split(".")[0])).size, 1);
+  const live = await tokens(id);
+  assert.equal(live.length, 1);
+  assert.equal(
+    values.filter((value) => store.parseSignupLinkToken(value)?.secretHash === live[0]).length,
+    1,
+  );
+});
+
+void test("refusals are value-free and write nothing", async () => {
+  await assert.rejects(
+    store.issueSignupCheckoutLink(writer, {
+      identityHmac: "not-an-hmac",
+      emailNormalized: "x@example.invalid",
+      now: NOW,
+    }),
+    (error: unknown) =>
+      error instanceof store.NativeSignupStoreError &&
+      error.message === "Native signup store: invalid_input",
+  );
+  for (const value of ["", "x.y", `${"0".repeat(36)}.${"a".repeat(43)}`, 7, null])
+    assert.equal(store.parseSignupLinkToken(value), null);
+});
+
+void test("readiness: the reviewed probe says ready once 0002 is applied, and not ready without it", async () => {
+  assert.equal(await intentStoreReady(getMembershipSqlClient()), true);
+  const bare = `${schema}_bare`;
+  await admin.query(`CREATE DATABASE \`${bare}\``);
+  const bareUrl = new URL(server.href);
+  bareUrl.pathname = `/${bare}`;
+  const plain = await mysql.createConnection({ uri: bareUrl.href });
+  try {
+    // Same statement, on a schema without the table: not ready, never an error.
+    assert.equal(await intentStoreReady(plain), false);
+  } finally {
+    await plain.end();
+    await admin.query(`DROP DATABASE \`${bare}\``);
+  }
+});
+
+void test("routing reads run on the writer's guarded pool: every slice 1 statement is reviewed", async () => {
+  const previous = { ...process.env };
+  process.env["EGGHEAD_NATIVE_SIGNUP_ENABLED"] = "1";
+  process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] =
+    "synthetic-suppression-key-not-a-real-secret";
+  process.env["EGGHEAD_LEGACY_IDENTITY_HMAC_KEY"] = "a1".repeat(32);
+  try {
+    const readers = mysqlSignupRouteReaders(getMembershipSqlClient());
+    const route = (email: string) =>
+      resolveSignupRoute({ emailNormalized: email, now: Date.now() }, readers);
+    // No completed index load: the index is unavailable, so Rails.
+    assert.deepEqual(await route("fresh@example.invalid"), {
+      kind: "rails",
+      reason: "index_unavailable",
+    });
+    // A fresh completed load: the index lookup and both CB user reads run too.
+    const { legacyIdentityKey, legacyIdentityKeyFingerprint, legacyIdentityHmac } =
+      await import("../apps/web/src/signup/legacy-identity-hmac");
+    const key = await legacyIdentityKey(process.env);
+    await db.query(
+      "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, completedAt, keyFingerprint) VALUES ('lii-20261215T120000Z-00000000', ?, 1, ?, UTC_TIMESTAMP(3), ?, ?)",
+      [
+        "0".repeat(64),
+        Date.now() - 1000,
+        Date.now() - 500,
+        await legacyIdentityKeyFingerprint(key),
+      ],
+    );
+    assert.deepEqual(await route("fresh@example.invalid"), { kind: "cb_new" });
+    const linked = "linked@example.invalid";
+    await db.query(
+      "INSERT INTO egghead_LegacyIdentityIndex (emailHmac, railsUserId, hasLiveRailsSubscription, refreshedAt, sourceRunId, sourceRunSeq) SELECT ?, 4242, 0, 1, runId, seq FROM egghead_LegacyIdentityIndexRun",
+      [await legacyIdentityHmac(linked, key)],
+    );
+    assert.deepEqual(await route(linked), { kind: "cb_link", railsUserId: "4242" });
+    await db.query(
+      "INSERT INTO egghead_User (id, email, name) VALUES ('cb-user-1', ?, 'Synthetic')",
+      ["member@example.invalid"],
+    );
+    assert.deepEqual(await route("member@example.invalid"), { kind: "existing_cb_account" });
+    const erased = "erased@example.invalid";
+    await db.query("INSERT INTO egghead_ErasureSuppression (hmac, source) VALUES (?, 'fixture')", [
+      await signupIdentityHmac(erased),
+    ]);
+    assert.deepEqual(await route(erased), { kind: "rails", reason: "suppressed" });
+  } finally {
+    for (const name of [
+      "EGGHEAD_NATIVE_SIGNUP_ENABLED",
+      "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY",
+      "EGGHEAD_LEGACY_IDENTITY_HMAC_KEY",
+    ])
+      if (previous[name] === undefined) Reflect.deleteProperty(process.env, name);
+      else process.env[name] = previous[name];
+  }
+});

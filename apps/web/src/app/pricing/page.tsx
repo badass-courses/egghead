@@ -16,6 +16,8 @@ import { membershipWritesAllowed } from "../../subscriptions/write-policy";
 import { subscriptionCheckoutAtRequest } from "../../subscriptions/request-checkout";
 import { getActiveMembershipProducts, membershipPrices } from "../../subscriptions/catalog";
 import { SubscriptionOptions, type SubscriptionOption } from "./subscription-options";
+import { isNativeSignupEnabled } from "../../signup/signup-route";
+import { nativeSignupOffered } from "../../signup/native-signup-start";
 
 export const metadata = { title: "Membership pricing | egghead" };
 const subscriptionPanelClassName = "mx-auto grid w-full max-w-[44rem] gap-7";
@@ -101,11 +103,19 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
       }),
   );
   const requested = individual ? individualPlan(query["plan"]) : null;
+  const nativeSignup = nativeSignupOffered({
+    individual,
+    signedIn: Boolean(user),
+    enabled: isNativeSignupEnabled(process.env),
+  });
   // A Stripe subscription can be visible before delivery grants the seat.
   // An ambiguous history is never proof that it is safe to pay elsewhere.
+  // A native signup form error happened before any checkout or email.
+  const signupFormError =
+    nativeSignup && (query["error"] === "invalid-email" || query["error"] === "unconfirmed");
   const interrupted =
     query["cancelled"] !== undefined ||
-    query["error"] !== undefined ||
+    (query["error"] !== undefined && !signupFormError) ||
     query["resume"] !== undefined;
   const checkBilling =
     individual && (query["error"] === "billing-elsewhere" || (!user && interrupted));
@@ -120,17 +130,21 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
       teamSubscription.capacityReviewRequired,
   });
   const notice =
-    query["error"] === "missing-email"
-      ? "Your account needs a valid email address before checkout."
-      : query["error"] === "billing-elsewhere"
-        ? "You may already have an egghead subscription. Check your membership or contact support before paying again."
-        : query["error"] === "checkout-pending"
-          ? "Another checkout is still open or being processed. Try again shortly."
-          : query["cancelled"]
-            ? "Checkout cancelled. Choose a billing option to try again."
-            : query["error"]
-              ? "We couldn’t start checkout. Please refresh the page and try again."
-              : null;
+    query["error"] === "invalid-email"
+      ? "Enter a valid email address."
+      : query["error"] === "unconfirmed"
+        ? "Confirm your email address to continue."
+        : query["error"] === "missing-email"
+          ? "Your account needs a valid email address before checkout."
+          : query["error"] === "billing-elsewhere"
+            ? "You may already have an egghead subscription. Check your membership or contact support before paying again."
+            : query["error"] === "checkout-pending"
+              ? "Another checkout is still open or being processed. Try again shortly."
+              : query["cancelled"]
+                ? "Checkout cancelled. Choose a billing option to try again."
+                : query["error"]
+                  ? "We couldn’t start checkout. Please refresh the page and try again."
+                  : null;
 
   return (
     <section className={subscriptionPanelClassName}>
@@ -193,7 +207,9 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
           <SubscriptionOptions
             key={selection?.priceId ?? "default"}
             individual={individual}
-            allowClassic={!user && !interrupted}
+            // Native signup replaces the new-account handoff to egghead.io.
+            allowClassic={!user && !interrupted && !nativeSignup}
+            nativeSignup={nativeSignup}
             checkoutAvailable={checkoutAvailable}
             configured
             options={options}
