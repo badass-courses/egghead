@@ -1,4 +1,4 @@
-'use server'
+import 'server-only'
 
 import { PostAccess, PostAction, PostState, PostVisibility } from '@/lib/posts'
 

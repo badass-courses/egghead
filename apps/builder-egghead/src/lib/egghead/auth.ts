@@ -1,4 +1,4 @@
-'use server'
+import 'server-only'
 
 import { db } from '@/db'
 import { users } from '@/db/schema'
@@ -115,7 +115,7 @@ export async function getEggheadUserProfile(userId: string) {
  */
 export async function getEggheadUserByEmail(email: string) {
 	return await fetch(
-		`https://app.egghead.io/api/v1/users/${email}?by_email=true&support=true`,
+		`https://app.egghead.io/api/v1/users/${encodeURIComponent(email)}?by_email=true&support=true`,
 		{
 			headers: {
 				Authorization: `Bearer ${process.env.EGGHEAD_ADMIN_TOKEN}`,
