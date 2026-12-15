@@ -102,6 +102,31 @@ const reconcileAs = (snapshot: SubscriptionSnapshot) =>
     stripeCustomerId: customerFor(snapshot.stripeSubscriptionId),
   });
 
+/**
+ * The store above runs at NOW, and its rows carry dates near NOW (PERIOD_END is
+ * 2026-12-18). The app's team and subscription reads judge those dates against
+ * the process clock (`new Date()`, `Date.now()`), so on the real clock these
+ * fixtures expire. Run each read with Date pinned to NOW; timers keep running.
+ * Reads can overlap (Promise.all), so the pin is counted.
+ */
+let readsAtNow = 0;
+function readAtNow<A extends unknown[], R>(read: (...args: A) => Promise<R>) {
+  return async (...args: A): Promise<R> => {
+    if (readsAtNow++ === 0) mock.timers.enable({ apis: ["Date"], now: NOW });
+    try {
+      return await read(...args);
+    } finally {
+      if (--readsAtNow === 0) mock.timers.reset();
+    }
+  };
+}
+const subscriptionStatus = await import("../apps/web/src/subscriptions/status");
+const subscriptionTeam = await import("../apps/web/src/subscriptions/team");
+const getCurrentSubscriptionForUser = readAtNow(subscriptionStatus.getCurrentSubscriptionForUser);
+const getBillingSubscriptionForUser = readAtNow(subscriptionStatus.getBillingSubscriptionForUser);
+const getOwnedTeamSubscription = readAtNow(subscriptionTeam.getOwnedTeamSubscription);
+const getTeamInviteDetails = readAtNow(subscriptionTeam.getTeamInviteDetails);
+
 async function rows(sql: string, values: unknown[] = []) {
   const [result] = await pool.query(sql, values);
   return rowsSchema.parse(result);
@@ -436,8 +461,6 @@ await test("an unplanned reduction pauses team access until the owner picks who 
 });
 
 await test("a paused team's owner gets the paused pricing panel, and it clears once they choose", async () => {
-  const { getCurrentSubscriptionForUser } = await import("../apps/web/src/subscriptions/status");
-  const { getOwnedTeamSubscription } = await import("../apps/web/src/subscriptions/team");
   const { pricingPanel } = await import("../apps/web/src/subscriptions/pricing-state");
   const owner = `paused-owner-${RUN}`;
   await pool.query(`INSERT INTO egghead_User (id, email) VALUES (?, ?)`, [
@@ -471,7 +494,6 @@ await test("a paused team's owner gets the paused pricing panel, and it clears o
 });
 
 await test("invites to a paused or suspended team say paused, and to an ended one closed", async () => {
-  const { getTeamInviteDetails } = await import("../apps/web/src/subscriptions/team");
   const owner = `invite-owner-${RUN}`;
   await pool.query(`INSERT INTO egghead_User (id, email) VALUES (?, ?)`, [
     owner,
@@ -501,7 +523,6 @@ await test("invites to a paused or suspended team say paused, and to an ended on
 });
 
 await test("a legacy row's owner page reads every grant, so it agrees with the seat writer", async () => {
-  const { getOwnedTeamSubscription } = await import("../apps/web/src/subscriptions/team");
   const owner = `legacy-owner-${RUN}`;
   await pool.query(`INSERT INTO egghead_User (id, email) VALUES (?, ?)`, [
     owner,
@@ -706,8 +727,6 @@ await test("commands ask the seam with the row's Stripe identity before taking t
 });
 
 await test("read paths: NULL-expiry seats count, live billing wins, membership alone grants nothing", async () => {
-  const { getBillingSubscriptionForUser, getCurrentSubscriptionForUser } =
-    await import("../apps/web/src/subscriptions/status");
   // A seat grant without an expiry, for a user who is neither the Stripe customer
   // nor an organization member.
   const seat = await seed({ seats: 3, assigned: ["seat-owner"] });
@@ -754,7 +773,6 @@ await test("read paths: NULL-expiry seats count, live billing wins, membership a
 });
 
 await test("a teammate in the buyer's personal org benefits from the team only, and not while it is paused", async () => {
-  const { getCurrentSubscriptionForUser } = await import("../apps/web/src/subscriptions/status");
   const organizationId = `personal-leak-${RUN}`;
   const payer = `leak-payer-${RUN}`;
   const teammate = `leak-teammate-${RUN}`;
@@ -936,7 +954,6 @@ await test("an individual and a team subscription in one personal organization s
 });
 
 await test("a one-seat team stays a team and a removed member keeps no current subscription", async () => {
-  const { getCurrentSubscriptionForUser } = await import("../apps/web/src/subscriptions/status");
   const member = `team-member-${RUN}`;
   const bystander = `bystander-${RUN}`;
   const seeded = await seed({ seats: 2, assigned: [`team-owner-${RUN}`, member] });
@@ -1138,10 +1155,6 @@ function subscriptionScans(plans: ExplainedPlans) {
 }
 
 await test("query plans for the four read paths: the shipped join indexes remove every scan", async () => {
-  const { getBillingSubscriptionForUser, getCurrentSubscriptionForUser } =
-    await import("../apps/web/src/subscriptions/status");
-  const { getOwnedTeamSubscription, getTeamInviteDetails } =
-    await import("../apps/web/src/subscriptions/team");
   const owner = `plan-owner-${RUN}`;
   const member = `plan-member-${RUN}`;
   await pool.query(`INSERT INTO egghead_User (id, email) VALUES (?, ?), (?, ?)`, [
