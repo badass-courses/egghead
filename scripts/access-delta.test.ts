@@ -42,6 +42,7 @@ import {
   type ApplyCursor,
   type GateInputs,
 } from "../apps/web/src/access/rails-access-delta-plan";
+import type { AccessEntitlementRow } from "../apps/web/src/access/evaluate";
 import { findUserShadow } from "../apps/web/src/access/rails-access-shadow";
 import {
   CB_NATIVE_LINK_USER,
@@ -2603,9 +2604,37 @@ void describe(
       ]);
     }
 
-    /** The app's own runtime access read for one user, against the fixture. */
-    async function runtimeAccess(userId: string) {
-      return evaluate.evaluateContentAccessForUser({ userId, legacyRailsPlaylistId: 555 });
+    /**
+     * The app's own runtime access read for one user, against the fixture, on a
+     * database clock pinned to the suite's NOW_ISO. The read compares expiresAt
+     * with CURRENT_TIMESTAMP(3); on the server's real clock every fixture expiry
+     * is a date bomb (user 103's 2026-12-15 period end turned main red that day).
+     * This runs the app's SQL and verdict exactly as readAccessEntitlementsForUser
+     * and evaluateContentAccessForUser do; only the session clock differs.
+     */
+    async function runtimeAccess(userId: string, legacyRailsPlaylistId = 555) {
+      const connection = await docker.createEggheadMysqlConnection();
+      try {
+        await connection.query("SET TIMESTAMP = ?", [NOW_MS / 1000]);
+        const [clock] = await connection.query(
+          "SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS SIGNED) AS ms",
+        );
+        // Fail loudly if the server ignored the pin (some proxies drop SET TIMESTAMP).
+        assert.deepEqual(
+          Array.isArray(clock)
+            ? clock.map((row) => Number("ms" in row ? row["ms"] : Number.NaN))
+            : [],
+          [NOW_MS],
+          "the database clock is pinned to NOW_ISO",
+        );
+        const [rows] = await connection.execute<AccessEntitlementRow[]>(
+          evaluate.ACCESS_ENTITLEMENT_ROWS_SQL,
+          [userId, userId, userId],
+        );
+        return evaluate.evaluateAccessEntitlementRows(rows, { legacyRailsPlaylistId });
+      } finally {
+        await connection.end();
+      }
     }
 
     async function applyAll(
@@ -2920,7 +2949,7 @@ void describe(
         missingIdentityUsers: 0,
       });
 
-      // Runtime verdicts from the app's own read: evaluateContentAccessForUser.
+      // Runtime verdicts from the app's own read (its SQL and verdict) at NOW_ISO.
       // 120 gift, 121 managed subscription, 122 legacy subscription (backed pro).
       const granted = ["101", "103", "105", "106", "108", "114", "120", "121", "122"].map(ids.user);
       const verdicts = await Promise.all(
@@ -2944,10 +2973,7 @@ void describe(
         "granted:egghead_basic_legacy_access",
       );
       // The linked beta signup's playlist, checked with its own playlist id.
-      const linkedAccess = await evaluate.evaluateContentAccessForUser({
-        userId: CB_NATIVE_LINK_USER,
-        legacyRailsPlaylistId: 556,
-      });
+      const linkedAccess = await runtimeAccess(CB_NATIVE_LINK_USER, 556);
       assert.equal(linkedAccess.reason, "granted:egghead_playlist_access");
       const expired = await query(
         "SELECT deletedAt, JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.revokedReason')) AS why FROM egghead_Entitlement WHERE id = ?",
