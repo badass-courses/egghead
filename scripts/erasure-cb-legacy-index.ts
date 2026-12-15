@@ -5,6 +5,7 @@
 // Pure part only (no database access), so the planner can import it.
 import {
   legacyIdentityHmac,
+  legacyRailsIdMarker,
   normalizeLegacyIdentityEmail,
   type LegacyIdentityKey,
 } from "../apps/web/src/signup/legacy-identity-hmac";
@@ -14,6 +15,8 @@ import { boundRailsId } from "./erasure-cb-preaxiom";
 export const LEGACY_INDEX_TABLE = "egghead_LegacyIdentityIndex";
 export const LEGACY_INDEX_RUN_TABLE = "egghead_LegacyIdentityIndexRun";
 export const LEGACY_INDEX_LOCK_TABLE = "egghead_LegacyIdentityIndexLock";
+/** Erased-Rails-id markers: index-key digests, retained, fencing every loader batch. */
+export const LEGACY_INDEX_MARKER_TABLE = "egghead_LegacyIdentityErasure";
 /**
  * Key rotation purge, for the operator after a COMPLETE load under the new key:
  * deletes every row a run under another key wrote, and every row whose run is
@@ -21,6 +24,8 @@ export const LEGACY_INDEX_LOCK_TABLE = "egghead_LegacyIdentityIndexLock";
  * transaction after `SELECT id FROM egghead_LegacyIdentityIndexLock WHERE id = 1
  * FOR UPDATE`. The fingerprint is read from the table, so no value is handled.
  * Until it runs, every erasure pass refuses LEGACY_INDEX_KEY_MISMATCH.
+ * Markers are not purged: they are re-digested under the new key before the
+ * new-key load (loader --rotate-markers), so they never stop fencing.
  */
 export const LEGACY_INDEX_ROTATION_PURGE_SQL =
   "DELETE i FROM egghead_LegacyIdentityIndex AS i LEFT JOIN egghead_LegacyIdentityIndexRun AS r ON r.seq = i.sourceRunSeq WHERE r.seq IS NULL OR r.keyFingerprint <> (SELECT newest.keyFingerprint FROM (SELECT run.keyFingerprint FROM egghead_LegacyIdentityIndexRun AS run WHERE run.completedAt IS NOT NULL ORDER BY run.seq DESC LIMIT 1) AS newest)";
@@ -30,21 +35,31 @@ export const LEGACY_INDEX_IDENTITY_COLUMNS = new Set(["emailHmac", "railsUserId"
 
 /**
  * What the pass may do with the index, decided once per run by the custody check:
- * - absent: the table does not exist (production before the DDL). Nothing to erase.
- * - unkeyed: the table exists but held no rows when checked, and no index key was
- *   supplied. Every locked apply re-checks emptiness under the loader's lock.
- * - keyed: the index key is present and matches every run that wrote the stored rows.
+ * - absent: the tables do not exist (production before the DDL). Nothing to erase.
+ * - keyed: the index key is present and matches every stored key generation.
+ * Once the tables exist the key is always required, even with no index rows:
+ * every erasure writes markers, so an erasure before the first load still fences it.
  */
 export type LegacyIndexAccess =
   | { readonly kind: "absent" }
-  | { readonly kind: "unkeyed" }
   | { readonly kind: "keyed"; readonly key: LegacyIdentityKey; readonly fingerprint: string };
 
-/** The values that select one subject's index rows. Never written to a receipt. */
+/** The values that select one subject's index rows and markers. Never in a receipt. */
 export type LegacyIndexSubject = {
   readonly railsUserIds: readonly string[];
   readonly emailHmacs: readonly string[];
 };
+
+/** The subject's erased-Rails-id markers, one per Rails id, sorted. */
+export function legacyIndexMarkers(
+  access: LegacyIndexAccess,
+  subject: LegacyIndexSubject,
+): Promise<string[]> {
+  if (access.kind !== "keyed") return Promise.resolve([]);
+  return Promise.all(subject.railsUserIds.map((id) => legacyRailsIdMarker(id, access.key))).then(
+    (markers) => markers.toSorted(),
+  );
+}
 
 const RAILS_ID = /^[1-9][0-9]{0,19}$/;
 

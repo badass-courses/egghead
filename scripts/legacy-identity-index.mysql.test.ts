@@ -13,6 +13,7 @@ import {
   legacyIdentityHmac,
   legacyIdentityKey,
   legacyIdentityKeyFingerprint,
+  legacyRailsIdMarker,
 } from "../apps/web/src/signup/legacy-identity-hmac";
 import {
   LegacyIdentityStoreFailed,
@@ -28,6 +29,7 @@ import {
   exportFileSha256,
   parseLegacyIdentityExport,
   planLegacyIdentityLoad,
+  planMarkerRotation,
 } from "../apps/web/src/signup/legacy-identity-load";
 import {
   LEGACY_INDEX_MAX_AGE_MS,
@@ -103,8 +105,8 @@ before(async () => {
   await db.query(`CREATE DATABASE \`${schema}\``);
   await db.changeUser({ database: schema });
   const statements = migrationStatements();
-  // Three tables and the lock row seed.
-  assert.equal(statements.length, 4);
+  // Four tables and the lock row seed.
+  assert.equal(statements.length, 5);
   await mapInOrder(statements, (statement) => db.query(statement));
   await db.query(liveTable("egghead_User"));
   await db.query(liveTable("egghead_ErasureSuppression"));
@@ -398,6 +400,8 @@ void test("loader: dry-run counts, wrong targets refused, apply twice is idempot
       .parse(columns)
       .map((column) => `${column.tableName}.${column.name}`),
     [
+      "egghead_LegacyIdentityErasure.railsIdHmac",
+      "egghead_LegacyIdentityErasure.keyFingerprint",
       "egghead_LegacyIdentityIndex.emailHmac",
       "egghead_LegacyIdentityIndex.railsUserId",
       "egghead_LegacyIdentityIndex.hasLiveRailsSubscription",
@@ -899,6 +903,7 @@ async function raceBatchAgainstCompletion(
       hasLiveRailsSubscription: true,
       keyFingerprint: KEY_FINGERPRINT,
       suppressionHmac: tag === "8" ? "e".repeat(64) : "f".repeat(64),
+      railsIdMarker: tag === "8" ? "1".repeat(64) : "2".repeat(64),
     };
     let completion: Promise<void> | undefined;
     let completionSettled = false;
@@ -1011,6 +1016,171 @@ void test("erasure fence: a refresh never writes an address with an unlifted tom
     assert.deepEqual(await routeFor(PEOPLE.suppressed), { kind: "rails", reason: "suppressed" });
   } finally {
     await db.query("DELETE FROM egghead_ErasureSuppression WHERE hmac = ?", [late]);
+  }
+});
+
+const markerSchema = z.array(z.object({ railsIdHmac: z.string(), keyFingerprint: z.string() }));
+async function markers() {
+  const [rows] = await db.query(
+    "SELECT railsIdHmac, keyFingerprint FROM egghead_LegacyIdentityErasure ORDER BY railsIdHmac",
+  );
+  return markerSchema.parse(rows);
+}
+
+void test("erased Rails id markers: a refresh withholds a marked Rails id under any address, and refuses a foreign generation", async () => {
+  const key = await legacyIdentityKey(keys);
+  const erasedId = RAILS_IDS.linkable;
+  await db.query(
+    "INSERT INTO egghead_LegacyIdentityErasure (railsIdHmac, keyFingerprint) VALUES (?, ?)",
+    [await legacyRailsIdMarker(String(erasedId), key), KEY_FINGERPRINT],
+  );
+  try {
+    // Rails scrambled the erased user's address; the stale export still carries the id.
+    const stale = await planLegacyIdentityLoad(
+      parseLegacyIdentityExport(
+        exportLines().concat(
+          JSON.stringify({
+            railsUserId: erasedId,
+            email: "scrambled-91c2@deleted.example.test",
+            hasLiveRailsSubscription: false,
+          }) + "\n",
+        ),
+      ),
+      key,
+      SUPPRESSION_KEY,
+    );
+    const marked = stale.rows.filter((row) => row.railsUserId === String(erasedId)).length;
+    assert.ok(marked >= 2);
+    const writer = legacyIdentityIndexWriter(db);
+    await sleep(1100);
+    const result = await applyLegacyIdentityLoad(writer, stale, {
+      inputSha256: "8".repeat(64),
+      startedAt: Date.now(),
+      batchSize: 3,
+    });
+    assert.equal(result.erasedWithheld, marked);
+    const written = await indexRows();
+    const run = (await runs()).at(-1);
+    assert.ok(run);
+    assert.equal(
+      written.some((row) => row.sourceRunId === run.runId && row.railsUserId === String(erasedId)),
+      false,
+    );
+    // A marker of another key generation: every batch refuses until markers rotate.
+    await db.query(
+      "INSERT INTO egghead_LegacyIdentityErasure (railsIdHmac, keyFingerprint) VALUES (?, ?)",
+      ["e".repeat(64), "f".repeat(64)],
+    );
+    await sleep(1100);
+    await assert.rejects(
+      applyLegacyIdentityLoad(writer, stale, {
+        inputSha256: "7".repeat(64),
+        startedAt: Date.now(),
+        batchSize: 3,
+      }),
+      /index_marker_key_mismatch/,
+    );
+    const open = (await runs()).at(-1);
+    assert.ok(open);
+    abandonViaCli(open.runId);
+  } finally {
+    await db.query("DELETE FROM egghead_LegacyIdentityErasure");
+  }
+});
+
+void test("marker rotation: every marker is re-digested under the new key, or nothing changes", async () => {
+  const previous = await legacyIdentityKey(keys);
+  const next = await legacyIdentityKey({ EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: OTHER_INDEX_KEY });
+  const nextFingerprint = await legacyIdentityKeyFingerprint(next);
+  const erased = ["12", "4093"];
+  await db.query(
+    "INSERT INTO egghead_LegacyIdentityErasure (railsIdHmac, keyFingerprint) VALUES ?",
+    [
+      await Promise.all(
+        erased.map(async (id) => [await legacyRailsIdMarker(id, previous), KEY_FINGERPRINT]),
+      ),
+    ],
+  );
+  try {
+    const writer = legacyIdentityIndexWriter(db);
+    const stored = await writer.markersOf(KEY_FINGERPRINT);
+    assert.equal(stored.length, 2);
+    // A bound below an erased id cannot match every marker: refused, nothing written.
+    await assert.rejects(
+      planMarkerRotation({ previous, next, maxRailsUserId: 4000, stored }),
+      /marker_rotation_incomplete/,
+    );
+    // A plan that misses a stored marker is refused by the store too.
+    const full = await planMarkerRotation({ previous, next, maxRailsUserId: 5000, stored });
+    await assert.rejects(
+      writer.rotateMarkers({ ...full, pairs: full.pairs.slice(1) }),
+      /index_marker_rotation_incomplete/,
+    );
+    assert.deepEqual(
+      (await markers()).map((row) => row.keyFingerprint),
+      [KEY_FINGERPRINT, KEY_FINGERPRINT],
+    );
+    // Refused before any write: the same key twice, or no usable bound.
+    const refused = [
+      runLoader(["--rotate-markers", "--max-rails-user-id", "5000", "--confirm-target", target], {
+        ...loaderEnv,
+        EGGHEAD_LEGACY_IDENTITY_HMAC_KEY_PREVIOUS: LEGACY_KEY,
+      }),
+      runLoader(["--rotate-markers", "--max-rails-user-id", "0", "--confirm-target", target], {
+        ...loaderEnv,
+        EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: OTHER_INDEX_KEY,
+        EGGHEAD_LEGACY_IDENTITY_HMAC_KEY_PREVIOUS: LEGACY_KEY,
+      }),
+    ];
+    for (const run of refused) logs.push(run.stdout, run.stderr);
+    assert.deepEqual(
+      refused.map((run) => [
+        run.status,
+        /rotation_same_key|max_rails_user_id_invalid/.exec(run.stderr)?.[0],
+      ]),
+      [
+        [1, "rotation_same_key"],
+        [1, "max_rails_user_id_invalid"],
+      ],
+    );
+    // Through the operator CLI: approved, target-confirmed, counts only.
+    const rotated = runLoader(
+      ["--rotate-markers", "--max-rails-user-id", "5000", "--confirm-target", target],
+      {
+        ...loaderEnv,
+        EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: OTHER_INDEX_KEY,
+        EGGHEAD_LEGACY_IDENTITY_HMAC_KEY_PREVIOUS: LEGACY_KEY,
+      },
+    );
+    logs.push(rotated.stdout, rotated.stderr);
+    assert.equal(rotated.status, 0, rotated.stderr);
+    assert.deepEqual(JSON.parse(rotated.stdout), { mode: "rotate-markers", rotated: 2 });
+    const rotatedRows = await markers();
+    assert.deepEqual(
+      rotatedRows.map((row) => row.railsIdHmac),
+      (await Promise.all(erased.map((id) => legacyRailsIdMarker(id, next)))).toSorted(),
+    );
+    assert.ok(rotatedRows.every((row) => row.keyFingerprint === nextFingerprint));
+    // The previous key can no longer write: its batches see a foreign generation.
+    const stalePlan = await planLegacyIdentityLoad(
+      parseLegacyIdentityExport(exportLines()),
+      previous,
+      SUPPRESSION_KEY,
+    );
+    await sleep(1100);
+    await assert.rejects(
+      applyLegacyIdentityLoad(legacyIdentityIndexWriter(db), stalePlan, {
+        inputSha256: "6".repeat(64),
+        startedAt: Date.now(),
+        batchSize: 50,
+      }),
+      /index_marker_key_mismatch/,
+    );
+    const open = (await runs()).at(-1);
+    assert.ok(open);
+    abandonViaCli(open.runId);
+  } finally {
+    await db.query("DELETE FROM egghead_LegacyIdentityErasure");
   }
 });
 

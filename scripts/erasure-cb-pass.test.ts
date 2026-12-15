@@ -10,6 +10,10 @@ import { fixtureStatements } from "./fixtures/erasure-cb/schema";
 import { discover } from "./erasure-cb-reads";
 import { isSuppressionRead } from "./erasure-writer-schema-guard";
 import {
+  legacyIdentityKey,
+  legacyIdentityKeyFingerprint,
+} from "../apps/web/src/signup/legacy-identity-hmac";
+import {
   buildPlan as rawBuildPlan,
   mergePlans,
   keyed,
@@ -385,10 +389,16 @@ void test("legacy identity index migration: the index is mapped; an unmapped ide
     .split(";")
     .map((statement) => statement.trim())
     .filter(Boolean);
-  assert.equal(statements.length, 4);
+  assert.equal(statements.length, 5);
   await sequence(statements, async (statement) => {
     await db.query(statement);
   });
+  const indexKey = await legacyIdentityKey({ EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: "a1".repeat(32) });
+  const keyedAccess = {
+    kind: "keyed" as const,
+    key: indexKey,
+    fingerprint: await legacyIdentityKeyFingerprint(indexKey),
+  };
   try {
     const allColumns = await inventory(db);
     const mapped = await buildPlan({
@@ -397,7 +407,7 @@ void test("legacy identity index migration: the index is mapped; an unmapped ide
       key,
       asOf,
       stripe,
-      legacyIndex: { kind: "unkeyed" },
+      legacyIndex: keyedAccess,
     });
     // Mapped: the index's emailHmac and railsUserId, its run and its lock table add no blocker.
     assert.deepEqual(indexBlockers(mapped), []);
@@ -405,7 +415,7 @@ void test("legacy identity index migration: the index is mapped; an unmapped ide
       publicReceipt({ plan: mapped, key, source: "fixture-source", schema: sha(allColumns), asOf })
         .groups.delete >= 1,
     );
-    // The table exists but the pass was given no custody decision: every candidate holds.
+    // The table exists but the pass was given no keyed custody decision: every candidate holds.
     const undecided = await buildPlan({
       snapshot: await snapshot(db, allColumns),
       columns: allColumns,
@@ -432,24 +442,6 @@ void test("legacy identity index migration: the index is mapped; an unmapped ide
         }),
       /NOTHING_DELETABLE/,
     );
-    // Rows present with no key to select them: held, never skipped.
-    const withRows = await snapshot(db, allColumns);
-    withRows["egghead_LegacyIdentityIndex"] = [
-      { emailHmac: "a".repeat(64), railsUserId: "1", sourceRunSeq: "1" },
-    ];
-    assert.deepEqual(
-      indexBlockers(
-        await buildPlan({
-          snapshot: withRows,
-          columns: allColumns,
-          key,
-          asOf,
-          stripe,
-          legacyIndex: { kind: "unkeyed" },
-        }),
-      ),
-      ["LEGACY_INDEX_KEY_MISSING"],
-    );
     // The mapping is the index table's own: the same columns on a new table refuse.
     await db.query(
       "CREATE TABLE egghead_LegacyIdentityShadow (id VARCHAR(64) NOT NULL, emailHmac CHAR(64) NOT NULL, railsUserId BIGINT UNSIGNED NOT NULL, PRIMARY KEY (id))",
@@ -461,7 +453,7 @@ void test("legacy identity index migration: the index is mapped; an unmapped ide
       key,
       asOf,
       stripe,
-      legacyIndex: { kind: "unkeyed" },
+      legacyIndex: keyedAccess,
     });
     assert.deepEqual(indexBlockers(shadow).toSorted(), [
       "unmapped identity column: egghead_LegacyIdentityShadow.emailHmac",
@@ -477,7 +469,7 @@ void test("legacy identity index migration: the index is mapped; an unmapped ide
         key,
         asOf,
         stripe,
-        legacyIndex: { kind: "unkeyed" },
+        legacyIndex: keyedAccess,
       });
       assert.ok(session.blockers.includes("unmapped identity column: egghead_Session.emailHmac"));
     } finally {
@@ -518,6 +510,7 @@ void test("legacy identity index migration: the index is mapped; an unmapped ide
     await db.query("DROP TABLE egghead_LegacyIdentityIndex");
     await db.query("DROP TABLE egghead_LegacyIdentityIndexRun");
     await db.query("DROP TABLE egghead_LegacyIdentityIndexLock");
+    await db.query("DROP TABLE egghead_LegacyIdentityErasure");
   }
 });
 void test("session without creation date preserves rather than guessing", async () => {

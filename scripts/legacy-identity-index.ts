@@ -24,6 +24,7 @@ import {
 import {
   LegacyIdentityKeyRefused,
   legacyIdentityKey,
+  legacyIdentityKeyFingerprint,
 } from "../apps/web/src/signup/legacy-identity-hmac";
 import {
   LegacyIdentityStoreFailed,
@@ -35,6 +36,7 @@ import {
   LegacyIdentityLoadRefused,
   applyLegacyIdentityLoad,
   exportFileSha256,
+  planMarkerRotation,
   parseLegacyIdentityExport,
   planLegacyIdentityLoad,
 } from "../apps/web/src/signup/legacy-identity-load";
@@ -66,6 +68,8 @@ function cliArguments() {
         "expect-sha256": { type: "string" },
         "batch-size": { type: "string", default: "1000" },
         "abandon-run": { type: "string" },
+        "rotate-markers": { type: "boolean", default: false },
+        "max-rails-user-id": { type: "string" },
       },
     }).values;
   } catch {
@@ -131,9 +135,52 @@ async function abandon(values: CliArguments, runId: string) {
   }
 }
 
+/** The previous index key, read under the index key's own rules (format, and
+ * never the suppression key), from EGGHEAD_LEGACY_IDENTITY_HMAC_KEY_PREVIOUS.
+ */
+function previousKey() {
+  return legacyIdentityKey({
+    ...process.env,
+    EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: process.env["EGGHEAD_LEGACY_IDENTITY_HMAC_KEY_PREVIOUS"],
+  });
+}
+
+/** Key rotation, step one: re-digest every erased-Rails-id marker under the new
+ * key before anything is loaded under it. Approved and target-confirmed like
+ * apply. Output is counts only.
+ */
+async function rotate(values: CliArguments) {
+  if (values.file || values.apply || values["dry-run"] || values["abandon-run"] !== undefined)
+    throw new LegacyIdentityLoadRefused("mode_conflict");
+  const raw = values["max-rails-user-id"];
+  if (raw === undefined || !/^[1-9][0-9]{0,8}$/.test(raw))
+    throw new LegacyIdentityLoadRefused("max_rails_user_id_invalid");
+  const next = await legacyIdentityKey(process.env);
+  const previous = await previousKey();
+  const db = await openConfirmedTarget(values);
+  try {
+    const writer = legacyIdentityIndexWriter(db);
+    const previousFingerprint = await legacyIdentityKeyFingerprint(previous);
+    if (previousFingerprint === (await legacyIdentityKeyFingerprint(next)))
+      throw new LegacyIdentityLoadRefused("rotation_same_key");
+    const stored = await writer.markersOf(previousFingerprint);
+    const plan = await planMarkerRotation({
+      previous,
+      next,
+      maxRailsUserId: Number(raw),
+      stored,
+    });
+    const rotated = await writer.rotateMarkers(plan);
+    console.info(JSON.stringify({ mode: "rotate-markers", rotated }));
+  } finally {
+    await db.end();
+  }
+}
+
 async function main() {
   const values = cliArguments();
   const abandonRunId = values["abandon-run"];
+  if (values["rotate-markers"]) return rotate(values);
   if (abandonRunId !== undefined) return abandon(values, abandonRunId);
   if (!values.file) throw new LegacyIdentityLoadRefused("file_missing");
   if (values.apply && values["dry-run"]) throw new LegacyIdentityLoadRefused("mode_conflict");

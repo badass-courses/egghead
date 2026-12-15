@@ -474,6 +474,7 @@ async function storeCases(client: SqlQueryClient) {
             hasLiveRailsSubscription: false,
             keyFingerprint: KEY_FINGERPRINT,
             suppressionHmac: LEAK_HMAC,
+            railsIdMarker: LEAK_HMAC,
           },
         ],
         started,

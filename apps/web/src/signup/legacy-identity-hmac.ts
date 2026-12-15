@@ -116,6 +116,21 @@ async function hmacHex(key: LegacyIdentityKey, text: string) {
   return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+/** Label for erased-Rails-id markers. It has no "@", so a marker digest can
+ * never equal an email digest; the id follows the colon in decimal.
+ */
+export const LEGACY_IDENTITY_ERASURE_LABEL = "egghead-legacy-identity-erasure:rails-user-id:";
+
+/**
+ * Erasure marker for one Rails user id: HMAC-SHA256 under the index key of the
+ * fixed label plus the decimal id. Never the raw id. The CB erasure pass writes
+ * one per erased Rails id; every loader batch withholds rows whose id matches.
+ */
+export function legacyRailsIdMarker(railsUserId: string, key: LegacyIdentityKey): Promise<string> {
+  if (!/^[1-9][0-9]{0,19}$/.test(railsUserId)) throw new Error("invalid Rails user id");
+  return hmacHex(key, LEGACY_IDENTITY_ERASURE_LABEL + railsUserId);
+}
+
 /** Fixed fingerprint label. It has no "@", so it is never a normalised email
  * and its digest can never equal a row digest.
  */

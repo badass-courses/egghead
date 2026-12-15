@@ -13,8 +13,8 @@ import { discover, heldOwnSnapshot, targeted, type Discovery } from "./erasure-c
 import { inventory } from "./erasure-cb-store";
 import { refuse } from "./erasure-cb-evidence";
 import { sequence } from "./erasure-cb-sequence";
-import type { LegacyIndexAccess } from "./erasure-cb-legacy-index";
-import { legacyIndexRemaining } from "./erasure-cb-legacy-index-db";
+import { legacyIndexMarkers, type LegacyIndexAccess } from "./erasure-cb-legacy-index";
+import { legacyIndexMarkersPresent, legacyIndexRemaining } from "./erasure-cb-legacy-index-db";
 const row = z.record(z.string(), scalar),
   snapshot = z.record(z.string(), z.array(row));
 export const readbackSchema = z.object({
@@ -120,6 +120,18 @@ export async function finishReadback(input: {
         )) !== 0
       )
         refuse("LEGACY_INDEX_READBACK_FAILED");
+      if (candidate.legacyIndex) {
+        const markers = await legacyIndexMarkers(input.legacyIndex, candidate.legacyIndex);
+        if (
+          (await legacyIndexMarkersPresent(
+            input.getDb(),
+            input.legacyIndex,
+            markers,
+            deadlineAt,
+          )) !== markers.length
+        )
+          refuse("LEGACY_INDEX_MARKER_READBACK_FAILED");
+      }
     } catch (error) {
       if (!isReadBudgetError(error)) throw error;
       pending.add(candidate.id);

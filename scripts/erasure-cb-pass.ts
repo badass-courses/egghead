@@ -9,8 +9,17 @@ import { rediscoveryFindings } from "./erasure-cb-rediscovery";
 import { preAxiomCoverageBlockers } from "./erasure-cb-preaxiom";
 import { verifySentinelGuard } from "./erasure-cb-guard";
 import { readbackSchema, anchorsOnly, finishReadback } from "./erasure-cb-readback";
-import { legacyIndexSubject, type LegacyIndexSubject } from "./erasure-cb-legacy-index";
-import { legacyIndexAccess, legacyIndexRemaining } from "./erasure-cb-legacy-index-db";
+import {
+  legacyIndexMarkers,
+  legacyIndexSubject,
+  type LegacyIndexSubject,
+} from "./erasure-cb-legacy-index";
+import {
+  legacyIndexAccess,
+  legacyIndexMarkersPresent,
+  legacyIndexRemaining,
+  writeLegacyIndexMarkers,
+} from "./erasure-cb-legacy-index-db";
 import { parseArgs } from "node:util";
 import {
   creationExceptionsSchema,
@@ -1384,6 +1393,13 @@ export async function runCli(
             await mutateBatch(db, columns, batch, start + 15000);
           });
           await sequence(batches, (batch) => verifyBatch(db, columns, batch, start + 18000));
+          // Erased Rails ids, recorded under the loader lock the fence already holds.
+          await writeLegacyIndexMarkers(
+            db,
+            legacyIndex,
+            observed.legacyIndexMarkers ?? [],
+            start + 18000,
+          );
           if (monotonicNow() - start > 18000) refuse("TRANSACTION_READBACK_BUDGET_EXCEEDED");
           state = "commit-requested";
           const commitTimeout = deadlineTimeout(
@@ -1497,6 +1513,12 @@ export async function runCli(
           if (!indexSubject) refuse("LEGACY_INDEX_SUBJECT_MISSING");
           if ((await legacyIndexRemaining(db, legacyIndex, indexSubject, deadlineAt)) !== 0)
             refuse("LEGACY_INDEX_READBACK_FAILED");
+          const markers = await legacyIndexMarkers(legacyIndex, indexSubject);
+          if (
+            (await legacyIndexMarkersPresent(db, legacyIndex, markers, deadlineAt)) !==
+            markers.length
+          )
+            refuse("LEGACY_INDEX_MARKER_READBACK_FAILED");
         } catch (error) {
           if (!isReadBudgetError(error)) throw error;
           readbackPending.add(candidate.id);

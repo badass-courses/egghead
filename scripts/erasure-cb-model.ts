@@ -10,6 +10,7 @@ import { extractEmails } from "./erasure-cb-email";
 import {
   LEGACY_INDEX_IDENTITY_COLUMNS,
   LEGACY_INDEX_TABLE,
+  legacyIndexMarkers,
   legacyIndexRowMatches,
   legacyIndexSubject,
   type LegacyIndexAccess,
@@ -63,6 +64,8 @@ export type Candidate = {
   holdReason?: PreAxiomHold | "AUTHORITY_SOURCE_CONFLICT";
   blockers: string[];
   changes: Change[];
+  /** Erased-Rails-id markers to record (index-key digests); omitted when none. */
+  legacyIndexMarkers?: string[];
 };
 export type StripeEvidence = Map<
   string,
@@ -293,17 +296,13 @@ export async function buildPlan(input: {
       blockers.push(`unmapped identity column: ${column.table}.${column.column}`);
     }
   }
-  // Never skip the index silently: an unresolved custody decision, or rows with no key
-  // to select them, hold every candidate.
-  if (columns.some((column) => column.table === LEGACY_INDEX_TABLE)) {
-    if (!input.legacyIndex || input.legacyIndex.kind === "absent")
-      blockers.push("LEGACY_INDEX_ACCESS_UNRESOLVED");
-    else if (
-      input.legacyIndex.kind === "unkeyed" &&
-      (snapshot[LEGACY_INDEX_TABLE] ?? []).length > 0
-    )
-      blockers.push("LEGACY_INDEX_KEY_MISSING");
-  }
+  // Never skip the index silently: with the table present and no keyed custody
+  // decision, every candidate holds.
+  if (
+    columns.some((column) => column.table === LEGACY_INDEX_TABLE) &&
+    input.legacyIndex?.kind !== "keyed"
+  )
+    blockers.push("LEGACY_INDEX_ACCESS_UNRESOLVED");
   const tombstones = new Set<string>();
   for (const row of rows(snapshot, "ErasureSuppression")) {
     if (row["liftedAt"] !== null) continue;
@@ -373,7 +372,8 @@ export async function buildPlan(input: {
               rawEmails: match?.rawEmails ?? [],
               rail,
             });
-            return [id, subject] as const;
+            const markers = await legacyIndexMarkers(legacyIndex, subject);
+            return [id, { subject, markers }] as const;
           }),
         )
       : [],
@@ -508,7 +508,9 @@ export async function buildPlan(input: {
       ),
     );
     // The subject's index rows: by Rails id or by email HMAC under the index key.
-    const indexSubject = indexSubjects.get(id);
+    const indexSubject = indexSubjects.get(id)?.subject;
+    const indexMarkers = indexSubjects.get(id)?.markers ?? [];
+    if (indexMarkers.length) candidate.legacyIndexMarkers = indexMarkers;
     if (indexSubject) {
       selected.set(
         LEGACY_INDEX_TABLE,
@@ -1116,6 +1118,9 @@ export function publicReceipt(input: {
     paidChargesAfterErasure: new Set(
       plan.candidates.flatMap((candidate) => candidate.paidChargeIdsAfterErasure),
     ).size,
+    legacyIndexMarkers: plan.candidates
+      .filter((candidate) => candidate.group === "delete")
+      .reduce((sum, candidate) => sum + (candidate.legacyIndexMarkers?.length ?? 0), 0),
     liveSubscriptions: plan.candidates.reduce((sum, c) => sum + c.liveSubscriptions, 0),
     blockers: plan.blockers,
     tables,
@@ -1126,6 +1131,7 @@ export function publicReceipt(input: {
       liveSubscriptions: c.liveSubscriptions,
       paidChargesAfterErasure: c.paidChargesAfterErasure,
       blockers: [...new Set(c.blockers)].toSorted(),
+      legacyIndexMarkers: c.group === "delete" ? (c.legacyIndexMarkers?.length ?? 0) : 0,
       tables: Object.fromEntries(
         c.group === "delete"
           ? [...new Set(c.changes.map((change) => change.table))].toSorted().map((table) => [

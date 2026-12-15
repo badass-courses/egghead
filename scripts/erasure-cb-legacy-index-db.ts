@@ -12,6 +12,7 @@ import type { Column } from "./erasure-cb-model";
 import { refuse } from "./erasure-cb-evidence";
 import {
   LEGACY_INDEX_LOCK_TABLE,
+  LEGACY_INDEX_MARKER_TABLE,
   LEGACY_INDEX_RUN_TABLE,
   LEGACY_INDEX_TABLE,
   type LegacyIndexAccess,
@@ -22,25 +23,14 @@ import { deadlineTimeout, queryRows, type Db } from "./erasure-cb-store";
 const timeout = (deadlineAt: number | undefined) =>
   deadlineAt === undefined ? 5000 : deadlineTimeout(deadlineAt, "TRANSACTION_READ_BUDGET_EXCEEDED");
 
-async function hasRows(db: Db, deadlineAt?: number): Promise<boolean> {
-  return (
-    (
-      await queryRows(
-        db,
-        `SELECT 1 AS present FROM ${LEGACY_INDEX_TABLE} LIMIT 1`,
-        [],
-        timeout(deadlineAt),
-      )
-    ).length > 0
-  );
-}
-
 /**
  * Every run that wrote a stored row (rows keep the seq of the last run that
  * wrote them) must be known and keyed with this fingerprint. One stale row from
  * a rotated key would hide its subject from an HMAC delete, so a mixed or
  * unknown generation refuses rather than erasing by Rails id alone.
- * The newest completed run must match too, even when it wrote no rows.
+ * The newest completed run must match too, even when it wrote no rows, and
+ * so must every erased-Rails-id marker: a marker of another generation would
+ * silently stop fencing the loader.
  */
 async function assertGenerations(db: Db, fingerprint: string, deadlineAt?: number) {
   const generations = await queryRows(
@@ -60,12 +50,20 @@ async function assertGenerations(db: Db, fingerprint: string, deadlineAt?: numbe
     timeout(deadlineAt),
   );
   if (newest[0] && newest[0]["keyFingerprint"] !== fingerprint) refuse("LEGACY_INDEX_KEY_MISMATCH");
+  const foreignMarkers = await queryRows(
+    db,
+    `SELECT 1 AS present FROM ${LEGACY_INDEX_MARKER_TABLE} WHERE keyFingerprint <> ? LIMIT 1`,
+    [fingerprint],
+    timeout(deadlineAt),
+  );
+  if (foreignMarkers.length) refuse("LEGACY_INDEX_KEY_MISMATCH");
 }
 
 /**
  * Key custody, once per pass. The tables absent: nothing to do, no key needed.
- * Present but empty with no key: unkeyed (each apply transaction re-checks).
- * Rows present: the key must be supplied, valid, and match every row's run.
+ * Present: the key must be supplied and valid, and match every stored key
+ * generation (index rows, newest completed run, markers). Required even with no
+ * rows, because every erasure writes markers that fence later loads.
  */
 export async function legacyIndexAccess(
   db: Db,
@@ -76,12 +74,9 @@ export async function legacyIndexAccess(
   if (!tables.has(LEGACY_INDEX_TABLE)) return { kind: "absent" };
   if (!tables.has(LEGACY_INDEX_RUN_TABLE)) refuse("LEGACY_INDEX_RUN_TABLE_MISSING");
   if (!tables.has(LEGACY_INDEX_LOCK_TABLE)) refuse("LEGACY_INDEX_LOCK_TABLE_MISSING");
-  const present = await hasRows(db);
+  if (!tables.has(LEGACY_INDEX_MARKER_TABLE)) refuse("LEGACY_INDEX_MARKER_TABLE_MISSING");
   const supplied = env[LEGACY_IDENTITY_KEY_ENV];
-  if (supplied === undefined || supplied === "") {
-    if (present) refuse("LEGACY_INDEX_KEY_MISSING");
-    return { kind: "unkeyed" };
-  }
+  if (supplied === undefined || supplied === "") refuse("LEGACY_INDEX_KEY_MISSING");
   let key: LegacyIdentityKey;
   try {
     key = await legacyIdentityKey(env);
@@ -90,7 +85,7 @@ export async function legacyIndexAccess(
     throw error;
   }
   const fingerprint = await legacyIdentityKeyFingerprint(key);
-  if (present) await assertGenerations(db, fingerprint);
+  await assertGenerations(db, fingerprint);
   return { kind: "keyed", key, fingerprint };
 }
 
@@ -114,11 +109,52 @@ export async function fenceLegacyIndexWriter(
     timeout(deadlineAt),
   );
   if (locked.length !== 1) refuse("LEGACY_INDEX_LOCK_ROW_MISSING");
-  if (access.kind === "unkeyed") {
-    if (await hasRows(db, deadlineAt)) refuse("LEGACY_INDEX_KEY_MISSING");
-    return;
-  }
   await assertGenerations(db, access.fingerprint, deadlineAt);
+}
+
+const markerList = (markers: readonly string[]) => markers.map(() => "?").join(",");
+
+/** Markers present, of this key generation, among the given digests. */
+export async function legacyIndexMarkersPresent(
+  db: Db,
+  access: LegacyIndexAccess,
+  markers: readonly string[],
+  deadlineAt?: number,
+): Promise<number> {
+  if (access.kind === "absent" || !markers.length) return 0;
+  const rows = await queryRows(
+    db,
+    `SELECT COUNT(*) AS n FROM ${LEGACY_INDEX_MARKER_TABLE} WHERE keyFingerprint = ? AND railsIdHmac IN (${markerList(markers)})`,
+    [access.fingerprint, ...markers],
+    timeout(deadlineAt),
+  );
+  return Number(rows[0]?.["n"] ?? 0);
+}
+
+/**
+ * Inside the apply transaction, after the fence: record the subject's erased
+ * Rails ids. Idempotent (an id erased twice keeps one marker), then read back
+ * inside the transaction: every marker must be present before commit.
+ */
+export async function writeLegacyIndexMarkers(
+  db: Db,
+  access: LegacyIndexAccess,
+  markers: readonly string[],
+  deadlineAt?: number,
+): Promise<void> {
+  if (access.kind === "absent" || !markers.length) return;
+  await db.execute(
+    {
+      sql: `INSERT INTO ${LEGACY_INDEX_MARKER_TABLE} (railsIdHmac, keyFingerprint) VALUES ${markers.map(() => "(?, ?)").join(",")} ON DUPLICATE KEY UPDATE keyFingerprint = keyFingerprint`,
+      timeout:
+        deadlineAt === undefined
+          ? 5000
+          : deadlineTimeout(deadlineAt, "TRANSACTION_WRITE_BUDGET_EXCEEDED"),
+    },
+    markers.flatMap((marker) => [marker, access.fingerprint]),
+  );
+  if ((await legacyIndexMarkersPresent(db, access, markers, deadlineAt)) !== markers.length)
+    refuse("LEGACY_INDEX_MARKER_WRITE_FAILED");
 }
 
 /** Rows still selecting the subject, by Rails id or by index-key email HMAC. */

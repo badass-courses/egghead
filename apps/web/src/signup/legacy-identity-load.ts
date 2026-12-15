@@ -5,6 +5,7 @@ import { mapInOrder } from "../subscriptions/grants/in-order";
 import {
   legacyIdentityHmac,
   legacyIdentityKeyFingerprint,
+  legacyRailsIdMarker,
   normalizeLegacyIdentityEmail,
   type LegacyIdentityKey,
 } from "./legacy-identity-hmac";
@@ -102,20 +103,22 @@ export async function planLegacyIdentityLoad(
   // Bounded fan-out: one chunk of digests at a time, never 500k promises.
   const hashedChunks = await mapInOrder(chunks(records, HASH_CHUNK), (chunk) =>
     Promise.all(
-      chunk.map(async (record) =>
-        record.email === null || !normalizeLegacyIdentityEmail(record.email)
-          ? null
-          : {
-              emailHmac: await legacyIdentityHmac(record.email, key),
-              railsUserId: parseRailsUserId(record.railsUserId),
-              hasLiveRailsSubscription: record.hasLiveRailsSubscription,
-              keyFingerprint,
-              suppressionHmac: await suppressionHmac(
-                normalizeLegacyIdentityEmail(record.email),
-                suppressionKey,
-              ),
-            },
-      ),
+      chunk.map(async (record) => {
+        if (record.email === null || !normalizeLegacyIdentityEmail(record.email)) return null;
+        // The marker digests the parsed, canonical id: the erasure pass digests the same text.
+        const railsUserId = parseRailsUserId(record.railsUserId);
+        return {
+          emailHmac: await legacyIdentityHmac(record.email, key),
+          railsUserId,
+          railsIdMarker: await legacyRailsIdMarker(railsUserId, key),
+          hasLiveRailsSubscription: record.hasLiveRailsSubscription,
+          keyFingerprint,
+          suppressionHmac: await suppressionHmac(
+            normalizeLegacyIdentityEmail(record.email),
+            suppressionKey,
+          ),
+        };
+      }),
     ),
   );
   for (const row of hashedChunks.flat()) {
@@ -145,6 +148,64 @@ export async function planLegacyIdentityLoad(
       ambiguousHmacs: [...idsPerHmac.values()].filter((count) => count > 1).length,
       liveSubscriptionRows: rows.filter((row) => row.hasLiveRailsSubscription).length,
     },
+  };
+}
+
+/** Largest Rails id a marker rotation will enumerate: a typo cannot run for hours. */
+export const MAX_ROTATION_RAILS_USER_ID = 50_000_000;
+const ROTATION_CHUNK = 10_000;
+
+/**
+ * Re-digests erased-Rails-id markers for a key rotation. Markers are one-way, so
+ * the previous generation is recovered by digesting every Rails id from 1 to
+ * maxRailsUserId under the previous key; each match is digested under the next
+ * key. Refuses unless every stored marker was matched (raise the bound), so a
+ * rotation can never silently drop a fence. Ids stay in memory; only digest
+ * pairs leave this function.
+ */
+export async function planMarkerRotation(input: {
+  readonly previous: LegacyIdentityKey;
+  readonly next: LegacyIdentityKey;
+  readonly maxRailsUserId: number;
+  readonly stored: readonly string[];
+}): Promise<{
+  readonly previousFingerprint: string;
+  readonly nextFingerprint: string;
+  readonly pairs: readonly (readonly [string, string])[];
+}> {
+  const { maxRailsUserId } = input;
+  if (
+    !Number.isSafeInteger(maxRailsUserId) ||
+    maxRailsUserId < 1 ||
+    maxRailsUserId > MAX_ROTATION_RAILS_USER_ID
+  )
+    throw new LegacyIdentityLoadRefused("max_rails_user_id_invalid");
+  const stored = new Set(input.stored);
+  const starts = Array.from(
+    { length: Math.ceil(maxRailsUserId / ROTATION_CHUNK) },
+    (_, index) => index * ROTATION_CHUNK + 1,
+  );
+  const found = await mapInOrder(starts, async (first) => {
+    const last = Math.min(first + ROTATION_CHUNK - 1, maxRailsUserId);
+    const ids = Array.from({ length: last - first + 1 }, (_, offset) => String(first + offset));
+    const digests = await Promise.all(ids.map((id) => legacyRailsIdMarker(id, input.previous)));
+    return ids.filter((_, index) => stored.has(digests[index] ?? ""));
+  });
+  const ids = found.flat();
+  if (ids.length !== stored.size) throw new LegacyIdentityLoadRefused("marker_rotation_incomplete");
+  const pairs = await Promise.all(
+    ids.map(
+      async (id) =>
+        [
+          await legacyRailsIdMarker(id, input.previous),
+          await legacyRailsIdMarker(id, input.next),
+        ] as const,
+    ),
+  );
+  return {
+    previousFingerprint: await legacyIdentityKeyFingerprint(input.previous),
+    nextFingerprint: await legacyIdentityKeyFingerprint(input.next),
+    pairs,
   };
 }
 

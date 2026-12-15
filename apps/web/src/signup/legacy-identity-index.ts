@@ -69,6 +69,11 @@ export const LEGACY_IDENTITY_STORE_CODES = [
   "index_run_superseded",
   /** The run was started under a different index key: this writer can't extend it. */
   "index_key_mismatch",
+  /** An erased-Rails-id marker is of another key generation: rotate markers first. */
+  "index_marker_key_mismatch",
+  "index_marker_rotate_failed",
+  /** The re-digested markers are not exactly the stored old generation. */
+  "index_marker_rotation_incomplete",
 ] as const;
 export type LegacyIdentityStoreCode = (typeof LEGACY_IDENTITY_STORE_CODES)[number];
 
@@ -129,6 +134,10 @@ export type LegacyIdentityRow = LegacyIdentityHit & {
    * unlifted erasure tombstones, so a refresh never re-adds an erased address.
    */
   readonly suppressionHmac: string;
+  /** legacyRailsIdMarker of railsUserId under the index key. Never stored here:
+   * a batch withholds the row when the erasure pass has recorded this marker.
+   */
+  readonly railsIdMarker: string;
 };
 
 /** One batch's outcome: rows written, and rows withheld because their address is erased. */
@@ -168,6 +177,7 @@ const runStateRows = z.array(
 );
 const countRows = z.array(z.object({ n: z.union([z.number(), z.string()]) }));
 const tombstoneRows = z.array(z.object({ hmac: z.string() }));
+const markerRows = z.array(z.object({ railsIdHmac: z.string() }));
 const affected = z.object({ affectedRows: z.number() });
 const lockRows = z.array(z.object({ id: z.literal(1) })).length(1);
 
@@ -355,7 +365,11 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
         // Every row names the key that hashed it; each is checked against the run's.
         const rowFingerprints = new Set(rows.map((row) => fingerprint.parse(row.keyFingerprint)));
         for (const row of rows)
-          if (!EMAIL_HMAC.test(row.emailHmac) || !EMAIL_HMAC.test(row.suppressionHmac))
+          if (
+            !EMAIL_HMAC.test(row.emailHmac) ||
+            !EMAIL_HMAC.test(row.suppressionHmac) ||
+            !EMAIL_HMAC.test(row.railsIdMarker)
+          )
             throw new Error("invalid digest");
         return underLock(client, async () => {
           const state = await lockedRunState(client, run.runId);
@@ -370,8 +384,20 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
             [[...new Set(rows.map((row) => row.suppressionHmac))]],
           );
           const erased = new Set(tombstoneRows.parse(tombstones).map((row) => row.hmac));
+          // Erased Rails ids: markers the erasure pass recorded under this key.
+          const [foreign] = await client.query(
+            "SELECT COUNT(*) AS n FROM egghead_LegacyIdentityErasure WHERE keyFingerprint <> ? FOR SHARE",
+            [state.keyFingerprint],
+          );
+          if (Number(countRows.parse(foreign)[0]?.n ?? 0) > 0)
+            throw new StoreRefusal("index_marker_key_mismatch");
+          const [marked] = await client.query(
+            "SELECT railsIdHmac FROM egghead_LegacyIdentityErasure WHERE railsIdHmac IN (?) FOR SHARE",
+            [[...new Set(rows.map((row) => row.railsIdMarker))]],
+          );
+          const erasedIds = new Set(markerRows.parse(marked).map((row) => row.railsIdHmac));
           const values = rows
-            .filter((row) => !erased.has(row.suppressionHmac))
+            .filter((row) => !erased.has(row.suppressionHmac) && !erasedIds.has(row.railsIdMarker))
             .map((row) => [
               row.emailHmac,
               parseRailsUserId(row.railsUserId),
@@ -390,6 +416,64 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
           return counts;
         });
       }),
+    /** Every marker of one key generation, for a rotation to re-digest. Under the lock. */
+    markersOf: (keyFingerprint: string): Promise<readonly string[]> =>
+      sanitized("index_marker_rotate_failed", () =>
+        underLock(client, async () => {
+          const [rows] = await client.query(
+            "SELECT railsIdHmac FROM egghead_LegacyIdentityErasure WHERE keyFingerprint = ? ORDER BY railsIdHmac FOR SHARE",
+            [fingerprint.parse(keyFingerprint)],
+          );
+          return markerRows.parse(rows).map((row) => row.railsIdHmac);
+        }),
+      ),
+    /**
+     * Key rotation, one transaction under the lock: every stored marker must be
+     * of the previous generation and be exactly the re-digested set (else
+     * index_marker_rotation_incomplete, nothing written). Then the new
+     * generation is inserted and the previous one deleted: the fence never lapses.
+     */
+    rotateMarkers: (input: {
+      readonly previousFingerprint: string;
+      readonly nextFingerprint: string;
+      readonly pairs: readonly (readonly [previous: string, next: string])[];
+    }): Promise<number> =>
+      sanitized("index_marker_rotate_failed", () =>
+        underLock(client, async () => {
+          const previous = fingerprint.parse(input.previousFingerprint);
+          const next = fingerprint.parse(input.nextFingerprint);
+          if (previous === next) throw new Error("same key");
+          for (const [old, fresh] of input.pairs)
+            if (!EMAIL_HMAC.test(old) || !EMAIL_HMAC.test(fresh)) throw new Error("invalid digest");
+          const [stored] = await client.query(
+            "SELECT railsIdHmac, keyFingerprint FROM egghead_LegacyIdentityErasure FOR UPDATE",
+          );
+          const all = z
+            .array(z.object({ railsIdHmac: z.string(), keyFingerprint: z.string() }))
+            .parse(stored);
+          if (all.some((row) => row.keyFingerprint !== previous))
+            throw new StoreRefusal("index_marker_key_mismatch");
+          const wanted = new Set(input.pairs.map(([old]) => old));
+          if (
+            wanted.size !== input.pairs.length ||
+            wanted.size !== all.length ||
+            all.some((row) => !wanted.has(row.railsIdHmac))
+          )
+            throw new StoreRefusal("index_marker_rotation_incomplete");
+          if (!input.pairs.length) return 0;
+          await client.query(
+            "INSERT INTO egghead_LegacyIdentityErasure (railsIdHmac, keyFingerprint) VALUES ?",
+            [input.pairs.map(([, fresh]) => [fresh, next])],
+          );
+          const [removed] = await client.query(
+            "DELETE FROM egghead_LegacyIdentityErasure WHERE keyFingerprint = ?",
+            [previous],
+          );
+          if (affected.parse(removed).affectedRows !== input.pairs.length)
+            throw new Error("rotation count drift");
+          return input.pairs.length;
+        }),
+      ),
     countRun: (run: StartedRun): Promise<number> =>
       sanitized("index_count_failed", async () => {
         const [rows] = await client.query(

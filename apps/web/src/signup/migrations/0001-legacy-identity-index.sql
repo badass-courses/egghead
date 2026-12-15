@@ -22,8 +22,9 @@
 -- deploy request runs the Vitess schema check.
 -- ERASURE: the CB erasure pass deletes an erased subject's rows by railsUserId
 -- and by emailHmac under the index key (scripts/erasure-cb-legacy-index.ts).
--- Once rows exist, every erasure pass needs EGGHEAD_LEGACY_IDENTITY_HMAC_KEY
--- and refuses without it.
+-- Once these tables exist, every erasure pass needs
+-- EGGHEAD_LEGACY_IDENTITY_HMAC_KEY (even with no rows: it writes markers) and
+-- refuses without it.
 CREATE TABLE egghead_LegacyIdentityIndex (
   emailHmac CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   railsUserId BIGINT UNSIGNED NOT NULL,
@@ -78,3 +79,20 @@ CREATE TABLE egghead_LegacyIdentityIndexLock (
 ) ENGINE=InnoDB;
 
 INSERT INTO egghead_LegacyIdentityIndexLock (id) VALUES (1);
+
+-- ERASED RAILS ID MARKERS: one row per Rails user id the CB erasure pass has
+-- erased. railsIdHmac is HMAC-SHA256 under the INDEX key of the fixed label
+-- "egghead-legacy-identity-erasure:rails-user-id:" plus the decimal id: never
+-- the raw id, never an email digest. keyFingerprint names the key generation.
+-- The erasure pass inserts markers in its apply transaction under the loader
+-- lock; every loader batch, under the same lock, withholds rows whose Rails id
+-- has a marker, and refuses if any marker is of another key generation.
+-- Markers are retained (like egghead_ErasureSuppression), never deleted by
+-- erasure. A key rotation re-digests every marker under the new key first
+-- (loader --rotate-markers), proving each old marker was matched.
+CREATE TABLE egghead_LegacyIdentityErasure (
+  railsIdHmac CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  keyFingerprint CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  PRIMARY KEY (railsIdHmac),
+  KEY legacy_identity_erasure_key (keyFingerprint)
+) ENGINE=InnoDB;
