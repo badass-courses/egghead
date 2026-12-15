@@ -58,6 +58,7 @@ vi.mock("@/server/auth", () => ({ getServerAuthSession: mocks.session }));
 vi.mock("@/server/ability-for-request", () => ({ getUserAbilityForRequest: mocks.requestIdentity }));
 vi.mock("@/inngest/inngest.server", () => ({ inngest: { send: mocks.send } }));
 vi.mock("@/lib/posts-query", () => ({ getMinimalProductInfoWithoutUser: vi.fn() }));
+vi.mock("@/lib/posts/read", () => ({ getMinimalProductInfoWithoutUser: vi.fn() }));
 vi.mock("@/lib/typesense-query", () => ({ upsertPostToTypeSense: vi.fn() }));
 vi.mock("@/db", () => {
   const db = {
@@ -172,6 +173,8 @@ const email = base("email_1", "email", "owner", emailFields("Starts tomorrow", "
 const strangersEvent = base("event_3", "event", "someone-else", eventFields("Their workshop", "their-workshop~ghi"));
 const strangersEmail = base("email_2", "email", "someone-else", emailFields("Their reminder", "their-reminder~def"));
 const post = base("post_1", "post", "owner", { title: "A lesson", slug: "a-lesson~abc" });
+// The owner's uploaded video (the upload pipeline stamps the uploader).
+const video = base("video_1", "videoResource", "owner", {});
 
 const reminder = (eventId: string, emailId: string): Link => ({
   resourceOfId: eventId,
@@ -189,7 +192,7 @@ const anyWrite = () =>
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.rows.clear();
-  for (const row of [event, email, strangersEvent, strangersEmail, post]) mocks.rows.set(row.id, row);
+  for (const row of [event, email, strangersEvent, strangersEmail, post, video]) mocks.rows.set(row.id, row);
   mocks.links.length = 0;
   mocks.delete.mockResolvedValue({});
   mocks.update.mockResolvedValue({});

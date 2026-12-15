@@ -1,5 +1,9 @@
 import { inngest } from '@/inngest/inngest.server'
 import { getServerAuthSession } from '@/server/auth'
+import {
+	canUploadVideoUnder,
+	newUploadedVideoId,
+} from '@/server/video-parent-access'
 import { createUploadthing, type FileRouter } from 'uploadthing/next'
 import { z } from 'zod'
 
@@ -28,6 +32,15 @@ export const ourFileRouter = {
 						userId: session.user.id,
 					})
 					throw new Error('Unauthorized - Insufficient permissions')
+				}
+
+				// The upload handler replaces the parent's video, so the caller must
+				// be able to update the stored parent (sec-20261214-041).
+				if (
+					input?.parentResourceId &&
+					!(await canUploadVideoUnder(ability, input.parentResourceId))
+				) {
+					throw new Error('Unauthorized - cannot update the parent resource')
 				}
 
 				console.log('UploadThing middleware: User authorized', {
@@ -61,7 +74,9 @@ export const ourFileRouter = {
 					name: VIDEO_UPLOADED_EVENT,
 					data: {
 						originalMediaUrl: opts.file.url,
-						fileName: opts.file.name || 'untitled',
+						// The handler uses fileName as the new row's id: mint it here,
+						// never from the client's file name. The name stays as the title.
+						fileName: newUploadedVideoId(opts.file.name),
 						title: opts.file.name || 'untitled',
 						parentResourceId: opts.metadata.parentResourceId,
 						fileKey: opts.file.key,

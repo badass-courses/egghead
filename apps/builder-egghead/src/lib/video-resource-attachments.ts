@@ -8,6 +8,7 @@ import {
 } from '@/inngest/events/video-attachment'
 import { inngest } from '@/inngest/inngest.server'
 import { requireCanUpdateContent } from '@/server/require-content-update'
+import { requireAttachableVideo } from '@/server/video-parent-access'
 import { and, eq, sql } from 'drizzle-orm'
 
 /**
@@ -27,7 +28,9 @@ export async function attachVideoResourceToPost(
 	videoResourceId: string,
 ) {
 	// Outside the try: a refusal must reach the caller, not become `false`.
-	await requireCanUpdateContent(postId)
+	const { ability } = await requireCanUpdateContent(postId)
+	// The video must be the caller's to attach too (sec-20261214-041).
+	await requireAttachableVideo(ability, videoResourceId)
 
 	try {
 		// First, check if the post already has a video resource attached

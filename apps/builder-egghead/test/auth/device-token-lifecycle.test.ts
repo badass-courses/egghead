@@ -24,7 +24,7 @@ vi.mock("@/db", () => ({
   },
   courseBuilderAdapter: { getContentResource: vi.fn(), getVideoResource: vi.fn() },
 }));
-vi.mock("@/lib/posts-query", () => ({
+vi.mock("@/lib/posts/read", () => ({
   getPost: vi.fn(),
   getAllPostsForUser: vi.fn(),
 }));

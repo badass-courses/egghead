@@ -37,11 +37,6 @@ const config = {
 			},
 			{
 				protocol: 'https',
-				hostname: 'neatly-diverse-goldfish.ngrok-free.app',
-				port: '',
-			},
-			{
-				protocol: 'https',
 				hostname: 'res.cloudinary.com',
 				port: '',
 			},

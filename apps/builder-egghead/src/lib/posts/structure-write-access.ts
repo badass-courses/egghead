@@ -7,6 +7,7 @@ import { inArray } from 'drizzle-orm'
 
 import {
 	assertManagedStructureMoves,
+	assertManagedStructureRow,
 	StructureWriteError,
 	structureMoveIds,
 	type StructureMove,
@@ -39,4 +40,31 @@ export async function requireManagedStructureMoves(
 		moves,
 		rows.map((row) => ({ ...row, resources: null })),
 	)
+}
+
+/**
+ * Loads stored rows by id and refuses unless the signed-in caller can manage
+ * every one (missing or deleted rows refuse too). Returns the rows by id and
+ * the caller's user id. Used for playlist adds and removals, which touch a
+ * parent and an item like a move does.
+ * @example
+ * `const { rows } = await requireManagedStructureRows([parentId, itemId])`
+ */
+export async function requireManagedStructureRows(ids: readonly string[]) {
+	const { session, ability } = await getServerAuthSession()
+	const userId = session?.user?.id
+	if (!userId) {
+		throw new StructureWriteError('Unauthorized', 'FORBIDDEN')
+	}
+
+	const found = ids.length
+		? await db.query.contentResource.findMany({
+				where: inArray(contentResource.id, [...ids]),
+			})
+		: []
+	const rows = new Map(found.map((row) => [row.id, { ...row, resources: null }]))
+	for (const id of ids) {
+		assertManagedStructureRow(ability, rows.get(id))
+	}
+	return { rows, userId, ability }
 }

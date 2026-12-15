@@ -8,10 +8,11 @@ import {
 	requireCanManageResource,
 	requireContentEditor,
 } from '@/server/require-editor'
-import { and, eq, like } from 'drizzle-orm'
+import { requireAttachableVideo } from '@/server/video-parent-access'
+import { and, eq } from 'drizzle-orm'
+import { z } from 'zod'
 
 import { ContentResource } from '@coursebuilder/core/schemas'
-import { last } from '@coursebuilder/nodash'
 
 import { EGGHEAD_API_V1_BASE_URL, getEggheadToken } from '../egghead'
 import { updatePostInTypeSense } from '../typesense/post'
@@ -20,7 +21,10 @@ import {
 	PositionInputSchema,
 } from './position-input'
 import { getPost } from './read'
-import { requireManagedStructureMoves } from './structure-write-access'
+import {
+	requireManagedStructureMoves,
+	requireManagedStructureRows,
+} from './structure-write-access'
 
 // Simple CourseBuilderError implementation until properly imported
 class CourseBuilderError extends Error {
@@ -30,25 +34,53 @@ class CourseBuilderError extends Error {
 	}
 }
 
+const AddResourceInputSchema = z.object({
+	resource: z.object({ id: z.string().min(1) }),
+	parentResourceId: z.string().min(1),
+})
+
+const PlaylistItemInputSchema = z.object({
+	parentResourceId: z.string().min(1),
+	resourceId: z.string().min(1),
+	position: z.string().optional(),
+})
+
 /**
- * Adds an Egghead lesson to a specified playlist
- *
- * @param eggheadPlaylistId - The ID of the playlist to add the lesson to
- * @param eggheadLessonId - The ID of the lesson to add
- * @param position - Optional position for the lesson in the playlist
- * @returns The response from the Egghead API
- * @throws {EggheadApiError} If the API returns an error
- * @throws {Error} If the user is not authorized
+ * Parses a playlist add or removal, refuses unless the caller can manage both
+ * the playlist post and the item (the positions policy), and reads the egghead
+ * ids from the stored rows. The client never names egghead ids
+ * (sec-20261214-041).
  */
-export async function addEggheadLessonToPlaylist({
-	eggheadPlaylistId,
-	eggheadLessonId,
-	position,
-}: {
-	eggheadPlaylistId: string
-	eggheadLessonId: string
-	position?: string
-}) {
+async function requireManagedPlaylistItem(rawInput: unknown) {
+	const input = PlaylistItemInputSchema.safeParse(rawInput)
+	if (!input.success) {
+		throw new Error('Invalid playlist item')
+	}
+	const { parentResourceId, resourceId, position } = input.data
+	const { rows, userId } = await requireManagedStructureRows([
+		parentResourceId,
+		resourceId,
+	])
+	const eggheadPlaylistId = rows.get(parentResourceId)?.fields?.eggheadPlaylistId
+	const eggheadLessonId = rows.get(resourceId)?.fields?.eggheadLessonId
+	return {
+		userId,
+		position,
+		eggheadPlaylistId: eggheadPlaylistId ? Number(eggheadPlaylistId) : null,
+		eggheadLessonId: eggheadLessonId ? Number(eggheadLessonId) : null,
+	}
+}
+
+/**
+ * Adds a builder lesson to its course's Egghead playlist
+ *
+ * @param rawInput - { parentResourceId, resourceId, position? } builder row ids
+ * @returns The response from the Egghead API, or null when either row has no
+ * egghead id to sync
+ * @throws {EggheadApiError} If the API returns an error
+ * @throws {Error} If the user can't manage both rows
+ */
+export async function addEggheadLessonToPlaylist(rawInput: unknown) {
 	try {
 		const { session, ability } = await getServerAuthSession()
 
@@ -56,7 +88,13 @@ export async function addEggheadLessonToPlaylist({
 			throw new Error('Unauthorized')
 		}
 
-		const eggheadToken = await getEggheadToken(session.user.id)
+		const { userId, position, eggheadPlaylistId, eggheadLessonId } =
+			await requireManagedPlaylistItem(rawInput)
+		if (!eggheadPlaylistId || !eggheadLessonId) {
+			return null
+		}
+
+		const eggheadToken = await getEggheadToken(userId)
 
 		const response = await fetch(
 			`${process.env.EGGHEAD_API_V1_BASE_URL}/playlists/${eggheadPlaylistId}/items/add`,
@@ -117,6 +155,8 @@ export const removePostFromCoursePost = async ({
 	}
 
 	await requireCanManageResource(resourceOfId)
+	// The removed item must be manageable too, as for a move (sec-20261214-041).
+	await requireManagedStructureRows([resourceOfId, postId])
 
 	const result = await db
 		.delete(contentResourceResource)
@@ -138,8 +178,8 @@ export const removePostFromCoursePost = async ({
 			coursePost?.fields?.eggheadPlaylistId
 		) {
 			await removeEggheadLessonFromPlaylist({
-				eggheadLessonId: Number(post.fields.eggheadLessonId),
-				eggheadPlaylistId: Number(coursePost.fields.eggheadPlaylistId),
+				parentResourceId: resourceOfId,
+				resourceId: postId,
 			})
 		}
 	} catch (e) {
@@ -151,28 +191,28 @@ export const removePostFromCoursePost = async ({
 }
 
 /**
- * Removes a lesson from an Egghead playlist
+ * Removes a builder lesson from its course's Egghead playlist
  *
- * @param eggheadLessonId - The ID of the lesson to remove
- * @param eggheadPlaylistId - The ID of the playlist
- * @returns The response from the Egghead API
+ * @param rawInput - { parentResourceId, resourceId } builder row ids
+ * @returns The response from the Egghead API, or null when either row has no
+ * egghead id to sync
  * @throws {EggheadApiError} If the API returns an error
- * @throws {Error} If the user is not authorized
+ * @throws {Error} If the user can't manage both rows
  */
-export async function removeEggheadLessonFromPlaylist({
-	eggheadLessonId,
-	eggheadPlaylistId,
-}: {
-	eggheadLessonId: number
-	eggheadPlaylistId: number
-}) {
+export async function removeEggheadLessonFromPlaylist(rawInput: unknown) {
 	const { session, ability } = await getServerAuthSession()
 
 	if (!session?.user?.id || !ability.can('create', 'Content')) {
 		throw new Error('Unauthorized')
 	}
 
-	const eggheadToken = await getEggheadToken(session.user.id)
+	const { userId, eggheadPlaylistId, eggheadLessonId } =
+		await requireManagedPlaylistItem(rawInput)
+	if (!eggheadPlaylistId || !eggheadLessonId) {
+		return null
+	}
+
+	const eggheadToken = await getEggheadToken(userId)
 
 	try {
 		const response = await fetch(
@@ -213,16 +253,34 @@ export async function removeEggheadLessonFromPlaylist({
  * @returns The newly created resource relationship
  * @throws {Error} If the parent workshop is not found
  */
-export const addResourceToResource = async ({
-	resource,
-	parentResourceId,
-}: {
-	resource: ContentResource
+export const addResourceToResource = async (rawInput: {
+	resource: Pick<ContentResource, 'id'>
 	parentResourceId: string
 }) => {
 	await requireContentEditor()
+	// Only the ids are trusted; everything else is read from storage
+	// (sec-20261214-041).
+	const input = AddResourceInputSchema.safeParse(rawInput)
+	if (!input.success) {
+		throw new Error('Invalid resource link')
+	}
+	const { parentResourceId } = input.data
+	const childId = input.data.resource.id
+
+	await requireCanManageResource(parentResourceId)
+	// The child must be the caller's to place, like a move; a video must also be
+	// attachable, so nobody can pull another author's video under their post.
+	const { rows, ability } = await requireManagedStructureRows([
+		parentResourceId,
+		childId,
+	])
+	const child = rows.get(childId)
+	if (child?.type === 'videoResource') {
+		await requireAttachableVideo(ability, childId)
+	}
+
 	const parentResource = await db.query.contentResource.findFirst({
-		where: like(contentResource.id, `%${last(parentResourceId.split('-'))}%`),
+		where: eq(contentResource.id, parentResourceId),
 		with: {
 			resources: true,
 		},
@@ -232,26 +290,24 @@ export const addResourceToResource = async ({
 		throw new Error(`Workshop with id ${parentResourceId} not found`)
 	}
 
-	await requireCanManageResource(parentResource.id)
-
 	await db.insert(contentResourceResource).values({
 		resourceOfId: parentResource.id,
-		resourceId: resource.id,
+		resourceId: childId,
 		position: parentResource.resources.length,
 	})
 
 	const resourceResource = db.query.contentResourceResource.findFirst({
 		where: and(
 			eq(contentResourceResource.resourceOfId, parentResource.id),
-			eq(contentResourceResource.resourceId, resource.id),
+			eq(contentResourceResource.resourceId, childId),
 		),
 		with: {
 			resource: true,
 		},
 	})
 
-	if (resource.fields?.postType === 'lesson') {
-		await updatePostInTypeSense(String(resource.fields?.eggheadLessonId), {
+	if (child?.fields?.postType === 'lesson') {
+		await updatePostInTypeSense(String(child.fields?.eggheadLessonId), {
 			belongs_to_resource: parentResource.fields?.eggheadPlaylistId,
 			resources: [
 				{

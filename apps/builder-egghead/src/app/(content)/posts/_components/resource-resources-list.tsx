@@ -156,8 +156,8 @@ export function ResourceResourcesList({
 
 		if (resourceItem) {
 			await addEggheadLessonToPlaylist({
-				eggheadLessonId: resourceItem.resource.fields?.eggheadLessonId,
-				eggheadPlaylistId: resource.fields?.eggheadPlaylistId,
+				parentResourceId: resourceItem.resourceOfId,
+				resourceId: resourceItem.resourceId,
 			})
 		}
 	}

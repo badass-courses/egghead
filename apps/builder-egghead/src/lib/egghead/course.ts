@@ -3,7 +3,7 @@ import 'server-only'
 import { eggheadPgQuery } from '@/db/eggheadPostgres'
 import { EggheadApiError } from '@/errors/egghead-api-error'
 // Import these functions here to avoid circular dependencies
-import { getPost } from '@/lib/posts-query'
+import { getPost } from '@/lib/posts/read'
 import { getServerAuthSession } from '@/server/auth'
 import slugify from '@sindresorhus/slugify'
 

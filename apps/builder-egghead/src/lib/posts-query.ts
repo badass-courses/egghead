@@ -12,29 +12,9 @@ import {
 	updateResourcePosition,
 	updateResourcePositions,
 } from './posts/playlists'
-// Import the read operations from the new module
-import {
-	countAllMinimalPosts,
-	countAllMinimalPostsForUser,
-	getAllMinimalPosts,
-	getAllMinimalPostsForUser,
-	getAllPostIds,
-	getAllPosts,
-	getAllPostsForUser,
-	getCachedAllMinimalPosts,
-	getCachedAllMinimalPostsForUser,
-	getCachedAllPosts,
-	getCachedAllPostsForUser,
-	getCachedMinimalPosts,
-	getCachedMinimalPostsForUser,
-	getCachedPost,
-	getCoursesForPost,
-	getLatestLessonsForUser,
-	getMinimalProductInfoWithoutUser,
-	getPost,
-	getPostTags,
-	searchLessons,
-} from './posts/read'
+// The readers are server-only (./posts/read); only searchLessons, which the
+// lesson picker calls and which checks its caller, stays an action here.
+import { searchLessons } from './posts/read'
 // Import the write operations from the new module
 import {
 	addTagToPost,
@@ -50,24 +30,6 @@ import {
 export {
 	// Read operations
 	searchLessons,
-	getPost,
-	getCachedPost,
-	getAllPosts,
-	getCachedAllPosts,
-	getAllPostsForUser,
-	getCachedAllPostsForUser,
-	getAllMinimalPosts,
-	getAllMinimalPostsForUser,
-	getCachedAllMinimalPosts,
-	getCachedAllMinimalPostsForUser,
-	getCachedMinimalPosts,
-	getCachedMinimalPostsForUser,
-	getPostTags,
-	getCoursesForPost,
-	getAllPostIds,
-	getLatestLessonsForUser,
-	countAllMinimalPosts,
-	countAllMinimalPostsForUser,
 
 	// Write operations
 	createPost,
@@ -77,7 +39,6 @@ export {
 	setPrimaryTagToPost,
 	removeTagFromPost,
 	updatePostInstructor,
-	getMinimalProductInfoWithoutUser,
 
 	// Playlist operations
 	addEggheadLessonToPlaylist,

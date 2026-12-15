@@ -4,6 +4,22 @@ import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { isSafeSignInEmail } from "./sign-in-email-guard";
 
 type LegacyUser = Pick<AdapterUser, "id" | "email"> & { legacyRailsUserId: string | null };
+
+/**
+ * Rails role names (rolify, rendered as `roles` by `/api/v1/users/current`)
+ * that may create a builder account. Anyone else who signs in with egghead for
+ * the first time is refused: the builder is a staff and instructor tool, and
+ * without SSO any egghead.io learner could otherwise register.
+ */
+const ROLES_THAT_MAY_REGISTER = new Set(["instructor", "admin"]);
+
+/** A missing, malformed or role-less profile may not register. */
+export function mayRegisterBuilderUser(profile: unknown): boolean {
+  if (typeof profile !== "object" || profile === null) return false;
+  const roles: unknown = Reflect.get(profile, "roles");
+  if (!Array.isArray(roles)) return false;
+  return roles.some((role) => typeof role === "string" && ROLES_THAT_MAY_REGISTER.has(role));
+}
 type SignIn = NonNullable<NonNullable<NextAuthConfig["callbacks"]>["signIn"]>;
 
 /** First links need a stored Rails id AND exact Ruby-normalized email.
@@ -48,7 +64,9 @@ export function createEggheadSignIn(input: {
     const legacy = await input.findLegacyUser(railsId);
     const byEmail = await adapter.getUserByEmail(email);
     // A changed-email Rails-id match is NOT a new instructor. Support resolves it.
-    if (!byEmail) return legacy === null;
+    // A first sign-in with no builder user registers one: only Rails
+    // instructors and admins may (builder protection inventory F2).
+    if (!byEmail) return legacy === null && mayRegisterBuilderUser(profile);
     if (!legacy || legacy.id !== byEmail.id || legacy.legacyRailsUserId !== railsId) return false;
     if (
       normalizeSuppressionEmail(byEmail.email) !== email ||

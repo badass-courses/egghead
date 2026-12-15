@@ -14,7 +14,10 @@ type LegacyRow = Pick<AdapterUser, "id" | "email"> & { legacyRailsUserId: string
 let store = createMemoryAuthStore();
 let railsEmail = EMAIL;
 let railsProfileId: string | number = Number(RAILS_ID);
+// Rails rolify role names on /api/v1/users/current; undefined omits the field.
+let railsRoles: unknown = ["instructor"];
 let legacy: LegacyRow | null = null;
+const createUserEvent = vi.fn();
 const findLegacyUser = vi.fn<(railsId: string) => Promise<LegacyRow | null>>(async () => legacy);
 const transport = vi.fn<typeof fetch>(async (input) => {
   const url = input instanceof Request ? input.url : String(input);
@@ -25,7 +28,7 @@ const transport = vi.fn<typeof fetch>(async (input) => {
       id: railsProfileId,
       email: railsEmail,
       name: "Synthetic Instructor",
-      roles: ["instructor"],
+      ...(railsRoles === undefined ? {} : { roles: railsRoles }),
     });
   throw new Error("Unexpected synthetic OAuth transport");
 });
@@ -35,6 +38,7 @@ beforeEach(() => {
   store = createMemoryAuthStore();
   railsEmail = EMAIL;
   railsProfileId = Number(RAILS_ID);
+  railsRoles = ["instructor"];
   legacy = null;
   findLegacyUser.mockImplementation(async () => legacy);
   vi.stubGlobal("fetch", transport);
@@ -70,6 +74,7 @@ function attempt(
     profileId?: string;
     providerId?: string;
     provider?: string;
+    roles?: unknown;
   } = {},
 ) {
   return callback()({
@@ -82,6 +87,7 @@ function attempt(
     profile: {
       id: input.profileId ?? RAILS_ID,
       email: input.profileEmail === undefined ? EMAIL : input.profileEmail,
+      ...("roles" in input ? { roles: input.roles } : { roles: ["instructor"] }),
     },
   });
 }
@@ -236,6 +242,9 @@ async function prepareOauth() {
   const config: NextAuthConfig = {
     adapter: store.adapter,
     callbacks: { signIn: callback() },
+    // Production's createUser event sends Inngest `user/created` (role, Newsletter
+    // preference, signup email); this spy stands in for it.
+    events: { createUser: createUserEvent },
     providers: [
       {
         ...egghead({
@@ -405,4 +414,159 @@ describe("real Auth.js OAuth callback and account registration", () => {
       expect(await store.accountCount()).toBe(0);
     },
   );
+});
+
+/**
+ * Builder protection inventory F2: once Vercel SSO is off, any egghead.io
+ * account can reach sign-in. Only Rails instructors and admins may register a
+ * builder user; everyone else gets AccessDenied before any write or event.
+ */
+describe("only Rails instructors and admins may register a builder user", () => {
+  it.each([
+    ["a learner", ["user"]],
+    ["a pro member", ["pro", "account_owner"]],
+    ["no roles", []],
+    ["roles missing", undefined],
+    ["roles null", null],
+    ["roles as a string", "instructor"],
+    ["non-string roles", [8, { name: "instructor" }]],
+    ["a near-miss name", ["Instructor", "admins", " instructor"]],
+  ])("refuses a first sign-in from %s, with no adapter writes", async (_label, roles) => {
+    const createUser = vi.spyOn(store.adapter, "createUser");
+    const linkAccount = vi.spyOn(store.adapter, "linkAccount");
+    expect(await attempt({ roles })).toBe(false);
+    expect(createUser).not.toHaveBeenCalled();
+    expect(linkAccount).not.toHaveBeenCalled();
+    expect(await store.userCount()).toBe(0);
+    expect(await store.accountCount()).toBe(0);
+  });
+
+  it.each([[["instructor"]], [["admin"]], [["pro", "instructor"]], [["admin", "user"]]])(
+    "lets a new %j register",
+    async (roles) => {
+      expect(await attempt({ roles })).toBe(true);
+    },
+  );
+
+  it("leaves an existing provider-id account signing in whatever its roles", async () => {
+    const id = await seedLegacy();
+    await store.seedAccount(id, "egghead", RAILS_ID);
+    expect(await attempt({ roles: [] })).toBe(true);
+    expect(await attempt({ roles: undefined })).toBe(true);
+  });
+
+  it("leaves the proved Rails-id first link for a migrated user unchanged whatever its roles", async () => {
+    const id = await seedLegacy();
+    expect(await attempt({ roles: ["user"] })).toBe(true);
+    expect(await store.accountOwner("egghead", RAILS_ID)).toBe(id);
+    expect(await store.userCount()).toBe(1);
+  });
+
+  // F2 doesn't touch this branch: a builder row with no legacyRailsUserId
+  // (invite rows created before the invite flow stamped the Rails id) is
+  // refused by the Rails-id bridge, before and after F2. Stamped rows sign in;
+  // see "invited instructors once the invite flow stamps their Rails id".
+  it("still refuses an invite-created row with no Rails id, exactly as before F2", async () => {
+    await store.seedUser(EMAIL);
+    findLegacyUser.mockResolvedValue(null);
+    expect(await attempt({ roles: ["instructor"] })).toBe(false);
+    expect(await store.userCount()).toBe(1);
+    expect(await store.accountCount()).toBe(0);
+  });
+});
+
+describe("real Auth.js OAuth: who may register", () => {
+  it.each([
+    ["a learner", ["user"]],
+    ["no roles field", undefined],
+    ["a malformed roles field", "instructor"],
+  ])("gives %s AccessDenied, with no user, account or user-created event", async (_label, roles) => {
+    railsRoles = roles;
+    const flow = await prepareOauth();
+    const { response, signedIn, session } = await flow.finish();
+    expect(signedIn).toBe(false);
+    expect(session).toBe(null);
+    expect(new URL(response.headers.get("location") ?? "").searchParams.get("error")).toBe("AccessDenied");
+    expect(await store.userCount()).toBe(0);
+    expect(await store.accountCount()).toBe(0);
+    expect(createUserEvent).not.toHaveBeenCalled();
+  });
+
+  it.each([[["instructor"]], [["admin"]]])("registers a new %j and fires user-created once", async (roles) => {
+    railsRoles = roles;
+    expect(await oauth()).toBe(true);
+    expect(await store.userCount()).toBe(1);
+    expect(await store.accountCount()).toBe(1);
+    expect(createUserEvent).toHaveBeenCalledTimes(1);
+  });
+
+  it("still signs in an existing builder user who is only a learner on Rails", async () => {
+    const id = await seedLegacy();
+    await store.seedAccount(id, "egghead", RAILS_ID);
+    railsRoles = ["user"];
+    expect(await oauth()).toBe(true);
+    expect(createUserEvent).not.toHaveBeenCalled();
+  });
+});
+
+
+/**
+ * instructor-invite-completed creates the builder row, then stamps
+ * fields.legacyRailsUserId with the Rails id of the egghead user it resolved
+ * for the accepted email (test/content/invite-rails-identity.test.ts). The
+ * callback then proves that row exactly as it proves a migrated user.
+ */
+describe("invited instructors once the invite flow stamps their Rails id", () => {
+  const invitee = async (railsId: string | null) => {
+    const id = await store.seedUser(EMAIL);
+    legacy = railsId === null ? null : { id, email: EMAIL, legacyRailsUserId: railsId };
+    findLegacyUser.mockImplementation(async (requested) =>
+      legacy && legacy.legacyRailsUserId === requested ? legacy : null,
+    );
+    return id;
+  };
+
+  it("refuses an invitee row the flow never stamped (the bug this fixes)", async () => {
+    await invitee(null);
+    expect(await attempt()).toBe(false);
+    expect(await store.accountCount()).toBe(0);
+  });
+
+  it("signs in a stamped invitee and links the egghead account to that same row", async () => {
+    const id = await invitee(RAILS_ID);
+    expect(await attempt()).toBe(true);
+    expect(await store.accountOwner("egghead", RAILS_ID)).toBe(id);
+    expect(await store.userCount()).toBe(1);
+  });
+
+  it("refuses a stamped Rails id presented with a different email", async () => {
+    await invitee(RAILS_ID);
+    expect(
+      await attempt({ profileEmail: "someone.else@example.test", userEmail: "someone.else@example.test" }),
+    ).toBe(false);
+    expect(await store.accountCount()).toBe(0);
+    expect(await store.userCount()).toBe(1);
+  });
+
+  it("refuses the invitee's email presented with a different Rails id", async () => {
+    await invitee(RAILS_ID);
+    expect(await attempt({ profileId: "42000002", providerId: "42000002" })).toBe(false);
+    expect(await store.accountCount()).toBe(0);
+  });
+
+  it("signs a stamped invitee in through the real Auth.js OAuth callback", async () => {
+    const id = await invitee(RAILS_ID);
+    expect(await oauth()).toBe(true);
+    expect(await store.accountOwner("egghead", RAILS_ID)).toBe(id);
+    expect(await store.userCount()).toBe(1);
+    expect(await store.accountCount()).toBe(1);
+  });
+
+  it("refuses a stamped invitee through real OAuth when Rails now reports another email", async () => {
+    await invitee(RAILS_ID);
+    railsEmail = "someone.else@example.test";
+    expect(await oauth()).toBe(false);
+    expect(await store.userCount()).toBe(1);
+    expect(await store.accountCount()).toBe(0);
+  });
 });

@@ -4,12 +4,13 @@ import { getEggheadUserProfile } from "@/lib/egghead";
 import { NewPostSchema, PostActionSchema } from "@/lib/posts";
 import { ClientPostUpdateSchema, trustedPostUpdate } from "@/lib/posts/client-update";
 import { writeNewPostToDatabase } from "@/lib/posts-new-query";
-import { getAllPostsForUser, getPost } from "@/lib/posts-query";
+import { getAllPostsForUser, getPost } from "@/lib/posts/read";
 import {
   deletePostFromDatabase,
   writePostUpdateToDatabase,
 } from "@/lib/posts/write-internal";
 import { getUserAbilityForRequest } from "@/server/ability-for-request";
+import { canAttachVideo } from "@/server/video-parent-access";
 import { subject } from "@casl/ability";
 
 const corsHeaders = {
@@ -64,6 +65,12 @@ export async function POST(request: NextRequest) {
 
   if (!validatedData.success) {
     return NextResponse.json({ error: validatedData.error }, { status: 400, headers: corsHeaders });
+  }
+
+  // Same rule as createPost: only a video the caller may attach (sec-20261214-041).
+  const videoResourceId = validatedData.data.videoResourceId;
+  if (videoResourceId && !(await canAttachVideo(ability, videoResourceId))) {
+    return NextResponse.json({ error: "Forbidden" }, { status: 403, headers: corsHeaders });
   }
 
   const profile = await getEggheadUserProfile(user.id);
