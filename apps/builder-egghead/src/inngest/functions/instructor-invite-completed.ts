@@ -11,6 +11,11 @@ import {
 	createEggheadUser,
 	getEggheadUserByEmail,
 } from '@/lib/egghead'
+import {
+	railsUserIdForInvite,
+	unlinkedBuilderUser,
+	withLegacyRailsUserId,
+} from '@/lib/invites/invite-rails-identity'
 import { addRoleToUser } from '@/lib/users'
 import { eq } from 'drizzle-orm'
 import { NonRetriableError } from 'inngest'
@@ -102,9 +107,23 @@ export const instructorInviteCompleted = inngest.createFunction(
 			})
 		}
 
-		if (!eggheadUser && !eggheadUser.id) {
+		// The builder user above has no Rails id yet, so the egghead OAuth sign-in
+		// can't prove it is this person and refuses them. Stamp the Rails id of the
+		// egghead user just resolved for this exact email. A missing user, a
+		// non-canonical id or a different email stops here rather than linking
+		// someone else's identity.
+		const railsUserId = railsUserIdForInvite(eggheadUser, acceptedEmail)
+		if (!eggheadUser || !railsUserId) {
 			throw new NonRetriableError('Failed to find/create egghead user')
 		}
+
+		await step.run('link builder user to egghead user', async () => {
+			await db
+				.update(users)
+				.set({ fields: withLegacyRailsUserId(railsUserId) })
+				.where(unlinkedBuilderUser(id))
+			return { legacyRailsUserId: railsUserId }
+		})
 
 		const eggheadInstructorId = await step.run(
 			'create egghead instructor',
