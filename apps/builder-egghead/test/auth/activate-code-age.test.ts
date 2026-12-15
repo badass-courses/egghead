@@ -40,7 +40,18 @@ import { describeDeviceCodeTiming } from "../../src/lib/device-code-timing";
 const NOW = new Date("2026-12-15T18:00:00.000Z");
 const at = (minutes: number, seconds = 0) => new Date(NOW.getTime() + minutes * 60_000 + seconds * 1000);
 const editor = { user: { id: "u1", roles: [{ id: "c", name: "contributor" }] }, expires: "" };
-const open = (userCode = "happy-cat-42") => Activate({ searchParams: Promise.resolve({ user_code: userCode }) });
+const open = (userCode: string | string[] = "happy-cat-42") =>
+  Activate({ searchParams: Promise.resolve({ user_code: userCode }) });
+/** The URL a redirect went to; redirect() throws "redirect:<url>" in these tests. */
+const redirectedTo = async (page: Promise<unknown>) => {
+  const error = await page.then(
+    () => null,
+    (e: unknown) => e,
+  );
+  const message = error instanceof Error ? error.message : "";
+  expect(message.startsWith("redirect:")).toBe(true);
+  return new URL(message.slice("redirect:".length), "https://builder.test");
+};
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -95,6 +106,36 @@ describe("/activate confirm step", () => {
   ])("sends %s to the failure page before any confirm button", async (_label, row, message) => {
     m.findFirst.mockResolvedValue(row);
     await expect(open()).rejects.toThrow(`redirect:/activate/failure?message=${message}`);
+  });
+
+  it("encodes the code in the login callback, so a crafted code can't add a second callbackUrl", async () => {
+    m.session = null;
+    const crafted = "happy-cat-42&callbackUrl=https://evil.test/&message=x";
+    const login = await redirectedTo(open(crafted));
+    expect(login.pathname).toBe("/login");
+    expect(login.searchParams.getAll("callbackUrl")).toHaveLength(1);
+    expect(login.searchParams.getAll("message")).toEqual(["You must be logged in to activate your device."]);
+    const callback = new URL(login.searchParams.get("callbackUrl") ?? "", "https://builder.test");
+    expect(callback.origin).toBe("https://builder.test");
+    expect(callback.pathname).toBe("/activate");
+    expect(callback.searchParams.getAll("user_code")).toEqual([crafted]);
+    expect([...callback.searchParams.keys()]).toEqual(["user_code"]);
+  });
+
+  it("sends a plain code through login and back unchanged", async () => {
+    m.session = null;
+    const login = await redirectedTo(open("happy-cat-42"));
+    expect(login.searchParams.get("callbackUrl")).toBe("/activate?user_code=happy-cat-42");
+  });
+
+  it.each([
+    ["a repeated user_code", ["happy-cat-42", "evil-dog-7"]],
+    ["an empty user_code", ""],
+  ])("sends %s to the failure page without a lookup", async (_label, userCode) => {
+    const failure = await redirectedTo(open(userCode));
+    expect(failure.pathname).toBe("/activate/failure");
+    expect(failure.searchParams.get("message")).toBe("No verification found.");
+    expect(m.findFirst).not.toHaveBeenCalled();
   });
 
   it("still refuses a non-editor before looking the code up", async () => {

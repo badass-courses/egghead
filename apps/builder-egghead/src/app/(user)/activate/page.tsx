@@ -11,17 +11,25 @@ import { eq } from 'drizzle-orm'
 import Verify from './_components/verifiy'
 
 export default async function Activate(props: {
-	searchParams: Promise<{ user_code: string }>
+	searchParams: Promise<{ user_code?: string | string[] }>
 }) {
 	const searchParams = await props.searchParams
-	const { session } = await getServerAuthSession()
 	const userCode = searchParams.user_code
-	const unAuthedCallbackUrl = `/activate%3Fuser_code=${userCode}`
+	// A repeated user_code arrives as an array; only one plain code can be
+	// confirmed.
+	if (typeof userCode !== 'string' || !userCode) {
+		redirect('/activate/failure?message=No verification found.')
+	}
 
+	const { session } = await getServerAuthSession()
 	if (!session) {
-		redirect(
-			`/login?callbackUrl=${unAuthedCallbackUrl}&message=You must be logged in to activate your device.`,
-		)
+		// Encode the code inside the callback URL, and the callback URL inside
+		// the login URL, so a crafted code can't add its own query parameters.
+		const login = new URLSearchParams({
+			callbackUrl: `/activate?user_code=${encodeURIComponent(userCode)}`,
+			message: 'You must be logged in to activate your device.',
+		})
+		redirect(`/login?${login.toString()}`)
 	}
 
 	// Device tokens are for builder editors only.
@@ -34,11 +42,9 @@ export default async function Activate(props: {
 	// Show when this code was requested, so an editor can tell a code their own
 	// terminal just showed them from one someone else requested and sent them.
 	// A code that can't be confirmed goes straight to the failure page.
-	const grant = userCode
-		? await db.query.deviceVerifications.findFirst({
-				where: eq(deviceVerifications.userCode, userCode),
-			})
-		: undefined
+	const grant = await db.query.deviceVerifications.findFirst({
+		where: eq(deviceVerifications.userCode, userCode),
+	})
 	if (!grant) {
 		redirect('/activate/failure?message=No verification found.')
 	}

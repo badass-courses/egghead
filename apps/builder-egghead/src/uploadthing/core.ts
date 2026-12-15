@@ -81,7 +81,9 @@ export const ourFileRouter = {
 						parentResourceId: opts.metadata.parentResourceId,
 						fileKey: opts.file.key,
 					},
-					user: opts.metadata.user,
+					// The handler (@coursebuilder/video-processing video-uploaded) reads
+					// only user.id. Send just that: the session user carries the email.
+					user: { id: opts.metadata.userId },
 				})
 
 				console.log('Successfully sent event to Inngest')
