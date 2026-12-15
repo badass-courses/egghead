@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { getAbility, UserSchema, type User } from "@/ability";
+import { isEditorRole } from "./access-policy";
 import { activeRoles } from "./active-roles";
 
 type Assignment = {
@@ -39,17 +40,20 @@ export async function authenticateDevice(
     logDeviceAuthenticationFailure("lookup_failed");
     return null;
   }
+  // A token with no expiry (minted before expiries existed) counts as expired.
   if (
     !row?.verifiedBy ||
     row.revokedAt !== null ||
-    (row.expiresAt !== null && !(row.expiresAt.getTime() > now))
+    row.expiresAt === null ||
+    !(row.expiresAt.getTime() > now)
   )
     return null;
   const parsed = UserSchema.safeParse({
     ...row.verifiedBy,
     roles: activeRoles(row.verifiedBy.roles),
   });
-  if (!parsed.success || parsed.data.roles.length === 0) return null;
+  // Device tokens are for builder editors only, the same rule as the proxy.
+  if (!parsed.success || !isEditorRole(parsed.data.roles.map((role) => role.name))) return null;
   return {
     user: parsed.data,
     ability: getAbility({ user: parsed.data }),

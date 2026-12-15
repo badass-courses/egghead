@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 import { authenticateDevice, type DeviceIdentityRow } from "../../src/server/device-identity";
+import { getAbility } from "../../src/ability";
 import { contentActor } from "../../src/lib/content/actor";
 
 const { lookup } = vi.hoisted(() => ({ lookup: vi.fn() }));
@@ -86,27 +87,87 @@ describe("shared device identity", () => {
     expect(actor?.canManage({ ...post, createdById: "other" })).toBe(false);
     expect(actor?.canRead(post)).toBe(true);
   });
-  it("authenticates a live token without granting create or manage to a learner", async () => {
+  // Device tokens are for builder editors only, the proxy's rule
+  // (`isEditorRole`: admin or contributor). A live token whose user has any
+  // other active role is refused at authentication, before any route's ability.
+  it.each(["user", "learner", "owner", "reviewer"])(
+    "refuses a live, unexpired token whose user is only %s",
+    async (name) => {
+      const identity = await authenticateDevice(
+        "Bearer synthetic-token",
+        async () => ({
+          ...valid,
+          verifiedBy: {
+            id: "learner",
+            roles: [{ active: true, deletedAt: null, role: { ...role, name } }],
+          },
+        }),
+        now,
+      );
+      expect(identity).toBeNull();
+    },
+  );
+
+  it.each(["contributor", "admin"])("accepts a live token whose user is %s", async (name) => {
     const identity = await authenticateDevice(
       "Bearer synthetic-token",
       async () => ({
         ...valid,
-        verifiedBy: {
-          id: "learner",
-          roles: [{ active: true, deletedAt: null, role: { ...role, name: "learner" } }],
-        },
+        verifiedBy: { id: "author", roles: [{ active: true, deletedAt: null, role: { ...role, name } }] },
       }),
       now,
     );
-    expect(contentActor(identity, "test-agent")).toMatchObject({ canCreate: false });
+    expect(identity?.user.id).toBe("author");
+  });
+
+  it("refuses a token with no expiry (minted before expiries existed)", async () => {
     expect(
-      contentActor(identity, "test-agent")?.canManage({
-        id: "post",
-        type: "post",
-        createdById: "learner",
-        fields: { title: "Draft", slug: "draft", state: "draft", postType: "lesson" },
-      }),
-    ).toBe(false);
+      await authenticateDevice("Bearer synthetic-token", async () => ({ ...valid, expiresAt: null }), now),
+    ).toBeNull();
+  });
+
+  // The everyone-read rule (status in review/published) is gone. It matched no
+  // row: ContentResource has no `status`, state lives in `fields.state`. Even
+  // with an ability minted directly for a non-editor, nothing is readable.
+  it("gives a non-editor no read of any post, in review or published, and no list", () => {
+    const user = { id: "learner", roles: [{ ...role, name: "user" }] };
+    const learner = getAbility({ user });
+    const actor = contentActor({ user, ability: learner, tokenId: "t" }, "test-agent");
+    // Carries a top-level `status` too, so the deleted rule would have matched.
+    const postIn = (state: string) => {
+      const post = {
+        id: `post-${state}`,
+        type: "post" as const,
+        createdById: "someone-else",
+        createdAt: new Date(now - 60000),
+        status: state,
+        fields: { title: state, slug: state, state, postType: "lesson" },
+      };
+      return post;
+    };
+    expect(actor?.canList).toBe(false);
+    expect(actor?.canRead(postIn("review"))).toBe(false);
+    expect(actor?.canRead(postIn("published"))).toBe(false);
+    expect(learner.can("read", "Content")).toBe(false);
+  });
+
+  it("leaves editors reading through manage", () => {
+    const author = { id: "author", roles: [role] };
+    const boss = { id: "boss", roles: [{ ...role, name: "admin" }] };
+    const contributor = contentActor({ user: author, ability: getAbility({ user: author }), tokenId: "t" }, "a");
+    const admin = contentActor({ user: boss, ability: getAbility({ user: boss }), tokenId: "t" }, "a");
+    const own = {
+      id: "p",
+      type: "post" as const,
+      createdById: "author",
+      fields: { title: "Draft", slug: "draft", state: "draft", postType: "lesson" },
+    };
+    const other = { ...own, createdById: "someone-else" };
+    expect(contributor?.canList).toBe(true);
+    expect(contributor?.canRead(own)).toBe(true);
+    expect(contributor?.canRead(other)).toBe(false);
+    expect(admin?.canList).toBe(true);
+    expect(admin?.canRead(other)).toBe(true);
   });
   it.each([
     ["revoked", { ...valid, revokedAt: new Date() }],

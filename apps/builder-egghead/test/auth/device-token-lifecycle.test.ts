@@ -226,7 +226,10 @@ describe("device token lifecycle through the real handlers", () => {
     });
     await expectBearerDenied("expired");
   });
-  it("keeps legacy NULL expiry usable and revocable", async () => {
+  // Tokens minted before expiries existed (PR #74) used to live forever. A
+  // NULL expiry now counts as expired on every bearer route; the holder re-runs
+  // the device flow. Production had no such tokens when this changed.
+  it("refuses a legacy NULL-expiry token everywhere", async () => {
     tokens.set("legacy", {
       token: "legacy",
       userId: person.id,
@@ -235,9 +238,32 @@ describe("device token lifecycle through the real handlers", () => {
       expiresAt: null,
       revokedAt: null,
     });
-    expect((await userinfo(request("/oauth/userinfo", "legacy"))).status).toBe(200);
-    expect((await revoke(request("/oauth/revoke", "legacy", "POST"))).status).toBe(204);
     await expectBearerDenied("legacy");
+  });
+  // Device tokens are for builder editors only. A live, unexpired token whose
+  // user holds only the `user` role is refused on every bearer route.
+  it("refuses a live token whose user is not a builder editor, on every bearer route", async () => {
+    tokens.set("learner-token", {
+      token: "learner-token",
+      userId: "learner",
+      createdAt: new Date(),
+      scope: "",
+      expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+      revokedAt: null,
+    });
+    const [assignment] = person.roles;
+    if (!assignment) throw new Error("fixture person has no role");
+    const learner = {
+      ...person,
+      id: "learner",
+      roles: [{ ...assignment, role: { ...assignment.role, id: "user", name: "user" } }],
+    };
+    mocks.token.mockImplementation(async ({ where }: { where: SQL }) => {
+      const key = param(where);
+      const row = typeof key === "string" ? tokens.get(key) : undefined;
+      return row ? { ...row, verifiedBy: learner } : undefined;
+    });
+    await expectBearerDenied("learner-token");
   });
   it("junk bearer returns 401, not 500, before any resource operation", async () => {
     await expectBearerDenied("junk");

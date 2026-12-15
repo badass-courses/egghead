@@ -99,11 +99,11 @@ export function getAbilityRules(options: GetAbilityOptions = {}) {
 		can('read', 'User', { id: options.user.id })
 	}
 
-	can('read', 'Content', {
-		createdAt: { $lte: new Date() },
-		status: { $in: ['review', 'published'] },
-	})
-
+	// No read rule for everyone. The old one matched `status` in review or
+	// published, but ContentResource has no `status` (state lives in
+	// `fields.state`), so it matched no row; it only made the type-level
+	// `can('read', 'Content')` true for non-editor device tokens. Editors read
+	// through `manage`.
 	return rules
 }
 
