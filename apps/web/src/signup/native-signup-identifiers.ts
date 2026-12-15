@@ -1,0 +1,36 @@
+// Shared names for the native signup intent and its tokens. The CB erasure
+// pass imports these, so the writer and the eraser cannot drift.
+// No runtime or database dependency here.
+
+export const NATIVE_SIGNUP_INTENT_TABLE = "egghead_NativeSignupIntent";
+
+/** egghead_VerificationToken namespaces. Neither ever holds an email.
+ * - checkout: identifier `signup-checkout:<identityHmac>`, token = SHA-256 of
+ *   the link secret. One per identity; erasure reads it by primary key.
+ * - sign-in link: identifier `signup-link:<SHA-256 of the link secret>`,
+ *   token = the CB user id it signs in. Erasure finds it as a user reference.
+ */
+export const SIGNUP_CHECKOUT_TOKEN_NAMESPACE = "signup-checkout:";
+export const SIGNUP_LINK_TOKEN_NAMESPACE = "signup-link:";
+
+/** Unfulfilled intents are deleted this long after they expire. */
+export const NATIVE_SIGNUP_RETENTION_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** The checkout token identifier for one identity. Pure string building:
+ * the writer validates the HMAC before it stores one.
+ */
+export function signupCheckoutIdentifier(identityHmac: string): string {
+  return `${SIGNUP_CHECKOUT_TOKEN_NAMESPACE}${identityHmac}`;
+}
+
+/** A sign-in link row that signs in exactly this CB user. */
+export function isSignupLinkRowFor(
+  row: Readonly<Record<string, unknown>>,
+  userId: string,
+): boolean {
+  return (
+    typeof row["identifier"] === "string" &&
+    row["identifier"].startsWith(SIGNUP_LINK_TOKEN_NAMESPACE) &&
+    row["token"] === userId
+  );
+}

@@ -42,6 +42,11 @@ import {
   type LegacyIndexAccess,
 } from "./erasure-cb-legacy-index";
 import { fenceLegacyIndexWriter } from "./erasure-cb-legacy-index-db";
+import {
+  NATIVE_SIGNUP_INTENT_TABLE,
+  SIGNUP_LINK_TOKEN_NAMESPACE,
+  signupCheckoutIdentifier,
+} from "../apps/web/src/signup/native-signup-identifiers";
 
 export type Hit = {
   hmac: string;
@@ -195,6 +200,7 @@ function strings(value: Cell): string[] {
 }
 const mappedEmail = (table: string, column: string) =>
   (table === "egghead_User" && column === "email") ||
+  (table === NATIVE_SIGNUP_INTENT_TABLE && column === "email") ||
   (table === "egghead_Account" && ["email", "providerAccountId", "fields"].includes(column));
 export async function discover(
   db: Db,
@@ -535,6 +541,10 @@ export async function targeted(input: {
     await read(LEGACY_INDEX_TABLE, "railsUserId", [...subject.railsUserIds]);
     await read(LEGACY_INDEX_TABLE, "emailHmac", [...subject.emailHmacs]);
   }
+  // Native signup rows carry this subject's suppression HMAC, not a user id, until fulfilment.
+  // Sign-in link rows (token = user id) arrive through discovery's user-reference hits.
+  await read(NATIVE_SIGNUP_INTENT_TABLE, "identityHmac", [match.hmac]);
+  await read("egghead_VerificationToken", "identifier", [signupCheckoutIdentifier(match.hmac)]);
   const get = (table: string, column = "id") =>
     (data[`egghead_${table}`] ?? []).map((r) => r[column] ?? null);
   // Four edges: user -> customer -> charge -> purchase -> transfer/session.
@@ -648,6 +658,11 @@ export function findingsFor(discovery: Discovery) {
             userColumns.has(hit.column) ||
             ["fields", "payload", "metadata"].includes(hit.column) ||
             (hit.table === "egghead_User" && hit.column === "id") ||
+            // A native sign-in link stores the CB user id it signs in as its token.
+            (hit.table === "egghead_VerificationToken" &&
+              hit.column === "token" &&
+              typeof hit.key["identifier"] === "string" &&
+              hit.key["identifier"].startsWith(SIGNUP_LINK_TOKEN_NAMESPACE)) ||
             (moneyTables.some((name) => `egghead_${name}` === hit.table) &&
               [
                 "id",

@@ -80,6 +80,7 @@ import {
 } from "./erasure-cb-stripe";
 import { sequence } from "./erasure-cb-sequence";
 import { readCreationCensus } from "./erasure-cb-temporal";
+import { assertNativeSignupErased } from "./erasure-cb-native-signup";
 import {
   backupSchema,
   sourceProofSchema,
@@ -1535,6 +1536,7 @@ export async function runCli(
           await sequence(changeBatches(candidate.changes), (batch) =>
             verifyBatch(db, columns, batch, deadlineAt),
           );
+          await assertNativeSignupErased(db, columns, candidate, deadlineAt);
           const indexSubject = indexSubjects.get(candidate.id);
           if (!indexSubject) refuse("LEGACY_INDEX_SUBJECT_MISSING");
           if ((await legacyIndexRemaining(db, legacyIndex, indexSubject, deadlineAt)) !== 0)

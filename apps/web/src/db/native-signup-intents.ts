@@ -1,0 +1,52 @@
+import { sql } from "drizzle-orm";
+import { char, datetime, index, int, uniqueIndex, varchar } from "drizzle-orm/mysql-core";
+
+import { mysqlTable } from "./mysql-table";
+
+/** States a guest signup intent moves through. Only these strings are stored. */
+export const NATIVE_SIGNUP_INTENT_STATES = [
+  "started",
+  "session_open",
+  "fulfilled",
+  "parked",
+] as const;
+
+/**
+ * One row per guest buyer identity, from the signed-out start to paid
+ * fulfilment. The reviewed DDL is apps/web/src/signup/migrations/
+ * 0002-native-signup-intent.sql; this definition mirrors it for the
+ * membership writer and local schema pushes.
+ *
+ * `identityHmac` is the erasure suppression HMAC of the normalised email, the
+ * primary key and the per-identity lock. `email` is nulled once it is no
+ * longer needed (fulfilled, parked and resolved, or expired).
+ */
+export const nativeSignupIntents = mysqlTable(
+  "NativeSignupIntent",
+  {
+    identityHmac: char("identityHmac", { length: 64 }).notNull().primaryKey(),
+    intentId: char("intentId", { length: 36 }).notNull(),
+    email: varchar("email", { length: 255 }),
+    state: varchar("state", { length: 16, enum: NATIVE_SIGNUP_INTENT_STATES }).notNull(),
+    attempt: int("attempt", { unsigned: true }).notNull().default(0),
+    sessionId: varchar("sessionId", { length: 255 }),
+    sessionExpiresAt: datetime("sessionExpiresAt", { mode: "date", fsp: 3 }),
+    userId: varchar("userId", { length: 255 }),
+    expiresAt: datetime("expiresAt", { mode: "date", fsp: 3 }).notNull(),
+    createdAt: datetime("createdAt", { mode: "date", fsp: 3 })
+      .notNull()
+      .default(sql`CURRENT_TIMESTAMP(3)`),
+    updatedAt: datetime("updatedAt", { mode: "date", fsp: 3 })
+      .notNull()
+      .default(sql`CURRENT_TIMESTAMP(3)`),
+  },
+  (intent) => ({
+    intentIdKey: uniqueIndex("NativeSignupIntent_intentId_key").on(intent.intentId),
+    sessionIdIdx: index("NativeSignupIntent_sessionId_idx").on(intent.sessionId),
+    userIdIdx: index("NativeSignupIntent_userId_idx").on(intent.userId),
+    stateExpiresAtIdx: index("NativeSignupIntent_state_expiresAt_idx").on(
+      intent.state,
+      intent.expiresAt,
+    ),
+  }),
+);
