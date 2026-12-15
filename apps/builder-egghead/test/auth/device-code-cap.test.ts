@@ -139,6 +139,7 @@ import {
   DEVICE_CODE_PURGE_BATCH,
   clientAddress,
   clientBucket,
+  clientNetwork,
 } from "../../src/server/device-code-issuance";
 import { DEVICE_GRANT_TTL_SECONDS } from "../../src/server/device-token-policy";
 
@@ -356,6 +357,52 @@ describe("device code issuance", () => {
     expect(clientAddress(headers({ "x-real-ip": IP_A, "x-forwarded-for": IP_B }))).toBe(IP_A);
     expect(clientAddress(headers({ "x-forwarded-for": ` ${IP_B}, 10.0.0.1` }))).toBe(IP_B);
     expect(clientAddress(headers({}))).toBe("unknown");
+  });
+
+  it("counts IPv6 clients by their /64, IPv4-mapped as IPv4, IPv4 per address", () => {
+    // One /64, compressed and expanded, any host part.
+    const net = "2001:0db8:0000:0042::/64";
+    for (const address of [
+      "2001:db8:0:42::1",
+      "2001:db8:0:42:ffff:ffff:ffff:fffe",
+      "2001:0DB8:0000:0042:0000:0000:0000:0001",
+      "2001:db8:0:42:0:0:0:9",
+      "[2001:db8:0:42::7]",
+      "2001:db8:0:42::7%eth0",
+    ]) {
+      expect(clientNetwork(address)).toBe(net);
+    }
+    expect(clientNetwork("2001:db8:0:43::1")).toBe("2001:0db8:0000:0043::/64");
+    expect(clientNetwork("::1")).toBe("0000:0000:0000:0000::/64");
+    expect(clientNetwork("2001:db8::")).toBe("2001:0db8:0000:0000::/64");
+    // IPv4-mapped, dotted or hex tail, equals the IPv4 address.
+    expect(clientNetwork("::ffff:203.0.113.7")).toBe(IP_A);
+    expect(clientNetwork("::FFFF:cb00:7107")).toBe(IP_A);
+    expect(clientNetwork("0:0:0:0:0:ffff:203.0.113.7")).toBe(IP_A);
+    // IPv4 stays per address.
+    expect(clientNetwork(IP_A)).toBe(IP_A);
+    expect(clientNetwork("203.0.113.8")).toBe("203.0.113.8");
+    // Anything else is kept as given, so it still has one stable bucket.
+    for (const garbage of ["unknown", "not-an-ip", "", "2001:db8:::1", "999.1.1.1"]) {
+      expect(clientNetwork(garbage)).toBe(garbage);
+    }
+  });
+
+  it("buckets follow the network: one /64 shares a bucket, IPv4-mapped equals IPv4, garbage is stable", () => {
+    expect(bucketOf("2001:db8:0:42::1")).toBe(bucketOf("2001:0db8:0000:0042:abcd:0000:0000:0001"));
+    expect(bucketOf("2001:db8:0:42::1")).not.toBe(bucketOf("2001:db8:0:43::1"));
+    expect(bucketOf("::ffff:203.0.113.7")).toBe(bucketOf(IP_A));
+    expect(bucketOf(IP_A)).not.toBe(bucketOf("203.0.113.8"));
+    expect(bucketOf("garbage!")).toBe(bucketOf("garbage!"));
+    expect(bucketOf("garbage!")).toMatch(/^[0-9a-f]{16}$/);
+  });
+
+  it("one IPv6 host spreading over 200 addresses in its /64 still holds at most the cap", async () => {
+    const addresses = Array.from({ length: 200 }, (_, i) => `2001:db8:0:42::${(i + 1).toString(16)}`);
+    const responses = await Promise.all(addresses.map((ip) => POST(request(ip))));
+    expect(responses.filter((r) => r.status === 200).length).toBeLessThanOrEqual(DEVICE_CODE_PER_CLIENT_CAP);
+    expect(h.grants.length).toBeLessThanOrEqual(DEVICE_CODE_PER_CLIENT_CAP);
+    expect((await POST(request("2001:db8:0:43::1"))).status).toBe(200);
   });
 
   it("buckets are keyed: stable per address and secret, different across either", () => {

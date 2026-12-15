@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { isIP } from "node:net";
 import { db } from "@/db";
 import { deviceVerifications } from "@/db/schema";
 import { and, count, eq, gt, isNull, like, lte, sql } from "drizzle-orm";
@@ -56,16 +57,60 @@ export function clientAddress(headers: Headers): string {
   return first || "unknown";
 }
 
+/** The eight 16-bit groups of a valid IPv6 address, expanding `::` and an IPv4 tail. */
+function ipv6Groups(address: string): number[] {
+  const [head = "", tail] = address.split("::");
+  const words = (part: string) =>
+    part === ""
+      ? []
+      : part.split(":").flatMap((word) => {
+          if (!word.includes(".")) return [Number.parseInt(word, 16)];
+          // An embedded IPv4 tail (::ffff:192.0.2.1) is two groups.
+          const [a = 0, b = 0, c = 0, d = 0] = word.split(".").map(Number);
+          return [a * 256 + b, c * 256 + d];
+        });
+  const left = words(head);
+  const right = tail === undefined ? [] : words(tail);
+  return [...left, ...Array.from({ length: 8 - left.length - right.length }, () => 0), ...right];
+}
+
 /**
- * A 16-hex-character bucket for the client: HMAC of its address with the
- * server's auth secret, so the stored prefix can't be reversed by hashing
- * every IPv4 address. Null without the secret: a public fallback key would
- * make every bucket reversible, so the caller refuses instead.
+ * The network a client is counted by. One IPv6 host usually holds a whole
+ * /64, so per-address IPv6 buckets would let a single host spread across
+ * hundreds of buckets and reach the global ceiling. So:
+ * - IPv4 counts per address;
+ * - IPv4-mapped IPv6 (`::ffff:a.b.c.d`) counts as that IPv4 address;
+ * - other IPv6 counts by its /64 prefix, in one canonical form;
+ * - anything that isn't an IP (or is missing) counts as the raw string, so it
+ *   still gets one stable bucket.
+ */
+export function clientNetwork(address: string): string {
+  const bare = address.trim().replace(/^\[|\]$/g, "").replace(/%.*$/, "");
+  const version = isIP(bare);
+  if (version === 4) return bare;
+  if (version !== 6) return address;
+  const groups = ipv6Groups(bare.toLowerCase());
+  const [g0, g1, g2, g3, g4, g5, g6 = 0, g7 = 0] = groups;
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
+    return [g6 >> 8, g6 & 0xff, g7 >> 8, g7 & 0xff].join(".");
+  }
+  return `${groups.slice(0, 4).map((g) => g.toString(16).padStart(4, "0")).join(":")}::/64`;
+}
+
+/**
+ * A 16-hex-character bucket for the client: HMAC of its network (see
+ * `clientNetwork`) with the server's auth secret, so the stored prefix can't
+ * be reversed by hashing every IPv4 address. Null without the secret: a
+ * public fallback key would make every bucket reversible, so the caller
+ * refuses instead.
  */
 export function clientBucket(address: string): string | null {
   const key = process.env["NEXTAUTH_SECRET"];
   if (!key) return null;
-  return createHmac("sha256", key).update(`device-code-client:${address}`).digest("hex").slice(0, 16);
+  return createHmac("sha256", key)
+    .update(`device-code-client:${clientNetwork(address)}`)
+    .digest("hex")
+    .slice(0, 16);
 }
 
 /** The grant's device code: the client's bucket, a dot, then a random UUID. */
