@@ -7,6 +7,8 @@ import {
 	PRO_BANDS,
 	membershipCustomerMetadata,
 	hostedMembershipCheckout,
+	hostedSignupCheckout,
+	signupGuestCustomerMetadata,
 	proSeatCents,
 	type ProInterval,
 } from '@egghead/core/membership-offer'
@@ -525,4 +527,149 @@ it('keeps request and provider details out of failures', async () => {
 	expect(response.status).toBe(503)
 	expect(await response.text()).toBe('')
 	expect(JSON.stringify(vi.mocked(console.warn).mock.calls)).not.toContain(customer.email)
+})
+
+const intentId = '6a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d'
+const guestEmail = 'guest@example.invalid'
+const signup = {
+	action: 'signup-checkout',
+	signupIntentId: intentId,
+	attempt: 2,
+	email: guestEmail,
+	priceId: 'egghead-pro-annual',
+	stripePriceId: 'price_annual',
+	country: 'US',
+	priorSessionId: null,
+}
+const signupLive: Environment = { ...live, EGGHEAD_NATIVE_SIGNUP_ENABLED: '1' }
+const guest = {
+	id: 'cus_guest',
+	email: guestEmail,
+	livemode: true,
+	metadata: signupGuestCustomerMetadata(intentId),
+}
+function signupFixture() {
+	const f = fixture()
+	const params = hostedSignupCheckout({
+		signupIntentId: intentId,
+		productId: 'egghead-pro',
+		priceId: 'egghead-pro-annual',
+		country: 'US',
+		stripePriceId: 'price_annual',
+		customerId: guest.id,
+		origin: MEMBERSHIP_ORIGIN,
+	})
+	const session = {
+		...f.session,
+		id: 'cs_live_guest',
+		customer: guest.id,
+		client_reference_id: intentId,
+		metadata: params.metadata,
+	}
+	const listCustomers = vi.fn().mockResolvedValue({ has_more: false, data: [] })
+	f.createCustomer.mockResolvedValue(guest)
+	f.open.mockResolvedValue(session)
+	f.lookup.mockResolvedValue({ ...session, id: 'cs_live_prior' })
+	f.close.mockResolvedValue({ ...session, id: 'cs_live_prior', status: 'expired' })
+	return { ...f, params, signupSession: session, listCustomers, provider: f.provider }
+}
+async function withCustomers<T>(
+	f: ReturnType<typeof signupFixture>,
+	run: () => Promise<T>
+): Promise<T> {
+	const stripe = await f.provider()
+	Object.assign(stripe.customers, { list: f.listCustomers })
+	return run()
+}
+
+it('native signup checkout stays closed until its own switch is on', async () => {
+	const f = signupFixture()
+	expect((await f.send(signup)).status).toBe(503)
+	expect((await f.send(signup, { ...live, EGGHEAD_NATIVE_SIGNUP_ENABLED: 'true' })).status).toBe(503)
+	expect(
+		(await f.send(signup, { ...signupLive, EGGHEAD_MEMBERSHIP_SALES: undefined })).status
+	).toBe(503)
+	expect(f.open).not.toHaveBeenCalled()
+})
+it('native signup checkout refuses extra fields, user ids, erased addresses and bad references', async () => {
+	const f = signupFixture()
+	for (const input of [
+		{ ...signup, userId },
+		{ ...signup, quantity: 2 },
+		{ ...signup, signupIntentId: 'x' },
+		{ ...signup, attempt: 0 },
+		{ ...signup, email: 'erased@users.invalid' },
+		{ ...signup, priorSessionId: 'cs_test_x' },
+		{ ...signup, priceId: 'workshop' },
+	])
+		expect((await f.send(input, signupLive)).status).toBe(400)
+	expect(f.provider).not.toHaveBeenCalled()
+})
+it('native signup checkout creates one intent-bound guest customer and one server-priced seat', async () => {
+	const f = signupFixture()
+	await withCustomers(f, async () => {
+		const result = await f.send(signup, signupLive)
+		expect(result.status).toBe(200)
+		expect(await result.json()).toEqual({
+			status: 'opened',
+			id: f.signupSession.id,
+			url: f.signupSession.url,
+			expires_at: f.signupSession.expires_at,
+			livemode: true,
+		})
+	})
+	expect(f.createCustomer.mock.calls[0]).toEqual([
+		{ email: guestEmail, metadata: signupGuestCustomerMetadata(intentId) },
+		{ idempotencyKey: 'egghead-signup-customer:' + intentId },
+	])
+	expect(f.open.mock.calls[0]).toEqual([
+		f.params,
+		{ idempotencyKey: `egghead-signup-checkout:${intentId}:2` },
+	])
+	expect(f.params.metadata).not.toHaveProperty('userId')
+	expect(f.close).not.toHaveBeenCalled()
+})
+it("native signup checkout reuses only this intent's guest and refuses one that already holds a plan", async () => {
+	const f = signupFixture()
+	const other = { ...guest, id: 'cus_other', metadata: signupGuestCustomerMetadata('other') }
+	const member = { ...guest, id: 'cus_member', metadata: membershipCustomerMetadata(userId) }
+	f.listCustomers.mockResolvedValue({ has_more: false, data: [other, member, guest] })
+	await withCustomers(f, async () => {
+		expect((await f.send(signup, signupLive)).status).toBe(200)
+		expect(f.createCustomer).not.toHaveBeenCalled()
+		f.plans.mockResolvedValueOnce({ has_more: false, data: [{ ...f.plan, customer: guest.id }] })
+		expect((await f.send(signup, signupLive)).status).toBe(503)
+		f.listCustomers.mockResolvedValueOnce({ has_more: true, data: [] })
+		expect((await f.send(signup, signupLive)).status).toBe(503)
+		expect((await f.send({ ...signup, stripePriceId: 'price_other' }, signupLive)).status).toBe(
+			503
+		)
+	})
+	expect(f.open).toHaveBeenCalledOnce()
+})
+it("native signup checkout expires only its own unpaid earlier session and reports a completed one as paid", async () => {
+	const f = signupFixture()
+	const prior = { ...signup, priorSessionId: 'cs_live_prior' }
+	await withCustomers(f, async () => {
+		f.lookup.mockResolvedValueOnce({ ...f.signupSession, id: 'cs_live_prior', status: 'complete' })
+		expect(await (await f.send(prior, signupLive)).json()).toEqual({ status: 'paid' })
+		expect(f.open).not.toHaveBeenCalled()
+		for (const patch of [
+			{ metadata: { ...f.signupSession.metadata, signup_intent_id: 'other' } },
+			{ client_reference_id: userId },
+			{ payment_status: 'paid' },
+			{ livemode: false },
+		]) {
+			f.lookup.mockResolvedValueOnce({ ...f.signupSession, id: 'cs_live_prior', ...patch })
+			expect((await f.send(prior, signupLive)).status).toBe(503)
+		}
+		expect(f.close).not.toHaveBeenCalled()
+		expect((await f.send(prior, signupLive)).status).toBe(200)
+	})
+	expect(f.close.mock.calls[0]).toEqual([
+		'cs_live_prior',
+		{},
+		{ idempotencyKey: `egghead-signup-expire:${intentId}:2` },
+	])
+	expect(f.open).toHaveBeenCalledOnce()
 })

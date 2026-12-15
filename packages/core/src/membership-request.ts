@@ -36,7 +36,20 @@ export type MembershipRequest =
       attempt: string;
       sessionId: string;
     }
-  | { action: "portal"; userId: string; customerId: string; subscriptionId: string };
+  | { action: "portal"; userId: string; customerId: string; subscriptionId: string }
+  /** Native signup (CB signup slice 2): a guest with no CB user. The intent
+   * id is the only reference; the email names the guest customer only.
+   */
+  | {
+      action: "signup-checkout";
+      signupIntentId: string;
+      attempt: number;
+      email: string;
+      priceId: string;
+      country: string;
+      stripePriceId: string;
+      priorSessionId: string | null;
+    };
 
 type Path = typeof MEMBER_PATH | typeof SETUP_PATH;
 
