@@ -4,8 +4,10 @@ import type { OutboundEmail } from "../coursebuilder/email-delivery";
  * learns which; none says why it was chosen.
  */
 export type SignupStartEmailKind = "continue_checkout" | "sign_in" | "rails_checkout";
+/** Start emails plus the welcome sent once a native signup's seat is saved. */
+export type SignupEmailKind = SignupStartEmailKind | "welcome";
 
-const COPY: Record<SignupStartEmailKind, { subject: string; lead: string; action: string }> = {
+const COPY: Record<SignupEmailKind, { subject: string; lead: string; action: string }> = {
   continue_checkout: {
     subject: "Continue to your egghead membership",
     lead: "Use this link to continue to checkout for your egghead membership. It works once and expires in 24 hours.",
@@ -21,6 +23,11 @@ const COPY: Record<SignupStartEmailKind, { subject: string; lead: string; action
     lead: "Use this link to continue to checkout for your egghead membership.",
     action: "Continue to checkout",
   },
+  welcome: {
+    subject: "Welcome to egghead",
+    lead: "Your egghead membership is ready. Use this link to sign in. It works once and expires in 24 hours. After that, sign in from egghead.io with this email address.",
+    action: "Sign in to egghead",
+  },
 };
 
 const escapeHtml = (value: string) =>
@@ -31,8 +38,8 @@ const escapeHtml = (value: string) =>
     .replaceAll('"', "&quot;");
 
 /** Plain transactional mail: no tracking, marketing or lifecycle hooks. */
-export function signupStartEmail(input: {
-  readonly kind: SignupStartEmailKind;
+export function signupEmail(input: {
+  readonly kind: SignupEmailKind;
   readonly to: string;
   readonly from: string;
   readonly url: string;

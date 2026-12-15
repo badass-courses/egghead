@@ -1,0 +1,116 @@
+import { z } from "zod";
+import { isConstrainedAuthEnabled } from "../coursebuilder/login-only-canary";
+import { withLoginOnlyRequestPhase } from "../coursebuilder/login-only-deferred-work";
+import { getSiteUrl } from "../coursebuilder/stripe-provider";
+import { sendEmail } from "../coursebuilder/email-delivery";
+import { getAuthMysqlPool, type AuthSqlPool } from "../db/auth-database";
+import { AUTH_QUERY_FINGERPRINTS } from "../db/auth-query-fingerprints";
+import { getEnv } from "../env";
+import { issueSignInLink } from "./signin-link";
+import { signupEmail } from "./signup-emails";
+import type { OutboundEmail } from "../coursebuilder/email-delivery";
+
+/** Fixed lines: never an address, user id, token or cause. */
+export const SIGNUP_WELCOME_SKIPPED = "[signup] Native signup welcome skipped";
+export const SIGNUP_WELCOME_FAILURE = "[signup] Native signup welcome failed";
+
+export type WelcomeOutcome = "sent" | "skipped";
+
+export type NativeSignupWelcomeDeps = {
+  /** Sign-in links live in the auth facade, which only constrained auth opens. */
+  readonly authEnabled: () => boolean;
+  readonly userEmail: (userId: string) => Promise<string | null>;
+  readonly issueSignInLink: (input: {
+    readonly userId: string;
+    readonly now: Date;
+  }) => Promise<string>;
+  readonly send: (email: OutboundEmail) => Promise<void>;
+  readonly origin: () => string;
+  readonly from: () => string;
+  readonly now: () => Date;
+};
+
+/** Where the welcome click lands: the sign-in button, then home. No email in the URL. */
+export function welcomeSignInUrl(origin: string, secret: string) {
+  const url = new URL("/signin/link", origin);
+  url.searchParams.set("t", secret);
+  url.searchParams.set("next", "/");
+  return url.href;
+}
+
+/**
+ * After the seat is saved, send the new member one transactional sign-in
+ * link: token only, no marketing or lifecycle hooks. Outside constrained auth
+ * the facade cannot issue it, so log a fixed line and finish; the buyer can
+ * still sign in from the login page. A failure throws a value-free error so
+ * the durable step retries. Sending is the last call, so a retry can leave an
+ * unused link behind (it expires) but only resends after an ambiguous send.
+ */
+export async function sendNativeSignupWelcome(
+  userId: string,
+  deps: NativeSignupWelcomeDeps = runtimeNativeSignupWelcomeDeps(),
+): Promise<WelcomeOutcome> {
+  if (!deps.authEnabled()) {
+    console.info(SIGNUP_WELCOME_SKIPPED);
+    return "skipped";
+  }
+  try {
+    const email = await deps.userEmail(userId);
+    if (!email) {
+      console.info(SIGNUP_WELCOME_SKIPPED);
+      return "skipped";
+    }
+    const secret = await deps.issueSignInLink({ userId, now: deps.now() });
+    await deps.send(
+      signupEmail({
+        kind: "welcome",
+        to: email,
+        from: deps.from(),
+        url: welcomeSignInUrl(deps.origin(), secret),
+      }),
+    );
+    return "sent";
+  } catch {
+    console.error(SIGNUP_WELCOME_FAILURE);
+    throw new Error(SIGNUP_WELCOME_FAILURE);
+  }
+}
+
+/** The worker's welcome step: only a native signup's announced seat sends one. */
+export async function welcomeAnnouncedSignup(
+  rows: { readonly userId: string; readonly signup?: "native" | undefined },
+  run: (name: string, work: () => Promise<WelcomeOutcome>) => Promise<WelcomeOutcome>,
+  send: (userId: string) => Promise<WelcomeOutcome> = sendNativeSignupWelcome,
+): Promise<WelcomeOutcome | "not-native"> {
+  if (rows.signup !== "native") return "not-native";
+  return run("send native signup welcome", () => send(rows.userId));
+}
+
+const userRows = z.array(z.object({ id: z.string().min(1), email: z.string() }));
+
+/** The user's address through the facade's reviewed `userById` statement. */
+export async function userEmailById(
+  client: Pick<AuthSqlPool, "execute">,
+  userId: string,
+): Promise<string | null> {
+  const [rows] = await client.execute(AUTH_QUERY_FINGERPRINTS.userById, [userId]);
+  const users = userRows.parse(rows).filter((user) => user.id === userId);
+  return users.length === 1 ? (users[0]?.email ?? null) : null;
+}
+
+/** The facade's request pool, used only inside a request phase this call owns. */
+export function runtimeNativeSignupWelcomeDeps(): NativeSignupWelcomeDeps {
+  return {
+    authEnabled: isConstrainedAuthEnabled,
+    userEmail: (userId) =>
+      withLoginOnlyRequestPhase(() => userEmailById(getAuthMysqlPool("request"), userId)),
+    issueSignInLink: (input) =>
+      withLoginOnlyRequestPhase(() => issueSignInLink(getAuthMysqlPool("request"), input)),
+    send: async (email) => {
+      await sendEmail(email, { apiKey: getEnv("POSTMARK_API_KEY") });
+    },
+    origin: getSiteUrl,
+    from: () => getEnv("POSTMARK_FROM_EMAIL") ?? "egghead <no-reply@egghead.local>",
+    now: () => new Date(),
+  };
+}

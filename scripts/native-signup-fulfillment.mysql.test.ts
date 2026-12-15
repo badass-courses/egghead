@@ -259,6 +259,7 @@ void test("fresh buyer: one user, personal org, guest customer and subscription;
   const result = await fulfil(buyer);
   const [user] = await usersFor(buyer.email);
   assert.equal(result.userId, user?.["id"]);
+  assert.equal(result.signup, "native");
   assert.equal(user?.["legacyRailsUserId"], null);
   assert.equal((await subscriptionsFor(result.userId)).length, 1);
   const [customer] = await rows(

@@ -13,7 +13,7 @@ import {
   type SignupStartPlan,
   type SignupStartPlanDeps,
 } from "./native-signup-start";
-import { signupStartEmail } from "./signup-emails";
+import { signupEmail } from "./signup-emails";
 
 /** Every accepted start lands here, whatever its route. */
 export const SIGNUP_CHECK_EMAIL_PATH = "/pricing/check-email";
@@ -41,7 +41,7 @@ export type SignupStartSend = (plan: SignupStartPlan, to: string) => Promise<voi
 /** Postmark through the shared delivery path, which re-checks suppression. */
 export const sendSignupStartEmail: SignupStartSend = async (plan, to) => {
   await sendEmail(
-    signupStartEmail({
+    signupEmail({
       kind: plan.kind,
       to,
       from: getEnv("POSTMARK_FROM_EMAIL") ?? "egghead <no-reply@egghead.local>",

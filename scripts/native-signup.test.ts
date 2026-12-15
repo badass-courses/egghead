@@ -12,7 +12,7 @@ import {
   acceptSignupStart,
   deferSignupStart,
 } from "../apps/web/src/signup/native-signup-defer";
-import { signupStartEmail } from "../apps/web/src/signup/signup-emails";
+import { signupEmail } from "../apps/web/src/signup/signup-emails";
 import type { RailsRouteReason, SignupRoute } from "../apps/web/src/signup/signup-route";
 import { parseRailsUserId } from "../apps/web/src/signup/legacy-identity-index";
 import { classicPricing } from "../apps/web/src/subscriptions/individual-pricing";
@@ -219,7 +219,7 @@ void test("neutral response: the request path reads no route, mints nothing and 
 void test("emails: one plain transactional message per kind, the link escaped, no reason given", () => {
   const url = `${ORIGIN}/signup/checkout?t=a&plan=annual`;
   for (const kind of ["continue_checkout", "sign_in", "rails_checkout"] as const) {
-    const email = signupStartEmail({ kind, to: EMAIL, from: "egghead <x@egghead.example>", url });
+    const email = signupEmail({ kind, to: EMAIL, from: "egghead <x@egghead.example>", url });
     assert.equal(email.to, EMAIL);
     assert.ok(email.text.includes(url));
     assert.ok(email.html.includes("t=a&amp;plan=annual"));

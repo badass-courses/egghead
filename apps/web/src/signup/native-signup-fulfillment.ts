@@ -396,7 +396,8 @@ export async function fulfillNativeSignupCheckout(
         .update(nativeSignupIntents)
         .set({ state: "fulfilled", userId, email: null, sessionId: signed.id, updatedAt: now })
         .where(eq(nativeSignupIntents.identityHmac, identityHmac));
-      return rows;
+      // The worker sends the welcome sign-in link once this seat is announced.
+      return { ...rows, signup: "native" as const };
     });
   } catch (error) {
     if (error instanceof SignupPark) return recordPark(deps, guest.intentId, signed.id, error);

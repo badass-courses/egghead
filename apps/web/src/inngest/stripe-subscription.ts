@@ -39,6 +39,7 @@ import {
   fulfillNativeSignupCheckout,
   isNativeSignupCheckout,
 } from "../signup/native-signup-fulfillment";
+import { welcomeAnnouncedSignup } from "../signup/native-signup-welcome";
 import {
   alertOnRetriesExhausted,
   captureDataError,
@@ -76,7 +77,12 @@ function waitForDeletionRecord(
   });
 }
 
-const checkoutRows = z.object({ subscriptionId: z.string(), userId: z.string() });
+const checkoutRows = z.object({
+  subscriptionId: z.string(),
+  userId: z.string(),
+  /** Set only by native signup fulfilment: the new member gets a welcome link. */
+  signup: z.literal("native").optional(),
+});
 const checkoutResult = z.discriminatedUnion("ok", [
   z.object({ ok: z.literal(true), value: checkoutRows }),
   z.object({ ok: z.literal(false), code: z.enum(SUBSCRIPTION_DATA_ERROR_CODES) }),
@@ -374,6 +380,9 @@ export async function runCheckoutCreation(
       await step.run("record checkout announcement", () =>
         claimCheckoutReceipt("announcement", sessionId, "sent"),
       );
+      // Once per session: a replayed webhook finds the announcement receipt
+      // above and never reaches this step again.
+      await welcomeAnnouncedSignup(rows, (name, work) => step.run(name, work));
       return "announced";
     },
     loadSnapshot: (stripeSubscriptionId, snapshotEvent) =>
