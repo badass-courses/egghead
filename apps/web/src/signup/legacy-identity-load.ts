@@ -92,6 +92,8 @@ export async function planLegacyIdentityLoad(
   key: LegacyIdentityKey,
 ): Promise<LegacyIdentityLoadPlan> {
   const byPair = new Map<string, LegacyIdentityRow>();
+  // Every row carries the fingerprint of the key that hashed it.
+  const keyFingerprint = await legacyIdentityKeyFingerprint(key);
   let skippedEmptyEmail = 0;
   // Bounded fan-out: one chunk of digests at a time, never 500k promises.
   const hashedChunks = await mapInOrder(chunks(records, HASH_CHUNK), (chunk) =>
@@ -103,6 +105,7 @@ export async function planLegacyIdentityLoad(
               emailHmac: await legacyIdentityHmac(record.email, key),
               railsUserId: parseRailsUserId(record.railsUserId),
               hasLiveRailsSubscription: record.hasLiveRailsSubscription,
+              keyFingerprint,
             },
       ),
     ),
@@ -125,7 +128,7 @@ export async function planLegacyIdentityLoad(
   for (const row of rows) idsPerHmac.set(row.emailHmac, (idsPerHmac.get(row.emailHmac) ?? 0) + 1);
   return {
     rows,
-    keyFingerprint: await legacyIdentityKeyFingerprint(key),
+    keyFingerprint,
     counts: {
       rows: records.length,
       skippedEmptyEmail,
@@ -195,6 +198,6 @@ export async function applyLegacyIdentityLoad(
   const stamped = await writerStep(() => writer.countRun(started));
   if (stamped !== plan.rows.length) throw new LegacyIdentityLoadRefused("readback_mismatch");
   // The injected clock runs inside the guard too.
-  await writerStep(() => writer.completeRun(started, (run.now ?? Date.now)()));
+  await writerStep(() => writer.completeRun(started, plan.keyFingerprint, (run.now ?? Date.now)()));
   return { runId, seq: started.seq, batches, upserted: plan.rows.length, stamped };
 }

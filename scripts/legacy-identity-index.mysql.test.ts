@@ -170,9 +170,11 @@ async function runSeq(runId: string) {
   assert.ok(run);
   return Number(run.seq);
 }
-/** How a resuming process names a run it started earlier, under `fingerprint`. */
-async function startedOf(runId: string, refreshedAt: number, fingerprint = KEY_FINGERPRINT) {
-  return { runId, seq: await runSeq(runId), refreshedAt, keyFingerprint: fingerprint };
+/** How a resuming process names a run it started earlier. The handle holds no
+ * key; the key travels with the rows and the plan.
+ */
+async function startedOf(runId: string, refreshedAt: number) {
+  return { runId, seq: await runSeq(runId), refreshedAt };
 }
 async function runs() {
   const [rows] = await db.query(
@@ -302,6 +304,7 @@ void test("a partial load never makes the index fresh: rows present, run incompl
   await assert.rejects(
     legacyIdentityIndexWriter(db).completeRun(
       await startedOf(legacyIdentityRunId(sha256, startedAt), startedAt),
+      KEY_FINGERPRINT,
       Date.now(),
     ),
     /index_run_abandoned/,
@@ -524,12 +527,25 @@ void test("key mismatch: an index loaded under one key is never read or extended
     otherKey,
   );
   assert.notEqual(otherPlan.keyFingerprint, KEY_FINGERPRINT);
-  const resumed = await startedOf(runId, startedAt, otherPlan.keyFingerprint);
+  // The original handle, as the key-A process holds it: reusing it with rows
+  // and a plan hashed under key B is refused. The handle carries no key.
+  const handle = await startedOf(runId, startedAt);
   const writer = legacyIdentityIndexWriter(db);
   const rowsBefore = await indexRows();
-  await assert.rejects(writer.upsert(otherPlan.rows, resumed), /index_key_mismatch/);
-  await assert.rejects(writer.completeRun(resumed, Date.now()), /index_key_mismatch/);
-  // Nothing written under key B, and the run is still incomplete.
+  await assert.rejects(writer.upsert(otherPlan.rows, handle), /index_key_mismatch/);
+  await assert.rejects(
+    writer.completeRun(handle, otherPlan.keyFingerprint, Date.now()),
+    /index_key_mismatch/,
+  );
+  // One key-B row smuggled into an otherwise key-A batch: the whole batch is refused.
+  const keyARows = (await plan()).rows;
+  const [firstB] = otherPlan.rows;
+  assert.ok(firstB);
+  await assert.rejects(
+    writer.upsert([...keyARows.slice(0, 1), firstB], handle),
+    /index_key_mismatch/,
+  );
+  // Nothing was written under key B, and the run is still incomplete.
   assert.deepEqual(await indexRows(), rowsBefore);
   assert.equal((await runs()).find((run) => run.runId === runId)?.completedAt, null);
   abandonViaCli(runId);
@@ -614,7 +630,7 @@ void test("overlapping loads: a resumed older run cannot revert rows a newer com
   const run2Started = await startedOf(run2, Date.now() + 3_600_000);
   await assert.rejects(writer.upsert(plan2.rows, run2Started), /index_run_abandoned/);
   await assert.rejects(
-    writer.completeRun(run2Started, Date.now() + 3_600_000),
+    writer.completeRun(run2Started, KEY_FINGERPRINT, Date.now() + 3_600_000),
     /index_run_abandoned/,
   );
   // Every run-3 row keeps run 3's seq, stamp and flag: still eligible, still live.
@@ -674,10 +690,10 @@ void test("expired un-abandoned run: its late writes can't regress newer rows, a
   // superseded it yet, so the batch runs, but seq ordering keeps run 3's rows.
   await writer.upsert(plan2.rows, { ...run2Started, refreshedAt: Date.now() + 3_600_000 });
   assert.equal(await writer.countRun(run3), EXPECTED_COUNTS.indexRows);
-  await writer.completeRun(run3, Date.now());
+  await writer.completeRun(run3, KEY_FINGERPRINT, Date.now());
   // Now superseded: run 2 can neither write nor complete, whatever its clock says.
   await assert.rejects(
-    writer.completeRun(run2Started, Date.now() + 3_600_000),
+    writer.completeRun(run2Started, KEY_FINGERPRINT, Date.now() + 3_600_000),
     /index_run_superseded/,
   );
   await assert.rejects(writer.upsert(plan2.rows, run2Started), /index_run_superseded/);
@@ -879,6 +895,7 @@ async function raceBatchAgainstCompletion(
       emailHmac: tag === "8" ? "c".repeat(64) : "d".repeat(64),
       railsUserId: parseRailsUserId(tag === "8" ? 9101 : 9102),
       hasLiveRailsSubscription: true,
+      keyFingerprint: KEY_FINGERPRINT,
     };
     let completion: Promise<void> | undefined;
     let completionSettled = false;
@@ -888,7 +905,7 @@ async function raceBatchAgainstCompletion(
         if (sql.startsWith("INSERT INTO egghead_LegacyIdentityIndex (")) {
           // The batch has passed its checks. Now the newer run tries to complete.
           completion = legacyIdentityIndexWriter(completeConnection)
-            .completeRun(newer, Date.now())
+            .completeRun(newer, KEY_FINGERPRINT, Date.now())
             .finally(() => {
               completionSettled = true;
             });

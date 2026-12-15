@@ -117,7 +117,14 @@ export type LegacyIdentityHit = {
   readonly hasLiveRailsSubscription: boolean;
 };
 
-export type LegacyIdentityRow = LegacyIdentityHit & { readonly emailHmac: string };
+/** One index row as the loader writes it. keyFingerprint is the fingerprint of
+ * the key that computed emailHmac: the key travels with the data, so a run can
+ * only receive rows hashed under the key it was started with.
+ */
+export type LegacyIdentityRow = LegacyIdentityHit & {
+  readonly emailHmac: string;
+  readonly keyFingerprint: string;
+};
 
 /** The newest fully loaded run, newest by its database sequence. Rows count
  * only if that run (or a later one) wrote them: `sourceRunSeq >= seq`.
@@ -206,15 +213,14 @@ export type LegacyIdentityRun = {
   readonly keyFingerprint: string;
 };
 
-/** A started run: its id, its database sequence and its (informational) start. */
+/** A started run: its id, its database sequence and its (informational) start.
+ * It carries no key: the key check binds to the rows and the plan, never to a
+ * handle that could be reused with data hashed under another key.
+ */
 export type StartedRun = {
   readonly runId: string;
   readonly seq: number;
   readonly refreshedAt: number;
-  /** The fingerprint of the key this process hashes with. A write or completion
-   * whose fingerprint differs from the run's stored one is refused.
-   */
-  readonly keyFingerprint: string;
 };
 
 /** One transaction on the loader's dedicated connection (never a pool). */
@@ -296,12 +302,7 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
             [run.runId, run.inputSha256, run.rowCount, run.startedAt, run.keyFingerprint],
           );
           const { seq } = await lockedRunState(client, run.runId);
-          return {
-            runId: run.runId,
-            seq,
-            refreshedAt: run.startedAt,
-            keyFingerprint: run.keyFingerprint,
-          };
+          return { runId: run.runId, seq, refreshedAt: run.startedAt };
         });
       }),
     /** Explicit operator action, under the lock: marks an open run dead so a
@@ -320,7 +321,8 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
     /**
      * One batch, one transaction, under the lock row like start, complete and
      * abandon: a batch and a completion never interleave, at any isolation
-     * level. Under it the batch refuses if its run is abandoned or superseded. The upsert is
+     * level. Under it the batch refuses if its run is abandoned or superseded,
+     * or if any row was hashed under a key other than the run's. The upsert is
      * then monotonic by seq: a row written by a higher seq is never replaced.
      * MySQL applies these assignments left to right and later ones see earlier
      * results, so sourceRunSeq is assigned last and the guarded columns compare
@@ -333,6 +335,8 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
         assertSeq(run.seq);
         if (!Number.isSafeInteger(run.refreshedAt) || run.refreshedAt <= 0)
           throw new Error("invalid refresh time");
+        // Every row names the key that hashed it; each is checked against the run's.
+        const rowFingerprints = new Set(rows.map((row) => fingerprint.parse(row.keyFingerprint)));
         const values = rows.map((row) => {
           if (!EMAIL_HMAC.test(row.emailHmac)) throw new Error("invalid digest");
           return [
@@ -348,7 +352,7 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
           const state = await lockedRunState(client, run.runId);
           if (state.seq !== run.seq) throw new Error("run sequence mismatch");
           if (state.abandonedAt !== null) throw new StoreRefusal("index_run_abandoned");
-          if (state.keyFingerprint !== run.keyFingerprint)
+          if ([...rowFingerprints].some((key) => key !== state.keyFingerprint))
             throw new StoreRefusal("index_key_mismatch");
           if (await superseded(client, run.seq)) throw new StoreRefusal("index_run_superseded");
           if (!values.length) return;
@@ -370,16 +374,18 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
     /**
      * Under the lock, after the caller's count readback: completes the run only
      * if it is open, not abandoned, and no completed run has a higher seq, so
-     * the eligibility floor never moves backwards.
+     * the eligibility floor never moves backwards. planKeyFingerprint is the
+     * fingerprint of the key that hashed the plan being completed; it must be
+     * the run's.
      */
-    completeRun: (run: StartedRun, completedAt: number) =>
+    completeRun: (run: StartedRun, planKeyFingerprint: string, completedAt: number) =>
       sanitized("index_run_complete_failed", () =>
         underLock(client, async () => {
           const runId = run.runId;
           const state = await lockedRunState(client, runId);
           if (state.seq !== run.seq) throw new Error("run sequence mismatch");
           if (state.abandonedAt !== null) throw new StoreRefusal("index_run_abandoned");
-          if (state.keyFingerprint !== run.keyFingerprint)
+          if (state.keyFingerprint !== planKeyFingerprint)
             throw new StoreRefusal("index_key_mismatch");
           if (state.completedAt !== null) throw new Error("already complete");
           if (await superseded(client, state.seq)) throw new StoreRefusal("index_run_superseded");

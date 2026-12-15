@@ -187,9 +187,11 @@ void test("key fingerprint: HMAC-SHA256 of the fixed label under the index key, 
   assert.notEqual(await legacyIdentityKeyFingerprint(other), expected);
   // The label is not an email, so no row digest can equal the fingerprint.
   assert.ok(!LEGACY_IDENTITY_KEY_FINGERPRINT_LABEL.includes("@"));
-  // The plan carries the fingerprint of the key that hashed its rows.
+  // The plan, and every row in it, carries the fingerprint of the key that hashed it.
   const plan = await planLegacyIdentityLoad(parseLegacyIdentityExport(exportLines()), key);
   assert.equal(plan.keyFingerprint, expected);
+  assert.ok(plan.rows.length > 0);
+  assert.ok(plan.rows.every((row) => row.keyFingerprint === expected));
 });
 
 type Fake = {
@@ -445,7 +447,7 @@ async function storeCases(client: SqlQueryClient) {
   const reader = legacyIdentityIndexReader(client);
   const writer = legacyIdentityIndexWriter(client);
   const runId = legacyIdentityRunId("c".repeat(64), NOW);
-  const started = { runId, seq: 1, refreshedAt: NOW, keyFingerprint: KEY_FINGERPRINT };
+  const started = { runId, seq: 1, refreshedAt: NOW };
   const cases: readonly [Promise<unknown>, string][] = [
     [reader.lookup(LEAK_HMAC, 1), "index_lookup_failed"],
     [reader.newestCompletedRun(), "index_run_read_failed"],
@@ -466,6 +468,7 @@ async function storeCases(client: SqlQueryClient) {
             emailHmac: LEAK_HMAC,
             railsUserId: parseRailsUserId(1),
             hasLiveRailsSubscription: false,
+            keyFingerprint: KEY_FINGERPRINT,
           },
         ],
         started,
@@ -473,7 +476,7 @@ async function storeCases(client: SqlQueryClient) {
       "index_upsert_failed",
     ],
     [writer.countRun(started), "index_count_failed"],
-    [writer.completeRun(started, NOW), "index_run_complete_failed"],
+    [writer.completeRun(started, KEY_FINGERPRINT, NOW), "index_run_complete_failed"],
     [writer.abandonRun(runId, NOW), "index_run_abandon_failed"],
   ];
   // Each method's own code: never the thrown error's code, object or properties.
@@ -492,7 +495,6 @@ void test("apply: whatever the writer throws, a new fixed value-free error comes
     runId: legacyIdentityRunId("c".repeat(64), NOW),
     seq: 1,
     refreshedAt: NOW,
-    keyFingerprint: plan.keyFingerprint,
   };
   const healthy: typeof real = {
     ...real,
