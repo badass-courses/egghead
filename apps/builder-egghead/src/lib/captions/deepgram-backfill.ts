@@ -108,12 +108,32 @@ export function applyConfigFromEnv(
 			`--apply needs ${missing.join(', ')}: nothing was read or ordered`,
 		)
 	}
-	if (!/^https:\/\//.test(coursebuilderUrl)) {
-		throw new Error(
-			'--apply needs COURSEBUILDER_URL to be the https URL the builder serves: nothing was read or ordered',
+	return { apiKey, coursebuilderUrl: builderOrigin(coursebuilderUrl), callbackSecret }
+}
+
+/**
+ * The builder's origin, from a URL that is exactly that: https, a host, and
+ * no credentials, path, query or fragment. The callback URL is built on it,
+ * so anything else would send Deepgram somewhere the webhook doesn't answer.
+ */
+function builderOrigin(value: string) {
+	const refuse = (why: string) =>
+		new Error(
+			`--apply needs COURSEBUILDER_URL to be the builder's https origin (${why}): nothing was read or ordered`,
 		)
+	let url: URL
+	try {
+		url = new URL(value.trim())
+	} catch {
+		throw refuse('not a URL')
 	}
-	return { apiKey, coursebuilderUrl, callbackSecret }
+	if (url.protocol !== 'https:') throw refuse('not https')
+	if (!url.hostname) throw refuse('no host')
+	if (url.username || url.password) throw refuse('has credentials')
+	if (url.pathname !== '/' || url.search || url.hash) {
+		throw refuse('has a path, query or fragment')
+	}
+	return url.origin
 }
 
 /** Non-zero when any order failed, so a wrapper or shell notices. */
@@ -143,9 +163,10 @@ export type BackfillReport = {
 	limit: number | null
 	ordered: number
 	orderFailed: number
-	/** Ids only. */
+	/** Ids and reasons only. */
 	lists: {
-		noStaticRendition: string[]
+		/** Every video not ordered, with why: the same reasons as `skipped`. */
+		unorderable: { videoResource: string; reason: SkipReason }[]
 		ordered: string[]
 		orderFailed: string[]
 	}
@@ -321,17 +342,22 @@ export async function runBackfill(
 		limit,
 		ordered: 0,
 		orderFailed: 0,
-		lists: { noStaticRendition: [], ordered: [], orderFailed: [] },
+		lists: { unorderable: [], ordered: [], orderFailed: [] },
+	}
+	const skip = (videoResource: string, reason: SkipReason) => {
+		report.skipped[reason] += 1
+		report.lists.unorderable.push({ videoResource, reason })
 	}
 
 	const cb = await ports.readCb(targets)
 	const withAsset: { target: Target; muxAssetId: string; seo: boolean }[] = []
 	for (const target of targets) {
 		const video = cb.get(target.videoResource)
-		if (!video?.live) report.skipped['video-missing'] += 1
-		else if (!video.linked) report.skipped['not-linked'] += 1
-		else if (video.hasSrt) report.skipped['already-has-srt'] += 1
-		else if (!video.muxAssetId) report.skipped['no-mux-asset'] += 1
+		const id = target.videoResource
+		if (!video?.live) skip(id, 'video-missing')
+		else if (!video.linked) skip(id, 'not-linked')
+		else if (video.hasSrt) skip(id, 'already-has-srt')
+		else if (!video.muxAssetId) skip(id, 'no-mux-asset')
 		else {
 			withAsset.push({
 				target,
@@ -351,10 +377,7 @@ export async function runBackfill(
 		if (found.kind === 'ready') {
 			orderable.push({ target: item.target, mediaUrl: found.mediaUrl, seo: item.seo })
 		} else {
-			report.skipped[MUX_SKIP[found.kind]] += 1
-			if (found.kind === 'no-static-rendition') {
-				report.lists.noStaticRendition.push(item.target.videoResource)
-			}
+			skip(item.target.videoResource, MUX_SKIP[found.kind])
 		}
 	}
 	report.orderable = orderable.length
@@ -370,11 +393,11 @@ export async function runBackfill(
 		try {
 			const now = await ports.recheck(target.videoResource)
 			if (now === 'has-srt') {
-				report.skipped['already-has-srt'] += 1
+				skip(target.videoResource, 'already-has-srt')
 				return
 			}
 			if (now === 'gone') {
-				report.skipped['video-missing'] += 1
+				skip(target.videoResource, 'video-missing')
 				return
 			}
 			await ports.orderTranscript(target.videoResource, mediaUrl)
@@ -396,7 +419,7 @@ export function summarize(report: BackfillReport) {
 	return {
 		...counts,
 		listed: {
-			noStaticRendition: lists.noStaticRendition.length,
+			unorderable: lists.unorderable.length,
 			ordered: lists.ordered.length,
 			orderFailed: lists.orderFailed.length,
 		},

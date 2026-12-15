@@ -18,7 +18,7 @@
  *   NEXTAUTH_SECRET, which must be production's, so the builder accepts the
  *   signed callbacks.
  */
-import { readFileSync, writeFileSync } from 'node:fs'
+import { closeSync, openSync, readFileSync, writeFileSync } from 'node:fs'
 import { parseArgs } from 'node:util'
 import mysql, { type RowDataPacket } from 'mysql2/promise'
 
@@ -193,21 +193,25 @@ async function main() {
 				throw new Error('dry run: no orders')
 			}
 
-	const report = await runBackfill(
-		JSON.parse(readFileSync(values.queue, 'utf8')),
-		JSON.parse(readFileSync(values.parented, 'utf8')),
-		{ readCb, readMuxMedia, recheck, orderTranscript: order },
-		{ apply: values.apply, ...(limit === undefined ? {} : { limit }) },
-	)
-	if (values.out) {
-		// Ids only, never overwritten, readable by the owner alone.
-		writeFileSync(values.out, `${JSON.stringify(report.lists, null, 2)}\n`, {
-			flag: 'wx',
-			mode: 0o600,
-		})
+	// Ids and reasons only, never overwritten, readable by the owner alone.
+	// Opened before anything is read or ordered, so an existing path fails
+	// before Deepgram is called, not after.
+	const out = values.out ? openSync(values.out, 'wx', 0o600) : null
+	try {
+		const report = await runBackfill(
+			JSON.parse(readFileSync(values.queue, 'utf8')),
+			JSON.parse(readFileSync(values.parented, 'utf8')),
+			{ readCb, readMuxMedia, recheck, orderTranscript: order },
+			{ apply: values.apply, ...(limit === undefined ? {} : { limit }) },
+		)
+		if (out !== null) {
+			writeFileSync(out, `${JSON.stringify(report.lists, null, 2)}\n`)
+		}
+		console.log(JSON.stringify(summarize(report), null, 2))
+		process.exitCode = exitCodeFor(report)
+	} finally {
+		if (out !== null) closeSync(out)
 	}
-	console.log(JSON.stringify(summarize(report), null, 2))
-	process.exitCode = exitCodeFor(report)
 }
 
 main().catch((error: unknown) => {

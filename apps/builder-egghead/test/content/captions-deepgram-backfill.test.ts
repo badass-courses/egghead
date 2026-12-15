@@ -134,9 +134,41 @@ describe("dry run", () => {
     });
     expect(report.skipped["already-has-srt"]).toBe(1);
     expect(report.skipped["no-static-rendition"]).toBe(1);
-    expect(report.lists.noStaticRendition).toEqual(["video_2"]);
+    expect(report.lists.unorderable).toEqual([
+      { videoResource: "video_0", reason: "already-has-srt" },
+      { videoResource: "video_2", reason: "no-static-rendition" },
+    ]);
     // No Mux read for a video that already has an SRT.
     expect(harness.ports.readMuxMedia).not.toHaveBeenCalledWith("asset_0");
+  });
+
+  it("lists every video it can't order with its reason, and counts each reason", async () => {
+    const { queue, parented } = fixture(7);
+    const cb = cbFor(7, (i) => [{ live: false }, { linked: false }, { muxAssetId: null }, {}, {}, {}, {}][i] ?? {});
+    const kinds: Record<string, MuxMedia> = {
+      asset_3: { kind: "not-ready" },
+      asset_4: { kind: "no-public-playback" },
+      asset_5: { kind: "no-static-rendition" },
+    };
+    const harness = ports(cb, (assetId) => kinds[assetId] ?? { kind: "ready", mediaUrl: `https://stream.mux.com/${assetId}/audio.m4a` });
+    const report = await runBackfill(queue, parented, harness.ports, { apply: false });
+    expect(report.lists.unorderable).toEqual([
+      { videoResource: "video_0", reason: "video-missing" },
+      { videoResource: "video_1", reason: "not-linked" },
+      { videoResource: "video_2", reason: "no-mux-asset" },
+      { videoResource: "video_3", reason: "mux-not-ready" },
+      { videoResource: "video_4", reason: "no-public-playback" },
+      { videoResource: "video_5", reason: "no-static-rendition" },
+    ]);
+    expect(report.skipped).toMatchObject({
+      "video-missing": 1,
+      "not-linked": 1,
+      "no-mux-asset": 1,
+      "mux-not-ready": 1,
+      "no-public-playback": 1,
+      "no-static-rendition": 1,
+    });
+    expect(report.orderable).toBe(1);
   });
 
   it("counts missing, unlinked and asset-less videos without ordering them", async () => {
@@ -211,6 +243,12 @@ describe("apply", () => {
     expect(report.ordered).toBe(2);
     expect(report.skipped["already-has-srt"]).toBe(1);
     expect(report.skipped["video-missing"]).toBe(1);
+    expect(report.lists.unorderable).toEqual(
+      expect.arrayContaining([
+        { videoResource: "video_1", reason: "already-has-srt" },
+        { videoResource: "video_2", reason: "video-missing" },
+      ]),
+    );
     expect(report.orderFailed).toBe(0);
   });
 
@@ -245,8 +283,23 @@ describe("apply preflight", () => {
     expect(() => applyConfigFromEnv({ DEEPGRAM_API_KEY: "dg" })).toThrow(/COURSEBUILDER_URL, NEXTAUTH_SECRET/);
   });
 
-  it("refuses a non-https builder URL", () => {
-    expect(() => applyConfigFromEnv({ ...full, COURSEBUILDER_URL: "http://builder.test" })).toThrow(/https/);
+  it("refuses anything but the builder's bare https origin", () => {
+    for (const bad of [
+      "https://",
+      "http://builder.test",
+      "builder.test",
+      "https://user:pw@builder.test",
+      "https://builder.test/api",
+      "https://builder.test/?x=1",
+      "https://builder.test/#x",
+    ]) {
+      expect(() => applyConfigFromEnv({ ...full, COURSEBUILDER_URL: bad }), bad).toThrow(/COURSEBUILDER_URL.*nothing was read or ordered/);
+    }
+  });
+
+  it("accepts the origin with or without a trailing slash, and returns the origin", () => {
+    expect(applyConfigFromEnv({ ...full, COURSEBUILDER_URL: "https://builder.test/" }).coursebuilderUrl).toBe("https://builder.test");
+    expect(applyConfigFromEnv({ ...full, COURSEBUILDER_URL: "https://builder.test:8443" }).coursebuilderUrl).toBe("https://builder.test:8443");
   });
 
   it("the script checks it before reading anything", () => {
@@ -255,6 +308,15 @@ describe("apply preflight", () => {
     expect(main.indexOf("applyConfigFromEnv(process.env)")).toBeGreaterThan(-1);
     expect(main.indexOf("applyConfigFromEnv(process.env)")).toBeLessThan(main.indexOf("runBackfill("));
     expect(main).toContain("process.exitCode = exitCodeFor(report)");
+  });
+
+  it("the script opens --out (wx, 0600) before anything is read or ordered", () => {
+    const script = source("scripts/captions-deepgram-backfill.ts");
+    const main = script.slice(script.indexOf("async function main"));
+    const open = main.indexOf("openSync(values.out, 'wx', 0o600)");
+    expect(open).toBeGreaterThan(-1);
+    expect(open).toBeLessThan(main.indexOf("runBackfill("));
+    expect(main).not.toMatch(/writeFileSync\(values\.out/);
   });
 });
 
