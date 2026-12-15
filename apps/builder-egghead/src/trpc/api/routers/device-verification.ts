@@ -1,5 +1,6 @@
 import { db } from '@/db'
 import { deviceVerifications } from '@/db/schema'
+import { isEditorRole } from '@/server/access-policy'
 import { getServerAuthSession } from '@/server/auth'
 import { isAfter } from 'date-fns'
 import { and, eq, gt, isNull } from 'drizzle-orm'
@@ -17,6 +18,14 @@ export const deviceVerificationRouter = createTRPCRouter({
 		.mutation(async ({ input }) => {
 			const { session } = await getServerAuthSession()
 
+			// Approving a device mints a bearer token for this account, so only
+			// builder editors may, checked before the code is even looked up.
+			if (
+				session?.user &&
+				!isEditorRole((session.user.roles ?? []).map((role) => role.name))
+			) {
+				return { status: 'editors-only' }
+			}
 
 			if (session) {
 				const deviceVerification = await db.query.deviceVerifications.findFirst(

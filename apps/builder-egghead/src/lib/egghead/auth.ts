@@ -79,11 +79,12 @@ export async function getEggheadUserProfile(userId: string) {
 
 	if (!parsedProfile.success) {
 		const fieldErrors = parsedProfile.error.flatten().fieldErrors
+		// Paths, codes and the zod message only: never the received value,
+		// which can be the user's email, name or other profile data.
 		const issues = parsedProfile.error.issues.map((issue) => ({
 			path: issue.path.join('.'),
 			code: issue.code,
 			message: issue.message,
-			received: issue.path.reduce((obj: any, key) => obj?.[key], profile),
 		}))
 
 		console.error(
@@ -125,18 +126,19 @@ export async function getEggheadUserByEmail(email: string) {
 		},
 	).then(async (res) => {
 		if (!res.ok) {
-			console.error('Full response:', {
-				status: res.status,
-				statusText: res.statusText,
-				headers: Object.fromEntries(res.headers.entries()),
-			})
+			// Status only: the headers can carry cookies, and the URL holds the email.
+			console.error(
+				JSON.stringify({
+					event: 'egghead_user_by_email_failed',
+					status: res.status,
+					statusText: res.statusText,
+				}),
+			)
 			throw new Error(
 				`Failed to get egghead user: ${res.status} ${res.statusText}`,
 			)
 		}
-		const data = await res.json()
-		console.log('egghead user data', data)
-		return data
+		return await res.json()
 	})
 }
 
