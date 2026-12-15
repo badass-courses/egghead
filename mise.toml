@@ -1,0 +1,4 @@
+# Local tool pins. Ruby matches CI (db-tests.yml) and the deployed Rails
+# .ruby-version, so the Rails-runner fixtures run under the same interpreter.
+[tools]
+ruby = "3.1.3"
