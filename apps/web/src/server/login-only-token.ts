@@ -121,20 +121,36 @@ export const CONSUMED_LINK_TOKEN_TTL_MS = 5 * 60 * 1000;
 
 const linkUserRows = z.array(z.object({ id: z.string().min(1), email: z.string() }));
 
+/** Unexported: the constructor refuses any caller that does not hold it, so
+ * `Reflect.construct` or a subclass cannot make an instance at runtime.
+ */
+const CONSUMED: unique symbol = Symbol("ConsumedSignupLink");
+
 /**
  * A native-signup sign-in link (`signup-link:<sha256(secret)>`, token = CB
  * user id) whose row this request deleted with affectedRows = 1. Only
- * `consume` can construct one (private constructor), and the minting path
- * accepts each instance once. Nothing else may reach the request-phase mint.
+ * `consume` can construct one (the constructor needs a module-private
+ * symbol), and the minting path accepts each instance once. The user id is a
+ * private field behind a getter and the instance is frozen, so a consumed link
+ * cannot be retargeted before minting. Nothing else may reach the
+ * request-phase mint.
  */
 export class ConsumedSignupLink {
   static readonly #unminted = new WeakSet<ConsumedSignupLink>();
   // A private instance field makes the type nominal: no object literal or
   // copy is assignable, and `#consumed in value` is the runtime brand check.
   readonly #consumed = true;
+  readonly #userId: string;
 
-  private constructor(readonly userId: string) {
+  private constructor(key: typeof CONSUMED, userId: string) {
+    if (key !== CONSUMED || !userId) throw new Error("Sign-in link was not consumed");
+    this.#userId = userId;
     ConsumedSignupLink.#unminted.add(this);
+    Object.freeze(this);
+  }
+
+  get userId() {
+    return this.#userId;
   }
 
   /** Burn the link before anything else. Expired, unknown and ambiguous
@@ -166,7 +182,7 @@ export class ConsumedSignupLink {
         ? only.token
         : null;
     }, getAuthMysqlPool("request"));
-    return userId ? new ConsumedSignupLink(userId) : null;
+    return userId ? new ConsumedSignupLink(CONSUMED, userId) : null;
   }
 
   /** Mint the ordinary login-only pair and its user binding for the link's
@@ -182,8 +198,10 @@ export class ConsumedSignupLink {
     )
       throw new Error("Sign-in link was not consumed");
     const client = getAuthMysqlPool("request");
-    const [rows] = await client.execute(AUTH_QUERY_FINGERPRINTS.userById, [consumed.userId]);
-    const users = linkUserRows.parse(rows).filter((user) => user.id === consumed.userId);
+    // The private field, never the getter: only consume can have set it.
+    const userId = consumed.#userId;
+    const [rows] = await client.execute(AUTH_QUERY_FINGERPRINTS.userById, [userId]);
+    const users = linkUserRows.parse(rows).filter((user) => user.id === userId);
     const email = users.length === 1 ? parseBetaAuthEmail(users[0]?.email ?? "") : null;
     if (!email?.success || email.data !== users[0]?.email) return null;
     const raw = randomBytes(32).toString("hex");
@@ -201,7 +219,7 @@ export class ConsumedSignupLink {
       ]);
       await connection.execute(AUTH_QUERY_FINGERPRINTS.createToken, [
         bindingIdentifier(token),
-        consumed.userId,
+        userId,
         token.expires,
       ]);
     }, client);

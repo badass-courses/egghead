@@ -2438,6 +2438,18 @@ it("native signup link: only a consumed link reaches the request-phase mint, and
     await expect(tokens.mintLoginOnlyTokenForConsumedLink(copy, now)).rejects.toThrow(
       "Sign-in link was not consumed",
     );
+    // Runtime construction without consuming a link: refused, never registered.
+    for (const key of [undefined, Symbol("ConsumedSignupLink"), "existing"])
+      expect(() => Reflect.construct(tokens.ConsumedSignupLink, [key, "existing"])).toThrow(
+        "Sign-in link was not consumed",
+      );
+    // A consumed link cannot be retargeted to another user before minting.
+    expect(Object.isFrozen(consumed)).toBe(true);
+    expect(() => Object.defineProperty(consumed, "userId", { value: "someone-else" })).toThrow(
+      TypeError,
+    );
+    expect(Reflect.set(consumed, "userId", "someone-else")).toBe(false);
+    expect(consumed.userId).toBe("existing");
     expect(await tokens.mintLoginOnlyTokenForConsumedLink(consumed, now)).toMatchObject({
       email: MEMBER,
     });
