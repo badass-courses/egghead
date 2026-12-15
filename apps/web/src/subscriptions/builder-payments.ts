@@ -86,20 +86,13 @@ export async function builderCheckout(input: Extract<MembershipRequest, { action
   return session.data;
 }
 
-/** Native signup's live session, opened by the builder. "paid" means the
- * intent's earlier session completed: never open a second one.
- */
+/** Native signup's live session, opened by the builder for a new guest customer. */
 export async function builderSignupCheckout(
   input: Extract<MembershipRequest, { action: "signup-checkout" }>,
 ) {
-  const result = z
-    .discriminatedUnion("status", [
-      hostedSession.extend({ status: z.literal("opened") }),
-      z.object({ status: z.literal("paid") }),
-    ])
-    .safeParse(await submit(input));
-  if (!result.success) unavailable();
-  return result.data;
+  const session = hostedSession.safeParse(await submit(input));
+  if (!session.success) unavailable();
+  return session.data;
 }
 
 export async function expireBuilderCheckout(

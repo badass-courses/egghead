@@ -88,6 +88,6 @@ export function signupCheckoutIdempotencyKey(intentId: string, attempt: number) 
   return `egghead-signup-checkout:${intentId}:${attempt}`;
 }
 
-export function signupCustomerIdempotencyKey(intentId: string) {
-  return `egghead-signup-customer:${intentId}`;
+export function signupCustomerIdempotencyKey(intentId: string, attempt: number) {
+  return `egghead-signup-customer:${intentId}:${attempt}`;
 }

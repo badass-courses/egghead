@@ -48,7 +48,6 @@ export type MembershipRequest =
       priceId: string;
       country: string;
       stripePriceId: string;
-      priorSessionId: string | null;
     };
 
 type Path = typeof MEMBER_PATH | typeof SETUP_PATH;

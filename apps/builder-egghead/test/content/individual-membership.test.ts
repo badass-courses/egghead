@@ -539,7 +539,6 @@ const signup = {
 	priceId: 'egghead-pro-annual',
 	stripePriceId: 'price_annual',
 	country: 'US',
-	priorSessionId: null,
 }
 const signupLive: Environment = { ...live, EGGHEAD_NATIVE_SIGNUP_ENABLED: '1' }
 const guest = {
@@ -566,20 +565,9 @@ function signupFixture() {
 		client_reference_id: intentId,
 		metadata: params.metadata,
 	}
-	const listCustomers = vi.fn().mockResolvedValue({ has_more: false, data: [] })
 	f.createCustomer.mockResolvedValue(guest)
 	f.open.mockResolvedValue(session)
-	f.lookup.mockResolvedValue({ ...session, id: 'cs_live_prior' })
-	f.close.mockResolvedValue({ ...session, id: 'cs_live_prior', status: 'expired' })
-	return { ...f, params, signupSession: session, listCustomers, provider: f.provider }
-}
-async function withCustomers<T>(
-	f: ReturnType<typeof signupFixture>,
-	run: () => Promise<T>
-): Promise<T> {
-	const stripe = await f.provider()
-	Object.assign(stripe.customers, { list: f.listCustomers })
-	return run()
+	return { ...f, params, signupSession: session }
 }
 
 it('native signup checkout stays closed until its own switch is on', async () => {
@@ -591,85 +579,79 @@ it('native signup checkout stays closed until its own switch is on', async () =>
 	).toBe(503)
 	expect(f.open).not.toHaveBeenCalled()
 })
-it('native signup checkout refuses extra fields, user ids, erased addresses and bad references', async () => {
+it('native signup checkout refuses unsigned, tampered, user-bearing, erased and intent-less requests', async () => {
 	const f = signupFixture()
+	const unsigned = new Request(BUILDER_HOST + MEMBER_PATH, {
+		method: 'POST',
+		headers: { 'content-type': 'application/json' },
+		body: JSON.stringify(signup),
+	})
+	expect((await handleMembershipRequest(unsigned, MEMBER_PATH, f.provider, signupLive)).status).toBe(
+		401
+	)
+	const genuine = signed(signup)
+	const tampered = new Request(genuine.url, {
+		method: 'POST',
+		headers: genuine.headers,
+		body: JSON.stringify({ ...signup, email: 'other@example.invalid' }),
+	})
+	expect((await handleMembershipRequest(tampered, MEMBER_PATH, f.provider, signupLive)).status).toBe(
+		401
+	)
+	const { signupIntentId: _dropped, ...intentless } = signup
 	for (const input of [
+		intentless,
 		{ ...signup, userId },
 		{ ...signup, quantity: 2 },
+		{ ...signup, priorSessionId: 'cs_live_x' },
 		{ ...signup, signupIntentId: 'x' },
 		{ ...signup, attempt: 0 },
 		{ ...signup, email: 'erased@users.invalid' },
-		{ ...signup, priorSessionId: 'cs_test_x' },
 		{ ...signup, priceId: 'workshop' },
 	])
 		expect((await f.send(input, signupLive)).status).toBe(400)
 	expect(f.provider).not.toHaveBeenCalled()
 })
-it('native signup checkout creates one intent-bound guest customer and one server-priced seat', async () => {
+it('native signup checkout refuses an off-catalogue or changed price before any customer', async () => {
 	const f = signupFixture()
-	await withCustomers(f, async () => {
+	expect((await f.send({ ...signup, stripePriceId: 'price_other' }, signupLive)).status).toBe(503)
+	for (const patch of [{ active: false }, { livemode: false }, { product: 'prod_other' }]) {
+		f.readPrice.mockResolvedValueOnce({ ...f.price, ...patch })
+		expect((await f.send(signup, signupLive)).status).toBe(503)
+	}
+	expect(f.createCustomer).not.toHaveBeenCalled()
+	expect(f.open).not.toHaveBeenCalled()
+})
+it('native signup checkout: a new guest customer and one seat, and the same intent and attempt get the same session', async () => {
+	const f = signupFixture()
+	for (let i = 0; i < 2; i++) {
 		const result = await f.send(signup, signupLive)
 		expect(result.status).toBe(200)
 		expect(await result.json()).toEqual({
-			status: 'opened',
 			id: f.signupSession.id,
 			url: f.signupSession.url,
 			expires_at: f.signupSession.expires_at,
 			livemode: true,
 		})
-	})
+	}
 	expect(f.createCustomer.mock.calls[0]).toEqual([
 		{ email: guestEmail, metadata: signupGuestCustomerMetadata(intentId) },
-		{ idempotencyKey: 'egghead-signup-customer:' + intentId },
+		{ idempotencyKey: `egghead-signup-customer:${intentId}:2` },
 	])
 	expect(f.open.mock.calls[0]).toEqual([
 		f.params,
 		{ idempotencyKey: `egghead-signup-checkout:${intentId}:2` },
 	])
+	expect(f.createCustomer.mock.calls[1]).toEqual(f.createCustomer.mock.calls[0])
+	expect(f.open.mock.calls[1]).toEqual(f.open.mock.calls[0])
 	expect(f.params.metadata).not.toHaveProperty('userId')
-	expect(f.close).not.toHaveBeenCalled()
-})
-it("native signup checkout reuses only this intent's guest and refuses one that already holds a plan", async () => {
-	const f = signupFixture()
-	const other = { ...guest, id: 'cus_other', metadata: signupGuestCustomerMetadata('other') }
-	const member = { ...guest, id: 'cus_member', metadata: membershipCustomerMetadata(userId) }
-	f.listCustomers.mockResolvedValue({ has_more: false, data: [other, member, guest] })
-	await withCustomers(f, async () => {
-		expect((await f.send(signup, signupLive)).status).toBe(200)
-		expect(f.createCustomer).not.toHaveBeenCalled()
-		f.plans.mockResolvedValueOnce({ has_more: false, data: [{ ...f.plan, customer: guest.id }] })
-		expect((await f.send(signup, signupLive)).status).toBe(503)
-		f.listCustomers.mockResolvedValueOnce({ has_more: true, data: [] })
-		expect((await f.send(signup, signupLive)).status).toBe(503)
-		expect((await f.send({ ...signup, stripePriceId: 'price_other' }, signupLive)).status).toBe(
-			503
-		)
+	expect(f.params.line_items).toEqual([{ price: 'price_annual', quantity: 1 }])
+	await f.send({ ...signup, attempt: 3 }, signupLive)
+	expect(f.open.mock.calls[2]?.[1]).toEqual({
+		idempotencyKey: `egghead-signup-checkout:${intentId}:3`,
 	})
-	expect(f.open).toHaveBeenCalledOnce()
-})
-it("native signup checkout expires only its own unpaid earlier session and reports a completed one as paid", async () => {
-	const f = signupFixture()
-	const prior = { ...signup, priorSessionId: 'cs_live_prior' }
-	await withCustomers(f, async () => {
-		f.lookup.mockResolvedValueOnce({ ...f.signupSession, id: 'cs_live_prior', status: 'complete' })
-		expect(await (await f.send(prior, signupLive)).json()).toEqual({ status: 'paid' })
-		expect(f.open).not.toHaveBeenCalled()
-		for (const patch of [
-			{ metadata: { ...f.signupSession.metadata, signup_intent_id: 'other' } },
-			{ client_reference_id: userId },
-			{ payment_status: 'paid' },
-			{ livemode: false },
-		]) {
-			f.lookup.mockResolvedValueOnce({ ...f.signupSession, id: 'cs_live_prior', ...patch })
-			expect((await f.send(prior, signupLive)).status).toBe(503)
-		}
-		expect(f.close).not.toHaveBeenCalled()
-		expect((await f.send(prior, signupLive)).status).toBe(200)
-	})
-	expect(f.close.mock.calls[0]).toEqual([
-		'cs_live_prior',
-		{},
-		{ idempotencyKey: `egghead-signup-expire:${intentId}:2` },
-	])
-	expect(f.open).toHaveBeenCalledOnce()
+	// A customer Stripe returns with any other owner is refused, never used.
+	f.createCustomer.mockResolvedValueOnce({ ...guest, metadata: membershipCustomerMetadata(userId) })
+	expect((await f.send(signup, signupLive)).status).toBe(503)
+	expect(f.open).toHaveBeenCalledTimes(3)
 })

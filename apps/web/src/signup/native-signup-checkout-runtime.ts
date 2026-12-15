@@ -33,39 +33,25 @@ type Stripe = Services["payments"]["stripe"];
 type Opened = { id: string; url: string; expires_at: number; livemode: boolean };
 type SessionBody = Parameters<typeof hostedSignupCheckout>[0];
 
-/** Reuse this intent's own guest customer, else create it once. Stripe's
- * email list is consistent (search is not); only a customer carrying exactly
- * this intent's guest metadata is ever reused.
+/** A new guest customer for this click, never a search or reuse. Retries of
+ * the same click get the same customer through Stripe idempotency.
  */
 async function guestCustomer(stripe: Stripe, claimed: ClaimedSignupCheckout) {
-  const page = await stripe.customers.list({ email: claimed.emailNormalized, limit: 25 });
-  const own = page.data.find((customer) =>
-    isSignupGuestCustomer(customer.metadata, claimed.intentId),
-  );
-  if (own) return own.id;
   const created = await stripe.customers.create(
     { email: claimed.emailNormalized, metadata: signupGuestCustomerMetadata(claimed.intentId) },
-    { idempotencyKey: signupCustomerIdempotencyKey(claimed.intentId) },
+    { idempotencyKey: signupCustomerIdempotencyKey(claimed.intentId, claimed.attempt) },
   );
+  if (!isSignupGuestCustomer(created.metadata, claimed.intentId))
+    throw new FixedMessageError("Invalid Stripe guest customer");
   return created.id;
 }
 
-/** Test-mode Stripe from this app: expire the intent's earlier open session,
- * then open this attempt's. A completed one means the buyer already paid.
- */
+/** Test-mode Stripe from this app. */
 async function openLocalSession(
   stripe: Stripe,
   claimed: ClaimedSignupCheckout,
   body: Omit<SessionBody, "customerId">,
-): Promise<Opened | "paid"> {
-  if (claimed.openSessionId) {
-    const prior = await stripe.checkout.sessions.retrieve(claimed.openSessionId);
-    if (prior.status === "complete") return "paid";
-    if (prior.status === "open") {
-      const expired = await stripe.checkout.sessions.expire(claimed.openSessionId);
-      if (expired.status === "complete") return "paid";
-    }
-  }
+): Promise<Opened> {
   const session = await stripe.checkout.sessions.create(
     hostedSignupCheckout({ ...body, customerId: await guestCustomer(stripe, claimed) }),
     { idempotencyKey: signupCheckoutIdempotencyKey(claimed.intentId, claimed.attempt) },
@@ -79,14 +65,12 @@ async function openLocalSession(
   };
 }
 
-/** Live Stripe: the builder holds the write key. It re-verifies and expires
- * the earlier session itself before opening this attempt's.
- */
-async function openLiveSession(
+/** Live Stripe: the builder holds the write key and creates both objects. */
+function openLiveSession(
   claimed: ClaimedSignupCheckout,
   body: Omit<SessionBody, "customerId" | "origin">,
-): Promise<Opened | "paid"> {
-  const reply = await builderSignupCheckout({
+): Promise<Opened> {
+  return builderSignupCheckout({
     action: "signup-checkout",
     signupIntentId: claimed.intentId,
     attempt: claimed.attempt,
@@ -94,15 +78,30 @@ async function openLiveSession(
     priceId: body.priceId,
     country: body.country,
     stripePriceId: body.stripePriceId,
-    priorSessionId: claimed.openSessionId,
   });
-  return reply.status === "paid" ? "paid" : reply;
+}
+
+/** The session an earlier click opened for this identity: paid, still open
+ * (returned as is, one payable session per identity), or gone.
+ */
+async function priorSession(stripe: Stripe, claimed: ClaimedSignupCheckout) {
+  if (!claimed.openSessionId) return null;
+  const prior = await stripe.checkout.sessions.retrieve(claimed.openSessionId);
+  if (prior.status === "complete") return "paid" as const;
+  if (
+    prior.status === "open" &&
+    prior.url &&
+    prior.metadata?.["signup_intent_id"] === claimed.intentId
+  )
+    return { id: prior.id, url: prior.url, expires_at: prior.expires_at, livemode: prior.livemode };
+  return null;
 }
 
 /**
  * Open the guest's hosted session with the same price, catalogue and site
- * checks as the signed-in pilot, plus its overlapping-billing read. Live
- * sessions need the production writer and go through the builder.
+ * checks as the signed-in pilot, plus its overlapping-billing read. An
+ * unexpired open session for this identity is returned instead of a new one.
+ * Live sessions need the production writer and go through the builder.
  */
 export async function openSignupCheckout(
   claimed: ClaimedSignupCheckout,
@@ -123,25 +122,24 @@ export async function openSignupCheckout(
     volume,
   });
   const stripe = services.payments.stripe;
-  // Read first: a completed earlier session is a payment, not overlapping billing.
-  if (
-    claimed.openSessionId &&
-    (await stripe.checkout.sessions.retrieve(claimed.openSessionId)).status === "complete"
-  )
-    return { kind: "refused", reason: "already-paid" };
-  if (await hasOverlappingBilling(stripe, claimed.emailNormalized))
-    return { kind: "refused", reason: "billing-elsewhere" };
-  const body = {
-    signupIntentId: claimed.intentId,
-    productId: PRO_PRODUCT,
-    priceId: price.id,
-    country: selection.country,
-    stripePriceId: stripePrice.id,
-  };
-  const session = live
-    ? await openLiveSession(claimed, body)
-    : await openLocalSession(stripe, claimed, { ...body, origin: selection.origin });
-  if (session === "paid") return { kind: "refused", reason: "already-paid" };
+  const prior = await priorSession(stripe, claimed);
+  if (prior === "paid") return { kind: "refused", reason: "already-paid" };
+  let session: Opened;
+  if (prior) session = prior;
+  else {
+    if (await hasOverlappingBilling(stripe, claimed.emailNormalized))
+      return { kind: "refused", reason: "billing-elsewhere" };
+    const body = {
+      signupIntentId: claimed.intentId,
+      productId: PRO_PRODUCT,
+      priceId: price.id,
+      country: selection.country,
+      stripePriceId: stripePrice.id,
+    };
+    session = live
+      ? await openLiveSession(claimed, body)
+      : await openLocalSession(stripe, claimed, { ...body, origin: selection.origin });
+  }
   if (session.livemode !== live) throw new FixedMessageError("Invalid Stripe checkout session");
   return {
     kind: "opened",

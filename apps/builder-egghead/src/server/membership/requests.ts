@@ -61,10 +61,6 @@ const payment = z.discriminatedUnion('action', [
 		priceId: z.enum(['egghead-pro-annual', 'egghead-pro-monthly', 'egghead-pro-quarterly']),
 		stripePriceId: z.string().regex(/^price_[a-zA-Z0-9]+$/),
 		country: z.string().regex(/^[A-Z]{2}$/),
-		priorSessionId: z
-			.string()
-			.regex(/^cs_live_[a-zA-Z0-9]+$/)
-			.nullable(),
 	}),
 	z.strictObject({
 		action: z.literal('portal'),

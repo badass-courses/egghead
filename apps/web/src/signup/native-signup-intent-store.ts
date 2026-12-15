@@ -118,7 +118,7 @@ export type ClaimedSignupCheckout = {
   readonly attempt: number;
   readonly expiresAt: Date;
   /** A session an earlier click opened that has not yet expired. The caller
-   * expires it before opening another, so one intent has one payable session.
+   * returns it instead of opening another: one payable session per identity.
    */
   readonly openSessionId: string | null;
 };
