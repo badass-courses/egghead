@@ -47,6 +47,11 @@ export default function Verify({ userCode }: { userCode: string }) {
 										case 'code-expired':
 											router.push('/activate/failure?message=Code expired.')
 											break
+										case 'editors-only':
+											router.push(
+												'/activate/failure?message=Only builder editors can activate a device.',
+											)
+											break
 										case 'no-verification-found':
 											router.push(
 												'/activate/failure?message=No verification found.',

@@ -1,0 +1,81 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+/**
+ * The Rails API helpers log ids, statuses and field paths, never a person's
+ * email, name, profile values or response headers (which can carry cookies).
+ */
+
+vi.mock("server-only", () => ({}));
+vi.mock("@/db", () => ({
+  db: {
+    query: {
+      users: {
+        findFirst: async () => ({
+          id: "builder-user-1",
+          accounts: [{ provider: "egghead", access_token: "tok", expires_at: null }],
+        }),
+      },
+    },
+  },
+}));
+
+import { getEggheadUserByEmail, getEggheadUserProfile } from "../../src/lib/egghead/auth";
+
+const EMAIL = "private.person@example.test";
+const NAME = "Private Person";
+const COOKIE = "_session_id=secret-cookie-value";
+
+const logged: string[] = [];
+const capture = (...args: unknown[]) => {
+  logged.push(args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" "));
+};
+
+const reply = (status: number, body: unknown) =>
+  vi.fn(
+    async () =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "content-type": "application/json", "set-cookie": COOKIE },
+      }),
+  );
+
+beforeEach(() => {
+  logged.length = 0;
+  for (const level of ["log", "info", "debug", "warn", "error"] as const) {
+    vi.spyOn(console, level).mockImplementation(capture);
+  }
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+const expectNoPii = () => {
+  const all = logged.join("\n");
+  for (const secret of [EMAIL, "private.person", NAME, COOKIE, "secret-cookie-value"]) {
+    expect(all).not.toContain(secret);
+  }
+};
+
+describe("egghead API logs carry no personal data", () => {
+  it("a successful lookup by email returns the user and logs nothing", async () => {
+    vi.stubGlobal("fetch", reply(200, { id: 42, email: EMAIL, name: NAME }));
+    expect(await getEggheadUserByEmail(EMAIL)).toEqual({ id: 42, email: EMAIL, name: NAME });
+    expect(logged).toEqual([]);
+  });
+
+  it("a failed lookup by email logs the status, not the headers or email", async () => {
+    vi.stubGlobal("fetch", reply(503, { error: EMAIL }));
+    await expect(getEggheadUserByEmail(EMAIL)).rejects.toThrow("503");
+    expect(logged.join("\n")).toContain("egghead_user_by_email_failed");
+    expectNoPii();
+  });
+
+  it("a profile that fails the schema logs field paths, not the values", async () => {
+    vi.stubGlobal("fetch", reply(200, { id: 42, email: [EMAIL], full_name: [NAME], name: [NAME] }));
+    await expect(getEggheadUserProfile("builder-user-1")).rejects.toThrow("Failed to parse egghead profile");
+    expect(logged.join("\n")).toContain("egghead_profile_parse_failed");
+    expectNoPii();
+  });
+});

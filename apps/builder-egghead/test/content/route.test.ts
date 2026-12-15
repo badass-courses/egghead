@@ -49,7 +49,8 @@ it("HTTP refuses unauthenticated calls and invalid agent labels before opening t
   expect((await POST(request("agent"))).status).toBe(401);
   const identity = await authenticateDevice("Bearer synthetic-token", async () => ({
     revokedAt: null,
-    expiresAt: null,
+    // A NULL expiry is refused; a live editor token needs a future one.
+    expiresAt: new Date(Date.now() + 60 * 60 * 1000),
     verifiedBy: {
       id: "author",
       roles: [

@@ -62,6 +62,13 @@ const BEARER_API_PREFIXES = [
 
 const EDITOR_ROLES = new Set(['admin', 'contributor'])
 
+/**
+ * The one editor rule: the proxy, device-token authentication and device
+ * approval all use it, so a non-editor can't reach the builder by any door.
+ */
+export const isEditorRole = (roles: readonly string[]) =>
+	roles.some((r) => EDITOR_ROLES.has(r))
+
 const matches = (pathname: string, prefix: string) =>
 	prefix.endsWith('/')
 		? pathname.startsWith(prefix) || pathname === prefix.slice(0, -1)
@@ -86,7 +93,7 @@ const PUBLIC_FILES = new Set([
 ])
 
 export function decideAccess(pathname: string, requester: Requester): Access {
-	const isEditor = requester.signedIn && requester.roles.some((r) => EDITOR_ROLES.has(r))
+	const isEditor = requester.signedIn && isEditorRole(requester.roles)
 
 	if (requester.serverAction) return isEditor ? 'allow' : 'deny'
 
