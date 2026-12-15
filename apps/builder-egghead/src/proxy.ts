@@ -10,12 +10,12 @@ import { auth } from '@/server/auth'
 export const proxy = auth((req) => {
 	const { pathname } = req.nextUrl
 	const user = req.auth?.user as
-		| { id?: string; role?: string; roles?: { name: string }[] }
+		| { id?: string; roles?: { name: string }[] }
 		| undefined
-	const roles = [
-		...(user?.roles ?? []).map((r) => r.name),
-		...(user?.role ? [user.role] : []),
-	]
+	// Only the session's active role assignments count (sec-044). The legacy
+	// users.role column isn't read: removing an assignment doesn't touch it, and
+	// the CASL ability ignores it too.
+	const roles = (user?.roles ?? []).map((r) => r.name)
 
 	const access = decideAccess(pathname, {
 		signedIn: Boolean(user?.id),

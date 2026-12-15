@@ -1,7 +1,7 @@
 import { notFound, redirect } from 'next/navigation'
 import { db } from '@/db'
 import { contentResource } from '@/db/schema'
-import { getPost } from '@/lib/posts-query'
+import { getPost } from '@/lib/posts/read'
 import {
 	Alternative,
 	Channel,

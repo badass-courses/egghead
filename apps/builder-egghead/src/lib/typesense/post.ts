@@ -2,7 +2,7 @@ import 'server-only'
 
 import { getEggheadResource, getEggheadUserProfile } from '@/lib/egghead'
 import { Post, PostAction } from '@/lib/posts'
-import { getCoursesForPost } from '@/lib/posts-query'
+import { getCoursesForPost } from '@/lib/posts/read'
 
 import { createTypesenseClient, getTypesenseCollectionName } from './client'
 import {

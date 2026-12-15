@@ -12,6 +12,7 @@ import { z } from 'zod'
 
 import { userSchema } from '@coursebuilder/core/schemas'
 
+import { activeRoles } from './active-roles'
 import { accountRowMatch } from './auth-account-tokens'
 import egghead from './egghead-auth-provider'
 import { createEggheadSignIn } from './egghead-sign-in'
@@ -119,7 +120,8 @@ export const authOptions: NextAuthConfig = {
 					...session.user,
 					id: user.id,
 					role,
-					roles: userRoles.map((userRole) => userRole.role),
+					// Inactive or deleted assignments and roles grant nothing (sec-044).
+					roles: activeRoles(userRoles),
 				},
 			}
 		},

@@ -4,7 +4,7 @@ import { eggheadPgQuery } from '@/db/eggheadPostgres'
 import { EggheadApiError } from '@/errors/egghead-api-error'
 import { EGGHEAD_LESSON_CREATED_EVENT } from '@/inngest/events/egghead/lesson-created'
 import { inngest } from '@/inngest/inngest.server'
-import { getPost } from '@/lib/posts-query'
+import { getPost } from '@/lib/posts/read'
 import { getServerAuthSession } from '@/server/auth'
 
 import { getEggheadToken, getEggheadUserProfile } from './auth'

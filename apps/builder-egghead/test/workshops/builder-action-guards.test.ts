@@ -19,13 +19,6 @@ const PUBLIC_ACTIONS = new Set([
 	// No data access: logs or redirects only.
 	'app/(content)/posts/[slug]/edit/actions.ts#onPostPublish',
 	'app/(content)/prompts/[slug]/edit/actions.ts#onPromptSave',
-	// Latent: reached only through barrel modules (lib/posts) that a client file
-	// imports for constants and types; no client code calls them. They also run
-	// for device-token API routes and Inngest, which have no session, so the fix
-	// is moving them into server-only modules (follow-up; lib/egghead and the
-	// post writers in lib/posts/write-internal are done).
-	'lib/posts/read.ts#getAllPostIds',
-	'lib/posts/read.ts#getPost',
 ])
 
 const files: string[] = []

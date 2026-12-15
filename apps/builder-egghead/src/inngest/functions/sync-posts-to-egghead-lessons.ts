@@ -1,5 +1,5 @@
 import { eggheadPgQuery } from '@/db/eggheadPostgres'
-import { getAllPostIds, getPost } from '@/lib/posts-query'
+import { getAllPostIds, getPost } from '@/lib/posts/read'
 import { writePostUpdateToDatabase } from '@/lib/posts/write-internal'
 import { z } from 'zod'
 

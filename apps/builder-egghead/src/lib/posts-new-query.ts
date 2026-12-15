@@ -21,7 +21,7 @@ import {
 	ExternalServiceError,
 	PostCreationError,
 } from './errors/post-errors'
-import { getPost } from './posts-query'
+import { getPost } from './posts/read'
 import { createNewPostVersion } from './posts-version-query'
 
 const NewPostInputSchema = z.object({

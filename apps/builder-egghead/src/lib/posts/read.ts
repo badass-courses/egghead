@@ -1,4 +1,4 @@
-'use server'
+import 'server-only'
 
 import { revalidateTag, unstable_cache } from 'next/cache'
 import { redirect } from 'next/navigation'
@@ -21,7 +21,7 @@ import { createNewPostVersion } from '@/lib/posts-version-query'
 import { getPricingData } from '@/lib/pricing-query'
 import { EggheadTag, EggheadTagSchema } from '@/lib/tags'
 // Helper functions that need to be imported
-import { getServerAuthSession } from '@/server/auth'
+import { requireContentEditor } from '@/server/require-editor'
 import { and, asc, count, desc, eq, like, or, sql } from 'drizzle-orm'
 import { z } from 'zod'
 
@@ -39,8 +39,9 @@ import type { MinimalPost } from './types'
  * Search for lessons by title or body text
  */
 export async function searchLessons(searchTerm: string) {
-	const { session } = await getServerAuthSession()
-	const userId = session?.user?.id
+	// Still a server action through the posts-query barrel (the lesson picker
+	// calls it), so it checks the caller: content authors only.
+	const { userId } = await requireContentEditor()
 
 	const lessons = await db.query.contentResource.findMany({
 		where: and(

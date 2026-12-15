@@ -10,7 +10,7 @@ import {
 	countAllMinimalPostsForUser,
 	getCachedMinimalPosts,
 	getCachedMinimalPostsForUser,
-} from '@/lib/posts-query'
+} from '@/lib/posts/read'
 import {
 	getCachedEggheadInstructorForUser,
 	loadEggheadInstructorForUser,

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { getAbility, UserSchema, type User } from "@/ability";
+import { activeRoles } from "./active-roles";
 
 type Assignment = {
   active: boolean;
@@ -46,10 +47,7 @@ export async function authenticateDevice(
     return null;
   const parsed = UserSchema.safeParse({
     ...row.verifiedBy,
-    roles: row.verifiedBy.roles
-      .filter((assignment) => assignment.active && !assignment.deletedAt)
-      .map(({ role }) => role)
-      .filter((role) => role.active && !role.deletedAt),
+    roles: activeRoles(row.verifiedBy.roles),
   });
   if (!parsed.success || parsed.data.roles.length === 0) return null;
   return {

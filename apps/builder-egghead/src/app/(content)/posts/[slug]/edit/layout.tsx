@@ -1,6 +1,6 @@
 import * as React from 'react'
 import { notFound } from 'next/navigation'
-import { getPost } from '@/lib/posts-query'
+import { getPost } from '@/lib/posts/read'
 import { getServerAuthSession } from '@/server/auth'
 
 export default async function EditPostLayout({
