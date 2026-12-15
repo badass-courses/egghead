@@ -2,6 +2,7 @@ import {
 	hostedSignupCheckout,
 	isSignupGuestCustomer,
 	MEMBERSHIP_ORIGIN,
+	NATIVE_SIGNUP_MARK,
 	PRO_PRODUCT,
 	proSeatCents,
 	signupGuestCustomerMetadata,
@@ -11,6 +12,7 @@ import type { Client, Environment } from './requests'
 import { priceFor, verifyPrice } from './stripe'
 
 type SignupCheckout = Extract<MembershipRequest, { action: 'signup-checkout' }>
+type SignupExpire = Extract<MembershipRequest, { action: 'signup-expire' }>
 
 function refuse(): never {
 	throw new Error('Membership operation unavailable')
@@ -65,4 +67,38 @@ export async function runSignupCheckout(
 	)
 		refuse()
 	return { id: session.id, url: session.url, expires_at: session.expires_at, livemode: true }
+}
+
+/** Close a native signup session web can no longer use: a duplicate from a
+ * lost race, one for another plan, or one whose intent metadata is wrong
+ * (Sol r2 pay p1, p3, p4). Only a live subscription session that names this
+ * intent as its client reference and carries the signup mark, and only while
+ * it is open and unpaid. A finished session reports its status untouched.
+ */
+export async function runSignupExpire(stripe: Client, input: SignupExpire) {
+	const session = await stripe.checkout.sessions.retrieve(input.sessionId)
+	if (
+		session.id !== input.sessionId ||
+		!session.livemode ||
+		session.mode !== 'subscription' ||
+		session.client_reference_id !== input.signupIntentId ||
+		session.metadata?.['signup'] !== NATIVE_SIGNUP_MARK
+	)
+		refuse()
+	if (session.status === 'complete' || session.status === 'expired')
+		return { status: session.status }
+	if (
+		session.status !== 'open' ||
+		session.payment_status !== 'unpaid' ||
+		session.payment_intent ||
+		session.subscription
+	)
+		refuse()
+	const closed = await stripe.checkout.sessions.expire(
+		session.id,
+		{},
+		{ idempotencyKey: `egghead-signup-expire:${session.id}` }
+	)
+	if (closed.id !== session.id || closed.status !== 'expired' || !closed.livemode) refuse()
+	return { status: closed.status }
 }

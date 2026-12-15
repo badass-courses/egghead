@@ -36,6 +36,11 @@ export const nativeSignupIntents = mysqlTable(
      * attempt, or a takeover, writes it; a restart never moves it.
      */
     attemptStartedAt: datetime("attemptStartedAt", { mode: "date", fsp: 3 }),
+    /** The current attempt's Stripe order (JSON: CB price, Stripe price,
+     * country), pinned before its create so any click can replay that create
+     * under the same idempotency key. No personal data. A new attempt clears it.
+     */
+    attemptOrder: varchar("attemptOrder", { length: 512 }),
     sessionId: varchar("sessionId", { length: 255 }),
     sessionExpiresAt: datetime("sessionExpiresAt", { mode: "date", fsp: 3 }),
     userId: varchar("userId", { length: 255 }),

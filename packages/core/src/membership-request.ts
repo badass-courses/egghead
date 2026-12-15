@@ -48,7 +48,11 @@ export type MembershipRequest =
       priceId: string;
       country: string;
       stripePriceId: string;
-    };
+    }
+  /** Close one open, unpaid native signup session whose client reference is
+   * this intent (Sol r2 pay p1, p3, p4). Never a pilot or paid session.
+   */
+  | { action: "signup-expire"; signupIntentId: string; sessionId: string };
 
 type Path = typeof MEMBER_PATH | typeof SETUP_PATH;
 

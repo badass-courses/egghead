@@ -144,18 +144,41 @@ async function issueOnce(
 
 const affected = z.tuple([z.object({ affectedRows: z.number() }), z.unknown()]);
 
+/** The parameters of one attempt's Stripe create. Pinned on the intent before
+ * the create, so a replay under the same idempotency key sends the same
+ * request and Stripe returns the original session.
+ */
+export type SignupCheckoutOrder = {
+  readonly priceId: string;
+  readonly stripePriceId: string;
+  readonly country: string;
+};
+const checkoutOrder = z.strictObject({
+  priceId: z.string().min(1).max(191),
+  stripePriceId: z.string().min(1).max(255),
+  country: z.string().max(64),
+});
+function parseCheckoutOrder(value: string | null): SignupCheckoutOrder | null {
+  if (value === null) return null;
+  const parsed = checkoutOrder.safeParse(JSON.parse(value));
+  if (!parsed.success) throw new NativeSignupStoreError("store_failed");
+  return parsed.data;
+}
+
 /** What a click may do with Stripe, decided under the intent row lock. At most
  * one attempt is ever opening, so at most one payable session per identity.
  */
 export type SignupCheckoutStep =
-  /** This click owns a new attempt (state `opening`) and may create its session. */
+  /** This click owns a new attempt (state `opening`): pin its order, then create. */
   | { readonly kind: "open" }
-  /** An earlier click recorded this unexpired session: return it, open nothing. */
+  /** An earlier click recorded this unexpired session: check it, open nothing. */
   | { readonly kind: "reuse"; readonly sessionId: string }
-  /** An earlier click owns the current attempt and has not recorded a session:
-   * find what it created, or wait. Never create under this attempt.
+  /** An earlier click owns the current attempt and recorded no session. With
+   * a pinned order, replay that attempt's create under its own idempotency
+   * key. With none, nothing was ever created under it (the pin comes first),
+   * so a new attempt may begin at once.
    */
-  | { readonly kind: "recover"; readonly openingSince: Date };
+  | { readonly kind: "recover"; readonly order: SignupCheckoutOrder | null };
 
 /** A consumed checkout link: the identity it belongs to, its current attempt
  * and what this click may do. The email never leaves the server.
@@ -197,7 +220,7 @@ export async function claimSignupCheckoutLink(
           sessionId: nativeSignupIntents.sessionId,
           sessionExpiresAt: nativeSignupIntents.sessionExpiresAt,
           expiresAt: nativeSignupIntents.expiresAt,
-          attemptStartedAt: nativeSignupIntents.attemptStartedAt,
+          attemptOrder: nativeSignupIntents.attemptOrder,
         })
         .from(nativeSignupIntents)
         .where(eq(nativeSignupIntents.intentId, parsed.intentId))
@@ -243,13 +266,18 @@ export async function claimSignupCheckoutLink(
         return {
           ...base,
           attempt: intent.attempt,
-          // A missing start time is treated as long past: recover may take over.
-          step: { kind: "recover", openingSince: intent.attemptStartedAt ?? new Date(0) },
+          step: { kind: "recover", order: parseCheckoutOrder(intent.attemptOrder) },
         } as const;
       const attempt = intent.attempt + 1;
       await tx
         .update(nativeSignupIntents)
-        .set({ state: "opening", attempt, attemptStartedAt: now, updatedAt: now })
+        .set({
+          state: "opening",
+          attempt,
+          attemptStartedAt: now,
+          attemptOrder: null,
+          updatedAt: now,
+        })
         .where(eq(nativeSignupIntents.identityHmac, intent.identityHmac));
       return { ...base, attempt, step: { kind: "open" } } as const;
     });
@@ -259,11 +287,11 @@ export async function claimSignupCheckoutLink(
 }
 
 /**
- * Take over a stale or dead attempt: move the intent to `opening` with
- * attempt + 1, only if it is still on the claimed attempt and still open.
- * Null when another click got there first. Used when a recovered attempt
- * found nothing after its grace window, or a reused session turned out to
- * have expired.
+ * Replace the current attempt: move the intent to `opening` with attempt + 1
+ * and no pinned order, only if it is still on the claimed attempt and still
+ * open. Null when another click got there first. Used for an attempt that
+ * never pinned an order, and after a session expired or was closed for
+ * another plan.
  */
 export async function beginSignupCheckoutAttempt(
   database: Database,
@@ -278,6 +306,7 @@ export async function beginSignupCheckoutAttempt(
           state: "opening",
           attempt: claimed.attempt + 1,
           attemptStartedAt: input.now,
+          attemptOrder: null,
           updatedAt: input.now,
         })
         .where(
@@ -297,9 +326,72 @@ export async function beginSignupCheckoutAttempt(
   }
 }
 
-/** Remember the session a claim opened or recovered, only if the intent is
- * still on that attempt. Keeps the intent (and its email) at least as long as
- * the session.
+/**
+ * Pin this attempt's order before its create (Sol r2 pay p2): a compare-and-set
+ * on the attempt, state `opening` and no order yet. False when the attempt was
+ * replaced or already pinned; the click then creates nothing.
+ */
+export async function pinSignupCheckoutOrder(
+  database: Database,
+  input: {
+    readonly claimed: ClaimedSignupCheckout;
+    readonly order: SignupCheckoutOrder;
+    readonly now: Date;
+  },
+) {
+  const { claimed } = input;
+  try {
+    const result = affected.parse(
+      await database
+        .update(nativeSignupIntents)
+        .set({
+          attemptOrder: JSON.stringify(checkoutOrder.parse(input.order)),
+          updatedAt: input.now,
+        })
+        .where(
+          and(
+            eq(nativeSignupIntents.identityHmac, claimed.identityHmac),
+            eq(nativeSignupIntents.intentId, claimed.intentId),
+            eq(nativeSignupIntents.attempt, claimed.attempt),
+            eq(nativeSignupIntents.state, "opening"),
+            isNull(nativeSignupIntents.attemptOrder),
+          ),
+        ),
+    );
+    return result[0].affectedRows === 1;
+  } catch {
+    throw new NativeSignupStoreError("store_failed");
+  }
+}
+
+/** The intent's current attempt and recorded session, read after a lost
+ * compare-and-set. Null once the intent is gone or no longer this intent.
+ */
+export async function currentSignupCheckout(
+  database: Database,
+  claimed: ClaimedSignupCheckout,
+): Promise<{ readonly attempt: number; readonly sessionId: string | null } | null> {
+  try {
+    const [row] = await database
+      .select({ attempt: nativeSignupIntents.attempt, sessionId: nativeSignupIntents.sessionId })
+      .from(nativeSignupIntents)
+      .where(
+        and(
+          eq(nativeSignupIntents.identityHmac, claimed.identityHmac),
+          eq(nativeSignupIntents.intentId, claimed.intentId),
+          eq(nativeSignupIntents.state, "session_open"),
+        ),
+      );
+    return row ?? null;
+  } catch {
+    throw new NativeSignupStoreError("store_failed");
+  }
+}
+
+/** Record the session this attempt created, by compare-and-set on the attempt
+ * and state `opening` (Sol r2 pay p1). False when another click recorded first
+ * or replaced the attempt. Keeps the intent (and its email) at least as long
+ * as the session.
  */
 export async function recordSignupCheckoutSession(
   database: Database,
@@ -312,26 +404,29 @@ export async function recordSignupCheckoutSession(
 ) {
   const { claimed } = input;
   try {
-    await database
-      .update(nativeSignupIntents)
-      .set({
-        sessionId: input.sessionId,
-        sessionExpiresAt: input.sessionExpiresAt,
-        expiresAt:
-          input.sessionExpiresAt.getTime() > claimed.expiresAt.getTime()
-            ? input.sessionExpiresAt
-            : claimed.expiresAt,
-        state: "session_open",
-        updatedAt: input.now,
-      })
-      .where(
-        and(
-          eq(nativeSignupIntents.identityHmac, claimed.identityHmac),
-          eq(nativeSignupIntents.intentId, claimed.intentId),
-          eq(nativeSignupIntents.attempt, claimed.attempt),
-          inArray(nativeSignupIntents.state, ["opening", "session_open"]),
+    const result = affected.parse(
+      await database
+        .update(nativeSignupIntents)
+        .set({
+          sessionId: input.sessionId,
+          sessionExpiresAt: input.sessionExpiresAt,
+          expiresAt:
+            input.sessionExpiresAt.getTime() > claimed.expiresAt.getTime()
+              ? input.sessionExpiresAt
+              : claimed.expiresAt,
+          state: "session_open",
+          updatedAt: input.now,
+        })
+        .where(
+          and(
+            eq(nativeSignupIntents.identityHmac, claimed.identityHmac),
+            eq(nativeSignupIntents.intentId, claimed.intentId),
+            eq(nativeSignupIntents.attempt, claimed.attempt),
+            eq(nativeSignupIntents.state, "opening"),
+          ),
         ),
-      );
+    );
+    return result[0].affectedRows === 1;
   } catch {
     throw new NativeSignupStoreError("store_failed");
   }

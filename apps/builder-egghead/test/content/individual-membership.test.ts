@@ -640,6 +640,51 @@ it('native signup checkout refuses a session Stripe returns for another intent, 
 	}
 	expect(f.open).toHaveBeenCalledTimes(8)
 })
+it('native signup expire (Sol r2 pay): only an open unpaid signup session of this intent, behind both switches', async () => {
+	const f = signupFixture()
+	const request = { action: 'signup-expire', signupIntentId: intentId, sessionId: 'cs_live_guest' }
+	const session = { ...f.signupSession, payment_status: 'unpaid', payment_intent: null, subscription: null }
+	expect((await f.send(request)).status).toBe(503)
+	expect((await f.send(request, { ...signupLive, EGGHEAD_MEMBERSHIP_SALES: undefined })).status).toBe(
+		503
+	)
+	expect(f.lookup).not.toHaveBeenCalled()
+	for (const input of [
+		{ ...request, sessionId: 'cs_test_guest' },
+		{ ...request, signupIntentId: 'x' },
+		{ ...request, userId },
+	])
+		expect((await f.send(input, signupLive)).status).toBe(400)
+	const other = '22222222-3333-4444-8555-666666666666'
+	for (const patch of [
+		{ status: 'complete' },
+		{ status: 'expired' },
+		{ client_reference_id: other },
+		{ client_reference_id: userId },
+		{ livemode: false },
+		{ mode: 'payment' },
+		{ metadata: { ...f.params.metadata, signup: 'rails' } },
+		{ payment_status: 'paid' },
+		{ payment_intent: 'pi_processing' },
+		{ subscription: 'sub_created' },
+	]) {
+		f.lookup.mockResolvedValueOnce({ ...session, ...patch })
+		expect((await f.send(request, signupLive)).status).toBe('status' in patch ? 200 : 503)
+	}
+	expect(f.close).not.toHaveBeenCalled()
+	// Another intent's metadata on this intent's session (p3) is still closed.
+	f.lookup.mockResolvedValueOnce({
+		...session,
+		metadata: { ...f.params.metadata, signup_intent_id: other },
+	})
+	f.close.mockResolvedValueOnce({ ...session, status: 'expired' })
+	expect(await (await f.send(request, signupLive)).json()).toEqual({ status: 'expired' })
+	expect(f.close).toHaveBeenCalledWith(
+		'cs_live_guest',
+		{},
+		{ idempotencyKey: 'egghead-signup-expire:cs_live_guest' }
+	)
+})
 it('native signup checkout: a new guest customer and one seat, and the same intent and attempt get the same session', async () => {
 	const f = signupFixture()
 	for (let i = 0; i < 2; i++) {

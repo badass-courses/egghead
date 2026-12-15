@@ -15,7 +15,7 @@ import type { MembershipRequest } from '@egghead/core/membership-request'
 import { isErasureSentinelUser } from '@egghead/core/erasure-sentinel'
 import type { Client, Environment } from './requests'
 import { checkProfile } from './portal'
-import { runSignupCheckout } from './signup'
+import { runSignupCheckout, runSignupExpire } from './signup'
 
 function refuse(): never {
 	throw new Error('Membership operation unavailable')
@@ -79,7 +79,7 @@ export async function verifyPrice(
 	)
 		refuse()
 }
-type WithCustomer = Exclude<MembershipRequest, { action: 'customer' | 'signup-checkout' }>
+type WithCustomer = Exclude<MembershipRequest, { action: 'customer' | 'signup-checkout' | 'signup-expire' }>
 async function authorizedCustomer(stripe: Client, input: WithCustomer) {
 	const customer = await stripe.customers.retrieve(input.customerId)
 	if (
@@ -149,6 +149,7 @@ export async function runPayment(
 	env: Environment
 ) {
 	if (input.action === 'signup-checkout') return runSignupCheckout(stripe, input, env)
+	if (input.action === 'signup-expire') return runSignupExpire(stripe, input)
 	if (input.action === 'customer') {
 		const customer = await stripe.customers.create(
 			{ email: input.email, metadata: membershipCustomerMetadata(input.userId) },

@@ -1,5 +1,5 @@
 import type { ProInterval } from "../subscriptions/public-offer";
-import type { ClaimedSignupCheckout } from "./native-signup-intent-store";
+import type { ClaimedSignupCheckout, SignupCheckoutOrder } from "./native-signup-intent-store";
 import type { SignupRoute } from "./signup-route";
 
 /** What the buyer picked on the click page. The quote is re-checked against
@@ -30,12 +30,8 @@ export type SignupCheckoutRefusal =
   | "needs-support";
 
 export type SignupCheckoutOpen =
-  | {
-      readonly kind: "opened";
-      readonly session: OpenedSignupSession;
-      /** The attempt that owns the session; the click records it under this. */
-      readonly claimed: ClaimedSignupCheckout;
-    }
+  /** A recorded, open session of this intent at the buyer's selected price. */
+  | { readonly kind: "opened"; readonly session: OpenedSignupSession }
   | { readonly kind: "refused"; readonly reason: SignupCheckoutRefusal };
 
 export type SignupCheckoutDeps = {
@@ -47,15 +43,11 @@ export type SignupCheckoutDeps = {
     readonly emailNormalized: string;
     readonly plan: ProInterval | null;
   }) => Promise<void>;
+  /** Opens, reuses or recovers the session and records it (openSignupSession). */
   readonly open: (
     claimed: ClaimedSignupCheckout,
     selection: SignupCheckoutSelection,
   ) => Promise<SignupCheckoutOpen>;
-  readonly record: (
-    claimed: ClaimedSignupCheckout,
-    session: OpenedSignupSession,
-    now: Date,
-  ) => Promise<void>;
   readonly now: () => Date;
 };
 
@@ -89,7 +81,6 @@ export async function continueSignupCheckout(
   }
   const opened = await deps.open(claimed, input.selection);
   if (opened.kind === "refused") return opened;
-  await deps.record(opened.claimed, opened.session, deps.now());
   return { kind: "redirect", url: opened.session.url };
 }
 
@@ -102,12 +93,6 @@ export function signupCustomerIdempotencyKey(intentId: string, attempt: number) 
   return `egghead-signup-customer:${intentId}:${attempt}`;
 }
 
-/** How long an `opening` attempt may show nothing before another click may
- * replace it. Far longer than any Stripe or builder call, so a create still
- * in flight finishes (and is then found) before a second attempt can start.
- */
-export const SIGNUP_OPENING_GRACE_MS = 10 * 60 * 1000;
-
 /** The fields of a Stripe Checkout Session this flow reads. */
 export type SignupStripeSession = {
   readonly id: string;
@@ -115,6 +100,8 @@ export type SignupStripeSession = {
   readonly status: "open" | "complete" | "expired" | null;
   readonly clientReferenceId: string | null;
   readonly metadataIntentId: string | null;
+  /** The CB price the session sells, from its metadata. */
+  readonly metadataPriceId: string | null;
   /** Unix seconds. */
   readonly expiresAt: number;
   readonly livemode: boolean;
@@ -122,90 +109,146 @@ export type SignupStripeSession = {
 
 export type SignupSessionPorts = {
   readonly live: boolean;
+  /** Stripe's current view. A create's own reply can be a cached replay. */
   readonly retrieve: (sessionId: string) => Promise<SignupStripeSession>;
-  /** Sessions of any status created since `since` whose client_reference_id is
-   * this intent: what an earlier click may have created without recording.
+  /** Create, or replay, the session for this attempt under its idempotency
+   * keys with exactly this order. Returns the session id.
    */
-  readonly findSessions: (intentId: string, since: Date) => Promise<readonly SignupStripeSession[]>;
-  /** Create the session for this attempt, under its idempotency keys. */
-  readonly create: (claimed: ClaimedSignupCheckout) => Promise<SignupStripeSession>;
+  readonly create: (owner: ClaimedSignupCheckout, order: SignupCheckoutOrder) => Promise<string>;
+  /** Close an open, unpaid session of this intent (live: through the builder). */
+  readonly expire: (sessionId: string) => Promise<void>;
   readonly billingElsewhere: (emailNormalized: string) => Promise<boolean>;
-  /** beginSignupCheckoutAttempt: take over a dead attempt, or null if another click did. */
+  /** beginSignupCheckoutAttempt: a new attempt, or null if another click moved first. */
   readonly begin: (claimed: ClaimedSignupCheckout) => Promise<ClaimedSignupCheckout | null>;
+  /** pinSignupCheckoutOrder: false if the attempt moved or is already pinned. */
+  readonly pin: (owner: ClaimedSignupCheckout, order: SignupCheckoutOrder) => Promise<boolean>;
+  /** recordSignupCheckoutSession: compare-and-set on the attempt and `opening`. */
+  readonly record: (owner: ClaimedSignupCheckout, session: OpenedSignupSession) => Promise<boolean>;
+  /** The intent's recorded session after a lost record, if any. */
+  readonly current: (
+    claimed: ClaimedSignupCheckout,
+  ) => Promise<{ readonly sessionId: string | null } | null>;
   /** Value-free: a fixed code and the session's support reference only. */
   readonly alert: (code: string, sessionId: string) => void;
-  readonly now: () => Date;
 };
 
 const refused = (reason: SignupCheckoutRefusal) => ({ kind: "refused", reason }) as const;
+/** Bounds the new attempts one click may begin (expired or wrong-plan sessions). */
+const MAX_NEW_ATTEMPTS = 2;
 
 /**
- * Turn a claim into at most one payable session for the intent:
- * - `open`: this click owns a new attempt; check billing, then create.
- * - `reuse`: return the recorded session if it is still this intent's and
- *   open. A paid one means already paid. An open session for anything else
- *   is refused and alerted, never shadowed by a second. An expired one hands
- *   the intent to a new attempt.
- * - `recover`: an earlier click owns the attempt. If Stripe shows a paid
- *   session for the intent, it is already paid. Return an open one it created.
- *   Otherwise wait out the grace window, then take over with a new attempt.
+ * Turn a claim into exactly one recorded, payable session for the intent, at
+ * the price this click validated (`order`). Every session the click reaches,
+ * recorded or created, is checked against Stripe's current view:
+ * - another intent's metadata on this intent's session: closed, alerted,
+ *   refused (Sol r2 pay p3);
+ * - paid: already paid;
+ * - expired: a new attempt;
+ * - open for another price: closed, then a new attempt (p4);
+ * - open for this price: used.
+ * Steps:
+ * - `open`: check billing, pin the order (p2), create, record by
+ *   compare-and-set. A lost record closes the session just created unless it
+ *   is the one recorded, then reuses the recorded one (p1).
+ * - `reuse`: the recorded session, checked as above.
+ * - `recover`: an attempt another click owns. No pinned order means nothing
+ *   was created under it, so begin a new attempt. A pinned order is replayed
+ *   under the attempt's own idempotency key: Stripe returns the original
+ *   session, or, past its 24-hour key window when that session has expired
+ *   anyway, the one new one. Never a list or a grace window.
  */
 export async function openSignupSession(
   claimed: ClaimedSignupCheckout,
+  order: SignupCheckoutOrder,
   ports: SignupSessionPorts,
 ): Promise<SignupCheckoutOpen> {
   const ours = (session: SignupStripeSession) =>
-    session.status === "open" &&
-    session.url !== null &&
-    session.clientReferenceId === claimed.intentId &&
-    session.metadataIntentId === claimed.intentId;
-  const opened = (session: SignupStripeSession, owner: ClaimedSignupCheckout) => {
+    session.clientReferenceId === claimed.intentId && session.metadataIntentId === claimed.intentId;
+  const opened = (session: SignupStripeSession) => {
     if (session.livemode !== ports.live || !session.url)
       throw new Error("Invalid Stripe checkout session");
     return {
       kind: "opened",
       session: { id: session.id, url: session.url, expiresAt: new Date(session.expiresAt * 1000) },
-      claimed: owner,
     } as const;
   };
-  const fresh = async (owner: ClaimedSignupCheckout) => {
-    if (await ports.billingElsewhere(owner.emailNormalized)) return refused("billing-elsewhere");
-    const created = await ports.create(owner);
-    if (!ours(created)) throw new Error("Invalid Stripe checkout session");
-    return opened(created, owner);
-  };
-  const takeOver = async () => {
-    const next = await ports.begin(claimed);
-    return next ? fresh(next) : refused("checkout-pending");
+  const closeIfOpen = async (session: SignupStripeSession) => {
+    if (session.status === "open") await ports.expire(session.id);
   };
 
-  const step = claimed.step;
-  if (step.kind === "open") return fresh(claimed);
-  if (step.kind === "reuse") {
-    const prior = await ports.retrieve(step.sessionId);
-    if (prior.status === "complete") return refused("already-paid");
-    if (prior.status === "open") {
-      if (ours(prior)) return opened(prior, claimed);
-      ports.alert("signup-session-mismatch", prior.id);
+  type Check =
+    | { readonly kind: "use"; readonly session: SignupStripeSession }
+    | { readonly kind: "replace" }
+    | SignupCheckoutOpen;
+  /** Stripe's current view of a session this click reached. `own` is false
+   * for another click's recorded session: a price mismatch then waits instead
+   * of closing that click's checkout.
+   */
+  const check = async (id: string, own = true): Promise<Check> => {
+    const session = await ports.retrieve(id);
+    if (session.id !== id || session.livemode !== ports.live)
+      throw new Error("Invalid Stripe checkout session");
+    if (!ours(session)) {
+      // Only a session naming this intent can be closed from here.
+      if (session.clientReferenceId === claimed.intentId) await closeIfOpen(session);
+      ports.alert("signup-session-mismatch", session.id);
       return refused("needs-support");
     }
-    return takeOver();
+    if (session.status === "complete") return refused("already-paid");
+    if (session.status !== "open" || !session.url) return { kind: "replace" };
+    if (session.metadataPriceId !== order.priceId) {
+      if (!own) return refused("checkout-pending");
+      await ports.expire(session.id);
+      return { kind: "replace" };
+    }
+    return { kind: "use", session };
+  };
+
+  const replace = async (
+    from: ClaimedSignupCheckout,
+    left: number,
+  ): Promise<SignupCheckoutOpen> => {
+    if (left <= 0) return refused("checkout-pending");
+    const next = await ports.begin(from);
+    return next ? fresh(next, left - 1) : refused("checkout-pending");
+  };
+  /** After a lost record: reuse what is recorded if it fits, else wait. */
+  const recorded = async (created: SignupStripeSession): Promise<SignupCheckoutOpen> => {
+    const current = await ports.current(claimed);
+    if (current?.sessionId === created.id) return opened(created);
+    await closeIfOpen(created);
+    if (!current?.sessionId) return refused("checkout-pending");
+    const result = await check(current.sessionId, false);
+    if (result.kind === "use") return opened(result.session);
+    return result.kind === "replace" ? refused("checkout-pending") : result;
+  };
+  /** Create or replay under `owner`'s attempt with `pinned`, then record it. */
+  const settle = async (
+    owner: ClaimedSignupCheckout,
+    pinned: SignupCheckoutOrder,
+    left: number,
+  ): Promise<SignupCheckoutOpen> => {
+    const result = await check(await ports.create(owner, pinned));
+    if (result.kind === "replace") return replace(owner, left);
+    if (result.kind !== "use") return result;
+    if (await ports.record(owner, opened(result.session).session)) return opened(result.session);
+    return recorded(result.session);
+  };
+  async function fresh(owner: ClaimedSignupCheckout, left: number): Promise<SignupCheckoutOpen> {
+    if (await ports.billingElsewhere(owner.emailNormalized)) return refused("billing-elsewhere");
+    if (!(await ports.pin(owner, order))) return refused("checkout-pending");
+    return settle(owner, order, left);
   }
-  const sessions = (await ports.findSessions(claimed.intentId, step.openingSince)).filter(
-    (session) =>
-      session.clientReferenceId === claimed.intentId &&
-      session.metadataIntentId === claimed.intentId,
-  );
-  if (sessions.some((session) => session.status === "complete")) return refused("already-paid");
-  const found = sessions.filter(ours);
-  if (found.length > 1) {
-    for (const session of found) ports.alert("signup-session-duplicate", session.id);
-    return refused("needs-support");
+
+  const step = claimed.step;
+  if (step.kind === "open") return fresh(claimed, MAX_NEW_ATTEMPTS);
+  if (step.kind === "reuse") {
+    const result = await check(step.sessionId);
+    if (result.kind === "use") return opened(result.session);
+    return result.kind === "replace" ? replace(claimed, MAX_NEW_ATTEMPTS) : result;
   }
-  const [only] = found;
-  if (only) return opened(only, claimed);
+  if (!step.order) return replace(claimed, MAX_NEW_ATTEMPTS);
+  // A replay can create the attempt's first session: billing first.
   if (await ports.billingElsewhere(claimed.emailNormalized)) return refused("billing-elsewhere");
-  if (ports.now().getTime() - step.openingSince.getTime() < SIGNUP_OPENING_GRACE_MS)
-    return refused("checkout-pending");
-  return takeOver();
+  return settle(claimed, step.order, MAX_NEW_ATTEMPTS);
 }

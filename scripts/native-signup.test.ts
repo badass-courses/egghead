@@ -21,14 +21,16 @@ import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import {
   continueSignupCheckout,
   openSignupSession,
-  SIGNUP_OPENING_GRACE_MS,
   type SignupSessionPorts,
   type SignupStripeSession,
   signupCheckoutIdempotencyKey,
   type SignupCheckoutDeps,
   type SignupCheckoutOpen,
 } from "../apps/web/src/signup/native-signup-checkout";
-import type { ClaimedSignupCheckout } from "../apps/web/src/signup/native-signup-intent-store";
+import type {
+  ClaimedSignupCheckout,
+  SignupCheckoutOrder,
+} from "../apps/web/src/signup/native-signup-intent-store";
 import {
   hostedSignupCheckout,
   isSignupGuestCustomer,
@@ -304,7 +306,6 @@ function checkoutDeps(
   open: SignupCheckoutOpen = {
     kind: "opened",
     session: { id: "cs_test_1", url: "https://checkout.example/cs_test_1", expiresAt: new Date(0) },
-    claimed: { ...CLAIMED, attempt: 3 },
   },
 ) {
   const calls: string[] = [];
@@ -324,27 +325,18 @@ function checkoutDeps(
       calls.push(`open:${selection.priceId}`);
       return open;
     },
-    record: async (owner, session) => {
-      calls.push(`record:${session.id}:${owner.attempt}`);
-    },
     now: () => new Date("2026-12-15T12:00:00.000Z"),
   };
   return { calls, deps };
 }
 
-void test("checkout click: a native route opens one session, records it and redirects to Stripe", async () => {
+void test("checkout click: a native route opens its one session and redirects to Stripe", async () => {
   const { calls, deps } = checkoutDeps({ kind: "cb_new" });
   assert.deepEqual(await continueSignupCheckout({ linkToken: LINK, selection: SELECTION }, deps), {
     kind: "redirect",
     url: "https://checkout.example/cs_test_1",
   });
-  assert.deepEqual(calls, [
-    "claim:true",
-    "route:true",
-    "open:egghead-pro-monthly",
-    // Recorded under the attempt that owns the session, not the claim's.
-    "record:cs_test_1:3",
-  ]);
+  assert.deepEqual(calls, ["claim:true", "route:true", "open:egghead-pro-monthly"]);
 });
 
 void test("checkout click: an unusable link touches nothing else", async () => {
@@ -443,206 +435,388 @@ void test("the signed-out start needs the flag and constrained auth, or it keeps
   }
 });
 
-const AT = new Date("2026-12-15T12:00:00.000Z");
-const stripeSession = (patch: Partial<SignupStripeSession> = {}): SignupStripeSession => ({
-  id: "cs_test_open",
-  url: "https://checkout.stripe.com/c/pay/cs_test_open",
-  status: "open",
-  clientReferenceId: INTENT,
-  metadataIntentId: INTENT,
-  expiresAt: 1_800_000_000,
-  livemode: false,
-  ...patch,
-});
+// openSignupSession against a stateful fake: Stripe with real idempotency-key
+// replay, and an intent row with the store's compare-and-set rules (the MySQL
+// suite proves the store keeps them). Every test ends by counting the
+// intent's payable sessions.
+const MONTHLY: SignupCheckoutOrder = {
+  priceId: "egghead-pro-monthly",
+  stripePriceId: "price_monthly",
+  country: "US",
+};
+const ANNUAL: SignupCheckoutOrder = {
+  priceId: "egghead-pro-annual",
+  stripePriceId: "price_annual",
+  country: "US",
+};
+type IntentRow = {
+  attempt: number;
+  state: "started" | "opening" | "session_open";
+  order: SignupCheckoutOrder | null;
+  sessionId: string | null;
+};
 
-function sessionPorts(
-  options: {
-    retrieved?: SignupStripeSession;
-    found?: SignupStripeSession[];
-    billingElsewhere?: boolean;
-    begins?: boolean;
-    now?: Date;
-  } = {},
+function stripeWorld(
+  intent: IntentRow = { attempt: 1, state: "started", order: null, sessionId: null },
 ) {
-  const calls: string[] = [];
-  const ports: SignupSessionPorts = {
+  const sessions = new Map<string, SignupStripeSession>();
+  const keys = new Map<string, { order: SignupCheckoutOrder; id: string }>();
+  const log: string[] = [];
+  let made = 0;
+  let billingElsewhere = false;
+  const add = (patch: Partial<SignupStripeSession> & { id: string }) =>
+    sessions.set(patch.id, {
+      url: `https://checkout.stripe.com/c/pay/${patch.id}`,
+      status: "open",
+      clientReferenceId: INTENT,
+      metadataIntentId: INTENT,
+      metadataPriceId: MONTHLY.priceId,
+      expiresAt: 1_800_000_000,
+      livemode: false,
+      ...patch,
+    });
+  /** The claim's decision under the intent lock (claimSignupCheckoutLink). */
+  const claim = (): ClaimedSignupCheckout => {
+    const base = { ...CLAIMED, attempt: intent.attempt };
+    if (intent.state === "session_open" && intent.sessionId)
+      return { ...base, step: { kind: "reuse", sessionId: intent.sessionId } };
+    if (intent.state === "opening")
+      return { ...base, step: { kind: "recover", order: intent.order } };
+    intent.attempt += 1;
+    intent.state = "opening";
+    intent.order = null;
+    return { ...base, attempt: intent.attempt, step: { kind: "open" } };
+  };
+  const ports = (hooks: { beforeCreate?: () => Promise<void> } = {}): SignupSessionPorts => ({
     live: false,
     retrieve: async (id) => {
-      calls.push(`retrieve:${id}`);
-      return options.retrieved ?? stripeSession();
+      const session = sessions.get(id);
+      if (!session) throw new Error(`no such session ${id}`);
+      return session;
     },
-    findSessions: async (intentId, since) => {
-      calls.push(`find:${intentId === INTENT}:${since.toISOString()}`);
-      return options.found ?? [];
+    create: async (owner, order) => {
+      await hooks.beforeCreate?.();
+      const key = signupCheckoutIdempotencyKey(owner.intentId, owner.attempt);
+      const prior = keys.get(key);
+      if (prior) {
+        // Stripe refuses a replayed key with other parameters.
+        assert.deepEqual(prior.order, order, "replay must send the same request");
+        log.push(`replay:${owner.attempt}`);
+        return prior.id;
+      }
+      made += 1;
+      const id = `cs_test_${made}`;
+      add({ id, metadataPriceId: order.priceId });
+      keys.set(key, { order, id });
+      log.push(`create:${owner.attempt}:${order.priceId}`);
+      return id;
     },
-    create: async (claimed) => {
-      calls.push(`create:${claimed.attempt}`);
-      return stripeSession({ id: `cs_test_new_${claimed.attempt}` });
+    expire: async (id) => {
+      const session = sessions.get(id);
+      assert.equal(session?.status, "open", "only an open session is expired");
+      if (session) sessions.set(id, { ...session, status: "expired" });
+      log.push(`expire:${id}`);
     },
-    billingElsewhere: async () => {
-      calls.push("billing");
-      return options.billingElsewhere ?? false;
+    billingElsewhere: async () => billingElsewhere,
+    begin: async (from) => {
+      if (from.attempt !== intent.attempt || intent.state === "started") return null;
+      intent.attempt += 1;
+      intent.state = "opening";
+      intent.order = null;
+      log.push(`begin:${intent.attempt}`);
+      return { ...from, attempt: intent.attempt, step: { kind: "open" } };
     },
-    begin: async (claimed) => {
-      calls.push(`begin:${claimed.attempt}`);
-      return options.begins === false
-        ? null
-        : { ...claimed, attempt: claimed.attempt + 1, step: { kind: "open" } };
+    pin: async (owner, order) => {
+      if (owner.attempt !== intent.attempt || intent.state !== "opening" || intent.order)
+        return false;
+      intent.order = order;
+      return true;
     },
+    record: async (owner, session) => {
+      if (owner.attempt !== intent.attempt || intent.state !== "opening") return false;
+      intent.state = "session_open";
+      intent.sessionId = session.id;
+      log.push(`record:${session.id}`);
+      return true;
+    },
+    current: async () => (intent.state === "session_open" ? { sessionId: intent.sessionId } : null),
     alert: (code, id) => {
-      calls.push(`alert:${code}:${id}`);
+      log.push(`alert:${code}:${id}`);
     },
-    now: () => options.now ?? AT,
+  });
+  const payable = () => [...sessions.values()].filter((session) => session.status === "open");
+  return {
+    intent,
+    sessions,
+    log,
+    add,
+    claim,
+    ports,
+    payable,
+    elsewhere: () => {
+      billingElsewhere = true;
+    },
   };
-  return { calls, ports };
 }
-const reuse = (sessionId: string): ClaimedSignupCheckout => ({
-  ...CLAIMED,
-  step: { kind: "reuse", sessionId },
-});
-const recover = (openingSince: Date): ClaimedSignupCheckout => ({
-  ...CLAIMED,
-  step: { kind: "recover", openingSince },
-});
-const outcome = (result: Awaited<ReturnType<typeof openSignupSession>>) =>
-  result.kind === "opened"
-    ? `opened:${result.session.id}:${result.claimed.attempt}`
-    : `refused:${result.reason}`;
+const outcome = (result: SignupCheckoutOpen) =>
+  result.kind === "opened" ? `opened:${result.session.id}` : `refused:${result.reason}`;
+/** A promise and the function that settles it. */
+function gate() {
+  const settle: { open?: () => void } = {};
+  const shut = new Promise<void>((resolve) => {
+    settle.open = resolve;
+  });
+  return { shut, open: () => settle.open?.() };
+}
 
-void test("open step: billing is checked, then exactly one create under this attempt", async () => {
-  const fresh = sessionPorts();
-  assert.equal(outcome(await openSignupSession(CLAIMED, fresh.ports)), "opened:cs_test_new_2:2");
-  assert.deepEqual(fresh.calls, ["billing", "create:2"]);
-  const elsewhere = sessionPorts({ billingElsewhere: true });
+void test("open step: billing first, then pin, one create under this attempt, and a recorded session", async () => {
+  const world = stripeWorld();
   assert.equal(
-    outcome(await openSignupSession(CLAIMED, elsewhere.ports)),
+    outcome(await openSignupSession(world.claim(), MONTHLY, world.ports())),
+    "opened:cs_test_1",
+  );
+  assert.deepEqual(world.log, ["create:2:egghead-pro-monthly", "record:cs_test_1"]);
+  assert.deepEqual(world.intent, {
+    attempt: 2,
+    state: "session_open",
+    order: MONTHLY,
+    sessionId: "cs_test_1",
+  });
+  const elsewhere = stripeWorld();
+  elsewhere.elsewhere();
+  assert.equal(
+    outcome(await openSignupSession(elsewhere.claim(), MONTHLY, elsewhere.ports())),
     "refused:billing-elsewhere",
   );
-  assert.deepEqual(elsewhere.calls, ["billing"]);
+  assert.equal(elsewhere.intent.order, null);
+  assert.deepEqual(elsewhere.log, []);
 });
 
-void test("reuse step: an open session of this intent is returned and nothing is created", async () => {
-  const { calls, ports } = sessionPorts();
+void test("p1: a claimant delayed before its pin finds its attempt replaced and creates nothing", async () => {
+  const world = stripeWorld();
+  const slow = world.claim();
+  // A second click recovers the unpinned attempt at once: no grace window.
+  const other = world.claim();
+  assert.deepEqual(other.step, { kind: "recover", order: null });
+  assert.equal(outcome(await openSignupSession(other, MONTHLY, world.ports())), "opened:cs_test_1");
   assert.equal(
-    outcome(await openSignupSession(reuse("cs_test_open"), ports)),
-    "opened:cs_test_open:2",
+    outcome(await openSignupSession(slow, MONTHLY, world.ports())),
+    "refused:checkout-pending",
   );
-  assert.deepEqual(calls, ["retrieve:cs_test_open"]);
-  const paid = sessionPorts({ retrieved: stripeSession({ status: "complete" }) });
+  assert.deepEqual(world.log, ["begin:3", "create:3:egghead-pro-monthly", "record:cs_test_1"]);
+  assert.equal(world.payable().length, 1);
+});
+
+void test("p1: a claimant delayed past a recovery that replayed its create gets the same session, recorded once", async () => {
+  const world = stripeWorld();
+  const slow = world.claim();
+  const wait = gate();
+  const paused = openSignupSession(slow, MONTHLY, world.ports({ beforeCreate: () => wait.shut }));
+  // Let the slow click pin its order, then stall it before Stripe.
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(world.intent.order, MONTHLY);
+  const other = world.claim();
+  assert.deepEqual(other.step, { kind: "recover", order: MONTHLY });
+  assert.equal(outcome(await openSignupSession(other, MONTHLY, world.ports())), "opened:cs_test_1");
+  wait.open();
+  assert.equal(outcome(await paused), "opened:cs_test_1");
+  assert.deepEqual(world.log, ["create:2:egghead-pro-monthly", "record:cs_test_1", "replay:2"]);
+  assert.equal(world.payable().length, 1);
+});
+
+void test("p1: a lost record closes the session just created and waits on the recorded one", async () => {
+  const world = stripeWorld();
+  const slow = world.claim();
+  const wait = gate();
+  const paused = openSignupSession(slow, MONTHLY, world.ports({ beforeCreate: () => wait.shut }));
+  await new Promise((resolve) => setImmediate(resolve));
+  // The other tab picked annual: it replays the pinned monthly create, closes
+  // that session for its own plan, and opens annual on a new attempt.
+  const other = world.claim();
+  assert.equal(outcome(await openSignupSession(other, ANNUAL, world.ports())), "opened:cs_test_2");
+  wait.open();
+  // The slow click's create replays the (now closed) monthly session; its new
+  // attempt loses to the other tab's, and it never closes the annual session.
+  assert.equal(outcome(await paused), "refused:checkout-pending");
+  assert.deepEqual(world.log, [
+    "create:2:egghead-pro-monthly",
+    "expire:cs_test_1",
+    "begin:3",
+    "create:3:egghead-pro-annual",
+    "record:cs_test_2",
+    "replay:2",
+  ]);
+  assert.deepEqual(
+    world.payable().map((session) => session.id),
+    ["cs_test_2"],
+  );
+});
+
+void test("p1: a record lost to a session that fits this click reuses it, closing the duplicate", async () => {
+  const world = stripeWorld({ attempt: 4, state: "opening", order: null, sessionId: null });
+  world.add({ id: "cs_test_recorded" });
+  const claimed = { ...CLAIMED, attempt: 4, step: { kind: "open" } } as const;
+  const ports = world.ports({
+    beforeCreate: async () => {
+      // Another click records its own session on this attempt first.
+      world.intent.state = "session_open";
+      world.intent.sessionId = "cs_test_recorded";
+    },
+  });
   assert.equal(
-    outcome(await openSignupSession(reuse("cs_test_open"), paid.ports)),
+    outcome(await openSignupSession(claimed, MONTHLY, ports)),
+    "opened:cs_test_recorded",
+  );
+  assert.deepEqual(world.log, ["create:4:egghead-pro-monthly", "expire:cs_test_1"]);
+  assert.deepEqual(
+    world.payable().map((session) => session.id),
+    ["cs_test_recorded"],
+  );
+});
+
+void test("p2: recovery replays the attempt's own key with its pinned order; no list, no scan", async () => {
+  const world = stripeWorld();
+  const first = world.claim();
+  assert.equal(outcome(await openSignupSession(first, MONTHLY, world.ports())), "opened:cs_test_1");
+  // The recorded state is lost (as if the record never landed): replay only.
+  world.intent.state = "opening";
+  world.intent.sessionId = null;
+  const again = world.claim();
+  assert.deepEqual(again.step, { kind: "recover", order: MONTHLY });
+  assert.equal(outcome(await openSignupSession(again, MONTHLY, world.ports())), "opened:cs_test_1");
+  assert.deepEqual(world.log.slice(-2), ["replay:2", "record:cs_test_1"]);
+  assert.equal(world.payable().length, 1);
+  // The ports have no way to list or search sessions.
+  assert.equal("findSessions" in world.ports(), false);
+});
+
+void test("p2: a replay that finds the session paid is already paid; one that finds it expired opens a new attempt", async () => {
+  const paid = stripeWorld();
+  await openSignupSession(paid.claim(), MONTHLY, paid.ports());
+  paid.sessions.set("cs_test_1", {
+    ...(paid.sessions.get("cs_test_1") ?? stripeSession()),
+    status: "complete",
+  });
+  paid.intent.state = "opening";
+  assert.equal(
+    outcome(await openSignupSession(paid.claim(), MONTHLY, paid.ports())),
     "refused:already-paid",
   );
-  assert.deepEqual(paid.calls, ["retrieve:cs_test_open"]);
+  const expired = stripeWorld();
+  await openSignupSession(expired.claim(), MONTHLY, expired.ports());
+  expired.sessions.set("cs_test_1", {
+    ...(expired.sessions.get("cs_test_1") ?? stripeSession()),
+    status: "expired",
+  });
+  expired.intent.state = "opening";
+  assert.equal(
+    outcome(await openSignupSession(expired.claim(), MONTHLY, expired.ports())),
+    "opened:cs_test_2",
+  );
+  assert.equal(expired.payable().length, 1);
 });
 
-void test("reuse step (Sol r1 pay-2): an open session that is not this intent's is refused, never shadowed", async () => {
-  const patches: Partial<SignupStripeSession>[] = [
-    { metadataIntentId: "99999999-2222-4333-8444-555555555555" },
-    { clientReferenceId: null },
-    { url: null },
-  ];
-  await mapInOrder(patches, async (patch) => {
-    const { calls, ports } = sessionPorts({ retrieved: stripeSession(patch) });
-    assert.equal(
-      outcome(await openSignupSession(reuse("cs_test_open"), ports)),
-      "refused:needs-support",
-    );
-    assert.deepEqual(calls, [
-      "retrieve:cs_test_open",
-      "alert:signup-session-mismatch:cs_test_open",
-    ]);
+void test("p3: a recorded session with another intent's metadata is closed and refused, never left payable", async () => {
+  const world = stripeWorld({
+    attempt: 2,
+    state: "session_open",
+    order: MONTHLY,
+    sessionId: "cs_test_x",
   });
-});
-
-void test("reuse step: an expired session hands the intent to one new attempt, or waits if another click took it", async () => {
-  const expired = sessionPorts({ retrieved: stripeSession({ status: "expired" }) });
+  world.add({ id: "cs_test_x", metadataIntentId: "99999999-2222-4333-8444-555555555555" });
   assert.equal(
-    outcome(await openSignupSession(reuse("cs_test_open"), expired.ports)),
-    "opened:cs_test_new_3:3",
-  );
-  assert.deepEqual(expired.calls, ["retrieve:cs_test_open", "begin:2", "billing", "create:3"]);
-  const lost = sessionPorts({ retrieved: stripeSession({ status: "expired" }), begins: false });
-  assert.equal(
-    outcome(await openSignupSession(reuse("cs_test_open"), lost.ports)),
-    "refused:checkout-pending",
-  );
-  assert.deepEqual(lost.calls, ["retrieve:cs_test_open", "begin:2"]);
-});
-
-void test("recover step: finds what the earlier click created, or waits; never creates under its attempt", async () => {
-  const since = new Date(AT.getTime() - 60_000);
-  const found = sessionPorts({ found: [stripeSession({ id: "cs_test_earlier" })] });
-  assert.equal(
-    outcome(await openSignupSession(recover(since), found.ports)),
-    "opened:cs_test_earlier:2",
-  );
-  assert.deepEqual(found.calls, [`find:true:${since.toISOString()}`]);
-
-  const paid = sessionPorts({
-    found: [stripeSession({ id: "cs_test_paid", status: "complete" })],
-  });
-  assert.equal(
-    outcome(await openSignupSession(recover(since), paid.ports)),
-    "refused:already-paid",
-  );
-
-  const waiting = sessionPorts();
-  assert.equal(
-    outcome(await openSignupSession(recover(since), waiting.ports)),
-    "refused:checkout-pending",
-  );
-  assert.deepEqual(waiting.calls, [`find:true:${since.toISOString()}`, "billing"]);
-
-  // Sessions of other intents never count, open or paid.
-  const others = sessionPorts({
-    found: [
-      stripeSession({ id: "cs_other", metadataIntentId: "99999999-2222-4333-8444-555555555555" }),
-      stripeSession({ id: "cs_other_paid", status: "complete", clientReferenceId: "x" }),
-    ],
-  });
-  assert.equal(
-    outcome(await openSignupSession(recover(since), others.ports)),
-    "refused:checkout-pending",
-  );
-
-  const two = sessionPorts({
-    found: [stripeSession({ id: "cs_a" }), stripeSession({ id: "cs_b" })],
-  });
-  assert.equal(
-    outcome(await openSignupSession(recover(since), two.ports)),
+    outcome(await openSignupSession(world.claim(), MONTHLY, world.ports())),
     "refused:needs-support",
   );
-  assert.deepEqual(two.calls.slice(1), [
-    "alert:signup-session-duplicate:cs_a",
-    "alert:signup-session-duplicate:cs_b",
-  ]);
+  assert.deepEqual(world.log, ["expire:cs_test_x", "alert:signup-session-mismatch:cs_test_x"]);
+  assert.equal(world.payable().length, 0);
+  // One that does not name this intent is not ours to close: alert and refuse.
+  const foreign = stripeWorld({
+    attempt: 2,
+    state: "session_open",
+    order: MONTHLY,
+    sessionId: "cs_test_y",
+  });
+  foreign.add({ id: "cs_test_y", clientReferenceId: "someone-else" });
+  assert.equal(
+    outcome(await openSignupSession(foreign.claim(), MONTHLY, foreign.ports())),
+    "refused:needs-support",
+  );
+  assert.deepEqual(foreign.log, ["alert:signup-session-mismatch:cs_test_y"]);
 });
 
-void test("recover step: after the grace window with nothing in Stripe, one click takes over with a new attempt", async () => {
-  const stale = new Date(AT.getTime() - SIGNUP_OPENING_GRACE_MS - 1);
-  const takeover = sessionPorts();
+void test("p4: a recorded session for another plan is closed and the selected plan opens on a new attempt", async () => {
+  const world = stripeWorld();
+  await openSignupSession(world.claim(), ANNUAL, world.ports());
+  const reuse = world.claim();
+  assert.deepEqual(reuse.step, { kind: "reuse", sessionId: "cs_test_1" });
+  assert.equal(outcome(await openSignupSession(reuse, MONTHLY, world.ports())), "opened:cs_test_2");
+  assert.deepEqual(world.log.slice(2), [
+    "expire:cs_test_1",
+    "begin:3",
+    "create:3:egghead-pro-monthly",
+    "record:cs_test_2",
+  ]);
+  assert.equal(world.sessions.get("cs_test_2")?.metadataPriceId, MONTHLY.priceId);
+  assert.equal(world.payable().length, 1);
+  // The same plan reuses without touching Stripe's writes.
+  const same = world.claim();
+  assert.equal(outcome(await openSignupSession(same, MONTHLY, world.ports())), "opened:cs_test_2");
+  assert.equal(world.log.length, 6);
+});
+
+void test("reuse step: paid is already paid; expired opens a new attempt, or waits if another click took it", async () => {
+  const paid = stripeWorld({
+    attempt: 2,
+    state: "session_open",
+    order: MONTHLY,
+    sessionId: "cs_test_p",
+  });
+  paid.add({ id: "cs_test_p", status: "complete" });
   assert.equal(
-    outcome(await openSignupSession(recover(stale), takeover.ports)),
-    "opened:cs_test_new_3:3",
+    outcome(await openSignupSession(paid.claim(), MONTHLY, paid.ports())),
+    "refused:already-paid",
   );
-  assert.deepEqual(takeover.calls.slice(1), ["billing", "begin:2", "billing", "create:3"]);
-  const lost = sessionPorts({ begins: false });
+  const expired = stripeWorld({
+    attempt: 2,
+    state: "session_open",
+    order: MONTHLY,
+    sessionId: "cs_test_e",
+  });
+  expired.add({ id: "cs_test_e", status: "expired" });
+  const claimed = expired.claim();
   assert.equal(
-    outcome(await openSignupSession(recover(stale), lost.ports)),
+    outcome(await openSignupSession(claimed, MONTHLY, expired.ports())),
+    "opened:cs_test_1",
+  );
+  // A second click with the same stale claim loses the begin: it waits.
+  assert.equal(
+    outcome(await openSignupSession(claimed, MONTHLY, expired.ports())),
     "refused:checkout-pending",
   );
-  assert.ok(!lost.calls.some((call) => call.startsWith("create")));
+  assert.equal(expired.payable().length, 1);
 });
 
-void test("a session in the other Stripe mode, or one Stripe returns for another intent, is never used", async () => {
-  const wrongMode = sessionPorts({ retrieved: stripeSession({ livemode: true }) });
-  await assert.rejects(openSignupSession(reuse("cs_test_open"), wrongMode.ports));
-  const { ports } = sessionPorts();
-  await assert.rejects(
-    openSignupSession(CLAIMED, {
-      ...ports,
-      create: async () => stripeSession({ clientReferenceId: "someone-else" }),
-    }),
-  );
+void test("a session in the other Stripe mode is never used", async () => {
+  const world = stripeWorld({
+    attempt: 2,
+    state: "session_open",
+    order: MONTHLY,
+    sessionId: "cs_test_live",
+  });
+  world.add({ id: "cs_test_live", livemode: true });
+  await assert.rejects(openSignupSession(world.claim(), MONTHLY, world.ports()));
 });
+
+function stripeSession(): SignupStripeSession {
+  return {
+    id: "cs_test_x",
+    url: null,
+    status: null,
+    clientReferenceId: null,
+    metadataIntentId: null,
+    metadataPriceId: null,
+    expiresAt: 0,
+    livemode: false,
+  };
+}

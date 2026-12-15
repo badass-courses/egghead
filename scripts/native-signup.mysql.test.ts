@@ -442,38 +442,78 @@ void test("claim: a parked or fulfilled intent never opens a session", async () 
   assert.equal((await tokens(parked)).length, 1);
 });
 
-void test("record: keeps the session for its attempt, extends the intent, and the next claim reuses it", async () => {
+const MONTHLY = { priceId: "egghead-pro-monthly", stripePriceId: "price_monthly", country: "US" };
+async function orderOf(identityHmac: string) {
+  const [rows] = await db.query(
+    "SELECT attemptOrder FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
+    [identityHmac],
+  );
+  return z.array(z.object({ attemptOrder: z.string().nullable() })).parse(rows)[0]?.attemptOrder;
+}
+const pin = (claimed: Claimed, at = NOW) =>
+  store.pinSignupCheckoutOrder(writer, { claimed, order: MONTHLY, now: at });
+const record = (claimed: Claimed, sessionId: string, at = NOW) =>
+  store.recordSignupCheckoutSession(writer, {
+    claimed,
+    sessionId,
+    sessionExpiresAt: new Date(at.getTime() + 2 * DAY),
+    now: at,
+  });
+
+void test("pin (Sol r2 pay p2): once per attempt, only while opening, and the next claim recovers with it", async () => {
+  const id = hmac(110);
+  const first = await claim(issued(await issue(id)));
+  assert.ok(first);
+  if (!first) return;
+  assert.equal(await orderOf(id), null);
+  assert.equal(await pin({ ...first, attempt: 0 }), false);
+  assert.equal(await pin(first), true);
+  assert.equal(await pin(first), false);
+  assert.deepEqual(JSON.parse((await orderOf(id)) ?? "null"), MONTHLY);
+  const later = new Date(NOW.getTime() + 60_000);
+  const second = await claim(issued(await issue(id, later)), later);
+  assert.equal(second?.attempt, 1);
+  assert.deepEqual(second?.step, { kind: "recover", order: MONTHLY });
+  // A new attempt clears the pin; the old attempt can no longer pin.
+  if (!second) return;
+  const next = await store.beginSignupCheckoutAttempt(writer, { claimed: second, now: later });
+  assert.equal(next?.attempt, 2);
+  assert.equal(await orderOf(id), null);
+  assert.equal(await pin(first), false);
+  // A corrupt pin fails the claim closed, never reads as "nothing pinned".
+  await db.query(
+    "UPDATE egghead_NativeSignupIntent SET attemptOrder = '{\"x\":1}' WHERE identityHmac = ?",
+    [id],
+  );
+  await assert.rejects(claim(issued(await issue(id, later)), later), /store_failed/);
+});
+
+void test("record (Sol r2 pay p1): compare-and-set on the attempt while opening; the next claim reuses it", async () => {
   const id = hmac(105);
   const first = await claim(issued(await issue(id)));
   assert.ok(first);
   if (!first) return;
-  const sessionExpiresAt = new Date(NOW.getTime() + 2 * DAY);
-  await store.recordSignupCheckoutSession(writer, {
-    claimed: first,
-    sessionId: "cs_test_first",
-    sessionExpiresAt,
-    now: NOW,
-  });
+  assert.equal(await record(first, "cs_test_first"), true);
   assert.deepEqual(await attemptOf(id), {
     state: "session_open",
     attempt: 1,
     sessionId: "cs_test_first",
     expiresAt: "2026-12-17 12:00:00.000",
   });
+  assert.deepEqual(await store.currentSignupCheckout(writer, first), {
+    attempt: 1,
+    sessionId: "cs_test_first",
+  });
+  // Recorded once: a second record on the same attempt, or a stale one, misses.
   const later = new Date(NOW.getTime() + 60_000);
+  assert.equal(await record(first, "cs_test_second", later), false);
+  assert.equal(await record({ ...first, attempt: 0 }, "cs_test_stale", later), false);
+  assert.equal((await attemptOf(id))?.sessionId, "cs_test_first");
   const second = await claim(issued(await issue(id, later)), later);
   // Reuse: no new attempt, so no new Stripe idempotency keys.
   assert.equal(second?.attempt, 1);
   assert.equal(second?.intentId, first.intentId);
   assert.deepEqual(second?.step, { kind: "reuse", sessionId: "cs_test_first" });
-  // A late record from a superseded attempt changes nothing.
-  await store.recordSignupCheckoutSession(writer, {
-    claimed: { ...first, attempt: 0 },
-    sessionId: "cs_test_stale",
-    sessionExpiresAt,
-    now: later,
-  });
-  assert.equal((await attemptOf(id))?.sessionId, "cs_test_first");
   const past = new Date(NOW.getTime() + 3 * DAY);
   const third = await claim(issued(await issue(id, past)), past);
   assert.equal(third?.attempt, 2);
@@ -488,7 +528,7 @@ void test("two fresh links while the first click is opening: the second recovers
   const later = new Date(NOW.getTime() + 60_000);
   const second = await claim(issued(await issue(id, later)), later);
   assert.equal(second?.attempt, 1);
-  assert.deepEqual(second?.step, { kind: "recover", openingSince: NOW });
+  assert.deepEqual(second?.step, { kind: "recover", order: null });
   assert.deepEqual(await attemptOf(id), {
     state: "opening",
     attempt: 1,
@@ -496,7 +536,7 @@ void test("two fresh links while the first click is opening: the second recovers
     expiresAt: "2026-12-16 12:01:00.000",
   });
   if (!first || !second) return;
-  // Taking over a dead attempt is conditional: only one click wins it.
+  // Replacing an attempt is conditional: only one click wins it.
   const takeover = await store.beginSignupCheckoutAttempt(writer, { claimed: second, now: later });
   assert.equal(takeover?.attempt, 2);
   assert.deepEqual(takeover?.step, { kind: "open" });
@@ -508,42 +548,44 @@ void test("two fresh links while the first click is opening: the second recovers
     await store.beginSignupCheckoutAttempt(writer, { claimed: first, now: later }),
     null,
   );
-  // The superseded first attempt can no longer record a session.
-  await store.recordSignupCheckoutSession(writer, {
-    claimed: first,
-    sessionId: "cs_test_late",
-    sessionExpiresAt: new Date(NOW.getTime() + DAY),
-    now: later,
-  });
+  // The superseded first attempt can no longer pin or record.
+  assert.equal(await pin(first, later), false);
+  assert.equal(await record(first, "cs_test_late", later), false);
   assert.equal((await attemptOf(id))?.sessionId, null);
 });
 
-const { continueSignupCheckout, openSignupSession, SIGNUP_OPENING_GRACE_MS } =
+const { continueSignupCheckout, openSignupSession } =
   await import("../apps/web/src/signup/native-signup-checkout");
 type Claimed = import("../apps/web/src/signup/native-signup-intent-store").ClaimedSignupCheckout;
+type Order = import("../apps/web/src/signup/native-signup-intent-store").SignupCheckoutOrder;
 type StripeSession = import("../apps/web/src/signup/native-signup-checkout").SignupStripeSession;
 
-/** In-memory Stripe: one session per (intent, attempt) idempotency key. */
+/** In-memory Stripe: one session per (intent, attempt) idempotency key, and a
+ * replay must carry the same order.
+ */
 function fakeStripe(hooks: { beforeCreate?: () => Promise<void>; afterCreate?: () => void } = {}) {
   const sessions: StripeSession[] = [];
-  const create = async (claimed: Claimed) => {
+  const orders = new Map<string, Order>();
+  const create = async (claimed: Claimed, order: Order) => {
     await hooks.beforeCreate?.();
     const id = `cs_test_${claimed.intentId.slice(0, 8)}_${claimed.attempt}`;
-    let session = sessions.find((candidate) => candidate.id === id);
-    if (!session) {
-      session = {
+    const prior = orders.get(id);
+    if (prior) assert.deepEqual(prior, order);
+    else {
+      orders.set(id, order);
+      sessions.push({
         id,
         url: `https://checkout.stripe.com/c/pay/${id}`,
         status: "open",
         clientReferenceId: claimed.intentId,
         metadataIntentId: claimed.intentId,
+        metadataPriceId: order.priceId,
         expiresAt: Math.floor((NOW.getTime() + DAY) / 1000),
         livemode: false,
-      };
-      sessions.push(session);
+      });
     }
     hooks.afterCreate?.();
-    return session;
+    return id;
   };
   return { sessions, create };
 }
@@ -566,34 +608,37 @@ function click(stripe: ReturnType<typeof fakeStripe>, at: Date) {
         route: async () => ({ kind: "cb_new" }),
         restart: async () => undefined,
         open: (claimed) =>
-          openSignupSession(claimed, {
+          openSignupSession(claimed, MONTHLY, {
             live: false,
             retrieve: async (id) => {
               const found = stripe.sessions.find((session) => session.id === id);
               if (!found) throw new Error("No such session");
               return found;
             },
-            findSessions: async (intentId) =>
-              stripe.sessions.filter((session) => session.clientReferenceId === intentId),
             create: stripe.create,
+            expire: async () => {
+              throw new Error("nothing here should be closed");
+            },
             billingElsewhere: async () => false,
             begin: (owner) => store.beginSignupCheckoutAttempt(writer, { claimed: owner, now: at }),
+            pin: (owner, order) =>
+              store.pinSignupCheckoutOrder(writer, { claimed: owner, order, now: at }),
+            record: (owner, session) =>
+              store.recordSignupCheckoutSession(writer, {
+                claimed: owner,
+                sessionId: session.id,
+                sessionExpiresAt: session.expiresAt,
+                now: at,
+              }),
+            current: (owner) => store.currentSignupCheckout(writer, owner),
             alert: () => undefined,
-            now: () => at,
-          }),
-        record: (claimed, session, now) =>
-          store.recordSignupCheckoutSession(writer, {
-            claimed,
-            sessionId: session.id,
-            sessionExpiresAt: session.expiresAt,
-            now,
           }),
         now: () => at,
       },
     );
 }
 
-void test("a create interrupted after Stripe accepted it is found by the next click: one session", async () => {
+void test("a create interrupted after Stripe accepted it is replayed by the next click: one session", async () => {
   const id = hmac(107);
   let interrupt = true;
   const stripe = fakeStripe({
@@ -612,35 +657,33 @@ void test("a create interrupted after Stripe accepted it is found by the next cl
   assert.equal((await attemptOf(id))?.sessionId, stripe.sessions[0]?.id);
 });
 
-void test("two fresh links, the first create still in flight: the second click opens nothing", async () => {
+void test("two fresh links, the first create still in flight: both clicks land on the one session", async () => {
   const id = hmac(108);
   let resolveGate: (() => void) | undefined;
   const gate = new Promise<void>((resolve) => {
     resolveGate = resolve;
   });
   const release = () => resolveGate?.();
-  // Only the first create waits: any later create (a bug) must show up as a
-  // second session, not hang the suite.
+  // Only the first create waits, so the second click's replay runs first.
   let creates = 0;
   const stripe = fakeStripe({ beforeCreate: async () => (creates++ === 0 ? gate : undefined) });
   const firstClick = click(stripe, NOW)(issued(await issue(id)));
-  // Let the first click claim and reach Stripe before the second start.
+  // Let the first click claim, pin and reach Stripe before the second start.
   await new Promise((resolve) => setTimeout(resolve, 50));
   const later = new Date(NOW.getTime() + 60_000);
-  // Release the first create whatever the second click does, so a failure
-  // fails this test instead of hanging the suite.
   const second = await click(stripe, later)(issued(await issue(id, later))).finally(release);
   const first = await firstClick;
-  assert.deepEqual(second, { kind: "refused", reason: "checkout-pending" });
-  assert.equal(first.kind, "redirect");
+  assert.equal(second.kind, "redirect");
+  assert.deepEqual(first, second);
   assert.equal(stripe.sessions.length, 1);
+  assert.equal((await attemptOf(id))?.sessionId, stripe.sessions[0]?.id);
   // Afterwards a new link reuses the one session.
   const third = await click(stripe, later)(issued(await issue(id, later)));
   assert.deepEqual(third, first);
   assert.equal(stripe.sessions.length, 1);
 });
 
-void test("a create that never reached Stripe is replaced only after the grace window", async () => {
+void test("a pinned create that never reached Stripe is replayed at once under the same attempt", async () => {
   const id = hmac(109);
   let fail = true;
   const stripe = fakeStripe({
@@ -651,13 +694,19 @@ void test("a create that never reached Stripe is replaced only after the grace w
   await assert.rejects(click(stripe, NOW)(issued(await issue(id))));
   fail = false;
   const soon = new Date(NOW.getTime() + 60_000);
-  assert.deepEqual(await click(stripe, soon)(issued(await issue(id, soon))), {
-    kind: "refused",
-    reason: "checkout-pending",
-  });
-  assert.equal(stripe.sessions.length, 0);
-  const pastGrace = new Date(NOW.getTime() + SIGNUP_OPENING_GRACE_MS + 1000);
-  const replaced = await click(stripe, pastGrace)(issued(await issue(id, pastGrace)));
+  const replayed = await click(stripe, soon)(issued(await issue(id, soon)));
+  assert.equal(replayed.kind, "redirect");
+  assert.equal(stripe.sessions.length, 1);
+  assert.equal((await attemptOf(id))?.attempt, 1);
+});
+
+void test("a click that died before pinning is replaced at once: no grace window, one session", async () => {
+  const id = hmac(111);
+  // A claim that opened attempt 1 and stopped before its pin.
+  assert.deepEqual((await claim(issued(await issue(id))))?.step, { kind: "open" });
+  const stripe = fakeStripe();
+  const soon = new Date(NOW.getTime() + 1000);
+  const replaced = await click(stripe, soon)(issued(await issue(id, soon)));
   assert.equal(replaced.kind, "redirect");
   assert.equal(stripe.sessions.length, 1);
   assert.equal((await attemptOf(id))?.attempt, 2);

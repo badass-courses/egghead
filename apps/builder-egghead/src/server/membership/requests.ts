@@ -63,6 +63,11 @@ const payment = z.discriminatedUnion('action', [
 		country: z.string().regex(/^[A-Z]{2}$/),
 	}),
 	z.strictObject({
+		action: z.literal('signup-expire'),
+		signupIntentId: z.uuidv4(),
+		sessionId: z.string().regex(/^cs_live_[a-zA-Z0-9]+$/),
+	}),
+	z.strictObject({
 		action: z.literal('portal'),
 		...buyer,
 		subscriptionId: z.string().regex(/^sub_[a-zA-Z0-9]+$/),
@@ -130,7 +135,10 @@ export async function handleMembershipRequest(
 		// Pausing new sales keeps the existing member's portal available.
 		if (operation.action !== 'portal' && env['EGGHEAD_MEMBERSHIP_SALES'] !== '1') return refuse(503)
 		// Native signup has its own default-off switch on both apps.
-		if (operation.action === 'signup-checkout' && env['EGGHEAD_NATIVE_SIGNUP_ENABLED'] !== '1')
+		if (
+			(operation.action === 'signup-checkout' || operation.action === 'signup-expire') &&
+			env['EGGHEAD_NATIVE_SIGNUP_ENABLED'] !== '1'
+		)
 			return refuse(503)
 		const result = await runPayment(await stripe(), operation, requestId, env)
 		return Response.json(sealMembershipReply(result, key, request.headers), { headers: noStore })

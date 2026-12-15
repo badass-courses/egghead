@@ -33,6 +33,7 @@ CREATE TABLE egghead_NativeSignupIntent (
   state VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   attempt INT UNSIGNED NOT NULL DEFAULT 0,
   attemptStartedAt DATETIME(3) NULL,
+  attemptOrder VARCHAR(512) CHARACTER SET ascii COLLATE ascii_bin NULL,
   sessionId VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NULL,
   sessionExpiresAt DATETIME(3) NULL,
   userId VARCHAR(255) NULL,
