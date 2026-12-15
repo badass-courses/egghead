@@ -8,11 +8,11 @@ import {
 	requireCanManageResource,
 	requireContentEditor,
 } from '@/server/require-editor'
-import { and, eq, like } from 'drizzle-orm'
+import { requireAttachableVideo } from '@/server/video-parent-access'
+import { and, eq } from 'drizzle-orm'
 import { z } from 'zod'
 
 import { ContentResource } from '@coursebuilder/core/schemas'
-import { last } from '@coursebuilder/nodash'
 
 import { EGGHEAD_API_V1_BASE_URL, getEggheadToken } from '../egghead'
 import { updatePostInTypeSense } from '../typesense/post'
@@ -33,6 +33,11 @@ class CourseBuilderError extends Error {
 		this.name = 'CourseBuilderError'
 	}
 }
+
+const AddResourceInputSchema = z.object({
+	resource: z.object({ id: z.string().min(1) }),
+	parentResourceId: z.string().min(1),
+})
 
 const PlaylistItemInputSchema = z.object({
 	parentResourceId: z.string().min(1),
@@ -248,16 +253,34 @@ export async function removeEggheadLessonFromPlaylist(rawInput: unknown) {
  * @returns The newly created resource relationship
  * @throws {Error} If the parent workshop is not found
  */
-export const addResourceToResource = async ({
-	resource,
-	parentResourceId,
-}: {
-	resource: ContentResource
+export const addResourceToResource = async (rawInput: {
+	resource: Pick<ContentResource, 'id'>
 	parentResourceId: string
 }) => {
 	await requireContentEditor()
+	// Only the ids are trusted; everything else is read from storage
+	// (sec-20261214-041).
+	const input = AddResourceInputSchema.safeParse(rawInput)
+	if (!input.success) {
+		throw new Error('Invalid resource link')
+	}
+	const { parentResourceId } = input.data
+	const childId = input.data.resource.id
+
+	await requireCanManageResource(parentResourceId)
+	// The child must be the caller's to place, like a move; a video must also be
+	// attachable, so nobody can pull another author's video under their post.
+	const { rows, ability } = await requireManagedStructureRows([
+		parentResourceId,
+		childId,
+	])
+	const child = rows.get(childId)
+	if (child?.type === 'videoResource') {
+		await requireAttachableVideo(ability, childId)
+	}
+
 	const parentResource = await db.query.contentResource.findFirst({
-		where: like(contentResource.id, `%${last(parentResourceId.split('-'))}%`),
+		where: eq(contentResource.id, parentResourceId),
 		with: {
 			resources: true,
 		},
@@ -267,26 +290,24 @@ export const addResourceToResource = async ({
 		throw new Error(`Workshop with id ${parentResourceId} not found`)
 	}
 
-	await requireCanManageResource(parentResource.id)
-
 	await db.insert(contentResourceResource).values({
 		resourceOfId: parentResource.id,
-		resourceId: resource.id,
+		resourceId: childId,
 		position: parentResource.resources.length,
 	})
 
 	const resourceResource = db.query.contentResourceResource.findFirst({
 		where: and(
 			eq(contentResourceResource.resourceOfId, parentResource.id),
-			eq(contentResourceResource.resourceId, resource.id),
+			eq(contentResourceResource.resourceId, childId),
 		),
 		with: {
 			resource: true,
 		},
 	})
 
-	if (resource.fields?.postType === 'lesson') {
-		await updatePostInTypeSense(String(resource.fields?.eggheadLessonId), {
+	if (child?.fields?.postType === 'lesson') {
+		await updatePostInTypeSense(String(child.fields?.eggheadLessonId), {
 			belongs_to_resource: parentResource.fields?.eggheadPlaylistId,
 			resources: [
 				{

@@ -2,11 +2,15 @@ import 'server-only'
 
 import { revalidateTag } from 'next/cache'
 import { courseBuilderAdapter, db } from '@/db'
-import { contentResource, contentResourceResource } from '@/db/schema'
+import { contentResource } from '@/db/schema'
 import { inngest } from '@/inngest/inngest.server'
 import { getServerAuthSession } from '@/server/auth'
-import { subject } from '@casl/ability'
-import { and, eq, inArray, sql } from 'drizzle-orm'
+import {
+	canEditVideoThroughPosts,
+	findStoredParentPosts,
+	findStoredVideo,
+} from '@/server/video-parent-access'
+import { sql } from 'drizzle-orm'
 import { z } from 'zod'
 
 import { VIDEO_SRT_READY_EVENT } from '@coursebuilder/core/events/video'
@@ -48,10 +52,11 @@ export async function getTranscript(videoResourceId?: string | null) {
 }
 
 /**
- * Refuses unless the signed-in caller can update a post this video belongs to.
- * The editor reaches a transcript from its post's edit page, which checks
- * manage on the post, so the check sits on the parent post rather than on the
- * video row (video rows are created by the upload pipeline). sec-20261214-041.
+ * Refuses unless the video has a stored parent post and the signed-in caller
+ * can update every one. The editor reaches a transcript from its post's edit
+ * page, which checks manage on the post, so the check sits on the parent posts
+ * rather than on the video row. Rules in @/server/video-parent-access.
+ * sec-20261214-041.
  */
 async function requireVideoTranscriptEditor(videoResourceId: string) {
 	const { session, ability } = await getServerAuthSession()
@@ -59,30 +64,15 @@ async function requireVideoTranscriptEditor(videoResourceId: string) {
 		throw new Error('Unauthorized')
 	}
 
-	const video = await db.query.contentResource.findFirst({
-		where: and(
-			eq(contentResource.id, videoResourceId),
-			eq(contentResource.type, 'videoResource'),
-		),
-	})
+	const video = await findStoredVideo(videoResourceId)
 	if (!video) {
 		throw new Error(`Video resource ${videoResourceId} not found.`)
 	}
 
-	const edges = await db.query.contentResourceResource.findMany({
-		where: eq(contentResourceResource.resourceId, video.id),
-	})
-	const parentIds = edges.map((edge) => edge.resourceOfId)
-	const parents = parentIds.length
-		? await db.query.contentResource.findMany({
-				where: inArray(contentResource.id, parentIds),
-			})
-		: []
-
-	const canEdit = parents.some((parent) =>
-		ability.can('update', subject('Content', { ...parent, resources: null })),
-	)
-	if (!canEdit) {
+	// Only stored parent posts count, and the caller must be able to update
+	// every one of them (fail closed on a video shared across authors).
+	const parentPosts = await findStoredParentPosts(video.id)
+	if (!canEditVideoThroughPosts(ability, parentPosts)) {
 		throw new Error('Unauthorized')
 	}
 

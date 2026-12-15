@@ -15,6 +15,7 @@ import {
 	PostUpdate,
 } from '@/lib/posts'
 import { getServerAuthSession } from '@/server/auth'
+import { requireAttachableVideo } from '@/server/video-parent-access'
 import { subject } from '@casl/ability'
 import { and, eq } from 'drizzle-orm'
 import { z } from 'zod'
@@ -79,6 +80,12 @@ export async function createPost(input: NewPost) {
 
 	if (!session?.user?.id || !ability.can('create', 'Content')) {
 		throw new Error('Unauthorized')
+	}
+
+	// A video the caller can't attach refuses the whole create rather than
+	// quietly making a post without it (sec-20261214-041).
+	if (input.videoResourceId) {
+		await requireAttachableVideo(ability, input.videoResourceId)
 	}
 
 	try {

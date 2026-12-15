@@ -66,5 +66,5 @@ export async function requireManagedStructureRows(ids: readonly string[]) {
 	for (const id of ids) {
 		assertManagedStructureRow(ability, rows.get(id))
 	}
-	return { rows, userId }
+	return { rows, userId, ability }
 }
