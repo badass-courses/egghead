@@ -180,6 +180,18 @@ async function rotate(values: CliArguments) {
   }
 }
 
+/** The pinned manifest's capture time for this export, or a fixed refusal. */
+function manifestCapture(values: CliArguments, exportSha256: string): number {
+  const path = values.manifest;
+  const pin = values["expect-manifest-sha256"];
+  if (path === undefined || pin === undefined)
+    throw new LegacyIdentityLoadRefused("manifest_unpinned");
+  const manifestBytes = readFileSync(path);
+  if (exportFileSha256(manifestBytes) !== pin)
+    throw new LegacyIdentityLoadRefused("manifest_sha_mismatch");
+  return parseExportManifest(manifestBytes, exportSha256);
+}
+
 async function main() {
   const values = cliArguments();
   const abandonRunId = values["abandon-run"];
@@ -201,27 +213,20 @@ async function main() {
     throw new LegacyIdentityLoadRefused("input_sha_unpinned");
   // Apply needs the export's Lockjaw manifest, pinned like the export itself:
   // its capture time decides whether the export postdates every erasure.
-  let exportCapturedAt: number | undefined;
-  if (values.manifest !== undefined || values["expect-manifest-sha256"] !== undefined) {
-    if (values.manifest === undefined || values["expect-manifest-sha256"] === undefined)
-      throw new LegacyIdentityLoadRefused("manifest_unpinned");
-    const manifestBytes = readFileSync(values.manifest);
-    if (exportFileSha256(manifestBytes) !== values["expect-manifest-sha256"])
-      throw new LegacyIdentityLoadRefused("manifest_sha_mismatch");
-    exportCapturedAt = parseExportManifest(manifestBytes, sha256);
-  }
-  if (values.apply && exportCapturedAt === undefined)
-    throw new LegacyIdentityLoadRefused("manifest_unpinned");
+  const exportCapturedAt =
+    values.apply || values.manifest !== undefined || values["expect-manifest-sha256"] !== undefined
+      ? manifestCapture(values, sha256)
+      : undefined;
   const plan = await planLegacyIdentityLoad(
     parseLegacyIdentityExport(bytes.toString("utf8")),
     key,
     suppressionKey,
   );
-  if (!values.apply) {
+  // Apply always has a capture time here: manifestCapture refused otherwise.
+  if (!values.apply || exportCapturedAt === undefined) {
     console.info(JSON.stringify({ mode: "dry-run", sha256, ...plan.counts, writes: 0 }));
     return;
   }
-  if (exportCapturedAt === undefined) throw new LegacyIdentityLoadRefused("manifest_unpinned");
   const db = await openConfirmedTarget(values);
   try {
     const result = await applyLegacyIdentityLoad(legacyIdentityIndexWriter(db), plan, {

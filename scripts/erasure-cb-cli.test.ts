@@ -7098,6 +7098,28 @@ void test("record-index-suppression-key: proves the key with fresh Rails evidenc
       ),
       /^ErasureError: LOCKJAW_OPERATOR_REQUIRED$/,
     );
+    // Evidence older than apply's 15 minutes is no proof of the key now.
+    const evidence = railsEvidenceSchema.parse(
+      openPlan(await readFile(f.railsPath, "utf8"), key, "rails-evidence"),
+    );
+    const staleBytes = sealPlan(
+      { ...evidence, capturedAt: new Date(Date.now() - 20 * 60000).toISOString() },
+      key,
+      "rails-evidence",
+    );
+    const stalePath = path.join(f.dir, "stale-rails.json");
+    await writeFile(stalePath, staleBytes);
+    const staleArgs = await readWriteArgs(f);
+    staleArgs[staleArgs.indexOf("--rails-evidence") + 1] = stalePath;
+    staleArgs[staleArgs.indexOf("--rails-sha") + 1] = sha(staleBytes);
+    await assert.rejects(
+      runCli(
+        [...staleArgs, "--record-index-suppression-key", "--out", path.join(f.dir, "stale.jsonl")],
+        env,
+        { http: f.http, emit: f.emit },
+      ),
+      /^ErasureError: RAILS_EVIDENCE_EXPIRED$/,
+    );
     assert.equal(await record("first.jsonl"), 0);
     const first = await readFile(path.join(f.dir, "first.jsonl"), "utf8");
     assert.deepEqual(JSON.parse(first), {
@@ -7161,3 +7183,53 @@ void test("record-index-suppression-key: proves the key with fresh Rails evidenc
     );
   });
 });
+
+void test("record-index-suppression-key: a different key recorded after custody refuses under the lock", async () =>
+  fixture(async (f) => {
+    await addLegacyIndex(f);
+    await assert.rejects(
+      runCli(
+        [
+          ...(await readWriteArgs(f)),
+          "--record-index-suppression-key",
+          "--out",
+          path.join(f.dir, "race.jsonl"),
+        ],
+        { ...indexEnv(f), EGGHEAD_ERASURE_OPERATOR: "Lockjaw" },
+        {
+          http: f.http,
+          emit: f.emit,
+          beforeRecordKey: async () => {
+            await f.db.execute(
+              "UPDATE egghead_LegacyIdentityIndexLock SET suppressionKeyFingerprint = ? WHERE id = 1",
+              ["e".repeat(64)],
+            );
+          },
+        },
+      ),
+      /^ErasureError: LEGACY_INDEX_SUPPRESSION_KEY_MISMATCH$/,
+    );
+    assert.deepEqual(
+      await queryRows(
+        f.db,
+        "SELECT suppressionKeyFingerprint AS fp, lastErasureAppliedAt AS at FROM egghead_LegacyIdentityIndexLock WHERE id = 1",
+      ),
+      [{ fp: "e".repeat(64), at: null }],
+    );
+  }));
+
+void test("legacy index: the erasure stamp never moves backwards", async () =>
+  fixture(async (f) => {
+    await addLegacyIndex(f);
+    await bindRailsId(f, "777");
+    const env = indexEnv(f);
+    assert.equal(await dryWith(f, env), 0);
+    const ahead = Date.now() + 36_000_000;
+    await f.db.execute(
+      "UPDATE egghead_LegacyIdentityIndexLock SET lastErasureAppliedAt = ? WHERE id = 1",
+      [ahead],
+    );
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, env, { http: f.http, emit: f.emit }), 0);
+    assert.equal(await erasureStamp(f), ahead);
+  }));

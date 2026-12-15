@@ -433,6 +433,8 @@ export type CliDependencies = {
   http?: typeof fetch;
   wait?: (ms: number) => Promise<void>;
   beforeTransaction?: (candidate: Candidate, db: Db) => Promise<void>;
+  /** Test seam: runs after custody, before the key record's locked transaction. */
+  beforeRecordKey?: (db: Db) => Promise<void>;
   beforeMutations?: (candidate: Candidate, db: Db) => Promise<void>;
   emit?: (value: unknown) => void;
   monotonicNow?: () => number;
@@ -661,6 +663,7 @@ export async function runCli(
     const legacyIndex = await legacyIndexAccess(db, columns, env, key);
     if (recordKey) {
       // railsBytes is pinned and opened under the key above: that is the proof.
+      if (deps.beforeRecordKey) await deps.beforeRecordKey(db);
       const recorded = await recordLegacyIndexSuppressionKey(
         db,
         legacyIndex,

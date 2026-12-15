@@ -1289,6 +1289,17 @@ void test("suppression key proof: a loader refuses until the erasure pass has pr
       [SUPPRESSION_FINGERPRINT],
     );
   }
+  // A recorded key with no erasure stamp is not proven either.
+  await db.query(
+    "UPDATE egghead_LegacyIdentityIndexLock SET lastErasureAppliedAt = NULL WHERE id = 1",
+  );
+  try {
+    await assert.rejects(attempt(SUPPRESSION_KEY), /index_suppression_key_unproven/);
+  } finally {
+    await db.query(
+      "UPDATE egghead_LegacyIdentityIndexLock SET lastErasureAppliedAt = 1 WHERE id = 1",
+    );
+  }
   // Refused at start, under the lock: no run was opened, nothing to abandon.
   assert.deepEqual(await runs(), runsBefore);
 });
@@ -1305,6 +1316,10 @@ void test("export manifest: apply needs a pinned Lockjaw manifest for this expor
     "loose.manifest.json",
     manifestFor(sha256, "2026-12-14T10:00:00Z"),
   );
+  const [impossible, impossibleSha] = write(
+    "impossible.manifest.json",
+    manifestFor(sha256, "2026-02-30T10:00:00.000Z"),
+  );
   const [extra, extraSha] = write(
     "extra.manifest.json",
     JSON.stringify({ ...JSON.parse(manifestFor(sha256)), note: "x" }),
@@ -1319,6 +1334,7 @@ void test("export manifest: apply needs a pinned Lockjaw manifest for this expor
     [["--manifest", otherExport, "--expect-manifest-sha256", otherSha], "manifest_export_mismatch"],
     [["--manifest", loose, "--expect-manifest-sha256", looseSha], "manifest_invalid"],
     [["--manifest", extra, "--expect-manifest-sha256", extraSha], "manifest_invalid"],
+    [["--manifest", impossible, "--expect-manifest-sha256", impossibleSha], "manifest_invalid"],
   ];
   const results = cases.map(([args]) =>
     runLoader(
