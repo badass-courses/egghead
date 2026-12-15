@@ -30,11 +30,15 @@ const capture = (...args: unknown[]) => {
   logged.push(args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" "));
 };
 
+// Upstream status text is free text the server chose; it isn't logged.
+const STATUS_TEXT = "Upstream Said Something About private.person";
+
 const reply = (status: number, body: unknown) =>
   vi.fn(
     async () =>
       new Response(JSON.stringify(body), {
         status,
+        statusText: STATUS_TEXT,
         headers: { "content-type": "application/json", "set-cookie": COOKIE },
       }),
   );
@@ -53,7 +57,7 @@ afterEach(() => {
 
 const expectNoPii = () => {
   const all = logged.join("\n");
-  for (const secret of [EMAIL, "private.person", NAME, COOKIE, "secret-cookie-value"]) {
+  for (const secret of [EMAIL, "private.person", NAME, COOKIE, "secret-cookie-value", STATUS_TEXT, "Upstream Said"]) {
     expect(all).not.toContain(secret);
   }
 };
@@ -67,8 +71,20 @@ describe("egghead API logs carry no personal data", () => {
 
   it("a failed lookup by email logs the status, not the headers or email", async () => {
     vi.stubGlobal("fetch", reply(503, { error: EMAIL }));
-    await expect(getEggheadUserByEmail(EMAIL)).rejects.toThrow("503");
-    expect(logged.join("\n")).toContain("egghead_user_by_email_failed");
+    const failure = getEggheadUserByEmail(EMAIL);
+    await expect(failure).rejects.toThrow("Failed to get egghead user: 503");
+    await expect(failure).rejects.not.toThrow("Upstream Said");
+    expect(logged.join("\n")).toContain('"status":503');
+    expectNoPii();
+  });
+
+  it("a failed profile fetch logs the user id and status code only", async () => {
+    vi.stubGlobal("fetch", reply(502, {}));
+    const failure = getEggheadUserProfile("builder-user-1");
+    await expect(failure).rejects.toThrow("egghead profile fetch failed: 502");
+    await expect(failure).rejects.toMatchObject({ name: "EggheadApiError", status: 502 });
+    await expect(failure).rejects.not.toThrow("Upstream Said");
+    expect(logged.join("\n")).toContain('"event":"egghead_profile_fetch_failed","userId":"builder-user-1","status":502}');
     expectNoPii();
   });
 
