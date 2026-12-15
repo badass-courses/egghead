@@ -127,119 +127,157 @@ export async function fulfillMembershipCheckout(
     }
   }
   const price = stripeSub.items.data[0].price;
-  return getMembershipDatabase().transaction(async (tx) => {
-    // This row exists before we redirect to Stripe. It serializes competing
-    // deliveries even though the session and subscription references are not unique.
-    const [customer] = await tx
-      .select()
-      .from(merchantCustomer)
-      .where(eq(merchantCustomer.identifier, signed.customer))
-      .for("update");
-    if (!customer || customer.userId !== userId || customer.status !== 1) holdBuyer();
-    const [user] = await tx
-      .select({ id: users.id, email: users.email })
-      .from(users)
-      .innerJoin(organizationMemberships, eq(organizationMemberships.userId, users.id))
-      .innerJoin(organization, eq(organization.id, organizationMemberships.organizationId))
-      .where(
-        and(
-          eq(users.id, userId),
-          eq(organization.id, organizationId),
-          eq(organization.name, `egghead-personal:${userId}`),
-        ),
-      )
-      .limit(1)
-      .for("update");
-    if (
-      !user ||
-      isErasureSentinelUser(user) ||
-      (await runtimeSuppressionCheck("access", tx)(user.email))
-    )
-      holdBuyer();
+  return getMembershipDatabase().transaction((tx) =>
+    storeMembershipCheckoutRows(tx, {
+      signed,
+      snapshot,
+      sessionId: session.id,
+      stripeSubscriptionId: stripeSub.id,
+      price,
+      userId,
+      organizationId,
+      productId,
+      priceId,
+    }),
+  );
+}
 
-    const [product] = await tx
-      .select({ id: merchantProduct.id })
-      .from(merchantProduct)
-      .innerJoin(merchantAccount, eq(merchantAccount.id, merchantProduct.merchantAccountId))
-      .innerJoin(merchantPrice, eq(merchantPrice.merchantProductId, merchantProduct.id))
-      .where(
-        and(
-          eq(merchantAccount.id, customer.merchantAccountId),
-          eq(merchantAccount.status, 1),
-          eq(merchantProduct.status, 1),
-          eq(merchantProduct.productId, productId),
-          eq(merchantProduct.identifier, price.product),
-          eq(merchantPrice.merchantAccountId, customer.merchantAccountId),
-          eq(merchantPrice.priceId, priceId),
-          eq(merchantPrice.identifier, price.id),
-        ),
-      )
-      .limit(1);
-    if (!product)
-      throw new SubscriptionDataError("checkout-offer-mismatch", "Checkout needs offer review");
+type MembershipTransaction = Parameters<
+  Parameters<ReturnType<typeof getMembershipDatabase>["transaction"]>[0]
+>[0];
 
-    const [stored, duplicateSession] = await tx
-      .select()
-      .from(merchantSession)
-      .where(eq(merchantSession.identifier, session.id))
-      .limit(2);
-    if (
-      duplicateSession ||
-      (stored &&
-        (stored.organizationId !== organizationId ||
-          stored.merchantAccountId !== customer.merchantAccountId))
+/** The checkout rows for a verified buyer, inside the caller's transaction:
+ * the customer and buyer locks, offer check, session, merchant subscription
+ * and the subscription row. Shared by signed-in and native signup delivery.
+ */
+export async function storeMembershipCheckoutRows(
+  tx: MembershipTransaction,
+  input: {
+    signed: CheckoutReferences;
+    snapshot: SubscriptionSnapshot;
+    sessionId: string;
+    stripeSubscriptionId: string;
+    price: { id: string; product: string };
+    userId: string;
+    organizationId: string;
+    productId: string;
+    priceId: string;
+  },
+) {
+  const { signed, snapshot, price, userId, organizationId, productId, priceId } = input;
+  const session = { id: input.sessionId };
+  const stripeSub = { id: input.stripeSubscriptionId };
+  // This row exists before we redirect to Stripe. It serializes competing
+  // deliveries even though the session and subscription references are not unique.
+  const [customer] = await tx
+    .select()
+    .from(merchantCustomer)
+    .where(eq(merchantCustomer.identifier, signed.customer))
+    .for("update");
+  if (!customer || customer.userId !== userId || customer.status !== 1) holdBuyer();
+  const [user] = await tx
+    .select({ id: users.id, email: users.email })
+    .from(users)
+    .innerJoin(organizationMemberships, eq(organizationMemberships.userId, users.id))
+    .innerJoin(organization, eq(organization.id, organizationMemberships.organizationId))
+    .where(
+      and(
+        eq(users.id, userId),
+        eq(organization.id, organizationId),
+        eq(organization.name, `egghead-personal:${userId}`),
+      ),
     )
-      collision();
-    if (!stored)
-      await tx.insert(merchantSession).values({
-        id: `ms_${createHash("sha256").update(session.id).digest("hex")}`,
-        identifier: session.id,
-        merchantAccountId: customer.merchantAccountId,
-        organizationId,
-      });
+    .limit(1)
+    .for("update");
+  if (
+    !user ||
+    isErasureSentinelUser(user) ||
+    (await runtimeSuppressionCheck("access", tx)(user.email))
+  )
+    holdBuyer();
 
-    const [merchant, duplicate] = await tx
-      .select()
-      .from(merchantSubscription)
-      .where(eq(merchantSubscription.identifier, stripeSub.id))
-      .limit(2);
-    if (
-      duplicate ||
-      (merchant &&
-        (merchant.merchantCustomerId !== customer.id ||
-          merchant.merchantProductId !== product.id ||
-          merchant.merchantAccountId !== customer.merchantAccountId))
+  const [product] = await tx
+    .select({ id: merchantProduct.id })
+    .from(merchantProduct)
+    .innerJoin(merchantAccount, eq(merchantAccount.id, merchantProduct.merchantAccountId))
+    .innerJoin(merchantPrice, eq(merchantPrice.merchantProductId, merchantProduct.id))
+    .where(
+      and(
+        eq(merchantAccount.id, customer.merchantAccountId),
+        eq(merchantAccount.status, 1),
+        eq(merchantProduct.status, 1),
+        eq(merchantProduct.productId, productId),
+        eq(merchantProduct.identifier, price.product),
+        eq(merchantPrice.merchantAccountId, customer.merchantAccountId),
+        eq(merchantPrice.priceId, priceId),
+        eq(merchantPrice.identifier, price.id),
+      ),
     )
-      collision();
-    const merchantSubscriptionId =
-      merchant?.id ?? `cb_ms_${createHash("sha256").update(stripeSub.id).digest("hex")}`;
-    if (!merchant)
-      await tx.insert(merchantSubscription).values({
-        id: merchantSubscriptionId,
-        identifier: stripeSub.id,
-        merchantAccountId: customer.merchantAccountId,
-        merchantCustomerId: customer.id,
-        merchantProductId: product.id,
-      });
-    // A cached pre-insert read cannot authorize invitations or access. Publish
-    // the buyer and roster first, then reconcile a fresh read against this row.
-    const row = await persistCheckoutSubscription(
-      {
-        merchantSubscriptionId,
-        organizationId,
-        productId,
-        buyerId: userId,
-        snapshot: { ...snapshot, status: "incomplete", currentPeriodEnd: null },
-      },
-      { transaction: (work) => work(tx) },
-    );
-    const owner = z.object({ ownerId: id.optional() }).safeParse(row.fields);
-    if (
-      row.organizationId !== organizationId ||
-      row.productId !== productId ||
-      (owner.success && owner.data.ownerId && owner.data.ownerId !== userId)
-    )
-      collision();
-    return { subscriptionId: row.id, userId };
-  });
+    .limit(1);
+  if (!product)
+    throw new SubscriptionDataError("checkout-offer-mismatch", "Checkout needs offer review");
+
+  const [stored, duplicateSession] = await tx
+    .select()
+    .from(merchantSession)
+    .where(eq(merchantSession.identifier, session.id))
+    .limit(2);
+  if (
+    duplicateSession ||
+    (stored &&
+      (stored.organizationId !== organizationId ||
+        stored.merchantAccountId !== customer.merchantAccountId))
+  )
+    collision();
+  if (!stored)
+    await tx.insert(merchantSession).values({
+      id: `ms_${createHash("sha256").update(session.id).digest("hex")}`,
+      identifier: session.id,
+      merchantAccountId: customer.merchantAccountId,
+      organizationId,
+    });
+
+  const [merchant, duplicate] = await tx
+    .select()
+    .from(merchantSubscription)
+    .where(eq(merchantSubscription.identifier, stripeSub.id))
+    .limit(2);
+  if (
+    duplicate ||
+    (merchant &&
+      (merchant.merchantCustomerId !== customer.id ||
+        merchant.merchantProductId !== product.id ||
+        merchant.merchantAccountId !== customer.merchantAccountId))
+  )
+    collision();
+  const merchantSubscriptionId =
+    merchant?.id ?? `cb_ms_${createHash("sha256").update(stripeSub.id).digest("hex")}`;
+  if (!merchant)
+    await tx.insert(merchantSubscription).values({
+      id: merchantSubscriptionId,
+      identifier: stripeSub.id,
+      merchantAccountId: customer.merchantAccountId,
+      merchantCustomerId: customer.id,
+      merchantProductId: product.id,
+    });
+  // A cached pre-insert read cannot authorize invitations or access. Publish
+  // the buyer and roster first, then reconcile a fresh read against this row.
+  const row = await persistCheckoutSubscription(
+    {
+      merchantSubscriptionId,
+      organizationId,
+      productId,
+      buyerId: userId,
+      snapshot: { ...snapshot, status: "incomplete", currentPeriodEnd: null },
+    },
+    { transaction: (work) => work(tx) },
+  );
+  const owner = z.object({ ownerId: id.optional() }).safeParse(row.fields);
+  if (
+    row.organizationId !== organizationId ||
+    row.productId !== productId ||
+    (owner.success && owner.data.ownerId && owner.data.ownerId !== userId)
+  )
+    collision();
+  return { subscriptionId: row.id, userId };
 }

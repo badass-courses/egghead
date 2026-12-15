@@ -1,0 +1,405 @@
+import { createHash, randomUUID } from "node:crypto";
+import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
+import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
+import { isSignupGuestCustomer, NATIVE_SIGNUP_MARK } from "@egghead/core/membership-offer";
+import { and, eq, ne } from "drizzle-orm";
+import { z } from "zod";
+import { runtimeSuppressionCheck } from "../access/erasure-suppression";
+import { nativeSignupIntents } from "../db/native-signup-intents";
+import { merchantCustomer, merchantPrice, merchantProduct, users } from "../db/schema";
+import {
+  reportSubscriptionAlert,
+  checkoutSupportReference,
+  SubscriptionDataError,
+  type SubscriptionDataErrorCode,
+} from "../subscriptions/alerts";
+import { getMembershipServices } from "../subscriptions/catalog";
+import { hasCheckoutReceipt } from "../subscriptions/checkout-receipts";
+import {
+  storeMembershipCheckoutRows,
+  type CheckoutReferences,
+} from "../subscriptions/checkout-fulfillment";
+import { getMembershipDatabase, getMembershipSqlClient } from "../subscriptions/database";
+import type { SubscriptionSnapshot } from "../subscriptions/lifecycle";
+import { ensurePersonalOrganizationIn } from "../subscriptions/personal-organization";
+import { hasOverlappingBilling } from "../subscriptions/pilot";
+import { productionWriterRequested } from "../subscriptions/production";
+import { PRO_PRODUCT, proInterval, proSeatCents } from "../subscriptions/public-offer";
+import {
+  getCurrentSubscriptionForUser,
+  hasImportedSubscriptionAccess,
+} from "../subscriptions/status";
+import { assertMembershipWritesAllowed } from "../subscriptions/write-policy";
+import { expireNativeSignupIntents } from "./native-signup-intent-store";
+import { signupIdentityHmac } from "./native-signup-runtime";
+import {
+  mysqlSignupRouteReaders,
+  resolvePaidSignupRoute,
+  type RailsRouteReason,
+  type SignupRouteReaders,
+} from "./signup-route";
+
+type Database = ReturnType<typeof getMembershipDatabase>;
+type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
+
+const id = z.string().min(1).max(191);
+const reference = z.union([id, z.object({ id }).transform((value) => value.id)]);
+const intent = z.uuidv4();
+const guestStamp = z
+  .object({
+    site: z.literal("egghead.io"),
+    egghead_owner: z.literal("cb"),
+    egghead_checkout: z.literal("membership-v1"),
+    egghead_checkout_id: intent,
+    signup: z.literal(NATIVE_SIGNUP_MARK),
+    signup_intent_id: intent,
+    productId: z.literal(PRO_PRODUCT),
+    priceId: id,
+    bulk: z.literal("false"),
+  })
+  .passthrough()
+  .refine(
+    (tags) =>
+      tags["userId"] === undefined &&
+      tags["organizationId"] === undefined &&
+      tags["client_id"] === undefined,
+  );
+const guestSession = z.object({
+  id,
+  status: z.literal("complete"),
+  mode: z.literal("subscription"),
+  payment_status: z.literal("paid"),
+  livemode: z.boolean(),
+  currency: z.literal("usd"),
+  amount_subtotal: z.number().int().positive(),
+  amount_total: z.number().int().positive(),
+  payment_method_types: z.tuple([z.literal("card")]),
+  client_reference_id: intent,
+  customer: z.object({
+    id,
+    livemode: z.boolean(),
+    email: z.string().min(3).max(254),
+    metadata: z.record(z.string(), z.string()),
+  }),
+  metadata: guestStamp,
+  subscription: z.object({
+    id,
+    livemode: z.boolean(),
+    customer: reference,
+    metadata: guestStamp,
+    items: z.object({
+      has_more: z.literal(false).optional(),
+      data: z.tuple([
+        z.object({
+          quantity: z.literal(1),
+          price: z.object({
+            id,
+            product: reference,
+            currency: z.literal("usd"),
+            livemode: z.boolean(),
+            recurring: z.object({ interval: z.string(), interval_count: z.number().int() }),
+          }),
+        }),
+      ]),
+    }),
+  }),
+});
+
+/** Only a session the native signup checkout marked takes the guest branch.
+ * A signed-in session keeps its own strict path and can never come here.
+ */
+export function isNativeSignupCheckout(expanded: unknown) {
+  return z
+    .object({ metadata: z.object({ signup: z.literal(NATIVE_SIGNUP_MARK) }) })
+    .safeParse(expanded).success;
+}
+
+function holdBuyer(): never {
+  throw new SubscriptionDataError("checkout-buyer-unverified", "Checkout needs buyer review");
+}
+
+/** A paid guest who needs a person. Thrown inside the transaction so it rolls
+ * back, then recorded on the intent and raised as a hold.
+ */
+class SignupPark extends Error {
+  constructor(
+    readonly code: Extract<SubscriptionDataErrorCode, `signup-park-${string}`>,
+    readonly reason: RailsRouteReason | "already_fulfilled" | "billing" | "account_appeared",
+  ) {
+    super("Native signup parked");
+    this.name = "SignupPark";
+  }
+}
+
+type VerifiedGuest = {
+  readonly intentId: string;
+  readonly email: string;
+  readonly priceId: string;
+  readonly price: { readonly id: string; readonly product: string };
+};
+
+/** Everything about the paid session, checked before anyone is created:
+ * paid amount, offer, mode, card only, owner and the intent tying the
+ * session, customer and subscription together.
+ */
+export function verifyNativeSignupPurchase(
+  signed: CheckoutReferences,
+  snapshot: SubscriptionSnapshot,
+  expanded: unknown,
+  live: boolean,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): VerifiedGuest {
+  const parsed = guestSession.safeParse(expanded);
+  if (!parsed.success) holdBuyer();
+  const session = parsed.data;
+  const subscription = session.subscription;
+  const { price } = subscription.items.data[0];
+  const cadence = proInterval(price.recurring.interval, price.recurring.interval_count);
+  const intentId = session.metadata.signup_intent_id;
+  const email = normalizeSuppressionEmail(session.customer.email);
+  if (
+    !cadence ||
+    signed.livemode !== live ||
+    session.id !== signed.id ||
+    session.livemode !== signed.livemode ||
+    session.customer.id !== signed.customer ||
+    subscription.customer !== signed.customer ||
+    subscription.id !== signed.subscription ||
+    snapshot.stripeSubscriptionId !== signed.subscription ||
+    snapshot.stripeCustomerId !== signed.customer ||
+    snapshot.seats !== 1 ||
+    ![session.livemode, subscription.livemode, session.customer.livemode, price.livemode].every(
+      (mode) => mode === live,
+    ) ||
+    session.client_reference_id !== intentId ||
+    session.metadata.egghead_checkout_id !== intentId ||
+    subscription.metadata.signup_intent_id !== intentId ||
+    subscription.metadata.egghead_checkout_id !== intentId ||
+    subscription.metadata.priceId !== session.metadata.priceId ||
+    session.metadata.priceId !== `${PRO_PRODUCT}-${cadence}` ||
+    !isSignupGuestCustomer(session.customer.metadata, intentId) ||
+    session.customer.email !== email ||
+    session.amount_total !== session.amount_subtotal ||
+    session.amount_total !== proSeatCents(cadence, 1) ||
+    (live &&
+      (price.product !== env["EGGHEAD_PRO_PRODUCT"] ||
+        price.id !== env[`EGGHEAD_PRO_${cadence.toUpperCase()}_PRICE`]))
+  )
+    holdBuyer();
+  return { intentId, email, priceId: session.metadata.priceId, price };
+}
+
+export type NativeFulfillmentDeps = {
+  readonly db: Database;
+  readonly routeReaders: SignupRouteReaders;
+  readonly identityHmac: (emailNormalized: string) => Promise<string>;
+  readonly isSuppressed: (tx: Transaction, emailNormalized: string) => Promise<boolean>;
+  /** Live only: any other egghead billing for this address. */
+  readonly billingOverlap: (
+    emailNormalized: string,
+    customerId: string,
+    subscriptionId: string,
+  ) => Promise<boolean>;
+  /** An existing CB user who already has a membership must not get a second. */
+  readonly existingUserHasMembership: (userId: string) => Promise<boolean>;
+  readonly live: boolean;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly now: () => Date;
+  readonly newUserId: () => string;
+};
+
+export function runtimeNativeFulfillmentDeps(): NativeFulfillmentDeps {
+  return {
+    db: getMembershipDatabase(),
+    routeReaders: mysqlSignupRouteReaders(getMembershipSqlClient()),
+    identityHmac: signupIdentityHmac,
+    isSuppressed: (tx, email) => runtimeSuppressionCheck("access", tx)(email),
+    billingOverlap: async (email, customer, subscription) => {
+      const services = getMembershipServices();
+      if (!services?.configuration.live) holdBuyer();
+      return hasOverlappingBilling(services.payments.stripe, email, customer, subscription);
+    },
+    existingUserHasMembership: async (userId) =>
+      Boolean(await getCurrentSubscriptionForUser(userId)) ||
+      (await hasImportedSubscriptionAccess(userId)),
+    live: productionWriterRequested(),
+    env: process.env,
+    now: () => new Date(),
+    newUserId: () => randomUUID(),
+  };
+}
+
+async function recordPark(
+  deps: NativeFulfillmentDeps,
+  intentId: string,
+  sessionId: string,
+  park: SignupPark,
+): Promise<never> {
+  // A fulfilled intent stays fulfilled: an overlap never touches the first seat.
+  await deps.db
+    .update(nativeSignupIntents)
+    .set({ state: "parked", updatedAt: deps.now() })
+    .where(
+      and(eq(nativeSignupIntents.intentId, intentId), ne(nativeSignupIntents.state, "fulfilled")),
+    );
+  reportSubscriptionAlert("signup-parked", {
+    reason: park.reason,
+    reference: checkoutSupportReference(sessionId),
+  });
+  throw new SubscriptionDataError(park.code, "Native signup needs support");
+}
+
+/**
+ * Deliver a paid native signup: the buyer has no CB user until now.
+ *
+ * 1. Verify the paid session strictly (no lock held during Stripe reads).
+ * 2. Re-route the identity with slice 1's reads, ungated: a paid session
+ *    finishes even after the flag or sales are switched off.
+ * 3. Under the intent row lock, in one transaction: create the user (fresh,
+ *    or linked to its one Rails id) or attach the existing CB user, its
+ *    personal organization and the guest customer row, then the same
+ *    checkout rows as a signed-in purchase, and mark the intent fulfilled.
+ *
+ * Anything else parks: an identity that already got a seat, a Rails route,
+ * an existing member. A park writes no user, organization or seat.
+ */
+export async function fulfillNativeSignupCheckout(
+  signed: CheckoutReferences,
+  snapshot: SubscriptionSnapshot,
+  expanded: unknown,
+  deps: NativeFulfillmentDeps = runtimeNativeFulfillmentDeps(),
+) {
+  assertMembershipWritesAllowed();
+  const guest = verifyNativeSignupPurchase(signed, snapshot, expanded, deps.live, deps.env);
+  const identityHmac = await deps.identityHmac(guest.email);
+  const now = deps.now();
+  try {
+    if (
+      signed.livemode &&
+      !(await hasCheckoutReceipt("announcement", signed.id)) &&
+      (await deps.billingOverlap(guest.email, signed.customer, signed.subscription))
+    )
+      throw new SignupPark("signup-park-overlap", "billing");
+    const route = await resolvePaidSignupRoute(
+      { emailNormalized: guest.email, now: now.getTime() },
+      deps.routeReaders,
+    );
+    if (route.kind === "rails") throw new SignupPark("signup-park-rails", route.reason);
+    const [known] = await deps.db
+      .select({ id: users.id })
+      .from(users)
+      .where(eq(users.email, guest.email))
+      .limit(1);
+    if (
+      route.kind === "existing_cb_account" &&
+      known &&
+      (await deps.existingUserHasMembership(known.id))
+    )
+      throw new SignupPark("signup-park-existing-billing", "billing");
+
+    return await deps.db.transaction(async (tx) => {
+      await expireNativeSignupIntents(tx, now);
+      const [locked] = await tx
+        .select({
+          identityHmac: nativeSignupIntents.identityHmac,
+          state: nativeSignupIntents.state,
+          userId: nativeSignupIntents.userId,
+          sessionId: nativeSignupIntents.sessionId,
+        })
+        .from(nativeSignupIntents)
+        .where(eq(nativeSignupIntents.intentId, guest.intentId))
+        .for("update");
+      if (!locked || locked.identityHmac !== identityHmac) holdBuyer();
+      if (locked.state === "parked")
+        throw new SignupPark("signup-park-overlap", "already_fulfilled");
+      const duplicate = locked.state === "fulfilled";
+      if (duplicate && (locked.sessionId !== signed.id || !locked.userId))
+        throw new SignupPark("signup-park-overlap", "already_fulfilled");
+
+      const [existing] = await tx
+        .select({ id: users.id, email: users.email })
+        .from(users)
+        .where(eq(users.email, guest.email))
+        .limit(1)
+        .for("update");
+      let userId: string;
+      if (duplicate && locked.userId) {
+        if (existing?.id !== locked.userId) holdBuyer();
+        userId = locked.userId;
+      } else if (route.kind === "existing_cb_account") {
+        if (!existing || existing.id !== known?.id) holdBuyer();
+        userId = existing.id;
+      } else {
+        // Someone else created this address since the route read: never a second account.
+        if (existing) throw new SignupPark("signup-park-overlap", "account_appeared");
+        userId = deps.newUserId();
+        await tx.insert(users).values({
+          id: userId,
+          email: guest.email,
+          fields: route.kind === "cb_link" ? { legacyRailsUserId: route.railsUserId } : {},
+          createdAt: now,
+        });
+      }
+      if (
+        isErasureSentinelUser({ id: userId, email: guest.email }) ||
+        (await deps.isSuppressed(tx, guest.email))
+      )
+        holdBuyer();
+      const { organization } = await ensurePersonalOrganizationIn(tx, {
+        id: userId,
+        email: guest.email,
+      });
+
+      const [offer] = await tx
+        .select({ merchantAccountId: merchantPrice.merchantAccountId })
+        .from(merchantPrice)
+        .innerJoin(merchantProduct, eq(merchantProduct.id, merchantPrice.merchantProductId))
+        .where(
+          and(
+            eq(merchantPrice.identifier, guest.price.id),
+            eq(merchantPrice.priceId, guest.priceId),
+            eq(merchantProduct.productId, PRO_PRODUCT),
+            eq(merchantProduct.identifier, guest.price.product),
+          ),
+        )
+        .limit(1);
+      if (!offer)
+        throw new SubscriptionDataError("checkout-offer-mismatch", "Checkout needs offer review");
+      const [customer] = await tx
+        .select({ userId: merchantCustomer.userId })
+        .from(merchantCustomer)
+        .where(eq(merchantCustomer.identifier, signed.customer))
+        .for("update");
+      if (customer && customer.userId !== userId) holdBuyer();
+      if (!customer)
+        await tx.insert(merchantCustomer).values({
+          id: `cb_mc_${createHash("sha256").update(signed.customer).digest("hex")}`,
+          userId,
+          merchantAccountId: offer.merchantAccountId,
+          identifier: signed.customer,
+          status: 1,
+          createdAt: now,
+        });
+
+      const rows = await storeMembershipCheckoutRows(tx, {
+        signed,
+        snapshot,
+        sessionId: signed.id,
+        stripeSubscriptionId: signed.subscription,
+        price: guest.price,
+        userId,
+        organizationId: organization.id,
+        productId: PRO_PRODUCT,
+        priceId: guest.priceId,
+      });
+      await tx
+        .update(nativeSignupIntents)
+        .set({ state: "fulfilled", userId, email: null, sessionId: signed.id, updatedAt: now })
+        .where(eq(nativeSignupIntents.identityHmac, identityHmac));
+      return rows;
+    });
+  } catch (error) {
+    if (error instanceof SignupPark) return recordPark(deps, guest.intentId, signed.id, error);
+    throw error;
+  }
+}

@@ -69,6 +69,17 @@ const membershipStatements = new Set([
   "select `intentId`, `state` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`identityHmac` = ? for update",
   "update `egghead_NativeSignupIntent` set `email` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`state` in (?) and `egghead_NativeSignupIntent`.`expiresAt` < ? and `egghead_NativeSignupIntent`.`email` is not null)",
   "update `egghead_NativeSignupIntent` set `intentId` = ?, `email` = ?, `state` = ?, `expiresAt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
+  // Native signup fulfilment: the intent lock, the buyer's user, the guest
+  // customer row, the offer lookup, and the fulfilled or parked intent.
+  "insert into `egghead_MerchantCustomer` (`id`, `organizationId`, `userId`, `merchantAccountId`, `identifier`, `createdAt`, `status`) values (?, default, ?, ?, ?, ?, ?)",
+  "insert into `egghead_User` (`id`, `name`, `role`, `email`, `fields`, `emailVerified`, `image`, `createdAt`) values (?, default, default, ?, ?, default, default, ?)",
+  "select `egghead_MerchantPrice`.`merchantAccountId` from `egghead_MerchantPrice` inner join `egghead_MerchantProduct` on `egghead_MerchantProduct`.`id` = `egghead_MerchantPrice`.`merchantProductId` where (`egghead_MerchantPrice`.`identifier` = ? and `egghead_MerchantPrice`.`priceId` = ? and `egghead_MerchantProduct`.`productId` = ? and `egghead_MerchantProduct`.`identifier` = ?) limit ?",
+  "select `id`, `email` from `egghead_User` where `egghead_User`.`email` = ? limit ? for update",
+  "select `identityHmac`, `state`, `userId`, `sessionId` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`intentId` = ? for update",
+  "select `id` from `egghead_User` where `egghead_User`.`email` = ? limit ?",
+  "select `userId` from `egghead_MerchantCustomer` where `egghead_MerchantCustomer`.`identifier` = ? for update",
+  "update `egghead_NativeSignupIntent` set `email` = ?, `state` = ?, `sessionId` = ?, `userId` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
+  "update `egghead_NativeSignupIntent` set `state` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`state` <> ?)",
   // The continue-to-checkout click: burn the link once, then open or reuse a session.
   "delete from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` = ? and `egghead_VerificationToken`.`token` = ? and `egghead_VerificationToken`.`expires` > ?)",
   "select `identityHmac`, `email`, `state`, `attempt`, `sessionId`, `sessionExpiresAt`, `expiresAt` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`intentId` = ? for update",

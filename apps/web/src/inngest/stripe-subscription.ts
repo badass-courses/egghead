@@ -36,6 +36,10 @@ import {
 import { membershipDeliveryAllowed } from "../subscriptions/write-policy";
 import { inngest } from "./client";
 import {
+  fulfillNativeSignupCheckout,
+  isNativeSignupCheckout,
+} from "../signup/native-signup-fulfillment";
+import {
   alertOnRetriesExhausted,
   captureDataError,
   handleSubscriptionBillingEvent,
@@ -333,7 +337,10 @@ export async function runCheckoutCreation(
       const expanded = await requireProvider().options.paymentsAdapter.getCheckoutSession(
         session.id,
       );
-      return fulfillMembershipCheckout(session, snapshot, expanded);
+      // A native signup guest has no user yet; its strict branch creates one.
+      return isNativeSignupCheckout(expanded)
+        ? fulfillNativeSignupCheckout(session, snapshot, expanded)
+        : fulfillMembershipCheckout(session, snapshot, expanded);
     },
     announce: async (sessionId, rows, stripeSubscriptionId) => {
       const first = await step.run("claim checkout announcement", async () => {

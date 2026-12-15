@@ -178,6 +178,18 @@ export async function resolveSignupRoute(
   return route(input, readers);
 }
 
+/**
+ * Fulfilment only: the same reads for a buyer who has already paid. A paid
+ * native session finishes even after the flag is switched off, so this never
+ * returns `flag_off`. Callers must have verified the paid Stripe session.
+ */
+export function resolvePaidSignupRoute(
+  input: { readonly emailNormalized: string; readonly now: number },
+  readers: SignupRouteReaders,
+): Promise<SignupRoute> {
+  return route(input, readers);
+}
+
 const presence = z.array(z.object({ present: z.literal(1) }));
 
 /**
