@@ -16,7 +16,7 @@ import { membershipWritesAllowed } from "../../subscriptions/write-policy";
 import { subscriptionCheckoutAtRequest } from "../../subscriptions/request-checkout";
 import { getActiveMembershipProducts, membershipPrices } from "../../subscriptions/catalog";
 import { SubscriptionOptions, type SubscriptionOption } from "./subscription-options";
-import { isNativeSignupEnabled } from "../../signup/signup-route";
+import { nativeSignupStartAvailable } from "../../signup/native-signup-runtime";
 import { nativeSignupOffered } from "../../signup/native-signup-start";
 
 export const metadata = { title: "Membership pricing | egghead" };
@@ -106,7 +106,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   const nativeSignup = nativeSignupOffered({
     individual,
     signedIn: Boolean(user),
-    enabled: isNativeSignupEnabled(process.env),
+    enabled: nativeSignupStartAvailable(process.env),
   });
   // A Stripe subscription can be visible before delivery grants the seat.
   // An ambiguous history is never proof that it is safe to pay elsewhere.

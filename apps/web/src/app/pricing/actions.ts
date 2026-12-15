@@ -15,13 +15,15 @@ import {
 } from "../../subscriptions/individual-pricing";
 import { ErasureSentinelRefusal } from "@egghead/core/erasure-sentinel";
 import { getSiteUrl } from "../../coursebuilder/stripe-provider";
-import { isNativeSignupEnabled } from "../../signup/signup-route";
 import {
   SIGNUP_CHECK_EMAIL_PATH,
   acceptSignupStart,
   deferSignupStart,
 } from "../../signup/native-signup-defer";
-import { runtimeSignupStartDeps } from "../../signup/native-signup-runtime";
+import {
+  nativeSignupStartAvailable,
+  runtimeSignupStartDeps,
+} from "../../signup/native-signup-runtime";
 
 export async function startSubscriptionCheckout(formData: FormData) {
   if (isEggheadFreeMode()) redirect("/courses");
@@ -79,7 +81,7 @@ export async function startNativeSignup(formData: FormData) {
   if (isEggheadFreeMode()) redirect("/courses");
   const plan = individualPlan(formData.get("plan"));
   if (!subscriptionCheckoutReady()) redirect(individualPricing(plan));
-  if (!isNativeSignupEnabled(process.env)) redirect(individualSignIn(plan));
+  if (!nativeSignupStartAvailable(process.env)) redirect(individualSignIn(plan));
   const user = await getCurrentUser();
   if (user?.id) redirect(individualPricing(plan));
   const accepted = acceptSignupStart(formData);

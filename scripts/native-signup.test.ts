@@ -382,3 +382,21 @@ void test("guest customer: only this intent's single-purpose CB customer is reus
   assert.equal(isSignupGuestCustomer({ ...own, egghead_owner: "rails" }, INTENT), false);
   assert.equal(isSignupGuestCustomer({}, INTENT), false);
 });
+
+void test("the signed-out start needs the flag and constrained auth, or it keeps the sign-in handoff", async () => {
+  const { nativeSignupStartAvailable } =
+    await import("../apps/web/src/signup/native-signup-runtime");
+  const saved = process.env["EGGHEAD_LOGIN_ONLY_CANARY"];
+  try {
+    Reflect.deleteProperty(process.env, "EGGHEAD_LOGIN_ONLY_CANARY");
+    // The flag alone would promise an email the deferred pipeline cannot store.
+    assert.equal(nativeSignupStartAvailable({ EGGHEAD_NATIVE_SIGNUP_ENABLED: "1" }), false);
+    process.env["EGGHEAD_LOGIN_ONLY_CANARY"] = "1";
+    assert.equal(nativeSignupStartAvailable({ EGGHEAD_NATIVE_SIGNUP_ENABLED: "1" }), true);
+    assert.equal(nativeSignupStartAvailable({}), false);
+    assert.equal(nativeSignupStartAvailable({ EGGHEAD_NATIVE_SIGNUP_ENABLED: "true" }), false);
+  } finally {
+    if (saved === undefined) Reflect.deleteProperty(process.env, "EGGHEAD_LOGIN_ONLY_CANARY");
+    else process.env["EGGHEAD_LOGIN_ONLY_CANARY"] = saved;
+  }
+});

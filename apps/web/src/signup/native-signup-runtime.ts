@@ -1,12 +1,22 @@
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
+import { isConstrainedAuthEnabled } from "../coursebuilder/login-only-canary";
 import { getAuthMysqlPool } from "../db/auth-database";
 import { getMembershipDatabase, getMembershipSqlClient } from "../subscriptions/database";
 import type { SqlQueryClient } from "./legacy-identity-index";
 import { issueSignupCheckoutLink } from "./native-signup-intent-store";
 import type { SignupStartPlanDeps } from "./native-signup-start";
 import { existingUserId, issueSignInLink } from "./signin-link";
-import { mysqlSignupRouteReaders, resolveSignupRoute } from "./signup-route";
+import { isNativeSignupEnabled, mysqlSignupRouteReaders, resolveSignupRoute } from "./signup-route";
+
+/** The signed-out start can run. Its deferred pipeline stores every token
+ * through the auth facade, which only constrained auth opens: with the flag on
+ * and no canary, each buyer would see "check your email" and get nothing. So
+ * the pricing page keeps today's sign-in handoff instead.
+ */
+export function nativeSignupStartAvailable(env: Readonly<Record<string, string | undefined>>) {
+  return isNativeSignupEnabled(env) && isConstrainedAuthEnabled();
+}
 
 const NO_SUCH_TABLE = 1146;
 const driverErrno = z.object({ errno: z.literal(NO_SUCH_TABLE) });
