@@ -142,7 +142,7 @@ const role = (name: string) => ({
   deletedAt: null,
 });
 const signIn = (id: string, roleName: string) => {
-  const user = { id, roles: [role(roleName)] };
+  const user = { id, email: `${id}@example.test`, name: `Person ${id}`, roles: [role(roleName)] };
   const ability = getAbility({ user });
   mocks.session.mockResolvedValue({ session: { user }, ability });
   mocks.requestIdentity.mockResolvedValue({ user, ability });
@@ -417,7 +417,8 @@ describe("fresh uploads belong to the uploader, and uploads check their parent (
     await runUploadHandler(event);
     const id = uploadedId(event);
     expect(store.rows.get(id)).toMatchObject({ type: "videoResource", createdById: "alice" });
-    expect(isRecord(user) ? user.id : undefined).toBe("alice");
+    // Only the id the handler reads: no email or name in the event.
+    expect(user).toEqual({ id: "alice" });
     expect(linksTo(id)).toEqual(["post_a"]);
 
     expect(await attachVideoResourceToPost("post_a", id)).toBe(true);
@@ -433,6 +434,8 @@ describe("fresh uploads belong to the uploader, and uploads check their parent (
     const metadata = await uploadthingMiddleware("post_a");
     await uploadthingComplete(metadata, "intro.mp4");
     const [event] = sentUploadEvents();
+    // Only the id the handler reads: no email or name in the event.
+    expect(isRecord(event) ? event.user : undefined).toEqual({ id: "alice" });
     await runUploadHandler(event);
     const id = uploadedId(event);
     expect(store.rows.get(id)).toMatchObject({ type: "videoResource", createdById: "alice" });

@@ -34,7 +34,7 @@ export const OPTIONS = async () => {
 export const POST = async (request: NextRequest) => {
 	const { user, ability } = await getUserAbilityForRequest(request)
 
-	if (ability.cannot('create', 'Content')) {
+	if (!user || ability.cannot('create', 'Content')) {
 		return NextResponse.json(
 			{ error: 'Unauthorized' },
 			{ status: 401, headers: corsHeaders },
@@ -68,7 +68,8 @@ export const POST = async (request: NextRequest) => {
 				title: validatedBody.file.name || 'untitled',
 				parentResourceId: validatedBody.metadata.parentResourceId,
 			},
-			user,
+			// The handler reads only user.id; the session user carries the email.
+			user: { id: user.id },
 		})
 
 		return NextResponse.json({ success: true }, { headers: corsHeaders })
