@@ -1,21 +1,20 @@
-import { and, eq, isNull, sql } from 'drizzle-orm'
+import { createHash } from 'node:crypto'
 import { normalizeSuppressionEmail } from '@egghead/core/erasure-suppression'
-import { users } from '@/db/schema'
 
 /**
- * The Rails user id an invited instructor's builder row should carry, so the
- * egghead OAuth sign-in (`createEggheadSignIn`) can prove the link the same way
- * it does for migrated users: Rails id AND exact Ruby-normalized email.
+ * The Rails user id an invited instructor's builder row carries, so the egghead
+ * OAuth sign-in (`createEggheadSignIn`) can prove the link the same way it does
+ * for migrated users: Rails id AND exact Ruby-normalized email.
  *
- * `eggheadUser` is what the invite flow resolved through
- * `/api/v1/users/<email>?by_email=true&support=true` (Rails
- * `_support.json.jbuilder`: `json.extract! user, :id, :email`). Its `id` is the
- * same Rails `users.id` that `/api/v1/users/current` presents as the OAuth
- * profile id and `providerAccountId`.
+ * `eggheadUser` is what Rails returns for
+ * `/api/v1/users/<email>?by_email=true&support=true` (`getEggheadUserByEmail`;
+ * Rails `_support.json.jbuilder`: `json.extract! user, :id, :email`). Its `id`
+ * is the same Rails `users.id` that `/api/v1/users/current` presents as the
+ * OAuth profile id and `providerAccountId`.
  *
  * Returns null unless the id is a canonical positive integer (the same rule the
  * sign-in callback applies) and the Rails email matches the accepted invite
- * email, so a wrong lookup can never stamp another person's identity.
+ * email under the same normalizer the callback uses.
  */
 export function railsUserIdForInvite(
 	eggheadUser: unknown,
@@ -37,14 +36,40 @@ export function railsUserIdForInvite(
 	return railsId
 }
 
-/** `fields` with `legacyRailsUserId` set; the column of that name is generated from it. */
-export const withLegacyRailsUserId = (railsId: string) =>
-	sql`JSON_SET(COALESCE(${users.fields}, JSON_OBJECT()), '$.legacyRailsUserId', ${railsId})`
+export type EggheadLookup =
+	| { kind: 'found'; railsUserId: string }
+	| { kind: 'missing' }
+	| { kind: 'refuse' }
 
 /**
- * Only the invite's own row, and only while it has no Rails id: a retry is a
- * no-op, and an existing link is never overwritten. The unique index on
- * `legacyRailsUserId` refuses an id another builder user already holds.
+ * What a Rails lookup by email means for the invite. Rails answers 200 `{}`
+ * when it has no user for the email (`set_user` finds nil and the support
+ * partial renders nothing), so a result with no `id` is "no Rails user yet" and
+ * only that may lead to creating one. A result that names a user but fails the
+ * id or email check is refused: no Rails or builder write follows.
  */
-export const unlinkedBuilderUser = (builderUserId: string) =>
-	and(eq(users.id, builderUserId), isNull(users.legacyRailsUserId))
+export function classifyEggheadLookup(
+	eggheadUser: unknown,
+	acceptedEmail: string,
+): EggheadLookup {
+	const railsUserId = railsUserIdForInvite(eggheadUser, acceptedEmail)
+	if (railsUserId) return { kind: 'found', railsUserId }
+	const id: unknown =
+		typeof eggheadUser === 'object' && eggheadUser !== null
+			? Reflect.get(eggheadUser, 'id')
+			: undefined
+	return id === undefined || id === null ? { kind: 'missing' } : { kind: 'refuse' }
+}
+
+/**
+ * The builder user id for an invite, derived from the invite id. Inngest
+ * re-runs the function body on every step, so an id minted outside a step
+ * changed per step; a derived id is the same on every replay and every retry,
+ * which also makes the insert idempotent. UUID-shaped like the other user ids.
+ */
+export function builderUserIdForInvite(inviteId: string): string {
+	const h = createHash('sha256')
+		.update(`builder-user-for-instructor-invite:${inviteId}`)
+		.digest('hex')
+	return `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`
+}

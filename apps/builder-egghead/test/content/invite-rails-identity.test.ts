@@ -2,12 +2,17 @@ import { getTableName, type SQL } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
- * Invited instructors could not sign in: instructor-invite-completed created
- * their builder row without a Rails id, and the egghead OAuth callback refuses
- * an email match it can't prove by Rails id. The invite flow now stamps the
- * Rails id of the egghead user it resolved for the accepted email.
+ * instructor-invite-completed must leave an invited instructor able to sign in:
+ * one builder row, created already carrying the Rails id of the egghead user
+ * resolved for the accepted invite email, and every later write on that row.
+ *
+ * The harness replays the handler the way Inngest 3.54 does without
+ * checkpointing (StepMode.Async): every invocation re-runs the body from the
+ * top, completed steps return their memoized (JSON round-tripped) results, and
+ * at most one new step runs before the invocation ends.
  */
 
+type Row = { id: string; email: string; name: string; legacyRailsUserId: string | null };
 type Handler = (ctx: {
   event: { data: Record<string, string> };
   step: { run: <T>(name: string, fn: () => Promise<T>) => Promise<T> };
@@ -16,11 +21,14 @@ type Handler = (ctx: {
 
 const h = vi.hoisted(() => ({
   handler: undefined as unknown,
-  steps: [] as string[],
-  updates: [] as { table: string; sql: string; params: unknown[] }[],
-  inserts: [] as { table: string; values: unknown }[],
-  eggheadUser: null as unknown,
+  usersById: new Map<string, { id: string; email: string; name: string; legacyRailsUserId: string | null }>(),
+  userInsertSql: [] as string[],
+  memberships: [] as Record<string, unknown>[],
+  profiles: [] as Record<string, unknown>[],
+  inviteUpdates: [] as Record<string, unknown>[],
   invite: null as unknown,
+  lookups: [] as unknown[],
+  roleGrants: vi.fn(async (_userId: string, _role: string) => undefined),
   egghead: {
     getEggheadUserByEmail: vi.fn(),
     createEggheadUser: vi.fn(),
@@ -42,25 +50,67 @@ vi.mock("@/inngest/inngest.server", () => ({
 }));
 vi.mock("@/db/eggheadPostgres", () => ({ eggheadPgQuery: vi.fn() }));
 vi.mock("@/lib/egghead", () => h.egghead);
-vi.mock("@/lib/users", () => ({ addRoleToUser: vi.fn(async () => undefined) }));
+vi.mock("@/lib/users", () => ({ addRoleToUser: h.roleGrants }));
 vi.mock("@/db", async () => {
-  const { drizzle: mockDrizzle } = await import("drizzle-orm/mysql2");
+  const { drizzle } = await import("drizzle-orm/mysql2");
   const { getTableName: tableName } = await import("drizzle-orm");
-  const sqlOnly = mockDrizzle.mock();
+  const { users } = await import("../../src/db/schema");
+  const sqlOnly = drizzle.mock();
+  type Table = Parameters<typeof tableName>[0];
+  const record = (values: unknown): Record<string, unknown> =>
+    typeof values === "object" && values !== null ? Object.fromEntries(Object.entries(values)) : {};
+  // A users insert honours the unique keys MySQL enforces: primary key, email
+  // and legacyRailsUserId. With ON DUPLICATE KEY UPDATE a clash changes nothing.
+  const insertUser = (values: Record<string, unknown>, onDuplicate: boolean) => {
+    const id = String(values["id"]);
+    const email = String(values["email"]);
+    const fields = record(values["fields"]);
+    const legacy = typeof fields["legacyRailsUserId"] === "string" ? fields["legacyRailsUserId"] : null;
+    const clash = [...h.usersById.values()].some(
+      (row) => row.id === id || row.email === email || (legacy !== null && row.legacyRailsUserId === legacy),
+    );
+    if (clash) {
+      if (onDuplicate) return;
+      throw new Error("ER_DUP_ENTRY");
+    }
+    h.usersById.set(id, { id, email, name: String(values["name"]), legacyRailsUserId: legacy });
+  };
   return {
     courseBuilderAdapter: {},
     db: {
-      query: { invites: { findFirst: async () => h.invite } },
-      insert: (table: Parameters<typeof tableName>[0]) => ({
-        values: async (values: unknown) => {
-          h.inserts.push({ table: tableName(table), values });
+      query: {
+        invites: { findFirst: async () => h.invite },
+        users: {
+          findFirst: async ({ where }: { where: SQL }) => {
+            const [id] = sqlOnly.select().from(users).where(where).toSQL().params;
+            const row = typeof id === "string" ? h.usersById.get(id) : undefined;
+            return row ? { email: row.email, legacyRailsUserId: row.legacyRailsUserId } : undefined;
+          },
         },
-      }),
-      update: (table: Parameters<typeof sqlOnly.update>[0]) => ({
-        set: (values: Parameters<ReturnType<typeof sqlOnly.update>["set"]>[0]) => ({
-          where: async (where: SQL | undefined) => {
-            const query = sqlOnly.update(table).set(values).where(where).toSQL();
-            h.updates.push({ table: tableName(table), sql: query.sql, params: query.params });
+      },
+      insert: (table: Table) => {
+        const name = tableName(table);
+        return {
+          values: (values: unknown) => {
+            const row = record(values);
+            if (name === tableName(users)) {
+              return {
+                onDuplicateKeyUpdate: async (config: Parameters<ReturnType<ReturnType<typeof sqlOnly.insert>["values"]>["onDuplicateKeyUpdate"]>[0]) => {
+                  h.userInsertSql.push(sqlOnly.insert(users).values({ id: "x", email: "x" }).onDuplicateKeyUpdate(config).toSQL().sql);
+                  insertUser(row, true);
+                },
+              };
+            }
+            if (name.endsWith("OrganizationMembership")) h.memberships.push(row);
+            if (name.endsWith("Profile")) h.profiles.push(row);
+            return Promise.resolve();
+          },
+        };
+      },
+      update: (table: Table) => ({
+        set: (values: unknown) => ({
+          where: async () => {
+            if (tableName(table).endsWith("Invite")) h.inviteUpdates.push(record(values));
           },
         }),
       }),
@@ -69,135 +119,217 @@ vi.mock("@/db", async () => {
 });
 
 import { users } from "../../src/db/schema";
-import { railsUserIdForInvite } from "../../src/lib/invites/invite-rails-identity";
+import {
+  builderUserIdForInvite,
+  classifyEggheadLookup,
+  railsUserIdForInvite,
+} from "../../src/lib/invites/invite-rails-identity";
 import "../../src/inngest/functions/instructor-invite-completed";
 
+const INVITE_ID = "invite_abc";
 const EMAIL = "new.instructor@example.test";
 const RAILS_ID = 424242;
+const USERS = getTableName(users);
 
-const run = () => {
+class EndOfInvocation extends Error {}
+
+/** Replays the handler until it finishes, as Inngest does without checkpointing. */
+async function runLikeInngest(eventData: Record<string, string> = {}) {
   const captured = h.handler;
   if (typeof captured !== "function") throw new Error("instructor-invite-completed handler not captured");
   const handler: Handler = async (ctx) => Reflect.apply(captured, undefined, [ctx]);
-  return handler({
-    event: {
-      data: {
-        inviteId: "invite_abc",
-        email: EMAIL,
-        firstName: "New",
-        lastName: "Instructor",
-        twitter: "",
-        bluesky: "",
-        website: "",
-        bio: "",
-        profileImageUrl: "https://res.cloudinary.com/x.png",
-      },
-    },
-    step: {
-      run: async (name, fn) => {
-        h.steps.push(name);
-        return fn();
-      },
-    },
-    notificationProvider: {
-      createChannel: async () => ({ channel: { id: "C1" } }),
-      inviteToChannel: async () => ({}),
-      postEphemeral: async () => ({}),
-    },
-  });
-};
-
-// The table prefix comes from NEXT_PUBLIC_APP_NAME, so take the real name.
-const USERS = getTableName(users);
-const usersUpdates = () => h.updates.filter((u) => u.table === USERS);
+  const memo = new Map<string, unknown>();
+  const executed: string[] = [];
+  for (let invocation = 0; invocation < 40; invocation++) {
+    let ranOne = false;
+    try {
+      const result = await handler({
+        event: {
+          data: {
+            inviteId: INVITE_ID,
+            email: EMAIL,
+            firstName: "New",
+            lastName: "Instructor",
+            twitter: "",
+            bluesky: "",
+            website: "",
+            bio: "",
+            profileImageUrl: "https://res.cloudinary.com/x.png",
+            ...eventData,
+          },
+        },
+        step: {
+          run: async <T,>(name: string, fn: () => Promise<T>): Promise<T> => {
+            if (memo.has(name)) return memo.get(name) as T;
+            if (ranOne) throw new EndOfInvocation();
+            ranOne = true;
+            const output = await fn();
+            const stored: unknown = output === undefined ? null : JSON.parse(JSON.stringify(output));
+            memo.set(name, stored);
+            executed.push(name);
+            throw new EndOfInvocation();
+          },
+        },
+        notificationProvider: {
+          createChannel: async () => ({ channel: { id: "C1" } }),
+          inviteToChannel: async () => ({}),
+          postEphemeral: async () => ({}),
+        },
+      });
+      return { result, executed, invocations: invocation + 1 };
+    } catch (error) {
+      if (!(error instanceof EndOfInvocation)) throw Object.assign(error instanceof Error ? error : new Error(String(error)), { executed });
+    }
+  }
+  throw new Error("handler never finished");
+}
 
 beforeEach(() => {
   vi.clearAllMocks();
-  h.steps = [];
-  h.updates = [];
-  h.inserts = [];
+  h.usersById.clear();
+  h.userInsertSql = [];
+  h.memberships = [];
+  h.profiles = [];
+  h.inviteUpdates = [];
   h.invite = { inviteState: "VERIFIED", acceptedEmail: EMAIL, invitedById: "admin_1" };
-  h.eggheadUser = { id: RAILS_ID, email: EMAIL };
-  h.egghead.getEggheadUserByEmail.mockImplementation(async () => h.eggheadUser);
+  h.egghead.getEggheadUserByEmail.mockImplementation(async () => ({ id: RAILS_ID, email: EMAIL }));
   h.egghead.createEggheadUser.mockResolvedValue(undefined);
   h.egghead.createEggheadInstructor.mockResolvedValue(77);
   h.egghead.addInstructorRoleToEggheadUser.mockResolvedValue(undefined);
   h.egghead.addRevenueSplitToEggheadInstructor.mockResolvedValue(undefined);
 });
 
-describe("railsUserIdForInvite", () => {
-  it("returns the Rails id as a canonical string for the matching email", () => {
+const userIdsWritten = () => [
+  ...h.roleGrants.mock.calls.map(([userId]) => userId),
+  ...h.memberships.map((m) => m["userId"]),
+  ...h.profiles.map((p) => p["userId"]),
+  ...h.inviteUpdates.map((u) => u["userId"]),
+];
+
+describe("identity rules", () => {
+  it("railsUserIdForInvite returns a canonical id only for the matching email", () => {
     expect(railsUserIdForInvite({ id: 42, email: EMAIL }, EMAIL)).toBe("42");
     expect(railsUserIdForInvite({ id: "42", email: EMAIL }, EMAIL)).toBe("42");
     expect(railsUserIdForInvite({ id: 42, email: " New.Instructor@Example.Test " }, EMAIL)).toBe("42");
+    for (const bad of [null, "42", { email: EMAIL }, { id: 0, email: EMAIL }, { id: -4, email: EMAIL }, { id: 4.2, email: EMAIL }, { id: Number.MAX_SAFE_INTEGER + 1, email: EMAIL }, { id: "042", email: EMAIL }, { id: "abc", email: EMAIL }, { id: 42 }, { id: 42, email: "someone.else@example.test" }]) {
+      expect(railsUserIdForInvite(bad, EMAIL)).toBeNull();
+    }
   });
 
-  it.each([
-    ["no user", null],
-    ["not an object", "42"],
-    ["no id", { email: EMAIL }],
-    ["zero", { id: 0, email: EMAIL }],
-    ["negative", { id: -4, email: EMAIL }],
-    ["fractional", { id: 4.2, email: EMAIL }],
-    ["unsafe integer", { id: Number.MAX_SAFE_INTEGER + 1, email: EMAIL }],
-    ["leading zero", { id: "042", email: EMAIL }],
-    ["non-numeric", { id: "abc", email: EMAIL }],
-    ["no email", { id: 42 }],
-    ["another person's email", { id: 42, email: "someone.else@example.test" }],
-  ])("refuses %s", (_label, user) => {
-    expect(railsUserIdForInvite(user, EMAIL)).toBeNull();
+  it("classifyEggheadLookup: found, missing only when Rails names no user, refuse otherwise", () => {
+    expect(classifyEggheadLookup({ id: 42, email: EMAIL }, EMAIL)).toEqual({ kind: "found", railsUserId: "42" });
+    for (const missing of [{}, null, undefined, { id: null }, { email: EMAIL }]) {
+      expect(classifyEggheadLookup(missing, EMAIL)).toEqual({ kind: "missing" });
+    }
+    for (const refuse of [{ id: 42, email: "someone.else@example.test" }, { id: "0042", email: EMAIL }, { id: 42 }, { id: -1, email: EMAIL }]) {
+      expect(classifyEggheadLookup(refuse, EMAIL)).toEqual({ kind: "refuse" });
+    }
+  });
+
+  it("builderUserIdForInvite is stable per invite, distinct across invites and UUID-shaped", () => {
+    expect(builderUserIdForInvite(INVITE_ID)).toBe(builderUserIdForInvite(INVITE_ID));
+    expect(builderUserIdForInvite(INVITE_ID)).not.toBe(builderUserIdForInvite("invite_abd"));
+    expect(builderUserIdForInvite(INVITE_ID)).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-a[0-9a-f]{3}-[0-9a-f]{12}$/);
   });
 });
 
-describe("instructor-invite-completed stamps the resolved Rails id", () => {
-  it("writes legacyRailsUserId from the egghead user found for the accepted email, onto the new row only", async () => {
-    await run();
-    expect(h.egghead.getEggheadUserByEmail).toHaveBeenCalledWith(EMAIL);
-    const [stamp, ...rest] = usersUpdates();
-    expect(rest).toHaveLength(0);
-    expect(stamp?.sql).toBe(
-      `update \`${USERS}\` set \`fields\` = JSON_SET(COALESCE(\`${USERS}\`.\`fields\`, JSON_OBJECT()), '$.legacyRailsUserId', ?) where (\`${USERS}\`.\`id\` = ? and \`${USERS}\`.\`legacyRailsUserId\` is null)`,
-    );
-    expect(stamp?.params[0]).toBe(String(RAILS_ID));
-    expect(h.inserts.filter((i) => i.table === USERS)).toHaveLength(1);
+describe("instructor-invite-completed under Inngest replay", () => {
+  it("creates one builder row carrying the Rails id, and every later write uses that same row", async () => {
+    const { executed, invocations } = await runLikeInngest();
+    const id = builderUserIdForInvite(INVITE_ID);
+    expect([...h.usersById.values()]).toEqual([
+      { id, email: EMAIL, name: "New Instructor", legacyRailsUserId: String(RAILS_ID) },
+    ]);
+    const written = userIdsWritten();
+    expect(written).toHaveLength(4);
+    expect(new Set(written)).toEqual(new Set([id]));
+    expect(invocations).toBeGreaterThan(executed.length);
+    expect(h.userInsertSql[0]).toContain("on duplicate key update");
   });
 
-  it("stamps after resolving the egghead user and before creating the egghead instructor", async () => {
-    await run();
-    const order = (name: string) => h.steps.indexOf(name);
-    expect(order("link builder user to egghead user")).toBeGreaterThan(order("attempt to get egghead user"));
-    expect(order("link builder user to egghead user")).toBeLessThan(order("create egghead instructor"));
+  it("resolves the Rails identity before creating the builder user", async () => {
+    const { executed } = await runLikeInngest();
+    expect(executed.indexOf("attempt to get egghead user")).toBeLessThan(executed.indexOf("create builder user for invite"));
+    expect(executed.indexOf("create builder user for invite")).toBeLessThan(executed.indexOf("add contributor role to user"));
   });
 
-  it("uses the egghead user created for a new email", async () => {
+  it("grants Rails rows only to the checked Rails id", async () => {
+    await runLikeInngest();
+    expect(h.egghead.createEggheadInstructor).toHaveBeenCalledWith(expect.objectContaining({ userId: String(RAILS_ID), email: EMAIL }));
+    expect(h.egghead.addInstructorRoleToEggheadUser).toHaveBeenCalledWith({ userId: String(RAILS_ID) });
+    expect(h.egghead.createEggheadUser).not.toHaveBeenCalled();
+  });
+
+  it("creates the Rails user only when Rails has none for the email, then uses it", async () => {
     let created = false;
     h.egghead.createEggheadUser.mockImplementation(async () => {
       created = true;
     });
     h.egghead.getEggheadUserByEmail.mockImplementation(async () => (created ? { id: 99, email: EMAIL } : {}));
-    await run();
-    expect(usersUpdates()[0]?.params[0]).toBe("99");
+    await runLikeInngest();
+    expect(h.egghead.createEggheadUser).toHaveBeenCalledWith(EMAIL);
+    expect(h.usersById.get(builderUserIdForInvite(INVITE_ID))?.legacyRailsUserId).toBe("99");
   });
 
   it.each([
-    ["a different email", { id: RAILS_ID, email: "someone.else@example.test" }],
-    ["no id", { email: EMAIL }],
+    ["another person's email", { id: RAILS_ID, email: "someone.else@example.test" }],
     ["a non-canonical id", { id: "0042", email: EMAIL }],
-  ])("stops without stamping or touching Rails when the lookup returns %s", async (_label, user) => {
-    h.eggheadUser = user;
-    h.egghead.createEggheadUser.mockResolvedValue(undefined);
-    await expect(run()).rejects.toThrow("Failed to find/create egghead user");
-    expect(usersUpdates()).toHaveLength(0);
+    ["an id with no email", { id: RAILS_ID }],
+  ])("stops on a lookup naming %s: no Rails user created, no builder row, no grants", async (_label, user) => {
+    h.egghead.getEggheadUserByEmail.mockResolvedValue(user);
+    await expect(runLikeInngest()).rejects.toThrow("egghead user does not match the invite");
+    expect(h.egghead.createEggheadUser).not.toHaveBeenCalled();
+    expect(h.usersById.size).toBe(0);
+    expect(userIdsWritten()).toHaveLength(0);
     expect(h.egghead.createEggheadInstructor).not.toHaveBeenCalled();
     expect(h.egghead.addInstructorRoleToEggheadUser).not.toHaveBeenCalled();
   });
 
-  it("stamps exactly the builder row the function inserted for this invite", async () => {
-    await run();
-    const inserted = h.inserts.find((i) => i.table === USERS)?.values;
-    const insertedId = typeof inserted === "object" && inserted !== null ? Reflect.get(inserted, "id") : undefined;
-    expect(insertedId).toMatch(/^[0-9a-f-]{36}$/);
-    expect(usersUpdates()[0]?.params[1]).toBe(insertedId);
-    expect(Reflect.get(Object(inserted), "email")).toBe(EMAIL);
+  it("stops when a created Rails user still can't be found, leaving no builder row", async () => {
+    h.egghead.getEggheadUserByEmail.mockResolvedValue({});
+    await expect(runLikeInngest()).rejects.toThrow("Failed to find/create egghead user");
+    expect(h.usersById.size).toBe(0);
+    expect(h.egghead.createEggheadInstructor).not.toHaveBeenCalled();
   });
+
+  it("leaves no builder row when the Rails lookup fails", async () => {
+    h.egghead.getEggheadUserByEmail.mockRejectedValue(new Error("Failed to get egghead user: 503"));
+    await expect(runLikeInngest()).rejects.toThrow("503");
+    expect(h.usersById.size).toBe(0);
+  });
+
+  it("uses the stored invite, not the event, when the event names another email", async () => {
+    await runLikeInngest({ email: "attacker@example.test" });
+    expect(h.egghead.getEggheadUserByEmail).toHaveBeenCalledWith(EMAIL);
+    expect(h.egghead.getEggheadUserByEmail).not.toHaveBeenCalledWith("attacker@example.test");
+    expect([...h.usersById.values()].map((row) => row.email)).toEqual([EMAIL]);
+  });
+
+  it("a retried builder insert creates no second row", async () => {
+    await runLikeInngest();
+    await runLikeInngest();
+    expect(h.usersById.size).toBe(1);
+  });
+
+  it.each([
+    ["an existing builder account already has the email", { id: "existing-user", email: EMAIL, name: "x", legacyRailsUserId: null }],
+    ["another builder user already holds the Rails id", { id: "migrated-user", email: "older@example.test", name: "x", legacyRailsUserId: String(RAILS_ID) }],
+  ])("refuses when %s: that row is untouched and nothing is granted", async (_label, row: Row) => {
+    h.usersById.set(row.id, { ...row });
+    await expect(runLikeInngest()).rejects.toThrow("does not carry the invited identity");
+    expect([...h.usersById.values()]).toEqual([row]);
+    expect(userIdsWritten()).toHaveLength(0);
+    expect(h.egghead.createEggheadInstructor).not.toHaveBeenCalled();
+  });
+
+  it("refuses an invite that isn't verified", async () => {
+    h.invite = { inviteState: "INITIATED", acceptedEmail: EMAIL, invitedById: "admin_1" };
+    await expect(runLikeInngest()).rejects.toThrow("No valid invite found");
+    expect(h.egghead.getEggheadUserByEmail).not.toHaveBeenCalled();
+    expect(h.usersById.size).toBe(0);
+  });
+});
+
+it("the users table name used by the fake database is the real one", () => {
+  expect(USERS).toMatch(/User$/);
 });

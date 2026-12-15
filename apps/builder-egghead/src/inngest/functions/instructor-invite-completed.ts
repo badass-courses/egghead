@@ -12,12 +12,12 @@ import {
 	getEggheadUserByEmail,
 } from '@/lib/egghead'
 import {
-	railsUserIdForInvite,
-	unlinkedBuilderUser,
-	withLegacyRailsUserId,
+	builderUserIdForInvite,
+	classifyEggheadLookup,
 } from '@/lib/invites/invite-rails-identity'
 import { addRoleToUser } from '@/lib/users'
-import { eq } from 'drizzle-orm'
+import { normalizeSuppressionEmail } from '@egghead/core/erasure-suppression'
+import { eq, sql } from 'drizzle-orm'
 import { NonRetriableError } from 'inngest'
 
 const EGGHEAD_ORGANIZATION_ID = '4a2f87c3-bd6e-4a50-ae1d-35b91c7f624d'
@@ -53,16 +53,72 @@ export const instructorInviteCompleted = inngest.createFunction(
 			throw new NonRetriableError('No valid invite found')
 		}
 
+		// Identity comes from the stored, verified invite, never the event: the
+		// accepted email names the Rails user and the builder row.
 		const { acceptedEmail, invitedById } = invite
-		const id = crypto.randomUUID()
 
-		const user = await step.run('create user in builder', async () => {
-			return await db.insert(users).values({
-				id,
-				email: acceptedEmail,
-				name: `${event.data.firstName} ${event.data.lastName}`,
-				image: event.data.profileImageUrl ?? '',
+		// Resolve and check the Rails identity first, so a Rails failure leaves no
+		// builder row behind. Rails answers `{}` when it has no user for the email;
+		// only then is one created. A user with a bad id or another email stops here.
+		const found = classifyEggheadLookup(
+			await step.run('attempt to get egghead user', async () => {
+				return await getEggheadUserByEmail(acceptedEmail)
+			}),
+			acceptedEmail,
+		)
+		if (found.kind === 'refuse') {
+			throw new NonRetriableError('egghead user does not match the invite')
+		}
+		const resolved =
+			found.kind === 'found'
+				? found
+				: classifyEggheadLookup(
+						await step.run('create egghead user', async () => {
+							await createEggheadUser(acceptedEmail)
+							return await getEggheadUserByEmail(acceptedEmail)
+						}),
+						acceptedEmail,
+					)
+		if (resolved.kind !== 'found') {
+			throw new NonRetriableError('Failed to find/create egghead user')
+		}
+		const { railsUserId } = resolved
+
+		// Derived from the invite, so every replay and retry uses the same row.
+		const id = builderUserIdForInvite(event.data.inviteId)
+
+		await step.run('create builder user for invite', async () => {
+			// The row carries the Rails id from birth (the generated
+			// `legacyRailsUserId` column reads `fields.legacyRailsUserId`), so the
+			// egghead sign-in can prove it. A retry hits the same primary key and
+			// changes nothing; a clash on email or Rails id changes nothing either.
+			await db
+				.insert(users)
+				.values({
+					id,
+					email: acceptedEmail,
+					name: `${event.data.firstName} ${event.data.lastName}`,
+					image: event.data.profileImageUrl ?? '',
+					fields: { legacyRailsUserId: railsUserId },
+				})
+				.onDuplicateKeyUpdate({ set: { id: sql`${users.id}` } })
+			// Exactly this row must now exist with this identity; anything else
+			// (an existing account on the email, the Rails id held elsewhere) stops.
+			const row = await db.query.users.findFirst({
+				where: eq(users.id, id),
+				columns: { email: true, legacyRailsUserId: true },
 			})
+			if (
+				!row ||
+				row.legacyRailsUserId !== railsUserId ||
+				normalizeSuppressionEmail(row.email) !==
+					normalizeSuppressionEmail(acceptedEmail)
+			) {
+				throw new NonRetriableError(
+					'builder user for this invite does not carry the invited identity',
+				)
+			}
+			return { id }
 		})
 
 		await step.run('add contributor role to user', async () => {
@@ -95,41 +151,12 @@ export const instructorInviteCompleted = inngest.createFunction(
 			})
 		})
 
-		let eggheadUser = null
-		eggheadUser = await step.run('attempt to get egghead user', async () => {
-			return await getEggheadUserByEmail(acceptedEmail)
-		})
-
-		if (!eggheadUser || !eggheadUser.id) {
-			eggheadUser = await step.run('create egghead user', async () => {
-				await createEggheadUser(acceptedEmail)
-				return await getEggheadUserByEmail(acceptedEmail)
-			})
-		}
-
-		// The builder user above has no Rails id yet, so the egghead OAuth sign-in
-		// can't prove it is this person and refuses them. Stamp the Rails id of the
-		// egghead user just resolved for this exact email. A missing user, a
-		// non-canonical id or a different email stops here rather than linking
-		// someone else's identity.
-		const railsUserId = railsUserIdForInvite(eggheadUser, acceptedEmail)
-		if (!eggheadUser || !railsUserId) {
-			throw new NonRetriableError('Failed to find/create egghead user')
-		}
-
-		await step.run('link builder user to egghead user', async () => {
-			await db
-				.update(users)
-				.set({ fields: withLegacyRailsUserId(railsUserId) })
-				.where(unlinkedBuilderUser(id))
-			return { legacyRailsUserId: railsUserId }
-		})
-
+		// Rails grants go only to the checked Rails id resolved above.
 		const eggheadInstructorId = await step.run(
 			'create egghead instructor',
 			async () => {
 				return await createEggheadInstructor({
-					userId: eggheadUser.id,
+					userId: railsUserId,
 					email: acceptedEmail,
 					firstName: event.data.firstName,
 					lastName: event.data.lastName,
@@ -143,7 +170,7 @@ export const instructorInviteCompleted = inngest.createFunction(
 
 		await step.run('add instructor role to egghead user', async () => {
 			await addInstructorRoleToEggheadUser({
-				userId: eggheadUser.id,
+				userId: railsUserId,
 			})
 		})
 
