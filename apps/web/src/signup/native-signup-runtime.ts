@@ -1,12 +1,11 @@
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
-import { isConstrainedAuthEnabled } from "../coursebuilder/login-only-canary";
 import { getAuthMysqlPool } from "../db/auth-database";
 import { getMembershipDatabase, getMembershipSqlClient } from "../subscriptions/database";
 import type { SqlQueryClient } from "./legacy-identity-index";
 import { issueSignupCheckoutLink } from "./native-signup-intent-store";
 import type { SignupStartPlanDeps } from "./native-signup-start";
-import { existingUserId, issueSignInLink } from "./signin-link";
+import { existingUserId, issueSignInLink, signInLinksAvailable } from "./signin-link";
 import { isNativeSignupEnabled, mysqlSignupRouteReaders, resolveSignupRoute } from "./signup-route";
 
 /** The signed-out start can run. Its deferred pipeline stores every token
@@ -15,7 +14,7 @@ import { isNativeSignupEnabled, mysqlSignupRouteReaders, resolveSignupRoute } fr
  * the pricing page keeps today's sign-in handoff instead.
  */
 export function nativeSignupStartAvailable(env: Readonly<Record<string, string | undefined>>) {
-  return isNativeSignupEnabled(env) && isConstrainedAuthEnabled();
+  return isNativeSignupEnabled(env) && signInLinksAvailable();
 }
 
 const NO_SUCH_TABLE = 1146;

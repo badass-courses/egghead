@@ -1,8 +1,22 @@
 import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
+import { isAuthEnabled } from "../coursebuilder/auth-capability";
+import { isLoginOnlyCanary } from "../coursebuilder/login-only-canary";
 import type { AuthSqlPool } from "../db/auth-database";
 import { AUTH_QUERY_FINGERPRINTS } from "../db/auth-query-fingerprints";
 import { SIGNUP_LINK_TOKEN_NAMESPACE } from "./native-signup-identifiers";
+
+/**
+ * Where native-signup sign-in links work: auth on and the login-only canary,
+ * whose storage mints the request-phase pair a click needs. The start, the
+ * welcome and the click all use this one predicate, so no mode offers a start
+ * or sends a link that its own click would refuse. It never depends on
+ * EGGHEAD_NATIVE_SIGNUP_ENABLED: pausing new signups must not break a paid
+ * buyer's welcome link.
+ */
+export function signInLinksAvailable() {
+  return isAuthEnabled() && isLoginOnlyCanary();
+}
 
 /** A sign-in link is good for one click within this window. */
 export const SIGNIN_LINK_TTL_MS = 24 * 60 * 60 * 1000;

@@ -1,12 +1,9 @@
 import type { NextRequest } from "next/server";
-import { isAuthEnabled } from "../coursebuilder/auth-capability";
-import { isLoginOnlyCanary } from "../coursebuilder/login-only-canary";
 import { withLoginOnlyRequestPhase } from "../coursebuilder/login-only-deferred-work";
 import { admitLoginOnlyRequest } from "../coursebuilder/login-only-response-floor";
 import { GET as authGet } from "../server/auth";
 import { ConsumedSignupLink, mintLoginOnlyTokenForConsumedLink } from "../server/login-only-token";
-import { parseSignInLinkSecret, signInLinkNext } from "./signin-link";
-import { isNativeSignupEnabled } from "./signup-route";
+import { parseSignInLinkSecret, signInLinkNext, signInLinksAvailable } from "./signin-link";
 
 export const SIGNIN_LINK_FAILURE = "[signup] Sign-in link failed";
 
@@ -39,13 +36,14 @@ function verificationFailed(origin: string) {
  * Auth.js email callback runs in-process with it. Auth.js applies the
  * configured eligibility (suppression, erasure sentinel, user binding), the
  * session strategy and the real cookie. The email and token never reach the
- * browser. Only the login-only canary has this storage; every other mode,
- * a cross-site POST and the flag off all go to the ordinary sign-in page.
+ * browser. Only the login-only canary has this storage (signInLinksAvailable);
+ * every other mode goes to the ordinary sign-in page and a cross-site POST is
+ * refused. The signup flag is not consulted: a paid buyer's welcome link keeps
+ * working while new signups are paused.
  */
 export async function handleSignInLinkPost(request: NextRequest): Promise<Response> {
   const origin = authOrigin(request);
-  if (!isAuthEnabled() || !isLoginOnlyCanary() || !isNativeSignupEnabled(process.env))
-    return noStore(Response.redirect(new URL("/login", origin), 303));
+  if (!signInLinksAvailable()) return noStore(Response.redirect(new URL("/login", origin), 303));
   if (request.headers.get("origin") !== origin)
     return new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });
   const finish = admitLoginOnlyRequest();

@@ -1,3 +1,4 @@
+import type { NextAuthConfig } from "next-auth";
 import { inspect } from "node:util";
 import { fileURLToPath } from "node:url";
 import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
@@ -2379,10 +2380,45 @@ it("native signup welcome: outside constrained auth it logs a fixed line and tou
   expect(fixture.tokens.size).toBe(0);
   info.mockRestore();
 });
-it("native signup link: a cross-site, flag-off or non-canary click reads and burns nothing", async () => {
+it("native signup link: a paid buyer's link still signs in while new signups are paused", async () => {
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
   const linkRow = await seedSignInLink();
-  expect((await clickSignInLink()).headers.get("location")).toBe(`${BASE}/login`);
-  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+  const click = await clickSignInLink();
+  expect(click.status).toBe(302);
+  expect(click.headers.get("location")).toBe(`${BASE}${RESUME}`);
+  expect(await (await request("session")).json()).toMatchObject({
+    user: { id: "existing", email: MEMBER },
+  });
+  expect(fixture.tokens.has(linkRow)).toBe(false);
+});
+// Piston's condition on Sol r1 auth-3: the in-process Auth.js callback URL
+// carries the address by design and is never sent, redirected or rendered.
+// It must also never be logged.
+it("native signup link: the in-process callback URL and its address never reach a log line", async () => {
+  // A click that signs in, then one Auth.js refuses inside its own callback.
+  await seedSignInLink();
+  expect((await clickSignInLink()).status).toBe(302);
+  fixture.cookies.clear();
+  await seedSignInLink();
+  fixture.suppressed.add(await suppressionHmac(MEMBER, KEY));
+  expect((await clickSignInLink()).headers.get("location")).toBe(
+    `${BASE}/login?error=Verification`,
+  );
+  // Whatever Auth.js hands its logger in this mode, only a fixed line prints.
+  const { authConfig } = await import("../../src/coursebuilder/auth-config");
+  // Auth.js calls its logger through this declared shape, with real arguments.
+  const logger: NextAuthConfig["logger"] = authConfig.logger;
+  const url = `${BASE}/api/auth/callback/postmark?token=${"t".repeat(64)}&email=${encodeURIComponent(MEMBER)}`;
+  const failure = new Error(`Callback failed for ${url}`, { cause: { url, email: MEMBER } });
+  logger?.error?.(failure);
+  logger?.warn?.("debug-enabled");
+  logger?.debug?.(url, { email: MEMBER, url });
+  expect(logs.length).toBeGreaterThan(0);
+  assertPrivateLogs();
+  expect(inspect(logs, { depth: 8 })).not.toContain(encodeURIComponent(MEMBER));
+});
+it("native signup link: a cross-site or non-canary click reads and burns nothing", async () => {
+  const linkRow = await seedSignInLink();
   expect((await clickSignInLink({ origin: "https://evil.example.test" })).status).toBe(403);
   expect((await clickSignInLink({ origin: null })).status).toBe(403);
   vi.stubEnv("EGGHEAD_LOGIN_ONLY_CANARY", undefined);

@@ -1,12 +1,11 @@
 import { z } from "zod";
-import { isConstrainedAuthEnabled } from "../coursebuilder/login-only-canary";
 import { withLoginOnlyRequestPhase } from "../coursebuilder/login-only-deferred-work";
 import { getSiteUrl } from "../coursebuilder/stripe-provider";
 import { sendEmail } from "../coursebuilder/email-delivery";
 import { getAuthMysqlPool, type AuthSqlPool } from "../db/auth-database";
 import { AUTH_QUERY_FINGERPRINTS } from "../db/auth-query-fingerprints";
 import { getEnv } from "../env";
-import { issueSignInLink } from "./signin-link";
+import { issueSignInLink, signInLinksAvailable } from "./signin-link";
 import { signupEmail } from "./signup-emails";
 import type { OutboundEmail } from "../coursebuilder/email-delivery";
 
@@ -101,7 +100,7 @@ export async function userEmailById(
 /** The facade's request pool, used only inside a request phase this call owns. */
 export function runtimeNativeSignupWelcomeDeps(): NativeSignupWelcomeDeps {
   return {
-    authEnabled: isConstrainedAuthEnabled,
+    authEnabled: signInLinksAvailable,
     userEmail: (userId) =>
       withLoginOnlyRequestPhase(() => userEmailById(getAuthMysqlPool("request"), userId)),
     issueSignInLink: (input) =>
