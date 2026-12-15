@@ -1,6 +1,6 @@
 'use client'
 
-import { attributeLabelMap } from '@/lib/typesense'
+import { attributeLabelMap } from '@/lib/typesense/types'
 import { X } from 'lucide-react'
 import {
 	useCurrentRefinements,

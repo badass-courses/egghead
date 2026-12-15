@@ -69,6 +69,17 @@ export const LEGACY_IDENTITY_STORE_CODES = [
   "index_run_superseded",
   /** The run was started under a different index key: this writer can't extend it. */
   "index_key_mismatch",
+  /** An erased-Rails-id marker is of another key generation: rotate markers first. */
+  "index_marker_key_mismatch",
+  "index_marker_rotate_failed",
+  /** The re-digested markers are not exactly the stored old generation. */
+  "index_marker_rotation_incomplete",
+  /** No erasure pass has recorded the suppression key's fingerprint yet. */
+  "index_suppression_key_unproven",
+  /** The loader's suppression key is not the one the erasure pass proved. */
+  "index_suppression_key_mismatch",
+  /** The export was captured before the last recorded erasure (plus skew). */
+  "index_export_predates_erasure",
 ] as const;
 export type LegacyIdentityStoreCode = (typeof LEGACY_IDENTITY_STORE_CODES)[number];
 
@@ -124,7 +135,21 @@ export type LegacyIdentityHit = {
 export type LegacyIdentityRow = LegacyIdentityHit & {
   readonly emailHmac: string;
   readonly keyFingerprint: string;
+  /** The same normalised email under the SUPPRESSION key. Never stored and never
+   * compared with emailHmac: each batch checks it, under the loader lock, against
+   * unlifted erasure tombstones, so a refresh never re-adds an erased address.
+   */
+  readonly suppressionHmac: string;
+  /** suppressionKeyFingerprint of the key that computed suppressionHmac. */
+  readonly suppressionKeyFingerprint: string;
+  /** legacyRailsIdMarker of railsUserId under the index key. Never stored here:
+   * a batch withholds the row when the erasure pass has recorded this marker.
+   */
+  readonly railsIdMarker: string;
 };
+
+/** One batch's outcome: rows written, and rows withheld because their address is erased. */
+export type LegacyIdentityUpsertCounts = { readonly written: number; readonly erased: number };
 
 /** The newest fully loaded run, newest by its database sequence. Rows count
  * only if that run (or a later one) wrote them: `sourceRunSeq >= seq`.
@@ -156,9 +181,12 @@ const runStateRows = z.array(
     completedAt: whole.nullable(),
     abandonedAt: whole.nullable(),
     keyFingerprint: fingerprint,
+    exportCapturedAt: whole.nullable(),
   }),
 );
 const countRows = z.array(z.object({ n: z.union([z.number(), z.string()]) }));
+const tombstoneRows = z.array(z.object({ hmac: z.string() }));
+const markerRows = z.array(z.object({ railsIdHmac: z.string() }));
 const affected = z.object({ affectedRows: z.number() });
 const lockRows = z.array(z.object({ id: z.literal(1) })).length(1);
 
@@ -211,6 +239,10 @@ export type LegacyIdentityRun = {
   readonly startedAt: number;
   /** legacyIdentityKeyFingerprint of the key that hashed this run's rows. */
   readonly keyFingerprint: string;
+  /** suppressionKeyFingerprint of the loader's suppression key, proven at start. */
+  readonly suppressionKeyFingerprint: string;
+  /** The export's capture time (ms) from its Lockjaw manifest; stored on the run. */
+  readonly exportCapturedAt: number;
 };
 
 /** A started run: its id, its database sequence and its (informational) start.
@@ -252,10 +284,47 @@ function underLock<T>(client: SqlQueryClient, work: () => Promise<T>): Promise<T
   });
 }
 
+const erasureProofRows = z.array(
+  z.object({
+    suppressionKeyFingerprint: z.string().nullable(),
+    lastErasureAppliedAt: whole.nullable(),
+  }),
+);
+
+/** Clock bound between the export's source clock and the database's. */
+export const EXPORT_CAPTURE_SKEW_MS = 5 * 60 * 1000;
+
+/**
+ * Under the lock, at run start and on every batch: the suppression key that
+ * digested this data must be the one the CB erasure pass proved and recorded,
+ * and the export must be captured after the last recorded erasure (by more
+ * than the skew bound). Unproven, different or stale refuses, so a wrong key
+ * can never quietly read no tombstones and a stale export can never restore an
+ * erased person, whether or not a marker or tombstone names them.
+ */
+async function assertErasureProofs(
+  client: SqlQueryClient,
+  presented: ReadonlySet<string>,
+  exportCapturedAt: number | null,
+) {
+  const [rows] = await client.query(
+    "SELECT suppressionKeyFingerprint, CAST(lastErasureAppliedAt AS CHAR) AS lastErasureAppliedAt FROM egghead_LegacyIdentityIndexLock WHERE id = 1",
+  );
+  const proof = erasureProofRows.parse(rows)[0];
+  const stored = proof?.suppressionKeyFingerprint ?? null;
+  const lastErasure = proof?.lastErasureAppliedAt ?? null;
+  if (stored === null || lastErasure === null)
+    throw new StoreRefusal("index_suppression_key_unproven");
+  if ([...presented].some((value) => value !== stored))
+    throw new StoreRefusal("index_suppression_key_mismatch");
+  if (exportCapturedAt === null || exportCapturedAt <= lastErasure + EXPORT_CAPTURE_SKEW_MS)
+    throw new StoreRefusal("index_export_predates_erasure");
+}
+
 /** Locking read of one run's state, or a fixed refusal. */
 async function lockedRunState(client: SqlQueryClient, runId: string) {
   const [rows] = await client.query(
-    "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt, CAST(abandonedAt AS CHAR) AS abandonedAt, keyFingerprint FROM egghead_LegacyIdentityIndexRun WHERE runId = ? FOR UPDATE",
+    "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt, CAST(abandonedAt AS CHAR) AS abandonedAt, keyFingerprint, CAST(exportCapturedAt AS CHAR) AS exportCapturedAt FROM egghead_LegacyIdentityIndexRun WHERE runId = ? FOR UPDATE",
     [assertSourceRunId(runId)],
   );
   const state = runStateRows.parse(rows)[0];
@@ -288,7 +357,15 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
         assertSourceRunId(run.runId);
         if (!SHA256.test(run.inputSha256)) throw new Error("invalid digest");
         fingerprint.parse(run.keyFingerprint);
+        fingerprint.parse(run.suppressionKeyFingerprint);
+        if (!Number.isSafeInteger(run.exportCapturedAt) || run.exportCapturedAt <= 0)
+          throw new Error("invalid capture time");
         return underLock(client, async () => {
+          await assertErasureProofs(
+            client,
+            new Set([run.suppressionKeyFingerprint]),
+            run.exportCapturedAt,
+          );
           // Age by the database clock, under the lock: a loader whose clock is
           // wrong can neither hide a live run nor revive a dead one.
           const [open] = await client.query(
@@ -298,8 +375,15 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
           if (Number(countRows.parse(open)[0]?.n ?? 0) > 0)
             throw new StoreRefusal("index_run_open");
           await client.query(
-            "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, completedAt, abandonedAt, keyFingerprint) VALUES (?, ?, ?, ?, UTC_TIMESTAMP(3), NULL, NULL, ?)",
-            [run.runId, run.inputSha256, run.rowCount, run.startedAt, run.keyFingerprint],
+            "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, completedAt, abandonedAt, keyFingerprint, exportCapturedAt) VALUES (?, ?, ?, ?, UTC_TIMESTAMP(3), NULL, NULL, ?, ?)",
+            [
+              run.runId,
+              run.inputSha256,
+              run.rowCount,
+              run.startedAt,
+              run.keyFingerprint,
+              run.exportCapturedAt,
+            ],
           );
           const { seq } = await lockedRunState(client, run.runId);
           return { runId: run.runId, seq, refreshedAt: run.startedAt };
@@ -328,8 +412,16 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
      * results, so sourceRunSeq is assigned last and the guarded columns compare
      * against the stored value. No clock decides anything here.
      * VALUES() rather than a row alias: Vitess parses the older form.
+     * ERASURE FENCE: still under the lock, rows whose suppression digest has an
+     * unlifted tombstone are withheld (counted, never written). The CB erasure
+     * pass takes this same lock row before it reads index rows, so a batch either
+     * commits before that read (and its rows are erased with the subject) or
+     * runs after the tombstone exists (and withholds them).
      */
-    upsert: (rows: readonly LegacyIdentityRow[], run: StartedRun) =>
+    upsert: (
+      rows: readonly LegacyIdentityRow[],
+      run: StartedRun,
+    ): Promise<LegacyIdentityUpsertCounts> =>
       sanitized("index_upsert_failed", async () => {
         assertSourceRunId(run.runId);
         assertSeq(run.seq);
@@ -337,32 +429,121 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
           throw new Error("invalid refresh time");
         // Every row names the key that hashed it; each is checked against the run's.
         const rowFingerprints = new Set(rows.map((row) => fingerprint.parse(row.keyFingerprint)));
-        const values = rows.map((row) => {
-          if (!EMAIL_HMAC.test(row.emailHmac)) throw new Error("invalid digest");
-          return [
-            row.emailHmac,
-            parseRailsUserId(row.railsUserId),
-            row.hasLiveRailsSubscription ? 1 : 0,
-            run.refreshedAt,
-            run.runId,
-            run.seq,
-          ];
-        });
-        await underLock(client, async () => {
+        const suppressionFingerprints = new Set(
+          rows.map((row) => fingerprint.parse(row.suppressionKeyFingerprint)),
+        );
+        for (const row of rows)
+          if (
+            !EMAIL_HMAC.test(row.emailHmac) ||
+            !EMAIL_HMAC.test(row.suppressionHmac) ||
+            !EMAIL_HMAC.test(row.railsIdMarker)
+          )
+            throw new Error("invalid digest");
+        return underLock(client, async () => {
           const state = await lockedRunState(client, run.runId);
           if (state.seq !== run.seq) throw new Error("run sequence mismatch");
           if (state.abandonedAt !== null) throw new StoreRefusal("index_run_abandoned");
           if ([...rowFingerprints].some((key) => key !== state.keyFingerprint))
             throw new StoreRefusal("index_key_mismatch");
           if (await superseded(client, run.seq)) throw new StoreRefusal("index_run_superseded");
-          if (!values.length) return;
+          if (!rows.length) return { written: 0, erased: 0 };
+          // The run's own stored capture time: a batch cannot claim a fresher one.
+          await assertErasureProofs(client, suppressionFingerprints, state.exportCapturedAt);
+          const [tombstones] = await client.query(
+            "SELECT hmac FROM egghead_ErasureSuppression WHERE liftedAt IS NULL AND hmac IN (?) FOR SHARE",
+            [[...new Set(rows.map((row) => row.suppressionHmac))]],
+          );
+          const erased = new Set(tombstoneRows.parse(tombstones).map((row) => row.hmac));
+          // Erased Rails ids: markers the erasure pass recorded under this key.
+          const [foreign] = await client.query(
+            "SELECT COUNT(*) AS n FROM egghead_LegacyIdentityErasure WHERE keyFingerprint <> ? FOR SHARE",
+            [state.keyFingerprint],
+          );
+          if (Number(countRows.parse(foreign)[0]?.n ?? 0) > 0)
+            throw new StoreRefusal("index_marker_key_mismatch");
+          const [marked] = await client.query(
+            "SELECT railsIdHmac FROM egghead_LegacyIdentityErasure WHERE railsIdHmac IN (?) FOR SHARE",
+            [[...new Set(rows.map((row) => row.railsIdMarker))]],
+          );
+          const erasedIds = new Set(markerRows.parse(marked).map((row) => row.railsIdHmac));
+          const values = rows
+            .filter((row) => !erased.has(row.suppressionHmac) && !erasedIds.has(row.railsIdMarker))
+            .map((row) => [
+              row.emailHmac,
+              parseRailsUserId(row.railsUserId),
+              row.hasLiveRailsSubscription ? 1 : 0,
+              run.refreshedAt,
+              run.runId,
+              run.seq,
+            ]);
+          const counts = { written: values.length, erased: rows.length - values.length };
+          if (!values.length) return counts;
           const newer = "VALUES(sourceRunSeq) >= sourceRunSeq";
           await client.query(
             `INSERT INTO egghead_LegacyIdentityIndex (emailHmac, railsUserId, hasLiveRailsSubscription, refreshedAt, sourceRunId, sourceRunSeq) VALUES ? ON DUPLICATE KEY UPDATE hasLiveRailsSubscription = IF(${newer}, VALUES(hasLiveRailsSubscription), hasLiveRailsSubscription), refreshedAt = IF(${newer}, VALUES(refreshedAt), refreshedAt), sourceRunId = IF(${newer}, VALUES(sourceRunId), sourceRunId), sourceRunSeq = GREATEST(sourceRunSeq, VALUES(sourceRunSeq))`,
             [values],
           );
+          return counts;
         });
       }),
+    /** Every marker of one key generation, for a rotation to re-digest. Under the lock. */
+    markersOf: (keyFingerprint: string): Promise<readonly string[]> =>
+      sanitized("index_marker_rotate_failed", () =>
+        underLock(client, async () => {
+          const [rows] = await client.query(
+            "SELECT railsIdHmac FROM egghead_LegacyIdentityErasure WHERE keyFingerprint = ? ORDER BY railsIdHmac FOR SHARE",
+            [fingerprint.parse(keyFingerprint)],
+          );
+          return markerRows.parse(rows).map((row) => row.railsIdHmac);
+        }),
+      ),
+    /**
+     * Key rotation, one transaction under the lock: every stored marker must be
+     * of the previous generation and be exactly the re-digested set (else
+     * index_marker_rotation_incomplete, nothing written). Then the new
+     * generation is inserted and the previous one deleted: the fence never lapses.
+     */
+    rotateMarkers: (input: {
+      readonly previousFingerprint: string;
+      readonly nextFingerprint: string;
+      readonly pairs: readonly (readonly [previous: string, next: string])[];
+    }): Promise<number> =>
+      sanitized("index_marker_rotate_failed", () =>
+        underLock(client, async () => {
+          const previous = fingerprint.parse(input.previousFingerprint);
+          const next = fingerprint.parse(input.nextFingerprint);
+          if (previous === next) throw new Error("same key");
+          for (const [old, fresh] of input.pairs)
+            if (!EMAIL_HMAC.test(old) || !EMAIL_HMAC.test(fresh)) throw new Error("invalid digest");
+          const [stored] = await client.query(
+            "SELECT railsIdHmac, keyFingerprint FROM egghead_LegacyIdentityErasure FOR UPDATE",
+          );
+          const all = z
+            .array(z.object({ railsIdHmac: z.string(), keyFingerprint: z.string() }))
+            .parse(stored);
+          if (all.some((row) => row.keyFingerprint !== previous))
+            throw new StoreRefusal("index_marker_key_mismatch");
+          const wanted = new Set(input.pairs.map(([old]) => old));
+          if (
+            wanted.size !== input.pairs.length ||
+            wanted.size !== all.length ||
+            all.some((row) => !wanted.has(row.railsIdHmac))
+          )
+            throw new StoreRefusal("index_marker_rotation_incomplete");
+          if (!input.pairs.length) return 0;
+          await client.query(
+            "INSERT INTO egghead_LegacyIdentityErasure (railsIdHmac, keyFingerprint) VALUES ?",
+            [input.pairs.map(([, fresh]) => [fresh, next])],
+          );
+          const [removed] = await client.query(
+            "DELETE FROM egghead_LegacyIdentityErasure WHERE keyFingerprint = ?",
+            [previous],
+          );
+          if (affected.parse(removed).affectedRows !== input.pairs.length)
+            throw new Error("rotation count drift");
+          return input.pairs.length;
+        }),
+      ),
     countRun: (run: StartedRun): Promise<number> =>
       sanitized("index_count_failed", async () => {
         const [rows] = await client.query(

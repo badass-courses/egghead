@@ -7,6 +7,14 @@ import {
   isErasureSentinelUser,
 } from "@egghead/core/erasure-sentinel";
 import { extractEmails } from "./erasure-cb-email";
+import {
+  LEGACY_INDEX_IDENTITY_COLUMNS,
+  LEGACY_INDEX_TABLE,
+  legacyIndexMarkers,
+  legacyIndexRowMatches,
+  legacyIndexSubject,
+  type LegacyIndexAccess,
+} from "./erasure-cb-legacy-index";
 import { reviewedUnknownAccount, type ReviewedBlockerException } from "./erasure-cb-exceptions";
 import {
   boundRailsId,
@@ -56,6 +64,8 @@ export type Candidate = {
   holdReason?: PreAxiomHold | "AUTHORITY_SOURCE_CONFLICT";
   blockers: string[];
   changes: Change[];
+  /** Erased-Rails-id markers to record (index-key digests); omitted when none. */
+  legacyIndexMarkers?: string[];
 };
 export type StripeEvidence = Map<
   string,
@@ -145,9 +155,12 @@ export const retainedWriterPolicies = new Map([
 ]);
 export const isOwnedTable = (name: string) =>
   name.startsWith("egghead_") || retainedWriterPolicies.has(name);
-export const policyTables = new Set<string>(
-  ["User", ...deleteTables, ...moneyTables, ...sharedTables].map((s) => `egghead_${s}`),
-);
+// The legacy identity index is deleted per subject by Rails id and index-key email
+// HMAC (erasure-cb-legacy-index.ts); its run and lock tables hold no identity.
+export const policyTables = new Set<string>([
+  ...["User", ...deleteTables, ...moneyTables, ...sharedTables].map((s) => `egghead_${s}`),
+  LEGACY_INDEX_TABLE,
+]);
 export const userColumns = new Set([
   "userId",
   "sourceUserId",
@@ -175,6 +188,11 @@ const mappedIdentity = new Set([
   "railsEmailSha256",
   "emailVerified",
 ]);
+// The index's identity columns are mapped on the index table only, never by name elsewhere.
+const mappedIdentityColumn = (table: string, column: string) =>
+  table === LEGACY_INDEX_TABLE
+    ? LEGACY_INDEX_IDENTITY_COLUMNS.has(column)
+    : mappedIdentity.has(column);
 export function asciiIdentity(email: string): boolean {
   return (
     Array.from(email).every((character) => character.charCodeAt(0) <= 127) &&
@@ -252,6 +270,8 @@ export async function buildPlan(input: {
   findings?: Map<string, string[]>;
   reviewedBlockerExceptions?: readonly ReviewedBlockerException[];
   payloadMatches?: readonly { hmac: string; table: string; key: Row }[];
+  /** The custody decision for the legacy identity index; required when the table exists. */
+  legacyIndex?: LegacyIndexAccess;
 }): Promise<{ candidates: Candidate[]; blockers: string[] }> {
   const { snapshot, columns, key, asOf, stripe } = input;
   const blockers: string[] = [];
@@ -270,12 +290,19 @@ export async function buildPlan(input: {
   for (const column of columns.filter((entry) => entry.table.startsWith("egghead_"))) {
     if (
       identityColumn(column.column) &&
-      (!policyTables.has(column.table) || !mappedIdentity.has(column.column)) &&
+      (!policyTables.has(column.table) || !mappedIdentityColumn(column.table, column.column)) &&
       column.table !== "egghead_ErasureSuppression"
     ) {
       blockers.push(`unmapped identity column: ${column.table}.${column.column}`);
     }
   }
+  // Never skip the index silently: with the table present and no keyed custody
+  // decision, every candidate holds.
+  if (
+    columns.some((column) => column.table === LEGACY_INDEX_TABLE) &&
+    input.legacyIndex?.kind !== "keyed"
+  )
+    blockers.push("LEGACY_INDEX_ACCESS_UNRESOLVED");
   const tombstones = new Set<string>();
   for (const row of rows(snapshot, "ErasureSuppression")) {
     if (row["liftedAt"] !== null) continue;
@@ -330,6 +357,27 @@ export async function buildPlan(input: {
   const subjects = input.matches
     ? [...input.matches.keys()]
     : rows(snapshot, "User").map((user) => z.string().parse(user["id"]));
+  // Each subject's index selectors, digested under the index key before the loop.
+  const legacyIndex = input.legacyIndex;
+  const indexSubjects = new Map(
+    legacyIndex?.kind === "keyed"
+      ? await Promise.all(
+          subjects.map(async (id) => {
+            const user = rows(snapshot, "User").find((row) => row["id"] === id);
+            const match = input.matches?.get(id);
+            const email = typeof user?.["email"] === "string" ? user["email"] : "";
+            const rail = input.rails.get(match?.hmac ?? digest(email));
+            const subject = await legacyIndexSubject(legacyIndex, {
+              user,
+              rawEmails: match?.rawEmails ?? [],
+              rail,
+            });
+            const markers = await legacyIndexMarkers(legacyIndex, subject);
+            return [id, { subject, markers }] as const;
+          }),
+        )
+      : [],
+  );
   for (const id of subjects) {
     const user = rows(snapshot, "User").find((row) => row["id"] === id);
     const email = typeof user?.["email"] === "string" ? user["email"] : "";
@@ -459,6 +507,18 @@ export async function buildPlan(input: {
         (r) => owns(r) || purchaseIds.has(r["purchaseId"] ?? null),
       ),
     );
+    // The subject's index rows: by Rails id or by email HMAC under the index key.
+    const indexSubject = indexSubjects.get(id)?.subject;
+    const indexMarkers = indexSubjects.get(id)?.markers ?? [];
+    if (indexMarkers.length) candidate.legacyIndexMarkers = indexMarkers;
+    if (indexSubject) {
+      selected.set(
+        LEGACY_INDEX_TABLE,
+        (snapshot[LEGACY_INDEX_TABLE] ?? []).filter((row) =>
+          legacyIndexRowMatches(row, indexSubject),
+        ),
+      );
+    }
     for (const hit of input.payloadMatches ?? []) {
       if (hit.hmac !== hmac || retainedWriterPolicies.has(hit.table)) continue;
       if (!policyTables.has(hit.table)) {
@@ -1058,6 +1118,9 @@ export function publicReceipt(input: {
     paidChargesAfterErasure: new Set(
       plan.candidates.flatMap((candidate) => candidate.paidChargeIdsAfterErasure),
     ).size,
+    legacyIndexMarkers: plan.candidates
+      .filter((candidate) => candidate.group === "delete")
+      .reduce((sum, candidate) => sum + (candidate.legacyIndexMarkers?.length ?? 0), 0),
     liveSubscriptions: plan.candidates.reduce((sum, c) => sum + c.liveSubscriptions, 0),
     blockers: plan.blockers,
     tables,
@@ -1068,6 +1131,7 @@ export function publicReceipt(input: {
       liveSubscriptions: c.liveSubscriptions,
       paidChargesAfterErasure: c.paidChargesAfterErasure,
       blockers: [...new Set(c.blockers)].toSorted(),
+      legacyIndexMarkers: c.group === "delete" ? (c.legacyIndexMarkers?.length ?? 0) : 0,
       tables: Object.fromEntries(
         c.group === "delete"
           ? [...new Set(c.changes.map((change) => change.table))].toSorted().map((table) => [

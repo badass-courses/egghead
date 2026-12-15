@@ -13,6 +13,8 @@ import {
   legacyIdentityHmac,
   legacyIdentityKey,
   legacyIdentityKeyFingerprint,
+  legacyRailsIdMarker,
+  suppressionKeyFingerprint,
 } from "../apps/web/src/signup/legacy-identity-hmac";
 import {
   LegacyIdentityStoreFailed,
@@ -28,6 +30,7 @@ import {
   exportFileSha256,
   parseLegacyIdentityExport,
   planLegacyIdentityLoad,
+  planMarkerRotation,
 } from "../apps/web/src/signup/legacy-identity-load";
 import {
   LEGACY_INDEX_MAX_AGE_MS,
@@ -67,6 +70,7 @@ const keys = {
 const ON = { ...keys, EGGHEAD_NATIVE_SIGNUP_ENABLED: "1" };
 /** The fingerprint of the test index key, as every run started here stores it. */
 const KEY_FINGERPRINT = await legacyIdentityKeyFingerprint(await legacyIdentityKey(keys));
+const SUPPRESSION_FINGERPRINT = await suppressionKeyFingerprint(SUPPRESSION_KEY);
 /** A second valid index key: a different key, as a misconfigured deploy would hold. */
 const OTHER_INDEX_KEY = "b7".repeat(32);
 const db = await mysql.createConnection({
@@ -78,6 +82,17 @@ const dir = mkdtempSync(join(process.env["TMPDIR"] ?? tmpdir(), "legacy-identity
 const file = join(dir, "export.jsonl");
 writeFileSync(file, exportLines(), { mode: 0o600 });
 const sha256 = exportFileSha256(readFileSync(file));
+// Lockjaw's manifest for the export: captured now, after the seeded erasure stamp.
+const manifestFor = (exportSha256: string, capturedAt = new Date().toISOString()) =>
+  JSON.stringify({ version: 1, exportSha256, capturedAt, capturedBy: "Lockjaw" });
+const manifestFile = join(dir, "export.manifest.json");
+writeFileSync(manifestFile, manifestFor(sha256), { mode: 0o600 });
+const manifestArgs = [
+  "--manifest",
+  manifestFile,
+  "--expect-manifest-sha256",
+  exportFileSha256(readFileSync(manifestFile)),
+];
 const logs: string[] = [];
 
 function liveTable(name: string) {
@@ -103,9 +118,15 @@ before(async () => {
   await db.query(`CREATE DATABASE \`${schema}\``);
   await db.changeUser({ database: schema });
   const statements = migrationStatements();
-  // Three tables and the lock row seed.
-  assert.equal(statements.length, 4);
+  // Four tables and the lock row seed.
+  assert.equal(statements.length, 5);
   await mapInOrder(statements, (statement) => db.query(statement));
+  // As the CB erasure pass records it once its key is proven (erasure-cb-cli tests cover that side).
+  // An old erasure stamp (1 ms): every export captured during the suite postdates it.
+  await db.query(
+    "UPDATE egghead_LegacyIdentityIndexLock SET suppressionKeyFingerprint = ?, lastErasureAppliedAt = 1, lastErasureRunSha256 = ? WHERE id = 1",
+    [SUPPRESSION_FINGERPRINT, "0".repeat(64)],
+  );
   await db.query(liveTable("egghead_User"));
   await db.query(liveTable("egghead_ErasureSuppression"));
   await db.query(
@@ -232,6 +253,7 @@ async function plan(options: { emailChanged?: boolean; linkableLive?: boolean } 
   return planLegacyIdentityLoad(
     parseLegacyIdentityExport(exportLines(options)),
     await legacyIdentityKey(keys),
+    SUPPRESSION_KEY,
   );
 }
 
@@ -271,6 +293,7 @@ void test("a partial load never makes the index fresh: rows present, run incompl
     applyLegacyIdentityLoad(crashingAfter(1), await plan(), {
       inputSha256: sha256,
       startedAt,
+      exportCapturedAt: Date.now(),
       batchSize: 2,
     }),
     /legacy_identity_load_failed: writer_failed/,
@@ -286,7 +309,16 @@ void test("a partial load never makes the index fresh: rows present, run incompl
   );
   // The open run blocks the CLI's next apply until an operator abandons it.
   const blocked = runLoader(
-    ["--file", file, "--apply", "--expect-sha256", sha256, "--confirm-target", target],
+    [
+      "--file",
+      file,
+      "--apply",
+      "--expect-sha256",
+      sha256,
+      ...manifestArgs,
+      "--confirm-target",
+      target,
+    ],
     loaderEnv,
   );
   logs.push(blocked.stdout, blocked.stderr);
@@ -336,7 +368,16 @@ void test("loader: dry-run counts, wrong targets refused, apply twice is idempot
     schema,
   ].map((wrong) =>
     runLoader(
-      ["--file", file, "--apply", "--expect-sha256", sha256, "--confirm-target", wrong],
+      [
+        "--file",
+        file,
+        "--apply",
+        "--expect-sha256",
+        sha256,
+        ...manifestArgs,
+        "--confirm-target",
+        wrong,
+      ],
       loaderEnv,
     ),
   );
@@ -355,6 +396,7 @@ void test("loader: dry-run counts, wrong targets refused, apply twice is idempot
         "--apply",
         "--expect-sha256",
         sha256,
+        ...manifestArgs,
         "--confirm-target",
         target,
         "--batch-size",
@@ -397,6 +439,8 @@ void test("loader: dry-run counts, wrong targets refused, apply twice is idempot
       .parse(columns)
       .map((column) => `${column.tableName}.${column.name}`),
     [
+      "egghead_LegacyIdentityErasure.railsIdHmac",
+      "egghead_LegacyIdentityErasure.keyFingerprint",
       "egghead_LegacyIdentityIndex.emailHmac",
       "egghead_LegacyIdentityIndex.railsUserId",
       "egghead_LegacyIdentityIndex.hasLiveRailsSubscription",
@@ -404,6 +448,9 @@ void test("loader: dry-run counts, wrong targets refused, apply twice is idempot
       "egghead_LegacyIdentityIndex.sourceRunId",
       "egghead_LegacyIdentityIndex.sourceRunSeq",
       "egghead_LegacyIdentityIndexLock.id",
+      "egghead_LegacyIdentityIndexLock.suppressionKeyFingerprint",
+      "egghead_LegacyIdentityIndexLock.lastErasureAppliedAt",
+      "egghead_LegacyIdentityIndexLock.lastErasureRunSha256",
       "egghead_LegacyIdentityIndexRun.runId",
       "egghead_LegacyIdentityIndexRun.inputSha256",
       "egghead_LegacyIdentityIndexRun.rowCount",
@@ -412,6 +459,7 @@ void test("loader: dry-run counts, wrong targets refused, apply twice is idempot
       "egghead_LegacyIdentityIndexRun.completedAt",
       "egghead_LegacyIdentityIndexRun.abandonedAt",
       "egghead_LegacyIdentityIndexRun.keyFingerprint",
+      "egghead_LegacyIdentityIndexRun.exportCapturedAt",
       "egghead_LegacyIdentityIndexRun.seq",
     ],
   );
@@ -516,6 +564,7 @@ void test("key mismatch: an index loaded under one key is never read or extended
     applyLegacyIdentityLoad(crashingAfter(1), await plan(), {
       inputSha256: sha256,
       startedAt,
+      exportCapturedAt: Date.now(),
       batchSize: 2,
     }),
     /legacy_identity_load_failed: writer_failed/,
@@ -525,6 +574,7 @@ void test("key mismatch: an index loaded under one key is never read or extended
   const otherPlan = await planLegacyIdentityLoad(
     parseLegacyIdentityExport(exportLines()),
     otherKey,
+    SUPPRESSION_KEY,
   );
   assert.notEqual(otherPlan.keyFingerprint, KEY_FINGERPRINT);
   // The original handle, as the key-A process holds it: reusing it with rows
@@ -561,6 +611,7 @@ void test("completed run 1 then crashed run 2: touched and untouched rows route 
     applyLegacyIdentityLoad(crashingAfter(1), await plan(), {
       inputSha256: sha256,
       startedAt: crashStartedAt,
+      exportCapturedAt: Date.now(),
       batchSize: 2,
     }),
     /legacy_identity_load_failed: writer_failed/,
@@ -595,6 +646,7 @@ void test("overlapping loads: a resumed older run cannot revert rows a newer com
     applyLegacyIdentityLoad(crashingAfter(1), plan2, {
       inputSha256: sha256,
       startedAt: startedRun2,
+      exportCapturedAt: Date.now(),
       batchSize: 2,
     }),
     /legacy_identity_load_failed: writer_failed/,
@@ -607,6 +659,7 @@ void test("overlapping loads: a resumed older run cannot revert rows a newer com
     applyLegacyIdentityLoad(writer, plan3, {
       inputSha256: run3Sha,
       startedAt: Date.now(),
+      exportCapturedAt: Date.now(),
       batchSize: 2,
     }),
     /index_run_open/,
@@ -618,6 +671,7 @@ void test("overlapping loads: a resumed older run cannot revert rows a newer com
   const run3 = await applyLegacyIdentityLoad(writer, plan3, {
     inputSha256: run3Sha,
     startedAt: startedRun3,
+    exportCapturedAt: Date.now(),
     batchSize: 2,
   });
   assert.equal(run3.stamped, EXPECTED_COUNTS.indexRows);
@@ -668,6 +722,7 @@ void test("expired un-abandoned run: its late writes can't regress newer rows, a
     applyLegacyIdentityLoad(crashingAfter(1), plan2, {
       inputSha256: run2Sha,
       startedAt: startedRun2,
+      exportCapturedAt: Date.now(),
       batchSize: 2,
     }),
     /legacy_identity_load_failed: writer_failed/,
@@ -681,7 +736,9 @@ void test("expired un-abandoned run: its late writes can't regress newer rows, a
     inputSha256: "b".repeat(64),
     rowCount: plan3.rows.length,
     startedAt: Date.now(),
+    exportCapturedAt: Date.now(),
     keyFingerprint: KEY_FINGERPRINT,
+    suppressionKeyFingerprint: SUPPRESSION_FINGERPRINT,
   });
   const run2Started = await startedOf(run2, startedRun2);
   assert.ok(run3.seq > run2Started.seq);
@@ -718,6 +775,7 @@ void test("email change: the old address's row is kept but ineligible, so it is 
   const result = await applyLegacyIdentityLoad(legacyIdentityIndexWriter(db), changed, {
     inputSha256: "e".repeat(64),
     startedAt: Date.now(),
+    exportCapturedAt: Date.now(),
     batchSize: 2,
   });
   assert.equal(result.stamped, EXPECTED_COUNTS.indexRows);
@@ -770,7 +828,9 @@ async function raceStarts(level: "READ COMMITTED" | "REPEATABLE READ", startedAt
           inputSha256: sha,
           rowCount: 1,
           startedAt,
+          exportCapturedAt: Date.now(),
           keyFingerprint: KEY_FINGERPRINT,
+          suppressionKeyFingerprint: SUPPRESSION_FINGERPRINT,
         });
       }),
     );
@@ -811,7 +871,9 @@ void test("open-run age is the database's clock, never the loader's", async () =
     inputSha256: "6".repeat(64),
     rowCount: 1,
     startedAt: behind,
+    exportCapturedAt: Date.now(),
     keyFingerprint: KEY_FINGERPRINT,
+    suppressionKeyFingerprint: SUPPRESSION_FINGERPRINT,
   });
   await assert.rejects(
     writer.startRun({
@@ -819,7 +881,9 @@ void test("open-run age is the database's clock, never the loader's", async () =
       inputSha256: "7".repeat(64),
       rowCount: 1,
       startedAt: Date.now(),
+      exportCapturedAt: Date.now(),
       keyFingerprint: KEY_FINGERPRINT,
+      suppressionKeyFingerprint: SUPPRESSION_FINGERPRINT,
     }),
     /index_run_open/,
   );
@@ -828,13 +892,14 @@ void test("open-run age is the database's clock, never the loader's", async () =
   // does not block, even though its loader stamped it with today's time.
   const stale = Date.now();
   await db.query(
-    "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, keyFingerprint) VALUES (?, ?, 1, ?, UTC_TIMESTAMP(3) - INTERVAL ? MICROSECOND, ?)",
+    "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, keyFingerprint, exportCapturedAt) VALUES (?, ?, 1, ?, UTC_TIMESTAMP(3) - INTERVAL ? MICROSECOND, ?, ?)",
     [
       legacyIdentityRunId("3".repeat(64), stale),
       "3".repeat(64),
       stale,
       (OPEN_RUN_BOUND_MS + 60_000) * 1000,
       KEY_FINGERPRINT,
+      stale,
     ],
   );
   const fresh = Date.now() + 1000;
@@ -843,7 +908,9 @@ void test("open-run age is the database's clock, never the loader's", async () =
     inputSha256: "4".repeat(64),
     rowCount: 1,
     startedAt: fresh,
+    exportCapturedAt: Date.now(),
     keyFingerprint: KEY_FINGERPRINT,
+    suppressionKeyFingerprint: SUPPRESSION_FINGERPRINT,
   });
   abandonViaCli(legacyIdentityRunId("4".repeat(64), fresh));
 });
@@ -876,8 +943,15 @@ async function raceBatchAgainstCompletion(
     const olderSha = tag.repeat(64);
     const older = legacyIdentityRunId(olderSha, Date.now());
     await db.query(
-      "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, keyFingerprint) VALUES (?, ?, 1, ?, UTC_TIMESTAMP(3) - INTERVAL ? MICROSECOND, ?)",
-      [older, olderSha, Date.now(), (OPEN_RUN_BOUND_MS + 60_000) * 1000, KEY_FINGERPRINT],
+      "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, keyFingerprint, exportCapturedAt) VALUES (?, ?, 1, ?, UTC_TIMESTAMP(3) - INTERVAL ? MICROSECOND, ?, ?)",
+      [
+        older,
+        olderSha,
+        Date.now(),
+        (OPEN_RUN_BOUND_MS + 60_000) * 1000,
+        KEY_FINGERPRINT,
+        Date.now(),
+      ],
     );
     const olderRun = await startedOf(older, Date.now() + 3_600_000);
     // The newer run starts normally: the older one no longer blocks it.
@@ -887,7 +961,9 @@ async function raceBatchAgainstCompletion(
       inputSha256: newerSha,
       rowCount: 0,
       startedAt: Date.now(),
+      exportCapturedAt: Date.now(),
       keyFingerprint: KEY_FINGERPRINT,
+      suppressionKeyFingerprint: SUPPRESSION_FINGERPRINT,
     });
     assert.ok(newer.seq > olderRun.seq);
     // A row only the older run knows about.
@@ -896,6 +972,9 @@ async function raceBatchAgainstCompletion(
       railsUserId: parseRailsUserId(tag === "8" ? 9101 : 9102),
       hasLiveRailsSubscription: true,
       keyFingerprint: KEY_FINGERPRINT,
+      suppressionKeyFingerprint: SUPPRESSION_FINGERPRINT,
+      suppressionHmac: tag === "8" ? "e".repeat(64) : "f".repeat(64),
+      railsIdMarker: tag === "8" ? "1".repeat(64) : "2".repeat(64),
     };
     let completion: Promise<void> | undefined;
     let completionSettled = false;
@@ -946,8 +1025,8 @@ void test("a completion in the future beyond the stated skew is not freshness", 
   const future = Date.now() + LEGACY_INDEX_MAX_SKEW_MS + 60_000;
   const runId = legacyIdentityRunId("5".repeat(64), future);
   await db.query(
-    "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, completedAt, keyFingerprint) VALUES (?, ?, 0, ?, UTC_TIMESTAMP(3), ?, ?)",
-    [runId, "5".repeat(64), future - 1000, future, KEY_FINGERPRINT],
+    "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, completedAt, keyFingerprint, exportCapturedAt) VALUES (?, ?, 0, ?, UTC_TIMESTAMP(3), ?, ?, ?)",
+    [runId, "5".repeat(64), future - 1000, future, KEY_FINGERPRINT, future - 1000],
   );
   // Seqs here cross a digit boundary: newest must be numeric, not text order.
   const insertedSeq = await runSeq(runId);
@@ -959,6 +1038,373 @@ void test("a completion in the future beyond the stated skew is not freshness", 
     await db.query("DELETE FROM egghead_LegacyIdentityIndexRun WHERE runId = ?", [runId]);
   }
   assert.deepEqual(await routeFor(PEOPLE.fresh), { kind: "cb_new" });
+});
+
+void test("erasure fence: a refresh never writes an address with an unlifted tombstone, even from a stale export", async () => {
+  const key = await legacyIdentityKey(keys);
+  const lateErasure = "late.erasure@example.test";
+  const lifted = "lifted.person@example.test";
+  const lines = exportLines().concat(
+    [
+      // Erased before the export: Lockjaw's source exclusion missed it.
+      { railsUserId: 9301, email: PEOPLE.suppressed, hasLiveRailsSubscription: false },
+      // Erased after the export was captured and planned: a stale file.
+      { railsUserId: 9302, email: lateErasure, hasLiveRailsSubscription: false },
+      // A lifted tombstone is no erasure: the row is written.
+      { railsUserId: 9303, email: lifted, hasLiveRailsSubscription: false },
+    ]
+      .map((line) => JSON.stringify(line))
+      .join("\n")
+      .concat("\n"),
+  );
+  const fenced = await planLegacyIdentityLoad(
+    parseLegacyIdentityExport(lines),
+    key,
+    SUPPRESSION_KEY,
+  );
+  const late = await suppressionHmac(lateErasure, SUPPRESSION_KEY);
+  await db.query(
+    "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt) VALUES (?, 'fixture', NULL)",
+    [late],
+  );
+  try {
+    await sleep(1100);
+    const result = await applyLegacyIdentityLoad(legacyIdentityIndexWriter(db), fenced, {
+      inputSha256: "9".repeat(64),
+      startedAt: Date.now(),
+      exportCapturedAt: Date.now(),
+      batchSize: 2,
+    });
+    assert.equal(result.erasedWithheld, 2);
+    assert.equal(result.stamped, fenced.rows.length - 2);
+    assert.equal(result.upserted, fenced.rows.length - 2);
+    const stored = new Set((await indexRows()).map((row) => row.emailHmac));
+    const erasedHmacs = await Promise.all(
+      [PEOPLE.suppressed, lateErasure].map((erased) => legacyIdentityHmac(erased, key)),
+    );
+    for (const erased of erasedHmacs) assert.equal(stored.has(erased), false);
+    assert.equal(stored.has(await legacyIdentityHmac(lifted, key)), true);
+    // Withheld rows never reach routing: the erased address is still parked by suppression.
+    assert.deepEqual(await routeFor(PEOPLE.suppressed), { kind: "rails", reason: "suppressed" });
+  } finally {
+    await db.query("DELETE FROM egghead_ErasureSuppression WHERE hmac = ?", [late]);
+  }
+});
+
+const markerSchema = z.array(z.object({ railsIdHmac: z.string(), keyFingerprint: z.string() }));
+async function markers() {
+  const [rows] = await db.query(
+    "SELECT railsIdHmac, keyFingerprint FROM egghead_LegacyIdentityErasure ORDER BY railsIdHmac",
+  );
+  return markerSchema.parse(rows);
+}
+
+void test("erased Rails id markers: a refresh withholds a marked Rails id under any address, and refuses a foreign generation", async () => {
+  const key = await legacyIdentityKey(keys);
+  const erasedId = RAILS_IDS.linkable;
+  await db.query(
+    "INSERT INTO egghead_LegacyIdentityErasure (railsIdHmac, keyFingerprint) VALUES (?, ?)",
+    [await legacyRailsIdMarker(String(erasedId), key), KEY_FINGERPRINT],
+  );
+  try {
+    // Rails scrambled the erased user's address; the stale export still carries the id.
+    const stale = await planLegacyIdentityLoad(
+      parseLegacyIdentityExport(
+        exportLines().concat(
+          JSON.stringify({
+            railsUserId: erasedId,
+            email: "scrambled-91c2@deleted.example.test",
+            hasLiveRailsSubscription: false,
+          }) + "\n",
+        ),
+      ),
+      key,
+      SUPPRESSION_KEY,
+    );
+    const marked = stale.rows.filter((row) => row.railsUserId === String(erasedId)).length;
+    assert.ok(marked >= 2);
+    const writer = legacyIdentityIndexWriter(db);
+    await sleep(1100);
+    const result = await applyLegacyIdentityLoad(writer, stale, {
+      inputSha256: "8".repeat(64),
+      startedAt: Date.now(),
+      exportCapturedAt: Date.now(),
+      batchSize: 3,
+    });
+    assert.equal(result.erasedWithheld, marked);
+    const written = await indexRows();
+    const run = (await runs()).at(-1);
+    assert.ok(run);
+    assert.equal(
+      written.some((row) => row.sourceRunId === run.runId && row.railsUserId === String(erasedId)),
+      false,
+    );
+    // A marker of another key generation: every batch refuses until markers rotate.
+    await db.query(
+      "INSERT INTO egghead_LegacyIdentityErasure (railsIdHmac, keyFingerprint) VALUES (?, ?)",
+      ["e".repeat(64), "f".repeat(64)],
+    );
+    await sleep(1100);
+    await assert.rejects(
+      applyLegacyIdentityLoad(writer, stale, {
+        inputSha256: "7".repeat(64),
+        startedAt: Date.now(),
+        exportCapturedAt: Date.now(),
+        batchSize: 3,
+      }),
+      /index_marker_key_mismatch/,
+    );
+    const open = (await runs()).at(-1);
+    assert.ok(open);
+    abandonViaCli(open.runId);
+  } finally {
+    await db.query("DELETE FROM egghead_LegacyIdentityErasure");
+  }
+});
+
+void test("marker rotation: every marker is re-digested under the new key, or nothing changes", async () => {
+  const previous = await legacyIdentityKey(keys);
+  const next = await legacyIdentityKey({ EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: OTHER_INDEX_KEY });
+  const nextFingerprint = await legacyIdentityKeyFingerprint(next);
+  const erased = ["12", "4093"];
+  await db.query(
+    "INSERT INTO egghead_LegacyIdentityErasure (railsIdHmac, keyFingerprint) VALUES ?",
+    [
+      await Promise.all(
+        erased.map(async (id) => [await legacyRailsIdMarker(id, previous), KEY_FINGERPRINT]),
+      ),
+    ],
+  );
+  try {
+    const writer = legacyIdentityIndexWriter(db);
+    const stored = await writer.markersOf(KEY_FINGERPRINT);
+    assert.equal(stored.length, 2);
+    // A bound below an erased id cannot match every marker: refused, nothing written.
+    await assert.rejects(
+      planMarkerRotation({ previous, next, maxRailsUserId: 4000, stored }),
+      /marker_rotation_incomplete/,
+    );
+    // A plan that misses a stored marker is refused by the store too.
+    const full = await planMarkerRotation({ previous, next, maxRailsUserId: 5000, stored });
+    await assert.rejects(
+      writer.rotateMarkers({ ...full, pairs: full.pairs.slice(1) }),
+      /index_marker_rotation_incomplete/,
+    );
+    assert.deepEqual(
+      (await markers()).map((row) => row.keyFingerprint),
+      [KEY_FINGERPRINT, KEY_FINGERPRINT],
+    );
+    // Refused before any write: the same key twice, or no usable bound.
+    const refused = [
+      runLoader(["--rotate-markers", "--max-rails-user-id", "5000", "--confirm-target", target], {
+        ...loaderEnv,
+        EGGHEAD_LEGACY_IDENTITY_HMAC_KEY_PREVIOUS: LEGACY_KEY,
+      }),
+      runLoader(["--rotate-markers", "--max-rails-user-id", "0", "--confirm-target", target], {
+        ...loaderEnv,
+        EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: OTHER_INDEX_KEY,
+        EGGHEAD_LEGACY_IDENTITY_HMAC_KEY_PREVIOUS: LEGACY_KEY,
+      }),
+    ];
+    for (const run of refused) logs.push(run.stdout, run.stderr);
+    assert.deepEqual(
+      refused.map((run) => [
+        run.status,
+        /rotation_same_key|max_rails_user_id_invalid/.exec(run.stderr)?.[0],
+      ]),
+      [
+        [1, "rotation_same_key"],
+        [1, "max_rails_user_id_invalid"],
+      ],
+    );
+    // Through the operator CLI: approved, target-confirmed, counts only.
+    const rotated = runLoader(
+      ["--rotate-markers", "--max-rails-user-id", "5000", "--confirm-target", target],
+      {
+        ...loaderEnv,
+        EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: OTHER_INDEX_KEY,
+        EGGHEAD_LEGACY_IDENTITY_HMAC_KEY_PREVIOUS: LEGACY_KEY,
+      },
+    );
+    logs.push(rotated.stdout, rotated.stderr);
+    assert.equal(rotated.status, 0, rotated.stderr);
+    assert.deepEqual(JSON.parse(rotated.stdout), { mode: "rotate-markers", rotated: 2 });
+    const rotatedRows = await markers();
+    assert.deepEqual(
+      rotatedRows.map((row) => row.railsIdHmac),
+      (await Promise.all(erased.map((id) => legacyRailsIdMarker(id, next)))).toSorted(),
+    );
+    assert.ok(rotatedRows.every((row) => row.keyFingerprint === nextFingerprint));
+    // The previous key can no longer write: its batches see a foreign generation.
+    const stalePlan = await planLegacyIdentityLoad(
+      parseLegacyIdentityExport(exportLines()),
+      previous,
+      SUPPRESSION_KEY,
+    );
+    await sleep(1100);
+    await assert.rejects(
+      applyLegacyIdentityLoad(legacyIdentityIndexWriter(db), stalePlan, {
+        inputSha256: "6".repeat(64),
+        startedAt: Date.now(),
+        exportCapturedAt: Date.now(),
+        batchSize: 50,
+      }),
+      /index_marker_key_mismatch/,
+    );
+    const open = (await runs()).at(-1);
+    assert.ok(open);
+    abandonViaCli(open.runId);
+  } finally {
+    await db.query("DELETE FROM egghead_LegacyIdentityErasure");
+  }
+});
+
+void test("suppression key proof: a loader refuses until the erasure pass has proven its key, and refuses a different key", async () => {
+  const key = await legacyIdentityKey(keys);
+  const planWith = (suppressionKey: string) =>
+    planLegacyIdentityLoad(parseLegacyIdentityExport(exportLines()), key, suppressionKey);
+  const runsBefore = await runs();
+  const attempt = async (suppressionKey: string) => {
+    await sleep(1100);
+    return applyLegacyIdentityLoad(legacyIdentityIndexWriter(db), await planWith(suppressionKey), {
+      inputSha256: "5".repeat(64),
+      startedAt: Date.now(),
+      exportCapturedAt: Date.now(),
+      batchSize: 50,
+    });
+  };
+  // A wrong but non-empty key: it would read no tombstones at all.
+  await assert.rejects(
+    attempt("not-the-erasure-suppression-key"),
+    /index_suppression_key_mismatch/,
+  );
+  await db.query(
+    "UPDATE egghead_LegacyIdentityIndexLock SET suppressionKeyFingerprint = NULL WHERE id = 1",
+  );
+  try {
+    await assert.rejects(attempt(SUPPRESSION_KEY), /index_suppression_key_unproven/);
+  } finally {
+    await db.query(
+      "UPDATE egghead_LegacyIdentityIndexLock SET suppressionKeyFingerprint = ? WHERE id = 1",
+      [SUPPRESSION_FINGERPRINT],
+    );
+  }
+  // A recorded key with no erasure stamp is not proven either.
+  await db.query(
+    "UPDATE egghead_LegacyIdentityIndexLock SET lastErasureAppliedAt = NULL WHERE id = 1",
+  );
+  try {
+    await assert.rejects(attempt(SUPPRESSION_KEY), /index_suppression_key_unproven/);
+  } finally {
+    await db.query(
+      "UPDATE egghead_LegacyIdentityIndexLock SET lastErasureAppliedAt = 1 WHERE id = 1",
+    );
+  }
+  // Refused at start, under the lock: no run was opened, nothing to abandon.
+  assert.deepEqual(await runs(), runsBefore);
+});
+
+void test("export manifest: apply needs a pinned Lockjaw manifest for this export with an exact capture time", async () => {
+  const runsBefore = await runs();
+  const write = (name: string, text: string) => {
+    const path = join(dir, name);
+    writeFileSync(path, text, { mode: 0o600 });
+    return [path, exportFileSha256(readFileSync(path))] as const;
+  };
+  const [otherExport, otherSha] = write("other.manifest.json", manifestFor("0".repeat(64)));
+  const [loose, looseSha] = write(
+    "loose.manifest.json",
+    manifestFor(sha256, "2026-12-14T10:00:00Z"),
+  );
+  const [impossible, impossibleSha] = write(
+    "impossible.manifest.json",
+    manifestFor(sha256, "2026-02-30T10:00:00.000Z"),
+  );
+  const [extra, extraSha] = write(
+    "extra.manifest.json",
+    JSON.stringify({ ...JSON.parse(manifestFor(sha256)), note: "x" }),
+  );
+  const cases: readonly [readonly string[], string][] = [
+    [[], "manifest_unpinned"],
+    [["--manifest", manifestFile], "manifest_unpinned"],
+    [
+      ["--manifest", manifestFile, "--expect-manifest-sha256", "0".repeat(64)],
+      "manifest_sha_mismatch",
+    ],
+    [["--manifest", otherExport, "--expect-manifest-sha256", otherSha], "manifest_export_mismatch"],
+    [["--manifest", loose, "--expect-manifest-sha256", looseSha], "manifest_invalid"],
+    [["--manifest", extra, "--expect-manifest-sha256", extraSha], "manifest_invalid"],
+    [["--manifest", impossible, "--expect-manifest-sha256", impossibleSha], "manifest_invalid"],
+  ];
+  const results = cases.map(([args]) =>
+    runLoader(
+      ["--file", file, "--apply", "--expect-sha256", sha256, ...args, "--confirm-target", target],
+      loaderEnv,
+    ),
+  );
+  for (const run of results) logs.push(run.stdout, run.stderr);
+  assert.deepEqual(
+    results.map((run) => [run.status, /manifest_[a-z_]+/.exec(run.stderr)?.[0]]),
+    cases.map(([, code]) => [1, code]),
+  );
+  assert.deepEqual(await runs(), runsBefore);
+});
+
+void test("stale export: a run refuses an export captured before the last recorded erasure, at start and on every batch", async () => {
+  const key = await legacyIdentityKey(keys);
+  const stalePlan = await planLegacyIdentityLoad(
+    parseLegacyIdentityExport(exportLines()),
+    key,
+    SUPPRESSION_KEY,
+  );
+  const writer = legacyIdentityIndexWriter(db);
+  const stamp = (at: string) =>
+    db.query("UPDATE egghead_LegacyIdentityIndexLock SET lastErasureAppliedAt = ? WHERE id = 1", [
+      at,
+    ]);
+  const runsBefore = await runs();
+  try {
+    // An erasure recorded now: an export captured a minute ago predates it.
+    await stamp(String(Date.now()));
+    await sleep(1100);
+    await assert.rejects(
+      applyLegacyIdentityLoad(writer, stalePlan, {
+        inputSha256: "3".repeat(64),
+        startedAt: Date.now(),
+        batchSize: 50,
+        exportCapturedAt: Date.now() - 60_000,
+      }),
+      /index_export_predates_erasure/,
+    );
+    // Within the skew bound after it is still too close to call.
+    await assert.rejects(
+      applyLegacyIdentityLoad(writer, stalePlan, {
+        inputSha256: "3".repeat(64),
+        startedAt: Date.now(),
+        batchSize: 50,
+        exportCapturedAt: Date.now() + 60_000,
+      }),
+      /index_export_predates_erasure/,
+    );
+    assert.deepEqual(await runs(), runsBefore);
+    // A run started against an old stamp; an erasure lands before its first batch.
+    await stamp("1");
+    await sleep(1100);
+    const started = await writer.startRun({
+      runId: legacyIdentityRunId("3".repeat(64), Date.now()),
+      inputSha256: "3".repeat(64),
+      rowCount: stalePlan.rows.length,
+      startedAt: Date.now(),
+      exportCapturedAt: Date.now(),
+      keyFingerprint: stalePlan.keyFingerprint,
+      suppressionKeyFingerprint: stalePlan.suppressionKeyFingerprint,
+    });
+    await stamp(String(Date.now()));
+    await assert.rejects(writer.upsert(stalePlan.rows, started), /index_export_predates_erasure/);
+    abandonViaCli(started.runId);
+  } finally {
+    await stamp("1");
+  }
 });
 
 void test("no PII in any captured log line", async () => {

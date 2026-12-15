@@ -1,4 +1,4 @@
-'use server'
+import 'server-only'
 
 import { eggheadPgQuery, getEggheadPostgresClient } from '@/db/eggheadPostgres'
 import { EggheadResource, EggheadResourceType } from '@/lib/egghead/types'

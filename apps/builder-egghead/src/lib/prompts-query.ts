@@ -1,17 +1,40 @@
-'use server'
+import 'server-only'
 
 import { revalidateTag } from 'next/cache'
 import { courseBuilderAdapter, db } from '@/db'
 import { contentResource } from '@/db/schema'
 import { NewPrompt, Prompt, PromptSchema } from '@/lib/prompts'
 import { getServerAuthSession } from '@/server/auth'
+import { subject } from '@casl/ability'
 import { guid } from '@coursebuilder/utils/guid'
 import slugify from '@sindresorhus/slugify'
 import { and, eq, or, sql } from 'drizzle-orm'
 import { v4 } from 'uuid'
 import { z } from 'zod'
 
+/**
+ * Server-only. The edit form's server action lives in ./prompt-actions, so
+ * nothing here gets a Next action id. Every export still checks the session,
+ * because pages and routes call them directly.
+ */
+
+/**
+ * Reads match the prompt pages' gate: a signed-in user who can author content
+ * (contributor or admin) sees every prompt. Prompts are shared templates.
+ * Type-level read Content is no gate here: every user has a conditional read
+ * rule, so it passes for any signed-in learner.
+ */
+async function canReadPrompts() {
+	const { session, ability } = await getServerAuthSession()
+	return Boolean(session?.user) && ability.can('create', 'Content')
+}
+
+/** Every prompt for content authors; empty for anyone else. */
 export async function getPrompts(): Promise<Prompt[]> {
+	if (!(await canReadPrompts())) {
+		return []
+	}
+
 	const prompts = await db.query.contentResource.findMany({
 		where: eq(contentResource.type, 'prompt'),
 	})
@@ -46,7 +69,7 @@ export async function createPrompt(input: NewPrompt) {
 		createdById: user.id,
 	})
 
-	const prompt = await getPrompt(newPromptId)
+	const prompt = await findPrompt(newPromptId)
 
 	revalidateTag('prompts', 'max')
 
@@ -56,14 +79,20 @@ export async function createPrompt(input: NewPrompt) {
 export async function updatePrompt(input: Prompt) {
 	const { session, ability } = await getServerAuthSession()
 	const user = session?.user
-	if (!user || !ability.can('update', 'Content')) {
+	if (!user) {
 		throw new Error('Unauthorized')
 	}
 
-	const currentPrompt = await getPrompt(input.id)
+	const currentPrompt = await findPrompt(input.id)
 
 	if (!currentPrompt) {
-		return createPrompt(input)
+		throw new Error(`Prompt with id ${input.id} not found.`)
+	}
+
+	// The type-level check passes for any contributor, whose manage rule is
+	// conditional on createdById; check this row so they can't edit others'.
+	if (!ability.can('update', subject('Content', currentPrompt))) {
+		throw new Error('Unauthorized')
 	}
 
 	let promptSlug = input.fields.slug
@@ -83,7 +112,17 @@ export async function updatePrompt(input: Prompt) {
 	})
 }
 
+/** The prompt for content authors; null for anyone else. */
 export async function getPrompt(slugOrId: string): Promise<Prompt | null> {
+	if (!(await canReadPrompts())) {
+		return null
+	}
+
+	return findPrompt(slugOrId)
+}
+
+/** Unchecked lookup; callers above check the session first. */
+async function findPrompt(slugOrId: string): Promise<Prompt | null> {
 	const prompt = await db.query.contentResource.findFirst({
 		where: and(
 			eq(contentResource.type, 'prompt'),

@@ -1,9 +1,12 @@
 import { createHash } from "node:crypto";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
 import { mapInOrder } from "../subscriptions/grants/in-order";
 import {
   legacyIdentityHmac,
   legacyIdentityKeyFingerprint,
+  legacyRailsIdMarker,
+  suppressionKeyFingerprint,
   normalizeLegacyIdentityEmail,
   type LegacyIdentityKey,
 } from "./legacy-identity-hmac";
@@ -73,6 +76,8 @@ export type LegacyIdentityLoadPlan = {
   readonly rows: readonly LegacyIdentityRow[];
   /** Fingerprint of the key that hashed `rows`; stored on the run. */
   readonly keyFingerprint: string;
+  /** Fingerprint of the suppression key behind every row's suppressionHmac. */
+  readonly suppressionKeyFingerprint: string;
 };
 
 const HASH_CHUNK = 1000;
@@ -90,24 +95,35 @@ function chunks<T>(values: readonly T[], size: number): T[][] {
 export async function planLegacyIdentityLoad(
   records: readonly LegacyIdentityExportRecord[],
   key: LegacyIdentityKey,
+  /** The erasure suppression key, used only to fence erased addresses at write time. */
+  suppressionKey: string,
 ): Promise<LegacyIdentityLoadPlan> {
+  if (!suppressionKey) throw new LegacyIdentityLoadRefused("suppression_key_missing");
   const byPair = new Map<string, LegacyIdentityRow>();
   // Every row carries the fingerprint of the key that hashed it.
   const keyFingerprint = await legacyIdentityKeyFingerprint(key);
+  const suppressionFingerprint = await suppressionKeyFingerprint(suppressionKey);
   let skippedEmptyEmail = 0;
   // Bounded fan-out: one chunk of digests at a time, never 500k promises.
   const hashedChunks = await mapInOrder(chunks(records, HASH_CHUNK), (chunk) =>
     Promise.all(
-      chunk.map(async (record) =>
-        record.email === null || !normalizeLegacyIdentityEmail(record.email)
-          ? null
-          : {
-              emailHmac: await legacyIdentityHmac(record.email, key),
-              railsUserId: parseRailsUserId(record.railsUserId),
-              hasLiveRailsSubscription: record.hasLiveRailsSubscription,
-              keyFingerprint,
-            },
-      ),
+      chunk.map(async (record) => {
+        if (record.email === null || !normalizeLegacyIdentityEmail(record.email)) return null;
+        // The marker digests the parsed, canonical id: the erasure pass digests the same text.
+        const railsUserId = parseRailsUserId(record.railsUserId);
+        return {
+          emailHmac: await legacyIdentityHmac(record.email, key),
+          railsUserId,
+          railsIdMarker: await legacyRailsIdMarker(railsUserId, key),
+          hasLiveRailsSubscription: record.hasLiveRailsSubscription,
+          keyFingerprint,
+          suppressionKeyFingerprint: suppressionFingerprint,
+          suppressionHmac: await suppressionHmac(
+            normalizeLegacyIdentityEmail(record.email),
+            suppressionKey,
+          ),
+        };
+      }),
     ),
   );
   for (const row of hashedChunks.flat()) {
@@ -129,6 +145,7 @@ export async function planLegacyIdentityLoad(
   return {
     rows,
     keyFingerprint,
+    suppressionKeyFingerprint: suppressionFingerprint,
     counts: {
       rows: records.length,
       skippedEmptyEmail,
@@ -137,6 +154,101 @@ export async function planLegacyIdentityLoad(
       ambiguousHmacs: [...idsPerHmac.values()].filter((count) => count > 1).length,
       liveSubscriptionRows: rows.filter((row) => row.hasLiveRailsSubscription).length,
     },
+  };
+}
+
+/**
+ * The Lockjaw export manifest, version 1, canonical JSON with exactly these
+ * fields: the export file's SHA-256, its capture time, and who captured it.
+ * capturedAt is the Rails database clock when the export's read began (UTC,
+ * millisecond ISO-8601, `Z`): the earliest moment the export can reflect, so
+ * an erasure at or after it may be missing from the export.
+ */
+const exportManifestSchema = z
+  .object({
+    version: z.literal(1),
+    exportSha256: z.string().regex(/^[0-9a-f]{64}$/),
+    capturedAt: z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
+    capturedBy: z.literal("Lockjaw"),
+  })
+  .strict();
+
+/** Parses the manifest for one export; returns its capture time in ms. */
+export function parseExportManifest(bytes: Uint8Array, exportSha256: string): number {
+  let manifest: z.infer<typeof exportManifestSchema>;
+  try {
+    manifest = exportManifestSchema.parse(
+      JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)),
+    );
+  } catch {
+    throw new LegacyIdentityLoadRefused("manifest_invalid");
+  }
+  if (manifest.exportSha256 !== exportSha256)
+    throw new LegacyIdentityLoadRefused("manifest_export_mismatch");
+  const capturedAt = Date.parse(manifest.capturedAt);
+  if (
+    !Number.isSafeInteger(capturedAt) ||
+    new Date(capturedAt).toISOString() !== manifest.capturedAt
+  )
+    throw new LegacyIdentityLoadRefused("manifest_invalid");
+  return capturedAt;
+}
+
+/** Largest Rails id a marker rotation will enumerate: a typo cannot run for hours. */
+export const MAX_ROTATION_RAILS_USER_ID = 50_000_000;
+const ROTATION_CHUNK = 10_000;
+
+/**
+ * Re-digests erased-Rails-id markers for a key rotation. Markers are one-way, so
+ * the previous generation is recovered by digesting every Rails id from 1 to
+ * maxRailsUserId under the previous key; each match is digested under the next
+ * key. Refuses unless every stored marker was matched (raise the bound), so a
+ * rotation can never silently drop a fence. Ids stay in memory; only digest
+ * pairs leave this function.
+ */
+export async function planMarkerRotation(input: {
+  readonly previous: LegacyIdentityKey;
+  readonly next: LegacyIdentityKey;
+  readonly maxRailsUserId: number;
+  readonly stored: readonly string[];
+}): Promise<{
+  readonly previousFingerprint: string;
+  readonly nextFingerprint: string;
+  readonly pairs: readonly (readonly [string, string])[];
+}> {
+  const { maxRailsUserId } = input;
+  if (
+    !Number.isSafeInteger(maxRailsUserId) ||
+    maxRailsUserId < 1 ||
+    maxRailsUserId > MAX_ROTATION_RAILS_USER_ID
+  )
+    throw new LegacyIdentityLoadRefused("max_rails_user_id_invalid");
+  const stored = new Set(input.stored);
+  const starts = Array.from(
+    { length: Math.ceil(maxRailsUserId / ROTATION_CHUNK) },
+    (_, index) => index * ROTATION_CHUNK + 1,
+  );
+  const found = await mapInOrder(starts, async (first) => {
+    const last = Math.min(first + ROTATION_CHUNK - 1, maxRailsUserId);
+    const ids = Array.from({ length: last - first + 1 }, (_, offset) => String(first + offset));
+    const digests = await Promise.all(ids.map((id) => legacyRailsIdMarker(id, input.previous)));
+    return ids.filter((_, index) => stored.has(digests[index] ?? ""));
+  });
+  const ids = found.flat();
+  if (ids.length !== stored.size) throw new LegacyIdentityLoadRefused("marker_rotation_incomplete");
+  const pairs = await Promise.all(
+    ids.map(
+      async (id) =>
+        [
+          await legacyRailsIdMarker(id, input.previous),
+          await legacyRailsIdMarker(id, input.next),
+        ] as const,
+    ),
+  );
+  return {
+    previousFingerprint: await legacyIdentityKeyFingerprint(input.previous),
+    nextFingerprint: await legacyIdentityKeyFingerprint(input.next),
+    pairs,
   };
 }
 
@@ -175,6 +287,8 @@ export async function applyLegacyIdentityLoad(
     readonly inputSha256: string;
     readonly startedAt: number;
     readonly batchSize: number;
+    /** The export's capture time from its verified manifest (parseExportManifest). */
+    readonly exportCapturedAt: number;
     readonly now?: () => number;
   },
 ) {
@@ -188,16 +302,22 @@ export async function applyLegacyIdentityLoad(
       rowCount: plan.rows.length,
       startedAt: run.startedAt,
       keyFingerprint: plan.keyFingerprint,
+      suppressionKeyFingerprint: plan.suppressionKeyFingerprint,
+      exportCapturedAt: run.exportCapturedAt,
     }),
   );
-  const batches = (
-    await mapInOrder(chunks(plan.rows, run.batchSize), (batch) =>
-      writerStep(() => writer.upsert(batch, started)),
-    )
-  ).length;
+  const counts = await mapInOrder(chunks(plan.rows, run.batchSize), (batch) =>
+    writerStep(() => writer.upsert(batch, started)),
+  );
+  const batches = counts.length;
+  // Rows withheld because their address carries an unlifted erasure tombstone.
+  const erasedWithheld = counts.reduce((sum, batch) => sum + batch.erased, 0);
+  const written = counts.reduce((sum, batch) => sum + batch.written, 0);
+  if (written + erasedWithheld !== plan.rows.length)
+    throw new LegacyIdentityLoadRefused("readback_mismatch");
   const stamped = await writerStep(() => writer.countRun(started));
-  if (stamped !== plan.rows.length) throw new LegacyIdentityLoadRefused("readback_mismatch");
+  if (stamped !== written) throw new LegacyIdentityLoadRefused("readback_mismatch");
   // The injected clock runs inside the guard too.
   await writerStep(() => writer.completeRun(started, plan.keyFingerprint, (run.now ?? Date.now)()));
-  return { runId, seq: started.seq, batches, upserted: plan.rows.length, stamped };
+  return { runId, seq: started.seq, batches, upserted: written, erasedWithheld, stamped };
 }

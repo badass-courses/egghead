@@ -12,6 +12,7 @@ import {
   type Column,
   type Change,
   type Match,
+  type RailsFacts,
   type Row,
   type Snapshot,
 } from "./erasure-cb-model";
@@ -35,6 +36,12 @@ import {
   READ_PAGE_SIZE,
 } from "./erasure-cb-page";
 import { errorCode } from "./erasure-cb-evidence";
+import {
+  LEGACY_INDEX_TABLE,
+  legacyIndexSubject,
+  type LegacyIndexAccess,
+} from "./erasure-cb-legacy-index";
+import { fenceLegacyIndexWriter } from "./erasure-cb-legacy-index-db";
 
 export type Hit = {
   hmac: string;
@@ -437,6 +444,8 @@ export async function targeted(input: {
   lock?: boolean;
   deadlineAt?: number;
   onLocks?: (cost: { rows: number; roundTrips: number }) => void;
+  /** The index custody decision and this subject's Rails facts. */
+  legacyIndex?: { access: LegacyIndexAccess; rail: RailsFacts | undefined };
 }): Promise<Snapshot> {
   const { db, columns: allColumns, id, match, discovery, lock } = input;
   const columns = allColumns.filter((column) => isOwnedTable(column.table));
@@ -513,6 +522,19 @@ export async function targeted(input: {
       await sequence([...userColumns], (column) => read(table, column, [id]));
     },
   );
+  // Locked reads hold the loader's lock first, so no loader batch lands before
+  // commit; with the index decided absent, the fence proves it is still absent.
+  if (input.legacyIndex && lock)
+    await fenceLegacyIndexWriter(db, input.legacyIndex.access, readDeadline);
+  if (input.legacyIndex && input.legacyIndex.access.kind !== "absent") {
+    const subject = await legacyIndexSubject(input.legacyIndex.access, {
+      user: (data["egghead_User"] ?? []).find((row) => row["id"] === id),
+      rawEmails: match.rawEmails,
+      rail: input.legacyIndex.rail,
+    });
+    await read(LEGACY_INDEX_TABLE, "railsUserId", [...subject.railsUserIds]);
+    await read(LEGACY_INDEX_TABLE, "emailHmac", [...subject.emailHmacs]);
+  }
   const get = (table: string, column = "id") =>
     (data[`egghead_${table}`] ?? []).map((r) => r[column] ?? null);
   // Four edges: user -> customer -> charge -> purchase -> transfer/session.
