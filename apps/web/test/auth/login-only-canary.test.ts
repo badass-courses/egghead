@@ -2,11 +2,12 @@ import { inspect } from "node:util";
 import { fileURLToPath } from "node:url";
 import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
 import { EventEmitter } from "node:events";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, expectTypeOf, it, vi } from "vitest";
 import type { ResponseCookie } from "next/dist/compiled/@edge-runtime/cookies";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
 import { LOGIN_ONLY_RESPONSE_FLOOR_MS } from "../../src/coursebuilder/login-only-response-floor";
+import type { ConsumedSignupLink } from "../../src/server/login-only-token";
 
 // Only platform context, SQL transport and outgoing HTTP are replaced. Auth.js,
 // the assembled providers, both storage guards and application routes are real.
@@ -2246,4 +2247,165 @@ it("beta ignores the production canary flag and retains its own opt-in", async (
   vi.stubEnv("EGGHEAD_AUTH_ENABLED", "1");
   vi.resetModules();
   expect(Object.keys(await (await request("providers")).json())).toEqual(["github", "postmark"]);
+});
+
+// Native signup sign-in links (CB signup slice 2): a consumed link mints a
+// login-only pair in the request phase and runs the real Auth.js callback.
+const LINK_SECRET = "S".repeat(43);
+const RESUME = "/pricing?checkout=individual&resume=1";
+async function seedSignInLink(
+  options: { secret?: string; expires?: string; userId?: string } = {},
+) {
+  const { signInLinkIdentifier } = await import("../../src/signup/signin-link");
+  const identifier = signInLinkIdentifier(options.secret ?? LINK_SECRET);
+  fixture.tokens.set(identifier, {
+    identifier,
+    token: options.userId ?? "existing",
+    expires: options.expires ?? "2099-01-01 00:00:00.000",
+    createdAt: new Date(),
+  });
+  return identifier;
+}
+async function clickSignInLink(
+  options: { secret?: string; origin?: string | null; next?: string } = {},
+) {
+  const { NextRequest } = await import("next/server");
+  const { handleSignInLinkPost } = await import("../../src/signup/signin-link-click");
+  const cookie = [...fixture.cookies].map(([key, value]) => `${key}=${value}`).join("; ");
+  const origin = options.origin === undefined ? BASE : options.origin;
+  const response = await handleSignInLinkPost(
+    new NextRequest(`${BASE}/signin/link/continue`, {
+      method: "POST",
+      headers: {
+        cookie,
+        "content-type": "application/x-www-form-urlencoded",
+        ...(origin ? { origin } : {}),
+      },
+      body: new URLSearchParams({ t: options.secret ?? LINK_SECRET, next: options.next ?? RESUME }),
+    }),
+  );
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  for (const header of response.headers.getSetCookie()) {
+    const first = header.split(";")[0];
+    const index = first?.indexOf("=") ?? -1;
+    if (first && index > 0) fixture.cookies.set(first.slice(0, index), first.slice(index + 1));
+  }
+  return response;
+}
+/** A Set-Cookie header without its value: name and every attribute. */
+function sessionCookieShape(response: Response) {
+  const header = response.headers.getSetCookie().find((value) => value.includes("session-token="));
+  if (!header) throw new Error("Missing session cookie");
+  const [pair = "", ...attributes] = header.split(";").map((part) => part.trim());
+  return {
+    name: pair.slice(0, pair.indexOf("=")),
+    attributes: attributes.filter((part) => !/^expires=/i.test(part)).toSorted(),
+  };
+}
+
+it("native signup link: the real callback signs in once, with the normal callback's cookie", async () => {
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+  await signIn(MEMBER);
+  const normal = sessionCookieShape(await request(capturedLink()));
+  fixture.cookies.clear();
+  fixture.sessions.clear();
+  const linkRow = await seedSignInLink();
+  const click = await clickSignInLink();
+  expect(click.status).toBe(302);
+  expect(click.headers.get("location")).toBe(`${BASE}${RESUME}`);
+  expect(sessionCookieShape(click)).toEqual(normal);
+  expect(await (await request("session")).json()).toMatchObject({
+    user: { id: "existing", email: MEMBER },
+  });
+  expect(fixture.tokens.has(linkRow)).toBe(false);
+  expect(fixture.tokens.size).toBe(0);
+  expect(fixture.sessions.size).toBe(1);
+  expect(sent).toHaveLength(1);
+  // The response never carries the address or minted token.
+  expect(click.headers.get("location")).not.toContain("token=");
+  fixture.cookies.clear();
+  const replay = await clickSignInLink();
+  expect(replay.headers.get("location")).toBe(`${BASE}/login?error=Verification`);
+  expect(fixture.sessions.size).toBe(1);
+  const { AUTH_QUERY_FINGERPRINTS } = await import("../../src/db/auth-query-fingerprints");
+  const reviewed = new Set<string>(Object.values(AUTH_QUERY_FINGERPRINTS));
+  expect(fixture.sql.filter((q) => !q.reader).every((q) => reviewed.has(q.sql))).toBe(true);
+  expect(fixture.sql.some((q) => q.deferredPool)).toBe(true);
+  assertPrivateLogs();
+});
+it("native signup link: a cross-site, flag-off or non-canary click reads and burns nothing", async () => {
+  const linkRow = await seedSignInLink();
+  expect((await clickSignInLink()).headers.get("location")).toBe(`${BASE}/login`);
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+  expect((await clickSignInLink({ origin: "https://evil.example.test" })).status).toBe(403);
+  expect((await clickSignInLink({ origin: null })).status).toBe(403);
+  vi.stubEnv("EGGHEAD_LOGIN_ONLY_CANARY", undefined);
+  expect((await clickSignInLink()).headers.get("location")).toBe(`${BASE}/login`);
+  expect(fixture.sql).toHaveLength(0);
+  expect(fixture.tokens.has(linkRow)).toBe(true);
+  expect(fixture.sessions.size).toBe(0);
+});
+it.each(["expired", "suppressed", "erased", "malformed", "external-next"])(
+  "native signup link: %s is refused by the real path and leaves no usable token",
+  async (variant) => {
+    vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+    const linkRow = await seedSignInLink(
+      variant === "expired" ? { expires: "2020-01-01 00:00:00.000" } : {},
+    );
+    if (variant === "suppressed") fixture.suppressed.add(await suppressionHmac(MEMBER, KEY));
+    if (variant === "erased") fixture.users.clear();
+    const click = await clickSignInLink(
+      variant === "malformed"
+        ? { secret: "short" }
+        : variant === "external-next"
+          ? { next: "//evil.example.test/x" }
+          : {},
+    );
+    if (variant === "external-next") {
+      expect(click.headers.get("location")).toBe(`${BASE}/`);
+      return;
+    }
+    expect(click.status).toBeGreaterThanOrEqual(300);
+    expect(click.headers.get("location")).toBe(`${BASE}/login?error=Verification`);
+    expect(fixture.sessions.size).toBe(0);
+    expect(
+      [...fixture.tokens.keys()].filter((key) => key !== linkRow || variant !== "malformed"),
+    ).toEqual([]);
+    expect(await (await request("session")).json()).toBeNull();
+    assertPrivateLogs();
+  },
+);
+it("native signup link: only a consumed link reaches the request-phase mint, and only once", async () => {
+  expectTypeOf<{ readonly userId: string }>().not.toMatchTypeOf<ConsumedSignupLink>();
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+  await seedSignInLink();
+  const tokens = await import("../../src/server/login-only-token");
+  const { withLoginOnlyRequestPhase } =
+    await import("../../src/coursebuilder/login-only-deferred-work");
+  const now = new Date();
+  await withLoginOnlyRequestPhase(async () => {
+    const consumed = await tokens.ConsumedSignupLink.consume(LINK_SECRET, now);
+    expect(consumed?.userId).toBe("existing");
+    if (!consumed) return;
+    expect(await tokens.ConsumedSignupLink.consume(LINK_SECRET, now)).toBeNull();
+    const copy = structuredClone(consumed);
+    await expect(tokens.mintLoginOnlyTokenForConsumedLink(copy, now)).rejects.toThrow(
+      "Sign-in link was not consumed",
+    );
+    expect(await tokens.mintLoginOnlyTokenForConsumedLink(consumed, now)).toMatchObject({
+      email: MEMBER,
+    });
+    await expect(tokens.mintLoginOnlyTokenForConsumedLink(consumed, now)).rejects.toThrow(
+      "Sign-in link was not consumed",
+    );
+    // Every other issuance keeps the deferred-only guard.
+    await expect(
+      tokens.createLoginOnlyToken(
+        { identifier: MEMBER, token: "x".repeat(64), expires: new Date(Date.now() + 60_000) },
+        "existing",
+        (await import("../../src/db/auth-database")).getAuthMysqlPool("request"),
+      ),
+    ).rejects.toThrow("Token issuance requires deferred work");
+  });
+  expect(fixture.tokens.size).toBe(2);
 });

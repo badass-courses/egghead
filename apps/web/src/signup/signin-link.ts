@@ -24,6 +24,11 @@ export function signInLinkIdentifier(secret: string) {
   return `${SIGNUP_LINK_TOKEN_NAMESPACE}${createHash("sha256").update(secret).digest("hex")}`;
 }
 
+/** Only an app-relative path survives; Auth.js's redirect callback checks it too. */
+export function signInLinkNext(value: unknown) {
+  return typeof value === "string" && /^\/(?!\/)[^\s\\]*$/.test(value) ? value : "/";
+}
+
 export function parseSignInLinkSecret(value: unknown): string | null {
   return typeof value === "string" && SECRET.test(value) ? value : null;
 }

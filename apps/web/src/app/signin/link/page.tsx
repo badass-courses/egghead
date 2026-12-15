@@ -1,0 +1,44 @@
+import Link from "next/link";
+import { Container } from "@egghead/ui/container";
+import { parseSignInLinkSecret, signInLinkNext } from "../../../signup/signin-link";
+
+export const metadata = { title: "Sign in | egghead" };
+
+type Props = { searchParams: Promise<Record<string, string | string[] | undefined>> };
+
+/**
+ * The page a native-signup sign-in email opens. A GET never reads or burns the
+ * link, so mail scanners and previews cannot use it up; only the button does.
+ */
+export default async function SignInLinkPage({ searchParams }: Props) {
+  const query = await searchParams;
+  const secret = parseSignInLinkSecret(query["t"]);
+  return (
+    <Container as="main" className="content-center py-[clamp(2.5rem,8vh,6rem)]" size="narrow">
+      <section className="mx-auto grid w-full max-w-[32rem] gap-4 text-center">
+        <h1 className="text-balance text-3xl font-black tracking-tight">Sign in to egghead</h1>
+        {secret ? (
+          <form action="/signin/link/continue" method="post">
+            <input name="t" type="hidden" value={secret} />
+            <input name="next" type="hidden" value={signInLinkNext(query["next"])} />
+            <button
+              className="w-full rounded-md bg-foreground px-4 py-3 font-bold text-background"
+              type="submit"
+            >
+              Sign in
+            </button>
+          </form>
+        ) : (
+          <>
+            <p className="font-semibold text-muted-foreground">
+              This link has expired or was already used.
+            </p>
+            <Link className="underline" href="/login">
+              Sign in another way
+            </Link>
+          </>
+        )}
+      </section>
+    </Container>
+  );
+}
