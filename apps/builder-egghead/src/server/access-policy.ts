@@ -10,7 +10,8 @@
  * without a contributor or admin role, except:
  * - sign-in and static pages;
  * - machine callers that authenticate themselves (Inngest signs its
- *   requests, the Mux webhook checks its signature, Deepgram and UploadThing
+ *   requests, the Mux webhook and the Mux caption fetch check their
+ *   signatures, Deepgram and UploadThing
  *   callbacks go through their own handlers, the OAuth device flow checks its
  *   own tokens);
  * - API routes called with a bearer device token, which check it themselves;
@@ -104,6 +105,9 @@ export function decideAccess(pathname: string, requester: Requester): Access {
 
 	// Only these exact machine routes authenticate the signed request body.
 	if (pathname === '/api/egghead/membership' || pathname === '/api/egghead/membership-setup') return 'allow'
+	// Mux fetches captions with no credentials; the route checks the URL's
+	// signature. CourseBuilder's unsigned /api/coursebuilder/srt stays closed.
+	if (pathname === '/api/mux/captions') return 'allow'
 	if (PUBLIC_FILES.has(pathname)) return 'allow'
 	if (PUBLIC_PREFIXES.some((p) => matches(pathname, p))) return 'allow'
 
