@@ -60,6 +60,9 @@ CREATE TABLE egghead_LegacyIdentityIndexRun (
   completedAt BIGINT UNSIGNED NULL,
   abandonedAt BIGINT UNSIGNED NULL,
   keyFingerprint CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  -- Capture time of the run's export (ms, from its Lockjaw manifest). A run
+  -- writes only while it is later than the last recorded erasure.
+  exportCapturedAt BIGINT UNSIGNED NULL,
   seq BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   PRIMARY KEY (runId),
   UNIQUE KEY legacy_identity_run_seq (seq),
@@ -77,10 +80,20 @@ CREATE TABLE egghead_LegacyIdentityIndexRun (
 -- a fixed label (no data). NULL until the CB erasure pass, whose key is proven
 -- by the Rails evidence it opens, records it under this lock; every loader
 -- batch refuses unless its own suppression key has the same fingerprint, so a
--- wrong key can never silently miss the erasure tombstones.
+-- wrong key can never silently miss the erasure tombstones. The erasure pass
+-- records it in each apply transaction, or once, deleting nothing, with its
+-- record-index-suppression-key command.
+-- lastErasureAppliedAt (ms, database clock) and lastErasureRunSha256 (the
+-- apply's pinned receipt SHA, or the Rails evidence SHA for the record
+-- command): stamped by every erasure apply transaction and by the first key
+-- record. A loader run refuses any export captured before it (plus the skew
+-- bound), so a stale export can never restore an erased person, including
+-- people erased before this DDL existed.
 CREATE TABLE egghead_LegacyIdentityIndexLock (
   id TINYINT UNSIGNED NOT NULL,
   suppressionKeyFingerprint CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
+  lastErasureAppliedAt BIGINT UNSIGNED NULL,
+  lastErasureRunSha256 CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
   PRIMARY KEY (id)
 ) ENGINE=InnoDB;
 

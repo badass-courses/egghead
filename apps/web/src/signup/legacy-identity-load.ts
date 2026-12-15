@@ -157,6 +157,43 @@ export async function planLegacyIdentityLoad(
   };
 }
 
+/**
+ * The Lockjaw export manifest, version 1, canonical JSON with exactly these
+ * fields: the export file's SHA-256, its capture time, and who captured it.
+ * capturedAt is the Rails database clock when the export's read began (UTC,
+ * millisecond ISO-8601, `Z`): the earliest moment the export can reflect, so
+ * an erasure at or after it may be missing from the export.
+ */
+const exportManifestSchema = z
+  .object({
+    version: z.literal(1),
+    exportSha256: z.string().regex(/^[0-9a-f]{64}$/),
+    capturedAt: z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
+    capturedBy: z.literal("Lockjaw"),
+  })
+  .strict();
+
+/** Parses the manifest for one export; returns its capture time in ms. */
+export function parseExportManifest(bytes: Uint8Array, exportSha256: string): number {
+  let manifest: z.infer<typeof exportManifestSchema>;
+  try {
+    manifest = exportManifestSchema.parse(
+      JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)),
+    );
+  } catch {
+    throw new LegacyIdentityLoadRefused("manifest_invalid");
+  }
+  if (manifest.exportSha256 !== exportSha256)
+    throw new LegacyIdentityLoadRefused("manifest_export_mismatch");
+  const capturedAt = Date.parse(manifest.capturedAt);
+  if (
+    !Number.isSafeInteger(capturedAt) ||
+    new Date(capturedAt).toISOString() !== manifest.capturedAt
+  )
+    throw new LegacyIdentityLoadRefused("manifest_invalid");
+  return capturedAt;
+}
+
 /** Largest Rails id a marker rotation will enumerate: a typo cannot run for hours. */
 export const MAX_ROTATION_RAILS_USER_ID = 50_000_000;
 const ROTATION_CHUNK = 10_000;
@@ -250,6 +287,8 @@ export async function applyLegacyIdentityLoad(
     readonly inputSha256: string;
     readonly startedAt: number;
     readonly batchSize: number;
+    /** The export's capture time from its verified manifest (parseExportManifest). */
+    readonly exportCapturedAt: number;
     readonly now?: () => number;
   },
 ) {
@@ -264,6 +303,7 @@ export async function applyLegacyIdentityLoad(
       startedAt: run.startedAt,
       keyFingerprint: plan.keyFingerprint,
       suppressionKeyFingerprint: plan.suppressionKeyFingerprint,
+      exportCapturedAt: run.exportCapturedAt,
     }),
   );
   const counts = await mapInOrder(chunks(plan.rows, run.batchSize), (batch) =>

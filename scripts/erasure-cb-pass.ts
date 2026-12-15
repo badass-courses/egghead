@@ -18,7 +18,8 @@ import {
   legacyIndexAccess,
   legacyIndexMarkersPresent,
   legacyIndexRemaining,
-  writeLegacyIndexMarkers,
+  recordLegacyIndexErasure,
+  recordLegacyIndexSuppressionKey,
 } from "./erasure-cb-legacy-index-db";
 import { parseArgs } from "node:util";
 import {
@@ -479,8 +480,18 @@ export async function runCli(
       "max-lock-round-trips": { type: "string" },
       "creation-exceptions": { type: "string" },
       "creation-exceptions-sha": { type: "string" },
+      "record-index-suppression-key": { type: "boolean", default: false },
     },
   }).values;
+  // The no-delete key record writes one lock row field; it proves the key the
+  // way apply does (fresh Rails evidence sealed under it) and takes no other mode.
+  const recordKey = args["record-index-suppression-key"];
+  if (recordKey && (args.apply || args["readback-only"] !== undefined))
+    refuse("RECORD_KEY_MODE_CONFLICT");
+  if (recordKey && (args["rails-evidence"] === undefined || args["rails-sha"] === undefined))
+    refuse("RAILS_EVIDENCE_PIN_REQUIRED");
+  if (recordKey && env["EGGHEAD_ERASURE_OPERATOR"] !== "Lockjaw")
+    refuse("LOCKJAW_OPERATOR_REQUIRED");
   if (args.apply && env["EGGHEAD_ERASURE_OPERATOR"] !== "Lockjaw")
     refuse("LOCKJAW_OPERATOR_REQUIRED");
   if (args.apply && args["readback-only"]) refuse("READBACK_ONLY_NOT_APPLY");
@@ -513,7 +524,7 @@ export async function runCli(
     "SOURCE_PROOF_PIN_REQUIRED",
   );
   const sourceProof = sourceProofSchema.parse(JSON.parse(sourceBytes));
-  checkSource(sourceProof, raw, key, args.apply, now);
+  checkSource(sourceProof, raw, key, args.apply || recordKey, now);
   const source = sourceFingerprint(raw, key, sourceProof.branch);
   const pinnedBytes = args.apply
     ? await pinnedFile(args.receipt, args["receipt-sha"], "RECEIPT_SHA_MISMATCH")
@@ -579,7 +590,8 @@ export async function runCli(
     refuse("ERASURE_AUTHORITY_CHANGED");
   if (railsFile) {
     const age = now - Date.parse(railsFile.capturedAt);
-    if (age < 0 || age > (args.apply ? 15 * 60000 : 86400000)) refuse("RAILS_EVIDENCE_EXPIRED");
+    if (age < 0 || age > (args.apply || recordKey ? 15 * 60000 : 86400000))
+      refuse("RAILS_EVIDENCE_EXPIRED");
   }
   const references = new Map<string, Set<string>>();
   for (const row of railsFile?.facts ?? [])
@@ -612,16 +624,11 @@ export async function runCli(
   )
     refuse("SEALED_CREATION_EXCEPTION_CHANGED");
   const openConnection = deps.connect ?? connect;
-  let db = await openConnection(
-    raw,
-    args.apply && !args["readback-only"] ? "read-write" : "read-only",
-  );
+  const writeMode = (args.apply && !args["readback-only"]) || recordKey;
+  let db = await openConnection(raw, writeMode ? "read-write" : "read-only");
   const reconnect = async () => {
     db.destroy();
-    db = await openConnection(
-      raw,
-      args.apply && !args["readback-only"] ? "read-write" : "read-only",
-    );
+    db = await openConnection(raw, writeMode ? "read-write" : "read-only");
   };
   const faults: BillingFault[] = [];
   let faultFd: number | undefined;
@@ -652,6 +659,21 @@ export async function runCli(
     const columns = await inventory(db);
     // Index key custody before any read: refuses with a fixed code, never skips.
     const legacyIndex = await legacyIndexAccess(db, columns, env, key);
+    if (recordKey) {
+      // railsBytes is pinned and opened under the key above: that is the proof.
+      const recorded = await recordLegacyIndexSuppressionKey(
+        db,
+        legacyIndex,
+        sha(railsBytes ?? refuse("RAILS_EVIDENCE_PIN_REQUIRED")),
+      );
+      await writeFile(
+        out,
+        JSON.stringify({ event: "index_suppression_key_recorded", recorded }) + "\n",
+        { flag: "wx", mode: 0o600 },
+      );
+      emit({ event: "index_suppression_key_recorded", recorded });
+      return 0;
+    }
     const ignoredTableNames = await ignoredTables(db);
     const unindexedLookups = await lookupIndexes(db, columns);
     const dependencies = await foreignKeys(db);
@@ -1393,11 +1415,12 @@ export async function runCli(
             await mutateBatch(db, columns, batch, start + 15000);
           });
           await sequence(batches, (batch) => verifyBatch(db, columns, batch, start + 18000));
-          // Erased Rails ids, recorded under the loader lock the fence already holds.
-          await writeLegacyIndexMarkers(
+          // The erasure stamp and erased Rails ids, under the loader lock the fence holds.
+          await recordLegacyIndexErasure(
             db,
             legacyIndex,
             observed.legacyIndexMarkers ?? [],
+            sha(pinnedBytes),
             start + 18000,
           );
           if (monotonicNow() - start > 18000) refuse("TRANSACTION_READBACK_BUDGET_EXCEEDED");

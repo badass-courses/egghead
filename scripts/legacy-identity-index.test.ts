@@ -2,9 +2,9 @@
 // The native MySQL proof is legacy-identity-index.mysql.test.ts.
 import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { z } from "zod";
 import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
@@ -33,6 +33,7 @@ import {
   LegacyIdentityLoadFailed,
   LegacyIdentityLoadRefused,
   applyLegacyIdentityLoad,
+  exportFileSha256,
   parseLegacyIdentityExport,
   planLegacyIdentityLoad,
 } from "../apps/web/src/signup/legacy-identity-load";
@@ -461,6 +462,7 @@ async function storeCases(client: SqlQueryClient) {
         inputSha256: "c".repeat(64),
         rowCount: 1,
         startedAt: NOW,
+        exportCapturedAt: Date.now(),
         keyFingerprint: KEY_FINGERPRINT,
         suppressionKeyFingerprint: KEY_FINGERPRINT,
       }),
@@ -539,6 +541,7 @@ void test("apply: whatever the writer throws, a new fixed value-free error comes
       applyLegacyIdentityLoad(writer, plan, {
         inputSha256: "c".repeat(64),
         startedAt: NOW,
+        exportCapturedAt: Date.now(),
         batchSize: 2,
       }),
       (error) => assertValueFree(error, LegacyIdentityLoadFailed, code),
@@ -550,6 +553,7 @@ void test("apply: whatever the writer throws, a new fixed value-free error comes
       await applyLegacyIdentityLoad(healthy, plan, {
         inputSha256: "c".repeat(64),
         startedAt: NOW,
+        exportCapturedAt: Date.now(),
         batchSize: 2,
       })
     ).stamped,
@@ -765,6 +769,22 @@ void test("loader CLI: dry-run prints counts only; refuses a missing key, a bad 
     assert.deepEqual(summary, { mode: "dry-run", ...EXPECTED_COUNTS, writes: 0 });
 
     const digest = plan.rows[0]?.emailHmac ?? "";
+    const manifest = join(dirname(file), "export.manifest.json");
+    writeFileSync(
+      manifest,
+      JSON.stringify({
+        version: 1,
+        exportSha256: sha256,
+        capturedAt: new Date(NOW).toISOString(),
+        capturedBy: "Lockjaw",
+      }),
+    );
+    const manifestArgs = [
+      "--manifest",
+      manifest,
+      "--expect-manifest-sha256",
+      exportFileSha256(readFileSync(manifest)),
+    ];
     const refusals: [readonly string[], Record<string, string>, RegExp][] = [
       [["--file", file], { DATABASE_URL: "deliberately-invalid" }, /key_missing_or_malformed/],
       [
@@ -796,7 +816,13 @@ void test("loader CLI: dry-run prints counts only; refuses a missing key, a bad 
       [["--file", file, "--apply"], base, /input_sha_unpinned/],
       // The retired --run-id cannot carry a digest into the table or stdout.
       [["--file", file, "--run-id", digest], base, /arguments_invalid/],
-      [["--file", file, "--apply", "--expect-sha256", sha256], base, /approval_missing/],
+      // Apply needs the export's pinned Lockjaw manifest before anything else.
+      [["--file", file, "--apply", "--expect-sha256", sha256], base, /manifest_unpinned/],
+      [
+        ["--file", file, "--apply", "--expect-sha256", sha256, ...manifestArgs],
+        base,
+        /approval_missing/,
+      ],
       // Abandoning a run is approved, target-confirmed work, with a valid run id only.
       [["--abandon-run", digest], base, /run_id_invalid/],
       [["--abandon-run", legacyIdentityRunId(sha256, NOW)], base, /approval_missing/],

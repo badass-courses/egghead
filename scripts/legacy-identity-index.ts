@@ -36,6 +36,7 @@ import {
   LegacyIdentityLoadRefused,
   applyLegacyIdentityLoad,
   exportFileSha256,
+  parseExportManifest,
   planMarkerRotation,
   parseLegacyIdentityExport,
   planLegacyIdentityLoad,
@@ -69,6 +70,8 @@ function cliArguments() {
         "batch-size": { type: "string", default: "1000" },
         "abandon-run": { type: "string" },
         "rotate-markers": { type: "boolean", default: false },
+        manifest: { type: "string" },
+        "expect-manifest-sha256": { type: "string" },
         "max-rails-user-id": { type: "string" },
       },
     }).values;
@@ -196,6 +199,19 @@ async function main() {
     throw new LegacyIdentityLoadRefused("input_sha_mismatch");
   if (values.apply && values["expect-sha256"] === undefined)
     throw new LegacyIdentityLoadRefused("input_sha_unpinned");
+  // Apply needs the export's Lockjaw manifest, pinned like the export itself:
+  // its capture time decides whether the export postdates every erasure.
+  let exportCapturedAt: number | undefined;
+  if (values.manifest !== undefined || values["expect-manifest-sha256"] !== undefined) {
+    if (values.manifest === undefined || values["expect-manifest-sha256"] === undefined)
+      throw new LegacyIdentityLoadRefused("manifest_unpinned");
+    const manifestBytes = readFileSync(values.manifest);
+    if (exportFileSha256(manifestBytes) !== values["expect-manifest-sha256"])
+      throw new LegacyIdentityLoadRefused("manifest_sha_mismatch");
+    exportCapturedAt = parseExportManifest(manifestBytes, sha256);
+  }
+  if (values.apply && exportCapturedAt === undefined)
+    throw new LegacyIdentityLoadRefused("manifest_unpinned");
   const plan = await planLegacyIdentityLoad(
     parseLegacyIdentityExport(bytes.toString("utf8")),
     key,
@@ -205,12 +221,14 @@ async function main() {
     console.info(JSON.stringify({ mode: "dry-run", sha256, ...plan.counts, writes: 0 }));
     return;
   }
+  if (exportCapturedAt === undefined) throw new LegacyIdentityLoadRefused("manifest_unpinned");
   const db = await openConfirmedTarget(values);
   try {
     const result = await applyLegacyIdentityLoad(legacyIdentityIndexWriter(db), plan, {
       inputSha256: sha256,
       startedAt: Date.now(),
       batchSize: Number(values["batch-size"]),
+      exportCapturedAt,
     });
     console.info(JSON.stringify({ mode: "apply", sha256, ...plan.counts, ...result }));
   } finally {

@@ -146,6 +146,44 @@ export async function fenceLegacyIndexWriter(
     refuse("LEGACY_INDEX_SUPPRESSION_KEY_MISMATCH");
 }
 
+/**
+ * The no-delete key record: one transaction under the loader lock. Custody has
+ * already checked the stored generations and any recorded suppression key.
+ * Records the proven suppression key's fingerprint and the first erasure stamp
+ * only if none is recorded; the same key again changes nothing; a different
+ * one refuses (changing it is a rotation). Returns whether it wrote.
+ */
+export async function recordLegacyIndexSuppressionKey(
+  db: Db,
+  access: LegacyIndexAccess,
+  runSha256: string,
+): Promise<boolean> {
+  if (access.kind === "absent") refuse("LEGACY_INDEX_ABSENT");
+  await db.beginTransaction();
+  try {
+    const stored = await storedSuppressionFingerprint(db, true);
+    await assertGenerations(db, access.fingerprint);
+    if (stored !== null && stored !== access.suppressionFingerprint)
+      refuse("LEGACY_INDEX_SUPPRESSION_KEY_MISMATCH");
+    const recorded = stored === null;
+    if (recorded) {
+      await db.execute(
+        {
+          sql: `UPDATE ${LEGACY_INDEX_LOCK_TABLE} SET suppressionKeyFingerprint = ? WHERE id = 1 AND suppressionKeyFingerprint IS NULL`,
+          timeout: 5000,
+        },
+        [access.suppressionFingerprint],
+      );
+      await stampErasure(db, runSha256);
+    }
+    await db.commit();
+    return recorded;
+  } catch (error) {
+    await db.rollback();
+    throw error;
+  }
+}
+
 /** Whether the index table exists now, whatever custody decided earlier. */
 export async function legacyIndexTablePresent(db: Db, deadlineAt?: number): Promise<boolean> {
   const rows = await queryRows(
@@ -176,18 +214,39 @@ export async function legacyIndexMarkersPresent(
   return Number(rows[0]?.["n"] ?? 0);
 }
 
+const DB_NOW_MS = "CAST(ROUND(UNIX_TIMESTAMP(NOW(3)) * 1000) AS UNSIGNED)";
+
+/** Under the held lock: stamp the last erasure (database clock, monotonic) and its run. */
+async function stampErasure(db: Db, runSha256: string, deadlineAt?: number) {
+  if (!/^[0-9a-f]{64}$/.test(runSha256)) refuse("LEGACY_INDEX_ERASURE_RUN_INVALID");
+  await db.execute(
+    {
+      sql: `UPDATE ${LEGACY_INDEX_LOCK_TABLE} SET lastErasureAppliedAt = GREATEST(COALESCE(lastErasureAppliedAt, 0), ${DB_NOW_MS}), lastErasureRunSha256 = ? WHERE id = 1`,
+      timeout:
+        deadlineAt === undefined
+          ? 5000
+          : deadlineTimeout(deadlineAt, "TRANSACTION_WRITE_BUDGET_EXCEEDED"),
+    },
+    [runSha256],
+  );
+}
+
 /**
- * Inside the apply transaction, after the fence: record the subject's erased
- * Rails ids. Idempotent (an id erased twice keeps one marker), then read back
- * inside the transaction: every marker must be present before commit.
+ * Inside the apply transaction, after the fence: stamp this erasure on the
+ * lock row (every loader run must postdate it) and record the subject's erased
+ * Rails ids. Markers are idempotent (an id erased twice keeps one), then read
+ * back inside the transaction: every marker must be present before commit.
  */
-export async function writeLegacyIndexMarkers(
+export async function recordLegacyIndexErasure(
   db: Db,
   access: LegacyIndexAccess,
   markers: readonly string[],
+  runSha256: string,
   deadlineAt?: number,
 ): Promise<void> {
-  if (access.kind === "absent" || !markers.length) return;
+  if (access.kind === "absent") return;
+  await stampErasure(db, runSha256, deadlineAt);
+  if (!markers.length) return;
   await db.execute(
     {
       sql: `INSERT INTO ${LEGACY_INDEX_MARKER_TABLE} (railsIdHmac, keyFingerprint) VALUES ${markers.map(() => "(?, ?)").join(",")} ON DUPLICATE KEY UPDATE keyFingerprint = keyFingerprint`,

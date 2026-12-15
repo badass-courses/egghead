@@ -78,6 +78,8 @@ export const LEGACY_IDENTITY_STORE_CODES = [
   "index_suppression_key_unproven",
   /** The loader's suppression key is not the one the erasure pass proved. */
   "index_suppression_key_mismatch",
+  /** The export was captured before the last recorded erasure (plus skew). */
+  "index_export_predates_erasure",
 ] as const;
 export type LegacyIdentityStoreCode = (typeof LEGACY_IDENTITY_STORE_CODES)[number];
 
@@ -179,6 +181,7 @@ const runStateRows = z.array(
     completedAt: whole.nullable(),
     abandonedAt: whole.nullable(),
     keyFingerprint: fingerprint,
+    exportCapturedAt: whole.nullable(),
   }),
 );
 const countRows = z.array(z.object({ n: z.union([z.number(), z.string()]) }));
@@ -238,6 +241,8 @@ export type LegacyIdentityRun = {
   readonly keyFingerprint: string;
   /** suppressionKeyFingerprint of the loader's suppression key, proven at start. */
   readonly suppressionKeyFingerprint: string;
+  /** The export's capture time (ms) from its Lockjaw manifest; stored on the run. */
+  readonly exportCapturedAt: number;
 };
 
 /** A started run: its id, its database sequence and its (informational) start.
@@ -279,29 +284,47 @@ function underLock<T>(client: SqlQueryClient, work: () => Promise<T>): Promise<T
   });
 }
 
-const suppressionProofRows = z.array(
-  z.object({ suppressionKeyFingerprint: z.string().nullable() }),
+const erasureProofRows = z.array(
+  z.object({
+    suppressionKeyFingerprint: z.string().nullable(),
+    lastErasureAppliedAt: whole.nullable(),
+  }),
 );
 
+/** Clock bound between the export's source clock and the database's. */
+export const EXPORT_CAPTURE_SKEW_MS = 5 * 60 * 1000;
+
 /**
- * Under the lock: the suppression key that digested this batch must be the one
- * the CB erasure pass proved and recorded. Unproven or different refuses, so a
- * wrong key can never quietly read no tombstones.
+ * Under the lock, at run start and on every batch: the suppression key that
+ * digested this data must be the one the CB erasure pass proved and recorded,
+ * and the export must be captured after the last recorded erasure (by more
+ * than the skew bound). Unproven, different or stale refuses, so a wrong key
+ * can never quietly read no tombstones and a stale export can never restore an
+ * erased person, whether or not a marker or tombstone names them.
  */
-async function assertSuppressionKey(client: SqlQueryClient, presented: ReadonlySet<string>) {
+async function assertErasureProofs(
+  client: SqlQueryClient,
+  presented: ReadonlySet<string>,
+  exportCapturedAt: number | null,
+) {
   const [rows] = await client.query(
-    "SELECT suppressionKeyFingerprint FROM egghead_LegacyIdentityIndexLock WHERE id = 1",
+    "SELECT suppressionKeyFingerprint, CAST(lastErasureAppliedAt AS CHAR) AS lastErasureAppliedAt FROM egghead_LegacyIdentityIndexLock WHERE id = 1",
   );
-  const stored = suppressionProofRows.parse(rows)[0]?.suppressionKeyFingerprint ?? null;
-  if (stored === null) throw new StoreRefusal("index_suppression_key_unproven");
+  const proof = erasureProofRows.parse(rows)[0];
+  const stored = proof?.suppressionKeyFingerprint ?? null;
+  const lastErasure = proof?.lastErasureAppliedAt ?? null;
+  if (stored === null || lastErasure === null)
+    throw new StoreRefusal("index_suppression_key_unproven");
   if ([...presented].some((value) => value !== stored))
     throw new StoreRefusal("index_suppression_key_mismatch");
+  if (exportCapturedAt === null || exportCapturedAt <= lastErasure + EXPORT_CAPTURE_SKEW_MS)
+    throw new StoreRefusal("index_export_predates_erasure");
 }
 
 /** Locking read of one run's state, or a fixed refusal. */
 async function lockedRunState(client: SqlQueryClient, runId: string) {
   const [rows] = await client.query(
-    "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt, CAST(abandonedAt AS CHAR) AS abandonedAt, keyFingerprint FROM egghead_LegacyIdentityIndexRun WHERE runId = ? FOR UPDATE",
+    "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt, CAST(abandonedAt AS CHAR) AS abandonedAt, keyFingerprint, CAST(exportCapturedAt AS CHAR) AS exportCapturedAt FROM egghead_LegacyIdentityIndexRun WHERE runId = ? FOR UPDATE",
     [assertSourceRunId(runId)],
   );
   const state = runStateRows.parse(rows)[0];
@@ -335,8 +358,14 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
         if (!SHA256.test(run.inputSha256)) throw new Error("invalid digest");
         fingerprint.parse(run.keyFingerprint);
         fingerprint.parse(run.suppressionKeyFingerprint);
+        if (!Number.isSafeInteger(run.exportCapturedAt) || run.exportCapturedAt <= 0)
+          throw new Error("invalid capture time");
         return underLock(client, async () => {
-          await assertSuppressionKey(client, new Set([run.suppressionKeyFingerprint]));
+          await assertErasureProofs(
+            client,
+            new Set([run.suppressionKeyFingerprint]),
+            run.exportCapturedAt,
+          );
           // Age by the database clock, under the lock: a loader whose clock is
           // wrong can neither hide a live run nor revive a dead one.
           const [open] = await client.query(
@@ -346,8 +375,15 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
           if (Number(countRows.parse(open)[0]?.n ?? 0) > 0)
             throw new StoreRefusal("index_run_open");
           await client.query(
-            "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, completedAt, abandonedAt, keyFingerprint) VALUES (?, ?, ?, ?, UTC_TIMESTAMP(3), NULL, NULL, ?)",
-            [run.runId, run.inputSha256, run.rowCount, run.startedAt, run.keyFingerprint],
+            "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, completedAt, abandonedAt, keyFingerprint, exportCapturedAt) VALUES (?, ?, ?, ?, UTC_TIMESTAMP(3), NULL, NULL, ?, ?)",
+            [
+              run.runId,
+              run.inputSha256,
+              run.rowCount,
+              run.startedAt,
+              run.keyFingerprint,
+              run.exportCapturedAt,
+            ],
           );
           const { seq } = await lockedRunState(client, run.runId);
           return { runId: run.runId, seq, refreshedAt: run.startedAt };
@@ -411,7 +447,8 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
             throw new StoreRefusal("index_key_mismatch");
           if (await superseded(client, run.seq)) throw new StoreRefusal("index_run_superseded");
           if (!rows.length) return { written: 0, erased: 0 };
-          await assertSuppressionKey(client, suppressionFingerprints);
+          // The run's own stored capture time: a batch cannot claim a fresher one.
+          await assertErasureProofs(client, suppressionFingerprints, state.exportCapturedAt);
           const [tombstones] = await client.query(
             "SELECT hmac FROM egghead_ErasureSuppression WHERE liftedAt IS NULL AND hmac IN (?) FOR SHARE",
             [[...new Set(rows.map((row) => row.suppressionHmac))]],
