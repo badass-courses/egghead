@@ -12,19 +12,36 @@ import {
 	type ContentResource,
 } from '@coursebuilder/core/schemas/content-resource-schema'
 
+export type StoredContentRow =
+	| { status: 'missing' }
+	| { status: 'unparseable' }
+	| { status: 'found'; row: ContentResource }
+
 /**
  * Loads one content row by id, parsed into the shape the ability rules check.
- * Returns null when it doesn't exist or doesn't parse, so callers fail closed.
+ * Keeps "no such row" apart from "a row exists but doesn't parse", so a caller
+ * that creates on a missing id can still refuse a row it can't check.
+ */
+export async function loadContentRow(id: string): Promise<StoredContentRow> {
+	const row = await db.query.contentResource.findFirst({
+		where: eq(contentResource.id, id),
+	})
+	if (!row) return { status: 'missing' }
+	const parsed = ContentResourceSchema.safeParse(row)
+	return parsed.success
+		? { status: 'found', row: parsed.data }
+		: { status: 'unparseable' }
+}
+
+/**
+ * Loads one content row by id. Returns null when it doesn't exist or doesn't
+ * parse, so callers that refuse on null fail closed.
  */
 export async function findContentRow(
 	id: string,
 ): Promise<ContentResource | null> {
-	const row = await db.query.contentResource.findFirst({
-		where: eq(contentResource.id, id),
-	})
-	if (!row) return null
-	const parsed = ContentResourceSchema.safeParse(row)
-	return parsed.success ? parsed.data : null
+	const stored = await loadContentRow(id)
+	return stored.status === 'found' ? stored.row : null
 }
 
 /**

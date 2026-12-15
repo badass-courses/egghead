@@ -260,6 +260,25 @@ describe("updateEmail checks the stored email", () => {
     expect(anyWrite()).toBe(0);
   });
 
+  it("refuses an existing email row that doesn't parse, and leaves it alone", async () => {
+    // createdAt fails ContentResourceSchema, so the row can't be checked.
+    mocks.rows.set(email.id, { ...email, createdAt: "not a date" });
+    for (const who of [owner, admin, stranger]) {
+      signIn(who);
+      await expect(updateEmail(rewrite(email))).rejects.toThrow("Unauthorized");
+    }
+    expect(anyWrite()).toBe(0);
+  });
+
+  it("still updates the same row once it parses (negative control)", async () => {
+    signIn(owner);
+    await updateEmail(rewrite(email));
+    expect(mocks.updateFields).toHaveBeenCalledWith(
+      expect.objectContaining({ id: email.id, fields: expect.objectContaining({ body: "rewritten" }) }),
+    );
+    expect(mocks.insert).not.toHaveBeenCalled();
+  });
+
   it("lets the owner and an admin update it", async () => {
     for (const who of [owner, admin]) {
       signIn(who);
