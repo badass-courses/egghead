@@ -5,6 +5,7 @@ import { test } from "node:test";
 import {
   nativeSignupOffered,
   planSignupStartEmail,
+  type SignupStartPlan,
   type SignupStartPlanDeps,
 } from "../apps/web/src/signup/native-signup-start";
 import {
@@ -104,11 +105,13 @@ void test("route table: exactly one email per route, and the email never names t
   });
 });
 
+const urlOf = (result: SignupStartPlan) => ("url" in result ? result.url : undefined);
+
 void test("links carry a token only: never the email, its HMAC or a Rails id", async () => {
   const urls = [
-    (await plan({ kind: "cb_new" })).result?.url,
-    (await plan({ kind: "cb_link", railsUserId: parseRailsUserId("42") })).result?.url,
-    (await plan({ kind: "existing_cb_account" })).result?.url,
+    urlOf((await plan({ kind: "cb_new" })).result),
+    urlOf((await plan({ kind: "cb_link", railsUserId: parseRailsUserId("42") })).result),
+    urlOf((await plan({ kind: "existing_cb_account" })).result),
   ];
   for (const url of urls) {
     assert.ok(url);
@@ -130,6 +133,25 @@ void test("links carry a token only: never the email, its HMAC or a Rails id", a
   );
 });
 
+void test("the Rails mail is the public classic pricing page: no email, id or query beyond the plan (Sol r2 a2)", async () => {
+  await mapInOrder([null, "monthly", "quarterly", "annual"] as const, async (choice) => {
+    const fake = fakeDeps({ kind: "rails", reason: "suppressed" });
+    const rails = await planSignupStartEmail(
+      { emailNormalized: EMAIL, plan: choice, origin: ORIGIN },
+      fake.deps,
+    );
+    const url = new URL(urlOf(rails) ?? "");
+    assert.equal(`${url.origin}${url.pathname}`, "https://egghead.io/pricing");
+    assert.deepEqual(
+      [...url.searchParams],
+      [["checkout", "classic"], ...(choice ? [["plan", choice]] : [])],
+    );
+    assert.equal(url.hash, "");
+    for (const forbidden of [EMAIL, encodeURIComponent(EMAIL), "buyer", HMAC, LINK])
+      assert.equal(url.href.includes(forbidden), false, forbidden);
+  });
+});
+
 void test("intent table absent with the flag on: Rails email, nothing minted, no error", async () => {
   const absent = await plan({ kind: "cb_new" }, { intentStoreReady: async () => false });
   assert.deepEqual(absent.result, { kind: "rails_checkout", url: classicPricing("annual") });
@@ -139,12 +161,26 @@ void test("intent table absent with the flag on: Rails email, nothing minted, no
   );
 });
 
-void test("a parked paid intent gets no email; a vanished existing account goes to Rails", async () => {
-  assert.equal(
-    (await plan({ kind: "cb_new" }, { issueCheckoutLink: async () => ({ kind: "parked" }) }))
-      .result,
-    null,
+void test("a parked paid intent gets a payment-received note with no link (Sol r2 a3); a vanished existing account goes to Rails", async () => {
+  const parkedRoutes: readonly SignupRoute[] = [
+    { kind: "cb_new" },
+    { kind: "cb_link", railsUserId: parseRailsUserId("42") },
+  ];
+  await mapInOrder(parkedRoutes, async (route) =>
+    assert.deepEqual(
+      (await plan(route, { issueCheckoutLink: async () => ({ kind: "parked" }) })).result,
+      { kind: "payment_received" },
+    ),
   );
+  const note = signupEmail({
+    kind: "payment_received",
+    to: EMAIL,
+    from: "egghead <x@egghead.example>",
+  });
+  assert.equal(note.subject, "We received your egghead payment");
+  assert.ok(note.text.includes("Support is setting up your access"));
+  assert.ok(note.text.includes("support@egghead.io"));
+  assert.ok(!/https?:|href=|t=|token/i.test(note.text + note.html));
   const vanished = await plan(
     { kind: "existing_cb_account" },
     { existingUserId: async () => null },

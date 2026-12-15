@@ -130,9 +130,10 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
       teamSubscription.capacityReviewRequired,
   });
   const notice =
-    query["error"] === "invalid-email"
+    // Sol r2 a1: with native signup off, these values get main's generic notice.
+    signupFormError && query["error"] === "invalid-email"
       ? "Enter a valid email address."
-      : query["error"] === "unconfirmed"
+      : signupFormError && query["error"] === "unconfirmed"
         ? "Confirm your email address to continue."
         : query["error"] === "missing-email"
           ? "Your account needs a valid email address before checkout."

@@ -1,7 +1,7 @@
 import type { ProInterval } from "../subscriptions/public-offer";
 import { classicPricing, individualPricing } from "../subscriptions/individual-pricing";
 import type { IssueCheckoutLink } from "./native-signup-intent-store";
-import type { SignupStartEmailKind } from "./signup-emails";
+import type { SignupLinkEmailKind } from "./signup-emails";
 import type { SignupRoute } from "./signup-route";
 
 export type SignupStartPlanDeps = {
@@ -23,7 +23,10 @@ export type SignupStartPlanDeps = {
   readonly now: () => Date;
 };
 
-export type SignupStartPlan = { readonly kind: SignupStartEmailKind; readonly url: string };
+export type SignupStartPlan =
+  | { readonly kind: SignupLinkEmailKind; readonly url: string }
+  /** No link and no token: Support owns a parked paid intent (Sol r2 a3). */
+  | { readonly kind: "payment_received" };
 
 /** Where a continue-to-checkout click lands. The token is the only identity. */
 export function signupCheckoutUrl(origin: string, linkToken: string, plan: ProInterval | null) {
@@ -43,9 +46,10 @@ export function signInLinkUrl(origin: string, secret: string, plan: ProInterval 
 
 /**
  * Off the request path: choose exactly one email for a confirmed start and
- * mint its token. The browser already has its neutral response. Returns null
- * when nothing may be sent (a parked paid intent, which support owns).
- * No URL ever carries the email or its HMAC.
+ * mint its token. The browser already has its neutral response. A parked paid
+ * intent, which Support owns, gets a plain payment-received note with no link.
+ * No URL ever carries the email or its HMAC. The Rails mail points at the
+ * public classic pricing page: no token, identity or capability.
  */
 export async function planSignupStartEmail(
   input: {
@@ -54,7 +58,7 @@ export async function planSignupStartEmail(
     readonly origin: string;
   },
   deps: SignupStartPlanDeps,
-): Promise<SignupStartPlan | null> {
+): Promise<SignupStartPlan> {
   const rails = { kind: "rails_checkout", url: classicPricing(input.plan) } as const;
   const route = await deps.route(input.emailNormalized);
   if (route.kind === "rails") return rails;
@@ -71,7 +75,7 @@ export async function planSignupStartEmail(
     emailNormalized: input.emailNormalized,
     now,
   });
-  if (issued.kind === "parked") return null;
+  if (issued.kind === "parked") return { kind: "payment_received" };
   return {
     kind: "continue_checkout",
     url: signupCheckoutUrl(input.origin, issued.linkToken, input.plan),

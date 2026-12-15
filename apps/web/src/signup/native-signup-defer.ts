@@ -40,13 +40,13 @@ export type SignupStartSend = (plan: SignupStartPlan, to: string) => Promise<voi
 
 /** Postmark through the shared delivery path, which re-checks suppression. */
 export const sendSignupStartEmail: SignupStartSend = async (plan, to) => {
+  const from = getEnv("POSTMARK_FROM_EMAIL") ?? "egghead <no-reply@egghead.local>";
   await sendEmail(
-    signupEmail({
-      kind: plan.kind,
-      to,
-      from: getEnv("POSTMARK_FROM_EMAIL") ?? "egghead <no-reply@egghead.local>",
-      url: plan.url,
-    }),
+    signupEmail(
+      plan.kind === "payment_received"
+        ? { kind: plan.kind, to, from }
+        : { kind: plan.kind, to, from, url: plan.url },
+    ),
     { apiKey: getEnv("POSTMARK_API_KEY") },
   );
 };

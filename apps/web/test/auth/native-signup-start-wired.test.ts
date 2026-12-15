@@ -1,0 +1,157 @@
+// Sol r2 (auth, unverified): the signed-out start as production wires it.
+// The real server action, sales and flag switches, deferral pipeline, route
+// plan and email builder run; only Next's request plumbing, the database-backed
+// route readers and the mail transport are fakes.
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { SignupStartPlanDeps } from "../../src/signup/native-signup-start";
+import type { SignupRoute } from "../../src/signup/signup-route";
+import { mapInOrder } from "../../src/subscriptions/grants/in-order";
+
+const EMAIL = "buyer-wired@example.invalid";
+const fixture = vi.hoisted(() => ({
+  after: [] as (() => Promise<void>)[],
+  events: [] as string[],
+  sent: [] as { to: string; subject: string; text: string }[],
+  route: { kind: "cb_new" } as SignupRoute,
+  ready: true,
+}));
+
+vi.mock("next/server", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  after: (task: () => Promise<void>) => {
+    fixture.events.push("after-scheduled");
+    fixture.after.push(task);
+  },
+}));
+vi.mock("next/navigation", () => ({
+  redirect: (path: string) => {
+    fixture.events.push("response");
+    throw new Error("redirect:" + path);
+  },
+}));
+vi.mock("next/headers", () => ({ headers: async () => new Headers() }));
+vi.mock("../../src/coursebuilder/current-user", () => ({ getCurrentUser: async () => null }));
+vi.mock("../../src/coursebuilder/auth-capability", () => ({ isAuthEnabled: () => true }));
+vi.mock("../../src/coursebuilder/login-only-canary", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  isLoginOnlyCanary: () => true,
+}));
+vi.mock("../../src/subscriptions/configuration", () => ({
+  subscriptionCheckoutReady: () => fixture.ready,
+}));
+vi.mock("../../src/coursebuilder/stripe-provider", () => ({
+  getSiteUrl: () => "https://egghead.example",
+}));
+vi.mock("../../src/server/beta-auth-storage", () => ({
+  createDeferredLoginOnlyStorage: () => ({}),
+}));
+vi.mock("../../src/coursebuilder/email-delivery", () => ({
+  sendEmail: async (email: { to: string; subject: string; text: string }) => {
+    fixture.events.push("send");
+    fixture.sent.push(email);
+    return { status: "sent" };
+  },
+}));
+vi.mock("../../src/signup/native-signup-runtime", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../src/signup/native-signup-runtime")>();
+  const deps = (): SignupStartPlanDeps => ({
+    route: async () => {
+      fixture.events.push("route");
+      return fixture.route;
+    },
+    intentStoreReady: async () => true,
+    identityHmac: async () => {
+      fixture.events.push("hmac");
+      return "a".repeat(64);
+    },
+    issueCheckoutLink: async () => {
+      fixture.events.push("issue");
+      return {
+        kind: "issued",
+        linkToken: `11111111-2222-4333-8444-555555555555.${"x".repeat(43)}`,
+      };
+    },
+    existingUserId: async () => {
+      fixture.events.push("user");
+      return "user-1";
+    },
+    issueSignInLink: async () => {
+      fixture.events.push("signin");
+      return "s".repeat(43);
+    },
+    now: () => new Date("2026-12-15T12:00:00.000Z"),
+  });
+  return { ...actual, runtimeSignupStartDeps: deps };
+});
+
+const { startNativeSignup } = await import("../../src/app/pricing/actions");
+
+const form = (email = EMAIL) => {
+  const data = new FormData();
+  data.set("email", email);
+  data.set("confirmed", "1");
+  data.set("plan", "annual");
+  return data;
+};
+async function submit(data = form()) {
+  const error = await startNativeSignup(data).then(
+    () => new Error("no redirect"),
+    (thrown: unknown) => (thrown instanceof Error ? thrown : new Error("non-error")),
+  );
+  return error.message;
+}
+async function drainAfter() {
+  const tasks = fixture.after.splice(0);
+  await tasks.reduce((previous, task) => previous.then(task), Promise.resolve());
+}
+
+beforeEach(() => {
+  vi.stubEnv("EGGHEAD_FREE_MODE", undefined);
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+  fixture.after.length = 0;
+  fixture.events.length = 0;
+  fixture.sent.length = 0;
+  fixture.ready = true;
+});
+afterEach(() => vi.unstubAllEnvs());
+
+const ROUTES: readonly [string, SignupRoute, string][] = [
+  ["cb_new", { kind: "cb_new" }, "Continue to your egghead membership"],
+  ["existing CB account", { kind: "existing_cb_account" }, "Sign in to egghead"],
+  ["suppressed", { kind: "rails", reason: "suppressed" }, "Continue to your egghead membership"],
+  [
+    "live Rails subscription",
+    { kind: "rails", reason: "live_rails_subscription" },
+    "Continue to your egghead membership",
+  ],
+];
+
+it("every route gets the same response, closed before any identity work or delivery", async () => {
+  const responses = await mapInOrder(ROUTES, async ([, route, subject]) => {
+    fixture.route = route;
+    fixture.events.length = 0;
+    fixture.sent.length = 0;
+    const response = await submit();
+    // The response is out; nothing identity-dependent has run yet.
+    expect(fixture.events).toEqual(["after-scheduled", "response"]);
+    await drainAfter();
+    expect(fixture.events[2]).toBe("route");
+    expect(fixture.events.at(-1)).toBe("send");
+    expect(fixture.sent).toHaveLength(1);
+    expect(fixture.sent[0]?.to).toBe(EMAIL);
+    expect(fixture.sent[0]?.subject).toBe(subject);
+    return response;
+  });
+  expect([...new Set(responses)]).toEqual(["redirect:/pricing/check-email"]);
+});
+
+it("the sales switch and the flag stop a start before any identity work", async () => {
+  fixture.ready = false;
+  expect(await submit()).toBe("redirect:/pricing?checkout=individual&plan=annual");
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
+  fixture.ready = true;
+  expect(await submit()).toMatch(/^redirect:\/login\?callbackUrl=/);
+  await drainAfter();
+  expect(fixture.events).toEqual(["response", "response"]);
+  expect(fixture.sent).toEqual([]);
+});

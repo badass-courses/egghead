@@ -3,11 +3,26 @@ import type { OutboundEmail } from "../coursebuilder/email-delivery";
 /** The one transactional email a signed-out start sends. The browser never
  * learns which; none says why it was chosen.
  */
-export type SignupStartEmailKind = "continue_checkout" | "sign_in" | "rails_checkout";
+export type SignupLinkEmailKind = "continue_checkout" | "sign_in" | "rails_checkout";
+/** A start that meets a paid intent Support is finishing (Sol r2 a3): a plain
+ * note with Support's address, and no link or token of any kind.
+ */
+export type SignupStartEmailKind = SignupLinkEmailKind | "payment_received";
 /** Start emails plus the welcome sent once a native signup's seat is saved. */
 export type SignupEmailKind = SignupStartEmailKind | "welcome";
 
-const COPY: Record<SignupEmailKind, { subject: string; lead: string; action: string }> = {
+export const SIGNUP_SUPPORT_EMAIL = "support@egghead.io";
+
+const PAYMENT_RECEIVED = {
+  subject: "We received your egghead payment",
+  lead: "We received your payment for an egghead membership, and Support is setting up your access. You don't need to pay again.",
+  contact: `If you have a question, email ${SIGNUP_SUPPORT_EMAIL}.`,
+};
+
+const COPY: Record<
+  Exclude<SignupEmailKind, "payment_received">,
+  { subject: string; lead: string; action: string }
+> = {
   continue_checkout: {
     subject: "Continue to your egghead membership",
     lead: "Use this link to continue to checkout for your egghead membership. It works once and expires in 24 hours.",
@@ -37,13 +52,25 @@ const escapeHtml = (value: string) =>
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
 
+export type SignupEmailInput =
+  | {
+      readonly kind: Exclude<SignupEmailKind, "payment_received">;
+      readonly to: string;
+      readonly from: string;
+      readonly url: string;
+    }
+  | { readonly kind: "payment_received"; readonly to: string; readonly from: string };
+
 /** Plain transactional mail: no tracking, marketing or lifecycle hooks. */
-export function signupEmail(input: {
-  readonly kind: SignupEmailKind;
-  readonly to: string;
-  readonly from: string;
-  readonly url: string;
-}): OutboundEmail {
+export function signupEmail(input: SignupEmailInput): OutboundEmail {
+  if (input.kind === "payment_received")
+    return {
+      from: input.from,
+      to: input.to,
+      subject: PAYMENT_RECEIVED.subject,
+      text: `${PAYMENT_RECEIVED.lead}\n\n${PAYMENT_RECEIVED.contact}\n`,
+      html: `<p>${escapeHtml(PAYMENT_RECEIVED.lead)}</p><p>${escapeHtml(PAYMENT_RECEIVED.contact)}</p>`,
+    };
   const copy = COPY[input.kind];
   const ignore = "If you didn't ask for this, you can ignore this email.";
   return {

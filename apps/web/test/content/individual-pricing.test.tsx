@@ -245,6 +245,20 @@ it("the checkout switch, root and team routes remain closed without reading prod
   expect(mocks.user).not.toHaveBeenCalled();
   expect(mocks.products).not.toHaveBeenCalled();
 });
+it.each(["invalid-email", "unconfirmed"])(
+  "with native signup off, error=%s renders exactly main's generic checkout notice (Sol r2 a1)",
+  async (error) => {
+    vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
+    const offer = { checkout: "individual", plan: "monthly" };
+    const generic = await page({ ...offer, error: "checkout" });
+    expect(generic).toContain("We couldn’t start checkout. Please refresh the page and try again.");
+    const html = await page({ ...offer, error });
+    expect(html).toBe(generic);
+    expect(html).not.toContain("Enter a valid email address.");
+    expect(html).not.toContain("Confirm your email address to continue.");
+  },
+);
+
 it.each([
   "/profile",
   "/thanks/subscription?session_id=synthetic",

@@ -2391,6 +2391,52 @@ it("native signup link: a paid buyer's link still signs in while new signups are
   });
   expect(fixture.tokens.has(linkRow)).toBe(false);
 });
+// Sol r2 (auth, unverified): a welcome minted by the real issuance code while
+// signup is paused, then redeemed through the real click, still paused.
+it("native signup welcome: a link issued and redeemed while signup is paused signs the paid buyer in", async () => {
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
+  const { sendNativeSignupWelcome, runtimeNativeSignupWelcomeDeps } =
+    await import("../../src/signup/native-signup-welcome");
+  const mail: string[] = [];
+  const outcome = await sendNativeSignupWelcome("existing", {
+    ...runtimeNativeSignupWelcomeDeps(),
+    origin: () => BASE,
+    send: async (email) => {
+      mail.push(email.text);
+    },
+  });
+  expect(outcome).toBe("sent");
+  expect(fixture.tokens.size).toBe(1);
+  const link = new URL(/https:\S+/.exec(mail[0] ?? "")?.[0] ?? "");
+  const click = await clickSignInLink({
+    secret: link.searchParams.get("t") ?? "",
+    next: link.searchParams.get("next") ?? "",
+  });
+  expect(click.headers.get("location")).toBe(`${BASE}/`);
+  expect(await (await request("session")).json()).toMatchObject({
+    user: { id: "existing", email: MEMBER },
+  });
+  expect(fixture.tokens.size).toBe(0);
+});
+// Sol r2 (auth, unverified), Piston's ruling: a link binds to the CB user id
+// it was minted for, never to the mailbox it went to. It lives 24 hours or
+// less, and redemption re-reads that user through the erasure-aware path, so
+// an address change inside the window signs in the same user under the new
+// address; an erased or suppressed user is refused (the cases below).
+it("native signup link: after an email change the link signs in the same user id, under the current address", async () => {
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+  const linkRow = await seedSignInLink();
+  const member = fixture.users.get("existing");
+  const changed = "changed-address@example.invalid";
+  if (member) member["email"] = changed;
+  const click = await clickSignInLink();
+  expect(click.status).toBe(302);
+  expect(await (await request("session")).json()).toMatchObject({
+    user: { id: "existing", email: changed },
+  });
+  expect(fixture.tokens.has(linkRow)).toBe(false);
+  assertPrivateLogs();
+});
 // Piston's condition on Sol r1 auth-3: the in-process Auth.js callback URL
 // carries the address by design and is never sent, redirected or rendered.
 // It must also never be logged.

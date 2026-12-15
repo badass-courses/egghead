@@ -263,21 +263,39 @@ the address:
 - a link to the existing site for anyone Rails still owns, including live
   Rails subscribers.
 
-Neither link carries the address. Opening a link shows one button; only the
-button press uses the link. The Stripe return page (`/signup/thanks`) says
-"check your email" and never signs anyone in.
+Neither link carries the address, and the existing-site link is the public
+pricing page with only the plan. Opening a link shows one button; only the
+button press uses the link. The Stripe return page (`/signup/thanks`) never
+signs anyone in.
+
+An address whose paid intent is parked with Support gets no link: a plain
+"we received your payment, Support is setting up your access" note naming
+support@egghead.io.
+
+A sign-in link belongs to the CourseBuilder user it was minted for, not the
+mailbox it went to. It works once within 24 hours, and the click re-reads
+that user, so an erased or suppressed user is refused. If Support changes a
+user's address while a link is outstanding, the link still signs that same
+user in, under the new address. When the change is because the old mailbox
+is not the user's, first have an engineer delete that user's outstanding
+links (`egghead_VerificationToken` rows whose identifier starts with
+`signup-link:` and whose token is the user id), then change the address.
 
 ### Before turning it on
 
 1. Apply `apps/web/src/signup/migrations/0002-native-signup-intent.sql`
    (reviewed DDL). With the table missing and the flag on, every start goes to
-   the existing site.
-2. Load the legacy identity index under the production key, and keep it fresh.
+   the existing site. Once it holds rows, keep the table and the retention job
+   for good, even with the flag off.
+2. Set `EGGHEAD_NATIVE_SIGNUP_ENABLED=1` on builder first, then on web.
+   Builder refuses to open a signup checkout session without it, so a web-only
+   flag sends links whose button cannot open checkout.
+3. Load the legacy identity index under the production key, and keep it fresh.
    With a stale, missing or wrong-key index, every start goes to the existing
    site.
-3. Keep the individual pilot open (see above). The flag adds guest buyers to
+4. Keep the individual pilot open (see above). The flag adds guest buyers to
    that pilot. It does not open sales by itself.
-4. Turn on constrained auth (the login-only canary) first. The start stores
+5. Turn on constrained auth (the login-only canary) first. The start stores
    every token and sends every email through the auth facade. Without it,
    the flag does nothing: the pricing page keeps today's sign-in handoff.
    If constrained auth is switched off after payments, the paid sessions
@@ -322,8 +340,11 @@ automatically.
 ### Pause and roll back
 
 Unset `EGGHEAD_NATIVE_SIGNUP_ENABLED` on web. New starts fall back to the
-signed-in pilot, and already-paid sessions still fulfil and get their welcome.
-Keep the worker, writer and webhook running exactly as for a sales pause.
+signed-in pilot, outstanding checkout links stop opening sessions, and
+already-paid sessions still fulfil and get their welcome. Unset it on builder
+after web, so a click already past web's check is not refused mid-way. Keep
+the worker, writer, webhook and retention job running exactly as for a sales
+pause.
 
 ### Retention
 
