@@ -3,12 +3,11 @@ import { courseBuilderAdapter } from "@/db";
 import { getEggheadUserProfile } from "@/lib/egghead";
 import { NewPostSchema, PostActionSchema, PostUpdateSchema } from "@/lib/posts";
 import { writeNewPostToDatabase } from "@/lib/posts-new-query";
+import { getAllPostsForUser, getPost } from "@/lib/posts-query";
 import {
   deletePostFromDatabase,
-  getAllPostsForUser,
-  getPost,
   writePostUpdateToDatabase,
-} from "@/lib/posts-query";
+} from "@/lib/posts/write-internal";
 import { getUserAbilityForRequest } from "@/server/ability-for-request";
 import { subject } from "@casl/ability";
 

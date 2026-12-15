@@ -1,9 +1,6 @@
 import { eggheadPgQuery } from '@/db/eggheadPostgres'
-import {
-	getAllPostIds,
-	getPost,
-	writePostUpdateToDatabase,
-} from '@/lib/posts-query'
+import { getAllPostIds, getPost } from '@/lib/posts-query'
+import { writePostUpdateToDatabase } from '@/lib/posts/write-internal'
 import { z } from 'zod'
 
 import { inngest } from '../inngest.server'

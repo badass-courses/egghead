@@ -27,6 +27,8 @@ vi.mock("@/db", () => ({
 vi.mock("@/lib/posts-query", () => ({
   getPost: vi.fn(),
   getAllPostsForUser: vi.fn(),
+}));
+vi.mock("@/lib/posts/write-internal", () => ({
   deletePostFromDatabase: vi.fn(),
   writePostUpdateToDatabase: vi.fn(),
   updatePostTags: vi.fn(),

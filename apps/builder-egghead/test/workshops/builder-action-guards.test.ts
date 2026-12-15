@@ -25,7 +25,6 @@ const PUBLIC_ACTIONS = new Set([
 	// session, so the fix is moving them into server-only modules (follow-up).
 	'lib/posts/read.ts#getAllPostIds',
 	'lib/posts/read.ts#getPost',
-	'lib/posts/write.ts#writePostUpdateToDatabase',
 	'lib/egghead/tags.ts#writeLegacyTaggingsToEgghead',
 ])
 

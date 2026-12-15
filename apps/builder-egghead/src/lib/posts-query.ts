@@ -40,14 +40,10 @@ import {
 	addTagToPost,
 	createPost,
 	deletePost,
-	deletePostFromDatabase,
-	getVideoDuration,
 	removeTagFromPost,
 	setPrimaryTagToPost,
 	updatePost,
 	updatePostInstructor,
-	updatePostTags,
-	writePostUpdateToDatabase,
 } from './posts/write'
 
 // Re-export them to maintain backwards compatibility
@@ -79,12 +75,8 @@ export {
 	deletePost,
 	addTagToPost,
 	setPrimaryTagToPost,
-	updatePostTags,
 	removeTagFromPost,
 	updatePostInstructor,
-	writePostUpdateToDatabase,
-	deletePostFromDatabase,
-	getVideoDuration,
 	getMinimalProductInfoWithoutUser,
 
 	// Playlist operations
@@ -98,4 +90,6 @@ export {
 }
 
 // All function implementations have been moved to their respective modules
-// in /src/lib/posts/read.ts, /src/lib/posts/write.ts, and /src/lib/posts/playlists.ts
+// in /src/lib/posts/read.ts, /src/lib/posts/write.ts, and /src/lib/posts/playlists.ts.
+// The unguarded writers live in /src/lib/posts/write-internal.ts (server-only)
+// and are deliberately not re-exported from this 'use server' barrel.
