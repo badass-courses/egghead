@@ -13,6 +13,7 @@ import {
   deviceCodeFor,
   openDeviceGrantCount,
   purgeExpiredDeviceGrants,
+  withdrawDeviceGrant,
 } from "@/server/device-code-issuance";
 
 const tooMany = () =>
@@ -21,53 +22,73 @@ const tooMany = () =>
     { status: 429, headers: { "Cache-Control": "no-store", "Retry-After": "60" } },
   );
 
+const logError = (event: string, error: unknown) =>
+  console.error(
+    JSON.stringify({ event, message: error instanceof Error ? error.message : String(error) }),
+  );
+
+/** Removes this call's own grant before refusing; if that fails, it expires. */
+async function refuse(deviceCode: string) {
+  try {
+    await withdrawDeviceGrant(deviceCode);
+  } catch (error) {
+    logError("device-code.withdraw-failed", error);
+  }
+  return tooMany();
+}
+
 export async function POST(request: Request) {
   const now = new Date();
 
-  // Clear dead grants before counting. It's housekeeping: if it fails, the
-  // counts below still bound the table, so carry on and say so.
+  const bucket = clientBucket(clientAddress(request.headers));
+  if (!bucket) {
+    console.error(JSON.stringify({ event: "device-code.bucket-key-missing" }));
+    return NextResponse.json(
+      { error: "server_error" },
+      { status: 500, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+
+  // Clear dead grants first. It's housekeeping: if it fails, expired rows stay
+  // until a later call clears them, while the caps below still bound open
+  // grants. So carry on and say so.
   try {
     await purgeExpiredDeviceGrants(now);
   } catch (error) {
-    console.error(
-      JSON.stringify({
-        event: "device-code.purge-failed",
-        message: error instanceof Error ? error.message : String(error),
-      }),
-    );
-  }
-
-  // Backstop: a ceiling across all clients, with its own alarm line.
-  const open = await openDeviceGrantCount(now);
-  if (open >= DEVICE_CODE_GLOBAL_CAP) {
-    console.error(
-      JSON.stringify({ event: "device-code.cap.global-hit", open, cap: DEVICE_CODE_GLOBAL_CAP }),
-    );
-    return tooMany();
-  }
-
-  // The main control: one client can hold only a few open grants, so a flood
-  // from one place can't crowd out editors signing in from elsewhere.
-  const bucket = clientBucket(clientAddress(request.headers));
-  const mine = await openDeviceGrantCount(now, bucket);
-  if (mine >= DEVICE_CODE_PER_CLIENT_CAP) {
-    console.warn(
-      JSON.stringify({ event: "device-code.cap.client-hit", bucket, open: mine, cap: DEVICE_CODE_PER_CLIENT_CAP }),
-    );
-    return tooMany();
+    logError("device-code.purge-failed", error);
   }
 
   const expires = new Date(now.getTime() + DEVICE_GRANT_TTL_SECONDS * 1000);
-
   const userCode = hri.random();
   const deviceCode = deviceCodeFor(bucket, v4());
 
+  // Insert first, then count with this grant included, and withdraw it if it
+  // is over a cap. Counting first let a concurrent burst all see room.
   await db.insert(deviceVerifications).values({
     userCode,
     deviceCode,
     createdAt: now,
     expires,
   });
+
+  // The main control: one client can hold only a few open grants, so a flood
+  // from one place refuses itself instead of crowding out other editors.
+  const mine = await openDeviceGrantCount(now, bucket);
+  if (mine > DEVICE_CODE_PER_CLIENT_CAP) {
+    console.warn(
+      JSON.stringify({ event: "device-code.cap.client-hit", bucket, open: mine, cap: DEVICE_CODE_PER_CLIENT_CAP }),
+    );
+    return refuse(deviceCode);
+  }
+
+  // Backstop: a ceiling across all clients, with its own alarm line.
+  const open = await openDeviceGrantCount(now);
+  if (open > DEVICE_CODE_GLOBAL_CAP) {
+    console.error(
+      JSON.stringify({ event: "device-code.cap.global-hit", open, cap: DEVICE_CODE_GLOBAL_CAP }),
+    );
+    return refuse(deviceCode);
+  }
 
   const deviceVerification = await db.query.deviceVerifications.findFirst({
     where: eq(deviceVerifications.deviceCode, deviceCode),

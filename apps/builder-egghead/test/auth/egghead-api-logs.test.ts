@@ -80,7 +80,10 @@ describe("egghead API logs carry no personal data", () => {
 
   it("a failed profile fetch logs the user id and status code only", async () => {
     vi.stubGlobal("fetch", reply(502, {}));
-    await expect(getEggheadUserProfile("builder-user-1")).rejects.toThrow();
+    const failure = getEggheadUserProfile("builder-user-1");
+    await expect(failure).rejects.toThrow("egghead profile fetch failed: 502");
+    await expect(failure).rejects.toMatchObject({ name: "EggheadApiError", status: 502 });
+    await expect(failure).rejects.not.toThrow("Upstream Said");
     expect(logged.join("\n")).toContain('"event":"egghead_profile_fetch_failed","userId":"builder-user-1","status":502}');
     expectNoPii();
   });

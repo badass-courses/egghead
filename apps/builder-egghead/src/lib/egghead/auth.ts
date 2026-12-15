@@ -70,7 +70,12 @@ export async function getEggheadUserProfile(userId: string) {
 				status: res.status,
 			}),
 		)
-		throw new EggheadApiError(res.statusText, res.status)
+		// A fixed message with the status code: the upstream status text is
+		// free text, and callers and Inngest log this error.
+		throw new EggheadApiError(
+			`egghead profile fetch failed: ${res.status}`,
+			res.status,
+		)
 	}
 
 	const profile = await res.json()

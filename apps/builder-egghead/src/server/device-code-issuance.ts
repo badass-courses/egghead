@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
 import { db } from "@/db";
 import { deviceVerifications } from "@/db/schema";
-import { and, count, gt, isNull, like, lte } from "drizzle-orm";
+import { and, count, eq, gt, isNull, like, lte } from "drizzle-orm";
 
 /**
  * `POST /oauth/device/code` is anonymous, and every call stores a grant row.
@@ -9,10 +9,14 @@ import { and, count, gt, isNull, like, lte } from "drizzle-orm";
  * bound. Each call now:
  *
  * 1. clears a bounded batch of dead grants (expired, never approved);
- * 2. refuses one client past a few open grants, so a flood from one place
- *    can't lock real editors out of CLI sign-in;
- * 3. refuses everyone past a high global ceiling, as a backstop with its own
- *    alarm line.
+ * 2. inserts its grant, then checks the caps with that row already counted,
+ *    and deletes its own row if it is over either one. Checking before the
+ *    insert let a concurrent burst all see "none open" and all insert, which
+ *    tripped the global ceiling and locked editors out. Checking after means
+ *    a burst refuses itself;
+ * 3. caps one client at a few open grants, so a flood from one place can't
+ *    crowd out editors signing in from elsewhere;
+ * 4. caps everyone at a high global ceiling, as a backstop with an alarm.
  *
  * No new infrastructure and no schema change: the client's bucket is a keyed
  * hash of its IP, carried as a prefix of the grant's opaque `deviceCode`
@@ -52,10 +56,12 @@ export function clientAddress(headers: Headers): string {
 /**
  * A 16-hex-character bucket for the client: HMAC of its address with the
  * server's auth secret, so the stored prefix can't be reversed by hashing
- * every IPv4 address.
+ * every IPv4 address. Null without the secret: a public fallback key would
+ * make every bucket reversible, so the caller refuses instead.
  */
-export function clientBucket(address: string): string {
-  const key = process.env["NEXTAUTH_SECRET"] || "device-code-bucket";
+export function clientBucket(address: string): string | null {
+  const key = process.env["NEXTAUTH_SECRET"];
+  if (!key) return null;
   return createHmac("sha256", key).update(`device-code-client:${address}`).digest("hex").slice(0, 16);
 }
 
@@ -82,4 +88,9 @@ export async function openDeviceGrantCount(now: Date, bucket?: string): Promise<
         : and(openGrant(now), like(deviceVerifications.deviceCode, `${bucket}.%`)),
     );
   return row?.open ?? 0;
+}
+
+/** Withdraws a grant this call just inserted and is refusing. */
+export async function withdrawDeviceGrant(deviceCode: string): Promise<void> {
+  await db.delete(deviceVerifications).where(eq(deviceVerifications.deviceCode, deviceCode));
 }
