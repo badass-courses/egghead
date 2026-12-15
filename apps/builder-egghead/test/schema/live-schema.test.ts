@@ -20,6 +20,27 @@ function snapshotColumns(sql: string) {
   return tables;
 }
 
+// Reviewed DDL not yet applied in production. Code reading these tables must
+// tolerate their absence (native signup routes to Rails on MySQL error 1146).
+// An entry must match its migration's columns exactly and be absent from the
+// snapshot: once the DDL is applied and the snapshot refreshed, delete it.
+const PENDING_REVIEWED_DDL: Record<string, string> = {
+  egghead_NativeSignupIntent: "../../../web/src/signup/migrations/0002-native-signup-intent.sql",
+};
+const INDEX_WORDS = new Set(["PRIMARY", "UNIQUE", "KEY", "INDEX", "CONSTRAINT", "FOREIGN"]);
+
+function migrationColumns(sql: string, table: string) {
+  const start = sql.search(new RegExp(`CREATE TABLE \`?${table}\`? \\(`));
+  const end = start < 0 ? -1 : sql.indexOf("\n);", start);
+  if (start < 0 || end < 0) throw new Error(`No CREATE TABLE ${table} in its pending DDL`);
+  const body = sql.slice(sql.indexOf("(", start) + 1, end);
+  return new Set(
+    [...body.matchAll(/^\s+`?([A-Za-z][A-Za-z0-9_]*)`?\s/gm)]
+      .map((column) => column[1] ?? "")
+      .filter((name) => !INDEX_WORDS.has(name)),
+  );
+}
+
 it("all builder, web and adapter schema columns exist in the committed live-schema snapshot", async () => {
   vi.stubEnv("NEXT_PUBLIC_APP_NAME", "egghead");
   try {
@@ -30,6 +51,14 @@ it("all builder, web and adapter schema columns exist in the committed live-sche
     const sql = readFileSync(new URL("../fixtures/live-schema.sql", import.meta.url), "utf8");
     expect(sql).not.toMatch(/INSERT\s+INTO|REPLACE\s+INTO|AUTO_INCREMENT=\d/i);
     const live = snapshotColumns(sql);
+    const pending = new Map<string, Set<string>>();
+    for (const [table, path] of Object.entries(PENDING_REVIEWED_DDL)) {
+      expect(live.has(table), `${table} is deployed: remove its pending-DDL entry`).toBe(false);
+      pending.set(
+        table,
+        migrationColumns(readFileSync(new URL(path, import.meta.url), "utf8"), table),
+      );
+    }
     const missing = new Set<string>();
     let checked = 0;
     for (const table of [
@@ -41,10 +70,16 @@ it("all builder, web and adapter schema columns exist in the committed live-sche
       const name = getTableName(table);
       if (name.startsWith("_vt_")) continue;
       checked++;
-      const columns = live.get(name);
-      for (const column of Object.values(getTableColumns(table))) {
-        if (!columns?.has(column.name)) missing.add(`${name}.${column.name}`);
+      const columns = live.get(name) ?? pending.get(name);
+      const names = Object.values(getTableColumns(table)).map((column) => column.name);
+      for (const column of names) {
+        if (!columns?.has(column)) missing.add(`${name}.${column}`);
       }
+      // Pending DDL must be exactly what the code reads: no extra columns either.
+      if (!live.has(name) && pending.has(name))
+        expect([...(pending.get(name) ?? [])].toSorted(), `${name} pending DDL`).toEqual(
+          names.toSorted(),
+        );
     }
     expect(checked).toBeGreaterThan(30);
     const gaps = [...missing].toSorted();
