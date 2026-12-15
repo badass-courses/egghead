@@ -442,41 +442,44 @@ void test("strict guest checks hold before anyone is created", async () => {
   assert.equal(fulfilment.isNativeSignupCheckout({ metadata: { userId: "u" } }), false);
 });
 
+/** The checkout.session.completed event Stripe sends for this guest. */
+const checkoutEvent = (buyer: Guest) => ({
+  id: `evt_${buyer.sessionId}`,
+  object: "event",
+  created: 700,
+  type: "checkout.session.completed",
+  data: {
+    object: {
+      id: buyer.sessionId,
+      object: "checkout.session",
+      amount_subtotal: proSeatCents("monthly", 1),
+      amount_total: proSeatCents("monthly", 1),
+      created: 690,
+      currency: "usd",
+      custom_fields: [],
+      customer: buyer.customerId,
+      customer_details: { address: null, email: null, name: null },
+      livemode: false,
+      metadata: { egghead_owner: "cb", site: "egghead.io" },
+      payment_method_collection: "always",
+      payment_status: "paid",
+      phone_number_collection: { enabled: false },
+      status: "complete",
+      success_url: "",
+      total_details: { amount_discount: 0, amount_shipping: 0, amount_tax: 0 },
+      mode: "subscription",
+      payment_intent: null,
+      subscription: buyer.subscriptionId,
+    },
+  },
+});
+
 void test("a park reaches the existing hold path: only the hold receipt is reported", async () => {
   const buyer = await guest("hold");
   const railsUserId = parseRailsUserId(railsId());
   assert.ok(railsUserId);
   const held: string[] = [];
-  const event = {
-    id: `evt_${buyer.sessionId}`,
-    object: "event",
-    created: 700,
-    type: "checkout.session.completed",
-    data: {
-      object: {
-        id: buyer.sessionId,
-        object: "checkout.session",
-        amount_subtotal: proSeatCents("monthly", 1),
-        amount_total: proSeatCents("monthly", 1),
-        created: 690,
-        currency: "usd",
-        custom_fields: [],
-        customer: buyer.customerId,
-        customer_details: { address: null, email: null, name: null },
-        livemode: false,
-        metadata: { egghead_owner: "cb", site: "egghead.io" },
-        payment_method_collection: "always",
-        payment_status: "paid",
-        phone_number_collection: { enabled: false },
-        status: "complete",
-        success_url: "",
-        total_details: { amount_discount: 0, amount_shipping: 0, amount_tax: 0 },
-        mode: "subscription",
-        payment_intent: null,
-        subscription: buyer.subscriptionId,
-      },
-    },
-  };
+  const event = checkoutEvent(buyer);
   const outcome = await handleCheckoutSessionCompleted(event, async (_name, work) => work(), {
     writesAllowed: () => true,
     reportFailure: async (_event, reason) => {
@@ -512,4 +515,92 @@ void test("a park reaches the existing hold path: only the hold receipt is repor
   assert.deepEqual(outcome, { status: "skipped", reason: "signup-park-rails" });
   assert.deepEqual(held, ["signup-park-rails"]);
   assert.equal((await usersFor(buyer.email)).length, 0);
+});
+
+const { getSubscriptionStore } = await import("../apps/web/src/subscriptions/store");
+
+/** The real worker handler with native fulfilment and the real store's
+ * reconcile. Only the announcement is recorded: its receipt claim has its own
+ * tests. Returns the outcome, the hold reasons and the announcements.
+ */
+async function deliver(buyer: Guest, session: unknown = expanded(buyer)) {
+  const event = checkoutEvent(buyer);
+  const held: string[] = [];
+  const outcome = await handleCheckoutSessionCompleted(event, async (_name, work) => work(), {
+    writesAllowed: () => true,
+    reportFailure: async (_event, reason) => {
+      held.push(reason);
+    },
+    routeEvent: async () =>
+      ({
+        stamp: {
+          eventId: event.id,
+          owner: "cb",
+          basis: "customer_timeline",
+          markerGeneration: 1,
+          decidedAt: 1,
+        },
+        eventCreated: 700,
+        stripeCustomerId: buyer.customerId,
+      }) as const,
+    loadSnapshot: async () => snapshot(buyer),
+    createRows: (signedSession, observed) =>
+      fulfilment.fulfillNativeSignupCheckout(signedSession, observed, session, deps()),
+    announce: async (sessionId) => {
+      const first = !announced.has(sessionId);
+      announced.add(sessionId);
+      return first ? "announced" : "already-announced";
+    },
+    reconcile: (current, ownership) => getSubscriptionStore().reconcile(current, ownership),
+  });
+  return { outcome, held };
+}
+const announced = new Set<string>();
+
+void test("worker path (Sol r1 pay): every paid native session ends in access or a hold receipt", async () => {
+  // 1. During a sales and native-signup pause: access, announced once.
+  const paused = await guest("worker-paused");
+  const saved = {
+    flag: process.env["EGGHEAD_NATIVE_SIGNUP_ENABLED"],
+    sales: process.env["EGGHEAD_MEMBERSHIP_SALES"],
+  };
+  process.env["EGGHEAD_NATIVE_SIGNUP_ENABLED"] = "0";
+  process.env["EGGHEAD_MEMBERSHIP_SALES"] = "0";
+  try {
+    const first = await deliver(paused);
+    assert.deepEqual(first.held, []);
+    assert.ok("subscriptionId" in first.outcome);
+    assert.equal(announced.has(paused.sessionId), true);
+    const users = await usersFor(paused.email);
+    assert.equal(users.length, 1);
+    assert.equal((await subscriptionsFor(String(users[0]?.["id"]))).length, 1);
+    assert.equal((await state(paused))?.["state"], "fulfilled");
+
+    // 2. A replay after commit: the same rows, no second user or seat, no hold.
+    // The real reconcile sees the same billing and stops before announcing.
+    const replay = await deliver(paused);
+    assert.deepEqual(replay.held, []);
+    assert.ok("subscriptionId" in first.outcome && "subscriptionId" in replay.outcome);
+    assert.deepEqual(replay.outcome, {
+      status: "unchanged",
+      subscriptionId: "subscriptionId" in first.outcome ? first.outcome.subscriptionId : "",
+    });
+    assert.equal((await usersFor(paused.email)).length, 1);
+    assert.equal((await subscriptionsFor(String(users[0]?.["id"]))).length, 1);
+  } finally {
+    for (const [name, value] of [
+      ["EGGHEAD_NATIVE_SIGNUP_ENABLED", saved.flag],
+      ["EGGHEAD_MEMBERSHIP_SALES", saved.sales],
+    ] as const)
+      if (value === undefined) Reflect.deleteProperty(process.env, name);
+      else process.env[name] = value;
+  }
+
+  // 3. A failed verification: a durable hold receipt, nobody created.
+  const tampered = await guest("worker-unverified");
+  const failed = await deliver(tampered, { ...expanded(tampered), amount_total: 1 });
+  assert.deepEqual(failed.outcome, { status: "skipped", reason: "checkout-buyer-unverified" });
+  assert.deepEqual(failed.held, ["checkout-buyer-unverified"]);
+  assert.equal(announced.has(tampered.sessionId), false);
+  assert.equal((await usersFor(tampered.email)).length, 0);
 });
