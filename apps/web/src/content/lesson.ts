@@ -6,6 +6,7 @@ import {
   booleanField,
   excerptField,
   fieldsFromJson,
+  type JsonFields,
   markdownField,
   numberField,
   stringField,
@@ -66,11 +67,15 @@ export type LessonForPage = {
   hasSrt: boolean;
   state: string | null;
   visibilityState: string | null;
-  videoHlsUrl: string | null;
-  videoDashUrl: string | null;
+  /** True when the lesson has any playable source. Carries no source itself. */
+  hasVideo: boolean;
+  /**
+   * A poster any viewer may see. Never a Mux URL: playback is unsigned, so a
+   * Mux poster names the stream. Mux sources live in `LessonPlayback`
+   * (./lesson-playback, server-only).
+   */
   videoPosterUrl: string | null;
   videoResourceId: string | null;
-  videoMuxPlaybackId: string | null;
 };
 
 type LessonStaticParamRow = RowDataPacket & {
@@ -92,7 +97,7 @@ function hotLessonStaticParamSql() {
   ).join(" UNION ALL ");
 }
 
-function lessonResourceCondition(alias: string) {
+export function lessonResourceCondition(alias: string) {
   return `
     (
       ${alias}.type = 'lesson'
@@ -116,8 +121,68 @@ function courseResourceCondition(alias: string) {
   `;
 }
 
-function muxThumbnailUrl(playbackId: string | null) {
-  return playbackId ? `https://image.mux.com/${playbackId}/thumbnail.webp?time=0` : null;
+/* mux.com as a whole label run anywhere in the text: catches schemeless
+   values ("image.mux.com/<id>") and Mux URLs proxied through another host,
+   without matching lookalikes such as notmux.com or mux.company. */
+const MUX_TEXT = /(?<![a-z0-9-])mux\.com(?![a-z0-9-])/i;
+
+/**
+ * True when a stored URL could name a Mux playback id (image.mux.com,
+ * stream.mux.com). Fails closed: anything that cannot be parsed or decoded
+ * counts as Mux, so the caller drops it rather than risk serving an id.
+ */
+export function isMuxUrl(value: string): boolean {
+  let decoded: string;
+  let host: string;
+  try {
+    decoded = decodeURIComponent(value);
+    // A base resolves scheme-relative (//host:port/…) and relative values.
+    host = new URL(value, "https://placeholder.invalid").hostname.toLowerCase();
+  } catch {
+    return true;
+  }
+  const bareHost = host.replace(/\.+$/, "");
+
+  return (
+    bareHost === "mux.com" ||
+    bareHost.endsWith(".mux.com") ||
+    MUX_TEXT.test(value) ||
+    MUX_TEXT.test(decoded)
+  );
+}
+
+function firstNonMux(...values: Array<string | null>): string | null {
+  for (const value of values) {
+    if (value && !isMuxUrl(value)) return value;
+  }
+  return null;
+}
+
+export function lessonVideoSources(fields: JsonFields, videoFields: JsonFields) {
+  const muxPlaybackId =
+    stringField(fields, "muxPlaybackId") ?? stringField(videoFields, "muxPlaybackId");
+  const hlsUrl =
+    stringField(fields, "currentVideoHlsUrl") ??
+    stringField(videoFields, "currentVideoHlsUrl") ??
+    stringField(videoFields, "hlsUrl") ??
+    stringField(fields, "videoUrl") ??
+    stringField(videoFields, "videoUrl") ??
+    stringField(videoFields, "url") ??
+    (muxPlaybackId ? `https://stream.mux.com/${muxPlaybackId}.m3u8` : null);
+  const dashUrl =
+    stringField(fields, "currentVideoDashUrl") ?? stringField(videoFields, "currentVideoDashUrl");
+  const posterCandidates = [
+    stringField(fields, "thumbnailUrl"),
+    stringField(videoFields, "thumbnailUrl"),
+    stringField(fields, "thumbUrl"),
+    stringField(videoFields, "thumbUrl"),
+    stringField(fields, "imageUrl"),
+    stringField(videoFields, "imageUrl"),
+    stringField(fields, "ogImage"),
+    stringField(videoFields, "ogImage"),
+  ];
+
+  return { dashUrl, hlsUrl, muxPlaybackId, posterCandidates };
 }
 
 async function parentCoursesForLesson(
@@ -253,27 +318,7 @@ function lessonFromRows(input: {
   const videoFields = input.videoResource ? fieldsFromJson(input.videoResource.fields) : {};
   const slug = stringField(fields, "slug") ?? input.requestedSlug;
   const parentCourseSlug = stringField(parentCourseFields, "slug");
-  const muxPlaybackId =
-    stringField(fields, "muxPlaybackId") ?? stringField(videoFields, "muxPlaybackId");
-  const videoHlsUrl =
-    stringField(fields, "currentVideoHlsUrl") ??
-    stringField(videoFields, "currentVideoHlsUrl") ??
-    stringField(videoFields, "hlsUrl") ??
-    stringField(fields, "videoUrl") ??
-    stringField(videoFields, "videoUrl") ??
-    stringField(videoFields, "url") ??
-    (muxPlaybackId ? `https://stream.mux.com/${muxPlaybackId}.m3u8` : null);
-  const videoDashUrl =
-    stringField(fields, "currentVideoDashUrl") ?? stringField(videoFields, "currentVideoDashUrl");
-  const fallbackPosterUrl =
-    stringField(fields, "thumbnailUrl") ??
-    stringField(videoFields, "thumbnailUrl") ??
-    stringField(fields, "thumbUrl") ??
-    stringField(videoFields, "thumbUrl") ??
-    stringField(fields, "imageUrl") ??
-    stringField(videoFields, "imageUrl") ??
-    stringField(fields, "ogImage") ??
-    stringField(videoFields, "ogImage");
+  const sources = lessonVideoSources(fields, videoFields);
   const canonicalPath = parentCourseSlug
     ? collectionEntryPath(parentCourseSlug, slug)
     : standaloneContentPath(slug);
@@ -306,11 +351,9 @@ function lessonFromRows(input: {
       Boolean(stringField(videoFields, "srt")),
     state: stringField(fields, "state"),
     visibilityState: stringField(fields, "visibilityState"),
-    videoHlsUrl,
-    videoDashUrl,
-    videoPosterUrl: muxThumbnailUrl(muxPlaybackId) ?? fallbackPosterUrl,
+    hasVideo: Boolean(sources.muxPlaybackId || sources.hlsUrl || sources.dashUrl),
+    videoPosterUrl: firstNonMux(...sources.posterCandidates),
     videoResourceId: input.videoResource?.id ?? null,
-    videoMuxPlaybackId: muxPlaybackId,
   };
 }
 
