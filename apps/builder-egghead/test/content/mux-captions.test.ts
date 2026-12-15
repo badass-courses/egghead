@@ -211,6 +211,8 @@ function fakeMux(options: {
   renameFailures?: number;
   /** Every asset lookup fails (HTTP 500) once a track has been added. */
   lookupFailsAfterAdd?: boolean;
+  /** A track that first shows up on the first asset lookup after our add. */
+  lateTrack?: FakeTrack;
   /** Every track delete fails (HTTP 500). */
   deleteFails?: boolean;
 }) {
@@ -225,6 +227,7 @@ function fakeMux(options: {
   ])];
   const renamed: string[] = [];
   let renameFailures = options.renameFailures ?? 0;
+  let late = options.lateTrack;
   let created = 0;
   // Mux: a text track's name is unique on its asset, compared trimmed and
   // case-insensitively, across every status, preparing and errored included.
@@ -250,6 +253,10 @@ function fakeMux(options: {
       return json({ error: "unavailable" }, 500);
     }
     if (method === "GET" && path === "") {
+      if (late && created > 0) {
+        tracks = [...tracks, late];
+        late = undefined;
+      }
       const status = assetStatuses.length > 1 ? assetStatuses.shift() : assetStatuses[0];
       tracks = tracks.map((t) =>
         t.id.startsWith("new_") && t.status === "preparing" && newStatuses.length > 0
@@ -378,8 +385,8 @@ describe("builder caption step: add the signed track, wait for ready, then delet
     expect(rename).toBeGreaterThan(remove);
     expect(mux.posted[0]).toMatchObject({ name: TEMP_NAME });
     expect(mux.tracks().find((t) => t.id === "new_1")?.name).toBe("English");
-    // Between the add and the delete, Mux reported the new track twice: preparing, then ready.
-    expect(mux.calls.slice(add + 1, remove).filter((c) => c === "GET /video/v1/assets/asset_1")).toHaveLength(2);
+    // Between the add and the delete: preparing, then ready, then the remove step's own re-read.
+    expect(mux.calls.slice(add + 1, remove).filter((c) => c === "GET /video/v1/assets/asset_1")).toHaveLength(3);
     expect(mux.calls.filter((c) => c.startsWith("DELETE"))).toEqual(["DELETE /video/v1/assets/asset_1/tracks/old_captions"]);
     expect(mux.tracks().map((t) => t.id)).toEqual(["video_track", "new_1"]);
 
@@ -607,6 +614,25 @@ describe("builder caption step: add the signed track, wait for ready, then delet
     expect(config).toMatchObject({ singleton: { key: "event.data.videoResourceId", mode: "cancel" } });
     // A concurrency limit doesn't count sleeping runs, so it can't stand in.
     expect(isRecord(config) && "concurrency" in config).toBe(false);
+  });
+
+  it("a cancelled run's temporary track that lands during the wait is deleted too, once this run's track is ready", async () => {
+    const mux = fakeMux({
+      newTrackStatuses: ["preparing", "ready"],
+      lateTrack: { id: "late_cancelled", type: "text", status: "preparing", name: "English (updating LATERUN)", text_type: "subtitles", language_code: "en-US" },
+    });
+    vi.stubGlobal("fetch", mux.fetchFake);
+    const { result } = await runCaptions();
+    expect(result).toEqual({ status: "replaced", trackId: "new_1" });
+    const deleted = mux.calls.indexOf("DELETE /video/v1/assets/asset_1/tracks/late_cancelled");
+    const add = mux.calls.indexOf("POST /video/v1/assets/asset_1/tracks");
+    const ready = mux.calls.indexOf("GET /video/v1/assets/asset_1", add + 1);
+    expect(deleted).toBeGreaterThan(mux.calls.indexOf("GET /video/v1/assets/asset_1", ready + 1));
+    expect(mux.tracks().map((t) => [t.id, t.name])).toEqual([
+      ["video_track", undefined],
+      ["new_1", "English"],
+    ]);
+    expect(logs.map((l) => JSON.parse(l)).find((l) => isRecord(l) && l.event === "mux.captions.replaced")).toMatchObject({ removed: 2 });
   });
 
   for (const status of ["preparing", "ready", "errored"]) {

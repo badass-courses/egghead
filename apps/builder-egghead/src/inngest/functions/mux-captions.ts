@@ -148,13 +148,19 @@ export const muxCaptions = inngest.createFunction(
 			}
 			failure = 'timeout'
 			if (status === 'ready') {
-				// Only our own captions tracks: other languages and chapters stay.
-				await step.run('remove the previous captions tracks', async () => {
-					for (const trackId of added.previousTrackIds) {
-						if (trackId !== added.trackId) {
-							await deleteMuxTrack(assetId, trackId)
-						}
-					}
+				// Only our own captions tracks: other languages and chapters stay. The
+				// asset is read again here: a cancelled run's POST can land after our
+				// snapshot, and its temporary track must go too.
+				const removed = await step.run('remove the previous captions tracks', async () => {
+					const asset = await getMuxAsset(assetId)
+					if (!asset) throw new Error('Mux asset lookup came back empty')
+					const ids = new Set([
+						...added.previousTrackIds,
+						...asset.tracks.filter(isOwnCaptionsTrack).map((track) => track.id),
+					])
+					ids.delete(added.trackId)
+					for (const trackId of ids) await deleteMuxTrack(assetId, trackId)
+					return ids.size
 				})
 				// The rename step throws on failure, so Inngest retries it (the PATCH
 				// is idempotent). Only once its retries are spent does the step's
@@ -170,7 +176,7 @@ export const muxCaptions = inngest.createFunction(
 							assetId,
 							videoResourceId,
 							trackId: added.trackId,
-							removed: added.previousTrackIds.length,
+							removed,
 						})
 					})
 					return { status: 'replaced-unrenamed', trackId: added.trackId }
@@ -180,7 +186,7 @@ export const muxCaptions = inngest.createFunction(
 						assetId,
 						videoResourceId,
 						trackId: added.trackId,
-						removed: added.previousTrackIds.length,
+						removed,
 					})
 				})
 				return { status: 'replaced', trackId: added.trackId }
