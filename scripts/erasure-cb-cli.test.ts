@@ -6672,6 +6672,32 @@ void test("legacy index: readback-only continuation proves zero index rows and e
     assert.ok(
       (await readFile(path.join(f.dir, "resumed-3.jsonl"), "utf8")).includes("clean_readback"),
     );
+    // A plan with sealed HMACs but no sealed key generation (an older format)
+    // proves nothing about which key made them: refused, not read as zero.
+    const unversioned = z.record(z.string(), z.unknown()).parse(openPlan(bytes, key));
+    delete unversioned["legacyIndexFingerprint"];
+    const unversionedBytes = sealPlan(unversioned, key);
+    const unversionedPath = path.join(f.dir, "unversioned.readback-sealed");
+    await writeFile(unversionedPath, unversionedBytes);
+    await assert.rejects(
+      runCli(
+        [
+          "--readback-only",
+          unversionedPath,
+          "--readback-sha",
+          sha(unversionedBytes),
+          "--source-proof",
+          f.sourcePath,
+          "--source-sha",
+          sha(proof),
+          "--out",
+          path.join(f.dir, "resumed-unversioned.jsonl"),
+        ],
+        env,
+        { http: f.http, emit: f.emit },
+      ),
+      /^ErasureError: LEGACY_INDEX_CONTINUATION_KEY_UNKNOWN$/,
+    );
     // Key rotation after the apply: markers re-digested, a complete load under key B.
     // The sealed HMACs are key A's and would prove nothing: the continuation refuses.
     await f.db.execute(

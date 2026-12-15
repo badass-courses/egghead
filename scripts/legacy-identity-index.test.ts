@@ -16,6 +16,7 @@ import {
   legacyIdentityHmac,
   legacyIdentityKey,
   legacyIdentityKeyFingerprint,
+  legacyRailsIdMarker,
   normalizeLegacyIdentityEmail,
 } from "../apps/web/src/signup/legacy-identity-hmac";
 import {
@@ -246,6 +247,23 @@ const route = async (fake: Fake, emailNormalized = "buyer@example.test") => {
   const result = await on(() => resolveSignupRoute({ emailNormalized, now: NOW }, readers));
   return { result, calls, floors };
 };
+
+void test("erased Rails id marker: HMAC-SHA256 of its own fixed label plus the decimal id, never an email digest", async () => {
+  const key = await legacyIdentityKey(env);
+  const expected = createHmac("sha256", Buffer.from(LEGACY_KEY, "hex"))
+    .update("egghead-legacy-identity-erasure:rails-user-id:777", "utf8")
+    .digest("hex");
+  assert.equal(await legacyRailsIdMarker("777", key), expected);
+  // Not the digest of the bare id, nor of an address made of it, nor the key fingerprint.
+  for (const other of [
+    createHmac("sha256", Buffer.from(LEGACY_KEY, "hex")).update("777", "utf8").digest("hex"),
+    await legacyIdentityHmac("777@example.invalid", key),
+    await legacyIdentityKeyFingerprint(key),
+  ])
+    assert.notEqual(expected, other);
+  for (const invalid of ["0", "0777", "-1", "7.5", "", "777 "])
+    assert.throws(() => legacyRailsIdMarker(invalid, key));
+});
 
 void test("flag: exactly '1' in process.env is on; anything else routes to Rails without reading", async () => {
   // Ordered: process.env is shared, so cases must not overlap.
