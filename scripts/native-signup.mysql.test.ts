@@ -67,7 +67,7 @@ const store = await import("../apps/web/src/signup/native-signup-intent-store");
 const { getMembershipSqlClient } = await import("../apps/web/src/subscriptions/database");
 const { intentStoreReady, signupIdentityHmac } =
   await import("../apps/web/src/signup/native-signup-runtime");
-const { mysqlSignupRouteReaders, resolveSignupRoute } =
+const { mysqlSignupRouteReaders, resolvePaidSignupRoute, resolveSignupRoute } =
   await import("../apps/web/src/signup/signup-route");
 const {
   signupCheckoutIdentifier,
@@ -326,16 +326,32 @@ void test("readiness: the reviewed probe says ready once 0002 is applied, and no
   }
 });
 
-void test("routing reads run on the writer's guarded pool: every slice 1 statement is reviewed", async () => {
+void test("routing reads run on the writer's guarded pool: every slice 1 statement is reviewed, and Rails is never called", async () => {
   const previous = { ...process.env };
+  // Sol r2 (pay, unverified): Rails unreachable. Any network call fails the
+  // read loudly and is counted; the start and paid routes must make none.
+  const realFetch = globalThis.fetch;
+  let networkCalls = 0;
+  globalThis.fetch = async () => {
+    networkCalls += 1;
+    throw new Error("Rails is unreachable in this test");
+  };
   process.env["EGGHEAD_NATIVE_SIGNUP_ENABLED"] = "1";
   process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] =
     "synthetic-suppression-key-not-a-real-secret";
   process.env["EGGHEAD_LEGACY_IDENTITY_HMAC_KEY"] = "a1".repeat(32);
   try {
     const readers = mysqlSignupRouteReaders(getMembershipSqlClient());
-    const route = (email: string) =>
-      resolveSignupRoute({ emailNormalized: email, now: Date.now() }, readers);
+    // Fulfilment's paid route (ungated) must agree with the start's route.
+    const route = async (email: string) => {
+      const start = await resolveSignupRoute({ emailNormalized: email, now: Date.now() }, readers);
+      const paid = await resolvePaidSignupRoute(
+        { emailNormalized: email, now: Date.now() },
+        readers,
+      );
+      assert.deepEqual(paid, start);
+      return start;
+    };
     // No completed index load: the index is unavailable, so Rails.
     assert.deepEqual(await route("fresh@example.invalid"), {
       kind: "rails",
@@ -371,7 +387,19 @@ void test("routing reads run on the writer's guarded pool: every slice 1 stateme
       await signupIdentityHmac(erased),
     ]);
     assert.deepEqual(await route(erased), { kind: "rails", reason: "suppressed" });
+    // With the flag off the paid route still reads fresh: a paid session finishes.
+    Reflect.deleteProperty(process.env, "EGGHEAD_NATIVE_SIGNUP_ENABLED");
+    assert.deepEqual(
+      await resolvePaidSignupRoute({ emailNormalized: erased, now: Date.now() }, readers),
+      { kind: "rails", reason: "suppressed" },
+    );
+    assert.deepEqual(
+      await resolvePaidSignupRoute({ emailNormalized: linked, now: Date.now() }, readers),
+      { kind: "cb_link", railsUserId: "4242" },
+    );
+    assert.equal(networkCalls, 0);
   } finally {
+    globalThis.fetch = realFetch;
     for (const name of [
       "EGGHEAD_NATIVE_SIGNUP_ENABLED",
       "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY",

@@ -58,8 +58,10 @@ const { signupGuestCustomerMetadata, hostedSignupCheckout } =
   await import("../packages/core/src/membership-offer");
 const { proSeatCents, PRO_PRODUCT } = await import("../apps/web/src/subscriptions/public-offer");
 const { parseRailsUserId } = await import("../apps/web/src/signup/legacy-identity-index");
-const { handleCheckoutSessionCompleted } =
+const { checkoutAnnouncer, handleCheckoutSessionCompleted } =
   await import("../apps/web/src/inngest/stripe-subscription");
+const { welcomeAnnouncedSignup } = await import("../apps/web/src/signup/native-signup-welcome");
+const { hasCheckoutReceipt } = await import("../apps/web/src/subscriptions/checkout-receipts");
 type SignupRouteReaders = import("../apps/web/src/signup/signup-route").SignupRouteReaders;
 type LegacyIdentityHit = import("../apps/web/src/signup/legacy-identity-index").LegacyIdentityHit;
 
@@ -410,6 +412,65 @@ void test("p6 (Sol r2 pay): an account that appears after the route read is atta
   assert.equal((await state(member))?.["state"], "parked");
 });
 
+// Sol r2 (pay, unverified): the production membership reads, against real
+// competing writes committed on another connection after the pre-check.
+const competingBilling = {
+  "an imported Rails grant": async (userId: string) => {
+    await pool.query(
+      "INSERT INTO egghead_Entitlement (id, entitlementType, userId, sourceType, sourceId, metadata) VALUES (?, 'egghead_all_access_subscription', ?, 'rails_account_subscription', ?, JSON_OBJECT('status', 'active'))",
+      [`${RUN}-ent-${userId}`, userId, `${RUN}-rails-sub-${userId}`],
+    );
+  },
+  "a Stripe subscription": async (userId: string) => {
+    const mc = `${RUN}-mc-${userId}`;
+    const ms = `${RUN}-ms-${userId}`;
+    await pool.query(
+      "INSERT INTO egghead_MerchantCustomer (id, userId, merchantAccountId, identifier, status) VALUES (?, ?, 'it-preview', ?, 1)",
+      [mc, userId, `cus_${RUN}_competing_${sequence}`],
+    );
+    await pool.query(
+      "INSERT INTO egghead_MerchantSubscription (id, merchantAccountId, merchantCustomerId, merchantProductId, identifier, status) VALUES (?, 'it-preview', ?, 'it-product', ?, 1)",
+      [ms, mc, `sub_${RUN}_competing_${sequence}`],
+    );
+    await pool.query(
+      "INSERT INTO egghead_Subscription (id, productId, merchantSubscriptionId, status) VALUES (?, 'egghead-pro', ?, 'active')",
+      [`${RUN}-s-${userId}`, ms],
+    );
+  },
+} as const;
+
+void test("the under-lock re-check runs the production reads and sees billing committed after the pre-check", async () => {
+  const live = fulfilment.runtimeNativeFulfillmentDeps().existingUserHasMembership;
+  await mapInOrder(Object.entries(competingBilling), async ([label, write]) => {
+    const buyer = await guest(`fresh-read-${label.length}`);
+    const userId = `${RUN}-fresh-read-${sequence}`;
+    await pool.query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [userId, buyer.email]);
+    const seen: boolean[] = [];
+    const d = {
+      ...deps(),
+      existingUserHasMembership: async (id: string) => {
+        const has = await live(id);
+        seen.push(has);
+        // Between the pre-check and the lock, another writer commits billing.
+        if (seen.length === 1) await write(id);
+        return has;
+      },
+    };
+    await rejectsWith(fulfil(buyer, d), "signup-park-existing-billing");
+    assert.deepEqual(seen, [false, true], label);
+    assert.equal((await state(buyer))?.["state"], "parked", label);
+    assert.equal(
+      (
+        await rows("SELECT id FROM egghead_MerchantCustomer WHERE identifier = ?", [
+          buyer.customerId,
+        ])
+      ).length,
+      0,
+      label,
+    );
+  });
+});
+
 void test("rollback mid-transaction: an offer failure after the user insert leaves nothing behind", async () => {
   const buyer = await guest("rollback");
   await rejectsWith(
@@ -582,36 +643,46 @@ const { getSubscriptionStore } = await import("../apps/web/src/subscriptions/sto
  * reconcile. Only the announcement is recorded: its receipt claim has its own
  * tests. Returns the outcome, the hold reasons and the announcements.
  */
-async function deliver(buyer: Guest, session: unknown = expanded(buyer)) {
+type Wiring = {
+  readonly run: (name: string, work: () => Promise<unknown>) => Promise<unknown>;
+  readonly announce: ReturnType<typeof checkoutAnnouncer>;
+};
+async function deliver(buyer: Guest, session: unknown = expanded(buyer), wiring?: Wiring) {
   const event = checkoutEvent(buyer);
   const held: string[] = [];
-  const outcome = await handleCheckoutSessionCompleted(event, async (_name, work) => work(), {
-    writesAllowed: () => true,
-    reportFailure: async (_event, reason) => {
-      held.push(reason);
+  const outcome = await handleCheckoutSessionCompleted(
+    event,
+    wiring?.run ?? (async (_name, work) => work()),
+    {
+      writesAllowed: () => true,
+      reportFailure: async (_event, reason) => {
+        held.push(reason);
+      },
+      routeEvent: async () =>
+        ({
+          stamp: {
+            eventId: event.id,
+            owner: "cb",
+            basis: "customer_timeline",
+            markerGeneration: 1,
+            decidedAt: 1,
+          },
+          eventCreated: 700,
+          stripeCustomerId: buyer.customerId,
+        }) as const,
+      loadSnapshot: async () => snapshot(buyer),
+      createRows: (signedSession, observed) =>
+        fulfilment.fulfillNativeSignupCheckout(signedSession, observed, session, deps()),
+      announce:
+        wiring?.announce ??
+        (async (sessionId) => {
+          const first = !announced.has(sessionId);
+          announced.add(sessionId);
+          return first ? "announced" : "already-announced";
+        }),
+      reconcile: (current, ownership) => getSubscriptionStore().reconcile(current, ownership),
     },
-    routeEvent: async () =>
-      ({
-        stamp: {
-          eventId: event.id,
-          owner: "cb",
-          basis: "customer_timeline",
-          markerGeneration: 1,
-          decidedAt: 1,
-        },
-        eventCreated: 700,
-        stripeCustomerId: buyer.customerId,
-      }) as const,
-    loadSnapshot: async () => snapshot(buyer),
-    createRows: (signedSession, observed) =>
-      fulfilment.fulfillNativeSignupCheckout(signedSession, observed, session, deps()),
-    announce: async (sessionId) => {
-      const first = !announced.has(sessionId);
-      announced.add(sessionId);
-      return first ? "announced" : "already-announced";
-    },
-    reconcile: (current, ownership) => getSubscriptionStore().reconcile(current, ownership),
-  });
+  );
   return { outcome, held };
 }
 const announced = new Set<string>();
@@ -662,4 +733,65 @@ void test("worker path (Sol r1 pay): every paid native session ends in access or
   assert.deepEqual(failed.held, ["checkout-buyer-unverified"]);
   assert.equal(announced.has(tampered.sessionId), false);
   assert.equal((await usersFor(tampered.email)).length, 0);
+});
+
+/** Inngest within one run: a finished step returns its recorded result on retry. */
+function memoisedSteps() {
+  const done = new Map<string, unknown>();
+  const announcements: string[] = [];
+  return {
+    announcements,
+    steps: {
+      run: async (name: string, work: () => Promise<unknown>) => {
+        if (done.has(name)) return done.get(name);
+        const result = await work();
+        done.set(name, result);
+        return result;
+      },
+      sendAnnouncement: async ({ sessionId }: { sessionId: string }) => {
+        if (done.has("announce new subscription")) return;
+        announcements.push(sessionId);
+        done.set("announce new subscription", true);
+      },
+    },
+  };
+}
+
+void test("worker (Sol r2 pay, unverified): delivery interrupted after the announcement receipt still sends the welcome on retry, once", async () => {
+  const buyer = await guest("welcome-retry");
+  const sends: string[] = [];
+  let failNext = true;
+  const flakyWelcome: typeof welcomeAnnouncedSignup = (delivered, step) =>
+    welcomeAnnouncedSignup(delivered, step, async (userId) => {
+      sends.push(userId);
+      if (failNext) {
+        failNext = false;
+        throw new Error("Postmark timed out");
+      }
+      return "sent";
+    });
+  const attempt = (run: ReturnType<typeof memoisedSteps>, runId: string) =>
+    deliver(buyer, expanded(buyer), {
+      run: run.steps.run,
+      announce: checkoutAnnouncer(run.steps, runId, flakyWelcome),
+    });
+  const run = memoisedSteps();
+  // Attempt 1: rows, reconcile and the announcement receipt commit, then the welcome step fails.
+  await assert.rejects(attempt(run, `run-${buyer.sessionId}`), /Postmark/);
+  assert.equal(await hasCheckoutReceipt("announcement", buyer.sessionId), true);
+  // Attempt 2 (Inngest's retry of the same run): only the welcome runs again.
+  const retried = await attempt(run, `run-${buyer.sessionId}`);
+  assert.deepEqual(retried.held, []);
+  assert.ok("subscriptionId" in retried.outcome);
+  const [user] = await usersFor(buyer.email);
+  const userId = String(user?.["id"]);
+  assert.deepEqual(sends, [userId, userId]);
+  assert.deepEqual(run.announcements, [buyer.sessionId]);
+  // A later run for the same session (a replayed webhook) announces and welcomes nothing.
+  const later = memoisedSteps();
+  const replay = await attempt(later, `run-later-${buyer.sessionId}`);
+  assert.deepEqual(replay.held, []);
+  assert.deepEqual(sends, [userId, userId]);
+  assert.deepEqual(later.announcements, []);
+  assert.equal((await usersFor(buyer.email)).length, 1);
 });

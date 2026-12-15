@@ -326,6 +326,73 @@ export const stripeSubscriptionCheckoutSessionComplete = inngest.createFunction(
   async ({ event, step, runId }) => runCheckoutCreation(event.data.stripeEvent, step, runId),
 );
 
+/** The Inngest steps the announcement uses. Within one run a retry replays the
+ * finished steps and re-runs only the one that failed.
+ */
+export type CheckoutAnnounceSteps = {
+  readonly run: StepRun;
+  /** The "announce new subscription" event step, deduplicated per session. */
+  readonly sendAnnouncement: (announcement: {
+    readonly sessionId: string;
+    readonly subscriptionId: string;
+    readonly userId: string;
+  }) => Promise<unknown>;
+};
+
+const announceClaim = z.union([z.boolean(), z.literal("missing-seat")]);
+const welcomeOutcome = z.enum(["sent", "skipped"]);
+
+/**
+ * Announce a verified checkout once per session, then, for a native signup,
+ * send its welcome as its own step. The announcement receipt is recorded
+ * before the welcome, so a run interrupted after the receipt retries only
+ * the welcome, and a later run for the same session announces nothing.
+ */
+export function checkoutAnnouncer(
+  steps: CheckoutAnnounceSteps,
+  runId: string,
+  welcome: typeof welcomeAnnouncedSignup = welcomeAnnouncedSignup,
+): CheckoutCompletedDeps["announce"] {
+  return async (sessionId, rows, stripeSubscriptionId) => {
+    const first = announceClaim.parse(
+      await steps.run("claim checkout announcement", async () => {
+        // A replay after cancellation or a later seat change is not a new sale.
+        if (await hasCheckoutReceipt("announcement", sessionId)) return false;
+        if (!(await hasCheckoutSeat(rows.userId, rows.subscriptionId, stripeSubscriptionId)))
+          return "missing-seat" as const;
+        const claim = await claimCheckoutReceipt(
+          "activation",
+          sessionId,
+          checkoutReceiptId("activation", runId),
+        );
+        // A different run still holds the claim. Retry this step at expiry
+        // so it checks both the sent receipt and the buyer's current seat.
+        if (typeof claim === "object")
+          throw new RetryAfterError("Checkout announcement pending", new Date(claim.retryAt));
+        if (!claim) return false;
+        reportSubscriptionReceipt("checkout-seat-verified", {
+          reference: checkoutSupportReference(sessionId),
+        });
+        return true;
+      }),
+    );
+    if (first === "missing-seat") return first;
+    if (!first) return "already-announced";
+    await steps.sendAnnouncement({
+      sessionId,
+      subscriptionId: rows.subscriptionId,
+      userId: rows.userId,
+    });
+    await steps.run("record checkout announcement", () =>
+      claimCheckoutReceipt("announcement", sessionId, "sent"),
+    );
+    // Once per session: a replayed webhook finds the announcement receipt
+    // above and never reaches this step again.
+    await welcome(rows, async (name, work) => welcomeOutcome.parse(await steps.run(name, work)));
+    return "announced";
+  };
+}
+
 export async function runCheckoutCreation(
   stripeEventInput: unknown,
   step: Pick<GetStepTools<typeof inngest>, "run" | "sendEvent" | "waitForEvent">,
@@ -348,43 +415,19 @@ export async function runCheckoutCreation(
         ? fulfillNativeSignupCheckout(session, snapshot, expanded)
         : fulfillMembershipCheckout(session, snapshot, expanded);
     },
-    announce: async (sessionId, rows, stripeSubscriptionId) => {
-      const first = await step.run("claim checkout announcement", async () => {
-        // A replay after cancellation or a later seat change is not a new sale.
-        if (await hasCheckoutReceipt("announcement", sessionId)) return false;
-        if (!(await hasCheckoutSeat(rows.userId, rows.subscriptionId, stripeSubscriptionId)))
-          return "missing-seat" as const;
-        const claim = await claimCheckoutReceipt(
-          "activation",
-          sessionId,
-          checkoutReceiptId("activation", runId),
-        );
-        // A different run still holds the claim. Retry this step at expiry
-        // so it checks both the sent receipt and the buyer's current seat.
-        if (typeof claim === "object")
-          throw new RetryAfterError("Checkout announcement pending", new Date(claim.retryAt));
-        if (!claim) return false;
-        reportSubscriptionReceipt("checkout-seat-verified", {
-          reference: checkoutSupportReference(sessionId),
-        });
-        return true;
-      });
-      if (first === "missing-seat") return first;
-      if (!first) return "already-announced";
-      await step.sendEvent("announce new subscription", {
-        id: membershipTopic(checkoutReceiptId("announcement", sessionId)),
-        name: membershipTopic(NEW_SUBSCRIPTION_CREATED_EVENT),
-        data: { subscriptionId: rows.subscriptionId, checkoutSessionId: sessionId },
-        user: { id: rows.userId },
-      });
-      await step.run("record checkout announcement", () =>
-        claimCheckoutReceipt("announcement", sessionId, "sent"),
-      );
-      // Once per session: a replayed webhook finds the announcement receipt
-      // above and never reaches this step again.
-      await welcomeAnnouncedSignup(rows, (name, work) => step.run(name, work));
-      return "announced";
-    },
+    announce: checkoutAnnouncer(
+      {
+        run: (name, work) => step.run(name, work),
+        sendAnnouncement: ({ sessionId, subscriptionId, userId }) =>
+          step.sendEvent("announce new subscription", {
+            id: membershipTopic(checkoutReceiptId("announcement", sessionId)),
+            name: membershipTopic(NEW_SUBSCRIPTION_CREATED_EVENT),
+            data: { subscriptionId, checkoutSessionId: sessionId },
+            user: { id: userId },
+          }),
+      },
+      runId,
+    ),
     loadSnapshot: (stripeSubscriptionId, snapshotEvent) =>
       loadStripeSubscriptionSnapshot(requireProvider(), stripeSubscriptionId, snapshotEvent),
     reconcile: defaultSubscriptionBillingDeps.reconcile,
