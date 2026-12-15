@@ -7,7 +7,13 @@ import {
 	contentResource,
 	contentResourceTag as contentResourceTagTable,
 } from '@/db/schema'
-import { NewPost, PostAction, PostSchema, PostUpdate } from '@/lib/posts'
+import {
+	NewPost,
+	PostAction,
+	PostActionSchema,
+	PostSchema,
+	PostUpdate,
+} from '@/lib/posts'
 import { getServerAuthSession } from '@/server/auth'
 import { subject } from '@casl/ability'
 import { and, eq } from 'drizzle-orm'
@@ -149,7 +155,16 @@ export async function updatePost(
 		throw new Error(`Post with id ${input.id} not found.`)
 	}
 
-	if (!user || !ability.can(action, subject('Content', currentPost))) {
+	// The action arrives from the client. A contributor holds an unconditional
+	// create Content, so an unparsed 'create' would pass for any post; parse it
+	// and require update on this row as well (sec-20261214-041).
+	const parsedAction = PostActionSchema.safeParse(action)
+	if (
+		!user ||
+		!parsedAction.success ||
+		!ability.can(parsedAction.data, subject('Content', currentPost)) ||
+		!ability.can('update', subject('Content', currentPost))
+	) {
 		throw new Error('Unauthorized')
 	}
 
@@ -158,7 +173,7 @@ export async function updatePost(
 	return writePostUpdateToDatabase({
 		currentPost,
 		postUpdate: input,
-		action,
+		action: parsedAction.data,
 		updatedById: user.id,
 	})
 }
