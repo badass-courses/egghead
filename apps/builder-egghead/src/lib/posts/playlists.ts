@@ -20,6 +20,7 @@ import {
 	PositionInputSchema,
 } from './position-input'
 import { getPost } from './read'
+import { requireManagedStructureMoves } from './structure-write-access'
 
 // Simple CourseBuilderError implementation until properly imported
 class CourseBuilderError extends Error {
@@ -286,6 +287,11 @@ export const updateResourcePosition = async ({
 	resourceId: string
 	position: number
 }) => {
+	// Same per-row check as updateResourcePositions (sec-20261214-041).
+	await requireManagedStructureMoves([
+		{ currentParentResourceId, parentResourceId, resourceId },
+	])
+
 	const result = await db
 		.update(contentResourceResource)
 		.set({ position, resourceOfId: parentResourceId })
@@ -364,6 +370,12 @@ export const updateResourcePositions = async (rawInput: unknown) => {
 	}
 
 	const input = PositionInputSchema.parse(rawInput)
+
+	// Both parents are caller-chosen, so the type-level check above is not
+	// enough: every source parent, destination parent and moved row, children
+	// included, must be a stored row this caller can manage. One refusal stops
+	// the whole batch before any write (course-builder #1261, sec-20261214-041).
+	await requireManagedStructureMoves(input)
 
 	const result = await db.transaction(async (trx) => {
 		for (const {
