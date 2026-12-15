@@ -7490,10 +7490,12 @@ void test("legacy index: an already-open loader run's next batch waits on the ap
         parseLegacyIdentityExport(
           [
             { railsUserId: 999, email: "clean@example.invalid", hasLiveRailsSubscription: false },
-            { railsUserId: 777, email: "erase@example.invalid", hasLiveRailsSubscription: false },
+            // Withheld only by the address tombstone: another Rails id, never marked.
+            { railsUserId: 888, email: "erase@example.invalid", hasLiveRailsSubscription: false },
+            // Withheld only by the marker: the erased Rails id, an address never tombstoned.
             {
               railsUserId: 777,
-              email: "old-address@example.invalid",
+              email: "fresh-address@example.invalid",
               hasLiveRailsSubscription: false,
             },
           ]
@@ -7503,10 +7505,11 @@ void test("legacy index: an already-open loader run's next batch waits on the ap
         await indexKey(INDEX_KEY_A),
         key,
       );
-      const first = plan.rows.filter((row) => String(row.railsUserId) === "999");
-      const next = plan.rows.filter((row) => String(row.railsUserId) === "777");
-      assert.equal(first.length, 1);
-      assert.equal(next.length, 2);
+      const rowsOf = (id: string) => plan.rows.filter((row) => String(row.railsUserId) === id);
+      const first = rowsOf("999");
+      const byTombstone = rowsOf("888");
+      const byMarker = rowsOf("777");
+      assert.deepEqual([first.length, byTombstone.length, byMarker.length], [1, 1, 1]);
       const loader = await mysql.createConnection({ uri: f.raw, timezone: "Z" });
       try {
         const writer = legacyIdentityIndexWriter(loader);
@@ -7526,7 +7529,8 @@ void test("legacy index: an already-open loader run's next batch waits on the ap
               : 1 + EXPORT_CAPTURE_SKEW_MS + 1,
         });
         assert.equal((await writer.upsert(first, started)).written, 1);
-        let batch: Promise<{ readonly erased: number; readonly written: number }> | undefined;
+        type Counts = { readonly erased: number; readonly written: number };
+        let batch: Promise<readonly [Counts, Counts]> | undefined;
         let settledDuringApply = false;
         const apply = await f.applyArgs();
         assert.equal(
@@ -7536,7 +7540,11 @@ void test("legacy index: an already-open loader run's next batch waits on the ap
             beforeMutations: async () => {
               // The open run's next batch, on its own connection, must wait for this commit.
               let settled = false;
-              batch = writer.upsert(next, started);
+              // Two batches, one per reason; the first waits on the lock, the second follows it.
+              batch = (async () => {
+                const tombstoned = await writer.upsert(byTombstone, started);
+                return [tombstoned, await writer.upsert(byMarker, started)] as const;
+              })();
               batch
                 .finally(() => {
                   settled = true;
@@ -7551,8 +7559,12 @@ void test("legacy index: an already-open loader run's next batch waits on the ap
         assert.ok(batch);
         assert.equal(settledDuringApply, false);
         if (variant === "withheld") {
-          // After the commit it saw the tombstone and the marker: both 777 rows withheld.
-          assert.deepEqual(await batch, { erased: 2, written: 0 });
+          // After the commit, each batch rechecked its own reason: the address
+          // tombstone withholds 888's row, the marker withholds 777's.
+          assert.deepEqual(await batch, [
+            { erased: 1, written: 0 },
+            { erased: 1, written: 0 },
+          ]);
           assert.deepEqual(
             (await indexRows(f)).map((row) => row.split(":")[0]),
             ["999"],
