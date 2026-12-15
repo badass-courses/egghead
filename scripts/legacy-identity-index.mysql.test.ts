@@ -121,7 +121,7 @@ before(async () => {
   // Four tables and the lock row seed.
   assert.equal(statements.length, 5);
   await mapInOrder(statements, (statement) => db.query(statement));
-  // As the CB erasure pass records it once its key is proven (erasure-cb-cli tests cover that side).
+  // As the CB erasure pass records it once its key is proven (erasure-cb-legacy-index tests cover that side).
   // An old erasure stamp (1 ms): every export captured during the suite postdates it.
   await db.query(
     "UPDATE egghead_LegacyIdentityIndexLock SET suppressionKeyFingerprint = ?, lastErasureAppliedAt = 1, lastErasureRunSha256 = ? WHERE id = 1",
