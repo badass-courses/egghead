@@ -4,6 +4,9 @@
 // matching the pinned export file, and --confirm-target user@host:port/database
 // matching both DATABASE_URL and the connected schema. It records a run marker,
 // upserts in batches, reads back, then marks the run complete. It never deletes.
+// Both modes need EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: every batch withholds,
+// under the loader lock, rows whose address has an unlifted erasure tombstone,
+// and apply reports how many (erasedWithheld).
 // Output is counts, the export file's sha256 and fixed refusal codes only;
 // never an email, a row digest or a Rails id. The file sha is the one allowed
 // digest: it covers the whole file and cannot be reversed to any address.
@@ -21,6 +24,7 @@ import {
 import {
   LegacyIdentityKeyRefused,
   legacyIdentityKey,
+  legacyIdentityKeyFingerprint,
 } from "../apps/web/src/signup/legacy-identity-hmac";
 import {
   LegacyIdentityStoreFailed,
@@ -32,6 +36,8 @@ import {
   LegacyIdentityLoadRefused,
   applyLegacyIdentityLoad,
   exportFileSha256,
+  parseExportManifest,
+  planMarkerRotation,
   parseLegacyIdentityExport,
   planLegacyIdentityLoad,
 } from "../apps/web/src/signup/legacy-identity-load";
@@ -63,6 +69,10 @@ function cliArguments() {
         "expect-sha256": { type: "string" },
         "batch-size": { type: "string", default: "1000" },
         "abandon-run": { type: "string" },
+        "rotate-markers": { type: "boolean", default: false },
+        manifest: { type: "string" },
+        "expect-manifest-sha256": { type: "string" },
+        "max-rails-user-id": { type: "string" },
       },
     }).values;
   } catch {
@@ -128,14 +138,72 @@ async function abandon(values: CliArguments, runId: string) {
   }
 }
 
+/** The previous index key, read under the index key's own rules (format, and
+ * never the suppression key), from EGGHEAD_LEGACY_IDENTITY_HMAC_KEY_PREVIOUS.
+ */
+function previousKey() {
+  return legacyIdentityKey({
+    ...process.env,
+    EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: process.env["EGGHEAD_LEGACY_IDENTITY_HMAC_KEY_PREVIOUS"],
+  });
+}
+
+/** Key rotation, step one: re-digest every erased-Rails-id marker under the new
+ * key before anything is loaded under it. Approved and target-confirmed like
+ * apply. Output is counts only.
+ */
+async function rotate(values: CliArguments) {
+  if (values.file || values.apply || values["dry-run"] || values["abandon-run"] !== undefined)
+    throw new LegacyIdentityLoadRefused("mode_conflict");
+  const raw = values["max-rails-user-id"];
+  if (raw === undefined || !/^[1-9][0-9]{0,8}$/.test(raw))
+    throw new LegacyIdentityLoadRefused("max_rails_user_id_invalid");
+  const next = await legacyIdentityKey(process.env);
+  const previous = await previousKey();
+  const db = await openConfirmedTarget(values);
+  try {
+    const writer = legacyIdentityIndexWriter(db);
+    const previousFingerprint = await legacyIdentityKeyFingerprint(previous);
+    if (previousFingerprint === (await legacyIdentityKeyFingerprint(next)))
+      throw new LegacyIdentityLoadRefused("rotation_same_key");
+    const stored = await writer.markersOf(previousFingerprint);
+    const plan = await planMarkerRotation({
+      previous,
+      next,
+      maxRailsUserId: Number(raw),
+      stored,
+    });
+    const rotated = await writer.rotateMarkers(plan);
+    console.info(JSON.stringify({ mode: "rotate-markers", rotated }));
+  } finally {
+    await db.end();
+  }
+}
+
+/** The pinned manifest's capture time for this export, or a fixed refusal. */
+function manifestCapture(values: CliArguments, exportSha256: string): number {
+  const path = values.manifest;
+  const pin = values["expect-manifest-sha256"];
+  if (path === undefined || pin === undefined)
+    throw new LegacyIdentityLoadRefused("manifest_unpinned");
+  const manifestBytes = readFileSync(path);
+  if (exportFileSha256(manifestBytes) !== pin)
+    throw new LegacyIdentityLoadRefused("manifest_sha_mismatch");
+  return parseExportManifest(manifestBytes, exportSha256);
+}
+
 async function main() {
   const values = cliArguments();
   const abandonRunId = values["abandon-run"];
+  if (values["rotate-markers"]) return rotate(values);
   if (abandonRunId !== undefined) return abandon(values, abandonRunId);
   if (!values.file) throw new LegacyIdentityLoadRefused("file_missing");
   if (values.apply && values["dry-run"]) throw new LegacyIdentityLoadRefused("mode_conflict");
   // Refuse before reading the export: no key, no hashing, no counts.
   const key = await legacyIdentityKey(process.env);
+  // The erasure fence needs the suppression key (the erasure pass's own name for it);
+  // planLegacyIdentityLoad refuses suppression_key_missing before hashing anything.
+  const suppressionKey = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] ?? "";
   const bytes = readFileSync(values.file);
   const sha256 = exportFileSha256(bytes);
   // A pinned digest is checked in either mode; apply requires one.
@@ -143,8 +211,19 @@ async function main() {
     throw new LegacyIdentityLoadRefused("input_sha_mismatch");
   if (values.apply && values["expect-sha256"] === undefined)
     throw new LegacyIdentityLoadRefused("input_sha_unpinned");
-  const plan = await planLegacyIdentityLoad(parseLegacyIdentityExport(bytes.toString("utf8")), key);
-  if (!values.apply) {
+  // Apply needs the export's Lockjaw manifest, pinned like the export itself:
+  // its capture time decides whether the export postdates every erasure.
+  const exportCapturedAt =
+    values.apply || values.manifest !== undefined || values["expect-manifest-sha256"] !== undefined
+      ? manifestCapture(values, sha256)
+      : undefined;
+  const plan = await planLegacyIdentityLoad(
+    parseLegacyIdentityExport(bytes.toString("utf8")),
+    key,
+    suppressionKey,
+  );
+  // Apply always has a capture time here: manifestCapture refused otherwise.
+  if (!values.apply || exportCapturedAt === undefined) {
     console.info(JSON.stringify({ mode: "dry-run", sha256, ...plan.counts, writes: 0 }));
     return;
   }
@@ -154,6 +233,7 @@ async function main() {
       inputSha256: sha256,
       startedAt: Date.now(),
       batchSize: Number(values["batch-size"]),
+      exportCapturedAt,
     });
     console.info(JSON.stringify({ mode: "apply", sha256, ...plan.counts, ...result }));
   } finally {

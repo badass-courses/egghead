@@ -2,9 +2,9 @@
 // The native MySQL proof is legacy-identity-index.mysql.test.ts.
 import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { z } from "zod";
 import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
@@ -16,6 +16,7 @@ import {
   legacyIdentityHmac,
   legacyIdentityKey,
   legacyIdentityKeyFingerprint,
+  legacyRailsIdMarker,
   normalizeLegacyIdentityEmail,
 } from "../apps/web/src/signup/legacy-identity-hmac";
 import {
@@ -33,6 +34,7 @@ import {
   LegacyIdentityLoadFailed,
   LegacyIdentityLoadRefused,
   applyLegacyIdentityLoad,
+  exportFileSha256,
   parseLegacyIdentityExport,
   planLegacyIdentityLoad,
 } from "../apps/web/src/signup/legacy-identity-load";
@@ -188,7 +190,11 @@ void test("key fingerprint: HMAC-SHA256 of the fixed label under the index key, 
   // The label is not an email, so no row digest can equal the fingerprint.
   assert.ok(!LEGACY_IDENTITY_KEY_FINGERPRINT_LABEL.includes("@"));
   // The plan, and every row in it, carries the fingerprint of the key that hashed it.
-  const plan = await planLegacyIdentityLoad(parseLegacyIdentityExport(exportLines()), key);
+  const plan = await planLegacyIdentityLoad(
+    parseLegacyIdentityExport(exportLines()),
+    key,
+    SUPPRESSION_KEY,
+  );
   assert.equal(plan.keyFingerprint, expected);
   assert.ok(plan.rows.length > 0);
   assert.ok(plan.rows.every((row) => row.keyFingerprint === expected));
@@ -241,6 +247,23 @@ const route = async (fake: Fake, emailNormalized = "buyer@example.test") => {
   const result = await on(() => resolveSignupRoute({ emailNormalized, now: NOW }, readers));
   return { result, calls, floors };
 };
+
+void test("erased Rails id marker: HMAC-SHA256 of its own fixed label plus the decimal id, never an email digest", async () => {
+  const key = await legacyIdentityKey(env);
+  const expected = createHmac("sha256", Buffer.from(LEGACY_KEY, "hex"))
+    .update("egghead-legacy-identity-erasure:rails-user-id:777", "utf8")
+    .digest("hex");
+  assert.equal(await legacyRailsIdMarker("777", key), expected);
+  // Not the digest of the bare id, nor of an address made of it, nor the key fingerprint.
+  for (const other of [
+    createHmac("sha256", Buffer.from(LEGACY_KEY, "hex")).update("777", "utf8").digest("hex"),
+    await legacyIdentityHmac("777@example.invalid", key),
+    await legacyIdentityKeyFingerprint(key),
+  ])
+    assert.notEqual(expected, other);
+  for (const invalid of ["0", "0777", "-1", "7.5", "", "777 "])
+    assert.throws(() => legacyRailsIdMarker(invalid, key));
+});
 
 void test("flag: exactly '1' in process.env is on; anything else routes to Rails without reading", async () => {
   // Ordered: process.env is shared, so cases must not overlap.
@@ -457,7 +480,9 @@ async function storeCases(client: SqlQueryClient) {
         inputSha256: "c".repeat(64),
         rowCount: 1,
         startedAt: NOW,
+        exportCapturedAt: Date.now(),
         keyFingerprint: KEY_FINGERPRINT,
+        suppressionKeyFingerprint: KEY_FINGERPRINT,
       }),
       "index_run_start_failed",
     ],
@@ -469,6 +494,9 @@ async function storeCases(client: SqlQueryClient) {
             railsUserId: parseRailsUserId(1),
             hasLiveRailsSubscription: false,
             keyFingerprint: KEY_FINGERPRINT,
+            suppressionKeyFingerprint: KEY_FINGERPRINT,
+            suppressionHmac: LEAK_HMAC,
+            railsIdMarker: LEAK_HMAC,
           },
         ],
         started,
@@ -489,7 +517,11 @@ async function storeCases(client: SqlQueryClient) {
 
 void test("apply: whatever the writer throws, a new fixed value-free error comes out", async () => {
   const key = await legacyIdentityKey(env);
-  const plan = await planLegacyIdentityLoad(parseLegacyIdentityExport(exportLines()), key);
+  const plan = await planLegacyIdentityLoad(
+    parseLegacyIdentityExport(exportLines()),
+    key,
+    SUPPRESSION_KEY,
+  );
   const real = legacyIdentityIndexWriter(broken);
   const started = {
     runId: legacyIdentityRunId("c".repeat(64), NOW),
@@ -499,7 +531,7 @@ void test("apply: whatever the writer throws, a new fixed value-free error comes
   const healthy: typeof real = {
     ...real,
     startRun: async () => started,
-    upsert: async () => undefined,
+    upsert: async (rows) => ({ written: rows.length, erased: 0 }),
     countRun: async () => plan.rows.length,
     completeRun: async () => undefined,
   };
@@ -527,6 +559,7 @@ void test("apply: whatever the writer throws, a new fixed value-free error comes
       applyLegacyIdentityLoad(writer, plan, {
         inputSha256: "c".repeat(64),
         startedAt: NOW,
+        exportCapturedAt: Date.now(),
         batchSize: 2,
       }),
       (error) => assertValueFree(error, LegacyIdentityLoadFailed, code),
@@ -538,6 +571,7 @@ void test("apply: whatever the writer throws, a new fixed value-free error comes
       await applyLegacyIdentityLoad(healthy, plan, {
         inputSha256: "c".repeat(64),
         startedAt: NOW,
+        exportCapturedAt: Date.now(),
         batchSize: 2,
       })
     ).stamped,
@@ -699,7 +733,11 @@ void test("loader target is built from the exact connection options it connects 
 
 void test("loader plan: counts, duplicate fold, ambiguity kept and malformed lines refused by number", async () => {
   const key = await legacyIdentityKey(env);
-  const plan = await planLegacyIdentityLoad(parseLegacyIdentityExport(exportLines()), key);
+  const plan = await planLegacyIdentityLoad(
+    parseLegacyIdentityExport(exportLines()),
+    key,
+    SUPPRESSION_KEY,
+  );
   assert.deepEqual(plan.counts, EXPECTED_COUNTS);
   const ambiguousHmac = await legacyIdentityHmac(PEOPLE.ambiguous, key);
   assert.deepEqual(
@@ -731,10 +769,12 @@ void test("loader CLI: dry-run prints counts only; refuses a missing key, a bad 
     const plan = await planLegacyIdentityLoad(
       parseLegacyIdentityExport(exportLines()),
       await legacyIdentityKey(env),
+      SUPPRESSION_KEY,
     );
     const forbidden = forbiddenLogText(plan.rows.map((row) => row.emailHmac));
     const base = {
       EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: LEGACY_KEY,
+      EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: SUPPRESSION_KEY,
       DATABASE_URL: "deliberately-invalid",
     };
 
@@ -747,6 +787,22 @@ void test("loader CLI: dry-run prints counts only; refuses a missing key, a bad 
     assert.deepEqual(summary, { mode: "dry-run", ...EXPECTED_COUNTS, writes: 0 });
 
     const digest = plan.rows[0]?.emailHmac ?? "";
+    const manifest = join(dirname(file), "export.manifest.json");
+    writeFileSync(
+      manifest,
+      JSON.stringify({
+        version: 1,
+        exportSha256: sha256,
+        capturedAt: new Date(NOW).toISOString(),
+        capturedBy: "Lockjaw",
+      }),
+    );
+    const manifestArgs = [
+      "--manifest",
+      manifest,
+      "--expect-manifest-sha256",
+      exportFileSha256(readFileSync(manifest)),
+    ];
     const refusals: [readonly string[], Record<string, string>, RegExp][] = [
       [["--file", file], { DATABASE_URL: "deliberately-invalid" }, /key_missing_or_malformed/],
       [
@@ -759,11 +815,32 @@ void test("loader CLI: dry-run prints counts only; refuses a missing key, a bad 
         { ...base, EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: LEGACY_KEY },
         /key_missing_or_malformed/,
       ],
+      // The erasure fence needs the pass's suppression key; the Rails-only name is not it.
+      [
+        ["--file", file],
+        { EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: LEGACY_KEY, DATABASE_URL: "deliberately-invalid" },
+        /suppression_key_missing/,
+      ],
+      [
+        ["--file", file],
+        {
+          EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: LEGACY_KEY,
+          ERASURE_SUPPRESSION_HMAC_KEY: SUPPRESSION_KEY,
+          DATABASE_URL: "deliberately-invalid",
+        },
+        /suppression_key_missing/,
+      ],
       [["--file", file, "--expect-sha256", "0".repeat(64)], base, /input_sha_mismatch/],
       [["--file", file, "--apply"], base, /input_sha_unpinned/],
       // The retired --run-id cannot carry a digest into the table or stdout.
       [["--file", file, "--run-id", digest], base, /arguments_invalid/],
-      [["--file", file, "--apply", "--expect-sha256", sha256], base, /approval_missing/],
+      // Apply needs the export's pinned Lockjaw manifest before anything else.
+      [["--file", file, "--apply", "--expect-sha256", sha256], base, /manifest_unpinned/],
+      [
+        ["--file", file, "--apply", "--expect-sha256", sha256, ...manifestArgs],
+        base,
+        /approval_missing/,
+      ],
       // Abandoning a run is approved, target-confirmed work, with a valid run id only.
       [["--abandon-run", digest], base, /run_id_invalid/],
       [["--abandon-run", legacyIdentityRunId(sha256, NOW)], base, /approval_missing/],

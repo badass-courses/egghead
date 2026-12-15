@@ -9,6 +9,18 @@ import { rediscoveryFindings } from "./erasure-cb-rediscovery";
 import { preAxiomCoverageBlockers } from "./erasure-cb-preaxiom";
 import { verifySentinelGuard } from "./erasure-cb-guard";
 import { readbackSchema, anchorsOnly, finishReadback } from "./erasure-cb-readback";
+import {
+  legacyIndexMarkers,
+  legacyIndexSubject,
+  type LegacyIndexSubject,
+} from "./erasure-cb-legacy-index";
+import {
+  legacyIndexAccess,
+  legacyIndexMarkersPresent,
+  legacyIndexRemaining,
+  recordLegacyIndexErasure,
+  recordLegacyIndexSuppressionKey,
+} from "./erasure-cb-legacy-index-db";
 import { parseArgs } from "node:util";
 import {
   creationExceptionsSchema,
@@ -421,6 +433,8 @@ export type CliDependencies = {
   http?: typeof fetch;
   wait?: (ms: number) => Promise<void>;
   beforeTransaction?: (candidate: Candidate, db: Db) => Promise<void>;
+  /** Test seam: runs after custody, before the key record's locked transaction. */
+  beforeRecordKey?: (db: Db) => Promise<void>;
   beforeMutations?: (candidate: Candidate, db: Db) => Promise<void>;
   emit?: (value: unknown) => void;
   monotonicNow?: () => number;
@@ -430,7 +444,7 @@ export type CliDependencies = {
   repoDir?: string;
   readBudgetMs?: number;
   beforeRead?: (
-    phase: "initial" | "preflight" | "held-readback" | "deleted-readback",
+    phase: "initial" | "preflight" | "held-readback" | "deleted-readback" | "index-readback",
     id: string,
     db: Db,
   ) => Promise<void>;
@@ -468,8 +482,18 @@ export async function runCli(
       "max-lock-round-trips": { type: "string" },
       "creation-exceptions": { type: "string" },
       "creation-exceptions-sha": { type: "string" },
+      "record-index-suppression-key": { type: "boolean", default: false },
     },
   }).values;
+  // The no-delete key record writes one lock row field; it proves the key the
+  // way apply does (fresh Rails evidence sealed under it) and takes no other mode.
+  const recordKey = args["record-index-suppression-key"];
+  if (recordKey && (args.apply || args["readback-only"] !== undefined))
+    refuse("RECORD_KEY_MODE_CONFLICT");
+  if (recordKey && (args["rails-evidence"] === undefined || args["rails-sha"] === undefined))
+    refuse("RAILS_EVIDENCE_PIN_REQUIRED");
+  if (recordKey && env["EGGHEAD_ERASURE_OPERATOR"] !== "Lockjaw")
+    refuse("LOCKJAW_OPERATOR_REQUIRED");
   if (args.apply && env["EGGHEAD_ERASURE_OPERATOR"] !== "Lockjaw")
     refuse("LOCKJAW_OPERATOR_REQUIRED");
   if (args.apply && args["readback-only"]) refuse("READBACK_ONLY_NOT_APPLY");
@@ -502,7 +526,7 @@ export async function runCli(
     "SOURCE_PROOF_PIN_REQUIRED",
   );
   const sourceProof = sourceProofSchema.parse(JSON.parse(sourceBytes));
-  checkSource(sourceProof, raw, key, args.apply, now);
+  checkSource(sourceProof, raw, key, args.apply || recordKey, now);
   const source = sourceFingerprint(raw, key, sourceProof.branch);
   const pinnedBytes = args.apply
     ? await pinnedFile(args.receipt, args["receipt-sha"], "RECEIPT_SHA_MISMATCH")
@@ -568,7 +592,8 @@ export async function runCli(
     refuse("ERASURE_AUTHORITY_CHANGED");
   if (railsFile) {
     const age = now - Date.parse(railsFile.capturedAt);
-    if (age < 0 || age > (args.apply ? 15 * 60000 : 86400000)) refuse("RAILS_EVIDENCE_EXPIRED");
+    if (age < 0 || age > (args.apply || recordKey ? 15 * 60000 : 86400000))
+      refuse("RAILS_EVIDENCE_EXPIRED");
   }
   const references = new Map<string, Set<string>>();
   for (const row of railsFile?.facts ?? [])
@@ -601,16 +626,11 @@ export async function runCli(
   )
     refuse("SEALED_CREATION_EXCEPTION_CHANGED");
   const openConnection = deps.connect ?? connect;
-  let db = await openConnection(
-    raw,
-    args.apply && !args["readback-only"] ? "read-write" : "read-only",
-  );
+  const writeMode = (args.apply && !args["readback-only"]) || recordKey;
+  let db = await openConnection(raw, writeMode ? "read-write" : "read-only");
   const reconnect = async () => {
     db.destroy();
-    db = await openConnection(
-      raw,
-      args.apply && !args["readback-only"] ? "read-write" : "read-only",
-    );
+    db = await openConnection(raw, writeMode ? "read-write" : "read-only");
   };
   const faults: BillingFault[] = [];
   let faultFd: number | undefined;
@@ -639,6 +659,24 @@ export async function runCli(
   };
   try {
     const columns = await inventory(db);
+    // Index key custody before any read: refuses with a fixed code, never skips.
+    const legacyIndex = await legacyIndexAccess(db, columns, env, key);
+    if (recordKey) {
+      // railsBytes is pinned and opened under the key above: that is the proof.
+      if (deps.beforeRecordKey) await deps.beforeRecordKey(db);
+      const recorded = await recordLegacyIndexSuppressionKey(
+        db,
+        legacyIndex,
+        sha(railsBytes ?? refuse("RAILS_EVIDENCE_PIN_REQUIRED")),
+      );
+      await writeFile(
+        out,
+        JSON.stringify({ event: "index_suppression_key_recorded", recorded }) + "\n",
+        { flag: "wx", mode: 0o600 },
+      );
+      emit({ event: "index_suppression_key_recorded", recorded });
+      return 0;
+    }
     const ignoredTableNames = await ignoredTables(db);
     const unindexedLookups = await lookupIndexes(db, columns);
     const dependencies = await foreignKeys(db);
@@ -661,6 +699,7 @@ export async function runCli(
       return await finishReadback({
         plan: saved,
         key,
+        legacyIndex,
         source,
         schema,
         getDb: () => db,
@@ -771,7 +810,15 @@ export async function runCli(
     ) => {
       const deadlineAt = performance.now() + readBudget;
       await deps.beforeRead?.(phase, id, db);
-      return targeted({ db, columns, id, match, discovery, deadlineAt });
+      return targeted({
+        db,
+        columns,
+        id,
+        match,
+        discovery,
+        deadlineAt,
+        legacyIndex: { access: legacyIndex, rail: rails.get(match.hmac) },
+      });
     };
     const anchors = async (id: string, hmac: string): Promise<Snapshot> => ({
       egghead_User: await queryRows(db, "SELECT * FROM egghead_User WHERE id=? LIMIT 1", [id]),
@@ -806,6 +853,7 @@ export async function runCli(
           match,
           discovery,
           deadlineAt,
+          legacyIndex: { access: legacyIndex, rail: rails.get(match.hmac) },
           onLocks: (cost) => {
             lockedRows += cost.rows;
             lockingRoundTrips += cost.roundTrips;
@@ -903,6 +951,7 @@ export async function runCli(
           findings,
           reviewedBlockerExceptions,
           payloadMatches: discovery.hits.filter((hit) => hit.hmac === match.hmac),
+          legacyIndex,
         }),
       );
     });
@@ -1032,6 +1081,7 @@ export async function runCli(
       reviewedCreationSubjects: exceptions?.subjects.length ?? 0,
       reviewedBlockerExceptions: reviewedBlockerExceptions.length,
       ignoredTables: ignoredTableNames,
+      legacyIdentityIndex: legacyIndex.kind,
       retainedWriterPolicies: Object.fromEntries(retainedWriterPolicies),
       stripeMs,
       discoveryMs: scannedMs,
@@ -1215,6 +1265,7 @@ export async function runCli(
           match,
           discovery,
           deadlineAt,
+          legacyIndex: { access: legacyIndex, rail: rails.get(match.hmac) },
           onLocks: (cost) => {
             count += cost.roundTrips;
             if (count > maxLockRoundTrips) refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
@@ -1285,6 +1336,7 @@ export async function runCli(
     );
     const readbackPending = new Set<string>(),
       retrySubjects = new Set<string>();
+    const indexSubjects = new Map<string, LegacyIndexSubject>();
     try {
       let sentinelInserts = 0;
       await sequence(deletePlan.candidates, async (candidate) => {
@@ -1315,6 +1367,7 @@ export async function runCli(
             discovery,
             lock: true,
             deadlineAt: start + 10000,
+            legacyIndex: { access: legacyIndex, rail: rails.get(match.hmac) },
             onLocks: (cost) => {
               transactionLockRoundTrips += cost.roundTrips;
               if (transactionLockRoundTrips > maxLockRoundTrips)
@@ -1332,7 +1385,17 @@ export async function runCli(
             findings,
             reviewedBlockerExceptions,
             payloadMatches: discovery.hits,
+            legacyIndex,
           });
+          // Kept for the zero-row readback: the user row is gone after commit.
+          indexSubjects.set(
+            candidate.id,
+            await legacyIndexSubject(legacyIndex, {
+              user: (fresh["egghead_User"] ?? []).find((row) => row["id"] === candidate.id),
+              rawEmails: match.rawEmails,
+              rail: rails.get(match.hmac),
+            }),
+          );
           const observed = current.candidates.find((c) => c.id === candidate.id);
           if (
             !observed ||
@@ -1355,6 +1418,14 @@ export async function runCli(
             await mutateBatch(db, columns, batch, start + 15000);
           });
           await sequence(batches, (batch) => verifyBatch(db, columns, batch, start + 18000));
+          // The erasure stamp and erased Rails ids, under the loader lock the fence holds.
+          await recordLegacyIndexErasure(
+            db,
+            legacyIndex,
+            observed.legacyIndexMarkers ?? [],
+            sha(pinnedBytes),
+            start + 18000,
+          );
           if (monotonicNow() - start > 18000) refuse("TRANSACTION_READBACK_BUDGET_EXCEEDED");
           state = "commit-requested";
           const commitTimeout = deadlineTimeout(
@@ -1464,6 +1535,16 @@ export async function runCli(
           await sequence(changeBatches(candidate.changes), (batch) =>
             verifyBatch(db, columns, batch, deadlineAt),
           );
+          const indexSubject = indexSubjects.get(candidate.id);
+          if (!indexSubject) refuse("LEGACY_INDEX_SUBJECT_MISSING");
+          if ((await legacyIndexRemaining(db, legacyIndex, indexSubject, deadlineAt)) !== 0)
+            refuse("LEGACY_INDEX_READBACK_FAILED");
+          const markers = await legacyIndexMarkers(legacyIndex, indexSubject);
+          if (
+            (await legacyIndexMarkersPresent(db, legacyIndex, markers, deadlineAt)) !==
+            markers.length
+          )
+            refuse("LEGACY_INDEX_MARKER_READBACK_FAILED");
         } catch (error) {
           if (!isReadBudgetError(error)) throw error;
           readbackPending.add(candidate.id);
@@ -1571,8 +1652,15 @@ export async function runCli(
           schema,
           receiptSha: sha(pinnedBytes),
           sentinelGuardLive,
+          // The index key generation the sealed HMACs and markers were made under.
+          legacyIndexFingerprint: legacyIndex.kind === "keyed" ? legacyIndex.fingerprint : null,
           supportFaults: faults,
-          deleted: deletePlan.candidates.map(({ id, hmac, changes }) => ({ id, hmac, changes })),
+          deleted: deletePlan.candidates.map(({ id, hmac, changes }) => ({
+            id,
+            hmac,
+            changes,
+            legacyIndex: indexSubjects.get(id) ?? refuse("LEGACY_INDEX_SUBJECT_MISSING"),
+          })),
           held: [...targetById]
             .filter(([id]) => !deleteIds.has(id))
             .map(([id, before]) => {
