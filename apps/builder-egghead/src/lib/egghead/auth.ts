@@ -68,7 +68,6 @@ export async function getEggheadUserProfile(userId: string) {
 				event: 'egghead_profile_fetch_failed',
 				userId,
 				status: res.status,
-				statusText: res.statusText,
 			}),
 		)
 		throw new EggheadApiError(res.statusText, res.status)
@@ -126,17 +125,15 @@ export async function getEggheadUserByEmail(email: string) {
 		},
 	).then(async (res) => {
 		if (!res.ok) {
-			// Status only: the headers can carry cookies, and the URL holds the email.
+			// The status code only: the headers can carry cookies, the URL holds the
+			// email, and the status text is whatever the upstream chose to send.
 			console.error(
 				JSON.stringify({
 					event: 'egghead_user_by_email_failed',
 					status: res.status,
-					statusText: res.statusText,
 				}),
 			)
-			throw new Error(
-				`Failed to get egghead user: ${res.status} ${res.statusText}`,
-			)
+			throw new Error(`Failed to get egghead user: ${res.status}`)
 		}
 		return await res.json()
 	})
