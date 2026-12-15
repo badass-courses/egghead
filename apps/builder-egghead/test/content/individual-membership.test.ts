@@ -622,6 +622,24 @@ it('native signup checkout refuses an off-catalogue or changed price before any 
 	expect(f.createCustomer).not.toHaveBeenCalled()
 	expect(f.open).not.toHaveBeenCalled()
 })
+it('native signup checkout refuses a session Stripe returns for another intent, customer, amount or host', async () => {
+	const f = signupFixture()
+	const other = '22222222-3333-4444-8555-666666666666'
+	for (const patch of [
+		{ client_reference_id: other },
+		{ client_reference_id: null },
+		{ metadata: { ...f.params.metadata, signup_intent_id: other } },
+		{ customer: 'cus_other' },
+		{ amount_total: 1 },
+		{ livemode: false },
+		{ status: 'complete' },
+		{ url: 'https://evil.example.test/pay' },
+	]) {
+		f.open.mockResolvedValueOnce({ ...f.signupSession, ...patch })
+		expect((await f.send(signup, signupLive)).status).toBe(503)
+	}
+	expect(f.open).toHaveBeenCalledTimes(8)
+})
 it('native signup checkout: a new guest customer and one seat, and the same intent and attempt get the same session', async () => {
 	const f = signupFixture()
 	for (let i = 0; i < 2; i++) {
