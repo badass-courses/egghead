@@ -68,9 +68,11 @@ const SRT = "1\n00:00:00,000 --> 00:00:01,000\nhello\n";
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null;
-const triggerEvent = (fn: unknown) => {
+/** Every event a function listens for; a trigger may be one object or an array. */
+const triggerEvents = (fn: unknown): unknown[] => {
   const trigger = isRecord(fn) ? fn.trigger : undefined;
-  return isRecord(trigger) ? trigger.event : undefined;
+  const triggers: unknown[] = Array.isArray(trigger) ? trigger : [trigger];
+  return triggers.flatMap((t) => (isRecord(t) && "event" in t ? [t.event] : []));
 };
 const configId = (fn: unknown) => {
   const config = isRecord(fn) ? fn.config : undefined;
@@ -173,7 +175,14 @@ describe("signed caption route", () => {
 describe("the package caption step is filtered out and replaced", () => {
   it("drops add-srt-mux-asset, and no remaining core function listens for SRT-ready", () => {
     const srtListeners = (fns: readonly unknown[]) =>
-      fns.filter((fn) => triggerEvent(fn) === VIDEO_SRT_READY_EVENT).map(configId);
+      fns.filter((fn) => triggerEvents(fn).includes(VIDEO_SRT_READY_EVENT)).map(configId);
+    // A listener declared inside a trigger array is caught too.
+    expect(
+      srtListeners([
+        { config: { id: "in-array" }, trigger: [{ event: "other/event" }, { event: VIDEO_SRT_READY_EVENT }] },
+        { config: { id: "cron" }, trigger: { cron: "0 * * * *" } },
+      ]),
+    ).toEqual(["in-array"]);
     // If a package bump renames or adds a listener, this fails instead of
     // letting the old unsigned, delete-first step run alongside ours.
     expect(srtListeners(courseBuilderCoreFunctions)).toEqual([...REPLACED_CORE_FUNCTION_IDS]);
@@ -182,7 +191,7 @@ describe("the package caption step is filtered out and replaced", () => {
   });
 
   it("registers the builder's function on SRT-ready in the Inngest config", () => {
-    expect(triggerEvent(captions.muxCaptions)).toBe(VIDEO_SRT_READY_EVENT);
+    expect(triggerEvents(captions.muxCaptions)).toEqual([VIDEO_SRT_READY_EVENT]);
     expect(configId(captions.muxCaptions)).toBe(captions.MUX_CAPTIONS_FUNCTION_ID);
     const config = readFileSync(fileURLToPath(new URL("../../src/inngest/inngest.config.ts", import.meta.url)), "utf8");
     expect(config).toContain("...builderCoreFunctions.map(");
@@ -192,8 +201,17 @@ describe("the package caption step is filtered out and replaced", () => {
 });
 
 /** A fake Mux Video API: one asset, and a scripted status for each new track. */
-function fakeMux(options: { assetStatuses?: string[]; newTrackStatuses: string[]; tracks?: { id: string; type: string; status?: string }[] }) {
+function fakeMux(options: {
+  assetStatuses?: string[];
+  newTrackStatuses: string[];
+  tracks?: { id: string; type: string; status?: string }[];
+  /** Every asset lookup fails (HTTP 500) once a track has been added. */
+  lookupFailsAfterAdd?: boolean;
+  /** Every track delete fails (HTTP 500). */
+  deleteFails?: boolean;
+}) {
   const calls: string[] = [];
+  const redirects: (RequestRedirect | undefined)[] = [];
   const posted: Record<string, unknown>[] = [];
   const assetStatuses = [...(options.assetStatuses ?? ["ready"])];
   const newStatuses = [...options.newTrackStatuses];
@@ -208,7 +226,14 @@ function fakeMux(options: { assetStatuses?: string[]; newTrackStatuses: string[]
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
     const method = init?.method ?? "GET";
     calls.push(`${method} ${url.pathname}`);
+    redirects.push(init?.redirect);
     const path = url.pathname.replace("/video/v1/assets/asset_1", "");
+    if (method === "GET" && path === "" && options.lookupFailsAfterAdd && created > 0) {
+      return json({ error: "unavailable" }, 500);
+    }
+    if (method === "DELETE" && options.deleteFails) {
+      return json({ error: "unavailable" }, 500);
+    }
     if (method === "GET" && path === "") {
       const status = assetStatuses.length > 1 ? assetStatuses.shift() : assetStatuses[0];
       tracks = tracks.map((t) =>
@@ -232,7 +257,7 @@ function fakeMux(options: { assetStatuses?: string[]; newTrackStatuses: string[]
     }
     return json({ error: "unexpected" }, 500);
   });
-  return { calls, posted, fetchFake, tracks: () => tracks };
+  return { calls, redirects, posted, fetchFake, tracks: () => tracks };
 }
 
 const runCaptions = async (videoResourceId = "video_live") => {
@@ -325,6 +350,60 @@ describe("builder caption step: add the signed track, wait for ready, then delet
     expect(result).toEqual({ status: "add-failed", reason: "timeout" });
     expect(steps.filter((s) => s.startsWith("sleep:wait for the captions track"))).toHaveLength(captions.TRACK_WAIT_ATTEMPTS);
     expect(mux.tracks().map((t) => t.id)).toEqual(["video_track", "old_captions"]);
+  });
+
+  it("when every lookup fails after the add: bounded, the new track removed, the old kept, add-failed logged", async () => {
+    const mux = fakeMux({ newTrackStatuses: [], lookupFailsAfterAdd: true });
+    vi.stubGlobal("fetch", mux.fetchFake);
+    const { result, steps } = await runCaptions();
+    expect(result).toEqual({ status: "add-failed", reason: "lookup-failed" });
+    expect(steps.filter((s) => s.startsWith("check the captions track"))).toHaveLength(captions.TRACK_WAIT_ATTEMPTS);
+    expect(mux.calls.filter((c) => c.startsWith("DELETE"))).toEqual(["DELETE /video/v1/assets/asset_1/tracks/new_1"]);
+    expect(mux.tracks().map((t) => t.id)).toEqual(["video_track", "old_captions"]);
+    const failed = logs.map((l) => JSON.parse(l)).filter((l) => isRecord(l) && l.event === "mux.captions.add-failed");
+    expect(failed).toEqual([
+      expect.objectContaining({ assetId: "asset_1", trackId: "new_1", reason: "lookup-failed" }),
+    ]);
+  });
+
+  it("a lookup that fails and then recovers still finishes the replacement", async () => {
+    const mux = fakeMux({ newTrackStatuses: ["ready"] });
+    let failures = 2;
+    const flaky = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
+      if (method === "GET" && mux.posted.length > 0 && failures > 0) {
+        failures -= 1;
+        throw new TypeError("fetch failed");
+      }
+      return mux.fetchFake(input, init);
+    });
+    vi.stubGlobal("fetch", flaky);
+    const { result } = await runCaptions();
+    expect(result).toEqual({ status: "replaced", trackId: "new_1" });
+    expect(mux.tracks().map((t) => t.id)).toEqual(["video_track", "new_1"]);
+  });
+
+  it("if removing the failed track also fails, the run still ends add-failed and logs it", async () => {
+    const mux = fakeMux({ newTrackStatuses: ["errored"], deleteFails: true });
+    vi.stubGlobal("fetch", mux.fetchFake);
+    const { result } = await runCaptions();
+    expect(result).toEqual({ status: "add-failed", reason: "errored" });
+    expect(mux.tracks().map((t) => t.id)).toContain("old_captions");
+    const events = logs.map((l) => JSON.parse(l)).map((l) => (isRecord(l) ? l.event : undefined));
+    expect(events).toContain("mux.captions.add-failed");
+    expect(events).toContain("mux.captions.remove-failed");
+  });
+
+  it("never follows a redirect off the Mux host: every request says redirect: 'error'", async () => {
+    for (const scenario of [
+      fakeMux({ newTrackStatuses: ["preparing", "ready"] }),
+      fakeMux({ newTrackStatuses: ["errored"] }),
+    ]) {
+      vi.stubGlobal("fetch", scenario.fetchFake);
+      await runCaptions();
+      expect(scenario.redirects.length).toBeGreaterThanOrEqual(4);
+      expect(new Set(scenario.redirects)).toEqual(new Set(["error"]));
+    }
   });
 
   it("does nothing to Mux for a video with no asset, and stops on an errored asset", async () => {

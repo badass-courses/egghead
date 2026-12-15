@@ -96,16 +96,31 @@ export const muxCaptions = inngest.createFunction(
 			return { trackId, previousTrackIds }
 		})
 
+		// A failed lookup counts as one more wait, not a step failure: retries
+		// run out without cleanup or a log otherwise. If Mux never answers, the
+		// add fails with reason lookup-failed once the bound is reached.
 		let failure = 'timeout'
 		for (let attempt = 0; attempt < TRACK_WAIT_ATTEMPTS; attempt++) {
 			await step.sleep(`wait for the captions track ${attempt}`, TRACK_WAIT)
 			const status = await step.run(
 				`check the captions track ${attempt}`,
-				async () =>
-					(await getMuxAsset(assetId))?.tracks.find(
-						(track) => track.id === added.trackId,
-					)?.status ?? 'missing',
+				async () => {
+					try {
+						return (
+							(await getMuxAsset(assetId))?.tracks.find(
+								(track) => track.id === added.trackId,
+							)?.status ?? 'missing'
+						)
+					} catch {
+						return 'lookup-failed'
+					}
+				},
 			)
+			if (status === 'lookup-failed') {
+				failure = 'lookup-failed'
+				continue
+			}
+			failure = 'timeout'
 			if (status === 'ready') {
 				await step.run('remove the previous captions tracks', async () => {
 					for (const trackId of added.previousTrackIds) {
@@ -113,12 +128,12 @@ export const muxCaptions = inngest.createFunction(
 							await deleteMuxTrack(assetId, trackId)
 						}
 					}
-				})
-				log('info', 'mux.captions.replaced', {
-					assetId,
-					videoResourceId,
-					trackId: added.trackId,
-					removed: added.previousTrackIds.length,
+					log('info', 'mux.captions.replaced', {
+						assetId,
+						videoResourceId,
+						trackId: added.trackId,
+						removed: added.previousTrackIds.length,
+					})
 				})
 				return { status: 'replaced', trackId: added.trackId }
 			}
@@ -128,17 +143,28 @@ export const muxCaptions = inngest.createFunction(
 			}
 		}
 
-		// The old captions stay. Remove the new track so a retry doesn't stack
-		// broken tracks on the asset.
-		log('error', 'mux.captions.add-failed', {
-			assetId,
-			videoResourceId,
-			trackId: added.trackId,
-			reason: failure,
+		// The old captions stay. Remove the new track, best effort, so a retry
+		// doesn't stack broken tracks on the asset. Logged inside the step so
+		// a replay doesn't log it twice.
+		await step.run('remove the failed captions track', async () => {
+			log('error', 'mux.captions.add-failed', {
+				assetId,
+				videoResourceId,
+				trackId: added.trackId,
+				reason: failure,
+			})
+			try {
+				await deleteMuxTrack(assetId, added.trackId)
+				return 'removed'
+			} catch {
+				log('error', 'mux.captions.remove-failed', {
+					assetId,
+					videoResourceId,
+					trackId: added.trackId,
+				})
+				return 'remove-failed'
+			}
 		})
-		await step.run('remove the failed captions track', () =>
-			deleteMuxTrack(assetId, added.trackId),
-		)
 		return { status: 'add-failed', reason: failure }
 	},
 )

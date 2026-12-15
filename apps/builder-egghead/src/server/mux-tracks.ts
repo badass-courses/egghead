@@ -29,6 +29,10 @@ const headers = () => ({
 	'Content-Type': 'application/json',
 })
 
+// Every request stays on the Mux host: a redirect is an error, never followed
+// to another host with our credentials.
+const REDIRECT = 'error' as const
+
 const failure = (what: string, response: Response) =>
 	new Error(`Mux ${what} failed: HTTP ${response.status}`)
 
@@ -36,7 +40,7 @@ const failure = (what: string, response: Response) =>
 export async function getMuxAsset(assetId: string): Promise<MuxAsset | null> {
 	const response = await fetch(
 		`${MUX_API}/assets/${encodeURIComponent(assetId)}`,
-		{ headers: headers() },
+		{ headers: headers(), redirect: REDIRECT },
 	)
 	if (response.status === 404) return null
 	if (!response.ok) throw failure('asset lookup', response)
@@ -56,6 +60,7 @@ export async function addMuxCaptionsTrack(
 		{
 			method: 'POST',
 			headers: headers(),
+			redirect: REDIRECT,
 			body: JSON.stringify({
 				url,
 				type: 'text',
@@ -80,7 +85,7 @@ export async function deleteMuxTrack(
 ): Promise<void> {
 	const response = await fetch(
 		`${MUX_API}/assets/${encodeURIComponent(assetId)}/tracks/${encodeURIComponent(trackId)}`,
-		{ method: 'DELETE', headers: headers() },
+		{ method: 'DELETE', headers: headers(), redirect: REDIRECT },
 	)
 	if (response.status === 404 || response.ok) return
 	throw failure('delete track', response)
