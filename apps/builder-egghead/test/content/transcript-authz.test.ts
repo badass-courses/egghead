@@ -104,6 +104,18 @@ describe("updateTranscript checks the video and its parent post first (sec-20261
     expectNoWrites();
   });
 
+  it("finds the parent post from storage: naming a post you own doesn't unlock someone else's video", async () => {
+    signIn("alice", "contributor");
+    storedVideo("video_b");
+    const hostile = { ...transcript, postId: "post_a", parentResourceId: "post_a" };
+    await expect(
+      Promise.resolve(Reflect.apply(updateTranscript, undefined, ["video_b", hostile, "post_a"])),
+    ).rejects.toThrow("Unauthorized");
+    expect(mocks.findEdges).toHaveBeenCalledTimes(1);
+    expect(mocks.findRows).toHaveBeenCalledTimes(1);
+    expectNoWrites();
+  });
+
   it("refuses an id that is not a stored videoResource (any resource id used to work)", async () => {
     signIn("alice", "contributor");
     mocks.findRow.mockResolvedValue(undefined);
