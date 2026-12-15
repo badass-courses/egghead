@@ -200,7 +200,11 @@ export type NativeFulfillmentDeps = {
     customerId: string,
     subscriptionId: string,
   ) => Promise<boolean>;
-  /** An existing CB user who already has a membership must not get a second. */
+  /** An existing CB user who already has a membership must not get a second.
+   * Called again inside the transaction once the user row is locked, so it
+   * must read committed data on its own connection, never this transaction's
+   * snapshot.
+   */
   readonly existingUserHasMembership: (userId: string) => Promise<boolean>;
   readonly live: boolean;
   readonly env: Readonly<Record<string, string | undefined>>;
@@ -328,6 +332,12 @@ export async function fulfillNativeSignupCheckout(
         userId = locked.userId;
       } else if (route.kind === "existing_cb_account") {
         if (!existing || existing.id !== known?.id) holdBuyer();
+        // Re-check now that this transaction holds the user row. Signed-in
+        // delivery locks the same row before storing a membership, so one that
+        // got there first has committed and a fresh read sees it. The check
+        // above only spares the lock in the common case.
+        if (await deps.existingUserHasMembership(existing.id))
+          throw new SignupPark("signup-park-existing-billing", "billing");
         userId = existing.id;
       } else {
         // Someone else created this address since the route read: never a second account.

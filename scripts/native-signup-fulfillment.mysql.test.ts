@@ -319,6 +319,31 @@ void test("parks write no user or seat: Rails route, existing member, then a lat
   assert.equal((await state(member))?.["state"], "parked");
 });
 
+void test("a membership that lands after the pre-check parks the buyer once the user row is locked", async () => {
+  const buyer = await guest("late-member");
+  const memberId = `${RUN}-late-${sequence}`;
+  await pool.query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [memberId, buyer.email]);
+  // Before the lock nothing is there; by the in-lock re-check a membership is.
+  const answers = [false, true];
+  const checked: string[] = [];
+  const d = {
+    ...deps(),
+    existingUserHasMembership: async (userId: string) => {
+      checked.push(userId);
+      return answers.shift() ?? true;
+    },
+  };
+  await rejectsWith(fulfil(buyer, d), "signup-park-existing-billing");
+  assert.deepEqual(checked, [memberId, memberId]);
+  assert.equal((await subscriptionsFor(memberId)).length, 0);
+  assert.equal(
+    (await rows("SELECT id FROM egghead_MerchantCustomer WHERE identifier = ?", [buyer.customerId]))
+      .length,
+    0,
+  );
+  assert.equal((await state(buyer))?.["state"], "parked");
+});
+
 void test("rollback mid-transaction: an offer failure after the user insert leaves nothing behind", async () => {
   const buyer = await guest("rollback");
   await rejectsWith(
