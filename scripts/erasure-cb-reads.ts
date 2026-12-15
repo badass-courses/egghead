@@ -522,9 +522,11 @@ export async function targeted(input: {
       await sequence([...userColumns], (column) => read(table, column, [id]));
     },
   );
+  // Locked reads hold the loader's lock first, so no loader batch lands before
+  // commit; with the index decided absent, the fence proves it is still absent.
+  if (input.legacyIndex && lock)
+    await fenceLegacyIndexWriter(db, input.legacyIndex.access, readDeadline);
   if (input.legacyIndex && input.legacyIndex.access.kind !== "absent") {
-    // Locked reads hold the loader's lock first, so no loader batch lands before commit.
-    if (lock) await fenceLegacyIndexWriter(db, input.legacyIndex.access, readDeadline);
     const subject = await legacyIndexSubject(input.legacyIndex.access, {
       user: (data["egghead_User"] ?? []).find((row) => row["id"] === id),
       rawEmails: match.rawEmails,

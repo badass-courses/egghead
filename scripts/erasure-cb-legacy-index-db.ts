@@ -6,6 +6,7 @@ import {
   LegacyIdentityKeyRefused,
   legacyIdentityKey,
   legacyIdentityKeyFingerprint,
+  suppressionKeyFingerprint,
   type LegacyIdentityKey,
 } from "../apps/web/src/signup/legacy-identity-hmac";
 import type { Column } from "./erasure-cb-model";
@@ -59,6 +60,19 @@ async function assertGenerations(db: Db, fingerprint: string, deadlineAt?: numbe
   if (foreignMarkers.length) refuse("LEGACY_INDEX_KEY_MISMATCH");
 }
 
+/** The suppression key fingerprint recorded under the loader lock, or null. */
+async function storedSuppressionFingerprint(db: Db, lock: boolean, deadlineAt?: number) {
+  const rows = await queryRows(
+    db,
+    `SELECT id, suppressionKeyFingerprint FROM ${LEGACY_INDEX_LOCK_TABLE} WHERE id = 1${lock ? " FOR UPDATE" : ""}`,
+    [],
+    timeout(deadlineAt),
+  );
+  if (rows.length !== 1) refuse("LEGACY_INDEX_LOCK_ROW_MISSING");
+  const stored = rows[0]?.["suppressionKeyFingerprint"];
+  return typeof stored === "string" ? stored : null;
+}
+
 /**
  * Key custody, once per pass. The tables absent: nothing to do, no key needed.
  * Present: the key must be supplied and valid, and match every stored key
@@ -69,6 +83,7 @@ export async function legacyIndexAccess(
   db: Db,
   columns: readonly Column[],
   env: Readonly<Record<string, string | undefined>>,
+  suppressionKey: string,
 ): Promise<LegacyIndexAccess> {
   const tables = new Set(columns.map((column) => column.table));
   if (!tables.has(LEGACY_INDEX_TABLE)) return { kind: "absent" };
@@ -86,7 +101,12 @@ export async function legacyIndexAccess(
   }
   const fingerprint = await legacyIdentityKeyFingerprint(key);
   await assertGenerations(db, fingerprint);
-  return { kind: "keyed", key, fingerprint };
+  // The loader proves its suppression key against the one this pass records.
+  const suppressionFingerprint = await suppressionKeyFingerprint(suppressionKey);
+  const stored = await storedSuppressionFingerprint(db, false);
+  if (stored !== null && stored !== suppressionFingerprint)
+    refuse("LEGACY_INDEX_SUPPRESSION_KEY_MISMATCH");
+  return { kind: "keyed", key, fingerprint, suppressionFingerprint };
 }
 
 /**
@@ -101,15 +121,40 @@ export async function fenceLegacyIndexWriter(
   access: LegacyIndexAccess,
   deadlineAt?: number,
 ): Promise<void> {
-  if (access.kind === "absent") return;
-  const locked = await queryRows(
+  if (access.kind === "absent") {
+    // Decided absent at custody: if the DDL has landed since, this subject's
+    // markers and index rows were never planned, so nothing may commit.
+    if (await legacyIndexTablePresent(db, deadlineAt)) refuse("LEGACY_INDEX_APPEARED");
+    return;
+  }
+  const stored = await storedSuppressionFingerprint(db, true, deadlineAt);
+  await assertGenerations(db, access.fingerprint, deadlineAt);
+  // Record the proven suppression key once (this pass opened Rails evidence
+  // sealed under it); a different one recorded since refuses.
+  if (stored === null)
+    await db.execute(
+      {
+        sql: `UPDATE ${LEGACY_INDEX_LOCK_TABLE} SET suppressionKeyFingerprint = ? WHERE id = 1 AND suppressionKeyFingerprint IS NULL`,
+        timeout:
+          deadlineAt === undefined
+            ? 5000
+            : deadlineTimeout(deadlineAt, "TRANSACTION_WRITE_BUDGET_EXCEEDED"),
+      },
+      [access.suppressionFingerprint],
+    );
+  else if (stored !== access.suppressionFingerprint)
+    refuse("LEGACY_INDEX_SUPPRESSION_KEY_MISMATCH");
+}
+
+/** Whether the index table exists now, whatever custody decided earlier. */
+export async function legacyIndexTablePresent(db: Db, deadlineAt?: number): Promise<boolean> {
+  const rows = await queryRows(
     db,
-    `SELECT id FROM ${LEGACY_INDEX_LOCK_TABLE} WHERE id = 1 FOR UPDATE`,
-    [],
+    "SELECT COUNT(*) AS n FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?",
+    [LEGACY_INDEX_TABLE],
     timeout(deadlineAt),
   );
-  if (locked.length !== 1) refuse("LEGACY_INDEX_LOCK_ROW_MISSING");
-  await assertGenerations(db, access.fingerprint, deadlineAt);
+  return Number(rows[0]?.["n"] ?? 0) > 0;
 }
 
 const markerList = (markers: readonly string[]) => markers.map(() => "?").join(",");
@@ -157,21 +202,25 @@ export async function writeLegacyIndexMarkers(
     refuse("LEGACY_INDEX_MARKER_WRITE_FAILED");
 }
 
-/** Rows still selecting the subject, by Rails id or by index-key email HMAC. */
+/**
+ * Rows still selecting the subject. Whenever the table exists now (whatever
+ * custody decided), by Rails id, which needs no key; by index-key email HMAC
+ * only with keyed access.
+ */
 export async function legacyIndexRemaining(
   db: Db,
   access: LegacyIndexAccess,
   subject: LegacyIndexSubject,
   deadlineAt?: number,
 ): Promise<number> {
-  if (access.kind === "absent") return 0;
+  if (!(await legacyIndexTablePresent(db, deadlineAt))) return 0;
   const predicates: string[] = [];
   const values: string[] = [];
   if (subject.railsUserIds.length) {
     predicates.push(`railsUserId IN (${subject.railsUserIds.map(() => "?").join(",")})`);
     values.push(...subject.railsUserIds);
   }
-  if (subject.emailHmacs.length) {
+  if (access.kind === "keyed" && subject.emailHmacs.length) {
     predicates.push(`emailHmac IN (${subject.emailHmacs.map(() => "?").join(",")})`);
     values.push(...subject.emailHmacs);
   }

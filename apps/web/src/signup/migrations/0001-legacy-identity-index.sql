@@ -73,8 +73,14 @@ CREATE TABLE egghead_LegacyIdentityIndexRun (
 -- (no completedAt, no abandonedAt) and started within the last 6 hours by the
 -- database clock: startedDbAt is UTC_TIMESTAMP(3) at insert and is compared
 -- with UTC_TIMESTAMP(3), never with a loader clock. No data, no identity.
+-- suppressionKeyFingerprint: HMAC-SHA256 under the erasure SUPPRESSION key of
+-- a fixed label (no data). NULL until the CB erasure pass, whose key is proven
+-- by the Rails evidence it opens, records it under this lock; every loader
+-- batch refuses unless its own suppression key has the same fingerprint, so a
+-- wrong key can never silently miss the erasure tombstones.
 CREATE TABLE egghead_LegacyIdentityIndexLock (
   id TINYINT UNSIGNED NOT NULL,
+  suppressionKeyFingerprint CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
   PRIMARY KEY (id)
 ) ENGINE=InnoDB;
 

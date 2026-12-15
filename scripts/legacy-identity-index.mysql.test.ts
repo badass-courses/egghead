@@ -14,6 +14,7 @@ import {
   legacyIdentityKey,
   legacyIdentityKeyFingerprint,
   legacyRailsIdMarker,
+  suppressionKeyFingerprint,
 } from "../apps/web/src/signup/legacy-identity-hmac";
 import {
   LegacyIdentityStoreFailed,
@@ -69,6 +70,7 @@ const keys = {
 const ON = { ...keys, EGGHEAD_NATIVE_SIGNUP_ENABLED: "1" };
 /** The fingerprint of the test index key, as every run started here stores it. */
 const KEY_FINGERPRINT = await legacyIdentityKeyFingerprint(await legacyIdentityKey(keys));
+const SUPPRESSION_FINGERPRINT = await suppressionKeyFingerprint(SUPPRESSION_KEY);
 /** A second valid index key: a different key, as a misconfigured deploy would hold. */
 const OTHER_INDEX_KEY = "b7".repeat(32);
 const db = await mysql.createConnection({
@@ -108,6 +110,11 @@ before(async () => {
   // Four tables and the lock row seed.
   assert.equal(statements.length, 5);
   await mapInOrder(statements, (statement) => db.query(statement));
+  // As the CB erasure pass records it once its key is proven (erasure-cb-cli tests cover that side).
+  await db.query(
+    "UPDATE egghead_LegacyIdentityIndexLock SET suppressionKeyFingerprint = ? WHERE id = 1",
+    [SUPPRESSION_FINGERPRINT],
+  );
   await db.query(liveTable("egghead_User"));
   await db.query(liveTable("egghead_ErasureSuppression"));
   await db.query(
@@ -409,6 +416,7 @@ void test("loader: dry-run counts, wrong targets refused, apply twice is idempot
       "egghead_LegacyIdentityIndex.sourceRunId",
       "egghead_LegacyIdentityIndex.sourceRunSeq",
       "egghead_LegacyIdentityIndexLock.id",
+      "egghead_LegacyIdentityIndexLock.suppressionKeyFingerprint",
       "egghead_LegacyIdentityIndexRun.runId",
       "egghead_LegacyIdentityIndexRun.inputSha256",
       "egghead_LegacyIdentityIndexRun.rowCount",
@@ -688,6 +696,7 @@ void test("expired un-abandoned run: its late writes can't regress newer rows, a
     rowCount: plan3.rows.length,
     startedAt: Date.now(),
     keyFingerprint: KEY_FINGERPRINT,
+    suppressionKeyFingerprint: SUPPRESSION_FINGERPRINT,
   });
   const run2Started = await startedOf(run2, startedRun2);
   assert.ok(run3.seq > run2Started.seq);
@@ -777,6 +786,7 @@ async function raceStarts(level: "READ COMMITTED" | "REPEATABLE READ", startedAt
           rowCount: 1,
           startedAt,
           keyFingerprint: KEY_FINGERPRINT,
+          suppressionKeyFingerprint: SUPPRESSION_FINGERPRINT,
         });
       }),
     );
@@ -818,6 +828,7 @@ void test("open-run age is the database's clock, never the loader's", async () =
     rowCount: 1,
     startedAt: behind,
     keyFingerprint: KEY_FINGERPRINT,
+    suppressionKeyFingerprint: SUPPRESSION_FINGERPRINT,
   });
   await assert.rejects(
     writer.startRun({
@@ -826,6 +837,7 @@ void test("open-run age is the database's clock, never the loader's", async () =
       rowCount: 1,
       startedAt: Date.now(),
       keyFingerprint: KEY_FINGERPRINT,
+      suppressionKeyFingerprint: SUPPRESSION_FINGERPRINT,
     }),
     /index_run_open/,
   );
@@ -850,6 +862,7 @@ void test("open-run age is the database's clock, never the loader's", async () =
     rowCount: 1,
     startedAt: fresh,
     keyFingerprint: KEY_FINGERPRINT,
+    suppressionKeyFingerprint: SUPPRESSION_FINGERPRINT,
   });
   abandonViaCli(legacyIdentityRunId("4".repeat(64), fresh));
 });
@@ -894,6 +907,7 @@ async function raceBatchAgainstCompletion(
       rowCount: 0,
       startedAt: Date.now(),
       keyFingerprint: KEY_FINGERPRINT,
+      suppressionKeyFingerprint: SUPPRESSION_FINGERPRINT,
     });
     assert.ok(newer.seq > olderRun.seq);
     // A row only the older run knows about.
@@ -902,6 +916,7 @@ async function raceBatchAgainstCompletion(
       railsUserId: parseRailsUserId(tag === "8" ? 9101 : 9102),
       hasLiveRailsSubscription: true,
       keyFingerprint: KEY_FINGERPRINT,
+      suppressionKeyFingerprint: SUPPRESSION_FINGERPRINT,
       suppressionHmac: tag === "8" ? "e".repeat(64) : "f".repeat(64),
       railsIdMarker: tag === "8" ? "1".repeat(64) : "2".repeat(64),
     };
@@ -1182,6 +1197,39 @@ void test("marker rotation: every marker is re-digested under the new key, or no
   } finally {
     await db.query("DELETE FROM egghead_LegacyIdentityErasure");
   }
+});
+
+void test("suppression key proof: a loader refuses until the erasure pass has proven its key, and refuses a different key", async () => {
+  const key = await legacyIdentityKey(keys);
+  const planWith = (suppressionKey: string) =>
+    planLegacyIdentityLoad(parseLegacyIdentityExport(exportLines()), key, suppressionKey);
+  const runsBefore = await runs();
+  const attempt = async (suppressionKey: string) => {
+    await sleep(1100);
+    return applyLegacyIdentityLoad(legacyIdentityIndexWriter(db), await planWith(suppressionKey), {
+      inputSha256: "5".repeat(64),
+      startedAt: Date.now(),
+      batchSize: 50,
+    });
+  };
+  // A wrong but non-empty key: it would read no tombstones at all.
+  await assert.rejects(
+    attempt("not-the-erasure-suppression-key"),
+    /index_suppression_key_mismatch/,
+  );
+  await db.query(
+    "UPDATE egghead_LegacyIdentityIndexLock SET suppressionKeyFingerprint = NULL WHERE id = 1",
+  );
+  try {
+    await assert.rejects(attempt(SUPPRESSION_KEY), /index_suppression_key_unproven/);
+  } finally {
+    await db.query(
+      "UPDATE egghead_LegacyIdentityIndexLock SET suppressionKeyFingerprint = ? WHERE id = 1",
+      [SUPPRESSION_FINGERPRINT],
+    );
+  }
+  // Refused at start, under the lock: no run was opened, nothing to abandon.
+  assert.deepEqual(await runs(), runsBefore);
 });
 
 void test("no PII in any captured log line", async () => {

@@ -42,7 +42,13 @@ export const LEGACY_INDEX_IDENTITY_COLUMNS = new Set(["emailHmac", "railsUserId"
  */
 export type LegacyIndexAccess =
   | { readonly kind: "absent" }
-  | { readonly kind: "keyed"; readonly key: LegacyIdentityKey; readonly fingerprint: string };
+  | {
+      readonly kind: "keyed";
+      readonly key: LegacyIdentityKey;
+      readonly fingerprint: string;
+      /** The pass's suppression key fingerprint, recorded under the loader lock. */
+      readonly suppressionFingerprint: string;
+    };
 
 /** The values that select one subject's index rows and markers. Never in a receipt. */
 export type LegacyIndexSubject = {
@@ -64,22 +70,25 @@ export function legacyIndexMarkers(
 const RAILS_ID = /^[1-9][0-9]{0,19}$/;
 
 /**
- * Rails ids: the CB user's bound legacy id (both copies agree) and the Rails
+ * Rails ids (always, keyless): the CB user's bound legacy id (both copies agree) and the Rails
  * evidence's resolved id. Conflicting ids already hold the subject
  * (AUTHORITY_SOURCE_CONFLICT), so both are safe to delete by.
- * Emails: the CB user's address and every raw address the census matched,
- * each digested under the index key with the index normaliser.
+ * Emails (keyed only): the CB user's address and every raw address the census
+ * matched, each digested under the index key with the index normaliser.
  */
 export async function legacyIndexSubject(
   access: LegacyIndexAccess,
   input: { user: Row | undefined; rawEmails: readonly string[]; rail: RailsFacts | undefined },
 ): Promise<LegacyIndexSubject> {
-  if (access.kind !== "keyed") return { railsUserIds: [], emailHmacs: [] };
+  // Rails ids need no key: kept even with the index absent, so a readback can
+  // still prove zero rows by Rails id if the DDL lands mid-pass.
   const railsUserIds = new Set<string>();
   const bound = input.user ? boundRailsId(input.user) : null;
   if (bound !== null && RAILS_ID.test(bound)) railsUserIds.add(bound);
   const resolved = input.rail?.resolvedRailsUserId;
   if (typeof resolved === "string" && RAILS_ID.test(resolved)) railsUserIds.add(resolved);
+  if (access.kind !== "keyed")
+    return { railsUserIds: [...railsUserIds].toSorted(), emailHmacs: [] };
   const emails = new Set<string>();
   const userEmail = input.user?.["email"];
   for (const raw of [typeof userEmail === "string" ? userEmail : "", ...input.rawEmails]) {

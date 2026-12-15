@@ -145,3 +145,32 @@ export const LEGACY_IDENTITY_KEY_FINGERPRINT_LABEL = "egghead-legacy-identity-in
 export function legacyIdentityKeyFingerprint(key: LegacyIdentityKey): Promise<string> {
   return hmacHex(key, LEGACY_IDENTITY_KEY_FINGERPRINT_LABEL);
 }
+
+/** Fixed label for the suppression key's fingerprint: no "@", so it is never a
+ * normalised email and can never equal a tombstone digest.
+ */
+export const SUPPRESSION_KEY_FINGERPRINT_LABEL = "egghead-erasure-suppression:key-fingerprint:v1";
+
+/**
+ * Non-reversible fingerprint of the erasure SUPPRESSION key, read as UTF-8
+ * bytes exactly as `suppressionHmac` reads it. The CB erasure pass, whose key
+ * is proven by opening Rails evidence sealed under it, records this under the
+ * loader lock; every loader batch must present the same one, so a loader with a
+ * wrong but non-empty key refuses instead of silently missing every tombstone.
+ */
+export async function suppressionKeyFingerprint(suppressionKey: string): Promise<string> {
+  if (!suppressionKey) throw new Error("Erasure suppression key is missing");
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(suppressionKey),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const bytes = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(SUPPRESSION_KEY_FINGERPRINT_LABEL),
+  );
+  return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}

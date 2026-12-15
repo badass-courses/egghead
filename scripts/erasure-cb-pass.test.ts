@@ -398,6 +398,7 @@ void test("legacy identity index migration: the index is mapped; an unmapped ide
     kind: "keyed" as const,
     key: indexKey,
     fingerprint: await legacyIdentityKeyFingerprint(indexKey),
+    suppressionFingerprint: "0".repeat(64),
   };
   try {
     const allColumns = await inventory(db);

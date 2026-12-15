@@ -30,6 +30,12 @@ export const readbackSchema = z.object({
   source: z.string(),
   schema: z.string(),
   receiptSha: z.string(),
+  /** Index key generation at apply; null with the index absent; missing in pre-index plans. */
+  legacyIndexFingerprint: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/)
+    .nullable()
+    .optional(),
   sentinelGuardLive: z.string(),
   supportFaults: z.array(z.object({ prefix: z.string(), kind: z.string() })),
   deleted: z.array(
@@ -86,6 +92,20 @@ export async function finishReadback(input: {
   )
     refuse("READBACK_JOURNAL_INCOMPLETE");
   const remainingDeleteUsers = [...approved].filter((subject) => !committed.has(subject)).length;
+  // Key rotation: the sealed HMACs and markers belong to the apply's key
+  // generation. Under any other key they would prove nothing, so a continuation
+  // refuses rather than reading a vacuous zero. A plan with sealed HMACs but no
+  // generation (older format) refuses too.
+  const sealedGeneration =
+    plan.legacyIndexFingerprint === undefined
+      ? plan.deleted.some((candidate) => candidate.legacyIndex?.emailHmacs.length)
+        ? refuse("LEGACY_INDEX_CONTINUATION_KEY_UNKNOWN")
+        : null
+      : plan.legacyIndexFingerprint;
+  const currentGeneration =
+    input.legacyIndex.kind === "keyed" ? input.legacyIndex.fingerprint : null;
+  if (sealedGeneration !== null && sealedGeneration !== currentGeneration)
+    refuse("LEGACY_INDEX_CONTINUATION_KEY_ROTATED");
   const columns = await inventory(input.getDb());
   const pending = new Set<string>();
   await sequence(plan.deleted, async (candidate) => {
@@ -120,7 +140,8 @@ export async function finishReadback(input: {
         )) !== 0
       )
         refuse("LEGACY_INDEX_READBACK_FAILED");
-      if (candidate.legacyIndex) {
+      // Markers exist only if the apply ran keyed (same generation, checked above).
+      if (candidate.legacyIndex && sealedGeneration !== null) {
         const markers = await legacyIndexMarkers(input.legacyIndex, candidate.legacyIndex);
         if (
           (await legacyIndexMarkersPresent(

@@ -6,6 +6,7 @@ import {
   legacyIdentityHmac,
   legacyIdentityKeyFingerprint,
   legacyRailsIdMarker,
+  suppressionKeyFingerprint,
   normalizeLegacyIdentityEmail,
   type LegacyIdentityKey,
 } from "./legacy-identity-hmac";
@@ -75,6 +76,8 @@ export type LegacyIdentityLoadPlan = {
   readonly rows: readonly LegacyIdentityRow[];
   /** Fingerprint of the key that hashed `rows`; stored on the run. */
   readonly keyFingerprint: string;
+  /** Fingerprint of the suppression key behind every row's suppressionHmac. */
+  readonly suppressionKeyFingerprint: string;
 };
 
 const HASH_CHUNK = 1000;
@@ -99,6 +102,7 @@ export async function planLegacyIdentityLoad(
   const byPair = new Map<string, LegacyIdentityRow>();
   // Every row carries the fingerprint of the key that hashed it.
   const keyFingerprint = await legacyIdentityKeyFingerprint(key);
+  const suppressionFingerprint = await suppressionKeyFingerprint(suppressionKey);
   let skippedEmptyEmail = 0;
   // Bounded fan-out: one chunk of digests at a time, never 500k promises.
   const hashedChunks = await mapInOrder(chunks(records, HASH_CHUNK), (chunk) =>
@@ -113,6 +117,7 @@ export async function planLegacyIdentityLoad(
           railsIdMarker: await legacyRailsIdMarker(railsUserId, key),
           hasLiveRailsSubscription: record.hasLiveRailsSubscription,
           keyFingerprint,
+          suppressionKeyFingerprint: suppressionFingerprint,
           suppressionHmac: await suppressionHmac(
             normalizeLegacyIdentityEmail(record.email),
             suppressionKey,
@@ -140,6 +145,7 @@ export async function planLegacyIdentityLoad(
   return {
     rows,
     keyFingerprint,
+    suppressionKeyFingerprint: suppressionFingerprint,
     counts: {
       rows: records.length,
       skippedEmptyEmail,
@@ -257,6 +263,7 @@ export async function applyLegacyIdentityLoad(
       rowCount: plan.rows.length,
       startedAt: run.startedAt,
       keyFingerprint: plan.keyFingerprint,
+      suppressionKeyFingerprint: plan.suppressionKeyFingerprint,
     }),
   );
   const counts = await mapInOrder(chunks(plan.rows, run.batchSize), (batch) =>

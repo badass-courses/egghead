@@ -651,7 +651,7 @@ export async function runCli(
   try {
     const columns = await inventory(db);
     // Index key custody before any read: refuses with a fixed code, never skips.
-    const legacyIndex = await legacyIndexAccess(db, columns, env);
+    const legacyIndex = await legacyIndexAccess(db, columns, env, key);
     const ignoredTableNames = await ignoredTables(db);
     const unindexedLookups = await lookupIndexes(db, columns);
     const dependencies = await foreignKeys(db);
@@ -1626,6 +1626,8 @@ export async function runCli(
           schema,
           receiptSha: sha(pinnedBytes),
           sentinelGuardLive,
+          // The index key generation the sealed HMACs and markers were made under.
+          legacyIndexFingerprint: legacyIndex.kind === "keyed" ? legacyIndex.fingerprint : null,
           supportFaults: faults,
           deleted: deletePlan.candidates.map(({ id, hmac, changes }) => ({
             id,

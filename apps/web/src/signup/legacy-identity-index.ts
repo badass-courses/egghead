@@ -74,6 +74,10 @@ export const LEGACY_IDENTITY_STORE_CODES = [
   "index_marker_rotate_failed",
   /** The re-digested markers are not exactly the stored old generation. */
   "index_marker_rotation_incomplete",
+  /** No erasure pass has recorded the suppression key's fingerprint yet. */
+  "index_suppression_key_unproven",
+  /** The loader's suppression key is not the one the erasure pass proved. */
+  "index_suppression_key_mismatch",
 ] as const;
 export type LegacyIdentityStoreCode = (typeof LEGACY_IDENTITY_STORE_CODES)[number];
 
@@ -134,6 +138,8 @@ export type LegacyIdentityRow = LegacyIdentityHit & {
    * unlifted erasure tombstones, so a refresh never re-adds an erased address.
    */
   readonly suppressionHmac: string;
+  /** suppressionKeyFingerprint of the key that computed suppressionHmac. */
+  readonly suppressionKeyFingerprint: string;
   /** legacyRailsIdMarker of railsUserId under the index key. Never stored here:
    * a batch withholds the row when the erasure pass has recorded this marker.
    */
@@ -230,6 +236,8 @@ export type LegacyIdentityRun = {
   readonly startedAt: number;
   /** legacyIdentityKeyFingerprint of the key that hashed this run's rows. */
   readonly keyFingerprint: string;
+  /** suppressionKeyFingerprint of the loader's suppression key, proven at start. */
+  readonly suppressionKeyFingerprint: string;
 };
 
 /** A started run: its id, its database sequence and its (informational) start.
@@ -271,6 +279,25 @@ function underLock<T>(client: SqlQueryClient, work: () => Promise<T>): Promise<T
   });
 }
 
+const suppressionProofRows = z.array(
+  z.object({ suppressionKeyFingerprint: z.string().nullable() }),
+);
+
+/**
+ * Under the lock: the suppression key that digested this batch must be the one
+ * the CB erasure pass proved and recorded. Unproven or different refuses, so a
+ * wrong key can never quietly read no tombstones.
+ */
+async function assertSuppressionKey(client: SqlQueryClient, presented: ReadonlySet<string>) {
+  const [rows] = await client.query(
+    "SELECT suppressionKeyFingerprint FROM egghead_LegacyIdentityIndexLock WHERE id = 1",
+  );
+  const stored = suppressionProofRows.parse(rows)[0]?.suppressionKeyFingerprint ?? null;
+  if (stored === null) throw new StoreRefusal("index_suppression_key_unproven");
+  if ([...presented].some((value) => value !== stored))
+    throw new StoreRefusal("index_suppression_key_mismatch");
+}
+
 /** Locking read of one run's state, or a fixed refusal. */
 async function lockedRunState(client: SqlQueryClient, runId: string) {
   const [rows] = await client.query(
@@ -307,7 +334,9 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
         assertSourceRunId(run.runId);
         if (!SHA256.test(run.inputSha256)) throw new Error("invalid digest");
         fingerprint.parse(run.keyFingerprint);
+        fingerprint.parse(run.suppressionKeyFingerprint);
         return underLock(client, async () => {
+          await assertSuppressionKey(client, new Set([run.suppressionKeyFingerprint]));
           // Age by the database clock, under the lock: a loader whose clock is
           // wrong can neither hide a live run nor revive a dead one.
           const [open] = await client.query(
@@ -364,6 +393,9 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
           throw new Error("invalid refresh time");
         // Every row names the key that hashed it; each is checked against the run's.
         const rowFingerprints = new Set(rows.map((row) => fingerprint.parse(row.keyFingerprint)));
+        const suppressionFingerprints = new Set(
+          rows.map((row) => fingerprint.parse(row.suppressionKeyFingerprint)),
+        );
         for (const row of rows)
           if (
             !EMAIL_HMAC.test(row.emailHmac) ||
@@ -379,6 +411,7 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
             throw new StoreRefusal("index_key_mismatch");
           if (await superseded(client, run.seq)) throw new StoreRefusal("index_run_superseded");
           if (!rows.length) return { written: 0, erased: 0 };
+          await assertSuppressionKey(client, suppressionFingerprints);
           const [tombstones] = await client.query(
             "SELECT hmac FROM egghead_ErasureSuppression WHERE liftedAt IS NULL AND hmac IN (?) FOR SHARE",
             [[...new Set(rows.map((row) => row.suppressionHmac))]],

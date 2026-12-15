@@ -67,6 +67,7 @@ import {
   legacyIdentityKey,
   legacyIdentityKeyFingerprint,
   legacyRailsIdMarker,
+  suppressionKeyFingerprint,
 } from "../apps/web/src/signup/legacy-identity-hmac";
 import { legacyIdentityIndexWriter } from "../apps/web/src/signup/legacy-identity-index";
 import {
@@ -6586,6 +6587,21 @@ void test("legacy index: readback-only continuation proves zero index rows and e
     assert.deepEqual(await indexRows(f), []);
     const pending = path.join(f.dir, "apply.jsonl.readback-sealed");
     const bytes = await readFile(pending, "utf8");
+    // The pending plan carries the subject's index selectors and key generation,
+    // but only inside the AES-GCM seal: on disk it is iv, tag and ciphertext.
+    assert.deepEqual(
+      Object.keys(z.record(z.string(), z.string()).parse(JSON.parse(bytes))).toSorted(),
+      ["ciphertext", "iv", "tag"],
+    );
+    const sealedMarker = await legacyRailsIdMarker("777", await indexKey(INDEX_KEY_A));
+    for (const value of [
+      await indexHmac("erase@example.invalid", INDEX_KEY_A),
+      sealedMarker,
+      await indexFingerprint(INDEX_KEY_A),
+      INDEX_KEY_A,
+      '"777"',
+    ])
+      assert.equal(bytes.includes(value), false);
     const proof = await readFile(f.sourcePath, "utf8");
     const resume = (out: string) =>
       runCli(
@@ -6635,6 +6651,37 @@ void test("legacy index: readback-only continuation proves zero index rows and e
     assert.ok(
       (await readFile(path.join(f.dir, "resumed-3.jsonl"), "utf8")).includes("clean_readback"),
     );
+    // Key rotation after the apply: markers re-digested, a complete load under key B.
+    // The sealed HMACs are key A's and would prove nothing: the continuation refuses.
+    await f.db.execute(
+      "UPDATE egghead_LegacyIdentityErasure SET railsIdHmac = ?, keyFingerprint = ? WHERE keyFingerprint = ?",
+      [
+        await legacyRailsIdMarker("777", await indexKey(INDEX_KEY_B)),
+        await indexFingerprint(INDEX_KEY_B),
+        await indexFingerprint(INDEX_KEY_A),
+      ],
+    );
+    await loadIndexRun(f, { runId: "run-b", keyHex: INDEX_KEY_B, completed: true, rows: [] });
+    await f.db.execute("DELETE FROM egghead_LegacyIdentityIndex");
+    await assert.rejects(
+      runCli(
+        [
+          "--readback-only",
+          pending,
+          "--readback-sha",
+          sha(bytes),
+          "--source-proof",
+          f.sourcePath,
+          "--source-sha",
+          sha(proof),
+          "--out",
+          path.join(f.dir, "resumed-4.jsonl"),
+        ],
+        indexEnv(f, INDEX_KEY_B),
+        { http: f.http, emit: f.emit },
+      ),
+      /^ErasureError: LEGACY_INDEX_CONTINUATION_KEY_ROTATED$/,
+    );
   }));
 
 void test("legacy index markers: a marker missing after commit fails the readback", async () =>
@@ -6655,4 +6702,287 @@ void test("legacy index markers: a marker missing after commit fails the readbac
       }),
       /^ErasureError: LEGACY_INDEX_MARKER_READBACK_FAILED$/,
     );
+  }));
+
+void test("legacy index B1: an erased address removes every Rails id's row for it, counted in the seal; only the subject's Rails id is marked", async () =>
+  fixture(async (f) => {
+    await addLegacyIndex(f);
+    await bindRailsId(f, "777");
+    const shared = await indexHmac("erase@example.invalid", INDEX_KEY_A);
+    await loadIndexRun(f, {
+      runId: "run-a",
+      keyHex: INDEX_KEY_A,
+      completed: true,
+      rows: [
+        { emailHmac: shared, railsUserId: "777" },
+        { emailHmac: shared, railsUserId: "888" },
+      ],
+    });
+    const env = indexEnv(f);
+    assert.equal(await dryWith(f, env), 0);
+    const receipt = await indexReceipt(f);
+    assert.equal(receipt.tables["egghead_LegacyIdentityIndex"]?.delete, 2);
+    assert.equal(receipt.targets[0]?.tables["egghead_LegacyIdentityIndex"]?.delete, 2);
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, env, { http: f.http, emit: f.emit }), 0);
+    assert.deepEqual(await indexRows(f), []);
+    // Rails user 888 is not erased: its address row goes (the address is tombstoned
+    // and can never route), but no marker fences 888's other addresses.
+    assert.deepEqual(await markerRows(f), [
+      `${await legacyRailsIdMarker("777", await indexKey(INDEX_KEY_A))}:${await indexFingerprint(INDEX_KEY_A)}`,
+    ]);
+  }));
+
+void test("legacy index B3: an old address the erasure found only by Rails id never comes back from a stale export", async () =>
+  fixture(async (f) => {
+    await addLegacyIndex(f);
+    await bindRailsId(f, "777");
+    // CB never knew this address: only the Rails id selects its row.
+    const oldAddress = "old-address@example.invalid";
+    await loadIndexRun(f, {
+      runId: "run-a",
+      keyHex: INDEX_KEY_A,
+      completed: true,
+      rows: [{ emailHmac: await indexHmac(oldAddress, INDEX_KEY_A), railsUserId: "777" }],
+    });
+    const env = indexEnv(f);
+    assert.equal(await dryWith(f, env), 0);
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, env, { http: f.http, emit: f.emit }), 0);
+    assert.deepEqual(await indexRows(f), []);
+    // No tombstone covers the old address: only the marker can fence it.
+    assert.deepEqual(
+      await queryRows(f.db, "SELECT hmac FROM egghead_ErasureSuppression WHERE hmac = ?", [
+        await suppressionHmac(oldAddress, key),
+      ]),
+      [],
+    );
+    const plan = await planLegacyIdentityLoad(
+      parseLegacyIdentityExport(
+        JSON.stringify({ railsUserId: 777, email: oldAddress, hasLiveRailsSubscription: false }) +
+          "\n",
+      ),
+      await indexKey(INDEX_KEY_A),
+      key,
+    );
+    const result = await applyLegacyIdentityLoad(legacyIdentityIndexWriter(f.db), plan, {
+      inputSha256: "e".repeat(64),
+      startedAt: Date.now(),
+      batchSize: 10,
+    });
+    assert.equal(result.erasedWithheld, 1);
+    assert.deepEqual(await indexRows(f), []);
+  }));
+
+void test("legacy index B4: apply records the proven suppression key; a different recorded key refuses at custody and in the fence", async () => {
+  await fixture(async (f) => {
+    await addLegacyIndex(f);
+    await bindRailsId(f, "777");
+    const env = indexEnv(f);
+    assert.equal(await dryWith(f, env), 0);
+    const lock = async () =>
+      (
+        await queryRows(
+          f.db,
+          "SELECT suppressionKeyFingerprint AS fp FROM egghead_LegacyIdentityIndexLock",
+        )
+      )[0]?.["fp"];
+    // A dry run writes nothing.
+    assert.equal(await lock(), null);
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, env, { http: f.http, emit: f.emit }), 0);
+    const proven = await suppressionKeyFingerprint(key);
+    assert.equal(await lock(), proven);
+    // Value-free: the fingerprint is in no receipt or journal line.
+    for (const text of [
+      await readFile(f.out, "utf8"),
+      await readFile(path.join(f.dir, "apply.jsonl"), "utf8"),
+    ])
+      assert.equal(text.includes(proven), false);
+  });
+  await fixture(async (f) => {
+    await addLegacyIndex(f);
+    await f.db.execute(
+      "UPDATE egghead_LegacyIdentityIndexLock SET suppressionKeyFingerprint = ? WHERE id = 1",
+      ["e".repeat(64)],
+    );
+    await assert.rejects(
+      dryWith(f, indexEnv(f)),
+      /^ErasureError: LEGACY_INDEX_SUPPRESSION_KEY_MISMATCH$/,
+    );
+  });
+  await fixture(async (f) => {
+    await addLegacyIndex(f);
+    await bindRailsId(f, "777");
+    const env = indexEnv(f);
+    assert.equal(await dryWith(f, env), 0);
+    const apply = await f.applyArgs();
+    await assert.rejects(
+      runCli(apply.argv, env, {
+        http: f.http,
+        emit: f.emit,
+        beforeTransaction: async () => {
+          await f.db.execute(
+            "UPDATE egghead_LegacyIdentityIndexLock SET suppressionKeyFingerprint = ? WHERE id = 1",
+            ["e".repeat(64)],
+          );
+        },
+      }),
+      /^ErasureError: LEGACY_INDEX_SUPPRESSION_KEY_MISMATCH$/,
+    );
+    assert.equal(await targetExists(f), 1);
+    assert.deepEqual(await markerRows(f), []);
+  });
+});
+
+void test("legacy index B5: decided absent, the DDL landing mid-pass refuses in the fence, and after commit the readback queries by Rails id without a key", async () => {
+  await fixture(async (f) => {
+    await bindRailsId(f, "777");
+    assert.equal(await dryWith(f, f.env), 0);
+    const apply = await f.applyArgs();
+    await assert.rejects(
+      runCli(apply.argv, f.env, {
+        http: f.http,
+        emit: f.emit,
+        beforeTransaction: async () => {
+          await addLegacyIndex(f);
+        },
+      }),
+      /^ErasureError: LEGACY_INDEX_APPEARED$/,
+    );
+    assert.equal(await targetExists(f), 1);
+  });
+  await fixture(async (f) => {
+    await bindRailsId(f, "777");
+    assert.equal(await dryWith(f, f.env), 0);
+    const apply = await f.applyArgs();
+    let landed = false;
+    await assert.rejects(
+      runCli(apply.argv, f.env, {
+        http: f.http,
+        emit: f.emit,
+        beforeRead: async (phase) => {
+          if (phase !== "deleted-readback" || landed) return;
+          landed = true;
+          // The DDL and a first load land after the subject's commit.
+          await addLegacyIndex(f);
+          await loadIndexRun(f, {
+            runId: "run-late",
+            keyHex: INDEX_KEY_A,
+            completed: true,
+            rows: [{ emailHmac: "f".repeat(64), railsUserId: "777" }],
+          });
+        },
+      }),
+      /^ErasureError: LEGACY_INDEX_READBACK_FAILED$/,
+    );
+    assert.ok(landed);
+    assert.equal(await targetExists(f), 0);
+  });
+});
+
+void test("legacy index: a real loader batch waits on the apply's lock, then withholds the erased subject by tombstone and marker", async () =>
+  fixture(async (f) => {
+    await addLegacyIndex(f);
+    await bindRailsId(f, "777");
+    await loadIndexRun(f, {
+      runId: "run-a",
+      keyHex: INDEX_KEY_A,
+      completed: true,
+      rows: [
+        { emailHmac: await indexHmac("erase@example.invalid", INDEX_KEY_A), railsUserId: "777" },
+      ],
+    });
+    // As an earlier erasure pass left it: the loader's suppression key is proven.
+    await f.db.execute(
+      "UPDATE egghead_LegacyIdentityIndexLock SET suppressionKeyFingerprint = ? WHERE id = 1",
+      [await suppressionKeyFingerprint(key)],
+    );
+    const env = indexEnv(f);
+    assert.equal(await dryWith(f, env), 0);
+    const plan = await planLegacyIdentityLoad(
+      parseLegacyIdentityExport(
+        [
+          { railsUserId: 777, email: "erase@example.invalid", hasLiveRailsSubscription: false },
+          {
+            railsUserId: 777,
+            email: "old-address@example.invalid",
+            hasLiveRailsSubscription: false,
+          },
+          { railsUserId: 999, email: "clean@example.invalid", hasLiveRailsSubscription: false },
+        ]
+          .map((line) => JSON.stringify(line))
+          .join("\n"),
+      ),
+      await indexKey(INDEX_KEY_A),
+      key,
+    );
+    const loader = await mysql.createConnection({ uri: f.raw, timezone: "Z" });
+    try {
+      let load: Promise<{ readonly erasedWithheld: number }> | undefined;
+      let settledDuringApply = false;
+      const apply = await f.applyArgs();
+      assert.equal(
+        await runCli(apply.argv, env, {
+          http: f.http,
+          emit: f.emit,
+          beforeMutations: async () => {
+            // Inside the apply transaction, after the fence: the loader starts now
+            // on its own connection and must wait for this commit.
+            let settled = false;
+            load = applyLegacyIdentityLoad(legacyIdentityIndexWriter(loader), plan, {
+              inputSha256: "9".repeat(64),
+              startedAt: Date.now(),
+              batchSize: 10,
+            }).finally(() => {
+              settled = true;
+            });
+            await new Promise((resolve) => setTimeout(resolve, 750));
+            settledDuringApply = settled;
+          },
+        }),
+        0,
+      );
+      assert.ok(load);
+      assert.equal(settledDuringApply, false);
+      const result = await load;
+      // After the commit it saw the tombstone and the marker: both 777 rows withheld.
+      assert.equal(result.erasedWithheld, 2);
+      assert.deepEqual(
+        (await indexRows(f)).map((row) => row.split(":")[0]),
+        ["999"],
+      );
+    } finally {
+      await loader.end();
+    }
+  }));
+
+void test("legacy index: a same-count substitution after the dry run refuses as drift", async () =>
+  fixture(async (f) => {
+    await addLegacyIndex(f);
+    await bindRailsId(f, "777");
+    const planned = await indexHmac("erase@example.invalid", INDEX_KEY_A);
+    await loadIndexRun(f, {
+      runId: "run-a",
+      keyHex: INDEX_KEY_A,
+      completed: true,
+      rows: [{ emailHmac: planned, railsUserId: "777" }],
+    });
+    const env = indexEnv(f);
+    assert.equal(await dryWith(f, env), 0);
+    // One planned row swapped for another selecting the same subject: same count.
+    const substitute = await indexHmac("other-address@example.invalid", INDEX_KEY_A);
+    await f.db.execute("UPDATE egghead_LegacyIdentityIndex SET emailHmac = ? WHERE emailHmac = ?", [
+      substitute,
+      planned,
+    ]);
+    const before = await indexRows(f);
+    assert.equal(before.length, 1);
+    const apply = await f.applyArgs();
+    await assert.rejects(
+      runCli(apply.argv, env, { http: f.http, emit: f.emit }),
+      /^ErasureError: DELETE_SET_DRIFT$/,
+    );
+    assert.equal(await targetExists(f), 1);
+    assert.deepEqual(await indexRows(f), before);
   }));
