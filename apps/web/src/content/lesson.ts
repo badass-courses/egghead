@@ -71,27 +71,11 @@ export type LessonForPage = {
   hasVideo: boolean;
   /**
    * A poster any viewer may see. Never a Mux URL: playback is unsigned, so a
-   * Mux poster names the stream. Mux sources live in `LessonPlayback`.
+   * Mux poster names the stream. Mux sources live in `LessonPlayback`
+   * (./lesson-playback, server-only).
    */
   videoPosterUrl: string | null;
   videoResourceId: string | null;
-};
-
-/**
- * Video sources for one lesson. Unsigned Mux playback means anyone holding
- * the playback id can stream it, so this is read only after the viewer's
- * access is granted and must never ride on `LessonForPage`.
- */
-export type LessonPlayback = {
-  muxPlaybackId: string | null;
-  hlsUrl: string | null;
-  dashUrl: string | null;
-  posterUrl: string | null;
-};
-
-type LessonPlaybackRow = RowDataPacket & {
-  fields: unknown;
-  videoFields: unknown;
 };
 
 type LessonStaticParamRow = RowDataPacket & {
@@ -113,7 +97,7 @@ function hotLessonStaticParamSql() {
   ).join(" UNION ALL ");
 }
 
-function lessonResourceCondition(alias: string) {
+export function lessonResourceCondition(alias: string) {
   return `
     (
       ${alias}.type = 'lesson'
@@ -137,18 +121,34 @@ function courseResourceCondition(alias: string) {
   `;
 }
 
-function muxThumbnailUrl(playbackId: string | null) {
-  return playbackId ? `https://image.mux.com/${playbackId}/thumbnail.webp?time=0` : null;
-}
+/* mux.com as a whole label run anywhere in the text: catches schemeless
+   values ("image.mux.com/<id>") and Mux URLs proxied through another host,
+   without matching lookalikes such as notmux.com or mux.company. */
+const MUX_TEXT = /(?<![a-z0-9-])mux\.com(?![a-z0-9-])/i;
 
-/** Any mux.com URL names a playback id (image.mux.com, stream.mux.com). */
+/**
+ * True when a stored URL could name a Mux playback id (image.mux.com,
+ * stream.mux.com). Fails closed: anything that cannot be parsed or decoded
+ * counts as Mux, so the caller drops it rather than risk serving an id.
+ */
 export function isMuxUrl(value: string): boolean {
+  let decoded: string;
+  let host: string;
   try {
-    const host = new URL(value).hostname.toLowerCase();
-    return host === "mux.com" || host.endsWith(".mux.com");
+    decoded = decodeURIComponent(value);
+    // A base resolves scheme-relative (//host:port/…) and relative values.
+    host = new URL(value, "https://placeholder.invalid").hostname.toLowerCase();
   } catch {
-    return /(^|[/.])mux\.com(\/|$)/i.test(value);
+    return true;
   }
+  const bareHost = host.replace(/\.+$/, "");
+
+  return (
+    bareHost === "mux.com" ||
+    bareHost.endsWith(".mux.com") ||
+    MUX_TEXT.test(value) ||
+    MUX_TEXT.test(decoded)
+  );
 }
 
 function firstNonMux(...values: Array<string | null>): string | null {
@@ -158,7 +158,7 @@ function firstNonMux(...values: Array<string | null>): string | null {
   return null;
 }
 
-function lessonVideoSources(fields: JsonFields, videoFields: JsonFields) {
+export function lessonVideoSources(fields: JsonFields, videoFields: JsonFields) {
   const muxPlaybackId =
     stringField(fields, "muxPlaybackId") ?? stringField(videoFields, "muxPlaybackId");
   const hlsUrl =
@@ -183,24 +183,6 @@ function lessonVideoSources(fields: JsonFields, videoFields: JsonFields) {
   ];
 
   return { dashUrl, hlsUrl, muxPlaybackId, posterCandidates };
-}
-
-/** Builds the gated playback record. Pure; exported for tests. */
-export function lessonPlaybackFromFields(
-  fields: JsonFields,
-  videoFields: JsonFields,
-): LessonPlayback {
-  const sources = lessonVideoSources(fields, videoFields);
-
-  return {
-    muxPlaybackId: sources.muxPlaybackId,
-    hlsUrl: sources.hlsUrl,
-    dashUrl: sources.dashUrl,
-    posterUrl:
-      muxThumbnailUrl(sources.muxPlaybackId) ??
-      sources.posterCandidates.find((value) => value !== null) ??
-      null,
-  };
 }
 
 async function parentCoursesForLesson(
@@ -457,52 +439,6 @@ export async function getLessonBySlug(slug: string): Promise<LessonForPage | nul
       requestedSlug: slug,
       whereClause: `${lessonSlugSql} = ?`,
     });
-  } finally {
-    await connection.end();
-  }
-}
-
-/**
- * Video sources for a lesson. Call only after `resolveLessonAccess` grants
- * the viewer; the result names an unsigned Mux stream. Keyed by lesson id
- * alone because it holds no viewer data; the caller decides who sees it.
- */
-export async function getLessonPlayback(id: string): Promise<LessonPlayback | null> {
-  "use cache";
-  cacheLife("hours");
-  cacheTag("egghead-content");
-  cacheTag(`egghead-lesson-id:${id}`);
-
-  const connection = await createLocalMysqlConnection();
-
-  try {
-    const [rows] = await connection.execute<LessonPlaybackRow[]>(
-      `
-        SELECT
-          lesson.fields,
-          (SELECT video.fields
-            FROM egghead_ContentResourceResource link
-            JOIN egghead_ContentResource video
-              ON video.id = link.resourceId
-             AND video.deletedAt IS NULL
-            WHERE link.resourceOfId = lesson.id
-              AND video.type = 'videoResource'
-            ORDER BY link.position ASC
-            LIMIT 1
-          ) AS videoFields
-        FROM egghead_ContentResource lesson
-        WHERE lesson.deletedAt IS NULL
-          ${routeableLessonResourceSql("lesson")}
-          AND ${lessonResourceCondition("lesson")}
-          AND lesson.id = ?
-        LIMIT 1
-      `,
-      [id],
-    );
-    const row = rows[0];
-    if (!row) return null;
-
-    return lessonPlaybackFromFields(fieldsFromJson(row.fields), fieldsFromJson(row.videoFields));
   } finally {
     await connection.end();
   }

@@ -139,14 +139,17 @@ const MUX_MARKERS = ["image.mux.com", "stream.mux.com", "mux.com/", PLAYBACK_ID]
 
 type Fields = Record<string, unknown>;
 
-function lessonFields(access: Fields): Fields {
+function lessonFields(
+  access: Fields,
+  thumbnailUrl = `https://image.mux.com/${PLAYBACK_ID}/thumbnail.png`,
+): Fields {
   return {
     slug: LESSON_SLUG,
     title: "Synthetic lesson",
     description: "A synthetic lesson",
     state: "published",
     // A stored poster can itself be a Mux URL; it must not become the public poster.
-    thumbnailUrl: `https://image.mux.com/${PLAYBACK_ID}/thumbnail.png`,
+    thumbnailUrl,
     ...access,
   };
 }
@@ -392,6 +395,37 @@ describe("a pro lesson refuses a denied viewer without naming its Mux stream", (
       expectNoMux(metadata);
     });
   }
+});
+
+describe("a stored Mux poster in any spelling stays out of a denied render", () => {
+  for (const thumbnailUrl of [
+    `//image.mux.com:443/${PLAYBACK_ID}/thumbnail.png`,
+    `https://image.mux.com./${PLAYBACK_ID}/thumbnail.png`,
+    `image.mux.com/${PLAYBACK_ID}/thumbnail.png`,
+  ]) {
+    it(`standalone and course lesson pages, signed-out, poster ${thumbnailUrl}`, async () => {
+      asViewer("signed-out");
+      serveDatabase(lessonFields({ isProContent: true }, thumbnailUrl), false);
+      const standalone = await renderStandalone();
+      expect(standalone.page).toContain('data-video-state="gated"');
+      expect(standalone.page).not.toContain(PLAYBACK_ID);
+
+      h.course.value = syntheticCourse(false);
+      serveDatabase(lessonFields({ isProContent: true }, thumbnailUrl), true);
+      const course = await renderCourseLesson();
+      expect(course.page).toContain('data-video-state="gated"');
+      expect(course.page).not.toContain(PLAYBACK_ID);
+    });
+  }
+
+  it("keeps an ordinary stored poster for the denied placeholder", async () => {
+    asViewer("signed-out");
+    const poster = "https://res.cloudinary.com/demo/image/upload/v1/lesson.png";
+    serveDatabase(lessonFields({ isProContent: true }, poster), false);
+    const { page } = await renderStandalone();
+    expect(page).toContain(poster);
+    expectNoMux(page);
+  });
 });
 
 describe("an allowed viewer still gets the player", () => {

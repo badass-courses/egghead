@@ -28,7 +28,8 @@ import { LessonProgressStatus } from "./lesson-progress-status";
 import { MuxPlayerProvider } from "./mux-player-context";
 import { getLessonVideoTranscript } from "./lesson-transcript";
 import { LessonTranscriptBody } from "./lesson-transcript-renderer";
-import { getLessonPlayback, type LessonForPage } from "./lesson";
+import type { LessonForPage } from "./lesson";
+import { getLessonPlayback } from "./lesson-playback";
 import { MarkdownContent } from "./markdown-content";
 import { collectionPath } from "./routes";
 
