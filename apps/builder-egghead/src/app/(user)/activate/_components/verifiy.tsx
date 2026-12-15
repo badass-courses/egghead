@@ -8,7 +8,17 @@ import { motion } from 'framer-motion'
 import { Button } from '@coursebuilder/ui'
 import { cn } from '@coursebuilder/ui/utils/cn'
 
-export default function Verify({ userCode }: { userCode: string }) {
+export default function Verify({
+	userCode,
+	requested,
+	expires,
+}: {
+	userCode: string
+	/** "just now" or "N minutes ago"; null for codes with no request time. */
+	requested: string | null
+	/** "in N minutes". */
+	expires: string
+}) {
 	const verifyDeviceMutation = api.deviceVerification.verify.useMutation()
 	const router = useRouter()
 	const [animate, setAnimate] = React.useState(false)
@@ -23,6 +33,17 @@ export default function Verify({ userCode }: { userCode: string }) {
 				<div className="w-full rounded-md border px-5 py-3 text-lg font-semibold dark:border-transparent dark:bg-black/75">
 					{userCode}
 				</div>
+				<p className="pt-3 text-sm text-gray-600 dark:text-gray-400">
+					{requested ? `Requested ${requested}, expires ${expires}.` : `Expires ${expires}.`}
+				</p>
+				<p
+					role="alert"
+					className="mt-4 w-full rounded-md border border-amber-500/50 px-4 py-3 text-sm font-medium"
+				>
+					Only confirm a code your own terminal just showed you. If someone sent
+					you this link or code, close this page: confirming gives them access to
+					your builder account.
+				</p>
 				<Button
 					onMouseOver={() => {
 						setAnimate(true)
