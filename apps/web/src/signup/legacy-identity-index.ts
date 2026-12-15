@@ -67,6 +67,8 @@ export const LEGACY_IDENTITY_STORE_CODES = [
   "index_run_abandoned",
   /** A completed run has a higher seq: this run can never write or complete. */
   "index_run_superseded",
+  /** The run was started under a different index key: this writer can't extend it. */
+  "index_key_mismatch",
 ] as const;
 export type LegacyIdentityStoreCode = (typeof LEGACY_IDENTITY_STORE_CODES)[number];
 
@@ -120,7 +122,12 @@ export type LegacyIdentityRow = LegacyIdentityHit & { readonly emailHmac: string
 /** The newest fully loaded run, newest by its database sequence. Rows count
  * only if that run (or a later one) wrote them: `sourceRunSeq >= seq`.
  */
-export type CompletedRun = { readonly seq: number; readonly completedAt: number };
+export type CompletedRun = {
+  readonly seq: number;
+  readonly completedAt: number;
+  /** The loader's key fingerprint; the router reads only under the same key. */
+  readonly keyFingerprint: string;
+};
 
 const hitRows = z.array(
   z.object({
@@ -132,12 +139,16 @@ const whole = z
   .string()
   .regex(/^[0-9]{1,15}$/)
   .transform(Number);
-const completedRows = z.array(z.object({ seq: whole, completedAt: whole }));
+const fingerprint = z.string().regex(/^[0-9a-f]{64}$/);
+const completedRows = z.array(
+  z.object({ seq: whole, completedAt: whole, keyFingerprint: fingerprint }),
+);
 const runStateRows = z.array(
   z.object({
     seq: whole,
     completedAt: whole.nullable(),
     abandonedAt: whole.nullable(),
+    keyFingerprint: fingerprint,
   }),
 );
 const countRows = z.array(z.object({ n: z.union([z.number(), z.string()]) }));
@@ -177,7 +188,7 @@ export function legacyIdentityIndexReader(client: SqlQueryClient) {
     newestCompletedRun: (): Promise<CompletedRun | null> =>
       sanitized("index_run_read_failed", async () => {
         const [rows] = await client.query(
-          "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt FROM egghead_LegacyIdentityIndexRun AS run WHERE run.completedAt IS NOT NULL ORDER BY run.seq DESC LIMIT 1",
+          "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt, keyFingerprint FROM egghead_LegacyIdentityIndexRun AS run WHERE run.completedAt IS NOT NULL ORDER BY run.seq DESC LIMIT 1",
         );
         return completedRows.parse(rows)[0] ?? null;
       }),
@@ -191,6 +202,8 @@ export type LegacyIdentityRun = {
   readonly inputSha256: string;
   readonly rowCount: number;
   readonly startedAt: number;
+  /** legacyIdentityKeyFingerprint of the key that hashed this run's rows. */
+  readonly keyFingerprint: string;
 };
 
 /** A started run: its id, its database sequence and its (informational) start. */
@@ -198,6 +211,10 @@ export type StartedRun = {
   readonly runId: string;
   readonly seq: number;
   readonly refreshedAt: number;
+  /** The fingerprint of the key this process hashes with. A write or completion
+   * whose fingerprint differs from the run's stored one is refused.
+   */
+  readonly keyFingerprint: string;
 };
 
 /** One transaction on the loader's dedicated connection (never a pool). */
@@ -232,7 +249,7 @@ function underLock<T>(client: SqlQueryClient, work: () => Promise<T>): Promise<T
 /** Locking read of one run's state, or a fixed refusal. */
 async function lockedRunState(client: SqlQueryClient, runId: string) {
   const [rows] = await client.query(
-    "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt, CAST(abandonedAt AS CHAR) AS abandonedAt FROM egghead_LegacyIdentityIndexRun WHERE runId = ? FOR UPDATE",
+    "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt, CAST(abandonedAt AS CHAR) AS abandonedAt, keyFingerprint FROM egghead_LegacyIdentityIndexRun WHERE runId = ? FOR UPDATE",
     [assertSourceRunId(runId)],
   );
   const state = runStateRows.parse(rows)[0];
@@ -251,6 +268,8 @@ async function superseded(client: SqlQueryClient, seq: number) {
 
 /** Loader write side. Upsert only, never delete. Idempotent: rerunning the same
  * input leaves the same (emailHmac, railsUserId, flag) set.
+ * One connection per writer, never a pool, and calls must be sequential: each
+ * method runs its own transaction on that connection.
  */
 export function legacyIdentityIndexWriter(client: SqlQueryClient) {
   return {
@@ -262,6 +281,7 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
       sanitized("index_run_start_failed", async () => {
         assertSourceRunId(run.runId);
         if (!SHA256.test(run.inputSha256)) throw new Error("invalid digest");
+        fingerprint.parse(run.keyFingerprint);
         return underLock(client, async () => {
           // Age by the database clock, under the lock: a loader whose clock is
           // wrong can neither hide a live run nor revive a dead one.
@@ -272,11 +292,16 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
           if (Number(countRows.parse(open)[0]?.n ?? 0) > 0)
             throw new StoreRefusal("index_run_open");
           await client.query(
-            "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, completedAt, abandonedAt) VALUES (?, ?, ?, ?, UTC_TIMESTAMP(3), NULL, NULL)",
-            [run.runId, run.inputSha256, run.rowCount, run.startedAt],
+            "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, completedAt, abandonedAt, keyFingerprint) VALUES (?, ?, ?, ?, UTC_TIMESTAMP(3), NULL, NULL, ?)",
+            [run.runId, run.inputSha256, run.rowCount, run.startedAt, run.keyFingerprint],
           );
           const { seq } = await lockedRunState(client, run.runId);
-          return { runId: run.runId, seq, refreshedAt: run.startedAt };
+          return {
+            runId: run.runId,
+            seq,
+            refreshedAt: run.startedAt,
+            keyFingerprint: run.keyFingerprint,
+          };
         });
       }),
     /** Explicit operator action, under the lock: marks an open run dead so a
@@ -323,6 +348,8 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
           const state = await lockedRunState(client, run.runId);
           if (state.seq !== run.seq) throw new Error("run sequence mismatch");
           if (state.abandonedAt !== null) throw new StoreRefusal("index_run_abandoned");
+          if (state.keyFingerprint !== run.keyFingerprint)
+            throw new StoreRefusal("index_key_mismatch");
           if (await superseded(client, run.seq)) throw new StoreRefusal("index_run_superseded");
           if (!values.length) return;
           const newer = "VALUES(sourceRunSeq) >= sourceRunSeq";
@@ -345,11 +372,15 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
      * if it is open, not abandoned, and no completed run has a higher seq, so
      * the eligibility floor never moves backwards.
      */
-    completeRun: (runId: string, completedAt: number) =>
+    completeRun: (run: StartedRun, completedAt: number) =>
       sanitized("index_run_complete_failed", () =>
         underLock(client, async () => {
+          const runId = run.runId;
           const state = await lockedRunState(client, runId);
+          if (state.seq !== run.seq) throw new Error("run sequence mismatch");
           if (state.abandonedAt !== null) throw new StoreRefusal("index_run_abandoned");
+          if (state.keyFingerprint !== run.keyFingerprint)
+            throw new StoreRefusal("index_key_mismatch");
           if (state.completedAt !== null) throw new Error("already complete");
           if (await superseded(client, state.seq)) throw new StoreRefusal("index_run_superseded");
           const [result] = await client.query(

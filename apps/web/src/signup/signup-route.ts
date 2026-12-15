@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
   legacyIdentityHmac,
   legacyIdentityKey,
+  legacyIdentityKeyFingerprint,
   normalizeLegacyIdentityEmail,
 } from "./legacy-identity-hmac";
 import {
@@ -67,6 +68,8 @@ export type SignupRouteReaders = {
       eligibleFromSeq: number,
     ) => Promise<readonly LegacyIdentityHit[]>;
     readonly newestCompletedRun: () => Promise<CompletedRun | null>;
+    /** Fingerprint of this process's index key. */
+    readonly keyFingerprint: () => Promise<string>;
   };
 };
 
@@ -114,6 +117,10 @@ async function readIndex(
       now - run.completedAt > LEGACY_INDEX_MAX_AGE_MS ||
       run.completedAt - now > LEGACY_INDEX_MAX_SKEW_MS
     )
+      return { kind: "unavailable" };
+    // Loaded under a different key: every lookup would miss and send live Rails
+    // subscribers to a new CB account. Treat it as no index.
+    if (run.keyFingerprint !== (await readers.legacyIndex.keyFingerprint()))
       return { kind: "unavailable" };
     return { kind: "hits", hits: await readers.legacyIndex.lookup(emailNormalized, run.seq) };
   } catch {
@@ -222,6 +229,10 @@ export function mysqlSignupRouteReaders(client: SqlQueryClient): SignupRouteRead
           ),
         ),
       newestCompletedRun: () => guarded("index_read_failed", () => index.newestCompletedRun()),
+      keyFingerprint: () =>
+        guarded("index_read_failed", async () =>
+          legacyIdentityKeyFingerprint(await legacyIdentityKey(process.env)),
+        ),
     },
   };
 }

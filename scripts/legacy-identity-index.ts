@@ -1,7 +1,7 @@
 // Legacy identity index loader. Dry-run by default: hashes the export in
 // process and prints counts only, without opening a database.
 // --apply needs EGGHEAD_LEGACY_IDENTITY_LOAD_APPROVED=true, --expect-sha256
-// matching the pinned export file, and --confirm-target user@host/database
+// matching the pinned export file, and --confirm-target user@host:port/database
 // matching both DATABASE_URL and the connected schema. It records a run marker,
 // upserts in batches, reads back, then marks the run complete. It never deletes.
 // Output is counts, the export file's sha256 and fixed refusal codes only;

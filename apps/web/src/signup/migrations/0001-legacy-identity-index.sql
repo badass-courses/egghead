@@ -43,6 +43,11 @@ CREATE TABLE egghead_LegacyIdentityIndex (
 -- abandoned or superseded, and an upsert never replaces a row written by a
 -- higher seq. An operator marks a dead run with --abandon-run (abandonedAt);
 -- an abandoned run can never write or complete again.
+-- KEY FINGERPRINT: HMAC-SHA256 of the fixed label
+-- "egghead-legacy-identity-index:v1" under the index key, hex. Not reversible
+-- and not an email digest. A loader can only extend or complete a run started
+-- under its own key, and routing treats a newest run loaded under another key
+-- as no index, so a key mismatch never sends a live Rails subscriber to cb_new.
 CREATE TABLE egghead_LegacyIdentityIndexRun (
   runId VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   inputSha256 CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
@@ -51,6 +56,7 @@ CREATE TABLE egghead_LegacyIdentityIndexRun (
   startedDbAt DATETIME(3) NOT NULL,
   completedAt BIGINT UNSIGNED NULL,
   abandonedAt BIGINT UNSIGNED NULL,
+  keyFingerprint CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   seq BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   PRIMARY KEY (runId),
   UNIQUE KEY legacy_identity_run_seq (seq),

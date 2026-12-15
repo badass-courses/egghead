@@ -108,6 +108,25 @@ export const normalizeLegacyIdentityEmail = normalizeSuppressionEmail;
 export async function legacyIdentityHmac(email: string, key: LegacyIdentityKey): Promise<string> {
   const normalized = normalizeLegacyIdentityEmail(email);
   if (!normalized) throw new Error("Legacy identity email missing");
-  const bytes = await crypto.subtle.sign("HMAC", key.key, new TextEncoder().encode(normalized));
+  return hmacHex(key, normalized);
+}
+
+async function hmacHex(key: LegacyIdentityKey, text: string) {
+  const bytes = await crypto.subtle.sign("HMAC", key.key, new TextEncoder().encode(text));
   return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/** Fixed fingerprint label. It has no "@", so it is never a normalised email
+ * and its digest can never equal a row digest.
+ */
+export const LEGACY_IDENTITY_KEY_FINGERPRINT_LABEL = "egghead-legacy-identity-index:v1";
+
+/**
+ * Non-reversible fingerprint of the index key: HMAC-SHA256 of a fixed label
+ * under that key, lowercase hex. Every run row stores its loader's; the router
+ * and any resuming loader compare their own, so an index loaded under one key
+ * is never read or extended under another.
+ */
+export function legacyIdentityKeyFingerprint(key: LegacyIdentityKey): Promise<string> {
+  return hmacHex(key, LEGACY_IDENTITY_KEY_FINGERPRINT_LABEL);
 }

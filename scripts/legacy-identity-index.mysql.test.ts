@@ -9,7 +9,11 @@ import { after, before, test } from "node:test";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import mysql from "mysql2/promise";
 import { z } from "zod";
-import { legacyIdentityHmac, legacyIdentityKey } from "../apps/web/src/signup/legacy-identity-hmac";
+import {
+  legacyIdentityHmac,
+  legacyIdentityKey,
+  legacyIdentityKeyFingerprint,
+} from "../apps/web/src/signup/legacy-identity-hmac";
 import {
   LegacyIdentityStoreFailed,
   OPEN_RUN_BOUND_MS,
@@ -61,6 +65,10 @@ const keys = {
   EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: SUPPRESSION_KEY,
 };
 const ON = { ...keys, EGGHEAD_NATIVE_SIGNUP_ENABLED: "1" };
+/** The fingerprint of the test index key, as every run started here stores it. */
+const KEY_FINGERPRINT = await legacyIdentityKeyFingerprint(await legacyIdentityKey(keys));
+/** A second valid index key: a different key, as a misconfigured deploy would hold. */
+const OTHER_INDEX_KEY = "b7".repeat(32);
 const db = await mysql.createConnection({
   uri: server.href,
   multipleStatements: false,
@@ -161,6 +169,10 @@ async function runSeq(runId: string) {
   const run = (await runs()).find((candidate) => candidate.runId === runId);
   assert.ok(run);
   return Number(run.seq);
+}
+/** How a resuming process names a run it started earlier, under `fingerprint`. */
+async function startedOf(runId: string, refreshedAt: number, fingerprint = KEY_FINGERPRINT) {
+  return { runId, seq: await runSeq(runId), refreshedAt, keyFingerprint: fingerprint };
 }
 async function runs() {
   const [rows] = await db.query(
@@ -288,7 +300,10 @@ void test("a partial load never makes the index fresh: rows present, run incompl
   assert.equal(again.status, 1);
   assert.match(again.stderr, /index_run_abandon_failed/);
   await assert.rejects(
-    legacyIdentityIndexWriter(db).completeRun(legacyIdentityRunId(sha256, startedAt), Date.now()),
+    legacyIdentityIndexWriter(db).completeRun(
+      await startedOf(legacyIdentityRunId(sha256, startedAt), startedAt),
+      Date.now(),
+    ),
     /index_run_abandoned/,
   );
 });
@@ -393,6 +408,7 @@ void test("loader: dry-run counts, wrong targets refused, apply twice is idempot
       "egghead_LegacyIdentityIndexRun.startedDbAt",
       "egghead_LegacyIdentityIndexRun.completedAt",
       "egghead_LegacyIdentityIndexRun.abandonedAt",
+      "egghead_LegacyIdentityIndexRun.keyFingerprint",
       "egghead_LegacyIdentityIndexRun.seq",
     ],
   );
@@ -473,6 +489,52 @@ void test("routing against native MySQL: every route and reason", async () => {
   logs.push(...captured);
 });
 
+void test("key mismatch: an index loaded under one key is never read or extended under another", async () => {
+  // Routing with a different (valid) index key: the newest run's fingerprint
+  // differs, so no index, never cb_new for the live Rails subscriber.
+  const other = { ...ON, EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: OTHER_INDEX_KEY };
+  assert.deepEqual(await routeFor(PEOPLE.live, { env: other }), {
+    kind: "rails",
+    reason: "index_unavailable",
+  });
+  assert.deepEqual(await routeFor(PEOPLE.fresh, { env: other }), {
+    kind: "rails",
+    reason: "index_unavailable",
+  });
+  // The same index under its own key still routes normally.
+  assert.deepEqual(await routeFor(PEOPLE.live), {
+    kind: "rails",
+    reason: "live_rails_subscription",
+  });
+  // A run started under key A, resumed by a process holding key B, is refused.
+  await sleep(1100);
+  const startedAt = Date.now();
+  await assert.rejects(
+    applyLegacyIdentityLoad(crashingAfter(1), await plan(), {
+      inputSha256: sha256,
+      startedAt,
+      batchSize: 2,
+    }),
+    /legacy_identity_load_failed: writer_failed/,
+  );
+  const runId = legacyIdentityRunId(sha256, startedAt);
+  const otherKey = await legacyIdentityKey({ EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: OTHER_INDEX_KEY });
+  const otherPlan = await planLegacyIdentityLoad(
+    parseLegacyIdentityExport(exportLines()),
+    otherKey,
+  );
+  assert.notEqual(otherPlan.keyFingerprint, KEY_FINGERPRINT);
+  const resumed = await startedOf(runId, startedAt, otherPlan.keyFingerprint);
+  const writer = legacyIdentityIndexWriter(db);
+  const rowsBefore = await indexRows();
+  await assert.rejects(writer.upsert(otherPlan.rows, resumed), /index_key_mismatch/);
+  await assert.rejects(writer.completeRun(resumed, Date.now()), /index_key_mismatch/);
+  // Nothing written under key B, and the run is still incomplete.
+  assert.deepEqual(await indexRows(), rowsBefore);
+  assert.equal((await runs()).find((run) => run.runId === runId)?.completedAt, null);
+  abandonViaCli(runId);
+});
+
 void test("completed run 1 then crashed run 2: touched and untouched rows route correctly, freshness is not extended", async () => {
   const existingRuns = await runs();
   const lastCompleted = existingRuns.findLast((run) => run.completedAt !== null);
@@ -549,9 +611,12 @@ void test("overlapping loads: a resumed older run cannot revert rows a newer com
   });
   // Run 2's process wakes up anyway, its clock now ahead of everyone's. It
   // can't write and can't complete: it was abandoned.
-  const run2Started = { runId: run2, seq: await runSeq(run2), refreshedAt: Date.now() + 3_600_000 };
+  const run2Started = await startedOf(run2, Date.now() + 3_600_000);
   await assert.rejects(writer.upsert(plan2.rows, run2Started), /index_run_abandoned/);
-  await assert.rejects(writer.completeRun(run2, Date.now() + 3_600_000), /index_run_abandoned/);
+  await assert.rejects(
+    writer.completeRun(run2Started, Date.now() + 3_600_000),
+    /index_run_abandoned/,
+  );
   // Every run-3 row keeps run 3's seq, stamp and flag: still eligible, still live.
   const rows = await indexRows();
   assert.equal(rows.length, EXPECTED_COUNTS.indexRows);
@@ -600,17 +665,21 @@ void test("expired un-abandoned run: its late writes can't regress newer rows, a
     inputSha256: "b".repeat(64),
     rowCount: plan3.rows.length,
     startedAt: Date.now(),
+    keyFingerprint: KEY_FINGERPRINT,
   });
-  const run2Started = { runId: run2, seq: await runSeq(run2), refreshedAt: startedRun2 };
+  const run2Started = await startedOf(run2, startedRun2);
   assert.ok(run3.seq > run2Started.seq);
   await writer.upsert(plan3.rows, run3);
   // Run 2 resumes with a clock far ahead and rewrites every row. Nothing has
   // superseded it yet, so the batch runs, but seq ordering keeps run 3's rows.
   await writer.upsert(plan2.rows, { ...run2Started, refreshedAt: Date.now() + 3_600_000 });
   assert.equal(await writer.countRun(run3), EXPECTED_COUNTS.indexRows);
-  await writer.completeRun(run3.runId, Date.now());
+  await writer.completeRun(run3, Date.now());
   // Now superseded: run 2 can neither write nor complete, whatever its clock says.
-  await assert.rejects(writer.completeRun(run2, Date.now() + 3_600_000), /index_run_superseded/);
+  await assert.rejects(
+    writer.completeRun(run2Started, Date.now() + 3_600_000),
+    /index_run_superseded/,
+  );
   await assert.rejects(writer.upsert(plan2.rows, run2Started), /index_run_superseded/);
   const floor = await legacyIdentityIndexReader(db).newestCompletedRun();
   assert.equal(floor?.seq, run3.seq);
@@ -685,6 +754,7 @@ async function raceStarts(level: "READ COMMITTED" | "REPEATABLE READ", startedAt
           inputSha256: sha,
           rowCount: 1,
           startedAt,
+          keyFingerprint: KEY_FINGERPRINT,
         });
       }),
     );
@@ -725,6 +795,7 @@ void test("open-run age is the database's clock, never the loader's", async () =
     inputSha256: "6".repeat(64),
     rowCount: 1,
     startedAt: behind,
+    keyFingerprint: KEY_FINGERPRINT,
   });
   await assert.rejects(
     writer.startRun({
@@ -732,6 +803,7 @@ void test("open-run age is the database's clock, never the loader's", async () =
       inputSha256: "7".repeat(64),
       rowCount: 1,
       startedAt: Date.now(),
+      keyFingerprint: KEY_FINGERPRINT,
     }),
     /index_run_open/,
   );
@@ -740,12 +812,13 @@ void test("open-run age is the database's clock, never the loader's", async () =
   // does not block, even though its loader stamped it with today's time.
   const stale = Date.now();
   await db.query(
-    "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt) VALUES (?, ?, 1, ?, UTC_TIMESTAMP(3) - INTERVAL ? MICROSECOND)",
+    "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, keyFingerprint) VALUES (?, ?, 1, ?, UTC_TIMESTAMP(3) - INTERVAL ? MICROSECOND, ?)",
     [
       legacyIdentityRunId("3".repeat(64), stale),
       "3".repeat(64),
       stale,
       (OPEN_RUN_BOUND_MS + 60_000) * 1000,
+      KEY_FINGERPRINT,
     ],
   );
   const fresh = Date.now() + 1000;
@@ -754,6 +827,7 @@ void test("open-run age is the database's clock, never the loader's", async () =
     inputSha256: "4".repeat(64),
     rowCount: 1,
     startedAt: fresh,
+    keyFingerprint: KEY_FINGERPRINT,
   });
   abandonViaCli(legacyIdentityRunId("4".repeat(64), fresh));
 });
@@ -786,14 +860,10 @@ async function raceBatchAgainstCompletion(
     const olderSha = tag.repeat(64);
     const older = legacyIdentityRunId(olderSha, Date.now());
     await db.query(
-      "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt) VALUES (?, ?, 1, ?, UTC_TIMESTAMP(3) - INTERVAL ? MICROSECOND)",
-      [older, olderSha, Date.now(), (OPEN_RUN_BOUND_MS + 60_000) * 1000],
+      "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, keyFingerprint) VALUES (?, ?, 1, ?, UTC_TIMESTAMP(3) - INTERVAL ? MICROSECOND, ?)",
+      [older, olderSha, Date.now(), (OPEN_RUN_BOUND_MS + 60_000) * 1000, KEY_FINGERPRINT],
     );
-    const olderRun = {
-      runId: older,
-      seq: await runSeq(older),
-      refreshedAt: Date.now() + 3_600_000,
-    };
+    const olderRun = await startedOf(older, Date.now() + 3_600_000);
     // The newer run starts normally: the older one no longer blocks it.
     const newerSha = String.fromCharCode(tag.charCodeAt(0) + 1).repeat(64);
     const newer = await legacyIdentityIndexWriter(db).startRun({
@@ -801,6 +871,7 @@ async function raceBatchAgainstCompletion(
       inputSha256: newerSha,
       rowCount: 0,
       startedAt: Date.now(),
+      keyFingerprint: KEY_FINGERPRINT,
     });
     assert.ok(newer.seq > olderRun.seq);
     // A row only the older run knows about.
@@ -817,7 +888,7 @@ async function raceBatchAgainstCompletion(
         if (sql.startsWith("INSERT INTO egghead_LegacyIdentityIndex (")) {
           // The batch has passed its checks. Now the newer run tries to complete.
           completion = legacyIdentityIndexWriter(completeConnection)
-            .completeRun(newer.runId, Date.now())
+            .completeRun(newer, Date.now())
             .finally(() => {
               completionSettled = true;
             });
@@ -858,8 +929,8 @@ void test("a completion in the future beyond the stated skew is not freshness", 
   const future = Date.now() + LEGACY_INDEX_MAX_SKEW_MS + 60_000;
   const runId = legacyIdentityRunId("5".repeat(64), future);
   await db.query(
-    "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, completedAt) VALUES (?, ?, 0, ?, UTC_TIMESTAMP(3), ?)",
-    [runId, "5".repeat(64), future - 1000, future],
+    "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, completedAt, keyFingerprint) VALUES (?, ?, 0, ?, UTC_TIMESTAMP(3), ?, ?)",
+    [runId, "5".repeat(64), future - 1000, future, KEY_FINGERPRINT],
   );
   // Seqs here cross a digit boundary: newest must be numeric, not text order.
   const insertedSeq = await runSeq(runId);

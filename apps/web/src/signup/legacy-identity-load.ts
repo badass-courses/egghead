@@ -3,6 +3,7 @@ import { z } from "zod";
 import { mapInOrder } from "../subscriptions/grants/in-order";
 import {
   legacyIdentityHmac,
+  legacyIdentityKeyFingerprint,
   normalizeLegacyIdentityEmail,
   type LegacyIdentityKey,
 } from "./legacy-identity-hmac";
@@ -70,6 +71,8 @@ export type LegacyIdentityLoadCounts = {
 export type LegacyIdentityLoadPlan = {
   readonly counts: LegacyIdentityLoadCounts;
   readonly rows: readonly LegacyIdentityRow[];
+  /** Fingerprint of the key that hashed `rows`; stored on the run. */
+  readonly keyFingerprint: string;
 };
 
 const HASH_CHUNK = 1000;
@@ -122,6 +125,7 @@ export async function planLegacyIdentityLoad(
   for (const row of rows) idsPerHmac.set(row.emailHmac, (idsPerHmac.get(row.emailHmac) ?? 0) + 1);
   return {
     rows,
+    keyFingerprint: await legacyIdentityKeyFingerprint(key),
     counts: {
       rows: records.length,
       skippedEmptyEmail,
@@ -153,11 +157,11 @@ async function writerStep<T>(work: () => Promise<T>): Promise<T> {
   try {
     return await work();
   } catch (error) {
-    throw new LegacyIdentityLoadFailed(
-      error instanceof LegacyIdentityStoreFailed && isLegacyIdentityStoreCode(error.code)
-        ? error.code
-        : "writer_failed",
-    );
+    if (!(error instanceof LegacyIdentityStoreFailed))
+      throw new LegacyIdentityLoadFailed("writer_failed");
+    // Read once: the checked value is the value used.
+    const code: unknown = error.code;
+    throw new LegacyIdentityLoadFailed(isLegacyIdentityStoreCode(code) ? code : "writer_failed");
   }
 }
 
@@ -180,6 +184,7 @@ export async function applyLegacyIdentityLoad(
       inputSha256: run.inputSha256,
       rowCount: plan.rows.length,
       startedAt: run.startedAt,
+      keyFingerprint: plan.keyFingerprint,
     }),
   );
   const batches = (
@@ -189,7 +194,7 @@ export async function applyLegacyIdentityLoad(
   ).length;
   const stamped = await writerStep(() => writer.countRun(started));
   if (stamped !== plan.rows.length) throw new LegacyIdentityLoadRefused("readback_mismatch");
-  const completedAt = (run.now ?? Date.now)();
-  await writerStep(() => writer.completeRun(runId, completedAt));
+  // The injected clock runs inside the guard too.
+  await writerStep(() => writer.completeRun(started, (run.now ?? Date.now)()));
   return { runId, seq: started.seq, batches, upserted: plan.rows.length, stamped };
 }

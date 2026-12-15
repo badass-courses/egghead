@@ -1,7 +1,7 @@
 // Pure contract for the legacy identity index and start-time sign-up routing.
 // The native MySQL proof is legacy-identity-index.mysql.test.ts.
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,9 +11,11 @@ import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasur
 import { mysqlConnectionOptionsFromUrl } from "../apps/web/src/db/local-docker";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import {
+  LEGACY_IDENTITY_KEY_FINGERPRINT_LABEL,
   LegacyIdentityKeyRefused,
   legacyIdentityHmac,
   legacyIdentityKey,
+  legacyIdentityKeyFingerprint,
   normalizeLegacyIdentityEmail,
 } from "../apps/web/src/signup/legacy-identity-hmac";
 import {
@@ -58,7 +60,9 @@ import {
 
 const env = { EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: LEGACY_KEY };
 const NOW = 1_800_000_000_000;
-const RUN: CompletedRun = { seq: 41, completedAt: NOW - 1000 };
+/** The real fingerprint of the test index key, as the loader stores it. */
+const KEY_FINGERPRINT = await legacyIdentityKeyFingerprint(await legacyIdentityKey(env));
+const RUN: CompletedRun = { seq: 41, completedAt: NOW - 1000, keyFingerprint: KEY_FINGERPRINT };
 const on = <T>(work: () => Promise<T>) => withEnv({ EGGHEAD_NATIVE_SIGNUP_ENABLED: "1" }, work);
 
 void test("key: missing, malformed or uppercase is refused, and the message carries no key", async () => {
@@ -172,6 +176,22 @@ void test("normalisation parity: exactly the suppression normaliser, so both agr
   await assert.rejects(legacyIdentityHmac(" \t ", key), /missing/);
 });
 
+void test("key fingerprint: HMAC-SHA256 of the fixed label under the index key, never an email digest", async () => {
+  const key = await legacyIdentityKey(env);
+  const other = await legacyIdentityKey({ EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: "b7".repeat(32) });
+  const expected = createHmac("sha256", Buffer.from(LEGACY_KEY, "hex"))
+    .update(LEGACY_IDENTITY_KEY_FINGERPRINT_LABEL, "utf8")
+    .digest("hex");
+  assert.equal(await legacyIdentityKeyFingerprint(key), expected);
+  assert.match(expected, /^[0-9a-f]{64}$/);
+  assert.notEqual(await legacyIdentityKeyFingerprint(other), expected);
+  // The label is not an email, so no row digest can equal the fingerprint.
+  assert.ok(!LEGACY_IDENTITY_KEY_FINGERPRINT_LABEL.includes("@"));
+  // The plan carries the fingerprint of the key that hashed its rows.
+  const plan = await planLegacyIdentityLoad(parseLegacyIdentityExport(exportLines()), key);
+  assert.equal(plan.keyFingerprint, expected);
+});
+
 type Fake = {
   suppressed?: boolean;
   existing?: boolean;
@@ -179,6 +199,8 @@ type Fake = {
   hits?: readonly LegacyIdentityHit[];
   run?: CompletedRun | null;
   indexError?: boolean;
+  /** This process's key fingerprint; defaults to the run's. */
+  keyFingerprint?: string;
 };
 
 function fakeReaders(fake: Fake) {
@@ -198,6 +220,10 @@ function fakeReaders(fake: Fake) {
       newestCompletedRun: async () => (
         calls.push("freshness"),
         fake.run === undefined ? RUN : fake.run
+      ),
+      keyFingerprint: async () => (
+        calls.push("fingerprint"),
+        fake.keyFingerprint ?? KEY_FINGERPRINT
       ),
     },
   };
@@ -279,21 +305,33 @@ void test("routing table: every route and reason, index before the CB account", 
     [{ indexError: true }, { kind: "rails", reason: "index_unavailable" }],
     [{ run: null }, { kind: "rails", reason: "index_unavailable" }],
     [
-      { run: { seq: 1, completedAt: NOW - LEGACY_INDEX_MAX_AGE_MS - 1 } },
+      { run: { ...RUN, seq: 1, completedAt: NOW - LEGACY_INDEX_MAX_AGE_MS - 1 } },
       { kind: "rails", reason: "index_unavailable" },
     ],
-    [{ run: { seq: 1, completedAt: NOW - LEGACY_INDEX_MAX_AGE_MS }, hits: [] }, { kind: "cb_new" }],
+    [
+      { run: { ...RUN, seq: 1, completedAt: NOW - LEGACY_INDEX_MAX_AGE_MS }, hits: [] },
+      { kind: "cb_new" },
+    ],
     // A completion in the future: within the stated skew it counts, beyond it never.
     [
-      { run: { seq: 1, completedAt: NOW + LEGACY_INDEX_MAX_SKEW_MS }, hits: [] },
+      { run: { ...RUN, seq: 1, completedAt: NOW + LEGACY_INDEX_MAX_SKEW_MS }, hits: [] },
       { kind: "cb_new" },
     ],
     [
-      { run: { seq: 1, completedAt: NOW + LEGACY_INDEX_MAX_SKEW_MS + 1 }, hits: [] },
+      { run: { ...RUN, seq: 1, completedAt: NOW + LEGACY_INDEX_MAX_SKEW_MS + 1 }, hits: [] },
       { kind: "rails", reason: "index_unavailable" },
     ],
     [
-      { run: { seq: 1, completedAt: NOW + 365 * 24 * 60 * 60 * 1000 }, hits: [] },
+      { run: { ...RUN, seq: 1, completedAt: NOW + 365 * 24 * 60 * 60 * 1000 }, hits: [] },
+      { kind: "rails", reason: "index_unavailable" },
+    ],
+    // Loaded under another key: a live subscriber would be a miss, so no index at all.
+    [
+      { keyFingerprint: "0".repeat(64), hits: [hit(1, true)] },
+      { kind: "rails", reason: "index_unavailable" },
+    ],
+    [
+      { keyFingerprint: "0".repeat(64), hits: [] },
       { kind: "rails", reason: "index_unavailable" },
     ],
   ];
@@ -307,8 +345,19 @@ void test("routing table: every route and reason, index before the CB account", 
 void test("read order and eligibility floor: the index lookup is bounded by the newest completed run's seq", async () => {
   assert.deepEqual((await route({ suppressed: true, existing: true })).calls, ["suppression"]);
   const { calls, floors } = await route({ existing: true, hits: [hit(1)] });
-  assert.deepEqual(calls, ["suppression", "freshness", "index", "cb-link", "cb-user"]);
+  assert.deepEqual(calls, [
+    "suppression",
+    "freshness",
+    "fingerprint",
+    "index",
+    "cb-link",
+    "cb-user",
+  ]);
   assert.deepEqual(floors, [RUN.seq]);
+  // A key mismatch stops before the lookup: no digest under the wrong key is read.
+  const mismatch = await route({ keyFingerprint: "0".repeat(64), hits: [hit(1)] });
+  assert.deepEqual(mismatch.calls, ["suppression", "freshness", "fingerprint"]);
+  assert.deepEqual(mismatch.floors, []);
 });
 
 const LEAK = "leaky.person@example.test";
@@ -352,7 +401,16 @@ function failingOn(pattern: RegExp): SqlQueryClient {
     query: async (sql: string) => {
       if (pattern.test(sql)) throw driverError();
       if (sql.includes("LegacyIdentityIndexRun"))
-        return [[{ seq: String(RUN.seq), completedAt: String(RUN.completedAt) }], []];
+        return [
+          [
+            {
+              seq: String(RUN.seq),
+              completedAt: String(RUN.completedAt),
+              keyFingerprint: RUN.keyFingerprint,
+            },
+          ],
+          [],
+        ];
       // One Rails hit, so the linked-id read is reached too.
       if (sql.includes("FROM egghead_LegacyIdentityIndex AS li WHERE"))
         return [[{ railsUserId: "7001", hasLiveRailsSubscription: 0 }], []];
@@ -387,11 +445,18 @@ async function storeCases(client: SqlQueryClient) {
   const reader = legacyIdentityIndexReader(client);
   const writer = legacyIdentityIndexWriter(client);
   const runId = legacyIdentityRunId("c".repeat(64), NOW);
+  const started = { runId, seq: 1, refreshedAt: NOW, keyFingerprint: KEY_FINGERPRINT };
   const cases: readonly [Promise<unknown>, string][] = [
     [reader.lookup(LEAK_HMAC, 1), "index_lookup_failed"],
     [reader.newestCompletedRun(), "index_run_read_failed"],
     [
-      writer.startRun({ runId, inputSha256: "c".repeat(64), rowCount: 1, startedAt: NOW }),
+      writer.startRun({
+        runId,
+        inputSha256: "c".repeat(64),
+        rowCount: 1,
+        startedAt: NOW,
+        keyFingerprint: KEY_FINGERPRINT,
+      }),
       "index_run_start_failed",
     ],
     [
@@ -403,12 +468,12 @@ async function storeCases(client: SqlQueryClient) {
             hasLiveRailsSubscription: false,
           },
         ],
-        { runId, seq: 1, refreshedAt: NOW },
+        started,
       ),
       "index_upsert_failed",
     ],
-    [writer.countRun({ runId, seq: 1, refreshedAt: NOW }), "index_count_failed"],
-    [writer.completeRun(runId, NOW), "index_run_complete_failed"],
+    [writer.countRun(started), "index_count_failed"],
+    [writer.completeRun(started, NOW), "index_run_complete_failed"],
     [writer.abandonRun(runId, NOW), "index_run_abandon_failed"],
   ];
   // Each method's own code: never the thrown error's code, object or properties.
@@ -423,7 +488,12 @@ void test("apply: whatever the writer throws, a new fixed value-free error comes
   const key = await legacyIdentityKey(env);
   const plan = await planLegacyIdentityLoad(parseLegacyIdentityExport(exportLines()), key);
   const real = legacyIdentityIndexWriter(broken);
-  const started = { runId: legacyIdentityRunId("c".repeat(64), NOW), seq: 1, refreshedAt: NOW };
+  const started = {
+    runId: legacyIdentityRunId("c".repeat(64), NOW),
+    seq: 1,
+    refreshedAt: NOW,
+    keyFingerprint: plan.keyFingerprint,
+  };
   const healthy: typeof real = {
     ...real,
     startRun: async () => started,
