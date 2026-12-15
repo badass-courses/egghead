@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
 import { isSignupGuestCustomer, NATIVE_SIGNUP_MARK } from "@egghead/core/membership-offer";
-import { and, eq, ne } from "drizzle-orm";
+import { and, eq, notInArray } from "drizzle-orm";
 import { z } from "zod";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { nativeSignupIntents } from "../db/native-signup-intents";
@@ -240,7 +240,8 @@ async function recordPark(
   park: SignupPark,
 ): Promise<never> {
   // A fulfilled intent stays fulfilled: an overlap never touches the first seat.
-  // Support has NATIVE_SIGNUP_PARKED_RETENTION_MS; then retention clears it.
+  // Support has NATIVE_SIGNUP_PARKED_RETENTION_MS from the first park; then
+  // retention clears it. A redelivered park keeps that expiry (Sol r3 pay p7).
   const now = deps.now();
   await deps.db
     .update(nativeSignupIntents)
@@ -254,7 +255,7 @@ async function recordPark(
         eq(nativeSignupIntents.intentId, bound.intentId),
         // Only the intent this buyer's address started (Sol r2 pay p5).
         eq(nativeSignupIntents.identityHmac, bound.identityHmac),
-        ne(nativeSignupIntents.state, "fulfilled"),
+        notInArray(nativeSignupIntents.state, ["fulfilled", "parked"]),
       ),
     );
   reportSubscriptionAlert("signup-parked", {
@@ -295,30 +296,45 @@ export async function fulfillNativeSignupCheckout(
   // paid address must have started that intent before any park can write to
   // it; a missing or mismatched intent holds the buyer and changes nothing.
   const [bound] = await deps.db
-    .select({ identityHmac: nativeSignupIntents.identityHmac })
+    .select({
+      identityHmac: nativeSignupIntents.identityHmac,
+      state: nativeSignupIntents.state,
+      sessionId: nativeSignupIntents.sessionId,
+      userId: nativeSignupIntents.userId,
+    })
     .from(nativeSignupIntents)
     .where(eq(nativeSignupIntents.intentId, guest.intentId))
     .limit(1);
   if (!bound || bound.identityHmac !== identityHmac) holdBuyer();
+  // Sol r3 pay p4: a redelivery of the session that fulfilled this intent is
+  // recognised before any pre-lock check, since those would see the seat this
+  // session made. The transaction re-checks it under the lock.
+  const replay =
+    bound.state === "fulfilled" && bound.sessionId === signed.id && bound.userId !== null;
   try {
     if (
+      !replay &&
       signed.livemode &&
       !(await hasCheckoutReceipt("announcement", signed.id)) &&
       (await deps.billingOverlap(guest.email, signed.customer, signed.subscription))
     )
       throw new SignupPark("signup-park-overlap", "billing");
-    const route = await resolvePaidSignupRoute(
-      { emailNormalized: guest.email, now: now.getTime() },
-      deps.routeReaders,
-    );
-    if (route.kind === "rails") throw new SignupPark("signup-park-rails", route.reason);
-    const [known] = await deps.db
-      .select({ id: users.id })
-      .from(users)
-      .where(eq(users.email, guest.email))
-      .limit(1);
+    const route = replay
+      ? null
+      : await resolvePaidSignupRoute(
+          { emailNormalized: guest.email, now: now.getTime() },
+          deps.routeReaders,
+        );
+    if (route?.kind === "rails") throw new SignupPark("signup-park-rails", route.reason);
+    const [known] = route
+      ? await deps.db
+          .select({ id: users.id })
+          .from(users)
+          .where(eq(users.email, guest.email))
+          .limit(1)
+      : [];
     if (
-      route.kind === "existing_cb_account" &&
+      route?.kind === "existing_cb_account" &&
       known &&
       (await deps.existingUserHasMembership(known.id))
     )
@@ -352,6 +368,9 @@ export async function fulfillNativeSignupCheckout(
       if (duplicate && locked.userId) {
         if (existing?.id !== locked.userId) holdBuyer();
         userId = locked.userId;
+      } else if (!route) {
+        // Read as a replay, but no longer one under the lock.
+        holdBuyer();
       } else if (route.kind === "existing_cb_account") {
         if (!existing || existing.id !== known?.id) holdBuyer();
         // Re-check now that this transaction holds the user row. Signed-in
@@ -377,11 +396,13 @@ export async function fulfillNativeSignupCheckout(
           createdAt: now,
         });
       }
+      // Sol r3 pay p6: the identity is bound by now, so suppression (or the
+      // erasure sentinel) parks this intent like the route's suppressed park.
       if (
         isErasureSentinelUser({ id: userId, email: guest.email }) ||
         (await deps.isSuppressed(tx, guest.email))
       )
-        holdBuyer();
+        throw new SignupPark("signup-park-rails", "suppressed");
       const { organization } = await ensurePersonalOrganizationIn(tx, {
         id: userId,
         email: guest.email,

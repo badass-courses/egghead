@@ -105,10 +105,16 @@ async function issueOnce(
         .set(
           intent.state === "fulfilled"
             ? {
-                // A new intent: the old one's session belongs to its own payment.
+                // A new intent: the old one's session, attempt and account
+                // belong to its own payment (Sol r3 data d2). The new intent
+                // id means attempt 0 can't replay an old idempotency key.
                 intentId,
                 email: input.emailNormalized,
                 state: "started",
+                userId: null,
+                attempt: 0,
+                attemptStartedAt: null,
+                attemptOrder: null,
                 sessionId: null,
                 sessionExpiresAt: null,
                 expiresAt,
@@ -295,7 +301,15 @@ export async function claimSignupCheckoutLink(
  */
 export async function beginSignupCheckoutAttempt(
   database: Database,
-  input: { readonly claimed: ClaimedSignupCheckout; readonly now: Date },
+  input: {
+    readonly claimed: ClaimedSignupCheckout;
+    readonly now: Date;
+    /** Sol r3 pay p1: a recovery that saw no order begins only while the
+     * attempt is still `opening` with no order, so a claimant that pinned
+     * (and maybe recorded) since keeps its session.
+     */
+    readonly condition?: "unpinned" | undefined;
+  },
 ): Promise<ClaimedSignupCheckout | null> {
   const { claimed } = input;
   try {
@@ -314,7 +328,12 @@ export async function beginSignupCheckoutAttempt(
             eq(nativeSignupIntents.identityHmac, claimed.identityHmac),
             eq(nativeSignupIntents.intentId, claimed.intentId),
             eq(nativeSignupIntents.attempt, claimed.attempt),
-            inArray(nativeSignupIntents.state, ["opening", "session_open"]),
+            input.condition === "unpinned"
+              ? and(
+                  eq(nativeSignupIntents.state, "opening"),
+                  isNull(nativeSignupIntents.attemptOrder),
+                )
+              : inArray(nativeSignupIntents.state, ["opening", "session_open"]),
           ),
         ),
     );
@@ -443,7 +462,9 @@ const RETENTION_MAX_BATCHES = 1000;
 /** Parked intents expire too: parking sets expiresAt to the park time plus
  * NATIVE_SIGNUP_PARKED_RETENTION_MS. Only fulfilled intents are kept.
  */
-const RETAINED_STATES = [...OPEN_STATES, "parked"] as const;
+// Sol r3 data d1: fulfilled intents go too, seven days after their expiry
+// (well past Stripe's three-day redelivery window). Their email is already null.
+const RETAINED_STATES = [...OPEN_STATES, "parked", "fulfilled"] as const;
 
 /** Unlifted suppression rows for these identities: a subquery, so a write
  * re-checks the erasure at the moment it runs.

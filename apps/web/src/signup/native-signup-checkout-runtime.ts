@@ -107,6 +107,7 @@ function readSession(session: StripeSession): SignupStripeSession {
     clientReferenceId: session.client_reference_id,
     metadataIntentId: session.metadata?.["signup_intent_id"] ?? null,
     metadataPriceId: session.metadata?.["priceId"] ?? null,
+    metadataStripePriceId: session.metadata?.["stripePriceId"] ?? null,
     expiresAt: session.expires_at,
     livemode: session.livemode,
   };
@@ -118,7 +119,8 @@ export type SignupAttemptStore = Pick<SignupSessionPorts, "begin" | "pin" | "rec
 export function runtimeSignupAttemptStore(): SignupAttemptStore {
   const database = getMembershipDatabase();
   return {
-    begin: (claimed) => beginSignupCheckoutAttempt(database, { claimed, now: new Date() }),
+    begin: (claimed, condition) =>
+      beginSignupCheckoutAttempt(database, { claimed, now: new Date(), condition }),
     pin: (claimed, order) => pinSignupCheckoutOrder(database, { claimed, order, now: new Date() }),
     record: (claimed, session) =>
       recordSignupCheckoutSession(database, {
@@ -161,14 +163,21 @@ export function signupSessionPorts(
         : await openLocalSession(stripe, owner, body);
       return created.id;
     },
+    // The close's own result: a buyer who paid meanwhile is `complete` (Sol r3 pay p2).
     expire: async (sessionId) => {
       if (live)
-        await expireBuilderSignupCheckout({
+        return expireBuilderSignupCheckout({
           action: "signup-expire",
           signupIntentId: intentId,
           sessionId,
         });
-      else await stripe.checkout.sessions.expire(sessionId);
+      const session = await stripe.checkout.sessions.retrieve(sessionId);
+      if (session.status === "complete") return "complete";
+      if (session.status === "expired") return "expired";
+      const closed = await stripe.checkout.sessions.expire(sessionId);
+      if (closed.status !== "expired")
+        throw new FixedMessageError("Invalid Stripe checkout session");
+      return "expired";
     },
     billingElsewhere: (emailNormalized) => hasOverlappingBilling(stripe, emailNormalized),
     ...store,

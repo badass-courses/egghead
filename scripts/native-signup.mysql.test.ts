@@ -166,15 +166,65 @@ void test("retention: the email goes at expiry; the row and its token go after t
   await sweep(new Date(NOW.getTime() + DAY + NATIVE_SIGNUP_RETENTION_GRACE_MS + 1));
   assert.equal(await intent(id), null);
   assert.deepEqual(await tokens(id), []);
-  // A fulfilled intent is never removed by the grace rule.
+  // Sol r3 data d1: a fulfilled intent (email already null) stays through
+  // Stripe's redelivery window and goes at expiry plus the grace, with its token.
   const kept = hmac(6);
   issued(await issue(kept));
   await db.query(
-    "UPDATE egghead_NativeSignupIntent SET state = 'fulfilled' WHERE identityHmac = ?",
+    "UPDATE egghead_NativeSignupIntent SET state = 'fulfilled', email = NULL, userId = 'u-kept' WHERE identityHmac = ?",
     [kept],
   );
-  await sweep(new Date(NOW.getTime() + 365 * DAY));
+  await sweep(new Date(NOW.getTime() + DAY + NATIVE_SIGNUP_RETENTION_GRACE_MS - 1000));
   assert.equal((await intent(kept))?.state, "fulfilled");
+  assert.equal((await tokens(kept)).length, 1);
+  await sweep(new Date(NOW.getTime() + DAY + NATIVE_SIGNUP_RETENTION_GRACE_MS + 1000));
+  assert.equal(await intent(kept), null);
+  assert.deepEqual(await tokens(kept), []);
+});
+
+void test("r3 d2: restarting a fulfilled intent is a new intent: no old account, attempt, order or session", async () => {
+  const id = hmac(118);
+  const read = async (sql: string) =>
+    z.array(z.record(z.string(), z.unknown())).parse((await db.query(sql, [id]))[0])[0];
+  issued(await issue(id));
+  await db.query(
+    "UPDATE egghead_NativeSignupIntent SET state = 'fulfilled', email = NULL, userId = 'former-account', attempt = 3, attemptStartedAt = ?, attemptOrder = ?, sessionId = 'cs_test_paid', sessionExpiresAt = ? WHERE identityHmac = ?",
+    [
+      NOW,
+      JSON.stringify({
+        priceId: "egghead-pro-monthly",
+        stripePriceId: "price_monthly",
+        country: "US",
+      }),
+      NOW,
+      id,
+    ],
+  );
+  const before = await read(
+    "SELECT intentId FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
+  );
+  // The former account changed its email; a new guest starts at the old address.
+  const later = new Date(NOW.getTime() + 2 * DAY);
+  issued(await issue(id, later));
+  const restarted = await read(
+    "SELECT intentId, state, userId, attempt, attemptStartedAt, attemptOrder, sessionId, sessionExpiresAt, email FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
+  );
+  assert.notEqual(restarted?.["intentId"], before?.["intentId"]);
+  assert.deepEqual(
+    { ...restarted, intentId: "new" },
+    {
+      intentId: "new",
+      state: "started",
+      userId: null,
+      attempt: 0,
+      attemptStartedAt: null,
+      attemptOrder: null,
+      sessionId: null,
+      sessionExpiresAt: null,
+      email: `buyer-${id.slice(-4)}@example.invalid`,
+    },
+  );
+  assert.equal((await tokens(id)).length, 1);
 });
 
 void test("retention (Sol r1 data-2): a parked intent keeps its email 30 days from parking, then goes", async () => {
@@ -582,6 +632,51 @@ void test("two fresh links while the first click is opening: the second recovers
   assert.equal((await attemptOf(id))?.sessionId, null);
 });
 
+void test("r3 p1: a recovery's unpinned begin loses to a claimant that pinned and recorded after its claim", async () => {
+  const id = hmac(116);
+  const first = await claim(issued(await issue(id)));
+  const later = new Date(NOW.getTime() + 60_000);
+  const second = await claim(issued(await issue(id, later)), later);
+  assert.deepEqual(second?.step, { kind: "recover", order: null });
+  if (!first || !second) return;
+  // Between the recovery's claim and its begin, the claimant pins and records.
+  assert.equal(await pin(first, later), true);
+  assert.equal(
+    await store.beginSignupCheckoutAttempt(writer, {
+      claimed: second,
+      now: later,
+      condition: "unpinned",
+    }),
+    null,
+  );
+  assert.equal(await record(first, "cs_test_claimant", later), true);
+  assert.equal(
+    await store.beginSignupCheckoutAttempt(writer, {
+      claimed: second,
+      now: later,
+      condition: "unpinned",
+    }),
+    null,
+  );
+  const kept = await attemptOf(id);
+  assert.deepEqual(
+    { state: kept?.state, attempt: kept?.attempt, sessionId: kept?.sessionId },
+    { state: "session_open", attempt: 1, sessionId: "cs_test_claimant" },
+  );
+  // With nothing pinned, the same unpinned begin takes the attempt over.
+  const other = hmac(117);
+  const stalled = await claim(issued(await issue(other)));
+  const recovering = await claim(issued(await issue(other, later)), later);
+  if (!stalled || !recovering) return;
+  const takeover = await store.beginSignupCheckoutAttempt(writer, {
+    claimed: recovering,
+    now: later,
+    condition: "unpinned",
+  });
+  assert.equal(takeover?.attempt, 2);
+  assert.equal(await pin(stalled, later), false);
+});
+
 const { continueSignupCheckout, openSignupSession } =
   await import("../apps/web/src/signup/native-signup-checkout");
 type Claimed = import("../apps/web/src/signup/native-signup-intent-store").ClaimedSignupCheckout;
@@ -608,6 +703,7 @@ function fakeStripe(hooks: { beforeCreate?: () => Promise<void>; afterCreate?: (
         clientReferenceId: claimed.intentId,
         metadataIntentId: claimed.intentId,
         metadataPriceId: order.priceId,
+        metadataStripePriceId: order.stripePriceId,
         expiresAt: Math.floor((NOW.getTime() + DAY) / 1000),
         livemode: false,
       });
@@ -648,7 +744,8 @@ function click(stripe: ReturnType<typeof fakeStripe>, at: Date) {
               throw new Error("nothing here should be closed");
             },
             billingElsewhere: async () => false,
-            begin: (owner) => store.beginSignupCheckoutAttempt(writer, { claimed: owner, now: at }),
+            begin: (owner, condition) =>
+              store.beginSignupCheckoutAttempt(writer, { claimed: owner, now: at, condition }),
             pin: (owner, order) =>
               store.pinSignupCheckoutOrder(writer, { claimed: owner, order, now: at }),
             record: (owner, session) =>

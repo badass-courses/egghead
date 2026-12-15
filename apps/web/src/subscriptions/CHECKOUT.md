@@ -331,6 +331,10 @@ Before any park, fulfilment checks that the paid address started the intent
 Stripe's metadata names. A missing or mismatched intent holds the buyer
 (`checkout-buyer-unverified`) and changes no intent.
 
+A redelivery of the session that fulfilled the intent is recognised first, so
+the membership that session made never parks it. It returns the same rows with
+no park, alert or receipt (Sol r3 pay p4).
+
 A paid guest who cannot be fulfilled is parked. Nothing is created, the intent
 is marked `parked`, and the usual `access-alarm` receipt and
 `paid-checkout-without-access` path runs with a `signup-parked` alert. The
@@ -339,14 +343,22 @@ hold codes are:
 - `signup-park-overlap`: this address already got a seat from another
   session. Usually a second tab. Refund the duplicate payment.
 - `signup-park-rails`: Rails owns this buyer now (for example, a live Rails
-  subscription appeared). Refund, or move the buyer by hand with approval.
+  subscription appeared), or the address was erasure-suppressed. Suppression
+  found inside the fulfilment transaction also parks here (reason
+  `suppressed`). Refund, or move the buyer by hand with approval.
 - `signup-park-existing-billing`: an existing account, or one created for
   this address mid-checkout, already has a membership. Refund the new
   payment.
 
 Follow the hold steps above: Support verifies the person and payment, and
 Lockjaw issues an approved refund. Nothing refunds or emails the buyer
-automatically.
+automatically. A redelivered park keeps the first park's 30-day window.
+
+A checkout link reuses an open session only if it was created with the same
+plan and the same Stripe Price. After a price change, the next click closes
+the old session and opens one at the current Price. If the buyer pays while
+that close is in flight, the click reports already paid, never a second
+session.
 
 ### Pause and roll back
 
@@ -367,7 +379,13 @@ batches of 100 until none are left:
 - it is deleted 7 days after that;
 - an intent whose address is erasure-suppressed is deleted at once;
 - a parked intent keeps its address for 30 days after parking, so Support can
-  find the case, then follows the same two rules.
+  find the case, then follows the same two rules;
+- a fulfilled intent (its address already cleared) is deleted 7 days after its
+  link expiry, well past Stripe's three-day redelivery window.
+
+A new start at the address of a fulfilled intent begins a new intent. It keeps
+no link to the old account, so erasing that account later leaves the new
+guest's checkout alone.
 
 Starts and fulfilments never run it: a range sweep inside a buyer's
 transaction deadlocks with a fulfilment moving its own row. The cost is lag:

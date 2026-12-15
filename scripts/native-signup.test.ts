@@ -471,6 +471,7 @@ function stripeWorld(
       clientReferenceId: INTENT,
       metadataIntentId: INTENT,
       metadataPriceId: MONTHLY.priceId,
+      metadataStripePriceId: MONTHLY.stripePriceId,
       expiresAt: 1_800_000_000,
       livemode: false,
       ...patch,
@@ -487,7 +488,13 @@ function stripeWorld(
     intent.order = null;
     return { ...base, attempt: intent.attempt, step: { kind: "open" } };
   };
-  const ports = (hooks: { beforeCreate?: () => Promise<void> } = {}): SignupSessionPorts => ({
+  const ports = (
+    hooks: {
+      beforeCreate?: () => Promise<void>;
+      /** Runs as the close reaches Stripe: the buyer may pay first. */
+      beforeExpire?: (id: string) => void;
+    } = {},
+  ): SignupSessionPorts => ({
     live: false,
     retrieve: async (id) => {
       const session = sessions.get(id);
@@ -506,20 +513,28 @@ function stripeWorld(
       }
       made += 1;
       const id = `cs_test_${made}`;
-      add({ id, metadataPriceId: order.priceId });
+      add({ id, metadataPriceId: order.priceId, metadataStripePriceId: order.stripePriceId });
       keys.set(key, { order, id });
       log.push(`create:${owner.attempt}:${order.priceId}`);
       return id;
     },
     expire: async (id) => {
+      hooks.beforeExpire?.(id);
       const session = sessions.get(id);
+      // Like the builder: a paid session reports `complete` untouched.
+      if (session?.status === "complete") {
+        log.push(`expire-found-paid:${id}`);
+        return "complete";
+      }
       assert.equal(session?.status, "open", "only an open session is expired");
       if (session) sessions.set(id, { ...session, status: "expired" });
       log.push(`expire:${id}`);
+      return "expired";
     },
     billingElsewhere: async () => billingElsewhere,
-    begin: async (from) => {
+    begin: async (from, condition) => {
       if (from.attempt !== intent.attempt || intent.state === "started") return null;
+      if (condition === "unpinned" && (intent.state !== "opening" || intent.order)) return null;
       intent.attempt += 1;
       intent.state = "opening";
       intent.order = null;
@@ -816,7 +831,71 @@ function stripeSession(): SignupStripeSession {
     clientReferenceId: null,
     metadataIntentId: null,
     metadataPriceId: null,
+    metadataStripePriceId: null,
     expiresAt: 0,
     livemode: false,
   };
 }
+
+void test("r3 p1: a recovery that saw no order waits once the claimant pins and records; one session", async () => {
+  const world = stripeWorld();
+  const claimant = world.claim();
+  // A second click claims while the attempt is still unpinned...
+  const recovery = world.claim();
+  assert.deepEqual(recovery.step, { kind: "recover", order: null });
+  // ...and before its begin, the claimant pins, creates and records.
+  assert.equal(
+    outcome(await openSignupSession(claimant, MONTHLY, world.ports())),
+    "opened:cs_test_1",
+  );
+  assert.equal(
+    outcome(await openSignupSession(recovery, MONTHLY, world.ports())),
+    "refused:checkout-pending",
+  );
+  assert.deepEqual(world.log, ["create:2:egghead-pro-monthly", "record:cs_test_1"]);
+  assert.equal(world.intent.attempt, 2);
+  assert.equal(world.payable().length, 1);
+});
+
+void test("r3 p2: a buyer who pays while the close is in flight is already paid; no new attempt", async () => {
+  const world = stripeWorld();
+  await openSignupSession(world.claim(), ANNUAL, world.ports());
+  const reuse = world.claim();
+  const paysNow = (id: string) => {
+    const session = world.sessions.get(id);
+    if (session) world.sessions.set(id, { ...session, status: "complete" });
+  };
+  assert.equal(
+    outcome(await openSignupSession(reuse, MONTHLY, world.ports({ beforeExpire: paysNow }))),
+    "refused:already-paid",
+  );
+  assert.deepEqual(world.log.slice(2), ["expire-found-paid:cs_test_1"]);
+  assert.equal(world.intent.attempt, 2);
+  assert.equal(world.sessions.size, 1);
+});
+
+void test("r3 p3: after a Stripe Price rotation the old session is closed and the new Price opens", async () => {
+  const world = stripeWorld({
+    attempt: 2,
+    state: "session_open",
+    order: MONTHLY,
+    sessionId: "cs_test_old",
+  });
+  // Same CB plan label, but created with the Price that was live before the rotation.
+  world.add({ id: "cs_test_old", metadataStripePriceId: "price_monthly_before_rotation" });
+  assert.equal(
+    outcome(await openSignupSession(world.claim(), MONTHLY, world.ports())),
+    "opened:cs_test_1",
+  );
+  assert.deepEqual(world.log, [
+    "expire:cs_test_old",
+    "begin:3",
+    "create:3:egghead-pro-monthly",
+    "record:cs_test_1",
+  ]);
+  assert.equal(world.sessions.get("cs_test_1")?.metadataStripePriceId, MONTHLY.stripePriceId);
+  assert.deepEqual(
+    world.payable().map((session) => session.id),
+    ["cs_test_1"],
+  );
+});

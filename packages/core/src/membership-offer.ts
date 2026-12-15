@@ -199,6 +199,8 @@ export function hostedSignupCheckout({
     country,
     productId,
     priceId,
+    // The exact Stripe Price, so a reused session is checked against it (Sol r3 pay p3).
+    stripePriceId,
     bulk: "false",
     egghead_owner: "cb",
     egghead_checkout: "membership-v1",

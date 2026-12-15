@@ -86,9 +86,10 @@ const membershipStatements = new Set([
   "select `userId` from `egghead_MerchantCustomer` where `egghead_MerchantCustomer`.`identifier` = ? for update",
   "update `egghead_NativeSignupIntent` set `email` = ?, `state` = ?, `sessionId` = ?, `userId` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
   // Sol r2 pay p5: the intent's identity, read before any park, and the park
-  // itself bound to that identity.
-  "select `identityHmac` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`intentId` = ? limit ?",
-  "update `egghead_NativeSignupIntent` set `state` = ?, `expiresAt` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`state` <> ?)",
+  // itself bound to that identity. Sol r3 pay p4: the same read names a
+  // fulfilling session's replay. Sol r3 pay p7: a park never restarts a park.
+  "select `identityHmac`, `state`, `sessionId`, `userId` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`intentId` = ? limit ?",
+  "update `egghead_NativeSignupIntent` set `state` = ?, `expiresAt` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`state` not in (?))",
   // The continue-to-checkout click: burn the link once, then open or reuse a session.
   "delete from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` = ? and `egghead_VerificationToken`.`token` = ? and `egghead_VerificationToken`.`expires` > ?)",
   // Sol r2 pay: the attempt's pinned order (p2), the record by compare-and-set
@@ -100,8 +101,12 @@ const membershipStatements = new Set([
   "update `egghead_NativeSignupIntent` set `state` = ?, `attempt` = ?, `attemptStartedAt` = ?, `attemptOrder` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
   "update `egghead_NativeSignupIntent` set `state` = ?, `attempt` = ?, `attemptStartedAt` = ?, `attemptOrder` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`attempt` = ? and `egghead_NativeSignupIntent`.`state` in (?))",
   "update `egghead_NativeSignupIntent` set `state` = ?, `sessionId` = ?, `sessionExpiresAt` = ?, `expiresAt` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`attempt` = ? and `egghead_NativeSignupIntent`.`state` = ?)",
-  // Take over a dead attempt (beginSignupCheckoutAttempt), and a restart after fulfilment.
-  "update `egghead_NativeSignupIntent` set `intentId` = ?, `email` = ?, `state` = ?, `sessionId` = ?, `sessionExpiresAt` = ?, `expiresAt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
+  // Sol r3 pay p1: a recovery that saw no order begins only while the attempt
+  // is still opening and unpinned.
+  "update `egghead_NativeSignupIntent` set `state` = ?, `attempt` = ?, `attemptStartedAt` = ?, `attemptOrder` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`attempt` = ? and (`egghead_NativeSignupIntent`.`state` = ? and `egghead_NativeSignupIntent`.`attemptOrder` is null))",
+  // A restart after fulfilment is a new intent: it clears the old account,
+  // attempt and session (Sol r3 data d2).
+  "update `egghead_NativeSignupIntent` set `intentId` = ?, `email` = ?, `state` = ?, `attempt` = ?, `attemptStartedAt` = ?, `attemptOrder` = ?, `sessionId` = ?, `sessionExpiresAt` = ?, `userId` = ?, `expiresAt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
   // Slice 1's start-time route reads (signup-route.ts, legacy-identity-index.ts),
   // hand-written and read-only, sent on this primary pool by native signup.
   "SELECT 1 AS present FROM egghead_ErasureSuppression WHERE hmac = ? LIMIT 1",

@@ -61,7 +61,9 @@ const { parseRailsUserId } = await import("../apps/web/src/signup/legacy-identit
 const { checkoutAnnouncer, handleCheckoutSessionCompleted } =
   await import("../apps/web/src/inngest/stripe-subscription");
 const { welcomeAnnouncedSignup } = await import("../apps/web/src/signup/native-signup-welcome");
-const { hasCheckoutReceipt } = await import("../apps/web/src/subscriptions/checkout-receipts");
+const { hasCheckoutReceipt, reportCheckoutFailure } =
+  await import("../apps/web/src/subscriptions/checkout-receipts");
+const { ERASURE_SENTINEL_USER_ID } = await import("../packages/core/src/erasure-sentinel");
 type SignupRouteReaders = import("../apps/web/src/signup/signup-route").SignupRouteReaders;
 type LegacyIdentityHit = import("../apps/web/src/signup/legacy-identity-index").LegacyIdentityHit;
 
@@ -644,8 +646,11 @@ const { getSubscriptionStore } = await import("../apps/web/src/subscriptions/sto
  * tests. Returns the outcome, the hold reasons and the announcements.
  */
 type Wiring = {
-  readonly run: (name: string, work: () => Promise<unknown>) => Promise<unknown>;
-  readonly announce: ReturnType<typeof checkoutAnnouncer>;
+  readonly run?: (name: string, work: () => Promise<unknown>) => Promise<unknown>;
+  readonly announce?: ReturnType<typeof checkoutAnnouncer>;
+  readonly deps?: ReturnType<typeof deps>;
+  /** The production access alarm and its receipt, instead of a recorder. */
+  readonly realAlarm?: boolean;
 };
 async function deliver(buyer: Guest, session: unknown = expanded(buyer), wiring?: Wiring) {
   const event = checkoutEvent(buyer);
@@ -655,8 +660,9 @@ async function deliver(buyer: Guest, session: unknown = expanded(buyer), wiring?
     wiring?.run ?? (async (_name, work) => work()),
     {
       writesAllowed: () => true,
-      reportFailure: async (_event, reason) => {
+      reportFailure: async (failed, reason) => {
         held.push(reason);
+        if (wiring?.realAlarm) await reportCheckoutFailure(failed, reason);
       },
       routeEvent: async () =>
         ({
@@ -672,7 +678,12 @@ async function deliver(buyer: Guest, session: unknown = expanded(buyer), wiring?
         }) as const,
       loadSnapshot: async () => snapshot(buyer),
       createRows: (signedSession, observed) =>
-        fulfilment.fulfillNativeSignupCheckout(signedSession, observed, session, deps()),
+        fulfilment.fulfillNativeSignupCheckout(
+          signedSession,
+          observed,
+          session,
+          wiring?.deps ?? deps(),
+        ),
       announce:
         wiring?.announce ??
         (async (sessionId) => {
@@ -794,4 +805,163 @@ void test("worker (Sol r2 pay, unverified): delivery interrupted after the annou
   assert.deepEqual(sends, [userId, userId]);
   assert.deepEqual(later.announcements, []);
   assert.equal((await usersFor(buyer.email)).length, 1);
+});
+
+/** Every console.error line while `work` runs: alerts are fixed `alert=` lines. */
+async function alertsDuring<T>(work: () => Promise<T>) {
+  const lines: string[] = [];
+  const original = console.error;
+  console.error = (...parts: unknown[]) => {
+    lines.push(parts.map(String).join(" "));
+  };
+  try {
+    return { result: await work(), lines };
+  } finally {
+    console.error = original;
+  }
+}
+const alertCodes = (lines: readonly string[]) =>
+  lines.flatMap((line) => /^\[egghead-subscriptions\] alert=([a-z-]+) /.exec(line)?.[1] ?? []);
+
+void test("r3 p4: a redelivery of the fulfilling session returns the same rows: no park, alarm or receipt", async () => {
+  const buyer = await guest("r3-redelivery");
+  const live = {
+    ...deps(),
+    existingUserHasMembership: fulfilment.runtimeNativeFulfillmentDeps().existingUserHasMembership,
+  };
+  const first = await deliver(buyer, expanded(buyer), { deps: live, realAlarm: true });
+  assert.deepEqual(first.held, []);
+  const [user] = await usersFor(buyer.email);
+  const userId = String(user?.["id"]);
+  // The pre-lock check would see this session's own seat now.
+  assert.equal(await live.existingUserHasMembership(userId), true);
+  const direct = await alertsDuring(() => fulfil(buyer, live));
+  assert.equal(direct.result.userId, userId);
+  const again = await alertsDuring(() =>
+    deliver(buyer, expanded(buyer), { deps: live, realAlarm: true }),
+  );
+  assert.deepEqual(again.result.held, []);
+  assert.ok("subscriptionId" in again.result.outcome);
+  assert.deepEqual(alertCodes([...direct.lines, ...again.lines]), []);
+  assert.equal(await hasCheckoutReceipt("access-alarm", buyer.sessionId), false);
+  assert.equal((await state(buyer))?.["state"], "fulfilled");
+  assert.equal((await usersFor(buyer.email)).length, 1);
+  assert.equal((await subscriptionsFor(userId)).length, 1);
+});
+
+void test("r3 p6: suppression or the erasure sentinel found inside the transaction parks the bound intent", async () => {
+  const suppressed = await guest("r3-suppressed-late");
+  await rejectsWith(
+    fulfil(suppressed, { ...deps(), isSuppressed: async () => true }),
+    "signup-park-rails",
+  );
+  assert.equal((await state(suppressed))?.["state"], "parked");
+  assert.equal((await usersFor(suppressed.email)).length, 0);
+  const sentinel = await guest("r3-sentinel");
+  await rejectsWith(
+    fulfil(sentinel, { ...deps(), newUserId: () => ERASURE_SENTINEL_USER_ID }),
+    "signup-park-rails",
+  );
+  assert.equal((await state(sentinel))?.["state"], "parked");
+  assert.equal((await usersFor(sentinel.email)).length, 0);
+});
+
+void test("r3 p7: a redelivered park keeps the first park's 30-day expiry", async () => {
+  const buyer = await guest("r3-park-expiry");
+  const railsUserId = parseRailsUserId(railsId());
+  assert.ok(railsUserId);
+  const rails = (at: Date) => ({
+    ...deps({ hits: [{ railsUserId, hasLiveRailsSubscription: true }] }),
+    now: () => at,
+  });
+  const parkedAt = new Date("2026-12-15T12:00:00.000Z");
+  await rejectsWith(fulfil(buyer, rails(parkedAt)), "signup-park-rails");
+  const expiry = async () =>
+    (
+      await rows("SELECT expiresAt FROM egghead_NativeSignupIntent WHERE identityHmac = ?", [
+        buyer.identityHmac,
+      ])
+    )[0]?.["expiresAt"];
+  const first = await expiry();
+  await rejectsWith(
+    fulfil(buyer, rails(new Date("2026-12-17T12:00:00.000Z"))),
+    "signup-park-rails",
+  );
+  assert.deepEqual(await expiry(), first);
+  assert.equal((await state(buyer))?.["state"], "parked");
+});
+
+void test("r3 (unverified): a bound park and an unverified buyer each leave one access alarm and receipt, value-free", async () => {
+  const railsUserId = parseRailsUserId(railsId());
+  assert.ok(railsUserId);
+  const parked = await guest("r3-alarm-park");
+  const park = await alertsDuring(() =>
+    deliver(parked, expanded(parked), {
+      deps: deps({ hits: [{ railsUserId, hasLiveRailsSubscription: true }] }),
+      realAlarm: true,
+    }),
+  );
+  assert.deepEqual(park.result.outcome, { status: "skipped", reason: "signup-park-rails" });
+  assert.deepEqual(alertCodes(park.lines), ["signup-parked", "paid-checkout-without-access"]);
+  assert.equal(await hasCheckoutReceipt("access-alarm", parked.sessionId), true);
+  assert.equal((await state(parked))?.["state"], "parked");
+  const unverified = await guest("r3-alarm-unverified");
+  const held = await alertsDuring(() =>
+    deliver(unverified, { ...expanded(unverified), amount_total: 1 }, { realAlarm: true }),
+  );
+  assert.deepEqual(held.result.outcome, {
+    status: "skipped",
+    reason: "checkout-buyer-unverified",
+  });
+  assert.deepEqual(alertCodes(held.lines), ["paid-checkout-without-access"]);
+  assert.equal(await hasCheckoutReceipt("access-alarm", unverified.sessionId), true);
+  // An unverified buyer changes no intent.
+  assert.notEqual((await state(unverified))?.["state"], "parked");
+  // Value-free: no address or customer id on any line, and no session id on an
+  // alarm line. (Main's existing skip log names the Stripe event, which this
+  // fixture derives from the session id.)
+  const lines = [...park.lines, ...held.lines];
+  for (const line of lines)
+    for (const value of [parked.email, unverified.email, parked.customerId, unverified.customerId])
+      assert.equal(line.includes(value), false, "no buyer address or customer on any line");
+  for (const line of lines.filter((entry) => alertCodes([entry]).length > 0))
+    for (const value of [parked.sessionId, unverified.sessionId])
+      assert.equal(line.includes(value), false, "alarm lines carry only the support reference");
+  // A second delivery of each adds no second alarm.
+  const repeat = await alertsDuring(() =>
+    deliver(unverified, { ...expanded(unverified), amount_total: 1 }, { realAlarm: true }),
+  );
+  assert.deepEqual(alertCodes(repeat.lines), []);
+});
+
+void test("r3 (unverified): the worker path with Rails unreachable: fulfils on CB reads, parks on a missing index, and never calls out", async () => {
+  const { mysqlSignupRouteReaders } = await import("../apps/web/src/signup/signup-route");
+  const { getMembershipSqlClient } = await import("../apps/web/src/subscriptions/database");
+  const realFetch = globalThis.fetch;
+  const calls: string[] = [];
+  globalThis.fetch = async (input) => {
+    calls.push(input instanceof Request ? input.url : String(input));
+    throw new Error("Rails is unreachable in this test");
+  };
+  try {
+    // The suite's CB-only readers: a paid guest gets access.
+    const fresh = await guest("r3-rails-down");
+    const done = await deliver(fresh, expanded(fresh), { realAlarm: true });
+    assert.deepEqual(done.held, []);
+    assert.ok("subscriptionId" in done.outcome);
+    assert.equal((await state(fresh))?.["state"], "fulfilled");
+    // The production readers, on a database with no legacy index: the route
+    // degrades to Rails (index unavailable) and parks, without a network call.
+    const degraded = await guest("r3-rails-down-index");
+    const parked = await deliver(degraded, expanded(degraded), {
+      deps: { ...deps(), routeReaders: mysqlSignupRouteReaders(getMembershipSqlClient()) },
+      realAlarm: true,
+    });
+    assert.deepEqual(parked.outcome, { status: "skipped", reason: "signup-park-rails" });
+    assert.equal((await state(degraded))?.["state"], "parked");
+    assert.equal(await hasCheckoutReceipt("access-alarm", degraded.sessionId), true);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  assert.deepEqual(calls, []);
 });

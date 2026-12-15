@@ -3844,6 +3844,31 @@ void test("native signup (Sol r1 data-3): an intent linked by user id under anot
     assert.deepEqual(await signupTokenRows(f), []);
   }));
 
+void test("native signup (Sol r3 data d2): erasing a former account keeps a new guest's restarted intent at its old address, and the token", async () =>
+  fixture(async (f) => {
+    await addNativeSignup(f);
+    // The account "target" bought from old-address, then changed its email to
+    // the erased address. A new guest restarted old-address's fulfilled intent:
+    // the restart wrote exactly this row (native-signup.mysql "r3 d2"), with no
+    // userId. Before the fix it kept userId "target" and went with the account.
+    const oldAddress = await suppressionHmac("old-address@example.invalid", key);
+    await plantIntent(f, {
+      identityHmac: oldAddress,
+      email: "old-address@example.invalid",
+      userId: null,
+      state: "started",
+    });
+    await plantCheckoutToken(f, oldAddress);
+    await f.dry();
+    const tables = await tableCounts(f.out);
+    assert.equal(tables["egghead_NativeSignupIntent"]?.delete ?? 0, 0);
+    assert.equal(tables["egghead_VerificationToken"]?.delete ?? 0, 0);
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: f.http, emit: f.emit }), 0);
+    assert.deepEqual(await intentRows(f), [oldAddress]);
+    assert.deepEqual(await signupTokenRows(f), [signupCheckoutIdentifier(oldAddress)]);
+  }));
+
 for (const late of ["intent", "token"] as const)
   void test(`native signup (Sol r1 data-3): an unplanned ${late} keyed by another HMAC but tied to the subject fails the readback`, async () =>
     fixture(async (f) => {
@@ -3880,6 +3905,92 @@ for (const late of ["intent", "token"] as const)
         /^ErasureError: NATIVE_SIGNUP_READBACK_FAILED$/,
       );
     }));
+for (const mode of ["apply", "readback-only"] as const)
+  for (const leftover of ["intent by user id", "checkout token", "sign-in link token"] as const)
+    void test(`native signup (Sol r3 data, unverified): ${mode} refuses a leftover ${leftover}`, async () =>
+      fixture(async (f) => {
+        await addNativeSignup(f);
+        const oldAddress = await suppressionHmac("old-address@example.invalid", key);
+        const otherAddress = await suppressionHmac("other-address@example.invalid", key);
+        // The plan sees one intent linked to the subject by user id.
+        await plantIntent(f, {
+          identityHmac: oldAddress,
+          email: null,
+          userId: "target",
+          state: "fulfilled",
+        });
+        const plant = async () => {
+          if (leftover === "intent by user id")
+            // Found only by user id: an HMAC neither the plan nor the subject holds.
+            await plantIntent(f, {
+              identityHmac: otherAddress,
+              email: null,
+              userId: "target",
+              state: "fulfilled",
+            });
+          else if (leftover === "checkout token") await plantCheckoutToken(f, oldAddress);
+          else
+            await f.db.execute(
+              "INSERT INTO egghead_VerificationToken (identifier,token,expires,createdAt) VALUES (?,?,'2022-06-02','2022-06-01')",
+              [`signup-link:${sha(`late-link-${leftover}`)}`, "target"],
+            );
+        };
+        await f.dry();
+        const apply = await f.applyArgs();
+        if (mode === "apply") {
+          await assert.rejects(
+            runCli(apply.argv, f.env, {
+              http: f.http,
+              emit: f.emit,
+              beforeRead: async (phase) => {
+                if (phase === "deleted-readback") await plant();
+              },
+            }),
+            /^ErasureError: NATIVE_SIGNUP_READBACK_FAILED$/,
+          );
+          return;
+        }
+        // Continuation: the apply commits, its readback runs out of budget and
+        // is sealed, the leftover lands, then --readback-only resumes.
+        let slowed = false;
+        assert.equal(
+          await runCli(apply.argv, f.env, {
+            http: f.http,
+            emit: f.emit,
+            readBudgetMs: 1000,
+            beforeRead: async (phase, id, db) => {
+              if (slowed || phase !== "deleted-readback" || id !== "target") return;
+              slowed = true;
+              await db.query("SELECT SLEEP(1.05)");
+            },
+          }),
+          2,
+        );
+        assert.ok(slowed);
+        await plant();
+        const pending = path.join(f.dir, "apply.jsonl.readback-sealed");
+        const bytes = await readFile(pending, "utf8");
+        const original = await readFile(f.sourcePath, "utf8");
+        await assert.rejects(
+          runCli(
+            [
+              "--readback-only",
+              pending,
+              "--readback-sha",
+              sha(bytes),
+              "--source-proof",
+              f.sourcePath,
+              "--source-sha",
+              sha(original),
+              "--out",
+              path.join(f.dir, "resumed.jsonl"),
+            ],
+            f.env,
+            { http: f.http, emit: f.emit },
+          ),
+          /^ErasureError: NATIVE_SIGNUP_READBACK_FAILED$/,
+        );
+      }));
 void test("native signup: an intent row under the erased HMAC that the plan never saw fails the readback", async () =>
   fixture(async (f) => {
     await addNativeSignup(f);

@@ -102,6 +102,8 @@ export type SignupStripeSession = {
   readonly metadataIntentId: string | null;
   /** The CB price the session sells, from its metadata. */
   readonly metadataPriceId: string | null;
+  /** The Stripe Price the session was created with, from its metadata (Sol r3 pay p3). */
+  readonly metadataStripePriceId: string | null;
   /** Unix seconds. */
   readonly expiresAt: number;
   readonly livemode: boolean;
@@ -115,11 +117,20 @@ export type SignupSessionPorts = {
    * keys with exactly this order. Returns the session id.
    */
   readonly create: (owner: ClaimedSignupCheckout, order: SignupCheckoutOrder) => Promise<string>;
-  /** Close an open, unpaid session of this intent (live: through the builder). */
-  readonly expire: (sessionId: string) => Promise<void>;
+  /** Close an open, unpaid session of this intent (live: through the builder).
+   * `complete` means the buyer paid before it closed (Sol r3 pay p2).
+   */
+  readonly expire: (sessionId: string) => Promise<"expired" | "complete">;
   readonly billingElsewhere: (emailNormalized: string) => Promise<boolean>;
-  /** beginSignupCheckoutAttempt: a new attempt, or null if another click moved first. */
-  readonly begin: (claimed: ClaimedSignupCheckout) => Promise<ClaimedSignupCheckout | null>;
+  /** beginSignupCheckoutAttempt: a new attempt, or null if another click moved
+   * first. `unpinned` also requires the attempt still `opening` with no order
+   * (Sol r3 pay p1): a recovery that saw no order never passes a claimant that
+   * pinned since.
+   */
+  readonly begin: (
+    claimed: ClaimedSignupCheckout,
+    condition?: "unpinned",
+  ) => Promise<ClaimedSignupCheckout | null>;
   /** pinSignupCheckoutOrder: false if the attempt moved or is already pinned. */
   readonly pin: (owner: ClaimedSignupCheckout, order: SignupCheckoutOrder) => Promise<boolean>;
   /** recordSignupCheckoutSession: compare-and-set on the attempt and `opening`. */
@@ -144,7 +155,8 @@ const MAX_NEW_ATTEMPTS = 2;
  *   refused (Sol r2 pay p3);
  * - paid: already paid;
  * - expired: a new attempt;
- * - open for another price: closed, then a new attempt (p4);
+ * - open for another CB price or Stripe Price: closed, then a new attempt
+ *   (p4; r3 p3). A close that finds it paid is already paid (r3 p2);
  * - open for this price: used.
  * Steps:
  * - `open`: check billing, pin the order (p2), create, record by
@@ -152,7 +164,8 @@ const MAX_NEW_ATTEMPTS = 2;
  *   is the one recorded, then reuses the recorded one (p1).
  * - `reuse`: the recorded session, checked as above.
  * - `recover`: an attempt another click owns. No pinned order means nothing
- *   was created under it, so begin a new attempt. A pinned order is replayed
+ *   was created under it, so begin a new attempt, but only while it is still
+ *   unpinned (r3 p1); otherwise wait. A pinned order is replayed
  *   under the attempt's own idempotency key: Stripe returns the original
  *   session, or, past its 24-hour key window when that session has expired
  *   anyway, the one new one. Never a list or a grace window.
@@ -172,9 +185,8 @@ export async function openSignupSession(
       session: { id: session.id, url: session.url, expiresAt: new Date(session.expiresAt * 1000) },
     } as const;
   };
-  const closeIfOpen = async (session: SignupStripeSession) => {
-    if (session.status === "open") await ports.expire(session.id);
-  };
+  const closeIfOpen = async (session: SignupStripeSession) =>
+    session.status === "open" ? ports.expire(session.id) : session.status;
 
   type Check =
     | { readonly kind: "use"; readonly session: SignupStripeSession }
@@ -196,9 +208,12 @@ export async function openSignupSession(
     }
     if (session.status === "complete") return refused("already-paid");
     if (session.status !== "open" || !session.url) return { kind: "replace" };
-    if (session.metadataPriceId !== order.priceId) {
+    if (
+      session.metadataPriceId !== order.priceId ||
+      session.metadataStripePriceId !== order.stripePriceId
+    ) {
       if (!own) return refused("checkout-pending");
-      await ports.expire(session.id);
+      if ((await ports.expire(session.id)) === "complete") return refused("already-paid");
       return { kind: "replace" };
     }
     return { kind: "use", session };
@@ -207,16 +222,17 @@ export async function openSignupSession(
   const replace = async (
     from: ClaimedSignupCheckout,
     left: number,
+    condition?: "unpinned",
   ): Promise<SignupCheckoutOpen> => {
     if (left <= 0) return refused("checkout-pending");
-    const next = await ports.begin(from);
+    const next = await ports.begin(from, condition);
     return next ? fresh(next, left - 1) : refused("checkout-pending");
   };
   /** After a lost record: reuse what is recorded if it fits, else wait. */
   const recorded = async (created: SignupStripeSession): Promise<SignupCheckoutOpen> => {
     const current = await ports.current(claimed);
     if (current?.sessionId === created.id) return opened(created);
-    await closeIfOpen(created);
+    if ((await closeIfOpen(created)) === "complete") return refused("already-paid");
     if (!current?.sessionId) return refused("checkout-pending");
     const result = await check(current.sessionId, false);
     if (result.kind === "use") return opened(result.session);
@@ -247,7 +263,7 @@ export async function openSignupSession(
     if (result.kind === "use") return opened(result.session);
     return result.kind === "replace" ? replace(claimed, MAX_NEW_ATTEMPTS) : result;
   }
-  if (!step.order) return replace(claimed, MAX_NEW_ATTEMPTS);
+  if (!step.order) return replace(claimed, MAX_NEW_ATTEMPTS, "unpinned");
   // A replay can create the attempt's first session: billing first.
   if (await ports.billingElsewhere(claimed.emailNormalized)) return refused("billing-elsewhere");
   return settle(claimed, step.order, MAX_NEW_ATTEMPTS);
