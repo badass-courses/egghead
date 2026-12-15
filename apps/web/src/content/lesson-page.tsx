@@ -28,7 +28,7 @@ import { LessonProgressStatus } from "./lesson-progress-status";
 import { MuxPlayerProvider } from "./mux-player-context";
 import { getLessonVideoTranscript } from "./lesson-transcript";
 import { LessonTranscriptBody } from "./lesson-transcript-renderer";
-import type { LessonForPage } from "./lesson";
+import { getLessonPlayback, type LessonForPage } from "./lesson";
 import { MarkdownContent } from "./markdown-content";
 import { collectionPath } from "./routes";
 
@@ -159,11 +159,17 @@ export async function LessonPlayerExperience({ lesson }: { lesson: LessonForPage
   if (isEggheadFreeMode() && !freeModeLessonAccess(lesson.state)) return null;
   const { accessGranted, accessRequired, anonymousLimitReached } =
     await resolveLessonAccess(lesson);
-  const videoUrl = lesson.videoHlsUrl ?? lesson.videoDashUrl;
-  const playbackId = lesson.videoMuxPlaybackId;
-  const hasVideo = Boolean(playbackId || videoUrl);
-  const canWatch = hasVideo && accessGranted;
-  const videoState = canWatch ? "allowed" : hasVideo ? "gated" : "unavailable";
+  // Access first, sources second: Mux playback is unsigned, so the playback
+  // id (and any Mux poster or stream URL) is read only for a granted viewer.
+  const playback = lesson.hasVideo && accessGranted ? await getLessonPlayback(lesson.id) : null;
+  const videoUrl = playback?.hlsUrl ?? playback?.dashUrl ?? null;
+  const playbackId = playback?.muxPlaybackId ?? null;
+  const canWatch = Boolean(playbackId || videoUrl);
+  const videoState = canWatch
+    ? "allowed"
+    : lesson.hasVideo && !accessGranted
+      ? "gated"
+      : "unavailable";
 
   return (
     <>
@@ -171,7 +177,7 @@ export async function LessonPlayerExperience({ lesson }: { lesson: LessonForPage
         <LessonMuxPlayer
           lessonResourceId={lesson.id}
           playbackId={playbackId}
-          poster={lesson.videoPosterUrl}
+          poster={playback?.posterUrl ?? lesson.videoPosterUrl}
           title={lesson.title}
           videoId={lesson.videoResourceId ?? lesson.id}
         />
@@ -179,7 +185,7 @@ export async function LessonPlayerExperience({ lesson }: { lesson: LessonForPage
         <LessonHtmlVideo
           accessState={accessRequired ? "granted" : "free"}
           lessonResourceId={lesson.id}
-          poster={lesson.videoPosterUrl ?? undefined}
+          poster={playback?.posterUrl ?? lesson.videoPosterUrl ?? undefined}
           src={videoUrl}
           title={lesson.title}
         />

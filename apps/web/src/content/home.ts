@@ -3,7 +3,7 @@ import { cacheLife, cacheTag } from "next/cache";
 
 import { createLocalMysqlConnection } from "../db/local-docker";
 import { descriptionField, fieldsFromJson, stringField } from "./fields";
-import { lessonFreeForeverSql } from "./lesson-access";
+import { lessonExplicitlyProSql, lessonFreeForeverSql } from "./lesson-access";
 import { publishedResourceSql } from "./publication";
 import { contentResourceSlugSql } from "./resource-slug";
 import { collectionPath } from "./routes";
@@ -96,6 +96,34 @@ function muxThumbnailUrl(playbackId: string | null): string | null {
   return `https://image.mux.com/${playbackId}/thumbnail.webp?width=448&height=270&fit_mode=smartcrop`;
 }
 
+/* A course card may show a linked lesson's Mux poster only when that lesson
+   is free on the lesson page itself. The page can demote a row whose only
+   free signal is its own fields when a same-slug Rails duplicate is pro
+   (lesson.ts sameSlugRailsTruthFreeForever); refuse that row here too,
+   unless it carries a Rails pro flag or is an author-free CB post. */
+export function homeThumbnailLessonFreeSql(alias: string) {
+  return `(
+    ${lessonFreeForeverSql(alias)}
+    AND (
+      JSON_TYPE(JSON_EXTRACT(${alias}.fields, '$.isProContent')) = 'BOOLEAN'
+      OR JSON_TYPE(JSON_EXTRACT(${alias}.fields, '$.is_pro_content')) = 'BOOLEAN'
+      OR (
+        LOWER(TRIM(JSON_UNQUOTE(JSON_EXTRACT(${alias}.fields, '$.access')))) = 'free'
+        AND NOT ${lessonExplicitlyProSql(alias)}
+      )
+      OR NOT EXISTS (
+        SELECT 1
+        FROM egghead_ContentResource sameSlug
+        WHERE sameSlug.deletedAt IS NULL
+          AND sameSlug.id != ${alias}.id
+          AND JSON_UNQUOTE(JSON_EXTRACT(sameSlug.fields, '$.slug'))
+            = JSON_UNQUOTE(JSON_EXTRACT(${alias}.fields, '$.slug'))
+          AND ${lessonExplicitlyProSql("sameSlug")}
+      )
+    )
+  )`;
+}
+
 function toCourseItem(row: HomeResourceRow): HomeContentItem | null {
   const fields = fieldsFromJson(row.fields);
   const slug = stringField(fields, "slug");
@@ -172,6 +200,7 @@ export async function getHomeContent(): Promise<HomeContent> {
               ON lesson.id = link.resourceId
              AND lesson.deletedAt IS NULL
             WHERE link.resourceOfId = resource.id
+              ${publishedResourceSql("lesson")}
               AND (
                 lesson.type = 'lesson'
                 OR (
@@ -179,7 +208,7 @@ export async function getHomeContent(): Promise<HomeContent> {
                   AND JSON_UNQUOTE(JSON_EXTRACT(lesson.fields, '$.postType')) = 'lesson'
                 )
               )
-              AND ${lessonFreeForeverSql("lesson")}
+              AND ${homeThumbnailLessonFreeSql("lesson")}
             ORDER BY link.position ASC, lesson.createdAt ASC
             LIMIT 1
           ) AS muxPlaybackId,

@@ -1,0 +1,446 @@
+// sec-20261121-009: Mux playback is unsigned, so a playback id in any render
+// path lets a denied viewer stream a pro lesson. These tests render the real
+// lesson routes against a fake database and assert that a denied viewer's
+// output names no Mux id or URL, while allowed and free viewers keep the player.
+//
+// "Output" is every server-rendered host element plus every prop handed to a
+// client component (what Next serializes into the RSC flight payload). Suspense
+// renders both its fallback (the static shell) and its children (the streamed
+// island), because a visitor receives both.
+import * as React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const h = vi.hoisted(() => {
+  const CLIENT = Symbol.for("egghead.test.client-component");
+  type Marker = ((props: Record<string, unknown>) => null) & { [CLIENT]?: string };
+  function client(name: string): Marker {
+    // The tree walker below intercepts markers; rendering one is a test bug.
+    const component: Marker = () => {
+      throw new Error(`client component ${name} rendered on the server`);
+    };
+    component[CLIENT] = name;
+    return component;
+  }
+  const course: { value: unknown } = { value: null };
+  return {
+    CLIENT,
+    client,
+    course,
+    execute: vi.fn(),
+    currentUser: vi.fn(),
+    currentUserFromRequest: vi.fn(),
+    anonymousAccess: vi.fn(),
+  };
+});
+
+vi.mock("next/cache", () => ({ cacheLife: vi.fn(), cacheTag: vi.fn() }));
+vi.mock("next/headers", () => ({ headers: async () => new Headers() }));
+vi.mock("next/navigation", () => ({
+  notFound: () => {
+    throw new Error("not-found");
+  },
+  permanentRedirect: (path: string) => {
+    throw new Error(`redirect:${path}`);
+  },
+}));
+vi.mock("next/link", () => ({ default: h.client("Link") }));
+vi.mock("../../src/db/local-docker", () => ({
+  createLocalMysqlConnection: async () => ({
+    execute: h.execute,
+    query: async () => [[]],
+    end: async () => undefined,
+  }),
+}));
+vi.mock("../../src/coursebuilder/current-user", () => ({
+  getCurrentUser: h.currentUser,
+  getCurrentUserFromRequest: h.currentUserFromRequest,
+}));
+vi.mock("../../src/progress/anonymous-lesson-progress", () => ({
+  ANONYMOUS_LESSON_LIMIT: 3,
+  anonymousLessonAccess: h.anonymousAccess,
+}));
+vi.mock("../../src/content/lesson-progress-read", () => ({
+  getLessonProgressSnapshot: async () => ({}),
+}));
+vi.mock("../../src/content/lesson-transcript", () => ({
+  getLessonVideoTranscript: async () => null,
+}));
+// Client components ("use client" modules) become markers whose props land in the output.
+vi.mock("../../src/content/lesson-mux-player", () => ({
+  LessonMuxPlayer: h.client("LessonMuxPlayer"),
+}));
+vi.mock("../../src/content/lesson-html-video", () => ({
+  LessonHtmlVideo: h.client("LessonHtmlVideo"),
+}));
+vi.mock("../../src/content/lesson-progress-status", () => ({
+  LessonProgressStatus: h.client("LessonProgressStatus"),
+  LessonProgressControl: h.client("LessonProgressControl"),
+  LessonProgressFeedback: h.client("LessonProgressFeedback"),
+}));
+vi.mock("../../src/progress/lesson-progress-provider", () => ({
+  LessonProgressProvider: h.client("LessonProgressProvider"),
+}));
+vi.mock("../../src/content/mux-player-context", () => ({
+  MuxPlayerProvider: h.client("MuxPlayerProvider"),
+}));
+vi.mock("../../src/content/lesson-transcript-renderer", () => ({
+  LessonTranscriptBody: h.client("LessonTranscriptBody"),
+}));
+vi.mock("../../src/content/course-progress-curriculum", () => ({
+  CourseLessonProgressNavigation: h.client("CourseLessonProgressNavigation"),
+  CoursePageProgressCurriculum: h.client("CoursePageProgressCurriculum"),
+}));
+vi.mock("../../src/content/course-lesson-list", () => ({
+  CourseCurriculum: h.client("CourseCurriculum"),
+  courseDurationLabel: () => null,
+}));
+vi.mock("../../src/content/markdown-content", () => ({
+  MarkdownContent: h.client("MarkdownContent"),
+}));
+// Other route branches: no course, podcast or public resource by these slugs.
+vi.mock("../../src/content/course", () => ({
+  getCourseBySlug: async () => h.course.value,
+  getCourseLesson: (course: { lessons: Array<{ slug: string }> }, slug: string) =>
+    course.lessons.find((lesson) => lesson.slug === slug) ?? null,
+  getCourseStaticParams: async () => [],
+  getCourseLessonStaticParams: async () => [],
+}));
+vi.mock("../../src/content/course-page", () => ({ CoursePageStatic: h.client("CoursePage") }));
+vi.mock("../../src/content/podcast", () => ({
+  getPodcastShowBySlug: async () => null,
+  getPodcastShowStaticParams: async () => [],
+  getPodcastEpisode: () => null,
+  getPodcastEpisodeStaticParams: async () => [],
+}));
+vi.mock("../../src/content/podcast-page", () => ({
+  PodcastShowPageStatic: h.client("PodcastShow"),
+  PodcastEpisodePageStatic: h.client("PodcastEpisode"),
+}));
+vi.mock("../../src/content/public-resource", () => ({
+  getPublicContentBySlug: async () => null,
+  getPublicContentStaticParams: async () => [],
+}));
+vi.mock("../../src/content/public-route", () => ({ renderPublicContentRoute: () => null }));
+
+import type { CourseForPage } from "../../src/content/course";
+import CollectionEntryPage, {
+  generateMetadata as collectionEntryMetadata,
+} from "../../src/app/[slug]/[entry]/page";
+import RootContentPage, { generateMetadata as rootMetadata } from "../../src/app/[slug]/page";
+import LessonEmbedPage, {
+  generateMetadata as embedMetadata,
+} from "../../src/app/lessons/[slug]/embed/page";
+
+const PLAYBACK_ID = "SyntheticPlaybackId00leak";
+const LESSON_SLUG = "synthetic-pro-lesson";
+const COURSE_SLUG = "synthetic-course";
+const MUX_MARKERS = ["image.mux.com", "stream.mux.com", "mux.com/", PLAYBACK_ID];
+
+type Fields = Record<string, unknown>;
+
+function lessonFields(access: Fields): Fields {
+  return {
+    slug: LESSON_SLUG,
+    title: "Synthetic lesson",
+    description: "A synthetic lesson",
+    state: "published",
+    // A stored poster can itself be a Mux URL; it must not become the public poster.
+    thumbnailUrl: `https://image.mux.com/${PLAYBACK_ID}/thumbnail.png`,
+    ...access,
+  };
+}
+
+const videoFields: Fields = {
+  muxPlaybackId: PLAYBACK_ID,
+  hlsUrl: `https://stream.mux.com/${PLAYBACK_ID}.m3u8`,
+};
+
+/* Answers each lesson query by shape, so old and new readers both work. */
+function serveDatabase(fields: Fields, parentCourse: boolean) {
+  const lesson = {
+    id: "synthetic-lesson-id",
+    type: "lesson",
+    fields,
+    createdAt: new Date(0),
+    updatedAt: new Date(0),
+  };
+  h.execute.mockImplementation(async (sql: string) => {
+    if (sql.includes("AS videoFields")) return [[{ fields, videoFields }]];
+    if (sql.includes("AS freeRows")) return [[{ freeRows: 0, proRows: 0 }]];
+    if (sql.includes("directLink.resourceOfId")) {
+      return [
+        parentCourse
+          ? [
+              {
+                id: "synthetic-course-id",
+                type: "course",
+                fields: { slug: COURSE_SLUG, title: "Synthetic course" },
+                createdAt: new Date(0),
+                position: 0,
+              },
+            ]
+          : [],
+      ];
+    }
+    if (sql.includes("'videoResource'")) {
+      return [
+        [
+          {
+            id: "synthetic-video-id",
+            type: "videoResource",
+            fields: videoFields,
+            createdAt: new Date(0),
+            position: 0,
+          },
+        ],
+      ];
+    }
+    if (sql.includes("FROM egghead_ContentResource lesson")) return [[lesson]];
+    throw new Error(`unexpected query: ${sql.slice(0, 120)}`);
+  });
+}
+
+function syntheticCourse(freeForever: boolean): CourseForPage {
+  const courseLesson = {
+    id: "synthetic-lesson-id",
+    title: "Synthetic lesson",
+    slug: LESSON_SLUG,
+    description: "A synthetic lesson",
+    duration: 60,
+    position: 0,
+    freeForever,
+    isProContent: !freeForever,
+    sectionId: null,
+    canonicalPath: `/${COURSE_SLUG}/${LESSON_SLUG}`,
+  };
+  return {
+    id: "synthetic-course-id",
+    title: "Synthetic course",
+    slug: COURSE_SLUG,
+    description: "A synthetic course",
+    body: null,
+    state: "published",
+    visibilityState: null,
+    access: "pro",
+    instructorName: null,
+    instructorImage: null,
+    legacyRailsPlaylistId: null,
+    lessonCount: 1,
+    canonicalPath: `/${COURSE_SLUG}`,
+    legacyPath: `/courses/${COURSE_SLUG}`,
+    lessons: [courseLesson],
+    sections: [],
+  };
+}
+
+function clientName(type: unknown): string | null {
+  if (typeof type !== "function") return null;
+  const name: unknown = Reflect.get(type, h.CLIENT);
+  return typeof name === "string" ? name : null;
+}
+
+/* Serializes a client component's data props the way flight would expose them. */
+function flightProps(props: Record<string, unknown>) {
+  const data: Record<string, unknown> = {};
+  const slots: unknown[] = [];
+  for (const [key, value] of Object.entries(props)) {
+    if (key === "children" || React.isValidElement(value)) {
+      slots.push(value);
+    } else if (typeof value !== "function") {
+      data[key] = value;
+    }
+  }
+  return { data: JSON.stringify(data), slots };
+}
+
+/* A tiny server renderer: runs server components (async included) and keeps
+   client components as markers carrying their serialized props. */
+async function resolveTree(node: unknown): Promise<React.ReactNode> {
+  const value = await node;
+  if (value === null || value === undefined || typeof value === "boolean") return null;
+  if (typeof value === "string" || typeof value === "number") return value;
+  if (Array.isArray(value)) {
+    return React.createElement(
+      React.Fragment,
+      null,
+      ...(await Promise.all(value.map(resolveTree))),
+    );
+  }
+  if (!React.isValidElement(value)) return null;
+
+  const { type } = value;
+  const props = propsRecord(value.props);
+
+  if (type === React.Fragment) return resolveTree(props["children"]);
+  if (type === React.Suspense) {
+    return React.createElement(
+      React.Fragment,
+      null,
+      await resolveTree(props["fallback"]),
+      await resolveTree(props["children"]),
+    );
+  }
+  if (typeof type === "string") {
+    return React.cloneElement(value, undefined, await resolveTree(props["children"]));
+  }
+
+  const name = clientName(type);
+  if (name) {
+    const { data, slots } = flightProps(props);
+    return React.createElement(
+      "client-component",
+      { "data-name": name, "data-props": data },
+      ...(await Promise.all(slots.map(resolveTree))),
+    );
+  }
+  if (typeof type === "function") {
+    const rendered: unknown = Reflect.apply(type, undefined, [props]);
+    return resolveTree(rendered);
+  }
+  return null;
+}
+
+function propsRecord(props: unknown): Record<string, unknown> {
+  return props && typeof props === "object" ? Object.fromEntries(Object.entries(props)) : {};
+}
+
+async function renderOutput(page: Promise<React.ReactNode>) {
+  return renderToStaticMarkup(React.createElement(React.Fragment, null, await resolveTree(page)));
+}
+
+function expectNoMux(output: string) {
+  for (const marker of MUX_MARKERS) expect(output).not.toContain(marker);
+}
+
+type Viewer = "signed-out" | "signed-in-without-access" | "member";
+
+function asViewer(viewer: Viewer) {
+  h.currentUser.mockResolvedValue(viewer === "signed-out" ? null : { id: "synthetic-user" });
+  h.currentUserFromRequest.mockResolvedValue({
+    contentAccess:
+      viewer === "member"
+        ? { granted: true, reason: "subscription" }
+        : { granted: false, reason: viewer === "signed-out" ? "anonymous" : "denied" },
+  });
+}
+
+const slugParams = (slug: string) => Promise.resolve({ slug });
+const entryParams = (slug: string, entry: string) => Promise.resolve({ slug, entry });
+
+async function renderStandalone() {
+  const [page, metadata] = await Promise.all([
+    renderOutput(RootContentPage({ params: slugParams(LESSON_SLUG) })),
+    rootMetadata({ params: slugParams(LESSON_SLUG) }),
+  ]);
+  return { page, metadata: JSON.stringify(metadata) };
+}
+
+async function renderCourseLesson() {
+  const [page, metadata] = await Promise.all([
+    renderOutput(CollectionEntryPage({ params: entryParams(COURSE_SLUG, LESSON_SLUG) })),
+    collectionEntryMetadata({ params: entryParams(COURSE_SLUG, LESSON_SLUG) }),
+  ]);
+  return { page, metadata: JSON.stringify(metadata) };
+}
+
+async function renderEmbed() {
+  const [page, metadata] = await Promise.all([
+    renderOutput(LessonEmbedPage({ params: slugParams(LESSON_SLUG) })),
+    embedMetadata({ params: slugParams(LESSON_SLUG) }),
+  ]);
+  return { page, metadata: JSON.stringify(metadata) };
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.unstubAllEnvs();
+  vi.stubGlobal("React", React);
+  h.anonymousAccess.mockResolvedValue({ canWatch: true });
+  h.course.value = null;
+});
+
+describe("a pro lesson refuses a denied viewer without naming its Mux stream", () => {
+  for (const viewer of ["signed-out", "signed-in-without-access"] as const) {
+    it(`standalone page, ${viewer}`, async () => {
+      asViewer(viewer);
+      serveDatabase(lessonFields({ isProContent: true }), false);
+      const { page, metadata } = await renderStandalone();
+      expect(page).toContain('data-video-state="gated"');
+      expect(page).not.toContain("LessonMuxPlayer");
+      expectNoMux(page);
+      expectNoMux(metadata);
+    });
+
+    it(`course lesson page, ${viewer}`, async () => {
+      asViewer(viewer);
+      h.course.value = syntheticCourse(false);
+      serveDatabase(lessonFields({ isProContent: true }), true);
+      const { page, metadata } = await renderCourseLesson();
+      expect(page).toContain('data-video-state="gated"');
+      expect(page).not.toContain("LessonMuxPlayer");
+      expectNoMux(page);
+      expectNoMux(metadata);
+    });
+
+    it(`embed page, ${viewer}`, async () => {
+      asViewer(viewer);
+      serveDatabase(lessonFields({ isProContent: true }), false);
+      const { page, metadata } = await renderEmbed();
+      expect(page).toContain('data-video-state="gated"');
+      expectNoMux(page);
+      expectNoMux(metadata);
+    });
+  }
+});
+
+describe("an allowed viewer still gets the player", () => {
+  it("member on a pro standalone lesson", async () => {
+    asViewer("member");
+    serveDatabase(lessonFields({ isProContent: true }), false);
+    const { page } = await renderStandalone();
+    expect(page).toContain('data-name="LessonMuxPlayer"');
+    expect(page).toContain(PLAYBACK_ID);
+    expect(page).toContain("image.mux.com");
+  });
+
+  it("member on a pro course lesson", async () => {
+    asViewer("member");
+    h.course.value = syntheticCourse(false);
+    serveDatabase(lessonFields({ isProContent: true }), true);
+    const { page } = await renderCourseLesson();
+    expect(page).toContain('data-name="LessonMuxPlayer"');
+    expect(page).toContain(PLAYBACK_ID);
+  });
+});
+
+describe("a free lesson keeps its poster and player for everyone", () => {
+  for (const viewer of ["signed-out", "signed-in-without-access"] as const) {
+    it(`standalone free lesson, ${viewer}`, async () => {
+      asViewer(viewer);
+      serveDatabase(lessonFields({ isProContent: false }), false);
+      const { page } = await renderStandalone();
+      expect(page).toContain('data-name="LessonMuxPlayer"');
+      expect(page).toContain(`https://image.mux.com/${PLAYBACK_ID}/thumbnail.webp`);
+      expect(h.currentUserFromRequest).not.toHaveBeenCalled();
+    });
+
+    it(`free-forever course lesson, ${viewer}`, async () => {
+      asViewer(viewer);
+      h.course.value = syntheticCourse(true);
+      serveDatabase(lessonFields({ isProContent: false }), true);
+      const { page } = await renderCourseLesson();
+      expect(page).toContain('data-name="LessonMuxPlayer"');
+      expect(page).toContain(`https://image.mux.com/${PLAYBACK_ID}/thumbnail.webp`);
+    });
+  }
+
+  it("the anonymous three-lesson wall refuses the stream too", async () => {
+    asViewer("signed-out");
+    h.anonymousAccess.mockResolvedValue({ canWatch: false });
+    serveDatabase(lessonFields({ isProContent: false }), false);
+    const { page } = await renderStandalone();
+    expect(page).toContain("Sign in to keep learning");
+    expectNoMux(page);
+  });
+});
