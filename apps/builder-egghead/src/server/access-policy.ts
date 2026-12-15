@@ -36,7 +36,6 @@ const PUBLIC_PREFIXES = [
 	'/login',
 	'/check-your-email',
 	'/privacy',
-	'/unsubscribed',
 	'/robots.txt',
 	'/_next/',
 	'/api/auth/',
