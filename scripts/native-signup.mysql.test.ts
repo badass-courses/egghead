@@ -149,7 +149,8 @@ void test("a parked intent issues nothing and keeps its row", async () => {
   assert.equal((await intent(id))?.state, "parked");
 });
 
-const sweep = (at: Date) => store.sweepNativeSignupIntents(writer, at);
+const sweep = (at: Date, afterCandidates?: () => Promise<void>) =>
+  store.sweepNativeSignupIntents(writer, at, afterCandidates);
 
 void test("retention: the email goes at expiry; the row and its token go after the 7-day grace", async () => {
   const id = hmac(4);
@@ -209,12 +210,33 @@ void test("retention (Sol r1 data-1): one run clears a backlog larger than a bat
   const result = await sweep(new Date(NOW.getTime() + DAY + NATIVE_SIGNUP_RETENTION_GRACE_MS + 1));
   assert.equal(result.complete, true);
   assert.ok(result.batches >= 3);
-  assert.ok(result.removed >= 250);
   const [rows] = await db.query(
     "SELECT COUNT(*) AS n FROM egghead_NativeSignupIntent WHERE identityHmac IN (?)",
     [ids],
   );
   assert.equal(z.array(z.object({ n: z.number() })).parse(rows)[0]?.n, 0);
+});
+
+void test("retention (Sol r2 d1): a start that refreshes an intent while the sweep runs keeps it and its fresh token", async () => {
+  const id = hmac(5300);
+  const unmailed = hmac(5301);
+  issued(await issue(id));
+  issued(await issue(unmailed));
+  const late = new Date(NOW.getTime() + DAY + NATIVE_SIGNUP_RETENTION_GRACE_MS + 1);
+  let fresh = "";
+  // Both are candidates (expired past the grace, or expired with an email)
+  // when the sweep reads; then a start refreshes them before the lock.
+  await sweep(late, async () => {
+    fresh = issued(await issue(id, late));
+    issued(await issue(unmailed, late));
+  });
+  const kept = await intent(id);
+  assert.notEqual(kept, null);
+  assert.equal(kept?.email, "buyer-14b4@example.invalid");
+  assert.equal(kept?.expiresAt, "2026-12-24 12:00:00.001");
+  assert.equal((await tokens(id)).length, 1);
+  assert.notEqual((await intent(unmailed))?.email, null);
+  assert.notEqual(fresh, "");
 });
 
 void test("suppression: an open intent and its token go at the next retention run, whatever the expiry", async () => {
@@ -278,6 +300,26 @@ void test("readiness: the reviewed probe says ready once 0002 is applied, and no
   try {
     // Same statement, on a schema without the table: not ready, never an error.
     assert.equal(await intentStoreReady(plain), false);
+    // Sol r2 (data, unverified): MySQL 1146 through the retention path. The
+    // runner skips and never sweeps; with its own defaults it sweeps the writer.
+    const { runNativeSignupRetention } =
+      await import("../apps/web/src/inngest/native-signup-retention");
+    let swept = 0;
+    assert.deepEqual(
+      await runNativeSignupRetention({
+        writesAllowed: () => true,
+        ready: () => intentStoreReady(plain),
+        sweep: async () => {
+          swept += 1;
+          return { batches: 0, complete: true };
+        },
+        now: () => NOW,
+      }),
+      { kind: "skipped", reason: "no-intent-table" },
+    );
+    assert.equal(swept, 0);
+    const configured = await runNativeSignupRetention();
+    assert.equal(configured.kind, "swept");
   } finally {
     await plain.end();
     await admin.query(`DROP DATABASE \`${bare}\``);

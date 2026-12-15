@@ -59,7 +59,6 @@ const membershipStatements = new Set([
   "update `egghead_Subscription` set `status` = ?, `fields` = ? where `egghead_Subscription`.`id` = ?",
   // Native signup (CB signup slice 2): the intent row and its signup-checkout:
   // token only. Sign-in links and sessions stay on the auth facade.
-  "delete from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`identityHmac` in (?)",
   "delete from `egghead_VerificationToken` where `egghead_VerificationToken`.`identifier` = ?",
   "delete from `egghead_VerificationToken` where `egghead_VerificationToken`.`identifier` in (?)",
   "insert into `egghead_NativeSignupIntent` (`identityHmac`, `intentId`, `email`, `state`, `attempt`, `attemptStartedAt`, `sessionId`, `sessionExpiresAt`, `userId`, `expiresAt`, `createdAt`, `updatedAt`) values (?, ?, ?, ?, default, default, default, default, default, ?, ?, ?)",
@@ -67,8 +66,16 @@ const membershipStatements = new Set([
   "select `egghead_NativeSignupIntent`.`identityHmac` from `egghead_NativeSignupIntent` inner join `egghead_ErasureSuppression` on (`egghead_ErasureSuppression`.`hmac` = `egghead_NativeSignupIntent`.`identityHmac` and `egghead_ErasureSuppression`.`liftedAt` is null) limit ?",
   "select `identityHmac` from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`state` in (?) and `egghead_NativeSignupIntent`.`expiresAt` < ?) limit ?",
   "select `intentId`, `state` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`identityHmac` = ? for update",
-  "update `egghead_NativeSignupIntent` set `email` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`state` in (?) and `egghead_NativeSignupIntent`.`expiresAt` < ? and `egghead_NativeSignupIntent`.`email` is not null)",
   "update `egghead_NativeSignupIntent` set `intentId` = ?, `email` = ?, `state` = ?, `expiresAt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
+  // Scheduled retention (sweepNativeSignupIntents): candidates read without
+  // locks, then locked by primary key and written with every condition re-checked.
+  "delete from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`identityHmac` in (?) and `egghead_NativeSignupIntent`.`identityHmac` in (select `hmac` from `egghead_ErasureSuppression` where (`egghead_ErasureSuppression`.`hmac` in (?) and `egghead_ErasureSuppression`.`liftedAt` is null)))",
+  "delete from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`identityHmac` in (?) and (`egghead_NativeSignupIntent`.`state` in (?) and `egghead_NativeSignupIntent`.`expiresAt` < ?))",
+  "select `identityHmac` from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`identityHmac` in (?) and `egghead_NativeSignupIntent`.`identityHmac` in (select `hmac` from `egghead_ErasureSuppression` where (`egghead_ErasureSuppression`.`hmac` in (?) and `egghead_ErasureSuppression`.`liftedAt` is null))) for update",
+  "select `identityHmac` from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`identityHmac` in (?) and (`egghead_NativeSignupIntent`.`state` in (?) and `egghead_NativeSignupIntent`.`expiresAt` < ?) and `egghead_NativeSignupIntent`.`email` is not null) for update",
+  "select `identityHmac` from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`identityHmac` in (?) and (`egghead_NativeSignupIntent`.`state` in (?) and `egghead_NativeSignupIntent`.`expiresAt` < ?)) for update",
+  "select `identityHmac` from `egghead_NativeSignupIntent` where ((`egghead_NativeSignupIntent`.`state` in (?) and `egghead_NativeSignupIntent`.`expiresAt` < ?) and `egghead_NativeSignupIntent`.`email` is not null) limit ?",
+  "update `egghead_NativeSignupIntent` set `email` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`identityHmac` in (?) and (`egghead_NativeSignupIntent`.`state` in (?) and `egghead_NativeSignupIntent`.`expiresAt` < ?) and `egghead_NativeSignupIntent`.`email` is not null) limit ?",
   // Native signup fulfilment: the intent lock, the buyer's user, the guest
   // customer row, the offer lookup, and the fulfilled or parked intent.
   "insert into `egghead_MerchantCustomer` (`id`, `organizationId`, `userId`, `merchantAccountId`, `identifier`, `createdAt`, `status`) values (?, default, ?, ?, ?, ?, ?)",

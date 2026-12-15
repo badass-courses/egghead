@@ -345,11 +345,11 @@ path is worse than a day of retention lag. An erasure pass still removes a
 subject's rows at once.
 
 It skips, touching nothing, where membership writes are blocked or the intent
-table is absent. Watch for `native-signup-retention-incomplete` (a run stopped
-at 1,000 batches with work left; the next run continues) and
+table is absent. Watch for `native-signup.retention.incomplete` (a run stopped
+at 1,000 batches with work left; the run fails so Inngest retries it) and
 `native-signup-retention-retries-exhausted` (the run failed three times; rerun
 it from the Inngest dashboard once the cause is fixed). Each completed run logs
-a `native-signup-retention` receipt with how many intents it removed.
+a `native-signup-retention` receipt with its batch count.
 
 ### Proof
 

@@ -1,7 +1,10 @@
 -- OPERATOR APPLIED ONLY, after review, through a PlanetScale deploy request.
 -- Never run at deploy or application startup. Additive; no other table changes.
--- Required only while EGGHEAD_NATIVE_SIGNUP_ENABLED=1. With the table absent,
--- a signed-out start routes to Rails (fail closed); main is otherwise unchanged.
+-- Required before EGGHEAD_NATIVE_SIGNUP_ENABLED=1 takes new signups. With the
+-- table absent, a signed-out start routes to Rails (fail closed); main is
+-- otherwise unchanged. Once rows exist the obligations outlive the flag: keep
+-- the table, and the native-signup-retention job, after the flag goes off, so
+-- paid sessions still fulfil and every row still ages out and is erased.
 -- One row per buyer identity: a guest who asked for an account at checkout.
 -- identityHmac is HMAC-SHA256 of the normalised email under
 -- EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY (the erasure key, never the legacy

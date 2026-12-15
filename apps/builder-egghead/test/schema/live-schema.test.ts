@@ -39,6 +39,14 @@ type TableSpec = { columns: Record<string, string>; keys: string[] };
 const normalizeDefault = (value: string) =>
   value.trim().replace(/^'(.*)'$/, "$1").toLowerCase();
 
+/** A literal default is JSON-quoted; "nodefault" is bare, so no literal
+ * (not even 'none' or 'nodefault') can read as a missing default.
+ */
+const defaultSpec = (value: string | undefined) =>
+  value === undefined ? "nodefault" : `default:${JSON.stringify(normalizeDefault(value))}`;
+const columnSpec = (type: string, notNull: boolean, fallback: string | undefined) =>
+  `${type} ${notNull ? "not null" : "null"} ${defaultSpec(fallback)}`;
+
 function migrationSpec(sql: string, table: string): TableSpec {
   const start = sql.search(new RegExp(`CREATE TABLE \`?${table}\`? \\(`));
   const end = start < 0 ? -1 : sql.indexOf("\n);", start);
@@ -60,15 +68,25 @@ function migrationSpec(sql: string, table: string): TableSpec {
     const column = /^`?([A-Za-z][A-Za-z0-9_]*)`?\s+(.*)$/.exec(line);
     const name = column?.[1];
     if (!name || INDEX_WORDS.has(name.toUpperCase())) throw new Error(`Unparsed DDL line: ${line}`);
-    const rest = (column?.[2] ?? "")
-      .replace(/\s+CHARACTER SET\s+\w+/i, "")
-      .replace(/\s+COLLATE\s+\w+/i, "");
-    const type = /^([a-z]+(?:\([^)]*\))?(?:\s+unsigned)?)/i.exec(rest)?.[1]?.toLowerCase();
+    let rest = ` ${column?.[2] ?? ""} `;
+    const take = (pattern: RegExp) => {
+      const found = pattern.exec(rest);
+      if (found) rest = rest.replace(pattern, " ");
+      return found;
+    };
+    const type = take(/^\s*([a-z]+(?:\([^)]*\))?(?:\s+unsigned)?)\s/i)?.[1]?.toLowerCase();
     if (!type) throw new Error(`Unparsed DDL type: ${line}`);
-    const notNull = /\bNOT NULL\b/i.test(rest);
-    const fallback = /\bDEFAULT\s+(\S+(?:\([^)]*\))?)/i.exec(rest)?.[1];
-    columns[name] =
-      `${type} ${notNull ? "not null" : "null"} default=${fallback ? normalizeDefault(fallback) : "none"}`;
+    take(/\sCHARACTER SET\s+\w+\s/i);
+    take(/\sCOLLATE\s+\w+\s/i);
+    const notNull = Boolean(take(/\sNOT NULL\s/i));
+    if (!notNull) take(/\sNULL\s/i);
+    const fallback = take(/\sDEFAULT\s+('[^']*'|\S+?\([^)]*\)|\S+)\s/i)?.[1];
+    // Inline keys (Sol r2 d3): MySQL names an inline UNIQUE after the column,
+    // so inline uniques compare by column only, on both sides.
+    if (take(/\sPRIMARY KEY\s/i)) keys.push(`primary(${name})`);
+    if (take(/\sUNIQUE(?:\s+KEY)?\s/i)) keys.push(`unique(${name})`);
+    if (rest.trim()) throw new Error(`Unparsed DDL column words: ${line}`);
+    columns[name] = columnSpec(type, notNull, fallback);
   }
   return { columns, keys: keys.toSorted() };
 }
@@ -78,19 +96,24 @@ function drizzleSpec(table: MySqlTable): TableSpec {
   const columns: Record<string, string> = {};
   for (const column of Object.values(getTableColumns(table))) {
     const fallback = column.default;
-    const rendered =
+    columns[column.name] = columnSpec(
+      column.getSQLType().toLowerCase(),
+      column.notNull,
       fallback === undefined
-        ? "none"
+        ? undefined
         : is(fallback, SQL)
-          ? normalizeDefault(dialect.sqlToQuery(fallback).sql)
-          : normalizeDefault(String(fallback));
-    columns[column.name] =
-      `${column.getSQLType().toLowerCase()} ${column.notNull ? "not null" : "null"} default=${rendered}`;
+          ? dialect.sqlToQuery(fallback).sql
+          : String(fallback),
+    );
   }
   const config = getTableConfig(table);
   const keys = [
     ...config.columns.filter((column) => column.primary).map((column) => `primary(${column.name})`),
+    ...config.columns.filter((column) => column.isUnique).map((column) => `unique(${column.name})`),
     ...config.primaryKeys.map((key) => `primary(${key.columns.map((c) => c.name).join(",")})`),
+    ...config.uniqueConstraints.map(
+      (unique) => `unique ${unique.getName()}(${unique.columns.map((c) => c.name).join(",")})`,
+    ),
     ...config.indexes.map(
       (index) =>
         `${index.config.unique ? "unique" : "index"} ${index.config.name}(${index.config.columns
@@ -180,9 +203,9 @@ it("the pending-DDL comparison sees type, nullability, default and key drift, no
   );
   expect(base).toEqual({
     columns: {
-      id: "char(64) not null default=none",
-      n: "int unsigned not null default=0",
-      at: "datetime(3) null default=none",
+      id: "char(64) not null nodefault",
+      n: 'int unsigned not null default:"0"',
+      at: "datetime(3) null nodefault",
     },
     keys: ["index sample_at_idx(at)", "primary(id)"],
   });
@@ -192,7 +215,16 @@ it("the pending-DDL comparison sees type, nullability, default and key drift, no
     "  id CHAR(64) NOT NULL,\n  n INT UNSIGNED NOT NULL DEFAULT 1,\n  at DATETIME(3) NULL,\n  PRIMARY KEY (id),\n  KEY sample_at_idx (at)",
     "  id CHAR(64) NOT NULL,\n  n INT UNSIGNED NOT NULL DEFAULT 0,\n  at DATETIME(3) NULL,\n  PRIMARY KEY (id),\n  UNIQUE KEY sample_at_idx (at)",
     "  id CHAR(64) NOT NULL,\n  n INT UNSIGNED NOT NULL DEFAULT 0,\n  at DATETIME(3) NULL,\n  PRIMARY KEY (id)",
+    // Sol r2 d3: an inline UNIQUE, and a literal default that spells the old sentinel.
+    "  id CHAR(64) NOT NULL,\n  n INT UNSIGNED NOT NULL DEFAULT 0,\n  at DATETIME(3) NULL UNIQUE,\n  PRIMARY KEY (id),\n  KEY sample_at_idx (at)",
+    "  id CHAR(64) NOT NULL,\n  n INT UNSIGNED NOT NULL DEFAULT 0,\n  at DATETIME(3) NULL DEFAULT 'none',\n  PRIMARY KEY (id),\n  KEY sample_at_idx (at)",
+    "  id CHAR(64) NOT NULL,\n  n INT UNSIGNED NOT NULL DEFAULT 0,\n  at DATETIME(3) NULL DEFAULT 'nodefault',\n  PRIMARY KEY (id),\n  KEY sample_at_idx (at)",
   ])
     expect(migrationSpec(ddl(drift), "sample")).not.toEqual(base);
+  expect(
+    migrationSpec(ddl("  id CHAR(64) NOT NULL PRIMARY KEY,\n  e VARCHAR(9) NULL UNIQUE KEY"), "sample")
+      .keys,
+  ).toEqual(["primary(id)", "unique(e)"]);
   expect(() => migrationSpec(ddl("  FOREIGN KEY (x) REFERENCES y (id)"), "sample")).toThrow();
+  expect(() => migrationSpec(ddl("  id INT NOT NULL AUTO_INCREMENT"), "sample")).toThrow();
 });

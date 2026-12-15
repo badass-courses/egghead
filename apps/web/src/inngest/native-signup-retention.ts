@@ -1,5 +1,9 @@
 import { inngest } from "./client";
-import { reportSubscriptionAlert, reportSubscriptionReceipt } from "../subscriptions/alerts";
+import {
+  FixedMessageError,
+  reportSubscriptionAlert,
+  reportSubscriptionReceipt,
+} from "../subscriptions/alerts";
 import { getMembershipDatabase, getMembershipSqlClient } from "../subscriptions/database";
 import { membershipWritesAllowed } from "../subscriptions/write-policy";
 import { sweepNativeSignupIntents } from "../signup/native-signup-intent-store";
@@ -7,6 +11,7 @@ import { intentStoreReady } from "../signup/native-signup-runtime";
 
 export const NATIVE_SIGNUP_RETENTION_CRON = "TZ=UTC 23 9 * * *";
 export const NATIVE_SIGNUP_RETENTION_FUNCTION_ID = "native-signup-retention";
+export const NATIVE_SIGNUP_RETENTION_INCOMPLETE = "native-signup.retention.incomplete";
 
 /** Value-free: the error class only, never its message. */
 export function alertNativeSignupRetentionFailure({ error }: { error: unknown }) {
@@ -33,9 +38,13 @@ export async function runNativeSignupRetention(
   if (!deps.writesAllowed()) return { kind: "skipped", reason: "writes-blocked" } as const;
   if (!(await deps.ready())) return { kind: "skipped", reason: "no-intent-table" } as const;
   const result = await deps.sweep(getMembershipDatabase(), deps.now());
-  if (!result.complete)
-    reportSubscriptionAlert("native-signup-retention-incomplete", { batches: result.batches });
-  else reportSubscriptionReceipt("native-signup-retention", { removed: result.removed });
+  // Sol r2 d2: work left at the batch cap fails the run, so Inngest retries
+  // it now instead of leaving eligible rows until tomorrow.
+  if (!result.complete) {
+    reportSubscriptionAlert(NATIVE_SIGNUP_RETENTION_INCOMPLETE, { batches: result.batches });
+    throw new FixedMessageError("Native signup retention incomplete");
+  }
+  reportSubscriptionReceipt("native-signup-retention", { batches: result.batches });
   return { kind: "swept", ...result } as const;
 }
 

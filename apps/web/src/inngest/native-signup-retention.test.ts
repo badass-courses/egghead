@@ -32,9 +32,9 @@ it("registers daily retention (Sol r1 data-1) on the existing client with one wo
 });
 
 const NOW = new Date("2026-12-15T12:00:00.000Z");
-const sweepResult = (complete: boolean) => ({ batches: 3, removed: 250, complete });
+const sweepResult = (complete: boolean) => ({ batches: 3, complete });
 
-it("sweeps on the writer at the run's time, and alerts value-free when a run stops short", async () => {
+it("sweeps on the writer at the run's time; a run that stops short alerts value-free and fails (Sol r2 d2)", async () => {
   const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
   const sweep = vi.fn(async () => sweepResult(true));
   await expect(
@@ -48,14 +48,16 @@ it("sweeps on the writer at the run's time, and alerts value-free when a run sto
   expect(sweep).toHaveBeenCalledWith("writer", NOW);
   expect(log).not.toHaveBeenCalledWith(expect.stringContaining("alert="));
 
-  await runNativeSignupRetention({
-    writesAllowed: () => true,
-    ready: async () => true,
-    sweep: async () => sweepResult(false),
-    now: () => NOW,
-  });
+  await expect(
+    runNativeSignupRetention({
+      writesAllowed: () => true,
+      ready: async () => true,
+      sweep: async () => sweepResult(false),
+      now: () => NOW,
+    }),
+  ).rejects.toThrow("Native signup retention incomplete");
   expect(log).toHaveBeenCalledWith(
-    '[egghead-subscriptions] alert=native-signup-retention-incomplete {"batches":3}',
+    '[egghead-subscriptions] alert=native-signup.retention.incomplete {"batches":3}',
   );
 });
 

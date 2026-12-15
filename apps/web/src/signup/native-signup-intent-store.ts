@@ -51,8 +51,37 @@ export type IssueCheckoutLink =
  * refreshes or creates it, then replaces its single checkout token.
  * Reissuing invalidates an earlier unclicked link. No Stripe call, no email
  * and no retention here (sweepNativeSignupIntents runs on a schedule).
+ *
+ * Concurrent first starts for one identity both find no row, take gap locks
+ * and then insert: InnoDB kills one with a deadlock, or the later insert hits
+ * the primary key. Either way the whole transaction runs again, and by then
+ * the row exists, so the lock serialises them.
  */
 export async function issueSignupCheckoutLink(
+  database: Database,
+  input: { readonly identityHmac: string; readonly emailNormalized: string; readonly now: Date },
+  attemptsLeft = ISSUE_ATTEMPTS,
+): Promise<IssueCheckoutLink> {
+  try {
+    return await issueOnce(database, input);
+  } catch (error) {
+    if (attemptsLeft > 1 && issueRetryable(error))
+      return issueSignupCheckoutLink(database, input, attemptsLeft - 1);
+    if (error instanceof NativeSignupStoreError) throw error;
+    throw new NativeSignupStoreError("store_failed");
+  }
+}
+
+const ISSUE_ATTEMPTS = 3;
+/** ER_LOCK_DEADLOCK and ER_DUP_ENTRY, read from the driver error's errno only. */
+const RETRYABLE_ERRNOS: ReadonlySet<number> = new Set([1213, 1062]);
+const driverErrno = z.object({ errno: z.number() });
+function issueRetryable(error: unknown) {
+  const parsed = driverErrno.safeParse(error);
+  return parsed.success && RETRYABLE_ERRNOS.has(parsed.data.errno);
+}
+
+async function issueOnce(
   database: Database,
   input: { readonly identityHmac: string; readonly emailNormalized: string; readonly now: Date },
 ): Promise<IssueCheckoutLink> {
@@ -61,61 +90,56 @@ export async function issueSignupCheckoutLink(
   const now = input.now;
   const expiresAt = new Date(now.getTime() + SIGNUP_CHECKOUT_TOKEN_TTL_MS);
   const secret = randomBytes(32).toString("base64url");
-  try {
-    return await database.transaction(async (tx) => {
-      const [intent] = await tx
-        .select({ intentId: nativeSignupIntents.intentId, state: nativeSignupIntents.state })
-        .from(nativeSignupIntents)
-        .where(eq(nativeSignupIntents.identityHmac, input.identityHmac))
-        .for("update");
-      if (intent?.state === "parked") return { kind: "parked" } as const;
-      // A fulfilled intent whose account was later removed starts over.
-      const intentId = intent && intent.state !== "fulfilled" ? intent.intentId : randomUUID();
-      if (intent)
-        await tx
-          .update(nativeSignupIntents)
-          .set(
-            intent.state === "fulfilled"
-              ? {
-                  // A new intent: the old one's session belongs to its own payment.
-                  intentId,
-                  email: input.emailNormalized,
-                  state: "started",
-                  sessionId: null,
-                  sessionExpiresAt: null,
-                  expiresAt,
-                  updatedAt: now,
-                }
-              : {
-                  intentId,
-                  email: input.emailNormalized,
-                  state: intent.state,
-                  expiresAt,
-                  updatedAt: now,
-                },
-          )
-          .where(eq(nativeSignupIntents.identityHmac, input.identityHmac));
-      else
-        await tx.insert(nativeSignupIntents).values({
-          identityHmac: input.identityHmac,
-          intentId,
-          email: input.emailNormalized,
-          state: "started",
-          expiresAt,
-          createdAt: now,
-          updatedAt: now,
-        });
-      const identifier = signupCheckoutIdentifier(input.identityHmac);
-      await tx.delete(verificationTokens).where(eq(verificationTokens.identifier, identifier));
+  return database.transaction(async (tx) => {
+    const [intent] = await tx
+      .select({ intentId: nativeSignupIntents.intentId, state: nativeSignupIntents.state })
+      .from(nativeSignupIntents)
+      .where(eq(nativeSignupIntents.identityHmac, input.identityHmac))
+      .for("update");
+    if (intent?.state === "parked") return { kind: "parked" } as const;
+    // A fulfilled intent whose account was later removed starts over.
+    const intentId = intent && intent.state !== "fulfilled" ? intent.intentId : randomUUID();
+    if (intent)
       await tx
-        .insert(verificationTokens)
-        .values({ identifier, token: sha256(secret), expires: expiresAt, createdAt: now });
-      return { kind: "issued", linkToken: `${intentId}.${secret}` } as const;
-    });
-  } catch (error) {
-    if (error instanceof NativeSignupStoreError) throw error;
-    throw new NativeSignupStoreError("store_failed");
-  }
+        .update(nativeSignupIntents)
+        .set(
+          intent.state === "fulfilled"
+            ? {
+                // A new intent: the old one's session belongs to its own payment.
+                intentId,
+                email: input.emailNormalized,
+                state: "started",
+                sessionId: null,
+                sessionExpiresAt: null,
+                expiresAt,
+                updatedAt: now,
+              }
+            : {
+                intentId,
+                email: input.emailNormalized,
+                state: intent.state,
+                expiresAt,
+                updatedAt: now,
+              },
+        )
+        .where(eq(nativeSignupIntents.identityHmac, input.identityHmac));
+    else
+      await tx.insert(nativeSignupIntents).values({
+        identityHmac: input.identityHmac,
+        intentId,
+        email: input.emailNormalized,
+        state: "started",
+        expiresAt,
+        createdAt: now,
+        updatedAt: now,
+      });
+    const identifier = signupCheckoutIdentifier(input.identityHmac);
+    await tx.delete(verificationTokens).where(eq(verificationTokens.identifier, identifier));
+    await tx
+      .insert(verificationTokens)
+      .values({ identifier, token: sha256(secret), expires: expiresAt, createdAt: now });
+    return { kind: "issued", linkToken: `${intentId}.${secret}` } as const;
+  });
 }
 
 const affected = z.tuple([z.object({ affectedRows: z.number() }), z.unknown()]);
@@ -326,86 +350,169 @@ const RETENTION_MAX_BATCHES = 1000;
  */
 const RETAINED_STATES = [...OPEN_STATES, "parked"] as const;
 
+/** Unlifted suppression rows for these identities: a subquery, so a write
+ * re-checks the erasure at the moment it runs.
+ */
+const unliftedSuppression = (tx: Transaction, identities: readonly string[]) =>
+  tx
+    .select({ hmac: erasureSuppression.hmac })
+    .from(erasureSuppression)
+    .where(
+      and(inArray(erasureSuppression.hmac, [...identities]), isNull(erasureSuppression.liftedAt)),
+    );
+
+const ids = (rows: readonly { identityHmac: string }[]) => rows.map((row) => row.identityHmac);
+
 /** One batch, in its own short transaction:
  * - an unfulfilled intent (open or parked) loses its email at expiry;
  * - it is deleted NATIVE_SIGNUP_RETENTION_GRACE_MS after expiry;
  * - any intent whose identity now has an unlifted suppression row is deleted
  *   at once, whatever its state. The CB erasure pass only reaches subjects with
  *   a CB user, so this closes the guest-who-never-paid gap.
- * A removed intent takes its checkout token with it. Returns how many
- * identities it removed.
+ *
+ * Candidates are read without locks, then locked by primary key FOR UPDATE
+ * with every condition re-checked, and each write re-checks them again
+ * (Sol r2 d1). A start that refreshed an intent after the candidate read is
+ * no longer expired, so neither it nor its fresh token is touched; one that
+ * arrives after the lock waits on the intent row until this commits. Locking
+ * by primary key takes no gap locks, so the sweep cannot deadlock a
+ * fulfilment moving its own row. A removed intent takes its checkout token
+ * with it. Returns whether any candidate list came back full.
  */
-async function retainBatch(tx: Transaction, now: Date) {
-  const dead = await tx
-    .select({ identityHmac: nativeSignupIntents.identityHmac })
-    .from(nativeSignupIntents)
-    .where(
-      and(
-        inArray(nativeSignupIntents.state, [...RETAINED_STATES]),
-        lt(
-          nativeSignupIntents.expiresAt,
-          new Date(now.getTime() - NATIVE_SIGNUP_RETENTION_GRACE_MS),
-        ),
-      ),
-    )
-    .limit(RETENTION_BATCH);
-  const erased = await tx
-    .select({ identityHmac: nativeSignupIntents.identityHmac })
-    .from(nativeSignupIntents)
-    .innerJoin(
-      erasureSuppression,
-      and(
-        eq(erasureSuppression.hmac, nativeSignupIntents.identityHmac),
-        isNull(erasureSuppression.liftedAt),
-      ),
-    )
-    .limit(RETENTION_BATCH);
-  const gone = [...new Set([...erased, ...dead].map((row) => row.identityHmac))].slice(
-    0,
-    RETENTION_BATCH,
-  );
-  if (gone.length) {
-    await tx
-      .delete(verificationTokens)
-      .where(inArray(verificationTokens.identifier, gone.map(signupCheckoutIdentifier)));
-    await tx.delete(nativeSignupIntents).where(inArray(nativeSignupIntents.identityHmac, gone));
-  }
-  await tx
-    .update(nativeSignupIntents)
-    .set({ email: null, updatedAt: now })
-    .where(
-      and(
-        inArray(nativeSignupIntents.state, [...RETAINED_STATES]),
-        lt(nativeSignupIntents.expiresAt, now),
-        isNotNull(nativeSignupIntents.email),
-      ),
+async function retainBatch(tx: Transaction, now: Date, afterCandidates: () => Promise<void>) {
+  const cutoff = new Date(now.getTime() - NATIVE_SIGNUP_RETENTION_GRACE_MS);
+  const expiredBy = (at: Date) =>
+    and(
+      inArray(nativeSignupIntents.state, [...RETAINED_STATES]),
+      lt(nativeSignupIntents.expiresAt, at),
     );
-  return gone.length;
+  const dead = ids(
+    await tx
+      .select({ identityHmac: nativeSignupIntents.identityHmac })
+      .from(nativeSignupIntents)
+      .where(expiredBy(cutoff))
+      .limit(RETENTION_BATCH),
+  );
+  const erased = ids(
+    await tx
+      .select({ identityHmac: nativeSignupIntents.identityHmac })
+      .from(nativeSignupIntents)
+      .innerJoin(
+        erasureSuppression,
+        and(
+          eq(erasureSuppression.hmac, nativeSignupIntents.identityHmac),
+          isNull(erasureSuppression.liftedAt),
+        ),
+      )
+      .limit(RETENTION_BATCH),
+  );
+  const unmailed = ids(
+    await tx
+      .select({ identityHmac: nativeSignupIntents.identityHmac })
+      .from(nativeSignupIntents)
+      .where(and(expiredBy(now), isNotNull(nativeSignupIntents.email)))
+      .limit(RETENTION_BATCH),
+  );
+  await afterCandidates();
+
+  if (dead.length) {
+    const locked = ids(
+      await tx
+        .select({ identityHmac: nativeSignupIntents.identityHmac })
+        .from(nativeSignupIntents)
+        .where(and(inArray(nativeSignupIntents.identityHmac, dead), expiredBy(cutoff)))
+        .for("update"),
+    );
+    if (locked.length) {
+      await tx
+        .delete(verificationTokens)
+        .where(inArray(verificationTokens.identifier, locked.map(signupCheckoutIdentifier)));
+      await tx
+        .delete(nativeSignupIntents)
+        .where(and(inArray(nativeSignupIntents.identityHmac, locked), expiredBy(cutoff)));
+    }
+  }
+  if (erased.length) {
+    const locked = ids(
+      await tx
+        .select({ identityHmac: nativeSignupIntents.identityHmac })
+        .from(nativeSignupIntents)
+        .where(
+          and(
+            inArray(nativeSignupIntents.identityHmac, erased),
+            inArray(nativeSignupIntents.identityHmac, unliftedSuppression(tx, erased)),
+          ),
+        )
+        .for("update"),
+    );
+    if (locked.length) {
+      await tx
+        .delete(verificationTokens)
+        .where(inArray(verificationTokens.identifier, locked.map(signupCheckoutIdentifier)));
+      await tx
+        .delete(nativeSignupIntents)
+        .where(
+          and(
+            inArray(nativeSignupIntents.identityHmac, locked),
+            inArray(nativeSignupIntents.identityHmac, unliftedSuppression(tx, locked)),
+          ),
+        );
+    }
+  }
+  if (unmailed.length) {
+    const locked = ids(
+      await tx
+        .select({ identityHmac: nativeSignupIntents.identityHmac })
+        .from(nativeSignupIntents)
+        .where(
+          and(
+            inArray(nativeSignupIntents.identityHmac, unmailed),
+            expiredBy(now),
+            isNotNull(nativeSignupIntents.email),
+          ),
+        )
+        .for("update"),
+    );
+    if (locked.length)
+      await tx
+        .update(nativeSignupIntents)
+        .set({ email: null, updatedAt: now })
+        .where(
+          and(
+            inArray(nativeSignupIntents.identityHmac, locked),
+            expiredBy(now),
+            isNotNull(nativeSignupIntents.email),
+          ),
+        )
+        .limit(RETENTION_BATCH);
+  }
+  return [dead, erased, unmailed].some((list) => list.length === RETENTION_BATCH);
 }
 
 export type NativeSignupSweep = {
   readonly batches: number;
-  readonly removed: number;
   /** False only when the run hit RETENTION_MAX_BATCHES with work left. */
   readonly complete: boolean;
 };
 
 /**
  * Reviewed retention, run by the scheduled native-signup-retention function,
- * never inside a buyer's start or fulfilment: a range sweep there takes gap
- * locks that deadlock with a fulfilment moving its own row. Loops batch by
- * batch until a batch comes back short, so no backlog waits for traffic.
+ * never inside a buyer's start or fulfilment. Loops batch by batch, each in
+ * its own transaction, until no candidate list comes back full, so no backlog
+ * waits for traffic.
  */
 export async function sweepNativeSignupIntents(
   database: Database,
   now: Date,
+  /** Test seam: runs between the candidate reads and the locks. */
+  afterCandidates: () => Promise<void> = async () => undefined,
 ): Promise<NativeSignupSweep> {
-  const run = async (batches: number, removed: number): Promise<NativeSignupSweep> => {
-    const gone = await database.transaction((tx) => retainBatch(tx, now));
-    const done = { batches: batches + 1, removed: removed + gone };
-    if (gone < RETENTION_BATCH) return { ...done, complete: true };
-    if (done.batches >= RETENTION_MAX_BATCHES) return { ...done, complete: false };
-    return run(done.batches, done.removed);
+  const run = async (batches: number): Promise<NativeSignupSweep> => {
+    const more = await database.transaction((tx) => retainBatch(tx, now, afterCandidates));
+    const done = batches + 1;
+    if (!more) return { batches: done, complete: true };
+    if (done >= RETENTION_MAX_BATCHES) return { batches: done, complete: false };
+    return run(done);
   };
-  return run(0, 0);
+  return run(0);
 }
