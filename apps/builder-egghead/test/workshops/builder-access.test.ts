@@ -392,7 +392,7 @@ describe("client-reachable server actions check the caller before touching data"
     ["src/lib/posts/playlists.ts", "addResourceToResource"],
     ["src/lib/posts/playlists.ts", "removeSection"],
     ["src/lib/posts/playlists.ts", "updateResourcePositions"],
-    ["src/lib/transcript-query.ts", "updateTranscript"],
+    ["src/lib/transcript-actions.ts", "updateTranscript"],
     ["src/transcript-editor/actions.ts", "updateTranscript"],
   ];
 

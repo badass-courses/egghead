@@ -4,7 +4,7 @@ import * as React from 'react'
 import Link from 'next/link'
 import { TranscriptEditor } from '@/components/transcript-editor/transcript-editor'
 import { DeepgramResponse, Word } from '@/lib/transcript-deepgram-response'
-import { updateTranscript } from '@/lib/transcript-query'
+import { updateTranscript } from '@/lib/transcript-actions'
 import { mergeWords } from '@/utils/transcript-deepgram-utils'
 
 export default function TranscriptEditorPage({
