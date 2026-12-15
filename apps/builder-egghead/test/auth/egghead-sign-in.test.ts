@@ -462,9 +462,10 @@ describe("only Rails instructors and admins may register a builder user", () => 
     expect(await store.userCount()).toBe(1);
   });
 
-  // Characterisation, not a fix: a row inserted by instructor-invite-completed
-  // carries no legacyRailsUserId, so the Rails-id bridge refuses it on main
-  // today, and F2 doesn't touch that branch. Making invitees sign in is PR C.
+  // F2 doesn't touch this branch: a builder row with no legacyRailsUserId
+  // (invite rows created before the invite flow stamped the Rails id) is
+  // refused by the Rails-id bridge, before and after F2. Stamped rows sign in;
+  // see "invited instructors once the invite flow stamps their Rails id".
   it("still refuses an invite-created row with no Rails id, exactly as before F2", async () => {
     await store.seedUser(EMAIL);
     findLegacyUser.mockResolvedValue(null);
@@ -505,5 +506,67 @@ describe("real Auth.js OAuth: who may register", () => {
     railsRoles = ["user"];
     expect(await oauth()).toBe(true);
     expect(createUserEvent).not.toHaveBeenCalled();
+  });
+});
+
+
+/**
+ * instructor-invite-completed creates the builder row, then stamps
+ * fields.legacyRailsUserId with the Rails id of the egghead user it resolved
+ * for the accepted email (test/content/invite-rails-identity.test.ts). The
+ * callback then proves that row exactly as it proves a migrated user.
+ */
+describe("invited instructors once the invite flow stamps their Rails id", () => {
+  const invitee = async (railsId: string | null) => {
+    const id = await store.seedUser(EMAIL);
+    legacy = railsId === null ? null : { id, email: EMAIL, legacyRailsUserId: railsId };
+    findLegacyUser.mockImplementation(async (requested) =>
+      legacy && legacy.legacyRailsUserId === requested ? legacy : null,
+    );
+    return id;
+  };
+
+  it("refuses an invitee row the flow never stamped (the bug this fixes)", async () => {
+    await invitee(null);
+    expect(await attempt()).toBe(false);
+    expect(await store.accountCount()).toBe(0);
+  });
+
+  it("signs in a stamped invitee and links the egghead account to that same row", async () => {
+    const id = await invitee(RAILS_ID);
+    expect(await attempt()).toBe(true);
+    expect(await store.accountOwner("egghead", RAILS_ID)).toBe(id);
+    expect(await store.userCount()).toBe(1);
+  });
+
+  it("refuses a stamped Rails id presented with a different email", async () => {
+    await invitee(RAILS_ID);
+    expect(
+      await attempt({ profileEmail: "someone.else@example.test", userEmail: "someone.else@example.test" }),
+    ).toBe(false);
+    expect(await store.accountCount()).toBe(0);
+    expect(await store.userCount()).toBe(1);
+  });
+
+  it("refuses the invitee's email presented with a different Rails id", async () => {
+    await invitee(RAILS_ID);
+    expect(await attempt({ profileId: "42000002", providerId: "42000002" })).toBe(false);
+    expect(await store.accountCount()).toBe(0);
+  });
+
+  it("signs a stamped invitee in through the real Auth.js OAuth callback", async () => {
+    const id = await invitee(RAILS_ID);
+    expect(await oauth()).toBe(true);
+    expect(await store.accountOwner("egghead", RAILS_ID)).toBe(id);
+    expect(await store.userCount()).toBe(1);
+    expect(await store.accountCount()).toBe(1);
+  });
+
+  it("refuses a stamped invitee through real OAuth when Rails now reports another email", async () => {
+    await invitee(RAILS_ID);
+    railsEmail = "someone.else@example.test";
+    expect(await oauth()).toBe(false);
+    expect(await store.userCount()).toBe(1);
+    expect(await store.accountCount()).toBe(0);
   });
 });
