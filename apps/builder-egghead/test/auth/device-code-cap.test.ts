@@ -32,6 +32,8 @@ const h = vi.hoisted(() => ({
   }[],
   sql: [] as { sql: string; params: unknown[] }[],
   purgeFails: false,
+  withdrawFails: false,
+  countFails: null as "client" | "global" | null,
 }));
 
 vi.mock("server-only", () => ({}));
@@ -52,6 +54,7 @@ vi.mock("@/db", async () => {
             const [code] = withdraw.params;
             return (async () => {
               await yieldTurn();
+              if (h.withdrawFails) throw new Error("connection reset");
               h.grants = h.grants.filter((g) => g.deviceCode !== code);
             })();
           }
@@ -70,26 +73,38 @@ vi.mock("@/db", async () => {
         },
       }),
       select: (fields: Parameters<typeof sqlOnly.select>[0]) => ({
-        from: () => ({
-          where: async (where: SQL) => {
-            const query = sqlOnly.select(fields).from(deviceVerifications).where(where).toSQL();
+        from: (source: Parameters<ReturnType<typeof sqlOnly.select>["from"]>[0]) => {
+          const isOpen = (g: Grant) => g.verifiedAt === null && g.expires.getTime() > now();
+          if (source !== deviceVerifications) {
+            // The global load: a select from the per-bucket subquery. Each
+            // bucket (the code up to its first dot) counts at most the cap.
+            const query = sqlOnly.select(fields).from(source).toSQL();
             h.sql.push(query);
-            await yieldTurn();
-            // A LIKE parameter is "<bucket>.%": a prefix match on deviceCode.
-            const pattern = query.params.find((p): p is string => typeof p === "string" && p.endsWith(".%"));
-            const prefix = pattern?.slice(0, -1);
-            return [
-              {
-                open: h.grants.filter(
-                  (g) =>
-                    g.verifiedAt === null &&
-                    g.expires.getTime() > now() &&
-                    (prefix === undefined || g.deviceCode.startsWith(prefix)),
-                ).length,
-              },
-            ];
-          },
-        }),
+            return (async () => {
+              await yieldTurn();
+              if (h.countFails === "global") throw new Error("global count timed out");
+              const perBucket = new Map<string, number>();
+              for (const g of h.grants.filter(isOpen)) {
+                const bucket = g.deviceCode.split(".")[0] ?? g.deviceCode;
+                perBucket.set(bucket, (perBucket.get(bucket) ?? 0) + 1);
+              }
+              const cap = 5; // DEVICE_CODE_PER_CLIENT_CAP; asserted in the SQL test
+              return [{ load: [...perBucket.values()].reduce((sum, n) => sum + Math.min(n, cap), 0) }];
+            })();
+          }
+          return {
+            // One client's count: a LIKE "<bucket>.%" prefix match on deviceCode.
+            where: async (where: SQL) => {
+              const query = sqlOnly.select(fields).from(deviceVerifications).where(where).toSQL();
+              h.sql.push(query);
+              await yieldTurn();
+              if (h.countFails === "client") throw new Error("client count timed out");
+              const pattern = query.params.find((p): p is string => typeof p === "string" && p.endsWith(".%"));
+              const prefix = pattern?.slice(0, -1) ?? "";
+              return [{ open: h.grants.filter((g) => isOpen(g) && g.deviceCode.startsWith(prefix)).length }];
+            },
+          };
+        },
       }),
       insert: () => ({
         values: async (values: { deviceCode: string; userCode: string; expires: Date; createdAt?: Date }) => {
@@ -161,6 +176,8 @@ beforeEach(() => {
   h.grants = [];
   h.sql = [];
   h.purgeFails = false;
+  h.withdrawFails = false;
+  h.countFails = null;
   lines.length = 0;
   for (const level of ["warn", "error"] as const) {
     vi.spyOn(console, level).mockImplementation((...args: unknown[]) => {
@@ -234,6 +251,40 @@ describe("device code issuance", () => {
     await Promise.all(Array.from({ length: 60 }, () => POST(request(IP_A))));
     expect(issuedTo(IP_A).length).toBeLessThanOrEqual(DEVICE_CODE_PER_CLIENT_CAP);
     expect((await POST(request(IP_B))).status).toBe(200);
+  });
+
+  it("a request from another client mid-burst still gets a code, with no global alarm, even near the ceiling", async () => {
+    // 990 old single-code buckets count 990; a 60-call burst from A counts at
+    // most 5 toward the ceiling even while all 60 of its rows are in flight.
+    h.grants = legacyOpen(DEVICE_CODE_GLOBAL_CAP - 10);
+    const calls = Array.from({ length: 60 }, () => request(IP_A));
+    calls.splice(30, 0, request(IP_B));
+    const responses = await Promise.all(calls.map((r) => POST(r)));
+    expect(responses[30]?.status).toBe(200);
+    expect(issuedTo(IP_B)).toHaveLength(1);
+    expect(issuedTo(IP_A).length).toBeLessThanOrEqual(DEVICE_CODE_PER_CLIENT_CAP);
+    expect(lines.join("\n")).not.toContain("device-code.cap.global-hit");
+  });
+
+  it.each(["client", "global"] as const)(
+    "withdraws its own grant and fails when the %s count throws after the insert",
+    async (which) => {
+      h.grants = legacyOpen(3);
+      h.countFails = which;
+      await expect(POST(request(IP_A))).rejects.toThrow(`${which} count timed out`);
+      expect(h.grants).toEqual(legacyOpen(3));
+    },
+  );
+
+  it("refuses with 429 when its own withdrawal fails, logs it, and the row keeps its original expiry", async () => {
+    h.grants = openFor(IP_A, DEVICE_CODE_PER_CLIENT_CAP);
+    h.withdrawFails = true;
+    const res = await POST(request(IP_A));
+    expect(res.status).toBe(429);
+    expect(lines.join("\n")).toContain('"event":"device-code.withdraw-failed","message":"connection reset"');
+    const stranded = issuedTo(IP_A).filter((g) => !g.deviceCode.includes(".open-"));
+    expect(stranded).toHaveLength(1);
+    expect(stranded[0]?.expires.getTime()).toBe(NOW.getTime() + DEVICE_GRANT_TTL_SECONDS * 1000);
   });
 
   it("purges expired, never-approved grants before counting, so they don't hold a client's slots", async () => {
@@ -328,9 +379,16 @@ describe("device code issuance", () => {
       `select count(*) from \`${T}\` where ((${col("verifiedAt")} is null and ${col("expires")} > ?) and ${col("deviceCode")} like ?)`,
     );
     expect(client?.params[1]).toBe(`${bucketOf(IP_A)}.%`);
+    // Each bucket (the code up to its first dot; all of an old UUID code)
+    // counts at most the per-client cap toward the global ceiling.
     expect(global?.sql).toBe(
-      `select count(*) from \`${T}\` where (${col("verifiedAt")} is null and ${col("expires")} > ?)`,
+      "select COALESCE(SUM(LEAST(`open`, ?)), 0) from (" +
+        "select SUBSTRING_INDEX(`deviceCode`, '.', 1) as `bucket`, count(*) as `open` " +
+        `from \`${T}\` where (${col("verifiedAt")} is null and ${col("expires")} > ?) ` +
+        `group by SUBSTRING_INDEX(${col("deviceCode")}, '.', 1)) \`per_bucket\``,
     );
+    expect(global?.params[0]).toBe(DEVICE_CODE_PER_CLIENT_CAP);
+    expect(DEVICE_CODE_PER_CLIENT_CAP).toBe(5); // the fake's per-bucket cap
 
     h.sql = [];
     h.grants = openFor(IP_A, DEVICE_CODE_PER_CLIENT_CAP);

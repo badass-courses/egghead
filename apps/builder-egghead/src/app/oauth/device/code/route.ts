@@ -10,8 +10,9 @@ import {
   DEVICE_CODE_PER_CLIENT_CAP,
   clientAddress,
   clientBucket,
+  clientOpenDeviceGrantCount,
   deviceCodeFor,
-  openDeviceGrantCount,
+  globalOpenDeviceGrantLoad,
   purgeExpiredDeviceGrants,
   withdrawDeviceGrant,
 } from "@/server/device-code-issuance";
@@ -27,14 +28,40 @@ const logError = (event: string, error: unknown) =>
     JSON.stringify({ event, message: error instanceof Error ? error.message : String(error) }),
   );
 
-/** Removes this call's own grant before refusing; if that fails, it expires. */
-async function refuse(deviceCode: string) {
+/** Removes this call's own grant; if that fails, it is logged and expires. */
+async function withdraw(deviceCode: string) {
   try {
     await withdrawDeviceGrant(deviceCode);
   } catch (error) {
     logError("device-code.withdraw-failed", error);
   }
-  return tooMany();
+}
+
+/**
+ * The caps, checked with this call's own grant already inserted. Returns the
+ * refusal, or null when the grant may stand.
+ */
+async function overCap(now: Date, bucket: string) {
+  // The main control: one client can hold only a few open grants, so a flood
+  // from one place refuses itself instead of crowding out other editors.
+  const mine = await clientOpenDeviceGrantCount(now, bucket);
+  if (mine > DEVICE_CODE_PER_CLIENT_CAP) {
+    console.warn(
+      JSON.stringify({ event: "device-code.cap.client-hit", bucket, open: mine, cap: DEVICE_CODE_PER_CLIENT_CAP }),
+    );
+    return true;
+  }
+
+  // Backstop: a ceiling across all clients, each counted at most up to its
+  // own cap, with its own alarm line.
+  const load = await globalOpenDeviceGrantLoad(now);
+  if (load > DEVICE_CODE_GLOBAL_CAP) {
+    console.error(
+      JSON.stringify({ event: "device-code.cap.global-hit", open: load, cap: DEVICE_CODE_GLOBAL_CAP }),
+    );
+    return true;
+  }
+  return false;
 }
 
 export async function POST(request: Request) {
@@ -71,23 +98,18 @@ export async function POST(request: Request) {
     expires,
   });
 
-  // The main control: one client can hold only a few open grants, so a flood
-  // from one place refuses itself instead of crowding out other editors.
-  const mine = await openDeviceGrantCount(now, bucket);
-  if (mine > DEVICE_CODE_PER_CLIENT_CAP) {
-    console.warn(
-      JSON.stringify({ event: "device-code.cap.client-hit", bucket, open: mine, cap: DEVICE_CODE_PER_CLIENT_CAP }),
-    );
-    return refuse(deviceCode);
+  // If a count fails, the grant must not outlive the call that couldn't vouch
+  // for it: withdraw it (best effort) and let the error through.
+  let refused: boolean;
+  try {
+    refused = await overCap(now, bucket);
+  } catch (error) {
+    await withdraw(deviceCode);
+    throw error;
   }
-
-  // Backstop: a ceiling across all clients, with its own alarm line.
-  const open = await openDeviceGrantCount(now);
-  if (open > DEVICE_CODE_GLOBAL_CAP) {
-    console.error(
-      JSON.stringify({ event: "device-code.cap.global-hit", open, cap: DEVICE_CODE_GLOBAL_CAP }),
-    );
-    return refuse(deviceCode);
+  if (refused) {
+    await withdraw(deviceCode);
+    return tooMany();
   }
 
   const deviceVerification = await db.query.deviceVerifications.findFirst({

@@ -1,7 +1,8 @@
 import { createHmac } from "node:crypto";
 import { db } from "@/db";
 import { deviceVerifications } from "@/db/schema";
-import { and, count, eq, gt, isNull, like, lte } from "drizzle-orm";
+import { and, count, eq, gt, isNull, like, lte, sql } from "drizzle-orm";
+import { QueryBuilder } from "drizzle-orm/mysql-core";
 
 /**
  * `POST /oauth/device/code` is anonymous, and every call stores a grant row.
@@ -17,6 +18,8 @@ import { and, count, eq, gt, isNull, like, lte } from "drizzle-orm";
  * 3. caps one client at a few open grants, so a flood from one place can't
  *    crowd out editors signing in from elsewhere;
  * 4. caps everyone at a high global ceiling, as a backstop with an alarm.
+ *    Each client counts toward it at most up to its own cap, so a burst from
+ *    one place, even mid-flight, can't reach the ceiling and refuse others.
  *
  * No new infrastructure and no schema change: the client's bucket is a keyed
  * hash of its IP, carried as a prefix of the grant's opaque `deviceCode`
@@ -77,17 +80,37 @@ export async function purgeExpiredDeviceGrants(now: Date): Promise<number> {
   return result.rowsAffected;
 }
 
-/** Counts open grants, across all clients or for one client's bucket. */
-export async function openDeviceGrantCount(now: Date, bucket?: string): Promise<number> {
+/** Counts one client's open grants. */
+export async function clientOpenDeviceGrantCount(now: Date, bucket: string): Promise<number> {
   const [row] = await db
     .select({ open: count() })
     .from(deviceVerifications)
-    .where(
-      bucket === undefined
-        ? openGrant(now)
-        : and(openGrant(now), like(deviceVerifications.deviceCode, `${bucket}.%`)),
-    );
+    .where(and(openGrant(now), like(deviceVerifications.deviceCode, `${bucket}.%`)));
   return row?.open ?? 0;
+}
+
+/** The bucket of a stored code: the part before the first dot (all of an old UUID code). */
+const codeBucket = sql<string>`SUBSTRING_INDEX(${deviceVerifications.deviceCode}, '.', 1)`;
+
+/**
+ * Open grants across all clients, with each client counted at most up to the
+ * per-client cap. Grants a burst has inserted but not yet withdrawn would
+ * otherwise count in full and could trip the ceiling for everyone. Old UUID
+ * codes have no dot, so each is its own bucket of one.
+ */
+export async function globalOpenDeviceGrantLoad(now: Date): Promise<number> {
+  const perBucket = new QueryBuilder()
+    .select({ bucket: codeBucket.as("bucket"), open: count().as("open") })
+    .from(deviceVerifications)
+    .where(openGrant(now))
+    .groupBy(codeBucket)
+    .as("per_bucket");
+  const [row] = await db
+    .select({
+      load: sql<number>`COALESCE(SUM(LEAST(${perBucket.open}, ${DEVICE_CODE_PER_CLIENT_CAP})), 0)`.mapWith(Number),
+    })
+    .from(perBucket);
+  return row?.load ?? 0;
 }
 
 /** Withdraws a grant this call just inserted and is refusing. */
