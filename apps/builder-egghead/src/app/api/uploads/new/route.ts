@@ -5,6 +5,7 @@ import {
 	canUpdateContentRow,
 	findContentRow,
 } from '@/server/require-content-update'
+import { newUploadedVideoId } from '@/server/video-parent-access'
 import { z } from 'zod'
 
 import { VIDEO_UPLOADED_EVENT } from '@coursebuilder/core/events/video'
@@ -61,7 +62,9 @@ export const POST = async (request: NextRequest) => {
 			name: VIDEO_UPLOADED_EVENT,
 			data: {
 				originalMediaUrl: validatedBody.file.url,
-				fileName: validatedBody.file.name || 'untitled',
+				// The handler uses fileName as the new row's id: mint it here, never
+				// from the client (sec-20261214-041). The name stays as the title.
+				fileName: newUploadedVideoId(validatedBody.file.name),
 				title: validatedBody.file.name || 'untitled',
 				parentResourceId: validatedBody.metadata.parentResourceId,
 			},

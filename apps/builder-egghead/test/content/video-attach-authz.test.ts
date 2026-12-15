@@ -56,6 +56,10 @@ vi.mock("@/lib/egghead", () => ({
   writeLegacyTaggingsToEgghead: vi.fn(),
 }));
 vi.mock("@/lib/posts-new-query", () => ({ writeNewPostToDatabase: mocks.writeNewPost }));
+vi.mock("@/lib/video-resource-query", () => ({
+  getAllVideoResources: vi.fn(),
+  getPaginatedVideoResources: vi.fn(),
+}));
 vi.mock("@coursebuilder/core/providers/deepgram", () => ({
   srtFromTranscriptResult: () => "srt",
   wordLevelSrtFromTranscriptResult: () => "word-srt",
@@ -105,6 +109,12 @@ import { createPost } from "../../src/lib/posts/write";
 import { updateTranscript } from "../../src/lib/transcript-actions";
 import type { DeepgramResponse } from "../../src/lib/transcript-deepgram-response";
 import { attachVideoResourceToPost } from "../../src/lib/video-resource-attachments";
+import { POST as uploadNew } from "../../src/app/api/uploads/new/route";
+import { videoResourceRouter } from "../../src/trpc/api/routers/videoResource";
+import { createCallerFactory, createTRPCContext } from "../../src/trpc/api/trpc";
+import { ourFileRouter } from "../../src/uploadthing/core";
+import { VIDEO_UPLOADED_EVENT } from "@coursebuilder/core/events/video";
+import { videoUploaded } from "@coursebuilder/video-processing/functions/video-uploaded";
 
 const columnKeys = new Map<unknown, string>([
   ...Object.entries(getTableColumns(contentResource)).map(([key, col]): [unknown, string] => [col, key]),
@@ -171,9 +181,11 @@ beforeEach(() => {
     row("post_a", "post", "alice", { postType: "lesson" }),
     row("post_b", "post", "bob", { postType: "lesson" }),
     row("section_a", "section", "alice"),
-    row("video_a", "videoResource", "alice"),
-    row("video_loose_a", "videoResource", "alice"),
-    row("video_b", "videoResource", "bob"),
+    // Stored videos already have a Mux asset, so the upload handler's
+    // duplicate fallback never calls Mux in these tests.
+    row("video_a", "videoResource", "alice", { muxAssetId: "mux_a" }),
+    row("video_loose_a", "videoResource", "alice", { muxAssetId: "mux_la" }),
+    row("video_b", "videoResource", "bob", { muxAssetId: "mux_b" }),
   ]) {
     store.rows.set(r.id, r);
   }
@@ -320,5 +332,175 @@ describe("transcript saves count only stored parent posts, and need every one (S
     await updateTranscript("video_a", transcript);
     expect(mocks.updateFields).toHaveBeenCalledTimes(2);
     expect(mocks.send).toHaveBeenCalledTimes(2);
+  });
+});
+
+// The real `@coursebuilder/video-processing` video-uploaded handler, run on the
+// fake storage through an adapter shaped like the drizzle one it calls.
+const uploadAdapter = {
+  createContentResource: async (input: { id: string; type: string; createdById: string; fields: Row }) => {
+    if (store.rows.has(input.id)) {
+      throw new Error(`Duplicate entry '${input.id}' for key 'ContentResource.PRIMARY'`);
+    }
+    // A Mux asset id keeps the handler from calling Mux.
+    const created = row(input.id, input.type, input.createdById, { ...input.fields, muxAssetId: "mux_new" });
+    store.rows.set(created.id, created);
+    return created;
+  },
+  getVideoResource: async (id: string) => {
+    const found = store.rows.get(id);
+    return found?.type === "videoResource" ? found : null;
+  },
+  getContentResource: async (id: string) => {
+    const found = store.rows.get(id);
+    if (!found) return null;
+    const resources = store.edges
+      .filter((e) => e.resourceOfId === id)
+      .map((e) => ({ ...e, resource: store.rows.get(String(e.resourceId)) }));
+    return { ...found, resources };
+  },
+  removeResourceFromResource: async (input: { childResourceId: string; parentResourceId: string }) => {
+    const keep = store.edges.filter(
+      (e) => !(e.resourceId === input.childResourceId && e.resourceOfId === input.parentResourceId),
+    );
+    store.edges.splice(0, store.edges.length, ...keep);
+  },
+  addResourceToResource: async (input: { childResourceId: string; parentResourceId: string }) =>
+    link(input.parentResourceId, input.childResourceId),
+  updateContentResourceFields: async () => ({}),
+};
+const runUploadHandler = async (event: unknown) =>
+  Promise.resolve(
+    Reflect.apply(videoUploaded.handler, undefined, [
+      {
+        event,
+        step: { run: async (_name: string, fn: () => unknown) => fn(), sendEvent: async () => ({}) },
+        db: uploadAdapter,
+        partyProvider: { broadcastMessage: async () => ({}) },
+      },
+    ]),
+  );
+const sentUploadEvents = () =>
+  mocks.send.mock.calls.map(([event]) => event).filter((event) => isRecord(event) && event.name === VIDEO_UPLOADED_EVENT);
+const uploadedId = (event: unknown) =>
+  isRecord(event) && isRecord(event.data) ? String(event.data.fileName) : "";
+
+const uploadThroughRoute = (parentResourceId: string, name: string) =>
+  uploadNew(
+    new NextRequest("https://builder.test/api/uploads/new", {
+      method: "POST",
+      body: JSON.stringify({ file: { url: "https://files.test/upload.mp4", name }, metadata: { parentResourceId } }),
+    }),
+  );
+const uploadthing = ourFileRouter.videoUploader;
+const uploadthingMiddleware = (parentResourceId: string) =>
+  Promise.resolve(
+    Reflect.apply(uploadthing.middleware, undefined, [
+      { req: new Request("https://builder.test/api/uploadthing"), input: { parentResourceId }, files: [] },
+    ]),
+  );
+const uploadthingComplete = (metadata: unknown, name: string) =>
+  Promise.resolve(
+    Reflect.apply(uploadthing.onUploadComplete, undefined, [
+      { metadata, file: { url: "https://files.test/ut.mp4", name, key: "ut-key", size: 1 } },
+    ]),
+  );
+const trpcCaller = async () =>
+  createCallerFactory(videoResourceRouter)(await createTRPCContext({ headers: new Headers() }));
+
+describe("fresh uploads belong to the uploader, and uploads check their parent (sec-20261214-041)", () => {
+  it("/api/uploads/new: a contributor's upload is stamped with their id, then attaches through every path", async () => {
+    signIn("alice", "contributor");
+    expect((await uploadThroughRoute("post_a", "intro.mp4")).status).toBe(200);
+    const [event] = sentUploadEvents();
+    const user = isRecord(event) ? event.user : undefined;
+    await runUploadHandler(event);
+    const id = uploadedId(event);
+    expect(store.rows.get(id)).toMatchObject({ type: "videoResource", createdById: "alice" });
+    expect(isRecord(user) ? user.id : undefined).toBe("alice");
+    expect(linksTo(id)).toEqual(["post_a"]);
+
+    expect(await attachVideoResourceToPost("post_a", id)).toBe(true);
+    expect(await (await trpcCaller()).attachToPost({ postId: "post_a", videoResourceId: id })).toBe(true);
+    await createPost({ title: "Mine", postType: "lesson", videoResourceId: id });
+    expect(mocks.writeNewPost).toHaveBeenCalledWith(expect.objectContaining({ videoResourceId: id }));
+    await updateTranscript(id, transcript);
+    expect(mocks.updateFields).toHaveBeenCalledWith(expect.objectContaining({ id }));
+  });
+
+  it("uploadthing: a contributor's upload is stamped with their id and attaches", async () => {
+    signIn("alice", "contributor");
+    const metadata = await uploadthingMiddleware("post_a");
+    await uploadthingComplete(metadata, "intro.mp4");
+    const [event] = sentUploadEvents();
+    await runUploadHandler(event);
+    const id = uploadedId(event);
+    expect(store.rows.get(id)).toMatchObject({ type: "videoResource", createdById: "alice" });
+    expect(linksTo(id)).toEqual(["post_a"]);
+    expect(await attachVideoResourceToPost("post_a", id)).toBe(true);
+    await createPost({ title: "Mine", postType: "lesson", videoResourceId: id });
+    expect(mocks.writeNewPost).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses an upload into bob's post on both routes, before any upload event", async () => {
+    signIn("alice", "contributor");
+    expect((await uploadThroughRoute("post_b", "intro.mp4")).status).toBe(403);
+    await expect(uploadthingMiddleware("post_b")).rejects.toThrow("Unauthorized");
+    expect(sentUploadEvents()).toEqual([]);
+    expect(linksTo("video_b")).toEqual(["post_b"]);
+  });
+
+  it("a forged file name can't link bob's video on either route: the server mints the id", async () => {
+    signIn("alice", "contributor");
+    await uploadThroughRoute("post_a", "video_b");
+    const metadata = await uploadthingMiddleware("post_a");
+    await uploadthingComplete(metadata, "video_b");
+    const events = sentUploadEvents();
+    expect(events).toHaveLength(2);
+    for (const event of events) {
+      expect(uploadedId(event)).not.toBe("video_b");
+      await runUploadHandler(event);
+    }
+    expect(linksTo("video_b")).toEqual(["post_b"]);
+    expect(store.rows.get("video_b")).toMatchObject({ createdById: "bob" });
+  });
+});
+
+describe("owner and admin attach through the device-token route and the real tRPC procedure (Sol r2)", () => {
+  const createThroughApi = (videoResourceId: string) =>
+    createPostApi(
+      new NextRequest("https://builder.test/api/posts", {
+        method: "POST",
+        body: JSON.stringify({ title: "Through the API", postType: "lesson", videoResourceId }),
+      }),
+    );
+
+  it("POST /api/posts: the owner creates a post with their video, and the link is stored", async () => {
+    signIn("alice", "contributor");
+    const response = await createThroughApi("video_loose_a");
+    expect(response.status).toBe(201);
+    const created = await response.json();
+    expect(linksTo("video_loose_a")).toEqual([created.id]);
+  });
+
+  it("POST /api/posts: an admin creates a post with bob's video", async () => {
+    signIn("admin-user", "admin");
+    const response = await createThroughApi("video_b");
+    expect(response.status).toBe(201);
+    expect(linksTo("video_b")).toContain((await response.json()).id);
+  });
+
+  it("tRPC attachToPost: the owner attaches, a contributor can't take bob's video, an admin can", async () => {
+    signIn("alice", "contributor");
+    expect(await (await trpcCaller()).attachToPost({ postId: "post_a", videoResourceId: "video_loose_a" })).toBe(true);
+    expect(linksTo("video_loose_a")).toEqual(["post_a"]);
+    await expect(
+      (await trpcCaller()).attachToPost({ postId: "post_a", videoResourceId: "video_b" }),
+    ).rejects.toThrow("Unauthorized");
+    expect(linksTo("video_b")).toEqual(["post_b"]);
+
+    signIn("admin-user", "admin");
+    expect(await (await trpcCaller()).attachToPost({ postId: "post_a", videoResourceId: "video_b" })).toBe(true);
+    expect(linksTo("video_b").sort()).toEqual(["post_a", "post_b"]);
   });
 });

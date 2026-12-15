@@ -6,6 +6,8 @@ import { contentResource, contentResourceResource } from '@/db/schema'
 import { subject } from '@casl/ability'
 import { and, eq, inArray } from 'drizzle-orm'
 
+import { getUniqueFilename } from '@coursebuilder/utils/get-unique-filename'
+
 /**
  * Who may touch a video (sec-20261214-041). A video's transcript and captions
  * belong to the posts it sits under, so the two rules lean on each other:
@@ -80,6 +82,33 @@ export async function canAttachVideo(
 	if (!video || !canUpdateRow(ability, video)) return false
 	const parentPosts = await findStoredParentPosts(video.id)
 	return parentPosts.every((post) => canUpdateRow(ability, post))
+}
+
+/**
+ * The id for a freshly uploaded video, chosen here and never by the client.
+ * The upload handler (`@coursebuilder/video-processing` video-uploaded) uses
+ * this as the row id, and on a duplicate id it falls back to the existing row
+ * and links that under the upload's parent, so a client-chosen name could
+ * attach someone else's video (sec-20261214-041). The original name stays as
+ * the title.
+ */
+export function newUploadedVideoId(originalName: string | undefined) {
+	return getUniqueFilename(originalName || 'untitled')
+}
+
+/**
+ * True when the caller may upload a video under this parent: the upload
+ * handler detaches the parent's current video and links the new one, so it
+ * needs update on the stored parent row.
+ */
+export async function canUploadVideoUnder(
+	ability: AppAbility,
+	parentResourceId: string,
+) {
+	const parent = await db.query.contentResource.findFirst({
+		where: eq(contentResource.id, parentResourceId),
+	})
+	return Boolean(parent && canUpdateRow(ability, parent))
 }
 
 /** Throws `Unauthorized` unless {@link canAttachVideo}. Call before any write. */
