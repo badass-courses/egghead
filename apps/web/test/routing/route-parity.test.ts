@@ -139,6 +139,15 @@ void describe("redirect rows hit their rule and land on an app route", () => {
   }
 });
 
+void describe("native signup pages are not legacy signup topics", () => {
+  void test("legacy /signup/<topic> still goes to /login, the native pages stay", () => {
+    assert.equal(firstMatch(redirects, "/signup/react")?.destination, "/login");
+    assert.equal(firstMatch(redirects, "/signup/checkouts")?.destination, "/login");
+    assert.equal(firstMatch(redirects, "/signup/checkout"), undefined);
+    assert.equal(firstMatch(redirects, "/signup/thanks"), undefined);
+  });
+});
+
 void describe("search redirects carry params CourseBuilder search reads", () => {
   for (const row of ROUTE_INVENTORY) {
     const { disposition } = row;
