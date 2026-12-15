@@ -444,7 +444,7 @@ export type CliDependencies = {
   repoDir?: string;
   readBudgetMs?: number;
   beforeRead?: (
-    phase: "initial" | "preflight" | "held-readback" | "deleted-readback",
+    phase: "initial" | "preflight" | "held-readback" | "deleted-readback" | "index-readback",
     id: string,
     db: Db,
   ) => Promise<void>;

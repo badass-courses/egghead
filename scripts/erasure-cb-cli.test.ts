@@ -72,6 +72,7 @@ import {
 import {
   EXPORT_CAPTURE_SKEW_MS,
   legacyIdentityIndexWriter,
+  legacyIdentityRunId,
 } from "../apps/web/src/signup/legacy-identity-index";
 import {
   applyLegacyIdentityLoad,
@@ -6905,7 +6906,7 @@ void test("legacy index B4: apply records the proven suppression key; a differen
   });
 });
 
-void test("legacy index B5: decided absent, the DDL landing mid-pass refuses in the fence, and after commit the readback queries by Rails id without a key", async () => {
+void test("legacy index B5/B3: decided absent, the DDL landing mid-pass refuses in the fence, and after commit at the readback; never clean", async () => {
   await fixture(async (f) => {
     await bindRailsId(f, "777");
     assert.equal(await dryWith(f, f.env), 0);
@@ -6944,10 +6945,92 @@ void test("legacy index B5: decided absent, the DDL landing mid-pass refuses in 
           });
         },
       }),
-      /^ErasureError: LEGACY_INDEX_READBACK_FAILED$/,
+      /^ErasureError: LEGACY_INDEX_APPEARED_DURING_APPLY$/,
     );
     assert.ok(landed);
     assert.equal(await targetExists(f), 0);
+  });
+  // A subject with no known Rails id: nothing could be queried without the key,
+  // and an empty table proves nothing about its addresses. Still refused.
+  await fixture(async (f) => {
+    assert.equal(await dryWith(f, f.env), 0);
+    const apply = await f.applyArgs();
+    let landed = false;
+    await assert.rejects(
+      runCli(apply.argv, f.env, {
+        http: f.http,
+        emit: f.emit,
+        beforeRead: async (phase) => {
+          if (phase !== "deleted-readback" || landed) return;
+          landed = true;
+          await addLegacyIndex(f);
+        },
+      }),
+      /^ErasureError: LEGACY_INDEX_APPEARED_DURING_APPLY$/,
+    );
+    assert.ok(landed);
+    assert.equal(await targetExists(f), 0);
+  });
+  // Applied absent and left pending. Continued after the DDL, the schema pin
+  // refuses; with the DDL landing during the continuation, its index readback does.
+  await fixture(async (f) => {
+    await bindRailsId(f, "777");
+    assert.equal(await dryWith(f, f.env), 0);
+    const apply = await f.applyArgs();
+    let slowed = false;
+    assert.equal(
+      await runCli(apply.argv, f.env, {
+        http: f.http,
+        emit: f.emit,
+        readBudgetMs: 1000,
+        beforeRead: async (stage, id, db) => {
+          if (!slowed && stage === "deleted-readback" && id === "target") {
+            slowed = true;
+            await db.query("SELECT SLEEP(1.05)");
+          }
+        },
+      }),
+      2,
+    );
+    assert.equal(await targetExists(f), 0);
+    const pending = path.join(f.dir, "apply.jsonl.readback-sealed");
+    const bytes = await readFile(pending, "utf8");
+    const proof = await readFile(f.sourcePath, "utf8");
+    const resume = (
+      out: string,
+      env: NodeJS.ProcessEnv,
+      beforeRead?: CliDependencies["beforeRead"],
+    ) =>
+      runCli(
+        [
+          "--readback-only",
+          pending,
+          "--readback-sha",
+          sha(bytes),
+          "--source-proof",
+          f.sourcePath,
+          "--source-sha",
+          sha(proof),
+          "--out",
+          path.join(f.dir, out),
+        ],
+        env,
+        { http: f.http, emit: f.emit, ...(beforeRead ? { beforeRead } : {}) },
+      );
+    let landed = false;
+    await assert.rejects(
+      resume("resumed-during.jsonl", f.env, async (stage) => {
+        if (stage !== "deleted-readback" || landed) return;
+        landed = true;
+        await addLegacyIndex(f);
+      }),
+      /^ErasureError: LEGACY_INDEX_APPEARED_DURING_APPLY$/,
+    );
+    assert.ok(landed);
+    await assert.rejects(
+      resume("resumed-after.jsonl", indexEnv(f)),
+      /^ErasureError: READBACK_SOURCE_OR_SCHEMA_CHANGED$/,
+    );
   });
 });
 
@@ -7262,3 +7345,200 @@ void test("legacy index: the erasure stamp never moves backwards", async () =>
     assert.equal(await runCli(apply.argv, env, { http: f.http, emit: f.emit }), 0);
     assert.equal(await erasureStamp(f), ahead);
   }));
+
+/** A keyed apply left pending by a slow readback, and a resume of its sealed plan. */
+async function pendingKeyedApply(f: IndexFixture) {
+  await addLegacyIndex(f);
+  await bindRailsId(f, "777");
+  await loadIndexRun(f, {
+    runId: "run-a",
+    keyHex: INDEX_KEY_A,
+    completed: true,
+    rows: [
+      { emailHmac: await indexHmac("erase@example.invalid", INDEX_KEY_A), railsUserId: "777" },
+    ],
+  });
+  const env = indexEnv(f);
+  assert.equal(await dryWith(f, env), 0);
+  const apply = await f.applyArgs();
+  let slowed = false;
+  assert.equal(
+    await runCli(apply.argv, env, {
+      http: f.http,
+      emit: f.emit,
+      readBudgetMs: 1000,
+      beforeRead: async (stage, id, db) => {
+        if (!slowed && stage === "deleted-readback" && id === "target") {
+          slowed = true;
+          await db.query("SELECT SLEEP(1.05)");
+        }
+      },
+    }),
+    2,
+  );
+  const pending = path.join(f.dir, "apply.jsonl.readback-sealed");
+  const bytes = await readFile(pending, "utf8");
+  const proof = await readFile(f.sourcePath, "utf8");
+  return (out: string, beforeRead?: CliDependencies["beforeRead"]) =>
+    runCli(
+      [
+        "--readback-only",
+        pending,
+        "--readback-sha",
+        sha(bytes),
+        "--source-proof",
+        f.sourcePath,
+        "--source-sha",
+        sha(proof),
+        "--out",
+        path.join(f.dir, out),
+      ],
+      env,
+      { http: f.http, emit: f.emit, ...(beforeRead ? { beforeRead } : {}) },
+    );
+}
+
+void test("legacy index B4: a continuation holds the loader's lock row across its generation check and every index and marker query", async () =>
+  fixture(async (f) => {
+    const resume = await pendingKeyedApply(f);
+    // While the continuation reads, no loader, reload or purge can take the lock.
+    let blocked = false;
+    assert.equal(
+      await resume("resumed-held.jsonl", async (stage) => {
+        if (stage !== "index-readback") return;
+        await f.db.query("SET SESSION innodb_lock_wait_timeout = 1");
+        try {
+          await assert.rejects(
+            f.db.query("SELECT id FROM egghead_LegacyIdentityIndexLock WHERE id = 1 FOR UPDATE"),
+            /Lock wait timeout exceeded/,
+          );
+          blocked = true;
+        } finally {
+          await f.db.query("SET SESSION innodb_lock_wait_timeout = DEFAULT");
+        }
+      }),
+      0,
+    );
+    assert.ok(blocked);
+    // Released at the end: a loader can take it again.
+    await f.db.query("SELECT id FROM egghead_LegacyIdentityIndexLock WHERE id = 1 FOR UPDATE");
+  }));
+
+void test("legacy index B4: a rotation completed after the continuation's custody refuses under the lock, never reads the old key's zero", async () =>
+  fixture(async (f) => {
+    const resume = await pendingKeyedApply(f);
+    let rotated = false;
+    await assert.rejects(
+      resume("resumed-rotated.jsonl", async (stage) => {
+        if (stage !== "deleted-readback" || rotated) return;
+        rotated = true;
+        // Custody has passed; a reload under key B completes before the lock is taken.
+        await loadIndexRun(f, {
+          runId: "run-b",
+          keyHex: INDEX_KEY_B,
+          completed: true,
+          rows: [],
+        });
+      }),
+      /^ErasureError: LEGACY_INDEX_KEY_MISMATCH$/,
+    );
+    assert.ok(rotated);
+  }));
+
+void test("legacy index: an already-open loader run's next batch waits on the apply, then rechecks tombstones, markers and the capture floor", async () => {
+  await sequence(["withheld", "stale"] as const, (variant) =>
+    fixture(async (f) => {
+      await addLegacyIndex(f);
+      await bindRailsId(f, "777");
+      // As an earlier key record left it: key proven, a stamp in the distant past.
+      await f.db.execute(
+        "UPDATE egghead_LegacyIdentityIndexLock SET suppressionKeyFingerprint = ?, lastErasureAppliedAt = 1, lastErasureRunSha256 = ? WHERE id = 1",
+        [await suppressionKeyFingerprint(key), "0".repeat(64)],
+      );
+      const env = indexEnv(f);
+      assert.equal(await dryWith(f, env), 0);
+      const plan = await planLegacyIdentityLoad(
+        parseLegacyIdentityExport(
+          [
+            { railsUserId: 999, email: "clean@example.invalid", hasLiveRailsSubscription: false },
+            { railsUserId: 777, email: "erase@example.invalid", hasLiveRailsSubscription: false },
+            {
+              railsUserId: 777,
+              email: "old-address@example.invalid",
+              hasLiveRailsSubscription: false,
+            },
+          ]
+            .map((line) => JSON.stringify(line))
+            .join("\n"),
+        ),
+        await indexKey(INDEX_KEY_A),
+        key,
+      );
+      const first = plan.rows.filter((row) => String(row.railsUserId) === "999");
+      const next = plan.rows.filter((row) => String(row.railsUserId) === "777");
+      assert.equal(first.length, 1);
+      assert.equal(next.length, 2);
+      const loader = await mysql.createConnection({ uri: f.raw, timezone: "Z" });
+      try {
+        const writer = legacyIdentityIndexWriter(loader);
+        const startedAt = Date.now();
+        // The run opens and writes its first batch before the erasure. Its export
+        // was captured after the old stamp: far later, or only just after it.
+        const started = await writer.startRun({
+          runId: legacyIdentityRunId("9".repeat(64), startedAt),
+          inputSha256: "9".repeat(64),
+          rowCount: plan.rows.length,
+          startedAt,
+          keyFingerprint: plan.keyFingerprint,
+          suppressionKeyFingerprint: plan.suppressionKeyFingerprint,
+          exportCapturedAt:
+            variant === "withheld"
+              ? Date.now() + EXPORT_CAPTURE_SKEW_MS + 60_000
+              : 1 + EXPORT_CAPTURE_SKEW_MS + 1,
+        });
+        assert.equal((await writer.upsert(first, started)).written, 1);
+        let batch: Promise<{ readonly erased: number; readonly written: number }> | undefined;
+        let settledDuringApply = false;
+        const apply = await f.applyArgs();
+        assert.equal(
+          await runCli(apply.argv, env, {
+            http: f.http,
+            emit: f.emit,
+            beforeMutations: async () => {
+              // The open run's next batch, on its own connection, must wait for this commit.
+              let settled = false;
+              batch = writer.upsert(next, started);
+              batch
+                .finally(() => {
+                  settled = true;
+                })
+                .catch(() => undefined);
+              await new Promise((resolve) => setTimeout(resolve, 750));
+              settledDuringApply = settled;
+            },
+          }),
+          0,
+        );
+        assert.ok(batch);
+        assert.equal(settledDuringApply, false);
+        if (variant === "withheld") {
+          // After the commit it saw the tombstone and the marker: both 777 rows withheld.
+          assert.deepEqual(await batch, { erased: 2, written: 0 });
+          assert.deepEqual(
+            (await indexRows(f)).map((row) => row.split(":")[0]),
+            ["999"],
+          );
+        } else {
+          // After the commit the stamp moved past its export: the batch refuses.
+          await assert.rejects(batch, { code: "index_export_predates_erasure" });
+          assert.deepEqual(
+            (await indexRows(f)).map((row) => row.split(":")[0]),
+            ["999"],
+          );
+        }
+      } finally {
+        await loader.end();
+      }
+    }),
+  );
+});

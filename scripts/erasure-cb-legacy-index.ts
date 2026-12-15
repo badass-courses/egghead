@@ -80,8 +80,8 @@ export async function legacyIndexSubject(
   access: LegacyIndexAccess,
   input: { user: Row | undefined; rawEmails: readonly string[]; rail: RailsFacts | undefined },
 ): Promise<LegacyIndexSubject> {
-  // Rails ids need no key: kept even with the index absent, so a readback can
-  // still prove zero rows by Rails id if the DDL lands mid-pass.
+  // Rails ids need no key, so they are sealed even with the index absent. If the
+  // DDL lands mid-pass the readback refuses rather than trusting them alone.
   const railsUserIds = new Set<string>();
   const bound = input.user ? boundRailsId(input.user) : null;
   if (bound !== null && RAILS_ID.test(bound)) railsUserIds.add(bound);

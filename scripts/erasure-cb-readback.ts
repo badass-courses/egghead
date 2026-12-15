@@ -14,7 +14,11 @@ import { inventory } from "./erasure-cb-store";
 import { refuse } from "./erasure-cb-evidence";
 import { sequence } from "./erasure-cb-sequence";
 import { legacyIndexMarkers, type LegacyIndexAccess } from "./erasure-cb-legacy-index";
-import { legacyIndexMarkersPresent, legacyIndexRemaining } from "./erasure-cb-legacy-index-db";
+import {
+  holdLegacyIndexForReadback,
+  legacyIndexMarkersPresent,
+  legacyIndexRemaining,
+} from "./erasure-cb-legacy-index-db";
 const row = z.record(z.string(), scalar),
   snapshot = z.record(z.string(), z.array(row));
 export const readbackSchema = z.object({
@@ -72,7 +76,11 @@ export async function finishReadback(input: {
   reconnect: () => Promise<void>;
   journal: (event: unknown) => Promise<void>;
   readBudget: number;
-  beforeRead?: (phase: "held-readback" | "deleted-readback", id: string, db: Db) => Promise<void>;
+  beforeRead?: (
+    phase: "held-readback" | "deleted-readback" | "index-readback",
+    id: string,
+    db: Db,
+  ) => Promise<void>;
   legacyIndex: LegacyIndexAccess;
 }) {
   const { plan, key, journal } = input;
@@ -104,8 +112,9 @@ export async function finishReadback(input: {
       : plan.legacyIndexFingerprint;
   const currentGeneration =
     input.legacyIndex.kind === "keyed" ? input.legacyIndex.fingerprint : null;
-  if (sealedGeneration !== null && sealedGeneration !== currentGeneration)
-    refuse("LEGACY_INDEX_CONTINUATION_KEY_ROTATED");
+  // Applied with the index absent and continued after the DDL: the schema pin
+  // above already refuses. If it lands during this continuation, the index
+  // readback below refuses (LEGACY_INDEX_APPEARED_DURING_APPLY).
   const columns = await inventory(input.getDb());
   const pending = new Set<string>();
   await sequence(plan.deleted, async (candidate) => {
@@ -126,39 +135,61 @@ export async function finishReadback(input: {
       await sequence(changeBatches(candidate.changes), (batch) =>
         verifyBatch(input.getDb(), columns, batch, deadlineAt),
       );
-      // A plan sealed with the index present carries the subject's selectors; with rows
-      // present and none sealed, zero rows cannot be proved.
-      if (input.legacyIndex.kind === "keyed" && !candidate.legacyIndex)
-        refuse("LEGACY_INDEX_SUBJECT_MISSING");
-      if (
-        candidate.legacyIndex &&
-        (await legacyIndexRemaining(
-          input.getDb(),
-          input.legacyIndex,
-          candidate.legacyIndex,
-          deadlineAt,
-        )) !== 0
-      )
-        refuse("LEGACY_INDEX_READBACK_FAILED");
-      // Markers exist only if the apply ran keyed (same generation, checked above).
-      if (candidate.legacyIndex && sealedGeneration !== null) {
-        const markers = await legacyIndexMarkers(input.legacyIndex, candidate.legacyIndex);
-        if (
-          (await legacyIndexMarkersPresent(
-            input.getDb(),
-            input.legacyIndex,
-            markers,
-            deadlineAt,
-          )) !== markers.length
-        )
-          refuse("LEGACY_INDEX_MARKER_READBACK_FAILED");
-      }
     } catch (error) {
       if (!isReadBudgetError(error)) throw error;
       pending.add(candidate.id);
       await input.reconnect();
     }
   });
+  // Index and marker readback in one read-only transaction holding the loader's
+  // lock row: the generation check and every query it vouches for see one state,
+  // so a rotation, reload or purge cannot land between them.
+  const indexed = plan.deleted.filter((candidate) => !pending.has(candidate.id));
+  if (indexed.length) {
+    const db = input.getDb();
+    const deadlineAt = performance.now() + input.readBudget;
+    try {
+      await db.beginTransaction();
+      try {
+        await holdLegacyIndexForReadback(db, input.legacyIndex, deadlineAt);
+        if (sealedGeneration !== null && sealedGeneration !== currentGeneration)
+          refuse("LEGACY_INDEX_CONTINUATION_KEY_ROTATED");
+        await input.beforeRead?.("index-readback", "", db);
+        await sequence(indexed, async (candidate) => {
+          // A plan sealed with the index present carries the subject's selectors; with
+          // rows present and none sealed, zero rows cannot be proved.
+          if (input.legacyIndex.kind === "keyed" && !candidate.legacyIndex)
+            refuse("LEGACY_INDEX_SUBJECT_MISSING");
+          if (!candidate.legacyIndex) return;
+          if (
+            (await legacyIndexRemaining(
+              db,
+              input.legacyIndex,
+              candidate.legacyIndex,
+              deadlineAt,
+            )) !== 0
+          )
+            refuse("LEGACY_INDEX_READBACK_FAILED");
+          // Markers exist only if the apply ran keyed (same generation, checked above).
+          if (sealedGeneration === null) return;
+          const markers = await legacyIndexMarkers(input.legacyIndex, candidate.legacyIndex);
+          if (
+            (await legacyIndexMarkersPresent(db, input.legacyIndex, markers, deadlineAt)) !==
+            markers.length
+          )
+            refuse("LEGACY_INDEX_MARKER_READBACK_FAILED");
+        });
+        await db.commit();
+      } catch (error) {
+        await db.rollback().catch(() => undefined);
+        throw error;
+      }
+    } catch (error) {
+      if (!isReadBudgetError(error)) throw error;
+      for (const candidate of indexed) pending.add(candidate.id);
+      await input.reconnect();
+    }
+  }
   const remaining = await discover(input.getDb(), columns, key, {
     requiredHashes: plan.deleted.map((candidate) => candidate.hmac),
     requiredSubjects: plan.deleted.map(({ id, hmac }) => ({ id, hmac })),

@@ -262,9 +262,33 @@ export async function recordLegacyIndexErasure(
 }
 
 /**
- * Rows still selecting the subject. Whenever the table exists now (whatever
- * custody decided), by Rails id, which needs no key; by index-key email HMAC
- * only with keyed access.
+ * Continuation readback, inside the caller's read-only transaction: hold the
+ * loader's lock row (FOR SHARE: the loader, a rotation reload and the purge all
+ * take it FOR UPDATE) and repeat the custody check against what is stored now.
+ * Until the caller commits, no generation can change under the index and
+ * marker queries this check vouches for.
+ */
+export async function holdLegacyIndexForReadback(
+  db: Db,
+  access: LegacyIndexAccess,
+  deadlineAt?: number,
+): Promise<void> {
+  if (access.kind === "absent") return;
+  const rows = await queryRows(
+    db,
+    `SELECT id FROM ${LEGACY_INDEX_LOCK_TABLE} WHERE id = 1 FOR SHARE`,
+    [],
+    timeout(deadlineAt),
+  );
+  if (rows.length !== 1) refuse("LEGACY_INDEX_LOCK_ROW_MISSING");
+  await assertGenerations(db, access.fingerprint, deadlineAt);
+}
+
+/**
+ * Rows still selecting the subject: by Rails id and, with keyed access, by
+ * index-key email HMAC. Custody decided absent but the table exists now: the
+ * DDL landed during the pass, so this subject's address rows and markers were
+ * never planned and zero cannot be proved. Refuses; rerun the pass.
  */
 export async function legacyIndexRemaining(
   db: Db,
@@ -272,7 +296,12 @@ export async function legacyIndexRemaining(
   subject: LegacyIndexSubject,
   deadlineAt?: number,
 ): Promise<number> {
-  if (!(await legacyIndexTablePresent(db, deadlineAt))) return 0;
+  const present = await legacyIndexTablePresent(db, deadlineAt);
+  if (access.kind === "absent") {
+    if (present) refuse("LEGACY_INDEX_APPEARED_DURING_APPLY");
+    return 0;
+  }
+  if (!present) return 0;
   const predicates: string[] = [];
   const values: string[] = [];
   if (subject.railsUserIds.length) {
