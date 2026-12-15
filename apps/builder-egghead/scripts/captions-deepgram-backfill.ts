@@ -25,7 +25,9 @@ import mysql, { type RowDataPacket } from 'mysql2/promise'
 import { deepgramTranscriptProvider } from '../src/coursebuilder/deepgram-transcript-provider'
 import { mysqlConnectionOptionsFromUrl } from '../src/db/smoke-probe'
 import {
+	applyConfigFromEnv,
 	type CbVideo,
+	exitCodeFor,
 	type MuxMedia,
 	muxMediaFor,
 	orderWith,
@@ -115,6 +117,30 @@ async function readCb(targets: readonly Target[]): Promise<Map<string, CbVideo>>
 	}
 }
 
+/** One video's caption state right now, on its own read-only session. */
+async function recheck(videoResourceId: string): Promise<'ok' | 'has-srt' | 'gone'> {
+	const prefix = requireEnv('NEXT_PUBLIC_APP_NAME')
+	if (!TABLE_PREFIX.test(prefix)) throw new Error('Invalid table prefix')
+	const connection = await mysql.createConnection(
+		mysqlConnectionOptionsFromUrl(requireEnv('DATABASE_URL')),
+	)
+	try {
+		await connection.query('SET SESSION TRANSACTION READ ONLY')
+		const [rows] = await connection.query<RowDataPacket[]>(
+			`SELECT (type = 'videoResource' AND deletedAt IS NULL) AS live,
+			   (JSON_TYPE(JSON_EXTRACT(fields, '$.srt')) = 'STRING'
+			     AND CHAR_LENGTH(JSON_UNQUOTE(JSON_EXTRACT(fields, '$.srt'))) > 0) AS hasSrt
+			 FROM \`${prefix}_ContentResource\` WHERE id = ?`,
+			[videoResourceId],
+		)
+		const [row] = rows
+		if (!row || Number(row['live']) !== 1) return 'gone'
+		return Number(row['hasSrt']) === 1 ? 'has-srt' : 'ok'
+	} finally {
+		await connection.end()
+	}
+}
+
 async function readMuxMedia(muxAssetId: string): Promise<MuxMedia> {
 	const auth = Buffer.from(
 		`${requireEnv('MUX_ACCESS_TOKEN_ID')}:${requireEnv('MUX_SECRET_KEY')}`,
@@ -154,12 +180,13 @@ async function main() {
 	for (const name of ['DATABASE_URL', 'NEXT_PUBLIC_APP_NAME', 'MUX_ACCESS_TOKEN_ID', 'MUX_SECRET_KEY']) {
 		requireEnv(name)
 	}
-	const order = values.apply
+	const applyConfig = values.apply ? applyConfigFromEnv(process.env) : null
+	const order = applyConfig
 		? orderWith(
 				deepgramTranscriptProvider({
-					apiKey: requireEnv('DEEPGRAM_API_KEY'),
-					coursebuilderUrl: requireEnv('COURSEBUILDER_URL'),
-					getCallbackSecret: () => requireEnv('NEXTAUTH_SECRET'),
+					apiKey: applyConfig.apiKey,
+					coursebuilderUrl: applyConfig.coursebuilderUrl,
+					getCallbackSecret: () => applyConfig.callbackSecret,
 				}),
 			)
 		: async () => {
@@ -169,7 +196,7 @@ async function main() {
 	const report = await runBackfill(
 		JSON.parse(readFileSync(values.queue, 'utf8')),
 		JSON.parse(readFileSync(values.parented, 'utf8')),
-		{ readCb, readMuxMedia, orderTranscript: order },
+		{ readCb, readMuxMedia, recheck, orderTranscript: order },
 		{ apply: values.apply, ...(limit === undefined ? {} : { limit }) },
 	)
 	if (values.out) {
@@ -180,6 +207,7 @@ async function main() {
 		})
 	}
 	console.log(JSON.stringify(summarize(report), null, 2))
+	process.exitCode = exitCodeFor(report)
 }
 
 main().catch((error: unknown) => {

@@ -74,9 +74,51 @@ export type BackfillPorts = {
 	/** Keyed by video resource id. */
 	readCb: (targets: readonly Target[]) => Promise<Map<string, CbVideo>>
 	readMuxMedia: (muxAssetId: string) => Promise<MuxMedia>
+	/**
+	 * Re-reads one video right before its order: an SRT may have landed (an
+	 * editor's upload or re-transcribe) since the first read.
+	 */
+	recheck: (videoResourceId: string) => Promise<'ok' | 'has-srt' | 'gone'>
 	/** Orders one transcript; throws when Deepgram refuses it. */
 	orderTranscript: (videoResourceId: string, mediaUrl: string) => Promise<void>
 }
+
+/** What `--apply` needs; checked before anything is read or ordered. */
+export type ApplyConfig = {
+	apiKey: string
+	coursebuilderUrl: string
+	callbackSecret: string
+}
+
+/**
+ * The apply configuration from the environment, or an error naming every
+ * missing variable, so a run never starts half-configured and then fails
+ * each order one at a time.
+ */
+export function applyConfigFromEnv(
+	env: Readonly<Record<string, string | undefined>>,
+): ApplyConfig {
+	const names = ['DEEPGRAM_API_KEY', 'COURSEBUILDER_URL', 'NEXTAUTH_SECRET'] as const
+	const missing = names.filter((name) => !env[name]?.trim())
+	const apiKey = env['DEEPGRAM_API_KEY']
+	const coursebuilderUrl = env['COURSEBUILDER_URL']
+	const callbackSecret = env['NEXTAUTH_SECRET']
+	if (missing.length > 0 || !apiKey || !coursebuilderUrl || !callbackSecret) {
+		throw new Error(
+			`--apply needs ${missing.join(', ')}: nothing was read or ordered`,
+		)
+	}
+	if (!/^https:\/\//.test(coursebuilderUrl)) {
+		throw new Error(
+			'--apply needs COURSEBUILDER_URL to be the https URL the builder serves: nothing was read or ordered',
+		)
+	}
+	return { apiKey, coursebuilderUrl, callbackSecret }
+}
+
+/** Non-zero when any order failed, so a wrapper or shell notices. */
+export const exitCodeFor = (report: BackfillReport) =>
+	report.orderFailed > 0 ? 1 : 0
 
 export type SkipReason =
 	| 'video-missing'
@@ -91,6 +133,7 @@ export type SkipReason =
 export type BackfillReport = {
 	mode: 'dry-run' | 'apply'
 	rows: number
+	mapped: number
 	unmapped: number
 	skipped: Record<SkipReason, number>
 	orderable: number
@@ -256,6 +299,7 @@ export async function runBackfill(
 	const report: BackfillReport = {
 		mode: options.apply ? 'apply' : 'dry-run',
 		rows,
+		mapped: targets.length,
 		unmapped,
 		skipped: {
 			'video-missing': 0,
@@ -324,6 +368,15 @@ export async function runBackfill(
 	let orderedSeconds = 0
 	await forEachBounded(batch, ORDER_CONCURRENCY, async ({ target, mediaUrl }) => {
 		try {
+			const now = await ports.recheck(target.videoResource)
+			if (now === 'has-srt') {
+				report.skipped['already-has-srt'] += 1
+				return
+			}
+			if (now === 'gone') {
+				report.skipped['video-missing'] += 1
+				return
+			}
 			await ports.orderTranscript(target.videoResource, mediaUrl)
 			report.ordered += 1
 			orderedSeconds += target.durationS

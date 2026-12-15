@@ -14,7 +14,7 @@ vi.mock("@/env.mjs", () => ({
   env: { DEEPGRAM_API_KEY: "dg-test", COURSEBUILDER_URL: "https://builder.test", NEXTAUTH_SECRET: "test-secret" },
 }));
 
-const { runBackfill, targetsFrom, muxMediaFor, orderWith, ORDER_CONCURRENCY } = await import(
+const { runBackfill, targetsFrom, muxMediaFor, orderWith, ORDER_CONCURRENCY, applyConfigFromEnv, exitCodeFor } = await import(
   "../../src/lib/captions/deepgram-backfill"
 );
 const { deepgramTranscriptProvider } = await import("../../src/coursebuilder/deepgram-transcript-provider");
@@ -42,7 +42,11 @@ const fixture = (n: number) => ({
   parented: Array.from({ length: n }, (_, i) => ({ videoResource: `video_${i}`, parent: `parent_${i}`, muxAssetId: `asset_${i}` })),
 });
 
-const ports = (cb: Map<string, CbVideo>, media: (assetId: string) => MuxMedia = () => ({ kind: "ready", mediaUrl: "https://stream.mux.com/p/low.mp4" })) => {
+const ports = (
+  cb: Map<string, CbVideo>,
+  media: (assetId: string) => MuxMedia = () => ({ kind: "ready", mediaUrl: "https://stream.mux.com/p/low.mp4" }),
+  now: (videoResourceId: string) => "ok" | "has-srt" | "gone" = () => "ok",
+) => {
   const orders: string[] = [];
   let inFlight = 0;
   let peak = 0;
@@ -52,6 +56,7 @@ const ports = (cb: Map<string, CbVideo>, media: (assetId: string) => MuxMedia = 
     ports: {
       readCb: vi.fn(async () => cb),
       readMuxMedia: vi.fn(async (assetId: string) => media(assetId)),
+      recheck: vi.fn(async (videoResourceId: string) => now(videoResourceId)),
       orderTranscript: vi.fn(async (videoResourceId: string) => {
         inFlight += 1;
         peak = Math.max(peak, inFlight);
@@ -99,6 +104,7 @@ describe("inputs", () => {
     const result = targetsFrom([...queue, { cbParent: "orphan", durationS: 10 }], parented);
     expect(result.rows).toBe(4);
     expect(result.unmapped).toBe(1);
+    expect(result.targets).toHaveLength(3);
     expect(result.targets.map((t) => t.videoResource)).toEqual(["video_0", "video_1", "video_2"]);
   });
 
@@ -119,6 +125,7 @@ describe("dry run", () => {
     expect(report).toMatchObject({
       mode: "dry-run",
       rows: 6,
+      mapped: 6,
       unmapped: 0,
       orderable: 4,
       seoCalls: 1,
@@ -185,6 +192,69 @@ describe("apply", () => {
     expect(report.orderFailed).toBe(1);
     expect(report.ordered).toBe(2);
     expect(report.lists.orderFailed).toHaveLength(1);
+    // A failed order makes the script exit non-zero.
+    expect(exitCodeFor(report)).toBe(1);
+  });
+
+  it("exits zero when every order went through", async () => {
+    const { queue, parented } = fixture(2);
+    const report = await runBackfill(queue, parented, ports(cbFor(2)).ports, { apply: true });
+    expect(exitCodeFor(report)).toBe(0);
+  });
+
+  it("re-reads each video right before its order, and skips one that gained an SRT or went away", async () => {
+    const { queue, parented } = fixture(4);
+    const harness = ports(cbFor(4), undefined, (id) => (id === "video_1" ? "has-srt" : id === "video_2" ? "gone" : "ok"));
+    const report = await runBackfill(queue, parented, harness.ports, { apply: true });
+    expect(harness.ports.recheck).toHaveBeenCalledTimes(4);
+    expect(harness.orders.sort()).toEqual(["video_0", "video_3"]);
+    expect(report.ordered).toBe(2);
+    expect(report.skipped["already-has-srt"]).toBe(1);
+    expect(report.skipped["video-missing"]).toBe(1);
+    expect(report.orderFailed).toBe(0);
+  });
+
+  it("a recheck that fails counts as a failed order, never an order", async () => {
+    const { queue, parented } = fixture(2);
+    const harness = ports(cbFor(2));
+    harness.ports.recheck.mockImplementationOnce(async () => {
+      throw new Error("db down");
+    });
+    const report = await runBackfill(queue, parented, harness.ports, { apply: true });
+    expect(harness.orders).toHaveLength(1);
+    expect(report.orderFailed).toBe(1);
+  });
+
+  it("the dry run never rechecks", async () => {
+    const { queue, parented } = fixture(2);
+    const harness = ports(cbFor(2));
+    await runBackfill(queue, parented, harness.ports, { apply: false });
+    expect(harness.ports.recheck).not.toHaveBeenCalled();
+  });
+});
+
+describe("apply preflight", () => {
+  const full = { DEEPGRAM_API_KEY: "dg", COURSEBUILDER_URL: "https://builder.test", NEXTAUTH_SECRET: "s" };
+
+  it("returns the config when every variable is set", () => {
+    expect(applyConfigFromEnv(full)).toEqual({ apiKey: "dg", coursebuilderUrl: "https://builder.test", callbackSecret: "s" });
+  });
+
+  it("names every missing or blank variable", () => {
+    expect(() => applyConfigFromEnv({ ...full, NEXTAUTH_SECRET: " " })).toThrow(/NEXTAUTH_SECRET/);
+    expect(() => applyConfigFromEnv({ DEEPGRAM_API_KEY: "dg" })).toThrow(/COURSEBUILDER_URL, NEXTAUTH_SECRET/);
+  });
+
+  it("refuses a non-https builder URL", () => {
+    expect(() => applyConfigFromEnv({ ...full, COURSEBUILDER_URL: "http://builder.test" })).toThrow(/https/);
+  });
+
+  it("the script checks it before reading anything", () => {
+    const script = source("scripts/captions-deepgram-backfill.ts");
+    const main = script.slice(script.indexOf("async function main"));
+    expect(main.indexOf("applyConfigFromEnv(process.env)")).toBeGreaterThan(-1);
+    expect(main.indexOf("applyConfigFromEnv(process.env)")).toBeLessThan(main.indexOf("runBackfill("));
+    expect(main).toContain("process.exitCode = exitCodeFor(report)");
   });
 });
 
