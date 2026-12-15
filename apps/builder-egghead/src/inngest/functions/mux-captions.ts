@@ -6,6 +6,10 @@ import {
 	addMuxCaptionsTrack,
 	deleteMuxTrack,
 	getMuxAsset,
+	isOwnCaptionsTrack,
+	renameMuxCaptionsTrack,
+	sameTrackName,
+	temporaryCaptionsName,
 } from '@/server/mux-tracks'
 import { NonRetriableError } from 'inngest'
 import { z } from 'zod'
@@ -46,7 +50,7 @@ const log = (
 export const muxCaptions = inngest.createFunction(
 	{ id: MUX_CAPTIONS_FUNCTION_ID, name: 'Add signed captions to Mux asset' },
 	{ event: VIDEO_SRT_READY_EVENT },
-	async ({ event, step }) => {
+	async ({ event, step, runId }) => {
 		const parsed = z.string().min(1).safeParse(event.data.videoResourceId)
 		if (!parsed.success) throw new NonRetriableError('No videoResourceId')
 		const videoResourceId = parsed.data
@@ -81,18 +85,32 @@ export const muxCaptions = inngest.createFunction(
 			return { status: 'asset-not-ready' }
 		}
 
+		// Mux won't take a second "English" track while the old one exists, so the
+		// new one goes in under a name unique to this run, and is renamed to
+		// "English" once the old ones are gone. The name is the same on every
+		// retry of the run, so a retry finds its own track instead of adding
+		// another.
+		const temporaryName = temporaryCaptionsName(runId)
 		const added = await step.run('add the signed captions track', async () => {
 			const asset = await getMuxAsset(assetId)
 			if (!asset) throw new NonRetriableError('Mux asset disappeared')
+			const earlier = asset.tracks.find(
+				(track) => track.type === 'text' && sameTrackName(track.name, temporaryName),
+			)
 			const previousTrackIds = asset.tracks
-				.filter((track) => track.type === 'text')
+				.filter((track) => isOwnCaptionsTrack(track) && track.id !== earlier?.id)
 				.map((track) => track.id)
+			if (earlier && earlier.status !== 'errored') {
+				return { trackId: earlier.id, previousTrackIds }
+			}
+			// An errored track from an earlier attempt holds the name; clear it.
+			if (earlier) await deleteMuxTrack(assetId, earlier.id)
 			const url = signedMuxCaptionsUrl(
 				env.NEXT_PUBLIC_URL,
 				env.NEXTAUTH_SECRET,
 				videoResourceId,
 			)
-			const trackId = await addMuxCaptionsTrack(assetId, url)
+			const trackId = await addMuxCaptionsTrack(assetId, url, temporaryName)
 			return { trackId, previousTrackIds }
 		})
 
@@ -122,20 +140,38 @@ export const muxCaptions = inngest.createFunction(
 			}
 			failure = 'timeout'
 			if (status === 'ready') {
+				// Only our own captions tracks: other languages and chapters stay.
 				await step.run('remove the previous captions tracks', async () => {
 					for (const trackId of added.previousTrackIds) {
 						if (trackId !== added.trackId) {
 							await deleteMuxTrack(assetId, trackId)
 						}
 					}
+				})
+				// A failed rename leaves a working track under the temporary name,
+				// still better than the old state; the next run deletes it as ours.
+				const renamed = await step.run('name the captions track English', async () => {
+					let ok = true
+					try {
+						await renameMuxCaptionsTrack(assetId, added.trackId)
+					} catch {
+						ok = false
+						log('error', 'mux.captions.rename-failed', {
+							assetId,
+							videoResourceId,
+							trackId: added.trackId,
+						})
+					}
 					log('info', 'mux.captions.replaced', {
 						assetId,
 						videoResourceId,
 						trackId: added.trackId,
 						removed: added.previousTrackIds.length,
+						renamed: ok,
 					})
+					return ok
 				})
-				return { status: 'replaced', trackId: added.trackId }
+				return { status: 'replaced', trackId: added.trackId, renamed }
 			}
 			if (status === 'errored' || status === 'missing') {
 				failure = status

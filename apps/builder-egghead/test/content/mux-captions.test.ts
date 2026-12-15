@@ -62,6 +62,8 @@ const { signTranscriptionCallback } = await import("../../src/coursebuilder/tran
 const { builderCoreFunctions, REPLACED_CORE_FUNCTION_IDS } = await import("../../src/inngest/core-functions");
 const captions = await import("../../src/inngest/functions/mux-captions");
 const { decideAccess } = await import("../../src/server/access-policy");
+// Called inside tests only, so this file still loads against older code.
+const muxTracks = await import("../../src/server/mux-tracks");
 
 const NOW = 1_800_000_000;
 const SRT = "1\n00:00:00,000 --> 00:00:01,000\nhello\n";
@@ -204,7 +206,9 @@ describe("the package caption step is filtered out and replaced", () => {
 function fakeMux(options: {
   assetStatuses?: string[];
   newTrackStatuses: string[];
-  tracks?: { id: string; type: string; status?: string }[];
+  tracks?: FakeTrack[];
+  /** Every rename (PATCH) fails (HTTP 500). */
+  renameFails?: boolean;
   /** Every asset lookup fails (HTTP 500) once a track has been added. */
   lookupFailsAfterAdd?: boolean;
   /** Every track delete fails (HTTP 500). */
@@ -215,11 +219,21 @@ function fakeMux(options: {
   const posted: Record<string, unknown>[] = [];
   const assetStatuses = [...(options.assetStatuses ?? ["ready"])];
   const newStatuses = [...options.newTrackStatuses];
-  let tracks = [...(options.tracks ?? [
+  let tracks: FakeTrack[] = [...(options.tracks ?? [
     { id: "video_track", type: "video" },
-    { id: "old_captions", type: "text", status: "ready" },
+    { id: "old_captions", type: "text", status: "ready", name: "English", text_type: "subtitles", language_code: "en-US" },
   ])];
+  const renamed: string[] = [];
   let created = 0;
+  // Mux: a text track's name is unique on its asset, compared trimmed and
+  // case-insensitively, across every status, preparing and errored included.
+  const nameTaken = (name: unknown, exceptId?: string) =>
+    tracks.some(
+      (t) =>
+        t.type === "text" &&
+        t.id !== exceptId &&
+        (t.name ?? "").trim().toLowerCase() === String(name ?? "").trim().toLowerCase(),
+    );
   const json = (body: unknown, status = 200) =>
     new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
   const fetchFake = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
@@ -244,11 +258,38 @@ function fakeMux(options: {
       return json({ data: { id: "asset_1", status, tracks, playback_ids: [] } });
     }
     if (method === "POST" && path === "/tracks") {
-      posted.push(JSON.parse(String(init?.body)));
+      const body: unknown = JSON.parse(String(init?.body));
+      posted.push(isRecord(body) ? body : {});
+      const field = (key: string) => {
+        const value = isRecord(body) ? body[key] : undefined;
+        return typeof value === "string" ? value : undefined;
+      };
+      if (nameTaken(field("name"))) {
+        return json({ error: { type: "invalid_parameters", messages: ["name must be unique"] } }, 400);
+      }
       created += 1;
-      const track = { id: `new_${created}`, type: "text", status: "preparing" };
+      const track: FakeTrack = {
+        id: `new_${created}`,
+        type: "text",
+        status: "preparing",
+        name: field("name"),
+        text_type: field("text_type"),
+        language_code: field("language_code"),
+      };
       tracks = [...tracks, track];
       return json({ data: track }, 201);
+    }
+    if (method === "PATCH" && path.startsWith("/tracks/")) {
+      const id = path.slice("/tracks/".length);
+      if (options.renameFails) return json({ error: "unavailable" }, 500);
+      const body: unknown = JSON.parse(String(init?.body));
+      const name = isRecord(body) ? body.name : undefined;
+      if (nameTaken(name, id)) {
+        return json({ error: { type: "invalid_parameters", messages: ["name must be unique"] } }, 400);
+      }
+      tracks = tracks.map((t) => (t.id === id ? { ...t, name: String(name) } : t));
+      renamed.push(id);
+      return json({ data: tracks.find((t) => t.id === id) });
     }
     if (method === "DELETE" && path.startsWith("/tracks/")) {
       const id = path.slice("/tracks/".length);
@@ -257,8 +298,13 @@ function fakeMux(options: {
     }
     return json({ error: "unexpected" }, 500);
   });
-  return { calls, redirects, posted, fetchFake, tracks: () => tracks };
+  return { calls, redirects, posted, renamed, fetchFake, tracks: () => tracks };
 }
+
+type FakeTrack = { id: string; type: string; status?: string; name?: string; text_type?: string; language_code?: string };
+const RUN_ID = "01JFAKERUN0000ABCDEF";
+// The last 12 letters and digits of the run id; pinned in a test below.
+const TEMP_NAME = "English (updating UN0000ABCDEF)";
 
 const runCaptions = async (videoResourceId = "video_live") => {
   const handler = isRecord(captions.muxCaptions) ? captions.muxCaptions.handler : undefined;
@@ -267,6 +313,7 @@ const runCaptions = async (videoResourceId = "video_live") => {
   const result: unknown = await Reflect.apply(handler, undefined, [
     {
       event: { name: VIDEO_SRT_READY_EVENT, data: { videoResourceId } },
+      runId: RUN_ID,
       step: {
         run: async <T,>(name: string, fn: () => Promise<T>) => {
           steps.push(name);
@@ -304,12 +351,17 @@ describe("builder caption step: add the signed track, wait for ready, then delet
     const mux = fakeMux({ assetStatuses: ["preparing", "ready"], newTrackStatuses: ["preparing", "ready"] });
     vi.stubGlobal("fetch", mux.fetchFake);
     const { result } = await runCaptions();
-    expect(result).toEqual({ status: "replaced", trackId: "new_1" });
+    expect(result).toEqual({ status: "replaced", trackId: "new_1", renamed: true });
 
     const add = mux.calls.indexOf("POST /video/v1/assets/asset_1/tracks");
     const remove = mux.calls.indexOf("DELETE /video/v1/assets/asset_1/tracks/old_captions");
+    const rename = mux.calls.indexOf("PATCH /video/v1/assets/asset_1/tracks/new_1");
     expect(add).toBeGreaterThan(-1);
     expect(remove).toBeGreaterThan(add);
+    // Renamed to English only after the old English track is gone.
+    expect(rename).toBeGreaterThan(remove);
+    expect(mux.posted[0]).toMatchObject({ name: TEMP_NAME });
+    expect(mux.tracks().find((t) => t.id === "new_1")?.name).toBe("English");
     // Between the add and the delete, Mux reported the new track twice: preparing, then ready.
     expect(mux.calls.slice(add + 1, remove).filter((c) => c === "GET /video/v1/assets/asset_1")).toHaveLength(2);
     expect(mux.calls.filter((c) => c.startsWith("DELETE"))).toEqual(["DELETE /video/v1/assets/asset_1/tracks/old_captions"]);
@@ -379,7 +431,7 @@ describe("builder caption step: add the signed track, wait for ready, then delet
     });
     vi.stubGlobal("fetch", flaky);
     const { result } = await runCaptions();
-    expect(result).toEqual({ status: "replaced", trackId: "new_1" });
+    expect(result).toEqual({ status: "replaced", trackId: "new_1", renamed: true });
     expect(mux.tracks().map((t) => t.id)).toEqual(["video_track", "new_1"]);
   });
 
@@ -404,6 +456,112 @@ describe("builder caption step: add the signed track, wait for ready, then delet
       expect(scenario.redirects.length).toBeGreaterThanOrEqual(4);
       expect(new Set(scenario.redirects)).toEqual(new Set(["error"]));
     }
+  });
+
+  it("the fake Mux rejects a duplicate track name, trimmed and case-insensitively, across statuses", async () => {
+    const mux = fakeMux({
+      newTrackStatuses: [],
+      tracks: [{ id: "broken", type: "text", status: "errored", name: "ENGLISH ", text_type: "subtitles", language_code: "en" }],
+    });
+    const post = (name: string) =>
+      mux.fetchFake("https://api.mux.com/video/v1/assets/asset_1/tracks", { method: "POST", body: JSON.stringify({ name, type: "text" }) });
+    expect((await post(" english")).status).toBe(400);
+    expect((await post("English (updating x)")).status).toBe(201);
+    expect((await post("english (UPDATING x) ")).status).toBe(400);
+  });
+
+  it("deletes only its own English subtitle tracks: other languages and chapters stay", async () => {
+    const sub = (id: string, name: string, language_code: string, text_type = "subtitles"): FakeTrack => ({
+      id,
+      type: "text",
+      status: "ready",
+      name,
+      text_type,
+      language_code,
+    });
+    const mux = fakeMux({
+      newTrackStatuses: ["ready"],
+      tracks: [
+        { id: "video_track", type: "video" },
+        { id: "audio_track", type: "audio", name: "English" },
+        sub("old_captions", "English", "en-US"),
+        sub("stale_update", "English (updating OLDRUN)", "en"),
+        sub("spanish", "Español", "es"),
+        sub("chapters", "Chapters", "en"),
+        sub("chapter_track", "English", "en", "chapters"),
+      ],
+    });
+    vi.stubGlobal("fetch", mux.fetchFake);
+    const { result } = await runCaptions();
+    expect(result).toEqual({ status: "replaced", trackId: "new_1", renamed: false });
+    expect(mux.calls.filter((c) => c.startsWith("DELETE")).sort()).toEqual([
+      "DELETE /video/v1/assets/asset_1/tracks/old_captions",
+      "DELETE /video/v1/assets/asset_1/tracks/stale_update",
+    ]);
+    expect(mux.tracks().map((t) => t.id)).toEqual(["video_track", "audio_track", "spanish", "chapters", "chapter_track", "new_1"]);
+    // A text track that isn't ours already holds "English", so the rename is refused and logged.
+    expect(logs.some((l) => l.includes("mux.captions.rename-failed"))).toBe(true);
+  });
+
+  it("a failed rename is logged, and the new track is kept under its temporary name", async () => {
+    const mux = fakeMux({ newTrackStatuses: ["ready"], renameFails: true });
+    vi.stubGlobal("fetch", mux.fetchFake);
+    const { result } = await runCaptions();
+    expect(result).toEqual({ status: "replaced", trackId: "new_1", renamed: false });
+    expect(mux.tracks().map((t) => [t.id, t.name])).toEqual([
+      ["video_track", undefined],
+      ["new_1", TEMP_NAME],
+    ]);
+    const failed = logs.map((l) => JSON.parse(l)).find((l) => isRecord(l) && l.event === "mux.captions.rename-failed");
+    expect(failed).toMatchObject({ assetId: "asset_1", trackId: "new_1" });
+    // The next run treats the leftover as its own and replaces it.
+    expect(muxTracks.isOwnCaptionsTrack({ id: "new_1", type: "text", name: TEMP_NAME, text_type: "subtitles", language_code: "en-US" })).toBe(true);
+  });
+
+  it("the temporary name is stable for a run and differs between runs", () => {
+    expect(muxTracks.temporaryCaptionsName(RUN_ID)).toBe(TEMP_NAME);
+    expect(muxTracks.temporaryCaptionsName(RUN_ID)).toBe(muxTracks.temporaryCaptionsName(RUN_ID));
+    expect(muxTracks.temporaryCaptionsName("01JFAKERUN0000ABCDEG")).not.toBe(TEMP_NAME);
+  });
+
+  it("a retry of the same run reuses its temporary track instead of adding another", async () => {
+    const mux = fakeMux({
+      newTrackStatuses: [],
+      tracks: [
+        { id: "video_track", type: "video" },
+        { id: "old_captions", type: "text", status: "ready", name: "English", text_type: "subtitles", language_code: "en-US" },
+        { id: "from_first_try", type: "text", status: "ready", name: TEMP_NAME, text_type: "subtitles", language_code: "en-US" },
+      ],
+    });
+    vi.stubGlobal("fetch", mux.fetchFake);
+    const { result } = await runCaptions();
+    expect(result).toEqual({ status: "replaced", trackId: "from_first_try", renamed: true });
+    expect(mux.posted).toEqual([]);
+    expect(mux.tracks().map((t) => [t.id, t.name])).toEqual([
+      ["video_track", undefined],
+      ["from_first_try", "English"],
+    ]);
+  });
+
+  it("a retry clears its own errored temporary track, then adds a fresh one", async () => {
+    const mux = fakeMux({
+      newTrackStatuses: ["ready"],
+      tracks: [
+        { id: "video_track", type: "video" },
+        { id: "old_captions", type: "text", status: "ready", name: "English", text_type: "subtitles", language_code: "en-US" },
+        { id: "errored_try", type: "text", status: "errored", name: TEMP_NAME, text_type: "subtitles", language_code: "en-US" },
+      ],
+    });
+    vi.stubGlobal("fetch", mux.fetchFake);
+    const { result } = await runCaptions();
+    expect(result).toEqual({ status: "replaced", trackId: "new_1", renamed: true });
+    const clear = mux.calls.indexOf("DELETE /video/v1/assets/asset_1/tracks/errored_try");
+    expect(clear).toBeGreaterThan(-1);
+    expect(clear).toBeLessThan(mux.calls.indexOf("POST /video/v1/assets/asset_1/tracks"));
+    expect(mux.tracks().map((t) => [t.id, t.name])).toEqual([
+      ["video_track", undefined],
+      ["new_1", "English"],
+    ]);
   });
 
   it("does nothing to Mux for a video with no asset, and stops on an errored asset", async () => {

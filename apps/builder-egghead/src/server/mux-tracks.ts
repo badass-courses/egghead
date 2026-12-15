@@ -12,8 +12,47 @@ const MuxTrackSchema = z.object({
 	id: z.string(),
 	type: z.string(),
 	status: z.string().optional(),
+	name: z.string().optional(),
+	text_type: z.string().optional(),
+	language_code: z.string().optional(),
 })
 export type MuxTrack = z.infer<typeof MuxTrackSchema>
+
+/**
+ * Track names. Mux requires a text track's name to be unique on its asset,
+ * compared case-insensitively and trimmed, across every status (preparing
+ * and errored too). So a new track can't be added as "English" while the old
+ * one exists: it goes in under a temporary name, unique to the run, and is
+ * renamed once the old one is gone.
+ */
+export const CAPTIONS_TRACK_NAME = 'English'
+const TEMPORARY_PREFIX = 'English (updating'
+const CAPTIONS_LANGUAGE = 'en-US'
+
+const nameKey = (name: string | undefined) => (name ?? '').trim().toLowerCase()
+
+/** Two track names as Mux compares them. */
+export const sameTrackName = (a: string | undefined, b: string | undefined) =>
+	nameKey(a) === nameKey(b)
+
+/** The temporary name for one run: the same on every retry of that run. */
+export const temporaryCaptionsName = (runKey: string) =>
+	`${TEMPORARY_PREFIX} ${runKey.replace(/[^A-Za-z0-9]/g, '').slice(-12) || 'run'})`
+
+/**
+ * A captions track this code owns: English subtitles named "English" or with
+ * our temporary prefix. Other languages, chapters and anything else stay.
+ */
+export function isOwnCaptionsTrack(track: MuxTrack) {
+	const name = nameKey(track.name)
+	return (
+		track.type === 'text' &&
+		track.text_type === 'subtitles' &&
+		/^en(?:-|$)/i.test(track.language_code ?? '') &&
+		(name === nameKey(CAPTIONS_TRACK_NAME) ||
+			name.startsWith(nameKey(TEMPORARY_PREFIX)))
+	)
+}
 
 const MuxAssetSchema = z.object({
 	id: z.string(),
@@ -50,10 +89,14 @@ export async function getMuxAsset(assetId: string): Promise<MuxAsset | null> {
 	return { id: asset.id, status: asset.status, tracks: asset.tracks ?? [] }
 }
 
-/** Adds an English subtitles track Mux fetches from `url`; returns its id. */
+/**
+ * Adds an English subtitles track, named `name`, that Mux fetches from
+ * `url`; returns its id.
+ */
 export async function addMuxCaptionsTrack(
 	assetId: string,
 	url: string,
+	name: string,
 ): Promise<string> {
 	const response = await fetch(
 		`${MUX_API}/assets/${encodeURIComponent(assetId)}/tracks`,
@@ -66,9 +109,9 @@ export async function addMuxCaptionsTrack(
 				type: 'text',
 				text_type: 'subtitles',
 				closed_captions: true,
-				language_code: 'en-US',
-				name: 'English',
-				passthrough: 'English',
+				language_code: CAPTIONS_LANGUAGE,
+				name,
+				passthrough: CAPTIONS_TRACK_NAME,
 			}),
 		},
 	)
@@ -76,6 +119,26 @@ export async function addMuxCaptionsTrack(
 	return z.object({ data: z.object({ id: z.string() }) }).parse(
 		await response.json(),
 	).data.id
+}
+
+/** Renames a captions track to "English" (Mux's Update Asset Track). */
+export async function renameMuxCaptionsTrack(
+	assetId: string,
+	trackId: string,
+): Promise<void> {
+	const response = await fetch(
+		`${MUX_API}/assets/${encodeURIComponent(assetId)}/tracks/${encodeURIComponent(trackId)}`,
+		{
+			method: 'PATCH',
+			headers: headers(),
+			redirect: REDIRECT,
+			body: JSON.stringify({
+				name: CAPTIONS_TRACK_NAME,
+				language_code: CAPTIONS_LANGUAGE,
+			}),
+		},
+	)
+	if (!response.ok) throw failure('rename captions track', response)
 }
 
 /** Deletes one track; a track that is already gone counts as deleted. */
