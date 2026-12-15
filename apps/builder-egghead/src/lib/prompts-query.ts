@@ -1,4 +1,4 @@
-'use server'
+import 'server-only'
 
 import { revalidateTag } from 'next/cache'
 import { courseBuilderAdapter, db } from '@/db'
@@ -12,7 +12,19 @@ import { and, eq, or, sql } from 'drizzle-orm'
 import { v4 } from 'uuid'
 import { z } from 'zod'
 
+/**
+ * Server-only. The edit form's server action lives in ./prompt-actions, so
+ * nothing here gets a Next action id. Every export still checks the session,
+ * because pages and routes call them directly.
+ */
+
+/** Prompts the signed-in user may read; empty when signed out. */
 export async function getPrompts(): Promise<Prompt[]> {
+	const { session, ability } = await getServerAuthSession()
+	if (!session?.user || ability.cannot('read', 'Content')) {
+		return []
+	}
+
 	const prompts = await db.query.contentResource.findMany({
 		where: eq(contentResource.type, 'prompt'),
 	})
@@ -23,7 +35,9 @@ export async function getPrompts(): Promise<Prompt[]> {
 		return []
 	}
 
-	return promptsParsed.data
+	return promptsParsed.data.filter((prompt) =>
+		ability.can('read', subject('Content', prompt)),
+	)
 }
 
 export async function createPrompt(input: NewPrompt) {
@@ -47,7 +61,7 @@ export async function createPrompt(input: NewPrompt) {
 		createdById: user.id,
 	})
 
-	const prompt = await getPrompt(newPromptId)
+	const prompt = await findPrompt(newPromptId)
 
 	revalidateTag('prompts', 'max')
 
@@ -61,7 +75,7 @@ export async function updatePrompt(input: Prompt) {
 		throw new Error('Unauthorized')
 	}
 
-	const currentPrompt = await getPrompt(input.id)
+	const currentPrompt = await findPrompt(input.id)
 
 	if (!currentPrompt) {
 		throw new Error(`Prompt with id ${input.id} not found.`)
@@ -90,7 +104,23 @@ export async function updatePrompt(input: Prompt) {
 	})
 }
 
+/** The prompt, if the signed-in user may read it; null otherwise. */
 export async function getPrompt(slugOrId: string): Promise<Prompt | null> {
+	const { session, ability } = await getServerAuthSession()
+	if (!session?.user) {
+		return null
+	}
+
+	const prompt = await findPrompt(slugOrId)
+	if (!prompt || ability.cannot('read', subject('Content', prompt))) {
+		return null
+	}
+
+	return prompt
+}
+
+/** Unchecked lookup; callers above check the session first. */
+async function findPrompt(slugOrId: string): Promise<Prompt | null> {
 	const prompt = await db.query.contentResource.findFirst({
 		where: and(
 			eq(contentResource.type, 'prompt'),
