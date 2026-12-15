@@ -6699,6 +6699,35 @@ void test("legacy index: readback-only continuation proves zero index rows and e
       ),
       /^ErasureError: LEGACY_INDEX_CONTINUATION_KEY_UNKNOWN$/,
     );
+    // With the index keyed, a deleted subject sealed without its selectors
+    // cannot prove zero rows: refused, never skipped.
+    const unselected = z.record(z.string(), z.unknown()).parse(openPlan(bytes, key));
+    unselected["deleted"] = z
+      .array(z.record(z.string(), z.unknown()))
+      .parse(unselected["deleted"])
+      .map(({ legacyIndex: _dropped, ...candidate }) => candidate);
+    const unselectedBytes = sealPlan(unselected, key);
+    const unselectedPath = path.join(f.dir, "unselected.readback-sealed");
+    await writeFile(unselectedPath, unselectedBytes);
+    await assert.rejects(
+      runCli(
+        [
+          "--readback-only",
+          unselectedPath,
+          "--readback-sha",
+          sha(unselectedBytes),
+          "--source-proof",
+          f.sourcePath,
+          "--source-sha",
+          sha(proof),
+          "--out",
+          path.join(f.dir, "resumed-unselected.jsonl"),
+        ],
+        env,
+        { http: f.http, emit: f.emit },
+      ),
+      /^ErasureError: LEGACY_INDEX_SUBJECT_MISSING$/,
+    );
     // Key rotation after the apply: markers re-digested, a complete load under key B.
     // The sealed HMACs are key A's and would prove nothing: the continuation refuses.
     await f.db.execute(
