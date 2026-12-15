@@ -13,6 +13,8 @@ import { discover, heldOwnSnapshot, targeted, type Discovery } from "./erasure-c
 import { inventory } from "./erasure-cb-store";
 import { refuse } from "./erasure-cb-evidence";
 import { sequence } from "./erasure-cb-sequence";
+import type { LegacyIndexAccess } from "./erasure-cb-legacy-index";
+import { legacyIndexRemaining } from "./erasure-cb-legacy-index-db";
 const row = z.record(z.string(), scalar),
   snapshot = z.record(z.string(), z.array(row));
 export const readbackSchema = z.object({
@@ -35,6 +37,13 @@ export const readbackSchema = z.object({
       id: z.string(),
       hmac: z.string(),
       changes: z.array(z.object({ table: z.string(), key: row, before: row, set: row.nullable() })),
+      // The subject's index selectors, sealed with the plan; absent in pre-index plans.
+      legacyIndex: z
+        .object({
+          railsUserIds: z.array(z.string().regex(/^[1-9][0-9]{0,19}$/)),
+          emailHmacs: z.array(z.string().regex(/^[0-9a-f]{64}$/)),
+        })
+        .optional(),
     }),
   ),
   held: z.array(
@@ -58,6 +67,7 @@ export async function finishReadback(input: {
   journal: (event: unknown) => Promise<void>;
   readBudget: number;
   beforeRead?: (phase: "held-readback" | "deleted-readback", id: string, db: Db) => Promise<void>;
+  legacyIndex: LegacyIndexAccess;
 }) {
   const { plan, key, journal } = input;
   if (plan.source !== input.source || plan.schema !== input.schema)
@@ -96,6 +106,20 @@ export async function finishReadback(input: {
       await sequence(changeBatches(candidate.changes), (batch) =>
         verifyBatch(input.getDb(), columns, batch, deadlineAt),
       );
+      // A plan sealed with the index present carries the subject's selectors; with rows
+      // present and none sealed, zero rows cannot be proved.
+      if (input.legacyIndex.kind === "keyed" && !candidate.legacyIndex)
+        refuse("LEGACY_INDEX_SUBJECT_MISSING");
+      if (
+        candidate.legacyIndex &&
+        (await legacyIndexRemaining(
+          input.getDb(),
+          input.legacyIndex,
+          candidate.legacyIndex,
+          deadlineAt,
+        )) !== 0
+      )
+        refuse("LEGACY_INDEX_READBACK_FAILED");
     } catch (error) {
       if (!isReadBudgetError(error)) throw error;
       pending.add(candidate.id);

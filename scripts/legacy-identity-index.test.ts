@@ -188,7 +188,11 @@ void test("key fingerprint: HMAC-SHA256 of the fixed label under the index key, 
   // The label is not an email, so no row digest can equal the fingerprint.
   assert.ok(!LEGACY_IDENTITY_KEY_FINGERPRINT_LABEL.includes("@"));
   // The plan, and every row in it, carries the fingerprint of the key that hashed it.
-  const plan = await planLegacyIdentityLoad(parseLegacyIdentityExport(exportLines()), key);
+  const plan = await planLegacyIdentityLoad(
+    parseLegacyIdentityExport(exportLines()),
+    key,
+    SUPPRESSION_KEY,
+  );
   assert.equal(plan.keyFingerprint, expected);
   assert.ok(plan.rows.length > 0);
   assert.ok(plan.rows.every((row) => row.keyFingerprint === expected));
@@ -469,6 +473,7 @@ async function storeCases(client: SqlQueryClient) {
             railsUserId: parseRailsUserId(1),
             hasLiveRailsSubscription: false,
             keyFingerprint: KEY_FINGERPRINT,
+            suppressionHmac: LEAK_HMAC,
           },
         ],
         started,
@@ -489,7 +494,11 @@ async function storeCases(client: SqlQueryClient) {
 
 void test("apply: whatever the writer throws, a new fixed value-free error comes out", async () => {
   const key = await legacyIdentityKey(env);
-  const plan = await planLegacyIdentityLoad(parseLegacyIdentityExport(exportLines()), key);
+  const plan = await planLegacyIdentityLoad(
+    parseLegacyIdentityExport(exportLines()),
+    key,
+    SUPPRESSION_KEY,
+  );
   const real = legacyIdentityIndexWriter(broken);
   const started = {
     runId: legacyIdentityRunId("c".repeat(64), NOW),
@@ -499,7 +508,7 @@ void test("apply: whatever the writer throws, a new fixed value-free error comes
   const healthy: typeof real = {
     ...real,
     startRun: async () => started,
-    upsert: async () => undefined,
+    upsert: async (rows) => ({ written: rows.length, erased: 0 }),
     countRun: async () => plan.rows.length,
     completeRun: async () => undefined,
   };
@@ -699,7 +708,11 @@ void test("loader target is built from the exact connection options it connects 
 
 void test("loader plan: counts, duplicate fold, ambiguity kept and malformed lines refused by number", async () => {
   const key = await legacyIdentityKey(env);
-  const plan = await planLegacyIdentityLoad(parseLegacyIdentityExport(exportLines()), key);
+  const plan = await planLegacyIdentityLoad(
+    parseLegacyIdentityExport(exportLines()),
+    key,
+    SUPPRESSION_KEY,
+  );
   assert.deepEqual(plan.counts, EXPECTED_COUNTS);
   const ambiguousHmac = await legacyIdentityHmac(PEOPLE.ambiguous, key);
   assert.deepEqual(
@@ -731,10 +744,12 @@ void test("loader CLI: dry-run prints counts only; refuses a missing key, a bad 
     const plan = await planLegacyIdentityLoad(
       parseLegacyIdentityExport(exportLines()),
       await legacyIdentityKey(env),
+      SUPPRESSION_KEY,
     );
     const forbidden = forbiddenLogText(plan.rows.map((row) => row.emailHmac));
     const base = {
       EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: LEGACY_KEY,
+      EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: SUPPRESSION_KEY,
       DATABASE_URL: "deliberately-invalid",
     };
 
@@ -758,6 +773,21 @@ void test("loader CLI: dry-run prints counts only; refuses a missing key, a bad 
         ["--file", file],
         { ...base, EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: LEGACY_KEY },
         /key_missing_or_malformed/,
+      ],
+      // The erasure fence needs the pass's suppression key; the Rails-only name is not it.
+      [
+        ["--file", file],
+        { EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: LEGACY_KEY, DATABASE_URL: "deliberately-invalid" },
+        /suppression_key_missing/,
+      ],
+      [
+        ["--file", file],
+        {
+          EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: LEGACY_KEY,
+          ERASURE_SUPPRESSION_HMAC_KEY: SUPPRESSION_KEY,
+          DATABASE_URL: "deliberately-invalid",
+        },
+        /suppression_key_missing/,
       ],
       [["--file", file, "--expect-sha256", "0".repeat(64)], base, /input_sha_mismatch/],
       [["--file", file, "--apply"], base, /input_sha_unpinned/],

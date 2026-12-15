@@ -369,7 +369,9 @@ void test("unknown email-bearing table blocks apply", async () => {
   }
 });
 
-void test("legacy identity index migration: unmapped identity columns refuse apply until an erasure policy lands", async () => {
+const indexBlockers = (plan: { blockers: string[] }) =>
+  plan.blockers.filter((b) => /LegacyIdentity|LEGACY_INDEX/.test(b));
+void test("legacy identity index migration: the index is mapped; an unmapped identity column on a new table still refuses", async () => {
   // The reviewed migration file itself, not a hand-copied shape.
   const statements = (
     await readFile(
@@ -389,35 +391,106 @@ void test("legacy identity index migration: unmapped identity columns refuse app
   });
   try {
     const allColumns = await inventory(db);
-    const plan = await buildPlan({
+    const mapped = await buildPlan({
+      snapshot: await snapshot(db, allColumns),
+      columns: allColumns,
+      key,
+      asOf,
+      stripe,
+      legacyIndex: { kind: "unkeyed" },
+    });
+    // Mapped: the index's emailHmac and railsUserId, its run and its lock table add no blocker.
+    assert.deepEqual(indexBlockers(mapped), []);
+    assert.ok(
+      publicReceipt({ plan: mapped, key, source: "fixture-source", schema: sha(allColumns), asOf })
+        .groups.delete >= 1,
+    );
+    // The table exists but the pass was given no custody decision: every candidate holds.
+    const undecided = await buildPlan({
       snapshot: await snapshot(db, allColumns),
       columns: allColumns,
       key,
       asOf,
       stripe,
     });
-    const indexBlockers = plan.blockers.filter((b) => b.includes("egghead_LegacyIdentityIndex"));
-    assert.deepEqual(indexBlockers.toSorted(), [
-      "unmapped identity column: egghead_LegacyIdentityIndex.emailHmac",
-      "unmapped identity column: egghead_LegacyIdentityIndex.railsUserId",
-    ]);
-    // The run-marker and lock tables hold no identity column and add no blocker.
-    assert.ok(!plan.blockers.some((b) => b.includes("egghead_LegacyIdentityIndexRun")));
-    assert.ok(!plan.blockers.some((b) => b.includes("egghead_LegacyIdentityIndexLock")));
-    const receipt = publicReceipt({
-      plan,
+    assert.deepEqual(indexBlockers(undecided), ["LEGACY_INDEX_ACCESS_UNRESOLVED"]);
+    const undecidedReceipt = publicReceipt({
+      plan: undecided,
       key,
       source: "fixture-source",
       schema: sha(allColumns),
       asOf,
     });
-    // Global blockers reach every candidate: the fixture's one deletable person is held.
-    assert.ok(
-      [
-        "unmapped identity column: egghead_LegacyIdentityIndex.emailHmac",
-        "unmapped identity column: egghead_LegacyIdentityIndex.railsUserId",
-      ].every((blocker) => receipt.blockers.includes(blocker)),
+    assert.equal(undecidedReceipt.groups.delete, 0);
+    assert.throws(
+      () =>
+        assertApplicable({
+          receipt: undecidedReceipt,
+          pinned: undecidedReceipt,
+          actualSha: "same",
+          expectedSha: "same",
+        }),
+      /NOTHING_DELETABLE/,
     );
+    // Rows present with no key to select them: held, never skipped.
+    const withRows = await snapshot(db, allColumns);
+    withRows["egghead_LegacyIdentityIndex"] = [
+      { emailHmac: "a".repeat(64), railsUserId: "1", sourceRunSeq: "1" },
+    ];
+    assert.deepEqual(
+      indexBlockers(
+        await buildPlan({
+          snapshot: withRows,
+          columns: allColumns,
+          key,
+          asOf,
+          stripe,
+          legacyIndex: { kind: "unkeyed" },
+        }),
+      ),
+      ["LEGACY_INDEX_KEY_MISSING"],
+    );
+    // The mapping is the index table's own: the same columns on a new table refuse.
+    await db.query(
+      "CREATE TABLE egghead_LegacyIdentityShadow (id VARCHAR(64) NOT NULL, emailHmac CHAR(64) NOT NULL, railsUserId BIGINT UNSIGNED NOT NULL, PRIMARY KEY (id))",
+    );
+    const shadowColumns = await inventory(db);
+    const shadow = await buildPlan({
+      snapshot: await snapshot(db, shadowColumns),
+      columns: shadowColumns,
+      key,
+      asOf,
+      stripe,
+      legacyIndex: { kind: "unkeyed" },
+    });
+    assert.deepEqual(indexBlockers(shadow).toSorted(), [
+      "unmapped identity column: egghead_LegacyIdentityShadow.emailHmac",
+      "unmapped identity column: egghead_LegacyIdentityShadow.railsUserId",
+    ]);
+    // Nor are they mapped by name on an existing policy table.
+    await db.query("ALTER TABLE egghead_Session ADD COLUMN emailHmac CHAR(64) NULL");
+    try {
+      const sessionColumns = await inventory(db);
+      const session = await buildPlan({
+        snapshot: await snapshot(db, sessionColumns),
+        columns: sessionColumns,
+        key,
+        asOf,
+        stripe,
+        legacyIndex: { kind: "unkeyed" },
+      });
+      assert.ok(session.blockers.includes("unmapped identity column: egghead_Session.emailHmac"));
+    } finally {
+      await db.query("ALTER TABLE egghead_Session DROP COLUMN emailHmac");
+    }
+    const receipt = publicReceipt({
+      plan: shadow,
+      key,
+      source: "fixture-source",
+      schema: sha(shadowColumns),
+      asOf,
+    });
+    // Global blockers reach every candidate: the fixture's one deletable person is held.
     assert.equal(receipt.groups.delete, 0);
     assert.ok(receipt.groups["held: unresolved coverage"] >= 1);
     assert.throws(
@@ -441,6 +514,7 @@ void test("legacy identity index migration: unmapped identity columns refuse app
       /COVERAGE_UNRESOLVED/,
     );
   } finally {
+    await db.query("DROP TABLE IF EXISTS egghead_LegacyIdentityShadow");
     await db.query("DROP TABLE egghead_LegacyIdentityIndex");
     await db.query("DROP TABLE egghead_LegacyIdentityIndexRun");
     await db.query("DROP TABLE egghead_LegacyIdentityIndexLock");

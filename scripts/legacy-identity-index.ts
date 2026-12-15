@@ -4,6 +4,9 @@
 // matching the pinned export file, and --confirm-target user@host:port/database
 // matching both DATABASE_URL and the connected schema. It records a run marker,
 // upserts in batches, reads back, then marks the run complete. It never deletes.
+// Both modes need EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: every batch withholds,
+// under the loader lock, rows whose address has an unlifted erasure tombstone,
+// and apply reports how many (erasedWithheld).
 // Output is counts, the export file's sha256 and fixed refusal codes only;
 // never an email, a row digest or a Rails id. The file sha is the one allowed
 // digest: it covers the whole file and cannot be reversed to any address.
@@ -136,6 +139,9 @@ async function main() {
   if (values.apply && values["dry-run"]) throw new LegacyIdentityLoadRefused("mode_conflict");
   // Refuse before reading the export: no key, no hashing, no counts.
   const key = await legacyIdentityKey(process.env);
+  // The erasure fence needs the suppression key (the erasure pass's own name for it);
+  // planLegacyIdentityLoad refuses suppression_key_missing before hashing anything.
+  const suppressionKey = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] ?? "";
   const bytes = readFileSync(values.file);
   const sha256 = exportFileSha256(bytes);
   // A pinned digest is checked in either mode; apply requires one.
@@ -143,7 +149,11 @@ async function main() {
     throw new LegacyIdentityLoadRefused("input_sha_mismatch");
   if (values.apply && values["expect-sha256"] === undefined)
     throw new LegacyIdentityLoadRefused("input_sha_unpinned");
-  const plan = await planLegacyIdentityLoad(parseLegacyIdentityExport(bytes.toString("utf8")), key);
+  const plan = await planLegacyIdentityLoad(
+    parseLegacyIdentityExport(bytes.toString("utf8")),
+    key,
+    suppressionKey,
+  );
   if (!values.apply) {
     console.info(JSON.stringify({ mode: "dry-run", sha256, ...plan.counts, writes: 0 }));
     return;

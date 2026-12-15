@@ -9,6 +9,8 @@ import { rediscoveryFindings } from "./erasure-cb-rediscovery";
 import { preAxiomCoverageBlockers } from "./erasure-cb-preaxiom";
 import { verifySentinelGuard } from "./erasure-cb-guard";
 import { readbackSchema, anchorsOnly, finishReadback } from "./erasure-cb-readback";
+import { legacyIndexSubject, type LegacyIndexSubject } from "./erasure-cb-legacy-index";
+import { legacyIndexAccess, legacyIndexRemaining } from "./erasure-cb-legacy-index-db";
 import { parseArgs } from "node:util";
 import {
   creationExceptionsSchema,
@@ -639,6 +641,8 @@ export async function runCli(
   };
   try {
     const columns = await inventory(db);
+    // Index key custody before any read: refuses with a fixed code, never skips.
+    const legacyIndex = await legacyIndexAccess(db, columns, env);
     const ignoredTableNames = await ignoredTables(db);
     const unindexedLookups = await lookupIndexes(db, columns);
     const dependencies = await foreignKeys(db);
@@ -661,6 +665,7 @@ export async function runCli(
       return await finishReadback({
         plan: saved,
         key,
+        legacyIndex,
         source,
         schema,
         getDb: () => db,
@@ -771,7 +776,15 @@ export async function runCli(
     ) => {
       const deadlineAt = performance.now() + readBudget;
       await deps.beforeRead?.(phase, id, db);
-      return targeted({ db, columns, id, match, discovery, deadlineAt });
+      return targeted({
+        db,
+        columns,
+        id,
+        match,
+        discovery,
+        deadlineAt,
+        legacyIndex: { access: legacyIndex, rail: rails.get(match.hmac) },
+      });
     };
     const anchors = async (id: string, hmac: string): Promise<Snapshot> => ({
       egghead_User: await queryRows(db, "SELECT * FROM egghead_User WHERE id=? LIMIT 1", [id]),
@@ -806,6 +819,7 @@ export async function runCli(
           match,
           discovery,
           deadlineAt,
+          legacyIndex: { access: legacyIndex, rail: rails.get(match.hmac) },
           onLocks: (cost) => {
             lockedRows += cost.rows;
             lockingRoundTrips += cost.roundTrips;
@@ -903,6 +917,7 @@ export async function runCli(
           findings,
           reviewedBlockerExceptions,
           payloadMatches: discovery.hits.filter((hit) => hit.hmac === match.hmac),
+          legacyIndex,
         }),
       );
     });
@@ -1032,6 +1047,7 @@ export async function runCli(
       reviewedCreationSubjects: exceptions?.subjects.length ?? 0,
       reviewedBlockerExceptions: reviewedBlockerExceptions.length,
       ignoredTables: ignoredTableNames,
+      legacyIdentityIndex: legacyIndex.kind,
       retainedWriterPolicies: Object.fromEntries(retainedWriterPolicies),
       stripeMs,
       discoveryMs: scannedMs,
@@ -1215,6 +1231,7 @@ export async function runCli(
           match,
           discovery,
           deadlineAt,
+          legacyIndex: { access: legacyIndex, rail: rails.get(match.hmac) },
           onLocks: (cost) => {
             count += cost.roundTrips;
             if (count > maxLockRoundTrips) refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
@@ -1285,6 +1302,7 @@ export async function runCli(
     );
     const readbackPending = new Set<string>(),
       retrySubjects = new Set<string>();
+    const indexSubjects = new Map<string, LegacyIndexSubject>();
     try {
       let sentinelInserts = 0;
       await sequence(deletePlan.candidates, async (candidate) => {
@@ -1315,6 +1333,7 @@ export async function runCli(
             discovery,
             lock: true,
             deadlineAt: start + 10000,
+            legacyIndex: { access: legacyIndex, rail: rails.get(match.hmac) },
             onLocks: (cost) => {
               transactionLockRoundTrips += cost.roundTrips;
               if (transactionLockRoundTrips > maxLockRoundTrips)
@@ -1332,7 +1351,17 @@ export async function runCli(
             findings,
             reviewedBlockerExceptions,
             payloadMatches: discovery.hits,
+            legacyIndex,
           });
+          // Kept for the zero-row readback: the user row is gone after commit.
+          indexSubjects.set(
+            candidate.id,
+            await legacyIndexSubject(legacyIndex, {
+              user: (fresh["egghead_User"] ?? []).find((row) => row["id"] === candidate.id),
+              rawEmails: match.rawEmails,
+              rail: rails.get(match.hmac),
+            }),
+          );
           const observed = current.candidates.find((c) => c.id === candidate.id);
           if (
             !observed ||
@@ -1464,6 +1493,10 @@ export async function runCli(
           await sequence(changeBatches(candidate.changes), (batch) =>
             verifyBatch(db, columns, batch, deadlineAt),
           );
+          const indexSubject = indexSubjects.get(candidate.id);
+          if (!indexSubject) refuse("LEGACY_INDEX_SUBJECT_MISSING");
+          if ((await legacyIndexRemaining(db, legacyIndex, indexSubject, deadlineAt)) !== 0)
+            refuse("LEGACY_INDEX_READBACK_FAILED");
         } catch (error) {
           if (!isReadBudgetError(error)) throw error;
           readbackPending.add(candidate.id);
@@ -1572,7 +1605,12 @@ export async function runCli(
           receiptSha: sha(pinnedBytes),
           sentinelGuardLive,
           supportFaults: faults,
-          deleted: deletePlan.candidates.map(({ id, hmac, changes }) => ({ id, hmac, changes })),
+          deleted: deletePlan.candidates.map(({ id, hmac, changes }) => ({
+            id,
+            hmac,
+            changes,
+            legacyIndex: indexSubjects.get(id) ?? refuse("LEGACY_INDEX_SUBJECT_MISSING"),
+          })),
           held: [...targetById]
             .filter(([id]) => !deleteIds.has(id))
             .map(([id, before]) => {

@@ -124,7 +124,15 @@ export type LegacyIdentityHit = {
 export type LegacyIdentityRow = LegacyIdentityHit & {
   readonly emailHmac: string;
   readonly keyFingerprint: string;
+  /** The same normalised email under the SUPPRESSION key. Never stored and never
+   * compared with emailHmac: each batch checks it, under the loader lock, against
+   * unlifted erasure tombstones, so a refresh never re-adds an erased address.
+   */
+  readonly suppressionHmac: string;
 };
+
+/** One batch's outcome: rows written, and rows withheld because their address is erased. */
+export type LegacyIdentityUpsertCounts = { readonly written: number; readonly erased: number };
 
 /** The newest fully loaded run, newest by its database sequence. Rows count
  * only if that run (or a later one) wrote them: `sourceRunSeq >= seq`.
@@ -159,6 +167,7 @@ const runStateRows = z.array(
   }),
 );
 const countRows = z.array(z.object({ n: z.union([z.number(), z.string()]) }));
+const tombstoneRows = z.array(z.object({ hmac: z.string() }));
 const affected = z.object({ affectedRows: z.number() });
 const lockRows = z.array(z.object({ id: z.literal(1) })).length(1);
 
@@ -328,8 +337,16 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
      * results, so sourceRunSeq is assigned last and the guarded columns compare
      * against the stored value. No clock decides anything here.
      * VALUES() rather than a row alias: Vitess parses the older form.
+     * ERASURE FENCE: still under the lock, rows whose suppression digest has an
+     * unlifted tombstone are withheld (counted, never written). The CB erasure
+     * pass takes this same lock row before it reads index rows, so a batch either
+     * commits before that read (and its rows are erased with the subject) or
+     * runs after the tombstone exists (and withholds them).
      */
-    upsert: (rows: readonly LegacyIdentityRow[], run: StartedRun) =>
+    upsert: (
+      rows: readonly LegacyIdentityRow[],
+      run: StartedRun,
+    ): Promise<LegacyIdentityUpsertCounts> =>
       sanitized("index_upsert_failed", async () => {
         assertSourceRunId(run.runId);
         assertSeq(run.seq);
@@ -337,30 +354,40 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
           throw new Error("invalid refresh time");
         // Every row names the key that hashed it; each is checked against the run's.
         const rowFingerprints = new Set(rows.map((row) => fingerprint.parse(row.keyFingerprint)));
-        const values = rows.map((row) => {
-          if (!EMAIL_HMAC.test(row.emailHmac)) throw new Error("invalid digest");
-          return [
-            row.emailHmac,
-            parseRailsUserId(row.railsUserId),
-            row.hasLiveRailsSubscription ? 1 : 0,
-            run.refreshedAt,
-            run.runId,
-            run.seq,
-          ];
-        });
-        await underLock(client, async () => {
+        for (const row of rows)
+          if (!EMAIL_HMAC.test(row.emailHmac) || !EMAIL_HMAC.test(row.suppressionHmac))
+            throw new Error("invalid digest");
+        return underLock(client, async () => {
           const state = await lockedRunState(client, run.runId);
           if (state.seq !== run.seq) throw new Error("run sequence mismatch");
           if (state.abandonedAt !== null) throw new StoreRefusal("index_run_abandoned");
           if ([...rowFingerprints].some((key) => key !== state.keyFingerprint))
             throw new StoreRefusal("index_key_mismatch");
           if (await superseded(client, run.seq)) throw new StoreRefusal("index_run_superseded");
-          if (!values.length) return;
+          if (!rows.length) return { written: 0, erased: 0 };
+          const [tombstones] = await client.query(
+            "SELECT hmac FROM egghead_ErasureSuppression WHERE liftedAt IS NULL AND hmac IN (?) FOR SHARE",
+            [[...new Set(rows.map((row) => row.suppressionHmac))]],
+          );
+          const erased = new Set(tombstoneRows.parse(tombstones).map((row) => row.hmac));
+          const values = rows
+            .filter((row) => !erased.has(row.suppressionHmac))
+            .map((row) => [
+              row.emailHmac,
+              parseRailsUserId(row.railsUserId),
+              row.hasLiveRailsSubscription ? 1 : 0,
+              run.refreshedAt,
+              run.runId,
+              run.seq,
+            ]);
+          const counts = { written: values.length, erased: rows.length - values.length };
+          if (!values.length) return counts;
           const newer = "VALUES(sourceRunSeq) >= sourceRunSeq";
           await client.query(
             `INSERT INTO egghead_LegacyIdentityIndex (emailHmac, railsUserId, hasLiveRailsSubscription, refreshedAt, sourceRunId, sourceRunSeq) VALUES ? ON DUPLICATE KEY UPDATE hasLiveRailsSubscription = IF(${newer}, VALUES(hasLiveRailsSubscription), hasLiveRailsSubscription), refreshedAt = IF(${newer}, VALUES(refreshedAt), refreshedAt), sourceRunId = IF(${newer}, VALUES(sourceRunId), sourceRunId), sourceRunSeq = GREATEST(sourceRunSeq, VALUES(sourceRunSeq))`,
             [values],
           );
+          return counts;
         });
       }),
     countRun: (run: StartedRun): Promise<number> =>

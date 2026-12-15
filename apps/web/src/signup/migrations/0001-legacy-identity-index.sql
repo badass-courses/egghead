@@ -6,7 +6,9 @@
 -- and never use egghead_ErasureSuppression for linking.
 -- One email HMAC may map to several Rails users. The key is composite so an
 -- ambiguous HMAC is kept, not collapsed; start-time routing sends it to Rails.
--- Runtime needs SELECT only. The loader upserts; it never deletes.
+-- Runtime needs SELECT only. The loader upserts; it never deletes. It also
+-- reads egghead_ErasureSuppression (SELECT ... FOR SHARE) to withhold erased
+-- addresses; only the CB erasure pass deletes index rows.
 -- ELIGIBILITY: ordering comes from the database, never a loader clock. Each
 -- run gets seq (AUTO_INCREMENT) at start, and every row it writes stores that
 -- run's seq in sourceRunSeq. A row counts for routing only if sourceRunSeq >=
@@ -18,10 +20,10 @@
 -- writing run's startedAt, kept for information only; nothing orders by it.
 -- Vitess-safe: explicit primary keys, no foreign keys or triggers. Lockjaw's
 -- deploy request runs the Vitess schema check.
--- PRECONDITION: do not apply before the CB erasure pass has a reviewed policy
--- for egghead_LegacyIdentityIndex (delete an erased person's rows by
--- railsUserId). Until then emailHmac and railsUserId are unmapped identity
--- columns and every erasure pass refuses with a blocker.
+-- ERASURE: the CB erasure pass deletes an erased subject's rows by railsUserId
+-- and by emailHmac under the index key (scripts/erasure-cb-legacy-index.ts).
+-- Once rows exist, every erasure pass needs EGGHEAD_LEGACY_IDENTITY_HMAC_KEY
+-- and refuses without it.
 CREATE TABLE egghead_LegacyIdentityIndex (
   emailHmac CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   railsUserId BIGINT UNSIGNED NOT NULL,

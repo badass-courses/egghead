@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
 import { mapInOrder } from "../subscriptions/grants/in-order";
 import {
@@ -90,7 +91,10 @@ function chunks<T>(values: readonly T[], size: number): T[][] {
 export async function planLegacyIdentityLoad(
   records: readonly LegacyIdentityExportRecord[],
   key: LegacyIdentityKey,
+  /** The erasure suppression key, used only to fence erased addresses at write time. */
+  suppressionKey: string,
 ): Promise<LegacyIdentityLoadPlan> {
+  if (!suppressionKey) throw new LegacyIdentityLoadRefused("suppression_key_missing");
   const byPair = new Map<string, LegacyIdentityRow>();
   // Every row carries the fingerprint of the key that hashed it.
   const keyFingerprint = await legacyIdentityKeyFingerprint(key);
@@ -106,6 +110,10 @@ export async function planLegacyIdentityLoad(
               railsUserId: parseRailsUserId(record.railsUserId),
               hasLiveRailsSubscription: record.hasLiveRailsSubscription,
               keyFingerprint,
+              suppressionHmac: await suppressionHmac(
+                normalizeLegacyIdentityEmail(record.email),
+                suppressionKey,
+              ),
             },
       ),
     ),
@@ -190,14 +198,18 @@ export async function applyLegacyIdentityLoad(
       keyFingerprint: plan.keyFingerprint,
     }),
   );
-  const batches = (
-    await mapInOrder(chunks(plan.rows, run.batchSize), (batch) =>
-      writerStep(() => writer.upsert(batch, started)),
-    )
-  ).length;
+  const counts = await mapInOrder(chunks(plan.rows, run.batchSize), (batch) =>
+    writerStep(() => writer.upsert(batch, started)),
+  );
+  const batches = counts.length;
+  // Rows withheld because their address carries an unlifted erasure tombstone.
+  const erasedWithheld = counts.reduce((sum, batch) => sum + batch.erased, 0);
+  const written = counts.reduce((sum, batch) => sum + batch.written, 0);
+  if (written + erasedWithheld !== plan.rows.length)
+    throw new LegacyIdentityLoadRefused("readback_mismatch");
   const stamped = await writerStep(() => writer.countRun(started));
-  if (stamped !== plan.rows.length) throw new LegacyIdentityLoadRefused("readback_mismatch");
+  if (stamped !== written) throw new LegacyIdentityLoadRefused("readback_mismatch");
   // The injected clock runs inside the guard too.
   await writerStep(() => writer.completeRun(started, plan.keyFingerprint, (run.now ?? Date.now)()));
-  return { runId, seq: started.seq, batches, upserted: plan.rows.length, stamped };
+  return { runId, seq: started.seq, batches, upserted: written, erasedWithheld, stamped };
 }

@@ -1,0 +1,92 @@
+// The CB erasure policy for the legacy identity index (CB sign-up slice 1).
+// An erased subject's index rows are deleted by the subject's Rails user id and
+// by the subject's email HMAC under the INDEX key. The index key is a separate
+// family from the suppression key: neither digest is ever compared with the other.
+// Pure part only (no database access), so the planner can import it.
+import {
+  legacyIdentityHmac,
+  normalizeLegacyIdentityEmail,
+  type LegacyIdentityKey,
+} from "../apps/web/src/signup/legacy-identity-hmac";
+import type { RailsFacts, Row } from "./erasure-cb-model";
+import { boundRailsId } from "./erasure-cb-preaxiom";
+
+export const LEGACY_INDEX_TABLE = "egghead_LegacyIdentityIndex";
+export const LEGACY_INDEX_RUN_TABLE = "egghead_LegacyIdentityIndexRun";
+export const LEGACY_INDEX_LOCK_TABLE = "egghead_LegacyIdentityIndexLock";
+/**
+ * Key rotation purge, for the operator after a COMPLETE load under the new key:
+ * deletes every row a run under another key wrote, and every row whose run is
+ * unknown, keeping only the newest completed run's key generation. Run it in one
+ * transaction after `SELECT id FROM egghead_LegacyIdentityIndexLock WHERE id = 1
+ * FOR UPDATE`. The fingerprint is read from the table, so no value is handled.
+ * Until it runs, every erasure pass refuses LEGACY_INDEX_KEY_MISMATCH.
+ */
+export const LEGACY_INDEX_ROTATION_PURGE_SQL =
+  "DELETE i FROM egghead_LegacyIdentityIndex AS i LEFT JOIN egghead_LegacyIdentityIndexRun AS r ON r.seq = i.sourceRunSeq WHERE r.seq IS NULL OR r.keyFingerprint <> (SELECT newest.keyFingerprint FROM (SELECT run.keyFingerprint FROM egghead_LegacyIdentityIndexRun AS run WHERE run.completedAt IS NOT NULL ORDER BY run.seq DESC LIMIT 1) AS newest)";
+
+/** The index's identity columns, mapped by this policy and by no other table. */
+export const LEGACY_INDEX_IDENTITY_COLUMNS = new Set(["emailHmac", "railsUserId"]);
+
+/**
+ * What the pass may do with the index, decided once per run by the custody check:
+ * - absent: the table does not exist (production before the DDL). Nothing to erase.
+ * - unkeyed: the table exists but held no rows when checked, and no index key was
+ *   supplied. Every locked apply re-checks emptiness under the loader's lock.
+ * - keyed: the index key is present and matches every run that wrote the stored rows.
+ */
+export type LegacyIndexAccess =
+  | { readonly kind: "absent" }
+  | { readonly kind: "unkeyed" }
+  | { readonly kind: "keyed"; readonly key: LegacyIdentityKey; readonly fingerprint: string };
+
+/** The values that select one subject's index rows. Never written to a receipt. */
+export type LegacyIndexSubject = {
+  readonly railsUserIds: readonly string[];
+  readonly emailHmacs: readonly string[];
+};
+
+const RAILS_ID = /^[1-9][0-9]{0,19}$/;
+
+/**
+ * Rails ids: the CB user's bound legacy id (both copies agree) and the Rails
+ * evidence's resolved id. Conflicting ids already hold the subject
+ * (AUTHORITY_SOURCE_CONFLICT), so both are safe to delete by.
+ * Emails: the CB user's address and every raw address the census matched,
+ * each digested under the index key with the index normaliser.
+ */
+export async function legacyIndexSubject(
+  access: LegacyIndexAccess,
+  input: { user: Row | undefined; rawEmails: readonly string[]; rail: RailsFacts | undefined },
+): Promise<LegacyIndexSubject> {
+  if (access.kind !== "keyed") return { railsUserIds: [], emailHmacs: [] };
+  const railsUserIds = new Set<string>();
+  const bound = input.user ? boundRailsId(input.user) : null;
+  if (bound !== null && RAILS_ID.test(bound)) railsUserIds.add(bound);
+  const resolved = input.rail?.resolvedRailsUserId;
+  if (typeof resolved === "string" && RAILS_ID.test(resolved)) railsUserIds.add(resolved);
+  const emails = new Set<string>();
+  const userEmail = input.user?.["email"];
+  for (const raw of [typeof userEmail === "string" ? userEmail : "", ...input.rawEmails]) {
+    const normalized = normalizeLegacyIdentityEmail(raw);
+    if (normalized) emails.add(normalized);
+  }
+  const emailHmacs = await Promise.all(
+    [...emails].map((email) => legacyIdentityHmac(email, access.key)),
+  );
+  return {
+    railsUserIds: [...railsUserIds].toSorted(),
+    emailHmacs: [...new Set(emailHmacs)].toSorted(),
+  };
+}
+
+/** A stored index row belongs to the subject by Rails id or by index-key email HMAC. */
+export function legacyIndexRowMatches(row: Row, subject: LegacyIndexSubject): boolean {
+  const railsUserId = row["railsUserId"];
+  const emailHmac = row["emailHmac"];
+  return (
+    ((typeof railsUserId === "string" || typeof railsUserId === "number") &&
+      subject.railsUserIds.includes(String(railsUserId))) ||
+    (typeof emailHmac === "string" && subject.emailHmacs.includes(emailHmac))
+  );
+}

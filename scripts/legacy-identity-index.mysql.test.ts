@@ -232,6 +232,7 @@ async function plan(options: { emailChanged?: boolean; linkableLive?: boolean } 
   return planLegacyIdentityLoad(
     parseLegacyIdentityExport(exportLines(options)),
     await legacyIdentityKey(keys),
+    SUPPRESSION_KEY,
   );
 }
 
@@ -525,6 +526,7 @@ void test("key mismatch: an index loaded under one key is never read or extended
   const otherPlan = await planLegacyIdentityLoad(
     parseLegacyIdentityExport(exportLines()),
     otherKey,
+    SUPPRESSION_KEY,
   );
   assert.notEqual(otherPlan.keyFingerprint, KEY_FINGERPRINT);
   // The original handle, as the key-A process holds it: reusing it with rows
@@ -896,6 +898,7 @@ async function raceBatchAgainstCompletion(
       railsUserId: parseRailsUserId(tag === "8" ? 9101 : 9102),
       hasLiveRailsSubscription: true,
       keyFingerprint: KEY_FINGERPRINT,
+      suppressionHmac: tag === "8" ? "e".repeat(64) : "f".repeat(64),
     };
     let completion: Promise<void> | undefined;
     let completionSettled = false;
@@ -959,6 +962,56 @@ void test("a completion in the future beyond the stated skew is not freshness", 
     await db.query("DELETE FROM egghead_LegacyIdentityIndexRun WHERE runId = ?", [runId]);
   }
   assert.deepEqual(await routeFor(PEOPLE.fresh), { kind: "cb_new" });
+});
+
+void test("erasure fence: a refresh never writes an address with an unlifted tombstone, even from a stale export", async () => {
+  const key = await legacyIdentityKey(keys);
+  const lateErasure = "late.erasure@example.test";
+  const lifted = "lifted.person@example.test";
+  const lines = exportLines().concat(
+    [
+      // Erased before the export: Lockjaw's source exclusion missed it.
+      { railsUserId: 9301, email: PEOPLE.suppressed, hasLiveRailsSubscription: false },
+      // Erased after the export was captured and planned: a stale file.
+      { railsUserId: 9302, email: lateErasure, hasLiveRailsSubscription: false },
+      // A lifted tombstone is no erasure: the row is written.
+      { railsUserId: 9303, email: lifted, hasLiveRailsSubscription: false },
+    ]
+      .map((line) => JSON.stringify(line))
+      .join("\n")
+      .concat("\n"),
+  );
+  const fenced = await planLegacyIdentityLoad(
+    parseLegacyIdentityExport(lines),
+    key,
+    SUPPRESSION_KEY,
+  );
+  const late = await suppressionHmac(lateErasure, SUPPRESSION_KEY);
+  await db.query(
+    "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt) VALUES (?, 'fixture', NULL)",
+    [late],
+  );
+  try {
+    await sleep(1100);
+    const result = await applyLegacyIdentityLoad(legacyIdentityIndexWriter(db), fenced, {
+      inputSha256: "9".repeat(64),
+      startedAt: Date.now(),
+      batchSize: 2,
+    });
+    assert.equal(result.erasedWithheld, 2);
+    assert.equal(result.stamped, fenced.rows.length - 2);
+    assert.equal(result.upserted, fenced.rows.length - 2);
+    const stored = new Set((await indexRows()).map((row) => row.emailHmac));
+    const erasedHmacs = await Promise.all(
+      [PEOPLE.suppressed, lateErasure].map((erased) => legacyIdentityHmac(erased, key)),
+    );
+    for (const erased of erasedHmacs) assert.equal(stored.has(erased), false);
+    assert.equal(stored.has(await legacyIdentityHmac(lifted, key)), true);
+    // Withheld rows never reach routing: the erased address is still parked by suppression.
+    assert.deepEqual(await routeFor(PEOPLE.suppressed), { kind: "rails", reason: "suppressed" });
+  } finally {
+    await db.query("DELETE FROM egghead_ErasureSuppression WHERE hmac = ?", [late]);
+  }
 });
 
 void test("no PII in any captured log line", async () => {

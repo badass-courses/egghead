@@ -123,8 +123,8 @@ void test("all recursive migration and scripts/sql CREATEs have explicit erasure
     "egghead_ErasureSuppressionAudit",
   ]);
   // 14: egghead_LegacyIdentityIndex, its run table and its lock table. The index's emailHmac and
-  // railsUserId are unmapped identity columns, so the pass refuses until an
-  // erasure policy lands (erasure-cb-pass.test.ts proves the refusal natively).
+  // railsUserId are mapped by the index erasure policy (erasure-cb-legacy-index.ts); the same
+  // columns on any other table still refuse (erasure-cb-pass.test.ts proves both natively).
   assert.equal(result.tables, 14);
   assert.ok(result.files >= 10);
 });
