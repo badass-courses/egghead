@@ -60,19 +60,19 @@ beforeEach(() => {
 });
 
 describe("getPrompt", () => {
-  it("returns nothing to a signed-out caller without reading the row", async () => {
-    signOut();
+  it("returns nothing to a signed-out caller or a learner without reading the row", async () => {
     mocks.findFirst.mockResolvedValue(mine);
+    signOut();
+    expect(await getPrompt("p_mine")).toBeNull();
+    signIn("learner", "user");
     expect(await getPrompt("p_mine")).toBeNull();
     expect(mocks.findFirst).not.toHaveBeenCalled();
   });
 
-  it("gives a contributor their own prompt and hides someone else's", async () => {
+  it("gives a contributor any prompt, including another contributor's", async () => {
     signIn("contributor-a", "contributor");
-    mocks.findFirst.mockResolvedValue(mine);
-    expect((await getPrompt("p_mine"))?.id).toBe("p_mine");
     mocks.findFirst.mockResolvedValue(theirs);
-    expect(await getPrompt("p_theirs")).toBeNull();
+    expect((await getPrompt("p_theirs"))?.id).toBe("p_theirs");
   });
 
   it("gives an admin anyone's prompt", async () => {
@@ -83,15 +83,17 @@ describe("getPrompt", () => {
 });
 
 describe("getPrompts", () => {
-  it("returns an empty list to a signed-out caller without querying", async () => {
+  it("returns an empty list to a signed-out caller or a learner without querying", async () => {
     signOut();
+    expect(await getPrompts()).toEqual([]);
+    signIn("learner", "user");
     expect(await getPrompts()).toEqual([]);
     expect(mocks.findMany).not.toHaveBeenCalled();
   });
 
-  it("lists only a contributor's own prompts", async () => {
+  it("lists every prompt for a contributor, including another contributor's", async () => {
     signIn("contributor-a", "contributor");
-    expect((await getPrompts()).map((p) => p.id)).toEqual(["p_mine"]);
+    expect((await getPrompts()).map((p) => p.id)).toEqual(["p_mine", "p_theirs"]);
   });
 
   it("lists every prompt for an admin", async () => {

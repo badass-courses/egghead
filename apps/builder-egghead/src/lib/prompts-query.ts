@@ -18,10 +18,20 @@ import { z } from 'zod'
  * because pages and routes call them directly.
  */
 
-/** Prompts the signed-in user may read; empty when signed out. */
-export async function getPrompts(): Promise<Prompt[]> {
+/**
+ * Reads match the prompt pages' gate: a signed-in user who can author content
+ * (contributor or admin) sees every prompt. Prompts are shared templates.
+ * Type-level read Content is no gate here: every user has a conditional read
+ * rule, so it passes for any signed-in learner.
+ */
+async function canReadPrompts() {
 	const { session, ability } = await getServerAuthSession()
-	if (!session?.user || ability.cannot('read', 'Content')) {
+	return Boolean(session?.user) && ability.can('create', 'Content')
+}
+
+/** Every prompt for content authors; empty for anyone else. */
+export async function getPrompts(): Promise<Prompt[]> {
+	if (!(await canReadPrompts())) {
 		return []
 	}
 
@@ -35,9 +45,7 @@ export async function getPrompts(): Promise<Prompt[]> {
 		return []
 	}
 
-	return promptsParsed.data.filter((prompt) =>
-		ability.can('read', subject('Content', prompt)),
-	)
+	return promptsParsed.data
 }
 
 export async function createPrompt(input: NewPrompt) {
@@ -104,19 +112,13 @@ export async function updatePrompt(input: Prompt) {
 	})
 }
 
-/** The prompt, if the signed-in user may read it; null otherwise. */
+/** The prompt for content authors; null for anyone else. */
 export async function getPrompt(slugOrId: string): Promise<Prompt | null> {
-	const { session, ability } = await getServerAuthSession()
-	if (!session?.user) {
+	if (!(await canReadPrompts())) {
 		return null
 	}
 
-	const prompt = await findPrompt(slugOrId)
-	if (!prompt || ability.cannot('read', subject('Content', prompt))) {
-		return null
-	}
-
-	return prompt
+	return findPrompt(slugOrId)
 }
 
 /** Unchecked lookup; callers above check the session first. */
