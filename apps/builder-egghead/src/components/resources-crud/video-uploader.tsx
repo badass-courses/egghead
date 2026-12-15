@@ -78,10 +78,15 @@ export function VideoUploader({
 							console.error('Upload error:', error)
 							setIsUploading(false)
 
-							// Check for the specific token error
-							if (error.message?.includes('Invalid token')) {
+							// A missing or malformed server token (the route's own refusal, or
+							// uploadthing's "Invalid token" / "Missing token").
+							if (
+								/Invalid token|Missing token|not configured/.test(
+									error.message ?? '',
+								)
+							) {
 								setUploadError(
-									'UploadThing configuration error: Missing API credentials. Please add UPLOADTHING_SECRET and UPLOADTHING_APP_ID to your environment variables.',
+									'UploadThing configuration error: the server is missing a valid UPLOADTHING_TOKEN.',
 								)
 							} else {
 								setUploadError(error.message || 'Unknown upload error occurred')
