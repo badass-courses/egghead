@@ -1,0 +1,183 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { getAbility } from "../../src/ability";
+
+const mocks = vi.hoisted(() => ({
+  session: vi.fn(),
+  getPost: vi.fn(),
+  findVideo: vi.fn(),
+  updateFields: vi.fn(),
+  getVideoResource: vi.fn(),
+  updateEggheadLesson: vi.fn(),
+  updateEggheadPlaylist: vi.fn(),
+}));
+vi.mock("server-only", () => ({}));
+vi.mock("next/cache", () => ({ revalidatePath: vi.fn(), revalidateTag: vi.fn() }));
+vi.mock("@/server/auth", () => ({ getServerAuthSession: mocks.session }));
+vi.mock("@/server/require-editor", () => ({ requireCanManageResource: vi.fn() }));
+vi.mock("@/inngest/inngest.server", () => ({ inngest: { send: vi.fn() } }));
+vi.mock("@/db/eggheadPostgres", () => ({ eggheadPgQuery: vi.fn() }));
+vi.mock("@/db", () => ({
+  db: { query: { contentResource: { findFirst: mocks.findVideo } } },
+  courseBuilderAdapter: {
+    updateContentResourceFields: mocks.updateFields,
+    getVideoResource: mocks.getVideoResource,
+  },
+}));
+vi.mock("@/lib/egghead", () => ({
+  getEggheadUserProfile: vi.fn(),
+  syncEggheadResourceInstructor: vi.fn(),
+  writeLegacyTaggingsToEgghead: vi.fn(),
+  clearLessonPublishedAt: vi.fn(),
+  clearPlaylistPublishedAt: vi.fn(),
+  createEggheadLessonVersion: vi.fn(),
+  determineEggheadAccess: vi.fn(async (access: string) => access === "pro"),
+  determineEggheadLessonState: vi.fn(async () => "approved"),
+  determineEggheadVisibilityState: vi.fn(async () => "indexed"),
+  setLessonPublishedAt: vi.fn(),
+  setPlaylistPublishedAt: vi.fn(),
+  updateEggheadLesson: mocks.updateEggheadLesson,
+  updateEggheadPlaylist: mocks.updateEggheadPlaylist,
+}));
+vi.mock("@/lib/posts-new-query", () => ({ writeNewPostToDatabase: vi.fn() }));
+vi.mock("@/lib/posts-version-query", () => ({ createNewPostVersion: vi.fn() }));
+vi.mock("@/lib/typesense/post", () => ({ upsertPostToTypeSense: vi.fn() }));
+vi.mock("@coursebuilder/video-processing/mux", () => ({ getMuxAsset: vi.fn(async () => null) }));
+vi.mock("@/lib/posts/read", () => ({ getPost: mocks.getPost }));
+import { PostUpdateSchema, type PostUpdate } from "../../src/lib/posts";
+import { updatePost } from "../../src/lib/posts/write";
+
+const role = (name: string) => ({
+  id: name,
+  name,
+  description: null,
+  active: true,
+  createdAt: null,
+  updatedAt: null,
+  deletedAt: null,
+});
+const signIn = (id: string, roleName: string) => {
+  const user = { id, roles: [role(roleName)] };
+  mocks.session.mockResolvedValue({ session: { user }, ability: getAbility({ user }) });
+};
+
+const STORED_LESSON_ID = 123;
+const FOREIGN_LESSON_ID = 999;
+const FOREIGN_PLAYLIST_ID = 555;
+
+const ownPost = {
+  id: "post_1",
+  type: "post",
+  createdById: "owner",
+  createdAt: new Date("2026-01-01"),
+  updatedAt: new Date("2026-01-01"),
+  deletedAt: null,
+  currentVersionId: null,
+  fields: {
+    title: "My lesson",
+    slug: "my-lesson~abc",
+    body: "old body",
+    state: "published",
+    visibility: "public",
+    access: "pro",
+    postType: "lesson",
+    eggheadLessonId: STORED_LESSON_ID,
+  },
+  resources: [
+    {
+      resourceId: "video_own",
+      resourceOfId: "post_1",
+      position: 0,
+      resource: { id: "video_own", type: "videoResource", fields: {} },
+    },
+  ],
+};
+
+const videoRow = (id: string, createdById: string) => ({
+  id,
+  type: "videoResource",
+  createdById,
+  createdAt: new Date("2026-01-01"),
+  updatedAt: new Date("2026-01-01"),
+  deletedAt: null,
+  fields: { state: "ready" },
+});
+
+// The form posts whatever it holds; a hostile client adds more. Build the
+// raw body, then hand it to the action the way the network would.
+const saveFromClient = (body: Record<string, unknown>) =>
+  Promise.resolve(Reflect.apply(updatePost, undefined, [body, "save"]));
+
+const edit = (fields: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
+  id: "post_1",
+  fields: { title: "My lesson", body: "new body", ...fields },
+  ...extra,
+});
+
+const storedFields = () => mocks.updateFields.mock.lastCall?.[0]?.fields;
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  mocks.getPost.mockResolvedValue(ownPost);
+  mocks.updateFields.mockResolvedValue(ownPost);
+  mocks.getVideoResource.mockResolvedValue({ muxPlaybackId: "playback" });
+  mocks.findVideo.mockResolvedValue(undefined);
+  signIn("owner", "contributor");
+});
+
+describe("updatePost keeps server-owned fields from the stored row (sec-20261214-041)", () => {
+  it("ignores a planted eggheadLessonId: stored id kept, no egghead write targets the foreign lesson", async () => {
+    await saveFromClient(edit({ eggheadLessonId: FOREIGN_LESSON_ID }));
+
+    expect(storedFields()?.eggheadLessonId).toBe(STORED_LESSON_ID);
+    expect(mocks.updateEggheadLesson).toHaveBeenCalledWith(
+      expect.objectContaining({ eggheadLessonId: STORED_LESSON_ID }),
+    );
+    for (const [arg] of mocks.updateEggheadLesson.mock.calls) {
+      expect(arg.eggheadLessonId).not.toBe(FOREIGN_LESSON_ID);
+    }
+  });
+
+  it("ignores a planted eggheadPlaylistId", async () => {
+    await saveFromClient(edit({ eggheadPlaylistId: FOREIGN_PLAYLIST_ID }));
+
+    expect(storedFields()?.eggheadPlaylistId).toBeUndefined();
+    expect(mocks.updateEggheadPlaylist).not.toHaveBeenCalled();
+  });
+
+  it("ignores a foreign videoResourceId and keeps the attached video for the HLS url", async () => {
+    mocks.findVideo.mockResolvedValue(videoRow("video_foreign", "someone-else"));
+
+    await saveFromClient(edit({}, { videoResourceId: "video_foreign" }));
+
+    expect(mocks.getVideoResource).toHaveBeenCalledWith("video_own");
+    expect(mocks.getVideoResource).not.toHaveBeenCalledWith("video_foreign");
+  });
+
+  it("accepts an unattached video the caller owns", async () => {
+    mocks.findVideo.mockResolvedValue(videoRow("video_mine", "owner"));
+
+    await saveFromClient(edit({}, { videoResourceId: "video_mine" }));
+
+    expect(mocks.getVideoResource).toHaveBeenCalledWith("video_mine");
+  });
+
+  it("still saves the legitimate edits, and omitted fields keep their stored values", async () => {
+    const formEdit: PostUpdate = PostUpdateSchema.parse(
+      edit({ title: "Renamed lesson", description: "new description", github: "https://github.com/x/y", access: "free" }),
+    );
+    await saveFromClient({ ...formEdit, fields: { ...formEdit.fields, state: undefined } });
+
+    expect(storedFields()).toEqual(
+      expect.objectContaining({
+        title: "Renamed lesson",
+        body: "new body",
+        description: "new description",
+        github: "https://github.com/x/y",
+        access: "free",
+        state: "published",
+        eggheadLessonId: STORED_LESSON_ID,
+      }),
+    );
+  });
+});

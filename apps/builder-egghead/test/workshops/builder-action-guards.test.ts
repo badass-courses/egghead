@@ -22,10 +22,10 @@ const PUBLIC_ACTIONS = new Set([
 	// Latent: reached only through barrel modules (lib/posts) that a client file
 	// imports for constants and types; no client code calls them. They also run
 	// for device-token API routes and Inngest, which have no session, so the fix
-	// is moving them into server-only modules (follow-up; lib/egghead is done).
+	// is moving them into server-only modules (follow-up; lib/egghead and the
+	// post writers in lib/posts/write-internal are done).
 	'lib/posts/read.ts#getAllPostIds',
 	'lib/posts/read.ts#getPost',
-	'lib/posts/write.ts#writePostUpdateToDatabase',
 ])
 
 const files: string[] = []

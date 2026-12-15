@@ -1,14 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { courseBuilderAdapter } from "@/db";
 import { getEggheadUserProfile } from "@/lib/egghead";
-import { NewPostSchema, PostActionSchema, PostUpdateSchema } from "@/lib/posts";
+import { NewPostSchema, PostActionSchema } from "@/lib/posts";
+import { ClientPostUpdateSchema, trustedPostUpdate } from "@/lib/posts/client-update";
 import { writeNewPostToDatabase } from "@/lib/posts-new-query";
+import { getAllPostsForUser, getPost } from "@/lib/posts-query";
 import {
   deletePostFromDatabase,
-  getAllPostsForUser,
-  getPost,
   writePostUpdateToDatabase,
-} from "@/lib/posts-query";
+} from "@/lib/posts/write-internal";
 import { getUserAbilityForRequest } from "@/server/ability-for-request";
 import { subject } from "@casl/ability";
 
@@ -107,7 +107,9 @@ export async function PUT(request: NextRequest) {
 
   const action = actionInput.data;
 
-  const validatedData = PostUpdateSchema.safeParse(body);
+  // Same client allowlist as updatePost: server-owned fields and an unvetted
+  // videoResourceId never reach the writer (sec-20261214-041).
+  const validatedData = ClientPostUpdateSchema.safeParse(body);
 
   if (!validatedData.success) {
     return NextResponse.json({ error: validatedData.error }, { status: 400, headers: corsHeaders });
@@ -126,7 +128,7 @@ export async function PUT(request: NextRequest) {
   try {
     const updatedPost = await writePostUpdateToDatabase({
       currentPost: originalPost,
-      postUpdate: validatedData.data,
+      postUpdate: await trustedPostUpdate(originalPost, validatedData.data, ability),
       action,
       updatedById: user.id,
     });
