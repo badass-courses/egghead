@@ -51,9 +51,11 @@ export const muxCaptions = inngest.createFunction(
 	{
 		id: MUX_CAPTIONS_FUNCTION_ID,
 		name: 'Add signed captions to Mux asset',
-		// One run per video at a time: our temporary prefix counts as ours, so
-		// two overlapping runs could delete each other's new track.
-		concurrency: { key: 'event.data.videoResourceId', limit: 1 },
+		// One run per video: a new srt-ready cancels the run in progress, so the
+		// newest SRT wins. (A concurrency limit wouldn't do: it doesn't count
+		// runs that are sleeping.) A cancelled run's temporary track carries our
+		// prefix, so the new run deletes it as ours once its own track is ready.
+		singleton: { key: 'event.data.videoResourceId', mode: 'cancel' },
 	},
 	{ event: VIDEO_SRT_READY_EVENT },
 	async ({ event, step, runId }) => {

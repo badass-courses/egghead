@@ -602,10 +602,39 @@ describe("builder caption step: add the signed track, wait for ready, then delet
     expect(mux.calls.some((c) => c.startsWith("POST") || c.startsWith("DELETE"))).toBe(false);
   });
 
-  it("runs one at a time per video, so overlapping runs can't delete each other's temporary track", () => {
+  it("one run per video: a newer srt-ready cancels the run in progress", () => {
     const config = isRecord(captions.muxCaptions) ? captions.muxCaptions.config : undefined;
-    expect(config).toMatchObject({ concurrency: { key: "event.data.videoResourceId", limit: 1 } });
+    expect(config).toMatchObject({ singleton: { key: "event.data.videoResourceId", mode: "cancel" } });
+    // A concurrency limit doesn't count sleeping runs, so it can't stand in.
+    expect(isRecord(config) && "concurrency" in config).toBe(false);
   });
+
+  for (const status of ["preparing", "ready", "errored"]) {
+    it(`a cancelled run's ${status} temporary track is deleted, only after this run's own track is ready`, async () => {
+      const mux = fakeMux({
+        newTrackStatuses: ["preparing", "ready"],
+        tracks: [
+          { id: "video_track", type: "video" },
+          { id: "old_captions", type: "text", status: "ready", name: "English", text_type: "subtitles", language_code: "en-US" },
+          { id: "cancelled_run", type: "text", status, name: "English (updating CANCELLEDRUN)", text_type: "subtitles", language_code: "en-US" },
+        ],
+      });
+      vi.stubGlobal("fetch", mux.fetchFake);
+      const { result } = await runCaptions();
+      expect(result).toEqual({ status: "replaced", trackId: "new_1" });
+      const deleted = mux.calls.indexOf("DELETE /video/v1/assets/asset_1/tracks/cancelled_run");
+      const lookups = mux.calls
+        .map((c, i) => [c, i] as const)
+        .filter(([c]) => c === "GET /video/v1/assets/asset_1")
+        .map(([, i]) => i);
+      // Deleted after the lookup that saw the new track ready (the last one), never before.
+      expect(deleted).toBeGreaterThan(lookups.at(-1) ?? Number.POSITIVE_INFINITY);
+      expect(mux.tracks().map((t) => [t.id, t.name])).toEqual([
+        ["video_track", undefined],
+        ["new_1", "English"],
+      ]);
+    });
+  }
 
   it("step ids stay unique, as Inngest requires", async () => {
     const mux = fakeMux({ assetStatuses: ["preparing", "preparing", "ready"], newTrackStatuses: ["preparing", "ready"] });
