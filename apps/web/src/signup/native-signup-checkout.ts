@@ -207,6 +207,11 @@ export async function openSignupSession(
       return refused("needs-support");
     }
     if (session.status === "complete") return refused("already-paid");
+    // Sol r4 pay p4: an open session without a URL is closed before replacing.
+    if (session.status === "open" && !session.url) {
+      if ((await ports.expire(session.id)) === "complete") return refused("already-paid");
+      return { kind: "replace" };
+    }
     if (session.status !== "open" || !session.url) return { kind: "replace" };
     if (
       session.metadataPriceId !== order.priceId ||

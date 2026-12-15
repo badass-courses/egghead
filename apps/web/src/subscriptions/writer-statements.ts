@@ -81,6 +81,8 @@ const membershipStatements = new Set([
   "insert into `egghead_User` (`id`, `name`, `role`, `email`, `fields`, `emailVerified`, `image`, `createdAt`) values (?, default, default, ?, ?, default, default, ?)",
   "select `egghead_MerchantPrice`.`merchantAccountId` from `egghead_MerchantPrice` inner join `egghead_MerchantProduct` on `egghead_MerchantProduct`.`id` = `egghead_MerchantPrice`.`merchantProductId` where (`egghead_MerchantPrice`.`identifier` = ? and `egghead_MerchantPrice`.`priceId` = ? and `egghead_MerchantProduct`.`productId` = ? and `egghead_MerchantProduct`.`identifier` = ?) limit ?",
   "select `id`, `email` from `egghead_User` where `egghead_User`.`email` = ? limit ? for update",
+  // Sol r4 pay p6: a duplicate delivery locks its own user by id.
+  "select `id`, `email` from `egghead_User` where `egghead_User`.`id` = ? limit ? for update",
   "select `identityHmac`, `state`, `userId`, `sessionId` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`intentId` = ? for update",
   "select `id` from `egghead_User` where `egghead_User`.`email` = ? limit ?",
   "select `userId` from `egghead_MerchantCustomer` where `egghead_MerchantCustomer`.`identifier` = ? for update",

@@ -203,7 +203,9 @@ export type ClaimedSignupCheckout = {
  * lock. Null for an unknown, used, expired or forged link and for an intent
  * that is no longer open (fulfilled, parked, emailless). Then, in the same
  * transaction:
- * - an unexpired recorded session is reused (no new attempt);
+ * - a recorded session is reused (no new attempt), whatever its recorded
+ *   expiry: the click asks Stripe, so a session paid just before it expired
+ *   is already paid, never a second checkout (Sol r4 pay p3);
  * - an attempt already `opening` is recovered (no new attempt);
  * - otherwise the intent moves to `opening` with attempt + 1, which keys
  *   Stripe idempotency, and this click alone may create a session.
@@ -257,12 +259,7 @@ export async function claimSignupCheckoutLink(
         emailNormalized: intent.email,
         expiresAt: intent.expiresAt,
       };
-      if (
-        intent.state === "session_open" &&
-        intent.sessionId !== null &&
-        intent.sessionExpiresAt !== null &&
-        intent.sessionExpiresAt.getTime() > now.getTime()
-      )
+      if (intent.state === "session_open" && intent.sessionId !== null)
         return {
           ...base,
           attempt: intent.attempt,
@@ -459,11 +456,11 @@ type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 const RETENTION_BATCH = 100;
 /** A run stops here and alerts rather than loop without end. */
 const RETENTION_MAX_BATCHES = 1000;
-/** Parked intents expire too: parking sets expiresAt to the park time plus
- * NATIVE_SIGNUP_PARKED_RETENTION_MS. Only fulfilled intents are kept.
+/** Every state ages out. Parked intents expire too: parking sets expiresAt to
+ * the park time plus NATIVE_SIGNUP_PARKED_RETENTION_MS. Fulfilled intents go
+ * seven days after their expiry, well past Stripe's three-day redelivery
+ * window; their email is already null (Sol r3 data d1).
  */
-// Sol r3 data d1: fulfilled intents go too, seven days after their expiry
-// (well past Stripe's three-day redelivery window). Their email is already null.
 const RETAINED_STATES = [...OPEN_STATES, "parked", "fulfilled"] as const;
 
 /** Unlifted suppression rows for these identities: a subquery, so a write
@@ -480,8 +477,9 @@ const unliftedSuppression = (tx: Transaction, identities: readonly string[]) =>
 const ids = (rows: readonly { identityHmac: string }[]) => rows.map((row) => row.identityHmac);
 
 /** One batch, in its own short transaction:
- * - an unfulfilled intent (open or parked) loses its email at expiry;
- * - it is deleted NATIVE_SIGNUP_RETENTION_GRACE_MS after expiry;
+ * - an intent (open or parked) loses its email at expiry; a fulfilled one
+ *   has none left;
+ * - any of them is deleted NATIVE_SIGNUP_RETENTION_GRACE_MS after expiry;
  * - any intent whose identity now has an unlifted suppression row is deleted
  *   at once, whatever its state. The CB erasure pass only reaches subjects with
  *   a CB user, so this closes the guest-who-never-paid gap.

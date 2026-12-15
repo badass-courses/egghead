@@ -685,6 +685,24 @@ it('native signup expire (Sol r2 pay): only an open unpaid signup session of thi
 		{ idempotencyKey: 'egghead-signup-expire:cs_live_guest' }
 	)
 })
+it('native signup expire (Sol r4 pay p2): a payment that lands before the expire reports complete, not an error', async () => {
+	const f = signupFixture()
+	const request = { action: 'signup-expire', signupIntentId: intentId, sessionId: 'cs_live_guest' }
+	const open = { ...f.signupSession, payment_status: 'unpaid', payment_intent: null, subscription: null }
+	// Open and unpaid when read; paid by the time Stripe takes the expire.
+	f.lookup.mockResolvedValueOnce(open)
+	f.close.mockRejectedValueOnce(new Error('This Checkout Session is no longer open'))
+	f.lookup.mockResolvedValueOnce({ ...open, status: 'complete', payment_status: 'paid' })
+	const paid = await f.send(request, signupLive)
+	expect(paid.status).toBe(200)
+	expect(await paid.json()).toEqual({ status: 'complete' })
+	// Still open after a failed expire: the error stands.
+	f.lookup.mockResolvedValueOnce(open)
+	f.close.mockRejectedValueOnce(new Error('Stripe is unavailable'))
+	f.lookup.mockResolvedValueOnce(open)
+	expect((await f.send(request, signupLive)).status).toBe(503)
+	expect(f.lookup).toHaveBeenCalledTimes(4)
+})
 it('native signup checkout: a new guest customer and one seat, and the same intent and attempt get the same session', async () => {
 	const f = signupFixture()
 	for (let i = 0; i < 2; i++) {

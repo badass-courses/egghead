@@ -94,11 +94,26 @@ export async function runSignupExpire(stripe: Client, input: SignupExpire) {
 		session.subscription
 	)
 		refuse()
-	const closed = await stripe.checkout.sessions.expire(
-		session.id,
-		{},
-		{ idempotencyKey: `egghead-signup-expire:${session.id}` }
-	)
-	if (closed.id !== session.id || closed.status !== 'expired' || !closed.livemode) refuse()
+	const closed = await stripe.checkout.sessions
+		.expire(session.id, {}, { idempotencyKey: `egghead-signup-expire:${session.id}` })
+		.catch((error: unknown) => settledAfterExpireError(stripe, session.id, error))
+	if (closed.id !== session.id || !closed.livemode) refuse()
+	if (closed.status === 'complete') return { status: closed.status }
+	if (closed.status !== 'expired') refuse()
 	return { status: closed.status }
+}
+
+/** Sol r4 pay p2: the buyer may pay between the retrieve and the expire, and
+ * Stripe then refuses the expire. Read the session again: a finished session
+ * reports its status, so web shows already paid; anything else stays an error.
+ */
+async function settledAfterExpireError(stripe: Client, sessionId: string, error: unknown) {
+	const session = await stripe.checkout.sessions.retrieve(sessionId)
+	if (
+		session.id === sessionId &&
+		session.livemode &&
+		(session.status === 'complete' || session.status === 'expired')
+	)
+		return session
+	throw error
 }

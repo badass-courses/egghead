@@ -358,10 +358,14 @@ export async function fulfillNativeSignupCheckout(
       if (duplicate && (locked.sessionId !== signed.id || !locked.userId))
         throw new SignupPark("signup-park-overlap", "already_fulfilled");
 
+      // Sol r4 pay p6: a duplicate locks its own user by id, so a redelivery
+      // after that user changed their email is still the same delivery.
       const [existing] = await tx
         .select({ id: users.id, email: users.email })
         .from(users)
-        .where(eq(users.email, guest.email))
+        .where(
+          duplicate && locked.userId ? eq(users.id, locked.userId) : eq(users.email, guest.email),
+        )
         .limit(1)
         .for("update");
       let userId: string;

@@ -899,3 +899,44 @@ void test("r3 p3: after a Stripe Price rotation the old session is closed and th
     ["cs_test_1"],
   );
 });
+
+void test("r4 p4: an open session without a URL is closed before it is replaced", async () => {
+  const world = stripeWorld({
+    attempt: 2,
+    state: "session_open",
+    order: MONTHLY,
+    sessionId: "cs_test_nourl",
+  });
+  world.add({ id: "cs_test_nourl", url: null });
+  assert.equal(
+    outcome(await openSignupSession(world.claim(), MONTHLY, world.ports())),
+    "opened:cs_test_1",
+  );
+  assert.deepEqual(world.log, [
+    "expire:cs_test_nourl",
+    "begin:3",
+    "create:3:egghead-pro-monthly",
+    "record:cs_test_1",
+  ]);
+  assert.deepEqual(
+    world.payable().map((session) => session.id),
+    ["cs_test_1"],
+  );
+  // Paid while closing: already paid, no new attempt.
+  const paid = stripeWorld({
+    attempt: 2,
+    state: "session_open",
+    order: MONTHLY,
+    sessionId: "cs_test_nourl",
+  });
+  paid.add({ id: "cs_test_nourl", url: null });
+  const paysNow = (id: string) => {
+    const session = paid.sessions.get(id);
+    if (session) paid.sessions.set(id, { ...session, status: "complete" });
+  };
+  assert.equal(
+    outcome(await openSignupSession(paid.claim(), MONTHLY, paid.ports({ beforeExpire: paysNow }))),
+    "refused:already-paid",
+  );
+  assert.equal(paid.intent.attempt, 2);
+});

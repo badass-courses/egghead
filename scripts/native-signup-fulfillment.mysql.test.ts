@@ -965,3 +965,113 @@ void test("r3 (unverified): the worker path with Rails unreachable: fulfils on C
   }
   assert.deepEqual(calls, []);
 });
+
+void test("r4 p6: a redelivery after the buyer changed their email is still the same delivery", async () => {
+  const buyer = await guest("r4-email-change");
+  const first = await deliver(buyer, expanded(buyer), { realAlarm: true });
+  assert.deepEqual(first.held, []);
+  const [user] = await usersFor(buyer.email);
+  const userId = String(user?.["id"]);
+  await pool.query("UPDATE egghead_User SET email = ? WHERE id = ?", [
+    `changed-${buyer.email}`,
+    userId,
+  ]);
+  const again = await alertsDuring(() => deliver(buyer, expanded(buyer), { realAlarm: true }));
+  assert.deepEqual(again.result.held, []);
+  assert.ok("subscriptionId" in again.result.outcome);
+  assert.deepEqual(alertCodes(again.lines), []);
+  assert.equal(await hasCheckoutReceipt("access-alarm", buyer.sessionId), false);
+  assert.equal((await usersFor(buyer.email)).length, 0);
+  assert.equal((await subscriptionsFor(userId)).length, 1);
+  assert.equal((await state(buyer))?.["state"], "fulfilled");
+  // Directly too: the same rows, on the same user.
+  assert.equal((await fulfil(buyer)).userId, userId);
+});
+
+void test("r4 (unverified): every Rails route parks the paid guest with no user, customer or seat", async () => {
+  const one = parseRailsUserId(railsId());
+  const two = parseRailsUserId(railsId());
+  assert.ok(one && two);
+  const base = deps();
+  const routes: readonly [string, Partial<SignupRouteReaders>][] = [
+    ["suppressed", { isSuppressed: async () => true }],
+    [
+      "index_unavailable",
+      { legacyIndex: { ...base.routeReaders.legacyIndex, newestCompletedRun: async () => null } },
+    ],
+    [
+      "ambiguous_index",
+      {
+        legacyIndex: {
+          ...base.routeReaders.legacyIndex,
+          lookup: async () => [
+            { railsUserId: one, hasLiveRailsSubscription: false },
+            { railsUserId: two, hasLiveRailsSubscription: false },
+          ],
+        },
+      },
+    ],
+    [
+      "live_rails_subscription",
+      {
+        legacyIndex: {
+          ...base.routeReaders.legacyIndex,
+          lookup: async () => [{ railsUserId: one, hasLiveRailsSubscription: true }],
+        },
+      },
+    ],
+    [
+      "rails_id_already_linked",
+      {
+        legacyIndex: {
+          ...base.routeReaders.legacyIndex,
+          lookup: async () => [{ railsUserId: one, hasLiveRailsSubscription: false }],
+        },
+        railsIdHeldByOtherCbUser: async () => true,
+      },
+    ],
+  ];
+  await mapInOrder(routes, async ([reason, readers]) => {
+    const buyer = await guest(`r4-route-${reason}`);
+    const { result: routed, lines } = await alertsDuring(() =>
+      fulfilment
+        .fulfillNativeSignupCheckout(signed(buyer), snapshot(buyer), expanded(buyer), {
+          ...base,
+          routeReaders: { ...base.routeReaders, ...readers },
+        })
+        .then(
+          () => "fulfilled",
+          (error: unknown) =>
+            error instanceof SubscriptionDataError ? error.code : "unexpected error",
+        ),
+    );
+    assert.equal(routed, "signup-park-rails", reason);
+    // The park's own alert names the route reason (and nothing about the buyer).
+    assert.ok(
+      lines.some(
+        (line) => line.includes("alert=signup-parked") && line.includes(`"reason":"${reason}"`),
+      ),
+      reason,
+    );
+    assert.equal((await state(buyer))?.["state"], "parked", reason);
+    assert.equal((await usersFor(buyer.email)).length, 0, reason);
+    assert.equal(
+      (
+        await rows("SELECT id FROM egghead_MerchantCustomer WHERE identifier = ?", [
+          buyer.customerId,
+        ])
+      ).length,
+      0,
+      reason,
+    );
+    assert.equal(
+      (
+        await rows("SELECT id FROM egghead_MerchantSubscription WHERE identifier = ?", [
+          buyer.subscriptionId,
+        ])
+      ).length,
+      0,
+      reason,
+    );
+  });
+});

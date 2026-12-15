@@ -15,9 +15,10 @@
 -- expiresAt to 30 days after the park, so a parked intent's email goes then.
 -- Fulfilment reads the email from Stripe.
 -- RETENTION: the scheduled native-signup-retention function (daily, on
--- egghead-web) runs the reviewed statements in batches until done: unfulfilled
--- rows (started, opening, session_open, parked) lose the email at expiresAt and
--- are deleted 7 days later; a row whose identity has an unlifted suppression
+-- egghead-web) runs the reviewed statements in batches until done: rows lose
+-- the email at expiresAt (fulfilled rows have none left) and every state
+-- (started, opening, session_open, parked, fulfilled) is deleted 7 days
+-- later; a row whose identity has an unlifted suppression
 -- row is deleted at once. Never inside a buyer's start or fulfilment.
 -- ERASURE: the CB erasure pass deletes a subject's rows by identityHmac (the
 -- suppression HMAC it already holds) and by userId; an erased email found in

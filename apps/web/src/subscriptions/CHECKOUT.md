@@ -358,7 +358,24 @@ A checkout link reuses an open session only if it was created with the same
 plan and the same Stripe Price. After a price change, the next click closes
 the old session and opens one at the current Price. If the buyer pays while
 that close is in flight, the click reports already paid, never a second
-session.
+session. A click always asks Stripe about a recorded
+session, even after its recorded expiry, so one paid just before it expired is
+already paid.
+
+Rotate the Pro prices only with native signup off (unset
+`EGGHEAD_NATIVE_SIGNUP_ENABLED` on web, then builder) and no intent mid-open.
+An attempt interrupted mid-open replays its create under the same idempotency
+key with its pinned Price, which builder refuses once that Price is gone, and
+Stripe would refuse a different Price under that key anyway (Piston, Sol r4
+pay p1). Before rotating, this must return 0:
+
+```sql
+SELECT COUNT(*) FROM egghead_NativeSignupIntent WHERE state = 'opening';
+```
+
+An attempt sits in `opening` only for the seconds between a click and its
+recorded session, so recheck after a minute if it isn't 0. Turn the flag back
+on after both projects carry the new price IDs.
 
 ### Pause and roll back
 

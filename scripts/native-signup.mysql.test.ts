@@ -592,11 +592,13 @@ void test("record (Sol r2 pay p1): compare-and-set on the attempt while opening;
   assert.equal(second?.attempt, 1);
   assert.equal(second?.intentId, first.intentId);
   assert.deepEqual(second?.step, { kind: "reuse", sessionId: "cs_test_first" });
+  // Sol r4 pay p3: past the recorded expiry the claim still reuses, so the
+  // click asks Stripe; the local timestamp alone never opens an attempt.
   const past = new Date(NOW.getTime() + 3 * DAY);
   const third = await claim(issued(await issue(id, past)), past);
-  assert.equal(third?.attempt, 2);
-  assert.deepEqual(third?.step, { kind: "open" });
-  assert.equal((await attemptOf(id))?.state, "opening");
+  assert.equal(third?.attempt, 1);
+  assert.deepEqual(third?.step, { kind: "reuse", sessionId: "cs_test_first" });
+  assert.equal((await attemptOf(id))?.state, "session_open");
 });
 
 void test("two fresh links while the first click is opening: the second recovers, never opens", async () => {
@@ -835,4 +837,34 @@ void test("a click that died before pinning is replaced at once: no grace window
   assert.equal(replaced.kind, "redirect");
   assert.equal(stripe.sessions.length, 1);
   assert.equal((await attemptOf(id))?.attempt, 2);
+});
+
+void test("r4 p3: past the recorded expiry, Stripe decides: a paid session is already paid, an expired one opens a new attempt", async () => {
+  const paidId = hmac(119);
+  const stripe = fakeStripe();
+  const first = await click(stripe, NOW)(issued(await issue(paidId)));
+  assert.equal(first.kind, "redirect");
+  // Paid just before it expired; the webhook is late. Locally, it has expired.
+  const past = new Date(NOW.getTime() + 3 * DAY);
+  const paidSession = stripe.sessions[0];
+  assert.ok(paidSession);
+  stripe.sessions[0] = { ...paidSession, status: "complete" };
+  assert.deepEqual(await click(stripe, past)(issued(await issue(paidId, past))), {
+    kind: "refused",
+    reason: "already-paid",
+  });
+  assert.equal(stripe.sessions.length, 1);
+  assert.equal((await attemptOf(paidId))?.attempt, 1);
+  // Really expired at Stripe: one new attempt and one new payable session.
+  const expiredId = hmac(120);
+  const other = fakeStripe();
+  await click(other, NOW)(issued(await issue(expiredId)));
+  const expiredSession = other.sessions[0];
+  assert.ok(expiredSession);
+  other.sessions[0] = { ...expiredSession, status: "expired" };
+  const reopened = await click(other, past)(issued(await issue(expiredId, past)));
+  assert.equal(reopened.kind, "redirect");
+  assert.equal(other.sessions.length, 2);
+  assert.equal((await attemptOf(expiredId))?.attempt, 2);
+  assert.equal(other.sessions.filter((session) => session.status === "open").length, 1);
 });
