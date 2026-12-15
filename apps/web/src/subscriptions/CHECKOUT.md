@@ -266,7 +266,8 @@ the address:
 Neither link carries the address, and the existing-site link is the public
 pricing page with only the plan. Opening a link shows one button; only the
 button press uses the link. The Stripe return page (`/signup/thanks`) never
-signs anyone in.
+signs anyone in or promises an email: it keeps the pilot's payment-without-access
+wording, says not to pay again, and shows the Support reference.
 
 An address whose paid intent is parked with Support gets no link: a plain
 "we received your payment, Support is setting up your access" note naming
@@ -312,13 +313,23 @@ ownership and the intent shared by the session, customer and subscription. It
 re-routes the address with the same reads as the start, all before creating
 anyone. Then, under the intent row lock, it:
 
-- creates the user, or links them to their one Rails id, or attaches an
-  existing CourseBuilder account that has no membership;
+- creates the user (with an explicit `createdAt`), or links them to their one
+  Rails id, or attaches an existing CourseBuilder account that has no
+  membership, including one created for that address mid-checkout;
 - creates the personal organization, the Stripe customer row and the same
   subscription rows as a signed-in buyer;
 - clears the address from the intent.
 
 The announcement then sends one welcome sign-in link.
+
+No Auth.js `Account` row is written: email sign-in never creates one, and
+`egghead_Account` has no `createdAt`. An Account and its creation time arrive
+with the separate nullable-column brief, when an OAuth link first creates one
+(Piston, Sol r2 pay p7).
+
+Before any park, fulfilment checks that the paid address started the intent
+Stripe's metadata names. A missing or mismatched intent holds the buyer
+(`checkout-buyer-unverified`) and changes no intent.
 
 A paid guest who cannot be fulfilled is parked. Nothing is created, the intent
 is marked `parked`, and the usual `access-alarm` receipt and
@@ -326,12 +337,12 @@ is marked `parked`, and the usual `access-alarm` receipt and
 hold codes are:
 
 - `signup-park-overlap`: this address already got a seat from another
-  session, or an account appeared mid-checkout. Usually a second tab. Refund
-  the duplicate payment.
+  session. Usually a second tab. Refund the duplicate payment.
 - `signup-park-rails`: Rails owns this buyer now (for example, a live Rails
   subscription appeared). Refund, or move the buyer by hand with approval.
-- `signup-park-existing-billing`: an existing account already has a
-  membership. Refund the new payment.
+- `signup-park-existing-billing`: an existing account, or one created for
+  this address mid-checkout, already has a membership. Refund the new
+  payment.
 
 Follow the hold steps above: Support verifies the person and payment, and
 Lockjaw issues an approved refund. Nothing refunds or emails the buyer

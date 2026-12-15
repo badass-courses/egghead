@@ -85,7 +85,10 @@ const membershipStatements = new Set([
   "select `id` from `egghead_User` where `egghead_User`.`email` = ? limit ?",
   "select `userId` from `egghead_MerchantCustomer` where `egghead_MerchantCustomer`.`identifier` = ? for update",
   "update `egghead_NativeSignupIntent` set `email` = ?, `state` = ?, `sessionId` = ?, `userId` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
-  "update `egghead_NativeSignupIntent` set `state` = ?, `expiresAt` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`state` <> ?)",
+  // Sol r2 pay p5: the intent's identity, read before any park, and the park
+  // itself bound to that identity.
+  "select `identityHmac` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`intentId` = ? limit ?",
+  "update `egghead_NativeSignupIntent` set `state` = ?, `expiresAt` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`state` <> ?)",
   // The continue-to-checkout click: burn the link once, then open or reuse a session.
   "delete from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` = ? and `egghead_VerificationToken`.`token` = ? and `egghead_VerificationToken`.`expires` > ?)",
   // Sol r2 pay: the attempt's pinned order (p2), the record by compare-and-set

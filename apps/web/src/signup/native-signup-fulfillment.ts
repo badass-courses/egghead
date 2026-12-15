@@ -124,7 +124,7 @@ function holdBuyer(): never {
 class SignupPark extends Error {
   constructor(
     readonly code: Extract<SubscriptionDataErrorCode, `signup-park-${string}`>,
-    readonly reason: RailsRouteReason | "already_fulfilled" | "billing" | "account_appeared",
+    readonly reason: RailsRouteReason | "already_fulfilled" | "billing",
   ) {
     super("Native signup parked");
     this.name = "SignupPark";
@@ -235,7 +235,7 @@ export function runtimeNativeFulfillmentDeps(): NativeFulfillmentDeps {
 
 async function recordPark(
   deps: NativeFulfillmentDeps,
-  intentId: string,
+  bound: { readonly intentId: string; readonly identityHmac: string },
   sessionId: string,
   park: SignupPark,
 ): Promise<never> {
@@ -250,7 +250,12 @@ async function recordPark(
       updatedAt: now,
     })
     .where(
-      and(eq(nativeSignupIntents.intentId, intentId), ne(nativeSignupIntents.state, "fulfilled")),
+      and(
+        eq(nativeSignupIntents.intentId, bound.intentId),
+        // Only the intent this buyer's address started (Sol r2 pay p5).
+        eq(nativeSignupIntents.identityHmac, bound.identityHmac),
+        ne(nativeSignupIntents.state, "fulfilled"),
+      ),
     );
   reportSubscriptionAlert("signup-parked", {
     reason: park.reason,
@@ -271,7 +276,10 @@ async function recordPark(
  *    checkout rows as a signed-in purchase, and mark the intent fulfilled.
  *
  * Anything else parks: an identity that already got a seat, a Rails route,
- * an existing member. A park writes no user, organization or seat.
+ * an existing member. A park writes no user, organization or seat. Nothing
+ * parks, or touches the intent at all, until the paid address is shown to be
+ * the one that started the intent Stripe's metadata names; otherwise the
+ * buyer is held for review with a receipt.
  */
 export async function fulfillNativeSignupCheckout(
   signed: CheckoutReferences,
@@ -283,6 +291,15 @@ export async function fulfillNativeSignupCheckout(
   const guest = verifyNativeSignupPurchase(signed, snapshot, expanded, deps.live, deps.env);
   const identityHmac = await deps.identityHmac(guest.email);
   const now = deps.now();
+  // Sol r2 pay p5: Stripe metadata names the intent, never the identity. The
+  // paid address must have started that intent before any park can write to
+  // it; a missing or mismatched intent holds the buyer and changes nothing.
+  const [bound] = await deps.db
+    .select({ identityHmac: nativeSignupIntents.identityHmac })
+    .from(nativeSignupIntents)
+    .where(eq(nativeSignupIntents.intentId, guest.intentId))
+    .limit(1);
+  if (!bound || bound.identityHmac !== identityHmac) holdBuyer();
   try {
     if (
       signed.livemode &&
@@ -344,9 +361,14 @@ export async function fulfillNativeSignupCheckout(
         if (await deps.existingUserHasMembership(existing.id))
           throw new SignupPark("signup-park-existing-billing", "billing");
         userId = existing.id;
+      } else if (existing) {
+        // Sol r2 pay p6: an account created for this address since the route
+        // read gets the same under-lock billing check as an existing account:
+        // attach the seat to it, or park. Never a second account.
+        if (await deps.existingUserHasMembership(existing.id))
+          throw new SignupPark("signup-park-existing-billing", "billing");
+        userId = existing.id;
       } else {
-        // Someone else created this address since the route read: never a second account.
-        if (existing) throw new SignupPark("signup-park-overlap", "account_appeared");
         userId = deps.newUserId();
         await tx.insert(users).values({
           id: userId,
@@ -415,7 +437,8 @@ export async function fulfillNativeSignupCheckout(
       return { ...rows, signup: "native" as const };
     });
   } catch (error) {
-    if (error instanceof SignupPark) return recordPark(deps, guest.intentId, signed.id, error);
+    if (error instanceof SignupPark)
+      return recordPark(deps, { intentId: guest.intentId, identityHmac }, signed.id, error);
     throw error;
   }
 }

@@ -351,6 +351,65 @@ void test("a membership that lands after the pre-check parks the buyer once the 
   assert.equal((await state(buyer))?.["state"], "parked");
 });
 
+void test("p5 (Sol r2 pay): a payment whose address did not start the named intent is held, and that intent is untouched", async () => {
+  const victim = await guest("p5-victim");
+  const payer = await guest("p5-payer");
+  // Stripe metadata names the victim's intent; the paid address is the payer's.
+  const crossed: Guest = { ...victim, email: payer.email };
+  const railsUserId = parseRailsUserId(railsId());
+  assert.ok(railsUserId);
+  const parking = [
+    deps({ hits: [{ railsUserId, hasLiveRailsSubscription: true }] }),
+    { ...deps(), billingOverlap: async () => true, live: false },
+    deps(),
+  ];
+  await mapInOrder(parking, (d) => rejectsWith(fulfil(crossed, d), "checkout-buyer-unverified"));
+  // An intent that does not exist at all is held the same way.
+  const ghost: Guest = { ...payer, intentId: randomUUID() };
+  await rejectsWith(fulfil(ghost), "checkout-buyer-unverified");
+  assert.equal((await state(victim))?.["state"], "session_open");
+  assert.equal((await state(payer))?.["state"], "session_open");
+  assert.equal((await usersFor(payer.email)).length, 0);
+  assert.equal((await usersFor(victim.email)).length, 0);
+});
+
+/** Deps whose route read ran before the account existed. */
+const staleRoute = (d: ReturnType<typeof deps>) => ({
+  ...d,
+  // The route read ran before the account existed.
+  routeReaders: { ...d.routeReaders, cbUserExists: async () => false },
+});
+
+void test("p6 (Sol r2 pay): an account that appears after the route read is attached, or parked if it has a membership", async () => {
+  const free = await guest("p6-free");
+  const freeId = `${RUN}-appeared-${sequence}`;
+  await pool.query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [freeId, free.email]);
+  const checked: string[] = [];
+  const attached = await fulfil(free, {
+    ...staleRoute(deps()),
+    existingUserHasMembership: async (userId: string) => {
+      checked.push(userId);
+      return false;
+    },
+  });
+  assert.equal(attached.userId, freeId);
+  assert.deepEqual(checked, [freeId]);
+  assert.equal((await usersFor(free.email)).length, 1);
+  assert.equal((await subscriptionsFor(freeId)).length, 1);
+  assert.equal((await state(free))?.["state"], "fulfilled");
+
+  const member = await guest("p6-member");
+  const memberId = `${RUN}-appeared-member-${sequence}`;
+  await pool.query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [memberId, member.email]);
+  await rejectsWith(
+    fulfil(member, staleRoute(deps({ hasMembership: true }))),
+    "signup-park-existing-billing",
+  );
+  assert.equal((await usersFor(member.email)).length, 1);
+  assert.equal((await subscriptionsFor(memberId)).length, 0);
+  assert.equal((await state(member))?.["state"], "parked");
+});
+
 void test("rollback mid-transaction: an offer failure after the user insert leaves nothing behind", async () => {
   const buyer = await guest("rollback");
   await rejectsWith(
