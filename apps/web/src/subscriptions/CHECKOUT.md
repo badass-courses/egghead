@@ -338,7 +338,11 @@ batches of 100 until none are left:
   find the case, then follows the same two rules.
 
 Starts and fulfilments never run it: a range sweep inside a buyer's
-transaction deadlocks with a fulfilment moving its own row.
+transaction deadlocks with a fulfilment moving its own row. The cost is lag:
+an address or row can outlive its retention point by up to a day, until the
+next run. That is accepted (Piston, Sol r1): a deadlock on the paid fulfilment
+path is worse than a day of retention lag. An erasure pass still removes a
+subject's rows at once.
 
 It skips, touching nothing, where membership writes are blocked or the intent
 table is absent. Watch for `native-signup-retention-incomplete` (a run stopped
