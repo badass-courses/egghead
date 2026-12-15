@@ -293,3 +293,100 @@ void test("routing reads run on the writer's guarded pool: every slice 1 stateme
       else process.env[name] = previous[name];
   }
 });
+
+const attemptRow = z.object({
+  state: z.string(),
+  attempt: z.number(),
+  sessionId: z.string().nullable(),
+  expiresAt: z.string(),
+});
+async function attemptOf(identityHmac: string) {
+  const [rows] = await db.query(
+    "SELECT state, attempt, sessionId, CAST(expiresAt AS CHAR) AS expiresAt FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
+    [identityHmac],
+  );
+  return z.array(attemptRow).parse(rows)[0] ?? null;
+}
+const claim = (linkToken: unknown, at = NOW) =>
+  store.claimSignupCheckoutLink(writer, { linkToken, now: at });
+
+void test("claim: burns the link once, opens attempt 1 and returns the email only server-side", async () => {
+  const id = hmac(101);
+  const link = issued(await issue(id));
+  const first = await claim(link);
+  assert.equal(first?.identityHmac, id);
+  assert.equal(first?.emailNormalized, "buyer-0065@example.invalid");
+  assert.equal(first?.attempt, 1);
+  assert.equal(first?.openSessionId, null);
+  assert.deepEqual(await tokens(id), []);
+  assert.equal((await attemptOf(id))?.state, "session_open");
+  assert.equal(await claim(link), null);
+  assert.equal((await attemptOf(id))?.attempt, 1);
+});
+
+void test("claim: a forged secret, a malformed token or an expired link burns nothing", async () => {
+  const id = hmac(102);
+  const link = issued(await issue(id));
+  const [intentId] = link.split(".");
+  assert.equal(await claim(`${intentId}.${"A".repeat(43)}`), null);
+  assert.equal(await claim("not-a-link"), null);
+  assert.equal(await claim(42), null);
+  assert.equal((await tokens(id)).length, 1);
+  assert.equal(await claim(link, new Date(NOW.getTime() + 2 * DAY)), null);
+  assert.equal((await tokens(id)).length, 1);
+  assert.equal((await attemptOf(id))?.state, "started");
+});
+
+void test("claim: a parked or fulfilled intent never opens a session", async () => {
+  const parked = hmac(103);
+  const fulfilled = hmac(104);
+  const parkedLink = issued(await issue(parked));
+  const fulfilledLink = issued(await issue(fulfilled));
+  await db.query("UPDATE egghead_NativeSignupIntent SET state = 'parked' WHERE identityHmac = ?", [
+    parked,
+  ]);
+  await db.query(
+    "UPDATE egghead_NativeSignupIntent SET state = 'fulfilled' WHERE identityHmac = ?",
+    [fulfilled],
+  );
+  assert.equal(await claim(parkedLink), null);
+  assert.equal(await claim(fulfilledLink), null);
+  assert.equal((await tokens(parked)).length, 1);
+});
+
+void test("record: keeps the session for its attempt, extends the intent, and the next claim sees it open", async () => {
+  const id = hmac(105);
+  const first = await claim(issued(await issue(id)));
+  assert.ok(first);
+  if (!first) return;
+  const sessionExpiresAt = new Date(NOW.getTime() + 2 * DAY);
+  await store.recordSignupCheckoutSession(writer, {
+    claimed: first,
+    sessionId: "cs_test_first",
+    sessionExpiresAt,
+    now: NOW,
+  });
+  assert.deepEqual(await attemptOf(id), {
+    state: "session_open",
+    attempt: 1,
+    sessionId: "cs_test_first",
+    expiresAt: "2026-12-17 12:00:00.000",
+  });
+  const later = new Date(NOW.getTime() + 60_000);
+  const second = await claim(issued(await issue(id, later)), later);
+  assert.equal(second?.attempt, 2);
+  assert.equal(second?.intentId, first.intentId);
+  assert.equal(second?.openSessionId, "cs_test_first");
+  // A late record from the superseded attempt changes nothing.
+  await store.recordSignupCheckoutSession(writer, {
+    claimed: first,
+    sessionId: "cs_test_stale",
+    sessionExpiresAt,
+    now: later,
+  });
+  assert.equal((await attemptOf(id))?.sessionId, "cs_test_first");
+  const past = new Date(NOW.getTime() + 3 * DAY);
+  const third = await claim(issued(await issue(id, past)), past);
+  assert.equal(third?.attempt, 3);
+  assert.equal(third?.openSessionId, null);
+});

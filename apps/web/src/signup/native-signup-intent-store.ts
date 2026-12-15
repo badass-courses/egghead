@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, eq, inArray, isNotNull, isNull, lt } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, isNull, lt } from "drizzle-orm";
 import { z } from "zod";
 import { erasureSuppression } from "../db/erasure-suppression";
 import { nativeSignupIntents } from "../db/native-signup-intents";
@@ -102,6 +102,131 @@ export async function issueSignupCheckoutLink(
     });
   } catch (error) {
     if (error instanceof NativeSignupStoreError) throw error;
+    throw new NativeSignupStoreError("store_failed");
+  }
+}
+
+const affected = z.tuple([z.object({ affectedRows: z.number() }), z.unknown()]);
+
+/** A consumed checkout link: the identity it belongs to and the Stripe
+ * attempt this click opens. The email never leaves the server.
+ */
+export type ClaimedSignupCheckout = {
+  readonly identityHmac: string;
+  readonly intentId: string;
+  readonly emailNormalized: string;
+  readonly attempt: number;
+  readonly expiresAt: Date;
+  /** A session an earlier click opened that has not yet expired. The caller
+   * expires it before opening another, so one intent has one payable session.
+   */
+  readonly openSessionId: string | null;
+};
+
+/**
+ * Consume a continue-to-checkout link once, under the identity's intent row
+ * lock. Null for an unknown, used, expired or forged link and for an intent
+ * that is no longer open (fulfilled, parked, emailless). Every claim moves to
+ * a new attempt: the attempt keys Stripe idempotency for this click only.
+ */
+export async function claimSignupCheckoutLink(
+  database: Database,
+  input: { readonly linkToken: unknown; readonly now: Date },
+): Promise<ClaimedSignupCheckout | null> {
+  const parsed = parseSignupLinkToken(input.linkToken);
+  if (!parsed) return null;
+  const now = input.now;
+  try {
+    return await database.transaction(async (tx) => {
+      const [intent] = await tx
+        .select({
+          identityHmac: nativeSignupIntents.identityHmac,
+          email: nativeSignupIntents.email,
+          state: nativeSignupIntents.state,
+          attempt: nativeSignupIntents.attempt,
+          sessionId: nativeSignupIntents.sessionId,
+          sessionExpiresAt: nativeSignupIntents.sessionExpiresAt,
+          expiresAt: nativeSignupIntents.expiresAt,
+        })
+        .from(nativeSignupIntents)
+        .where(eq(nativeSignupIntents.intentId, parsed.intentId))
+        .for("update");
+      if (
+        !intent?.email ||
+        (intent.state !== "started" && intent.state !== "session_open") ||
+        intent.expiresAt.getTime() <= now.getTime()
+      )
+        return null;
+      const burned = affected.parse(
+        await tx
+          .delete(verificationTokens)
+          .where(
+            and(
+              eq(verificationTokens.identifier, signupCheckoutIdentifier(intent.identityHmac)),
+              eq(verificationTokens.token, parsed.secretHash),
+              gt(verificationTokens.expires, now),
+            ),
+          ),
+      );
+      if (burned[0].affectedRows !== 1) return null;
+      const attempt = intent.attempt + 1;
+      await tx
+        .update(nativeSignupIntents)
+        .set({ state: "session_open", attempt, updatedAt: now })
+        .where(eq(nativeSignupIntents.identityHmac, intent.identityHmac));
+      return {
+        identityHmac: intent.identityHmac,
+        intentId: parsed.intentId,
+        emailNormalized: intent.email,
+        attempt,
+        expiresAt: intent.expiresAt,
+        openSessionId:
+          intent.sessionId !== null &&
+          intent.sessionExpiresAt !== null &&
+          intent.sessionExpiresAt.getTime() > now.getTime()
+            ? intent.sessionId
+            : null,
+      };
+    });
+  } catch {
+    throw new NativeSignupStoreError("store_failed");
+  }
+}
+
+/** Remember the session a claim opened, only if the intent is still on that
+ * attempt. Keeps the intent (and its email) at least as long as the session.
+ */
+export async function recordSignupCheckoutSession(
+  database: Database,
+  input: {
+    readonly claimed: ClaimedSignupCheckout;
+    readonly sessionId: string;
+    readonly sessionExpiresAt: Date;
+    readonly now: Date;
+  },
+) {
+  const { claimed } = input;
+  try {
+    await database
+      .update(nativeSignupIntents)
+      .set({
+        sessionId: input.sessionId,
+        sessionExpiresAt: input.sessionExpiresAt,
+        expiresAt:
+          input.sessionExpiresAt.getTime() > claimed.expiresAt.getTime()
+            ? input.sessionExpiresAt
+            : claimed.expiresAt,
+        updatedAt: input.now,
+      })
+      .where(
+        and(
+          eq(nativeSignupIntents.identityHmac, claimed.identityHmac),
+          eq(nativeSignupIntents.intentId, claimed.intentId),
+          eq(nativeSignupIntents.attempt, claimed.attempt),
+          eq(nativeSignupIntents.state, "session_open"),
+        ),
+      );
+  } catch {
     throw new NativeSignupStoreError("store_failed");
   }
 }

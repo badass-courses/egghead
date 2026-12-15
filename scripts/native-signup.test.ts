@@ -17,6 +17,18 @@ import type { RailsRouteReason, SignupRoute } from "../apps/web/src/signup/signu
 import { parseRailsUserId } from "../apps/web/src/signup/legacy-identity-index";
 import { classicPricing } from "../apps/web/src/subscriptions/individual-pricing";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
+import {
+  continueSignupCheckout,
+  signupCheckoutIdempotencyKey,
+  type SignupCheckoutDeps,
+  type SignupCheckoutOpen,
+} from "../apps/web/src/signup/native-signup-checkout";
+import type { ClaimedSignupCheckout } from "../apps/web/src/signup/native-signup-intent-store";
+import {
+  hostedSignupCheckout,
+  isSignupGuestCustomer,
+  signupGuestCustomerMetadata,
+} from "../packages/core/src/membership-offer";
 
 const EMAIL = "buyer@example.invalid";
 const HMAC = "c".repeat(64);
@@ -227,4 +239,146 @@ void test("flag off, signed in or a team page: the pricing page renders main's s
     { individual: false, signedIn: false, enabled: true },
   ])
     assert.equal(nativeSignupOffered(input), false);
+});
+
+const INTENT = "11111111-2222-4333-8444-555555555555";
+const CLAIMED: ClaimedSignupCheckout = {
+  identityHmac: HMAC,
+  intentId: INTENT,
+  emailNormalized: EMAIL,
+  attempt: 2,
+  expiresAt: new Date("2026-12-16T12:00:00.000Z"),
+  openSessionId: null,
+};
+const SELECTION = {
+  priceId: "egghead-pro-monthly",
+  quotedCents: "2500",
+  plan: "monthly",
+  origin: ORIGIN,
+  country: "US",
+} as const;
+
+function checkoutDeps(
+  route: SignupRoute,
+  claimed: ClaimedSignupCheckout | null = CLAIMED,
+  open: SignupCheckoutOpen = {
+    kind: "opened",
+    session: { id: "cs_test_1", url: "https://checkout.example/cs_test_1", expiresAt: new Date(0) },
+  },
+) {
+  const calls: string[] = [];
+  const deps: SignupCheckoutDeps = {
+    claim: async (token) => {
+      calls.push(`claim:${token === LINK}`);
+      return claimed;
+    },
+    route: async (email) => {
+      calls.push(`route:${email === EMAIL}`);
+      return route;
+    },
+    restart: async (input) => {
+      calls.push(`restart:${input.emailNormalized === EMAIL}:${input.plan}`);
+    },
+    open: async (_claimed, selection) => {
+      calls.push(`open:${selection.priceId}`);
+      return open;
+    },
+    record: async (_claimed, session) => {
+      calls.push(`record:${session.id}`);
+    },
+    now: () => new Date("2026-12-15T12:00:00.000Z"),
+  };
+  return { calls, deps };
+}
+
+void test("checkout click: a native route opens one session, records it and redirects to Stripe", async () => {
+  const { calls, deps } = checkoutDeps({ kind: "cb_new" });
+  assert.deepEqual(await continueSignupCheckout({ linkToken: LINK, selection: SELECTION }, deps), {
+    kind: "redirect",
+    url: "https://checkout.example/cs_test_1",
+  });
+  assert.deepEqual(calls, [
+    "claim:true",
+    "route:true",
+    "open:egghead-pro-monthly",
+    "record:cs_test_1",
+  ]);
+});
+
+void test("checkout click: an unusable link touches nothing else", async () => {
+  const { calls, deps } = checkoutDeps({ kind: "cb_new" }, null);
+  assert.deepEqual(await continueSignupCheckout({ linkToken: "x", selection: SELECTION }, deps), {
+    kind: "link_invalid",
+  });
+  assert.deepEqual(calls, ["claim:false"]);
+});
+
+void test("checkout click: a changed route gets the start email for that route, never a payment page", async () => {
+  const railsUserId = parseRailsUserId(7);
+  assert.ok(railsUserId);
+  if (!railsUserId) return;
+  const routes: SignupRoute[] = [
+    { kind: "existing_cb_account" },
+    { kind: "rails", reason: "suppressed" },
+    { kind: "rails", reason: "live_rails_subscription" },
+  ];
+  await mapInOrder(routes, async (route) => {
+    const { calls, deps } = checkoutDeps(route);
+    assert.deepEqual(
+      await continueSignupCheckout({ linkToken: LINK, selection: SELECTION }, deps),
+      { kind: "check_email" },
+    );
+    assert.deepEqual(calls, ["claim:true", "route:true", "restart:true:monthly"]);
+  });
+  const linked = checkoutDeps({ kind: "cb_link", railsUserId });
+  assert.equal(
+    (await continueSignupCheckout({ linkToken: LINK, selection: SELECTION }, linked.deps)).kind,
+    "redirect",
+  );
+});
+
+void test("checkout click: a refusal records nothing", async () => {
+  const { calls, deps } = checkoutDeps({ kind: "cb_new" }, CLAIMED, {
+    kind: "refused",
+    reason: "already-paid",
+  });
+  assert.deepEqual(await continueSignupCheckout({ linkToken: LINK, selection: SELECTION }, deps), {
+    kind: "refused",
+    reason: "already-paid",
+  });
+  assert.deepEqual(calls, ["claim:true", "route:true", "open:egghead-pro-monthly"]);
+});
+
+void test("guest checkout: intent-only references, one seat, card only, and its own return page", () => {
+  const body = hostedSignupCheckout({
+    signupIntentId: INTENT,
+    productId: "egghead-pro",
+    priceId: "egghead-pro-monthly",
+    country: "US",
+    stripePriceId: "price_x",
+    customerId: "cus_x",
+    origin: ORIGIN,
+  });
+  assert.deepEqual(body.line_items, [{ price: "price_x", quantity: 1 }]);
+  assert.deepEqual(body.payment_method_types, ["card"]);
+  assert.equal(body.client_reference_id, INTENT);
+  assert.equal(body.metadata.egghead_checkout_id, INTENT);
+  assert.equal(body.metadata.signup_intent_id, INTENT);
+  assert.equal(body.metadata.signup, "native");
+  assert.equal(body.metadata.egghead_owner, "cb");
+  assert.equal("userId" in body.metadata, false);
+  assert.deepEqual(body.subscription_data.metadata, body.metadata);
+  assert.equal(body.success_url, `${ORIGIN}/signup/thanks?session_id={CHECKOUT_SESSION_ID}`);
+  for (const value of Object.values(body.metadata)) assert.equal(value.includes("@"), false);
+  assert.equal(signupCheckoutIdempotencyKey(INTENT, 2), `egghead-signup-checkout:${INTENT}:2`);
+});
+
+void test("guest customer: only this intent's single-purpose CB customer is reused", () => {
+  const own = signupGuestCustomerMetadata(INTENT);
+  assert.equal(isSignupGuestCustomer(own, INTENT), true);
+  assert.equal(isSignupGuestCustomer(own, "22222222-2222-4333-8444-555555555555"), false);
+  assert.equal(isSignupGuestCustomer({ ...own, userId: "u1" }, INTENT), false);
+  assert.equal(isSignupGuestCustomer({ ...own, client_id: "c" }, INTENT), false);
+  assert.equal(isSignupGuestCustomer({ ...own, egghead_owner: "rails" }, INTENT), false);
+  assert.equal(isSignupGuestCustomer({}, INTENT), false);
 });
