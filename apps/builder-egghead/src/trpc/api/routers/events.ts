@@ -15,7 +15,10 @@ import {
 	getEventReminderEmails,
 } from '@/lib/events-query'
 import { getServerAuthSession } from '@/server/auth'
-import { requireCanUpdateContent } from '@/server/require-content-update'
+import {
+	canUpdateEveryEventUsingEmail,
+	requireCanUpdateContent,
+} from '@/server/require-content-update'
 import {
 	createTRPCRouter,
 	protectedProcedure,
@@ -204,7 +207,12 @@ export const eventsRouter = createTRPCRouter({
 			// Check both rows before either write: retiming touches the event's
 			// link, and rewriting changes what its purchasers receive.
 			await requireCanUpdateContent(input.eventId)
-			await requireCanUpdateContent(input.emailId)
+			const { ability } = await requireCanUpdateContent(input.emailId)
+			// The email may be attached to other events too; the rewrite changes
+			// what each of them sends, so the caller must be able to update all.
+			if (!(await canUpdateEveryEventUsingEmail(ability, input.emailId))) {
+				throw new Error('Unauthorized')
+			}
 
 			const email = await getEmail(input.emailId)
 

@@ -7,6 +7,7 @@ import { Email, EmailSchema, NewEmail } from '@/lib/emails'
 import { getServerAuthSession } from '@/server/auth'
 import {
 	canUpdateContentRow,
+	canUpdateEveryEventUsingEmail,
 	loadContentRow,
 } from '@/server/require-content-update'
 import { guid } from '@coursebuilder/utils/guid'
@@ -96,6 +97,14 @@ export async function updateEmail(input: Email) {
 	}
 
 	if (stored.status === 'found' && !canUpdateContentRow(ability, stored.row)) {
+		throw new Error('Unauthorized')
+	}
+
+	// Rewriting the email changes what every event it's attached to sends.
+	if (
+		stored.status === 'found' &&
+		!(await canUpdateEveryEventUsingEmail(ability, input.id))
+	) {
 		throw new Error('Unauthorized')
 	}
 
