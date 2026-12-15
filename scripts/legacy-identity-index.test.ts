@@ -1,0 +1,791 @@
+// Pure contract for the legacy identity index and start-time sign-up routing.
+// The native MySQL proof is legacy-identity-index.mysql.test.ts.
+import assert from "node:assert/strict";
+import { createHash, createHmac } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { z } from "zod";
+import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
+import { mysqlConnectionOptionsFromUrl } from "../apps/web/src/db/local-docker";
+import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
+import {
+  LEGACY_IDENTITY_KEY_FINGERPRINT_LABEL,
+  LegacyIdentityKeyRefused,
+  legacyIdentityHmac,
+  legacyIdentityKey,
+  legacyIdentityKeyFingerprint,
+  normalizeLegacyIdentityEmail,
+} from "../apps/web/src/signup/legacy-identity-hmac";
+import {
+  LegacyIdentityStoreFailed,
+  assertSourceRunId,
+  legacyIdentityIndexReader,
+  legacyIdentityIndexWriter,
+  legacyIdentityRunId,
+  parseRailsUserId,
+  type CompletedRun,
+  type LegacyIdentityHit,
+  type SqlQueryClient,
+} from "../apps/web/src/signup/legacy-identity-index";
+import {
+  LegacyIdentityLoadFailed,
+  LegacyIdentityLoadRefused,
+  applyLegacyIdentityLoad,
+  parseLegacyIdentityExport,
+  planLegacyIdentityLoad,
+} from "../apps/web/src/signup/legacy-identity-load";
+import {
+  LEGACY_INDEX_MAX_AGE_MS,
+  LEGACY_INDEX_MAX_SKEW_MS,
+  SignupRouteReadFailed,
+  isNativeSignupEnabled,
+  mysqlSignupRouteReaders,
+  resolveSignupRoute,
+  type SignupRouteReaders,
+} from "../apps/web/src/signup/signup-route";
+import { connectionTarget, databaseTarget } from "./legacy-identity-index";
+import {
+  EXPECTED_COUNTS,
+  LEGACY_KEY,
+  PEOPLE,
+  RAILS_IDS,
+  SUPPRESSION_KEY,
+  exportLines,
+  forbiddenLogText,
+  runLoader,
+  withEnv,
+} from "./legacy-identity-index.fixtures";
+
+const env = { EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: LEGACY_KEY };
+const NOW = 1_800_000_000_000;
+/** The real fingerprint of the test index key, as the loader stores it. */
+const KEY_FINGERPRINT = await legacyIdentityKeyFingerprint(await legacyIdentityKey(env));
+const RUN: CompletedRun = { seq: 41, completedAt: NOW - 1000, keyFingerprint: KEY_FINGERPRINT };
+const on = <T>(work: () => Promise<T>) => withEnv({ EGGHEAD_NATIVE_SIGNUP_ENABLED: "1" }, work);
+
+void test("key: missing, malformed or uppercase is refused, and the message carries no key", async () => {
+  await Promise.all(
+    [undefined, "", "a1".repeat(31), "A1".repeat(32), "zz".repeat(32), ` ${LEGACY_KEY}`].map(
+      (raw) =>
+        assert.rejects(
+          legacyIdentityKey({ EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: raw }),
+          LegacyIdentityKeyRefused,
+        ),
+    ),
+  );
+  // Never falls back to the suppression key.
+  await assert.rejects(
+    legacyIdentityKey({ EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: LEGACY_KEY }),
+    LegacyIdentityKeyRefused,
+  );
+  await assert.rejects(
+    legacyIdentityKey({ EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: "b2".repeat(31) }),
+    (error: unknown) => error instanceof Error && !error.message.includes("b2b2"),
+  );
+});
+
+const hexOf = (text: string) => Buffer.from(text, "utf8").toString("hex");
+const sha256Hex = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
+
+/** HMAC-SHA256 under raw key bytes, independent of the module under test. */
+async function hmacWithBytes(keyHex: string, email: string) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    Buffer.from(keyHex, "hex"),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const bytes = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(normalizeSuppressionEmail(email)),
+  );
+  return Buffer.from(bytes).toString("hex");
+}
+
+void test("key reuse: refused on equal effective HMAC keys (prehash, zero padding, both readings, both names), proven against core", async () => {
+  const short = "0123456789abcdefghijklmnopqrstuv"; // 32 ASCII bytes
+  const long = `${"long-suppression-key-".repeat(4)}end`; // > 64 bytes: SHA-256 prehashed
+  // [index key hex, suppression key, env name, does core's HMAC really collide?]
+  const reuse: readonly [string, string, string, boolean][] = [
+    // UTF-8 reading: the suppression string's bytes are the index key.
+    [hexOf(short), short, "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", true],
+    // Zero padding: trailing NULs to the 64-byte block change nothing in HMAC.
+    [hexOf(short), `${short}\0\0\0`, "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", true],
+    // Prehash: a key longer than 64 bytes acts as its SHA-256.
+    [sha256Hex(long), long, "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", true],
+    // The unprefixed name Rails and custody tools read.
+    [sha256Hex(long), long, "ERASURE_SUPPRESSION_HMAC_KEY", true],
+    // Hex reading (policy, not a core collision): same decoded bytes, any case.
+    [LEGACY_KEY, LEGACY_KEY, "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", false],
+    [LEGACY_KEY, LEGACY_KEY.toUpperCase(), "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", false],
+  ];
+  const email = "parity.check@example.test";
+  await mapInOrder(reuse, async ([indexHex, suppression, name, collides]) => {
+    await assert.rejects(
+      legacyIdentityKey({ EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: indexHex, [name]: suppression }),
+      LegacyIdentityKeyRefused,
+    );
+    // The refusal targets a real collision: core's own HMAC equals the index key's.
+    const [core, index] = await Promise.all([
+      suppressionHmac(email, suppression),
+      hmacWithBytes(indexHex, email),
+    ]);
+    assert.equal(core === index, collides);
+  });
+  // Distinct effective keys under every reading are accepted.
+  await Promise.all(
+    [SUPPRESSION_KEY, "b2".repeat(32), short, long].map((suppression) =>
+      legacyIdentityKey({
+        EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: LEGACY_KEY,
+        EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: suppression,
+        ERASURE_SUPPRESSION_HMAC_KEY: suppression,
+      }),
+    ),
+  );
+});
+
+void test("normalisation parity: exactly the suppression normaliser, so both agree on who a person is", async () => {
+  const key = await legacyIdentityKey(env);
+  const variants = [
+    "Dormant.Rails@Example.test",
+    "  dormant.rails@example.TEST ",
+    "\tDORMANT.RAILS@EXAMPLE.TEST\n",
+    "\0dormant.rails@example.test\r",
+  ];
+  const samples = [...variants, "ΣΑΣ@example.test", "İ@example.test", "\u00a0nbsp@example.test"];
+  for (const sample of samples)
+    assert.equal(normalizeLegacyIdentityEmail(sample), normalizeSuppressionEmail(sample));
+  const digests = await Promise.all(variants.map((email) => legacyIdentityHmac(email, key)));
+  assert.equal(new Set(digests).size, 1);
+  const suppressionDigests = await Promise.all(
+    variants.map((email) => suppressionHmac(email, SUPPRESSION_KEY)),
+  );
+  assert.equal(new Set(suppressionDigests).size, 1);
+  // Separate key families never produce joinable digests.
+  assert.notEqual(digests[0], suppressionDigests[0]);
+  assert.notEqual(digests[0], await suppressionHmac(variants[0] ?? "", LEGACY_KEY));
+  // Unicode whitespace is not stripped, matching Ruby String#strip.
+  assert.notEqual(
+    await legacyIdentityHmac("\u00a0x@example.test", key),
+    await legacyIdentityHmac("x@example.test", key),
+  );
+  await assert.rejects(legacyIdentityHmac(" \t ", key), /missing/);
+});
+
+void test("key fingerprint: HMAC-SHA256 of the fixed label under the index key, never an email digest", async () => {
+  const key = await legacyIdentityKey(env);
+  const other = await legacyIdentityKey({ EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: "b7".repeat(32) });
+  const expected = createHmac("sha256", Buffer.from(LEGACY_KEY, "hex"))
+    .update(LEGACY_IDENTITY_KEY_FINGERPRINT_LABEL, "utf8")
+    .digest("hex");
+  assert.equal(await legacyIdentityKeyFingerprint(key), expected);
+  assert.match(expected, /^[0-9a-f]{64}$/);
+  assert.notEqual(await legacyIdentityKeyFingerprint(other), expected);
+  // The label is not an email, so no row digest can equal the fingerprint.
+  assert.ok(!LEGACY_IDENTITY_KEY_FINGERPRINT_LABEL.includes("@"));
+  // The plan, and every row in it, carries the fingerprint of the key that hashed it.
+  const plan = await planLegacyIdentityLoad(parseLegacyIdentityExport(exportLines()), key);
+  assert.equal(plan.keyFingerprint, expected);
+  assert.ok(plan.rows.length > 0);
+  assert.ok(plan.rows.every((row) => row.keyFingerprint === expected));
+});
+
+type Fake = {
+  suppressed?: boolean;
+  existing?: boolean;
+  linkedElsewhere?: boolean;
+  hits?: readonly LegacyIdentityHit[];
+  run?: CompletedRun | null;
+  indexError?: boolean;
+  /** This process's key fingerprint; defaults to the run's. */
+  keyFingerprint?: string;
+};
+
+function fakeReaders(fake: Fake) {
+  const calls: string[] = [];
+  const floors: number[] = [];
+  const readers: SignupRouteReaders = {
+    isSuppressed: async () => (calls.push("suppression"), fake.suppressed ?? false),
+    cbUserExists: async () => (calls.push("cb-user"), fake.existing ?? false),
+    railsIdHeldByOtherCbUser: async () => (calls.push("cb-link"), fake.linkedElsewhere ?? false),
+    legacyIndex: {
+      lookup: async (_email, eligibleFrom) => {
+        calls.push("index");
+        floors.push(eligibleFrom);
+        if (fake.indexError) throw new Error("index read failed");
+        return fake.hits ?? [];
+      },
+      newestCompletedRun: async () => (
+        calls.push("freshness"),
+        fake.run === undefined ? RUN : fake.run
+      ),
+      keyFingerprint: async () => (
+        calls.push("fingerprint"),
+        fake.keyFingerprint ?? KEY_FINGERPRINT
+      ),
+    },
+  };
+  return { readers, calls, floors };
+}
+
+const hit = (id: number, live = false): LegacyIdentityHit => ({
+  railsUserId: parseRailsUserId(id),
+  hasLiveRailsSubscription: live,
+});
+const route = async (fake: Fake, emailNormalized = "buyer@example.test") => {
+  const { readers, calls, floors } = fakeReaders(fake);
+  const result = await on(() => resolveSignupRoute({ emailNormalized, now: NOW }, readers));
+  return { result, calls, floors };
+};
+
+void test("flag: exactly '1' in process.env is on; anything else routes to Rails without reading", async () => {
+  // Ordered: process.env is shared, so cases must not overlap.
+  await mapInOrder([undefined, "", "true", "yes", " 1", "1 ", "01", "on"], async (value) => {
+    assert.equal(isNativeSignupEnabled({ EGGHEAD_NATIVE_SIGNUP_ENABLED: value }), false);
+    const { readers, calls } = fakeReaders({ hits: [] });
+    const result = await withEnv({ EGGHEAD_NATIVE_SIGNUP_ENABLED: value }, () =>
+      resolveSignupRoute({ emailNormalized: "buyer@example.test", now: NOW }, readers),
+    );
+    assert.deepEqual(result, { kind: "rails", reason: "flag_off" });
+    assert.deepEqual(calls, []);
+  });
+  assert.equal(isNativeSignupEnabled({ EGGHEAD_NATIVE_SIGNUP_ENABLED: "1" }), true);
+  assert.deepEqual((await route({ hits: [] })).result, { kind: "cb_new" });
+});
+
+void test("no public flag seam: a smuggled enabled flag is ignored while the env is unset", async () => {
+  const { readers, calls } = fakeReaders({ hits: [] });
+  // Not part of any exported type; a structural caller can still pass it. It must do nothing.
+  const smuggled = { ...readers, enabled: true, env: { EGGHEAD_NATIVE_SIGNUP_ENABLED: "1" } };
+  const result = await withEnv({ EGGHEAD_NATIVE_SIGNUP_ENABLED: undefined }, () =>
+    resolveSignupRoute({ emailNormalized: "buyer@example.test", now: NOW }, smuggled),
+  );
+  assert.deepEqual(result, { kind: "rails", reason: "flag_off" });
+  assert.deepEqual(calls, []);
+  const exported = await import("../apps/web/src/signup/signup-route");
+  assert.ok(!("createSignupRouter" in exported));
+});
+
+void test("routing table: every route and reason, index before the CB account", async () => {
+  const cases: readonly [Fake, unknown][] = [
+    [
+      { suppressed: true, existing: true },
+      { kind: "rails", reason: "suppressed" },
+    ],
+    [{ existing: true, hits: [] }, { kind: "existing_cb_account" }],
+    // An imported CB user whose own Rails id is the hit is still just an account.
+    [{ existing: true, hits: [hit(1)] }, { kind: "existing_cb_account" }],
+    // An existing CB account with a live Rails subscription goes to Rails.
+    [
+      { existing: true, hits: [hit(1, true)] },
+      { kind: "rails", reason: "live_rails_subscription" },
+    ],
+    [
+      { existing: true, hits: [hit(1), hit(2)] },
+      { kind: "rails", reason: "ambiguous_index" },
+    ],
+    [
+      { existing: true, indexError: true },
+      { kind: "rails", reason: "index_unavailable" },
+    ],
+    [{ hits: [] }, { kind: "cb_new" }],
+    [
+      { hits: [hit(RAILS_IDS.linkable)] },
+      { kind: "cb_link", railsUserId: String(RAILS_IDS.linkable) },
+    ],
+    [{ hits: [hit(1), hit(2)] }, { kind: "rails", reason: "ambiguous_index" }],
+    [{ hits: [hit(1), hit(2, true)] }, { kind: "rails", reason: "ambiguous_index" }],
+    [{ hits: [hit(1, true)] }, { kind: "rails", reason: "live_rails_subscription" }],
+    [
+      { hits: [hit(1)], linkedElsewhere: true },
+      { kind: "rails", reason: "rails_id_already_linked" },
+    ],
+    [{ indexError: true }, { kind: "rails", reason: "index_unavailable" }],
+    [{ run: null }, { kind: "rails", reason: "index_unavailable" }],
+    [
+      { run: { ...RUN, seq: 1, completedAt: NOW - LEGACY_INDEX_MAX_AGE_MS - 1 } },
+      { kind: "rails", reason: "index_unavailable" },
+    ],
+    [
+      { run: { ...RUN, seq: 1, completedAt: NOW - LEGACY_INDEX_MAX_AGE_MS }, hits: [] },
+      { kind: "cb_new" },
+    ],
+    // A completion in the future: within the stated skew it counts, beyond it never.
+    [
+      { run: { ...RUN, seq: 1, completedAt: NOW + LEGACY_INDEX_MAX_SKEW_MS }, hits: [] },
+      { kind: "cb_new" },
+    ],
+    [
+      { run: { ...RUN, seq: 1, completedAt: NOW + LEGACY_INDEX_MAX_SKEW_MS + 1 }, hits: [] },
+      { kind: "rails", reason: "index_unavailable" },
+    ],
+    [
+      { run: { ...RUN, seq: 1, completedAt: NOW + 365 * 24 * 60 * 60 * 1000 }, hits: [] },
+      { kind: "rails", reason: "index_unavailable" },
+    ],
+    // Loaded under another key: a live subscriber would be a miss, so no index at all.
+    [
+      { keyFingerprint: "0".repeat(64), hits: [hit(1, true)] },
+      { kind: "rails", reason: "index_unavailable" },
+    ],
+    [
+      { keyFingerprint: "0".repeat(64), hits: [] },
+      { kind: "rails", reason: "index_unavailable" },
+    ],
+  ];
+  const results = await on(() => Promise.all(cases.map(([fake]) => route(fake))));
+  assert.deepEqual(
+    results.map(({ result }) => result),
+    cases.map(([, expected]) => expected),
+  );
+});
+
+void test("read order and eligibility floor: the index lookup is bounded by the newest completed run's seq", async () => {
+  assert.deepEqual((await route({ suppressed: true, existing: true })).calls, ["suppression"]);
+  const { calls, floors } = await route({ existing: true, hits: [hit(1)] });
+  assert.deepEqual(calls, [
+    "suppression",
+    "freshness",
+    "fingerprint",
+    "index",
+    "cb-link",
+    "cb-user",
+  ]);
+  assert.deepEqual(floors, [RUN.seq]);
+  // A key mismatch stops before the lookup: no digest under the wrong key is read.
+  const mismatch = await route({ keyFingerprint: "0".repeat(64), hits: [hit(1)] });
+  assert.deepEqual(mismatch.calls, ["suppression", "freshness", "fingerprint"]);
+  assert.deepEqual(mismatch.floors, []);
+});
+
+const LEAK = "leaky.person@example.test";
+const LEAK_HMAC = "d".repeat(64);
+/** A driver error shaped like mysql2's, quoting an address and a digest. */
+function driverError() {
+  return Object.assign(
+    new Error(`ER_SYNTHETIC near '${LEAK}' and '${LEAK_HMAC}' in WHERE email = '${LEAK}'`),
+    {
+      code: "ER_SYNTHETIC",
+      sqlMessage: `value '${LEAK}' digest '${LEAK_HMAC}'`,
+      sql: `SELECT 1 FROM egghead_User WHERE email = '${LEAK}' OR emailHmac = '${LEAK_HMAC}'`,
+    },
+  );
+}
+
+function assertValueFree(error: unknown, expected: new (...args: never[]) => Error, code: string) {
+  assert.ok(error instanceof expected);
+  assert.ok("code" in error && error.code === code);
+  assert.equal(error.cause, undefined);
+  // Every own property plus the non-enumerable message and stack.
+  const surface = JSON.stringify({
+    own: Object.entries(error),
+    message: error.message,
+    stack: error.stack,
+  });
+  for (const text of [LEAK, LEAK_HMAC, "ER_SYNTHETIC"]) assert.ok(!surface.includes(text));
+  return true;
+}
+
+/** Fails every query. The readers and writer need only `query`. */
+const broken: SqlQueryClient = {
+  query: async () => {
+    throw driverError();
+  },
+};
+
+/** Fails only matching SQL; the rest look like an empty, fresh index. */
+function failingOn(pattern: RegExp): SqlQueryClient {
+  return {
+    query: async (sql: string) => {
+      if (pattern.test(sql)) throw driverError();
+      if (sql.includes("LegacyIdentityIndexRun"))
+        return [
+          [
+            {
+              seq: String(RUN.seq),
+              completedAt: String(RUN.completedAt),
+              keyFingerprint: RUN.keyFingerprint,
+            },
+          ],
+          [],
+        ];
+      // One Rails hit, so the linked-id read is reached too.
+      if (sql.includes("FROM egghead_LegacyIdentityIndex AS li WHERE"))
+        return [[{ railsUserId: "7001", hasLiveRailsSubscription: 0 }], []];
+      return [[], []];
+    },
+  };
+}
+
+const keyed = { ...env, EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: SUPPRESSION_KEY };
+
+/** A store failure carrying an address, as an injected client might throw it. */
+function impostor() {
+  return Object.assign(new LegacyIdentityStoreFailed("index_run_open"), {
+    email: LEAK,
+    sqlMessage: `value '${LEAK}' digest '${LEAK_HMAC}'`,
+    cause: driverError(),
+  });
+}
+
+/** Throws a LegacyIdentityStoreFailed itself, not a driver error. */
+const impersonating: SqlQueryClient = {
+  query: async () => {
+    throw impostor();
+  },
+};
+
+void test("every exported store method throws a new value-free fixed error, even for a thrown store error", async () => {
+  await mapInOrder([broken, impersonating], (client) => storeCases(client));
+});
+
+async function storeCases(client: SqlQueryClient) {
+  const reader = legacyIdentityIndexReader(client);
+  const writer = legacyIdentityIndexWriter(client);
+  const runId = legacyIdentityRunId("c".repeat(64), NOW);
+  const started = { runId, seq: 1, refreshedAt: NOW };
+  const cases: readonly [Promise<unknown>, string][] = [
+    [reader.lookup(LEAK_HMAC, 1), "index_lookup_failed"],
+    [reader.newestCompletedRun(), "index_run_read_failed"],
+    [
+      writer.startRun({
+        runId,
+        inputSha256: "c".repeat(64),
+        rowCount: 1,
+        startedAt: NOW,
+        keyFingerprint: KEY_FINGERPRINT,
+      }),
+      "index_run_start_failed",
+    ],
+    [
+      writer.upsert(
+        [
+          {
+            emailHmac: LEAK_HMAC,
+            railsUserId: parseRailsUserId(1),
+            hasLiveRailsSubscription: false,
+            keyFingerprint: KEY_FINGERPRINT,
+          },
+        ],
+        started,
+      ),
+      "index_upsert_failed",
+    ],
+    [writer.countRun(started), "index_count_failed"],
+    [writer.completeRun(started, KEY_FINGERPRINT, NOW), "index_run_complete_failed"],
+    [writer.abandonRun(runId, NOW), "index_run_abandon_failed"],
+  ];
+  // Each method's own code: never the thrown error's code, object or properties.
+  await Promise.all(
+    cases.map(([pending, code]) =>
+      assert.rejects(pending, (error) => assertValueFree(error, LegacyIdentityStoreFailed, code)),
+    ),
+  );
+}
+
+void test("apply: whatever the writer throws, a new fixed value-free error comes out", async () => {
+  const key = await legacyIdentityKey(env);
+  const plan = await planLegacyIdentityLoad(parseLegacyIdentityExport(exportLines()), key);
+  const real = legacyIdentityIndexWriter(broken);
+  const started = {
+    runId: legacyIdentityRunId("c".repeat(64), NOW),
+    seq: 1,
+    refreshedAt: NOW,
+  };
+  const healthy: typeof real = {
+    ...real,
+    startRun: async () => started,
+    upsert: async () => undefined,
+    countRun: async () => plan.rows.length,
+    completeRun: async () => undefined,
+  };
+  const leaky = async () => {
+    throw new Error(`write failed for ${LEAK} (${LEAK_HMAC})`);
+  };
+  // A store error whose code was overwritten with an address: not a known code.
+  const forged = async () => {
+    throw Object.assign(impostor(), { code: LEAK });
+  };
+  const genuine = async () => {
+    throw impostor();
+  };
+  const writers: readonly [typeof real, string][] = [
+    [{ ...healthy, startRun: leaky }, "writer_failed"],
+    [{ ...healthy, upsert: leaky }, "writer_failed"],
+    [{ ...healthy, countRun: leaky }, "writer_failed"],
+    [{ ...healthy, completeRun: leaky }, "writer_failed"],
+    [{ ...healthy, upsert: forged }, "writer_failed"],
+    // A genuine store failure keeps its known code, and nothing else.
+    [{ ...healthy, completeRun: genuine }, "index_run_open"],
+  ];
+  await mapInOrder(writers, ([writer, code]) =>
+    assert.rejects(
+      applyLegacyIdentityLoad(writer, plan, {
+        inputSha256: "c".repeat(64),
+        startedAt: NOW,
+        batchSize: 2,
+      }),
+      (error) => assertValueFree(error, LegacyIdentityLoadFailed, code),
+    ),
+  );
+  // The healthy double completes, so the wrapper adds nothing on success.
+  assert.equal(
+    (
+      await applyLegacyIdentityLoad(healthy, plan, {
+        inputSha256: "c".repeat(64),
+        startedAt: NOW,
+        batchSize: 2,
+      })
+    ).stamped,
+    plan.rows.length,
+  );
+});
+
+void test("every exported MySQL routing reader rethrows a driver error as a value-free fixed code", async () => {
+  const readers = mysqlSignupRouteReaders(broken);
+  await withEnv(keyed, async () => {
+    const cases: readonly [Promise<unknown>, string][] = [
+      [readers.isSuppressed(LEAK), "suppression_read_failed"],
+      [readers.cbUserExists(LEAK), "cb_user_read_failed"],
+      [readers.railsIdHeldByOtherCbUser(parseRailsUserId(1), LEAK), "cb_user_read_failed"],
+      [readers.legacyIndex.lookup(LEAK, 1), "index_read_failed"],
+      [readers.legacyIndex.newestCompletedRun(), "index_read_failed"],
+    ];
+    await Promise.all(
+      cases.map(([pending, code]) =>
+        assert.rejects(pending, (error) => assertValueFree(error, SignupRouteReadFailed, code)),
+      ),
+    );
+  });
+  // A missing key on the index path is the same fixed error, never the key error.
+  await withEnv({ EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: undefined }, () =>
+    assert.rejects(mysqlSignupRouteReaders(failingOn(/^$/)).legacyIndex.lookup(LEAK, 1), (error) =>
+      assertValueFree(error, SignupRouteReadFailed, "index_read_failed"),
+    ),
+  );
+});
+
+void test("through the router, driver errors never surface; index failures route to Rails", async () => {
+  const run = (pattern: RegExp) =>
+    withEnv({ ...keyed, EGGHEAD_NATIVE_SIGNUP_ENABLED: "1" }, () =>
+      resolveSignupRoute(
+        { emailNormalized: LEAK, now: NOW },
+        mysqlSignupRouteReaders(failingOn(pattern)),
+      ),
+    );
+  await assert.rejects(run(/ErasureSuppression/), (error) =>
+    assertValueFree(error, SignupRouteReadFailed, "suppression_read_failed"),
+  );
+  await assert.rejects(run(/WHERE email = \?/), (error) =>
+    assertValueFree(error, SignupRouteReadFailed, "cb_user_read_failed"),
+  );
+  await assert.rejects(run(/legacyRailsUserId = \?/), (error) =>
+    assertValueFree(error, SignupRouteReadFailed, "cb_user_read_failed"),
+  );
+  // Ordered: process.env is shared, so cases must not overlap.
+  assert.deepEqual(
+    await mapInOrder(
+      [/FROM egghead_LegacyIdentityIndex AS li WHERE/, /LegacyIdentityIndexRun/],
+      run,
+    ),
+    Array.from({ length: 2 }, () => ({ kind: "rails", reason: "index_unavailable" })),
+  );
+});
+
+void test("input must already be normalised", async () => {
+  await on(() =>
+    Promise.all(
+      ["", " buyer@example.test", "Buyer@example.test"].map((email) =>
+        assert.rejects(route({}, email), TypeError),
+      ),
+    ),
+  );
+});
+
+void test("Rails id parser: refuses with a fixed message and never echoes its input", () => {
+  const bad: readonly unknown[] = [
+    LEAK,
+    `7001${LEAK}`,
+    "12a",
+    "",
+    "0",
+    "-1",
+    "1.5",
+    " 7001",
+    "18446744073709551616", // BIGINT UNSIGNED max + 1
+    "9".repeat(21),
+    1.5,
+    -1,
+    Number.MAX_SAFE_INTEGER + 2,
+    null,
+    { toString: () => LEAK },
+  ];
+  for (const value of bad)
+    assert.throws(
+      () => parseRailsUserId(value),
+      (error: unknown) =>
+        error instanceof Error &&
+        !(error instanceof SyntaxError) &&
+        error.message === "Invalid Rails user id" &&
+        error.cause === undefined &&
+        !String(error.stack).includes(LEAK),
+    );
+  assert.equal(parseRailsUserId("18446744073709551615"), "18446744073709551615");
+  assert.equal(parseRailsUserId(7001), "7001");
+});
+
+void test("run ids: only lii-<UTC second>-<8 hex>, derived from the input sha", () => {
+  const sha = "c".repeat(64);
+  assert.equal(
+    legacyIdentityRunId(sha, Date.parse("2026-12-14T18:05:09.123Z")),
+    "lii-20261214T180509Z-cccccccc",
+  );
+  for (const bad of [
+    "a".repeat(64),
+    String(RAILS_IDS.linkable),
+    "legacy-identity-0123456789abcdef",
+    "lii-20261214T180509Z-cccccccc0",
+    `lii-20261214T180509Z-${PEOPLE.fresh}`,
+  ])
+    assert.throws(() => assertSourceRunId(bad), /Invalid legacy identity run id/);
+  assert.throws(() => legacyIdentityRunId(PEOPLE.fresh, NOW), /Invalid input digest/);
+});
+
+void test("loader target is built from the exact connection options it connects with", () => {
+  const cases: readonly [
+    string,
+    string,
+    { user: string; host: string; port: number; database: string },
+  ][] = [
+    [
+      "mysql://root:pw@127.0.0.1:38931/legacy_identity_test",
+      "root@127.0.0.1:38931/legacy_identity_test",
+      { user: "root", host: "127.0.0.1", port: 38931, database: "legacy_identity_test" },
+    ],
+    // Default port is explicit in the target, as it is in the options.
+    [
+      "mysql://root@localhost/coursebuilder_test",
+      "root@localhost:3306/coursebuilder_test",
+      { user: "root", host: "localhost", port: 3306, database: "coursebuilder_test" },
+    ],
+    // Encoded usernames are decoded exactly as the driver receives them.
+    [
+      "mysql://branch%2Buser:pw@aws.connect.psdb.cloud/egghead?sslaccept=strict",
+      "branch+user@aws.connect.psdb.cloud:3306/egghead",
+      { user: "branch+user", host: "aws.connect.psdb.cloud", port: 3306, database: "egghead" },
+    ],
+  ];
+  for (const [url, target, expected] of cases) {
+    const options = mysqlConnectionOptionsFromUrl(url);
+    assert.deepEqual(
+      { user: options.user, host: options.host, port: options.port, database: options.database },
+      expected,
+    );
+    assert.equal(connectionTarget(options), target);
+    assert.equal(databaseTarget(url), target);
+    // The password never appears in what an operator types back.
+    assert.ok(!target.includes("pw"));
+  }
+  // Two PlanetScale branches share a host and schema name; the user tells them apart.
+  assert.notEqual(
+    databaseTarget("mysql://main_user:x@aws.connect.psdb.cloud/egghead"),
+    databaseTarget("mysql://dev_user:x@aws.connect.psdb.cloud/egghead"),
+  );
+});
+
+void test("loader plan: counts, duplicate fold, ambiguity kept and malformed lines refused by number", async () => {
+  const key = await legacyIdentityKey(env);
+  const plan = await planLegacyIdentityLoad(parseLegacyIdentityExport(exportLines()), key);
+  assert.deepEqual(plan.counts, EXPECTED_COUNTS);
+  const ambiguousHmac = await legacyIdentityHmac(PEOPLE.ambiguous, key);
+  assert.deepEqual(
+    plan.rows.filter((row) => row.emailHmac === ambiguousHmac).map((row) => row.railsUserId),
+    [String(RAILS_IDS.ambiguousA), String(RAILS_IDS.ambiguousB)],
+  );
+  const live = plan.rows.filter((row) => row.railsUserId === String(RAILS_IDS.live));
+  assert.equal(live.length, 1);
+  assert.equal(live[0]?.hasLiveRailsSubscription, true);
+  const secret = "leaky.secret@example.test";
+  for (const text of [
+    `{"railsUserId":1,"email":"${secret}"}\n`,
+    `{"railsUserId":1,"email":"${secret}","hasLiveRailsSubscription":false,"name":"x"}\n`,
+    `${secret}\n`,
+    "",
+  ])
+    assert.throws(
+      () => parseLegacyIdentityExport(text),
+      (error: unknown) =>
+        error instanceof LegacyIdentityLoadRefused && !error.message.includes(secret),
+    );
+});
+
+void test("loader CLI: dry-run prints counts only; refuses a missing key, a bad pin, a run id and unapproved apply", async () => {
+  const dir = mkdtempSync(join(process.env["TMPDIR"] ?? tmpdir(), "legacy-identity-"));
+  try {
+    const file = join(dir, "export.jsonl");
+    writeFileSync(file, exportLines(), { mode: 0o600 });
+    const plan = await planLegacyIdentityLoad(
+      parseLegacyIdentityExport(exportLines()),
+      await legacyIdentityKey(env),
+    );
+    const forbidden = forbiddenLogText(plan.rows.map((row) => row.emailHmac));
+    const base = {
+      EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: LEGACY_KEY,
+      DATABASE_URL: "deliberately-invalid",
+    };
+
+    const dry = runLoader(["--file", file], base);
+    assert.equal(dry.status, 0, dry.stderr);
+    const { sha256, ...summary } = z
+      .object({ sha256: z.string().regex(/^[0-9a-f]{64}$/) })
+      .catchall(z.unknown())
+      .parse(JSON.parse(dry.stdout));
+    assert.deepEqual(summary, { mode: "dry-run", ...EXPECTED_COUNTS, writes: 0 });
+
+    const digest = plan.rows[0]?.emailHmac ?? "";
+    const refusals: [readonly string[], Record<string, string>, RegExp][] = [
+      [["--file", file], { DATABASE_URL: "deliberately-invalid" }, /key_missing_or_malformed/],
+      [
+        ["--file", file],
+        { ...base, EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: "short" },
+        /key_missing_or_malformed/,
+      ],
+      [
+        ["--file", file],
+        { ...base, EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: LEGACY_KEY },
+        /key_missing_or_malformed/,
+      ],
+      [["--file", file, "--expect-sha256", "0".repeat(64)], base, /input_sha_mismatch/],
+      [["--file", file, "--apply"], base, /input_sha_unpinned/],
+      // The retired --run-id cannot carry a digest into the table or stdout.
+      [["--file", file, "--run-id", digest], base, /arguments_invalid/],
+      [["--file", file, "--apply", "--expect-sha256", sha256], base, /approval_missing/],
+      // Abandoning a run is approved, target-confirmed work, with a valid run id only.
+      [["--abandon-run", digest], base, /run_id_invalid/],
+      [["--abandon-run", legacyIdentityRunId(sha256, NOW)], base, /approval_missing/],
+      [
+        ["--abandon-run", legacyIdentityRunId(sha256, NOW), "--file", file],
+        { ...base, EGGHEAD_LEGACY_IDENTITY_LOAD_APPROVED: "true" },
+        /mode_conflict/,
+      ],
+    ];
+    const outputs = [dry.stdout, dry.stderr];
+    for (const [args, childEnv, reason] of refusals) {
+      // spawnSync: each refusal runs to completion before the next.
+      const run = runLoader(args, childEnv);
+      assert.equal(run.status, 1);
+      assert.match(run.stderr, reason);
+      assert.equal(run.stdout, "");
+      outputs.push(run.stdout, run.stderr);
+    }
+    for (const output of outputs)
+      for (const text of forbidden)
+        assert.ok(!output.includes(text), "log line leaked identity data");
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});

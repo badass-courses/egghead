@@ -1,0 +1,203 @@
+import { createHash } from "node:crypto";
+import { z } from "zod";
+import { mapInOrder } from "../subscriptions/grants/in-order";
+import {
+  legacyIdentityHmac,
+  legacyIdentityKeyFingerprint,
+  normalizeLegacyIdentityEmail,
+  type LegacyIdentityKey,
+} from "./legacy-identity-hmac";
+import {
+  LegacyIdentityStoreFailed,
+  isLegacyIdentityStoreCode,
+  legacyIdentityIndexWriter,
+  legacyIdentityRunId,
+  parseRailsUserId,
+  type LegacyIdentityRow,
+  type LegacyIdentityStoreCode,
+} from "./legacy-identity-index";
+
+/** Refusal reasons are fixed codes. None may carry input text, digests or ids. */
+export class LegacyIdentityLoadRefused extends Error {
+  constructor(readonly code: string) {
+    super(`legacy_identity_load_refused: ${code}`);
+    this.name = "LegacyIdentityLoadRefused";
+  }
+}
+
+const exportLine = z.strictObject({
+  railsUserId: z.union([z.number().int().positive(), z.string().regex(/^[1-9][0-9]*$/)]),
+  email: z.string().nullable(),
+  hasLiveRailsSubscription: z.boolean(),
+});
+
+export type LegacyIdentityExportRecord = z.infer<typeof exportLine>;
+
+export function exportFileSha256(bytes: Uint8Array | string) {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+/** JSON lines of {railsUserId, email, hasLiveRailsSubscription}. A bad line is
+ * refused by line number only; its content is never echoed.
+ */
+export function parseLegacyIdentityExport(text: string): LegacyIdentityExportRecord[] {
+  const records: LegacyIdentityExportRecord[] = [];
+  const lines = text.split(/\r?\n/);
+  for (const [index, line] of lines.entries()) {
+    if (!line.trim()) continue;
+    let value: unknown;
+    try {
+      value = JSON.parse(line);
+    } catch {
+      throw new LegacyIdentityLoadRefused(`input_invalid line=${index + 1}`);
+    }
+    const parsed = exportLine.safeParse(value);
+    if (!parsed.success) throw new LegacyIdentityLoadRefused(`input_invalid line=${index + 1}`);
+    records.push(parsed.data);
+  }
+  if (!records.length) throw new LegacyIdentityLoadRefused("input_empty");
+  return records;
+}
+
+export type LegacyIdentityLoadCounts = {
+  readonly rows: number;
+  readonly skippedEmptyEmail: number;
+  readonly indexRows: number;
+  readonly distinctHmacs: number;
+  readonly ambiguousHmacs: number;
+  readonly liveSubscriptionRows: number;
+};
+
+export type LegacyIdentityLoadPlan = {
+  readonly counts: LegacyIdentityLoadCounts;
+  readonly rows: readonly LegacyIdentityRow[];
+  /** Fingerprint of the key that hashed `rows`; stored on the run. */
+  readonly keyFingerprint: string;
+};
+
+const HASH_CHUNK = 1000;
+
+function chunks<T>(values: readonly T[], size: number): T[][] {
+  return Array.from({ length: Math.ceil(values.length / size) }, (_, index) =>
+    values.slice(index * size, (index + 1) * size),
+  );
+}
+
+/** Hash in process. Duplicate (email, Rails id) pairs fold into one row whose
+ * live flag is true if any input line was live. Distinct Rails ids under one
+ * HMAC stay separate rows: ambiguity is kept, never collapsed.
+ */
+export async function planLegacyIdentityLoad(
+  records: readonly LegacyIdentityExportRecord[],
+  key: LegacyIdentityKey,
+): Promise<LegacyIdentityLoadPlan> {
+  const byPair = new Map<string, LegacyIdentityRow>();
+  // Every row carries the fingerprint of the key that hashed it.
+  const keyFingerprint = await legacyIdentityKeyFingerprint(key);
+  let skippedEmptyEmail = 0;
+  // Bounded fan-out: one chunk of digests at a time, never 500k promises.
+  const hashedChunks = await mapInOrder(chunks(records, HASH_CHUNK), (chunk) =>
+    Promise.all(
+      chunk.map(async (record) =>
+        record.email === null || !normalizeLegacyIdentityEmail(record.email)
+          ? null
+          : {
+              emailHmac: await legacyIdentityHmac(record.email, key),
+              railsUserId: parseRailsUserId(record.railsUserId),
+              hasLiveRailsSubscription: record.hasLiveRailsSubscription,
+              keyFingerprint,
+            },
+      ),
+    ),
+  );
+  for (const row of hashedChunks.flat()) {
+    if (row === null) {
+      skippedEmptyEmail++;
+      continue;
+    }
+    const pair = `${row.emailHmac}:${row.railsUserId}`;
+    const existing = byPair.get(pair);
+    byPair.set(pair, existing?.hasLiveRailsSubscription ? existing : row);
+  }
+  const rows = [...byPair.values()].toSorted((a, b) => {
+    if (a.emailHmac !== b.emailHmac) return a.emailHmac < b.emailHmac ? -1 : 1;
+    const delta = BigInt(a.railsUserId) - BigInt(b.railsUserId);
+    return delta === 0n ? 0 : delta < 0n ? -1 : 1;
+  });
+  const idsPerHmac = new Map<string, number>();
+  for (const row of rows) idsPerHmac.set(row.emailHmac, (idsPerHmac.get(row.emailHmac) ?? 0) + 1);
+  return {
+    rows,
+    keyFingerprint,
+    counts: {
+      rows: records.length,
+      skippedEmptyEmail,
+      indexRows: rows.length,
+      distinctHmacs: idsPerHmac.size,
+      ambiguousHmacs: [...idsPerHmac.values()].filter((count) => count > 1).length,
+      liveSubscriptionRows: rows.filter((row) => row.hasLiveRailsSubscription).length,
+    },
+  };
+}
+
+/** Order: run marker (incomplete) -> batches -> count readback -> completion.
+ * Each batch commits on its own. A run that stops part-way stays incomplete,
+ * so routing never treats it as freshness; rerun the pinned file to finish.
+ */
+/** A writer failure during apply, as a fixed code. Whatever the writer threw
+ * (a driver error, a test double, an error quoting an address) is dropped: no
+ * message text, no cause. Only a genuine store failure with a known code keeps
+ * that code; anything else is `writer_failed`.
+ */
+export class LegacyIdentityLoadFailed extends Error {
+  constructor(readonly code: LegacyIdentityStoreCode | "writer_failed") {
+    super(`legacy_identity_load_failed: ${code}`);
+    this.name = "LegacyIdentityLoadFailed";
+  }
+}
+
+async function writerStep<T>(work: () => Promise<T>): Promise<T> {
+  try {
+    return await work();
+  } catch (error) {
+    if (!(error instanceof LegacyIdentityStoreFailed))
+      throw new LegacyIdentityLoadFailed("writer_failed");
+    // Read once: the checked value is the value used.
+    const code: unknown = error.code;
+    throw new LegacyIdentityLoadFailed(isLegacyIdentityStoreCode(code) ? code : "writer_failed");
+  }
+}
+
+export async function applyLegacyIdentityLoad(
+  writer: ReturnType<typeof legacyIdentityIndexWriter>,
+  plan: LegacyIdentityLoadPlan,
+  run: {
+    readonly inputSha256: string;
+    readonly startedAt: number;
+    readonly batchSize: number;
+    readonly now?: () => number;
+  },
+) {
+  if (!Number.isSafeInteger(run.batchSize) || run.batchSize < 1 || run.batchSize > 5000)
+    throw new LegacyIdentityLoadRefused("batch_size_invalid");
+  const runId = legacyIdentityRunId(run.inputSha256, run.startedAt);
+  const started = await writerStep(() =>
+    writer.startRun({
+      runId,
+      inputSha256: run.inputSha256,
+      rowCount: plan.rows.length,
+      startedAt: run.startedAt,
+      keyFingerprint: plan.keyFingerprint,
+    }),
+  );
+  const batches = (
+    await mapInOrder(chunks(plan.rows, run.batchSize), (batch) =>
+      writerStep(() => writer.upsert(batch, started)),
+    )
+  ).length;
+  const stamped = await writerStep(() => writer.countRun(started));
+  if (stamped !== plan.rows.length) throw new LegacyIdentityLoadRefused("readback_mismatch");
+  // The injected clock runs inside the guard too.
+  await writerStep(() => writer.completeRun(started, plan.keyFingerprint, (run.now ?? Date.now)()));
+  return { runId, seq: started.seq, batches, upserted: plan.rows.length, stamped };
+}

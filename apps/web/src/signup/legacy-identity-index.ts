@@ -1,0 +1,400 @@
+import { z } from "zod";
+
+const RAILS_USER_ID = /^[1-9][0-9]{0,19}$/;
+const MAX_BIGINT_UNSIGNED = 18446744073709551615n;
+
+/** Decimal Rails users.id (BIGINT UNSIGNED). Kept as a string so it is never rounded.
+ * One check, in order: zod runs refinements even after a failed .regex, and
+ * BigInt("<address>") throws a SyntaxError quoting its input. BigInt is reached
+ * only for digit strings, and every issue carries a fixed message.
+ */
+const railsUserIdSchema = z
+  .string({ error: "invalid Rails user id" })
+  .superRefine((text, context) => {
+    if (!RAILS_USER_ID.test(text) || BigInt(text) > MAX_BIGINT_UNSIGNED)
+      context.addIssue({ code: "custom", message: "invalid Rails user id" });
+  })
+  .brand<"RailsUserId">();
+export type RailsUserId = z.infer<typeof railsUserIdSchema>;
+
+const EMAIL_HMAC = /^[0-9a-f]{64}$/;
+const SHA256 = /^[0-9a-f]{64}$/;
+/** lii-<UTC second>-<8 hex of the input sha>. Nothing else can be stamped, so
+ * a run id can never smuggle a digest, a Rails id or an address into the table.
+ */
+const RUN_ID = /^lii-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$/;
+
+export function parseRailsUserId(value: unknown): RailsUserId {
+  const text = typeof value === "number" && Number.isSafeInteger(value) ? String(value) : value;
+  const parsed = railsUserIdSchema.safeParse(text);
+  if (!parsed.success) throw new Error("Invalid Rails user id");
+  return parsed.data;
+}
+
+export function assertSourceRunId(runId: string) {
+  if (!RUN_ID.test(runId)) throw new Error("Invalid legacy identity run id");
+  return runId;
+}
+
+/** The only run id constructor: derived from the input digest and start time. */
+export function legacyIdentityRunId(inputSha256: string, startedAt: number) {
+  if (!SHA256.test(inputSha256)) throw new Error("Invalid input digest");
+  const stamp = new Date(startedAt)
+    .toISOString()
+    .replace(/[-:]/g, "")
+    .replace(/\.\d{3}Z$/, "Z");
+  return assertSourceRunId(`lii-${stamp}-${inputSha256.slice(0, 8)}`);
+}
+
+/** The one method the index and routing need. mysql2 connections and pools fit
+ * it; tests can stand in without a cast. Text protocol only.
+ */
+export type SqlQueryClient = {
+  readonly query: (sql: string, values?: unknown[]) => Promise<readonly [unknown, unknown]>;
+};
+
+export const LEGACY_IDENTITY_STORE_CODES = [
+  "index_lookup_failed",
+  "index_run_read_failed",
+  "index_run_start_failed",
+  "index_upsert_failed",
+  "index_count_failed",
+  "index_run_complete_failed",
+  "index_run_abandon_failed",
+  /** Another run is open and younger than OPEN_RUN_BOUND_MS: single writer. */
+  "index_run_open",
+  /** The run was abandoned by an operator: it can never write or complete. */
+  "index_run_abandoned",
+  /** A completed run has a higher seq: this run can never write or complete. */
+  "index_run_superseded",
+  /** The run was started under a different index key: this writer can't extend it. */
+  "index_key_mismatch",
+] as const;
+export type LegacyIdentityStoreCode = (typeof LEGACY_IDENTITY_STORE_CODES)[number];
+
+export function isLegacyIdentityStoreCode(value: unknown): value is LegacyIdentityStoreCode {
+  return LEGACY_IDENTITY_STORE_CODES.some((code) => code === value);
+}
+
+/** An open run younger than this, by the database clock, blocks a new one.
+ * Older, it is presumed dead; an operator can also abandon it at any age.
+ */
+export const OPEN_RUN_BOUND_MS = 6 * 60 * 60 * 1000;
+
+/** Any failure inside a store method, as a fixed code: no message text, no
+ * cause. Driver errors quote SQL parameters (digests, ids, addresses); they are
+ * dropped here and never attached, logged or returned.
+ */
+export class LegacyIdentityStoreFailed extends Error {
+  constructor(readonly code: LegacyIdentityStoreCode) {
+    super(`legacy_identity_store_failed: ${code}`);
+    this.name = "LegacyIdentityStoreFailed";
+  }
+}
+
+/** A refusal decided by this module. Module-private, so an injected client can
+ * never construct one; `sanitized` turns it into a new public error.
+ */
+class StoreRefusal {
+  constructor(readonly code: LegacyIdentityStoreCode) {}
+}
+
+/** Always a new, fixed error: nothing thrown inside (by a driver, an injected
+ * client, or even a LegacyIdentityStoreFailed carrying extra properties) is
+ * passed through, attached as a cause, or read beyond this module's own
+ * refusal code.
+ */
+async function sanitized<T>(code: LegacyIdentityStoreCode, work: () => Promise<T>): Promise<T> {
+  try {
+    return await work();
+  } catch (error) {
+    throw new LegacyIdentityStoreFailed(error instanceof StoreRefusal ? error.code : code);
+  }
+}
+
+export type LegacyIdentityHit = {
+  readonly railsUserId: RailsUserId;
+  readonly hasLiveRailsSubscription: boolean;
+};
+
+/** One index row as the loader writes it. keyFingerprint is the fingerprint of
+ * the key that computed emailHmac: the key travels with the data, so a run can
+ * only receive rows hashed under the key it was started with.
+ */
+export type LegacyIdentityRow = LegacyIdentityHit & {
+  readonly emailHmac: string;
+  readonly keyFingerprint: string;
+};
+
+/** The newest fully loaded run, newest by its database sequence. Rows count
+ * only if that run (or a later one) wrote them: `sourceRunSeq >= seq`.
+ */
+export type CompletedRun = {
+  readonly seq: number;
+  readonly completedAt: number;
+  /** The loader's key fingerprint; the router reads only under the same key. */
+  readonly keyFingerprint: string;
+};
+
+const hitRows = z.array(
+  z.object({
+    railsUserId: z.string(),
+    hasLiveRailsSubscription: z.union([z.literal(0), z.literal(1)]),
+  }),
+);
+const whole = z
+  .string()
+  .regex(/^[0-9]{1,15}$/)
+  .transform(Number);
+const fingerprint = z.string().regex(/^[0-9a-f]{64}$/);
+const completedRows = z.array(
+  z.object({ seq: whole, completedAt: whole, keyFingerprint: fingerprint }),
+);
+const runStateRows = z.array(
+  z.object({
+    seq: whole,
+    completedAt: whole.nullable(),
+    abandonedAt: whole.nullable(),
+    keyFingerprint: fingerprint,
+  }),
+);
+const countRows = z.array(z.object({ n: z.union([z.number(), z.string()]) }));
+const affected = z.object({ affectedRows: z.number() });
+const lockRows = z.array(z.object({ id: z.literal(1) })).length(1);
+
+function assertSeq(seq: number) {
+  if (!Number.isSafeInteger(seq) || seq < 1) throw new Error("invalid run sequence");
+  return seq;
+}
+
+/** Read side for start-time routing. SELECT only. */
+export function legacyIdentityIndexReader(client: SqlQueryClient) {
+  return {
+    /**
+     * Only rows the newest completed run (or a later, possibly unfinished one)
+     * wrote. A row no full run has touched since, such as an address a Rails
+     * user changed away from, is kept in the table but is no hit.
+     */
+    lookup: (emailHmac: string, eligibleFromSeq: number): Promise<readonly LegacyIdentityHit[]> =>
+      sanitized("index_lookup_failed", async () => {
+        if (!EMAIL_HMAC.test(emailHmac)) throw new Error("invalid digest");
+        // Text protocol: MySQL 8.4 refuses numeric binary LIMIT parameters.
+        const [rows] = await client.query(
+          "SELECT CAST(railsUserId AS CHAR) AS railsUserId, hasLiveRailsSubscription FROM egghead_LegacyIdentityIndex AS li WHERE li.emailHmac = ? AND li.sourceRunSeq >= ? ORDER BY li.railsUserId LIMIT 16",
+          [emailHmac, assertSeq(eligibleFromSeq)],
+        );
+        return hitRows.parse(rows).map((row) => ({
+          railsUserId: parseRailsUserId(row.railsUserId),
+          hasLiveRailsSubscription: row.hasLiveRailsSubscription === 1,
+        }));
+      }),
+    /** Newest completed run by seq, or null. Incomplete runs never count.
+     * ORDER BY names the table column: a bare `seq` would bind to the CHAR
+     * alias and sort as text, ranking run 9 above run 14.
+     */
+    newestCompletedRun: (): Promise<CompletedRun | null> =>
+      sanitized("index_run_read_failed", async () => {
+        const [rows] = await client.query(
+          "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt, keyFingerprint FROM egghead_LegacyIdentityIndexRun AS run WHERE run.completedAt IS NOT NULL ORDER BY run.seq DESC LIMIT 1",
+        );
+        return completedRows.parse(rows)[0] ?? null;
+      }),
+  };
+}
+
+export type LegacyIdentityIndexReader = ReturnType<typeof legacyIdentityIndexReader>;
+
+export type LegacyIdentityRun = {
+  readonly runId: string;
+  readonly inputSha256: string;
+  readonly rowCount: number;
+  readonly startedAt: number;
+  /** legacyIdentityKeyFingerprint of the key that hashed this run's rows. */
+  readonly keyFingerprint: string;
+};
+
+/** A started run: its id, its database sequence and its (informational) start.
+ * It carries no key: the key check binds to the rows and the plan, never to a
+ * handle that could be reused with data hashed under another key.
+ */
+export type StartedRun = {
+  readonly runId: string;
+  readonly seq: number;
+  readonly refreshedAt: number;
+};
+
+/** One transaction on the loader's dedicated connection (never a pool). */
+async function inTransaction<T>(client: SqlQueryClient, work: () => Promise<T>): Promise<T> {
+  await client.query("START TRANSACTION");
+  try {
+    const result = await work();
+    await client.query("COMMIT");
+    return result;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  }
+}
+
+/**
+ * Single writer: the singleton lock row, taken first. A plain row lock, so it
+ * serializes start, complete and abandon at READ COMMITTED and REPEATABLE READ
+ * alike. Every decision read after it is a locking read, which sees the latest
+ * committed rows whatever the isolation level or snapshot.
+ */
+function underLock<T>(client: SqlQueryClient, work: () => Promise<T>): Promise<T> {
+  return inTransaction(client, async () => {
+    const [rows] = await client.query(
+      "SELECT id FROM egghead_LegacyIdentityIndexLock WHERE id = 1 FOR UPDATE",
+    );
+    lockRows.parse(rows);
+    return work();
+  });
+}
+
+/** Locking read of one run's state, or a fixed refusal. */
+async function lockedRunState(client: SqlQueryClient, runId: string) {
+  const [rows] = await client.query(
+    "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt, CAST(abandonedAt AS CHAR) AS abandonedAt, keyFingerprint FROM egghead_LegacyIdentityIndexRun WHERE runId = ? FOR UPDATE",
+    [assertSourceRunId(runId)],
+  );
+  const state = runStateRows.parse(rows)[0];
+  if (!state) throw new Error("unknown run");
+  return state;
+}
+
+/** True when a completed run has a higher seq: this run can no longer move the floor. */
+async function superseded(client: SqlQueryClient, seq: number) {
+  const [rows] = await client.query(
+    "SELECT COUNT(*) AS n FROM egghead_LegacyIdentityIndexRun WHERE completedAt IS NOT NULL AND seq > ? FOR SHARE",
+    [seq],
+  );
+  return Number(countRows.parse(rows)[0]?.n ?? 0) > 0;
+}
+
+/** Loader write side. Upsert only, never delete. Idempotent: rerunning the same
+ * input leaves the same (emailHmac, railsUserId, flag) set.
+ * One connection per writer, never a pool, and calls must be sequential: each
+ * method runs its own transaction on that connection.
+ */
+export function legacyIdentityIndexWriter(client: SqlQueryClient) {
+  return {
+    /** Under the lock: refuse while another run is open and younger than the
+     * bound by the database clock, then insert. The database assigns seq and
+     * startedDbAt; startedAt (the loader's clock) only names the run.
+     */
+    startRun: (run: LegacyIdentityRun): Promise<StartedRun> =>
+      sanitized("index_run_start_failed", async () => {
+        assertSourceRunId(run.runId);
+        if (!SHA256.test(run.inputSha256)) throw new Error("invalid digest");
+        fingerprint.parse(run.keyFingerprint);
+        return underLock(client, async () => {
+          // Age by the database clock, under the lock: a loader whose clock is
+          // wrong can neither hide a live run nor revive a dead one.
+          const [open] = await client.query(
+            "SELECT COUNT(*) AS n FROM egghead_LegacyIdentityIndexRun WHERE completedAt IS NULL AND abandonedAt IS NULL AND startedDbAt > UTC_TIMESTAMP(3) - INTERVAL ? MICROSECOND FOR SHARE",
+            [OPEN_RUN_BOUND_MS * 1000],
+          );
+          if (Number(countRows.parse(open)[0]?.n ?? 0) > 0)
+            throw new StoreRefusal("index_run_open");
+          await client.query(
+            "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, completedAt, abandonedAt, keyFingerprint) VALUES (?, ?, ?, ?, UTC_TIMESTAMP(3), NULL, NULL, ?)",
+            [run.runId, run.inputSha256, run.rowCount, run.startedAt, run.keyFingerprint],
+          );
+          const { seq } = await lockedRunState(client, run.runId);
+          return { runId: run.runId, seq, refreshedAt: run.startedAt };
+        });
+      }),
+    /** Explicit operator action, under the lock: marks an open run dead so a
+     * new one can start. An abandoned run can never write or complete again.
+     */
+    abandonRun: (runId: string, abandonedAt: number) =>
+      sanitized("index_run_abandon_failed", () =>
+        underLock(client, async () => {
+          const [result] = await client.query(
+            "UPDATE egghead_LegacyIdentityIndexRun SET abandonedAt = ? WHERE runId = ? AND completedAt IS NULL AND abandonedAt IS NULL",
+            [abandonedAt, assertSourceRunId(runId)],
+          );
+          if (affected.parse(result).affectedRows !== 1) throw new Error("not open");
+        }),
+      ),
+    /**
+     * One batch, one transaction, under the lock row like start, complete and
+     * abandon: a batch and a completion never interleave, at any isolation
+     * level. Under it the batch refuses if its run is abandoned or superseded,
+     * or if any row was hashed under a key other than the run's. The upsert is
+     * then monotonic by seq: a row written by a higher seq is never replaced.
+     * MySQL applies these assignments left to right and later ones see earlier
+     * results, so sourceRunSeq is assigned last and the guarded columns compare
+     * against the stored value. No clock decides anything here.
+     * VALUES() rather than a row alias: Vitess parses the older form.
+     */
+    upsert: (rows: readonly LegacyIdentityRow[], run: StartedRun) =>
+      sanitized("index_upsert_failed", async () => {
+        assertSourceRunId(run.runId);
+        assertSeq(run.seq);
+        if (!Number.isSafeInteger(run.refreshedAt) || run.refreshedAt <= 0)
+          throw new Error("invalid refresh time");
+        // Every row names the key that hashed it; each is checked against the run's.
+        const rowFingerprints = new Set(rows.map((row) => fingerprint.parse(row.keyFingerprint)));
+        const values = rows.map((row) => {
+          if (!EMAIL_HMAC.test(row.emailHmac)) throw new Error("invalid digest");
+          return [
+            row.emailHmac,
+            parseRailsUserId(row.railsUserId),
+            row.hasLiveRailsSubscription ? 1 : 0,
+            run.refreshedAt,
+            run.runId,
+            run.seq,
+          ];
+        });
+        await underLock(client, async () => {
+          const state = await lockedRunState(client, run.runId);
+          if (state.seq !== run.seq) throw new Error("run sequence mismatch");
+          if (state.abandonedAt !== null) throw new StoreRefusal("index_run_abandoned");
+          if ([...rowFingerprints].some((key) => key !== state.keyFingerprint))
+            throw new StoreRefusal("index_key_mismatch");
+          if (await superseded(client, run.seq)) throw new StoreRefusal("index_run_superseded");
+          if (!values.length) return;
+          const newer = "VALUES(sourceRunSeq) >= sourceRunSeq";
+          await client.query(
+            `INSERT INTO egghead_LegacyIdentityIndex (emailHmac, railsUserId, hasLiveRailsSubscription, refreshedAt, sourceRunId, sourceRunSeq) VALUES ? ON DUPLICATE KEY UPDATE hasLiveRailsSubscription = IF(${newer}, VALUES(hasLiveRailsSubscription), hasLiveRailsSubscription), refreshedAt = IF(${newer}, VALUES(refreshedAt), refreshedAt), sourceRunId = IF(${newer}, VALUES(sourceRunId), sourceRunId), sourceRunSeq = GREATEST(sourceRunSeq, VALUES(sourceRunSeq))`,
+            [values],
+          );
+        });
+      }),
+    countRun: (run: StartedRun): Promise<number> =>
+      sanitized("index_count_failed", async () => {
+        const [rows] = await client.query(
+          "SELECT COUNT(*) AS n FROM egghead_LegacyIdentityIndex WHERE sourceRunSeq = ? AND sourceRunId = ?",
+          [assertSeq(run.seq), assertSourceRunId(run.runId)],
+        );
+        return Number(countRows.parse(rows)[0]?.n ?? 0);
+      }),
+    /**
+     * Under the lock, after the caller's count readback: completes the run only
+     * if it is open, not abandoned, and no completed run has a higher seq, so
+     * the eligibility floor never moves backwards. planKeyFingerprint is the
+     * fingerprint of the key that hashed the plan being completed; it must be
+     * the run's.
+     */
+    completeRun: (run: StartedRun, planKeyFingerprint: string, completedAt: number) =>
+      sanitized("index_run_complete_failed", () =>
+        underLock(client, async () => {
+          const runId = run.runId;
+          const state = await lockedRunState(client, runId);
+          if (state.seq !== run.seq) throw new Error("run sequence mismatch");
+          if (state.abandonedAt !== null) throw new StoreRefusal("index_run_abandoned");
+          if (state.keyFingerprint !== planKeyFingerprint)
+            throw new StoreRefusal("index_key_mismatch");
+          if (state.completedAt !== null) throw new Error("already complete");
+          if (await superseded(client, state.seq)) throw new StoreRefusal("index_run_superseded");
+          const [result] = await client.query(
+            "UPDATE egghead_LegacyIdentityIndexRun SET completedAt = ? WHERE runId = ? AND completedAt IS NULL AND abandonedAt IS NULL",
+            [completedAt, assertSourceRunId(runId)],
+          );
+          if (affected.parse(result).affectedRows !== 1) throw new Error("not recorded");
+        }),
+      ),
+  };
+}
