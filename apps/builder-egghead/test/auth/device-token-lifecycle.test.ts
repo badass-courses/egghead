@@ -33,7 +33,11 @@ vi.mock("@/lib/posts/write-internal", () => ({
   writePostUpdateToDatabase: vi.fn(),
   updatePostTags: vi.fn(),
 }));
-vi.mock("@/lib/posts", () => ({ NewPostSchema: {}, PostActionSchema: {}, PostUpdateSchema: {} }));
+vi.mock("@/lib/posts", () => ({ NewPostSchema: {}, PostActionSchema: {} }));
+vi.mock("@/lib/posts/client-update", () => ({
+  ClientPostUpdateSchema: {},
+  trustedPostUpdate: vi.fn(),
+}));
 vi.mock("@/lib/posts-new-query", () => ({ writeNewPostToDatabase: vi.fn() }));
 vi.mock("@/lib/egghead", () => ({ getEggheadUserProfile: vi.fn() }));
 vi.mock("@/lib/tags", () => ({ EggheadTagSchema: {} }));

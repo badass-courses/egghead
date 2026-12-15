@@ -80,6 +80,9 @@ export const PostUpdateSchema = z.object({
 		state: PostStateSchema.optional().default('draft'),
 		image: z.string().nullish(),
 		ogImage: z.string().nullish(),
+		summary: z.string().nullish(),
+		github: z.string().nullish(),
+		gitpod: z.string().nullish(),
 	}),
 	videoResourceId: z.string().optional().nullable(),
 })

@@ -34,6 +34,7 @@ import {
 	writeLegacyTaggingsToEgghead,
 } from '../egghead'
 import { writeNewPostToDatabase } from '../posts-new-query'
+import { ClientPostUpdateSchema, trustedPostUpdate } from './client-update'
 import { getPost } from './read'
 import {
 	deletePostFromDatabase,
@@ -147,12 +148,17 @@ export async function updatePost(
 	const { session, ability } = await getServerAuthSession()
 	const user = session?.user
 
-	console.log('updatePost', input)
+	// PostUpdate is only a compile-time type here; the client can send any
+	// fields. Parse against the client allowlist before anything else.
+	const parsedInput = ClientPostUpdateSchema.safeParse(input)
+	if (!parsedInput.success) {
+		throw new Error('Invalid post update')
+	}
 
-	const currentPost = await getPost(input.id)
+	const currentPost = await getPost(parsedInput.data.id)
 
 	if (!currentPost) {
-		throw new Error(`Post with id ${input.id} not found.`)
+		throw new Error(`Post with id ${parsedInput.data.id} not found.`)
 	}
 
 	// The action arrives from the client. A contributor holds an unconditional
@@ -170,9 +176,11 @@ export async function updatePost(
 
 	revalidateTag('posts', 'max')
 
+	// Server-owned fields (the egghead lesson and playlist ids among them)
+	// always come from the stored row; see ClientPostUpdateSchema.
 	return writePostUpdateToDatabase({
 		currentPost,
-		postUpdate: input,
+		postUpdate: await trustedPostUpdate(currentPost, parsedInput.data, ability),
 		action: parsedAction.data,
 		updatedById: user.id,
 	})
