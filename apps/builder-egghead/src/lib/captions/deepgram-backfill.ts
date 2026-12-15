@@ -153,8 +153,11 @@ export type SkipReason =
 export type BackfillReport = {
 	mode: 'dry-run' | 'apply'
 	rows: number
+	/** Distinct videos the queue maps to. */
 	mapped: number
 	unmapped: number
+	/** Queue rows whose video an earlier row already targets. */
+	duplicates: number
 	skipped: Record<SkipReason, number>
 	orderable: number
 	minutes: { all: number; orderable: number; ordered: number }
@@ -202,28 +205,47 @@ export function targetsFrom(queueInput: unknown, parentedInput: unknown) {
 			row.videoResource,
 		]),
 	)
+	// One target per video: two parents can share a video, and ordering it
+	// twice would race two transcripts onto one row. The first parent wins.
 	const targets: Target[] = []
+	const seen = new Set<string>()
 	let unmapped = 0
+	let duplicates = 0
 	for (const row of queue) {
 		const videoResource = videoByParent.get(row.cbParent)
-		if (videoResource) {
+		if (!videoResource) unmapped += 1
+		else if (seen.has(videoResource)) duplicates += 1
+		else {
+			seen.add(videoResource)
 			targets.push({ videoResource, parent: row.cbParent, durationS: row.durationS })
-		} else {
-			unmapped += 1
 		}
 	}
-	return { rows: queue.length, targets, unmapped }
+	return { rows: queue.length, targets, unmapped, duplicates }
 }
 
-/** Static renditions Deepgram can fetch, smallest first. */
-const RENDITION_PREFERENCE = [
-	'audio.m4a',
+/** Mux's older, quality-named static renditions, smallest first. */
+const LEGACY_RENDITIONS = [
 	'low.mp4',
 	'medium.mp4',
 	'high.mp4',
 	'capped-1080p.mp4',
 	'highest.mp4',
 ]
+
+/**
+ * How small a static rendition is, lower first: `audio.m4a`, then the
+ * resolution names (`270p.mp4` up to `2160p.mp4`) by height, then the legacy
+ * quality names, then any other `.m4a` or `.mp4`. Anything else is not
+ * something Deepgram should fetch: null.
+ */
+export function renditionRank(name: string): number | null {
+	if (name === 'audio.m4a') return 0
+	const resolution = /^(\d{3,4})p\.mp4$/.exec(name)
+	if (resolution) return 1 + Number(resolution[1]) / 10_000
+	const legacy = LEGACY_RENDITIONS.indexOf(name)
+	if (legacy >= 0) return 2 + legacy / 10
+	return /\.(?:m4a|mp4)$/.test(name) ? 3 : null
+}
 
 const MuxAssetMediaSchema = z.object({
 	status: z.string(),
@@ -256,12 +278,13 @@ export function muxMediaFor(asset: unknown): MuxMedia {
 	if (!playbackId) return { kind: 'no-public-playback' }
 	const renditions = parsed.data.static_renditions
 	const files = renditions?.files ?? []
-	const ready = new Set(
-		files
-			.filter((file) => (file.status ?? renditions?.status) === 'ready')
-			.map((file) => file.name),
-	)
-	const name = RENDITION_PREFERENCE.find((candidate) => ready.has(candidate))
+	const name = files
+		.filter((file) => (file.status ?? renditions?.status) === 'ready')
+		.flatMap((file) => {
+			const rank = renditionRank(file.name)
+			return rank === null ? [] : [{ name: file.name, rank }]
+		})
+		.sort((a, b) => a.rank - b.rank)[0]?.name
 	if (name) {
 		return {
 			kind: 'ready',
@@ -316,12 +339,16 @@ export async function runBackfill(
 	if (limit !== null && (!Number.isInteger(limit) || limit < 1)) {
 		throw new Error('--limit must be a positive whole number')
 	}
-	const { rows, targets, unmapped } = targetsFrom(queueInput, parentedInput)
+	const { rows, targets, unmapped, duplicates } = targetsFrom(
+		queueInput,
+		parentedInput,
+	)
 	const report: BackfillReport = {
 		mode: options.apply ? 'apply' : 'dry-run',
 		rows,
 		mapped: targets.length,
 		unmapped,
+		duplicates,
 		skipped: {
 			'video-missing': 0,
 			'not-linked': 0,

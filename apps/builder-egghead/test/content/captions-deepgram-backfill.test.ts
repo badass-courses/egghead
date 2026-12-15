@@ -14,7 +14,7 @@ vi.mock("@/env.mjs", () => ({
   env: { DEEPGRAM_API_KEY: "dg-test", COURSEBUILDER_URL: "https://builder.test", NEXTAUTH_SECRET: "test-secret" },
 }));
 
-const { runBackfill, targetsFrom, muxMediaFor, orderWith, ORDER_CONCURRENCY, applyConfigFromEnv, exitCodeFor } = await import(
+const { runBackfill, targetsFrom, muxMediaFor, orderWith, ORDER_CONCURRENCY, applyConfigFromEnv, exitCodeFor, renditionRank, summarize } = await import(
   "../../src/lib/captions/deepgram-backfill"
 );
 const { deepgramTranscriptProvider } = await import("../../src/coursebuilder/deepgram-transcript-provider");
@@ -106,6 +106,15 @@ describe("inputs", () => {
     expect(result.unmapped).toBe(1);
     expect(result.targets).toHaveLength(3);
     expect(result.targets.map((t) => t.videoResource)).toEqual(["video_0", "video_1", "video_2"]);
+  });
+
+  it("one video under two parents is one target, and the duplicate is counted", () => {
+    const { queue, parented } = fixture(2);
+    const shared = [...parented, { videoResource: "video_0", parent: "parent_extra", muxAssetId: "asset_0" }];
+    const result = targetsFrom([...queue, { cbParent: "parent_extra", durationS: 60 }], shared);
+    expect(result.targets.map((t) => t.videoResource)).toEqual(["video_0", "video_1"]);
+    expect(result.targets[0]?.parent).toBe("parent_0");
+    expect(result.duplicates).toBe(1);
   });
 
   it("refuses a malformed ids file", () => {
@@ -271,6 +280,26 @@ describe("apply", () => {
   });
 });
 
+describe("one order per video", () => {
+  it("orders a video under two parents once, and the summary counts the duplicate", async () => {
+    const { queue, parented } = fixture(2);
+    const shared = [...parented, { videoResource: "video_0", parent: "parent_extra", muxAssetId: "asset_0" }];
+    const harness = ports(cbFor(2));
+    const report = await runBackfill([...queue, { cbParent: "parent_extra", durationS: 60 }], shared, harness.ports, { apply: true });
+    expect(harness.orders.sort()).toEqual(["video_0", "video_1"]);
+    expect(report).toMatchObject({ rows: 3, mapped: 2, duplicates: 1, ordered: 2 });
+    expect(summarize(report)).toMatchObject({ duplicates: 1 });
+  });
+
+  it("orders a video whose only rendition is resolution-named", async () => {
+    const { queue, parented } = fixture(1);
+    const harness = ports(cbFor(1), () => muxMediaFor({ status: "ready", playback_ids: [{ id: "pub", policy: "public" }], static_renditions: { status: "ready", files: [{ name: "720p.mp4" }] } }));
+    const report = await runBackfill(queue, parented, harness.ports, { apply: true });
+    expect(report.ordered).toBe(1);
+    expect(harness.ports.orderTranscript).toHaveBeenCalledWith("video_0", "https://stream.mux.com/pub/720p.mp4");
+  });
+});
+
 describe("apply preflight", () => {
   const full = { DEEPGRAM_API_KEY: "dg", COURSEBUILDER_URL: "https://builder.test", NEXTAUTH_SECRET: "s" };
 
@@ -334,6 +363,29 @@ describe("Mux media", () => {
     expect(
       muxMediaFor(asset({ static_renditions: { status: "ready", files: [{ name: "high.mp4" }, { name: "low.mp4" }] } })),
     ).toEqual({ kind: "ready", mediaUrl: "https://stream.mux.com/pub/low.mp4" });
+  });
+
+  it("accepts Mux's resolution-named renditions, smallest first", () => {
+    const files = (...names: string[]) => ({ static_renditions: { status: "ready", files: names.map((name) => ({ name })) } });
+    const url = (name: string) => ({ kind: "ready", mediaUrl: `https://stream.mux.com/pub/${name}` });
+    expect(muxMediaFor(asset(files("720p.mp4")))).toEqual(url("720p.mp4"));
+    expect(muxMediaFor(asset(files("1080p.mp4", "2160p.mp4", "270p.mp4", "720p.mp4")))).toEqual(url("270p.mp4"));
+    // audio first, then resolutions, then the legacy names.
+    expect(muxMediaFor(asset(files("low.mp4", "480p.mp4", "audio.m4a")))).toEqual(url("audio.m4a"));
+    expect(muxMediaFor(asset(files("low.mp4", "highest.mp4", "1440p.mp4")))).toEqual(url("1440p.mp4"));
+    // Anything that isn't .m4a or .mp4 is never picked.
+    expect(muxMediaFor(asset(files("thumbnail.jpg", "captions.vtt")))).toEqual({ kind: "no-static-rendition" });
+    expect(muxMediaFor(asset(files("thumbnail.jpg", "custom.mp4")))).toEqual(url("custom.mp4"));
+  });
+
+  it("ranks renditions: audio, resolutions by height, legacy names, other mp4/m4a, nothing else", () => {
+    const names = ["highest.mp4", "2160p.mp4", "low.mp4", "360p.mp4", "audio.m4a", "other.m4a", "270p.mp4", "capped-1080p.mp4"];
+    const ranked = names
+      .map((name) => ({ name, rank: renditionRank(name) }))
+      .sort((a, b) => (a.rank ?? 99) - (b.rank ?? 99))
+      .map((r) => r.name);
+    expect(ranked).toEqual(["audio.m4a", "270p.mp4", "360p.mp4", "2160p.mp4", "low.mp4", "capped-1080p.mp4", "highest.mp4", "other.m4a"]);
+    expect(renditionRank("poster.png")).toBeNull();
   });
 
   it("reports why there is no media URL", () => {
