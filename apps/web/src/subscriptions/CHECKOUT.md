@@ -248,3 +248,98 @@ performs the approved access repair or refund after the desk identifies
 the duplicate or unfulfilled purchase. Confirm exactly one intended plan,
 one source of ongoing billing and working access. The front desk records
 the outcome. Do not automatically issue a refund or contact the customer.
+
+## Native signup for signed-out buyers (default off)
+
+`EGGHEAD_NATIVE_SIGNUP_ENABLED=1` on egghead-web lets a signed-out buyer start
+an individual Pro purchase from `/pricing?checkout=individual` with only an
+email address. Nobody gets an account until Stripe confirms payment. Every
+start gets the same "check your email" page. The one email chosen depends on
+the address:
+
+- a checkout link (`/signup/checkout`, single use, 24 hours) for a new or
+  linkable buyer;
+- a sign-in link (`/signin/link`) for an existing CourseBuilder account;
+- a link to the existing site for anyone Rails still owns, including live
+  Rails subscribers.
+
+Neither link carries the address. Opening a link shows one button; only the
+button press uses the link. The Stripe return page (`/signup/thanks`) says
+"check your email" and never signs anyone in.
+
+### Before turning it on
+
+1. Apply `apps/web/src/signup/migrations/0002-native-signup-intent.sql`
+   (reviewed DDL). With the table missing and the flag on, every start goes to
+   the existing site.
+2. Load the legacy identity index under the production key, and keep it fresh.
+   With a stale, missing or wrong-key index, every start goes to the existing
+   site.
+3. Keep the individual pilot open (see above). The flag adds guest buyers to
+   that pilot. It does not open sales by itself.
+4. Turn on constrained auth (the login-only canary) first. The start stores
+   every token and sends every email through the auth facade. Without it,
+   the flag does nothing: the pricing page keeps today's sign-in handoff.
+   If constrained auth is switched off after payments, the paid sessions
+   still fulfil, but each welcome is skipped with
+   `[signup] Native signup welcome skipped`. Those buyers sign in from
+   `/login` once auth is back.
+
+### What fulfilment does
+
+Fulfilment is the strict guest branch of the existing checkout worker. Turning
+the flag or sales off does not stop it, so a paid session always finishes. It
+verifies the paid amount, price, card-only payment, one seat, CourseBuilder
+ownership and the intent shared by the session, customer and subscription. It
+re-routes the address with the same reads as the start, all before creating
+anyone. Then, under the intent row lock, it:
+
+- creates the user, or links them to their one Rails id, or attaches an
+  existing CourseBuilder account that has no membership;
+- creates the personal organization, the Stripe customer row and the same
+  subscription rows as a signed-in buyer;
+- clears the address from the intent.
+
+The announcement then sends one welcome sign-in link.
+
+A paid guest who cannot be fulfilled is parked. Nothing is created, the intent
+is marked `parked`, and the usual `access-alarm` receipt and
+`paid-checkout-without-access` path runs with a `signup-parked` alert. The
+hold codes are:
+
+- `signup-park-overlap`: this address already got a seat from another
+  session, or an account appeared mid-checkout. Usually a second tab. Refund
+  the duplicate payment.
+- `signup-park-rails`: Rails owns this buyer now (for example, a live Rails
+  subscription appeared). Refund, or move the buyer by hand with approval.
+- `signup-park-existing-billing`: an existing account already has a
+  membership. Refund the new payment.
+
+Follow the hold steps above: Support verifies the person and payment, and
+Lockjaw issues an approved refund. Nothing refunds or emails the buyer
+automatically.
+
+### Pause and roll back
+
+Unset `EGGHEAD_NATIVE_SIGNUP_ENABLED` on web. New starts fall back to the
+signed-in pilot, and already-paid sessions still fulfil and get their welcome.
+Keep the worker, writer and webhook running exactly as for a sales pause.
+
+### Retention
+
+Every start and fulfilment runs the intent retention:
+
+- an unpaid intent loses its address at link or session expiry;
+- it is deleted 7 days after that;
+- an intent whose address is erasure-suppressed is deleted at once.
+
+No scheduled job runs it. If starts stop, abandoned addresses stay until the
+next start or fulfilment, or until an erasure pass. A parked intent keeps its
+address so Support can find the case. Clearing it after resolution is a manual
+step, with no tool yet.
+
+### Proof
+
+Run `pnpm signup:index:test`, `pnpm signup:mysql-test` and
+`pnpm signup:fulfillment:mysql-test`, plus the canary auth suite
+(`vitest --config vitest.auth.config.ts`).
