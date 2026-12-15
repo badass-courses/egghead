@@ -1,0 +1,369 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import type { SQL } from "drizzle-orm";
+import { MySqlDialect } from "drizzle-orm/mysql-core";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { VIDEO_SRT_READY_EVENT } from "@coursebuilder/core/events/video";
+import { courseBuilderCoreFunctions } from "@coursebuilder/server";
+import { addSrtToMuxAssetHandler } from "@coursebuilder/video-processing/functions/add-srt-to-mux-asset";
+
+/**
+ * Mux captions (G1). CourseBuilder's caption step sent Mux an unsigned
+ * /api/coursebuilder/srt/internal URL, which the proxy closes (and which
+ * would serve any resource's SRT by id or slug if opened), and deleted the
+ * old captions before adding the new track. The builder replaces it with a
+ * signed caption route and an add-then-delete Inngest function.
+ */
+
+const SECRET = "test-secret-for-captions";
+const SITE = "https://builder.test";
+
+const h = vi.hoisted(() => ({
+  rows: [] as { id: string; type: string; deletedAt: Date | null; fields: Record<string, unknown> }[],
+  whereSql: [] as string[],
+}));
+
+vi.mock("server-only", () => ({}));
+vi.mock("@/env.mjs", () => ({ env: { NEXTAUTH_SECRET: "test-secret-for-captions", NEXT_PUBLIC_URL: "https://builder.test" } }));
+vi.mock("@/inngest/inngest.server", () => ({
+  inngest: {
+    createFunction: (config: unknown, trigger: unknown, handler: unknown) => ({ config, trigger, handler }),
+  },
+}));
+vi.mock("@/db", () => ({
+  db: {
+    query: {
+      contentResource: {
+        // Renders the real WHERE and answers it the way MySQL would for the
+        // one shape the module may use: exact id, exact type, not deleted.
+        findFirst: async ({ where }: { where: SQL }) => {
+          const rendered = new MySqlDialect().sqlToQuery(where);
+          const { params } = rendered;
+          // Drop the table qualifier: its name carries an env-driven prefix.
+          const sql = rendered.sql.replace(/`[^`]*`\./g, "");
+          h.whereSql.push(rendered.sql);
+          const exact = "(`id` = ? and `type` = ? and `deletedAt` is null)";
+          if (sql !== exact) throw new Error(`unexpected lookup: ${sql}`);
+          const [id, type] = params;
+          const row = h.rows.find((r) => r.id === id && r.type === type && r.deletedAt === null);
+          return row ? { fields: row.fields } : undefined;
+        },
+      },
+    },
+  },
+}));
+
+const { signMuxCaptions, verifyMuxCaptions, signedMuxCaptionsUrl, MUX_CAPTIONS_TTL_SECONDS } = await import(
+  "../../src/server/mux-captions-signature"
+);
+const { serveMuxCaptions, findVideoSrt } = await import("../../src/server/mux-captions");
+const { signTranscriptionCallback } = await import("../../src/coursebuilder/transcription-callback-signature");
+const { builderCoreFunctions, REPLACED_CORE_FUNCTION_IDS } = await import("../../src/inngest/core-functions");
+const captions = await import("../../src/inngest/functions/mux-captions");
+const { decideAccess } = await import("../../src/server/access-policy");
+
+const NOW = 1_800_000_000;
+const SRT = "1\n00:00:00,000 --> 00:00:01,000\nhello\n";
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null;
+const triggerEvent = (fn: unknown) => {
+  const trigger = isRecord(fn) ? fn.trigger : undefined;
+  return isRecord(trigger) ? trigger.event : undefined;
+};
+const configId = (fn: unknown) => {
+  const config = isRecord(fn) ? fn.config : undefined;
+  return isRecord(config) ? config.id : undefined;
+};
+
+const urlFor = (id: string, exp: number, sig: string) =>
+  `${SITE}/api/mux/captions?${new URLSearchParams({ videoResourceId: id, exp: String(exp), sig })}`;
+
+beforeEach(() => {
+  h.rows = [
+    { id: "video_live", type: "videoResource", deletedAt: null, fields: { srt: SRT, muxAssetId: "asset_1" } },
+    { id: "video_gone", type: "videoResource", deletedAt: new Date(0), fields: { srt: SRT } },
+    { id: "video_no_srt", type: "videoResource", deletedAt: null, fields: {} },
+    { id: "post_draft", type: "post", deletedAt: null, fields: { state: "draft", slug: "video_live", srt: SRT } },
+  ];
+  h.whereSql = [];
+});
+
+describe("caption URL signature", () => {
+  const exp = NOW + MUX_CAPTIONS_TTL_SECONDS;
+  const sig = signMuxCaptions(SECRET, "video_live", exp);
+
+  it("accepts its own signature, inside the hour", () => {
+    expect(verifyMuxCaptions(SECRET, "video_live", sig, String(exp), NOW)).toBe(true);
+    expect(verifyMuxCaptions(SECRET, "video_live", sig, String(exp), exp)).toBe(true);
+  });
+
+  it("refuses a bad, expired, too-distant, other-id, other-secret or transcription signature", () => {
+    expect(verifyMuxCaptions(SECRET, "video_live", `${sig.slice(0, -1)}0`, String(exp), NOW)).toBe(false);
+    expect(verifyMuxCaptions(SECRET, "video_live", sig, String(exp), exp + 1)).toBe(false);
+    const far = NOW + 2 * MUX_CAPTIONS_TTL_SECONDS;
+    expect(verifyMuxCaptions(SECRET, "video_live", signMuxCaptions(SECRET, "video_live", far), String(far), NOW)).toBe(false);
+    expect(verifyMuxCaptions(SECRET, "video_other", sig, String(exp), NOW)).toBe(false);
+    expect(verifyMuxCaptions("another-secret", "video_live", sig, String(exp), NOW)).toBe(false);
+    expect(verifyMuxCaptions(undefined, "video_live", sig, String(exp), NOW)).toBe(false);
+    const transcription = signTranscriptionCallback(SECRET, "video_live", exp);
+    expect(verifyMuxCaptions(SECRET, "video_live", transcription, String(exp), NOW)).toBe(false);
+    for (const badExp of [null, "", "12.5", "-1", "1e9", "9999999999999"]) {
+      expect(verifyMuxCaptions(SECRET, "video_live", sig, badExp, NOW)).toBe(false);
+    }
+  });
+
+  it("never issues an unsigned URL", () => {
+    expect(() => signedMuxCaptionsUrl(SITE, undefined, "video_live", NOW)).toThrow();
+    const url = new URL(signedMuxCaptionsUrl(SITE, SECRET, "video_live", NOW));
+    expect(url.pathname).toBe("/api/mux/captions");
+    expect([...url.searchParams.keys()]).toEqual(["videoResourceId", "exp", "sig"]);
+    expect(url.searchParams.get("exp")).toBe(String(NOW + 3600));
+  });
+});
+
+describe("signed caption route", () => {
+  const exp = NOW + 600;
+  const signed = (id: string) => urlFor(id, exp, signMuxCaptions(SECRET, id, exp));
+
+  it("returns only the SRT of a live video for a valid signature", async () => {
+    const response = await serveMuxCaptions(signed("video_live"), SECRET, findVideoSrt, NOW);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(await response.text()).toBe(SRT);
+  });
+
+  it("answers 404, without a lookup, for a bad, expired or other-id signature, or no secret", async () => {
+    const lookup = vi.fn(findVideoSrt);
+    const good = signMuxCaptions(SECRET, "video_live", exp);
+    for (const [url, secret, now] of [
+      [urlFor("video_live", exp, `${good.slice(0, -1)}0`), SECRET, NOW],
+      [urlFor("video_live", exp, good), SECRET, exp + 1],
+      [urlFor("video_live", exp, signMuxCaptions(SECRET, "video_other", exp)), SECRET, NOW],
+      [`${SITE}/api/mux/captions?videoResourceId=video_live`, SECRET, NOW],
+      [signed("video_live"), undefined, NOW],
+    ] as const) {
+      const response = await serveMuxCaptions(url, secret, lookup, now);
+      expect(response.status, url).toBe(404);
+    }
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it("answers 404 for a draft post, a slug, a deleted video and a video with no SRT, even when signed", async () => {
+    // post_draft carries an SRT and the slug "video_live"; neither may leak.
+    for (const id of ["post_draft", "video_gone", "video_no_srt", "missing"]) {
+      const response = await serveMuxCaptions(signed(id), SECRET, findVideoSrt, NOW);
+      expect(response.status, id).toBe(404);
+    }
+    expect(h.whereSql.every((sql) => !sql.includes("JSON_EXTRACT"))).toBe(true);
+  });
+
+  it("is public by its exact path only; the unsigned CourseBuilder SRT path stays closed", () => {
+    const anon = { signedIn: false, roles: [], hasBearer: false };
+    expect(decideAccess("/api/mux/captions", anon)).toBe("allow");
+    expect(decideAccess("/api/coursebuilder/srt/internal", anon)).toBe("deny");
+    expect(decideAccess("/api/coursebuilder/srt", anon)).toBe("deny");
+    expect(decideAccess("/api/mux/captions/extra", anon)).toBe("deny");
+    expect(decideAccess("/api/mux", anon)).toBe("deny");
+  });
+});
+
+describe("the package caption step is filtered out and replaced", () => {
+  it("drops add-srt-mux-asset, and no remaining core function listens for SRT-ready", () => {
+    const srtListeners = (fns: readonly unknown[]) =>
+      fns.filter((fn) => triggerEvent(fn) === VIDEO_SRT_READY_EVENT).map(configId);
+    // If a package bump renames or adds a listener, this fails instead of
+    // letting the old unsigned, delete-first step run alongside ours.
+    expect(srtListeners(courseBuilderCoreFunctions)).toEqual([...REPLACED_CORE_FUNCTION_IDS]);
+    expect(srtListeners(builderCoreFunctions)).toEqual([]);
+    expect(builderCoreFunctions).toHaveLength(courseBuilderCoreFunctions.length - REPLACED_CORE_FUNCTION_IDS.size);
+  });
+
+  it("registers the builder's function on SRT-ready in the Inngest config", () => {
+    expect(triggerEvent(captions.muxCaptions)).toBe(VIDEO_SRT_READY_EVENT);
+    expect(configId(captions.muxCaptions)).toBe(captions.MUX_CAPTIONS_FUNCTION_ID);
+    const config = readFileSync(fileURLToPath(new URL("../../src/inngest/inngest.config.ts", import.meta.url)), "utf8");
+    expect(config).toContain("...builderCoreFunctions.map(");
+    expect(config).not.toContain("courseBuilderCoreFunctions");
+    expect(config).toMatch(/^\t\tmuxCaptions,$/m);
+  });
+});
+
+/** A fake Mux Video API: one asset, and a scripted status for each new track. */
+function fakeMux(options: { assetStatuses?: string[]; newTrackStatuses: string[]; tracks?: { id: string; type: string; status?: string }[] }) {
+  const calls: string[] = [];
+  const posted: Record<string, unknown>[] = [];
+  const assetStatuses = [...(options.assetStatuses ?? ["ready"])];
+  const newStatuses = [...options.newTrackStatuses];
+  let tracks = [...(options.tracks ?? [
+    { id: "video_track", type: "video" },
+    { id: "old_captions", type: "text", status: "ready" },
+  ])];
+  let created = 0;
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  const fetchFake = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    const method = init?.method ?? "GET";
+    calls.push(`${method} ${url.pathname}`);
+    const path = url.pathname.replace("/video/v1/assets/asset_1", "");
+    if (method === "GET" && path === "") {
+      const status = assetStatuses.length > 1 ? assetStatuses.shift() : assetStatuses[0];
+      tracks = tracks.map((t) =>
+        t.id.startsWith("new_") && t.status === "preparing" && newStatuses.length > 0
+          ? { ...t, status: newStatuses.shift() ?? "preparing" }
+          : t,
+      );
+      return json({ data: { id: "asset_1", status, tracks, playback_ids: [] } });
+    }
+    if (method === "POST" && path === "/tracks") {
+      posted.push(JSON.parse(String(init?.body)));
+      created += 1;
+      const track = { id: `new_${created}`, type: "text", status: "preparing" };
+      tracks = [...tracks, track];
+      return json({ data: track }, 201);
+    }
+    if (method === "DELETE" && path.startsWith("/tracks/")) {
+      const id = path.slice("/tracks/".length);
+      tracks = tracks.filter((t) => t.id !== id);
+      return new Response(null, { status: 204 });
+    }
+    return json({ error: "unexpected" }, 500);
+  });
+  return { calls, posted, fetchFake, tracks: () => tracks };
+}
+
+const runCaptions = async (videoResourceId = "video_live") => {
+  const handler = isRecord(captions.muxCaptions) ? captions.muxCaptions.handler : undefined;
+  if (typeof handler !== "function") throw new Error("mux-captions handler not captured");
+  const steps: string[] = [];
+  const result: unknown = await Reflect.apply(handler, undefined, [
+    {
+      event: { name: VIDEO_SRT_READY_EVENT, data: { videoResourceId } },
+      step: {
+        run: async <T,>(name: string, fn: () => Promise<T>) => {
+          steps.push(name);
+          const out = await fn();
+          return out === undefined ? undefined : JSON.parse(JSON.stringify(out));
+        },
+        sleep: async (name: string) => {
+          steps.push(`sleep:${name}`);
+        },
+      },
+    },
+  ]);
+  return { result, steps };
+};
+
+describe("builder caption step: add the signed track, wait for ready, then delete the old", () => {
+  let logs: string[] = [];
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW * 1000);
+    logs = [];
+    for (const level of ["info", "error", "warn"] as const) {
+      vi.spyOn(console, level).mockImplementation((...args: unknown[]) => {
+        logs.push(String(args[0]));
+      });
+    }
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("adds the new track with a signed URL, and deletes the old one only once the new one is ready", async () => {
+    const mux = fakeMux({ assetStatuses: ["preparing", "ready"], newTrackStatuses: ["preparing", "ready"] });
+    vi.stubGlobal("fetch", mux.fetchFake);
+    const { result } = await runCaptions();
+    expect(result).toEqual({ status: "replaced", trackId: "new_1" });
+
+    const add = mux.calls.indexOf("POST /video/v1/assets/asset_1/tracks");
+    const remove = mux.calls.indexOf("DELETE /video/v1/assets/asset_1/tracks/old_captions");
+    expect(add).toBeGreaterThan(-1);
+    expect(remove).toBeGreaterThan(add);
+    // Between the add and the delete, Mux reported the new track twice: preparing, then ready.
+    expect(mux.calls.slice(add + 1, remove).filter((c) => c === "GET /video/v1/assets/asset_1")).toHaveLength(2);
+    expect(mux.calls.filter((c) => c.startsWith("DELETE"))).toEqual(["DELETE /video/v1/assets/asset_1/tracks/old_captions"]);
+    expect(mux.tracks().map((t) => t.id)).toEqual(["video_track", "new_1"]);
+
+    const [body] = mux.posted;
+    const url = new URL(String(isRecord(body) ? body.url : ""));
+    expect(url.origin + url.pathname).toBe(`${SITE}/api/mux/captions`);
+    expect(verifyMuxCaptions(SECRET, url.searchParams.get("videoResourceId"), url.searchParams.get("sig"), url.searchParams.get("exp"), NOW)).toBe(true);
+    expect(url.searchParams.get("videoResourceId")).toBe("video_live");
+    expect(body).toMatchObject({ type: "text", text_type: "subtitles", closed_captions: true, language_code: "en-US" });
+  });
+
+  it("serves Mux the video's SRT from the URL it was given", async () => {
+    const mux = fakeMux({ newTrackStatuses: ["ready"] });
+    vi.stubGlobal("fetch", mux.fetchFake);
+    await runCaptions();
+    const [body] = mux.posted;
+    const response = await serveMuxCaptions(String(isRecord(body) ? body.url : ""), SECRET, findVideoSrt, NOW + 3000);
+    expect(await response.text()).toBe(SRT);
+  });
+
+  it("keeps the old captions when the new track errors, removes the failed one, and logs add-failed", async () => {
+    const mux = fakeMux({ newTrackStatuses: ["errored"] });
+    vi.stubGlobal("fetch", mux.fetchFake);
+    const { result } = await runCaptions();
+    expect(result).toEqual({ status: "add-failed", reason: "errored" });
+    expect(mux.calls.filter((c) => c.startsWith("DELETE"))).toEqual(["DELETE /video/v1/assets/asset_1/tracks/new_1"]);
+    expect(mux.tracks().map((t) => t.id)).toEqual(["video_track", "old_captions"]);
+    const failed = logs.map((l) => JSON.parse(l)).find((l) => isRecord(l) && l.event === "mux.captions.add-failed");
+    expect(failed).toMatchObject({ assetId: "asset_1", videoResourceId: "video_live", trackId: "new_1", reason: "errored" });
+  });
+
+  it("keeps the old captions when the new track never gets ready, after a bounded wait", async () => {
+    const mux = fakeMux({ newTrackStatuses: [] });
+    vi.stubGlobal("fetch", mux.fetchFake);
+    const { result, steps } = await runCaptions();
+    expect(result).toEqual({ status: "add-failed", reason: "timeout" });
+    expect(steps.filter((s) => s.startsWith("sleep:wait for the captions track"))).toHaveLength(captions.TRACK_WAIT_ATTEMPTS);
+    expect(mux.tracks().map((t) => t.id)).toEqual(["video_track", "old_captions"]);
+  });
+
+  it("does nothing to Mux for a video with no asset, and stops on an errored asset", async () => {
+    const mux = fakeMux({ assetStatuses: ["errored"], newTrackStatuses: [] });
+    vi.stubGlobal("fetch", mux.fetchFake);
+    expect((await runCaptions("video_no_srt")).result).toEqual({ status: "no-mux-asset" });
+    expect(mux.calls).toEqual([]);
+    expect((await runCaptions()).result).toEqual({ status: "asset-errored" });
+    expect(mux.calls.some((c) => c.startsWith("POST") || c.startsWith("DELETE"))).toBe(false);
+  });
+
+  it("step ids stay unique, as Inngest requires", async () => {
+    const mux = fakeMux({ assetStatuses: ["preparing", "preparing", "ready"], newTrackStatuses: ["preparing", "ready"] });
+    vi.stubGlobal("fetch", mux.fetchFake);
+    const { steps } = await runCaptions();
+    expect(new Set(steps).size).toBe(steps.length);
+  });
+
+  it("why it is replaced: the package step deletes the old captions first, then sends Mux the unsigned, closed path", async () => {
+    const mux = fakeMux({ newTrackStatuses: [] });
+    vi.stubGlobal("fetch", mux.fetchFake);
+    await addSrtToMuxAssetHandler({
+      event: { name: VIDEO_SRT_READY_EVENT, data: { videoResourceId: "video_live" } },
+      step: {
+        run: async (_name: string, fn: () => unknown) => fn(),
+        sleep: async () => undefined,
+        sendEvent: async () => undefined,
+      },
+      db: { getVideoResource: async () => ({ muxAssetId: "asset_1" }) },
+      siteRootUrl: SITE,
+    } as unknown as Parameters<typeof addSrtToMuxAssetHandler>[0]);
+    const remove = mux.calls.indexOf("DELETE /video/v1/assets/asset_1/tracks/old_captions");
+    const add = mux.calls.indexOf("POST /video/v1/assets/asset_1/tracks");
+    expect(remove).toBeGreaterThan(-1);
+    expect(remove).toBeLessThan(add);
+    const [body] = mux.posted;
+    const url = new URL(String(isRecord(body) ? body.url : ""));
+    expect(url.pathname).toBe("/api/coursebuilder/srt/internal");
+    expect(url.searchParams.has("sig")).toBe(false);
+    expect(decideAccess(url.pathname, { signedIn: false, roles: [], hasBearer: false })).toBe("deny");
+  });
+});

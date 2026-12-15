@@ -1,0 +1,144 @@
+import { env } from '@/env.mjs'
+import { inngest } from '@/inngest/inngest.server'
+import { findVideoMuxAssetId } from '@/server/mux-captions'
+import { signedMuxCaptionsUrl } from '@/server/mux-captions-signature'
+import {
+	addMuxCaptionsTrack,
+	deleteMuxTrack,
+	getMuxAsset,
+} from '@/server/mux-tracks'
+import { NonRetriableError } from 'inngest'
+import { z } from 'zod'
+
+import { VIDEO_SRT_READY_EVENT } from '@coursebuilder/core/events/video'
+
+/**
+ * Puts a video's captions on its Mux asset when its SRT is ready. This
+ * replaces `@coursebuilder/video-processing`'s `add-srt-mux-asset`, which is
+ * filtered out of the core functions (`src/inngest/core-functions.ts`). That
+ * one had two problems:
+ * - it sent Mux an unsigned URL on a path the builder's proxy closes, so
+ *   every fetch got a 401;
+ * - it deleted the asset's caption track before adding the new one, so each
+ *   failed fetch left the lesson with no captions.
+ *
+ * This one sends a signed, hour-long URL, adds the new track first, waits for
+ * Mux to report it ready, and only then removes the old caption tracks. If
+ * the new track errors or never gets ready, the old tracks stay, the new one
+ * is removed, and `mux.captions.add-failed` is logged.
+ */
+
+export const MUX_CAPTIONS_FUNCTION_ID = 'egghead-mux-captions'
+
+/** Asset checks before giving up, and the wait between them: 30 min in all. */
+export const ASSET_WAIT_ATTEMPTS = 60
+export const ASSET_WAIT = '30s'
+/** Track checks before giving up, and the wait before each: 10 min in all. */
+export const TRACK_WAIT_ATTEMPTS = 40
+export const TRACK_WAIT = '15s'
+
+const log = (
+	level: 'info' | 'error',
+	event: string,
+	details: Record<string, unknown>,
+) => console[level](JSON.stringify({ event, ...details }))
+
+export const muxCaptions = inngest.createFunction(
+	{ id: MUX_CAPTIONS_FUNCTION_ID, name: 'Add signed captions to Mux asset' },
+	{ event: VIDEO_SRT_READY_EVENT },
+	async ({ event, step }) => {
+		const parsed = z.string().min(1).safeParse(event.data.videoResourceId)
+		if (!parsed.success) throw new NonRetriableError('No videoResourceId')
+		const videoResourceId = parsed.data
+
+		const assetId = await step.run('find the mux asset', () =>
+			findVideoMuxAssetId(videoResourceId),
+		)
+		if (!assetId) return { status: 'no-mux-asset' }
+
+		let assetReady = false
+		for (let attempt = 0; attempt < ASSET_WAIT_ATTEMPTS; attempt++) {
+			const status = await step.run(
+				`check the mux asset ${attempt}`,
+				async () => (await getMuxAsset(assetId))?.status ?? 'missing',
+			)
+			if (status === 'ready') {
+				assetReady = true
+				break
+			}
+			if (status === 'errored' || status === 'missing') {
+				log('error', 'mux.captions.asset-unusable', {
+					assetId,
+					videoResourceId,
+					status,
+				})
+				return { status: `asset-${status}` }
+			}
+			await step.sleep(`wait for the mux asset ${attempt}`, ASSET_WAIT)
+		}
+		if (!assetReady) {
+			log('error', 'mux.captions.asset-not-ready', { assetId, videoResourceId })
+			return { status: 'asset-not-ready' }
+		}
+
+		const added = await step.run('add the signed captions track', async () => {
+			const asset = await getMuxAsset(assetId)
+			if (!asset) throw new NonRetriableError('Mux asset disappeared')
+			const previousTrackIds = asset.tracks
+				.filter((track) => track.type === 'text')
+				.map((track) => track.id)
+			const url = signedMuxCaptionsUrl(
+				env.NEXT_PUBLIC_URL,
+				env.NEXTAUTH_SECRET,
+				videoResourceId,
+			)
+			const trackId = await addMuxCaptionsTrack(assetId, url)
+			return { trackId, previousTrackIds }
+		})
+
+		let failure = 'timeout'
+		for (let attempt = 0; attempt < TRACK_WAIT_ATTEMPTS; attempt++) {
+			await step.sleep(`wait for the captions track ${attempt}`, TRACK_WAIT)
+			const status = await step.run(
+				`check the captions track ${attempt}`,
+				async () =>
+					(await getMuxAsset(assetId))?.tracks.find(
+						(track) => track.id === added.trackId,
+					)?.status ?? 'missing',
+			)
+			if (status === 'ready') {
+				await step.run('remove the previous captions tracks', async () => {
+					for (const trackId of added.previousTrackIds) {
+						if (trackId !== added.trackId) {
+							await deleteMuxTrack(assetId, trackId)
+						}
+					}
+				})
+				log('info', 'mux.captions.replaced', {
+					assetId,
+					videoResourceId,
+					trackId: added.trackId,
+					removed: added.previousTrackIds.length,
+				})
+				return { status: 'replaced', trackId: added.trackId }
+			}
+			if (status === 'errored' || status === 'missing') {
+				failure = status
+				break
+			}
+		}
+
+		// The old captions stay. Remove the new track so a retry doesn't stack
+		// broken tracks on the asset.
+		log('error', 'mux.captions.add-failed', {
+			assetId,
+			videoResourceId,
+			trackId: added.trackId,
+			reason: failure,
+		})
+		await step.run('remove the failed captions track', () =>
+			deleteMuxTrack(assetId, added.trackId),
+		)
+		return { status: 'add-failed', reason: failure }
+	},
+)
