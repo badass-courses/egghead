@@ -544,7 +544,17 @@ export async function targeted(input: {
   // Native signup rows carry this subject's suppression HMAC, not a user id, until fulfilment.
   // Sign-in link rows (token = user id) arrive through discovery's user-reference hits.
   await read(NATIVE_SIGNUP_INTENT_TABLE, "identityHmac", [match.hmac]);
-  await read("egghead_VerificationToken", "identifier", [signupCheckoutIdentifier(match.hmac)]);
+  // An intent linked by userId (read with the policy tables above) can carry
+  // another HMAC; its checkout token is keyed by that HMAC (Sol r1 data-3).
+  const intentHmacs = (data[NATIVE_SIGNUP_INTENT_TABLE] ?? [])
+    .filter((row) => row["identityHmac"] === match.hmac || row["userId"] === id)
+    .map((row) => row["identityHmac"])
+    .filter((value) => typeof value === "string");
+  await read(
+    "egghead_VerificationToken",
+    "identifier",
+    [match.hmac, ...intentHmacs].map(signupCheckoutIdentifier),
+  );
   const get = (table: string, column = "id") =>
     (data[`egghead_${table}`] ?? []).map((r) => r[column] ?? null);
   // Four edges: user -> customer -> charge -> purchase -> transfer/session.

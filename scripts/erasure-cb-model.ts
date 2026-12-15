@@ -526,19 +526,25 @@ export async function buildPlan(input: {
       );
     }
     // Native signup: the intent row and the checkout token are keyed by this
-    // subject's suppression HMAC; a sign-in link row holds the user id as its token.
-    selected.set(
-      NATIVE_SIGNUP_INTENT_TABLE,
-      (snapshot[NATIVE_SIGNUP_INTENT_TABLE] ?? []).filter(
-        (r) => owns(r) || r["identityHmac"] === hmac,
-      ),
+    // subject's suppression HMAC, or the intent is linked by userId under
+    // another HMAC, whose checkout token goes too (Sol r1 data-3). A sign-in
+    // link row holds the user id as its token.
+    const intents = (snapshot[NATIVE_SIGNUP_INTENT_TABLE] ?? []).filter(
+      (r) => owns(r) || r["identityHmac"] === hmac,
+    );
+    selected.set(NATIVE_SIGNUP_INTENT_TABLE, intents);
+    const checkoutIdentifiers = new Set(
+      [hmac, ...intents.map((r) => r["identityHmac"])]
+        .filter((value) => typeof value === "string")
+        .map(signupCheckoutIdentifier),
     );
     selected.set("egghead_VerificationToken", [
       ...(selected.get("egghead_VerificationToken") ?? []),
       ...rows(snapshot, "VerificationToken").filter(
         (r) =>
           !owns(r) &&
-          (r["identifier"] === signupCheckoutIdentifier(hmac) || isSignupLinkRowFor(r, id)),
+          ((typeof r["identifier"] === "string" && checkoutIdentifiers.has(r["identifier"])) ||
+            isSignupLinkRowFor(r, id)),
       ),
     ]);
     for (const hit of input.payloadMatches ?? []) {

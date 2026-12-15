@@ -3816,6 +3816,70 @@ for (const late of ["intent", "token"] as const)
           : /^ErasureError: NATIVE_SIGNUP_READBACK_FAILED$/,
       );
     }));
+async function plantCheckoutToken(f: Awaited<ReturnType<typeof setup>>, identityHmac: string) {
+  await f.db.execute(
+    "INSERT INTO egghead_VerificationToken (identifier,token,expires,createdAt) VALUES (?,?,'2022-06-02','2022-06-01')",
+    [signupCheckoutIdentifier(identityHmac), sha(`checkout-${identityHmac}`)],
+  );
+}
+
+void test("native signup (Sol r1 data-3): an intent linked by user id under another HMAC takes its own checkout token with it", async () =>
+  fixture(async (f) => {
+    await addNativeSignup(f);
+    const oldAddress = await suppressionHmac("old-address@example.invalid", key);
+    await plantIntent(f, {
+      identityHmac: oldAddress,
+      email: null,
+      userId: "target",
+      state: "fulfilled",
+    });
+    await plantCheckoutToken(f, oldAddress);
+    await f.dry();
+    const tables = await tableCounts(f.out);
+    assert.deepEqual(tables["egghead_NativeSignupIntent"], { delete: 1, anonymize: 0 });
+    assert.deepEqual(tables["egghead_VerificationToken"], { delete: 1, anonymize: 0 });
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: f.http, emit: f.emit }), 0);
+    assert.deepEqual(await intentRows(f), []);
+    assert.deepEqual(await signupTokenRows(f), []);
+  }));
+
+for (const late of ["intent", "token"] as const)
+  void test(`native signup (Sol r1 data-3): an unplanned ${late} keyed by another HMAC but tied to the subject fails the readback`, async () =>
+    fixture(async (f) => {
+      await addNativeSignup(f);
+      const oldAddress = await suppressionHmac("old-address@example.invalid", key);
+      const otherAddress = await suppressionHmac("other-address@example.invalid", key);
+      // The plan sees one userId-linked intent under oldAddress.
+      await plantIntent(f, {
+        identityHmac: oldAddress,
+        email: null,
+        userId: "target",
+        state: "fulfilled",
+      });
+      await f.dry();
+      const apply = await f.applyArgs();
+      await assert.rejects(
+        runCli(apply.argv, f.env, {
+          http: f.http,
+          emit: f.emit,
+          beforeRead: async (phase) => {
+            if (phase !== "deleted-readback") return;
+            // A different HMAC from any the plan or the subject holds, linked by user id.
+            if (late === "intent")
+              await plantIntent(f, {
+                identityHmac: otherAddress,
+                email: null,
+                userId: "target",
+                state: "fulfilled",
+              });
+            // A checkout token under the planned intent's own HMAC.
+            else await plantCheckoutToken(f, oldAddress);
+          },
+        }),
+        /^ErasureError: NATIVE_SIGNUP_READBACK_FAILED$/,
+      );
+    }));
 void test("native signup: an intent row under the erased HMAC that the plan never saw fails the readback", async () =>
   fixture(async (f) => {
     await addNativeSignup(f);
