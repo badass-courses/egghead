@@ -8,7 +8,12 @@ export default defineConfig({
     // Client wire can be replaced without mocking the application DB facade.
     // NextAuth's extensionless Next imports need Vite transformation, as in the
     // web Auth wiring suite. This keeps its real secret selection in the test.
-    server: { deps: { inline: ["drizzle-orm/planetscale-serverless", "next-auth"] } },
+    // @coursebuilder/next reads next/headers.js; inlining it lets the
+    // transcription-callback suite run the real route handler outside a Next
+    // request scope.
+    server: {
+      deps: { inline: ["drizzle-orm/planetscale-serverless", "next-auth", "@coursebuilder/next"] },
+    },
     include: [
       "test/workshops/**/*.test.ts",
       "test/auth/**/*.test.ts",

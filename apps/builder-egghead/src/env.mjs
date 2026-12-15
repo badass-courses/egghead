@@ -29,9 +29,11 @@ export const env = createEnv({
 		NODE_ENV: z
 			.enum(['development', 'test', 'production'])
 			.default('development'),
+		// Also signs transcription callbacks (sec-20261214-049), so production
+		// refuses an empty value.
 		NEXTAUTH_SECRET:
 			process.env.NODE_ENV === 'production'
-				? z.string()
+				? z.string().min(1)
 				: z.string().optional(),
 		NEXTAUTH_URL: z.preprocess(
 			// This makes Vercel deployments not fail if you don't set NEXTAUTH_URL

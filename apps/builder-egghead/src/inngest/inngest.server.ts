@@ -1,4 +1,5 @@
 import { slackProvider } from '@/coursebuilder/slack-provider'
+import { signedTranscriptionCallbackUrl } from '@/coursebuilder/transcription-callback-signature'
 import { courseBuilderAdapter } from '@/db'
 import { env } from '@/env.mjs'
 import {
@@ -93,6 +94,9 @@ const middleware = createInngestMiddleware({
 	transcriptProvider: DeepgramProvider({
 		apiKey: env.DEEPGRAM_API_KEY,
 		callbackUrl: `${callbackBase}/api/coursebuilder/webhook/deepgram`,
+		// Inngest orders transcripts, so it signs the callback URL with the same
+		// secret the webhook checks (sec-20261214-049).
+		getCallbackUrl: signedTranscriptionCallbackUrl(() => env.NEXTAUTH_SECRET),
 	}),
 	notificationProvider: slackProvider,
 	getAuthConfig: getSdkAuthConfig,
