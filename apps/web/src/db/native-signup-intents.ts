@@ -21,7 +21,8 @@ export const NATIVE_SIGNUP_INTENT_STATES = [
  *
  * `identityHmac` is the erasure suppression HMAC of the normalised email, the
  * primary key and the per-identity lock. `email` is nulled once it is no
- * longer needed (fulfilled, parked and resolved, or expired).
+ * longer needed: at fulfilment, or by scheduled retention at expiry (a park
+ * sets expiry 30 days out).
  */
 export const nativeSignupIntents = mysqlTable(
   "NativeSignupIntent",

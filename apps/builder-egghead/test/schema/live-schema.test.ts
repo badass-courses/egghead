@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
-import { getTableColumns, getTableName, is } from "drizzle-orm";
-import { MySqlTable } from "drizzle-orm/mysql-core";
+import { getTableColumns, getTableName, is, SQL } from "drizzle-orm";
+import { getTableConfig, MySqlDialect, MySqlTable } from "drizzle-orm/mysql-core";
 import { getCourseBuilderSchema } from "@coursebuilder/adapter-drizzle/mysql";
 import { expect, it, vi } from "vitest";
 
@@ -29,16 +29,76 @@ const PENDING_REVIEWED_DDL: Record<string, string> = {
 };
 const INDEX_WORDS = new Set(["PRIMARY", "UNIQUE", "KEY", "INDEX", "CONSTRAINT", "FOREIGN"]);
 
-function migrationColumns(sql: string, table: string) {
+/** What both sides can state about a table: per column its type, nullability
+ * and default, then the primary key and every index with its columns and
+ * uniqueness. Character sets and collations are left out: Drizzle cannot
+ * express them, and the reviewed DDL is the authority for them.
+ */
+type TableSpec = { columns: Record<string, string>; keys: string[] };
+
+const normalizeDefault = (value: string) =>
+  value.trim().replace(/^'(.*)'$/, "$1").toLowerCase();
+
+function migrationSpec(sql: string, table: string): TableSpec {
   const start = sql.search(new RegExp(`CREATE TABLE \`?${table}\`? \\(`));
   const end = start < 0 ? -1 : sql.indexOf("\n);", start);
   if (start < 0 || end < 0) throw new Error(`No CREATE TABLE ${table} in its pending DDL`);
   const body = sql.slice(sql.indexOf("(", start) + 1, end);
-  return new Set(
-    [...body.matchAll(/^\s+`?([A-Za-z][A-Za-z0-9_]*)`?\s/gm)]
-      .map((column) => column[1] ?? "")
-      .filter((name) => !INDEX_WORDS.has(name)),
-  );
+  const columns: Record<string, string> = {};
+  const keys: string[] = [];
+  for (const raw of body.split(/,\s*\n/)) {
+    const line = raw.trim().replace(/,$/, "");
+    if (!line) continue;
+    const key = /^(PRIMARY KEY|UNIQUE KEY\s+`?(\w+)`?|KEY\s+`?(\w+)`?)\s*\(([^)]+)\)$/i.exec(line);
+    if (key) {
+      const cols = (key[4] ?? "").split(",").map((c) => c.trim().replaceAll("`", ""));
+      if (/^PRIMARY/i.test(line)) keys.push(`primary(${cols.join(",")})`);
+      else if (/^UNIQUE/i.test(line)) keys.push(`unique ${key[2]}(${cols.join(",")})`);
+      else keys.push(`index ${key[3]}(${cols.join(",")})`);
+      continue;
+    }
+    const column = /^`?([A-Za-z][A-Za-z0-9_]*)`?\s+(.*)$/.exec(line);
+    const name = column?.[1];
+    if (!name || INDEX_WORDS.has(name.toUpperCase())) throw new Error(`Unparsed DDL line: ${line}`);
+    const rest = (column?.[2] ?? "")
+      .replace(/\s+CHARACTER SET\s+\w+/i, "")
+      .replace(/\s+COLLATE\s+\w+/i, "");
+    const type = /^([a-z]+(?:\([^)]*\))?(?:\s+unsigned)?)/i.exec(rest)?.[1]?.toLowerCase();
+    if (!type) throw new Error(`Unparsed DDL type: ${line}`);
+    const notNull = /\bNOT NULL\b/i.test(rest);
+    const fallback = /\bDEFAULT\s+(\S+(?:\([^)]*\))?)/i.exec(rest)?.[1];
+    columns[name] =
+      `${type} ${notNull ? "not null" : "null"} default=${fallback ? normalizeDefault(fallback) : "none"}`;
+  }
+  return { columns, keys: keys.toSorted() };
+}
+
+function drizzleSpec(table: MySqlTable): TableSpec {
+  const dialect = new MySqlDialect();
+  const columns: Record<string, string> = {};
+  for (const column of Object.values(getTableColumns(table))) {
+    const fallback = column.default;
+    const rendered =
+      fallback === undefined
+        ? "none"
+        : is(fallback, SQL)
+          ? normalizeDefault(dialect.sqlToQuery(fallback).sql)
+          : normalizeDefault(String(fallback));
+    columns[column.name] =
+      `${column.getSQLType().toLowerCase()} ${column.notNull ? "not null" : "null"} default=${rendered}`;
+  }
+  const config = getTableConfig(table);
+  const keys = [
+    ...config.columns.filter((column) => column.primary).map((column) => `primary(${column.name})`),
+    ...config.primaryKeys.map((key) => `primary(${key.columns.map((c) => c.name).join(",")})`),
+    ...config.indexes.map(
+      (index) =>
+        `${index.config.unique ? "unique" : "index"} ${index.config.name}(${index.config.columns
+          .map((c) => ("name" in c ? c.name : "?"))
+          .join(",")})`,
+    ),
+  ];
+  return { columns, keys: keys.toSorted() };
 }
 
 it("all builder, web and adapter schema columns exist in the committed live-schema snapshot", async () => {
@@ -51,13 +111,10 @@ it("all builder, web and adapter schema columns exist in the committed live-sche
     const sql = readFileSync(new URL("../fixtures/live-schema.sql", import.meta.url), "utf8");
     expect(sql).not.toMatch(/INSERT\s+INTO|REPLACE\s+INTO|AUTO_INCREMENT=\d/i);
     const live = snapshotColumns(sql);
-    const pending = new Map<string, Set<string>>();
+    const pending = new Map<string, TableSpec>();
     for (const [table, path] of Object.entries(PENDING_REVIEWED_DDL)) {
       expect(live.has(table), `${table} is deployed: remove its pending-DDL entry`).toBe(false);
-      pending.set(
-        table,
-        migrationColumns(readFileSync(new URL(path, import.meta.url), "utf8"), table),
-      );
+      pending.set(table, migrationSpec(readFileSync(new URL(path, import.meta.url), "utf8"), table));
     }
     const missing = new Set<string>();
     let checked = 0;
@@ -70,16 +127,18 @@ it("all builder, web and adapter schema columns exist in the committed live-sche
       const name = getTableName(table);
       if (name.startsWith("_vt_")) continue;
       checked++;
-      const columns = live.get(name) ?? pending.get(name);
+      const pendingSpec = pending.get(name);
+      const columns =
+        live.get(name) ?? (pendingSpec ? new Set(Object.keys(pendingSpec.columns)) : undefined);
       const names = Object.values(getTableColumns(table)).map((column) => column.name);
       for (const column of names) {
         if (!columns?.has(column)) missing.add(`${name}.${column}`);
       }
-      // Pending DDL must be exactly what the code reads: no extra columns either.
-      if (!live.has(name) && pending.has(name))
-        expect([...(pending.get(name) ?? [])].toSorted(), `${name} pending DDL`).toEqual(
-          names.toSorted(),
-        );
+      // Pending DDL must be exactly what the code declares (Sol r1 finding):
+      // the same columns with the same type, nullability and default, and the
+      // same primary key and indexes. Not just the names.
+      if (!live.has(name) && pendingSpec)
+        expect(drizzleSpec(table), `${name} pending DDL`).toEqual(pendingSpec);
     }
     expect(checked).toBeGreaterThan(30);
     const gaps = [...missing].toSorted();
@@ -109,4 +168,31 @@ it("the snapshot parser fails closed and distinguishes missing columns", () => {
     "CREATE TABLE `_vt_internal` (\n  `id` int\n);\nCREATE TABLE `sample` (\n  `id` int\n);",
   );
   expect([...withInternal.keys()]).toEqual(["sample"]);
+});
+
+it("the pending-DDL comparison sees type, nullability, default and key drift, not just names", () => {
+  const ddl = (body: string) => `CREATE TABLE sample (\n${body}\n);`;
+  const base = migrationSpec(
+    ddl(
+      "  id CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,\n  n INT UNSIGNED NOT NULL DEFAULT 0,\n  at DATETIME(3) NULL,\n  PRIMARY KEY (id),\n  KEY sample_at_idx (at)",
+    ),
+    "sample",
+  );
+  expect(base).toEqual({
+    columns: {
+      id: "char(64) not null default=none",
+      n: "int unsigned not null default=0",
+      at: "datetime(3) null default=none",
+    },
+    keys: ["index sample_at_idx(at)", "primary(id)"],
+  });
+  for (const drift of [
+    "  id CHAR(36) NOT NULL,\n  n INT UNSIGNED NOT NULL DEFAULT 0,\n  at DATETIME(3) NULL,\n  PRIMARY KEY (id),\n  KEY sample_at_idx (at)",
+    "  id CHAR(64) NOT NULL,\n  n INT UNSIGNED NULL DEFAULT 0,\n  at DATETIME(3) NULL,\n  PRIMARY KEY (id),\n  KEY sample_at_idx (at)",
+    "  id CHAR(64) NOT NULL,\n  n INT UNSIGNED NOT NULL DEFAULT 1,\n  at DATETIME(3) NULL,\n  PRIMARY KEY (id),\n  KEY sample_at_idx (at)",
+    "  id CHAR(64) NOT NULL,\n  n INT UNSIGNED NOT NULL DEFAULT 0,\n  at DATETIME(3) NULL,\n  PRIMARY KEY (id),\n  UNIQUE KEY sample_at_idx (at)",
+    "  id CHAR(64) NOT NULL,\n  n INT UNSIGNED NOT NULL DEFAULT 0,\n  at DATETIME(3) NULL,\n  PRIMARY KEY (id)",
+  ])
+    expect(migrationSpec(ddl(drift), "sample")).not.toEqual(base);
+  expect(() => migrationSpec(ddl("  FOREIGN KEY (x) REFERENCES y (id)"), "sample")).toThrow();
 });
