@@ -1,4 +1,4 @@
-'use server'
+import 'server-only'
 
 import { eggheadPgQuery } from '@/db/eggheadPostgres'
 import { EggheadApiError } from '@/errors/egghead-api-error'

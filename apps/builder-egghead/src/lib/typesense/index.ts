@@ -8,5 +8,4 @@ export * from './types'
 // Re-export client utilities
 export * from './client'
 
-// Re-export post operations
-export * from './post'
+// Post operations are server-only: import them from './post' directly.

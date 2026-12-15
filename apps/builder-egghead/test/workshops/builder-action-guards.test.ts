@@ -19,14 +19,13 @@ const PUBLIC_ACTIONS = new Set([
 	// No data access: logs or redirects only.
 	'app/(content)/posts/[slug]/edit/actions.ts#onPostPublish',
 	'app/(content)/prompts/[slug]/edit/actions.ts#onPromptSave',
-	// Latent: reached only through barrel modules (lib/egghead, lib/posts) that a
-	// client file imports for constants and types; no client code calls them.
-	// They also run for device-token API routes and Inngest, which have no
-	// session, so the fix is moving them into server-only modules (follow-up).
+	// Latent: reached only through barrel modules (lib/posts) that a client file
+	// imports for constants and types; no client code calls them. They also run
+	// for device-token API routes and Inngest, which have no session, so the fix
+	// is moving them into server-only modules (follow-up; lib/egghead is done).
 	'lib/posts/read.ts#getAllPostIds',
 	'lib/posts/read.ts#getPost',
 	'lib/posts/write.ts#writePostUpdateToDatabase',
-	'lib/egghead/tags.ts#writeLegacyTaggingsToEgghead',
 ])
 
 const files: string[] = []
