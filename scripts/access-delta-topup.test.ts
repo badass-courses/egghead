@@ -18,6 +18,7 @@ const empty: CbSnapshot = {
   memberships: [],
   organizationIds: [],
   exportEmailKeys: {},
+  handedOver: [],
 };
 const base = parseRailsAccessExport(novemberExportText());
 

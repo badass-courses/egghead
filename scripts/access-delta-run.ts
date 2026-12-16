@@ -1297,6 +1297,8 @@ export function buildReceipt(
     heldOrganizationReach: orgReach,
     identityOps,
     heldSeatFlags: plan.heldSeatFlags,
+    /** R5: ops withheld because CourseBuilder owns the team (the `handed_over` count). */
+    handedOver: plan.handedOver,
     overGrantAcceptedBySeatFlagKeep: overGrantAccepted,
     overGrantAcceptedByHold,
     afterIdentityPass: analysis.afterIdentityPass,

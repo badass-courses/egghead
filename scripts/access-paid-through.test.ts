@@ -21,6 +21,7 @@ const EMPTY: CbSnapshot = {
   entitlements: [],
   memberships: [],
   organizationIds: [],
+  handedOver: [],
 };
 const base = parseRailsAccessExport(novemberExportText());
 function required<T>(value: T | undefined): T {

@@ -11,7 +11,14 @@ import {
 } from "@egghead/core/erasure-suppression";
 import { erasureSuppression } from "../db/erasure-suppression";
 import type { getEggheadDatabase } from "../db/adapter";
-import { entitlements, organization, organizationMemberships, users } from "../db/schema";
+import {
+  entitlements,
+  organization,
+  organizationMemberships,
+  subscription,
+  users,
+} from "../db/schema";
+import { adoptedTeam, type HandedOverTeam } from "./handed-over";
 import {
   DELTA_OWNED_SOURCE_TYPES,
   normalizeEmail,
@@ -70,6 +77,11 @@ export class UserCreateCollisionError extends Error {
 /** A link or email update found the user changed since the plan; the batch rolls back. */
 export class UserWriteConflictError extends Error {
   override readonly name = "UserWriteConflictError";
+}
+
+/** An op reached a team CourseBuilder adopted after the plan (R5); the batch rolls back. */
+export class HandedOverConflictError extends Error {
+  override readonly name = "HandedOverConflictError";
 }
 
 function chunks<T>(values: readonly T[], size: number): T[][] {
@@ -284,6 +296,33 @@ async function readAll(
       .orderBy(asc(entitlements.id))
       .limit(options.pageSize),
   );
+  // R5: teams CourseBuilder adopted. Every marked row, not only the export's
+  // organizations: the revoke loops walk every imported row in the snapshot.
+  const markedSubscriptions = await readPages(options.pageSize, (afterId) =>
+    reader
+      .select({
+        id: subscription.id,
+        organizationId: subscription.organizationId,
+        fields: subscription.fields,
+      })
+      .from(subscription)
+      .where(
+        and(
+          gt(subscription.id, afterId),
+          sql`JSON_EXTRACT(${subscription.fields}, '$.handover') IS NOT NULL`,
+        ),
+      )
+      .orderBy(asc(subscription.id))
+      .limit(options.pageSize),
+  );
+  const handedOver = markedSubscriptions
+    .flatMap((row): HandedOverTeam[] => {
+      const team = adoptedTeam(row.fields, row.organizationId);
+      return team ? [team] : [];
+    })
+    .toSorted((a, b) =>
+      a.organizationId < b.organizationId ? -1 : a.organizationId > b.organizationId ? 1 : 0,
+    );
   const membershipRows = await readPages(options.pageSize, (afterId) =>
     reader
       .select({
@@ -363,6 +402,7 @@ async function readAll(
       }),
     ),
     organizationIds: organizationRows.map((row) => row.id).toSorted(),
+    handedOver,
   };
 }
 
@@ -528,8 +568,68 @@ async function assertOpNotSuppressed(writer: Writer, op: DeltaOp) {
     throw new Error("Erasure suppression matched; access batch rolled back");
 }
 
+/** The organization an op writes into, or null for identity ops. */
+async function organizationOf(writer: Writer, op: DeltaOp): Promise<string | null> {
+  switch (op.kind) {
+    case "organization_create":
+      return op.organization.id;
+    case "membership_create":
+    case "membership_update":
+      return op.membership.organizationId;
+    case "entitlement_grant":
+    case "entitlement_extend":
+    case "entitlement_update":
+      return op.entitlement.organizationId;
+    case "membership_revoke": {
+      const [row] = await writer
+        .select({ organizationId: organizationMemberships.organizationId })
+        .from(organizationMemberships)
+        .where(eq(organizationMemberships.id, op.membershipId));
+      return row?.organizationId ?? null;
+    }
+    case "entitlement_revoke":
+    case "entitlement_expire": {
+      const [row] = await writer
+        .select({ organizationId: entitlements.organizationId })
+        .from(entitlements)
+        .where(eq(entitlements.id, op.entitlementId));
+      return row?.organizationId ?? null;
+    }
+    case "user_create":
+    case "user_link":
+    case "user_email_update":
+      break;
+  }
+  return null;
+}
+
+/**
+ * R5: an adoption that committed after the plan was read must stop this batch.
+ * A locking read on `egghead_Subscription.organizationId_idx` (in the 2026-12-10
+ * production schema readback) waits for an adoption in flight and then sees its
+ * marker; once this read holds the key, an adoption's insert for the same
+ * organization waits for this batch instead, and its own locked re-read sees
+ * what the batch wrote. Every imported team row carries its organization.
+ */
+async function assertOpNotHandedOver(writer: Writer, op: DeltaOp) {
+  const organizationId = await organizationOf(writer, op);
+  if (organizationId === null) return;
+  const rows = await writer
+    .select({ organizationId: subscription.organizationId, fields: subscription.fields })
+    .from(subscription)
+    .where(eq(subscription.organizationId, organizationId))
+    .for("share");
+  if (rows.some((row) => adoptedTeam(row.fields, row.organizationId) !== null)) {
+    throw new HandedOverConflictError(
+      "An op reached a team CourseBuilder adopted after the plan. " +
+        "Nothing in this batch was written. Dry-run into a NEW --out folder, review it and --apply that plan; this partial apply is safe to leave.",
+    );
+  }
+}
+
 async function writeOp(writer: Writer, op: DeltaOp, now: Date) {
   await assertOpNotSuppressed(writer, op);
+  await assertOpNotHandedOver(writer, op);
   switch (op.kind) {
     case "user_create":
       return createUser(writer, op, now);

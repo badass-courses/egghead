@@ -8,6 +8,7 @@
 
 import {
   DELTA_OWNED_SOURCE_TYPES,
+  projectionIds,
   subscriptionPaidThrough,
   type CbEntitlement,
   type CbMembership,
@@ -45,6 +46,11 @@ export function railsGrantsByUser(
   railsExport: RailsAccessExport,
   extra: readonly ExtraRailsGrant[] = [],
   nowMs: number = Date.parse(railsExport.manifest.exportedAt),
+  /**
+   * Organizations CourseBuilder adopted (R5): their roster is CourseBuilder's,
+   * so Rails' seats on them say nothing about what CourseBuilder should grant.
+   */
+  handedOverOrganizations: ReadonlySet<string> = new Set(),
 ): Map<string, GrantMap> {
   const result = new Map<string, GrantMap>();
   const grants = (railsUserId: string) => {
@@ -64,6 +70,7 @@ export function railsGrantsByUser(
   }
   for (const sub of railsExport.subscriptions) {
     if (!sub.railsAccountId || !subscriptionPaidThrough(sub, nowMs)) continue;
+    if (handedOverOrganizations.has(projectionIds.organization(sub.railsAccountId))) continue;
     for (const member of sub.members) {
       if (!member.hasMemberRole) continue;
       addGrant(
@@ -251,7 +258,12 @@ export function compareShadow(
   nowMs: number,
   extra: readonly ExtraRailsGrant[] = [],
 ): ShadowResult {
-  const railsGrants = railsGrantsByUser(railsExport, extra, nowMs);
+  const railsGrants = railsGrantsByUser(
+    railsExport,
+    extra,
+    nowMs,
+    new Set(snapshot.handedOver.map((team) => team.organizationId)),
+  );
   const index = indexSnapshot(snapshot, nowMs);
   const railsByCbUser = new Map<string, string[]>();
   const users: UserShadow[] = [];

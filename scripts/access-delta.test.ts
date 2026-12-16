@@ -43,6 +43,7 @@ import {
   type GateInputs,
 } from "../apps/web/src/access/rails-access-delta-plan";
 import type { AccessEntitlementRow } from "../apps/web/src/access/evaluate";
+import { adoptedTeam, HandoverMarkerError } from "../apps/web/src/access/handed-over";
 import { findUserShadow } from "../apps/web/src/access/rails-access-shadow";
 import {
   CB_NATIVE_LINK_USER,
@@ -153,6 +154,7 @@ function julySnapshot(): CbSnapshot {
           emails.has(emailUniquenessKey(user.email)),
       ),
     exportEmailKeys: {},
+    handedOver: [],
     entitlements: july.entitlements,
     memberships: july.memberships,
     organizationIds: july.organizations
@@ -2756,6 +2758,131 @@ void describe(
       await docker?.getEggheadMysqlPool().end();
     });
 
+    /** Do in MySQL what S5's adoption leaves behind for team 9004 (see adoptedSnapshot). */
+    async function adoptTeamInDatabase() {
+      await query(
+        "UPDATE egghead_Entitlement SET deletedAt = ? WHERE sourceType = 'rails_account_subscription' AND sourceId = ?",
+        [new Date(ADOPTED_AT), ADOPTED_SUB],
+      );
+      await query(
+        "UPDATE egghead_OrganizationMembership SET fields = JSON_SET(COALESCE(fields, JSON_OBJECT()), '$.hasAccountMemberRole', CAST('false' AS JSON)) WHERE organizationId = ?",
+        [ADOPTED_ORG],
+      );
+      await query(
+        `INSERT INTO egghead_Entitlement
+           (id, entitlementType, userId, organizationId, organizationMembershipId, sourceType, sourceId, metadata, expiresAt)
+         VALUES (?, 'egghead_all_access_subscription', ?, ?, ?, 'stripe_subscription', 'cb-team-subscription', '{}', ?)`,
+        [
+          CB_TEAM_GRANT,
+          ids.user("105"),
+          ADOPTED_ORG,
+          ids.membership("8005"),
+          new Date("2026-12-31T00:00:00.000Z"),
+        ],
+      );
+      await query(
+        "INSERT INTO egghead_Subscription (id, organizationId, productId, merchantSubscriptionId, status, fields) VALUES ('cb_sub_adopted_7004', ?, 'product-team', 'msub-adopted-7004', 'active', ?)",
+        [ADOPTED_ORG, JSON.stringify({ seats: 5, handover: handoverMarker("adopted") })],
+      );
+    }
+
+    /** Every row of the adopted team, whole, ordered. */
+    async function teamRows() {
+      return {
+        entitlements: await query(
+          "SELECT * FROM egghead_Entitlement WHERE organizationId = ? OR (sourceType = 'rails_account_subscription' AND sourceId = ?) ORDER BY id",
+          [ADOPTED_ORG, ADOPTED_SUB],
+        ),
+        memberships: await query(
+          "SELECT * FROM egghead_OrganizationMembership WHERE organizationId = ? ORDER BY id",
+          [ADOPTED_ORG],
+        ),
+        subscriptions: await query("SELECT * FROM egghead_Subscription ORDER BY id"),
+      };
+    }
+
+    void test("R5: the real import after an adoption leaves the team exactly as adoption left it", async () => {
+      await resetToJuly();
+      await adoptTeamInDatabase();
+      const teamBefore = await teamRows();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-r5-"));
+      try {
+        const file = await writeExportIn(dir, "november.jsonl", novemberData(), 60_000);
+        const out = path.join(dir, "run");
+        const dry = await cli(["--export", file, "--out", out]);
+        assert.equal(dry.code, 0, dry.stderr);
+        assert.match(dry.stderr, /gate pass/);
+        const applied = await apply(file, out, ["--expect-plan", await planShaIn(out)]);
+        assert.equal(applied.code, 0, applied.stderr);
+        const receipt: unknown = JSON.parse(await readFile(path.join(out, "receipt.json"), "utf8"));
+        assert.ok(typeof receipt === "object" && receipt !== null && "handedOver" in receipt);
+        const handedOver = receipt.handedOver;
+        assert.ok(typeof handedOver === "object" && handedOver !== null && "teams" in handedOver);
+        assert.equal(handedOver.teams, 1);
+        // The team, byte for byte: closed imported grants, cleared flags, CourseBuilder's grant.
+        assert.deepEqual(await teamRows(), teamBefore);
+        // The import did run: 101's July seat (no expiry) now carries Rails' period end.
+        const renewed = await query(
+          "SELECT DATE_FORMAT(expiresAt, '%Y-%m-%d') AS at FROM egghead_Entitlement WHERE id = ?",
+          [ids.seatEntitlement("9001", "8001")],
+        );
+        const renewedAt = renewed[0]?.["at"];
+        assert.ok(typeof renewedAt === "string" && /^\d{4}-\d{2}-\d{2}$/.test(renewedAt));
+        // Access is CourseBuilder's roster: 105 kept, 107 removed, 106 never added.
+        assert.equal((await runtimeAccess(ids.user("105"))).granted, true);
+        assert.equal((await runtimeAccess(ids.user("107"))).granted, false);
+        assert.equal((await runtimeAccess(ids.user("106"))).granted, false);
+        // A second run plans nothing.
+        const again = await cli(["--export", file, "--out", path.join(dir, "again")]);
+        assert.match(again.stderr, /dry-run: 0 changes/);
+
+        // A handback hands the team back: the import owns it again.
+        await query(
+          "UPDATE egghead_Subscription SET fields = JSON_SET(fields, '$.handover.state', 'released') WHERE id = 'cb_sub_adopted_7004'",
+        );
+        const released = run.analyze(
+          railsExport,
+          await store.readCbSnapshot(db, railsExport, SMALL),
+          NOW_MS,
+        );
+        assert.equal(released.plan.handedOver.teams, 0);
+        assert.ok(
+          released.plan.ops.some(
+            (op) => op.kind === "membership_update" && op.membership.id === ids.membership("8005"),
+          ),
+        );
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    void test("R5: an adoption that commits between plan and apply rolls the whole batch back", async () => {
+      await resetToJuly();
+      const plan = run.analyze(
+        railsExport,
+        await store.readCbSnapshot(db, railsExport, SMALL),
+        NOW_MS,
+      ).plan;
+      assert.ok(plan.ops.some((op) => inAdoptedTeam(op, adoptedSnapshot())));
+      await adoptTeamInDatabase();
+      const checksum = () => query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+      const rowsBefore = await checksum();
+      await assert.rejects(
+        applyAll(plan.ops, cursorFor(plan.ops), { batchSize: 10_000 }),
+        (error: unknown) => error instanceof Error && error.name === "HandedOverConflictError",
+      );
+      assert.deepEqual(await checksum(), rowsBefore);
+    });
+
+    void test("R5: a malformed handover marker refuses the snapshot read", async () => {
+      await resetToJuly();
+      await query(
+        "INSERT INTO egghead_Subscription (id, organizationId, productId, merchantSubscriptionId, status, fields) VALUES ('cb_sub_bad', ?, 'p', 'm', 'active', ?)",
+        [ADOPTED_ORG, JSON.stringify({ handover: { state: "adopted" } })],
+      );
+      await assert.rejects(store.readCbSnapshot(db, railsExport, SMALL), HandoverMarkerError);
+    });
+
     for (const side of ["source", "target"]) {
       void test(`access refuses crossed-address identity when ${side} is suppressed`, async () => {
         await resetToJuly();
@@ -3939,3 +4066,203 @@ void describe(
     });
   },
 );
+
+// ---------------------------------------------------------------------------
+// R5 (team-seats S5, ADR-0001 item 9): the import skips teams CourseBuilder adopted.
+
+const ADOPTED_SUB = "9004";
+const ADOPTED_ORG = ids.org("7004");
+const ADOPTED_AT = "2026-11-18T00:00:00.000Z";
+/** CourseBuilder's own grant for the member it kept (S5: 107 was removed in CourseBuilder). */
+const CB_TEAM_GRANT = "eh_ent_cb_team_105";
+
+/** The marker S5's `adoptHandedOver` writes into `egghead_Subscription.fields.handover`. */
+function handoverMarker(state: "adopted" | "released") {
+  return {
+    state,
+    source: "rails_account_subscription",
+    sourceId: ADOPTED_SUB,
+    organizationId: ADOPTED_ORG,
+    adoptedAt: Date.parse(ADOPTED_AT),
+    releasedAt: state === "released" ? Date.parse(ADOPTED_AT) + 1000 : null,
+    closedGrantIds: [ids.subOrgEntitlement("9004", "7004"), ids.seatEntitlement("9004", "8005")],
+    clearedMembershipIds: [ids.membership("8005"), ids.membership("8007")],
+  };
+}
+
+function isMembershipOp(op: DeltaOp) {
+  return op.kind.startsWith("membership_");
+}
+
+/** True when an op writes into the adopted team. */
+function inAdoptedTeam(op: DeltaOp, snapshot: CbSnapshot) {
+  const teamRows = new Set([
+    ...snapshot.entitlements
+      .filter(
+        (row) =>
+          row.organizationId === ADOPTED_ORG ||
+          (row.sourceType === "rails_account_subscription" && row.sourceId === ADOPTED_SUB),
+      )
+      .map((row) => row.id),
+    ...snapshot.memberships
+      .filter((row) => row.organizationId === ADOPTED_ORG)
+      .map((row) => row.id),
+  ]);
+  switch (op.kind) {
+    case "membership_create":
+    case "membership_update":
+      return op.membership.organizationId === ADOPTED_ORG;
+    case "entitlement_grant":
+    case "entitlement_extend":
+    case "entitlement_update":
+      return (
+        op.entitlement.organizationId === ADOPTED_ORG || op.entitlement.sourceId === ADOPTED_SUB
+      );
+    case "membership_revoke":
+      return teamRows.has(op.membershipId);
+    case "entitlement_revoke":
+    case "entitlement_expire":
+      return teamRows.has(op.entitlementId);
+    case "organization_create":
+      return op.organization.id === ADOPTED_ORG;
+    default:
+      return false;
+  }
+}
+
+/** The July snapshot after S5 adopted team 9004: imported grants closed, flags cleared, 105 kept. */
+function adoptedSnapshot(): CbSnapshot {
+  const july = julySnapshot();
+  return {
+    ...july,
+    entitlements: [
+      ...july.entitlements.map((row) =>
+        row.sourceType === "rails_account_subscription" && row.sourceId === ADOPTED_SUB
+          ? Object.assign({}, row, { deletedAt: ADOPTED_AT })
+          : row,
+      ),
+      {
+        id: CB_TEAM_GRANT,
+        entitlementType: "egghead_all_access_subscription",
+        userId: ids.user("105"),
+        organizationId: ADOPTED_ORG,
+        organizationMembershipId: ids.membership("8005"),
+        sourceType: "stripe_subscription",
+        sourceId: "cb-team-subscription",
+        metadata: {},
+        expiresAt: "2026-12-31T00:00:00.000Z",
+        deletedAt: null,
+      },
+    ],
+    memberships: july.memberships.map((row) =>
+      row.organizationId === ADOPTED_ORG
+        ? Object.assign({}, row, {
+            fields: Object.assign({}, row.fields, { hasAccountMemberRole: false }),
+          })
+        : row,
+    ),
+    handedOver: [{ sourceId: ADOPTED_SUB, organizationId: ADOPTED_ORG }],
+  };
+}
+
+void describe("R5: the import skips teams CourseBuilder adopted (pure)", () => {
+  const railsExport = parseRailsAccessExport(novemberExportText());
+  const adopted = adoptedSnapshot();
+  const unprotected: CbSnapshot = { ...adopted, handedOver: [] };
+
+  void test("without the skip, one run after an adoption reopens Rails access and resets the member flag", () => {
+    // The hazard R5 closes, shown on the same data.
+    const ops = analyze(railsExport, unprotected, NOW_MS).plan.ops;
+    const reopen = opFor(ops, "entitlement_update", ids.seatEntitlement("9004", "8005"));
+    assert.ok(reopen ?? opFor(ops, "entitlement_grant", ids.seatEntitlement("9004", "8005")));
+    const flag = ops.find(
+      (op) => op.kind === "membership_update" && op.membership.id === ids.membership("8005"),
+    );
+    assert.ok(flag && flag.kind === "membership_update");
+    assert.equal(flag.membership.fields["hasAccountMemberRole"], true);
+  });
+
+  void test("with the skip, no op touches the adopted team, every withheld op is counted, nothing else moves", () => {
+    const protectedPlan = analyze(railsExport, adopted, NOW_MS).plan;
+    const unprotectedPlan = analyze(railsExport, unprotected, NOW_MS).plan;
+    assert.deepEqual(
+      protectedPlan.ops.filter((op) => inAdoptedTeam(op, adopted)).map((op) => op.key),
+      [],
+    );
+    const withheld = unprotectedPlan.ops.filter((op) => inAdoptedTeam(op, adopted));
+    assert.deepEqual(protectedPlan.handedOver, {
+      teams: 1,
+      entitlementOps: withheld.filter((op) => !isMembershipOp(op)).length,
+      membershipOps: withheld.filter(isMembershipOp).length,
+    });
+    assert.ok(protectedPlan.handedOver.entitlementOps > 0);
+    assert.ok(protectedPlan.handedOver.membershipOps > 0);
+    // No ruling is asked for: CourseBuilder's grant on the team holds no seat flag.
+    assert.deepEqual(
+      protectedPlan.heldSeatFlags.filter((held) => held.organizationId === ADOPTED_ORG),
+      [],
+    );
+    // Every other op is the same, identities included.
+    const others = unprotectedPlan.ops.filter((op) => !inAdoptedTeam(op, adopted));
+    const kept = new Set(protectedPlan.ops.map((op) => op.key));
+    assert.deepEqual(
+      others.filter((op) => !kept.has(op.key)).map((op) => op.kind),
+      [],
+    );
+    assert.equal(
+      protectedPlan.ops.every((op) => others.some((other) => other.key === op.key)),
+      true,
+    );
+  });
+
+  void test("the shadow drops Rails' seats on the adopted team, so the gate passes and counts handed_over", () => {
+    const analysis = analyze(railsExport, adopted, NOW_MS);
+    const receipt = buildReceipt(railsExport, analysis, CTX);
+    assert.deepEqual(receipt.handedOver, analysis.plan.handedOver);
+    assert.deepEqual(receipt.gate.failures, []);
+    assert.equal(receipt.gate.pass, true);
+    // 106 (Rails' new seat) and 107 (removed in CourseBuilder) are not under-granted.
+    for (const rails of ["106", "107"]) {
+      const user = analysis.after.users.find((row) => row.railsUserIds.includes(rails));
+      assert.deepEqual(user?.underGrant ?? [], [], rails);
+    }
+  });
+});
+
+void describe("R5: the handover marker (pure)", () => {
+  void test("adopted is a team; released, absent or empty fields are not", () => {
+    assert.deepEqual(adoptedTeam({ handover: handoverMarker("adopted") }, ADOPTED_ORG), {
+      sourceId: ADOPTED_SUB,
+      organizationId: ADOPTED_ORG,
+    });
+    assert.deepEqual(
+      adoptedTeam(JSON.stringify({ handover: handoverMarker("adopted"), seats: 5 }), ADOPTED_ORG),
+      { sourceId: ADOPTED_SUB, organizationId: ADOPTED_ORG },
+    );
+    assert.equal(adoptedTeam({ handover: handoverMarker("released") }, ADOPTED_ORG), null);
+    assert.equal(adoptedTeam({ seats: 5 }, ADOPTED_ORG), null);
+    assert.equal(adoptedTeam(null, null), null);
+  });
+
+  void test("a marker that does not parse, or names another organization, refuses (value-free)", () => {
+    for (const fields of [
+      { handover: { state: "adopted" } },
+      { handover: { ...handoverMarker("adopted"), state: "maybe" } },
+      { handover: { ...handoverMarker("adopted"), sourceId: "" } },
+      "not json",
+      [1, 2],
+    ]) {
+      assert.throws(
+        () => adoptedTeam(fields, ADOPTED_ORG),
+        (error: unknown) =>
+          error instanceof HandoverMarkerError &&
+          !error.message.includes(ADOPTED_SUB) &&
+          !error.message.includes(ADOPTED_ORG),
+      );
+    }
+    assert.throws(
+      () => adoptedTeam({ handover: handoverMarker("adopted") }, ids.org("7001")),
+      HandoverMarkerError,
+    );
+  });
+});

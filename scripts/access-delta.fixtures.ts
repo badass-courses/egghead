@@ -615,6 +615,19 @@ export const FIXTURE_DDL = [
     KEY created_at_idx (createdAt),
     KEY organizationId_idx (organizationId)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci`,
+  // Read for team handover markers (R5); as in the 2026-12-10 production readback.
+  `CREATE TABLE egghead_Subscription (
+    id varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL,
+    organizationId varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+    productId varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL,
+    createdAt timestamp(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    merchantSubscriptionId varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL,
+    status varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'active',
+    fields json DEFAULT NULL,
+    PRIMARY KEY (id),
+    KEY organizationId_idx (organizationId),
+    KEY merchantSubscriptionId_idx (merchantSubscriptionId)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 ];
 
 export const FIXTURE_TABLES = [
@@ -623,4 +636,5 @@ export const FIXTURE_TABLES = [
   "egghead_Entitlement",
   "egghead_Organization",
   "egghead_OrganizationMembership",
+  "egghead_Subscription",
 ];
