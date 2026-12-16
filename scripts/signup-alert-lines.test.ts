@@ -17,18 +17,20 @@ await test("every console.error under the signup code ends in alert=<code>", () 
   ]);
 });
 
-await test("the scan catches a bare alarm, a dynamic line and a missing argument", () => {
+await test("the scan catches a bare alarm, a dynamic line, a missing or extra argument and element access", () => {
   const scan = scanAlertLines(
     "fixture.ts",
     [
       'const BARE = "[signup] Something failed";',
       'const OK = "[signup] Fine" + " alert=fine";',
-      "export function run(email: string) {",
+      "export function run(email: string, error: unknown) {",
       "  console.error(BARE);",
       "  console.error(`[signup] ${email} alert=leak`);",
       "  console.error();",
       "  console.error(OK);",
       '  console.error("[signup] Broken alert=Bad Code");',
+      "  console.error(OK, error);",
+      '  console["error"](OK);',
       "}",
     ].join("\n"),
   );
@@ -40,6 +42,8 @@ await test("the scan catches a bare alarm, a dynamic line and a missing argument
       [5, "first argument is not a fixed string"],
       [6, "first argument is not a fixed string"],
       [8, "line does not end in alert=<code>"],
+      [9, "more than one argument"],
+      [10, "console accessed by element"],
     ],
   );
 });

@@ -6,7 +6,6 @@ import { getCurrentUser } from "../../../coursebuilder/current-user";
 import { getSiteUrl } from "../../../coursebuilder/stripe-provider";
 import { getEggheadRuntime } from "../../../db/local-docker";
 import { isEggheadFreeMode } from "../../../free-mode";
-import { safeErrorSummary } from "../../../subscriptions/alerts";
 import {
   membershipCheckoutOrigin,
   subscriptionCheckoutReady,
@@ -58,8 +57,9 @@ export async function continueNativeSignupCheckout(formData: FormData) {
       },
       runtimeSignupCheckoutDeps(getSiteUrl()),
     );
-  } catch (error) {
-    console.error(SIGNUP_CHECKOUT_FAILURE, safeErrorSummary(error));
+  } catch {
+    // One fixed line: no error detail beside it (the signup alarm fence).
+    console.error(SIGNUP_CHECKOUT_FAILURE);
     redirect(`${individualPricing(plan)}&error=checkout`);
   }
   if (outcome.kind === "redirect") redirect(outcome.url);

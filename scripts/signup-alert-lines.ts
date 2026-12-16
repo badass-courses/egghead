@@ -53,6 +53,18 @@ export function scanAlertLines(file: string, code: string): AlertLineScan {
   const codes: string[] = [];
   const findings: AlertLineFinding[] = [];
   const visit = (node: ts.Node) => {
+    // `console["error"]` would slip past the property match below; there is no
+    // reason to write it that way in these directories, so it is a finding.
+    if (
+      ts.isElementAccessExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === "console"
+    )
+      findings.push({
+        file,
+        line: tree.getLineAndCharacterOfPosition(node.getStart()).line + 1,
+        reason: "console accessed by element",
+      });
     if (
       ts.isCallExpression(node) &&
       ts.isPropertyAccessExpression(node.expression) &&
@@ -64,7 +76,11 @@ export function scanAlertLines(file: string, code: string): AlertLineScan {
       const first = node.arguments[0];
       const text = first ? evaluate(first) : null;
       const match = text === null ? null : ALERT_LINE.exec(text);
-      if (text === null)
+      // Exactly one argument: a second one (an error, an email) would log a
+      // runtime value beside the fixed line (Sol B1).
+      if (node.arguments.length > 1)
+        findings.push({ file, line, reason: "more than one argument" });
+      else if (text === null)
         findings.push({ file, line, reason: "first argument is not a fixed string" });
       else if (!match?.[1])
         findings.push({ file, line, reason: "line does not end in alert=<code>" });
