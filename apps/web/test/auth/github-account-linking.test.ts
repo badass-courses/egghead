@@ -14,7 +14,7 @@
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { after, afterEach, beforeEach, test } from "node:test";
+import { after, afterEach, beforeEach, test, type TestContext } from "node:test";
 import { Auth } from "@auth/core";
 import GithubProvider, { type GitHubEmail } from "@auth/core/providers/github";
 import PostmarkProvider from "@auth/core/providers/postmark";
@@ -530,38 +530,144 @@ async function requestMagicLink(config: TestAuthConfig, email: string) {
   return { status: response.status, location: response.headers.get("location"), jar };
 }
 
+/**
+ * The `auth.signin_email_refused` lines written during a test. Each must be
+ * exactly `{ event, reason, stage }`: no address, hash or user id.
+ */
+function captureRefusals(t: TestContext) {
+  const warn = t.mock.method(console, "warn", () => undefined);
+  return () =>
+    warn.mock.calls
+      .map((call): unknown => call.arguments[0])
+      .filter((line): line is string => typeof line === "string")
+      .map((line): unknown => {
+        try {
+          return JSON.parse(line);
+        } catch {
+          return null;
+        }
+      })
+      .filter(
+        (entry) =>
+          typeof entry === "object" &&
+          entry !== null &&
+          Reflect.get(entry, "event") === "auth.signin_email_refused",
+      );
+}
+
+const refusalLine = (stage: string) => ({
+  event: "auth.signin_email_refused",
+  reason: "not_printable_ascii",
+  stage,
+});
+
+for (const [label, owner, lookAlike] of LOOK_ALIKES) {
+  void test(name(`a throwing logger changes no outcome for a look-alike (${label})`), async (t) => {
+    const warn = t.mock.method(console, "warn", () => {
+      throw new Error("synthetic logger failure");
+    });
+    const ownerId = await store.seedUser(owner);
+    const sentLinks: string[] = [];
+    const config = eggheadConfig(sentLinks);
+
+    // Request: the same Location and status as the owner's real request.
+    const real = await requestMagicLink(config, owner);
+    sentLinks.length = 0;
+    const refused = await requestMagicLink(config, lookAlike);
+    assert.equal(refused.location, real.location);
+    assert.equal(refused.status, real.status);
+    assert.deepEqual(sentLinks, []);
+    assert.deepEqual(await store.tokenIdentifiers(), [owner]);
+
+    // Callback: a real token for the look-alike is still refused, as before.
+    const linkToken = "throwing-logger-link-token";
+    await store.seedToken(
+      lookAlike,
+      createHash("sha256").update(`${linkToken}${SECRET}`).digest("hex"),
+      new Date(Date.now() + 60_000),
+    );
+    const jar = new CookieJar();
+    const params = new URLSearchParams({
+      callbackUrl: `${BASE_URL}/profile`,
+      token: linkToken,
+      email: lookAlike,
+    });
+    const callback = await authRequest(config, jar, `/callback/postmark?${params}`);
+    // The shipped adapter's token wrapper refuses first (Verification); an
+    // adapter without it reaches the signIn callback (AccessDenied).
+    assert.equal(
+      new URL(callback.headers.get("location") ?? "", BASE_URL).searchParams.get("error"),
+      store.name === "mysql" ? "Verification" : "AccessDenied",
+    );
+    assert.equal(await sessionUserId(config, jar), null);
+    assert.deepEqual(
+      await store.tokenIdentifiers(),
+      store.name === "mysql" ? [lookAlike, owner].toSorted() : [owner],
+    );
+
+    // GitHub: still the unverified-email answer, and no link.
+    const githubJar = new CookieJar();
+    const { landed } = await signInWithGithub(config, githubJar, {
+      id: 90_200,
+      login: "throwaway-throwing-logger",
+      email: lookAlike,
+      emails: [{ email: lookAlike, primary: true, verified: true, visibility: "public" }],
+    });
+    assert.equal(landed.searchParams.get("error"), GITHUB_EMAIL_UNVERIFIED_ERROR);
+    assert.equal(await githubOwner(90_200), null);
+    assert.notEqual(await sessionUserId(config, githubJar), ownerId);
+    assert.equal(await store.userCount(), 1);
+
+    // The logger really was called, and threw, once at each stage.
+    const stages = warn.mock.calls
+      .map((call): unknown => call.arguments[0])
+      .filter((line): line is string => typeof line === "string")
+      .filter((line) => line.includes('"auth.signin_email_refused"'))
+      .map((line) => String(Reflect.get(Object(JSON.parse(line)), "stage")));
+    assert.deepEqual(stages, ["request", "callback", "github"]);
+  });
+}
+
 for (const [label, owner, lookAlike] of LOOK_ALIKES) {
   void test(
     name(
       `a look-alike email (${label}) gets the normal check-your-email answer, and no link or session`,
     ),
-    async () => {
+    async (t) => {
+      const refusals = captureRefusals(t);
       await store.seedUser(owner);
       const sentLinks: string[] = [];
       const config = eggheadConfig(sentLinks);
 
-      // The answer to any ordinary request, for an address nobody has.
+      // The answer to any ordinary request, for an address nobody has, and to
+      // the owner's own real request, which does get a link.
       const ordinary = await requestMagicLink(config, "nobody@example.test");
+      const real = await requestMagicLink(config, owner);
+      assert.equal(sentLinks.length, 2);
       sentLinks.length = 0;
+      assert.deepEqual(refusals(), []);
 
       const refused = await requestMagicLink(config, lookAlike);
-      assert.deepEqual(
-        { status: refused.status, location: refused.location },
-        { status: ordinary.status, location: ordinary.location },
-      );
+      // Byte for byte: uniformity holds only while no custom `redirect`
+      // callback rewrites one answer and not the other.
+      assert.equal(refused.location, real.location);
+      assert.equal(refused.location, ordinary.location);
+      assert.equal(refused.status, real.status);
       assert.match(
-        ordinary.location ?? "",
+        refused.location ?? "",
         /\/api\/auth\/verify-request\?provider=postmark&type=email$/,
       );
       assert.deepEqual(sentLinks, []);
-      // Only the ordinary request's token was stored; none for the look-alike.
-      assert.deepEqual(await store.tokenIdentifiers(), ["nobody@example.test"]);
+      // Only the two ordinary requests stored tokens; none for the look-alike.
+      assert.deepEqual(await store.tokenIdentifiers(), ["nobody@example.test", owner].toSorted());
       assert.equal(await sessionUserId(config, refused.jar), null);
       assert.equal(await store.userCount(), 1);
+      assert.deepEqual(refusals(), [refusalLine("request")]);
     },
   );
 
-  void test(name(`a sign-in link for a look-alike email (${label}) is refused`), async () => {
+  void test(name(`a sign-in link for a look-alike email (${label}) is refused`), async (t) => {
+    const refusals = captureRefusals(t);
     await store.seedUser(owner);
     // A real, unexpired token for the look-alike, as a pre-deploy request left
     // it, so the refusal is the new check and not a missing token.
@@ -590,11 +696,15 @@ for (const [label, owner, lookAlike] of LOOK_ALIKES) {
       // token, so the signIn callback's ASCII refusal is what stops this.
       assert.deepEqual(await store.tokenIdentifiers(), []);
     }
+    // One line either way: from the token wrapper on MySQL, from the signIn
+    // callback in memory.
+    assert.deepEqual(refusals(), [refusalLine("callback")]);
   });
 
   void test(
     name(`a GitHub-verified look-alike email (${label}) never links to the owner`),
-    async () => {
+    async (t) => {
+      const refusals = captureRefusals(t);
       const ownerId = await store.seedUser(owner);
       const config = eggheadConfig();
       const jar = new CookieJar();
@@ -609,6 +719,7 @@ for (const [label, owner, lookAlike] of LOOK_ALIKES) {
       assert.notEqual(await sessionUserId(config, jar), ownerId);
       assert.equal(await store.accountCount(), 0);
       assert.equal(await store.userCount(), 1);
+      assert.deepEqual(refusals(), [refusalLine("github")]);
     },
   );
 }

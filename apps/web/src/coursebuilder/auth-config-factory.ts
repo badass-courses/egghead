@@ -1,8 +1,9 @@
 import type { Adapter } from "@auth/core/adapters";
 import type { NextAuthConfig } from "next-auth";
-import { isSafeSignInEmail } from "@egghead/core/email-identity";
+import { signInEmailRefusal } from "@egghead/core/email-identity";
 
 import { GITHUB_EMAIL_UNVERIFIED_ERROR } from "./github-provider";
+import { reportSignInEmailRefused } from "./sign-in-email-refusal";
 
 type CreateAuthConfigOptions = {
   adapter: Adapter;
@@ -53,8 +54,12 @@ export function createAuthConfig({
         // or mail. The request gets Auth.js's own check-your-email redirect,
         // the same as any other request; a link click is refused.
         // `providerAccountId` is the requested email; `user` may be its twin.
-        if (account?.type === "email" && !isSafeSignInEmail(account.providerAccountId)) {
-          return email?.verificationRequest === true
+        const refusal =
+          account?.type === "email" ? signInEmailRefusal(account.providerAccountId) : null;
+        if (account && refusal) {
+          const request = email?.verificationRequest === true;
+          reportSignInEmailRefused(request ? "request" : "callback", refusal);
+          return request
             ? `/api/auth/verify-request?${new URLSearchParams({ provider: account.provider, type: "email" })}`
             : false;
         }

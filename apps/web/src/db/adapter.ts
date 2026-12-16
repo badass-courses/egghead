@@ -3,7 +3,8 @@ import {
   guardVerificationToken,
 } from "@egghead/core/erasure-verification";
 import { guardEmailOperation } from "@egghead/core/erasure-identity";
-import { exactVerificationToken } from "@egghead/core/email-identity";
+import { exactVerificationToken, signInEmailRefusal } from "@egghead/core/email-identity";
+import { reportSignInEmailRefused } from "../coursebuilder/sign-in-email-refusal";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { mySqlDrizzleAdapter } from "@coursebuilder/adapter-drizzle/mysql";
 import { and, eq } from "drizzle-orm";
@@ -72,11 +73,20 @@ function createGuardedAdapter(
   const lookup = unguarded.getUserByEmail?.bind(unguarded);
   if (!lookup) throw new Error("Erasure mail guard requires the recipient lookup adapter");
   const useToken = unguarded.useVerificationToken?.bind(unguarded);
+  const useExactToken = useToken && exactVerificationToken(peekTokenIdentifiers(db), useToken);
   return {
     ...unguarded,
     // The token row matches accent-insensitively in SQL; answer only exactly.
-    ...(useToken
-      ? { useVerificationToken: exactVerificationToken(peekTokenIdentifiers(db), useToken) }
+    // A look-alike link stops here, before Auth.js reaches the signIn
+    // callback, so this is where its callback-stage refusal is logged.
+    ...(useExactToken
+      ? {
+          useVerificationToken: (params: { identifier: string; token: string }) => {
+            const refusal = signInEmailRefusal(params.identifier);
+            if (refusal) reportSignInEmailRefused("callback", refusal);
+            return useExactToken(params);
+          },
+        }
       : {}),
     createVerificationToken:
       purpose === "send"
