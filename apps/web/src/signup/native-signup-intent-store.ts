@@ -1,0 +1,632 @@
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { and, eq, gt, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
+import { z } from "zod";
+import { erasureSuppression } from "../db/erasure-suppression";
+import { nativeSignupIntents } from "../db/native-signup-intents";
+import { verificationTokens } from "../db/schema";
+import type { getMembershipDatabase } from "../subscriptions/database";
+import {
+  NATIVE_SIGNUP_RETENTION_GRACE_MS,
+  signupCheckoutIdentifier,
+} from "./native-signup-identifiers";
+
+type Database = ReturnType<typeof getMembershipDatabase>;
+
+/** A checkout link is good for one click within this window. */
+export const SIGNUP_CHECKOUT_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+
+const OPEN_STATES = ["started", "opening", "session_open"] as const;
+const HMAC = /^[0-9a-f]{64}$/;
+const LINK = /^([0-9a-f-]{36})\.([A-Za-z0-9_-]{43})$/;
+
+/** Value-free: never carries an email, HMAC, token or driver cause. */
+export class NativeSignupStoreError extends Error {
+  constructor(readonly code: "invalid_input" | "store_failed") {
+    super(`Native signup store: ${code}`);
+    this.name = "NativeSignupStoreError";
+  }
+}
+
+const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
+
+/** The opaque link value: the intent id and a 256-bit secret. Only the
+ * secret's SHA-256 is stored, so a database read cannot mint a click.
+ */
+export function parseSignupLinkToken(value: unknown) {
+  const match = typeof value === "string" ? LINK.exec(value) : null;
+  const intentId = match?.[1];
+  const secret = match?.[2];
+  if (!intentId || !secret || !z.uuid().safeParse(intentId).success) return null;
+  return { intentId, secretHash: sha256(secret) };
+}
+
+export type IssueCheckoutLink =
+  /** Send this link value in the "continue to checkout" email. */
+  | { readonly kind: "issued"; readonly linkToken: string }
+  /** A paid intent awaits review: issue nothing; support owns the follow-up. */
+  | { readonly kind: "parked" };
+
+/**
+ * One writer transaction per start. Locks this identity's intent row,
+ * refreshes or creates it, then replaces its single checkout token.
+ * Reissuing invalidates an earlier unclicked link. No Stripe call, no email
+ * and no retention here (sweepNativeSignupIntents runs on a schedule).
+ *
+ * Concurrent first starts for one identity both find no row, take gap locks
+ * and then insert: InnoDB kills one with a deadlock, or the later insert hits
+ * the primary key. Either way the whole transaction runs again, and by then
+ * the row exists, so the lock serialises them.
+ */
+export async function issueSignupCheckoutLink(
+  database: Database,
+  input: { readonly identityHmac: string; readonly emailNormalized: string; readonly now: Date },
+  attemptsLeft = ISSUE_ATTEMPTS,
+): Promise<IssueCheckoutLink> {
+  try {
+    return await issueOnce(database, input);
+  } catch (error) {
+    if (attemptsLeft > 1 && issueRetryable(error))
+      return issueSignupCheckoutLink(database, input, attemptsLeft - 1);
+    if (error instanceof NativeSignupStoreError) throw error;
+    throw new NativeSignupStoreError("store_failed");
+  }
+}
+
+const ISSUE_ATTEMPTS = 3;
+/** ER_LOCK_DEADLOCK and ER_DUP_ENTRY, read from the driver error's errno only. */
+const RETRYABLE_ERRNOS: ReadonlySet<number> = new Set([1213, 1062]);
+const driverErrno = z.object({ errno: z.number() });
+function issueRetryable(error: unknown) {
+  const parsed = driverErrno.safeParse(error);
+  return parsed.success && RETRYABLE_ERRNOS.has(parsed.data.errno);
+}
+
+async function issueOnce(
+  database: Database,
+  input: { readonly identityHmac: string; readonly emailNormalized: string; readonly now: Date },
+): Promise<IssueCheckoutLink> {
+  if (!HMAC.test(input.identityHmac) || !input.emailNormalized)
+    throw new NativeSignupStoreError("invalid_input");
+  const now = input.now;
+  const expiresAt = new Date(now.getTime() + SIGNUP_CHECKOUT_TOKEN_TTL_MS);
+  const secret = randomBytes(32).toString("base64url");
+  return database.transaction(async (tx) => {
+    const [intent] = await tx
+      .select({ intentId: nativeSignupIntents.intentId, state: nativeSignupIntents.state })
+      .from(nativeSignupIntents)
+      .where(eq(nativeSignupIntents.identityHmac, input.identityHmac))
+      .for("update");
+    if (intent?.state === "parked") return { kind: "parked" } as const;
+    // A fulfilled intent whose account was later removed starts over.
+    const intentId = intent && intent.state !== "fulfilled" ? intent.intentId : randomUUID();
+    if (intent)
+      await tx
+        .update(nativeSignupIntents)
+        .set(
+          intent.state === "fulfilled"
+            ? {
+                // A new intent: the old one's session, attempt and account
+                // belong to its own payment (Sol r3 data d2). The new intent
+                // id means attempt 0 can't replay an old idempotency key.
+                intentId,
+                email: input.emailNormalized,
+                state: "started",
+                userId: null,
+                attempt: 0,
+                attemptStartedAt: null,
+                attemptOrder: null,
+                sessionId: null,
+                sessionExpiresAt: null,
+                expiresAt,
+                updatedAt: now,
+              }
+            : {
+                intentId,
+                email: input.emailNormalized,
+                state: intent.state,
+                expiresAt,
+                updatedAt: now,
+              },
+        )
+        .where(eq(nativeSignupIntents.identityHmac, input.identityHmac));
+    else
+      await tx.insert(nativeSignupIntents).values({
+        identityHmac: input.identityHmac,
+        intentId,
+        email: input.emailNormalized,
+        state: "started",
+        expiresAt,
+        createdAt: now,
+        updatedAt: now,
+      });
+    const identifier = signupCheckoutIdentifier(input.identityHmac);
+    await tx.delete(verificationTokens).where(eq(verificationTokens.identifier, identifier));
+    await tx
+      .insert(verificationTokens)
+      .values({ identifier, token: sha256(secret), expires: expiresAt, createdAt: now });
+    return { kind: "issued", linkToken: `${intentId}.${secret}` } as const;
+  });
+}
+
+const affected = z.tuple([z.object({ affectedRows: z.number() }), z.unknown()]);
+
+/** The parameters of one attempt's Stripe create. Pinned on the intent before
+ * the create, so a replay under the same idempotency key sends the same
+ * request and Stripe returns the original session.
+ */
+export type SignupCheckoutOrder = {
+  readonly priceId: string;
+  readonly stripePriceId: string;
+  readonly country: string;
+};
+const checkoutOrder = z.strictObject({
+  priceId: z.string().min(1).max(191),
+  stripePriceId: z.string().min(1).max(255),
+  country: z.string().max(64),
+});
+function parseCheckoutOrder(value: string | null): SignupCheckoutOrder | null {
+  if (value === null) return null;
+  const parsed = checkoutOrder.safeParse(JSON.parse(value));
+  if (!parsed.success) throw new NativeSignupStoreError("store_failed");
+  return parsed.data;
+}
+
+/** What a click may do with Stripe, decided under the intent row lock. At most
+ * one attempt is ever opening, so at most one payable session per identity.
+ */
+export type SignupCheckoutStep =
+  /** This click owns a new attempt (state `opening`): pin its order, then create. */
+  | { readonly kind: "open" }
+  /** An earlier click recorded this unexpired session: check it, open nothing. */
+  | { readonly kind: "reuse"; readonly sessionId: string }
+  /** An earlier click owns the current attempt and recorded no session. With
+   * a pinned order, replay that attempt's create under its own idempotency
+   * key. With none, nothing was ever created under it (the pin comes first),
+   * so a new attempt may begin at once.
+   */
+  | { readonly kind: "recover"; readonly order: SignupCheckoutOrder | null };
+
+/** A consumed checkout link: the identity it belongs to, its current attempt
+ * and what this click may do. The email never leaves the server.
+ */
+export type ClaimedSignupCheckout = {
+  readonly identityHmac: string;
+  readonly intentId: string;
+  readonly emailNormalized: string;
+  readonly attempt: number;
+  readonly expiresAt: Date;
+  readonly step: SignupCheckoutStep;
+};
+
+/**
+ * Consume a continue-to-checkout link once, under the identity's intent row
+ * lock. Null for an unknown, used, expired or forged link and for an intent
+ * that is no longer open (fulfilled, parked, emailless). Then, in the same
+ * transaction:
+ * - a recorded session is reused (no new attempt), whatever its recorded
+ *   expiry: the click asks Stripe, so a session paid just before it expired
+ *   is already paid, never a second checkout (Sol r4 pay p3);
+ * - an attempt already `opening` is recovered (no new attempt);
+ * - otherwise the intent moves to `opening` with attempt + 1, which keys
+ *   Stripe idempotency, and this click alone may create a session.
+ */
+export async function claimSignupCheckoutLink(
+  database: Database,
+  input: { readonly linkToken: unknown; readonly now: Date },
+): Promise<ClaimedSignupCheckout | null> {
+  const parsed = parseSignupLinkToken(input.linkToken);
+  if (!parsed) return null;
+  const now = input.now;
+  try {
+    return await database.transaction(async (tx) => {
+      const [intent] = await tx
+        .select({
+          identityHmac: nativeSignupIntents.identityHmac,
+          email: nativeSignupIntents.email,
+          state: nativeSignupIntents.state,
+          attempt: nativeSignupIntents.attempt,
+          sessionId: nativeSignupIntents.sessionId,
+          sessionExpiresAt: nativeSignupIntents.sessionExpiresAt,
+          expiresAt: nativeSignupIntents.expiresAt,
+          attemptOrder: nativeSignupIntents.attemptOrder,
+        })
+        .from(nativeSignupIntents)
+        .where(eq(nativeSignupIntents.intentId, parsed.intentId))
+        .for("update");
+      if (
+        !intent?.email ||
+        (intent.state !== "started" &&
+          intent.state !== "opening" &&
+          intent.state !== "session_open") ||
+        intent.expiresAt.getTime() <= now.getTime()
+      )
+        return null;
+      const burned = affected.parse(
+        await tx
+          .delete(verificationTokens)
+          .where(
+            and(
+              eq(verificationTokens.identifier, signupCheckoutIdentifier(intent.identityHmac)),
+              eq(verificationTokens.token, parsed.secretHash),
+              gt(verificationTokens.expires, now),
+            ),
+          ),
+      );
+      if (burned[0].affectedRows !== 1) return null;
+      const base = {
+        identityHmac: intent.identityHmac,
+        intentId: parsed.intentId,
+        emailNormalized: intent.email,
+        expiresAt: intent.expiresAt,
+      };
+      if (intent.state === "session_open" && intent.sessionId !== null)
+        return {
+          ...base,
+          attempt: intent.attempt,
+          step: { kind: "reuse", sessionId: intent.sessionId },
+        } as const;
+      if (intent.state === "opening")
+        return {
+          ...base,
+          attempt: intent.attempt,
+          step: { kind: "recover", order: parseCheckoutOrder(intent.attemptOrder) },
+        } as const;
+      const attempt = intent.attempt + 1;
+      await tx
+        .update(nativeSignupIntents)
+        .set({
+          state: "opening",
+          attempt,
+          attemptStartedAt: now,
+          attemptOrder: null,
+          updatedAt: now,
+        })
+        .where(eq(nativeSignupIntents.identityHmac, intent.identityHmac));
+      return { ...base, attempt, step: { kind: "open" } } as const;
+    });
+  } catch {
+    throw new NativeSignupStoreError("store_failed");
+  }
+}
+
+/**
+ * Replace the current attempt: move the intent to `opening` with attempt + 1
+ * and no pinned order, only if it is still on the claimed attempt and still
+ * open. Null when another click got there first. Used for an attempt that
+ * never pinned an order, and after a session expired or was closed for
+ * another plan.
+ */
+export async function beginSignupCheckoutAttempt(
+  database: Database,
+  input: {
+    readonly claimed: ClaimedSignupCheckout;
+    readonly now: Date;
+    /** Sol r3 pay p1: a recovery that saw no order begins only while the
+     * attempt is still `opening` with no order, so a claimant that pinned
+     * (and maybe recorded) since keeps its session.
+     */
+    readonly condition?: "unpinned" | undefined;
+  },
+): Promise<ClaimedSignupCheckout | null> {
+  const { claimed } = input;
+  try {
+    const result = affected.parse(
+      await database
+        .update(nativeSignupIntents)
+        .set({
+          state: "opening",
+          attempt: claimed.attempt + 1,
+          attemptStartedAt: input.now,
+          attemptOrder: null,
+          updatedAt: input.now,
+        })
+        .where(
+          and(
+            eq(nativeSignupIntents.identityHmac, claimed.identityHmac),
+            eq(nativeSignupIntents.intentId, claimed.intentId),
+            eq(nativeSignupIntents.attempt, claimed.attempt),
+            input.condition === "unpinned"
+              ? and(
+                  eq(nativeSignupIntents.state, "opening"),
+                  isNull(nativeSignupIntents.attemptOrder),
+                )
+              : inArray(nativeSignupIntents.state, ["opening", "session_open"]),
+          ),
+        ),
+    );
+    return result[0].affectedRows === 1
+      ? { ...claimed, attempt: claimed.attempt + 1, step: { kind: "open" } }
+      : null;
+  } catch {
+    throw new NativeSignupStoreError("store_failed");
+  }
+}
+
+/**
+ * Pin this attempt's order before its create (Sol r2 pay p2): a compare-and-set
+ * on the attempt, state `opening` and no order yet. False when the attempt was
+ * replaced or already pinned; the click then creates nothing.
+ */
+export async function pinSignupCheckoutOrder(
+  database: Database,
+  input: {
+    readonly claimed: ClaimedSignupCheckout;
+    readonly order: SignupCheckoutOrder;
+    readonly now: Date;
+  },
+) {
+  const { claimed } = input;
+  try {
+    const result = affected.parse(
+      await database
+        .update(nativeSignupIntents)
+        .set({
+          attemptOrder: JSON.stringify(checkoutOrder.parse(input.order)),
+          updatedAt: input.now,
+        })
+        .where(
+          and(
+            eq(nativeSignupIntents.identityHmac, claimed.identityHmac),
+            eq(nativeSignupIntents.intentId, claimed.intentId),
+            eq(nativeSignupIntents.attempt, claimed.attempt),
+            eq(nativeSignupIntents.state, "opening"),
+            isNull(nativeSignupIntents.attemptOrder),
+          ),
+        ),
+    );
+    return result[0].affectedRows === 1;
+  } catch {
+    throw new NativeSignupStoreError("store_failed");
+  }
+}
+
+/** The intent's current attempt and recorded session, read after a lost
+ * compare-and-set. Null once the intent is gone or no longer this intent.
+ */
+export async function currentSignupCheckout(
+  database: Database,
+  claimed: ClaimedSignupCheckout,
+): Promise<{ readonly attempt: number; readonly sessionId: string | null } | null> {
+  try {
+    const [row] = await database
+      .select({ attempt: nativeSignupIntents.attempt, sessionId: nativeSignupIntents.sessionId })
+      .from(nativeSignupIntents)
+      .where(
+        and(
+          eq(nativeSignupIntents.identityHmac, claimed.identityHmac),
+          eq(nativeSignupIntents.intentId, claimed.intentId),
+          eq(nativeSignupIntents.state, "session_open"),
+        ),
+      );
+    return row ?? null;
+  } catch {
+    throw new NativeSignupStoreError("store_failed");
+  }
+}
+
+/** Record the session this attempt created, by compare-and-set on the attempt
+ * and state `opening` (Sol r2 pay p1). False when another click recorded first
+ * or replaced the attempt. Keeps the intent (and its email) at least as long
+ * as the session, and never shortens it.
+ */
+export async function recordSignupCheckoutSession(
+  database: Database,
+  input: {
+    readonly claimed: ClaimedSignupCheckout;
+    readonly sessionId: string;
+    readonly sessionExpiresAt: Date;
+    readonly now: Date;
+  },
+) {
+  const { claimed } = input;
+  try {
+    const result = affected.parse(
+      await database
+        .update(nativeSignupIntents)
+        .set({
+          sessionId: input.sessionId,
+          sessionExpiresAt: input.sessionExpiresAt,
+          // PR 172 H6: the row's own expiry, not the claim's copy, since a
+          // start may have refreshed it since the claim; retention nulls the
+          // email at expiresAt.
+          expiresAt: sql`GREATEST(${nativeSignupIntents.expiresAt}, ${sql.param(input.sessionExpiresAt, nativeSignupIntents.expiresAt)})`,
+          state: "session_open",
+          updatedAt: input.now,
+        })
+        .where(
+          and(
+            eq(nativeSignupIntents.identityHmac, claimed.identityHmac),
+            eq(nativeSignupIntents.intentId, claimed.intentId),
+            eq(nativeSignupIntents.attempt, claimed.attempt),
+            eq(nativeSignupIntents.state, "opening"),
+          ),
+        ),
+    );
+    return result[0].affectedRows === 1;
+  } catch {
+    throw new NativeSignupStoreError("store_failed");
+  }
+}
+
+type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
+
+/** Most identities one retention batch removes. The writer allows at most
+ * 100 IN placeholders per statement.
+ */
+const RETENTION_BATCH = 100;
+/** A run stops here and alerts rather than loop without end. */
+const RETENTION_MAX_BATCHES = 1000;
+/** Every state ages out. Parked intents expire too: parking sets expiresAt to
+ * the park time plus NATIVE_SIGNUP_PARKED_RETENTION_MS. Fulfilled intents go
+ * seven days after their expiry, well past Stripe's three-day redelivery
+ * window; their email is already null (Sol r3 data d1).
+ */
+const RETAINED_STATES = [...OPEN_STATES, "parked", "fulfilled"] as const;
+
+/** Unlifted suppression rows for these identities: a subquery, so a write
+ * re-checks the erasure at the moment it runs.
+ */
+const unliftedSuppression = (tx: Transaction, identities: readonly string[]) =>
+  tx
+    .select({ hmac: erasureSuppression.hmac })
+    .from(erasureSuppression)
+    .where(
+      and(inArray(erasureSuppression.hmac, [...identities]), isNull(erasureSuppression.liftedAt)),
+    );
+
+const ids = (rows: readonly { identityHmac: string }[]) => rows.map((row) => row.identityHmac);
+
+/** One batch, in its own short transaction:
+ * - an intent (open or parked) loses its email at expiry; a fulfilled one
+ *   has none left;
+ * - any of them is deleted NATIVE_SIGNUP_RETENTION_GRACE_MS after expiry;
+ * - any intent whose identity now has an unlifted suppression row is deleted
+ *   at once, whatever its state. The CB erasure pass only reaches subjects with
+ *   a CB user, so this closes the guest-who-never-paid gap.
+ *
+ * Candidates are read without locks, then locked by primary key FOR UPDATE
+ * with every condition re-checked, and each write re-checks them again
+ * (Sol r2 d1). A start that refreshed an intent after the candidate read is
+ * no longer expired, so neither it nor its fresh token is touched; one that
+ * arrives after the lock waits on the intent row until this commits. Locking
+ * by primary key takes no gap locks, so the sweep cannot deadlock a
+ * fulfilment moving its own row. A removed intent takes its checkout token
+ * with it. Returns whether any candidate list came back full.
+ */
+async function retainBatch(tx: Transaction, now: Date, afterCandidates: () => Promise<void>) {
+  const cutoff = new Date(now.getTime() - NATIVE_SIGNUP_RETENTION_GRACE_MS);
+  const expiredBy = (at: Date) =>
+    and(
+      inArray(nativeSignupIntents.state, [...RETAINED_STATES]),
+      lt(nativeSignupIntents.expiresAt, at),
+    );
+  const dead = ids(
+    await tx
+      .select({ identityHmac: nativeSignupIntents.identityHmac })
+      .from(nativeSignupIntents)
+      .where(expiredBy(cutoff))
+      .limit(RETENTION_BATCH),
+  );
+  const erased = ids(
+    await tx
+      .select({ identityHmac: nativeSignupIntents.identityHmac })
+      .from(nativeSignupIntents)
+      .innerJoin(
+        erasureSuppression,
+        and(
+          eq(erasureSuppression.hmac, nativeSignupIntents.identityHmac),
+          isNull(erasureSuppression.liftedAt),
+        ),
+      )
+      .limit(RETENTION_BATCH),
+  );
+  const unmailed = ids(
+    await tx
+      .select({ identityHmac: nativeSignupIntents.identityHmac })
+      .from(nativeSignupIntents)
+      .where(and(expiredBy(now), isNotNull(nativeSignupIntents.email)))
+      .limit(RETENTION_BATCH),
+  );
+  await afterCandidates();
+
+  if (dead.length) {
+    const locked = ids(
+      await tx
+        .select({ identityHmac: nativeSignupIntents.identityHmac })
+        .from(nativeSignupIntents)
+        .where(and(inArray(nativeSignupIntents.identityHmac, dead), expiredBy(cutoff)))
+        .for("update"),
+    );
+    if (locked.length) {
+      await tx
+        .delete(verificationTokens)
+        .where(inArray(verificationTokens.identifier, locked.map(signupCheckoutIdentifier)));
+      await tx
+        .delete(nativeSignupIntents)
+        .where(and(inArray(nativeSignupIntents.identityHmac, locked), expiredBy(cutoff)));
+    }
+  }
+  if (erased.length) {
+    const locked = ids(
+      await tx
+        .select({ identityHmac: nativeSignupIntents.identityHmac })
+        .from(nativeSignupIntents)
+        .where(
+          and(
+            inArray(nativeSignupIntents.identityHmac, erased),
+            inArray(nativeSignupIntents.identityHmac, unliftedSuppression(tx, erased)),
+          ),
+        )
+        .for("update"),
+    );
+    if (locked.length) {
+      await tx
+        .delete(verificationTokens)
+        .where(inArray(verificationTokens.identifier, locked.map(signupCheckoutIdentifier)));
+      await tx
+        .delete(nativeSignupIntents)
+        .where(
+          and(
+            inArray(nativeSignupIntents.identityHmac, locked),
+            inArray(nativeSignupIntents.identityHmac, unliftedSuppression(tx, locked)),
+          ),
+        );
+    }
+  }
+  if (unmailed.length) {
+    const locked = ids(
+      await tx
+        .select({ identityHmac: nativeSignupIntents.identityHmac })
+        .from(nativeSignupIntents)
+        .where(
+          and(
+            inArray(nativeSignupIntents.identityHmac, unmailed),
+            expiredBy(now),
+            isNotNull(nativeSignupIntents.email),
+          ),
+        )
+        .for("update"),
+    );
+    if (locked.length)
+      await tx
+        .update(nativeSignupIntents)
+        .set({ email: null, updatedAt: now })
+        .where(
+          and(
+            inArray(nativeSignupIntents.identityHmac, locked),
+            expiredBy(now),
+            isNotNull(nativeSignupIntents.email),
+          ),
+        )
+        .limit(RETENTION_BATCH);
+  }
+  return [dead, erased, unmailed].some((list) => list.length === RETENTION_BATCH);
+}
+
+export type NativeSignupSweep = {
+  readonly batches: number;
+  /** False only when the run hit RETENTION_MAX_BATCHES with work left. */
+  readonly complete: boolean;
+};
+
+/**
+ * Reviewed retention, run by the scheduled native-signup-retention function,
+ * never inside a buyer's start or fulfilment. Loops batch by batch, each in
+ * its own transaction, until no candidate list comes back full, so no backlog
+ * waits for traffic.
+ */
+export async function sweepNativeSignupIntents(
+  database: Database,
+  now: Date,
+  /** Test seam: runs between the candidate reads and the locks. */
+  afterCandidates: () => Promise<void> = async () => undefined,
+): Promise<NativeSignupSweep> {
+  const run = async (batches: number): Promise<NativeSignupSweep> => {
+    const more = await database.transaction((tx) => retainBatch(tx, now, afterCandidates));
+    const done = batches + 1;
+    if (!more) return { batches: done, complete: true };
+    if (done >= RETENTION_MAX_BATCHES) return { batches: done, complete: false };
+    return run(done);
+  };
+  return run(0);
+}

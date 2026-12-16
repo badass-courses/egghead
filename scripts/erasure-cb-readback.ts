@@ -19,6 +19,7 @@ import {
   legacyIndexMarkersPresent,
   legacyIndexRemaining,
 } from "./erasure-cb-legacy-index-db";
+import { assertNativeSignupErased } from "./erasure-cb-native-signup";
 const row = z.record(z.string(), scalar),
   snapshot = z.record(z.string(), z.array(row));
 export const readbackSchema = z.object({
@@ -135,6 +136,7 @@ export async function finishReadback(input: {
       await sequence(changeBatches(candidate.changes), (batch) =>
         verifyBatch(input.getDb(), columns, batch, deadlineAt),
       );
+      await assertNativeSignupErased(input.getDb(), columns, candidate, deadlineAt);
     } catch (error) {
       if (!isReadBudgetError(error)) throw error;
       pending.add(candidate.id);

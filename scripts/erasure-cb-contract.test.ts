@@ -128,7 +128,9 @@ void test("all recursive migration and scripts/sql CREATEs have explicit erasure
   // (erasure-cb-pass.test.ts proves both natively). egghead_LegacyIdentityErasure holds only
   // keyed digests of erased Rails ids and is retained, like egghead_ErasureSuppression: the
   // erasure pass writes it and never deletes from it.
-  assert.equal(result.tables, 15);
+  // 16: egghead_NativeSignupIntent (CB sign-up slice 2), deleted per subject by
+  // identityHmac and userId with its signup-checkout:/signup-link: VerificationToken rows.
+  assert.equal(result.tables, 16);
   assert.ok(result.files >= 10);
 });
 void test("CREATE parser handles quotes, qualifiers and IF NOT EXISTS; never silently misses a second CREATE", () => {

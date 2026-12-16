@@ -1,0 +1,63 @@
+"use client";
+
+import Link from "next/link";
+import { useState } from "react";
+import { Button } from "@egghead/ui/button";
+
+import { startNativeSignup } from "./actions";
+import { individualSignIn } from "../../subscriptions/individual-pricing";
+import type { ProInterval } from "../../subscriptions/public-offer";
+
+/** Enter, then confirm: nothing is sent until the buyer has seen the address. */
+export function NativeSignupForm({ plan }: { plan: ProInterval | null | undefined }) {
+  const [email, setEmail] = useState("");
+  const [confirming, setConfirming] = useState(false);
+  const shown = email.trim();
+  if (confirming)
+    return (
+      <form action={startNativeSignup} className="grid gap-3">
+        <input name="email" type="hidden" value={shown} />
+        <input name="confirmed" type="hidden" value="1" />
+        {plan ? <input name="plan" type="hidden" value={plan} /> : null}
+        <p className="text-sm font-semibold">
+          We&rsquo;ll email a link to continue to <strong className="break-all">{shown}</strong>.
+        </p>
+        <Button className="w-full" size="lg" type="submit">
+          Send the link
+        </Button>
+        <button className="text-sm underline" onClick={() => setConfirming(false)} type="button">
+          Use a different email
+        </button>
+      </form>
+    );
+  return (
+    <form
+      className="grid gap-3"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (event.currentTarget.reportValidity()) setConfirming(true);
+      }}
+    >
+      <label className="text-sm font-extrabold" htmlFor="native-signup-email">
+        Email
+      </label>
+      <input
+        aria-label="Email"
+        autoComplete="email"
+        className="h-12 rounded-xl border border-border-strong bg-well px-3 text-lg shadow-well focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+        id="native-signup-email"
+        maxLength={254}
+        onChange={(event) => setEmail(event.currentTarget.value)}
+        required
+        type="email"
+        value={email}
+      />
+      <Button className="w-full" size="lg" type="submit">
+        Continue
+      </Button>
+      <Link className="text-center text-sm underline" href={individualSignIn(plan)}>
+        Already have an account? Sign in
+      </Link>
+    </form>
+  );
+}

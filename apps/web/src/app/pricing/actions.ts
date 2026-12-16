@@ -14,6 +14,16 @@ import {
   individualSignIn,
 } from "../../subscriptions/individual-pricing";
 import { ErasureSentinelRefusal } from "@egghead/core/erasure-sentinel";
+import { getSiteUrl } from "../../coursebuilder/stripe-provider";
+import {
+  SIGNUP_CHECK_EMAIL_PATH,
+  acceptSignupStart,
+  deferSignupStart,
+} from "../../signup/native-signup-defer";
+import {
+  nativeSignupStartAvailable,
+  runtimeSignupStartDeps,
+} from "../../signup/native-signup-runtime";
 
 export async function startSubscriptionCheckout(formData: FormData) {
   if (isEggheadFreeMode()) redirect("/courses");
@@ -61,4 +71,24 @@ export async function startSubscriptionCheckout(formData: FormData) {
     redirect(failureUrl + result.reason);
   }
   redirect(result.url);
+}
+
+/** Signed-out individual start (CB signup slice 2, EGGHEAD_NATIVE_SIGNUP_ENABLED).
+ * Every confirmed email gets the same redirect; the route, token and email are
+ * chosen after the response. The flag off keeps today's sign-in handoff.
+ */
+export async function startNativeSignup(formData: FormData) {
+  if (isEggheadFreeMode()) redirect("/courses");
+  const plan = individualPlan(formData.get("plan"));
+  if (!subscriptionCheckoutReady()) redirect(individualPricing(plan));
+  if (!nativeSignupStartAvailable(process.env)) redirect(individualSignIn(plan));
+  const user = await getCurrentUser();
+  if (user?.id) redirect(individualPricing(plan));
+  const accepted = acceptSignupStart(formData);
+  if (!accepted.ok) redirect(`${individualPricing(plan)}&error=${accepted.error}`);
+  await deferSignupStart(
+    { emailNormalized: accepted.emailNormalized, plan, origin: getSiteUrl() },
+    runtimeSignupStartDeps,
+  );
+  redirect(SIGNUP_CHECK_EMAIL_PATH);
 }

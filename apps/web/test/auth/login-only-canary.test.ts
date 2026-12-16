@@ -1,12 +1,14 @@
+import type { NextAuthConfig } from "next-auth";
 import { inspect } from "node:util";
 import { fileURLToPath } from "node:url";
 import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
 import { EventEmitter } from "node:events";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, expectTypeOf, it, vi } from "vitest";
 import type { ResponseCookie } from "next/dist/compiled/@edge-runtime/cookies";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
 import { LOGIN_ONLY_RESPONSE_FLOOR_MS } from "../../src/coursebuilder/login-only-response-floor";
+import type { ConsumedSignupLink } from "../../src/server/login-only-token";
 
 // Only platform context, SQL transport and outgoing HTTP are replaced. Auth.js,
 // the assembled providers, both storage guards and application routes are real.
@@ -2246,4 +2248,372 @@ it("beta ignores the production canary flag and retains its own opt-in", async (
   vi.stubEnv("EGGHEAD_AUTH_ENABLED", "1");
   vi.resetModules();
   expect(Object.keys(await (await request("providers")).json())).toEqual(["github", "postmark"]);
+});
+
+// Native signup sign-in links (CB signup slice 2): a consumed link mints a
+// login-only pair in the request phase and runs the real Auth.js callback.
+const LINK_SECRET = "S".repeat(43);
+const RESUME = "/pricing?checkout=individual&resume=1";
+async function seedSignInLink(
+  options: { secret?: string; expires?: string; userId?: string } = {},
+) {
+  const { signInLinkIdentifier } = await import("../../src/signup/signin-link");
+  const identifier = signInLinkIdentifier(options.secret ?? LINK_SECRET);
+  fixture.tokens.set(identifier, {
+    identifier,
+    token: options.userId ?? "existing",
+    expires: options.expires ?? "2099-01-01 00:00:00.000",
+    createdAt: new Date(),
+  });
+  return identifier;
+}
+async function clickSignInLink(
+  options: { secret?: string; origin?: string | null; next?: string } = {},
+) {
+  const { NextRequest } = await import("next/server");
+  const { handleSignInLinkPost } = await import("../../src/signup/signin-link-click");
+  const cookie = [...fixture.cookies].map(([key, value]) => `${key}=${value}`).join("; ");
+  const origin = options.origin === undefined ? BASE : options.origin;
+  const response = await handleSignInLinkPost(
+    new NextRequest(`${BASE}/signin/link/continue`, {
+      method: "POST",
+      headers: {
+        cookie,
+        "content-type": "application/x-www-form-urlencoded",
+        ...(origin ? { origin } : {}),
+      },
+      body: new URLSearchParams({ t: options.secret ?? LINK_SECRET, next: options.next ?? RESUME }),
+    }),
+  );
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  for (const header of response.headers.getSetCookie()) {
+    const first = header.split(";")[0];
+    const index = first?.indexOf("=") ?? -1;
+    if (first && index > 0) fixture.cookies.set(first.slice(0, index), first.slice(index + 1));
+  }
+  return response;
+}
+/** A Set-Cookie header without its value: name and every attribute. */
+function sessionCookieShape(response: Response) {
+  const header = response.headers.getSetCookie().find((value) => value.includes("session-token="));
+  if (!header) throw new Error("Missing session cookie");
+  const [pair = "", ...attributes] = header.split(";").map((part) => part.trim());
+  return {
+    name: pair.slice(0, pair.indexOf("=")),
+    attributes: attributes.filter((part) => !/^expires=/i.test(part)).toSorted(),
+  };
+}
+
+it("native signup link: the real callback signs in once, with the normal callback's cookie", async () => {
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+  await signIn(MEMBER);
+  const normal = sessionCookieShape(await request(capturedLink()));
+  fixture.cookies.clear();
+  fixture.sessions.clear();
+  const linkRow = await seedSignInLink();
+  const click = await clickSignInLink();
+  expect(click.status).toBe(302);
+  expect(click.headers.get("location")).toBe(`${BASE}${RESUME}`);
+  expect(sessionCookieShape(click)).toEqual(normal);
+  expect(await (await request("session")).json()).toMatchObject({
+    user: { id: "existing", email: MEMBER },
+  });
+  expect(fixture.tokens.has(linkRow)).toBe(false);
+  expect(fixture.tokens.size).toBe(0);
+  expect(fixture.sessions.size).toBe(1);
+  expect(sent).toHaveLength(1);
+  // The response never carries the address or minted token.
+  expect(click.headers.get("location")).not.toContain("token=");
+  fixture.cookies.clear();
+  const replay = await clickSignInLink();
+  expect(replay.headers.get("location")).toBe(`${BASE}/login?error=Verification`);
+  expect(fixture.sessions.size).toBe(1);
+  const { AUTH_QUERY_FINGERPRINTS } = await import("../../src/db/auth-query-fingerprints");
+  const reviewed = new Set<string>(Object.values(AUTH_QUERY_FINGERPRINTS));
+  expect(fixture.sql.filter((q) => !q.reader).every((q) => reviewed.has(q.sql))).toBe(true);
+  expect(fixture.sql.some((q) => q.deferredPool)).toBe(true);
+  assertPrivateLogs();
+});
+it("native signup welcome: the worker issues a token-only link that the click signs in with", async () => {
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+  const { sendNativeSignupWelcome, runtimeNativeSignupWelcomeDeps } =
+    await import("../../src/signup/native-signup-welcome");
+  const mail: { to: string; text: string; html: string }[] = [];
+  const outcome = await sendNativeSignupWelcome("existing", {
+    ...runtimeNativeSignupWelcomeDeps(),
+    origin: () => BASE,
+    send: async (email) => {
+      mail.push({ to: email.to, text: email.text, html: email.html });
+    },
+  });
+  expect(outcome).toBe("sent");
+  expect(mail).toHaveLength(1);
+  expect(mail[0]?.to).toBe(MEMBER);
+  const link = new URL(/https:\S+/.exec(mail[0]?.text ?? "")?.[0] ?? "");
+  expect(link.pathname).toBe("/signin/link");
+  expect([...link.searchParams.keys()].toSorted()).toEqual(["next", "t"]);
+  expect(link.href).not.toContain(encodeURIComponent(MEMBER));
+  expect(link.href).not.toContain(MEMBER);
+  expect(fixture.tokens.size).toBe(1);
+  expect(fixture.sessions.size).toBe(0);
+  const click = await clickSignInLink({
+    secret: link.searchParams.get("t") ?? "",
+    next: link.searchParams.get("next") ?? "",
+  });
+  expect(click.headers.get("location")).toBe(`${BASE}/`);
+  expect(await (await request("session")).json()).toMatchObject({
+    user: { id: "existing", email: MEMBER },
+  });
+});
+it("native signup welcome: outside constrained auth it logs a fixed line and touches nothing", async () => {
+  vi.stubEnv("EGGHEAD_LOGIN_ONLY_CANARY", undefined);
+  const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+  const { sendNativeSignupWelcome, runtimeNativeSignupWelcomeDeps, SIGNUP_WELCOME_SKIPPED } =
+    await import("../../src/signup/native-signup-welcome");
+  const send = vi.fn(async () => undefined);
+  await expect(
+    sendNativeSignupWelcome("existing", { ...runtimeNativeSignupWelcomeDeps(), send }),
+  ).resolves.toBe("skipped");
+  expect(info.mock.calls).toEqual([[SIGNUP_WELCOME_SKIPPED]]);
+  expect(send).not.toHaveBeenCalled();
+  expect(fixture.sql).toHaveLength(0);
+  expect(fixture.tokens.size).toBe(0);
+  info.mockRestore();
+});
+it("native signup link: a paid buyer's link still signs in while new signups are paused", async () => {
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
+  const linkRow = await seedSignInLink();
+  const click = await clickSignInLink();
+  expect(click.status).toBe(302);
+  expect(click.headers.get("location")).toBe(`${BASE}${RESUME}`);
+  expect(await (await request("session")).json()).toMatchObject({
+    user: { id: "existing", email: MEMBER },
+  });
+  expect(fixture.tokens.has(linkRow)).toBe(false);
+});
+// Sol r2 (auth, unverified): a welcome minted by the real issuance code while
+// signup is paused, then redeemed through the real click, still paused.
+it("native signup welcome: a link issued and redeemed while signup is paused signs the paid buyer in", async () => {
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
+  const { sendNativeSignupWelcome, runtimeNativeSignupWelcomeDeps } =
+    await import("../../src/signup/native-signup-welcome");
+  const mail: string[] = [];
+  const outcome = await sendNativeSignupWelcome("existing", {
+    ...runtimeNativeSignupWelcomeDeps(),
+    origin: () => BASE,
+    send: async (email) => {
+      mail.push(email.text);
+    },
+  });
+  expect(outcome).toBe("sent");
+  expect(fixture.tokens.size).toBe(1);
+  const link = new URL(/https:\S+/.exec(mail[0] ?? "")?.[0] ?? "");
+  const click = await clickSignInLink({
+    secret: link.searchParams.get("t") ?? "",
+    next: link.searchParams.get("next") ?? "",
+  });
+  expect(click.headers.get("location")).toBe(`${BASE}/`);
+  expect(await (await request("session")).json()).toMatchObject({
+    user: { id: "existing", email: MEMBER },
+  });
+  expect(fixture.tokens.size).toBe(0);
+});
+// Sol r2 (auth, unverified), Piston's ruling: a link binds to the CB user id
+// it was minted for, never to the mailbox it went to. It lives 24 hours or
+// less, and redemption re-reads that user through the erasure-aware path, so
+// an address change inside the window signs in the same user under the new
+// address; an erased or suppressed user is refused (the cases below).
+it("native signup link: after an email change the link signs in the same user id, under the current address", async () => {
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+  const linkRow = await seedSignInLink();
+  const member = fixture.users.get("existing");
+  const changed = "changed-address@example.invalid";
+  if (member) member["email"] = changed;
+  const click = await clickSignInLink();
+  expect(click.status).toBe(302);
+  expect(await (await request("session")).json()).toMatchObject({
+    user: { id: "existing", email: changed },
+  });
+  expect(fixture.tokens.has(linkRow)).toBe(false);
+  assertPrivateLogs();
+});
+// Piston's condition on Sol r1 auth-3: the in-process Auth.js callback URL
+// carries the address by design and is never sent, redirected or rendered.
+// It must also never be logged.
+it("native signup link: the in-process callback URL and its address never reach a log line", async () => {
+  // A click that signs in, then one Auth.js refuses inside its own callback.
+  await seedSignInLink();
+  expect((await clickSignInLink()).status).toBe(302);
+  fixture.cookies.clear();
+  await seedSignInLink();
+  fixture.suppressed.add(await suppressionHmac(MEMBER, KEY));
+  expect((await clickSignInLink()).headers.get("location")).toBe(
+    `${BASE}/login?error=Verification`,
+  );
+  // Whatever Auth.js hands its logger in this mode, only a fixed line prints.
+  const { authConfig } = await import("../../src/coursebuilder/auth-config");
+  // Auth.js calls its logger through this declared shape, with real arguments.
+  const logger: NextAuthConfig["logger"] = authConfig.logger;
+  const url = `${BASE}/api/auth/callback/postmark?token=${"t".repeat(64)}&email=${encodeURIComponent(MEMBER)}`;
+  const failure = new Error(`Callback failed for ${url}`, { cause: { url, email: MEMBER } });
+  logger?.error?.(failure);
+  logger?.warn?.("debug-enabled");
+  logger?.debug?.(url, { email: MEMBER, url });
+  expect(logs.length).toBeGreaterThan(0);
+  assertPrivateLogs();
+  expect(inspect(logs, { depth: 8 })).not.toContain(encodeURIComponent(MEMBER));
+});
+it("PR 172 H8: a stalled sign-in link body times out, frees all 50 slots and burns nothing", async () => {
+  const linkRow = await seedSignInLink();
+  const { NextRequest } = await import("next/server");
+  const { handleSignInLinkPost } = await import("../../src/signup/signin-link-click");
+  const { admitLoginOnlyRequest } =
+    await import("../../src/coursebuilder/login-only-response-floor");
+  const { LOGIN_ONLY_BODY_TIMEOUT_MS } =
+    await import("../../src/coursebuilder/login-only-request-body");
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  const cancelled = vi.fn();
+  fixture.sql.length = 0;
+  const requests = Array.from({ length: 50 }, () =>
+    handleSignInLinkPost(
+      new NextRequest(`${BASE}/signin/link/continue`, {
+        method: "POST",
+        headers: { origin: BASE, "content-type": "application/x-www-form-urlencoded" },
+        body: new ReadableStream<Uint8Array>({ cancel: cancelled }),
+      }),
+    ),
+  );
+  // Every slot is held by a body that never arrives.
+  expect(admitLoginOnlyRequest()).toBeNull();
+  await vi.advanceTimersByTimeAsync(
+    Math.ceil(LOGIN_ONLY_BODY_TIMEOUT_MS / LOGIN_ONLY_RESPONSE_FLOOR_MS) *
+      LOGIN_ONLY_RESPONSE_FLOOR_MS,
+  );
+  const responses = await Promise.all(requests);
+  expect(responses.map((response) => response.status)).toEqual(
+    Array.from({ length: 50 }, () => 408),
+  );
+  expect(responses.every((response) => response.headers.get("cache-control") === "no-store")).toBe(
+    true,
+  );
+  expect(cancelled).toHaveBeenCalledTimes(50);
+  expect(fixture.sql).toEqual([]);
+  expect(fixture.tokens.has(linkRow)).toBe(true);
+  expect(fixture.sessions.size).toBe(0);
+  const released = Array.from({ length: 50 }, () => admitLoginOnlyRequest());
+  expect(released.every(Boolean)).toBe(true);
+  const waiting = Promise.all(released.map((finish) => (finish ? finish() : Promise.resolve())));
+  await vi.advanceTimersByTimeAsync(LOGIN_ONLY_RESPONSE_FLOOR_MS);
+  await waiting;
+});
+
+it("native signup link: a cross-site or non-canary click reads and burns nothing", async () => {
+  const linkRow = await seedSignInLink();
+  expect((await clickSignInLink({ origin: "https://evil.example.test" })).status).toBe(403);
+  expect((await clickSignInLink({ origin: null })).status).toBe(403);
+  vi.stubEnv("EGGHEAD_LOGIN_ONLY_CANARY", undefined);
+  expect((await clickSignInLink()).headers.get("location")).toBe(`${BASE}/login`);
+  expect(fixture.sql).toHaveLength(0);
+  expect(fixture.tokens.has(linkRow)).toBe(true);
+  expect(fixture.sessions.size).toBe(0);
+});
+it.each([
+  "expired",
+  "suppressed",
+  "erased",
+  "sentinel-id",
+  "sentinel-email",
+  "malformed",
+  "external-next",
+])(
+  "native signup link: %s is refused by the real path and leaves no usable token",
+  async (variant) => {
+    vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+    // Sol r1 auth: an actual erasure sentinel row, not a removed one. The
+    // reserved id, and a real id carrying the reserved address.
+    const { ERASURE_SENTINEL_EMAIL, ERASURE_SENTINEL_USER_ID } =
+      await import("@egghead/core/erasure-sentinel");
+    const member = fixture.users.get("existing");
+    if (variant === "sentinel-id" && member)
+      fixture.users.set(ERASURE_SENTINEL_USER_ID, {
+        ...member,
+        id: ERASURE_SENTINEL_USER_ID,
+        email: ERASURE_SENTINEL_EMAIL,
+      });
+    if (variant === "sentinel-email" && member) member["email"] = ERASURE_SENTINEL_EMAIL;
+    const linkRow = await seedSignInLink(
+      variant === "expired"
+        ? { expires: "2020-01-01 00:00:00.000" }
+        : variant === "sentinel-id"
+          ? { userId: ERASURE_SENTINEL_USER_ID }
+          : {},
+    );
+    if (variant === "suppressed") fixture.suppressed.add(await suppressionHmac(MEMBER, KEY));
+    if (variant === "erased") fixture.users.clear();
+    const click = await clickSignInLink(
+      variant === "malformed"
+        ? { secret: "short" }
+        : variant === "external-next"
+          ? { next: "//evil.example.test/x" }
+          : {},
+    );
+    if (variant === "external-next") {
+      expect(click.headers.get("location")).toBe(`${BASE}/`);
+      return;
+    }
+    expect(click.status).toBeGreaterThanOrEqual(300);
+    expect(click.headers.get("location")).toBe(`${BASE}/login?error=Verification`);
+    expect(fixture.sessions.size).toBe(0);
+    expect(
+      [...fixture.tokens.keys()].filter((key) => key !== linkRow || variant !== "malformed"),
+    ).toEqual([]);
+    expect(await (await request("session")).json()).toBeNull();
+    assertPrivateLogs();
+  },
+);
+it("native signup link: only a consumed link reaches the request-phase mint, and only once", async () => {
+  expectTypeOf<{ readonly userId: string }>().not.toMatchTypeOf<ConsumedSignupLink>();
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+  await seedSignInLink();
+  const tokens = await import("../../src/server/login-only-token");
+  const { withLoginOnlyRequestPhase } =
+    await import("../../src/coursebuilder/login-only-deferred-work");
+  const now = new Date();
+  await withLoginOnlyRequestPhase(async () => {
+    const consumed = await tokens.ConsumedSignupLink.consume(LINK_SECRET, now);
+    expect(consumed?.userId).toBe("existing");
+    if (!consumed) return;
+    expect(await tokens.ConsumedSignupLink.consume(LINK_SECRET, now)).toBeNull();
+    const copy = structuredClone(consumed);
+    await expect(tokens.mintLoginOnlyTokenForConsumedLink(copy, now)).rejects.toThrow(
+      "Sign-in link was not consumed",
+    );
+    // Runtime construction without consuming a link: refused, never registered.
+    for (const key of [undefined, Symbol("ConsumedSignupLink"), "existing"])
+      expect(() => Reflect.construct(tokens.ConsumedSignupLink, [key, "existing"])).toThrow(
+        "Sign-in link was not consumed",
+      );
+    // A consumed link cannot be retargeted to another user before minting.
+    expect(Object.isFrozen(consumed)).toBe(true);
+    expect(() => Object.defineProperty(consumed, "userId", { value: "someone-else" })).toThrow(
+      TypeError,
+    );
+    expect(Reflect.set(consumed, "userId", "someone-else")).toBe(false);
+    expect(consumed.userId).toBe("existing");
+    expect(await tokens.mintLoginOnlyTokenForConsumedLink(consumed, now)).toMatchObject({
+      email: MEMBER,
+    });
+    await expect(tokens.mintLoginOnlyTokenForConsumedLink(consumed, now)).rejects.toThrow(
+      "Sign-in link was not consumed",
+    );
+    // Every other issuance keeps the deferred-only guard.
+    await expect(
+      tokens.createLoginOnlyToken(
+        { identifier: MEMBER, token: "x".repeat(64), expires: new Date(Date.now() + 60_000) },
+        "existing",
+        (await import("../../src/db/auth-database")).getAuthMysqlPool("request"),
+      ),
+    ).rejects.toThrow("Token issuance requires deferred work");
+  });
+  expect(fixture.tokens.size).toBe(2);
 });

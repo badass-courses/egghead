@@ -1,3 +1,5 @@
+import { SIGNUP_CHECKOUT_TOKEN_NAMESPACE } from "../signup/native-signup-identifiers";
+
 // Exact parameterized SQL emitted by the membership Drizzle adapter, reviewed
 // against a disposable MySQL rehearsal. Only identical VALUES rows and IN
 // placeholder counts may vary. Do not learn new statements in production.
@@ -57,15 +59,116 @@ const membershipStatements = new Set([
   "update `egghead_Organization` set `fields` = ? where `egghead_Organization`.`id` = ?",
   "update `egghead_Subscription` set `fields` = ? where `egghead_Subscription`.`id` = ?",
   "update `egghead_Subscription` set `status` = ?, `fields` = ? where `egghead_Subscription`.`id` = ?",
+  // Native signup (CB signup slice 2): the intent row and its signup-checkout:
+  // token only. Sign-in links and sessions stay on the auth facade.
+  "delete from `egghead_VerificationToken` where `egghead_VerificationToken`.`identifier` = ?",
+  "delete from `egghead_VerificationToken` where `egghead_VerificationToken`.`identifier` in (?)",
+  "insert into `egghead_VerificationToken` (`identifier`, `token`, `expires`, `createdAt`) values (?, ?, ?, ?)",
+  "select `egghead_NativeSignupIntent`.`identityHmac` from `egghead_NativeSignupIntent` inner join `egghead_ErasureSuppression` on (`egghead_ErasureSuppression`.`hmac` = `egghead_NativeSignupIntent`.`identityHmac` and `egghead_ErasureSuppression`.`liftedAt` is null) limit ?",
+  "select `identityHmac` from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`state` in (?) and `egghead_NativeSignupIntent`.`expiresAt` < ?) limit ?",
+  "select `intentId`, `state` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`identityHmac` = ? for update",
+  "update `egghead_NativeSignupIntent` set `intentId` = ?, `email` = ?, `state` = ?, `expiresAt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
+  // Scheduled retention (sweepNativeSignupIntents): candidates read without
+  // locks, then locked by primary key and written with every condition re-checked.
+  "delete from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`identityHmac` in (?) and `egghead_NativeSignupIntent`.`identityHmac` in (select `hmac` from `egghead_ErasureSuppression` where (`egghead_ErasureSuppression`.`hmac` in (?) and `egghead_ErasureSuppression`.`liftedAt` is null)))",
+  "delete from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`identityHmac` in (?) and (`egghead_NativeSignupIntent`.`state` in (?) and `egghead_NativeSignupIntent`.`expiresAt` < ?))",
+  "select `identityHmac` from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`identityHmac` in (?) and `egghead_NativeSignupIntent`.`identityHmac` in (select `hmac` from `egghead_ErasureSuppression` where (`egghead_ErasureSuppression`.`hmac` in (?) and `egghead_ErasureSuppression`.`liftedAt` is null))) for update",
+  "select `identityHmac` from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`identityHmac` in (?) and (`egghead_NativeSignupIntent`.`state` in (?) and `egghead_NativeSignupIntent`.`expiresAt` < ?) and `egghead_NativeSignupIntent`.`email` is not null) for update",
+  "select `identityHmac` from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`identityHmac` in (?) and (`egghead_NativeSignupIntent`.`state` in (?) and `egghead_NativeSignupIntent`.`expiresAt` < ?)) for update",
+  "select `identityHmac` from `egghead_NativeSignupIntent` where ((`egghead_NativeSignupIntent`.`state` in (?) and `egghead_NativeSignupIntent`.`expiresAt` < ?) and `egghead_NativeSignupIntent`.`email` is not null) limit ?",
+  "update `egghead_NativeSignupIntent` set `email` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`identityHmac` in (?) and (`egghead_NativeSignupIntent`.`state` in (?) and `egghead_NativeSignupIntent`.`expiresAt` < ?) and `egghead_NativeSignupIntent`.`email` is not null) limit ?",
+  // Native signup fulfilment: the intent lock, the buyer's user, the guest
+  // customer row, the offer lookup, and the fulfilled or parked intent.
+  "insert into `egghead_MerchantCustomer` (`id`, `organizationId`, `userId`, `merchantAccountId`, `identifier`, `createdAt`, `status`) values (?, default, ?, ?, ?, ?, ?)",
+  "insert into `egghead_User` (`id`, `name`, `role`, `email`, `fields`, `emailVerified`, `image`, `createdAt`) values (?, default, default, ?, ?, default, default, ?)",
+  "select `egghead_MerchantPrice`.`merchantAccountId` from `egghead_MerchantPrice` inner join `egghead_MerchantProduct` on `egghead_MerchantProduct`.`id` = `egghead_MerchantPrice`.`merchantProductId` where (`egghead_MerchantPrice`.`identifier` = ? and `egghead_MerchantPrice`.`priceId` = ? and `egghead_MerchantProduct`.`productId` = ? and `egghead_MerchantProduct`.`identifier` = ?) limit ?",
+  "select `id`, `email` from `egghead_User` where `egghead_User`.`email` = ? limit ? for update",
+  // Sol r4 pay p6: a duplicate delivery locks its own user by id.
+  "select `id`, `email` from `egghead_User` where `egghead_User`.`id` = ? limit ? for update",
+  "select `identityHmac`, `state`, `userId`, `sessionId` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`intentId` = ? for update",
+  "select `id`, `email` from `egghead_User` where `egghead_User`.`email` = ? limit ?",
+  "select `userId` from `egghead_MerchantCustomer` where `egghead_MerchantCustomer`.`identifier` = ? for update",
+  "update `egghead_NativeSignupIntent` set `email` = ?, `state` = ?, `sessionId` = ?, `userId` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
+  // Sol r2 pay p5: the intent's identity, read before any park, and the park
+  // itself bound to that identity. Sol r3 pay p4: the same read names a
+  // fulfilling session's replay. Sol r3 pay p7: a park never restarts a park.
+  "select `identityHmac`, `state`, `sessionId`, `userId` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`intentId` = ? limit ?",
+  "update `egghead_NativeSignupIntent` set `state` = ?, `expiresAt` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`state` not in (?))",
+  // The continue-to-checkout click: burn the link once, then open or reuse a session.
+  "delete from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` = ? and `egghead_VerificationToken`.`token` = ? and `egghead_VerificationToken`.`expires` > ?)",
+  // Sol r2 pay: the attempt's pinned order (p2), the record by compare-and-set
+  // on attempt and `opening` (p1), and the current-session read after a lost record.
+  "insert into `egghead_NativeSignupIntent` (`identityHmac`, `intentId`, `email`, `state`, `attempt`, `attemptStartedAt`, `attemptOrder`, `sessionId`, `sessionExpiresAt`, `userId`, `expiresAt`, `createdAt`, `updatedAt`) values (?, ?, ?, ?, default, default, default, default, default, default, ?, ?, ?)",
+  "select `attempt`, `sessionId` from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`state` = ?)",
+  "select `identityHmac`, `email`, `state`, `attempt`, `sessionId`, `sessionExpiresAt`, `expiresAt`, `attemptOrder` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`intentId` = ? for update",
+  "update `egghead_NativeSignupIntent` set `attemptOrder` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`attempt` = ? and `egghead_NativeSignupIntent`.`state` = ? and `egghead_NativeSignupIntent`.`attemptOrder` is null)",
+  "update `egghead_NativeSignupIntent` set `state` = ?, `attempt` = ?, `attemptStartedAt` = ?, `attemptOrder` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
+  "update `egghead_NativeSignupIntent` set `state` = ?, `attempt` = ?, `attemptStartedAt` = ?, `attemptOrder` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`attempt` = ? and `egghead_NativeSignupIntent`.`state` in (?))",
+  // PR 172 H6: the recorded session never shortens the intent's expiry.
+  "update `egghead_NativeSignupIntent` set `state` = ?, `sessionId` = ?, `sessionExpiresAt` = ?, `expiresAt` = GREATEST(`egghead_NativeSignupIntent`.`expiresAt`, ?), `updatedAt` = ? where (`egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`attempt` = ? and `egghead_NativeSignupIntent`.`state` = ?)",
+  // Sol r3 pay p1: a recovery that saw no order begins only while the attempt
+  // is still opening and unpinned.
+  "update `egghead_NativeSignupIntent` set `state` = ?, `attempt` = ?, `attemptStartedAt` = ?, `attemptOrder` = ?, `updatedAt` = ? where (`egghead_NativeSignupIntent`.`identityHmac` = ? and `egghead_NativeSignupIntent`.`intentId` = ? and `egghead_NativeSignupIntent`.`attempt` = ? and (`egghead_NativeSignupIntent`.`state` = ? and `egghead_NativeSignupIntent`.`attemptOrder` is null))",
+  // A restart after fulfilment is a new intent: it clears the old account,
+  // attempt and session (Sol r3 data d2).
+  "update `egghead_NativeSignupIntent` set `intentId` = ?, `email` = ?, `state` = ?, `attempt` = ?, `attemptStartedAt` = ?, `attemptOrder` = ?, `sessionId` = ?, `sessionExpiresAt` = ?, `userId` = ?, `expiresAt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
+  // Slice 1's start-time route reads (signup-route.ts, legacy-identity-index.ts),
+  // hand-written and read-only, sent on this primary pool by native signup.
+  "SELECT 1 AS present FROM egghead_ErasureSuppression WHERE hmac = ? LIMIT 1",
+  // PR 172 H3: the address comes back so the caller compares it exactly.
+  "SELECT email FROM egghead_User WHERE email = ? LIMIT 1",
+  "SELECT email FROM egghead_User WHERE legacyRailsUserId = ? LIMIT 1",
+  "SELECT CAST(railsUserId AS CHAR) AS railsUserId, hasLiveRailsSubscription FROM egghead_LegacyIdentityIndex AS li WHERE li.emailHmac = ? AND li.sourceRunSeq >= ? ORDER BY li.railsUserId LIMIT 16",
+  "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt, keyFingerprint FROM egghead_LegacyIdentityIndexRun AS run WHERE run.completedAt IS NOT NULL ORDER BY run.seq DESC LIMIT 1",
+  // Native signup readiness: MySQL error 1146 means the intent table is not there yet.
+  "SELECT 1 AS present FROM egghead_NativeSignupIntent LIMIT 1",
 ]);
 
-export function allowedMembershipStatement(sql: string) {
-  if (sql.length > 16_384) return false;
-  const template = sql
+function statementTemplate(sql: string) {
+  return sql
     .replaceAll(/ in \(\?(?:, \?){1,99}\)/g, " in (?)")
     .replace(
       / values (\((?:\?|default)(?:, (?:\?|default))*\))(?:, \1){1,99}(?= on duplicate key update )/,
       " values $1",
     );
-  return membershipStatements.has(template);
+}
+
+export function allowedMembershipStatement(sql: string) {
+  if (sql.length > 16_384) return false;
+  return membershipStatements.has(statementTemplate(sql));
+}
+
+// PR 172 L9: on this writer, egghead_VerificationToken holds native signup's
+// checkout tokens only. Each statement names which binds are identifiers, and
+// every one must be `signup-checkout:` plus 64 lowercase hex, exactly.
+const SIGNUP_CHECKOUT_IDENTIFIER = new RegExp(`^${SIGNUP_CHECKOUT_TOKEN_NAMESPACE}[0-9a-f]{64}$`);
+const tokenIdentifierBinds = new Map<string, (count: number) => readonly number[]>([
+  [
+    "delete from `egghead_VerificationToken` where `egghead_VerificationToken`.`identifier` = ?",
+    () => [0],
+  ],
+  [
+    "delete from `egghead_VerificationToken` where `egghead_VerificationToken`.`identifier` in (?)",
+    (count) => Array.from({ length: count }, (_, index) => index),
+  ],
+  [
+    "insert into `egghead_VerificationToken` (`identifier`, `token`, `expires`, `createdAt`) values (?, ?, ?, ?)",
+    () => [0],
+  ],
+  [
+    "delete from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` = ? and `egghead_VerificationToken`.`token` = ? and `egghead_VerificationToken`.`expires` > ?)",
+    () => [0],
+  ],
+]);
+
+/** The statement's binds, for an allowed statement. False when a token
+ * statement names any identifier outside the checkout namespace.
+ */
+export function allowedMembershipBinds(sql: string, values: readonly unknown[]) {
+  const identifiers = tokenIdentifierBinds.get(statementTemplate(sql));
+  if (!identifiers) return true;
+  return identifiers(values.length).every((index) => {
+    const value = values[index];
+    return typeof value === "string" && SIGNUP_CHECKOUT_IDENTIFIER.test(value);
+  });
 }

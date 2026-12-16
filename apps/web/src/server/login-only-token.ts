@@ -1,10 +1,13 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
 import { isLoginOnlyDeferredExecution } from "../coursebuilder/login-only-deferred-work";
 import { z } from "zod";
 import type { VerificationToken } from "@auth/core/adapters";
 import { getAuthMysqlPool, type AuthSqlConnection, type AuthSqlPool } from "../db/auth-database";
 import { AUTH_QUERY_FINGERPRINTS } from "../db/auth-query-fingerprints";
 import { parseBetaAuthEmail } from "../coursebuilder/beta-auth-email-identity";
+import { requireAuthSecret } from "../coursebuilder/auth-secret";
+import { signInLinkIdentifier } from "../signup/signin-link";
 
 const tokenRows = z.array(
   z.object({
@@ -110,4 +113,125 @@ export async function consumeLoginOnlyToken(input: {
       ? { ...token, userId: binding.token }
       : null;
   }, getAuthMysqlPool("request"));
+}
+
+/** How long the in-process pair minted from a consumed link lives. The
+ * callback runs immediately, so a leftover row is only ever an unused one.
+ */
+export const CONSUMED_LINK_TOKEN_TTL_MS = 5 * 60 * 1000;
+
+const linkUserRows = z.array(z.object({ id: z.string().min(1), email: z.string() }));
+
+/** Unexported: the constructor refuses any caller that does not hold it, so
+ * `Reflect.construct` or a subclass cannot make an instance at runtime.
+ */
+const CONSUMED: unique symbol = Symbol("ConsumedSignupLink");
+
+/**
+ * A native-signup sign-in link (`signup-link:<sha256(secret)>`, token = CB
+ * user id) whose row this request deleted with affectedRows = 1. Only
+ * `consume` can construct one (the constructor needs a module-private
+ * symbol), and the minting path accepts each instance once. The user id is a
+ * private field behind a getter and the instance is frozen, so a consumed link
+ * cannot be retargeted before minting. Nothing else may reach the
+ * request-phase mint.
+ */
+export class ConsumedSignupLink {
+  static readonly #unminted = new WeakSet<ConsumedSignupLink>();
+  // A private instance field makes the type nominal: no object literal or
+  // copy is assignable, and `#consumed in value` is the runtime brand check.
+  readonly #consumed = true;
+  readonly #userId: string;
+
+  private constructor(key: typeof CONSUMED, userId: string) {
+    if (key !== CONSUMED || !userId) throw new Error("Sign-in link was not consumed");
+    this.#userId = userId;
+    ConsumedSignupLink.#unminted.add(this);
+    Object.freeze(this);
+  }
+
+  get userId() {
+    return this.#userId;
+  }
+
+  /** Burn the link before anything else. Expired, unknown and ambiguous
+   * links are burned (when present) and refused.
+   */
+  static async consume(secret: string, now: Date): Promise<ConsumedSignupLink | null> {
+    const identifier = signInLinkIdentifier(secret);
+    const userId = await tokenTransaction(async (connection) => {
+      const [rows] = await connection.execute(
+        { sql: AUTH_QUERY_FINGERPRINTS.tokenByIdentifier, dateStrings: true },
+        [identifier],
+      );
+      const found = tokenRows.parse(rows);
+      const burned = await Promise.all(
+        found.map(async (row) => {
+          const [result] = await connection.execute(AUTH_QUERY_FINGERPRINTS.deleteToken, [
+            identifier,
+            row.token,
+          ]);
+          return z.object({ affectedRows: z.number() }).parse(result).affectedRows;
+        }),
+      );
+      const [only] = found;
+      return found.length === 1 &&
+        only &&
+        burned[0] === 1 &&
+        only.identifier === identifier &&
+        only.expires.getTime() > now.getTime()
+        ? only.token
+        : null;
+    }, getAuthMysqlPool("request"));
+    return userId ? new ConsumedSignupLink(CONSUMED, userId) : null;
+  }
+
+  /** Mint the ordinary login-only pair and its user binding for the link's
+   * user, in the request phase. Returns the email and raw token for an
+   * in-process Auth.js callback, which then applies the real eligibility,
+   * session and cookie policy. Throws for a forged or already-used value.
+   */
+  static async mint(consumed: ConsumedSignupLink, now: Date) {
+    if (
+      !(#consumed in consumed) ||
+      !consumed.#consumed ||
+      !ConsumedSignupLink.#unminted.delete(consumed)
+    )
+      throw new Error("Sign-in link was not consumed");
+    const client = getAuthMysqlPool("request");
+    // The private field, never the getter: only consume can have set it.
+    const userId = consumed.#userId;
+    const [rows] = await client.execute(AUTH_QUERY_FINGERPRINTS.userById, [userId]);
+    const users = linkUserRows.parse(rows).filter((user) => user.id === userId);
+    const email = users.length === 1 ? parseBetaAuthEmail(users[0]?.email ?? "") : null;
+    if (!email?.success || email.data !== users[0]?.email) return null;
+    // The erasure sentinel is never a login target, by its id or its address.
+    // Auth.js storage does not check it, so the link path refuses it here.
+    if (isErasureSentinelUser({ id: userId, email: email.data })) return null;
+    const raw = randomBytes(32).toString("hex");
+    const token: VerificationToken = {
+      identifier: email.data,
+      // Auth.js's own hash for an email token: sha256(token + secret).
+      token: createHash("sha256").update(`${raw}${requireAuthSecret()}`).digest("hex"),
+      expires: new Date(now.getTime() + CONSUMED_LINK_TOKEN_TTL_MS),
+    };
+    await tokenTransaction(async (connection) => {
+      await connection.execute(AUTH_QUERY_FINGERPRINTS.createToken, [
+        token.identifier,
+        token.token,
+        token.expires,
+      ]);
+      await connection.execute(AUTH_QUERY_FINGERPRINTS.createToken, [
+        bindingIdentifier(token),
+        userId,
+        token.expires,
+      ]);
+    }, client);
+    return { email: email.data, token: raw };
+  }
+}
+
+/** The one request-phase exemption to deferred-only token issuance. */
+export function mintLoginOnlyTokenForConsumedLink(consumed: ConsumedSignupLink, now: Date) {
+  return ConsumedSignupLink.mint(consumed, now);
 }

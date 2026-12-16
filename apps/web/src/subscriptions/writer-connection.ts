@@ -1,6 +1,6 @@
 import type mysql from "mysql2/promise";
 import { FixedMessageError } from "./alerts";
-import { allowedMembershipStatement } from "./writer-statements";
+import { allowedMembershipBinds, allowedMembershipStatement } from "./writer-statements";
 import { assertMembershipWritesAllowed } from "./write-policy";
 
 function refuse(): never {
@@ -42,6 +42,7 @@ export function membershipQuery(statement: unknown, direct?: unknown) {
       values.push(new Date(Date.prototype.getTime.call(item)));
     else refuse();
   }
+  if (!allowedMembershipBinds(sql, values)) refuse();
   const options: mysql.QueryOptions = {
     sql,
     rowsAsArray: typeof statement === "object" && data(statement, "rowsAsArray") === true,

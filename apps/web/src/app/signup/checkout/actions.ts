@@ -1,0 +1,69 @@
+"use server";
+
+import { headers } from "next/headers";
+import { redirect } from "next/navigation";
+import { getCurrentUser } from "../../../coursebuilder/current-user";
+import { getSiteUrl } from "../../../coursebuilder/stripe-provider";
+import { getEggheadRuntime } from "../../../db/local-docker";
+import { isEggheadFreeMode } from "../../../free-mode";
+import { safeErrorSummary } from "../../../subscriptions/alerts";
+import {
+  membershipCheckoutOrigin,
+  subscriptionCheckoutReady,
+} from "../../../subscriptions/configuration";
+import { individualPlan, individualPricing } from "../../../subscriptions/individual-pricing";
+import {
+  continueSignupCheckout,
+  type SignupCheckoutOutcome,
+} from "../../../signup/native-signup-checkout";
+import { runtimeSignupCheckoutDeps } from "../../../signup/native-signup-checkout-runtime";
+import { SIGNUP_CHECK_EMAIL_PATH } from "../../../signup/native-signup-defer";
+import { isNativeSignupEnabled } from "../../../signup/signup-route";
+
+const SIGNUP_CHECKOUT_FAILURE = "[signup] Native signup checkout failed";
+
+/** The continue-to-checkout POST. The link token is the only identity; the
+ * email stays on the server. Flag off or sales paused returns to pricing
+ * without reading the token.
+ */
+export async function continueNativeSignupCheckout(formData: FormData) {
+  if (isEggheadFreeMode()) redirect("/courses");
+  const plan = individualPlan(formData.get("plan"));
+  if (!subscriptionCheckoutReady() || !isNativeSignupEnabled(process.env))
+    redirect(individualPricing(plan));
+  const user = await getCurrentUser();
+  if (user?.id) redirect(individualPricing(plan));
+  const priceId = formData.get("priceId");
+  if (typeof priceId !== "string") redirect(`${individualPricing(plan)}&error=invalid-product`);
+  const requestHeaders = await headers();
+  const origin = membershipCheckoutOrigin(
+    process.env["NEXT_PUBLIC_APP_URL"] ?? process.env["COURSEBUILDER_URL"],
+    requestHeaders.get("origin"),
+    getEggheadRuntime(),
+  );
+  let outcome: SignupCheckoutOutcome;
+  try {
+    outcome = await continueSignupCheckout(
+      {
+        linkToken: formData.get("t"),
+        selection: {
+          priceId,
+          quotedCents: formData.get("quotedCents"),
+          plan,
+          origin,
+          country:
+            requestHeaders.get("x-vercel-ip-country") ?? requestHeaders.get("cf-ipcountry") ?? "US",
+        },
+      },
+      runtimeSignupCheckoutDeps(getSiteUrl()),
+    );
+  } catch (error) {
+    console.error(SIGNUP_CHECKOUT_FAILURE, safeErrorSummary(error));
+    redirect(`${individualPricing(plan)}&error=checkout`);
+  }
+  if (outcome.kind === "redirect") redirect(outcome.url);
+  if (outcome.kind === "link_invalid") redirect("/signup/checkout?expired=1");
+  if (outcome.kind === "check_email") redirect(SIGNUP_CHECK_EMAIL_PATH);
+  if (outcome.reason === "already-paid") redirect("/signup/thanks");
+  redirect(`${individualPricing(plan)}&error=${outcome.reason}`);
+}

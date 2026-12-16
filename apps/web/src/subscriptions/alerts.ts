@@ -20,6 +20,10 @@ export const SUBSCRIPTION_DATA_ERROR_CODES = [
   "roster-budget-exceeded",
   "stripe-id-mismatch",
   "customer-mismatch",
+  /** Native signup parks: a paid guest that needs a person, never a second account. */
+  "signup-park-overlap",
+  "signup-park-rails",
+  "signup-park-existing-billing",
 ] as const;
 export type SubscriptionDataErrorCode = (typeof SUBSCRIPTION_DATA_ERROR_CODES)[number];
 

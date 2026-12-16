@@ -43,8 +43,8 @@
     "access:delta": "TZ=UTC tsx --tsconfig apps/web/tsconfig.json scripts/access-delta.ts",
     "access:delta:rollback": "TZ=UTC tsx --tsconfig apps/web/tsconfig.json scripts/access-delta-rollback.ts",
     "access:delta:test": "TZ=UTC TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/access-delta.test.ts scripts/access-delta-topup.test.ts scripts/access-paid-through.test.ts",
-    "signup:index:test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/legacy-identity-index.test.ts",
-    "signup:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test --test-concurrency=1 scripts/legacy-identity-index.mysql.test.ts",
+    "signup:index:test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/legacy-identity-index.test.ts scripts/native-signup.test.ts scripts/native-signup-welcome.test.ts",
+    "signup:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test --test-concurrency=1 scripts/legacy-identity-index.mysql.test.ts scripts/native-signup.mysql.test.ts",
     "signup:index:load": "tsx --tsconfig apps/web/tsconfig.json scripts/legacy-identity-index.ts",
     "access:cold:test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/cold-recovery.test.ts",
     "progress:import": "tsx --tsconfig apps/web/tsconfig.json scripts/progress-import.ts",
@@ -82,6 +82,7 @@
     "routing:redirect-targets": "tsx --tsconfig apps/web/tsconfig.json scripts/redirect-targets-check.ts",
     "subscription:behaviors": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --experimental-test-module-mocks --import tsx --test scripts/subscription-lifecycle.test.ts scripts/subscription-boundary.test.ts scripts/subscription-store.test.ts scripts/subscription-inngest.test.ts scripts/subscription-route.test.ts scripts/subscription-native-checkout.test.ts && node --import tsx scripts/subscription-boundaries.ts",
     "grants:fill-map:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/grant-fill-map.mysql.integration.ts",
+    "signup:fulfillment:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test --test-concurrency=1 scripts/native-signup-fulfillment.mysql.test.ts",
     "subscription:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test --test-concurrency=1 scripts/subscription-mysql.test.ts",
     "subscription:shadow:mysql-test": "tsx --tsconfig apps/web/tsconfig.json scripts/subscription-shadow-mysql-test.ts"
   },

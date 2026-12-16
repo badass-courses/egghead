@@ -214,6 +214,77 @@ async function storeSubscriptionCheckoutSession(
   });
 }
 
+type MembershipServices = NonNullable<ReturnType<typeof getMembershipServices>>;
+
+/** The pilot's price, catalogue and site checks for a hosted membership
+ * checkout: the live Stripe price must be recurring, in the configured mode,
+ * mapped to its merchant product, inside the egghead catalogue, and its
+ * product must allow the egghead site. Shared by signed-in and native signup
+ * checkout so both take payment only for what the signed webhook accepts.
+ */
+export async function verifyHostedMembershipPrice({
+  services,
+  productId,
+  priceId,
+  volume,
+}: {
+  services: MembershipServices;
+  productId: string;
+  priceId: string;
+  volume: Awaited<ReturnType<typeof resolveProPrice>> | null;
+}) {
+  const { adapter, payments, configuration, db } = services;
+  const { stripePrice, merchantProduct } =
+    volume ??
+    (await resolveCheckoutPrice({
+      productId,
+      priceId,
+      adapter: { ...adapter, getProduct: (id) => adapter.getProduct(id, false) },
+      paymentsAdapter: payments,
+    }));
+  const merchantAccount = await db.query.merchantAccount.findFirst({
+    where: and(
+      eq(merchantAccountTable.id, merchantProduct.merchantAccountId),
+      eq(merchantAccountTable.status, 1),
+    ),
+  });
+  if (!merchantAccount) {
+    throw new FixedMessageError("Membership checkout requires an active merchant account");
+  }
+  if (!stripePrice.recurring || stripePrice.livemode !== configuration.live)
+    throw new FixedMessageError("Membership price must match the configured Stripe mode");
+  const stripeProductId =
+    typeof stripePrice.product === "string" ? stripePrice.product : stripePrice.product?.id;
+  if (stripeProductId !== merchantProduct.identifier)
+    throw new FixedMessageError(
+      "Membership Stripe price product does not match its merchant mapping",
+    );
+  if (
+    !isEggheadSubscription(
+      {
+        items: { data: [{ price: { id: stripePrice.id, product: stripeProductId } }] },
+      },
+      {},
+      configuration.localPreview
+        ? { products: [merchantProduct.identifier], prices: [] }
+        : undefined,
+    )
+  )
+    throw new FixedMessageError("Membership price is outside the egghead catalogue");
+  // Avoid taking payment for a product that the signed webhook would refuse.
+  const stripeProduct = await payments.stripe.products.retrieve(merchantProduct.identifier);
+  if (
+    stripeProduct.deleted ||
+    !allowsEggheadSite(stripeProduct.metadata["site"]) ||
+    (volume &&
+      (!stripeProduct.active ||
+        stripeProduct.livemode !== configuration.live ||
+        stripeProduct.id !== stripeProductId))
+  )
+    throw new FixedMessageError("Membership product is outside the egghead site");
+  return { stripePrice, merchantProduct };
+}
+
 /** Validates a selected active membership and starts its hosted Stripe Checkout session. */
 export async function createMembershipCheckout(input: {
   user: { id: string; email: string };
@@ -317,54 +388,12 @@ export async function createMembershipCheckout(input: {
   let checkoutRedirect: string;
 
   try {
-    const { stripePrice, merchantProduct } =
-      volume ??
-      (await resolveCheckoutPrice({
-        productId,
-        priceId,
-        adapter: { ...adapter, getProduct: (id) => adapter.getProduct(id, false) },
-        paymentsAdapter: payments,
-      }));
-    const merchantAccount = await db.query.merchantAccount.findFirst({
-      where: and(
-        eq(merchantAccountTable.id, merchantProduct.merchantAccountId),
-        eq(merchantAccountTable.status, 1),
-      ),
+    const { stripePrice, merchantProduct } = await verifyHostedMembershipPrice({
+      services,
+      productId,
+      priceId,
+      volume,
     });
-    if (!merchantAccount) {
-      throw new FixedMessageError("Membership checkout requires an active merchant account");
-    }
-    if (!stripePrice.recurring || stripePrice.livemode !== configuration.live)
-      throw new FixedMessageError("Membership price must match the configured Stripe mode");
-    const stripeProductId =
-      typeof stripePrice.product === "string" ? stripePrice.product : stripePrice.product?.id;
-    if (stripeProductId !== merchantProduct.identifier)
-      throw new FixedMessageError(
-        "Membership Stripe price product does not match its merchant mapping",
-      );
-    if (
-      !isEggheadSubscription(
-        {
-          items: { data: [{ price: { id: stripePrice.id, product: stripeProductId } }] },
-        },
-        {},
-        configuration.localPreview
-          ? { products: [merchantProduct.identifier], prices: [] }
-          : undefined,
-      )
-    )
-      throw new FixedMessageError("Membership price is outside the egghead catalogue");
-    // Avoid taking payment for a product that the signed webhook would refuse.
-    const stripeProduct = await payments.stripe.products.retrieve(merchantProduct.identifier);
-    if (
-      stripeProduct.deleted ||
-      !allowsEggheadSite(stripeProduct.metadata["site"]) ||
-      (volume &&
-        (!stripeProduct.active ||
-          stripeProduct.livemode !== configuration.live ||
-          stripeProduct.id !== stripeProductId))
-    )
-      throw new FixedMessageError("Membership product is outside the egghead site");
     const customerId = await getCheckoutCustomer({
       user: { id: user.id, email: user.email },
       merchantAccountId: merchantProduct.merchantAccountId,

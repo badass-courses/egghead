@@ -1,0 +1,1293 @@
+// Physical MySQL proof for native signup fulfilment (CB signup slice 2, T3).
+// Opt-in, never part of `pnpm check`: it needs a disposable local MySQL 8.
+//   SUBSCRIPTION_MYSQL_URL=mysql://root@127.0.0.1:3307/x_subscription_test \
+//     pnpm signup:fulfillment:mysql-test
+// It pushes the Drizzle schema like the subscription suite, writes only through
+// the membership writer (every statement is checked against its allowlist), and
+// uses run-unique ids and addresses. It deletes nothing.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { after, test } from "node:test";
+import { z } from "zod";
+import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
+
+const rawUrl = process.env["SUBSCRIPTION_MYSQL_URL"];
+if (!rawUrl)
+  throw new Error("Set SUBSCRIPTION_MYSQL_URL to a disposable local MySQL *_test database");
+process.env["EGGHEAD_RUNTIME"] = "local";
+process.env["DATABASE_URL"] = rawUrl;
+process.env["STRIPE_SECRET_TOKEN"] = "sk_test_synthetic";
+process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] = "synthetic-fulfilment-suppression-key";
+
+const localDocker = await import("../apps/web/src/db/local-docker");
+const target = localDocker.assertLocalDockerDatabaseUrl(rawUrl);
+if (!target.database.endsWith("_test") || !/^[a-z0-9_]+$/.test(target.database))
+  throw new Error("The fulfilment suite needs a database named *_test");
+const push = spawnSync(
+  "pnpm",
+  ["exec", "drizzle-kit", "push", "--config=test/subscription-drizzle.config.ts"],
+  {
+    cwd: fileURLToPath(new URL("../apps/web", import.meta.url)),
+    env: { ...process.env, DATABASE_URL: rawUrl },
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 120_000,
+  },
+);
+if (push.status !== 0) throw new Error(`drizzle-kit push failed:\n${push.stdout}${push.stderr}`);
+
+const pool = localDocker.getEggheadMysqlPool();
+after(async () => {
+  await pool.end();
+});
+await pool.query(
+  "INSERT IGNORE INTO egghead_MerchantAccount (id, label, identifier, status) VALUES ('it-preview', 'stripe', 'it-preview-stripe', 1)",
+);
+const { installProFixture, proFixturePrice, proFixtureProduct } =
+  await import("./subscription-pro-fixture");
+await installProFixture(pool);
+
+const { getMembershipDatabase } = await import("../apps/web/src/subscriptions/database");
+const store = await import("../apps/web/src/signup/native-signup-intent-store");
+const { signupIdentityHmac } = await import("../apps/web/src/signup/native-signup-runtime");
+const fulfilment = await import("../apps/web/src/signup/native-signup-fulfillment");
+const { SubscriptionDataError } = await import("../apps/web/src/subscriptions/alerts");
+const { signupGuestCustomerMetadata, hostedSignupCheckout } =
+  await import("../packages/core/src/membership-offer");
+const { proSeatCents, PRO_PRODUCT } = await import("../apps/web/src/subscriptions/public-offer");
+const { parseRailsUserId } = await import("../apps/web/src/signup/legacy-identity-index");
+const { checkoutAnnouncer, handleCheckoutSessionCompleted } =
+  await import("../apps/web/src/inngest/stripe-subscription");
+const { welcomeAnnouncedSignup } = await import("../apps/web/src/signup/native-signup-welcome");
+const { hasCheckoutReceipt, reportCheckoutFailure } =
+  await import("../apps/web/src/subscriptions/checkout-receipts");
+const { ERASURE_SENTINEL_USER_ID } = await import("../packages/core/src/erasure-sentinel");
+type SignupRouteReaders = import("../apps/web/src/signup/signup-route").SignupRouteReaders;
+type LegacyIdentityHit = import("../apps/web/src/signup/legacy-identity-index").LegacyIdentityHit;
+
+const writer = getMembershipDatabase();
+const RUN = `nsf${Date.now().toString(36)}`;
+let sequence = 0;
+/** Run-unique: the suite deletes nothing, and a reused id would already be linked. */
+const railsId = () => String(Date.now() * 1000 + ++sequence);
+const rowsSchema = z.array(z.record(z.string(), z.unknown()));
+async function rows(sql: string, values: unknown[] = []) {
+  const [result] = await pool.query(sql, values);
+  return rowsSchema.parse(result);
+}
+
+/** One guest: a started intent with a recorded session, as the click leaves it. */
+async function guest(label: string, address?: string) {
+  const n = ++sequence;
+  const email = address ?? `${RUN}-${label}-${n}@example.invalid`;
+  const identityHmac = await signupIdentityHmac(email);
+  const now = new Date();
+  const issued = await store.issueSignupCheckoutLink(writer, {
+    identityHmac,
+    emailNormalized: email,
+    now,
+  });
+  assert.equal(issued.kind, "issued");
+  const claimed =
+    issued.kind === "issued"
+      ? await store.claimSignupCheckoutLink(writer, { linkToken: issued.linkToken, now })
+      : null;
+  assert.ok(claimed);
+  const sessionId = `cs_test_${RUN}_${n}`;
+  await store.recordSignupCheckoutSession(writer, {
+    claimed,
+    sessionId,
+    sessionExpiresAt: new Date(now.getTime() + 3600_000),
+    now,
+  });
+  return {
+    email,
+    identityHmac,
+    intentId: claimed.intentId,
+    sessionId,
+    customerId: `cus_${RUN}_${n}`,
+    subscriptionId: `sub_${RUN}_${n}`,
+  };
+}
+type Guest = Awaited<ReturnType<typeof guest>>;
+
+/** A second paid session for the same intent (another tab, before the first recorded). */
+function secondSession(buyer: Guest): Guest {
+  const n = ++sequence;
+  return {
+    ...buyer,
+    sessionId: `cs_test_${RUN}_${n}`,
+    customerId: `cus_${RUN}_${n}`,
+    subscriptionId: `sub_${RUN}_${n}`,
+  };
+}
+
+/** The Stripe session the worker reads back, expanded like getCheckoutSession. */
+function expanded(
+  buyer: Guest,
+  patch: { priceId?: string; metadata?: Record<string, string> } = {},
+) {
+  const price = proFixturePrice("monthly");
+  const body = hostedSignupCheckout({
+    signupIntentId: buyer.intentId,
+    productId: PRO_PRODUCT,
+    priceId: `${PRO_PRODUCT}-monthly`,
+    country: "US",
+    stripePriceId: price.id,
+    customerId: buyer.customerId,
+    origin: "https://egghead.example",
+  });
+  const metadata = { ...body.metadata, ...patch.metadata };
+  return {
+    id: buyer.sessionId,
+    status: "complete",
+    mode: "subscription",
+    payment_status: "paid",
+    livemode: false,
+    currency: "usd",
+    amount_subtotal: proSeatCents("monthly", 1),
+    amount_total: proSeatCents("monthly", 1),
+    payment_method_types: ["card"],
+    client_reference_id: buyer.intentId,
+    customer: {
+      id: buyer.customerId,
+      livemode: false,
+      email: buyer.email,
+      metadata: signupGuestCustomerMetadata(buyer.intentId),
+    },
+    metadata,
+    subscription: {
+      id: buyer.subscriptionId,
+      livemode: false,
+      customer: buyer.customerId,
+      metadata,
+      items: {
+        has_more: false,
+        data: [
+          {
+            quantity: 1,
+            price: {
+              id: patch.priceId ?? price.id,
+              product: proFixtureProduct.id,
+              currency: "usd",
+              livemode: false,
+              recurring: price.recurring,
+            },
+          },
+        ],
+      },
+    },
+  };
+}
+const signed = (buyer: Guest) => ({
+  id: buyer.sessionId,
+  customer: buyer.customerId,
+  subscription: buyer.subscriptionId,
+  livemode: false,
+});
+const snapshot = (buyer: Guest) => ({
+  stripeSubscriptionId: buyer.subscriptionId,
+  status: "active" as const,
+  seats: 1,
+  currentPeriodEnd: Math.floor(Date.now() / 1000) + 30 * 24 * 3600,
+  stripeCustomerId: buyer.customerId,
+  event: { id: `evt_${buyer.sessionId}`, createdAt: 1, observedAt: 1, kind: "checkout" as const },
+});
+
+/** Slice 1's real router over controllable index hits and the real CB user table. */
+function deps(
+  options: {
+    hits?: readonly LegacyIdentityHit[];
+    suppressed?: boolean;
+    hasMembership?: boolean;
+  } = {},
+): import("../apps/web/src/signup/native-signup-fulfillment").NativeFulfillmentDeps {
+  const readers: SignupRouteReaders = {
+    isSuppressed: async () => options.suppressed ?? false,
+    cbUserExists: async (email) =>
+      (await rows("SELECT id FROM egghead_User WHERE email = ?", [email])).length > 0,
+    railsIdHeldByOtherCbUser: async (railsUserId, email) =>
+      (
+        await rows("SELECT id FROM egghead_User WHERE legacyRailsUserId = ? AND email <> ?", [
+          railsUserId,
+          email,
+        ])
+      ).length > 0,
+    legacyIndex: {
+      lookup: async () => options.hits ?? [],
+      newestCompletedRun: async () => ({ seq: 1, completedAt: Date.now(), keyFingerprint: "k" }),
+      keyFingerprint: async () => "k",
+    },
+  };
+  return {
+    db: writer,
+    routeReaders: readers,
+    identityHmac: signupIdentityHmac,
+    isSuppressed: async () => false,
+    billingOverlap: async () => false,
+    existingUserHasMembership: async () => options.hasMembership ?? false,
+    live: false,
+    env: process.env,
+    now: () => new Date(),
+    newUserId: () => `${RUN}-user-${randomUUID()}`,
+  };
+}
+const fulfil = (buyer: Guest, d = deps(), session: unknown = expanded(buyer)) =>
+  fulfilment.fulfillNativeSignupCheckout(signed(buyer), snapshot(buyer), session, d);
+
+async function state(buyer: Guest) {
+  const [row] = await rows(
+    "SELECT state, userId, email, sessionId FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
+    [buyer.identityHmac],
+  );
+  return row;
+}
+const usersFor = (email: string) =>
+  rows("SELECT id, legacyRailsUserId FROM egghead_User WHERE email = ?", [email]);
+const subscriptionsFor = async (userId: string) =>
+  rows(
+    "SELECT s.id FROM egghead_Subscription s JOIN egghead_OrganizationMembership m ON m.organizationId = s.organizationId COLLATE utf8mb4_unicode_ci WHERE m.userId = ?",
+    [userId],
+  );
+async function rejectsWith(work: Promise<unknown>, code: string) {
+  await assert.rejects(
+    work,
+    (error) => error instanceof SubscriptionDataError && error.code === code,
+  );
+}
+
+void test("fresh buyer: one user, personal org, guest customer and subscription; the intent drops its email", async () => {
+  const buyer = await guest("fresh");
+  const result = await fulfil(buyer);
+  const [user] = await usersFor(buyer.email);
+  assert.equal(result.userId, user?.["id"]);
+  assert.equal(result.signup, "native");
+  assert.equal(user?.["legacyRailsUserId"], null);
+  assert.equal((await subscriptionsFor(result.userId)).length, 1);
+  const [customer] = await rows(
+    "SELECT userId, status FROM egghead_MerchantCustomer WHERE identifier = ?",
+    [buyer.customerId],
+  );
+  assert.deepEqual(customer, { userId: result.userId, status: 1 });
+  assert.deepEqual(await state(buyer), {
+    state: "fulfilled",
+    userId: result.userId,
+    email: null,
+    sessionId: buyer.sessionId,
+  });
+});
+
+void test("one Rails hit: the new user is linked to that Rails id", async () => {
+  const buyer = await guest("linked");
+  const railsUserId = parseRailsUserId(railsId());
+  assert.ok(railsUserId);
+  const result = await fulfil(
+    buyer,
+    deps({ hits: [{ railsUserId, hasLiveRailsSubscription: false }] }),
+  );
+  const [user] = await usersFor(buyer.email);
+  assert.equal(user?.["id"], result.userId);
+  assert.equal(user?.["legacyRailsUserId"], railsUserId);
+});
+
+void test("existing CB user without a membership is attached, never duplicated", async () => {
+  const buyer = await guest("attach");
+  const existingId = `${RUN}-existing-${sequence}`;
+  await pool.query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [existingId, buyer.email]);
+  const result = await fulfil(buyer);
+  assert.equal(result.userId, existingId);
+  assert.equal((await usersFor(buyer.email)).length, 1);
+  assert.equal((await subscriptionsFor(existingId)).length, 1);
+});
+
+void test("parks write no user or seat: Rails route, existing member, then a later delivery stays parked", async () => {
+  const rails = await guest("rails");
+  const railsUserId = parseRailsUserId(railsId());
+  assert.ok(railsUserId);
+  await rejectsWith(
+    fulfil(rails, deps({ hits: [{ railsUserId, hasLiveRailsSubscription: true }] })),
+    "signup-park-rails",
+  );
+  assert.equal((await usersFor(rails.email)).length, 0);
+  assert.equal((await state(rails))?.["state"], "parked");
+  // Sol r1 data-2: the park bounds the address. It expires 30 days after
+  // parking, and retention then nulls the email and deletes the row.
+  const [bound] = await rows(
+    "SELECT TIMESTAMPDIFF(HOUR, UTC_TIMESTAMP(3), expiresAt) AS hours FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
+    [rails.identityHmac],
+  );
+  assert.ok(Math.abs(Number(bound?.["hours"]) - 30 * 24) <= 1);
+  await rejectsWith(fulfil(rails), "signup-park-overlap");
+  assert.equal((await usersFor(rails.email)).length, 0);
+
+  const member = await guest("member");
+  const memberId = `${RUN}-member-${sequence}`;
+  await pool.query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [memberId, member.email]);
+  await rejectsWith(fulfil(member, deps({ hasMembership: true })), "signup-park-existing-billing");
+  assert.equal((await subscriptionsFor(memberId)).length, 0);
+  assert.equal((await state(member))?.["state"], "parked");
+});
+
+void test("a membership that lands after the pre-check parks the buyer once the user row is locked", async () => {
+  const buyer = await guest("late-member");
+  const memberId = `${RUN}-late-${sequence}`;
+  await pool.query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [memberId, buyer.email]);
+  // Before the lock nothing is there; by the in-lock re-check a membership is.
+  const answers = [false, true];
+  const checked: string[] = [];
+  const d = {
+    ...deps(),
+    existingUserHasMembership: async (userId: string) => {
+      checked.push(userId);
+      return answers.shift() ?? true;
+    },
+  };
+  await rejectsWith(fulfil(buyer, d), "signup-park-existing-billing");
+  assert.deepEqual(checked, [memberId, memberId]);
+  assert.equal((await subscriptionsFor(memberId)).length, 0);
+  assert.equal(
+    (await rows("SELECT id FROM egghead_MerchantCustomer WHERE identifier = ?", [buyer.customerId]))
+      .length,
+    0,
+  );
+  assert.equal((await state(buyer))?.["state"], "parked");
+});
+
+void test("p5 (Sol r2 pay): a payment whose address did not start the named intent is held, and that intent is untouched", async () => {
+  const victim = await guest("p5-victim");
+  const payer = await guest("p5-payer");
+  // Stripe metadata names the victim's intent; the paid address is the payer's.
+  const crossed: Guest = { ...victim, email: payer.email };
+  const railsUserId = parseRailsUserId(railsId());
+  assert.ok(railsUserId);
+  const parking = [
+    deps({ hits: [{ railsUserId, hasLiveRailsSubscription: true }] }),
+    { ...deps(), billingOverlap: async () => true, live: false },
+    deps(),
+  ];
+  await mapInOrder(parking, (d) => rejectsWith(fulfil(crossed, d), "checkout-buyer-unverified"));
+  // An intent that does not exist at all is held the same way.
+  const ghost: Guest = { ...payer, intentId: randomUUID() };
+  await rejectsWith(fulfil(ghost), "checkout-buyer-unverified");
+  assert.equal((await state(victim))?.["state"], "session_open");
+  assert.equal((await state(payer))?.["state"], "session_open");
+  assert.equal((await usersFor(payer.email)).length, 0);
+  assert.equal((await usersFor(victim.email)).length, 0);
+});
+
+/** Deps whose route read ran before the account existed. */
+const staleRoute = (d: ReturnType<typeof deps>) => ({
+  ...d,
+  // The route read ran before the account existed.
+  routeReaders: { ...d.routeReaders, cbUserExists: async () => false },
+});
+
+void test("p6 (Sol r2 pay): an account that appears after the route read is attached, or parked if it has a membership", async () => {
+  const free = await guest("p6-free");
+  const freeId = `${RUN}-appeared-${sequence}`;
+  await pool.query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [freeId, free.email]);
+  const checked: string[] = [];
+  const attached = await fulfil(free, {
+    ...staleRoute(deps()),
+    existingUserHasMembership: async (userId: string) => {
+      checked.push(userId);
+      return false;
+    },
+  });
+  assert.equal(attached.userId, freeId);
+  assert.deepEqual(checked, [freeId]);
+  assert.equal((await usersFor(free.email)).length, 1);
+  assert.equal((await subscriptionsFor(freeId)).length, 1);
+  assert.equal((await state(free))?.["state"], "fulfilled");
+
+  const member = await guest("p6-member");
+  const memberId = `${RUN}-appeared-member-${sequence}`;
+  await pool.query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [memberId, member.email]);
+  await rejectsWith(
+    fulfil(member, staleRoute(deps({ hasMembership: true }))),
+    "signup-park-existing-billing",
+  );
+  assert.equal((await usersFor(member.email)).length, 1);
+  assert.equal((await subscriptionsFor(memberId)).length, 0);
+  assert.equal((await state(member))?.["state"], "parked");
+});
+
+// Sol r2 (pay, unverified): the production membership reads, against real
+// competing writes committed on another connection after the pre-check.
+const competingBilling = {
+  "an imported Rails grant": async (userId: string) => {
+    await pool.query(
+      "INSERT INTO egghead_Entitlement (id, entitlementType, userId, sourceType, sourceId, metadata) VALUES (?, 'egghead_all_access_subscription', ?, 'rails_account_subscription', ?, JSON_OBJECT('status', 'active'))",
+      [`${RUN}-ent-${userId}`, userId, `${RUN}-rails-sub-${userId}`],
+    );
+  },
+  // PR 172 H2: what storeMembershipCheckoutRows commits for a signed-in
+  // checkout that is paid but not yet reconciled.
+  "a signed-in checkout paid, not yet reconciled": async (userId: string) => {
+    const mc = `${RUN}-mc-u-${userId}`;
+    const ms = `${RUN}-ms-u-${userId}`;
+    await pool.query(
+      "INSERT INTO egghead_MerchantCustomer (id, userId, merchantAccountId, identifier, status) VALUES (?, ?, 'it-preview', ?, 1)",
+      [mc, userId, `cus_${RUN}_unreconciled_${sequence}`],
+    );
+    await pool.query(
+      "INSERT INTO egghead_MerchantSubscription (id, merchantAccountId, merchantCustomerId, merchantProductId, identifier, status) VALUES (?, 'it-preview', ?, 'it-product', ?, 1)",
+      [ms, mc, `sub_${RUN}_unreconciled_${sequence}`],
+    );
+    await pool.query(
+      "INSERT INTO egghead_Subscription (id, productId, merchantSubscriptionId, status) VALUES (?, 'egghead-pro', ?, 'incomplete')",
+      [`${RUN}-s-u-${userId}`, ms],
+    );
+  },
+  "a Stripe subscription": async (userId: string) => {
+    const mc = `${RUN}-mc-${userId}`;
+    const ms = `${RUN}-ms-${userId}`;
+    await pool.query(
+      "INSERT INTO egghead_MerchantCustomer (id, userId, merchantAccountId, identifier, status) VALUES (?, ?, 'it-preview', ?, 1)",
+      [mc, userId, `cus_${RUN}_competing_${sequence}`],
+    );
+    await pool.query(
+      "INSERT INTO egghead_MerchantSubscription (id, merchantAccountId, merchantCustomerId, merchantProductId, identifier, status) VALUES (?, 'it-preview', ?, 'it-product', ?, 1)",
+      [ms, mc, `sub_${RUN}_competing_${sequence}`],
+    );
+    await pool.query(
+      "INSERT INTO egghead_Subscription (id, productId, merchantSubscriptionId, status) VALUES (?, 'egghead-pro', ?, 'active')",
+      [`${RUN}-s-${userId}`, ms],
+    );
+  },
+} as const;
+
+void test("the under-lock re-check runs the production reads and sees billing committed after the pre-check", async () => {
+  const live = fulfilment.runtimeNativeFulfillmentDeps().existingUserHasMembership;
+  await mapInOrder(Object.entries(competingBilling), async ([label, write]) => {
+    const buyer = await guest(`fresh-read-${label.length}`);
+    const userId = `${RUN}-fresh-read-${sequence}`;
+    await pool.query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [userId, buyer.email]);
+    const seen: boolean[] = [];
+    const d = {
+      ...deps(),
+      existingUserHasMembership: async (id: string) => {
+        const has = await live(id);
+        seen.push(has);
+        // Between the pre-check and the lock, another writer commits billing.
+        if (seen.length === 1) await write(id);
+        return has;
+      },
+    };
+    await rejectsWith(fulfil(buyer, d), "signup-park-existing-billing");
+    assert.deepEqual(seen, [false, true], label);
+    assert.equal((await state(buyer))?.["state"], "parked", label);
+    assert.equal(
+      (
+        await rows("SELECT id FROM egghead_MerchantCustomer WHERE identifier = ?", [
+          buyer.customerId,
+        ])
+      ).length,
+      0,
+      label,
+    );
+  });
+});
+
+void test("rollback mid-transaction: an offer failure after the user insert leaves nothing behind", async () => {
+  const buyer = await guest("rollback");
+  await rejectsWith(
+    fulfil(buyer, deps(), expanded(buyer, { priceId: "price_not_in_catalogue" })),
+    "checkout-offer-mismatch",
+  );
+  assert.equal((await usersFor(buyer.email)).length, 0);
+  assert.equal(
+    (await rows("SELECT id FROM egghead_MerchantCustomer WHERE identifier = ?", [buyer.customerId]))
+      .length,
+    0,
+  );
+  assert.equal((await state(buyer))?.["state"], "session_open");
+  // The same paid session then succeeds once the offer reads back.
+  const result = await fulfil(buyer);
+  assert.equal((await usersFor(buyer.email)).length, 1);
+  assert.equal((await subscriptionsFor(result.userId)).length, 1);
+});
+
+void test("duplicate delivery, sequential and concurrent, returns the same rows once", async () => {
+  const buyer = await guest("duplicate");
+  const first = await fulfil(buyer);
+  assert.deepEqual(await fulfil(buyer), first);
+  const again = await Promise.all([fulfil(buyer), fulfil(buyer)]);
+  assert.deepEqual(again, [first, first]);
+  assert.equal((await usersFor(buyer.email)).length, 1);
+  assert.equal((await subscriptionsFor(first.userId)).length, 1);
+});
+
+void test("two paid sessions for one email: one user and one seat; the other parks for a refund", async () => {
+  const buyer = await guest("two-sessions");
+  const other = secondSession(buyer);
+  const outcomes = await Promise.allSettled([fulfil(buyer), fulfil(other)]);
+  const won = outcomes.filter((outcome) => outcome.status === "fulfilled");
+  const lost = outcomes.filter((outcome) => outcome.status === "rejected");
+  assert.equal(won.length, 1);
+  assert.equal(lost.length, 1);
+  assert.ok(
+    lost[0]?.status === "rejected" &&
+      lost[0].reason instanceof SubscriptionDataError &&
+      lost[0].reason.code === "signup-park-overlap",
+  );
+  const users = await usersFor(buyer.email);
+  assert.equal(users.length, 1);
+  assert.equal((await subscriptionsFor(String(users[0]?.["id"]))).length, 1);
+  // The first seat is untouched: the intent stays fulfilled.
+  assert.equal((await state(buyer))?.["state"], "fulfilled");
+});
+
+void test("a paid session finishes after native signup and sales are switched off", async () => {
+  const buyer = await guest("switched-off");
+  const saved = {
+    flag: process.env["EGGHEAD_NATIVE_SIGNUP_ENABLED"],
+    sales: process.env["EGGHEAD_MEMBERSHIP_SALES"],
+  };
+  process.env["EGGHEAD_NATIVE_SIGNUP_ENABLED"] = "0";
+  process.env["EGGHEAD_MEMBERSHIP_SALES"] = "0";
+  try {
+    const result = await fulfil(buyer);
+    assert.equal((await subscriptionsFor(result.userId)).length, 1);
+  } finally {
+    for (const [name, value] of [
+      ["EGGHEAD_NATIVE_SIGNUP_ENABLED", saved.flag],
+      ["EGGHEAD_MEMBERSHIP_SALES", saved.sales],
+    ] as const)
+      if (value === undefined) Reflect.deleteProperty(process.env, name);
+      else process.env[name] = value;
+  }
+});
+
+void test("strict guest checks hold before anyone is created", async () => {
+  const buyer = await guest("strict");
+  const tampered = [
+    expanded(buyer, { metadata: { userId: "someone" } }),
+    expanded(buyer, { metadata: { signup_intent_id: randomUUID() } }),
+    { ...expanded(buyer), amount_total: 1 },
+    { ...expanded(buyer), payment_method_types: ["card", "link"] },
+    {
+      ...expanded(buyer),
+      customer: { ...expanded(buyer).customer, email: "other@example.invalid" },
+    },
+  ];
+  await mapInOrder(tampered, (session) =>
+    rejectsWith(fulfil(buyer, deps(), session), "checkout-buyer-unverified"),
+  );
+  assert.equal((await usersFor(buyer.email)).length, 0);
+  assert.equal((await state(buyer))?.["state"], "session_open");
+  assert.equal(fulfilment.isNativeSignupCheckout(expanded(buyer)), true);
+  assert.equal(fulfilment.isNativeSignupCheckout({ metadata: { userId: "u" } }), false);
+});
+
+/** The checkout.session.completed event Stripe sends for this guest. */
+const checkoutEvent = (buyer: Guest) => ({
+  id: `evt_${buyer.sessionId}`,
+  object: "event",
+  created: 700,
+  type: "checkout.session.completed",
+  data: {
+    object: {
+      id: buyer.sessionId,
+      object: "checkout.session",
+      amount_subtotal: proSeatCents("monthly", 1),
+      amount_total: proSeatCents("monthly", 1),
+      created: 690,
+      currency: "usd",
+      custom_fields: [],
+      customer: buyer.customerId,
+      customer_details: { address: null, email: null, name: null },
+      livemode: false,
+      metadata: { egghead_owner: "cb", site: "egghead.io" },
+      payment_method_collection: "always",
+      payment_status: "paid",
+      phone_number_collection: { enabled: false },
+      status: "complete",
+      success_url: "",
+      total_details: { amount_discount: 0, amount_shipping: 0, amount_tax: 0 },
+      mode: "subscription",
+      payment_intent: null,
+      subscription: buyer.subscriptionId,
+    },
+  },
+});
+
+void test("a park reaches the existing hold path: only the hold receipt is reported", async () => {
+  const buyer = await guest("hold");
+  const railsUserId = parseRailsUserId(railsId());
+  assert.ok(railsUserId);
+  const held: string[] = [];
+  const event = checkoutEvent(buyer);
+  const outcome = await handleCheckoutSessionCompleted(event, async (_name, work) => work(), {
+    writesAllowed: () => true,
+    reportFailure: async (_event, reason) => {
+      held.push(reason);
+    },
+    routeEvent: async () =>
+      ({
+        stamp: {
+          eventId: event.id,
+          owner: "cb",
+          basis: "customer_timeline",
+          markerGeneration: 1,
+          decidedAt: 1,
+        },
+        eventCreated: 700,
+        stripeCustomerId: buyer.customerId,
+      }) as const,
+    loadSnapshot: async () => snapshot(buyer),
+    createRows: (session, observed) =>
+      fulfilment.fulfillNativeSignupCheckout(
+        session,
+        observed,
+        expanded(buyer),
+        deps({ hits: [{ railsUserId, hasLiveRailsSubscription: true }] }),
+      ),
+    announce: async () => {
+      throw new Error("A park must not announce");
+    },
+    reconcile: async () => {
+      throw new Error("A park must not reconcile");
+    },
+  });
+  assert.deepEqual(outcome, { status: "skipped", reason: "signup-park-rails" });
+  assert.deepEqual(held, ["signup-park-rails"]);
+  assert.equal((await usersFor(buyer.email)).length, 0);
+});
+
+const { getSubscriptionStore } = await import("../apps/web/src/subscriptions/store");
+
+/** The real worker handler with native fulfilment and the real store's
+ * reconcile. Only the announcement is recorded: its receipt claim has its own
+ * tests. Returns the outcome, the hold reasons and the announcements.
+ */
+type Wiring = {
+  readonly run?: (name: string, work: () => Promise<unknown>) => Promise<unknown>;
+  readonly announce?: ReturnType<typeof checkoutAnnouncer>;
+  readonly deps?: ReturnType<typeof deps>;
+  /** The production access alarm and its receipt, instead of a recorder. */
+  readonly realAlarm?: boolean;
+};
+async function deliver(buyer: Guest, session: unknown = expanded(buyer), wiring?: Wiring) {
+  const event = checkoutEvent(buyer);
+  const held: string[] = [];
+  const outcome = await handleCheckoutSessionCompleted(
+    event,
+    wiring?.run ?? (async (_name, work) => work()),
+    {
+      writesAllowed: () => true,
+      reportFailure: async (failed, reason) => {
+        held.push(reason);
+        if (wiring?.realAlarm) await reportCheckoutFailure(failed, reason);
+      },
+      routeEvent: async () =>
+        ({
+          stamp: {
+            eventId: event.id,
+            owner: "cb",
+            basis: "customer_timeline",
+            markerGeneration: 1,
+            decidedAt: 1,
+          },
+          eventCreated: 700,
+          stripeCustomerId: buyer.customerId,
+        }) as const,
+      loadSnapshot: async () => snapshot(buyer),
+      createRows: (signedSession, observed) =>
+        fulfilment.fulfillNativeSignupCheckout(
+          signedSession,
+          observed,
+          session,
+          wiring?.deps ?? deps(),
+        ),
+      announce:
+        wiring?.announce ??
+        (async (sessionId) => {
+          const first = !announced.has(sessionId);
+          announced.add(sessionId);
+          return first ? "announced" : "already-announced";
+        }),
+      reconcile: (current, ownership) => getSubscriptionStore().reconcile(current, ownership),
+    },
+  );
+  return { outcome, held };
+}
+const announced = new Set<string>();
+
+void test("worker path (Sol r1 pay): every paid native session ends in access or a hold receipt", async () => {
+  // 1. During a sales and native-signup pause: access, announced once.
+  const paused = await guest("worker-paused");
+  const saved = {
+    flag: process.env["EGGHEAD_NATIVE_SIGNUP_ENABLED"],
+    sales: process.env["EGGHEAD_MEMBERSHIP_SALES"],
+  };
+  process.env["EGGHEAD_NATIVE_SIGNUP_ENABLED"] = "0";
+  process.env["EGGHEAD_MEMBERSHIP_SALES"] = "0";
+  try {
+    const first = await deliver(paused);
+    assert.deepEqual(first.held, []);
+    assert.ok("subscriptionId" in first.outcome);
+    assert.equal(announced.has(paused.sessionId), true);
+    const users = await usersFor(paused.email);
+    assert.equal(users.length, 1);
+    assert.equal((await subscriptionsFor(String(users[0]?.["id"]))).length, 1);
+    assert.equal((await state(paused))?.["state"], "fulfilled");
+
+    // 2. A replay after commit: the same rows, no second user or seat, no hold.
+    // The real reconcile sees the same billing and stops before announcing.
+    const replay = await deliver(paused);
+    assert.deepEqual(replay.held, []);
+    assert.ok("subscriptionId" in first.outcome && "subscriptionId" in replay.outcome);
+    assert.deepEqual(replay.outcome, {
+      status: "unchanged",
+      subscriptionId: "subscriptionId" in first.outcome ? first.outcome.subscriptionId : "",
+    });
+    assert.equal((await usersFor(paused.email)).length, 1);
+    assert.equal((await subscriptionsFor(String(users[0]?.["id"]))).length, 1);
+  } finally {
+    for (const [name, value] of [
+      ["EGGHEAD_NATIVE_SIGNUP_ENABLED", saved.flag],
+      ["EGGHEAD_MEMBERSHIP_SALES", saved.sales],
+    ] as const)
+      if (value === undefined) Reflect.deleteProperty(process.env, name);
+      else process.env[name] = value;
+  }
+
+  // 3. A failed verification: a durable hold receipt, nobody created.
+  const tampered = await guest("worker-unverified");
+  const failed = await deliver(tampered, { ...expanded(tampered), amount_total: 1 });
+  assert.deepEqual(failed.outcome, { status: "skipped", reason: "checkout-buyer-unverified" });
+  assert.deepEqual(failed.held, ["checkout-buyer-unverified"]);
+  assert.equal(announced.has(tampered.sessionId), false);
+  assert.equal((await usersFor(tampered.email)).length, 0);
+});
+
+/** Inngest within one run: a finished step returns its recorded result on retry. */
+function memoisedSteps() {
+  const done = new Map<string, unknown>();
+  const announcements: string[] = [];
+  return {
+    announcements,
+    steps: {
+      run: async (name: string, work: () => Promise<unknown>) => {
+        if (done.has(name)) return done.get(name);
+        const result = await work();
+        done.set(name, result);
+        return result;
+      },
+      sendAnnouncement: async ({ sessionId }: { sessionId: string }) => {
+        if (done.has("announce new subscription")) return;
+        announcements.push(sessionId);
+        done.set("announce new subscription", true);
+      },
+    },
+  };
+}
+
+void test("worker (Sol r2 pay, unverified): delivery interrupted after the announcement receipt still sends the welcome on retry, once", async () => {
+  const buyer = await guest("welcome-retry");
+  const sends: string[] = [];
+  let failNext = true;
+  const flakyWelcome: typeof welcomeAnnouncedSignup = (delivered, step) =>
+    welcomeAnnouncedSignup(delivered, step, async (userId) => {
+      sends.push(userId);
+      if (failNext) {
+        failNext = false;
+        throw new Error("Postmark timed out");
+      }
+      return "sent";
+    });
+  const attempt = (run: ReturnType<typeof memoisedSteps>, runId: string) =>
+    deliver(buyer, expanded(buyer), {
+      run: run.steps.run,
+      announce: checkoutAnnouncer(run.steps, runId, flakyWelcome),
+    });
+  const run = memoisedSteps();
+  // Attempt 1: rows, reconcile and the announcement receipt commit, then the welcome step fails.
+  await assert.rejects(attempt(run, `run-${buyer.sessionId}`), /Postmark/);
+  assert.equal(await hasCheckoutReceipt("announcement", buyer.sessionId), true);
+  // Attempt 2 (Inngest's retry of the same run): only the welcome runs again.
+  const retried = await attempt(run, `run-${buyer.sessionId}`);
+  assert.deepEqual(retried.held, []);
+  assert.ok("subscriptionId" in retried.outcome);
+  const [user] = await usersFor(buyer.email);
+  const userId = String(user?.["id"]);
+  assert.deepEqual(sends, [userId, userId]);
+  assert.deepEqual(run.announcements, [buyer.sessionId]);
+  // A later run for the same session (a replayed webhook) announces and welcomes nothing.
+  const later = memoisedSteps();
+  const replay = await attempt(later, `run-later-${buyer.sessionId}`);
+  assert.deepEqual(replay.held, []);
+  assert.deepEqual(sends, [userId, userId]);
+  assert.deepEqual(later.announcements, []);
+  assert.equal((await usersFor(buyer.email)).length, 1);
+});
+
+/** Every console.error line while `work` runs: alerts are fixed `alert=` lines. */
+async function alertsDuring<T>(work: () => Promise<T>) {
+  const lines: string[] = [];
+  const original = console.error;
+  console.error = (...parts: unknown[]) => {
+    lines.push(parts.map(String).join(" "));
+  };
+  try {
+    return { result: await work(), lines };
+  } finally {
+    console.error = original;
+  }
+}
+const alertCodes = (lines: readonly string[]) =>
+  lines.flatMap((line) => /^\[egghead-subscriptions\] alert=([a-z-]+) /.exec(line)?.[1] ?? []);
+
+void test("r3 p4: a redelivery of the fulfilling session returns the same rows: no park, alarm or receipt", async () => {
+  const buyer = await guest("r3-redelivery");
+  const live = {
+    ...deps(),
+    existingUserHasMembership: fulfilment.runtimeNativeFulfillmentDeps().existingUserHasMembership,
+  };
+  const first = await deliver(buyer, expanded(buyer), { deps: live, realAlarm: true });
+  assert.deepEqual(first.held, []);
+  const [user] = await usersFor(buyer.email);
+  const userId = String(user?.["id"]);
+  // The pre-lock check would see this session's own seat now.
+  assert.equal(await live.existingUserHasMembership(userId), true);
+  const direct = await alertsDuring(() => fulfil(buyer, live));
+  assert.equal(direct.result.userId, userId);
+  const again = await alertsDuring(() =>
+    deliver(buyer, expanded(buyer), { deps: live, realAlarm: true }),
+  );
+  assert.deepEqual(again.result.held, []);
+  assert.ok("subscriptionId" in again.result.outcome);
+  assert.deepEqual(alertCodes([...direct.lines, ...again.lines]), []);
+  assert.equal(await hasCheckoutReceipt("access-alarm", buyer.sessionId), false);
+  assert.equal((await state(buyer))?.["state"], "fulfilled");
+  assert.equal((await usersFor(buyer.email)).length, 1);
+  assert.equal((await subscriptionsFor(userId)).length, 1);
+});
+
+void test("r3 p6: suppression or the erasure sentinel found inside the transaction parks the bound intent", async () => {
+  const suppressed = await guest("r3-suppressed-late");
+  await rejectsWith(
+    fulfil(suppressed, { ...deps(), isSuppressed: async () => true }),
+    "signup-park-rails",
+  );
+  assert.equal((await state(suppressed))?.["state"], "parked");
+  assert.equal((await usersFor(suppressed.email)).length, 0);
+  const sentinel = await guest("r3-sentinel");
+  await rejectsWith(
+    fulfil(sentinel, { ...deps(), newUserId: () => ERASURE_SENTINEL_USER_ID }),
+    "signup-park-rails",
+  );
+  assert.equal((await state(sentinel))?.["state"], "parked");
+  assert.equal((await usersFor(sentinel.email)).length, 0);
+});
+
+void test("r3 p7: a redelivered park keeps the first park's 30-day expiry", async () => {
+  const buyer = await guest("r3-park-expiry");
+  const railsUserId = parseRailsUserId(railsId());
+  assert.ok(railsUserId);
+  const rails = (at: Date) => ({
+    ...deps({ hits: [{ railsUserId, hasLiveRailsSubscription: true }] }),
+    now: () => at,
+  });
+  const parkedAt = new Date("2026-12-15T12:00:00.000Z");
+  await rejectsWith(fulfil(buyer, rails(parkedAt)), "signup-park-rails");
+  const expiry = async () =>
+    (
+      await rows("SELECT expiresAt FROM egghead_NativeSignupIntent WHERE identityHmac = ?", [
+        buyer.identityHmac,
+      ])
+    )[0]?.["expiresAt"];
+  const first = await expiry();
+  await rejectsWith(
+    fulfil(buyer, rails(new Date("2026-12-17T12:00:00.000Z"))),
+    "signup-park-rails",
+  );
+  assert.deepEqual(await expiry(), first);
+  assert.equal((await state(buyer))?.["state"], "parked");
+});
+
+void test("r3 (unverified): a bound park and an unverified buyer each leave one access alarm and receipt, value-free", async () => {
+  const railsUserId = parseRailsUserId(railsId());
+  assert.ok(railsUserId);
+  const parked = await guest("r3-alarm-park");
+  const park = await alertsDuring(() =>
+    deliver(parked, expanded(parked), {
+      deps: deps({ hits: [{ railsUserId, hasLiveRailsSubscription: true }] }),
+      realAlarm: true,
+    }),
+  );
+  assert.deepEqual(park.result.outcome, { status: "skipped", reason: "signup-park-rails" });
+  assert.deepEqual(alertCodes(park.lines), ["signup-parked", "paid-checkout-without-access"]);
+  assert.equal(await hasCheckoutReceipt("access-alarm", parked.sessionId), true);
+  assert.equal((await state(parked))?.["state"], "parked");
+  const unverified = await guest("r3-alarm-unverified");
+  const held = await alertsDuring(() =>
+    deliver(unverified, { ...expanded(unverified), amount_total: 1 }, { realAlarm: true }),
+  );
+  assert.deepEqual(held.result.outcome, {
+    status: "skipped",
+    reason: "checkout-buyer-unverified",
+  });
+  assert.deepEqual(alertCodes(held.lines), ["paid-checkout-without-access"]);
+  assert.equal(await hasCheckoutReceipt("access-alarm", unverified.sessionId), true);
+  // An unverified buyer changes no intent.
+  assert.notEqual((await state(unverified))?.["state"], "parked");
+  // Value-free: no address or customer id on any line, and no session id on an
+  // alarm line. (Main's existing skip log names the Stripe event, which this
+  // fixture derives from the session id.)
+  const lines = [...park.lines, ...held.lines];
+  for (const line of lines)
+    for (const value of [parked.email, unverified.email, parked.customerId, unverified.customerId])
+      assert.equal(line.includes(value), false, "no buyer address or customer on any line");
+  for (const line of lines.filter((entry) => alertCodes([entry]).length > 0))
+    for (const value of [parked.sessionId, unverified.sessionId])
+      assert.equal(line.includes(value), false, "alarm lines carry only the support reference");
+  // A second delivery of each adds no second alarm.
+  const repeat = await alertsDuring(() =>
+    deliver(unverified, { ...expanded(unverified), amount_total: 1 }, { realAlarm: true }),
+  );
+  assert.deepEqual(alertCodes(repeat.lines), []);
+});
+
+void test("r3 (unverified): the worker path with Rails unreachable: fulfils on CB reads, parks on a missing index, and never calls out", async () => {
+  const { mysqlSignupRouteReaders } = await import("../apps/web/src/signup/signup-route");
+  const { getMembershipSqlClient } = await import("../apps/web/src/subscriptions/database");
+  const realFetch = globalThis.fetch;
+  const calls: string[] = [];
+  globalThis.fetch = async (input) => {
+    calls.push(input instanceof Request ? input.url : String(input));
+    throw new Error("Rails is unreachable in this test");
+  };
+  try {
+    // The suite's CB-only readers: a paid guest gets access.
+    const fresh = await guest("r3-rails-down");
+    const done = await deliver(fresh, expanded(fresh), { realAlarm: true });
+    assert.deepEqual(done.held, []);
+    assert.ok("subscriptionId" in done.outcome);
+    assert.equal((await state(fresh))?.["state"], "fulfilled");
+    // The production readers, on a database with no legacy index: the route
+    // degrades to Rails (index unavailable) and parks, without a network call.
+    const degraded = await guest("r3-rails-down-index");
+    const parked = await deliver(degraded, expanded(degraded), {
+      deps: { ...deps(), routeReaders: mysqlSignupRouteReaders(getMembershipSqlClient()) },
+      realAlarm: true,
+    });
+    assert.deepEqual(parked.outcome, { status: "skipped", reason: "signup-park-rails" });
+    assert.equal((await state(degraded))?.["state"], "parked");
+    assert.equal(await hasCheckoutReceipt("access-alarm", degraded.sessionId), true);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  assert.deepEqual(calls, []);
+});
+
+void test("r4 p6: a redelivery after the buyer changed their email is still the same delivery", async () => {
+  const buyer = await guest("r4-email-change");
+  const first = await deliver(buyer, expanded(buyer), { realAlarm: true });
+  assert.deepEqual(first.held, []);
+  const [user] = await usersFor(buyer.email);
+  const userId = String(user?.["id"]);
+  await pool.query("UPDATE egghead_User SET email = ? WHERE id = ?", [
+    `changed-${buyer.email}`,
+    userId,
+  ]);
+  const again = await alertsDuring(() => deliver(buyer, expanded(buyer), { realAlarm: true }));
+  assert.deepEqual(again.result.held, []);
+  assert.ok("subscriptionId" in again.result.outcome);
+  assert.deepEqual(alertCodes(again.lines), []);
+  assert.equal(await hasCheckoutReceipt("access-alarm", buyer.sessionId), false);
+  assert.equal((await usersFor(buyer.email)).length, 0);
+  assert.equal((await subscriptionsFor(userId)).length, 1);
+  assert.equal((await state(buyer))?.["state"], "fulfilled");
+  // Directly too: the same rows, on the same user.
+  assert.equal((await fulfil(buyer)).userId, userId);
+});
+
+void test("r4 (unverified): every Rails route parks the paid guest with no user, customer or seat", async () => {
+  const one = parseRailsUserId(railsId());
+  const two = parseRailsUserId(railsId());
+  assert.ok(one && two);
+  const base = deps();
+  const routes: readonly [string, Partial<SignupRouteReaders>][] = [
+    ["suppressed", { isSuppressed: async () => true }],
+    [
+      "index_unavailable",
+      { legacyIndex: { ...base.routeReaders.legacyIndex, newestCompletedRun: async () => null } },
+    ],
+    [
+      "ambiguous_index",
+      {
+        legacyIndex: {
+          ...base.routeReaders.legacyIndex,
+          lookup: async () => [
+            { railsUserId: one, hasLiveRailsSubscription: false },
+            { railsUserId: two, hasLiveRailsSubscription: false },
+          ],
+        },
+      },
+    ],
+    [
+      "live_rails_subscription",
+      {
+        legacyIndex: {
+          ...base.routeReaders.legacyIndex,
+          lookup: async () => [{ railsUserId: one, hasLiveRailsSubscription: true }],
+        },
+      },
+    ],
+    [
+      "rails_id_already_linked",
+      {
+        legacyIndex: {
+          ...base.routeReaders.legacyIndex,
+          lookup: async () => [{ railsUserId: one, hasLiveRailsSubscription: false }],
+        },
+        railsIdHeldByOtherCbUser: async () => true,
+      },
+    ],
+  ];
+  await mapInOrder(routes, async ([reason, readers]) => {
+    const buyer = await guest(`r4-route-${reason}`);
+    const { result: routed, lines } = await alertsDuring(() =>
+      fulfilment
+        .fulfillNativeSignupCheckout(signed(buyer), snapshot(buyer), expanded(buyer), {
+          ...base,
+          routeReaders: { ...base.routeReaders, ...readers },
+        })
+        .then(
+          () => "fulfilled",
+          (error: unknown) =>
+            error instanceof SubscriptionDataError ? error.code : "unexpected error",
+        ),
+    );
+    assert.equal(routed, "signup-park-rails", reason);
+    // The park's own alert names the route reason (and nothing about the buyer).
+    assert.ok(
+      lines.some(
+        (line) => line.includes("alert=signup-parked") && line.includes(`"reason":"${reason}"`),
+      ),
+      reason,
+    );
+    assert.equal((await state(buyer))?.["state"], "parked", reason);
+    assert.equal((await usersFor(buyer.email)).length, 0, reason);
+    assert.equal(
+      (
+        await rows("SELECT id FROM egghead_MerchantCustomer WHERE identifier = ?", [
+          buyer.customerId,
+        ])
+      ).length,
+      0,
+      reason,
+    );
+    assert.equal(
+      (
+        await rows("SELECT id FROM egghead_MerchantSubscription WHERE identifier = ?", [
+          buyer.subscriptionId,
+        ])
+      ).length,
+      0,
+      reason,
+    );
+  });
+});
+
+// PR 172 H3: egghead_User.email compares under utf8mb4_0900_ai_ci, so each of
+// these stored addresses is "equal" to the payer's in SQL, yet belongs to
+// someone else.
+const { mysqlSignupRouteReaders } = await import("../apps/web/src/signup/signup-route");
+const { existingUserId } = await import("../apps/web/src/signup/signin-link");
+const { getMembershipSqlClient } = await import("../apps/web/src/subscriptions/database");
+const FOLDED = {
+  accent: (email: string) => email.replace("jose", "jos\u00e9"),
+  "sharp s": (email: string) => email.replace("strasse", "stra\u00dfe"),
+  "full-width": (email: string) => email.replace("jose", "\uff4a\uff4f\uff53\uff45"),
+  "IDN domain": (email: string) => email.replace("@example.invalid", "@ex\u00e4mple.invalid"),
+} as const;
+const exactUsers = (email: string) =>
+  rows("SELECT id FROM egghead_User WHERE email = ? COLLATE utf8mb4_bin", [email]);
+/** The production route reads, on the membership writer and its allowlist. */
+function liveRouteDeps() {
+  const base = deps();
+  return {
+    ...base,
+    routeReaders: {
+      ...mysqlSignupRouteReaders(getMembershipSqlClient()),
+      isSuppressed: async () => false,
+      legacyIndex: base.routeReaders.legacyIndex,
+    },
+  };
+}
+
+void test("PR 172 H3: an account whose address only folds onto the payer's is someone else: no sign-in link, no seat, a hold", async () => {
+  await mapInOrder(Object.entries(FOLDED), async ([label, fold]) => {
+    const buyer = await guest("jose-strasse");
+    const stored = fold(buyer.email);
+    assert.notEqual(stored, buyer.email, label);
+    const otherId = `${RUN}-folded-${++sequence}`;
+    const otherRailsId = railsId();
+    await pool.query(
+      "INSERT INTO egghead_User (id, email, fields) VALUES (?, ?, JSON_OBJECT('legacyRailsUserId', ?))",
+      [otherId, stored, otherRailsId],
+    );
+    // The column's collation does fold it onto the payer's address.
+    assert.deepEqual(
+      (await rows("SELECT id FROM egghead_User WHERE email = ?", [buyer.email])).map(
+        (row) => row["id"],
+      ),
+      [otherId],
+      label,
+    );
+    const readers = liveRouteDeps().routeReaders;
+    assert.equal(await readers.cbUserExists(buyer.email), false, label);
+    assert.equal(
+      await readers.railsIdHeldByOtherCbUser(parseRailsUserId(otherRailsId), buyer.email),
+      true,
+      label,
+    );
+    assert.equal(await existingUserId(pool, buyer.email), null, label);
+    await rejectsWith(fulfil(buyer, liveRouteDeps()), "checkout-buyer-unverified");
+    assert.equal((await exactUsers(buyer.email)).length, 0, label);
+    assert.equal(
+      (
+        await rows("SELECT id FROM egghead_MerchantCustomer WHERE identifier = ?", [
+          buyer.customerId,
+        ])
+      ).length,
+      0,
+      label,
+    );
+    assert.equal(
+      (await rows("SELECT id FROM egghead_Entitlement WHERE userId = ?", [otherId])).length,
+      0,
+      label,
+    );
+    assert.equal((await state(buyer))?.["state"], "session_open", label);
+  });
+});
+
+/** Until fulfilment's locking read of this intent is on the server and
+ * blocked. A unique-key lock waits in the optimizer's statistics phase, before
+ * InnoDB reports a lock wait, so the process list is the signal.
+ */
+async function untilIntentLockWait(
+  intentId: string,
+  deadline = Date.now() + 10_000,
+): Promise<void> {
+  const waiting = await rows(
+    "SELECT id FROM information_schema.processlist WHERE info LIKE ? AND info LIKE '%for update'",
+    [`%egghead_NativeSignupIntent%${intentId}%`],
+  );
+  if (waiting.length > 0) return;
+  if (Date.now() > deadline) throw new Error("Fulfilment never reached the intent lock");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  return untilIntentLockWait(intentId, deadline);
+}
+
+void test("PR 172 H3: a folded account created after the pre-lock reads is still refused under the lock", async () => {
+  const buyer = await guest("jose-lock");
+  const otherId = `${RUN}-folded-lock-${++sequence}`;
+  const blocker = await pool.getConnection();
+  try {
+    await blocker.query("START TRANSACTION");
+    await blocker.query(
+      "SELECT intentId FROM egghead_NativeSignupIntent WHERE intentId = ? FOR UPDATE",
+      [buyer.intentId],
+    );
+    const held = rejectsWith(fulfil(buyer, liveRouteDeps()), "checkout-buyer-unverified");
+    // The pre-lock route and user reads have run and saw no account.
+    await untilIntentLockWait(buyer.intentId);
+    await pool.query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [
+      otherId,
+      buyer.email.replace("jose", "jos\u00e9"),
+    ]);
+    await blocker.query("COMMIT");
+    await held;
+  } finally {
+    blocker.release();
+  }
+  assert.equal((await exactUsers(buyer.email)).length, 0);
+  assert.equal(
+    (await rows("SELECT id FROM egghead_Entitlement WHERE userId = ?", [otherId])).length,
+    0,
+  );
+  assert.equal(
+    (await rows("SELECT id FROM egghead_OrganizationMembership WHERE userId = ?", [otherId]))
+      .length,
+    0,
+  );
+});
+
+void test("PR 172 H3: a case-only difference is the same address, and that account gets the seat", async () => {
+  const buyer = await guest("jose-case");
+  const userId = `${RUN}-case-${++sequence}`;
+  await pool.query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [
+    userId,
+    buyer.email.toUpperCase(),
+  ]);
+  assert.equal(await liveRouteDeps().routeReaders.cbUserExists(buyer.email), true);
+  assert.equal(await existingUserId(pool, buyer.email), userId);
+  const result = await fulfil(buyer, liveRouteDeps());
+  assert.equal(result.userId, userId);
+  assert.equal((await subscriptionsFor(userId)).length, 1);
+});
+
+void test("PR 172 H3: a non-ASCII payer is held, even with an intent started for that very address", async () => {
+  await mapInOrder(Object.entries(FOLDED), async ([label, fold]) => {
+    const buyer = await guest(
+      "jose-strasse",
+      fold(`${RUN}-jose-strasse-${sequence + 1}@example.invalid`),
+    );
+    assert.equal(/^[\x21-\x7e]+$/.test(buyer.email), false, label);
+    await rejectsWith(fulfil(buyer, liveRouteDeps()), "checkout-buyer-unverified");
+    assert.equal((await exactUsers(buyer.email)).length, 0, label);
+    assert.equal(
+      (
+        await rows("SELECT id FROM egghead_MerchantCustomer WHERE identifier = ?", [
+          buyer.customerId,
+        ])
+      ).length,
+      0,
+      label,
+    );
+    assert.equal((await state(buyer))?.["state"], "session_open", label);
+  });
+});
+
+void test("PR 172 fix r1: a payer whose Stripe address is non-ASCII only before lowercasing is held", async () => {
+  await mapInOrder(
+    [
+      ["Kelvin sign", "\u212A"],
+      ["dotted capital I", "\u0130"],
+    ] as const,
+    async ([label, letter]) => {
+      // The intent was started for the lowercased address; Stripe reports the typed one.
+      const n = ++sequence;
+      const lower = `${letter === "\u212A" ? "k" : "i"}${RUN}-typed-${n}@example.invalid`;
+      const buyer = await guest("typed", lower);
+      const typed = `${letter}${lower.slice(1)}`;
+      assert.notEqual(typed, buyer.email, label);
+      const session = expanded(buyer);
+      await rejectsWith(
+        fulfil(buyer, liveRouteDeps(), {
+          ...session,
+          customer: { ...session.customer, email: typed },
+        }),
+        "checkout-buyer-unverified",
+      );
+      assert.equal((await exactUsers(buyer.email)).length, 0, label);
+      assert.equal(
+        (
+          await rows("SELECT id FROM egghead_MerchantCustomer WHERE identifier = ?", [
+            buyer.customerId,
+          ])
+        ).length,
+        0,
+        label,
+      );
+      assert.equal((await state(buyer))?.["state"], "session_open", label);
+    },
+  );
+});

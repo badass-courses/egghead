@@ -86,6 +86,26 @@ export async function builderCheckout(input: Extract<MembershipRequest, { action
   return session.data;
 }
 
+/** Native signup's live session, opened by the builder for a new guest customer. */
+export async function builderSignupCheckout(
+  input: Extract<MembershipRequest, { action: "signup-checkout" }>,
+) {
+  const session = hostedSession.safeParse(await submit(input));
+  if (!session.success) unavailable();
+  return session.data;
+}
+
+/** Close one native signup session through the builder (Sol r2 pay p1, p3, p4). */
+export async function expireBuilderSignupCheckout(
+  input: Extract<MembershipRequest, { action: "signup-expire" }>,
+) {
+  const result = z
+    .object({ status: z.enum(["expired", "complete"]) })
+    .safeParse(await submit(input));
+  if (!result.success) unavailable();
+  return result.data.status;
+}
+
 export async function expireBuilderCheckout(
   input: Extract<MembershipRequest, { action: "expire" }>,
 ) {

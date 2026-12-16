@@ -17,6 +17,11 @@ import {
 } from "./erasure-cb-legacy-index";
 import { reviewedUnknownAccount, type ReviewedBlockerException } from "./erasure-cb-exceptions";
 import {
+  NATIVE_SIGNUP_INTENT_TABLE,
+  isSignupLinkRowFor,
+  signupCheckoutIdentifier,
+} from "../apps/web/src/signup/native-signup-identifiers";
+import {
   boundRailsId,
   preAxiomHold,
   type PreAxiomBinding,
@@ -126,6 +131,7 @@ export const deleteTables = [
   "VerificationToken",
   "PurchaseUserTransfer",
   "Invite",
+  "NativeSignupIntent",
 ] as const;
 export const moneyTables = [
   "Purchase",
@@ -519,6 +525,28 @@ export async function buildPlan(input: {
         ),
       );
     }
+    // Native signup: the intent row and the checkout token are keyed by this
+    // subject's suppression HMAC, or the intent is linked by userId under
+    // another HMAC, whose checkout token goes too (Sol r1 data-3). A sign-in
+    // link row holds the user id as its token.
+    const intents = (snapshot[NATIVE_SIGNUP_INTENT_TABLE] ?? []).filter(
+      (r) => owns(r) || r["identityHmac"] === hmac,
+    );
+    selected.set(NATIVE_SIGNUP_INTENT_TABLE, intents);
+    const checkoutIdentifiers = new Set(
+      [hmac, ...intents.map((r) => r["identityHmac"])]
+        .filter((value) => typeof value === "string")
+        .map(signupCheckoutIdentifier),
+    );
+    selected.set("egghead_VerificationToken", [
+      ...(selected.get("egghead_VerificationToken") ?? []),
+      ...rows(snapshot, "VerificationToken").filter(
+        (r) =>
+          !owns(r) &&
+          ((typeof r["identifier"] === "string" && checkoutIdentifiers.has(r["identifier"])) ||
+            isSignupLinkRowFor(r, id)),
+      ),
+    ]);
     for (const hit of input.payloadMatches ?? []) {
       if (hit.hmac !== hmac || retainedWriterPolicies.has(hit.table)) continue;
       if (!policyTables.has(hit.table)) {
@@ -906,7 +934,9 @@ export async function buildPlan(input: {
         if (
           set === null &&
           deleteTables.some((name) => table === `egghead_${name}`) &&
-          row["userId"] === null
+          row["userId"] === null &&
+          // A guest signup intent is owned by the subject's suppression HMAC, not a user id.
+          !(table === NATIVE_SIGNUP_INTENT_TABLE && row["identityHmac"] === hmac)
         ) {
           candidate.blockers.push("OWNERSHIP_UNPROVEN");
           continue;

@@ -46,6 +46,7 @@ import {
   routeInventoryCounts,
   type RouteInventoryRow,
 } from "../../src/routing/route-inventory";
+import { getPathMatch } from "next/dist/shared/lib/router/utils/path-match";
 import { decodeSlugParam } from "../../src/routing/slug-param";
 import { headingAnchor } from "../../src/static-pages/heading-anchor";
 import {
@@ -137,6 +138,43 @@ void describe("redirect rows hit their rule and land on an app route", () => {
       assert.ok(resolveAppRoute(hit.destination), `no app route answers ${hit.destination}`);
     });
   }
+});
+
+void describe("native signup pages are not legacy signup topics", () => {
+  void test("legacy /signup/<topic> still goes to /login, the native pages stay", () => {
+    assert.equal(firstMatch(redirects, "/signup/react")?.destination, "/login");
+    assert.equal(firstMatch(redirects, "/signup/checkouts")?.destination, "/login");
+    assert.equal(firstMatch(redirects, "/signup/checkout"), undefined);
+    assert.equal(firstMatch(redirects, "/signup/thanks"), undefined);
+  });
+
+  void test("PR 172 H5: a trailing slash never turns a native page into a legacy topic", () => {
+    // Next strips the slash first; the native page then stays where it is.
+    for (const path of ["/signup/checkout/", "/signup/thanks/"]) {
+      const page = path.slice(0, -1);
+      assert.equal(firstMatch(redirects, path)?.destination, page, path);
+      assert.equal(firstMatch(redirects, page), undefined, page);
+    }
+    // The lookahead itself, under non-strict matching where a trailing slash
+    // reaches the pattern: the native pages never match, other topics still do.
+    const topic = LEGACY_REDIRECTS.find((rule) => rule.id === "signup-topic");
+    assert.ok(topic);
+    const loose = getPathMatch(topic.source, { removeUnnamedParams: true, strict: false });
+    for (const path of [
+      "/signup/checkout",
+      "/signup/checkout/",
+      "/signup/thanks",
+      "/signup/thanks/",
+    ])
+      assert.equal(loose(path), false, path);
+    for (const path of [
+      "/signup/react",
+      "/signup/react/",
+      "/signup/checkouts/",
+      "/signup/thanksgiving/",
+    ])
+      assert.notEqual(loose(path), false, path);
+  });
 });
 
 void describe("search redirects carry params CourseBuilder search reads", () => {

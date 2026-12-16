@@ -36,6 +36,11 @@ import {
 import { membershipDeliveryAllowed } from "../subscriptions/write-policy";
 import { inngest } from "./client";
 import {
+  fulfillNativeSignupCheckout,
+  isNativeSignupCheckout,
+} from "../signup/native-signup-fulfillment";
+import { welcomeAnnouncedSignup } from "../signup/native-signup-welcome";
+import {
   alertOnRetriesExhausted,
   captureDataError,
   handleSubscriptionBillingEvent,
@@ -72,7 +77,12 @@ function waitForDeletionRecord(
   });
 }
 
-const checkoutRows = z.object({ subscriptionId: z.string(), userId: z.string() });
+const checkoutRows = z.object({
+  subscriptionId: z.string(),
+  userId: z.string(),
+  /** Set only by native signup fulfilment: the new member gets a welcome link. */
+  signup: z.literal("native").optional(),
+});
 const checkoutResult = z.discriminatedUnion("ok", [
   z.object({ ok: z.literal(true), value: checkoutRows }),
   z.object({ ok: z.literal(false), code: z.enum(SUBSCRIPTION_DATA_ERROR_CODES) }),
@@ -316,27 +326,36 @@ export const stripeSubscriptionCheckoutSessionComplete = inngest.createFunction(
   async ({ event, step, runId }) => runCheckoutCreation(event.data.stripeEvent, step, runId),
 );
 
-export async function runCheckoutCreation(
-  stripeEventInput: unknown,
-  step: Pick<GetStepTools<typeof inngest>, "run" | "sendEvent" | "waitForEvent">,
+/** The Inngest steps the announcement uses. Within one run a retry replays the
+ * finished steps and re-runs only the one that failed.
+ */
+export type CheckoutAnnounceSteps = {
+  readonly run: StepRun;
+  /** The "announce new subscription" event step, deduplicated per session. */
+  readonly sendAnnouncement: (announcement: {
+    readonly sessionId: string;
+    readonly subscriptionId: string;
+    readonly userId: string;
+  }) => Promise<unknown>;
+};
+
+const announceClaim = z.union([z.boolean(), z.literal("missing-seat")]);
+const welcomeOutcome = z.enum(["sent", "skipped"]);
+
+/**
+ * Announce a verified checkout once per session, then, for a native signup,
+ * send its welcome as its own step. The announcement receipt is recorded
+ * before the welcome, so a run interrupted after the receipt retries only
+ * the welcome, and a later run for the same session announces nothing.
+ */
+export function checkoutAnnouncer(
+  steps: CheckoutAnnounceSteps,
   runId: string,
-) {
-  const stripeProvider = getMembershipStripeProvider();
-  const requireProvider = () => {
-    if (!stripeProvider) throw new Error("Stripe is not configured.");
-    return stripeProvider;
-  };
-  return handleCheckoutSessionCompleted(stripeEventInput, (name, work) => step.run(name, work), {
-    writesAllowed: membershipDeliveryAllowed,
-    routeEvent: (input) => decideEventOwnership(input),
-    createRows: async (session, snapshot) => {
-      const expanded = await requireProvider().options.paymentsAdapter.getCheckoutSession(
-        session.id,
-      );
-      return fulfillMembershipCheckout(session, snapshot, expanded);
-    },
-    announce: async (sessionId, rows, stripeSubscriptionId) => {
-      const first = await step.run("claim checkout announcement", async () => {
+  welcome: typeof welcomeAnnouncedSignup = welcomeAnnouncedSignup,
+): CheckoutCompletedDeps["announce"] {
+  return async (sessionId, rows, stripeSubscriptionId) => {
+    const first = announceClaim.parse(
+      await steps.run("claim checkout announcement", async () => {
         // A replay after cancellation or a later seat change is not a new sale.
         if (await hasCheckoutReceipt("announcement", sessionId)) return false;
         if (!(await hasCheckoutSeat(rows.userId, rows.subscriptionId, stripeSubscriptionId)))
@@ -355,20 +374,60 @@ export async function runCheckoutCreation(
           reference: checkoutSupportReference(sessionId),
         });
         return true;
-      });
-      if (first === "missing-seat") return first;
-      if (!first) return "already-announced";
-      await step.sendEvent("announce new subscription", {
-        id: membershipTopic(checkoutReceiptId("announcement", sessionId)),
-        name: membershipTopic(NEW_SUBSCRIPTION_CREATED_EVENT),
-        data: { subscriptionId: rows.subscriptionId, checkoutSessionId: sessionId },
-        user: { id: rows.userId },
-      });
-      await step.run("record checkout announcement", () =>
-        claimCheckoutReceipt("announcement", sessionId, "sent"),
+      }),
+    );
+    if (first === "missing-seat") return first;
+    if (!first) return "already-announced";
+    await steps.sendAnnouncement({
+      sessionId,
+      subscriptionId: rows.subscriptionId,
+      userId: rows.userId,
+    });
+    await steps.run("record checkout announcement", () =>
+      claimCheckoutReceipt("announcement", sessionId, "sent"),
+    );
+    // Once per session: a replayed webhook finds the announcement receipt
+    // above and never reaches this step again.
+    await welcome(rows, async (name, work) => welcomeOutcome.parse(await steps.run(name, work)));
+    return "announced";
+  };
+}
+
+export async function runCheckoutCreation(
+  stripeEventInput: unknown,
+  step: Pick<GetStepTools<typeof inngest>, "run" | "sendEvent" | "waitForEvent">,
+  runId: string,
+) {
+  const stripeProvider = getMembershipStripeProvider();
+  const requireProvider = () => {
+    if (!stripeProvider) throw new Error("Stripe is not configured.");
+    return stripeProvider;
+  };
+  return handleCheckoutSessionCompleted(stripeEventInput, (name, work) => step.run(name, work), {
+    writesAllowed: membershipDeliveryAllowed,
+    routeEvent: (input) => decideEventOwnership(input),
+    createRows: async (session, snapshot) => {
+      const expanded = await requireProvider().options.paymentsAdapter.getCheckoutSession(
+        session.id,
       );
-      return "announced";
+      // A native signup guest has no user yet; its strict branch creates one.
+      return isNativeSignupCheckout(expanded)
+        ? fulfillNativeSignupCheckout(session, snapshot, expanded)
+        : fulfillMembershipCheckout(session, snapshot, expanded);
     },
+    announce: checkoutAnnouncer(
+      {
+        run: (name, work) => step.run(name, work),
+        sendAnnouncement: ({ sessionId, subscriptionId, userId }) =>
+          step.sendEvent("announce new subscription", {
+            id: membershipTopic(checkoutReceiptId("announcement", sessionId)),
+            name: membershipTopic(NEW_SUBSCRIPTION_CREATED_EVENT),
+            data: { subscriptionId, checkoutSessionId: sessionId },
+            user: { id: userId },
+          }),
+      },
+      runId,
+    ),
     loadSnapshot: (stripeSubscriptionId, snapshotEvent) =>
       loadStripeSubscriptionSnapshot(requireProvider(), stripeSubscriptionId, snapshotEvent),
     reconcile: defaultSubscriptionBillingDeps.reconcile,

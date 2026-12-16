@@ -1,0 +1,1110 @@
+// Pure tests for the native signup start (CB signup slice 2). No database,
+// network, Stripe or email provider: every dependency is a recorded fake.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  nativeSignupOffered,
+  planSignupStartEmail,
+  type SignupStartPlan,
+  type SignupStartPlanDeps,
+} from "../apps/web/src/signup/native-signup-start";
+import {
+  SIGNUP_START_FAILURE,
+  acceptSignupStart,
+  deferSignupStart,
+} from "../apps/web/src/signup/native-signup-defer";
+import { signupEmail } from "../apps/web/src/signup/signup-emails";
+import { isAsciiEmail, storedEmailIs } from "../apps/web/src/signup/stored-email";
+import { existingUserId } from "../apps/web/src/signup/signin-link";
+import { expireLocalSignupSession } from "../apps/web/src/signup/native-signup-checkout-runtime";
+import { resolvePaidSignupRoute } from "../apps/web/src/signup/signup-route";
+import type { RailsRouteReason, SignupRoute } from "../apps/web/src/signup/signup-route";
+import { parseRailsUserId } from "../apps/web/src/signup/legacy-identity-index";
+import { classicPricing } from "../apps/web/src/subscriptions/individual-pricing";
+import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
+import {
+  continueSignupCheckout,
+  openSignupSession,
+  type SignupSessionPorts,
+  type SignupStripeSession,
+  signupCheckoutIdempotencyKey,
+  type SignupCheckoutDeps,
+  type SignupCheckoutOpen,
+} from "../apps/web/src/signup/native-signup-checkout";
+import type {
+  ClaimedSignupCheckout,
+  SignupCheckoutOrder,
+} from "../apps/web/src/signup/native-signup-intent-store";
+import {
+  hostedSignupCheckout,
+  isSignupGuestCustomer,
+  signupGuestCustomerMetadata,
+} from "../packages/core/src/membership-offer";
+
+const EMAIL = "buyer@example.invalid";
+const HMAC = "c".repeat(64);
+const ORIGIN = "https://egghead.example";
+const LINK = "11111111-2222-4333-8444-555555555555.secretsecretsecretsecretsecretsecretsecr000";
+
+function fakeDeps(route: SignupRoute, overrides: Partial<SignupStartPlanDeps> = {}) {
+  const calls: string[] = [];
+  const deps: SignupStartPlanDeps = {
+    route: async (email) => {
+      calls.push(`route:${email === EMAIL}`);
+      return route;
+    },
+    intentStoreReady: async () => {
+      calls.push("ready");
+      return true;
+    },
+    identityHmac: async () => {
+      calls.push("hmac");
+      return HMAC;
+    },
+    issueCheckoutLink: async (input) => {
+      calls.push(`checkout:${input.identityHmac === HMAC}`);
+      return { kind: "issued", linkToken: LINK };
+    },
+    existingUserId: async () => {
+      calls.push("user");
+      return "user-1";
+    },
+    issueSignInLink: async (input) => {
+      calls.push(`signin:${input.userId}`);
+      return "s".repeat(43);
+    },
+    now: () => new Date("2026-12-15T12:00:00.000Z"),
+    ...overrides,
+  };
+  return { deps, calls };
+}
+const plan = (route: SignupRoute, overrides: Partial<SignupStartPlanDeps> = {}) => {
+  const fake = fakeDeps(route, overrides);
+  return planSignupStartEmail(
+    { emailNormalized: EMAIL, plan: "annual", origin: ORIGIN },
+    fake.deps,
+  ).then((result) => ({ result, calls: fake.calls }));
+};
+const REASONS: readonly RailsRouteReason[] = [
+  "flag_off",
+  "suppressed",
+  "index_unavailable",
+  "ambiguous_index",
+  "live_rails_subscription",
+  "rails_id_already_linked",
+];
+
+void test("route table: exactly one email per route, and the email never names the reason", async () => {
+  const fresh = await plan({ kind: "cb_new" });
+  assert.equal(fresh.result?.kind, "continue_checkout");
+  assert.deepEqual(fresh.calls, ["route:true", "ready", "hmac", "checkout:true"]);
+  const linked = await plan({ kind: "cb_link", railsUserId: parseRailsUserId("42") });
+  assert.equal(linked.result?.kind, "continue_checkout");
+  const existing = await plan({ kind: "existing_cb_account" });
+  assert.equal(existing.result?.kind, "sign_in");
+  assert.deepEqual(existing.calls, ["route:true", "user", "signin:user-1"]);
+  await mapInOrder(REASONS, async (reason) => {
+    const rails = await plan({ kind: "rails", reason });
+    assert.deepEqual(rails.result, { kind: "rails_checkout", url: classicPricing("annual") });
+    // A Rails route mints nothing.
+    assert.deepEqual(rails.calls, ["route:true"]);
+  });
+});
+
+const urlOf = (result: SignupStartPlan) => ("url" in result ? result.url : undefined);
+
+void test("links carry a token only: never the email, its HMAC or a Rails id", async () => {
+  const urls = [
+    urlOf((await plan({ kind: "cb_new" })).result),
+    urlOf((await plan({ kind: "cb_link", railsUserId: parseRailsUserId("42") })).result),
+    urlOf((await plan({ kind: "existing_cb_account" })).result),
+  ];
+  for (const url of urls) {
+    assert.ok(url);
+    const parsed = new URL(url);
+    assert.equal(parsed.origin, ORIGIN);
+    for (const forbidden of [EMAIL, encodeURIComponent(EMAIL), "buyer", HMAC, "42"])
+      assert.equal(url.includes(forbidden), false, forbidden);
+  }
+  const checkout = new URL(urls[0] ?? "");
+  assert.equal(checkout.pathname, "/signup/checkout");
+  assert.equal(checkout.searchParams.get("t"), LINK);
+  const signIn = new URL(urls[2] ?? "");
+  assert.equal(signIn.pathname, "/signin/link");
+  assert.equal(signIn.searchParams.get("t"), "s".repeat(43));
+  // The sign-in callback returns to the pricing page, never off-site.
+  assert.equal(
+    signIn.searchParams.get("next"),
+    "/pricing?checkout=individual&plan=annual&resume=1",
+  );
+});
+
+void test("the Rails mail is the public classic pricing page: no email, id or query beyond the plan (Sol r2 a2)", async () => {
+  await mapInOrder([null, "monthly", "quarterly", "annual"] as const, async (choice) => {
+    const fake = fakeDeps({ kind: "rails", reason: "suppressed" });
+    const rails = await planSignupStartEmail(
+      { emailNormalized: EMAIL, plan: choice, origin: ORIGIN },
+      fake.deps,
+    );
+    const url = new URL(urlOf(rails) ?? "");
+    assert.equal(`${url.origin}${url.pathname}`, "https://egghead.io/pricing");
+    assert.deepEqual(
+      [...url.searchParams],
+      [["checkout", "classic"], ...(choice ? [["plan", choice]] : [])],
+    );
+    assert.equal(url.hash, "");
+    for (const forbidden of [EMAIL, encodeURIComponent(EMAIL), "buyer", HMAC, LINK])
+      assert.equal(url.href.includes(forbidden), false, forbidden);
+  });
+});
+
+void test("intent table absent with the flag on: Rails email, nothing minted, no error", async () => {
+  const absent = await plan({ kind: "cb_new" }, { intentStoreReady: async () => false });
+  assert.deepEqual(absent.result, { kind: "rails_checkout", url: classicPricing("annual") });
+  assert.equal(
+    absent.calls.some((call) => call.startsWith("checkout")),
+    false,
+  );
+});
+
+void test("a parked paid intent gets a payment-received note with no link (Sol r2 a3); a vanished existing account goes to Rails", async () => {
+  const parkedRoutes: readonly SignupRoute[] = [
+    { kind: "cb_new" },
+    { kind: "cb_link", railsUserId: parseRailsUserId("42") },
+  ];
+  await mapInOrder(parkedRoutes, async (route) =>
+    assert.deepEqual(
+      (await plan(route, { issueCheckoutLink: async () => ({ kind: "parked" }) })).result,
+      { kind: "payment_received" },
+    ),
+  );
+  const note = signupEmail({
+    kind: "payment_received",
+    to: EMAIL,
+    from: "egghead <x@egghead.example>",
+  });
+  assert.equal(note.subject, "We received your egghead payment");
+  assert.ok(note.text.includes("Support is setting up your access"));
+  assert.ok(note.text.includes("support@egghead.io"));
+  assert.ok(!/https?:|href=|t=|token/i.test(note.text + note.html));
+  const vanished = await plan(
+    { kind: "existing_cb_account" },
+    { existingUserId: async () => null },
+  );
+  assert.equal(vanished.result?.kind, "rails_checkout");
+  assert.equal(
+    vanished.calls.some((call) => call.startsWith("signin")),
+    false,
+  );
+});
+
+const form = (entries: Record<string, string>) => {
+  const data = new FormData();
+  for (const [name, value] of Object.entries(entries)) data.set(name, value);
+  return data;
+};
+
+void test("accept: the confirmed, normalised email only; errors name the field, not the value", () => {
+  assert.deepEqual(acceptSignupStart(form({ email: "  Buyer@Example.Invalid ", confirmed: "1" })), {
+    ok: true,
+    emailNormalized: EMAIL,
+  });
+  assert.deepEqual(acceptSignupStart(form({ email: EMAIL })), { ok: false, error: "unconfirmed" });
+  assert.deepEqual(acceptSignupStart(form({ email: EMAIL, confirmed: "yes" })), {
+    ok: false,
+    error: "unconfirmed",
+  });
+  for (const bad of ["", "not-an-email", `${"a".repeat(250)}@x.io`])
+    assert.deepEqual(acceptSignupStart(form({ email: bad, confirmed: "1" })), {
+      ok: false,
+      error: "invalid-email",
+    });
+});
+
+void test("neutral response: the request path reads no route, mints nothing and sends nothing", async () => {
+  // Every route resolves the same way on the request path, because none is read
+  // there: the deps factory runs only in deferred work after the response.
+  await mapInOrder(
+    [
+      { kind: "cb_new" },
+      { kind: "existing_cb_account" },
+      { kind: "rails", reason: "suppressed" },
+    ] as const,
+    async (route) => {
+      let built = 0;
+      let sent = 0;
+      const errors: unknown[] = [];
+      const original = console.error;
+      console.error = (...args: unknown[]) => void errors.push(args.join(" "));
+      try {
+        const value = await deferSignupStart(
+          { emailNormalized: EMAIL, plan: null, origin: ORIGIN },
+          () => {
+            built += 1;
+            return fakeDeps(route).deps;
+          },
+          async () => {
+            sent += 1;
+          },
+        );
+        assert.equal(value, undefined);
+      } finally {
+        console.error = original;
+      }
+      assert.equal(built, 0);
+      assert.equal(sent, 0);
+      // Outside a Next request, scheduling fails closed with a fixed line only.
+      for (const line of errors) {
+        assert.equal(String(line).includes(EMAIL), false);
+        assert.notEqual(line, SIGNUP_START_FAILURE);
+      }
+    },
+  );
+});
+
+void test("emails: one plain transactional message per kind, the link escaped, no reason given", () => {
+  const url = `${ORIGIN}/signup/checkout?t=a&plan=annual`;
+  for (const kind of ["continue_checkout", "sign_in", "rails_checkout"] as const) {
+    const email = signupEmail({ kind, to: EMAIL, from: "egghead <x@egghead.example>", url });
+    assert.equal(email.to, EMAIL);
+    assert.ok(email.text.includes(url));
+    assert.ok(email.html.includes("t=a&amp;plan=annual"));
+    for (const reason of [...REASONS, "suppress", "erase", "Rails", "index"])
+      assert.equal(
+        `${email.subject} ${email.text}`.toLowerCase().includes(reason.toLowerCase()),
+        false,
+      );
+  }
+});
+
+void test("flag off, signed in or a team page: the pricing page renders main's sign-in handoff", () => {
+  assert.equal(nativeSignupOffered({ individual: true, signedIn: false, enabled: true }), true);
+  for (const input of [
+    { individual: true, signedIn: false, enabled: false },
+    { individual: true, signedIn: true, enabled: true },
+    { individual: false, signedIn: false, enabled: true },
+  ])
+    assert.equal(nativeSignupOffered(input), false);
+});
+
+const INTENT = "11111111-2222-4333-8444-555555555555";
+const CLAIMED: ClaimedSignupCheckout = {
+  identityHmac: HMAC,
+  intentId: INTENT,
+  emailNormalized: EMAIL,
+  attempt: 2,
+  expiresAt: new Date("2026-12-16T12:00:00.000Z"),
+  step: { kind: "open" },
+};
+const SELECTION = {
+  priceId: "egghead-pro-monthly",
+  quotedCents: "2500",
+  plan: "monthly",
+  origin: ORIGIN,
+  country: "US",
+} as const;
+
+function checkoutDeps(
+  route: SignupRoute,
+  claimed: ClaimedSignupCheckout | null = CLAIMED,
+  open: SignupCheckoutOpen = {
+    kind: "opened",
+    session: { id: "cs_test_1", url: "https://checkout.example/cs_test_1", expiresAt: new Date(0) },
+  },
+) {
+  const calls: string[] = [];
+  const deps: SignupCheckoutDeps = {
+    claim: async (token) => {
+      calls.push(`claim:${token === LINK}`);
+      return claimed;
+    },
+    route: async (email) => {
+      calls.push(`route:${email === EMAIL}`);
+      return route;
+    },
+    restart: async (input) => {
+      calls.push(`restart:${input.emailNormalized === EMAIL}:${input.plan}`);
+    },
+    open: async (_claimed, selection) => {
+      calls.push(`open:${selection.priceId}`);
+      return open;
+    },
+    now: () => new Date("2026-12-15T12:00:00.000Z"),
+  };
+  return { calls, deps };
+}
+
+void test("checkout click: a native route opens its one session and redirects to Stripe", async () => {
+  const { calls, deps } = checkoutDeps({ kind: "cb_new" });
+  assert.deepEqual(await continueSignupCheckout({ linkToken: LINK, selection: SELECTION }, deps), {
+    kind: "redirect",
+    url: "https://checkout.example/cs_test_1",
+  });
+  assert.deepEqual(calls, ["claim:true", "route:true", "open:egghead-pro-monthly"]);
+});
+
+void test("checkout click: an unusable link touches nothing else", async () => {
+  const { calls, deps } = checkoutDeps({ kind: "cb_new" }, null);
+  assert.deepEqual(await continueSignupCheckout({ linkToken: "x", selection: SELECTION }, deps), {
+    kind: "link_invalid",
+  });
+  assert.deepEqual(calls, ["claim:false"]);
+});
+
+void test("checkout click: a changed route gets the start email for that route, never a payment page", async () => {
+  const railsUserId = parseRailsUserId(7);
+  assert.ok(railsUserId);
+  if (!railsUserId) return;
+  const routes: SignupRoute[] = [
+    { kind: "existing_cb_account" },
+    { kind: "rails", reason: "suppressed" },
+    { kind: "rails", reason: "live_rails_subscription" },
+  ];
+  await mapInOrder(routes, async (route) => {
+    const { calls, deps } = checkoutDeps(route);
+    assert.deepEqual(
+      await continueSignupCheckout({ linkToken: LINK, selection: SELECTION }, deps),
+      { kind: "check_email" },
+    );
+    assert.deepEqual(calls, ["claim:true", "route:true", "restart:true:monthly"]);
+  });
+  const linked = checkoutDeps({ kind: "cb_link", railsUserId });
+  assert.equal(
+    (await continueSignupCheckout({ linkToken: LINK, selection: SELECTION }, linked.deps)).kind,
+    "redirect",
+  );
+});
+
+void test("checkout click: a refusal records nothing", async () => {
+  const { calls, deps } = checkoutDeps({ kind: "cb_new" }, CLAIMED, {
+    kind: "refused",
+    reason: "already-paid",
+  });
+  assert.deepEqual(await continueSignupCheckout({ linkToken: LINK, selection: SELECTION }, deps), {
+    kind: "refused",
+    reason: "already-paid",
+  });
+  assert.deepEqual(calls, ["claim:true", "route:true", "open:egghead-pro-monthly"]);
+});
+
+void test("guest checkout: intent-only references, one seat, card only, and its own return page", () => {
+  const body = hostedSignupCheckout({
+    signupIntentId: INTENT,
+    productId: "egghead-pro",
+    priceId: "egghead-pro-monthly",
+    country: "US",
+    stripePriceId: "price_x",
+    customerId: "cus_x",
+    origin: ORIGIN,
+  });
+  assert.deepEqual(body.line_items, [{ price: "price_x", quantity: 1 }]);
+  assert.deepEqual(body.payment_method_types, ["card"]);
+  assert.equal(body.client_reference_id, INTENT);
+  assert.equal(body.metadata.egghead_checkout_id, INTENT);
+  assert.equal(body.metadata.signup_intent_id, INTENT);
+  assert.equal(body.metadata.signup, "native");
+  assert.equal(body.metadata.egghead_owner, "cb");
+  assert.equal("userId" in body.metadata, false);
+  assert.deepEqual(body.subscription_data.metadata, body.metadata);
+  assert.equal(body.success_url, `${ORIGIN}/signup/thanks?session_id={CHECKOUT_SESSION_ID}`);
+  for (const value of Object.values(body.metadata)) assert.equal(value.includes("@"), false);
+  assert.equal(signupCheckoutIdempotencyKey(INTENT, 2), `egghead-signup-checkout:${INTENT}:2`);
+});
+
+void test("guest customer: only this intent's single-purpose CB customer is reused", () => {
+  const own = signupGuestCustomerMetadata(INTENT);
+  assert.equal(isSignupGuestCustomer(own, INTENT), true);
+  assert.equal(isSignupGuestCustomer(own, "22222222-2222-4333-8444-555555555555"), false);
+  assert.equal(isSignupGuestCustomer({ ...own, userId: "u1" }, INTENT), false);
+  assert.equal(isSignupGuestCustomer({ ...own, client_id: "c" }, INTENT), false);
+  assert.equal(isSignupGuestCustomer({ ...own, egghead_owner: "rails" }, INTENT), false);
+  assert.equal(isSignupGuestCustomer({}, INTENT), false);
+});
+
+void test("the signed-out start needs the flag and constrained auth, or it keeps the sign-in handoff", async () => {
+  const { nativeSignupStartAvailable } =
+    await import("../apps/web/src/signup/native-signup-runtime");
+  const saved = process.env["EGGHEAD_LOGIN_ONLY_CANARY"];
+  try {
+    Reflect.deleteProperty(process.env, "EGGHEAD_LOGIN_ONLY_CANARY");
+    // The flag alone would promise an email the deferred pipeline cannot store.
+    assert.equal(nativeSignupStartAvailable({ EGGHEAD_NATIVE_SIGNUP_ENABLED: "1" }), false);
+    process.env["EGGHEAD_LOGIN_ONLY_CANARY"] = "1";
+    assert.equal(nativeSignupStartAvailable({ EGGHEAD_NATIVE_SIGNUP_ENABLED: "1" }), true);
+    assert.equal(nativeSignupStartAvailable({}), false);
+    assert.equal(nativeSignupStartAvailable({ EGGHEAD_NATIVE_SIGNUP_ENABLED: "true" }), false);
+  } finally {
+    if (saved === undefined) Reflect.deleteProperty(process.env, "EGGHEAD_LOGIN_ONLY_CANARY");
+    else process.env["EGGHEAD_LOGIN_ONLY_CANARY"] = saved;
+  }
+});
+
+// openSignupSession against a stateful fake: Stripe with real idempotency-key
+// replay, and an intent row with the store's compare-and-set rules (the MySQL
+// suite proves the store keeps them). Every test ends by counting the
+// intent's payable sessions.
+const MONTHLY: SignupCheckoutOrder = {
+  priceId: "egghead-pro-monthly",
+  stripePriceId: "price_monthly",
+  country: "US",
+};
+const ANNUAL: SignupCheckoutOrder = {
+  priceId: "egghead-pro-annual",
+  stripePriceId: "price_annual",
+  country: "US",
+};
+type IntentRow = {
+  attempt: number;
+  state: "started" | "opening" | "session_open";
+  order: SignupCheckoutOrder | null;
+  sessionId: string | null;
+};
+
+function stripeWorld(
+  intent: IntentRow = { attempt: 1, state: "started", order: null, sessionId: null },
+) {
+  const sessions = new Map<string, SignupStripeSession>();
+  const keys = new Map<string, { order: SignupCheckoutOrder; id: string }>();
+  const log: string[] = [];
+  let made = 0;
+  let billingElsewhere = false;
+  const add = (patch: Partial<SignupStripeSession> & { id: string }) =>
+    sessions.set(patch.id, {
+      url: `https://checkout.stripe.com/c/pay/${patch.id}`,
+      status: "open",
+      clientReferenceId: INTENT,
+      metadataIntentId: INTENT,
+      metadataPriceId: MONTHLY.priceId,
+      metadataStripePriceId: MONTHLY.stripePriceId,
+      expiresAt: 1_800_000_000,
+      livemode: false,
+      ...patch,
+    });
+  /** The claim's decision under the intent lock (claimSignupCheckoutLink). */
+  const claim = (): ClaimedSignupCheckout => {
+    const base = { ...CLAIMED, attempt: intent.attempt };
+    if (intent.state === "session_open" && intent.sessionId)
+      return { ...base, step: { kind: "reuse", sessionId: intent.sessionId } };
+    if (intent.state === "opening")
+      return { ...base, step: { kind: "recover", order: intent.order } };
+    intent.attempt += 1;
+    intent.state = "opening";
+    intent.order = null;
+    return { ...base, attempt: intent.attempt, step: { kind: "open" } };
+  };
+  const ports = (
+    hooks: {
+      beforeCreate?: () => Promise<void>;
+      /** Runs as the close reaches Stripe: the buyer may pay first. */
+      beforeExpire?: (id: string) => void;
+    } = {},
+  ): SignupSessionPorts => ({
+    live: false,
+    retrieve: async (id) => {
+      const session = sessions.get(id);
+      if (!session) throw new Error(`no such session ${id}`);
+      return session;
+    },
+    create: async (owner, order) => {
+      await hooks.beforeCreate?.();
+      const key = signupCheckoutIdempotencyKey(owner.intentId, owner.attempt);
+      const prior = keys.get(key);
+      if (prior) {
+        // Stripe refuses a replayed key with other parameters.
+        assert.deepEqual(prior.order, order, "replay must send the same request");
+        log.push(`replay:${owner.attempt}`);
+        return prior.id;
+      }
+      made += 1;
+      const id = `cs_test_${made}`;
+      add({ id, metadataPriceId: order.priceId, metadataStripePriceId: order.stripePriceId });
+      keys.set(key, { order, id });
+      log.push(`create:${owner.attempt}:${order.priceId}`);
+      return id;
+    },
+    expire: async (id) => {
+      hooks.beforeExpire?.(id);
+      const session = sessions.get(id);
+      // Like the builder: a paid session reports `complete` untouched.
+      if (session?.status === "complete") {
+        log.push(`expire-found-paid:${id}`);
+        return "complete";
+      }
+      assert.equal(session?.status, "open", "only an open session is expired");
+      if (session) sessions.set(id, { ...session, status: "expired" });
+      log.push(`expire:${id}`);
+      return "expired";
+    },
+    billingElsewhere: async () => billingElsewhere,
+    begin: async (from, condition) => {
+      if (from.attempt !== intent.attempt || intent.state === "started") return null;
+      if (condition === "unpinned" && (intent.state !== "opening" || intent.order)) return null;
+      intent.attempt += 1;
+      intent.state = "opening";
+      intent.order = null;
+      log.push(`begin:${intent.attempt}`);
+      return { ...from, attempt: intent.attempt, step: { kind: "open" } };
+    },
+    pin: async (owner, order) => {
+      if (owner.attempt !== intent.attempt || intent.state !== "opening" || intent.order)
+        return false;
+      intent.order = order;
+      return true;
+    },
+    record: async (owner, session) => {
+      if (owner.attempt !== intent.attempt || intent.state !== "opening") return false;
+      intent.state = "session_open";
+      intent.sessionId = session.id;
+      log.push(`record:${session.id}`);
+      return true;
+    },
+    current: async () => (intent.state === "session_open" ? { sessionId: intent.sessionId } : null),
+    alert: (code, id) => {
+      log.push(`alert:${code}:${id}`);
+    },
+  });
+  const payable = () => [...sessions.values()].filter((session) => session.status === "open");
+  return {
+    intent,
+    sessions,
+    log,
+    add,
+    claim,
+    ports,
+    payable,
+    elsewhere: () => {
+      billingElsewhere = true;
+    },
+  };
+}
+const outcome = (result: SignupCheckoutOpen) =>
+  result.kind === "opened" ? `opened:${result.session.id}` : `refused:${result.reason}`;
+/** A promise and the function that settles it. */
+function gate() {
+  const settle: { open?: () => void } = {};
+  const shut = new Promise<void>((resolve) => {
+    settle.open = resolve;
+  });
+  return { shut, open: () => settle.open?.() };
+}
+
+void test("open step: billing first, then pin, one create under this attempt, and a recorded session", async () => {
+  const world = stripeWorld();
+  assert.equal(
+    outcome(await openSignupSession(world.claim(), MONTHLY, world.ports())),
+    "opened:cs_test_1",
+  );
+  assert.deepEqual(world.log, ["create:2:egghead-pro-monthly", "record:cs_test_1"]);
+  assert.deepEqual(world.intent, {
+    attempt: 2,
+    state: "session_open",
+    order: MONTHLY,
+    sessionId: "cs_test_1",
+  });
+  const elsewhere = stripeWorld();
+  elsewhere.elsewhere();
+  assert.equal(
+    outcome(await openSignupSession(elsewhere.claim(), MONTHLY, elsewhere.ports())),
+    "refused:billing-elsewhere",
+  );
+  assert.equal(elsewhere.intent.order, null);
+  assert.deepEqual(elsewhere.log, []);
+});
+
+void test("p1: a claimant delayed before its pin finds its attempt replaced and creates nothing", async () => {
+  const world = stripeWorld();
+  const slow = world.claim();
+  // A second click recovers the unpinned attempt at once: no grace window.
+  const other = world.claim();
+  assert.deepEqual(other.step, { kind: "recover", order: null });
+  assert.equal(outcome(await openSignupSession(other, MONTHLY, world.ports())), "opened:cs_test_1");
+  assert.equal(
+    outcome(await openSignupSession(slow, MONTHLY, world.ports())),
+    "refused:checkout-pending",
+  );
+  assert.deepEqual(world.log, ["begin:3", "create:3:egghead-pro-monthly", "record:cs_test_1"]);
+  assert.equal(world.payable().length, 1);
+});
+
+void test("p1: a claimant delayed past a recovery that replayed its create gets the same session, recorded once", async () => {
+  const world = stripeWorld();
+  const slow = world.claim();
+  const wait = gate();
+  const paused = openSignupSession(slow, MONTHLY, world.ports({ beforeCreate: () => wait.shut }));
+  // Let the slow click pin its order, then stall it before Stripe.
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(world.intent.order, MONTHLY);
+  const other = world.claim();
+  assert.deepEqual(other.step, { kind: "recover", order: MONTHLY });
+  assert.equal(outcome(await openSignupSession(other, MONTHLY, world.ports())), "opened:cs_test_1");
+  wait.open();
+  assert.equal(outcome(await paused), "opened:cs_test_1");
+  assert.deepEqual(world.log, ["create:2:egghead-pro-monthly", "record:cs_test_1", "replay:2"]);
+  assert.equal(world.payable().length, 1);
+});
+
+void test("p1: a lost record closes the session just created and waits on the recorded one", async () => {
+  const world = stripeWorld();
+  const slow = world.claim();
+  const wait = gate();
+  const paused = openSignupSession(slow, MONTHLY, world.ports({ beforeCreate: () => wait.shut }));
+  await new Promise((resolve) => setImmediate(resolve));
+  // The other tab picked annual: it replays the pinned monthly create, closes
+  // that session for its own plan, and opens annual on a new attempt.
+  const other = world.claim();
+  assert.equal(outcome(await openSignupSession(other, ANNUAL, world.ports())), "opened:cs_test_2");
+  wait.open();
+  // The slow click's create replays the (now closed) monthly session; its new
+  // attempt loses to the other tab's, and it never closes the annual session.
+  assert.equal(outcome(await paused), "refused:checkout-pending");
+  assert.deepEqual(world.log, [
+    "create:2:egghead-pro-monthly",
+    "expire:cs_test_1",
+    "begin:3",
+    "create:3:egghead-pro-annual",
+    "record:cs_test_2",
+    "replay:2",
+  ]);
+  assert.deepEqual(
+    world.payable().map((session) => session.id),
+    ["cs_test_2"],
+  );
+});
+
+void test("p1: a record lost to a session that fits this click reuses it, closing the duplicate", async () => {
+  const world = stripeWorld({ attempt: 4, state: "opening", order: null, sessionId: null });
+  world.add({ id: "cs_test_recorded" });
+  const claimed = { ...CLAIMED, attempt: 4, step: { kind: "open" } } as const;
+  const ports = world.ports({
+    beforeCreate: async () => {
+      // Another click records its own session on this attempt first.
+      world.intent.state = "session_open";
+      world.intent.sessionId = "cs_test_recorded";
+    },
+  });
+  assert.equal(
+    outcome(await openSignupSession(claimed, MONTHLY, ports)),
+    "opened:cs_test_recorded",
+  );
+  assert.deepEqual(world.log, ["create:4:egghead-pro-monthly", "expire:cs_test_1"]);
+  assert.deepEqual(
+    world.payable().map((session) => session.id),
+    ["cs_test_recorded"],
+  );
+});
+
+void test("p2: recovery replays the attempt's own key with its pinned order; no list, no scan", async () => {
+  const world = stripeWorld();
+  const first = world.claim();
+  assert.equal(outcome(await openSignupSession(first, MONTHLY, world.ports())), "opened:cs_test_1");
+  // The recorded state is lost (as if the record never landed): replay only.
+  world.intent.state = "opening";
+  world.intent.sessionId = null;
+  const again = world.claim();
+  assert.deepEqual(again.step, { kind: "recover", order: MONTHLY });
+  assert.equal(outcome(await openSignupSession(again, MONTHLY, world.ports())), "opened:cs_test_1");
+  assert.deepEqual(world.log.slice(-2), ["replay:2", "record:cs_test_1"]);
+  assert.equal(world.payable().length, 1);
+  // The ports have no way to list or search sessions.
+  assert.equal("findSessions" in world.ports(), false);
+});
+
+void test("p2: a replay that finds the session paid is already paid; one that finds it expired opens a new attempt", async () => {
+  const paid = stripeWorld();
+  await openSignupSession(paid.claim(), MONTHLY, paid.ports());
+  paid.sessions.set("cs_test_1", {
+    ...(paid.sessions.get("cs_test_1") ?? stripeSession()),
+    status: "complete",
+  });
+  paid.intent.state = "opening";
+  assert.equal(
+    outcome(await openSignupSession(paid.claim(), MONTHLY, paid.ports())),
+    "refused:already-paid",
+  );
+  const expired = stripeWorld();
+  await openSignupSession(expired.claim(), MONTHLY, expired.ports());
+  expired.sessions.set("cs_test_1", {
+    ...(expired.sessions.get("cs_test_1") ?? stripeSession()),
+    status: "expired",
+  });
+  expired.intent.state = "opening";
+  assert.equal(
+    outcome(await openSignupSession(expired.claim(), MONTHLY, expired.ports())),
+    "opened:cs_test_2",
+  );
+  assert.equal(expired.payable().length, 1);
+});
+
+void test("p3: a recorded session with another intent's metadata is closed and refused, never left payable", async () => {
+  const world = stripeWorld({
+    attempt: 2,
+    state: "session_open",
+    order: MONTHLY,
+    sessionId: "cs_test_x",
+  });
+  world.add({ id: "cs_test_x", metadataIntentId: "99999999-2222-4333-8444-555555555555" });
+  assert.equal(
+    outcome(await openSignupSession(world.claim(), MONTHLY, world.ports())),
+    "refused:needs-support",
+  );
+  assert.deepEqual(world.log, ["expire:cs_test_x", "alert:signup-session-mismatch:cs_test_x"]);
+  assert.equal(world.payable().length, 0);
+  // One that does not name this intent is not ours to close: alert and refuse.
+  const foreign = stripeWorld({
+    attempt: 2,
+    state: "session_open",
+    order: MONTHLY,
+    sessionId: "cs_test_y",
+  });
+  foreign.add({ id: "cs_test_y", clientReferenceId: "someone-else" });
+  assert.equal(
+    outcome(await openSignupSession(foreign.claim(), MONTHLY, foreign.ports())),
+    "refused:needs-support",
+  );
+  assert.deepEqual(foreign.log, ["alert:signup-session-mismatch:cs_test_y"]);
+});
+
+void test("p4: a recorded session for another plan is closed and the selected plan opens on a new attempt", async () => {
+  const world = stripeWorld();
+  await openSignupSession(world.claim(), ANNUAL, world.ports());
+  const reuse = world.claim();
+  assert.deepEqual(reuse.step, { kind: "reuse", sessionId: "cs_test_1" });
+  assert.equal(outcome(await openSignupSession(reuse, MONTHLY, world.ports())), "opened:cs_test_2");
+  assert.deepEqual(world.log.slice(2), [
+    "expire:cs_test_1",
+    "begin:3",
+    "create:3:egghead-pro-monthly",
+    "record:cs_test_2",
+  ]);
+  assert.equal(world.sessions.get("cs_test_2")?.metadataPriceId, MONTHLY.priceId);
+  assert.equal(world.payable().length, 1);
+  // The same plan reuses without touching Stripe's writes.
+  const same = world.claim();
+  assert.equal(outcome(await openSignupSession(same, MONTHLY, world.ports())), "opened:cs_test_2");
+  assert.equal(world.log.length, 6);
+});
+
+void test("reuse step: paid is already paid; expired opens a new attempt, or waits if another click took it", async () => {
+  const paid = stripeWorld({
+    attempt: 2,
+    state: "session_open",
+    order: MONTHLY,
+    sessionId: "cs_test_p",
+  });
+  paid.add({ id: "cs_test_p", status: "complete" });
+  assert.equal(
+    outcome(await openSignupSession(paid.claim(), MONTHLY, paid.ports())),
+    "refused:already-paid",
+  );
+  const expired = stripeWorld({
+    attempt: 2,
+    state: "session_open",
+    order: MONTHLY,
+    sessionId: "cs_test_e",
+  });
+  expired.add({ id: "cs_test_e", status: "expired" });
+  const claimed = expired.claim();
+  assert.equal(
+    outcome(await openSignupSession(claimed, MONTHLY, expired.ports())),
+    "opened:cs_test_1",
+  );
+  // A second click with the same stale claim loses the begin: it waits.
+  assert.equal(
+    outcome(await openSignupSession(claimed, MONTHLY, expired.ports())),
+    "refused:checkout-pending",
+  );
+  assert.equal(expired.payable().length, 1);
+});
+
+void test("a session in the other Stripe mode is never used", async () => {
+  const world = stripeWorld({
+    attempt: 2,
+    state: "session_open",
+    order: MONTHLY,
+    sessionId: "cs_test_live",
+  });
+  world.add({ id: "cs_test_live", livemode: true });
+  await assert.rejects(openSignupSession(world.claim(), MONTHLY, world.ports()));
+});
+
+function stripeSession(): SignupStripeSession {
+  return {
+    id: "cs_test_x",
+    url: null,
+    status: null,
+    clientReferenceId: null,
+    metadataIntentId: null,
+    metadataPriceId: null,
+    metadataStripePriceId: null,
+    expiresAt: 0,
+    livemode: false,
+  };
+}
+
+void test("r3 p1: a recovery that saw no order waits once the claimant pins and records; one session", async () => {
+  const world = stripeWorld();
+  const claimant = world.claim();
+  // A second click claims while the attempt is still unpinned...
+  const recovery = world.claim();
+  assert.deepEqual(recovery.step, { kind: "recover", order: null });
+  // ...and before its begin, the claimant pins, creates and records.
+  assert.equal(
+    outcome(await openSignupSession(claimant, MONTHLY, world.ports())),
+    "opened:cs_test_1",
+  );
+  assert.equal(
+    outcome(await openSignupSession(recovery, MONTHLY, world.ports())),
+    "refused:checkout-pending",
+  );
+  assert.deepEqual(world.log, ["create:2:egghead-pro-monthly", "record:cs_test_1"]);
+  assert.equal(world.intent.attempt, 2);
+  assert.equal(world.payable().length, 1);
+});
+
+void test("r3 p2: a buyer who pays while the close is in flight is already paid; no new attempt", async () => {
+  const world = stripeWorld();
+  await openSignupSession(world.claim(), ANNUAL, world.ports());
+  const reuse = world.claim();
+  const paysNow = (id: string) => {
+    const session = world.sessions.get(id);
+    if (session) world.sessions.set(id, { ...session, status: "complete" });
+  };
+  assert.equal(
+    outcome(await openSignupSession(reuse, MONTHLY, world.ports({ beforeExpire: paysNow }))),
+    "refused:already-paid",
+  );
+  assert.deepEqual(world.log.slice(2), ["expire-found-paid:cs_test_1"]);
+  assert.equal(world.intent.attempt, 2);
+  assert.equal(world.sessions.size, 1);
+});
+
+void test("r3 p3: after a Stripe Price rotation the old session is closed and the new Price opens", async () => {
+  const world = stripeWorld({
+    attempt: 2,
+    state: "session_open",
+    order: MONTHLY,
+    sessionId: "cs_test_old",
+  });
+  // Same CB plan label, but created with the Price that was live before the rotation.
+  world.add({ id: "cs_test_old", metadataStripePriceId: "price_monthly_before_rotation" });
+  assert.equal(
+    outcome(await openSignupSession(world.claim(), MONTHLY, world.ports())),
+    "opened:cs_test_1",
+  );
+  assert.deepEqual(world.log, [
+    "expire:cs_test_old",
+    "begin:3",
+    "create:3:egghead-pro-monthly",
+    "record:cs_test_1",
+  ]);
+  assert.equal(world.sessions.get("cs_test_1")?.metadataStripePriceId, MONTHLY.stripePriceId);
+  assert.deepEqual(
+    world.payable().map((session) => session.id),
+    ["cs_test_1"],
+  );
+});
+
+void test("r4 p4: an open session without a URL is closed before it is replaced", async () => {
+  const world = stripeWorld({
+    attempt: 2,
+    state: "session_open",
+    order: MONTHLY,
+    sessionId: "cs_test_nourl",
+  });
+  world.add({ id: "cs_test_nourl", url: null });
+  assert.equal(
+    outcome(await openSignupSession(world.claim(), MONTHLY, world.ports())),
+    "opened:cs_test_1",
+  );
+  assert.deepEqual(world.log, [
+    "expire:cs_test_nourl",
+    "begin:3",
+    "create:3:egghead-pro-monthly",
+    "record:cs_test_1",
+  ]);
+  assert.deepEqual(
+    world.payable().map((session) => session.id),
+    ["cs_test_1"],
+  );
+  // Paid while closing: already paid, no new attempt.
+  const paid = stripeWorld({
+    attempt: 2,
+    state: "session_open",
+    order: MONTHLY,
+    sessionId: "cs_test_nourl",
+  });
+  paid.add({ id: "cs_test_nourl", url: null });
+  const paysNow = (id: string) => {
+    const session = paid.sessions.get(id);
+    if (session) paid.sessions.set(id, { ...session, status: "complete" });
+  };
+  assert.equal(
+    outcome(await openSignupSession(paid.claim(), MONTHLY, paid.ports({ beforeExpire: paysNow }))),
+    "refused:already-paid",
+  );
+  assert.equal(paid.intent.attempt, 2);
+});
+
+// PR 172 H3: users.email folds accents and case under utf8mb4_0900_ai_ci.
+const NON_ASCII = {
+  accent: "jos\u00e9@example.invalid",
+  "sharp s": "stra\u00dfe@example.invalid",
+  "full-width": "\uff4a\uff4f\uff53\uff45@example.invalid",
+  "IDN domain": "jose@ex\u00e4mple.invalid",
+} as const;
+/** Non-ASCII as typed, ASCII once lowercased or nearly so (Sol, PR 172 fix r1). */
+const LOWERS_TO_ASCII = {
+  "Kelvin sign": "\u212Aelvin@example.invalid",
+  "dotted capital I": "\u0130nfo@example.invalid",
+} as const;
+
+void test("PR 172 fix r1: the start judges ASCII on the address as typed, not once lowercased", () => {
+  assert.equal("\u212Aelvin@example.invalid".toLowerCase(), "kelvin@example.invalid");
+  for (const [label, address] of Object.entries(LOWERS_TO_ASCII))
+    for (const typed of [address, `  ${address} `])
+      assert.deepEqual(
+        acceptSignupStart(form({ email: typed, confirmed: "1" })),
+        { ok: false, error: "invalid-email" },
+        label,
+      );
+  // Surrounding whitespace on an ASCII address is still trimmed and accepted.
+  assert.deepEqual(
+    acceptSignupStart(form({ email: "  Kelvin@Example.Invalid ", confirmed: "1" })),
+    {
+      ok: true,
+      emailNormalized: "kelvin@example.invalid",
+    },
+  );
+});
+
+void test("PR 172 H3: the start refuses every non-ASCII address with the same field error and sends nothing", async () => {
+  for (const [label, address] of Object.entries(NON_ASCII)) {
+    assert.equal(isAsciiEmail(address), false, label);
+    assert.deepEqual(
+      acceptSignupStart(form({ email: address, confirmed: "1" })),
+      { ok: false, error: "invalid-email" },
+      label,
+    );
+  }
+  // The punycode form of an IDN domain is ASCII, and stays a valid start.
+  assert.deepEqual(
+    acceptSignupStart(form({ email: "jose@xn--exmple-cua.invalid", confirmed: "1" })),
+    {
+      ok: true,
+      emailNormalized: "jose@xn--exmple-cua.invalid",
+    },
+  );
+  // Defence in depth: a non-ASCII address that reached the planner routes
+  // nowhere, mints nothing and gets no mail.
+  const minted: string[] = [];
+  await mapInOrder(Object.values(NON_ASCII), async (address) => {
+    await assert.rejects(
+      planSignupStartEmail(
+        { emailNormalized: address, plan: null, origin: "https://egghead.example" },
+        {
+          ...fakeDeps({ kind: "cb_new" }).deps,
+          route: async (email) =>
+            resolvePaidSignupRoute(
+              { emailNormalized: email, now: Date.now() },
+              {
+                isSuppressed: async () => false,
+                cbUserExists: async () => true,
+                railsIdHeldByOtherCbUser: async () => false,
+                legacyIndex: {
+                  lookup: async () => [],
+                  newestCompletedRun: async () => null,
+                  keyFingerprint: async () => "k",
+                },
+              },
+            ),
+          issueSignInLink: async () => {
+            minted.push("sign-in");
+            return "secret";
+          },
+          issueCheckoutLink: async () => {
+            minted.push("checkout");
+            return { kind: "issued", linkToken: "token" };
+          },
+        },
+      ),
+      TypeError,
+    );
+  });
+  assert.deepEqual(minted, []);
+});
+
+void test("PR 172 H3: a stored address counts only when it is exactly the buyer's, case aside", () => {
+  const buyer = "jose@example.invalid";
+  assert.equal(storedEmailIs("jose@example.invalid", buyer), true);
+  assert.equal(storedEmailIs("JOSE@Example.Invalid", buyer), true);
+  for (const [label, stored] of Object.entries(NON_ASCII))
+    assert.equal(
+      storedEmailIs(stored, label === "sharp s" ? "strasse@example.invalid" : buyer),
+      false,
+      label,
+    );
+  // A non-ASCII buyer address never matches anything.
+  assert.equal(storedEmailIs(NON_ASCII.accent, NON_ASCII.accent), false);
+});
+
+/** An auth pool whose user-by-email read returns these rows. */
+const client = (rows: { id: string; email: string }[]) => ({
+  execute: async () => [rows, []] as const,
+});
+
+void test("PR 172 H3: the start's sign-in link names an account only for the exact address", async () => {
+  const buyer = "jose@example.invalid";
+  await mapInOrder(Object.entries(NON_ASCII), async ([label, stored]) =>
+    assert.equal(
+      await existingUserId(
+        client([{ id: "someone-else", email: stored }]),
+        label === "sharp s" ? "strasse@example.invalid" : buyer,
+      ),
+      null,
+      label,
+    ),
+  );
+  assert.equal(
+    await existingUserId(client([{ id: "u1", email: "JOSE@example.invalid" }]), buyer),
+    "u1",
+  );
+  assert.equal(await existingUserId(client([{ id: "u1", email: buyer }]), buyer), "u1");
+});
+
+/** A test-mode Stripe whose second read sees `after`. */
+const closer = (after: "complete" | "expired" | "open", expireOutcome: "refuse" | "expired") => {
+  const calls: string[] = [];
+  let reads = 0;
+  return {
+    calls,
+    stripe: {
+      checkout: {
+        sessions: {
+          retrieve: async (id: string) => {
+            calls.push("retrieve");
+            reads += 1;
+            return { id, status: reads === 1 ? "open" : after };
+          },
+          expire: async (id: string) => {
+            calls.push("expire");
+            if (expireOutcome === "refuse") throw new Error("This Checkout Session is not open");
+            return { id, status: "expired" };
+          },
+        },
+      },
+    },
+  };
+};
+
+void test("PR 172 M1: a test-mode close refused because the buyer just paid reports paid, not an error", async () => {
+  const paid = closer("complete", "refuse");
+  assert.equal(await expireLocalSignupSession(paid.stripe, "cs_test_1"), "complete");
+  assert.deepEqual(paid.calls, ["retrieve", "expire", "retrieve"]);
+  const lapsed = closer("expired", "refuse");
+  assert.equal(await expireLocalSignupSession(lapsed.stripe, "cs_test_1"), "expired");
+  const stillOpen = closer("open", "refuse");
+  await assert.rejects(expireLocalSignupSession(stillOpen.stripe, "cs_test_1"), /not open/);
+  const closed = closer("open", "expired");
+  assert.equal(await expireLocalSignupSession(closed.stripe, "cs_test_1"), "expired");
+  assert.deepEqual(closed.calls, ["retrieve", "expire"]);
+});

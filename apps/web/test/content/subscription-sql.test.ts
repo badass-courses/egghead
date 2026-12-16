@@ -34,6 +34,52 @@ it.each([
   "START TRANSACTION; SELECT 1",
   "call do_something()",
 ])("blocks unreviewed SQL %s", (sql) => expect(allowedMembershipStatement(sql)).toBe(false));
+// PR 172 L9: native signup's checkout tokens are the only VerificationToken rows
+// this writer touches, by statement and by identifier bind.
+const CHECKOUT = `signup-checkout:${"a".repeat(64)}`;
+const tokenStatements = {
+  insert:
+    "insert into `egghead_VerificationToken` (`identifier`, `token`, `expires`, `createdAt`) values (?, ?, ?, ?)",
+  "delete one":
+    "delete from `egghead_VerificationToken` where `egghead_VerificationToken`.`identifier` = ?",
+  "delete many":
+    "delete from `egghead_VerificationToken` where `egghead_VerificationToken`.`identifier` in (?, ?)",
+  burn: "delete from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` = ? and `egghead_VerificationToken`.`token` = ? and `egghead_VerificationToken`.`expires` > ?)",
+} as const;
+const tokenBinds = (statement: keyof typeof tokenStatements, identifier: string) =>
+  ({
+    insert: [identifier, "token", "2026-12-16 00:00:00.000", "2026-12-15 00:00:00.000"],
+    "delete one": [identifier],
+    "delete many": [CHECKOUT, identifier],
+    burn: [identifier, "token", "2026-12-15 00:00:00.000"],
+  })[statement];
+it.each(["insert", "delete one", "delete many", "burn"] as const)(
+  "PR 172 L9: %s takes a signup-checkout identifier and refuses any other",
+  (statement) => {
+    const sql = tokenStatements[statement];
+    expect(membershipQuery(sql, tokenBinds(statement, CHECKOUT)).options.sql).toBe(sql);
+    for (const identifier of [
+      `signup-link:${"a".repeat(64)}`,
+      `signup-checkout:${"A".repeat(64)}`,
+      `signup-checkout:${"a".repeat(63)}`,
+      `signup-checkout:${"a".repeat(65)}`,
+      `signup-checkout:${"a".repeat(64)}\n`,
+      `x-signup-checkout:${"a".repeat(64)}`,
+      "buyer@example.invalid",
+    ])
+      expect(() => membershipQuery(sql, tokenBinds(statement, identifier)), identifier).toThrow(
+        "Statement outside the membership writer",
+      );
+  },
+);
+it("PR 172 L9: a non-string identifier bind is refused", () => {
+  expect(() => membershipQuery(tokenStatements["delete one"], [1])).toThrow(
+    "Statement outside the membership writer",
+  );
+  expect(() => membershipQuery(tokenStatements["delete one"], [null])).toThrow(
+    "Statement outside the membership writer",
+  );
+});
 it("reads only data properties, copies binds and never hands mysql2 an object to expand", () => {
   const getter = vi.fn(() => reservation);
   const callback = vi.fn();

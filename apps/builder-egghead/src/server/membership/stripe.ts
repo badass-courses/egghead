@@ -15,6 +15,7 @@ import type { MembershipRequest } from '@egghead/core/membership-request'
 import { isErasureSentinelUser } from '@egghead/core/erasure-sentinel'
 import type { Client, Environment } from './requests'
 import { checkProfile } from './portal'
+import { runSignupCheckout, runSignupExpire } from './signup'
 
 function refuse(): never {
 	throw new Error('Membership operation unavailable')
@@ -22,7 +23,7 @@ function refuse(): never {
 function hash(value: string) {
 	return createHash('sha256').update(value).digest('hex')
 }
-function priceFor(id: string, env: Environment) {
+export function priceFor(id: string, env: Environment) {
 	const interval = (['annual', 'quarterly', 'monthly'] as const).find(
 		(term) => id === PRO_PRODUCT + '-' + term
 	)
@@ -51,7 +52,7 @@ async function profile(stripe: Client, env: Environment) {
 	if (!id || !/^bpc_[a-zA-Z0-9]+$/.test(id)) refuse()
 	return checkProfile(await stripe.billingPortal.configurations.retrieve(id), id)
 }
-async function verifyPrice(
+export async function verifyPrice(
 	stripe: Client,
 	priceId: string,
 	interval: ProInterval,
@@ -78,7 +79,7 @@ async function verifyPrice(
 	)
 		refuse()
 }
-type WithCustomer = Exclude<MembershipRequest, { action: 'customer' }>
+type WithCustomer = Exclude<MembershipRequest, { action: 'customer' | 'signup-checkout' | 'signup-expire' }>
 async function authorizedCustomer(stripe: Client, input: WithCustomer) {
 	const customer = await stripe.customers.retrieve(input.customerId)
 	if (
@@ -147,6 +148,8 @@ export async function runPayment(
 	requestId: string,
 	env: Environment
 ) {
+	if (input.action === 'signup-checkout') return runSignupCheckout(stripe, input, env)
+	if (input.action === 'signup-expire') return runSignupExpire(stripe, input)
 	if (input.action === 'customer') {
 		const customer = await stripe.customers.create(
 			{ email: input.email, metadata: membershipCustomerMetadata(input.userId) },

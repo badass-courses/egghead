@@ -138,6 +138,89 @@ export function membershipCustomerMetadata(userId: string) {
   };
 }
 
+/** Native signup (CB signup slice 2): a guest buyer has no CB user until paid
+ * fulfilment. The intent id is the only reference; never a Rails id, email or
+ * email hash. `signup: native` marks the session for the strict guest branch.
+ */
+export const NATIVE_SIGNUP_MARK = "native";
+
+export function signupGuestCustomerMetadata(signupIntentId: string) {
+  return {
+    site: "egghead.io",
+    egghead_checkout: "membership-v1",
+    egghead_owner: "cb",
+    egghead_owner_timeline: "cb@0",
+    egghead_owner_generation: "1",
+    signup: NATIVE_SIGNUP_MARK,
+    signup_intent_id: signupIntentId,
+  };
+}
+
+/** A guest customer this checkout created: CB-owned, single purpose, bound to
+ * exactly this intent and never to a user.
+ */
+export function isSignupGuestCustomer(metadata: Record<string, string>, signupIntentId: string) {
+  return (
+    !metadata["userId"] &&
+    !metadata["client_id"] &&
+    metadata["site"] === "egghead.io" &&
+    metadata["egghead_checkout"] === "membership-v1" &&
+    metadata["egghead_owner"] === "cb" &&
+    metadata["egghead_owner_timeline"] === "cb@0" &&
+    metadata["egghead_owner_generation"] === "1" &&
+    metadata["signup"] === NATIVE_SIGNUP_MARK &&
+    metadata["signup_intent_id"] === signupIntentId
+  );
+}
+
+/** The guest twin of hostedMembershipCheckout: the same mode, card-only
+ * payment, single seat and provenance, with the intent in place of a user and
+ * organization. The email is fixed by the customer the server created.
+ */
+export function hostedSignupCheckout({
+  signupIntentId,
+  productId,
+  priceId,
+  country,
+  stripePriceId,
+  customerId,
+  origin,
+}: {
+  signupIntentId: string;
+  productId: string;
+  priceId: string;
+  country: string;
+  stripePriceId: string;
+  customerId: string;
+  origin: string;
+}) {
+  const metadata = {
+    site: "egghead.io",
+    country,
+    productId,
+    priceId,
+    // The exact Stripe Price, so a reused session is checked against it (Sol r3 pay p3).
+    stripePriceId,
+    bulk: "false",
+    egghead_owner: "cb",
+    egghead_checkout: "membership-v1",
+    egghead_checkout_id: signupIntentId,
+    signup: NATIVE_SIGNUP_MARK,
+    signup_intent_id: signupIntentId,
+  };
+  return {
+    mode: "subscription" as const,
+    payment_method_types: ["card"] satisfies ["card"],
+    line_items: [{ price: stripePriceId, quantity: 1 }],
+    customer: customerId,
+    client_reference_id: signupIntentId,
+    metadata,
+    subscription_data: { metadata },
+    success_url: `${origin}/signup/thanks?session_id={CHECKOUT_SESSION_ID}`,
+    cancel_url: `${origin}/pricing?checkout=individual&cancelled=1`,
+  };
+}
+
 export const MEMBERSHIP_ORIGIN = "https://egghead-web.vercel.app";
 export const MEMBERSHIP_PROFILE = MEMBERSHIP_ORIGIN + "/profile";
 export const PORTAL_LABEL = "egghead-individual-v1";
