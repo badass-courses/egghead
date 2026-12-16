@@ -15,6 +15,7 @@
   "apps/builder-egghead/src/server/mux-tracks.ts": "Mux caption tracks: asset read, track add and track delete on the fixed Mux Video API host, interpolating escaped asset and track identifiers.",
   "apps/builder-egghead/src/video-uploader/upload-to-s3.ts": "Media upload obtains an S3 signing URL and uploads to the returned presigned URL.",
   "scripts/course-curriculum-audit.ts": "Read-only local audit dynamically loads its temporary baseline course-reader module, built from checked repository source; no marketing transport.",
+  "scripts/inngest-sync.ts": "Post-deploy Inngest sync PUTs /api/inngest on a fixed table of two production origins (egghead-web, builder); event payload URLs are never used.",
   "scripts/erasure-cb-stripe.ts": "Read-only erasure billing evidence queries Stripe paths and pagination parameters.",
   "scripts/not-found-status-smoke.ts": "HTTP smoke probes resolve route cases against the explicitly supplied app base URL.",
   "scripts/redirect-targets-check.ts": "Redirect verification resolves inventory destinations against the explicitly supplied base URL.",
