@@ -557,9 +557,76 @@ function captureRefusals(t: TestContext) {
 
 const refusalLine = (stage: string) => ({
   event: "auth.signin_email_refused",
-  reason: "non_ascii",
+  reason: "not_printable_ascii",
   stage,
 });
+
+for (const [label, owner, lookAlike] of LOOK_ALIKES) {
+  void test(name(`a throwing logger changes no outcome for a look-alike (${label})`), async (t) => {
+    const warn = t.mock.method(console, "warn", () => {
+      throw new Error("synthetic logger failure");
+    });
+    const ownerId = await store.seedUser(owner);
+    const sentLinks: string[] = [];
+    const config = eggheadConfig(sentLinks);
+
+    // Request: the same Location and status as the owner's real request.
+    const real = await requestMagicLink(config, owner);
+    sentLinks.length = 0;
+    const refused = await requestMagicLink(config, lookAlike);
+    assert.equal(refused.location, real.location);
+    assert.equal(refused.status, real.status);
+    assert.deepEqual(sentLinks, []);
+    assert.deepEqual(await store.tokenIdentifiers(), [owner]);
+
+    // Callback: a real token for the look-alike is still refused, as before.
+    const linkToken = "throwing-logger-link-token";
+    await store.seedToken(
+      lookAlike,
+      createHash("sha256").update(`${linkToken}${SECRET}`).digest("hex"),
+      new Date(Date.now() + 60_000),
+    );
+    const jar = new CookieJar();
+    const params = new URLSearchParams({
+      callbackUrl: `${BASE_URL}/profile`,
+      token: linkToken,
+      email: lookAlike,
+    });
+    const callback = await authRequest(config, jar, `/callback/postmark?${params}`);
+    // The shipped adapter's token wrapper refuses first (Verification); an
+    // adapter without it reaches the signIn callback (AccessDenied).
+    assert.equal(
+      new URL(callback.headers.get("location") ?? "", BASE_URL).searchParams.get("error"),
+      store.name === "mysql" ? "Verification" : "AccessDenied",
+    );
+    assert.equal(await sessionUserId(config, jar), null);
+    assert.deepEqual(
+      await store.tokenIdentifiers(),
+      store.name === "mysql" ? [lookAlike, owner].toSorted() : [owner],
+    );
+
+    // GitHub: still the unverified-email answer, and no link.
+    const githubJar = new CookieJar();
+    const { landed } = await signInWithGithub(config, githubJar, {
+      id: 90_200,
+      login: "throwaway-throwing-logger",
+      email: lookAlike,
+      emails: [{ email: lookAlike, primary: true, verified: true, visibility: "public" }],
+    });
+    assert.equal(landed.searchParams.get("error"), GITHUB_EMAIL_UNVERIFIED_ERROR);
+    assert.equal(await githubOwner(90_200), null);
+    assert.notEqual(await sessionUserId(config, githubJar), ownerId);
+    assert.equal(await store.userCount(), 1);
+
+    // The logger really was called, and threw, once at each stage.
+    const stages = warn.mock.calls
+      .map((call): unknown => call.arguments[0])
+      .filter((line): line is string => typeof line === "string")
+      .filter((line) => line.includes('"auth.signin_email_refused"'))
+      .map((line) => String(Reflect.get(Object(JSON.parse(line)), "stage")));
+    assert.deepEqual(stages, ["request", "callback", "github"]);
+  });
+}
 
 for (const [label, owner, lookAlike] of LOOK_ALIKES) {
   void test(

@@ -22,14 +22,14 @@ export function isSafeSignInEmail(email: unknown): email is string {
 }
 
 /** Why a sign-in email is refused. Safe to log: it says nothing about the address. */
-export type SignInEmailRefusal = "not_string" | "non_ascii" | "malformed" | "punycode";
+export type SignInEmailRefusal = "not_string" | "not_printable_ascii" | "malformed" | "punycode";
 
 /** The rule behind `isSafeSignInEmail`: `null` for a safe address, else why not. */
 export function signInEmailRefusal(email: unknown): SignInEmailRefusal | null {
   if (typeof email !== "string") return "not_string";
   const trimmed = email.replace(/^ +| +$/g, "");
   // Empty, spaces, controls and anything above 0x7e all land here.
-  if (!PRINTABLE_ASCII.test(trimmed)) return trimmed === "" ? "malformed" : "non_ascii";
+  if (!PRINTABLE_ASCII.test(trimmed)) return trimmed === "" ? "malformed" : "not_printable_ascii";
   const at = trimmed.indexOf("@");
   if (at <= 0 || at === trimmed.length - 1 || trimmed.indexOf("@", at + 1) !== -1)
     return "malformed";
