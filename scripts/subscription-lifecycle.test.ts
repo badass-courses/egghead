@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   assignSubscriptionSeat,
+  capacityChange,
   prepareSubscriptionReduction,
   reconcileBilling,
   removeSubscriptionSeat,
@@ -124,12 +125,16 @@ await test("a reduction must retain the owner: empty and owner-less selections a
   );
 });
 
-await test("unplanned reductions pause access until the owner selects a valid roster", () => {
+await test("an unplanned seat cut keeps everyone's access until the owner selects a valid roster", () => {
   let current = state();
   for (const userId of ["owner", "a", "b"])
     current = assignSubscriptionSeat(current, "owner", userId, now).state;
   current = reconcileBilling(current, snapshot("active", 1, 2)).state;
-  assert.deepEqual(subscriptionBeneficiaries(current, now), []);
+  // Rails keeps everyone on an unplanned cut; so does CourseBuilder (team-seats S3).
+  assert.deepEqual(subscriptionBeneficiaries(current, now), ["owner", "a", "b"]);
+  // Invites stay paused while the roster is above the paid seats.
+  assert.equal(subscriptionAvailableSeats(current, now), 0);
+  assert.equal(subscriptionInviteState(current, now), "paused");
   assert.equal(
     prepareSubscriptionReduction(current, "intruder", 2, ["a"], now).status,
     "invalid-selection",
@@ -140,6 +145,67 @@ await test("unplanned reductions pause access until the owner selects a valid ro
   );
   current = prepareSubscriptionReduction(current, "owner", 2, ["owner", "b"], now).state;
   assert.deepEqual(subscriptionBeneficiaries(current, now), ["owner", "b"]);
+});
+
+await test("over capacity never outlives the paid-through rule", () => {
+  const over = reconcileBilling(teamWith(["owner", "a", "b"]), snapshot("active", 1, 2)).state;
+  assert.deepEqual(subscriptionBeneficiaries(over, now), ["owner", "a", "b"]);
+  // Over capacity and then lapsed, unpaid, incomplete or canceled: nobody.
+  for (const status of ["unpaid", "incomplete", "incomplete_expired", "paused"] as const)
+    assert.deepEqual(
+      subscriptionBeneficiaries(reconcileBilling(over, snapshot(status, 2, 2)).state, now),
+      [],
+      status,
+    );
+  const canceled = subscriptionSnapshotSchema.parse({
+    ...snapshot("canceled", 2, 2),
+    event: { ...snapshot("canceled", 2, 2).event, kind: "subscription_deleted" },
+  });
+  assert.deepEqual(subscriptionBeneficiaries(reconcileBilling(over, canceled).state, now), []);
+  // Past the paid-through date, even while Stripe still says active.
+  assert.deepEqual(subscriptionBeneficiaries(over, 5000 * 1000), []);
+  assert.deepEqual(subscriptionBeneficiaries(over, 5000 * 1000 + 1), []);
+  // Cut while already unpaid: still nobody.
+  const unpaid = reconcileBilling(teamWith(["owner", "a", "b"]), snapshot("unpaid", 1, 3)).state;
+  assert.deepEqual(
+    subscriptionBeneficiaries(reconcileBilling(unpaid, snapshot("unpaid", 2, 2)).state, now),
+    [],
+  );
+});
+
+await test("a saved plan for the new count still wins over keeping everyone", () => {
+  const team = teamWith(["owner", "a", "b"]);
+  const planned = prepareSubscriptionReduction(team, "owner", 2, ["owner", "a"], now).state;
+  const applied = reconcileBilling(planned, snapshot("active", 1, 2)).state;
+  assert.deepEqual(subscriptionBeneficiaries(applied, now), ["owner", "a"]);
+  assert.equal(capacityChange(planned, applied), null);
+  // A plan for another count does not apply; the cut is over capacity and keeps everyone.
+  const other = reconcileBilling(planned, snapshot("active", 1, 1)).state;
+  assert.deepEqual(subscriptionBeneficiaries(other, now), ["owner", "a", "b"]);
+  assert.equal(capacityChange(planned, other), "entered");
+});
+
+await test("capacityChange reports entering and leaving over capacity, once each", () => {
+  const team = teamWith(["owner", "a", "b"]);
+  const over = reconcileBilling(team, snapshot("active", 1, 2)).state;
+  assert.equal(capacityChange(team, over), "entered");
+  // Staying over capacity across a later event is not a new entry.
+  const still = reconcileBilling(over, snapshot("active", 2, 1)).state;
+  assert.equal(capacityChange(over, still), null);
+  // The owner's pick at the current count clears it.
+  const picked = prepareSubscriptionReduction(over, "owner", 2, ["owner", "a"], now).state;
+  assert.equal(capacityChange(over, picked), "cleared");
+  // A seat increase back to the roster clears it too.
+  assert.equal(
+    capacityChange(over, reconcileBilling(over, snapshot("active", 2, 3)).state),
+    "cleared",
+  );
+  // A later cut enters again.
+  assert.equal(
+    capacityChange(picked, reconcileBilling(picked, snapshot("active", 3, 1)).state),
+    "entered",
+  );
+  assert.equal(capacityChange(team, team), null);
 });
 
 await test("stale and repeated observations cannot undo removal or newer billing state", () => {
@@ -503,11 +569,9 @@ await test("generated histories with plans, reviews, seat changes, renewals and 
           model.periodEnd = periodEnd;
         }
       }
-      const reviewing = model.assigned.size > model.seats;
+      // Over capacity keeps the roster's grants; only the paid-through rule decides.
       const expected =
-        (model.status === "active" || model.status === "past_due") &&
-        model.periodEnd * 1000 > at &&
-        !reviewing
+        (model.status === "active" || model.status === "past_due") && model.periodEnd * 1000 > at
           ? new Set(model.assigned.keys())
           : new Set();
       const context = JSON.stringify({ seed, step, command });

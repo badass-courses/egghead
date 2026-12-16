@@ -1,6 +1,6 @@
 import { membershipWritesAllowed } from "./write-policy";
 
-export type PricingPanel = "current" | "paused" | "closed" | "options" | "unavailable";
+export type PricingPanel = "current" | "over-capacity" | "closed" | "options" | "unavailable";
 
 /**
  * What the pricing page offers. Checkout only opens where the membership writer
@@ -12,12 +12,12 @@ export function pricingPanel(input: {
   optionCount: number;
   checkoutOpen?: boolean;
   /**
-   * The current subscription is a team this user owns and its access is paused
-   * until they pick who keeps a seat (an unplanned seat reduction).
+   * The current subscription is a team this user owns with more members than
+   * paid seats (an unplanned seat cut). Access continues; the owner picks who stays.
    */
-  ownedTeamPaused?: boolean;
+  ownedTeamOverCapacity?: boolean;
 }): PricingPanel {
-  if (input.hasCurrentSubscription && input.ownedTeamPaused) return "paused";
+  if (input.hasCurrentSubscription && input.ownedTeamOverCapacity) return "over-capacity";
   if (input.hasCurrentSubscription) return "current";
   if (!(input.checkoutOpen ?? membershipWritesAllowed())) return "closed";
   return input.optionCount > 0 ? "options" : "unavailable";

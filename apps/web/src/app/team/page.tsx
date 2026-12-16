@@ -190,8 +190,8 @@ async function TeamContent({ searchParams }: { searchParams: Promise<TeamSearchP
 
         {team.capacityReviewRequired ? (
           <p role="alert" className="rounded-xl border border-border-strong p-4">
-            Your billing seat count is lower than your roster. Team access is paused until you
-            select the members to retain below.
+            Your team has more members than paid seats. Your team still has access; choose who keeps
+            a seat below.
           </p>
         ) : null}
 

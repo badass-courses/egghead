@@ -124,7 +124,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   const panel = pricingPanel({
     hasCurrentSubscription: Boolean(currentSubscription) || libraryAccess,
     optionCount: options.length,
-    ownedTeamPaused:
+    ownedTeamOverCapacity:
       teamSubscription !== null &&
       teamSubscription.id === currentSubscription?.id &&
       teamSubscription.capacityReviewRequired,
@@ -172,11 +172,11 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
             </Link>
           ) : null}
         </div>
-      ) : panel === "paused" ? (
+      ) : panel === "over-capacity" ? (
         <div className="grid gap-3 rounded-2xl bg-well p-5 text-center shadow-well">
-          <p className="font-extrabold">Your team&rsquo;s access is paused.</p>
+          <p className="font-extrabold">Your team has more members than paid seats.</p>
           <p className="font-semibold text-muted-foreground">
-            Your team has more members than paid seats. Choose who keeps a seat to restore access.
+            Your team still has access. Choose who keeps a seat.
           </p>
           <Link
             className="press inline-flex items-center justify-center rounded-xl border border-border-strong bg-surface-grad px-7 pt-[15px] pb-[13px] font-extrabold shadow-btn-ghost"

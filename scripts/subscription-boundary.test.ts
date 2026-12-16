@@ -395,22 +395,22 @@ await test("the pricing page shows the closed state wherever checkout is blocked
   );
 });
 
-await test("an owner whose team is paused for capacity review sees the paused panel, not active", () => {
+await test("an owner whose team is over its paid seats sees the over-capacity panel, not active", () => {
   assert.equal(
-    pricingPanel({ hasCurrentSubscription: true, optionCount: 3, ownedTeamPaused: true }),
-    "paused",
+    pricingPanel({ hasCurrentSubscription: true, optionCount: 3, ownedTeamOverCapacity: true }),
+    "over-capacity",
   );
   assert.equal(
-    pricingPanel({ hasCurrentSubscription: true, optionCount: 3, ownedTeamPaused: false }),
+    pricingPanel({ hasCurrentSubscription: true, optionCount: 3, ownedTeamOverCapacity: false }),
     "current",
   );
-  // Paused only describes a current subscription; without one the usual rules apply.
+  // Over capacity only describes a current subscription; without one the usual rules apply.
   assert.equal(
     pricingPanel({
       hasCurrentSubscription: false,
       optionCount: 3,
       checkoutOpen: true,
-      ownedTeamPaused: true,
+      ownedTeamOverCapacity: true,
     }),
     "options",
   );
