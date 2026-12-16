@@ -1,4 +1,5 @@
 import {
+	type DeepgramResults,
 	srtFromTranscriptResult,
 	transcriptAsParagraphsWithTimestamps,
 	wordLevelSrtFromTranscriptResult,
@@ -49,29 +50,27 @@ const word = (text: string, start: number, end: number) => ({
 	confidence: 0.99,
 })
 
-/** The shape the Deepgram callback and the backfill pass in. */
-function results(words: ReturnType<typeof word>[]) {
+/** The provider's own input type, as the callback and the backfill pass it. */
+function results(words: ReturnType<typeof word>[]): DeepgramResults {
+	const text = words.map((w) => w.punctuated_word).join(' ')
 	return {
 		channels: [
 			{
 				alternatives: [
 					{
-						transcript: words.map((w) => w.punctuated_word).join(' '),
+						transcript: text,
 						words,
 						paragraphs: {
-							transcript: '',
 							paragraphs: [
 								{
+									text,
 									sentences: [
 										{
-											text: words.map((w) => w.punctuated_word).join(' '),
+											text,
 											start: words[0]?.start ?? 0,
 											end: words.at(-1)?.end ?? 0,
 										},
 									],
-									num_words: words.length,
-									start: words[0]?.start ?? 0,
-									end: words.at(-1)?.end ?? 0,
 								},
 							],
 						},
