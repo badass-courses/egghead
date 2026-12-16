@@ -64,6 +64,7 @@ const subscription: SubscriptionFacts = {
   status: "active",
   paidThroughAt: NOW + 10 * DAY,
   seats: { quantity: 1, holders: 1 },
+  railsEnabled: true,
   team: null,
 };
 
@@ -403,7 +404,10 @@ describe("customer as the unit (2.6)", () => {
   it("moves a customer with no live subscription", () => {
     const start = railsRecord();
     const facts = factsFor(start, {
-      subscriptions: [{ ...subscription, status: "canceled", paidThroughAt: NOW - DAY }],
+      // Rails in sync: its row is disabled too.
+      subscriptions: [
+        { ...subscription, status: "canceled", paidThroughAt: NOW - DAY, railsEnabled: false },
+      ],
     });
     expect(step(start, request(start, "HANDOVER_REQUESTED", NOW, "b", facts)).outcome).toBe(
       "transitioned",
@@ -591,6 +595,59 @@ describe("guards", () => {
       expect(result).toMatchObject({ outcome: "rejected", reasons: ["seats_over_capacity"] });
       expect(result.record).toBe(record);
       expect(result.record.state).toBe("rails_owned");
+      expect(result.effects).toEqual([]);
+    });
+  });
+
+  // Lockjaw (2026-12-16): 237 Rails-enabled team rows are cancelled in Stripe. Rails
+  // grants from its row, so a flip would end access Rails gives today: hold it.
+  describe("a stale Rails row", () => {
+    const stale = {
+      ...subscription,
+      status: "canceled" as const,
+      paidThroughAt: NOW - 30 * DAY,
+      railsEnabled: true,
+    };
+
+    it("holds a Rails-enabled row whose Stripe subscription grants nothing", () => {
+      expect(reasonsFor({ subscriptions: [stale] })).toEqual(["rails_row_stale"]);
+      for (const status of ["unpaid", "incomplete_expired", "paused"] as const)
+        expect(reasonsFor({ subscriptions: [{ ...stale, status }] })).toContain("rails_row_stale");
+    });
+
+    it("moves a cancelled subscription whose Rails row is disabled (eligibility unchanged)", () => {
+      expect(reasonsFor({ subscriptions: [{ ...stale, railsEnabled: false }] })).toEqual([]);
+    });
+
+    it("passes when Rails' row and Stripe both grant", () => {
+      expect(reasonsFor({ subscriptions: [subscription] })).toEqual([]);
+      expect(
+        reasonsFor({ subscriptions: [{ ...subscription, status: "past_due" as const }] }),
+      ).not.toContain("rails_row_stale");
+    });
+
+    it("leaves a disabled Rails row on a live Stripe subscription to the other guards", () => {
+      expect(reasonsFor({ subscriptions: [{ ...subscription, railsEnabled: false }] })).toEqual([]);
+    });
+
+    it("holds a row that is both stale and quantity 0 (S0: 9 rows), each reason named", () => {
+      const reasons = reasonsFor({
+        subscriptions: [{ ...stale, seats: { quantity: 0, holders: 1 } }],
+      });
+      expect(reasons).toEqual(["seats_unrepresentable", "seats_over_capacity", "rails_row_stale"]);
+      expect(new Set(reasons).size).toBe(reasons.length);
+    });
+
+    it("never blocks a handback", () => {
+      expect(reasonsFor({ subscriptions: [stale] }, "handback")).toEqual([]);
+    });
+
+    it("a held stale handover leaves the customer Rails-owned with no marker write", () => {
+      const record = railsRecord();
+      const facts = factsFor(record, { subscriptions: [stale] });
+      const result = step(record, request(record, "HANDOVER_REQUESTED", NOW, "batch-1", facts));
+      expect(result).toMatchObject({ outcome: "rejected", reasons: ["rails_row_stale"] });
+      expect(result.record).toBe(record);
       expect(result.effects).toEqual([]);
     });
   });

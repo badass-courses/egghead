@@ -145,6 +145,13 @@ export interface SubscriptionFacts {
   /** Stripe current_period_end, epoch seconds. */
   readonly paidThroughAt: number | null;
   readonly seats: SeatFacts;
+  /**
+   * Rails' own `account_subscriptions` row is enabled (`trialing`, `active` or
+   * `past_due`). Rails grants from this row, not from Stripe, and the row can be stale:
+   * S0 found 237 enabled rows whose Stripe subscription is cancelled. Required so a
+   * runner can't leave it out.
+   */
+  readonly railsEnabled: boolean;
   readonly team: TeamSeatFacts | null;
 }
 
@@ -299,6 +306,7 @@ export type TransitionRejection =
   | "team_seat_change_pending"
   | "seats_unrepresentable"
   | "seats_over_capacity"
+  | "rails_row_stale"
   | "access_would_change"
   | "access_read_side_is_rails"
   | "cb_writes_blocked"
@@ -643,6 +651,14 @@ export function transitionRejections(input: {
     };
     const railsGrants = accessGranted(policy.railsAccessRule.evaluate(accessFacts));
     const cbGrants = accessGranted(policy.cbAccessRule.evaluate(accessFacts));
+    // Handover only: Rails' row still grants while Rails' own law on Stripe's status
+    // says no grant. The access checks here read Stripe only, so they can't see it, and
+    // a flip would end access Rails is giving today. Hold it on Rails for a desk case.
+    // Stripe-side eligibility is unchanged: a cancelled subscription whose Rails row is
+    // disabled still moves.
+    if (direction === "handover" && subscription.railsEnabled && !railsGrants) {
+      reasons.add("rails_row_stale");
+    }
     if (railsGrants !== cbGrants && !facts.acceptAccessChange) {
       reasons.add("access_would_change");
     }
