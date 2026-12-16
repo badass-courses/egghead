@@ -1,0 +1,68 @@
+diff --git a/dist/providers/deepgram.cjs b/dist/providers/deepgram.cjs
+index 3bf3c6896da5eeae7de6968bdde4aa06e9e68f1d..414984239e4ff64c1b6ef79d33965886d9e4bad3 100644
+--- a/dist/providers/deepgram.cjs
++++ b/dist/providers/deepgram.cjs
+@@ -124,7 +124,7 @@ function wordLevelSrtFromTranscriptResult(results) {
+ }
+ __name(wordLevelSrtFromTranscriptResult, "wordLevelSrtFromTranscriptResult");
+ function convertTime(inputSeconds) {
+-  if (!inputSeconds) {
++  if (typeof inputSeconds !== "number" || !Number.isFinite(inputSeconds)) {
+     return "--:--:--";
+   }
+   const date = new Date(inputSeconds * 1e3);
+@@ -171,7 +171,7 @@ function transcriptAsParagraphsWithTimestamps(results) {
+ }
+ __name(transcriptAsParagraphsWithTimestamps, "transcriptAsParagraphsWithTimestamps");
+ function convertTimeSrt(inputSeconds) {
+-  if (!inputSeconds) {
++  if (typeof inputSeconds !== "number" || !Number.isFinite(inputSeconds)) {
+     return "--:--:--";
+   }
+   const date = new Date(inputSeconds * 1e3);
+diff --git a/dist/providers/deepgram.js b/dist/providers/deepgram.js
+index a824bb5a5012676bf6163fb02f88cc6f31225342..89ee83c22172e3e3f2ec21c0a769e5be987042cf 100644
+--- a/dist/providers/deepgram.js
++++ b/dist/providers/deepgram.js
+@@ -96,7 +96,7 @@ function wordLevelSrtFromTranscriptResult(results) {
+ }
+ __name(wordLevelSrtFromTranscriptResult, "wordLevelSrtFromTranscriptResult");
+ function convertTime(inputSeconds) {
+-  if (!inputSeconds) {
++  if (typeof inputSeconds !== "number" || !Number.isFinite(inputSeconds)) {
+     return "--:--:--";
+   }
+   const date = new Date(inputSeconds * 1e3);
+@@ -143,7 +143,7 @@ function transcriptAsParagraphsWithTimestamps(results) {
+ }
+ __name(transcriptAsParagraphsWithTimestamps, "transcriptAsParagraphsWithTimestamps");
+ function convertTimeSrt(inputSeconds) {
+-  if (!inputSeconds) {
++  if (typeof inputSeconds !== "number" || !Number.isFinite(inputSeconds)) {
+     return "--:--:--";
+   }
+   const date = new Date(inputSeconds * 1e3);
+diff --git a/src/providers/deepgram.ts b/src/providers/deepgram.ts
+index c324905acaf9dba91951ca4f7a72f9f2b47498a0..908ecc869dd2855cb8a5e49b1a29126d34d18954 100644
+--- a/src/providers/deepgram.ts
++++ b/src/providers/deepgram.ts
+@@ -142,7 +142,8 @@ export function wordLevelSrtFromTranscriptResult(results: DeepgramResults) {
+ }
+ 
+ function convertTime(inputSeconds?: number) {
+-	if (!inputSeconds) {
++	// egghead patch: 0 is a real time (a first word at 0.0s), not missing.
++	if (typeof inputSeconds !== 'number' || !Number.isFinite(inputSeconds)) {
+ 		return '--:--:--'
+ 	}
+ 	const date = new Date(inputSeconds * 1000)
+@@ -210,7 +211,8 @@ export function transcriptAsParagraphsWithTimestamps(
+ }
+ 
+ function convertTimeSrt(inputSeconds?: number) {
+-	if (!inputSeconds) {
++	// egghead patch: 0 is a real time (a first word at 0.0s), not missing.
++	if (typeof inputSeconds !== 'number' || !Number.isFinite(inputSeconds)) {
+ 		return '--:--:--'
+ 	}
+ 	const date = new Date(inputSeconds * 1000)
