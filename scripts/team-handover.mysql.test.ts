@@ -509,4 +509,92 @@ await test("a handback reopens Rails access for today's roster, reports the drif
   assert.deepEqual(await liveImported(team), []);
 });
 
+await test("an identity collision is a value-free data error that writes nothing", async () => {
+  const { SubscriptionDataError, reportSubscriptionAlert } =
+    await import("../apps/web/src/subscriptions/alerts");
+  const FIXED_MESSAGES = new Set([
+    "The Stripe subscription already has a non-handover row",
+    "The row was adopted from another Rails source",
+    "The handover product has no single active merchant product",
+  ]);
+  const teamRows = async (team: Team) => ({
+    entitlements: await rows(
+      "SELECT id, deletedAt, updatedAt FROM egghead_Entitlement WHERE organizationId = ? ORDER BY id",
+      [team.organizationId],
+    ),
+    memberships: await rows(
+      "SELECT id, fields FROM egghead_OrganizationMembership WHERE organizationId = ? ORDER BY id",
+      [team.organizationId],
+    ),
+    subscriptions: await rows("SELECT id, status, fields FROM egghead_Subscription WHERE id = ?", [
+      handoverRowIds(team.stripeSubscriptionId, team.customerId).subscription,
+    ]),
+  });
+
+  // 1. CourseBuilder already sold this Stripe subscription: never adopted over.
+  const sold = await importedTeam({ members: ["owner", "a"] });
+  await pool.query(
+    "INSERT INTO egghead_MerchantSubscription (id, merchantAccountId, identifier, merchantCustomerId, merchantProductId) VALUES (?, 'it-account', ?, ?, ?)",
+    [`ms-sold-${RUN}`, sold.stripeSubscriptionId, `mc-sold-${RUN}`, `mp-${PRODUCT}`],
+  );
+  await pool.query(
+    "INSERT INTO egghead_Subscription (id, organizationId, productId, merchantSubscriptionId, status, fields) VALUES (?, NULL, ?, ?, 1, ?)",
+    [`sub-sold-${RUN}`, PRODUCT, `ms-sold-${RUN}`, JSON.stringify({ ownerId: sold.owner })],
+  );
+  // 2. Adopted from one Rails source, then the map names another.
+  const moved = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(moved)).status, "adopted");
+  await pool.query("UPDATE GrantSubscriptionMap SET sourceId = ? WHERE stripeSubscriptionId = ?", [
+    `${RUN_NUMBER}999`,
+    moved.stripeSubscriptionId,
+  ]);
+  // 3. The product the row would point at has no single active merchant product.
+  const unpriced = await importedTeam({ members: ["owner", "a"] });
+
+  const cases: Array<[string, Team, () => Promise<unknown>]> = [
+    ["a CourseBuilder-born row", sold, () => adopt(sold)],
+    ["another Rails source", moved, () => adopt(moved)],
+    [
+      "no merchant product",
+      unpriced,
+      () =>
+        handover.adoptHandedOver({
+          stripeSubscriptionId: unpriced.stripeSubscriptionId,
+          productId: `missing-${RUN}`,
+          railsHolders: 2,
+          billingInFlight: false,
+          snapshot: snapshot(unpriced),
+          ownership: { owner: "cb", stripeCustomerId: unpriced.customerId },
+        }),
+    ],
+  ];
+  await mapInOrder(cases, async ([name, team, run]) => {
+    const before = await teamRows(team);
+    const error = await run().then(
+      () => assert.fail(`${name}: adopted instead of colliding`),
+      (caught: unknown) => caught,
+    );
+    assert.ok(error instanceof SubscriptionDataError, name);
+    assert.equal(error.code, "handover-identity-collision", name);
+    // Fixed text only: no Stripe, Rails, organization or user value.
+    assert.ok(FIXED_MESSAGES.has(error.message), name);
+    assert.deepEqual(await teamRows(team), before, name);
+
+    const lines: string[] = [];
+    const original = console.error;
+    console.error = (line: string) => {
+      lines.push(line);
+    };
+    try {
+      reportSubscriptionAlert(error.code);
+    } finally {
+      console.error = original;
+    }
+    assert.deepEqual(lines, ["[egghead-subscriptions] alert=handover-identity-collision {}"], name);
+    for (const value of [team.stripeSubscriptionId, team.customerId, team.sourceId, team.owner])
+      assert.ok(!`${error.message} ${lines.join("")}`.includes(value), name);
+  });
+  await assertUntouched(unpriced);
+});
+
 await pool.end();
