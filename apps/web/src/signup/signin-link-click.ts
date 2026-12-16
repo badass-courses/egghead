@@ -1,5 +1,9 @@
 import type { NextRequest } from "next/server";
 import { withLoginOnlyRequestPhase } from "../coursebuilder/login-only-deferred-work";
+import {
+  LoginOnlyRequestInterrupted,
+  readLoginOnlyRequest,
+} from "../coursebuilder/login-only-request-body";
 import { admitLoginOnlyRequest } from "../coursebuilder/login-only-response-floor";
 import { GET as authGet } from "../server/auth";
 import { ConsumedSignupLink, mintLoginOnlyTokenForConsumedLink } from "../server/login-only-token";
@@ -53,8 +57,11 @@ export async function handleSignInLinkPost(request: NextRequest): Promise<Respon
       { status: 429, headers: { "Cache-Control": "no-store", "Retry-After": "1" } },
     );
   try {
+    // PR 172 H8: the slot is held, so read the body through the bounded
+    // login-only reader (5 s, 1 MiB) before any work. A stalled or oversized
+    // body ends the request and the finally frees the slot.
+    const form = await (await readLoginOnlyRequest(request)).formData();
     return await withLoginOnlyRequestPhase(async () => {
-      const form = await request.formData();
       const secret = parseSignInLinkSecret(form.get("t"));
       if (!secret) return verificationFailed(origin);
       const now = new Date();
@@ -75,7 +82,12 @@ export async function handleSignInLinkPost(request: NextRequest): Promise<Respon
       });
       return noStore(await authGet(inner));
     });
-  } catch {
+  } catch (error) {
+    if (error instanceof LoginOnlyRequestInterrupted)
+      return Response.json(
+        { error: "Sign-in unavailable" },
+        { status: error.status, headers: { "Cache-Control": "no-store" } },
+      );
     // Never log the cause: it can carry SQL, a token or an address.
     console.error(SIGNIN_LINK_FAILURE);
     return verificationFailed(origin);

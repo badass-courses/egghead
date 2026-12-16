@@ -158,10 +158,12 @@ export function SubscriptionOptions({
 
           {individual ? (
             <div className="grid gap-2 text-sm">
-              <p>
-                For existing free accounts. Sign in, watch Pro lessons and manage your plan here on
-                the new egghead site.
-              </p>
+              {nativeSignup ? null : (
+                <p>
+                  For existing free accounts. Sign in, watch Pro lessons and manage your plan here
+                  on the new egghead site.
+                </p>
+              )}
               {allowClassic ? (
                 <a className="underline" href={classicPricing(selectedOption.volume)}>
                   New account, previous subscription or team? Continue on egghead.io.

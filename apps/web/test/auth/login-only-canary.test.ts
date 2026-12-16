@@ -2463,6 +2463,50 @@ it("native signup link: the in-process callback URL and its address never reach 
   assertPrivateLogs();
   expect(inspect(logs, { depth: 8 })).not.toContain(encodeURIComponent(MEMBER));
 });
+it("PR 172 H8: a stalled sign-in link body times out, frees all 50 slots and burns nothing", async () => {
+  const linkRow = await seedSignInLink();
+  const { NextRequest } = await import("next/server");
+  const { handleSignInLinkPost } = await import("../../src/signup/signin-link-click");
+  const { admitLoginOnlyRequest } =
+    await import("../../src/coursebuilder/login-only-response-floor");
+  const { LOGIN_ONLY_BODY_TIMEOUT_MS } =
+    await import("../../src/coursebuilder/login-only-request-body");
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  const cancelled = vi.fn();
+  fixture.sql.length = 0;
+  const requests = Array.from({ length: 50 }, () =>
+    handleSignInLinkPost(
+      new NextRequest(`${BASE}/signin/link/continue`, {
+        method: "POST",
+        headers: { origin: BASE, "content-type": "application/x-www-form-urlencoded" },
+        body: new ReadableStream<Uint8Array>({ cancel: cancelled }),
+      }),
+    ),
+  );
+  // Every slot is held by a body that never arrives.
+  expect(admitLoginOnlyRequest()).toBeNull();
+  await vi.advanceTimersByTimeAsync(
+    Math.ceil(LOGIN_ONLY_BODY_TIMEOUT_MS / LOGIN_ONLY_RESPONSE_FLOOR_MS) *
+      LOGIN_ONLY_RESPONSE_FLOOR_MS,
+  );
+  const responses = await Promise.all(requests);
+  expect(responses.map((response) => response.status)).toEqual(
+    Array.from({ length: 50 }, () => 408),
+  );
+  expect(responses.every((response) => response.headers.get("cache-control") === "no-store")).toBe(
+    true,
+  );
+  expect(cancelled).toHaveBeenCalledTimes(50);
+  expect(fixture.sql).toEqual([]);
+  expect(fixture.tokens.has(linkRow)).toBe(true);
+  expect(fixture.sessions.size).toBe(0);
+  const released = Array.from({ length: 50 }, () => admitLoginOnlyRequest());
+  expect(released.every(Boolean)).toBe(true);
+  const waiting = Promise.all(released.map((finish) => (finish ? finish() : Promise.resolve())));
+  await vi.advanceTimersByTimeAsync(LOGIN_ONLY_RESPONSE_FLOOR_MS);
+  await waiting;
+});
+
 it("native signup link: a cross-site or non-canary click reads and burns nothing", async () => {
   const linkRow = await seedSignInLink();
   expect((await clickSignInLink({ origin: "https://evil.example.test" })).status).toBe(403);

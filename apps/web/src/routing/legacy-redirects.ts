@@ -113,7 +113,7 @@ export const LEGACY_REDIRECTS = [
   // Native signup's own pages (/signup/checkout, /signup/thanks) are CourseBuilder routes.
   {
     id: "signup-topic",
-    source: "/signup/:topic((?!(?:checkout|thanks)$)[^/]+)",
+    source: "/signup/:topic((?!(?:checkout|thanks)(?:/|$))[^/]+)",
     destination: "/login",
   },
   { id: "rails-users", source: "/users/:all*", destination: "/login" },
