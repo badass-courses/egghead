@@ -50,6 +50,16 @@ export function verifyTeamInviteToken(token: string): TeamInvitePayload | null {
   }
 }
 
+// Rails team invite links carry the account's `team_invite_id`, a bare UUID
+// (Postgres gen_random_uuid). CourseBuilder tokens are always
+// `<payload>.<signature>`, so the two shapes never overlap. CourseBuilder can't
+// accept a Rails invite: the seat lives in a Rails-owned team.
+const RAILS_TEAM_INVITE_TOKEN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isRailsTeamInviteToken(token: string) {
+  return RAILS_TEAM_INVITE_TOKEN.test(token);
+}
+
 export function teamInviteMatchesEmail(payload: TeamInvitePayload, email: string) {
   return payload.email === undefined || payload.email === email.trim().toLowerCase();
 }
