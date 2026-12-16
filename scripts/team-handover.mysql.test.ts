@@ -1,7 +1,11 @@
-// Native MySQL evidence for the team handover (team-seats S5): `adoptHandedOver`
-// switches a Rails team's access to CourseBuilder in one transaction, holds what
-// it must, survives a crash at every write, replays as a no-op, and
-// `releaseHandedOver` undoes it for a handback.
+// Native MySQL evidence for the team handover (team-seats S5, review r1):
+// `adoptHandedOver` switches a Rails team's access to CourseBuilder in one
+// transaction on the handover writer, holds what it must, survives a crash at
+// every write, replays as a no-op, touches no neighbour, and `releaseHandedOver`
+// restores exactly what it recorded.
+//
+// "Writes nothing" and "touches no neighbour" are proven by dumping every table
+// the handover can touch before and after, and diffing whole rows.
 //
 // Opt-in, run by `pnpm subscription:mysql-test` against a disposable local MySQL 8
 // database ending in `_test` (same guards as subscription-mysql.test.ts). Rows
@@ -40,10 +44,14 @@ const push = spawnSync(
 );
 if (push.status !== 0) throw new Error(`drizzle-kit push failed:\n${push.stdout}${push.stderr}`);
 
-const { getMembershipDatabase } = await import("../apps/web/src/subscriptions/database");
-const { createSubscriptionStore } = await import("../apps/web/src/subscriptions/store");
+const { getHandoverDatabase, getMembershipDatabase } =
+  await import("../apps/web/src/subscriptions/database");
+const { createSubscriptionStore, decodeLocked, lockRow, persist } =
+  await import("../apps/web/src/subscriptions/store");
 const { createHandoverStore, handoverRowIds } =
   await import("../apps/web/src/subscriptions/handover-store");
+const { SubscriptionDataError, reportSubscriptionAlert } =
+  await import("../apps/web/src/subscriptions/alerts");
 const { ACCESS_ENTITLEMENT_ROWS_SQL } = await import("../apps/web/src/access/evaluate");
 const { mapInOrder } = await import("../apps/web/src/subscriptions/grants/in-order");
 const lifecycle = await import("../apps/web/src/subscriptions/lifecycle");
@@ -52,19 +60,21 @@ type SubscriptionSnapshot = z.infer<typeof lifecycle.subscriptionSnapshotSchema>
 const NOW = Date.parse("2026-11-18T12:00:00.000Z");
 // Far enough ahead that the database's own clock (access SQL) still sees it live.
 const PERIOD_END = Math.floor(NOW / 1000) + 400 * 24 * 3600;
+const FRESH_PERIOD_END = PERIOD_END + 30 * 24 * 3600;
 const RUN = `h${Date.now().toString(36)}`;
 const RUN_NUMBER = String(Date.now()).slice(-9);
 const PRODUCT = `handover-pro-${RUN}`;
+const OTHER_PRODUCT = `handover-other-${RUN}`;
 const rowsSchema = z.array(z.record(z.string(), z.unknown()));
 
 const pool = localDocker.getEggheadMysqlPool();
-const database = getMembershipDatabase();
+const production = getMembershipDatabase();
 const store = createSubscriptionStore(
-  database,
+  production,
   () => NOW,
   async () => true,
 );
-const handover = createHandoverStore(database, () => NOW);
+const handover = createHandoverStore(getHandoverDatabase(), () => NOW);
 
 // The grant map is an operator-applied migration, not part of the Drizzle schema:
 // the same DDL as grants/migrations/0001-imported-grant-mirror.sql.
@@ -77,14 +87,16 @@ await pool.query(`CREATE TABLE IF NOT EXISTS GrantSubscriptionMap (
 await pool.query(
   "INSERT IGNORE INTO egghead_MerchantAccount (id, label, identifier, status) VALUES ('it-account', 'stripe', 'it-stripe', 1)",
 );
-await pool.query(
-  "INSERT IGNORE INTO egghead_Product (id,name,type,status,fields) VALUES (?, 'Synthetic team membership','membership',1,?)",
-  [PRODUCT, JSON.stringify({ slug: PRODUCT })],
-);
-await pool.query(
-  "INSERT IGNORE INTO egghead_MerchantProduct (id,merchantAccountId,productId,identifier,status) VALUES (?,'it-account',?,?,1)",
-  [`mp-${PRODUCT}`, PRODUCT, `prod_${RUN}`],
-);
+await mapInOrder([PRODUCT, OTHER_PRODUCT], async (product) => {
+  await pool.query(
+    "INSERT IGNORE INTO egghead_Product (id,name,type,status,fields) VALUES (?, 'Synthetic team membership','membership',1,?)",
+    [product, JSON.stringify({ slug: product })],
+  );
+  await pool.query(
+    "INSERT IGNORE INTO egghead_MerchantProduct (id,merchantAccountId,productId,identifier,status) VALUES (?,'it-account',?,?,1)",
+    [`mp-${product}`, product, `prod_${product}`],
+  );
+});
 
 async function rows(statement: string, values: unknown[] = []) {
   const [result] = await pool.query(statement, values);
@@ -95,6 +107,7 @@ type Team = {
   readonly n: number;
   readonly owner: string;
   readonly members: readonly string[];
+  readonly people: readonly string[];
   readonly sourceId: string;
   readonly organizationId: string;
   readonly stripeSubscriptionId: string;
@@ -105,6 +118,7 @@ let sequence = 0;
 /** A Rails team as the access-delta import projects it, plus its reviewed map row. */
 async function importedTeam(input: {
   members: string[];
+  /** Default: the first member. An owner outside `members` is not a Rails member. */
   owners?: string[];
   mapped?: boolean;
   /** Rails `account_users` with neither role (CourseBuilder role `user`): a membership, no grant. */
@@ -122,6 +136,7 @@ async function importedTeam(input: {
     n,
     owner,
     members,
+    people,
     sourceId,
     organizationId,
     stripeSubscriptionId: `sub_${RUN}x${n}`,
@@ -150,32 +165,39 @@ async function importedTeam(input: {
       ]),
     ],
   );
-  const expiresAt = new Date(PERIOD_END * 1000);
-  await pool.query(
-    "INSERT INTO egghead_Entitlement (id, entitlementType, userId, organizationId, organizationMembershipId, sourceType, sourceId, metadata, expiresAt) VALUES ?",
-    [
-      [
-        [`eh_ent_${RUN}_${n}_org`, null, null],
-        ...members.map((id) => [`eh_ent_${id}`, id, `eh_orgmem_${id}`]),
-      ].map(([id, userId, membershipId]) => [
-        id,
-        "egghead_all_access_subscription",
-        userId,
-        organizationId,
-        membershipId,
-        "rails_account_subscription",
-        sourceId,
-        JSON.stringify({ source: "enabled_account_subscription" }),
-        expiresAt,
-      ]),
-    ],
-  );
+  await importedGrants(team, [
+    [`eh_ent_${RUN}_${n}_org`, null, null],
+    ...members.map((id): [string, string, string] => [`eh_ent_${id}`, id, `eh_orgmem_${id}`]),
+  ]);
   if (input.mapped !== false)
     await pool.query(
       "INSERT INTO GrantSubscriptionMap (stripeSubscriptionId, sourceId) VALUES (?, ?)",
       [team.stripeSubscriptionId, sourceId],
     );
   return team;
+}
+
+/** Live imported grants for a team's source: [id, userId, membershipId]. */
+async function importedGrants(
+  team: Pick<Team, "organizationId" | "sourceId">,
+  grants: ReadonlyArray<readonly [string, string | null, string | null]>,
+) {
+  await pool.query(
+    "INSERT INTO egghead_Entitlement (id, entitlementType, userId, organizationId, organizationMembershipId, sourceType, sourceId, metadata, expiresAt) VALUES ?",
+    [
+      grants.map(([id, userId, membershipId]) => [
+        id,
+        "egghead_all_access_subscription",
+        userId,
+        team.organizationId,
+        membershipId,
+        "rails_account_subscription",
+        team.sourceId,
+        JSON.stringify({ source: "enabled_account_subscription" }),
+        new Date(PERIOD_END * 1000),
+      ]),
+    ],
+  );
 }
 
 function snapshot(team: Team, overrides: Partial<SubscriptionSnapshot> = {}): SubscriptionSnapshot {
@@ -202,39 +224,54 @@ const adopt = (
     holders?: number;
     snapshot?: Partial<SubscriptionSnapshot>;
     owner?: "cb" | "rails";
+    customerId?: string;
+    productId?: string;
     billingInFlight?: boolean;
+    scheduleActive?: boolean;
   } = {},
-) =>
-  handover.adoptHandedOver({
+) => {
+  const customerId = options.customerId ?? team.customerId;
+  return handover.adoptHandedOver({
     stripeSubscriptionId: team.stripeSubscriptionId,
-    productId: PRODUCT,
+    productId: options.productId ?? PRODUCT,
     railsHolders: options.holders ?? team.members.length,
     billingInFlight: options.billingInFlight ?? false,
-    snapshot: snapshot(team, options.snapshot),
-    ownership: { owner: options.owner ?? "cb", stripeCustomerId: team.customerId },
+    scheduleActive: options.scheduleActive ?? false,
+    snapshot: snapshot(team, { stripeCustomerId: customerId, ...options.snapshot }),
+    readOwnership: async () => ({ owner: options.owner ?? "cb", stripeCustomerId: customerId }),
   });
-const release = (team: Team, owner: "cb" | "rails" = "rails") =>
+};
+const release = (
+  team: Team,
+  options: { owner?: "cb" | "rails"; customerId?: string; periodEnd?: number | null } = {},
+) =>
   handover.releaseHandedOver({
     stripeSubscriptionId: team.stripeSubscriptionId,
-    ownership: { owner, stripeCustomerId: team.customerId },
+    currentPeriodEnd: options.periodEnd === undefined ? FRESH_PERIOD_END : options.periodEnd,
+    readOwnership: async () => ({
+      owner: options.owner ?? "rails",
+      stripeCustomerId: options.customerId ?? team.customerId,
+    }),
   });
 
 const sorted = (values: readonly string[]) => [...values].toSorted((a, b) => a.localeCompare(b));
+const userIds = (result: Array<Record<string, unknown>>) =>
+  sorted(result.map((row) => z.string().nullable().parse(row["userId"]) ?? "(organization)"));
 async function liveImported(team: Team) {
-  const result = await rows(
-    "SELECT userId FROM egghead_Entitlement WHERE sourceType = 'rails_account_subscription' AND sourceId = ? AND deletedAt IS NULL",
-    [team.sourceId],
-  );
-  return sorted(
-    result.map((row) => z.string().nullable().parse(row["userId"]) ?? "(organization)"),
+  return userIds(
+    await rows(
+      "SELECT userId FROM egghead_Entitlement WHERE sourceType = 'rails_account_subscription' AND sourceId = ? AND deletedAt IS NULL",
+      [team.sourceId],
+    ),
   );
 }
 async function courseBuilderGrants(team: Team) {
-  const result = await rows(
-    "SELECT userId FROM egghead_Entitlement WHERE sourceType = 'stripe_subscription' AND sourceId = ? AND deletedAt IS NULL",
-    [handoverRowIds(team.stripeSubscriptionId, team.customerId).subscription],
+  return userIds(
+    await rows(
+      "SELECT userId FROM egghead_Entitlement WHERE sourceType = 'stripe_subscription' AND sourceId = ? AND deletedAt IS NULL",
+      [handoverRowIds(team.stripeSubscriptionId, team.customerId).subscription],
+    ),
   );
-  return sorted(result.map((row) => z.string().parse(row["userId"])));
 }
 async function memberFlags(team: Team) {
   const result = await rows(
@@ -248,39 +285,68 @@ async function memberFlags(team: Team) {
     ]),
   );
 }
-async function adoptedRows(team: Team) {
-  const ids = handoverRowIds(team.stripeSubscriptionId, team.customerId);
-  const [subscriptions, merchants, customers] = await Promise.all([
-    rows("SELECT id FROM egghead_Subscription WHERE id = ?", [ids.subscription]),
-    rows("SELECT id FROM egghead_MerchantSubscription WHERE identifier = ?", [
-      team.stripeSubscriptionId,
-    ]),
-    rows("SELECT id FROM egghead_MerchantCustomer WHERE identifier = ?", [team.customerId]),
-  ]);
-  return subscriptions.length + merchants.length + customers.length;
-}
+/** A grant row without its write time, to compare two projections. */
+const columns = (result: Array<Record<string, unknown>>) =>
+  result.map(({ updatedAt: _updated, ...rest }) => rest);
 /** Production's content-access read: does this user hold a granting row? */
 async function hasAccess(userId: string) {
   const result = await rows(ACCESS_ENTITLEMENT_ROWS_SQL, [userId, userId, userId]);
   return result.some((row) => row["entitlementType"] === "egghead_all_access_subscription");
 }
-/** Nothing was switched: the team is exactly as the import left it. */
-async function assertUntouched(team: Team) {
-  assert.equal(await adoptedRows(team), 0);
-  assert.deepEqual(await liveImported(team), sorted(["(organization)", ...team.members]));
-  assert.deepEqual(await courseBuilderGrants(team), []);
-  assert.ok(
-    Object.entries(await memberFlags(team)).every(
-      ([userId, flag]) => flag === String(team.members.includes(userId)),
-    ),
-  );
+/** Every person's effective access, by user id. */
+async function accessOf(people: readonly string[]) {
+  const access = await Promise.all(people.map(hasAccess));
+  return Object.fromEntries(people.map((userId, index) => [userId, access[index]]));
 }
 
-await test("adoption switches access in one step and a replay changes nothing", async () => {
+// Whole-table dumps: every table the handover writer can touch.
+const DUMPED = [
+  ["egghead_Entitlement", "id"],
+  ["egghead_OrganizationMembership", "id"],
+  ["egghead_Subscription", "id"],
+  ["egghead_MerchantSubscription", "id"],
+  ["egghead_MerchantCustomer", "id"],
+  ["egghead_Organization", "id"],
+  ["GrantSubscriptionMap", "stripeSubscriptionId"],
+] as const;
+async function dump() {
+  const tables = await Promise.all(
+    DUMPED.map(async ([table, key]) => {
+      const result = await rows(`SELECT * FROM ${table} ORDER BY ${key}`);
+      return result.map((row): [string, string] => [
+        `${table}:${z.string().parse(row[key])}`,
+        JSON.stringify(row),
+      ]);
+    }),
+  );
+  return new Map(tables.flat());
+}
+/** The keys of rows added, removed or changed between two dumps. */
+function changed(before: Map<string, string>, after: Map<string, string>) {
+  const keys = new Set([...before.keys(), ...after.keys()]);
+  return sorted([...keys].filter((key) => before.get(key) !== after.get(key)));
+}
+/** Every changed row belongs to this team: its organization, its source or its handover rows. */
+async function assertOnlyTeamChanged(team: Team, keys: readonly string[]) {
+  const ids = handoverRowIds(team.stripeSubscriptionId, team.customerId);
+  const after = await dump();
+  for (const key of keys) {
+    const raw = after.get(key);
+    const row = raw === undefined ? {} : z.record(z.string(), z.unknown()).parse(JSON.parse(raw));
+    const ours =
+      row["organizationId"] === team.organizationId ||
+      row["sourceId"] === team.sourceId ||
+      row["sourceId"] === ids.subscription ||
+      row["identifier"] === team.stripeSubscriptionId ||
+      row["identifier"] === team.customerId;
+    assert.ok(ours, `changed a row outside the team: ${key}`);
+  }
+}
+
+await test("adoption switches access in one step, changes nobody's access, and a replay changes nothing", async () => {
   const team = await importedTeam({ members: ["owner", "a", "b"] });
-  const [owner, a, b] = team.members;
-  assert.ok(owner && a && b);
-  assert.equal(await hasAccess(a), true);
+  const before = await accessOf(team.people);
+  assert.ok(Object.values(before).every(Boolean));
   const adopted = await adopt(team);
   assert.deepEqual(adopted, {
     status: "adopted",
@@ -289,23 +355,25 @@ await test("adoption switches access in one step and a replay changes nothing", 
   assert.deepEqual(await courseBuilderGrants(team), sorted(team.members));
   assert.deepEqual(await liveImported(team), []);
   assert.deepEqual(Object.values(await memberFlags(team)), ["false", "false", "false"]);
-  assert.deepEqual(
-    await Promise.all(team.members.map(hasAccess)),
-    team.members.map(() => true),
-  );
+  assert.deepEqual(await accessOf(team.people), before);
 
-  const before = await rows(
-    "SELECT id, deletedAt, updatedAt FROM egghead_Entitlement WHERE organizationId = ? ORDER BY id",
-    [team.organizationId],
-  );
+  const settled = await dump();
   assert.equal((await adopt(team)).status, "already-adopted");
-  assert.deepEqual(
-    await rows(
-      "SELECT id, deletedAt, updatedAt FROM egghead_Entitlement WHERE organizationId = ? ORDER BY id",
-      [team.organizationId],
-    ),
-    before,
-  );
+  assert.deepEqual(changed(settled, await dump()), []);
+});
+
+await test("an owner who is not a Rails member is adopted seatless; nobody's access changes either way (R2 revised)", async () => {
+  const team = await importedTeam({ members: ["a", "b"], owners: ["owner"] });
+  const before = await accessOf(team.people);
+  assert.equal(before[team.owner], false);
+  const adopted = await adopt(team, { holders: 2 });
+  assert.equal(adopted.status, "adopted");
+  assert.deepEqual(await courseBuilderGrants(team), sorted(team.members));
+  assert.deepEqual(await accessOf(team.people), before);
+  // The owner's membership is not a member row: its flags are untouched.
+  assert.equal((await memberFlags(team))[team.owner], "false");
+  assert.equal((await release(team)).status, "released");
+  assert.deepEqual(await accessOf(team.people), before);
 });
 
 await test("memberships without the member role get no seat (Lockjaw: 129 rows for 95 holders)", async () => {
@@ -315,15 +383,26 @@ await test("memberships without the member role get no seat (Lockjaw: 129 rows f
   assert.equal((await adopt(team)).status, "adopted");
   assert.deepEqual(await courseBuilderGrants(team), sorted(team.members));
   assert.deepEqual(await Promise.all(bystanders.map(hasAccess)), [false, false]);
+  assert.deepEqual(
+    await memberFlags(team),
+    Object.fromEntries([
+      ...team.members.map((id) => [id, "false"]),
+      ...bystanders.map((id) => [id, "false"]),
+    ]),
+  );
 });
 
 await test("a member removed in CourseBuilder loses access, even with teammates' grants live", async () => {
   const team = await importedTeam({ members: ["owner", "a", "b"] });
-  const [owner, a] = team.members;
-  assert.ok(owner && a);
+  const [owner, a, b] = team.members;
+  assert.ok(owner && a && b);
   const adopted = await adopt(team);
   assert.equal(adopted.status, "adopted");
   if (adopted.status !== "adopted") return;
+  const bRow = await rows("SELECT * FROM egghead_Entitlement WHERE sourceId = ? AND userId = ?", [
+    adopted.subscriptionId,
+    b,
+  ]);
   const removed = await store.removeSeat({
     subscriptionId: adopted.subscriptionId,
     ownerId: owner,
@@ -334,34 +413,160 @@ await test("a member removed in CourseBuilder loses access, even with teammates'
   // grant `a` through the owner's and b's live grants on the organization.
   assert.equal(await hasAccess(a), false);
   assert.equal(await hasAccess(owner), true);
+  // Production's projection after the removal rewrote b's row with the same values.
+  const bAfter = await rows("SELECT * FROM egghead_Entitlement WHERE sourceId = ? AND userId = ?", [
+    adopted.subscriptionId,
+    b,
+  ]);
+  assert.deepEqual(columns(bAfter), columns(bRow));
 });
 
-await test("every hold writes nothing and names its reason", async () => {
+await test("the handover's projection is row for row what production persist writes", async () => {
+  const shapes: Array<[string, string[], number]> = [
+    ["owner only", ["owner"], 1],
+    ["owner and two members", ["owner", "a", "b"], 3],
+    ["the 12-member max case", ["owner", ...Array.from({ length: 11 }, (_, i) => `m${i}`)], 12],
+  ];
+  await mapInOrder(shapes, async ([name, members, seats]) => {
+    const team = await importedTeam({ members });
+    const adopted = await adopt(team, { snapshot: { seats } });
+    assert.equal(adopted.status, "adopted", name);
+    if (adopted.status !== "adopted") return;
+    const projection = async () =>
+      (
+        await rows(
+          "SELECT id, entitlementType, userId, organizationId, organizationMembershipId, sourceType, sourceId, metadata, expiresAt, deletedAt FROM egghead_Entitlement WHERE sourceType = 'stripe_subscription' AND sourceId = ? ORDER BY id",
+          [adopted.subscriptionId],
+        )
+      ).map((row) => JSON.stringify(row));
+    const handoverRows = await projection();
+    assert.equal(handoverRows.length, members.length, name);
+    // Production persist, from the stored state, on the production writer.
+    await production.transaction(async (transaction) => {
+      const locked = await lockRow(transaction, adopted.subscriptionId);
+      if (!locked) throw new Error("adopted row missing");
+      const stored = await decodeLocked(transaction, locked);
+      await persist(transaction, stored, stored.state, NOW);
+    });
+    assert.deepEqual(await projection(), handoverRows, name);
+  });
+});
+
+await test("adopting one team leaves every neighbour byte-for-byte unchanged, and so does its release", async () => {
+  const team = await importedTeam({ members: ["owner", "a", "b"] });
+  const neighbour = await importedTeam({ members: ["owner", "a"] });
+  const adoptedNeighbour = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(adoptedNeighbour)).status, "adopted");
+  // Another customer already known to CourseBuilder.
+  await pool.query(
+    "INSERT INTO egghead_MerchantCustomer (id, userId, merchantAccountId, identifier, status) VALUES (?, ?, 'it-account', ?, 1)",
+    [`mc-other-${RUN}`, neighbour.owner, `cus_other_${RUN}`],
+  );
+  const before = await dump();
+  assert.equal((await adopt(team)).status, "adopted");
+  const adoptedKeys = changed(before, await dump());
+  assert.ok(adoptedKeys.length > 0);
+  await assertOnlyTeamChanged(team, adoptedKeys);
+
+  const beforeRelease = await dump();
+  assert.equal((await release(team)).status, "released");
+  const releasedKeys = changed(beforeRelease, await dump());
+  assert.ok(releasedKeys.length > 0);
+  await assertOnlyTeamChanged(team, releasedKeys);
+});
+
+await test("every hold writes nothing at all and names its reason", async () => {
   const cases: Array<[string, () => Promise<unknown>, unknown]> = [];
+  const hold = (name: string, run: () => Promise<unknown>, ...holds: string[]) =>
+    cases.push([name, run, { status: "held", holds }]);
+
   const unmapped = await importedTeam({ members: ["owner", "a", "b"] });
-  cases.push([
-    "unmapped member",
-    () => adopt(unmapped, { holders: 4 }),
-    { status: "held", holds: ["roster_unmapped"] },
-  ]);
+  hold("Rails counts another member", () => adopt(unmapped, { holders: 4 }), "roster_unmapped");
   const crowded = await importedTeam({ members: ["owner", "a", "b"] });
-  cases.push([
-    "over capacity",
-    () => adopt(crowded, { snapshot: { seats: 2 } }),
-    { status: "held", holds: ["seats_over_capacity"] },
-  ]);
+  hold("over capacity", () => adopt(crowded, { snapshot: { seats: 2 } }), "seats_over_capacity");
   const twoOwners = await importedTeam({ members: ["owner", "a"], owners: ["owner", "a"] });
-  cases.push([
-    "two owners",
-    () => adopt(twoOwners),
-    { status: "held", holds: ["owner_not_unique"] },
-  ]);
+  hold("two owners", () => adopt(twoOwners), "owner_not_unique");
   const unpaid = await importedTeam({ members: ["owner", "a"] });
-  cases.push([
-    "unpaid",
-    () => adopt(unpaid, { snapshot: { status: "unpaid" } }),
-    { status: "held", holds: ["status_not_eligible"] },
+  hold("unpaid", () => adopt(unpaid, { snapshot: { status: "unpaid" } }), "status_not_eligible");
+  const lapsed = await importedTeam({ members: ["owner", "a"] });
+  hold(
+    "past due beyond paid-through",
+    () =>
+      adopt(lapsed, {
+        snapshot: { status: "past_due", currentPeriodEnd: Math.floor(NOW / 1000) - 60 },
+      }),
+    "not_paid_through",
+  );
+  const unreported = await importedTeam({ members: ["owner", "a"] });
+  hold(
+    "seats unreported",
+    () => adopt(unreported, { snapshot: { seatsReported: false } }),
+    "seats_unreported",
+  );
+  const inFlight = await importedTeam({ members: ["owner", "a"] });
+  hold("billing in flight", () => adopt(inFlight, { billingInFlight: true }), "billing_in_flight");
+  const scheduled = await importedTeam({ members: ["owner", "a"] });
+  hold("schedule attached", () => adopt(scheduled, { scheduleActive: true }), "schedule_active");
+
+  const mixed = await importedTeam({ members: ["owner", "a"] });
+  await pool.query("INSERT INTO egghead_Organization (id, name) VALUES (?, 'elsewhere')", [
+    `${mixed.organizationId}_x`,
   ]);
+  await importedGrants({ organizationId: `${mixed.organizationId}_x`, sourceId: mixed.sourceId }, [
+    [`eh_ent_${RUN}_mixed`, null, null],
+  ]);
+  hold(
+    "grants across organizations",
+    () => adopt(mixed),
+    "mixed_organizations",
+    "organization_grant_not_unique",
+  );
+  const duplicate = await importedTeam({ members: ["owner", "a"] });
+  const [, dupA] = duplicate.members;
+  assert.ok(dupA);
+  await importedGrants(duplicate, [[`eh_ent_${RUN}_dup`, dupA, `eh_orgmem_${dupA}`]]);
+  hold("a member with two grants", () => adopt(duplicate), "duplicate_member");
+  // Sol B1 / Opus B1: a grant for an unflagged bystander stands in for a flagged member.
+  const swapped = await importedTeam({ members: ["owner", "a"], bystanders: ["x"] });
+  const swappedX = `${RUN}-${swapped.n}-x`;
+  await importedGrants(swapped, [[`eh_ent_${swappedX}`, swappedX, `eh_orgmem_${swappedX}`]]);
+  await pool.query("UPDATE egghead_Entitlement SET deletedAt = NOW(3) WHERE id = ?", [
+    `eh_ent_${swapped.members[1] ?? ""}`,
+  ]);
+  hold("grant users and flag users differ", () => adopt(swapped), "roster_mismatch");
+  const shared = await importedTeam({ members: ["owner", "a"] });
+  await pool.query(
+    "INSERT INTO egghead_Entitlement (id, entitlementType, userId, organizationId, sourceType, sourceId, expiresAt) VALUES (?, 'egghead_all_access_subscription', NULL, ?, 'rails_account_subscription', '999999999', ?)",
+    [`eh_ent_${RUN}_shared`, shared.organizationId, new Date(PERIOD_END * 1000)],
+  );
+  hold("another source on the organization", () => adopt(shared), "organization_shared");
+  const crowdedReads = await importedTeam({ members: ["owner", "a"] });
+  await importedGrants(
+    crowdedReads,
+    Array.from({ length: 400 }, (_, i) => [`eh_ent_${RUN}_bulk_${i}`, null, null] as const),
+  );
+  hold(
+    "a locking read at its limit",
+    () => adopt(crowdedReads),
+    "organization_grant_not_unique",
+    "read_truncated",
+    // The bulk rows sort first, so the truncated read also misses the members.
+    "roster_mismatch",
+    "roster_unmapped",
+  );
+  const stale = await importedTeam({ members: ["owner", "a"] });
+  await pool.query("UPDATE egghead_Entitlement SET expiresAt = ? WHERE id = ?", [
+    new Date(NOW - 1000),
+    `eh_ent_${RUN}_${stale.n}_org`,
+  ]);
+  hold("a stale grant", () => adopt(stale), "stale_grant");
+  const taken = await importedTeam({ members: ["owner", "a"] });
+  await pool.query(
+    "INSERT INTO egghead_MerchantCustomer (id, userId, merchantAccountId, identifier, status) VALUES (?, ?, 'it-account', ?, 1)",
+    [`mc-taken-${RUN}`, `${RUN}-someone-else`, taken.customerId],
+  );
+  hold("customer owned by another user", () => adopt(taken), "customer_owner_conflict");
+
   const noMap = await importedTeam({ members: ["owner", "a"], mapped: false });
   cases.push(["no map row", () => adopt(noMap), { status: "not-mapped" }]);
   const railsOwned = await importedTeam({ members: ["owner", "a"] });
@@ -370,33 +575,15 @@ await test("every hold writes nothing and names its reason", async () => {
     () => adopt(railsOwned, { owner: "rails" }),
     { status: "not-owner" },
   ]);
-  const inFlight = await importedTeam({ members: ["owner", "a"] });
-  cases.push([
-    "billing in flight",
-    () => adopt(inFlight, { billingInFlight: true }),
-    { status: "held", holds: ["billing_in_flight"] },
-  ]);
-  const taken = await importedTeam({ members: ["owner", "a"] });
-  await pool.query(
-    "INSERT INTO egghead_MerchantCustomer (id, userId, merchantAccountId, identifier, status) VALUES (?, ?, 'it-account', ?, 1)",
-    [`mc-taken-${RUN}`, `${RUN}-someone-else`, taken.customerId],
-  );
-  cases.push([
-    "customer owned by another user",
-    () => adopt(taken),
-    { status: "held", holds: ["customer_owner_conflict"] },
-  ]);
+
   await mapInOrder(cases, async ([name, run, expected]) => {
+    const before = await dump();
     assert.deepEqual(await run(), expected, name);
+    assert.deepEqual(changed(before, await dump()), [], name);
   });
-  await mapInOrder(
-    [unmapped, crowded, twoOwners, unpaid, noMap, railsOwned, inFlight],
-    assertUntouched,
-  );
-  assert.deepEqual(await liveImported(taken), sorted(["(organization)", ...taken.members]));
 });
 
-await test("a crash at any write leaves the team exactly as Rails had it, and a retry adopts", async () => {
+await test("a crash at any adoption write leaves every row as it was, and a retry adopts", async () => {
   const steps: Array<[string, (team: Team, trigger: string) => string]> = [
     [
       "merchant customer",
@@ -419,11 +606,6 @@ await test("a crash at any write leaves the team exactly as Rails had it, and a 
         `CREATE TRIGGER ${trigger} BEFORE INSERT ON egghead_Entitlement FOR EACH ROW BEGIN IF NEW.organizationId = '${team.organizationId}' AND NEW.sourceType = 'stripe_subscription' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'crash'; END IF; END`,
     ],
     [
-      "state write",
-      (team, trigger) =>
-        `CREATE TRIGGER ${trigger} BEFORE UPDATE ON egghead_Subscription FOR EACH ROW BEGIN IF NEW.organizationId = '${team.organizationId}' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'crash'; END IF; END`,
-    ],
-    [
       "closing imported grants",
       (team, trigger) =>
         `CREATE TRIGGER ${trigger} BEFORE UPDATE ON egghead_Entitlement FOR EACH ROW BEGIN IF OLD.sourceId = '${team.sourceId}' AND OLD.sourceType = 'rails_account_subscription' AND NEW.deletedAt IS NOT NULL THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'crash'; END IF; END`,
@@ -439,22 +621,27 @@ await test("a crash at any write leaves the team exactly as Rails had it, and a 
     const team = await importedTeam({ members: ["owner", "a", "b"] });
     const trigger = `${RUN}_crash_${index}`;
     await pool.query(create(team, trigger));
+    const before = await dump();
     try {
       await assert.rejects(adopt(team), /crash/, name);
     } finally {
       // Removes only the trigger this run created above.
       await pool.query(`DROP TRIGGER ${trigger}`);
     }
-    await assertUntouched(team);
+    assert.deepEqual(changed(before, await dump()), [], name);
     assert.equal((await adopt(team)).status, "adopted", name);
     assert.deepEqual(await courseBuilderGrants(team), sorted(team.members), name);
   });
 });
 
-await test("a handback reopens Rails access for today's roster, reports the drift, and can hand over again", async () => {
+await test("a handback restores exactly what adoption recorded, drift included, and can hand over again", async () => {
   const team = await importedTeam({ members: ["owner", "a", "b"] });
   const [owner, a, b] = team.members;
   assert.ok(owner && a && b);
+  const railsState = {
+    flags: await memberFlags(team),
+    access: await accessOf(team.people),
+  };
   const adopted = await adopt(team);
   assert.equal(adopted.status, "adopted");
   if (adopted.status !== "adopted") return;
@@ -479,7 +666,11 @@ await test("a handback reopens Rails access for today's roster, reports the drif
     "assigned",
   );
 
-  assert.deepEqual(await release(team, "cb"), { status: "not-owner" });
+  assert.deepEqual(await release(team, { owner: "cb" }), { status: "not-owner" });
+  // R8: the ownership read must be about this subscription's customer.
+  assert.deepEqual(await release(team, { customerId: `cus_other_${RUN}` }), {
+    status: "not-owner",
+  });
   assert.deepEqual(await release(team), {
     status: "released",
     subscriptionId: adopted.subscriptionId,
@@ -487,50 +678,131 @@ await test("a handback reopens Rails access for today's roster, reports the drif
     removedInCourseBuilder: 1,
   });
   assert.deepEqual(await courseBuilderGrants(team), []);
-  assert.deepEqual(await liveImported(team), sorted(["(organization)", owner, a]));
-  assert.deepEqual(await memberFlags(team), {
-    [a]: "true",
-    [b]: "false",
-    [owner]: "true",
-    [newcomer]: "null",
-  });
-  assert.equal(await hasAccess(a), true);
-  assert.equal(await hasAccess(b), false);
-  // Support adds the newcomer in Rails by hand; CourseBuilder invents no Rails grant.
+  // Exactly the pre-adoption grants and flags, b included: Rails still lists them.
+  assert.deepEqual(await liveImported(team), sorted(["(organization)", owner, a, b]));
+  const flags = await memberFlags(team);
+  assert.deepEqual(Object.fromEntries(team.people.map((id) => [id, flags[id]])), railsState.flags);
+  assert.deepEqual(await accessOf(team.people), railsState.access);
+  // The newcomer was CourseBuilder's only; Support adds them in Rails by hand.
   assert.equal(await hasAccess(newcomer), false);
+  // R8: the reopened grants run to Stripe's fresh period end, not the stored one.
+  const expiries = await rows(
+    "SELECT DISTINCT DATE_FORMAT(expiresAt, '%Y-%m-%d %H:%i:%s') AS at FROM egghead_Entitlement WHERE sourceType = 'rails_account_subscription' AND sourceId = ?",
+    [team.sourceId],
+  );
+  // Drizzle stores DATETIME as UTC wall-clock text (production's session is UTC too).
+  assert.deepEqual(
+    expiries.map((row) => z.string().parse(row["at"])),
+    [new Date(FRESH_PERIOD_END * 1000).toISOString().slice(0, 19).replace("T", " ")],
+  );
+  const settled = await dump();
   assert.deepEqual(await release(team), { status: "already-released" });
+  assert.deepEqual(changed(settled, await dump()), []);
 
   // A second handover adopts the Rails roster as it now stands.
-  assert.deepEqual(await adopt(team, { holders: 2 }), {
+  assert.deepEqual(await adopt(team), {
     status: "adopted",
     subscriptionId: adopted.subscriptionId,
   });
-  assert.deepEqual(await courseBuilderGrants(team), sorted([owner, a]));
+  assert.deepEqual(await courseBuilderGrants(team), sorted([owner, a, b]));
   assert.deepEqual(await liveImported(team), []);
 });
 
+await test("a handback holds, writing nothing, without a fresh period end or when a recorded row moved", async () => {
+  const noPeriod = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(noPeriod)).status, "adopted");
+  const moved = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(moved)).status, "adopted");
+  await pool.query("INSERT INTO egghead_Organization (id, name) VALUES (?, 'elsewhere')", [
+    `${moved.organizationId}_y`,
+  ]);
+  await pool.query("UPDATE egghead_Entitlement SET organizationId = ? WHERE id = ?", [
+    `${moved.organizationId}_y`,
+    `eh_ent_${RUN}_${moved.n}_org`,
+  ]);
+  const cases: Array<[string, () => Promise<unknown>, unknown]> = [
+    [
+      "no period end",
+      () => release(noPeriod, { periodEnd: null }),
+      { status: "held", holds: ["period_end_unknown"] },
+    ],
+    [
+      "a recorded grant moved",
+      () => release(moved),
+      { status: "held", holds: ["restore_mismatch"] },
+    ],
+  ];
+  await mapInOrder(cases, async ([name, run, expected]) => {
+    const before = await dump();
+    assert.deepEqual(await run(), expected, name);
+    assert.deepEqual(changed(before, await dump()), [], name);
+  });
+});
+
+await test("a crash at any handback write leaves the adopted team as it was, and a retry releases", async () => {
+  const steps: Array<[string, (team: Team, subscriptionId: string, trigger: string) => string]> = [
+    [
+      "closing CourseBuilder grants",
+      (_team, subscriptionId, trigger) =>
+        `CREATE TRIGGER ${trigger} BEFORE UPDATE ON egghead_Entitlement FOR EACH ROW BEGIN IF OLD.sourceId = '${subscriptionId}' AND NEW.deletedAt IS NOT NULL THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'crash'; END IF; END`,
+    ],
+    [
+      "reopening imported grants",
+      (team, _id, trigger) =>
+        `CREATE TRIGGER ${trigger} BEFORE UPDATE ON egghead_Entitlement FOR EACH ROW BEGIN IF OLD.sourceId = '${team.sourceId}' AND NEW.deletedAt IS NULL THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'crash'; END IF; END`,
+    ],
+    [
+      "restoring member flags",
+      (team, _id, trigger) =>
+        `CREATE TRIGGER ${trigger} BEFORE UPDATE ON egghead_OrganizationMembership FOR EACH ROW BEGIN IF NEW.organizationId = '${team.organizationId}' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'crash'; END IF; END`,
+    ],
+    [
+      "recording the handback",
+      (_team, subscriptionId, trigger) =>
+        `CREATE TRIGGER ${trigger} BEFORE UPDATE ON egghead_Subscription FOR EACH ROW BEGIN IF OLD.id = '${subscriptionId}' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'crash'; END IF; END`,
+    ],
+  ];
+  await mapInOrder([...steps.entries()], async ([index, [name, create]]) => {
+    const team = await importedTeam({ members: ["owner", "a", "b"] });
+    const adopted = await adopt(team);
+    assert.equal(adopted.status, "adopted", name);
+    if (adopted.status !== "adopted") return;
+    const trigger = `${RUN}_release_crash_${index}`;
+    await pool.query(create(team, adopted.subscriptionId, trigger));
+    const before = await dump();
+    try {
+      await assert.rejects(release(team), /crash/, name);
+    } finally {
+      // Removes only the trigger this run created above.
+      await pool.query(`DROP TRIGGER ${trigger}`);
+    }
+    assert.deepEqual(changed(before, await dump()), [], name);
+    assert.equal((await release(team)).status, "released", name);
+    assert.deepEqual(await liveImported(team), sorted(["(organization)", ...team.members]), name);
+  });
+});
+
+await test("a re-adoption with another customer or product holds and writes nothing (R9)", async () => {
+  const team = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(team)).status, "adopted");
+  assert.equal((await release(team)).status, "released");
+  const cases: Array<[string, () => Promise<unknown>]> = [
+    ["another customer", () => adopt(team, { customerId: `cus_${RUN}_moved` })],
+    ["another product", () => adopt(team, { productId: OTHER_PRODUCT })],
+  ];
+  await mapInOrder(cases, async ([name, run]) => {
+    const before = await dump();
+    assert.deepEqual(await run(), { status: "held", holds: ["readoption_identity_changed"] }, name);
+    assert.deepEqual(changed(before, await dump()), [], name);
+  });
+});
+
 await test("an identity collision is a value-free data error that writes nothing", async () => {
-  const { SubscriptionDataError, reportSubscriptionAlert } =
-    await import("../apps/web/src/subscriptions/alerts");
   const FIXED_MESSAGES = new Set([
     "The Stripe subscription already has a non-handover row",
     "The row was adopted from another Rails source",
     "The handover product has no single active merchant product",
   ]);
-  const teamRows = async (team: Team) => ({
-    entitlements: await rows(
-      "SELECT id, deletedAt, updatedAt FROM egghead_Entitlement WHERE organizationId = ? ORDER BY id",
-      [team.organizationId],
-    ),
-    memberships: await rows(
-      "SELECT id, fields FROM egghead_OrganizationMembership WHERE organizationId = ? ORDER BY id",
-      [team.organizationId],
-    ),
-    subscriptions: await rows("SELECT id, status, fields FROM egghead_Subscription WHERE id = ?", [
-      handoverRowIds(team.stripeSubscriptionId, team.customerId).subscription,
-    ]),
-  });
-
   // 1. CourseBuilder already sold this Stripe subscription: never adopted over.
   const sold = await importedTeam({ members: ["owner", "a"] });
   await pool.query(
@@ -554,22 +826,10 @@ await test("an identity collision is a value-free data error that writes nothing
   const cases: Array<[string, Team, () => Promise<unknown>]> = [
     ["a CourseBuilder-born row", sold, () => adopt(sold)],
     ["another Rails source", moved, () => adopt(moved)],
-    [
-      "no merchant product",
-      unpriced,
-      () =>
-        handover.adoptHandedOver({
-          stripeSubscriptionId: unpriced.stripeSubscriptionId,
-          productId: `missing-${RUN}`,
-          railsHolders: 2,
-          billingInFlight: false,
-          snapshot: snapshot(unpriced),
-          ownership: { owner: "cb", stripeCustomerId: unpriced.customerId },
-        }),
-    ],
+    ["no merchant product", unpriced, () => adopt(unpriced, { productId: `missing-${RUN}` })],
   ];
   await mapInOrder(cases, async ([name, team, run]) => {
-    const before = await teamRows(team);
+    const before = await dump();
     const error = await run().then(
       () => assert.fail(`${name}: adopted instead of colliding`),
       (caught: unknown) => caught,
@@ -578,7 +838,7 @@ await test("an identity collision is a value-free data error that writes nothing
     assert.equal(error.code, "handover-identity-collision", name);
     // Fixed text only: no Stripe, Rails, organization or user value.
     assert.ok(FIXED_MESSAGES.has(error.message), name);
-    assert.deepEqual(await teamRows(team), before, name);
+    assert.deepEqual(changed(before, await dump()), [], name);
 
     const lines: string[] = [];
     const original = console.error;
@@ -594,7 +854,6 @@ await test("an identity collision is a value-free data error that writes nothing
     for (const value of [team.stripeSubscriptionId, team.customerId, team.sourceId, team.owner])
       assert.ok(!`${error.message} ${lines.join("")}`.includes(value), name);
   });
-  await assertUntouched(unpriced);
 });
 
 await pool.end();

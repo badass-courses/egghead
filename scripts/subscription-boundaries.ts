@@ -54,3 +54,33 @@ assert.equal(
 );
 assert.match(teamPage, /teamWritesAllowed\(\)/, "/team forms follow the membership gate");
 console.log("Subscription boundary checks passed.");
+
+// Team handover (S5 review r1 R6): its writer is reachable only through the
+// handover store, and its allowlist only through that writer.
+{
+  const { readdir } = await import("node:fs/promises");
+  const source = new URL("../apps/web/src/", import.meta.url);
+  const files = (await readdir(source, { recursive: true })).filter(
+    (file) => /\.tsx?$/.test(file) && !/\.test\.tsx?$/.test(file),
+  );
+  const users = async (pattern: RegExp) =>
+    (
+      await Promise.all(
+        files.map(async (file) =>
+          pattern.test(await readFile(new URL(file, source), "utf8")) ? [file] : [],
+        ),
+      )
+    )
+      .flat()
+      .toSorted((a, b) => a.localeCompare(b));
+  assert.deepEqual(
+    await users(/getHandoverDatabase\(/),
+    ["subscriptions/database.ts", "subscriptions/handover-store.ts"],
+    "Only the handover store may open the handover writer",
+  );
+  assert.deepEqual(
+    await users(/from "\.\/handover-statements"/),
+    ["subscriptions/database.ts"],
+    "Only the handover writer may load the handover allowlist",
+  );
+}

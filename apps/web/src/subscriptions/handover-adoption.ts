@@ -1,14 +1,23 @@
-// Team handover (team-seats S5): the pure half of `adoptHandedOver`. It turns a
-// Rails team that the access-delta import already projected into CourseBuilder
-// (an `eh_org` organization, organization memberships and live
-// `rails_account_subscription` grants) into CourseBuilder's own lifecycle state,
-// or names every reason it must stay on Rails. No I/O, no Stripe write.
+// Team handover (team-seats S5): the pure half of `adoptHandedOver` and
+// `releaseHandedOver`. It turns a Rails team that the access-delta import
+// already projected into CourseBuilder (an `eh_org` organization, organization
+// memberships and live `rails_account_subscription` grants) into CourseBuilder's
+// own lifecycle state, or names every reason it must stay on Rails. No I/O, no
+// Stripe write.
 //
 // Piston's S5 rulings (2026-12-16): the customer marker is the only Stripe write;
-// one store transaction switches access; an unmapped member is a hold with a desk
-// case, never a skip.
+// one store transaction switches access; any doubt is a named hold that writes
+// nothing, never a skip. Review r1 (R1-R4, R7, R8): the roster is checked by
+// identity, never by count alone; truncated or malformed reads hold; the
+// organization must carry no access but this team's; handback restores exactly
+// what adoption recorded.
 
-import { reconcileBilling, type SubscriptionSnapshot, type SubscriptionState } from "./lifecycle";
+import {
+  reconcileBilling,
+  subscriptionGrantsAccess,
+  type SubscriptionSnapshot,
+  type SubscriptionState,
+} from "./lifecycle";
 import { MAX_TEAM_SEATS } from "./team-contracts";
 
 export const IMPORTED_SUBSCRIPTION_SOURCE = "rails_account_subscription";
@@ -23,14 +32,17 @@ export type ImportedGrant = {
   readonly organizationId: string | null;
   readonly organizationMembershipId: string | null;
   readonly createdAt: Date;
+  readonly expiresAt: Date | null;
 };
 
-/** An organization membership in the team's organization, with the import's role flags. */
+/**
+ * An organization membership in the team's organization. `roles` is null when
+ * the row's fields don't decode; such a row is a hold, never dropped (R3).
+ */
 export type ImportedMembership = {
   readonly id: string;
-  readonly userId: string;
-  readonly hasAccountOwnerRole: boolean;
-  readonly hasAccountMemberRole: boolean;
+  readonly userId: string | null;
+  readonly roles: { readonly owner: boolean; readonly member: boolean } | null;
 };
 
 /** Every reason a team stays on Rails, by name. Value-free. */
@@ -38,19 +50,46 @@ export type HandoverHold =
   | "no_imported_grants"
   | "unexpected_grant"
   | "mixed_organizations"
-  | "owner_not_unique"
+  /** Not exactly one organization-level imported grant. */
+  | "organization_grant_not_unique"
   | "duplicate_member"
   | "malformed_member_grant"
-  /** The Stripe customer is already CourseBuilder's for a different user. */
-  | "customer_owner_conflict"
+  /** A membership with no user or undecodable role fields (R3). */
+  | "membership_malformed"
+  /** A user with two memberships in the organization: no single row to bind. */
+  | "duplicate_membership"
+  /** Member-grant users and member-flag users are not the same people (R1). */
+  | "roster_mismatch"
+  /** A member grant points at a membership other than that user's own (R1). */
+  | "membership_mismatch"
+  /** Rails counts a different number of members than the import projected. */
   | "roster_unmapped"
+  | "owner_not_unique"
+  /** A locking read hit its limit; rows past it would be missed (R3). */
+  | "read_truncated"
+  /** The organization carries a live grant outside this team's imported set (R7). */
+  | "organization_shared"
+  /** An imported grant with no expiry or one already past (R4). */
+  | "stale_grant"
+  /** Stripe did not report the seat quantity (R4). */
+  | "seats_unreported"
+  /** The quantity is outside what a CourseBuilder team can hold (R4). */
+  | "seats_out_of_range"
   | "seats_over_capacity"
   | "status_not_eligible"
+  /** Eligible status, but past the paid-through date: nobody would get access. */
+  | "not_paid_through"
   /**
    * The customer has an open, draft or pending invoice item, or an open dispute
    * (Piston, 2026-12-16): money is moving, so the team is not flipped mid-flight.
    */
-  | "billing_in_flight";
+  | "billing_in_flight"
+  /** A Stripe subscription schedule is attached (R4). */
+  | "schedule_active"
+  /** The Stripe customer is already CourseBuilder's for a different user. */
+  | "customer_owner_conflict"
+  /** A re-adoption whose customer or product differs from the stored rows (R9). */
+  | "readoption_identity_changed";
 
 export type HandoverPlan = {
   readonly organizationId: string;
@@ -58,66 +97,113 @@ export type HandoverPlan = {
   readonly state: SubscriptionState;
   /** Every live imported grant for the source; the adoption closes exactly these. */
   readonly closedGrantIds: readonly string[];
-  /** Memberships whose Rails member flag the adoption clears (see `clearMemberRole`). */
+  /** The member-flag memberships the adoption clears: exactly the roster's own rows. */
   readonly clearedMembershipIds: readonly string[];
+  /** Each roster member's own membership row, for the projection. */
+  readonly membershipFor: ReadonlyMap<string, string>;
 };
 
-const ELIGIBLE = new Set<SubscriptionSnapshot["status"]>(["active", "trialing", "past_due"]);
+// The statuses the paid-through rule can grant. Trialing never grants
+// (strictPaidThroughRule), so a trialing team would lose access: it holds.
+const ELIGIBLE = new Set<SubscriptionSnapshot["status"]>(["active", "past_due"]);
+const byName = (a: string, b: string) => a.localeCompare(b);
+const sameSet = (a: ReadonlySet<string>, b: ReadonlySet<string>) =>
+  a.size === b.size && [...a].every((value) => b.has(value));
 
 /**
- * Plan one adoption. `railsHolders` is Rails' count of `account_member` users on
- * the account (the runner's `SubscriptionFacts.seats.holders`). The import only
- * projects members it could map to a CourseBuilder user, so fewer live member
- * grants than holders means someone would lose access: `roster_unmapped`.
+ * Plan one adoption from the rows the store locked. `railsHolders` is Rails'
+ * count of `account_member` users on the account (the runner's facts).
+ * `now` is milliseconds.
  */
 export function planHandoverAdoption(input: {
   readonly grants: readonly ImportedGrant[];
   readonly memberships: readonly ImportedMembership[];
+  /** Every live grant on the organization, any source, for the R7 check. */
+  readonly organizationGrantIds: readonly string[];
+  /** Any locking read that returned its limit (R3). */
+  readonly truncated: boolean;
   readonly snapshot: SubscriptionSnapshot;
   readonly railsHolders: number;
   /** From the runner's Stripe read; see the `billing_in_flight` hold. */
   readonly billingInFlight: boolean;
+  /** From the runner's Stripe read; see the `schedule_active` hold. */
+  readonly scheduleActive: boolean;
+  readonly now: number;
 }):
   | { readonly status: "planned"; readonly plan: HandoverPlan }
   | { readonly status: "held"; readonly holds: readonly HandoverHold[] } {
   const holds = new Set<HandoverHold>();
   const { grants, memberships, snapshot } = input;
-  if (grants.length === 0) return { status: "held", holds: ["no_imported_grants"] };
+  if (grants.length === 0)
+    return {
+      status: "held",
+      holds: input.truncated ? ["no_imported_grants", "read_truncated"] : ["no_imported_grants"],
+    };
+  if (input.truncated) holds.add("read_truncated");
   if (grants.some((grant) => grant.entitlementType !== IMPORTED_ACCESS_TYPE))
     holds.add("unexpected_grant");
   const organizations = new Set(grants.map((grant) => grant.organizationId));
   const organizationId = grants[0]?.organizationId ?? null;
   if (organizations.size !== 1 || !organizationId) holds.add("mixed_organizations");
+  if (grants.filter((grant) => grant.userId === null).length !== 1)
+    holds.add("organization_grant_not_unique");
+  if (grants.some((grant) => grant.expiresAt === null || grant.expiresAt.getTime() <= input.now))
+    holds.add("stale_grant");
 
-  const memberGrants = grants.filter((grant) => grant.userId !== null);
+  // Memberships: every row decodes, and each user has exactly one.
+  const membershipFor = new Map<string, string>();
+  const flagged = new Set<string>();
+  const owners = new Set<string>();
+  for (const membership of memberships) {
+    if (!membership.userId || !membership.roles) {
+      holds.add("membership_malformed");
+      continue;
+    }
+    if (membershipFor.has(membership.userId)) holds.add("duplicate_membership");
+    membershipFor.set(membership.userId, membership.id);
+    if (membership.roles.member) flagged.add(membership.userId);
+    if (membership.roles.owner) owners.add(membership.userId);
+  }
+
+  // The roster, by identity (R1): member-grant users are exactly the member-flag
+  // users, and each grant is bound to that user's own membership row.
   const members = new Map<string, number>();
-  for (const grant of memberGrants) {
+  for (const grant of grants) {
     if (grant.userId === null) continue;
     if (members.has(grant.userId)) holds.add("duplicate_member");
     if (!grant.organizationMembershipId || grant.organizationId !== organizationId)
       holds.add("malformed_member_grant");
+    else if (membershipFor.get(grant.userId) !== grant.organizationMembershipId)
+      holds.add("membership_mismatch");
     const at = grant.createdAt.getTime();
     members.set(grant.userId, Math.min(members.get(grant.userId) ?? at, at));
   }
-  if (members.size !== input.railsHolders) holds.add("roster_unmapped");
-  if (members.size > snapshot.seats || members.size > MAX_TEAM_SEATS)
-    holds.add("seats_over_capacity");
+  const roster = new Set(members.keys());
+  if (!sameSet(roster, flagged)) holds.add("roster_mismatch");
+  if (roster.size !== input.railsHolders) holds.add("roster_unmapped");
+  // R2 (revised, Piston 2026-12-16): nobody's team access changes at adoption.
+  // An owner who is not a Rails member has no team access today, so they are
+  // adopted seatless (CourseBuilder owners need no seat); a member owner keeps
+  // their seat through the roster like everyone else.
+  const ownerId = owners.size === 1 ? [...owners][0] : undefined;
+  if (!ownerId) holds.add("owner_not_unique");
+
+  // R7: the organization carries no access but this team's imported grants.
+  const closed = new Set(grants.map((grant) => grant.id));
+  if (input.organizationGrantIds.some((id) => !closed.has(id))) holds.add("organization_shared");
+
+  if (snapshot.seatsReported !== true) holds.add("seats_unreported");
+  if (snapshot.seats < 1 || snapshot.seats > MAX_TEAM_SEATS) holds.add("seats_out_of_range");
+  if (roster.size > snapshot.seats) holds.add("seats_over_capacity");
   if (!ELIGIBLE.has(snapshot.status)) holds.add("status_not_eligible");
   if (input.billingInFlight) holds.add("billing_in_flight");
-
-  const owners = memberships.filter((membership) => membership.hasAccountOwnerRole);
-  const ownerIds = new Set(owners.map((membership) => membership.userId));
-  const ownerId = owners[0]?.userId;
-  if (ownerIds.size !== 1 || !ownerId) holds.add("owner_not_unique");
-
-  if (holds.size > 0 || !organizationId || !ownerId)
-    return { status: "held", holds: [...holds].toSorted((a, b) => a.localeCompare(b)) };
+  if (input.scheduleActive) holds.add("schedule_active");
 
   const assignments = [...members.entries()]
     .map(([userId, assignedAt]) => ({ userId, assignedAt }))
     .toSorted((a, b) => a.assignedAt - b.assignedAt || a.userId.localeCompare(b.userId));
   const initial: SubscriptionState = {
-    ownerId,
+    ownerId: ownerId ?? "",
     kind: "team",
     seats: snapshot.seats,
     status: snapshot.status,
@@ -126,6 +212,14 @@ export function planHandoverAdoption(input: {
     revision: null,
     reduction: null,
   };
+  // The same rule that projects grants: an eligible status past its paid-through
+  // date would close Rails' grants and give nobody access.
+  if (ELIGIBLE.has(snapshot.status) && !subscriptionGrantsAccess(initial, input.now))
+    holds.add("not_paid_through");
+
+  if (holds.size > 0 || !organizationId || !ownerId)
+    return { status: "held", holds: [...holds].toSorted(byName) };
+
   // The adoption read is the team's first CourseBuilder observation: it sets the
   // revision, so an older Stripe event that arrives later is stale.
   const state = reconcileBilling(initial, snapshot).state;
@@ -135,11 +229,13 @@ export function planHandoverAdoption(input: {
       organizationId,
       ownerId,
       state,
-      closedGrantIds: grants.map((grant) => grant.id).toSorted((a, b) => a.localeCompare(b)),
-      clearedMembershipIds: memberships
-        .filter((membership) => membership.hasAccountMemberRole)
-        .map((membership) => membership.id)
-        .toSorted((a, b) => a.localeCompare(b)),
+      closedGrantIds: [...closed].toSorted(byName),
+      clearedMembershipIds: [...roster]
+        .map((userId) => membershipFor.get(userId) ?? "")
+        .toSorted(byName),
+      membershipFor: new Map(
+        [...roster].map((userId) => [userId, membershipFor.get(userId) ?? ""]),
+      ),
     },
   };
 }
@@ -149,43 +245,86 @@ export type HandoverRecord = {
   readonly state: "adopted" | "released";
   readonly source: typeof IMPORTED_SUBSCRIPTION_SOURCE;
   readonly sourceId: string;
+  readonly organizationId: string;
   readonly adoptedAt: number;
   readonly releasedAt: number | null;
   readonly closedGrantIds: readonly string[];
   readonly clearedMembershipIds: readonly string[];
 };
 
+/** Why a handback stays put. Value-free. */
+export type ReleaseHold =
+  /** No fresh Stripe period end to restore Rails' grants to (R8). */
+  | "period_end_unknown"
+  /** A recorded grant or membership is gone, moved, or no longer as adoption left it (R8). */
+  | "restore_mismatch";
+
 /**
- * The inverse, for a handback: which closed imported grants and cleared member
- * flags come back. Only for people still on CourseBuilder's roster (the
- * organization grant always comes back). Roster changes made in CourseBuilder
- * after the adoption are reported for Support to copy into Rails by hand
- * (ADR-0001 open question 1); the inverse never invents a Rails grant.
+ * The inverse, for a handback (R8). It restores exactly what adoption recorded:
+ * every closed imported grant and every cleared member flag, whatever CourseBuilder
+ * changed since, with Stripe's fresh period end. Roster changes made in
+ * CourseBuilder are reported for Support to copy into Rails by hand (ADR-0001
+ * open question 1); the inverse never invents a Rails grant.
  */
 export function planHandoverRelease(input: {
   readonly record: HandoverRecord;
   readonly state: SubscriptionState;
-  readonly closedGrants: readonly { readonly id: string; readonly userId: string | null }[];
-  readonly clearedMemberships: readonly { readonly id: string; readonly userId: string }[];
-}) {
+  /** The recorded grants, locked by id. */
+  readonly grants: readonly {
+    readonly id: string;
+    readonly userId: string | null;
+    readonly sourceType: string;
+    readonly sourceId: string;
+    readonly organizationId: string | null;
+    readonly deletedAt: Date | null;
+  }[];
+  /** The recorded memberships, locked by id. */
+  readonly memberships: readonly { readonly id: string; readonly organizationId: string | null }[];
+  /** Stripe's current period end, read fresh by the runner (seconds). */
+  readonly currentPeriodEnd: number | null;
+}):
+  | {
+      readonly status: "planned";
+      readonly reopenGrantIds: readonly string[];
+      readonly restoreMembershipIds: readonly string[];
+      readonly expiresAt: Date;
+      readonly addedInCourseBuilder: number;
+      readonly removedInCourseBuilder: number;
+    }
+  | { readonly status: "held"; readonly holds: readonly ReleaseHold[] } {
+  const { record } = input;
+  const holds = new Set<ReleaseHold>();
+  if (input.currentPeriodEnd === null) holds.add("period_end_unknown");
+  const grantIds = new Set(input.grants.map((grant) => grant.id));
+  const membershipIds = new Set(input.memberships.map((membership) => membership.id));
+  if (
+    !sameSet(grantIds, new Set(record.closedGrantIds)) ||
+    input.grants.some(
+      (grant) =>
+        grant.sourceType !== record.source ||
+        grant.sourceId !== record.sourceId ||
+        grant.organizationId !== record.organizationId ||
+        grant.deletedAt === null,
+    ) ||
+    !sameSet(membershipIds, new Set(record.clearedMembershipIds)) ||
+    input.memberships.some((membership) => membership.organizationId !== record.organizationId)
+  )
+    holds.add("restore_mismatch");
+  if (holds.size > 0 || input.currentPeriodEnd === null)
+    return { status: "held", holds: [...holds].toSorted(byName) };
+
   const roster = new Set(input.state.assignments.map((assignment) => assignment.userId));
-  const reopenGrantIds = input.closedGrants
-    .filter((grant) => grant.userId === null || roster.has(grant.userId))
-    .map((grant) => grant.id)
-    .toSorted((a, b) => a.localeCompare(b));
-  const restoreMembershipIds = input.clearedMemberships
-    .filter((membership) => roster.has(membership.userId))
-    .map((membership) => membership.id)
-    .toSorted((a, b) => a.localeCompare(b));
   const imported = new Set(
-    input.closedGrants.flatMap((grant) => (grant.userId === null ? [] : [grant.userId])),
+    input.grants.flatMap((grant) => (grant.userId === null ? [] : [grant.userId])),
   );
   return {
-    reopenGrantIds,
-    restoreMembershipIds,
+    status: "planned",
+    reopenGrantIds: [...grantIds].toSorted(byName),
+    restoreMembershipIds: [...membershipIds].toSorted(byName),
+    expiresAt: new Date(input.currentPeriodEnd * 1000),
     /** Added in CourseBuilder after the adoption: no Rails grant to reopen. */
     addedInCourseBuilder: [...roster].filter((userId) => !imported.has(userId)).length,
-    /** Removed in CourseBuilder after the adoption: their Rails grant stays closed. */
+    /** Removed in CourseBuilder after the adoption: Rails' grant comes back anyway. */
     removedInCourseBuilder: [...imported].filter((userId) => !roster.has(userId)).length,
   };
 }
