@@ -19,8 +19,9 @@ import { isAsciiEmail } from "./stored-email";
 /** Every accepted start lands here, whatever its route. */
 export const SIGNUP_CHECK_EMAIL_PATH = "/pricing/check-email";
 
-export const SIGNUP_START_FAILURE = "[signup] Native signup start failed";
-export const SIGNUP_EMAIL_FAILURE = "[signup] Native signup email failed";
+// Every alarm line ends in `alert=<code>`, so one log monitor covers them all.
+export const SIGNUP_START_FAILURE = "[signup] Native signup start failed alert=signup-start-failed";
+export const SIGNUP_EMAIL_FAILURE = "[signup] Native signup email failed alert=signup-email-failed";
 
 const email = z.email().max(254);
 

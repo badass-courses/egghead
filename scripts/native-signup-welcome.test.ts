@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  SIGNUP_WELCOME_ERROR,
   SIGNUP_WELCOME_FAILURE,
   SIGNUP_WELCOME_SKIPPED,
   sendNativeSignupWelcome,
@@ -114,7 +115,8 @@ void test("a failure is value-free and thrown, so the durable step retries", asy
     assert.ok(typeof failed.result === "object" && "thrown" in failed.result);
     const thrown = failed.result.thrown;
     assert.ok(thrown instanceof Error);
-    assert.equal(thrown.message, SIGNUP_WELCOME_FAILURE);
+    assert.equal(thrown.message, SIGNUP_WELCOME_ERROR);
+    assert.equal(thrown.message.includes("alert="), false);
     assert.equal(thrown.cause, undefined);
   });
 });

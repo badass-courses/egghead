@@ -11,7 +11,9 @@ import type { OutboundEmail } from "../coursebuilder/email-delivery";
 
 /** Fixed lines: never an address, user id, token or cause. */
 export const SIGNUP_WELCOME_SKIPPED = "[signup] Native signup welcome skipped";
-export const SIGNUP_WELCOME_FAILURE = "[signup] Native signup welcome failed";
+/** Thrown to the worker, without the alert token: only the logged line alerts. */
+export const SIGNUP_WELCOME_ERROR = "[signup] Native signup welcome failed";
+export const SIGNUP_WELCOME_FAILURE = SIGNUP_WELCOME_ERROR + " alert=signup-welcome-failed";
 
 export type WelcomeOutcome = "sent" | "skipped";
 
@@ -71,7 +73,7 @@ export async function sendNativeSignupWelcome(
     return "sent";
   } catch {
     console.error(SIGNUP_WELCOME_FAILURE);
-    throw new Error(SIGNUP_WELCOME_FAILURE);
+    throw new Error(SIGNUP_WELCOME_ERROR);
   }
 }
 

@@ -20,7 +20,8 @@ import { runtimeSignupCheckoutDeps } from "../../../signup/native-signup-checkou
 import { SIGNUP_CHECK_EMAIL_PATH } from "../../../signup/native-signup-defer";
 import { isNativeSignupEnabled } from "../../../signup/signup-route";
 
-const SIGNUP_CHECKOUT_FAILURE = "[signup] Native signup checkout failed";
+const SIGNUP_CHECKOUT_FAILURE =
+  "[signup] Native signup checkout failed alert=signup-checkout-failed";
 
 /** The continue-to-checkout POST. The link token is the only identity; the
  * email stays on the server. Flag off or sales paused returns to pricing
