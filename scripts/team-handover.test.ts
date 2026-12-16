@@ -13,7 +13,11 @@ import {
   type ImportedMembership,
 } from "../apps/web/src/subscriptions/handover-adoption";
 import type { SubscriptionSnapshot } from "../apps/web/src/subscriptions/lifecycle";
-import { isTeamSubscription } from "../apps/web/src/subscriptions/team-contracts";
+import {
+  handoverState,
+  isHandedBack,
+  isTeamSubscription,
+} from "../apps/web/src/subscriptions/team-contracts";
 
 const NOW = 1_800_000_000_000;
 const PERIOD_END = NOW / 1000 + 30 * 24 * 3600;
@@ -373,12 +377,6 @@ await test("an owner-only team (canary 0's shape) plans one seat", () => {
     );
 });
 
-await test("a handed-back row stops being a CourseBuilder team; an adopted one still is", () => {
-  const fields = { ownerId: "owner", membershipKind: "team", seats: 3 };
-  assert.equal(isTeamSubscription({ ...fields, handover: { state: "adopted" } }), true);
-  assert.equal(isTeamSubscription({ ...fields, handover: { state: "released" } }), false);
-});
-
 const record: HandoverRecord = {
   state: "adopted",
   source: "rails_account_subscription",
@@ -409,7 +407,7 @@ const lockedGrants: ReleaseInput["grants"] = grants.map(({ id, userId }) => ({
   deletedAt: closed,
 }));
 const lockedMemberships: ReleaseInput["memberships"] = record.clearedMemberships.map(
-  ({ id, userId }) => ({ id, organizationId: ORG, userId }),
+  ({ id, userId }) => ({ id, organizationId: ORG, userId, fieldsType: "OBJECT" }),
 );
 const courseBuilderGrants: ReleaseInput["courseBuilderGrants"] = ["cb-a", "cb-newcomer"].map(
   (id) => ({ id, organizationId: ORG }),
@@ -436,6 +434,7 @@ const releaseInput: ReleaseInput = {
   grants: lockedGrants,
   memberships: lockedMemberships,
   courseBuilderGrants,
+  truncated: false,
   currentPeriodEnd: PERIOD_END + 3600,
 };
 
@@ -513,6 +512,28 @@ await test("a handback holds without a fresh period end or when a recorded row m
       ["roster_too_large"],
     ],
     [
+      // r3 B3: the CourseBuilder grant read filled its limit; a named hold, not a collision.
+      "the CourseBuilder grant read is truncated",
+      { truncated: true },
+      ["read_truncated"],
+    ],
+    [
+      // r3 B5: JSON_SET on a scalar, array or JSON null writes nothing; hold instead.
+      "a recorded membership's fields are a JSON scalar",
+      { memberships: changeFirst(lockedMemberships, { fieldsType: "INTEGER" }) },
+      ["membership_malformed"],
+    ],
+    [
+      "a recorded membership's fields are a JSON array",
+      { memberships: changeFirst(lockedMemberships, { fieldsType: "ARRAY" }) },
+      ["membership_malformed"],
+    ],
+    [
+      "a recorded membership's fields are JSON null",
+      { memberships: changeFirst(lockedMemberships, { fieldsType: "NULL" }) },
+      ["membership_malformed"],
+    ],
+    [
       "both",
       { currentPeriodEnd: null, memberships: [] },
       ["period_end_unknown", "restore_mismatch"],
@@ -524,4 +545,48 @@ await test("a handback holds without a fresh period end or when a recorded row m
       { status: "held", holds },
       name,
     );
+});
+
+await test("a SQL NULL membership is restorable: JSON_SET starts it from an empty object (r3 B5)", () => {
+  const planned = planHandoverRelease({
+    ...releaseInput,
+    memberships: changeFirst(lockedMemberships, { fieldsType: null }),
+  });
+  assert.equal(planned.status, "planned");
+});
+
+await test("only a full handover record counts; a partial one fails closed, no key is untouched (r3 B1)", () => {
+  const released = { handover: { ...record, state: "released", releasedAt: 2 } };
+  assert.equal(handoverState(released), "released");
+  assert.equal(isHandedBack(released), true);
+  assert.equal(handoverState({ handover: record }), "adopted");
+  assert.equal(isHandedBack({ handover: record }), false);
+  // A never-handed-over row with only a state: not a record. Refused, never read as released.
+  for (const partial of [
+    { handover: { state: "released" } },
+    { handover: { state: "adopted" } },
+    { handover: { ...record, closedGrants: "x" } },
+    { handover: null },
+    { handover: "released" },
+  ]) {
+    assert.equal(handoverState(partial), "malformed", JSON.stringify(partial));
+    assert.equal(isHandedBack(partial), true, JSON.stringify(partial));
+  }
+  // No handover key: a plain team row, unchanged.
+  const plain = { ownerId: "owner", seats: 5, membershipKind: "team" };
+  for (const fields of [plain, {}, null, undefined]) {
+    assert.equal(handoverState(fields), "none");
+    assert.equal(isHandedBack(fields), false);
+  }
+  assert.equal(isTeamSubscription(plain), true);
+  assert.equal(isTeamSubscription({ ...plain, handover: { state: "released" } }), false);
+});
+
+await test("a handed-back row stops being a CourseBuilder team; an adopted one still is", () => {
+  const fields = { ownerId: "owner", membershipKind: "team", seats: 3 };
+  assert.equal(isTeamSubscription({ ...fields, handover: record }), true);
+  assert.equal(
+    isTeamSubscription({ ...fields, handover: { ...record, state: "released", releasedAt: 2 } }),
+    false,
+  );
 });

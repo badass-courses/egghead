@@ -283,7 +283,14 @@ export type ReleaseHold =
    */
   | "restore_mismatch"
   /** More ids to write in one statement than the handover writer takes (r2 N1). */
-  | "roster_too_large";
+  | "roster_too_large"
+  /** CourseBuilder's grants for the subscription filled the locking read (r3 B3). */
+  | "read_truncated"
+  /**
+   * A recorded membership's fields are neither SQL NULL nor a JSON object, so
+   * the flag restore would silently write nothing (r3 B5).
+   */
+  | "membership_malformed";
 
 /**
  * The inverse, for a handback (R8). It restores exactly what adoption recorded:
@@ -309,12 +316,16 @@ export function planHandoverRelease(input: {
     readonly id: string;
     readonly organizationId: string | null;
     readonly userId: string | null;
+    /** `JSON_TYPE(fields)`: null for SQL NULL. */
+    readonly fieldsType: string | null;
   }[];
   /** CourseBuilder's live grants for this subscription, locked: closed by the handback. */
   readonly courseBuilderGrants: readonly {
     readonly id: string;
     readonly organizationId: string | null;
   }[];
+  /** The CourseBuilder grant read hit its limit: there may be more. */
+  readonly truncated: boolean;
   /** Stripe's current period end, read fresh by the runner (seconds). */
   readonly currentPeriodEnd: number | null;
 }):
@@ -362,6 +373,13 @@ export function planHandoverRelease(input: {
     input.courseBuilderGrants.length > HANDOVER_ID_LIST_LIMIT
   )
     holds.add("roster_too_large");
+  if (input.truncated) holds.add("read_truncated");
+  if (
+    input.memberships.some(
+      (membership) => membership.fieldsType !== null && membership.fieldsType !== "OBJECT",
+    )
+  )
+    holds.add("membership_malformed");
   if (holds.size > 0 || input.currentPeriodEnd === null)
     return { status: "held", holds: [...holds].toSorted(byName) };
 

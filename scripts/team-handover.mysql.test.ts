@@ -834,6 +834,7 @@ await test("an identity collision is a value-free data error that writes nothing
     "The row was adopted from another Rails source",
     "The handover product has no single active merchant product",
     "The adopted row belongs to another customer",
+    "The handover record does not decode",
   ]);
   // 1. CourseBuilder already sold this Stripe subscription: never adopted over.
   const sold = await importedTeam({ members: ["owner", "a"] });
@@ -857,18 +858,49 @@ await test("an identity collision is a value-free data error that writes nothing
   // 4. r2 F-c: already adopted, but the ownership read names another customer.
   const adoptedElsewhere = await importedTeam({ members: ["owner", "a"] });
   assert.equal((await adopt(adoptedElsewhere)).status, "adopted");
+  // 5. r3 F1: an adopted row whose handover record no longer decodes.
+  const corrupted = await importedTeam({ members: ["owner", "a"] });
+  const corruptedRow = await adopt(corrupted);
+  assert.equal(corruptedRow.status, "adopted");
+  if (corruptedRow.status !== "adopted") return;
+  await pool.query(
+    "UPDATE egghead_Subscription SET fields = JSON_SET(fields, '$.handover.closedGrants', 'x') WHERE id = ?",
+    [corruptedRow.subscriptionId],
+  );
 
-  const cases: Array<[string, Team, () => Promise<unknown>]> = [
-    ["a CourseBuilder-born row", sold, () => adopt(sold)],
-    ["another Rails source", moved, () => adopt(moved)],
-    ["no merchant product", unpriced, () => adopt(unpriced, { productId: `missing-${RUN}` })],
+  const cases: Array<[string, Team, () => Promise<unknown>, string]> = [
+    [
+      "a CourseBuilder-born row",
+      sold,
+      () => adopt(sold),
+      "The Stripe subscription already has a non-handover row",
+    ],
+    [
+      "another Rails source",
+      moved,
+      () => adopt(moved),
+      "The row was adopted from another Rails source",
+    ],
+    [
+      "no merchant product",
+      unpriced,
+      () => adopt(unpriced, { productId: `missing-${RUN}` }),
+      "The handover product has no single active merchant product",
+    ],
     [
       "adopted for another customer",
       adoptedElsewhere,
       () => adopt(adoptedElsewhere, { customerId: `cus_${RUN}_elsewhere` }),
+      "The adopted row belongs to another customer",
+    ],
+    [
+      "a handover record that does not decode",
+      corrupted,
+      () => adopt(corrupted),
+      "The handover record does not decode",
     ],
   ];
-  await mapInOrder(cases, async ([name, team, run]) => {
+  await mapInOrder(cases, async ([name, team, run, message]) => {
     const before = await dump();
     const error = await run().then(
       () => assert.fail(`${name}: adopted instead of colliding`),
@@ -878,6 +910,7 @@ await test("an identity collision is a value-free data error that writes nothing
     assert.equal(error.code, "handover-identity-collision", name);
     // Fixed text only: no Stripe, Rails, organization or user value.
     assert.ok(FIXED_MESSAGES.has(error.message), name);
+    assert.equal(error.message, message, name);
     assert.deepEqual(changed(before, await dump()), [], name);
 
     const lines: string[] = [];
@@ -1038,6 +1071,125 @@ await test("after a handback, a webhook or a seat command reprojects nothing, wh
     "not-found",
   );
   assert.deepEqual(changed(settled, await dump()), []);
+});
+
+await test("a re-adoption holds, writing nothing, when its closed CourseBuilder grant changed type (r3 B4)", async () => {
+  const team = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(team)).status, "adopted");
+  assert.equal((await release(team)).status, "released");
+  await pool.query(
+    "UPDATE egghead_Entitlement SET entitlementType = 'some_other_type' WHERE sourceType = 'stripe_subscription' AND sourceId = ? AND userId = ?",
+    [handoverRowIds(team.stripeSubscriptionId, team.customerId).subscription, team.owner],
+  );
+  const before = await dump();
+  assert.deepEqual(await adopt(team), {
+    status: "held",
+    holds: ["readoption_identity_changed"],
+  });
+  assert.deepEqual(changed(before, await dump()), []);
+});
+
+await test("a handback holds, writing nothing, when a recorded membership's fields are not an object (r3 B5)", async () => {
+  await mapInOrder(["CAST('5' AS JSON)", "JSON_ARRAY()", "CAST('null' AS JSON)"], async (value) => {
+    const team = await importedTeam({ members: ["owner", "a"] });
+    assert.equal((await adopt(team)).status, "adopted", value);
+    await pool.query(`UPDATE egghead_OrganizationMembership SET fields = ${value} WHERE id = ?`, [
+      `eh_orgmem_${team.members[1] ?? ""}`,
+    ]);
+    const before = await dump();
+    assert.deepEqual(
+      await release(team),
+      { status: "held", holds: ["membership_malformed"] },
+      value,
+    );
+    assert.deepEqual(changed(before, await dump()), [], value);
+  });
+});
+
+await test("after a handback, assigning a seat and inviting are refused before any Stripe read (r3 F3)", async () => {
+  const team = await importedTeam({ members: ["owner", "a"], bystanders: ["x"] });
+  const adopted = await adopt(team);
+  assert.equal(adopted.status, "adopted");
+  if (adopted.status !== "adopted") return;
+  assert.equal((await release(team)).status, "released");
+  let stripeReads = 0;
+  const watched = createSubscriptionStore(
+    production,
+    () => NOW,
+    async () => {
+      stripeReads++;
+      return true;
+    },
+  );
+  const settled = await dump();
+  const seat = {
+    subscriptionId: adopted.subscriptionId,
+    ownerId: team.owner,
+    userId: `${RUN}-${team.n}-x`,
+  };
+  assert.equal((await watched.assignSeat(seat)).status, "not-found");
+  assert.equal(
+    (await watched.removeSeat({ ...seat, userId: team.members[1] ?? "" })).status,
+    "not-found",
+  );
+  assert.equal(
+    (
+      await watched.prepareReduction({
+        subscriptionId: adopted.subscriptionId,
+        ownerId: team.owner,
+        seats: 2,
+        retainedUserIds: [],
+      })
+    ).status,
+    "not-found",
+  );
+  assert.equal(await watched.owns({ subscriptionId: adopted.subscriptionId }), false);
+  assert.equal(stripeReads, 0);
+  assert.equal(await hasAccess(seat.userId), false);
+  assert.deepEqual(changed(settled, await dump()), []);
+});
+
+await test("a handover key that doesn't decode refuses reconcile and commands, and alerts (r3 B1)", async () => {
+  const team = await importedTeam({ members: ["owner", "a"] });
+  const adopted = await adopt(team);
+  assert.equal(adopted.status, "adopted");
+  if (adopted.status !== "adopted") return;
+  await pool.query(
+    "UPDATE egghead_Subscription SET fields = JSON_SET(fields, '$.handover', JSON_OBJECT('state', 'released')) WHERE id = ?",
+    [adopted.subscriptionId],
+  );
+  const before = await dump();
+  const lines: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => {
+    lines.push(args.map(String).join(" "));
+  };
+  try {
+    assert.deepEqual(
+      await store.reconcile(snapshot(team, { seats: 5 }), {
+        owner: "cb",
+        stripeCustomerId: team.customerId,
+      }),
+      { status: "not-owner", subscriptionId: null },
+    );
+    assert.equal(
+      (
+        await store.removeSeat({
+          subscriptionId: adopted.subscriptionId,
+          ownerId: team.owner,
+          userId: team.members[1] ?? "",
+        })
+      ).status,
+      "not-found",
+    );
+  } finally {
+    console.error = original;
+  }
+  const alerts = lines.filter((line) => line.includes("alert=handover-record-malformed"));
+  assert.equal(alerts.length, 2);
+  // Value-free: the subscription id only, no record content.
+  assert.ok(alerts.every((line) => !line.includes(team.owner) && !line.includes(team.customerId)));
+  assert.deepEqual(changed(before, await dump()), []);
 });
 
 await pool.end();

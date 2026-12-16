@@ -73,7 +73,7 @@ import {
   type ReconcileOwnership,
   type Transaction,
 } from "./store";
-import { MAX_TEAM_SEATS } from "./team-contracts";
+import { handoverRecordSchema, MAX_TEAM_SEATS } from "./team-contracts";
 import { getHandoverDatabase } from "./database";
 import { assertMembershipWritesAllowed, assertTeamWritesAllowed } from "./write-policy";
 
@@ -102,16 +102,7 @@ const releaseSchema = z.object({
   /** Stripe's current period end, read fresh by the runner; never the stored one. */
   currentPeriodEnd: z.number().int().positive().nullable(),
 });
-const recordSchema = z.object({
-  state: z.enum(["adopted", "released"]),
-  source: z.literal(IMPORTED_SUBSCRIPTION_SOURCE),
-  sourceId: z.string().regex(/^[1-9]\d*$/),
-  organizationId: id,
-  adoptedAt: z.number().int().nonnegative(),
-  releasedAt: z.number().int().nonnegative().nullable(),
-  closedGrants: z.array(z.object({ id, userId: id.nullable() })).max(MAX_TEAM_SEATS * 4),
-  clearedMemberships: z.array(z.object({ id, userId: id })).max(MAX_TEAM_SEATS * 4),
-});
+const recordSchema = handoverRecordSchema;
 const fieldsSchema = z.record(z.string(), z.unknown());
 const mapRows = z.tuple([z.array(z.object({ sourceId: z.string() })), z.unknown()]);
 const roles = z
@@ -153,7 +144,15 @@ function assertSnapshot(snapshot: SubscriptionSnapshot, stripeSubscriptionId: st
     throw new SubscriptionDataError("stripe-id-mismatch", "The snapshot is another subscription");
 }
 
-/** The reviewed one-to-one map from Stripe subscription to Rails source, locked. */
+/**
+ * The reviewed one-to-one map from Stripe subscription to Rails source, locked.
+ *
+ * Lock-order contract (R5 r1): this is the first lock adoption and handback take,
+ * by primary key FOR UPDATE, before any marker write. The access-delta apply
+ * guard (`assertSourceNotAdopted` in access/rails-access-delta-store.ts)
+ * share-locks the same row by primary key and then follows it to the handover
+ * row, so the two serialize here. Do not move a marker write ahead of this lock.
+ */
 async function mappedSource(transaction: Transaction, stripeSubscriptionId: string) {
   const [rows] = mapRows.parse(
     await transaction.execute(
@@ -193,10 +192,11 @@ async function existingRow(transaction: Transaction, stripeSubscriptionId: strin
   const row = rows[0];
   if (rows.length !== 1 || !row) collision("The merchant subscription has no single row");
   const fields = fieldsSchema.safeParse(row.fields ?? {});
-  const record = fields.success ? recordSchema.safeParse(fields.data["handover"]) : null;
   // A CourseBuilder-born row for this Stripe subscription is never adopted over.
-  if (!fields.success || !record?.success)
+  if (!fields.success || fields.data["handover"] === undefined)
     collision("The Stripe subscription already has a non-handover row");
+  const record = recordSchema.safeParse(fields.data["handover"]);
+  if (!record.success) collision("The handover record does not decode");
   const [customer] = merchant.merchantCustomerId
     ? await transaction
         .select({ identifier: merchantCustomer.identifier, userId: merchantCustomer.userId })
@@ -265,6 +265,7 @@ function lockProjection(
       id: entitlements.id,
       userId: entitlements.userId,
       organizationId: entitlements.organizationId,
+      entitlementType: entitlements.entitlementType,
       sourceType: entitlements.sourceType,
       sourceId: entitlements.sourceId,
     })
@@ -475,6 +476,20 @@ export function createHandoverStore(database: Database, clock: () => number = Da
           });
           if (rows.some((row) => !row.organizationMembershipId))
             collision("A roster member has no locked membership");
+          // r3 B4: a re-adoption reopens only its own rows as it would write them:
+          // this subscription's source and the same entitlement type. Never reopen
+          // a row whose type changed while it was closed.
+          const expectedType = new Map(rows.map((row) => [row.id, row.entitlementType]));
+          if (
+            existing &&
+            projectionLocked.some(
+              (row) =>
+                row.sourceType !== STRIPE_SUBSCRIPTION_SOURCE ||
+                row.sourceId !== subscriptionId ||
+                (expectedType.has(row.id) && row.entitlementType !== expectedType.get(row.id)),
+            )
+          )
+            return { status: "held", holds: ["readoption_identity_changed"] };
           // A row with a projection id belongs to this subscription and user, or
           // it is someone else's data under a colliding id.
           const projected = new Map(rows.map((row) => [row.id, row.userId]));
@@ -624,6 +639,8 @@ export function createHandoverStore(database: Database, clock: () => number = Da
                   id: organizationMemberships.id,
                   organizationId: organizationMemberships.organizationId,
                   userId: organizationMemberships.userId,
+                  // r3 B5: SQL NULL, or a JSON object JSON_SET can add a key to.
+                  fieldsType: sql<string | null>`JSON_TYPE(${organizationMemberships.fields})`,
                 })
                 .from(organizationMemberships)
                 .where(inArray(organizationMemberships.id, membershipIds))
@@ -644,8 +661,6 @@ export function createHandoverStore(database: Database, clock: () => number = Da
             .orderBy(entitlements.id)
             .limit(READ_LIMIT)
             .for("update");
-          if (courseBuilderGrants.length >= READ_LIMIT)
-            collision("Too many live grants to release");
           // Every lock is held before the clock is read (r2 N6).
           const now = clock();
           const release = planHandoverRelease({
@@ -654,6 +669,8 @@ export function createHandoverStore(database: Database, clock: () => number = Da
             grants,
             memberships,
             courseBuilderGrants,
+            // r3 B3: at the read limit there may be more; a named hold, not a collision.
+            truncated: courseBuilderGrants.length >= READ_LIMIT,
             currentPeriodEnd: parsed.currentPeriodEnd,
           });
           if (release.status === "held") return release;

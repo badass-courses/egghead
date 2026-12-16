@@ -39,7 +39,11 @@ import {
 } from "./lifecycle";
 import type { Owner } from "./ownership/marker";
 import { courseBuilderOwnsSubscription, type CommandOwnership } from "./ownership-seam";
-import { isHandedBack, MAX_TEAM_SEATS, subscriptionCheckoutQuantitySchema } from "./team-contracts";
+import {
+  handoverState,
+  MAX_TEAM_SEATS,
+  subscriptionCheckoutQuantitySchema,
+} from "./team-contracts";
 
 export type Database = ReturnType<typeof getMembershipDatabase>;
 export type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
@@ -115,11 +119,24 @@ function dataError(code: SubscriptionDataError["code"], message: string): never 
 }
 
 /** The subscription's Stripe identity, read without a transaction or lock. */
+/**
+ * A row CourseBuilder must not act on for a handover (S5 r2 F-a, r3 B1): handed
+ * back to Rails, or carrying a `handover` key that does not decode. The second
+ * is never expected, so it alerts (value-free) as well as refusing.
+ */
+function refusedForHandover(fields: unknown, subscriptionId: string) {
+  const state = handoverState(fields);
+  if (state === "malformed")
+    reportSubscriptionAlert("handover-record-malformed", { subscriptionId });
+  return state === "released" || state === "malformed";
+}
+
 async function readIdentity(database: Database, subscriptionId: string) {
   const [identity] = await database
     .select({
       stripeSubscriptionId: merchantSubscription.identifier,
       stripeCustomerId: merchantCustomer.identifier,
+      fields: subscription.fields,
     })
     .from(subscription)
     .innerJoin(
@@ -136,6 +153,7 @@ async function readIdentity(database: Database, subscriptionId: string) {
     ? {
         stripeSubscriptionId: identity.stripeSubscriptionId,
         stripeCustomerId: identity.stripeCustomerId ?? null,
+        fields: identity.fields,
       }
     : null;
 }
@@ -401,9 +419,14 @@ export function createSubscriptionStore(
    */
   async function owned(subscriptionId: string) {
     const identity = await readIdentity(database, subscriptionId);
-    if (!identity) return null;
+    // r3 F3: a handed-back row is refused before the Stripe marker read, so
+    // `owns` (invites) refuses it too; commands re-check under the row lock.
+    if (!identity || refusedForHandover(identity.fields, subscriptionId)) return null;
     try {
-      return (await commandOwnership({ ...identity, now: clock() })) ? identity : null;
+      const { stripeSubscriptionId, stripeCustomerId } = identity;
+      return (await commandOwnership({ stripeSubscriptionId, stripeCustomerId, now: clock() }))
+        ? identity
+        : null;
     } catch (error) {
       // A Stripe outage must not turn /team into a 500: the subscription reads as
       // unavailable, and the failure is an alert. Never act without the marker.
@@ -436,7 +459,7 @@ export function createSubscriptionStore(
             locked.merchant?.identifier !== identity.stripeSubscriptionId ||
             (locked.merchant.customerIdentifier ?? null) !== identity.stripeCustomerId ||
             // r2 F-a: a team handed back to Rails takes no seat command.
-            isHandedBack(locked.row.fields)
+            refusedForHandover(locked.row.fields, subscriptionId)
           )
             return { status: "not-found" } as const;
           const stored = await decodeLocked(transaction, locked);
@@ -487,7 +510,7 @@ export function createSubscriptionStore(
           // Only a missing local row can still appear on retry (checkout writes it).
           if (!local || !locked) return { status: "not-ready" } as const;
           // r2 F-a: a team handed back to Rails is Rails' again, even if the marker drifted.
-          if (isHandedBack(locked.row.fields))
+          if (refusedForHandover(locked.row.fields, local.id))
             return { status: "not-owner", subscriptionId: null } as const;
           // The decision was made for one Stripe customer; the locked row must still
           // belong to it. A row re-keyed to another customer is data, not a race.

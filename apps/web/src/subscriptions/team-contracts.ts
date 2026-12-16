@@ -17,16 +17,48 @@ export const teamSubscriptionFieldsSchema = z.object({
 
 export type TeamSubscriptionFields = z.infer<typeof teamSubscriptionFieldsSchema>;
 
-/** A Rails team handed back to Rails (team-seats S5): Rails runs it again. */
-const releasedHandover = z.object({ handover: z.object({ state: z.literal("released") }) });
+const recordId = z.string().min(1).max(191);
 
 /**
- * A row handed back to Rails (S5 review r2 F-a). Reconcile and every seat
- * command treat it as not CourseBuilder's under the row lock, whatever the
- * Stripe marker says; only a new adoption (`adoptHandedOver`) takes it back.
+ * The handover record adoption writes into `fields.handover` (team-seats S5).
+ * The one schema the handover store and the subscription store both read.
+ */
+export const handoverRecordSchema = z.object({
+  state: z.enum(["adopted", "released"]),
+  source: z.literal("rails_account_subscription"),
+  sourceId: z.string().regex(/^[1-9]\d*$/),
+  organizationId: recordId,
+  adoptedAt: z.number().int().nonnegative(),
+  releasedAt: z.number().int().nonnegative().nullable(),
+  closedGrants: z
+    .array(z.object({ id: recordId, userId: recordId.nullable() }))
+    .max(MAX_TEAM_SEATS * 4),
+  clearedMemberships: z.array(z.object({ id: recordId, userId: recordId })).max(MAX_TEAM_SEATS * 4),
+});
+
+const withHandover = z.object({ handover: z.unknown() });
+
+/**
+ * Where a row stands with a handover: no `handover` key (`none`), a record
+ * that decodes (`adopted` or `released`), or a `handover` key that does not
+ * decode as a full record (`malformed`, S5 review r3 B1).
+ */
+export function handoverState(fields: unknown): "none" | "adopted" | "released" | "malformed" {
+  const outer = withHandover.safeParse(fields);
+  if (!outer.success || outer.data.handover === undefined) return "none";
+  const record = handoverRecordSchema.safeParse(outer.data.handover);
+  return record.success ? record.data.state : "malformed";
+}
+
+/**
+ * A row handed back to Rails (S5 review r2 F-a), or one whose handover record
+ * does not decode (r3 B1: fail closed). Reconcile and every seat command treat
+ * it as not CourseBuilder's under the row lock, whatever the Stripe marker
+ * says; only a new adoption (`adoptHandedOver`) takes a released row back.
  */
 export function isHandedBack(fields: unknown) {
-  return releasedHandover.safeParse(fields).success;
+  const state = handoverState(fields);
+  return state === "released" || state === "malformed";
 }
 
 export function isTeamSubscription(fields: unknown) {
