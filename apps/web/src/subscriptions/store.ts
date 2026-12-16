@@ -19,6 +19,7 @@ import {
 } from "./access";
 import {
   reportSubscriptionAlert,
+  reportSubscriptionReceipt,
   reportSubscriptionSkip,
   safeErrorSummary,
   SubscriptionDataError,
@@ -26,6 +27,7 @@ import {
 import { adoptLegacySubscriptionState, LEGACY_GRANT_READ_LIMIT } from "./legacy-adoption";
 import {
   assignSubscriptionSeat,
+  capacityChange,
   prepareSubscriptionReduction,
   reconcileBilling,
   removeSubscriptionSeat,
@@ -219,13 +221,25 @@ export async function decodeLocked(
 }
 
 export type StoredSubscription = Awaited<ReturnType<typeof decodeLocked>>;
+type CapacityChange = ReturnType<typeof capacityChange>;
+
+/**
+ * Tell the desk once when a team goes over its paid seats, and once when it is
+ * back within them, so a later cut alerts again. Called after commit only: a
+ * rolled-back lock retry announces nothing. Value-free: the local id only.
+ */
+function announceCapacity(subscriptionId: string, change: CapacityChange) {
+  if (change === "entered") reportSubscriptionAlert("team-over-capacity", { subscriptionId });
+  else if (change === "cleared")
+    reportSubscriptionReceipt("team-over-capacity-cleared", { subscriptionId });
+}
 
 export async function persist(
   transaction: Transaction,
   stored: StoredSubscription,
   state: SubscriptionState,
   now: number,
-) {
+): Promise<CapacityChange> {
   const date = new Date(now);
   // One boundary field for Rails projection and Stripe lifecycle, including
   // suspended/canceled rows. deletedAt denies access when there are no beneficiaries.
@@ -371,6 +385,7 @@ export async function persist(
       },
     })
     .where(eq(subscription.id, subscriptionId));
+  return capacityChange(stored.state, state);
 }
 
 export function createSubscriptionStore(
@@ -403,13 +418,18 @@ export function createSubscriptionStore(
 
   async function command<T>(
     subscriptionId: string,
-    run: (transaction: Transaction, stored: StoredSubscription) => Promise<T>,
+    run: (
+      stored: StoredSubscription,
+      save: (state: SubscriptionState, now: number) => Promise<void>,
+    ) => Promise<T>,
   ) {
     const identity = await owned(subscriptionId);
     if (!identity) return { status: "not-found" } as const;
     try {
-      return await retryLockConflicts(() =>
-        database.transaction(async (transaction) => {
+      let change: CapacityChange = null;
+      const result = await retryLockConflicts(() => {
+        change = null;
+        return database.transaction(async (transaction) => {
           const locked = await lockRow(transaction, subscriptionId);
           if (
             !locked ||
@@ -417,9 +437,14 @@ export function createSubscriptionStore(
             (locked.merchant.customerIdentifier ?? null) !== identity.stripeCustomerId
           )
             return { status: "not-found" } as const;
-          return run(transaction, await decodeLocked(transaction, locked));
-        }),
-      );
+          const stored = await decodeLocked(transaction, locked);
+          return run(stored, async (state, now) => {
+            change = await persist(transaction, stored, state, now);
+          });
+        });
+      });
+      announceCapacity(subscriptionId, change);
+      return result;
     } catch (error) {
       if (!(error instanceof SubscriptionDataError)) throw error;
       reportSubscriptionSkip(error.code, { subscriptionId });
@@ -452,8 +477,10 @@ export function createSubscriptionStore(
           reconciledSubscriptionId: matches[0]?.id,
         });
       const local = matches[0];
-      return retryLockConflicts(() =>
-        database.transaction(async (transaction) => {
+      let change: CapacityChange = null;
+      const reconciled = await retryLockConflicts(() => {
+        change = null;
+        return database.transaction(async (transaction) => {
           const locked = local ? await lockRow(transaction, local.id) : null;
           // Only a missing local row can still appear on retry (checkout writes it).
           if (!local || !locked) return { status: "not-ready" } as const;
@@ -483,14 +510,16 @@ export function createSubscriptionStore(
             );
           const result = reconcileBilling(stored.state, snapshot);
           if (result.status === "applied")
-            await persist(transaction, stored, result.state, clock());
+            change = await persist(transaction, stored, result.state, clock());
           return {
             status: result.status,
             subscriptionId: local.id,
             assignedSeats: result.state.assignments.length,
           };
-        }),
-      );
+        });
+      });
+      if (local) announceCapacity(local.id, change);
+      return reconciled;
     },
     /** Whether CourseBuilder may act on this subscription now (for actions without writes). */
     async owns(input: { subscriptionId: string }) {
@@ -500,30 +529,30 @@ export function createSubscriptionStore(
     async assignSeat(input: z.infer<typeof commandSchema>) {
       assertTeamWritesAllowed();
       const parsed = commandSchema.parse(input);
-      return command(parsed.subscriptionId, async (transaction, stored) => {
+      return command(parsed.subscriptionId, async (stored, save) => {
         const now = clock();
         // Under the lock, the row's own status must grant access too: lifecycle
         // state and the status column can disagree when another writer moved one.
         if (!stripeSubscriptionGrantsAccess(stored.row.status))
           return { status: "not-found" } as const;
         const result = assignSubscriptionSeat(stored.state, parsed.ownerId, parsed.userId, now);
-        if (result.status === "assigned") await persist(transaction, stored, result.state, now);
+        if (result.status === "assigned") await save(result.state, now);
         return { status: result.status };
       });
     },
     async removeSeat(input: z.infer<typeof commandSchema>) {
       assertTeamWritesAllowed();
       const parsed = commandSchema.parse(input);
-      return command(parsed.subscriptionId, async (transaction, stored) => {
+      return command(parsed.subscriptionId, async (stored, save) => {
         const result = removeSubscriptionSeat(stored.state, parsed.ownerId, parsed.userId);
-        if (result.status === "removed") await persist(transaction, stored, result.state, clock());
+        if (result.status === "removed") await save(result.state, clock());
         return { status: result.status };
       });
     },
     async prepareReduction(input: z.infer<typeof reductionSchema>) {
       assertTeamWritesAllowed();
       const parsed = reductionSchema.parse(input);
-      return command(parsed.subscriptionId, async (transaction, stored) => {
+      return command(parsed.subscriptionId, async (stored, save) => {
         const now = clock();
         const result = prepareSubscriptionReduction(
           stored.state,
@@ -532,7 +561,7 @@ export function createSubscriptionStore(
           parsed.retainedUserIds,
           now,
         );
-        if (result.status === "prepared") await persist(transaction, stored, result.state, now);
+        if (result.status === "prepared") await save(result.state, now);
         return { status: result.status };
       });
     },

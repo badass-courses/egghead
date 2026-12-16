@@ -49,10 +49,20 @@ atomically; removed members do not return after capacity increases.
   assignments. While a plan is pending, an assignment that would push that roster past the
   planned seats is refused as `full`.
 
-An unplanned external reduction below the assigned roster pauses team access until the owner
-chooses retained members. While it is paused, `/pricing` shows the owner a paused panel linking
-to `/team` instead of "Your membership is active" (native test: paused after the cut, current
-once the owner chooses). Checkout still refuses them as `existing`. A team stays a team at one seat. The owner does not receive an implicit
+An unplanned external reduction below the assigned roster (a portal or Support cut with no
+matching plan) keeps everyone's access, as Rails does, until the owner chooses retained members.
+Only the paid-through rule removes grants: over capacity and then lapsed, unpaid or cancelled
+grants nobody (lifecycle tests, and a native test that lapses an over-capacity team). A saved plan
+whose count matches the new quantity still applies exactly. Invites stay `paused` while over
+capacity. Entering over capacity logs `alert=team-over-capacity` once, with the local
+subscription id only; a later event while still over logs nothing; leaving it (the owner's pick or
+a seat increase) logs `receipt=team-over-capacity-cleared`, so a later cut alerts again. Both are
+written after commit, so a lock retry never doubles them (native test: cut, cut again, pick,
+re-cut, lapse). While over capacity, `/pricing` shows the owner an over-capacity panel linking to
+`/team` instead of "Your membership is active" (native test: over capacity after the cut, current
+once the owner chooses). `/team` and that panel say the team still has access only while the
+same paid-through rule grants it (`overCapacityFlags`); a lapsed, unpaid or paused over-capacity
+team is only asked to choose who keeps a seat (render test: `team-over-capacity-copy`). Checkout still refuses them as `existing`. A team stays a team at one seat. The owner does not receive an implicit
 team seat. `subscriptionAvailableSeats` is the one availability rule: the seat writer and the
 invite pages (`getTeamInviteDetails`, `getOwnedTeamSubscription`) both use it, so an invite never
 shows a free seat that accepting would refuse. A legacy row without lifecycle state goes through
