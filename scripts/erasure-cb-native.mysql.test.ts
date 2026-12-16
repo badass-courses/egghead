@@ -807,7 +807,7 @@ void test("native eligibility needs a Rails user count of exactly zero; partial 
   assert.equal(railsNeverKnew(undefined), false);
 });
 
-void test("the writer refuses a preflight read from another database, host or branch, or a confirm that names another database", () => {
+void test("the writer refuses a preflight read from another database or host, or a confirm that names another database", () => {
   const prod = "mysql://writer:secret@db.example.invalid:3306/egghead_prod";
   // The preflight read with a reader credential: credentials are not part of the fingerprint.
   const receiptBytes = Buffer.from(
@@ -821,7 +821,13 @@ void test("the writer refuses a preflight read from another database, host or br
     }),
   );
   const check = (databaseUrl: string, confirmDatabase: string) =>
-    checkPreflightSource({ receiptBytes, databaseUrl, key, confirmDatabase });
+    checkPreflightSource({
+      receiptBytes,
+      databaseUrl,
+      key,
+      confirmDatabase,
+      confirmBranch: "main",
+    });
   check(prod, "egghead_prod");
   assert.throws(() => check(prod, "egghead_staging"), /NATIVE_REQUEST_WRONG_DATABASE/);
   assert.throws(
@@ -832,19 +838,6 @@ void test("the writer refuses a preflight read from another database, host or br
     () => check("mysql://writer:secret@staging.example.invalid:3306/egghead_prod", "egghead_prod"),
     /NATIVE_PREFLIGHT_SOURCE_MISMATCH/,
   );
-  const otherBranch = Buffer.from(
-    JSON.stringify({ source: sourceFingerprint(prod, key, "staging"), branch: "main" }),
-  );
-  assert.throws(
-    () =>
-      checkPreflightSource({
-        receiptBytes: otherBranch,
-        databaseUrl: prod,
-        key,
-        confirmDatabase: "egghead_prod",
-      }),
-    /NATIVE_PREFLIGHT_SOURCE_MISMATCH/,
-  );
   assert.throws(
     () =>
       checkPreflightSource({
@@ -852,7 +845,34 @@ void test("the writer refuses a preflight read from another database, host or br
         databaseUrl: prod,
         key,
         confirmDatabase: "egghead_prod",
+        confirmBranch: "main",
       }),
     /NATIVE_PREFLIGHT_RECEIPT_INVALID/,
   );
+});
+
+void test("a valid preflight from one branch never authorizes a write confirmed for another branch behind the same URL", () => {
+  // PlanetScale branches share host, port and database: the URL alone can't tell them apart.
+  const shared = "mysql://writer:secret@db.example.invalid:3306/egghead";
+  const fromDev = Buffer.from(
+    JSON.stringify({ source: sourceFingerprint(shared, key, "dev"), branch: "dev" }),
+  );
+  const write = (receiptBytes: Buffer, confirmBranch: string) =>
+    checkPreflightSource({
+      receiptBytes,
+      databaseUrl: shared,
+      key,
+      confirmDatabase: "egghead",
+      confirmBranch,
+    });
+  // The dev preflight is valid for dev...
+  write(fromDev, "dev");
+  // ...and refuses a write confirmed for main.
+  assert.throws(() => write(fromDev, "main"), /NATIVE_REQUEST_WRONG_BRANCH/);
+  // Relabelling the receipt doesn't help: the fingerprint is recomputed under
+  // the confirmed branch, and dev's source never matches main.
+  const relabelled = Buffer.from(
+    JSON.stringify({ source: sourceFingerprint(shared, key, "dev"), branch: "main" }),
+  );
+  assert.throws(() => write(relabelled, "main"), /NATIVE_PREFLIGHT_SOURCE_MISMATCH/);
 });

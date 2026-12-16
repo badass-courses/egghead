@@ -137,12 +137,18 @@ const preflightReceiptSchema = z.object({
  * and its URL must give the preflight's source fingerprint (host, port,
  * database, branch; not credentials). A staging preflight never authorizes a
  * production write.
+ *
+ * PlanetScale branch credentials share host, port and database, so the URL
+ * can't tell branches apart (PR 177 fix r1, B1). The operator names the target
+ * branch independently with `--confirm-branch`; it must equal the receipt's
+ * branch, and the fingerprint is recomputed under the confirmed branch.
  */
 export function checkPreflightSource(input: {
   receiptBytes: Uint8Array;
   databaseUrl: string;
   key: string;
   confirmDatabase: string;
+  confirmBranch: string;
 }): void {
   let receipt: { source: string; branch: string };
   try {
@@ -154,7 +160,8 @@ export function checkPreflightSource(input: {
   }
   if (new URL(input.databaseUrl).pathname.slice(1) !== input.confirmDatabase)
     refuse("NATIVE_REQUEST_WRONG_DATABASE");
-  if (sourceFingerprint(input.databaseUrl, input.key, receipt.branch) !== receipt.source)
+  if (receipt.branch !== input.confirmBranch) refuse("NATIVE_REQUEST_WRONG_BRANCH");
+  if (sourceFingerprint(input.databaseUrl, input.key, input.confirmBranch) !== receipt.source)
     refuse("NATIVE_PREFLIGHT_SOURCE_MISMATCH");
 }
 
@@ -340,6 +347,7 @@ async function main() {
       "requests-sha": { type: "string" },
       apply: { type: "boolean", default: false },
       "confirm-database": { type: "string" },
+      "confirm-branch": { type: "string" },
       preflight: { type: "string" },
       "preflight-sha": { type: "string" },
     },
@@ -376,13 +384,21 @@ async function main() {
   )
     refuse("NATIVE_REQUEST_APPROVAL_REQUIRED");
   const confirmDatabase = values["confirm-database"];
+  const confirmBranch = values["confirm-branch"];
+  if (!confirmBranch) refuse("NATIVE_REQUEST_BRANCH_REQUIRED");
   const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
   if (!key) refuse("NATIVE_REQUEST_KEY_REQUIRED");
   if (!preflightBytes) refuse("NATIVE_PREFLIGHT_PIN_REQUIRED");
   const databaseUrl = getDatabaseUrl();
   // The same operator-only maintenance capability as the Rails suppression load.
   assertDatabaseUrlForRuntime(databaseUrl);
-  checkPreflightSource({ receiptBytes: preflightBytes, databaseUrl, key, confirmDatabase });
+  checkPreflightSource({
+    receiptBytes: preflightBytes,
+    databaseUrl,
+    key,
+    confirmDatabase,
+    confirmBranch,
+  });
   const db = await mysql.createConnection(mysqlConnectionOptionsFromUrl(databaseUrl));
   try {
     const [identity] = await db.query<RowDataPacket[]>("SELECT DATABASE() AS databaseName");

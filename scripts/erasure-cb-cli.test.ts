@@ -6501,6 +6501,8 @@ void test("CLI native preflight, production evidence: a native subject passes, t
         "--apply",
         "--confirm-database",
         "other_erasure_test",
+        "--confirm-branch",
+        "main",
         ...(await preflightArgs(preflightOut)),
       ],
       writerEnv,
@@ -6513,12 +6515,41 @@ void test("CLI native preflight, production evidence: a native subject passes, t
         "--apply",
         "--confirm-database",
         "prod_erasure_test",
+        "--confirm-branch",
+        "main",
         ...(await preflightArgs(preflightOut)),
       ],
       writerEnv,
     );
     assert.equal(misnamed.code, 1);
     assert.match(misnamed.stderr, /"code":"NATIVE_REQUEST_WRONG_DATABASE"/);
+    // PR 177 fix r1: the target branch is confirmed independently of the receipt.
+    const unbranched = await nativeWriter(
+      native,
+      [
+        "--apply",
+        "--confirm-database",
+        "other_erasure_test",
+        ...(await preflightArgs(preflightOut)),
+      ],
+      writerEnv,
+    );
+    assert.equal(unbranched.code, 1);
+    assert.match(unbranched.stderr, /"code":"NATIVE_REQUEST_BRANCH_REQUIRED"/);
+    const otherBranch = await nativeWriter(
+      native,
+      [
+        "--apply",
+        "--confirm-database",
+        "other_erasure_test",
+        "--confirm-branch",
+        "dev",
+        ...(await preflightArgs(preflightOut)),
+      ],
+      writerEnv,
+    );
+    assert.equal(otherBranch.code, 1);
+    assert.match(otherBranch.stderr, /"code":"NATIVE_REQUEST_WRONG_BRANCH"/);
     // Macroscope M3: any read-only mode refuses apply first, even with a clean preflight.
     await sequence(["session", "guard", " GUARD ", "yes-please"], async (mode) => {
       const readOnly = await nativeWriter(
@@ -6527,6 +6558,8 @@ void test("CLI native preflight, production evidence: a native subject passes, t
           "--apply",
           "--confirm-database",
           "other_erasure_test",
+          "--confirm-branch",
+          "main",
           ...(await preflightArgs(preflightOut)),
         ],
         { ...writerEnv, EGGHEAD_DB_READ_ONLY: mode },
