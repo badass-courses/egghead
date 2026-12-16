@@ -9,6 +9,7 @@ import { getCurrentUser } from "../../../../coursebuilder/current-user";
 import { teamWritesAllowed } from "../../../../subscriptions/write-policy";
 import { getTeamInviteDetails, getTeamMembershipForUser } from "../../../../subscriptions/team";
 import {
+  isRailsTeamInviteToken,
   teamInviteMatchesEmail,
   verifyTeamInviteToken,
 } from "../../../../subscriptions/team-invite-token";
@@ -52,11 +53,13 @@ function TeamAdminContact({ email, name }: { email: string | null; name: string 
 }
 
 function InviteMessage({
+  children = null,
   description,
   ownerEmail = null,
   ownerName = null,
   title,
 }: {
+  children?: React.ReactNode;
   description: string;
   ownerEmail?: string | null;
   ownerName?: string | null;
@@ -78,8 +81,28 @@ function InviteMessage({
           <p className="mt-3 text-pretty font-semibold text-muted-foreground">{description}</p>
         </div>
         <TeamAdminContact email={ownerEmail} name={ownerName} />
+        {children}
       </section>
     </Container>
+  );
+}
+
+// A Rails-issued link (egghead's old team system). The seat lives in a
+// Rails-owned team, so it can't be accepted here; point the person to the
+// team admin or Support instead of a 404.
+function RailsInviteMessage() {
+  return (
+    <InviteMessage
+      description="This invite link comes from egghead's previous team system, so it can't be accepted on this page. Ask your team admin to add you, or email Support and we'll help you join your team."
+      title="Let's get you on your team"
+    >
+      <a
+        className="font-extrabold underline decoration-border-strong underline-offset-4"
+        href="mailto:support@egghead.io?subject=Team%20invite"
+      >
+        support@egghead.io
+      </a>
+    </InviteMessage>
   );
 }
 
@@ -108,11 +131,11 @@ async function TeamInviteContent({
   params: Promise<{ token: string }>;
   searchParams: Promise<InviteSearchParams>;
 }) {
-  const [{ token }, resolvedSearchParams, currentUser] = await Promise.all([
-    params,
-    searchParams,
-    getCurrentUser(),
-  ]);
+  const { token } = await params;
+  // Before any session or database read: a Rails link needs neither.
+  if (isRailsTeamInviteToken(token)) return <RailsInviteMessage />;
+
+  const [resolvedSearchParams, currentUser] = await Promise.all([searchParams, getCurrentUser()]);
   const payload = verifyTeamInviteToken(token);
   if (!payload) notFound();
 

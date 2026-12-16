@@ -556,7 +556,7 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     "/team-invite/abc123",
     redirect("team-invite", "/team/invite/abc123"),
     {
-      note: "Rails-issued invite tokens will not resolve in CourseBuilder; CourseBuilder-issued tokens will.",
+      note: "Rails-issued invite tokens (bare UUIDs) can't be accepted in CourseBuilder; the invite page shows them a how-to-join page with Support instead of a 404. CourseBuilder-issued tokens resolve.",
     },
   ),
   page(
