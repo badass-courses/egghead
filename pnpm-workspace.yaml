@@ -34,3 +34,7 @@ patchedDependencies:
   # Issue 100: remove this patch when the CB stack moves to adapter 3.3.x;
   # the installed-adapter guard test must keep passing.
   "@coursebuilder/adapter-drizzle@3.1.3": patches/@coursebuilder__adapter-drizzle@3.1.3.patch
+  # Deepgram captions: a first word at exactly 0s formatted as "--:--:--" and
+  # Mux rejected the whole SRT track. Remove when upstream course-builder
+  # packages/core/src/providers/deepgram.ts treats 0 as a real time.
+  "@coursebuilder/core@3.1.2": patches/@coursebuilder__core@3.1.2.patch
