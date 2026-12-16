@@ -376,8 +376,10 @@ for (const registrationFlag of [undefined, "true"]) {
     expect(await store.userCount()).toBe(1);
     expect(await store.accountCount()).toBe(0);
     expect(accountLinks).toBe(0);
-    expect(boundary.suppression.mock.calls.some(([hmac]) => hmac === sourceHmac)).toBe(true);
-    expect(boundary.suppression.mock.calls.some(([hmac]) => hmac === targetHmac)).toBe(true);
+    // sec-20261214-057: a non-ASCII GitHub email is never a usable identity,
+    // so it is refused before any lookup or ledger read for either address.
+    expect(boundary.suppression.mock.calls.some(([hmac]) => hmac === sourceHmac)).toBe(false);
+    expect(boundary.suppression.mock.calls.some(([hmac]) => hmac === targetHmac)).toBe(false);
   });
 
   it(`retained erased sessions resolve null without a revoke with registration flag ${registrationFlag}`, async () => {
@@ -501,7 +503,7 @@ it("a previously issued token cannot create an unknown user during redemption", 
   expect(updateKeys).toEqual([]);
 });
 
-it("real OAuth uses the Ruby-compatible Greek identity before checking the keyed ledger", async () => {
+it("real OAuth refuses a Greek (non-ASCII) identity before checking the keyed ledger", async () => {
   githubEmail = "ΟΣ@example.test";
   const expected = await suppressionHmac(githubEmail, KEY);
   erasedHashes.add(expected);
@@ -509,7 +511,8 @@ it("real OAuth uses the Ruby-compatible Greek identity before checking the keyed
   expect(await (await request(jar, "/session")).json()).toBeNull();
   expect(await store.userCount()).toBe(0);
   expect(accountLinks).toBe(0);
-  expect(boundary.suppression.mock.calls.some(([hmac]) => hmac === expected)).toBe(true);
+  // sec-20261214-057: refused as a sign-in identity, so the ledger is never read.
+  expect(boundary.suppression.mock.calls.some(([hmac]) => hmac === expected)).toBe(false);
 });
 
 it("real OAuth still refuses a new identity without a verified GitHub email", async () => {

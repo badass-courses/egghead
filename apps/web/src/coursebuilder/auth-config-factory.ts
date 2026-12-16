@@ -1,5 +1,6 @@
 import type { Adapter } from "@auth/core/adapters";
 import type { NextAuthConfig } from "next-auth";
+import { isSafeSignInEmail } from "@egghead/core/email-identity";
 
 import { GITHUB_EMAIL_UNVERIFIED_ERROR } from "./github-provider";
 
@@ -47,6 +48,16 @@ export function createAuthConfig({
        * or create, so the user gets a specific `/login` message.
        */
       signIn: async ({ account, profile, user, email }) => {
+        // The database compares emails accent-insensitively, so a look-alike
+        // (accented, `ß`, full-width, IDN) address is refused before any token
+        // or mail. The request gets Auth.js's own check-your-email redirect,
+        // the same as any other request; a link click is refused.
+        // `providerAccountId` is the requested email; `user` may be its twin.
+        if (account?.type === "email" && !isSafeSignInEmail(account.providerAccountId)) {
+          return email?.verificationRequest === true
+            ? `/api/auth/verify-request?${new URLSearchParams({ provider: account.provider, type: "email" })}`
+            : false;
+        }
         if (
           authorizeSignIn &&
           !(await authorizeSignIn(

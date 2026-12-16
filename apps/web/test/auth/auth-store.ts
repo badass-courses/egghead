@@ -16,6 +16,14 @@ export type AuthStore = {
   adapter: Adapter;
   reset: () => Promise<void>;
   seedUser: (email: string) => Promise<string>;
+  /**
+   * A stored token row, as an earlier sign-in request left it. `createdAt`
+   * drives CourseBuilder's 90-second repeat-click window on MySQL; the
+   * in-memory adapter has no window and always consumes.
+   */
+  seedToken: (identifier: string, token: string, expires: Date, createdAt?: Date) => Promise<void>;
+  /** Identifiers of the stored token rows, sorted. */
+  tokenIdentifiers: () => Promise<string[]>;
   seedAccount: (userId: string, provider: string, providerAccountId: string) => Promise<void>;
   accountOwner: (provider: string, providerAccountId: string) => Promise<string | null>;
   accountCount: () => Promise<number>;
@@ -129,6 +137,10 @@ export function createMemoryAuthStore(): AuthStore {
       verificationTokens.length = 0;
     },
     seedUser: async (email) => insertUser({ email, emailVerified: new Date(), name: null }).id,
+    seedToken: async (identifier, token, expires) => {
+      verificationTokens.push({ identifier, token, expires });
+    },
+    tokenIdentifiers: async () => verificationTokens.map((token) => token.identifier).toSorted(),
     seedAccount: async (userId, provider, providerAccountId) =>
       insertAccount({ userId, type: "oauth", provider, providerAccountId }),
     accountOwner: async (provider, providerAccountId) =>

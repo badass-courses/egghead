@@ -340,7 +340,8 @@ describe("beta read-only boundaries", () => {
     await expect(
       authConfig.callbacks.signIn({
         user: { id: "user", email: "fixture@example.test" },
-        account: { provider: "postmark", type: "email", providerAccountId: "synthetic" },
+        // Auth.js sets an email account's providerAccountId to the requested email.
+        account: { provider: "postmark", type: "email", providerAccountId: "fixture@example.test" },
         email: { verificationRequest: false },
       }),
     ).resolves.toBe(true);
