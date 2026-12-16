@@ -504,6 +504,130 @@ void test(name("the Account table refuses a second owner for one GitHub id"), as
   assert.equal(await store.accountCount(), 1);
 });
 
+/**
+ * sec-20261214-057: `utf8mb4_0900_ai_ci` folds accents, `ß` and full-width
+ * letters, so each of these equals an existing user's address in SQL.
+ */
+const LOOK_ALIKES: readonly (readonly [label: string, owner: string, lookAlike: string])[] = [
+  ["accented local part", EXISTING_EMAIL, "existíng@example.test"],
+  ["accented (IDN) domain", EXISTING_EMAIL, "existing@exämple.test"],
+  ["ß for ss", "strasse@example.test", "straße@example.test"],
+  [
+    "full-width letters",
+    EXISTING_EMAIL,
+    "\uff45\uff58\uff49\uff53\uff54\uff49\uff4e\uff47@example.test",
+  ],
+];
+
+async function requestMagicLink(config: TestAuthConfig, email: string) {
+  const jar = new CookieJar();
+  const token = await csrfToken(config, jar);
+  const response = await authRequest(config, jar, "/signin/postmark", {
+    method: "POST",
+    body: new URLSearchParams({ csrfToken: token, email, callbackUrl: `${BASE_URL}/profile` }),
+  });
+  return { status: response.status, location: response.headers.get("location"), jar };
+}
+
+for (const [label, owner, lookAlike] of LOOK_ALIKES) {
+  void test(
+    name(
+      `a look-alike email (${label}) gets the normal check-your-email answer, and no link or session`,
+    ),
+    async () => {
+      await store.seedUser(owner);
+      const sentLinks: string[] = [];
+      const config = eggheadConfig(sentLinks);
+
+      // The answer to any ordinary request, for an address nobody has.
+      const ordinary = await requestMagicLink(config, "nobody@example.test");
+      sentLinks.length = 0;
+
+      const refused = await requestMagicLink(config, lookAlike);
+      assert.deepEqual(
+        { status: refused.status, location: refused.location },
+        { status: ordinary.status, location: ordinary.location },
+      );
+      assert.match(
+        ordinary.location ?? "",
+        /\/api\/auth\/verify-request\?provider=postmark&type=email$/,
+      );
+      assert.deepEqual(sentLinks, []);
+      assert.equal(await sessionUserId(config, refused.jar), null);
+      assert.equal(await store.userCount(), 1);
+    },
+  );
+
+  void test(name(`a sign-in link for a look-alike email (${label}) is refused`), async () => {
+    await store.seedUser(owner);
+    const config = eggheadConfig();
+    const jar = new CookieJar();
+    const params = new URLSearchParams({
+      callbackUrl: `${BASE_URL}/profile`,
+      token: "a-guessed-or-pre-deploy-token",
+      email: lookAlike,
+    });
+    const callback = await authRequest(config, jar, `/callback/postmark?${params}`);
+    assert.match(callback.headers.get("location") ?? "", /\/login\?error=/);
+    assert.equal(await sessionUserId(config, jar), null);
+    assert.equal(await store.userCount(), 1);
+  });
+
+  void test(
+    name(`a GitHub-verified look-alike email (${label}) never links to the owner`),
+    async () => {
+      const ownerId = await store.seedUser(owner);
+      const config = eggheadConfig();
+      const jar = new CookieJar();
+      const { landed } = await signInWithGithub(config, jar, {
+        id: 90_100,
+        login: "throwaway-look-alike",
+        email: lookAlike,
+        emails: [{ email: lookAlike, primary: true, verified: true, visibility: "public" }],
+      });
+      assert.equal(landed.searchParams.get("error"), GITHUB_EMAIL_UNVERIFIED_ERROR);
+      assert.equal(await githubOwner(90_100), null);
+      assert.notEqual(await sessionUserId(config, jar), ownerId);
+      assert.equal(await store.accountCount(), 0);
+      assert.equal(await store.userCount(), 1);
+    },
+  );
+}
+
+void test(name("a token stored for a look-alike never answers for the plain address"), async () => {
+  // A link issued for a look-alike before this change. On MySQL the token row
+  // matches the plain address accent-insensitively; only an exact match counts.
+  await store.seedUser(EXISTING_EMAIL);
+  const { adapter } = store;
+  if (!adapter.useVerificationToken) throw new Error("token storage missing");
+  const expires = new Date(Date.now() + 60_000);
+  await store.seedToken("existíng@example.test", "pre-deploy-token-hash", expires);
+  assert.equal(
+    await adapter.useVerificationToken({
+      identifier: EXISTING_EMAIL,
+      token: "pre-deploy-token-hash",
+    }),
+    null,
+  );
+  // The exact pair still answers.
+  await store.seedToken(EXISTING_EMAIL, "exact-token-hash", expires);
+  const exact = await adapter.useVerificationToken({
+    identifier: EXISTING_EMAIL,
+    token: "exact-token-hash",
+  });
+  assert.equal(exact?.identifier, EXISTING_EMAIL);
+});
+
+void test(name("a plain ASCII email still signs its owner in by magic link"), async () => {
+  const ownerId = await store.seedUser(EXISTING_EMAIL);
+  const sentLinks: string[] = [];
+  const config = eggheadConfig(sentLinks);
+  const jar = new CookieJar();
+  await signInWithMagicLink(config, jar, "  Existing@Example.test ", sentLinks);
+  assert.equal(sentLinks.length, 1);
+  assert.equal(await sessionUserId(config, jar), ownerId);
+});
+
 void test("selectVerifiedGithubEmail only returns verified addresses, trimmed and lowercased", () => {
   const emails: GitHubEmail[] = [
     {
@@ -523,5 +647,12 @@ void test("selectVerifiedGithubEmail only returns verified addresses, trimmed an
       { email: "OK@Example.test", primary: true, verified: true, visibility: "private" },
     ]),
     "ok@example.test",
+  );
+  // A verified look-alike is never picked, even as the primary address.
+  assert.equal(
+    selectVerifiedGithubEmail(null, [
+      { email: "existing@ex\u00e4mple.test", primary: true, verified: true, visibility: "private" },
+    ]),
+    null,
   );
 });

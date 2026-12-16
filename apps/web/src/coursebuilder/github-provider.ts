@@ -1,4 +1,5 @@
 import GithubProvider, { type GitHubEmail, type GitHubProfile } from "@auth/core/providers/github";
+import { isSafeSignInEmail } from "@egghead/core/email-identity";
 
 const GITHUB_API_BASE_URL = "https://api.github.com";
 
@@ -35,7 +36,9 @@ export function selectVerifiedGithubEmail(
   emails: readonly GitHubEmail[],
   normalizeIdentifier: (email: string) => string = normalizeEmail,
 ): string | null {
-  const verified = emails.filter((email) => email.verified);
+  // A look-alike address would link by email under the accent-insensitive
+  // collation; it is never a usable identity here.
+  const verified = emails.filter((email) => email.verified && isSafeSignInEmail(email.email));
   const normalizedProfileEmail = profileEmail ? normalizeIdentifier(profileEmail) : null;
 
   if (normalizedProfileEmail) {

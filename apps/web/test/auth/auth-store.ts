@@ -16,6 +16,8 @@ export type AuthStore = {
   adapter: Adapter;
   reset: () => Promise<void>;
   seedUser: (email: string) => Promise<string>;
+  /** A stored token row, as an earlier sign-in request left it. */
+  seedToken: (identifier: string, token: string, expires: Date) => Promise<void>;
   seedAccount: (userId: string, provider: string, providerAccountId: string) => Promise<void>;
   accountOwner: (provider: string, providerAccountId: string) => Promise<string | null>;
   accountCount: () => Promise<number>;
@@ -129,6 +131,9 @@ export function createMemoryAuthStore(): AuthStore {
       verificationTokens.length = 0;
     },
     seedUser: async (email) => insertUser({ email, emailVerified: new Date(), name: null }).id,
+    seedToken: async (identifier, token, expires) => {
+      verificationTokens.push({ identifier, token, expires });
+    },
     seedAccount: async (userId, provider, providerAccountId) =>
       insertAccount({ userId, type: "oauth", provider, providerAccountId }),
     accountOwner: async (provider, providerAccountId) =>

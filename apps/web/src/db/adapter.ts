@@ -3,6 +3,7 @@ import {
   guardVerificationToken,
 } from "@egghead/core/erasure-verification";
 import { guardEmailOperation } from "@egghead/core/erasure-identity";
+import { exactVerificationToken } from "@egghead/core/email-identity";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { mySqlDrizzleAdapter } from "@coursebuilder/adapter-drizzle/mysql";
 import { drizzle, type MySql2Database } from "drizzle-orm/mysql2";
@@ -46,8 +47,11 @@ function createGuardedAdapter(
   if (!createToken) throw new Error("Erasure mail guard requires the verification token adapter");
   const lookup = unguarded.getUserByEmail?.bind(unguarded);
   if (!lookup) throw new Error("Erasure mail guard requires the recipient lookup adapter");
+  const useToken = unguarded.useVerificationToken?.bind(unguarded);
   return {
     ...unguarded,
+    // The token row matches accent-insensitively in SQL; answer only exactly.
+    ...(useToken ? { useVerificationToken: exactVerificationToken(useToken) } : {}),
     createVerificationToken:
       purpose === "send"
         ? guardSdkVerificationToken({ check, lookup, operation: createToken })

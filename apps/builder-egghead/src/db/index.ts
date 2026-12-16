@@ -1,5 +1,6 @@
 import { guardSdkVerificationToken } from "@egghead/core/erasure-verification";
 import { guardEmailOperation } from "@egghead/core/erasure-identity";
+import { exactVerificationToken } from "@egghead/core/email-identity";
 import { createSuppressionCheck } from "@egghead/core/erasure-suppression";
 import { eq } from "drizzle-orm";
 import { erasureSuppression } from "./erasure-suppression";
@@ -54,8 +55,14 @@ if (!recipientLookup)
 const blockRegistration = () =>
   process.env["EGGHEAD_ERASURE_BLOCK_REGISTRATION"] === "true";
 
+const useToken = unguardedCourseBuilderAdapter.useVerificationToken?.bind(
+  unguardedCourseBuilderAdapter,
+);
+
 export const courseBuilderAdapter = {
   ...unguardedCourseBuilderAdapter,
+  // The token row matches accent-insensitively in SQL; answer only exactly.
+  ...(useToken ? { useVerificationToken: exactVerificationToken(useToken) } : {}),
   createVerificationToken: guardSdkVerificationToken({
     check: checkIdentitySuppression,
     lookup: recipientLookup,

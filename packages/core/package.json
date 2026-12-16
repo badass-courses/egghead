@@ -9,6 +9,7 @@
     "./erasure-sentinel": "./src/erasure-sentinel.ts",
     "./erasure-suppression": "./src/erasure-suppression.ts",
     "./erasure-identity": "./src/erasure-identity.ts",
+    "./email-identity": "./src/email-identity.ts",
     "./erasure-verification": "./src/erasure-verification.ts",
     "./contracts": "./src/contracts.ts",
     "./contracts/content": "./src/contracts/content.ts",
