@@ -311,7 +311,9 @@ async function readAll(
       .where(
         and(
           gt(subscription.id, afterId),
-          sql`JSON_EXTRACT(${subscription.fields}, '$.handover') IS NOT NULL`,
+          // r2 B2: fields stored as a JSON string hide the key from JSON_EXTRACT;
+          // read those too, so the parser decides and a bad marker fails closed.
+          sql`(JSON_EXTRACT(${subscription.fields}, '$.handover') IS NOT NULL OR (JSON_TYPE(${subscription.fields}) = 'STRING' AND JSON_UNQUOTE(${subscription.fields}) LIKE '%handover%'))`,
         ),
       )
       .orderBy(asc(subscription.id))
@@ -629,7 +631,11 @@ function membershipIdOf(op: DeltaOp) {
   return null;
 }
 
-/** The rows a batch overwrites, as they stand now (`share`: locked, latest committed). */
+/**
+ * The rows a batch overwrites, as they stand now. Locked (`lock`), it takes
+ * them FOR UPDATE in id order: the batch writes them anyway, and a share lock
+ * upgraded later deadlocks behind an adoption already queued for the row.
+ */
 async function touchExisting(writer: Writer, batch: readonly DeltaOp[], lock: boolean) {
   const touch = emptyTouch();
   const entitlementIds = [...new Set(batch.flatMap((op) => entitlementIdOf(op) ?? []))];
@@ -642,15 +648,17 @@ async function touchExisting(writer: Writer, batch: readonly DeltaOp[], lock: bo
         sourceId: entitlements.sourceId,
       })
       .from(entitlements)
-      .where(inArray(entitlements.id, entitlementIds));
-    for (const row of await (lock ? query.for("share") : query)) touchRow(touch, row);
+      .where(inArray(entitlements.id, entitlementIds))
+      .orderBy(asc(entitlements.id));
+    for (const row of await (lock ? query.for("update") : query)) touchRow(touch, row);
   }
   if (membershipIds.length > 0) {
     const query = writer
       .select({ organizationId: organizationMemberships.organizationId })
       .from(organizationMemberships)
-      .where(inArray(organizationMemberships.id, membershipIds));
-    for (const row of await (lock ? query.for("share") : query)) touchRow(touch, row);
+      .where(inArray(organizationMemberships.id, membershipIds))
+      .orderBy(asc(organizationMemberships.id));
+    for (const row of await (lock ? query.for("update") : query)) touchRow(touch, row);
   }
   return touch;
 }
@@ -740,9 +748,13 @@ async function assertOrganizationNotAdopted(writer: Writer, organizationId: stri
  * R5: an adoption that committed after the plan was read must stop this batch,
  * before anything in it is written. The batch checks every organization and
  * Rails source it writes into, for the row it proposes and the row it
- * overwrites (r1 B2), sources first in S5's lock order, then re-reads the
- * overwritten rows under a share lock: a row that moved outside what was
- * checked stops the batch too.
+ * overwrites (r1 B2).
+ *
+ * Locks follow S5 adoption's order (r2 B3), so the two never wait on each other
+ * in a cycle: (1) every Rails source, through the map row; (2) the rows the
+ * batch overwrites, FOR UPDATE; (3) every organization's subscription rows,
+ * where adoption writes its marker last. A row that the locked read shows on a
+ * source the batch did not lock in (1) moved after the plan and stops the batch.
  */
 async function assertBatchNotHandedOver(writer: Writer, batch: readonly DeltaOp[]) {
   const checked = await touchExisting(writer, batch, false);
@@ -750,14 +762,12 @@ async function assertBatchNotHandedOver(writer: Writer, batch: readonly DeltaOp[
   await inOrder([...checked.sources].toSorted(), (sourceId) =>
     assertSourceNotAdopted(writer, sourceId),
   );
-  await inOrder([...checked.organizations].toSorted(), (organizationId) =>
-    assertOrganizationNotAdopted(writer, organizationId),
-  );
   const locked = await touchExisting(writer, batch, true);
-  if (
-    [...locked.sources].some((id) => !checked.sources.has(id)) ||
-    [...locked.organizations].some((id) => !checked.organizations.has(id))
-  )
+  await inOrder(
+    [...new Set([...checked.organizations, ...locked.organizations])].toSorted(),
+    (organizationId) => assertOrganizationNotAdopted(writer, organizationId),
+  );
+  if ([...locked.sources].some((id) => !checked.sources.has(id)))
     throw new HandedOverConflictError(
       "A row this batch writes moved to another team after the plan. " +
         "Nothing in this batch was written. Dry-run into a NEW --out folder, review it and --apply that plan; this partial apply is safe to leave.",

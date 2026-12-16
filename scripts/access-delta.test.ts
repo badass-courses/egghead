@@ -2782,6 +2782,7 @@ void describe(
       runOn: SessionStatement = async (statement, params) => {
         await query(statement, params);
       },
+      afterLocks: () => Promise<void> = async () => undefined,
     ) {
       await runOn(
         "SELECT sourceId FROM GrantSubscriptionMap WHERE stripeSubscriptionId = ? FOR UPDATE",
@@ -2798,6 +2799,7 @@ void describe(
         "SELECT id FROM egghead_OrganizationMembership WHERE organizationId = ? ORDER BY id FOR UPDATE",
         [ADOPTED_ORG],
       );
+      await afterLocks();
       await runOn(
         "UPDATE egghead_Entitlement SET deletedAt = ? WHERE sourceType = 'rails_account_subscription' AND sourceId = ? AND deletedAt IS NULL",
         [new Date(ADOPTED_AT), ADOPTED_SUB],
@@ -3065,22 +3067,21 @@ void describe(
       });
       await holding.promise;
       const adoption = await adoptionSession();
-      const adopting = adoptTeamInDatabase(adoption.run).then(
-        () => null,
-        (error: unknown) => error,
-      );
+      // r2: one finally owns the session, so a failed wait can't leak its locks.
       try {
-        await waitFor(() =>
-          sessionWaiting(
-            "SELECT sourceId FROM GrantSubscriptionMap WHERE stripeSubscriptionId%FOR UPDATE",
-          ),
+        const adopting = adoptTeamInDatabase(adoption.run).then(
+          () => null,
+          (error: unknown) => error,
         );
-      } finally {
-        commitGate.open();
-        // A failure above must not leave this session holding the team's locks.
-        await adopting;
-      }
-      try {
+        try {
+          await waitFor(() =>
+            sessionWaiting(
+              "SELECT sourceId FROM GrantSubscriptionMap WHERE stripeSubscriptionId%FOR UPDATE",
+            ),
+          );
+        } finally {
+          commitGate.open();
+        }
         assert.equal((await applying).verify.remainingOps, 0);
         assert.equal(await adopting, null);
         await adoption.connection.commit();
@@ -3130,6 +3131,191 @@ void describe(
       assert.ok(outcome instanceof Error && outcome.name === "HandedOverConflictError");
       assert.deepEqual(await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`), adopted);
       await assertAdoptionHolds();
+    });
+
+    void test("R5 r2 B2: a marker in string-encoded fields is read: a malformed one refuses, a good one is adopted", async () => {
+      await resetToJuly();
+      await query(
+        "INSERT INTO egghead_Subscription (id, organizationId, productId, merchantSubscriptionId, status, fields) VALUES ('cb_sub_string_bad', ?, 'p', 'm', 'active', JSON_QUOTE(?))",
+        [ADOPTED_ORG, JSON.stringify({ handover: { state: "adopted" } })],
+      );
+      await assert.rejects(store.readCbSnapshot(db, railsExport, SMALL), HandoverMarkerError);
+      await query("DELETE FROM egghead_Subscription WHERE id = 'cb_sub_string_bad'");
+      await query(
+        "INSERT INTO egghead_Subscription (id, organizationId, productId, merchantSubscriptionId, status, fields) VALUES ('cb_sub_string_good', ?, 'p', 'm', 'active', JSON_QUOTE(?))",
+        [ADOPTED_ORG, JSON.stringify({ seats: 5, handover: handoverMarker("adopted") })],
+      );
+      const [type] = await query(
+        "SELECT JSON_TYPE(fields) AS t FROM egghead_Subscription WHERE id = 'cb_sub_string_good'",
+      );
+      assert.equal(type?.["t"], "STRING");
+      assert.deepEqual((await store.readCbSnapshot(db, railsExport, SMALL)).handedOver, [
+        { sourceId: ADOPTED_SUB, organizationId: ADOPTED_ORG },
+      ]);
+    });
+
+    /** The plan's membership ops on team 9004, at least one on an existing row. */
+    async function membershipOnlyBatch() {
+      const plan = run.analyze(
+        railsExport,
+        await store.readCbSnapshot(db, railsExport, SMALL),
+        NOW_MS,
+      ).plan;
+      const ops = plan.ops.filter(
+        (op) => isMembershipOp(op) && inAdoptedTeam(op, adoptedSnapshot()),
+      );
+      const existing = new Set(
+        (
+          await query("SELECT id FROM egghead_OrganizationMembership WHERE organizationId = ?", [
+            ADOPTED_ORG,
+          ])
+        ).map((row) => String(row["id"])),
+      );
+      assert.ok(ops.length > 0 && ops.every(isMembershipOp));
+      assert.ok(ops.some((op) => existing.has(membershipOpId(op))));
+      return ops;
+    }
+
+    void test("R5 r2 B3: a membership-only batch waits for an adoption holding the team's memberships, then refuses", async () => {
+      await resetToJuly();
+      await mapAdoptedTeam();
+      const ops = await membershipOnlyBatch();
+      const locksHeld = gate();
+      const resumeAdoption = gate();
+      const adoption = await adoptionSession();
+      try {
+        // Paused after taking every lock (memberships included), before any write.
+        const adopting = adoptTeamInDatabase(adoption.run, async () => {
+          locksHeld.open();
+          await resumeAdoption.promise;
+        }).then(
+          () => null,
+          (error: unknown) => error,
+        );
+        await locksHeld.promise;
+        const applying = applyAll(ops, cursorFor(ops), { batchSize: 10_000 }).then(
+          () => null,
+          (error: unknown) => error,
+        );
+        try {
+          await waitFor(() =>
+            sessionWaiting(
+              "select `organizationId` from `egghead_OrganizationMembership`%for update",
+            ),
+          );
+        } finally {
+          resumeAdoption.open();
+          assert.equal(await adopting, null);
+          await adoption.connection.commit();
+        }
+        const adopted = await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+        const outcome = await applying;
+        // Consistent lock order: the batch waits, then sees the marker. No deadlock.
+        assert.ok(
+          outcome instanceof Error && outcome.name === "HandedOverConflictError",
+          String(outcome),
+        );
+        assert.ok(isSafeRefusal(outcome));
+        assert.deepEqual(await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`), adopted);
+        await assertAdoptionHolds();
+      } finally {
+        await adoption.connection.rollback();
+        adoption.connection.release();
+      }
+    });
+
+    void test("R5 r2 B3: an adoption waits for a membership-only batch holding the team, then clears what it wrote", async () => {
+      await resetToJuly();
+      await mapAdoptedTeam();
+      const ops = await membershipOnlyBatch();
+      const holding = gate();
+      const commitGate = gate();
+      let cursorSaves = 0;
+      // The first cursor save runs inside the batch transaction, after its writes.
+      const applying = applyAll(ops, cursorFor(ops), {
+        batchSize: 10_000,
+        saveCursor: async () => {
+          cursorSaves++;
+          if (cursorSaves > 1) return;
+          holding.open();
+          await commitGate.promise;
+        },
+      }).then(
+        (result) => result,
+        (error: unknown) => error,
+      );
+      await holding.promise;
+      const adoption = await adoptionSession();
+      try {
+        const adopting = adoptTeamInDatabase(adoption.run).then(
+          () => null,
+          (error: unknown) => error,
+        );
+        try {
+          await waitFor(() =>
+            sessionWaiting(
+              "SELECT id FROM egghead_OrganizationMembership WHERE organizationId%FOR UPDATE",
+            ),
+          );
+        } finally {
+          commitGate.open();
+        }
+        const applied = await applying;
+        assert.ok(!(applied instanceof Error), String(applied));
+        assert.equal(await adopting, null);
+        await adoption.connection.commit();
+      } finally {
+        await adoption.connection.rollback();
+        adoption.connection.release();
+      }
+      // The adoption's locked reads saw the batch's membership writes and cleared them.
+      await assertAdoptionHolds();
+    });
+
+    void test("R5 r2 B3: a lock conflict in the real CLI is reported retryable, writes nothing, and --resume finishes", async (context) => {
+      if (process.env["ACCESS_DELTA_MYSQL_FIXTURE_USER_SHA256"]) {
+        // SET GLOBAL needs a local server; the fixture branch can't take it.
+        context.skip("local MySQL only");
+        return;
+      }
+      await resetToJuly();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-r5-lock-"));
+      const pool = docker.getEggheadMysqlPool();
+      const holder = await pool.getConnection();
+      const [timeoutRows] = await holder.query("SELECT @@GLOBAL.innodb_lock_wait_timeout AS t");
+      const previous = Number(
+        Array.isArray(timeoutRows) ? Reflect.get(timeoutRows[0] ?? {}, "t") : Number.NaN,
+      );
+      assert.ok(Number.isInteger(previous) && previous > 0);
+      try {
+        const file = await writeExportIn(dir, "november.jsonl", novemberData(), 60_000);
+        const out = path.join(dir, "run");
+        const dry = await cli(["--export", file, "--out", out]);
+        assert.equal(dry.code, 0, dry.stderr);
+        const sha = await planShaIn(out);
+        // Another writer holds a row the first batch must lock.
+        await holder.beginTransaction();
+        await holder.query("SELECT id FROM egghead_Entitlement WHERE id = ? FOR UPDATE", [
+          ids.seatEntitlement("9001", "8001"),
+        ]);
+        await holder.query("SET GLOBAL innodb_lock_wait_timeout = 1");
+        const checksum = () => query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+        const rowsBefore = await checksum();
+        const refused = await apply(file, out, ["--expect-plan", sha]);
+        await holder.query(`SET GLOBAL innodb_lock_wait_timeout = ${previous}`);
+        await holder.rollback();
+        assert.equal(refused.code, 75, refused.stderr);
+        assert.match(refused.stderr, /lock conflict \(MySQL 1205\); retryable/);
+        assert.match(refused.stderr, /--resume/);
+        assert.deepEqual(await checksum(), rowsBefore);
+        const resumed = await resume(file, out, ["--expect-plan", sha]);
+        assert.equal(resumed.code, 0, resumed.stderr);
+      } finally {
+        await holder.query(`SET GLOBAL innodb_lock_wait_timeout = ${previous}`);
+        await holder.rollback();
+        holder.release();
+        await rm(dir, { recursive: true, force: true });
+      }
     });
 
     void test("R5: a malformed handover marker refuses the snapshot read", async () => {
@@ -4355,6 +4541,22 @@ async function waitFor(
   if (Date.now() > deadline) throw new Error("timed out waiting");
   await new Promise((resolve) => setTimeout(resolve, 25));
   return waitFor(check, deadline);
+}
+
+/** A conflict refusal, or a deadlock victim: both roll back whole. */
+function isSafeRefusal(outcome: unknown) {
+  if (!(outcome instanceof Error)) return false;
+  if (outcome.name === "HandedOverConflictError") return true;
+  const errno =
+    Reflect.get(outcome, "errno") ?? Reflect.get(Reflect.get(outcome, "cause") ?? {}, "errno");
+  return errno === 1213;
+}
+
+/** The membership an op writes. */
+function membershipOpId(op: DeltaOp) {
+  if (op.kind === "membership_revoke") return op.membershipId;
+  if (op.kind === "membership_create" || op.kind === "membership_update") return op.membership.id;
+  return "";
 }
 
 /** The entitlement an op writes, if any. */

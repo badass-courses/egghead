@@ -596,7 +596,27 @@ async function main() {
   }
 }
 
+/** MySQL deadlock (1213) or lock wait timeout (1205), anywhere in the cause chain. */
+function lockConflictErrno(error: unknown, depth = 0): number | null {
+  if (typeof error !== "object" || error === null || depth > 4) return null;
+  const errno = Reflect.get(error, "errno");
+  if (errno === 1213 || errno === 1205) return errno;
+  return lockConflictErrno(Reflect.get(error, "cause"), depth + 1);
+}
+
 main().catch((error: unknown) => {
+  const errno = lockConflictErrno(error);
+  if (errno !== null) {
+    // R5 r2 B3: a lock conflict with a concurrent writer (for example a team
+    // adoption) rolled the batch back whole. Nothing in it was written; the
+    // plan is still valid, and each batch re-checks for handed-over teams.
+    console.error(
+      `access-delta: lock conflict (MySQL ${errno}); retryable. This batch rolled back and wrote nothing. ` +
+        "Rerun with the same flags and --resume in place of --apply to continue from cursor.json.",
+    );
+    process.exitCode = 75;
+    return;
+  }
   console.error(`access-delta: ${error instanceof Error ? error.message : String(error)}`);
   process.exitCode = 1;
 });
