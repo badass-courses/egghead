@@ -123,6 +123,29 @@ const membershipStatements = new Set([
   "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt, keyFingerprint FROM egghead_LegacyIdentityIndexRun AS run WHERE run.completedAt IS NOT NULL ORDER BY run.seq DESC LIMIT 1",
   // Native signup readiness: MySQL error 1146 means the intent table is not there yet.
   "SELECT 1 AS present FROM egghead_NativeSignupIntent LIMIT 1",
+  // Team handover (team-seats S5, handover-store.ts): adoptHandedOver reads the
+  // operator's GrantSubscriptionMap row, locks the team's imported grants and
+  // organization memberships, writes the CourseBuilder rows, closes exactly the
+  // locked imported grants and clears or restores the Rails member flag on the
+  // locked memberships. releaseHandedOver closes the CourseBuilder grants by
+  // source and reopens the recorded imported grants by id. Every id list comes
+  // from rows locked in the same transaction.
+  "SELECT sourceId FROM GrantSubscriptionMap WHERE stripeSubscriptionId = ?",
+  "insert into `egghead_Subscription` (`id`, `organizationId`, `productId`, `createdAt`, `merchantSubscriptionId`, `status`, `fields`) values (?, ?, ?, default, ?, ?, ?)",
+  "select `id` from `egghead_MerchantSubscription` where `egghead_MerchantSubscription`.`identifier` = ? limit ? for update",
+  "select `id`, `entitlementType`, `userId`, `organizationId`, `organizationMembershipId`, `createdAt` from `egghead_Entitlement` where (`egghead_Entitlement`.`sourceType` = ? and `egghead_Entitlement`.`sourceId` = ? and `egghead_Entitlement`.`deletedAt` is null) order by `egghead_Entitlement`.`id` limit ? for update",
+  "select `id`, `fields` from `egghead_Subscription` where `egghead_Subscription`.`merchantSubscriptionId` = ? limit ? for update",
+  "select `id`, `merchantAccountId` from `egghead_MerchantProduct` where (`egghead_MerchantProduct`.`productId` = ? and `egghead_MerchantProduct`.`status` = ?) limit ?",
+  "select `id`, `userId` from `egghead_Entitlement` where `egghead_Entitlement`.`id` in (?) order by `egghead_Entitlement`.`id` limit ? for update",
+  "select `id`, `userId` from `egghead_MerchantCustomer` where `egghead_MerchantCustomer`.`identifier` = ? limit ? for update",
+  "select `id`, `userId` from `egghead_OrganizationMembership` where `egghead_OrganizationMembership`.`id` in (?) order by `egghead_OrganizationMembership`.`id` limit ? for update",
+  "select `id`, `userId`, `fields` from `egghead_OrganizationMembership` where `egghead_OrganizationMembership`.`organizationId` = ? order by `egghead_OrganizationMembership`.`id` limit ? for update",
+  "update `egghead_Entitlement` set `expiresAt` = ?, `updatedAt` = ?, `deletedAt` = ? where `egghead_Entitlement`.`id` in (?)",
+  "update `egghead_Entitlement` set `updatedAt` = ?, `deletedAt` = ? where (`egghead_Entitlement`.`id` in (?) and `egghead_Entitlement`.`deletedAt` is null)",
+  "update `egghead_Entitlement` set `updatedAt` = ?, `deletedAt` = ? where (`egghead_Entitlement`.`sourceId` = ? and `egghead_Entitlement`.`sourceType` = ? and `egghead_Entitlement`.`deletedAt` is null)",
+  "update `egghead_OrganizationMembership` set `fields` = JSON_SET(COALESCE(`egghead_OrganizationMembership`.`fields`, JSON_OBJECT()), '$.hasAccountMemberRole', CAST('false' AS JSON)) where `egghead_OrganizationMembership`.`id` in (?)",
+  "update `egghead_OrganizationMembership` set `fields` = JSON_SET(COALESCE(`egghead_OrganizationMembership`.`fields`, JSON_OBJECT()), '$.hasAccountMemberRole', CAST('true' AS JSON)) where `egghead_OrganizationMembership`.`id` in (?)",
+  "update `egghead_Subscription` set `organizationId` = ?, `status` = ?, `fields` = ? where `egghead_Subscription`.`id` = ?",
 ]);
 
 function statementTemplate(sql: string) {

@@ -39,8 +39,8 @@ import type { Owner } from "./ownership/marker";
 import { courseBuilderOwnsSubscription, type CommandOwnership } from "./ownership-seam";
 import { MAX_TEAM_SEATS, subscriptionCheckoutQuantitySchema } from "./team-contracts";
 
-type Database = ReturnType<typeof getMembershipDatabase>;
-type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
+export type Database = ReturnType<typeof getMembershipDatabase>;
+export type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 const fieldsSchema = z.record(z.string(), z.unknown());
 const idSchema = z.string().min(1).max(191);
 const commandSchema = z.object({ subscriptionId: idSchema, ownerId: idSchema, userId: idSchema });
@@ -139,7 +139,7 @@ async function readIdentity(database: Database, subscriptionId: string) {
 }
 
 /** Lock the subscription row and read its Stripe identity. No decoding yet. */
-async function lockRow(transaction: Transaction, subscriptionId: string) {
+export async function lockRow(transaction: Transaction, subscriptionId: string) {
   const [row] = await transaction
     .select()
     .from(subscription)
@@ -165,7 +165,7 @@ async function lockRow(transaction: Transaction, subscriptionId: string) {
 type LockedRow = NonNullable<Awaited<ReturnType<typeof lockRow>>>;
 
 /** Decode the locked row. Data no retry can fix throws SubscriptionDataError. */
-async function decodeLocked(
+export async function decodeLocked(
   transaction: Transaction,
   locked: LockedRow,
   initialSnapshot?: SubscriptionSnapshot,
@@ -218,9 +218,9 @@ async function decodeLocked(
   return { ...base, state };
 }
 
-type StoredSubscription = Awaited<ReturnType<typeof decodeLocked>>;
+export type StoredSubscription = Awaited<ReturnType<typeof decodeLocked>>;
 
-async function persist(
+export async function persist(
   transaction: Transaction,
   stored: StoredSubscription,
   state: SubscriptionState,
