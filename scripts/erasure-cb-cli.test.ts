@@ -13,6 +13,7 @@ import { ERASURE_READ_INDEXES } from "@egghead/core/erasure-read-indexes";
 import { sealPlan, openPlan, inspectSentinel, type CliDependencies } from "./erasure-cb-pass";
 import { readCreationCensus } from "./erasure-cb-temporal";
 import { keyed, sha, type Row } from "./erasure-cb-model";
+import { canonicalNativeRequests, nativeRequestSha } from "./erasure-cb-native-request";
 import {
   inventory,
   identifier,
@@ -6146,3 +6147,135 @@ void test("custody/Axiom conflicts and upper bounds retain the unknown-time hold
     }),
   );
 });
+
+/** Turns the fixture's target into a CourseBuilder-native subject: a native
+ * suppression row, Rails evidence that never knew it, and a pinned request. */
+async function nativeTarget(f: Awaited<ReturnType<typeof setup>>) {
+  await f.db.execute("UPDATE egghead_ErasureSuppression SET source = ? WHERE hmac = ?", [
+    "cb_native_request",
+    f.hmac,
+  ]);
+  const bytes = sealPlan(
+    {
+      ...f.evidence,
+      facts: [
+        {
+          hmac: f.hmac,
+          evidence: {
+            erasureAt: null,
+            userCreatedAt: null,
+            lastSignInAt: null,
+            customerIds: [],
+            subscriptions: [],
+            purchases: [],
+            coverage: "complete" as const,
+          },
+        },
+      ],
+    },
+    key,
+    "rails-evidence",
+  );
+  await writeFile(f.railsPath, bytes);
+  f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
+  const request = {
+    hmac: f.hmac,
+    requestedAt: "2023-01-02T00:00:00.000Z",
+    reviewer: "fixture-reviewer",
+    supportReference: "case-fixture",
+  };
+  const reviewed = { version: 1 as const, approval: "fixture-review", requests: [request] };
+  const file = path.join(f.dir, "native-requests.json");
+  const requestBytes = canonicalNativeRequests(reviewed);
+  await writeFile(file, requestBytes);
+  f.args.push("--native-requests", file, "--native-requests-sha", nativeRequestSha(requestBytes));
+  return { file, request, reviewed, bytes: requestBytes };
+}
+
+void test("CLI native request: a CourseBuilder-native subject is planned, sealed and erased under its pinned request", async () =>
+  fixture(async (f) => {
+    const native = await nativeTarget(f);
+    await f.dry();
+    const receipt = z
+      .object({
+        nativeRequestSha256: z.string(),
+        nativeRequests: z.number(),
+        expectedDeleteCount: z.number(),
+        authoritySources: z.record(z.string(), z.number()),
+      })
+      .parse(JSON.parse(await readFile(f.out, "utf8")));
+    assert.deepEqual(receipt, {
+      nativeRequestSha256: nativeRequestSha(native.bytes),
+      nativeRequests: 1,
+      expectedDeleteCount: 1,
+      authoritySources: { "cb-native-request": 1 },
+    });
+    const sealed = z
+      .object({ nativeRequestSha256: z.string() })
+      .parse(openPlan(await readFile(f.out + ".sealed-plan", "utf8"), key));
+    assert.equal(sealed.nativeRequestSha256, nativeRequestSha(native.bytes));
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+    assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User"), []);
+    const money = await queryRows(f.db, "SELECT userId, totalAmount FROM egghead_Purchase");
+    assert.equal(money.length, 1);
+    assert.equal(money[0]?.["userId"], null);
+    assert.equal(Number(money[0]?.["totalAmount"]), 42);
+    assert.deepEqual(
+      await queryRows(
+        f.db,
+        "SELECT source, liftedAt FROM egghead_ErasureSuppression WHERE hmac = ?",
+        [f.hmac],
+      ),
+      [{ source: "cb_native_request", liftedAt: null }],
+    );
+  }));
+
+void test("CLI native request: a changed, reformatted, unpinned or removed request file refuses apply", async () =>
+  fixture(async (f) => {
+    const { file, request, reviewed, bytes } = await nativeTarget(f);
+    await f.dry();
+    const apply = await f.applyArgs();
+    await sequence(
+      [
+        { ...reviewed, requests: [{ ...request, reviewer: "different-reviewer" }] },
+        { ...reviewed, requests: [{ ...request, requestedAt: "2023-01-03" }] },
+      ],
+      async (changed) => {
+        const next = canonicalNativeRequests(changed);
+        await writeFile(file, next);
+        const argv = [...apply.argv];
+        argv[argv.indexOf("--native-requests-sha") + 1] = nativeRequestSha(next);
+        await assert.rejects(runCli(argv, f.env, { http: emptyHttp, emit: f.emit }), {
+          code: "NATIVE_REQUEST_CHANGED",
+        });
+      },
+    );
+    // Same content, different bytes: canonical form refuses before any comparison.
+    const pretty = JSON.stringify(reviewed, null, 2);
+    await writeFile(file, pretty);
+    const prettyArgv = [...apply.argv];
+    prettyArgv[prettyArgv.indexOf("--native-requests-sha") + 1] = nativeRequestSha(pretty);
+    await assert.rejects(runCli(prettyArgv, f.env, { http: emptyHttp, emit: f.emit }), {
+      code: "NATIVE_REQUEST_FILE_NONCANONICAL",
+    });
+    await writeFile(file, bytes);
+    const wrongPin = [...apply.argv];
+    wrongPin[wrongPin.indexOf("--native-requests-sha") + 1] = "0".repeat(64);
+    await assert.rejects(runCli(wrongPin, f.env, { http: emptyHttp, emit: f.emit }), {
+      code: "NATIVE_REQUEST_PIN_REQUIRED",
+    });
+    const flag = apply.argv.indexOf("--native-requests");
+    const shaFlag = apply.argv.indexOf("--native-requests-sha");
+    const removed = new Set([flag, flag + 1, shaFlag, shaFlag + 1]);
+    await assert.rejects(
+      runCli(
+        apply.argv.filter((_value, index) => !removed.has(index)),
+        f.env,
+        { http: emptyHttp, emit: f.emit },
+      ),
+      { code: "NATIVE_REQUEST_CHANGED" },
+    );
+    // Nothing was erased by any refused apply.
+    assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User"), [{ id: "target" }]);
+  }));

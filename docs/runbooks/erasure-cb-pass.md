@@ -82,6 +82,35 @@ Dry traversal reports both `timings.lockedRows` and projected `lockingRoundTrips
 
 Relation filters may be unindexed, so their scans are **always unlocked**. They now read explicit physical-primary-key windows before applying an unindexed filter to the bounded ID set; an index fast path is used only when its complete order covers the filter and cursor. An empty filtered page advances by the physical window, not by matching rows. [The full read/index inventory and budget contract](erasure-cb-reads.md) lists every dry-path query family and fixture index. Named `DB_READ_TIMEOUT:<query-name>` holds contain no SQL or parameters. Candidate-local timeouts reconnect and let other candidates continue. Broad discovery/bootstrap timeouts after a complete identity census hold every established candidate because unread global coverage cannot prove anyone unaffected. If the census or earlier metadata cannot complete, dry mode writes a zero-delete, `readyForApply: false` non-approval diagnostic and exits 3; it is not an approval receipt or a Rails handoff. No timeout is increased and no DDL is added. Before using their results, the transaction re-reads complete primary keys in `IN` batches of at most 100 with `FOR UPDATE` and requires identical contents and cardinality. Composite keys use full tuples, not a wider prefix/userId predicate. Already checked rows are not locked again. No non-primary filter is locked, including the sentinel check: its userId predicates are read unlocked, then only any found rows are locked/rechecked by their complete primary key. A two-connection native test proves that an unrelated membership can be updated while an unindexed `userId` relation is read and its target rows locked. This does not prove Vitess query plans or prevent newly inserted matching rows; the external writer/DDL quiet state is still required. Per-user reads and exact-key locks have a 10-second budget. Mutation calls have a 15-second budget and per-action readback an 18-second budget, with remaining-budget query timeouts. The 20-second PlanetScale transaction limit still needs live observation. Before subject reads, metadata from `information_schema.STATISTICS` identifies policy lookup columns without a leading index. The dry receipt's `unindexedLookups` lists them with approximate `TABLE_ROWS` estimates, not exact counts or query-plan proof. No DDL runs. If live reads are too slow, the desk decides on indexes separately. A per-user read budget or MySQL query timeout becomes a local `TRANSACTION_READ_BUDGET_EXCEEDED` hold in dry planning and the all-user preflight; safe users continue. Expired connections are discarded and reconnected. Apply never treats the partial closure as absence or replays that held user. A slow post-commit or held-user readback is journaled as `readback_pending`; other users continue, no `clean_readback` is emitted and cleanup is forbidden. Real-clock tests inject slow native queries, not a fake monotonic time alone. Normal writers and DDL changes must be quiesced for apply; no code in this packet stops them.
 
+## CourseBuilder-native subjects (reviewed direct request)
+
+A person who only ever had a CourseBuilder account (native signup) has no Rails erasure, so no Axiom event or custody receipt can certify one. A custody receipt's `postErase` flags describe a Rails user, and for this person they would be vacuously true. So these subjects take a separate entry, `scripts/erasure-cb-native-request.ts` (Piston, 2026-12-15). Custody, Axiom, the Rails task and the Ruby contract are unchanged.
+
+Each step waits on the one before:
+
+1. **Support verifies the person and cancels any live subscription.** A live Stripe subscription, or a CourseBuilder `Subscription` row still `active`, `trialing`, `past_due`, `unpaid` or `incomplete`, holds the subject as `paid`.
+2. **The desk writes the request file.** It is strict, canonical JSON (requests sorted by HMAC, compact, one trailing newline), and `canonicalNativeRequests` produces that form:
+   `{"version":1,"approval":"<desk review ref>","requests":[{"hmac":"<64-hex suppression HMAC>","requestedAt":"<the person's own request, ISO; date-only is midnight UTC>","reviewer":"<name>","supportReference":"<case ref>"}]}`
+   It holds at most 100 requests. It carries no address, name or provider id. Lockjaw pins the SHA of its exact bytes.
+3. **Write the suppression rows:** `pnpm erasure:native-request --requests <file> --requests-sha <sha>`. The command is a dry run by default. With `--apply`, it needs `EGGHEAD_ERASURE_NATIVE_REQUEST_APPROVED=true` and `--confirm-database <name>`. It adds one `egghead_ErasureSuppression` row per request, with `source = cb_native_request`, in one transaction, and reads each one back. From then on, sign-in, signup starts and fulfilment refuse the address. **Any existing row for a request's HMAC, lifted or not, refuses the whole batch** (`NATIVE_REQUEST_ALREADY_SUPPRESSED`). An existing row means Rails or an earlier request already owns the subject, and a lifted row needs the shared re-arm operation above, never an upsert.
+4. **Run the pass as usual,** adding `--native-requests <file> --native-requests-sha <sha>` to the dry run and the identical pair to apply. The SHA is recorded in the receipt (`nativeRequestSha256`, `nativeRequests`) and sealed into the plan. A changed or removed file refuses apply with `NATIVE_REQUEST_CHANGED` or `SEALED_NATIVE_REQUEST_CHANGED`. A wrong pin refuses with `NATIVE_REQUEST_PIN_REQUIRED`, and non-canonical bytes with `NATIVE_REQUEST_FILE_NONCANONICAL`.
+
+**Only a subject Rails never knew qualifies.** The Rails evidence for its HMAC must be complete and empty: no erasure time or authority source, no conflict, no binding, no resolved Rails id, no Rails creation, sign-in or import date, and no Rails customers, subscriptions or purchases. On the CourseBuilder side:
+
+- its suppression row is unlifted, with `source = cb_native_request`;
+- its user has no `legacyRailsUserId`;
+- with the index table present, a keyed index read finds no row for it.
+
+Anything else holds that subject with `NATIVE_REQUEST_INELIGIBLE`, and other subjects continue. A request naming no selected candidate, or dated after the run, refuses the run (`NATIVE_REQUEST_SUBJECT_NOT_DISCOVERED`, `NATIVE_REQUEST_DATE_INVALID`).
+
+**A qualifying request is the erasure time.** Its `requestedAt` becomes the subject's erasure boundary for Stripe evidence and activity checks, and its authority source is `cb-native-request`. The person's own life before the request is not treated as a return:
+
+- their sessions, tokens and native signup rows are deleted;
+- a future expiry is not activity;
+- their earlier purchases and charges stay as de-linked money rows under the policy below.
+
+Activity or payment after the request still holds, as `returned` or `charged after erasure`. A `cb_native_request` row with no reviewed request has no erasure time, so it waits as `erasure-time-unknown` and is never deleted.
+
 ## Optional pinned subject set
 
 Use `--subject-file <private-json> --subject-sha <SHA256-of-exact-file-bytes>` on preparation, reviewed dry run and apply to work on a subset. The file is strict JSON `{ "version": 1, "hmacs": ["<64-lowercase-hex suppression HMAC>"] }`. At least one HMAC is required; duplicates are removed and the selected set is sorted for planning. The SHA hashes the original Buffer before decoding, not decoded text or a rewritten manifest. Invalid UTF-8 and duplicate JSON members (including escaped key spellings) refuse. Missing pins, malformed/empty manifests and HMACs outside the globally discovered candidates refuse before planning.
@@ -461,6 +490,16 @@ The fixed policy list lives in `erasure-cb-model.ts`. Target-owned authenticatio
 Invites to other people remain, with only the erased inviter/user/email fields anonymized. Purchase transfer history remains for retained purchases, with only the erased source/target user link anonymized. It is not deleted as a side effect of keeping the money record.
 
 Money rows keep amounts, dates, status/refund state, product/seller attribution, tax geography and **all Stripe `cus_`, charge, subscription and checkout-session identifiers**. Only personal fields/links are nulled or tombstoned. Money `fields`/`payload`/`metadata` are cleared only for the reviewed scalar identity-only key set, retaining an embedded `stripeCustomerId` if present. Readback compares these JSON fields by their decoded value so MySQL whitespace normalization cannot create a false failure. Unknown finance keys or malformed JSON hold that user, never crash the whole run. Merchant event payloads require field-level review. Nonempty retained Invite or another member's OrganizationMembership `fields`/`payload`/`metadata` are blocked for review rather than silently left behind.
+
+**`egghead_Subscription.fields` has its own reviewed scrub** (`scripts/erasure-cb-subscription-fields.ts`; Piston, 2026-12-15). CourseBuilder's checkout writes `{ ownerId, seats, membershipKind, membershipState }`, and `membershipState` carries user ids in `ownerId`, `assignments[].userId` and `reduction.retainedUserIds`:
+
+- The subject's `ownerId`, at the top level and in `membershipState`, becomes the erasure sentinel.
+- The subject's own entries leave `assignments` and `retainedUserIds`.
+- Seats, kind, status, period end, the Stripe revision event and the rest of `reduction` stay as the accounting record.
+- **Any other user's id holds** the subject as `shared money ownership: egghead_Subscription`, so a team owner with members is never silently scrubbed.
+- **Any key or shape outside that schema holds** as `unreviewed financial metadata: egghead_Subscription`.
+
+This applies on every path, Rails-erased pilot buyers included. Before it existed, every CourseBuilder-checkout subscriber held on these fields.
 
 `Purchase.userId = NULL` is supported by the published CourseBuilder purchase schema, including nullable nested `user`. The contract suite executes that schema. The installed adapter's charge lookup/status update resolves the charge and purchase IDs without requiring the buyer. Its **bulk coupon** reader requires a real nested user, which is another reason bulk/team cases block. This is source/schema evidence, not a promise that every future consumer is tested.
 

@@ -15,7 +15,9 @@ export type PreAxiomBinding = z.infer<typeof preAxiomBindingSchema>;
 export type AuthoritySource =
   | "axiom-completed-deletion-start"
   | "custody-erase-receipt"
-  | "pre-axiom-binding";
+  | "pre-axiom-binding"
+  // A desk-reviewed CourseBuilder-native request (erasure-cb-native-request.ts).
+  | "cb-native-request";
 export type PreAxiomHold =
   | "AUTHORITY_SOURCE_CONFLICT"
   | "binding_unclear"

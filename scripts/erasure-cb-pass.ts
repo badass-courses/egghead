@@ -27,6 +27,7 @@ import {
   reviewedBlockerExceptionSchema,
   reviewedExceptionFailure,
 } from "./erasure-cb-exceptions";
+import { applyNativeRequests, readNativeRequests } from "./erasure-cb-native-request";
 import { pathToFileURL } from "node:url";
 import { performance } from "node:perf_hooks";
 import { z } from "zod";
@@ -118,6 +119,12 @@ const receiptSchema = z.object({
   mode: z.literal("dry-run"),
   asOf: z.iso.datetime(),
   creationExceptionSha256: z.string().nullable(),
+  // The pinned CourseBuilder-native request file (erasure-cb-native-request.ts).
+  nativeRequestSha256: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .nullable()
+    .optional(),
   source: z.string(),
   schema: z.string(),
   railsEvidenceSha256: z.string(),
@@ -141,6 +148,11 @@ const pinnedPlanSchema = z.object({
   receiptSha256: z.string(),
   creationExceptionSha256: z.string().nullable().optional(),
   reviewedBlockerExceptions: z.array(reviewedBlockerExceptionSchema).default([]),
+  nativeRequestSha256: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .nullable()
+    .optional(),
   subjectSha256: z
     .string()
     .regex(/^[a-f0-9]{64}$/)
@@ -483,6 +495,8 @@ export async function runCli(
       "max-lock-round-trips": { type: "string" },
       "creation-exceptions": { type: "string" },
       "creation-exceptions-sha": { type: "string" },
+      "native-requests": { type: "string" },
+      "native-requests-sha": { type: "string" },
       "record-index-suppression-key": { type: "boolean", default: false },
     },
   }).values;
@@ -626,6 +640,16 @@ export async function runCli(
       sha(sealed.reviewedBlockerExceptions) !== sha(reviewedBlockerExceptions))
   )
     refuse("SEALED_CREATION_EXCEPTION_CHANGED");
+  // Native requests: pinned by their exact bytes, and identical at apply.
+  const nativeRequests =
+    args["native-requests"] || args["native-requests-sha"]
+      ? readNativeRequests(args["native-requests"], args["native-requests-sha"])
+      : null;
+  const nativeRequestSha256 = nativeRequests?.sha256 ?? null;
+  if (pinned && (pinned.nativeRequestSha256 ?? null) !== nativeRequestSha256)
+    refuse("NATIVE_REQUEST_CHANGED");
+  if (sealed && (sealed.nativeRequestSha256 ?? null) !== nativeRequestSha256)
+    refuse("SEALED_NATIVE_REQUEST_CHANGED");
   const openConnection = deps.connect ?? connect;
   const writeMode = (args.apply && !args["readback-only"]) || recordKey;
   let db = await openConnection(raw, writeMode ? "read-write" : "read-only");
@@ -786,7 +810,17 @@ export async function runCli(
       return 2;
     }
     if (!railsFile || !railsBytes) refuse("RAILS_EVIDENCE_PIN_REQUIRED");
-    const rails = new Map(railsFile.facts.map((row) => [row.hmac, row.evidence]));
+    // An eligible native request supplies its subject's erasure time; an
+    // ineligible one holds that subject only.
+    const native = applyNativeRequests({
+      requests: nativeRequests?.file.requests ?? [],
+      rails: new Map(railsFile.facts.map((row) => [row.hmac, row.evidence])),
+      candidates: new Set([...matches.values()].map((match) => match.hmac)),
+      asOf,
+    });
+    const rails = native.rails;
+    for (const [hmac, codes] of native.findings)
+      findings.set(hmac, [...(findings.get(hmac) ?? []), ...codes]);
     const exceptionFailure = reviewedExceptionFailure({
       entries: reviewedBlockerExceptions,
       erasures: new Map(
@@ -1081,6 +1115,8 @@ export async function runCli(
       creationExceptionSha256,
       reviewedCreationSubjects: exceptions?.subjects.length ?? 0,
       reviewedBlockerExceptions: reviewedBlockerExceptions.length,
+      nativeRequestSha256,
+      nativeRequests: nativeRequests?.file.requests.length ?? 0,
       ignoredTables: ignoredTableNames,
       legacyIdentityIndex: legacyIndex.kind,
       retainedWriterPolicies: Object.fromEntries(retainedWriterPolicies),
@@ -1164,6 +1200,7 @@ export async function runCli(
             receiptSha256: sha(bytes),
             creationExceptionSha256,
             reviewedBlockerExceptions,
+            nativeRequestSha256,
             ...subjectPin,
             targets: plan.candidates.map(({ id, hmac, group }) => ({ id, hmac, group })),
           },
@@ -1310,6 +1347,8 @@ export async function runCli(
       receiptSha256: sha(pinnedBytes),
       creationExceptionSha256,
       reviewedBlockerExceptions: reviewedBlockerExceptions.length,
+      nativeRequestSha256,
+      nativeRequests: nativeRequests?.file.requests.length ?? 0,
       sourceBranch: sourceProof.branch,
       sourceCredentialId: sourceProof.credentialId,
       livenessTable: sourceProof.livenessTable,
