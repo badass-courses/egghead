@@ -19,9 +19,15 @@ const OPEN_STATES = ["started", "opening", "session_open"] as const;
 const HMAC = /^[0-9a-f]{64}$/;
 const LINK = /^([0-9a-f-]{36})\.([A-Za-z0-9_-]{43})$/;
 
-/** Value-free: never carries an email, HMAC, token or driver cause. */
+/** Value-free: never carries an email, HMAC, token or driver cause. `errno`
+ * is the MySQL error number alone (a number, no message), so a CI or
+ * production failure says which error got through.
+ */
 export class NativeSignupStoreError extends Error {
-  constructor(readonly code: "invalid_input" | "store_failed") {
+  constructor(
+    readonly code: "invalid_input" | "store_failed",
+    readonly errno?: number,
+  ) {
     super(`Native signup store: ${code}`);
     this.name = "NativeSignupStoreError";
   }
@@ -55,33 +61,59 @@ export type IssueCheckoutLink =
  * Reissuing invalidates an earlier unclicked link. No Stripe call, no email
  * and no retention here (sweepNativeSignupIntents runs on a schedule).
  *
- * Concurrent first starts for one identity both find no row, take gap locks
- * and then insert: InnoDB kills one with a deadlock, or the later insert hits
- * the primary key. Either way the whole transaction runs again, and by then
- * the row exists, so the lock serialises them.
+ * Concurrent first starts for one identity all find no row, take gap locks
+ * and then insert: InnoDB kills all but one with a deadlock, or a later insert
+ * hits the primary key. The whole transaction runs again, and by then the row
+ * usually exists, so the lock serialises them. Not always: a loser that
+ * restarts before the winner's insert is visible can deadlock again. Three
+ * immediate attempts let 6 contenders fail on a slow CI runner (PR 180), so
+ * retries back off with jitter, and there are enough of them that a person
+ * double-clicking "start" never sees an error.
  */
 export async function issueSignupCheckoutLink(
   database: Database,
   input: { readonly identityHmac: string; readonly emailNormalized: string; readonly now: Date },
-  attemptsLeft = ISSUE_ATTEMPTS,
+  options: { readonly sleep?: (ms: number) => Promise<void>; readonly random?: () => number } = {},
 ): Promise<IssueCheckoutLink> {
-  try {
-    return await issueOnce(database, input);
-  } catch (error) {
-    if (attemptsLeft > 1 && issueRetryable(error))
-      return issueSignupCheckoutLink(database, input, attemptsLeft - 1);
-    if (error instanceof NativeSignupStoreError) throw error;
-    throw new NativeSignupStoreError("store_failed");
-  }
+  const sleep = options.sleep ?? defaultSleep;
+  const random = options.random ?? Math.random;
+  const attemptFrom = async (attempt: number): Promise<IssueCheckoutLink> => {
+    try {
+      return await issueOnce(database, input);
+    } catch (error) {
+      if (error instanceof NativeSignupStoreError) throw error;
+      const errno = driverErrnoOf(error);
+      if (attempt >= ISSUE_ATTEMPTS || errno === undefined || !RETRYABLE_ERRNOS.has(errno))
+        throw new NativeSignupStoreError("store_failed", errno);
+      await sleep(issueRetryDelayMs(attempt, random));
+      return attemptFrom(attempt + 1);
+    }
+  };
+  return attemptFrom(1);
 }
 
-const ISSUE_ATTEMPTS = 3;
-/** ER_LOCK_DEADLOCK and ER_DUP_ENTRY, read from the driver error's errno only. */
-const RETRYABLE_ERRNOS: ReadonlySet<number> = new Set([1213, 1062]);
-const driverErrno = z.object({ errno: z.number() });
-function issueRetryable(error: unknown) {
+/** Worst case: 7 waits under 400 ms in total, on top of the transactions. */
+export const ISSUE_ATTEMPTS = 8;
+const RETRY_BASE_MS = 5;
+const RETRY_CAP_MS = 100;
+/**
+ * Transient by definition, read from the driver error's errno only:
+ * ER_LOCK_DEADLOCK (1213), ER_DUP_ENTRY (1062, a racing insert on the key) and
+ * ER_LOCK_WAIT_TIMEOUT (1205). Anything else is a real failure: no retry.
+ */
+export const RETRYABLE_ERRNOS: ReadonlySet<number> = new Set([1213, 1062, 1205]);
+
+/** Full jitter on an exponential step: losers stop re-colliding in lockstep. */
+export function issueRetryDelayMs(attempt: number, random: () => number) {
+  const ceiling = Math.min(RETRY_CAP_MS, RETRY_BASE_MS * 2 ** (attempt - 1));
+  return Math.floor(random() * ceiling);
+}
+
+const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const driverErrno = z.object({ errno: z.number().int() });
+function driverErrnoOf(error: unknown) {
   const parsed = driverErrno.safeParse(error);
-  return parsed.success && RETRYABLE_ERRNOS.has(parsed.data.errno);
+  return parsed.success ? parsed.data.errno : undefined;
 }
 
 async function issueOnce(

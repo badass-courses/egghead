@@ -325,6 +325,129 @@ void test("concurrent starts for one identity serialise on the intent row: one i
   );
 });
 
+// PR 180 CI: 3 immediate attempts let 6 contenders fail (store_failed) on a slow
+// runner when a restarted loser deadlocked again. Retries now back off with
+// jitter; 20 contenders show the headroom the 6 above rely on.
+void test("twenty concurrent starts for one identity still give one intent and one token", async () => {
+  const id = hmac(7001);
+  const links = await Promise.all(Array.from({ length: 20 }, () => issue(id)));
+  const values = links.map(issued);
+  assert.equal(new Set(values.map((value) => value.split(".")[0])).size, 1);
+  const live = await tokens(id);
+  assert.equal(live.length, 1);
+});
+
+// A writer whose first `failures` transactions throw a driver-shaped error, then
+// behave. Same type as the writer, so the store sees the real database after.
+function flakyWriter(failures: number, error: () => unknown) {
+  let left = failures;
+  return new Proxy(writer, {
+    get(target, property, receiver) {
+      if (property !== "transaction") return Reflect.get(target, property, receiver);
+      return (...args: Parameters<typeof target.transaction>) => {
+        if (left > 0) {
+          left -= 1;
+          return Promise.reject(error());
+        }
+        return target.transaction(...args);
+      };
+    },
+  });
+}
+const driverError = (errno: number) => Object.assign(new Error("driver"), { errno });
+const retryInput = (id: string) => ({
+  identityHmac: id,
+  emailNormalized: `buyer-${id.slice(-4)}@example.invalid`,
+  now: NOW,
+});
+function recordingSleep() {
+  const waits: number[] = [];
+  return { waits, sleep: async (ms: number) => void waits.push(ms) };
+}
+
+void test("retry: deadlock, duplicate key and lock wait timeout retry with backoff, then issue", async () => {
+  await mapInOrder(
+    [
+      { errno: 1213, id: hmac(7010) },
+      { errno: 1062, id: hmac(7011) },
+      { errno: 1205, id: hmac(7012) },
+    ],
+    async ({ errno, id }) => {
+      const { waits, sleep } = recordingSleep();
+      const result = await store.issueSignupCheckoutLink(
+        flakyWriter(store.ISSUE_ATTEMPTS - 1, () => driverError(errno)),
+        retryInput(id),
+        { sleep, random: () => 0.999 },
+      );
+      assert.equal(result.kind, "issued");
+      assert.equal(waits.length, store.ISSUE_ATTEMPTS - 1);
+      assert.deepEqual(
+        waits,
+        waits.map((_, i) => store.issueRetryDelayMs(i + 1, () => 0.999)),
+      );
+      assert.equal((await tokens(id)).length, 1);
+    },
+  );
+});
+
+void test("retry: exhausting every attempt fails value-free with the errno, after the last wait", async () => {
+  const id = hmac(7020);
+  const { waits, sleep } = recordingSleep();
+  await assert.rejects(
+    store.issueSignupCheckoutLink(
+      flakyWriter(store.ISSUE_ATTEMPTS, () => driverError(1213)),
+      retryInput(id),
+      { sleep },
+    ),
+    (error: unknown) =>
+      error instanceof store.NativeSignupStoreError &&
+      error.code === "store_failed" &&
+      error.errno === 1213 &&
+      error.message === "Native signup store: store_failed",
+  );
+  assert.equal(waits.length, store.ISSUE_ATTEMPTS - 1);
+  assert.equal(await intent(id), null);
+});
+
+void test("retry: a non-retryable driver error or an errno-less error fails at once, no wait", async () => {
+  await mapInOrder(
+    [
+      { error: () => driverError(1146), errno: 1146, id: hmac(7030) },
+      { error: () => new Error("no errno"), errno: undefined, id: hmac(7031) },
+    ],
+    async (row) => {
+      const id = row.id;
+      const { waits, sleep } = recordingSleep();
+      await assert.rejects(
+        store.issueSignupCheckoutLink(flakyWriter(1, row.error), retryInput(id), { sleep }),
+        (error: unknown) =>
+          error instanceof store.NativeSignupStoreError &&
+          error.code === "store_failed" &&
+          error.errno === row.errno,
+      );
+      assert.deepEqual(waits, []);
+    },
+  );
+});
+
+void test("retry: backoff is full jitter on 5 ms doubling, capped at 100 ms, under 400 ms in all", () => {
+  assert.deepEqual(
+    Array.from({ length: store.ISSUE_ATTEMPTS - 1 }, (_, i) =>
+      store.issueRetryDelayMs(i + 1, () => 0),
+    ),
+    Array.from({ length: store.ISSUE_ATTEMPTS - 1 }, () => 0),
+  );
+  const top = Array.from({ length: store.ISSUE_ATTEMPTS - 1 }, (_, i) =>
+    store.issueRetryDelayMs(i + 1, () => 0.999999),
+  );
+  assert.deepEqual(top, [4, 9, 19, 39, 79, 99, 99]);
+  assert.ok(top.reduce((sum, ms) => sum + ms, 0) < 400);
+  assert.deepEqual(
+    [...store.RETRYABLE_ERRNOS].toSorted((a, b) => a - b),
+    [1062, 1205, 1213],
+  );
+});
+
 void test("refusals are value-free and write nothing", async () => {
   await assert.rejects(
     store.issueSignupCheckoutLink(writer, {
