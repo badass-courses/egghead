@@ -66,7 +66,8 @@ const membershipStatements = new Set([
   "insert into `egghead_VerificationToken` (`identifier`, `token`, `expires`, `createdAt`) values (?, ?, ?, ?)",
   "select `egghead_NativeSignupIntent`.`identityHmac` from `egghead_NativeSignupIntent` inner join `egghead_ErasureSuppression` on (`egghead_ErasureSuppression`.`hmac` = `egghead_NativeSignupIntent`.`identityHmac` and `egghead_ErasureSuppression`.`liftedAt` is null) limit ?",
   "select `identityHmac` from `egghead_NativeSignupIntent` where (`egghead_NativeSignupIntent`.`state` in (?) and `egghead_NativeSignupIntent`.`expiresAt` < ?) limit ?",
-  "select `intentId`, `state` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`identityHmac` = ? for update",
+  // M7: the start reads the bound account with the intent.
+  "select `intentId`, `state`, `userId` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`identityHmac` = ? for update",
   "update `egghead_NativeSignupIntent` set `intentId` = ?, `email` = ?, `state` = ?, `expiresAt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
   // Scheduled retention (sweepNativeSignupIntents): candidates read without
   // locks, then locked by primary key and written with every condition re-checked.

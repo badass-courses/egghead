@@ -76,6 +76,16 @@ export async function planSignupStartEmail(
     now,
   });
   if (issued.kind === "parked") return { kind: "payment_received" };
+  // M7: paid and fulfilled since the route read. Its own account gets a
+  // sign-in link; an address that account no longer has goes to Rails.
+  if (issued.kind === "fulfilled") {
+    const userId = await deps.existingUserId(input.emailNormalized);
+    if (!userId) return rails;
+    return {
+      kind: "sign_in",
+      url: signInLinkUrl(input.origin, await deps.issueSignInLink({ userId, now }), input.plan),
+    };
+  }
   return {
     kind: "continue_checkout",
     url: signupCheckoutUrl(input.origin, issued.linkToken, input.plan),
