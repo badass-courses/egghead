@@ -441,26 +441,63 @@ await test("an owner-planned seat reduction applies on the matching Stripe updat
   assert.deepEqual(await activeGrantUsers(seeded), ["member-b", "owner"]);
 });
 
-await test("an unplanned reduction pauses team access until the owner picks who stays", async () => {
+/** The logged lines carrying one alert or receipt code. */
+function lines(spy: { mock: { calls: { arguments: unknown[] }[] } }, code: string) {
+  return spy.mock.calls
+    .map((call) => String(call.arguments[0]))
+    .filter((line) => line.includes(code + " "));
+}
+
+await test("an unplanned seat cut keeps everyone's access, tells the desk once, and clears when the owner picks", async () => {
   const seeded = await seed({ seats: 3, assigned: ["owner", "member-a", "member-b"] });
-  await reconcileAs(billing(seeded, { seats: 3, event: { id: "evt_seed", createdAt: 100 } }));
-  await reconcileAs(billing(seeded, { seats: 2, event: { id: "evt_cut", createdAt: 200 } }));
-  assert.deepEqual(await activeGrantUsers(seeded), []);
-  assert.equal(
-    (
-      await store.prepareReduction({
-        subscriptionId: seeded.subscriptionId,
-        ownerId: "owner",
-        seats: 2,
-        retainedUserIds: ["owner", "member-a"],
-      })
-    ).status,
-    "prepared",
-  );
-  assert.deepEqual(await activeGrantUsers(seeded), ["member-a", "owner"]);
+  const alerts = mock.method(console, "error", () => {});
+  const receipts = mock.method(console, "info", () => {});
+  try {
+    await reconcileAs(billing(seeded, { seats: 3, event: { id: "evt_seed", createdAt: 100 } }));
+    await reconcileAs(billing(seeded, { seats: 2, event: { id: "evt_cut", createdAt: 200 } }));
+    assert.deepEqual(await activeGrantUsers(seeded), ["member-a", "member-b", "owner"]);
+    assert.equal(lines(alerts, "alert=team-over-capacity").length, 1);
+    // Value-free: the local subscription id only, never a Stripe id.
+    assert.equal(
+      lines(alerts, "alert=team-over-capacity")[0],
+      `[egghead-subscriptions] alert=team-over-capacity ${JSON.stringify({ subscriptionId: seeded.subscriptionId })}`,
+    );
+    // Still over capacity on the next event: no second alert, nobody cut off.
+    await reconcileAs(
+      billing(seeded, { seats: 2, event: { id: "evt_cut_again", createdAt: 300 } }),
+    );
+    assert.deepEqual(await activeGrantUsers(seeded), ["member-a", "member-b", "owner"]);
+    assert.equal(lines(alerts, "alert=team-over-capacity").length, 1);
+    assert.equal(
+      (
+        await store.prepareReduction({
+          subscriptionId: seeded.subscriptionId,
+          ownerId: "owner",
+          seats: 2,
+          retainedUserIds: ["owner", "member-a"],
+        })
+      ).status,
+      "prepared",
+    );
+    assert.deepEqual(await activeGrantUsers(seeded), ["member-a", "owner"]);
+    assert.equal(lines(receipts, "receipt=team-over-capacity-cleared").length, 1);
+    // A later cut enters again, and the desk hears again.
+    await reconcileAs(billing(seeded, { seats: 1, event: { id: "evt_recut", createdAt: 400 } }));
+    assert.deepEqual(await activeGrantUsers(seeded), ["member-a", "owner"]);
+    assert.equal(lines(alerts, "alert=team-over-capacity").length, 2);
+    // Over capacity and then unpaid: nobody keeps a grant.
+    await reconcileAs(
+      billing(seeded, { seats: 1, status: "unpaid", event: { id: "evt_lapse", createdAt: 500 } }),
+    );
+    assert.deepEqual(await activeGrantUsers(seeded), []);
+    assert.equal(lines(alerts, "alert=team-over-capacity").length, 2);
+  } finally {
+    alerts.mock.restore();
+    receipts.mock.restore();
+  }
 });
 
-await test("a paused team's owner gets the paused pricing panel, and it clears once they choose", async () => {
+await test("an over-capacity team's owner gets the over-capacity pricing panel, and it clears once they choose", async () => {
   const { pricingPanel } = await import("../apps/web/src/subscriptions/pricing-state");
   const owner = `paused-owner-${RUN}`;
   await pool.query(`INSERT INTO egghead_User (id, email) VALUES (?, ?)`, [
@@ -480,10 +517,11 @@ await test("a paused team's owner gets the paused pricing panel, and it clears o
       hasCurrentSubscription: Boolean(current),
       optionCount: 1,
       checkoutOpen: true,
-      ownedTeamPaused: team !== null && team.id === current?.id && team.capacityReviewRequired,
+      ownedTeamOverCapacity:
+        team !== null && team.id === current?.id && team.capacityReviewRequired,
     });
   };
-  assert.equal(await panelFor(), "paused");
+  assert.equal(await panelFor(), "over-capacity");
   await store.prepareReduction({
     subscriptionId: seeded.subscriptionId,
     ownerId: owner,
@@ -772,7 +810,7 @@ await test("read paths: NULL-expiry seats count, live billing wins, membership a
   assert.equal(await getCurrentSubscriptionForUser(`org-member-${RUN}`), null);
 });
 
-await test("a teammate in the buyer's personal org benefits from the team only, and not while it is paused", async () => {
+await test("a teammate in the buyer's personal org benefits from the team only, and not while it is suspended", async () => {
   const organizationId = `personal-leak-${RUN}`;
   const payer = `leak-payer-${RUN}`;
   const teammate = `leak-teammate-${RUN}`;
@@ -792,12 +830,12 @@ await test("a teammate in the buyer's personal org benefits from the team only, 
   await reconcileAs(billing(individual, { seats: 1, event: { id: "evt_leak_i", createdAt: 100 } }));
   await reconcileAs(billing(team, { seats: 2, event: { id: "evt_leak_t", createdAt: 100 } }));
   assert.equal((await getCurrentSubscriptionForUser(teammate))?.id, team.subscriptionId);
-  // An unplanned cut to one seat pauses the team; the teammate has no grant and
-  // must not fall back to the payer's individual subscription.
+  // An unplanned cut to one seat keeps the team's access; the teammate stays on the team.
   await reconcileAs(billing(team, { seats: 1, event: { id: "evt_leak_cut", createdAt: 200 } }));
-  assert.deepEqual(await activeGrantUsers(team), []);
-  assert.equal(await getCurrentSubscriptionForUser(teammate), null);
-  // The same holds while the team is suspended.
+  assert.deepEqual(await activeGrantUsers(team), [payer, teammate]);
+  assert.equal((await getCurrentSubscriptionForUser(teammate))?.id, team.subscriptionId);
+  // While the team is suspended the teammate has no grant and must not fall back
+  // to the payer's individual subscription.
   await reconcileAs(billing(team, { seats: 2, event: { id: "evt_leak_back", createdAt: 300 } }));
   assert.equal((await getCurrentSubscriptionForUser(teammate))?.id, team.subscriptionId);
   await reconcileAs(

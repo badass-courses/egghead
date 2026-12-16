@@ -191,19 +191,38 @@ export function subscriptionNeedsCapacityReview(state: SubscriptionState) {
   return state.assignments.length > state.seats;
 }
 
+/**
+ * Who holds a grant. Only the paid-through rule decides: a lapsed, cancelled or
+ * unpaid subscription grants nobody. A roster above the paid seats (an unplanned
+ * seat cut) keeps everyone's access until the owner picks who stays, as Rails
+ * does; invites stay paused and the desk is alerted (`capacityChange`).
+ */
 export function subscriptionBeneficiaries(state: SubscriptionState, now: number) {
-  if (
-    !accessGranted(
-      strictPaidThroughRule.evaluate({
-        status: state.status,
-        paidThroughAt: state.currentPeriodEnd,
-        now: now / 1000,
-      }),
-    ) ||
-    subscriptionNeedsCapacityReview(state)
-  )
-    return [];
+  if (!subscriptionGrantsAccess(state, now)) return [];
   return state.assignments.map((assignment) => assignment.userId);
+}
+
+/** The paid-through rule that decides grants. Pages reuse it so copy never promises more. */
+export function subscriptionGrantsAccess(state: SubscriptionState, now: number) {
+  return accessGranted(
+    strictPaidThroughRule.evaluate({
+      status: state.status,
+      paidThroughAt: state.currentPeriodEnd,
+      now: now / 1000,
+    }),
+  );
+}
+
+/** Entering or leaving over capacity across one write; null when neither. */
+export function capacityChange(
+  before: SubscriptionState,
+  after: SubscriptionState,
+): "entered" | "cleared" | null {
+  const was = subscriptionNeedsCapacityReview(before);
+  const is = subscriptionNeedsCapacityReview(after);
+  if (!was && is) return "entered";
+  if (was && !is) return "cleared";
+  return null;
 }
 
 export function assignSubscriptionSeat(
@@ -266,7 +285,8 @@ export function prepareSubscriptionReduction(
     )
   )
     return { status: "invalid-selection", state } as const;
-  // An unplanned external reduction pauses grants until the owner resolves its roster.
+  // An unplanned external reduction leaves the roster over capacity (access kept,
+  // invites paused) until the owner resolves it; their pick applies at once.
   const capacityReview = subscriptionNeedsCapacityReview(state) && seats === state.seats;
   if (capacityReview)
     return {

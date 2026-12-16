@@ -12,10 +12,10 @@ import { isTeamSubscription, teamSubscriptionFieldsSchema } from "./team-contrac
 import { LEGACY_GRANT_READ_LIMIT, rowAvailableSeats, rowInviteState } from "./legacy-adoption";
 import {
   subscriptionAvailableSeats,
-  subscriptionNeedsCapacityReview,
   subscriptionStateSchema,
   type InviteSeatState,
 } from "./lifecycle";
+import { overCapacityFlags } from "./over-capacity-copy";
 import { getSubscriptionStore } from "./store";
 
 export type TeamSubscriptionMember = {
@@ -30,6 +30,8 @@ export type TeamSubscriptionMember = {
 export type OwnedTeamSubscription = {
   availableSeats: number;
   capacityReviewRequired: boolean;
+  /** Over capacity and still granting access (the lifecycle's paid-through rule). */
+  capacityAccessKept: boolean;
   reductionSeats: number | null;
   id: string;
   members: TeamSubscriptionMember[];
@@ -300,7 +302,9 @@ export async function getOwnedTeamSubscription(
           grants: allSeatEntitlements,
           now: Date.now(),
         }),
-    capacityReviewRequired: state.success && subscriptionNeedsCapacityReview(state.data),
+    ...(state.success
+      ? overCapacityFlags(state.data, Date.now())
+      : { capacityReviewRequired: false, capacityAccessKept: false }),
     reductionSeats: state.success ? (state.data.reduction?.seats ?? null) : null,
     id: ownedSubscription.id,
     members,

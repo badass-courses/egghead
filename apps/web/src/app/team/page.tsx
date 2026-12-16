@@ -8,6 +8,7 @@ import { Container } from "@egghead/ui/container";
 
 import { getCurrentUser } from "../../coursebuilder/current-user";
 import { getSiteUrl } from "../../coursebuilder/stripe-provider";
+import { overCapacityCopy } from "../../subscriptions/over-capacity-copy";
 import { getOwnedTeamSubscription } from "../../subscriptions/team";
 import { createTeamInviteToken } from "../../subscriptions/team-invite-token";
 import { teamWritesAllowed } from "../../subscriptions/write-policy";
@@ -190,8 +191,7 @@ async function TeamContent({ searchParams }: { searchParams: Promise<TeamSearchP
 
         {team.capacityReviewRequired ? (
           <p role="alert" className="rounded-xl border border-border-strong p-4">
-            Your billing seat count is lower than your roster. Team access is paused until you
-            select the members to retain below.
+            {overCapacityCopy(team.capacityAccessKept).teamBanner}
           </p>
         ) : null}
 
