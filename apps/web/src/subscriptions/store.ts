@@ -118,7 +118,6 @@ function dataError(code: SubscriptionDataError["code"], message: string): never 
   throw new SubscriptionDataError(code, message);
 }
 
-/** The subscription's Stripe identity, read without a transaction or lock. */
 /**
  * A row CourseBuilder must not act on for a handover (S5 r2 F-a, r3 B1): handed
  * back to Rails, or carrying a `handover` key that does not decode. The second
@@ -131,6 +130,7 @@ function refusedForHandover(fields: unknown, subscriptionId: string) {
   return state === "released" || state === "malformed";
 }
 
+/** The subscription's Stripe identity, read without a transaction or lock. */
 async function readIdentity(database: Database, subscriptionId: string) {
   const [identity] = await database
     .select({
