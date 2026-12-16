@@ -27,6 +27,11 @@ import {
   reviewedBlockerExceptionSchema,
   reviewedExceptionFailure,
 } from "./erasure-cb-exceptions";
+import {
+  NATIVE_REQUEST_SOURCE,
+  applyNativeRequests,
+  readNativeRequests,
+} from "./erasure-cb-native-request";
 import { pathToFileURL } from "node:url";
 import { performance } from "node:perf_hooks";
 import { z } from "zod";
@@ -93,6 +98,7 @@ import {
   refuse,
   errorCode,
   ErasureError,
+  sourceFingerprint,
 } from "./erasure-cb-evidence";
 
 import { assertSubjectPin, readPinnedSubjects, selectSubjects } from "./erasure-cb-subjects";
@@ -118,6 +124,14 @@ const receiptSchema = z.object({
   mode: z.literal("dry-run"),
   asOf: z.iso.datetime(),
   creationExceptionSha256: z.string().nullable(),
+  // The pinned CourseBuilder-native request file (erasure-cb-native-request.ts).
+  nativeRequestSha256: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .nullable()
+    .optional(),
+  // A native preflight receipt is the writer's eligibility evidence, never an apply plan.
+  nativePreflight: z.boolean().optional(),
   source: z.string(),
   schema: z.string(),
   railsEvidenceSha256: z.string(),
@@ -141,6 +155,11 @@ const pinnedPlanSchema = z.object({
   receiptSha256: z.string(),
   creationExceptionSha256: z.string().nullable().optional(),
   reviewedBlockerExceptions: z.array(reviewedBlockerExceptionSchema).default([]),
+  nativeRequestSha256: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .nullable()
+    .optional(),
   subjectSha256: z
     .string()
     .regex(/^[a-f0-9]{64}$/)
@@ -189,13 +208,6 @@ export function openPlan(value: string, key: string, purpose: SealedPurpose = "p
       decipher.update(Buffer.from(sealed.ciphertext, "hex")),
       decipher.final(),
     ]).toString(),
-  );
-}
-export function sourceFingerprint(raw: string, key: string, branch: string): string {
-  const url = new URL(raw);
-  return keyed(
-    { host: url.hostname, port: url.port || "3306", database: url.pathname, branch },
-    key,
   );
 }
 export function assertApplicable(input: {
@@ -483,6 +495,9 @@ export async function runCli(
       "max-lock-round-trips": { type: "string" },
       "creation-exceptions": { type: "string" },
       "creation-exceptions-sha": { type: "string" },
+      "native-requests": { type: "string" },
+      "native-requests-sha": { type: "string" },
+      "native-preflight": { type: "boolean", default: false },
       "record-index-suppression-key": { type: "boolean", default: false },
     },
   }).values;
@@ -498,6 +513,13 @@ export async function runCli(
   if (args.apply && env["EGGHEAD_ERASURE_OPERATOR"] !== "Lockjaw")
     refuse("LOCKJAW_OPERATOR_REQUIRED");
   if (args.apply && args["readback-only"]) refuse("READBACK_ONLY_NOT_APPLY");
+  // Native preflight (Sol r1): the writer's read-only eligibility run, before any
+  // suppression row exists. Dry run only.
+  const nativePreflight = args["native-preflight"];
+  if (nativePreflight && (args.apply || args["readback-only"] !== undefined || recordKey))
+    refuse("NATIVE_PREFLIGHT_DRY_RUN_ONLY");
+  if (nativePreflight && (!args["native-requests"] || !args["native-requests-sha"]))
+    refuse("NATIVE_REQUEST_PIN_REQUIRED");
   // Readback verifies the saved plan and current DB state, not fresh Rails facts.
   if (
     args["readback-only"] &&
@@ -626,6 +648,17 @@ export async function runCli(
       sha(sealed.reviewedBlockerExceptions) !== sha(reviewedBlockerExceptions))
   )
     refuse("SEALED_CREATION_EXCEPTION_CHANGED");
+  // Native requests: pinned by their exact bytes, and identical at apply.
+  const nativeRequests =
+    args["native-requests"] || args["native-requests-sha"]
+      ? readNativeRequests(args["native-requests"], args["native-requests-sha"])
+      : null;
+  const nativeRequestSha256 = nativeRequests?.sha256 ?? null;
+  if (pinned && (pinned.nativeRequestSha256 ?? null) !== nativeRequestSha256)
+    refuse("NATIVE_REQUEST_CHANGED");
+  if (sealed && (sealed.nativeRequestSha256 ?? null) !== nativeRequestSha256)
+    refuse("SEALED_NATIVE_REQUEST_CHANGED");
+  if (pinned?.nativePreflight === true) refuse("NATIVE_PREFLIGHT_RECEIPT_NOT_APPLICABLE");
   const openConnection = deps.connect ?? connect;
   const writeMode = (args.apply && !args["readback-only"]) || recordKey;
   let db = await openConnection(raw, writeMode ? "read-write" : "read-only");
@@ -710,7 +743,31 @@ export async function runCli(
         ...(deps.beforeRead ? { beforeRead: deps.beforeRead } : {}),
       });
     }
+    // Preflight: each request stands in as an unlifted native tombstone, in
+    // memory only. An existing row (lifted or not) means the writer would refuse.
+    const provisional = new Set(
+      nativePreflight ? (nativeRequests?.file.requests.map((request) => request.hmac) ?? []) : [],
+    );
+    if (provisional.size) {
+      const existing = await queryRows(
+        db,
+        `SELECT hmac FROM egghead_ErasureSuppression WHERE hmac IN (${[...provisional].map(() => "?").join(", ")})`,
+        [...provisional],
+      );
+      if (existing.length) refuse("NATIVE_REQUEST_ALREADY_SUPPRESSED");
+    }
+    const withProvisional = (snapshot: Snapshot, hmac: string): Snapshot =>
+      provisional.has(hmac)
+        ? {
+            ...snapshot,
+            egghead_ErasureSuppression: [
+              ...(snapshot["egghead_ErasureSuppression"] ?? []),
+              { hmac, source: NATIVE_REQUEST_SOURCE, createdAt: null, liftedAt: null },
+            ],
+          }
+        : snapshot;
     const discovery = await discover(db, columns, key, {
+      requiredHashes: [...provisional],
       onReadTimeout: async (error) => {
         emit({ event: "discovery_read_held", code: errorCode(error) });
         await reconnect();
@@ -748,10 +805,20 @@ export async function runCli(
         railsFile.facts.some((row) => !fullHmacs.has(row.hmac)))
     )
       refuse("RAILS_CANDIDATE_SET_MISMATCH");
-    const preAxiomEnabled =
-      railsFile?.facts.some(
-        ({ evidence }) => evidence.preAxiomBindings !== undefined && evidence.erasureAt === null,
-      ) ?? false;
+    // An eligible native request supplies its subject's erasure time; an
+    // ineligible one holds that subject only. Resolve it before the pre-Axiom
+    // guard, so a native subject's request time counts there (Macroscope M1).
+    const native = railsFile
+      ? applyNativeRequests({
+          requests: nativeRequests?.file.requests ?? [],
+          rails: new Map(railsFile.facts.map((row) => [row.hmac, row.evidence])),
+          candidates: new Set([...matches.values()].map((match) => match.hmac)),
+          asOf,
+        })
+      : null;
+    const preAxiomEnabled = [...(native?.rails.values() ?? [])].some(
+      (evidence) => evidence.preAxiomBindings !== undefined && evidence.erasureAt === null,
+    );
     // A peer's unread closure is missing batch-wide coverage, not evidence of absence.
     if (preAxiomEnabled && matches.size < discovery.matches.size)
       refuse("PRE_AXIOM_UNSELECTED_CLOSURES_UNREAD");
@@ -785,8 +852,10 @@ export async function runCli(
       });
       return 2;
     }
-    if (!railsFile || !railsBytes) refuse("RAILS_EVIDENCE_PIN_REQUIRED");
-    const rails = new Map(railsFile.facts.map((row) => [row.hmac, row.evidence]));
+    if (!railsFile || !railsBytes || !native) refuse("RAILS_EVIDENCE_PIN_REQUIRED");
+    const rails = native.rails;
+    for (const [hmac, codes] of native.findings)
+      findings.set(hmac, [...(findings.get(hmac) ?? []), ...codes]);
     const exceptionFailure = reviewedExceptionFailure({
       entries: reviewedBlockerExceptions,
       erasures: new Map(
@@ -811,24 +880,31 @@ export async function runCli(
     ) => {
       const deadlineAt = performance.now() + readBudget;
       await deps.beforeRead?.(phase, id, db);
-      return targeted({
-        db,
-        columns,
-        id,
-        match,
-        discovery,
-        deadlineAt,
-        legacyIndex: { access: legacyIndex, rail: rails.get(match.hmac) },
-      });
+      return withProvisional(
+        await targeted({
+          db,
+          columns,
+          id,
+          match,
+          discovery,
+          deadlineAt,
+          legacyIndex: { access: legacyIndex, rail: rails.get(match.hmac) },
+        }),
+        match.hmac,
+      );
     };
-    const anchors = async (id: string, hmac: string): Promise<Snapshot> => ({
-      egghead_User: await queryRows(db, "SELECT * FROM egghead_User WHERE id=? LIMIT 1", [id]),
-      egghead_ErasureSuppression: await queryRows(
-        db,
-        "SELECT * FROM egghead_ErasureSuppression WHERE hmac=?",
-        [hmac],
-      ),
-    });
+    const anchors = async (id: string, hmac: string): Promise<Snapshot> =>
+      withProvisional(
+        {
+          egghead_User: await queryRows(db, "SELECT * FROM egghead_User WHERE id=? LIMIT 1", [id]),
+          egghead_ErasureSuppression: await queryRows(
+            db,
+            "SELECT * FROM egghead_ErasureSuppression WHERE hmac=?",
+            [hmac],
+          ),
+        },
+        hmac,
+      );
     const timings: {
       prefix: string;
       subject: string;
@@ -847,20 +923,23 @@ export async function runCli(
       try {
         const deadlineAt = performance.now() + readBudget;
         await deps.beforeRead?.("initial", id, db);
-        data = await targeted({
-          db,
-          columns,
-          id,
-          match,
-          discovery,
-          deadlineAt,
-          legacyIndex: { access: legacyIndex, rail: rails.get(match.hmac) },
-          onLocks: (cost) => {
-            lockedRows += cost.rows;
-            lockingRoundTrips += cost.roundTrips;
-            if (lockingRoundTrips > maxLockRoundTrips) refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
-          },
-        });
+        data = withProvisional(
+          await targeted({
+            db,
+            columns,
+            id,
+            match,
+            discovery,
+            deadlineAt,
+            legacyIndex: { access: legacyIndex, rail: rails.get(match.hmac) },
+            onLocks: (cost) => {
+              lockedRows += cost.rows;
+              lockingRoundTrips += cost.roundTrips;
+              if (lockingRoundTrips > maxLockRoundTrips) refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
+            },
+          }),
+          match.hmac,
+        );
       } catch (error) {
         if (isReadBudgetError(error)) {
           emit({ event: "candidate_read_held", code: errorCode(error) });
@@ -1081,14 +1160,20 @@ export async function runCli(
       creationExceptionSha256,
       reviewedCreationSubjects: exceptions?.subjects.length ?? 0,
       reviewedBlockerExceptions: reviewedBlockerExceptions.length,
+      nativeRequestSha256,
+      nativeRequests: nativeRequests?.file.requests.length ?? 0,
       ignoredTables: ignoredTableNames,
       legacyIdentityIndex: legacyIndex.kind,
       retainedWriterPolicies: Object.fromEntries(retainedWriterPolicies),
       stripeMs,
       discoveryMs: scannedMs,
       ...guestLedgerDiagnostics(guestLedger),
+      nativePreflight,
       readyForApply:
-        baseReceipt.groups.delete > 0 && !baseReceipt.blockers.length && !dates.codes.length,
+        !nativePreflight &&
+        baseReceipt.groups.delete > 0 &&
+        !baseReceipt.blockers.length &&
+        !dates.codes.length,
       branch: sourceProof.branch,
       credentialId: sourceProof.credentialId,
       sourceProofSha256: sha(sourceBytes),
@@ -1164,6 +1249,7 @@ export async function runCli(
             receiptSha256: sha(bytes),
             creationExceptionSha256,
             reviewedBlockerExceptions,
+            nativeRequestSha256,
             ...subjectPin,
             targets: plan.candidates.map(({ id, hmac, group }) => ({ id, hmac, group })),
           },
@@ -1310,6 +1396,8 @@ export async function runCli(
       receiptSha256: sha(pinnedBytes),
       creationExceptionSha256,
       reviewedBlockerExceptions: reviewedBlockerExceptions.length,
+      nativeRequestSha256,
+      nativeRequests: nativeRequests?.file.requests.length ?? 0,
       sourceBranch: sourceProof.branch,
       sourceCredentialId: sourceProof.credentialId,
       livenessTable: sourceProof.livenessTable,

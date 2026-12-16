@@ -1,0 +1,424 @@
+// CourseBuilder-native erasure requests (Piston, 3n4r7w65kru5s and 3n4r7yccaduor).
+//
+// A person who only ever had a CourseBuilder account has no Rails erasure, so
+// no Axiom event or custody receipt can certify one. The desk reviews their
+// direct request instead. This module owns that reviewed file, the suppression
+// rows it adds, and the seam that lets an eligible request stand in for the
+// missing erasure time. It never touches custody, Axiom or the Rails contract.
+//
+// Order of work, each step waiting on the one before:
+// 1. Support verifies the person and cancels any live subscription.
+// 2. The desk writes the canonical request file; Lockjaw pins its SHA.
+// 3. A read-only preflight: the CB pass's dry run with `--native-preflight`
+//    treats each request as a provisional tombstone and runs the full
+//    eligibility, Stripe and activity checks (Sol r1).
+// 4. `pnpm erasure:native-request --apply` checks that preflight receipt, then
+//    adds each request's suppression row (source `cb_native_request`). It
+//    writes nothing if any subject would hold, and names why. Sign-in, signup
+//    starts and fulfilment refuse the address from then on.
+// 5. The CB pass runs as usual with `--native-requests` and the same pin.
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import type { RowDataPacket } from "mysql2";
+import mysql, { type Connection } from "mysql2/promise";
+import { z } from "zod";
+import {
+  assertDatabaseUrlForRuntime,
+  getDatabaseUrl,
+  mysqlConnectionOptionsFromUrl,
+} from "../apps/web/src/db/local-docker";
+import { errorCode, refuse, sourceFingerprint } from "./erasure-cb-evidence";
+import type { RailsFacts } from "./erasure-cb-model";
+
+/** The suppression `source` a native request writes. Rails loads use `rails_mailkick`. */
+export const NATIVE_REQUEST_SOURCE = "cb_native_request";
+/** The authority source a qualifying native subject carries in plans and receipts. */
+export const NATIVE_REQUEST_AUTHORITY = "cb-native-request";
+/** The single finding an ineligible request adds; the subject holds, others continue. */
+export const NATIVE_REQUEST_INELIGIBLE = "NATIVE_REQUEST_INELIGIBLE";
+
+const hmacSchema = z.string().regex(/^[a-f0-9]{64}$/);
+export const nativeRequestSchema = z.strictObject({
+  /** The address's suppression HMAC, never the address. */
+  hmac: hmacSchema,
+  /** The person's own request. Date-only means midnight UTC; at most milliseconds. */
+  requestedAt: z.union([
+    z.iso.date(),
+    z.iso.datetime().refine((value) => !/\.\d{4,}Z$/.test(value)),
+  ]),
+  reviewer: z.string().trim().min(1).max(120),
+  /** The desk's case reference; never an address, name or provider id. */
+  supportReference: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+});
+export type NativeRequest = z.infer<typeof nativeRequestSchema>;
+export const nativeRequestFileSchema = z.strictObject({
+  version: z.literal(1),
+  approval: z.string().trim().min(1).max(200),
+  requests: z.array(nativeRequestSchema).min(1).max(100),
+});
+export type NativeRequestFile = z.infer<typeof nativeRequestFileSchema>;
+
+/** The one accepted byte form: requests sorted by HMAC, compact JSON, one newline. */
+export function canonicalNativeRequests(file: NativeRequestFile): string {
+  const parsed = nativeRequestFileSchema.parse(file);
+  return `${JSON.stringify({
+    version: parsed.version,
+    approval: parsed.approval,
+    requests: parsed.requests
+      .map(({ hmac, requestedAt, reviewer, supportReference }) => ({
+        hmac,
+        requestedAt,
+        reviewer,
+        supportReference,
+      }))
+      .toSorted((a, b) => a.hmac.localeCompare(b.hmac)),
+  })}\n`;
+}
+
+/** SHA-256 of the exact bytes (a string is hashed as its UTF-8 bytes). */
+export const nativeRequestSha = (bytes: string | Uint8Array) =>
+  createHash("sha256").update(bytes).digest("hex");
+
+/** Strict UTF-8 without a BOM; anything else refuses rather than being repaired. */
+export function decodeNativeRequestBytes(bytes: Uint8Array): string {
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf)
+    return refuse("NATIVE_REQUEST_FILE_ENCODING");
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return refuse("NATIVE_REQUEST_FILE_ENCODING");
+  }
+}
+
+/** Strict and canonical: duplicate keys, reordering or reformatting all refuse. */
+export function parseNativeRequests(bytes: string): NativeRequestFile {
+  let file: NativeRequestFile;
+  try {
+    file = nativeRequestFileSchema.parse(JSON.parse(bytes));
+  } catch {
+    return refuse("NATIVE_REQUEST_FILE_INVALID");
+  }
+  if (new Set(file.requests.map((request) => request.hmac)).size !== file.requests.length)
+    refuse("NATIVE_REQUEST_FILE_INVALID");
+  if (canonicalNativeRequests(file) !== bytes) refuse("NATIVE_REQUEST_FILE_NONCANONICAL");
+  return file;
+}
+
+/** Reads and pins the file by the SHA of its exact bytes. */
+export function readNativeRequests(path: string | undefined, expected: string | undefined) {
+  if (!path || !expected) return refuse("NATIVE_REQUEST_PIN_REQUIRED");
+  // Sol r1 B1: pin the raw bytes, then decode strictly and require canonical text.
+  const raw = readFileSync(path);
+  if (nativeRequestSha(raw) !== expected) refuse("NATIVE_REQUEST_PIN_REQUIRED");
+  return { file: parseNativeRequests(decodeNativeRequestBytes(raw)), sha256: expected };
+}
+
+/** The writer reads only these fields of the pass's preflight dry-run receipt. */
+const preflightReceiptSchema = z.object({
+  mode: z.literal("dry-run"),
+  asOf: z.iso.datetime(),
+  nativePreflight: z.literal(true),
+  nativeRequestSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  blockers: z.array(z.string()),
+  targets: z.array(
+    z.object({
+      prefix: z.string().regex(/^[a-f0-9]{16}$/),
+      group: z.string(),
+      blockers: z.array(z.string()),
+    }),
+  ),
+});
+/**
+ * Macroscope M2: the preflight must have read the database the writer is about
+ * to write. The writer's `--confirm-database` must name its own URL's database,
+ * and its URL must give the preflight's source fingerprint (host, port,
+ * database, branch; not credentials). A staging preflight never authorizes a
+ * production write.
+ *
+ * PlanetScale branch credentials share host, port and database, so the URL
+ * can't tell branches apart (PR 177 fix r1, B1). The operator names the target
+ * branch independently with `--confirm-branch`; it must equal the receipt's
+ * branch, and the fingerprint is recomputed under the confirmed branch.
+ */
+export function checkPreflightSource(input: {
+  receiptBytes: Uint8Array;
+  databaseUrl: string;
+  key: string;
+  confirmDatabase: string;
+  confirmBranch: string;
+}): void {
+  let receipt: { source: string; branch: string };
+  try {
+    receipt = z
+      .object({ source: z.string().regex(/^[a-f0-9]{64}$/), branch: z.string().min(1) })
+      .parse(JSON.parse(decodeNativeRequestBytes(input.receiptBytes)));
+  } catch {
+    return refuse("NATIVE_PREFLIGHT_RECEIPT_INVALID");
+  }
+  if (new URL(input.databaseUrl).pathname.slice(1) !== input.confirmDatabase)
+    refuse("NATIVE_REQUEST_WRONG_DATABASE");
+  if (receipt.branch !== input.confirmBranch) refuse("NATIVE_REQUEST_WRONG_BRANCH");
+  if (sourceFingerprint(input.databaseUrl, input.key, input.confirmBranch) !== receipt.source)
+    refuse("NATIVE_PREFLIGHT_SOURCE_MISMATCH");
+}
+
+/** How long a preflight stays usable: eligibility can change, so keep it short. */
+export const NATIVE_PREFLIGHT_MAX_AGE_MS = 60 * 60 * 1000;
+export type NativePreflightHold = {
+  readonly supportReference: string;
+  readonly prefix: string;
+  readonly reason: string;
+};
+
+/**
+ * Sol r1: the writer adds suppression only for subjects the pass would erase.
+ * The preflight receipt must be the pass's own dry run under `--native-preflight`
+ * for this exact request file, fresh, with no run-level blocker, and every
+ * request must be a `delete` target with no blocker. Returns every subject
+ * that would hold, with a value-free reason; the writer writes nothing then.
+ */
+export function checkNativePreflight(input: {
+  receiptBytes: Uint8Array;
+  receiptSha: string | undefined;
+  requests: readonly NativeRequest[];
+  requestSha: string;
+  now: number;
+}): NativePreflightHold[] {
+  if (!input.receiptSha || nativeRequestSha(input.receiptBytes) !== input.receiptSha)
+    return refuse("NATIVE_PREFLIGHT_PIN_REQUIRED");
+  let receipt: z.infer<typeof preflightReceiptSchema>;
+  try {
+    receipt = preflightReceiptSchema.parse(
+      JSON.parse(decodeNativeRequestBytes(input.receiptBytes)),
+    );
+  } catch {
+    return refuse("NATIVE_PREFLIGHT_RECEIPT_INVALID");
+  }
+  if (receipt.nativeRequestSha256 !== input.requestSha) refuse("NATIVE_PREFLIGHT_FILE_MISMATCH");
+  const age = input.now - Date.parse(receipt.asOf);
+  if (age < 0 || age > NATIVE_PREFLIGHT_MAX_AGE_MS) refuse("NATIVE_PREFLIGHT_EXPIRED");
+  if (receipt.blockers.length) refuse("NATIVE_PREFLIGHT_RUN_BLOCKED");
+  return input.requests.flatMap((request) => {
+    const prefix = request.hmac.slice(0, 16);
+    const targets = receipt.targets.filter((target) => target.prefix === prefix);
+    const target = targets[0];
+    const reason =
+      targets.length !== 1 || !target
+        ? "NO_SINGLE_TARGET"
+        : [
+            target.group === "delete" ? null : `GROUP:${target.group}`,
+            target.blockers.length ? `BLOCKED:${target.blockers.toSorted().join(",")}` : null,
+          ]
+            .filter((part) => part !== null)
+            .join(";");
+    return reason ? [{ supportReference: request.supportReference, prefix, reason }] : [];
+  });
+}
+
+/** A request's moment as epoch ms; date-only is midnight UTC. */
+export function requestedAtMs(request: NativeRequest): number {
+  return Date.parse(request.requestedAt);
+}
+
+/** True only when Rails has no trace of this subject at all. The model still
+ * checks the CB side (no Rails binding on the user, no index row, the
+ * suppression row's source).
+ *
+ * The exporter's `coverage` is `complete` only for exactly one Rails user, so a
+ * subject with none is always `partial`; and `resolvedRailsUserId` is null for
+ * none or several. Only `railsUserCount === 0` proves none, so it is required,
+ * and `partial` is accepted only then. Evidence without the count never
+ * qualifies. */
+export function railsNeverKnew(rail: RailsFacts | undefined): boolean {
+  return (
+    rail !== undefined &&
+    rail.railsUserCount === 0 &&
+    (rail.coverage === "complete" || rail.coverage === "partial") &&
+    rail.erasureAt === null &&
+    rail.authoritySource === undefined &&
+    rail.authorityConflict !== true &&
+    rail.custodyUnresolvedUpperBound !== true &&
+    (rail.preAxiomBindings?.length ?? 0) === 0 &&
+    (rail.preAxiomUnresolvedBindings ?? 0) === 0 &&
+    (rail.resolvedRailsUserId ?? null) === null &&
+    rail.userCreatedAt === null &&
+    rail.lastSignInAt === null &&
+    rail.importedAt === null &&
+    rail.customerIds.length === 0 &&
+    (rail.subscriptionIds?.length ?? 0) === 0 &&
+    rail.subscriptions.length === 0 &&
+    rail.purchases.length === 0
+  );
+}
+
+/**
+ * Lets each eligible request supply its subject's erasure time: the request
+ * moment becomes `erasureAt`, so Stripe evidence and activity checks use it as
+ * the boundary, and the authority source is `cb-native-request`.
+ *
+ * Refuses the run when a request names no selected candidate or carries an
+ * impossible date, since the reviewed file and the run disagree. An ineligible
+ * subject only holds, with `NATIVE_REQUEST_INELIGIBLE`, and others continue.
+ */
+export function applyNativeRequests(input: {
+  requests: readonly NativeRequest[];
+  rails: ReadonlyMap<string, RailsFacts>;
+  candidates: ReadonlySet<string>;
+  asOf: number;
+}): { rails: Map<string, RailsFacts>; findings: Map<string, string[]> } {
+  const rails = new Map(input.rails);
+  const findings = new Map<string, string[]>();
+  for (const request of input.requests) {
+    if (!input.candidates.has(request.hmac)) refuse("NATIVE_REQUEST_SUBJECT_NOT_DISCOVERED");
+    const at = requestedAtMs(request);
+    if (!Number.isFinite(at) || at > input.asOf) refuse("NATIVE_REQUEST_DATE_INVALID");
+    const rail = rails.get(request.hmac);
+    if (!rail || !railsNeverKnew(rail)) {
+      findings.set(request.hmac, [NATIVE_REQUEST_INELIGIBLE]);
+      continue;
+    }
+    rails.set(request.hmac, {
+      ...rail,
+      // The exporter's `partial` here only means "not exactly one user"; with a
+      // count of zero, Rails holds no user and so no Rails money to miss.
+      coverage: "complete",
+      erasureAt: new Date(at).toISOString(),
+      authoritySource: NATIVE_REQUEST_AUTHORITY,
+    });
+  }
+  return { rails, findings };
+}
+
+const suppressionRows = z.array(
+  z.strictObject({
+    hmac: hmacSchema,
+    source: z.string(),
+    liftedAt: z.union([z.date(), z.string()]).nullable(),
+  }),
+);
+
+/**
+ * Adds one suppression row per request, in the caller's transaction.
+ *
+ * Any existing row for a request's HMAC refuses the whole batch, lifted or
+ * not: an existing row means Rails, or an earlier request, already owns the
+ * subject, and a lifted one needs the shared re-arm operation, never an upsert
+ * (docs/runbooks/erasure-cb-pass.md). Reads back every new row.
+ */
+export async function appendNativeSuppressions(
+  db: Pick<Connection, "execute">,
+  hmacs: readonly string[],
+): Promise<{ written: number }> {
+  z.array(hmacSchema).min(1).max(100).parse(hmacs);
+  if (new Set(hmacs).size !== hmacs.length) refuse("NATIVE_REQUEST_FILE_INVALID");
+  const placeholders = hmacs.map(() => "?").join(", ");
+  const [existing] = await db.execute<RowDataPacket[]>(
+    `SELECT hmac FROM egghead_ErasureSuppression WHERE hmac IN (${placeholders}) FOR UPDATE`,
+    [...hmacs],
+  );
+  if (existing.length) refuse("NATIVE_REQUEST_ALREADY_SUPPRESSED");
+  await db.execute(
+    `INSERT INTO egghead_ErasureSuppression (hmac, source) VALUES ${hmacs.map(() => `(?, '${NATIVE_REQUEST_SOURCE}')`).join(", ")}`,
+    [...hmacs],
+  );
+  const [raw] = await db.execute<RowDataPacket[]>(
+    `SELECT hmac, source, liftedAt FROM egghead_ErasureSuppression WHERE hmac IN (${placeholders})`,
+    [...hmacs],
+  );
+  const rows = suppressionRows.parse(raw);
+  if (
+    rows.length !== hmacs.length ||
+    rows.some(
+      (row) =>
+        !hmacs.includes(row.hmac) || row.source !== NATIVE_REQUEST_SOURCE || row.liftedAt !== null,
+    )
+  )
+    refuse("NATIVE_REQUEST_READBACK_FAILED");
+  return { written: rows.length };
+}
+
+async function main() {
+  const { values } = parseArgs({
+    options: {
+      requests: { type: "string" },
+      "requests-sha": { type: "string" },
+      apply: { type: "boolean", default: false },
+      "confirm-database": { type: "string" },
+      "confirm-branch": { type: "string" },
+      preflight: { type: "string" },
+      "preflight-sha": { type: "string" },
+    },
+  });
+  // Macroscope M3: any read-only mode (`session`, `guard`, or a value the app
+  // would reject) means this process must not write. Checked before anything else.
+  if (values.apply && (process.env["EGGHEAD_DB_READ_ONLY"] ?? "").trim() !== "")
+    refuse("NATIVE_REQUEST_READ_ONLY");
+  const { file, sha256 } = readNativeRequests(values.requests, values["requests-sha"]);
+  const hmacs = file.requests.map((request) => request.hmac);
+  // Sol r1: eligibility first, read-only. Without a passing preflight, write nothing.
+  const preflightBytes = values.preflight ? readFileSync(values.preflight) : null;
+  if (values.apply || preflightBytes) {
+    if (!preflightBytes) refuse("NATIVE_PREFLIGHT_PIN_REQUIRED");
+    const holds = checkNativePreflight({
+      receiptBytes: preflightBytes,
+      receiptSha: values["preflight-sha"],
+      requests: file.requests,
+      requestSha: sha256,
+      now: Date.now(),
+    });
+    if (holds.length) {
+      console.error(JSON.stringify({ event: "native_request_would_hold", holds }));
+      refuse("NATIVE_REQUEST_WOULD_HOLD");
+    }
+  }
+  if (!values.apply) {
+    console.info(JSON.stringify({ mode: "dry-run", requests: hmacs.length, sha256, writes: 0 }));
+    return;
+  }
+  if (
+    process.env["EGGHEAD_ERASURE_NATIVE_REQUEST_APPROVED"] !== "true" ||
+    !values["confirm-database"]
+  )
+    refuse("NATIVE_REQUEST_APPROVAL_REQUIRED");
+  const confirmDatabase = values["confirm-database"];
+  const confirmBranch = values["confirm-branch"];
+  if (!confirmBranch) refuse("NATIVE_REQUEST_BRANCH_REQUIRED");
+  const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+  if (!key) refuse("NATIVE_REQUEST_KEY_REQUIRED");
+  if (!preflightBytes) refuse("NATIVE_PREFLIGHT_PIN_REQUIRED");
+  const databaseUrl = getDatabaseUrl();
+  // The same operator-only maintenance capability as the Rails suppression load.
+  assertDatabaseUrlForRuntime(databaseUrl);
+  checkPreflightSource({
+    receiptBytes: preflightBytes,
+    databaseUrl,
+    key,
+    confirmDatabase,
+    confirmBranch,
+  });
+  const db = await mysql.createConnection(mysqlConnectionOptionsFromUrl(databaseUrl));
+  try {
+    const [identity] = await db.query<RowDataPacket[]>("SELECT DATABASE() AS databaseName");
+    if (identity[0]?.["databaseName"] !== confirmDatabase) refuse("NATIVE_REQUEST_WRONG_DATABASE");
+    await db.beginTransaction();
+    const result = await appendNativeSuppressions(db, hmacs);
+    await db.commit();
+    console.info(JSON.stringify({ mode: "apply", ...result, sha256 }));
+  } catch (error) {
+    await db.rollback();
+    throw error;
+  } finally {
+    await db.end();
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((error: unknown) => {
+    // Codes only: never SQL, parameters, rows or credentials.
+    console.error(JSON.stringify({ event: "native_request_refused", code: errorCode(error) }));
+    process.exitCode = 1;
+  });
+}

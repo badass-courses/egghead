@@ -17,6 +17,12 @@ import {
 } from "./erasure-cb-legacy-index";
 import { reviewedUnknownAccount, type ReviewedBlockerException } from "./erasure-cb-exceptions";
 import {
+  NATIVE_REQUEST_AUTHORITY,
+  NATIVE_REQUEST_INELIGIBLE,
+  NATIVE_REQUEST_SOURCE,
+} from "./erasure-cb-native-request";
+import { scrubSubscriptionFields } from "./erasure-cb-subscription-fields";
+import {
   NATIVE_SIGNUP_INTENT_TABLE,
   isSignupLinkRowFor,
   signupCheckoutIdentifier,
@@ -97,6 +103,7 @@ export type RailsFacts = {
   authorityConflict?: boolean | undefined;
   custodyUnresolvedUpperBound?: boolean | undefined;
   resolvedRailsUserId?: string | null | undefined;
+  railsUserCount?: number | undefined;
   subscriptionIds?: string[];
   importedAt?: string | null;
   erasureAt: string | null;
@@ -393,6 +400,10 @@ export async function buildPlan(input: {
     if (!tombstones.has(hmac)) continue;
     const erasedAt = date(rail?.erasureAt);
     const timeUnknown = erasedAt === null;
+    // A CourseBuilder-native subject: its reviewed request stands in for the
+    // erasure time (erasure-cb-native-request.ts). Its own purchases, sessions
+    // and tokens from before the request are its life, not a return.
+    const native = rail?.authoritySource === NATIVE_REQUEST_AUTHORITY;
     const reviewedAccount = reviewedUnknownAccount({
       entries: input.reviewedBlockerExceptions ?? [],
       subject: keyed(id, key).slice(0, 16),
@@ -410,7 +421,11 @@ export async function buildPlan(input: {
       paidChargesAfterErasure: 0,
       paidChargeIdsAfterErasure: [],
       authorityCommitment: keyed(
-        { erasureAt: rail?.erasureAt ?? null, importedAt: rail?.importedAt ?? null },
+        {
+          erasureAt: rail?.erasureAt ?? null,
+          importedAt: rail?.importedAt ?? null,
+          ...(native ? { source: NATIVE_REQUEST_AUTHORITY } : {}),
+        },
         key,
       ),
       blockers: [...(input.findings?.get(hmac) ?? [])],
@@ -525,6 +540,26 @@ export async function buildPlan(input: {
         ),
       );
     }
+    // A native request covers only a subject Rails never knew: its suppression
+    // row came from a native request, its user has no Rails id, and the legacy
+    // identity index has no row for it. Anything else holds.
+    if (
+      native &&
+      (!rows(snapshot, "ErasureSuppression").some(
+        (row) =>
+          row["hmac"] === hmac &&
+          row["liftedAt"] === null &&
+          row["source"] === NATIVE_REQUEST_SOURCE,
+      ) ||
+        (user["legacyRailsUserId"] ?? null) !== null ||
+        boundRailsId(user) !== null ||
+        // With the index table present, only a keyed read that finds no row
+        // proves Rails never knew the address; with no table there is no row.
+        (columns.some((column) => column.table === LEGACY_INDEX_TABLE) && !indexSubject) ||
+        (selected.get(LEGACY_INDEX_TABLE) ?? []).length > 0) &&
+      !candidate.blockers.includes(NATIVE_REQUEST_INELIGIBLE)
+    )
+      candidate.blockers.push(NATIVE_REQUEST_INELIGIBLE);
     // Native signup: the intent row and the checkout token are keyed by this
     // subject's suppression HMAC, or the intent is linked by userId under
     // another HMAC, whose checkout token goes too (Sol r1 data-3). A sign-in
@@ -565,8 +600,9 @@ export async function buildPlan(input: {
       selected.set(hit.table, current);
     }
     const sessions = rows(snapshot, "Session").filter(owns);
-    // Session has no createdAt. An extant session is unprovable historical activity: preserve.
-    let returned = sessions.length > 0;
+    // Session has no createdAt, so an extant session is unprovable historical
+    // activity: preserve. A native subject's own sessions are deleted with it.
+    let returned = !native && sessions.length > 0;
     const userCreated = date(user["createdAt"]);
     if (!timeUnknown && userCreated === null) candidate.blockers.push("missing user creation date");
     if (afterErasure(userCreated)) returned = true;
@@ -588,6 +624,8 @@ export async function buildPlan(input: {
           "lastUsedAt",
           "expires",
         ]) {
+          // A future expiry (a session or token) is not activity after a request.
+          if (native && name === "expires") continue;
           const timestamp = date(row[name]);
           if (afterErasure(timestamp)) returned = true;
         }
@@ -720,10 +758,23 @@ export async function buildPlan(input: {
     // Preserve the existing safety classification independently of whether a
     // time authority exists. A new authority may fill only the missing authority,
     // never erase an already established money, return or coverage hold.
+    // A native subject's own money before its request is kept as accounting
+    // records, so only a live subscription (Stripe's or CourseBuilder's row)
+    // holds it as paid. Support cancels first.
+    const cbLive = subscriptions.some((row) => {
+      const status = row["status"];
+      return (
+        typeof status === "string" &&
+        ["active", "trialing", "past_due", "unpaid", "incomplete", "paused"].includes(status)
+      );
+    });
+    const paid = native
+      ? candidate.liveSubscriptions > 0 || cbLive
+      : candidate.liveSubscriptions > 0 || railsPaid || recent || stripeState?.recentPaid;
     const reviewedGroup =
       candidate.paidChargesAfterErasure > 0
         ? "charged after erasure"
-        : candidate.liveSubscriptions > 0 || railsPaid || recent || stripeState?.recentPaid
+        : paid
           ? "paid"
           : selfPurchase || returned
             ? "returned"
@@ -818,6 +869,13 @@ export async function buildPlan(input: {
         if (moneyTables.some((s) => table === `egghead_${s}`)) {
           set = {};
           for (const column of Object.keys(row)) {
+            // Reviewed field-level scrub (erasure-cb-subscription-fields.ts).
+            if (table === "egghead_Subscription" && column === "fields") {
+              const scrub = scrubSubscriptionFields(row[column], id, TOMBSTONE);
+              if (scrub.kind === "hold") candidate.blockers.push(scrub.reason);
+              set[column] = scrub.kind === "scrubbed" ? scrub.value : (row[column] ?? null);
+              continue;
+            }
             if (column === "label") set[column] = TOMBSTONE;
             if (column === "userId") set[column] = table === "egghead_Purchase" ? null : TOMBSTONE;
             if (
@@ -965,6 +1023,9 @@ export async function buildPlan(input: {
       candidate.holdReason = "custody_unresolved_upper_bound";
       candidate.group = "erasure-time-unknown";
     } else if (
+      // A native subject has no Rails id by definition; its own rules above
+      // require that the CB user carries no Rails binding either.
+      !native &&
       !timeUnknown &&
       rail?.preAxiomBindings !== undefined &&
       (!rail.resolvedRailsUserId || !boundRailsId(user))

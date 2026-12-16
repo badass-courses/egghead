@@ -47,6 +47,14 @@ export function errorCode(error: unknown): string {
   }
   return "UNEXPECTED_IO_FAILURE";
 }
+/** The database a run reads or writes: host, port, database and branch, keyed. Credentials are not part of it. */
+export function sourceFingerprint(raw: string, key: string, branch: string): string {
+  const url = new URL(raw);
+  return keyed(
+    { host: url.hostname, port: url.port || "3306", database: url.pathname, branch },
+    key,
+  );
+}
 export const sourceProofSchema = z.object({
   verifiedBy: z.literal("Lockjaw"),
   livenessTable: z
@@ -85,6 +93,9 @@ export const railsFactSchema = z.object({
   authoritySource: z.enum(["axiom-completed-deletion-start", "custody-erase-receipt"]).optional(),
   authorityConflict: z.boolean().optional(),
   custodyUnresolvedUpperBound: z.boolean().optional(),
+  // How many Rails users the address resolved to. Absent in older evidence,
+  // which therefore never qualifies a CourseBuilder-native request.
+  railsUserCount: z.number().int().nonnegative().optional(),
   resolvedRailsUserId: z
     .string()
     .regex(/^[1-9][0-9]*$/)
