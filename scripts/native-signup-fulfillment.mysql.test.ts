@@ -1291,3 +1291,133 @@ void test("PR 172 fix r1: a payer whose Stripe address is non-ASCII only before 
     },
   );
 });
+
+// M7: a start whose route read saw no account, racing a fulfilment that
+// commits before the start takes the intent lock.
+const { planSignupStartEmail } = await import("../apps/web/src/signup/native-signup-start");
+
+function racingStart(buyer: Guest, between: () => Promise<void>) {
+  const minted: string[] = [];
+  const readers = liveRouteDeps().routeReaders;
+  const plan = planSignupStartEmail(
+    { emailNormalized: buyer.email, plan: null, origin: "https://egghead.example" },
+    {
+      route: async (email) => {
+        const route = await resolvePaidSignupRouteForTest(email, readers);
+        // The start has its route; fulfilment now runs and commits.
+        await between();
+        return route;
+      },
+      intentStoreReady: async () => true,
+      identityHmac: signupIdentityHmac,
+      issueCheckoutLink: (input) => store.issueSignupCheckoutLink(writer, input),
+      existingUserId: (email) => existingUserId(pool, email),
+      issueSignInLink: async ({ userId }) => {
+        minted.push(userId);
+        return "s".repeat(43);
+      },
+      now: () => new Date(),
+    },
+  );
+  return { plan, minted };
+}
+const { resolvePaidSignupRoute } = await import("../apps/web/src/signup/signup-route");
+const resolvePaidSignupRouteForTest = (email: string, readers: SignupRouteReaders) =>
+  resolvePaidSignupRoute({ emailNormalized: email, now: Date.now() }, readers);
+async function intentRow(buyer: Guest) {
+  const [row] = await rows(
+    "SELECT intentId, state, userId, sessionId FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
+    [buyer.identityHmac],
+  );
+  return row;
+}
+
+void test("M7: a start that read no account before fulfilment committed leaves the paid intent bound; a redelivery replays", async () => {
+  const buyer = await guest("m7");
+  const first: { value?: Awaited<ReturnType<typeof fulfil>> } = {};
+  const start = racingStart(buyer, async () => {
+    first.value = await fulfil(buyer, liveRouteDeps());
+  });
+  const planned = await start.plan;
+  const fulfilled = first.value;
+  assert.ok(fulfilled);
+  // The route the start read was "no account"; it still sends a sign-in link
+  // to the account fulfilment just made, never a checkout link.
+  assert.equal(planned?.kind, "sign_in");
+  assert.deepEqual(start.minted, [fulfilled.userId]);
+  // The intent keeps its id, state, account and paid session.
+  assert.deepEqual(await intentRow(buyer), {
+    intentId: buyer.intentId,
+    state: "fulfilled",
+    userId: fulfilled.userId,
+    sessionId: buyer.sessionId,
+  });
+  assert.equal(
+    (
+      await rows("SELECT identifier FROM egghead_VerificationToken WHERE identifier = ?", [
+        `signup-checkout:${buyer.identityHmac}`,
+      ])
+    ).length,
+    0,
+  );
+  // A redelivery of the original session replays: same rows, nothing new.
+  assert.deepEqual(await fulfil(buyer, liveRouteDeps()), fulfilled);
+  assert.equal((await exactUsers(buyer.email)).length, 1);
+  assert.equal((await subscriptionsFor(fulfilled.userId)).length, 1);
+});
+
+void test("M7: the same race under the intent lock: the start waits behind fulfilment, then leaves its row alone", async () => {
+  const buyer = await guest("m7-lock");
+  const box: { start?: ReturnType<typeof racingStart> } = {};
+  const d = {
+    ...liveRouteDeps(),
+    // Inside fulfilment's transaction, holding the intent lock with the new
+    // account uncommitted: a start reads its route (no account) and queues
+    // on the same intent row. Fulfilment then commits.
+    isSuppressed: async () => {
+      box.start = racingStart(buyer, async () => {});
+      await untilIdentityLockWait(buyer.identityHmac);
+      return false;
+    },
+  };
+  const fulfilled = await fulfil(buyer, d);
+  assert.ok(box.start);
+  assert.equal((await box.start.plan)?.kind, "sign_in");
+  assert.deepEqual(box.start.minted, [fulfilled.userId]);
+  assert.deepEqual(await intentRow(buyer), {
+    intentId: buyer.intentId,
+    state: "fulfilled",
+    userId: fulfilled.userId,
+    sessionId: buyer.sessionId,
+  });
+  assert.deepEqual(await fulfil(buyer, liveRouteDeps()), fulfilled);
+});
+
+/** Until a start's issue is blocked on this identity's intent row. */
+async function untilIdentityLockWait(
+  identityHmac: string,
+  deadline = Date.now() + 10_000,
+): Promise<void> {
+  const waiting = await rows(
+    "SELECT id FROM information_schema.processlist WHERE info LIKE ? AND info LIKE '%for update'",
+    [`%egghead_NativeSignupIntent%${identityHmac}%`],
+  );
+  if (waiting.length > 0) return;
+  if (Date.now() > deadline) throw new Error("The start never reached the intent lock");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  return untilIdentityLockWait(identityHmac, deadline);
+}
+
+void test("M7: a fulfilled intent whose account moved to another address is kept too; the start goes to Rails", async () => {
+  const buyer = await guest("m7-moved");
+  const fulfilled = await fulfil(buyer, liveRouteDeps());
+  await pool.query("UPDATE egghead_User SET email = ? WHERE id = ?", [
+    `${RUN}-m7-moved-elsewhere-${++sequence}@example.invalid`,
+    fulfilled.userId,
+  ]);
+  const start = racingStart(buyer, async () => {});
+  assert.equal((await start.plan)?.kind, "rails_checkout");
+  assert.deepEqual(start.minted, []);
+  assert.equal((await intentRow(buyer))?.["intentId"], buyer.intentId);
+  assert.deepEqual(await fulfil(buyer, liveRouteDeps()), fulfilled);
+});

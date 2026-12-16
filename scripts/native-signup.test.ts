@@ -1108,3 +1108,22 @@ void test("PR 172 M1: a test-mode close refused because the buyer just paid repo
   assert.equal(await expireLocalSignupSession(closed.stripe, "cs_test_1"), "expired");
   assert.deepEqual(closed.calls, ["retrieve", "expire"]);
 });
+
+void test("M7: a start that finds its intent fulfilled since the route read mints no checkout link", async () => {
+  const signedIn = await plan(
+    { kind: "cb_new" },
+    { issueCheckoutLink: async () => ({ kind: "fulfilled" }) },
+  );
+  assert.equal(signedIn.result?.kind, "sign_in");
+  assert.ok(signedIn.calls.includes("user"));
+  assert.ok(signedIn.calls.includes("signin:user-1"));
+  const moved = await plan(
+    { kind: "cb_new" },
+    { issueCheckoutLink: async () => ({ kind: "fulfilled" }), existingUserId: async () => null },
+  );
+  assert.equal(moved.result?.kind, "rails_checkout");
+  assert.equal(
+    moved.calls.some((call) => call.startsWith("signin")),
+    false,
+  );
+});

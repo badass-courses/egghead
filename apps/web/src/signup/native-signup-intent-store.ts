@@ -3,7 +3,7 @@ import { and, eq, gt, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 import { erasureSuppression } from "../db/erasure-suppression";
 import { nativeSignupIntents } from "../db/native-signup-intents";
-import { verificationTokens } from "../db/schema";
+import { users, verificationTokens } from "../db/schema";
 import type { getMembershipDatabase } from "../subscriptions/database";
 import {
   NATIVE_SIGNUP_RETENTION_GRACE_MS,
@@ -44,7 +44,10 @@ export type IssueCheckoutLink =
   /** Send this link value in the "continue to checkout" email. */
   | { readonly kind: "issued"; readonly linkToken: string }
   /** A paid intent awaits review: issue nothing; support owns the follow-up. */
-  | { readonly kind: "parked" };
+  | { readonly kind: "parked" }
+  /** Fulfilled, and its account still exists: issue nothing, and leave the
+   * row (its intent id and paid session) for a redelivery to replay (M7). */
+  | { readonly kind: "fulfilled" };
 
 /**
  * One writer transaction per start. Locks this identity's intent row,
@@ -92,11 +95,28 @@ async function issueOnce(
   const secret = randomBytes(32).toString("base64url");
   return database.transaction(async (tx) => {
     const [intent] = await tx
-      .select({ intentId: nativeSignupIntents.intentId, state: nativeSignupIntents.state })
+      .select({
+        intentId: nativeSignupIntents.intentId,
+        state: nativeSignupIntents.state,
+        userId: nativeSignupIntents.userId,
+      })
       .from(nativeSignupIntents)
       .where(eq(nativeSignupIntents.identityHmac, input.identityHmac))
       .for("update");
     if (intent?.state === "parked") return { kind: "parked" } as const;
+    // M7: a start's route read can predate a fulfilment that commits before
+    // this lock. Re-check here: while the fulfilled intent's account exists,
+    // the row keeps its intent id and paid session, so a redelivery of that
+    // session still replays. Locks the user after the intent, as fulfilment does.
+    if (intent?.state === "fulfilled" && intent.userId !== null) {
+      const [account] = await tx
+        .select({ id: users.id, email: users.email })
+        .from(users)
+        .where(eq(users.id, intent.userId))
+        .limit(1)
+        .for("update");
+      if (account) return { kind: "fulfilled" } as const;
+    }
     // A fulfilled intent whose account was later removed starts over.
     const intentId = intent && intent.state !== "fulfilled" ? intent.intentId : randomUUID();
     if (intent)
