@@ -32,9 +32,15 @@ export function acceptSignupStart(
 ): { ok: true; emailNormalized: string } | { ok: false; error: "invalid-email" | "unconfirmed" } {
   const raw = form.get("email");
   const normalized = typeof raw === "string" ? normalizeSuppressionEmail(raw) : "";
-  // PR 172 H3: ASCII only, whatever the email parser allows. The same field
-  // error for every such address, before any lookup, and nothing is sent.
-  if (!isAsciiEmail(normalized) || !email.safeParse(normalized).success)
+  // PR 172 H3: ASCII only, whatever the email parser allows, checked on the
+  // address as typed: lowercasing turns U+212A KELVIN SIGN into ASCII "k". The
+  // same field error for every such address, before any lookup; nothing is sent.
+  if (
+    typeof raw !== "string" ||
+    !isAsciiEmail(raw.trim()) ||
+    !isAsciiEmail(normalized) ||
+    !email.safeParse(normalized).success
+  )
     return { ok: false, error: "invalid-email" };
   if (form.get("confirmed") !== "1") return { ok: false, error: "unconfirmed" };
   return { ok: true, emailNormalized: normalized };

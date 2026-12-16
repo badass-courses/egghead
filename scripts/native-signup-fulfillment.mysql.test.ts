@@ -1255,3 +1255,39 @@ void test("PR 172 H3: a non-ASCII payer is held, even with an intent started for
     assert.equal((await state(buyer))?.["state"], "session_open", label);
   });
 });
+
+void test("PR 172 fix r1: a payer whose Stripe address is non-ASCII only before lowercasing is held", async () => {
+  await mapInOrder(
+    [
+      ["Kelvin sign", "\u212A"],
+      ["dotted capital I", "\u0130"],
+    ] as const,
+    async ([label, letter]) => {
+      // The intent was started for the lowercased address; Stripe reports the typed one.
+      const n = ++sequence;
+      const lower = `${letter === "\u212A" ? "k" : "i"}${RUN}-typed-${n}@example.invalid`;
+      const buyer = await guest("typed", lower);
+      const typed = `${letter}${lower.slice(1)}`;
+      assert.notEqual(typed, buyer.email, label);
+      const session = expanded(buyer);
+      await rejectsWith(
+        fulfil(buyer, liveRouteDeps(), {
+          ...session,
+          customer: { ...session.customer, email: typed },
+        }),
+        "checkout-buyer-unverified",
+      );
+      assert.equal((await exactUsers(buyer.email)).length, 0, label);
+      assert.equal(
+        (
+          await rows("SELECT id FROM egghead_MerchantCustomer WHERE identifier = ?", [
+            buyer.customerId,
+          ])
+        ).length,
+        0,
+        label,
+      );
+      assert.equal((await state(buyer))?.["state"], "session_open", label);
+    },
+  );
+});

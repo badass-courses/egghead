@@ -8,7 +8,10 @@ import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 
 const PRINTABLE_ASCII = /^[\x21-\x7e]+$/;
 
-/** True for a non-empty address of printable ASCII characters only. */
+/** True for a non-empty address of printable ASCII characters only. Check
+ * the address as given, before lowercasing: U+212A KELVIN SIGN lowercases to
+ * ASCII "k".
+ */
 export function isAsciiEmail(email: string): boolean {
   return PRINTABLE_ASCII.test(email);
 }

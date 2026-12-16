@@ -160,7 +160,9 @@ export function verifyNativeSignupPurchase(
   const intentId = session.metadata.signup_intent_id;
   const email = normalizeSuppressionEmail(session.customer.email);
   if (
-    // PR 172 H3: users.email folds accents, so a non-ASCII payer is held.
+    // PR 172 H3: users.email folds accents, so a non-ASCII payer is held,
+    // judged on Stripe's address as given, before lowercasing (U+212A -> "k").
+    !isAsciiEmail(session.customer.email.trim()) ||
     !isAsciiEmail(email) ||
     !cadence ||
     signed.livemode !== live ||

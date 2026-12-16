@@ -952,6 +952,30 @@ const NON_ASCII = {
   "full-width": "\uff4a\uff4f\uff53\uff45@example.invalid",
   "IDN domain": "jose@ex\u00e4mple.invalid",
 } as const;
+/** Non-ASCII as typed, ASCII once lowercased or nearly so (Sol, PR 172 fix r1). */
+const LOWERS_TO_ASCII = {
+  "Kelvin sign": "\u212Aelvin@example.invalid",
+  "dotted capital I": "\u0130nfo@example.invalid",
+} as const;
+
+void test("PR 172 fix r1: the start judges ASCII on the address as typed, not once lowercased", () => {
+  assert.equal("\u212Aelvin@example.invalid".toLowerCase(), "kelvin@example.invalid");
+  for (const [label, address] of Object.entries(LOWERS_TO_ASCII))
+    for (const typed of [address, `  ${address} `])
+      assert.deepEqual(
+        acceptSignupStart(form({ email: typed, confirmed: "1" })),
+        { ok: false, error: "invalid-email" },
+        label,
+      );
+  // Surrounding whitespace on an ASCII address is still trimmed and accepted.
+  assert.deepEqual(
+    acceptSignupStart(form({ email: "  Kelvin@Example.Invalid ", confirmed: "1" })),
+    {
+      ok: true,
+      emailNormalized: "kelvin@example.invalid",
+    },
+  );
+});
 
 void test("PR 172 H3: the start refuses every non-ASCII address with the same field error and sends nothing", async () => {
   for (const [label, address] of Object.entries(NON_ASCII)) {
