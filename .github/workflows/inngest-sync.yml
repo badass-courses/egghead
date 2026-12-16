@@ -1,0 +1,121 @@
+# Sync Inngest after every production deploy of egghead-web and the builder.
+#
+# Inngest only learns about new or changed functions (triggers, crons,
+# concurrency) when an app is synced: a PUT to its serve route. This workflow
+# makes that PUT and fails the job unless Inngest answers "Successfully
+# registered". The PUT needs no secret: the app's serve handler signs its own
+# registration. See scripts/inngest-sync.ts for the origins and the rules.
+#
+# Triggers:
+# - repository_dispatch from Vercel (vercel.deployment.success / .promoted).
+#   egghead-web emits no GitHub deployments in this repo, so this is its only
+#   deploy signal. A promote also covers Instant Rollback.
+# - deployment_status: the builder's Vercel GitHub Deployments (proven to fire).
+# - schedule: an hourly backstop sync of egghead-web, so a deploy whose
+#   dispatch never arrived is registered within about an hour. It fails only
+#   if the sync fails. Inngest's `modified` flag can't detect a missed deploy
+#   (it reads true on back-to-back syncs of an unchanged app). The builder needs
+#   no backstop: its own /api/cron PUTs its serve route every 5 minutes.
+# - workflow_dispatch: sync one app by hand.
+# - pull_request: unit tests when the script or this workflow changes.
+#
+# repository_dispatch and schedule only run from the default branch.
+name: inngest-sync
+
+on:
+  repository_dispatch:
+    types: [vercel.deployment.success, vercel.deployment.promoted]
+  deployment_status:
+  schedule:
+    - cron: "41 * * * *"
+  workflow_dispatch:
+    inputs:
+      project:
+        description: Vercel project to sync
+        required: true
+        type: choice
+        options:
+          - egghead-web
+          - course-builder-egghead
+  pull_request:
+    paths:
+      - "scripts/inngest-sync*"
+      - ".github/workflows/inngest-sync.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    # Skip preview, beta and other projects before a runner starts. The script
+    # re-checks the event against its own project table.
+    if: >-
+      (github.event_name == 'repository_dispatch'
+        && github.event.client_payload.environment == 'production'
+        && contains(fromJSON('["egghead-web","course-builder-egghead"]'), github.event.client_payload.project.name))
+      || (github.event_name == 'deployment_status'
+        && github.event.deployment_status.state == 'success'
+        && startsWith(github.event.deployment.environment, 'Production')
+        && endsWith(github.event.deployment.environment, 'course-builder-egghead'))
+      || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      # One sync per app at a time; a newer deploy's sync waits, never cancels.
+      group: inngest-sync-${{ github.event.client_payload.project.name || inputs.project || 'course-builder-egghead' }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/inngest-sync.ts
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Sync from the deploy event
+        if: github.event_name != 'workflow_dispatch'
+        run: node scripts/inngest-sync.ts --github-event
+      - name: Sync by hand
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          PROJECT: ${{ inputs.project }}
+        run: node scripts/inngest-sync.ts --project "$PROJECT"
+
+  backstop:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: inngest-sync-egghead-web
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/inngest-sync.ts
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Backstop sync
+        run: node scripts/inngest-sync.ts --project egghead-web
+
+  test:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      LEFTHOOK: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: inngest-sync unit tests
+        run: TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/inngest-sync.test.ts
