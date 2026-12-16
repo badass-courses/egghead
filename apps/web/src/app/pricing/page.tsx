@@ -11,6 +11,7 @@ import { membershipIntervalLabel } from "../../subscriptions/billing";
 import { getCurrentUser } from "../../coursebuilder/current-user";
 import { productionWriterRequested } from "../../subscriptions/production";
 import { proOffer } from "../../subscriptions/public-offer";
+import { OVER_CAPACITY_HEADING, overCapacityCopy } from "../../subscriptions/over-capacity-copy";
 import { pricingPanel } from "../../subscriptions/pricing-state";
 import { membershipWritesAllowed } from "../../subscriptions/write-policy";
 import { subscriptionCheckoutAtRequest } from "../../subscriptions/request-checkout";
@@ -174,9 +175,9 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
         </div>
       ) : panel === "over-capacity" ? (
         <div className="grid gap-3 rounded-2xl bg-well p-5 text-center shadow-well">
-          <p className="font-extrabold">Your team has more members than paid seats.</p>
+          <p className="font-extrabold">{OVER_CAPACITY_HEADING}</p>
           <p className="font-semibold text-muted-foreground">
-            Your team still has access. Choose who keeps a seat.
+            {overCapacityCopy(teamSubscription?.capacityAccessKept === true).pricingBody}
           </p>
           <Link
             className="press inline-flex items-center justify-center rounded-xl border border-border-strong bg-surface-grad px-7 pt-[15px] pb-[13px] font-extrabold shadow-btn-ghost"

@@ -198,17 +198,19 @@ export function subscriptionNeedsCapacityReview(state: SubscriptionState) {
  * does; invites stay paused and the desk is alerted (`capacityChange`).
  */
 export function subscriptionBeneficiaries(state: SubscriptionState, now: number) {
-  if (
-    !accessGranted(
-      strictPaidThroughRule.evaluate({
-        status: state.status,
-        paidThroughAt: state.currentPeriodEnd,
-        now: now / 1000,
-      }),
-    )
-  )
-    return [];
+  if (!subscriptionGrantsAccess(state, now)) return [];
   return state.assignments.map((assignment) => assignment.userId);
+}
+
+/** The paid-through rule that decides grants. Pages reuse it so copy never promises more. */
+export function subscriptionGrantsAccess(state: SubscriptionState, now: number) {
+  return accessGranted(
+    strictPaidThroughRule.evaluate({
+      status: state.status,
+      paidThroughAt: state.currentPeriodEnd,
+      now: now / 1000,
+    }),
+  );
 }
 
 /** Entering or leaving over capacity across one write; null when neither. */

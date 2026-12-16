@@ -60,7 +60,9 @@ a seat increase) logs `receipt=team-over-capacity-cleared`, so a later cut alert
 written after commit, so a lock retry never doubles them (native test: cut, cut again, pick,
 re-cut, lapse). While over capacity, `/pricing` shows the owner an over-capacity panel linking to
 `/team` instead of "Your membership is active" (native test: over capacity after the cut, current
-once the owner chooses). Checkout still refuses them as `existing`. A team stays a team at one seat. The owner does not receive an implicit
+once the owner chooses). `/team` and that panel say the team still has access only while the
+same paid-through rule grants it (`overCapacityFlags`); a lapsed, unpaid or paused over-capacity
+team is only asked to choose who keeps a seat (render test: `team-over-capacity-copy`). Checkout still refuses them as `existing`. A team stays a team at one seat. The owner does not receive an implicit
 team seat. `subscriptionAvailableSeats` is the one availability rule: the seat writer and the
 invite pages (`getTeamInviteDetails`, `getOwnedTeamSubscription`) both use it, so an invite never
 shows a free seat that accepting would refuse. A legacy row without lifecycle state goes through
