@@ -92,16 +92,19 @@ export async function issueSignupCheckoutLink(
   return attemptFrom(1);
 }
 
-/** Worst case: 7 waits under 400 ms in total, on top of the transactions. */
+/** Worst case: 7 waits adding at most 348 ms (4+9+19+39+79+99+99), on top of the transactions. */
 export const ISSUE_ATTEMPTS = 8;
 const RETRY_BASE_MS = 5;
 const RETRY_CAP_MS = 100;
 /**
- * Transient by definition, read from the driver error's errno only:
- * ER_LOCK_DEADLOCK (1213), ER_DUP_ENTRY (1062, a racing insert on the key) and
- * ER_LOCK_WAIT_TIMEOUT (1205). Anything else is a real failure: no retry.
+ * Read from the driver error's errno only: ER_LOCK_DEADLOCK (1213) and
+ * ER_DUP_ENTRY (1062, a racing insert on the key). Both fail fast, so the
+ * backoff bounds the added wait. ER_LOCK_WAIT_TIMEOUT (1205) is deliberately
+ * not here (Sol, PR 180 retry B1): it means the row lock was held for the whole
+ * innodb_lock_wait_timeout (50 s by default), so retrying could hold a signup
+ * for minutes. It fails at once, like anything else.
  */
-export const RETRYABLE_ERRNOS: ReadonlySet<number> = new Set([1213, 1062, 1205]);
+export const RETRYABLE_ERRNOS: ReadonlySet<number> = new Set([1213, 1062]);
 
 /** Full jitter on an exponential step: losers stop re-colliding in lockstep. */
 export function issueRetryDelayMs(attempt: number, random: () => number) {

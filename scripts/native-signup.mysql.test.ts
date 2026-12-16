@@ -365,12 +365,11 @@ function recordingSleep() {
   return { waits, sleep: async (ms: number) => void waits.push(ms) };
 }
 
-void test("retry: deadlock, duplicate key and lock wait timeout retry with backoff, then issue", async () => {
+void test("retry: deadlock and duplicate key retry with backoff, then issue", async () => {
   await mapInOrder(
     [
       { errno: 1213, id: hmac(7010) },
       { errno: 1062, id: hmac(7011) },
-      { errno: 1205, id: hmac(7012) },
     ],
     async ({ errno, id }) => {
       const { waits, sleep } = recordingSleep();
@@ -409,10 +408,12 @@ void test("retry: exhausting every attempt fails value-free with the errno, afte
   assert.equal(await intent(id), null);
 });
 
-void test("retry: a non-retryable driver error or an errno-less error fails at once, no wait", async () => {
+void test("retry: a lock wait timeout, another driver error or an errno-less error fails at once, no wait", async () => {
   await mapInOrder(
     [
       { error: () => driverError(1146), errno: 1146, id: hmac(7030) },
+      // Sol B1: a lock wait timeout already waited innodb_lock_wait_timeout; never again.
+      { error: () => driverError(1205), errno: 1205, id: hmac(7032) },
       { error: () => new Error("no errno"), errno: undefined, id: hmac(7031) },
     ],
     async (row) => {
@@ -430,7 +431,7 @@ void test("retry: a non-retryable driver error or an errno-less error fails at o
   );
 });
 
-void test("retry: backoff is full jitter on 5 ms doubling, capped at 100 ms, under 400 ms in all", () => {
+void test("retry: backoff is full jitter on 5 ms doubling, capped at 100 ms, at most 348 ms in all", () => {
   assert.deepEqual(
     Array.from({ length: store.ISSUE_ATTEMPTS - 1 }, (_, i) =>
       store.issueRetryDelayMs(i + 1, () => 0),
@@ -441,10 +442,13 @@ void test("retry: backoff is full jitter on 5 ms doubling, capped at 100 ms, und
     store.issueRetryDelayMs(i + 1, () => 0.999999),
   );
   assert.deepEqual(top, [4, 9, 19, 39, 79, 99, 99]);
-  assert.ok(top.reduce((sum, ms) => sum + ms, 0) < 400);
+  assert.equal(
+    top.reduce((sum, ms) => sum + ms, 0),
+    348,
+  );
   assert.deepEqual(
     [...store.RETRYABLE_ERRNOS].toSorted((a, b) => a - b),
-    [1062, 1205, 1213],
+    [1062, 1213],
   );
 });
 
