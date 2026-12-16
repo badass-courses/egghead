@@ -48,15 +48,17 @@ permissions:
 jobs:
   sync:
     # Skip preview, beta and other projects before a runner starts. The script
-    # re-checks the event against its own project table.
+    # re-checks the event against its own project table and posts an
+    # "Inngest sync skipped" notice with the reason when it ignores one. The
+    # builder label is exactly BUILDER_DEPLOYMENT_ENVIRONMENT in the script: its
+    # separator is an en dash (U+2013), as Vercel posts it, not a hyphen.
     if: >-
       (github.event_name == 'repository_dispatch'
         && github.event.client_payload.environment == 'production'
         && contains(fromJSON('["egghead-web","course-builder-egghead"]'), github.event.client_payload.project.name))
       || (github.event_name == 'deployment_status'
         && github.event.deployment_status.state == 'success'
-        && startsWith(github.event.deployment.environment, 'Production')
-        && endsWith(github.event.deployment.environment, 'course-builder-egghead'))
+        && github.event.deployment.environment == 'Production – course-builder-egghead')
       || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 10

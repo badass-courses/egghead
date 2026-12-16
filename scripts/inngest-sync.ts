@@ -164,36 +164,64 @@ function field(value: unknown, ...path: string[]): unknown {
   return current;
 }
 
-const BUILDER_DEPLOYMENT_ENVIRONMENT = "Production – course-builder-egghead";
+/**
+ * The builder's GitHub deployment environment, read back from real Vercel
+ * deployments in this repo. The separator is an en dash (U+2013), not a hyphen;
+ * the workflow's `if:` gate must use the same string.
+ */
+export const BUILDER_DEPLOYMENT_ENVIRONMENT = "Production \u2013 course-builder-egghead";
+
+/** What a GitHub event asks for: one app to sync, or nothing and why. */
+export type Resolution =
+  | { readonly kind: "sync"; readonly project: InngestProject }
+  | { readonly kind: "ignored"; readonly reason: string };
+
+/** Show an event value in a reason: quoted, one line, short. */
+function shown(value: unknown): string {
+  return typeof value === "string" ? oneLine(JSON.stringify(value)) : `(${typeof value})`;
+}
+
+const ignored = (reason: string): Resolution => ({ kind: "ignored", reason });
 
 /**
  * Which app, if any, a GitHub event asks us to sync. Preview, beta and unknown
- * projects resolve to nothing.
+ * projects are ignored, with the reason.
  *
  * - `repository_dispatch` from Vercel (`vercel.deployment.success` or
  *   `.promoted`): `client_payload.environment` must be `production` and
  *   `client_payload.project.name` a project in the table.
  * - `deployment_status` (Vercel's GitHub Deployments; only the builder emits
- *   them in this repo): state `success` on `Production – course-builder-egghead`.
+ *   them in this repo): state `success` on exactly `BUILDER_DEPLOYMENT_ENVIRONMENT`.
  */
-export function resolveTargets(event: GithubEvent): InngestProject[] {
+export function resolveEvent(event: GithubEvent): Resolution {
   if (event.name === "repository_dispatch") {
     const action = field(event.payload, "action");
-    if (action !== "vercel.deployment.success" && action !== "vercel.deployment.promoted")
-      return [];
-    if (field(event.payload, "client_payload", "environment") !== "production") return [];
+    if (action !== "vercel.deployment.success" && action !== "vercel.deployment.promoted") {
+      return ignored(`dispatch type ${shown(action)} is not a Vercel success or promote`);
+    }
+    const environment = field(event.payload, "client_payload", "environment");
+    if (environment !== "production") {
+      return ignored(`Vercel environment ${shown(environment)} is not production`);
+    }
     const project = field(event.payload, "client_payload", "project", "name");
-    return isInngestProject(project) ? [project] : [];
+    return isInngestProject(project)
+      ? { kind: "sync", project }
+      : ignored(`Vercel project ${shown(project)} has no Inngest app here`);
   }
   if (event.name === "deployment_status") {
-    if (field(event.payload, "deployment_status", "state") !== "success") return [];
+    const state = field(event.payload, "deployment_status", "state");
+    if (state !== "success") return ignored(`deployment state ${shown(state)} is not success`);
     const environment = field(event.payload, "deployment", "environment");
-    return environment === BUILDER_DEPLOYMENT_ENVIRONMENT ? ["course-builder-egghead"] : [];
+    return environment === BUILDER_DEPLOYMENT_ENVIRONMENT
+      ? { kind: "sync", project: "course-builder-egghead" }
+      : ignored(
+          `deployment environment ${shown(environment)} is not ${JSON.stringify(BUILDER_DEPLOYMENT_ENVIRONMENT)}`,
+        );
   }
-  return [];
+  return ignored(`event ${shown(event.name)} is not a deploy event`);
 }
 
-type Cli = { readonly projects: InngestProject[] };
+type Cli = { readonly projects: InngestProject[]; readonly ignoredReason?: string };
 
 function parseCli(argv: readonly string[], env: NodeJS.ProcessEnv): Cli | string {
   const projects: InngestProject[] = [];
@@ -215,7 +243,9 @@ function parseCli(argv: readonly string[], env: NodeJS.ProcessEnv): Cli | string
     const path = env["GITHUB_EVENT_PATH"];
     if (!name || !path) return "--github-event needs GITHUB_EVENT_NAME and GITHUB_EVENT_PATH";
     const payload: unknown = JSON.parse(readFileSync(path, "utf8"));
-    projects.push(...resolveTargets({ name, payload }));
+    const resolution = resolveEvent({ name, payload });
+    if (resolution.kind === "ignored") return { projects, ignoredReason: resolution.reason };
+    projects.push(resolution.project);
   } else if (projects.length === 0) {
     return "pass --project <name> or --github-event";
   }
@@ -229,7 +259,10 @@ async function main(): Promise<number> {
     return 2;
   }
   if (cli.projects.length === 0) {
-    console.log("No production Inngest app in this event; nothing to sync.");
+    // A green run with no PUT must say why, so a mislabelled event is visible.
+    console.log(
+      `::notice title=Inngest sync skipped::ignored: ${cli.ignoredReason ?? "no app to sync"}`,
+    );
     return 0;
   }
   const deps: SyncDeps = {

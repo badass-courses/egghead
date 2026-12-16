@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { interpretResponse, resolveTargets, syncApp, syncUrl, type SyncDeps } from "./inngest-sync";
+import {
+  BUILDER_DEPLOYMENT_ENVIRONMENT,
+  interpretResponse,
+  resolveEvent,
+  syncApp,
+  syncUrl,
+  type SyncDeps,
+} from "./inngest-sync";
 
 function deps(
   responses: Array<Response | Error>,
@@ -110,35 +117,38 @@ const dispatch = (action: string, environment: string, name: string) => ({
   },
 });
 
+const sync = (project: string) => ({ kind: "sync", project });
+
 void test("Vercel repository_dispatch: production success or promote of a known project only", () => {
   assert.deepEqual(
-    resolveTargets(dispatch("vercel.deployment.success", "production", "egghead-web")),
-    ["egghead-web"],
+    resolveEvent(dispatch("vercel.deployment.success", "production", "egghead-web")),
+    sync("egghead-web"),
   );
   assert.deepEqual(
-    resolveTargets(dispatch("vercel.deployment.promoted", "production", "course-builder-egghead")),
-    ["course-builder-egghead"],
+    resolveEvent(dispatch("vercel.deployment.promoted", "production", "course-builder-egghead")),
+    sync("course-builder-egghead"),
   );
-  assert.deepEqual(
-    resolveTargets(dispatch("vercel.deployment.success", "preview", "egghead-web")),
-    [],
-  );
-  assert.deepEqual(
-    resolveTargets(dispatch("vercel.deployment.success", "production", "beta-egghead")),
-    [],
-  );
-  assert.deepEqual(
-    resolveTargets(dispatch("vercel.deployment.success", "production", "egghead-io-nextjs")),
-    [],
-  );
-  assert.deepEqual(
-    resolveTargets(dispatch("vercel.deployment.error", "production", "egghead-web")),
-    [],
-  );
-  assert.deepEqual(
-    resolveTargets(dispatch("vercel.deployment.success", "production", "toString")),
-    [],
-  );
+});
+
+void test("an ignored dispatch says why", () => {
+  assert.deepEqual(resolveEvent(dispatch("vercel.deployment.error", "production", "egghead-web")), {
+    kind: "ignored",
+    reason: 'dispatch type "vercel.deployment.error" is not a Vercel success or promote',
+  });
+  assert.deepEqual(resolveEvent(dispatch("vercel.deployment.success", "preview", "egghead-web")), {
+    kind: "ignored",
+    reason: 'Vercel environment "preview" is not production',
+  });
+  for (const name of ["beta-egghead", "egghead-io-nextjs", "toString"]) {
+    assert.deepEqual(resolveEvent(dispatch("vercel.deployment.success", "production", name)), {
+      kind: "ignored",
+      reason: `Vercel project "${name}" has no Inngest app here`,
+    });
+  }
+  assert.deepEqual(resolveEvent({ name: "repository_dispatch", payload: { action: 7 } }), {
+    kind: "ignored",
+    reason: "dispatch type (number) is not a Vercel success or promote",
+  });
 });
 
 const status = (state: string, environment: string) => ({
@@ -146,12 +156,32 @@ const status = (state: string, environment: string) => ({
   payload: { deployment_status: { state }, deployment: { environment } },
 });
 
-void test("deployment_status: only a successful builder production deployment", () => {
-  assert.deepEqual(resolveTargets(status("success", "Production – course-builder-egghead")), [
-    "course-builder-egghead",
-  ]);
-  assert.deepEqual(resolveTargets(status("pending", "Production – course-builder-egghead")), []);
-  assert.deepEqual(resolveTargets(status("success", "Preview – course-builder-egghead")), []);
-  assert.deepEqual(resolveTargets(status("success", "Production – beta-egghead")), []);
-  assert.deepEqual(resolveTargets({ name: "push", payload: {} }), []);
+void test("the builder environment is the en-dash label Vercel posts", () => {
+  assert.equal(BUILDER_DEPLOYMENT_ENVIRONMENT, "Production \u2013 course-builder-egghead");
+  assert.deepEqual(
+    resolveEvent(status("success", "Production \u2013 course-builder-egghead")),
+    sync("course-builder-egghead"),
+  );
+});
+
+void test("an ignored deployment_status says why", () => {
+  assert.deepEqual(resolveEvent(status("pending", BUILDER_DEPLOYMENT_ENVIRONMENT)), {
+    kind: "ignored",
+    reason: 'deployment state "pending" is not success',
+  });
+  for (const environment of [
+    "Production - course-builder-egghead",
+    "Preview \u2013 course-builder-egghead",
+    "Production \u2013 beta-egghead",
+  ]) {
+    const resolution = resolveEvent(status("success", environment));
+    assert.equal(resolution.kind, "ignored");
+    assert.ok(
+      resolution.kind === "ignored" && resolution.reason.startsWith("deployment environment "),
+    );
+  }
+  assert.deepEqual(resolveEvent({ name: "push", payload: {} }), {
+    kind: "ignored",
+    reason: 'event "push" is not a deploy event',
+  });
 });
