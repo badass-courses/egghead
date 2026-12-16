@@ -59,7 +59,10 @@ const useToken = unguardedCourseBuilderAdapter.useVerificationToken?.bind(
   unguardedCourseBuilderAdapter,
 );
 
-/** Stored identifiers the database matches for a token pair, read only. */
+/**
+ * Stored identifiers the database matches for a token pair, read only: the
+ * adapter's own full-row token read, without its delete.
+ */
 const peekTokenIdentifiers = async ({
   identifier,
   token,
@@ -69,7 +72,7 @@ const peekTokenIdentifiers = async ({
 }) =>
   (
     await db
-      .select({ identifier: schema.verificationTokens.identifier })
+      .select()
       .from(schema.verificationTokens)
       .where(
         and(

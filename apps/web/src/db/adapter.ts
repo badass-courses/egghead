@@ -39,18 +39,26 @@ export function getEggheadDatabase() {
   return database;
 }
 
+/**
+ * The adapter's own token read, without its delete: the full row for a token
+ * pair. It must compile to exactly `AUTH_QUERY_FINGERPRINTS.tokenByPair`, the
+ * constrained auth pool's allowlist entry (pinned by auth-database.test.ts).
+ */
+export function tokenByPairQuery(
+  db: EggheadDatabase,
+  { identifier, token }: { identifier: string; token: string },
+) {
+  const { verificationTokens } = schema;
+  return db
+    .select()
+    .from(verificationTokens)
+    .where(and(eq(verificationTokens.identifier, identifier), eq(verificationTokens.token, token)));
+}
+
 /** Stored identifiers the database matches for a token pair, read only. */
 function peekTokenIdentifiers(db: EggheadDatabase) {
-  const { verificationTokens } = schema;
-  return async ({ identifier, token }: { identifier: string; token: string }) =>
-    (
-      await db
-        .select({ identifier: verificationTokens.identifier })
-        .from(verificationTokens)
-        .where(
-          and(eq(verificationTokens.identifier, identifier), eq(verificationTokens.token, token)),
-        )
-    ).map((row) => row.identifier);
+  return async (params: { identifier: string; token: string }) =>
+    (await tokenByPairQuery(db, params)).map((row) => row.identifier);
 }
 
 function createGuardedAdapter(

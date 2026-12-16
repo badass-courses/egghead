@@ -9,6 +9,12 @@ import type { AuthStore } from "./auth-store";
  * loopback host with a `_test` or `_local` database, and so does this file.
  * `reset()` deletes every auth row, so never point it at a shared database.
  */
+/**
+ * Drizzle reads and writes these timestamps as UTC; a raw Date would go in as
+ * local wall time.
+ */
+const utc = (date: Date) => date.toISOString().slice(0, 23).replace("T", " ");
+
 export async function createMysqlAuthStore(url: string): Promise<AuthStore> {
   process.env["DATABASE_URL"] = url;
   process.env["EGGHEAD_RUNTIME"] = "local";
@@ -48,10 +54,10 @@ export async function createMysqlAuthStore(url: string): Promise<AuthStore> {
       );
       return id;
     },
-    seedToken: async (identifier, token, expires) => {
+    seedToken: async (identifier, token, expires, createdAt = new Date()) => {
       await pool.query(
-        "INSERT INTO egghead_VerificationToken (identifier, token, expires) VALUES (?, ?, ?)",
-        [identifier, token, expires],
+        "INSERT INTO egghead_VerificationToken (identifier, token, expires, createdAt) VALUES (?, ?, ?, ?)",
+        [identifier, token, utc(expires), utc(createdAt)],
       );
     },
     tokenIdentifiers: async () => {

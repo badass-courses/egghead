@@ -34,6 +34,10 @@ function invokeUnknownStatement(
 
 const typeCast = () => null;
 
+/** Stands in for utf8mb4_0900_ai_ci: accents and compatibility forms fold away. */
+const fold = (value: unknown) =>
+  String(value).normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
+
 beforeEach(() => {
   vi.resetModules();
   vi.clearAllMocks();
@@ -329,6 +333,82 @@ describe("auth SQL boundary", () => {
     driver.query.mockResolvedValueOnce([[[id, id, "2030-01-01 00:00:00", "2020-01-01 00:00:00"]]]);
     await adapter.useVerificationToken?.({ identifier: id, token: id });
     expect(driver.query.mock.calls.length).toBeGreaterThan(10);
+  });
+
+  it("compiles the exact-token peek to the allowlisted tokenByPair shape", async () => {
+    const { createAuthDatabase, tokenByPairQuery } = await import("./adapter");
+    const { getAuthMysqlPool } = await import("./auth-database");
+    const db = createAuthDatabase(getAuthMysqlPool());
+    const { sql } = tokenByPairQuery(db, { identifier: "x", token: "y" }).toSQL();
+    expect(sql).toBe(AUTH_QUERY_FINGERPRINTS.tokenByPair);
+  });
+
+  describe("exact token redemption through the constrained auth adapter (sec-20261214-057)", () => {
+    // A token table behind the guarded driver that matches identifiers the way
+    // utf8mb4_0900_ai_ci does. Every statement still passes the SQL allowlist.
+    function tokenTable(rows: Array<[identifier: string, createdAt: string]>) {
+      const statements: string[] = [];
+      driver.query.mockImplementation(async (statement, params) => {
+        const sql: unknown = Reflect.get(Object(statement), "sql");
+        if (typeof sql !== "string") return [[]];
+        statements.push(sql);
+        const [identifier, token] = Array.isArray(params) ? params : [];
+        const matched = rows.filter(([stored]) => fold(stored) === fold(identifier));
+        if (sql === AUTH_QUERY_FINGERPRINTS.tokenByPair && token === "hashed")
+          return [
+            matched.map(([stored, createdAt]) => [
+              stored,
+              "hashed",
+              "2030-01-01 00:00:00",
+              createdAt,
+            ]),
+          ];
+        if (sql === AUTH_QUERY_FINGERPRINTS.deleteToken)
+          for (const row of matched) rows.splice(rows.indexOf(row), 1);
+        return [[]];
+      });
+      return { rows, statements };
+    }
+    const old = "2020-01-01 00:00:00";
+
+    it("redeems the exact pair once, then not again", async () => {
+      const table = tokenTable([["jose@example.test", old]]);
+      const { getAuthCourseBuilderAdapter } = await import("./adapter");
+      const adapter = getAuthCourseBuilderAdapter();
+      const pair = { identifier: "jose@example.test", token: "hashed" };
+      expect((await adapter.useVerificationToken?.(pair))?.identifier).toBe("jose@example.test");
+      expect(await adapter.useVerificationToken?.(pair)).toBeNull();
+      expect(table.rows).toEqual([]);
+      expect(
+        table.statements.filter((sql) => sql === AUTH_QUERY_FINGERPRINTS.deleteToken),
+      ).toHaveLength(1);
+    });
+
+    it("refuses a look-alike's token for the plain address without deleting it", async () => {
+      const table = tokenTable([["jos\u00e9@example.test", old]]);
+      const { getAuthCourseBuilderAdapter } = await import("./adapter");
+      await expect(
+        getAuthCourseBuilderAdapter().useVerificationToken?.({
+          identifier: "jose@example.test",
+          token: "hashed",
+        }),
+      ).resolves.toBeNull();
+      expect(table.rows).toEqual([["jos\u00e9@example.test", old]]);
+      expect(table.statements).toEqual([AUTH_QUERY_FINGERPRINTS.tokenByPair]);
+    });
+
+    it("refuses a look-alike identifier before any token statement", async () => {
+      const table = tokenTable([["jose@example.test", old]]);
+      const { getAuthCourseBuilderAdapter } = await import("./adapter");
+      await expect(
+        getAuthCourseBuilderAdapter().useVerificationToken?.({
+          identifier: "jos\u00e9@example.test",
+          token: "hashed",
+        }),
+      ).resolves.toBeNull();
+      expect(table.statements).toEqual([]);
+      expect(table.rows).toHaveLength(1);
+    });
   });
 
   it("refuses moving a user's primary key through the verification shape", async () => {

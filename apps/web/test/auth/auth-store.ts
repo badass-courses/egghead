@@ -16,8 +16,12 @@ export type AuthStore = {
   adapter: Adapter;
   reset: () => Promise<void>;
   seedUser: (email: string) => Promise<string>;
-  /** A stored token row, as an earlier sign-in request left it. */
-  seedToken: (identifier: string, token: string, expires: Date) => Promise<void>;
+  /**
+   * A stored token row, as an earlier sign-in request left it. `createdAt`
+   * drives CourseBuilder's 90-second repeat-click window on MySQL; the
+   * in-memory adapter has no window and always consumes.
+   */
+  seedToken: (identifier: string, token: string, expires: Date, createdAt?: Date) => Promise<void>;
   /** Identifiers of the stored token rows, sorted. */
   tokenIdentifiers: () => Promise<string[]>;
   seedAccount: (userId: string, provider: string, providerAccountId: string) => Promise<void>;

@@ -639,6 +639,56 @@ void test(name("a token stored for a look-alike never answers for the plain addr
   assert.equal(exact?.identifier, EXISTING_EMAIL);
 });
 
+/** Store a valid link token for `email` and return the link's own token. */
+async function seedLink(email: string, createdAt: Date) {
+  const linkToken = `link-${createdAt.getTime()}`;
+  await store.seedToken(
+    email,
+    createHash("sha256").update(`${linkToken}${SECRET}`).digest("hex"),
+    new Date(Date.now() + 3_600_000),
+    createdAt,
+  );
+  return linkToken;
+}
+
+async function redeemLink(config: TestAuthConfig, email: string, linkToken: string) {
+  const jar = new CookieJar();
+  const params = new URLSearchParams({
+    callbackUrl: `${BASE_URL}/profile`,
+    token: linkToken,
+    email,
+  });
+  await authRequest(config, jar, `/callback/postmark?${params}`);
+  return sessionUserId(config, jar);
+}
+
+void test(
+  name("a valid link redeemed twice after the repeat-click window signs in once"),
+  async () => {
+    const ownerId = await store.seedUser(EXISTING_EMAIL);
+    const config = eggheadConfig();
+    const linkToken = await seedLink(EXISTING_EMAIL, new Date(Date.now() - 600_000));
+    assert.equal(await redeemLink(config, EXISTING_EMAIL, linkToken), ownerId);
+    assert.equal(await redeemLink(config, EXISTING_EMAIL, linkToken), null);
+    assert.deepEqual(await store.tokenIdentifiers(), []);
+  },
+);
+
+void test(
+  name("a valid link clicked twice inside 90 seconds signs in both times, as on main"),
+  // CourseBuilder keeps a fresh token for repeat clicks; only MySQL has the
+  // shipped adapter's window.
+  { skip: store.name !== "mysql" && "the in-memory adapter has no repeat-click window" },
+  async () => {
+    const ownerId = await store.seedUser(EXISTING_EMAIL);
+    const config = eggheadConfig();
+    const linkToken = await seedLink(EXISTING_EMAIL, new Date());
+    assert.equal(await redeemLink(config, EXISTING_EMAIL, linkToken), ownerId);
+    assert.equal(await redeemLink(config, EXISTING_EMAIL, linkToken), ownerId);
+    assert.deepEqual(await store.tokenIdentifiers(), [EXISTING_EMAIL]);
+  },
+);
+
 void test(name("a plain ASCII email still signs its owner in by magic link"), async () => {
   const ownerId = await store.seedUser(EXISTING_EMAIL);
   const sentLinks: string[] = [];
