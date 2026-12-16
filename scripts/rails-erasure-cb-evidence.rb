@@ -143,7 +143,7 @@ begin
       authority_conflict = !!unresolved_custody && !upper_bound
       # Every association read above must succeed. Any error aborts this read-only
       # transaction and emits no evidence; temporal ambiguity does not flip this.
-      extra = { preAxiomReadComplete: true, preAxiomLiveSubscriptions: live_subscription_count, preAxiomUnresolvedBindings: unresolved_bindings[digest], preAxiomBindings: bindings, resolvedRailsUserId: users.length == 1 ? users.first.id.to_s : nil, authorityConflict: authority_conflict, custodyUnresolvedUpperBound: !!upper_bound }
+      extra = { preAxiomReadComplete: true, preAxiomLiveSubscriptions: live_subscription_count, preAxiomUnresolvedBindings: unresolved_bindings[digest], preAxiomBindings: bindings, resolvedRailsUserId: users.length == 1 ? users.first.id.to_s : nil, railsUserCount: users.length, authorityConflict: authority_conflict, custodyUnresolvedUpperBound: !!upper_bound }
       extra[:authoritySource] = source_record.fetch('source') if source_record
       erasure_at = dates[digest]
       erasure_at = Time.iso8601(erasure_at).utc.iso8601(3) if erasure_at

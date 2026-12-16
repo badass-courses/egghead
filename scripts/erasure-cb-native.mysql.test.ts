@@ -3,7 +3,9 @@
 // never consumes a DATABASE_URL.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { after, before, test } from "node:test";
 import mysql from "mysql2/promise";
 import { ERASURE_SENTINEL_USER_ID } from "@egghead/core/erasure-sentinel";
@@ -30,8 +32,11 @@ import {
   appendNativeSuppressions,
   applyNativeRequests,
   canonicalNativeRequests,
+  checkNativePreflight,
   nativeRequestSha,
   parseNativeRequests,
+  railsNeverKnew,
+  readNativeRequests,
   type NativeRequest,
 } from "./erasure-cb-native-request";
 import { assertNativeSignupErased } from "./erasure-cb-native-signup";
@@ -77,7 +82,17 @@ const unknownToRails = (): RailsFacts => ({
   subscriptionIds: [],
   subscriptions: [],
   purchases: [],
-  coverage: "complete",
+  // Exactly what the real exporter emits for an address with no Rails user
+  // (the CLI production-evidence tests run it).
+  coverage: "partial",
+  railsUserCount: 0,
+  preAxiomReadComplete: true,
+  preAxiomLiveSubscriptions: 0,
+  preAxiomUnresolvedBindings: 0,
+  preAxiomBindings: [],
+  resolvedRailsUserId: null,
+  authorityConflict: false,
+  custodyUnresolvedUpperBound: false,
 });
 
 const insert = (table: string, values: Record<string, string | null>) =>
@@ -147,7 +162,11 @@ type SubscriptionFields = {
   membershipKind: MembershipState["kind"];
   membershipState: MembershipState;
 };
-function fields(ownerId: string, members: readonly string[] = []): SubscriptionFields {
+function fields(
+  ownerId: string,
+  members: readonly string[] = [],
+  reduction: MembershipState["reduction"] = null,
+): SubscriptionFields {
   const state: MembershipState = {
     ownerId,
     kind: members.length ? "team" : "individual",
@@ -161,7 +180,7 @@ function fields(ownerId: string, members: readonly string[] = []): SubscriptionF
       observedAt: 1764547200000,
       kind: "checkout",
     },
-    reduction: null,
+    reduction,
   };
   return {
     ownerId,
@@ -368,10 +387,20 @@ before(async () => {
   await seedBuyer({ id: "norequest", request: false });
   // A signed-in pilot buyer on the Rails path: Rails erased them after a CB purchase.
   await seedBuyer({
+    id: "reducer",
+    subscriptionFields: fields("reducer", [], {
+      seats: 1,
+      retainedUserIds: ["reducer", "someone-else"],
+      savedAt: 1764547200000,
+      periodEnd: 1767225600,
+    }),
+  });
+  await seedBuyer({
     id: "pilot",
     source: "rails_mailkick",
     legacyRailsUserId: "1001",
     request: false,
+    subscriptionFields: fields("pilot", [], pilotReduction("pilot")),
     facts: {
       ...unknownToRails(),
       erasureAt: "2026-12-01T00:00:00.000Z",
@@ -386,6 +415,11 @@ after(async () => {
   await db.query(`DROP DATABASE IF EXISTS ${identifier(database)}`);
   await db.end();
 });
+
+/** A saved seat reduction that retains `ids`. */
+function pilotReduction(...ids: string[]): NonNullable<MembershipState["reduction"]> {
+  return { seats: 1, retainedUserIds: ids, savedAt: 1764547200000, periodEnd: 1767225600 };
+}
 
 const subscriptionChange = (candidate: Candidate) =>
   candidate.changes.find((change) => change.table === "egghead_Subscription");
@@ -521,20 +555,42 @@ void test("a subscription key outside the reviewed schema holds", async () => {
   assert.ok(oddkey.blockers.includes("unreviewed financial metadata: egghead_Subscription"));
 });
 
-void test("a signed-in pilot buyer on the Rails path is scrubbed the same way", async () => {
+void test("a signed-in pilot buyer on the Rails path is scrubbed the same way, reduction included, and reads back", async () => {
   const pilot = find(await capture(), "pilot");
   assert.equal(pilot.group, "delete");
   assert.deepEqual(pilot.blockers, []);
   assert.equal(pilot.authoritySource, "axiom-completed-deletion-start");
-  const change = subscriptionChange(pilot);
-  assert.ok(change?.set && typeof change.set["fields"] === "string");
-  assert.deepEqual(JSON.parse(change.set["fields"]), {
+  const expected = {
     ...fields(ERASURE_SENTINEL_USER_ID),
     membershipState: {
       ...fields(ERASURE_SENTINEL_USER_ID).membershipState,
       assignments: [],
+      // Only the subject leaves `retainedUserIds`; seats, savedAt and periodEnd stay.
+      reduction: pilotReduction(),
     },
-  });
+  };
+  const change = subscriptionChange(pilot);
+  assert.ok(change?.set && typeof change.set["fields"] === "string");
+  assert.deepEqual(JSON.parse(change.set["fields"]), expected);
+  await db.beginTransaction();
+  try {
+    await sequence(pilot.changes, (entry) => mutate(db, entry));
+    await sequence(pilot.changes, (entry) => verifyChange(db, entry));
+    await db.commit();
+  } catch (error) {
+    await db.rollback();
+    throw error;
+  }
+  const [stored] = await queryRows(db, "SELECT fields FROM egghead_Subscription WHERE id = ?", [
+    `cb_sub_${pilot.hmac.slice(0, 12)}`,
+  ]);
+  assert.ok(stored && typeof stored["fields"] === "string");
+  assert.deepEqual(JSON.parse(stored["fields"]), expected);
+});
+
+void test("another user retained in a seat reduction holds", async () => {
+  const reducer = find(await capture(), "reducer");
+  assert.ok(reducer.blockers.includes("shared money ownership: egghead_Subscription"));
 });
 
 void test("a native buyer with a live subscription holds as paid; activity after the request holds as returned", async () => {
@@ -601,4 +657,147 @@ void test("the suppression writer adds only new rows and refuses any existing on
   );
   assert.equal(still?.["source"], "rails_mailkick");
   assert.notEqual(still?.["liftedAt"], null);
+});
+
+void test("the request pin covers raw bytes: a BOM or an invalid UTF-8 byte refuses even when pinned", async () => {
+  const dir = await mkdtemp(path.join(process.env["TMPDIR"] ?? tmpdir(), "native-request-"));
+  const canonical = canonicalNativeRequests({
+    version: 1,
+    approval: "desk-review-fixture",
+    requests: [{ hmac: "d".repeat(64), requestedAt, reviewer: "desk", supportReference: "case" }],
+  });
+  const good = path.join(dir, "good.json");
+  await writeFile(good, canonical);
+  assert.equal(
+    readNativeRequests(good, nativeRequestSha(Buffer.from(canonical))).file.requests.length,
+    1,
+  );
+  const variants = {
+    bom: Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(canonical)]),
+    // One byte inside the approval string becomes 0xff: never valid UTF-8.
+    invalid: Buffer.from(canonical).fill(0xff, 30, 31),
+  };
+  await sequence(Object.entries(variants), async ([name, bytes]) => {
+    const file = path.join(dir, `${name}.json`);
+    await writeFile(file, bytes);
+    // Pinned to its own raw bytes, so only the decoding can refuse it.
+    assert.throws(
+      () => readNativeRequests(file, nativeRequestSha(bytes)),
+      /NATIVE_REQUEST_FILE_ENCODING/,
+      name,
+    );
+  });
+  // A pin over the decoded text of a BOM file is not a pin over its bytes.
+  const bomFile = path.join(dir, "bom.json");
+  assert.throws(
+    () => readNativeRequests(bomFile, nativeRequestSha(canonical)),
+    /NATIVE_REQUEST_PIN_REQUIRED/,
+  );
+});
+
+void test("the writer's preflight check passes only a fresh, matching receipt where every request is a clean delete", () => {
+  const requestSha = "e".repeat(64);
+  const ok = {
+    hmac: `${"1".repeat(16)}${"0".repeat(48)}`,
+    requestedAt,
+    reviewer: "d",
+    supportReference: "case-ok",
+  };
+  const held = {
+    hmac: `${"2".repeat(16)}${"0".repeat(48)}`,
+    requestedAt,
+    reviewer: "d",
+    supportReference: "case-held",
+  };
+  const missing = {
+    hmac: `${"3".repeat(16)}${"0".repeat(48)}`,
+    requestedAt,
+    reviewer: "d",
+    supportReference: "case-missing",
+  };
+  const paid = {
+    hmac: `${"4".repeat(16)}${"0".repeat(48)}`,
+    requestedAt,
+    reviewer: "d",
+    supportReference: "case-paid",
+  };
+  const receipt = (overrides: Record<string, unknown> = {}) => {
+    const bytes = Buffer.from(
+      JSON.stringify({
+        mode: "dry-run",
+        asOf: new Date(asOf).toISOString(),
+        nativePreflight: true,
+        nativeRequestSha256: requestSha,
+        blockers: [],
+        targets: [
+          { prefix: "1".repeat(16), group: "delete", blockers: [] },
+          {
+            prefix: "2".repeat(16),
+            group: "held: unresolved coverage",
+            blockers: [NATIVE_REQUEST_INELIGIBLE],
+          },
+          { prefix: "4".repeat(16), group: "paid", blockers: [] },
+        ],
+        ...overrides,
+      }),
+    );
+    return { receiptBytes: bytes, receiptSha: nativeRequestSha(bytes) };
+  };
+  const check = (batch: NativeRequest[], overrides: Record<string, unknown> = {}, now = asOf) =>
+    checkNativePreflight({ ...receipt(overrides), requests: batch, requestSha, now });
+  assert.deepEqual(check([ok]), []);
+  assert.deepEqual(check([ok, held, missing, paid]), [
+    {
+      supportReference: "case-held",
+      prefix: "2".repeat(16),
+      reason: `GROUP:held: unresolved coverage;BLOCKED:${NATIVE_REQUEST_INELIGIBLE}`,
+    },
+    { supportReference: "case-missing", prefix: "3".repeat(16), reason: "NO_SINGLE_TARGET" },
+    { supportReference: "case-paid", prefix: "4".repeat(16), reason: "GROUP:paid" },
+  ]);
+  assert.deepEqual(
+    check([ok], {
+      targets: [{ prefix: "1".repeat(16), group: "delete", blockers: ["Stripe evidence missing"] }],
+    }),
+    [
+      {
+        supportReference: "case-ok",
+        prefix: "1".repeat(16),
+        reason: "BLOCKED:Stripe evidence missing",
+      },
+    ],
+  );
+  assert.throws(() => check([ok], { nativePreflight: false }), /NATIVE_PREFLIGHT_RECEIPT_INVALID/);
+  assert.throws(
+    () => check([ok], { nativeRequestSha256: "f".repeat(64) }),
+    /NATIVE_PREFLIGHT_FILE_MISMATCH/,
+  );
+  assert.throws(() => check([ok], { blockers: ["x"] }), /NATIVE_PREFLIGHT_RUN_BLOCKED/);
+  assert.throws(() => check([ok], {}, asOf + 61 * 60 * 1000), /NATIVE_PREFLIGHT_EXPIRED/);
+  assert.throws(
+    () =>
+      checkNativePreflight({
+        ...receipt(),
+        receiptSha: "0".repeat(64),
+        requests: [ok],
+        requestSha,
+        now: asOf,
+      }),
+    /NATIVE_PREFLIGHT_PIN_REQUIRED/,
+  );
+});
+
+void test("native eligibility needs a Rails user count of exactly zero; partial coverage counts only then", () => {
+  const none = unknownToRails();
+  assert.equal(railsNeverKnew(none), true);
+  assert.equal(railsNeverKnew({ ...none, coverage: "complete" }), true);
+  // Older evidence has no count, so it never qualifies.
+  const { railsUserCount: _omitted, ...older } = none;
+  assert.equal(railsNeverKnew(older), false);
+  assert.equal(railsNeverKnew({ ...none, railsUserCount: 1 }), false);
+  assert.equal(railsNeverKnew({ ...none, railsUserCount: 2 }), false);
+  // One user with every date null: the exporter calls that complete.
+  assert.equal(railsNeverKnew({ ...none, railsUserCount: 1, coverage: "complete" }), false);
+  assert.equal(railsNeverKnew({ ...none, resolvedRailsUserId: "77" }), false);
+  assert.equal(railsNeverKnew(undefined), false);
 });

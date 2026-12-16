@@ -85,6 +85,9 @@ export const railsFactSchema = z.object({
   authoritySource: z.enum(["axiom-completed-deletion-start", "custody-erase-receipt"]).optional(),
   authorityConflict: z.boolean().optional(),
   custodyUnresolvedUpperBound: z.boolean().optional(),
+  // How many Rails users the address resolved to. Absent in older evidence,
+  // which therefore never qualifies a CourseBuilder-native request.
+  railsUserCount: z.number().int().nonnegative().optional(),
   resolvedRailsUserId: z
     .string()
     .regex(/^[1-9][0-9]*$/)

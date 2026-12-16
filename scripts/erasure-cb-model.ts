@@ -103,6 +103,7 @@ export type RailsFacts = {
   authorityConflict?: boolean | undefined;
   custodyUnresolvedUpperBound?: boolean | undefined;
   resolvedRailsUserId?: string | null | undefined;
+  railsUserCount?: number | undefined;
   subscriptionIds?: string[];
   importedAt?: string | null;
   erasureAt: string | null;
@@ -1022,6 +1023,9 @@ export async function buildPlan(input: {
       candidate.holdReason = "custody_unresolved_upper_bound";
       candidate.group = "erasure-time-unknown";
     } else if (
+      // A native subject has no Rails id by definition; its own rules above
+      // require that the CB user carries no Rails binding either.
+      !native &&
       !timeUnknown &&
       rail?.preAxiomBindings !== undefined &&
       (!rail.resolvedRailsUserId || !boundRailsId(user))

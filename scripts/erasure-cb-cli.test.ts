@@ -13,7 +13,12 @@ import { ERASURE_READ_INDEXES } from "@egghead/core/erasure-read-indexes";
 import { sealPlan, openPlan, inspectSentinel, type CliDependencies } from "./erasure-cb-pass";
 import { readCreationCensus } from "./erasure-cb-temporal";
 import { keyed, sha, type Row } from "./erasure-cb-model";
-import { canonicalNativeRequests, nativeRequestSha } from "./erasure-cb-native-request";
+import {
+  appendNativeSuppressions,
+  canonicalNativeRequests,
+  checkNativePreflight,
+  nativeRequestSha,
+} from "./erasure-cb-native-request";
 import {
   inventory,
   identifier,
@@ -6168,7 +6173,8 @@ async function nativeTarget(f: Awaited<ReturnType<typeof setup>>) {
             customerIds: [],
             subscriptions: [],
             purchases: [],
-            coverage: "complete" as const,
+            coverage: "partial" as const,
+            railsUserCount: 0,
           },
         },
       ],
@@ -6279,3 +6285,310 @@ void test("CLI native request: a changed, reformatted, unpinned or removed reque
     // Nothing was erased by any refused apply.
     assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User"), [{ id: "target" }]);
   }));
+
+/**
+ * Rails evidence for the fixture's address through the production builder:
+ * the real authority collector and the real Ruby exporter, with only
+ * ActiveRecord model reads stubbed (Sol r1). Rails has no user for the address;
+ * `events` are the Axiom deletion events the collector sees.
+ */
+async function productionEvidence(
+  f: Awaited<ReturnType<typeof setup>>,
+  events: Record<string, unknown>[],
+  users: Record<string, unknown>[] = [],
+) {
+  const candidateBytes = JSON.stringify({ version: 2, hmacs: [f.hmac] }) + "\n";
+  const authority = await collectAuthority({
+    candidateBytes,
+    candidateSha: sha(candidateBytes),
+    endTime: "2026-03-01T00:00:00.000Z",
+    key,
+    token: "synthetic-token",
+    http: (_url, options) => {
+      const { apl } = z
+        .object({ apl: z.string() })
+        .parse(JSON.parse(typeof options?.body === "string" ? options.body : "null"));
+      const counted = apl.includes("summarize row_count");
+      const fields = counted ? ["row_count"] : ["_time", "event_time", "email", "event", "user_id"];
+      const data: Record<string, unknown>[] = counted ? [{ row_count: events.length }] : events;
+      return Promise.resolve(
+        Response.json({
+          format: "tabular",
+          status: { isPartial: false },
+          tables: [
+            {
+              fields: fields.map((name) => ({ name })),
+              columns: fields.map((name) => data.map((row) => row[name])),
+            },
+          ],
+        }),
+      );
+    },
+  });
+  const recipient = generateKeyPairSync("rsa", {
+    modulusLength: 3072,
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+  const candidatePath = path.join(f.dir, "native-candidates.json");
+  const authorityPath = path.join(f.dir, "native-authority.json");
+  const modelsPath = path.join(f.dir, "native-rails-models.json");
+  const exportedPath = path.join(f.dir, `native-export-${randomUUID()}.sealed`);
+  await writeFile(candidatePath, candidateBytes);
+  await writeFile(authorityPath, authority.authorityBytes);
+  await writeFile(
+    modelsPath,
+    JSON.stringify({
+      User: users,
+      "Mailkick::OptOut": [],
+      Contact: [],
+      Subscription: [],
+      Account: [],
+      AccountSubscription: [],
+      SellablePurchase: [],
+      Gift: [],
+    }),
+  );
+  const result = await promisify(execFile)(
+    "ruby",
+    [fileURLToPath(new URL("fixtures/erasure-cb/rails-runner.rb", import.meta.url))],
+    {
+      env: {
+        ...process.env,
+        ERASURE_SUPPRESSION_HMAC_KEY: key,
+        EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: key,
+        ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM: recipient.publicKey,
+        ERASURE_CANDIDATE_FILE: candidatePath,
+        ERASURE_DATE_AUTHORITY_FILE: authorityPath,
+        ERASURE_DATE_AUTHORITY_SHA256: sha(authority.authorityBytes),
+        ERASURE_RAILS_EVIDENCE_OUT: exportedPath,
+        ERASURE_FIXTURE_MODELS: modelsPath,
+        ERASURE_FIXTURE_RAISE: "0",
+      },
+    },
+  );
+  assert.equal(result.stderr, "");
+  const bytes = await readFile(exportedPath, "utf8");
+  await writeFile(f.railsPath, bytes);
+  f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
+  return railsEvidenceSchema.parse(openPlan(bytes, key, "rails-evidence"));
+}
+
+/** The fixture's address as a pinned native request, with no suppression row yet. */
+async function nativeRequestOnly(f: Awaited<ReturnType<typeof setup>>) {
+  await f.db.execute("DELETE FROM egghead_ErasureSuppression WHERE hmac = ?", [f.hmac]);
+  const reviewed = {
+    version: 1 as const,
+    approval: "fixture-review",
+    requests: [
+      {
+        hmac: f.hmac,
+        requestedAt: "2023-01-02T00:00:00.000Z",
+        reviewer: "fixture-reviewer",
+        supportReference: "case-fixture",
+      },
+    ],
+  };
+  const bytes = canonicalNativeRequests(reviewed);
+  const file = path.join(f.dir, "native-requests.json");
+  await writeFile(file, bytes);
+  f.args.push("--native-requests", file, "--native-requests-sha", nativeRequestSha(bytes));
+  return { file, requests: reviewed.requests, requestSha: nativeRequestSha(bytes) };
+}
+
+/** Runs the real `pnpm erasure:native-request` entry point, without a database URL. */
+async function nativeWriter(
+  native: Awaited<ReturnType<typeof nativeRequestOnly>>,
+  extra: string[],
+) {
+  const { DATABASE_URL: _unused, ...env } = process.env;
+  const argv = [
+    "--import",
+    "tsx",
+    fileURLToPath(new URL("erasure-cb-native-request.ts", import.meta.url)),
+    "--requests",
+    native.file,
+    "--requests-sha",
+    native.requestSha,
+    ...extra,
+  ];
+  return promisify(execFile)(process.execPath, argv, {
+    env: { ...env, EGGHEAD_ERASURE_NATIVE_REQUEST_APPROVED: "true" },
+  }).then(
+    ({ stdout, stderr }) => ({ code: 0, stdout, stderr }),
+    (error: unknown) => {
+      const failed = z
+        .object({ code: z.number(), stdout: z.string(), stderr: z.string() })
+        .parse(error);
+      return failed;
+    },
+  );
+}
+const preflightArgs = async (receiptPath: string) => [
+  "--preflight",
+  receiptPath,
+  "--preflight-sha",
+  nativeRequestSha(await readFile(receiptPath)),
+];
+
+const preflightCheck = async (
+  receiptPath: string,
+  native: Awaited<ReturnType<typeof nativeRequestOnly>>,
+) => {
+  const receiptBytes = await readFile(receiptPath);
+  return checkNativePreflight({
+    receiptBytes,
+    receiptSha: nativeRequestSha(receiptBytes),
+    requests: native.requests,
+    requestSha: native.requestSha,
+    now: Date.now(),
+  });
+};
+
+void test("CLI native preflight, production evidence: a native subject passes, the writer adds its row, then the pass erases it", async () =>
+  fixture(async (f) => {
+    const native = await nativeRequestOnly(f);
+    const evidence = await productionEvidence(f, []);
+    const fact = evidence.facts[0]?.evidence;
+    assert.equal(fact?.erasureAt, null);
+    assert.equal(fact?.authoritySource, undefined);
+    // Zero Rails users: the exporter says partial, and counts none.
+    assert.equal(fact?.coverage, "partial");
+    assert.equal(fact?.railsUserCount, 0);
+    // The preflight is a read-only dry run: provisional tombstone, no row written.
+    const preflightOut = path.join(f.dir, "preflight.json");
+    assert.equal(
+      await runCli([...f.args, "--native-preflight", "--out", preflightOut], f.env, {
+        http: emptyHttp,
+        emit: f.emit,
+      }),
+      0,
+    );
+    const receipt = z
+      .object({
+        nativePreflight: z.literal(true),
+        readyForApply: z.literal(false),
+        expectedDeleteCount: z.literal(1),
+        authoritySources: z.record(z.string(), z.number()),
+      })
+      .parse(JSON.parse(await readFile(preflightOut, "utf8")));
+    assert.deepEqual(receipt.authoritySources, { "cb-native-request": 1 });
+    assert.deepEqual(
+      await queryRows(f.db, "SELECT hmac FROM egghead_ErasureSuppression WHERE hmac = ?", [f.hmac]),
+      [],
+    );
+    assert.deepEqual(await preflightCheck(preflightOut, native), []);
+    // The writer command accepts it (its dry run writes nothing)...
+    const writerDry = await nativeWriter(native, await preflightArgs(preflightOut));
+    assert.equal(writerDry.code, 0, writerDry.stderr);
+    assert.match(writerDry.stdout, /"writes":0/);
+    // ...and refuses apply without one, before any database work.
+    const unpinned = await nativeWriter(native, ["--apply", "--confirm-database", "x"]);
+    assert.equal(unpinned.code, 1);
+    assert.match(unpinned.stderr, /"code":"NATIVE_PREFLIGHT_PIN_REQUIRED"/);
+    // A preflight receipt is never an apply plan.
+    const preflightApply = await f.applyArgs(preflightOut);
+    await assert.rejects(runCli(preflightApply.argv, f.env, { http: emptyHttp, emit: f.emit }), {
+      code: "NATIVE_PREFLIGHT_RECEIPT_NOT_APPLICABLE",
+    });
+    // A second preflight refuses once the row exists.
+    await f.db.beginTransaction();
+    await appendNativeSuppressions(f.db, [f.hmac]);
+    await f.db.commit();
+    await assert.rejects(
+      runCli([...f.args, "--native-preflight", "--out", path.join(f.dir, "again.json")], f.env, {
+        http: emptyHttp,
+        emit: f.emit,
+      }),
+      { code: "NATIVE_REQUEST_ALREADY_SUPPRESSED" },
+    );
+    await f.dry();
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+    assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User"), []);
+  }));
+
+void test("CLI native preflight, production evidence: an Axiom deletion record holds, and the writer's check names why", async () =>
+  fixture(async (f) => {
+    const native = await nativeRequestOnly(f);
+    const evidence = await productionEvidence(f, [
+      {
+        _time: "2026-02-06T00:00:00Z",
+        event_time: "2026-02-06T00:00:00Z",
+        email: "erase@example.invalid",
+        event: "user.deletion_started",
+        user_id: 42,
+      },
+      {
+        _time: "2026-02-06T01:00:00Z",
+        event_time: "2026-02-06T01:00:00Z",
+        email: null,
+        event: "user.deletion_completed",
+        user_id: 42,
+      },
+    ]);
+    const fact = evidence.facts[0]?.evidence;
+    assert.notEqual(fact?.erasureAt, null);
+    assert.equal(fact?.authoritySource, "axiom-completed-deletion-start");
+    const preflightOut = path.join(f.dir, "preflight.json");
+    await runCli([...f.args, "--native-preflight", "--out", preflightOut], f.env, {
+      http: emptyHttp,
+      emit: f.emit,
+    });
+    const holds = await preflightCheck(preflightOut, native);
+    assert.equal(holds.length, 1);
+    assert.equal(holds[0]?.supportReference, "case-fixture");
+    assert.match(holds[0]?.reason ?? "", /NATIVE_REQUEST_INELIGIBLE/);
+    // The writer command names the hold and refuses before any database work.
+    const writer = await nativeWriter(native, [
+      "--apply",
+      "--confirm-database",
+      "x",
+      ...(await preflightArgs(preflightOut)),
+    ]);
+    assert.equal(writer.code, 1);
+    assert.match(writer.stderr, /"event":"native_request_would_hold"/);
+    assert.match(writer.stderr, /"supportReference":"case-fixture"/);
+    assert.match(writer.stderr, /"code":"NATIVE_REQUEST_WOULD_HOLD"/);
+    assert.deepEqual(
+      await queryRows(f.db, "SELECT hmac FROM egghead_ErasureSuppression WHERE hmac = ?", [f.hmac]),
+      [],
+    );
+  }));
+
+/** A Rails user row for the fixture's address. Null dates are legal in Rails. */
+const railsUser = (id: number) => ({
+  id,
+  email: "erase@example.invalid",
+  created_at: null,
+  current_sign_in_at: null,
+  last_sign_in_at: null,
+});
+
+void test("CLI native preflight, production evidence: one or several Rails users with no other trace still hold", async () => {
+  // Two null-dated, never-signed-in users leave no other field set: only the
+  // count tells them apart from none.
+  const cases = [
+    { name: "one", users: [railsUser(42)], count: 1 },
+    { name: "two", users: [railsUser(42), railsUser(43)], count: 2 },
+  ];
+  await sequence(cases, async ({ name, users, count }) =>
+    fixture(async (f) => {
+      const native = await nativeRequestOnly(f);
+      const fact = (await productionEvidence(f, [], users)).facts[0]?.evidence;
+      assert.equal(fact?.railsUserCount, count, name);
+      assert.equal(fact?.erasureAt, null, name);
+      assert.equal(fact?.userCreatedAt, null, name);
+      assert.equal(fact?.lastSignInAt, null, name);
+      assert.deepEqual(fact?.preAxiomBindings, [], name);
+      const preflightOut = path.join(f.dir, "preflight.json");
+      await runCli([...f.args, "--native-preflight", "--out", preflightOut], f.env, {
+        http: emptyHttp,
+        emit: f.emit,
+      });
+      const holds = await preflightCheck(preflightOut, native);
+      assert.equal(holds.length, 1, name);
+      assert.match(holds[0]?.reason ?? "", /NATIVE_REQUEST_INELIGIBLE/, name);
+    }),
+  );
+});

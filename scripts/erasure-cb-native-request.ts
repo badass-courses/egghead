@@ -9,11 +9,14 @@
 // Order of work, each step waiting on the one before:
 // 1. Support verifies the person and cancels any live subscription.
 // 2. The desk writes the canonical request file; Lockjaw pins its SHA.
-// 3. `pnpm erasure:native-request --apply` adds each request's suppression row
-//    (source `cb_native_request`). Sign-in, signup starts and fulfilment refuse
-//    the address from then on, so no new life can start.
-// 4. The CB pass runs with `--native-requests` and the same pin. Only a subject
-//    Rails has never known qualifies; anything else holds.
+// 3. A read-only preflight: the CB pass's dry run with `--native-preflight`
+//    treats each request as a provisional tombstone and runs the full
+//    eligibility, Stripe and activity checks (Sol r1).
+// 4. `pnpm erasure:native-request --apply` checks that preflight receipt, then
+//    adds each request's suppression row (source `cb_native_request`). It
+//    writes nothing if any subject would hold, and names why. Sign-in, signup
+//    starts and fulfilment refuse the address from then on.
+// 5. The CB pass runs as usual with `--native-requests` and the same pin.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -75,7 +78,20 @@ export function canonicalNativeRequests(file: NativeRequestFile): string {
   })}\n`;
 }
 
-export const nativeRequestSha = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
+/** SHA-256 of the exact bytes (a string is hashed as its UTF-8 bytes). */
+export const nativeRequestSha = (bytes: string | Uint8Array) =>
+  createHash("sha256").update(bytes).digest("hex");
+
+/** Strict UTF-8 without a BOM; anything else refuses rather than being repaired. */
+export function decodeNativeRequestBytes(bytes: Uint8Array): string {
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf)
+    return refuse("NATIVE_REQUEST_FILE_ENCODING");
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return refuse("NATIVE_REQUEST_FILE_ENCODING");
+  }
+}
 
 /** Strict and canonical: duplicate keys, reordering or reformatting all refuse. */
 export function parseNativeRequests(bytes: string): NativeRequestFile {
@@ -94,9 +110,78 @@ export function parseNativeRequests(bytes: string): NativeRequestFile {
 /** Reads and pins the file by the SHA of its exact bytes. */
 export function readNativeRequests(path: string | undefined, expected: string | undefined) {
   if (!path || !expected) return refuse("NATIVE_REQUEST_PIN_REQUIRED");
-  const bytes = readFileSync(path, "utf8");
-  if (nativeRequestSha(bytes) !== expected) refuse("NATIVE_REQUEST_PIN_REQUIRED");
-  return { file: parseNativeRequests(bytes), sha256: expected };
+  // Sol r1 B1: pin the raw bytes, then decode strictly and require canonical text.
+  const raw = readFileSync(path);
+  if (nativeRequestSha(raw) !== expected) refuse("NATIVE_REQUEST_PIN_REQUIRED");
+  return { file: parseNativeRequests(decodeNativeRequestBytes(raw)), sha256: expected };
+}
+
+/** The writer reads only these fields of the pass's preflight dry-run receipt. */
+const preflightReceiptSchema = z.object({
+  mode: z.literal("dry-run"),
+  asOf: z.iso.datetime(),
+  nativePreflight: z.literal(true),
+  nativeRequestSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  blockers: z.array(z.string()),
+  targets: z.array(
+    z.object({
+      prefix: z.string().regex(/^[a-f0-9]{16}$/),
+      group: z.string(),
+      blockers: z.array(z.string()),
+    }),
+  ),
+});
+/** How long a preflight stays usable: eligibility can change, so keep it short. */
+export const NATIVE_PREFLIGHT_MAX_AGE_MS = 60 * 60 * 1000;
+export type NativePreflightHold = {
+  readonly supportReference: string;
+  readonly prefix: string;
+  readonly reason: string;
+};
+
+/**
+ * Sol r1: the writer adds suppression only for subjects the pass would erase.
+ * The preflight receipt must be the pass's own dry run under `--native-preflight`
+ * for this exact request file, fresh, with no run-level blocker, and every
+ * request must be a `delete` target with no blocker. Returns every subject
+ * that would hold, with a value-free reason; the writer writes nothing then.
+ */
+export function checkNativePreflight(input: {
+  receiptBytes: Uint8Array;
+  receiptSha: string | undefined;
+  requests: readonly NativeRequest[];
+  requestSha: string;
+  now: number;
+}): NativePreflightHold[] {
+  if (!input.receiptSha || nativeRequestSha(input.receiptBytes) !== input.receiptSha)
+    return refuse("NATIVE_PREFLIGHT_PIN_REQUIRED");
+  let receipt: z.infer<typeof preflightReceiptSchema>;
+  try {
+    receipt = preflightReceiptSchema.parse(
+      JSON.parse(decodeNativeRequestBytes(input.receiptBytes)),
+    );
+  } catch {
+    return refuse("NATIVE_PREFLIGHT_RECEIPT_INVALID");
+  }
+  if (receipt.nativeRequestSha256 !== input.requestSha) refuse("NATIVE_PREFLIGHT_FILE_MISMATCH");
+  const age = input.now - Date.parse(receipt.asOf);
+  if (age < 0 || age > NATIVE_PREFLIGHT_MAX_AGE_MS) refuse("NATIVE_PREFLIGHT_EXPIRED");
+  if (receipt.blockers.length) refuse("NATIVE_PREFLIGHT_RUN_BLOCKED");
+  return input.requests.flatMap((request) => {
+    const prefix = request.hmac.slice(0, 16);
+    const targets = receipt.targets.filter((target) => target.prefix === prefix);
+    const target = targets[0];
+    const reason =
+      targets.length !== 1 || !target
+        ? "NO_SINGLE_TARGET"
+        : [
+            target.group === "delete" ? null : `GROUP:${target.group}`,
+            target.blockers.length ? `BLOCKED:${target.blockers.toSorted().join(",")}` : null,
+          ]
+            .filter((part) => part !== null)
+            .join(";");
+    return reason ? [{ supportReference: request.supportReference, prefix, reason }] : [];
+  });
 }
 
 /** A request's moment as epoch ms; date-only is midnight UTC. */
@@ -106,11 +191,18 @@ export function requestedAtMs(request: NativeRequest): number {
 
 /** True only when Rails has no trace of this subject at all. The model still
  * checks the CB side (no Rails binding on the user, no index row, the
- * suppression row's source). */
-function railsNeverKnew(rail: RailsFacts | undefined): boolean {
+ * suppression row's source).
+ *
+ * The exporter's `coverage` is `complete` only for exactly one Rails user, so a
+ * subject with none is always `partial`; and `resolvedRailsUserId` is null for
+ * none or several. Only `railsUserCount === 0` proves none, so it is required,
+ * and `partial` is accepted only then. Evidence without the count never
+ * qualifies. */
+export function railsNeverKnew(rail: RailsFacts | undefined): boolean {
   return (
     rail !== undefined &&
-    rail.coverage === "complete" &&
+    rail.railsUserCount === 0 &&
+    (rail.coverage === "complete" || rail.coverage === "partial") &&
     rail.erasureAt === null &&
     rail.authoritySource === undefined &&
     rail.authorityConflict !== true &&
@@ -156,6 +248,9 @@ export function applyNativeRequests(input: {
     }
     rails.set(request.hmac, {
       ...rail,
+      // The exporter's `partial` here only means "not exactly one user"; with a
+      // count of zero, Rails holds no user and so no Rails money to miss.
+      coverage: "complete",
       erasureAt: new Date(at).toISOString(),
       authoritySource: NATIVE_REQUEST_AUTHORITY,
     });
@@ -218,10 +313,27 @@ async function main() {
       "requests-sha": { type: "string" },
       apply: { type: "boolean", default: false },
       "confirm-database": { type: "string" },
+      preflight: { type: "string" },
+      "preflight-sha": { type: "string" },
     },
   });
   const { file, sha256 } = readNativeRequests(values.requests, values["requests-sha"]);
   const hmacs = file.requests.map((request) => request.hmac);
+  // Sol r1: eligibility first, read-only. Without a passing preflight, write nothing.
+  if (values.apply || values.preflight) {
+    if (!values.preflight) refuse("NATIVE_PREFLIGHT_PIN_REQUIRED");
+    const holds = checkNativePreflight({
+      receiptBytes: readFileSync(values.preflight),
+      receiptSha: values["preflight-sha"],
+      requests: file.requests,
+      requestSha: sha256,
+      now: Date.now(),
+    });
+    if (holds.length) {
+      console.error(JSON.stringify({ event: "native_request_would_hold", holds }));
+      refuse("NATIVE_REQUEST_WOULD_HOLD");
+    }
+  }
   if (!values.apply) {
     console.info(JSON.stringify({ mode: "dry-run", requests: hmacs.length, sha256, writes: 0 }));
     return;
