@@ -13,16 +13,16 @@ const PRINTABLE_ASCII = /^[\x21-\x7e]+$/;
 
 /**
  * A sign-in email this app accepts: printable ASCII (no spaces, controls or
- * anything above 0x7e), one non-empty local part and domain around the last
- * `@`, and no punycode (`xn--`) domain label. The builder's egghead sign-in
+ * anything above 0x7e), exactly one `@` with a non-empty local part and
+ * domain around it, and no punycode (`xn--`) domain label. The builder's egghead sign-in
  * applies the same rule (`sign-in-email-guard.ts`).
  */
 export function isSafeSignInEmail(email: unknown): email is string {
   if (typeof email !== "string") return false;
   const trimmed = email.replace(/^ +| +$/g, "");
   if (!PRINTABLE_ASCII.test(trimmed)) return false;
-  const at = trimmed.lastIndexOf("@");
-  if (at <= 0 || at === trimmed.length - 1) return false;
+  const at = trimmed.indexOf("@");
+  if (at <= 0 || at === trimmed.length - 1 || trimmed.indexOf("@", at + 1) !== -1) return false;
   const labels = trimmed
     .slice(at + 1)
     .toLowerCase()
@@ -35,13 +35,18 @@ type TokenParams = { identifier: string; token: string };
 /**
  * `useVerificationToken` that answers only for a safe identifier, and only
  * with the stored token whose identifier is byte for byte the one in the
- * link. The database's own match is accent-insensitive.
+ * link. The database's own match is accent-insensitive and `use` deletes
+ * what it matches, so `peek` (read only) must first find a stored row with
+ * the exact identifier; otherwise nothing is consumed.
  */
 export function exactVerificationToken<Token extends { identifier: string }>(
+  peek: (params: TokenParams) => Promise<readonly string[]>,
   use: (params: TokenParams) => Promise<Token | null>,
 ) {
   return async (params: TokenParams): Promise<Token | null> => {
     if (!isSafeSignInEmail(params.identifier)) return null;
+    const stored = await peek(params);
+    if (!stored.includes(params.identifier)) return null;
     const token = await use(params);
     return token && token.identifier === params.identifier ? token : null;
   };

@@ -6,6 +6,7 @@ import { guardEmailOperation } from "@egghead/core/erasure-identity";
 import { exactVerificationToken } from "@egghead/core/email-identity";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { mySqlDrizzleAdapter } from "@coursebuilder/adapter-drizzle/mysql";
+import { and, eq } from "drizzle-orm";
 import { drizzle, type MySql2Database } from "drizzle-orm/mysql2";
 // Load the narrow transport overload for every TS entry, including root scripts.
 import type { AuthDrizzleTransport } from "./auth-drizzle-transport";
@@ -38,8 +39,23 @@ export function getEggheadDatabase() {
   return database;
 }
 
+/** Stored identifiers the database matches for a token pair, read only. */
+function peekTokenIdentifiers(db: EggheadDatabase) {
+  const { verificationTokens } = schema;
+  return async ({ identifier, token }: { identifier: string; token: string }) =>
+    (
+      await db
+        .select({ identifier: verificationTokens.identifier })
+        .from(verificationTokens)
+        .where(
+          and(eq(verificationTokens.identifier, identifier), eq(verificationTokens.token, token)),
+        )
+    ).map((row) => row.identifier);
+}
+
 function createGuardedAdapter(
   unguarded: CourseBuilderAuthAdapter,
+  db: EggheadDatabase,
   purpose: "access" | "send" = "send",
 ) {
   const check = runtimeSuppressionCheck(purpose);
@@ -51,7 +67,9 @@ function createGuardedAdapter(
   return {
     ...unguarded,
     // The token row matches accent-insensitively in SQL; answer only exactly.
-    ...(useToken ? { useVerificationToken: exactVerificationToken(useToken) } : {}),
+    ...(useToken
+      ? { useVerificationToken: exactVerificationToken(peekTokenIdentifiers(db), useToken) }
+      : {}),
     createVerificationToken:
       purpose === "send"
         ? guardSdkVerificationToken({ check, lookup, operation: createToken })
@@ -75,7 +93,7 @@ function createGuardedAdapter(
 
 export function getCourseBuilderAdapter() {
   contentAdapterRaw ??= mySqlDrizzleAdapter(getEggheadDatabase(), mysqlTable);
-  adapter ??= createGuardedAdapter(contentAdapterRaw);
+  adapter ??= createGuardedAdapter(contentAdapterRaw, getEggheadDatabase());
   return adapter;
 }
 
@@ -112,10 +130,14 @@ export async function getAuthUserForLoginOnlyEligibility(email: string) {
 /** Only opted-in constrained auth facades receive this separately guarded writer. */
 export function getAuthCourseBuilderAdapter() {
   if (!authAdapter) {
+    // The token peek reads the same database the adapter consumes from.
+    const db = isConstrainedAuthEnabled()
+      ? createAuthDatabase(getAuthMysqlPool("request"))
+      : getEggheadDatabase();
     const raw = isConstrainedAuthEnabled()
-      ? mySqlDrizzleAdapter(createAuthDatabase(getAuthMysqlPool("request")), mysqlTable)
-      : (contentAdapterRaw ??= mySqlDrizzleAdapter(getEggheadDatabase(), mysqlTable));
-    authAdapter = createGuardedAdapter(raw, "access");
+      ? mySqlDrizzleAdapter(db, mysqlTable)
+      : (contentAdapterRaw ??= mySqlDrizzleAdapter(db, mysqlTable));
+    authAdapter = createGuardedAdapter(raw, db, "access");
   }
   return authAdapter;
 }

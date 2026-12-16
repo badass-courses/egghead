@@ -13,6 +13,7 @@
  * Every identity here is a throwaway fixture; no real GitHub account is used.
  */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { after, afterEach, beforeEach, test } from "node:test";
 import { Auth } from "@auth/core";
 import GithubProvider, { type GitHubEmail } from "@auth/core/providers/github";
@@ -553,6 +554,8 @@ for (const [label, owner, lookAlike] of LOOK_ALIKES) {
         /\/api\/auth\/verify-request\?provider=postmark&type=email$/,
       );
       assert.deepEqual(sentLinks, []);
+      // Only the ordinary request's token was stored; none for the look-alike.
+      assert.deepEqual(await store.tokenIdentifiers(), ["nobody@example.test"]);
       assert.equal(await sessionUserId(config, refused.jar), null);
       assert.equal(await store.userCount(), 1);
     },
@@ -560,17 +563,33 @@ for (const [label, owner, lookAlike] of LOOK_ALIKES) {
 
   void test(name(`a sign-in link for a look-alike email (${label}) is refused`), async () => {
     await store.seedUser(owner);
+    // A real, unexpired token for the look-alike, as a pre-deploy request left
+    // it, so the refusal is the new check and not a missing token.
+    const linkToken = "pre-deploy-look-alike-link-token";
+    await store.seedToken(
+      lookAlike,
+      createHash("sha256").update(`${linkToken}${SECRET}`).digest("hex"),
+      new Date(Date.now() + 60_000),
+    );
     const config = eggheadConfig();
     const jar = new CookieJar();
     const params = new URLSearchParams({
       callbackUrl: `${BASE_URL}/profile`,
-      token: "a-guessed-or-pre-deploy-token",
+      token: linkToken,
       email: lookAlike,
     });
     const callback = await authRequest(config, jar, `/callback/postmark?${params}`);
     assert.match(callback.headers.get("location") ?? "", /\/login\?error=/);
     assert.equal(await sessionUserId(config, jar), null);
     assert.equal(await store.userCount(), 1);
+    if (store.name === "mysql") {
+      // The shipped adapter's exact-token wrapper refuses before consuming.
+      assert.deepEqual(await store.tokenIdentifiers(), [lookAlike]);
+    } else {
+      // The in-memory adapter has no wrapper: it hands Auth.js the valid
+      // token, so the signIn callback's ASCII refusal is what stops this.
+      assert.deepEqual(await store.tokenIdentifiers(), []);
+    }
   });
 
   void test(
@@ -609,6 +628,8 @@ void test(name("a token stored for a look-alike never answers for the plain addr
     }),
     null,
   );
+  // The mismatched lookup consumed nothing.
+  assert.deepEqual(await store.tokenIdentifiers(), ["existíng@example.test"]);
   // The exact pair still answers.
   await store.seedToken(EXISTING_EMAIL, "exact-token-hash", expires);
   const exact = await adapter.useVerificationToken({

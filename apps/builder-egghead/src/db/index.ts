@@ -2,7 +2,7 @@ import { guardSdkVerificationToken } from "@egghead/core/erasure-verification";
 import { guardEmailOperation } from "@egghead/core/erasure-identity";
 import { exactVerificationToken } from "@egghead/core/email-identity";
 import { createSuppressionCheck } from "@egghead/core/erasure-suppression";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { erasureSuppression } from "./erasure-suppression";
 import { stripeProvider } from "@/coursebuilder/stripe-provider";
 import { mysqlTable } from "@/db/mysql-table";
@@ -59,10 +59,32 @@ const useToken = unguardedCourseBuilderAdapter.useVerificationToken?.bind(
   unguardedCourseBuilderAdapter,
 );
 
+/** Stored identifiers the database matches for a token pair, read only. */
+const peekTokenIdentifiers = async ({
+  identifier,
+  token,
+}: {
+  identifier: string;
+  token: string;
+}) =>
+  (
+    await db
+      .select({ identifier: schema.verificationTokens.identifier })
+      .from(schema.verificationTokens)
+      .where(
+        and(
+          eq(schema.verificationTokens.identifier, identifier),
+          eq(schema.verificationTokens.token, token),
+        ),
+      )
+  ).map((row) => row.identifier);
+
 export const courseBuilderAdapter = {
   ...unguardedCourseBuilderAdapter,
   // The token row matches accent-insensitively in SQL; answer only exactly.
-  ...(useToken ? { useVerificationToken: exactVerificationToken(useToken) } : {}),
+  ...(useToken
+    ? { useVerificationToken: exactVerificationToken(peekTokenIdentifiers, useToken) }
+    : {}),
   createVerificationToken: guardSdkVerificationToken({
     check: checkIdentitySuppression,
     lookup: recipientLookup,

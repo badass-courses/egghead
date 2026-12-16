@@ -13,8 +13,10 @@ export function isSafeSignInEmail(email: unknown): boolean {
 	// Unicode whitespace, which must be refused, not ignored.
 	const trimmed = email.replace(/^ +| +$/g, '')
 	if (!PRINTABLE_ASCII.test(trimmed)) return false
-	const at = trimmed.lastIndexOf('@')
-	if (at <= 0 || at === trimmed.length - 1) return false
+	// Exactly one @, with a non-empty local part and domain around it.
+	const at = trimmed.indexOf('@')
+	if (at <= 0 || at === trimmed.length - 1 || trimmed.indexOf('@', at + 1) !== -1)
+		return false
 	const labels = trimmed.slice(at + 1).toLowerCase().split('.')
 	return !labels.some((label) => label.startsWith('xn--'))
 }

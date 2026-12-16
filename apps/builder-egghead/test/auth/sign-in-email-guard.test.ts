@@ -41,4 +41,10 @@ describe('builder sign-in email guard (sec-20261201-001)', () => {
 		expect(isSafeSignInEmail('staff@')).toBe(false)
 		expect(isSafeSignInEmail('st aff@egghead.io')).toBe(false)
 	})
+
+	it('refuses an address with more than one @', () => {
+		expect(isSafeSignInEmail('staff@evil.example@egghead.io')).toBe(false)
+		expect(isSafeSignInEmail('staff@@egghead.io')).toBe(false)
+		expect(isSafeSignInEmail('"a@b"@egghead.io')).toBe(false)
+	})
 })

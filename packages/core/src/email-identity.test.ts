@@ -31,6 +31,10 @@ describe("isSafeSignInEmail", () => {
       "jo se@example.com",
       "jose@example.com\n",
       "\tjose@example.com",
+      // Exactly one @.
+      "jose@evil.example@example.com",
+      "jose@@example.com",
+      '"a@b"@example.com',
     ]) {
       expect(isSafeSignInEmail(email), String(email)).toBe(false);
     }
@@ -45,44 +49,67 @@ const fold = (value: string) =>
     .replace(/\u00df/g, "ss")
     .toLowerCase();
 
+type Params = { identifier: string; token: string };
+type Row = { identifier: string; token: string; expires: Date };
+
+/**
+ * A token table that matches accent-insensitively, as the database does:
+ * `peek` reads, `use` deletes what it matched (the adapter's behaviour).
+ */
+function aiCiTable(rows: Row[]) {
+  const calls = { peek: 0, use: 0 };
+  const matches = ({ identifier, token }: Params) =>
+    rows.filter((row) => fold(row.identifier) === fold(identifier) && row.token === token);
+  const peek = async (params: Params) => {
+    calls.peek += 1;
+    return matches(params).map((row) => row.identifier);
+  };
+  const use = async (params: Params) => {
+    calls.use += 1;
+    const [found] = matches(params);
+    if (!found) return null;
+    rows.splice(rows.indexOf(found), 1);
+    return found;
+  };
+  return { rows, calls, peek, use, wrapped: exactVerificationToken(peek, use) };
+}
+
+const row = (identifier: string): Row => ({ identifier, token: "hashed", expires: new Date(0) });
+
 describe("exactVerificationToken", () => {
-  // Stands in for the database's accent-insensitive match: it finds the
-  // stored row for any identifier the collation folds to the same key.
-  const stored = { identifier: "jose@example.com", token: "hashed", expires: new Date(0) };
-  const aiCi = async ({ identifier, token }: { identifier: string; token: string }) =>
-    fold(identifier) === fold(stored.identifier) && token === stored.token ? stored : null;
-
-  it("returns the token for the exact identifier", async () => {
+  it("returns and consumes the token for the exact identifier", async () => {
+    const table = aiCiTable([row("jose@example.com")]);
     await expect(
-      exactVerificationToken(aiCi)({ identifier: "jose@example.com", token: "hashed" }),
-    ).resolves.toBe(stored);
+      table.wrapped({ identifier: "jose@example.com", token: "hashed" }),
+    ).resolves.toMatchObject({ identifier: "jose@example.com" });
+    expect(table.rows).toEqual([]);
   });
 
-  it("the collation alone matches a look-alike: the negative control", async () => {
-    await expect(aiCi({ identifier: "jos\u00e9@example.com", token: "hashed" })).resolves.toBe(
-      stored,
-    );
-  });
-
-  it.each(LOOK_ALIKES)("refuses %s without reading the token", async (identifier) => {
-    let reads = 0;
-    const use = exactVerificationToken(async (params: { identifier: string; token: string }) => {
-      reads += 1;
-      return aiCi(params);
-    });
-    await expect(use({ identifier, token: "hashed" })).resolves.toBeNull();
-    expect(reads).toBe(0);
-  });
-
-  it("refuses a stored token whose identifier is not byte-for-byte the link's", async () => {
-    // A token issued for a look-alike before this change, redeemed with the
-    // plain address: the database matches it, the wrapper does not.
-    const preDeploy = {
+  it("the collation alone matches and consumes a look-alike: the negative control", async () => {
+    const table = aiCiTable([row("jos\u00e9@example.com")]);
+    await expect(
+      table.use({ identifier: "jose@example.com", token: "hashed" }),
+    ).resolves.toMatchObject({
       identifier: "jos\u00e9@example.com",
-      token: "hashed",
-      expires: new Date(0),
-    };
-    const use = exactVerificationToken(async () => preDeploy);
-    await expect(use({ identifier: "jose@example.com", token: "hashed" })).resolves.toBeNull();
+    });
+    expect(table.rows).toEqual([]);
+  });
+
+  it.each(LOOK_ALIKES)("refuses %s without reading or consuming anything", async (identifier) => {
+    const table = aiCiTable([row("jose@example.com")]);
+    await expect(table.wrapped({ identifier, token: "hashed" })).resolves.toBeNull();
+    expect(table.calls).toEqual({ peek: 0, use: 0 });
+    expect(table.rows).toHaveLength(1);
+  });
+
+  it("refuses a stored token whose identifier differs, and leaves the row stored", async () => {
+    // A token issued for a look-alike, redeemed with the plain address: the
+    // database matches it, so only the read-only peek may run.
+    const table = aiCiTable([row("jos\u00e9@example.com")]);
+    await expect(
+      table.wrapped({ identifier: "jose@example.com", token: "hashed" }),
+    ).resolves.toBeNull();
+    expect(table.calls).toEqual({ peek: 1, use: 0 });
+    expect(table.rows).toEqual([row("jos\u00e9@example.com")]);
   });
 });

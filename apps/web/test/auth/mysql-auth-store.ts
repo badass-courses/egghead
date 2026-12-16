@@ -54,6 +54,15 @@ export async function createMysqlAuthStore(url: string): Promise<AuthStore> {
         [identifier, token, expires],
       );
     },
+    tokenIdentifiers: async () => {
+      const [rows] = await pool.query<RowDataPacket[]>(
+        "SELECT identifier FROM egghead_VerificationToken",
+      );
+      return rows
+        .map((row) => row["identifier"])
+        .filter((identifier): identifier is string => typeof identifier === "string")
+        .toSorted();
+    },
     seedAccount: async (userId, provider, providerAccountId) => {
       await pool.query(
         "INSERT INTO egghead_Account (userId, type, provider, providerAccountId) VALUES (?, 'oauth', ?, ?)",
