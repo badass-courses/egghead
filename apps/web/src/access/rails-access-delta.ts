@@ -19,7 +19,7 @@ import type { HandedOverTeam } from "./handed-over";
 export const RAILS_ACCESS_EXPORT_FORMAT = "egghead-rails-access-export/v3";
 export const ACCESS_DELTA_LAW = strictPaidThroughRule.name;
 
-const SUBSCRIPTION_SOURCE_TYPE = "rails_account_subscription";
+export const SUBSCRIPTION_SOURCE_TYPE = "rails_account_subscription";
 const SUBSCRIPTION_ACCESS_LAW = strictPaidThroughRule.name;
 const GIFT_ACCESS_LAW = "gift_expires_at_v1";
 const ROLE_SOURCE_TYPE = "rails_user_role";
@@ -1492,12 +1492,14 @@ export interface DeltaPlan {
   /**
    * Ops withheld because CourseBuilder owns the team (R5): every grant op for an
    * adopted source or organization, and every membership op in an adopted
-   * organization. Adoption closed those grants and cleared those flags on purpose.
+   * organization (proposed or existing row), and the organization's own create.
+   * Adoption closed those grants and cleared those flags on purpose.
    */
   readonly handedOver: {
     readonly teams: number;
     readonly entitlementOps: number;
     readonly membershipOps: number;
+    readonly organizationOps: number;
   };
   /** Overrides that matched no held seat flag (stale): they fail the gate. */
   readonly unusedSeatFlagOverrides: readonly string[];
@@ -1801,6 +1803,7 @@ export function computeDeltaPlan(
     (source?.sourceType === SUBSCRIPTION_SOURCE_TYPE && adoptedSources.has(source.sourceId));
   let handedOverEntitlementOps = 0;
   let handedOverMembershipOps = 0;
+  let handedOverOrganizationOps = 0;
 
   for (const [railsUserId, outcome] of identities) {
     if (outcome.kind === "created") {
@@ -1831,13 +1834,17 @@ export function computeDeltaPlan(
 
   const organizationIds = new Set(snapshot.organizationIds);
   for (const organization of expected.organizations.values()) {
-    if (!organizationIds.has(organization.id) && !adoptedOrganizations.has(organization.id)) {
-      ops.push({
-        kind: "organization_create",
-        key: opKey("organization_create", organization.id),
-        organization,
-      });
+    if (organizationIds.has(organization.id)) continue;
+    // r1 B4: withheld, never silently: an adopted marker names an organization that is gone.
+    if (adoptedOrganizations.has(organization.id)) {
+      handedOverOrganizationOps++;
+      continue;
     }
+    ops.push({
+      kind: "organization_create",
+      key: opKey("organization_create", organization.id),
+      organization,
+    });
   }
 
   const membershipsById = new Map(snapshot.memberships.map((row) => [row.id, row]));
@@ -1931,8 +1938,13 @@ export function computeDeltaPlan(
 
   const entitlementsById = new Map(snapshot.entitlements.map((row) => [row.id, row]));
   for (const entitlement of expected.entitlements.values()) {
-    const change = classifyEntitlement(entitlement, entitlementsById.get(entitlement.id));
-    if (inAdoptedTeam(entitlement.organizationId, entitlement)) {
+    const existing = entitlementsById.get(entitlement.id);
+    const change = classifyEntitlement(entitlement, existing);
+    // r1 B2: the row it would overwrite counts too, so nothing moves out of an adopted team.
+    if (
+      inAdoptedTeam(entitlement.organizationId, entitlement) ||
+      (existing !== undefined && inAdoptedTeam(existing.organizationId, existing))
+    ) {
       if (change) handedOverEntitlementOps++;
       continue;
     }
@@ -2073,6 +2085,7 @@ export function computeDeltaPlan(
       teams: snapshot.handedOver.length,
       entitlementOps: handedOverEntitlementOps,
       membershipOps: handedOverMembershipOps,
+      organizationOps: handedOverOrganizationOps,
     },
     unusedSeatFlagOverrides: [...rulings.keys()].filter(
       (id) => !heldSeatFlags.some((held) => held.membershipId === id),

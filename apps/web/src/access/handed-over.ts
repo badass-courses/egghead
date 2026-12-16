@@ -36,7 +36,7 @@ export class HandoverMarkerError extends Error {
 /**
  * The team a CourseBuilder subscription row holds as adopted, or null when it
  * carries no marker or a released one. Throws HandoverMarkerError on a marker
- * that does not parse or names another organization than the row.
+ * that does not parse or, in any state, names another organization than the row.
  */
 export function adoptedTeam(
   fields: unknown,
@@ -49,9 +49,10 @@ export function adoptedTeam(
   if (outer.data.handover === undefined) return null;
   const handover = marker.safeParse(outer.data.handover);
   if (!handover.success) throw new HandoverMarkerError("Handover marker does not parse");
-  if (handover.data.state !== "adopted") return null;
+  // r1 B3: bound for every state. A released marker on the wrong row is not "absent".
   if (handover.data.organizationId !== rowOrganizationId)
     throw new HandoverMarkerError("Handover marker names another organization than its row");
+  if (handover.data.state !== "adopted") return null;
   return { sourceId: handover.data.sourceId, organizationId: handover.data.organizationId };
 }
 
