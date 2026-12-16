@@ -363,19 +363,32 @@ session, even after its recorded expiry, so one paid just before it expired is
 already paid.
 
 Rotate the Pro prices only with native signup off (unset
-`EGGHEAD_NATIVE_SIGNUP_ENABLED` on web, then builder) and no intent mid-open.
-An attempt interrupted mid-open replays its create under the same idempotency
-key with its pinned Price, which builder refuses once that Price is gone, and
-Stripe would refuse a different Price under that key anyway (Piston, Sol r4
-pay p1). Before rotating, this must return 0:
+`EGGHEAD_NATIVE_SIGNUP_ENABLED` on web, then builder), no intent mid-open, and
+no recorded session still payable at the old Price:
+
+- An attempt interrupted mid-open replays its create under the same
+  idempotency key with its pinned Price. Builder refuses that once the Price
+  is gone, and Stripe would refuse a different Price under that key anyway
+  (Piston, Sol r4 pay p1).
+- A recorded session stays payable at Stripe for up to 24 hours. Fulfilment
+  checks the paid Price against the configured one, so a buyer who pays an
+  old-Price session after the rotation is held for Support (Piston, Sol r5
+  pay p3).
+
+Before rotating, with the flag off, both counts must be 0:
 
 ```sql
-SELECT COUNT(*) FROM egghead_NativeSignupIntent WHERE state = 'opening';
+SELECT
+  COALESCE(SUM(state = 'opening'), 0) AS opening,
+  COALESCE(SUM(state = 'session_open' AND sessionExpiresAt > NOW(3)), 0) AS payable_sessions
+FROM egghead_NativeSignupIntent;
 ```
 
 An attempt sits in `opening` only for the seconds between a click and its
-recorded session, so recheck after a minute if it isn't 0. Turn the flag back
-on after both projects carry the new price IDs.
+recorded session, so recheck after a minute if `opening` isn't 0. If
+`payable_sessions` isn't 0, wait for those sessions to expire, or simply wait
+24 hours after turning the flag off, which covers both. Turn the flag back on
+after both projects carry the new price IDs.
 
 ### Pause and roll back
 
