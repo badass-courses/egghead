@@ -158,6 +158,27 @@ async function getOwnedTeamThroughMembership(userId: string) {
  * `app/thanks/subscription/page.tsx` (post-checkout state) and
  * `subscriptions/checkout.ts` (refuses a second checkout as "existing").
  */
+/** A signed-in checkout this user paid, stored as `incomplete` until it is
+ * reconciled (storeMembershipCheckoutRows). The current-subscription read above
+ * leaves it out, so native signup counts it separately (PR 172 H2).
+ */
+export async function hasUnreconciledCheckoutForUser(userId: string) {
+  const [row] = await getEggheadDatabase()
+    .select({ id: subscription.id })
+    .from(subscription)
+    .innerJoin(
+      merchantSubscription,
+      eq(merchantSubscription.id, subscription.merchantSubscriptionId),
+    )
+    .innerJoin(
+      merchantCustomer,
+      subscriptionLink(merchantSubscription.merchantCustomerId, merchantCustomer.id),
+    )
+    .where(and(eq(merchantCustomer.userId, userId), eq(subscription.status, "incomplete")))
+    .limit(1);
+  return Boolean(row);
+}
+
 export async function getCurrentSubscriptionForUser(userId: string) {
   const db = getEggheadDatabase();
   const [owned] = await db

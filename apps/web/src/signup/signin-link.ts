@@ -5,6 +5,7 @@ import { isLoginOnlyCanary } from "../coursebuilder/login-only-canary";
 import type { AuthSqlPool } from "../db/auth-database";
 import { AUTH_QUERY_FINGERPRINTS } from "../db/auth-query-fingerprints";
 import { SIGNUP_LINK_TOKEN_NAMESPACE } from "./native-signup-identifiers";
+import { storedEmailIs } from "./stored-email";
 
 /**
  * Where native-signup sign-in links work: auth on and the login-only canary,
@@ -74,15 +75,18 @@ export async function issueSignInLink(
 const userRows = z.array(z.object({ id: z.string().min(1), email: z.string() }));
 
 /** The CB user who owns exactly this normalised email, through the reviewed
- * `userByEmail` statement. Null when there is none.
+ * `userByEmail` statement. Null when there is none, and when the only match is
+ * another address the column's collation folds onto this one (PR 172 H3).
  */
 export async function existingUserId(
-  client: Pick<AuthSqlPool, "execute">,
+  client: {
+    readonly execute: (sql: string, values: string[]) => Promise<readonly [unknown, unknown]>;
+  },
   emailNormalized: string,
 ): Promise<string | null> {
   try {
     const [rows] = await client.execute(AUTH_QUERY_FINGERPRINTS.userByEmail, [emailNormalized]);
-    const users = userRows.parse(rows).filter((user) => user.email === emailNormalized);
+    const users = userRows.parse(rows).filter((user) => storedEmailIs(user.email, emailNormalized));
     return users.length === 1 ? (users[0]?.id ?? null) : null;
   } catch {
     throw new SignInLinkError("store_failed");

@@ -13,6 +13,7 @@ import {
   type RailsUserId,
   type SqlQueryClient,
 } from "./legacy-identity-index";
+import { isAsciiEmail, storedEmailIs } from "./stored-email";
 
 /** Exactly "1" turns native sign-up routing on; anything else is off. */
 export const NATIVE_SIGNUP_FLAG_ENV = "EGGHEAD_NATIVE_SIGNUP_ENABLED";
@@ -137,6 +138,8 @@ async function route(
   const { emailNormalized, now } = input;
   if (!emailNormalized || normalizeLegacyIdentityEmail(emailNormalized) !== emailNormalized)
     throw new TypeError("resolveSignupRoute expects a normalised email");
+  // PR 172 H3: callers reject non-ASCII first; never route one.
+  if (!isAsciiEmail(emailNormalized)) throw new TypeError("resolveSignupRoute expects ASCII");
   if (!Number.isFinite(now)) throw new TypeError("resolveSignupRoute expects a time");
 
   if (await guarded("suppression_read_failed", () => readers.isSuppressed(emailNormalized)))
@@ -191,6 +194,7 @@ export function resolvePaidSignupRoute(
 }
 
 const presence = z.array(z.object({ present: z.literal(1) }));
+const storedEmails = z.array(z.object({ email: z.string() }));
 
 /**
  * MySQL readers over one CB connection or pool. Keys come from `process.env`.
@@ -218,19 +222,22 @@ export function mysqlSignupRouteReaders(client: SqlQueryClient): SignupRouteRead
       guarded("suppression_read_failed", () => suppression(emailNormalized)),
     cbUserExists: (emailNormalized) =>
       guarded("cb_user_read_failed", async () => {
+        // The collation folds accents and case, so only an exact row counts
+        // (PR 172 H3); a folded match is no account, and fulfilment holds it.
         const [rows] = await client.query(
-          "SELECT 1 AS present FROM egghead_User WHERE email = ? LIMIT 1",
+          "SELECT email FROM egghead_User WHERE email = ? LIMIT 1",
           [emailNormalized],
         );
-        return presence.parse(rows).length > 0;
+        return storedEmails.parse(rows).some((row) => storedEmailIs(row.email, emailNormalized));
       }),
     railsIdHeldByOtherCbUser: (railsUserId, emailNormalized) =>
       guarded("cb_user_read_failed", async () => {
+        // Compared here, not by `email <> ?`, which the collation would fold.
         const [rows] = await client.query(
-          "SELECT 1 AS present FROM egghead_User WHERE legacyRailsUserId = ? AND email <> ? LIMIT 1",
-          [railsUserId, emailNormalized],
+          "SELECT email FROM egghead_User WHERE legacyRailsUserId = ? LIMIT 1",
+          [railsUserId],
         );
-        return presence.parse(rows).length > 0;
+        return storedEmails.parse(rows).some((row) => !storedEmailIs(row.email, emailNormalized));
       }),
     legacyIndex: {
       // Key parsed per call: a missing, malformed or reused key degrades to Rails.

@@ -868,3 +868,30 @@ void test("r4 p3: past the recorded expiry, Stripe decides: a paid session is al
   assert.equal((await attemptOf(expiredId))?.attempt, 2);
   assert.equal(other.sessions.filter((session) => session.status === "open").length, 1);
 });
+
+void test("PR 172 H6: recording a session never shortens an expiry a start refreshed since the claim", async () => {
+  const id = hmac(6001);
+  const claimed = await claim(issued(await issue(id)));
+  assert.ok(claimed);
+  if (!claimed) return;
+  // A start refreshed the intent after this click claimed it.
+  await db.query("UPDATE egghead_NativeSignupIntent SET expiresAt = ? WHERE identityHmac = ?", [
+    "2026-12-20 12:00:00.000",
+    id,
+  ]);
+  // The session lasts two days: shorter than the refreshed expiry.
+  assert.equal(await record(claimed, "cs_test_h6"), true);
+  assert.deepEqual(await attemptOf(id), {
+    state: "session_open",
+    attempt: 1,
+    sessionId: "cs_test_h6",
+    expiresAt: "2026-12-20 12:00:00.000",
+  });
+  // A session that outlasts the row still extends it.
+  const other = hmac(6002);
+  const second = await claim(issued(await issue(other)));
+  assert.ok(second);
+  if (!second) return;
+  assert.equal(await record(second, "cs_test_h6b"), true);
+  assert.equal((await attemptOf(other))?.expiresAt, "2026-12-17 12:00:00.000");
+});

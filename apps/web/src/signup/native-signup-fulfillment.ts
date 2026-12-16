@@ -28,6 +28,7 @@ import { PRO_PRODUCT, proInterval, proSeatCents } from "../subscriptions/public-
 import {
   getCurrentSubscriptionForUser,
   hasImportedSubscriptionAccess,
+  hasUnreconciledCheckoutForUser,
 } from "../subscriptions/status";
 import { assertMembershipWritesAllowed } from "../subscriptions/write-policy";
 import { NATIVE_SIGNUP_PARKED_RETENTION_MS } from "./native-signup-identifiers";
@@ -38,6 +39,7 @@ import {
   type RailsRouteReason,
   type SignupRouteReaders,
 } from "./signup-route";
+import { isAsciiEmail, storedEmailIs } from "./stored-email";
 
 type Database = ReturnType<typeof getMembershipDatabase>;
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
@@ -158,6 +160,8 @@ export function verifyNativeSignupPurchase(
   const intentId = session.metadata.signup_intent_id;
   const email = normalizeSuppressionEmail(session.customer.email);
   if (
+    // PR 172 H3: users.email folds accents, so a non-ASCII payer is held.
+    !isAsciiEmail(email) ||
     !cadence ||
     signed.livemode !== live ||
     session.id !== signed.id ||
@@ -225,6 +229,8 @@ export function runtimeNativeFulfillmentDeps(): NativeFulfillmentDeps {
     },
     existingUserHasMembership: async (userId) =>
       Boolean(await getCurrentSubscriptionForUser(userId)) ||
+      // PR 172 H2: a signed-in checkout paid but not yet reconciled.
+      (await hasUnreconciledCheckoutForUser(userId)) ||
       (await hasImportedSubscriptionAccess(userId)),
     live: productionWriterRequested(),
     env: process.env,
@@ -328,11 +334,13 @@ export async function fulfillNativeSignupCheckout(
     if (route?.kind === "rails") throw new SignupPark("signup-park-rails", route.reason);
     const [known] = route
       ? await deps.db
-          .select({ id: users.id })
+          .select({ id: users.id, email: users.email })
           .from(users)
           .where(eq(users.email, guest.email))
           .limit(1)
       : [];
+    // PR 172 H3: a row the collation folds onto this address is someone else.
+    if (known && !storedEmailIs(known.email, guest.email)) holdBuyer();
     if (
       route?.kind === "existing_cb_account" &&
       known &&
@@ -368,6 +376,8 @@ export async function fulfillNativeSignupCheckout(
         )
         .limit(1)
         .for("update");
+      // PR 172 H3: never link or attach to a folded match.
+      if (!duplicate && existing && !storedEmailIs(existing.email, guest.email)) holdBuyer();
       let userId: string;
       if (duplicate && locked.userId) {
         if (existing?.id !== locked.userId) holdBuyer();

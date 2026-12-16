@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, eq, gt, inArray, isNotNull, isNull, lt } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 import { erasureSuppression } from "../db/erasure-suppression";
 import { nativeSignupIntents } from "../db/native-signup-intents";
@@ -407,7 +407,7 @@ export async function currentSignupCheckout(
 /** Record the session this attempt created, by compare-and-set on the attempt
  * and state `opening` (Sol r2 pay p1). False when another click recorded first
  * or replaced the attempt. Keeps the intent (and its email) at least as long
- * as the session.
+ * as the session, and never shortens it.
  */
 export async function recordSignupCheckoutSession(
   database: Database,
@@ -426,10 +426,10 @@ export async function recordSignupCheckoutSession(
         .set({
           sessionId: input.sessionId,
           sessionExpiresAt: input.sessionExpiresAt,
-          expiresAt:
-            input.sessionExpiresAt.getTime() > claimed.expiresAt.getTime()
-              ? input.sessionExpiresAt
-              : claimed.expiresAt,
+          // PR 172 H6: the row's own expiry, not the claim's copy, since a
+          // start may have refreshed it since the claim; retention nulls the
+          // email at expiresAt.
+          expiresAt: sql`GREATEST(${nativeSignupIntents.expiresAt}, ${sql.param(input.sessionExpiresAt, nativeSignupIntents.expiresAt)})`,
           state: "session_open",
           updatedAt: input.now,
         })

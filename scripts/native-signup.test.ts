@@ -14,6 +14,10 @@ import {
   deferSignupStart,
 } from "../apps/web/src/signup/native-signup-defer";
 import { signupEmail } from "../apps/web/src/signup/signup-emails";
+import { isAsciiEmail, storedEmailIs } from "../apps/web/src/signup/stored-email";
+import { existingUserId } from "../apps/web/src/signup/signin-link";
+import { expireLocalSignupSession } from "../apps/web/src/signup/native-signup-checkout-runtime";
+import { resolvePaidSignupRoute } from "../apps/web/src/signup/signup-route";
 import type { RailsRouteReason, SignupRoute } from "../apps/web/src/signup/signup-route";
 import { parseRailsUserId } from "../apps/web/src/signup/legacy-identity-index";
 import { classicPricing } from "../apps/web/src/subscriptions/individual-pricing";
@@ -939,4 +943,144 @@ void test("r4 p4: an open session without a URL is closed before it is replaced"
     "refused:already-paid",
   );
   assert.equal(paid.intent.attempt, 2);
+});
+
+// PR 172 H3: users.email folds accents and case under utf8mb4_0900_ai_ci.
+const NON_ASCII = {
+  accent: "jos\u00e9@example.invalid",
+  "sharp s": "stra\u00dfe@example.invalid",
+  "full-width": "\uff4a\uff4f\uff53\uff45@example.invalid",
+  "IDN domain": "jose@ex\u00e4mple.invalid",
+} as const;
+
+void test("PR 172 H3: the start refuses every non-ASCII address with the same field error and sends nothing", async () => {
+  for (const [label, address] of Object.entries(NON_ASCII)) {
+    assert.equal(isAsciiEmail(address), false, label);
+    assert.deepEqual(
+      acceptSignupStart(form({ email: address, confirmed: "1" })),
+      { ok: false, error: "invalid-email" },
+      label,
+    );
+  }
+  // The punycode form of an IDN domain is ASCII, and stays a valid start.
+  assert.deepEqual(
+    acceptSignupStart(form({ email: "jose@xn--exmple-cua.invalid", confirmed: "1" })),
+    {
+      ok: true,
+      emailNormalized: "jose@xn--exmple-cua.invalid",
+    },
+  );
+  // Defence in depth: a non-ASCII address that reached the planner routes
+  // nowhere, mints nothing and gets no mail.
+  const minted: string[] = [];
+  await mapInOrder(Object.values(NON_ASCII), async (address) => {
+    await assert.rejects(
+      planSignupStartEmail(
+        { emailNormalized: address, plan: null, origin: "https://egghead.example" },
+        {
+          ...fakeDeps({ kind: "cb_new" }).deps,
+          route: async (email) =>
+            resolvePaidSignupRoute(
+              { emailNormalized: email, now: Date.now() },
+              {
+                isSuppressed: async () => false,
+                cbUserExists: async () => true,
+                railsIdHeldByOtherCbUser: async () => false,
+                legacyIndex: {
+                  lookup: async () => [],
+                  newestCompletedRun: async () => null,
+                  keyFingerprint: async () => "k",
+                },
+              },
+            ),
+          issueSignInLink: async () => {
+            minted.push("sign-in");
+            return "secret";
+          },
+          issueCheckoutLink: async () => {
+            minted.push("checkout");
+            return { kind: "issued", linkToken: "token" };
+          },
+        },
+      ),
+      TypeError,
+    );
+  });
+  assert.deepEqual(minted, []);
+});
+
+void test("PR 172 H3: a stored address counts only when it is exactly the buyer's, case aside", () => {
+  const buyer = "jose@example.invalid";
+  assert.equal(storedEmailIs("jose@example.invalid", buyer), true);
+  assert.equal(storedEmailIs("JOSE@Example.Invalid", buyer), true);
+  for (const [label, stored] of Object.entries(NON_ASCII))
+    assert.equal(
+      storedEmailIs(stored, label === "sharp s" ? "strasse@example.invalid" : buyer),
+      false,
+      label,
+    );
+  // A non-ASCII buyer address never matches anything.
+  assert.equal(storedEmailIs(NON_ASCII.accent, NON_ASCII.accent), false);
+});
+
+/** An auth pool whose user-by-email read returns these rows. */
+const client = (rows: { id: string; email: string }[]) => ({
+  execute: async () => [rows, []] as const,
+});
+
+void test("PR 172 H3: the start's sign-in link names an account only for the exact address", async () => {
+  const buyer = "jose@example.invalid";
+  await mapInOrder(Object.entries(NON_ASCII), async ([label, stored]) =>
+    assert.equal(
+      await existingUserId(
+        client([{ id: "someone-else", email: stored }]),
+        label === "sharp s" ? "strasse@example.invalid" : buyer,
+      ),
+      null,
+      label,
+    ),
+  );
+  assert.equal(
+    await existingUserId(client([{ id: "u1", email: "JOSE@example.invalid" }]), buyer),
+    "u1",
+  );
+  assert.equal(await existingUserId(client([{ id: "u1", email: buyer }]), buyer), "u1");
+});
+
+/** A test-mode Stripe whose second read sees `after`. */
+const closer = (after: "complete" | "expired" | "open", expireOutcome: "refuse" | "expired") => {
+  const calls: string[] = [];
+  let reads = 0;
+  return {
+    calls,
+    stripe: {
+      checkout: {
+        sessions: {
+          retrieve: async (id: string) => {
+            calls.push("retrieve");
+            reads += 1;
+            return { id, status: reads === 1 ? "open" : after };
+          },
+          expire: async (id: string) => {
+            calls.push("expire");
+            if (expireOutcome === "refuse") throw new Error("This Checkout Session is not open");
+            return { id, status: "expired" };
+          },
+        },
+      },
+    },
+  };
+};
+
+void test("PR 172 M1: a test-mode close refused because the buyer just paid reports paid, not an error", async () => {
+  const paid = closer("complete", "refuse");
+  assert.equal(await expireLocalSignupSession(paid.stripe, "cs_test_1"), "complete");
+  assert.deepEqual(paid.calls, ["retrieve", "expire", "retrieve"]);
+  const lapsed = closer("expired", "refuse");
+  assert.equal(await expireLocalSignupSession(lapsed.stripe, "cs_test_1"), "expired");
+  const stillOpen = closer("open", "refuse");
+  await assert.rejects(expireLocalSignupSession(stillOpen.stripe, "cs_test_1"), /not open/);
+  const closed = closer("open", "expired");
+  assert.equal(await expireLocalSignupSession(closed.stripe, "cs_test_1"), "expired");
+  assert.deepEqual(closed.calls, ["retrieve", "expire"]);
 });

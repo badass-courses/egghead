@@ -113,6 +113,36 @@ function readSession(session: StripeSession): SignupStripeSession {
   };
 }
 
+type ClosableSession = { readonly id: string; readonly status: string | null };
+type SessionCloser = {
+  readonly checkout: {
+    readonly sessions: {
+      readonly retrieve: (sessionId: string) => Promise<ClosableSession>;
+      readonly expire: (sessionId: string) => Promise<ClosableSession>;
+    };
+  };
+};
+
+/** Close a test-mode session. A buyer who pays between the read and the
+ * expire makes Stripe refuse it; read again, and report a finished session's
+ * status (PR 172 M1, as the builder's live path does since Sol r4 pay p2).
+ */
+export async function expireLocalSignupSession(stripe: SessionCloser, sessionId: string) {
+  const session = await stripe.checkout.sessions.retrieve(sessionId);
+  if (session.status === "complete") return "complete";
+  if (session.status === "expired") return "expired";
+  const closed = await stripe.checkout.sessions.expire(sessionId).catch(async (error: unknown) => {
+    const again = await stripe.checkout.sessions.retrieve(sessionId);
+    if (again.id === sessionId && (again.status === "complete" || again.status === "expired"))
+      return again;
+    throw error;
+  });
+  if (closed.id !== sessionId) throw new FixedMessageError("Invalid Stripe checkout session");
+  if (closed.status === "complete") return "complete";
+  if (closed.status !== "expired") throw new FixedMessageError("Invalid Stripe checkout session");
+  return "expired";
+}
+
 /** The intent's attempt rows, on the membership writer. */
 export type SignupAttemptStore = Pick<SignupSessionPorts, "begin" | "pin" | "record" | "current">;
 
@@ -171,13 +201,7 @@ export function signupSessionPorts(
           signupIntentId: intentId,
           sessionId,
         });
-      const session = await stripe.checkout.sessions.retrieve(sessionId);
-      if (session.status === "complete") return "complete";
-      if (session.status === "expired") return "expired";
-      const closed = await stripe.checkout.sessions.expire(sessionId);
-      if (closed.status !== "expired")
-        throw new FixedMessageError("Invalid Stripe checkout session");
-      return "expired";
+      return expireLocalSignupSession(stripe, sessionId);
     },
     billingElsewhere: (emailNormalized) => hasOverlappingBilling(stripe, emailNormalized),
     ...store,

@@ -79,9 +79,9 @@ async function rows(sql: string, values: unknown[] = []) {
 }
 
 /** One guest: a started intent with a recorded session, as the click leaves it. */
-async function guest(label: string) {
+async function guest(label: string, address?: string) {
   const n = ++sequence;
-  const email = `${RUN}-${label}-${n}@example.invalid`;
+  const email = address ?? `${RUN}-${label}-${n}@example.invalid`;
   const identityHmac = await signupIdentityHmac(email);
   const now = new Date();
   const issued = await store.issueSignupCheckoutLink(writer, {
@@ -421,6 +421,24 @@ const competingBilling = {
     await pool.query(
       "INSERT INTO egghead_Entitlement (id, entitlementType, userId, sourceType, sourceId, metadata) VALUES (?, 'egghead_all_access_subscription', ?, 'rails_account_subscription', ?, JSON_OBJECT('status', 'active'))",
       [`${RUN}-ent-${userId}`, userId, `${RUN}-rails-sub-${userId}`],
+    );
+  },
+  // PR 172 H2: what storeMembershipCheckoutRows commits for a signed-in
+  // checkout that is paid but not yet reconciled.
+  "a signed-in checkout paid, not yet reconciled": async (userId: string) => {
+    const mc = `${RUN}-mc-u-${userId}`;
+    const ms = `${RUN}-ms-u-${userId}`;
+    await pool.query(
+      "INSERT INTO egghead_MerchantCustomer (id, userId, merchantAccountId, identifier, status) VALUES (?, ?, 'it-preview', ?, 1)",
+      [mc, userId, `cus_${RUN}_unreconciled_${sequence}`],
+    );
+    await pool.query(
+      "INSERT INTO egghead_MerchantSubscription (id, merchantAccountId, merchantCustomerId, merchantProductId, identifier, status) VALUES (?, 'it-preview', ?, 'it-product', ?, 1)",
+      [ms, mc, `sub_${RUN}_unreconciled_${sequence}`],
+    );
+    await pool.query(
+      "INSERT INTO egghead_Subscription (id, productId, merchantSubscriptionId, status) VALUES (?, 'egghead-pro', ?, 'incomplete')",
+      [`${RUN}-s-u-${userId}`, ms],
     );
   },
   "a Stripe subscription": async (userId: string) => {
@@ -1073,5 +1091,167 @@ void test("r4 (unverified): every Rails route parks the paid guest with no user,
       0,
       reason,
     );
+  });
+});
+
+// PR 172 H3: egghead_User.email compares under utf8mb4_0900_ai_ci, so each of
+// these stored addresses is "equal" to the payer's in SQL, yet belongs to
+// someone else.
+const { mysqlSignupRouteReaders } = await import("../apps/web/src/signup/signup-route");
+const { existingUserId } = await import("../apps/web/src/signup/signin-link");
+const { getMembershipSqlClient } = await import("../apps/web/src/subscriptions/database");
+const FOLDED = {
+  accent: (email: string) => email.replace("jose", "jos\u00e9"),
+  "sharp s": (email: string) => email.replace("strasse", "stra\u00dfe"),
+  "full-width": (email: string) => email.replace("jose", "\uff4a\uff4f\uff53\uff45"),
+  "IDN domain": (email: string) => email.replace("@example.invalid", "@ex\u00e4mple.invalid"),
+} as const;
+const exactUsers = (email: string) =>
+  rows("SELECT id FROM egghead_User WHERE email = ? COLLATE utf8mb4_bin", [email]);
+/** The production route reads, on the membership writer and its allowlist. */
+function liveRouteDeps() {
+  const base = deps();
+  return {
+    ...base,
+    routeReaders: {
+      ...mysqlSignupRouteReaders(getMembershipSqlClient()),
+      isSuppressed: async () => false,
+      legacyIndex: base.routeReaders.legacyIndex,
+    },
+  };
+}
+
+void test("PR 172 H3: an account whose address only folds onto the payer's is someone else: no sign-in link, no seat, a hold", async () => {
+  await mapInOrder(Object.entries(FOLDED), async ([label, fold]) => {
+    const buyer = await guest("jose-strasse");
+    const stored = fold(buyer.email);
+    assert.notEqual(stored, buyer.email, label);
+    const otherId = `${RUN}-folded-${++sequence}`;
+    const otherRailsId = railsId();
+    await pool.query(
+      "INSERT INTO egghead_User (id, email, fields) VALUES (?, ?, JSON_OBJECT('legacyRailsUserId', ?))",
+      [otherId, stored, otherRailsId],
+    );
+    // The column's collation does fold it onto the payer's address.
+    assert.deepEqual(
+      (await rows("SELECT id FROM egghead_User WHERE email = ?", [buyer.email])).map(
+        (row) => row["id"],
+      ),
+      [otherId],
+      label,
+    );
+    const readers = liveRouteDeps().routeReaders;
+    assert.equal(await readers.cbUserExists(buyer.email), false, label);
+    assert.equal(
+      await readers.railsIdHeldByOtherCbUser(parseRailsUserId(otherRailsId), buyer.email),
+      true,
+      label,
+    );
+    assert.equal(await existingUserId(pool, buyer.email), null, label);
+    await rejectsWith(fulfil(buyer, liveRouteDeps()), "checkout-buyer-unverified");
+    assert.equal((await exactUsers(buyer.email)).length, 0, label);
+    assert.equal(
+      (
+        await rows("SELECT id FROM egghead_MerchantCustomer WHERE identifier = ?", [
+          buyer.customerId,
+        ])
+      ).length,
+      0,
+      label,
+    );
+    assert.equal(
+      (await rows("SELECT id FROM egghead_Entitlement WHERE userId = ?", [otherId])).length,
+      0,
+      label,
+    );
+    assert.equal((await state(buyer))?.["state"], "session_open", label);
+  });
+});
+
+/** Until fulfilment's locking read of this intent is on the server and
+ * blocked. A unique-key lock waits in the optimizer's statistics phase, before
+ * InnoDB reports a lock wait, so the process list is the signal.
+ */
+async function untilIntentLockWait(
+  intentId: string,
+  deadline = Date.now() + 10_000,
+): Promise<void> {
+  const waiting = await rows(
+    "SELECT id FROM information_schema.processlist WHERE info LIKE ? AND info LIKE '%for update'",
+    [`%egghead_NativeSignupIntent%${intentId}%`],
+  );
+  if (waiting.length > 0) return;
+  if (Date.now() > deadline) throw new Error("Fulfilment never reached the intent lock");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  return untilIntentLockWait(intentId, deadline);
+}
+
+void test("PR 172 H3: a folded account created after the pre-lock reads is still refused under the lock", async () => {
+  const buyer = await guest("jose-lock");
+  const otherId = `${RUN}-folded-lock-${++sequence}`;
+  const blocker = await pool.getConnection();
+  try {
+    await blocker.query("START TRANSACTION");
+    await blocker.query(
+      "SELECT intentId FROM egghead_NativeSignupIntent WHERE intentId = ? FOR UPDATE",
+      [buyer.intentId],
+    );
+    const held = rejectsWith(fulfil(buyer, liveRouteDeps()), "checkout-buyer-unverified");
+    // The pre-lock route and user reads have run and saw no account.
+    await untilIntentLockWait(buyer.intentId);
+    await pool.query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [
+      otherId,
+      buyer.email.replace("jose", "jos\u00e9"),
+    ]);
+    await blocker.query("COMMIT");
+    await held;
+  } finally {
+    blocker.release();
+  }
+  assert.equal((await exactUsers(buyer.email)).length, 0);
+  assert.equal(
+    (await rows("SELECT id FROM egghead_Entitlement WHERE userId = ?", [otherId])).length,
+    0,
+  );
+  assert.equal(
+    (await rows("SELECT id FROM egghead_OrganizationMembership WHERE userId = ?", [otherId]))
+      .length,
+    0,
+  );
+});
+
+void test("PR 172 H3: a case-only difference is the same address, and that account gets the seat", async () => {
+  const buyer = await guest("jose-case");
+  const userId = `${RUN}-case-${++sequence}`;
+  await pool.query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [
+    userId,
+    buyer.email.toUpperCase(),
+  ]);
+  assert.equal(await liveRouteDeps().routeReaders.cbUserExists(buyer.email), true);
+  assert.equal(await existingUserId(pool, buyer.email), userId);
+  const result = await fulfil(buyer, liveRouteDeps());
+  assert.equal(result.userId, userId);
+  assert.equal((await subscriptionsFor(userId)).length, 1);
+});
+
+void test("PR 172 H3: a non-ASCII payer is held, even with an intent started for that very address", async () => {
+  await mapInOrder(Object.entries(FOLDED), async ([label, fold]) => {
+    const buyer = await guest(
+      "jose-strasse",
+      fold(`${RUN}-jose-strasse-${sequence + 1}@example.invalid`),
+    );
+    assert.equal(/^[\x21-\x7e]+$/.test(buyer.email), false, label);
+    await rejectsWith(fulfil(buyer, liveRouteDeps()), "checkout-buyer-unverified");
+    assert.equal((await exactUsers(buyer.email)).length, 0, label);
+    assert.equal(
+      (
+        await rows("SELECT id FROM egghead_MerchantCustomer WHERE identifier = ?", [
+          buyer.customerId,
+        ])
+      ).length,
+      0,
+      label,
+    );
+    assert.equal((await state(buyer))?.["state"], "session_open", label);
   });
 });

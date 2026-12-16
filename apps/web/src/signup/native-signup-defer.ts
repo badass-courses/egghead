@@ -14,6 +14,7 @@ import {
   type SignupStartPlanDeps,
 } from "./native-signup-start";
 import { signupEmail } from "./signup-emails";
+import { isAsciiEmail } from "./stored-email";
 
 /** Every accepted start lands here, whatever its route. */
 export const SIGNUP_CHECK_EMAIL_PATH = "/pricing/check-email";
@@ -31,7 +32,10 @@ export function acceptSignupStart(
 ): { ok: true; emailNormalized: string } | { ok: false; error: "invalid-email" | "unconfirmed" } {
   const raw = form.get("email");
   const normalized = typeof raw === "string" ? normalizeSuppressionEmail(raw) : "";
-  if (!email.safeParse(normalized).success) return { ok: false, error: "invalid-email" };
+  // PR 172 H3: ASCII only, whatever the email parser allows. The same field
+  // error for every such address, before any lookup, and nothing is sent.
+  if (!isAsciiEmail(normalized) || !email.safeParse(normalized).success)
+    return { ok: false, error: "invalid-email" };
   if (form.get("confirmed") !== "1") return { ok: false, error: "unconfirmed" };
   return { ok: true, emailNormalized: normalized };
 }
