@@ -1,5 +1,7 @@
 import GithubProvider, { type GitHubEmail, type GitHubProfile } from "@auth/core/providers/github";
-import { isSafeSignInEmail } from "@egghead/core/email-identity";
+import { isSafeSignInEmail, signInEmailRefusal } from "@egghead/core/email-identity";
+
+import { reportSignInEmailRefused } from "./sign-in-email-refusal";
 
 const GITHUB_API_BASE_URL = "https://api.github.com";
 
@@ -132,6 +134,11 @@ export function createGithubProvider({
         if (!isGithubProfile(profile)) throw new Error("GitHub returned an invalid user profile");
 
         const emails = await fetchGithubEmails(tokens.access_token);
+        // A verified look-alike is dropped by selectVerifiedGithubEmail; say so.
+        for (const { email, verified } of emails) {
+          const refusal = verified ? signInEmailRefusal(email) : null;
+          if (refusal) reportSignInEmailRefused("github", refusal);
+        }
 
         return {
           ...profile,

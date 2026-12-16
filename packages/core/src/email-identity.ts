@@ -18,16 +18,26 @@ const PRINTABLE_ASCII = /^[\x21-\x7e]+$/;
  * applies the same rule (`sign-in-email-guard.ts`).
  */
 export function isSafeSignInEmail(email: unknown): email is string {
-  if (typeof email !== "string") return false;
+  return signInEmailRefusal(email) === null;
+}
+
+/** Why a sign-in email is refused. Safe to log: it says nothing about the address. */
+export type SignInEmailRefusal = "not_string" | "non_ascii" | "malformed" | "punycode";
+
+/** The rule behind `isSafeSignInEmail`: `null` for a safe address, else why not. */
+export function signInEmailRefusal(email: unknown): SignInEmailRefusal | null {
+  if (typeof email !== "string") return "not_string";
   const trimmed = email.replace(/^ +| +$/g, "");
-  if (!PRINTABLE_ASCII.test(trimmed)) return false;
+  // Empty, spaces, controls and anything above 0x7e all land here.
+  if (!PRINTABLE_ASCII.test(trimmed)) return trimmed === "" ? "malformed" : "non_ascii";
   const at = trimmed.indexOf("@");
-  if (at <= 0 || at === trimmed.length - 1 || trimmed.indexOf("@", at + 1) !== -1) return false;
+  if (at <= 0 || at === trimmed.length - 1 || trimmed.indexOf("@", at + 1) !== -1)
+    return "malformed";
   const labels = trimmed
     .slice(at + 1)
     .toLowerCase()
     .split(".");
-  return !labels.some((label) => label.startsWith("xn--"));
+  return labels.some((label) => label.startsWith("xn--")) ? "punycode" : null;
 }
 
 type TokenParams = { identifier: string; token: string };

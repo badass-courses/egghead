@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { exactVerificationToken, isSafeSignInEmail } from "./email-identity";
+import { exactVerificationToken, isSafeSignInEmail, signInEmailRefusal } from "./email-identity";
 
 /** Look-alikes of `jose@example.com` that `utf8mb4_0900_ai_ci` treats as equal. */
 const LOOK_ALIKES = [
@@ -9,6 +9,22 @@ const LOOK_ALIKES = [
   "\uff4a\uff4f\uff53\uff45@example.com", // full-width letters
   "jose@xn--exmple-cua.com", // the IDN domain in punycode
 ];
+
+describe("signInEmailRefusal", () => {
+  it.each([
+    ["jose@example.com", null],
+    [42, "not_string"],
+    ["", "malformed"],
+    ["jos\u00e9@example.com", "non_ascii"],
+    ["\uff4a\uff4f\uff53\uff45@example.com", "non_ascii"],
+    ["jo se@example.com", "non_ascii"],
+    ["jose@evil.example@example.com", "malformed"],
+    ["@example.com", "malformed"],
+    ["jose@xn--exmple-cua.com", "punycode"],
+  ])("%s is %s", (email, reason) => {
+    expect(signInEmailRefusal(email)).toBe(reason);
+  });
+});
 
 describe("isSafeSignInEmail", () => {
   it("accepts a plain ASCII email, with ASCII spaces around it", () => {
