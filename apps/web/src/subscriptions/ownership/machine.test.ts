@@ -63,6 +63,7 @@ const subscription: SubscriptionFacts = {
   subscriptionId: "sub_1",
   status: "active",
   paidThroughAt: NOW + 10 * DAY,
+  seats: { quantity: 1, holders: 1 },
   team: null,
 };
 
@@ -509,8 +510,9 @@ describe("guards", () => {
   });
 
   it("guards team seats", () => {
-    const team = { quantity: 5, seatsProjectedToCb: true, pendingSeatChange: false };
-    expect(reasonsFor({ subscriptions: [{ ...subscription, team }] })).toEqual([]);
+    const team = { seatsProjectedToCb: true, pendingSeatChange: false };
+    const seats = { quantity: 5, holders: 5 };
+    expect(reasonsFor({ subscriptions: [{ ...subscription, seats, team }] })).toEqual([]);
     expect(
       reasonsFor({
         subscriptions: [{ ...subscription, team: { ...team, seatsProjectedToCb: false } }],
@@ -521,6 +523,76 @@ describe("guards", () => {
         subscriptions: [{ ...subscription, team: { ...team, pendingSeatChange: true } }],
       }),
     ).toEqual(["team_seat_change_pending"]);
+  });
+
+  // S2 (team-seats scoping; S0 found 16 single-seat accounts at +1 and none with
+  // 2+ seats): hold anything CB would pause or can't reconcile, on any subscription.
+  describe("seats CB can hold", () => {
+    const withSeats = (quantity: number, holders: number, team = false) => ({
+      subscriptions: [
+        {
+          ...subscription,
+          seats: { quantity, holders },
+          team: team ? { seatsProjectedToCb: true, pendingSeatChange: false } : null,
+        },
+      ],
+    });
+
+    it("passes holders at or under the quantity, team or individual", () => {
+      expect(reasonsFor(withSeats(1, 1))).toEqual([]);
+      expect(reasonsFor(withSeats(1, 0))).toEqual([]);
+      expect(reasonsFor(withSeats(5, 5, true))).toEqual([]);
+      expect(reasonsFor(withSeats(5, 3, true))).toEqual([]);
+      expect(reasonsFor(withSeats(100, 100, true))).toEqual([]);
+    });
+
+    it("holds a single-seat account with two members (S0: 8 accounts)", () => {
+      expect(reasonsFor(withSeats(1, 2))).toEqual(["seats_over_capacity"]);
+    });
+
+    it("holds an over-capacity team", () => {
+      expect(reasonsFor(withSeats(5, 6, true))).toEqual(["seats_over_capacity"]);
+    });
+
+    it("holds an active quantity-0 subscription (S0: 8 accounts; CB's snapshot needs 1..100)", () => {
+      expect(reasonsFor(withSeats(0, 1))).toEqual(["seats_unrepresentable", "seats_over_capacity"]);
+      expect(reasonsFor(withSeats(0, 0))).toEqual(["seats_unrepresentable"]);
+    });
+
+    it("holds quantities CB can't represent: Rails unlimited (-1), over 100, fractional", () => {
+      expect(reasonsFor(withSeats(-1, 3, true))).toEqual([
+        "seats_unrepresentable",
+        "seats_over_capacity",
+      ]);
+      expect(reasonsFor(withSeats(101, 10, true))).toEqual(["seats_unrepresentable"]);
+      expect(reasonsFor(withSeats(2.5, 2, true))).toEqual(["seats_unrepresentable"]);
+    });
+
+    it("holds the customer when any one subscription fails", () => {
+      expect(
+        reasonsFor({
+          subscriptions: [
+            subscription,
+            { ...subscription, subscriptionId: "sub_2", seats: { quantity: 1, holders: 2 } },
+          ],
+        }),
+      ).toEqual(["seats_over_capacity"]);
+    });
+
+    it("never blocks a handback: Rails tolerates both shapes", () => {
+      expect(reasonsFor(withSeats(1, 2), "handback")).toEqual([]);
+      expect(reasonsFor(withSeats(0, 1), "handback")).toEqual([]);
+    });
+
+    it("a held handover leaves the customer Rails-owned with no marker write", () => {
+      const record = railsRecord();
+      const facts = factsFor(record, withSeats(1, 2));
+      const result = step(record, request(record, "HANDOVER_REQUESTED", NOW, "batch-1", facts));
+      expect(result).toMatchObject({ outcome: "rejected", reasons: ["seats_over_capacity"] });
+      expect(result.record).toBe(record);
+      expect(result.record.state).toBe("rails_owned");
+      expect(result.effects).toEqual([]);
+    });
   });
 
   it("refuses an access change under the chosen law unless acknowledged", () => {
