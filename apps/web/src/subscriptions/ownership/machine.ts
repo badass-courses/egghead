@@ -17,6 +17,7 @@
 // events are `OwnershipEvent`, guards are `transitionRejections`, actions are effects.
 // The repo has no XState dependency, so this is a typed transition function.
 
+import { MAX_TEAM_SEATS } from "../team-contracts";
 import {
   accessGranted,
   lenientStatusRule,
@@ -116,8 +117,22 @@ export type OwnershipRecord =
 
 type PendingRecord = Extract<OwnershipRecord, { state: "handover_pending" | "handback_pending" }>;
 
-export interface TeamSeatFacts {
+/**
+ * Seats on every subscription, individual or team. Required so a runner can't skip it
+ * for single-seat accounts: Rails lets a 1-seat account hold 2 members, and keeps
+ * active subscriptions at quantity 0, and tolerates both. CB can't.
+ */
+export interface SeatFacts {
+  /** The quantity CB would adopt: the Stripe item quantity (Rails mirrors it). Rails' unlimited is -1. */
   readonly quantity: number;
+  /**
+   * People holding access through this subscription on the side that owns it now
+   * (Rails: the account's `account_member` users; CB: `membershipState.assignments`).
+   */
+  readonly holders: number;
+}
+
+export interface TeamSeatFacts {
   /** CB holds the seat roster (members and invites) for this subscription. */
   readonly seatsProjectedToCb: boolean;
   /** A quantity change or seat release is scheduled or mid-flight on either side. */
@@ -129,6 +144,14 @@ export interface SubscriptionFacts {
   readonly status: StripeSubscriptionStatus;
   /** Stripe current_period_end, epoch seconds. */
   readonly paidThroughAt: number | null;
+  readonly seats: SeatFacts;
+  /**
+   * Rails' own `account_subscriptions` row is enabled (`trialing`, `active` or
+   * `past_due`). Rails grants from this row, not from Stripe, and the row can be stale:
+   * S0 found 237 enabled rows whose Stripe subscription is cancelled. Required so a
+   * runner can't leave it out.
+   */
+  readonly railsEnabled: boolean;
   readonly team: TeamSeatFacts | null;
 }
 
@@ -281,6 +304,9 @@ export type TransitionRejection =
   | "recent_stripe_activity"
   | "team_seats_not_projected"
   | "team_seat_change_pending"
+  | "seats_unrepresentable"
+  | "seats_over_capacity"
+  | "rails_row_stale"
   | "access_would_change"
   | "access_read_side_is_rails"
   | "cb_writes_blocked"
@@ -608,6 +634,16 @@ export function transitionRejections(input: {
       }
       if (subscription.team.pendingSeatChange) reasons.add("team_seat_change_pending");
     }
+    // Handover only: CB pauses every holder when holders exceed seats, and can't
+    // reconcile a quantity outside 1..MAX_TEAM_SEATS at all. Rails tolerates both, so
+    // the customer stays on Rails with access untouched; the runner opens a desk case.
+    if (direction === "handover") {
+      const { quantity, holders } = subscription.seats;
+      if (!Number.isInteger(quantity) || quantity < 1 || quantity > MAX_TEAM_SEATS) {
+        reasons.add("seats_unrepresentable");
+      }
+      if (holders > quantity) reasons.add("seats_over_capacity");
+    }
     const accessFacts = {
       status: subscription.status,
       paidThroughAt: subscription.paidThroughAt,
@@ -615,6 +651,14 @@ export function transitionRejections(input: {
     };
     const railsGrants = accessGranted(policy.railsAccessRule.evaluate(accessFacts));
     const cbGrants = accessGranted(policy.cbAccessRule.evaluate(accessFacts));
+    // Handover only: Rails' row still grants while Rails' own law on Stripe's status
+    // says no grant. The access checks here read Stripe only, so they can't see it, and
+    // a flip would end access Rails is giving today. Hold it on Rails for a desk case.
+    // Stripe-side eligibility is unchanged: a cancelled subscription whose Rails row is
+    // disabled still moves.
+    if (direction === "handover" && subscription.railsEnabled && !railsGrants) {
+      reasons.add("rails_row_stale");
+    }
     if (railsGrants !== cbGrants && !facts.acceptAccessChange) {
       reasons.add("access_would_change");
     }

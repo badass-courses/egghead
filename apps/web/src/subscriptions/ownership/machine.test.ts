@@ -63,6 +63,8 @@ const subscription: SubscriptionFacts = {
   subscriptionId: "sub_1",
   status: "active",
   paidThroughAt: NOW + 10 * DAY,
+  seats: { quantity: 1, holders: 1 },
+  railsEnabled: true,
   team: null,
 };
 
@@ -402,7 +404,10 @@ describe("customer as the unit (2.6)", () => {
   it("moves a customer with no live subscription", () => {
     const start = railsRecord();
     const facts = factsFor(start, {
-      subscriptions: [{ ...subscription, status: "canceled", paidThroughAt: NOW - DAY }],
+      // Rails in sync: its row is disabled too.
+      subscriptions: [
+        { ...subscription, status: "canceled", paidThroughAt: NOW - DAY, railsEnabled: false },
+      ],
     });
     expect(step(start, request(start, "HANDOVER_REQUESTED", NOW, "b", facts)).outcome).toBe(
       "transitioned",
@@ -509,8 +514,9 @@ describe("guards", () => {
   });
 
   it("guards team seats", () => {
-    const team = { quantity: 5, seatsProjectedToCb: true, pendingSeatChange: false };
-    expect(reasonsFor({ subscriptions: [{ ...subscription, team }] })).toEqual([]);
+    const team = { seatsProjectedToCb: true, pendingSeatChange: false };
+    const seats = { quantity: 5, holders: 5 };
+    expect(reasonsFor({ subscriptions: [{ ...subscription, seats, team }] })).toEqual([]);
     expect(
       reasonsFor({
         subscriptions: [{ ...subscription, team: { ...team, seatsProjectedToCb: false } }],
@@ -521,6 +527,129 @@ describe("guards", () => {
         subscriptions: [{ ...subscription, team: { ...team, pendingSeatChange: true } }],
       }),
     ).toEqual(["team_seat_change_pending"]);
+  });
+
+  // S2 (team-seats scoping; S0 found 16 single-seat accounts at +1 and none with
+  // 2+ seats): hold anything CB would pause or can't reconcile, on any subscription.
+  describe("seats CB can hold", () => {
+    const withSeats = (quantity: number, holders: number, team = false) => ({
+      subscriptions: [
+        {
+          ...subscription,
+          seats: { quantity, holders },
+          team: team ? { seatsProjectedToCb: true, pendingSeatChange: false } : null,
+        },
+      ],
+    });
+
+    it("passes holders at or under the quantity, team or individual", () => {
+      expect(reasonsFor(withSeats(1, 1))).toEqual([]);
+      expect(reasonsFor(withSeats(1, 0))).toEqual([]);
+      expect(reasonsFor(withSeats(5, 5, true))).toEqual([]);
+      expect(reasonsFor(withSeats(5, 3, true))).toEqual([]);
+      expect(reasonsFor(withSeats(100, 100, true))).toEqual([]);
+    });
+
+    it("holds a single-seat account with two members (S0: 8 accounts)", () => {
+      expect(reasonsFor(withSeats(1, 2))).toEqual(["seats_over_capacity"]);
+    });
+
+    it("holds an over-capacity team", () => {
+      expect(reasonsFor(withSeats(5, 6, true))).toEqual(["seats_over_capacity"]);
+    });
+
+    it("holds an active quantity-0 subscription (S0: 8 accounts; CB's snapshot needs 1..100)", () => {
+      expect(reasonsFor(withSeats(0, 1))).toEqual(["seats_unrepresentable", "seats_over_capacity"]);
+      expect(reasonsFor(withSeats(0, 0))).toEqual(["seats_unrepresentable"]);
+    });
+
+    it("holds quantities CB can't represent: Rails unlimited (-1), over 100, fractional", () => {
+      expect(reasonsFor(withSeats(-1, 3, true))).toEqual([
+        "seats_unrepresentable",
+        "seats_over_capacity",
+      ]);
+      expect(reasonsFor(withSeats(101, 10, true))).toEqual(["seats_unrepresentable"]);
+      expect(reasonsFor(withSeats(2.5, 2, true))).toEqual(["seats_unrepresentable"]);
+    });
+
+    it("holds the customer when any one subscription fails", () => {
+      expect(
+        reasonsFor({
+          subscriptions: [
+            subscription,
+            { ...subscription, subscriptionId: "sub_2", seats: { quantity: 1, holders: 2 } },
+          ],
+        }),
+      ).toEqual(["seats_over_capacity"]);
+    });
+
+    it("never blocks a handback: Rails tolerates both shapes", () => {
+      expect(reasonsFor(withSeats(1, 2), "handback")).toEqual([]);
+      expect(reasonsFor(withSeats(0, 1), "handback")).toEqual([]);
+    });
+
+    it("a held handover leaves the customer Rails-owned with no marker write", () => {
+      const record = railsRecord();
+      const facts = factsFor(record, withSeats(1, 2));
+      const result = step(record, request(record, "HANDOVER_REQUESTED", NOW, "batch-1", facts));
+      expect(result).toMatchObject({ outcome: "rejected", reasons: ["seats_over_capacity"] });
+      expect(result.record).toBe(record);
+      expect(result.record.state).toBe("rails_owned");
+      expect(result.effects).toEqual([]);
+    });
+  });
+
+  // Lockjaw (2026-12-16): 237 Rails-enabled team rows are cancelled in Stripe. Rails
+  // grants from its row, so a flip would end access Rails gives today: hold it.
+  describe("a stale Rails row", () => {
+    const stale = {
+      ...subscription,
+      status: "canceled" as const,
+      paidThroughAt: NOW - 30 * DAY,
+      railsEnabled: true,
+    };
+
+    it("holds a Rails-enabled row whose Stripe subscription grants nothing", () => {
+      expect(reasonsFor({ subscriptions: [stale] })).toEqual(["rails_row_stale"]);
+      for (const status of ["unpaid", "incomplete_expired", "paused"] as const)
+        expect(reasonsFor({ subscriptions: [{ ...stale, status }] })).toContain("rails_row_stale");
+    });
+
+    it("moves a cancelled subscription whose Rails row is disabled (eligibility unchanged)", () => {
+      expect(reasonsFor({ subscriptions: [{ ...stale, railsEnabled: false }] })).toEqual([]);
+    });
+
+    it("passes when Rails' row and Stripe both grant", () => {
+      expect(reasonsFor({ subscriptions: [subscription] })).toEqual([]);
+      expect(
+        reasonsFor({ subscriptions: [{ ...subscription, status: "past_due" as const }] }),
+      ).not.toContain("rails_row_stale");
+    });
+
+    it("leaves a disabled Rails row on a live Stripe subscription to the other guards", () => {
+      expect(reasonsFor({ subscriptions: [{ ...subscription, railsEnabled: false }] })).toEqual([]);
+    });
+
+    it("holds a row that is both stale and quantity 0 (S0: 9 rows), each reason named", () => {
+      const reasons = reasonsFor({
+        subscriptions: [{ ...stale, seats: { quantity: 0, holders: 1 } }],
+      });
+      expect(reasons).toEqual(["seats_unrepresentable", "seats_over_capacity", "rails_row_stale"]);
+      expect(new Set(reasons).size).toBe(reasons.length);
+    });
+
+    it("never blocks a handback", () => {
+      expect(reasonsFor({ subscriptions: [stale] }, "handback")).toEqual([]);
+    });
+
+    it("a held stale handover leaves the customer Rails-owned with no marker write", () => {
+      const record = railsRecord();
+      const facts = factsFor(record, { subscriptions: [stale] });
+      const result = step(record, request(record, "HANDOVER_REQUESTED", NOW, "batch-1", facts));
+      expect(result).toMatchObject({ outcome: "rejected", reasons: ["rails_row_stale"] });
+      expect(result.record).toBe(record);
+      expect(result.effects).toEqual([]);
+    });
   });
 
   it("refuses an access change under the chosen law unless acknowledged", () => {
