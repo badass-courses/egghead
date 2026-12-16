@@ -9,7 +9,7 @@ import { GET as authGet } from "../server/auth";
 import { ConsumedSignupLink, mintLoginOnlyTokenForConsumedLink } from "../server/login-only-token";
 import { parseSignInLinkSecret, signInLinkNext, signInLinksAvailable } from "./signin-link";
 
-export const SIGNIN_LINK_FAILURE = "[signup] Sign-in link failed";
+export const SIGNIN_LINK_FAILURE = "[signup] Sign-in link failed alert=signin-link-failed";
 
 /** The same origin Auth.js uses for its own callback URLs. */
 function authOrigin(request: Request) {

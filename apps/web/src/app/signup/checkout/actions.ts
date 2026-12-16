@@ -6,7 +6,6 @@ import { getCurrentUser } from "../../../coursebuilder/current-user";
 import { getSiteUrl } from "../../../coursebuilder/stripe-provider";
 import { getEggheadRuntime } from "../../../db/local-docker";
 import { isEggheadFreeMode } from "../../../free-mode";
-import { safeErrorSummary } from "../../../subscriptions/alerts";
 import {
   membershipCheckoutOrigin,
   subscriptionCheckoutReady,
@@ -20,7 +19,8 @@ import { runtimeSignupCheckoutDeps } from "../../../signup/native-signup-checkou
 import { SIGNUP_CHECK_EMAIL_PATH } from "../../../signup/native-signup-defer";
 import { isNativeSignupEnabled } from "../../../signup/signup-route";
 
-const SIGNUP_CHECKOUT_FAILURE = "[signup] Native signup checkout failed";
+const SIGNUP_CHECKOUT_FAILURE =
+  "[signup] Native signup checkout failed alert=signup-checkout-failed";
 
 /** The continue-to-checkout POST. The link token is the only identity; the
  * email stays on the server. Flag off or sales paused returns to pricing
@@ -57,8 +57,9 @@ export async function continueNativeSignupCheckout(formData: FormData) {
       },
       runtimeSignupCheckoutDeps(getSiteUrl()),
     );
-  } catch (error) {
-    console.error(SIGNUP_CHECKOUT_FAILURE, safeErrorSummary(error));
+  } catch {
+    // One fixed line: no error detail beside it (the signup alarm fence).
+    console.error(SIGNUP_CHECKOUT_FAILURE);
     redirect(`${individualPricing(plan)}&error=checkout`);
   }
   if (outcome.kind === "redirect") redirect(outcome.url);
