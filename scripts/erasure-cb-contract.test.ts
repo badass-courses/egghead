@@ -1550,3 +1550,28 @@ for (const status of [401, 403, 429])
     );
     assert.equal(calls, status === 429 ? 5 : 1);
   });
+
+for (const status of ["paused", "incomplete"])
+  void test(`${status === "incomplete" ? "an" : "a"} ${status} Stripe subscription is not counted live but leaves coverage incomplete, so it holds`, async () => {
+    const target = await identity();
+    target.subscriptionIds = ["sub_resumable"];
+    const http: typeof fetch = (raw) => {
+      const url = new URL(raw instanceof Request ? raw.url : raw);
+      return Promise.resolve(
+        url.pathname === "/v1/subscriptions/sub_resumable"
+          ? Response.json({ id: "sub_resumable", created: 100, status, customer: "cus_changed" })
+          : Response.json({ data: [], has_more: false }),
+      );
+    };
+    const evidence = await readStripe({
+      key: "synthetic",
+      hmacKey: key,
+      identities: [target],
+      asOf: Date.now(),
+      http,
+      onFault: () => {},
+    });
+    assert.equal(evidence.get(target.id)?.live, 0);
+    // The model turns incomplete Stripe evidence into the "Stripe evidence missing" blocker.
+    assert.equal(evidence.get(target.id)?.complete, false);
+  });

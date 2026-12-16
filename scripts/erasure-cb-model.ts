@@ -765,7 +765,7 @@ export async function buildPlan(input: {
       const status = row["status"];
       return (
         typeof status === "string" &&
-        ["active", "trialing", "past_due", "unpaid", "incomplete"].includes(status)
+        ["active", "trialing", "past_due", "unpaid", "incomplete", "paused"].includes(status)
       );
     });
     const paid = native

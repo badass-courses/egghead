@@ -98,6 +98,7 @@ import {
   refuse,
   errorCode,
   ErasureError,
+  sourceFingerprint,
 } from "./erasure-cb-evidence";
 
 import { assertSubjectPin, readPinnedSubjects, selectSubjects } from "./erasure-cb-subjects";
@@ -207,13 +208,6 @@ export function openPlan(value: string, key: string, purpose: SealedPurpose = "p
       decipher.update(Buffer.from(sealed.ciphertext, "hex")),
       decipher.final(),
     ]).toString(),
-  );
-}
-export function sourceFingerprint(raw: string, key: string, branch: string): string {
-  const url = new URL(raw);
-  return keyed(
-    { host: url.hostname, port: url.port || "3306", database: url.pathname, branch },
-    key,
   );
 }
 export function assertApplicable(input: {
@@ -811,10 +805,20 @@ export async function runCli(
         railsFile.facts.some((row) => !fullHmacs.has(row.hmac)))
     )
       refuse("RAILS_CANDIDATE_SET_MISMATCH");
-    const preAxiomEnabled =
-      railsFile?.facts.some(
-        ({ evidence }) => evidence.preAxiomBindings !== undefined && evidence.erasureAt === null,
-      ) ?? false;
+    // An eligible native request supplies its subject's erasure time; an
+    // ineligible one holds that subject only. Resolve it before the pre-Axiom
+    // guard, so a native subject's request time counts there (Macroscope M1).
+    const native = railsFile
+      ? applyNativeRequests({
+          requests: nativeRequests?.file.requests ?? [],
+          rails: new Map(railsFile.facts.map((row) => [row.hmac, row.evidence])),
+          candidates: new Set([...matches.values()].map((match) => match.hmac)),
+          asOf,
+        })
+      : null;
+    const preAxiomEnabled = [...(native?.rails.values() ?? [])].some(
+      (evidence) => evidence.preAxiomBindings !== undefined && evidence.erasureAt === null,
+    );
     // A peer's unread closure is missing batch-wide coverage, not evidence of absence.
     if (preAxiomEnabled && matches.size < discovery.matches.size)
       refuse("PRE_AXIOM_UNSELECTED_CLOSURES_UNREAD");
@@ -848,15 +852,7 @@ export async function runCli(
       });
       return 2;
     }
-    if (!railsFile || !railsBytes) refuse("RAILS_EVIDENCE_PIN_REQUIRED");
-    // An eligible native request supplies its subject's erasure time; an
-    // ineligible one holds that subject only.
-    const native = applyNativeRequests({
-      requests: nativeRequests?.file.requests ?? [],
-      rails: new Map(railsFile.facts.map((row) => [row.hmac, row.evidence])),
-      candidates: new Set([...matches.values()].map((match) => match.hmac)),
-      asOf,
-    });
+    if (!railsFile || !railsBytes || !native) refuse("RAILS_EVIDENCE_PIN_REQUIRED");
     const rails = native.rails;
     for (const [hmac, codes] of native.findings)
       findings.set(hmac, [...(findings.get(hmac) ?? []), ...codes]);

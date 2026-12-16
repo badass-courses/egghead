@@ -30,7 +30,7 @@ import {
   getDatabaseUrl,
   mysqlConnectionOptionsFromUrl,
 } from "../apps/web/src/db/local-docker";
-import { errorCode, refuse } from "./erasure-cb-evidence";
+import { errorCode, refuse, sourceFingerprint } from "./erasure-cb-evidence";
 import type { RailsFacts } from "./erasure-cb-model";
 
 /** The suppression `source` a native request writes. Rails loads use `rails_mailkick`. */
@@ -131,6 +131,33 @@ const preflightReceiptSchema = z.object({
     }),
   ),
 });
+/**
+ * Macroscope M2: the preflight must have read the database the writer is about
+ * to write. The writer's `--confirm-database` must name its own URL's database,
+ * and its URL must give the preflight's source fingerprint (host, port,
+ * database, branch; not credentials). A staging preflight never authorizes a
+ * production write.
+ */
+export function checkPreflightSource(input: {
+  receiptBytes: Uint8Array;
+  databaseUrl: string;
+  key: string;
+  confirmDatabase: string;
+}): void {
+  let receipt: { source: string; branch: string };
+  try {
+    receipt = z
+      .object({ source: z.string().regex(/^[a-f0-9]{64}$/), branch: z.string().min(1) })
+      .parse(JSON.parse(decodeNativeRequestBytes(input.receiptBytes)));
+  } catch {
+    return refuse("NATIVE_PREFLIGHT_RECEIPT_INVALID");
+  }
+  if (new URL(input.databaseUrl).pathname.slice(1) !== input.confirmDatabase)
+    refuse("NATIVE_REQUEST_WRONG_DATABASE");
+  if (sourceFingerprint(input.databaseUrl, input.key, receipt.branch) !== receipt.source)
+    refuse("NATIVE_PREFLIGHT_SOURCE_MISMATCH");
+}
+
 /** How long a preflight stays usable: eligibility can change, so keep it short. */
 export const NATIVE_PREFLIGHT_MAX_AGE_MS = 60 * 60 * 1000;
 export type NativePreflightHold = {
@@ -317,13 +344,18 @@ async function main() {
       "preflight-sha": { type: "string" },
     },
   });
+  // Macroscope M3: any read-only mode (`session`, `guard`, or a value the app
+  // would reject) means this process must not write. Checked before anything else.
+  if (values.apply && (process.env["EGGHEAD_DB_READ_ONLY"] ?? "").trim() !== "")
+    refuse("NATIVE_REQUEST_READ_ONLY");
   const { file, sha256 } = readNativeRequests(values.requests, values["requests-sha"]);
   const hmacs = file.requests.map((request) => request.hmac);
   // Sol r1: eligibility first, read-only. Without a passing preflight, write nothing.
-  if (values.apply || values.preflight) {
-    if (!values.preflight) refuse("NATIVE_PREFLIGHT_PIN_REQUIRED");
+  const preflightBytes = values.preflight ? readFileSync(values.preflight) : null;
+  if (values.apply || preflightBytes) {
+    if (!preflightBytes) refuse("NATIVE_PREFLIGHT_PIN_REQUIRED");
     const holds = checkNativePreflight({
-      receiptBytes: readFileSync(values.preflight),
+      receiptBytes: preflightBytes,
       receiptSha: values["preflight-sha"],
       requests: file.requests,
       requestSha: sha256,
@@ -343,14 +375,18 @@ async function main() {
     !values["confirm-database"]
   )
     refuse("NATIVE_REQUEST_APPROVAL_REQUIRED");
+  const confirmDatabase = values["confirm-database"];
+  const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+  if (!key) refuse("NATIVE_REQUEST_KEY_REQUIRED");
+  if (!preflightBytes) refuse("NATIVE_PREFLIGHT_PIN_REQUIRED");
+  const databaseUrl = getDatabaseUrl();
   // The same operator-only maintenance capability as the Rails suppression load.
-  assertDatabaseUrlForRuntime();
-  if (process.env["EGGHEAD_DB_READ_ONLY"] === "true") refuse("NATIVE_REQUEST_READ_ONLY");
-  const db = await mysql.createConnection(mysqlConnectionOptionsFromUrl(getDatabaseUrl()));
+  assertDatabaseUrlForRuntime(databaseUrl);
+  checkPreflightSource({ receiptBytes: preflightBytes, databaseUrl, key, confirmDatabase });
+  const db = await mysql.createConnection(mysqlConnectionOptionsFromUrl(databaseUrl));
   try {
     const [identity] = await db.query<RowDataPacket[]>("SELECT DATABASE() AS databaseName");
-    if (identity[0]?.["databaseName"] !== values["confirm-database"])
-      refuse("NATIVE_REQUEST_WRONG_DATABASE");
+    if (identity[0]?.["databaseName"] !== confirmDatabase) refuse("NATIVE_REQUEST_WRONG_DATABASE");
     await db.beginTransaction();
     const result = await appendNativeSuppressions(db, hmacs);
     await db.commit();

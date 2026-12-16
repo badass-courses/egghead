@@ -6400,8 +6400,9 @@ async function nativeRequestOnly(f: Awaited<ReturnType<typeof setup>>) {
 async function nativeWriter(
   native: Awaited<ReturnType<typeof nativeRequestOnly>>,
   extra: string[],
+  overrides: Record<string, string> = {},
 ) {
-  const { DATABASE_URL: _unused, ...env } = process.env;
+  const { DATABASE_URL: _unused, EGGHEAD_DB_READ_ONLY: _mode, ...env } = process.env;
   const argv = [
     "--import",
     "tsx",
@@ -6413,7 +6414,7 @@ async function nativeWriter(
     ...extra,
   ];
   return promisify(execFile)(process.execPath, argv, {
-    env: { ...env, EGGHEAD_ERASURE_NATIVE_REQUEST_APPROVED: "true" },
+    env: { ...env, EGGHEAD_ERASURE_NATIVE_REQUEST_APPROVED: "true", ...overrides },
   }).then(
     ({ stdout, stderr }) => ({ code: 0, stdout, stderr }),
     (error: unknown) => {
@@ -6486,6 +6487,53 @@ void test("CLI native preflight, production evidence: a native subject passes, t
     const unpinned = await nativeWriter(native, ["--apply", "--confirm-database", "x"]);
     assert.equal(unpinned.code, 1);
     assert.match(unpinned.stderr, /"code":"NATIVE_PREFLIGHT_PIN_REQUIRED"/);
+    // Macroscope M2: a preflight read elsewhere never authorizes this write.
+    // Both refuse before any connection (neither database exists).
+    const elsewhere = new URL(f.raw);
+    elsewhere.pathname = "/other_erasure_test";
+    const writerEnv = {
+      DATABASE_URL: elsewhere.toString(),
+      EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: key,
+    };
+    const moved = await nativeWriter(
+      native,
+      [
+        "--apply",
+        "--confirm-database",
+        "other_erasure_test",
+        ...(await preflightArgs(preflightOut)),
+      ],
+      writerEnv,
+    );
+    assert.equal(moved.code, 1);
+    assert.match(moved.stderr, /"code":"NATIVE_PREFLIGHT_SOURCE_MISMATCH"/);
+    const misnamed = await nativeWriter(
+      native,
+      [
+        "--apply",
+        "--confirm-database",
+        "prod_erasure_test",
+        ...(await preflightArgs(preflightOut)),
+      ],
+      writerEnv,
+    );
+    assert.equal(misnamed.code, 1);
+    assert.match(misnamed.stderr, /"code":"NATIVE_REQUEST_WRONG_DATABASE"/);
+    // Macroscope M3: any read-only mode refuses apply first, even with a clean preflight.
+    await sequence(["session", "guard", " GUARD ", "yes-please"], async (mode) => {
+      const readOnly = await nativeWriter(
+        native,
+        [
+          "--apply",
+          "--confirm-database",
+          "other_erasure_test",
+          ...(await preflightArgs(preflightOut)),
+        ],
+        { ...writerEnv, EGGHEAD_DB_READ_ONLY: mode },
+      );
+      assert.equal(readOnly.code, 1, mode);
+      assert.match(readOnly.stderr, /"code":"NATIVE_REQUEST_READ_ONLY"/, mode);
+    });
     // A preflight receipt is never an apply plan.
     const preflightApply = await f.applyArgs(preflightOut);
     await assert.rejects(runCli(preflightApply.argv, f.env, { http: emptyHttp, emit: f.emit }), {
@@ -6592,3 +6640,84 @@ void test("CLI native preflight, production evidence: one or several Rails users
     }),
   );
 });
+
+void test("CLI native request under a subject filter: a selected native subject is not refused for an unselected peer's closure", async () =>
+  fixture(async (f) => {
+    // Three candidates; only the native target is selected. Before the fix the
+    // native subject's null erasure time tripped PRE_AXIOM_UNSELECTED_CLOSURES_UNREAD.
+    const scoped = await subjectFixture(f);
+    await f.db.execute("UPDATE egghead_ErasureSuppression SET source = ? WHERE hmac = ?", [
+      "cb_native_request",
+      f.hmac,
+    ]);
+    const peerEvidence = f.evidence.facts[0]?.evidence;
+    assert.ok(peerEvidence?.erasureAt);
+    const nativeEvidence = {
+      erasureAt: null,
+      userCreatedAt: null,
+      lastSignInAt: null,
+      customerIds: [],
+      subscriptionIds: [],
+      subscriptions: [],
+      purchases: [],
+      coverage: "partial" as const,
+      railsUserCount: 0,
+      preAxiomReadComplete: true,
+      preAxiomLiveSubscriptions: 0,
+      preAxiomUnresolvedBindings: 0,
+      preAxiomBindings: [],
+      resolvedRailsUserId: null,
+      authorityConflict: false,
+      custodyUnresolvedUpperBound: false,
+    };
+    const bytes = sealPlan(
+      {
+        ...f.evidence,
+        candidateSha256: sha(JSON.stringify({ version: 2, hmacs: scoped.hmacs }) + "\n"),
+        facts: scoped.hmacs.map((hmac) => ({
+          hmac,
+          evidence: hmac === f.hmac ? nativeEvidence : peerEvidence,
+        })),
+      },
+      key,
+      "rails-evidence",
+    );
+    await writeFile(f.railsPath, bytes);
+    f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
+    const reviewed = canonicalNativeRequests({
+      version: 1,
+      approval: "fixture-review",
+      requests: [
+        {
+          hmac: f.hmac,
+          requestedAt: "2023-01-02T00:00:00.000Z",
+          reviewer: "fixture-reviewer",
+          supportReference: "case-fixture",
+        },
+      ],
+    });
+    const file = path.join(f.dir, "native-requests.json");
+    await writeFile(file, reviewed);
+    const out = path.join(f.dir, "filtered-native.json");
+    assert.equal(
+      await runCli(
+        [
+          ...f.args,
+          ...scoped.filterArgs,
+          "--native-requests",
+          file,
+          "--native-requests-sha",
+          nativeRequestSha(reviewed),
+          "--out",
+          out,
+        ],
+        f.env,
+        { http: emptyHttp, emit: f.emit },
+      ),
+      0,
+    );
+    const receipt = await receiptData(out);
+    assert.equal(receipt.targets.length, 1);
+    assert.equal(receipt.targets[0]?.group, "delete");
+    assert.deepEqual(receipt.targets[0]?.blockers, []);
+  }));

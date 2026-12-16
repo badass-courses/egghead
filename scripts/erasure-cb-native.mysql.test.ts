@@ -33,12 +33,14 @@ import {
   applyNativeRequests,
   canonicalNativeRequests,
   checkNativePreflight,
+  checkPreflightSource,
   nativeRequestSha,
   parseNativeRequests,
   railsNeverKnew,
   readNativeRequests,
   type NativeRequest,
 } from "./erasure-cb-native-request";
+import { sourceFingerprint } from "./erasure-cb-evidence";
 import { assertNativeSignupErased } from "./erasure-cb-native-signup";
 import {
   identifier,
@@ -365,6 +367,8 @@ before(async () => {
     subscriptionFields: { ...fields("oddkey"), coupon: "FIXTURE" },
   });
   await seedBuyer({ id: "live", status: "active" });
+  // Paused is resumable (Macroscope M4).
+  await seedBuyer({ id: "pausedsub", status: "paused" });
   const back = await seedBuyer({ id: "back" });
   await insert("LessonProgress", {
     id: `lp-${back.slice(0, 12)}`,
@@ -596,6 +600,7 @@ void test("another user retained in a seat reduction holds", async () => {
 void test("a native buyer with a live subscription holds as paid; activity after the request holds as returned", async () => {
   const plan = await capture();
   assert.equal(find(plan, "live").group, "paid");
+  assert.equal(find(plan, "pausedsub").group, "paid");
   assert.equal(find(plan, "back").group, "returned");
 });
 
@@ -800,4 +805,54 @@ void test("native eligibility needs a Rails user count of exactly zero; partial 
   assert.equal(railsNeverKnew({ ...none, railsUserCount: 1, coverage: "complete" }), false);
   assert.equal(railsNeverKnew({ ...none, resolvedRailsUserId: "77" }), false);
   assert.equal(railsNeverKnew(undefined), false);
+});
+
+void test("the writer refuses a preflight read from another database, host or branch, or a confirm that names another database", () => {
+  const prod = "mysql://writer:secret@db.example.invalid:3306/egghead_prod";
+  // The preflight read with a reader credential: credentials are not part of the fingerprint.
+  const receiptBytes = Buffer.from(
+    JSON.stringify({
+      source: sourceFingerprint(
+        "mysql://reader:other@db.example.invalid:3306/egghead_prod",
+        key,
+        "main",
+      ),
+      branch: "main",
+    }),
+  );
+  const check = (databaseUrl: string, confirmDatabase: string) =>
+    checkPreflightSource({ receiptBytes, databaseUrl, key, confirmDatabase });
+  check(prod, "egghead_prod");
+  assert.throws(() => check(prod, "egghead_staging"), /NATIVE_REQUEST_WRONG_DATABASE/);
+  assert.throws(
+    () => check("mysql://writer:secret@db.example.invalid:3306/egghead_staging", "egghead_staging"),
+    /NATIVE_PREFLIGHT_SOURCE_MISMATCH/,
+  );
+  assert.throws(
+    () => check("mysql://writer:secret@staging.example.invalid:3306/egghead_prod", "egghead_prod"),
+    /NATIVE_PREFLIGHT_SOURCE_MISMATCH/,
+  );
+  const otherBranch = Buffer.from(
+    JSON.stringify({ source: sourceFingerprint(prod, key, "staging"), branch: "main" }),
+  );
+  assert.throws(
+    () =>
+      checkPreflightSource({
+        receiptBytes: otherBranch,
+        databaseUrl: prod,
+        key,
+        confirmDatabase: "egghead_prod",
+      }),
+    /NATIVE_PREFLIGHT_SOURCE_MISMATCH/,
+  );
+  assert.throws(
+    () =>
+      checkPreflightSource({
+        receiptBytes: Buffer.from("{}"),
+        databaseUrl: prod,
+        key,
+        confirmDatabase: "egghead_prod",
+      }),
+    /NATIVE_PREFLIGHT_RECEIPT_INVALID/,
+  );
 });
