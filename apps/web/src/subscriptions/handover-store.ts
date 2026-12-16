@@ -52,6 +52,7 @@ import {
 import { SubscriptionDataError } from "./alerts";
 import { mapInOrder } from "./grants/in-order";
 import {
+  HANDOVER_ID_LIST_LIMIT,
   IMPORTED_SUBSCRIPTION_SOURCE,
   planHandoverAdoption,
   planHandoverRelease,
@@ -108,8 +109,8 @@ const recordSchema = z.object({
   organizationId: id,
   adoptedAt: z.number().int().nonnegative(),
   releasedAt: z.number().int().nonnegative().nullable(),
-  closedGrantIds: z.array(id).max(MAX_TEAM_SEATS * 4),
-  clearedMembershipIds: z.array(id).max(MAX_TEAM_SEATS * 4),
+  closedGrants: z.array(z.object({ id, userId: id.nullable() })).max(MAX_TEAM_SEATS * 4),
+  clearedMemberships: z.array(z.object({ id, userId: id })).max(MAX_TEAM_SEATS * 4),
 });
 const fieldsSchema = z.record(z.string(), z.unknown());
 const mapRows = z.tuple([z.array(z.object({ sourceId: z.string() })), z.unknown()]);
@@ -215,7 +216,6 @@ async function existingRow(transaction: Transaction, stripeSubscriptionId: strin
 }
 
 type Projection = {
-  readonly transaction: Transaction;
   readonly plan: HandoverPlan;
   readonly subscriptionId: string;
   readonly productId: string;
@@ -223,17 +223,13 @@ type Projection = {
   readonly now: number;
 };
 
-/**
- * CourseBuilder's grants for the roster, written by id: the rows `persist`
- * writes for the same state (ids, membership binding, metadata, expiry), locked
- * first so a re-adoption reopens its own closed rows and touches nothing else.
- */
-async function projectGrants(input: Projection) {
-  const { transaction, plan, now } = input;
+/** CourseBuilder's grants for the roster: the rows `persist` writes for the same state. */
+function projectionRows(input: Projection) {
+  const { plan, now } = input;
   const date = new Date(now);
   const expiresAt =
     plan.state.currentPeriodEnd === null ? null : new Date(plan.state.currentPeriodEnd * 1000);
-  const rows = subscriptionBeneficiaries(plan.state, now).map((userId) => ({
+  return subscriptionBeneficiaries(plan.state, now).map((userId) => ({
     id: subscriptionGrantId(input.stripeSubscriptionId, userId),
     entitlementType: EGGHEAD_SUBSCRIPTION_ENTITLEMENT,
     userId,
@@ -250,38 +246,46 @@ async function projectGrants(input: Projection) {
     deletedAt: null,
     updatedAt: date,
   }));
-  if (rows.some((row) => !row.organizationMembershipId))
-    collision("A roster member has no locked membership");
-  const existing = rows.length
-    ? await transaction
-        .select({
-          id: entitlements.id,
-          userId: entitlements.userId,
-          sourceType: entitlements.sourceType,
-          sourceId: entitlements.sourceId,
-        })
-        .from(entitlements)
-        .where(
-          inArray(
-            entitlements.id,
-            rows.map((row) => row.id),
-          ),
-        )
-        .orderBy(entitlements.id)
-        .for("update")
-    : [];
-  // A row with a projection id belongs to this subscription and user, or it is
-  // someone else's data under a colliding id.
-  if (
-    existing.some(
-      (row) =>
-        row.sourceType !== STRIPE_SUBSCRIPTION_SOURCE ||
-        row.sourceId !== input.subscriptionId ||
-        !rows.some((projected) => projected.id === row.id && projected.userId === row.userId),
+}
+
+/**
+ * Lock every row the projection could write, before the clock is read (r2 N6).
+ * Projection ids depend only on the user, and the roster is the imported
+ * member-grant users, so locking those users' ids covers every row. Past the
+ * writer's id limit the plan holds (`roster_too_large`); nothing is locked.
+ */
+function lockProjection(
+  transaction: Transaction,
+  stripeSubscriptionId: string,
+  userIds: readonly string[],
+) {
+  if (userIds.length === 0 || userIds.length > HANDOVER_ID_LIST_LIMIT) return Promise.resolve([]);
+  return transaction
+    .select({
+      id: entitlements.id,
+      userId: entitlements.userId,
+      organizationId: entitlements.organizationId,
+      sourceType: entitlements.sourceType,
+      sourceId: entitlements.sourceId,
+    })
+    .from(entitlements)
+    .where(
+      inArray(
+        entitlements.id,
+        userIds.map((userId) => subscriptionGrantId(stripeSubscriptionId, userId)),
+      ),
     )
-  )
-    collision("A projection id names another grant");
-  const present = new Set(existing.map((row) => row.id));
+    .orderBy(entitlements.id)
+    .for("update");
+}
+
+/** Write the projection by id: insert new rows, reopen this subscription's own closed rows. */
+async function writeProjection(
+  transaction: Transaction,
+  rows: ReturnType<typeof projectionRows>,
+  present: ReadonlySet<string>,
+  date: Date,
+) {
   // One row per statement, so the handover allowlist pins one exact shape.
   await mapInOrder(
     rows.filter((row) => !present.has(row.id)),
@@ -301,6 +305,11 @@ async function projectGrants(input: Projection) {
         })
         .where(eq(entitlements.id, row.id)),
   );
+}
+
+/** One id-keyed update, skipped when there is nothing to write (r2 N2: no empty IN list). */
+async function whenAny(ids: readonly string[], write: (ids: string[]) => Promise<unknown>) {
+  if (ids.length > 0) await write([...ids]);
 }
 
 export function createHandoverStore(database: Database, clock: () => number = Date.now) {
@@ -330,14 +339,17 @@ export function createHandoverStore(database: Database, clock: () => number = Da
         const ids = handoverRowIds(parsed.stripeSubscriptionId, customerId);
 
         return database.transaction(async (transaction): Promise<AdoptResult> => {
-          const now = clock();
           const sourceId = await mappedSource(transaction, parsed.stripeSubscriptionId);
           if (!sourceId) return { status: "not-mapped" };
           const existing = await existingRow(transaction, parsed.stripeSubscriptionId);
           if (existing && existing.record.sourceId !== sourceId)
             collision("The row was adopted from another Rails source");
-          if (existing?.record.state === "adopted")
+          if (existing?.record.state === "adopted") {
+            // r2 F-c: adopted for another customer is a collision, not a replay.
+            if (existing.customerIdentifier !== customerId)
+              collision("The adopted row belongs to another customer");
             return { status: "already-adopted", subscriptionId: existing.subscriptionId };
+          }
 
           const products = await transaction
             .select({
@@ -410,6 +422,18 @@ export function createHandoverStore(database: Database, clock: () => number = Da
                 .limit(READ_LIMIT)
                 .for("update")
             : [];
+          const [customer] = await transaction
+            .select({ id: merchantCustomer.id, userId: merchantCustomer.userId })
+            .from(merchantCustomer)
+            .where(eq(merchantCustomer.identifier, customerId))
+            .limit(1)
+            .for("update");
+          const projectionLocked = await lockProjection(transaction, parsed.stripeSubscriptionId, [
+            ...new Set(grants.flatMap((grant) => (grant.userId === null ? [] : [grant.userId]))),
+          ]);
+          // r2 N6: every lock is held before the clock is read, so a lock wait
+          // can't carry the paid-through and stale checks past their moment.
+          const now = clock();
           const planned = planHandoverAdoption({
             grants,
             memberships: membershipRows.map((row) => {
@@ -438,15 +462,34 @@ export function createHandoverStore(database: Database, clock: () => number = Da
           });
           if (planned.status === "held") return planned;
           const { plan } = planned;
-
-          const [customer] = await transaction
-            .select({ id: merchantCustomer.id, userId: merchantCustomer.userId })
-            .from(merchantCustomer)
-            .where(eq(merchantCustomer.identifier, customerId))
-            .limit(1)
-            .for("update");
           if (customer && customer.userId !== plan.ownerId)
             return { status: "held", holds: ["customer_owner_conflict"] };
+
+          const subscriptionId = existing?.subscriptionId ?? ids.subscription;
+          const rows = projectionRows({
+            plan,
+            subscriptionId,
+            productId: parsed.productId,
+            stripeSubscriptionId: parsed.stripeSubscriptionId,
+            now,
+          });
+          if (rows.some((row) => !row.organizationMembershipId))
+            collision("A roster member has no locked membership");
+          // A row with a projection id belongs to this subscription and user, or
+          // it is someone else's data under a colliding id.
+          const projected = new Map(rows.map((row) => [row.id, row.userId]));
+          if (
+            projectionLocked.some(
+              (row) =>
+                row.sourceType !== STRIPE_SUBSCRIPTION_SOURCE ||
+                row.sourceId !== subscriptionId ||
+                projected.get(row.id) !== row.userId,
+            )
+          )
+            collision("A projection id names another grant");
+          // r2 N3: a re-adoption reopens its own grants only in this organization.
+          if (projectionLocked.some((row) => row.organizationId !== plan.organizationId))
+            return { status: "held", holds: ["readoption_organization_changed"] };
 
           const record: HandoverRecord = {
             state: "adopted",
@@ -455,8 +498,8 @@ export function createHandoverStore(database: Database, clock: () => number = Da
             organizationId: plan.organizationId,
             adoptedAt: now,
             releasedAt: null,
-            closedGrantIds: plan.closedGrantIds,
-            clearedMembershipIds: plan.clearedMembershipIds,
+            closedGrants: plan.closedGrants,
+            clearedMemberships: plan.clearedMemberships,
           };
           const fields = {
             ...existing?.fields,
@@ -466,6 +509,7 @@ export function createHandoverStore(database: Database, clock: () => number = Da
             membershipState: plan.state,
             handover: record,
           };
+          const date = new Date(now);
           if (!customer)
             await transaction.insert(merchantCustomer).values({
               id: ids.merchantCustomer,
@@ -473,7 +517,7 @@ export function createHandoverStore(database: Database, clock: () => number = Da
               merchantAccountId: product.merchantAccountId,
               identifier: customerId,
               status: 1,
-              createdAt: new Date(now),
+              createdAt: date,
             });
           if (existing)
             // A second adoption after a handback: the same rows, a fresh roster.
@@ -498,26 +542,30 @@ export function createHandoverStore(database: Database, clock: () => number = Da
               fields,
             });
           }
-          const subscriptionId = existing?.subscriptionId ?? ids.subscription;
-          await projectGrants({
+          await writeProjection(
             transaction,
-            plan,
-            subscriptionId,
-            productId: parsed.productId,
-            stripeSubscriptionId: parsed.stripeSubscriptionId,
-            now,
-          });
-          const date = new Date(now);
-          await transaction
-            .update(entitlements)
-            .set({ deletedAt: date, updatedAt: date })
-            .where(inArray(entitlements.id, [...plan.closedGrantIds]));
-          await transaction
-            .update(organizationMemberships)
-            .set({
-              fields: sql`JSON_SET(COALESCE(${organizationMemberships.fields}, JSON_OBJECT()), '$.hasAccountMemberRole', CAST('false' AS JSON))`,
-            })
-            .where(inArray(organizationMemberships.id, [...plan.clearedMembershipIds]));
+            rows,
+            new Set(projectionLocked.map((row) => row.id)),
+            date,
+          );
+          await whenAny(
+            plan.closedGrants.map((grant) => grant.id),
+            (closing) =>
+              transaction
+                .update(entitlements)
+                .set({ deletedAt: date, updatedAt: date })
+                .where(inArray(entitlements.id, closing)),
+          );
+          await whenAny(
+            plan.clearedMemberships.map((membership) => membership.id),
+            (clearing) =>
+              transaction
+                .update(organizationMemberships)
+                .set({
+                  fields: sql`JSON_SET(COALESCE(${organizationMemberships.fields}, JSON_OBJECT()), '$.hasAccountMemberRole', CAST('false' AS JSON))`,
+                })
+                .where(inArray(organizationMemberships.id, clearing)),
+          );
           return { status: "adopted", subscriptionId };
         });
       });
@@ -537,7 +585,6 @@ export function createHandoverStore(database: Database, clock: () => number = Da
         const ownership = await input.readOwnership();
         if (ownership.owner !== "rails") return { status: "not-owner" } as const;
         return database.transaction(async (transaction): Promise<ReleaseResult> => {
-          const now = clock();
           const existing = await existingRow(transaction, parsed.stripeSubscriptionId);
           if (!existing) return { status: "not-adopted" };
           // R8: the ownership read is about this subscription's customer.
@@ -550,40 +597,42 @@ export function createHandoverStore(database: Database, clock: () => number = Da
           const state = subscriptionStateSchema.safeParse(existing.fields["membershipState"]);
           if (!state.success) collision("The adopted row has no membership state");
           const { record } = existing;
-          const grants = await transaction
-            .select({
-              id: entitlements.id,
-              userId: entitlements.userId,
-              sourceType: entitlements.sourceType,
-              sourceId: entitlements.sourceId,
-              organizationId: entitlements.organizationId,
-              deletedAt: entitlements.deletedAt,
-            })
-            .from(entitlements)
-            .where(inArray(entitlements.id, [...record.closedGrantIds]))
-            .orderBy(entitlements.id)
-            .for("update");
-          const memberships = await transaction
-            .select({
-              id: organizationMemberships.id,
-              organizationId: organizationMemberships.organizationId,
-            })
-            .from(organizationMemberships)
-            .where(inArray(organizationMemberships.id, [...record.clearedMembershipIds]))
-            .orderBy(organizationMemberships.id)
-            .for("update");
-          const release = planHandoverRelease({
-            record,
-            state: state.data,
-            grants,
-            memberships,
-            currentPeriodEnd: parsed.currentPeriodEnd,
-          });
-          if (release.status === "held") return release;
-
-          // CourseBuilder's own grants for this subscription: locked, then closed by id.
-          const live = await transaction
-            .select({ id: entitlements.id })
+          const grantIds = record.closedGrants.map((grant) => grant.id);
+          const membershipIds = record.clearedMemberships.map((membership) => membership.id);
+          const tooLarge =
+            grantIds.length > HANDOVER_ID_LIST_LIMIT ||
+            membershipIds.length > HANDOVER_ID_LIST_LIMIT;
+          if (tooLarge) return { status: "held", holds: ["roster_too_large"] };
+          const grants = grantIds.length
+            ? await transaction
+                .select({
+                  id: entitlements.id,
+                  userId: entitlements.userId,
+                  sourceType: entitlements.sourceType,
+                  sourceId: entitlements.sourceId,
+                  organizationId: entitlements.organizationId,
+                  deletedAt: entitlements.deletedAt,
+                })
+                .from(entitlements)
+                .where(inArray(entitlements.id, grantIds))
+                .orderBy(entitlements.id)
+                .for("update")
+            : [];
+          const memberships = membershipIds.length
+            ? await transaction
+                .select({
+                  id: organizationMemberships.id,
+                  organizationId: organizationMemberships.organizationId,
+                  userId: organizationMemberships.userId,
+                })
+                .from(organizationMemberships)
+                .where(inArray(organizationMemberships.id, membershipIds))
+                .orderBy(organizationMemberships.id)
+                .for("update")
+            : [];
+          // CourseBuilder's own grants for this subscription, locked; closed by id.
+          const courseBuilderGrants = await transaction
+            .select({ id: entitlements.id, organizationId: entitlements.organizationId })
             .from(entitlements)
             .where(
               and(
@@ -595,28 +644,41 @@ export function createHandoverStore(database: Database, clock: () => number = Da
             .orderBy(entitlements.id)
             .limit(READ_LIMIT)
             .for("update");
-          if (live.length >= READ_LIMIT) collision("Too many live grants to release");
+          if (courseBuilderGrants.length >= READ_LIMIT)
+            collision("Too many live grants to release");
+          // Every lock is held before the clock is read (r2 N6).
+          const now = clock();
+          const release = planHandoverRelease({
+            record,
+            state: state.data,
+            grants,
+            memberships,
+            courseBuilderGrants,
+            currentPeriodEnd: parsed.currentPeriodEnd,
+          });
+          if (release.status === "held") return release;
+
           const date = new Date(now);
-          if (live.length)
-            await transaction
+          await whenAny(release.closeGrantIds, (closing) =>
+            transaction
               .update(entitlements)
               .set({ deletedAt: date, updatedAt: date })
-              .where(
-                inArray(
-                  entitlements.id,
-                  live.map((row) => row.id),
-                ),
-              );
-          await transaction
-            .update(entitlements)
-            .set({ deletedAt: null, expiresAt: release.expiresAt, updatedAt: date })
-            .where(inArray(entitlements.id, [...release.reopenGrantIds]));
-          await transaction
-            .update(organizationMemberships)
-            .set({
-              fields: sql`JSON_SET(COALESCE(${organizationMemberships.fields}, JSON_OBJECT()), '$.hasAccountMemberRole', CAST('true' AS JSON))`,
-            })
-            .where(inArray(organizationMemberships.id, [...release.restoreMembershipIds]));
+              .where(inArray(entitlements.id, closing)),
+          );
+          await whenAny(release.reopenGrantIds, (reopening) =>
+            transaction
+              .update(entitlements)
+              .set({ deletedAt: null, expiresAt: release.expiresAt, updatedAt: date })
+              .where(inArray(entitlements.id, reopening)),
+          );
+          await whenAny(release.restoreMembershipIds, (restoring) =>
+            transaction
+              .update(organizationMemberships)
+              .set({
+                fields: sql`JSON_SET(COALESCE(${organizationMemberships.fields}, JSON_OBJECT()), '$.hasAccountMemberRole', CAST('true' AS JSON))`,
+              })
+              .where(inArray(organizationMemberships.id, restoring)),
+          );
           await transaction
             .update(subscription)
             .set({

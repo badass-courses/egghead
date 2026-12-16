@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  HANDOVER_ID_LIST_LIMIT,
   IMPORTED_ACCESS_TYPE,
   planHandoverAdoption,
   planHandoverRelease,
@@ -84,9 +85,19 @@ await test("a clean team plans its roster by identity, oldest grant first", () =
   assert.equal(planned.plan.state.kind, "team");
   assert.equal(planned.plan.state.seats, 3);
   assert.equal(planned.plan.state.revision?.id, "evt_adopt");
-  assert.deepEqual(planned.plan.closedGrantIds, ["ent-a", "ent-b", "ent-org", "ent-owner"]);
+  // Each closed grant and cleared membership is recorded with its person (r2 N5).
+  assert.deepEqual(planned.plan.closedGrants, [
+    { id: "ent-a", userId: "a" },
+    { id: "ent-b", userId: "b" },
+    { id: "ent-org", userId: null },
+    { id: "ent-owner", userId: "owner" },
+  ]);
   // The bystander keeps its membership untouched: no seat, no flag change.
-  assert.deepEqual(planned.plan.clearedMembershipIds, ["mem-a", "mem-b", "mem-owner"]);
+  assert.deepEqual(planned.plan.clearedMemberships, [
+    { id: "mem-a", userId: "a" },
+    { id: "mem-b", userId: "b" },
+    { id: "mem-owner", userId: "owner" },
+  ]);
   assert.deepEqual(
     [...planned.plan.membershipFor].toSorted(([a], [b]) => a.localeCompare(b)),
     [
@@ -241,6 +252,25 @@ const holdCases: Array<[string, Partial<typeof team>, readonly string[]]> = [
     ["not_paid_through"],
   ],
   ["billing in flight", { billingInFlight: true }, ["billing_in_flight"]],
+  [
+    // r2 N1: 100 members plus the organization grant is 101 ids in one statement.
+    "a full 100-member team",
+    (() => {
+      const users = Array.from({ length: HANDOVER_ID_LIST_LIMIT }, (_, index) => `m${index}`);
+      const full = [grant(null), grant("owner"), ...users.slice(1).map((user) => grant(user))];
+      return {
+        grants: full,
+        organizationGrantIds: full.map((row) => row.id),
+        memberships: [
+          membership("owner", { owner: true, member: true }),
+          ...users.slice(1).map((user) => membership(user)),
+        ],
+        railsHolders: HANDOVER_ID_LIST_LIMIT,
+        snapshot: snapshot({ seats: HANDOVER_ID_LIST_LIMIT }),
+      };
+    })(),
+    ["roster_too_large"],
+  ],
   ["a schedule attached", { scheduleActive: true }, ["schedule_active"]],
   [
     "several at once",
@@ -284,7 +314,45 @@ await test("an owner who is not a Rails member is adopted seatless (R2 revised)"
     ["b", "a"],
   );
   // The owner's own membership is not a member row, so its flag is not touched.
-  assert.deepEqual(planned.plan.clearedMembershipIds, ["mem-a", "mem-b"]);
+  assert.deepEqual(
+    planned.plan.clearedMemberships.map((row) => row.id),
+    ["mem-a", "mem-b"],
+  );
+});
+
+await test("a 99-member team is the largest that fits the writer's id lists (r2 N1)", () => {
+  const users = Array.from({ length: HANDOVER_ID_LIST_LIMIT - 1 }, (_, index) => `m${index}`);
+  const full = [grant(null), grant("owner"), ...users.slice(1).map((user) => grant(user))];
+  const planned = planHandoverAdoption({
+    ...team,
+    grants: full,
+    organizationGrantIds: full.map((row) => row.id),
+    memberships: [
+      membership("owner", { owner: true, member: true }),
+      ...users.slice(1).map((user) => membership(user)),
+    ],
+    railsHolders: HANDOVER_ID_LIST_LIMIT - 1,
+    snapshot: snapshot({ seats: HANDOVER_ID_LIST_LIMIT }),
+  });
+  assert.equal(planned.status, "planned");
+  if (planned.status === "planned")
+    assert.equal(planned.plan.closedGrants.length, HANDOVER_ID_LIST_LIMIT);
+});
+
+await test("a seatless owner with no members plans an empty roster (r2 N2)", () => {
+  const planned = planHandoverAdoption({
+    ...team,
+    grants: [grant(null)],
+    organizationGrantIds: ["ent-org"],
+    memberships: [membership("owner", { owner: true, member: false })],
+    railsHolders: 0,
+  });
+  assert.equal(planned.status, "planned");
+  if (planned.status !== "planned") return;
+  assert.equal(planned.plan.ownerId, "owner");
+  assert.deepEqual(planned.plan.state.assignments, []);
+  assert.deepEqual(planned.plan.clearedMemberships, []);
+  assert.deepEqual(planned.plan.closedGrants, [{ id: "ent-org", userId: null }]);
 });
 
 await test("an owner-only team (canary 0's shape) plans one seat", () => {
@@ -318,8 +386,17 @@ const record: HandoverRecord = {
   organizationId: ORG,
   adoptedAt: 1,
   releasedAt: null,
-  closedGrantIds: ["ent-a", "ent-b", "ent-org", "ent-owner"],
-  clearedMembershipIds: ["mem-a", "mem-b", "mem-owner"],
+  closedGrants: [
+    { id: "ent-a", userId: "a" },
+    { id: "ent-b", userId: "b" },
+    { id: "ent-org", userId: null },
+    { id: "ent-owner", userId: "owner" },
+  ],
+  clearedMemberships: [
+    { id: "mem-a", userId: "a" },
+    { id: "mem-b", userId: "b" },
+    { id: "mem-owner", userId: "owner" },
+  ],
 };
 const closed = new Date(NOW);
 type ReleaseInput = Parameters<typeof planHandoverRelease>[0];
@@ -331,10 +408,12 @@ const lockedGrants: ReleaseInput["grants"] = grants.map(({ id, userId }) => ({
   organizationId: ORG,
   deletedAt: closed,
 }));
-const lockedMemberships: ReleaseInput["memberships"] = record.clearedMembershipIds.map((id) => ({
-  id,
-  organizationId: ORG,
-}));
+const lockedMemberships: ReleaseInput["memberships"] = record.clearedMemberships.map(
+  ({ id, userId }) => ({ id, organizationId: ORG, userId }),
+);
+const courseBuilderGrants: ReleaseInput["courseBuilderGrants"] = ["cb-a", "cb-newcomer"].map(
+  (id) => ({ id, organizationId: ORG }),
+);
 /** The rows with the first one changed: one recorded row no longer as adoption left it. */
 function changeFirst<T extends object>(rows: readonly T[], patch: Partial<T>): T[] {
   const [first, ...rest] = rows;
@@ -356,6 +435,7 @@ const releaseInput: ReleaseInput = {
   state: drifted,
   grants: lockedGrants,
   memberships: lockedMemberships,
+  courseBuilderGrants,
   currentPeriodEnd: PERIOD_END + 3600,
 };
 
@@ -365,6 +445,7 @@ await test("a handback restores exactly what adoption recorded, drift included",
     // b was removed in CourseBuilder, but Rails still lists them: their grant comes back.
     reopenGrantIds: ["ent-a", "ent-b", "ent-org", "ent-owner"],
     restoreMembershipIds: ["mem-a", "mem-b", "mem-owner"],
+    closeGrantIds: ["cb-a", "cb-newcomer"],
     expiresAt: new Date((PERIOD_END + 3600) * 1000),
     addedInCourseBuilder: 1,
     removedInCourseBuilder: 1,
@@ -403,6 +484,33 @@ await test("a handback holds without a fresh period end or when a recorded row m
         memberships: changeFirst(lockedMemberships, { organizationId: "eh_org_2" }),
       },
       ["restore_mismatch"],
+    ],
+    [
+      // r2 N5: the recorded membership id now belongs to someone else.
+      "a recorded membership reassigned to another person",
+      { memberships: changeFirst(lockedMemberships, { userId: "someone-else" }) },
+      ["restore_mismatch"],
+    ],
+    [
+      "a recorded grant now on another person",
+      { grants: changeFirst(lockedGrants, { userId: "someone-else" }) },
+      ["restore_mismatch"],
+    ],
+    [
+      // r2 N4: CourseBuilder's own grant for the subscription sits in another organization.
+      "a CourseBuilder grant outside the recorded organization",
+      { courseBuilderGrants: changeFirst(courseBuilderGrants, { organizationId: "eh_org_2" }) },
+      ["restore_mismatch"],
+    ],
+    [
+      "more CourseBuilder grants than one statement takes",
+      {
+        courseBuilderGrants: Array.from({ length: HANDOVER_ID_LIST_LIMIT + 1 }, (_, index) => ({
+          id: `cb-${index}`,
+          organizationId: ORG,
+        })),
+      },
+      ["roster_too_large"],
     ],
     [
       "both",

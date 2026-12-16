@@ -22,6 +22,17 @@ import { MAX_TEAM_SEATS } from "./team-contracts";
 
 export const IMPORTED_SUBSCRIPTION_SOURCE = "rails_account_subscription";
 export const IMPORTED_ACCESS_TYPE = "egghead_all_access_subscription";
+/**
+ * The most ids the handover writer takes in one IN list (its statement template
+ * collapses 1 to 100 placeholders; handover-writer.test.ts pins this number). A
+ * longer write would be refused by the writer, so it is a named hold first (N1).
+ */
+export const HANDOVER_ID_LIST_LIMIT = 100;
+
+/** A grant adoption closed, with the person it granted (null: the organization grant). */
+export type RecordedGrant = { readonly id: string; readonly userId: string | null };
+/** A membership adoption cleared, with its person (review r2 N5). */
+export type RecordedMembership = { readonly id: string; readonly userId: string };
 
 /** A live (deletedAt null) imported grant for one Rails account subscription. */
 export type ImportedGrant = {
@@ -89,16 +100,20 @@ export type HandoverHold =
   /** The Stripe customer is already CourseBuilder's for a different user. */
   | "customer_owner_conflict"
   /** A re-adoption whose customer or product differs from the stored rows (R9). */
-  | "readoption_identity_changed";
+  | "readoption_identity_changed"
+  /** A re-adoption whose CourseBuilder grant sits in another organization (r2 N3). */
+  | "readoption_organization_changed"
+  /** More ids to write in one statement than the handover writer takes (r2 N1). */
+  | "roster_too_large";
 
 export type HandoverPlan = {
   readonly organizationId: string;
   readonly ownerId: string;
   readonly state: SubscriptionState;
-  /** Every live imported grant for the source; the adoption closes exactly these. */
-  readonly closedGrantIds: readonly string[];
-  /** The member-flag memberships the adoption clears: exactly the roster's own rows. */
-  readonly clearedMembershipIds: readonly string[];
+  /** Every live imported grant for the source, with its person; adoption closes exactly these. */
+  readonly closedGrants: readonly RecordedGrant[];
+  /** The member-flag memberships the adoption clears, with their person: the roster's own rows. */
+  readonly clearedMemberships: readonly RecordedMembership[];
   /** Each roster member's own membership row, for the projection. */
   readonly membershipFor: ReadonlyMap<string, string>;
 };
@@ -191,6 +206,9 @@ export function planHandoverAdoption(input: {
   // R7: the organization carries no access but this team's imported grants.
   const closed = new Set(grants.map((grant) => grant.id));
   if (input.organizationGrantIds.some((id) => !closed.has(id))) holds.add("organization_shared");
+  // r2 N1: a 100-member team closes 101 grants in one statement.
+  if (closed.size > HANDOVER_ID_LIST_LIMIT || roster.size > HANDOVER_ID_LIST_LIMIT)
+    holds.add("roster_too_large");
 
   if (snapshot.seatsReported !== true) holds.add("seats_unreported");
   if (snapshot.seats < 1 || snapshot.seats > MAX_TEAM_SEATS) holds.add("seats_out_of_range");
@@ -229,10 +247,12 @@ export function planHandoverAdoption(input: {
       organizationId,
       ownerId,
       state,
-      closedGrantIds: [...closed].toSorted(byName),
-      clearedMembershipIds: [...roster]
-        .map((userId) => membershipFor.get(userId) ?? "")
-        .toSorted(byName),
+      closedGrants: grants
+        .map((grant) => ({ id: grant.id, userId: grant.userId }))
+        .toSorted((a, b) => byName(a.id, b.id)),
+      clearedMemberships: [...roster]
+        .map((userId) => ({ id: membershipFor.get(userId) ?? "", userId }))
+        .toSorted((a, b) => byName(a.id, b.id)),
       membershipFor: new Map(
         [...roster].map((userId) => [userId, membershipFor.get(userId) ?? ""]),
       ),
@@ -248,16 +268,22 @@ export type HandoverRecord = {
   readonly organizationId: string;
   readonly adoptedAt: number;
   readonly releasedAt: number | null;
-  readonly closedGrantIds: readonly string[];
-  readonly clearedMembershipIds: readonly string[];
+  readonly closedGrants: readonly RecordedGrant[];
+  readonly clearedMemberships: readonly RecordedMembership[];
 };
 
 /** Why a handback stays put. Value-free. */
 export type ReleaseHold =
   /** No fresh Stripe period end to restore Rails' grants to (R8). */
   | "period_end_unknown"
-  /** A recorded grant or membership is gone, moved, or no longer as adoption left it (R8). */
-  | "restore_mismatch";
+  /**
+   * A recorded grant or membership is gone, moved, on another person, or no
+   * longer as adoption left it (R8, r2 N5); or one of CourseBuilder's grants for
+   * the subscription sits outside the recorded organization (r2 N4).
+   */
+  | "restore_mismatch"
+  /** More ids to write in one statement than the handover writer takes (r2 N1). */
+  | "roster_too_large";
 
 /**
  * The inverse, for a handback (R8). It restores exactly what adoption recorded:
@@ -279,7 +305,16 @@ export function planHandoverRelease(input: {
     readonly deletedAt: Date | null;
   }[];
   /** The recorded memberships, locked by id. */
-  readonly memberships: readonly { readonly id: string; readonly organizationId: string | null }[];
+  readonly memberships: readonly {
+    readonly id: string;
+    readonly organizationId: string | null;
+    readonly userId: string | null;
+  }[];
+  /** CourseBuilder's live grants for this subscription, locked: closed by the handback. */
+  readonly courseBuilderGrants: readonly {
+    readonly id: string;
+    readonly organizationId: string | null;
+  }[];
   /** Stripe's current period end, read fresh by the runner (seconds). */
   readonly currentPeriodEnd: number | null;
 }):
@@ -287,6 +322,7 @@ export function planHandoverRelease(input: {
       readonly status: "planned";
       readonly reopenGrantIds: readonly string[];
       readonly restoreMembershipIds: readonly string[];
+      readonly closeGrantIds: readonly string[];
       readonly expiresAt: Date;
       readonly addedInCourseBuilder: number;
       readonly removedInCourseBuilder: number;
@@ -297,19 +333,35 @@ export function planHandoverRelease(input: {
   if (input.currentPeriodEnd === null) holds.add("period_end_unknown");
   const grantIds = new Set(input.grants.map((grant) => grant.id));
   const membershipIds = new Set(input.memberships.map((membership) => membership.id));
+  const grantUser = new Map(record.closedGrants.map((grant) => [grant.id, grant.userId]));
+  const membershipUser = new Map(
+    record.clearedMemberships.map((membership) => [membership.id, membership.userId]),
+  );
   if (
-    !sameSet(grantIds, new Set(record.closedGrantIds)) ||
+    !sameSet(grantIds, new Set(grantUser.keys())) ||
     input.grants.some(
       (grant) =>
         grant.sourceType !== record.source ||
         grant.sourceId !== record.sourceId ||
         grant.organizationId !== record.organizationId ||
+        grant.userId !== grantUser.get(grant.id) ||
         grant.deletedAt === null,
     ) ||
-    !sameSet(membershipIds, new Set(record.clearedMembershipIds)) ||
-    input.memberships.some((membership) => membership.organizationId !== record.organizationId)
+    !sameSet(membershipIds, new Set(membershipUser.keys())) ||
+    input.memberships.some(
+      (membership) =>
+        membership.organizationId !== record.organizationId ||
+        membership.userId !== membershipUser.get(membership.id),
+    ) ||
+    input.courseBuilderGrants.some((grant) => grant.organizationId !== record.organizationId)
   )
     holds.add("restore_mismatch");
+  if (
+    grantIds.size > HANDOVER_ID_LIST_LIMIT ||
+    membershipIds.size > HANDOVER_ID_LIST_LIMIT ||
+    input.courseBuilderGrants.length > HANDOVER_ID_LIST_LIMIT
+  )
+    holds.add("roster_too_large");
   if (holds.size > 0 || input.currentPeriodEnd === null)
     return { status: "held", holds: [...holds].toSorted(byName) };
 
@@ -321,6 +373,7 @@ export function planHandoverRelease(input: {
     status: "planned",
     reopenGrantIds: [...grantIds].toSorted(byName),
     restoreMembershipIds: [...membershipIds].toSorted(byName),
+    closeGrantIds: input.courseBuilderGrants.map((grant) => grant.id).toSorted(byName),
     expiresAt: new Date(input.currentPeriodEnd * 1000),
     /** Added in CourseBuilder after the adoption: no Rails grant to reopen. */
     addedInCourseBuilder: [...roster].filter((userId) => !imported.has(userId)).length,

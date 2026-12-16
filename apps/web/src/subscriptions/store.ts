@@ -39,7 +39,7 @@ import {
 } from "./lifecycle";
 import type { Owner } from "./ownership/marker";
 import { courseBuilderOwnsSubscription, type CommandOwnership } from "./ownership-seam";
-import { MAX_TEAM_SEATS, subscriptionCheckoutQuantitySchema } from "./team-contracts";
+import { isHandedBack, MAX_TEAM_SEATS, subscriptionCheckoutQuantitySchema } from "./team-contracts";
 
 export type Database = ReturnType<typeof getMembershipDatabase>;
 export type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
@@ -434,7 +434,9 @@ export function createSubscriptionStore(
           if (
             !locked ||
             locked.merchant?.identifier !== identity.stripeSubscriptionId ||
-            (locked.merchant.customerIdentifier ?? null) !== identity.stripeCustomerId
+            (locked.merchant.customerIdentifier ?? null) !== identity.stripeCustomerId ||
+            // r2 F-a: a team handed back to Rails takes no seat command.
+            isHandedBack(locked.row.fields)
           )
             return { status: "not-found" } as const;
           const stored = await decodeLocked(transaction, locked);
@@ -484,6 +486,9 @@ export function createSubscriptionStore(
           const locked = local ? await lockRow(transaction, local.id) : null;
           // Only a missing local row can still appear on retry (checkout writes it).
           if (!local || !locked) return { status: "not-ready" } as const;
+          // r2 F-a: a team handed back to Rails is Rails' again, even if the marker drifted.
+          if (isHandedBack(locked.row.fields))
+            return { status: "not-owner", subscriptionId: null } as const;
           // The decision was made for one Stripe customer; the locked row must still
           // belong to it. A row re-keyed to another customer is data, not a race.
           const lockedCustomer = locked.merchant?.customerIdentifier ?? null;

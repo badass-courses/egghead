@@ -2,6 +2,7 @@
 // production membership writer never gains its statements. Every mutation it
 // may send names explicit ids; none updates or deletes by a predicate.
 import { expect, it } from "vitest";
+import { HANDOVER_ID_LIST_LIMIT } from "../../src/subscriptions/handover-adoption";
 import { HANDOVER_STATEMENTS, HANDOVER_WRITER } from "../../src/subscriptions/handover-statements";
 import { membershipQuery } from "../../src/subscriptions/writer-connection";
 import { allowedMembershipStatement } from "../../src/subscriptions/writer-statements";
@@ -47,14 +48,24 @@ it.each(predicateUpdates)("the handover writer refuses the predicate statement %
   );
 });
 
-it("an id list stays bounded on the handover writer", () => {
+// r2 N1: the planner holds (roster_too_large) at exactly the cap the writer enforces.
+it("the handover writer takes HANDOVER_ID_LIST_LIMIT ids per list and refuses one more", () => {
   const close =
     "update `egghead_Entitlement` set `updatedAt` = ?, `deletedAt` = ? where `egghead_Entitlement`.`id` in (?)";
   expect(
-    HANDOVER_WRITER.statement(close.replace("(?)", `(${Array(100).fill("?").join(", ")})`)),
+    HANDOVER_WRITER.statement(
+      close.replace("(?)", `(${Array(HANDOVER_ID_LIST_LIMIT).fill("?").join(", ")})`),
+    ),
   ).toBe(true);
   expect(
-    HANDOVER_WRITER.statement(close.replace("(?)", `(${Array(101).fill("?").join(", ")})`)),
+    HANDOVER_WRITER.statement(
+      close.replace(
+        "(?)",
+        `(${Array(HANDOVER_ID_LIST_LIMIT + 1)
+          .fill("?")
+          .join(", ")})`,
+      ),
+    ),
   ).toBe(false);
   expect(HANDOVER_WRITER.statement(`${close} or true`)).toBe(false);
 });

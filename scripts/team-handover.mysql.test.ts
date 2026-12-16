@@ -254,6 +254,13 @@ const release = (
     }),
   });
 
+/** Poll until the check passes, up to five seconds. */
+async function waitFor(check: () => Promise<boolean>, deadline = Date.now() + 5000): Promise<void> {
+  if (await check()) return;
+  if (Date.now() > deadline) throw new Error("timed out waiting");
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  return waitFor(check, deadline);
+}
 const sorted = (values: readonly string[]) => [...values].toSorted((a, b) => a.localeCompare(b));
 const userIds = (result: Array<Record<string, unknown>>) =>
   sorted(result.map((row) => z.string().nullable().parse(row["userId"]) ?? "(organization)"));
@@ -552,6 +559,8 @@ await test("every hold writes nothing at all and names its reason", async () => 
     "read_truncated",
     // The bulk rows sort first, so the truncated read also misses the members.
     "roster_mismatch",
+    // 400 grants to close is also past the writer's id limit (r2 N1).
+    "roster_too_large",
     "roster_unmapped",
   );
   const stale = await importedTeam({ members: ["owner", "a"] });
@@ -567,6 +576,28 @@ await test("every hold writes nothing at all and names its reason", async () => 
   );
   hold("customer owned by another user", () => adopt(taken), "customer_owner_conflict");
 
+  // r2 F-d: the data-shape holds write nothing in MySQL too.
+  const misbound = await importedTeam({ members: ["owner", "a"] });
+  await pool.query("UPDATE egghead_Entitlement SET organizationMembershipId = ? WHERE id = ?", [
+    `eh_orgmem_${misbound.owner}`,
+    `eh_ent_${misbound.members[1] ?? ""}`,
+  ]);
+  hold("a grant bound to someone else's membership", () => adopt(misbound), "membership_mismatch");
+  const undecodable = await importedTeam({ members: ["owner", "a"], bystanders: ["x"] });
+  await pool.query(
+    "UPDATE egghead_OrganizationMembership SET fields = JSON_SET(fields, '$.hasAccountOwnerRole', 'yes') WHERE id = ?",
+    [`eh_orgmem_${RUN}-${undecodable.n}-x`],
+  );
+  hold("a membership whose roles don't decode", () => adopt(undecodable), "membership_malformed");
+  // r2 N1: 100 members plus the organization grant is 101 ids in one statement.
+  const full = await importedTeam({
+    members: ["owner", ...Array.from({ length: 99 }, (_, i) => `m${i}`)],
+  });
+  hold(
+    "a full 100-member team",
+    () => adopt(full, { snapshot: { seats: 100 } }),
+    "roster_too_large",
+  );
   const noMap = await importedTeam({ members: ["owner", "a"], mapped: false });
   cases.push(["no map row", () => adopt(noMap), { status: "not-mapped" }]);
   const railsOwned = await importedTeam({ members: ["owner", "a"] });
@@ -802,6 +833,7 @@ await test("an identity collision is a value-free data error that writes nothing
     "The Stripe subscription already has a non-handover row",
     "The row was adopted from another Rails source",
     "The handover product has no single active merchant product",
+    "The adopted row belongs to another customer",
   ]);
   // 1. CourseBuilder already sold this Stripe subscription: never adopted over.
   const sold = await importedTeam({ members: ["owner", "a"] });
@@ -822,11 +854,19 @@ await test("an identity collision is a value-free data error that writes nothing
   ]);
   // 3. The product the row would point at has no single active merchant product.
   const unpriced = await importedTeam({ members: ["owner", "a"] });
+  // 4. r2 F-c: already adopted, but the ownership read names another customer.
+  const adoptedElsewhere = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(adoptedElsewhere)).status, "adopted");
 
   const cases: Array<[string, Team, () => Promise<unknown>]> = [
     ["a CourseBuilder-born row", sold, () => adopt(sold)],
     ["another Rails source", moved, () => adopt(moved)],
     ["no merchant product", unpriced, () => adopt(unpriced, { productId: `missing-${RUN}` })],
+    [
+      "adopted for another customer",
+      adoptedElsewhere,
+      () => adopt(adoptedElsewhere, { customerId: `cus_${RUN}_elsewhere` }),
+    ],
   ];
   await mapInOrder(cases, async ([name, team, run]) => {
     const before = await dump();
@@ -854,6 +894,150 @@ await test("an identity collision is a value-free data error that writes nothing
     for (const value of [team.stripeSubscriptionId, team.customerId, team.sourceId, team.owner])
       assert.ok(!`${error.message} ${lines.join("")}`.includes(value), name);
   });
+});
+
+await test("a seatless owner with no members adopts and hands back; nobody's access changes (r2 N2)", async () => {
+  const team = await importedTeam({ members: [], owners: ["owner"] });
+  const railsState = { access: await accessOf(team.people), flags: await memberFlags(team) };
+  assert.equal((await adopt(team)).status, "adopted");
+  assert.deepEqual(await courseBuilderGrants(team), []);
+  assert.deepEqual(await liveImported(team), []);
+  assert.deepEqual(await memberFlags(team), railsState.flags);
+  assert.deepEqual(await accessOf(team.people), railsState.access);
+  assert.equal((await release(team)).status, "released");
+  assert.deepEqual(await liveImported(team), ["(organization)"]);
+  assert.deepEqual(await memberFlags(team), railsState.flags);
+  assert.deepEqual(await accessOf(team.people), railsState.access);
+});
+
+await test("a handback holds, writing nothing, on a moved CourseBuilder grant or a reassigned membership (r2 N4, N5)", async () => {
+  const cbMoved = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(cbMoved)).status, "adopted");
+  await pool.query("INSERT INTO egghead_Organization (id, name) VALUES (?, 'elsewhere')", [
+    `${cbMoved.organizationId}_z`,
+  ]);
+  await pool.query(
+    "UPDATE egghead_Entitlement SET organizationId = ? WHERE sourceType = 'stripe_subscription' AND sourceId = ? AND userId = ?",
+    [
+      `${cbMoved.organizationId}_z`,
+      handoverRowIds(cbMoved.stripeSubscriptionId, cbMoved.customerId).subscription,
+      cbMoved.owner,
+    ],
+  );
+  const reassigned = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(reassigned)).status, "adopted");
+  const stranger = `${RUN}-${reassigned.n}-stranger`;
+  await pool.query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [
+    stranger,
+    `${stranger}@example.test`,
+  ]);
+  await pool.query("UPDATE egghead_OrganizationMembership SET userId = ? WHERE id = ?", [
+    stranger,
+    `eh_orgmem_${reassigned.members[1] ?? ""}`,
+  ]);
+  const cases: Array<[string, Team]> = [
+    ["a CourseBuilder grant in another organization", cbMoved],
+    ["a recorded membership now someone else's", reassigned],
+  ];
+  await mapInOrder(cases, async ([name, team]) => {
+    const before = await dump();
+    assert.deepEqual(await release(team), { status: "held", holds: ["restore_mismatch"] }, name);
+    assert.deepEqual(changed(before, await dump()), [], name);
+  });
+  assert.equal(await hasAccess(stranger), false);
+});
+
+await test("a re-adoption holds, writing nothing, when its CourseBuilder grant moved organization (r2 N3)", async () => {
+  const team = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(team)).status, "adopted");
+  assert.equal((await release(team)).status, "released");
+  await pool.query("INSERT INTO egghead_Organization (id, name) VALUES (?, 'elsewhere')", [
+    `${team.organizationId}_w`,
+  ]);
+  await pool.query(
+    "UPDATE egghead_Entitlement SET organizationId = ? WHERE sourceType = 'stripe_subscription' AND sourceId = ? AND userId = ?",
+    [
+      `${team.organizationId}_w`,
+      handoverRowIds(team.stripeSubscriptionId, team.customerId).subscription,
+      team.owner,
+    ],
+  );
+  const before = await dump();
+  assert.deepEqual(await adopt(team), {
+    status: "held",
+    holds: ["readoption_organization_changed"],
+  });
+  assert.deepEqual(changed(before, await dump()), []);
+});
+
+await test("adoption reads the clock after its locks: a lock wait past paid-through holds (r2 N6)", async () => {
+  const team = await importedTeam({ members: ["owner", "a"] });
+  let now = NOW;
+  const timed = createHandoverStore(getHandoverDatabase(), () => now);
+  const blocker = await pool.getConnection();
+  await blocker.beginTransaction();
+  await blocker.query(
+    "SELECT sourceId FROM GrantSubscriptionMap WHERE stripeSubscriptionId = ? FOR UPDATE",
+    [team.stripeSubscriptionId],
+  );
+  const before = await dump();
+  const pending = timed.adoptHandedOver({
+    stripeSubscriptionId: team.stripeSubscriptionId,
+    productId: PRODUCT,
+    railsHolders: team.members.length,
+    billingInFlight: false,
+    scheduleActive: false,
+    snapshot: snapshot(team),
+    readOwnership: async () => ({ owner: "cb", stripeCustomerId: team.customerId }),
+  });
+  try {
+    // Wait until the adoption is blocked on the map lock, then let time pass it by.
+    await waitFor(async () => {
+      // A primary-key FOR UPDATE that waits shows in the process list, not as LOCK WAIT.
+      const waiting = await rows(
+        "SELECT COUNT(*) AS n FROM information_schema.PROCESSLIST WHERE COMMAND = 'Query' AND INFO LIKE 'SELECT sourceId FROM GrantSubscriptionMap%FOR UPDATE' AND INFO LIKE ?",
+        [`%${team.stripeSubscriptionId}%`],
+      );
+      return Number(waiting[0]?.["n"]) > 0;
+    });
+    now = PERIOD_END * 1000 + 1000;
+  } finally {
+    await blocker.rollback();
+    blocker.release();
+  }
+  assert.deepEqual(await pending, { status: "held", holds: ["not_paid_through", "stale_grant"] });
+  assert.deepEqual(changed(before, await dump()), []);
+});
+
+await test("after a handback, a webhook or a seat command reprojects nothing, whatever the marker says (r2 F-a)", async () => {
+  const team = await importedTeam({ members: ["owner", "a"] });
+  const adopted = await adopt(team);
+  assert.equal(adopted.status, "adopted");
+  if (adopted.status !== "adopted") return;
+  assert.equal((await release(team)).status, "released");
+  const settled = await dump();
+  // The marker says Rails after a handback; even a drifted CourseBuilder marker changes nothing.
+  await mapInOrder(["rails", "cb"] as const, async (owner) =>
+    assert.deepEqual(
+      await store.reconcile(snapshot(team, { seats: 5 }), {
+        owner,
+        stripeCustomerId: team.customerId,
+      }),
+      { status: "not-owner", subscriptionId: null },
+      owner,
+    ),
+  );
+  assert.equal(
+    (
+      await store.removeSeat({
+        subscriptionId: adopted.subscriptionId,
+        ownerId: team.owner,
+        userId: team.members[1] ?? "",
+      })
+    ).status,
+    "not-found",
+  );
+  assert.deepEqual(changed(settled, await dump()), []);
 });
 
 await pool.end();
