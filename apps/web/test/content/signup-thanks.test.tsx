@@ -7,7 +7,7 @@ import { mapInOrder } from "../../src/subscriptions/grants/in-order";
 
 async function page(query: Record<string, string>) {
   const stream = await renderToReadableStream(
-    await SignupThanksPage({ searchParams: Promise.resolve(query) }),
+    SignupThanksPage({ searchParams: Promise.resolve(query) }),
   );
   await stream.allReady;
   return new Response(stream).text();

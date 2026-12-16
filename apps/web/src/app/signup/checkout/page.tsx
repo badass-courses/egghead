@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
+import { Suspense } from "react";
 import { Container } from "@egghead/ui/container";
 import { getCurrentUser } from "../../../coursebuilder/current-user";
 import { isEggheadFreeMode } from "../../../free-mode";
@@ -24,13 +25,10 @@ function Panel({ children }: { children: React.ReactNode }) {
   );
 }
 
-/**
- * The page a continue-to-checkout email opens. A GET never reads or burns the
- * link, so mail scanners and link previews cannot use it up; only the button
- * (a POST) does.
+/** Everything that reads the request (the link, the session, the catalogue),
+ * under Suspense (Cache Components; PR 172 beta build).
  */
-export default async function SignupCheckoutPage({ searchParams }: Props) {
-  if (isEggheadFreeMode()) redirect("/courses");
+async function SignupCheckoutBody({ searchParams }: Props) {
   const query = await searchParams;
   const plan = individualPlan(query["plan"]);
   if (!subscriptionCheckoutReady() || !isNativeSignupEnabled(process.env))
@@ -39,7 +37,7 @@ export default async function SignupCheckoutPage({ searchParams }: Props) {
   const token = typeof query["t"] === "string" ? query["t"] : null;
   if (!token || query["expired"] !== undefined)
     return (
-      <Panel>
+      <>
         <h1 className="text-balance text-3xl font-black tracking-tight">This link has expired</h1>
         <p className="font-semibold text-muted-foreground">
           Links work once and only for a short time. Start again from pricing and we&rsquo;ll send
@@ -48,7 +46,7 @@ export default async function SignupCheckoutPage({ searchParams }: Props) {
         <Link className="underline" href={individualPricing(plan)}>
           Back to pricing
         </Link>
-      </Panel>
+      </>
     );
   const offers = (await getActiveMembershipProducts()).flatMap((product) =>
     membershipPrices(product).flatMap((price) => {
@@ -63,7 +61,7 @@ export default async function SignupCheckoutPage({ searchParams }: Props) {
     quotedCents / 100,
   );
   return (
-    <Panel>
+    <>
       <h1 className="text-balance text-3xl font-black tracking-tight">egghead membership</h1>
       <p className="font-semibold text-muted-foreground">
         {PLAN_LABEL[chosen.volume]}, {total}. You&rsquo;ll pay on Stripe&rsquo;s secure checkout.
@@ -80,6 +78,22 @@ export default async function SignupCheckoutPage({ searchParams }: Props) {
           Continue to payment
         </button>
       </form>
+    </>
+  );
+}
+
+/**
+ * The page a continue-to-checkout email opens. A GET never reads or burns the
+ * link, so mail scanners and link previews cannot use it up; only the button
+ * (a POST) does.
+ */
+export default function SignupCheckoutPage({ searchParams }: Props) {
+  if (isEggheadFreeMode()) redirect("/courses");
+  return (
+    <Panel>
+      <Suspense fallback={<p className="font-semibold text-muted-foreground">Loading…</p>}>
+        <SignupCheckoutBody searchParams={searchParams} />
+      </Suspense>
     </Panel>
   );
 }
