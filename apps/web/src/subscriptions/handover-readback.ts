@@ -194,6 +194,27 @@ async function readHandover(
   return mismatches;
 }
 
+/**
+ * The adopted row's `membershipState.currentPeriodEnd` (epoch seconds), for the
+ * renewal confirmation (chunk 4c). Null unless the row is there, its record
+ * decodes as adopted, and its state decodes. Read-only, as the others.
+ */
+export function readAdoptedPeriodEnd(
+  stripeSubscriptionId: string,
+  ports: Pick<ReadBackPorts, "db"> = defaultPorts(),
+): Promise<number | null> {
+  return readOnly(ports.db, async (db) => {
+    const row = await handoverRow(db, stripeSubscriptionId);
+    if (!row) return null;
+    const fields = z.record(z.string(), z.unknown()).safeParse(row.fields ?? {});
+    if (!fields.success) return null;
+    const record = handoverRecordSchema.safeParse(fields.data["handover"]);
+    if (!record.success || record.data.state !== "adopted") return null;
+    const state = subscriptionStateSchema.safeParse(fields.data["membershipState"]);
+    return state.success ? state.data.currentPeriodEnd : null;
+  });
+}
+
 /** What a release read-back shows. A planned handback proves nothing unless all are true. */
 export type ReleaseReadBack = {
   readonly rowReleased: boolean;

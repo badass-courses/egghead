@@ -25,12 +25,14 @@
 // unfinished or a finished run has no receipt (item 2).
 import path from "node:path";
 import { parseArgs } from "node:util";
+import { z } from "zod";
 import {
   createOwnershipRecord,
   transitionRejections,
   type OwnershipPolicy,
 } from "../apps/web/src/subscriptions/ownership/machine";
 import type { ReconcileOwnership } from "../apps/web/src/subscriptions/store";
+import { getStripeSubscriptionCurrentPeriodEnd } from "../apps/web/src/subscriptions/stripe";
 import {
   pick,
   roleOf,
@@ -59,10 +61,12 @@ import {
   type WriteResponse,
 } from "./team-handover-loop";
 import type { Preconditions } from "./team-handover-preconditions";
+import { judgeRenewal, type RenewalJudgement } from "./team-handover-renewal";
 import {
   buildDeskClearedReceipt,
   buildHandedBackPlannedReceipt,
   buildReceiptFailedReceipt,
+  buildRenewalConfirmedReceipt,
   buildRunReceipt,
   clearedByDesk,
   loadReceipts,
@@ -88,7 +92,9 @@ export type DeskAsk =
       /** The desk or agent clearing it: a name, never a person's details. */
       readonly clearedBy: string;
     }
-  | { readonly kind: "handback"; readonly customerId: string };
+  | { readonly kind: "handback"; readonly customerId: string }
+  /** Chunk 4c: confirm an adopted team's first renewal; read-only. */
+  | { readonly kind: "confirm-renewal"; readonly customerId: string };
 export type RunnerAsk = CanaryAsk | DeskAsk;
 
 export type RunnerArgs = {
@@ -104,7 +110,7 @@ export type RunnerArgs = {
 };
 
 const USAGE =
-  "usage: HANDOVER_RUNNER_ROOT=<dir> team:handover (--canary 0|--canary 1|--next|--handback <cus>|--desk-clear <cus> --cleared-by <desk>) --batch <id> --access-read-side cb|rails --access-delta-receipt <path> --alert-drain-proven <path> [--out <root>] [--state <root>/state] [--list]";
+  "usage: HANDOVER_RUNNER_ROOT=<dir> team:handover (--canary 0|--canary 1|--next|--handback <cus>|--confirm-renewal <cus>|--desk-clear <cus> --cleared-by <desk>) --batch <id> --access-read-side cb|rails --access-delta-receipt <path> --alert-drain-proven <path> [--out <root>] [--state <root>/state] [--list]";
 const CUSTOMER_ID = /^cus_[A-Za-z0-9_]+$/;
 const DESK_NAME = /^[a-z0-9][a-z0-9_./-]{0,79}$/;
 
@@ -148,6 +154,7 @@ export function parseRunnerArgs(
         "access-read-side": { type: "string" },
         "desk-clear": { type: "string" },
         handback: { type: "string" },
+        "confirm-renewal": { type: "string" },
         "cleared-by": { type: "string" },
       },
       strict: true,
@@ -158,15 +165,17 @@ export function parseRunnerArgs(
   }
   const clear = values["desk-clear"];
   const { handback } = values;
+  const renewal = values["confirm-renewal"];
   const asks = [
     values.canary !== undefined,
     values.next === true,
     clear !== undefined,
     handback !== undefined,
+    renewal !== undefined,
   ].filter(Boolean).length;
   if (asks !== 1)
     return {
-      error: `exactly one of --canary 0, --canary 1, --next, --handback or --desk-clear\n${USAGE}`,
+      error: `exactly one of --canary 0, --canary 1, --next, --handback, --confirm-renewal or --desk-clear\n${USAGE}`,
     };
   const clearedBy = values["cleared-by"];
   if ((clear === undefined) !== (clearedBy === undefined))
@@ -184,6 +193,11 @@ export function parseRunnerArgs(
       return { error: `--handback takes a Stripe customer id\n${USAGE}` };
     if (values.list === true) return { error: `--list goes with --canary or --next\n${USAGE}` };
     ask = { kind: "handback", customerId: handback };
+  } else if (renewal !== undefined) {
+    if (!CUSTOMER_ID.test(renewal))
+      return { error: `--confirm-renewal takes a Stripe customer id\n${USAGE}` };
+    if (values.list === true) return { error: `--list goes with --canary or --next\n${USAGE}` };
+    ask = { kind: "confirm-renewal", customerId: renewal };
   } else if (values.next === true) ask = { kind: "next" };
   else if (values.canary === "0") ask = { kind: "canary", index: 0 };
   else if (values.canary === "1") ask = { kind: "canary", index: 1 };
@@ -285,6 +299,16 @@ export type RunnerDeps = {
   readonly readBack: (stripeSubscriptionId: string) => Promise<readonly string[]>;
   /** The separate read-back after a planned handback's release. */
   readonly readBackRelease: (stripeSubscriptionId: string) => Promise<ReleaseFacts>;
+  /** Chunk 4c's reads, both read-only. */
+  readonly renewal: {
+    /** Stripe's paid invoices for a subscription created since a time, raw. */
+    readonly paidInvoicesSince: (
+      stripeSubscriptionId: string,
+      since: number,
+    ) => Promise<readonly unknown[]>;
+    /** The adopted row's current period end; null unless it reads. */
+    readonly rowPeriodEnd: (stripeSubscriptionId: string) => Promise<number | null>;
+  };
   readonly runStore: (customerId: string) => Pick<RunnerPorts<AdoptionInput>, "load" | "save">;
   /** The customer's run lock (ruling J); null when another run holds it, or a crash left it. */
   readonly lock: (customerId: string) => Promise<RunLock | null>;
@@ -776,13 +800,113 @@ function deskClear(
 }
 
 // ---------------------------------------------------------------------------
-// The run
+// Renewal confirmation (chunk 4c)
+
+const subscriptionIdOf = z.object({ id: z.string() }).passthrough();
 
 /**
- * Why the canary gate can't trust the receipts yet (item 2): a run that is not
- * done, or a done run with no receipt (a crash between its outcome and its
- * receipt). Value-free: codes, with the customers and batches printed.
+ * Confirm the first renewal of a team this runner adopted. Read-only: it
+ * writes only its `renewal-confirmed` receipt, bound to the adopting batch, and
+ * only on a pass. Short of one it prints the reasons and moves nothing: waiting
+ * for a renewal is normal, so it raises no alert.
  */
+async function confirmRenewal(
+  deps: RunnerDeps,
+  args: RunnerArgs,
+  ask: Extract<DeskAsk, { kind: "confirm-renewal" }>,
+) {
+  const { receipts } = await provenReceipts(deps, args);
+  const adopted = receipts.findLast(
+    (receipt): receipt is RunReceipt =>
+      receipt.kind === "run" &&
+      receipt.customerId === ask.customerId &&
+      receipt.outcome.kind === "adopted",
+  );
+  if (!adopted) return refuse(deps, ["not-adopted-by-runner"]);
+  if (
+    receipts.some(
+      (receipt) =>
+        receipt.kind === "renewal-confirmed" &&
+        receipt.customerId === ask.customerId &&
+        receipt.adoptingBatchId === adopted.batchId,
+    )
+  ) {
+    deps.print(`renewal already confirmed customer=${ask.customerId} batch=${adopted.batchId}`);
+    return EXIT.moved;
+  }
+  return withLock(deps, ask.customerId, () => confirmLocked(deps, args, adopted));
+}
+
+async function confirmLocked(deps: RunnerDeps, args: RunnerArgs, adopted: RunReceipt) {
+  const { customerId, subscriptionId, adoptedAt } = adopted;
+  // Nothing has run on the customer since: the adopting batch, still CB-owned.
+  const record = await deps.runStore(customerId).load();
+  if (
+    adoptedAt === null ||
+    record === null ||
+    record.batchId !== adopted.batchId ||
+    record.ownership.state !== "cb_owned" ||
+    record.ownership.generation !== adopted.generation
+  )
+    return refuse(deps, ["not-cb-owned-since-adoption"]);
+  const judged = await readRenewal(deps, adopted, adoptedAt).catch(
+    (): RenewalJudgement => ({ ok: false, reasons: ["renewal-facts-unreadable"] }),
+  );
+  if (!judged.ok) {
+    deps.print(`renewal not confirmed customer=${customerId} reasons=${judged.reasons.join(",")}`);
+    return EXIT.notMoved;
+  }
+  await recordReceipt(
+    args.out,
+    buildRenewalConfirmedReceipt({
+      role: adopted.role,
+      customerId,
+      subscriptionId,
+      batchId: args.batchId,
+      writtenAt: deps.now(),
+      adoptingBatchId: adopted.batchId,
+      generation: adopted.generation,
+      invoiceId: judged.invoiceId,
+      invoicePeriodStart: judged.invoicePeriodStart,
+      rowPeriodEnd: judged.rowPeriodEnd,
+      stripeCurrentPeriodEnd: judged.stripePeriodEnd,
+    }),
+  );
+  deps.print(`renewal confirmed customer=${customerId} invoice=${judged.invoiceId}`);
+  return EXIT.moved;
+}
+
+async function readRenewal(
+  deps: RunnerDeps,
+  adopted: RunReceipt,
+  adoptedAt: number,
+): Promise<RenewalJudgement> {
+  const { customerId, subscriptionId } = adopted;
+  const [invoices, rowPeriodEnd, subscriptions, live] = await Promise.all([
+    deps.renewal.paidInvoicesSince(subscriptionId, adoptedAt),
+    deps.renewal.rowPeriodEnd(subscriptionId),
+    deps.facts.stripe.subscriptions(customerId),
+    deps.facts.stripe.readLive(customerId),
+  ]);
+  if (live.landedAt === null) return { ok: false, reasons: ["stripe-time-missing"] };
+  const team = subscriptions.find(
+    (raw) => subscriptionIdOf.safeParse(raw).data?.id === subscriptionId,
+  );
+  return judgeRenewal({
+    subscriptionId,
+    adoptedAt,
+    generation: adopted.generation,
+    invoices,
+    rowPeriodEnd,
+    stripePeriodEnd: team === undefined ? null : getStripeSubscriptionCurrentPeriodEnd(team),
+    marker: live.marker,
+    markerReadAt: live.landedAt,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// The run
+
 /** A finished run's batch has its proven receipt. */
 function receipted(run: RunRecord, receipts: readonly HandoverReceipt[]) {
   return receipts.some(
@@ -856,6 +980,11 @@ async function settleOwnBatch(
   });
 }
 
+/**
+ * Why the canary gate can't trust the receipts yet (item 2): a run that is not
+ * done, or a done run with no receipt (a crash between its outcome and its
+ * receipt). Value-free: codes, with the customers and batches printed.
+ */
 function unsettledRuns(
   deps: RunnerDeps,
   records: readonly RunRecord[],
@@ -901,6 +1030,8 @@ export async function runRunner(args: RunnerArgs, deps: RunnerDeps): Promise<num
 async function runLocked(args: RunnerArgs, deps: RunnerDeps): Promise<number> {
   const { ask } = args;
   if (ask.kind === "desk-clear") return deskClear(deps, args, ask);
+  // Read-only: no preconditions, no sweep; only its receipt is written.
+  if (ask.kind === "confirm-renewal") return confirmRenewal(deps, args, ask);
   const policy = deps.policy(args.accessReadSide);
   if (!args.listOnly) {
     const preconditions = await deps.preconditions(args);

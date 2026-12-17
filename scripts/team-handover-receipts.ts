@@ -372,6 +372,27 @@ export function receiptInputProblems(input: {
   ];
 }
 
+/** Build a renewal-confirmed receipt (chunk 4c); throws on a field that isn't one. */
+export function buildRenewalConfirmedReceipt(
+  input: Omit<RenewalConfirmedReceipt, "format" | "kind">,
+): RenewalConfirmedReceipt {
+  return renewalConfirmedSchema.parse({
+    format: HANDOVER_RECEIPT_FORMAT,
+    kind: "renewal-confirmed",
+    role: input.role,
+    customerId: input.customerId,
+    subscriptionId: input.subscriptionId,
+    batchId: input.batchId,
+    writtenAt: input.writtenAt,
+    adoptingBatchId: input.adoptingBatchId,
+    generation: input.generation,
+    invoiceId: input.invoiceId,
+    invoicePeriodStart: input.invoicePeriodStart,
+    rowPeriodEnd: input.rowPeriodEnd,
+    stripeCurrentPeriodEnd: input.stripeCurrentPeriodEnd,
+  });
+}
+
 /** Build a desk-cleared receipt; throws when a field isn't an id, a code or a time. */
 export function buildDeskClearedReceipt(
   input: Omit<DeskClearedReceipt, "format" | "kind">,

@@ -270,6 +270,15 @@ export function createRunnerStripe(
       return times.length > 0 ? Math.max(...times) : null;
     },
 
+    /** A subscription's paid invoices created since `since` (epoch seconds), raw (chunk 4c). */
+    paidInvoicesSince(subscriptionId: string, since: number): Promise<unknown[]> {
+      return all("/v1/invoices", {
+        subscription: subscriptionId,
+        status: "paid",
+        "created[gte]": String(since),
+      });
+    },
+
     async invoiceStatus(invoiceId: string): Promise<string | null> {
       const { json } = await get(`/v1/invoices/${invoiceId}`);
       const status: unknown = typeof json === "object" && json ? Reflect.get(json, "status") : null;

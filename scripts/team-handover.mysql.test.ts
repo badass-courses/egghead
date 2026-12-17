@@ -56,7 +56,7 @@ const { ACCESS_ENTITLEMENT_ROWS_SQL } = await import("../apps/web/src/access/eva
 const { mapInOrder } = await import("../apps/web/src/subscriptions/grants/in-order");
 const lifecycle = await import("../apps/web/src/subscriptions/lifecycle");
 const { sweepOverCapacity } = await import("../apps/web/src/subscriptions/over-capacity-sweep");
-const { readBackHandover, readBackRelease } =
+const { readAdoptedPeriodEnd, readBackHandover, readBackRelease } =
   await import("../apps/web/src/subscriptions/handover-readback");
 const { getEggheadDatabase } = await import("../apps/web/src/db/adapter");
 const { getOwnedTeamSubscription } = await import("../apps/web/src/subscriptions/team");
@@ -1578,7 +1578,7 @@ const readBack = (team: Team, resolveTeam: ResolveTeam = getOwnedTeamSubscriptio
   });
 const resolvesNothing: ResolveTeam = async () => null;
 
-await test("S5 runner: both read-backs run in a transaction the server keeps read-only (chunk 3 r1 item 16)", async () => {
+await test("S5 runner: the read-backs run in a transaction the server keeps read-only (chunk 3 r1 item 16)", async () => {
   const { sql } = await import("drizzle-orm");
   const team = await importedTeam({ members: ["owner", "a"] });
   assert.equal((await adopt(team)).status, "adopted");
@@ -1605,14 +1605,24 @@ await test("S5 runner: both read-backs run in a transaction the server keeps rea
   try {
     assert.deepEqual(await readBack(team), [], "it still reads an adoption back clean");
     await readBackRelease(team.stripeSubscriptionId);
+    assert.equal(await readAdoptedPeriodEnd(team.stripeSubscriptionId), PERIOD_END);
   } finally {
     db.transaction = original;
   }
   assert.deepEqual(
     refusals,
-    [READ_ONLY_REFUSAL, READ_ONLY_REFUSAL],
-    "the server refused the write in both, as read-only",
+    [READ_ONLY_REFUSAL, READ_ONLY_REFUSAL, READ_ONLY_REFUSAL],
+    "the server refused the write in all three, as read-only",
   );
+});
+
+await test("S5 runner: the renewal read gives the adopted row's period end, and nothing once released (chunk 4c)", async () => {
+  const team = await importedTeam({ members: ["owner", "a"] });
+  assert.equal(await readAdoptedPeriodEnd(team.stripeSubscriptionId), null, "not adopted yet");
+  assert.equal((await adopt(team)).status, "adopted");
+  assert.equal(await readAdoptedPeriodEnd(team.stripeSubscriptionId), PERIOD_END);
+  assert.equal((await release(team)).status, "released");
+  assert.equal(await readAdoptedPeriodEnd(team.stripeSubscriptionId), null, "released");
 });
 
 await test("S5 runner: the read-back passes an adoption, /team included, and names each broken fact", async () => {

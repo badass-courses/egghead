@@ -19,7 +19,11 @@ import { getEggheadDatabase } from "../apps/web/src/db/adapter";
 import { assertDatabaseUrlForRuntime } from "../apps/web/src/db/local-docker";
 import { reportSubscriptionAlert } from "../apps/web/src/subscriptions/alerts";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
-import { readBackHandover, readBackRelease } from "../apps/web/src/subscriptions/handover-readback";
+import {
+  readAdoptedPeriodEnd,
+  readBackHandover,
+  readBackRelease,
+} from "../apps/web/src/subscriptions/handover-readback";
 import { getHandoverStore } from "../apps/web/src/subscriptions/handover-store";
 import { sweepOverCapacity } from "../apps/web/src/subscriptions/over-capacity-sweep";
 import { strictPaidThroughRule } from "../apps/web/src/subscriptions/ownership/access-rule";
@@ -130,6 +134,11 @@ async function main() {
     store: getHandoverStore(),
     readBack: (stripeSubscriptionId) => readBackHandover(stripeSubscriptionId),
     readBackRelease: (stripeSubscriptionId) => readBackRelease(stripeSubscriptionId),
+    renewal: {
+      paidInvoicesSince: (stripeSubscriptionId, since) =>
+        stripe.paidInvoicesSince(stripeSubscriptionId, since),
+      rowPeriodEnd: (stripeSubscriptionId) => readAdoptedPeriodEnd(stripeSubscriptionId),
+    },
     runStore: (customerId) => fileRunStore(args.state, customerId),
     lock: (customerId) => acquireRunLock(args.state, customerId),
     runnerLock: () => acquireRunnerLock(args.state),
