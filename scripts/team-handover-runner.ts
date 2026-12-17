@@ -903,7 +903,7 @@ async function confirmRenewal(
   args: RunnerArgs,
   ask: Extract<DeskAsk, { kind: "confirm-renewal" }>,
 ) {
-  const { receipts } = await provenReceipts(deps, args);
+  const { receipts, records, all } = await provenReceipts(deps, args);
   const adopted = receipts.findLast(
     (receipt): receipt is RunReceipt =>
       receipt.kind === "run" &&
@@ -911,32 +911,47 @@ async function confirmRenewal(
       receipt.outcome.kind === "adopted",
   );
   if (!adopted) return refuse(deps, ["not-adopted-by-runner"]);
-  if (
-    receipts.some(
-      (receipt) =>
-        receipt.kind === "renewal-confirmed" &&
-        receipt.customerId === ask.customerId &&
-        receipt.adoptingBatchId === adopted.batchId,
-    )
-  ) {
-    deps.print(`renewal already confirmed customer=${ask.customerId} batch=${adopted.batchId}`);
-    return EXIT.moved;
-  }
-  return withLock(deps, ask.customerId, () => confirmLocked(deps, args, adopted));
+  return withLock(deps, ask.customerId, () =>
+    confirmLocked(deps, args, adopted, {
+      confirmed: receipts.some(
+        (receipt) =>
+          receipt.kind === "renewal-confirmed" &&
+          receipt.customerId === ask.customerId &&
+          receipt.adoptingBatchId === adopted.batchId,
+      ),
+      used: batchUsed(args.batchId, records, all),
+    }),
+  );
 }
 
-async function confirmLocked(deps: RunnerDeps, args: RunnerArgs, adopted: RunReceipt) {
+/** Nothing has run on the customer since adoption: the adopting batch, still CB-owned. */
+function stillAdopted(record: RunRecord | null, adopted: RunReceipt): record is RunRecord {
+  return (
+    adopted.adoptedAt !== null &&
+    record !== null &&
+    record.batchId === adopted.batchId &&
+    record.ownership.state === "cb_owned" &&
+    record.ownership.generation === adopted.generation
+  );
+}
+
+async function confirmLocked(
+  deps: RunnerDeps,
+  args: RunnerArgs,
+  adopted: RunReceipt,
+  seen: { readonly confirmed: boolean; readonly used: boolean },
+) {
   const { customerId, subscriptionId, adoptedAt } = adopted;
-  // Nothing has run on the customer since: the adopting batch, still CB-owned.
-  const record = await deps.runStore(customerId).load();
-  if (
-    adoptedAt === null ||
-    record === null ||
-    record.batchId !== adopted.batchId ||
-    record.ownership.state !== "cb_owned" ||
-    record.ownership.generation !== adopted.generation
-  )
+  const store = deps.runStore(customerId);
+  const record = await store.load();
+  if (adoptedAt === null || !stillAdopted(record, adopted))
     return refuse(deps, ["not-cb-owned-since-adoption"]);
+  // Only after the ownership check, so a confirm after a handback refuses (4c r1 B4).
+  if (seen.confirmed) {
+    deps.print(`renewal already confirmed customer=${customerId} batch=${adopted.batchId}`);
+    return EXIT.moved;
+  }
+  if (seen.used) return refuseUsed(deps, args.batchId);
   const judged = await readRenewal(deps, adopted, adoptedAt).catch(
     (): RenewalJudgement => ({ ok: false, reasons: ["renewal-facts-unreadable"] }),
   );
@@ -944,6 +959,21 @@ async function confirmLocked(deps: RunnerDeps, args: RunnerArgs, adopted: RunRec
     deps.print(`renewal not confirmed customer=${customerId} reasons=${judged.reasons.join(",")}`);
     return EXIT.notMoved;
   }
+  // The record holds the renewal too, so its receipt proves only with it (chunk 3 r2 item 3).
+  await store.save({
+    ...record,
+    history: [
+      ...record.history,
+      {
+        batchId: args.batchId,
+        generation: adopted.generation,
+        outcome: "renewal-confirmed",
+        role: adopted.role,
+        purpose: "confirm-renewal",
+        invoiceId: judged.invoiceId,
+      },
+    ],
+  });
   await recordReceipt(
     args.out,
     buildRenewalConfirmedReceipt({
@@ -962,6 +992,43 @@ async function confirmLocked(deps: RunnerDeps, args: RunnerArgs, adopted: RunRec
   );
   deps.print(`renewal confirmed customer=${customerId} invoice=${judged.invoiceId}`);
   return EXIT.moved;
+}
+
+/**
+ * `--next` doesn't take the renewal receipt's word (chunk 3 r2 item 3): canary
+ * 1's adoption must still stand and its renewal judge pass again, live, before
+ * anything moves. Value-free reasons; empty on a pass.
+ */
+async function liveRenewal(
+  deps: RunnerDeps,
+  receipts: readonly HandoverReceipt[],
+): Promise<readonly string[]> {
+  const adopted = receipts.findLast(
+    (receipt): receipt is RunReceipt =>
+      receipt.kind === "run" && receipt.role === "canary-1" && receipt.outcome.kind === "adopted",
+  );
+  if (!adopted || adopted.adoptedAt === null) return ["canary-1-adoption-missing"];
+  const { adoptedAt } = adopted;
+  const held = await withLockOrNull(deps, adopted.customerId, async () => {
+    const record = await deps.runStore(adopted.customerId).load();
+    if (!stillAdopted(record, adopted)) return ["not-cb-owned-since-adoption"];
+    const judged = await readRenewal(deps, adopted, adoptedAt).catch(
+      (): RenewalJudgement => ({ ok: false, reasons: ["renewal-facts-unreadable"] }),
+    );
+    return judged.ok ? [] : judged.reasons;
+  });
+  return held ?? ["customer-locked"];
+}
+
+/** Run `then` under the customer's lock, or null when the lock is held. */
+async function withLockOrNull<T>(deps: RunnerDeps, customerId: string, then: () => Promise<T>) {
+  const lock = await deps.lock(customerId);
+  if (lock === null) return null;
+  try {
+    return await then();
+  } finally {
+    await lock.release();
+  }
 }
 
 async function readRenewal(
@@ -1187,6 +1254,13 @@ async function runLocked(args: RunnerArgs, deps: RunnerDeps): Promise<number> {
     `picked customer=${picked.facts.customerId} subscription=${picked.facts.subscriptionId}`,
   );
   if (args.listOnly) return EXIT.moved;
+  if (ask.kind === "next") {
+    const live = await liveRenewal(deps, receipts);
+    if (live.length > 0) {
+      deps.print(`canary 1 renewal not live reasons=${live.join(",")}`);
+      return refuse(deps, ["canary-1-renewal-not-live"]);
+    }
+  }
   // By customer and subscription: the facts are this team's, and no other's.
   const candidate = candidates.find(
     (entry) =>

@@ -268,10 +268,13 @@ export function movedNothing(outcome: RunOutcome): boolean {
 export type RunHistoryEntry = {
   readonly batchId: string;
   readonly generation: number;
-  readonly outcome: RunOutcome["kind"];
+  /** A run's outcome, or a confirmed renewal of the adoption (chunk 3 r2 item 3). */
+  readonly outcome: RunOutcome["kind"] | "renewal-confirmed";
   /** What the batch was asked to be (chunk 3 r2 item 2): proofs bind to it. */
   readonly role: RunRole;
-  readonly purpose: RunPurpose;
+  readonly purpose: RunPurpose | "confirm-renewal";
+  /** The renewal's paid invoice, on a renewal entry only. */
+  readonly invoiceId?: string | undefined;
 };
 
 export type RunRecord = {
@@ -469,9 +472,14 @@ const runRecordSchema: z.ZodType<RunRecord> = z
             "released",
             "release-mismatch",
             "needs-operator",
+            "renewal-confirmed",
           ]),
           role: z.enum(RUN_ROLES),
-          purpose: z.enum(["handover", "planned-handback"]),
+          purpose: z.enum(["handover", "planned-handback", "confirm-renewal"]),
+          invoiceId: z
+            .string()
+            .regex(/^in_[A-Za-z0-9_]+$/)
+            .optional(),
         })
         .strict(),
     ),

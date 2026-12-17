@@ -473,7 +473,17 @@ const chainRecords = (): RecordHistory[] => [
   {
     customerId: "cus_b",
     subscriptionId: "sub_b",
-    history: [{ batchId: "batch-c1", generation: 1, outcome: "adopted", ...one }],
+    history: [
+      { batchId: "batch-c1", generation: 1, outcome: "adopted", ...one },
+      {
+        batchId: "renewal-1",
+        generation: 1,
+        outcome: "renewal-confirmed",
+        role: "canary-1",
+        purpose: "confirm-renewal",
+        invoiceId: "in_renewal",
+      },
+    ],
   },
 ];
 
@@ -504,6 +514,9 @@ await test("provenance: a receipt counts only when its customer's record finishe
     run({ role: "canary-1" }),
     handback({ role: "next" }),
     renewal({ role: "canary-0" }),
+    // A renewal its record never confirmed, or another invoice (chunk 3 r2 item 3).
+    renewal({ batchId: "renewal-forged" }),
+    renewal({ invoiceId: "in_other" }),
   ]) {
     const split = provenance([forged], chainRecords());
     assert.deepEqual(split.proven, [], JSON.stringify(forged));

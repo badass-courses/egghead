@@ -478,9 +478,18 @@ function proves(receipt: HandoverReceipt, records: readonly RecordHistory[]): bo
       );
     }
     case "renewal-confirmed":
+      // The adoption it renews, and its own entry, with the invoice (chunk 3 r2 item 3).
       return (
         record.subscriptionId === receipt.subscriptionId &&
-        finished(receipt.adoptingBatchId, receipt.generation, ["adopted"], receipt.role)
+        finished(receipt.adoptingBatchId, receipt.generation, ["adopted"], receipt.role) &&
+        record.history.some(
+          (entry) =>
+            entry.outcome === "renewal-confirmed" &&
+            entry.batchId === receipt.batchId &&
+            entry.generation === receipt.generation &&
+            entry.role === receipt.role &&
+            entry.invoiceId === receipt.invoiceId,
+        )
       );
     case "desk-cleared":
       return finished(receipt.clearedBatchId, null, [receipt.clearedOutcome], null);

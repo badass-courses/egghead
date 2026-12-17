@@ -725,3 +725,41 @@ await test("stripe: a charge link that won't resolve is unreadable, never quiet 
     { message: "Stripe read failed: event-link-unreadable" },
   );
 });
+
+await test("stripe: a paid invoice's lines past its first page are read to the end, within the bound (4c r1 B1)", async () => {
+  const line = (n: number) => ({ id: `il_${n}`, type: "subscription", subscription: SUB });
+  const invoice = { id: "in_long", status: "paid", lines: { has_more: true, data: [line(0)] } };
+  const short = { id: "in_short", status: "paid", lines: { has_more: false, data: [line(9)] } };
+  const { request, sent } = fakeFetch((url) => {
+    if (url.pathname === "/v1/invoices") return json({ data: [invoice, short], has_more: false });
+    if (url.pathname === "/v1/invoices/in_long/lines") {
+      const after = url.searchParams.get("starting_after");
+      return after === null
+        ? json({ data: [line(0), line(1)], has_more: true })
+        : json({ data: [line(2)], has_more: false });
+    }
+    return json({}, 404);
+  });
+  const stripe = createRunnerStripe("sk_test_x", request);
+  const [long, other] = await stripe.paidInvoicesSince(SUB, NOW);
+  assert.deepEqual(Reflect.get(Object(long), "lines"), {
+    has_more: false,
+    data: [line(0), line(1), line(2)],
+  });
+  assert.deepEqual(other, short, "a complete invoice is untouched");
+  assert.deepEqual(
+    sent.map(({ url }) => url.pathname),
+    ["/v1/invoices", "/v1/invoices/in_long/lines", "/v1/invoices/in_long/lines"],
+  );
+  // Lines that never end are a failed read, never a partial list.
+  const endless = fakeFetch((url) =>
+    url.pathname === "/v1/invoices"
+      ? json({ data: [invoice], has_more: false })
+      : json({ data: [line(1)], has_more: true }),
+  );
+  await assert.rejects(
+    createRunnerStripe("sk_test_x", endless.request).paidInvoicesSince(SUB, NOW),
+    (error) => error instanceof RunnerStripeReadError && error.code === "list-too-long",
+  );
+  assert.equal(endless.sent.length, 1 + MAX_LIST_PAGES);
+});

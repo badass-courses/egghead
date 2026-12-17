@@ -46,6 +46,8 @@ const MARKER_KEYS: ReadonlySet<string> = new Set([
 const READS = [
   /^\/v1\/customers\/cus_[A-Za-z0-9_]+$/,
   /^\/v1\/invoices\/in_[A-Za-z0-9_]+$/,
+  // A renewal invoice's lines past its first page (4c r1 B1).
+  /^\/v1\/invoices\/in_[A-Za-z0-9_]+\/lines$/,
   /^\/v1\/subscriptions\/sub_[A-Za-z0-9_]+$/,
   // What a dispute's or refund's event points at, to find its customer (item 11).
   /^\/v1\/charges\/(?:ch|py)_[A-Za-z0-9_]+$/,
@@ -69,6 +71,13 @@ export class RunnerStripeReadError extends Error {
 }
 
 const pageSchema = z.object({ data: z.array(z.unknown()), has_more: z.boolean() });
+/** An invoice whose embedded lines stop short of the end. */
+const moreLines = z
+  .object({
+    id: z.string().regex(/^in_[A-Za-z0-9_]+$/),
+    lines: z.object({ has_more: z.literal(true) }).passthrough(),
+  })
+  .passthrough();
 const idSchema = z.object({ id: z.string().min(1) });
 const customerSchema = z
   .object({
@@ -270,13 +279,28 @@ export function createRunnerStripe(
       return times.length > 0 ? Math.max(...times) : null;
     },
 
-    /** A subscription's paid invoices created since `since` (epoch seconds), raw (chunk 4c). */
-    paidInvoicesSince(subscriptionId: string, since: number): Promise<unknown[]> {
-      return all("/v1/invoices", {
+    /**
+     * A subscription's paid invoices created since `since` (epoch seconds), raw
+     * (chunk 4c), each with every line: one whose lines run on is paged to the
+     * end, within MAX_LIST_PAGES, or the read throws (4c r1 B1).
+     */
+    async paidInvoicesSince(subscriptionId: string, since: number): Promise<unknown[]> {
+      const invoices = await all("/v1/invoices", {
         subscription: subscriptionId,
         status: "paid",
         "created[gte]": String(since),
       });
+      return Promise.all(
+        invoices.map(async (raw) => {
+          const invoice = moreLines.safeParse(raw);
+          if (!invoice.success) return raw;
+          const data = await all(`/v1/invoices/${invoice.data.id}/lines`, {});
+          // Zod's parse is already a copy: complete its lines in place.
+          return Object.assign(invoice.data, {
+            lines: Object.assign(invoice.data.lines, { has_more: false, data }),
+          });
+        }),
+      );
     },
 
     async invoiceStatus(invoiceId: string): Promise<string | null> {

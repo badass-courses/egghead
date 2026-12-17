@@ -121,9 +121,16 @@ async function world(
   };
   const adopted = new Set<string>();
   /** Chunk 4c's reads: paid invoices Stripe has, and the row's period end. */
-  const renewal: { invoices: unknown[]; rowPeriodEnd: number | null; fail: boolean } = {
+  const renewal: {
+    invoices: unknown[];
+    rowPeriodEnd: number | null;
+    /** Stripe's `current_period_end` for every subscription. */
+    stripePeriodEnd: number;
+    fail: boolean;
+  } = {
     invoices: [],
     rowPeriodEnd: T0 + 14 * DAY,
+    stripePeriodEnd: T0 + 14 * DAY,
     fail: false,
   };
   const deps: RunnerDeps = {
@@ -189,7 +196,7 @@ async function world(
               id: person.subscriptionId,
               status: "active",
               customer: customerId,
-              current_period_end: T0 + 14 * DAY,
+              current_period_end: renewal.stripePeriodEnd,
               latest_invoice: "in_last",
               customer_email: "ada@example.com",
               default_payment_method: { card: { number: "4242 4242 4242 4242" } },
@@ -1042,15 +1049,15 @@ await test("run: a done batch with no receipt gets the fallback once, then it is
 
 const confirm = (customerId: string) => ({ kind: "confirm-renewal", customerId }) as const;
 
-/** A paid renewal invoice for `subscription` whose new period starts at `start`. */
-const renewalInvoice = (subscription: string, start: number) => ({
+/** A paid renewal invoice for `subscription` whose new period runs from `start` to `end`. */
+const renewalInvoice = (subscription: string, start: number, end = T0 + 14 * DAY) => ({
   id: "in_renewal",
   status: "paid",
   billing_reason: "subscription_cycle",
   subscription,
   lines: {
     has_more: false,
-    data: [{ type: "subscription", subscription, period: { start, end: T0 + 14 * DAY } }],
+    data: [{ type: "subscription", subscription, period: { start, end } }],
   },
 });
 
@@ -1084,6 +1091,7 @@ await test("run: the ruled order end to end: canary 1's renewal confirmed, then 
   );
   assert.ok(adopted?.kind === "run" && adopted.adoptedAt !== null);
   const { adoptedAt } = adopted;
+  assert.ok(T0 + 14 * DAY > adoptedAt, "the renewal below starts after adoption");
 
   // --next waits on the renewal.
   assert.equal(
@@ -1106,8 +1114,24 @@ await test("run: the ruled order end to end: canary 1's renewal confirmed, then 
   assert.equal(w.alerts.length, alerts);
   assert.equal((await w.files()).length, before);
 
-  // Paid: confirmed, on a receipt bound to the adopting batch.
-  w.renewal.invoices.push(renewalInvoice("sub_C", adoptedAt + DAY));
+  // Paid, the next period from the old one's end: not yet on the row or Stripe's period.
+  const RENEWED = T0 + 44 * DAY;
+  w.renewal.invoices.push(renewalInvoice("sub_C", T0 + 14 * DAY, RENEWED));
+  assert.equal(await runRunner(ask, w.deps), EXIT.notMoved);
+  assert.ok(
+    w.printed.includes("renewal not confirmed customer=cus_gamma reasons=renewal-not-applied"),
+    w.printed.join("\n"),
+  );
+  // Stripe moves on; the row hasn't yet (4c r1 finding: the row must advance).
+  w.renewal.stripePeriodEnd = RENEWED;
+  assert.equal(await runRunner(ask, w.deps), EXIT.notMoved);
+  assert.ok(
+    w.printed.includes(
+      "renewal not confirmed customer=cus_gamma reasons=row-period-mismatch,renewal-not-applied",
+    ),
+  );
+  // The row reaches the renewed period: confirmed, on a receipt bound to the adopting batch.
+  w.renewal.rowPeriodEnd = RENEWED;
   w.log.length = 0;
   assert.equal(await runRunner(ask, w.deps), EXIT.moved, w.printed.join("\n"));
   assert.ok(!w.log.includes("preconditions") && !w.log.includes("sweep"), "read-only");
@@ -1126,9 +1150,18 @@ await test("run: the ruled order end to end: canary 1's renewal confirmed, then 
     adoptingBatchId: "batch-4",
     generation: adopted.generation,
     invoiceId: "in_renewal",
-    invoicePeriodStart: adoptedAt + DAY,
-    rowPeriodEnd: T0 + 14 * DAY,
-    stripeCurrentPeriodEnd: T0 + 14 * DAY,
+    invoicePeriodStart: T0 + 14 * DAY,
+    rowPeriodEnd: RENEWED,
+    stripeCurrentPeriodEnd: RENEWED,
+  });
+  // The record holds the renewal too (chunk 3 r2 item 3).
+  assert.deepEqual((await fileRunStore(w.out, "cus_gamma").load())?.history.at(-1), {
+    batchId: "renew-1",
+    generation: adopted.generation,
+    outcome: "renewal-confirmed",
+    role: "canary-1",
+    purpose: "confirm-renewal",
+    invoiceId: "in_renewal",
   });
   // Again: already confirmed, nothing new.
   const files = (await w.files()).length;
@@ -1184,7 +1217,9 @@ await test("run: --confirm-renewal names what didn't hold, and an unreadable rea
   const ask = w.args({ ask: confirm("cus_alpha"), batchId: "renew-1" });
   assert.equal(await runRunner(ask, w.deps), EXIT.notMoved);
   assert.ok(
-    w.printed.includes("renewal not confirmed customer=cus_alpha reasons=row-period-mismatch"),
+    w.printed.includes(
+      "renewal not confirmed customer=cus_alpha reasons=row-period-mismatch,renewal-not-applied",
+    ),
   );
   w.renewal.fail = true;
   assert.equal(await runRunner(ask, w.deps), EXIT.notMoved);
@@ -1530,4 +1565,109 @@ await test("run: a resume under another --access-read-side refuses, with no rece
     files,
   );
   assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+});
+
+// ---------------------------------------------------------------------------
+// Chunk 3 r2 item 3 and 4c r1: the renewal is judged live, never invented
+
+/** Canary 0's whole chain, then canary 1 adopted and its renewal confirmed. */
+async function renewedCanaryOne() {
+  const w = await world({ people: [ALPHA, BETA, GAMMA] });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  assert.equal(
+    await runRunner(w.args({ ask: handback(), batchId: "batch-2" }), w.deps),
+    EXIT.moved,
+  );
+  assert.equal(await runRunner(w.args({ batchId: "batch-3" }), w.deps), EXIT.moved);
+  assert.equal(
+    await runRunner(w.args({ ask: { kind: "canary", index: 1 }, batchId: "batch-4" }), w.deps),
+    EXIT.moved,
+  );
+  w.renewal.invoices.push(renewalInvoice("sub_C", T0 + 14 * DAY, T0 + 44 * DAY));
+  w.renewal.stripePeriodEnd = T0 + 44 * DAY;
+  w.renewal.rowPeriodEnd = T0 + 44 * DAY;
+  const confirmAsk = w.args({ ask: confirm("cus_gamma"), batchId: "renew-1" });
+  assert.equal(await runRunner(confirmAsk, w.deps), EXIT.moved, w.printed.join("\n"));
+  return w;
+}
+
+await test("run: --next re-judges canary 1's renewal live; a receipt alone moves nothing (r2 item 3)", async () => {
+  const w = await renewedCanaryOne();
+  const writes = [...w.writes];
+  const next = w.args({ ask: { kind: "next" }, batchId: "batch-6" });
+  // The row's period went back since the confirmation: the receipt isn't enough.
+  w.renewal.rowPeriodEnd = T0 + 14 * DAY;
+  assert.equal(await runRunner(next, w.deps), EXIT.refused);
+  assert.equal(
+    w.alerts.at(-1),
+    'alert=handover-runner-refused {"reasons":"canary-1-renewal-not-live"}',
+  );
+  assert.ok(
+    w.printed.includes("canary 1 renewal not live reasons=row-period-mismatch,renewal-not-applied"),
+    w.printed.join("\n"),
+  );
+  // Unreadable is a reason too.
+  w.renewal.rowPeriodEnd = T0 + 44 * DAY;
+  w.renewal.fail = true;
+  assert.equal(await runRunner(next, w.deps), EXIT.refused);
+  assert.ok(w.printed.includes("canary 1 renewal not live reasons=renewal-facts-unreadable"));
+  assert.deepEqual(w.writes, writes, "nothing moved");
+  // Live again: it moves.
+  w.renewal.fail = false;
+  assert.equal(await runRunner(next, w.deps), EXIT.moved, w.printed.join("\n"));
+  assert.ok(w.writes.some((write) => write.startsWith("cus_beta:")));
+});
+
+await test("run: an invented renewal receipt proves nothing, and --next still waits (r2 item 3)", async () => {
+  const w = await renewedCanaryOne();
+  const store = fileRunStore(w.out, "cus_gamma");
+  const record = await store.load();
+  assert.ok(record);
+  // The receipt stays; the record never confirmed it.
+  await store.save({
+    ...record,
+    history: record.history.filter((entry) => entry.outcome !== "renewal-confirmed"),
+  });
+  const writes = [...w.writes];
+  assert.equal(
+    await runRunner(w.args({ ask: { kind: "next" }, batchId: "batch-6" }), w.deps),
+    EXIT.refused,
+  );
+  assert.ok(w.alerts.includes('alert=handover-receipt-unproven {"count":1}'));
+  assert.equal(
+    w.alerts.at(-1),
+    'alert=handover-runner-refused {"reasons":"canary-1-renewal-missing"}',
+  );
+  assert.deepEqual(w.writes, writes);
+});
+
+await test("run: a confirm after a handback refuses, even with a renewal on file (4c r1 B4)", async () => {
+  const w = await world({ people: [ALPHA] });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  const [receipt] = await loadReceipts(w.out);
+  assert.ok(receipt?.kind === "run" && receipt.adoptedAt !== null);
+  w.renewal.invoices.push(renewalInvoice("sub_B", receipt.adoptedAt + DAY));
+  const ask = w.args({ ask: confirm("cus_alpha"), batchId: "renew-1" });
+  assert.equal(await runRunner(ask, w.deps), EXIT.moved, w.printed.join("\n"));
+  assert.equal(
+    await runRunner(w.args({ ask: handback(), batchId: "batch-2" }), w.deps),
+    EXIT.moved,
+  );
+  assert.equal(
+    await runRunner(w.args({ ask: confirm("cus_alpha"), batchId: "renew-2" }), w.deps),
+    EXIT.refused,
+  );
+  assert.equal(
+    w.alerts.at(-1),
+    'alert=handover-runner-refused {"reasons":"not-cb-owned-since-adoption"}',
+  );
+  assert.ok(!w.printed.some((line) => line.startsWith("renewal already confirmed")));
+  // A used batch, on a team still adopted, refuses too.
+  const v = await world({ people: [ALPHA] });
+  assert.equal(await runRunner(v.args(), v.deps), EXIT.moved);
+  assert.equal(
+    await runRunner(v.args({ ask: confirm("cus_alpha"), batchId: "batch-1" }), v.deps),
+    EXIT.refused,
+  );
+  assert.equal(v.alerts.at(-1), 'alert=handover-runner-refused {"reasons":"batch-already-used"}');
 });
