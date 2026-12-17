@@ -14,6 +14,7 @@ import {
   type CanaryAsk,
   type CanaryFacts,
 } from "./team-handover-canary";
+import { valueShapes } from "./team-handover-value-free";
 import {
   buildRunReceipt,
   deskCaseFor,
@@ -342,19 +343,9 @@ await test("pick: the first eligible, the pinned canary 0, or a named refusal", 
 // ---------------------------------------------------------------------------
 // Receipts, desk cases and the value-free pass
 
-const EMAIL = /[^\s"@]+@[^\s"@]+\.[a-z]{2,}/i;
-const CARD = /\b(?:\d[ -]?){13,19}\b/;
-const AMOUNT = /\$\s?\d|\b\d+\.\d{2}\b|"(?:amount|amount_due|amount_paid|total|unit_amount)"/i;
-const NAME = /Ada Lovelace|Lovelace/;
 /** Nothing email-, card-, amount- or name-shaped anywhere in the text. */
 function assertValueFree(text: string, where: string) {
-  for (const [label, shape] of [
-    ["email", EMAIL],
-    ["card", CARD],
-    ["amount", AMOUNT],
-    ["name", NAME],
-  ] as const)
-    assert.equal(shape.test(text), false, `${where}: ${label}-shaped value in ${text}`);
+  assert.deepEqual(valueShapes(text), [], `${where}: a value-shaped string in ${text}`);
 }
 
 await test("receipts: copied field by field, so extra values a caller holds never ride along", () => {

@@ -116,11 +116,18 @@ assert.match(teamPage, /teamWritesAllowed\(\)/, "/team forms follow the membersh
     ["apps/web/src/subscriptions/database.ts", "apps/web/src/subscriptions/handover-store.ts"],
     "Only the handover store may open the handover writer",
   );
-  // The runner lands with its own review and its own entry here.
+  // The S5 runner's entry is the one importer (chunk 3); its composition, loop
+  // and facts take the store as a dependency and never import it.
   assert.deepEqual(
     importersOf("apps/web/src/subscriptions/handover-store"),
-    [],
-    "No runtime code reaches the handover store yet",
+    ["scripts/team-handover-run.ts"],
+    "Only the S5 runner's entry reaches the handover store",
+  );
+  // Nothing in the web app imports the runner's read-back: it is the runner's.
+  assert.deepEqual(
+    importersOf("apps/web/src/subscriptions/handover-readback"),
+    ["scripts/team-handover-run.ts"],
+    "Only the S5 runner's entry reads a handover back",
   );
 }
 

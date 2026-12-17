@@ -1,0 +1,431 @@
+// A whole S5 runner run over a fake world: preconditions, the write gates, the
+// sweep, eligibility, the gates over receipts, the move, its receipt and desk
+// case, and the value-free pass over everything it printed, alerted and wrote
+// (s5-runner-scoping.svx §2–§5).
+import assert from "node:assert/strict";
+import { mkdtemp, readdir, readFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { strictPaidThroughRule } from "../apps/web/src/subscriptions/ownership/access-rule";
+import { suggestedOwnershipPolicy } from "../apps/web/src/subscriptions/ownership/machine";
+import { readOwnerMarker } from "../apps/web/src/subscriptions/ownership/marker";
+import type { Candidate } from "./team-handover-facts";
+import { fileRunStore, type AdoptOutcome } from "./team-handover-loop";
+import { loadReceipts } from "./team-handover-receipts";
+import {
+  EXIT,
+  parseRunnerArgs,
+  runRunner,
+  type RunnerArgs,
+  type RunnerDeps,
+  type StorePreview,
+} from "./team-handover-runner";
+import { valueShapes } from "./team-handover-value-free";
+
+const T0 = 1_800_000_000;
+const DAY = 24 * 60 * 60;
+const emptyList = { list: async () => ({ data: [], has_more: false }) };
+
+type Person = {
+  readonly customerId: string;
+  readonly subscriptionId: string;
+  readonly sourceId: string;
+  readonly interval: "month" | "year";
+  readonly holders: number;
+  readonly ownerHolders: number;
+};
+const ALPHA: Person = {
+  customerId: "cus_alpha",
+  subscriptionId: "sub_B",
+  sourceId: "9001",
+  interval: "month",
+  holders: 1,
+  ownerHolders: 1,
+};
+const BETA: Person = {
+  customerId: "cus_beta",
+  subscriptionId: "sub_A",
+  sourceId: "9002",
+  interval: "year",
+  holders: 1,
+  ownerHolders: 1,
+};
+
+/** A world of customers, a virtual clock, and every line the run emits. */
+async function world(
+  setup: {
+    people?: readonly Person[];
+    preconditions?: "ok" | "refused";
+    writes?: { membership: boolean; team: boolean };
+    sweepFails?: boolean;
+    adopt?: (person: Person) => AdoptOutcome | null;
+    railsSourceFor?: (person: Person) => string;
+    /** The source the store's map names, when it differs from the candidate list's. */
+    previewSourceFor?: (person: Person) => string;
+  } = {},
+) {
+  const people = setup.people ?? [ALPHA, BETA];
+  const out = await mkdtemp(path.join(os.tmpdir(), "handover-runner-"));
+  let clock = T0;
+  const metadata = new Map<string, Record<string, string>>();
+  const events = new Map<string, number>();
+  const log: string[] = [];
+  const printed: string[] = [];
+  const alerts: string[] = [];
+  const writes: string[] = [];
+  const byCustomer = (id: string) => {
+    const person = people.find((entry) => entry.customerId === id);
+    if (!person) throw new Error("unknown customer");
+    return person;
+  };
+  const adopted = new Set<string>();
+  const deps: RunnerDeps = {
+    now: () => clock,
+    sleepUntil: async (at) => {
+      if (at > clock) clock = at;
+    },
+    policy: (accessReadSide) =>
+      suggestedOwnershipPolicy({
+        cbAccessRule: strictPaidThroughRule,
+        accessReadSide,
+        cbMembershipWritesAllowed: true,
+      }),
+    writesAllowed: () => setup.writes ?? { membership: true, team: true },
+    preconditions: async () => {
+      log.push("preconditions");
+      return setup.preconditions === "refused"
+        ? { ok: false, refusals: ["alert-drain-unproven"] }
+        : {
+            ok: true,
+            selfTest: {
+              ok: true,
+              withheld: { teams: 1, entitlementOps: 0, membershipOps: 0, organizationOps: 0 },
+            },
+            receipt: { ok: true, generatedAt: "2027-01-01T00:00:00Z", mode: "dry-run" },
+          };
+    },
+    sweep: async () => {
+      log.push("sweep");
+      if (setup.sweepFails) throw new Error("db down");
+      return { overCapacity: ["sub_row_over"] };
+    },
+    candidates: async () => ({
+      candidates: people.map(
+        (person): Candidate => ({
+          customerId: person.customerId,
+          stripeSubscriptionId: person.subscriptionId,
+          railsSourceId: person.sourceId,
+          productId: "pro",
+        }),
+      ),
+      unreadable: 0,
+    }),
+    facts: {
+      now: () => clock,
+      stripe: {
+        readLive: async (customerId) => {
+          log.push(`read:${customerId}`);
+          return { marker: readOwnerMarker(metadata.get(customerId) ?? {}), landedAt: clock };
+        },
+        // Recognizable fake values a careless receipt would copy.
+        customer: async (customerId) => ({
+          id: customerId,
+          email: "ada@example.com",
+          name: "Ada Lovelace",
+          discount: null,
+          balance: "19.99",
+        }),
+        subscriptions: async (customerId) => {
+          const person = byCustomer(customerId);
+          return [
+            {
+              id: person.subscriptionId,
+              status: "active",
+              customer: customerId,
+              current_period_end: T0 + 14 * DAY,
+              latest_invoice: "in_last",
+              customer_email: "ada@example.com",
+              default_payment_method: { card: { number: "4242 4242 4242 4242" } },
+              items: {
+                data: [
+                  {
+                    quantity: 3,
+                    price: {
+                      id: "price_m",
+                      unit_amount: 1999,
+                      recurring: { interval: person.interval },
+                    },
+                  },
+                ],
+              },
+            },
+          ];
+        },
+        lastEventAt: async (customerId) => events.get(customerId) ?? T0 - DAY,
+        invoiceStatus: async () => "paid",
+        defaultPortalPrices: async () => new Set(["price_m"]),
+        billing: {
+          invoices: emptyList,
+          invoiceItems: emptyList,
+          subscriptionSchedules: emptyList,
+          charges: emptyList,
+          disputes: emptyList,
+          refunds: emptyList,
+        },
+      },
+      rails: async (ids) =>
+        new Map(
+          people
+            .filter((person) => ids.includes(person.subscriptionId))
+            .map((person) => [
+              person.subscriptionId,
+              {
+                sourceId: setup.railsSourceFor?.(person) ?? person.sourceId,
+                stripeSubscriptionId: person.subscriptionId,
+                railsEnabled: true,
+                holders: person.holders,
+                ownerHolders: person.ownerHolders,
+              },
+            ]),
+        ),
+    },
+    writeMarker: async (effect) => {
+      writes.push(`${effect.customerId}:${effect.generation}`);
+      metadata.set(effect.customerId, { ...metadata.get(effect.customerId), ...effect.metadata });
+      events.set(effect.customerId, clock);
+      return {
+        status: "ok",
+        marker: readOwnerMarker(metadata.get(effect.customerId) ?? {}),
+        landedAt: clock,
+      };
+    },
+    store: {
+      previewHandover: async (input): Promise<StorePreview> => {
+        const person = byCustomer(input.stripeCustomerId);
+        if (adopted.has(person.customerId))
+          return { status: "already-adopted", subscriptionId: "handover_sub_x" };
+        return {
+          status: "would-adopt",
+          railsSourceId: setup.previewSourceFor?.(person) ?? person.sourceId,
+          organizationId: `org_${person.sourceId}`,
+          grantsWritten: person.holders,
+          grantsClosed: person.holders + 1,
+          membershipsCleared: person.holders,
+        };
+      },
+      adoptHandedOver: async (input) => {
+        const person = people.find((entry) => entry.subscriptionId === input.stripeSubscriptionId);
+        if (!person) throw new Error("unknown subscription");
+        const ownership = await input.readOwnership();
+        if (ownership.owner !== "cb") return { status: "not-owner" };
+        const scripted = setup.adopt?.(person);
+        if (scripted) return scripted;
+        adopted.add(person.customerId);
+        return { status: "adopted", subscriptionId: "handover_sub_x" };
+      },
+    },
+    readBack: async () => [],
+    runStore: (customerId) => fileRunStore(out, customerId),
+    alert: (code, detail) => {
+      alerts.push(`alert=${code} ${JSON.stringify(detail)}`);
+    },
+    print: (line) => {
+      printed.push(line);
+    },
+  };
+  const args = (overrides: Partial<RunnerArgs> = {}): RunnerArgs => ({
+    ask: { kind: "canary", index: 0 },
+    listOnly: false,
+    batchId: "batch-1",
+    out,
+    state: out,
+    accessDeltaReceipt: "/receipts/delta.json",
+    alertDrainProven: "/receipts/drain.json",
+    accessReadSide: "cb",
+    ...overrides,
+  });
+  /** Every file the run left in its folder. */
+  const files = async () => {
+    const names = await readdir(out);
+    return Promise.all(
+      names.map(async (name) => ({ name, text: await readFile(path.join(out, name), "utf8") })),
+    );
+  };
+  return { deps, args, out, log, printed, alerts, writes, files, clock: () => clock };
+}
+
+/** Nothing the run printed, alerted or wrote holds a value. */
+async function assertValueFree(w: Awaited<ReturnType<typeof world>>) {
+  const texts = [
+    ...w.printed.map((text) => ({ where: "printed", text })),
+    ...w.alerts.map((text) => ({ where: "alert", text })),
+    ...(await w.files()).map(({ name, text }) => ({ where: name, text })),
+  ];
+  assert.ok(texts.length > 0);
+  for (const { where, text } of texts) assert.deepEqual(valueShapes(text), [], `${where}: ${text}`);
+}
+
+// ---------------------------------------------------------------------------
+
+await test("args: exactly one ask, a batch id, an --out folder and the access read side", () => {
+  const ok = parseRunnerArgs([
+    "--canary",
+    "0",
+    "--batch",
+    "b-1",
+    "--out",
+    "/o",
+    "--access-read-side",
+    "cb",
+  ]);
+  assert.ok(!("error" in ok));
+  assert.deepEqual(ok.ask, { kind: "canary", index: 0 });
+  assert.equal(ok.state, "/o/state");
+  for (const bad of [
+    ["--batch", "b", "--out", "/o", "--access-read-side", "cb"],
+    ["--canary", "0", "--next", "--batch", "b", "--out", "/o", "--access-read-side", "cb"],
+    ["--canary", "2", "--batch", "b", "--out", "/o", "--access-read-side", "cb"],
+    ["--next", "--batch", "b c", "--out", "/o", "--access-read-side", "cb"],
+    ["--next", "--batch", "b", "--access-read-side", "cb"],
+    ["--next", "--batch", "b", "--out", "/o"],
+    ["--next", "--batch", "b", "--out", "/o", "--access-read-side", "cb", "--force"],
+  ])
+    assert.ok("error" in parseRunnerArgs(bad), bad.join(" "));
+});
+
+await test("run: canary 0 moves the first customer by rule, then writes a value-free receipt", async () => {
+  const w = await world();
+  assert.equal(await w.deps.preconditions(w.args()).then(() => "ok"), "ok");
+  w.log.length = 0;
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  // Preconditions, then the sweep, before any customer is read.
+  assert.deepEqual(w.log.slice(0, 2), ["preconditions", "sweep"]);
+  // Monthly first: ALPHA, though BETA's subscription id is lower.
+  assert.ok(w.printed.includes("picked customer=cus_alpha subscription=sub_B"));
+  assert.deepEqual(w.writes, ["cus_alpha:1"], "one marker write, for the picked customer only");
+  const [receipt] = await loadReceipts(w.out);
+  assert.ok(receipt && receipt.kind === "run");
+  assert.equal(receipt.role, "canary-0");
+  assert.deepEqual(receipt.outcome, { kind: "adopted", subscriptionId: "handover_sub_x" });
+  assert.deepEqual(receipt.adoption, { grantsWritten: 1, grantsClosed: 2, membershipsCleared: 1 });
+  assert.deepEqual(receipt.readBack, { ok: true, mismatches: [] });
+  assert.equal(receipt.organizationId, "org_9001");
+  assert.equal(receipt.railsSourceId, "9001");
+  assert.deepEqual(receipt.before, null);
+  assert.deepEqual(receipt.after, { state: "cb_owned", generation: 1 });
+  assert.ok(
+    receipt.adoptedAt !== null && receipt.flipAt !== null && receipt.adoptedAt >= receipt.flipAt,
+  );
+  assert.equal(
+    (await w.files()).some(({ name }) => name.startsWith("desk-case-")),
+    false,
+  );
+  await assertValueFree(w);
+});
+
+await test("run: --list prints the ordered list and writes nothing, not even preconditions", async () => {
+  const w = await world();
+  assert.equal(await runRunner(w.args({ listOnly: true }), w.deps), EXIT.moved);
+  assert.deepEqual(w.writes, []);
+  assert.equal(w.log.includes("preconditions"), false);
+  assert.deepEqual(await w.files(), []);
+  assert.deepEqual(w.printed.slice(0, 3), [
+    "eligible 2",
+    "  1. customer=cus_alpha subscription=sub_B",
+    "  2. customer=cus_beta subscription=sub_A",
+  ]);
+});
+
+await test("run: refusals stop before any customer is read, each naming why", async () => {
+  const refused = await world({ preconditions: "refused" });
+  assert.equal(await runRunner(refused.args(), refused.deps), EXIT.refused);
+  assert.ok(refused.printed.includes("refused alert-drain-unproven"));
+  const writesOff = await world({ writes: { membership: true, team: false } });
+  assert.equal(await runRunner(writesOff.args(), writesOff.deps), EXIT.refused);
+  assert.ok(
+    writesOff.alerts.includes('alert=handover-runner-refused {"reasons":"team-writes-off"}'),
+  );
+  const sweepFailed = await world({ sweepFails: true });
+  assert.equal(await runRunner(sweepFailed.args(), sweepFailed.deps), EXIT.refused);
+  assert.ok(
+    sweepFailed.alerts.includes(
+      'alert=handover-runner-refused {"reasons":"over-capacity-sweep-failed"}',
+    ),
+  );
+  const early = await world();
+  assert.equal(
+    await runRunner(early.args({ ask: { kind: "canary", index: 1 } }), early.deps),
+    EXIT.refused,
+  );
+  assert.ok(
+    early.alerts.includes('alert=handover-runner-refused {"reasons":"canary-0-adoption-missing"}'),
+  );
+  const all = [refused, writesOff, sweepFailed, early];
+  for (const w of all) {
+    assert.deepEqual(w.writes, []);
+    assert.equal(
+      w.log.some((line) => line.startsWith("read:")),
+      w === early,
+      "only a gate refusal reads customers (to rank them)",
+    );
+  }
+  await Promise.all(all.map(assertValueFree));
+});
+
+await test("run: a hold after the marker hands back, and opens a desk case with the replay window", async () => {
+  const w = await world({
+    people: [ALPHA],
+    adopt: () => ({ status: "held", holds: ["roster_unmapped"] }),
+  });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.notMoved);
+  const [receipt] = await loadReceipts(w.out);
+  assert.ok(receipt && receipt.kind === "run" && receipt.outcome.kind === "handed-back");
+  const deskFile = (await w.files()).find(({ name }) => name.startsWith("desk-case-"));
+  assert.ok(deskFile);
+  const deskCase: unknown = JSON.parse(deskFile.text);
+  assert.ok(typeof deskCase === "object" && deskCase !== null);
+  assert.deepEqual(Reflect.get(deskCase, "reasons"), ["roster_unmapped"]);
+  assert.deepEqual(Reflect.get(deskCase, "replay"), {
+    receipt: "no-local-subscription",
+    stripeSubscriptionId: "sub_B",
+    from: receipt.outcome.window.from,
+    to: receipt.outcome.window.to,
+  });
+  assert.ok(w.alerts.some((line) => line.startsWith("alert=handover-adoption-held")));
+  assert.deepEqual(w.writes, ["cus_alpha:1", "cus_alpha:2"], "the handover, then the handback");
+  await assertValueFree(w);
+});
+
+await test("run: a Rails row that isn't the map's source is ineligible, never moved", async () => {
+  const w = await world({ people: [ALPHA], railsSourceFor: () => "7777" });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.refused, w.printed.join("\n"));
+  assert.ok(
+    w.printed.includes("  customer=cus_alpha reason=rails-source-mismatch"),
+    w.printed.join("\n"),
+  );
+  assert.deepEqual(w.writes, []);
+});
+
+await test("run: canary 0 runs once; a second ask refuses until its planned handback is in", async () => {
+  const w = await world();
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  assert.equal(await runRunner(w.args({ batchId: "batch-2" }), w.deps), EXIT.refused);
+  assert.ok(
+    w.alerts.includes('alert=handover-runner-refused {"reasons":"canary-0-handback-missing"}'),
+  );
+  assert.deepEqual(w.writes, ["cus_alpha:1"]);
+});
+
+await test("run: a store map naming another Rails source than the candidate list holds the customer", async () => {
+  const w = await world({ people: [ALPHA], previewSourceFor: () => "8888" });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.refused);
+  assert.ok(
+    w.printed.some(
+      (line) =>
+        line.startsWith("  customer=cus_alpha reasons=") && line.includes("rails-source-mismatch"),
+    ),
+    w.printed.join("\n"),
+  );
+  assert.deepEqual(w.writes, []);
+});

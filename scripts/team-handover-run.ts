@@ -1,0 +1,137 @@
+// Team seats S5 runner entry: `pnpm team:handover -- --canary 0 ...`
+// (s5-runner-scoping.svx). Wires the real Stripe, Rails, database and alert
+// path into `team-handover-runner.ts`. The only importer of the handover store
+// (scripts/subscription-boundaries.ts pins that).
+//
+// Environment, leased by the operator (never printed):
+//   HANDOVER_STRIPE_KEY        restricted key: the reads in team-handover-stripe.ts
+//                              plus customer write (metadata only is sent)
+//   HANDOVER_RAILS_READER_URL  Rails read-only Postgres URL (the export's reader)
+//   HANDOVER_RAILS_CA          its CA certificate path
+//   DATABASE_URL, EGGHEAD_RUNTIME and the membership writer's settings, as for
+//   the web app's handover writer.
+import { mkdir, readFile } from "node:fs/promises";
+import { setTimeout as sleep } from "node:timers/promises";
+import { sql } from "drizzle-orm";
+import { z } from "zod";
+import { hostSha256 } from "../apps/web/src/access/rails-access-delta-plan";
+import { getEggheadDatabase } from "../apps/web/src/db/adapter";
+import { assertDatabaseUrlForRuntime } from "../apps/web/src/db/local-docker";
+import { reportSubscriptionAlert } from "../apps/web/src/subscriptions/alerts";
+import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
+import { readBackHandover } from "../apps/web/src/subscriptions/handover-readback";
+import { getHandoverStore } from "../apps/web/src/subscriptions/handover-store";
+import { sweepOverCapacity } from "../apps/web/src/subscriptions/over-capacity-sweep";
+import { strictPaidThroughRule } from "../apps/web/src/subscriptions/ownership/access-rule";
+import { suggestedOwnershipPolicy } from "../apps/web/src/subscriptions/ownership/machine";
+import { PRO_PRODUCT } from "../apps/web/src/subscriptions/public-offer";
+import {
+  membershipWritesAllowed,
+  teamWritesAllowed,
+} from "../apps/web/src/subscriptions/write-policy";
+import type { Candidate } from "./team-handover-facts";
+import { fileRunStore } from "./team-handover-loop";
+import { checkRunnerPreconditions } from "./team-handover-preconditions";
+import { readRailsFacts } from "./team-handover-rails";
+import { EXIT, parseRunnerArgs, runRunner } from "./team-handover-runner";
+import { createRunnerStripe } from "./team-handover-stripe";
+
+const mapRows = z.tuple([
+  z.array(
+    z.object({
+      stripeSubscriptionId: z.string().regex(/^sub_[A-Za-z0-9_]+$/),
+      sourceId: z.string().regex(/^[1-9]\d*$/),
+    }),
+  ),
+  z.unknown(),
+]);
+const customerOf = z.object({
+  customer: z.union([z.string(), z.object({ id: z.string() }).passthrough()]),
+});
+
+/** CourseBuilder's clock, epoch seconds. */
+const now = () => Math.floor(Date.now() / 1000);
+
+function required(name: string) {
+  const value = process.env[name];
+  if (!value) throw new Error(`Set ${name}`);
+  return value;
+}
+
+async function main() {
+  const args = parseRunnerArgs(process.argv.slice(2));
+  if ("error" in args) {
+    console.error(args.error);
+    return EXIT.usage;
+  }
+  const stripe = createRunnerStripe(required("HANDOVER_STRIPE_KEY"));
+  const railsUrl = required("HANDOVER_RAILS_READER_URL");
+  const railsCa = required("HANDOVER_RAILS_CA");
+  const safety = assertDatabaseUrlForRuntime();
+  const db = getEggheadDatabase();
+  if (!args.listOnly) await mkdir(args.state, { recursive: true, mode: 0o700 });
+  return runRunner(args, {
+    now,
+    sleepUntil: async (at) => {
+      const wait = at * 1000 - Date.now();
+      if (wait > 0) await sleep(wait);
+    },
+    policy: (accessReadSide) =>
+      suggestedOwnershipPolicy({
+        cbAccessRule: strictPaidThroughRule,
+        accessReadSide,
+        cbMembershipWritesAllowed: membershipWritesAllowed(),
+      }),
+    writesAllowed: () => ({ membership: membershipWritesAllowed(), team: teamWritesAllowed() }),
+    preconditions: (parsed) =>
+      checkRunnerPreconditions({
+        accessDeltaReceipt: parsed.accessDeltaReceipt,
+        alertDrainProven: parsed.alertDrainProven,
+        now: Date.now(),
+        target: { hostSha256: hostSha256(safety.host), database: safety.database },
+        read: (file) => readFile(file, "utf8"),
+      }),
+    sweep: () => sweepOverCapacity(db),
+    candidates: async () => {
+      // Every reviewed map row is a Rails account (team) subscription.
+      const [rows] = mapRows.parse(
+        await db.execute(
+          sql`SELECT stripeSubscriptionId, sourceId FROM GrantSubscriptionMap ORDER BY stripeSubscriptionId`,
+        ),
+      );
+      // One at a time: hundreds of teams, and Stripe's rate limit is shared.
+      const found = await mapInOrder(rows, async (row): Promise<Candidate | null> => {
+        try {
+          const parsed = customerOf.parse(await stripe.subscription(row.stripeSubscriptionId));
+          const customerId =
+            typeof parsed.customer === "string" ? parsed.customer : parsed.customer.id;
+          if (!/^cus_[A-Za-z0-9_]+$/.test(customerId)) return null;
+          return {
+            customerId,
+            stripeSubscriptionId: row.stripeSubscriptionId,
+            railsSourceId: row.sourceId,
+            productId: PRO_PRODUCT,
+          };
+        } catch {
+          return null;
+        }
+      });
+      const candidates = found.filter((entry): entry is Candidate => entry !== null);
+      return { candidates, unreadable: found.length - candidates.length };
+    },
+    facts: {
+      stripe,
+      rails: (stripeSubscriptionIds) =>
+        readRailsFacts({ url: railsUrl, certificate: railsCa, stripeSubscriptionIds }),
+      now,
+    },
+    writeMarker: (effect) => stripe.writeMarker(effect),
+    store: getHandoverStore(),
+    readBack: (stripeSubscriptionId) => readBackHandover(stripeSubscriptionId),
+    runStore: (customerId) => fileRunStore(args.state, customerId),
+    alert: reportSubscriptionAlert,
+    print: (line) => console.log(line),
+  });
+}
+
+process.exitCode = await main();
