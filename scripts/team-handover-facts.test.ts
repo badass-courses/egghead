@@ -724,6 +724,22 @@ await test("stripe: a charge link that won't resolve is unreadable, never quiet 
     createRunnerStripe("sk_test_x", strange.request).lastEventAt(CUSTOMER, NOW - 3600),
     { message: "Stripe read failed: event-link-unreadable" },
   );
+  // A charge that doesn't say whose it is fails closed (chunk 3 r2 item 11).
+  const unsaid = fakeFetch((url) =>
+    url.pathname === "/v1/events" ? events("ch_1") : json({ id: "ch_1", amount: 100 }),
+  );
+  await assert.rejects(
+    createRunnerStripe("sk_test_x", unsaid.request).lastEventAt(CUSTOMER, NOW - 3600),
+    { message: "Stripe read failed: event-link-shape" },
+  );
+  // An explicit null is a guest charge: no customer's, so not ours.
+  const guest = fakeFetch((url) =>
+    url.pathname === "/v1/events" ? events("ch_1") : json({ id: "ch_1", customer: null }),
+  );
+  assert.equal(
+    await createRunnerStripe("sk_test_x", guest.request).lastEventAt(CUSTOMER, NOW - 3600),
+    null,
+  );
 });
 
 await test("stripe: a paid invoice's lines past its first page are read to the end, within the bound (4c r1 B1)", async () => {

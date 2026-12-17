@@ -106,6 +106,8 @@ async function world(
     release?: (person: Person) => StoreRelease | null;
     /** The release read-back (default all true). */
     releaseFacts?: ReleaseFacts;
+    /** Map rows for a customer's subscriptions, by count call (default: one per person named). */
+    mapRows?: (call: number, ids: readonly string[], clock: number) => number | "throws";
   } = {},
 ) {
   const people = setup.people ?? [ALPHA, BETA];
@@ -123,6 +125,11 @@ async function world(
     return person;
   };
   const adopted = new Set<string>();
+  let mapRowCalls = 0;
+  const releaseExpected: {
+    stripeSubscriptionId: string;
+    expected: { grantIds: readonly string[]; membershipIds: readonly string[] } | null;
+  }[] = [];
   /** Chunk 4c's reads: paid invoices Stripe has, and the row's period end. */
   const renewal: {
     invoices: unknown[];
@@ -318,12 +325,26 @@ async function world(
         return renewal.rowPeriodEnd;
       },
     },
-    readBackRelease: async () =>
-      setup.releaseFacts ?? {
-        rowReleased: true,
-        importedGrantsReopened: true,
-        memberFlagsRestored: true,
-      },
+    restorationSet: async (stripeSubscriptionId) => {
+      log.push(`restore:${stripeSubscriptionId}`);
+      return { grantIds: [`grant_${stripeSubscriptionId}`], membershipIds: [] };
+    },
+    mapRowsFor: async (ids) => {
+      const call = mapRowCalls++;
+      const scripted = setup.mapRows?.(call, ids, clock);
+      if (scripted === "throws") throw new Error("db down");
+      return scripted ?? people.filter((person) => ids.includes(person.subscriptionId)).length;
+    },
+    readBackRelease: async (stripeSubscriptionId, expected) => {
+      releaseExpected.push({ stripeSubscriptionId, expected });
+      return (
+        setup.releaseFacts ?? {
+          rowReleased: true,
+          importedGrantsReopened: true,
+          memberFlagsRestored: true,
+        }
+      );
+    },
     runStore: (customerId) => fileRunStore(out, customerId),
     lock: (customerId) => acquireRunLock(out, customerId),
     runnerLock: () => acquireRunnerLock(out),
@@ -353,7 +374,19 @@ async function world(
       names.map(async (name) => ({ name, text: await readFile(path.join(out, name), "utf8") })),
     );
   };
-  return { deps, args, out, log, printed, alerts, writes, files, renewal, clock: () => clock };
+  return {
+    deps,
+    args,
+    out,
+    log,
+    printed,
+    alerts,
+    writes,
+    files,
+    renewal,
+    releaseExpected,
+    clock: () => clock,
+  };
 }
 
 /** Nothing the run printed, alerted or wrote holds a value. */
@@ -1780,4 +1813,66 @@ await test("receipts: a desk clear counts for its batch only as it finished: gen
   assert.equal(clearedByDesk([clear], { ...done, outcome: "needs-operator" }), false);
   assert.equal(clearedByDesk([clear], { ...done, batchId: "batch-2" }), false);
   assert.equal(clearedByDesk([clear], { ...done, customerId: "cus_beta" }), false);
+});
+
+await test("run: a second map row after the request stops the send at L1 (r2 item 10)", async () => {
+  // A row naming ALPHA's customer appears once the handover is requested and waiting.
+  const w = await world({
+    people: [ALPHA],
+    mapRows: (_call, _ids, clock) => (clock > T0 ? 2 : 1),
+  });
+  const code = await runRunner(w.args(), w.deps);
+  assert.notEqual(code, EXIT.moved);
+  // Generation 1, the handover, never went out; 2 is the fence that cancels it.
+  assert.deepEqual(w.writes, ["cus_alpha:2"], "the handover was never sent");
+  assert.ok(
+    w.printed.some((line) => line.includes("not-one-map-row")) ||
+      w.alerts.some((line) => line.includes("not-one-map-row")),
+    [...w.printed, ...w.alerts].join("\n"),
+  );
+  await assertValueFree(w);
+});
+
+await test("run: an unreadable map count makes a customer unreadable, never eligible (r2 item 10)", async () => {
+  const w = await world({ people: [ALPHA], mapRows: () => "throws" });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.refused);
+  assert.deepEqual(w.writes, []);
+  assert.ok(
+    [...w.printed, ...w.alerts].some((line) => line.includes("map-rows-unreadable")),
+    [...w.printed, ...w.alerts].join("\n"),
+  );
+});
+
+await test("run: --handback of a customer with two map rows still goes back, alerted (r2 item 10)", async () => {
+  let rows = 1;
+  const w = await world({ people: [ALPHA], mapRows: () => rows });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  rows = 2;
+  const ask = w.args({ ask: handback(), batchId: "batch-2" });
+  assert.equal(await runRunner(ask, w.deps), EXIT.moved);
+  assert.deepEqual(w.writes, ["cus_alpha:1", "cus_alpha:2"]);
+  assert.ok(
+    w.alerts.includes(
+      'alert=handover-handback-not-one-map-row {"customerId":"cus_alpha","rows":2}',
+    ),
+    w.alerts.join("\n"),
+  );
+  assert.ok(w.printed.includes("handback map rows customer=cus_alpha rows=2"));
+  await assertValueFree(w);
+});
+
+await test("run: the release read-back checks against the set read before the release (r2 item 13)", async () => {
+  const w = await world({ people: [ALPHA] });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  w.log.length = 0;
+  assert.equal(
+    await runRunner(w.args({ ask: handback(), batchId: "batch-2" }), w.deps),
+    EXIT.moved,
+  );
+  const restoreAt = w.log.indexOf("restore:sub_B");
+  const releaseAt = w.log.findIndex((line) => line.startsWith("release:cus_alpha"));
+  assert.ok(restoreAt >= 0 && restoreAt < releaseAt, w.log.join("\n"));
+  assert.deepEqual(w.releaseExpected, [
+    { stripeSubscriptionId: "sub_B", expected: { grantIds: ["grant_sub_B"], membershipIds: [] } },
+  ]);
 });

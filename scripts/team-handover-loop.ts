@@ -74,6 +74,8 @@ const HANDBACK_SETTLE_TRIES = 3;
 const HANDBACK_FACTS_TRIES = 3;
 /** Sleeps that wake early are retried this many times before the run stops. */
 const EARLY_WAKE_TRIES = 5;
+/** Live reads, each after waiting out Stripe's lag, before Stripe's time reaches a flip. */
+const STRIPE_FLIP_TRIES = 5;
 export const RUN_RECORD_FORMAT = "egghead-handover-run/v1";
 /** The Stripe client's timeout for every request, a live read or a marker write. */
 export const STRIPE_REQUEST_TIMEOUT_SECONDS = 10;
@@ -731,6 +733,22 @@ async function gatherOrMissing<A>(ctx: Ctx<A>): Promise<Gathered<A>> {
 }
 
 /** Sleep until `at`, again if the timer woke early. False when it never got there. */
+/**
+ * Wait, bounded, until a live read's own Stripe time is at or past `at` (chunk 3
+ * r2 item 9): ownership is decided in Stripe's time, never only ours, so a
+ * runner clock running ahead can't decide a flip early. Null once it is; else
+ * why not, for the desk.
+ */
+async function stripePast<A>(ctx: Ctx<A>, at: number, tries = 0): Promise<string | null> {
+  const live = await readLiveOrNull(ctx);
+  if (live !== null && live.landedAt >= at) return null;
+  if (tries >= STRIPE_FLIP_TRIES)
+    return live === null ? "stripe-time-unreadable" : "stripe-time-before-flip";
+  const behind = live === null ? WRITE_BACKOFF_SECONDS : Math.max(1, at - live.landedAt);
+  await ctx.ports.sleepUntil(ctx.ports.now() + behind);
+  return stripePast(ctx, at, tries + 1);
+}
+
 async function sleepPast<A>(ctx: Ctx<A>, at: number, tries = 0): Promise<boolean> {
   await ctx.ports.sleepUntil(at);
   if (ctx.ports.now() >= at) return true;
@@ -1175,6 +1193,8 @@ async function adoptAtFlip<A>(ctx: Ctx<A>, run: RunRecord, resumed: boolean): Pr
   await ctx.ports.save(adopting);
   // Adopting before flipAt would read Rails as the owner and hand back for nothing.
   if (!(await sleepPast(ctx, flipAt))) return needsOperator(ctx, adopting, "clock-before-flip");
+  const early = await stripePast(ctx, flipAt);
+  if (early !== null) return needsOperator(ctx, adopting, early);
   const facts = await gatherOrMissing(ctx);
   if (!facts.ok) {
     if (!resumed) return held(ctx, adopting, [facts.missing]);
@@ -1219,7 +1239,8 @@ function liveOwnership<A>(ctx: Ctx<A>, customerId: string) {
   return async () => {
     const live = await readLiveOrNull(ctx);
     if (live === null) throw new OwnershipUnreadable("marker-unreadable");
-    return { owner: ownerAt(live.marker.timeline, ctx.ports.now()), stripeCustomerId: customerId };
+    // Stripe's time for this read decides, never ours (chunk 3 r2 item 9).
+    return { owner: ownerAt(live.marker.timeline, live.landedAt), stripeCustomerId: customerId };
   };
 }
 
@@ -1345,6 +1366,8 @@ async function releaseAtFlip<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
   await ctx.ports.save(releasing);
   // Releasing before flipAt would read CourseBuilder as the owner: `not-owner`.
   if (!(await sleepPast(ctx, flipAt))) return needsOperator(ctx, releasing, "clock-before-flip");
+  const early = await stripePast(ctx, flipAt);
+  if (early !== null) return needsOperator(ctx, releasing, early);
   let released: ReleaseOutcome;
   try {
     released = await ctx.ports.release(liveOwnership(ctx, run.customerId));

@@ -20,9 +20,11 @@ import { assertDatabaseUrlForRuntime } from "../apps/web/src/db/local-docker";
 import { reportSubscriptionAlert } from "../apps/web/src/subscriptions/alerts";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import {
+  countMapRows,
   readAdoptedPeriodEnd,
   readBackHandover,
   readBackRelease,
+  readRestorationSet,
 } from "../apps/web/src/subscriptions/handover-readback";
 import { getHandoverStore } from "../apps/web/src/subscriptions/handover-store";
 import { sweepOverCapacity } from "../apps/web/src/subscriptions/over-capacity-sweep";
@@ -133,7 +135,10 @@ async function main() {
     writeMarker: (effect) => stripe.writeMarker(effect),
     store: getHandoverStore(),
     readBack: (stripeSubscriptionId) => readBackHandover(stripeSubscriptionId),
-    readBackRelease: (stripeSubscriptionId) => readBackRelease(stripeSubscriptionId),
+    readBackRelease: (stripeSubscriptionId, expected) =>
+      readBackRelease(stripeSubscriptionId, expected),
+    restorationSet: (stripeSubscriptionId) => readRestorationSet(stripeSubscriptionId),
+    mapRowsFor: (stripeSubscriptionIds) => countMapRows(stripeSubscriptionIds),
     renewal: {
       paidInvoicesSince: (stripeSubscriptionId, since) =>
         stripe.paidInvoicesSince(stripeSubscriptionId, since),

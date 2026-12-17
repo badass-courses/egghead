@@ -152,7 +152,16 @@ const linkOf = (object: { charge?: unknown; payment_intent?: unknown }) => {
   }
   return null;
 };
-const linkedSchema = z.object({ customer: z.unknown().optional() }).passthrough();
+/**
+ * A linked charge or payment intent must say whose it is (chunk 3 r2 item 11): a
+ * customer id or object, or an explicit null for a guest charge, which is no
+ * customer's. A missing field is a shape error, never "not ours".
+ */
+const linkedSchema = z
+  .object({
+    customer: z.union([z.string(), z.object({ id: z.string() }).passthrough(), z.null()]),
+  })
+  .passthrough();
 
 export type RunnerStripe = ReturnType<typeof createRunnerStripe>;
 

@@ -1703,3 +1703,65 @@ await test("S5 loop chunk 3 r2: a batch resumes only as the role and read side i
   assert.deepEqual(await again("canary-0", "cb"), ADOPTED);
   assert.ok(!movedNothing(ADOPTED));
 });
+
+await test("S5 loop chunk 3 r2: a runner clock ahead of Stripe adopts and releases only once Stripe passes the flip", async () => {
+  // Stripe runs 40 s behind us: at our flipAt, Stripe hasn't reached it.
+  const s = scenario({ stripeSkew: -40 });
+  const at: { adopt: number[]; release: number[] } = { adopt: [], release: [] };
+  const ports: RunnerPorts<Adoption> = {
+    ...s.ports,
+    adopt: async (adoption, readOwnership) => {
+      at.adopt.push(s.clock());
+      return s.ports.adopt(adoption, readOwnership);
+    },
+    release: async (readOwnership) => {
+      at.release.push(s.clock());
+      return s.ports.release(readOwnership);
+    },
+  };
+  const input = {
+    customerId: CUSTOMER,
+    subscriptionId: SUBSCRIPTION,
+    role: "canary-0",
+    accessReadSide: "cb",
+    policy,
+  } as const;
+  assert.deepEqual(await runHandover(ports, { ...input, batchId: "batch-1" }), ADOPTED);
+  const flipped = s.marker().timeline.at(-1);
+  assert.ok(flipped?.owner === "cb");
+  assert.ok((at.adopt[0] ?? 0) - 40 >= flipped.since, "Stripe's time had passed the flip");
+  const back = await runPlannedHandback(ports, { ...input, batchId: "batch-2" });
+  assert.equal(back.kind, "released", JSON.stringify(back));
+  const returned = s.marker().timeline.at(-1);
+  assert.ok(returned?.owner === "rails");
+  assert.ok((at.release[0] ?? 0) - 40 >= returned.since, "Stripe's time had passed the flip");
+});
+
+await test("S5 loop chunk 3 r2: Stripe's time stuck before the flip stops for the desk, never adopts or releases", async () => {
+  const s = scenario();
+  assert.deepEqual(await s.run(), ADOPTED);
+  let stuck: number | null = null;
+  const ports: RunnerPorts<Adoption> = {
+    ...s.ports,
+    readLive: async () => {
+      const live = await s.ports.readLive();
+      return stuck === null ? live : { ...live, landedAt: stuck };
+    },
+    release: async (readOwnership) => {
+      stuck = null;
+      return s.ports.release(readOwnership);
+    },
+  };
+  // From the handback's send on, Stripe's clock reads the time before its flip.
+  stuck = s.clock();
+  const outcome = await runPlannedHandback(ports, {
+    customerId: CUSTOMER,
+    subscriptionId: SUBSCRIPTION,
+    batchId: "batch-2",
+    role: "canary-0",
+    accessReadSide: "cb",
+    policy,
+  });
+  assert.equal(kind(outcome), "needs-operator:stripe-time-before-flip");
+  assert.equal(s.releases(), 0, "nothing released");
+});

@@ -16,7 +16,7 @@
 // `readBackRelease` is the same for a planned handback's release (chunk 4): the
 // record decodes as `released`, every imported grant adoption closed is live
 // again, and every member flag adoption cleared is set again. Booleans only.
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getEggheadDatabase } from "../db/adapter";
 import {
@@ -215,6 +215,61 @@ export function readAdoptedPeriodEnd(
   });
 }
 
+const countRow = z.tuple([
+  z.tuple([z.object({ n: z.coerce.number().int().nonnegative() }).passthrough()]),
+  z.unknown(),
+]);
+
+/**
+ * How many reviewed map rows name any of these Stripe subscriptions (chunk 3 r2
+ * item 10): a customer's whole list, read from its side, so a row whose Stripe
+ * read failed elsewhere still counts.
+ */
+export async function countMapRows(
+  stripeSubscriptionIds: readonly string[],
+  ports: Pick<ReadBackPorts, "db"> = defaultPorts(),
+): Promise<number> {
+  if (stripeSubscriptionIds.length === 0) return 0;
+  return readOnly(ports.db, async (db) => {
+    const ids = sql.join(
+      stripeSubscriptionIds.map((id) => sql`${id}`),
+      sql`, `,
+    );
+    const result = await db.execute(
+      sql`SELECT COUNT(*) AS n FROM GrantSubscriptionMap WHERE stripeSubscriptionId IN (${ids})`,
+    );
+    return countRow.parse(result)[0][0].n;
+  });
+}
+
+/** What a release must restore, read before it (chunk 3 r2 item 13). */
+export type RestorationSet = {
+  readonly grantIds: readonly string[];
+  readonly membershipIds: readonly string[];
+};
+
+/**
+ * The adopted record's restoration lists, read before the release so the
+ * read-back checks the release against them, not against what the release
+ * left. Null unless the row is adopted.
+ */
+export function readRestorationSet(
+  stripeSubscriptionId: string,
+  ports: Pick<ReadBackPorts, "db"> = defaultPorts(),
+): Promise<RestorationSet | null> {
+  return readOnly(ports.db, async (db) => {
+    const row = await handoverRow(db, stripeSubscriptionId);
+    if (!row) return null;
+    const fields = z.record(z.string(), z.unknown()).safeParse(row.fields ?? {});
+    const record = handoverRecordSchema.safeParse(fields.success ? fields.data["handover"] : null);
+    if (!record.success || record.data.state !== "adopted") return null;
+    return {
+      grantIds: record.data.closedGrants.map((grant) => grant.id),
+      membershipIds: record.data.clearedMemberships.map((membership) => membership.id),
+    };
+  });
+}
+
 /** What a release read-back shows. A planned handback proves nothing unless all are true. */
 export type ReleaseReadBack = {
   readonly rowReleased: boolean;
@@ -223,54 +278,62 @@ export type ReleaseReadBack = {
 };
 
 /**
- * Read a planned handback's release back, separately from the release. Booleans
- * only. A row that is missing, or whose record doesn't decode, proves nothing.
+ * Read a planned handback's release back, separately from the release, against
+ * the restoration set read before it (chunk 3 r2 item 13). Booleans only. A row
+ * that is missing, a record that doesn't decode, or no set from before the
+ * release, proves nothing; so does a record whose lists differ from the set.
  */
 export async function readBackRelease(
   stripeSubscriptionId: string,
+  expected: RestorationSet | null,
   ports: Pick<ReadBackPorts, "db"> = defaultPorts(),
 ): Promise<ReleaseReadBack> {
-  return readOnly(ports.db, (db) => readRelease(db, stripeSubscriptionId));
+  return readOnly(ports.db, (db) => readRelease(db, stripeSubscriptionId, expected));
 }
 
-async function readRelease(db: Reader, stripeSubscriptionId: string): Promise<ReleaseReadBack> {
+async function readRelease(
+  db: Reader,
+  stripeSubscriptionId: string,
+  expected: RestorationSet | null,
+): Promise<ReleaseReadBack> {
   const nothing = { rowReleased: false, importedGrantsReopened: false, memberFlagsRestored: false };
   const row = await handoverRow(db, stripeSubscriptionId);
   if (!row) return nothing;
   const fields = z.record(z.string(), z.unknown()).safeParse(row.fields ?? {});
   const record = handoverRecordSchema.safeParse(fields.success ? fields.data["handover"] : null);
   if (!record.success) return nothing;
-  const { closedGrants, clearedMemberships } = record.data;
+  const rowReleased = record.data.state === "released";
+  if (expected === null) return { ...nothing, rowReleased };
+  const { grantIds, membershipIds } = expected;
   const [grants, flags] = await Promise.all([
-    closedGrants.length
+    grantIds.length
       ? db
           .select({ id: entitlements.id, deletedAt: entitlements.deletedAt })
           .from(entitlements)
-          .where(
-            inArray(
-              entitlements.id,
-              closedGrants.map((grant) => grant.id),
-            ),
-          )
+          .where(inArray(entitlements.id, [...grantIds]))
       : Promise.resolve([]),
-    clearedMemberships.length
+    membershipIds.length
       ? db
           .select({ id: organizationMemberships.id, fields: organizationMemberships.fields })
           .from(organizationMemberships)
-          .where(
-            inArray(
-              organizationMemberships.id,
-              clearedMemberships.map((membership) => membership.id),
-            ),
-          )
+          .where(inArray(organizationMemberships.id, [...membershipIds]))
       : Promise.resolve([]),
   ]);
   return {
-    rowReleased: record.data.state === "released",
+    rowReleased,
     importedGrantsReopened:
-      grants.length === closedGrants.length && grants.every((grant) => grant.deletedAt === null),
+      sameSet(
+        record.data.closedGrants.map((grant) => grant.id),
+        grantIds,
+      ) &&
+      grants.length === grantIds.length &&
+      grants.every((grant) => grant.deletedAt === null),
     memberFlagsRestored:
-      flags.length === clearedMemberships.length &&
+      sameSet(
+        record.data.clearedMemberships.map((membership) => membership.id),
+        membershipIds,
+      ) &&
+      flags.length === membershipIds.length &&
       flags.every((membership) => {
         const parsed = flagsSchema.safeParse(membership.fields ?? {});
         return parsed.success && parsed.data.hasAccountMemberRole === true;

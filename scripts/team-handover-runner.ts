@@ -61,6 +61,7 @@ import {
   type WriteResponse,
   movedNothing,
   RootCorruptError,
+  type Gathered,
 } from "./team-handover-loop";
 import type { Preconditions } from "./team-handover-preconditions";
 import { judgeRenewal, type RenewalJudgement } from "./team-handover-renewal";
@@ -302,8 +303,15 @@ export type RunnerDeps = {
   readonly writeMarker: (effect: WriteEffect) => Promise<WriteResponse>;
   readonly store: RunnerStore;
   readonly readBack: (stripeSubscriptionId: string) => Promise<readonly string[]>;
-  /** The separate read-back after a planned handback's release. */
-  readonly readBackRelease: (stripeSubscriptionId: string) => Promise<ReleaseFacts>;
+  /** The separate read-back after a planned handback's release, against the set read before it. */
+  readonly readBackRelease: (
+    stripeSubscriptionId: string,
+    expected: RestorationSet | null,
+  ) => Promise<ReleaseFacts>;
+  /** What a release must restore, read before it (chunk 3 r2 item 13); null unless adopted. */
+  readonly restorationSet: (stripeSubscriptionId: string) => Promise<RestorationSet | null>;
+  /** Map rows naming any of these Stripe subscriptions (chunk 3 r2 item 10). */
+  readonly mapRowsFor: (stripeSubscriptionIds: readonly string[]) => Promise<number>;
   /** Chunk 4c's reads, both read-only. */
   readonly renewal: {
     /** Stripe's paid invoices for a subscription created since a time, raw. */
@@ -377,6 +385,12 @@ async function judge(
         reason: gathered.ok ? "facts-unreadable" : gathered.missing,
       },
     };
+  // Counted from the customer's side too, so an unreadable row elsewhere can't hide one (item 10).
+  const own = await deps
+    .mapRowsFor(gathered.transition.subscriptions.map((entry) => entry.subscriptionId))
+    .catch(() => null);
+  if (own === null)
+    return { unreadable: { customerId: candidate.customerId, reason: "map-rows-unreadable" } };
   const at = deps.now();
   const { holds } = await previewFor(deps, gathered.adoption);
   const { record } = createOwnershipRecord({
@@ -398,7 +412,7 @@ async function judge(
       guards,
       holds,
       membersMapped: !holds.includes("roster_unmapped"),
-      mapRows,
+      mapRows: Math.max(mapRows, own),
     },
   };
 }
@@ -592,18 +606,49 @@ function batchAlreadyRun(deps: RunnerDeps, args: RunnerArgs, before: RunRecord |
 }
 
 /** What the loop saw on its way, for the receipt. */
+/** A release's restoration set: the ids the read-back expects back. */
+export type RestorationSet = {
+  readonly grantIds: readonly string[];
+  readonly membershipIds: readonly string[];
+};
+
 type Seen = {
+  /** The restoration set read before this run's release (item 13). */
+  restore: RestorationSet | null;
+  /** The facts this run's last gather read: L1's preview checks the team's shape on them. */
+  gathered: TeamFacts | null;
   organizationId: string | null;
   counts: { grantsWritten: number; grantsClosed: number; membershipsCleared: number } | null;
   adoptedAt: number | null;
   readBack: { ok: boolean; mismatches: readonly string[] } | null;
 };
 const nothingSeen = (): Seen => ({
+  restore: null,
+  gathered: null,
   organizationId: null,
   counts: null,
   adoptedAt: null,
   readBack: null,
 });
+
+type TeamFacts = Extract<Gathered<AdoptionInput>, { ok: true }>["transition"];
+
+/**
+ * One map row and one Rails team for the customer, read now (chunk 3 r2 item
+ * 10): map rows counted from the customer's own Stripe subscriptions, so an
+ * unreadable row elsewhere can't hide one.
+ */
+async function oneTeam(deps: RunnerDeps, facts: TeamFacts | null): Promise<readonly string[]> {
+  if (facts === null) return ["facts-unreadable"];
+  const rows = await deps
+    .mapRowsFor(facts.subscriptions.map((entry) => entry.subscriptionId))
+    .catch(() => null);
+  const railsTeams = facts.subscriptions.filter((entry) => entry.railsEnabled).length;
+  return [
+    ...(rows === null ? ["map-rows-unreadable"] : rows === 1 ? [] : ["not-one-map-row"]),
+    ...(railsTeams === 1 ? [] : ["not-one-rails-team"]),
+  ];
+}
 
 /** The loop's ports for one customer, over the runner's dependencies. */
 function portsFor(
@@ -617,15 +662,23 @@ function portsFor(
     sleepUntil: deps.sleepUntil,
     gather: async () => {
       const gathered = await gatherCustomer(deps.facts, candidate);
+      seen.gathered = gathered.ok ? gathered.transition : null;
       return gathered.ok
         ? { ok: true, transition: gathered.transition, adoption: gathered.adoption }
         : { ok: false, missing: gathered.missing };
     },
     readLive: () => deps.facts.stripe.readLive(candidate.customerId),
     writeMarker: deps.writeMarker,
+    // Handover only: the request and every L1 before a send. One team per
+    // customer, re-checked each time (chunk 3 r2 item 10).
     preview: async (adoption): Promise<PreviewResult> => {
-      const { result, holds } = await previewFor(deps, adoption);
+      const [previewed, shape] = await Promise.all([
+        previewFor(deps, adoption),
+        oneTeam(deps, seen.gathered),
+      ]);
+      const { result } = previewed;
       if (result?.status === "would-adopt") seen.organizationId = result.organizationId;
+      const holds = [...previewed.holds, ...shape];
       return holds.length === 0 ? { status: "would-adopt" } : { status: "held", holds };
     },
     adopt: async (adoption, readOwnership) => {
@@ -648,6 +701,8 @@ function portsFor(
       const team = gathered.transition.subscriptions.find(
         (entry) => entry.subscriptionId === candidate.stripeSubscriptionId,
       );
+      // Read before the release, so the read-back checks against it (item 13).
+      seen.restore = await deps.restorationSet(candidate.stripeSubscriptionId);
       const result = await deps.store.releaseHandedOver({
         stripeSubscriptionId: candidate.stripeSubscriptionId,
         currentPeriodEnd: team?.paidThroughAt ?? null,
@@ -657,7 +712,7 @@ function portsFor(
         ? { status: "held", holds: [...result.holds] }
         : { status: result.status };
     },
-    readBackRelease: () => deps.readBackRelease(candidate.stripeSubscriptionId),
+    readBackRelease: () => deps.readBackRelease(candidate.stripeSubscriptionId, seen.restore),
     load: runStore.load,
     save: runStore.save,
     alert: deps.alert,
@@ -766,9 +821,29 @@ async function plannedHandback(
       entry.customerId === ask.customerId && entry.stripeSubscriptionId === adopted.subscriptionId,
   );
   if (!candidate) return refuse(deps, ["customer-not-candidate"]);
+  await alertManyRows(deps, candidate);
   return withLock(deps, ask.customerId, () =>
     plannedLocked(deps, args, { policy, candidate, receipts, role: adopted.role }),
   );
+}
+
+/**
+ * A handback is the safe direction, so a customer with more than one map row
+ * still goes back, but the desk hears of it (chunk 3 r2 item 10).
+ */
+async function alertManyRows(deps: RunnerDeps, candidate: Candidate) {
+  const rows = await deps.facts.stripe
+    .subscriptions(candidate.customerId)
+    .then((raw) =>
+      deps.mapRowsFor(raw.flatMap((entry) => subscriptionIdOf.safeParse(entry).data?.id ?? [])),
+    )
+    .catch(() => null);
+  if (rows === 1) return;
+  deps.alert("handover-handback-not-one-map-row", {
+    customerId: candidate.customerId,
+    rows: rows ?? "unreadable",
+  });
+  deps.print(`handback map rows customer=${candidate.customerId} rows=${rows ?? "unreadable"}`);
 }
 
 async function plannedLocked(

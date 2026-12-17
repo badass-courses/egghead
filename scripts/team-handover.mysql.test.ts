@@ -56,8 +56,13 @@ const { ACCESS_ENTITLEMENT_ROWS_SQL } = await import("../apps/web/src/access/eva
 const { mapInOrder } = await import("../apps/web/src/subscriptions/grants/in-order");
 const lifecycle = await import("../apps/web/src/subscriptions/lifecycle");
 const { sweepOverCapacity } = await import("../apps/web/src/subscriptions/over-capacity-sweep");
-const { readAdoptedPeriodEnd, readBackHandover, readBackRelease } =
-  await import("../apps/web/src/subscriptions/handover-readback");
+const {
+  countMapRows,
+  readAdoptedPeriodEnd,
+  readBackHandover,
+  readBackRelease,
+  readRestorationSet,
+} = await import("../apps/web/src/subscriptions/handover-readback");
 const { getEggheadDatabase } = await import("../apps/web/src/db/adapter");
 const { getOwnedTeamSubscription } = await import("../apps/web/src/subscriptions/team");
 type SubscriptionSnapshot = z.infer<typeof lifecycle.subscriptionSnapshotSchema>;
@@ -1604,15 +1609,17 @@ await test("S5 runner: the read-backs run in a transaction the server keeps read
   db.transaction = probe;
   try {
     assert.deepEqual(await readBack(team), [], "it still reads an adoption back clean");
-    await readBackRelease(team.stripeSubscriptionId);
+    await readBackRelease(team.stripeSubscriptionId, null);
     assert.equal(await readAdoptedPeriodEnd(team.stripeSubscriptionId), PERIOD_END);
+    assert.ok(await readRestorationSet(team.stripeSubscriptionId));
+    assert.equal(await countMapRows([team.stripeSubscriptionId]), 1);
   } finally {
     db.transaction = original;
   }
   assert.deepEqual(
     refusals,
-    [READ_ONLY_REFUSAL, READ_ONLY_REFUSAL, READ_ONLY_REFUSAL],
-    "the server refused the write in all three, as read-only",
+    [READ_ONLY_REFUSAL, READ_ONLY_REFUSAL, READ_ONLY_REFUSAL, READ_ONLY_REFUSAL, READ_ONLY_REFUSAL],
+    "the server refused the write in all five, as read-only",
   );
 });
 
@@ -1681,8 +1688,10 @@ const NOTHING_RELEASED = {
 await test("S5 runner: the release read-back proves a handback and names each broken fact (chunk 4)", async () => {
   const clean = await importedTeam({ members: ["owner", "a", "b"] });
   assert.equal((await adopt(clean)).status, "adopted");
+  const cleanSet = await readRestorationSet(clean.stripeSubscriptionId);
+  assert.ok(cleanSet && cleanSet.grantIds.length > 0, "an adopted team has a set to restore");
   assert.deepEqual(
-    await readBackRelease(clean.stripeSubscriptionId),
+    await readBackRelease(clean.stripeSubscriptionId, cleanSet),
     {
       rowReleased: false,
       importedGrantsReopened: false,
@@ -1691,34 +1700,79 @@ await test("S5 runner: the release read-back proves a handback and names each br
     "an adopted team is not released",
   );
   assert.equal((await release(clean)).status, "released");
-  assert.deepEqual(await readBackRelease(clean.stripeSubscriptionId), ALL_RELEASED);
+  assert.equal(await readRestorationSet(clean.stripeSubscriptionId), null, "nothing once released");
+  assert.deepEqual(await readBackRelease(clean.stripeSubscriptionId, cleanSet), ALL_RELEASED);
+  assert.deepEqual(
+    await readBackRelease(clean.stripeSubscriptionId, null),
+    { ...NOTHING_RELEASED, rowReleased: true },
+    "no set read before the release proves no restoration",
+  );
+  // A record whose list lost member grants after the release doesn't match the set read before it.
+  const [stored] = await rows(
+    "SELECT s.id, s.fields FROM egghead_Subscription s JOIN egghead_MerchantSubscription m ON m.id = s.merchantSubscriptionId WHERE m.identifier = ?",
+    [clean.stripeSubscriptionId],
+  );
+  const storedFields = z
+    .object({
+      handover: z
+        .object({ closedGrants: z.array(z.object({ userId: z.unknown() }).passthrough()) })
+        .passthrough(),
+    })
+    .passthrough()
+    .parse(
+      typeof stored?.["fields"] === "string" ? JSON.parse(stored["fields"]) : stored?.["fields"],
+    );
+  const kept = storedFields.handover.closedGrants.filter((grant) => grant.userId === null);
+  assert.ok(kept.length < storedFields.handover.closedGrants.length, "a member grant to drop");
+  await pool.query("UPDATE egghead_Subscription SET fields = ? WHERE id = ?", [
+    JSON.stringify({ ...storedFields, handover: { ...storedFields.handover, closedGrants: kept } }),
+    stored?.["id"],
+  ]);
+  assert.deepEqual(await readBackRelease(clean.stripeSubscriptionId, cleanSet), {
+    ...ALL_RELEASED,
+    importedGrantsReopened: false,
+  });
 
   const closed = await importedTeam({ members: ["owner", "a"] });
   assert.equal((await adopt(closed)).status, "adopted");
+  const closedSet = await readRestorationSet(closed.stripeSubscriptionId);
   assert.equal((await release(closed)).status, "released");
   await pool.query(
     "UPDATE egghead_Entitlement SET deletedAt = NOW() WHERE sourceType = 'rails_account_subscription' AND sourceId = ? AND userId = ?",
     [closed.sourceId, closed.members[1] ?? ""],
   );
-  assert.deepEqual(await readBackRelease(closed.stripeSubscriptionId), {
+  assert.deepEqual(await readBackRelease(closed.stripeSubscriptionId, closedSet), {
     ...ALL_RELEASED,
     importedGrantsReopened: false,
   });
 
   const cleared = await importedTeam({ members: ["owner", "a"] });
   assert.equal((await adopt(cleared)).status, "adopted");
+  const clearedSet = await readRestorationSet(cleared.stripeSubscriptionId);
   assert.equal((await release(cleared)).status, "released");
   await pool.query(
     "UPDATE egghead_OrganizationMembership SET fields = JSON_REMOVE(fields, '$.hasAccountMemberRole') WHERE id = ?",
     [`eh_orgmem_${cleared.members[1] ?? ""}`],
   );
-  assert.deepEqual(await readBackRelease(cleared.stripeSubscriptionId), {
+  assert.deepEqual(await readBackRelease(cleared.stripeSubscriptionId, clearedSet), {
     ...ALL_RELEASED,
     memberFlagsRestored: false,
   });
 
   const never = await importedTeam({ members: ["owner"] });
-  assert.deepEqual(await readBackRelease(never.stripeSubscriptionId), NOTHING_RELEASED);
+  assert.deepEqual(await readBackRelease(never.stripeSubscriptionId, null), NOTHING_RELEASED);
+  assert.equal(await readRestorationSet(never.stripeSubscriptionId), null, "never adopted");
+});
+
+await test("S5 runner: map rows are counted for a customer's subscriptions only (chunk 3 r2 item 10)", async () => {
+  const one = await importedTeam({ members: ["owner"] });
+  const two = await importedTeam({ members: ["owner"] });
+  const unmapped = await importedTeam({ members: ["owner"], mapped: false });
+  assert.equal(await countMapRows([]), 0);
+  assert.equal(await countMapRows([unmapped.stripeSubscriptionId]), 0);
+  assert.equal(await countMapRows([one.stripeSubscriptionId]), 1);
+  assert.equal(await countMapRows([one.stripeSubscriptionId, two.stripeSubscriptionId]), 2);
+  assert.equal(await countMapRows([one.stripeSubscriptionId, "sub_nobody_knows"]), 1);
 });
 
 // ---------------------------------------------------------------------------
@@ -1747,6 +1801,7 @@ function loopOnStore(team: Team, holdersByRead: (read: number) => number) {
   const previews: string[] = [];
   let saved: LoopRun | null = null;
   let reads = 0;
+  let restore: Awaited<ReturnType<typeof readRestorationSet>> = null;
   const ports: LoopPorts = {
     now: () => clock,
     sleepUntil: async (at) => {
@@ -1816,6 +1871,7 @@ function loopOnStore(team: Team, holdersByRead: (read: number) => number) {
       }),
     readBack: () => readBackHandover(team.stripeSubscriptionId),
     release: async (readOwnership) => {
+      restore = await readRestorationSet(team.stripeSubscriptionId);
       const result = await handover.releaseHandedOver({
         stripeSubscriptionId: team.stripeSubscriptionId,
         currentPeriodEnd: FRESH_PERIOD_END,
@@ -1825,7 +1881,7 @@ function loopOnStore(team: Team, holdersByRead: (read: number) => number) {
         ? { status: "held", holds: result.holds }
         : { status: result.status };
     },
-    readBackRelease: () => readBackRelease(team.stripeSubscriptionId),
+    readBackRelease: () => readBackRelease(team.stripeSubscriptionId, restore),
     load: async () => saved,
     save: async (run) => {
       saved = run;
@@ -1843,6 +1899,7 @@ function loopOnStore(team: Team, holdersByRead: (read: number) => number) {
     writes,
     alerts,
     previews,
+    restored: () => restore,
     marker: () => readOwnerMarker(metadata),
     run: () =>
       runHandover(ports, {
@@ -1910,7 +1967,7 @@ await test("S5 loop chunk 4: a planned handback of an adopted team releases it a
   assert.equal(s.marker().timeline.at(-1)?.owner, "rails");
   // Nobody's access changed across the round trip, and the release read-back is all true.
   assert.deepEqual(await accessOf(team.people), access);
-  assert.deepEqual(await readBackRelease(team.stripeSubscriptionId), ALL_RELEASED);
+  assert.deepEqual(outcome.facts, await readBackRelease(team.stripeSubscriptionId, s.restored()));
   assert.ok(changed(before, await dump()).length > 0, "the handover row stays, released");
   assert.deepEqual(s.alerts, []);
 });
