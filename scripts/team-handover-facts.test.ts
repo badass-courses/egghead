@@ -953,3 +953,40 @@ await test("stripe: a detach's previous customer counts; an unattributable custo
     null,
   );
 });
+
+await test("stripe: a customer-owned object whose link names nobody fails closed; a customer-less card passes by (PR 189 r1 Sol B3)", async () => {
+  const events = (data: unknown[]) =>
+    createRunnerStripe(
+      "sk_test_x",
+      fakeFetch((url) => {
+        if (url.pathname === "/v1/events") return json({ data, has_more: false });
+        if (url.pathname === "/v1/charges/ch_guest")
+          return json({ id: "ch_guest", customer: null });
+        if (url.pathname === "/v1/charges/ch_ours")
+          return json({ id: "ch_ours", customer: CUSTOMER });
+        return json({ error: "not found" }, 404);
+      }).request,
+    ).lastEventAt(CUSTOMER, NOW - 3600);
+  const invoice = (charge: string) => ({
+    id: "evt_i",
+    created: NOW - 30,
+    data: { object: { id: "in_1", object: "invoice", customer: null, charge } },
+  });
+  // Its charge resolves to no customer: unattributable, never quiet.
+  await assert.rejects(events([invoice("ch_guest")]), {
+    message: "Stripe read failed: event-unattributable",
+  });
+  // Its charge names us: counted.
+  assert.equal(await events([invoice("ch_ours")]), NOW - 30);
+  // Sources, cards and bank accounts with no customer are passed by (r1 Opus residual 6).
+  assert.equal(
+    await events(
+      ["source", "card", "bank_account"].map((object, index) => ({
+        id: `evt_${object}`,
+        created: NOW - 10 - index,
+        data: { object: { id: `x_${object}`, object, customer: null } },
+      })),
+    ),
+    null,
+  );
+});

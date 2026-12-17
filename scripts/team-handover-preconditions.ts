@@ -26,6 +26,7 @@ import {
 import {
   analyze,
   assembleCliReceipt,
+  cliApplyRecord,
   buildReceipt,
   defaultGateInputs,
   RECEIPT_FORMAT,
@@ -272,6 +273,37 @@ const receiptSchema = z.object({
 export type RunnerTarget = { readonly hostSha256: string; readonly database: string };
 
 const writerKeys = new Map<"dry-run" | "apply", ReadonlySet<string>>();
+/** An apply record built by the CLI's own `cliApplyRecord`, for its keys only. */
+const SHAPE_OF_APPLY = cliApplyRecord({
+  cursor: {},
+  rollbackRows: 0,
+  cursorFile: "",
+  planFile: "",
+  batchSize: 0,
+  timing: {},
+  verify: {},
+});
+const APPLY_KEYS: ReadonlySet<string> = new Set(Object.keys(SHAPE_OF_APPLY));
+/** Objects in the apply record; the rest are numbers or strings. */
+const APPLY_OBJECTS = new Set(["cursor", "timing", "verify"]);
+
+/**
+ * An apply or resume receipt's `apply` has exactly the CLI's keys, its
+ * cursor, timing and verify are objects, and the rest aren't (PR 189 r1 Sol B1).
+ */
+function applyShaped(apply: unknown): boolean {
+  if (typeof apply !== "object" || apply === null || Array.isArray(apply)) return false;
+  const keys = Object.keys(apply);
+  return (
+    keys.length === APPLY_KEYS.size &&
+    keys.every((key) => {
+      if (!APPLY_KEYS.has(key)) return false;
+      const value: unknown = Reflect.get(apply, key);
+      const isObject = typeof value === "object" && value !== null && !Array.isArray(value);
+      return APPLY_OBJECTS.has(key) ? isObject : !isObject && value !== null;
+    })
+  );
+}
 /**
  * The top-level keys this build's access-delta CLI writes for a mode, from a
  * receipt assembled by the CLI's own `assembleCliReceipt` over the synthetic
@@ -295,7 +327,7 @@ function receiptWriterKeys(mode: "dry-run" | "apply" | "resume"): ReadonlySet<st
       assembleCliReceipt(
         built,
         { analysisClock: "", snapshotTransaction: true },
-        outcome === "dry-run" ? { planFile: "" } : { apply: {} },
+        outcome === "dry-run" ? { planFile: "" } : { apply: SHAPE_OF_APPLY },
       ),
     ),
   );
@@ -307,7 +339,11 @@ function receiptWriterKeys(mode: "dry-run" | "apply" | "resume"): ReadonlySet<st
 function writerShaped(json: object, mode: "dry-run" | "apply" | "resume") {
   const expected = [...receiptWriterKeys(mode)].filter((key) => key !== "handedOver");
   const actual = Object.keys(json).filter((key) => key !== "handedOver");
-  return actual.length === expected.length && expected.every((key) => Object.hasOwn(json, key));
+  return (
+    actual.length === expected.length &&
+    expected.every((key) => Object.hasOwn(json, key)) &&
+    (mode === "dry-run" || applyShaped(Reflect.get(json, "apply")))
+  );
 }
 
 export type ReceiptCheck =

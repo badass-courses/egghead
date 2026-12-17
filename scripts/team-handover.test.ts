@@ -8,6 +8,8 @@ import {
   IMPORTED_ACCESS_TYPE,
   planHandoverAdoption,
   rosterDrift,
+  rosterRailsIds,
+  rosterUserIds,
   planHandoverRelease,
   type HandoverRecord,
   type ImportedGrant,
@@ -42,24 +44,28 @@ function membership(
   roles: ImportedMembership["roles"] = { owner: false, member: true },
   id = `mem-${userId ?? "none"}`,
 ): ImportedMembership {
-  return { id, userId, roles, railsUserId: userId === null ? null : railsIdFor(userId) };
+  return { id, userId, roles };
 }
-/** Each fixture person's Rails user id, as the import writes it on their membership. */
+/** Each fixture person's Rails user id, as the import writes it on their user row. */
 const railsIdFor = (userId: string) => `r_${userId}`;
 type PlanInput = Parameters<typeof planHandoverAdoption>[0];
 /**
- * Plan with Rails' holder ids defaulting to the member grants' people: the
- * tests below that aren't about identity (M1) keep Rails and the roster in step.
+ * Plan with Rails' holder ids and the users' Rails ids defaulting to the member
+ * grants' people: the tests below that aren't about identity (M1) keep Rails and
+ * the roster in step.
  */
-const plan = (input: Omit<PlanInput, "railsHolderIds"> & { railsHolderIds?: readonly string[] }) =>
-  planHandoverAdoption({
+const plan = (
+  input: Omit<PlanInput, "railsHolderIds" | "railsUserIds"> &
+    Partial<Pick<PlanInput, "railsHolderIds" | "railsUserIds">>,
+) => {
+  const people = rosterUserIds(input.grants);
+  return planHandoverAdoption({
     ...input,
-    railsHolderIds:
-      input.railsHolderIds ??
-      [...new Set(input.grants.flatMap((row) => (row.userId === null ? [] : [row.userId])))].map(
-        railsIdFor,
-      ),
+    railsHolderIds: input.railsHolderIds ?? people.map(railsIdFor),
+    railsUserIds:
+      input.railsUserIds ?? new Map(people.map((userId) => [userId, railsIdFor(userId)] as const)),
   });
+};
 function snapshot(overrides: Partial<SubscriptionSnapshot> = {}): SubscriptionSnapshot {
   return {
     stripeSubscriptionId: "sub_1",
@@ -641,11 +647,13 @@ await test("a same-count swap in Rails holds roster_drift; a matching roster ado
     holds: ["roster_drift"],
   });
   assert.equal(plan({ ...team, railsHolderIds: ["r_b", "r_owner", "r_a"] }).status, "planned");
-  // A roster member whose membership carries no Rails id is drift too, never a pass.
-  const unmapped = team.memberships.map((row) =>
-    row.userId === "a" ? { ...row, railsUserId: null } : row,
-  );
-  assert.deepEqual(plan({ ...team, memberships: unmapped }), {
+  // A roster member whose user row carries no Rails id is drift too, never a pass.
+  const unmapped = new Map([
+    ["owner", railsIdFor("owner")],
+    ["a", null],
+    ["b", railsIdFor("b")],
+  ]);
+  assert.deepEqual(plan({ ...team, railsUserIds: unmapped }), {
     status: "held",
     holds: ["roster_drift"],
   });
@@ -666,4 +674,21 @@ await test("rosterDrift compares identities, and a missing or repeated id is dri
   assert.equal(rosterDrift(["1", "2"], ["1", null]), true);
   assert.equal(rosterDrift(["1", "1"], ["1", "1"]), true);
   assert.equal(rosterDrift(["1"], ["1", "2"]), true);
+});
+
+await test("one roster definition: each member grant's person once, with their user row's Rails id (PR 189 M1 r1)", () => {
+  const rows = [{ userId: null }, { userId: "b" }, { userId: "a" }, { userId: "b" }];
+  assert.deepEqual(rosterUserIds(rows), ["b", "a"]);
+  // A person with no user row, or no Rails id on it, is null: drift, never a pass.
+  assert.deepEqual(rosterRailsIds(rows, new Map([["a", "2"]])), [null, "2"]);
+  assert.deepEqual(
+    rosterRailsIds(
+      rows,
+      new Map([
+        ["a", "2"],
+        ["b", "1"],
+      ]),
+    ),
+    ["1", "2"],
+  );
 });

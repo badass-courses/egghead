@@ -113,16 +113,16 @@ const eventSchema = z.object({
 
 /**
  * Object types that always belong to a customer (PR 189 M7). One of these whose
- * event names no customer, no previous customer and no charge or payment intent
- * can't be attributed, so the read fails closed rather than skip it. Objects
- * that may legitimately have no customer (a guest payment intent, a product)
- * are not listed.
+ * event names no customer and no previous customer, and whose charge or payment
+ * intent is missing or names nobody, can't be attributed, so the read fails
+ * closed rather than skip it (r1 Sol B3). Objects that may legitimately have no
+ * customer are not listed: a guest payment intent, a product, and the sources,
+ * cards and bank accounts that single-use payments and Connect accounts leave
+ * customer-less (r1 Opus residual 6). Those count when they name us and are
+ * passed by otherwise, or every customer's read would fail.
  */
 const CUSTOMER_OWNED: ReadonlySet<string> = new Set([
   "payment_method",
-  "card",
-  "source",
-  "bank_account",
   "tax_id",
   "customer_balance_transaction",
   "subscription",
@@ -337,16 +337,6 @@ export function createRunnerStripe(
       const named = (event: Seen) => customerOf(event.object) ?? event.previousCustomer;
       const linkFor = (event: Seen) =>
         named(event) === null && event.object.id !== customerId ? linkOf(event.object) : null;
-      // A customer-owned object nobody can be named for: unreadable, never quiet (M7).
-      if (
-        events.some(
-          (event) =>
-            CUSTOMER_OWNED.has(event.object.object ?? "") &&
-            named(event) === null &&
-            linkFor(event) === null,
-        )
-      )
-        throw new RunnerStripeReadError("event-unattributable");
       const links = [...new Set(events.flatMap((event) => linkFor(event) ?? []))];
       const resolved = new Map<string, string | null>();
       await mapInOrder(links, async (link) => {
@@ -354,6 +344,16 @@ export function createRunnerStripe(
         if (customer !== null) linkedCustomers.set(link, customer);
         resolved.set(link, customer);
       });
+      // A customer-owned object nobody can be named for, by itself or through its
+      // link: unreadable, never quiet (M7, r1 Sol B3).
+      const attributed = (event: Seen) => {
+        const link = linkFor(event);
+        return named(event) !== null || (link !== null && (resolved.get(link) ?? null) !== null);
+      };
+      if (
+        events.some((event) => CUSTOMER_OWNED.has(event.object.object ?? "") && !attributed(event))
+      )
+        throw new RunnerStripeReadError("event-unattributable");
       const times = events.flatMap((event) => {
         const link = linkFor(event);
         const ours =

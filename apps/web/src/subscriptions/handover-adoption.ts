@@ -54,9 +54,35 @@ export type ImportedMembership = {
   readonly id: string;
   readonly userId: string | null;
   readonly roles: { readonly owner: boolean; readonly member: boolean } | null;
-  /** The import's `legacyRailsUserId` on the row's fields; null when absent or malformed. */
-  readonly railsUserId: string | null;
 };
+
+/**
+ * The roster: each member grant's person, once, in grant order (PR 189 M1). The
+ * one definition adoption and the runner's facts both use, so the facts never
+ * call a roster projected that adoption would hold (r1 Opus residual 4).
+ */
+export function rosterUserIds(
+  grants: readonly { readonly userId: string | null }[],
+): readonly string[] {
+  return [...new Set(grants.flatMap((grant) => (grant.userId === null ? [] : [grant.userId])))];
+}
+
+/**
+ * The roster's Rails user ids (PR 189 M1, r1): each person's own
+ * `egghead_User.legacyRailsUserId`, the generated column over the import's user
+ * fields, keyed by CourseBuilder user id. Null where the user has none.
+ */
+export function rosterRailsIds(
+  grants: readonly { readonly userId: string | null }[],
+  railsUserIds: ReadonlyMap<string, string | null>,
+): readonly (string | null)[] {
+  return rosterUserIds(grants).map((userId) => railsUserIds.get(userId) ?? null);
+}
+
+/** A stored `legacyRailsUserId` as a Rails id: a positive decimal string, else null. */
+export function railsUserIdOf(value: string | null): string | null {
+  return value !== null && /^[1-9]\d{0,18}$/.test(value) ? value : null;
+}
 
 /**
  * The roster has drifted from Rails (PR 189 M1): the Rails `account_member`
@@ -67,14 +93,14 @@ export type ImportedMembership = {
  */
 export function rosterDrift(
   railsHolderIds: readonly string[],
-  rosterRailsIds: readonly (string | null)[],
+  rosterIds: readonly (string | null)[],
 ): boolean {
-  if (rosterRailsIds.some((railsId) => railsId === null)) return true;
+  if (rosterIds.some((railsId) => railsId === null)) return true;
   const rails = new Set(railsHolderIds);
-  const roster = new Set(rosterRailsIds);
+  const roster = new Set(rosterIds);
   return (
     rails.size !== railsHolderIds.length ||
-    roster.size !== rosterRailsIds.length ||
+    roster.size !== rosterIds.length ||
     rails.size !== roster.size ||
     [...roster].some((railsId) => railsId === null || !rails.has(railsId))
   );
@@ -167,6 +193,8 @@ export function planHandoverAdoption(input: {
   readonly railsHolders: number;
   /** Rails' `account_member` holders' user ids, read with the count (PR 189 M1). */
   readonly railsHolderIds: readonly string[];
+  /** The roster's users' Rails ids, read locked from `egghead_User` (`rosterRailsIds`). */
+  readonly railsUserIds: ReadonlyMap<string, string | null>;
   /** From the runner's Stripe read; see the `billing_in_flight` hold. */
   readonly billingInFlight: boolean;
   /** From the runner's Stripe read; see the `schedule_active` hold. */
@@ -224,15 +252,9 @@ export function planHandoverAdoption(input: {
   const roster = new Set(members.keys());
   if (!sameSet(roster, flagged)) holds.add("roster_mismatch");
   if (roster.size !== input.railsHolders) holds.add("roster_unmapped");
-  // By identity, from each roster member's own locked membership row (M1).
-  const railsIdOf = new Map(
-    memberships.map((membership) => [membership.id, membership.railsUserId]),
-  );
-  const rosterRailsIds = [...roster].map((userId) => {
-    const membershipId = membershipFor.get(userId);
-    return membershipId === undefined ? null : (railsIdOf.get(membershipId) ?? null);
-  });
-  if (rosterDrift(input.railsHolderIds, rosterRailsIds)) holds.add("roster_drift");
+  // By identity, from each roster member's own locked user row (M1).
+  if (rosterDrift(input.railsHolderIds, rosterRailsIds(grants, input.railsUserIds)))
+    holds.add("roster_drift");
   // R2 (revised, Piston 2026-12-16): nobody's team access changes at adoption.
   // An owner who is not a Rails member has no team access today, so they are
   // adopted seatless (CourseBuilder owners need no seat); a member owner keeps

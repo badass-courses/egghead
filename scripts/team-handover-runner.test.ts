@@ -112,6 +112,8 @@ async function world(
     previewSourceFor?: (person: Person) => string;
     /** The store answers `held` with no reasons. */
     previewHeldEmpty?: boolean;
+    /** The store holds this person's preview for these reasons, read at each preview. */
+    previewHolds?: (person: Person) => Extract<StorePreview, { status: "held" }>["holds"] | null;
     /** The organization id the preview names (default `org_<source>`). */
     organizationFor?: (person: Person) => string;
     /** The store's release answer (default: released once Rails owns the customer). */
@@ -300,6 +302,8 @@ async function world(
         if (adopted.has(person.customerId))
           return { status: "already-adopted", subscriptionId: "handover_sub_x" };
         if (setup.previewHeldEmpty === true) return { status: "held", holds: [] };
+        const holds = setup.previewHolds?.(person) ?? null;
+        if (holds !== null) return { status: "held", holds };
         return {
           status: "would-adopt",
           railsSourceId: setup.previewSourceFor?.(person) ?? person.sourceId,
@@ -2244,13 +2248,22 @@ await test("run: a run's desk case and its fallback's are both on file; one on f
   const names = await readdir(w.out);
   assert.ok(names.includes("desk-case-run-cus__alpha-batch-2.json"), names.join(","));
   assert.ok(names.includes("desk-case-receipt-failed-cus__alpha-batch-2.json"), names.join(","));
-  // A case already on file is reported and alerted, never printed as opened.
-  const held = await world({
-    people: [ALPHA],
-    adopt: () => ({ status: "held", holds: ["roster_unmapped"] }),
-  });
+  // With no receipt on file, a different case is a crash's leftover: replaced, and
+  // reported as opened (PR 189 r1 Sol B4).
+  const heldWorld = () =>
+    world({ people: [ALPHA], adopt: () => ({ status: "held", holds: ["roster_unmapped"] }) });
+  const caseFile = "desk-case-run-cus__alpha-batch-1.json";
+  const stray = await heldWorld();
+  await mkdir(stray.out, { recursive: true });
+  await writeFile(path.join(stray.out, caseFile), "{}\n");
+  assert.equal(await runRunner(stray.args(), stray.deps), EXIT.notMoved);
+  assert.ok(stray.printed.some((line) => line.startsWith("desk case customer=cus_alpha")));
+  const opened = await readFile(path.join(stray.out, caseFile), "utf8");
+  assert.notEqual(opened, "{}\n");
+  // The same case already on file is reported and alerted, never printed as opened.
+  const held = await heldWorld();
   await mkdir(held.out, { recursive: true });
-  await writeFile(path.join(held.out, "desk-case-run-cus__alpha-batch-1.json"), "{}\n");
+  await writeFile(path.join(held.out, caseFile), opened);
   assert.equal(await runRunner(held.args(), held.deps), EXIT.notMoved);
   assert.ok(
     held.printed.some((line) =>
@@ -2546,4 +2559,44 @@ await test("the CLI closes its pools on every path: a result, a refusal code, a 
     /crash/,
   );
   assert.equal(closed, 3);
+});
+
+await test("run: --next holds a team before the marker; once the desk clears it, a new batch moves it (PR 189 r1 Opus residual 2)", async () => {
+  // The list's preview passes; the run's own, one call later, holds.
+  let betaPreviews = 0;
+  let holdAt: number | null = null;
+  const w = await renewedCanaryOne({
+    previewHolds: (person) => {
+      if (person.customerId !== "cus_beta") return null;
+      betaPreviews += 1;
+      return betaPreviews === holdAt ? ["billing_in_flight"] : null;
+    },
+  });
+  const next = (batchId: string) => w.args({ ask: { kind: "next" }, batchId });
+  const writes = [...w.writes];
+  // Held at the run's preview: nothing sent, a nothing-moved receipt.
+  holdAt = betaPreviews + 2;
+  await runRunner(next("batch-6"), w.deps);
+  const held = (await loadReceipts(w.out)).find(
+    (receipt) => receipt.kind === "run" && receipt.batchId === "batch-6",
+  );
+  assert.ok(held?.kind === "run" && held.customerId === "cus_beta");
+  assert.equal(held.outcome.kind, "held-before-marker");
+  assert.deepEqual(w.writes, writes);
+  // Billing settles, but the stop isn't cleared: still left out, nothing moves.
+  assert.notEqual(await runRunner(next("batch-7"), w.deps), EXIT.moved);
+  assert.deepEqual(w.writes, writes);
+  // The desk clears that stop.
+  const clear = w.args({
+    ask: { kind: "desk-clear", customerId: "cus_beta", clearedBy: "egghead-desk" },
+    batchId: "clear-1",
+  });
+  assert.equal(await runRunner(clear, w.deps), EXIT.moved, w.printed.join("\n"));
+  const cleared = (await loadReceipts(w.out)).find((receipt) => receipt.kind === "desk-cleared");
+  assert.ok(cleared?.kind === "desk-cleared");
+  assert.equal(cleared.clearedBatchId, "batch-6");
+  assert.equal(cleared.clearedOutcome, "held-before-marker");
+  // A new batch goes past the old run record and moves the team.
+  assert.equal(await runRunner(next("batch-8"), w.deps), EXIT.moved, w.printed.join("\n"));
+  assert.ok(w.writes.some((write) => write.startsWith("cus_beta:")));
 });

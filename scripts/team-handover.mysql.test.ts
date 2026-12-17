@@ -148,7 +148,10 @@ async function importedTeam(input: {
   const people = [...new Set([...owners, ...members, ...(input.bystanders ?? []).map(user)])];
   const organizationId = `eh_org_${RUN}_${n}`;
   const sourceId = `${RUN_NUMBER}${n}`;
-  const railsIdOf = new Map(people.map((id, index) => [id, String(n * 1000 + index + 1)]));
+  // Unique across the run: egghead_User.legacyRailsUserId is a unique column.
+  const railsIdOf = new Map(
+    people.map((id, index) => [id, `1${RUN_NUMBER}${n}${String(index + 1).padStart(3, "0")}`]),
+  );
   const team: Team = {
     n,
     owner,
@@ -161,8 +164,14 @@ async function importedTeam(input: {
     stripeSubscriptionId: `sub_${RUN}x${n}`,
     customerId: `cus_${RUN}x${n}`,
   };
-  await pool.query("INSERT INTO egghead_User (id, email) VALUES ?", [
-    people.map((id) => [id, `${id}@example.test`]),
+  // The import writes the Rails id on the user's fields; egghead_User.legacyRailsUserId
+  // is generated from it. Memberships carry none (PR 189 M1 r1).
+  await pool.query("INSERT INTO egghead_User (id, email, fields) VALUES ?", [
+    people.map((id) => [
+      id,
+      `${id}@example.test`,
+      JSON.stringify({ legacyRailsUserId: railsIdOf.get(id) }),
+    ]),
   ]);
   await pool.query("INSERT INTO egghead_Organization (id, name) VALUES (?, ?)", [
     organizationId,
@@ -178,7 +187,6 @@ async function importedTeam(input: {
         id,
         JSON.stringify({
           source: "rails_account_user",
-          legacyRailsUserId: railsIdOf.get(id),
           hasAccountOwnerRole: owners.includes(id),
           hasAccountMemberRole: members.includes(id),
         }),
@@ -2045,6 +2053,12 @@ await test("PR 189 M1: a same-count member swap in Rails holds roster_drift and 
   const team = await importedTeam({ members: ["owner", "a", "b"] });
   const [ownerId, aId] = team.railsIds;
   assert.ok(ownerId && aId);
+  // As the import leaves them: no Rails id on any membership, only on the users.
+  const keyed = await rows(
+    "SELECT COUNT(*) AS n FROM egghead_OrganizationMembership WHERE organizationId = ? AND JSON_CONTAINS_PATH(fields, 'one', '$.legacyRailsUserId')",
+    [team.organizationId],
+  );
+  assert.equal(Number(keyed[0]?.["n"]), 0);
   // Rails replaced b with someone the import never projected: still three holders.
   const swapped = [ownerId, aId, "999999"];
   const before = await dump();
@@ -2069,11 +2083,11 @@ await test("PR 189 M1: a same-count member swap in Rails holds roster_drift and 
   );
 });
 
-await test("PR 189 M1: a roster member whose membership has no Rails id holds roster_drift", async () => {
+await test("PR 189 M1: a roster member whose user row has no Rails id holds roster_drift", async () => {
   const team = await importedTeam({ members: ["owner", "a"] });
   await pool.query(
-    "UPDATE egghead_OrganizationMembership SET fields = JSON_REMOVE(fields, '$.legacyRailsUserId') WHERE id = ?",
-    [`eh_orgmem_${team.members[1]}`],
+    "UPDATE egghead_User SET fields = JSON_REMOVE(fields, '$.legacyRailsUserId') WHERE id = ?",
+    [team.members[1]],
   );
   assert.deepEqual(await adopt(team), { status: "held", holds: ["roster_drift"] });
   assert.ok((await readRosterRailsIds(team.sourceId))?.includes(null));

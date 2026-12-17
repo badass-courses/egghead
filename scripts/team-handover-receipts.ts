@@ -16,7 +16,7 @@
 //   and when, so that customer may run again.
 // The canary refusals (`team-handover-canary.ts`) and the runner read them back.
 import { randomBytes } from "node:crypto";
-import { link, mkdir, open, readdir, readFile, unlink } from "node:fs/promises";
+import { link, mkdir, open, readdir, readFile, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import {
@@ -730,6 +730,34 @@ async function writeNew(file: string, text: string): Promise<boolean> {
   }
 }
 
+/**
+ * Put `text` at `file`, replacing whatever is there in one rename: a reader sees
+ * the old file or the new one, never a partial write (PR 189 r1 Sol B4).
+ */
+async function writeReplacing(file: string, text: string) {
+  const temp = tempName(file);
+  const handle = await open(temp, "wx", 0o600);
+  try {
+    await handle.writeFile(text);
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  try {
+    await rename(temp, file);
+  } catch (error) {
+    await unlink(temp);
+    throw error;
+  }
+}
+
+/** Replace the file unless it already holds exactly `text`; whether it wrote. */
+async function replaceUnlessSame(file: string, text: string): Promise<boolean> {
+  if ((await readIfThere(file)) === text) return false;
+  await writeReplacing(file, text);
+  return true;
+}
+
 /** Append one line and fsync it (item 7). */
 async function appendDurably(file: string, text: string) {
   const handle = await open(file, "a", 0o600);
@@ -777,15 +805,19 @@ export async function recordReceipt(out: string, receipt: HandoverReceipt) {
         ? receiptFailedDeskCase(receipt)
         : null;
   // The case names the receipt it came with, so a run's case and its fallback's never collide (r3 G2).
+  const caseFile = path.join(
+    out,
+    `desk-case-${receipt.kind}-${fileKey(receipt.customerId)}-${fileKey(batch)}.json`,
+  );
+  const caseText = `${JSON.stringify(deskCase)}\n`;
+  // With no receipt on file, a case already there is not yet a record (a crash
+  // between the two): one that differs is replaced whole (r1 Sol B4). Once the
+  // receipt is on file, its case is never rewritten, only put back if missing.
   const written =
     deskCase !== null &&
-    (await writeNew(
-      path.join(
-        out,
-        `desk-case-${receipt.kind}-${fileKey(receipt.customerId)}-${fileKey(batch)}.json`,
-      ),
-      `${JSON.stringify(deskCase)}\n`,
-    ));
+    (onFile === null
+      ? await replaceUnlessSame(caseFile, caseText)
+      : await writeNew(caseFile, caseText));
   // The completion marker. Lost to a racing writer only if that one wrote other text.
   if (onFile === null && !(await writeNew(receiptFile, `${text}\n`))) {
     if ((await readIfThere(receiptFile)) !== `${text}\n`)

@@ -126,11 +126,22 @@ const movedNothingKind = (kind: string) => NOTHING_MOVED_KINDS.some((known) => k
  * Stripe activity, say) comes back once the desk has cleared every such stop.
  */
 export function leftOut(receipts: readonly HandoverReceipt[]): ReadonlySet<string> {
-  /** The desk cleared this batch as it finished: its outcome, and its generation where known. */
-  const cleared = (customerId: string, batchId: string, kind: string, generation: number | null) =>
+  /**
+   * The desk cleared this batch as it finished: its outcome, its generation where
+   * known, and what kind of stop it was (r1 Sol B2: a desk-stop clear never
+   * settles a failed receipt, or the reverse).
+   */
+  const cleared = (
+    what: "desk-stop" | "receipt-failed",
+    customerId: string,
+    batchId: string,
+    kind: string,
+    generation: number | null,
+  ) =>
     receipts.some(
       (receipt) =>
         receipt.kind === "desk-cleared" &&
+        receipt.cleared === what &&
         receipt.customerId === customerId &&
         receipt.clearedBatchId === batchId &&
         receipt.clearedOutcome === kind &&
@@ -142,10 +153,16 @@ export function leftOut(receipts: readonly HandoverReceipt[]): ReadonlySet<strin
     const settled =
       receipt.kind === "run"
         ? movedNothingKind(receipt.outcome.kind) &&
-          cleared(receipt.customerId, receipt.batchId, receipt.outcome.kind, receipt.generation)
+          cleared(
+            "desk-stop",
+            receipt.customerId,
+            receipt.batchId,
+            receipt.outcome.kind,
+            receipt.generation,
+          )
         : receipt.kind === "receipt-failed" &&
           movedNothingKind(receipt.outcome) &&
-          cleared(receipt.customerId, receipt.batchId, receipt.outcome, null);
+          cleared("receipt-failed", receipt.customerId, receipt.batchId, receipt.outcome, null);
     if (!settled) out.add(receipt.customerId);
   }
   return out;

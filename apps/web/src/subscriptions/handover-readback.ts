@@ -24,9 +24,15 @@ import {
   merchantSubscription,
   organizationMemberships,
   subscription,
+  users,
 } from "../db/schema";
 import { STRIPE_SUBSCRIPTION_SOURCE } from "./access";
-import { IMPORTED_SUBSCRIPTION_SOURCE } from "./handover-adoption";
+import {
+  IMPORTED_SUBSCRIPTION_SOURCE,
+  railsUserIdOf,
+  rosterRailsIds,
+  rosterUserIds,
+} from "./handover-adoption";
 import { subscriptionBeneficiaries, subscriptionStateSchema } from "./lifecycle";
 import { getOwnedTeamSubscription } from "./team";
 import { handoverRecordSchema, MAX_TEAM_SEATS } from "./team-contracts";
@@ -260,25 +266,12 @@ export function readConnectionUser(
   );
 }
 
-const railsUserIdSchema = z
-  .object({
-    legacyRailsUserId: z.union([
-      z.string().regex(/^[1-9]\d{0,18}$/),
-      z
-        .number()
-        .int()
-        .positive()
-        .max(Number.MAX_SAFE_INTEGER)
-        .transform((value) => String(value)),
-    ]),
-  })
-  .passthrough();
-
 /**
- * The imported roster's Rails user ids for a Rails source (PR 189 M1): each live
- * member grant's own membership row's `legacyRailsUserId`, null where it has no
- * row or no id. Null when the read hits its limit. The runner's facts compare
- * these with Rails' holders (`rosterDrift`), as adoption does in its transaction.
+ * The imported roster's Rails user ids for a Rails source (PR 189 M1, r1): the
+ * live member grants' people, by adoption's own `rosterRailsIds`, each from the
+ * user's `egghead_User.legacyRailsUserId`, null where it has none. Null when the
+ * read hits its limit. The runner's facts compare these with Rails' holders
+ * (`rosterDrift`), as adoption does in its transaction.
  */
 export function readRosterRailsIds(
   railsSourceId: string,
@@ -286,37 +279,29 @@ export function readRosterRailsIds(
 ): Promise<readonly (string | null)[] | null> {
   return readOnly(ports.db, async (db) => {
     const grants = await db
-      .select({ membershipId: entitlements.organizationMembershipId })
+      .select({ userId: entitlements.userId })
       .from(entitlements)
       .where(
         and(
           eq(entitlements.sourceType, IMPORTED_SUBSCRIPTION_SOURCE),
           eq(entitlements.sourceId, railsSourceId),
           isNull(entitlements.deletedAt),
-          sql`${entitlements.userId} is not null`,
         ),
       )
       .orderBy(entitlements.id)
       .limit(READ_LIMIT);
     if (grants.length >= READ_LIMIT) return null;
-    const ids = [
-      ...new Set(grants.flatMap((grant) => (grant.membershipId ? [grant.membershipId] : []))),
-    ];
+    const roster = rosterUserIds(grants);
     const rows =
-      ids.length === 0
+      roster.length === 0
         ? []
         : await db
-            .select({ id: organizationMemberships.id, fields: organizationMemberships.fields })
-            .from(organizationMemberships)
-            .where(inArray(organizationMemberships.id, ids));
-    const railsIdOf = new Map(
-      rows.map((row) => {
-        const parsed = railsUserIdSchema.safeParse(row.fields ?? {});
-        return [row.id, parsed.success ? parsed.data.legacyRailsUserId : null] as const;
-      }),
-    );
-    return grants.map((grant) =>
-      grant.membershipId ? (railsIdOf.get(grant.membershipId) ?? null) : null,
+            .select({ id: users.id, legacyRailsUserId: users.legacyRailsUserId })
+            .from(users)
+            .where(inArray(users.id, [...roster]));
+    return rosterRailsIds(
+      grants,
+      new Map(rows.map((row) => [row.id, railsUserIdOf(row.legacyRailsUserId)] as const)),
     );
   });
 }

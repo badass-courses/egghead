@@ -1045,10 +1045,34 @@ export type CliReceiptRun = {
   /** Whether the snapshot read ran in one consistent transaction. */
   readonly snapshotTransaction: boolean;
 };
+/** What an apply or resume records about itself in the receipt. */
+export type CliApplyRecord = {
+  readonly cursor: object;
+  readonly rollbackRows: number;
+  readonly cursorFile: string;
+  readonly planFile: string;
+  readonly batchSize: number;
+  readonly timing: object;
+  readonly verify: object;
+};
+/**
+ * The apply record exactly as the CLI writes it: these keys and no others. The
+ * team handover runner's precondition takes its key set from here (PR 189 r1
+ * Sol B1), so the two can't drift.
+ */
+export function cliApplyRecord(record: CliApplyRecord): CliApplyRecord {
+  return {
+    cursor: record.cursor,
+    rollbackRows: record.rollbackRows,
+    cursorFile: record.cursorFile,
+    planFile: record.planFile,
+    batchSize: record.batchSize,
+    timing: record.timing,
+    verify: record.verify,
+  };
+}
 /** A dry run names its reviewed plan file; an apply or resume records its apply. */
-export type CliReceiptOutcome =
-  | { readonly planFile: string }
-  | { readonly apply: Readonly<Record<string, unknown>> };
+export type CliReceiptOutcome = { readonly planFile: string } | { readonly apply: CliApplyRecord };
 
 /**
  * The receipt exactly as the access-delta CLI serializes it: the built receipt,

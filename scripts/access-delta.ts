@@ -95,6 +95,7 @@ import {
   applyRefusals,
   assembleCliReceipt,
   buildReceipt,
+  cliApplyRecord,
   DEFAULT_MAX_EXPORT_AGE_MS,
   DEFAULT_MAX_IDENTITY_OPS,
   defaultGateInputs,
@@ -569,7 +570,7 @@ async function main() {
       });
       const { undoRows: privateUndoRows, ...publicCursor } = result.cursor;
       outcome = {
-        apply: {
+        apply: cliApplyRecord({
           cursor: publicCursor,
           rollbackRows: privateUndoRows?.length ?? 0,
           cursorFile: cursorPath,
@@ -577,7 +578,7 @@ async function main() {
           batchSize,
           timing: result.timing,
           verify: result.verify,
-        },
+        }),
       };
       if (!result.cursor.complete) {
         console.error(

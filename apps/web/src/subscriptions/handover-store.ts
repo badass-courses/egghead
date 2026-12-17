@@ -43,6 +43,7 @@ import {
   merchantSubscription,
   organizationMemberships,
   subscription,
+  users,
 } from "../db/schema";
 import {
   EGGHEAD_SUBSCRIPTION_ENTITLEMENT,
@@ -56,6 +57,8 @@ import {
   IMPORTED_SUBSCRIPTION_SOURCE,
   planHandoverAdoption,
   planHandoverRelease,
+  railsUserIdOf,
+  rosterUserIds,
   type HandoverHold,
   type HandoverPlan,
   type HandoverRecord,
@@ -115,20 +118,6 @@ const roles = z
   .object({
     hasAccountOwnerRole: z.boolean().optional(),
     hasAccountMemberRole: z.boolean().optional(),
-  })
-  .passthrough();
-/** The import's Rails user id on a membership's fields, as a decimal string. */
-const legacyRailsUserId = z
-  .object({
-    legacyRailsUserId: z.union([
-      z.string().regex(/^[1-9]\d{0,18}$/),
-      z
-        .number()
-        .int()
-        .positive()
-        .max(Number.MAX_SAFE_INTEGER)
-        .transform((value) => String(value)),
-    ]),
   })
   .passthrough();
 /** A team holds at most 100 seats; four times that is far past any real roster. */
@@ -486,6 +475,20 @@ async function assessAdoption(
           .limit(READ_LIMIT),
       )
     : [];
+  // The roster's Rails ids, from each person's own user row, locked with the
+  // memberships (PR 189 M1 r1). Past the id limit the plan holds roster_too_large.
+  const roster = rosterUserIds(grants);
+  const rosterUsers =
+    roster.length === 0 || roster.length > HANDOVER_ID_LIST_LIMIT
+      ? []
+      : await lockIf(
+          lock,
+          transaction
+            .select({ id: users.id, legacyRailsUserId: users.legacyRailsUserId })
+            .from(users)
+            .where(inArray(users.id, [...roster]))
+            .orderBy(users.id),
+        );
   const organizationGrants = organizationId
     ? await lockIf(
         lock,
@@ -520,11 +523,9 @@ async function assessAdoption(
     grants,
     memberships: membershipRows.map((row) => {
       const parsedRoles = roles.safeParse(row.fields ?? {});
-      const railsUser = legacyRailsUserId.safeParse(row.fields ?? {});
       return {
         id: row.id,
         userId: row.userId || null,
-        railsUserId: railsUser.success ? railsUser.data.legacyRailsUserId : null,
         roles: parsedRoles.success
           ? {
               owner: parsedRoles.data.hasAccountOwnerRole === true,
@@ -541,6 +542,9 @@ async function assessAdoption(
     snapshot,
     railsHolders: parsed.railsHolders,
     railsHolderIds: parsed.railsHolderIds,
+    railsUserIds: new Map(
+      rosterUsers.map((row) => [row.id, railsUserIdOf(row.legacyRailsUserId)] as const),
+    ),
     billingInFlight: parsed.billingInFlight,
     scheduleActive: parsed.scheduleActive,
     now,

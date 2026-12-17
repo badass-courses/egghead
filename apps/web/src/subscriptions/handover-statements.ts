@@ -27,6 +27,8 @@ export const HANDOVER_STATEMENTS: readonly string[] = [
   "select `id`, `productId`, `organizationId`, `fields` from `egghead_Subscription` where `egghead_Subscription`.`merchantSubscriptionId` = ? limit ? for update",
   "select `id`, `userId` from `egghead_MerchantCustomer` where `egghead_MerchantCustomer`.`identifier` = ? limit ? for update",
   "select `id`, `userId`, `fields` from `egghead_OrganizationMembership` where `egghead_OrganizationMembership`.`organizationId` = ? order by `egghead_OrganizationMembership`.`id` limit ? for update",
+  // PR 189 M1 r1: the roster's Rails ids, from the users' own rows.
+  "select `id`, `legacyRailsUserId` from `egghead_User` where `egghead_User`.`id` in (?) order by `egghead_User`.`id` for update",
   "select `id`, `userId`, `organizationId`, `entitlementType`, `sourceType`, `sourceId` from `egghead_Entitlement` where `egghead_Entitlement`.`id` in (?) order by `egghead_Entitlement`.`id` for update",
   "select `id`, `userId`, `sourceType`, `sourceId`, `organizationId`, `deletedAt` from `egghead_Entitlement` where `egghead_Entitlement`.`id` in (?) order by `egghead_Entitlement`.`id` for update",
   "select `identifier`, `userId` from `egghead_MerchantCustomer` where `egghead_MerchantCustomer`.`id` = ? limit ? for update",
@@ -44,6 +46,7 @@ export const HANDOVER_STATEMENTS: readonly string[] = [
   "select `identifier`, `userId` from `egghead_MerchantCustomer` where `egghead_MerchantCustomer`.`id` = ? limit ?",
   "select `id`, `entitlementType`, `userId`, `organizationId`, `organizationMembershipId`, `createdAt`, `expiresAt` from `egghead_Entitlement` where (`egghead_Entitlement`.`sourceType` = ? and `egghead_Entitlement`.`sourceId` = ? and `egghead_Entitlement`.`deletedAt` is null) order by `egghead_Entitlement`.`id` limit ?",
   "select `id`, `userId`, `fields` from `egghead_OrganizationMembership` where `egghead_OrganizationMembership`.`organizationId` = ? order by `egghead_OrganizationMembership`.`id` limit ?",
+  "select `id`, `legacyRailsUserId` from `egghead_User` where `egghead_User`.`id` in (?) order by `egghead_User`.`id`",
   "select `id` from `egghead_Entitlement` where (`egghead_Entitlement`.`organizationId` = ? and `egghead_Entitlement`.`deletedAt` is null) order by `egghead_Entitlement`.`id` limit ?",
   "select `id`, `userId` from `egghead_MerchantCustomer` where `egghead_MerchantCustomer`.`identifier` = ? limit ?",
   "select `id`, `userId`, `organizationId`, `entitlementType`, `sourceType`, `sourceId` from `egghead_Entitlement` where `egghead_Entitlement`.`id` in (?) order by `egghead_Entitlement`.`id`",

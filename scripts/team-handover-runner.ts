@@ -1000,8 +1000,8 @@ async function plannedLocked(
 }
 
 /**
- * Clear one customer's desk stop (Piston, 3n4u2x2uh7j5m): only when its last run
- * ended in one, under its lock, with a value-free receipt naming the stopped
+ * Clear one customer's desk stop (Piston, 3n4u2x2uh7j5m), or a stop that moved
+ * nothing (PR 189 M3): only when its last run ended in one, under its lock, with a value-free receipt naming the stopped
  * batch, who cleared it and when. The next run of that customer may then start.
  */
 function deskClear(
@@ -1018,7 +1018,12 @@ function deskClear(
     const { receipts, records } = await provenReceipts(deps, args);
     // A batch whose receipt failed: the desk settles it here (item 14).
     const failed = fallbackOnly(saved, receipts);
-    const stop = isDeskStop(saved.outcome);
+    // A nothing-moved stop (a hold before the marker, say) keeps its customer off the
+    // list until cleared (PR 189 M3), so the desk clears it like any stop (r1 Opus residual 2).
+    // A failed receipt's clear settles it alone (r1 Sol B2), so only a run receipt on file asks this.
+    const { kind } = saved.outcome;
+    const stop =
+      isDeskStop(saved.outcome) || (!failed && NOTHING_MOVED_KINDS.some((known) => known === kind));
     // One kind of clear never stands for the other (r3 G1): the receipt first, then the stop.
     if (failed && !clearedByDesk(receipts, done, "receipt-failed")) {
       // A team that moved is never forgotten (r3 G3): its own receipt is rebuilt, or the batch waits.

@@ -622,6 +622,13 @@ await test("a nothing-moved stop leaves a customer out until the desk clears it;
     listed([failed, clear({ clearedOutcome: "write-not-landed", cleared: "receipt-failed" })]),
     ["cus_a", "cus_b"],
   );
+  // Each stop takes its own kind of clear (r1 Sol B2): a desk-stop clear never
+  // settles a failed receipt, nor a receipt-failed clear a desk stop.
+  assert.deepEqual(
+    listed([failed, clear({ clearedOutcome: "write-not-landed", cleared: "desk-stop" })]),
+    ["cus_b"],
+  );
+  assert.deepEqual(listed([held, clear({ cleared: "receipt-failed" })]), ["cus_b"]);
   // Something moved: a desk clear never puts it back.
   const adopted = run();
   assert.deepEqual(listed([adopted, clear({ clearedOutcome: "adopted", clearedGeneration: 1 })]), [
@@ -669,4 +676,39 @@ await test("recordReceipt writes the desk case before the receipt, and a retry o
   await assert.rejects(recordReceipt(out, other), ReceiptExistsError);
   assert.ok(!(await readdir(out)).includes(caseName), "no case for a receipt that was refused");
   assert.equal((await logLines()).length, 1);
+});
+
+await test("a desk case left by a crash before its receipt is replaced by the retry's own (PR 189 r1 Sol B4)", async () => {
+  const caseName = "desk-case-run-cus__a-batch-1.json";
+  const held = run({
+    outcome: { kind: "held-before-marker", stage: "preview", reasons: ["recent_stripe_event"] },
+  });
+  const aborted = run({
+    outcome: { kind: "aborted-before-write", reasons: ["seats_over_capacity"] },
+  });
+  // What a crash after the case leaves: the held run's case, no receipt, no log.
+  const first = await mkdtemp(path.join(os.tmpdir(), "handover-b4a-"));
+  await recordReceipt(first, held);
+  const crashed = await mkdtemp(path.join(os.tmpdir(), "handover-b4b-"));
+  await writeFile(path.join(crashed, caseName), await readFile(path.join(first, caseName), "utf8"));
+  // The retry ran on and stopped another way: its case replaces the stray one.
+  const recorded = await recordReceipt(crashed, aborted);
+  assert.equal(recorded?.written, true);
+  assert.deepEqual(
+    JSON.parse(await readFile(path.join(crashed, caseName), "utf8")),
+    recorded?.deskCase,
+  );
+  assert.notDeepEqual(
+    await readFile(path.join(crashed, caseName), "utf8"),
+    await readFile(path.join(first, caseName), "utf8"),
+  );
+  assert.deepEqual(
+    (await readdir(crashed)).filter((name) => name.endsWith(".tmp")),
+    [],
+    "no temp file left",
+  );
+  // The same case already there, with no receipt: kept, not rewritten.
+  const same = await mkdtemp(path.join(os.tmpdir(), "handover-b4c-"));
+  await writeFile(path.join(same, caseName), await readFile(path.join(first, caseName), "utf8"));
+  assert.equal((await recordReceipt(same, held))?.written, false);
 });

@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import { hostSha256, databaseUserSha256 } from "../apps/web/src/access/rails-access-delta-plan";
-import { analyze, assembleCliReceipt, buildReceipt, defaultGateInputs } from "./access-delta-run";
+import {
+  analyze,
+  assembleCliReceipt,
+  buildReceipt,
+  cliApplyRecord,
+  defaultGateInputs,
+} from "./access-delta-run";
 import {
   ACCESS_DELTA_RECEIPT_MAX_AGE_MS,
   EMPTY_SNAPSHOT,
@@ -33,6 +39,16 @@ const built = (mode: "dry-run" | "apply" | "resume", nowMs = NOW) =>
     gateInputs: defaultGateInputs(),
     previousBackingCounts: null,
   });
+/** A complete apply record, as the CLI writes one after a finished apply (r1 Sol B1). */
+const completeApply = cliApplyRecord({
+  cursor: { planSha256: "a".repeat(64), appliedOps: 4, totalOps: 4, complete: true },
+  rollbackRows: 4,
+  cursorFile: "/private/out/cursor.json",
+  planFile: "/private/out/plan.json",
+  batchSize: 50,
+  timing: { batches: 1, elapsedMs: 120 },
+  verify: { remainingOps: 0, verifiedUsers: 4 },
+});
 /**
  * A receipt as the access-delta CLI serializes it (PR 189 M2): its own
  * `assembleCliReceipt`, with the run fields and the dry run's plan file or the
@@ -43,9 +59,7 @@ const cliReceipt = (mode: "dry-run" | "apply" | "resume", nowMs = NOW) =>
     assembleCliReceipt(
       built(mode, nowMs),
       { analysisClock: new Date(nowMs - 120_000).toISOString(), snapshotTransaction: true },
-      mode === "dry-run"
-        ? { planFile: "/private/out/plan.json" }
-        : { apply: { cursorFile: "/private/out/cursor.json", batchSize: 50 } },
+      mode === "dry-run" ? { planFile: "/private/out/plan.json" } : { apply: completeApply },
     ),
   );
 const written: Record<string, unknown> = JSON.parse(cliReceipt("dry-run"));
@@ -378,4 +392,20 @@ await test("S5 runner: a receipt the access-delta CLI wrote passes, dry run or a
     ok: false,
     refusal: "access-delta-receipt-format",
   });
+});
+
+await test("S5 runner: an apply receipt's apply record has exactly the CLI's keys and kinds (PR 189 r1 Sol B1)", () => {
+  const applied: Record<string, unknown> = JSON.parse(cliReceipt("apply"));
+  const withApply = (apply: unknown) => check(JSON.stringify({ ...applied, apply }));
+  assert.equal(withApply(completeApply).ok, true);
+  const { verify: _verify, ...noVerify } = completeApply;
+  for (const [name, apply] of [
+    ["no verify", noVerify],
+    ["an extra key", { ...completeApply, note: "x" }],
+    ["an empty record", {}],
+    ["a cursor that's not an object", { ...completeApply, cursor: "done" }],
+    ["a batch size that's an object", { ...completeApply, batchSize: {} }],
+    ["no record", null],
+  ] as const)
+    assert.deepEqual(withApply(apply), { ok: false, refusal: "access-delta-receipt-format" }, name);
 });
