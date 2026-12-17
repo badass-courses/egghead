@@ -56,6 +56,56 @@ export type ImportedMembership = {
   readonly roles: { readonly owner: boolean; readonly member: boolean } | null;
 };
 
+/**
+ * The roster: each member grant's person, once, in grant order (PR 189 M1). The
+ * one definition adoption and the runner's facts both use, so the facts never
+ * call a roster projected that adoption would hold (r1 Opus residual 4).
+ */
+export function rosterUserIds(
+  grants: readonly { readonly userId: string | null }[],
+): readonly string[] {
+  return [...new Set(grants.flatMap((grant) => (grant.userId === null ? [] : [grant.userId])))];
+}
+
+/**
+ * The roster's Rails user ids (PR 189 M1, r1): each person's own
+ * `egghead_User.legacyRailsUserId`, the generated column over the import's user
+ * fields, keyed by CourseBuilder user id. Null where the user has none.
+ */
+export function rosterRailsIds(
+  grants: readonly { readonly userId: string | null }[],
+  railsUserIds: ReadonlyMap<string, string | null>,
+): readonly (string | null)[] {
+  return rosterUserIds(grants).map((userId) => railsUserIds.get(userId) ?? null);
+}
+
+/** A stored `legacyRailsUserId` as a Rails id: a positive decimal string, else null. */
+export function railsUserIdOf(value: string | null): string | null {
+  return value !== null && /^[1-9]\d{0,18}$/.test(value) ? value : null;
+}
+
+/**
+ * The roster has drifted from Rails (PR 189 M1): the Rails `account_member`
+ * holders' user ids are not exactly the imported roster's Rails user ids. A
+ * roster member with no Rails id is drift too. Counts alone can't see a
+ * same-size swap, so this compares identities. Shared by adoption (inside its
+ * transaction) and the runner's facts (`seatsProjectedToCb`).
+ */
+export function rosterDrift(
+  railsHolderIds: readonly string[],
+  rosterIds: readonly (string | null)[],
+): boolean {
+  if (rosterIds.some((railsId) => railsId === null)) return true;
+  const rails = new Set(railsHolderIds);
+  const roster = new Set(rosterIds);
+  return (
+    rails.size !== railsHolderIds.length ||
+    roster.size !== rosterIds.length ||
+    rails.size !== roster.size ||
+    [...roster].some((railsId) => railsId === null || !rails.has(railsId))
+  );
+}
+
 /** Every reason a team stays on Rails, by name. Value-free. */
 export type HandoverHold =
   | "no_imported_grants"
@@ -75,6 +125,8 @@ export type HandoverHold =
   | "membership_mismatch"
   /** Rails counts a different number of members than the import projected. */
   | "roster_unmapped"
+  /** Rails' member user ids are not the imported roster's Rails user ids (PR 189 M1). */
+  | "roster_drift"
   | "owner_not_unique"
   /** A locking read hit its limit; rows past it would be missed (R3). */
   | "read_truncated"
@@ -139,6 +191,10 @@ export function planHandoverAdoption(input: {
   readonly truncated: boolean;
   readonly snapshot: SubscriptionSnapshot;
   readonly railsHolders: number;
+  /** Rails' `account_member` holders' user ids, read with the count (PR 189 M1). */
+  readonly railsHolderIds: readonly string[];
+  /** The roster's users' Rails ids, read locked from `egghead_User` (`rosterRailsIds`). */
+  readonly railsUserIds: ReadonlyMap<string, string | null>;
   /** From the runner's Stripe read; see the `billing_in_flight` hold. */
   readonly billingInFlight: boolean;
   /** From the runner's Stripe read; see the `schedule_active` hold. */
@@ -193,9 +249,14 @@ export function planHandoverAdoption(input: {
     const at = grant.createdAt.getTime();
     members.set(grant.userId, Math.min(members.get(grant.userId) ?? at, at));
   }
-  const roster = new Set(members.keys());
+  // The shared roster definition (r2 S3): the same people the facts compare and
+  // drift is judged over, so the checks below can never use another roster.
+  const roster = new Set(rosterUserIds(grants));
   if (!sameSet(roster, flagged)) holds.add("roster_mismatch");
   if (roster.size !== input.railsHolders) holds.add("roster_unmapped");
+  // By identity, from each roster member's own locked user row (M1).
+  if (rosterDrift(input.railsHolderIds, rosterRailsIds(grants, input.railsUserIds)))
+    holds.add("roster_drift");
   // R2 (revised, Piston 2026-12-16): nobody's team access changes at adoption.
   // An owner who is not a Rails member has no team access today, so they are
   // adopted seatless (CourseBuilder owners need no seat); a member owner keeps

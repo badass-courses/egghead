@@ -1038,6 +1038,61 @@ export function defaultGateInputs(overrides: Partial<GateInputs> = {}): GateInpu
   );
 }
 
+/** The CLI's run fields on every receipt it writes. */
+export type CliReceiptRun = {
+  /** The analysis clock, ISO. */
+  readonly analysisClock: string;
+  /** Whether the snapshot read ran in one consistent transaction. */
+  readonly snapshotTransaction: boolean;
+};
+/** What an apply or resume records about itself in the receipt. */
+export type CliApplyRecord = {
+  readonly cursor: object;
+  readonly rollbackRows: number;
+  readonly cursorFile: string;
+  readonly planFile: string;
+  readonly batchSize: number;
+  readonly timing: object;
+  readonly verify: object;
+};
+/**
+ * The apply record exactly as the CLI writes it: these keys and no others. The
+ * team handover runner's precondition takes its key set from here (PR 189 r1
+ * Sol B1), so the two can't drift.
+ */
+export function cliApplyRecord(record: CliApplyRecord): CliApplyRecord {
+  return {
+    cursor: record.cursor,
+    rollbackRows: record.rollbackRows,
+    cursorFile: record.cursorFile,
+    planFile: record.planFile,
+    batchSize: record.batchSize,
+    timing: record.timing,
+    verify: record.verify,
+  };
+}
+/** A dry run names its reviewed plan file; an apply or resume records its apply. */
+export type CliReceiptOutcome = { readonly planFile: string } | { readonly apply: CliApplyRecord };
+
+/**
+ * The receipt exactly as the access-delta CLI serializes it: the built receipt,
+ * the run's fields, and the dry run's plan file or the apply's record. The one
+ * shape the CLI writes and the team handover runner's precondition checks
+ * (PR 189 M2), so the two can't drift.
+ */
+export function assembleCliReceipt(
+  built: ReturnType<typeof buildReceipt>,
+  run: CliReceiptRun,
+  outcome: CliReceiptOutcome,
+): Readonly<Record<string, unknown>> {
+  return {
+    ...built,
+    analysisClock: run.analysisClock,
+    snapshotTransaction: run.snapshotTransaction,
+    ...outcome,
+  };
+}
+
 export function buildReceipt(
   railsExport: RailsAccessExport,
   analysis: DeltaAnalysis,

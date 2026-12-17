@@ -12,7 +12,7 @@ import { drizzle, type MySql2Database } from "drizzle-orm/mysql2";
 // Load the narrow transport overload for every TS entry, including root scripts.
 import type { AuthDrizzleTransport } from "./auth-drizzle-transport";
 
-import { getEggheadMysqlPool } from "./local-docker";
+import { closeEggheadMysqlPool, getEggheadMysqlPool } from "./local-docker";
 import { getAuthMysqlPool, type AuthSqlPool } from "./auth-database";
 import {
   isConstrainedAuthEnabled,
@@ -38,6 +38,12 @@ export function getEggheadDatabase() {
   database = drizzle(getEggheadMysqlPool(), { mode: "default", schema });
 
   return database;
+}
+
+/** Drop the site database and end its pool, so a CLI can exit (PR 189 M9). Safe to call twice. */
+export async function closeEggheadDatabase(): Promise<void> {
+  database = null;
+  await closeEggheadMysqlPool();
 }
 
 /**

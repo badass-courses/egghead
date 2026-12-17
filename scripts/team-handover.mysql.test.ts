@@ -55,6 +55,18 @@ const { SubscriptionDataError, reportSubscriptionAlert } =
 const { ACCESS_ENTITLEMENT_ROWS_SQL } = await import("../apps/web/src/access/evaluate");
 const { mapInOrder } = await import("../apps/web/src/subscriptions/grants/in-order");
 const lifecycle = await import("../apps/web/src/subscriptions/lifecycle");
+const { sweepOverCapacity } = await import("../apps/web/src/subscriptions/over-capacity-sweep");
+const {
+  countMapRows,
+  readAdoptedPeriodEnd,
+  readBackHandover,
+  readBackRelease,
+  readConnectionUser,
+  readRestorationSet,
+  readRosterRailsIds,
+} = await import("../apps/web/src/subscriptions/handover-readback");
+const { getEggheadDatabase } = await import("../apps/web/src/db/adapter");
+const { getOwnedTeamSubscription } = await import("../apps/web/src/subscriptions/team");
 type SubscriptionSnapshot = z.infer<typeof lifecycle.subscriptionSnapshotSchema>;
 
 const NOW = Date.parse("2026-11-18T12:00:00.000Z");
@@ -108,6 +120,10 @@ type Team = {
   readonly owner: string;
   readonly members: readonly string[];
   readonly people: readonly string[];
+  /** The members' Rails user ids, as Rails' account_member holders (PR 189 M1). */
+  readonly railsIds: readonly string[];
+  /** Every person's Rails user id, as the import writes it on their membership. */
+  readonly railsIdOf: ReadonlyMap<string, string>;
   readonly sourceId: string;
   readonly organizationId: string;
   readonly stripeSubscriptionId: string;
@@ -132,18 +148,30 @@ async function importedTeam(input: {
   const people = [...new Set([...owners, ...members, ...(input.bystanders ?? []).map(user)])];
   const organizationId = `eh_org_${RUN}_${n}`;
   const sourceId = `${RUN_NUMBER}${n}`;
+  // Unique across the run: egghead_User.legacyRailsUserId is a unique column.
+  const railsIdOf = new Map(
+    people.map((id, index) => [id, `1${RUN_NUMBER}${n}${String(index + 1).padStart(3, "0")}`]),
+  );
   const team: Team = {
     n,
     owner,
     members,
     people,
+    railsIds: members.map((id) => railsIdOf.get(id) ?? "0"),
+    railsIdOf,
     sourceId,
     organizationId,
     stripeSubscriptionId: `sub_${RUN}x${n}`,
     customerId: `cus_${RUN}x${n}`,
   };
-  await pool.query("INSERT INTO egghead_User (id, email) VALUES ?", [
-    people.map((id) => [id, `${id}@example.test`]),
+  // The import writes the Rails id on the user's fields; egghead_User.legacyRailsUserId
+  // is generated from it. Memberships carry none (PR 189 M1 r1).
+  await pool.query("INSERT INTO egghead_User (id, email, fields) VALUES ?", [
+    people.map((id) => [
+      id,
+      `${id}@example.test`,
+      JSON.stringify({ legacyRailsUserId: railsIdOf.get(id) }),
+    ]),
   ]);
   await pool.query("INSERT INTO egghead_Organization (id, name) VALUES (?, ?)", [
     organizationId,
@@ -222,6 +250,7 @@ const adopt = (
   team: Team,
   options: {
     holders?: number;
+    railsHolderIds?: readonly string[];
     snapshot?: Partial<SubscriptionSnapshot>;
     owner?: "cb" | "rails";
     customerId?: string;
@@ -235,6 +264,7 @@ const adopt = (
     stripeSubscriptionId: team.stripeSubscriptionId,
     productId: options.productId ?? PRODUCT,
     railsHolders: options.holders ?? team.members.length,
+    railsHolderIds: options.railsHolderIds ?? team.railsIds,
     billingInFlight: options.billingInFlight ?? false,
     scheduleActive: options.scheduleActive ?? false,
     snapshot: snapshot(team, { stripeCustomerId: customerId, ...options.snapshot }),
@@ -350,14 +380,36 @@ async function assertOnlyTeamChanged(team: Team, keys: readonly string[]) {
   }
 }
 
+/** An adoption's answer without its counts, for tests about which row it is. */
+function rowOf(result: Awaited<ReturnType<typeof adopt>>) {
+  return result.status === "adopted"
+    ? { status: result.status, subscriptionId: result.subscriptionId }
+    : result;
+}
+
+/** A preview's counts, in adoption's shape. */
+function countsOf(prediction: Awaited<ReturnType<typeof preview>>) {
+  return prediction.status === "would-adopt"
+    ? {
+        grantsWritten: prediction.grantsWritten,
+        grantsClosed: prediction.grantsClosed,
+        membershipsCleared: prediction.membershipsCleared,
+      }
+    : null;
+}
+
 await test("adoption switches access in one step, changes nobody's access, and a replay changes nothing", async () => {
   const team = await importedTeam({ members: ["owner", "a", "b"] });
   const before = await accessOf(team.people);
   assert.ok(Object.values(before).every(Boolean));
+  const imported = (await liveImported(team)).length;
   const adopted = await adopt(team);
   assert.deepEqual(adopted, {
     status: "adopted",
     subscriptionId: handoverRowIds(team.stripeSubscriptionId, team.customerId).subscription,
+    adoptedAt: NOW,
+    // What it wrote (item 18): a grant and a cleared flag per member, every imported grant closed.
+    counts: { grantsWritten: 3, grantsClosed: imported, membershipsCleared: 3 },
   });
   assert.deepEqual(await courseBuilderGrants(team), sorted(team.members));
   assert.deepEqual(await liveImported(team), []);
@@ -540,7 +592,13 @@ await test("every hold writes nothing at all and names its reason", async () => 
   await pool.query("UPDATE egghead_Entitlement SET deletedAt = NOW(3) WHERE id = ?", [
     `eh_ent_${swapped.members[1] ?? ""}`,
   ]);
-  hold("grant users and flag users differ", () => adopt(swapped), "roster_mismatch");
+  // Rails' members are still owner and a, so the roster has drifted by identity too (M1).
+  hold(
+    "grant users and flag users differ",
+    () => adopt(swapped),
+    "roster_drift",
+    "roster_mismatch",
+  );
   const shared = await importedTeam({ members: ["owner", "a"] });
   await pool.query(
     "INSERT INTO egghead_Entitlement (id, entitlementType, userId, organizationId, sourceType, sourceId, expiresAt) VALUES (?, 'egghead_all_access_subscription', NULL, ?, 'rails_account_subscription', '999999999', ?)",
@@ -558,6 +616,7 @@ await test("every hold writes nothing at all and names its reason", async () => 
     "organization_grant_not_unique",
     "read_truncated",
     // The bulk rows sort first, so the truncated read also misses the members.
+    "roster_drift",
     "roster_mismatch",
     // 400 grants to close is also past the writer's id limit (r2 N1).
     "roster_too_large",
@@ -731,7 +790,7 @@ await test("a handback restores exactly what adoption recorded, drift included, 
   assert.deepEqual(changed(settled, await dump()), []);
 
   // A second handover adopts the Rails roster as it now stands.
-  assert.deepEqual(await adopt(team), {
+  assert.deepEqual(rowOf(await adopt(team)), {
     status: "adopted",
     subscriptionId: adopted.subscriptionId,
   });
@@ -1018,6 +1077,7 @@ await test("adoption reads the clock after its locks: a lock wait past paid-thro
     stripeSubscriptionId: team.stripeSubscriptionId,
     productId: PRODUCT,
     railsHolders: team.members.length,
+    railsHolderIds: team.railsIds,
     billingInFlight: false,
     scheduleActive: false,
     snapshot: snapshot(team),
@@ -1228,4 +1288,830 @@ await test("a handback of a record with empty lists is malformed: refused, alert
   assert.deepEqual(changed(before, await dump()), []);
 });
 
-await pool.end();
+// S5 runner, ruling 1: `previewHandover` runs adoption's reads and plan with no
+// lock and no write, on select-only allowlist entries.
+const { HANDOVER_WRITER } = await import("../apps/web/src/subscriptions/handover-statements");
+const { membershipConnection } = await import("../apps/web/src/subscriptions/writer-connection");
+const { statementTemplate } = await import("../apps/web/src/subscriptions/writer-statements");
+const { drizzle } = await import("drizzle-orm/mysql2");
+const dbSchema = await import("../apps/web/src/db/schema");
+
+/** A handover store on the same allowlist that records every statement it sends. */
+function recordingHandoverStore() {
+  const seen: string[] = [];
+  const guarded = membershipConnection(pool, {
+    statement: (statement) => {
+      seen.push(statementTemplate(statement));
+      return HANDOVER_WRITER.statement(statement);
+    },
+    binds: HANDOVER_WRITER.binds,
+  });
+  const recorder = createHandoverStore(
+    drizzle(guarded, { mode: "planetscale", schema: dbSchema }),
+    () => NOW,
+  );
+  return { recorder, seen };
+}
+
+const preview = (
+  recorder: ReturnType<typeof createHandoverStore>,
+  team: Team,
+  options: {
+    holders?: number;
+    railsHolderIds?: readonly string[];
+    snapshot?: Partial<SubscriptionSnapshot>;
+    billingInFlight?: boolean;
+  } = {},
+) =>
+  recorder.previewHandover({
+    stripeSubscriptionId: team.stripeSubscriptionId,
+    productId: PRODUCT,
+    railsHolders: options.holders ?? team.members.length,
+    railsHolderIds: options.railsHolderIds ?? team.railsIds,
+    billingInFlight: options.billingInFlight ?? false,
+    scheduleActive: false,
+    stripeCustomerId: team.customerId,
+    snapshot: snapshot(team, options.snapshot),
+  });
+
+/** A plain read: a select with no lock, or the transaction's own begin and end. */
+const plainRead = (statement: string) =>
+  ["begin", "commit", "rollback"].includes(statement) ||
+  (/^select /i.test(statement) && !/ for update$/i.test(statement));
+
+await test("S5 runner: the preview predicts adoption, sends only plain selects, and writes nothing", async () => {
+  const { recorder, seen } = recordingHandoverStore();
+  const team = await importedTeam({ members: ["owner", "a", "b"] });
+  const before = await dump();
+  const predicted = await preview(recorder, team);
+  assert.deepEqual(changed(before, await dump()), [], "the preview wrote nothing");
+  assert.ok(seen.length > 0);
+  assert.deepEqual(
+    seen.filter((statement) => !plainRead(statement)),
+    [],
+    "every statement is a plain select",
+  );
+  const flagsBefore = await memberFlags(team);
+  const importedBefore = await liveImported(team);
+  const actual = await adopt(team);
+  assert.equal(actual.status, "adopted");
+  const flagsAfter = await memberFlags(team);
+  assert.deepEqual(predicted, {
+    status: "would-adopt",
+    railsSourceId: team.sourceId,
+    organizationId: team.organizationId,
+    seats: 3,
+    grantsWritten: (await courseBuilderGrants(team)).length,
+    grantsClosed: importedBefore.length - (await liveImported(team)).length,
+    membershipsCleared: Object.keys(flagsBefore).filter(
+      (userId) => flagsBefore[userId] === "true" && flagsAfter[userId] === "false",
+    ).length,
+  });
+  // Adoption reports what it wrote, which the database just showed (item 18).
+  assert.deepEqual(actual.status === "adopted" && actual.counts, countsOf(predicted));
+  // After adoption the preview reports it, still writing nothing.
+  const adopted = await dump();
+  assert.equal((await preview(recorder, team)).status, "already-adopted");
+  assert.deepEqual(changed(adopted, await dump()), []);
+  assert.deepEqual(
+    seen.filter((statement) => !plainRead(statement)),
+    [],
+  );
+});
+
+await test("S5 runner: the preview holds for the same reasons adoption does, writing nothing", async () => {
+  const { recorder, seen } = recordingHandoverStore();
+  const cases: Array<[Team, Parameters<typeof preview>[2]]> = [
+    [await importedTeam({ members: ["owner", "a", "b"] }), { holders: 4 }],
+    [await importedTeam({ members: ["owner", "a", "b"] }), { snapshot: { seats: 2 } }],
+    [await importedTeam({ members: ["owner", "a"] }), { billingInFlight: true }],
+  ];
+  const unmapped = await importedTeam({ members: ["owner", "a"], mapped: false });
+  const before = await dump();
+  const previews = await Promise.all(
+    cases.map(([team, options]) => preview(recorder, team, options)),
+  );
+  assert.equal((await preview(recorder, unmapped)).status, "not-mapped");
+  assert.deepEqual(changed(before, await dump()), [], "no preview wrote anything");
+  assert.deepEqual(previews, [
+    { status: "held", holds: ["roster_unmapped"] },
+    { status: "held", holds: ["seats_over_capacity"] },
+    { status: "held", holds: ["billing_in_flight"] },
+  ]);
+  const adopted = await Promise.all(cases.map(([team, options]) => adopt(team, options)));
+  assert.deepEqual(adopted, previews, "adoption holds for exactly the previewed reasons");
+  assert.deepEqual(
+    seen.filter((statement) => !plainRead(statement)),
+    [],
+  );
+});
+
+await test("S5 runner: the preview takes no lock, so it never waits on adoption's locks", async () => {
+  const { recorder } = recordingHandoverStore();
+  const team = await importedTeam({ members: ["owner", "a"] });
+  const holder = await pool.getConnection();
+  try {
+    await holder.query("BEGIN");
+    await holder.query(
+      "SELECT sourceId FROM GrantSubscriptionMap WHERE stripeSubscriptionId = ? FOR UPDATE",
+      [team.stripeSubscriptionId],
+    );
+    await holder.query(
+      "SELECT id FROM egghead_Entitlement WHERE organizationId = ? AND deletedAt IS NULL FOR UPDATE",
+      [team.organizationId],
+    );
+    const timeout = new Promise<"blocked">((resolve) => {
+      setTimeout(() => resolve("blocked"), 3000).unref();
+    });
+    const result = await Promise.race([
+      preview(recorder, team).then((value) => value.status),
+      timeout,
+    ]);
+    assert.equal(result, "would-adopt");
+  } finally {
+    await holder.query("ROLLBACK");
+    holder.release();
+  }
+});
+
+// S5 runner §5: the over-capacity backstop. The entry alert is dropped by
+// writing the over-capacity state directly; the sweep raises it again.
+await test("S5 runner: the sweep alerts once for an adopted team over its seats, and not for one at capacity or released", async () => {
+  const localId = (team: Team) =>
+    handoverRowIds(team.stripeSubscriptionId, team.customerId).subscription;
+  const setSeats = (team: Team, seats: number) =>
+    pool.query(
+      "UPDATE egghead_Subscription SET fields = JSON_SET(fields, '$.membershipState.seats', ?) WHERE id = ?",
+      [seats, localId(team)],
+    );
+  const over = await importedTeam({ members: ["owner", "a", "b"] });
+  const atCapacity = await importedTeam({ members: ["owner", "a", "b"] });
+  const released = await importedTeam({ members: ["owner", "a", "b"] });
+  const adopted = await Promise.all([over, atCapacity, released].map((team) => adopt(team)));
+  assert.deepEqual(
+    adopted.map((result) => result.status),
+    ["adopted", "adopted", "adopted"],
+  );
+  assert.equal((await release(released)).status, "released");
+  await setSeats(over, 2);
+  await setSeats(atCapacity, 3);
+  await setSeats(released, 1);
+
+  const lines: string[] = [];
+  const receipts: string[] = [];
+  const original = console.error;
+  const originalInfo = console.info;
+  console.error = (...args: unknown[]) => {
+    lines.push(args.map(String).join(" "));
+  };
+  console.info = (...args: unknown[]) => {
+    receipts.push(args.map(String).join(" "));
+  };
+  const before = await dump();
+  try {
+    const result = await sweepOverCapacity();
+    const mine = new Set([over, atCapacity, released].map(localId));
+    assert.deepEqual(
+      result.overCapacity.filter((id) => mine.has(id)),
+      [localId(over)],
+    );
+    assert.equal(result.undecodable, 0);
+    assert.equal(result.truncated, false);
+    // Chunk 3 r1 item 14: one count-only summary receipt per sweep, no ids.
+    assert.deepEqual(
+      receipts.filter((line) => line.includes("receipt=team-over-capacity-sweep")),
+      [
+        `[egghead-subscriptions] receipt=team-over-capacity-sweep ${JSON.stringify({
+          scanned: result.scanned,
+          overCapacity: result.overCapacity.length,
+          undecodable: 0,
+        })}`,
+      ],
+    );
+  } finally {
+    console.error = original;
+    console.info = originalInfo;
+  }
+  assert.deepEqual(changed(before, await dump()), [], "the sweep writes nothing");
+  const about = (team: Team) => lines.filter((line) => line.includes(localId(team)));
+  assert.deepEqual(about(over), [
+    `[egghead-subscriptions] alert=team-over-capacity {"subscriptionId":"${localId(over)}","via":"sweep"}`,
+  ]);
+  assert.deepEqual(about(atCapacity), []);
+  assert.deepEqual(about(released), []);
+});
+
+await test("S5 runner: the sweep counts an undecodable adopted row and alerts when it stops at its limit", async () => {
+  const team = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(team)).status, "adopted");
+  const id = handoverRowIds(team.stripeSubscriptionId, team.customerId).subscription;
+  await pool.query(
+    "UPDATE egghead_Subscription SET fields = JSON_SET(fields, '$.membershipState.seats', 'many') WHERE id = ?",
+    [id],
+  );
+  const lines: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => {
+    lines.push(args.map(String).join(" "));
+  };
+  try {
+    const all = await sweepOverCapacity();
+    assert.ok(all.undecodable >= 1);
+    assert.ok(lines.some((line) => line.includes("alert=team-over-capacity-sweep-undecodable")));
+    assert.ok(
+      lines.every((line) => !line.includes(id)),
+      "an undecodable row is counted, not named",
+    );
+    const capped = await sweepOverCapacity(undefined, 1);
+    assert.equal(capped.truncated, true);
+    assert.equal(capped.scanned, 1);
+    assert.ok(
+      lines.includes(
+        '[egghead-subscriptions] alert=team-over-capacity-sweep-truncated {"limit":1}',
+      ),
+    );
+  } finally {
+    console.error = original;
+    await pool.query(
+      "UPDATE egghead_Subscription SET fields = JSON_SET(fields, '$.membershipState.seats', 3) WHERE id = ?",
+      [id],
+    );
+  }
+});
+
+// Sol chunk 1 r1 finding: on re-adoption the projection rows already exist
+// (closed by the handback) and are reopened, not inserted. The preview must
+// still predict exactly what adoption does.
+await test("S5 runner: the preview predicts a re-adoption, whose projection rows are reopened, and writes nothing", async () => {
+  const { recorder, seen } = recordingHandoverStore();
+  const team = await importedTeam({ members: ["owner", "a", "b"] });
+  const first = await adopt(team);
+  assert.equal(first.status, "adopted");
+  assert.equal((await release(team)).status, "released");
+  assert.deepEqual(
+    await courseBuilderGrants(team),
+    [],
+    "the handback closed CourseBuilder's grants",
+  );
+  const before = await dump();
+  const predicted = await preview(recorder, team);
+  assert.deepEqual(changed(before, await dump()), [], "the preview wrote nothing");
+  assert.deepEqual(
+    seen.filter((statement) => !plainRead(statement)),
+    [],
+  );
+  const flagsBefore = await memberFlags(team);
+  const importedBefore = await liveImported(team);
+  const again = await adopt(team);
+  assert.deepEqual(rowOf(again), rowOf(first), "the same subscription row, re-adopted");
+  const flagsAfter = await memberFlags(team);
+  assert.deepEqual(predicted, {
+    status: "would-adopt",
+    railsSourceId: team.sourceId,
+    organizationId: team.organizationId,
+    seats: 3,
+    grantsWritten: (await courseBuilderGrants(team)).length,
+    grantsClosed: importedBefore.length - (await liveImported(team)).length,
+    membershipsCleared: Object.keys(flagsBefore).filter(
+      (userId) => flagsBefore[userId] === "true" && flagsAfter[userId] === "false",
+    ).length,
+  });
+  assert.equal(predicted.status === "would-adopt" && predicted.grantsWritten, 3);
+  assert.deepEqual(again.status === "adopted" && again.counts, countsOf(predicted));
+});
+
+await test("S5 runner: on a re-adoption whose closed grant moved organization, the preview holds as adoption does", async () => {
+  const { recorder } = recordingHandoverStore();
+  const team = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(team)).status, "adopted");
+  assert.equal((await release(team)).status, "released");
+  await pool.query("INSERT INTO egghead_Organization (id, name) VALUES (?, 'elsewhere')", [
+    `${team.organizationId}_p`,
+  ]);
+  await pool.query(
+    "UPDATE egghead_Entitlement SET organizationId = ? WHERE sourceType = 'stripe_subscription' AND sourceId = ? AND userId = ?",
+    [
+      `${team.organizationId}_p`,
+      handoverRowIds(team.stripeSubscriptionId, team.customerId).subscription,
+      team.owner,
+    ],
+  );
+  const before = await dump();
+  const predicted = await preview(recorder, team);
+  assert.deepEqual(predicted, { status: "held", holds: ["readoption_organization_changed"] });
+  assert.deepEqual(await adopt(team), predicted);
+  assert.deepEqual(changed(before, await dump()), []);
+});
+
+type ResolveTeam = (
+  ownerId: string,
+) => Promise<{ readonly id: string; readonly stripeSubscriptionId: string } | null>;
+const readBack = (team: Team, resolveTeam: ResolveTeam = getOwnedTeamSubscription) =>
+  readBackHandover(team.stripeSubscriptionId, {
+    db: getEggheadDatabase(),
+    resolveTeam,
+    now: () => NOW,
+  });
+const resolvesNothing: ResolveTeam = async () => null;
+
+await test("S5 runner: the read-backs run in a transaction the server keeps read-only (chunk 3 r1 item 16)", async () => {
+  const { sql } = await import("drizzle-orm");
+  const team = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(team)).status, "adopted");
+  const db = getEggheadDatabase();
+  const original = db.transaction.bind(db);
+  // MySQL's ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION, nothing else.
+  const READ_ONLY_REFUSAL = 1792;
+  const refusals: unknown[] = [];
+  // After each read, try a harmless write in the very transaction it opened.
+  const probe: typeof original = (run, config) =>
+    original(async (transaction) => {
+      const result = await run(transaction);
+      refusals.push(
+        await transaction
+          .execute(sql`UPDATE egghead_Subscription SET status = status WHERE id = 'no-such-row'`)
+          .then(
+            () => "written",
+            (error: unknown) => Reflect.get(Object(error), "errno"),
+          ),
+      );
+      return result;
+    }, config);
+  db.transaction = probe;
+  try {
+    assert.deepEqual(await readBack(team), [], "it still reads an adoption back clean");
+    await readBackRelease(team.stripeSubscriptionId, null);
+    assert.equal(await readAdoptedPeriodEnd(team.stripeSubscriptionId), PERIOD_END);
+    assert.ok(await readRestorationSet(team.stripeSubscriptionId));
+    assert.equal(await countMapRows([team.stripeSubscriptionId]), 1);
+    assert.ok((await readConnectionUser()).length > 0);
+    assert.ok(await readRosterRailsIds(team.sourceId));
+  } finally {
+    db.transaction = original;
+  }
+  assert.deepEqual(
+    refusals,
+    Array.from({ length: 7 }, () => READ_ONLY_REFUSAL),
+    "the server refused the write in all seven, as read-only",
+  );
+});
+
+await test("S5 runner: the renewal read gives the adopted row's period end, and nothing once released (chunk 4c)", async () => {
+  const team = await importedTeam({ members: ["owner", "a"] });
+  assert.equal(await readAdoptedPeriodEnd(team.stripeSubscriptionId), null, "not adopted yet");
+  assert.equal((await adopt(team)).status, "adopted");
+  assert.equal(await readAdoptedPeriodEnd(team.stripeSubscriptionId), PERIOD_END);
+  assert.equal((await release(team)).status, "released");
+  assert.equal(await readAdoptedPeriodEnd(team.stripeSubscriptionId), null, "released");
+});
+
+await test("S5 runner: the read-back passes an adoption, /team included, and names each broken fact", async () => {
+  const clean = await importedTeam({ members: ["owner", "a", "b"] });
+  assert.equal((await adopt(clean)).status, "adopted");
+  assert.deepEqual(await readBack(clean), [], "a clean adoption reads back clean, /team resolving");
+  assert.deepEqual(await readBack(clean, resolvesNothing), ["team-unresolved"]);
+
+  const reopened = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(reopened)).status, "adopted");
+  await pool.query(
+    "UPDATE egghead_Entitlement SET deletedAt = NULL WHERE sourceType = 'rails_account_subscription' AND sourceId = ? AND userId IS NOT NULL",
+    [reopened.sourceId],
+  );
+  assert.deepEqual(await readBack(reopened), ["imported-grants-open"]);
+
+  const flagged = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(flagged)).status, "adopted");
+  await pool.query(
+    "UPDATE egghead_OrganizationMembership SET fields = JSON_SET(fields, '$.hasAccountMemberRole', CAST('true' AS JSON)) WHERE id = ?",
+    [`eh_orgmem_${flagged.members[1] ?? ""}`],
+  );
+  assert.deepEqual(await readBack(flagged), ["member-flags-set"]);
+
+  const ungranted = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(ungranted)).status, "adopted");
+  await pool.query(
+    "UPDATE egghead_Entitlement SET deletedAt = NOW() WHERE sourceType = 'stripe_subscription' AND sourceId = ? AND userId = ?",
+    [
+      handoverRowIds(ungranted.stripeSubscriptionId, ungranted.customerId).subscription,
+      ungranted.members[1] ?? "",
+    ],
+  );
+  assert.deepEqual(await readBack(ungranted), ["grants-not-roster"]);
+
+  const released = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(released)).status, "adopted");
+  assert.equal((await release(released)).status, "released");
+  assert.deepEqual(await readBack(released), ["record-not-adopted"]);
+
+  const never = await importedTeam({ members: ["owner"] });
+  assert.deepEqual(await readBack(never), ["row-missing"]);
+});
+
+const ALL_RELEASED = {
+  rowReleased: true,
+  importedGrantsReopened: true,
+  memberFlagsRestored: true,
+} as const;
+const NOTHING_RELEASED = {
+  rowReleased: false,
+  importedGrantsReopened: false,
+  memberFlagsRestored: false,
+} as const;
+
+await test("S5 runner: the release read-back proves a handback and names each broken fact (chunk 4)", async () => {
+  const clean = await importedTeam({ members: ["owner", "a", "b"] });
+  assert.equal((await adopt(clean)).status, "adopted");
+  const cleanSet = await readRestorationSet(clean.stripeSubscriptionId);
+  assert.ok(cleanSet && cleanSet.grantIds.length > 0, "an adopted team has a set to restore");
+  assert.deepEqual(
+    await readBackRelease(clean.stripeSubscriptionId, cleanSet),
+    {
+      rowReleased: false,
+      importedGrantsReopened: false,
+      memberFlagsRestored: false,
+    },
+    "an adopted team is not released",
+  );
+  assert.equal((await release(clean)).status, "released");
+  assert.equal(await readRestorationSet(clean.stripeSubscriptionId), null, "nothing once released");
+  assert.deepEqual(await readBackRelease(clean.stripeSubscriptionId, cleanSet), ALL_RELEASED);
+  assert.deepEqual(
+    await readBackRelease(clean.stripeSubscriptionId, null),
+    { ...NOTHING_RELEASED, rowReleased: true },
+    "no set read before the release proves no restoration",
+  );
+  // A record whose list lost member grants after the release doesn't match the set read before it.
+  const [stored] = await rows(
+    "SELECT s.id, s.fields FROM egghead_Subscription s JOIN egghead_MerchantSubscription m ON m.id = s.merchantSubscriptionId WHERE m.identifier = ?",
+    [clean.stripeSubscriptionId],
+  );
+  const storedFields = z
+    .object({
+      handover: z
+        .object({ closedGrants: z.array(z.object({ userId: z.unknown() }).passthrough()) })
+        .passthrough(),
+    })
+    .passthrough()
+    .parse(
+      typeof stored?.["fields"] === "string" ? JSON.parse(stored["fields"]) : stored?.["fields"],
+    );
+  const kept = storedFields.handover.closedGrants.filter((grant) => grant.userId === null);
+  assert.ok(kept.length < storedFields.handover.closedGrants.length, "a member grant to drop");
+  await pool.query("UPDATE egghead_Subscription SET fields = ? WHERE id = ?", [
+    JSON.stringify({ ...storedFields, handover: { ...storedFields.handover, closedGrants: kept } }),
+    stored?.["id"],
+  ]);
+  assert.deepEqual(await readBackRelease(clean.stripeSubscriptionId, cleanSet), {
+    ...ALL_RELEASED,
+    importedGrantsReopened: false,
+  });
+
+  const closed = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(closed)).status, "adopted");
+  const closedSet = await readRestorationSet(closed.stripeSubscriptionId);
+  assert.equal((await release(closed)).status, "released");
+  await pool.query(
+    "UPDATE egghead_Entitlement SET deletedAt = NOW() WHERE sourceType = 'rails_account_subscription' AND sourceId = ? AND userId = ?",
+    [closed.sourceId, closed.members[1] ?? ""],
+  );
+  assert.deepEqual(await readBackRelease(closed.stripeSubscriptionId, closedSet), {
+    ...ALL_RELEASED,
+    importedGrantsReopened: false,
+  });
+
+  const cleared = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(cleared)).status, "adopted");
+  const clearedSet = await readRestorationSet(cleared.stripeSubscriptionId);
+  assert.equal((await release(cleared)).status, "released");
+  await pool.query(
+    "UPDATE egghead_OrganizationMembership SET fields = JSON_REMOVE(fields, '$.hasAccountMemberRole') WHERE id = ?",
+    [`eh_orgmem_${cleared.members[1] ?? ""}`],
+  );
+  assert.deepEqual(await readBackRelease(cleared.stripeSubscriptionId, clearedSet), {
+    ...ALL_RELEASED,
+    memberFlagsRestored: false,
+  });
+
+  const never = await importedTeam({ members: ["owner"] });
+  assert.deepEqual(await readBackRelease(never.stripeSubscriptionId, null), NOTHING_RELEASED);
+  assert.equal(await readRestorationSet(never.stripeSubscriptionId), null, "never adopted");
+});
+
+await test("S5 runner: map rows are counted for a customer's subscriptions only (chunk 3 r2 item 10)", async () => {
+  const one = await importedTeam({ members: ["owner"] });
+  const two = await importedTeam({ members: ["owner"] });
+  const unmapped = await importedTeam({ members: ["owner"], mapped: false });
+  assert.equal(await countMapRows([]), 0);
+  assert.equal(await countMapRows([unmapped.stripeSubscriptionId]), 0);
+  assert.equal(await countMapRows([one.stripeSubscriptionId]), 1);
+  assert.equal(await countMapRows([one.stripeSubscriptionId, two.stripeSubscriptionId]), 2);
+  assert.equal(await countMapRows([one.stripeSubscriptionId, "sub_nobody_knows"]), 1);
+});
+
+// ---------------------------------------------------------------------------
+// The S5 loop on the real handover store (s5-runner-scoping.svx §2 step 6)
+
+const { runHandover, runPlannedHandback } = await import("./team-handover-loop");
+const { suggestedOwnershipPolicy } =
+  await import("../apps/web/src/subscriptions/ownership/machine");
+const { lenientStatusRule } = await import("../apps/web/src/subscriptions/ownership/access-rule");
+const { readOwnerMarker } = await import("../apps/web/src/subscriptions/ownership/marker");
+const { valueShapes } = await import("./team-handover-value-free");
+type LoopPorts = import("./team-handover-loop").RunnerPorts<{ readonly holders: number }>;
+type LoopRun = import("./team-handover-loop").RunRecord;
+type LoopWrite = import("./team-handover-loop").WriteEffect;
+
+/**
+ * One customer through the loop: a fake Stripe (metadata, Stripe's clock, events)
+ * and Rails holders by facts read, against the real handover store.
+ */
+function loopOnStore(team: Team, holdersByRead: (read: number) => number) {
+  let clock = Math.floor(NOW / 1000);
+  let metadata: Record<string, string> = {};
+  const events = [clock - 24 * 3600];
+  const writes: LoopWrite[] = [];
+  const alerts: string[] = [];
+  const previews: string[] = [];
+  let saved: LoopRun | null = null;
+  let reads = 0;
+  let restore: Awaited<ReturnType<typeof readRestorationSet>> = null;
+  const ports: LoopPorts = {
+    now: () => clock,
+    sleepUntil: async (at) => {
+      if (at > clock) clock = at;
+    },
+    gather: async () => {
+      const holders = holdersByRead(reads++);
+      return {
+        ok: true,
+        transition: {
+          billingInFlight: {
+            openInvoices: 0,
+            pendingInvoiceItems: 0,
+            activeSubscriptionSchedules: 0,
+            openDisputes: 0,
+            refundsInFlight: 0,
+            complete: true,
+          },
+          liveMarker: readOwnerMarker(metadata),
+          subscriptions: [
+            {
+              subscriptionId: team.stripeSubscriptionId,
+              status: "active",
+              paidThroughAt: PERIOD_END,
+              seats: { quantity: 3, holders },
+              railsEnabled: true,
+              team: { seatsProjectedToCb: true, pendingSeatChange: false },
+            },
+          ],
+          lastStripeEventAt: Math.max(...events),
+          acceptAccessChange: false,
+        },
+        adoption: { holders },
+      };
+    },
+    readLive: async () => ({ marker: readOwnerMarker(metadata), landedAt: clock }),
+    writeMarker: async (effect) => {
+      writes.push(effect);
+      metadata = { ...metadata, ...effect.metadata };
+      events.push(clock);
+      return { status: "ok", marker: readOwnerMarker(metadata), landedAt: clock };
+    },
+    preview: async ({ holders }) => {
+      const result = await handover.previewHandover({
+        stripeSubscriptionId: team.stripeSubscriptionId,
+        productId: PRODUCT,
+        railsHolders: holders,
+        railsHolderIds: team.railsIds,
+        billingInFlight: false,
+        scheduleActive: false,
+        stripeCustomerId: team.customerId,
+        snapshot: snapshot(team),
+      });
+      previews.push(result.status);
+      if (result.status === "held") return { status: "held", holds: result.holds };
+      if (result.status === "would-adopt") return { status: "would-adopt" };
+      return { status: result.status };
+    },
+    adopt: async ({ holders }, readOwnership) => {
+      const result = await handover.adoptHandedOver({
+        stripeSubscriptionId: team.stripeSubscriptionId,
+        productId: PRODUCT,
+        railsHolders: holders,
+        railsHolderIds: team.railsIds,
+        billingInFlight: false,
+        scheduleActive: false,
+        snapshot: snapshot(team),
+        readOwnership,
+      });
+      return result.status === "adopted" || result.status === "already-adopted"
+        ? {
+            status: result.status,
+            subscriptionId: result.subscriptionId,
+            adoptedAt: Math.floor(result.adoptedAt / 1000),
+          }
+        : result;
+    },
+    readBack: () => readBackHandover(team.stripeSubscriptionId),
+    release: async (readOwnership) => {
+      const result = await handover.releaseHandedOver({
+        stripeSubscriptionId: team.stripeSubscriptionId,
+        currentPeriodEnd: FRESH_PERIOD_END,
+        readOwnership,
+      });
+      return result.status === "held"
+        ? { status: "held", holds: result.holds }
+        : { status: result.status };
+    },
+    restorationSet: async () => {
+      restore = await readRestorationSet(team.stripeSubscriptionId);
+      return restore;
+    },
+    readBackRelease: (expected) => readBackRelease(team.stripeSubscriptionId, expected),
+    load: async () => saved,
+    save: async (run) => {
+      saved = run;
+    },
+    alert: (code, detail) => {
+      alerts.push(`${code} ${JSON.stringify(detail)}`);
+    },
+  };
+  const policy = suggestedOwnershipPolicy({
+    cbAccessRule: lenientStatusRule,
+    accessReadSide: "cb",
+    cbMembershipWritesAllowed: true,
+  });
+  return {
+    writes,
+    alerts,
+    previews,
+    restored: () => restore,
+    marker: () => readOwnerMarker(metadata),
+    run: () =>
+      runHandover(ports, {
+        customerId: team.customerId,
+        subscriptionId: team.stripeSubscriptionId,
+        batchId: "batch-1",
+        role: "canary-0",
+        accessReadSide: "cb",
+        policy,
+      }),
+    handBack: () =>
+      runPlannedHandback(ports, {
+        customerId: team.customerId,
+        subscriptionId: team.stripeSubscriptionId,
+        batchId: "batch-2",
+        role: "canary-0",
+        accessReadSide: "cb",
+        policy,
+      }),
+  };
+}
+
+await test("S5 loop step 6: a member Rails adds after the preview holds adoption and hands back, writing nothing", async () => {
+  const team = await importedTeam({ members: ["owner", "a", "b"] });
+  const before = await dump();
+  const access = await accessOf(team.people);
+  // Facts reads: request 0 and L1 1 see the team as previewed; at flipAt (2) Rails
+  // has one more member than CourseBuilder's import, and stays that way.
+  const s = loopOnStore(team, (read) => team.members.length + (read >= 2 ? 1 : 0));
+  const outcome = await s.run();
+  assert.deepEqual(s.previews, ["would-adopt", "would-adopt"], "the preview and L1 predicted it");
+  assert.equal(outcome.kind, "handed-back");
+  assert.ok(outcome.kind === "handed-back");
+  assert.deepEqual(outcome.holds, ["roster_unmapped"]);
+  // The handover write, then the handback's: Stripe routes the customer to Rails again.
+  assert.deepEqual(
+    s.writes.map((write) => write.timeline.map((entry) => entry.owner).join(">")),
+    ["rails>cb", "rails>cb>rails"],
+  );
+  assert.equal(s.marker().timeline.at(-1)?.owner, "rails");
+  // Nothing in CourseBuilder changed, the imported Rails grants included, and nobody's access.
+  assert.deepEqual(changed(before, await dump()), []);
+  assert.deepEqual(await accessOf(team.people), access);
+  // One alert, and it is value-free.
+  assert.deepEqual(s.alerts, [
+    `handover-adoption-held {"customerId":"${team.customerId}","holds":"roster_unmapped"}`,
+  ]);
+  for (const line of s.alerts) assert.deepEqual(valueShapes(line), [], line);
+});
+
+await test("S5 loop chunk 4: a planned handback of an adopted team releases it at flipAt and reads it back", async () => {
+  const team = await importedTeam({ members: ["owner", "a", "b"] });
+  const before = await dump();
+  const access = await accessOf(team.people);
+  const s = loopOnStore(team, () => team.members.length);
+  assert.equal((await s.run()).kind, "adopted");
+  const outcome = await s.handBack();
+  assert.equal(outcome.kind, "released", JSON.stringify(outcome));
+  assert.ok(outcome.kind === "released");
+  assert.deepEqual(outcome.facts, ALL_RELEASED);
+  assert.deepEqual(
+    s.writes.map((write) => write.timeline.map((entry) => entry.owner).join(">")),
+    ["rails>cb", "rails>cb>rails"],
+  );
+  assert.equal(s.marker().timeline.at(-1)?.owner, "rails");
+  // Nobody's access changed across the round trip, and the release read-back is all true.
+  assert.deepEqual(await accessOf(team.people), access);
+  assert.deepEqual(outcome.facts, await readBackRelease(team.stripeSubscriptionId, s.restored()));
+  assert.ok(changed(before, await dump()).length > 0, "the handover row stays, released");
+  assert.deepEqual(s.alerts, []);
+});
+
+await test("S5 runner r4 B1: adoption returns its commit's stamp, and a later retry the same stamp", async () => {
+  const team = await importedTeam({ members: ["owner", "a"] });
+  let now = NOW;
+  const timed = createHandoverStore(getHandoverDatabase(), () => now);
+  const input = {
+    stripeSubscriptionId: team.stripeSubscriptionId,
+    productId: PRODUCT,
+    railsHolders: team.members.length,
+    railsHolderIds: team.railsIds,
+    billingInFlight: false,
+    scheduleActive: false,
+    snapshot: snapshot(team),
+    readOwnership: async () => ({ owner: "cb" as const, stripeCustomerId: team.customerId }),
+  };
+  const first = await timed.adoptHandedOver(input);
+  assert.ok(first.status === "adopted");
+  assert.equal(first.adoptedAt, NOW);
+  now = NOW + 24 * 60 * 60 * 1000;
+  const retry = await timed.adoptHandedOver(input);
+  assert.ok(retry.status === "already-adopted");
+  assert.equal(retry.adoptedAt, NOW, "the commit's time, not the retry's");
+});
+
+await test("S5 runner item 16: both pools say which account they connect as", async () => {
+  const { recorder, seen } = recordingHandoverStore();
+  const writer = await recorder.currentUser();
+  assert.ok(writer.length > 0);
+  assert.deepEqual(seen, ["SELECT CURRENT_USER() AS user"], "on the writer's allowlist, alone");
+  assert.ok((await readConnectionUser()).length > 0);
+});
+
+await test("PR 189 M1: a same-count member swap in Rails holds roster_drift and writes nothing; a matching roster adopts", async () => {
+  const team = await importedTeam({ members: ["owner", "a", "b"] });
+  const [ownerId, aId] = team.railsIds;
+  assert.ok(ownerId && aId);
+  // As the import leaves them: no Rails id on any membership, only on the users.
+  const keyed = await rows(
+    "SELECT COUNT(*) AS n FROM egghead_OrganizationMembership WHERE organizationId = ? AND JSON_CONTAINS_PATH(fields, 'one', '$.legacyRailsUserId')",
+    [team.organizationId],
+  );
+  assert.equal(Number(keyed[0]?.["n"]), 0);
+  // Rails replaced b with someone the import never projected: still three holders.
+  const swapped = [ownerId, aId, "999999"];
+  const before = await dump();
+  assert.deepEqual(await preview(handover, team, { railsHolderIds: swapped }), {
+    status: "held",
+    holds: ["roster_drift"],
+  });
+  assert.deepEqual(await adopt(team, { railsHolderIds: swapped }), {
+    status: "held",
+    holds: ["roster_drift"],
+  });
+  assert.deepEqual(changed(before, await dump()), [], "nothing written");
+  // The facts' read sees the same roster, by Rails id.
+  assert.deepEqual(
+    (await readRosterRailsIds(team.sourceId))?.toSorted(),
+    [...team.railsIds].toSorted(),
+  );
+  // In any order, the same people adopt.
+  assert.equal(
+    (await adopt(team, { railsHolderIds: team.railsIds.toReversed() })).status,
+    "adopted",
+  );
+});
+
+await test("PR 189 M1: a roster member whose user row has no Rails id holds roster_drift", async () => {
+  const team = await importedTeam({ members: ["owner", "a"] });
+  await pool.query(
+    "UPDATE egghead_User SET fields = JSON_REMOVE(fields, '$.legacyRailsUserId') WHERE id = ?",
+    [team.members[1]],
+  );
+  assert.deepEqual(await adopt(team), { status: "held", holds: ["roster_drift"] });
+  assert.ok((await readRosterRailsIds(team.sourceId))?.includes(null));
+});
+
+await test("PR 189 M9: the CLI's pool closers end the site pool and the writers', and are safe twice", async () => {
+  const { closeEggheadDatabase } = await import("../apps/web/src/db/adapter");
+  const { closeSubscriptionPools } = await import("../apps/web/src/subscriptions/database");
+  const { getEggheadMysqlPool } = await import("../apps/web/src/db/local-docker");
+  const shared = getEggheadMysqlPool();
+  const { getHandoverStore } = await import("../apps/web/src/subscriptions/handover-store");
+  await getHandoverStore().currentUser();
+  await Promise.all([closeEggheadDatabase(), closeSubscriptionPools()]);
+  await Promise.all([closeEggheadDatabase(), closeSubscriptionPools()]);
+  await assert.rejects(shared.query("SELECT 1"), "the pool it opened is ended");
+  // A later open starts fresh, and closes again.
+  assert.notEqual(getEggheadMysqlPool(), shared);
+  assert.ok((await readConnectionUser()).length > 0);
+  await Promise.all([closeEggheadDatabase(), closeSubscriptionPools()]);
+});
+
+// The suite's pool is the shared one: the closers end whichever is open, once (M9).
+{
+  const { closeEggheadDatabase } = await import("../apps/web/src/db/adapter");
+  const { closeSubscriptionPools } = await import("../apps/web/src/subscriptions/database");
+  await Promise.all([closeEggheadDatabase(), closeSubscriptionPools()]);
+}

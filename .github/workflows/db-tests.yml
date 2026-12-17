@@ -84,6 +84,8 @@ jobs:
       LEFTHOOK: "0"
       PROGRESS_IMPORT_TEST_DATABASE_URL: mysql://root:root@127.0.0.1:3306/progress_import_test
       PROGRESS_EXPORT_TEST_PG_URL: postgresql://postgres:postgres@localhost:5432/rails_export_test
+      # The S5 runner's Rails read through real psql, in its own schema there.
+      HANDOVER_RAILS_TEST_PG_URL: postgresql://postgres:postgres@localhost:5432/rails_export_test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -100,6 +102,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Progress import (MySQL) and Rails export SQL (psql)
         run: pnpm progress:import:test
+      - name: Team handover Rails read (psql)
+        run: pnpm subscription:rails-pg-test
 
   access-delta:
     runs-on: ubuntu-24.04

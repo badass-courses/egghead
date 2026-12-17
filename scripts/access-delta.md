@@ -244,6 +244,8 @@ It holds no emails or names. It contains:
 
 Apply and resume receipts add the cursor, the batch size, per-batch wall times and a post-apply verification from a fresh read.
 
+**Every production run comes from current main** (team seats S5, ruling 5). A pre-R5 checkout has no `handedOver` skip: one apply after an adoption reopens the adopted team's closed Rails grants and resets its member flags. The handover runner refuses to move a customer unless its `--access-delta-receipt` is a production receipt that carries `handedOver`, was generated after PR 186 merged, and is at most 7 days old (`scripts/team-handover-preconditions.ts`). Retire `--out` folders from before R5: `--apply` already refuses a plan whose export or gate inputs differ, so the residual risk is an old CLI, which that receipt check makes visible.
+
 ## Tests
 
 ```sh
