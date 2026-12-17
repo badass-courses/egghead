@@ -36,6 +36,7 @@ import {
   hostSha256,
   databaseUserSha256,
   newCursor,
+  parseCursor,
   parsePlan,
   planSha256,
   serializePlan,
@@ -456,9 +457,12 @@ void describe("lock conflict report (R5 r3 B2)", () => {
       assert.equal(report?.exitCode, 76);
       assert.match(
         report?.message ?? "",
-        /while verifying; retryable\. The apply batches committed/,
+        /while verifying; retryable\. Every batch that ran committed/,
       );
-      assert.match(report?.message ?? "", /--resume in place of --apply to verify/);
+      assert.match(
+        report?.message ?? "",
+        /--resume in place of --apply: it applies any pending batches, then verifies/,
+      );
       assert.doesNotMatch(report?.message ?? "", /wrote nothing/);
     }
   });
@@ -3445,6 +3449,82 @@ void describe(
       assert.equal(error.message, "Lock wait timeout exceeded; try restarting transaction");
       assert.equal(run.lockConflictReport(error)?.exitCode, 76);
       assert.deepEqual(await checksum(), rowsBefore);
+    });
+
+    void test("R5 r4: a verification lock timeout after committed batches exits 76; --resume verifies without reapplying", async () => {
+      await resetToJuly();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-r5-verify-"));
+      try {
+        const file = await writeExportIn(dir, "november.jsonl", novemberData(), 60_000);
+        const out = path.join(dir, "run");
+        const dry = await cli(["--export", file, "--out", out]);
+        assert.equal(dry.code, 0, dry.stderr);
+        const sha = await planShaIn(out);
+        const plan = parsePlan(await readFile(path.join(out, "plan.json"), "utf8"));
+        const batchSize = 3;
+        const batches = Math.ceil(plan.ops.length / batchSize);
+        assert.ok(batches >= 2, `need at least two batches, have ${String(batches)}`);
+        const cursorPath = path.join(out, "cursor.json");
+        const cursor = newCursor(plan, NOW_ISO);
+        await writeFile(cursorPath, `${JSON.stringify(cursor)}\n`);
+        // Every batch's transaction passes through; the next one, verification's
+        // snapshot read, times out on a lock.
+        let transactions = 0;
+        const timedOutAfterBatches = new Proxy(db, {
+          get(target, property, receiver) {
+            const value: unknown = Reflect.get(target, property, receiver);
+            if (property !== "transaction" || typeof value !== "function") return value;
+            return (...args: unknown[]) => {
+              transactions++;
+              if (transactions <= batches) return Reflect.apply(value, target, args);
+              return Promise.reject(
+                Object.assign(new Error("Lock wait timeout exceeded; try restarting transaction"), {
+                  errno: 1205,
+                }),
+              );
+            };
+          },
+        });
+        const error = await run
+          .applyAndVerify(timedOutAfterBatches, railsExport, plan.ops, cursor, {
+            batchSize,
+            undoRows: plan.undoRows ?? [],
+            now,
+            analysisNowMs: NOW_MS,
+            readOptions: SMALL,
+            saveCursor: (next) => writeFile(cursorPath, `${JSON.stringify(next)}\n`),
+          })
+          .then(
+            () => assert.fail("verification read the snapshot"),
+            (caught: unknown) => caught,
+          );
+        assert.equal(transactions, batches + 1);
+        assert.ok(error instanceof run.VerificationReadError, String(error));
+        const report = run.lockConflictReport(error);
+        assert.equal(report?.exitCode, 76);
+        assert.match(report?.message ?? "", /Every batch that ran committed/);
+        // cursor.json records every committed batch.
+        const saved = parseCursor(await readFile(cursorPath, "utf8"));
+        assert.equal(saved.batches, batches);
+        assert.equal(saved.appliedOps, plan.ops.length);
+        assert.equal(saved.complete, true);
+        assert.equal(
+          saved.lastKey,
+          plan.ops
+            .map((op) => op.key)
+            .toSorted()
+            .at(-1),
+        );
+        const committed = await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+        const resumed = await resume(file, out, ["--expect-plan", sha]);
+        assert.equal(resumed.code, 0, resumed.stderr);
+        // Nothing reapplied; verification found nothing left.
+        assert.deepEqual(await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`), committed);
+        const resumedCursor = parseCursor(await readFile(cursorPath, "utf8"));
+        assert.equal(resumedCursor.batches, batches);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
     });
 
     void test("R5: a malformed handover marker refuses the snapshot read", async () => {

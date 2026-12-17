@@ -1402,8 +1402,9 @@ export function lockConflictReport(error: unknown): { exitCode: number; message:
     return {
       exitCode: 76,
       message:
-        `${conflict} while verifying; retryable. The apply batches committed and cursor.json records them. ` +
-        "Rerun with the same flags and --resume in place of --apply to verify.",
+        `${conflict} while verifying; retryable. Every batch that ran committed and cursor.json records it ` +
+        "(batches left by --max-batches are still pending). Rerun with the same flags and --resume in place " +
+        "of --apply: it applies any pending batches, then verifies.",
     };
   }
   if (chain.some((link) => link instanceof ApplyBatchError)) {
