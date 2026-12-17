@@ -24,7 +24,12 @@ import {
   OWNER_TIMELINE_METADATA_KEY,
   readOwnerMarker,
 } from "../apps/web/src/subscriptions/ownership/marker";
-import type { LiveMarker, WriteEffect, WriteResponse } from "./team-handover-loop";
+import {
+  STRIPE_REQUEST_TIMEOUT_SECONDS,
+  type LiveMarker,
+  type WriteEffect,
+  type WriteResponse,
+} from "./team-handover-loop";
 
 const ORIGIN = "https://api.stripe.com";
 export const RUNNER_STRIPE_VERSION = "2024-06-20";
@@ -115,7 +120,11 @@ const customerOf = (object: { id?: string | undefined; customer?: unknown }) => 
 
 export type RunnerStripe = ReturnType<typeof createRunnerStripe>;
 
-export function createRunnerStripe(key: string, request: typeof fetch = fetch, timeoutMs = 10_000) {
+export function createRunnerStripe(
+  key: string,
+  request: typeof fetch = fetch,
+  timeoutMs = STRIPE_REQUEST_TIMEOUT_SECONDS * 1000,
+) {
   const headers = { Authorization: `Bearer ${key}`, "Stripe-Version": RUNNER_STRIPE_VERSION };
 
   async function get(pathname: string, params: URLSearchParams = new URLSearchParams()) {

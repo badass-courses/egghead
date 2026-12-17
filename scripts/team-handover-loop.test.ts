@@ -13,6 +13,7 @@ import {
   type TransitionFacts,
 } from "../apps/web/src/subscriptions/ownership/machine";
 import {
+  ownerMarkerIdempotencyKey,
   ownerMarkerMetadata,
   readOwnerMarker,
   type OwnerMarker,
@@ -25,6 +26,7 @@ import {
   runHandover,
   runPlannedHandback,
   SEND_MARGIN_SECONDS,
+  STRIPE_REQUEST_TIMEOUT_SECONDS,
   WRITE_BACKOFF_SECONDS,
   type AdoptOutcome,
   type PreviewResult,
@@ -1244,4 +1246,279 @@ await test("S5 loop chunk 4: a planned handback needs this runner's adoption, an
   assert.equal(kind(await back.handBack("batch-2", true)), "needs-operator:not-cb-owned");
   assert.equal(back.writes.length, writes);
   assert.equal(back.releases(), 0);
+});
+
+// ---------------------------------------------------------------------------
+// Loop r3 (runner-chunk2-r3-owner-check.txt)
+
+/** Ports that record saves, live reads and writes in one order. */
+function traced(s: ReturnType<typeof scenario>) {
+  const trace: string[] = [];
+  const ports: RunnerPorts<Adoption> = {
+    ...s.ports,
+    save: async (run) => {
+      trace.push(`save:${run.step}:${run.writeSent ? "sent" : "unsent"}`);
+      await s.ports.save(run);
+    },
+    readLive: async () => {
+      trace.push("read");
+      return s.ports.readLive();
+    },
+    writeMarker: async (effect) => {
+      trace.push(`write:${effect.generation}`);
+      return s.ports.writeMarker(effect);
+    },
+  };
+  return { trace, ports };
+}
+
+await test("S5 loop r3 B2: the live read comes after the sending save, right before the write", async () => {
+  const s = scenario();
+  const { trace, ports } = traced(s);
+  assert.deepEqual(
+    await runHandover(ports, { customerId: CUSTOMER, batchId: "batch-1", policy }),
+    ADOPTED,
+  );
+  const write = trace.indexOf("write:1");
+  assert.deepEqual(trace.slice(write - 2, write + 1), [
+    "save:write-sending:sent",
+    "read",
+    "write:1",
+  ]);
+
+  // The desk moves the marker while the sending record is saved: the read after
+  // the save sees it, and the handover write never goes. (The abort's fence carries
+  // the same Rails-only timeline: routing is unchanged, B1 overruled.)
+  const moved = scenario();
+  const crossing: RunnerPorts<Adoption> = {
+    ...moved.ports,
+    save: async (run) => {
+      await moved.ports.save(run);
+      if (run.step === "write-sending" && run.writeSent)
+        moved.setMetadata(ownerMarkerMetadata([...RAILS_ONLY], 7));
+    },
+  };
+  const outcome = await runHandover(crossing, {
+    customerId: CUSTOMER,
+    batchId: "batch-1",
+    policy,
+  });
+  assert.deepEqual(handoverWrites(moved), [], "the handover write never went");
+  assert.deepEqual(outcome, { kind: "aborted-before-write", reasons: ["marker-moved"] });
+  assert.ok(
+    moved.writes.every(({ effect }) => owners(readOwnerMarker(effect.metadata)) === "rails"),
+  );
+  assert.equal(owners(moved.marker()), "rails");
+});
+
+await test("S5 loop r3 B3: a crash after a saved drop takes its owed live read first on resume", async () => {
+  const s = scenario({ oversleep: 10 * 60, crashAfter: (run) => run.pendingLiveRead });
+  await assert.rejects(s.run(), /crash/);
+  assert.equal(s.memory.at(-1)?.pendingLiveRead, true, "the drop and the owed read are one save");
+  const reads = s.readTimes.length;
+  const { trace, ports } = traced(s);
+  const outcome = await runHandover(ports, { customerId: CUSTOMER, batchId: "batch-1", policy });
+  assert.equal(outcome.kind, "aborted-before-write");
+  assert.equal(trace[0], "read", "the owed read before anything else");
+  assert.ok(s.readTimes.length > reads);
+  assert.equal(s.memory.at(-1)?.pendingLiveRead, false);
+  assert.deepEqual(s.writes, []);
+});
+
+/**
+ * A handback crashed right after its request was saved, then resumed: `recent`
+ * makes the resumed facts show a Stripe event a second ago.
+ */
+async function resumedHandback(setup: Parameters<typeof scenario>[0] = {}) {
+  const s = scenario({
+    adopt: heldAfterMarker,
+    crashAfter: (run) => run.step === "handback-sending" && !run.writeSent,
+    ...setup,
+  });
+  await assert.rejects(s.run(), /crash/);
+  const saved = s.memory.at(-1);
+  assert.ok(saved?.ownership.state === "handback_pending");
+  let recent = 0;
+  const ports: RunnerPorts<Adoption> = {
+    ...s.ports,
+    gather: async () => {
+      const gathered = await s.ports.gather();
+      if (!gathered.ok || recent <= 0) return gathered;
+      recent -= 1;
+      return {
+        ...gathered,
+        transition: { ...gathered.transition, lastStripeEventAt: s.clock() - 1 },
+      };
+    },
+  };
+  return {
+    s,
+    saved,
+    pending: saved.ownership.pending,
+    resume: (recentReads: number) => {
+      recent = recentReads;
+      return runHandover(ports, { customerId: CUSTOMER, batchId: "batch-1", policy });
+    },
+  };
+}
+
+await test("S5 loop r3 B4: a resumed handback refused near its deadline reads last after deadline + cache", async () => {
+  const { s, pending, resume } = await resumedHandback();
+  // Down until the settle window runs past the deadline.
+  s.advance(pending.deadline - policy.eventSettleSeconds - s.clock() + 1);
+  const outcome = await resume(1);
+  assert.equal(kind(outcome), "needs-operator:handback-not-landed");
+  assert.ok(s.alerts.some((line) => line.startsWith("handover-handback-not-landed")));
+  assert.ok(
+    (s.readTimes.at(-1) ?? 0) >= pending.deadline + policy.markerCacheTtlSeconds,
+    "the last read waited out the deadline and the marker cache",
+  );
+  assert.deepEqual(handbackWrites(s), []);
+
+  // The cancel fences the pending handback; a pre-crash handback write landing
+  // after that fence is the machine's fenced-write conflict: the desk, never silent.
+  let landAt = Number.POSITIVE_INFINITY;
+  let land: (() => void) | null = null;
+  const late = await resumedHandback({
+    atTime: {
+      get at() {
+        return landAt;
+      },
+      land: () => land?.(),
+    },
+  });
+  late.s.advance(late.pending.deadline - policy.eventSettleSeconds - late.s.clock() + 1);
+  landAt = late.pending.deadline + 30;
+  land = () =>
+    late.s.setMetadata(ownerMarkerMetadata(late.pending.timeline, late.pending.generation));
+  const lateOutcome = await late.resume(1);
+  assert.deepEqual(lateOutcome, {
+    kind: "needs-operator",
+    reason: "ownership-conflict",
+    reasons: ["fenced_write_landed"],
+  });
+  assert.ok(late.s.alerts.some((line) => line.startsWith("ownership-fenced_write_landed")));
+  assert.deepEqual(handbackWrites(late.s), [], "no handback was sent again");
+
+  // One that lands before the last read, with no fence over it yet, is a handback.
+  const early = await resumedHandback();
+  early.s.advance(early.pending.deadline - policy.eventSettleSeconds - early.s.clock() + 1);
+  early.s.setMetadata(ownerMarkerMetadata(early.pending.timeline, early.pending.generation));
+  const earlyOutcome = await early.resume(1);
+  assert.equal(earlyOutcome.kind, "handed-back", text(earlyOutcome));
+});
+
+await test("S5 loop r3 B5: a timeless read in the store's ownership callback is unreadable", async () => {
+  const s = scenario();
+  let timeless = false;
+  const ports: RunnerPorts<Adoption> = {
+    ...s.ports,
+    readLive: async () => {
+      const live = await s.ports.readLive();
+      return timeless ? { ...live, landedAt: null } : live;
+    },
+    adopt: async (adoption, readOwnership) => {
+      timeless = true;
+      try {
+        return await s.ports.adopt(adoption, readOwnership);
+      } finally {
+        timeless = false;
+      }
+    },
+  };
+  const outcome = await runHandover(ports, { customerId: CUSTOMER, batchId: "batch-1", policy });
+  assert.equal(kind(outcome), "needs-operator:ownership-unreadable");
+  assert.ok(s.alerts.includes('handover-marker-unreadable {"customerId":"cus_loop_test"}'));
+  assert.equal(handbackWrites(s).length, 0, "never handed back on an unreadable read");
+
+  // The planned handback's release reads ownership the same way.
+  const planned = scenario();
+  assert.deepEqual(await planned.run(), ADOPTED);
+  let releasing = false;
+  const releasePorts: RunnerPorts<Adoption> = {
+    ...planned.ports,
+    readLive: async () => {
+      const live = await planned.ports.readLive();
+      return releasing ? { ...live, landedAt: null } : live;
+    },
+    release: async (readOwnership) => {
+      releasing = true;
+      try {
+        return await planned.ports.release(readOwnership);
+      } finally {
+        releasing = false;
+      }
+    },
+  };
+  const released = await runPlannedHandback(releasePorts, {
+    customerId: CUSTOMER,
+    batchId: "batch-2",
+    policy,
+  });
+  assert.equal(kind(released), "needs-operator:ownership-unreadable");
+});
+
+await test("S5 loop r3 B6: a resumed handback's settle waits are counted and saved", async () => {
+  const { s, saved, resume } = await resumedHandback();
+  const outcome = await resume(1);
+  assert.ok(outcome.kind === "handed-back", text(outcome));
+  assert.equal(outcome.handbackTries, saved.handbackTries + 1);
+  assert.ok(
+    s.memory.some(
+      (run) => run.step === "handback-sending" && run.handbackTries === saved.handbackTries + 1,
+    ),
+    "the wait was saved before it",
+  );
+});
+
+await test("S5 loop r3 B7: a resumed send saved but unanswered waits out the client timeout, then re-drives the same write", async () => {
+  const s = scenario({
+    adopt: heldAfterMarker,
+    crashAfter: (run) => run.step === "handback-sending" && run.writeSent && !run.writeLeft,
+  });
+  await assert.rejects(s.run(), /crash/);
+  const saved = s.memory.at(-1);
+  assert.ok(saved?.ownership.state === "handback_pending");
+  assert.ok(saved.sendSavedAt !== null);
+  const { pending } = saved.ownership;
+  const reads = s.readTimes.length;
+  const outcome = await s.run();
+  assert.equal(outcome.kind, "handed-back");
+  assert.ok(
+    (s.readTimes[reads] ?? 0) >= saved.sendSavedAt + STRIPE_REQUEST_TIMEOUT_SECONDS,
+    "the observe-first read waited for the request to settle",
+  );
+  // Only the key differs from the request that may have been in flight.
+  const [again] = handbackWrites(s);
+  assert.ok(again);
+  assert.equal(again.effect.generation, pending.generation);
+  assert.deepEqual(again.effect.timeline, pending.timeline);
+  assert.deepEqual(
+    again.effect.metadata,
+    ownerMarkerMetadata(pending.timeline, pending.generation),
+  );
+  assert.notEqual(
+    again.effect.idempotencyKey,
+    ownerMarkerIdempotencyKey(CUSTOMER, pending.generation, pending.keyNonce),
+  );
+});
+
+await test("S5 loop r3: a fence resumed at exactly notAfter is dropped, never sent", async () => {
+  const { store } = memoryStore();
+  const s = scenario({
+    store,
+    members: [2, 4],
+    crashAfter: (run) => run.ownership.fence !== null,
+  });
+  await assert.rejects(s.run(), /crash/);
+  const fence = (await store.load())?.ownership.fence;
+  assert.ok(fence && fence.notAfter !== null);
+  s.advance(fence.notAfter - s.clock());
+  assert.equal(s.clock(), fence.notAfter);
+  assert.deepEqual(await s.run(), {
+    kind: "aborted-before-write",
+    reasons: ["seats_over_capacity"],
+  });
+  assert.deepEqual(s.writes, [], "nothing sent at notAfter");
+  assert.equal((await store.load())?.ownership.fence, null);
 });
