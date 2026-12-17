@@ -30,7 +30,7 @@ import {
   teamWritesAllowed,
 } from "../apps/web/src/subscriptions/write-policy";
 import type { Candidate } from "./team-handover-facts";
-import { fileRunStore } from "./team-handover-loop";
+import { acquireRunLock, fileRunStore } from "./team-handover-loop";
 import { checkRunnerPreconditions } from "./team-handover-preconditions";
 import { readRailsFacts } from "./team-handover-rails";
 import { EXIT, parseRunnerArgs, runRunner } from "./team-handover-runner";
@@ -129,6 +129,7 @@ async function main() {
     store: getHandoverStore(),
     readBack: (stripeSubscriptionId) => readBackHandover(stripeSubscriptionId),
     runStore: (customerId) => fileRunStore(args.state, customerId),
+    lock: (customerId) => acquireRunLock(args.state, customerId),
     alert: reportSubscriptionAlert,
     print: (line) => console.log(line),
   });

@@ -18,6 +18,7 @@ import {
   type OwnerMarker,
 } from "../apps/web/src/subscriptions/ownership/marker";
 import {
+  acquireRunLock,
   fileRunStore,
   HANDBACK_RETRY_LIMIT,
   parseRunRecord,
@@ -1094,4 +1095,16 @@ await test("S5 loop r2 I: a handback that ends not landed reads once more, and a
   const outcome = await run();
   assert.equal(outcome.kind, "handed-back");
   assert.equal(owners(s.marker()), "rails>cb>rails");
+});
+
+await test("S5 loop J: the customer's run lock is exclusive until released", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "handover-lock-"));
+  const held = await acquireRunLock(dir, CUSTOMER);
+  assert.ok(held);
+  assert.equal(await acquireRunLock(dir, CUSTOMER), null, "a second run refuses");
+  assert.ok(await acquireRunLock(dir, "cus_other"), "another customer is independent");
+  await held.release();
+  const again = await acquireRunLock(dir, CUSTOMER);
+  assert.ok(again, "released, it can be taken again");
+  await again.release();
 });

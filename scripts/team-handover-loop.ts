@@ -33,7 +33,7 @@
 // The record is one file per customer: the machine record survives across runs,
 // so issued generations and idempotency keys are never reused. It is saved durably
 // before every effect, so a crashed run resumes from it and never repeats a write.
-import { open, readFile, rename } from "node:fs/promises";
+import { open, readFile, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import {
@@ -371,6 +371,32 @@ export function fileRunStore(
       }
     },
   };
+}
+
+export type RunLock = { readonly release: () => Promise<void> };
+
+/**
+ * The customer's lock for a whole run (ruling J): one file in the state folder,
+ * created with O_EXCL, so two runs on one customer can't both issue the same
+ * generation. A lock already there refuses (null): it may be a live run, and a
+ * stale one, left by a crash, is the desk's to remove. It is never stolen.
+ */
+export async function acquireRunLock(dir: string, customerId: string): Promise<RunLock | null> {
+  const file = path.join(dir, `handover-run-${customerId}.lock`);
+  let handle;
+  try {
+    handle = await open(file, "wx", 0o600);
+  } catch (error) {
+    if (error instanceof Error && Reflect.get(error, "code") === "EEXIST") return null;
+    throw error;
+  }
+  try {
+    await handle.writeFile(`${JSON.stringify({ pid: process.pid })}\n`);
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  return { release: () => unlink(file) };
 }
 
 // ---------------------------------------------------------------------------

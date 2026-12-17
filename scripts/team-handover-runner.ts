@@ -37,6 +37,7 @@ import {
   type AdoptOutcome,
   type PreviewResult,
   type RunOutcome,
+  type RunLock,
   type RunnerPorts,
   type WriteEffect,
   type WriteResponse,
@@ -155,6 +156,8 @@ export type RunnerDeps = {
   readonly store: RunnerStore;
   readonly readBack: (stripeSubscriptionId: string) => Promise<readonly string[]>;
   readonly runStore: (customerId: string) => Pick<RunnerPorts<AdoptionInput>, "load" | "save">;
+  /** The customer's run lock (ruling J); null when another run holds it, or a crash left it. */
+  readonly lock: (customerId: string) => Promise<RunLock | null>;
   readonly alert: (code: string, detail: Record<string, string | number>) => void;
   readonly print: (line: string) => void;
 };
@@ -276,7 +279,27 @@ function refuse(deps: RunnerDeps, reasons: readonly string[]) {
 // ---------------------------------------------------------------------------
 // One customer
 
+/** One customer under its lock, held from the first read of its record to the receipt. */
 async function move(
+  deps: RunnerDeps,
+  args: RunnerArgs,
+  policy: OwnershipPolicy,
+  facts: CanaryFacts,
+  candidate: Candidate,
+) {
+  const lock = await deps.lock(candidate.customerId);
+  if (lock === null) {
+    deps.print(`locked customer=${candidate.customerId}`);
+    return refuse(deps, ["customer-locked"]);
+  }
+  try {
+    return await moveLocked(deps, args, policy, facts, candidate);
+  } finally {
+    await lock.release();
+  }
+}
+
+async function moveLocked(
   deps: RunnerDeps,
   args: RunnerArgs,
   policy: OwnershipPolicy,

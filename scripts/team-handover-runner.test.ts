@@ -3,7 +3,7 @@
 // case, and the value-free pass over everything it printed, alerted and wrote
 // (s5-runner-scoping.svx §2–§5).
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, readFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -11,7 +11,7 @@ import { strictPaidThroughRule } from "../apps/web/src/subscriptions/ownership/a
 import { suggestedOwnershipPolicy } from "../apps/web/src/subscriptions/ownership/machine";
 import { readOwnerMarker } from "../apps/web/src/subscriptions/ownership/marker";
 import type { Candidate } from "./team-handover-facts";
-import { fileRunStore, type AdoptOutcome } from "./team-handover-loop";
+import { acquireRunLock, fileRunStore, type AdoptOutcome } from "./team-handover-loop";
 import { loadReceipts } from "./team-handover-receipts";
 import {
   EXIT,
@@ -230,6 +230,7 @@ async function world(
     },
     readBack: async () => [],
     runStore: (customerId) => fileRunStore(out, customerId),
+    lock: (customerId) => acquireRunLock(out, customerId),
     alert: (code, detail) => {
       alerts.push(`alert=${code} ${JSON.stringify(detail)}`);
     },
@@ -441,4 +442,20 @@ await test("run: a preview held with no reasons holds the customer (ruling E)", 
     w.printed.join("\n"),
   );
   assert.deepEqual(w.writes, []);
+});
+
+await test("run: a customer whose lock is held refuses, and the lock is never taken over (ruling J)", async () => {
+  const w = await world({ people: [ALPHA] });
+  const lockFile = path.join(w.out, "handover-run-cus_alpha.lock");
+  // A crash, or another run, left the lock.
+  await writeFile(lockFile, "{}\n");
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.refused, w.printed.join("\n"));
+  assert.ok(w.printed.includes("locked customer=cus_alpha"), w.printed.join("\n"));
+  assert.ok(w.alerts.includes('alert=handover-runner-refused {"reasons":"customer-locked"}'));
+  assert.deepEqual(w.writes, []);
+  assert.equal(await readFile(lockFile, "utf8"), "{}\n", "the lock was left for the desk");
+  // Cleared by the desk, the run moves the customer and gives the lock back.
+  await unlink(lockFile);
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved, w.printed.join("\n"));
+  assert.ok(!(await readdir(w.out)).includes("handover-run-cus_alpha.lock"));
 });
