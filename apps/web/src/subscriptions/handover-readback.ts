@@ -9,6 +9,10 @@
 //   - the handover record decodes as `adopted`;
 //   - `/team` resolves this row for the owner.
 // It returns mismatch names only, never values. An empty list is a pass.
+//
+// `readBackRelease` is the same for a planned handback's release (chunk 4): the
+// record decodes as `released`, every imported grant adoption closed is live
+// again, and every member flag adoption cleared is set again. Booleans only.
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import { z } from "zod";
 import { getEggheadDatabase } from "../db/adapter";
@@ -62,25 +66,30 @@ const sameSet = (a: readonly string[], b: readonly string[]) => {
   return left.size === right.size && [...left].every((value) => right.has(value));
 };
 
-/** Read one adopted team back. Mismatch names, in a fixed order; empty is a pass. */
-export async function readBackHandover(
-  stripeSubscriptionId: string,
-  ports: ReadBackPorts = defaultPorts(),
-): Promise<readonly ReadBackMismatch[]> {
-  const { db } = ports;
+/** The one subscription row for a Stripe subscription, through its merchant row; null unless exactly one. */
+async function handoverRow(db: SiteReader, stripeSubscriptionId: string) {
   const merchants = await db
     .select({ id: merchantSubscription.id })
     .from(merchantSubscription)
     .where(eq(merchantSubscription.identifier, stripeSubscriptionId))
     .limit(2);
   const merchant = merchants.length === 1 ? merchants[0] : undefined;
-  if (!merchant) return ["row-missing"];
+  if (!merchant) return null;
   const rows = await db
     .select({ id: subscription.id, fields: subscription.fields })
     .from(subscription)
     .where(eq(subscription.merchantSubscriptionId, merchant.id))
     .limit(2);
-  const row = rows.length === 1 ? rows[0] : undefined;
+  return rows.length === 1 ? (rows[0] ?? null) : null;
+}
+
+/** Read one adopted team back. Mismatch names, in a fixed order; empty is a pass. */
+export async function readBackHandover(
+  stripeSubscriptionId: string,
+  ports: ReadBackPorts = defaultPorts(),
+): Promise<readonly ReadBackMismatch[]> {
+  const { db } = ports;
+  const row = await handoverRow(db, stripeSubscriptionId);
   if (!row) return ["row-missing"];
   const fields = z.record(z.string(), z.unknown()).safeParse(row.fields ?? {});
   const record = handoverRecordSchema.safeParse(fields.success ? fields.data["handover"] : null);
@@ -162,4 +171,64 @@ export async function readBackHandover(
   if (!team || team.id !== row.id || team.stripeSubscriptionId !== stripeSubscriptionId)
     mismatches.push("team-unresolved");
   return mismatches;
+}
+
+/** What a release read-back shows. A planned handback proves nothing unless all are true. */
+export type ReleaseReadBack = {
+  readonly rowReleased: boolean;
+  readonly importedGrantsReopened: boolean;
+  readonly memberFlagsRestored: boolean;
+};
+
+/**
+ * Read a planned handback's release back, separately from the release. Booleans
+ * only. A row that is missing, or whose record doesn't decode, proves nothing.
+ */
+export async function readBackRelease(
+  stripeSubscriptionId: string,
+  ports: Pick<ReadBackPorts, "db"> = defaultPorts(),
+): Promise<ReleaseReadBack> {
+  const { db } = ports;
+  const nothing = { rowReleased: false, importedGrantsReopened: false, memberFlagsRestored: false };
+  const row = await handoverRow(db, stripeSubscriptionId);
+  if (!row) return nothing;
+  const fields = z.record(z.string(), z.unknown()).safeParse(row.fields ?? {});
+  const record = handoverRecordSchema.safeParse(fields.success ? fields.data["handover"] : null);
+  if (!record.success) return nothing;
+  const { closedGrants, clearedMemberships } = record.data;
+  const [grants, flags] = await Promise.all([
+    closedGrants.length
+      ? db
+          .select({ id: entitlements.id, deletedAt: entitlements.deletedAt })
+          .from(entitlements)
+          .where(
+            inArray(
+              entitlements.id,
+              closedGrants.map((grant) => grant.id),
+            ),
+          )
+      : Promise.resolve([]),
+    clearedMemberships.length
+      ? db
+          .select({ id: organizationMemberships.id, fields: organizationMemberships.fields })
+          .from(organizationMemberships)
+          .where(
+            inArray(
+              organizationMemberships.id,
+              clearedMemberships.map((membership) => membership.id),
+            ),
+          )
+      : Promise.resolve([]),
+  ]);
+  return {
+    rowReleased: record.data.state === "released",
+    importedGrantsReopened:
+      grants.length === closedGrants.length && grants.every((grant) => grant.deletedAt === null),
+    memberFlagsRestored:
+      flags.length === clearedMemberships.length &&
+      flags.every((membership) => {
+        const parsed = flagsSchema.safeParse(membership.fields ?? {});
+        return parsed.success && parsed.data.hasAccountMemberRole === true;
+      }),
+  };
 }

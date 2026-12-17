@@ -18,7 +18,7 @@
 import { appendFile, mkdir, open, readdir, readFile, rename } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import { DESK_STOP_KINDS, type RunOutcome } from "./team-handover-loop";
+import { DESK_STOP_KINDS, releaseMismatches, type RunOutcome } from "./team-handover-loop";
 
 export const HANDOVER_RECEIPT_FORMAT = "egghead-handover-receipt/v1";
 export const DESK_CASE_FORMAT = "egghead-handover-desk-case/v1";
@@ -68,6 +68,22 @@ const outcomeSchema = z.discriminatedUnion("kind", [
       handbackTries: z.number().int().nonnegative(),
     })
     .strict(),
+  ...(["released", "release-mismatch"] as const).map((kind) =>
+    z
+      .object({
+        kind: z.literal(kind),
+        generation: z.number().int(),
+        flipAt: epoch,
+        facts: z
+          .object({
+            rowReleased: z.boolean(),
+            importedGrantsReopened: z.boolean(),
+            memberFlagsRestored: z.boolean(),
+          })
+          .strict(),
+      })
+      .strict(),
+  ),
   z.object({ kind: z.literal("needs-operator"), reason: code, reasons: codes }).strict(),
 ]);
 
@@ -197,6 +213,18 @@ function outcomeOnly(outcome: RunOutcome): RunReceipt["outcome"] {
         gapSeconds: outcome.gapSeconds,
         handbackTries: outcome.handbackTries,
       };
+    case "released":
+    case "release-mismatch":
+      return {
+        kind: outcome.kind,
+        generation: outcome.generation,
+        flipAt: outcome.flipAt,
+        facts: {
+          rowReleased: outcome.facts.rowReleased,
+          importedGrantsReopened: outcome.facts.importedGrantsReopened,
+          memberFlagsRestored: outcome.facts.memberFlagsRestored,
+        },
+      };
     default:
       return { kind: outcome.kind, reason: outcome.reason, reasons: [...outcome.reasons] };
   }
@@ -238,6 +266,39 @@ export function buildRunReceipt(input: RunReceiptInput): RunReceipt {
     adoptedAt: input.adoptedAt,
     finishedAt: input.finishedAt,
     outcome: outcomeOnly(input.outcome),
+  });
+}
+
+/**
+ * Build the planned-handback receipt from a release outcome; throws when a field
+ * isn't an id, a code, a time or a boolean. The read-back facts are copied as they
+ * are, so a partial release is on the record and fails the canary gate.
+ */
+export function buildHandedBackPlannedReceipt(
+  input: Omit<
+    HandedBackPlannedReceipt,
+    | "format"
+    | "kind"
+    | "generation"
+    | "flipAt"
+    | "rowReleased"
+    | "importedGrantsReopened"
+    | "memberFlagsRestored"
+  > & { readonly outcome: Extract<RunOutcome, { kind: "released" | "release-mismatch" }> },
+): HandedBackPlannedReceipt {
+  return handedBackPlannedSchema.parse({
+    format: HANDOVER_RECEIPT_FORMAT,
+    kind: "handed-back-planned",
+    role: input.role,
+    customerId: input.customerId,
+    subscriptionId: input.subscriptionId,
+    batchId: input.batchId,
+    writtenAt: input.writtenAt,
+    generation: input.outcome.generation,
+    flipAt: input.outcome.flipAt,
+    rowReleased: input.outcome.facts.rowReleased,
+    importedGrantsReopened: input.outcome.facts.importedGrantsReopened,
+    memberFlagsRestored: input.outcome.facts.memberFlagsRestored,
   });
 }
 
@@ -291,6 +352,7 @@ const deskCaseSchema = z
       "aborted-before-write",
       "write-not-landed",
       "handed-back",
+      "release-mismatch",
       "needs-operator",
     ]),
     reasons: codes,
@@ -311,7 +373,10 @@ export type DeskCase = z.infer<typeof deskCaseSchema>;
 export function outcomeReasons(outcome: RunOutcome): readonly string[] {
   switch (outcome.kind) {
     case "adopted":
+    case "released":
       return [];
+    case "release-mismatch":
+      return releaseMismatches(outcome.facts);
     case "readback-mismatch":
       return outcome.mismatches;
     case "handed-back":
@@ -326,7 +391,7 @@ export function outcomeReasons(outcome: RunOutcome): readonly string[] {
 /** The desk case for a run, or null when the customer moved cleanly. */
 export function deskCaseFor(receipt: RunReceipt): DeskCase | null {
   const { outcome } = receipt;
-  if (outcome.kind === "adopted") return null;
+  if (outcome.kind === "adopted" || outcome.kind === "released") return null;
   return deskCaseSchema.parse({
     format: DESK_CASE_FORMAT,
     customerId: receipt.customerId,

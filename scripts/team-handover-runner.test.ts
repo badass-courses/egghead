@@ -11,7 +11,12 @@ import { strictPaidThroughRule } from "../apps/web/src/subscriptions/ownership/a
 import { suggestedOwnershipPolicy } from "../apps/web/src/subscriptions/ownership/machine";
 import { readOwnerMarker } from "../apps/web/src/subscriptions/ownership/marker";
 import type { Candidate } from "./team-handover-facts";
-import { acquireRunLock, fileRunStore, type AdoptOutcome } from "./team-handover-loop";
+import {
+  acquireRunLock,
+  fileRunStore,
+  type AdoptOutcome,
+  type ReleaseFacts,
+} from "./team-handover-loop";
 import { loadReceipts } from "./team-handover-receipts";
 import {
   EXIT,
@@ -20,6 +25,7 @@ import {
   type RunnerArgs,
   type RunnerDeps,
   type StorePreview,
+  type StoreRelease,
 } from "./team-handover-runner";
 import { valueShapes } from "./team-handover-value-free";
 
@@ -65,6 +71,10 @@ async function world(
     previewSourceFor?: (person: Person) => string;
     /** The store answers `held` with no reasons. */
     previewHeldEmpty?: boolean;
+    /** The store's release answer (default: released once Rails owns the customer). */
+    release?: (person: Person) => StoreRelease | null;
+    /** The release read-back (default all true). */
+    releaseFacts?: ReleaseFacts;
   } = {},
 ) {
   const people = setup.people ?? [ALPHA, BETA];
@@ -227,8 +237,30 @@ async function world(
         adopted.add(person.customerId);
         return { status: "adopted", subscriptionId: "handover_sub_x" };
       },
+      releaseHandedOver: async (input) => {
+        const person = people.find((entry) => entry.subscriptionId === input.stripeSubscriptionId);
+        if (!person) throw new Error("unknown subscription");
+        log.push(`release:${person.customerId}:${input.currentPeriodEnd ?? "null"}`);
+        const ownership = await input.readOwnership();
+        if (ownership.owner !== "rails") return { status: "not-owner" };
+        const scripted = setup.release?.(person);
+        if (scripted) return scripted;
+        if (!adopted.delete(person.customerId)) return { status: "already-released" };
+        return {
+          status: "released",
+          subscriptionId: "handover_sub_x",
+          addedInCourseBuilder: 0,
+          removedInCourseBuilder: 0,
+        };
+      },
     },
     readBack: async () => [],
+    readBackRelease: async () =>
+      setup.releaseFacts ?? {
+        rowReleased: true,
+        importedGrantsReopened: true,
+        memberFlagsRestored: true,
+      },
     runStore: (customerId) => fileRunStore(out, customerId),
     lock: (customerId) => acquireRunLock(out, customerId),
     alert: (code, detail) => {
@@ -543,5 +575,124 @@ await test("run: --desk-clear clears one customer's desk stop with a value-free 
   // Under the customer's lock, like any run.
   await writeFile(path.join(w.out, "handover-run-cus_alpha.lock"), "{}\n");
   assert.equal(await runRunner(clear, w.deps), EXIT.refused);
+  await assertValueFree(w);
+});
+
+// ---------------------------------------------------------------------------
+// Chunk 4: the planned handback
+
+const handback = (customerId = "cus_alpha") => ({ kind: "handback", customerId }) as const;
+
+await test("args: --handback names one Stripe customer, with nothing else to pick", () => {
+  const base = ["--batch", "b-1", "--out", "/o", "--access-read-side", "cb"];
+  const ok = parseRunnerArgs(["--handback", "cus_alpha", ...base]);
+  assert.ok(!("error" in ok));
+  assert.deepEqual(ok.ask, { kind: "handback", customerId: "cus_alpha" });
+  for (const bad of [
+    ["--handback", "ada@example.com", ...base],
+    ["--handback", "cus_alpha", "--next", ...base],
+    ["--handback", "cus_alpha", "--list", ...base],
+    ["--handback", "cus_alpha", "--batch", "b", "--out", "/o"],
+  ])
+    assert.ok("error" in parseRunnerArgs(bad), bad.join(" "));
+});
+
+await test("run: --handback releases canary 0 at flipAt, proves it, and canary 0 completes", async () => {
+  const w = await world();
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  w.log.length = 0;
+  const ask = w.args({ ask: handback(), batchId: "batch-2" });
+  assert.equal(await runRunner(ask, w.deps), EXIT.moved);
+  // Preconditions and the write gates ran; the over-capacity sweep is for moves only.
+  assert.equal(w.log[0], "preconditions");
+  assert.ok(!w.log.includes("sweep"));
+  // The store got Stripe's period end read now.
+  assert.ok(w.log.includes(`release:cus_alpha:${T0 + 14 * DAY}`), w.log.join("\n"));
+  assert.deepEqual(w.writes, ["cus_alpha:1", "cus_alpha:2"]);
+  assert.ok(!w.log.some((line) => line.startsWith("read:cus_beta")), "only the named customer");
+  const receipts = await loadReceipts(w.out);
+  const planned = receipts.filter((receipt) => receipt.kind === "handed-back-planned");
+  assert.equal(planned.length, 1);
+  assert.deepEqual(
+    { ...planned[0], writtenAt: 0, flipAt: 0 },
+    {
+      format: "egghead-handover-receipt/v1",
+      kind: "handed-back-planned",
+      role: "canary-0",
+      customerId: "cus_alpha",
+      subscriptionId: "sub_B",
+      batchId: "batch-2",
+      writtenAt: 0,
+      generation: 2,
+      flipAt: 0,
+      rowReleased: true,
+      importedGrantsReopened: true,
+      memberFlagsRestored: true,
+    },
+  );
+  // A proven release writes no run receipt and opens no desk case.
+  assert.equal(receipts.filter((receipt) => receipt.kind === "run").length, 1);
+  assert.ok(
+    w.printed.includes("handed back customer=cus_alpha subscription=sub_B outcome=released"),
+  );
+  // Canary 0's second handover is next, on the same customer; then canary 0 is proven,
+  // and canary 1's gate opens (this world has no canary 1 customer to pick).
+  assert.equal(await runRunner(w.args({ batchId: "batch-3" }), w.deps), EXIT.moved);
+  assert.equal(
+    await runRunner(w.args({ ask: { kind: "canary", index: 1 }, batchId: "batch-4" }), w.deps),
+    EXIT.refused,
+  );
+  assert.equal(w.alerts.at(-1), 'alert=handover-runner-refused {"reasons":"none-eligible"}');
+  await assertValueFree(w);
+});
+
+await test("run: --handback refuses a customer this runner never adopted, and runs after preconditions", async () => {
+  const w = await world({ people: [ALPHA] });
+  const ask = w.args({ ask: handback() });
+  assert.equal(await runRunner(ask, w.deps), EXIT.refused);
+  assert.ok(w.alerts.includes('alert=handover-runner-refused {"reasons":"not-adopted-by-runner"}'));
+  assert.deepEqual(w.writes, []);
+
+  const refused = await world({ people: [ALPHA], preconditions: "refused" });
+  assert.equal(await runRunner(refused.args({ ask: handback() }), refused.deps), EXIT.refused);
+  assert.ok(refused.printed.includes("refused alert-drain-unproven"), refused.printed.join("\n"));
+  assert.deepEqual(refused.writes, []);
+  const off = await world({ people: [ALPHA], writes: { membership: true, team: false } });
+  assert.equal(await runRunner(off.args({ ask: handback() }), off.deps), EXIT.refused);
+  assert.deepEqual(off.alerts, ['alert=handover-runner-refused {"reasons":"team-writes-off"}']);
+  assert.deepEqual(off.writes, []);
+});
+
+await test("run: a release read-back with a false fact is on the record and opens a desk case", async () => {
+  const w = await world({
+    people: [ALPHA],
+    releaseFacts: { rowReleased: true, importedGrantsReopened: false, memberFlagsRestored: true },
+  });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  assert.equal(
+    await runRunner(w.args({ ask: handback(), batchId: "batch-2" }), w.deps),
+    EXIT.notMoved,
+  );
+  const receipts = await loadReceipts(w.out);
+  const planned = receipts.find((receipt) => receipt.kind === "handed-back-planned");
+  assert.ok(planned?.kind === "handed-back-planned");
+  assert.equal(planned.importedGrantsReopened, false);
+  assert.ok(
+    w.printed.includes("desk case customer=cus_alpha reasons=imported-grants-closed"),
+    w.printed.join("\n"),
+  );
+  // Canary 0 is not proven: its second handover still refuses.
+  assert.equal(await runRunner(w.args({ batchId: "batch-3" }), w.deps), EXIT.refused);
+  assert.ok(
+    w.alerts.includes('alert=handover-runner-refused {"reasons":"canary-0-handback-missing"}'),
+  );
+  // The desk stop holds the customer until the desk clears it.
+  const writes = w.writes.length;
+  assert.equal(
+    await runRunner(w.args({ ask: handback(), batchId: "batch-3" }), w.deps),
+    EXIT.notMoved,
+  );
+  assert.ok(w.alerts.some((line) => line.startsWith("alert=handover-desk-hold")));
+  assert.equal(w.writes.length, writes);
   await assertValueFree(w);
 });

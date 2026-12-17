@@ -30,6 +30,10 @@
 // again only while the flip is still pending, a resumed handback re-runs its
 // guards, and a fence left by a crash is sent or dropped before anything else.
 //
+// `runPlannedHandback` is the deliberate inverse for an adopted team (canary 0's
+// proof, chunk 4): the same handback phase, then at the handback's flipAt the
+// store's release, then a separate read-back of the release.
+//
 // The record is one file per customer: the machine record survives across runs,
 // so issued generations and idempotency keys are never reused. It is saved durably
 // before every effect, so a crashed run resumes from it and never repeats a write.
@@ -119,6 +123,15 @@ export type RunnerPorts<A> = {
   ) => Promise<AdoptOutcome>;
   /** The separate read-back after adoption (§2 step 7). Mismatch names, never values. */
   readonly readBack: () => Promise<readonly string[]>;
+  /**
+   * A planned handback's release (the handover store's `releaseHandedOver`), with
+   * Stripe's period end read fresh by the caller. Ownership is read live inside.
+   */
+  readonly release: (
+    readOwnership: () => Promise<{ owner: "rails" | "cb"; stripeCustomerId: string }>,
+  ) => Promise<ReleaseOutcome>;
+  /** The separate read-back after a release: each fact a planned handback must prove. */
+  readonly readBackRelease: () => Promise<ReleaseFacts>;
   /** The customer's record, across runs. */
   readonly load: () => Promise<RunRecord | null>;
   /** Durable before it resolves (fsync). Runs before every effect. */
@@ -127,8 +140,24 @@ export type RunnerPorts<A> = {
   readonly alert: (code: string, detail: Record<string, string | number>) => void;
 };
 
+export type ReleaseOutcome =
+  | { readonly status: "released" | "already-released" }
+  | { readonly status: "held"; readonly holds: readonly string[] }
+  | { readonly status: "not-adopted" | "not-owner" };
+/** What a release read-back shows; a planned handback proves nothing unless all are true. */
+export type ReleaseFacts = {
+  readonly rowReleased: boolean;
+  readonly importedGrantsReopened: boolean;
+  readonly memberFlagsRestored: boolean;
+};
+
 /** Outcomes the desk must clear before this customer gets a new batch. */
-export const DESK_STOP_KINDS = ["needs-operator", "readback-mismatch", "handed-back"] as const;
+export const DESK_STOP_KINDS = [
+  "needs-operator",
+  "readback-mismatch",
+  "handed-back",
+  "release-mismatch",
+] as const;
 export type DeskStop = Extract<RunOutcome, { kind: (typeof DESK_STOP_KINDS)[number] }>;
 export function isDeskStop(outcome: RunOutcome): outcome is DeskStop {
   return DESK_STOP_KINDS.some((kind) => kind === outcome.kind);
@@ -145,6 +174,7 @@ export type RunStep =
   | "adopting"
   | "handing-back"
   | "handback-sending"
+  | "releasing"
   | "done";
 
 export type RunOutcome =
@@ -176,17 +206,32 @@ export type RunOutcome =
       /** How many times the settle guard made the handback wait. */
       readonly handbackTries: number;
     }
+  /**
+   * A planned handback landed and the store released the team. `released` only
+   * when every read-back fact is true; otherwise `release-mismatch`, for the desk.
+   */
+  | {
+      readonly kind: "released" | "release-mismatch";
+      /** The handback flip's marker generation. */
+      readonly generation: number;
+      readonly flipAt: number;
+      readonly facts: ReleaseFacts;
+    }
   | {
       readonly kind: "needs-operator";
       readonly reason: string;
       readonly reasons: readonly string[];
     };
 
+/** A run moves a customer to CourseBuilder, or hands an adopted one back on purpose. */
+export type RunPurpose = "handover" | "planned-handback";
+
 export type RunRecord = {
   readonly format: typeof RUN_RECORD_FORMAT;
   readonly customerId: string;
   /** The run this step and outcome belong to. A new batch starts a new run on the same record. */
   readonly batchId: string;
+  readonly purpose: RunPurpose;
   readonly step: RunStep;
   readonly ownership: OwnershipRecord;
   /** The handover's flipAt, saved with the accepted request. */
@@ -300,6 +345,22 @@ const outcomeSchema: z.ZodType<RunOutcome> = z.discriminatedUnion("kind", [
       handbackTries: z.number(),
     })
     .strict(),
+  ...(["released", "release-mismatch"] as const).map((kind) =>
+    z
+      .object({
+        kind: z.literal(kind),
+        generation: z.number(),
+        flipAt: z.number(),
+        facts: z
+          .object({
+            rowReleased: z.boolean(),
+            importedGrantsReopened: z.boolean(),
+            memberFlagsRestored: z.boolean(),
+          })
+          .strict(),
+      })
+      .strict(),
+  ),
   z.object({ kind: z.literal("needs-operator"), reason: z.string(), reasons }).strict(),
 ]);
 const runRecordSchema: z.ZodType<RunRecord> = z
@@ -307,6 +368,7 @@ const runRecordSchema: z.ZodType<RunRecord> = z
     format: z.literal(RUN_RECORD_FORMAT),
     customerId: z.string().regex(/^cus_[A-Za-z0-9_]+$/),
     batchId: z.string().min(1),
+    purpose: z.enum(["handover", "planned-handback"]),
     step: z.enum([
       "started",
       "requested",
@@ -315,6 +377,7 @@ const runRecordSchema: z.ZodType<RunRecord> = z
       "adopting",
       "handing-back",
       "handback-sending",
+      "releasing",
       "done",
     ]),
     ownership: ownershipRecordSchema,
@@ -1058,7 +1121,7 @@ async function settleHandback<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
   const { ownership } = run;
   if (ownership.state === "conflict")
     return needsOperator(ctx, run, "ownership-conflict", [ownership.conflict.reason]);
-  if (ownership.state === "rails_owned") return handedBack(ctx, run);
+  if (ownership.state === "rails_owned") return afterHandback(ctx, run);
   return handbackNotLanded(ctx, run, [ownership.state]);
 }
 
@@ -1078,12 +1141,86 @@ async function handbackNotLanded<A>(
     if (seen.kind === "stop") return seen;
     last = seen.run;
     const { ownership } = last;
-    if (ownership.state === "rails_owned") return handedBack(ctx, last);
+    if (ownership.state === "rails_owned") return afterHandback(ctx, last);
     if (ownership.state === "conflict")
       return needsOperator(ctx, last, "ownership-conflict", [ownership.conflict.reason]);
   }
   ctx.ports.alert("handover-handback-not-landed", { customerId: run.customerId });
   return needsOperator(ctx, last, "handback-not-landed", why);
+}
+
+/** A landed handback: a planned one releases the team; one after a hold reports its gap. */
+function afterHandback<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
+  return run.purpose === "planned-handback" ? releaseAtFlip(ctx, run) : handedBack(ctx, run);
+}
+
+/**
+ * A planned handback has landed: at its flipAt, when Stripe routes the customer's
+ * events to Rails again, release the team in one store transaction, then read the
+ * release back separately. A release that holds, or fails, leaves the team as
+ * CourseBuilder adopted it while Rails owns its events: alert, and the desk.
+ */
+async function releaseAtFlip<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
+  const last = run.ownership.timeline.at(-1);
+  if (last?.owner !== "rails") return needsOperator(ctx, run, "flip-time-unknown");
+  const flipAt = last.since;
+  const releasing: RunRecord = { ...run, step: "releasing" };
+  await ctx.ports.save(releasing);
+  // Releasing before flipAt would read CourseBuilder as the owner: `not-owner`.
+  if (!(await sleepPast(ctx, flipAt))) return needsOperator(ctx, releasing, "clock-before-flip");
+  const readOwnership = async () => {
+    const live = await ctx.ports.readLive();
+    return {
+      owner: ownerAt(live.marker.timeline, ctx.ports.now()),
+      stripeCustomerId: run.customerId,
+    };
+  };
+  let released: ReleaseOutcome;
+  try {
+    released = await ctx.ports.release(readOwnership);
+  } catch {
+    // One transaction: a throw may still have committed; a re-run reports already-released.
+    return needsOperator(ctx, releasing, "release-error");
+  }
+  if (released.status !== "released" && released.status !== "already-released") {
+    const holds = released.status === "held" ? released.holds : [released.status];
+    ctx.ports.alert("handover-release-held", {
+      customerId: run.customerId,
+      holds: holds.join(","),
+    });
+    return needsOperator(ctx, releasing, "release-held", holds);
+  }
+  let facts: ReleaseFacts;
+  try {
+    facts = await ctx.ports.readBackRelease();
+  } catch {
+    return needsOperator(ctx, releasing, "release-readback-failed");
+  }
+  const proven = facts.rowReleased && facts.importedGrantsReopened && facts.memberFlagsRestored;
+  if (!proven)
+    ctx.ports.alert("handover-release-readback-mismatch", {
+      customerId: run.customerId,
+      mismatches: releaseMismatches(facts).join(","),
+    });
+  return finish(ctx, releasing, {
+    kind: proven ? "released" : "release-mismatch",
+    generation: releasing.ownership.generation,
+    flipAt,
+    facts: {
+      rowReleased: facts.rowReleased,
+      importedGrantsReopened: facts.importedGrantsReopened,
+      memberFlagsRestored: facts.memberFlagsRestored,
+    },
+  });
+}
+
+/** The read-back facts that failed, as codes. */
+export function releaseMismatches(facts: ReleaseFacts): readonly string[] {
+  return [
+    ...(facts.rowReleased ? [] : ["row-not-released"]),
+    ...(facts.importedGrantsReopened ? [] : ["imported-grants-closed"]),
+    ...(facts.memberFlagsRestored ? [] : ["member-flags-cleared"]),
+  ];
 }
 
 async function handedBack<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
@@ -1201,6 +1338,11 @@ function resume<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
         : needsOperator(ctx, run, "not-cb-owned", [ownership.state]);
     case "handing-back":
       return handBack(ctx, run);
+    case "releasing":
+      // The release is idempotent: a re-run after a commit reports already-released.
+      return ownership.state === "rails_owned"
+        ? releaseAtFlip(ctx, run)
+        : needsOperator(ctx, run, "not-rails-owned", [ownership.state]);
     case "done":
       return needsOperator(ctx, run, "done-without-outcome");
     default:
@@ -1218,6 +1360,14 @@ async function startOn<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
   });
 }
 
+type RunInput = {
+  readonly customerId: string;
+  readonly batchId: string;
+  readonly policy: OwnershipPolicy;
+  /** The desk cleared this customer's last stop (a `desk-cleared` receipt names its batch). */
+  readonly deskCleared?: boolean;
+};
+
 /**
  * Move one customer to CourseBuilder, or resume this batch's run for it. The
  * preconditions (R5, the receipt, the drain proof) and the per-customer lock are
@@ -1225,22 +1375,33 @@ async function startOn<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
  * customer whose last run stopped for the desk gets no new batch until the desk
  * clears it (`deskCleared`).
  */
-export async function runHandover<A>(
+export function runHandover<A>(ports: RunnerPorts<A>, input: RunInput): Promise<RunOutcome> {
+  return runCustomer(ports, input, "handover");
+}
+
+/**
+ * Hand an adopted team back to Rails on purpose, or resume this batch's run: the
+ * handback flip, then the store's release at its flipAt, then the release read
+ * back. Only for a customer this runner adopted (its record says CourseBuilder
+ * owns it). Same preconditions, lock and desk-stop rule as a handover.
+ */
+export function runPlannedHandback<A>(ports: RunnerPorts<A>, input: RunInput): Promise<RunOutcome> {
+  return runCustomer(ports, input, "planned-handback");
+}
+
+async function runCustomer<A>(
   ports: RunnerPorts<A>,
-  input: {
-    readonly customerId: string;
-    readonly batchId: string;
-    readonly policy: OwnershipPolicy;
-    readonly deskCleared?: boolean;
-  },
+  input: RunInput,
+  purpose: RunPurpose,
 ): Promise<RunOutcome> {
   const ctx: Ctx<A> = { ports, policy: input.policy };
   const { customerId } = input;
-  const fresh = {
+  const fresh: Omit<RunRecord, "ownership"> = {
     format: RUN_RECORD_FORMAT,
     customerId,
     batchId: input.batchId,
-    step: "started",
+    purpose,
+    step: purpose === "handover" ? "started" : "handing-back",
     flipAt: null,
     deadline: null,
     writeSent: false,
@@ -1249,12 +1410,18 @@ export async function runHandover<A>(
     holds: [],
     handbackTries: 0,
     outcome: null,
-  } as const;
+  };
+  const stop = (reason: string, codes: readonly string[] = []): RunOutcome => {
+    ports.alert("handover-runner-stopped", { customerId, reason });
+    return { kind: "needs-operator", reason, reasons: codes };
+  };
   const saved = await ports.load();
   if (saved !== null) {
     if (saved.customerId !== customerId || saved.ownership.customerId !== customerId)
       throw new Error("The run record is another customer's");
     if (saved.batchId === input.batchId) {
+      // A batch id names one run: never resume a handover as a handback, or back.
+      if (saved.purpose !== purpose) return stop("batch-purpose-mismatch", [saved.purpose]);
       if (saved.step === "done" && saved.outcome !== null) return saved.outcome;
       const resumed = await resume(ctx, saved);
       return resumed.kind === "stop" ? resumed.outcome : stopped(ctx, resumed.run);
@@ -1277,9 +1444,12 @@ export async function runHandover<A>(
       };
     }
     // The machine record carries on, so generations and keys are never reused.
-    const next = await startOn(ctx, { ...fresh, ownership: saved.ownership });
+    const run: RunRecord = { ...fresh, ownership: saved.ownership };
+    const next = purpose === "handover" ? await startOn(ctx, run) : await startPlanned(ctx, run);
     return next.kind === "stop" ? next.outcome : stopped(ctx, next.run);
   }
+  // A planned handback needs the record of the handover it undoes.
+  if (purpose === "planned-handback") return stop("no-handover-record");
   const seed = await ports.readLive().catch(seedUnreadable);
   if (seed === null) {
     ports.alert("handover-marker-unreadable", { customerId });
@@ -1300,6 +1470,24 @@ export async function runHandover<A>(
     if (effect.type === "alert") ports.alert(`ownership-${effect.code}`, { customerId });
   const result = await resume(ctx, run);
   return result.kind === "stop" ? result.outcome : stopped(ctx, result.run);
+}
+
+/**
+ * A planned handback's first step: sync with the live marker, then hand back only
+ * a customer CourseBuilder owns, settled (no flip, fence or conflict).
+ */
+async function startPlanned<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
+  await ctx.ports.save(run);
+  return withLive(ctx, run, async (live) => {
+    const seen = await observe(ctx, run, live);
+    if (seen.kind === "stop") return seen;
+    const { ownership } = seen.run;
+    if (ownership.state === "conflict")
+      return needsOperator(ctx, seen.run, "ownership-conflict", [ownership.conflict.reason]);
+    if (ownership.state !== "cb_owned" || ownership.fence !== null)
+      return needsOperator(ctx, seen.run, "not-cb-owned", [ownership.state]);
+    return handBack(ctx, seen.run);
+  });
 }
 
 /** A phase that returned without an outcome is a bug in the loop: stop for the desk. */

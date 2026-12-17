@@ -23,10 +23,13 @@ import {
   HANDBACK_RETRY_LIMIT,
   parseRunRecord,
   runHandover,
+  runPlannedHandback,
   SEND_MARGIN_SECONDS,
   WRITE_BACKOFF_SECONDS,
   type AdoptOutcome,
   type PreviewResult,
+  type ReleaseFacts,
+  type ReleaseOutcome,
   type RunOutcome,
   type RunRecord,
   type RunnerPorts,
@@ -118,6 +121,10 @@ function scenario(
     undated?: (read: number) => boolean;
     /** Marker writes Stripe answers without a Date header. */
     undatedWrites?: boolean;
+    /** The store's release answer, by call (default released, then already-released). */
+    release?: (call: number) => ReleaseOutcome | "throws";
+    /** The release read-back (default all true). */
+    releaseFacts?: ReleaseFacts;
   } = {},
 ) {
   let clock = setup.start ?? T0;
@@ -134,6 +141,7 @@ function scenario(
   let previews = 0;
   let reads = 0;
   let adopts = 0;
+  let releases = 0;
   let late: WriteEffect | null = null;
   let earlyWoken = false;
   let sleepCrashed = false;
@@ -276,6 +284,25 @@ function scenario(
       log.push("readback");
       return setup.readBack ?? [];
     },
+    release: async (readOwnership) => {
+      const call = releases++;
+      log.push("release");
+      const ownership = await readOwnership();
+      if (ownership.owner !== "rails") return { status: "not-owner" };
+      const scripted = setup.release?.(call);
+      if (scripted === "throws") throw new Error("db down");
+      return scripted ?? { status: call === 0 ? "released" : "already-released" };
+    },
+    readBackRelease: async () => {
+      log.push("release-readback");
+      return (
+        setup.releaseFacts ?? {
+          rowReleased: true,
+          importedGrantsReopened: true,
+          memberFlagsRestored: true,
+        }
+      );
+    },
     load: () => store.load(),
     save: async (run) => {
       if (!crashed.before && setup.crashBefore?.(run)) {
@@ -314,6 +341,9 @@ function scenario(
     },
     run: (batchId = "batch-1", deskCleared = false) =>
       runHandover(ports, { customerId: CUSTOMER, batchId, policy, deskCleared }),
+    handBack: (batchId = "batch-2", deskCleared = false) =>
+      runPlannedHandback(ports, { customerId: CUSTOMER, batchId, policy, deskCleared }),
+    releases: () => releases,
   };
 }
 
@@ -1107,4 +1137,111 @@ await test("S5 loop J: the customer's run lock is exclusive until released", asy
   const again = await acquireRunLock(dir, CUSTOMER);
   assert.ok(again, "released, it can be taken again");
   await again.release();
+});
+
+// ---------------------------------------------------------------------------
+// Chunk 4: the planned handback (canary 0's proof)
+
+const ALL_RELEASED = {
+  rowReleased: true,
+  importedGrantsReopened: true,
+  memberFlagsRestored: true,
+} as const;
+
+await test("S5 loop chunk 4: a planned handback flips back, releases at flipAt and reads it back", async () => {
+  const s = scenario();
+  assert.deepEqual(await s.run(), ADOPTED);
+  const adopted = s.log.length;
+  const outcome = await s.handBack();
+  assert.equal(outcome.kind, "released", text(outcome));
+  assert.ok(outcome.kind === "released");
+  assert.deepEqual(outcome.facts, ALL_RELEASED);
+  assert.equal(owners(s.marker()), "rails>cb>rails");
+  const flip = s.marker().timeline.at(-1);
+  assert.equal(outcome.flipAt, flip?.since);
+  assert.equal(outcome.generation, s.marker().generation);
+  assert.ok(s.clock() >= outcome.flipAt, "the release waited for the handback's flipAt");
+  const after = s.log.slice(adopted);
+  assert.deepEqual(after.slice(-2), ["release", "release-readback"]);
+  assert.equal(after.filter((entry) => entry === "release").length, 1);
+  assert.deepEqual(s.alerts, []);
+  // Done: the same batch answers its outcome and releases nothing again.
+  assert.deepEqual(await s.handBack(), outcome);
+  assert.equal(s.releases(), 1);
+});
+
+await test("S5 loop chunk 4: a held release alerts and stops for the desk", async () => {
+  const s = scenario({ release: () => ({ status: "held", holds: ["recorded_row_moved"] }) });
+  assert.deepEqual(await s.run(), ADOPTED);
+  assert.deepEqual(await s.handBack(), {
+    kind: "needs-operator",
+    reason: "release-held",
+    reasons: ["recorded_row_moved"],
+  });
+  assert.ok(
+    s.alerts.includes(
+      'handover-release-held {"customerId":"cus_loop_test","holds":"recorded_row_moved"}',
+    ),
+    s.alerts.join("\n"),
+  );
+  assert.equal(owners(s.marker()), "rails>cb>rails", "Rails owns the events again");
+  assert.equal(kind(await s.handBack("batch-3")), "needs-operator:desk-hold");
+});
+
+await test("S5 loop chunk 4: a release that throws stops for the desk", async () => {
+  const s = scenario({ release: () => "throws" });
+  assert.deepEqual(await s.run(), ADOPTED);
+  assert.equal(kind(await s.handBack()), "needs-operator:release-error");
+});
+
+await test("S5 loop chunk 4: a release read-back with a false fact is release-mismatch, alerted and a desk stop", async () => {
+  const s = scenario({ releaseFacts: { ...ALL_RELEASED, memberFlagsRestored: false } });
+  assert.deepEqual(await s.run(), ADOPTED);
+  const outcome = await s.handBack();
+  assert.equal(outcome.kind, "release-mismatch");
+  assert.ok(
+    s.alerts.includes(
+      'handover-release-readback-mismatch {"customerId":"cus_loop_test","mismatches":"member-flags-cleared"}',
+    ),
+    s.alerts.join("\n"),
+  );
+  assert.deepEqual(await s.run("batch-3"), {
+    kind: "needs-operator",
+    reason: "desk-hold",
+    reasons: ["batch-2", "release-mismatch"],
+  });
+});
+
+await test("S5 loop chunk 4: a crash at releasing resumes into the release, once", async () => {
+  const s = scenario({ crashAfter: (run) => run.step === "releasing" });
+  assert.deepEqual(await s.run(), ADOPTED);
+  await assert.rejects(s.handBack());
+  assert.equal(s.releases(), 0);
+  const outcome = await s.handBack();
+  assert.equal(outcome.kind, "released", text(outcome));
+  assert.equal(s.releases(), 1);
+});
+
+await test("S5 loop chunk 4: a planned handback needs this runner's adoption, and a batch has one purpose", async () => {
+  const none = scenario();
+  assert.equal(kind(await none.handBack()), "needs-operator:no-handover-record");
+  assert.deepEqual(none.writes, []);
+
+  const s = scenario();
+  assert.deepEqual(await s.run(), ADOPTED);
+  assert.deepEqual(await s.handBack("batch-1"), {
+    kind: "needs-operator",
+    reason: "batch-purpose-mismatch",
+    reasons: ["handover"],
+  });
+  assert.equal(s.writes.length, 1, "nothing was handed back");
+
+  // A team handed back after a hold is Rails-owned: no planned handback, even cleared.
+  const back = scenario({ adopt: heldAfterMarker });
+  assert.equal((await back.run()).kind, "handed-back");
+  assert.equal(kind(await back.handBack()), "needs-operator:desk-hold");
+  const writes = back.writes.length;
+  assert.equal(kind(await back.handBack("batch-2", true)), "needs-operator:not-cb-owned");
+  assert.equal(back.writes.length, writes);
+  assert.equal(back.releases(), 0);
 });

@@ -56,7 +56,8 @@ const { ACCESS_ENTITLEMENT_ROWS_SQL } = await import("../apps/web/src/access/eva
 const { mapInOrder } = await import("../apps/web/src/subscriptions/grants/in-order");
 const lifecycle = await import("../apps/web/src/subscriptions/lifecycle");
 const { sweepOverCapacity } = await import("../apps/web/src/subscriptions/over-capacity-sweep");
-const { readBackHandover } = await import("../apps/web/src/subscriptions/handover-readback");
+const { readBackHandover, readBackRelease } =
+  await import("../apps/web/src/subscriptions/handover-readback");
 const { getEggheadDatabase } = await import("../apps/web/src/db/adapter");
 const { getOwnedTeamSubscription } = await import("../apps/web/src/subscriptions/team");
 type SubscriptionSnapshot = z.infer<typeof lifecycle.subscriptionSnapshotSchema>;
@@ -1576,10 +1577,64 @@ await test("S5 runner: the read-back passes an adoption, /team included, and nam
   assert.deepEqual(await readBack(never), ["row-missing"]);
 });
 
+const ALL_RELEASED = {
+  rowReleased: true,
+  importedGrantsReopened: true,
+  memberFlagsRestored: true,
+} as const;
+const NOTHING_RELEASED = {
+  rowReleased: false,
+  importedGrantsReopened: false,
+  memberFlagsRestored: false,
+} as const;
+
+await test("S5 runner: the release read-back proves a handback and names each broken fact (chunk 4)", async () => {
+  const clean = await importedTeam({ members: ["owner", "a", "b"] });
+  assert.equal((await adopt(clean)).status, "adopted");
+  assert.deepEqual(
+    await readBackRelease(clean.stripeSubscriptionId),
+    {
+      rowReleased: false,
+      importedGrantsReopened: false,
+      memberFlagsRestored: false,
+    },
+    "an adopted team is not released",
+  );
+  assert.equal((await release(clean)).status, "released");
+  assert.deepEqual(await readBackRelease(clean.stripeSubscriptionId), ALL_RELEASED);
+
+  const closed = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(closed)).status, "adopted");
+  assert.equal((await release(closed)).status, "released");
+  await pool.query(
+    "UPDATE egghead_Entitlement SET deletedAt = NOW() WHERE sourceType = 'rails_account_subscription' AND sourceId = ? AND userId = ?",
+    [closed.sourceId, closed.members[1] ?? ""],
+  );
+  assert.deepEqual(await readBackRelease(closed.stripeSubscriptionId), {
+    ...ALL_RELEASED,
+    importedGrantsReopened: false,
+  });
+
+  const cleared = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(cleared)).status, "adopted");
+  assert.equal((await release(cleared)).status, "released");
+  await pool.query(
+    "UPDATE egghead_OrganizationMembership SET fields = JSON_REMOVE(fields, '$.hasAccountMemberRole') WHERE id = ?",
+    [`eh_orgmem_${cleared.members[1] ?? ""}`],
+  );
+  assert.deepEqual(await readBackRelease(cleared.stripeSubscriptionId), {
+    ...ALL_RELEASED,
+    memberFlagsRestored: false,
+  });
+
+  const never = await importedTeam({ members: ["owner"] });
+  assert.deepEqual(await readBackRelease(never.stripeSubscriptionId), NOTHING_RELEASED);
+});
+
 // ---------------------------------------------------------------------------
 // The S5 loop on the real handover store (s5-runner-scoping.svx §2 step 6)
 
-const { runHandover } = await import("./team-handover-loop");
+const { runHandover, runPlannedHandback } = await import("./team-handover-loop");
 const { suggestedOwnershipPolicy } =
   await import("../apps/web/src/subscriptions/ownership/machine");
 const { lenientStatusRule } = await import("../apps/web/src/subscriptions/ownership/access-rule");
@@ -1670,6 +1725,17 @@ function loopOnStore(team: Team, holdersByRead: (read: number) => number) {
         readOwnership,
       }),
     readBack: () => readBackHandover(team.stripeSubscriptionId),
+    release: async (readOwnership) => {
+      const result = await handover.releaseHandedOver({
+        stripeSubscriptionId: team.stripeSubscriptionId,
+        currentPeriodEnd: FRESH_PERIOD_END,
+        readOwnership,
+      });
+      return result.status === "held"
+        ? { status: "held", holds: result.holds }
+        : { status: result.status };
+    },
+    readBackRelease: () => readBackRelease(team.stripeSubscriptionId),
     load: async () => saved,
     save: async (run) => {
       saved = run;
@@ -1689,6 +1755,8 @@ function loopOnStore(team: Team, holdersByRead: (read: number) => number) {
     previews,
     marker: () => readOwnerMarker(metadata),
     run: () => runHandover(ports, { customerId: team.customerId, batchId: "batch-1", policy }),
+    handBack: () =>
+      runPlannedHandback(ports, { customerId: team.customerId, batchId: "batch-2", policy }),
   };
 }
 
@@ -1718,6 +1786,28 @@ await test("S5 loop step 6: a member Rails adds after the preview holds adoption
     `handover-adoption-held {"customerId":"${team.customerId}","holds":"roster_unmapped"}`,
   ]);
   for (const line of s.alerts) assert.deepEqual(valueShapes(line), [], line);
+});
+
+await test("S5 loop chunk 4: a planned handback of an adopted team releases it at flipAt and reads it back", async () => {
+  const team = await importedTeam({ members: ["owner", "a", "b"] });
+  const before = await dump();
+  const access = await accessOf(team.people);
+  const s = loopOnStore(team, () => team.members.length);
+  assert.equal((await s.run()).kind, "adopted");
+  const outcome = await s.handBack();
+  assert.equal(outcome.kind, "released", JSON.stringify(outcome));
+  assert.ok(outcome.kind === "released");
+  assert.deepEqual(outcome.facts, ALL_RELEASED);
+  assert.deepEqual(
+    s.writes.map((write) => write.timeline.map((entry) => entry.owner).join(">")),
+    ["rails>cb", "rails>cb>rails"],
+  );
+  assert.equal(s.marker().timeline.at(-1)?.owner, "rails");
+  // Nobody's access changed across the round trip, and the release read-back is all true.
+  assert.deepEqual(await accessOf(team.people), access);
+  assert.deepEqual(await readBackRelease(team.stripeSubscriptionId), ALL_RELEASED);
+  assert.ok(changed(before, await dump()).length > 0, "the handover row stays, released");
+  assert.deepEqual(s.alerts, []);
 });
 
 await pool.end();
