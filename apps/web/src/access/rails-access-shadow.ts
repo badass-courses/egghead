@@ -8,6 +8,7 @@
 
 import {
   DELTA_OWNED_SOURCE_TYPES,
+  projectionIds,
   subscriptionPaidThrough,
   type CbEntitlement,
   type CbMembership,
@@ -15,6 +16,7 @@ import {
   type IdentityOutcome,
   type RailsAccessExport,
 } from "./rails-access-delta";
+import type { HandedOverTeam } from "./handed-over";
 
 const ALL_ACCESS = "all_access";
 const BROAD_GRANTING_TYPES: ReadonlySet<string> = new Set([
@@ -45,7 +47,17 @@ export function railsGrantsByUser(
   railsExport: RailsAccessExport,
   extra: readonly ExtraRailsGrant[] = [],
   nowMs: number = Date.parse(railsExport.manifest.exportedAt),
+  /**
+   * Teams CourseBuilder adopted (R5): their roster is CourseBuilder's, so Rails'
+   * seats on them say nothing about what CourseBuilder should grant. A Rails
+   * subscription is the team's when its organization or its source is adopted,
+   * the planner's own rule (`inAdoptedTeam`), so an adopted source whose Rails
+   * account maps to another organization is skipped too.
+   */
+  handedOver: readonly HandedOverTeam[] = [],
 ): Map<string, GrantMap> {
+  const handedOverOrganizations = new Set(handedOver.map((team) => team.organizationId));
+  const handedOverSources = new Set(handedOver.map((team) => team.sourceId));
   const result = new Map<string, GrantMap>();
   const grants = (railsUserId: string) => {
     let map = result.get(railsUserId);
@@ -64,6 +76,11 @@ export function railsGrantsByUser(
   }
   for (const sub of railsExport.subscriptions) {
     if (!sub.railsAccountId || !subscriptionPaidThrough(sub, nowMs)) continue;
+    if (
+      handedOverSources.has(sub.railsAccountSubscriptionId) ||
+      handedOverOrganizations.has(projectionIds.organization(sub.railsAccountId))
+    )
+      continue;
     for (const member of sub.members) {
       if (!member.hasMemberRole) continue;
       addGrant(
@@ -251,7 +268,7 @@ export function compareShadow(
   nowMs: number,
   extra: readonly ExtraRailsGrant[] = [],
 ): ShadowResult {
-  const railsGrants = railsGrantsByUser(railsExport, extra, nowMs);
+  const railsGrants = railsGrantsByUser(railsExport, extra, nowMs, snapshot.handedOver);
   const index = indexSnapshot(snapshot, nowMs);
   const railsByCbUser = new Map<string, string[]>();
   const users: UserShadow[] = [];

@@ -88,7 +88,10 @@ import {
 import {
   analysisClockMs,
   analyzeDatabase,
+  ApplyBatchError,
   applyAndVerify,
+  lockConflictReport,
+  VerificationReadError,
   applyRefusals,
   buildReceipt,
   DEFAULT_MAX_EXPORT_AGE_MS,
@@ -557,6 +560,9 @@ async function main() {
         readOptions,
         analyzeOptions,
         saveCursor: (next) => writePrivate(cursorPath, `${JSON.stringify(next)}\n`),
+      }).catch((error: unknown) => {
+        // R5 r3 B2: tag the phase so a lock conflict reports the right rerun.
+        throw error instanceof VerificationReadError ? error : new ApplyBatchError(error);
       });
       const { undoRows: privateUndoRows, ...publicCursor } = result.cursor;
       receipt["apply"] = {
@@ -597,6 +603,14 @@ async function main() {
 }
 
 main().catch((error: unknown) => {
+  // R5 r2 B3, r3 B2: a lock conflict with a concurrent writer (for example a
+  // team adoption) is retryable; the report says what was written and what to rerun.
+  const conflict = lockConflictReport(error);
+  if (conflict) {
+    console.error(conflict.message);
+    process.exitCode = conflict.exitCode;
+    return;
+  }
   console.error(`access-delta: ${error instanceof Error ? error.message : String(error)}`);
   process.exitCode = 1;
 });

@@ -36,6 +36,7 @@ import {
   hostSha256,
   databaseUserSha256,
   newCursor,
+  parseCursor,
   parsePlan,
   planSha256,
   serializePlan,
@@ -43,6 +44,7 @@ import {
   type GateInputs,
 } from "../apps/web/src/access/rails-access-delta-plan";
 import type { AccessEntitlementRow } from "../apps/web/src/access/evaluate";
+import { adoptedTeam, HandoverMarkerError } from "../apps/web/src/access/handed-over";
 import { findUserShadow } from "../apps/web/src/access/rails-access-shadow";
 import {
   CB_NATIVE_LINK_USER,
@@ -63,10 +65,12 @@ import {
 import {
   analysisClockMs,
   analyze,
+  ApplyBatchError,
   applyRefusals,
   buildReceipt,
   defaultGateInputs,
   emailMoveCollisions,
+  lockConflictReport,
   parseDurationMs,
   previousReceiptProblems,
   databaseUserProblem,
@@ -75,6 +79,7 @@ import {
   revokesOnHeldUsers,
   spreadSample,
   type DeltaAnalysis,
+  VerificationReadError,
 } from "./access-delta-run";
 
 const NOW_MS = Date.parse(NOW_ISO);
@@ -153,6 +158,7 @@ function julySnapshot(): CbSnapshot {
           emails.has(emailUniquenessKey(user.email)),
       ),
     exportEmailKeys: {},
+    handedOver: [],
     entitlements: july.entitlements,
     memberships: july.memberships,
     organizationIds: july.organizations
@@ -415,6 +421,55 @@ void describe("CLI fixture clock", () => {
     const receipt = buildReceipt(unshifted, analysis, CTX);
     assert.equal(receipt.gate.pass, false);
     assert.match(receipt.gate.failures.join(), /1 managed subscriptions held/);
+  });
+});
+
+function conflict(errno: number) {
+  return Object.assign(new Error("lock"), { errno });
+}
+
+void describe("lock conflict report (R5 r3 B2)", () => {
+  void test("a conflict while reading: exit 75, nothing written, rerun the same command", () => {
+    const report = lockConflictReport(new Error("read failed", { cause: conflict(1205) }));
+    assert.equal(report?.exitCode, 75);
+    assert.match(
+      report?.message ?? "",
+      /MySQL 1205\) while reading; retryable\. Nothing was written\. Rerun the same command/,
+    );
+    assert.doesNotMatch(report?.message ?? "", /--resume/);
+  });
+  void test("a conflict in an apply batch: exit 75, the batch rolled back, --resume", () => {
+    const report = lockConflictReport(new ApplyBatchError(conflict(1213)));
+    assert.equal(report?.exitCode, 75);
+    assert.match(
+      report?.message ?? "",
+      /MySQL 1213\); retryable\. This batch rolled back and wrote nothing/,
+    );
+    assert.match(report?.message ?? "", /--resume in place of --apply/);
+  });
+  void test("a conflict while verifying: exit 76, writes committed, --resume to verify", () => {
+    // The CLI leaves a verification error unwrapped; wrapped, it still reads as verification.
+    for (const error of [
+      new VerificationReadError(conflict(1205)),
+      new ApplyBatchError(new VerificationReadError(conflict(1205))),
+    ]) {
+      const report = lockConflictReport(error);
+      assert.equal(report?.exitCode, 76);
+      assert.match(
+        report?.message ?? "",
+        /while verifying; retryable\. Every batch that ran committed/,
+      );
+      assert.match(
+        report?.message ?? "",
+        /--resume in place of --apply: it applies any pending batches, then verifies/,
+      );
+      assert.doesNotMatch(report?.message ?? "", /wrote nothing/);
+    }
+  });
+  void test("any other error is not a lock conflict", () => {
+    assert.equal(lockConflictReport(new ApplyBatchError(new Error("refused"))), null);
+    assert.equal(lockConflictReport(Object.assign(new Error("dup"), { errno: 1062 })), null);
+    assert.equal(lockConflictReport("text"), null);
   });
 });
 
@@ -2532,7 +2587,7 @@ void describe(
             const [rows] = await docker
               .getEggheadMysqlPool()
               .query(
-                `SELECT * FROM \`${table}\` ORDER BY ${table === "egghead_ErasureSuppression" ? "hmac" : "id"}`,
+                `SELECT * FROM \`${table}\` ORDER BY ${{ egghead_ErasureSuppression: "hmac", GrantSubscriptionMap: "stripeSubscriptionId" }[table] ?? "id"}`,
               );
             return { table, rows };
           }),
@@ -2640,17 +2695,23 @@ void describe(
     async function applyAll(
       ops: readonly DeltaOp[],
       cursor: ApplyCursor,
-      options: { batchSize: number; maxBatches?: number },
+      options: {
+        batchSize: number;
+        maxBatches?: number;
+        saveCursor?: (next: ApplyCursor) => Promise<void>;
+      },
       exportFor?: typeof railsExport,
     ) {
       const saved: ApplyCursor[] = [];
+      const { saveCursor, ...rest } = options;
       const result = await run.applyAndVerify(db, exportFor ?? railsExport, ops, cursor, {
-        ...options,
+        ...rest,
         now,
         analysisNowMs: NOW_MS,
         readOptions: SMALL,
         saveCursor: async (next) => {
           saved.push(next);
+          await saveCursor?.(next);
         },
       });
       return { ...result, saved };
@@ -2754,6 +2815,893 @@ void describe(
 
     after(async () => {
       await docker?.getEggheadMysqlPool().end();
+    });
+
+    /** The grants mirror maps team 9004's Stripe subscription long before any adoption. */
+    async function mapAdoptedTeam() {
+      await query(
+        "INSERT INTO GrantSubscriptionMap (stripeSubscriptionId, sourceId) VALUES (?, ?)",
+        [ADOPTED_STRIPE, ADOPTED_SUB],
+      );
+    }
+
+    /**
+     * Do in MySQL what S5's adoption does for team 9004 (see adoptedSnapshot), in
+     * S5's lock order: the map row, the merchant subscription, then the imported
+     * grants and memberships, all before any write. `runOn` is a session; the
+     * default autocommits each statement.
+     */
+    async function adoptTeamInDatabase(
+      runOn: SessionStatement = async (statement, params) => {
+        await query(statement, params);
+      },
+      afterLocks: () => Promise<void> = async () => undefined,
+    ) {
+      await runOn(
+        "SELECT sourceId FROM GrantSubscriptionMap WHERE stripeSubscriptionId = ? FOR UPDATE",
+        [ADOPTED_STRIPE],
+      );
+      await runOn("SELECT id FROM egghead_MerchantSubscription WHERE identifier = ? FOR UPDATE", [
+        ADOPTED_STRIPE,
+      ]);
+      await runOn(
+        "SELECT id FROM egghead_Entitlement WHERE sourceType = 'rails_account_subscription' AND sourceId = ? AND deletedAt IS NULL ORDER BY id FOR UPDATE",
+        [ADOPTED_SUB],
+      );
+      await runOn(
+        "SELECT id FROM egghead_OrganizationMembership WHERE organizationId = ? ORDER BY id FOR UPDATE",
+        [ADOPTED_ORG],
+      );
+      await afterLocks();
+      await runOn(
+        "UPDATE egghead_Entitlement SET deletedAt = ? WHERE sourceType = 'rails_account_subscription' AND sourceId = ? AND deletedAt IS NULL",
+        [new Date(ADOPTED_AT), ADOPTED_SUB],
+      );
+      await runOn(
+        "UPDATE egghead_OrganizationMembership SET fields = JSON_SET(COALESCE(fields, JSON_OBJECT()), '$.hasAccountMemberRole', CAST('false' AS JSON)) WHERE organizationId = ?",
+        [ADOPTED_ORG],
+      );
+      await runOn(
+        `INSERT INTO egghead_Entitlement
+           (id, entitlementType, userId, organizationId, organizationMembershipId, sourceType, sourceId, metadata, expiresAt)
+         VALUES (?, 'egghead_all_access_subscription', ?, ?, ?, 'stripe_subscription', 'cb-team-subscription', '{}', ?)`,
+        [
+          CB_TEAM_GRANT,
+          ids.user("105"),
+          ADOPTED_ORG,
+          ids.membership("8005"),
+          new Date("2026-12-31T00:00:00.000Z"),
+        ],
+      );
+      await runOn(
+        "INSERT INTO egghead_MerchantSubscription (id, identifier, merchantAccountId, merchantCustomerId, merchantProductId) VALUES ('msub-adopted-7004', ?, 'macct-fixture', 'mcus-fixture', 'mprod-fixture')",
+        [ADOPTED_STRIPE],
+      );
+      await runOn(
+        "INSERT INTO egghead_Subscription (id, organizationId, productId, merchantSubscriptionId, status, fields) VALUES ('cb_sub_adopted_7004', ?, 'product-team', 'msub-adopted-7004', 'active', ?)",
+        [ADOPTED_ORG, JSON.stringify({ seats: 5, handover: handoverMarker("adopted") })],
+      );
+    }
+
+    /**
+     * Do in MySQL what S5's handback does for team 9004, in its lock order
+     * (handover-store.ts): the merchant subscription and the subscription row
+     * (`existingRow`), then the team's grants, then its memberships, all before
+     * any write. Then: close CourseBuilder's grant, reopen the imported grants,
+     * restore the member flags adoption cleared, and mark the row released.
+     */
+    async function handBackInDatabase(
+      runOn: SessionStatement,
+      flaggedBeforeAdoption: readonly string[],
+      afterRowLock: () => Promise<void> = async () => undefined,
+    ) {
+      await runOn("SELECT id FROM egghead_MerchantSubscription WHERE identifier = ? FOR UPDATE", [
+        ADOPTED_STRIPE,
+      ]);
+      await runOn(
+        "SELECT id FROM egghead_Subscription WHERE merchantSubscriptionId = 'msub-adopted-7004' FOR UPDATE",
+      );
+      await afterRowLock();
+      await runOn(
+        "SELECT id FROM egghead_Entitlement WHERE organizationId = ? OR (sourceType = 'rails_account_subscription' AND sourceId = ?) ORDER BY id FOR UPDATE",
+        [ADOPTED_ORG, ADOPTED_SUB],
+      );
+      await runOn(
+        "SELECT id FROM egghead_OrganizationMembership WHERE organizationId = ? ORDER BY id FOR UPDATE",
+        [ADOPTED_ORG],
+      );
+      await runOn("UPDATE egghead_Entitlement SET deletedAt = ? WHERE id = ?", [
+        new Date(Date.parse(ADOPTED_AT) + 1000),
+        CB_TEAM_GRANT,
+      ]);
+      await runOn(
+        "UPDATE egghead_Entitlement SET deletedAt = NULL WHERE sourceType = 'rails_account_subscription' AND sourceId = ? AND deletedAt = ?",
+        [ADOPTED_SUB, new Date(ADOPTED_AT)],
+      );
+      if (flaggedBeforeAdoption.length > 0)
+        await runOn(
+          `UPDATE egghead_OrganizationMembership SET fields = JSON_SET(fields, '$.hasAccountMemberRole', CAST('true' AS JSON)) WHERE id IN (${flaggedBeforeAdoption.map(() => "?").join(", ")})`,
+          [...flaggedBeforeAdoption],
+        );
+      await runOn(
+        "UPDATE egghead_Subscription SET fields = JSON_SET(fields, '$.handover', CAST(? AS JSON)) WHERE id = 'cb_sub_adopted_7004'",
+        [JSON.stringify(handoverMarker("released"))],
+      );
+    }
+
+    /** Memberships on team 9004 whose Rails member flag is set. */
+    async function flaggedMemberships() {
+      return (
+        await query(
+          "SELECT id FROM egghead_OrganizationMembership WHERE organizationId = ? AND JSON_EXTRACT(fields, '$.hasAccountMemberRole') = true ORDER BY id",
+          [ADOPTED_ORG],
+        )
+      ).map((row) => String(row["id"]));
+    }
+
+    /** Every row of the adopted team, whole, ordered. */
+    async function teamRows() {
+      return {
+        entitlements: await query(
+          "SELECT * FROM egghead_Entitlement WHERE organizationId = ? OR (sourceType = 'rails_account_subscription' AND sourceId = ?) ORDER BY id",
+          [ADOPTED_ORG, ADOPTED_SUB],
+        ),
+        memberships: await query(
+          "SELECT * FROM egghead_OrganizationMembership WHERE organizationId = ? ORDER BY id",
+          [ADOPTED_ORG],
+        ),
+        subscriptions: await query("SELECT * FROM egghead_Subscription ORDER BY id"),
+      };
+    }
+
+    void test("R5: the real import after an adoption leaves the team exactly as adoption left it", async () => {
+      await resetToJuly();
+      await mapAdoptedTeam();
+      await adoptTeamInDatabase();
+      const teamBefore = await teamRows();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-r5-"));
+      try {
+        const file = await writeExportIn(dir, "november.jsonl", novemberData(), 60_000);
+        const out = path.join(dir, "run");
+        const dry = await cli(["--export", file, "--out", out]);
+        assert.equal(dry.code, 0, dry.stderr);
+        assert.match(dry.stderr, /gate pass/);
+        const applied = await apply(file, out, ["--expect-plan", await planShaIn(out)]);
+        assert.equal(applied.code, 0, applied.stderr);
+        const receipt: unknown = JSON.parse(await readFile(path.join(out, "receipt.json"), "utf8"));
+        assert.ok(typeof receipt === "object" && receipt !== null && "handedOver" in receipt);
+        // r1: the totals on disk are the withheld ops, counted (the pure plan on the same rows).
+        const withheld = analyze(railsExport, adoptedSnapshot(), NOW_MS).plan.handedOver;
+        assert.deepEqual(receipt.handedOver, withheld);
+        assert.ok(
+          withheld.teams === 1 && withheld.entitlementOps > 0 && withheld.membershipOps > 0,
+        );
+        // The team, byte for byte: closed imported grants, cleared flags, CourseBuilder's grant.
+        assert.deepEqual(await teamRows(), teamBefore);
+        // The import did run: 101's July seat (no expiry) now carries Rails' period end.
+        const renewed = await query(
+          "SELECT DATE_FORMAT(expiresAt, '%Y-%m-%d') AS at FROM egghead_Entitlement WHERE id = ?",
+          [ids.seatEntitlement("9001", "8001")],
+        );
+        const renewedAt = renewed[0]?.["at"];
+        assert.ok(typeof renewedAt === "string" && /^\d{4}-\d{2}-\d{2}$/.test(renewedAt));
+        // Access is CourseBuilder's roster: 105 kept, 107 removed, 106 never added.
+        assert.equal((await runtimeAccess(ids.user("105"))).granted, true);
+        assert.equal((await runtimeAccess(ids.user("107"))).granted, false);
+        assert.equal((await runtimeAccess(ids.user("106"))).granted, false);
+        // A second run plans nothing.
+        const again = await cli(["--export", file, "--out", path.join(dir, "again")]);
+        assert.match(again.stderr, /dry-run: 0 changes/);
+
+        // A handback hands the team back: the import owns it again.
+        await query(
+          "UPDATE egghead_Subscription SET fields = JSON_SET(fields, '$.handover.state', 'released') WHERE id = 'cb_sub_adopted_7004'",
+        );
+        // r1: the released plan is applied, and Rails drives the team again.
+        const back = path.join(dir, "handback");
+        const backDry = await cli(["--export", file, "--out", back]);
+        assert.equal(backDry.code, 0, backDry.stderr);
+        const backApplied = await apply(file, back, ["--expect-plan", await planShaIn(back)]);
+        assert.equal(backApplied.code, 0, backApplied.stderr);
+        const backReceipt: unknown = JSON.parse(
+          await readFile(path.join(back, "receipt.json"), "utf8"),
+        );
+        assert.ok(
+          typeof backReceipt === "object" && backReceipt !== null && "handedOver" in backReceipt,
+        );
+        assert.deepEqual(backReceipt.handedOver, {
+          teams: 0,
+          entitlementOps: 0,
+          membershipOps: 0,
+          organizationOps: 0,
+        });
+        const flag = await query(
+          "SELECT JSON_EXTRACT(fields, '$.hasAccountMemberRole') AS member FROM egghead_OrganizationMembership WHERE id = ?",
+          [ids.membership("8005")],
+        );
+        assert.equal(flag[0]?.["member"], true);
+        // 106's Rails seat lands; 107's stays gone, as Rails says.
+        assert.equal((await runtimeAccess(ids.user("106"))).granted, true);
+        assert.equal((await runtimeAccess(ids.user("107"))).granted, false);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    void test("R5: an adoption that commits between plan and apply rolls the whole batch back", async () => {
+      await resetToJuly();
+      await mapAdoptedTeam();
+      const plan = run.analyze(
+        railsExport,
+        await store.readCbSnapshot(db, railsExport, SMALL),
+        NOW_MS,
+      ).plan;
+      assert.ok(plan.ops.some((op) => inAdoptedTeam(op, adoptedSnapshot())));
+      await adoptTeamInDatabase();
+      const checksum = () => query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+      const rowsBefore = await checksum();
+      await assert.rejects(
+        applyAll(plan.ops, cursorFor(plan.ops), { batchSize: 10_000 }),
+        (error: unknown) => error instanceof Error && error.name === "HandedOverConflictError",
+      );
+      assert.deepEqual(await checksum(), rowsBefore);
+    });
+
+    void test("R5 r1 B1: a stale grant on an adopted source is refused in another organization or none", async () => {
+      await resetToJuly();
+      await mapAdoptedTeam();
+      const plan = run.analyze(
+        railsExport,
+        await store.readCbSnapshot(db, railsExport, SMALL),
+        NOW_MS,
+      ).plan;
+      const seat = opFor(plan.ops, "entitlement_grant", ids.seatEntitlement("9004", "8006"));
+      assert.ok(seat && seat.kind === "entitlement_grant");
+      await adoptTeamInDatabase();
+      const checksum = () => query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+      const rowsBefore = await checksum();
+      // Neither organization is adopted: only the source names the team.
+      const stale = [null, ids.org("7001")].map(
+        (organizationId): DeltaOp =>
+          Object.assign({}, seat, {
+            entitlement: Object.assign({}, seat.entitlement, { organizationId }),
+          }),
+      );
+      const refused = async (op: DeltaOp) => {
+        await assert.rejects(
+          applyAll([op], cursorFor([op]), { batchSize: 10 }),
+          (error: unknown) => error instanceof Error && error.name === "HandedOverConflictError",
+        );
+        assert.deepEqual(await checksum(), rowsBefore);
+      };
+      const [noOrganization, otherOrganization] = stale;
+      assert.ok(noOrganization && otherOrganization);
+      await refused(noOrganization);
+      await refused(otherOrganization);
+    });
+
+    void test("R5 r1 B2: an op whose existing row moved into an adopted team after the plan is refused", async () => {
+      await resetToJuly();
+      await mapAdoptedTeam();
+      const plan = run.analyze(
+        railsExport,
+        await store.readCbSnapshot(db, railsExport, SMALL),
+        NOW_MS,
+      ).plan;
+      const seatId = ids.seatEntitlement("9001", "8001");
+      const renew = plan.ops.filter(
+        (op) => entitlementOpId(op) === seatId && !inAdoptedTeam(op, adoptedSnapshot()),
+      );
+      assert.equal(renew.length, 1);
+      await adoptTeamInDatabase();
+      await query("UPDATE egghead_Entitlement SET organizationId = ? WHERE id = ?", [
+        ADOPTED_ORG,
+        seatId,
+      ]);
+      const checksum = () => query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+      const rowsBefore = await checksum();
+      await assert.rejects(
+        applyAll(renew, cursorFor(renew), { batchSize: 10 }),
+        (error: unknown) => error instanceof Error && error.name === "HandedOverConflictError",
+      );
+      assert.deepEqual(await checksum(), rowsBefore);
+    });
+
+    void test("R5 r1 B3: a released marker on another organization's row refuses the snapshot read", async () => {
+      await resetToJuly();
+      await query(
+        "INSERT INTO egghead_Subscription (id, organizationId, productId, merchantSubscriptionId, status, fields) VALUES ('cb_sub_moved', ?, 'p', 'm', 'active', ?)",
+        [ids.org("7001"), JSON.stringify({ handover: handoverMarker("released") })],
+      );
+      await assert.rejects(store.readCbSnapshot(db, railsExport, SMALL), HandoverMarkerError);
+    });
+
+    /** A second session, for adoption racing an apply. */
+    async function adoptionSession() {
+      const connection = await docker.getEggheadMysqlPool().getConnection();
+      try {
+        await connection.beginTransaction();
+      } catch (error) {
+        connection.release();
+        throw error;
+      }
+      const runOn: SessionStatement = async (statement, params = []) => {
+        await connection.query(statement, params);
+      };
+      return { connection, run: runOn };
+    }
+
+    /**
+     * True once a statement matching `pattern` is blocked on a row lock another
+     * transaction holds (r3: an InnoDB lock wait, not merely a running statement).
+     */
+    async function lockWaiting(pattern: string) {
+      const rows = await query(
+        "SELECT COUNT(*) AS n FROM performance_schema.data_lock_waits w JOIN performance_schema.threads t ON t.THREAD_ID = w.REQUESTING_THREAD_ID WHERE t.PROCESSLIST_INFO LIKE ?",
+        [pattern],
+      );
+      return Number(rows[0]?.["n"]) > 0;
+    }
+
+    /** What must hold after any adoption: no live Rails grant or seat flag on the team. */
+    async function assertAdoptionHolds() {
+      const live = await query(
+        "SELECT id FROM egghead_Entitlement WHERE deletedAt IS NULL AND sourceType = 'rails_account_subscription' AND (sourceId = ? OR organizationId = ?)",
+        [ADOPTED_SUB, ADOPTED_ORG],
+      );
+      assert.deepEqual(live, []);
+      const flagged = await query(
+        "SELECT id FROM egghead_OrganizationMembership WHERE organizationId = ? AND JSON_EXTRACT(fields, '$.hasAccountMemberRole') = true",
+        [ADOPTED_ORG],
+      );
+      assert.deepEqual(flagged, []);
+      assert.equal((await runtimeAccess(ids.user("105"))).granted, true);
+      assert.equal((await runtimeAccess(ids.user("106"))).granted, false, "106");
+      assert.equal((await runtimeAccess(ids.user("107"))).granted, false, "107");
+    }
+
+    void test("R5 race (a): an adoption waits for an apply that holds the team, then closes what it wrote", async () => {
+      await resetToJuly();
+      await mapAdoptedTeam();
+      const plan = run.analyze(
+        railsExport,
+        await store.readCbSnapshot(db, railsExport, SMALL),
+        NOW_MS,
+      ).plan;
+      assert.ok(plan.ops.some((op) => inAdoptedTeam(op, adoptedSnapshot())));
+      const holding = gate();
+      const commitGate = gate();
+      let cursorSaves = 0;
+      // The first cursor save runs inside the batch transaction, after its writes.
+      const applying = applyAll(plan.ops, cursorFor(plan.ops), {
+        batchSize: 10_000,
+        saveCursor: async () => {
+          cursorSaves++;
+          if (cursorSaves > 1) return;
+          holding.open();
+          await commitGate.promise;
+        },
+      });
+      await holding.promise;
+      // r3: release the parked importer whatever fails, the session open included.
+      try {
+        const adoption = await adoptionSession();
+        // r2: one finally owns the session, so a failed wait can't leak its locks.
+        try {
+          const adopting = adoptTeamInDatabase(adoption.run).then(
+            () => null,
+            (error: unknown) => error,
+          );
+          try {
+            await waitFor(() =>
+              lockWaiting(
+                "SELECT sourceId FROM GrantSubscriptionMap WHERE stripeSubscriptionId%FOR UPDATE",
+              ),
+            );
+          } finally {
+            commitGate.open();
+          }
+          assert.equal((await applying).verify.remainingOps, 0);
+          assert.equal(await adopting, null);
+          await adoption.connection.commit();
+        } finally {
+          await adoption.connection.rollback();
+          adoption.connection.release();
+        }
+      } finally {
+        commitGate.open();
+      }
+      // The adoption's locked reads saw every apply write on the team and closed it.
+      await assertAdoptionHolds();
+    });
+
+    void test("R5 race (b): an apply waits for an adoption that holds the team, then rolls back whole", async () => {
+      await resetToJuly();
+      await mapAdoptedTeam();
+      const plan = run.analyze(
+        railsExport,
+        await store.readCbSnapshot(db, railsExport, SMALL),
+        NOW_MS,
+      ).plan;
+      assert.ok(plan.ops.some((op) => inAdoptedTeam(op, adoptedSnapshot())));
+      const adoption = await adoptionSession();
+      try {
+        await adoptTeamInDatabase(adoption.run);
+      } catch (error) {
+        await adoption.connection.rollback();
+        adoption.connection.release();
+        throw error;
+      }
+      const applying = applyAll(plan.ops, cursorFor(plan.ops), { batchSize: 10_000 }).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      try {
+        await waitFor(() =>
+          lockWaiting(
+            "SELECT stripeSubscriptionId FROM GrantSubscriptionMap WHERE stripeSubscriptionId IN%FOR SHARE",
+          ),
+        );
+      } finally {
+        // Commit even on a failed wait: the apply behind it must not hang.
+        await adoption.connection.commit();
+        adoption.connection.release();
+      }
+      // Committed state right after the adoption; the waiting apply has written nothing visible.
+      const adopted = await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+      const outcome = await applying;
+      assert.ok(outcome instanceof Error && outcome.name === "HandedOverConflictError");
+      assert.deepEqual(await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`), adopted);
+      await assertAdoptionHolds();
+    });
+
+    void test("R5 r2 B2: a marker in string-encoded fields is read: a malformed one refuses, a good one is adopted", async () => {
+      await resetToJuly();
+      await query(
+        "INSERT INTO egghead_Subscription (id, organizationId, productId, merchantSubscriptionId, status, fields) VALUES ('cb_sub_string_bad', ?, 'p', 'm', 'active', JSON_QUOTE(?))",
+        [ADOPTED_ORG, JSON.stringify({ handover: { state: "adopted" } })],
+      );
+      await assert.rejects(store.readCbSnapshot(db, railsExport, SMALL), HandoverMarkerError);
+      await query("DELETE FROM egghead_Subscription WHERE id = 'cb_sub_string_bad'");
+      await query(
+        "INSERT INTO egghead_Subscription (id, organizationId, productId, merchantSubscriptionId, status, fields) VALUES ('cb_sub_string_good', ?, 'p', 'm', 'active', JSON_QUOTE(?))",
+        [ADOPTED_ORG, JSON.stringify({ seats: 5, handover: handoverMarker("adopted") })],
+      );
+      const [type] = await query(
+        "SELECT JSON_TYPE(fields) AS t FROM egghead_Subscription WHERE id = 'cb_sub_string_good'",
+      );
+      assert.equal(type?.["t"], "STRING");
+      assert.deepEqual((await store.readCbSnapshot(db, railsExport, SMALL)).handedOver, [
+        { sourceId: ADOPTED_SUB, organizationId: ADOPTED_ORG },
+      ]);
+    });
+
+    void test("R5 r3 B1: a string-encoded marker under an escaped key is still read, and refuses", async () => {
+      await resetToJuly();
+      const escaped = String.raw`{"\u0068andover":{"state":"adopted"}}`;
+      await query(
+        "INSERT INTO egghead_Subscription (id, organizationId, productId, merchantSubscriptionId, status, fields) VALUES ('cb_sub_string_escaped', ?, 'p', 'm', 'active', JSON_QUOTE(?))",
+        [ADOPTED_ORG, escaped],
+      );
+      const [stored] = await query(
+        "SELECT JSON_TYPE(fields) AS t, LOCATE('handover', JSON_UNQUOTE(fields)) AS at FROM egghead_Subscription WHERE id = 'cb_sub_string_escaped'",
+      );
+      // Stored as a string with no literal "handover" in it: a text match misses it.
+      assert.equal(stored?.["t"], "STRING");
+      assert.equal(Number(stored?.["at"]), 0);
+      await assert.rejects(
+        store.readCbSnapshot(db, railsExport, SMALL),
+        (error: unknown) =>
+          error instanceof HandoverMarkerError &&
+          error.message === "Handover marker does not parse",
+      );
+    });
+
+    /** The plan's membership ops on team 9004, at least one on an existing row. */
+    async function membershipOnlyBatch() {
+      const plan = run.analyze(
+        railsExport,
+        await store.readCbSnapshot(db, railsExport, SMALL),
+        NOW_MS,
+      ).plan;
+      const ops = plan.ops.filter(
+        (op) => isMembershipOp(op) && inAdoptedTeam(op, adoptedSnapshot()),
+      );
+      const existing = new Set(
+        (
+          await query("SELECT id FROM egghead_OrganizationMembership WHERE organizationId = ?", [
+            ADOPTED_ORG,
+          ])
+        ).map((row) => String(row["id"])),
+      );
+      assert.ok(ops.length > 0 && ops.every(isMembershipOp));
+      assert.ok(ops.some((op) => existing.has(membershipOpId(op))));
+      return ops;
+    }
+
+    void test("R5 r2 B3: a membership-only batch waits for an adoption holding the team's memberships, then refuses", async () => {
+      await resetToJuly();
+      await mapAdoptedTeam();
+      const ops = await membershipOnlyBatch();
+      const locksHeld = gate();
+      const resumeAdoption = gate();
+      const adoption = await adoptionSession();
+      try {
+        // Paused after taking every lock (memberships included), before any write.
+        const adopting = adoptTeamInDatabase(adoption.run, async () => {
+          locksHeld.open();
+          await resumeAdoption.promise;
+        }).then(
+          () => null,
+          (error: unknown) => error,
+        );
+        await locksHeld.promise;
+        const applying = applyAll(ops, cursorFor(ops), { batchSize: 10_000 }).then(
+          () => null,
+          (error: unknown) => error,
+        );
+        try {
+          await waitFor(() =>
+            lockWaiting("select `organizationId` from `egghead_OrganizationMembership`%for update"),
+          );
+        } finally {
+          resumeAdoption.open();
+          assert.equal(await adopting, null);
+          await adoption.connection.commit();
+        }
+        const adopted = await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+        const outcome = await applying;
+        // Consistent lock order: the batch waits, then sees the marker. No deadlock.
+        assert.ok(
+          outcome instanceof Error && outcome.name === "HandedOverConflictError",
+          String(outcome),
+        );
+        assert.ok(isSafeRefusal(outcome));
+        assert.deepEqual(await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`), adopted);
+        await assertAdoptionHolds();
+      } finally {
+        await adoption.connection.rollback();
+        adoption.connection.release();
+      }
+    });
+
+    void test("R5 r2 B3: an adoption waits for a membership-only batch holding the team, then clears what it wrote", async () => {
+      await resetToJuly();
+      await mapAdoptedTeam();
+      const ops = await membershipOnlyBatch();
+      const holding = gate();
+      const commitGate = gate();
+      let cursorSaves = 0;
+      // The first cursor save runs inside the batch transaction, after its writes.
+      const applying = applyAll(ops, cursorFor(ops), {
+        batchSize: 10_000,
+        saveCursor: async () => {
+          cursorSaves++;
+          if (cursorSaves > 1) return;
+          holding.open();
+          await commitGate.promise;
+        },
+      }).then(
+        (result) => result,
+        (error: unknown) => error,
+      );
+      await holding.promise;
+      // r3: release the parked importer whatever fails, the session open included.
+      try {
+        const adoption = await adoptionSession();
+        try {
+          const adopting = adoptTeamInDatabase(adoption.run).then(
+            () => null,
+            (error: unknown) => error,
+          );
+          try {
+            await waitFor(() =>
+              lockWaiting(
+                "SELECT id FROM egghead_OrganizationMembership WHERE organizationId%FOR UPDATE",
+              ),
+            );
+          } finally {
+            commitGate.open();
+          }
+          const applied = await applying;
+          assert.ok(!(applied instanceof Error), String(applied));
+          assert.equal(await adopting, null);
+          await adoption.connection.commit();
+        } finally {
+          await adoption.connection.rollback();
+          adoption.connection.release();
+        }
+      } finally {
+        commitGate.open();
+      }
+      // The adoption's locked reads saw the batch's membership writes and cleared them.
+      await assertAdoptionHolds();
+    });
+
+    void test("PR 186: a membership-only batch racing a handback deadlocks safely: one side rolls back whole, the handback finishes", async (context) => {
+      // The handback locks the subscription row before memberships; the batch
+      // locks memberships before the organization's subscription rows (the
+      // order first adoption needs). Kept on purpose: InnoDB rolls one side back.
+      // Every row of every fixture table, less the insert-time stamps, which
+      // differ between the two runs below.
+      const checksum = async () =>
+        (await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`)).map((entry) => ({
+          table: entry["table"],
+          rows: (Array.isArray(entry["rows"]) ? entry["rows"] : []).map((row: unknown) =>
+            Object.fromEntries(
+              (typeof row === "object" && row !== null ? Object.entries(row) : []).filter(
+                ([column]) => column !== "createdAt" && column !== "updatedAt",
+              ),
+            ),
+          ),
+        }));
+      // The handback alone, for the expected final state.
+      await resetToJuly();
+      await mapAdoptedTeam();
+      const flagged = await flaggedMemberships();
+      assert.ok(flagged.length > 0);
+      await adoptTeamInDatabase();
+      const alone = await adoptionSession();
+      try {
+        await handBackInDatabase(alone.run, flagged);
+        await alone.connection.commit();
+      } finally {
+        await alone.connection.rollback();
+        alone.connection.release();
+      }
+      const expected = await checksum();
+
+      await resetToJuly();
+      await mapAdoptedTeam();
+      const ops = await membershipOnlyBatch();
+      assert.deepEqual(await flaggedMemberships(), flagged);
+      await adoptTeamInDatabase();
+      const rowLocked = gate();
+      const resumeHandback = gate();
+      let handbackAttempts = 0;
+      // S5's handback retries a deadlock or lock wait timeout, three attempts.
+      const attemptHandback = async (): Promise<unknown> => {
+        handbackAttempts++;
+        const session = await adoptionSession();
+        const outcome = await handBackInDatabase(
+          session.run,
+          flagged,
+          handbackAttempts === 1
+            ? async () => {
+                rowLocked.open();
+                await resumeHandback.promise;
+              }
+            : undefined,
+        )
+          .then(async () => {
+            await session.connection.commit();
+            return null;
+          })
+          .catch((error: unknown) => error)
+          .finally(async () => {
+            await session.connection.rollback();
+            session.connection.release();
+          });
+        const errno = Reflect.get(Object(outcome), "errno");
+        if (outcome !== null && (errno === 1213 || errno === 1205) && handbackAttempts < 3)
+          return attemptHandback();
+        return outcome;
+      };
+      const handingBack = attemptHandback();
+      let applying: Promise<unknown> = Promise.resolve(null);
+      try {
+        await rowLocked.promise;
+        applying = applyAll(ops, cursorFor(ops), { batchSize: 10_000 }).then(
+          () => null,
+          (error: unknown) => error,
+        );
+        // The batch holds the team's memberships and waits on its subscription row.
+        await waitFor(() =>
+          lockWaiting(
+            "%from `egghead_Subscription` where `egghead_Subscription`.`organizationId` = %for share",
+          ),
+        );
+      } finally {
+        resumeHandback.open();
+      }
+      const outcome = await applying;
+      assert.equal(await handingBack, null, "the handback finishes");
+      const report = run.lockConflictReport(new run.ApplyBatchError(outcome));
+      if (report) {
+        // The batch was the deadlock victim: retryable, nothing written.
+        assert.equal(report.exitCode, 75);
+        assert.match(report.message, /wrote nothing/);
+        context.diagnostic("deadlock: the batch rolled back (exit 75)");
+      } else {
+        // The handback was the victim (or there was no deadlock): the batch saw
+        // the adopted marker and refused; the handback's retry then finished.
+        assert.ok(
+          outcome instanceof Error && outcome.name === "HandedOverConflictError",
+          String(outcome),
+        );
+        context.diagnostic(`handback attempts: ${String(handbackAttempts)}`);
+      }
+      // Exactly the handback's state: the batch wrote nothing.
+      assert.deepEqual(await checksum(), expected);
+      const marker = await query(
+        "SELECT JSON_UNQUOTE(JSON_EXTRACT(fields, '$.handover.state')) AS state FROM egghead_Subscription WHERE id = 'cb_sub_adopted_7004'",
+      );
+      assert.equal(marker[0]?.["state"], "released");
+      assert.deepEqual(await flaggedMemberships(), flagged);
+    });
+
+    void test("R5 r2 B3: a lock conflict in the real CLI is reported retryable, writes nothing, and --resume finishes", async (context) => {
+      if (process.env["ACCESS_DELTA_MYSQL_FIXTURE_USER_SHA256"]) {
+        // SET GLOBAL needs a local server; the fixture branch can't take it.
+        context.skip("local MySQL only");
+        return;
+      }
+      await resetToJuly();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-r5-lock-"));
+      const pool = docker.getEggheadMysqlPool();
+      const holder = await pool.getConnection();
+      const [timeoutRows] = await holder.query("SELECT @@GLOBAL.innodb_lock_wait_timeout AS t");
+      const previous = Number(
+        Array.isArray(timeoutRows) ? Reflect.get(timeoutRows[0] ?? {}, "t") : Number.NaN,
+      );
+      assert.ok(Number.isInteger(previous) && previous > 0);
+      try {
+        const file = await writeExportIn(dir, "november.jsonl", novemberData(), 60_000);
+        const out = path.join(dir, "run");
+        const dry = await cli(["--export", file, "--out", out]);
+        assert.equal(dry.code, 0, dry.stderr);
+        const sha = await planShaIn(out);
+        // Another writer holds a row the first batch must lock.
+        await holder.beginTransaction();
+        await holder.query("SELECT id FROM egghead_Entitlement WHERE id = ? FOR UPDATE", [
+          ids.seatEntitlement("9001", "8001"),
+        ]);
+        await holder.query("SET GLOBAL innodb_lock_wait_timeout = 1");
+        const checksum = () => query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+        const rowsBefore = await checksum();
+        const refused = await apply(file, out, ["--expect-plan", sha]);
+        await holder.query(`SET GLOBAL innodb_lock_wait_timeout = ${previous}`);
+        await holder.rollback();
+        assert.equal(refused.code, 75, refused.stderr);
+        assert.match(refused.stderr, /lock conflict \(MySQL 1205\); retryable/);
+        assert.match(refused.stderr, /--resume/);
+        assert.deepEqual(await checksum(), rowsBefore);
+        const resumed = await resume(file, out, ["--expect-plan", sha]);
+        assert.equal(resumed.code, 0, resumed.stderr);
+        // r3 B2: exit 76's advice. --resume on a complete cursor writes nothing and verifies again.
+        const rowsApplied = await checksum();
+        const verified = await resume(file, out, ["--expect-plan", sha]);
+        assert.equal(verified.code, 0, verified.stderr);
+        assert.deepEqual(await checksum(), rowsApplied);
+      } finally {
+        await holder.query(`SET GLOBAL innodb_lock_wait_timeout = ${previous}`);
+        await holder.rollback();
+        holder.release();
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    void test("R5 r3 B2: a lock conflict in verification is a VerificationReadError, reported as writes committed", async () => {
+      await resetToJuly();
+      let transactions = 0;
+      const timedOut = new Proxy(db, {
+        get(target, property, receiver) {
+          if (property !== "transaction") return Reflect.get(target, property, receiver);
+          return () => {
+            transactions++;
+            return Promise.reject(
+              Object.assign(new Error("Lock wait timeout exceeded; try restarting transaction"), {
+                errno: 1205,
+              }),
+            );
+          };
+        },
+      });
+      const checksum = () => query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+      const rowsBefore = await checksum();
+      // No ops: the only transaction is verification's consistent snapshot read.
+      const error = await run
+        .applyAndVerify(timedOut, railsExport, [], cursorFor([]), {
+          batchSize: 10,
+          now,
+          analysisNowMs: NOW_MS,
+          readOptions: SMALL,
+          saveCursor: async () => undefined,
+        })
+        .then(
+          () => assert.fail("verification read the snapshot"),
+          (caught: unknown) => caught,
+        );
+      assert.equal(transactions, 1);
+      assert.ok(error instanceof run.VerificationReadError, String(error));
+      assert.equal(error.message, "Lock wait timeout exceeded; try restarting transaction");
+      assert.equal(run.lockConflictReport(error)?.exitCode, 76);
+      assert.deepEqual(await checksum(), rowsBefore);
+    });
+
+    void test("R5 r4: a verification lock timeout after committed batches exits 76; --resume verifies without reapplying", async () => {
+      await resetToJuly();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-r5-verify-"));
+      try {
+        const file = await writeExportIn(dir, "november.jsonl", novemberData(), 60_000);
+        const out = path.join(dir, "run");
+        const dry = await cli(["--export", file, "--out", out]);
+        assert.equal(dry.code, 0, dry.stderr);
+        const sha = await planShaIn(out);
+        const plan = parsePlan(await readFile(path.join(out, "plan.json"), "utf8"));
+        const batchSize = 3;
+        const batches = Math.ceil(plan.ops.length / batchSize);
+        assert.ok(batches >= 2, `need at least two batches, have ${String(batches)}`);
+        const cursorPath = path.join(out, "cursor.json");
+        const cursor = newCursor(plan, NOW_ISO);
+        await writeFile(cursorPath, `${JSON.stringify(cursor)}\n`);
+        // Every batch's transaction passes through; the next one, verification's
+        // snapshot read, times out on a lock.
+        let transactions = 0;
+        const timedOutAfterBatches = new Proxy(db, {
+          get(target, property, receiver) {
+            const value: unknown = Reflect.get(target, property, receiver);
+            if (property !== "transaction" || typeof value !== "function") return value;
+            return (...args: unknown[]) => {
+              transactions++;
+              if (transactions <= batches) return Reflect.apply(value, target, args);
+              return Promise.reject(
+                Object.assign(new Error("Lock wait timeout exceeded; try restarting transaction"), {
+                  errno: 1205,
+                }),
+              );
+            };
+          },
+        });
+        const error = await run
+          .applyAndVerify(timedOutAfterBatches, railsExport, plan.ops, cursor, {
+            batchSize,
+            undoRows: plan.undoRows ?? [],
+            now,
+            analysisNowMs: NOW_MS,
+            readOptions: SMALL,
+            saveCursor: (next) => writeFile(cursorPath, `${JSON.stringify(next)}\n`),
+          })
+          .then(
+            () => assert.fail("verification read the snapshot"),
+            (caught: unknown) => caught,
+          );
+        assert.equal(transactions, batches + 1);
+        assert.ok(error instanceof run.VerificationReadError, String(error));
+        const report = run.lockConflictReport(error);
+        assert.equal(report?.exitCode, 76);
+        assert.match(report?.message ?? "", /Every batch that ran committed/);
+        // cursor.json records every committed batch.
+        const saved = parseCursor(await readFile(cursorPath, "utf8"));
+        assert.equal(saved.batches, batches);
+        assert.equal(saved.appliedOps, plan.ops.length);
+        assert.equal(saved.complete, true);
+        assert.equal(
+          saved.lastKey,
+          plan.ops
+            .map((op) => op.key)
+            .toSorted()
+            .at(-1),
+        );
+        const committed = await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+        const resumed = await resume(file, out, ["--expect-plan", sha]);
+        assert.equal(resumed.code, 0, resumed.stderr);
+        // Nothing reapplied; verification found nothing left.
+        assert.deepEqual(await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`), committed);
+        const resumedCursor = parseCursor(await readFile(cursorPath, "utf8"));
+        assert.equal(resumedCursor.batches, batches);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    void test("R5: a malformed handover marker refuses the snapshot read", async () => {
+      await resetToJuly();
+      await query(
+        "INSERT INTO egghead_Subscription (id, organizationId, productId, merchantSubscriptionId, status, fields) VALUES ('cb_sub_bad', ?, 'p', 'm', 'active', ?)",
+        [ADOPTED_ORG, JSON.stringify({ handover: { state: "adopted" } })],
+      );
+      await assert.rejects(store.readCbSnapshot(db, railsExport, SMALL), HandoverMarkerError);
     });
 
     for (const side of ["source", "target"]) {
@@ -3939,3 +4887,320 @@ void describe(
     });
   },
 );
+
+// ---------------------------------------------------------------------------
+// R5 (team-seats S5, ADR-0001 item 9): the import skips teams CourseBuilder adopted.
+
+const ADOPTED_SUB = "9004";
+const ADOPTED_ORG = ids.org("7004");
+const ADOPTED_AT = "2026-11-18T00:00:00.000Z";
+/** Team 9004's Stripe subscription, as the grants mirror maps it. */
+const ADOPTED_STRIPE = "sub_adopted_7004";
+
+/** One SQL statement on some session. */
+type SessionStatement = (statement: string, params?: unknown[]) => Promise<void>;
+
+/** A promise the test opens by hand. */
+function gate() {
+  const opener: { open: () => void } = { open: () => undefined };
+  const promise = new Promise<void>((resolve) => {
+    opener.open = resolve;
+  });
+  return { promise, open: () => opener.open() };
+}
+
+/** Poll until the check passes, up to ten seconds. */
+async function waitFor(
+  check: () => Promise<boolean>,
+  deadline = Date.now() + 10_000,
+): Promise<void> {
+  if (await check()) return;
+  if (Date.now() > deadline) throw new Error("timed out waiting");
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  return waitFor(check, deadline);
+}
+
+/** A conflict refusal, or a deadlock victim: both roll back whole. */
+function isSafeRefusal(outcome: unknown) {
+  if (!(outcome instanceof Error)) return false;
+  if (outcome.name === "HandedOverConflictError") return true;
+  const errno =
+    Reflect.get(outcome, "errno") ?? Reflect.get(Reflect.get(outcome, "cause") ?? {}, "errno");
+  return errno === 1213;
+}
+
+/** The membership an op writes. */
+function membershipOpId(op: DeltaOp) {
+  if (op.kind === "membership_revoke") return op.membershipId;
+  if (op.kind === "membership_create" || op.kind === "membership_update") return op.membership.id;
+  return "";
+}
+
+/** The entitlement an op writes, if any. */
+function entitlementOpId(op: DeltaOp) {
+  if (op.kind === "entitlement_revoke" || op.kind === "entitlement_expire") return op.entitlementId;
+  if (
+    op.kind === "entitlement_grant" ||
+    op.kind === "entitlement_extend" ||
+    op.kind === "entitlement_update"
+  )
+    return op.entitlement.id;
+  return null;
+}
+/** CourseBuilder's own grant for the member it kept (S5: 107 was removed in CourseBuilder). */
+const CB_TEAM_GRANT = "eh_ent_cb_team_105";
+
+/** The marker S5's `adoptHandedOver` writes into `egghead_Subscription.fields.handover`. */
+function handoverMarker(state: "adopted" | "released") {
+  return {
+    state,
+    source: "rails_account_subscription",
+    sourceId: ADOPTED_SUB,
+    organizationId: ADOPTED_ORG,
+    adoptedAt: Date.parse(ADOPTED_AT),
+    releasedAt: state === "released" ? Date.parse(ADOPTED_AT) + 1000 : null,
+    closedGrantIds: [ids.subOrgEntitlement("9004", "7004"), ids.seatEntitlement("9004", "8005")],
+    clearedMembershipIds: [ids.membership("8005"), ids.membership("8007")],
+  };
+}
+
+function isMembershipOp(op: DeltaOp) {
+  return op.kind.startsWith("membership_");
+}
+
+/** True when an op writes into the adopted team. */
+function inAdoptedTeam(op: DeltaOp, snapshot: CbSnapshot) {
+  const teamRows = new Set([
+    ...snapshot.entitlements
+      .filter(
+        (row) =>
+          row.organizationId === ADOPTED_ORG ||
+          (row.sourceType === "rails_account_subscription" && row.sourceId === ADOPTED_SUB),
+      )
+      .map((row) => row.id),
+    ...snapshot.memberships
+      .filter((row) => row.organizationId === ADOPTED_ORG)
+      .map((row) => row.id),
+  ]);
+  switch (op.kind) {
+    case "membership_create":
+    case "membership_update":
+      return op.membership.organizationId === ADOPTED_ORG;
+    case "entitlement_grant":
+    case "entitlement_extend":
+    case "entitlement_update":
+      return (
+        op.entitlement.organizationId === ADOPTED_ORG || op.entitlement.sourceId === ADOPTED_SUB
+      );
+    case "membership_revoke":
+      return teamRows.has(op.membershipId);
+    case "entitlement_revoke":
+    case "entitlement_expire":
+      return teamRows.has(op.entitlementId);
+    case "organization_create":
+      return op.organization.id === ADOPTED_ORG;
+    default:
+      return false;
+  }
+}
+
+/** The July snapshot after S5 adopted team 9004: imported grants closed, flags cleared, 105 kept. */
+function adoptedSnapshot(): CbSnapshot {
+  const july = julySnapshot();
+  return {
+    ...july,
+    entitlements: [
+      ...july.entitlements.map((row) =>
+        row.sourceType === "rails_account_subscription" && row.sourceId === ADOPTED_SUB
+          ? Object.assign({}, row, { deletedAt: ADOPTED_AT })
+          : row,
+      ),
+      {
+        id: CB_TEAM_GRANT,
+        entitlementType: "egghead_all_access_subscription",
+        userId: ids.user("105"),
+        organizationId: ADOPTED_ORG,
+        organizationMembershipId: ids.membership("8005"),
+        sourceType: "stripe_subscription",
+        sourceId: "cb-team-subscription",
+        metadata: {},
+        expiresAt: "2026-12-31T00:00:00.000Z",
+        deletedAt: null,
+      },
+    ],
+    memberships: july.memberships.map((row) =>
+      row.organizationId === ADOPTED_ORG
+        ? Object.assign({}, row, {
+            fields: Object.assign({}, row.fields, { hasAccountMemberRole: false }),
+          })
+        : row,
+    ),
+    handedOver: [{ sourceId: ADOPTED_SUB, organizationId: ADOPTED_ORG }],
+  };
+}
+
+void describe("R5: the import skips teams CourseBuilder adopted (pure)", () => {
+  const railsExport = parseRailsAccessExport(novemberExportText());
+  const adopted = adoptedSnapshot();
+  const unprotected: CbSnapshot = { ...adopted, handedOver: [] };
+
+  void test("without the skip, one run after an adoption reopens Rails access and resets the member flag", () => {
+    // The hazard R5 closes, shown on the same data.
+    const ops = analyze(railsExport, unprotected, NOW_MS).plan.ops;
+    const reopen = opFor(ops, "entitlement_update", ids.seatEntitlement("9004", "8005"));
+    assert.ok(reopen ?? opFor(ops, "entitlement_grant", ids.seatEntitlement("9004", "8005")));
+    const flag = ops.find(
+      (op) => op.kind === "membership_update" && op.membership.id === ids.membership("8005"),
+    );
+    assert.ok(flag && flag.kind === "membership_update");
+    assert.equal(flag.membership.fields["hasAccountMemberRole"], true);
+  });
+
+  void test("with the skip, no op touches the adopted team, every withheld op is counted, nothing else moves", () => {
+    const protectedPlan = analyze(railsExport, adopted, NOW_MS).plan;
+    const unprotectedPlan = analyze(railsExport, unprotected, NOW_MS).plan;
+    assert.deepEqual(
+      protectedPlan.ops.filter((op) => inAdoptedTeam(op, adopted)).map((op) => op.key),
+      [],
+    );
+    const withheld = unprotectedPlan.ops.filter((op) => inAdoptedTeam(op, adopted));
+    assert.deepEqual(protectedPlan.handedOver, {
+      teams: 1,
+      entitlementOps: withheld.filter((op) => op.kind.startsWith("entitlement_")).length,
+      membershipOps: withheld.filter(isMembershipOp).length,
+      organizationOps: withheld.filter((op) => op.kind === "organization_create").length,
+    });
+    assert.ok(protectedPlan.handedOver.entitlementOps > 0);
+    assert.ok(protectedPlan.handedOver.membershipOps > 0);
+    // No ruling is asked for: CourseBuilder's grant on the team holds no seat flag.
+    assert.deepEqual(
+      protectedPlan.heldSeatFlags.filter((held) => held.organizationId === ADOPTED_ORG),
+      [],
+    );
+    // Every other op is the same, identities included.
+    const others = unprotectedPlan.ops.filter((op) => !inAdoptedTeam(op, adopted));
+    const kept = new Set(protectedPlan.ops.map((op) => op.key));
+    assert.deepEqual(
+      others.filter((op) => !kept.has(op.key)).map((op) => op.kind),
+      [],
+    );
+    assert.equal(
+      protectedPlan.ops.every((op) => others.some((other) => other.key === op.key)),
+      true,
+    );
+  });
+
+  void test("r1 B2: a grant whose existing row sits in the adopted team is withheld, not moved out", () => {
+    const seatId = ids.seatEntitlement("9001", "8001");
+    const moved: CbSnapshot = Object.assign({}, adopted, {
+      entitlements: adopted.entitlements.map((row) =>
+        row.id === seatId ? Object.assign({}, row, { organizationId: ADOPTED_ORG }) : row,
+      ),
+    });
+    const base = analyze(railsExport, adopted, NOW_MS).plan;
+    assert.equal(base.ops.filter((op) => entitlementOpId(op) === seatId).length, 1);
+    const plan = analyze(railsExport, moved, NOW_MS).plan;
+    assert.deepEqual(
+      plan.ops.filter((op) => entitlementOpId(op) === seatId),
+      [],
+    );
+    assert.equal(plan.handedOver.entitlementOps, base.handedOver.entitlementOps + 1);
+  });
+
+  void test("r1 B4: an adopted organization that is missing is not created, and the create is counted", () => {
+    const gone: CbSnapshot = Object.assign({}, adopted, {
+      organizationIds: adopted.organizationIds.filter((id) => id !== ADOPTED_ORG),
+    });
+    const plan = analyze(railsExport, gone, NOW_MS).plan;
+    assert.deepEqual(
+      plan.ops.filter(
+        (op) => op.kind === "organization_create" && op.organization.id === ADOPTED_ORG,
+      ),
+      [],
+    );
+    assert.equal(plan.handedOver.organizationOps, 1);
+    assert.equal(analyze(railsExport, adopted, NOW_MS).plan.handedOver.organizationOps, 0);
+  });
+
+  void test("the shadow drops Rails' seats on the adopted team, so the gate passes and counts handed_over", () => {
+    const analysis = analyze(railsExport, adopted, NOW_MS);
+    const receipt = buildReceipt(railsExport, analysis, CTX);
+    assert.deepEqual(receipt.handedOver, analysis.plan.handedOver);
+    assert.deepEqual(receipt.gate.failures, []);
+    assert.equal(receipt.gate.pass, true);
+    // 106 (Rails' new seat) and 107 (removed in CourseBuilder) are not under-granted.
+    for (const rails of ["106", "107"]) {
+      const user = analysis.after.users.find((row) => row.railsUserIds.includes(rails));
+      assert.deepEqual(user?.underGrant ?? [], [], rails);
+    }
+  });
+
+  void test("PR 186: the shadow also drops an adopted source whose Rails account maps to another organization", () => {
+    // The adopted team's CourseBuilder organization is not the one Rails' account
+    // projects to, so only the source ties Rails' seats on 9004 to the team.
+    const elsewhere: CbSnapshot = {
+      ...adopted,
+      handedOver: [{ sourceId: ADOPTED_SUB, organizationId: ids.org("7999") }],
+    };
+    const shadowBefore = analyze(railsExport, elsewhere, NOW_MS).before;
+    // No Rails seat on the adopted source is counted for anyone.
+    const seatedOnAdopted = shadowBefore.users.filter((row) =>
+      Object.values(row.railsSays)
+        .flat()
+        .some((why) => why.startsWith(`account subscription ${ADOPTED_SUB} `)),
+    );
+    assert.deepEqual(
+      seatedOnAdopted.map((row) => row.railsUserIds),
+      [],
+    );
+    // So 107, removed in CourseBuilder but still seated in Rails, is not under-granted.
+    for (const rails of ["106", "107"]) {
+      const user = shadowBefore.users.find((row) => row.railsUserIds.includes(rails));
+      assert.deepEqual(user?.underGrant ?? [], [], rails);
+    }
+  });
+});
+
+void describe("R5: the handover marker (pure)", () => {
+  void test("adopted is a team; released, absent or empty fields are not", () => {
+    assert.deepEqual(adoptedTeam({ handover: handoverMarker("adopted") }, ADOPTED_ORG), {
+      sourceId: ADOPTED_SUB,
+      organizationId: ADOPTED_ORG,
+    });
+    assert.deepEqual(
+      adoptedTeam(JSON.stringify({ handover: handoverMarker("adopted"), seats: 5 }), ADOPTED_ORG),
+      { sourceId: ADOPTED_SUB, organizationId: ADOPTED_ORG },
+    );
+    assert.equal(adoptedTeam({ handover: handoverMarker("released") }, ADOPTED_ORG), null);
+    assert.equal(adoptedTeam({ seats: 5 }, ADOPTED_ORG), null);
+    assert.equal(adoptedTeam(null, null), null);
+  });
+
+  void test("a marker that does not parse, or names another organization, refuses (value-free)", () => {
+    for (const fields of [
+      { handover: { state: "adopted" } },
+      { handover: { ...handoverMarker("adopted"), state: "maybe" } },
+      { handover: { ...handoverMarker("adopted"), sourceId: "" } },
+      "not json",
+      [1, 2],
+    ]) {
+      assert.throws(
+        () => adoptedTeam(fields, ADOPTED_ORG),
+        (error: unknown) =>
+          error instanceof HandoverMarkerError &&
+          !error.message.includes(ADOPTED_SUB) &&
+          !error.message.includes(ADOPTED_ORG),
+      );
+    }
+    assert.throws(
+      () => adoptedTeam({ handover: handoverMarker("adopted") }, ids.org("7001")),
+      HandoverMarkerError,
+    );
+    // r1 B3: bound in every state; a released marker on the wrong row is never "absent".
+    for (const rowOrganization of [ids.org("7001"), null])
+      assert.throws(
+        () => adoptedTeam({ handover: handoverMarker("released") }, rowOrganization),
+        HandoverMarkerError,
+      );
+  });
+});

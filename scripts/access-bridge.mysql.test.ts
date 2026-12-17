@@ -14,6 +14,7 @@ import { runAccessBridge } from "./access-bridge";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { FIXTURE_DDL, ids } from "./access-delta.fixtures";
 import { bridgeFixture, BRIDGE_KEY } from "./access-bridge.test";
+import { privateScratchRoot } from "./private-scratch";
 import { applyBridgePlan, type BridgeStore } from "../apps/web/src/access/access-bridge-apply";
 import { buildBridgePlan, bridgeMismatch } from "../apps/web/src/access/access-bridge-plan";
 import {
@@ -56,10 +57,8 @@ await test("physical MySQL grant-only refresh: exclusions, concurrent custody ch
     await db.changeUser({ database: schema });
     await db.execute("SET time_zone = '+00:00'");
     await db.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+    // FIXTURE_DDL creates GrantSubscriptionMap as in its migration (R5).
     await sequenceBridge(FIXTURE_DDL, (ddl) => db.execute(ddl));
-    await db.execute(
-      "CREATE TABLE GrantSubscriptionMap (stripeSubscriptionId varchar(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY, sourceId varchar(191) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE) ENGINE=InnoDB",
-    );
     const f = await bridgeFixture();
     await sequenceBridge(f.snapshot.users, (user) =>
       db.execute("INSERT INTO egghead_User (id, email, fields) VALUES (?, ?, ?)", [
@@ -583,9 +582,7 @@ await test("physical MySQL grant-only refresh: exclusions, concurrent custody ch
     await t.test(
       "CLI plan, explicit apply and independent readback use frozen hashes and custody-only files",
       async () => {
-        const directory = await mkdtemp(
-          resolve(process.env["TMPDIR"] ?? "/home/joel/.cache", "access-bridge-cli-"),
-        );
+        const directory = await mkdtemp(resolve(await privateScratchRoot(), "access-bridge-cli-"));
         const asOf = new Date().toISOString();
         const manifest = { ...f.rails.manifest, exportedAt: asOf };
         const source = [

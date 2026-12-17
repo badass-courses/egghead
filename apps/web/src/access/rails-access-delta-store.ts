@@ -11,10 +11,19 @@ import {
 } from "@egghead/core/erasure-suppression";
 import { erasureSuppression } from "../db/erasure-suppression";
 import type { getEggheadDatabase } from "../db/adapter";
-import { entitlements, organization, organizationMemberships, users } from "../db/schema";
+import {
+  entitlements,
+  merchantSubscription,
+  organization,
+  organizationMemberships,
+  subscription,
+  users,
+} from "../db/schema";
+import { adoptedTeam, type HandedOverTeam } from "./handed-over";
 import {
   DELTA_OWNED_SOURCE_TYPES,
   normalizeEmail,
+  SUBSCRIPTION_SOURCE_TYPE,
   projectionIds,
   type CbEntitlement,
   type CbMembership,
@@ -35,7 +44,7 @@ import {
 
 export type EggheadDatabase = ReturnType<typeof getEggheadDatabase>;
 type Reader = Pick<EggheadDatabase, "select" | "execute">;
-type Writer = Pick<EggheadDatabase, "insert" | "update" | "select">;
+type Writer = Pick<EggheadDatabase, "insert" | "update" | "select" | "execute">;
 
 const OWNED = [...DELTA_OWNED_SOURCE_TYPES];
 
@@ -70,6 +79,11 @@ export class UserCreateCollisionError extends Error {
 /** A link or email update found the user changed since the plan; the batch rolls back. */
 export class UserWriteConflictError extends Error {
   override readonly name = "UserWriteConflictError";
+}
+
+/** An op reached a team CourseBuilder adopted after the plan (R5); the batch rolls back. */
+export class HandedOverConflictError extends Error {
+  override readonly name = "HandedOverConflictError";
 }
 
 function chunks<T>(values: readonly T[], size: number): T[][] {
@@ -284,6 +298,36 @@ async function readAll(
       .orderBy(asc(entitlements.id))
       .limit(options.pageSize),
   );
+  // R5: teams CourseBuilder adopted. Every marked row, not only the export's
+  // organizations: the revoke loops walk every imported row in the snapshot.
+  const markedSubscriptions = await readPages(options.pageSize, (afterId) =>
+    reader
+      .select({
+        id: subscription.id,
+        organizationId: subscription.organizationId,
+        fields: subscription.fields,
+      })
+      .from(subscription)
+      .where(
+        and(
+          gt(subscription.id, afterId),
+          // r2 B2, r3 B1: fields stored as a JSON string hide the key from
+          // JSON_EXTRACT, and a text match misses an escaped key. Read every
+          // string-typed row, so the parser decides and a bad marker fails closed.
+          sql`(JSON_EXTRACT(${subscription.fields}, '$.handover') IS NOT NULL OR JSON_TYPE(${subscription.fields}) = 'STRING')`,
+        ),
+      )
+      .orderBy(asc(subscription.id))
+      .limit(options.pageSize),
+  );
+  const handedOver = markedSubscriptions
+    .flatMap((row): HandedOverTeam[] => {
+      const team = adoptedTeam(row.fields, row.organizationId);
+      return team ? [team] : [];
+    })
+    .toSorted((a, b) =>
+      a.organizationId < b.organizationId ? -1 : a.organizationId > b.organizationId ? 1 : 0,
+    );
   const membershipRows = await readPages(options.pageSize, (afterId) =>
     reader
       .select({
@@ -363,6 +407,7 @@ async function readAll(
       }),
     ),
     organizationIds: organizationRows.map((row) => row.id).toSorted(),
+    handedOver,
   };
 }
 
@@ -528,6 +573,208 @@ async function assertOpNotSuppressed(writer: Writer, op: DeltaOp) {
     throw new Error("Erasure suppression matched; access batch rolled back");
 }
 
+/** The organizations and Rails sources a batch writes into. */
+interface TeamTouch {
+  readonly organizations: Set<string>;
+  readonly sources: Set<string>;
+}
+
+function emptyTouch(): TeamTouch {
+  return { organizations: new Set(), sources: new Set() };
+}
+
+function touchRow(
+  touch: TeamTouch,
+  row: {
+    readonly organizationId: string | null;
+    readonly sourceType?: string;
+    readonly sourceId?: string;
+  },
+) {
+  if (row.organizationId !== null) touch.organizations.add(row.organizationId);
+  if (row.sourceType === SUBSCRIPTION_SOURCE_TYPE && row.sourceId) touch.sources.add(row.sourceId);
+}
+
+/** What an op proposes to write. */
+function touchProposed(touch: TeamTouch, op: DeltaOp) {
+  switch (op.kind) {
+    case "organization_create":
+      touch.organizations.add(op.organization.id);
+      return;
+    case "membership_create":
+    case "membership_update":
+      touchRow(touch, op.membership);
+      return;
+    case "entitlement_grant":
+    case "entitlement_extend":
+    case "entitlement_update":
+      touchRow(touch, op.entitlement);
+      return;
+    default:
+      return;
+  }
+}
+
+function entitlementIdOf(op: DeltaOp) {
+  if (op.kind === "entitlement_revoke" || op.kind === "entitlement_expire") return op.entitlementId;
+  if (
+    op.kind === "entitlement_grant" ||
+    op.kind === "entitlement_extend" ||
+    op.kind === "entitlement_update"
+  )
+    return op.entitlement.id;
+  return null;
+}
+
+function membershipIdOf(op: DeltaOp) {
+  if (op.kind === "membership_revoke") return op.membershipId;
+  if (op.kind === "membership_create" || op.kind === "membership_update") return op.membership.id;
+  return null;
+}
+
+/**
+ * The rows a batch overwrites, as they stand now. Locked (`lock`), it takes
+ * them FOR UPDATE in id order: the batch writes them anyway, and a share lock
+ * upgraded later deadlocks behind an adoption already queued for the row.
+ */
+async function touchExisting(writer: Writer, batch: readonly DeltaOp[], lock: boolean) {
+  const touch = emptyTouch();
+  const entitlementIds = [...new Set(batch.flatMap((op) => entitlementIdOf(op) ?? []))];
+  const membershipIds = [...new Set(batch.flatMap((op) => membershipIdOf(op) ?? []))];
+  if (entitlementIds.length > 0) {
+    const query = writer
+      .select({
+        organizationId: entitlements.organizationId,
+        sourceType: entitlements.sourceType,
+        sourceId: entitlements.sourceId,
+      })
+      .from(entitlements)
+      .where(inArray(entitlements.id, entitlementIds))
+      .orderBy(asc(entitlements.id));
+    for (const row of await (lock ? query.for("update") : query)) touchRow(touch, row);
+  }
+  if (membershipIds.length > 0) {
+    const query = writer
+      .select({ organizationId: organizationMemberships.organizationId })
+      .from(organizationMemberships)
+      .where(inArray(organizationMemberships.id, membershipIds))
+      .orderBy(asc(organizationMemberships.id));
+    for (const row of await (lock ? query.for("update") : query)) touchRow(touch, row);
+  }
+  return touch;
+}
+
+function handedOverConflict() {
+  return new HandedOverConflictError(
+    "An op reached a team CourseBuilder adopted after the plan. " +
+      "Nothing in this batch was written. Dry-run into a NEW --out folder, review it and --apply that plan; this partial apply is safe to leave.",
+  );
+}
+
+function inOrder<T>(items: readonly T[], each: (item: T) => Promise<void>) {
+  return items.reduce<Promise<void>>(
+    (previous, item) => previous.then(() => each(item)),
+    Promise.resolve(),
+  );
+}
+
+/**
+ * R5 r1 B1: the Rails source, wherever the grant sits. S5's adoption locks the
+ * source's `GrantSubscriptionMap` row FOR UPDATE before anything else, then its
+ * merchant subscription and subscription row. Sharing that same chain here means
+ * an adoption in flight finishes first and its marker is seen; once this batch
+ * holds the map row (or, for an unmapped source, the gap on its unique key), an
+ * adoption waits for the batch and then reads what it wrote.
+ */
+async function assertSourceNotAdopted(writer: Writer, sourceId: string) {
+  const [mapped] = await writer.execute(
+    sql`SELECT stripeSubscriptionId FROM GrantSubscriptionMap WHERE sourceId = ${sourceId} FOR SHARE`,
+  );
+  const mapRows: unknown[] = Array.isArray(mapped) ? mapped : [];
+  const mappedIds = mapRows.flatMap(
+    (row) => textOrNull(asRecord(row)["stripeSubscriptionId"]) ?? [],
+  );
+  if (mappedIds.length === 0) return;
+  // The read above is covered by the unique key, so InnoDB locked only that key
+  // (enough to stop a new mapping). S5 locks the row by primary key: share that.
+  const [byKey] = await writer.execute(
+    sql`SELECT stripeSubscriptionId FROM GrantSubscriptionMap WHERE stripeSubscriptionId IN (${sql.join(
+      mappedIds.map((id) => sql`${id}`),
+      sql`, `,
+    )}) FOR SHARE`,
+  );
+  const keyRows: unknown[] = Array.isArray(byKey) ? byKey : [];
+  const stripeIds = keyRows.flatMap(
+    (row) => textOrNull(asRecord(row)["stripeSubscriptionId"]) ?? [],
+  );
+  if (stripeIds.length === 0) return;
+  const merchants = await writer
+    .select({ id: merchantSubscription.id })
+    .from(merchantSubscription)
+    .where(inArray(merchantSubscription.identifier, stripeIds))
+    .for("share");
+  if (merchants.length === 0) return;
+  const rows = await writer
+    .select({ organizationId: subscription.organizationId, fields: subscription.fields })
+    .from(subscription)
+    .where(
+      inArray(
+        subscription.merchantSubscriptionId,
+        merchants.map((row) => row.id),
+      ),
+    )
+    .for("share");
+  // Any adopted marker on the source's own row stops the batch, even one naming another source.
+  if (rows.some((row) => adoptedTeam(row.fields, row.organizationId) !== null))
+    throw handedOverConflict();
+}
+
+/**
+ * The organization: a locking read on `egghead_Subscription.organizationId_idx`
+ * (in the 2026-12-10 production schema readback) waits for an adoption in
+ * flight and then sees its marker; once held, an adoption's write for the
+ * organization waits for this batch.
+ */
+async function assertOrganizationNotAdopted(writer: Writer, organizationId: string) {
+  const rows = await writer
+    .select({ organizationId: subscription.organizationId, fields: subscription.fields })
+    .from(subscription)
+    .where(eq(subscription.organizationId, organizationId))
+    .for("share");
+  if (rows.some((row) => adoptedTeam(row.fields, row.organizationId) !== null))
+    throw handedOverConflict();
+}
+
+/**
+ * R5: an adoption that committed after the plan was read must stop this batch,
+ * before anything in it is written. The batch checks every organization and
+ * Rails source it writes into, for the row it proposes and the row it
+ * overwrites (r1 B2).
+ *
+ * Locks follow S5 adoption's order (r2 B3), so the two never wait on each other
+ * in a cycle: (1) every Rails source, through the map row; (2) the rows the
+ * batch overwrites, FOR UPDATE; (3) every organization's subscription rows,
+ * where adoption writes its marker last. A row that the locked read shows on a
+ * source the batch did not lock in (1) moved after the plan and stops the batch.
+ */
+async function assertBatchNotHandedOver(writer: Writer, batch: readonly DeltaOp[]) {
+  const checked = await touchExisting(writer, batch, false);
+  for (const op of batch) touchProposed(checked, op);
+  await inOrder([...checked.sources].toSorted(), (sourceId) =>
+    assertSourceNotAdopted(writer, sourceId),
+  );
+  const locked = await touchExisting(writer, batch, true);
+  await inOrder(
+    [...new Set([...checked.organizations, ...locked.organizations])].toSorted(),
+    (organizationId) => assertOrganizationNotAdopted(writer, organizationId),
+  );
+  if ([...locked.sources].some((id) => !checked.sources.has(id)))
+    throw new HandedOverConflictError(
+      "A row this batch writes moved to another team after the plan. " +
+        "Nothing in this batch was written. Dry-run into a NEW --out folder, review it and --apply that plan; this partial apply is safe to leave.",
+    );
+}
+
 async function writeOp(writer: Writer, op: DeltaOp, now: Date) {
   await assertOpNotSuppressed(writer, op);
   switch (op.kind) {
@@ -675,6 +922,7 @@ async function applyBatches(
   const started = performance.now();
   let journal = cursor.undoRows ?? [];
   await db.transaction(async (transaction) => {
+    await assertBatchNotHandedOver(transaction, batch);
     const reviewed = options.undoRows
       ? undoForOps(options.undoRows, batch)
       : await captureUndo(transaction, batch);

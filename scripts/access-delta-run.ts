@@ -1297,6 +1297,8 @@ export function buildReceipt(
     heldOrganizationReach: orgReach,
     identityOps,
     heldSeatFlags: plan.heldSeatFlags,
+    /** R5: ops withheld because CourseBuilder owns the team (the `handed_over` count). */
+    handedOver: plan.handedOver,
     overGrantAcceptedBySeatFlagKeep: overGrantAccepted,
     overGrantAcceptedByHold,
     afterIdentityPass: analysis.afterIdentityPass,
@@ -1359,6 +1361,66 @@ export async function assertAccessSourceNotSuppressed(input: {
   }
 }
 
+/**
+ * R5 r3 B2: an error from the re-read after the apply batches. Every batch
+ * before it committed and cursor.json records them; the message is the cause's.
+ */
+export class VerificationReadError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = "VerificationReadError";
+  }
+}
+
+/** An error from an apply batch; the CLI wraps applyAndVerify's errors in it. */
+export class ApplyBatchError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = "ApplyBatchError";
+  }
+}
+
+function causes(error: unknown, depth = 0): object[] {
+  if (typeof error !== "object" || error === null || depth > 8) return [];
+  return [error, ...causes(Reflect.get(error, "cause"), depth + 1)];
+}
+
+/**
+ * R5 r2 B3, r3 B2: a MySQL deadlock (1213) or lock wait timeout (1205) anywhere
+ * in the cause chain is retryable; what to rerun depends on where it hit.
+ * Exit 75 when nothing of the failed step was written, 76 when the writes
+ * committed and only verification is left.
+ */
+export function lockConflictReport(error: unknown): { exitCode: number; message: string } | null {
+  const chain = causes(error);
+  const errno = chain
+    .map((link) => Reflect.get(link, "errno"))
+    .find((value) => value === 1213 || value === 1205);
+  if (errno === undefined) return null;
+  const conflict = `access-delta: lock conflict (MySQL ${String(errno)})`;
+  if (chain.some((link) => link instanceof VerificationReadError)) {
+    return {
+      exitCode: 76,
+      message:
+        `${conflict} while verifying; retryable. Every batch that ran committed and cursor.json records it ` +
+        "(batches left by --max-batches are still pending). Rerun with the same flags and --resume in place " +
+        "of --apply: it applies any pending batches, then verifies.",
+    };
+  }
+  if (chain.some((link) => link instanceof ApplyBatchError)) {
+    return {
+      exitCode: 75,
+      message:
+        `${conflict}; retryable. This batch rolled back and wrote nothing. ` +
+        "Rerun with the same flags and --resume in place of --apply to continue from cursor.json.",
+    };
+  }
+  return {
+    exitCode: 75,
+    message: `${conflict} while reading; retryable. Nothing was written. Rerun the same command.`,
+  };
+}
+
 export async function applyAndVerify(
   db: EggheadDatabase,
   railsExport: RailsAccessExport,
@@ -1388,7 +1450,9 @@ export async function applyAndVerify(
     options.analysisNowMs,
     options.readOptions ?? DEFAULT_READ_OPTIONS,
     options.analyzeOptions ?? {},
-  );
+  ).catch((error: unknown) => {
+    throw new VerificationReadError(error);
+  });
   const remainingOps = selectUserOps(verify.plan.ops, verify.snapshot, options.onlyUsers);
   const totalMs = batchTimings.reduce((sum, timing) => sum + timing.ms, 0);
   return {

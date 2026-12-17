@@ -615,6 +615,43 @@ export const FIXTURE_DDL = [
     KEY created_at_idx (createdAt),
     KEY organizationId_idx (organizationId)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci`,
+  // Read for team handover markers (R5); as in the 2026-12-10 production readback.
+  `CREATE TABLE egghead_Subscription (
+    id varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL,
+    organizationId varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+    productId varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL,
+    createdAt timestamp(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    merchantSubscriptionId varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL,
+    status varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'active',
+    fields json DEFAULT NULL,
+    PRIMARY KEY (id),
+    KEY organizationId_idx (organizationId),
+    KEY merchantSubscriptionId_idx (merchantSubscriptionId)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  // R5 r1 B1: the apply guard follows a Rails source to its handover row through
+  // these, in S5's lock order. As in the 2026-12-10 production readback.
+  `CREATE TABLE egghead_MerchantSubscription (
+    id varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL,
+    organizationId varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+    merchantAccountId varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL,
+    status int NOT NULL DEFAULT '0',
+    createdAt timestamp(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    label varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+    identifier varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+    merchantCustomerId varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL,
+    merchantProductId varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL,
+    PRIMARY KEY (id),
+    KEY organizationId_idx (organizationId),
+    KEY merchantCustomerId_idx (merchantCustomerId),
+    KEY identifier_idx (identifier)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  // As in apps/web/src/subscriptions/grants/migrations/0001-imported-grant-mirror.sql.
+  `CREATE TABLE GrantSubscriptionMap (
+    stripeSubscriptionId VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    sourceId VARCHAR(191) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    PRIMARY KEY (stripeSubscriptionId),
+    UNIQUE KEY grant_map_source_id (sourceId)
+  ) ENGINE=InnoDB`,
 ];
 
 export const FIXTURE_TABLES = [
@@ -623,4 +660,7 @@ export const FIXTURE_TABLES = [
   "egghead_Entitlement",
   "egghead_Organization",
   "egghead_OrganizationMembership",
+  "egghead_Subscription",
+  "egghead_MerchantSubscription",
+  "GrantSubscriptionMap",
 ];
