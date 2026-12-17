@@ -488,14 +488,72 @@ async function writeReceipt(
   outcome: RunOutcome["kind"],
   build: () => HandoverReceipt,
 ): Promise<DeskCase | null> {
-  let receipt: HandoverReceipt;
+  const receipt = built(build);
+  const recorded =
+    receipt === null
+      ? null
+      : await recordReceipt(args.out, receipt).then(
+          (deskCase) => ({ deskCase }),
+          () => null,
+        );
+  if (recorded !== null) return recorded.deskCase;
+  // It wouldn't build, or wouldn't record (chunk 3 r2 item 1): the fallback, under its own name.
+  deps.alert("handover-receipt-failed", { customerId: ids.customerId, batchId: ids.batchId });
+  return recordReceipt(args.out, buildReceiptFailedReceipt({ ...ids, outcome })).catch(() => {
+    deps.alert("handover-receipt-fallback-failed", {
+      customerId: ids.customerId,
+      batchId: ids.batchId,
+    });
+    deps.print(`receipt fallback failed customer=${ids.customerId} batch=${ids.batchId}`);
+    return null;
+  });
+}
+
+function built(build: () => HandoverReceipt): HandoverReceipt | null {
   try {
-    receipt = build();
+    return build();
   } catch {
-    deps.alert("handover-receipt-failed", { customerId: ids.customerId, batchId: ids.batchId });
-    return recordReceipt(args.out, buildReceiptFailedReceipt({ ...ids, outcome }));
+    return null;
   }
-  return recordReceipt(args.out, receipt);
+}
+
+/**
+ * Has any run, receipt or desk clear in this root used `batchId` (chunk 3 r2
+ * item 1)? A batch id names one run, once: reused, its receipts would collide.
+ * Every receipt counts here, proven or not: refusing is the safe side.
+ */
+function batchUsed(
+  batchId: string,
+  records: readonly RunRecord[],
+  receipts: readonly HandoverReceipt[],
+) {
+  return (
+    records.some(
+      (run) => run.batchId === batchId || run.history.some((entry) => entry.batchId === batchId),
+    ) ||
+    receipts.some((receipt) =>
+      receipt.kind === "desk-cleared"
+        ? receipt.clearedBatchId === batchId
+        : receipt.batchId === batchId ||
+          (receipt.kind === "renewal-confirmed" && receipt.adoptingBatchId === batchId),
+    )
+  );
+}
+
+function refuseUsed(deps: RunnerDeps, batchId: string) {
+  deps.print(`batch used batch=${batchId}`);
+  return refuse(deps, ["batch-already-used"]);
+}
+
+/** This batch's own runs that aren't settled: unfinished, or finished with no receipt. */
+function ownRuns(
+  batchId: string,
+  records: readonly RunRecord[],
+  receipts: readonly HandoverReceipt[],
+) {
+  return records.filter(
+    (run) => run.batchId === batchId && (run.step !== "done" || !receipted(run, receipts)),
+  );
 }
 
 /** Before anything moves: the receipt's ids must be ones it can hold (item 5). */
@@ -666,7 +724,7 @@ async function plannedHandback(
   ask: HandbackAsk,
   policy: OwnershipPolicy,
 ) {
-  const { receipts } = await provenReceipts(deps, args);
+  const { receipts, records, all } = await provenReceipts(deps, args);
   const adopted = receipts.findLast(
     (receipt): receipt is RunReceipt =>
       receipt.kind === "run" &&
@@ -674,6 +732,15 @@ async function plannedHandback(
       receipt.outcome.kind === "adopted",
   );
   if (!adopted) return refuse(deps, ["not-adopted-by-runner"]);
+  const own = ownRuns(args.batchId, records, receipts);
+  // A crashed handback resumes, or gets its fallback, like a run (chunk 3 r2 item 6).
+  if (own.length > 0) {
+    const [run, ...others] = own;
+    if (!run || others.length > 0 || run.customerId !== ask.customerId)
+      return refuse(deps, ["batch-on-many-customers"]);
+    if (run.purpose !== "planned-handback") return refuse(deps, ["batch-purpose-mismatch"]);
+    if (run.step === "done") return receiptFallback(deps, args, run, receipts, adopted.role);
+  } else if (batchUsed(args.batchId, records, all)) return refuseUsed(deps, args.batchId);
   const { candidates } = await deps.candidates();
   const candidate = candidates.find(
     (entry) =>
@@ -720,11 +787,9 @@ async function plannedLocked(
     batchId: args.batchId,
     writtenAt: finishedAt,
   };
-  if (outcome.kind === "released" || outcome.kind === "release-mismatch")
-    await writeReceipt(deps, args, ids, outcome.kind, () =>
-      buildHandedBackPlannedReceipt({ ...ids, outcome }),
-    );
-  // Anything short of a proven release is on a run receipt too, which opens its desk case.
+  // Anything short of a proven release is on a run receipt, which opens its desk
+  // case, written first (chunk 3 r2 item 7): a crash before the planned receipt
+  // still leaves the desk its case.
   const deskCase =
     outcome.kind === "released"
       ? null
@@ -754,6 +819,10 @@ async function plannedLocked(
             outcome,
           }),
         );
+  if (outcome.kind === "released" || outcome.kind === "release-mismatch")
+    await writeReceipt(deps, args, ids, outcome.kind, () =>
+      buildHandedBackPlannedReceipt({ ...ids, outcome }),
+    );
   deps.print(
     `handed back customer=${candidate.customerId} subscription=${candidate.stripeSubscriptionId} outcome=${outcome.kind}`,
   );
@@ -907,14 +976,28 @@ async function readRenewal(
 // ---------------------------------------------------------------------------
 // The run
 
-/** A finished run's batch has its proven receipt. */
+/**
+ * A finished run's batch has its proven receipts, for its customer, batch and
+ * generation (chunk 3 r2 item 1). A planned handback's release has its planned
+ * receipt; a release that didn't read back has its run receipt too (item 7).
+ */
 function receipted(run: RunRecord, receipts: readonly HandoverReceipt[]) {
-  return receipts.some(
-    (receipt) =>
-      (receipt.kind === "run" || receipt.kind === "handed-back-planned") &&
-      receipt.customerId === run.customerId &&
-      receipt.batchId === run.batchId,
-  );
+  const entry = run.history.findLast((finished) => finished.batchId === run.batchId);
+  if (!entry) return false;
+  const has = (kind: "run" | "handed-back-planned") =>
+    receipts.some(
+      (receipt) =>
+        (receipt.kind === "run" || receipt.kind === "handed-back-planned") &&
+        receipt.kind === kind &&
+        receipt.customerId === run.customerId &&
+        receipt.batchId === run.batchId &&
+        receipt.generation === entry.generation,
+    );
+  if (run.purpose === "planned-handback" && entry.outcome === "released")
+    return has("handed-back-planned");
+  if (run.purpose === "planned-handback" && entry.outcome === "release-mismatch")
+    return has("run") && has("handed-back-planned");
+  return has("run");
 }
 
 /**
@@ -933,33 +1016,7 @@ async function settleOwnBatch(
 ) {
   const [run, ...others] = own;
   if (!run || others.length > 0) return refuse(deps, ["batch-on-many-customers"]);
-  if (run.step === "done") {
-    // One fallback per batch: after that, the batch is the desk's.
-    if (
-      receipts.some(
-        (receipt) =>
-          receipt.kind === "receipt-failed" &&
-          receipt.customerId === run.customerId &&
-          receipt.batchId === run.batchId,
-      )
-    )
-      return refuse(deps, ["receipt-fallback-on-file"]);
-    const deskCase = await recordReceipt(
-      args.out,
-      buildReceiptFailedReceipt({
-        role: roleOf(ask),
-        customerId: run.customerId,
-        subscriptionId: run.subscriptionId,
-        batchId: run.batchId,
-        writtenAt: deps.now(),
-        outcome: run.outcome?.kind ?? "needs-operator",
-      }),
-    );
-    deps.print(`receipt fallback customer=${run.customerId} batch=${run.batchId}`);
-    if (deskCase)
-      deps.print(`desk case customer=${deskCase.customerId} reasons=${deskCase.reasons.join(",")}`);
-    return EXIT.notMoved;
-  }
+  if (run.step === "done") return receiptFallback(deps, args, run, receipts, roleOf(ask));
   const { candidates } = await deps.candidates();
   const candidate = candidates.find(
     (entry) =>
@@ -978,6 +1035,40 @@ async function settleOwnBatch(
     candidate,
     receipts,
   });
+}
+
+/** A done batch with no receipt: one fallback and a desk case; after that, it is the desk's. */
+async function receiptFallback(
+  deps: RunnerDeps,
+  args: RunnerArgs,
+  run: RunRecord,
+  receipts: readonly HandoverReceipt[],
+  role: CanaryRole,
+) {
+  if (
+    receipts.some(
+      (receipt) =>
+        receipt.kind === "receipt-failed" &&
+        receipt.customerId === run.customerId &&
+        receipt.batchId === run.batchId,
+    )
+  )
+    return refuse(deps, ["receipt-fallback-on-file"]);
+  const deskCase = await recordReceipt(
+    args.out,
+    buildReceiptFailedReceipt({
+      role,
+      customerId: run.customerId,
+      subscriptionId: run.subscriptionId,
+      batchId: run.batchId,
+      writtenAt: deps.now(),
+      outcome: run.outcome?.kind ?? "needs-operator",
+    }),
+  );
+  deps.print(`receipt fallback customer=${run.customerId} batch=${run.batchId}`);
+  if (deskCase)
+    deps.print(`desk case customer=${deskCase.customerId} reasons=${deskCase.reasons.join(",")}`);
+  return EXIT.notMoved;
 }
 
 /**
@@ -1008,11 +1099,12 @@ function unsettledRuns(
  */
 async function provenReceipts(deps: RunnerDeps, args: RunnerArgs) {
   const records = await deps.runRecords();
-  const { proven, unproven } = provenance(await loadReceipts(args.out), records);
+  const all = await loadReceipts(args.out);
+  const { proven, unproven } = provenance(all, records);
   for (const receipt of unproven)
     deps.print(`unproven receipt kind=${receipt.kind} customer=${receipt.customerId}`);
   if (unproven.length > 0) deps.alert("handover-receipt-unproven", { count: unproven.length });
-  return { receipts: proven, records };
+  return { receipts: proven, records, all };
 }
 
 export async function runRunner(args: RunnerArgs, deps: RunnerDeps): Promise<number> {
@@ -1054,12 +1146,12 @@ async function runLocked(args: RunnerArgs, deps: RunnerDeps): Promise<number> {
       return refuse(deps, ["over-capacity-sweep-failed"]);
     }
   }
-  const { receipts, records } = await provenReceipts(deps, args);
-  const own = records.filter(
-    (run) => run.batchId === args.batchId && (run.step !== "done" || !receipted(run, receipts)),
-  );
+  const { receipts, records, all } = await provenReceipts(deps, args);
+  const own = ownRuns(args.batchId, records, receipts);
   if (!args.listOnly && own.length > 0)
     return settleOwnBatch(deps, args, ask, policy, own, receipts);
+  if (!args.listOnly && batchUsed(args.batchId, records, all))
+    return refuseUsed(deps, args.batchId);
   const unsettled = unsettledRuns(deps, records, receipts);
   if (unsettled.length > 0) return args.listOnly ? EXIT.notMoved : refuse(deps, unsettled);
   const { candidates, unreadable: unreadableCount } = await deps.candidates();

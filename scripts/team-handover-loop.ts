@@ -37,6 +37,7 @@
 // The record is one file per customer: the machine record survives across runs,
 // so issued generations and idempotency keys are never reused. It is saved durably
 // before every effect, so a crashed run resumes from it and never repeats a write.
+import { randomBytes } from "node:crypto";
 import { open, readdir, readFile, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
@@ -472,8 +473,8 @@ export function fileRunStore(
       return run;
     },
     save: async (run) => {
-      const temp = `${file}.tmp`;
-      const handle = await open(temp, "w", 0o600);
+      const temp = `${file}.${randomBytes(8).toString("hex")}.tmp`;
+      const handle = await open(temp, "wx", 0o600);
       try {
         await handle.writeFile(`${JSON.stringify(run)}\n`);
         await handle.sync();

@@ -15,6 +15,7 @@
 // - `desk-cleared`: the desk cleared one customer's stopped run, naming who
 //   and when, so that customer may run again.
 // The canary refusals (`team-handover-canary.ts`) and the runner read them back.
+import { randomBytes } from "node:crypto";
 import { link, mkdir, open, readdir, readFile, unlink } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
@@ -590,7 +591,23 @@ function receiptFailedDeskCase(receipt: ReceiptFailedReceipt): DeskCase {
 // ---------------------------------------------------------------------------
 // The folder
 
-const fileSafe = (value: string) => value.replaceAll(/[^A-Za-z0-9_.-]/g, "_");
+/**
+ * A batch id or customer id as a file-name part, one to one (chunk 3 r2 item 1):
+ * `_` doubles, `:` is `_-`, and a capital is `_` and its lowercase letter, so no
+ * two ids share a file, even on a case-insensitive disk. Anything else can't be
+ * an id, so it throws.
+ */
+export function fileKey(value: string): string {
+  return value.replaceAll(/[^a-z0-9.-]/g, (char) => {
+    if (char === "_") return "__";
+    if (char === ":") return "_-";
+    if (/^[A-Z]$/.test(char)) return `_${char.toLowerCase()}`;
+    throw new Error("Not an id");
+  });
+}
+
+/** A temp name of its own, so two writers never share one (chunk 3 r2 item 8). */
+export const tempName = (file: string) => `${file}.${randomBytes(8).toString("hex")}.tmp`;
 
 /** A receipt for this kind, customer and batch is on file already: never overwritten (item 8). */
 export class ReceiptExistsError extends Error {}
@@ -609,8 +626,8 @@ async function syncFolder(dir: string) {
  * name exists. False when it does; an existing file is never replaced.
  */
 async function writeNew(file: string, text: string): Promise<boolean> {
-  const temp = `${file}.tmp`;
-  const handle = await open(temp, "w", 0o600);
+  const temp = tempName(file);
+  const handle = await open(temp, "wx", 0o600);
   try {
     await handle.writeFile(text);
     await handle.sync();
@@ -647,7 +664,7 @@ async function appendDurably(file: string, text: string) {
 export async function recordReceipt(out: string, receipt: HandoverReceipt) {
   await mkdir(out, { recursive: true, mode: 0o700 });
   const batch = receipt.kind === "desk-cleared" ? receipt.clearedBatchId : receipt.batchId;
-  const name = `receipt-${receipt.kind}-${fileSafe(receipt.customerId)}-${fileSafe(batch)}`;
+  const name = `receipt-${receipt.kind}-${fileKey(receipt.customerId)}-${fileKey(batch)}`;
   const text = JSON.stringify(receipt);
   if (!(await writeNew(path.join(out, `${name}.json`), `${text}\n`)))
     throw new ReceiptExistsError(`A ${receipt.kind} receipt for this batch is on file`);
@@ -659,7 +676,7 @@ export async function recordReceipt(out: string, receipt: HandoverReceipt) {
         : null;
   if (deskCase)
     await writeNew(
-      path.join(out, `desk-case-${fileSafe(receipt.customerId)}-${fileSafe(batch)}.json`),
+      path.join(out, `desk-case-${fileKey(receipt.customerId)}-${fileKey(batch)}.json`),
       `${JSON.stringify(deskCase)}\n`,
     );
   await appendDurably(path.join(out, RUN_LOG), `${text}\n`);
