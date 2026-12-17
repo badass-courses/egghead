@@ -37,7 +37,7 @@
 // The record is one file per customer: the machine record survives across runs,
 // so issued generations and idempotency keys are never reused. It is saved durably
 // before every effect, so a crashed run resumes from it and never repeats a write.
-import { open, readFile, rename, unlink } from "node:fs/promises";
+import { open, readdir, readFile, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import {
@@ -459,8 +459,20 @@ export type RunLock = { readonly release: () => Promise<void> };
  * generation. A lock already there refuses (null): it may be a live run, and a
  * stale one, left by a crash, is the desk's to remove. It is never stolen.
  */
-export async function acquireRunLock(dir: string, customerId: string): Promise<RunLock | null> {
-  const file = path.join(dir, `handover-run-${customerId}.lock`);
+export function acquireRunLock(dir: string, customerId: string): Promise<RunLock | null> {
+  return acquireLock(path.join(dir, `handover-run-${customerId}.lock`));
+}
+
+/**
+ * The runner's own lock (chunk 3 r1 item 2): one per canonical root, held from
+ * reading the receipts to writing the last one, so two runs can't both pass the
+ * canary gate on the same history. Same rules: O_EXCL, refused when held, never stolen.
+ */
+export function acquireRunnerLock(dir: string): Promise<RunLock | null> {
+  return acquireLock(path.join(dir, "handover-runner.lock"));
+}
+
+async function acquireLock(file: string): Promise<RunLock | null> {
   let handle;
   try {
     handle = await open(file, "wx", 0o600);
@@ -475,6 +487,21 @@ export async function acquireRunLock(dir: string, customerId: string): Promise<R
     await handle.close();
   }
   return { release: () => unlink(file) };
+}
+
+/** Every customer's run record in the state folder: the canary gate's liveness check. */
+export async function listRunRecords(dir: string): Promise<readonly RunRecord[]> {
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch (error) {
+    if (error instanceof Error && Reflect.get(error, "code") === "ENOENT") return [];
+    throw error;
+  }
+  const files = names.filter((name) => /^handover-run-cus_[A-Za-z0-9_]+\.json$/.test(name));
+  return Promise.all(
+    files.map(async (name) => parseRunRecord(await readFile(path.join(dir, name), "utf8"))),
+  );
 }
 
 // ---------------------------------------------------------------------------

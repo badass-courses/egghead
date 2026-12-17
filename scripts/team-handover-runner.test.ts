@@ -13,7 +13,9 @@ import { readOwnerMarker } from "../apps/web/src/subscriptions/ownership/marker"
 import type { Candidate } from "./team-handover-facts";
 import {
   acquireRunLock,
+  acquireRunnerLock,
   fileRunStore,
+  listRunRecords,
   type AdoptOutcome,
   type ReleaseFacts,
 } from "./team-handover-loop";
@@ -263,6 +265,8 @@ async function world(
       },
     runStore: (customerId) => fileRunStore(out, customerId),
     lock: (customerId) => acquireRunLock(out, customerId),
+    runnerLock: () => acquireRunnerLock(out),
+    runRecords: () => listRunRecords(out),
     alert: (code, detail) => {
       alerts.push(`alert=${code} ${JSON.stringify(detail)}`);
     },
@@ -305,16 +309,10 @@ async function assertValueFree(w: Awaited<ReturnType<typeof world>>) {
 // ---------------------------------------------------------------------------
 
 await test("args: exactly one ask, a batch id, an --out folder and the access read side", () => {
-  const ok = parseRunnerArgs([
-    "--canary",
-    "0",
-    "--batch",
-    "b-1",
-    "--out",
+  const ok = parseRunnerArgs(
+    ["--canary", "0", "--batch", "b-1", "--out", "/o", "--access-read-side", "cb"],
     "/o",
-    "--access-read-side",
-    "cb",
-  ]);
+  );
   assert.ok(!("error" in ok));
   assert.deepEqual(ok.ask, { kind: "canary", index: 0 });
   assert.equal(ok.state, "/o/state");
@@ -323,11 +321,10 @@ await test("args: exactly one ask, a batch id, an --out folder and the access re
     ["--canary", "0", "--next", "--batch", "b", "--out", "/o", "--access-read-side", "cb"],
     ["--canary", "2", "--batch", "b", "--out", "/o", "--access-read-side", "cb"],
     ["--next", "--batch", "b c", "--out", "/o", "--access-read-side", "cb"],
-    ["--next", "--batch", "b", "--access-read-side", "cb"],
     ["--next", "--batch", "b", "--out", "/o"],
     ["--next", "--batch", "b", "--out", "/o", "--access-read-side", "cb", "--force"],
   ])
-    assert.ok("error" in parseRunnerArgs(bad), bad.join(" "));
+    assert.ok("error" in parseRunnerArgs(bad, "/o"), bad.join(" "));
 });
 
 await test("run: canary 0 moves the first customer by rule, then writes a value-free receipt", async () => {
@@ -496,13 +493,10 @@ await test("run: a customer whose lock is held refuses, and the lock is never ta
 
 await test("args: --desk-clear names one customer and who clears it, with nothing else to pick", () => {
   const base = ["--batch", "b-1", "--out", "/o", "--access-read-side", "cb"];
-  const ok = parseRunnerArgs([
-    "--desk-clear",
-    "cus_alpha",
-    "--cleared-by",
-    "egghead/desk",
-    ...base,
-  ]);
+  const ok = parseRunnerArgs(
+    ["--desk-clear", "cus_alpha", "--cleared-by", "egghead/desk", ...base],
+    "/o",
+  );
   assert.ok(!("error" in ok));
   assert.deepEqual(ok.ask, {
     kind: "desk-clear",
@@ -518,7 +512,7 @@ await test("args: --desk-clear names one customer and who clears it, with nothin
     ["--desk-clear", "cus_alpha", "--cleared-by", "Ada Lovelace", ...base],
     ["--desk-clear", "cus_alpha", "--cleared-by", "egghead/desk", "--batch", "b", "--out", "/o"],
   ])
-    assert.ok("error" in parseRunnerArgs(bad), bad.join(" "));
+    assert.ok("error" in parseRunnerArgs(bad, "/o"), bad.join(" "));
 });
 
 await test("run: --desk-clear clears one customer's desk stop with a value-free receipt, once", async () => {
@@ -585,7 +579,7 @@ const handback = (customerId = "cus_alpha") => ({ kind: "handback", customerId }
 
 await test("args: --handback names one Stripe customer, with nothing else to pick", () => {
   const base = ["--batch", "b-1", "--out", "/o", "--access-read-side", "cb"];
-  const ok = parseRunnerArgs(["--handback", "cus_alpha", ...base]);
+  const ok = parseRunnerArgs(["--handback", "cus_alpha", ...base], "/o");
   assert.ok(!("error" in ok));
   assert.deepEqual(ok.ask, { kind: "handback", customerId: "cus_alpha" });
   for (const bad of [
@@ -594,7 +588,7 @@ await test("args: --handback names one Stripe customer, with nothing else to pic
     ["--handback", "cus_alpha", "--list", ...base],
     ["--handback", "cus_alpha", "--batch", "b", "--out", "/o"],
   ])
-    assert.ok("error" in parseRunnerArgs(bad), bad.join(" "));
+    assert.ok("error" in parseRunnerArgs(bad, "/o"), bad.join(" "));
 });
 
 await test("run: --handback releases canary 0 at flipAt, proves it, and canary 0 completes", async () => {
@@ -695,4 +689,78 @@ await test("run: a release read-back with a false fact is on the record and open
   assert.ok(w.alerts.some((line) => line.startsWith("alert=handover-desk-hold")));
   assert.equal(w.writes.length, writes);
   await assertValueFree(w);
+});
+
+// ---------------------------------------------------------------------------
+// Chunk 3 r1: one canonical root, the runner's lock, and a gate that trusts only settled runs
+
+await test("args: the root comes from HANDOVER_RUNNER_ROOT; --out and --state may only repeat it", () => {
+  const base = ["--canary", "0", "--batch", "b-1", "--access-read-side", "cb"];
+  const ok = parseRunnerArgs(base, "/srv/handover");
+  assert.ok(!("error" in ok));
+  assert.equal(ok.out, "/srv/handover");
+  assert.equal(ok.state, "/srv/handover/state");
+  const same = parseRunnerArgs(
+    [...base, "--out", "/srv/handover/", "--state", "/srv/handover/state"],
+    "/srv/handover",
+  );
+  assert.ok(!("error" in same));
+  // Two operators pointing at two folders would hold two locks and two canary histories.
+  for (const [argv, root] of [
+    [[...base, "--out", "/srv/other"], "/srv/handover"],
+    [[...base, "--state", "/srv/handover/other"], "/srv/handover"],
+    [[...base, "--out", "/srv/handover"], undefined],
+    [base, "relative/root"],
+  ] as const)
+    assert.ok("error" in parseRunnerArgs(argv, root), `${argv.join(" ")} root=${root ?? "-"}`);
+});
+
+await test("run: a second run while the runner's lock is held refuses, writing nothing; --list still reads", async () => {
+  const w = await world();
+  const held = await acquireRunnerLock(w.out);
+  assert.ok(held);
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.refused);
+  assert.ok(w.alerts.includes('alert=handover-runner-refused {"reasons":"runner-locked"}'));
+  assert.deepEqual(w.log, [], "no preconditions, sweep or customer read");
+  assert.deepEqual(w.writes, []);
+  const desk = w.args({
+    ask: { kind: "desk-clear", customerId: "cus_alpha", clearedBy: "egghead/desk" },
+  });
+  assert.equal(await runRunner(desk, w.deps), EXIT.refused, "desk commands take it too");
+  assert.equal(await runRunner(w.args({ listOnly: true }), w.deps), EXIT.moved);
+  await held.release();
+  // Released after every run, refused or not.
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  assert.ok(await acquireRunnerLock(w.out).then((lock) => lock?.release().then(() => true)));
+});
+
+await test("run: the gate refuses while a run is unfinished or a finished run has no receipt", async () => {
+  const w = await world();
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  const store = fileRunStore(w.out, "cus_alpha");
+  const done = await store.load();
+  assert.ok(done?.step === "done");
+
+  // A crash between the outcome and the receipt: the record is done, no receipt.
+  const names = await readdir(w.out);
+  const receipt = names.find((name) => name.startsWith("receipt-run-cus_alpha"));
+  assert.ok(receipt);
+  const kept = await readFile(path.join(w.out, receipt), "utf8");
+  await unlink(path.join(w.out, receipt));
+  const writes = w.writes.length;
+  assert.equal(await runRunner(w.args({ batchId: "batch-2" }), w.deps), EXIT.refused);
+  assert.ok(w.alerts.includes('alert=handover-runner-refused {"reasons":"run-receipt-missing"}'));
+  assert.ok(w.printed.includes("receipt missing customer=cus_alpha batch=batch-1"));
+  assert.equal(w.writes.length, writes, "canary 0 was not picked again");
+  await writeFile(path.join(w.out, receipt), kept);
+
+  // A run that never finished.
+  await store.save({ ...done, step: "adopting", outcome: null });
+  assert.equal(
+    await runRunner(w.args({ ask: { kind: "canary", index: 1 }, batchId: "batch-2" }), w.deps),
+    EXIT.refused,
+  );
+  assert.ok(w.alerts.includes('alert=handover-runner-refused {"reasons":"run-record-unfinished"}'));
+  assert.ok(w.printed.includes("unfinished customer=cus_alpha batch=batch-1 step=adopting"));
+  assert.equal(w.writes.length, writes);
 });

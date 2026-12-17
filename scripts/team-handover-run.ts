@@ -30,7 +30,12 @@ import {
   teamWritesAllowed,
 } from "../apps/web/src/subscriptions/write-policy";
 import type { Candidate } from "./team-handover-facts";
-import { acquireRunLock, fileRunStore } from "./team-handover-loop";
+import {
+  acquireRunLock,
+  acquireRunnerLock,
+  fileRunStore,
+  listRunRecords,
+} from "./team-handover-loop";
 import { checkRunnerPreconditions } from "./team-handover-preconditions";
 import { readRailsFacts } from "./team-handover-rails";
 import { EXIT, parseRunnerArgs, runRunner } from "./team-handover-runner";
@@ -59,7 +64,7 @@ function required(name: string) {
 }
 
 async function main() {
-  const args = parseRunnerArgs(process.argv.slice(2));
+  const args = parseRunnerArgs(process.argv.slice(2), process.env["HANDOVER_RUNNER_ROOT"]);
   if ("error" in args) {
     console.error(args.error);
     return EXIT.usage;
@@ -131,6 +136,8 @@ async function main() {
     readBackRelease: (stripeSubscriptionId) => readBackRelease(stripeSubscriptionId),
     runStore: (customerId) => fileRunStore(args.state, customerId),
     lock: (customerId) => acquireRunLock(args.state, customerId),
+    runnerLock: () => acquireRunnerLock(args.state),
+    runRecords: () => listRunRecords(args.state),
     alert: reportSubscriptionAlert,
     print: (line) => console.log(line),
   });

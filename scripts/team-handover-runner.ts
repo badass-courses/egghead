@@ -17,6 +17,13 @@
 //   a `handed-back-planned` receipt with the release's read-back facts;
 // - `--desk-clear <cus>`: writes only a local receipt, so no preconditions.
 // Output and alerts are value-free: ids, codes, counts and times.
+//
+// One canonical root (chunk 3 r1 item 1), from HANDOVER_RUNNER_ROOT, never argv,
+// holds the receipts, and its `state/` folder the run records and locks. `--out`
+// and `--state` may only repeat it. Every command but `--list` holds the runner's
+// lock for the whole run, and the canary gate refuses while any run is
+// unfinished or a finished run has no receipt (item 2).
+import path from "node:path";
 import { parseArgs } from "node:util";
 import {
   createOwnershipRecord,
@@ -47,6 +54,7 @@ import {
   type ReleaseFacts,
   type ReleaseOutcome,
   type RunLock,
+  type RunRecord,
   type RunnerPorts,
   type WriteEffect,
   type WriteResponse,
@@ -93,11 +101,34 @@ export type RunnerArgs = {
 };
 
 const USAGE =
-  "usage: team:handover (--canary 0|--canary 1|--next|--handback <cus>|--desk-clear <cus> --cleared-by <desk>) --batch <id> --out <dir> --access-read-side cb|rails --access-delta-receipt <path> --alert-drain-proven <path> [--state <dir>] [--list]";
+  "usage: HANDOVER_RUNNER_ROOT=<dir> team:handover (--canary 0|--canary 1|--next|--handback <cus>|--desk-clear <cus> --cleared-by <desk>) --batch <id> --access-read-side cb|rails --access-delta-receipt <path> --alert-drain-proven <path> [--out <root>] [--state <root>/state] [--list]";
 const CUSTOMER_ID = /^cus_[A-Za-z0-9_]+$/;
 const DESK_NAME = /^[a-z0-9][a-z0-9_./-]{0,79}$/;
 
-export function parseRunnerArgs(argv: readonly string[]): RunnerArgs | { readonly error: string } {
+/**
+ * The canonical folders from the root (HANDOVER_RUNNER_ROOT). `--out` and
+ * `--state` may only name them again: another folder would mean another lock
+ * and another canary history.
+ */
+function canonicalFolders(
+  root: string | undefined,
+  out: string | undefined,
+  state: string | undefined,
+): { readonly out: string; readonly state: string } | { readonly error: string } {
+  if (!root || !path.isAbsolute(root))
+    return { error: `HANDOVER_RUNNER_ROOT needs the runner's absolute root folder\n${USAGE}` };
+  const canonical = { out: path.resolve(root), state: path.resolve(root, "state") };
+  if (out !== undefined && path.resolve(out) !== canonical.out)
+    return { error: `--out is not the runner's root (HANDOVER_RUNNER_ROOT)\n${USAGE}` };
+  if (state !== undefined && path.resolve(state) !== canonical.state)
+    return { error: `--state is not the root's state folder\n${USAGE}` };
+  return canonical;
+}
+
+export function parseRunnerArgs(
+  argv: readonly string[],
+  root: string | undefined,
+): RunnerArgs | { readonly error: string } {
   let values;
   try {
     ({ values } = parseArgs({
@@ -157,15 +188,16 @@ export function parseRunnerArgs(argv: readonly string[]): RunnerArgs | { readonl
   const batchId = values.batch;
   if (!batchId || !/^[A-Za-z0-9_.-]{1,80}$/.test(batchId))
     return { error: `--batch needs an id of letters, digits, . _ -\n${USAGE}` };
-  if (!values.out) return { error: `--out needs a private folder\n${USAGE}` };
+  const folders = canonicalFolders(root, values.out, values.state);
+  if ("error" in folders) return folders;
   const side = values["access-read-side"];
   if (side !== "cb" && side !== "rails") return { error: `--access-read-side cb|rails\n${USAGE}` };
   return {
     ask,
     listOnly: values.list === true,
     batchId,
-    out: values.out,
-    state: values.state ?? `${values.out}/state`,
+    out: folders.out,
+    state: folders.state,
     accessDeltaReceipt: values["access-delta-receipt"],
     alertDrainProven: values["alert-drain-proven"],
     accessReadSide: side,
@@ -237,6 +269,10 @@ export type RunnerDeps = {
   readonly runStore: (customerId: string) => Pick<RunnerPorts<AdoptionInput>, "load" | "save">;
   /** The customer's run lock (ruling J); null when another run holds it, or a crash left it. */
   readonly lock: (customerId: string) => Promise<RunLock | null>;
+  /** The runner's lock over the root (item 2); null when another run holds it. */
+  readonly runnerLock: () => Promise<RunLock | null>;
+  /** Every customer's run record, for the gate's liveness check. */
+  readonly runRecords: () => Promise<readonly RunRecord[]>;
   readonly alert: (code: string, detail: Record<string, string | number>) => void;
   readonly print: (line: string) => void;
 };
@@ -656,7 +692,50 @@ function deskClear(
 // ---------------------------------------------------------------------------
 // The run
 
+/**
+ * Why the canary gate can't trust the receipts yet (item 2): a run that is not
+ * done, or a done run with no receipt (a crash between its outcome and its
+ * receipt). Value-free: codes, with the customers and batches printed.
+ */
+function unsettledRuns(
+  deps: RunnerDeps,
+  records: readonly RunRecord[],
+  receipts: readonly HandoverReceipt[],
+): readonly string[] {
+  const unfinished = records.filter((run) => run.step !== "done");
+  const unreceipted = records.filter(
+    (run) =>
+      run.step === "done" &&
+      !receipts.some(
+        (receipt) =>
+          (receipt.kind === "run" || receipt.kind === "handed-back-planned") &&
+          receipt.customerId === run.customerId &&
+          receipt.batchId === run.batchId,
+      ),
+  );
+  for (const run of unfinished)
+    deps.print(`unfinished customer=${run.customerId} batch=${run.batchId} step=${run.step}`);
+  for (const run of unreceipted)
+    deps.print(`receipt missing customer=${run.customerId} batch=${run.batchId}`);
+  return [
+    ...(unfinished.length > 0 ? ["run-record-unfinished"] : []),
+    ...(unreceipted.length > 0 ? ["run-receipt-missing"] : []),
+  ];
+}
+
 export async function runRunner(args: RunnerArgs, deps: RunnerDeps): Promise<number> {
+  // `--list` writes nothing, so it takes no lock.
+  if (args.listOnly) return runLocked(args, deps);
+  const lock = await deps.runnerLock();
+  if (lock === null) return refuse(deps, ["runner-locked"]);
+  try {
+    return await runLocked(args, deps);
+  } finally {
+    await lock.release();
+  }
+}
+
+async function runLocked(args: RunnerArgs, deps: RunnerDeps): Promise<number> {
   const { ask } = args;
   if (ask.kind === "desk-clear") return deskClear(deps, args, ask);
   const policy = deps.policy(args.accessReadSide);
@@ -684,6 +763,8 @@ export async function runRunner(args: RunnerArgs, deps: RunnerDeps): Promise<num
     }
   }
   const receipts = await loadReceipts(args.out);
+  const unsettled = unsettledRuns(deps, await deps.runRecords(), receipts);
+  if (unsettled.length > 0) return args.listOnly ? EXIT.notMoved : refuse(deps, unsettled);
   const { candidates, unreadable: unreadableCount } = await deps.candidates();
   const judged = await judgeAll(deps, policy, candidates);
   const readable = judged.flatMap((entry) => ("facts" in entry ? [entry.facts] : []));
