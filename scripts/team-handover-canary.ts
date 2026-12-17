@@ -158,7 +158,7 @@ function canary0(receipts: readonly HandoverReceipt[]): Canary0 {
   if (!first) return { stage: "unpicked" };
   const { customerId } = first;
   const handback = receipts.find(
-    (receipt) =>
+    (receipt): receipt is HandedBackPlannedReceipt =>
       receipt.customerId === customerId &&
       provenHandback(receipt) &&
       receipt.writtenAt >= first.finishedAt &&

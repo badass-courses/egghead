@@ -11,6 +11,8 @@
 //   4. with `--list`, stop there, having written nothing;
 //   5. otherwise move the first eligible customer only (the loop), then write
 //      its receipt and, when it didn't move cleanly, its desk case.
+// Desk commands name one customer instead (`--desk-clear`): no canary order.
+// `--desk-clear` writes only a local receipt, so it needs no preconditions.
 // Output and alerts are value-free: ids, codes, counts and times.
 import { parseArgs } from "node:util";
 import {
@@ -33,6 +35,7 @@ import {
   type FactsPorts,
 } from "./team-handover-facts";
 import {
+  isDeskStop,
   runHandover,
   type AdoptOutcome,
   type PreviewResult,
@@ -43,15 +46,30 @@ import {
   type WriteResponse,
 } from "./team-handover-loop";
 import type { Preconditions } from "./team-handover-preconditions";
-import { buildRunReceipt, loadReceipts, recordReceipt } from "./team-handover-receipts";
+import {
+  buildDeskClearedReceipt,
+  buildRunReceipt,
+  clearedByDesk,
+  loadReceipts,
+  recordReceipt,
+} from "./team-handover-receipts";
 
 export const EXIT = { moved: 0, notMoved: 1, refused: 2, usage: 64 } as const;
 
 // ---------------------------------------------------------------------------
 // Arguments
 
+/** A desk command on one named customer, outside the canary order. */
+export type DeskAsk = {
+  readonly kind: "desk-clear";
+  readonly customerId: string;
+  /** The desk or agent clearing it: a name, never a person's details. */
+  readonly clearedBy: string;
+};
+export type RunnerAsk = CanaryAsk | DeskAsk;
+
 export type RunnerArgs = {
-  readonly ask: CanaryAsk;
+  readonly ask: RunnerAsk;
   readonly listOnly: boolean;
   readonly batchId: string;
   readonly out: string;
@@ -63,7 +81,9 @@ export type RunnerArgs = {
 };
 
 const USAGE =
-  "usage: team:handover (--canary 0|--canary 1|--next) --batch <id> --out <dir> --access-read-side cb|rails --access-delta-receipt <path> --alert-drain-proven <path> [--state <dir>] [--list]";
+  "usage: team:handover (--canary 0|--canary 1|--next|--desk-clear <cus> --cleared-by <desk>) --batch <id> --out <dir> --access-read-side cb|rails --access-delta-receipt <path> --alert-drain-proven <path> [--state <dir>] [--list]";
+const CUSTOMER_ID = /^cus_[A-Za-z0-9_]+$/;
+const DESK_NAME = /^[a-z0-9][a-z0-9_./-]{0,79}$/;
 
 export function parseRunnerArgs(argv: readonly string[]): RunnerArgs | { readonly error: string } {
   let values;
@@ -80,6 +100,8 @@ export function parseRunnerArgs(argv: readonly string[]): RunnerArgs | { readonl
         "access-delta-receipt": { type: "string" },
         "alert-drain-proven": { type: "string" },
         "access-read-side": { type: "string" },
+        "desk-clear": { type: "string" },
+        "cleared-by": { type: "string" },
       },
       strict: true,
       allowPositionals: false,
@@ -87,10 +109,24 @@ export function parseRunnerArgs(argv: readonly string[]): RunnerArgs | { readonl
   } catch {
     return { error: USAGE };
   }
-  const asks = [values.canary !== undefined, values.next === true].filter(Boolean).length;
-  if (asks !== 1) return { error: `exactly one of --canary 0, --canary 1 or --next\n${USAGE}` };
-  let ask: CanaryAsk;
-  if (values.next === true) ask = { kind: "next" };
+  const clear = values["desk-clear"];
+  const asks = [values.canary !== undefined, values.next === true, clear !== undefined].filter(
+    Boolean,
+  ).length;
+  if (asks !== 1)
+    return { error: `exactly one of --canary 0, --canary 1, --next or --desk-clear\n${USAGE}` };
+  const clearedBy = values["cleared-by"];
+  if ((clear === undefined) !== (clearedBy === undefined))
+    return { error: `--desk-clear and --cleared-by go together\n${USAGE}` };
+  let ask: RunnerAsk;
+  if (clear !== undefined) {
+    if (!CUSTOMER_ID.test(clear))
+      return { error: `--desk-clear takes a Stripe customer id\n${USAGE}` };
+    if (clearedBy === undefined || !DESK_NAME.test(clearedBy))
+      return { error: `--cleared-by takes a desk name: a-z 0-9 _ . / -\n${USAGE}` };
+    if (values.list === true) return { error: `--list goes with --canary or --next\n${USAGE}` };
+    ask = { kind: "desk-clear", customerId: clear, clearedBy };
+  } else if (values.next === true) ask = { kind: "next" };
   else if (values.canary === "0") ask = { kind: "canary", index: 0 };
   else if (values.canary === "1") ask = { kind: "canary", index: 1 };
   else return { error: `--canary takes 0 or 1\n${USAGE}` };
@@ -280,32 +316,33 @@ function refuse(deps: RunnerDeps, reasons: readonly string[]) {
 // One customer
 
 /** One customer under its lock, held from the first read of its record to the receipt. */
-async function move(
-  deps: RunnerDeps,
-  args: RunnerArgs,
-  policy: OwnershipPolicy,
-  facts: CanaryFacts,
-  candidate: Candidate,
-) {
-  const lock = await deps.lock(candidate.customerId);
+async function move(deps: RunnerDeps, args: RunnerArgs, ask: CanaryAsk, picked: Picked) {
+  return withLock(deps, picked.candidate.customerId, () => moveLocked(deps, args, ask, picked));
+}
+
+/** Run `then` under the customer's lock; a held lock refuses, and is never taken over. */
+async function withLock(deps: RunnerDeps, customerId: string, then: () => Promise<number>) {
+  const lock = await deps.lock(customerId);
   if (lock === null) {
-    deps.print(`locked customer=${candidate.customerId}`);
+    deps.print(`locked customer=${customerId}`);
     return refuse(deps, ["customer-locked"]);
   }
   try {
-    return await moveLocked(deps, args, policy, facts, candidate);
+    return await then();
   } finally {
     await lock.release();
   }
 }
 
-async function moveLocked(
-  deps: RunnerDeps,
-  args: RunnerArgs,
-  policy: OwnershipPolicy,
-  facts: CanaryFacts,
-  candidate: Candidate,
-) {
+/** The customer a run moves: its eligibility facts and candidate row, under one policy. */
+type Picked = {
+  readonly policy: OwnershipPolicy;
+  readonly facts: CanaryFacts;
+  readonly candidate: Candidate;
+};
+
+async function moveLocked(deps: RunnerDeps, args: RunnerArgs, ask: CanaryAsk, picked: Picked) {
+  const { policy, facts, candidate } = picked;
   const runStore = deps.runStore(candidate.customerId);
   const before = await runStore.load();
   const startedAt = deps.now();
@@ -362,11 +399,12 @@ async function moveLocked(
   const after = await runStore.load();
   const finishedAt = deps.now();
   const receipt = buildRunReceipt({
-    role: roleOf(args.ask),
+    role: roleOf(ask),
     customerId: candidate.customerId,
     subscriptionId: candidate.stripeSubscriptionId,
     batchId: args.batchId,
     writtenAt: finishedAt,
+    accessReadSide: args.accessReadSide,
     organizationId: seen.organizationId,
     railsSourceId: candidate.railsSourceId,
     before: before && { state: before.ownership.state, generation: before.ownership.generation },
@@ -395,9 +433,47 @@ async function moveLocked(
 }
 
 // ---------------------------------------------------------------------------
+// Desk commands
+
+/**
+ * Clear one customer's desk stop (Piston, 3n4u2x2uh7j5m): only when its last run
+ * ended in one, under its lock, with a value-free receipt naming the stopped
+ * batch, who cleared it and when. The next run of that customer may then start.
+ */
+function deskClear(deps: RunnerDeps, args: RunnerArgs, ask: DeskAsk) {
+  return withLock(deps, ask.customerId, async () => {
+    const saved = await deps.runStore(ask.customerId).load();
+    const outcome = saved?.step === "done" ? saved.outcome : null;
+    if (saved === null || outcome === null || !isDeskStop(outcome))
+      return refuse(deps, ["nothing-to-clear"]);
+    const receipts = await loadReceipts(args.out);
+    if (clearedByDesk(receipts, ask.customerId, saved.batchId)) {
+      deps.print(`already cleared customer=${ask.customerId} batch=${saved.batchId}`);
+      return EXIT.moved;
+    }
+    await recordReceipt(
+      args.out,
+      buildDeskClearedReceipt({
+        customerId: ask.customerId,
+        clearedBatchId: saved.batchId,
+        clearedOutcome: outcome.kind,
+        clearedBy: ask.clearedBy,
+        writtenAt: deps.now(),
+      }),
+    );
+    deps.print(
+      `desk-cleared customer=${ask.customerId} batch=${saved.batchId} outcome=${outcome.kind}`,
+    );
+    return EXIT.moved;
+  });
+}
+
+// ---------------------------------------------------------------------------
 // The run
 
 export async function runRunner(args: RunnerArgs, deps: RunnerDeps): Promise<number> {
+  const { ask } = args;
+  if (ask.kind === "desk-clear") return deskClear(deps, args, ask);
   const policy = deps.policy(args.accessReadSide);
   if (!args.listOnly) {
     const preconditions = await deps.preconditions(args);
@@ -424,7 +500,7 @@ export async function runRunner(args: RunnerArgs, deps: RunnerDeps): Promise<num
   const judged = await judgeAll(deps, policy, candidates);
   const readable = judged.flatMap((entry) => ("facts" in entry ? [entry.facts] : []));
   const unreadable = judged.flatMap((entry) => ("unreadable" in entry ? [entry.unreadable] : []));
-  const picked = pick(args.ask, readable, receipts, deps.now());
+  const picked = pick(ask, readable, receipts, deps.now());
   printRanked(deps, picked.ranked, unreadable, unreadableCount);
   if (!picked.ok) return args.listOnly ? EXIT.notMoved : refuse(deps, [picked.refusal]);
   deps.print(
@@ -433,5 +509,5 @@ export async function runRunner(args: RunnerArgs, deps: RunnerDeps): Promise<num
   if (args.listOnly) return EXIT.moved;
   const candidate = candidates.find((entry) => entry.customerId === picked.facts.customerId);
   if (!candidate) return refuse(deps, ["picked-unknown"]);
-  return move(deps, args, policy, picked.facts, candidate);
+  return move(deps, args, ask, { policy, facts: picked.facts, candidate });
 }

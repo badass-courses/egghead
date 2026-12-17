@@ -59,6 +59,7 @@ const runInput = (overrides: Partial<RunReceiptInput> = {}): RunReceiptInput => 
   subscriptionId: "sub_a",
   batchId: "batch-1",
   writtenAt: NOW,
+  accessReadSide: "cb",
   organizationId: "org_1",
   railsSourceId: "9001",
   before: { state: "rails_owned", generation: 0 },
@@ -429,7 +430,7 @@ await test("the --out folder: receipts, desk cases and the run log round-trip, v
   assert.equal(deskCases.filter(Boolean).length, 1);
   const loaded = await loadReceipts(out);
   assert.deepEqual(
-    loaded.map((r) => `${r.kind}:${r.batchId}`),
+    loaded.map((r) => `${r.kind}:${r.kind === "desk-cleared" ? r.clearedBatchId : r.batchId}`),
     ["run:batch-0", "run:batch-1", "handed-back-planned:handback-1", "renewal-confirmed:renewal-1"],
   );
   const names = await readdir(out);

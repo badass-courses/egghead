@@ -311,6 +311,8 @@ await test("run: canary 0 moves the first customer by rule, then writes a value-
   const [receipt] = await loadReceipts(w.out);
   assert.ok(receipt && receipt.kind === "run");
   assert.equal(receipt.role, "canary-0");
+  // Piston 3n4u2x2uh7j5m: the operator's stated read side is on the record.
+  assert.equal(receipt.accessReadSide, "cb");
   assert.deepEqual(receipt.outcome, { kind: "adopted", subscriptionId: "handover_sub_x" });
   assert.deepEqual(receipt.adoption, { grantsWritten: 1, grantsClosed: 2, membershipsCleared: 1 });
   assert.deepEqual(receipt.readBack, { ok: true, mismatches: [] });
@@ -458,4 +460,88 @@ await test("run: a customer whose lock is held refuses, and the lock is never ta
   await unlink(lockFile);
   assert.equal(await runRunner(w.args(), w.deps), EXIT.moved, w.printed.join("\n"));
   assert.ok(!(await readdir(w.out)).includes("handover-run-cus_alpha.lock"));
+});
+
+await test("args: --desk-clear names one customer and who clears it, with nothing else to pick", () => {
+  const base = ["--batch", "b-1", "--out", "/o", "--access-read-side", "cb"];
+  const ok = parseRunnerArgs([
+    "--desk-clear",
+    "cus_alpha",
+    "--cleared-by",
+    "egghead/desk",
+    ...base,
+  ]);
+  assert.ok(!("error" in ok));
+  assert.deepEqual(ok.ask, {
+    kind: "desk-clear",
+    customerId: "cus_alpha",
+    clearedBy: "egghead/desk",
+  });
+  for (const bad of [
+    ["--desk-clear", "cus_alpha", ...base],
+    ["--cleared-by", "egghead/desk", "--next", ...base],
+    ["--desk-clear", "cus_alpha", "--cleared-by", "egghead/desk", "--next", ...base],
+    ["--desk-clear", "cus_alpha", "--cleared-by", "egghead/desk", "--list", ...base],
+    ["--desk-clear", "ada@example.com", "--cleared-by", "egghead/desk", ...base],
+    ["--desk-clear", "cus_alpha", "--cleared-by", "Ada Lovelace", ...base],
+    ["--desk-clear", "cus_alpha", "--cleared-by", "egghead/desk", "--batch", "b", "--out", "/o"],
+  ])
+    assert.ok("error" in parseRunnerArgs(bad), bad.join(" "));
+});
+
+await test("run: --desk-clear clears one customer's desk stop with a value-free receipt, once", async () => {
+  const w = await world({
+    people: [ALPHA],
+    adopt: () => ({ status: "held", holds: ["roster_unmapped"] }),
+  });
+  const clear = w.args({
+    ask: { kind: "desk-clear", customerId: "cus_alpha", clearedBy: "egghead/desk" },
+  });
+  // Nothing has stopped yet: nothing to clear, nothing written.
+  assert.equal(await runRunner(clear, w.deps), EXIT.refused);
+  assert.ok(w.alerts.includes('alert=handover-runner-refused {"reasons":"nothing-to-clear"}'));
+  assert.deepEqual(await loadReceipts(w.out), []);
+  // A hold after the marker hands back: a desk stop.
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.notMoved);
+  w.log.length = 0;
+  const writes = w.writes.length;
+  assert.equal(await runRunner(clear, w.deps), EXIT.moved);
+  assert.deepEqual(w.log, [], "no preconditions, sweep or customer read");
+  assert.equal(w.writes.length, writes, "nothing sent to Stripe");
+  const cleared = (await loadReceipts(w.out)).filter((receipt) => receipt.kind === "desk-cleared");
+  assert.equal(cleared.length, 1);
+  assert.deepEqual(
+    { ...cleared[0], writtenAt: 0 },
+    {
+      format: "egghead-handover-receipt/v1",
+      kind: "desk-cleared",
+      customerId: "cus_alpha",
+      clearedBatchId: "batch-1",
+      clearedOutcome: "handed-back",
+      clearedBy: "egghead/desk",
+      writtenAt: 0,
+    },
+  );
+  assert.ok(
+    w.printed.includes("desk-cleared customer=cus_alpha batch=batch-1 outcome=handed-back"),
+  );
+  // Clearing again writes nothing new.
+  assert.equal(await runRunner(clear, w.deps), EXIT.moved);
+  assert.equal(
+    (await loadReceipts(w.out)).filter((receipt) => receipt.kind === "desk-cleared").length,
+    1,
+  );
+  assert.ok(w.printed.includes("already cleared customer=cus_alpha batch=batch-1"));
+  // A clean adoption is no desk stop: nothing to clear.
+  const clean = await world({ people: [ALPHA] });
+  assert.equal(await runRunner(clean.args(), clean.deps), EXIT.moved);
+  assert.equal(await runRunner(clean.args({ ask: clear.ask }), clean.deps), EXIT.refused);
+  assert.equal(
+    (await loadReceipts(clean.out)).some((receipt) => receipt.kind === "desk-cleared"),
+    false,
+  );
+  // Under the customer's lock, like any run.
+  await writeFile(path.join(w.out, "handover-run-cus_alpha.lock"), "{}\n");
+  assert.equal(await runRunner(clear, w.deps), EXIT.refused);
+  await assertValueFree(w);
 });

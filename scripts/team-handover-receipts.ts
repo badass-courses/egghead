@@ -5,17 +5,20 @@
 // an email, a name, card or invoice details, or an amount. Every builder takes
 // named fields and copies them one by one, so nothing a caller passes rides along.
 //
-// Three kinds (Piston, 2026-12-16, 3n4twg4agslw2):
-// - `run`: one handover run for one customer and its outcome (this chunk);
+// Four kinds (Piston, 2026-12-16, 3n4twg4agslw2 and 3n4u2x2uh7j5m):
+// - `run`: one handover run for one customer and its outcome, with the access
+//   read side the operator stated;
 // - `handed-back-planned`: a deliberate handback of an adopted team, with the
 //   read-back facts as booleans (chunk 4 writes it);
 // - `renewal-confirmed`: the first CourseBuilder-owned renewal after adoption,
-//   tied to the adopting run by customer and generation (chunk 4 writes it).
-// The canary refusals (`team-handover-canary.ts`) read them back.
+//   tied to the adopting run by customer and generation (chunk 4 writes it);
+// - `desk-cleared`: the desk cleared one customer's stopped run, naming who
+//   and when, so that customer may run again.
+// The canary refusals (`team-handover-canary.ts`) and the runner read them back.
 import { appendFile, mkdir, open, readdir, readFile, rename } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import type { RunOutcome } from "./team-handover-loop";
+import { DESK_STOP_KINDS, type RunOutcome } from "./team-handover-loop";
 
 export const HANDOVER_RECEIPT_FORMAT = "egghead-handover-receipt/v1";
 export const DESK_CASE_FORMAT = "egghead-handover-desk-case/v1";
@@ -39,6 +42,8 @@ const machineState = z.enum([
   "conflict",
 ]);
 const machineSide = z.object({ state: machineState, generation: z.number().int() }).strict();
+/** Who cleared a desk stop: a desk or agent name, never a person's details. */
+const deskName = z.string().regex(/^[a-z0-9][a-z0-9_./-]{0,79}$/);
 
 const outcomeSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("adopted"), subscriptionId: opaqueId }).strict(),
@@ -79,6 +84,8 @@ const runReceiptSchema = z
   .object({
     ...base,
     kind: z.literal("run"),
+    /** The access read side the operator stated with `--access-read-side`. */
+    accessReadSide: z.enum(["cb", "rails"]),
     organizationId: opaqueId.nullable(),
     railsSourceId: opaqueId.nullable(),
     before: machineSide.nullable(),
@@ -134,14 +141,32 @@ const renewalConfirmedSchema = z
   })
   .strict();
 
+/**
+ * The desk cleared one customer's stop: the stopped run's batch and outcome, who
+ * cleared it and when. The runner then lets that customer run once more.
+ */
+const deskClearedSchema = z
+  .object({
+    format: z.literal(HANDOVER_RECEIPT_FORMAT),
+    kind: z.literal("desk-cleared"),
+    customerId,
+    clearedBatchId: opaqueId,
+    clearedOutcome: z.enum(DESK_STOP_KINDS),
+    clearedBy: deskName,
+    writtenAt: epoch,
+  })
+  .strict();
+
 const receiptSchema = z.discriminatedUnion("kind", [
   runReceiptSchema,
   handedBackPlannedSchema,
   renewalConfirmedSchema,
+  deskClearedSchema,
 ]);
 export type RunReceipt = z.infer<typeof runReceiptSchema>;
 export type HandedBackPlannedReceipt = z.infer<typeof handedBackPlannedSchema>;
 export type RenewalConfirmedReceipt = z.infer<typeof renewalConfirmedSchema>;
+export type DeskClearedReceipt = z.infer<typeof deskClearedSchema>;
 export type HandoverReceipt = z.infer<typeof receiptSchema>;
 
 export function parseReceipt(text: string): HandoverReceipt {
@@ -191,6 +216,7 @@ export function buildRunReceipt(input: RunReceiptInput): RunReceipt {
     subscriptionId: input.subscriptionId,
     batchId: input.batchId,
     writtenAt: input.writtenAt,
+    accessReadSide: input.accessReadSide,
     organizationId: input.organizationId,
     railsSourceId: input.railsSourceId,
     before: input.before && { state: input.before.state, generation: input.before.generation },
@@ -213,6 +239,35 @@ export function buildRunReceipt(input: RunReceiptInput): RunReceipt {
     finishedAt: input.finishedAt,
     outcome: outcomeOnly(input.outcome),
   });
+}
+
+/** Build a desk-cleared receipt; throws when a field isn't an id, a code or a time. */
+export function buildDeskClearedReceipt(
+  input: Omit<DeskClearedReceipt, "format" | "kind">,
+): DeskClearedReceipt {
+  return deskClearedSchema.parse({
+    format: HANDOVER_RECEIPT_FORMAT,
+    kind: "desk-cleared",
+    customerId: input.customerId,
+    clearedBatchId: input.clearedBatchId,
+    clearedOutcome: input.clearedOutcome,
+    clearedBy: input.clearedBy,
+    writtenAt: input.writtenAt,
+  });
+}
+
+/** Has the desk cleared this customer's stopped run in batch `batchId`? */
+export function clearedByDesk(
+  receipts: readonly HandoverReceipt[],
+  customer: string,
+  batchId: string,
+): boolean {
+  return receipts.some(
+    (receipt) =>
+      receipt.kind === "desk-cleared" &&
+      receipt.customerId === customer &&
+      receipt.clearedBatchId === batchId,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -312,13 +367,14 @@ async function writeDurably(file: string, text: string) {
 /** Write a receipt (and its desk case, if any) to `--out` and append the run log. */
 export async function recordReceipt(out: string, receipt: HandoverReceipt) {
   await mkdir(out, { recursive: true, mode: 0o700 });
-  const name = `receipt-${receipt.kind}-${fileSafe(receipt.customerId)}-${fileSafe(receipt.batchId)}`;
+  const batch = receipt.kind === "desk-cleared" ? receipt.clearedBatchId : receipt.batchId;
+  const name = `receipt-${receipt.kind}-${fileSafe(receipt.customerId)}-${fileSafe(batch)}`;
   const text = JSON.stringify(receipt);
   await writeDurably(path.join(out, `${name}.json`), `${text}\n`);
   const deskCase = receipt.kind === "run" ? deskCaseFor(receipt) : null;
   if (deskCase)
     await writeDurably(
-      path.join(out, `desk-case-${fileSafe(receipt.customerId)}-${fileSafe(receipt.batchId)}.json`),
+      path.join(out, `desk-case-${fileSafe(receipt.customerId)}-${fileSafe(batch)}.json`),
       `${JSON.stringify(deskCase)}\n`,
     );
   await appendFile(path.join(out, RUN_LOG), `${text}\n`, { mode: 0o600 });

@@ -127,6 +127,13 @@ export type RunnerPorts<A> = {
   readonly alert: (code: string, detail: Record<string, string | number>) => void;
 };
 
+/** Outcomes the desk must clear before this customer gets a new batch. */
+export const DESK_STOP_KINDS = ["needs-operator", "readback-mismatch", "handed-back"] as const;
+export type DeskStop = Extract<RunOutcome, { kind: (typeof DESK_STOP_KINDS)[number] }>;
+export function isDeskStop(outcome: RunOutcome): outcome is DeskStop {
+  return DESK_STOP_KINDS.some((kind) => kind === outcome.kind);
+}
+
 // ---------------------------------------------------------------------------
 // The record
 
@@ -413,12 +420,6 @@ const readBackFailed = (): readonly string[] => ["readback-failed"];
 const seedUnreadable = (): null => null;
 const isWrite = (effect: OwnershipEffect): effect is WriteEffect => effect.type === "write_marker";
 const isRead = (effect: OwnershipEffect) => effect.type === "read_live_marker";
-/** Outcomes the desk must clear before this customer gets a new batch. */
-const DESK_STOPS: ReadonlySet<RunOutcome["kind"]> = new Set<RunOutcome["kind"]>([
-  "needs-operator",
-  "readback-mismatch",
-  "handed-back",
-]);
 
 type Ctx<A> = {
   readonly ports: RunnerPorts<A>;
@@ -1263,11 +1264,7 @@ export async function runHandover<A>(
       ports.alert("handover-unfinished-run", { customerId, batchId: saved.batchId });
       return { kind: "needs-operator", reason: "unfinished-run", reasons: [saved.batchId] };
     }
-    if (
-      saved.outcome !== null &&
-      DESK_STOPS.has(saved.outcome.kind) &&
-      input.deskCleared !== true
-    ) {
+    if (saved.outcome !== null && isDeskStop(saved.outcome) && input.deskCleared !== true) {
       ports.alert("handover-desk-hold", {
         customerId,
         batchId: saved.batchId,
