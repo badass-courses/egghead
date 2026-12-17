@@ -94,7 +94,12 @@ export type PreviewResult =
   | { readonly status: "held"; readonly holds: readonly string[] }
   | { readonly status: "already-adopted" | "not-mapped" };
 export type AdoptOutcome =
-  | { readonly status: "adopted" | "already-adopted"; readonly subscriptionId: string }
+  | {
+      readonly status: "adopted" | "already-adopted";
+      readonly subscriptionId: string;
+      /** The store's own stamp from the adopting transaction, epoch seconds (r4 B1). */
+      readonly adoptedAt: number;
+    }
   | { readonly status: "held"; readonly holds: readonly string[] }
   | { readonly status: "not-owner" | "not-mapped" };
 
@@ -140,8 +145,10 @@ export type RunnerPorts<A> = {
   readonly release: (
     readOwnership: () => Promise<{ owner: "rails" | "cb"; stripeCustomerId: string }>,
   ) => Promise<ReleaseOutcome>;
-  /** The separate read-back after a release: each fact a planned handback must prove. */
-  readonly readBackRelease: () => Promise<ReleaseFacts>;
+  /** What a release must restore, read before it; null unless the row is adopted (r4 B2). */
+  readonly restorationSet: () => Promise<RestorationSet | null>;
+  /** The separate read-back after a release, against the set read before it. */
+  readonly readBackRelease: (expected: RestorationSet | null) => Promise<ReleaseFacts>;
   /** The customer's record, across runs. */
   readonly load: () => Promise<RunRecord | null>;
   /** Durable before it resolves (fsync). Runs before every effect. */
@@ -154,6 +161,12 @@ export type ReleaseOutcome =
   | { readonly status: "released" | "already-released" }
   | { readonly status: "held"; readonly holds: readonly string[] }
   | { readonly status: "not-adopted" | "not-owner" };
+/** A release's restoration set: ids only, so it is value-free on the record (r4 B2). */
+export type RestorationSet = {
+  readonly grantIds: readonly string[];
+  readonly membershipIds: readonly string[];
+};
+
 /** What a release read-back shows; a planned handback proves nothing unless all are true. */
 export type ReleaseFacts = {
   readonly rowReleased: boolean;
@@ -322,6 +335,11 @@ export type RunRecord = {
   readonly outcome: RunOutcome | null;
   /** Every finished batch, oldest first, carried across batches. */
   readonly history: readonly RunHistoryEntry[];
+  /**
+   * This batch's restoration set, saved before its release (r4 B2): a resume or
+   * a rebuilt receipt reads the release back against it. Fresh per batch.
+   */
+  readonly restore?: RestorationSet | undefined;
 };
 
 const timelineSchema = z.array(
@@ -469,6 +487,13 @@ const runRecordSchema: z.ZodType<RunRecord> = z
     holds: reasons,
     handbackTries: z.number().int().nonnegative(),
     outcome: outcomeSchema.nullable(),
+    restore: z
+      .object({
+        grantIds: z.array(z.string().regex(/^[A-Za-z0-9_-]{1,191}$/)).max(1000),
+        membershipIds: z.array(z.string().regex(/^[A-Za-z0-9_-]{1,191}$/)).max(1000),
+      })
+      .strict()
+      .optional(),
     history: z.array(
       z
         .object({
@@ -1235,8 +1260,8 @@ async function adoptAtFlip<A>(ctx: Ctx<A>, run: RunRecord, resumed: boolean): Pr
     return needsOperator(ctx, adopting, "adoption-error");
   }
   if (adopted.status === "adopted" || adopted.status === "already-adopted") {
-    // The record keeps when adoption committed: the renewal judge reads it there (r3 B2).
-    const adoptedAt = ctx.ports.now();
+    // When adoption committed, as the store stamped it, even on a retry (r4 B1).
+    const { adoptedAt } = adopted;
     const mismatches = await ctx.ports.readBack().catch(readBackFailed);
     if (mismatches.length === 0)
       return finish(
@@ -1395,12 +1420,27 @@ async function releaseAtFlip<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
   const last = run.ownership.timeline.at(-1);
   if (last?.owner !== "rails") return needsOperator(ctx, run, "flip-time-unknown");
   const flipAt = last.since;
-  const releasing: RunRecord = { ...run, step: "releasing" };
-  await ctx.ports.save(releasing);
+  const waiting: RunRecord = { ...run, step: "releasing" };
+  await ctx.ports.save(waiting);
   // Releasing before flipAt would read CourseBuilder as the owner: `not-owner`.
-  if (!(await sleepPast(ctx, flipAt))) return needsOperator(ctx, releasing, "clock-before-flip");
+  if (!(await sleepPast(ctx, flipAt))) return needsOperator(ctx, waiting, "clock-before-flip");
   const early = await stripePast(ctx, flipAt);
-  if (early !== null) return needsOperator(ctx, releasing, early);
+  if (early !== null) return needsOperator(ctx, waiting, early);
+  // The set to restore, read and saved before the release (r4 B2). A resume keeps
+  // the one it saved; a row already released has none, and proves nothing.
+  let releasing = waiting;
+  if (waiting.restore === undefined) {
+    let restore: RestorationSet | null;
+    try {
+      restore = await ctx.ports.restorationSet();
+    } catch {
+      return needsOperator(ctx, waiting, "restoration-set-unreadable");
+    }
+    if (restore !== null) {
+      releasing = { ...waiting, restore };
+      await ctx.ports.save(releasing);
+    }
+  }
   let released: ReleaseOutcome;
   try {
     released = await ctx.ports.release(liveOwnership(ctx, run.customerId));
@@ -1419,7 +1459,7 @@ async function releaseAtFlip<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
   }
   let facts: ReleaseFacts;
   try {
-    facts = await ctx.ports.readBackRelease();
+    facts = await ctx.ports.readBackRelease(releasing.restore ?? null);
   } catch {
     return needsOperator(ctx, releasing, "release-readback-failed");
   }

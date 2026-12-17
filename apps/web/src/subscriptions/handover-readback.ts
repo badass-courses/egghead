@@ -242,6 +242,24 @@ export async function countMapRows(
   });
 }
 
+const userRow = z.tuple([
+  z.tuple([z.object({ user: z.string().min(1) }).passthrough()]),
+  z.unknown(),
+]);
+
+/**
+ * The account the read-backs connect as (`CURRENT_USER()`), read in the same
+ * read-only transaction they use: the runner pins it to the reader (item 16).
+ */
+export function readConnectionUser(
+  ports: Pick<ReadBackPorts, "db"> = defaultPorts(),
+): Promise<string> {
+  return readOnly(
+    ports.db,
+    async (db) => userRow.parse(await db.execute(sql`SELECT CURRENT_USER() AS user`))[0][0].user,
+  );
+}
+
 /** What a release must restore, read before it (chunk 3 r2 item 13). */
 export type RestorationSet = {
   readonly grantIds: readonly string[];

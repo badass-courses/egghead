@@ -10,6 +10,9 @@
 //   HANDOVER_RAILS_CA          its CA certificate path
 //   DATABASE_URL, EGGHEAD_RUNTIME and the membership writer's settings, as for
 //   the web app's handover writer.
+//   HANDOVER_READER_USER_SHA256  sha256 of the reader account's CURRENT_USER(),
+//                              leased with DATABASE_URL (item 16); the read-backs
+//                              refuse to run on any other account
 import { mkdir, readFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { sql } from "drizzle-orm";
@@ -22,6 +25,7 @@ import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import {
   countMapRows,
   readAdoptedPeriodEnd,
+  readConnectionUser,
   readBackHandover,
   readBackRelease,
   readRestorationSet,
@@ -80,6 +84,7 @@ async function main() {
   const railsCa = required("HANDOVER_RAILS_CA");
   const safety = assertDatabaseUrlForRuntime();
   const db = getEggheadDatabase();
+  const store = getHandoverStore();
   if (!args.listOnly) await mkdir(args.state, { recursive: true, mode: 0o700 });
   return runRunner(args, {
     now,
@@ -133,7 +138,7 @@ async function main() {
       now,
     },
     writeMarker: (effect) => stripe.writeMarker(effect),
-    store: getHandoverStore(),
+    store,
     readBack: (stripeSubscriptionId) => readBackHandover(stripeSubscriptionId),
     readBackRelease: (stripeSubscriptionId, expected) =>
       readBackRelease(stripeSubscriptionId, expected),
@@ -148,6 +153,13 @@ async function main() {
     lock: (customerId) => acquireRunLock(args.state, customerId),
     runnerLock: () => acquireRunnerLock(args.state),
     runRecords: () => listRunRecords(args.state),
+    // Lockjaw leases the pin with DATABASE_URL; a local Docker rehearsal has one account.
+    readerCheck:
+      safety.runtime === "local" ? "local" : { pin: process.env["HANDOVER_READER_USER_SHA256"] },
+    connectionUsers: async () => {
+      const [reader, writer] = await Promise.all([readConnectionUser(), store.currentUser()]);
+      return { reader, writer };
+    },
     alert: reportSubscriptionAlert,
     print: (line) => console.log(line),
   });

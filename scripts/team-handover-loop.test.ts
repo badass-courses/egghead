@@ -39,6 +39,7 @@ import {
   type RunnerPorts,
   type WriteEffect,
   type WriteResponse,
+  type RestorationSet,
 } from "./team-handover-loop";
 
 const T0 = 1_800_000_000;
@@ -130,6 +131,8 @@ function scenario(
     release?: (call: number) => ReleaseOutcome | "throws";
     /** The release read-back (default all true). */
     releaseFacts?: ReleaseFacts;
+    /** The restoration-set read throws. */
+    restoreFails?: boolean;
   } = {},
 ) {
   let clock = setup.start ?? T0;
@@ -147,6 +150,8 @@ function scenario(
   let reads = 0;
   let adopts = 0;
   let releases = 0;
+  let adoptedStamp: number | null = null;
+  const restoreSeen: (RestorationSet | null)[] = [];
   let late: WriteEffect | null = null;
   let earlyWoken = false;
   let sleepCrashed = false;
@@ -280,9 +285,12 @@ function scenario(
       const ownership = await readOwnership();
       if (ownership.owner !== "cb") return { status: "not-owner" };
       if (setup.adopt) return setup.adopt(members, call);
+      // The store stamps the adopting transaction once; a retry reads that stamp back.
+      adoptedStamp ??= clock;
       return {
         status: call === 0 ? "adopted" : "already-adopted",
         subscriptionId: "handover_sub_x",
+        adoptedAt: adoptedStamp,
       };
     },
     readBack: async () => {
@@ -298,8 +306,14 @@ function scenario(
       if (scripted === "throws") throw new Error("db down");
       return scripted ?? { status: call === 0 ? "released" : "already-released" };
     },
-    readBackRelease: async () => {
+    restorationSet: async () => {
+      log.push("restore");
+      if (setup.restoreFails === true) throw new Error("db down");
+      return releases > 0 ? null : RESTORE;
+    },
+    readBackRelease: async (expected) => {
       log.push("release-readback");
+      restoreSeen.push(expected);
       return (
         setup.releaseFacts ?? {
           rowReleased: true,
@@ -365,6 +379,7 @@ function scenario(
         deskCleared,
       }),
     releases: () => releases,
+    restoreSeen,
   };
 }
 
@@ -373,6 +388,7 @@ const handoverWrites = (s: ReturnType<typeof scenario>) =>
   s.writes.filter(({ effect }) => effect.timeline.at(-1)?.owner === "cb");
 const kind = (outcome: RunOutcome) =>
   outcome.kind === "needs-operator" ? `needs-operator:${outcome.reason}` : outcome.kind;
+const RESTORE: RestorationSet = { grantIds: ["eh_grant_a"], membershipIds: ["eh_orgmem_a"] };
 const ADOPTED = { kind: "adopted", subscriptionId: "handover_sub_x" } as const;
 const text = (value: unknown) => JSON.stringify(value);
 const heldAfterMarker = () => ({ status: "held", holds: ["roster_unmapped"] }) as const;
@@ -1766,4 +1782,52 @@ await test("S5 loop chunk 3 r2: Stripe's time stuck before the flip stops for th
   });
   assert.equal(kind(outcome), "needs-operator:stripe-time-before-flip");
   assert.equal(s.releases(), 0, "nothing released");
+});
+
+// ---------------------------------------------------------------------------
+// Chunk 3 r4
+
+await test("S5 loop r4 B1: a retry after the commit records the commit's adoptedAt, never its own time", async () => {
+  const s = scenario({
+    crashBefore: (run) => run.step === "done" && run.outcome?.kind === "adopted",
+  });
+  await assert.rejects(s.run(), /crash/);
+  const committedAt = T0 + 900;
+  // The runner comes back a day later; the store answers already-adopted with its stamp.
+  s.advance(DAY);
+  assert.deepEqual(await s.run(), ADOPTED);
+  assert.equal(s.adopts(), 2);
+  assert.equal(s.memory.at(-1)?.history.at(-1)?.adoptedAt, committedAt);
+  assert.ok(s.clock() > committedAt + DAY - 1, "not the retry's time");
+});
+
+await test("S5 loop r4 B2: the restoration set is saved on the record before the release, and read back against", async () => {
+  const s = scenario();
+  assert.deepEqual(await s.run(), ADOPTED);
+  assert.equal((await s.handBack()).kind, "released");
+  const logged = s.log.filter((line) => line === "restore" || line === "release");
+  assert.deepEqual(logged, ["restore", "release"], "read before the release");
+  // Saved before the release went out.
+  const beforeRelease = s.memory.find(
+    (run) => run.step === "releasing" && run.restore !== undefined,
+  );
+  assert.deepEqual(beforeRelease?.restore, RESTORE);
+  assert.deepEqual(s.restoreSeen, [RESTORE]);
+});
+
+await test("S5 loop r4 B2: a resume after the release reads back against the saved set; an unreadable set releases nothing", async () => {
+  const s = scenario({
+    crashBefore: (run) => run.step === "done" && run.outcome?.kind === "released",
+  });
+  assert.deepEqual(await s.run(), ADOPTED);
+  await assert.rejects(s.handBack(), /crash/);
+  // The row is released now: a fresh read finds no set, so only the saved one can prove it.
+  const outcome = await s.handBack();
+  assert.equal(outcome.kind, "released", JSON.stringify(outcome));
+  assert.deepEqual(s.restoreSeen, [RESTORE, RESTORE]);
+
+  const blind = scenario({ restoreFails: true });
+  assert.deepEqual(await blind.run(), ADOPTED);
+  assert.equal(kind(await blind.handBack()), "needs-operator:restoration-set-unreadable");
+  assert.equal(blind.releases(), 0, "nothing released");
 });

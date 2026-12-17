@@ -23,6 +23,7 @@
 // and `--state` may only repeat it. Every command but `--list` holds the runner's
 // lock for the whole run, and the canary gate refuses while any run is
 // unfinished or a finished run has no receipt (item 2).
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { z } from "zod";
@@ -64,6 +65,7 @@ import {
   RootCorruptError,
   type Gathered,
   type RunHistoryEntry,
+  type RestorationSet,
 } from "./team-handover-loop";
 import type { Preconditions } from "./team-handover-preconditions";
 import { cbOwnsSince, judgeRenewal, type RenewalJudgement } from "./team-handover-renewal";
@@ -259,8 +261,14 @@ export type StoreAdopt =
         readonly grantsClosed: number;
         readonly membershipsCleared: number;
       };
+      /** The store's stamp from the adopting transaction, ms (r4 B1). */
+      readonly adoptedAt: number;
     }
-  | { readonly status: "already-adopted"; readonly subscriptionId: string }
+  | {
+      readonly status: "already-adopted";
+      readonly subscriptionId: string;
+      readonly adoptedAt: number;
+    }
   | { readonly status: "held"; readonly holds: readonly string[] }
   | { readonly status: "not-owner" | "not-mapped" };
 
@@ -331,6 +339,14 @@ export type RunnerDeps = {
   readonly runnerLock: () => Promise<RunLock | null>;
   /** Every customer's run record, for the gate's liveness check. */
   readonly runRecords: () => Promise<readonly RunRecord[]>;
+  /**
+   * The reader check (item 16): the pinned sha256 of the reader account's
+   * CURRENT_USER(), from HANDOVER_READER_USER_SHA256, or "local" for a local
+   * Docker rehearsal, where one root account backs both pools.
+   */
+  readonly readerCheck: "local" | { readonly pin: string | undefined };
+  /** CURRENT_USER() of the read-back connection and of the handover writer. */
+  readonly connectionUsers: () => Promise<{ readonly reader: string; readonly writer: string }>;
   readonly alert: (code: string, detail: Record<string, string | number>) => void;
   readonly print: (line: string) => void;
 };
@@ -488,6 +504,8 @@ type Picked = {
   readonly holds: readonly string[];
   readonly candidate: Candidate;
   readonly receipts: readonly HandoverReceipt[];
+  /** A resumed --next that carried on without re-judging the renewal (r3 B1). */
+  readonly renewalJudgedAtStart?: boolean;
 };
 
 type ReceiptIds = {
@@ -655,15 +673,7 @@ function batchAlreadyRun(deps: RunnerDeps, args: RunnerArgs, before: RunRecord |
 }
 
 /** What the loop saw on its way, for the receipt. */
-/** A release's restoration set: the ids the read-back expects back. */
-export type RestorationSet = {
-  readonly grantIds: readonly string[];
-  readonly membershipIds: readonly string[];
-};
-
 type Seen = {
-  /** The restoration set read before this run's release (item 13). */
-  restore: RestorationSet | null;
   /** The facts this run's last gather read: L1's preview checks the team's shape on them. */
   gathered: TeamFacts | null;
   organizationId: string | null;
@@ -671,7 +681,6 @@ type Seen = {
   readBack: { ok: boolean; mismatches: readonly string[] } | null;
 };
 const nothingSeen = (): Seen => ({
-  restore: null,
   gathered: null,
   organizationId: null,
   counts: null,
@@ -732,7 +741,14 @@ function portsFor(
       const result = await deps.store.adoptHandedOver({ ...storeInput(adoption), readOwnership });
       // What adoption wrote (item 18); a resume that finds it already adopted knows none.
       if (result.status === "adopted") seen.counts = { ...result.counts };
-      return result;
+      // The store's own stamp, in the loop's seconds (r4 B1).
+      return result.status === "adopted" || result.status === "already-adopted"
+        ? {
+            status: result.status,
+            subscriptionId: result.subscriptionId,
+            adoptedAt: Math.floor(result.adoptedAt / 1000),
+          }
+        : result;
     },
     readBack: async () => {
       const mismatches = await deps.readBack(candidate.stripeSubscriptionId);
@@ -746,8 +762,6 @@ function portsFor(
       const team = gathered.transition.subscriptions.find(
         (entry) => entry.subscriptionId === candidate.stripeSubscriptionId,
       );
-      // Read before the release, so the read-back checks against it (item 13).
-      seen.restore = await deps.restorationSet(candidate.stripeSubscriptionId);
       const result = await deps.store.releaseHandedOver({
         stripeSubscriptionId: candidate.stripeSubscriptionId,
         currentPeriodEnd: team?.paidThroughAt ?? null,
@@ -757,7 +771,9 @@ function portsFor(
         ? { status: "held", holds: [...result.holds] }
         : { status: result.status };
     },
-    readBackRelease: () => deps.readBackRelease(candidate.stripeSubscriptionId, seen.restore),
+    // The loop reads the set before the release and saves it on the record (r4 B2).
+    restorationSet: () => deps.restorationSet(candidate.stripeSubscriptionId),
+    readBackRelease: (expected) => deps.readBackRelease(candidate.stripeSubscriptionId, expected),
     load: runStore.load,
     save: runStore.save,
     alert: deps.alert,
@@ -817,6 +833,7 @@ async function moveLocked(deps: RunnerDeps, args: RunnerArgs, ask: CanaryAsk, pi
       adoptedAt: savedAdoptedAt(after, args.batchId, outcome.kind),
       finishedAt,
       outcome,
+      renewalJudgedAtStart: picked.renewalJudgedAtStart ?? false,
     }),
   );
   deps.print(
@@ -1166,7 +1183,8 @@ type FreshReadBack =
 /**
  * Read the batch's effect back now. An adoption reads the team back (it must
  * pass for `adopted`) and takes adoptedAt from its entry; a handback reads the
- * live marker back at Rails, and a release its row released. Anything else
+ * live marker back at Rails, and a release reads its row, grants and member
+ * flags back against the set it saved before releasing (r4 B2). Anything else
  * reads the live marker, so the rebuilt receipt is never written blind.
  */
 async function freshReadBack(
@@ -1200,8 +1218,12 @@ async function freshReadBack(
   )
     return { blocked: ["rebuild-marker-not-rails"] };
   if (outcome.kind === "released" || outcome.kind === "release-mismatch") {
-    const facts = await deps.readBackRelease(run.subscriptionId, null);
+    // Against the set this batch saved before its release, as the live read-back was (r4 B2).
+    if (run.restore === undefined) return { blocked: ["rebuild-restore-set-missing"] };
+    const facts = await deps.readBackRelease(run.subscriptionId, run.restore);
     if (!facts.rowReleased) return { blocked: ["rebuild-row-not-released"] };
+    if (outcome.kind === "released" && !(facts.importedGrantsReopened && facts.memberFlagsRestored))
+      return { blocked: ["rebuild-readback-mismatch"] };
   }
   return { readBack: null, adoptedAt: null };
 }
@@ -1552,8 +1574,9 @@ async function settleOwnBatch(
   deps.print(`resume customer=${run.customerId} batch=${run.batchId} step=${run.step}`);
   // A resumed --next re-judges canary 1's renewal like a fresh one (r3 B1), until
   // its marker may have gone out: then the move is underway and carries on.
+  const judgedAtStart = ask.kind === "next" && markerMayBeOut(run);
   if (ask.kind === "next") {
-    if (markerMayBeOut(run))
+    if (judgedAtStart)
       deps.print(`resume renewal judged at start customer=${run.customerId} batch=${run.batchId}`);
     else {
       const live = await liveRenewal(deps, receipts);
@@ -1573,6 +1596,7 @@ async function settleOwnBatch(
     holds: facts?.holds ?? [],
     candidate,
     receipts,
+    renewalJudgedAtStart: judgedAtStart,
   });
 }
 
@@ -1661,8 +1685,41 @@ export async function runRunner(args: RunnerArgs, deps: RunnerDeps): Promise<num
   }
 }
 
+const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
+
+/**
+ * The read-backs run on the reader account, and the writer is another one
+ * (item 16, Piston): the read connection's CURRENT_USER() hashes to the pin
+ * Lockjaw leases, and the writer's doesn't. Codes only; no hash is printed.
+ */
+export function readerProblems(
+  pin: string | undefined,
+  users: { readonly reader: string; readonly writer: string } | null,
+): readonly string[] {
+  if (pin === undefined || !/^[0-9a-f]{64}$/.test(pin)) return ["reader-pin-missing"];
+  if (users === null) return ["connection-user-unreadable"];
+  const reader = sha256(users.reader);
+  const writer = sha256(users.writer);
+  return [
+    ...(reader === pin ? [] : ["read-connection-not-reader"]),
+    ...(writer === reader || writer === pin ? ["writer-connection-is-reader"] : []),
+  ];
+}
+
+async function readerChecked(deps: RunnerDeps) {
+  if (deps.readerCheck === "local") {
+    deps.print("reader check skipped runtime=local");
+    return [];
+  }
+  const users = await deps.connectionUsers().catch(() => null);
+  return readerProblems(deps.readerCheck.pin, users);
+}
+
 /** A corrupt state folder refuses, named, instead of crashing (chunk 3 r2 item 4). */
 async function runChecked(args: RunnerArgs, deps: RunnerDeps) {
+  // Before anything is read: every read-back must be the reader's (item 16).
+  const reader = await readerChecked(deps);
+  if (reader.length > 0) return refuse(deps, reader);
   try {
     return await runLocked(args, deps);
   } catch (error) {

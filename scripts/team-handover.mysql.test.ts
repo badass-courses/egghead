@@ -61,6 +61,7 @@ const {
   readAdoptedPeriodEnd,
   readBackHandover,
   readBackRelease,
+  readConnectionUser,
   readRestorationSet,
 } = await import("../apps/web/src/subscriptions/handover-readback");
 const { getEggheadDatabase } = await import("../apps/web/src/db/adapter");
@@ -387,6 +388,7 @@ await test("adoption switches access in one step, changes nobody's access, and a
   assert.deepEqual(adopted, {
     status: "adopted",
     subscriptionId: handoverRowIds(team.stripeSubscriptionId, team.customerId).subscription,
+    adoptedAt: NOW,
     // What it wrote (item 18): a grant and a cleared flag per member, every imported grant closed.
     counts: { grantsWritten: 3, grantsClosed: imported, membershipsCleared: 3 },
   });
@@ -1613,13 +1615,14 @@ await test("S5 runner: the read-backs run in a transaction the server keeps read
     assert.equal(await readAdoptedPeriodEnd(team.stripeSubscriptionId), PERIOD_END);
     assert.ok(await readRestorationSet(team.stripeSubscriptionId));
     assert.equal(await countMapRows([team.stripeSubscriptionId]), 1);
+    assert.ok((await readConnectionUser()).length > 0);
   } finally {
     db.transaction = original;
   }
   assert.deepEqual(
     refusals,
-    [READ_ONLY_REFUSAL, READ_ONLY_REFUSAL, READ_ONLY_REFUSAL, READ_ONLY_REFUSAL, READ_ONLY_REFUSAL],
-    "the server refused the write in all five, as read-only",
+    Array.from({ length: 6 }, () => READ_ONLY_REFUSAL),
+    "the server refused the write in all six, as read-only",
   );
 });
 
@@ -1859,8 +1862,8 @@ function loopOnStore(team: Team, holdersByRead: (read: number) => number) {
       if (result.status === "would-adopt") return { status: "would-adopt" };
       return { status: result.status };
     },
-    adopt: ({ holders }, readOwnership) =>
-      handover.adoptHandedOver({
+    adopt: async ({ holders }, readOwnership) => {
+      const result = await handover.adoptHandedOver({
         stripeSubscriptionId: team.stripeSubscriptionId,
         productId: PRODUCT,
         railsHolders: holders,
@@ -1868,10 +1871,17 @@ function loopOnStore(team: Team, holdersByRead: (read: number) => number) {
         scheduleActive: false,
         snapshot: snapshot(team),
         readOwnership,
-      }),
+      });
+      return result.status === "adopted" || result.status === "already-adopted"
+        ? {
+            status: result.status,
+            subscriptionId: result.subscriptionId,
+            adoptedAt: Math.floor(result.adoptedAt / 1000),
+          }
+        : result;
+    },
     readBack: () => readBackHandover(team.stripeSubscriptionId),
     release: async (readOwnership) => {
-      restore = await readRestorationSet(team.stripeSubscriptionId);
       const result = await handover.releaseHandedOver({
         stripeSubscriptionId: team.stripeSubscriptionId,
         currentPeriodEnd: FRESH_PERIOD_END,
@@ -1881,7 +1891,11 @@ function loopOnStore(team: Team, holdersByRead: (read: number) => number) {
         ? { status: "held", holds: result.holds }
         : { status: result.status };
     },
-    readBackRelease: () => readBackRelease(team.stripeSubscriptionId, restore),
+    restorationSet: async () => {
+      restore = await readRestorationSet(team.stripeSubscriptionId);
+      return restore;
+    },
+    readBackRelease: (expected) => readBackRelease(team.stripeSubscriptionId, expected),
     load: async () => saved,
     save: async (run) => {
       saved = run;
@@ -1970,6 +1984,36 @@ await test("S5 loop chunk 4: a planned handback of an adopted team releases it a
   assert.deepEqual(outcome.facts, await readBackRelease(team.stripeSubscriptionId, s.restored()));
   assert.ok(changed(before, await dump()).length > 0, "the handover row stays, released");
   assert.deepEqual(s.alerts, []);
+});
+
+await test("S5 runner r4 B1: adoption returns its commit's stamp, and a later retry the same stamp", async () => {
+  const team = await importedTeam({ members: ["owner", "a"] });
+  let now = NOW;
+  const timed = createHandoverStore(getHandoverDatabase(), () => now);
+  const input = {
+    stripeSubscriptionId: team.stripeSubscriptionId,
+    productId: PRODUCT,
+    railsHolders: team.members.length,
+    billingInFlight: false,
+    scheduleActive: false,
+    snapshot: snapshot(team),
+    readOwnership: async () => ({ owner: "cb" as const, stripeCustomerId: team.customerId }),
+  };
+  const first = await timed.adoptHandedOver(input);
+  assert.ok(first.status === "adopted");
+  assert.equal(first.adoptedAt, NOW);
+  now = NOW + 24 * 60 * 60 * 1000;
+  const retry = await timed.adoptHandedOver(input);
+  assert.ok(retry.status === "already-adopted");
+  assert.equal(retry.adoptedAt, NOW, "the commit's time, not the retry's");
+});
+
+await test("S5 runner item 16: both pools say which account they connect as", async () => {
+  const { recorder, seen } = recordingHandoverStore();
+  const writer = await recorder.currentUser();
+  assert.ok(writer.length > 0);
+  assert.deepEqual(seen, ["SELECT CURRENT_USER() AS user"], "on the writer's allowlist, alone");
+  assert.ok((await readConnectionUser()).length > 0);
 });
 
 await pool.end();

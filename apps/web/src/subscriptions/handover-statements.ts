@@ -47,6 +47,8 @@ export const HANDOVER_STATEMENTS: readonly string[] = [
   "select `id` from `egghead_Entitlement` where (`egghead_Entitlement`.`organizationId` = ? and `egghead_Entitlement`.`deletedAt` is null) order by `egghead_Entitlement`.`id` limit ?",
   "select `id`, `userId` from `egghead_MerchantCustomer` where `egghead_MerchantCustomer`.`identifier` = ? limit ?",
   "select `id`, `userId`, `organizationId`, `entitlementType`, `sourceType`, `sourceId` from `egghead_Entitlement` where `egghead_Entitlement`.`id` in (?) order by `egghead_Entitlement`.`id`",
+  // The runner's reader check (S5 runner): which account this writer is, never a write.
+  "SELECT CURRENT_USER() AS user",
 ];
 const handoverStatements = new Set(HANDOVER_STATEMENTS);
 

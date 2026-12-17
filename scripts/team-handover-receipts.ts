@@ -153,6 +153,12 @@ const runReceiptSchema = z
     adoptedAt: epoch.nullable(),
     finishedAt: epoch,
     outcome: outcomeSchema,
+    /**
+     * A resumed --next carried on without re-judging canary 1's renewal, because
+     * its marker may already have gone out: the renewal was judged at the
+     * batch's start only (r3 B1, Piston).
+     */
+    renewalJudgedAtStart: z.boolean(),
   })
   .strict();
 
@@ -274,8 +280,13 @@ function outcomeOnly(outcome: RunOutcome): RunReceipt["outcome"] {
   }
 }
 
-export type RunReceiptInput = Omit<RunReceipt, "format" | "kind" | "outcome"> & {
+export type RunReceiptInput = Omit<
+  RunReceipt,
+  "format" | "kind" | "outcome" | "renewalJudgedAtStart"
+> & {
   readonly outcome: RunOutcome;
+  /** Default false: judged afresh, or not a --next batch. */
+  readonly renewalJudgedAtStart?: boolean;
 };
 
 /** Build a run receipt; throws when a field isn't an id, a code, a count or a time. */
@@ -310,6 +321,7 @@ export function buildRunReceipt(input: RunReceiptInput): RunReceipt {
     adoptedAt: input.adoptedAt,
     finishedAt: input.finishedAt,
     outcome: outcomeOnly(input.outcome),
+    renewalJudgedAtStart: input.renewalJudgedAtStart ?? false,
   });
 }
 

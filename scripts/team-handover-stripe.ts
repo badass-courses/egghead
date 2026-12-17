@@ -36,6 +36,12 @@ const ORIGIN = "https://api.stripe.com";
 export const RUNNER_STRIPE_VERSION = "2024-06-20";
 /** Lists longer than this many pages are incomplete facts: a hold, never a guess. */
 export const MAX_LIST_PAGES = 5;
+/**
+ * The account-wide events read's bound (chunk 3 r1 item 15): 10 pages of 100.
+ * Lockjaw measured a median 48 events an hour, p95 78 and a 7-day max of 234,
+ * so this is about 4x the peak hour. Past it, `list-too-long`: fail closed.
+ */
+export const MAX_EVENT_PAGES = 10;
 const PAGE_SIZE = 100;
 const MARKER_KEYS: ReadonlySet<string> = new Set([
   OWNER_METADATA_KEY,
@@ -87,6 +93,8 @@ const customerSchema = z
   })
   .passthrough();
 const eventSchema = z.object({
+  /** The shared read dedupes by id (item 15). */
+  id: z.string().regex(/^evt_[A-Za-z0-9_]+$/),
   created: z.number().int(),
   data: z.object({
     object: z
@@ -191,10 +199,11 @@ export function createRunnerStripe(
     return { json: (await response.json()) as unknown, at };
   }
 
-  /** Every page of a list, or a throw when it runs past MAX_LIST_PAGES. */
+  /** Every page of a list, or a throw when it runs past `maxPages`. */
   async function all(
     pathname: string,
     query: Record<string, string>,
+    maxPages = MAX_LIST_PAGES,
     after: string | null = null,
     pages = 0,
   ): Promise<unknown[]> {
@@ -202,9 +211,40 @@ export function createRunnerStripe(
     if (after) params.set("starting_after", after);
     const page = pageSchema.parse((await get(pathname, params)).json);
     if (!page.has_more) return page.data;
-    if (pages + 1 >= MAX_LIST_PAGES) throw new RunnerStripeReadError("list-too-long");
+    if (pages + 1 >= maxPages) throw new RunnerStripeReadError("list-too-long");
     const last = idSchema.parse(page.data.at(-1));
-    return [...page.data, ...(await all(pathname, query, last.id, pages + 1))];
+    return [...page.data, ...(await all(pathname, query, maxPages, last.id, pages + 1))];
+  }
+
+  type SeenEvent = {
+    readonly id: string;
+    readonly created: number;
+    readonly object: z.infer<typeof eventSchema>["data"]["object"];
+  };
+  /**
+   * The run's one events read (item 15), shared by every customer: the window
+   * is read once, then only what is newer is read again. Events never change
+   * once created, so a cached one stands. Each read is bounded on its own.
+   */
+  let eventCache: { readonly from: number; readonly seen: readonly SeenEvent[] } | null = null;
+  async function readEvents(since: number): Promise<readonly SeenEvent[]> {
+    const parse = (raw: unknown): SeenEvent => {
+      const event = eventSchema.safeParse(raw);
+      if (!event.success) throw new RunnerStripeReadError("event-shape");
+      return { id: event.data.id, created: event.data.created, object: event.data.data.object };
+    };
+    if (eventCache === null || since < eventCache.from) {
+      const read = await all("/v1/events", { "created[gte]": String(since) }, MAX_EVENT_PAGES);
+      eventCache = { from: since, seen: read.map(parse) };
+    } else {
+      // From the newest second already seen, so one created in that same second still counts.
+      const newest = Math.max(eventCache.from, ...eventCache.seen.map((event) => event.created));
+      const read = await all("/v1/events", { "created[gte]": String(newest) }, MAX_EVENT_PAGES);
+      const known = new Set(eventCache.seen.map((event) => event.id));
+      const fresh = read.map(parse).filter((event) => !known.has(event.id));
+      eventCache = { from: eventCache.from, seen: [...fresh, ...eventCache.seen] };
+    }
+    return eventCache.seen.filter((event) => event.created >= since);
   }
 
   /** Charge and payment-intent customers, read once per run: they never change. */
@@ -265,11 +305,7 @@ export function createRunnerStripe(
      * resolve throws: unreadable, never quiet.
      */
     async lastEventAt(customerId: string, since: number): Promise<number | null> {
-      const events = (await all("/v1/events", { "created[gte]": String(since) })).map((raw) => {
-        const event = eventSchema.safeParse(raw);
-        if (!event.success) throw new RunnerStripeReadError("event-shape");
-        return { created: event.data.created, object: event.data.data.object };
-      });
+      const events = await readEvents(since);
       const linkFor = (object: (typeof events)[number]["object"]) =>
         customerOf(object) === null && object.id !== customerId ? linkOf(object) : null;
       const links = new Set(events.flatMap(({ object }) => linkFor(object) ?? []));

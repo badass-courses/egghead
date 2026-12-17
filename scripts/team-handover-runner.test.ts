@@ -3,6 +3,7 @@
 // case, and the value-free pass over everything it printed, alerted and wrote
 // (s5-runner-scoping.svx §2–§5).
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, rmdir, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -33,6 +34,7 @@ import {
 import {
   EXIT,
   parseRunnerArgs,
+  readerProblems,
   runRunner,
   type RunnerArgs,
   type RunnerDeps,
@@ -88,6 +90,9 @@ const BETA: Person = {
   ownerHolders: 1,
 };
 
+const READER_USER = "reader@%";
+const READER_PIN = createHash("sha256").update(READER_USER).digest("hex");
+
 /** A world of customers, a virtual clock, and every line the run emits. */
 async function world(
   setup: {
@@ -109,6 +114,9 @@ async function world(
     releaseFacts?: ReleaseFacts;
     /** Map rows for a customer's subscriptions, by count call (default: one per person named). */
     mapRows?: (call: number, ids: readonly string[], clock: number) => number | "throws";
+    /** The reader check (default: a pinned reader, and another writer). */
+    readerCheck?: RunnerDeps["readerCheck"];
+    users?: { readonly reader: string; readonly writer: string } | "throws";
     /** The adoption read-back's mismatches, by call (default none). */
     readBackAt?: (call: number) => readonly string[];
     /** Rewrite every live marker read (a read with no Stripe time, say). */
@@ -133,8 +141,11 @@ async function world(
     return person;
   };
   const adopted = new Set<string>();
+  /** The store's adoption stamps, ms, by customer. */
+  const stamps = new Map<string, number>();
   let mapRowCalls = 0;
   let readBacks = 0;
+  let readerReads = 0;
   const releaseExpected: {
     stripeSubscriptionId: string;
     expected: { grantIds: readonly string[]; membershipIds: readonly string[] } | null;
@@ -295,11 +306,17 @@ async function world(
         if (ownership.owner !== "cb") return { status: "not-owner" };
         const scripted = setup.adopt?.(person);
         if (scripted) return scripted;
+        // A retry finds the adoption committed: the store's stamp, never the retry's time.
+        const stamp = stamps.get(person.customerId);
+        if (adopted.has(person.customerId) && stamp !== undefined)
+          return { status: "already-adopted", subscriptionId: "handover_sub_x", adoptedAt: stamp };
         adopted.add(person.customerId);
+        stamps.set(person.customerId, clock * 1000);
         // Unlike the preview's prediction, so a receipt shows which it recorded.
         return {
           status: "adopted",
           subscriptionId: "handover_sub_x",
+          adoptedAt: clock * 1000,
           counts: {
             grantsWritten: person.holders + 1,
             grantsClosed: person.holders,
@@ -359,6 +376,13 @@ async function world(
     lock: (customerId) => acquireRunLock(out, customerId),
     runnerLock: () => acquireRunnerLock(out),
     runRecords: () => listRunRecords(out),
+    readerCheck: setup.readerCheck ?? { pin: READER_PIN },
+    connectionUsers: async () => {
+      readerReads += 1;
+      const users = setup.users ?? { reader: READER_USER, writer: "writer@%" };
+      if (users === "throws") throw new Error("db down");
+      return users;
+    },
     alert: (code, detail) => {
       alerts.push(`alert=${code} ${JSON.stringify(detail)}`);
     },
@@ -395,6 +419,7 @@ async function world(
     files,
     renewal,
     releaseExpected,
+    readerReads: () => readerReads,
     clock: () => clock,
   };
 }
@@ -2086,6 +2111,12 @@ await test("run: a resumed --next re-judges canary 1's renewal before any send, 
   w.renewal.rowPeriodEnd = T0 + 44 * DAY;
   assert.equal(await runRunner(next, w.deps), EXIT.moved, w.printed.join("\n"));
   assert.ok(betaSent());
+  // Judged again on the resume, so not only at the start.
+  const receipt = (await loadReceipts(w.out)).find(
+    (entry) => entry.kind === "run" && entry.batchId === "batch-6",
+  );
+  assert.ok(receipt?.kind === "run");
+  assert.equal(receipt.renewalJudgedAtStart, false);
 });
 
 await test("run: a resumed --next whose marker went out carries on, noting the renewal was judged at its start (r3 B1)", async () => {
@@ -2101,6 +2132,12 @@ await test("run: a resumed --next whose marker went out carries on, noting the r
     w.printed.includes("resume renewal judged at start customer=cus_beta batch=batch-6"),
     w.printed.join("\n"),
   );
+  // And the receipt says so (Piston, r3).
+  const receipt = (await loadReceipts(w.out)).find(
+    (entry) => entry.kind === "run" && entry.batchId === "batch-6",
+  );
+  assert.ok(receipt?.kind === "run");
+  assert.equal(receipt.renewalJudgedAtStart, true);
 });
 
 await test("run: already confirmed still reads the live marker: Rails owning it now refuses (r3 B3)", async () => {
@@ -2213,4 +2250,152 @@ await test("run: a run's desk case and its fallback's are both on file; one on f
   );
   assert.ok(held.alerts.some((line) => line.startsWith("alert=handover-desk-case-on-file")));
   assert.ok(!held.printed.some((line) => line.startsWith("desk case customer=")));
+});
+
+// ---------------------------------------------------------------------------
+// Item 16: the read-backs run on the reader account
+
+await test("run: the read connection must be the pinned reader, and the writer another account (item 16)", async () => {
+  const refusedWith = async (
+    setup: Parameters<typeof world>[0],
+    reason: string,
+    ask: RunnerArgs["ask"] = { kind: "canary", index: 0 },
+  ) => {
+    const w = await world({ people: [ALPHA], ...setup });
+    assert.equal(await runRunner(w.args({ ask }), w.deps), EXIT.refused, reason);
+    assert.equal(w.alerts.at(-1), `alert=handover-runner-refused {"reasons":"${reason}"}`);
+    assert.ok(!w.log.includes("preconditions"), "refused before anything else");
+    assert.deepEqual(w.writes, []);
+    // Neither hash nor account is ever printed or alerted.
+    for (const line of [...w.printed, ...w.alerts]) {
+      assert.ok(!line.includes(READER_PIN) && !line.includes("@"), line);
+      assert.ok(!/[0-9a-f]{64}/.test(line), line);
+    }
+  };
+  await refusedWith({ readerCheck: { pin: undefined } }, "reader-pin-missing");
+  await refusedWith({ readerCheck: { pin: "not-a-hash" } }, "reader-pin-missing");
+  await refusedWith({ readerCheck: { pin: READER_PIN.toUpperCase() } }, "reader-pin-missing");
+  await refusedWith({ users: "throws" }, "connection-user-unreadable");
+  await refusedWith(
+    { users: { reader: "other@%", writer: "writer@%" } },
+    "read-connection-not-reader",
+  );
+  await refusedWith(
+    { users: { reader: READER_USER, writer: READER_USER } },
+    "writer-connection-is-reader",
+  );
+  // Every ask is checked, the desk's and --list included.
+  await refusedWith(
+    { users: { reader: "other@%", writer: "writer@%" } },
+    "read-connection-not-reader",
+    {
+      kind: "desk-clear",
+      customerId: "cus_alpha",
+      clearedBy: "egghead-desk",
+    },
+  );
+  const listed = await world({ people: [ALPHA], readerCheck: { pin: undefined } });
+  assert.equal(await runRunner(listed.args({ listOnly: true }), listed.deps), EXIT.refused);
+  // The pinned reader with another writer runs.
+  const ok = await world({ people: [ALPHA] });
+  assert.equal(await runRunner(ok.args(), ok.deps), EXIT.moved);
+  assert.equal(ok.readerReads(), 1, "read once, first");
+  assert.equal(ok.log[0], "preconditions");
+  // A local Docker rehearsal skips it, and says so.
+  const local = await world({ people: [ALPHA], readerCheck: "local", users: "throws" });
+  assert.equal(await runRunner(local.args(), local.deps), EXIT.moved);
+  assert.ok(local.printed.includes("reader check skipped runtime=local"));
+});
+
+await test("reader check: codes only, by rule (item 16)", () => {
+  const users = { reader: READER_USER, writer: "writer@%" };
+  assert.deepEqual(readerProblems(READER_PIN, users), []);
+  assert.deepEqual(readerProblems(undefined, users), ["reader-pin-missing"]);
+  assert.deepEqual(readerProblems(READER_PIN, null), ["connection-user-unreadable"]);
+  assert.deepEqual(readerProblems(READER_PIN, { reader: "x", writer: READER_USER }), [
+    "read-connection-not-reader",
+    "writer-connection-is-reader",
+  ]);
+});
+
+await test("run: a release whose receipt failed is rebuilt only when grants and flags read back against its saved set (r4 B2)", async () => {
+  const w = await world({ people: [ALPHA] });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  // The planned receipt's name is taken by the time the release reads back: the fallback.
+  const blocked: RunnerDeps = {
+    ...w.deps,
+    readBackRelease: async (subscriptionId, expected) => {
+      await mkdir(path.join(w.out, "receipt-handed-back-planned-cus__alpha-batch-2.json"), {
+        recursive: true,
+      });
+      return w.deps.readBackRelease(subscriptionId, expected);
+    },
+  };
+  assert.equal(
+    await runRunner(w.args({ ask: handback(), batchId: "batch-2" }), blocked),
+    EXIT.moved,
+  );
+  await rmdir(path.join(w.out, "receipt-handed-back-planned-cus__alpha-batch-2.json"));
+  const saved = await fileRunStore(w.out, "cus_alpha").load();
+  assert.deepEqual(saved?.restore, { grantIds: ["grant_sub_B"], membershipIds: [] });
+  const clear = w.args({
+    ask: { kind: "desk-clear", customerId: "cus_alpha", clearedBy: "secret-desk" },
+    batchId: "clear-1",
+  });
+  // One grant isn't reopened any more: nothing is rebuilt, and the batch stays blocked.
+  const reopenedNothing: RunnerDeps = {
+    ...w.deps,
+    readBackRelease: async (subscriptionId, expected) => {
+      await w.deps.readBackRelease(subscriptionId, expected);
+      return { rowReleased: true, importedGrantsReopened: false, memberFlagsRestored: true };
+    },
+  };
+  assert.equal(await runRunner(clear, reopenedNothing), EXIT.refused);
+  assert.equal(
+    w.alerts.at(-1),
+    'alert=handover-runner-refused {"reasons":"receipt-rebuild-blocked,rebuild-readback-mismatch"}',
+  );
+  assert.ok(
+    !(await readdir(w.out)).some((name) => name.startsWith("receipt-handed-back-planned-")),
+  );
+  // Against the set the batch saved, not one read now.
+  assert.deepEqual(w.releaseExpected.at(-1)?.expected, saved?.restore);
+  // All restored: rebuilt from the record, and the batch settles.
+  assert.equal(await runRunner(clear, w.deps), EXIT.moved, w.printed.join("\n"));
+  assert.ok(
+    w.printed.includes("receipt rebuilt customer=cus_alpha batch=batch-2 outcome=released"),
+  );
+  const planned = (await loadReceipts(w.out)).find((r) => r.kind === "handed-back-planned");
+  assert.ok(planned?.kind === "handed-back-planned");
+  assert.equal(planned.importedGrantsReopened, true);
+});
+
+await test("run: a release rebuild with no saved set stays blocked (r4 B2)", async () => {
+  const w = await world({ people: [ALPHA] });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  const blocked: RunnerDeps = {
+    ...w.deps,
+    readBackRelease: async (subscriptionId, expected) => {
+      await mkdir(path.join(w.out, "receipt-handed-back-planned-cus__alpha-batch-2.json"), {
+        recursive: true,
+      });
+      return w.deps.readBackRelease(subscriptionId, expected);
+    },
+  };
+  await runRunner(w.args({ ask: handback(), batchId: "batch-2" }), blocked);
+  await rmdir(path.join(w.out, "receipt-handed-back-planned-cus__alpha-batch-2.json"));
+  const store = fileRunStore(w.out, "cus_alpha");
+  const saved = await store.load();
+  assert.ok(saved);
+  const { restore: _dropped, ...without } = saved;
+  await store.save(without);
+  const clear = w.args({
+    ask: { kind: "desk-clear", customerId: "cus_alpha", clearedBy: "egghead-desk" },
+    batchId: "clear-1",
+  });
+  assert.equal(await runRunner(clear, w.deps), EXIT.refused);
+  assert.equal(
+    w.alerts.at(-1),
+    'alert=handover-runner-refused {"reasons":"receipt-rebuild-blocked,rebuild-restore-set-missing"}',
+  );
 });

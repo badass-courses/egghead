@@ -137,8 +137,15 @@ export type AdoptResult =
       readonly subscriptionId: string;
       /** What this adoption wrote (chunk 3 r1 item 18), not the preview's prediction. */
       readonly counts: AdoptionCounts;
+      /** The record's own stamp, written in the adopting transaction (ms; S5 runner r4 B1). */
+      readonly adoptedAt: number;
     }
-  | { readonly status: "already-adopted"; readonly subscriptionId: string }
+  | {
+      readonly status: "already-adopted";
+      readonly subscriptionId: string;
+      /** The stamp the adopting transaction wrote, never this retry's time (ms). */
+      readonly adoptedAt: number;
+    }
   | { readonly status: "held"; readonly holds: readonly HandoverHold[] }
   | { readonly status: "not-owner" | "not-mapped" };
 /** What adoption would do now; ids and counts only. */
@@ -394,7 +401,11 @@ async function assessAdoption(
     // r2 F-c: adopted for another customer is a collision, not a replay.
     if (existing.customerIdentifier !== customerId)
       collision("The adopted row belongs to another customer");
-    return { status: "already-adopted", subscriptionId: existing.subscriptionId } as const;
+    return {
+      status: "already-adopted",
+      subscriptionId: existing.subscriptionId,
+      adoptedAt: existing.record.adoptedAt,
+    } as const;
   }
 
   const products = await transaction
@@ -695,6 +706,7 @@ export function createHandoverStore(database: Database, clock: () => number = Da
           return {
             status: "adopted",
             subscriptionId,
+            adoptedAt: record.adoptedAt,
             counts: {
               grantsWritten: rows.length,
               grantsClosed: plan.closedGrants.length,
@@ -873,8 +885,19 @@ export function createHandoverStore(database: Database, clock: () => number = Da
         });
       });
     },
+
+    /** The account this writer connects as (`CURRENT_USER()`), for the runner's reader check. */
+    async currentUser(): Promise<string> {
+      return currentUserRow.parse(await database.execute(sql`SELECT CURRENT_USER() AS user`))[0][0]
+        .user;
+    },
   };
 }
+
+const currentUserRow = z.tuple([
+  z.tuple([z.object({ user: z.string().min(1) }).passthrough()]),
+  z.unknown(),
+]);
 
 /** The handover store on its own writer: the only way to reach that writer. */
 export function getHandoverStore() {

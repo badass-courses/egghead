@@ -779,3 +779,59 @@ await test("stripe: a paid invoice's lines past its first page are read to the e
   );
   assert.equal(endless.sent.length, 1 + MAX_LIST_PAGES);
 });
+
+// ---------------------------------------------------------------------------
+// Chunk 3 r1 item 15: one shared, incremental, bounded events read
+
+await test("stripe: the events read is shared across customers, and only newer events are read again (item 15)", async () => {
+  let feed = [
+    { id: "evt_a", created: NOW - 100, data: { object: { id: "in_1", customer: "cus_a" } } },
+    { id: "evt_b", created: NOW - 50, data: { object: { id: "in_2", customer: "cus_b" } } },
+  ];
+  const { request, sent } = fakeFetch((url) => {
+    const gte = Number(url.searchParams.get("created[gte]"));
+    return json({ data: feed.filter((event) => event.created >= gte), has_more: false });
+  });
+  const stripe = createRunnerStripe("sk_test_x", request);
+  const windows = () =>
+    sent
+      .filter(({ url }) => url.pathname === "/v1/events")
+      .map(({ url }) => Number(url.searchParams.get("created[gte]")));
+  assert.equal(await stripe.lastEventAt("cus_a", NOW - 3600), NOW - 100);
+  // A second customer in the same run: only what is newer than the newest seen.
+  feed = [
+    { id: "evt_c", created: NOW - 50, data: { object: { id: "in_3", customer: "cus_c" } } },
+    ...feed,
+  ];
+  assert.equal(await stripe.lastEventAt("cus_b", NOW - 3600), NOW - 50);
+  assert.equal(await stripe.lastEventAt("cus_c", NOW - 3600), NOW - 50, "same second, still seen");
+  assert.deepEqual(windows(), [NOW - 3600, NOW - 50, NOW - 50]);
+  // A later window is served from what was read; an earlier one is read whole again.
+  assert.equal(await stripe.lastEventAt("cus_a", NOW - 75), null);
+  assert.equal(await stripe.lastEventAt("cus_a", NOW - 7200), NOW - 100);
+  assert.deepEqual(windows(), [NOW - 3600, NOW - 50, NOW - 50, NOW - 50, NOW - 7200]);
+});
+
+await test("stripe: the events read takes 10 pages, and past them fails closed list-too-long (item 15)", async () => {
+  const paged = (pages: number) =>
+    fakeFetch((url) => {
+      const after = url.searchParams.get("starting_after");
+      const page = after === null ? 1 : Number(after.replace("evt_p", "")) + 1;
+      return json({
+        data: [{ id: `evt_p${page}`, created: NOW - page, data: { object: { id: "prod_1" } } }],
+        has_more: page < pages,
+      });
+    });
+  const ten = paged(10);
+  assert.equal(
+    await createRunnerStripe("sk_test_x", ten.request).lastEventAt(CUSTOMER, NOW - 3600),
+    null,
+  );
+  assert.equal(ten.sent.length, 10);
+  const eleven = paged(11);
+  await assert.rejects(
+    createRunnerStripe("sk_test_x", eleven.request).lastEventAt(CUSTOMER, NOW - 3600),
+    { message: "Stripe read failed: list-too-long" },
+  );
+  assert.equal(eleven.sent.length, 10, "never an eleventh page");
+});
