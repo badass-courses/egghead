@@ -1040,9 +1040,10 @@ await test("S5 retry: CB owns the customer now and has no row, so the event wait
   assert.deepEqual(
     h.steps.filter((name) => name.includes("handover") || name.includes("live ownership")),
     [
-      "check live ownership 1",
+      "check live ownership",
+      "check live ownership after wait 1",
       "reconcile subscription after handover wait 1",
-      "check live ownership 2",
+      "check live ownership after wait 2",
       "reconcile subscription after handover wait 2",
     ],
   );
@@ -1061,6 +1062,23 @@ await test("S5 retry: after the handback lands, the event is acknowledged as bef
     lines.some((line) => line.includes("handed-over-row-wait-exhausted")),
     false,
   );
+});
+
+await test("S5 retry: a handback during the sleep is acknowledged even if a row appeared (Sol r1 B1)", async () => {
+  // CB owns the customer before the sleep; the handback lands during it, and a
+  // row has appeared by the time the wait ends.
+  const h = handedOverHarness({ ownsAt: (check) => check === 1, readyAfterWait: 1 });
+  const { result, lines } = await capturedErrors(() =>
+    handleSubscriptionBillingEvent(updated(100), h.run, h.deps, undefined, h.wait),
+  );
+  assert.deepEqual(result, { status: "skipped", reason: "no-local-subscription" });
+  assert.deepEqual(h.waits, [1]);
+  assert.equal(
+    h.steps.includes("reconcile subscription after handover wait 1"),
+    false,
+    "never reconciled as CB after the flip",
+  );
+  assert.ok(lines.some((line) => line.includes("receipt=no-local-subscription")));
 });
 
 await test("S5 retry: a customer CB does not own now, and a checkout-born row, keep today's path", async () => {
@@ -1086,7 +1104,7 @@ await test("S5 retry: a customer CB does not own now, and a checkout-born row, k
   assert.deepEqual(withWaiter.result, today.result);
   assert.deepEqual(unknown.waits, []);
   assert.deepEqual(
-    unknown.steps.filter((name) => name !== "check live ownership 1"),
+    unknown.steps.filter((name) => name !== "check live ownership"),
     plain.steps,
     "one ownership read, nothing else added",
   );

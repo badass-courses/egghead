@@ -286,11 +286,17 @@ type HandedOverWait =
   | { readonly kind: "not-owned" }
   | { readonly kind: "exhausted" };
 
+/** Read the live timeline in its own memoized step, so every check is fresh. */
+async function ownsNowStep(run: StepRun, name: string, owns: () => Promise<boolean>) {
+  return z.boolean().parse(await run(name, owns));
+}
+
 /**
- * While CB owns the customer now and has no local row, sleep and reconcile
- * again. Each check reads the live timeline in its own memoized step, so a
- * handback that lands during the wait ends it, and the event is acknowledged
- * as before.
+ * While CB owns the customer and has no local row, sleep and reconcile again.
+ * Ownership is read before the first sleep (an unknown customer never waits)
+ * and again after every sleep, immediately before reconciling as CB: a handback
+ * that lands during a sleep ends the wait, and the event is acknowledged as
+ * before, even if a row has appeared (Sol r1 B1).
  */
 async function awaitHandedOverRow(
   run: StepRun,
@@ -300,12 +306,15 @@ async function awaitHandedOverRow(
     reconcile: () => Promise<ReconcileResult>;
     detail: Detail;
   },
-  attempt = 1,
+  attempt = 0,
 ): Promise<HandedOverWait> {
-  const owned = z.boolean().parse(await run(`check live ownership ${attempt}`, input.owns));
-  if (!owned) return { kind: "not-owned" };
-  if (attempt > MAX_HANDED_OVER_ROW_WAITS) return { kind: "exhausted" };
+  if (attempt === 0) {
+    if (!(await ownsNowStep(run, "check live ownership", input.owns))) return { kind: "not-owned" };
+    return awaitHandedOverRow(run, input, 1);
+  }
   await input.wait(attempt);
+  if (!(await ownsNowStep(run, `check live ownership after wait ${attempt}`, input.owns)))
+    return { kind: "not-owned" };
   const result = await reconcileStep(
     run,
     `reconcile subscription after handover wait ${attempt}`,
@@ -314,6 +323,7 @@ async function awaitHandedOverRow(
     "acknowledge",
   );
   if (result.status !== "not-ready") return { kind: "reconciled", result };
+  if (attempt >= MAX_HANDED_OVER_ROW_WAITS) return { kind: "exhausted" };
   return awaitHandedOverRow(run, input, attempt + 1);
 }
 
