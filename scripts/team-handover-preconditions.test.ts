@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
-import { RECEIPT_FORMAT } from "./access-delta-run";
+import { hostSha256, databaseUserSha256 } from "../apps/web/src/access/rails-access-delta-plan";
+import { analyze, buildReceipt, defaultGateInputs } from "./access-delta-run";
 import {
   ACCESS_DELTA_RECEIPT_MAX_AGE_MS,
+  EMPTY_SNAPSHOT,
+  syntheticExport,
   ALERT_DRAIN_PROOF_FORMAT,
   checkAccessDeltaReceipt,
   checkAlertDrainProof,
@@ -14,16 +17,28 @@ import {
 } from "./team-handover-preconditions";
 
 const NOW = R5_MERGED_AT + 2 * 24 * 60 * 60 * 1000;
-const withheld = { teams: 0, entitlementOps: 0, membershipOps: 0, organizationOps: 0 };
+const TARGET = { hostSha256: hostSha256("primary.example.invalid"), database: "egghead" };
+const productionTarget = {
+  runtime: "production",
+  ...TARGET,
+  databaseUserSha256: databaseUserSha256("importer"),
+};
+/** A receipt as this build's access-delta writer builds it (Sol B1: the real shape). */
+const written: Record<string, unknown> = JSON.parse(
+  JSON.stringify(
+    buildReceipt(syntheticExport(), analyze(syntheticExport(), EMPTY_SNAPSHOT, NOW), {
+      mode: "dry-run",
+      generatedAt: new Date(NOW - 60_000).toISOString(),
+      target: productionTarget,
+      gateInputs: defaultGateInputs(),
+      previousBackingCounts: null,
+    }),
+  ),
+);
 const receipt = (overrides: Record<string, unknown> = {}) =>
-  JSON.stringify({
-    format: RECEIPT_FORMAT,
-    mode: "dry-run",
-    generatedAt: new Date(NOW - 60_000).toISOString(),
-    target: { runtime: "production", hostSha256: "h", databaseUserSha256: "u", database: "d" },
-    handedOver: withheld,
-    ...overrides,
-  });
+  JSON.stringify({ ...written, ...overrides });
+const check = (text: string, now = NOW, target = TARGET) =>
+  checkAccessDeltaReceipt(text, now, target);
 const drainProof = JSON.stringify({
   format: ALERT_DRAIN_PROOF_FORMAT,
   requestId: "req_synthetic",
@@ -67,32 +82,32 @@ await test("S5 runner: the self-test refuses a pre-R5 planner, and one whose dat
 });
 
 await test("S5 runner: only a recent production receipt from after R5 merged passes", () => {
-  assert.deepEqual(checkAccessDeltaReceipt(receipt(), NOW), {
+  assert.deepEqual(check(receipt()), {
     ok: true,
     generatedAt: new Date(NOW - 60_000).toISOString(),
     mode: "dry-run",
   });
   const refusal = (text: string) => {
-    const result = checkAccessDeltaReceipt(text, NOW);
+    const result = check(text);
     return result.ok ? "passed" : result.refusal;
   };
   assert.equal(refusal("not json"), "access-delta-receipt-unreadable");
   assert.equal(refusal(receipt({ mode: undefined })), "access-delta-receipt-unreadable");
   assert.equal(refusal(receipt({ format: "something-else/v1" })), "access-delta-receipt-format");
   assert.equal(
-    refusal(receipt({ target: { runtime: "beta" } })),
+    refusal(receipt({ target: { ...productionTarget, runtime: "beta" } })),
     "access-delta-receipt-not-production",
   );
   assert.equal(refusal(receipt({ handedOver: undefined })), "access-delta-receipt-pre-r5");
-  assert.equal(refusal(receipt({ handedOver: { teams: 0 } })), "access-delta-receipt-pre-r5");
+  assert.equal(refusal(receipt({ handedOver: { teams: 0 } })), "access-delta-receipt-unreadable");
   assert.equal(
     refusal(receipt({ generatedAt: new Date(R5_MERGED_AT - 1000).toISOString() })),
     "access-delta-receipt-before-r5-merge",
   );
   // Generated a minute before NOW: exactly 7 days old still passes, a millisecond more is stale.
   const sevenDays = NOW - 60_000 + ACCESS_DELTA_RECEIPT_MAX_AGE_MS;
-  assert.equal(checkAccessDeltaReceipt(receipt(), sevenDays).ok, true);
-  assert.deepEqual(checkAccessDeltaReceipt(receipt(), sevenDays + 1), {
+  assert.equal(check(receipt(), sevenDays).ok, true);
+  assert.deepEqual(check(receipt(), sevenDays + 1), {
     ok: false,
     refusal: "access-delta-receipt-stale",
   });
@@ -103,11 +118,11 @@ await test("S5 runner: only a recent production receipt from after R5 merged pas
 });
 
 await test("S5 runner: the alert drain is proven only by a well-formed receipt", () => {
-  assert.equal(checkAlertDrainProof(drainProof), true);
-  assert.equal(checkAlertDrainProof("{}"), false);
-  assert.equal(checkAlertDrainProof("not json"), false);
+  assert.equal(checkAlertDrainProof(drainProof, NOW), true);
+  assert.equal(checkAlertDrainProof("{}", NOW), false);
+  assert.equal(checkAlertDrainProof("not json", NOW), false);
   assert.equal(
-    checkAlertDrainProof(JSON.stringify({ ...JSON.parse(drainProof), desk: "" })),
+    checkAlertDrainProof(JSON.stringify({ ...JSON.parse(drainProof), desk: "" }), NOW),
     false,
   );
 });
@@ -123,6 +138,7 @@ await test("S5 runner: every refusal is reported at once, in one value-free aler
     accessDeltaReceipt: "/receipt.json",
     alertDrainProven: "/drain.json",
     now: NOW,
+    target: TARGET,
     read,
   });
   assert.equal(passed.ok, true);
@@ -132,6 +148,7 @@ await test("S5 runner: every refusal is reported at once, in one value-free aler
       accessDeltaReceipt: undefined,
       alertDrainProven: "/missing.json",
       now: NOW,
+      target: TARGET,
       read,
       plan: preR5Planner,
     });
@@ -147,6 +164,115 @@ await test("S5 runner: every refusal is reported at once, in one value-free aler
       /r5-self-test-failed,access-delta-receipt-missing,alert-drain-unproven/,
     );
     assert.equal(/missing\.json|example|req_synthetic/.test(lines[0] ?? ""), false);
+  } finally {
+    alerts.mock.restore();
+  }
+});
+
+await test("S5 runner: a receipt must be the writer's exact shape, with non-negative counts and this target (Sol B1)", () => {
+  const refusal = (text: string, target = TARGET) => {
+    const result = check(text, NOW, target);
+    return result.ok ? "passed" : result.refusal;
+  };
+  const handedOver = written["handedOver"];
+  assert.ok(typeof handedOver === "object" && handedOver !== null);
+  assert.equal(refusal(receipt()), "passed", "this build's own receipt passes");
+  assert.equal(
+    refusal(receipt({ handedOver: { ...handedOver, teams: -1 } })),
+    "access-delta-receipt-unreadable",
+  );
+  assert.equal(
+    refusal(receipt({ handedOver: { ...handedOver, withheldEverything: 0 } })),
+    "access-delta-receipt-unreadable",
+  );
+  assert.equal(refusal(receipt({ surprise: true })), "access-delta-receipt-format");
+  assert.equal(refusal(receipt({ law: undefined })), "access-delta-receipt-format");
+  assert.equal(refusal(JSON.stringify([written])), "access-delta-receipt-unreadable");
+  assert.equal(
+    refusal(receipt({ target: { ...productionTarget, url: "mysql://x" } })),
+    "access-delta-receipt-unreadable",
+  );
+  assert.equal(
+    refusal(receipt(), { ...TARGET, hostSha256: hostSha256("replica.example.invalid") }),
+    "access-delta-receipt-target-mismatch",
+  );
+  assert.equal(
+    refusal(receipt(), { ...TARGET, database: "egghead_staging" }),
+    "access-delta-receipt-target-mismatch",
+  );
+});
+
+await test("S5 runner: receipt times need a zone, and a broken clock refuses (Sol B2, B3)", () => {
+  const refusal = (text: string, now = NOW) => {
+    const result = check(text, now);
+    return result.ok ? "passed" : result.refusal;
+  };
+  const at = new Date(NOW - 60_000);
+  const zoneless = at.toISOString().slice(0, 19);
+  assert.equal(refusal(receipt({ generatedAt: zoneless })), "access-delta-receipt-unreadable");
+  assert.equal(
+    refusal(receipt({ generatedAt: zoneless.replace("T", " ") })),
+    "access-delta-receipt-unreadable",
+  );
+  assert.equal(
+    refusal(receipt({ generatedAt: at.toUTCString() })),
+    "access-delta-receipt-unreadable",
+  );
+  const plusTwo = new Date(NOW - 60_000 + 2 * 3_600_000).toISOString().slice(0, 19);
+  assert.equal(refusal(receipt({ generatedAt: `${plusTwo}+02:00` })), "passed");
+  assert.equal(refusal(receipt(), Number.NaN), "runner-clock-invalid");
+  assert.equal(refusal(receipt(), Number.POSITIVE_INFINITY), "runner-clock-invalid");
+  // Future skew stays at five minutes.
+  const ahead = (ms: number) => receipt({ generatedAt: new Date(NOW + ms).toISOString() });
+  assert.equal(refusal(ahead(4 * 60_000)), "passed");
+  assert.equal(refusal(ahead(6 * 60_000)), "access-delta-receipt-stale");
+});
+
+await test("S5 runner: a drain proof needs real names, a zoned time and no future (Sol B4)", () => {
+  const proof = (overrides: Record<string, unknown>) =>
+    JSON.stringify({ ...JSON.parse(drainProof), ...overrides });
+  assert.equal(checkAlertDrainProof(proof({ requestId: "   " }), NOW), false);
+  assert.equal(checkAlertDrainProof(proof({ desk: "\t " }), NOW), false);
+  const seen = new Date(NOW - 60_000).toISOString();
+  assert.equal(checkAlertDrainProof(proof({ seenAt: seen.slice(0, 19) }), NOW), false);
+  assert.equal(
+    checkAlertDrainProof(proof({ seenAt: new Date(NOW + 60 * 60_000).toISOString() }), NOW),
+    false,
+  );
+  assert.equal(
+    checkAlertDrainProof(proof({ seenAt: new Date(NOW + 4 * 60_000).toISOString() }), NOW),
+    true,
+  );
+  assert.equal(checkAlertDrainProof(drainProof, Number.NaN), false);
+});
+
+await test("S5 runner: a throwing planner refuses, the other checks still run, and one alert fires (Sol B5)", async () => {
+  const files: Record<string, string> = { "/receipt.json": receipt({ surprise: 1 }) };
+  const read = async (path: string) => {
+    const text = files[path];
+    if (text === undefined) throw new Error("ENOENT");
+    return text;
+  };
+  const alerts = mock.method(console, "error", () => {});
+  try {
+    const refused = await checkRunnerPreconditions({
+      accessDeltaReceipt: "/receipt.json",
+      alertDrainProven: undefined,
+      now: Number.NaN,
+      target: TARGET,
+      read,
+      plan: () => {
+        throw new Error("planner exploded with a secret");
+      },
+    });
+    assert.deepEqual(refused, {
+      ok: false,
+      refusals: ["runner-clock-invalid", "r5-self-test-error", "alert-drain-unproven"],
+    });
+    const lines = alerts.mock.calls.map((call) => String(call.arguments[0]));
+    assert.equal(lines.length, 1);
+    assert.match(lines[0] ?? "", /alert=handover-runner-refused .*r5-self-test-error/);
+    assert.equal(lines[0]?.includes("secret"), false);
   } finally {
     alerts.mock.restore();
   }

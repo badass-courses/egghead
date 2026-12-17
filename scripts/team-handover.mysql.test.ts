@@ -1457,4 +1457,65 @@ await test("S5 runner: the sweep counts an undecodable adopted row and alerts wh
   }
 });
 
+// Sol chunk 1 r1 finding: on re-adoption the projection rows already exist
+// (closed by the handback) and are reopened, not inserted. The preview must
+// still predict exactly what adoption does.
+await test("S5 runner: the preview predicts a re-adoption, whose projection rows are reopened, and writes nothing", async () => {
+  const { recorder, seen } = recordingHandoverStore();
+  const team = await importedTeam({ members: ["owner", "a", "b"] });
+  const first = await adopt(team);
+  assert.equal(first.status, "adopted");
+  assert.equal((await release(team)).status, "released");
+  assert.deepEqual(
+    await courseBuilderGrants(team),
+    [],
+    "the handback closed CourseBuilder's grants",
+  );
+  const before = await dump();
+  const predicted = await preview(recorder, team);
+  assert.deepEqual(changed(before, await dump()), [], "the preview wrote nothing");
+  assert.deepEqual(
+    seen.filter((statement) => !plainRead(statement)),
+    [],
+  );
+  const flagsBefore = await memberFlags(team);
+  const importedBefore = await liveImported(team);
+  assert.deepEqual(await adopt(team), first, "the same subscription row, re-adopted");
+  const flagsAfter = await memberFlags(team);
+  assert.deepEqual(predicted, {
+    status: "would-adopt",
+    organizationId: team.organizationId,
+    seats: 3,
+    grantsWritten: (await courseBuilderGrants(team)).length,
+    grantsClosed: importedBefore.length - (await liveImported(team)).length,
+    membershipsCleared: Object.keys(flagsBefore).filter(
+      (userId) => flagsBefore[userId] === "true" && flagsAfter[userId] === "false",
+    ).length,
+  });
+  assert.equal(predicted.status === "would-adopt" && predicted.grantsWritten, 3);
+});
+
+await test("S5 runner: on a re-adoption whose closed grant moved organization, the preview holds as adoption does", async () => {
+  const { recorder } = recordingHandoverStore();
+  const team = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(team)).status, "adopted");
+  assert.equal((await release(team)).status, "released");
+  await pool.query("INSERT INTO egghead_Organization (id, name) VALUES (?, 'elsewhere')", [
+    `${team.organizationId}_p`,
+  ]);
+  await pool.query(
+    "UPDATE egghead_Entitlement SET organizationId = ? WHERE sourceType = 'stripe_subscription' AND sourceId = ? AND userId = ?",
+    [
+      `${team.organizationId}_p`,
+      handoverRowIds(team.stripeSubscriptionId, team.customerId).subscription,
+      team.owner,
+    ],
+  );
+  const before = await dump();
+  const predicted = await preview(recorder, team);
+  assert.deepEqual(predicted, { status: "held", holds: ["readoption_organization_changed"] });
+  assert.deepEqual(await adopt(team), predicted);
+  assert.deepEqual(changed(before, await dump()), []);
+});
+
 await pool.end();

@@ -24,7 +24,7 @@ import {
   type RailsAccessExport,
 } from "../apps/web/src/access/rails-access-delta";
 import { reportSubscriptionAlert } from "../apps/web/src/subscriptions/alerts";
-import { analyze, RECEIPT_FORMAT } from "./access-delta-run";
+import { analyze, buildReceipt, defaultGateInputs, RECEIPT_FORMAT } from "./access-delta-run";
 
 /** PR 186 (R5), merge commit 8b010f8 on main, committed 2026-12-17T03:49:49Z. */
 export const R5_MERGED_AT = Date.parse("2026-12-17T03:49:49Z");
@@ -35,12 +35,15 @@ const CLOCK_SKEW_MS = 5 * 60 * 1000;
 export const ALERT_DRAIN_PROOF_FORMAT = "egghead-alert-drain-proof/v1";
 
 export const RUNNER_REFUSALS = [
+  "runner-clock-invalid",
   "r5-self-test-failed",
   "r5-self-test-inconclusive",
+  "r5-self-test-error",
   "access-delta-receipt-missing",
   "access-delta-receipt-unreadable",
   "access-delta-receipt-format",
   "access-delta-receipt-not-production",
+  "access-delta-receipt-target-mismatch",
   "access-delta-receipt-pre-r5",
   "access-delta-receipt-before-r5-merge",
   "access-delta-receipt-stale",
@@ -70,7 +73,7 @@ const syntheticUser = (railsUserId: string) => ({
 });
 
 /** One Rails team (owner plus one member) on an active subscription. */
-function syntheticExport(): RailsAccessExport {
+export function syntheticExport(): RailsAccessExport {
   const users = [syntheticUser("1"), syntheticUser("2")];
   const subscription = {
     kind: "subscription",
@@ -126,7 +129,7 @@ function syntheticExport(): RailsAccessExport {
   return parseRailsAccessExport(`${lines.join("\n")}\n`);
 }
 
-const EMPTY_SNAPSHOT: CbSnapshot = {
+export const EMPTY_SNAPSHOT: CbSnapshot = {
   users: [],
   exportEmailKeys: {},
   entitlements: [],
@@ -177,12 +180,13 @@ export type ImportPlanner = (railsExport: RailsAccessExport, snapshot: CbSnapsho
 export const thisBuildsPlanner: ImportPlanner = (railsExport, snapshot) =>
   analyze(railsExport, snapshot, SELF_TEST_NOW).plan;
 
-const withheldSchema = z.object({
-  teams: z.number().int(),
-  entitlementOps: z.number().int(),
-  membershipOps: z.number().int(),
-  organizationOps: z.number().int(),
-});
+const count = z.number().int().nonnegative();
+const withheldSchema = z
+  .object({ teams: count, entitlementOps: count, membershipOps: count, organizationOps: count })
+  .strict();
+
+/** ISO-8601 with `Z` or an explicit offset; a zoneless time would read as local (Sol B2). */
+const isoInstant = z.iso.datetime({ offset: true });
 
 export type SelfTestResult =
   | { readonly ok: true; readonly withheld: z.infer<typeof withheldSchema> }
@@ -236,21 +240,71 @@ export function r5SelfTest(plan: ImportPlanner = thisBuildsPlanner): SelfTestRes
 // ---------------------------------------------------------------------------
 // 2. Production's access-delta receipt is R5-era
 
+/**
+ * The receipt's target, as the writer records it (`ReceiptContext.target`,
+ * access-delta-run.ts). The user hash is not compared: the import and the
+ * runner connect as different database users by design.
+ */
+const receiptTargetSchema = z
+  .object({
+    runtime: z.string(),
+    hostSha256: z.string().regex(/^[0-9a-f]{64}$/),
+    databaseUserSha256: z.string().regex(/^[0-9a-f]{64}$/),
+    database: z.string().min(1),
+  })
+  .strict();
+
 const receiptSchema = z.object({
   format: z.string(),
   mode: z.enum(["dry-run", "apply", "resume"]),
   generatedAt: z.string(),
-  target: z.object({ runtime: z.string() }),
+  target: receiptTargetSchema,
   // Absent on a pre-R5 receipt; checked below so the refusal names it.
   handedOver: z.unknown().optional(),
 });
+
+/** The runner's own database, hashed as the receipt writer hashes it (`hostSha256`). */
+export type RunnerTarget = { readonly hostSha256: string; readonly database: string };
+
+let writerKeys: ReadonlySet<string> | undefined;
+/**
+ * The top-level keys this build's receipt writer emits, from a receipt it
+ * builds over the synthetic export. A receipt with any other top-level shape
+ * is not this format (Sol B1), and the list can't drift from the writer.
+ */
+function receiptWriterKeys(): ReadonlySet<string> {
+  if (writerKeys) return writerKeys;
+  const railsExport = syntheticExport();
+  const built = buildReceipt(railsExport, analyze(railsExport, EMPTY_SNAPSHOT, SELF_TEST_NOW), {
+    mode: "dry-run",
+    generatedAt: new Date(SELF_TEST_NOW).toISOString(),
+    target: { runtime: "local", hostSha256: "", databaseUserSha256: "", database: "" },
+    gateInputs: defaultGateInputs(),
+    previousBackingCounts: null,
+  });
+  writerKeys = new Set(Object.keys(built));
+  return writerKeys;
+}
+
+/** Same keys, ignoring `handedOver`, so a pre-R5 receipt refuses as pre-r5. */
+function writerShaped(json: object) {
+  const expected = [...receiptWriterKeys()].filter((key) => key !== "handedOver");
+  const actual = Object.keys(json).filter((key) => key !== "handedOver");
+  return actual.length === expected.length && expected.every((key) => Object.hasOwn(json, key));
+}
 
 export type ReceiptCheck =
   | { readonly ok: true; readonly generatedAt: string; readonly mode: string }
   | { readonly ok: false; readonly refusal: RunnerRefusal };
 
 /** Check the newest production dry run or apply receipt (`--access-delta-receipt`). */
-export function checkAccessDeltaReceipt(text: string, nowMs: number): ReceiptCheck {
+export function checkAccessDeltaReceipt(
+  text: string,
+  nowMs: number,
+  target: RunnerTarget,
+): ReceiptCheck {
+  // Sol B3: a broken clock must not skip the age bounds.
+  if (!Number.isFinite(nowMs)) return { ok: false, refusal: "runner-clock-invalid" };
   let json: unknown;
   try {
     json = JSON.parse(text);
@@ -258,16 +312,30 @@ export function checkAccessDeltaReceipt(text: string, nowMs: number): ReceiptChe
     return { ok: false, refusal: "access-delta-receipt-unreadable" };
   }
   const parsed = receiptSchema.safeParse(json);
-  if (!parsed.success) return { ok: false, refusal: "access-delta-receipt-unreadable" };
+  if (!parsed.success || !isoInstant.safeParse(parsed.data.generatedAt).success)
+    return { ok: false, refusal: "access-delta-receipt-unreadable" };
   const receipt = parsed.data;
-  if (receipt.format !== RECEIPT_FORMAT)
+  if (
+    receipt.format !== RECEIPT_FORMAT ||
+    typeof json !== "object" ||
+    json === null ||
+    !writerShaped(json)
+  )
     return { ok: false, refusal: "access-delta-receipt-format" };
   if (receipt.target.runtime !== "production")
     return { ok: false, refusal: "access-delta-receipt-not-production" };
-  if (!withheldSchema.safeParse(receipt.handedOver).success)
+  if (
+    receipt.target.hostSha256 !== target.hostSha256 ||
+    receipt.target.database !== target.database
+  )
+    return { ok: false, refusal: "access-delta-receipt-target-mismatch" };
+  if (receipt.handedOver === undefined)
     return { ok: false, refusal: "access-delta-receipt-pre-r5" };
+  // Present but malformed (a negative or missing count): not a usable receipt.
+  if (!withheldSchema.safeParse(receipt.handedOver).success)
+    return { ok: false, refusal: "access-delta-receipt-unreadable" };
   const generated = Date.parse(receipt.generatedAt);
-  if (Number.isNaN(generated)) return { ok: false, refusal: "access-delta-receipt-unreadable" };
+  if (!Number.isFinite(generated)) return { ok: false, refusal: "access-delta-receipt-unreadable" };
   if (generated <= R5_MERGED_AT)
     return { ok: false, refusal: "access-delta-receipt-before-r5-merge" };
   if (generated < nowMs - ACCESS_DELTA_RECEIPT_MAX_AGE_MS || generated > nowMs + CLOCK_SKEW_MS)
@@ -281,19 +349,27 @@ export function checkAccessDeltaReceipt(text: string, nowMs: number): ReceiptChe
 const drainProofSchema = z.object({
   format: z.literal(ALERT_DRAIN_PROOF_FORMAT),
   /** The test alert's request id, as the desk saw it. */
-  requestId: z.string().min(1).max(200),
+  requestId: z.string().trim().min(1).max(200),
   /** The desk (Rat King name) that saw it. */
-  desk: z.string().min(1).max(200),
-  seenAt: z.string().refine((value) => !Number.isNaN(Date.parse(value))),
+  desk: z.string().trim().min(1).max(200),
+  seenAt: isoInstant,
 });
 
-/** The `--alert-drain-proven` receipt: written once the test alert reached the desk. */
-export function checkAlertDrainProof(text: string): boolean {
+/**
+ * The `--alert-drain-proven` receipt: written once the test alert reached the
+ * desk. Blank fields, a zoneless time or one in the future do not prove it
+ * (Sol B4); the future allows the same clock skew as the receipt.
+ */
+export function checkAlertDrainProof(text: string, nowMs: number): boolean {
+  if (!Number.isFinite(nowMs)) return false;
+  let json: unknown;
   try {
-    return drainProofSchema.safeParse(JSON.parse(text)).success;
+    json = JSON.parse(text);
   } catch {
     return false;
   }
+  const proof = drainProofSchema.safeParse(json);
+  return proof.success && Date.parse(proof.data.seenAt) <= nowMs + CLOCK_SKEW_MS;
 }
 
 // ---------------------------------------------------------------------------
@@ -303,6 +379,8 @@ export type PreconditionInput = {
   readonly accessDeltaReceipt: string | undefined;
   readonly alertDrainProven: string | undefined;
   readonly now: number;
+  /** The database the runner writes, hashed as the receipt records it. */
+  readonly target: RunnerTarget;
   readonly read?: (path: string) => Promise<string>;
   readonly plan?: ImportPlanner;
 };
@@ -310,6 +388,18 @@ export type PreconditionInput = {
 export type Preconditions =
   | { readonly ok: true; readonly selfTest: SelfTestResult; readonly receipt: ReceiptCheck }
   | { readonly ok: false; readonly refusals: readonly RunnerRefusal[] };
+
+/** A check that throws is a refusal, never a skipped check. Value-free: no message kept. */
+function guarded<T>(
+  check: () => T,
+  refusal: RunnerRefusal,
+): T | { ok: false; refusal: RunnerRefusal } {
+  try {
+    return check();
+  } catch {
+    return { ok: false, refusal };
+  }
+}
 
 async function readOrNull(read: (path: string) => Promise<string>, path: string | undefined) {
   if (path === undefined) return null;
@@ -332,7 +422,9 @@ export async function checkRunnerPreconditions(input: PreconditionInput): Promis
     readOrNull(read, input.alertDrainProven),
   ]);
   const refusals: RunnerRefusal[] = [];
-  const selfTest = r5SelfTest(input.plan);
+  if (!Number.isFinite(input.now)) refusals.push("runner-clock-invalid");
+  // Sol B5: a planner that throws refuses with the rest still checked.
+  const selfTest = guarded((): SelfTestResult => r5SelfTest(input.plan), "r5-self-test-error");
   if (!selfTest.ok) refusals.push(selfTest.refusal);
   const receipt: ReceiptCheck =
     receiptText === null
@@ -343,10 +435,14 @@ export async function checkRunnerPreconditions(input: PreconditionInput): Promis
               ? "access-delta-receipt-missing"
               : "access-delta-receipt-unreadable",
         }
-      : checkAccessDeltaReceipt(receiptText, input.now);
-  if (!receipt.ok) refusals.push(receipt.refusal);
-  if (drainText === null || !checkAlertDrainProof(drainText)) refusals.push("alert-drain-unproven");
-  if (refusals.length === 0) return { ok: true, selfTest, receipt };
+      : guarded(
+          () => checkAccessDeltaReceipt(receiptText, input.now, input.target),
+          "access-delta-receipt-unreadable",
+        );
+  if (!receipt.ok && !refusals.includes(receipt.refusal)) refusals.push(receipt.refusal);
+  if (drainText === null || !checkAlertDrainProof(drainText, input.now))
+    refusals.push("alert-drain-unproven");
+  if (refusals.length === 0 && selfTest.ok && receipt.ok) return { ok: true, selfTest, receipt };
   reportSubscriptionAlert("handover-runner-refused", { reasons: refusals.join(",") });
   return { ok: false, refusals };
 }
