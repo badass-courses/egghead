@@ -64,10 +64,12 @@ import {
 import {
   analysisClockMs,
   analyze,
+  ApplyBatchError,
   applyRefusals,
   buildReceipt,
   defaultGateInputs,
   emailMoveCollisions,
+  lockConflictReport,
   parseDurationMs,
   previousReceiptProblems,
   databaseUserProblem,
@@ -76,6 +78,7 @@ import {
   revokesOnHeldUsers,
   spreadSample,
   type DeltaAnalysis,
+  VerificationReadError,
 } from "./access-delta-run";
 
 const NOW_MS = Date.parse(NOW_ISO);
@@ -417,6 +420,52 @@ void describe("CLI fixture clock", () => {
     const receipt = buildReceipt(unshifted, analysis, CTX);
     assert.equal(receipt.gate.pass, false);
     assert.match(receipt.gate.failures.join(), /1 managed subscriptions held/);
+  });
+});
+
+function conflict(errno: number) {
+  return Object.assign(new Error("lock"), { errno });
+}
+
+void describe("lock conflict report (R5 r3 B2)", () => {
+  void test("a conflict while reading: exit 75, nothing written, rerun the same command", () => {
+    const report = lockConflictReport(new Error("read failed", { cause: conflict(1205) }));
+    assert.equal(report?.exitCode, 75);
+    assert.match(
+      report?.message ?? "",
+      /MySQL 1205\) while reading; retryable\. Nothing was written\. Rerun the same command/,
+    );
+    assert.doesNotMatch(report?.message ?? "", /--resume/);
+  });
+  void test("a conflict in an apply batch: exit 75, the batch rolled back, --resume", () => {
+    const report = lockConflictReport(new ApplyBatchError(conflict(1213)));
+    assert.equal(report?.exitCode, 75);
+    assert.match(
+      report?.message ?? "",
+      /MySQL 1213\); retryable\. This batch rolled back and wrote nothing/,
+    );
+    assert.match(report?.message ?? "", /--resume in place of --apply/);
+  });
+  void test("a conflict while verifying: exit 76, writes committed, --resume to verify", () => {
+    // The CLI leaves a verification error unwrapped; wrapped, it still reads as verification.
+    for (const error of [
+      new VerificationReadError(conflict(1205)),
+      new ApplyBatchError(new VerificationReadError(conflict(1205))),
+    ]) {
+      const report = lockConflictReport(error);
+      assert.equal(report?.exitCode, 76);
+      assert.match(
+        report?.message ?? "",
+        /while verifying; retryable\. The apply batches committed/,
+      );
+      assert.match(report?.message ?? "", /--resume in place of --apply to verify/);
+      assert.doesNotMatch(report?.message ?? "", /wrote nothing/);
+    }
+  });
+  void test("any other error is not a lock conflict", () => {
+    assert.equal(lockConflictReport(new ApplyBatchError(new Error("refused"))), null);
+    assert.equal(lockConflictReport(Object.assign(new Error("dup"), { errno: 1062 })), null);
+    assert.equal(lockConflictReport("text"), null);
   });
 });
 
@@ -3010,17 +3059,25 @@ void describe(
     /** A second session, for adoption racing an apply. */
     async function adoptionSession() {
       const connection = await docker.getEggheadMysqlPool().getConnection();
-      await connection.beginTransaction();
+      try {
+        await connection.beginTransaction();
+      } catch (error) {
+        connection.release();
+        throw error;
+      }
       const runOn: SessionStatement = async (statement, params = []) => {
         await connection.query(statement, params);
       };
       return { connection, run: runOn };
     }
 
-    /** True once a statement matching `pattern` is waiting in another session. */
-    async function sessionWaiting(pattern: string) {
+    /**
+     * True once a statement matching `pattern` is blocked on a row lock another
+     * transaction holds (r3: an InnoDB lock wait, not merely a running statement).
+     */
+    async function lockWaiting(pattern: string) {
       const rows = await query(
-        "SELECT COUNT(*) AS n FROM information_schema.PROCESSLIST WHERE COMMAND = 'Query' AND INFO LIKE ? AND INFO NOT LIKE '%PROCESSLIST%'",
+        "SELECT COUNT(*) AS n FROM performance_schema.data_lock_waits w JOIN performance_schema.threads t ON t.THREAD_ID = w.REQUESTING_THREAD_ID WHERE t.PROCESSLIST_INFO LIKE ?",
         [pattern],
       );
       return Number(rows[0]?.["n"]) > 0;
@@ -3066,28 +3123,33 @@ void describe(
         },
       });
       await holding.promise;
-      const adoption = await adoptionSession();
-      // r2: one finally owns the session, so a failed wait can't leak its locks.
+      // r3: release the parked importer whatever fails, the session open included.
       try {
-        const adopting = adoptTeamInDatabase(adoption.run).then(
-          () => null,
-          (error: unknown) => error,
-        );
+        const adoption = await adoptionSession();
+        // r2: one finally owns the session, so a failed wait can't leak its locks.
         try {
-          await waitFor(() =>
-            sessionWaiting(
-              "SELECT sourceId FROM GrantSubscriptionMap WHERE stripeSubscriptionId%FOR UPDATE",
-            ),
+          const adopting = adoptTeamInDatabase(adoption.run).then(
+            () => null,
+            (error: unknown) => error,
           );
+          try {
+            await waitFor(() =>
+              lockWaiting(
+                "SELECT sourceId FROM GrantSubscriptionMap WHERE stripeSubscriptionId%FOR UPDATE",
+              ),
+            );
+          } finally {
+            commitGate.open();
+          }
+          assert.equal((await applying).verify.remainingOps, 0);
+          assert.equal(await adopting, null);
+          await adoption.connection.commit();
         } finally {
-          commitGate.open();
+          await adoption.connection.rollback();
+          adoption.connection.release();
         }
-        assert.equal((await applying).verify.remainingOps, 0);
-        assert.equal(await adopting, null);
-        await adoption.connection.commit();
       } finally {
-        await adoption.connection.rollback();
-        adoption.connection.release();
+        commitGate.open();
       }
       // The adoption's locked reads saw every apply write on the team and closed it.
       await assertAdoptionHolds();
@@ -3116,7 +3178,7 @@ void describe(
       );
       try {
         await waitFor(() =>
-          sessionWaiting(
+          lockWaiting(
             "SELECT stripeSubscriptionId FROM GrantSubscriptionMap WHERE stripeSubscriptionId IN%FOR SHARE",
           ),
         );
@@ -3152,6 +3214,27 @@ void describe(
       assert.deepEqual((await store.readCbSnapshot(db, railsExport, SMALL)).handedOver, [
         { sourceId: ADOPTED_SUB, organizationId: ADOPTED_ORG },
       ]);
+    });
+
+    void test("R5 r3 B1: a string-encoded marker under an escaped key is still read, and refuses", async () => {
+      await resetToJuly();
+      const escaped = String.raw`{"\u0068andover":{"state":"adopted"}}`;
+      await query(
+        "INSERT INTO egghead_Subscription (id, organizationId, productId, merchantSubscriptionId, status, fields) VALUES ('cb_sub_string_escaped', ?, 'p', 'm', 'active', JSON_QUOTE(?))",
+        [ADOPTED_ORG, escaped],
+      );
+      const [stored] = await query(
+        "SELECT JSON_TYPE(fields) AS t, LOCATE('handover', JSON_UNQUOTE(fields)) AS at FROM egghead_Subscription WHERE id = 'cb_sub_string_escaped'",
+      );
+      // Stored as a string with no literal "handover" in it: a text match misses it.
+      assert.equal(stored?.["t"], "STRING");
+      assert.equal(Number(stored?.["at"]), 0);
+      await assert.rejects(
+        store.readCbSnapshot(db, railsExport, SMALL),
+        (error: unknown) =>
+          error instanceof HandoverMarkerError &&
+          error.message === "Handover marker does not parse",
+      );
     });
 
     /** The plan's membership ops on team 9004, at least one on an existing row. */
@@ -3199,9 +3282,7 @@ void describe(
         );
         try {
           await waitFor(() =>
-            sessionWaiting(
-              "select `organizationId` from `egghead_OrganizationMembership`%for update",
-            ),
+            lockWaiting("select `organizationId` from `egghead_OrganizationMembership`%for update"),
           );
         } finally {
           resumeAdoption.open();
@@ -3245,28 +3326,33 @@ void describe(
         (error: unknown) => error,
       );
       await holding.promise;
-      const adoption = await adoptionSession();
+      // r3: release the parked importer whatever fails, the session open included.
       try {
-        const adopting = adoptTeamInDatabase(adoption.run).then(
-          () => null,
-          (error: unknown) => error,
-        );
+        const adoption = await adoptionSession();
         try {
-          await waitFor(() =>
-            sessionWaiting(
-              "SELECT id FROM egghead_OrganizationMembership WHERE organizationId%FOR UPDATE",
-            ),
+          const adopting = adoptTeamInDatabase(adoption.run).then(
+            () => null,
+            (error: unknown) => error,
           );
+          try {
+            await waitFor(() =>
+              lockWaiting(
+                "SELECT id FROM egghead_OrganizationMembership WHERE organizationId%FOR UPDATE",
+              ),
+            );
+          } finally {
+            commitGate.open();
+          }
+          const applied = await applying;
+          assert.ok(!(applied instanceof Error), String(applied));
+          assert.equal(await adopting, null);
+          await adoption.connection.commit();
         } finally {
-          commitGate.open();
+          await adoption.connection.rollback();
+          adoption.connection.release();
         }
-        const applied = await applying;
-        assert.ok(!(applied instanceof Error), String(applied));
-        assert.equal(await adopting, null);
-        await adoption.connection.commit();
       } finally {
-        await adoption.connection.rollback();
-        adoption.connection.release();
+        commitGate.open();
       }
       // The adoption's locked reads saw the batch's membership writes and cleared them.
       await assertAdoptionHolds();
@@ -3310,12 +3396,55 @@ void describe(
         assert.deepEqual(await checksum(), rowsBefore);
         const resumed = await resume(file, out, ["--expect-plan", sha]);
         assert.equal(resumed.code, 0, resumed.stderr);
+        // r3 B2: exit 76's advice. --resume on a complete cursor writes nothing and verifies again.
+        const rowsApplied = await checksum();
+        const verified = await resume(file, out, ["--expect-plan", sha]);
+        assert.equal(verified.code, 0, verified.stderr);
+        assert.deepEqual(await checksum(), rowsApplied);
       } finally {
         await holder.query(`SET GLOBAL innodb_lock_wait_timeout = ${previous}`);
         await holder.rollback();
         holder.release();
         await rm(dir, { recursive: true, force: true });
       }
+    });
+
+    void test("R5 r3 B2: a lock conflict in verification is a VerificationReadError, reported as writes committed", async () => {
+      await resetToJuly();
+      let transactions = 0;
+      const timedOut = new Proxy(db, {
+        get(target, property, receiver) {
+          if (property !== "transaction") return Reflect.get(target, property, receiver);
+          return () => {
+            transactions++;
+            return Promise.reject(
+              Object.assign(new Error("Lock wait timeout exceeded; try restarting transaction"), {
+                errno: 1205,
+              }),
+            );
+          };
+        },
+      });
+      const checksum = () => query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`);
+      const rowsBefore = await checksum();
+      // No ops: the only transaction is verification's consistent snapshot read.
+      const error = await run
+        .applyAndVerify(timedOut, railsExport, [], cursorFor([]), {
+          batchSize: 10,
+          now,
+          analysisNowMs: NOW_MS,
+          readOptions: SMALL,
+          saveCursor: async () => undefined,
+        })
+        .then(
+          () => assert.fail("verification read the snapshot"),
+          (caught: unknown) => caught,
+        );
+      assert.equal(transactions, 1);
+      assert.ok(error instanceof run.VerificationReadError, String(error));
+      assert.equal(error.message, "Lock wait timeout exceeded; try restarting transaction");
+      assert.equal(run.lockConflictReport(error)?.exitCode, 76);
+      assert.deepEqual(await checksum(), rowsBefore);
     });
 
     void test("R5: a malformed handover marker refuses the snapshot read", async () => {

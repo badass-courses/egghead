@@ -311,9 +311,10 @@ async function readAll(
       .where(
         and(
           gt(subscription.id, afterId),
-          // r2 B2: fields stored as a JSON string hide the key from JSON_EXTRACT;
-          // read those too, so the parser decides and a bad marker fails closed.
-          sql`(JSON_EXTRACT(${subscription.fields}, '$.handover') IS NOT NULL OR (JSON_TYPE(${subscription.fields}) = 'STRING' AND JSON_UNQUOTE(${subscription.fields}) LIKE '%handover%'))`,
+          // r2 B2, r3 B1: fields stored as a JSON string hide the key from
+          // JSON_EXTRACT, and a text match misses an escaped key. Read every
+          // string-typed row, so the parser decides and a bad marker fails closed.
+          sql`(JSON_EXTRACT(${subscription.fields}, '$.handover') IS NOT NULL OR JSON_TYPE(${subscription.fields}) = 'STRING')`,
         ),
       )
       .orderBy(asc(subscription.id))
