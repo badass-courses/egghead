@@ -52,6 +52,8 @@ const facts = (overrides: Partial<CanaryFacts> = {}): CanaryFacts => ({
   priceInPortal: true,
   lastInvoicePaid: true,
   renewsAt: NOW + 14 * DAY,
+  railsTeams: 1,
+  mapRows: 1,
   ...overrides,
 });
 
@@ -516,4 +518,13 @@ await test("gate: canary 0's chain is one subscription; a handback of another do
     ok: false,
     refusal: "canary-0-second-handover-missing",
   });
+});
+
+await test("eligibility: one Rails team and one map row per customer, for every ask (chunk 3 r1 item 4)", () => {
+  for (const ask of [ZERO, ONE, NEXT]) {
+    assert.ok(ineligibleReasons(ask, facts({ railsTeams: 2 }), NOW).includes("not-one-rails-team"));
+    assert.ok(ineligibleReasons(ask, facts({ railsTeams: 0 }), NOW).includes("not-one-rails-team"));
+    assert.ok(ineligibleReasons(ask, facts({ mapRows: 2 }), NOW).includes("not-one-map-row"));
+  }
+  assert.deepEqual(ineligibleReasons(NEXT, facts(), NOW), []);
 });

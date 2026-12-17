@@ -43,7 +43,7 @@ export type AdoptionInput = {
 };
 
 /** The canary facts this gather can know; the preview adds guards and holds. */
-export type CanaryBase = Omit<CanaryFacts, "guards" | "holds">;
+export type CanaryBase = Omit<CanaryFacts, "guards" | "holds" | "mapRows">;
 
 export type CustomerFacts = Gathered<AdoptionInput> & { readonly canary?: CanaryBase };
 
@@ -248,6 +248,7 @@ async function gatherOrThrow(ports: FactsPorts, candidate: Candidate): Promise<C
     priceInPortal: item !== undefined && portalPrices.has(item.price.id),
     lastInvoicePaid,
     renewsAt: getStripeSubscriptionCurrentPeriodEnd(team.raw),
+    railsTeams: facts.filter((entry) => entry.railsEnabled).length,
   };
   return { ok: true, transition, adoption, canary };
 }

@@ -42,6 +42,10 @@ export type CanaryFacts = {
   readonly lastInvoicePaid: boolean;
   /** Stripe `current_period_end`, epoch seconds. */
   readonly renewsAt: number | null;
+  /** The customer's Rails-enabled team subscriptions. The marker is customer-wide: one only. */
+  readonly railsTeams: number;
+  /** The reviewed map's rows for this customer: one only. */
+  readonly mapRows: number;
 };
 
 export type CanaryAsk =
@@ -54,6 +58,9 @@ export const roleOf = (ask: CanaryAsk): CanaryRole =>
 /** Why a customer is not eligible for an ask; empty means eligible. */
 export function ineligibleReasons(ask: CanaryAsk, facts: CanaryFacts, now: number): string[] {
   const reasons = [...facts.guards, ...facts.holds];
+  // One marker routes all of a customer's events: a second team would flip with no row.
+  if (facts.railsTeams !== 1) reasons.push("not-one-rails-team");
+  if (facts.mapRows !== 1) reasons.push("not-one-map-row");
   if (ask.kind === "next") return reasons;
   if (ask.index === 0) {
     if (!facts.ownerOnly) reasons.push("not-owner-only");

@@ -428,6 +428,7 @@ await test("gather: one fresh snapshot feeds the machine, adoption and the canar
     priceInPortal: true,
     lastInvoicePaid: true,
     renewsAt: NOW + 14 * DAY,
+    railsTeams: 1,
   });
 });
 
@@ -450,6 +451,29 @@ await test("gather: an ended second subscription is a fact too; its missing Rail
     railsEnabled: false,
     team: null,
   });
+  assert.equal(facts.canary?.railsTeams, 1, "an ended one Rails grants nothing from is no team");
+});
+
+await test("gather: a customer with two Rails-enabled team subscriptions counts both (chunk 3 r1 item 4)", async () => {
+  const second = teamSubscription({ id: "sub_second" });
+  const rails = new Map(
+    [SUB, "sub_second"].map((id, index) => [
+      id,
+      {
+        sourceId: String(9001 + index),
+        stripeSubscriptionId: id,
+        railsEnabled: true,
+        holders: 1,
+        ownerHolders: 1,
+      },
+    ]),
+  );
+  const facts = await gatherCustomer(
+    gatherPorts({ subscriptions: [teamSubscription(), second], rails }),
+    CANDIDATE,
+  );
+  assert.ok(facts.ok);
+  assert.equal(facts.canary?.railsTeams, 2);
 });
 
 await test("gather: a discount, a schedule, an owner with members and an unpaid invoice show in the canary facts", async () => {

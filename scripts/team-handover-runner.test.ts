@@ -816,3 +816,12 @@ await test("run: a forged receipt with no run record is never counted, and is al
   );
   assert.deepEqual(elsewhere.writes, []);
 });
+
+await test("run: a customer with two map rows is not eligible, and nothing moves (chunk 3 r1 item 4)", async () => {
+  // BETA's map row names ALPHA's customer: two teams behind one customer-wide marker.
+  const w = await world({ people: [ALPHA, { ...BETA, customerId: "cus_alpha" }] });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.refused);
+  assert.ok(w.printed.some((line) => line.includes("customer=cus_alpha reasons=not-one-map-row")));
+  assert.ok(w.alerts.includes('alert=handover-runner-refused {"reasons":"none-eligible"}'));
+  assert.deepEqual(w.writes, []);
+});

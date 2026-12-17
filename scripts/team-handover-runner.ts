@@ -320,6 +320,7 @@ async function judge(
   deps: RunnerDeps,
   policy: OwnershipPolicy,
   candidate: Candidate,
+  mapRows: number,
 ): Promise<Judged> {
   const gathered = await gatherCustomer(deps.facts, candidate);
   if (!gathered.ok || !gathered.canary)
@@ -350,6 +351,7 @@ async function judge(
       guards,
       holds,
       membersMapped: !holds.includes("roster_unmapped"),
+      mapRows,
     },
   };
 }
@@ -361,9 +363,10 @@ async function judgeAll(
   candidates: readonly Candidate[],
   done: readonly Judged[] = [],
 ): Promise<readonly Judged[]> {
-  const [first, ...rest] = candidates;
+  const first = candidates[done.length];
   if (!first) return done;
-  return judgeAll(deps, policy, rest, [...done, await judge(deps, policy, first)]);
+  const rows = candidates.filter((entry) => entry.customerId === first.customerId).length;
+  return judgeAll(deps, policy, candidates, [...done, await judge(deps, policy, first, rows)]);
 }
 
 function printRanked(
@@ -792,7 +795,12 @@ async function runLocked(args: RunnerArgs, deps: RunnerDeps): Promise<number> {
     `picked customer=${picked.facts.customerId} subscription=${picked.facts.subscriptionId}`,
   );
   if (args.listOnly) return EXIT.moved;
-  const candidate = candidates.find((entry) => entry.customerId === picked.facts.customerId);
+  // By customer and subscription: the facts are this team's, and no other's.
+  const candidate = candidates.find(
+    (entry) =>
+      entry.customerId === picked.facts.customerId &&
+      entry.stripeSubscriptionId === picked.facts.subscriptionId,
+  );
   if (!candidate) return refuse(deps, ["picked-unknown"]);
   return move(deps, args, ask, { policy, facts: picked.facts, candidate, receipts });
 }
