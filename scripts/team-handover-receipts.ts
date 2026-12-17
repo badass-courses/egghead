@@ -20,7 +20,6 @@ import { link, mkdir, open, readdir, readFile, unlink } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import {
-  DESK_STOP_KINDS,
   releaseMismatches,
   RUN_ROLES,
   type RunOutcome,
@@ -50,7 +49,23 @@ const machineState = z.enum([
 ]);
 const machineSide = z.object({ state: machineState, generation: z.number().int() }).strict();
 /** Who cleared a desk stop: a desk or agent name, never a person's details. */
-const deskName = z.string().regex(/^[a-z0-9][a-z0-9_./-]{0,79}$/);
+/**
+ * Who may clear a desk stop (chunk 3 r2 item 16): desk names, never a person's.
+ * Each follows the code rule, so nothing else reaches a receipt or the run log.
+ */
+export const DESK_NAMES = ["egghead-desk", "rails-off-boss"] as const;
+const deskName = z.enum(DESK_NAMES);
+const outcomeKind = z.enum([
+  "adopted",
+  "readback-mismatch",
+  "held-before-marker",
+  "aborted-before-write",
+  "write-not-landed",
+  "handed-back",
+  "released",
+  "release-mismatch",
+  "needs-operator",
+]);
 
 const outcomeSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("adopted"), subscriptionId: opaqueId }).strict(),
@@ -176,7 +191,14 @@ const deskClearedSchema = z
     kind: z.literal("desk-cleared"),
     customerId,
     clearedBatchId: opaqueId,
-    clearedOutcome: z.enum(DESK_STOP_KINDS),
+    /** The generation and outcome the cleared batch finished at (chunk 3 r2 item 5). */
+    clearedGeneration: z.number().int(),
+    clearedOutcome: outcomeKind,
+    /**
+     * What was cleared: a desk stop, or a batch whose receipt failed and whose
+     * fallback is on file (item 14). Either way the desk has read the case.
+     */
+    cleared: z.enum(["desk-stop", "receipt-failed"]),
     clearedBy: deskName,
     writtenAt: epoch,
   })
@@ -186,17 +208,7 @@ const receiptFailedSchema = z
   .object({
     ...base,
     kind: z.literal("receipt-failed"),
-    outcome: z.enum([
-      "adopted",
-      "readback-mismatch",
-      "held-before-marker",
-      "aborted-before-write",
-      "write-not-landed",
-      "handed-back",
-      "released",
-      "release-mismatch",
-      "needs-operator",
-    ]),
+    outcome: outcomeKind,
   })
   .strict();
 
@@ -404,23 +416,37 @@ export function buildDeskClearedReceipt(
     kind: "desk-cleared",
     customerId: input.customerId,
     clearedBatchId: input.clearedBatchId,
+    clearedGeneration: input.clearedGeneration,
     clearedOutcome: input.clearedOutcome,
+    cleared: input.cleared,
     clearedBy: input.clearedBy,
     writtenAt: input.writtenAt,
   });
 }
 
-/** Has the desk cleared this customer's stopped run in batch `batchId`? */
+/**
+ * Has the desk cleared this customer's batch, as it finished: its generation
+ * and outcome too (chunk 3 r2 item 5)? Pass proven receipts only. `cleared`
+ * narrows it to one kind of clear.
+ */
 export function clearedByDesk(
   receipts: readonly HandoverReceipt[],
-  customer: string,
-  batchId: string,
+  finished: {
+    readonly customerId: string;
+    readonly batchId: string;
+    readonly generation: number;
+    readonly outcome: RunOutcome["kind"];
+  },
+  cleared: DeskClearedReceipt["cleared"] | null = null,
 ): boolean {
   return receipts.some(
     (receipt) =>
       receipt.kind === "desk-cleared" &&
-      receipt.customerId === customer &&
-      receipt.clearedBatchId === batchId,
+      receipt.customerId === finished.customerId &&
+      receipt.clearedBatchId === finished.batchId &&
+      receipt.clearedGeneration === finished.generation &&
+      receipt.clearedOutcome === finished.outcome &&
+      (cleared === null || receipt.cleared === cleared),
   );
 }
 
@@ -492,7 +518,12 @@ function proves(receipt: HandoverReceipt, records: readonly RecordHistory[]): bo
         )
       );
     case "desk-cleared":
-      return finished(receipt.clearedBatchId, null, [receipt.clearedOutcome], null);
+      return finished(
+        receipt.clearedBatchId,
+        receipt.clearedGeneration,
+        [receipt.clearedOutcome],
+        null,
+      );
     case "receipt-failed":
       // Our own fallback: proven by the batch it stands for. No gate counts it.
       return (

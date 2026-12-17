@@ -60,6 +60,7 @@ import {
   type WriteEffect,
   type WriteResponse,
   movedNothing,
+  RootCorruptError,
 } from "./team-handover-loop";
 import type { Preconditions } from "./team-handover-preconditions";
 import { judgeRenewal, type RenewalJudgement } from "./team-handover-renewal";
@@ -79,6 +80,8 @@ import {
   type HandoverReceipt,
   type RunReceipt,
   outcomeReasons,
+  DESK_NAMES,
+  ReceiptExistsError,
 } from "./team-handover-receipts";
 
 export const EXIT = { moved: 0, notMoved: 1, refused: 2, usage: 64 } as const;
@@ -92,7 +95,7 @@ export type DeskAsk =
       readonly kind: "desk-clear";
       readonly customerId: string;
       /** The desk or agent clearing it: a name, never a person's details. */
-      readonly clearedBy: string;
+      readonly clearedBy: (typeof DESK_NAMES)[number];
     }
   | { readonly kind: "handback"; readonly customerId: string }
   /** Chunk 4c: confirm an adopted team's first renewal; read-only. */
@@ -114,7 +117,6 @@ export type RunnerArgs = {
 const USAGE =
   "usage: HANDOVER_RUNNER_ROOT=<dir> team:handover (--canary 0|--canary 1|--next|--handback <cus>|--confirm-renewal <cus>|--desk-clear <cus> --cleared-by <desk>) --batch <id> --access-read-side cb|rails --access-delta-receipt <path> --alert-drain-proven <path> [--out <root>] [--state <root>/state] [--list]";
 const CUSTOMER_ID = /^cus_[A-Za-z0-9_]+$/;
-const DESK_NAME = /^[a-z0-9][a-z0-9_./-]{0,79}$/;
 
 /**
  * The canonical folders from the root (HANDOVER_RUNNER_ROOT). `--out` and
@@ -186,10 +188,11 @@ export function parseRunnerArgs(
   if (clear !== undefined) {
     if (!CUSTOMER_ID.test(clear))
       return { error: `--desk-clear takes a Stripe customer id\n${USAGE}` };
-    if (clearedBy === undefined || !DESK_NAME.test(clearedBy))
-      return { error: `--cleared-by takes a desk name: a-z 0-9 _ . / -\n${USAGE}` };
+    const desk = DESK_NAMES.find((name) => name === clearedBy);
+    if (desk === undefined)
+      return { error: `--cleared-by takes a desk name: ${DESK_NAMES.join(", ")}\n${USAGE}` };
     if (values.list === true) return { error: `--list goes with --canary or --next\n${USAGE}` };
-    ask = { kind: "desk-clear", customerId: clear, clearedBy };
+    ask = { kind: "desk-clear", customerId: clear, clearedBy: desk };
   } else if (handback !== undefined) {
     if (!CUSTOMER_ID.test(handback))
       return { error: `--handback takes a Stripe customer id\n${USAGE}` };
@@ -679,7 +682,7 @@ async function moveLocked(deps: RunnerDeps, args: RunnerArgs, ask: CanaryAsk, pi
     accessReadSide: args.accessReadSide,
     policy,
     // Canary 0's second handover reruns a customer: a desk stop needs the desk's clear.
-    deskCleared: before !== null && clearedByDesk(receipts, candidate.customerId, before.batchId),
+    deskCleared: before !== null && deskClearedFor(receipts, before),
   });
   if (movedNothing(outcome)) return refusedByLoop(deps, outcome);
   const after = await runStore.load();
@@ -793,8 +796,7 @@ async function plannedLocked(
     role,
     accessReadSide: args.accessReadSide,
     policy: input.policy,
-    deskCleared:
-      before !== null && clearedByDesk(input.receipts, candidate.customerId, before.batchId),
+    deskCleared: before !== null && deskClearedFor(input.receipts, before),
   });
   if (movedNothing(outcome)) return refusedByLoop(deps, outcome);
   const after = await runStore.load();
@@ -862,24 +864,40 @@ function deskClear(
 ) {
   return withLock(deps, ask.customerId, async () => {
     const saved = await deps.runStore(ask.customerId).load();
-    const outcome = saved?.step === "done" ? saved.outcome : null;
-    if (saved === null || outcome === null || !isDeskStop(outcome))
+    const done = saved === null ? null : finishedAs(saved);
+    if (saved === null || done === null) return refuse(deps, ["nothing-to-clear"]);
+    // Only proven receipts say it's cleared, for this generation and outcome (item 5).
+    const { receipts } = await provenReceipts(deps, args);
+    // A batch whose receipt failed: the desk settles it here (item 14).
+    const failed = fallbackOnly(saved, receipts);
+    if (!failed && (saved.outcome === null || !isDeskStop(saved.outcome)))
       return refuse(deps, ["nothing-to-clear"]);
-    const receipts = await loadReceipts(args.out);
-    if (clearedByDesk(receipts, ask.customerId, saved.batchId)) {
+    const cleared = failed ? "receipt-failed" : "desk-stop";
+    if (clearedByDesk(receipts, done, cleared)) {
       deps.print(`already cleared customer=${ask.customerId} batch=${saved.batchId}`);
       return EXIT.moved;
     }
-    await recordReceipt(
+    const recorded = await recordReceipt(
       args.out,
       buildDeskClearedReceipt({
         customerId: ask.customerId,
         clearedBatchId: saved.batchId,
-        clearedOutcome: outcome.kind,
+        clearedGeneration: done.generation,
+        clearedOutcome: done.outcome,
+        cleared,
         clearedBy: ask.clearedBy,
         writtenAt: deps.now(),
       }),
+    ).then(
+      () => true,
+      (error: unknown) => {
+        if (error instanceof ReceiptExistsError) return false;
+        throw error;
+      },
     );
+    // One that no record proves holds its file name: the desk's to remove.
+    if (!recorded) return refuse(deps, ["desk-cleared-receipt-on-file"]);
+    const outcome = { kind: done.outcome };
     deps.print(
       `desk-cleared customer=${ask.customerId} batch=${saved.batchId} outcome=${outcome.kind}`,
     );
@@ -1062,12 +1080,56 @@ async function readRenewal(
 // ---------------------------------------------------------------------------
 // The run
 
+/** How a done run's batch finished: its customer, batch, generation and outcome. */
+function finishedAs(run: RunRecord) {
+  const entry = run.history.findLast((finished) => finished.batchId === run.batchId);
+  if (run.step !== "done" || run.outcome === null || !entry) return null;
+  return {
+    customerId: run.customerId,
+    batchId: run.batchId,
+    generation: entry.generation,
+    outcome: run.outcome.kind,
+  };
+}
+
+/** The desk cleared this record's last batch, as it finished. */
+function deskClearedFor(receipts: readonly HandoverReceipt[], run: RunRecord) {
+  const done = finishedAs(run);
+  return done !== null && clearedByDesk(receipts, done);
+}
+
+/** A done batch whose only receipt is our fallback (item 14). */
+function fallbackOnly(run: RunRecord, receipts: readonly HandoverReceipt[]) {
+  return (
+    receipts.some(
+      (receipt) =>
+        receipt.kind === "receipt-failed" &&
+        receipt.customerId === run.customerId &&
+        receipt.batchId === run.batchId &&
+        receipt.outcome === run.outcome?.kind,
+    ) && !receiptedOnly(run, receipts)
+  );
+}
+
 /**
  * A finished run's batch has its proven receipts, for its customer, batch and
  * generation (chunk 3 r2 item 1). A planned handback's release has its planned
  * receipt; a release that didn't read back has its run receipt too (item 7).
  */
 function receipted(run: RunRecord, receipts: readonly HandoverReceipt[]) {
+  // A fallback the desk cleared settles its batch too (chunk 3 r2 item 14).
+  const done = finishedAs(run);
+  if (
+    done !== null &&
+    fallbackOnly(run, receipts) &&
+    clearedByDesk(receipts, done, "receipt-failed")
+  )
+    return true;
+  return receiptedOnly(run, receipts);
+}
+
+/** The batch's own receipts, without the desk. */
+function receiptedOnly(run: RunRecord, receipts: readonly HandoverReceipt[]) {
   const entry = run.history.findLast((finished) => finished.batchId === run.batchId);
   if (!entry) return false;
   const has = (kind: "run" | "handed-back-planned") =>
@@ -1198,13 +1260,23 @@ async function provenReceipts(deps: RunnerDeps, args: RunnerArgs) {
 
 export async function runRunner(args: RunnerArgs, deps: RunnerDeps): Promise<number> {
   // `--list` writes nothing, so it takes no lock.
-  if (args.listOnly) return runLocked(args, deps);
+  if (args.listOnly) return runChecked(args, deps);
   const lock = await deps.runnerLock();
   if (lock === null) return refuse(deps, ["runner-locked"]);
   try {
-    return await runLocked(args, deps);
+    return await runChecked(args, deps);
   } finally {
     await lock.release();
+  }
+}
+
+/** A corrupt state folder refuses, named, instead of crashing (chunk 3 r2 item 4). */
+async function runChecked(args: RunnerArgs, deps: RunnerDeps) {
+  try {
+    return await runLocked(args, deps);
+  } catch (error) {
+    if (error instanceof RootCorruptError) return refuse(deps, ["root-corrupt"]);
+    throw error;
   }
 }
 

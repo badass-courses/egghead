@@ -575,7 +575,29 @@ async function acquireLock(file: string): Promise<RunLock | null> {
   return { release: () => unlink(file) };
 }
 
-/** Every customer's run record in the state folder: the canary gate's liveness check. */
+/** A run record that won't parse, or names another customer than its file (chunk 3 r2 item 4). */
+export class RootCorruptError extends Error {
+  constructor() {
+    super("A run record in the state folder is corrupt");
+  }
+}
+
+function parseListed(name: string, text: string): RunRecord {
+  let run: RunRecord;
+  try {
+    run = parseRunRecord(text);
+  } catch {
+    throw new RootCorruptError();
+  }
+  if (`handover-run-${run.customerId}.json` !== name) throw new RootCorruptError();
+  return run;
+}
+
+/**
+ * Every customer's run record in the state folder: the canary gate's liveness
+ * check. A record that won't parse, or whose customer isn't its file's, throws
+ * RootCorruptError: a copied record must never prove another customer's run.
+ */
 export async function listRunRecords(dir: string): Promise<readonly RunRecord[]> {
   let names: string[];
   try {
@@ -586,7 +608,7 @@ export async function listRunRecords(dir: string): Promise<readonly RunRecord[]>
   }
   const files = names.filter((name) => /^handover-run-cus_[A-Za-z0-9_]+\.json$/.test(name));
   return Promise.all(
-    files.map(async (name) => parseRunRecord(await readFile(path.join(dir, name), "utf8"))),
+    files.map(async (name) => parseListed(name, await readFile(path.join(dir, name), "utf8"))),
   );
 }
 

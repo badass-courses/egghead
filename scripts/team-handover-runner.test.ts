@@ -17,8 +17,11 @@ import {
   fileRunStore,
   listRunRecords,
   type ReleaseFacts,
+  RootCorruptError,
 } from "./team-handover-loop";
 import {
+  buildDeskClearedReceipt,
+  clearedByDesk,
   buildReceiptFailedReceipt,
   buildRunReceipt,
   fileKey,
@@ -553,23 +556,27 @@ await test("run: a customer whose lock is held refuses, and the lock is never ta
 await test("args: --desk-clear names one customer and who clears it, with nothing else to pick", () => {
   const base = ["--batch", "b-1", "--out", "/o", "--access-read-side", "cb"];
   const ok = parseRunnerArgs(
-    ["--desk-clear", "cus_alpha", "--cleared-by", "egghead/desk", ...base],
+    ["--desk-clear", "cus_alpha", "--cleared-by", "egghead-desk", ...base],
     "/o",
   );
   assert.ok(!("error" in ok));
   assert.deepEqual(ok.ask, {
     kind: "desk-clear",
     customerId: "cus_alpha",
-    clearedBy: "egghead/desk",
+    clearedBy: "egghead-desk",
   });
   for (const bad of [
     ["--desk-clear", "cus_alpha", ...base],
-    ["--cleared-by", "egghead/desk", "--next", ...base],
-    ["--desk-clear", "cus_alpha", "--cleared-by", "egghead/desk", "--next", ...base],
-    ["--desk-clear", "cus_alpha", "--cleared-by", "egghead/desk", "--list", ...base],
-    ["--desk-clear", "ada@example.com", "--cleared-by", "egghead/desk", ...base],
+    ["--cleared-by", "egghead-desk", "--next", ...base],
+    ["--desk-clear", "cus_alpha", "--cleared-by", "egghead-desk", "--next", ...base],
+    ["--desk-clear", "cus_alpha", "--cleared-by", "egghead-desk", "--list", ...base],
+    ["--desk-clear", "ada@example.com", "--cleared-by", "egghead-desk", ...base],
     ["--desk-clear", "cus_alpha", "--cleared-by", "Ada Lovelace", ...base],
-    ["--desk-clear", "cus_alpha", "--cleared-by", "egghead/desk", "--batch", "b", "--out", "/o"],
+    // A person's name, or a desk off the allowlist (chunk 3 r2 item 16).
+    ["--desk-clear", "cus_alpha", "--cleared-by", "jane.doe", ...base],
+    ["--desk-clear", "cus_alpha", "--cleared-by", "egghead/desk", ...base],
+    ["--desk-clear", "cus_alpha", "--cleared-by", "some-other-desk", ...base],
+    ["--desk-clear", "cus_alpha", "--cleared-by", "egghead-desk", "--batch", "b", "--out", "/o"],
   ])
     assert.ok("error" in parseRunnerArgs(bad, "/o"), bad.join(" "));
 });
@@ -580,7 +587,7 @@ await test("run: --desk-clear clears one customer's desk stop with a value-free 
     adopt: () => ({ status: "held", holds: ["roster_unmapped"] }),
   });
   const clear = w.args({
-    ask: { kind: "desk-clear", customerId: "cus_alpha", clearedBy: "egghead/desk" },
+    ask: { kind: "desk-clear", customerId: "cus_alpha", clearedBy: "egghead-desk" },
   });
   // Nothing has stopped yet: nothing to clear, nothing written.
   assert.equal(await runRunner(clear, w.deps), EXIT.refused);
@@ -602,8 +609,10 @@ await test("run: --desk-clear clears one customer's desk stop with a value-free 
       kind: "desk-cleared",
       customerId: "cus_alpha",
       clearedBatchId: "batch-1",
+      clearedGeneration: 2,
       clearedOutcome: "handed-back",
-      clearedBy: "egghead/desk",
+      cleared: "desk-stop",
+      clearedBy: "egghead-desk",
       writtenAt: 0,
     },
   );
@@ -791,7 +800,7 @@ await test("run: a second run while the runner's lock is held refuses, writing n
   assert.deepEqual(w.log, [], "no preconditions, sweep or customer read");
   assert.deepEqual(w.writes, []);
   const desk = w.args({
-    ask: { kind: "desk-clear", customerId: "cus_alpha", clearedBy: "egghead/desk" },
+    ask: { kind: "desk-clear", customerId: "cus_alpha", clearedBy: "egghead-desk" },
   });
   assert.equal(await runRunner(desk, w.deps), EXIT.refused, "desk commands take it too");
   assert.equal(await runRunner(w.args({ listOnly: true }), w.deps), EXIT.moved);
@@ -1286,7 +1295,7 @@ await test("run: a stop the desk cleared doesn't let its batch run again (r2 ite
   });
   assert.equal(await runRunner(w.args(), w.deps), EXIT.notMoved);
   const clear = w.args({
-    ask: { kind: "desk-clear", customerId: "cus_alpha", clearedBy: "egghead/desk" },
+    ask: { kind: "desk-clear", customerId: "cus_alpha", clearedBy: "egghead-desk" },
     batchId: "clear-1",
   });
   assert.equal(await runRunner(clear, w.deps), EXIT.moved);
@@ -1670,4 +1679,105 @@ await test("run: a confirm after a handback refuses, even with a renewal on file
     EXIT.refused,
   );
   assert.equal(v.alerts.at(-1), 'alert=handover-runner-refused {"reasons":"batch-already-used"}');
+});
+
+// ---------------------------------------------------------------------------
+// Chunk 3 r2 items 4, 5, 14: the records scan and the desk clear
+
+await test("run: a record under another customer's file name, or one that won't parse, refuses root-corrupt (r2 item 4)", async () => {
+  const w = await world();
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  const text = await readFile(path.join(w.out, "handover-run-cus_alpha.json"), "utf8");
+  // A copy that would prove ALPHA's run for BETA.
+  await writeFile(path.join(w.out, "handover-run-cus_beta.json"), text);
+  await assert.rejects(listRunRecords(w.out), RootCorruptError);
+  const writes = [...w.writes];
+  assert.equal(await runRunner(w.args({ batchId: "batch-2" }), w.deps), EXIT.refused);
+  assert.equal(w.alerts.at(-1), 'alert=handover-runner-refused {"reasons":"root-corrupt"}');
+  await writeFile(path.join(w.out, "handover-run-cus_beta.json"), "{");
+  assert.equal(await runRunner(w.args({ batchId: "batch-2" }), w.deps), EXIT.refused);
+  assert.equal(w.alerts.at(-1), 'alert=handover-runner-refused {"reasons":"root-corrupt"}');
+  assert.deepEqual(w.writes, writes);
+});
+
+await test("run: a desk clear no record proves never counts as cleared (r2 item 5)", async () => {
+  const w = await world({
+    people: [ALPHA],
+    adopt: () => ({ status: "held", holds: ["roster_unmapped"] }),
+  });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.notMoved);
+  // A desk-cleared receipt for the stopped batch, at another generation: unproven.
+  await recordReceipt(
+    w.out,
+    buildDeskClearedReceipt({
+      customerId: "cus_alpha",
+      clearedBatchId: "batch-1",
+      clearedGeneration: 7,
+      clearedOutcome: "handed-back",
+      cleared: "desk-stop",
+      clearedBy: "egghead-desk",
+      writtenAt: T0,
+    }),
+  );
+  const clear = w.args({
+    ask: { kind: "desk-clear", customerId: "cus_alpha", clearedBy: "egghead-desk" },
+    batchId: "clear-1",
+  });
+  assert.equal(await runRunner(clear, w.deps), EXIT.refused);
+  assert.ok(!w.printed.some((line) => line.startsWith("already cleared")));
+  assert.equal(
+    w.alerts.at(-1),
+    'alert=handover-runner-refused {"reasons":"desk-cleared-receipt-on-file"}',
+  );
+  // Reported as a receipt no record proves.
+  assert.ok(w.alerts.includes('alert=handover-receipt-unproven {"count":1}'), w.alerts.join("\n"));
+});
+
+await test("run: the desk settles a batch whose receipt failed, once, and the gate moves on (r2 item 14)", async () => {
+  const w = await world({ people: [ALPHA], organizationFor: () => "org with space" });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  assert.equal(await runRunner(w.args({ batchId: "batch-2" }), w.deps), EXIT.refused);
+  assert.equal(w.alerts.at(-1), 'alert=handover-runner-refused {"reasons":"run-receipt-missing"}');
+  const clear = w.args({
+    ask: { kind: "desk-clear", customerId: "cus_alpha", clearedBy: "rails-off-boss" },
+    batchId: "clear-1",
+  });
+  assert.equal(await runRunner(clear, w.deps), EXIT.moved, w.printed.join("\n"));
+  assert.ok(w.printed.includes("desk-cleared customer=cus_alpha batch=batch-1 outcome=adopted"));
+  const cleared = (await loadReceipts(w.out)).find((receipt) => receipt.kind === "desk-cleared");
+  assert.ok(cleared?.kind === "desk-cleared");
+  assert.equal(cleared.cleared, "receipt-failed");
+  assert.equal(cleared.clearedGeneration, 1);
+  assert.equal(await runRunner(clear, w.deps), EXIT.moved);
+  assert.ok(w.printed.includes("already cleared customer=cus_alpha batch=batch-1"));
+  // Settled: the gate no longer waits on its receipt.
+  w.printed.length = 0;
+  await runRunner(w.args({ batchId: "batch-3" }), w.deps);
+  assert.ok(!w.printed.some((line) => line.startsWith("receipt missing")), w.printed.join("\n"));
+  assert.ok(!w.alerts.at(-1)?.includes("run-receipt-missing"), w.alerts.at(-1));
+});
+
+await test("receipts: a desk clear counts for its batch only as it finished: generation, outcome, kind (r2 items 5, 14)", () => {
+  const clear = buildDeskClearedReceipt({
+    customerId: "cus_alpha",
+    clearedBatchId: "batch-1",
+    clearedGeneration: 2,
+    clearedOutcome: "handed-back",
+    cleared: "desk-stop",
+    clearedBy: "egghead-desk",
+    writtenAt: T0,
+  });
+  const done = {
+    customerId: "cus_alpha",
+    batchId: "batch-1",
+    generation: 2,
+    outcome: "handed-back",
+  } as const;
+  assert.equal(clearedByDesk([clear], done), true);
+  assert.equal(clearedByDesk([clear], done, "desk-stop"), true);
+  assert.equal(clearedByDesk([clear], done, "receipt-failed"), false);
+  assert.equal(clearedByDesk([clear], { ...done, generation: 3 }), false);
+  assert.equal(clearedByDesk([clear], { ...done, outcome: "needs-operator" }), false);
+  assert.equal(clearedByDesk([clear], { ...done, batchId: "batch-2" }), false);
+  assert.equal(clearedByDesk([clear], { ...done, customerId: "cus_beta" }), false);
 });
