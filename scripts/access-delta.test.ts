@@ -4966,6 +4966,31 @@ void describe("R5: the import skips teams CourseBuilder adopted (pure)", () => {
       assert.deepEqual(user?.underGrant ?? [], [], rails);
     }
   });
+
+  void test("PR 186: the shadow also drops an adopted source whose Rails account maps to another organization", () => {
+    // The adopted team's CourseBuilder organization is not the one Rails' account
+    // projects to, so only the source ties Rails' seats on 9004 to the team.
+    const elsewhere: CbSnapshot = {
+      ...adopted,
+      handedOver: [{ sourceId: ADOPTED_SUB, organizationId: ids.org("7999") }],
+    };
+    const shadowBefore = analyze(railsExport, elsewhere, NOW_MS).before;
+    // No Rails seat on the adopted source is counted for anyone.
+    const seatedOnAdopted = shadowBefore.users.filter((row) =>
+      Object.values(row.railsSays)
+        .flat()
+        .some((why) => why.startsWith(`account subscription ${ADOPTED_SUB} `)),
+    );
+    assert.deepEqual(
+      seatedOnAdopted.map((row) => row.railsUserIds),
+      [],
+    );
+    // So 107, removed in CourseBuilder but still seated in Rails, is not under-granted.
+    for (const rails of ["106", "107"]) {
+      const user = shadowBefore.users.find((row) => row.railsUserIds.includes(rails));
+      assert.deepEqual(user?.underGrant ?? [], [], rails);
+    }
+  });
 });
 
 void describe("R5: the handover marker (pure)", () => {
