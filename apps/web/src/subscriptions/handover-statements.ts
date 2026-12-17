@@ -1,5 +1,6 @@
 // The team handover writer's exact-match allowlist (team-seats S5, review r1 R6).
-// Only `handover-store.ts` uses this writer (`getHandoverDatabase`). Every
+// Only `handover-store.ts` uses this writer (`getHandoverDatabase`). The
+// preview's reads are plain selects (no lock, no write). Every
 // mutation names explicit ids that the same transaction selected FOR UPDATE and
 // validated first; there is no update by source or other predicate. Captured
 // from the driver against a disposable MySQL rehearsal; do not learn new
@@ -36,6 +37,16 @@ export const HANDOVER_STATEMENTS: readonly string[] = [
   "update `egghead_OrganizationMembership` set `fields` = JSON_SET(COALESCE(`egghead_OrganizationMembership`.`fields`, JSON_OBJECT()), '$.hasAccountMemberRole', CAST('true' AS JSON)) where `egghead_OrganizationMembership`.`id` in (?)",
   "update `egghead_Subscription` set `fields` = ? where `egghead_Subscription`.`id` = ?",
   "update `egghead_Subscription` set `organizationId` = ?, `status` = ?, `fields` = ? where `egghead_Subscription`.`id` = ?",
+  // previewHandover (s5 runner): the same reads, select-only, with no lock.
+  "SELECT sourceId FROM GrantSubscriptionMap WHERE stripeSubscriptionId = ?",
+  "select `id`, `merchantCustomerId`, `merchantProductId` from `egghead_MerchantSubscription` where `egghead_MerchantSubscription`.`identifier` = ? limit ?",
+  "select `id`, `productId`, `organizationId`, `fields` from `egghead_Subscription` where `egghead_Subscription`.`merchantSubscriptionId` = ? limit ?",
+  "select `identifier`, `userId` from `egghead_MerchantCustomer` where `egghead_MerchantCustomer`.`id` = ? limit ?",
+  "select `id`, `entitlementType`, `userId`, `organizationId`, `organizationMembershipId`, `createdAt`, `expiresAt` from `egghead_Entitlement` where (`egghead_Entitlement`.`sourceType` = ? and `egghead_Entitlement`.`sourceId` = ? and `egghead_Entitlement`.`deletedAt` is null) order by `egghead_Entitlement`.`id` limit ?",
+  "select `id`, `userId`, `fields` from `egghead_OrganizationMembership` where `egghead_OrganizationMembership`.`organizationId` = ? order by `egghead_OrganizationMembership`.`id` limit ?",
+  "select `id` from `egghead_Entitlement` where (`egghead_Entitlement`.`organizationId` = ? and `egghead_Entitlement`.`deletedAt` is null) order by `egghead_Entitlement`.`id` limit ?",
+  "select `id`, `userId` from `egghead_MerchantCustomer` where `egghead_MerchantCustomer`.`identifier` = ? limit ?",
+  "select `id`, `userId`, `organizationId`, `entitlementType`, `sourceType`, `sourceId` from `egghead_Entitlement` where `egghead_Entitlement`.`id` in (?) order by `egghead_Entitlement`.`id`",
 ];
 const handoverStatements = new Set(HANDOVER_STATEMENTS);
 

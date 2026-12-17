@@ -79,6 +79,7 @@ import { assertMembershipWritesAllowed, assertTeamWritesAllowed } from "./write-
 
 const id = z.string().min(1).max(191);
 const stripeSubscriptionIdSchema = z.string().regex(/^sub_[A-Za-z0-9_]+$/);
+const stripeCustomerIdSchema = z.string().regex(/^cus_[A-Za-z0-9_]+$/);
 const adoptSchema = z.object({
   stripeSubscriptionId: stripeSubscriptionIdSchema,
   /** The CourseBuilder product the team row points at (the Pro membership). */
@@ -114,10 +115,33 @@ const roles = z
 /** A team holds at most 100 seats; four times that is far past any real roster. */
 const READ_LIMIT = MAX_TEAM_SEATS * 4;
 
+/**
+ * Adoption locks what it reads (FOR UPDATE); the runner's preview reads the same
+ * rows with no lock. Both build the same query, so the only difference in the
+ * statement text is the trailing `for update`.
+ */
+type Lockable<T> = PromiseLike<T> & { for(strength: "update"): PromiseLike<T> };
+function lockIf<T>(lock: boolean, query: Lockable<T>): PromiseLike<T> {
+  return lock ? query.for("update") : query;
+}
+
 export type AdoptResult =
   | { readonly status: "adopted" | "already-adopted"; readonly subscriptionId: string }
   | { readonly status: "held"; readonly holds: readonly HandoverHold[] }
   | { readonly status: "not-owner" | "not-mapped" };
+/** What adoption would do now; ids and counts only. */
+export type AdoptPreview =
+  | {
+      readonly status: "would-adopt";
+      readonly organizationId: string;
+      readonly seats: number;
+      readonly grantsWritten: number;
+      readonly grantsClosed: number;
+      readonly membershipsCleared: number;
+    }
+  | { readonly status: "already-adopted"; readonly subscriptionId: string }
+  | { readonly status: "held"; readonly holds: readonly HandoverHold[] }
+  | { readonly status: "not-mapped" };
 export type ReleaseResult =
   | {
       readonly status: "released";
@@ -156,10 +180,12 @@ function assertSnapshot(snapshot: SubscriptionSnapshot, stripeSubscriptionId: st
  * is not part of the contract: it starts at `existingRow`, and a released
  * marker only hands a team back to the import.
  */
-async function mappedSource(transaction: Transaction, stripeSubscriptionId: string) {
+async function mappedSource(transaction: Transaction, stripeSubscriptionId: string, lock = true) {
   const [rows] = mapRows.parse(
     await transaction.execute(
-      sql`SELECT sourceId FROM GrantSubscriptionMap WHERE stripeSubscriptionId = ${stripeSubscriptionId} FOR UPDATE`,
+      lock
+        ? sql`SELECT sourceId FROM GrantSubscriptionMap WHERE stripeSubscriptionId = ${stripeSubscriptionId} FOR UPDATE`
+        : sql`SELECT sourceId FROM GrantSubscriptionMap WHERE stripeSubscriptionId = ${stripeSubscriptionId}`,
     ),
   );
   const sourceId = rows[0]?.sourceId;
@@ -167,31 +193,35 @@ async function mappedSource(transaction: Transaction, stripeSubscriptionId: stri
 }
 
 /** The handover rows for a Stripe subscription, locked, with their bound identity. */
-async function existingRow(transaction: Transaction, stripeSubscriptionId: string) {
-  const merchants = await transaction
-    .select({
-      id: merchantSubscription.id,
-      merchantCustomerId: merchantSubscription.merchantCustomerId,
-      merchantProductId: merchantSubscription.merchantProductId,
-    })
-    .from(merchantSubscription)
-    .where(eq(merchantSubscription.identifier, stripeSubscriptionId))
-    .limit(2)
-    .for("update");
+async function existingRow(transaction: Transaction, stripeSubscriptionId: string, lock = true) {
+  const merchants = await lockIf(
+    lock,
+    transaction
+      .select({
+        id: merchantSubscription.id,
+        merchantCustomerId: merchantSubscription.merchantCustomerId,
+        merchantProductId: merchantSubscription.merchantProductId,
+      })
+      .from(merchantSubscription)
+      .where(eq(merchantSubscription.identifier, stripeSubscriptionId))
+      .limit(2),
+  );
   if (merchants.length > 1) collision("Several merchant subscriptions share a Stripe id");
   const merchant = merchants[0];
   if (!merchant) return null;
-  const rows = await transaction
-    .select({
-      id: subscription.id,
-      productId: subscription.productId,
-      organizationId: subscription.organizationId,
-      fields: subscription.fields,
-    })
-    .from(subscription)
-    .where(eq(subscription.merchantSubscriptionId, merchant.id))
-    .limit(2)
-    .for("update");
+  const rows = await lockIf(
+    lock,
+    transaction
+      .select({
+        id: subscription.id,
+        productId: subscription.productId,
+        organizationId: subscription.organizationId,
+        fields: subscription.fields,
+      })
+      .from(subscription)
+      .where(eq(subscription.merchantSubscriptionId, merchant.id))
+      .limit(2),
+  );
   const row = rows[0];
   if (rows.length !== 1 || !row) collision("The merchant subscription has no single row");
   const fields = fieldsSchema.safeParse(row.fields ?? {});
@@ -201,12 +231,14 @@ async function existingRow(transaction: Transaction, stripeSubscriptionId: strin
   const record = recordSchema.safeParse(fields.data["handover"]);
   if (!record.success) collision("The handover record does not decode");
   const [customer] = merchant.merchantCustomerId
-    ? await transaction
-        .select({ identifier: merchantCustomer.identifier, userId: merchantCustomer.userId })
-        .from(merchantCustomer)
-        .where(eq(merchantCustomer.id, merchant.merchantCustomerId))
-        .limit(1)
-        .for("update")
+    ? await lockIf(
+        lock,
+        transaction
+          .select({ identifier: merchantCustomer.identifier, userId: merchantCustomer.userId })
+          .from(merchantCustomer)
+          .where(eq(merchantCustomer.id, merchant.merchantCustomerId))
+          .limit(1),
+      )
     : [];
   return {
     merchant,
@@ -261,26 +293,29 @@ function lockProjection(
   transaction: Transaction,
   stripeSubscriptionId: string,
   userIds: readonly string[],
+  lock = true,
 ) {
   if (userIds.length === 0 || userIds.length > HANDOVER_ID_LIST_LIMIT) return Promise.resolve([]);
-  return transaction
-    .select({
-      id: entitlements.id,
-      userId: entitlements.userId,
-      organizationId: entitlements.organizationId,
-      entitlementType: entitlements.entitlementType,
-      sourceType: entitlements.sourceType,
-      sourceId: entitlements.sourceId,
-    })
-    .from(entitlements)
-    .where(
-      inArray(
-        entitlements.id,
-        userIds.map((userId) => subscriptionGrantId(stripeSubscriptionId, userId)),
-      ),
-    )
-    .orderBy(entitlements.id)
-    .for("update");
+  return lockIf(
+    lock,
+    transaction
+      .select({
+        id: entitlements.id,
+        userId: entitlements.userId,
+        organizationId: entitlements.organizationId,
+        entitlementType: entitlements.entitlementType,
+        sourceType: entitlements.sourceType,
+        sourceId: entitlements.sourceId,
+      })
+      .from(entitlements)
+      .where(
+        inArray(
+          entitlements.id,
+          userIds.map((userId) => subscriptionGrantId(stripeSubscriptionId, userId)),
+        ),
+      )
+      .orderBy(entitlements.id),
+  );
 }
 
 /** Write the projection by id: insert new rows, reopen this subscription's own closed rows. */
@@ -316,6 +351,211 @@ async function whenAny(ids: readonly string[], write: (ids: string[]) => Promise
   if (ids.length > 0) await write([...ids]);
 }
 
+type AdoptInput = z.infer<typeof adoptSchema>;
+
+/**
+ * Adoption's reads and plan, shared by `adoptHandedOver` (locked, inside its
+ * write transaction) and `previewHandover` (unlocked, writing nothing). With
+ * `lock` the statements are adoption's exactly; without it each drops only its
+ * trailing `for update`. Returns why it stops, or everything adoption writes from.
+ */
+async function assessAdoption(
+  transaction: Transaction,
+  input: {
+    parsed: AdoptInput;
+    snapshot: SubscriptionSnapshot;
+    customerId: string;
+    clock: () => number;
+    lock: boolean;
+  },
+) {
+  const { parsed, snapshot, customerId, lock } = input;
+  const ids = handoverRowIds(parsed.stripeSubscriptionId, customerId);
+  const sourceId = await mappedSource(transaction, parsed.stripeSubscriptionId, lock);
+  if (!sourceId) return { status: "not-mapped" } as const;
+  const existing = await existingRow(transaction, parsed.stripeSubscriptionId, lock);
+  if (existing && existing.record.sourceId !== sourceId)
+    collision("The row was adopted from another Rails source");
+  if (existing?.record.state === "adopted") {
+    // r2 F-c: adopted for another customer is a collision, not a replay.
+    if (existing.customerIdentifier !== customerId)
+      collision("The adopted row belongs to another customer");
+    return { status: "already-adopted", subscriptionId: existing.subscriptionId } as const;
+  }
+
+  const products = await transaction
+    .select({
+      id: merchantProduct.id,
+      merchantAccountId: merchantProduct.merchantAccountId,
+    })
+    .from(merchantProduct)
+    .where(and(eq(merchantProduct.productId, parsed.productId), eq(merchantProduct.status, 1)))
+    .limit(2);
+  const product = products[0];
+  if (products.length !== 1 || !product)
+    collision("The handover product has no single active merchant product");
+  // R9: a re-adoption keeps its rows only for the same customer and product.
+  if (
+    existing &&
+    (existing.customerIdentifier !== customerId ||
+      existing.merchant.merchantProductId !== product.id ||
+      existing.productId !== parsed.productId)
+  )
+    return { status: "held", holds: ["readoption_identity_changed"] } as const;
+
+  const grants = await lockIf(
+    lock,
+    transaction
+      .select({
+        id: entitlements.id,
+        entitlementType: entitlements.entitlementType,
+        userId: entitlements.userId,
+        organizationId: entitlements.organizationId,
+        organizationMembershipId: entitlements.organizationMembershipId,
+        createdAt: entitlements.createdAt,
+        expiresAt: entitlements.expiresAt,
+      })
+      .from(entitlements)
+      .where(
+        and(
+          eq(entitlements.sourceType, IMPORTED_SUBSCRIPTION_SOURCE),
+          eq(entitlements.sourceId, sourceId),
+          isNull(entitlements.deletedAt),
+        ),
+      )
+      .orderBy(entitlements.id)
+      .limit(READ_LIMIT),
+  );
+  const organizationId = grants[0]?.organizationId ?? null;
+  const membershipRows = organizationId
+    ? await lockIf(
+        lock,
+        transaction
+          .select({
+            id: organizationMemberships.id,
+            userId: organizationMemberships.userId,
+            fields: organizationMemberships.fields,
+          })
+          .from(organizationMemberships)
+          .where(eq(organizationMemberships.organizationId, organizationId))
+          .orderBy(organizationMemberships.id)
+          .limit(READ_LIMIT),
+      )
+    : [];
+  const organizationGrants = organizationId
+    ? await lockIf(
+        lock,
+        transaction
+          .select({ id: entitlements.id })
+          .from(entitlements)
+          .where(
+            and(eq(entitlements.organizationId, organizationId), isNull(entitlements.deletedAt)),
+          )
+          .orderBy(entitlements.id)
+          .limit(READ_LIMIT),
+      )
+    : [];
+  const [customer] = await lockIf(
+    lock,
+    transaction
+      .select({ id: merchantCustomer.id, userId: merchantCustomer.userId })
+      .from(merchantCustomer)
+      .where(eq(merchantCustomer.identifier, customerId))
+      .limit(1),
+  );
+  const projectionLocked = await lockProjection(
+    transaction,
+    parsed.stripeSubscriptionId,
+    [...new Set(grants.flatMap((grant) => (grant.userId === null ? [] : [grant.userId])))],
+    lock,
+  );
+  // r2 N6: every lock is held before the clock is read, so a lock wait
+  // can't carry the paid-through and stale checks past their moment.
+  const now = input.clock();
+  const planned = planHandoverAdoption({
+    grants,
+    memberships: membershipRows.map((row) => {
+      const parsedRoles = roles.safeParse(row.fields ?? {});
+      return {
+        id: row.id,
+        userId: row.userId || null,
+        roles: parsedRoles.success
+          ? {
+              owner: parsedRoles.data.hasAccountOwnerRole === true,
+              member: parsedRoles.data.hasAccountMemberRole === true,
+            }
+          : null,
+      };
+    }),
+    organizationGrantIds: organizationGrants.map((row) => row.id),
+    truncated:
+      grants.length >= READ_LIMIT ||
+      membershipRows.length >= READ_LIMIT ||
+      organizationGrants.length >= READ_LIMIT,
+    snapshot,
+    railsHolders: parsed.railsHolders,
+    billingInFlight: parsed.billingInFlight,
+    scheduleActive: parsed.scheduleActive,
+    now,
+  });
+  if (planned.status === "held") return planned;
+  const { plan } = planned;
+  if (customer && customer.userId !== plan.ownerId)
+    return { status: "held", holds: ["customer_owner_conflict"] } as const;
+
+  const subscriptionId = existing?.subscriptionId ?? ids.subscription;
+  const rows = projectionRows({
+    plan,
+    subscriptionId,
+    productId: parsed.productId,
+    stripeSubscriptionId: parsed.stripeSubscriptionId,
+    now,
+  });
+  if (rows.some((row) => !row.organizationMembershipId))
+    collision("A roster member has no locked membership");
+  // r3 B4: a re-adoption reopens only its own rows as it would write them:
+  // this subscription's source and the same entitlement type. Never reopen
+  // a row whose type changed while it was closed.
+  const expectedType = new Map(rows.map((row) => [row.id, row.entitlementType]));
+  if (
+    existing &&
+    projectionLocked.some(
+      (row) =>
+        row.sourceType !== STRIPE_SUBSCRIPTION_SOURCE ||
+        row.sourceId !== subscriptionId ||
+        (expectedType.has(row.id) && row.entitlementType !== expectedType.get(row.id)),
+    )
+  )
+    return { status: "held", holds: ["readoption_identity_changed"] } as const;
+  // A row with a projection id belongs to this subscription and user, or
+  // it is someone else's data under a colliding id.
+  const projected = new Map(rows.map((row) => [row.id, row.userId]));
+  if (
+    projectionLocked.some(
+      (row) =>
+        row.sourceType !== STRIPE_SUBSCRIPTION_SOURCE ||
+        row.sourceId !== subscriptionId ||
+        projected.get(row.id) !== row.userId,
+    )
+  )
+    collision("A projection id names another grant");
+  // r2 N3: a re-adoption reopens its own grants only in this organization.
+  if (projectionLocked.some((row) => row.organizationId !== plan.organizationId))
+    return { status: "held", holds: ["readoption_organization_changed"] } as const;
+  return {
+    status: "ready" as const,
+    sourceId,
+    existing,
+    product,
+    customer,
+    plan,
+    rows,
+    projectionLocked,
+    subscriptionId,
+    now,
+  };
+}
+
 export function createHandoverStore(database: Database, clock: () => number = Date.now) {
   return {
     async adoptHandedOver(
@@ -343,171 +583,25 @@ export function createHandoverStore(database: Database, clock: () => number = Da
         const ids = handoverRowIds(parsed.stripeSubscriptionId, customerId);
 
         return database.transaction(async (transaction): Promise<AdoptResult> => {
-          const sourceId = await mappedSource(transaction, parsed.stripeSubscriptionId);
-          if (!sourceId) return { status: "not-mapped" };
-          const existing = await existingRow(transaction, parsed.stripeSubscriptionId);
-          if (existing && existing.record.sourceId !== sourceId)
-            collision("The row was adopted from another Rails source");
-          if (existing?.record.state === "adopted") {
-            // r2 F-c: adopted for another customer is a collision, not a replay.
-            if (existing.customerIdentifier !== customerId)
-              collision("The adopted row belongs to another customer");
-            return { status: "already-adopted", subscriptionId: existing.subscriptionId };
-          }
-
-          const products = await transaction
-            .select({
-              id: merchantProduct.id,
-              merchantAccountId: merchantProduct.merchantAccountId,
-            })
-            .from(merchantProduct)
-            .where(
-              and(eq(merchantProduct.productId, parsed.productId), eq(merchantProduct.status, 1)),
-            )
-            .limit(2);
-          const product = products[0];
-          if (products.length !== 1 || !product)
-            collision("The handover product has no single active merchant product");
-          // R9: a re-adoption keeps its rows only for the same customer and product.
-          if (
-            existing &&
-            (existing.customerIdentifier !== customerId ||
-              existing.merchant.merchantProductId !== product.id ||
-              existing.productId !== parsed.productId)
-          )
-            return { status: "held", holds: ["readoption_identity_changed"] };
-
-          const grants = await transaction
-            .select({
-              id: entitlements.id,
-              entitlementType: entitlements.entitlementType,
-              userId: entitlements.userId,
-              organizationId: entitlements.organizationId,
-              organizationMembershipId: entitlements.organizationMembershipId,
-              createdAt: entitlements.createdAt,
-              expiresAt: entitlements.expiresAt,
-            })
-            .from(entitlements)
-            .where(
-              and(
-                eq(entitlements.sourceType, IMPORTED_SUBSCRIPTION_SOURCE),
-                eq(entitlements.sourceId, sourceId),
-                isNull(entitlements.deletedAt),
-              ),
-            )
-            .orderBy(entitlements.id)
-            .limit(READ_LIMIT)
-            .for("update");
-          const organizationId = grants[0]?.organizationId ?? null;
-          const membershipRows = organizationId
-            ? await transaction
-                .select({
-                  id: organizationMemberships.id,
-                  userId: organizationMemberships.userId,
-                  fields: organizationMemberships.fields,
-                })
-                .from(organizationMemberships)
-                .where(eq(organizationMemberships.organizationId, organizationId))
-                .orderBy(organizationMemberships.id)
-                .limit(READ_LIMIT)
-                .for("update")
-            : [];
-          const organizationGrants = organizationId
-            ? await transaction
-                .select({ id: entitlements.id })
-                .from(entitlements)
-                .where(
-                  and(
-                    eq(entitlements.organizationId, organizationId),
-                    isNull(entitlements.deletedAt),
-                  ),
-                )
-                .orderBy(entitlements.id)
-                .limit(READ_LIMIT)
-                .for("update")
-            : [];
-          const [customer] = await transaction
-            .select({ id: merchantCustomer.id, userId: merchantCustomer.userId })
-            .from(merchantCustomer)
-            .where(eq(merchantCustomer.identifier, customerId))
-            .limit(1)
-            .for("update");
-          const projectionLocked = await lockProjection(transaction, parsed.stripeSubscriptionId, [
-            ...new Set(grants.flatMap((grant) => (grant.userId === null ? [] : [grant.userId]))),
-          ]);
-          // r2 N6: every lock is held before the clock is read, so a lock wait
-          // can't carry the paid-through and stale checks past their moment.
-          const now = clock();
-          const planned = planHandoverAdoption({
-            grants,
-            memberships: membershipRows.map((row) => {
-              const parsedRoles = roles.safeParse(row.fields ?? {});
-              return {
-                id: row.id,
-                userId: row.userId || null,
-                roles: parsedRoles.success
-                  ? {
-                      owner: parsedRoles.data.hasAccountOwnerRole === true,
-                      member: parsedRoles.data.hasAccountMemberRole === true,
-                    }
-                  : null,
-              };
-            }),
-            organizationGrantIds: organizationGrants.map((row) => row.id),
-            truncated:
-              grants.length >= READ_LIMIT ||
-              membershipRows.length >= READ_LIMIT ||
-              organizationGrants.length >= READ_LIMIT,
+          const assessed = await assessAdoption(transaction, {
+            parsed,
             snapshot,
-            railsHolders: parsed.railsHolders,
-            billingInFlight: parsed.billingInFlight,
-            scheduleActive: parsed.scheduleActive,
-            now,
+            customerId,
+            clock,
+            lock: true,
           });
-          if (planned.status === "held") return planned;
-          const { plan } = planned;
-          if (customer && customer.userId !== plan.ownerId)
-            return { status: "held", holds: ["customer_owner_conflict"] };
-
-          const subscriptionId = existing?.subscriptionId ?? ids.subscription;
-          const rows = projectionRows({
+          if (assessed.status !== "ready") return assessed;
+          const {
+            sourceId,
+            existing,
+            product,
+            customer,
             plan,
+            rows,
+            projectionLocked,
             subscriptionId,
-            productId: parsed.productId,
-            stripeSubscriptionId: parsed.stripeSubscriptionId,
             now,
-          });
-          if (rows.some((row) => !row.organizationMembershipId))
-            collision("A roster member has no locked membership");
-          // r3 B4: a re-adoption reopens only its own rows as it would write them:
-          // this subscription's source and the same entitlement type. Never reopen
-          // a row whose type changed while it was closed.
-          const expectedType = new Map(rows.map((row) => [row.id, row.entitlementType]));
-          if (
-            existing &&
-            projectionLocked.some(
-              (row) =>
-                row.sourceType !== STRIPE_SUBSCRIPTION_SOURCE ||
-                row.sourceId !== subscriptionId ||
-                (expectedType.has(row.id) && row.entitlementType !== expectedType.get(row.id)),
-            )
-          )
-            return { status: "held", holds: ["readoption_identity_changed"] };
-          // A row with a projection id belongs to this subscription and user, or
-          // it is someone else's data under a colliding id.
-          const projected = new Map(rows.map((row) => [row.id, row.userId]));
-          if (
-            projectionLocked.some(
-              (row) =>
-                row.sourceType !== STRIPE_SUBSCRIPTION_SOURCE ||
-                row.sourceId !== subscriptionId ||
-                projected.get(row.id) !== row.userId,
-            )
-          )
-            collision("A projection id names another grant");
-          // r2 N3: a re-adoption reopens its own grants only in this organization.
-          if (projectionLocked.some((row) => row.organizationId !== plan.organizationId))
-            return { status: "held", holds: ["readoption_organization_changed"] };
+          } = assessed;
 
           const record: HandoverRecord = {
             state: "adopted",
@@ -586,6 +680,45 @@ export function createHandoverStore(database: Database, clock: () => number = Da
           );
           return { status: "adopted", subscriptionId };
         });
+      });
+    },
+
+    /**
+     * The runner's preview (s5 runner scope §2 step 3, ruling 1): adoption's
+     * reads and plan with no lock, no ownership check and no write, so a hold
+     * stops the runner before any marker write. Rails still owns the customer
+     * here; the runner passes the customer it read from Stripe. The handover
+     * writer allows these reads as select-only statements.
+     */
+    async previewHandover(
+      input: z.input<typeof adoptSchema> & {
+        snapshot: SubscriptionSnapshot;
+        stripeCustomerId: string;
+      },
+    ): Promise<AdoptPreview> {
+      const parsed = adoptSchema.parse(input);
+      const snapshot = subscriptionSnapshotSchema.parse(input.snapshot);
+      assertSnapshot(snapshot, parsed.stripeSubscriptionId);
+      const customerId = stripeCustomerIdSchema.parse(input.stripeCustomerId);
+      if (snapshot.stripeCustomerId != null && snapshot.stripeCustomerId !== customerId)
+        throw new SubscriptionDataError("customer-mismatch", "The snapshot is another customer");
+      return database.transaction(async (transaction): Promise<AdoptPreview> => {
+        const assessed = await assessAdoption(transaction, {
+          parsed,
+          snapshot,
+          customerId,
+          clock,
+          lock: false,
+        });
+        if (assessed.status !== "ready") return assessed;
+        return {
+          status: "would-adopt",
+          organizationId: assessed.plan.organizationId,
+          seats: assessed.plan.state.seats,
+          grantsWritten: assessed.rows.length,
+          grantsClosed: assessed.plan.closedGrants.length,
+          membershipsCleared: assessed.plan.clearedMemberships.length,
+        };
       });
     },
 

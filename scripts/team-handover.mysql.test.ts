@@ -1228,4 +1228,144 @@ await test("a handback of a record with empty lists is malformed: refused, alert
   assert.deepEqual(changed(before, await dump()), []);
 });
 
+// S5 runner, ruling 1: `previewHandover` runs adoption's reads and plan with no
+// lock and no write, on select-only allowlist entries.
+const { HANDOVER_WRITER } = await import("../apps/web/src/subscriptions/handover-statements");
+const { membershipConnection } = await import("../apps/web/src/subscriptions/writer-connection");
+const { statementTemplate } = await import("../apps/web/src/subscriptions/writer-statements");
+const { drizzle } = await import("drizzle-orm/mysql2");
+const dbSchema = await import("../apps/web/src/db/schema");
+
+/** A handover store on the same allowlist that records every statement it sends. */
+function recordingHandoverStore() {
+  const seen: string[] = [];
+  const guarded = membershipConnection(pool, {
+    statement: (statement) => {
+      seen.push(statementTemplate(statement));
+      return HANDOVER_WRITER.statement(statement);
+    },
+    binds: HANDOVER_WRITER.binds,
+  });
+  const recorder = createHandoverStore(
+    drizzle(guarded, { mode: "planetscale", schema: dbSchema }),
+    () => NOW,
+  );
+  return { recorder, seen };
+}
+
+const preview = (
+  recorder: ReturnType<typeof createHandoverStore>,
+  team: Team,
+  options: {
+    holders?: number;
+    snapshot?: Partial<SubscriptionSnapshot>;
+    billingInFlight?: boolean;
+  } = {},
+) =>
+  recorder.previewHandover({
+    stripeSubscriptionId: team.stripeSubscriptionId,
+    productId: PRODUCT,
+    railsHolders: options.holders ?? team.members.length,
+    billingInFlight: options.billingInFlight ?? false,
+    scheduleActive: false,
+    stripeCustomerId: team.customerId,
+    snapshot: snapshot(team, options.snapshot),
+  });
+
+/** A plain read: a select with no lock, or the transaction's own begin and end. */
+const plainRead = (statement: string) =>
+  ["begin", "commit", "rollback"].includes(statement) ||
+  (/^select /i.test(statement) && !/ for update$/i.test(statement));
+
+await test("S5 runner: the preview predicts adoption, sends only plain selects, and writes nothing", async () => {
+  const { recorder, seen } = recordingHandoverStore();
+  const team = await importedTeam({ members: ["owner", "a", "b"] });
+  const before = await dump();
+  const predicted = await preview(recorder, team);
+  assert.deepEqual(changed(before, await dump()), [], "the preview wrote nothing");
+  assert.ok(seen.length > 0);
+  assert.deepEqual(
+    seen.filter((statement) => !plainRead(statement)),
+    [],
+    "every statement is a plain select",
+  );
+  const flagsBefore = await memberFlags(team);
+  const importedBefore = await liveImported(team);
+  assert.equal((await adopt(team)).status, "adopted");
+  const flagsAfter = await memberFlags(team);
+  assert.deepEqual(predicted, {
+    status: "would-adopt",
+    organizationId: team.organizationId,
+    seats: 3,
+    grantsWritten: (await courseBuilderGrants(team)).length,
+    grantsClosed: importedBefore.length - (await liveImported(team)).length,
+    membershipsCleared: Object.keys(flagsBefore).filter(
+      (userId) => flagsBefore[userId] === "true" && flagsAfter[userId] === "false",
+    ).length,
+  });
+  // After adoption the preview reports it, still writing nothing.
+  const adopted = await dump();
+  assert.equal((await preview(recorder, team)).status, "already-adopted");
+  assert.deepEqual(changed(adopted, await dump()), []);
+  assert.deepEqual(
+    seen.filter((statement) => !plainRead(statement)),
+    [],
+  );
+});
+
+await test("S5 runner: the preview holds for the same reasons adoption does, writing nothing", async () => {
+  const { recorder, seen } = recordingHandoverStore();
+  const cases: Array<[Team, Parameters<typeof preview>[2]]> = [
+    [await importedTeam({ members: ["owner", "a", "b"] }), { holders: 4 }],
+    [await importedTeam({ members: ["owner", "a", "b"] }), { snapshot: { seats: 2 } }],
+    [await importedTeam({ members: ["owner", "a"] }), { billingInFlight: true }],
+  ];
+  const unmapped = await importedTeam({ members: ["owner", "a"], mapped: false });
+  const before = await dump();
+  const previews = await Promise.all(
+    cases.map(([team, options]) => preview(recorder, team, options)),
+  );
+  assert.equal((await preview(recorder, unmapped)).status, "not-mapped");
+  assert.deepEqual(changed(before, await dump()), [], "no preview wrote anything");
+  assert.deepEqual(previews, [
+    { status: "held", holds: ["roster_unmapped"] },
+    { status: "held", holds: ["seats_over_capacity"] },
+    { status: "held", holds: ["billing_in_flight"] },
+  ]);
+  const adopted = await Promise.all(cases.map(([team, options]) => adopt(team, options)));
+  assert.deepEqual(adopted, previews, "adoption holds for exactly the previewed reasons");
+  assert.deepEqual(
+    seen.filter((statement) => !plainRead(statement)),
+    [],
+  );
+});
+
+await test("S5 runner: the preview takes no lock, so it never waits on adoption's locks", async () => {
+  const { recorder } = recordingHandoverStore();
+  const team = await importedTeam({ members: ["owner", "a"] });
+  const holder = await pool.getConnection();
+  try {
+    await holder.query("BEGIN");
+    await holder.query(
+      "SELECT sourceId FROM GrantSubscriptionMap WHERE stripeSubscriptionId = ? FOR UPDATE",
+      [team.stripeSubscriptionId],
+    );
+    await holder.query(
+      "SELECT id FROM egghead_Entitlement WHERE organizationId = ? AND deletedAt IS NULL FOR UPDATE",
+      [team.organizationId],
+    );
+    const timeout = new Promise<"blocked">((resolve) => {
+      setTimeout(() => resolve("blocked"), 3000).unref();
+    });
+    const result = await Promise.race([
+      preview(recorder, team).then((value) => value.status),
+      timeout,
+    ]);
+    assert.equal(result, "would-adopt");
+  } finally {
+    await holder.query("ROLLBACK");
+    holder.release();
+  }
+});
+
 await pool.end();
