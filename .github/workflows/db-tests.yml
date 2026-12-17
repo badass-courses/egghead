@@ -20,6 +20,9 @@ on:
       - "apps/web/src/signup/**"
       - "scripts/legacy-identity-index*"
       - "scripts/access-delta*"
+      - "scripts/access-bridge*"
+      - "scripts/returned-payer-lift*"
+      - "scripts/rails-returned-payer-proof.rb"
       - "scripts/erasure-cb-*"
       - "packages/core/**"
       - "apps/web/src/subscriptions/**"
@@ -144,6 +147,17 @@ jobs:
           ruby-version: "3.1.3" # Deployed Rails .ruby-version / Gemfile.lock.
       - name: Verify exact Rails Ruby
         run: ruby -e 'abort "wrong Ruby" unless RUBY_VERSION == "3.1.3" && RUBY_PATCHLEVEL == 185; puts RUBY_DESCRIPTION'
+      # They share access-delta's FIXTURE_DDL, and nothing ran them until PR 186
+      # broke them. Each creates (and refuses to reuse) its own *_test schema;
+      # the returned-payer CLI suite runs the Rails proof under the Ruby above.
+      - name: Access bridge and returned-payer lift (MySQL)
+        env:
+          TSX_TSCONFIG_PATH: apps/web/tsconfig.json
+        run: |
+          ACCESS_BRIDGE_MYSQL_URL=mysql://root:root@127.0.0.1:3306/access_bridge_test node --import tsx --test scripts/access-bridge.mysql.test.ts
+          ACCESS_BRIDGE_MYSQL_URL=mysql://root:root@127.0.0.1:3306/access_bridge_paid_test node --import tsx --test scripts/access-bridge-new-paid.mysql.test.ts
+          RETURNED_LIFT_MYSQL_URL=mysql://root:root@127.0.0.1:3306/returned_lift_db_test node --import tsx --test scripts/returned-payer-lift.mysql.test.ts
+          RETURNED_LIFT_MYSQL_URL=mysql://root:root@127.0.0.1:3306/returned_lift_cli_test node --import tsx --test scripts/returned-payer-lift.cli.mysql.test.ts
       # Reuse this throwaway MySQL instead of paying for another service/job setup.
       - name: CourseBuilder erasure native CLI and table policies (MySQL)
         env:
