@@ -90,6 +90,11 @@ const adoptSchema = z.object({
     .int()
     .min(0)
     .max(MAX_TEAM_SEATS * 2),
+  /** Those holders' Rails user ids (PR 189 M1): adoption compares identities, not counts. */
+  railsHolderIds: z
+    .array(z.string().regex(/^[1-9]\d{0,18}$/))
+    .max(MAX_TEAM_SEATS * 2)
+    .readonly(),
   /**
    * Required, never defaulted: the runner states whether the customer has an
    * open, draft or pending invoice item or an open dispute (`billing_in_flight`).
@@ -110,6 +115,20 @@ const roles = z
   .object({
     hasAccountOwnerRole: z.boolean().optional(),
     hasAccountMemberRole: z.boolean().optional(),
+  })
+  .passthrough();
+/** The import's Rails user id on a membership's fields, as a decimal string. */
+const legacyRailsUserId = z
+  .object({
+    legacyRailsUserId: z.union([
+      z.string().regex(/^[1-9]\d{0,18}$/),
+      z
+        .number()
+        .int()
+        .positive()
+        .max(Number.MAX_SAFE_INTEGER)
+        .transform((value) => String(value)),
+    ]),
   })
   .passthrough();
 /** A team holds at most 100 seats; four times that is far past any real roster. */
@@ -501,9 +520,11 @@ async function assessAdoption(
     grants,
     memberships: membershipRows.map((row) => {
       const parsedRoles = roles.safeParse(row.fields ?? {});
+      const railsUser = legacyRailsUserId.safeParse(row.fields ?? {});
       return {
         id: row.id,
         userId: row.userId || null,
+        railsUserId: railsUser.success ? railsUser.data.legacyRailsUserId : null,
         roles: parsedRoles.success
           ? {
               owner: parsedRoles.data.hasAccountOwnerRole === true,
@@ -519,6 +540,7 @@ async function assessAdoption(
       organizationGrants.length >= READ_LIMIT,
     snapshot,
     railsHolders: parsed.railsHolders,
+    railsHolderIds: parsed.railsHolderIds,
     billingInFlight: parsed.billingInFlight,
     scheduleActive: parsed.scheduleActive,
     now,

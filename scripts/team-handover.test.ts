@@ -7,6 +7,7 @@ import {
   HANDOVER_ID_LIST_LIMIT,
   IMPORTED_ACCESS_TYPE,
   planHandoverAdoption,
+  rosterDrift,
   planHandoverRelease,
   type HandoverRecord,
   type ImportedGrant,
@@ -41,8 +42,24 @@ function membership(
   roles: ImportedMembership["roles"] = { owner: false, member: true },
   id = `mem-${userId ?? "none"}`,
 ): ImportedMembership {
-  return { id, userId, roles };
+  return { id, userId, roles, railsUserId: userId === null ? null : railsIdFor(userId) };
 }
+/** Each fixture person's Rails user id, as the import writes it on their membership. */
+const railsIdFor = (userId: string) => `r_${userId}`;
+type PlanInput = Parameters<typeof planHandoverAdoption>[0];
+/**
+ * Plan with Rails' holder ids defaulting to the member grants' people: the
+ * tests below that aren't about identity (M1) keep Rails and the roster in step.
+ */
+const plan = (input: Omit<PlanInput, "railsHolderIds"> & { railsHolderIds?: readonly string[] }) =>
+  planHandoverAdoption({
+    ...input,
+    railsHolderIds:
+      input.railsHolderIds ??
+      [...new Set(input.grants.flatMap((row) => (row.userId === null ? [] : [row.userId])))].map(
+        railsIdFor,
+      ),
+  });
 function snapshot(overrides: Partial<SubscriptionSnapshot> = {}): SubscriptionSnapshot {
   return {
     stripeSubscriptionId: "sub_1",
@@ -77,7 +94,7 @@ const replace = (rows: readonly ImportedGrant[], userId: string | null, next: Im
   rows.map((row) => (row.userId === userId ? next : row));
 
 await test("a clean team plans its roster by identity, oldest grant first", () => {
-  const planned = planHandoverAdoption(team);
+  const planned = plan(team);
   assert.equal(planned.status, "planned");
   if (planned.status !== "planned") return;
   assert.equal(planned.plan.ownerId, "owner");
@@ -285,23 +302,19 @@ const holdCases: Array<[string, Partial<typeof team>, readonly string[]]> = [
 
 await test("every hold is named, from one changed input, and holds stack", () => {
   for (const [name, overrides, holds] of holdCases)
-    assert.deepEqual(
-      planHandoverAdoption({ ...team, ...overrides }),
-      { status: "held", holds },
-      name,
-    );
+    assert.deepEqual(plan({ ...team, ...overrides }), { status: "held", holds }, name);
 });
 
 await test("a past-due team inside its paid period is eligible", () => {
   for (const status of ["past_due"] as const) {
-    const planned = planHandoverAdoption({ ...team, snapshot: snapshot({ status }) });
+    const planned = plan({ ...team, snapshot: snapshot({ status }) });
     assert.equal(planned.status, "planned", status);
     if (planned.status === "planned") assert.equal(planned.plan.state.status, status);
   }
 });
 
 await test("an owner who is not a Rails member is adopted seatless (R2 revised)", () => {
-  const planned = planHandoverAdoption({
+  const planned = plan({
     ...team,
     grants: grants.filter((row) => row.userId !== "owner"),
     organizationGrantIds: ["ent-org", "ent-a", "ent-b"],
@@ -327,7 +340,7 @@ await test("an owner who is not a Rails member is adopted seatless (R2 revised)"
 await test("a 99-member team is the largest that fits the writer's id lists (r2 N1)", () => {
   const users = Array.from({ length: HANDOVER_ID_LIST_LIMIT - 1 }, (_, index) => `m${index}`);
   const full = [grant(null), grant("owner"), ...users.slice(1).map((user) => grant(user))];
-  const planned = planHandoverAdoption({
+  const planned = plan({
     ...team,
     grants: full,
     organizationGrantIds: full.map((row) => row.id),
@@ -344,7 +357,7 @@ await test("a 99-member team is the largest that fits the writer's id lists (r2 
 });
 
 await test("a seatless owner with no members plans an empty roster (r2 N2)", () => {
-  const planned = planHandoverAdoption({
+  const planned = plan({
     ...team,
     grants: [grant(null)],
     organizationGrantIds: ["ent-org"],
@@ -361,7 +374,7 @@ await test("a seatless owner with no members plans an empty roster (r2 N2)", () 
 
 await test("an owner-only team (canary 0's shape) plans one seat", () => {
   const ownerOnly = [grant(null), grant("owner")];
-  const planned = planHandoverAdoption({
+  const planned = plan({
     ...team,
     grants: ownerOnly,
     organizationGrantIds: ownerOnly.map((row) => row.id),
@@ -418,7 +431,7 @@ function changeFirst<T extends object>(rows: readonly T[], patch: Partial<T>): T
   return first ? [{ ...first, ...patch }, ...rest] : [];
 }
 const drifted = (() => {
-  const planned = planHandoverAdoption(team);
+  const planned = plan(team);
   if (planned.status !== "planned") throw new Error("fixture must plan");
   return {
     ...planned.plan.state,
@@ -616,4 +629,41 @@ await test("a record adoption could never write is malformed: one org grant, uni
     assert.equal(handoverState(fields), "malformed", name);
     assert.equal(isHandedBack(fields), true, name);
   }
+});
+
+// ---------------------------------------------------------------------------
+// PR 189 M1: the roster by identity, against Rails' holders
+
+await test("a same-count swap in Rails holds roster_drift; a matching roster adopts (PR 189 M1)", () => {
+  // Rails swapped b for c: still three holders, so the count check can't see it.
+  assert.deepEqual(plan({ ...team, railsHolderIds: ["r_owner", "r_a", "r_c"] }), {
+    status: "held",
+    holds: ["roster_drift"],
+  });
+  assert.equal(plan({ ...team, railsHolderIds: ["r_b", "r_owner", "r_a"] }).status, "planned");
+  // A roster member whose membership carries no Rails id is drift too, never a pass.
+  const unmapped = team.memberships.map((row) =>
+    row.userId === "a" ? { ...row, railsUserId: null } : row,
+  );
+  assert.deepEqual(plan({ ...team, memberships: unmapped }), {
+    status: "held",
+    holds: ["roster_drift"],
+  });
+  // A count that differs is both: unmapped by count, drifted by identity.
+  assert.deepEqual(
+    plan({ ...team, railsHolders: 4, railsHolderIds: ["r_owner", "r_a", "r_b", "r_d"] }),
+    {
+      status: "held",
+      holds: ["roster_drift", "roster_unmapped"],
+    },
+  );
+});
+
+await test("rosterDrift compares identities, and a missing or repeated id is drift (PR 189 M1)", () => {
+  assert.equal(rosterDrift(["1", "2"], ["2", "1"]), false);
+  assert.equal(rosterDrift([], []), false);
+  assert.equal(rosterDrift(["1", "2"], ["1", "3"]), true);
+  assert.equal(rosterDrift(["1", "2"], ["1", null]), true);
+  assert.equal(rosterDrift(["1", "1"], ["1", "1"]), true);
+  assert.equal(rosterDrift(["1"], ["1", "2"]), true);
 });

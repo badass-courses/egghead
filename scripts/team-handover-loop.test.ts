@@ -139,7 +139,7 @@ function scenario(
 ) {
   let clock = setup.start ?? T0;
   let metadata: Record<string, string> = {};
-  const skew = setup.stripeSkew ?? 0;
+  let skew = setup.stripeSkew ?? 0;
   const events = [T0 - DAY];
   const log: string[] = [];
   const writes: { readonly effect: WriteEffect; readonly at: number }[] = [];
@@ -381,6 +381,10 @@ function scenario(
         deskCleared,
       }),
     releases: () => releases,
+    /** Move Stripe's clock against ours (PR 189 M4). */
+    setSkew: (next: number) => {
+      skew = next;
+    },
     restoreSeen,
   };
 }
@@ -1863,4 +1867,25 @@ await test("S5 loop final r1 Opus 5: adoptedAt comes from adopt(), never from a 
   });
   assert.deepEqual(await s.run(), ADOPTED);
   assert.equal(s.memory.at(-1)?.history.at(-1)?.adoptedAt, T0 + 7);
+});
+
+await test("S5 loop PR 189 M4: a write is dropped once Stripe's clock is past notAfter, even with ours behind", async () => {
+  const { store } = memoryStore();
+  const s = scenario({
+    store,
+    members: [2, 4],
+    crashAfter: (run) => run.ownership.fence !== null,
+  });
+  await assert.rejects(s.run(), /crash/);
+  const fence = (await store.load())?.ownership.fence;
+  assert.ok(fence && fence.notAfter !== null);
+  // Our clock a minute short of notAfter; Stripe's a minute past it.
+  s.advance(fence.notAfter - 60 - s.clock());
+  s.setSkew(120);
+  assert.deepEqual(await s.run(), {
+    kind: "aborted-before-write",
+    reasons: ["seats_over_capacity"],
+  });
+  assert.deepEqual(s.writes, [], "nothing sent past notAfter in Stripe time");
+  assert.equal((await store.load())?.ownership.fence, null);
 });

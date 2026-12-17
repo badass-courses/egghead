@@ -54,7 +54,31 @@ export type ImportedMembership = {
   readonly id: string;
   readonly userId: string | null;
   readonly roles: { readonly owner: boolean; readonly member: boolean } | null;
+  /** The import's `legacyRailsUserId` on the row's fields; null when absent or malformed. */
+  readonly railsUserId: string | null;
 };
+
+/**
+ * The roster has drifted from Rails (PR 189 M1): the Rails `account_member`
+ * holders' user ids are not exactly the imported roster's Rails user ids. A
+ * roster member with no Rails id is drift too. Counts alone can't see a
+ * same-size swap, so this compares identities. Shared by adoption (inside its
+ * transaction) and the runner's facts (`seatsProjectedToCb`).
+ */
+export function rosterDrift(
+  railsHolderIds: readonly string[],
+  rosterRailsIds: readonly (string | null)[],
+): boolean {
+  if (rosterRailsIds.some((railsId) => railsId === null)) return true;
+  const rails = new Set(railsHolderIds);
+  const roster = new Set(rosterRailsIds);
+  return (
+    rails.size !== railsHolderIds.length ||
+    roster.size !== rosterRailsIds.length ||
+    rails.size !== roster.size ||
+    [...roster].some((railsId) => railsId === null || !rails.has(railsId))
+  );
+}
 
 /** Every reason a team stays on Rails, by name. Value-free. */
 export type HandoverHold =
@@ -75,6 +99,8 @@ export type HandoverHold =
   | "membership_mismatch"
   /** Rails counts a different number of members than the import projected. */
   | "roster_unmapped"
+  /** Rails' member user ids are not the imported roster's Rails user ids (PR 189 M1). */
+  | "roster_drift"
   | "owner_not_unique"
   /** A locking read hit its limit; rows past it would be missed (R3). */
   | "read_truncated"
@@ -139,6 +165,8 @@ export function planHandoverAdoption(input: {
   readonly truncated: boolean;
   readonly snapshot: SubscriptionSnapshot;
   readonly railsHolders: number;
+  /** Rails' `account_member` holders' user ids, read with the count (PR 189 M1). */
+  readonly railsHolderIds: readonly string[];
   /** From the runner's Stripe read; see the `billing_in_flight` hold. */
   readonly billingInFlight: boolean;
   /** From the runner's Stripe read; see the `schedule_active` hold. */
@@ -196,6 +224,15 @@ export function planHandoverAdoption(input: {
   const roster = new Set(members.keys());
   if (!sameSet(roster, flagged)) holds.add("roster_mismatch");
   if (roster.size !== input.railsHolders) holds.add("roster_unmapped");
+  // By identity, from each roster member's own locked membership row (M1).
+  const railsIdOf = new Map(
+    memberships.map((membership) => [membership.id, membership.railsUserId]),
+  );
+  const rosterRailsIds = [...roster].map((userId) => {
+    const membershipId = membershipFor.get(userId);
+    return membershipId === undefined ? null : (railsIdOf.get(membershipId) ?? null);
+  });
+  if (rosterDrift(input.railsHolderIds, rosterRailsIds)) holds.add("roster_drift");
   // R2 (revised, Piston 2026-12-16): nobody's team access changes at adoption.
   // An owner who is not a Rails member has no team access today, so they are
   // adopted seatless (CourseBuilder owners need no seat); a member owner keeps

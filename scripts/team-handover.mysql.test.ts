@@ -63,6 +63,7 @@ const {
   readBackRelease,
   readConnectionUser,
   readRestorationSet,
+  readRosterRailsIds,
 } = await import("../apps/web/src/subscriptions/handover-readback");
 const { getEggheadDatabase } = await import("../apps/web/src/db/adapter");
 const { getOwnedTeamSubscription } = await import("../apps/web/src/subscriptions/team");
@@ -119,6 +120,10 @@ type Team = {
   readonly owner: string;
   readonly members: readonly string[];
   readonly people: readonly string[];
+  /** The members' Rails user ids, as Rails' account_member holders (PR 189 M1). */
+  readonly railsIds: readonly string[];
+  /** Every person's Rails user id, as the import writes it on their membership. */
+  readonly railsIdOf: ReadonlyMap<string, string>;
   readonly sourceId: string;
   readonly organizationId: string;
   readonly stripeSubscriptionId: string;
@@ -143,11 +148,14 @@ async function importedTeam(input: {
   const people = [...new Set([...owners, ...members, ...(input.bystanders ?? []).map(user)])];
   const organizationId = `eh_org_${RUN}_${n}`;
   const sourceId = `${RUN_NUMBER}${n}`;
+  const railsIdOf = new Map(people.map((id, index) => [id, String(n * 1000 + index + 1)]));
   const team: Team = {
     n,
     owner,
     members,
     people,
+    railsIds: members.map((id) => railsIdOf.get(id) ?? "0"),
+    railsIdOf,
     sourceId,
     organizationId,
     stripeSubscriptionId: `sub_${RUN}x${n}`,
@@ -170,6 +178,7 @@ async function importedTeam(input: {
         id,
         JSON.stringify({
           source: "rails_account_user",
+          legacyRailsUserId: railsIdOf.get(id),
           hasAccountOwnerRole: owners.includes(id),
           hasAccountMemberRole: members.includes(id),
         }),
@@ -233,6 +242,7 @@ const adopt = (
   team: Team,
   options: {
     holders?: number;
+    railsHolderIds?: readonly string[];
     snapshot?: Partial<SubscriptionSnapshot>;
     owner?: "cb" | "rails";
     customerId?: string;
@@ -246,6 +256,7 @@ const adopt = (
     stripeSubscriptionId: team.stripeSubscriptionId,
     productId: options.productId ?? PRODUCT,
     railsHolders: options.holders ?? team.members.length,
+    railsHolderIds: options.railsHolderIds ?? team.railsIds,
     billingInFlight: options.billingInFlight ?? false,
     scheduleActive: options.scheduleActive ?? false,
     snapshot: snapshot(team, { stripeCustomerId: customerId, ...options.snapshot }),
@@ -573,7 +584,13 @@ await test("every hold writes nothing at all and names its reason", async () => 
   await pool.query("UPDATE egghead_Entitlement SET deletedAt = NOW(3) WHERE id = ?", [
     `eh_ent_${swapped.members[1] ?? ""}`,
   ]);
-  hold("grant users and flag users differ", () => adopt(swapped), "roster_mismatch");
+  // Rails' members are still owner and a, so the roster has drifted by identity too (M1).
+  hold(
+    "grant users and flag users differ",
+    () => adopt(swapped),
+    "roster_drift",
+    "roster_mismatch",
+  );
   const shared = await importedTeam({ members: ["owner", "a"] });
   await pool.query(
     "INSERT INTO egghead_Entitlement (id, entitlementType, userId, organizationId, sourceType, sourceId, expiresAt) VALUES (?, 'egghead_all_access_subscription', NULL, ?, 'rails_account_subscription', '999999999', ?)",
@@ -591,6 +608,7 @@ await test("every hold writes nothing at all and names its reason", async () => 
     "organization_grant_not_unique",
     "read_truncated",
     // The bulk rows sort first, so the truncated read also misses the members.
+    "roster_drift",
     "roster_mismatch",
     // 400 grants to close is also past the writer's id limit (r2 N1).
     "roster_too_large",
@@ -1051,6 +1069,7 @@ await test("adoption reads the clock after its locks: a lock wait past paid-thro
     stripeSubscriptionId: team.stripeSubscriptionId,
     productId: PRODUCT,
     railsHolders: team.members.length,
+    railsHolderIds: team.railsIds,
     billingInFlight: false,
     scheduleActive: false,
     snapshot: snapshot(team),
@@ -1291,6 +1310,7 @@ const preview = (
   team: Team,
   options: {
     holders?: number;
+    railsHolderIds?: readonly string[];
     snapshot?: Partial<SubscriptionSnapshot>;
     billingInFlight?: boolean;
   } = {},
@@ -1299,6 +1319,7 @@ const preview = (
     stripeSubscriptionId: team.stripeSubscriptionId,
     productId: PRODUCT,
     railsHolders: options.holders ?? team.members.length,
+    railsHolderIds: options.railsHolderIds ?? team.railsIds,
     billingInFlight: options.billingInFlight ?? false,
     scheduleActive: false,
     stripeCustomerId: team.customerId,
@@ -1616,13 +1637,14 @@ await test("S5 runner: the read-backs run in a transaction the server keeps read
     assert.ok(await readRestorationSet(team.stripeSubscriptionId));
     assert.equal(await countMapRows([team.stripeSubscriptionId]), 1);
     assert.ok((await readConnectionUser()).length > 0);
+    assert.ok(await readRosterRailsIds(team.sourceId));
   } finally {
     db.transaction = original;
   }
   assert.deepEqual(
     refusals,
-    Array.from({ length: 6 }, () => READ_ONLY_REFUSAL),
-    "the server refused the write in all six, as read-only",
+    Array.from({ length: 7 }, () => READ_ONLY_REFUSAL),
+    "the server refused the write in all seven, as read-only",
   );
 });
 
@@ -1852,6 +1874,7 @@ function loopOnStore(team: Team, holdersByRead: (read: number) => number) {
         stripeSubscriptionId: team.stripeSubscriptionId,
         productId: PRODUCT,
         railsHolders: holders,
+        railsHolderIds: team.railsIds,
         billingInFlight: false,
         scheduleActive: false,
         stripeCustomerId: team.customerId,
@@ -1867,6 +1890,7 @@ function loopOnStore(team: Team, holdersByRead: (read: number) => number) {
         stripeSubscriptionId: team.stripeSubscriptionId,
         productId: PRODUCT,
         railsHolders: holders,
+        railsHolderIds: team.railsIds,
         billingInFlight: false,
         scheduleActive: false,
         snapshot: snapshot(team),
@@ -1994,6 +2018,7 @@ await test("S5 runner r4 B1: adoption returns its commit's stamp, and a later re
     stripeSubscriptionId: team.stripeSubscriptionId,
     productId: PRODUCT,
     railsHolders: team.members.length,
+    railsHolderIds: team.railsIds,
     billingInFlight: false,
     scheduleActive: false,
     snapshot: snapshot(team),
@@ -2016,4 +2041,63 @@ await test("S5 runner item 16: both pools say which account they connect as", as
   assert.ok((await readConnectionUser()).length > 0);
 });
 
-await pool.end();
+await test("PR 189 M1: a same-count member swap in Rails holds roster_drift and writes nothing; a matching roster adopts", async () => {
+  const team = await importedTeam({ members: ["owner", "a", "b"] });
+  const [ownerId, aId] = team.railsIds;
+  assert.ok(ownerId && aId);
+  // Rails replaced b with someone the import never projected: still three holders.
+  const swapped = [ownerId, aId, "999999"];
+  const before = await dump();
+  assert.deepEqual(await preview(handover, team, { railsHolderIds: swapped }), {
+    status: "held",
+    holds: ["roster_drift"],
+  });
+  assert.deepEqual(await adopt(team, { railsHolderIds: swapped }), {
+    status: "held",
+    holds: ["roster_drift"],
+  });
+  assert.deepEqual(changed(before, await dump()), [], "nothing written");
+  // The facts' read sees the same roster, by Rails id.
+  assert.deepEqual(
+    (await readRosterRailsIds(team.sourceId))?.toSorted(),
+    [...team.railsIds].toSorted(),
+  );
+  // In any order, the same people adopt.
+  assert.equal(
+    (await adopt(team, { railsHolderIds: team.railsIds.toReversed() })).status,
+    "adopted",
+  );
+});
+
+await test("PR 189 M1: a roster member whose membership has no Rails id holds roster_drift", async () => {
+  const team = await importedTeam({ members: ["owner", "a"] });
+  await pool.query(
+    "UPDATE egghead_OrganizationMembership SET fields = JSON_REMOVE(fields, '$.legacyRailsUserId') WHERE id = ?",
+    [`eh_orgmem_${team.members[1]}`],
+  );
+  assert.deepEqual(await adopt(team), { status: "held", holds: ["roster_drift"] });
+  assert.ok((await readRosterRailsIds(team.sourceId))?.includes(null));
+});
+
+await test("PR 189 M9: the CLI's pool closers end the site pool and the writers', and are safe twice", async () => {
+  const { closeEggheadDatabase } = await import("../apps/web/src/db/adapter");
+  const { closeSubscriptionPools } = await import("../apps/web/src/subscriptions/database");
+  const { getEggheadMysqlPool } = await import("../apps/web/src/db/local-docker");
+  const shared = getEggheadMysqlPool();
+  const { getHandoverStore } = await import("../apps/web/src/subscriptions/handover-store");
+  await getHandoverStore().currentUser();
+  await Promise.all([closeEggheadDatabase(), closeSubscriptionPools()]);
+  await Promise.all([closeEggheadDatabase(), closeSubscriptionPools()]);
+  await assert.rejects(shared.query("SELECT 1"), "the pool it opened is ended");
+  // A later open starts fresh, and closes again.
+  assert.notEqual(getEggheadMysqlPool(), shared);
+  assert.ok((await readConnectionUser()).length > 0);
+  await Promise.all([closeEggheadDatabase(), closeSubscriptionPools()]);
+});
+
+// The suite's pool is the shared one: the closers end whichever is open, once (M9).
+{
+  const { closeEggheadDatabase } = await import("../apps/web/src/db/adapter");
+  const { closeSubscriptionPools } = await import("../apps/web/src/subscriptions/database");
+  await Promise.all([closeEggheadDatabase(), closeSubscriptionPools()]);
+}

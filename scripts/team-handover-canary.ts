@@ -104,18 +104,61 @@ export type Ranked = {
     readonly customerId: string;
     readonly reasons: readonly string[];
   }[];
-  /** Customers left out because a receipt already exists for them. */
+  /**
+   * Customers left out: a receipt says something moved for them, or a stop that
+   * moved nothing is still waiting on the desk (PR 189 M3).
+   */
   readonly alreadyRun: readonly string[];
 };
 
-/** The ordered list the runner prints. Customers the runner has a receipt for are left out. */
+/** Run outcomes that moved nothing: the marker never flipped and nothing was written (r3 G3). */
+export const NOTHING_MOVED_KINDS = [
+  "held-before-marker",
+  "aborted-before-write",
+  "write-not-landed",
+] as const;
+const movedNothingKind = (kind: string) => NOTHING_MOVED_KINDS.some((known) => known === kind);
+
+/**
+ * Customers the list leaves out (PR 189 M3): any receipt whose outcome moved
+ * something keeps a customer out for good, and a nothing-moved receipt keeps it
+ * out until a desk-cleared receipt names that batch. A team held once (recent
+ * Stripe activity, say) comes back once the desk has cleared every such stop.
+ */
+export function leftOut(receipts: readonly HandoverReceipt[]): ReadonlySet<string> {
+  /** The desk cleared this batch as it finished: its outcome, and its generation where known. */
+  const cleared = (customerId: string, batchId: string, kind: string, generation: number | null) =>
+    receipts.some(
+      (receipt) =>
+        receipt.kind === "desk-cleared" &&
+        receipt.customerId === customerId &&
+        receipt.clearedBatchId === batchId &&
+        receipt.clearedOutcome === kind &&
+        (generation === null || receipt.clearedGeneration === generation),
+    );
+  const out = new Set<string>();
+  for (const receipt of receipts) {
+    if (receipt.kind === "desk-cleared") continue;
+    const settled =
+      receipt.kind === "run"
+        ? movedNothingKind(receipt.outcome.kind) &&
+          cleared(receipt.customerId, receipt.batchId, receipt.outcome.kind, receipt.generation)
+        : receipt.kind === "receipt-failed" &&
+          movedNothingKind(receipt.outcome) &&
+          cleared(receipt.customerId, receipt.batchId, receipt.outcome, null);
+    if (!settled) out.add(receipt.customerId);
+  }
+  return out;
+}
+
+/** The ordered list the runner prints, without the customers `leftOut` names. */
 export function rankCandidates(
   ask: CanaryAsk,
   candidates: readonly CanaryFacts[],
   receipts: readonly HandoverReceipt[],
   now: number,
 ): Ranked {
-  const seen = new Set(receipts.map((receipt) => receipt.customerId));
+  const seen = leftOut(receipts);
   const fresh = candidates.filter((facts) => !seen.has(facts.customerId));
   const judged = fresh.map((facts) => ({ facts, reasons: ineligibleReasons(ask, facts, now) }));
   return {

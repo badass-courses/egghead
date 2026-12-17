@@ -1017,7 +1017,9 @@ async function deliver<A>(ctx: Ctx<A>, run: RunRecord, write: WriteEffect): Prom
   return withLive(ctx, unsent, async (before) => {
     if (classify(before.marker, write, run.ownership) !== "absent")
       return judge(ctx, unsent, write, before);
-    if (past()) return dropped(ctx, unsent, write);
+    // Past the window by either clock: ours, or Stripe's on the read just taken (PR 189 M4).
+    const pastInStripeTime = write.notAfter !== null && before.landedAt >= write.notAfter;
+    if (past() || pastInStripeTime) return dropped(ctx, unsent, write);
     const response = await ctx.ports.writeMarker(write).catch(noResponse);
     const left: RunRecord = ownWrite ? { ...sending, writeLeft: true } : sending;
     if (ownWrite) await ctx.ports.save(left);

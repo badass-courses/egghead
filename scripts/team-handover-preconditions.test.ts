@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import { hostSha256, databaseUserSha256 } from "../apps/web/src/access/rails-access-delta-plan";
-import { analyze, buildReceipt, defaultGateInputs } from "./access-delta-run";
+import { analyze, assembleCliReceipt, buildReceipt, defaultGateInputs } from "./access-delta-run";
 import {
   ACCESS_DELTA_RECEIPT_MAX_AGE_MS,
   EMPTY_SNAPSHOT,
@@ -24,18 +24,31 @@ const productionTarget = {
   ...TARGET,
   databaseUserSha256: databaseUserSha256("importer"),
 };
-/** A receipt as this build's access-delta writer builds it (Sol B1: the real shape). */
-const written: Record<string, unknown> = JSON.parse(
+/** The bare built receipt, before the CLI adds its run fields. */
+const built = (mode: "dry-run" | "apply" | "resume", nowMs = NOW) =>
+  buildReceipt(syntheticExport(), analyze(syntheticExport(), EMPTY_SNAPSHOT, nowMs), {
+    mode,
+    generatedAt: new Date(nowMs - 60_000).toISOString(),
+    target: productionTarget,
+    gateInputs: defaultGateInputs(),
+    previousBackingCounts: null,
+  });
+/**
+ * A receipt as the access-delta CLI serializes it (PR 189 M2): its own
+ * `assembleCliReceipt`, with the run fields and the dry run's plan file or the
+ * apply's record.
+ */
+const cliReceipt = (mode: "dry-run" | "apply" | "resume", nowMs = NOW) =>
   JSON.stringify(
-    buildReceipt(syntheticExport(), analyze(syntheticExport(), EMPTY_SNAPSHOT, NOW), {
-      mode: "dry-run",
-      generatedAt: new Date(NOW - 60_000).toISOString(),
-      target: productionTarget,
-      gateInputs: defaultGateInputs(),
-      previousBackingCounts: null,
-    }),
-  ),
-);
+    assembleCliReceipt(
+      built(mode, nowMs),
+      { analysisClock: new Date(nowMs - 120_000).toISOString(), snapshotTransaction: true },
+      mode === "dry-run"
+        ? { planFile: "/private/out/plan.json" }
+        : { apply: { cursorFile: "/private/out/cursor.json", batchSize: 50 } },
+    ),
+  );
+const written: Record<string, unknown> = JSON.parse(cliReceipt("dry-run"));
 const receipt = (overrides: Record<string, unknown> = {}) =>
   JSON.stringify({ ...written, ...overrides });
 const check = (text: string, now = NOW, target = TARGET) =>
@@ -311,15 +324,7 @@ await test("S5 runner: with a finite clock, a throwing planner still leaves the 
 await test("S5 runner: the CLI's preconditions use Date.now in milliseconds (chunk 3 r1 item 13)", async () => {
   // Real time, as the CLI runs: a receipt written a minute ago and a drain seen now.
   const nowMs = Date.now();
-  const fresh = JSON.stringify(
-    buildReceipt(syntheticExport(), analyze(syntheticExport(), EMPTY_SNAPSHOT, nowMs), {
-      mode: "dry-run",
-      generatedAt: new Date(nowMs - 60_000).toISOString(),
-      target: productionTarget,
-      gateInputs: defaultGateInputs(),
-      previousBackingCounts: null,
-    }),
-  );
+  const fresh = cliReceipt("dry-run", nowMs);
   const files: Record<string, string> = {
     "/receipt.json": fresh,
     "/drain.json": JSON.stringify({
@@ -349,4 +354,28 @@ await test("S5 runner: the CLI's preconditions use Date.now in milliseconds (chu
     alertDrainProven: "/drain.json",
   });
   assert.equal(refused.ok, false);
+});
+
+await test("S5 runner: a receipt the access-delta CLI wrote passes, dry run or apply; the bare built shape refuses (PR 189 M2)", () => {
+  for (const mode of ["dry-run", "apply", "resume"] as const)
+    assert.deepEqual(
+      check(cliReceipt(mode)),
+      {
+        ok: true,
+        generatedAt: new Date(NOW - 60_000).toISOString(),
+        mode,
+      },
+      mode,
+    );
+  // What the check used to expect: every real receipt refused.
+  assert.deepEqual(check(JSON.stringify(built("dry-run"))), {
+    ok: false,
+    refusal: "access-delta-receipt-format",
+  });
+  // Each mode's outcome key is its own: a dry run's plan file on an apply refuses.
+  const crossed = { ...JSON.parse(cliReceipt("dry-run")), mode: "apply" };
+  assert.deepEqual(check(JSON.stringify(crossed)), {
+    ok: false,
+    refusal: "access-delta-receipt-format",
+  });
 });

@@ -100,13 +100,36 @@ const eventSchema = z.object({
     object: z
       .object({
         id: z.string().optional(),
+        object: z.string().optional(),
         customer: z.unknown().optional(),
         charge: z.unknown().optional(),
         payment_intent: z.unknown().optional(),
       })
       .passthrough(),
+    /** What changed: a detach clears `customer`, and names the old one here (PR 189 M7). */
+    previous_attributes: z.object({ customer: z.unknown().optional() }).passthrough().optional(),
   }),
 });
+
+/**
+ * Object types that always belong to a customer (PR 189 M7). One of these whose
+ * event names no customer, no previous customer and no charge or payment intent
+ * can't be attributed, so the read fails closed rather than skip it. Objects
+ * that may legitimately have no customer (a guest payment intent, a product)
+ * are not listed.
+ */
+const CUSTOMER_OWNED: ReadonlySet<string> = new Set([
+  "payment_method",
+  "card",
+  "source",
+  "bank_account",
+  "tax_id",
+  "customer_balance_transaction",
+  "subscription",
+  "subscription_schedule",
+  "invoice",
+  "invoiceitem",
+]);
 const portalSchema = z.object({
   data: z.array(
     z.object({
@@ -220,6 +243,8 @@ export function createRunnerStripe(
     readonly id: string;
     readonly created: number;
     readonly object: z.infer<typeof eventSchema>["data"]["object"];
+    /** `data.previous_attributes.customer`, as an id, or null (M7). */
+    readonly previousCustomer: string | null;
   };
   /**
    * The account-wide events read (item 15): every call reads its whole window
@@ -238,13 +263,18 @@ export function createRunnerStripe(
         id: event.data.id,
         created: event.data.created,
         object: event.data.data.object,
+        previousCustomer: customerOf(event.data.data.previous_attributes ?? {}),
       });
     }
     return [...byId.values()];
   }
 
-  /** Charge and payment-intent customers, read once per run: they never change. */
-  const linkedCustomers = new Map<string, string | null>();
+  /**
+   * Charge and payment-intent customers that resolved, kept for the run: a
+   * customer never changes once set. One that resolved to no customer is not
+   * kept, and is read again on the next call (PR 189 M6).
+   */
+  const linkedCustomers = new Map<string, string>();
   async function customerOfLink(link: string): Promise<string | null> {
     const pathname = /^(?:ch|py)_[A-Za-z0-9_]+$/.test(link)
       ? `/v1/charges/${link}`
@@ -302,20 +332,35 @@ export function createRunnerStripe(
      */
     async lastEventAt(customerId: string, since: number): Promise<number | null> {
       const events = await readEvents(since);
-      const linkFor = (object: (typeof events)[number]["object"]) =>
-        customerOf(object) === null && object.id !== customerId ? linkOf(object) : null;
-      const links = new Set(events.flatMap(({ object }) => linkFor(object) ?? []));
-      await mapInOrder(
-        [...links].filter((link) => !linkedCustomers.has(link)),
-        async (link) => linkedCustomers.set(link, await customerOfLink(link)),
-      );
-      const times = events.flatMap(({ created, object }) => {
-        const link = linkFor(object);
+      type Seen = (typeof events)[number];
+      // The object's customer, or the one a detach cleared (M7).
+      const named = (event: Seen) => customerOf(event.object) ?? event.previousCustomer;
+      const linkFor = (event: Seen) =>
+        named(event) === null && event.object.id !== customerId ? linkOf(event.object) : null;
+      // A customer-owned object nobody can be named for: unreadable, never quiet (M7).
+      if (
+        events.some(
+          (event) =>
+            CUSTOMER_OWNED.has(event.object.object ?? "") &&
+            named(event) === null &&
+            linkFor(event) === null,
+        )
+      )
+        throw new RunnerStripeReadError("event-unattributable");
+      const links = [...new Set(events.flatMap((event) => linkFor(event) ?? []))];
+      const resolved = new Map<string, string | null>();
+      await mapInOrder(links, async (link) => {
+        const customer = linkedCustomers.get(link) ?? (await customerOfLink(link));
+        if (customer !== null) linkedCustomers.set(link, customer);
+        resolved.set(link, customer);
+      });
+      const times = events.flatMap((event) => {
+        const link = linkFor(event);
         const ours =
-          object.id === customerId ||
-          customerOf(object) === customerId ||
-          (link !== null && linkedCustomers.get(link) === customerId);
-        return ours ? [created] : [];
+          event.object.id === customerId ||
+          named(event) === customerId ||
+          (link !== null && resolved.get(link) === customerId);
+        return ours ? [event.created] : [];
       });
       return times.length > 0 ? Math.max(...times) : null;
     },

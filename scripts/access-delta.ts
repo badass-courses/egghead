@@ -93,6 +93,7 @@ import {
   lockConflictReport,
   VerificationReadError,
   applyRefusals,
+  assembleCliReceipt,
   buildReceipt,
   DEFAULT_MAX_EXPORT_AGE_MS,
   DEFAULT_MAX_IDENTITY_OPS,
@@ -100,6 +101,8 @@ import {
   parseDurationMs,
   previousReceiptProblems,
   databaseUserProblem,
+  type CliReceiptOutcome,
+  type CliReceiptRun,
   type DeltaAnalysis,
   type DeltaPass,
 } from "./access-delta-run";
@@ -440,11 +443,11 @@ async function main() {
         previousBackingCounts: previousBacking?.counts ?? null,
       },
     );
-    const receipt: Record<string, unknown> = {
-      ...built,
+    const run: CliReceiptRun = {
       analysisClock: new Date(analysisNowMs).toISOString(),
       snapshotTransaction: readOptions.consistent,
     };
+    let outcome: CliReceiptOutcome;
 
     const userQueries = values.user ?? [];
     if (userQueries.length > 0) {
@@ -490,7 +493,7 @@ async function main() {
           runtime: safety.runtime,
         }),
       );
-      receipt["planFile"] = planPath;
+      outcome = { planFile: planPath };
     } else {
       const plan = parsePlan(await readFile(planPath, "utf8"));
       if (JSON.stringify(plan.onlyUsers) !== JSON.stringify(onlyUsers))
@@ -565,14 +568,16 @@ async function main() {
         throw error instanceof VerificationReadError ? error : new ApplyBatchError(error);
       });
       const { undoRows: privateUndoRows, ...publicCursor } = result.cursor;
-      receipt["apply"] = {
-        cursor: publicCursor,
-        rollbackRows: privateUndoRows?.length ?? 0,
-        cursorFile: cursorPath,
-        planFile: planPath,
-        batchSize,
-        timing: result.timing,
-        verify: result.verify,
+      outcome = {
+        apply: {
+          cursor: publicCursor,
+          rollbackRows: privateUndoRows?.length ?? 0,
+          cursorFile: cursorPath,
+          planFile: planPath,
+          batchSize,
+          timing: result.timing,
+          verify: result.verify,
+        },
       };
       if (!result.cursor.complete) {
         console.error(
@@ -587,6 +592,8 @@ async function main() {
       }
     }
 
+    // One serialized shape, shared with the handover runner's check (PR 189 M2).
+    const receipt = assembleCliReceipt(built, run, outcome);
     await writePrivate(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`);
     const gate = analysis.after.summary;
     if (values.json) console.log(JSON.stringify(receipt, null, 2));

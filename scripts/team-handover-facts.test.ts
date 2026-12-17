@@ -229,7 +229,7 @@ await test("stripe: the default portal configuration's prices", async () => {
 
 /** psql output with two Rails rows for one Stripe subscription. */
 const twice = async () =>
-  `${JSON.stringify({ sourceId: "1", stripeSubscriptionId: SUB, status: "active", holders: 1, ownerHolders: 1 })}\n${JSON.stringify({ sourceId: "2", stripeSubscriptionId: SUB, status: "active", holders: 1, ownerHolders: 1 })}`;
+  `${JSON.stringify({ sourceId: "1", stripeSubscriptionId: SUB, status: "active", holders: 1, holderIds: ["1"], ownerHolders: 1 })}\n${JSON.stringify({ sourceId: "2", stripeSubscriptionId: SUB, status: "active", holders: 1, holderIds: ["1"], ownerHolders: 1 })}`;
 /** psql output naming a subscription nobody asked for. */
 const stray = async () =>
   JSON.stringify({
@@ -237,6 +237,7 @@ const stray = async () =>
     stripeSubscriptionId: "sub_else",
     status: "active",
     holders: 1,
+    holderIds: ["1"],
     ownerHolders: 1,
   });
 
@@ -265,6 +266,7 @@ await test("rails: rows parse into enabled flags and holders; collisions and str
         stripeSubscriptionId: SUB,
         status: "active",
         holders: 2,
+        holderIds: ["1", "2"],
         ownerHolders: 1,
       }),
       JSON.stringify({
@@ -272,6 +274,7 @@ await test("rails: rows parse into enabled flags and holders; collisions and str
         stripeSubscriptionId: "sub_old",
         status: "canceled",
         holders: 0,
+        holderIds: [],
         ownerHolders: 0,
       }),
       "",
@@ -288,6 +291,7 @@ await test("rails: rows parse into enabled flags and holders; collisions and str
     stripeSubscriptionId: SUB,
     railsEnabled: true,
     holders: 2,
+    holderIds: ["1", "2"],
     ownerHolders: 1,
   });
   assert.equal(facts.get("sub_old")?.railsEnabled, false);
@@ -339,6 +343,8 @@ function gatherPorts(
   setup: {
     subscriptions?: readonly unknown[];
     rails?: ReadonlyMap<string, RailsSubscriptionFacts>;
+    /** The imported roster's Rails user ids (default: the Rails holder, "1"). */
+    roster?: readonly (string | null)[] | null;
     customer?: unknown;
     fail?: "live" | "rails";
     /** Stripe sent no Date header with the live read. */
@@ -375,6 +381,7 @@ function gatherPorts(
         refunds: emptyList,
       },
     },
+    rosterRailsIds: async () => (setup.roster === undefined ? ["1"] : setup.roster),
     rails: async () => {
       if (setup.fail === "rails") throw new Error("connection refused for reader@rails");
       return (
@@ -387,6 +394,7 @@ function gatherPorts(
               stripeSubscriptionId: SUB,
               railsEnabled: true,
               holders: 1,
+              holderIds: ["1"],
               ownerHolders: 1,
             },
           ],
@@ -472,6 +480,7 @@ await test("gather: a customer with two Rails-enabled team subscriptions counts 
         stripeSubscriptionId: id,
         railsEnabled: true,
         holders: 1,
+        holderIds: ["1"],
         ownerHolders: 1,
       },
     ]),
@@ -493,6 +502,7 @@ await test("gather: an owner who isn't one of the members is canary 1's owner-no
         stripeSubscriptionId: SUB,
         railsEnabled: true,
         holders: 2,
+        holderIds: ["1", "2"],
         ownerHolders: 0,
       },
     ],
@@ -522,6 +532,7 @@ await test("gather: a discount, a schedule, an owner with members and an unpaid 
           stripeSubscriptionId: SUB,
           railsEnabled: true,
           holders: 3,
+          holderIds: ["1", "2", "3"],
           ownerHolders: 1,
         },
       ],
@@ -568,6 +579,7 @@ await test("gather: a fact it can't read is a hold with a value-free code, never
               stripeSubscriptionId: SUB,
               railsEnabled: true,
               holders: 1,
+              holderIds: ["1"],
               ownerHolders: 1,
             },
           ],
@@ -597,6 +609,7 @@ const railsLine = (status: string) =>
     stripeSubscriptionId: SUB,
     status,
     holders: 2,
+    holderIds: ["1", "2"],
     ownerHolders: 1,
   });
 
@@ -832,4 +845,111 @@ await test("stripe: the events read takes 10 pages, and past them fails closed l
     { message: "Stripe read failed: list-too-long" },
   );
   assert.equal(eleven.sent.length, 10, "never an eleventh page");
+});
+
+// ---------------------------------------------------------------------------
+// PR 189 M1: seats are projected only when the roster is Rails' members, by identity
+
+await test("facts: seatsProjectedToCb is the roster-by-identity comparison, not a constant (PR 189 M1)", async () => {
+  const projected = async (roster: readonly (string | null)[] | null) => {
+    const facts = await gatherCustomer(gatherPorts({ roster }), CANDIDATE);
+    if (!facts.ok) return facts.missing;
+    const team = facts.transition.subscriptions.find((row) => row.subscriptionId === SUB);
+    return team?.team?.seatsProjectedToCb;
+  };
+  assert.equal(await projected(["1"]), true, "Rails' holder is the roster");
+  assert.equal(await projected(["2"]), false, "same count, another person");
+  assert.equal(await projected([null]), false, "a roster member with no Rails id");
+  assert.equal(await projected([]), false, "nobody imported");
+  assert.equal(await projected(null), "roster-truncated");
+});
+
+// ---------------------------------------------------------------------------
+// PR 189 M6, M7: event attribution
+
+await test("stripe: a link that resolved to no customer is read again on the next call, a resolved one isn't (PR 189 M6)", async () => {
+  let guest = true;
+  const { request, sent } = fakeFetch((url) => {
+    if (url.pathname === "/v1/events")
+      return json({
+        data: [
+          { id: "evt_1", created: NOW - 40, data: { object: { id: "du_1", charge: "ch_late" } } },
+          { id: "evt_2", created: NOW - 50, data: { object: { id: "du_2", charge: "ch_ours" } } },
+        ],
+        has_more: false,
+      });
+    if (url.pathname === "/v1/charges/ch_late")
+      return json({ id: "ch_late", customer: guest ? null : CUSTOMER });
+    if (url.pathname === "/v1/charges/ch_ours")
+      return json({ id: "ch_ours", customer: "cus_other" });
+    return json({ error: "not found" }, 404);
+  });
+  const stripe = createRunnerStripe("sk_test_x", request);
+  const reads = (link: string) =>
+    sent.filter(({ url }) => url.pathname === `/v1/charges/${link}`).length;
+  assert.equal(await stripe.lastEventAt(CUSTOMER, NOW - 3600), null);
+  // The charge gains its customer: the next call sees it, as it was never cached.
+  guest = false;
+  assert.equal(await stripe.lastEventAt(CUSTOMER, NOW - 3600), NOW - 40);
+  assert.equal(reads("ch_late"), 2, "the unresolved link read again");
+  assert.equal(reads("ch_ours"), 1, "the resolved one read once");
+});
+
+await test("stripe: a detach's previous customer counts; an unattributable customer-owned object fails closed (PR 189 M7)", async () => {
+  const events = (data: unknown[]) =>
+    createRunnerStripe(
+      "sk_test_x",
+      fakeFetch(() => json({ data, has_more: false })).request,
+    ).lastEventAt(CUSTOMER, NOW - 3600);
+  // payment_method.detached: customer null now, the old one in previous_attributes.
+  assert.equal(
+    await events([
+      {
+        id: "evt_d",
+        created: NOW - 30,
+        data: {
+          object: { id: "pm_1", object: "payment_method", customer: null },
+          previous_attributes: { customer: CUSTOMER },
+        },
+      },
+    ]),
+    NOW - 30,
+  );
+  // Someone else's detach doesn't count.
+  assert.equal(
+    await events([
+      {
+        id: "evt_d",
+        created: NOW - 30,
+        data: {
+          object: { id: "pm_1", object: "payment_method", customer: null },
+          previous_attributes: { customer: "cus_other" },
+        },
+      },
+    ]),
+    null,
+  );
+  // A customer-owned object that names nobody: unreadable, never quiet.
+  await assert.rejects(
+    events([
+      {
+        id: "evt_u",
+        created: NOW - 30,
+        data: { object: { id: "pm_2", object: "payment_method", customer: null } },
+      },
+    ]),
+    { message: "Stripe read failed: event-unattributable" },
+  );
+  // An object that may have no customer (a product, a guest payment intent) passes by.
+  assert.equal(
+    await events([
+      { id: "evt_p", created: NOW - 30, data: { object: { id: "prod_1", object: "product" } } },
+      {
+        id: "evt_g",
+        created: NOW - 20,
+        data: { object: { id: "pi_g", object: "payment_intent", customer: null } },
+      },
+    ]),
+    null,
+  );
 });

@@ -23,7 +23,13 @@ import {
   type DeltaPlan,
   type RailsAccessExport,
 } from "../apps/web/src/access/rails-access-delta";
-import { analyze, buildReceipt, defaultGateInputs, RECEIPT_FORMAT } from "./access-delta-run";
+import {
+  analyze,
+  assembleCliReceipt,
+  buildReceipt,
+  defaultGateInputs,
+  RECEIPT_FORMAT,
+} from "./access-delta-run";
 
 /** PR 186 (R5), merge commit 8b010f8 on main, committed 2026-12-17T03:49:49Z. */
 export const R5_MERGED_AT = Date.parse("2026-12-17T03:49:49Z");
@@ -265,29 +271,41 @@ const receiptSchema = z.object({
 /** The runner's own database, hashed as the receipt writer hashes it (`hostSha256`). */
 export type RunnerTarget = { readonly hostSha256: string; readonly database: string };
 
-let writerKeys: ReadonlySet<string> | undefined;
+const writerKeys = new Map<"dry-run" | "apply", ReadonlySet<string>>();
 /**
- * The top-level keys this build's receipt writer emits, from a receipt it
- * builds over the synthetic export. A receipt with any other top-level shape
- * is not this format (Sol B1), and the list can't drift from the writer.
+ * The top-level keys this build's access-delta CLI writes for a mode, from a
+ * receipt assembled by the CLI's own `assembleCliReceipt` over the synthetic
+ * export (PR 189 M2). A receipt with any other top-level shape is not this
+ * format (Sol B1), and the list can't drift from the writer.
  */
-function receiptWriterKeys(): ReadonlySet<string> {
-  if (writerKeys) return writerKeys;
+function receiptWriterKeys(mode: "dry-run" | "apply" | "resume"): ReadonlySet<string> {
+  const outcome = mode === "dry-run" ? "dry-run" : "apply";
+  const known = writerKeys.get(outcome);
+  if (known) return known;
   const railsExport = syntheticExport();
   const built = buildReceipt(railsExport, analyze(railsExport, EMPTY_SNAPSHOT, SELF_TEST_NOW), {
-    mode: "dry-run",
+    mode,
     generatedAt: new Date(SELF_TEST_NOW).toISOString(),
     target: { runtime: "local", hostSha256: "", databaseUserSha256: "", database: "" },
     gateInputs: defaultGateInputs(),
     previousBackingCounts: null,
   });
-  writerKeys = new Set(Object.keys(built));
-  return writerKeys;
+  const keys = new Set(
+    Object.keys(
+      assembleCliReceipt(
+        built,
+        { analysisClock: "", snapshotTransaction: true },
+        outcome === "dry-run" ? { planFile: "" } : { apply: {} },
+      ),
+    ),
+  );
+  writerKeys.set(outcome, keys);
+  return keys;
 }
 
 /** Same keys, ignoring `handedOver`, so a pre-R5 receipt refuses as pre-r5. */
-function writerShaped(json: object) {
-  const expected = [...receiptWriterKeys()].filter((key) => key !== "handedOver");
+function writerShaped(json: object, mode: "dry-run" | "apply" | "resume") {
+  const expected = [...receiptWriterKeys(mode)].filter((key) => key !== "handedOver");
   const actual = Object.keys(json).filter((key) => key !== "handedOver");
   return actual.length === expected.length && expected.every((key) => Object.hasOwn(json, key));
 }
@@ -318,7 +336,7 @@ export function checkAccessDeltaReceipt(
     receipt.format !== RECEIPT_FORMAT ||
     typeof json !== "object" ||
     json === null ||
-    !writerShaped(json)
+    !writerShaped(json, receipt.mode)
   )
     return { ok: false, refusal: "access-delta-receipt-format" };
   if (receipt.target.runtime !== "production")

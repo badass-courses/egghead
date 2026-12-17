@@ -1038,6 +1038,37 @@ export function defaultGateInputs(overrides: Partial<GateInputs> = {}): GateInpu
   );
 }
 
+/** The CLI's run fields on every receipt it writes. */
+export type CliReceiptRun = {
+  /** The analysis clock, ISO. */
+  readonly analysisClock: string;
+  /** Whether the snapshot read ran in one consistent transaction. */
+  readonly snapshotTransaction: boolean;
+};
+/** A dry run names its reviewed plan file; an apply or resume records its apply. */
+export type CliReceiptOutcome =
+  | { readonly planFile: string }
+  | { readonly apply: Readonly<Record<string, unknown>> };
+
+/**
+ * The receipt exactly as the access-delta CLI serializes it: the built receipt,
+ * the run's fields, and the dry run's plan file or the apply's record. The one
+ * shape the CLI writes and the team handover runner's precondition checks
+ * (PR 189 M2), so the two can't drift.
+ */
+export function assembleCliReceipt(
+  built: ReturnType<typeof buildReceipt>,
+  run: CliReceiptRun,
+  outcome: CliReceiptOutcome,
+): Readonly<Record<string, unknown>> {
+  return {
+    ...built,
+    analysisClock: run.analysisClock,
+    snapshotTransaction: run.snapshotTransaction,
+    ...outcome,
+  };
+}
+
 export function buildReceipt(
   railsExport: RailsAccessExport,
   analysis: DeltaAnalysis,

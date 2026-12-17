@@ -12,6 +12,8 @@ import { subscriptionWriterOptions } from "./production";
 let writer: MySql2Database<typeof schema> | undefined;
 let handoverWriter: MySql2Database<typeof schema> | undefined;
 let primary: mysql.Pool | undefined;
+/** False when `primary` is the local shared pool, which `local-docker.ts` owns and ends. */
+let ownsPrimary = false;
 let guarded: mysql.Pool | undefined;
 let handoverGuarded: mysql.Pool | undefined;
 
@@ -22,6 +24,7 @@ function primaryPool() {
   if (!primary) {
     const local = getEggheadRuntime() === "local";
     const pool = local ? getEggheadMysqlPool() : mysql.createPool(subscriptionWriterOptions());
+    ownsPrimary = !local;
     if (!local)
       pool.pool.on("connection", (connection) => {
         connection.query("SET time_zone = '+00:00'", (error) => {
@@ -31,6 +34,21 @@ function primaryPool() {
     primary = pool;
   }
   return primary;
+}
+
+/**
+ * End the subscription writers' primary pool, if this module opened it, and
+ * forget every writer on it, so a CLI can exit (PR 189 M9). Safe to call twice.
+ */
+export async function closeSubscriptionPools(): Promise<void> {
+  const open = ownsPrimary ? primary : undefined;
+  primary = undefined;
+  ownsPrimary = false;
+  guarded = undefined;
+  handoverGuarded = undefined;
+  writer = undefined;
+  handoverWriter = undefined;
+  if (open) await open.end();
 }
 
 function membershipPool() {

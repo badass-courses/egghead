@@ -741,10 +741,23 @@ async function appendDurably(file: string, text: string) {
   }
 }
 
+/** The file's text, or null when there is none. */
+async function readIfThere(file: string): Promise<string | null> {
+  try {
+    return await readFile(file, "utf8");
+  } catch (error) {
+    if (error instanceof Error && Reflect.get(error, "code") === "ENOENT") return null;
+    throw error;
+  }
+}
+
 /**
- * Write a receipt (and its desk case, if any) to the root and append the run
- * log, each fsynced, then the folder (item 7). An existing receipt for the same
- * kind, customer and batch is never overwritten: ReceiptExistsError (item 8).
+ * Write a receipt with its desk case, if any, to the root, each fsynced, then the
+ * folder (item 7). The order is the crash story (PR 189 M8): the desk case
+ * first, then the receipt, which marks the write complete, then the run log. A
+ * retry that finds this exact receipt on file repairs a missing desk case or
+ * log line instead of failing. A different receipt for the same kind, customer
+ * and batch is never overwritten: ReceiptExistsError, with nothing written (item 8).
  */
 export async function recordReceipt(out: string, receipt: HandoverReceipt) {
   await mkdir(out, { recursive: true, mode: 0o700 });
@@ -752,8 +765,10 @@ export async function recordReceipt(out: string, receipt: HandoverReceipt) {
   // A desk clear names what it cleared, so one batch can hold both kinds (r3 G1).
   const kind = receipt.kind === "desk-cleared" ? `desk-cleared-${receipt.cleared}` : receipt.kind;
   const name = `receipt-${kind}-${fileKey(receipt.customerId)}-${fileKey(batch)}`;
+  const receiptFile = path.join(out, `${name}.json`);
   const text = JSON.stringify(receipt);
-  if (!(await writeNew(path.join(out, `${name}.json`), `${text}\n`)))
+  const onFile = await readIfThere(receiptFile);
+  if (onFile !== null && onFile !== `${text}\n`)
     throw new ReceiptExistsError(`A ${receipt.kind} receipt for this batch is on file`);
   const deskCase =
     receipt.kind === "run"
@@ -771,7 +786,14 @@ export async function recordReceipt(out: string, receipt: HandoverReceipt) {
       ),
       `${JSON.stringify(deskCase)}\n`,
     ));
-  await appendDurably(path.join(out, RUN_LOG), `${text}\n`);
+  // The completion marker. Lost to a racing writer only if that one wrote other text.
+  if (onFile === null && !(await writeNew(receiptFile, `${text}\n`))) {
+    if ((await readIfThere(receiptFile)) !== `${text}\n`)
+      throw new ReceiptExistsError(`A ${receipt.kind} receipt for this batch is on file`);
+  }
+  const log = path.join(out, RUN_LOG);
+  const logged = (await readIfThere(log))?.split("\n").includes(text) === true;
+  if (!logged) await appendDurably(log, `${text}\n`);
   await syncFolder(out);
   return deskCase === null ? null : { deskCase, written };
 }

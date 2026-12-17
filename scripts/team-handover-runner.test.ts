@@ -34,6 +34,7 @@ import {
 import {
   EXIT,
   parseRunnerArgs,
+  closingAfter,
   readerProblems,
   runRunner,
   type RunnerArgs,
@@ -62,6 +63,8 @@ type Person = {
   readonly sourceId: string;
   readonly interval: "month" | "year";
   readonly holders: number;
+  /** Rails' member user ids; the imported roster carries the same (M1). */
+  readonly holderIds: readonly string[];
   readonly ownerHolders: number;
 };
 const ALPHA: Person = {
@@ -70,6 +73,7 @@ const ALPHA: Person = {
   sourceId: "9001",
   interval: "month",
   holders: 1,
+  holderIds: ["1"],
   ownerHolders: 1,
 };
 /** A two-member monthly team: canary 1's kind, never canary 0's. */
@@ -79,6 +83,7 @@ const GAMMA: Person = {
   sourceId: "9003",
   interval: "month",
   holders: 2,
+  holderIds: ["1", "2"],
   ownerHolders: 1,
 };
 const BETA: Person = {
@@ -87,6 +92,7 @@ const BETA: Person = {
   sourceId: "9002",
   interval: "year",
   holders: 1,
+  holderIds: ["1"],
   ownerHolders: 1,
 };
 
@@ -269,10 +275,14 @@ async function world(
                 stripeSubscriptionId: person.subscriptionId,
                 railsEnabled: true,
                 holders: person.holders,
+                holderIds: person.holderIds,
                 ownerHolders: person.ownerHolders,
               },
             ]),
         ),
+      // The import projected each team's Rails members, person for person.
+      rosterRailsIds: async (sourceId) =>
+        people.find((person) => person.sourceId === sourceId)?.holderIds ?? [],
     },
     writeMarker: async (effect) => {
       writes.push(`${effect.customerId}:${effect.generation}`);
@@ -2479,4 +2489,61 @@ await test("run: a rebuilt release-mismatch receipt stays a mismatch and opens i
   assert.equal(run.outcome.kind, "release-mismatch", "stays a mismatch");
   const opened = (await cases()).filter((name) => !casesBefore.includes(name));
   assert.deepEqual(opened, ["desk-case-run-cus__alpha-batch-2.json"], "its desk case opened");
+});
+
+await test("run: a --next that crashed mid-rollback at handback-sending resumes with no renewal re-judge (PR 189 M5)", async () => {
+  // Adoption holds for beta once its marker is out, so the loop hands back.
+  const w = await renewedCanaryOne({
+    adopt: (person) =>
+      person.customerId === "cus_beta" ? { status: "held", holds: ["roster_drift"] } : null,
+  });
+  const next = w.args({ ask: { kind: "next" }, batchId: "batch-6" });
+  let crashed = false;
+  const crashing: RunnerDeps = {
+    ...w.deps,
+    runStore: (customerId) => {
+      const store = w.deps.runStore(customerId);
+      return {
+        load: store.load,
+        save: async (run) => {
+          await store.save(run);
+          if (!crashed && run.step === "handback-sending") {
+            crashed = true;
+            throw new Error("crash");
+          }
+        },
+      };
+    },
+  };
+  await assert.rejects(runRunner(next, crashing));
+  assert.ok(crashed, "crashed at handback-sending");
+  const saved = await fileRunStore(w.out, "cus_beta").load();
+  assert.equal(saved?.step, "handback-sending");
+  // Canary 1's renewal has gone stale meanwhile: a re-judge would refuse the resume.
+  w.renewal.rowPeriodEnd = T0 + 14 * DAY;
+  await runRunner(next, w.deps);
+  assert.ok(
+    w.printed.includes("resume renewal judged at start customer=cus_beta batch=batch-6"),
+    w.printed.join("\n"),
+  );
+  assert.ok(
+    !w.alerts.some((alert) => alert.includes("renewal")),
+    `no renewal refusal: ${w.alerts.join("\n")}`,
+  );
+});
+
+await test("the CLI closes its pools on every path: a result, a refusal code, a throw (PR 189 M9)", async () => {
+  let closed = 0;
+  const close = async () => {
+    closed += 1;
+  };
+  assert.equal(await closingAfter(async () => EXIT.moved, close), EXIT.moved);
+  assert.equal(await closingAfter(async () => EXIT.refused, close), EXIT.refused);
+  await assert.rejects(
+    closingAfter(async () => {
+      throw new Error("crash");
+    }, close),
+    /crash/,
+  );
+  assert.equal(closed, 3);
 });

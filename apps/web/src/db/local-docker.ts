@@ -218,6 +218,16 @@ export function getEggheadMysqlPool() {
   return pool;
 }
 
+/**
+ * End the shared pool, if one was opened, so a CLI can exit (PR 189 M9). The
+ * next `getEggheadMysqlPool` opens a fresh one. Safe to call twice.
+ */
+export async function closeEggheadMysqlPool(): Promise<void> {
+  const open = pool;
+  pool = null;
+  if (open) await open.end();
+}
+
 export async function createEggheadMysqlConnection() {
   const rawUrl = getDatabaseUrl();
   assertDatabaseUrlForRuntime(rawUrl);

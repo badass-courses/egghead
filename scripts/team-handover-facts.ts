@@ -23,6 +23,7 @@ import {
 import { normalizeStripeBillingSnapshot } from "../apps/web/src/subscriptions/stripe-billing";
 import type { CanaryFacts } from "./team-handover-canary";
 import type { Gathered } from "./team-handover-loop";
+import { rosterDrift } from "../apps/web/src/subscriptions/handover-adoption";
 import { RailsReadError, type RailsSubscriptionFacts } from "./team-handover-rails";
 import { RunnerStripeReadError, type RunnerStripe } from "./team-handover-stripe";
 
@@ -35,6 +36,8 @@ export type AdoptionInput = {
   readonly stripeCustomerId: string;
   readonly productId: string;
   readonly railsHolders: number;
+  /** Rails' holders' user ids, for adoption's identity check (M1). */
+  readonly railsHolderIds: readonly string[];
   readonly billingInFlight: boolean;
   readonly scheduleActive: boolean;
   readonly snapshot: SubscriptionSnapshot;
@@ -61,6 +64,8 @@ export type FactsPorts = {
   readonly rails: (
     stripeSubscriptionIds: readonly string[],
   ) => Promise<ReadonlyMap<string, RailsSubscriptionFacts>>;
+  /** The imported roster's Rails user ids for a Rails source; null when truncated (M1). */
+  readonly rosterRailsIds: (railsSourceId: string) => Promise<readonly (string | null)[] | null>;
   /** Stripe's clock is the marker's; this one only names the snapshot's event. */
   readonly now: () => number;
 };
@@ -172,6 +177,10 @@ async function gatherOrThrow(ports: FactsPorts, candidate: Candidate): Promise<C
   if (!railsTeam) return { ok: false, missing: "rails-row-missing" };
   if (railsTeam.sourceId !== candidate.railsSourceId)
     return { ok: false, missing: "rails-source-mismatch" };
+  const rosterRailsIds = await ports.rosterRailsIds(candidate.railsSourceId);
+  if (rosterRailsIds === null) return { ok: false, missing: "roster-truncated" };
+  // The roster CourseBuilder would adopt is Rails' members, by identity (M1).
+  const projected = !rosterDrift(railsTeam.holderIds, rosterRailsIds);
 
   const facts: SubscriptionFacts[] = subscriptions.map(({ raw, parsed }) => {
     if (!isStatus(parsed.status)) throw new RunnerStripeReadError("status-unknown");
@@ -189,8 +198,8 @@ async function gatherOrThrow(ports: FactsPorts, candidate: Candidate): Promise<C
       railsEnabled: railsRow?.railsEnabled ?? false,
       team: isTeam
         ? {
-            // The reviewed map row matches Rails' row: adoption can project the roster.
-            seatsProjectedToCb: true,
+            // The imported roster is Rails' members, person for person (M1).
+            seatsProjectedToCb: projected,
             pendingSeatChange: present(parsed.pending_update),
           }
         : null,
@@ -221,6 +230,7 @@ async function gatherOrThrow(ports: FactsPorts, candidate: Candidate): Promise<C
     stripeCustomerId: customerId,
     productId: candidate.productId,
     railsHolders: railsTeam.holders,
+    railsHolderIds: railsTeam.holderIds,
     billingInFlight: inFlight,
     scheduleActive: billing.activeSubscriptionSchedules > 0,
     snapshot,

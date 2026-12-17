@@ -36,6 +36,7 @@ import type { ReconcileOwnership } from "../apps/web/src/subscriptions/store";
 import { getStripeSubscriptionCurrentPeriodEnd } from "../apps/web/src/subscriptions/stripe";
 import { finalOwner } from "../apps/web/src/subscriptions/ownership/marker";
 import {
+  NOTHING_MOVED_KINDS,
   pick,
   roleOf,
   type CanaryAsk,
@@ -358,6 +359,7 @@ const storeInput = (adoption: AdoptionInput): StoreInput => ({
   stripeSubscriptionId: adoption.stripeSubscriptionId,
   productId: adoption.productId,
   railsHolders: adoption.railsHolders,
+  railsHolderIds: adoption.railsHolderIds,
   billingInFlight: adoption.billingInFlight,
   scheduleActive: adoption.scheduleActive,
   snapshot: adoption.snapshot,
@@ -1066,11 +1068,9 @@ async function writeDeskClear(
   return EXIT.moved;
 }
 
-/** Outcomes that moved nothing: only these settle on a plain receipt-failed clear (r3 G3). */
-const UNMOVED_KINDS = ["held-before-marker", "aborted-before-write", "write-not-landed"] as const;
-
+/** Only outcomes that moved nothing settle on a plain receipt-failed clear (r3 G3). */
 function movedSomething(outcome: RunOutcome) {
-  return !movedNothing(outcome) && !UNMOVED_KINDS.some((kind) => kind === outcome.kind);
+  return !movedNothing(outcome) && !NOTHING_MOVED_KINDS.some((kind) => kind === outcome.kind);
 }
 
 /**
@@ -1611,9 +1611,26 @@ async function settleOwnBatch(
   });
 }
 
-/** A marker write of this run may have reached Stripe: a send was saved, sent, or left. */
+/** Steps a handback is underway in, the loop's own rollback included (PR 189 M5). */
+const HANDBACK_STEPS: ReadonlySet<RunRecord["step"]> = new Set([
+  "handing-back",
+  "handback-sending",
+  "releasing",
+]);
+
+/**
+ * A marker write of this run may have reached Stripe: a send was saved, sent, or
+ * left, or a handback is underway. A rollback resets the send flags as its
+ * handback starts, so the step is what still says the marker moved (M5).
+ */
 function markerMayBeOut(run: RunRecord) {
-  return run.sendSavedAt !== null || run.writeSent || run.writeLeft || run.pendingLiveRead;
+  return (
+    run.sendSavedAt !== null ||
+    run.writeSent ||
+    run.writeLeft ||
+    run.pendingLiveRead ||
+    HANDBACK_STEPS.has(run.step)
+  );
 }
 
 /** A done batch with no receipt: one fallback and a desk case; after that, it is the desk's. */
@@ -1697,6 +1714,21 @@ export async function runRunner(args: RunnerArgs, deps: RunnerDeps): Promise<num
 }
 
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
+
+/**
+ * Run the CLI's work, then always close what it opened (PR 189 M9): on success,
+ * on a refusal and on a throw, so an open pool never keeps the process alive.
+ */
+export async function closingAfter<T>(
+  work: () => Promise<T>,
+  close: () => Promise<void>,
+): Promise<T> {
+  try {
+    return await work();
+  } finally {
+    await close();
+  }
+}
 
 /**
  * The read-backs run on the reader account, and the writer is another one

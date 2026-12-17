@@ -39,6 +39,8 @@ export type RailsSubscriptionFacts = {
   readonly stripeSubscriptionId: string;
   readonly railsEnabled: boolean;
   readonly holders: number;
+  /** The holders' Rails user ids, ids only (PR 189 M1): adoption compares identities. */
+  readonly holderIds: readonly string[];
   /** Holders who also hold `account_owner` on the account. */
   readonly ownerHolders: number;
 };
@@ -49,9 +51,12 @@ const rowSchema = z
     stripeSubscriptionId: z.string().regex(STRIPE_SUBSCRIPTION),
     status: z.string().min(1).max(40),
     holders: z.number().int().nonnegative(),
+    holderIds: z.array(z.string().regex(/^[1-9]\d{0,18}$/)).max(400),
     ownerHolders: z.number().int().nonnegative(),
   })
-  .strict();
+  .strict()
+  .refine((row) => new Set(row.holderIds).size === row.holderIds.length, "Duplicate holder ids")
+  .refine((row) => row.holderIds.length === row.holders, "Holder ids and count disagree");
 
 /** Users holding a scoped role on the row's account. */
 const roleUsers = (name: string) =>
@@ -73,6 +78,7 @@ export function railsFactsSql(stripeSubscriptionIds: readonly string[]): string 
     "'stripeSubscriptionId', s.stripe_subscription_id,",
     "'status', s.status,",
     `'holders', (SELECT COUNT(DISTINCT m.user_id) FROM (${roleUsers("account_member")}) m),`,
+    `'holderIds', (SELECT COALESCE(json_agg(DISTINCT m.user_id::text ORDER BY m.user_id::text), '[]'::json) FROM (${roleUsers("account_member")}) m),`,
     `'ownerHolders', (SELECT COUNT(DISTINCT m.user_id) FROM (${roleUsers("account_member")}) m WHERE m.user_id IN (${roleUsers("account_owner")}))`,
     `) FROM account_subscriptions s WHERE s.stripe_subscription_id IN (${ids}) ORDER BY s.id;`,
     "COMMIT;",
@@ -164,6 +170,7 @@ export function parseRailsFacts(
       stripeSubscriptionId: row.stripeSubscriptionId,
       railsEnabled: enabled,
       holders: row.holders,
+      holderIds: row.holderIds,
       ownerHolders: row.ownerHolders,
     });
   }

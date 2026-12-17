@@ -18,7 +18,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { hostSha256 } from "../apps/web/src/access/rails-access-delta-plan";
-import { getEggheadDatabase } from "../apps/web/src/db/adapter";
+import { closeEggheadDatabase, getEggheadDatabase } from "../apps/web/src/db/adapter";
+import { closeSubscriptionPools } from "../apps/web/src/subscriptions/database";
 import { assertDatabaseUrlForRuntime } from "../apps/web/src/db/local-docker";
 import { reportSubscriptionAlert } from "../apps/web/src/subscriptions/alerts";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
@@ -26,6 +27,7 @@ import {
   countMapRows,
   readAdoptedPeriodEnd,
   readConnectionUser,
+  readRosterRailsIds,
   readBackHandover,
   readBackRelease,
   readRestorationSet,
@@ -48,7 +50,7 @@ import {
 } from "./team-handover-loop";
 import { runnerPreconditions } from "./team-handover-preconditions";
 import { readRailsFacts } from "./team-handover-rails";
-import { EXIT, parseRunnerArgs, runRunner } from "./team-handover-runner";
+import { closingAfter, EXIT, parseRunnerArgs, runRunner } from "./team-handover-runner";
 import { createRunnerStripe } from "./team-handover-stripe";
 
 const mapRows = z.tuple([
@@ -135,6 +137,7 @@ async function main() {
       stripe,
       rails: (stripeSubscriptionIds) =>
         readRailsFacts({ url: railsUrl, certificate: railsCa, stripeSubscriptionIds }),
+      rosterRailsIds: (railsSourceId) => readRosterRailsIds(railsSourceId),
       now,
     },
     writeMarker: (effect) => stripe.writeMarker(effect),
@@ -165,4 +168,7 @@ async function main() {
   });
 }
 
-process.exitCode = await main();
+// Both pools close on every path, the reader's and the handover writer's (PR 189 M9).
+process.exitCode = await closingAfter(main, async () => {
+  await Promise.allSettled([closeEggheadDatabase(), closeSubscriptionPools()]);
+});

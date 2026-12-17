@@ -1,7 +1,7 @@
 // Canary picking, the receipt gates, receipts and desk cases
 // (s5-runner-scoping.svx §3–§4; Piston 3n4twg4agslw2).
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rmdir, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -16,11 +16,14 @@ import {
 } from "./team-handover-canary";
 import { valueShapes } from "./team-handover-value-free";
 import {
+  buildDeskClearedReceipt,
+  buildReceiptFailedReceipt,
   buildRunReceipt,
   deskCaseFor,
   HANDOVER_RECEIPT_FORMAT,
   loadReceipts,
   provenance,
+  ReceiptExistsError,
   recordReceipt,
   RUN_LOG,
   type RecordHistory,
@@ -562,4 +565,108 @@ await test("eligibility: one Rails team and one map row per customer, for every 
     assert.ok(ineligibleReasons(ask, facts({ mapRows: 2 }), NOW).includes("not-one-map-row"));
   }
   assert.deepEqual(ineligibleReasons(NEXT, facts(), NOW), []);
+});
+
+// ---------------------------------------------------------------------------
+// PR 189 M3: a team held once comes back once the desk clears it
+
+await test("a nothing-moved stop leaves a customer out until the desk clears it; anything that moved, for good (PR 189 M3)", () => {
+  const held = run({
+    outcome: { kind: "held-before-marker", stage: "preview", reasons: ["recent_stripe_event"] },
+    after: { state: "rails_owned", generation: 0 },
+    generation: 0,
+  });
+  const candidates = [facts(), facts({ customerId: "cus_b", subscriptionId: "sub_b" })];
+  const listed = (receipts: HandoverReceipt[]) =>
+    rankCandidates(NEXT, candidates, receipts, NOW).eligible.map((f) => f.customerId);
+  const clear = (overrides: Partial<Parameters<typeof buildDeskClearedReceipt>[0]> = {}) =>
+    buildDeskClearedReceipt({
+      customerId: "cus_a",
+      clearedBatchId: "batch-1",
+      clearedGeneration: 0,
+      clearedOutcome: "held-before-marker",
+      cleared: "desk-stop",
+      clearedBy: "egghead-desk",
+      writtenAt: NOW,
+      ...overrides,
+    });
+  assert.deepEqual(listed([held]), ["cus_b"], "held, waiting on the desk");
+  assert.deepEqual(listed([held, clear()]), ["cus_a", "cus_b"], "cleared: back on the list");
+  // A clear for another batch, outcome or generation is not this stop's clear.
+  assert.deepEqual(listed([held, clear({ clearedBatchId: "batch-9" })]), ["cus_b"]);
+  assert.deepEqual(listed([held, clear({ clearedOutcome: "aborted-before-write" })]), ["cus_b"]);
+  assert.deepEqual(listed([held, clear({ clearedGeneration: 3 })]), ["cus_b"]);
+  // Two nothing-moved stops: both must be cleared.
+  const again = run({
+    batchId: "batch-2",
+    outcome: held.outcome,
+    after: held.after,
+    generation: 0,
+  });
+  assert.deepEqual(listed([held, again, clear()]), ["cus_b"]);
+  assert.deepEqual(listed([held, again, clear(), clear({ clearedBatchId: "batch-2" })]), [
+    "cus_a",
+    "cus_b",
+  ]);
+  // A fallback for a nothing-moved stop clears the same way.
+  const failed = buildReceiptFailedReceipt({
+    role: "canary-0",
+    customerId: "cus_a",
+    subscriptionId: "sub_a",
+    batchId: "batch-1",
+    writtenAt: NOW,
+    outcome: "write-not-landed",
+  });
+  assert.deepEqual(listed([failed]), ["cus_b"]);
+  assert.deepEqual(
+    listed([failed, clear({ clearedOutcome: "write-not-landed", cleared: "receipt-failed" })]),
+    ["cus_a", "cus_b"],
+  );
+  // Something moved: a desk clear never puts it back.
+  const adopted = run();
+  assert.deepEqual(listed([adopted, clear({ clearedOutcome: "adopted", clearedGeneration: 1 })]), [
+    "cus_b",
+  ]);
+  assert.deepEqual(listed([handback()]), ["cus_b"]);
+});
+
+// ---------------------------------------------------------------------------
+// PR 189 M8: desk case, then receipt, then run log; a same-receipt retry repairs
+
+await test("recordReceipt writes the desk case before the receipt, and a retry of the same receipt repairs what's missing (PR 189 M8)", async () => {
+  const out = await mkdtemp(path.join(os.tmpdir(), "handover-m8-"));
+  const held = run({
+    outcome: { kind: "held-before-marker", stage: "preview", reasons: ["recent_stripe_event"] },
+  });
+  const receiptName = "receipt-run-cus__a-batch-1.json";
+  const caseName = "desk-case-run-cus__a-batch-1.json";
+  const logLines = async () =>
+    (await readFile(path.join(out, RUN_LOG), "utf8")).split("\n").filter((line) => line !== "");
+  // The run log fails: the case and the receipt are already on file, in that order.
+  await mkdir(path.join(out, RUN_LOG), { recursive: true });
+  await assert.rejects(recordReceipt(out, held));
+  assert.deepEqual((await readdir(out)).toSorted(), [caseName, RUN_LOG, receiptName].toSorted());
+  await rmdir(path.join(out, RUN_LOG));
+  // The retry finds this exact receipt: no throw, the log line written once.
+  const retried = await recordReceipt(out, held);
+  assert.equal(retried?.written, false, "the case was already there");
+  assert.equal((await logLines()).length, 1);
+  // A crash between the case and the receipt: the retry writes the receipt.
+  await unlink(path.join(out, receiptName));
+  await recordReceipt(out, held);
+  assert.ok((await readdir(out)).includes(receiptName));
+  // The case went missing: the same receipt again puts it back, and logs nothing twice.
+  await unlink(path.join(out, caseName));
+  const repaired = await recordReceipt(out, held);
+  assert.equal(repaired?.written, true, "the case reopened");
+  assert.ok((await readdir(out)).includes(caseName));
+  assert.equal((await logLines()).length, 1);
+  // Another receipt under the same name: refused, and nothing written for it.
+  await unlink(path.join(out, caseName));
+  const other = run({
+    outcome: { kind: "aborted-before-write", reasons: ["seats_over_capacity"] },
+  });
+  await assert.rejects(recordReceipt(out, other), ReceiptExistsError);
+  assert.ok(!(await readdir(out)).includes(caseName), "no case for a receipt that was refused");
+  assert.equal((await logLines()).length, 1);
 });
