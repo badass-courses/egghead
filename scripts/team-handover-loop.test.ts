@@ -26,6 +26,7 @@ import {
   runHandover,
   runPlannedHandback,
   SEND_MARGIN_SECONDS,
+  SEND_SETTLE_SECONDS,
   STRIPE_REQUEST_TIMEOUT_SECONDS,
   WRITE_BACKOFF_SECONDS,
   type AdoptOutcome,
@@ -1541,7 +1542,7 @@ await test("S5 loop r3 B7: a resumed send saved but unanswered waits out the cli
   const outcome = await s.run();
   assert.equal(outcome.kind, "handed-back");
   assert.ok(
-    (s.readTimes[reads] ?? 0) >= saved.sendSavedAt + STRIPE_REQUEST_TIMEOUT_SECONDS,
+    (s.readTimes[reads] ?? 0) >= saved.sendSavedAt + SEND_SETTLE_SECONDS,
     "the observe-first read waited for the request to settle",
   );
   // Only the key differs from the request that may have been in flight.
@@ -1595,4 +1596,44 @@ await test("S5 loop chunk 3 r1: a record is one subscription's, and keeps every 
     { batchId: "batch-1", generation: 1, outcome: "adopted" },
     { batchId: "batch-2", generation: 2, outcome: "released" },
   ]);
+});
+
+await test("S5 loop r4: the in-flight wait covers a read that took its full timeout, then the write's", async () => {
+  // The send was saved; the post-save read took its whole timeout, then the
+  // write left and is still in flight past +10 s. It lands at +19 s.
+  let landAt = Number.POSITIVE_INFINITY;
+  let land: (() => void) | null = null;
+  const s = scenario({
+    adopt: heldAfterMarker,
+    crashAfter: (run) => run.step === "handback-sending" && run.writeSent && !run.writeLeft,
+    atTime: {
+      get at() {
+        return landAt;
+      },
+      land: () => land?.(),
+    },
+  });
+  await assert.rejects(s.run(), /crash/);
+  const saved = s.memory.at(-1);
+  assert.ok(saved?.ownership.state === "handback_pending" && saved.sendSavedAt !== null);
+  const { pending } = saved.ownership;
+  landAt = saved.sendSavedAt + 2 * STRIPE_REQUEST_TIMEOUT_SECONDS - 1;
+  land = () => s.setMetadata(ownerMarkerMetadata(pending.timeline, pending.generation));
+  const outcome = await s.run();
+  assert.equal(outcome.kind, "handed-back", text(outcome));
+  assert.deepEqual(handbackWrites(s), [], "the write in flight landed; none was sent again");
+});
+
+await test("S5 loop r4: a record saved before sendSavedAt and pendingLiveRead parses with their defaults", async () => {
+  const s = scenario();
+  assert.deepEqual(await s.run(), ADOPTED);
+  const saved = s.memory.at(-1);
+  assert.ok(saved);
+  const old = Object.fromEntries(
+    Object.entries(saved).filter(([key]) => key !== "sendSavedAt" && key !== "pendingLiveRead"),
+  );
+  const parsed = parseRunRecord(JSON.stringify(old));
+  assert.equal(parsed.sendSavedAt, null);
+  assert.equal(parsed.pendingLiveRead, false);
+  assert.deepEqual(parsed, { ...saved, sendSavedAt: null, pendingLiveRead: false });
 });

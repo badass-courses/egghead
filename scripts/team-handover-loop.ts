@@ -74,8 +74,13 @@ const HANDBACK_FACTS_TRIES = 3;
 /** Sleeps that wake early are retried this many times before the run stops. */
 const EARLY_WAKE_TRIES = 5;
 export const RUN_RECORD_FORMAT = "egghead-handover-run/v1";
-/** The Stripe client's request timeout: a request saved but unanswered is settled by then (B7). */
+/** The Stripe client's timeout for every request, a live read or a marker write. */
 export const STRIPE_REQUEST_TIMEOUT_SECONDS = 10;
+/**
+ * How long after `sendSavedAt` a send saved but never answered is settled (B7,
+ * loop r4): the post-save live read's full timeout, then the write's, plus slack.
+ */
+export const SEND_SETTLE_SECONDS = 2 * STRIPE_REQUEST_TIMEOUT_SECONDS + 5;
 
 // ---------------------------------------------------------------------------
 // Ports
@@ -406,8 +411,9 @@ const runRecordSchema: z.ZodType<RunRecord> = z
     deadline: z.number().nullable(),
     writeSent: z.boolean(),
     writeLeft: z.boolean(),
-    sendSavedAt: z.number().nullable(),
-    pendingLiveRead: z.boolean(),
+    // Defaults for records saved before these fields (loop r4); none exist in production.
+    sendSavedAt: z.number().nullable().default(null),
+    pendingLiveRead: z.boolean().default(false),
     abortReasons: reasons,
     holds: reasons,
     handbackTries: z.number().int().nonnegative(),
@@ -1402,7 +1408,7 @@ async function resumeSending<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
   // generation and timeline under a new key, so a double execution is harmless.
   if (handback && run.writeSent && !run.writeLeft) {
     if (run.sendSavedAt === null) return needsOperator(ctx, run, "send-time-unknown");
-    if (!(await sleepPast(ctx, run.sendSavedAt + STRIPE_REQUEST_TIMEOUT_SECONDS)))
+    if (!(await sleepPast(ctx, run.sendSavedAt + SEND_SETTLE_SECONDS)))
       return needsOperator(ctx, run, "clock-before-send-settled");
   }
   return withLive(ctx, run, async (live) => {
