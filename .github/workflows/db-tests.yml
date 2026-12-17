@@ -153,6 +153,8 @@ jobs:
       - name: Access bridge and returned-payer lift (MySQL)
         env:
           TSX_TSCONFIG_PATH: apps/web/tsconfig.json
+          # Private test files go outside the checkout (scripts/private-scratch.ts).
+          TMPDIR: ${{ runner.temp }}
         run: |
           ACCESS_BRIDGE_MYSQL_URL=mysql://root:root@127.0.0.1:3306/access_bridge_test node --import tsx --test scripts/access-bridge.mysql.test.ts
           ACCESS_BRIDGE_MYSQL_URL=mysql://root:root@127.0.0.1:3306/access_bridge_paid_test node --import tsx --test scripts/access-bridge-new-paid.mysql.test.ts

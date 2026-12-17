@@ -29,6 +29,7 @@ import {
 } from "../apps/web/src/access/access-bridge-mysql";
 import { ids, railsUser, NOW_ISO } from "./access-delta.fixtures";
 import { privateBridgePath, writeBridgePrivate } from "./access-bridge";
+import { privateScratchRoot } from "./private-scratch";
 
 export const BRIDGE_NOW = Date.parse(NOW_ISO);
 export const BRIDGE_KEY = "synthetic-only-bridge-hmac-key";
@@ -638,9 +639,7 @@ await test("any live grant on a suppressed subject alarms, including native and 
 });
 
 await test("private files are exclusive, 0600 and outside repository, including symlink parents", async () => {
-  const dir = await mkdtemp(
-    resolve(process.env["TMPDIR"] ?? "/home/joel/.cache", "access-bridge-test-"),
-  );
+  const dir = await mkdtemp(resolve(await privateScratchRoot(), "access-bridge-test-"));
   const root = resolve(dir, "repo");
   await mkdir(root);
   await symlink(root, resolve(dir, "repo-link"));

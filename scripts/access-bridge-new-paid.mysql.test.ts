@@ -7,9 +7,9 @@ import { promisify } from "node:util";
 import { z } from "zod";
 import { mkdtemp, readFile, writeFile, stat, readdir, lstat } from "node:fs/promises";
 import { resolve } from "node:path";
-import { homedir } from "node:os";
 import mysql from "mysql2/promise";
 import { FIXTURE_DDL } from "./access-delta.fixtures";
+import { privateScratchRoot } from "./private-scratch";
 import { bridgeFixture, BRIDGE_NOW, BRIDGE_TARGET } from "./access-bridge.test";
 import { newPaidFixture, threePaidFixture } from "./access-bridge-new-paid.test";
 import { runAccessBridge } from "./access-bridge";
@@ -718,9 +718,7 @@ await test("physical CLI defaults off; approved plan, apply, private receipt, re
       }),
     );
   });
-  const directory = await mkdtemp(
-    resolve(process.env["TMPDIR"] ?? resolve(homedir(), ".cache"), "access-bridge-paid-cli."),
-  );
+  const directory = await mkdtemp(resolve(await privateScratchRoot(), "access-bridge-paid-cli."));
   const targetUrl = new URL(raw ?? "");
   const selected = await bridgeRows(p.db, "SELECT DATABASE() AS name");
   const database = selected[0]?.["name"];
@@ -738,7 +736,7 @@ await test("physical CLI defaults off; approved plan, apply, private receipt, re
   const original = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
   Object.assign(process.env, env);
   const inputEvidence = await mkdtemp(
-    resolve(process.env["TMPDIR"] ?? resolve(homedir(), ".cache"), "access-bridge-paid-input."),
+    resolve(await privateScratchRoot(), "access-bridge-paid-input."),
   );
   const inputNames = new Set([
     "rails.jsonl",
@@ -1353,9 +1351,7 @@ await test("each of exported, live Rails and live Stripe boundaries independentl
 await test("packet-1 valid CLI plan is byte-identical to the 31a25a9 golden artifact", async () => {
   const p = await physical();
   const f = await bridgeFixture();
-  const dir = await mkdtemp(
-    resolve(process.env["TMPDIR"] ?? resolve(homedir(), ".cache"), "bridge-golden."),
-  );
+  const dir = await mkdtemp(resolve(await privateScratchRoot(), "bridge-golden."));
   const file = (name: string) => resolve(dir, name);
   const put = (name: string, value: unknown) =>
     writeFile(file(name), JSON.stringify(value), { mode: 0o600, flag: "wx" });
