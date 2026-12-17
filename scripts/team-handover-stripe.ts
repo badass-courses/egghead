@@ -1,0 +1,285 @@
+// Team seats S5 runner: its Stripe client (s5-runner-scoping.svx §1, §2 step 4).
+//
+// Scoped: GETs on the reads the runner's facts need, and ONE write, the
+// customer's owner marker (`POST /v1/customers/:id` with the three
+// `egghead_owner*` metadata keys and nothing else, under the machine's
+// idempotency key). Any other request throws before it leaves.
+//
+// Stripe's response `Date` header is the time of every read and write
+// (`landedAt`), so the machine compares Stripe time with Stripe time. A missing
+// Date header is an unreadable fact, never CourseBuilder's clock.
+//
+// Value-free: errors carry the HTTP status or a code, never Stripe's body,
+// which can hold customer data.
+import { z } from "zod";
+import type {
+  BillingInFlightStripe,
+  StripeLister,
+} from "../apps/web/src/subscriptions/ownership/billing-in-flight";
+import type { MarkerWriteFailure } from "../apps/web/src/subscriptions/ownership/machine";
+import {
+  OWNER_GENERATION_METADATA_KEY,
+  OWNER_METADATA_KEY,
+  OWNER_TIMELINE_METADATA_KEY,
+  readOwnerMarker,
+} from "../apps/web/src/subscriptions/ownership/marker";
+import type { LiveMarker, WriteEffect, WriteResponse } from "./team-handover-loop";
+
+const ORIGIN = "https://api.stripe.com";
+export const RUNNER_STRIPE_VERSION = "2024-06-20";
+/** Lists longer than this many pages are incomplete facts: a hold, never a guess. */
+export const MAX_LIST_PAGES = 5;
+const PAGE_SIZE = 100;
+const MARKER_KEYS: ReadonlySet<string> = new Set([
+  OWNER_METADATA_KEY,
+  OWNER_TIMELINE_METADATA_KEY,
+  OWNER_GENERATION_METADATA_KEY,
+]);
+
+const READS = [
+  /^\/v1\/customers\/cus_[A-Za-z0-9_]+$/,
+  /^\/v1\/invoices\/in_[A-Za-z0-9_]+$/,
+  /^\/v1\/subscriptions\/sub_[A-Za-z0-9_]+$/,
+  /^\/v1\/(?:subscriptions|invoices|invoiceitems|subscription_schedules|charges|disputes|refunds|events)$/,
+  /^\/v1\/billing_portal\/configurations$/,
+];
+const WRITE = /^\/v1\/customers\/cus_[A-Za-z0-9_]+$/;
+
+/** A request outside the runner's scope: a bug, never sent. */
+export class RunnerStripeScopeError extends Error {
+  constructor() {
+    super("Request outside the handover runner's Stripe scope");
+  }
+}
+/** A failed read. Value-free: the status or a code only. */
+export class RunnerStripeReadError extends Error {
+  constructor(readonly code: string) {
+    super(`Stripe read failed: ${code}`);
+  }
+}
+
+const pageSchema = z.object({ data: z.array(z.unknown()), has_more: z.boolean() });
+const idSchema = z.object({ id: z.string().min(1) });
+const customerSchema = z
+  .object({
+    id: z.string(),
+    deleted: z.boolean().optional(),
+    metadata: z.record(z.string(), z.string()).nullable().optional(),
+  })
+  .passthrough();
+const eventSchema = z.object({
+  created: z.number().int(),
+  data: z.object({
+    object: z.object({ id: z.string().optional(), customer: z.unknown().optional() }).passthrough(),
+  }),
+});
+const portalSchema = z.object({
+  data: z.array(
+    z.object({
+      features: z.object({
+        subscription_update: z.object({
+          enabled: z.boolean(),
+          products: z
+            .array(z.object({ prices: z.array(z.string()) }).passthrough())
+            .nullable()
+            .optional(),
+        }),
+      }),
+    }),
+  ),
+});
+
+/** Stripe's `Date` header in epoch seconds; throws when missing or unparsable. */
+function stripeTime(response: Response): number {
+  const header = response.headers.get("date");
+  const at = header === null ? Number.NaN : Date.parse(header);
+  if (!Number.isFinite(at)) throw new RunnerStripeReadError("no-date-header");
+  return Math.floor(at / 1000);
+}
+
+function classify(status: number): MarkerWriteFailure {
+  if (status === 409) return "key_in_use";
+  if (status === 429) return "rate_limited";
+  if (status >= 500) return "server_error";
+  return "client_error";
+}
+
+const customerOf = (object: { id?: string | undefined; customer?: unknown }) => {
+  if (typeof object.customer === "string") return object.customer;
+  if (typeof object.customer === "object" && object.customer !== null) {
+    const id: unknown = Reflect.get(object.customer, "id");
+    return typeof id === "string" ? id : null;
+  }
+  return null;
+};
+
+export type RunnerStripe = ReturnType<typeof createRunnerStripe>;
+
+export function createRunnerStripe(key: string, request: typeof fetch = fetch, timeoutMs = 10_000) {
+  const headers = { Authorization: `Bearer ${key}`, "Stripe-Version": RUNNER_STRIPE_VERSION };
+
+  async function get(pathname: string, params: URLSearchParams = new URLSearchParams()) {
+    if (!READS.some((allowed) => allowed.test(pathname))) throw new RunnerStripeScopeError();
+    let response: Response;
+    try {
+      response = await request(`${ORIGIN}${pathname}?${params}`, {
+        method: "GET",
+        redirect: "error",
+        cache: "no-store",
+        headers,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch {
+      throw new RunnerStripeReadError("unreachable");
+    }
+    if (!response.ok) throw new RunnerStripeReadError(String(response.status));
+    const at = stripeTime(response);
+    return { json: (await response.json()) as unknown, at };
+  }
+
+  /** Every page of a list, or a throw when it runs past MAX_LIST_PAGES. */
+  async function all(
+    pathname: string,
+    query: Record<string, string>,
+    after: string | null = null,
+    pages = 0,
+  ): Promise<unknown[]> {
+    const params = new URLSearchParams({ ...query, limit: String(PAGE_SIZE) });
+    if (after) params.set("starting_after", after);
+    const page = pageSchema.parse((await get(pathname, params)).json);
+    if (!page.has_more) return page.data;
+    if (pages + 1 >= MAX_LIST_PAGES) throw new RunnerStripeReadError("list-too-long");
+    const last = idSchema.parse(page.data.at(-1));
+    return [...page.data, ...(await all(pathname, query, last.id, pages + 1))];
+  }
+
+  const lister = (pathname: string): StripeLister => ({
+    list: async (params) => {
+      const query = new URLSearchParams();
+      for (const [name, value] of Object.entries(params))
+        if (typeof value === "string" || typeof value === "number" || typeof value === "boolean")
+          query.set(name, String(value));
+      return pageSchema.parse((await get(pathname, query)).json);
+    },
+  });
+
+  return {
+    /** The live customer marker and Stripe's time for the read. */
+    async readLive(customerId: string): Promise<LiveMarker> {
+      const { json, at } = await get(`/v1/customers/${customerId}`);
+      const customer = customerSchema.parse(json);
+      if (customer.deleted === true || customer.id !== customerId)
+        throw new RunnerStripeReadError("customer-unavailable");
+      return { marker: readOwnerMarker(customer.metadata ?? {}), landedAt: at };
+    },
+
+    /** The raw customer, for the canary facts (discount). */
+    async customer(customerId: string): Promise<unknown> {
+      return (await get(`/v1/customers/${customerId}`)).json;
+    },
+
+    /** One subscription, for the candidate list's Stripe customer. */
+    async subscription(subscriptionId: string): Promise<unknown> {
+      return (await get(`/v1/subscriptions/${subscriptionId}`)).json;
+    },
+
+    /** Every subscription on the customer, ended ones included. */
+    subscriptions(customerId: string): Promise<unknown[]> {
+      return all("/v1/subscriptions", { customer: customerId, status: "all" });
+    },
+
+    /**
+     * The newest event about this customer since `since` (epoch seconds), or
+     * null. Events have no customer filter: the window is read whole and kept
+     * short by the caller.
+     */
+    async lastEventAt(customerId: string, since: number): Promise<number | null> {
+      const events = await all("/v1/events", { "created[gte]": String(since) });
+      const times = events.flatMap((raw) => {
+        const event = eventSchema.safeParse(raw);
+        if (!event.success) throw new RunnerStripeReadError("event-shape");
+        const object = event.data.data.object;
+        return object.id === customerId || customerOf(object) === customerId
+          ? [event.data.created]
+          : [];
+      });
+      return times.length > 0 ? Math.max(...times) : null;
+    },
+
+    async invoiceStatus(invoiceId: string): Promise<string | null> {
+      const { json } = await get(`/v1/invoices/${invoiceId}`);
+      const status: unknown = typeof json === "object" && json ? Reflect.get(json, "status") : null;
+      return typeof status === "string" ? status : null;
+    },
+
+    /** Price ids the default portal configuration lets a customer switch to. */
+    async defaultPortalPrices(): Promise<ReadonlySet<string>> {
+      const { json } = await get(
+        "/v1/billing_portal/configurations",
+        new URLSearchParams({ is_default: "true", limit: "1" }),
+      );
+      const [config] = portalSchema.parse(json).data;
+      const update = config?.features.subscription_update;
+      if (!update?.enabled) return new Set();
+      return new Set((update.products ?? []).flatMap((product) => product.prices));
+    },
+
+    billing: {
+      invoices: lister("/v1/invoices"),
+      invoiceItems: lister("/v1/invoiceitems"),
+      subscriptionSchedules: lister("/v1/subscription_schedules"),
+      charges: lister("/v1/charges"),
+      disputes: lister("/v1/disputes"),
+      refunds: lister("/v1/refunds"),
+    } satisfies BillingInFlightStripe,
+
+    /**
+     * The one write: the owner marker, with the machine's idempotency key. Only
+     * the three marker keys are sent. A throw or abort is an unknown outcome
+     * (`timeout`): the loop reads the marker back before deciding.
+     */
+    async writeMarker(effect: WriteEffect): Promise<WriteResponse> {
+      const pathname = `/v1/customers/${effect.customerId}`;
+      const keys = Object.keys(effect.metadata);
+      if (!WRITE.test(pathname) || keys.length === 0 || keys.some((k) => !MARKER_KEYS.has(k)))
+        throw new RunnerStripeScopeError();
+      const body = new URLSearchParams();
+      for (const name of keys.toSorted())
+        body.set(`metadata[${name}]`, effect.metadata[name] ?? "");
+      let response: Response;
+      try {
+        response = await request(`${ORIGIN}${pathname}`, {
+          method: "POST",
+          redirect: "error",
+          cache: "no-store",
+          headers: {
+            ...headers,
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Idempotency-Key": effect.idempotencyKey,
+          },
+          body,
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch {
+        return { status: "failed", failure: "timeout", error: "no-response" };
+      }
+      if (!response.ok)
+        return {
+          status: "failed",
+          failure: classify(response.status),
+          error: String(response.status),
+        };
+      try {
+        const customer = customerSchema.parse(await response.json());
+        return {
+          status: "ok",
+          marker: readOwnerMarker(customer.metadata ?? {}),
+          landedAt: stripeTime(response),
+        };
+      } catch {
+        // Applied, but the answer is unreadable: unknown, so it is read back.
+        return { status: "failed", failure: "timeout", error: "unreadable-response" };
+      }
+    },
+  };
+}
