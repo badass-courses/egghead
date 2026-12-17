@@ -590,3 +590,30 @@ await test("a handed-back row stops being a CourseBuilder team; an adopted one s
     false,
   );
 });
+
+await test("a record adoption could never write is malformed: one org grant, unique ids (r4 B1)", () => {
+  const released = { ...record, state: "released" as const, releasedAt: 2 };
+  assert.equal(handoverState({ handover: released }), "released");
+  const people = record.closedGrants.filter((row) => row.userId !== null);
+  const orgGrant = { id: "ent-org", userId: null };
+  for (const [name, patch] of [
+    ["empty lists", { closedGrants: [], clearedMemberships: [] }],
+    ["no organization grant", { closedGrants: people }],
+    [
+      "two organization grants",
+      { closedGrants: [...people, orgGrant, { id: "ent-org-2", userId: null }] },
+    ],
+    [
+      "a grant named twice",
+      { closedGrants: [...record.closedGrants, { id: "ent-a", userId: "a" }] },
+    ],
+    [
+      "a membership named twice",
+      { clearedMemberships: [...record.clearedMemberships, { id: "mem-a", userId: "a" }] },
+    ],
+  ] as const) {
+    const fields = { handover: { ...released, ...patch } };
+    assert.equal(handoverState(fields), "malformed", name);
+    assert.equal(isHandedBack(fields), true, name);
+  }
+});

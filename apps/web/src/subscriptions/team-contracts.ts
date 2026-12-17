@@ -23,18 +23,34 @@ const recordId = z.string().min(1).max(191);
  * The handover record adoption writes into `fields.handover` (team-seats S5).
  * The one schema the handover store and the subscription store both read.
  */
-export const handoverRecordSchema = z.object({
-  state: z.enum(["adopted", "released"]),
-  source: z.literal("rails_account_subscription"),
-  sourceId: z.string().regex(/^[1-9]\d*$/),
-  organizationId: recordId,
-  adoptedAt: z.number().int().nonnegative(),
-  releasedAt: z.number().int().nonnegative().nullable(),
-  closedGrants: z
-    .array(z.object({ id: recordId, userId: recordId.nullable() }))
-    .max(MAX_TEAM_SEATS * 4),
-  clearedMemberships: z.array(z.object({ id: recordId, userId: recordId })).max(MAX_TEAM_SEATS * 4),
-});
+const distinctIds = (rows: readonly { readonly id: string }[]) =>
+  new Set(rows.map((row) => row.id)).size === rows.length;
+
+export const handoverRecordSchema = z
+  .object({
+    state: z.enum(["adopted", "released"]),
+    source: z.literal("rails_account_subscription"),
+    sourceId: z.string().regex(/^[1-9]\d*$/),
+    organizationId: recordId,
+    adoptedAt: z.number().int().nonnegative(),
+    releasedAt: z.number().int().nonnegative().nullable(),
+    closedGrants: z
+      .array(z.object({ id: recordId, userId: recordId.nullable() }))
+      .max(MAX_TEAM_SEATS * 4),
+    clearedMemberships: z
+      .array(z.object({ id: recordId, userId: recordId }))
+      .max(MAX_TEAM_SEATS * 4),
+  })
+  // S5 r4 B1: only a record adoption can write. It closes exactly one organization
+  // grant (userId null) and names each row once; anything else (empty lists
+  // included, which a handback would read as "close CourseBuilder's grants and
+  // reopen nothing") is malformed.
+  .refine(
+    (record) =>
+      record.closedGrants.filter((grant) => grant.userId === null).length === 1 &&
+      distinctIds(record.closedGrants) &&
+      distinctIds(record.clearedMemberships),
+  );
 
 const withHandover = z.object({ handover: z.unknown() });
 

@@ -147,11 +147,14 @@ function assertSnapshot(snapshot: SubscriptionSnapshot, stripeSubscriptionId: st
 /**
  * The reviewed one-to-one map from Stripe subscription to Rails source, locked.
  *
- * Lock-order contract (R5 r1): this is the first lock adoption and handback take,
- * by primary key FOR UPDATE, before any marker write. The access-delta apply
- * guard (`assertSourceNotAdopted` in access/rails-access-delta-store.ts)
- * share-locks the same row by primary key and then follows it to the handover
- * row, so the two serialize here. Do not move a marker write ahead of this lock.
+ * Lock-order contract (R5 r1): this is the first lock adoption takes, by primary
+ * key FOR UPDATE, before any marker write; adoption holds without a map row, and
+ * the marker's sourceId is this row's. The access-delta apply guard
+ * (`assertSourceNotAdopted` in access/rails-access-delta-store.ts) share-locks
+ * the same row by primary key and then follows it to the handover row, so the
+ * two serialize here. Do not move a marker write ahead of this lock. Handback
+ * is not part of the contract: it starts at `existingRow`, and a released
+ * marker only hands a team back to the import.
  */
 async function mappedSource(transaction: Transaction, stripeSubscriptionId: string) {
   const [rows] = mapRows.parse(

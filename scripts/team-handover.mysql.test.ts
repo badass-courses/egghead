@@ -1192,4 +1192,40 @@ await test("a handover key that doesn't decode refuses reconcile and commands, a
   assert.deepEqual(changed(before, await dump()), []);
 });
 
+await test("a handback of a record with empty lists is malformed: refused, alerted, nothing written (r4 B1)", async () => {
+  const team = await importedTeam({ members: ["owner", "a"] });
+  const adopted = await adopt(team);
+  assert.equal(adopted.status, "adopted");
+  if (adopted.status !== "adopted") return;
+  await pool.query(
+    "UPDATE egghead_Subscription SET fields = JSON_SET(fields, '$.handover.closedGrants', JSON_ARRAY(), '$.handover.clearedMemberships', JSON_ARRAY()) WHERE id = ?",
+    [adopted.subscriptionId],
+  );
+  const before = await dump();
+  const error = await release(team).then(
+    () => assert.fail("handed back a record adoption never wrote"),
+    (caught: unknown) => caught,
+  );
+  assert.ok(error instanceof SubscriptionDataError);
+  assert.equal(error.message, "The handover record does not decode");
+  const lines: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => {
+    lines.push(args.map(String).join(" "));
+  };
+  try {
+    assert.deepEqual(
+      await store.reconcile(snapshot(team, { seats: 5 }), {
+        owner: "cb",
+        stripeCustomerId: team.customerId,
+      }),
+      { status: "not-owner", subscriptionId: null },
+    );
+  } finally {
+    console.error = original;
+  }
+  assert.equal(lines.filter((line) => line.includes("alert=handover-record-malformed")).length, 1);
+  assert.deepEqual(changed(before, await dump()), []);
+});
+
 await pool.end();
