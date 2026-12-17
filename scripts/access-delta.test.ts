@@ -2883,6 +2883,62 @@ void describe(
       );
     }
 
+    /**
+     * Do in MySQL what S5's handback does for team 9004, in its lock order
+     * (handover-store.ts): the merchant subscription and the subscription row
+     * (`existingRow`), then the team's grants, then its memberships, all before
+     * any write. Then: close CourseBuilder's grant, reopen the imported grants,
+     * restore the member flags adoption cleared, and mark the row released.
+     */
+    async function handBackInDatabase(
+      runOn: SessionStatement,
+      flaggedBeforeAdoption: readonly string[],
+      afterRowLock: () => Promise<void> = async () => undefined,
+    ) {
+      await runOn("SELECT id FROM egghead_MerchantSubscription WHERE identifier = ? FOR UPDATE", [
+        ADOPTED_STRIPE,
+      ]);
+      await runOn(
+        "SELECT id FROM egghead_Subscription WHERE merchantSubscriptionId = 'msub-adopted-7004' FOR UPDATE",
+      );
+      await afterRowLock();
+      await runOn(
+        "SELECT id FROM egghead_Entitlement WHERE organizationId = ? OR (sourceType = 'rails_account_subscription' AND sourceId = ?) ORDER BY id FOR UPDATE",
+        [ADOPTED_ORG, ADOPTED_SUB],
+      );
+      await runOn(
+        "SELECT id FROM egghead_OrganizationMembership WHERE organizationId = ? ORDER BY id FOR UPDATE",
+        [ADOPTED_ORG],
+      );
+      await runOn("UPDATE egghead_Entitlement SET deletedAt = ? WHERE id = ?", [
+        new Date(Date.parse(ADOPTED_AT) + 1000),
+        CB_TEAM_GRANT,
+      ]);
+      await runOn(
+        "UPDATE egghead_Entitlement SET deletedAt = NULL WHERE sourceType = 'rails_account_subscription' AND sourceId = ? AND deletedAt = ?",
+        [ADOPTED_SUB, new Date(ADOPTED_AT)],
+      );
+      if (flaggedBeforeAdoption.length > 0)
+        await runOn(
+          `UPDATE egghead_OrganizationMembership SET fields = JSON_SET(fields, '$.hasAccountMemberRole', CAST('true' AS JSON)) WHERE id IN (${flaggedBeforeAdoption.map(() => "?").join(", ")})`,
+          [...flaggedBeforeAdoption],
+        );
+      await runOn(
+        "UPDATE egghead_Subscription SET fields = JSON_SET(fields, '$.handover', CAST(? AS JSON)) WHERE id = 'cb_sub_adopted_7004'",
+        [JSON.stringify(handoverMarker("released"))],
+      );
+    }
+
+    /** Memberships on team 9004 whose Rails member flag is set. */
+    async function flaggedMemberships() {
+      return (
+        await query(
+          "SELECT id FROM egghead_OrganizationMembership WHERE organizationId = ? AND JSON_EXTRACT(fields, '$.hasAccountMemberRole') = true ORDER BY id",
+          [ADOPTED_ORG],
+        )
+      ).map((row) => String(row["id"]));
+    }
+
     /** Every row of the adopted team, whole, ordered. */
     async function teamRows() {
       return {
@@ -3360,6 +3416,118 @@ void describe(
       }
       // The adoption's locked reads saw the batch's membership writes and cleared them.
       await assertAdoptionHolds();
+    });
+
+    void test("PR 186: a membership-only batch racing a handback deadlocks safely: one side rolls back whole, the handback finishes", async (context) => {
+      // The handback locks the subscription row before memberships; the batch
+      // locks memberships before the organization's subscription rows (the
+      // order first adoption needs). Kept on purpose: InnoDB rolls one side back.
+      // Every row of every fixture table, less the insert-time stamps, which
+      // differ between the two runs below.
+      const checksum = async () =>
+        (await query(`CHECKSUM TABLE ${FIXTURE_TABLES.join(", ")}`)).map((entry) => ({
+          table: entry["table"],
+          rows: (Array.isArray(entry["rows"]) ? entry["rows"] : []).map((row: unknown) =>
+            Object.fromEntries(
+              (typeof row === "object" && row !== null ? Object.entries(row) : []).filter(
+                ([column]) => column !== "createdAt" && column !== "updatedAt",
+              ),
+            ),
+          ),
+        }));
+      // The handback alone, for the expected final state.
+      await resetToJuly();
+      await mapAdoptedTeam();
+      const flagged = await flaggedMemberships();
+      assert.ok(flagged.length > 0);
+      await adoptTeamInDatabase();
+      const alone = await adoptionSession();
+      try {
+        await handBackInDatabase(alone.run, flagged);
+        await alone.connection.commit();
+      } finally {
+        await alone.connection.rollback();
+        alone.connection.release();
+      }
+      const expected = await checksum();
+
+      await resetToJuly();
+      await mapAdoptedTeam();
+      const ops = await membershipOnlyBatch();
+      assert.deepEqual(await flaggedMemberships(), flagged);
+      await adoptTeamInDatabase();
+      const rowLocked = gate();
+      const resumeHandback = gate();
+      let handbackAttempts = 0;
+      // S5's handback retries a deadlock or lock wait timeout, three attempts.
+      const attemptHandback = async (): Promise<unknown> => {
+        handbackAttempts++;
+        const session = await adoptionSession();
+        const outcome = await handBackInDatabase(
+          session.run,
+          flagged,
+          handbackAttempts === 1
+            ? async () => {
+                rowLocked.open();
+                await resumeHandback.promise;
+              }
+            : undefined,
+        )
+          .then(async () => {
+            await session.connection.commit();
+            return null;
+          })
+          .catch((error: unknown) => error)
+          .finally(async () => {
+            await session.connection.rollback();
+            session.connection.release();
+          });
+        const errno = Reflect.get(Object(outcome), "errno");
+        if (outcome !== null && (errno === 1213 || errno === 1205) && handbackAttempts < 3)
+          return attemptHandback();
+        return outcome;
+      };
+      const handingBack = attemptHandback();
+      let applying: Promise<unknown> = Promise.resolve(null);
+      try {
+        await rowLocked.promise;
+        applying = applyAll(ops, cursorFor(ops), { batchSize: 10_000 }).then(
+          () => null,
+          (error: unknown) => error,
+        );
+        // The batch holds the team's memberships and waits on its subscription row.
+        await waitFor(() =>
+          lockWaiting(
+            "%from `egghead_Subscription` where `egghead_Subscription`.`organizationId` = %for share",
+          ),
+        );
+      } finally {
+        resumeHandback.open();
+      }
+      const outcome = await applying;
+      assert.equal(await handingBack, null, "the handback finishes");
+      const report = run.lockConflictReport(new run.ApplyBatchError(outcome));
+      if (report) {
+        // The batch was the deadlock victim: retryable, nothing written.
+        assert.equal(report.exitCode, 75);
+        assert.match(report.message, /wrote nothing/);
+        context.diagnostic("deadlock: the batch rolled back (exit 75)");
+      } else {
+        // The handback was the victim (or there was no deadlock): the batch saw
+        // the adopted marker and refused; the handback's retry then finished.
+        assert.ok(
+          outcome instanceof Error && outcome.name === "HandedOverConflictError",
+          String(outcome),
+        );
+        context.diagnostic(`handback attempts: ${String(handbackAttempts)}`);
+      }
+      // Exactly the handback's state: the batch wrote nothing.
+      assert.deepEqual(await checksum(), expected);
+      const marker = await query(
+        "SELECT JSON_UNQUOTE(JSON_EXTRACT(fields, '$.handover.state')) AS state FROM egghead_Subscription WHERE id = 'cb_sub_adopted_7004'",
+      );
+      assert.equal(marker[0]?.["state"], "released");
+      assert.deepEqual(await flaggedMemberships(), flagged);
     });
 
     void test("R5 r2 B3: a lock conflict in the real CLI is reported retryable, writes nothing, and --resume finishes", async (context) => {
