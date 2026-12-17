@@ -692,3 +692,16 @@ await test("one roster definition: each member grant's person once, with their u
     ["1", "2"],
   );
 });
+
+await test("drift runs over the planner's own roster: an expired grant is stale, never drift (PR 189 r2 S3)", () => {
+  // Bob's grant ran out but Bob is still a Rails member: one roster, one hold.
+  const expired = team.grants.map((row) =>
+    row.userId === "b" ? { ...row, expiresAt: new Date(1000) } : row,
+  );
+  assert.deepEqual(plan({ ...team, grants: expired }), {
+    status: "held",
+    holds: ["stale_grant"],
+  });
+  // The facts' roster is the planner's: every member grant's person, expired or not.
+  assert.deepEqual(rosterUserIds(expired).toSorted(), rosterUserIds(team.grants).toSorted());
+});

@@ -1,7 +1,17 @@
 // Canary picking, the receipt gates, receipts and desk cases
 // (s5-runner-scoping.svx §3–§4; Piston 3n4twg4agslw2).
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, readFile, rmdir, unlink, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rmdir,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -25,6 +35,7 @@ import {
   provenance,
   ReceiptExistsError,
   recordReceipt,
+  writeReplacingForTest,
   RUN_LOG,
   type RecordHistory,
   type HandedBackPlannedReceipt,
@@ -711,4 +722,42 @@ await test("a desk case left by a crash before its receipt is replaced by the re
   const same = await mkdtemp(path.join(os.tmpdir(), "handover-b4c-"));
   await writeFile(path.join(same, caseName), await readFile(path.join(first, caseName), "utf8"));
   assert.equal((await recordReceipt(same, held))?.written, false);
+});
+
+await test("the atomic replace leaves no temp file when the write, sync or close throws (PR 189 r2 S2)", async () => {
+  const failing = ["writeFile", "sync", "close", "rename"] as const;
+  // One folder per failure, so they run side by side.
+  await Promise.all(
+    failing.map(async (fails) => {
+      const out = await mkdtemp(path.join(os.tmpdir(), "handover-s2-"));
+      const file = path.join(out, "desk-case.json");
+      await writeFile(file, "old\n");
+      const ports = {
+        open: async (...args: Parameters<typeof open>) => {
+          const handle = await open(...args);
+          if (fails === "rename") return handle;
+          return new Proxy(handle, {
+            get(target, property) {
+              const value: unknown = Reflect.get(target, property);
+              if (property !== fails || typeof value !== "function") {
+                return typeof value === "function" ? value.bind(target) : value;
+              }
+              return async () => {
+                // The real close still runs, so the descriptor isn't leaked by the test.
+                if (fails === "close") await target.close();
+                throw new Error(`${fails} failed`);
+              };
+            },
+          });
+        },
+        rename: async (...args: Parameters<typeof rename>) => {
+          if (fails === "rename") throw new Error("rename failed");
+          return rename(...args);
+        },
+      };
+      await assert.rejects(writeReplacingForTest(file, "new\n", ports), new RegExp(fails));
+      assert.deepEqual(await readdir(out), ["desk-case.json"], fails);
+      assert.equal(await readFile(file, "utf8"), "old\n", `${fails}: the old file stands`);
+    }),
+  );
 });

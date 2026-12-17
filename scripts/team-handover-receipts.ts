@@ -734,22 +734,30 @@ async function writeNew(file: string, text: string): Promise<boolean> {
  * Put `text` at `file`, replacing whatever is there in one rename: a reader sees
  * the old file or the new one, never a partial write (PR 189 r1 Sol B4).
  */
-async function writeReplacing(file: string, text: string) {
+async function writeReplacing(file: string, text: string, ports = replacePorts) {
   const temp = tempName(file);
-  const handle = await open(temp, "wx", 0o600);
+  let renamed = false;
   try {
-    await handle.writeFile(text);
-    await handle.sync();
+    const handle = await ports.open(temp, "wx", 0o600);
+    try {
+      await handle.writeFile(text);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await ports.rename(temp, file);
+    renamed = true;
   } finally {
-    await handle.close();
-  }
-  try {
-    await rename(temp, file);
-  } catch (error) {
-    await unlink(temp);
-    throw error;
+    // A write, sync, close or rename that throws leaves no temp file behind (r2 S2).
+    if (!renamed) await unlink(temp).catch(() => undefined);
   }
 }
+
+/** The file calls `writeReplacing` makes, a seam for its failure test (r2 S2). */
+const replacePorts = { open, rename };
+
+/** `writeReplacing` with its file calls injected: tests only. */
+export const writeReplacingForTest = writeReplacing;
 
 /** Replace the file unless it already holds exactly `text`; whether it wrote. */
 async function replaceUnlessSame(file: string, text: string): Promise<boolean> {

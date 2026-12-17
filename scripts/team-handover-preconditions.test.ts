@@ -405,6 +405,10 @@ await test("S5 runner: an apply receipt's apply record has exactly the CLI's key
     ["an empty record", {}],
     ["a cursor that's not an object", { ...completeApply, cursor: "done" }],
     ["a batch size that's an object", { ...completeApply, batchSize: {} }],
+    // Each field's own kind, not just "not an object" (r2 S1).
+    ["a batch size that's a string", { ...completeApply, batchSize: "50" }],
+    ["a cursor file that's a boolean", { ...completeApply, cursorFile: true }],
+    ["a verify that's a list", { ...completeApply, verify: [] }],
     ["no record", null],
   ] as const)
     assert.deepEqual(withApply(apply), { ok: false, refusal: "access-delta-receipt-format" }, name);

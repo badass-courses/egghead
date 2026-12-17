@@ -249,7 +249,9 @@ export function planHandoverAdoption(input: {
     const at = grant.createdAt.getTime();
     members.set(grant.userId, Math.min(members.get(grant.userId) ?? at, at));
   }
-  const roster = new Set(members.keys());
+  // The shared roster definition (r2 S3): the same people the facts compare and
+  // drift is judged over, so the checks below can never use another roster.
+  const roster = new Set(rosterUserIds(grants));
   if (!sameSet(roster, flagged)) holds.add("roster_mismatch");
   if (roster.size !== input.railsHolders) holds.add("roster_unmapped");
   // By identity, from each roster member's own locked user row (M1).

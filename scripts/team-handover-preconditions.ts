@@ -283,24 +283,24 @@ const SHAPE_OF_APPLY = cliApplyRecord({
   timing: {},
   verify: {},
 });
-const APPLY_KEYS: ReadonlySet<string> = new Set(Object.keys(SHAPE_OF_APPLY));
-/** Objects in the apply record; the rest are numbers or strings. */
-const APPLY_OBJECTS = new Set(["cursor", "timing", "verify"]);
+/** Each key's `typeof`, from the CLI's own record (PR 189 r2 S1). */
+const APPLY_KINDS: ReadonlyMap<string, string> = new Map(
+  Object.entries(SHAPE_OF_APPLY).map(([key, value]) => [key, typeof value] as const),
+);
 
 /**
- * An apply or resume receipt's `apply` has exactly the CLI's keys, its
- * cursor, timing and verify are objects, and the rest aren't (PR 189 r1 Sol B1).
+ * An apply or resume receipt's `apply` has exactly the CLI's keys (PR 189 r1
+ * Sol B1), each of the kind the CLI writes: a string, a number or a plain
+ * object, never null or an array (r2 S1).
  */
 function applyShaped(apply: unknown): boolean {
   if (typeof apply !== "object" || apply === null || Array.isArray(apply)) return false;
   const keys = Object.keys(apply);
   return (
-    keys.length === APPLY_KEYS.size &&
+    keys.length === APPLY_KINDS.size &&
     keys.every((key) => {
-      if (!APPLY_KEYS.has(key)) return false;
       const value: unknown = Reflect.get(apply, key);
-      const isObject = typeof value === "object" && value !== null && !Array.isArray(value);
-      return APPLY_OBJECTS.has(key) ? isObject : !isObject && value !== null;
+      return APPLY_KINDS.get(key) === typeof value && value !== null && !Array.isArray(value);
     })
   );
 }
