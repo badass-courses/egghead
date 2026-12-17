@@ -52,6 +52,7 @@ type Subjects =
 	| User
 	| 'all'
 	| 'Invoice'
+	| 'Product'
 
 export type AppAbility = MongoAbility<[Actions, Subjects]>
 
