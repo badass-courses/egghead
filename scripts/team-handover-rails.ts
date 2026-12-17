@@ -16,7 +16,23 @@ import { promisify } from "node:util";
 import { z } from "zod";
 
 const STRIPE_SUBSCRIPTION = /^sub_[A-Za-z0-9]+$/;
-const RAILS_ENABLED = new Set(["trialing", "active", "past_due"]);
+/** Rails keeps Stripe's statuses. These grant Rails access (ruling 3). */
+const RAILS_ENABLED: ReadonlySet<string> = new Set(["trialing", "active", "past_due"]);
+/** The rest of Stripe's statuses: known, and no Rails access. */
+const RAILS_DISABLED: ReadonlySet<string> = new Set([
+  "unpaid",
+  "canceled",
+  "paused",
+  "incomplete",
+  "incomplete_expired",
+]);
+
+/** A Rails read the runner can't use; `code` is value-free. */
+export class RailsReadError extends Error {
+  constructor(readonly code: string) {
+    super(`Rails read failed: ${code}`);
+  }
+}
 
 export type RailsSubscriptionFacts = {
   readonly sourceId: string;
@@ -65,10 +81,30 @@ export function railsFactsSql(stripeSubscriptionIds: readonly string[]): string 
 
 export type Psql = (sql: string, env: Record<string, string>) => Promise<string>;
 
+/**
+ * The psql child's whole environment (item 19): PATH to find psql, NODE_ENV,
+ * and the connection fields. Nothing else of the runner's, so no Stripe key, no
+ * database URL and no stray PGSERVICE or PGSSLMODE reach it.
+ */
+export function psqlEnv(
+  parent: NodeJS.ProcessEnv,
+  connection: Readonly<Record<string, string>>,
+): NodeJS.ProcessEnv {
+  return {
+    NODE_ENV: parent.NODE_ENV ?? "production",
+    PATH: parent["PATH"] ?? "",
+    ...connection,
+    // As the erasure export's psql child: no password or service file is read.
+    PGPASSFILE: "/dev/null",
+    PGSERVICEFILE: "/dev/null",
+  };
+}
+
 const run = promisify(execFile);
-const psql: Psql = async (sql, env) => {
+/** The real psql: quiet, unaligned, tuples only, so each row is one JSON line. */
+export const railsPsql: Psql = async (sql, env) => {
   const child = run("psql", ["-X", "-A", "-t", "-q", "--no-password", "--set", "ON_ERROR_STOP=1"], {
-    env: { ...process.env, ...env },
+    env: psqlEnv(process.env, env),
     encoding: "utf8",
     maxBuffer: 1024 * 1024,
     timeout: 30_000,
@@ -91,7 +127,7 @@ export async function readRailsFacts(input: {
   const url = new URL(input.url);
   if (!["postgres:", "postgresql:"].includes(url.protocol))
     throw new Error("The Rails reader needs Postgres");
-  const output = await (input.exec ?? psql)(railsFactsSql(input.stripeSubscriptionIds), {
+  const output = await (input.exec ?? railsPsql)(railsFactsSql(input.stripeSubscriptionIds), {
     PGHOST: url.hostname,
     PGPORT: url.port || "5432",
     PGUSER: decodeURIComponent(url.username),
@@ -102,17 +138,31 @@ export async function readRailsFacts(input: {
     PGCONNECT_TIMEOUT: "10",
     PGOPTIONS: "-c default_transaction_read_only=on",
   });
+  return parseRailsFacts(output, input.stripeSubscriptionIds);
+}
+
+/**
+ * psql's output, one JSON row per line, as facts. Anything else on a line (a
+ * `BEGIN` tag, say) throws, as does a status Rails isn't known to use (item 12):
+ * unreadable, never "disabled".
+ */
+export function parseRailsFacts(
+  output: string,
+  stripeSubscriptionIds: readonly string[],
+): ReadonlyMap<string, RailsSubscriptionFacts> {
   const facts = new Map<string, RailsSubscriptionFacts>();
   for (const line of output.split("\n").filter((text) => text.trim().length > 0)) {
     const row = rowSchema.parse(JSON.parse(line));
-    if (!input.stripeSubscriptionIds.includes(row.stripeSubscriptionId))
+    if (!stripeSubscriptionIds.includes(row.stripeSubscriptionId))
       throw new Error("The Rails read returned another subscription");
     if (facts.has(row.stripeSubscriptionId))
       throw new Error("Several Rails rows share a Stripe subscription");
+    const enabled = RAILS_ENABLED.has(row.status);
+    if (!enabled && !RAILS_DISABLED.has(row.status)) throw new RailsReadError("status-unknown");
     facts.set(row.stripeSubscriptionId, {
       sourceId: row.sourceId,
       stripeSubscriptionId: row.stripeSubscriptionId,
-      railsEnabled: RAILS_ENABLED.has(row.status),
+      railsEnabled: enabled,
       holders: row.holders,
       ownerHolders: row.ownerHolders,
     });

@@ -23,7 +23,7 @@ import {
 import { normalizeStripeBillingSnapshot } from "../apps/web/src/subscriptions/stripe-billing";
 import type { CanaryFacts } from "./team-handover-canary";
 import type { Gathered } from "./team-handover-loop";
-import type { RailsSubscriptionFacts } from "./team-handover-rails";
+import { RailsReadError, type RailsSubscriptionFacts } from "./team-handover-rails";
 import { RunnerStripeReadError, type RunnerStripe } from "./team-handover-stripe";
 
 /** How far back the newest-event read looks; far past the 10-minute settle guard. */
@@ -124,6 +124,7 @@ const idOf = (value: string | { id: string } | null | undefined) =>
 /** A value-free code for whatever stopped the gather. */
 function missingCode(error: unknown) {
   if (error instanceof RunnerStripeReadError) return `stripe-${error.code}`;
+  if (error instanceof RailsReadError) return `rails-${error.code}`;
   if (error instanceof z.ZodError) return "facts-shape";
   return "facts-unreadable";
 }

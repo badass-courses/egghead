@@ -6,7 +6,14 @@ import { test } from "node:test";
 import { ownerMarkerMetadata } from "../apps/web/src/subscriptions/ownership/marker";
 import { gatherCustomer, type FactsPorts } from "./team-handover-facts";
 import type { WriteEffect } from "./team-handover-loop";
-import { railsFactsSql, readRailsFacts, type RailsSubscriptionFacts } from "./team-handover-rails";
+import {
+  parseRailsFacts,
+  psqlEnv,
+  RailsReadError,
+  railsFactsSql,
+  readRailsFacts,
+  type RailsSubscriptionFacts,
+} from "./team-handover-rails";
 import {
   createRunnerStripe,
   MAX_LIST_PAGES,
@@ -579,4 +586,142 @@ await test("gather: a fact it can't read is a hold with a value-free code, never
   const results = await Promise.all(cases.map(([ports]) => gatherCustomer(ports, CANDIDATE)));
   for (const [index, result] of results.entries())
     assert.deepEqual(result, { ok: false, missing: cases[index]?.[1] });
+});
+
+// ---------------------------------------------------------------------------
+// Chunk 3 r1 items 12 and 19
+
+const railsLine = (status: string) =>
+  JSON.stringify({
+    sourceId: "9001",
+    stripeSubscriptionId: SUB,
+    status,
+    holders: 2,
+    ownerHolders: 1,
+  });
+
+await test("rails: a known disabled status is disabled; one Rails isn't known to use is unreadable (item 12)", () => {
+  for (const status of ["trialing", "active", "past_due"])
+    assert.equal(parseRailsFacts(railsLine(status), [SUB]).get(SUB)?.railsEnabled, true, status);
+  for (const status of ["unpaid", "canceled", "paused", "incomplete", "incomplete_expired"])
+    assert.equal(parseRailsFacts(railsLine(status), [SUB]).get(SUB)?.railsEnabled, false, status);
+  for (const status of ["cancelled", "Active", "suspended"])
+    assert.throws(
+      () => parseRailsFacts(railsLine(status), [SUB]),
+      (error: unknown) => error instanceof RailsReadError && error.code === "status-unknown",
+      status,
+    );
+  // A tag psql might print is never read as a row.
+  assert.throws(() => parseRailsFacts(`BEGIN\n${railsLine("active")}\nCOMMIT`, [SUB]));
+});
+
+await test("gather: an unknown Rails status holds the customer as rails-status-unknown (item 12)", async () => {
+  const facts = await gatherCustomer(
+    { ...gatherPorts(), rails: async (ids) => parseRailsFacts(railsLine("suspended"), ids) },
+    CANDIDATE,
+  );
+  assert.deepEqual(facts, { ok: false, missing: "rails-status-unknown" });
+});
+
+await test("rails: the psql child gets PATH, NODE_ENV and the connection, nothing else (item 19)", () => {
+  const env = psqlEnv(
+    {
+      NODE_ENV: "production",
+      PATH: "/usr/bin",
+      HANDOVER_STRIPE_KEY: "rk_live_x",
+      DATABASE_URL: "mysql://u:p@h/db",
+      PGSERVICE: "elsewhere",
+      PGSSLMODE: "disable",
+    },
+    { PGHOST: "rails.example", PGSSLMODE: "verify-full" },
+  );
+  assert.deepEqual(env, {
+    NODE_ENV: "production",
+    PATH: "/usr/bin",
+    PGHOST: "rails.example",
+    PGSSLMODE: "verify-full",
+    PGPASSFILE: "/dev/null",
+    PGSERVICEFILE: "/dev/null",
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Chunk 3 r1 item 11
+
+await test("stripe: a dispute or refund event counts through its charge or payment intent's customer (item 11)", async () => {
+  const { request, sent } = fakeFetch((url) => {
+    if (url.pathname === "/v1/events")
+      return json({
+        data: [
+          { id: "evt_1", created: NOW - 40, data: { object: { id: "du_1", charge: "ch_theirs" } } },
+          { id: "evt_2", created: NOW - 60, data: { object: { id: "re_1", charge: "ch_ours" } } },
+          { id: "evt_3", created: NOW - 70, data: { object: { id: "du_2", charge: "ch_ours" } } },
+          {
+            id: "evt_4",
+            created: NOW - 80,
+            data: { object: { id: "du_3", charge: null, payment_intent: "pi_ours" } },
+          },
+          { id: "evt_5", created: NOW - 20, data: { object: { id: "prod_1" } } },
+        ],
+        has_more: false,
+      });
+    if (url.pathname === "/v1/charges/ch_ours") return json({ id: "ch_ours", customer: CUSTOMER });
+    if (url.pathname === "/v1/charges/ch_theirs")
+      return json({ id: "ch_theirs", customer: "cus_other" });
+    if (url.pathname === "/v1/payment_intents/pi_ours")
+      return json({ id: "pi_ours", customer: CUSTOMER });
+    return json({ error: "not found" }, 404);
+  });
+  const stripe = createRunnerStripe("sk_test_x", request);
+  // The refund on our charge, not the newer dispute on someone else's.
+  assert.equal(await stripe.lastEventAt(CUSTOMER, NOW - 3600), NOW - 60);
+  // Each link read once, and again never in the same run.
+  const linkReads = () =>
+    sent.filter(({ url }) => url.pathname !== "/v1/events").map(({ url }) => url.pathname);
+  assert.deepEqual(linkReads().toSorted(), [
+    "/v1/charges/ch_ours",
+    "/v1/charges/ch_theirs",
+    "/v1/payment_intents/pi_ours",
+  ]);
+  assert.equal(await stripe.lastEventAt(CUSTOMER, NOW - 3600), NOW - 60);
+  assert.equal(linkReads().length, 3);
+  // The payment intent alone counts too.
+  const intentOnly = fakeFetch((url) =>
+    url.pathname === "/v1/events"
+      ? json({
+          data: [
+            {
+              id: "evt_6",
+              created: NOW - 5,
+              data: { object: { id: "du_4", payment_intent: "pi_ours" } },
+            },
+          ],
+          has_more: false,
+        })
+      : json({ id: "pi_ours", customer: CUSTOMER }),
+  );
+  assert.equal(
+    await createRunnerStripe("sk_test_x", intentOnly.request).lastEventAt(CUSTOMER, NOW - 3600),
+    NOW - 5,
+  );
+});
+
+await test("stripe: a charge link that won't resolve is unreadable, never quiet (item 11)", async () => {
+  const events = (charge: string) =>
+    json({
+      data: [{ id: "evt_1", created: NOW - 40, data: { object: { id: "du_1", charge } } }],
+      has_more: false,
+    });
+  const missing = fakeFetch((url) =>
+    url.pathname === "/v1/events" ? events("ch_gone") : json({ error: "gone" }, 404),
+  );
+  await assert.rejects(
+    createRunnerStripe("sk_test_x", missing.request).lastEventAt(CUSTOMER, NOW - 3600),
+    { message: "Stripe read failed: 404" },
+  );
+  const strange = fakeFetch(() => events("src_1"));
+  await assert.rejects(
+    createRunnerStripe("sk_test_x", strange.request).lastEventAt(CUSTOMER, NOW - 3600),
+    { message: "Stripe read failed: event-link-unreadable" },
+  );
 });

@@ -1578,6 +1578,43 @@ const readBack = (team: Team, resolveTeam: ResolveTeam = getOwnedTeamSubscriptio
   });
 const resolvesNothing: ResolveTeam = async () => null;
 
+await test("S5 runner: both read-backs run in a transaction the server keeps read-only (chunk 3 r1 item 16)", async () => {
+  const { sql } = await import("drizzle-orm");
+  const team = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(team)).status, "adopted");
+  const db = getEggheadDatabase();
+  const original = db.transaction.bind(db);
+  // MySQL's ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION, nothing else.
+  const READ_ONLY_REFUSAL = 1792;
+  const refusals: unknown[] = [];
+  // After each read, try a harmless write in the very transaction it opened.
+  const probe: typeof original = (run, config) =>
+    original(async (transaction) => {
+      const result = await run(transaction);
+      refusals.push(
+        await transaction
+          .execute(sql`UPDATE egghead_Subscription SET status = status WHERE id = 'no-such-row'`)
+          .then(
+            () => "written",
+            (error: unknown) => Reflect.get(Object(error), "errno"),
+          ),
+      );
+      return result;
+    }, config);
+  db.transaction = probe;
+  try {
+    assert.deepEqual(await readBack(team), [], "it still reads an adoption back clean");
+    await readBackRelease(team.stripeSubscriptionId);
+  } finally {
+    db.transaction = original;
+  }
+  assert.deepEqual(
+    refusals,
+    [READ_ONLY_REFUSAL, READ_ONLY_REFUSAL],
+    "the server refused the write in both, as read-only",
+  );
+});
+
 await test("S5 runner: the read-back passes an adoption, /team included, and names each broken fact", async () => {
   const clean = await importedTeam({ members: ["owner", "a", "b"] });
   assert.equal((await adopt(clean)).status, "adopted");

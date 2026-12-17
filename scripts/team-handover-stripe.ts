@@ -13,6 +13,7 @@
 // Value-free: errors carry the HTTP status or a code, never Stripe's body,
 // which can hold customer data.
 import { z } from "zod";
+import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import type {
   BillingInFlightStripe,
   StripeLister,
@@ -46,6 +47,9 @@ const READS = [
   /^\/v1\/customers\/cus_[A-Za-z0-9_]+$/,
   /^\/v1\/invoices\/in_[A-Za-z0-9_]+$/,
   /^\/v1\/subscriptions\/sub_[A-Za-z0-9_]+$/,
+  // What a dispute's or refund's event points at, to find its customer (item 11).
+  /^\/v1\/charges\/(?:ch|py)_[A-Za-z0-9_]+$/,
+  /^\/v1\/payment_intents\/pi_[A-Za-z0-9_]+$/,
   /^\/v1\/(?:subscriptions|invoices|invoiceitems|subscription_schedules|charges|disputes|refunds|events)$/,
   /^\/v1\/billing_portal\/configurations$/,
 ];
@@ -76,7 +80,14 @@ const customerSchema = z
 const eventSchema = z.object({
   created: z.number().int(),
   data: z.object({
-    object: z.object({ id: z.string().optional(), customer: z.unknown().optional() }).passthrough(),
+    object: z
+      .object({
+        id: z.string().optional(),
+        customer: z.unknown().optional(),
+        charge: z.unknown().optional(),
+        payment_intent: z.unknown().optional(),
+      })
+      .passthrough(),
   }),
 });
 const portalSchema = z.object({
@@ -117,6 +128,22 @@ const customerOf = (object: { id?: string | undefined; customer?: unknown }) => 
   }
   return null;
 };
+
+/**
+ * The charge or payment intent an event's object points at when it names no
+ * customer of its own (a dispute, a refund): its id, or null when it has none.
+ */
+const linkOf = (object: { charge?: unknown; payment_intent?: unknown }) => {
+  for (const field of [object.charge, object.payment_intent]) {
+    if (typeof field === "string") return field;
+    if (typeof field === "object" && field !== null) {
+      const id: unknown = Reflect.get(field, "id");
+      if (typeof id === "string") return id;
+    }
+  }
+  return null;
+};
+const linkedSchema = z.object({ customer: z.unknown().optional() }).passthrough();
 
 export type RunnerStripe = ReturnType<typeof createRunnerStripe>;
 
@@ -162,6 +189,20 @@ export function createRunnerStripe(
     return [...page.data, ...(await all(pathname, query, last.id, pages + 1))];
   }
 
+  /** Charge and payment-intent customers, read once per run: they never change. */
+  const linkedCustomers = new Map<string, string | null>();
+  async function customerOfLink(link: string): Promise<string | null> {
+    const pathname = /^(?:ch|py)_[A-Za-z0-9_]+$/.test(link)
+      ? `/v1/charges/${link}`
+      : /^pi_[A-Za-z0-9_]+$/.test(link)
+        ? `/v1/payment_intents/${link}`
+        : null;
+    if (pathname === null) throw new RunnerStripeReadError("event-link-unreadable");
+    const linked = linkedSchema.safeParse((await get(pathname)).json);
+    if (!linked.success) throw new RunnerStripeReadError("event-link-shape");
+    return customerOf(linked.data);
+  }
+
   const lister = (pathname: string): StripeLister => ({
     list: async (params) => {
       const query = new URLSearchParams();
@@ -200,17 +241,31 @@ export function createRunnerStripe(
     /**
      * The newest event about this customer since `since` (epoch seconds), or
      * null. Events have no customer filter: the window is read whole and kept
-     * short by the caller.
+     * short by the caller. An event counts when its object is the customer,
+     * names it, or (item 11) names no customer but points at a charge or
+     * payment intent that does, as a dispute or refund does. A link that won't
+     * resolve throws: unreadable, never quiet.
      */
     async lastEventAt(customerId: string, since: number): Promise<number | null> {
-      const events = await all("/v1/events", { "created[gte]": String(since) });
-      const times = events.flatMap((raw) => {
+      const events = (await all("/v1/events", { "created[gte]": String(since) })).map((raw) => {
         const event = eventSchema.safeParse(raw);
         if (!event.success) throw new RunnerStripeReadError("event-shape");
-        const object = event.data.data.object;
-        return object.id === customerId || customerOf(object) === customerId
-          ? [event.data.created]
-          : [];
+        return { created: event.data.created, object: event.data.data.object };
+      });
+      const linkFor = (object: (typeof events)[number]["object"]) =>
+        customerOf(object) === null && object.id !== customerId ? linkOf(object) : null;
+      const links = new Set(events.flatMap(({ object }) => linkFor(object) ?? []));
+      await mapInOrder(
+        [...links].filter((link) => !linkedCustomers.has(link)),
+        async (link) => linkedCustomers.set(link, await customerOfLink(link)),
+      );
+      const times = events.flatMap(({ created, object }) => {
+        const link = linkFor(object);
+        const ours =
+          object.id === customerId ||
+          customerOf(object) === customerId ||
+          (link !== null && linkedCustomers.get(link) === customerId);
+        return ours ? [created] : [];
       });
       return times.length > 0 ? Math.max(...times) : null;
     },

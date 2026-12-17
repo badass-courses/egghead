@@ -86,6 +86,7 @@
     "grants:fill-map:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/grant-fill-map.mysql.integration.ts",
     "signup:fulfillment:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test --test-concurrency=1 scripts/native-signup-fulfillment.mysql.test.ts",
     "subscription:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test --test-concurrency=1 scripts/subscription-mysql.test.ts scripts/team-handover.mysql.test.ts",
+    "subscription:rails-pg-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/team-handover-rails.pg.test.ts",
     "subscription:shadow:mysql-test": "tsx --tsconfig apps/web/tsconfig.json scripts/subscription-shadow-mysql-test.ts"
   },
   "dependencies": {

@@ -1,6 +1,9 @@
 // Team seats S5 runner, step 7: read an adoption back in a separate read
-// (s5-runner-scoping.svx §2). Read-only, through the site reader, after the
-// adoption transaction has committed. It checks what a member and the owner will
+// (s5-runner-scoping.svx §2). After the adoption transaction has committed, in
+// a read-only transaction of its own (chunk 3 r1 item 16): the site pool is
+// read-write, so the server, not the code, refuses any write here. `/team`'s
+// resolver runs the page's own read, outside it, since that is what the owner
+// will see. It checks what a member and the owner will
 // see, not what adoption said it did:
 //   - CourseBuilder's live grants for the row are exactly the roster;
 //   - the imported grants adoption recorded are closed, and none is live for
@@ -40,6 +43,17 @@ export const READBACK_MISMATCHES = [
 export type ReadBackMismatch = (typeof READBACK_MISMATCHES)[number];
 
 type SiteReader = ReturnType<typeof getEggheadDatabase>;
+/** A read-only transaction on the site pool. */
+type Reader = Parameters<Parameters<SiteReader["transaction"]>[0]>[0];
+
+/** Run one read-back in `START TRANSACTION READ ONLY` (item 16). */
+function readOnly<T>(db: SiteReader, read: (reader: Reader) => Promise<T>): Promise<T> {
+  return db.transaction(read, {
+    // As the access delta's snapshot read: one state for every query below.
+    isolationLevel: "repeatable read",
+    accessMode: "read only",
+  });
+}
 export type ReadBackPorts = {
   readonly db: SiteReader;
   /** What `/team` shows the owner: the row id and its Stripe subscription. */
@@ -67,7 +81,7 @@ const sameSet = (a: readonly string[], b: readonly string[]) => {
 };
 
 /** The one subscription row for a Stripe subscription, through its merchant row; null unless exactly one. */
-async function handoverRow(db: SiteReader, stripeSubscriptionId: string) {
+async function handoverRow(db: Reader, stripeSubscriptionId: string) {
   const merchants = await db
     .select({ id: merchantSubscription.id })
     .from(merchantSubscription)
@@ -88,7 +102,14 @@ export async function readBackHandover(
   stripeSubscriptionId: string,
   ports: ReadBackPorts = defaultPorts(),
 ): Promise<readonly ReadBackMismatch[]> {
-  const { db } = ports;
+  return readOnly(ports.db, (db) => readHandover(db, stripeSubscriptionId, ports));
+}
+
+async function readHandover(
+  db: Reader,
+  stripeSubscriptionId: string,
+  ports: ReadBackPorts,
+): Promise<readonly ReadBackMismatch[]> {
   const row = await handoverRow(db, stripeSubscriptionId);
   if (!row) return ["row-missing"];
   const fields = z.record(z.string(), z.unknown()).safeParse(row.fields ?? {});
@@ -188,7 +209,10 @@ export async function readBackRelease(
   stripeSubscriptionId: string,
   ports: Pick<ReadBackPorts, "db"> = defaultPorts(),
 ): Promise<ReleaseReadBack> {
-  const { db } = ports;
+  return readOnly(ports.db, (db) => readRelease(db, stripeSubscriptionId));
+}
+
+async function readRelease(db: Reader, stripeSubscriptionId: string): Promise<ReleaseReadBack> {
   const nothing = { rowReleased: false, importedGrantsReopened: false, memberFlagsRestored: false };
   const row = await handoverRow(db, stripeSubscriptionId);
   if (!row) return nothing;
