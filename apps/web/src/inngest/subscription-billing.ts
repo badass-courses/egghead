@@ -226,7 +226,9 @@ export async function loadSnapshotStep(
 
 /**
  * Reconcile in a memoized step. Only a missing local row for a subscription we
- * own throws (and retries); not-owner and bad data are acknowledged.
+ * own throws (and retries); not-owner and bad data are acknowledged. With
+ * `stillOwned`, the step reads ownership first, inside its own body, so every
+ * Inngest retry of the step reads it again; not owned returns `handed-back`.
  */
 export async function reconcileStep(
   run: StepRun,
@@ -234,9 +236,12 @@ export async function reconcileStep(
   reconcile: () => Promise<ReconcileResult>,
   detail: Detail,
   notReady: "retry" | "acknowledge" = "retry",
+  stillOwned?: () => Promise<boolean>,
 ) {
   const outcome = reconciledSchema.parse(
     await run(name, async () => {
+      if (stillOwned && !(await stillOwned()))
+        return { ok: true as const, value: { status: "handed-back" } };
       const result = await captureDataError(reconcile);
       if (result.ok && result.value.status === "not-ready" && notReady === "retry")
         throw new SubscriptionNotReadyError();
@@ -294,9 +299,10 @@ async function ownsNowStep(run: StepRun, name: string, owns: () => Promise<boole
 /**
  * While CB owns the customer and has no local row, sleep and reconcile again.
  * Ownership is read before the first sleep (an unknown customer never waits)
- * and again after every sleep, immediately before reconciling as CB: a handback
- * that lands during a sleep ends the wait, and the event is acknowledged as
- * before, even if a row has appeared (Sol r1 B1).
+ * and again inside every reconcile step, on every attempt, before reconciling
+ * as CB: a handback that lands during a sleep or between a step's retries ends
+ * the wait, and the event is acknowledged as before, even if a row has
+ * appeared (Sol r1 B1; Macroscope, PR 188).
  */
 async function awaitHandedOverRow(
   run: StepRun,
@@ -313,15 +319,18 @@ async function awaitHandedOverRow(
     return awaitHandedOverRow(run, input, 1);
   }
   await input.wait(attempt);
-  if (!(await ownsNowStep(run, `check live ownership after wait ${attempt}`, input.owns)))
-    return { kind: "not-owned" };
+  // The ownership read runs inside the reconcile step, not as a step of its
+  // own: a retried reconcile must not replay a memoized "CB owns it" from
+  // before a handback (Macroscope, PR 188).
   const result = await reconcileStep(
     run,
     `reconcile subscription after handover wait ${attempt}`,
     input.reconcile,
     input.detail,
     "acknowledge",
+    input.owns,
   );
+  if (result.status === "handed-back") return { kind: "not-owned" };
   if (result.status !== "not-ready") return { kind: "reconciled", result };
   if (attempt >= MAX_HANDED_OVER_ROW_WAITS) return { kind: "exhausted" };
   return awaitHandedOverRow(run, input, attempt + 1);

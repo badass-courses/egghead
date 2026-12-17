@@ -988,11 +988,14 @@ function handedOverHarness(input: {
 }) {
   const waits: number[] = [];
   let checks = 0;
+  let reconciles = 0;
   const h = harness({
-    reconcile: async () =>
-      input.readyAfterWait !== undefined && waits.length >= input.readyAfterWait
+    reconcile: async () => {
+      reconciles += 1;
+      return input.readyAfterWait !== undefined && waits.length >= input.readyAfterWait
         ? { status: "applied", subscriptionId: "local-subscription", assignedSeats: 1 }
-        : { status: "not-ready" },
+        : { status: "not-ready" };
+    },
     ownsCustomerNow: async (stripeCustomerId) => {
       assert.equal(stripeCustomerId, "cus_synthetic");
       checks += 1;
@@ -1007,7 +1010,8 @@ function handedOverHarness(input: {
   const wait = async (attempt: number) => {
     waits.push(attempt);
   };
-  return { ...h, waits, wait, checks: () => checks };
+  // Reconciles after the first, which found no row before any wait.
+  return { ...h, waits, wait, checks: () => checks, reconciles: () => reconciles - 1 };
 }
 
 /** Receipts go to console.info and alerts to console.error; capture both, in order. */
@@ -1041,9 +1045,7 @@ await test("S5 retry: CB owns the customer now and has no row, so the event wait
     h.steps.filter((name) => name.includes("handover") || name.includes("live ownership")),
     [
       "check live ownership",
-      "check live ownership after wait 1",
       "reconcile subscription after handover wait 1",
-      "check live ownership after wait 2",
       "reconcile subscription after handover wait 2",
     ],
   );
@@ -1073,11 +1075,41 @@ await test("S5 retry: a handback during the sleep is acknowledged even if a row 
   );
   assert.deepEqual(result, { status: "skipped", reason: "no-local-subscription" });
   assert.deepEqual(h.waits, [1]);
-  assert.equal(
-    h.steps.includes("reconcile subscription after handover wait 1"),
-    false,
-    "never reconciled as CB after the flip",
+  assert.equal(h.reconciles(), 0, "never reconciled as CB after the flip");
+  assert.ok(lines.some((line) => line.includes("receipt=no-local-subscription")));
+});
+
+await test("S5 retry: a retried reconcile reads ownership again, so a handback between retries acknowledges (PR 188)", async () => {
+  // Inngest retries only the step that threw and replays every finished step
+  // from memo. CB owns the customer before the sleep and on the step's first
+  // attempt, which fails transiently; the handback lands before the retry.
+  const h = handedOverHarness({ ownsAt: (check) => check <= 2, readyAfterWait: 1 });
+  const reconcile = h.deps.reconcile;
+  let failed = false;
+  h.deps.reconcile = async (...args) => {
+    if (h.waits.length === 1 && !failed) {
+      failed = true;
+      throw new Error("transient");
+    }
+    return reconcile(...args);
+  };
+  // Memoize finished steps; retry a step that throws once, as Inngest does.
+  const memo = new Map<string, unknown>();
+  const retryingRun: StepRun = async (name, work) => {
+    if (memo.has(name)) return memo.get(name);
+    h.steps.push(name);
+    const attempt = async () => JSON.parse(JSON.stringify(await work()));
+    const value = await attempt().catch(attempt);
+    memo.set(name, value);
+    return value;
+  };
+  const { result, lines } = await capturedErrors(() =>
+    handleSubscriptionBillingEvent(updated(100), retryingRun, h.deps, undefined, h.wait),
   );
+  assert.equal(failed, true, "the step failed once and was retried");
+  assert.deepEqual(result, { status: "skipped", reason: "no-local-subscription" });
+  assert.equal(h.checks(), 3, "the retry read ownership again");
+  assert.equal(h.reconciles(), 0, "never reconciled as CB after the handback");
   assert.ok(lines.some((line) => line.includes("receipt=no-local-subscription")));
 });
 
