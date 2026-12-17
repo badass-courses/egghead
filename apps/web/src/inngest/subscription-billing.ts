@@ -14,9 +14,11 @@ import {
 } from "../subscriptions/alerts";
 import { subscriptionSnapshotSchema, type SubscriptionSnapshot } from "../subscriptions/lifecycle";
 import {
+  courseBuilderOwnsCustomerNow,
   decideEventOwnership,
   DeletedCustomerPendingError,
   routedEventSchema,
+  type LiveCustomerOwnership,
   type RoutedEvent,
 } from "../subscriptions/ownership-seam";
 import { loadStripeSubscriptionSnapshot } from "../subscriptions/stripe-billing";
@@ -30,6 +32,20 @@ import { hasCheckoutReceipt } from "../subscriptions/checkout-receipts";
 import { stripeSubscriptionGrantsAccess } from "../subscriptions/access";
 
 export const CHECKOUT_ROW_WAIT_MS = 15 * 60 * 1000;
+
+/**
+ * A handed-over team (team seats S5) has no checkout metadata, so the checkout
+ * window above never covers it. While CB owns its customer and has no row yet,
+ * the billing function sleeps this long and reconciles again, at most
+ * MAX_HANDED_OVER_ROW_WAITS times: 9 x 15 min = 2 h 15 min. That is past a
+ * handback's flip (written 15 minutes ahead) and the adoption runner's retries,
+ * so the wait ends with the row, with the handback, or with an alert.
+ */
+export const HANDED_OVER_ROW_WAIT_MS = 15 * 60 * 1000;
+export const MAX_HANDED_OVER_ROW_WAITS = 9;
+
+/** A durable sleep before the given wait's re-check (Inngest `step.sleep`); holds no concurrency slot. */
+export type WaitForHandedOverRow = (attempt: number) => Promise<unknown>;
 
 /** The part of an Inngest step these handlers use; outputs are re-parsed after memoization. */
 export type StepRun = (name: string, work: () => Promise<unknown>) => Promise<unknown>;
@@ -63,6 +79,8 @@ export type SubscriptionBillingDeps = {
     snapshot: SubscriptionSnapshot,
     ownership: ReconcileOwnership,
   ) => Promise<ReconcileResult>;
+  /** Whether CB owns the customer now, by its live timeline (not by the event's time). */
+  ownsCustomerNow: LiveCustomerOwnership;
 };
 
 const subscriptionCustomerSchema = z.object({
@@ -105,6 +123,7 @@ export const defaultSubscriptionBillingDeps: SubscriptionBillingDeps = {
       );
     return getSubscriptionStore().reconcile(snapshot, ownership);
   },
+  ownsCustomerNow: courseBuilderOwnsCustomerNow,
 };
 
 const dataCodeSchema = z.enum(SUBSCRIPTION_DATA_ERROR_CODES);
@@ -261,6 +280,43 @@ export function alertOnRetriesExhausted({ error, event }: { error: unknown; even
   });
 }
 
+type ReconcileStepResult = Awaited<ReturnType<typeof reconcileStep>>;
+type HandedOverWait =
+  | { readonly kind: "reconciled"; readonly result: ReconcileStepResult }
+  | { readonly kind: "not-owned" }
+  | { readonly kind: "exhausted" };
+
+/**
+ * While CB owns the customer now and has no local row, sleep and reconcile
+ * again. Each check reads the live timeline in its own memoized step, so a
+ * handback that lands during the wait ends it, and the event is acknowledged
+ * as before.
+ */
+async function awaitHandedOverRow(
+  run: StepRun,
+  input: {
+    owns: () => Promise<boolean>;
+    wait: WaitForHandedOverRow;
+    reconcile: () => Promise<ReconcileResult>;
+    detail: Detail;
+  },
+  attempt = 1,
+): Promise<HandedOverWait> {
+  const owned = z.boolean().parse(await run(`check live ownership ${attempt}`, input.owns));
+  if (!owned) return { kind: "not-owned" };
+  if (attempt > MAX_HANDED_OVER_ROW_WAITS) return { kind: "exhausted" };
+  await input.wait(attempt);
+  const result = await reconcileStep(
+    run,
+    `reconcile subscription after handover wait ${attempt}`,
+    input.reconcile,
+    input.detail,
+    "acknowledge",
+  );
+  if (result.status !== "not-ready") return { kind: "reconciled", result };
+  return awaitHandedOverRow(run, input, attempt + 1);
+}
+
 export type SubscriptionBillingEvent = {
   name: string;
   data: {
@@ -289,6 +345,7 @@ export async function handleSubscriptionBillingEvent(
   run: StepRun,
   deps: SubscriptionBillingDeps = defaultSubscriptionBillingDeps,
   waitForDeletedCustomer?: (stripeCustomerId: string, attempt: number) => Promise<unknown>,
+  waitForHandedOverRow?: WaitForHandedOverRow,
 ) {
   const stripeEvent = event.data.stripeEvent;
   const stripeSubscriptionId = stripeEvent.data.object.id;
@@ -350,11 +407,27 @@ export async function handleSubscriptionBillingEvent(
       : "acknowledge",
   );
   if (reconciled.status === "not-ready") {
+    // Not a checkout: a handed-over team whose adoption has not written its row.
+    const customer = routing.stripeCustomerId;
+    const handedOver =
+      waitForHandedOverRow && snapshot.checkoutCreatedAt === undefined && customer !== null
+        ? await awaitHandedOverRow(run, {
+            owns: () => deps.ownsCustomerNow(customer, deps.now?.() ?? Date.now()),
+            wait: waitForHandedOverRow,
+            reconcile: () =>
+              deps.reconcile(snapshot, { owner: "cb", stripeCustomerId: routing.stripeCustomerId }),
+            detail,
+          })
+        : null;
+    if (handedOver?.kind === "reconciled") return handedOver.result;
+    // The receipt keeps the ids the desk replays from (s5 runner scope, hold after the marker).
     reportSubscriptionReceipt("no-local-subscription", {
       ...detail,
       signal: event.data.signal?.type,
     });
-    if (checkoutWindowExpired) reportSubscriptionAlert("checkout-row-window-expired", detail);
+    if (handedOver?.kind === "exhausted")
+      reportSubscriptionAlert("handed-over-row-wait-exhausted", detail);
+    else if (checkoutWindowExpired) reportSubscriptionAlert("checkout-row-window-expired", detail);
     else if (!canRaceCheckout) reportSubscriptionAlert("unmatched-billing-signal", detail);
     return { status: "skipped", reason: "no-local-subscription" } as const;
   }

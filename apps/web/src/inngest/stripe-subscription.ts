@@ -42,6 +42,7 @@ import {
 import { welcomeAnnouncedSignup } from "../signup/native-signup-welcome";
 import {
   alertOnRetriesExhausted,
+  HANDED_OVER_ROW_WAIT_MS,
   captureDataError,
   handleSubscriptionBillingEvent,
   defaultSubscriptionBillingDeps,
@@ -458,5 +459,6 @@ export const stripeCustomerSubscriptionUpdated = inngest.createFunction(
       (name, work) => step.run(name, work),
       undefined,
       (stripeCustomerId, attempt) => waitForDeletionRecord(step, stripeCustomerId, attempt),
+      (attempt) => step.sleep(`wait for handed-over row ${attempt}`, HANDED_OVER_ROW_WAIT_MS),
     ),
 );

@@ -1616,6 +1616,7 @@ await test("each required event enters its real handler and real MySQL native pr
             routeEvent: async () => routed,
             loadSnapshot: async () => snapshot,
             reconcile: reconcileAs,
+            ownsCustomerNow: async () => false,
           },
         );
         assert.equal(outcome.status, "applied", type);
