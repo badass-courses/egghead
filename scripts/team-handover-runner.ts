@@ -59,6 +59,7 @@ import {
   type RunnerPorts,
   type WriteEffect,
   type WriteResponse,
+  movedNothing,
 } from "./team-handover-loop";
 import type { Preconditions } from "./team-handover-preconditions";
 import { judgeRenewal, type RenewalJudgement } from "./team-handover-renewal";
@@ -77,6 +78,7 @@ import {
   type DeskCase,
   type HandoverReceipt,
   type RunReceipt,
+  outcomeReasons,
 } from "./team-handover-receipts";
 
 export const EXIT = { moved: 0, notMoved: 1, refused: 2, usage: 64 } as const;
@@ -540,6 +542,16 @@ function batchUsed(
   );
 }
 
+/**
+ * The loop stopped before moving or saving anything (chunk 3 r2 item 15): a
+ * refusal, with no run receipt. The loop has alerted it already.
+ */
+function refusedByLoop(deps: RunnerDeps, outcome: RunOutcome) {
+  const reasons = outcomeReasons(outcome);
+  deps.print(`refused ${reasons.join(",")}`);
+  return EXIT.refused;
+}
+
 function refuseUsed(deps: RunnerDeps, batchId: string) {
   deps.print(`batch used batch=${batchId}`);
   return refuse(deps, ["batch-already-used"]);
@@ -663,10 +675,13 @@ async function moveLocked(deps: RunnerDeps, args: RunnerArgs, ask: CanaryAsk, pi
     customerId: candidate.customerId,
     subscriptionId: candidate.stripeSubscriptionId,
     batchId: args.batchId,
+    role: roleOf(ask),
+    accessReadSide: args.accessReadSide,
     policy,
     // Canary 0's second handover reruns a customer: a desk stop needs the desk's clear.
     deskCleared: before !== null && clearedByDesk(receipts, candidate.customerId, before.batchId),
   });
+  if (movedNothing(outcome)) return refusedByLoop(deps, outcome);
   const after = await runStore.load();
   const finishedAt = deps.now();
   const ids: ReceiptIds = {
@@ -739,7 +754,8 @@ async function plannedHandback(
     if (!run || others.length > 0 || run.customerId !== ask.customerId)
       return refuse(deps, ["batch-on-many-customers"]);
     if (run.purpose !== "planned-handback") return refuse(deps, ["batch-purpose-mismatch"]);
-    if (run.step === "done") return receiptFallback(deps, args, run, receipts, adopted.role);
+    if (run.role !== adopted.role) return refuse(deps, ["batch-role-mismatch"]);
+    if (run.step === "done") return receiptFallback(deps, args, run, receipts);
   } else if (batchUsed(args.batchId, records, all)) return refuseUsed(deps, args.batchId);
   const { candidates } = await deps.candidates();
   const candidate = candidates.find(
@@ -774,10 +790,13 @@ async function plannedLocked(
     customerId: candidate.customerId,
     subscriptionId: candidate.stripeSubscriptionId,
     batchId: args.batchId,
+    role,
+    accessReadSide: args.accessReadSide,
     policy: input.policy,
     deskCleared:
       before !== null && clearedByDesk(input.receipts, candidate.customerId, before.batchId),
   });
+  if (movedNothing(outcome)) return refusedByLoop(deps, outcome);
   const after = await runStore.load();
   const finishedAt = deps.now();
   const ids: ReceiptIds = {
@@ -1016,7 +1035,11 @@ async function settleOwnBatch(
 ) {
   const [run, ...others] = own;
   if (!run || others.length > 0) return refuse(deps, ["batch-on-many-customers"]);
-  if (run.step === "done") return receiptFallback(deps, args, run, receipts, roleOf(ask));
+  // The batch resumes only as what it was asked to be (chunk 3 r2 item 2): a
+  // planned handback only through --handback, a canary step only as itself.
+  if (run.purpose !== "handover") return refuse(deps, ["batch-purpose-mismatch"]);
+  if (run.role !== roleOf(ask)) return refuse(deps, ["batch-role-mismatch"]);
+  if (run.step === "done") return receiptFallback(deps, args, run, receipts);
   const { candidates } = await deps.candidates();
   const candidate = candidates.find(
     (entry) =>
@@ -1043,7 +1066,6 @@ async function receiptFallback(
   args: RunnerArgs,
   run: RunRecord,
   receipts: readonly HandoverReceipt[],
-  role: CanaryRole,
 ) {
   if (
     receipts.some(
@@ -1057,7 +1079,7 @@ async function receiptFallback(
   const deskCase = await recordReceipt(
     args.out,
     buildReceiptFailedReceipt({
-      role,
+      role: run.role,
       customerId: run.customerId,
       subscriptionId: run.subscriptionId,
       batchId: run.batchId,

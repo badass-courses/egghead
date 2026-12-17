@@ -234,6 +234,33 @@ export type RunOutcome =
 /** A run moves a customer to CourseBuilder, or hands an adopted one back on purpose. */
 export type RunPurpose = "handover" | "planned-handback";
 
+/** The canary step a run is for: saved with it, so a resume can't change it (chunk 3 r2 item 2). */
+export const RUN_ROLES = ["canary-0", "canary-1", "next"] as const;
+export type RunRole = (typeof RUN_ROLES)[number];
+
+/** Which side the access read is on, as the operator stated it for the run (item 12). */
+export type AccessReadSide = "cb" | "rails";
+
+/**
+ * Stops that moved nothing and saved nothing (chunk 3 r2 item 15): the ask
+ * doesn't fit the record, so the caller refuses, with no run receipt.
+ */
+export const NOTHING_MOVED = [
+  "subscription-mismatch",
+  "batch-purpose-mismatch",
+  "batch-role-mismatch",
+  "read-side-mismatch",
+  "no-handover-record",
+  "unfinished-run",
+  "desk-hold",
+] as const;
+
+export function movedNothing(outcome: RunOutcome): boolean {
+  return (
+    outcome.kind === "needs-operator" && NOTHING_MOVED.some((reason) => reason === outcome.reason)
+  );
+}
+
 /**
  * One finished batch on this customer's record. Receipts count only when they
  * match an entry (chunk 3 r1 item 3), so the record keeps every batch's.
@@ -242,6 +269,9 @@ export type RunHistoryEntry = {
   readonly batchId: string;
   readonly generation: number;
   readonly outcome: RunOutcome["kind"];
+  /** What the batch was asked to be (chunk 3 r2 item 2): proofs bind to it. */
+  readonly role: RunRole;
+  readonly purpose: RunPurpose;
 };
 
 export type RunRecord = {
@@ -252,6 +282,9 @@ export type RunRecord = {
   /** The team's Stripe subscription: one per customer, since the marker is customer-wide. */
   readonly subscriptionId: string;
   readonly purpose: RunPurpose;
+  /** The canary step this batch is for, saved at its start. */
+  readonly role: RunRole;
+  readonly accessReadSide: AccessReadSide;
   readonly step: RunStep;
   readonly ownership: OwnershipRecord;
   /** The handover's flipAt, saved with the accepted request. */
@@ -396,6 +429,8 @@ const runRecordSchema: z.ZodType<RunRecord> = z
     batchId: z.string().min(1),
     subscriptionId: z.string().regex(/^sub_[A-Za-z0-9_]+$/),
     purpose: z.enum(["handover", "planned-handback"]),
+    role: z.enum(RUN_ROLES),
+    accessReadSide: z.enum(["cb", "rails"]),
     step: z.enum([
       "started",
       "requested",
@@ -435,6 +470,8 @@ const runRecordSchema: z.ZodType<RunRecord> = z
             "release-mismatch",
             "needs-operator",
           ]),
+          role: z.enum(RUN_ROLES),
+          purpose: z.enum(["handover", "planned-handback"]),
         })
         .strict(),
     ),
@@ -699,6 +736,8 @@ async function finish<A>(ctx: Ctx<A>, run: RunRecord, outcome: RunOutcome): Prom
     batchId: run.batchId,
     generation: run.ownership.generation,
     outcome: outcome.kind,
+    role: run.role,
+    purpose: run.purpose,
   };
   await ctx.ports.save({ ...run, step: "done", outcome, history: [...run.history, entry] });
   return { kind: "stop", outcome };
@@ -1494,6 +1533,8 @@ type RunInput = {
   /** The customer's one team subscription in Stripe. */
   readonly subscriptionId: string;
   readonly batchId: string;
+  readonly role: RunRole;
+  readonly accessReadSide: AccessReadSide;
   readonly policy: OwnershipPolicy;
   /** The desk cleared this customer's last stop (a `desk-cleared` receipt names its batch). */
   readonly deskCleared?: boolean;
@@ -1533,6 +1574,8 @@ async function runCustomer<A>(
     batchId: input.batchId,
     subscriptionId: input.subscriptionId,
     purpose,
+    role: input.role,
+    accessReadSide: input.accessReadSide,
     step: purpose === "handover" ? "started" : "handing-back",
     flipAt: null,
     deadline: null,
@@ -1559,6 +1602,10 @@ async function runCustomer<A>(
     if (saved.batchId === input.batchId) {
       // A batch id names one run: never resume a handover as a handback, or back.
       if (saved.purpose !== purpose) return stop("batch-purpose-mismatch", [saved.purpose]);
+      // Nor as another canary step, or under another read side (chunk 3 r2 items 2, 12).
+      if (saved.role !== input.role) return stop("batch-role-mismatch", [saved.role]);
+      if (saved.accessReadSide !== input.accessReadSide)
+        return stop("read-side-mismatch", [saved.accessReadSide]);
       if (saved.step === "done" && saved.outcome !== null) return saved.outcome;
       const resumed = await resume(ctx, saved);
       return resumed.kind === "stop" ? resumed.outcome : stopped(ctx, resumed.run);

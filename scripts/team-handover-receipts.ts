@@ -22,6 +22,7 @@ import { z } from "zod";
 import {
   DESK_STOP_KINDS,
   releaseMismatches,
+  RUN_ROLES,
   type RunOutcome,
   type RunRecord,
 } from "./team-handover-loop";
@@ -30,7 +31,7 @@ export const HANDOVER_RECEIPT_FORMAT = "egghead-handover-receipt/v1";
 export const DESK_CASE_FORMAT = "egghead-handover-desk-case/v1";
 export const RUN_LOG = "handover-runs.jsonl";
 
-export const CANARY_ROLES = ["canary-0", "canary-1", "next"] as const;
+export const CANARY_ROLES = RUN_ROLES;
 export type CanaryRole = (typeof CANARY_ROLES)[number];
 
 const customerId = z.string().regex(/^cus_[A-Za-z0-9_]+$/);
@@ -439,18 +440,25 @@ export type RecordHistory = Pick<RunRecord, "customerId" | "subscriptionId" | "h
 function proves(receipt: HandoverReceipt, records: readonly RecordHistory[]): boolean {
   const record = records.find((entry) => entry.customerId === receipt.customerId);
   if (!record) return false;
-  const finished = (batchId: string, generation: number | null, outcomes: readonly string[]) =>
+  // The batch finished as the receipt says, for the role it names (chunk 3 r2 item 2).
+  const finished = (
+    batchId: string,
+    generation: number | null,
+    outcomes: readonly string[],
+    role: CanaryRole | null,
+  ) =>
     record.history.some(
       (entry) =>
         entry.batchId === batchId &&
         (generation === null || entry.generation === generation) &&
-        outcomes.includes(entry.outcome),
+        outcomes.includes(entry.outcome) &&
+        (role === null || entry.role === role),
     );
   switch (receipt.kind) {
     case "run":
       return (
         record.subscriptionId === receipt.subscriptionId &&
-        finished(receipt.batchId, receipt.generation, [receipt.outcome.kind]) &&
+        finished(receipt.batchId, receipt.generation, [receipt.outcome.kind], receipt.role) &&
         (receipt.outcome.kind !== "adopted" ||
           (receipt.readBack !== null &&
             receipt.readBack.ok &&
@@ -461,21 +469,26 @@ function proves(receipt: HandoverReceipt, records: readonly RecordHistory[]): bo
         receipt.rowReleased && receipt.importedGrantsReopened && receipt.memberFlagsRestored;
       return (
         record.subscriptionId === receipt.subscriptionId &&
-        finished(receipt.batchId, receipt.generation, [proven ? "released" : "release-mismatch"])
+        finished(
+          receipt.batchId,
+          receipt.generation,
+          [proven ? "released" : "release-mismatch"],
+          receipt.role,
+        )
       );
     }
     case "renewal-confirmed":
       return (
         record.subscriptionId === receipt.subscriptionId &&
-        finished(receipt.adoptingBatchId, receipt.generation, ["adopted"])
+        finished(receipt.adoptingBatchId, receipt.generation, ["adopted"], receipt.role)
       );
     case "desk-cleared":
-      return finished(receipt.clearedBatchId, null, [receipt.clearedOutcome]);
+      return finished(receipt.clearedBatchId, null, [receipt.clearedOutcome], null);
     case "receipt-failed":
       // Our own fallback: proven by the batch it stands for. No gate counts it.
       return (
         record.subscriptionId === receipt.subscriptionId &&
-        finished(receipt.batchId, null, [receipt.outcome])
+        finished(receipt.batchId, null, [receipt.outcome], receipt.role)
       );
     default:
       return false;

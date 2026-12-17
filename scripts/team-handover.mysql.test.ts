@@ -1849,6 +1849,8 @@ function loopOnStore(team: Team, holdersByRead: (read: number) => number) {
         customerId: team.customerId,
         subscriptionId: team.stripeSubscriptionId,
         batchId: "batch-1",
+        role: "canary-0",
+        accessReadSide: "cb",
         policy,
       }),
     handBack: () =>
@@ -1856,6 +1858,8 @@ function loopOnStore(team: Team, holdersByRead: (read: number) => number) {
         customerId: team.customerId,
         subscriptionId: team.stripeSubscriptionId,
         batchId: "batch-2",
+        role: "canary-0",
+        accessReadSide: "cb",
         policy,
       }),
   };

@@ -455,21 +455,25 @@ await test("the --out folder: receipts, desk cases and the run log round-trip, v
 // ---------------------------------------------------------------------------
 // Provenance (chunk 3 r1 item 3)
 
+const zero = { role: "canary-0", purpose: "handover" } as const;
+const zeroBack = { role: "canary-0", purpose: "planned-handback" } as const;
+const one = { role: "canary-1", purpose: "handover" } as const;
+
 /** Canary 0's record after its whole chain, and canary 1's after adoption and renewal. */
 const chainRecords = (): RecordHistory[] => [
   {
     customerId: "cus_a",
     subscriptionId: "sub_a",
     history: [
-      { batchId: "batch-1", generation: 1, outcome: "adopted" },
-      { batchId: "handback-1", generation: 2, outcome: "released" },
-      { batchId: "batch-2", generation: 3, outcome: "adopted" },
+      { batchId: "batch-1", generation: 1, outcome: "adopted", ...zero },
+      { batchId: "handback-1", generation: 2, outcome: "released", ...zeroBack },
+      { batchId: "batch-2", generation: 3, outcome: "adopted", ...zero },
     ],
   },
   {
     customerId: "cus_b",
     subscriptionId: "sub_b",
-    history: [{ batchId: "batch-c1", generation: 1, outcome: "adopted" }],
+    history: [{ batchId: "batch-c1", generation: 1, outcome: "adopted", ...one }],
   },
 ];
 
@@ -496,6 +500,10 @@ await test("provenance: a receipt counts only when its customer's record finishe
     handback({ memberFlagsRestored: false }),
     handback({ generation: 5 }),
     renewal({ adoptingBatchId: "batch-forged" }),
+    // Another role than the batch ran as (chunk 3 r2 item 2).
+    run({ role: "canary-1" }),
+    handback({ role: "next" }),
+    renewal({ role: "canary-0" }),
   ]) {
     const split = provenance([forged], chainRecords());
     assert.deepEqual(split.proven, [], JSON.stringify(forged));

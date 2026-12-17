@@ -23,6 +23,7 @@ import {
   fileRunStore,
   HANDBACK_RETRY_LIMIT,
   parseRunRecord,
+  movedNothing,
   runHandover,
   runPlannedHandback,
   SEND_MARGIN_SECONDS,
@@ -348,6 +349,8 @@ function scenario(
         customerId: CUSTOMER,
         subscriptionId: SUBSCRIPTION,
         batchId,
+        role: "canary-0",
+        accessReadSide: "cb",
         policy,
         deskCleared,
       }),
@@ -356,6 +359,8 @@ function scenario(
         customerId: CUSTOMER,
         subscriptionId: SUBSCRIPTION,
         batchId,
+        role: "canary-0",
+        accessReadSide: "cb",
         policy,
         deskCleared,
       }),
@@ -686,6 +691,8 @@ await test("S5 loop: a handback whose marker can't be read is retried to its dea
     customerId: CUSTOMER,
     subscriptionId: SUBSCRIPTION,
     batchId: "batch-1",
+    role: "canary-0",
+    accessReadSide: "cb",
     policy,
   });
   assert.equal(kind(outcome), "needs-operator:handback-not-landed");
@@ -886,6 +893,8 @@ await test("S5 loop r2 A: a fence retry never goes over a lower-generation marke
     customerId: CUSTOMER,
     subscriptionId: SUBSCRIPTION,
     batchId: "batch-1",
+    role: "canary-0",
+    accessReadSide: "cb",
     policy,
   });
   assert.equal(kind(outcome), "needs-operator:ownership-conflict");
@@ -1038,6 +1047,8 @@ await test("S5 loop r2 F: the grace read sleeps again after an early wake, and s
     customerId: CUSTOMER,
     subscriptionId: SUBSCRIPTION,
     batchId: "batch-1",
+    role: "canary-0",
+    accessReadSide: "cb",
     policy,
   });
   assert.equal(kind(outcome), "needs-operator:grace-read-early");
@@ -1073,6 +1084,8 @@ function unreadableHandback(setup: { frozen?: boolean; failures?: number } = {})
         customerId: CUSTOMER,
         subscriptionId: SUBSCRIPTION,
         batchId: "batch-1",
+        role: "canary-0",
+        accessReadSide: "cb",
         policy,
       }),
   };
@@ -1315,6 +1328,8 @@ await test("S5 loop r3 B2: the live read comes after the sending save, right bef
       customerId: CUSTOMER,
       subscriptionId: SUBSCRIPTION,
       batchId: "batch-1",
+      role: "canary-0",
+      accessReadSide: "cb",
       policy,
     }),
     ADOPTED,
@@ -1342,6 +1357,8 @@ await test("S5 loop r3 B2: the live read comes after the sending save, right bef
     customerId: CUSTOMER,
     subscriptionId: SUBSCRIPTION,
     batchId: "batch-1",
+    role: "canary-0",
+    accessReadSide: "cb",
     policy,
   });
   assert.deepEqual(handoverWrites(moved), [], "the handover write never went");
@@ -1362,6 +1379,8 @@ await test("S5 loop r3 B3: a crash after a saved drop takes its owed live read f
     customerId: CUSTOMER,
     subscriptionId: SUBSCRIPTION,
     batchId: "batch-1",
+    role: "canary-0",
+    accessReadSide: "cb",
     policy,
   });
   assert.equal(outcome.kind, "aborted-before-write");
@@ -1407,6 +1426,8 @@ async function resumedHandback(setup: Parameters<typeof scenario>[0] = {}) {
         customerId: CUSTOMER,
         subscriptionId: SUBSCRIPTION,
         batchId: "batch-1",
+        role: "canary-0",
+        accessReadSide: "cb",
         policy,
       });
     },
@@ -1481,6 +1502,8 @@ await test("S5 loop r3 B5: a timeless read in the store's ownership callback is 
     customerId: CUSTOMER,
     subscriptionId: SUBSCRIPTION,
     batchId: "batch-1",
+    role: "canary-0",
+    accessReadSide: "cb",
     policy,
   });
   assert.equal(kind(outcome), "needs-operator:ownership-unreadable");
@@ -1510,6 +1533,8 @@ await test("S5 loop r3 B5: a timeless read in the store's ownership callback is 
     customerId: CUSTOMER,
     subscriptionId: SUBSCRIPTION,
     batchId: "batch-2",
+    role: "canary-0",
+    accessReadSide: "cb",
     policy,
   });
   assert.equal(kind(released), "needs-operator:ownership-unreadable");
@@ -1587,14 +1612,28 @@ await test("S5 loop chunk 3 r1: a record is one subscription's, and keeps every 
     customerId: CUSTOMER,
     subscriptionId: "sub_other_team",
     batchId: "batch-2",
+    role: "canary-0",
+    accessReadSide: "cb",
     policy,
   });
   assert.equal(kind(other), "needs-operator:subscription-mismatch");
   assert.equal(s.writes.length, 1, "nothing flipped for another subscription");
   assert.equal((await s.handBack()).kind, "released");
   assert.deepEqual(s.memory.at(-1)?.history, [
-    { batchId: "batch-1", generation: 1, outcome: "adopted" },
-    { batchId: "batch-2", generation: 2, outcome: "released" },
+    {
+      batchId: "batch-1",
+      generation: 1,
+      outcome: "adopted",
+      role: "canary-0",
+      purpose: "handover",
+    },
+    {
+      batchId: "batch-2",
+      generation: 2,
+      outcome: "released",
+      role: "canary-0",
+      purpose: "planned-handback",
+    },
   ]);
 });
 
@@ -1636,4 +1675,31 @@ await test("S5 loop r4: a record saved before sendSavedAt and pendingLiveRead pa
   assert.equal(parsed.sendSavedAt, null);
   assert.equal(parsed.pendingLiveRead, false);
   assert.deepEqual(parsed, { ...saved, sendSavedAt: null, pendingLiveRead: false });
+});
+
+await test("S5 loop chunk 3 r2: a batch resumes only as the role and read side it started with", async () => {
+  const s = scenario();
+  assert.deepEqual(await s.run(), ADOPTED);
+  const saved = s.memory.at(-1);
+  assert.ok(saved);
+  assert.equal(saved.role, "canary-0");
+  assert.equal(saved.accessReadSide, "cb");
+  const again = (role: "canary-0" | "canary-1", accessReadSide: "cb" | "rails") =>
+    runHandover(s.ports, {
+      customerId: CUSTOMER,
+      subscriptionId: SUBSCRIPTION,
+      batchId: "batch-1",
+      role,
+      accessReadSide,
+      policy,
+    });
+  const saves = s.memory.length;
+  const outcome = await again("canary-1", "cb");
+  assert.equal(kind(outcome), "needs-operator:batch-role-mismatch");
+  assert.ok(movedNothing(outcome));
+  assert.equal(kind(await again("canary-0", "rails")), "needs-operator:read-side-mismatch");
+  assert.equal(s.memory.length, saves, "nothing saved");
+  assert.equal(s.writes.length, 1, "nothing sent");
+  assert.deepEqual(await again("canary-0", "cb"), ADOPTED);
+  assert.ok(!movedNothing(ADOPTED));
 });

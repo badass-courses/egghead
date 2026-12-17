@@ -732,14 +732,22 @@ await test("run: a release read-back with a false fact is on the record and open
   assert.ok(
     w.alerts.includes('alert=handover-runner-refused {"reasons":"canary-0-handback-missing"}'),
   );
-  // The desk stop holds the customer until the desk clears it.
+  // The desk stop holds the customer until the desk clears it: a refusal that
+  // moved nothing, so no run receipt (chunk 3 r2 item 15).
   const writes = w.writes.length;
+  const files = (await w.files()).map((file) => file.name);
   assert.equal(
     await runRunner(w.args({ ask: handback(), batchId: "batch-3" }), w.deps),
-    EXIT.notMoved,
+    EXIT.refused,
   );
   assert.ok(w.alerts.some((line) => line.startsWith("alert=handover-desk-hold")));
+  assert.ok(w.printed.includes("refused desk-hold,batch-2,release-mismatch"), w.printed.join("\n"));
   assert.equal(w.writes.length, writes);
+  assert.deepEqual(
+    (await w.files()).map((file) => file.name),
+    files,
+    "no receipt, record or desk case",
+  );
   await assertValueFree(w);
 });
 
@@ -1398,4 +1406,128 @@ await test("run records: saves never share a temp file, and leave none (r2 item 
   );
   assert.ok(!(await readdir(w.out)).some((name) => name.endsWith(".tmp")));
   assert.ok([1, 2, 3, 4].includes((await store.load())?.handbackTries ?? 0));
+});
+
+// ---------------------------------------------------------------------------
+// Chunk 3 r2 item 2: a run remembers what it was asked to be
+
+/** Canary 0 adopted, then crashed back to mid-adoption with no receipt. */
+async function crashedCanaryZero() {
+  const w = await world({ people: [ALPHA, GAMMA] });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  const store = fileRunStore(w.out, "cus_alpha");
+  const done = await store.load();
+  assert.ok(done?.step === "done");
+  for (const name of await readdir(w.out))
+    if (name.startsWith("receipt-") || name.startsWith("desk-case-"))
+      await unlink(path.join(w.out, name));
+  await store.save({ ...done, step: "adopting", outcome: null, history: [] });
+  return w;
+}
+
+await test("run: a crashed canary 0 resumes only as canary 0, never as --canary 1 or --next (r2 item 2)", async () => {
+  const w = await crashedCanaryZero();
+  const files = (await w.files()).map((file) => file.name);
+  const refusedAs = async (ask: RunnerArgs["ask"]) => {
+    assert.equal(await runRunner(w.args({ ask }), w.deps), EXIT.refused, ask.kind);
+    assert.equal(
+      w.alerts.at(-1),
+      'alert=handover-runner-refused {"reasons":"batch-role-mismatch"}',
+    );
+  };
+  await refusedAs({ kind: "canary", index: 1 });
+  await refusedAs({ kind: "next" });
+  assert.deepEqual(w.writes, ["cus_alpha:1"]);
+  assert.deepEqual(
+    (await w.files()).map((file) => file.name),
+    files,
+    "nothing written",
+  );
+  // As itself it resumes, and its receipt says canary 0.
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved, w.printed.join("\n"));
+  const [receipt] = await loadReceipts(w.out);
+  assert.ok(receipt?.kind === "run" && receipt.role === "canary-0");
+  assert.equal((await fileRunStore(w.out, "cus_alpha").load())?.history[0]?.role, "canary-0");
+});
+
+await test("run: a done canary 0 with no receipt gets its fallback only as canary 0 (r2 item 2)", async () => {
+  const w = await world({ people: [ALPHA] });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  for (const name of await readdir(w.out))
+    if (name.startsWith("receipt-")) await unlink(path.join(w.out, name));
+  assert.equal(
+    await runRunner(w.args({ ask: { kind: "canary", index: 1 } }), w.deps),
+    EXIT.refused,
+  );
+  assert.equal(w.alerts.at(-1), 'alert=handover-runner-refused {"reasons":"batch-role-mismatch"}');
+  assert.ok(!(await readdir(w.out)).some((name) => name.startsWith("receipt-")));
+});
+
+await test("run: a crashed planned handback resumes only through --handback (r2 item 2)", async () => {
+  const w = await world({ people: [ALPHA] });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  const ask = w.args({ ask: handback(), batchId: "batch-2" });
+  assert.equal(await runRunner(ask, w.deps), EXIT.moved);
+  const store = fileRunStore(w.out, "cus_alpha");
+  const done = await store.load();
+  assert.ok(done?.step === "done");
+  await unlink(path.join(w.out, "receipt-handed-back-planned-cus__alpha-batch-2.json"));
+  await store.save({
+    ...done,
+    step: "releasing",
+    outcome: null,
+    history: done.history.slice(0, -1),
+  });
+  const files = (await w.files()).map((file) => file.name);
+  assert.equal(await runRunner(w.args({ batchId: "batch-2" }), w.deps), EXIT.refused);
+  assert.equal(
+    w.alerts.at(-1),
+    'alert=handover-runner-refused {"reasons":"batch-purpose-mismatch"}',
+  );
+  assert.deepEqual(
+    (await w.files()).map((file) => file.name),
+    files,
+  );
+  // A record saved for another role than the adoption's doesn't resume either.
+  const crashed = await store.load();
+  assert.ok(crashed);
+  await store.save({ ...crashed, role: "canary-1" });
+  assert.equal(await runRunner(ask, w.deps), EXIT.refused);
+  assert.equal(w.alerts.at(-1), 'alert=handover-runner-refused {"reasons":"batch-role-mismatch"}');
+  await store.save(crashed);
+  assert.equal(await runRunner(ask, w.deps), EXIT.moved, w.printed.join("\n"));
+  // And a run's batch never resumes as a handback: canary 0's second adoption crashed.
+  assert.equal(await runRunner(w.args({ batchId: "batch-3" }), w.deps), EXIT.moved);
+  const second = await store.load();
+  assert.ok(second?.step === "done" && second.batchId === "batch-3");
+  await unlink(path.join(w.out, "receipt-run-cus__alpha-batch-3.json"));
+  await store.save({
+    ...second,
+    step: "adopting",
+    outcome: null,
+    history: second.history.slice(0, -1),
+  });
+  const writes = [...w.writes];
+  assert.equal(
+    await runRunner(w.args({ ask: handback(), batchId: "batch-3" }), w.deps),
+    EXIT.refused,
+  );
+  assert.equal(
+    w.alerts.at(-1),
+    'alert=handover-runner-refused {"reasons":"batch-purpose-mismatch"}',
+  );
+  assert.deepEqual(w.writes, writes);
+});
+
+await test("run: a resume under another --access-read-side refuses, with no receipt (r2 items 12, 15)", async () => {
+  const w = await crashedCanaryZero();
+  const files = (await w.files()).map((file) => file.name);
+  assert.equal(await runRunner(w.args({ accessReadSide: "rails" }), w.deps), EXIT.refused);
+  assert.ok(w.printed.includes("refused read-side-mismatch,cb"), w.printed.join("\n"));
+  assert.deepEqual(w.writes, ["cus_alpha:1"]);
+  assert.deepEqual(
+    (await w.files()).map((file) => file.name),
+    files,
+  );
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
 });
