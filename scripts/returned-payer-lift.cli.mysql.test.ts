@@ -50,6 +50,8 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
     host: guarded.url.hostname,
     port: Number(guarded.url.port),
     user: "root",
+    // Keep the URL's password: CI's root has one (root:root); a local root may not.
+    password: decodeURIComponent(guarded.url.password),
     timezone: "Z",
     dateStrings: true,
   });

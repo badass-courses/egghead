@@ -43,6 +43,8 @@ await test("native MySQL: fresh proof, lift-only update, audit, retry, rollback 
     host: target.url.hostname,
     port: Number(target.url.port),
     user: "root",
+    // Keep the URL's password: CI's root has one (root:root); a local root may not.
+    password: decodeURIComponent(target.url.password),
     timezone: "Z",
   };
   const db = await mysql.createConnection({ ...options, dateStrings: true });
