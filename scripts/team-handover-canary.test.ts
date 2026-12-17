@@ -1,0 +1,452 @@
+// Canary picking, the receipt gates, receipts and desk cases
+// (s5-runner-scoping.svx §3–§4; Piston 3n4twg4agslw2).
+import assert from "node:assert/strict";
+import { mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import {
+  CANARY_1_RENEWAL_WINDOW,
+  canaryGate,
+  ineligibleReasons,
+  pick,
+  rankCandidates,
+  type CanaryAsk,
+  type CanaryFacts,
+} from "./team-handover-canary";
+import {
+  buildRunReceipt,
+  deskCaseFor,
+  HANDOVER_RECEIPT_FORMAT,
+  loadReceipts,
+  recordReceipt,
+  RUN_LOG,
+  type HandedBackPlannedReceipt,
+  type HandoverReceipt,
+  type RenewalConfirmedReceipt,
+  type RunReceipt,
+  type RunReceiptInput,
+} from "./team-handover-receipts";
+
+const NOW = 1_800_000_000;
+const DAY = 24 * 60 * 60;
+const ZERO: CanaryAsk = { kind: "canary", index: 0 };
+const ONE: CanaryAsk = { kind: "canary", index: 1 };
+const NEXT: CanaryAsk = { kind: "next" };
+
+const facts = (overrides: Partial<CanaryFacts> = {}): CanaryFacts => ({
+  customerId: "cus_a",
+  subscriptionId: "sub_a",
+  guards: [],
+  holds: [],
+  railsHolders: 1,
+  ownerOnly: true,
+  membersMapped: true,
+  hasDiscount: false,
+  scheduleAttached: false,
+  billingInFlight: false,
+  interval: "month",
+  priceInPortal: true,
+  lastInvoicePaid: true,
+  renewsAt: NOW + 14 * DAY,
+  ...overrides,
+});
+
+const runInput = (overrides: Partial<RunReceiptInput> = {}): RunReceiptInput => ({
+  role: "canary-0",
+  customerId: "cus_a",
+  subscriptionId: "sub_a",
+  batchId: "batch-1",
+  writtenAt: NOW,
+  organizationId: "org_1",
+  railsSourceId: "9001",
+  before: { state: "rails_owned", generation: 0 },
+  after: { state: "cb_owned", generation: 1 },
+  generation: 1,
+  guards: [],
+  holds: [],
+  adoption: { grantsWritten: 1, grantsClosed: 1, membershipsCleared: 0 },
+  readBack: { ok: true, mismatches: [] },
+  startedAt: NOW - 1200,
+  flipAt: NOW - 60,
+  adoptedAt: NOW - 30,
+  finishedAt: NOW,
+  outcome: { kind: "adopted", subscriptionId: "handover_sub_x" },
+  ...overrides,
+});
+const run = (overrides: Partial<RunReceiptInput> = {}): RunReceipt =>
+  buildRunReceipt(runInput(overrides));
+const handback = (overrides: Partial<HandedBackPlannedReceipt> = {}): HandedBackPlannedReceipt => ({
+  format: HANDOVER_RECEIPT_FORMAT,
+  kind: "handed-back-planned",
+  role: "canary-0",
+  customerId: "cus_a",
+  subscriptionId: "sub_a",
+  batchId: "handback-1",
+  writtenAt: NOW + DAY,
+  generation: 2,
+  flipAt: NOW + DAY - 60,
+  rowReleased: true,
+  importedGrantsReopened: true,
+  memberFlagsRestored: true,
+  ...overrides,
+});
+const renewal = (overrides: Partial<RenewalConfirmedReceipt> = {}): RenewalConfirmedReceipt => ({
+  format: HANDOVER_RECEIPT_FORMAT,
+  kind: "renewal-confirmed",
+  role: "canary-1",
+  customerId: "cus_b",
+  subscriptionId: "sub_b",
+  batchId: "renewal-1",
+  writtenAt: NOW + 20 * DAY,
+  adoptingBatchId: "batch-c1",
+  generation: 1,
+  invoiceId: "in_renewal",
+  invoicePeriodStart: NOW + 14 * DAY,
+  rowPeriodEnd: NOW + 44 * DAY,
+  stripeCurrentPeriodEnd: NOW + 44 * DAY,
+  ...overrides,
+});
+/** Canary 0 fully proven: adopted, a planned handback, adopted again. */
+const canary0Proven = (): HandoverReceipt[] => [
+  run(),
+  handback(),
+  run({ batchId: "batch-2", writtenAt: NOW + 2 * DAY, finishedAt: NOW + 2 * DAY, generation: 3 }),
+];
+const canary1Adopted = () =>
+  run({
+    role: "canary-1",
+    customerId: "cus_b",
+    subscriptionId: "sub_b",
+    batchId: "batch-c1",
+    writtenAt: NOW + 3 * DAY,
+    finishedAt: NOW + 3 * DAY,
+    adoptedAt: NOW + 3 * DAY - 30,
+  });
+
+// ---------------------------------------------------------------------------
+// Eligibility and order
+
+await test("canary 0: owner-only, no discount, no schedule, not billing in flight; monthly first, then lowest id", () => {
+  assert.deepEqual(ineligibleReasons(ZERO, facts(), NOW), []);
+  assert.deepEqual(
+    ineligibleReasons(
+      ZERO,
+      facts({
+        ownerOnly: false,
+        hasDiscount: true,
+        scheduleAttached: true,
+        billingInFlight: true,
+        guards: ["renewal_window"],
+        holds: ["roster_unmapped"],
+      }),
+      NOW,
+    ),
+    [
+      "renewal_window",
+      "roster_unmapped",
+      "not-owner-only",
+      "has-discount",
+      "schedule-attached",
+      "billing-in-flight",
+    ],
+  );
+  const ranked = rankCandidates(
+    ZERO,
+    [
+      facts({ customerId: "cus_y1", subscriptionId: "sub_A1", interval: "year" }),
+      facts({ customerId: "cus_m2", subscriptionId: "sub_M2" }),
+      facts({ customerId: "cus_m1", subscriptionId: "sub_B9" }),
+      facts({ customerId: "cus_x", subscriptionId: "sub_0", ownerOnly: false }),
+    ],
+    [],
+    NOW,
+  );
+  assert.deepEqual(
+    ranked.eligible.map((f) => f.customerId),
+    ["cus_m1", "cus_m2", "cus_y1"],
+  );
+  assert.deepEqual(ranked.ineligible, [{ customerId: "cus_x", reasons: ["not-owner-only"] }]);
+});
+
+await test("canary 1: 2 or 3 mapped members, a portal price, last invoice paid, 7 to 30 days from renewal", () => {
+  const ok = facts({ railsHolders: 2, ownerOnly: false });
+  assert.deepEqual(ineligibleReasons(ONE, ok, NOW), []);
+  assert.deepEqual(ineligibleReasons(ONE, { ...ok, railsHolders: 3 }, NOW), []);
+  assert.deepEqual(ineligibleReasons(ONE, { ...ok, railsHolders: 4 }, NOW), ["not-2-or-3-members"]);
+  assert.deepEqual(ineligibleReasons(ONE, { ...ok, railsHolders: 1 }, NOW), ["not-2-or-3-members"]);
+  assert.deepEqual(
+    ineligibleReasons(
+      ONE,
+      { ...ok, membersMapped: false, priceInPortal: false, lastInvoicePaid: false },
+      NOW,
+    ),
+    ["members-unmapped", "price-not-in-portal", "last-invoice-unpaid"],
+  );
+  const at = (seconds: number | null) =>
+    ineligibleReasons(ONE, { ...ok, renewsAt: seconds === null ? null : NOW + seconds }, NOW);
+  assert.deepEqual(at(CANARY_1_RENEWAL_WINDOW.from), []);
+  assert.deepEqual(at(CANARY_1_RENEWAL_WINDOW.to), []);
+  assert.deepEqual(at(CANARY_1_RENEWAL_WINDOW.from - 1), ["renewal-not-7-to-30-days"]);
+  assert.deepEqual(at(CANARY_1_RENEWAL_WINDOW.to + 1), ["renewal-not-7-to-30-days"]);
+  assert.deepEqual(at(null), ["renewal-not-7-to-30-days"]);
+  // Canary 1 takes the lowest id, with no monthly preference.
+  const ranked = rankCandidates(
+    ONE,
+    [
+      { ...ok, customerId: "cus_m", subscriptionId: "sub_Z", interval: "month" },
+      { ...ok, customerId: "cus_y", subscriptionId: "sub_A", interval: "year" },
+    ],
+    [],
+    NOW,
+  );
+  assert.deepEqual(
+    ranked.eligible.map((f) => f.customerId),
+    ["cus_y", "cus_m"],
+  );
+});
+
+await test("--next needs only clear guards and holds; customers with a receipt are left out", () => {
+  const busy = facts({ railsHolders: 9, ownerOnly: false, interval: "year", renewsAt: null });
+  assert.deepEqual(ineligibleReasons(NEXT, busy, NOW), []);
+  assert.deepEqual(ineligibleReasons(NEXT, { ...busy, guards: ["open_invoices"] }, NOW), [
+    "open_invoices",
+  ]);
+  const ranked = rankCandidates(
+    NEXT,
+    [facts(), facts({ customerId: "cus_b", subscriptionId: "sub_b" })],
+    [run({ outcome: { kind: "held-before-marker", stage: "preview", reasons: ["x"] } })],
+    NOW,
+  );
+  assert.deepEqual(
+    ranked.eligible.map((f) => f.customerId),
+    ["cus_b"],
+  );
+  assert.deepEqual(ranked.alreadyRun, ["cus_a"]);
+});
+
+// ---------------------------------------------------------------------------
+// The gates
+
+await test("gate: canary 0 runs once, then waits for its planned handback, then pins its second handover", () => {
+  assert.deepEqual(canaryGate(ZERO, []), { ok: true, pinned: null });
+  // A canary-0 run that held is not an adoption: canary 0 is still unpicked.
+  const held = run({ outcome: { kind: "held-before-marker", stage: "preview", reasons: ["x"] } });
+  assert.deepEqual(canaryGate(ZERO, [held]), { ok: true, pinned: null });
+  assert.deepEqual(canaryGate(ZERO, [run()]), { ok: false, refusal: "canary-0-handback-missing" });
+  assert.deepEqual(canaryGate(ZERO, [run(), handback()]), { ok: true, pinned: "cus_a" });
+  assert.deepEqual(canaryGate(ZERO, canary0Proven()), { ok: false, refusal: "canary-0-complete" });
+});
+
+await test("gate: canary 1 refuses until canary 0's handback and second handover pass, naming the missing receipt", () => {
+  assert.deepEqual(canaryGate(ONE, []), { ok: false, refusal: "canary-0-adoption-missing" });
+  assert.deepEqual(canaryGate(ONE, [run()]), { ok: false, refusal: "canary-0-handback-missing" });
+  // A partial handback is not proof: every read-back fact must be true.
+  for (const partial of [
+    { rowReleased: false },
+    { importedGrantsReopened: false },
+    { memberFlagsRestored: false },
+  ])
+    assert.deepEqual(canaryGate(ONE, [run(), handback(partial)]), {
+      ok: false,
+      refusal: "canary-0-handback-missing",
+    });
+  // Another customer's handback, or one older than the adoption, doesn't count.
+  assert.deepEqual(canaryGate(ONE, [run(), handback({ customerId: "cus_z" })]), {
+    ok: false,
+    refusal: "canary-0-handback-missing",
+  });
+  assert.deepEqual(canaryGate(ONE, [run(), handback({ generation: 1 })]), {
+    ok: false,
+    refusal: "canary-0-handback-missing",
+  });
+  assert.deepEqual(canaryGate(ONE, [run(), handback()]), {
+    ok: false,
+    refusal: "canary-0-second-handover-missing",
+  });
+  // A second adoption at an older generation than the handback is not the second handover.
+  assert.deepEqual(
+    canaryGate(ONE, [
+      run(),
+      handback(),
+      run({ batchId: "b2", writtenAt: NOW + 2 * DAY, generation: 2 }),
+    ]),
+    { ok: false, refusal: "canary-0-second-handover-missing" },
+  );
+  assert.deepEqual(canaryGate(ONE, canary0Proven()), { ok: true, pinned: null });
+  assert.deepEqual(canaryGate(ONE, [...canary0Proven(), canary1Adopted()]), {
+    ok: false,
+    refusal: "canary-1-already-adopted",
+  });
+});
+
+await test("gate: --next refuses until canary 1's renewal matches its adoption by customer and generation", () => {
+  const before = [...canary0Proven()];
+  assert.deepEqual(canaryGate(NEXT, []), { ok: false, refusal: "canary-0-adoption-missing" });
+  assert.deepEqual(canaryGate(NEXT, before), { ok: false, refusal: "canary-1-adoption-missing" });
+  const adopted = [...before, canary1Adopted()];
+  assert.deepEqual(canaryGate(NEXT, adopted), { ok: false, refusal: "canary-1-renewal-missing" });
+  for (const wrong of [
+    { customerId: "cus_other" },
+    { subscriptionId: "sub_other" },
+    { generation: 2 },
+    { adoptingBatchId: "batch-other" },
+    { invoicePeriodStart: NOW + 3 * DAY - 30 },
+  ])
+    assert.deepEqual(canaryGate(NEXT, [...adopted, renewal(wrong)]), {
+      ok: false,
+      refusal: "canary-1-renewal-missing",
+    });
+  assert.deepEqual(canaryGate(NEXT, [...adopted, renewal()]), { ok: true, pinned: null });
+});
+
+await test("pick: the first eligible, the pinned canary 0, or a named refusal", () => {
+  const two = [
+    facts({ customerId: "cus_b", subscriptionId: "sub_b" }),
+    facts({ customerId: "cus_a", subscriptionId: "sub_a" }),
+  ];
+  const first = pick(ZERO, two, [], NOW);
+  assert.ok(first.ok);
+  assert.equal(first.facts.customerId, "cus_a");
+  const pinned = pick(
+    ZERO,
+    two,
+    [
+      run({ customerId: "cus_b", subscriptionId: "sub_b" }),
+      handback({ customerId: "cus_b", subscriptionId: "sub_b" }),
+    ],
+    NOW,
+  );
+  assert.ok(pinned.ok);
+  assert.equal(pinned.facts.customerId, "cus_b", "canary 0's second handover is the same customer");
+  const blocked = pick(
+    ZERO,
+    [facts({ customerId: "cus_b", subscriptionId: "sub_b", guards: ["renewal_window"] })],
+    [
+      run({ customerId: "cus_b", subscriptionId: "sub_b" }),
+      handback({ customerId: "cus_b", subscriptionId: "sub_b" }),
+    ],
+    NOW,
+  );
+  assert.deepEqual(blocked, { ok: false, refusal: "pinned-not-eligible", ranked: null });
+  const none = pick(ZERO, [facts({ ownerOnly: false })], [], NOW);
+  assert.equal(none.ok, false);
+  assert.ok(!none.ok && none.refusal === "none-eligible");
+  assert.deepEqual(pick(ONE, two, [], NOW), {
+    ok: false,
+    refusal: "canary-0-adoption-missing",
+    ranked: null,
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Receipts, desk cases and the value-free pass
+
+const EMAIL = /[^\s"@]+@[^\s"@]+\.[a-z]{2,}/i;
+const CARD = /\b(?:\d[ -]?){13,19}\b/;
+const AMOUNT = /\$\s?\d|\b\d+\.\d{2}\b|"(?:amount|amount_due|amount_paid|total|unit_amount)"/i;
+const NAME = /Ada Lovelace|Lovelace/;
+/** Nothing email-, card-, amount- or name-shaped anywhere in the text. */
+function assertValueFree(text: string, where: string) {
+  for (const [label, shape] of [
+    ["email", EMAIL],
+    ["card", CARD],
+    ["amount", AMOUNT],
+    ["name", NAME],
+  ] as const)
+    assert.equal(shape.test(text), false, `${where}: ${label}-shaped value in ${text}`);
+}
+
+await test("receipts: copied field by field, so extra values a caller holds never ride along", () => {
+  const leaky = {
+    ...runInput(),
+    email: "ada@example.com",
+    name: "Ada Lovelace",
+    card: "4242 4242 4242 4242",
+    amount: 1999,
+    outcome: {
+      kind: "adopted",
+      subscriptionId: "handover_sub_x",
+      email: "ada@example.com",
+    } as const,
+    adoption: { grantsWritten: 1, grantsClosed: 1, membershipsCleared: 0, total: "19.99" },
+    before: { state: "rails_owned", generation: 0, liveMarker: { amount: 1999 } } as const,
+  };
+  const receipt = buildRunReceipt(leaky);
+  assertValueFree(JSON.stringify(receipt), "run receipt");
+  // A value in an id or code field is refused, not written.
+  assert.throws(() => buildRunReceipt({ ...runInput(), organizationId: "ada@example.com" }));
+  assert.throws(() => buildRunReceipt({ ...runInput(), holds: ["Ada Lovelace"] }));
+  assert.throws(() => buildRunReceipt({ ...runInput(), customerId: "ada@example.com" }));
+});
+
+await test("desk cases: one per customer not moved cleanly, every reason named; a post-marker hold carries the replay window", () => {
+  assert.equal(deskCaseFor(run()), null);
+  const handedBack = run({
+    outcome: {
+      kind: "handed-back",
+      holds: ["roster_unmapped", "seats_over_capacity"],
+      window: { from: NOW - 60, to: NOW + 1500 },
+      gapSeconds: 1560,
+      handbackTries: 1,
+    },
+  });
+  assert.deepEqual(deskCaseFor(handedBack), {
+    format: "egghead-handover-desk-case/v1",
+    customerId: "cus_a",
+    subscriptionId: "sub_a",
+    batchId: "batch-1",
+    openedAt: NOW,
+    outcome: "handed-back",
+    reasons: ["roster_unmapped", "seats_over_capacity"],
+    replay: {
+      receipt: "no-local-subscription",
+      stripeSubscriptionId: "sub_a",
+      from: NOW - 60,
+      to: NOW + 1500,
+    },
+  });
+  const stopped = deskCaseFor(
+    run({
+      outcome: {
+        kind: "needs-operator",
+        reason: "ownership-conflict",
+        reasons: ["external_write", "ownership-conflict"],
+      },
+    }),
+  );
+  assert.deepEqual(stopped?.reasons, ["ownership-conflict", "external_write"]);
+  assert.equal(stopped?.replay, null);
+});
+
+await test("the --out folder: receipts, desk cases and the run log round-trip, value-free; a broken receipt stops the read", async () => {
+  const out = await mkdtemp(path.join(os.tmpdir(), "handover-out-"));
+  assert.deepEqual(await loadReceipts(path.join(out, "missing")), []);
+  const held = run({
+    batchId: "batch-0",
+    writtenAt: NOW - 10,
+    outcome: {
+      kind: "handed-back",
+      holds: ["roster_unmapped"],
+      window: { from: NOW - 60, to: NOW + 1500 },
+      gapSeconds: 1560,
+      handbackTries: 0,
+    },
+  });
+  const written = [run(), held, handback(), renewal()];
+  const deskCases = await Promise.all(written.map((receipt) => recordReceipt(out, receipt)));
+  assert.equal(deskCases.filter(Boolean).length, 1);
+  const loaded = await loadReceipts(out);
+  assert.deepEqual(
+    loaded.map((r) => `${r.kind}:${r.batchId}`),
+    ["run:batch-0", "run:batch-1", "handed-back-planned:handback-1", "renewal-confirmed:renewal-1"],
+  );
+  const names = await readdir(out);
+  assert.equal(names.filter((name) => name.startsWith("desk-case-")).length, 1);
+  const texts = await Promise.all(names.map((name) => readFile(path.join(out, name), "utf8")));
+  for (const [index, text] of texts.entries()) assertValueFree(text, names[index] ?? "?");
+  const log = await readFile(path.join(out, RUN_LOG), "utf8");
+  assert.equal(log.trim().split("\n").length, 4);
+  await writeFile(path.join(out, "receipt-run-broken.json"), "{");
+  await assert.rejects(loadReceipts(out));
+});

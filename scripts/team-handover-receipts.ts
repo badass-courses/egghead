@@ -1,0 +1,345 @@
+// Team seats S5 runner: receipts and desk cases (s5-runner-scoping.svx §4).
+//
+// One JSON file per receipt in the runner's private `--out` folder, plus a line
+// in its run log. Receipts carry opaque ids, codes, counts and times only: never
+// an email, a name, card or invoice details, or an amount. Every builder takes
+// named fields and copies them one by one, so nothing a caller passes rides along.
+//
+// Three kinds (Piston, 2026-12-16, 3n4twg4agslw2):
+// - `run`: one handover run for one customer and its outcome (this chunk);
+// - `handed-back-planned`: a deliberate handback of an adopted team, with the
+//   read-back facts as booleans (chunk 4 writes it);
+// - `renewal-confirmed`: the first CourseBuilder-owned renewal after adoption,
+//   tied to the adopting run by customer and generation (chunk 4 writes it).
+// The canary refusals (`team-handover-canary.ts`) read them back.
+import { appendFile, mkdir, open, readdir, readFile, rename } from "node:fs/promises";
+import path from "node:path";
+import { z } from "zod";
+import type { RunOutcome } from "./team-handover-loop";
+
+export const HANDOVER_RECEIPT_FORMAT = "egghead-handover-receipt/v1";
+export const DESK_CASE_FORMAT = "egghead-handover-desk-case/v1";
+export const RUN_LOG = "handover-runs.jsonl";
+
+export const CANARY_ROLES = ["canary-0", "canary-1", "next"] as const;
+export type CanaryRole = (typeof CANARY_ROLES)[number];
+
+const customerId = z.string().regex(/^cus_[A-Za-z0-9_]+$/);
+const subscriptionId = z.string().regex(/^sub_[A-Za-z0-9_]+$/);
+/** CourseBuilder and Rails ids: opaque, bounded, no spaces or `@`. */
+const opaqueId = z.string().regex(/^[A-Za-z0-9_:.-]{1,191}$/);
+const code = z.string().regex(/^[a-z0-9_:-]{1,80}$/);
+const codes = z.array(code).max(64);
+const epoch = z.number().int().nonnegative();
+const machineState = z.enum([
+  "rails_owned",
+  "cb_owned",
+  "handover_pending",
+  "handback_pending",
+  "conflict",
+]);
+const machineSide = z.object({ state: machineState, generation: z.number().int() }).strict();
+
+const outcomeSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("adopted"), subscriptionId: opaqueId }).strict(),
+  z
+    .object({ kind: z.literal("readback-mismatch"), subscriptionId: opaqueId, mismatches: codes })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("held-before-marker"),
+      stage: z.enum(["gather", "preview", "request"]),
+      reasons: codes,
+    })
+    .strict(),
+  z.object({ kind: z.literal("aborted-before-write"), reasons: codes }).strict(),
+  z.object({ kind: z.literal("write-not-landed"), reasons: codes }).strict(),
+  z
+    .object({
+      kind: z.literal("handed-back"),
+      holds: codes,
+      window: z.object({ from: epoch, to: epoch }).strict(),
+      gapSeconds: z.number().int(),
+      handbackTries: z.number().int().nonnegative(),
+    })
+    .strict(),
+  z.object({ kind: z.literal("needs-operator"), reason: code, reasons: codes }).strict(),
+]);
+
+const base = {
+  format: z.literal(HANDOVER_RECEIPT_FORMAT),
+  role: z.enum(CANARY_ROLES),
+  customerId,
+  subscriptionId,
+  batchId: opaqueId,
+  writtenAt: epoch,
+};
+
+const runReceiptSchema = z
+  .object({
+    ...base,
+    kind: z.literal("run"),
+    organizationId: opaqueId.nullable(),
+    railsSourceId: opaqueId.nullable(),
+    before: machineSide.nullable(),
+    after: machineSide,
+    /** The marker generation the run left live (the handover flip's, when adopted). */
+    generation: z.number().int(),
+    guards: codes,
+    holds: codes,
+    /** Adoption's counts, from the last preview; null when no preview ran. */
+    adoption: z
+      .object({
+        grantsWritten: z.number().int().nonnegative(),
+        grantsClosed: z.number().int().nonnegative(),
+        membershipsCleared: z.number().int().nonnegative(),
+      })
+      .strict()
+      .nullable(),
+    readBack: z.object({ ok: z.boolean(), mismatches: codes }).strict().nullable(),
+    startedAt: epoch,
+    flipAt: epoch.nullable(),
+    /** When adoption committed (CourseBuilder's clock); null unless adopted. */
+    adoptedAt: epoch.nullable(),
+    finishedAt: epoch,
+    outcome: outcomeSchema,
+  })
+  .strict();
+
+const handedBackPlannedSchema = z
+  .object({
+    ...base,
+    kind: z.literal("handed-back-planned"),
+    /** The handback flip's marker generation. */
+    generation: z.number().int(),
+    flipAt: epoch,
+    /** The read-back facts. Each must be true for the handback to count as proof. */
+    rowReleased: z.boolean(),
+    importedGrantsReopened: z.boolean(),
+    memberFlagsRestored: z.boolean(),
+  })
+  .strict();
+
+const renewalConfirmedSchema = z
+  .object({
+    ...base,
+    kind: z.literal("renewal-confirmed"),
+    /** The run that adopted the team, and the generation it left live. */
+    adoptingBatchId: opaqueId,
+    generation: z.number().int(),
+    invoiceId: z.string().regex(/^in_[A-Za-z0-9_]+$/),
+    invoicePeriodStart: epoch,
+    rowPeriodEnd: epoch,
+    stripeCurrentPeriodEnd: epoch,
+  })
+  .strict();
+
+const receiptSchema = z.discriminatedUnion("kind", [
+  runReceiptSchema,
+  handedBackPlannedSchema,
+  renewalConfirmedSchema,
+]);
+export type RunReceipt = z.infer<typeof runReceiptSchema>;
+export type HandedBackPlannedReceipt = z.infer<typeof handedBackPlannedSchema>;
+export type RenewalConfirmedReceipt = z.infer<typeof renewalConfirmedSchema>;
+export type HandoverReceipt = z.infer<typeof receiptSchema>;
+
+export function parseReceipt(text: string): HandoverReceipt {
+  return receiptSchema.parse(JSON.parse(text));
+}
+
+/** Copy a run outcome field by field: nothing beyond the schema rides along. */
+function outcomeOnly(outcome: RunOutcome): RunReceipt["outcome"] {
+  switch (outcome.kind) {
+    case "adopted":
+      return { kind: outcome.kind, subscriptionId: outcome.subscriptionId };
+    case "readback-mismatch":
+      return {
+        kind: outcome.kind,
+        subscriptionId: outcome.subscriptionId,
+        mismatches: [...outcome.mismatches],
+      };
+    case "held-before-marker":
+      return { kind: outcome.kind, stage: outcome.stage, reasons: [...outcome.reasons] };
+    case "aborted-before-write":
+    case "write-not-landed":
+      return { kind: outcome.kind, reasons: [...outcome.reasons] };
+    case "handed-back":
+      return {
+        kind: outcome.kind,
+        holds: [...outcome.holds],
+        window: { from: outcome.window.from, to: outcome.window.to },
+        gapSeconds: outcome.gapSeconds,
+        handbackTries: outcome.handbackTries,
+      };
+    default:
+      return { kind: outcome.kind, reason: outcome.reason, reasons: [...outcome.reasons] };
+  }
+}
+
+export type RunReceiptInput = Omit<RunReceipt, "format" | "kind" | "outcome"> & {
+  readonly outcome: RunOutcome;
+};
+
+/** Build a run receipt; throws when a field isn't an id, a code, a count or a time. */
+export function buildRunReceipt(input: RunReceiptInput): RunReceipt {
+  return runReceiptSchema.parse({
+    format: HANDOVER_RECEIPT_FORMAT,
+    kind: "run",
+    role: input.role,
+    customerId: input.customerId,
+    subscriptionId: input.subscriptionId,
+    batchId: input.batchId,
+    writtenAt: input.writtenAt,
+    organizationId: input.organizationId,
+    railsSourceId: input.railsSourceId,
+    before: input.before && { state: input.before.state, generation: input.before.generation },
+    after: { state: input.after.state, generation: input.after.generation },
+    generation: input.generation,
+    guards: [...input.guards],
+    holds: [...input.holds],
+    adoption: input.adoption && {
+      grantsWritten: input.adoption.grantsWritten,
+      grantsClosed: input.adoption.grantsClosed,
+      membershipsCleared: input.adoption.membershipsCleared,
+    },
+    readBack: input.readBack && {
+      ok: input.readBack.ok,
+      mismatches: [...input.readBack.mismatches],
+    },
+    startedAt: input.startedAt,
+    flipAt: input.flipAt,
+    adoptedAt: input.adoptedAt,
+    finishedAt: input.finishedAt,
+    outcome: outcomeOnly(input.outcome),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Desk cases
+
+/**
+ * One desk case per customer the run didn't move cleanly: every reason named,
+ * opaque ids only. A hold after the marker adds the replay window and the
+ * query for its `no-local-subscription` receipts (§2).
+ */
+const deskCaseSchema = z
+  .object({
+    format: z.literal(DESK_CASE_FORMAT),
+    customerId,
+    subscriptionId,
+    batchId: opaqueId,
+    openedAt: epoch,
+    outcome: z.enum([
+      "readback-mismatch",
+      "held-before-marker",
+      "aborted-before-write",
+      "write-not-landed",
+      "handed-back",
+      "needs-operator",
+    ]),
+    reasons: codes,
+    replay: z
+      .object({
+        receipt: z.literal("no-local-subscription"),
+        stripeSubscriptionId: subscriptionId,
+        from: epoch,
+        to: epoch,
+      })
+      .strict()
+      .nullable(),
+  })
+  .strict();
+export type DeskCase = z.infer<typeof deskCaseSchema>;
+
+/** Every reason an outcome names, in order, without repeats. */
+export function outcomeReasons(outcome: RunOutcome): readonly string[] {
+  switch (outcome.kind) {
+    case "adopted":
+      return [];
+    case "readback-mismatch":
+      return outcome.mismatches;
+    case "handed-back":
+      return outcome.holds;
+    case "needs-operator":
+      return [...new Set([outcome.reason, ...outcome.reasons])];
+    default:
+      return outcome.reasons;
+  }
+}
+
+/** The desk case for a run, or null when the customer moved cleanly. */
+export function deskCaseFor(receipt: RunReceipt): DeskCase | null {
+  const { outcome } = receipt;
+  if (outcome.kind === "adopted") return null;
+  return deskCaseSchema.parse({
+    format: DESK_CASE_FORMAT,
+    customerId: receipt.customerId,
+    subscriptionId: receipt.subscriptionId,
+    batchId: receipt.batchId,
+    openedAt: receipt.finishedAt,
+    outcome: outcome.kind,
+    reasons: outcomeReasons(outcome),
+    replay:
+      outcome.kind === "handed-back"
+        ? {
+            receipt: "no-local-subscription",
+            stripeSubscriptionId: receipt.subscriptionId,
+            from: outcome.window.from,
+            to: outcome.window.to,
+          }
+        : null,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// The folder
+
+const fileSafe = (value: string) => value.replaceAll(/[^A-Za-z0-9_.-]/g, "_");
+
+async function writeDurably(file: string, text: string) {
+  const temp = `${file}.tmp`;
+  const handle = await open(temp, "w", 0o600);
+  try {
+    await handle.writeFile(text);
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  await rename(temp, file);
+}
+
+/** Write a receipt (and its desk case, if any) to `--out` and append the run log. */
+export async function recordReceipt(out: string, receipt: HandoverReceipt) {
+  await mkdir(out, { recursive: true, mode: 0o700 });
+  const name = `receipt-${receipt.kind}-${fileSafe(receipt.customerId)}-${fileSafe(receipt.batchId)}`;
+  const text = JSON.stringify(receipt);
+  await writeDurably(path.join(out, `${name}.json`), `${text}\n`);
+  const deskCase = receipt.kind === "run" ? deskCaseFor(receipt) : null;
+  if (deskCase)
+    await writeDurably(
+      path.join(out, `desk-case-${fileSafe(receipt.customerId)}-${fileSafe(receipt.batchId)}.json`),
+      `${JSON.stringify(deskCase)}\n`,
+    );
+  await appendFile(path.join(out, RUN_LOG), `${text}\n`, { mode: 0o600 });
+  return deskCase;
+}
+
+/**
+ * Every receipt in `--out`, oldest first. A file that doesn't parse throws: the
+ * canary refusals must never read a partial history as a complete one.
+ */
+export async function loadReceipts(out: string): Promise<readonly HandoverReceipt[]> {
+  let names: string[];
+  try {
+    names = await readdir(out);
+  } catch (error) {
+    if (error instanceof Error && Reflect.get(error, "code") === "ENOENT") return [];
+    throw error;
+  }
+  const files = names.filter((name) => name.startsWith("receipt-") && name.endsWith(".json"));
+  const receipts = await Promise.all(
+    files.map(async (name) => parseReceipt(await readFile(path.join(out, name), "utf8"))),
+  );
+  return receipts.toSorted((a, b) => a.writtenAt - b.writtenAt);
+}
