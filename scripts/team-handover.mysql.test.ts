@@ -55,6 +55,7 @@ const { SubscriptionDataError, reportSubscriptionAlert } =
 const { ACCESS_ENTITLEMENT_ROWS_SQL } = await import("../apps/web/src/access/evaluate");
 const { mapInOrder } = await import("../apps/web/src/subscriptions/grants/in-order");
 const lifecycle = await import("../apps/web/src/subscriptions/lifecycle");
+const { sweepOverCapacity } = await import("../apps/web/src/subscriptions/over-capacity-sweep");
 type SubscriptionSnapshot = z.infer<typeof lifecycle.subscriptionSnapshotSchema>;
 
 const NOW = Date.parse("2026-11-18T12:00:00.000Z");
@@ -1365,6 +1366,94 @@ await test("S5 runner: the preview takes no lock, so it never waits on adoption'
   } finally {
     await holder.query("ROLLBACK");
     holder.release();
+  }
+});
+
+// S5 runner §5: the over-capacity backstop. The entry alert is dropped by
+// writing the over-capacity state directly; the sweep raises it again.
+await test("S5 runner: the sweep alerts once for an adopted team over its seats, and not for one at capacity or released", async () => {
+  const localId = (team: Team) =>
+    handoverRowIds(team.stripeSubscriptionId, team.customerId).subscription;
+  const setSeats = (team: Team, seats: number) =>
+    pool.query(
+      "UPDATE egghead_Subscription SET fields = JSON_SET(fields, '$.membershipState.seats', ?) WHERE id = ?",
+      [seats, localId(team)],
+    );
+  const over = await importedTeam({ members: ["owner", "a", "b"] });
+  const atCapacity = await importedTeam({ members: ["owner", "a", "b"] });
+  const released = await importedTeam({ members: ["owner", "a", "b"] });
+  const adopted = await Promise.all([over, atCapacity, released].map((team) => adopt(team)));
+  assert.deepEqual(
+    adopted.map((result) => result.status),
+    ["adopted", "adopted", "adopted"],
+  );
+  assert.equal((await release(released)).status, "released");
+  await setSeats(over, 2);
+  await setSeats(atCapacity, 3);
+  await setSeats(released, 1);
+
+  const lines: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => {
+    lines.push(args.map(String).join(" "));
+  };
+  const before = await dump();
+  try {
+    const result = await sweepOverCapacity();
+    const mine = new Set([over, atCapacity, released].map(localId));
+    assert.deepEqual(
+      result.overCapacity.filter((id) => mine.has(id)),
+      [localId(over)],
+    );
+    assert.equal(result.undecodable, 0);
+    assert.equal(result.truncated, false);
+  } finally {
+    console.error = original;
+  }
+  assert.deepEqual(changed(before, await dump()), [], "the sweep writes nothing");
+  const about = (team: Team) => lines.filter((line) => line.includes(localId(team)));
+  assert.deepEqual(about(over), [
+    `[egghead-subscriptions] alert=team-over-capacity {"subscriptionId":"${localId(over)}","via":"sweep"}`,
+  ]);
+  assert.deepEqual(about(atCapacity), []);
+  assert.deepEqual(about(released), []);
+});
+
+await test("S5 runner: the sweep counts an undecodable adopted row and alerts when it stops at its limit", async () => {
+  const team = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(team)).status, "adopted");
+  const id = handoverRowIds(team.stripeSubscriptionId, team.customerId).subscription;
+  await pool.query(
+    "UPDATE egghead_Subscription SET fields = JSON_SET(fields, '$.membershipState.seats', 'many') WHERE id = ?",
+    [id],
+  );
+  const lines: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => {
+    lines.push(args.map(String).join(" "));
+  };
+  try {
+    const all = await sweepOverCapacity();
+    assert.ok(all.undecodable >= 1);
+    assert.ok(lines.some((line) => line.includes("alert=team-over-capacity-sweep-undecodable")));
+    assert.ok(
+      lines.every((line) => !line.includes(id)),
+      "an undecodable row is counted, not named",
+    );
+    const capped = await sweepOverCapacity(undefined, 1);
+    assert.equal(capped.truncated, true);
+    assert.equal(capped.scanned, 1);
+    assert.ok(
+      lines.includes(
+        '[egghead-subscriptions] alert=team-over-capacity-sweep-truncated {"limit":1}',
+      ),
+    );
+  } finally {
+    console.error = original;
+    await pool.query(
+      "UPDATE egghead_Subscription SET fields = JSON_SET(fields, '$.membershipState.seats', 3) WHERE id = ?",
+      [id],
+    );
   }
 });
 
