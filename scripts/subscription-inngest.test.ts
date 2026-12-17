@@ -1138,3 +1138,23 @@ await test("S5 retry: live ownership reads the timeline now, not at the event's 
   assert.equal(await createLiveCustomerOwnership(markerRead({}))("cus_x", 150_000), false);
   assert.equal(await createLiveCustomerOwnership(markerRead("deleted"))("cus_x", 150_000), false);
 });
+
+await test("S5 retry: a failed ownership read throws for Inngest to retry; it never acknowledges", async () => {
+  const h = handedOverHarness({ ownsAt: () => true });
+  h.deps.ownsCustomerNow = async () => {
+    throw new Error("stripe unavailable");
+  };
+  const { result, lines } = await capturedErrors(() =>
+    handleSubscriptionBillingEvent(updated(100), h.run, h.deps, undefined, h.wait).then(
+      () => "resolved",
+      (error: unknown) => (error instanceof Error ? error.message : "unknown"),
+    ),
+  );
+  assert.equal(result, "stripe unavailable");
+  assert.deepEqual(h.waits, []);
+  assert.equal(
+    lines.some((line) => line.includes("no-local-subscription")),
+    false,
+    "no receipt: the event is not acknowledged",
+  );
+});
