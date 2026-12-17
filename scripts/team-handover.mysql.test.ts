@@ -56,6 +56,9 @@ const { ACCESS_ENTITLEMENT_ROWS_SQL } = await import("../apps/web/src/access/eva
 const { mapInOrder } = await import("../apps/web/src/subscriptions/grants/in-order");
 const lifecycle = await import("../apps/web/src/subscriptions/lifecycle");
 const { sweepOverCapacity } = await import("../apps/web/src/subscriptions/over-capacity-sweep");
+const { readBackHandover } = await import("../apps/web/src/subscriptions/handover-readback");
+const { getEggheadDatabase } = await import("../apps/web/src/db/adapter");
+const { getOwnedTeamSubscription } = await import("../apps/web/src/subscriptions/team");
 type SubscriptionSnapshot = z.infer<typeof lifecycle.subscriptionSnapshotSchema>;
 
 const NOW = Date.parse("2026-11-18T12:00:00.000Z");
@@ -1296,6 +1299,7 @@ await test("S5 runner: the preview predicts adoption, sends only plain selects, 
   const flagsAfter = await memberFlags(team);
   assert.deepEqual(predicted, {
     status: "would-adopt",
+    railsSourceId: team.sourceId,
     organizationId: team.organizationId,
     seats: 3,
     grantsWritten: (await courseBuilderGrants(team)).length,
@@ -1484,6 +1488,7 @@ await test("S5 runner: the preview predicts a re-adoption, whose projection rows
   const flagsAfter = await memberFlags(team);
   assert.deepEqual(predicted, {
     status: "would-adopt",
+    railsSourceId: team.sourceId,
     organizationId: team.organizationId,
     seats: 3,
     grantsWritten: (await courseBuilderGrants(team)).length,
@@ -1516,6 +1521,59 @@ await test("S5 runner: on a re-adoption whose closed grant moved organization, t
   assert.deepEqual(predicted, { status: "held", holds: ["readoption_organization_changed"] });
   assert.deepEqual(await adopt(team), predicted);
   assert.deepEqual(changed(before, await dump()), []);
+});
+
+type ResolveTeam = (
+  ownerId: string,
+) => Promise<{ readonly id: string; readonly stripeSubscriptionId: string } | null>;
+const readBack = (team: Team, resolveTeam: ResolveTeam = getOwnedTeamSubscription) =>
+  readBackHandover(team.stripeSubscriptionId, {
+    db: getEggheadDatabase(),
+    resolveTeam,
+    now: () => NOW,
+  });
+const resolvesNothing: ResolveTeam = async () => null;
+
+await test("S5 runner: the read-back passes an adoption, /team included, and names each broken fact", async () => {
+  const clean = await importedTeam({ members: ["owner", "a", "b"] });
+  assert.equal((await adopt(clean)).status, "adopted");
+  assert.deepEqual(await readBack(clean), [], "a clean adoption reads back clean, /team resolving");
+  assert.deepEqual(await readBack(clean, resolvesNothing), ["team-unresolved"]);
+
+  const reopened = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(reopened)).status, "adopted");
+  await pool.query(
+    "UPDATE egghead_Entitlement SET deletedAt = NULL WHERE sourceType = 'rails_account_subscription' AND sourceId = ? AND userId IS NOT NULL",
+    [reopened.sourceId],
+  );
+  assert.deepEqual(await readBack(reopened), ["imported-grants-open"]);
+
+  const flagged = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(flagged)).status, "adopted");
+  await pool.query(
+    "UPDATE egghead_OrganizationMembership SET fields = JSON_SET(fields, '$.hasAccountMemberRole', CAST('true' AS JSON)) WHERE id = ?",
+    [`eh_orgmem_${flagged.members[1] ?? ""}`],
+  );
+  assert.deepEqual(await readBack(flagged), ["member-flags-set"]);
+
+  const ungranted = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(ungranted)).status, "adopted");
+  await pool.query(
+    "UPDATE egghead_Entitlement SET deletedAt = NOW() WHERE sourceType = 'stripe_subscription' AND sourceId = ? AND userId = ?",
+    [
+      handoverRowIds(ungranted.stripeSubscriptionId, ungranted.customerId).subscription,
+      ungranted.members[1] ?? "",
+    ],
+  );
+  assert.deepEqual(await readBack(ungranted), ["grants-not-roster"]);
+
+  const released = await importedTeam({ members: ["owner", "a"] });
+  assert.equal((await adopt(released)).status, "adopted");
+  assert.equal((await release(released)).status, "released");
+  assert.deepEqual(await readBack(released), ["record-not-adopted"]);
+
+  const never = await importedTeam({ members: ["owner"] });
+  assert.deepEqual(await readBack(never), ["row-missing"]);
 });
 
 await pool.end();

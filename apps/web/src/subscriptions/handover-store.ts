@@ -133,6 +133,8 @@ export type AdoptResult =
 export type AdoptPreview =
   | {
       readonly status: "would-adopt";
+      /** The reviewed map's Rails account-subscription id, for the runner's Rails read. */
+      readonly railsSourceId: string;
       readonly organizationId: string;
       readonly seats: number;
       readonly grantsWritten: number;
@@ -713,6 +715,7 @@ export function createHandoverStore(database: Database, clock: () => number = Da
         if (assessed.status !== "ready") return assessed;
         return {
           status: "would-adopt",
+          railsSourceId: assessed.sourceId,
           organizationId: assessed.plan.organizationId,
           seats: assessed.plan.state.seats,
           grantsWritten: assessed.rows.length,
