@@ -53,4 +53,75 @@ assert.equal(
   false,
 );
 assert.match(teamPage, /teamWritesAllowed\(\)/, "/team forms follow the membership gate");
+// Team handover (S5 review r1 R6, r2 F-b): its writer is reachable only through
+// the handover store, and its allowlist only through that writer. Every import
+// relative specifier is resolved (the repo has no path aliases; any extension), so
+// `../subscriptions/handover-statements` counts the same as `./handover-statements`.
+{
+  const { readdir } = await import("node:fs/promises");
+  const path = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const repo = fileURLToPath(new URL("../", import.meta.url));
+  const self = "scripts/subscription-boundaries.ts";
+  const listed = await Promise.all(
+    ["apps/web/src", "scripts"].map(async (root) =>
+      (await readdir(path.join(repo, root), { recursive: true })).map((file) =>
+        path.join(root, file),
+      ),
+    ),
+  );
+  const files = listed
+    .flat()
+    .filter(
+      (file) =>
+        /\.[cm]?tsx?$/.test(file) &&
+        !/\.test\.tsx?$|\.integration\.ts$/.test(file) &&
+        !file.split(path.sep).some((part) => part.startsWith(".") || part === "node_modules") &&
+        file !== self,
+    );
+  const sources = await Promise.all(
+    files.map(async (file) => ({
+      file,
+      // Comments may name the writer; only code counts.
+      code: (await readFile(path.join(repo, file), "utf8"))
+        .replaceAll(/\/\*[\s\S]*?\*\//g, "")
+        .replaceAll(/^\s*\/\/.*$/gm, ""),
+    })),
+  );
+  const resolve = (file: string, specifier: string) => {
+    const target = specifier.startsWith(".") ? path.join(path.dirname(file), specifier) : specifier;
+    return target.replace(/\.[cm]?[jt]sx?$/, "");
+  };
+  const importersOf = (target: string) =>
+    sources
+      .filter(({ file, code }) =>
+        [...code.matchAll(/\b(?:from|import)\s*\(?\s*["']([^"']+)["']/g)].some(
+          (match) => match[1] !== undefined && resolve(file, match[1]) === target,
+        ),
+      )
+      .map(({ file }) => file)
+      .toSorted((a, b) => a.localeCompare(b));
+  const naming = (identifier: RegExp) =>
+    sources
+      .filter(({ code }) => identifier.test(code))
+      .map(({ file }) => file)
+      .toSorted((a, b) => a.localeCompare(b));
+  assert.deepEqual(
+    importersOf("apps/web/src/subscriptions/handover-statements"),
+    ["apps/web/src/subscriptions/database.ts"],
+    "Only the handover writer may load the handover allowlist",
+  );
+  assert.deepEqual(
+    naming(/\bgetHandoverDatabase\b/),
+    ["apps/web/src/subscriptions/database.ts", "apps/web/src/subscriptions/handover-store.ts"],
+    "Only the handover store may open the handover writer",
+  );
+  // The runner lands with its own review and its own entry here.
+  assert.deepEqual(
+    importersOf("apps/web/src/subscriptions/handover-store"),
+    [],
+    "No runtime code reaches the handover store yet",
+  );
+}
+
 console.log("Subscription boundary checks passed.");

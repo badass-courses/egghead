@@ -2,6 +2,7 @@ import mysql from "mysql2/promise";
 import { drizzle, type MySql2Database } from "drizzle-orm/mysql2";
 
 import { getEggheadMysqlPool } from "../db/local-docker";
+import { HANDOVER_WRITER } from "./handover-statements";
 import { membershipConnection } from "./writer-connection";
 import * as schema from "../db/schema";
 import { getEggheadRuntime } from "../runtime";
@@ -9,13 +10,16 @@ import { assertMembershipWritesAllowed } from "./write-policy";
 import { subscriptionWriterOptions } from "./production";
 
 let writer: MySql2Database<typeof schema> | undefined;
+let handoverWriter: MySql2Database<typeof schema> | undefined;
+let primary: mysql.Pool | undefined;
 let guarded: mysql.Pool | undefined;
+let handoverGuarded: mysql.Pool | undefined;
 
 /** Local rehearsals share their disposable fixture. Only the subscription
  * capability can open this production pool. Never fall back to the site reader.
  */
-function membershipPool() {
-  if (!guarded) {
+function primaryPool() {
+  if (!primary) {
     const local = getEggheadRuntime() === "local";
     const pool = local ? getEggheadMysqlPool() : mysql.createPool(subscriptionWriterOptions());
     if (!local)
@@ -24,8 +28,13 @@ function membershipPool() {
           if (error) connection.destroy();
         });
       });
-    guarded = membershipConnection(pool);
+    primary = pool;
   }
+  return primary;
+}
+
+function membershipPool() {
+  guarded ??= membershipConnection(primaryPool());
   return guarded;
 }
 
@@ -33,6 +42,19 @@ export function getMembershipDatabase() {
   assertMembershipWritesAllowed();
   writer ??= drizzle(membershipPool(), { mode: "planetscale", schema });
   return writer;
+}
+
+/**
+ * The team handover's writer (team-seats S5, review r1 R6): the same primary
+ * pool behind its own exact-match allowlist (`handover-statements.ts`), used
+ * only by `handover-store.ts`. The membership writer never gains these
+ * statements, and this one carries no predicate-wide update.
+ */
+export function getHandoverDatabase() {
+  assertMembershipWritesAllowed();
+  handoverGuarded ??= membershipConnection(primaryPool(), HANDOVER_WRITER);
+  handoverWriter ??= drizzle(handoverGuarded, { mode: "planetscale", schema });
+  return handoverWriter;
 }
 
 /** The same guarded primary pool for hand-written reviewed reads (native
