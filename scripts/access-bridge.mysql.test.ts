@@ -56,10 +56,8 @@ await test("physical MySQL grant-only refresh: exclusions, concurrent custody ch
     await db.changeUser({ database: schema });
     await db.execute("SET time_zone = '+00:00'");
     await db.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+    // FIXTURE_DDL creates GrantSubscriptionMap as in its migration (R5).
     await sequenceBridge(FIXTURE_DDL, (ddl) => db.execute(ddl));
-    await db.execute(
-      "CREATE TABLE GrantSubscriptionMap (stripeSubscriptionId varchar(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY, sourceId varchar(191) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE) ENGINE=InnoDB",
-    );
     const f = await bridgeFixture();
     await sequenceBridge(f.snapshot.users, (user) =>
       db.execute("INSERT INTO egghead_User (id, email, fields) VALUES (?, ?, ?)", [

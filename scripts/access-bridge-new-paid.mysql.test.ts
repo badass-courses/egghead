@@ -70,10 +70,8 @@ async function physical(
   await db.execute(`CREATE DATABASE \`${schema}\``);
   await db.changeUser({ database: schema });
   await db.execute("SET time_zone = '+00:00'");
+  // FIXTURE_DDL creates GrantSubscriptionMap as in its migration (R5).
   await sequenceBridge(FIXTURE_DDL, (ddl) => db.execute(ddl));
-  await db.execute(
-    "CREATE TABLE GrantSubscriptionMap (stripeSubscriptionId varchar(255) NOT NULL PRIMARY KEY, sourceId varchar(191) NOT NULL UNIQUE) ENGINE=InnoDB",
-  );
   await sequenceBridge(
     ["Session", "Account", "ResourceProgress", "Purchase", "MerchantCustomer"],
     (name) =>
