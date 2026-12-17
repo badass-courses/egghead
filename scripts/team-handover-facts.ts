@@ -236,6 +236,7 @@ async function gatherOrThrow(ports: FactsPorts, candidate: Candidate): Promise<C
     subscriptionId: stripeSubscriptionId,
     railsHolders: railsTeam.holders,
     ownerOnly: railsTeam.holders === 0 || (railsTeam.holders === 1 && railsTeam.ownerHolders === 1),
+    ownerIsMember: railsTeam.ownerHolders > 0,
     // Every member mapped is adoption's `roster_unmapped` hold; the preview supplies it.
     membersMapped: true,
     hasDiscount:

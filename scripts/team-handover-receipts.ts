@@ -117,7 +117,7 @@ const runReceiptSchema = z
     generation: z.number().int(),
     guards: codes,
     holds: codes,
-    /** Adoption's counts, from the last preview; null when no preview ran. */
+    /** What this run's adoption wrote (item 18); null unless it adopted. */
     adoption: z
       .object({
         grantsWritten: z.number().int().nonnegative(),

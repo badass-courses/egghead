@@ -36,7 +36,7 @@ import {
   fileRunStore,
   listRunRecords,
 } from "./team-handover-loop";
-import { checkRunnerPreconditions } from "./team-handover-preconditions";
+import { runnerPreconditions } from "./team-handover-preconditions";
 import { readRailsFacts } from "./team-handover-rails";
 import { EXIT, parseRunnerArgs, runRunner } from "./team-handover-runner";
 import { createRunnerStripe } from "./team-handover-stripe";
@@ -88,14 +88,10 @@ async function main() {
         cbMembershipWritesAllowed: membershipWritesAllowed(),
       }),
     writesAllowed: () => ({ membership: membershipWritesAllowed(), team: teamWritesAllowed() }),
-    preconditions: (parsed) =>
-      checkRunnerPreconditions({
-        accessDeltaReceipt: parsed.accessDeltaReceipt,
-        alertDrainProven: parsed.alertDrainProven,
-        now: Date.now(),
-        target: { hostSha256: hostSha256(safety.host), database: safety.database },
-        read: (file) => readFile(file, "utf8"),
-      }),
+    preconditions: runnerPreconditions({
+      target: { hostSha256: hostSha256(safety.host), database: safety.database },
+      read: (file) => readFile(file, "utf8"),
+    }),
     sweep: () => sweepOverCapacity(db),
     candidates: async () => {
       // Every reviewed map row is a Rails account (team) subscription.

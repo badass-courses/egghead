@@ -420,6 +420,7 @@ await test("gather: one fresh snapshot feeds the machine, adoption and the canar
     subscriptionId: SUB,
     railsHolders: 1,
     ownerOnly: true,
+    ownerIsMember: true,
     membersMapped: true,
     hasDiscount: false,
     scheduleAttached: false,
@@ -476,6 +477,25 @@ await test("gather: a customer with two Rails-enabled team subscriptions counts 
   assert.equal(facts.canary?.railsTeams, 2);
 });
 
+await test("gather: an owner who isn't one of the members is canary 1's owner-not-member (chunk 3 r1 item 10)", async () => {
+  const rails = new Map([
+    [
+      SUB,
+      {
+        sourceId: "9001",
+        stripeSubscriptionId: SUB,
+        railsEnabled: true,
+        holders: 2,
+        ownerHolders: 0,
+      },
+    ],
+  ]);
+  const facts = await gatherCustomer(gatherPorts({ rails }), CANDIDATE);
+  assert.ok(facts.ok);
+  assert.equal(facts.canary?.ownerIsMember, false);
+  assert.equal(facts.canary?.railsHolders, 2);
+});
+
 await test("gather: a discount, a schedule, an owner with members and an unpaid invoice show in the canary facts", async () => {
   const ports = gatherPorts({
     subscriptions: [
@@ -506,6 +526,7 @@ await test("gather: a discount, a schedule, an owner with members and an unpaid 
   );
   assert.ok(facts.ok);
   assert.equal(facts.canary?.ownerOnly, false);
+  assert.equal(facts.canary?.ownerIsMember, true, "3 holders, the owner one of them");
   assert.equal(facts.canary?.hasDiscount, true);
   assert.equal(facts.canary?.scheduleAttached, true);
   assert.equal(facts.canary?.interval, "year");

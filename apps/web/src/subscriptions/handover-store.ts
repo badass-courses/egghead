@@ -125,8 +125,20 @@ function lockIf<T>(lock: boolean, query: Lockable<T>): PromiseLike<T> {
   return lock ? query.for("update") : query;
 }
 
+/** What one adoption wrote, counted inside its transaction. */
+export type AdoptionCounts = {
+  readonly grantsWritten: number;
+  readonly grantsClosed: number;
+  readonly membershipsCleared: number;
+};
 export type AdoptResult =
-  | { readonly status: "adopted" | "already-adopted"; readonly subscriptionId: string }
+  | {
+      readonly status: "adopted";
+      readonly subscriptionId: string;
+      /** What this adoption wrote (chunk 3 r1 item 18), not the preview's prediction. */
+      readonly counts: AdoptionCounts;
+    }
+  | { readonly status: "already-adopted"; readonly subscriptionId: string }
   | { readonly status: "held"; readonly holds: readonly HandoverHold[] }
   | { readonly status: "not-owner" | "not-mapped" };
 /** What adoption would do now; ids and counts only. */
@@ -680,7 +692,15 @@ export function createHandoverStore(database: Database, clock: () => number = Da
                 })
                 .where(inArray(organizationMemberships.id, clearing)),
           );
-          return { status: "adopted", subscriptionId };
+          return {
+            status: "adopted",
+            subscriptionId,
+            counts: {
+              grantsWritten: rows.length,
+              grantsClosed: plan.closedGrants.length,
+              membershipsCleared: plan.clearedMemberships.length,
+            },
+          };
         });
       });
     },

@@ -23,7 +23,6 @@ import {
   type DeltaPlan,
   type RailsAccessExport,
 } from "../apps/web/src/access/rails-access-delta";
-import { reportSubscriptionAlert } from "../apps/web/src/subscriptions/alerts";
 import { analyze, buildReceipt, defaultGateInputs, RECEIPT_FORMAT } from "./access-delta-run";
 
 /** PR 186 (R5), merge commit 8b010f8 on main, committed 2026-12-17T03:49:49Z. */
@@ -378,7 +377,8 @@ export function checkAlertDrainProof(text: string, nowMs: number): boolean {
 export type PreconditionInput = {
   readonly accessDeltaReceipt: string | undefined;
   readonly alertDrainProven: string | undefined;
-  readonly now: number;
+  /** Milliseconds since the epoch, as `Date.now()` gives (item 13). */
+  readonly nowMs: number;
   /** The database the runner writes, hashed as the receipt records it. */
   readonly target: RunnerTarget;
   readonly read?: (path: string) => Promise<string>;
@@ -412,8 +412,7 @@ async function readOrNull(read: (path: string) => Promise<string>, path: string 
 
 /**
  * Check every precondition and report every refusal at once, so one run tells
- * the operator everything to fix. A refusal raises one value-free
- * `alert=handover-runner-refused` naming the codes.
+ * the operator everything to fix. Value-free codes only; the runner alerts.
  */
 export async function checkRunnerPreconditions(input: PreconditionInput): Promise<Preconditions> {
   const read = input.read ?? ((path: string) => readFile(path, "utf8"));
@@ -422,7 +421,7 @@ export async function checkRunnerPreconditions(input: PreconditionInput): Promis
     readOrNull(read, input.alertDrainProven),
   ]);
   const refusals: RunnerRefusal[] = [];
-  if (!Number.isFinite(input.now)) refusals.push("runner-clock-invalid");
+  if (!Number.isFinite(input.nowMs)) refusals.push("runner-clock-invalid");
   // Sol B5: a planner that throws refuses with the rest still checked.
   const selfTest = guarded((): SelfTestResult => r5SelfTest(input.plan), "r5-self-test-error");
   if (!selfTest.ok) refusals.push(selfTest.refusal);
@@ -436,13 +435,38 @@ export async function checkRunnerPreconditions(input: PreconditionInput): Promis
               : "access-delta-receipt-unreadable",
         }
       : guarded(
-          () => checkAccessDeltaReceipt(receiptText, input.now, input.target),
+          () => checkAccessDeltaReceipt(receiptText, input.nowMs, input.target),
           "access-delta-receipt-unreadable",
         );
   if (!receipt.ok && !refusals.includes(receipt.refusal)) refusals.push(receipt.refusal);
-  if (drainText === null || !checkAlertDrainProof(drainText, input.now))
+  if (drainText === null || !checkAlertDrainProof(drainText, input.nowMs))
     refusals.push("alert-drain-unproven");
   if (refusals.length === 0 && selfTest.ok && receipt.ok) return { ok: true, selfTest, receipt };
-  reportSubscriptionAlert("handover-runner-refused", { reasons: refusals.join(",") });
+  // The runner raises the one `handover-runner-refused` alert for these (item 6).
   return { ok: false, refusals };
+}
+
+/**
+ * The preconditions exactly as the CLI wires them (item 13): the clock is
+ * `Date.now`, in milliseconds, unless a test supplies another.
+ */
+export function runnerPreconditions(wiring: {
+  readonly target: RunnerTarget;
+  readonly read?: (path: string) => Promise<string>;
+  readonly plan?: ImportPlanner;
+  readonly clockMs?: () => number;
+}) {
+  const clockMs = wiring.clockMs ?? Date.now;
+  return (args: {
+    readonly accessDeltaReceipt: string | undefined;
+    readonly alertDrainProven: string | undefined;
+  }) =>
+    checkRunnerPreconditions({
+      accessDeltaReceipt: args.accessDeltaReceipt,
+      alertDrainProven: args.alertDrainProven,
+      nowMs: clockMs(),
+      target: wiring.target,
+      ...(wiring.read === undefined ? {} : { read: wiring.read }),
+      ...(wiring.plan === undefined ? {} : { plan: wiring.plan }),
+    });
 }

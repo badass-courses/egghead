@@ -44,6 +44,7 @@ const facts = (overrides: Partial<CanaryFacts> = {}): CanaryFacts => ({
   holds: [],
   railsHolders: 1,
   ownerOnly: true,
+  ownerIsMember: true,
   membersMapped: true,
   hasDiscount: false,
   scheduleAttached: false,
@@ -181,6 +182,10 @@ await test("canary 1: 2 or 3 mapped members, a portal price, last invoice paid, 
   assert.deepEqual(ineligibleReasons(ONE, { ...ok, railsHolders: 3 }, NOW), []);
   assert.deepEqual(ineligibleReasons(ONE, { ...ok, railsHolders: 4 }, NOW), ["not-2-or-3-members"]);
   assert.deepEqual(ineligibleReasons(ONE, { ...ok, railsHolders: 1 }, NOW), ["not-2-or-3-members"]);
+  // The owner must be one of the members (item 10).
+  assert.deepEqual(ineligibleReasons(ONE, { ...ok, ownerIsMember: false }, NOW), [
+    "owner-not-member",
+  ]);
   assert.deepEqual(
     ineligibleReasons(
       ONE,

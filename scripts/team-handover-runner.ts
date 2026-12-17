@@ -48,7 +48,6 @@ import {
   isDeskStop,
   runHandover,
   runPlannedHandback,
-  type AdoptOutcome,
   type PreviewResult,
   type RunOutcome,
   type ReleaseFacts,
@@ -228,6 +227,21 @@ export type StorePreview =
 
 type StoreInput = Omit<AdoptionInput, "railsSourceId" | "stripeCustomerId">;
 
+/** What `adoptHandedOver` answers (the handover store's AdoptResult). */
+export type StoreAdopt =
+  | {
+      readonly status: "adopted";
+      readonly subscriptionId: string;
+      readonly counts: {
+        readonly grantsWritten: number;
+        readonly grantsClosed: number;
+        readonly membershipsCleared: number;
+      };
+    }
+  | { readonly status: "already-adopted"; readonly subscriptionId: string }
+  | { readonly status: "held"; readonly holds: readonly string[] }
+  | { readonly status: "not-owner" | "not-mapped" };
+
 /** What `releaseHandedOver` answers (the handover store's ReleaseResult). */
 export type StoreRelease =
   | {
@@ -243,7 +257,7 @@ export type RunnerStore = {
   previewHandover(input: StoreInput & { readonly stripeCustomerId: string }): Promise<StorePreview>;
   adoptHandedOver(
     input: StoreInput & { readonly readOwnership: () => Promise<ReconcileOwnership> },
-  ): Promise<AdoptOutcome>;
+  ): Promise<StoreAdopt>;
   releaseHandedOver(input: {
     readonly stripeSubscriptionId: string;
     /** Stripe's current period end, read fresh. */
@@ -514,20 +528,15 @@ function portsFor(
     writeMarker: deps.writeMarker,
     preview: async (adoption): Promise<PreviewResult> => {
       const { result, holds } = await previewFor(deps, adoption);
-      if (result?.status === "would-adopt") {
-        seen.organizationId = result.organizationId;
-        seen.counts = {
-          grantsWritten: result.grantsWritten,
-          grantsClosed: result.grantsClosed,
-          membershipsCleared: result.membershipsCleared,
-        };
-      }
+      if (result?.status === "would-adopt") seen.organizationId = result.organizationId;
       return holds.length === 0 ? { status: "would-adopt" } : { status: "held", holds };
     },
     adopt: async (adoption, readOwnership) => {
       const result = await deps.store.adoptHandedOver({ ...storeInput(adoption), readOwnership });
       if (result.status === "adopted" || result.status === "already-adopted")
         seen.adoptedAt = deps.now();
+      // What adoption wrote (item 18); a resume that finds it already adopted knows none.
+      if (result.status === "adopted") seen.counts = { ...result.counts };
       return result;
     },
     readBack: async () => {

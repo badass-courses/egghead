@@ -10,6 +10,7 @@ import {
   checkAccessDeltaReceipt,
   checkAlertDrainProof,
   checkRunnerPreconditions,
+  runnerPreconditions,
   r5SelfTest,
   R5_MERGED_AT,
   thisBuildsPlanner,
@@ -127,7 +128,7 @@ await test("S5 runner: the alert drain is proven only by a well-formed receipt",
   );
 });
 
-await test("S5 runner: every refusal is reported at once, in one value-free alert", async () => {
+await test("S5 runner: every refusal is reported at once, value-free, and the check itself raises no alert", async () => {
   const files: Record<string, string> = { "/receipt.json": receipt(), "/drain.json": drainProof };
   const read = async (path: string) => {
     const text = files[path];
@@ -137,7 +138,7 @@ await test("S5 runner: every refusal is reported at once, in one value-free aler
   const passed = await checkRunnerPreconditions({
     accessDeltaReceipt: "/receipt.json",
     alertDrainProven: "/drain.json",
-    now: NOW,
+    nowMs: NOW,
     target: TARGET,
     read,
   });
@@ -147,7 +148,7 @@ await test("S5 runner: every refusal is reported at once, in one value-free aler
     const refused = await checkRunnerPreconditions({
       accessDeltaReceipt: undefined,
       alertDrainProven: "/missing.json",
-      now: NOW,
+      nowMs: NOW,
       target: TARGET,
       read,
       plan: preR5Planner,
@@ -156,14 +157,8 @@ await test("S5 runner: every refusal is reported at once, in one value-free aler
       ok: false,
       refusals: ["r5-self-test-failed", "access-delta-receipt-missing", "alert-drain-unproven"],
     });
-    const lines = alerts.mock.calls.map((call) => String(call.arguments[0]));
-    assert.equal(lines.length, 1);
-    assert.match(lines[0] ?? "", /alert=handover-runner-refused/);
-    assert.match(
-      lines[0] ?? "",
-      /r5-self-test-failed,access-delta-receipt-missing,alert-drain-unproven/,
-    );
-    assert.equal(/missing\.json|example|req_synthetic/.test(lines[0] ?? ""), false);
+    // The runner raises the one alert for these (item 6); the check itself is quiet.
+    assert.equal(alerts.mock.callCount(), 0);
   } finally {
     alerts.mock.restore();
   }
@@ -246,7 +241,7 @@ await test("S5 runner: a drain proof needs real names, a zoned time and no futur
   assert.equal(checkAlertDrainProof(drainProof, Number.NaN), false);
 });
 
-await test("S5 runner: a throwing planner refuses, the other checks still run, and one alert fires (Sol B5)", async () => {
+await test("S5 runner: a throwing planner refuses and the other checks still run (Sol B5)", async () => {
   const files: Record<string, string> = { "/receipt.json": receipt({ surprise: 1 }) };
   const read = async (path: string) => {
     const text = files[path];
@@ -258,7 +253,7 @@ await test("S5 runner: a throwing planner refuses, the other checks still run, a
     const refused = await checkRunnerPreconditions({
       accessDeltaReceipt: "/receipt.json",
       alertDrainProven: undefined,
-      now: Number.NaN,
+      nowMs: Number.NaN,
       target: TARGET,
       read,
       plan: () => {
@@ -269,10 +264,8 @@ await test("S5 runner: a throwing planner refuses, the other checks still run, a
       ok: false,
       refusals: ["runner-clock-invalid", "r5-self-test-error", "alert-drain-unproven"],
     });
-    const lines = alerts.mock.calls.map((call) => String(call.arguments[0]));
-    assert.equal(lines.length, 1);
-    assert.match(lines[0] ?? "", /alert=handover-runner-refused .*r5-self-test-error/);
-    assert.equal(lines[0]?.includes("secret"), false);
+    // The runner raises the one alert for these (item 6); the check itself is quiet.
+    assert.equal(alerts.mock.callCount(), 0);
   } finally {
     alerts.mock.restore();
   }
@@ -293,7 +286,7 @@ await test("S5 runner: with a finite clock, a throwing planner still leaves the 
     const refused = await checkRunnerPreconditions({
       accessDeltaReceipt: "/receipt.json",
       alertDrainProven: "/drain.json",
-      now: NOW,
+      nowMs: NOW,
       target: TARGET,
       read,
       plan: () => {
@@ -308,13 +301,52 @@ await test("S5 runner: with a finite clock, a throwing planner still leaves the 
         "alert-drain-unproven",
       ],
     });
-    const lines = alerts.mock.calls.map((call) => String(call.arguments[0]));
-    assert.equal(lines.length, 1);
-    assert.match(
-      lines[0] ?? "",
-      /r5-self-test-error,access-delta-receipt-target-mismatch,alert-drain-unproven/,
-    );
+    // The runner raises the one alert for these (item 6); the check itself is quiet.
+    assert.equal(alerts.mock.callCount(), 0);
   } finally {
     alerts.mock.restore();
   }
+});
+
+await test("S5 runner: the CLI's preconditions use Date.now in milliseconds (chunk 3 r1 item 13)", async () => {
+  // Real time, as the CLI runs: a receipt written a minute ago and a drain seen now.
+  const nowMs = Date.now();
+  const fresh = JSON.stringify(
+    buildReceipt(syntheticExport(), analyze(syntheticExport(), EMPTY_SNAPSHOT, nowMs), {
+      mode: "dry-run",
+      generatedAt: new Date(nowMs - 60_000).toISOString(),
+      target: productionTarget,
+      gateInputs: defaultGateInputs(),
+      previousBackingCounts: null,
+    }),
+  );
+  const files: Record<string, string> = {
+    "/receipt.json": fresh,
+    "/drain.json": JSON.stringify({
+      ...JSON.parse(drainProof),
+      seenAt: new Date(nowMs).toISOString(),
+    }),
+  };
+  const read = async (path: string) => {
+    const text = files[path];
+    if (text === undefined) throw new Error("ENOENT");
+    return text;
+  };
+  const cli = runnerPreconditions({ target: TARGET, read });
+  const passed = await cli({
+    accessDeltaReceipt: "/receipt.json",
+    alertDrainProven: "/drain.json",
+  });
+  assert.deepEqual(passed.ok ? [] : passed.refusals, []);
+  // A clock in seconds reads the same files as decades stale.
+  const seconds = runnerPreconditions({
+    target: TARGET,
+    read,
+    clockMs: () => Math.floor(Date.now() / 1000),
+  });
+  const refused = await seconds({
+    accessDeltaReceipt: "/receipt.json",
+    alertDrainProven: "/drain.json",
+  });
+  assert.equal(refused.ok, false);
 });

@@ -31,6 +31,8 @@ export type CanaryFacts = {
   readonly railsHolders: number;
   /** Holders is 0, or exactly 1 and that holder is the owner. */
   readonly ownerOnly: boolean;
+  /** The account owner is one of the `account_member` holders (canary 1's scope). */
+  readonly ownerIsMember: boolean;
   /** Every Rails member, the owner included, maps to a CourseBuilder user. */
   readonly membersMapped: boolean;
   readonly hasDiscount: boolean;
@@ -70,6 +72,8 @@ export function ineligibleReasons(ask: CanaryAsk, facts: CanaryFacts, now: numbe
     return reasons;
   }
   if (facts.railsHolders < 2 || facts.railsHolders > 3) reasons.push("not-2-or-3-members");
+  // 2 or 3 members, the owner included (item 10).
+  if (!facts.ownerIsMember) reasons.push("owner-not-member");
   if (!facts.membersMapped) reasons.push("members-unmapped");
   if (!facts.priceInPortal) reasons.push("price-not-in-portal");
   if (!facts.lastInvoicePaid) reasons.push("last-invoice-unpaid");

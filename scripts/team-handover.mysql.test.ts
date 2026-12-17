@@ -355,14 +355,35 @@ async function assertOnlyTeamChanged(team: Team, keys: readonly string[]) {
   }
 }
 
+/** An adoption's answer without its counts, for tests about which row it is. */
+function rowOf(result: Awaited<ReturnType<typeof adopt>>) {
+  return result.status === "adopted"
+    ? { status: result.status, subscriptionId: result.subscriptionId }
+    : result;
+}
+
+/** A preview's counts, in adoption's shape. */
+function countsOf(prediction: Awaited<ReturnType<typeof preview>>) {
+  return prediction.status === "would-adopt"
+    ? {
+        grantsWritten: prediction.grantsWritten,
+        grantsClosed: prediction.grantsClosed,
+        membershipsCleared: prediction.membershipsCleared,
+      }
+    : null;
+}
+
 await test("adoption switches access in one step, changes nobody's access, and a replay changes nothing", async () => {
   const team = await importedTeam({ members: ["owner", "a", "b"] });
   const before = await accessOf(team.people);
   assert.ok(Object.values(before).every(Boolean));
+  const imported = (await liveImported(team)).length;
   const adopted = await adopt(team);
   assert.deepEqual(adopted, {
     status: "adopted",
     subscriptionId: handoverRowIds(team.stripeSubscriptionId, team.customerId).subscription,
+    // What it wrote (item 18): a grant and a cleared flag per member, every imported grant closed.
+    counts: { grantsWritten: 3, grantsClosed: imported, membershipsCleared: 3 },
   });
   assert.deepEqual(await courseBuilderGrants(team), sorted(team.members));
   assert.deepEqual(await liveImported(team), []);
@@ -736,7 +757,7 @@ await test("a handback restores exactly what adoption recorded, drift included, 
   assert.deepEqual(changed(settled, await dump()), []);
 
   // A second handover adopts the Rails roster as it now stands.
-  assert.deepEqual(await adopt(team), {
+  assert.deepEqual(rowOf(await adopt(team)), {
     status: "adopted",
     subscriptionId: adopted.subscriptionId,
   });
@@ -1296,7 +1317,8 @@ await test("S5 runner: the preview predicts adoption, sends only plain selects, 
   );
   const flagsBefore = await memberFlags(team);
   const importedBefore = await liveImported(team);
-  assert.equal((await adopt(team)).status, "adopted");
+  const actual = await adopt(team);
+  assert.equal(actual.status, "adopted");
   const flagsAfter = await memberFlags(team);
   assert.deepEqual(predicted, {
     status: "would-adopt",
@@ -1309,6 +1331,8 @@ await test("S5 runner: the preview predicts adoption, sends only plain selects, 
       (userId) => flagsBefore[userId] === "true" && flagsAfter[userId] === "false",
     ).length,
   });
+  // Adoption reports what it wrote, which the database just showed (item 18).
+  assert.deepEqual(actual.status === "adopted" && actual.counts, countsOf(predicted));
   // After adoption the preview reports it, still writing nothing.
   const adopted = await dump();
   assert.equal((await preview(recorder, team)).status, "already-adopted");
@@ -1398,9 +1422,14 @@ await test("S5 runner: the sweep alerts once for an adopted team over its seats,
   await setSeats(released, 1);
 
   const lines: string[] = [];
+  const receipts: string[] = [];
   const original = console.error;
+  const originalInfo = console.info;
   console.error = (...args: unknown[]) => {
     lines.push(args.map(String).join(" "));
+  };
+  console.info = (...args: unknown[]) => {
+    receipts.push(args.map(String).join(" "));
   };
   const before = await dump();
   try {
@@ -1412,8 +1441,20 @@ await test("S5 runner: the sweep alerts once for an adopted team over its seats,
     );
     assert.equal(result.undecodable, 0);
     assert.equal(result.truncated, false);
+    // Chunk 3 r1 item 14: one count-only summary receipt per sweep, no ids.
+    assert.deepEqual(
+      receipts.filter((line) => line.includes("receipt=team-over-capacity-sweep")),
+      [
+        `[egghead-subscriptions] receipt=team-over-capacity-sweep ${JSON.stringify({
+          scanned: result.scanned,
+          overCapacity: result.overCapacity.length,
+          undecodable: 0,
+        })}`,
+      ],
+    );
   } finally {
     console.error = original;
+    console.info = originalInfo;
   }
   assert.deepEqual(changed(before, await dump()), [], "the sweep writes nothing");
   const about = (team: Team) => lines.filter((line) => line.includes(localId(team)));
@@ -1485,7 +1526,8 @@ await test("S5 runner: the preview predicts a re-adoption, whose projection rows
   );
   const flagsBefore = await memberFlags(team);
   const importedBefore = await liveImported(team);
-  assert.deepEqual(await adopt(team), first, "the same subscription row, re-adopted");
+  const again = await adopt(team);
+  assert.deepEqual(rowOf(again), rowOf(first), "the same subscription row, re-adopted");
   const flagsAfter = await memberFlags(team);
   assert.deepEqual(predicted, {
     status: "would-adopt",
@@ -1499,6 +1541,7 @@ await test("S5 runner: the preview predicts a re-adoption, whose projection rows
     ).length,
   });
   assert.equal(predicted.status === "would-adopt" && predicted.grantsWritten, 3);
+  assert.deepEqual(again.status === "adopted" && again.counts, countsOf(predicted));
 });
 
 await test("S5 runner: on a re-adoption whose closed grant moved organization, the preview holds as adoption does", async () => {

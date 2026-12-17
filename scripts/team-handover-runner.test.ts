@@ -16,7 +16,6 @@ import {
   acquireRunnerLock,
   fileRunStore,
   listRunRecords,
-  type AdoptOutcome,
   type ReleaseFacts,
 } from "./team-handover-loop";
 import {
@@ -31,6 +30,7 @@ import {
   runRunner,
   type RunnerArgs,
   type RunnerDeps,
+  type StoreAdopt,
   type StorePreview,
   type StoreRelease,
 } from "./team-handover-runner";
@@ -72,7 +72,7 @@ async function world(
     preconditions?: "ok" | "refused";
     writes?: { membership: boolean; team: boolean };
     sweepFails?: boolean;
-    adopt?: (person: Person) => AdoptOutcome | null;
+    adopt?: (person: Person) => StoreAdopt | null;
     railsSourceFor?: (person: Person) => string;
     /** The source the store's map names, when it differs from the candidate list's. */
     previewSourceFor?: (person: Person) => string;
@@ -244,7 +244,16 @@ async function world(
         const scripted = setup.adopt?.(person);
         if (scripted) return scripted;
         adopted.add(person.customerId);
-        return { status: "adopted", subscriptionId: "handover_sub_x" };
+        // Unlike the preview's prediction, so a receipt shows which it recorded.
+        return {
+          status: "adopted",
+          subscriptionId: "handover_sub_x",
+          counts: {
+            grantsWritten: person.holders + 1,
+            grantsClosed: person.holders,
+            membershipsCleared: 0,
+          },
+        };
       },
       releaseHandedOver: async (input) => {
         const person = people.find((entry) => entry.subscriptionId === input.stripeSubscriptionId);
@@ -350,7 +359,8 @@ await test("run: canary 0 moves the first customer by rule, then writes a value-
   // Piston 3n4u2x2uh7j5m: the operator's stated read side is on the record.
   assert.equal(receipt.accessReadSide, "cb");
   assert.deepEqual(receipt.outcome, { kind: "adopted", subscriptionId: "handover_sub_x" });
-  assert.deepEqual(receipt.adoption, { grantsWritten: 1, grantsClosed: 2, membershipsCleared: 1 });
+  // What adoption wrote, not the preview's 1/2/1 (chunk 3 r1 item 18).
+  assert.deepEqual(receipt.adoption, { grantsWritten: 2, grantsClosed: 1, membershipsCleared: 0 });
   assert.deepEqual(receipt.readBack, { ok: true, mismatches: [] });
   assert.equal(receipt.organizationId, "org_9001");
   assert.equal(receipt.railsSourceId, "9001");
