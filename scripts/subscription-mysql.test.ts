@@ -1031,6 +1031,46 @@ await test("a one-seat team stays a team and a removed member keeps no current s
   assert.equal((await storedState(seeded)).kind, "team");
 });
 
+await test("a plain team, never handed over, runs owns, seat commands and reconcile unchanged (S5 r3 readIdentity)", async () => {
+  const seeded = await seed({ seats: 3, assigned: ["owner"] });
+  const [fields] = await rows(
+    "SELECT JSON_EXTRACT(fields, '$.handover') AS handover FROM egghead_Subscription WHERE id = ?",
+    [seeded.subscriptionId],
+  );
+  assert.equal(fields?.["handover"] ?? null, null);
+  const logged: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map(String).join(" "));
+  };
+  try {
+    assert.equal(await store.owns({ subscriptionId: seeded.subscriptionId }), true);
+    const seat = {
+      subscriptionId: seeded.subscriptionId,
+      ownerId: "owner",
+      userId: `plain-${RUN}`,
+    };
+    assert.equal((await store.assignSeat(seat)).status, "assigned");
+    assert.deepEqual(await activeGrantUsers(seeded), ["owner", seat.userId].toSorted());
+    assert.equal((await store.removeSeat(seat)).status, "removed");
+    assert.equal(
+      (
+        await reconcileAs(
+          billing(seeded, { seats: 3, event: { id: `evt_plain_${RUN}`, createdAt: 100 } }),
+        )
+      ).status,
+      "applied",
+    );
+    assert.deepEqual(await activeGrantUsers(seeded), ["owner"]);
+  } finally {
+    console.error = original;
+  }
+  assert.deepEqual(
+    logged.filter((line) => line.includes("handover")),
+    [],
+  );
+});
+
 await test("query plans for the statements a reconciliation sends", async () => {
   const seeded = await seed({ seats: 3, assigned: ["owner", "member-a", "member-b"] });
   const [settings] = await rows(

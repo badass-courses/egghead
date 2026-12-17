@@ -39,10 +39,14 @@ import {
 } from "./lifecycle";
 import type { Owner } from "./ownership/marker";
 import { courseBuilderOwnsSubscription, type CommandOwnership } from "./ownership-seam";
-import { MAX_TEAM_SEATS, subscriptionCheckoutQuantitySchema } from "./team-contracts";
+import {
+  handoverState,
+  MAX_TEAM_SEATS,
+  subscriptionCheckoutQuantitySchema,
+} from "./team-contracts";
 
-type Database = ReturnType<typeof getMembershipDatabase>;
-type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
+export type Database = ReturnType<typeof getMembershipDatabase>;
+export type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 const fieldsSchema = z.record(z.string(), z.unknown());
 const idSchema = z.string().min(1).max(191);
 const commandSchema = z.object({ subscriptionId: idSchema, ownerId: idSchema, userId: idSchema });
@@ -114,12 +118,25 @@ function dataError(code: SubscriptionDataError["code"], message: string): never 
   throw new SubscriptionDataError(code, message);
 }
 
+/**
+ * A row CourseBuilder must not act on for a handover (S5 r2 F-a, r3 B1): handed
+ * back to Rails, or carrying a `handover` key that does not decode. The second
+ * is never expected, so it alerts (value-free) as well as refusing.
+ */
+function refusedForHandover(fields: unknown, subscriptionId: string) {
+  const state = handoverState(fields);
+  if (state === "malformed")
+    reportSubscriptionAlert("handover-record-malformed", { subscriptionId });
+  return state === "released" || state === "malformed";
+}
+
 /** The subscription's Stripe identity, read without a transaction or lock. */
 async function readIdentity(database: Database, subscriptionId: string) {
   const [identity] = await database
     .select({
       stripeSubscriptionId: merchantSubscription.identifier,
       stripeCustomerId: merchantCustomer.identifier,
+      fields: subscription.fields,
     })
     .from(subscription)
     .innerJoin(
@@ -136,12 +153,13 @@ async function readIdentity(database: Database, subscriptionId: string) {
     ? {
         stripeSubscriptionId: identity.stripeSubscriptionId,
         stripeCustomerId: identity.stripeCustomerId ?? null,
+        fields: identity.fields,
       }
     : null;
 }
 
 /** Lock the subscription row and read its Stripe identity. No decoding yet. */
-async function lockRow(transaction: Transaction, subscriptionId: string) {
+export async function lockRow(transaction: Transaction, subscriptionId: string) {
   const [row] = await transaction
     .select()
     .from(subscription)
@@ -167,7 +185,7 @@ async function lockRow(transaction: Transaction, subscriptionId: string) {
 type LockedRow = NonNullable<Awaited<ReturnType<typeof lockRow>>>;
 
 /** Decode the locked row. Data no retry can fix throws SubscriptionDataError. */
-async function decodeLocked(
+export async function decodeLocked(
   transaction: Transaction,
   locked: LockedRow,
   initialSnapshot?: SubscriptionSnapshot,
@@ -220,7 +238,7 @@ async function decodeLocked(
   return { ...base, state };
 }
 
-type StoredSubscription = Awaited<ReturnType<typeof decodeLocked>>;
+export type StoredSubscription = Awaited<ReturnType<typeof decodeLocked>>;
 type CapacityChange = ReturnType<typeof capacityChange>;
 
 /**
@@ -234,7 +252,7 @@ function announceCapacity(subscriptionId: string, change: CapacityChange) {
     reportSubscriptionReceipt("team-over-capacity-cleared", { subscriptionId });
 }
 
-async function persist(
+export async function persist(
   transaction: Transaction,
   stored: StoredSubscription,
   state: SubscriptionState,
@@ -401,9 +419,14 @@ export function createSubscriptionStore(
    */
   async function owned(subscriptionId: string) {
     const identity = await readIdentity(database, subscriptionId);
-    if (!identity) return null;
+    // r3 F3: a handed-back row is refused before the Stripe marker read, so
+    // `owns` (invites) refuses it too; commands re-check under the row lock.
+    if (!identity || refusedForHandover(identity.fields, subscriptionId)) return null;
     try {
-      return (await commandOwnership({ ...identity, now: clock() })) ? identity : null;
+      const { stripeSubscriptionId, stripeCustomerId } = identity;
+      return (await commandOwnership({ stripeSubscriptionId, stripeCustomerId, now: clock() }))
+        ? identity
+        : null;
     } catch (error) {
       // A Stripe outage must not turn /team into a 500: the subscription reads as
       // unavailable, and the failure is an alert. Never act without the marker.
@@ -434,7 +457,9 @@ export function createSubscriptionStore(
           if (
             !locked ||
             locked.merchant?.identifier !== identity.stripeSubscriptionId ||
-            (locked.merchant.customerIdentifier ?? null) !== identity.stripeCustomerId
+            (locked.merchant.customerIdentifier ?? null) !== identity.stripeCustomerId ||
+            // r2 F-a: a team handed back to Rails takes no seat command.
+            refusedForHandover(locked.row.fields, subscriptionId)
           )
             return { status: "not-found" } as const;
           const stored = await decodeLocked(transaction, locked);
@@ -484,6 +509,9 @@ export function createSubscriptionStore(
           const locked = local ? await lockRow(transaction, local.id) : null;
           // Only a missing local row can still appear on retry (checkout writes it).
           if (!local || !locked) return { status: "not-ready" } as const;
+          // r2 F-a: a team handed back to Rails is Rails' again, even if the marker drifted.
+          if (refusedForHandover(locked.row.fields, local.id))
+            return { status: "not-owner", subscriptionId: null } as const;
           // The decision was made for one Stripe customer; the locked row must still
           // belong to it. A row re-keyed to another customer is data, not a race.
           const lockedCustomer = locked.merchant?.customerIdentifier ?? null;

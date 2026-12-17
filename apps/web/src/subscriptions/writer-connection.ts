@@ -18,10 +18,25 @@ function data(source: object, key: PropertyKey): unknown {
  * options and copy only scalar binds, never caller-owned objects or callbacks.
  * mysql2 uses object properties as SQL assignments for some parameter types.
  */
-export function membershipQuery(statement: unknown, direct?: unknown) {
+/** Which exact statements and binds a guarded connection may send. */
+export type StatementPolicy = {
+  readonly statement: (sql: string) => boolean;
+  readonly binds: (sql: string, values: readonly unknown[]) => boolean;
+};
+
+const MEMBERSHIP_WRITER: StatementPolicy = {
+  statement: allowedMembershipStatement,
+  binds: allowedMembershipBinds,
+};
+
+export function membershipQuery(
+  statement: unknown,
+  direct?: unknown,
+  policy: StatementPolicy = MEMBERSHIP_WRITER,
+) {
   if (typeof statement !== "string" && (!statement || typeof statement !== "object")) refuse();
   const sql = typeof statement === "string" ? statement : data(statement, "sql");
-  if (typeof sql !== "string" || !allowedMembershipStatement(sql)) refuse();
+  if (typeof sql !== "string" || !policy.statement(sql)) refuse();
   const embedded = typeof statement === "string" ? undefined : data(statement, "values");
   if (direct !== undefined && embedded !== undefined) refuse();
   const raw = direct ?? embedded ?? [];
@@ -42,7 +57,7 @@ export function membershipQuery(statement: unknown, direct?: unknown) {
       values.push(new Date(Date.prototype.getTime.call(item)));
     else refuse();
   }
-  if (!allowedMembershipBinds(sql, values)) refuse();
+  if (!policy.binds(sql, values)) refuse();
   const options: mysql.QueryOptions = {
     sql,
     rowsAsArray: typeof statement === "object" && data(statement, "rowsAsArray") === true,
@@ -57,6 +72,7 @@ export function membershipQuery(statement: unknown, direct?: unknown) {
  */
 export function membershipConnection<T extends mysql.Pool | mysql.PoolConnection>(
   connection: T,
+  policy: StatementPolicy = MEMBERSHIP_WRITER,
 ): T {
   // A frozen empty target keeps descriptors, own keys, prototypes and
   // mutations away from the driver. Only these bound operations see it.
@@ -70,12 +86,12 @@ export function membershipConnection<T extends mysql.Pool | mysql.PoolConnection
     get(_facade, property) {
       if (property === "constructor") return target.constructor;
       if (property === "getConnection" && "getConnection" in target)
-        return async () => membershipConnection(await target.getConnection());
+        return async () => membershipConnection(await target.getConnection(), policy);
       if (property === "release" && "release" in target) return () => target.release();
       if (property === "query" || property === "execute")
         return (statement: unknown, direct?: unknown) => {
           // Finish or release a transaction even if configuration is lost.
-          const { options, values } = membershipQuery(statement, direct);
+          const { options, values } = membershipQuery(statement, direct, policy);
           if (options.sql !== "rollback") assertMembershipWritesAllowed();
           return property === "query"
             ? target.query(options, values)

@@ -20,6 +20,8 @@ export const SUBSCRIPTION_DATA_ERROR_CODES = [
   "roster-budget-exceeded",
   "stripe-id-mismatch",
   "customer-mismatch",
+  /** A handed-over team whose CourseBuilder rows disagree with the grant map. */
+  "handover-identity-collision",
   /** Native signup parks: a paid guest that needs a person, never a second account. */
   "signup-park-overlap",
   "signup-park-rails",
