@@ -19,7 +19,12 @@ import {
   type AdoptOutcome,
   type ReleaseFacts,
 } from "./team-handover-loop";
-import { buildRunReceipt, loadReceipts, recordReceipt } from "./team-handover-receipts";
+import {
+  buildRunReceipt,
+  loadReceipts,
+  ReceiptExistsError,
+  recordReceipt,
+} from "./team-handover-receipts";
 import {
   EXIT,
   parseRunnerArgs,
@@ -73,6 +78,8 @@ async function world(
     previewSourceFor?: (person: Person) => string;
     /** The store answers `held` with no reasons. */
     previewHeldEmpty?: boolean;
+    /** The organization id the preview names (default `org_<source>`). */
+    organizationFor?: (person: Person) => string;
     /** The store's release answer (default: released once Rails owns the customer). */
     release?: (person: Person) => StoreRelease | null;
     /** The release read-back (default all true). */
@@ -223,7 +230,7 @@ async function world(
         return {
           status: "would-adopt",
           railsSourceId: setup.previewSourceFor?.(person) ?? person.sourceId,
-          organizationId: `org_${person.sourceId}`,
+          organizationId: setup.organizationFor?.(person) ?? `org_${person.sourceId}`,
           grantsWritten: person.holders,
           grantsClosed: person.holders + 1,
           membershipsCleared: person.holders,
@@ -824,4 +831,155 @@ await test("run: a customer with two map rows is not eligible, and nothing moves
   assert.ok(w.printed.some((line) => line.includes("customer=cus_alpha reasons=not-one-map-row")));
   assert.ok(w.alerts.includes('alert=handover-runner-refused {"reasons":"none-eligible"}'));
   assert.deepEqual(w.writes, []);
+});
+
+// ---------------------------------------------------------------------------
+// Chunk 3 r1 items 5–9
+
+await test("args: a batch id follows the code rule, so no uppercase letter or dot", () => {
+  const base = ["--canary", "0", "--out", "/o", "--access-read-side", "cb"];
+  for (const bad of ["S5.canary0", "Batch-1", "b.1", ""])
+    assert.ok("error" in parseRunnerArgs([...base, "--batch", bad], "/o"), bad);
+  for (const good of ["s5-canary0", "b_1", "b:1"])
+    assert.ok(!("error" in parseRunnerArgs([...base, "--batch", good], "/o")), good);
+});
+
+await test("run: refused preconditions alert the desk (item 6)", async () => {
+  const w = await world({ preconditions: "refused" });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.refused);
+  assert.ok(
+    w.alerts.includes('alert=handover-runner-refused {"reasons":"alert-drain-unproven"}'),
+    w.alerts.join("\n"),
+  );
+  assert.deepEqual(w.writes, []);
+});
+
+await test("run: a receipt id it can't hold refuses before anything moves (item 5)", async () => {
+  const w = await world({ people: [{ ...ALPHA, sourceId: "90 01" }] });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.refused, w.printed.join("\n"));
+  assert.ok(
+    w.alerts.includes('alert=handover-runner-refused {"reasons":"rails-source-id-invalid"}'),
+    w.alerts.join("\n"),
+  );
+  assert.deepEqual(w.writes, []);
+  assert.equal(await fileRunStore(w.out, "cus_alpha").load(), null);
+});
+
+await test("run: a receipt that won't build leaves a fallback receipt and a desk case (item 5)", async () => {
+  const w = await world({ people: [ALPHA], organizationFor: () => "org with space" });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved, w.printed.join("\n"));
+  assert.ok(
+    w.alerts.some((line) => line.startsWith("alert=handover-receipt-failed")),
+    w.alerts.join("\n"),
+  );
+  const files = await w.files();
+  const fallback = files.find((f) => f.name.startsWith("receipt-receipt-failed-cus_alpha"));
+  assert.ok(fallback, files.map((f) => f.name).join(","));
+  assert.ok(!files.some((f) => f.name.startsWith("receipt-run-")));
+  const desk = files.find((f) => f.name.startsWith("desk-case-cus_alpha"));
+  assert.ok(desk);
+  const deskCase: unknown = JSON.parse(desk.text);
+  assert.ok(typeof deskCase === "object" && deskCase !== null);
+  assert.deepEqual(Reflect.get(deskCase, "reasons"), ["receipt-build-failed", "adopted"]);
+  // Our own fallback is proven by its record, never reported as a forgery,
+  // and it counts for no gate: the next batch still waits on the desk.
+  assert.equal(await runRunner(w.args({ batchId: "batch-2" }), w.deps), EXIT.refused);
+  assert.ok(!w.alerts.some((line) => line.startsWith("alert=handover-receipt-unproven")));
+  assert.ok(w.alerts.includes('alert=handover-runner-refused {"reasons":"run-receipt-missing"}'));
+  assert.deepEqual(w.writes, ["cus_alpha:1"]);
+  await assertValueFree(w);
+});
+
+await test("receipts: a receipt on file is never overwritten (item 8)", async () => {
+  const w = await world({ people: [ALPHA] });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  const [receipt] = await loadReceipts(w.out);
+  assert.ok(receipt);
+  const before = await w.files();
+  await assert.rejects(
+    recordReceipt(w.out, { ...receipt, writtenAt: receipt.writtenAt + 1 }),
+    ReceiptExistsError,
+  );
+  assert.deepEqual(await w.files(), before, "nothing changed, the log included");
+});
+
+await test("run: a finished batch never runs again, even as a handback (item 8)", async () => {
+  const w = await world({ people: [ALPHA] });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  const before = await w.files();
+  assert.equal(
+    await runRunner(w.args({ ask: { kind: "handback", customerId: "cus_alpha" } }), w.deps),
+    EXIT.refused,
+  );
+  assert.ok(w.alerts.includes('alert=handover-runner-refused {"reasons":"batch-already-run"}'));
+  assert.ok(w.printed.includes("batch done customer=cus_alpha batch=batch-1 outcome=adopted"));
+  assert.deepEqual(w.writes, ["cus_alpha:1"]);
+  assert.deepEqual(await w.files(), before);
+});
+
+await test("receipts: a run with no record says after: null, never a state nobody read (item 9)", () => {
+  const receipt = buildRunReceipt({
+    role: "canary-0",
+    customerId: "cus_alpha",
+    subscriptionId: "sub_B",
+    batchId: "batch-1",
+    writtenAt: T0,
+    accessReadSide: "cb",
+    organizationId: null,
+    railsSourceId: "9001",
+    before: null,
+    after: null,
+    generation: 0,
+    guards: [],
+    holds: [],
+    adoption: null,
+    readBack: null,
+    startedAt: T0,
+    flipAt: null,
+    adoptedAt: null,
+    finishedAt: T0,
+    outcome: { kind: "aborted-before-write", reasons: ["ownership-unreadable"] },
+  });
+  assert.equal(receipt.kind === "run" ? receipt.after : "not-run", null);
+});
+
+await test("run: the same batch resumes its crashed run; another batch still refuses", async () => {
+  const w = await world({ people: [ALPHA] });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  const store = fileRunStore(w.out, "cus_alpha");
+  const done = await store.load();
+  assert.ok(done?.step === "done");
+  // The crash: adoption was under way, no outcome and no receipt.
+  for (const name of await readdir(w.out))
+    if (name.startsWith("receipt-") || name.startsWith("desk-case-"))
+      await unlink(path.join(w.out, name));
+  await store.save({ ...done, step: "adopting", outcome: null });
+
+  assert.equal(await runRunner(w.args({ batchId: "batch-2" }), w.deps), EXIT.refused);
+  assert.ok(w.alerts.includes('alert=handover-runner-refused {"reasons":"run-record-unfinished"}'));
+
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved, w.printed.join("\n"));
+  assert.ok(w.printed.includes("resume customer=cus_alpha batch=batch-1 step=adopting"));
+  const [receipt] = await loadReceipts(w.out);
+  assert.ok(receipt?.kind === "run" && receipt.outcome.kind === "adopted");
+  assert.equal(receipt.batchId, "batch-1");
+  assert.deepEqual(w.writes, ["cus_alpha:1"], "no second marker write");
+});
+
+await test("run: a done batch with no receipt gets the fallback once, then it is the desk's", async () => {
+  const w = await world({ people: [ALPHA] });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  for (const name of await readdir(w.out))
+    if (name.startsWith("receipt-")) await unlink(path.join(w.out, name));
+
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.notMoved, w.printed.join("\n"));
+  assert.ok(w.printed.includes("receipt fallback customer=cus_alpha batch=batch-1"));
+  const files = await w.files();
+  assert.ok(files.some((f) => f.name.startsWith("receipt-receipt-failed-cus_alpha-batch-1")));
+
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.refused);
+  assert.ok(
+    w.alerts.includes('alert=handover-runner-refused {"reasons":"receipt-fallback-on-file"}'),
+  );
+  assert.deepEqual(w.writes, ["cus_alpha:1"]);
 });

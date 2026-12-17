@@ -15,7 +15,7 @@
 // - `desk-cleared`: the desk cleared one customer's stopped run, naming who
 //   and when, so that customer may run again.
 // The canary refusals (`team-handover-canary.ts`) and the runner read them back.
-import { appendFile, mkdir, open, readdir, readFile, rename } from "node:fs/promises";
+import { link, mkdir, open, readdir, readFile, unlink } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import {
@@ -97,7 +97,8 @@ const base = {
   role: z.enum(CANARY_ROLES),
   customerId,
   subscriptionId,
-  batchId: opaqueId,
+  /** One rule with codes (item 5): a batch id rides in reasons, so it must be one. */
+  batchId: code,
   writtenAt: epoch,
 };
 
@@ -110,7 +111,8 @@ const runReceiptSchema = z
     organizationId: opaqueId.nullable(),
     railsSourceId: opaqueId.nullable(),
     before: machineSide.nullable(),
-    after: machineSide,
+    /** Null when the run left no record (item 9): never a state nobody read. */
+    after: machineSide.nullable(),
     /** The marker generation the run left live (the handover flip's, when adopted). */
     generation: z.number().int(),
     guards: codes,
@@ -178,16 +180,36 @@ const deskClearedSchema = z
   })
   .strict();
 
+const receiptFailedSchema = z
+  .object({
+    ...base,
+    kind: z.literal("receipt-failed"),
+    outcome: z.enum([
+      "adopted",
+      "readback-mismatch",
+      "held-before-marker",
+      "aborted-before-write",
+      "write-not-landed",
+      "handed-back",
+      "released",
+      "release-mismatch",
+      "needs-operator",
+    ]),
+  })
+  .strict();
+
 const receiptSchema = z.discriminatedUnion("kind", [
   runReceiptSchema,
   handedBackPlannedSchema,
   renewalConfirmedSchema,
   deskClearedSchema,
+  receiptFailedSchema,
 ]);
 export type RunReceipt = z.infer<typeof runReceiptSchema>;
 export type HandedBackPlannedReceipt = z.infer<typeof handedBackPlannedSchema>;
 export type RenewalConfirmedReceipt = z.infer<typeof renewalConfirmedSchema>;
 export type DeskClearedReceipt = z.infer<typeof deskClearedSchema>;
+export type ReceiptFailedReceipt = z.infer<typeof receiptFailedSchema>;
 export type HandoverReceipt = z.infer<typeof receiptSchema>;
 
 export function parseReceipt(text: string): HandoverReceipt {
@@ -253,7 +275,7 @@ export function buildRunReceipt(input: RunReceiptInput): RunReceipt {
     organizationId: input.organizationId,
     railsSourceId: input.railsSourceId,
     before: input.before && { state: input.before.state, generation: input.before.generation },
-    after: { state: input.after.state, generation: input.after.generation },
+    after: input.after && { state: input.after.state, generation: input.after.generation },
     generation: input.generation,
     guards: [...input.guards],
     holds: [...input.holds],
@@ -305,6 +327,49 @@ export function buildHandedBackPlannedReceipt(
     importedGrantsReopened: input.outcome.facts.importedGrantsReopened,
     memberFlagsRestored: input.outcome.facts.memberFlagsRestored,
   });
+}
+
+/**
+ * What the runner writes when a run's real receipt won't build (item 5): ids and
+ * codes only, so it always builds. It proves nothing to the gates (provenance
+ * ignores it), its batch reads as `run-receipt-missing`, and a desk case opens.
+ */
+export function buildReceiptFailedReceipt(input: {
+  readonly role: CanaryRole;
+  readonly customerId: string;
+  readonly subscriptionId: string;
+  readonly batchId: string;
+  readonly writtenAt: number;
+  readonly outcome: RunOutcome["kind"];
+}): ReceiptFailedReceipt {
+  return receiptFailedSchema.parse({
+    format: HANDOVER_RECEIPT_FORMAT,
+    kind: "receipt-failed",
+    role: input.role,
+    customerId: input.customerId,
+    subscriptionId: input.subscriptionId,
+    batchId: input.batchId,
+    writtenAt: input.writtenAt,
+    outcome: input.outcome,
+  });
+}
+
+/**
+ * The ids a receipt needs, checked before a run moves anything (item 5): a run
+ * whose receipt can't be written must not start. Codes for every bad one.
+ */
+export function receiptInputProblems(input: {
+  readonly customerId: string;
+  readonly subscriptionId: string;
+  readonly batchId: string;
+  readonly railsSourceId: string;
+}): readonly string[] {
+  return [
+    ...(customerId.safeParse(input.customerId).success ? [] : ["customer-id-invalid"]),
+    ...(subscriptionId.safeParse(input.subscriptionId).success ? [] : ["subscription-id-invalid"]),
+    ...(code.safeParse(input.batchId).success ? [] : ["batch-id-invalid"]),
+    ...(opaqueId.safeParse(input.railsSourceId).success ? [] : ["rails-source-id-invalid"]),
+  ];
 }
 
 /** Build a desk-cleared receipt; throws when a field isn't an id, a code or a time. */
@@ -384,6 +449,12 @@ function proves(receipt: HandoverReceipt, records: readonly RecordHistory[]): bo
       );
     case "desk-cleared":
       return finished(receipt.clearedBatchId, null, [receipt.clearedOutcome]);
+    case "receipt-failed":
+      // Our own fallback: proven by the batch it stands for. No gate counts it.
+      return (
+        record.subscriptionId === receipt.subscriptionId &&
+        finished(receipt.batchId, null, [receipt.outcome])
+      );
     default:
       return false;
   }
@@ -413,7 +484,7 @@ const deskCaseSchema = z
     format: z.literal(DESK_CASE_FORMAT),
     customerId,
     subscriptionId,
-    batchId: opaqueId,
+    batchId: code,
     openedAt: epoch,
     outcome: z.enum([
       "readback-mismatch",
@@ -481,12 +552,42 @@ export function deskCaseFor(receipt: RunReceipt): DeskCase | null {
   });
 }
 
+/** A fallback receipt's desk case: the receipt failed, so the desk rebuilds the record. */
+function receiptFailedDeskCase(receipt: ReceiptFailedReceipt): DeskCase {
+  return deskCaseSchema.parse({
+    format: DESK_CASE_FORMAT,
+    customerId: receipt.customerId,
+    subscriptionId: receipt.subscriptionId,
+    batchId: receipt.batchId,
+    openedAt: receipt.writtenAt,
+    outcome: "needs-operator",
+    reasons: ["receipt-build-failed", receipt.outcome],
+    replay: null,
+  });
+}
+
 // ---------------------------------------------------------------------------
 // The folder
 
 const fileSafe = (value: string) => value.replaceAll(/[^A-Za-z0-9_.-]/g, "_");
 
-async function writeDurably(file: string, text: string) {
+/** A receipt for this kind, customer and batch is on file already: never overwritten (item 8). */
+export class ReceiptExistsError extends Error {}
+
+async function syncFolder(dir: string) {
+  const folder = await open(dir, "r");
+  try {
+    await folder.sync();
+  } finally {
+    await folder.close();
+  }
+}
+
+/**
+ * Write a new file durably: temp, fsync, then a hard link that fails when the
+ * name exists. False when it does; an existing file is never replaced.
+ */
+async function writeNew(file: string, text: string): Promise<boolean> {
   const temp = `${file}.tmp`;
   const handle = await open(temp, "w", 0o600);
   try {
@@ -495,23 +596,53 @@ async function writeDurably(file: string, text: string) {
   } finally {
     await handle.close();
   }
-  await rename(temp, file);
+  try {
+    await link(temp, file);
+    return true;
+  } catch (error) {
+    if (error instanceof Error && Reflect.get(error, "code") === "EEXIST") return false;
+    throw error;
+  } finally {
+    await unlink(temp);
+  }
 }
 
-/** Write a receipt (and its desk case, if any) to `--out` and append the run log. */
+/** Append one line and fsync it (item 7). */
+async function appendDurably(file: string, text: string) {
+  const handle = await open(file, "a", 0o600);
+  try {
+    await handle.appendFile(text);
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Write a receipt (and its desk case, if any) to the root and append the run
+ * log, each fsynced, then the folder (item 7). An existing receipt for the same
+ * kind, customer and batch is never overwritten: ReceiptExistsError (item 8).
+ */
 export async function recordReceipt(out: string, receipt: HandoverReceipt) {
   await mkdir(out, { recursive: true, mode: 0o700 });
   const batch = receipt.kind === "desk-cleared" ? receipt.clearedBatchId : receipt.batchId;
   const name = `receipt-${receipt.kind}-${fileSafe(receipt.customerId)}-${fileSafe(batch)}`;
   const text = JSON.stringify(receipt);
-  await writeDurably(path.join(out, `${name}.json`), `${text}\n`);
-  const deskCase = receipt.kind === "run" ? deskCaseFor(receipt) : null;
+  if (!(await writeNew(path.join(out, `${name}.json`), `${text}\n`)))
+    throw new ReceiptExistsError(`A ${receipt.kind} receipt for this batch is on file`);
+  const deskCase =
+    receipt.kind === "run"
+      ? deskCaseFor(receipt)
+      : receipt.kind === "receipt-failed"
+        ? receiptFailedDeskCase(receipt)
+        : null;
   if (deskCase)
-    await writeDurably(
+    await writeNew(
       path.join(out, `desk-case-${fileSafe(receipt.customerId)}-${fileSafe(batch)}.json`),
       `${JSON.stringify(deskCase)}\n`,
     );
-  await appendFile(path.join(out, RUN_LOG), `${text}\n`, { mode: 0o600 });
+  await appendDurably(path.join(out, RUN_LOG), `${text}\n`);
+  await syncFolder(out);
   return deskCase;
 }
 
