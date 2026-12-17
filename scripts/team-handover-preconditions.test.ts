@@ -277,3 +277,44 @@ await test("S5 runner: a throwing planner refuses, the other checks still run, a
     alerts.mock.restore();
   }
 });
+
+await test("S5 runner: with a finite clock, a throwing planner still leaves the receipt and drain checks to refuse on their own (Piston r2)", async () => {
+  const files: Record<string, string> = {
+    "/receipt.json": receipt({ target: { ...productionTarget, database: "egghead_staging" } }),
+    "/drain.json": JSON.stringify({ ...JSON.parse(drainProof), desk: "   " }),
+  };
+  const read = async (path: string) => {
+    const text = files[path];
+    if (text === undefined) throw new Error("ENOENT");
+    return text;
+  };
+  const alerts = mock.method(console, "error", () => {});
+  try {
+    const refused = await checkRunnerPreconditions({
+      accessDeltaReceipt: "/receipt.json",
+      alertDrainProven: "/drain.json",
+      now: NOW,
+      target: TARGET,
+      read,
+      plan: () => {
+        throw new Error("planner exploded");
+      },
+    });
+    assert.deepEqual(refused, {
+      ok: false,
+      refusals: [
+        "r5-self-test-error",
+        "access-delta-receipt-target-mismatch",
+        "alert-drain-unproven",
+      ],
+    });
+    const lines = alerts.mock.calls.map((call) => String(call.arguments[0]));
+    assert.equal(lines.length, 1);
+    assert.match(
+      lines[0] ?? "",
+      /r5-self-test-error,access-delta-receipt-target-mismatch,alert-drain-unproven/,
+    );
+  } finally {
+    alerts.mock.restore();
+  }
+});
