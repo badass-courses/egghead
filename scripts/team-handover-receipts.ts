@@ -18,7 +18,12 @@
 import { appendFile, mkdir, open, readdir, readFile, rename } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import { DESK_STOP_KINDS, releaseMismatches, type RunOutcome } from "./team-handover-loop";
+import {
+  DESK_STOP_KINDS,
+  releaseMismatches,
+  type RunOutcome,
+  type RunRecord,
+} from "./team-handover-loop";
 
 export const HANDOVER_RECEIPT_FORMAT = "egghead-handover-receipt/v1";
 export const DESK_CASE_FORMAT = "egghead-handover-desk-case/v1";
@@ -329,6 +334,70 @@ export function clearedByDesk(
       receipt.customerId === customer &&
       receipt.clearedBatchId === batchId,
   );
+}
+
+// ---------------------------------------------------------------------------
+// Provenance
+
+/** What provenance needs from a customer's run record. */
+export type RecordHistory = Pick<RunRecord, "customerId" | "subscriptionId" | "history">;
+
+/**
+ * Does a receipt match a finished batch on its customer's run record (chunk 3 r1
+ * item 3)? Same customer and subscription, and a history entry with its batch,
+ * generation and outcome. An adopted run counts only with a read-back that
+ * passed every check. A receipt with no such entry (forged, copied, or from
+ * another root) proves nothing.
+ */
+function proves(receipt: HandoverReceipt, records: readonly RecordHistory[]): boolean {
+  const record = records.find((entry) => entry.customerId === receipt.customerId);
+  if (!record) return false;
+  const finished = (batchId: string, generation: number | null, outcomes: readonly string[]) =>
+    record.history.some(
+      (entry) =>
+        entry.batchId === batchId &&
+        (generation === null || entry.generation === generation) &&
+        outcomes.includes(entry.outcome),
+    );
+  switch (receipt.kind) {
+    case "run":
+      return (
+        record.subscriptionId === receipt.subscriptionId &&
+        finished(receipt.batchId, receipt.generation, [receipt.outcome.kind]) &&
+        (receipt.outcome.kind !== "adopted" ||
+          (receipt.readBack !== null &&
+            receipt.readBack.ok &&
+            receipt.readBack.mismatches.length === 0))
+      );
+    case "handed-back-planned": {
+      const proven =
+        receipt.rowReleased && receipt.importedGrantsReopened && receipt.memberFlagsRestored;
+      return (
+        record.subscriptionId === receipt.subscriptionId &&
+        finished(receipt.batchId, receipt.generation, [proven ? "released" : "release-mismatch"])
+      );
+    }
+    case "renewal-confirmed":
+      return (
+        record.subscriptionId === receipt.subscriptionId &&
+        finished(receipt.adoptingBatchId, receipt.generation, ["adopted"])
+      );
+    case "desk-cleared":
+      return finished(receipt.clearedBatchId, null, [receipt.clearedOutcome]);
+    default:
+      return false;
+  }
+}
+
+/** Split receipts into those a run record proves and the rest, which no gate counts. */
+export function provenance(
+  receipts: readonly HandoverReceipt[],
+  records: readonly RecordHistory[],
+): { readonly proven: readonly HandoverReceipt[]; readonly unproven: readonly HandoverReceipt[] } {
+  return {
+    proven: receipts.filter((receipt) => proves(receipt, records)),
+    unproven: receipts.filter((receipt) => !proves(receipt, records)),
+  };
 }
 
 // ---------------------------------------------------------------------------

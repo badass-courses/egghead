@@ -41,6 +41,7 @@ import {
 
 const T0 = 1_800_000_000;
 const CUSTOMER = "cus_loop_test";
+const SUBSCRIPTION = "sub_loop_test";
 const DAY = 24 * 60 * 60;
 const policy: OwnershipPolicy = suggestedOwnershipPolicy({
   cbAccessRule: lenientStatusRule,
@@ -342,9 +343,21 @@ function scenario(
       metadata = next;
     },
     run: (batchId = "batch-1", deskCleared = false) =>
-      runHandover(ports, { customerId: CUSTOMER, batchId, policy, deskCleared }),
+      runHandover(ports, {
+        customerId: CUSTOMER,
+        subscriptionId: SUBSCRIPTION,
+        batchId,
+        policy,
+        deskCleared,
+      }),
     handBack: (batchId = "batch-2", deskCleared = false) =>
-      runPlannedHandback(ports, { customerId: CUSTOMER, batchId, policy, deskCleared }),
+      runPlannedHandback(ports, {
+        customerId: CUSTOMER,
+        subscriptionId: SUBSCRIPTION,
+        batchId,
+        policy,
+        deskCleared,
+      }),
     releases: () => releases,
   };
 }
@@ -668,7 +681,12 @@ await test("S5 loop: a handback whose marker can't be read is retried to its dea
       return writeMarker(effect);
     },
   };
-  const outcome = await runHandover(ports, { customerId: CUSTOMER, batchId: "batch-1", policy });
+  const outcome = await runHandover(ports, {
+    customerId: CUSTOMER,
+    subscriptionId: SUBSCRIPTION,
+    batchId: "batch-1",
+    policy,
+  });
   assert.equal(kind(outcome), "needs-operator:handback-not-landed");
   assert.ok(
     s.alerts.filter((line) => line.startsWith("handover-marker-unreadable")).length > 1,
@@ -863,7 +881,12 @@ await test("S5 loop r2 A: a fence retry never goes over a lower-generation marke
       return response;
     },
   };
-  const outcome = await runHandover(ports, { customerId: CUSTOMER, batchId: "batch-1", policy });
+  const outcome = await runHandover(ports, {
+    customerId: CUSTOMER,
+    subscriptionId: SUBSCRIPTION,
+    batchId: "batch-1",
+    policy,
+  });
   assert.equal(kind(outcome), "needs-operator:ownership-conflict");
   assert.equal(s.writes.length, 1, "the fence was not retried over it");
   assert.equal(s.marker().generation, 1);
@@ -1010,7 +1033,12 @@ await test("S5 loop r2 F: the grace read sleeps again after an early wake, and s
       return sleepUntil(at);
     },
   };
-  const outcome = await runHandover(ports, { customerId: CUSTOMER, batchId: "batch-1", policy });
+  const outcome = await runHandover(ports, {
+    customerId: CUSTOMER,
+    subscriptionId: SUBSCRIPTION,
+    batchId: "batch-1",
+    policy,
+  });
   assert.equal(kind(outcome), "needs-operator:grace-read-early");
 });
 
@@ -1039,7 +1067,13 @@ function unreadableHandback(setup: { frozen?: boolean; failures?: number } = {})
   };
   return {
     s,
-    run: () => runHandover(ports, { customerId: CUSTOMER, batchId: "batch-1", policy }),
+    run: () =>
+      runHandover(ports, {
+        customerId: CUSTOMER,
+        subscriptionId: SUBSCRIPTION,
+        batchId: "batch-1",
+        policy,
+      }),
   };
 }
 
@@ -1276,7 +1310,12 @@ await test("S5 loop r3 B2: the live read comes after the sending save, right bef
   const s = scenario();
   const { trace, ports } = traced(s);
   assert.deepEqual(
-    await runHandover(ports, { customerId: CUSTOMER, batchId: "batch-1", policy }),
+    await runHandover(ports, {
+      customerId: CUSTOMER,
+      subscriptionId: SUBSCRIPTION,
+      batchId: "batch-1",
+      policy,
+    }),
     ADOPTED,
   );
   const write = trace.indexOf("write:1");
@@ -1300,6 +1339,7 @@ await test("S5 loop r3 B2: the live read comes after the sending save, right bef
   };
   const outcome = await runHandover(crossing, {
     customerId: CUSTOMER,
+    subscriptionId: SUBSCRIPTION,
     batchId: "batch-1",
     policy,
   });
@@ -1317,7 +1357,12 @@ await test("S5 loop r3 B3: a crash after a saved drop takes its owed live read f
   assert.equal(s.memory.at(-1)?.pendingLiveRead, true, "the drop and the owed read are one save");
   const reads = s.readTimes.length;
   const { trace, ports } = traced(s);
-  const outcome = await runHandover(ports, { customerId: CUSTOMER, batchId: "batch-1", policy });
+  const outcome = await runHandover(ports, {
+    customerId: CUSTOMER,
+    subscriptionId: SUBSCRIPTION,
+    batchId: "batch-1",
+    policy,
+  });
   assert.equal(outcome.kind, "aborted-before-write");
   assert.equal(trace[0], "read", "the owed read before anything else");
   assert.ok(s.readTimes.length > reads);
@@ -1357,7 +1402,12 @@ async function resumedHandback(setup: Parameters<typeof scenario>[0] = {}) {
     pending: saved.ownership.pending,
     resume: (recentReads: number) => {
       recent = recentReads;
-      return runHandover(ports, { customerId: CUSTOMER, batchId: "batch-1", policy });
+      return runHandover(ports, {
+        customerId: CUSTOMER,
+        subscriptionId: SUBSCRIPTION,
+        batchId: "batch-1",
+        policy,
+      });
     },
   };
 }
@@ -1426,7 +1476,12 @@ await test("S5 loop r3 B5: a timeless read in the store's ownership callback is 
       }
     },
   };
-  const outcome = await runHandover(ports, { customerId: CUSTOMER, batchId: "batch-1", policy });
+  const outcome = await runHandover(ports, {
+    customerId: CUSTOMER,
+    subscriptionId: SUBSCRIPTION,
+    batchId: "batch-1",
+    policy,
+  });
   assert.equal(kind(outcome), "needs-operator:ownership-unreadable");
   assert.ok(s.alerts.includes('handover-marker-unreadable {"customerId":"cus_loop_test"}'));
   assert.equal(handbackWrites(s).length, 0, "never handed back on an unreadable read");
@@ -1452,6 +1507,7 @@ await test("S5 loop r3 B5: a timeless read in the store's ownership callback is 
   };
   const released = await runPlannedHandback(releasePorts, {
     customerId: CUSTOMER,
+    subscriptionId: SUBSCRIPTION,
     batchId: "batch-2",
     policy,
   });
@@ -1521,4 +1577,22 @@ await test("S5 loop r3: a fence resumed at exactly notAfter is dropped, never se
   });
   assert.deepEqual(s.writes, [], "nothing sent at notAfter");
   assert.equal((await store.load())?.ownership.fence, null);
+});
+
+await test("S5 loop chunk 3 r1: a record is one subscription's, and keeps every finished batch", async () => {
+  const s = scenario();
+  assert.deepEqual(await s.run(), ADOPTED);
+  const other = await runPlannedHandback(s.ports, {
+    customerId: CUSTOMER,
+    subscriptionId: "sub_other_team",
+    batchId: "batch-2",
+    policy,
+  });
+  assert.equal(kind(other), "needs-operator:subscription-mismatch");
+  assert.equal(s.writes.length, 1, "nothing flipped for another subscription");
+  assert.equal((await s.handBack()).kind, "released");
+  assert.deepEqual(s.memory.at(-1)?.history, [
+    { batchId: "batch-1", generation: 1, outcome: "adopted" },
+    { batchId: "batch-2", generation: 2, outcome: "released" },
+  ]);
 });

@@ -66,6 +66,7 @@ import {
   buildRunReceipt,
   clearedByDesk,
   loadReceipts,
+  provenance,
   recordReceipt,
   type CanaryRole,
   type HandoverReceipt,
@@ -507,6 +508,7 @@ async function moveLocked(deps: RunnerDeps, args: RunnerArgs, ask: CanaryAsk, pi
   const seen = nothingSeen();
   const outcome: RunOutcome = await runHandover(portsFor(deps, candidate, runStore, seen), {
     customerId: candidate.customerId,
+    subscriptionId: candidate.stripeSubscriptionId,
     batchId: args.batchId,
     policy,
     // Canary 0's second handover reruns a customer: a desk stop needs the desk's clear.
@@ -563,7 +565,7 @@ async function plannedHandback(
   ask: HandbackAsk,
   policy: OwnershipPolicy,
 ) {
-  const receipts = await loadReceipts(args.out);
+  const { receipts } = await provenReceipts(deps, args);
   const adopted = receipts.findLast(
     (receipt): receipt is RunReceipt =>
       receipt.kind === "run" &&
@@ -598,6 +600,7 @@ async function plannedLocked(
   const startedAt = deps.now();
   const outcome = await runPlannedHandback(portsFor(deps, candidate, runStore, nothingSeen()), {
     customerId: candidate.customerId,
+    subscriptionId: candidate.stripeSubscriptionId,
     batchId: args.batchId,
     policy: input.policy,
     deskCleared:
@@ -723,6 +726,19 @@ function unsettledRuns(
   ];
 }
 
+/**
+ * The receipts the gates may count: those a run record proves (item 3). The rest
+ * are printed and alerted, never counted.
+ */
+async function provenReceipts(deps: RunnerDeps, args: RunnerArgs) {
+  const records = await deps.runRecords();
+  const { proven, unproven } = provenance(await loadReceipts(args.out), records);
+  for (const receipt of unproven)
+    deps.print(`unproven receipt kind=${receipt.kind} customer=${receipt.customerId}`);
+  if (unproven.length > 0) deps.alert("handover-receipt-unproven", { count: unproven.length });
+  return { receipts: proven, records };
+}
+
 export async function runRunner(args: RunnerArgs, deps: RunnerDeps): Promise<number> {
   // `--list` writes nothing, so it takes no lock.
   if (args.listOnly) return runLocked(args, deps);
@@ -762,8 +778,8 @@ async function runLocked(args: RunnerArgs, deps: RunnerDeps): Promise<number> {
       return refuse(deps, ["over-capacity-sweep-failed"]);
     }
   }
-  const receipts = await loadReceipts(args.out);
-  const unsettled = unsettledRuns(deps, await deps.runRecords(), receipts);
+  const { receipts, records } = await provenReceipts(deps, args);
+  const unsettled = unsettledRuns(deps, records, receipts);
   if (unsettled.length > 0) return args.listOnly ? EXIT.notMoved : refuse(deps, unsettled);
   const { candidates, unreadable: unreadableCount } = await deps.candidates();
   const judged = await judgeAll(deps, policy, candidates);

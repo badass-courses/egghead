@@ -161,6 +161,7 @@ function canary0(receipts: readonly HandoverReceipt[]): Canary0 {
     (receipt): receipt is HandedBackPlannedReceipt =>
       receipt.customerId === customerId &&
       provenHandback(receipt) &&
+      receipt.subscriptionId === first.subscriptionId &&
       receipt.writtenAt >= first.finishedAt &&
       receipt.generation > first.generation,
   );
@@ -168,6 +169,7 @@ function canary0(receipts: readonly HandoverReceipt[]): Canary0 {
   const second = adoptedRuns(receipts, "canary-0").find(
     (receipt) =>
       receipt.customerId === customerId &&
+      receipt.subscriptionId === first.subscriptionId &&
       receipt.writtenAt >= handback.writtenAt &&
       receipt.generation > handback.generation,
   );

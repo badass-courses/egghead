@@ -1754,9 +1754,20 @@ function loopOnStore(team: Team, holdersByRead: (read: number) => number) {
     alerts,
     previews,
     marker: () => readOwnerMarker(metadata),
-    run: () => runHandover(ports, { customerId: team.customerId, batchId: "batch-1", policy }),
+    run: () =>
+      runHandover(ports, {
+        customerId: team.customerId,
+        subscriptionId: team.stripeSubscriptionId,
+        batchId: "batch-1",
+        policy,
+      }),
     handBack: () =>
-      runPlannedHandback(ports, { customerId: team.customerId, batchId: "batch-2", policy }),
+      runPlannedHandback(ports, {
+        customerId: team.customerId,
+        subscriptionId: team.stripeSubscriptionId,
+        batchId: "batch-2",
+        policy,
+      }),
   };
 }
 

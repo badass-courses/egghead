@@ -19,7 +19,7 @@ import {
   type AdoptOutcome,
   type ReleaseFacts,
 } from "./team-handover-loop";
-import { loadReceipts } from "./team-handover-receipts";
+import { buildRunReceipt, loadReceipts, recordReceipt } from "./team-handover-receipts";
 import {
   EXIT,
   parseRunnerArgs,
@@ -763,4 +763,56 @@ await test("run: the gate refuses while a run is unfinished or a finished run ha
   assert.ok(w.alerts.includes('alert=handover-runner-refused {"reasons":"run-record-unfinished"}'));
   assert.ok(w.printed.includes("unfinished customer=cus_alpha batch=batch-1 step=adopting"));
   assert.equal(w.writes.length, writes);
+});
+
+await test("run: a forged receipt with no run record is never counted, and is alerted", async () => {
+  const w = await world();
+  // An adopted canary 0 receipt this root's records never produced.
+  await recordReceipt(
+    w.out,
+    buildRunReceipt({
+      role: "canary-0",
+      customerId: "cus_alpha",
+      subscriptionId: "sub_B",
+      batchId: "forged",
+      writtenAt: T0,
+      accessReadSide: "cb",
+      organizationId: "org_1",
+      railsSourceId: "9001",
+      before: { state: "rails_owned", generation: 0 },
+      after: { state: "cb_owned", generation: 1 },
+      generation: 1,
+      guards: [],
+      holds: [],
+      adoption: { grantsWritten: 1, grantsClosed: 1, membershipsCleared: 0 },
+      readBack: { ok: true, mismatches: [] },
+      startedAt: T0 - 60,
+      flipAt: T0 - 30,
+      adoptedAt: T0 - 10,
+      finishedAt: T0,
+      outcome: { kind: "adopted", subscriptionId: "handover_sub_x" },
+    }),
+  );
+  // It doesn't make canary 0 look adopted: canary 0 runs as if it were never there.
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  assert.ok(w.alerts.includes('alert=handover-receipt-unproven {"count":1}'));
+  assert.ok(w.printed.includes("unproven receipt kind=run customer=cus_alpha"));
+  // Nor a planned handback.
+  const elsewhere = await world({ people: [ALPHA] });
+  await recordReceipt(
+    elsewhere.out,
+    (await loadReceipts(w.out)).find((r) => r.kind === "run" && r.batchId === "forged") ??
+      assert.fail("no forged receipt"),
+  );
+  assert.equal(
+    await runRunner(
+      elsewhere.args({ ask: { kind: "handback", customerId: "cus_alpha" }, batchId: "b-2" }),
+      elsewhere.deps,
+    ),
+    EXIT.refused,
+  );
+  assert.ok(
+    elsewhere.alerts.includes('alert=handover-runner-refused {"reasons":"not-adopted-by-runner"}'),
+  );
+  assert.deepEqual(elsewhere.writes, []);
 });

@@ -228,11 +228,23 @@ export type RunOutcome =
 /** A run moves a customer to CourseBuilder, or hands an adopted one back on purpose. */
 export type RunPurpose = "handover" | "planned-handback";
 
+/**
+ * One finished batch on this customer's record. Receipts count only when they
+ * match an entry (chunk 3 r1 item 3), so the record keeps every batch's.
+ */
+export type RunHistoryEntry = {
+  readonly batchId: string;
+  readonly generation: number;
+  readonly outcome: RunOutcome["kind"];
+};
+
 export type RunRecord = {
   readonly format: typeof RUN_RECORD_FORMAT;
   readonly customerId: string;
   /** The run this step and outcome belong to. A new batch starts a new run on the same record. */
   readonly batchId: string;
+  /** The team's Stripe subscription: one per customer, since the marker is customer-wide. */
+  readonly subscriptionId: string;
   readonly purpose: RunPurpose;
   readonly step: RunStep;
   readonly ownership: OwnershipRecord;
@@ -254,6 +266,8 @@ export type RunRecord = {
   readonly holds: readonly string[];
   readonly handbackTries: number;
   readonly outcome: RunOutcome | null;
+  /** Every finished batch, oldest first, carried across batches. */
+  readonly history: readonly RunHistoryEntry[];
 };
 
 const timelineSchema = z.array(
@@ -374,6 +388,7 @@ const runRecordSchema: z.ZodType<RunRecord> = z
     format: z.literal(RUN_RECORD_FORMAT),
     customerId: z.string().regex(/^cus_[A-Za-z0-9_]+$/),
     batchId: z.string().min(1),
+    subscriptionId: z.string().regex(/^sub_[A-Za-z0-9_]+$/),
     purpose: z.enum(["handover", "planned-handback"]),
     step: z.enum([
       "started",
@@ -397,6 +412,25 @@ const runRecordSchema: z.ZodType<RunRecord> = z
     holds: reasons,
     handbackTries: z.number().int().nonnegative(),
     outcome: outcomeSchema.nullable(),
+    history: z.array(
+      z
+        .object({
+          batchId: z.string().min(1),
+          generation: z.number().int().nonnegative(),
+          outcome: z.enum([
+            "adopted",
+            "readback-mismatch",
+            "held-before-marker",
+            "aborted-before-write",
+            "write-not-landed",
+            "handed-back",
+            "released",
+            "release-mismatch",
+            "needs-operator",
+          ]),
+        })
+        .strict(),
+    ),
   })
   .strict()
   .refine((run) => run.ownership.customerId === run.customerId, {
@@ -654,7 +688,12 @@ async function apply<A>(
 }
 
 async function finish<A>(ctx: Ctx<A>, run: RunRecord, outcome: RunOutcome): Promise<Step> {
-  await ctx.ports.save({ ...run, step: "done", outcome });
+  const entry: RunHistoryEntry = {
+    batchId: run.batchId,
+    generation: run.ownership.generation,
+    outcome: outcome.kind,
+  };
+  await ctx.ports.save({ ...run, step: "done", outcome, history: [...run.history, entry] });
   return { kind: "stop", outcome };
 }
 
@@ -1445,6 +1484,8 @@ async function startOn<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
 
 type RunInput = {
   readonly customerId: string;
+  /** The customer's one team subscription in Stripe. */
+  readonly subscriptionId: string;
   readonly batchId: string;
   readonly policy: OwnershipPolicy;
   /** The desk cleared this customer's last stop (a `desk-cleared` receipt names its batch). */
@@ -1483,6 +1524,7 @@ async function runCustomer<A>(
     format: RUN_RECORD_FORMAT,
     customerId,
     batchId: input.batchId,
+    subscriptionId: input.subscriptionId,
     purpose,
     step: purpose === "handover" ? "started" : "handing-back",
     flipAt: null,
@@ -1495,6 +1537,7 @@ async function runCustomer<A>(
     holds: [],
     handbackTries: 0,
     outcome: null,
+    history: [],
   };
   const stop = (reason: string, codes: readonly string[] = []): RunOutcome => {
     ports.alert("handover-runner-stopped", { customerId, reason });
@@ -1504,6 +1547,8 @@ async function runCustomer<A>(
   if (saved !== null) {
     if (saved.customerId !== customerId || saved.ownership.customerId !== customerId)
       throw new Error("The run record is another customer's");
+    // The marker is customer-wide: a second team subscription would flip with no row.
+    if (saved.subscriptionId !== input.subscriptionId) return stop("subscription-mismatch");
     if (saved.batchId === input.batchId) {
       // A batch id names one run: never resume a handover as a handback, or back.
       if (saved.purpose !== purpose) return stop("batch-purpose-mismatch", [saved.purpose]);
@@ -1529,7 +1574,7 @@ async function runCustomer<A>(
       };
     }
     // The machine record carries on, so generations and keys are never reused.
-    const run: RunRecord = { ...fresh, ownership: saved.ownership };
+    const run: RunRecord = { ...fresh, ownership: saved.ownership, history: saved.history };
     const next = purpose === "handover" ? await startOn(ctx, run) : await startPlanned(ctx, run);
     return next.kind === "stop" ? next.outcome : stopped(ctx, next.run);
   }

@@ -20,8 +20,10 @@ import {
   deskCaseFor,
   HANDOVER_RECEIPT_FORMAT,
   loadReceipts,
+  provenance,
   recordReceipt,
   RUN_LOG,
+  type RecordHistory,
   type HandedBackPlannedReceipt,
   type HandoverReceipt,
   type RenewalConfirmedReceipt,
@@ -441,4 +443,77 @@ await test("the --out folder: receipts, desk cases and the run log round-trip, v
   assert.equal(log.trim().split("\n").length, 4);
   await writeFile(path.join(out, "receipt-run-broken.json"), "{");
   await assert.rejects(loadReceipts(out));
+});
+
+// ---------------------------------------------------------------------------
+// Provenance (chunk 3 r1 item 3)
+
+/** Canary 0's record after its whole chain, and canary 1's after adoption and renewal. */
+const chainRecords = (): RecordHistory[] => [
+  {
+    customerId: "cus_a",
+    subscriptionId: "sub_a",
+    history: [
+      { batchId: "batch-1", generation: 1, outcome: "adopted" },
+      { batchId: "handback-1", generation: 2, outcome: "released" },
+      { batchId: "batch-2", generation: 3, outcome: "adopted" },
+    ],
+  },
+  {
+    customerId: "cus_b",
+    subscriptionId: "sub_b",
+    history: [{ batchId: "batch-c1", generation: 1, outcome: "adopted" }],
+  },
+];
+
+await test("provenance: a receipt counts only when its customer's record finished that batch, as it says", () => {
+  const all = [...canary0Proven(), canary1Adopted(), renewal()];
+  assert.deepEqual(provenance(all, chainRecords()).unproven, []);
+  for (const forged of [
+    // No record at all, or another root's.
+    run({ customerId: "cus_z", subscriptionId: "sub_z" }),
+    // A batch the record never ran, or another generation, outcome or subscription.
+    run({ batchId: "forged" }),
+    run({ generation: 2 }),
+    run({ subscriptionId: "sub_other" }),
+    run({
+      outcome: { kind: "aborted-before-write", reasons: ["seats_over_capacity"] },
+      readBack: null,
+      adoption: null,
+      adoptedAt: null,
+    }),
+    // An adopted run with no read-back, or a failed one.
+    run({ readBack: null }),
+    run({ readBack: { ok: false, mismatches: ["grants-not-roster"] } }),
+    // A planned handback whose facts don't match the record's outcome.
+    handback({ memberFlagsRestored: false }),
+    handback({ generation: 5 }),
+    renewal({ adoptingBatchId: "batch-forged" }),
+  ]) {
+    const split = provenance([forged], chainRecords());
+    assert.deepEqual(split.proven, [], JSON.stringify(forged));
+  }
+  // A forged adoption can't stand in for canary 0's first run.
+  const forgedOnly = provenance([run({ batchId: "forged" })], chainRecords()).proven;
+  assert.deepEqual(canaryGate(ZERO, forgedOnly), { ok: true, pinned: null });
+});
+
+await test("gate: canary 0's chain is one subscription; a handback of another does not prove it", () => {
+  const other = [run(), handback({ subscriptionId: "sub_other" })];
+  assert.deepEqual(canaryGate(ZERO, other), { ok: false, refusal: "canary-0-handback-missing" });
+  const second = [
+    run(),
+    handback(),
+    run({
+      batchId: "batch-2",
+      subscriptionId: "sub_other",
+      writtenAt: NOW + 2 * DAY,
+      finishedAt: NOW + 2 * DAY,
+      generation: 3,
+    }),
+  ];
+  assert.deepEqual(canaryGate(ONE, second), {
+    ok: false,
+    refusal: "canary-0-second-handover-missing",
+  });
 });
