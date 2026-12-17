@@ -1576,4 +1576,148 @@ await test("S5 runner: the read-back passes an adoption, /team included, and nam
   assert.deepEqual(await readBack(never), ["row-missing"]);
 });
 
+// ---------------------------------------------------------------------------
+// The S5 loop on the real handover store (s5-runner-scoping.svx §2 step 6)
+
+const { runHandover } = await import("./team-handover-loop");
+const { suggestedOwnershipPolicy } =
+  await import("../apps/web/src/subscriptions/ownership/machine");
+const { lenientStatusRule } = await import("../apps/web/src/subscriptions/ownership/access-rule");
+const { readOwnerMarker } = await import("../apps/web/src/subscriptions/ownership/marker");
+const { valueShapes } = await import("./team-handover-value-free");
+type LoopPorts = import("./team-handover-loop").RunnerPorts<{ readonly holders: number }>;
+type LoopRun = import("./team-handover-loop").RunRecord;
+type LoopWrite = import("./team-handover-loop").WriteEffect;
+
+/**
+ * One customer through the loop: a fake Stripe (metadata, Stripe's clock, events)
+ * and Rails holders by facts read, against the real handover store.
+ */
+function loopOnStore(team: Team, holdersByRead: (read: number) => number) {
+  let clock = Math.floor(NOW / 1000);
+  let metadata: Record<string, string> = {};
+  const events = [clock - 24 * 3600];
+  const writes: LoopWrite[] = [];
+  const alerts: string[] = [];
+  const previews: string[] = [];
+  let saved: LoopRun | null = null;
+  let reads = 0;
+  const ports: LoopPorts = {
+    now: () => clock,
+    sleepUntil: async (at) => {
+      if (at > clock) clock = at;
+    },
+    gather: async () => {
+      const holders = holdersByRead(reads++);
+      return {
+        ok: true,
+        transition: {
+          billingInFlight: {
+            openInvoices: 0,
+            pendingInvoiceItems: 0,
+            activeSubscriptionSchedules: 0,
+            openDisputes: 0,
+            refundsInFlight: 0,
+            complete: true,
+          },
+          liveMarker: readOwnerMarker(metadata),
+          subscriptions: [
+            {
+              subscriptionId: team.stripeSubscriptionId,
+              status: "active",
+              paidThroughAt: PERIOD_END,
+              seats: { quantity: 3, holders },
+              railsEnabled: true,
+              team: { seatsProjectedToCb: true, pendingSeatChange: false },
+            },
+          ],
+          lastStripeEventAt: Math.max(...events),
+          acceptAccessChange: false,
+        },
+        adoption: { holders },
+      };
+    },
+    readLive: async () => ({ marker: readOwnerMarker(metadata), landedAt: clock }),
+    writeMarker: async (effect) => {
+      writes.push(effect);
+      metadata = { ...metadata, ...effect.metadata };
+      events.push(clock);
+      return { status: "ok", marker: readOwnerMarker(metadata), landedAt: clock };
+    },
+    preview: async ({ holders }) => {
+      const result = await handover.previewHandover({
+        stripeSubscriptionId: team.stripeSubscriptionId,
+        productId: PRODUCT,
+        railsHolders: holders,
+        billingInFlight: false,
+        scheduleActive: false,
+        stripeCustomerId: team.customerId,
+        snapshot: snapshot(team),
+      });
+      previews.push(result.status);
+      if (result.status === "held") return { status: "held", holds: result.holds };
+      if (result.status === "would-adopt") return { status: "would-adopt" };
+      return { status: result.status };
+    },
+    adopt: ({ holders }, readOwnership) =>
+      handover.adoptHandedOver({
+        stripeSubscriptionId: team.stripeSubscriptionId,
+        productId: PRODUCT,
+        railsHolders: holders,
+        billingInFlight: false,
+        scheduleActive: false,
+        snapshot: snapshot(team),
+        readOwnership,
+      }),
+    readBack: () => readBackHandover(team.stripeSubscriptionId),
+    load: async () => saved,
+    save: async (run) => {
+      saved = run;
+    },
+    alert: (code, detail) => {
+      alerts.push(`${code} ${JSON.stringify(detail)}`);
+    },
+  };
+  const policy = suggestedOwnershipPolicy({
+    cbAccessRule: lenientStatusRule,
+    accessReadSide: "cb",
+    cbMembershipWritesAllowed: true,
+  });
+  return {
+    writes,
+    alerts,
+    previews,
+    marker: () => readOwnerMarker(metadata),
+    run: () => runHandover(ports, { customerId: team.customerId, batchId: "batch-1", policy }),
+  };
+}
+
+await test("S5 loop step 6: a member Rails adds after the preview holds adoption and hands back, writing nothing", async () => {
+  const team = await importedTeam({ members: ["owner", "a", "b"] });
+  const before = await dump();
+  const access = await accessOf(team.people);
+  // Facts reads: request 0 and L1 1 see the team as previewed; at flipAt (2) Rails
+  // has one more member than CourseBuilder's import, and stays that way.
+  const s = loopOnStore(team, (read) => team.members.length + (read >= 2 ? 1 : 0));
+  const outcome = await s.run();
+  assert.deepEqual(s.previews, ["would-adopt", "would-adopt"], "the preview and L1 predicted it");
+  assert.equal(outcome.kind, "handed-back");
+  assert.ok(outcome.kind === "handed-back");
+  assert.deepEqual(outcome.holds, ["roster_unmapped"]);
+  // The handover write, then the handback's: Stripe routes the customer to Rails again.
+  assert.deepEqual(
+    s.writes.map((write) => write.timeline.map((entry) => entry.owner).join(">")),
+    ["rails>cb", "rails>cb>rails"],
+  );
+  assert.equal(s.marker().timeline.at(-1)?.owner, "rails");
+  // Nothing in CourseBuilder changed, the imported Rails grants included, and nobody's access.
+  assert.deepEqual(changed(before, await dump()), []);
+  assert.deepEqual(await accessOf(team.people), access);
+  // One alert, and it is value-free.
+  assert.deepEqual(s.alerts, [
+    `handover-adoption-held {"customerId":"${team.customerId}","holds":"roster_unmapped"}`,
+  ]);
+  for (const line of s.alerts) assert.deepEqual(valueShapes(line), [], line);
+});
+
 await pool.end();
