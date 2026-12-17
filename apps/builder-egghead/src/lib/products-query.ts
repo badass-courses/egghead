@@ -21,6 +21,11 @@ import {
 	productSchema,
 } from '@coursebuilder/core/schemas'
 
+// Product writers are admin only (sec-20261214-010, course-builder #1350): a
+// product is price and access. Only `can('manage', 'all')` for admins grants
+// `manage Product` (src/ability.ts); contributors hold `create Content` and
+// owner-scoped Content rules, never Product.
+
 export async function addResourceToProduct({
 	resource,
 	productId,
@@ -30,7 +35,7 @@ export async function addResourceToProduct({
 }) {
 	const { session, ability } = await getServerAuthSession()
 	const user = session?.user
-	if (!user || !ability.can('create', 'Content')) {
+	if (!user || !ability.can('manage', 'Product')) {
 		throw new Error('Unauthorized')
 	}
 
@@ -61,7 +66,7 @@ export async function addResourceToProduct({
 export async function archiveProduct(productId: string) {
 	const { session, ability } = await getServerAuthSession()
 	const user = session?.user
-	if (!user || !ability.can('create', 'Content')) {
+	if (!user || !ability.can('manage', 'Product')) {
 		throw new Error('Unauthorized')
 	}
 	return courseBuilderAdapter.archiveProduct(productId)
@@ -77,7 +82,7 @@ export async function getActiveSelfPacedProducts() {
 export async function updateProduct(input: Product) {
 	const { session, ability } = await getServerAuthSession()
 	const user = session?.user
-	if (!user || !ability.can('create', 'Content')) {
+	if (!user || !ability.can('manage', 'Product')) {
 		throw new Error('Unauthorized')
 	}
 	const updatedProduct = await courseBuilderAdapter.updateProduct(input)
@@ -122,7 +127,7 @@ export async function getProducts() {
 export async function createProduct(input: NewProduct) {
 	const { session, ability } = await getServerAuthSession()
 	const user = session?.user
-	if (!user || !ability.can('create', 'Content')) {
+	if (!user || !ability.can('manage', 'Product')) {
 		throw new Error('Unauthorized')
 	}
 
@@ -135,7 +140,7 @@ export async function removeResourceFromProduct(
 ) {
 	const { session, ability } = await getServerAuthSession()
 	const user = session?.user
-	if (!user || !ability.can('create', 'Content')) {
+	if (!user || !ability.can('manage', 'Product')) {
 		throw new Error('Unauthorized')
 	}
 
