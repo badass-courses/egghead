@@ -7,7 +7,8 @@
 //
 // Stripe's response `Date` header is the time of every read and write
 // (`landedAt`), so the machine compares Stripe time with Stripe time. A missing
-// Date header is an unreadable fact, never CourseBuilder's clock.
+// Date header is `landedAt: null`, never CourseBuilder's clock: the loop treats
+// such a read as unreadable and leaves its watermark unset.
 //
 // Value-free: errors carry the HTTP status or a code, never Stripe's body,
 // which can hold customer data.
@@ -90,11 +91,10 @@ const portalSchema = z.object({
 });
 
 /** Stripe's `Date` header in epoch seconds; throws when missing or unparsable. */
-function stripeTime(response: Response): number {
+function stripeTime(response: Response): number | null {
   const header = response.headers.get("date");
   const at = header === null ? Number.NaN : Date.parse(header);
-  if (!Number.isFinite(at)) throw new RunnerStripeReadError("no-date-header");
-  return Math.floor(at / 1000);
+  return Number.isFinite(at) ? Math.floor(at / 1000) : null;
 }
 
 function classify(status: number): MarkerWriteFailure {

@@ -19,7 +19,7 @@ import {
 } from "../apps/web/src/subscriptions/ownership/marker";
 import {
   fileRunStore,
-  LANDING_GRACE_SECONDS,
+  HANDBACK_RETRY_LIMIT,
   parseRunRecord,
   runHandover,
   SEND_MARGIN_SECONDS,
@@ -44,6 +44,8 @@ const policy: OwnershipPolicy = suggestedOwnershipPolicy({
 const FLIP_AT = T0 + policy.flipLeadSeconds;
 const DEADLINE = FLIP_AT - policy.markerCacheTtlSeconds - policy.landingMarginSeconds;
 const SEND_AT = DEADLINE - SEND_MARGIN_SECONDS;
+/** Ruling F: the last read after a flip settles back, once the flip could route. */
+const GRACE_AT = FLIP_AT + policy.markerCacheTtlSeconds;
 
 /** The value for call `index`; the last one repeats. */
 const pick = <T>(values: readonly T[], index: number, fallback: T) =>
@@ -109,6 +111,12 @@ function scenario(
     store?: Store;
     /** Where the clock starts (a later batch on the same customer). */
     start?: number;
+    /** While true, sleeps return without the clock moving. */
+    frozen?: () => boolean;
+    /** Live reads Stripe answers without a Date header, by read. */
+    undated?: (read: number) => boolean;
+    /** Marker writes Stripe answers without a Date header. */
+    undatedWrites?: boolean;
   } = {},
 ) {
   let clock = setup.start ?? T0;
@@ -117,6 +125,8 @@ function scenario(
   const events = [T0 - DAY];
   const log: string[] = [];
   const writes: { readonly effect: WriteEffect; readonly at: number }[] = [];
+  /** When each live read was asked for, failed or not. */
+  const readTimes: number[] = [];
   const alerts: string[] = [];
   const saved: RunRecord[] = [];
   let gathers = 0;
@@ -135,7 +145,11 @@ function scenario(
     events.push(clock + skew);
   };
   const live = (): OwnerMarker => readOwnerMarker(metadata);
-  const transitionFacts = (openInvoices: number, members: number): TransitionFacts => ({
+  const transitionFacts = (
+    openInvoices: number,
+    members: number,
+    marker: OwnerMarker,
+  ): TransitionFacts => ({
     billingInFlight: {
       openInvoices,
       pendingInvoiceItems: 0,
@@ -144,7 +158,7 @@ function scenario(
       refundsInFlight: 0,
       complete: true,
     },
-    liveMarker: live(),
+    liveMarker: marker,
     subscriptions: [
       {
         subscriptionId: "sub_loop_test",
@@ -165,7 +179,7 @@ function scenario(
         sleepCrashed = true;
         throw new Error("crash");
       }
-      if (at <= clock) return;
+      if (at <= clock || setup.frozen?.()) return;
       log.push("sleep");
       clock = at + (setup.oversleep ?? 0);
       if (at === setup.earlyWakeAt && !earlyWoken) {
@@ -180,6 +194,8 @@ function scenario(
     gather: async () => {
       const call = gathers++;
       log.push("gather");
+      // The facts read the marker first; a late write lands after that read.
+      const seen = live();
       if (late) {
         apply(late);
         late = null;
@@ -188,14 +204,15 @@ function scenario(
       const members = pick(setup.members ?? [2], call, 2);
       return {
         ok: true,
-        transition: transitionFacts(pick(setup.openInvoices ?? [0], call, 0), members),
+        transition: transitionFacts(pick(setup.openInvoices ?? [0], call, 0), members, seen),
         adoption: { members },
       };
     },
     readLive: async () => {
       reads += 1;
+      readTimes.push(clock);
       if (setup.readFails?.(reads)) throw new Error("stripe down");
-      return { marker: live(), landedAt: clock + skew };
+      return { marker: live(), landedAt: setup.undated?.(reads) ? null : clock + skew };
     },
     writeMarker: async (effect): Promise<WriteResponse> => {
       const mode = pick(setup.writes ?? ["ok"], writes.length, "ok");
@@ -227,7 +244,11 @@ function scenario(
           return { status: "failed", failure: "timeout", error: "timeout" };
         default:
           apply(effect);
-          return { status: "ok", marker: live(), landedAt: clock + skew };
+          return {
+            status: "ok",
+            marker: live(),
+            landedAt: setup.undatedWrites === true ? null : clock + skew,
+          };
       }
     },
     preview: async ({ members }): Promise<PreviewResult> => {
@@ -281,11 +302,17 @@ function scenario(
     memory: own.memory,
     marker: live,
     clock: () => clock,
+    readTimes,
+    /** Move the clock while the runner is down (between a crash and its resume). */
+    advance: (seconds: number) => {
+      clock += seconds;
+    },
     adopts: () => adopts,
     setMetadata: (next: Record<string, string>) => {
       metadata = next;
     },
-    run: (batchId = "batch-1") => runHandover(ports, { customerId: CUSTOMER, batchId, policy }),
+    run: (batchId = "batch-1", deskCleared = false) =>
+      runHandover(ports, { customerId: CUSTOMER, batchId, policy, deskCleared }),
   };
 }
 
@@ -297,6 +324,9 @@ const kind = (outcome: RunOutcome) =>
 const ADOPTED = { kind: "adopted", subscriptionId: "handover_sub_x" } as const;
 const text = (value: unknown) => JSON.stringify(value);
 const heldAfterMarker = () => ({ status: "held", holds: ["roster_unmapped"] }) as const;
+const handbackWrites = (s: ReturnType<typeof scenario>) =>
+  s.writes.filter(({ effect }) => effect.timeline.length === 3);
+const RAILS_ONLY = [{ owner: "rails", since: 0 }] as const;
 
 // ---------------------------------------------------------------------------
 // The happy path and holds before the marker
@@ -464,12 +494,12 @@ await test("S5 loop: a write sent and never confirmed gets one last read after i
   // Every send fails: five tries, then the machine settles back with a fence (five tries too).
   const quiet = scenario({ writes: ["server-error"] });
   assert.deepEqual(await quiet.run(), { kind: "write-not-landed", reasons: ["not-confirmed"] });
-  assert.ok(quiet.clock() >= DEADLINE + LANDING_GRACE_SECONDS, "waited for the grace read");
+  assert.ok(quiet.clock() >= GRACE_AT, "waited past flipAt and the cache for the grace read");
   // The same, but the first attempt lands late, after the run gave up on it.
   const s = scenario({
     writes: ["server-error"],
     atTime: {
-      at: DEADLINE + LANDING_GRACE_SECONDS,
+      at: GRACE_AT,
       land: () => {
         const first = s.writes[0];
         if (first) s.setMetadata(first.effect.metadata);
@@ -485,8 +515,11 @@ await test("S5 loop: a write sent and never confirmed gets one last read after i
 await test("S5 loop: the deadline is checked again after the save, right before the send (item 9)", async () => {
   // The durable save of the sending step crosses the deadline.
   const s = scenario({ saveTakes: (run) => (run.step === "write-sending" ? 3 * 60 : 0) });
-  const outcome = await s.run();
-  assert.notEqual(outcome.kind, "adopted");
+  // Ruling I: nothing left, so the outcome says so rather than write-not-landed.
+  assert.deepEqual(await s.run(), {
+    kind: "aborted-before-write",
+    reasons: ["deadline-passed-unsent"],
+  });
   assert.deepEqual(s.writes, [], "nothing sent at or after notAfter");
   assert.equal(owners(s.marker()), "rails");
 });
@@ -701,11 +734,16 @@ await test("S5 loop: a new batch never starts over another batch's unfinished ru
   const { store } = memoryStore();
   const s = scenario({ store, crashAfter: (run) => run.step === "requested" });
   await assert.rejects(s.run("batch-1"), /crash/);
-  assert.deepEqual(await scenario({ store }).run("batch-2"), {
+  const next = scenario({ store });
+  assert.deepEqual(await next.run("batch-2"), {
     kind: "needs-operator",
     reason: "unfinished-run",
     reasons: ["batch-1"],
   });
+  // Ruling I: the desk hears about it.
+  assert.deepEqual(next.alerts, [
+    'handover-unfinished-run {"customerId":"cus_loop_test","batchId":"batch-1"}',
+  ]);
 });
 
 await test("S5 loop: an unrecognized live marker stops before anything (conflict)", async () => {
@@ -752,4 +790,308 @@ await test("S5 loop: the record is saved atomically and parsed strictly, nested 
   assert.throws(() => parseRunRecord(loosePending));
   await writeFile(path.join(dir, "handover-run-cus_other.json"), text(saved));
   await assert.rejects(fileRunStore(dir, "cus_other").load(), /another customer/);
+});
+
+// ---------------------------------------------------------------------------
+// Round 2 (runner-chunk2-r2-owner-check.txt, A–I)
+
+await test("S5 loop r2 A: a same-timeline marker at a higher generation is never written over", async () => {
+  // Another writer bumps the generation on the same (Rails) timeline before L1.
+  const s = scenario({
+    atTime: {
+      at: SEND_AT,
+      land: () => s.setMetadata(ownerMarkerMetadata([...RAILS_ONLY], 50)),
+    },
+  });
+  assert.deepEqual(await s.run(), { kind: "aborted-before-write", reasons: ["marker-moved"] });
+  assert.deepEqual(handoverWrites(s), [], "the older generation never went over it");
+  assert.equal(s.writes.length, 1);
+  assert.equal(s.writes[0]?.effect.generation, 51, "the fence went above the newer marker");
+  assert.equal(owners(s.marker()), "rails");
+});
+
+await test("S5 loop r2 A: a fence retry never goes over a lower-generation marker with another timeline", async () => {
+  // L1 fails, so the fence goes; it 5xxes while someone writes generation 1 routing to CB.
+  const s = scenario({ members: [2, 4], writes: ["server-error"] });
+  const writeMarker = s.ports.writeMarker;
+  const ports: RunnerPorts<Adoption> = {
+    ...s.ports,
+    writeMarker: async (effect) => {
+      const response = await writeMarker(effect);
+      s.setMetadata(
+        ownerMarkerMetadata(
+          [
+            { owner: "rails", since: 0 },
+            { owner: "cb", since: T0 + 5000 },
+          ],
+          1,
+        ),
+      );
+      return response;
+    },
+  };
+  const outcome = await runHandover(ports, { customerId: CUSTOMER, batchId: "batch-1", policy });
+  assert.equal(kind(outcome), "needs-operator:ownership-conflict");
+  assert.equal(s.writes.length, 1, "the fence was not retried over it");
+  assert.equal(s.marker().generation, 1);
+  // Below what CB issued, so the machine names it a landed write it didn't expect.
+  assert.ok(s.alerts.some((line) => line.startsWith("ownership-fenced_write_landed")));
+});
+
+await test("S5 loop r2 A: a resumed handback never writes over the desk's fix", async () => {
+  const s = scenario({
+    adopt: heldAfterMarker,
+    crashAfter: (run) => run.step === "handback-sending",
+  });
+  await assert.rejects(s.run(), /crash/);
+  const before = s.writes.length;
+  const pending = s.memory.at(-1)?.ownership;
+  assert.ok(pending?.state === "handback_pending");
+  // The desk routes the customer back to Rails by hand, one generation below ours.
+  s.setMetadata(ownerMarkerMetadata([...RAILS_ONLY], pending.pending.generation - 1));
+  const outcome = await s.run();
+  assert.equal(kind(outcome), "needs-operator:ownership-conflict");
+  assert.equal(s.writes.length, before, "nothing was written over the fix");
+  assert.equal(owners(s.marker()), "rails");
+});
+
+await test("S5 loop r2 A: a resumed handback re-runs its guards, so an invoice opened meanwhile stops it", async () => {
+  // Facts reads: request 0, L1 1, flipAt 2, handback refused 3, accepted 4; the resume reads 5.
+  const s = scenario({
+    adopt: heldAfterMarker,
+    openInvoices: [0, 0, 0, 0, 0, 1],
+    crashAfter: (run) => run.step === "handback-sending",
+  });
+  await assert.rejects(s.run(), /crash/);
+  assert.deepEqual(handbackWrites(s), []);
+  const outcome = await s.run();
+  assert.equal(kind(outcome), "needs-operator:handback-not-landed");
+  assert.deepEqual(handbackWrites(s), [], "the handback write never went");
+  assert.ok(s.alerts.some((line) => line.startsWith("ownership-flip_guard_failed")));
+  // With nothing new, the same resume sends the handback with a new key.
+  const clean = scenario({
+    adopt: heldAfterMarker,
+    crashAfter: (run) => run.step === "handback-sending",
+  });
+  await assert.rejects(clean.run(), /crash/);
+  assert.equal((await clean.run()).kind, "handed-back");
+  assert.equal(handbackWrites(clean).length, 1);
+  assert.equal(owners(clean.marker()), "rails>cb>rails");
+});
+
+await test("S5 loop r2 B: a write that lands during the final attempt's facts read is committed, not fenced", async () => {
+  // Four 5xx, then the fifth times out unapplied and lands after the facts read the marker.
+  const s = scenario({
+    writes: ["server-error", "server-error", "server-error", "server-error", "late"],
+  });
+  assert.deepEqual(await s.run(), ADOPTED);
+  assert.equal(handoverWrites(s).length, 5);
+  assert.equal(s.writes.length, 5, "no fence went over the landed write");
+  assert.equal(owners(s.marker()), "rails>cb");
+});
+
+await test("S5 loop r2 C: a crash between a cancel and its fence resumes by sending the fence", async () => {
+  const { store } = memoryStore();
+  const s = scenario({
+    store,
+    members: [2, 4],
+    crashAfter: (run) => run.ownership.fence !== null,
+  });
+  await assert.rejects(s.run(), /crash/);
+  assert.equal(s.writes.length, 0);
+  assert.deepEqual(await s.run(), {
+    kind: "aborted-before-write",
+    reasons: ["seats_over_capacity"],
+  });
+  assert.equal(s.writes.length, 1, "the fence went on resume");
+  assert.equal(s.marker().generation, s.writes[0]?.effect.generation);
+  // The fence is settled, so the next batch is judged on its facts, not fence_outstanding.
+  const next = await s.run("batch-2");
+  assert.deepEqual(next, {
+    kind: "held-before-marker",
+    stage: "preview",
+    reasons: ["seats_over_capacity"],
+  });
+});
+
+await test("S5 loop r2 C/I: a fence past notAfter on resume is dropped, never sent late", async () => {
+  const { store } = memoryStore();
+  const s = scenario({
+    store,
+    members: [2, 4],
+    crashAfter: (run) => run.ownership.fence !== null,
+  });
+  await assert.rejects(s.run(), /crash/);
+  const saved = await store.load();
+  assert.ok(saved?.ownership.fence);
+  // Down until past the fence's notAfter.
+  s.advance(DEADLINE - s.clock() + 1);
+  assert.deepEqual(await s.run(), {
+    kind: "aborted-before-write",
+    reasons: ["seats_over_capacity"],
+  });
+  assert.deepEqual(s.writes, [], "nothing sent at or after notAfter");
+  assert.equal((await store.load())?.ownership.fence, null, "the fence was dropped");
+  assert.equal(owners(s.marker()), "rails");
+});
+
+await test("S5 loop r2 D: a resume at adopting with unreadable facts stops; it never hands back", async () => {
+  const s = scenario({
+    crashBefore: (run) => run.step === "done" && run.outcome?.kind === "adopted",
+    gatherFails: (call) => call >= 3,
+  });
+  await assert.rejects(s.run(), /crash/);
+  const outcome = await s.run();
+  assert.equal(kind(outcome), "needs-operator:adoption-state-unknown");
+  assert.ok(s.alerts.includes('handover-adoption-state-unknown {"customerId":"cus_loop_test"}'));
+  assert.equal(s.writes.length, 1, "no handback write");
+  assert.equal(owners(s.marker()), "rails>cb");
+});
+
+await test("S5 loop r2 E: a preview held with no reasons fails, at the request and at L1", async () => {
+  const atRequest = scenario({ previewHolds: (call) => (call === 0 ? [] : null) });
+  assert.deepEqual(await atRequest.run(), {
+    kind: "held-before-marker",
+    stage: "preview",
+    reasons: ["held"],
+  });
+  const atL1 = scenario({ previewHolds: (call) => (call === 1 ? [] : null) });
+  assert.deepEqual(await atL1.run(), { kind: "aborted-before-write", reasons: ["held"] });
+  for (const s of [atRequest, atL1]) assert.deepEqual(handoverWrites(s), []);
+});
+
+await test("S5 loop r2 F: the grace read sleeps again after an early wake, and stops if it never gets there", async () => {
+  const early = scenario({ writes: ["server-error"], earlyWakeAt: GRACE_AT });
+  assert.deepEqual(await early.run(), { kind: "write-not-landed", reasons: ["not-confirmed"] });
+  assert.ok(early.readTimes.some((at) => at >= GRACE_AT));
+  let stuck = false;
+  const never = scenario({
+    writes: ["server-error"],
+    frozen: () => stuck,
+  });
+  const sleepUntil = never.ports.sleepUntil;
+  const ports: RunnerPorts<Adoption> = {
+    ...never.ports,
+    sleepUntil: async (at) => {
+      if (at === GRACE_AT) stuck = true;
+      return sleepUntil(at);
+    },
+  };
+  const outcome = await runHandover(ports, { customerId: CUSTOMER, batchId: "batch-1", policy });
+  assert.equal(kind(outcome), "needs-operator:grace-read-early");
+});
+
+/** A handback in flight whose live reads fail from its write on. */
+function unreadableHandback(setup: { frozen?: boolean; failures?: number } = {}) {
+  let failed = 0;
+  let from = Number.POSITIVE_INFINITY;
+  const s = scenario({
+    adopt: heldAfterMarker,
+    writes: ["ok", "applied-then-timeout"],
+    frozen: () => setup.frozen === true && s.writes.length >= 2,
+    readFails: (read) => {
+      if (read < from || failed >= (setup.failures ?? Number.POSITIVE_INFINITY)) return false;
+      failed += 1;
+      return true;
+    },
+  });
+  const writeMarker = s.ports.writeMarker;
+  const ports: RunnerPorts<Adoption> = {
+    ...s.ports,
+    writeMarker: async (effect) => {
+      const response = await writeMarker(effect);
+      if (effect.timeline.length === 3) from = 0;
+      return response;
+    },
+  };
+  return {
+    s,
+    run: () => runHandover(ports, { customerId: CUSTOMER, batchId: "batch-1", policy }),
+  };
+}
+
+await test("S5 loop r2 G: handback read retries stop by count when the clock never moves", async () => {
+  const { s, run } = unreadableHandback({ frozen: true });
+  const outcome = await run();
+  assert.equal(kind(outcome), "needs-operator:handback-not-landed");
+  assert.equal(
+    s.alerts.filter((line) => line.startsWith("handover-marker-unreadable")).length,
+    HANDBACK_RETRY_LIMIT + 1,
+  );
+  assert.ok(s.alerts.some((line) => line.startsWith("handover-handback-not-landed")));
+});
+
+await test("S5 loop r2 G: the last handback retry happens at the deadline, not before it", async () => {
+  const { s, run } = unreadableHandback();
+  const outcome = await run();
+  assert.equal(kind(outcome), "needs-operator:handback-not-landed");
+  const deadline = s.saved.find((saved) => saved.ownership.state === "handback_pending")?.deadline;
+  assert.ok(deadline);
+  assert.ok(s.readTimes.includes(deadline), "a read at the deadline");
+});
+
+await test("S5 loop r2 H: no Stripe time leaves the watermark unset, and a read without one is unreadable", async () => {
+  const unset = scenario({ undated: (read) => read === 1 });
+  assert.deepEqual(await unset.run(), ADOPTED);
+  assert.equal(unset.saved[0]?.ownership.lastObservedAt, null);
+  const blind = scenario({ undated: (read) => read === 2 });
+  assert.equal(kind(await blind.run()), "needs-operator:marker-unreadable");
+  assert.deepEqual(blind.writes, []);
+  assert.ok(blind.alerts.some((line) => line.startsWith("handover-marker-unreadable")));
+  // A write answered without a time is read back, never trusted.
+  const answered = scenario({ undatedWrites: true });
+  assert.deepEqual(await answered.run(), ADOPTED);
+  assert.equal(answered.writes.length, 1);
+});
+
+await test("S5 loop r2 I: a send saved but never answered reports send-unconfirmed, after the grace read", async () => {
+  const s = scenario({ crashAfter: (run) => run.step === "write-sending" });
+  await assert.rejects(s.run(), /crash/);
+  assert.deepEqual(s.writes, []);
+  s.advance(DEADLINE - s.clock() + 1);
+  assert.deepEqual(await s.run(), {
+    kind: "aborted-before-write",
+    reasons: ["send-unconfirmed"],
+  });
+  assert.ok(s.clock() >= GRACE_AT, "the grace read still ran");
+  assert.deepEqual(s.writes, []);
+});
+
+await test("S5 loop r2 I: handbackTries counts settle waits only, not unreadable facts", async () => {
+  // Facts reads: request 0, L1 1, flipAt 2, then the first handback read fails.
+  const s = scenario({ adopt: heldAfterMarker, gatherFails: (call) => call === 3 });
+  const outcome = await s.run();
+  assert.ok(outcome.kind === "handed-back");
+  assert.equal(outcome.handbackTries, 1);
+});
+
+await test("S5 loop r2 I: a desk stop refuses the next batch until the desk clears it", async () => {
+  const { store } = memoryStore();
+  const first = scenario({
+    store,
+    adopt: () => {
+      throw new Error("deadlock");
+    },
+  });
+  assert.equal(kind(await first.run("batch-1")), "needs-operator:adoption-error");
+  const alerts = first.alerts.length;
+  const writes = first.writes.length;
+  assert.deepEqual(await first.run("batch-2"), {
+    kind: "needs-operator",
+    reason: "desk-hold",
+    reasons: ["batch-1", "needs-operator"],
+  });
+  assert.deepEqual(first.alerts.slice(alerts), [
+    'handover-desk-hold {"customerId":"cus_loop_test","batchId":"batch-1","outcome":"needs-operator"}',
+  ]);
+  assert.equal(first.writes.length, writes);
+  // Cleared, the next batch runs (CB already owns it, so there is nothing to move).
+  assert.equal(kind(await first.run("batch-2", true)), "needs-operator:not-rails-owned");
+});
+
+await test("S5 loop r2 I: a handback that ends not landed reads once more, and a late landing is a handback", async () => {
+  const { s, run } = unreadableHandback({ frozen: true, failures: HANDBACK_RETRY_LIMIT + 1 });
+  const outcome = await run();
+  assert.equal(outcome.kind, "handed-back");
+  assert.equal(owners(s.marker()), "rails>cb>rails");
 });

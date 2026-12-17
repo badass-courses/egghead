@@ -113,7 +113,6 @@ await test("stripe: write failures are classified, and an unknown outcome is a t
     [json({}, 400), "client_error"],
     [new Error("socket hang up"), "timeout"],
     [new Response("not json", { status: 200, headers: { date: DATE } }), "timeout"],
-    [json({ id: CUSTOMER, metadata: MARKER }, 200, null), "timeout"],
   ];
   const results = await Promise.all(
     cases.map(async ([answer]) => {
@@ -129,9 +128,15 @@ await test("stripe: write failures are classified, and an unknown outcome is a t
     assert.ok(result.status === "failed");
     assert.equal(result.failure, cases[index]?.[1]);
   }
+  // Ruling H: an answer without a Date header carries no Stripe time; the loop reads it back.
+  const undated = await createRunnerStripe("sk_test_x", async () =>
+    json({ id: CUSTOMER, metadata: MARKER }, 200, null),
+  ).writeMarker(markerWrite(MARKER));
+  assert.ok(undated.status === "ok");
+  assert.equal(undated.landedAt, null);
 });
 
-await test("stripe: a failed read names a status or code, never Stripe's body; no Date header is unreadable", async () => {
+await test("stripe: a failed read names a status or code, never Stripe's body; no Date header is no Stripe time", async () => {
   const leaky = fakeFetch(() => json({ error: { message: "ada@example.com card 4242" } }, 402));
   const error = await createRunnerStripe("sk_test_x", leaky.request)
     .readLive(CUSTOMER)
@@ -139,9 +144,9 @@ await test("stripe: a failed read names a status or code, never Stripe's body; n
   assert.ok(error instanceof RunnerStripeReadError);
   assert.equal(error.message, "Stripe read failed: 402");
   const undated = fakeFetch(() => json({ id: CUSTOMER, metadata: {} }, 200, null));
-  await assert.rejects(createRunnerStripe("sk_test_x", undated.request).readLive(CUSTOMER), {
-    message: "Stripe read failed: no-date-header",
-  });
+  // Ruling H: no Date header is no Stripe time, never CourseBuilder's clock.
+  const read = await createRunnerStripe("sk_test_x", undated.request).readLive(CUSTOMER);
+  assert.equal(read.landedAt, null);
   const deleted = fakeFetch(() => json({ id: CUSTOMER, deleted: true }));
   await assert.rejects(createRunnerStripe("sk_test_x", deleted.request).readLive(CUSTOMER), {
     message: "Stripe read failed: customer-unavailable",
@@ -329,6 +334,8 @@ function gatherPorts(
     rails?: ReadonlyMap<string, RailsSubscriptionFacts>;
     customer?: unknown;
     fail?: "live" | "rails";
+    /** Stripe sent no Date header with the live read. */
+    undated?: boolean;
   } = {},
 ): FactsPorts {
   return {
@@ -343,7 +350,7 @@ function gatherPorts(
             source: "absent",
             mirrorMismatch: false,
           },
-          landedAt: NOW,
+          landedAt: setup.undated === true ? null : NOW,
         };
       },
       customer: async () =>
@@ -521,6 +528,8 @@ await test("gather: a fact it can't read is a hold with a value-free code, never
       "stripe-status-unknown",
     ],
     [gatherPorts({ subscriptions: [{ id: "not a sub" }] }), "facts-shape"],
+    // Ruling H: the lookback and snapshot are Stripe time; no Date header, no facts.
+    [gatherPorts({ undated: true }), "stripe-time-missing"],
   ];
   const results = await Promise.all(cases.map(([ports]) => gatherCustomer(ports, CANDIDATE)));
   for (const [index, result] of results.entries())

@@ -11,19 +11,24 @@
 //      send, first or retry or resumed, is preceded by L1: fresh facts, the
 //      machine's guards at the pending flipAt, and a preview. Fail → ABORT_REQUESTED
 //      while the flip is still pending;
-//   3. every marker write (handover, handback, fence) goes through `deliver`: the
-//      deadline is checked again after the record is saved, `key_in_use` and
-//      `rate_limited` back off, and an unknown outcome is read back live, never
-//      assumed. The read-back is landed, foreign (fed to the machine, which detects
-//      the conflict) or absent (the machine retries or settles on fresh facts);
+//   3. every marker write (handover, handback, fence) goes through `deliver`: a
+//      live read first, and only a marker that routes like CB's confirmed timeline
+//      at an older generation is written over; the deadline is checked again after
+//      the record is saved, `key_in_use` and `rate_limited` back off, and an unknown
+//      outcome is read back live, never assumed. Any read that isn't that goes to
+//      the machine, which commits it, ignores it or raises the conflict;
 //   4. at flipAt (re-sleeping after an early wake), adopt with the live ownership
 //      read, then read back;
 //   5. adoption held or facts unreadable after the marker landed → alert, then
 //      HANDBACK_REQUESTED, waiting out the settle guard our own write trips. A
-//      handback is never aborted: its reads and facts are retried until its
-//      deadline, then the run stops for the desk;
+//      handback is never aborted: its reads and facts are retried (bounded) until
+//      its deadline, then one last read, then the run stops for the desk;
 //   6. a flip that settles as not landed after a write went out gets one last
-//      live read after its deadline plus a grace period.
+//      live read at flipAt plus the marker cache; a landing then is the desk's.
+//
+// A resume reads live first and hands the read to the machine; a write is sent
+// again only while the flip is still pending, a resumed handback re-runs its
+// guards, and a fence left by a crash is sent or dropped before anything else.
 //
 // The record is one file per customer: the machine record survives across runs,
 // so issued generations and idempotency keys are never reused. It is saved durably
@@ -56,10 +61,12 @@ export const SEND_MARGIN_SECONDS = 2 * 60;
 export const WRITE_BACKOFF_SECONDS = 5;
 /** Wait between retries of a handback's live read or facts. */
 export const HANDBACK_RETRY_SECONDS = 15;
-/** After a not-landed flip's deadline, wait this long, then read the marker once more. */
-export const LANDING_GRACE_SECONDS = 2 * 60;
+/** A pending handback's reads and facts: at most this many retries, whatever the clock does. */
+export const HANDBACK_RETRY_LIMIT = 60;
 /** Waiting out `recent_stripe_activity` for a handback: give up after this many tries. */
 const HANDBACK_SETTLE_TRIES = 3;
+/** Unreadable facts before a handback request: give up after this many retries. */
+const HANDBACK_FACTS_TRIES = 3;
 /** Sleeps that wake early are retried this many times before the run stops. */
 const EARLY_WAKE_TRIES = 5;
 export const RUN_RECORD_FORMAT = "egghead-handover-run/v1";
@@ -81,8 +88,13 @@ export type Gathered<A> =
   | { readonly ok: true; readonly transition: TransitionFacts; readonly adoption: A }
   | { readonly ok: false; readonly missing: string };
 
-/** The live customer marker and Stripe's time for the read (its response `Date`). */
-export type LiveMarker = { readonly marker: OwnerMarker; readonly landedAt: number };
+/**
+ * The live customer marker and Stripe's time for the read (its response `Date`),
+ * null when Stripe gave none. A read without a time can't be ordered against
+ * others, so the loop treats it as unreadable.
+ */
+export type LiveMarker = { readonly marker: OwnerMarker; readonly landedAt: number | null };
+type TimedMarker = { readonly marker: OwnerMarker; readonly landedAt: number };
 
 export type WriteResponse =
   | ({ readonly status: "ok" } & LiveMarker)
@@ -140,9 +152,13 @@ export type RunOutcome =
       readonly stage: "gather" | "preview" | "request";
       readonly reasons: readonly string[];
     }
-  /** Cancelled with no write sent: nothing reached Stripe but a harmless fence. */
+  /**
+   * Cancelled with no write sent: nothing reached Stripe but a harmless fence.
+   * `send-unconfirmed` among the reasons: a send was saved but never answered (a
+   * crash), and the read after flipAt shows it did not land.
+   */
   | { readonly kind: "aborted-before-write"; readonly reasons: readonly string[] }
-  /** A write went out and the flip settled back, confirmed by a live read after its deadline. */
+  /** A write left and the flip settled back, confirmed by a live read after flipAt. */
   | { readonly kind: "write-not-landed"; readonly reasons: readonly string[] }
   | {
       readonly kind: "handed-back";
@@ -170,8 +186,12 @@ export type RunRecord = {
   readonly flipAt: number | null;
   /** The current pending flip's write deadline, saved with the accepted request. */
   readonly deadline: number | null;
-  /** A marker write for this run's current flip has been sent. */
+  /** A marker write for this run's current flip is about to leave (saved before the send). */
   readonly writeSent: boolean;
+  /** A marker write for this run's current flip left: Stripe answered or the request failed. */
+  readonly writeLeft: boolean;
+  /** Why the handover flip was aborted, saved with the abort so a resume reports it. */
+  readonly abortReasons: readonly string[];
   /** Why adoption didn't happen after the marker landed, for the handback outcome. */
   readonly holds: readonly string[];
   readonly handbackTries: number;
@@ -294,6 +314,8 @@ const runRecordSchema: z.ZodType<RunRecord> = z
     flipAt: z.number().nullable(),
     deadline: z.number().nullable(),
     writeSent: z.boolean(),
+    writeLeft: z.boolean(),
+    abortReasons: reasons,
     holds: reasons,
     handbackTries: z.number().int().nonnegative(),
     outcome: outcomeSchema.nullable(),
@@ -362,8 +384,15 @@ const noResponse = (): WriteResponse => ({
 });
 const previewFailed = (): PreviewResult => ({ status: "held", holds: ["preview-failed"] });
 const readBackFailed = (): readonly string[] => ["readback-failed"];
+const seedUnreadable = (): null => null;
 const isWrite = (effect: OwnershipEffect): effect is WriteEffect => effect.type === "write_marker";
 const isRead = (effect: OwnershipEffect) => effect.type === "read_live_marker";
+/** Outcomes the desk must clear before this customer gets a new batch. */
+const DESK_STOPS: ReadonlySet<RunOutcome["kind"]> = new Set<RunOutcome["kind"]>([
+  "needs-operator",
+  "readback-mismatch",
+  "handed-back",
+]);
 
 type Ctx<A> = {
   readonly ports: RunnerPorts<A>;
@@ -401,27 +430,63 @@ function pendingWrite(record: OwnershipRecord): WriteEffect | null {
   };
 }
 
+/** The outstanding fence's write, rebuilt from the saved record (a crash between a cancel and its send). */
+function fenceWrite(record: OwnershipRecord): WriteEffect | null {
+  const { fence } = record;
+  if (fence === null) return null;
+  return {
+    type: "write_marker",
+    customerId: record.customerId,
+    generation: fence.generation,
+    timeline: fence.timeline,
+    metadata: ownerMarkerMetadata(fence.timeline, fence.generation),
+    idempotencyKey: ownerMarkerIdempotencyKey(record.customerId, fence.generation, fence.keyNonce),
+    notAfter: fence.notAfter,
+  };
+}
+
 /**
- * What a live marker says about one write:
+ * What a live marker says about one of our writes (ruling A):
  * - `landed`: it holds exactly this write;
- * - `absent`: no marker, or an older generation, so this write is not (yet) live;
- * - `foreign`: anything else (unrecognized, a newer or different write). Only the
- *   machine may judge it; the loop never writes over it.
+ * - `absent`: it routes exactly like the timeline CB last confirmed (no marker counts
+ *   as rails from the start) and is older than this write and than anything we
+ *   issued, so sending the write changes only what we meant to change;
+ * - `foreign`: anything else: unrecognized, another timeline, or a generation at or
+ *   above ours. Only the machine judges it; the loop never writes over it. A
+ *   required fence (over a cancelled write that landed) therefore never retries
+ *   over that write: the machine sees it, and the desk gets the conflict.
  */
-function classify(live: OwnerMarker, write: WriteEffect): "landed" | "absent" | "foreign" {
+function classify(
+  live: OwnerMarker,
+  write: WriteEffect,
+  record: OwnershipRecord,
+): "landed" | "absent" | "foreign" {
   if (live.source === "unrecognized") return "foreign";
-  if (live.generation === write.generation && sameTimeline(live.timeline, write.timeline))
-    return live.source === "explicit" ? "landed" : "foreign";
-  if (live.source === "absent" || live.generation < write.generation) return "absent";
+  if (
+    live.source === "explicit" &&
+    live.generation === write.generation &&
+    sameTimeline(live.timeline, write.timeline)
+  )
+    return "landed";
+  if (
+    sameTimeline(live.timeline, record.timeline) &&
+    live.generation < write.generation &&
+    live.generation <= record.issuedGeneration
+  )
+    return "absent";
   return "foreign";
 }
 
-async function readLiveOrNull<A>(ctx: Ctx<A>): Promise<LiveMarker | null> {
+/** A live read with Stripe's time. A read without one can't be ordered: unreadable. */
+async function readLiveOrNull<A>(ctx: Ctx<A>): Promise<TimedMarker | null> {
+  let live: LiveMarker;
   try {
-    return await ctx.ports.readLive();
+    live = await ctx.ports.readLive();
   } catch {
     return null;
   }
+  const { landedAt } = live;
+  return landedAt === null ? null : { marker: live.marker, landedAt };
 }
 
 async function gatherOrMissing<A>(ctx: Ctx<A>): Promise<Gathered<A>> {
@@ -483,30 +548,47 @@ async function needsOperator<A>(
 
 /**
  * Read the live marker, then continue. While a handback is pending an unreadable
- * read is retried until its deadline (a handback is never given up early);
- * anywhere else it stops the run, fail closed.
+ * read is retried (bounded by count and by its deadline; a handback is never given
+ * up early); anywhere else it stops the run, fail closed.
  */
 async function withLive<A>(
   ctx: Ctx<A>,
   run: RunRecord,
-  then: (live: LiveMarker) => Promise<Step>,
+  then: (live: TimedMarker) => Promise<Step>,
+  tries = 0,
 ): Promise<Step> {
   const live = await readLiveOrNull(ctx);
   if (live !== null) return then(live);
   ctx.ports.alert("handover-marker-unreadable", { customerId: run.customerId });
   const pending = pendingOf(run.ownership);
-  if (run.ownership.state === "handback_pending" && pending !== null) {
-    if (ctx.ports.now() + HANDBACK_RETRY_SECONDS < pending.deadline) {
-      await ctx.ports.sleepUntil(ctx.ports.now() + HANDBACK_RETRY_SECONDS);
-      return withLive(ctx, run, then);
-    }
-    return needsOperator(ctx, run, "handback-not-landed", ["marker-unreadable"]);
-  }
+  if (run.ownership.state === "handback_pending" && pending !== null)
+    return retryHandback(ctx, run, pending.deadline, tries, "marker-unreadable", (next) =>
+      withLive(ctx, run, then, next),
+    );
   return needsOperator(ctx, run, "marker-unreadable");
 }
 
+/**
+ * One more try for a pending handback (ruling G): at most HANDBACK_RETRY_LIMIT
+ * tries, so a clock that never moves can't spin, and the last sleep ends at the
+ * deadline, so the final try happens there rather than up to a retry early.
+ */
+async function retryHandback<A>(
+  ctx: Ctx<A>,
+  run: RunRecord,
+  deadline: number,
+  tries: number,
+  why: string,
+  again: (tries: number) => Promise<Step>,
+): Promise<Step> {
+  const now = ctx.ports.now();
+  if (tries >= HANDBACK_RETRY_LIMIT || now >= deadline) return handbackNotLanded(ctx, run, [why]);
+  await ctx.ports.sleepUntil(Math.min(now + HANDBACK_RETRY_SECONDS, deadline));
+  return again(tries + 1);
+}
+
 /** A live read fed to the machine, which judges it (landed, in sync, foreign). */
-async function observe<A>(ctx: Ctx<A>, run: RunRecord, live: LiveMarker): Promise<Step> {
+async function observe<A>(ctx: Ctx<A>, run: RunRecord, live: TimedMarker): Promise<Step> {
   const seen = await apply(ctx, run, {
     type: "MARKER_OBSERVED",
     source: "live_read",
@@ -529,6 +611,31 @@ async function drive<A>(
   return carryOn(run);
 }
 
+/**
+ * A read that is not `absent` for `write` goes to the machine. If the write is
+ * still wanted afterwards, the marker moved past it: a pending handover is
+ * aborted, a pending handback stops for the desk, and a fence is dropped (the
+ * machine reads live again). None of them is written over the marker.
+ */
+async function judge<A>(
+  ctx: Ctx<A>,
+  run: RunRecord,
+  write: WriteEffect,
+  live: TimedMarker,
+): Promise<Step> {
+  const seen = await observe(ctx, run, live);
+  if (seen.kind === "stop") return seen;
+  const after = seen.run;
+  const pending = pendingOf(after.ownership);
+  if (pending !== null && pending.generation === write.generation) {
+    if (after.ownership.state === "handover_pending")
+      return abortPending(ctx, after, ["marker-moved"]);
+    return handbackNotLanded(ctx, after, ["marker-moved"]);
+  }
+  if (after.ownership.fence?.generation === write.generation) return dropped(ctx, after, write);
+  return carryOn(after);
+}
+
 /** L1: fresh facts, the machine's guards at the pending flipAt, and a preview. */
 async function recheck<A>(ctx: Ctx<A>, run: RunRecord): Promise<readonly string[]> {
   const pending = pendingOf(run.ownership);
@@ -547,9 +654,11 @@ async function recheck<A>(ctx: Ctx<A>, run: RunRecord): Promise<readonly string[
   return [...new Set([...guards, ...previewHolds(preview)])];
 }
 
-function previewHolds(preview: PreviewResult): readonly string[] {
+/** Anything but `would-adopt` holds, `held` with no reasons included (ruling E). */
+export function previewHolds(preview: PreviewResult): readonly string[] {
   if (preview.status === "would-adopt") return [];
-  return preview.status === "held" ? preview.holds : [preview.status];
+  if (preview.status !== "held") return [preview.status];
+  return preview.holds.length > 0 ? preview.holds : ["held"];
 }
 
 function sendingStep(run: RunRecord): RunStep {
@@ -560,8 +669,9 @@ function sendingStep(run: RunRecord): RunStep {
 
 /**
  * Send one marker write the machine asked for: a pending flip's or a fence.
- * A handover send needs a passing L1 first, every time. The deadline is checked
- * again after the save, right before the request leaves.
+ * A handover send needs a passing L1 first, every time. Then a live read: only a
+ * marker on which the write is `absent` is written over (ruling A). The deadline
+ * is checked again after the save, right before the request leaves.
  */
 async function deliver<A>(ctx: Ctx<A>, run: RunRecord, write: WriteEffect): Promise<Step> {
   const pending = pendingOf(run.ownership);
@@ -572,22 +682,31 @@ async function deliver<A>(ctx: Ctx<A>, run: RunRecord, write: WriteEffect): Prom
     if (failed.length > 0) return abortPending(ctx, run, failed);
   }
   if (past()) return dropped(ctx, run, write);
-  const sending: RunRecord = {
-    ...run,
-    step: sendingStep(run),
-    writeSent: run.writeSent || ownWrite,
-  };
-  await ctx.ports.save(sending);
-  if (past()) return dropped(ctx, sending, write);
-  const response = await ctx.ports.writeMarker(write).catch(noResponse);
-  if (response.status === "ok") return observe(ctx, sending, response);
-  if (response.failure === "key_in_use" || response.failure === "rate_limited")
-    await ctx.ports.sleepUntil(ctx.ports.now() + WRITE_BACKOFF_SECONDS);
-  // Never assume an unknown outcome: read the marker back before deciding.
-  return withLive(ctx, sending, (live) => {
-    const seen = classify(live.marker, write);
-    if (seen !== "absent") return observe(ctx, sending, live);
-    return notLanded(ctx, sending, write, response.failure, live);
+  return withLive(ctx, run, async (before) => {
+    if (classify(before.marker, write, run.ownership) !== "absent")
+      return judge(ctx, run, write, before);
+    const sending: RunRecord = {
+      ...run,
+      step: sendingStep(run),
+      writeSent: run.writeSent || ownWrite,
+    };
+    await ctx.ports.save(sending);
+    // Nothing left: the record says so (ruling I), so it can't report a write that never went.
+    if (past()) return dropped(ctx, { ...sending, writeSent: run.writeSent }, write);
+    const response = await ctx.ports.writeMarker(write).catch(noResponse);
+    const left: RunRecord = ownWrite ? { ...sending, writeLeft: true } : sending;
+    if (ownWrite) await ctx.ports.save(left);
+    if (response.status === "ok" && response.landedAt !== null)
+      return observe(ctx, left, { marker: response.marker, landedAt: response.landedAt });
+    const failure: MarkerWriteFailure = response.status === "ok" ? "timeout" : response.failure;
+    if (failure === "key_in_use" || failure === "rate_limited")
+      await ctx.ports.sleepUntil(ctx.ports.now() + WRITE_BACKOFF_SECONDS);
+    // Never assume an unknown outcome: read the marker back before deciding.
+    return withLive(ctx, left, (after) =>
+      classify(after.marker, write, left.ownership) === "absent"
+        ? notLanded(ctx, left, write, failure, 0)
+        : judge(ctx, left, write, after),
+    );
   });
 }
 
@@ -601,38 +720,13 @@ async function dropped<A>(ctx: Ctx<A>, run: RunRecord, write: WriteEffect): Prom
   return drive(ctx, result.run, result.result.effects);
 }
 
-/**
- * The live read shows the write absent. A pending flip's failure goes to the
- * machine with fresh facts and the marker just read; a fence's goes without.
- * Unreadable facts abort a handover (abort reads live first) and are retried for
- * a handback until its deadline.
- */
-async function notLanded<A>(
+async function failWrite<A>(
   ctx: Ctx<A>,
   run: RunRecord,
   write: WriteEffect,
   failure: MarkerWriteFailure,
-  live: LiveMarker,
+  facts: TransitionFacts | null,
 ): Promise<Step> {
-  const pending = pendingOf(run.ownership);
-  let facts: TransitionFacts | null = null;
-  if (pending !== null && pending.generation === write.generation) {
-    const gathered = await gatherOrMissing(ctx);
-    if (!gathered.ok) {
-      if (run.ownership.state === "handover_pending")
-        return abortPending(ctx, run, [gathered.missing]);
-      if (ctx.ports.now() + HANDBACK_RETRY_SECONDS < pending.deadline) {
-        await ctx.ports.sleepUntil(ctx.ports.now() + HANDBACK_RETRY_SECONDS);
-        return withLive(ctx, run, (again) =>
-          classify(again.marker, write) === "absent"
-            ? notLanded(ctx, run, write, failure, again)
-            : observe(ctx, run, again),
-        );
-      }
-      return needsOperator(ctx, run, "handback-not-landed", [gathered.missing]);
-    }
-    facts = { ...gathered.transition, liveMarker: live.marker };
-  }
   const failed = await apply(ctx, run, {
     type: "MARKER_WRITE_FAILED",
     generation: write.generation,
@@ -645,54 +739,122 @@ async function notLanded<A>(
 }
 
 /**
- * Cancel a handover flip that is still pending. The live read comes first: a
- * write that landed after an earlier absent read is observed, never fenced.
+ * The live read shows the write absent. A fence's failure goes to the machine as
+ * is: the read just now was in sync and below it, and the retry reads again before
+ * it goes. A pending flip's goes with fresh facts and a live read taken after them
+ * (ruling B), so a write that landed meanwhile is committed, never fenced.
+ * Unreadable facts abort a handover (abort reads live first) and are retried for
+ * a handback.
+ */
+async function notLanded<A>(
+  ctx: Ctx<A>,
+  run: RunRecord,
+  write: WriteEffect,
+  failure: MarkerWriteFailure,
+  tries: number,
+): Promise<Step> {
+  const pending = pendingOf(run.ownership);
+  if (pending === null || pending.generation !== write.generation)
+    return failWrite(ctx, run, write, failure, null);
+  const gathered = await gatherOrMissing(ctx);
+  if (!gathered.ok) {
+    if (run.ownership.state === "handover_pending")
+      return abortPending(ctx, run, [gathered.missing]);
+    return retryHandback(ctx, run, pending.deadline, tries, gathered.missing, (next) =>
+      withLive(
+        ctx,
+        run,
+        (again) =>
+          classify(again.marker, write, run.ownership) === "absent"
+            ? notLanded(ctx, run, write, failure, next)
+            : judge(ctx, run, write, again),
+        next,
+      ),
+    );
+  }
+  return withLive(
+    ctx,
+    run,
+    (fresh) =>
+      classify(fresh.marker, write, run.ownership) === "absent"
+        ? failWrite(ctx, run, write, failure, {
+            ...gathered.transition,
+            liveMarker: fresh.marker,
+          })
+        : judge(ctx, run, write, fresh),
+    tries,
+  );
+}
+
+/**
+ * Cancel a handover flip that is still pending. The live read goes to the machine
+ * first: a write that landed after an earlier absent read is committed, never
+ * fenced. The reasons are saved with the abort, so a resume reports them.
  */
 async function abortPending<A>(ctx: Ctx<A>, run: RunRecord, why: readonly string[]): Promise<Step> {
-  const write = pendingWrite(run.ownership);
   return withLive(ctx, run, async (live) => {
-    if (write !== null && classify(live.marker, write) !== "absent") return observe(ctx, run, live);
-    const aborted = await apply(ctx, run, {
-      type: "ABORT_REQUESTED",
-      at: ctx.ports.now(),
-      reason: "L1 re-check failed",
-      liveMarker: live.marker,
-    });
+    const seen = await observe(ctx, run, live);
+    if (seen.kind === "stop") return seen;
+    if (seen.run.ownership.state !== "handover_pending") return settleHandover(ctx, seen.run, why);
+    const aborted = await apply(
+      ctx,
+      seen.run,
+      {
+        type: "ABORT_REQUESTED",
+        at: ctx.ports.now(),
+        reason: "L1 re-check failed",
+        liveMarker: live.marker,
+      },
+      () => ({ abortReasons: why }),
+    );
     if (aborted.result.outcome === "rejected")
       return needsOperator(ctx, aborted.run, "abort-rejected", aborted.result.reasons);
     const settled = await drive(ctx, aborted.run, aborted.result.effects);
     if (settled.kind === "stop") return settled;
-    return settleHandover(ctx, settled.run, why);
+    return settleHandover(ctx, settled.run);
   });
 }
 
 /**
  * Where a handover flip ended. Committed → adopt at flipAt. Settled back on
- * Rails → if a write went out, one last live read after the deadline and grace,
- * so a late landing becomes a conflict for the desk, not a silent CB owner.
+ * Rails → if a write may have gone out, one last live read at flipAt plus the
+ * marker cache (ruling F), so a late landing stops for the desk, never a silent
+ * CB owner and never a late adoption.
  */
 async function settleHandover<A>(
   ctx: Ctx<A>,
   run: RunRecord,
-  why: readonly string[],
+  extra: readonly string[] = [],
 ): Promise<Step> {
   const { ownership } = run;
   if (ownership.state === "conflict")
     return needsOperator(ctx, run, "ownership-conflict", [ownership.conflict.reason]);
-  if (ownership.state === "cb_owned") return adoptAtFlip(ctx, { ...run, step: "committed" });
+  if (ownership.state === "cb_owned") return adoptAtFlip(ctx, { ...run, step: "committed" }, false);
   if (ownership.state !== "rails_owned") return needsOperator(ctx, run, "flip-unsettled");
+  const why = [...new Set([...run.abortReasons, ...extra])];
   if (!run.writeSent) return finish(ctx, run, { kind: "aborted-before-write", reasons: why });
-  if (run.deadline === null) return needsOperator(ctx, run, "deadline-unknown");
-  await sleepPast(ctx, run.deadline + LANDING_GRACE_SECONDS);
+  if (run.flipAt === null) return needsOperator(ctx, run, "flip-time-unknown");
+  if (!(await sleepPast(ctx, run.flipAt + ctx.policy.markerCacheTtlSeconds)))
+    return needsOperator(ctx, run, "grace-read-early");
   return withLive(ctx, run, async (live) => {
     const seen = await observe(ctx, run, live);
     if (seen.kind === "stop") return seen;
-    if (seen.run.ownership.state === "rails_owned")
-      return finish(ctx, seen.run, {
-        kind: "write-not-landed",
-        reasons: why.length > 0 ? why : ["not-confirmed"],
+    const after = seen.run;
+    const settled = after.ownership;
+    if (settled.state === "conflict")
+      return needsOperator(ctx, after, "ownership-conflict", [settled.conflict.reason]);
+    if (settled.state !== "rails_owned")
+      return needsOperator(ctx, after, "landed-after-settle", [settled.state]);
+    // Saved before the send but never answered (a crash): it may or may not have left.
+    if (!after.writeLeft)
+      return finish(ctx, after, {
+        kind: "aborted-before-write",
+        reasons: [...why, "send-unconfirmed"],
       });
-    return settleHandover(ctx, seen.run, why);
+    return finish(ctx, after, {
+      kind: "write-not-landed",
+      reasons: why.length > 0 ? why : ["not-confirmed"],
+    });
   });
 }
 
@@ -750,8 +912,12 @@ async function sendHandover<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
   return settleHandover(ctx, sent.run, sent.run.writeSent ? [] : ["deadline-passed-unsent"]);
 }
 
-/** §2 step 6: at flipAt, adopt with the live ownership read on every attempt, then read back. */
-async function adoptAtFlip<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
+/**
+ * §2 step 6: at flipAt, adopt with the live ownership read on every attempt, then
+ * read back. `resumed` is a run that crashed inside this step: its adoption may
+ * already have committed, so unreadable facts stop for the desk (ruling D).
+ */
+async function adoptAtFlip<A>(ctx: Ctx<A>, run: RunRecord, resumed: boolean): Promise<Step> {
   const { flipAt } = run;
   if (flipAt === null) return needsOperator(ctx, run, "flip-time-unknown");
   const adopting: RunRecord = { ...run, step: "adopting" };
@@ -759,7 +925,11 @@ async function adoptAtFlip<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
   // Adopting before flipAt would read Rails as the owner and hand back for nothing.
   if (!(await sleepPast(ctx, flipAt))) return needsOperator(ctx, adopting, "clock-before-flip");
   const facts = await gatherOrMissing(ctx);
-  if (!facts.ok) return held(ctx, adopting, [facts.missing]);
+  if (!facts.ok) {
+    if (!resumed) return held(ctx, adopting, [facts.missing]);
+    ctx.ports.alert("handover-adoption-state-unknown", { customerId: run.customerId });
+    return needsOperator(ctx, adopting, "adoption-state-unknown", [facts.missing]);
+  }
   const readOwnership = async () => {
     const live = await ctx.ports.readLive();
     return {
@@ -802,18 +972,18 @@ async function held<A>(ctx: Ctx<A>, run: RunRecord, holds: readonly string[]): P
  * Hand the customer straight back (ruling 2). Our own marker write is a Stripe
  * event, so the settle guard can refuse at first: the try is saved, then the
  * loop waits it out and asks again. Any other refusal stops for the desk.
+ * Unreadable facts are retried on their own count: `handbackTries` counts settle
+ * waits only.
  */
-async function handBack<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
+async function handBack<A>(ctx: Ctx<A>, run: RunRecord, factsTries = 0): Promise<Step> {
   const backing: RunRecord = { ...run, step: "handing-back" };
   await ctx.ports.save(backing);
   const facts = await gatherOrMissing(ctx);
   if (!facts.ok) {
-    if (run.handbackTries >= HANDBACK_SETTLE_TRIES)
+    if (factsTries >= HANDBACK_FACTS_TRIES)
       return needsOperator(ctx, backing, "handback-facts-unreadable", [facts.missing]);
-    const waiting: RunRecord = { ...backing, handbackTries: run.handbackTries + 1 };
-    await ctx.ports.save(waiting);
     await ctx.ports.sleepUntil(ctx.ports.now() + HANDBACK_RETRY_SECONDS);
-    return handBack(ctx, waiting);
+    return handBack(ctx, backing, factsTries + 1);
   }
   const requested = await apply(
     ctx,
@@ -828,6 +998,7 @@ async function handBack<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
       step: "handback-sending",
       deadline: pendingOf(record)?.deadline ?? null,
       writeSent: false,
+      writeLeft: false,
     }),
   );
   if (requested.result.outcome !== "rejected") return sendHandback(ctx, requested.run);
@@ -860,12 +1031,37 @@ async function settleHandback<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
   const { ownership } = run;
   if (ownership.state === "conflict")
     return needsOperator(ctx, run, "ownership-conflict", [ownership.conflict.reason]);
-  if (ownership.state !== "rails_owned") {
-    ctx.ports.alert("handover-handback-not-landed", { customerId: run.customerId });
-    return needsOperator(ctx, run, "handback-not-landed", [ownership.state]);
+  if (ownership.state === "rails_owned") return handedBack(ctx, run);
+  return handbackNotLanded(ctx, run, [ownership.state]);
+}
+
+/**
+ * A handback that ends not landed reads the marker once more first (ruling I): a
+ * write that landed after all is a handback, and anything else goes to the desk.
+ */
+async function handbackNotLanded<A>(
+  ctx: Ctx<A>,
+  run: RunRecord,
+  why: readonly string[],
+): Promise<Step> {
+  const live = await readLiveOrNull(ctx);
+  let last = run;
+  if (live !== null) {
+    const seen = await observe(ctx, run, live);
+    if (seen.kind === "stop") return seen;
+    last = seen.run;
+    const { ownership } = last;
+    if (ownership.state === "rails_owned") return handedBack(ctx, last);
+    if (ownership.state === "conflict")
+      return needsOperator(ctx, last, "ownership-conflict", [ownership.conflict.reason]);
   }
+  ctx.ports.alert("handover-handback-not-landed", { customerId: run.customerId });
+  return needsOperator(ctx, last, "handback-not-landed", why);
+}
+
+async function handedBack<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
   const from = run.flipAt;
-  const to = ownership.timeline.at(-1)?.since;
+  const to = run.ownership.timeline.at(-1)?.since;
   if (from === null || to === undefined) return needsOperator(ctx, run, "window-unknown");
   return finish(ctx, run, {
     kind: "handed-back",
@@ -876,20 +1072,79 @@ async function settleHandback<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
   });
 }
 
-/** A resumed sending step: what went out before the crash is read back first. */
-function resumeSending<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
-  const write = pendingWrite(run.ownership);
-  const handback = run.step === "handback-sending";
-  if (write === null) return handback ? settleHandback(ctx, run) : settleHandover(ctx, run, []);
-  return withLive(ctx, run, async (live) => {
-    if (classify(live.marker, write) !== "absent") {
-      const seen = await observe(ctx, run, live);
-      if (seen.kind === "stop") return seen;
-      return handback ? settleHandback(ctx, seen.run) : settleHandover(ctx, seen.run, []);
-    }
-    // Not landed: a handover goes through L1 again with fresh facts (deliver runs it).
-    return handback ? sendHandback(ctx, run) : sendHandover(ctx, run);
+/**
+ * A resumed handback still pending (ruling A, Sol B4): it is driven again through
+ * the machine, so the guards re-run on facts read now. Our own earlier write can
+ * trip the settle guard, so that one refusal is waited out while the deadline
+ * allows; any other refusal cancels the handback and the desk hears.
+ */
+async function redriveHandback<A>(ctx: Ctx<A>, run: RunRecord, tries: number): Promise<Step> {
+  const pending = pendingOf(run.ownership);
+  if (run.ownership.state !== "handback_pending" || pending === null)
+    return settleHandback(ctx, run);
+  const facts = await gatherOrMissing(ctx);
+  if (!facts.ok)
+    return retryHandback(ctx, run, pending.deadline, tries, facts.missing, (next) =>
+      redriveHandback(ctx, run, next),
+    );
+  const refused = transitionRejections({
+    direction: "handback",
+    facts: facts.transition,
+    record: run.ownership,
+    policy: ctx.policy,
+    at: ctx.ports.now(),
+    flipAt: pending.flipAt,
   });
+  const last = facts.transition.lastStripeEventAt;
+  if (
+    refused.length > 0 &&
+    refused.every((reason) => reason === "recent_stripe_activity") &&
+    last !== null &&
+    last + ctx.policy.eventSettleSeconds < pending.deadline &&
+    tries < HANDBACK_RETRY_LIMIT
+  ) {
+    await sleepPast(ctx, last + ctx.policy.eventSettleSeconds);
+    return redriveHandback(ctx, run, tries + 1);
+  }
+  const requested = await apply(ctx, run, {
+    type: "HANDBACK_REQUESTED",
+    batchId: run.batchId,
+    at: ctx.ports.now(),
+    facts: facts.transition,
+  });
+  if (requested.result.outcome === "rejected")
+    return needsOperator(ctx, requested.run, "handback-refused", requested.result.reasons);
+  const sent = await drive(ctx, requested.run, requested.result.effects);
+  if (sent.kind === "stop") return sent;
+  return settleHandback(ctx, sent.run);
+}
+
+/**
+ * A resumed sending step: the live marker goes to the machine first, and a write
+ * is sent again only if the flip is still pending afterwards (ruling A).
+ */
+function resumeSending<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
+  const handback = run.step === "handback-sending";
+  return withLive(ctx, run, async (live) => {
+    const seen = await observe(ctx, run, live);
+    if (seen.kind === "stop") return seen;
+    const after = seen.run;
+    if (after.ownership.state === "handback_pending") return redriveHandback(ctx, after, 0);
+    // Still pending: a handover goes through L1 again with fresh facts (deliver runs it).
+    if (after.ownership.state === "handover_pending") return sendHandover(ctx, after);
+    return handback ? settleHandback(ctx, after) : settleHandover(ctx, after);
+  });
+}
+
+/**
+ * A fence saved by a cancel but never settled (a crash between the cancel and
+ * its send, ruling C): send it, or drop it past notAfter, before anything else.
+ */
+async function resumeFence<A>(ctx: Ctx<A>, run: RunRecord, write: WriteEffect): Promise<Step> {
+  const driven = await deliver(ctx, run, write);
+  if (driven.kind === "stop") return driven;
+  if (driven.run.ownership.fence !== null) return needsOperator(ctx, driven.run, "fence-unsettled");
+  return resume(ctx, driven.run);
 }
 
 /** Pick up a saved run where it stopped. Every branch reads live state before acting. */
@@ -897,6 +1152,8 @@ function resume<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
   const { ownership } = run;
   if (ownership.state === "conflict")
     return needsOperator(ctx, run, "ownership-conflict", [ownership.conflict.reason]);
+  const fence = fenceWrite(ownership);
+  if (fence !== null) return resumeFence(ctx, run, fence);
   switch (run.step) {
     case "started":
       return ownership.state === "rails_owned"
@@ -905,7 +1162,7 @@ function resume<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
     case "requested":
       return ownership.state === "handover_pending"
         ? sendHandover(ctx, run)
-        : settleHandover(ctx, run, []);
+        : settleHandover(ctx, run);
     case "write-sending":
     case "handback-sending":
       return resumeSending(ctx, run);
@@ -913,7 +1170,7 @@ function resume<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
     case "adopting":
       // A committed adoption is idempotent: a re-run returns already-adopted.
       return ownership.state === "cb_owned"
-        ? adoptAtFlip(ctx, run)
+        ? adoptAtFlip(ctx, run, run.step === "adopting")
         : needsOperator(ctx, run, "not-cb-owned", [ownership.state]);
     case "handing-back":
       return handBack(ctx, run);
@@ -936,8 +1193,10 @@ async function startOn<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
 
 /**
  * Move one customer to CourseBuilder, or resume this batch's run for it. The
- * preconditions (R5, the receipt, the drain proof) are the caller's: this runs
- * only after `checkRunnerPreconditions` passed.
+ * preconditions (R5, the receipt, the drain proof) and the per-customer lock are
+ * the caller's: this runs only after `checkRunnerPreconditions` passed. A
+ * customer whose last run stopped for the desk gets no new batch until the desk
+ * clears it (`deskCleared`).
  */
 export async function runHandover<A>(
   ports: RunnerPorts<A>,
@@ -945,24 +1204,28 @@ export async function runHandover<A>(
     readonly customerId: string;
     readonly batchId: string;
     readonly policy: OwnershipPolicy;
+    readonly deskCleared?: boolean;
   },
 ): Promise<RunOutcome> {
   const ctx: Ctx<A> = { ports, policy: input.policy };
+  const { customerId } = input;
   const fresh = {
     format: RUN_RECORD_FORMAT,
-    customerId: input.customerId,
+    customerId,
     batchId: input.batchId,
     step: "started",
     flipAt: null,
     deadline: null,
     writeSent: false,
+    writeLeft: false,
+    abortReasons: [],
     holds: [],
     handbackTries: 0,
     outcome: null,
   } as const;
   const saved = await ports.load();
   if (saved !== null) {
-    if (saved.customerId !== input.customerId || saved.ownership.customerId !== input.customerId)
+    if (saved.customerId !== customerId || saved.ownership.customerId !== customerId)
       throw new Error("The run record is another customer's");
     if (saved.batchId === input.batchId) {
       if (saved.step === "done" && saved.outcome !== null) return saved.outcome;
@@ -970,28 +1233,48 @@ export async function runHandover<A>(
       return resumed.kind === "stop" ? resumed.outcome : stopped(ctx, resumed.run);
     }
     // Another batch's run is unfinished: never start over it.
-    if (saved.step !== "done")
+    if (saved.step !== "done") {
+      ports.alert("handover-unfinished-run", { customerId, batchId: saved.batchId });
       return { kind: "needs-operator", reason: "unfinished-run", reasons: [saved.batchId] };
+    }
+    if (
+      saved.outcome !== null &&
+      DESK_STOPS.has(saved.outcome.kind) &&
+      input.deskCleared !== true
+    ) {
+      ports.alert("handover-desk-hold", {
+        customerId,
+        batchId: saved.batchId,
+        outcome: saved.outcome.kind,
+      });
+      return {
+        kind: "needs-operator",
+        reason: "desk-hold",
+        reasons: [saved.batchId, saved.outcome.kind],
+      };
+    }
     // The machine record carries on, so generations and keys are never reused.
     const next = await startOn(ctx, { ...fresh, ownership: saved.ownership });
     return next.kind === "stop" ? next.outcome : stopped(ctx, next.run);
   }
-  const live = await readLiveOrNull(ctx);
-  if (live === null) {
-    ports.alert("handover-marker-unreadable", { customerId: input.customerId });
+  const seed = await ports.readLive().catch(seedUnreadable);
+  if (seed === null) {
+    ports.alert("handover-marker-unreadable", { customerId });
     return { kind: "needs-operator", reason: "marker-unreadable", reasons: [] };
   }
-  // The watermark is Stripe's time for the read, never CourseBuilder's clock.
+  // The watermark is Stripe's time for the read, never CourseBuilder's clock. With
+  // no Stripe time it stays unset (ruling H).
   const created = createOwnershipRecord({
-    customerId: input.customerId,
-    marker: live.marker,
-    at: live.landedAt,
+    customerId,
+    marker: seed.marker,
+    at: seed.landedAt ?? ports.now(),
   });
-  const run: RunRecord = { ...fresh, ownership: created.record };
+  const ownership: OwnershipRecord =
+    seed.landedAt === null ? { ...created.record, lastObservedAt: null } : created.record;
+  const run: RunRecord = { ...fresh, ownership };
   await ports.save(run);
   for (const effect of created.effects)
-    if (effect.type === "alert")
-      ports.alert(`ownership-${effect.code}`, { customerId: input.customerId });
+    if (effect.type === "alert") ports.alert(`ownership-${effect.code}`, { customerId });
   const result = await resume(ctx, run);
   return result.kind === "stop" ? result.outcome : stopped(ctx, result.run);
 }

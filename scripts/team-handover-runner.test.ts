@@ -63,6 +63,8 @@ async function world(
     railsSourceFor?: (person: Person) => string;
     /** The source the store's map names, when it differs from the candidate list's. */
     previewSourceFor?: (person: Person) => string;
+    /** The store answers `held` with no reasons. */
+    previewHeldEmpty?: boolean;
   } = {},
 ) {
   const people = setup.people ?? [ALPHA, BETA];
@@ -205,6 +207,7 @@ async function world(
         const person = byCustomer(input.stripeCustomerId);
         if (adopted.has(person.customerId))
           return { status: "already-adopted", subscriptionId: "handover_sub_x" };
+        if (setup.previewHeldEmpty === true) return { status: "held", holds: [] };
         return {
           status: "would-adopt",
           railsSourceId: setup.previewSourceFor?.(person) ?? person.sourceId,
@@ -425,6 +428,16 @@ await test("run: a store map naming another Rails source than the candidate list
       (line) =>
         line.startsWith("  customer=cus_alpha reasons=") && line.includes("rails-source-mismatch"),
     ),
+    w.printed.join("\n"),
+  );
+  assert.deepEqual(w.writes, []);
+});
+
+await test("run: a preview held with no reasons holds the customer (ruling E)", async () => {
+  const w = await world({ people: [ALPHA], previewHeldEmpty: true });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.refused, w.printed.join("\n"));
+  assert.ok(
+    w.printed.some((line) => line === "  customer=cus_alpha reasons=held"),
     w.printed.join("\n"),
   );
   assert.deepEqual(w.writes, []);

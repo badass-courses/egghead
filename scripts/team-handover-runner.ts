@@ -175,7 +175,9 @@ function previewHolds(preview: StorePreview, adoption: AdoptionInput): readonly 
   if (preview.status === "would-adopt")
     // The Rails row read is the one adoption will close (the map's source).
     return preview.railsSourceId === adoption.railsSourceId ? [] : ["rails-source-mismatch"];
-  return preview.status === "held" ? preview.holds : [preview.status];
+  if (preview.status !== "held") return [preview.status];
+  // Anything but would-adopt holds, `held` with no reasons included (ruling E).
+  return preview.holds.length > 0 ? preview.holds : ["held"];
 }
 
 async function previewFor(deps: RunnerDeps, adoption: AdoptionInput) {

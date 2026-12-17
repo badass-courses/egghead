@@ -155,12 +155,15 @@ async function gatherOrThrow(ports: FactsPorts, candidate: Candidate): Promise<C
     raw,
     parsed: subscriptionSchema.parse(raw),
   }));
+  // The event lookback and the snapshot are Stripe time; without it, unreadable.
+  const readAt = live.landedAt;
+  if (readAt === null) return { ok: false, missing: "stripe-time-missing" };
   const team = subscriptions.find(({ parsed }) => parsed.id === stripeSubscriptionId);
   if (!team) return { ok: false, missing: "team-subscription-missing" };
   if (subscriptions.some(({ parsed }) => idOf(parsed.customer) !== customerId))
     return { ok: false, missing: "subscription-customer-mismatch" };
   const [lastStripeEventAt, rails, portalPrices] = await Promise.all([
-    stripe.lastEventAt(customerId, live.landedAt - EVENT_LOOKBACK_SECONDS),
+    stripe.lastEventAt(customerId, readAt - EVENT_LOOKBACK_SECONDS),
     ports.rails(subscriptions.map(({ parsed }) => parsed.id)),
     stripe.defaultPortalPrices(),
   ]);
@@ -201,8 +204,8 @@ async function gatherOrThrow(ports: FactsPorts, candidate: Candidate): Promise<C
   };
   snapshotSequence += 1;
   const snapshot = normalizeStripeBillingSnapshot(team.raw, {
-    id: `handover-runner-${live.landedAt}-${snapshotSequence}`,
-    createdAt: live.landedAt,
+    id: `handover-runner-${readAt}-${snapshotSequence}`,
+    createdAt: readAt,
     observedAt: ports.now() * 1000,
     kind: "subscription_update",
   });
