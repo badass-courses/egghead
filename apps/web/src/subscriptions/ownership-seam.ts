@@ -3,7 +3,7 @@ import { z } from "zod";
 import { getMembershipStripeProvider } from "../coursebuilder/stripe-provider";
 import { reportSubscriptionAlert } from "./alerts";
 import { readDeletedCustomerRecord, type DeletedCustomerRecord } from "./deleted-customers";
-import { readOwnerMarker } from "./ownership/marker";
+import { ownerAt, readOwnerMarker } from "./ownership/marker";
 import { checkoutCustomerDecision, routeStripeEvent, type EventSubject } from "./ownership/routing";
 
 // The lifecycle's one ownership question, answered by #47's marker
@@ -183,3 +183,25 @@ export function createCommandOwnership(
 }
 
 export const courseBuilderOwnsSubscription: CommandOwnership = createCommandOwnership();
+
+/** Whether CB owns a customer now (`now` in milliseconds). */
+export type LiveCustomerOwnership = (stripeCustomerId: string, now: number) => Promise<boolean>;
+
+/**
+ * Whether the customer's live timeline gives CB the customer at this moment.
+ * Unlike event routing, which asks who owned the customer when an event was
+ * created, this answer changes once a handback's flip lands. A deleted
+ * customer, or one without a recognized marker, is not CB's. A failed read
+ * throws, so the caller retries instead of guessing.
+ */
+export function createLiveCustomerOwnership(
+  read: ReadCustomerMarker = readStripeCustomerMarker,
+): LiveCustomerOwnership {
+  return async (stripeCustomerId, now) => {
+    const marker = await read(stripeCustomerId);
+    if (marker.deleted) return false;
+    return ownerAt(readOwnerMarker(marker.metadata).timeline, Math.floor(now / 1000)) === "cb";
+  };
+}
+
+export const courseBuilderOwnsCustomerNow: LiveCustomerOwnership = createLiveCustomerOwnership();

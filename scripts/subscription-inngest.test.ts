@@ -9,10 +9,16 @@ import {
 import {
   alertOnRetriesExhausted,
   handleSubscriptionBillingEvent,
+  HANDED_OVER_ROW_WAIT_MS,
+  MAX_HANDED_OVER_ROW_WAITS,
   type StepRun,
   type SubscriptionBillingDeps,
 } from "../apps/web/src/inngest/subscription-billing";
-import type { RoutedEvent } from "../apps/web/src/subscriptions/ownership-seam";
+import {
+  createLiveCustomerOwnership,
+  type CustomerMarkerRead,
+  type RoutedEvent,
+} from "../apps/web/src/subscriptions/ownership-seam";
 import { normalizeStripeBillingSnapshot } from "../apps/web/src/subscriptions/stripe-billing";
 import {
   BILLING_SIGNAL_EVENT,
@@ -88,6 +94,8 @@ function harness(overrides: Partial<SubscriptionBillingDeps> = {}, owner: "rails
       });
       return { status: "applied", subscriptionId: "local-subscription", assignedSeats: 1 };
     },
+    // An unknown customer: CB does not own it now.
+    ownsCustomerNow: async () => false,
     ...overrides,
   };
   return { run, deps, steps, routes, loads, reconciled };
@@ -964,4 +972,239 @@ await test("recording a customer.deleted wakes the waiting runs, and a failed wa
     console.error = original;
   }
   assert.match(lines.join("\n"), /alert=deleted-customer-announce-failed/);
+});
+
+// Team seats S5 runner, first commit: a handed-over team has no checkout
+// metadata, so a missing row used to be acknowledged at once. While CB owns the
+// customer now, the function now sleeps and reconciles again.
+await test("S5 retry: the handed-over row wait spans at least two hours", () => {
+  assert.ok(HANDED_OVER_ROW_WAIT_MS * MAX_HANDED_OVER_ROW_WAITS >= 2 * 60 * 60 * 1000);
+});
+
+function handedOverHarness(input: {
+  ownsAt: (check: number) => boolean;
+  readyAfterWait?: number;
+  checkoutCreatedAt?: number;
+}) {
+  const waits: number[] = [];
+  let checks = 0;
+  let reconciles = 0;
+  const h = harness({
+    reconcile: async () => {
+      reconciles += 1;
+      return input.readyAfterWait !== undefined && waits.length >= input.readyAfterWait
+        ? { status: "applied", subscriptionId: "local-subscription", assignedSeats: 1 }
+        : { status: "not-ready" };
+    },
+    ownsCustomerNow: async (stripeCustomerId) => {
+      assert.equal(stripeCustomerId, "cus_synthetic");
+      checks += 1;
+      return input.ownsAt(checks);
+    },
+  });
+  const load = h.deps.loadSnapshot;
+  h.deps.loadSnapshot = async (...args) => ({
+    ...(await load(...args)),
+    checkoutCreatedAt: input.checkoutCreatedAt,
+  });
+  const wait = async (attempt: number) => {
+    waits.push(attempt);
+  };
+  // Reconciles after the first, which found no row before any wait.
+  return { ...h, waits, wait, checks: () => checks, reconciles: () => reconciles - 1 };
+}
+
+/** Receipts go to console.info and alerts to console.error; capture both, in order. */
+async function capturedErrors<T>(work: () => Promise<T>) {
+  const lines: string[] = [];
+  const keep = (line: unknown) => {
+    lines.push(String(line));
+  };
+  const info = mock.method(console, "info", keep);
+  const error = mock.method(console, "error", keep);
+  try {
+    return { result: await work(), lines };
+  } finally {
+    info.mock.restore();
+    error.mock.restore();
+  }
+}
+
+await test("S5 retry: CB owns the customer now and has no row, so the event waits and then applies", async () => {
+  const h = handedOverHarness({ ownsAt: () => true, readyAfterWait: 2 });
+  const result = await handleSubscriptionBillingEvent(
+    updated(100),
+    h.run,
+    h.deps,
+    undefined,
+    h.wait,
+  );
+  assert.equal(result.status, "applied");
+  assert.deepEqual(h.waits, [1, 2]);
+  assert.deepEqual(
+    h.steps.filter((name) => name.includes("handover") || name.includes("live ownership")),
+    [
+      "check live ownership",
+      "reconcile subscription after handover wait 1",
+      "reconcile subscription after handover wait 2",
+    ],
+  );
+});
+
+await test("S5 retry: after the handback lands, the event is acknowledged as before", async () => {
+  const h = handedOverHarness({ ownsAt: (check) => check === 1 });
+  const { result, lines } = await capturedErrors(() =>
+    handleSubscriptionBillingEvent(updated(100), h.run, h.deps, undefined, h.wait),
+  );
+  assert.deepEqual(result, { status: "skipped", reason: "no-local-subscription" });
+  assert.deepEqual(h.waits, [1], "one wait, then the live timeline says Rails");
+  assert.equal(h.checks(), 2);
+  assert.ok(lines.some((line) => line.includes("no-local-subscription")));
+  assert.equal(
+    lines.some((line) => line.includes("handed-over-row-wait-exhausted")),
+    false,
+  );
+});
+
+await test("S5 retry: a handback during the sleep is acknowledged even if a row appeared (Sol r1 B1)", async () => {
+  // CB owns the customer before the sleep; the handback lands during it, and a
+  // row has appeared by the time the wait ends.
+  const h = handedOverHarness({ ownsAt: (check) => check === 1, readyAfterWait: 1 });
+  const { result, lines } = await capturedErrors(() =>
+    handleSubscriptionBillingEvent(updated(100), h.run, h.deps, undefined, h.wait),
+  );
+  assert.deepEqual(result, { status: "skipped", reason: "no-local-subscription" });
+  assert.deepEqual(h.waits, [1]);
+  assert.equal(h.reconciles(), 0, "never reconciled as CB after the flip");
+  assert.ok(lines.some((line) => line.includes("receipt=no-local-subscription")));
+});
+
+await test("S5 retry: a retried reconcile reads ownership again, so a handback between retries acknowledges (PR 188)", async () => {
+  // Inngest retries only the step that threw and replays every finished step
+  // from memo. CB owns the customer before the sleep and on the step's first
+  // attempt, which fails transiently; the handback lands before the retry.
+  const h = handedOverHarness({ ownsAt: (check) => check <= 2, readyAfterWait: 1 });
+  const reconcile = h.deps.reconcile;
+  let failed = false;
+  h.deps.reconcile = async (...args) => {
+    if (h.waits.length === 1 && !failed) {
+      failed = true;
+      throw new Error("transient");
+    }
+    return reconcile(...args);
+  };
+  // Memoize finished steps; retry a step that throws once, as Inngest does.
+  const memo = new Map<string, unknown>();
+  const retryingRun: StepRun = async (name, work) => {
+    if (memo.has(name)) return memo.get(name);
+    h.steps.push(name);
+    const attempt = async () => JSON.parse(JSON.stringify(await work()));
+    const value = await attempt().catch(attempt);
+    memo.set(name, value);
+    return value;
+  };
+  const { result, lines } = await capturedErrors(() =>
+    handleSubscriptionBillingEvent(updated(100), retryingRun, h.deps, undefined, h.wait),
+  );
+  assert.equal(failed, true, "the step failed once and was retried");
+  assert.deepEqual(result, { status: "skipped", reason: "no-local-subscription" });
+  assert.equal(h.checks(), 3, "the retry read ownership again");
+  assert.equal(h.reconciles(), 0, "never reconciled as CB after the handback");
+  assert.ok(lines.some((line) => line.includes("receipt=no-local-subscription")));
+});
+
+await test("S5 retry: a customer CB does not own now, and a checkout-born row, keep today's path", async () => {
+  const unknown = handedOverHarness({ ownsAt: () => false });
+  const plain = harness({ reconcile: async () => ({ status: "not-ready" }) });
+  const loadPlain = plain.deps.loadSnapshot;
+  plain.deps.loadSnapshot = async (...args) => ({
+    ...(await loadPlain(...args)),
+    checkoutCreatedAt: undefined,
+  });
+  const withWaiter = await capturedErrors(() =>
+    handleSubscriptionBillingEvent(
+      updated(100),
+      unknown.run,
+      unknown.deps,
+      undefined,
+      unknown.wait,
+    ),
+  );
+  const today = await capturedErrors(() =>
+    handleSubscriptionBillingEvent(updated(100), plain.run, plain.deps),
+  );
+  assert.deepEqual(withWaiter.result, today.result);
+  assert.deepEqual(unknown.waits, []);
+  assert.deepEqual(
+    unknown.steps.filter((name) => name !== "check live ownership"),
+    plain.steps,
+    "one ownership read, nothing else added",
+  );
+  assert.deepEqual(withWaiter.lines, today.lines);
+  // A checkout-born subscription past its 15-minute window keeps its own alert.
+  const checkout = handedOverHarness({ ownsAt: () => true, checkoutCreatedAt: 1 });
+  checkout.deps.now = () => 1000 + 15 * 60 * 1000;
+  const expired = await capturedErrors(() =>
+    handleSubscriptionBillingEvent(
+      updated(100),
+      checkout.run,
+      checkout.deps,
+      undefined,
+      checkout.wait,
+    ),
+  );
+  assert.deepEqual(expired.result, { status: "skipped", reason: "no-local-subscription" });
+  assert.deepEqual(checkout.waits, []);
+  assert.equal(checkout.checks(), 0);
+  assert.ok(expired.lines.some((line) => line.includes("checkout-row-window-expired")));
+});
+
+await test("S5 retry: waits that run out raise a value-free alert naming the event and subscription", async () => {
+  const h = handedOverHarness({ ownsAt: () => true });
+  const { result, lines } = await capturedErrors(() =>
+    handleSubscriptionBillingEvent(updated(100), h.run, h.deps, undefined, h.wait),
+  );
+  assert.deepEqual(result, { status: "skipped", reason: "no-local-subscription" });
+  assert.equal(h.waits.length, MAX_HANDED_OVER_ROW_WAITS);
+  const alerts = lines.filter((line) => line.includes("alert=handed-over-row-wait-exhausted"));
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0] ?? "", /evt_synthetic/);
+  assert.match(alerts[0] ?? "", /sub_synthetic/);
+  assert.equal(/cus_synthetic|@|example/.test(alerts[0] ?? ""), false);
+});
+
+const markerRead =
+  (metadata: Record<string, string> | "deleted") => async (): Promise<CustomerMarkerRead> =>
+    metadata === "deleted" ? { deleted: true } : { deleted: false, metadata };
+
+await test("S5 retry: live ownership reads the timeline now, not at the event's time", async () => {
+  const handedBack = {
+    egghead_owner: "rails",
+    egghead_owner_timeline: "rails@0;cb@100;rails@200",
+    egghead_owner_generation: "3",
+  };
+  assert.equal(await createLiveCustomerOwnership(markerRead(handedBack))("cus_x", 150_000), true);
+  assert.equal(await createLiveCustomerOwnership(markerRead(handedBack))("cus_x", 200_000), false);
+  assert.equal(await createLiveCustomerOwnership(markerRead({}))("cus_x", 150_000), false);
+  assert.equal(await createLiveCustomerOwnership(markerRead("deleted"))("cus_x", 150_000), false);
+});
+
+await test("S5 retry: a failed ownership read throws for Inngest to retry; it never acknowledges", async () => {
+  const h = handedOverHarness({ ownsAt: () => true });
+  h.deps.ownsCustomerNow = async () => {
+    throw new Error("stripe unavailable");
+  };
+  const { result, lines } = await capturedErrors(() =>
+    handleSubscriptionBillingEvent(updated(100), h.run, h.deps, undefined, h.wait).then(
+      () => "resolved",
+      (error: unknown) => (error instanceof Error ? error.message : "unknown"),
+    ),
+  );
+  assert.equal(result, "stripe unavailable");
+  assert.deepEqual(h.waits, []);
+  assert.equal(
+    lines.some((line) => line.includes("no-local-subscription")),
+    false,
+    "no receipt: the event is not acknowledged",
+  );
 });
