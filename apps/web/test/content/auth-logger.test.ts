@@ -1,6 +1,7 @@
 import { AdapterError, Verification } from "@auth/core/errors";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  AUTH_ERROR_TYPES,
   valueFreeAuthLogger,
   withValueFreeAuthLogger,
   type AuthLogMode,
@@ -110,5 +111,38 @@ describe("the Auth.js logger is value-free in every mode (auth-logger-redact)", 
       },
     });
     expect(line("login-only", hostile)).toBe("[auth] Sign-in failed type=unknown");
+    // Alphabetic but not one of Auth.js's: unknown, never echoed (r1 Sol B1).
+    const named = Object.assign(new Error("x"), { type: "Jane" });
+    expect(line("full", named)).toBe("[auth] Authentication failed type=unknown");
+    const lines = captured(() => {
+      // Auth.js's type admits only its codes; at runtime anything can arrive.
+      Reflect.apply(valueFreeAuthLogger("full").warn, undefined, ["janedoe"]);
+      valueFreeAuthLogger("full").warn("debug-enabled");
+    });
+    expect(lines).toEqual([
+      "[auth] Authentication warning code=unknown",
+      "[auth] Authentication warning code=debug-enabled",
+    ]);
   });
+});
+
+it("the error-type list is exactly the installed @auth/core's, so an upgrade fails here first (r1 Sol B1)", async () => {
+  const errors: Record<string, unknown> = await import("@auth/core/errors");
+  const installed = new Set(
+    Object.values(errors).flatMap((value) => {
+      const type: unknown = typeof value === "function" ? Reflect.get(value, "type") : undefined;
+      return typeof type === "string" ? [type] : [];
+    }),
+  );
+  expect([...AUTH_ERROR_TYPES].toSorted()).toEqual([...installed].toSorted());
+});
+
+it("a console that throws never throws into Auth.js (r1 Sol B2)", () => {
+  const logger = valueFreeAuthLogger("full");
+  for (const level of ["error", "warn"] as const)
+    vi.spyOn(console, level).mockImplementation(() => {
+      throw new Error("console broken");
+    });
+  expect(() => logger.error(new Verification())).not.toThrow();
+  expect(() => logger.warn("debug-enabled")).not.toThrow();
 });

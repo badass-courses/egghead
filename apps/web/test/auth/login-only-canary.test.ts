@@ -2234,16 +2234,17 @@ it.each([undefined, "0", "true", " 1"])(
     // Standard mode logs value-free too (auth-logger-redact): every level set, so
     // Auth.js never falls back to its default logger, and the line is standard's own.
     expect(Object.keys(authConfig.logger ?? {}).toSorted()).toEqual(["debug", "error", "warn"]);
-    const lines: unknown[] = [];
-    const spy = vi.spyOn(console, "error").mockImplementation((line: unknown) => {
-      lines.push(line);
+    // Every argument of every call, not just the first (r1 Sol finding).
+    const lines: unknown[][] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      lines.push(args);
     });
     try {
       authConfig.logger?.error?.(new Error(`failed for ${MEMBER}`));
     } finally {
       spy.mockRestore();
     }
-    expect(lines).toEqual(["[auth] Authentication failed type=unknown"]);
+    expect(lines).toEqual([["[auth] Authentication failed type=unknown"]]);
     expect(Object.keys(await (await request("providers")).json())).toEqual(["github", "postmark"]);
     const { getCourseBuilderAdapter } = await import("../../src/db/adapter");
     expect(Object.getOwnPropertyDescriptor(authConfig.adapter ?? {}, "createUser")?.value).toBe(
