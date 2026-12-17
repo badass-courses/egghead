@@ -64,9 +64,12 @@ it("runs the sweep in one step and returns counts, never ids", async () => {
 
 it("alerts value-free once Inngest gives up", () => {
   const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
-  alertOverCapacitySweepFailure({ error: new TypeError("secret detail") });
-  expect(log).toHaveBeenCalledWith(
-    '[egghead-subscriptions] alert=team-over-capacity-sweep-retries-exhausted {"function":"team-over-capacity-sweep","error":"TypeError"}',
-  );
-  expect(JSON.stringify(log.mock.calls)).not.toContain("secret detail");
+  // An error whose name and message are both chosen by the thrower.
+  const error = new Error("secret detail");
+  error.name = "cus_secret_name";
+  alertOverCapacitySweepFailure({ error });
+  alertOverCapacitySweepFailure({ error: "not an error" });
+  const line =
+    '[egghead-subscriptions] alert=team-over-capacity-sweep-retries-exhausted {"function":"team-over-capacity-sweep"}';
+  expect(log.mock.calls).toEqual([[line], [line]]);
 });

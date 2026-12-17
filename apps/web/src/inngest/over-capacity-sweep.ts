@@ -5,11 +5,13 @@ import { sweepOverCapacity } from "../subscriptions/over-capacity-sweep";
 export const OVER_CAPACITY_SWEEP_CRON = "TZ=UTC 41 15 * * *";
 export const OVER_CAPACITY_SWEEP_FUNCTION_ID = "team-over-capacity-sweep";
 
-/** Value-free: the error class only, never its message. */
-export function alertOverCapacitySweepFailure({ error }: { error: unknown }) {
+/**
+ * Value-free and fixed: the function id only. An error's name is set by whoever
+ * threw it, so it is not a code the desk can trust (Sol, chunk 2 r1).
+ */
+export function alertOverCapacitySweepFailure(_failure: { error: unknown }) {
   reportSubscriptionAlert("team-over-capacity-sweep-retries-exhausted", {
     function: OVER_CAPACITY_SWEEP_FUNCTION_ID,
-    error: error instanceof Error ? error.name : "UnknownError",
   });
 }
 
