@@ -16,6 +16,8 @@ const boundary = vi.hoisted(() => ({
   writes: new Array<string>(),
   tokens: new Map<string, { identifier: string; token: string; expires: Date }>(),
   fetchStripeClients: new WeakSet<object>(),
+  /** Make the token lookup fail like a dropped connection (auth-logger-redact). */
+  failTokenReads: false,
 }));
 vi.mock("next/headers", () => ({
   headers: async () => boundary.requestHeaders,
@@ -38,6 +40,12 @@ vi.mock("mysql2/promise", async (importOriginal) => {
   if (process.env["ERASURE_WIRING_MYSQL_URL"]) return importOriginal();
   async function query(input: string | { sql: string }, params: readonly unknown[] = []) {
     const sql = typeof input === "string" ? input : input.sql;
+    if (
+      boundary.failTokenReads &&
+      /egghead_VerificationToken/i.test(sql) &&
+      !sql.startsWith("insert")
+    )
+      throw new Error(`synthetic connection reset during ${sql} with ${JSON.stringify(params)}`);
     if (sql.startsWith("update `egghead_ErasureSuppression`")) return [{ affectedRows: 0 }, []];
     if (sql.includes("FROM egghead_ErasureSuppression")) return [[{ hmac: boundary.digest }], []];
     if (sql.includes("from `egghead_ErasureSuppression`"))
@@ -483,5 +491,46 @@ it.skipIf(!mysqlUrl)(
     expect(stripeReads.length).toBeGreaterThan(0);
     expect(fetchEmail).not.toHaveBeenCalled();
     expect(await tokenCount()).toBe(0);
+  },
+);
+
+// Hardening (auth-logger-redact, 2026-12-17): a failed adapter call in the real
+// email-link callback, in full-auth mode, would print the email and token
+// through Auth.js's default logger. Offline only: CI's native MySQL can't be made to fail.
+it.skipIf(Boolean(mysqlUrl))(
+  "the real email-link callback's adapter failure logs no email, token or link",
+  async () => {
+    const { NextRequest } = await import("next/server");
+    const { GET } = await import("../../src/app/api/auth/[...nextauth]/route");
+    const token = "synthetic0callback0token0f00d";
+    const lines: string[] = [];
+    const keep = (...args: unknown[]) => {
+      lines.push(
+        args.map((arg) => (typeof arg === "string" ? arg : JSON.stringify(arg))).join(" "),
+      );
+    };
+    const spies = (["error", "warn", "log", "info", "debug"] as const).map((level) =>
+      vi.spyOn(console, level).mockImplementation(keep),
+    );
+    boundary.failTokenReads = true;
+    try {
+      await GET(
+        new NextRequest(
+          `${BASE}/api/auth/callback/postmark?callbackUrl=${encodeURIComponent(BASE)}&token=${token}&email=${encodeURIComponent(NORMAL)}`,
+        ),
+      );
+    } finally {
+      boundary.failTokenReads = false;
+      for (const spy of spies) spy.mockRestore();
+    }
+    // Auth.js did log the failure, as its type only.
+    expect(lines).toContain("[auth] Authentication failed type=AdapterError");
+    for (const line of lines) {
+      expect(line).not.toContain(NORMAL);
+      expect(line).not.toContain(encodeURIComponent(NORMAL));
+      expect(line).not.toContain(token);
+      expect(line).not.toContain("[auth][details]");
+      expect(line).not.toContain("token=");
+    }
   },
 );

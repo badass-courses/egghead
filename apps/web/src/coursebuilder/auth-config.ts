@@ -12,6 +12,7 @@ import { getEggheadRuntime, isReadOnlyBeta } from "../runtime";
 import { getEnv } from "../env";
 import { claimAnonymousLessonCompletions } from "../progress/anonymous-lesson-progress";
 import { createAuthConfig } from "./auth-config-factory";
+import { withValueFreeAuthLogger } from "./auth-logger";
 import { getErasureSelfService } from "./self-service-runtime";
 import { getAuthSecret } from "./auth-secret";
 import { isEmailAuthEnabled } from "./email-auth";
@@ -131,23 +132,9 @@ const resolvedAuthConfig = createAuthConfig({
   secret: authSecret,
 }) satisfies NextAuthConfig;
 
-export const authConfig = {
-  ...resolvedAuthConfig,
-  ...(betaAuth || loginOnly
-    ? {
-        // Auth.js defaults include Error causes and adapter arguments. A failed
-        // constrained sign-in must not log credentials, links or private mailboxes.
-        logger: {
-          error: () =>
-            console.error(
-              loginOnly ? "[auth] Sign-in failed" : "[auth] Beta authentication failed",
-            ),
-          warn: () =>
-            console.warn(
-              loginOnly ? "[auth] Sign-in warning" : "[auth] Beta authentication warning",
-            ),
-          debug: () => undefined,
-        },
-      }
-    : {}),
-} satisfies NextAuthConfig;
+// Every mode logs value-free (auth-logger-redact): Auth.js's default logger
+// prints adapter args (email, token), causes and links.
+export const authConfig = withValueFreeAuthLogger(resolvedAuthConfig, {
+  betaAuth,
+  loginOnly,
+}) satisfies NextAuthConfig;
