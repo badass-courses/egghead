@@ -761,3 +761,22 @@ await test("the atomic replace leaves no temp file when the write, sync or close
     }),
   );
 });
+
+await test("the atomic replace never removes a temp file it didn't create (PR 189 r3)", async () => {
+  const out = await mkdtemp(path.join(os.tmpdir(), "handover-r3-"));
+  const file = path.join(out, "desk-case.json");
+  await writeFile(file, "old\n");
+  // Someone else's file already holds the temp name: open("wx") fails with EEXIST.
+  let taken = "";
+  const ports = {
+    open: async (...args: Parameters<typeof open>) => {
+      taken = String(args[0]);
+      await writeFile(taken, "theirs\n");
+      return open(...args);
+    },
+    rename,
+  };
+  await assert.rejects(writeReplacingForTest(file, "new\n", ports), { code: "EEXIST" });
+  assert.equal(await readFile(taken, "utf8"), "theirs\n", "left alone");
+  assert.equal(await readFile(file, "utf8"), "old\n");
+});

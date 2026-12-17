@@ -736,9 +736,11 @@ async function writeNew(file: string, text: string): Promise<boolean> {
  */
 async function writeReplacing(file: string, text: string, ports = replacePorts) {
   const temp = tempName(file);
+  let opened = false;
   let renamed = false;
   try {
     const handle = await ports.open(temp, "wx", 0o600);
+    opened = true;
     try {
       await handle.writeFile(text);
       await handle.sync();
@@ -749,7 +751,8 @@ async function writeReplacing(file: string, text: string, ports = replacePorts) 
     renamed = true;
   } finally {
     // A write, sync, close or rename that throws leaves no temp file behind (r2 S2).
-    if (!renamed) await unlink(temp).catch(() => undefined);
+    // Only a temp file this call created: an open that failed (EEXIST) made none (r3).
+    if (opened && !renamed) await unlink(temp).catch(() => undefined);
   }
 }
 
