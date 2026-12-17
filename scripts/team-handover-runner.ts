@@ -583,6 +583,14 @@ function savedAdoptedAt(record: RunRecord | null, batchId: string, kind: RunOutc
   return entry?.adoptedAt ?? null;
 }
 
+/** Whether this batch's entry says the renewal was judged at its start only (final r1). */
+function savedJudgedAtStart(record: RunRecord | null, batchId: string): boolean {
+  return (
+    record?.history.findLast((finished) => finished.batchId === batchId)?.renewalJudgedAtStart ===
+    true
+  );
+}
+
 /** When the adoption a receipt stands for committed, from the record's own entry (r3 B2). */
 function adoptionAt(record: RunRecord | null, adopted: RunReceipt): number | null {
   const entry = record?.history.findLast(
@@ -799,6 +807,7 @@ async function moveLocked(deps: RunnerDeps, args: RunnerArgs, ask: CanaryAsk, pi
     policy,
     // Canary 0's second handover reruns a customer: a desk stop needs the desk's clear.
     deskCleared: before !== null && deskClearedFor(receipts, before),
+    renewalJudgedAtStart: picked.renewalJudgedAtStart === true,
   });
   if (movedNothing(outcome)) return refusedByLoop(deps, outcome);
   const after = await runStore.load();
@@ -833,7 +842,8 @@ async function moveLocked(deps: RunnerDeps, args: RunnerArgs, ask: CanaryAsk, pi
       adoptedAt: savedAdoptedAt(after, args.batchId, outcome.kind),
       finishedAt,
       outcome,
-      renewalJudgedAtStart: picked.renewalJudgedAtStart ?? false,
+      // From the batch's entry, as a rebuild reads it (final r1).
+      renewalJudgedAtStart: savedJudgedAtStart(after, args.batchId),
     }),
   );
   deps.print(
@@ -1136,6 +1146,7 @@ async function rebuildReceipts(
             adoptedAt: fresh.adoptedAt,
             finishedAt: now,
             outcome,
+            renewalJudgedAtStart: entry.renewalJudgedAtStart === true,
           }),
     );
     return receipt === null ? [] : [receipt];

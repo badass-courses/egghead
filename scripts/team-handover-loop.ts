@@ -300,6 +300,11 @@ export type RunHistoryEntry = {
     | undefined;
   /** When adoption committed, on an adoption's entry only (r3 B2): the renewal judge's source. */
   readonly adoptedAt?: number | undefined;
+  /**
+   * A resumed --next carried on without re-judging canary 1's renewal (r3 B1):
+   * saved so a rebuilt receipt says so too (final r1). Absent means false.
+   */
+  readonly renewalJudgedAtStart?: true | undefined;
 };
 
 export type RunRecord = {
@@ -526,6 +531,7 @@ const runRecordSchema: z.ZodType<RunRecord> = z
             .strict()
             .optional(),
           adoptedAt: z.number().int().nonnegative().optional(),
+          renewalJudgedAtStart: z.literal(true).optional(),
         })
         .strict(),
     ),
@@ -676,6 +682,7 @@ const isRead = (effect: OwnershipEffect) => effect.type === "read_live_marker";
 type Ctx<A> = {
   readonly ports: RunnerPorts<A>;
   readonly policy: OwnershipPolicy;
+  readonly renewalJudgedAtStart: boolean;
 };
 
 /** Either the run carries on with this record, or it has an outcome. */
@@ -836,6 +843,7 @@ async function finish<A>(
     role: run.role,
     purpose: run.purpose,
     ...extra,
+    ...(ctx.renewalJudgedAtStart ? { renewalJudgedAtStart: true as const } : {}),
   };
   await ctx.ports.save({ ...run, step: "done", outcome, history: [...run.history, entry] });
   return { kind: "stop", outcome };
@@ -1427,7 +1435,8 @@ async function releaseAtFlip<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
   const early = await stripePast(ctx, flipAt);
   if (early !== null) return needsOperator(ctx, waiting, early);
   // The set to restore, read and saved before the release (r4 B2). A resume keeps
-  // the one it saved; a row already released has none, and proves nothing.
+  // the one it saved. No baseline, no release (final r1 D2): release() only ever
+  // runs with a saved set, so an already-released answer always has one too.
   let releasing = waiting;
   if (waiting.restore === undefined) {
     let restore: RestorationSet | null;
@@ -1436,10 +1445,9 @@ async function releaseAtFlip<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
     } catch {
       return needsOperator(ctx, waiting, "restoration-set-unreadable");
     }
-    if (restore !== null) {
-      releasing = { ...waiting, restore };
-      await ctx.ports.save(releasing);
-    }
+    if (restore === null) return noBaseline(ctx, waiting);
+    releasing = { ...waiting, restore };
+    await ctx.ports.save(releasing);
   }
   let released: ReleaseOutcome;
   try {
@@ -1479,6 +1487,25 @@ async function releaseAtFlip<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
       memberFlagsRestored: facts.memberFlagsRestored,
     },
   });
+}
+
+/**
+ * No set to restore and none saved: the row isn't adopted. Either it is already
+ * released, with nothing to prove the restoration against, or it is in no state
+ * a release fits. Neither releases (final r1 D2).
+ */
+async function noBaseline<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
+  let rowReleased: boolean;
+  try {
+    ({ rowReleased } = await ctx.ports.readBackRelease(null));
+  } catch {
+    return needsOperator(ctx, run, "restoration-set-unreadable");
+  }
+  return needsOperator(
+    ctx,
+    run,
+    rowReleased ? "release-restore-set-missing" : "restoration-set-missing",
+  );
 }
 
 /** The read-back facts that failed, as codes. */
@@ -1664,6 +1691,8 @@ type RunInput = {
   readonly policy: OwnershipPolicy;
   /** The desk cleared this customer's last stop (a `desk-cleared` receipt names its batch). */
   readonly deskCleared?: boolean;
+  /** The caller carried on without re-judging the renewal (r3 B1); saved on the entry. */
+  readonly renewalJudgedAtStart?: boolean;
 };
 
 /**
@@ -1692,7 +1721,11 @@ async function runCustomer<A>(
   input: RunInput,
   purpose: RunPurpose,
 ): Promise<RunOutcome> {
-  const ctx: Ctx<A> = { ports, policy: input.policy };
+  const ctx: Ctx<A> = {
+    ports,
+    policy: input.policy,
+    renewalJudgedAtStart: input.renewalJudgedAtStart === true,
+  };
   const { customerId } = input;
   const fresh: Omit<RunRecord, "ownership"> = {
     format: RUN_RECORD_FORMAT,

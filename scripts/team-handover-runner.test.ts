@@ -2399,3 +2399,84 @@ await test("run: a release rebuild with no saved set stays blocked (r4 B2)", asy
     'alert=handover-runner-refused {"reasons":"receipt-rebuild-blocked,rebuild-restore-set-missing"}',
   );
 });
+
+await test("run: a rebuilt run receipt copies renewalJudgedAtStart from the batch's entry (final r1)", async () => {
+  const w = await renewedCanaryOne();
+  const next = w.args({ ask: { kind: "next" }, batchId: "batch-6" });
+  const betaSent = () => w.writes.some((write) => write.startsWith("cus_beta:"));
+  await assert.rejects(runRunner(next, crashingSleep(w, betaSent)));
+  w.renewal.rowPeriodEnd = T0 + 14 * DAY;
+  // The resume carries on, but its receipt can't be written: the fallback is on file.
+  const name = path.join(w.out, "receipt-run-cus__beta-batch-6.json");
+  const blocked: RunnerDeps = {
+    ...w.deps,
+    readBack: async (subscriptionId) => {
+      await mkdir(name, { recursive: true });
+      return w.deps.readBack(subscriptionId);
+    },
+  };
+  assert.equal(await runRunner(next, blocked), EXIT.moved, w.printed.join("\n"));
+  await rmdir(name);
+  const entry = (await fileRunStore(w.out, "cus_beta").load())?.history.at(-1);
+  assert.equal(entry?.batchId, "batch-6");
+  assert.equal(entry.renewalJudgedAtStart, true, "saved on the entry");
+  const clear = w.args({
+    ask: { kind: "desk-clear", customerId: "cus_beta", clearedBy: "egghead-desk" },
+    batchId: "clear-1",
+  });
+  assert.equal(await runRunner(clear, w.deps), EXIT.moved, w.printed.join("\n"));
+  const rebuilt = (await loadReceipts(w.out)).find(
+    (receipt) => receipt.kind === "run" && receipt.batchId === "batch-6",
+  );
+  assert.ok(rebuilt?.kind === "run");
+  assert.equal(rebuilt.renewalJudgedAtStart, true, "from the entry, not defaulted");
+});
+
+await test("run: a rebuilt release-mismatch receipt stays a mismatch and opens its desk case (final r1 Sol B3)", async () => {
+  const w = await world({ people: [ALPHA] });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  const unrestored: RunnerDeps = {
+    ...w.deps,
+    readBackRelease: async (subscriptionId, expected) => {
+      await w.deps.readBackRelease(subscriptionId, expected);
+      return { rowReleased: true, importedGrantsReopened: false, memberFlagsRestored: true };
+    },
+  };
+  // Neither receipt records: the run receipt (which opens the desk case) and the planned one.
+  const names = [
+    "receipt-run-cus__alpha-batch-2.json",
+    "receipt-handed-back-planned-cus__alpha-batch-2.json",
+  ].map((name) => path.join(w.out, name));
+  const blocked: RunnerDeps = {
+    ...unrestored,
+    readBackRelease: async (subscriptionId, expected) => {
+      await Promise.all(names.map((name) => mkdir(name, { recursive: true })));
+      return unrestored.readBackRelease(subscriptionId, expected);
+    },
+  };
+  await runRunner(w.args({ ask: handback(), batchId: "batch-2" }), blocked);
+  await Promise.all(names.map((name) => rmdir(name)));
+  const saved = await fileRunStore(w.out, "cus_alpha").load();
+  assert.equal(saved?.outcome?.kind, "release-mismatch");
+  const clear = w.args({
+    ask: { kind: "desk-clear", customerId: "cus_alpha", clearedBy: "egghead-desk" },
+    batchId: "clear-1",
+  });
+  const cases = async () =>
+    (await w.files()).filter(({ name }) => name.startsWith("desk-case-")).map(({ name }) => name);
+  const casesBefore = await cases();
+  await runRunner(clear, unrestored);
+  assert.ok(
+    w.printed.includes("receipt rebuilt customer=cus_alpha batch=batch-2 outcome=release-mismatch"),
+    w.printed.join("\n"),
+  );
+  const receipts = await loadReceipts(w.out);
+  const planned = receipts.find((r) => r.kind === "handed-back-planned");
+  assert.ok(planned?.kind === "handed-back-planned");
+  assert.equal(planned.importedGrantsReopened, false, "claims no restoration");
+  const run = receipts.find((r) => r.kind === "run" && r.batchId === "batch-2");
+  assert.ok(run?.kind === "run");
+  assert.equal(run.outcome.kind, "release-mismatch", "stays a mismatch");
+  const opened = (await cases()).filter((name) => !casesBefore.includes(name));
+  assert.deepEqual(opened, ["desk-case-run-cus__alpha-batch-2.json"], "its desk case opened");
+});

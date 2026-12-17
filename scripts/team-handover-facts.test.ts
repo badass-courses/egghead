@@ -783,7 +783,7 @@ await test("stripe: a paid invoice's lines past its first page are read to the e
 // ---------------------------------------------------------------------------
 // Chunk 3 r1 item 15: one shared, incremental, bounded events read
 
-await test("stripe: the events read is shared across customers, and only newer events are read again (item 15)", async () => {
+await test("stripe: every events read re-reads its whole window, so a late event in an earlier second is caught (final r1 D1)", async () => {
   let feed = [
     { id: "evt_a", created: NOW - 100, data: { object: { id: "in_1", customer: "cus_a" } } },
     { id: "evt_b", created: NOW - 50, data: { object: { id: "in_2", customer: "cus_b" } } },
@@ -798,18 +798,16 @@ await test("stripe: the events read is shared across customers, and only newer e
       .filter(({ url }) => url.pathname === "/v1/events")
       .map(({ url }) => Number(url.searchParams.get("created[gte]")));
   assert.equal(await stripe.lastEventAt("cus_a", NOW - 3600), NOW - 100);
-  // A second customer in the same run: only what is newer than the newest seen.
+  assert.equal(await stripe.lastEventAt("cus_c", NOW - 3600), null);
+  // An event created before the newest seen turns up only now.
   feed = [
-    { id: "evt_c", created: NOW - 50, data: { object: { id: "in_3", customer: "cus_c" } } },
     ...feed,
+    { id: "evt_late", created: NOW - 80, data: { object: { id: "in_3", customer: "cus_c" } } },
   ];
-  assert.equal(await stripe.lastEventAt("cus_b", NOW - 3600), NOW - 50);
-  assert.equal(await stripe.lastEventAt("cus_c", NOW - 3600), NOW - 50, "same second, still seen");
-  assert.deepEqual(windows(), [NOW - 3600, NOW - 50, NOW - 50]);
-  // A later window is served from what was read; an earlier one is read whole again.
+  assert.equal(await stripe.lastEventAt("cus_c", NOW - 3600), NOW - 80, "the late event counts");
+  // Every read asks for its own whole window, never a narrower one.
   assert.equal(await stripe.lastEventAt("cus_a", NOW - 75), null);
-  assert.equal(await stripe.lastEventAt("cus_a", NOW - 7200), NOW - 100);
-  assert.deepEqual(windows(), [NOW - 3600, NOW - 50, NOW - 50, NOW - 50, NOW - 7200]);
+  assert.deepEqual(windows(), [NOW - 3600, NOW - 3600, NOW - 3600, NOW - 75]);
 });
 
 await test("stripe: the events read takes 10 pages, and past them fails closed list-too-long (item 15)", async () => {

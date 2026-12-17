@@ -222,29 +222,25 @@ export function createRunnerStripe(
     readonly object: z.infer<typeof eventSchema>["data"]["object"];
   };
   /**
-   * The run's one events read (item 15), shared by every customer: the window
-   * is read once, then only what is newer is read again. Events never change
-   * once created, so a cached one stands. Each read is bounded on its own.
+   * The account-wide events read (item 15): every call reads its whole window
+   * [since, now] again, bounded at MAX_EVENT_PAGES. Nothing establishes that
+   * Stripe makes events visible in `created` order, so a cursor from the newest
+   * seen could miss a late event in an earlier second (final r1 D1): a read
+   * never narrows its window. Deduped by id, in case a page boundary repeats one.
    */
-  let eventCache: { readonly from: number; readonly seen: readonly SeenEvent[] } | null = null;
   async function readEvents(since: number): Promise<readonly SeenEvent[]> {
-    const parse = (raw: unknown): SeenEvent => {
+    const read = await all("/v1/events", { "created[gte]": String(since) }, MAX_EVENT_PAGES);
+    const byId = new Map<string, SeenEvent>();
+    for (const raw of read) {
       const event = eventSchema.safeParse(raw);
       if (!event.success) throw new RunnerStripeReadError("event-shape");
-      return { id: event.data.id, created: event.data.created, object: event.data.data.object };
-    };
-    if (eventCache === null || since < eventCache.from) {
-      const read = await all("/v1/events", { "created[gte]": String(since) }, MAX_EVENT_PAGES);
-      eventCache = { from: since, seen: read.map(parse) };
-    } else {
-      // From the newest second already seen, so one created in that same second still counts.
-      const newest = Math.max(eventCache.from, ...eventCache.seen.map((event) => event.created));
-      const read = await all("/v1/events", { "created[gte]": String(newest) }, MAX_EVENT_PAGES);
-      const known = new Set(eventCache.seen.map((event) => event.id));
-      const fresh = read.map(parse).filter((event) => !known.has(event.id));
-      eventCache = { from: eventCache.from, seen: [...fresh, ...eventCache.seen] };
+      byId.set(event.data.id, {
+        id: event.data.id,
+        created: event.data.created,
+        object: event.data.data.object,
+      });
     }
-    return eventCache.seen.filter((event) => event.created >= since);
+    return [...byId.values()];
   }
 
   /** Charge and payment-intent customers, read once per run: they never change. */

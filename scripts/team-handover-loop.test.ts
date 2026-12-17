@@ -133,6 +133,8 @@ function scenario(
     releaseFacts?: ReleaseFacts;
     /** The restoration-set read throws. */
     restoreFails?: boolean;
+    /** The restoration-set read finds no adopted row. */
+    restoreNull?: boolean;
   } = {},
 ) {
   let clock = setup.start ?? T0;
@@ -309,7 +311,7 @@ function scenario(
     restorationSet: async () => {
       log.push("restore");
       if (setup.restoreFails === true) throw new Error("db down");
-      return releases > 0 ? null : RESTORE;
+      return releases > 0 || setup.restoreNull === true ? null : RESTORE;
     },
     readBackRelease: async (expected) => {
       log.push("release-readback");
@@ -1830,4 +1832,35 @@ await test("S5 loop r4 B2: a resume after the release reads back against the sav
   assert.deepEqual(await blind.run(), ADOPTED);
   assert.equal(kind(await blind.handBack()), "needs-operator:restoration-set-unreadable");
   assert.equal(blind.releases(), 0, "nothing released");
+});
+
+await test("S5 loop final r1 D2: no baseline, no release", async () => {
+  // The row isn't adopted and isn't released: stop before release().
+  const s = scenario({
+    restoreNull: true,
+    releaseFacts: { rowReleased: false, importedGrantsReopened: false, memberFlagsRestored: false },
+  });
+  assert.deepEqual(await s.run(), ADOPTED);
+  assert.equal(kind(await s.handBack()), "needs-operator:restoration-set-missing");
+  assert.equal(s.releases(), 0, "nothing released");
+  assert.equal(s.memory.at(-1)?.restore, undefined);
+
+  // Already released with no saved set: nothing to prove it against.
+  const late = scenario({ restoreNull: true });
+  assert.deepEqual(await late.run(), ADOPTED);
+  assert.equal(kind(await late.handBack()), "needs-operator:release-restore-set-missing");
+  assert.equal(late.releases(), 0, "release() never runs without a saved set");
+  assert.deepEqual(late.restoreSeen, [null], "only the row-released probe");
+});
+
+await test("S5 loop final r1 Opus 5: adoptedAt comes from adopt(), never from a preview's already-adopted", async () => {
+  const s = scenario({
+    adopt: () => ({
+      status: "already-adopted",
+      subscriptionId: "handover_sub_x",
+      adoptedAt: T0 + 7,
+    }),
+  });
+  assert.deepEqual(await s.run(), ADOPTED);
+  assert.equal(s.memory.at(-1)?.history.at(-1)?.adoptedAt, T0 + 7);
 });
