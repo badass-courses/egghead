@@ -3,7 +3,7 @@
 // case, and the value-free pass over everything it printed, alerted and wrote
 // (s5-runner-scoping.svx §2–§5).
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rmdir, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -27,6 +27,7 @@ import {
   fileKey,
   loadReceipts,
   ReceiptExistsError,
+  parseReceipt,
   recordReceipt,
 } from "./team-handover-receipts";
 import {
@@ -108,6 +109,13 @@ async function world(
     releaseFacts?: ReleaseFacts;
     /** Map rows for a customer's subscriptions, by count call (default: one per person named). */
     mapRows?: (call: number, ids: readonly string[], clock: number) => number | "throws";
+    /** The adoption read-back's mismatches, by call (default none). */
+    readBackAt?: (call: number) => readonly string[];
+    /** Rewrite every live marker read (a read with no Stripe time, say). */
+    liveOverride?: (
+      live: { marker: ReturnType<typeof readOwnerMarker>; landedAt: number | null },
+      customerId: string,
+    ) => { marker: ReturnType<typeof readOwnerMarker>; landedAt: number | null };
   } = {},
 ) {
   const people = setup.people ?? [ALPHA, BETA];
@@ -126,6 +134,7 @@ async function world(
   };
   const adopted = new Set<string>();
   let mapRowCalls = 0;
+  let readBacks = 0;
   const releaseExpected: {
     stripeSubscriptionId: string;
     expected: { grantIds: readonly string[]; membershipIds: readonly string[] } | null;
@@ -189,7 +198,8 @@ async function world(
       stripe: {
         readLive: async (customerId) => {
           log.push(`read:${customerId}`);
-          return { marker: readOwnerMarker(metadata.get(customerId) ?? {}), landedAt: clock };
+          const live = { marker: readOwnerMarker(metadata.get(customerId) ?? {}), landedAt: clock };
+          return setup.liveOverride ? setup.liveOverride(live, customerId) : live;
         },
         // Recognizable fake values a careless receipt would copy.
         customer: async (customerId) => ({
@@ -314,7 +324,7 @@ async function world(
         };
       },
     },
-    readBack: async () => [],
+    readBack: async () => setup.readBackAt?.(readBacks++) ?? [],
     renewal: {
       paidInvoicesSince: async () => {
         log.push("renewal:invoices");
@@ -598,6 +608,15 @@ await test("args: --desk-clear names one customer and who clears it, with nothin
     customerId: "cus_alpha",
     clearedBy: "egghead-desk",
   });
+  // Lockjaw's desk runs the production commands (Piston, r3).
+  for (const desk of ["rails-off-boss", "secret-desk"]) {
+    const named = parseRunnerArgs(
+      ["--desk-clear", "cus_alpha", "--cleared-by", desk, ...base],
+      "/o",
+    );
+    assert.ok(!("error" in named) && named.ask.kind === "desk-clear", desk);
+    assert.equal(named.ask.clearedBy, desk);
+  }
   for (const bad of [
     ["--desk-clear", "cus_alpha", ...base],
     ["--cleared-by", "egghead-desk", "--next", ...base],
@@ -650,7 +669,9 @@ await test("run: --desk-clear clears one customer's desk stop with a value-free 
     },
   );
   assert.ok(
-    w.printed.includes("desk-cleared customer=cus_alpha batch=batch-1 outcome=handed-back"),
+    w.printed.includes(
+      "desk-cleared customer=cus_alpha batch=batch-1 outcome=handed-back cleared=desk-stop",
+    ),
   );
   // Clearing again writes nothing new.
   assert.equal(await runRunner(clear, w.deps), EXIT.moved);
@@ -978,7 +999,7 @@ await test("run: a receipt that won't build leaves a fallback receipt and a desk
   const fallback = files.find((f) => f.name.startsWith("receipt-receipt-failed-cus__alpha"));
   assert.ok(fallback, files.map((f) => f.name).join(","));
   assert.ok(!files.some((f) => f.name.startsWith("receipt-run-")));
-  const desk = files.find((f) => f.name.startsWith("desk-case-cus__alpha"));
+  const desk = files.find((f) => f.name.startsWith("desk-case-receipt-failed-cus__alpha"));
   assert.ok(desk);
   const deskCase: unknown = JSON.parse(desk.text);
   assert.ok(typeof deskCase === "object" && deskCase !== null);
@@ -1204,6 +1225,12 @@ await test("run: the ruled order end to end: canary 1's renewal confirmed, then 
     role: "canary-1",
     purpose: "confirm-renewal",
     invoiceId: "in_renewal",
+    // What was judged, so a crash before the receipt can still write it (r3 B4).
+    renewal: {
+      invoicePeriodStart: T0 + 14 * DAY,
+      rowPeriodEnd: RENEWED,
+      stripePeriodEnd: RENEWED,
+    },
   });
   // Again: already confirmed, nothing new.
   const files = (await w.files()).length;
@@ -1396,7 +1423,7 @@ await test("run: a receipt that won't record after real effects still leaves the
   );
   const names = await readdir(w.out);
   assert.ok(names.includes("receipt-receipt-failed-cus__alpha-batch-1.json"), names.join(","));
-  assert.ok(names.includes("desk-case-cus__alpha-batch-1.json"));
+  assert.ok(names.includes("desk-case-receipt-failed-cus__alpha-batch-1.json"));
 });
 
 await test("run: a release that didn't read back writes its run receipt first, and settles only with both (r2 item 7)", async () => {
@@ -1613,8 +1640,8 @@ await test("run: a resume under another --access-read-side refuses, with no rece
 // Chunk 3 r2 item 3 and 4c r1: the renewal is judged live, never invented
 
 /** Canary 0's whole chain, then canary 1 adopted and its renewal confirmed. */
-async function renewedCanaryOne() {
-  const w = await world({ people: [ALPHA, BETA, GAMMA] });
+async function renewedCanaryOne(setup: Parameters<typeof world>[0] = {}) {
+  const w = await world({ people: [ALPHA, BETA, GAMMA], ...setup });
   assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
   assert.equal(
     await runRunner(w.args({ ask: handback(), batchId: "batch-2" }), w.deps),
@@ -1766,28 +1793,168 @@ await test("run: a desk clear no record proves never counts as cleared (r2 item 
   assert.ok(w.alerts.includes('alert=handover-receipt-unproven {"count":1}'), w.alerts.join("\n"));
 });
 
-await test("run: the desk settles a batch whose receipt failed, once, and the gate moves on (r2 item 14)", async () => {
-  const w = await world({ people: [ALPHA], organizationFor: () => "org with space" });
-  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
-  assert.equal(await runRunner(w.args({ batchId: "batch-2" }), w.deps), EXIT.refused);
-  assert.equal(w.alerts.at(-1), 'alert=handover-runner-refused {"reasons":"run-receipt-missing"}');
+await test("run: the desk settles a batch that moved nothing and whose receipt failed, once (r2 item 14)", async () => {
+  // A second map row at L1 aborts the send; the receipt won't build, so the fallback is on file.
+  const w = await world({
+    people: [ALPHA],
+    organizationFor: () => "org with space",
+    mapRows: (_call, _ids, clock) => (clock > T0 ? 2 : 1),
+  });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.notMoved);
+  const failed = (await loadReceipts(w.out)).find((receipt) => receipt.kind === "receipt-failed");
+  assert.ok(failed?.kind === "receipt-failed");
+  assert.notEqual(failed.outcome, "adopted");
+  w.printed.length = 0;
+  await runRunner(w.args({ batchId: "batch-2" }), w.deps);
+  assert.ok(
+    w.printed.some((line) => line.startsWith("receipt missing")),
+    w.printed.join("\n"),
+  );
   const clear = w.args({
     ask: { kind: "desk-clear", customerId: "cus_alpha", clearedBy: "rails-off-boss" },
     batchId: "clear-1",
   });
   assert.equal(await runRunner(clear, w.deps), EXIT.moved, w.printed.join("\n"));
-  assert.ok(w.printed.includes("desk-cleared customer=cus_alpha batch=batch-1 outcome=adopted"));
   const cleared = (await loadReceipts(w.out)).find((receipt) => receipt.kind === "desk-cleared");
   assert.ok(cleared?.kind === "desk-cleared");
   assert.equal(cleared.cleared, "receipt-failed");
-  assert.equal(cleared.clearedGeneration, 1);
   assert.equal(await runRunner(clear, w.deps), EXIT.moved);
   assert.ok(w.printed.includes("already cleared customer=cus_alpha batch=batch-1"));
   // Settled: the gate no longer waits on its receipt.
   w.printed.length = 0;
   await runRunner(w.args({ batchId: "batch-3" }), w.deps);
   assert.ok(!w.printed.some((line) => line.startsWith("receipt missing")), w.printed.join("\n"));
-  assert.ok(!w.alerts.at(-1)?.includes("run-receipt-missing"), w.alerts.at(-1));
+});
+
+await test("run: a moved batch whose receipt failed gets its own receipt rebuilt, never a plain clear (r3 G3)", async () => {
+  // Canary 0 adopts, and its receipt won't build: the fallback is on file.
+  let mismatches: readonly string[] = ["grants-not-roster"];
+  const w = await world({
+    people: [ALPHA, BETA],
+    organizationFor: () => "org with space",
+    readBackAt: (call) => (call === 0 ? [] : mismatches),
+  });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  const clear = w.args({
+    ask: { kind: "desk-clear", customerId: "cus_alpha", clearedBy: "secret-desk" },
+    batchId: "clear-1",
+  });
+  // The team no longer reads back: nothing is rebuilt or cleared, and the batch stays blocked.
+  const before = (await w.files()).length;
+  assert.equal(await runRunner(clear, w.deps), EXIT.refused);
+  assert.ok(
+    w.alerts.includes(
+      'alert=handover-runner-refused {"reasons":"receipt-rebuild-blocked,rebuild-readback-mismatch"}',
+    ),
+    w.alerts.join("\n"),
+  );
+  assert.equal((await w.files()).length, before, "nothing written");
+  assert.equal(await runRunner(w.args({ batchId: "batch-2" }), w.deps), EXIT.refused);
+  assert.equal(w.alerts.at(-1), 'alert=handover-runner-refused {"reasons":"run-receipt-missing"}');
+  // It reads back clean: the adoption's own receipt is rebuilt from the record, and proven.
+  mismatches = [];
+  assert.equal(await runRunner(clear, w.deps), EXIT.moved, w.printed.join("\n"));
+  assert.ok(w.printed.includes("receipt rebuilt customer=cus_alpha batch=batch-1 outcome=adopted"));
+  const receipts = await loadReceipts(w.out);
+  assert.equal(receipts.filter((receipt) => receipt.kind === "desk-cleared").length, 0);
+  const rebuilt = receipts.find((receipt) => receipt.kind === "run");
+  assert.ok(rebuilt?.kind === "run");
+  assert.deepEqual(rebuilt.readBack, { ok: true, mismatches: [] });
+  const entry = (await fileRunStore(w.out, "cus_alpha").load())?.history.at(-1);
+  assert.ok(entry?.adoptedAt !== undefined);
+  assert.equal(rebuilt.adoptedAt, entry.adoptedAt, "from the record's entry");
+  assert.equal(rebuilt.organizationId, null);
+  // The chain remembers the team: canary 0's next step is its handback, never a second customer.
+  w.printed.length = 0;
+  assert.equal(await runRunner(w.args({ batchId: "batch-2" }), w.deps), EXIT.refused);
+  assert.ok(
+    !w.printed.some((line) => line.startsWith("picked customer=cus_beta")),
+    w.printed.join("\n"),
+  );
+  assert.equal(await runRunner(w.args({ ask: handback(), batchId: "back-1" }), w.deps), EXIT.moved);
+  await assertValueFree(w);
+});
+
+await test("run: a handback whose receipt failed is rebuilt against the live marker, then its stop is cleared on its own (r3 G1, G3)", async () => {
+  // A hold after the marker hands back (a desk stop), and the receipt won't build.
+  let timeless = false;
+  const w = await world({
+    people: [ALPHA],
+    organizationFor: () => "org with space",
+    adopt: () => ({ status: "held", holds: ["roster_unmapped"] }),
+    liveOverride: (live) => (timeless ? { ...live, landedAt: null } : live),
+  });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.notMoved);
+  const clear = w.args({
+    ask: { kind: "desk-clear", customerId: "cus_alpha", clearedBy: "egghead-desk" },
+    batchId: "clear-1",
+  });
+  // No live read: blocked, nothing written.
+  timeless = true;
+  const before = (await w.files()).length;
+  assert.equal(await runRunner(clear, w.deps), EXIT.refused);
+  assert.ok(w.alerts.at(-1)?.includes("rebuild-readback-unreadable"), w.alerts.at(-1));
+  assert.equal((await w.files()).length, before, "nothing written");
+  timeless = false;
+  // First the receipt, rebuilt against the live marker back at Rails.
+  assert.equal(await runRunner(clear, w.deps), EXIT.moved, w.printed.join("\n"));
+  assert.ok(
+    w.printed.includes("receipt rebuilt customer=cus_alpha batch=batch-1 outcome=handed-back"),
+  );
+  assert.equal(
+    (await loadReceipts(w.out)).filter((receipt) => receipt.kind === "desk-cleared").length,
+    0,
+    "a rebuild is no clear",
+  );
+  // Then the stop, its own clear.
+  assert.equal(await runRunner(clear, w.deps), EXIT.moved);
+  assert.ok(
+    w.printed.includes(
+      "desk-cleared customer=cus_alpha batch=batch-1 outcome=handed-back cleared=desk-stop",
+    ),
+  );
+  assert.equal(await runRunner(clear, w.deps), EXIT.moved);
+  assert.ok(w.printed.includes("already cleared customer=cus_alpha batch=batch-1"));
+  await assertValueFree(w);
+});
+
+await test("run: a receipt-failed clear never lifts a desk stop; a desk-stop clear does (r3 G1)", async () => {
+  const w = await world({
+    people: [ALPHA],
+    releaseFacts: { rowReleased: true, importedGrantsReopened: false, memberFlagsRestored: true },
+  });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  assert.equal(
+    await runRunner(w.args({ ask: handback(), batchId: "batch-2" }), w.deps),
+    EXIT.notMoved,
+  );
+  const entry = (await fileRunStore(w.out, "cus_alpha").load())?.history.at(-1);
+  assert.ok(entry);
+  const clearOf = (cleared: "receipt-failed" | "desk-stop") =>
+    recordReceipt(
+      w.out,
+      buildDeskClearedReceipt({
+        customerId: "cus_alpha",
+        clearedBatchId: "batch-2",
+        clearedGeneration: entry.generation,
+        clearedOutcome: "release-mismatch",
+        cleared,
+        clearedBy: "egghead-desk",
+        writtenAt: T0,
+      }),
+    );
+  // A clear of the other kind, for this very batch as it finished: the hold stands.
+  await clearOf("receipt-failed");
+  assert.equal(
+    await runRunner(w.args({ ask: handback(), batchId: "batch-3" }), w.deps),
+    EXIT.refused,
+  );
+  assert.ok(w.printed.includes("refused desk-hold,batch-2,release-mismatch"), w.printed.join("\n"));
+  // Its own kind lifts it.
+  await clearOf("desk-stop");
+  w.printed.length = 0;
+  await runRunner(w.args({ ask: handback(), batchId: "batch-4" }), w.deps);
+  assert.ok(!w.printed.some((line) => line.includes("desk-hold")), w.printed.join("\n"));
 });
 
 await test("receipts: a desk clear counts for its batch only as it finished: generation, outcome, kind (r2 items 5, 14)", () => {
@@ -1875,4 +2042,175 @@ await test("run: the release read-back checks against the set read before the re
   assert.deepEqual(w.releaseExpected, [
     { stripeSubscriptionId: "sub_B", expected: { grantIds: ["grant_sub_B"], membershipIds: [] } },
   ]);
+});
+
+// ---------------------------------------------------------------------------
+// Chunk 3 r3
+
+/** Crash the first sleep that `when` picks, once: the runner dies mid-run. */
+function crashingSleep(w: Awaited<ReturnType<typeof world>>, when: () => boolean): RunnerDeps {
+  let crashed = false;
+  return {
+    ...w.deps,
+    sleepUntil: async (at) => {
+      if (!crashed && when()) {
+        crashed = true;
+        throw new Error("crash");
+      }
+      return w.deps.sleepUntil(at);
+    },
+  };
+}
+
+await test("run: a resumed --next re-judges canary 1's renewal before any send, and carries on after one (r3 B1)", async () => {
+  const w = await renewedCanaryOne();
+  const next = w.args({ ask: { kind: "next" }, batchId: "batch-6" });
+  const betaSent = () => w.writes.some((write) => write.startsWith("cus_beta:"));
+  // It crashes before its first marker send.
+  await assert.rejects(
+    runRunner(
+      next,
+      crashingSleep(w, () => !betaSent()),
+    ),
+  );
+  assert.equal(betaSent(), false);
+  // The renewal no longer holds: the resume refuses, and still sends nothing.
+  w.renewal.rowPeriodEnd = T0 + 14 * DAY;
+  assert.equal(await runRunner(next, w.deps), EXIT.refused, w.printed.join("\n"));
+  assert.equal(
+    w.alerts.at(-1),
+    'alert=handover-runner-refused {"reasons":"canary-1-renewal-not-live"}',
+  );
+  assert.equal(betaSent(), false, "nothing sent");
+  // Live again: the resume moves.
+  w.renewal.rowPeriodEnd = T0 + 44 * DAY;
+  assert.equal(await runRunner(next, w.deps), EXIT.moved, w.printed.join("\n"));
+  assert.ok(betaSent());
+});
+
+await test("run: a resumed --next whose marker went out carries on, noting the renewal was judged at its start (r3 B1)", async () => {
+  const w = await renewedCanaryOne();
+  const next = w.args({ ask: { kind: "next" }, batchId: "batch-6" });
+  const betaSent = () => w.writes.some((write) => write.startsWith("cus_beta:"));
+  // It crashes after its marker went out.
+  await assert.rejects(runRunner(next, crashingSleep(w, betaSent)));
+  assert.ok(betaSent());
+  w.renewal.rowPeriodEnd = T0 + 14 * DAY;
+  assert.equal(await runRunner(next, w.deps), EXIT.moved, w.printed.join("\n"));
+  assert.ok(
+    w.printed.includes("resume renewal judged at start customer=cus_beta batch=batch-6"),
+    w.printed.join("\n"),
+  );
+});
+
+await test("run: already confirmed still reads the live marker: Rails owning it now refuses (r3 B3)", async () => {
+  let moved = false;
+  const w = await renewedCanaryOne({
+    liveOverride: (live, customerId) =>
+      moved && customerId === "cus_gamma" ? { ...live, marker: readOwnerMarker({}) } : live,
+  });
+  const again = w.args({ ask: confirm("cus_gamma"), batchId: "renew-2" });
+  assert.equal(await runRunner(again, w.deps), EXIT.moved);
+  assert.ok(w.printed.includes("renewal already confirmed customer=cus_gamma batch=batch-4"));
+  moved = true;
+  assert.equal(await runRunner(again, w.deps), EXIT.refused);
+  assert.equal(
+    w.alerts.at(-1),
+    'alert=handover-runner-refused {"reasons":"not-cb-owned-since-adoption"}',
+  );
+  assert.ok(w.printed.some((line) => line.startsWith("not cb owned customer=cus_gamma reasons=")));
+});
+
+await test("run: a confirm that crashed before its receipt writes it from its entry on a same-batch rerun (r3 B4)", async () => {
+  const w = await renewedCanaryOne();
+  const name = "receipt-renewal-confirmed-cus__gamma-renew-1.json";
+  const first = await readFile(path.join(w.out, name), "utf8");
+  // The crash: the entry is saved, the receipt never written.
+  await unlink(path.join(w.out, name));
+  // The renewal has since gone stale: the rerun writes what the entry recorded, not a new judgement.
+  w.renewal.rowPeriodEnd = T0 + 14 * DAY;
+  const rerun = w.args({ ask: confirm("cus_gamma"), batchId: "renew-1" });
+  assert.equal(await runRunner(rerun, w.deps), EXIT.moved, w.printed.join("\n"));
+  assert.ok(w.printed.includes("resume confirm customer=cus_gamma batch=renew-1"));
+  const again = await readFile(path.join(w.out, name), "utf8");
+  assert.deepEqual(
+    { ...parseReceipt(again), writtenAt: 0 },
+    { ...parseReceipt(first), writtenAt: 0 },
+  );
+  // And it is proven: the next rerun is already confirmed.
+  assert.equal(await runRunner(rerun, w.deps), EXIT.moved);
+  assert.ok(w.printed.includes("renewal already confirmed customer=cus_gamma batch=batch-4"));
+});
+
+await test("run: a confirm receipt that won't record leaves a fallback, and a same-batch rerun writes it (r3 B4)", async () => {
+  const w = await renewedCanaryOne();
+  const name = "receipt-renewal-confirmed-cus__gamma-renew-9.json";
+  const ask = w.args({ ask: confirm("cus_gamma"), batchId: "renew-9" });
+  // Something holds the receipt's name by the time the confirmation gets there.
+  const blocked: RunnerDeps = {
+    ...w.deps,
+    renewal: {
+      ...w.deps.renewal,
+      rowPeriodEnd: async (subscriptionId) => {
+        await mkdir(path.join(w.out, name), { recursive: true });
+        return w.deps.renewal.rowPeriodEnd(subscriptionId);
+      },
+    },
+  };
+  // renew-1 is on file: delete it so renew-9 judges afresh.
+  await unlink(path.join(w.out, "receipt-renewal-confirmed-cus__gamma-renew-1.json"));
+  const store = fileRunStore(w.out, "cus_gamma");
+  const record = await store.load();
+  assert.ok(record);
+  await store.save({
+    ...record,
+    history: record.history.filter((entry) => entry.batchId !== "renew-1"),
+  });
+  assert.equal(await runRunner(ask, blocked), EXIT.notMoved, w.printed.join("\n"));
+  assert.ok(w.alerts.some((line) => line.startsWith("alert=handover-receipt-failed")));
+  const names = await readdir(w.out);
+  assert.ok(names.includes("receipt-receipt-failed-cus__gamma-renew-9.json"), names.join(","));
+  await rmdir(path.join(w.out, name));
+  assert.equal(await runRunner(ask, w.deps), EXIT.moved, w.printed.join("\n"));
+  assert.ok(w.printed.includes("resume confirm customer=cus_gamma batch=renew-9"));
+  assert.ok((await w.files()).some((file) => file.name === name));
+});
+
+await test("run: a run's desk case and its fallback's are both on file; one on file is reported (r3 G2)", async () => {
+  // A release that didn't read back opens its run receipt's case; the planned receipt then fails.
+  const w = await world({
+    people: [ALPHA],
+    releaseFacts: { rowReleased: true, importedGrantsReopened: false, memberFlagsRestored: true },
+  });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  const blocked: RunnerDeps = {
+    ...w.deps,
+    readBackRelease: async (subscriptionId, expected) => {
+      await mkdir(path.join(w.out, "receipt-handed-back-planned-cus__alpha-batch-2.json"));
+      return w.deps.readBackRelease(subscriptionId, expected);
+    },
+  };
+  assert.equal(
+    await runRunner(w.args({ ask: handback(), batchId: "batch-2" }), blocked),
+    EXIT.notMoved,
+  );
+  const names = await readdir(w.out);
+  assert.ok(names.includes("desk-case-run-cus__alpha-batch-2.json"), names.join(","));
+  assert.ok(names.includes("desk-case-receipt-failed-cus__alpha-batch-2.json"), names.join(","));
+  // A case already on file is reported and alerted, never printed as opened.
+  const held = await world({
+    people: [ALPHA],
+    adopt: () => ({ status: "held", holds: ["roster_unmapped"] }),
+  });
+  await mkdir(held.out, { recursive: true });
+  await writeFile(path.join(held.out, "desk-case-run-cus__alpha-batch-1.json"), "{}\n");
+  assert.equal(await runRunner(held.args(), held.deps), EXIT.notMoved);
+  assert.ok(
+    held.printed.some((line) =>
+      line.startsWith("desk case on file customer=cus_alpha batch=batch-1"),
+    ),
+    held.printed.join("\n"),
+  );
+  assert.ok(held.alerts.some((line) => line.startsWith("alert=handover-desk-case-on-file")));
+  assert.ok(!held.printed.some((line) => line.startsWith("desk case customer=")));
 });

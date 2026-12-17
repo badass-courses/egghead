@@ -465,16 +465,22 @@ const chainRecords = (): RecordHistory[] => [
     customerId: "cus_a",
     subscriptionId: "sub_a",
     history: [
-      { batchId: "batch-1", generation: 1, outcome: "adopted", ...zero },
+      { batchId: "batch-1", generation: 1, outcome: "adopted", ...zero, adoptedAt: NOW - 30 },
       { batchId: "handback-1", generation: 2, outcome: "released", ...zeroBack },
-      { batchId: "batch-2", generation: 3, outcome: "adopted", ...zero },
+      { batchId: "batch-2", generation: 3, outcome: "adopted", ...zero, adoptedAt: NOW - 30 },
     ],
   },
   {
     customerId: "cus_b",
     subscriptionId: "sub_b",
     history: [
-      { batchId: "batch-c1", generation: 1, outcome: "adopted", ...one },
+      {
+        batchId: "batch-c1",
+        generation: 1,
+        outcome: "adopted",
+        ...one,
+        adoptedAt: NOW + 3 * DAY - 30,
+      },
       {
         batchId: "renewal-1",
         generation: 1,
@@ -505,6 +511,9 @@ await test("provenance: a receipt counts only when its customer's record finishe
     }),
     // An adopted run with no read-back, or a failed one.
     run({ readBack: null }),
+    // An adoption time the record never saved: an earlier one would count a pre-adoption invoice (r3 B2).
+    run({ adoptedAt: NOW - 30 * DAY }),
+    run({ adoptedAt: null }),
     run({ readBack: { ok: false, mismatches: ["grants-not-roster"] } }),
     // A planned handback whose facts don't match the record's outcome.
     handback({ memberFlagsRestored: false }),

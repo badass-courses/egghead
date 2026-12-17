@@ -33,6 +33,7 @@ import {
 } from "../apps/web/src/subscriptions/ownership/machine";
 import type { ReconcileOwnership } from "../apps/web/src/subscriptions/store";
 import { getStripeSubscriptionCurrentPeriodEnd } from "../apps/web/src/subscriptions/stripe";
+import { finalOwner } from "../apps/web/src/subscriptions/ownership/marker";
 import {
   pick,
   roleOf,
@@ -62,9 +63,10 @@ import {
   movedNothing,
   RootCorruptError,
   type Gathered,
+  type RunHistoryEntry,
 } from "./team-handover-loop";
 import type { Preconditions } from "./team-handover-preconditions";
-import { judgeRenewal, type RenewalJudgement } from "./team-handover-renewal";
+import { cbOwnsSince, judgeRenewal, type RenewalJudgement } from "./team-handover-renewal";
 import {
   buildDeskClearedReceipt,
   buildHandedBackPlannedReceipt,
@@ -77,7 +79,7 @@ import {
   receiptInputProblems,
   recordReceipt,
   type CanaryRole,
-  type DeskCase,
+  type RecordedCase,
   type HandoverReceipt,
   type RunReceipt,
   outcomeReasons,
@@ -504,9 +506,9 @@ async function writeReceipt(
   deps: RunnerDeps,
   args: RunnerArgs,
   ids: ReceiptIds,
-  outcome: RunOutcome["kind"],
+  outcome: RunOutcome["kind"] | "renewal-confirmed",
   build: () => HandoverReceipt,
-): Promise<DeskCase | null> {
+): Promise<RecordedCase | null> {
   const receipt = built(build);
   const recorded =
     receipt === null
@@ -516,7 +518,16 @@ async function writeReceipt(
           () => null,
         );
   if (recorded !== null) return recorded.deskCase;
-  // It wouldn't build, or wouldn't record (chunk 3 r2 item 1): the fallback, under its own name.
+  return writeFallback(deps, args, ids, outcome);
+}
+
+/** The receipt wouldn't build or record (chunk 3 r2 item 1): the fallback, under its own name. */
+function writeFallback(
+  deps: RunnerDeps,
+  args: RunnerArgs,
+  ids: ReceiptIds,
+  outcome: RunOutcome["kind"] | "renewal-confirmed",
+): Promise<RecordedCase | null> {
   deps.alert("handover-receipt-failed", { customerId: ids.customerId, batchId: ids.batchId });
   return recordReceipt(args.out, buildReceiptFailedReceipt({ ...ids, outcome })).catch(() => {
     deps.alert("handover-receipt-fallback-failed", {
@@ -526,6 +537,44 @@ async function writeReceipt(
     deps.print(`receipt fallback failed customer=${ids.customerId} batch=${ids.batchId}`);
     return null;
   });
+}
+
+/** A desk case this write opened, or one already on file: reported either way (r3 G2). */
+function printCase(deps: RunnerDeps, recorded: RecordedCase | null) {
+  if (recorded === null) return;
+  const { deskCase, written } = recorded;
+  if (written) {
+    deps.print(`desk case customer=${deskCase.customerId} reasons=${deskCase.reasons.join(",")}`);
+    return;
+  }
+  deps.alert("handover-desk-case-on-file", {
+    customerId: deskCase.customerId,
+    batchId: deskCase.batchId,
+  });
+  deps.print(
+    `desk case on file customer=${deskCase.customerId} batch=${deskCase.batchId} reasons=${deskCase.reasons.join(",")}`,
+  );
+}
+
+/** The adoptedAt an adoption's history entry saved, for its receipt (r3 B2). */
+function savedAdoptedAt(record: RunRecord | null, batchId: string, kind: RunOutcome["kind"]) {
+  if (kind !== "adopted" && kind !== "readback-mismatch") return null;
+  const entry = record?.history.findLast(
+    (finished) => finished.batchId === batchId && finished.outcome === kind,
+  );
+  return entry?.adoptedAt ?? null;
+}
+
+/** When the adoption a receipt stands for committed, from the record's own entry (r3 B2). */
+function adoptionAt(record: RunRecord | null, adopted: RunReceipt): number | null {
+  const entry = record?.history.findLast(
+    (finished) =>
+      finished.batchId === adopted.batchId &&
+      finished.generation === adopted.generation &&
+      finished.outcome === "adopted" &&
+      finished.role === adopted.role,
+  );
+  return entry?.adoptedAt ?? null;
 }
 
 function built(build: () => HandoverReceipt): HandoverReceipt | null {
@@ -619,7 +668,6 @@ type Seen = {
   gathered: TeamFacts | null;
   organizationId: string | null;
   counts: { grantsWritten: number; grantsClosed: number; membershipsCleared: number } | null;
-  adoptedAt: number | null;
   readBack: { ok: boolean; mismatches: readonly string[] } | null;
 };
 const nothingSeen = (): Seen => ({
@@ -627,7 +675,6 @@ const nothingSeen = (): Seen => ({
   gathered: null,
   organizationId: null,
   counts: null,
-  adoptedAt: null,
   readBack: null,
 });
 
@@ -683,8 +730,6 @@ function portsFor(
     },
     adopt: async (adoption, readOwnership) => {
       const result = await deps.store.adoptHandedOver({ ...storeInput(adoption), readOwnership });
-      if (result.status === "adopted" || result.status === "already-adopted")
-        seen.adoptedAt = deps.now();
       // What adoption wrote (item 18); a resume that finds it already adopted knows none.
       if (result.status === "adopted") seen.counts = { ...result.counts };
       return result;
@@ -768,8 +813,8 @@ async function moveLocked(deps: RunnerDeps, args: RunnerArgs, ask: CanaryAsk, pi
       },
       startedAt,
       flipAt: after?.flipAt ?? null,
-      adoptedAt:
-        outcome.kind === "adopted" || outcome.kind === "readback-mismatch" ? seen.adoptedAt : null,
+      // The record's adoption entry is the source (r3 B2), never the clock here.
+      adoptedAt: savedAdoptedAt(after, args.batchId, outcome.kind),
       finishedAt,
       outcome,
     }),
@@ -777,8 +822,7 @@ async function moveLocked(deps: RunnerDeps, args: RunnerArgs, ask: CanaryAsk, pi
   deps.print(
     `moved customer=${candidate.customerId} subscription=${candidate.stripeSubscriptionId} outcome=${outcome.kind}`,
   );
-  if (deskCase)
-    deps.print(`desk case customer=${deskCase.customerId} reasons=${deskCase.reasons.join(",")}`);
+  printCase(deps, deskCase);
   return outcome.kind === "adopted" ? EXIT.moved : EXIT.notMoved;
 }
 
@@ -922,8 +966,7 @@ async function plannedLocked(
   deps.print(
     `handed back customer=${candidate.customerId} subscription=${candidate.stripeSubscriptionId} outcome=${outcome.kind}`,
   );
-  if (deskCase)
-    deps.print(`desk case customer=${deskCase.customerId} reasons=${deskCase.reasons.join(",")}`);
+  printCase(deps, deskCase);
   return outcome.kind === "released" ? EXIT.moved : EXIT.notMoved;
 }
 
@@ -940,44 +983,227 @@ function deskClear(
   return withLock(deps, ask.customerId, async () => {
     const saved = await deps.runStore(ask.customerId).load();
     const done = saved === null ? null : finishedAs(saved);
-    if (saved === null || done === null) return refuse(deps, ["nothing-to-clear"]);
+    if (saved === null || done === null || saved.outcome === null)
+      return refuse(deps, ["nothing-to-clear"]);
     // Only proven receipts say it's cleared, for this generation and outcome (item 5).
-    const { receipts } = await provenReceipts(deps, args);
+    const { receipts, records } = await provenReceipts(deps, args);
     // A batch whose receipt failed: the desk settles it here (item 14).
     const failed = fallbackOnly(saved, receipts);
-    if (!failed && (saved.outcome === null || !isDeskStop(saved.outcome)))
-      return refuse(deps, ["nothing-to-clear"]);
-    const cleared = failed ? "receipt-failed" : "desk-stop";
-    if (clearedByDesk(receipts, done, cleared)) {
-      deps.print(`already cleared customer=${ask.customerId} batch=${saved.batchId}`);
-      return EXIT.moved;
+    const stop = isDeskStop(saved.outcome);
+    // One kind of clear never stands for the other (r3 G1): the receipt first, then the stop.
+    if (failed && !clearedByDesk(receipts, done, "receipt-failed")) {
+      // A team that moved is never forgotten (r3 G3): its own receipt is rebuilt, or the batch waits.
+      if (movedSomething(saved.outcome))
+        return rebuildReceipts(deps, args, saved, receipts, records);
+      return writeDeskClear(deps, args, ask, saved, done, "receipt-failed");
     }
-    const recorded = await recordReceipt(
-      args.out,
-      buildDeskClearedReceipt({
-        customerId: ask.customerId,
-        clearedBatchId: saved.batchId,
-        clearedGeneration: done.generation,
-        clearedOutcome: done.outcome,
-        cleared,
-        clearedBy: ask.clearedBy,
-        writtenAt: deps.now(),
-      }),
-    ).then(
-      () => true,
-      (error: unknown) => {
-        if (error instanceof ReceiptExistsError) return false;
-        throw error;
-      },
-    );
-    // One that no record proves holds its file name: the desk's to remove.
-    if (!recorded) return refuse(deps, ["desk-cleared-receipt-on-file"]);
-    const outcome = { kind: done.outcome };
-    deps.print(
-      `desk-cleared customer=${ask.customerId} batch=${saved.batchId} outcome=${outcome.kind}`,
-    );
+    if (stop && !clearedByDesk(receipts, done, "desk-stop"))
+      return writeDeskClear(deps, args, ask, saved, done, "desk-stop");
+    if (!failed && !stop) return refuse(deps, ["nothing-to-clear"]);
+    deps.print(`already cleared customer=${ask.customerId} batch=${saved.batchId}`);
     return EXIT.moved;
   });
+}
+
+async function writeDeskClear(
+  deps: RunnerDeps,
+  args: RunnerArgs,
+  ask: Extract<DeskAsk, { kind: "desk-clear" }>,
+  saved: RunRecord,
+  done: NonNullable<ReturnType<typeof finishedAs>>,
+  cleared: "desk-stop" | "receipt-failed",
+) {
+  const recorded = await recordReceipt(
+    args.out,
+    buildDeskClearedReceipt({
+      customerId: ask.customerId,
+      clearedBatchId: saved.batchId,
+      clearedGeneration: done.generation,
+      clearedOutcome: done.outcome,
+      cleared,
+      clearedBy: ask.clearedBy,
+      writtenAt: deps.now(),
+    }),
+  ).then(
+    () => true,
+    (error: unknown) => {
+      if (error instanceof ReceiptExistsError) return false;
+      throw error;
+    },
+  );
+  // One that no record proves holds its file name: the desk's to remove.
+  if (!recorded) return refuse(deps, ["desk-cleared-receipt-on-file"]);
+  deps.print(
+    `desk-cleared customer=${ask.customerId} batch=${saved.batchId} outcome=${done.outcome} cleared=${cleared}`,
+  );
+  return EXIT.moved;
+}
+
+/** Outcomes that moved nothing: only these settle on a plain receipt-failed clear (r3 G3). */
+const UNMOVED_KINDS = ["held-before-marker", "aborted-before-write", "write-not-landed"] as const;
+
+function movedSomething(outcome: RunOutcome) {
+  return !movedNothing(outcome) && !UNMOVED_KINDS.some((kind) => kind === outcome.kind);
+}
+
+/**
+ * Rebuild a moved batch's own receipts from its run record and a fresh live
+ * read-back (r3 G3), each proven by the same history entry before it is
+ * written. Only those receipts settle the batch; when the read-back can't be
+ * made, or doesn't hold, nothing is written and the batch stays blocked.
+ */
+async function rebuildReceipts(
+  deps: RunnerDeps,
+  args: RunnerArgs,
+  run: RunRecord,
+  receipts: readonly HandoverReceipt[],
+  records: readonly RunRecord[],
+) {
+  const entry = run.history.findLast((finished) => finished.batchId === run.batchId);
+  const { outcome } = run;
+  if (!entry || outcome === null) return refuse(deps, ["nothing-to-clear"]);
+  const fresh = await freshReadBack(deps, run, entry, outcome).catch(
+    (): FreshReadBack => ({ blocked: ["rebuild-readback-unreadable"] }),
+  );
+  if ("blocked" in fresh) {
+    deps.print(`receipt not rebuilt customer=${run.customerId} reasons=${fresh.blocked.join(",")}`);
+    return refuse(deps, ["receipt-rebuild-blocked", ...fresh.blocked]);
+  }
+  const now = deps.now();
+  const ids: ReceiptIds = {
+    role: run.role,
+    customerId: run.customerId,
+    subscriptionId: run.subscriptionId,
+    batchId: run.batchId,
+    writtenAt: now,
+  };
+  const has = (kind: HandoverReceipt["kind"]) =>
+    receipts.some(
+      (receipt) =>
+        receipt.kind === kind &&
+        receipt.customerId === run.customerId &&
+        "batchId" in receipt &&
+        receipt.batchId === run.batchId,
+    );
+  const planned = run.purpose === "planned-handback";
+  const wanted = [
+    ...(!has("run") && !(planned && outcome.kind === "released") ? ["run" as const] : []),
+    ...(planned &&
+    !has("handed-back-planned") &&
+    (outcome.kind === "released" || outcome.kind === "release-mismatch")
+      ? ["handed-back-planned" as const]
+      : []),
+  ];
+  const rebuilt = wanted.flatMap((kind) => {
+    const receipt = built(() =>
+      kind === "handed-back-planned" &&
+      (outcome.kind === "released" || outcome.kind === "release-mismatch")
+        ? buildHandedBackPlannedReceipt({ ...ids, outcome })
+        : buildRunReceipt({
+            ...ids,
+            accessReadSide: run.accessReadSide,
+            organizationId: null,
+            railsSourceId: null,
+            before: null,
+            after: { state: run.ownership.state, generation: run.ownership.generation },
+            generation: entry.generation,
+            guards: [],
+            holds: [],
+            adoption: null,
+            readBack: fresh.readBack && {
+              ok: fresh.readBack.ok,
+              mismatches: [...fresh.readBack.mismatches],
+            },
+            startedAt: now,
+            flipAt: run.flipAt,
+            adoptedAt: fresh.adoptedAt,
+            finishedAt: now,
+            outcome,
+          }),
+    );
+    return receipt === null ? [] : [receipt];
+  });
+  // Proven by the same history entry, and settling the batch, before anything is written.
+  const { unproven } = provenance(rebuilt, records);
+  if (
+    rebuilt.length !== wanted.length ||
+    unproven.length > 0 ||
+    !receiptedOnly(run, [...receipts, ...rebuilt])
+  )
+    return refuse(deps, ["receipt-rebuild-blocked", "rebuild-unproven"]);
+  const written = await writeAll(args.out, rebuilt);
+  if (written.some((result) => result === "on-file"))
+    return refuse(deps, ["receipt-rebuild-blocked", "rebuild-receipt-on-file"]);
+  for (const result of written) if (result !== "on-file") printCase(deps, result);
+  deps.print(
+    `receipt rebuilt customer=${run.customerId} batch=${run.batchId} outcome=${outcome.kind}`,
+  );
+  return EXIT.moved;
+}
+
+/** Write receipts in order (a run receipt, with its desk case, before a planned one). */
+async function writeAll(
+  out: string,
+  rebuilt: readonly HandoverReceipt[],
+): Promise<readonly (RecordedCase | null | "on-file")[]> {
+  const [first, ...rest] = rebuilt;
+  if (!first) return [];
+  const result = await recordReceipt(out, first).catch((error: unknown) => {
+    if (error instanceof ReceiptExistsError) return "on-file" as const;
+    throw error;
+  });
+  if (result === "on-file") return [result];
+  return [result, ...(await writeAll(out, rest))];
+}
+
+type FreshReadBack =
+  | { readonly blocked: readonly string[] }
+  | {
+      readonly readBack: { readonly ok: boolean; readonly mismatches: readonly string[] } | null;
+      readonly adoptedAt: number | null;
+    };
+
+/**
+ * Read the batch's effect back now. An adoption reads the team back (it must
+ * pass for `adopted`) and takes adoptedAt from its entry; a handback reads the
+ * live marker back at Rails, and a release its row released. Anything else
+ * reads the live marker, so the rebuilt receipt is never written blind.
+ */
+async function freshReadBack(
+  deps: RunnerDeps,
+  run: RunRecord,
+  entry: RunHistoryEntry,
+  outcome: RunOutcome,
+): Promise<FreshReadBack> {
+  if (outcome.kind === "adopted" || outcome.kind === "readback-mismatch") {
+    if (entry.adoptedAt === undefined) return { blocked: ["adoption-time-missing"] };
+    const mismatches = await deps.readBack(run.subscriptionId);
+    if (outcome.kind === "adopted" && mismatches.length > 0)
+      return { blocked: ["rebuild-readback-mismatch"] };
+    return {
+      readBack: { ok: mismatches.length === 0, mismatches },
+      adoptedAt: entry.adoptedAt,
+    };
+  }
+  const live = await deps.facts.stripe.readLive(run.customerId);
+  if (live.landedAt === null) return { blocked: ["rebuild-readback-unreadable"] };
+  const back =
+    outcome.kind === "handed-back" ||
+    outcome.kind === "released" ||
+    outcome.kind === "release-mismatch";
+  // The handback's marker is live at its generation, Rails last: its flip may still be ahead.
+  if (
+    back &&
+    (live.marker.source !== "explicit" ||
+      live.marker.generation !== entry.generation ||
+      finalOwner(live.marker.timeline) !== "rails")
+  )
+    return { blocked: ["rebuild-marker-not-rails"] };
+  if (outcome.kind === "released" || outcome.kind === "release-mismatch") {
+    const facts = await deps.readBackRelease(run.subscriptionId, null);
+    if (!facts.rowReleased) return { blocked: ["rebuild-row-not-released"] };
+  }
+  return { readBack: null, adoptedAt: null };
 }
 
 // ---------------------------------------------------------------------------
@@ -1020,7 +1246,6 @@ async function confirmRenewal(
 /** Nothing has run on the customer since adoption: the adopting batch, still CB-owned. */
 function stillAdopted(record: RunRecord | null, adopted: RunReceipt): record is RunRecord {
   return (
-    adopted.adoptedAt !== null &&
     record !== null &&
     record.batchId === adopted.batchId &&
     record.ownership.state === "cb_owned" &&
@@ -1034,15 +1259,32 @@ async function confirmLocked(
   adopted: RunReceipt,
   seen: { readonly confirmed: boolean; readonly used: boolean },
 ) {
-  const { customerId, subscriptionId, adoptedAt } = adopted;
+  const { customerId } = adopted;
   const store = deps.runStore(customerId);
   const record = await store.load();
-  if (adoptedAt === null || !stillAdopted(record, adopted))
-    return refuse(deps, ["not-cb-owned-since-adoption"]);
+  if (!stillAdopted(record, adopted)) return refuse(deps, ["not-cb-owned-since-adoption"]);
+  const adoptedAt = adoptionAt(record, adopted);
+  if (adoptedAt === null) return refuse(deps, ["adoption-time-missing"]);
+  // This batch's own confirmation, saved before its receipt (r3 B4).
+  const own = record.history.findLast((entry) => entry.batchId === args.batchId);
+  if (seen.confirmed || own !== undefined) {
+    // Nothing on file is trusted without the live marker (r3 B3).
+    const live = await cbOwnsNow(deps, adopted);
+    if (live.length > 0) {
+      deps.print(`not cb owned customer=${customerId} reasons=${live.join(",")}`);
+      return refuse(deps, ["not-cb-owned-since-adoption"]);
+    }
+  }
   // Only after the ownership check, so a confirm after a handback refuses (4c r1 B4).
   if (seen.confirmed) {
     deps.print(`renewal already confirmed customer=${customerId} batch=${adopted.batchId}`);
     return EXIT.moved;
+  }
+  if (own !== undefined) {
+    const judgedThen = confirmedEntry(own, adopted);
+    if (judgedThen === null) return refuseUsed(deps, args.batchId);
+    deps.print(`resume confirm customer=${customerId} batch=${args.batchId}`);
+    return writeConfirmed(deps, args, adopted, judgedThen);
   }
   if (seen.used) return refuseUsed(deps, args.batchId);
   const judged = await readRenewal(deps, adopted, adoptedAt).catch(
@@ -1064,17 +1306,55 @@ async function confirmLocked(
         role: adopted.role,
         purpose: "confirm-renewal",
         invoiceId: judged.invoiceId,
+        renewal: {
+          invoicePeriodStart: judged.invoicePeriodStart,
+          rowPeriodEnd: judged.rowPeriodEnd,
+          stripePeriodEnd: judged.stripePeriodEnd,
+        },
       },
     ],
   });
-  await recordReceipt(
-    args.out,
+  return writeConfirmed(deps, args, adopted, judged);
+}
+
+type Confirmed = {
+  readonly invoiceId: string;
+  readonly invoicePeriodStart: number;
+  readonly rowPeriodEnd: number;
+  readonly stripePeriodEnd: number;
+};
+
+/** A saved confirmation of this adoption, as its entry recorded it; null if it isn't one. */
+function confirmedEntry(entry: RunHistoryEntry, adopted: RunReceipt): Confirmed | null {
+  if (
+    entry.purpose !== "confirm-renewal" ||
+    entry.outcome !== "renewal-confirmed" ||
+    entry.generation !== adopted.generation ||
+    entry.role !== adopted.role ||
+    entry.invoiceId === undefined ||
+    entry.renewal === undefined
+  )
+    return null;
+  return { invoiceId: entry.invoiceId, ...entry.renewal };
+}
+
+/** The confirmation's receipt, or its fallback and desk case when it won't record (r3 B4). */
+async function writeConfirmed(
+  deps: RunnerDeps,
+  args: RunnerArgs,
+  adopted: RunReceipt,
+  judged: Confirmed,
+) {
+  const ids: ReceiptIds = {
+    role: adopted.role,
+    customerId: adopted.customerId,
+    subscriptionId: adopted.subscriptionId,
+    batchId: args.batchId,
+    writtenAt: deps.now(),
+  };
+  const receipt = built(() =>
     buildRenewalConfirmedReceipt({
-      role: adopted.role,
-      customerId,
-      subscriptionId,
-      batchId: args.batchId,
-      writtenAt: deps.now(),
+      ...ids,
       adoptingBatchId: adopted.batchId,
       generation: adopted.generation,
       invoiceId: judged.invoiceId,
@@ -1083,8 +1363,26 @@ async function confirmLocked(
       stripeCurrentPeriodEnd: judged.stripePeriodEnd,
     }),
   );
-  deps.print(`renewal confirmed customer=${customerId} invoice=${judged.invoiceId}`);
-  return EXIT.moved;
+  const recorded =
+    receipt !== null &&
+    (await recordReceipt(args.out, receipt).then(
+      () => true,
+      () => false,
+    ));
+  if (recorded) {
+    deps.print(`renewal confirmed customer=${adopted.customerId} invoice=${judged.invoiceId}`);
+    return EXIT.moved;
+  }
+  printCase(deps, await writeFallback(deps, args, ids, "renewal-confirmed"));
+  deps.print(`renewal receipt failed customer=${adopted.customerId} batch=${args.batchId}`);
+  return EXIT.notMoved;
+}
+
+/** The live marker, read now: CourseBuilder owns it at the adopted generation (r3 B3). */
+async function cbOwnsNow(deps: RunnerDeps, adopted: RunReceipt): Promise<readonly string[]> {
+  const live = await deps.facts.stripe.readLive(adopted.customerId).catch(() => null);
+  if (live === null || live.landedAt === null) return ["marker-unreadable"];
+  return cbOwnsSince(live.marker, adopted.generation, live.landedAt);
 }
 
 /**
@@ -1100,11 +1398,12 @@ async function liveRenewal(
     (receipt): receipt is RunReceipt =>
       receipt.kind === "run" && receipt.role === "canary-1" && receipt.outcome.kind === "adopted",
   );
-  if (!adopted || adopted.adoptedAt === null) return ["canary-1-adoption-missing"];
-  const { adoptedAt } = adopted;
+  if (!adopted) return ["canary-1-adoption-missing"];
   const held = await withLockOrNull(deps, adopted.customerId, async () => {
     const record = await deps.runStore(adopted.customerId).load();
     if (!stillAdopted(record, adopted)) return ["not-cb-owned-since-adoption"];
+    const adoptedAt = adoptionAt(record, adopted);
+    if (adoptedAt === null) return ["adoption-time-missing"];
     const judged = await readRenewal(deps, adopted, adoptedAt).catch(
       (): RenewalJudgement => ({ ok: false, reasons: ["renewal-facts-unreadable"] }),
     );
@@ -1167,10 +1466,10 @@ function finishedAs(run: RunRecord) {
   };
 }
 
-/** The desk cleared this record's last batch, as it finished. */
+/** The desk cleared this record's last batch's stop, as it finished: a stop clear only (r3 G1). */
 function deskClearedFor(receipts: readonly HandoverReceipt[], run: RunRecord) {
   const done = finishedAs(run);
-  return done !== null && clearedByDesk(receipts, done);
+  return done !== null && clearedByDesk(receipts, done, "desk-stop");
 }
 
 /** A done batch whose only receipt is our fallback (item 14). */
@@ -1251,6 +1550,19 @@ async function settleOwnBatch(
   );
   if (!candidate) return refuse(deps, ["resume-candidate-missing"]);
   deps.print(`resume customer=${run.customerId} batch=${run.batchId} step=${run.step}`);
+  // A resumed --next re-judges canary 1's renewal like a fresh one (r3 B1), until
+  // its marker may have gone out: then the move is underway and carries on.
+  if (ask.kind === "next") {
+    if (markerMayBeOut(run))
+      deps.print(`resume renewal judged at start customer=${run.customerId} batch=${run.batchId}`);
+    else {
+      const live = await liveRenewal(deps, receipts);
+      if (live.length > 0) {
+        deps.print(`canary 1 renewal not live reasons=${live.join(",")}`);
+        return refuse(deps, ["canary-1-renewal-not-live"]);
+      }
+    }
+  }
   // Judged now for the receipt; a resume never waits on eligibility.
   const rows = candidates.filter((entry) => entry.customerId === run.customerId).length;
   const judged = await judge(deps, policy, candidate, rows);
@@ -1262,6 +1574,11 @@ async function settleOwnBatch(
     candidate,
     receipts,
   });
+}
+
+/** A marker write of this run may have reached Stripe: a send was saved, sent, or left. */
+function markerMayBeOut(run: RunRecord) {
+  return run.sendSavedAt !== null || run.writeSent || run.writeLeft || run.pendingLiveRead;
 }
 
 /** A done batch with no receipt: one fallback and a desk case; after that, it is the desk's. */
@@ -1292,8 +1609,7 @@ async function receiptFallback(
     }),
   );
   deps.print(`receipt fallback customer=${run.customerId} batch=${run.batchId}`);
-  if (deskCase)
-    deps.print(`desk case customer=${deskCase.customerId} reasons=${deskCase.reasons.join(",")}`);
+  printCase(deps, deskCase);
   return EXIT.notMoved;
 }
 

@@ -53,7 +53,8 @@ const machineSide = z.object({ state: machineState, generation: z.number().int()
  * Who may clear a desk stop (chunk 3 r2 item 16): desk names, never a person's.
  * Each follows the code rule, so nothing else reaches a receipt or the run log.
  */
-export const DESK_NAMES = ["egghead-desk", "rails-off-boss"] as const;
+// Lockjaw runs the production commands, so secret-desk is the likeliest to clear (Piston, r3).
+export const DESK_NAMES = ["egghead-desk", "rails-off-boss", "secret-desk"] as const;
 const deskName = z.enum(DESK_NAMES);
 const outcomeKind = z.enum([
   "adopted",
@@ -66,6 +67,8 @@ const outcomeKind = z.enum([
   "release-mismatch",
   "needs-operator",
 ]);
+/** A fallback stands for a run's outcome, or for a confirmed renewal whose receipt failed (r3 B4). */
+const fallbackKind = z.enum([...outcomeKind.options, "renewal-confirmed"]);
 
 const outcomeSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("adopted"), subscriptionId: opaqueId }).strict(),
@@ -208,7 +211,7 @@ const receiptFailedSchema = z
   .object({
     ...base,
     kind: z.literal("receipt-failed"),
-    outcome: outcomeKind,
+    outcome: fallbackKind,
   })
   .strict();
 
@@ -354,7 +357,7 @@ export function buildReceiptFailedReceipt(input: {
   readonly subscriptionId: string;
   readonly batchId: string;
   readonly writtenAt: number;
-  readonly outcome: RunOutcome["kind"];
+  readonly outcome: ReceiptFailedReceipt["outcome"];
 }): ReceiptFailedReceipt {
   return receiptFailedSchema.parse({
     format: HANDOVER_RECEIPT_FORMAT,
@@ -457,6 +460,22 @@ export function clearedByDesk(
 export type RecordHistory = Pick<RunRecord, "customerId" | "subscriptionId" | "history">;
 
 /**
+ * An adoption's receipt carries the adoptedAt its history entry saved, and only
+ * that (r3 B2): the record, never the receipt, is the renewal judge's source.
+ */
+function adoptedAtBound(receipt: RunReceipt, record: RecordHistory) {
+  const { kind } = receipt.outcome;
+  if (kind !== "adopted" && kind !== "readback-mismatch") return true;
+  const entry = record.history.findLast(
+    (finished) =>
+      finished.batchId === receipt.batchId &&
+      finished.generation === receipt.generation &&
+      finished.outcome === kind,
+  );
+  return entry?.adoptedAt !== undefined && receipt.adoptedAt === entry.adoptedAt;
+}
+
+/**
  * Does a receipt match a finished batch on its customer's run record (chunk 3 r1
  * item 3)? Same customer and subscription, and a history entry with its batch,
  * generation and outcome. An adopted run counts only with a read-back that
@@ -485,6 +504,7 @@ function proves(receipt: HandoverReceipt, records: readonly RecordHistory[]): bo
       return (
         record.subscriptionId === receipt.subscriptionId &&
         finished(receipt.batchId, receipt.generation, [receipt.outcome.kind], receipt.role) &&
+        adoptedAtBound(receipt, record) &&
         (receipt.outcome.kind !== "adopted" ||
           (receipt.readBack !== null &&
             receipt.readBack.ok &&
@@ -717,7 +737,9 @@ async function appendDurably(file: string, text: string) {
 export async function recordReceipt(out: string, receipt: HandoverReceipt) {
   await mkdir(out, { recursive: true, mode: 0o700 });
   const batch = receipt.kind === "desk-cleared" ? receipt.clearedBatchId : receipt.batchId;
-  const name = `receipt-${receipt.kind}-${fileKey(receipt.customerId)}-${fileKey(batch)}`;
+  // A desk clear names what it cleared, so one batch can hold both kinds (r3 G1).
+  const kind = receipt.kind === "desk-cleared" ? `desk-cleared-${receipt.cleared}` : receipt.kind;
+  const name = `receipt-${kind}-${fileKey(receipt.customerId)}-${fileKey(batch)}`;
   const text = JSON.stringify(receipt);
   if (!(await writeNew(path.join(out, `${name}.json`), `${text}\n`)))
     throw new ReceiptExistsError(`A ${receipt.kind} receipt for this batch is on file`);
@@ -727,15 +749,23 @@ export async function recordReceipt(out: string, receipt: HandoverReceipt) {
       : receipt.kind === "receipt-failed"
         ? receiptFailedDeskCase(receipt)
         : null;
-  if (deskCase)
-    await writeNew(
-      path.join(out, `desk-case-${fileKey(receipt.customerId)}-${fileKey(batch)}.json`),
+  // The case names the receipt it came with, so a run's case and its fallback's never collide (r3 G2).
+  const written =
+    deskCase !== null &&
+    (await writeNew(
+      path.join(
+        out,
+        `desk-case-${receipt.kind}-${fileKey(receipt.customerId)}-${fileKey(batch)}.json`,
+      ),
       `${JSON.stringify(deskCase)}\n`,
-    );
+    ));
   await appendDurably(path.join(out, RUN_LOG), `${text}\n`);
   await syncFolder(out);
-  return deskCase;
+  return deskCase === null ? null : { deskCase, written };
 }
+
+/** A receipt's desk case, and whether this write opened it or found it on file (r3 G2). */
+export type RecordedCase = { readonly deskCase: DeskCase; readonly written: boolean };
 
 /**
  * Every receipt in `--out`, oldest first. A file that doesn't parse throws: the

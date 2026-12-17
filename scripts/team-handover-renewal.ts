@@ -51,6 +51,26 @@ const invoiceSchema = z
 const idOf = (value: z.infer<typeof reference> | null | undefined) =>
   typeof value === "string" ? value : (value?.id ?? null);
 
+/**
+ * CourseBuilder owns the customer now, at the generation the adoption left
+ * live: value-free reasons, empty when it does. Shared by the judge and the
+ * already-confirmed path (r3 B3).
+ */
+export function cbOwnsSince(
+  marker: OwnerMarker,
+  generation: number,
+  readAt: number,
+): readonly string[] {
+  if (marker.source !== "explicit") return ["marker-not-explicit"];
+  return [
+    ...(marker.generation === generation ? [] : ["marker-generation-moved"]),
+    ...(ownerAt(marker.timeline, readAt) === "cb" && finalOwner(marker.timeline) === "cb"
+      ? []
+      : ["marker-not-cb"]),
+    ...(marker.mirrorMismatch ? ["marker-mirror-mismatch"] : []),
+  ];
+}
+
 export type RenewalInput = {
   readonly subscriptionId: string;
   /** When adoption committed (CourseBuilder's clock), epoch seconds. */
@@ -132,16 +152,7 @@ export function judgeRenewal(input: RenewalInput): RenewalJudgement {
     (rowPeriodEnd !== renewal.periodEnd || stripePeriodEnd !== renewal.periodEnd)
   )
     reasons.push("renewal-not-applied");
-  if (marker.source !== "explicit") reasons.push("marker-not-explicit");
-  else {
-    if (marker.generation !== input.generation) reasons.push("marker-generation-moved");
-    if (
-      ownerAt(marker.timeline, input.markerReadAt) !== "cb" ||
-      finalOwner(marker.timeline) !== "cb"
-    )
-      reasons.push("marker-not-cb");
-    if (marker.mirrorMismatch) reasons.push("marker-mirror-mismatch");
-  }
+  reasons.push(...cbOwnsSince(marker, input.generation, input.markerReadAt));
   if (
     reasons.length > 0 ||
     renewal === null ||

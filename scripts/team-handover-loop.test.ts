@@ -1626,6 +1626,8 @@ await test("S5 loop chunk 3 r1: a record is one subscription's, and keeps every 
       outcome: "adopted",
       role: "canary-0",
       purpose: "handover",
+      // When adoption committed, on the clock it committed by (r3 B2): flipAt, slept past.
+      adoptedAt: T0 + 900,
     },
     {
       batchId: "batch-2",

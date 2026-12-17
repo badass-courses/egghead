@@ -277,6 +277,16 @@ export type RunHistoryEntry = {
   readonly purpose: RunPurpose | "confirm-renewal";
   /** The renewal's paid invoice, on a renewal entry only. */
   readonly invoiceId?: string | undefined;
+  /** What the renewal judge read, on a renewal entry only: its receipt is rebuilt from it (r3 B4). */
+  readonly renewal?:
+    | {
+        readonly invoicePeriodStart: number;
+        readonly rowPeriodEnd: number;
+        readonly stripePeriodEnd: number;
+      }
+    | undefined;
+  /** When adoption committed, on an adoption's entry only (r3 B2): the renewal judge's source. */
+  readonly adoptedAt?: number | undefined;
 };
 
 export type RunRecord = {
@@ -482,6 +492,15 @@ const runRecordSchema: z.ZodType<RunRecord> = z
             .string()
             .regex(/^in_[A-Za-z0-9_]+$/)
             .optional(),
+          renewal: z
+            .object({
+              invoicePeriodStart: z.number().int().nonnegative(),
+              rowPeriodEnd: z.number().int().nonnegative(),
+              stripePeriodEnd: z.number().int().nonnegative(),
+            })
+            .strict()
+            .optional(),
+          adoptedAt: z.number().int().nonnegative().optional(),
         })
         .strict(),
     ),
@@ -779,13 +798,19 @@ async function apply<A>(
   return { run: next, result };
 }
 
-async function finish<A>(ctx: Ctx<A>, run: RunRecord, outcome: RunOutcome): Promise<Step> {
+async function finish<A>(
+  ctx: Ctx<A>,
+  run: RunRecord,
+  outcome: RunOutcome,
+  extra: Pick<RunHistoryEntry, "adoptedAt"> = {},
+): Promise<Step> {
   const entry: RunHistoryEntry = {
     batchId: run.batchId,
     generation: run.ownership.generation,
     outcome: outcome.kind,
     role: run.role,
     purpose: run.purpose,
+    ...extra,
   };
   await ctx.ports.save({ ...run, step: "done", outcome, history: [...run.history, entry] });
   return { kind: "stop", outcome };
@@ -1210,19 +1235,27 @@ async function adoptAtFlip<A>(ctx: Ctx<A>, run: RunRecord, resumed: boolean): Pr
     return needsOperator(ctx, adopting, "adoption-error");
   }
   if (adopted.status === "adopted" || adopted.status === "already-adopted") {
+    // The record keeps when adoption committed: the renewal judge reads it there (r3 B2).
+    const adoptedAt = ctx.ports.now();
     const mismatches = await ctx.ports.readBack().catch(readBackFailed);
     if (mismatches.length === 0)
-      return finish(ctx, adopting, { kind: "adopted", subscriptionId: adopted.subscriptionId });
+      return finish(
+        ctx,
+        adopting,
+        { kind: "adopted", subscriptionId: adopted.subscriptionId },
+        { adoptedAt },
+      );
     ctx.ports.alert("handover-readback-mismatch", {
       customerId: run.customerId,
       subscriptionId: adopted.subscriptionId,
       mismatches: mismatches.join(","),
     });
-    return finish(ctx, adopting, {
-      kind: "readback-mismatch",
-      subscriptionId: adopted.subscriptionId,
-      mismatches,
-    });
+    return finish(
+      ctx,
+      adopting,
+      { kind: "readback-mismatch", subscriptionId: adopted.subscriptionId, mismatches },
+      { adoptedAt },
+    );
   }
   return held(ctx, adopting, adopted.status === "held" ? adopted.holds : [adopted.status]);
 }
