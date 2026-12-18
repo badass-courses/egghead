@@ -1710,6 +1710,7 @@ await test("funds_withdrawn: the dispute cancel's terminal reconcile closes acce
         unresolved: [],
         unresolvedUnnamed: 0,
         customerConsidered: true,
+        siblingsUnlisted: null,
       }),
       cancelDisputedSubscription: async (id) => {
         cancels.push(id);

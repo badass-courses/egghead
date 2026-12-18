@@ -72,9 +72,10 @@ export async function cancelDisputedSubscription(
 }
 
 /**
- * The tenant check's verdict on one subscription. `unresolved` is a deterministic
- * data error (an unknown tenant, a catalogue conflict, an unreadable shape): a
- * retry can't change it, so it is skipped and reported, never cancelled.
+ * The tenant check's verdict on one subscription. `unresolved` is any error that
+ * is not known-transient (see `isTransientStripeError`): a data error other than
+ * `not-egghead`, a Stripe 4xx, a malformed list item, an unreadable shape or a
+ * bug. A retry can't change it, so it is skipped and reported, never cancelled.
  */
 export type DisputeTenantVerdict = "egghead" | "foreign" | "unresolved";
 
@@ -101,18 +102,27 @@ const NETWORK_CODES = new Set([
 ]);
 const NETWORK_NAMES = new Set(["AbortError", "TimeoutError"]);
 
-/**
- * Only these errors are worth a retry: Stripe's connection, API and rate-limit
- * errors, any 5xx or 429, and a network or timeout failure that never got a
- * status. Everything else is deterministic.
- */
-export function isTransientStripeError(error: unknown) {
-  if (typeof error !== "object" || error === null) return false;
+function isTransientShape(error: object) {
   const { type, code, name } = safeErrorSummary(error);
   if (type !== null && TRANSIENT_STRIPE_TYPES.has(type)) return true;
   const status: unknown = Reflect.get(error, "statusCode");
-  if (typeof status === "number") return status >= 500 || status === 429;
+  // 409 is Stripe's idempotency or lock conflict; a later attempt succeeds.
+  if (typeof status === "number") return status >= 500 || status === 429 || status === 409;
   return (code !== null && NETWORK_CODES.has(code)) || NETWORK_NAMES.has(name);
+}
+
+/**
+ * Only these errors are worth a retry: Stripe's connection, API and rate-limit
+ * errors, any 5xx, 429 or 409, and a network or timeout failure that never got
+ * a status. `safeErrorSummary` reads only the top-level `code`, and undici
+ * reports a timeout as `TypeError: fetch failed` with the code on `cause`, so
+ * one level of `cause` is checked too. Everything else is deterministic.
+ */
+export function isTransientStripeError(error: unknown) {
+  if (typeof error !== "object" || error === null) return false;
+  if (isTransientShape(error)) return true;
+  const cause: unknown = Reflect.get(error, "cause");
+  return typeof cause === "object" && cause !== null && isTransientShape(cause);
 }
 
 /**
@@ -152,6 +162,12 @@ export type DisputeCancelPlan = {
   readonly unresolvedUnnamed: number;
   /** False when the routed event had no customer, so only the disputed subscription was considered. */
   readonly customerConsidered: boolean;
+  /**
+   * Set when the customer's subscriptions couldn't be listed for a
+   * deterministic reason (a 404 for a deleted customer, a 400 or a 403): no
+   * sibling was considered, and the summary says why.
+   */
+  readonly siblingsUnlisted: ReturnType<typeof safeErrorSummary> | null;
 };
 
 const listItemIdSchema = z.object({ id: z.string().min(1) });
@@ -176,34 +192,53 @@ export async function disputeCancelPlan(
   let unresolvedUnnamed = 0;
   let disputedRaw: unknown = undefined;
   let disputedMalformed = false;
+  let siblingsUnlisted: ReturnType<typeof safeErrorSummary> | null = null;
   if (input.stripeCustomerId !== null) {
-    for await (const raw of stripe.subscriptions.list({
-      customer: input.stripeCustomerId,
-      status: "all",
-      limit: 100,
-    })) {
-      const subscription = subscriptionStatusSchema.safeParse(raw);
-      if (subscription.success) {
-        if (subscription.data.id === input.disputedSubscriptionId) disputedRaw = raw;
-        else if (!TERMINAL.has(subscription.data.status)) live.set(subscription.data.id, raw);
-        continue;
+    try {
+      for await (const raw of stripe.subscriptions.list({
+        customer: input.stripeCustomerId,
+        status: "all",
+        limit: 100,
+      })) {
+        const subscription = subscriptionStatusSchema.safeParse(raw);
+        if (subscription.success) {
+          if (subscription.data.id === input.disputedSubscriptionId) disputedRaw = raw;
+          else if (!TERMINAL.has(subscription.data.status)) live.set(subscription.data.id, raw);
+          continue;
+        }
+        const named = listItemIdSchema.safeParse(raw);
+        if (!named.success) unresolvedUnnamed++;
+        else if (named.data.id === input.disputedSubscriptionId) disputedMalformed = true;
+        else malformed.add(named.data.id);
       }
-      const named = listItemIdSchema.safeParse(raw);
-      if (!named.success) unresolvedUnnamed++;
-      else if (named.data.id === input.disputedSubscriptionId) disputedMalformed = true;
-      else malformed.add(named.data.id);
+    } catch (error) {
+      if (isTransientStripeError(error)) throw error;
+      // A deterministic list failure (a deleted customer's 404 weeks later, a 400
+      // or a 403) must not block the disputed cancel: drop the partial page and
+      // go on as if there were no customer, with the reason for the alert.
+      live.clear();
+      malformed.clear();
+      unresolvedUnnamed = 0;
+      disputedRaw = undefined;
+      disputedMalformed = false;
+      siblingsUnlisted = safeErrorSummary(error);
     }
   }
+  let disputedRetrieveFailed = false;
   if (disputedRaw === undefined && !disputedMalformed) {
     try {
       disputedRaw = await stripe.subscriptions.retrieve(input.disputedSubscriptionId);
     } catch (error) {
-      if (!isResourceMissing(error)) throw error;
+      // resource_missing is `missing`; a transient error retries; anything else
+      // (a 403, a 400) is unresolved, so nothing is cancelled.
+      if (isTransientStripeError(error)) throw error;
+      disputedRetrieveFailed = !isResourceMissing(error);
     }
   }
-  const ids = [...live.keys()].toSorted();
+  // A malformed row wins over a well-formed row with the same id: never cancel it.
+  const ids = [...live.keys()].filter((id) => !malformed.has(id)).toSorted();
   const [disputed, verdicts] = await Promise.all([
-    disputedMalformed
+    disputedMalformed || disputedRetrieveFailed
       ? ("unresolved" as const)
       : disputedRaw === undefined
         ? ("missing" as const)
@@ -222,6 +257,7 @@ export async function disputeCancelPlan(
     unresolved: [...siblings("unresolved"), ...malformed].toSorted(),
     unresolvedUnnamed,
     customerConsidered: input.stripeCustomerId !== null,
+    siblingsUnlisted,
   };
 }
 

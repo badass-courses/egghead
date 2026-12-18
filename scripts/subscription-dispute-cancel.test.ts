@@ -70,6 +70,8 @@ function fakeStripe(
     event?: () => Promise<unknown>;
     /** Raw list items Stripe returns beside the well-formed subscriptions. */
     extraListItems?: unknown[];
+    /** Thrown by the list after its first page, so a partial page was seen. */
+    listError?: Error;
   } = {},
 ) {
   const state = new Map(Object.entries(subscriptions));
@@ -95,6 +97,7 @@ function fakeStripe(
         assert.deepEqual(params, { customer: CUS, status: "all", limit: 100 });
         for (const [id, found] of state) yield { id, status: found.status, customer: CUS };
         for (const raw of opts.extraListItems ?? []) yield raw;
+        if (opts.listError) throw opts.listError;
       },
     },
     events: {
@@ -507,9 +510,14 @@ await test("2e3. only known-transient errors retry; everything else is unresolve
         new FakeStripeError("rate_limit", 429),
         timeout,
         aborted,
+        new FakeStripeError("lock_timeout", 409),
+        // undici: the timeout code sits on `cause`, not on the TypeError.
+        new TypeError("fetch failed", {
+          cause: Object.assign(new Error("synthetic"), { code: "UND_ERR_CONNECT_TIMEOUT" }),
+        }),
       ].map(verdictOnThrow),
     ),
-    ["retry", "retry", "retry", "retry", "retry", "retry", "retry"],
+    ["retry", "retry", "retry", "retry", "retry", "retry", "retry", "retry", "retry"],
   );
   assert.deepEqual(
     await Promise.all(
@@ -644,6 +652,108 @@ await test("2j. malformed list items are unresolved, never a throw out of the pl
     assert.deepEqual(plan.eggheadSiblings, [SUB_2]);
   } finally {
     badLogs.restore();
+  }
+});
+
+await test("2k. a list 404 (a deleted customer) still cancels the disputed subscription, with an alert", async () => {
+  // The list yields a live sibling, then fails: the partial page is discarded.
+  const fake = fakeStripe(
+    { [SUB]: live(), [SUB_2]: live() },
+    { listError: new FakeStripeError("resource_missing", 404) },
+  );
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    const result = await handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps);
+    assert.equal(result.status, "applied");
+    assert.deepEqual(
+      fake.cancels.map((cancel) => cancel.id),
+      [SUB],
+    );
+    assert.equal(fake.state.get(SUB_2)?.status, "active");
+    const alert = logs
+      .all()
+      .find((line) => line.includes("alert=dispute-cancel-siblings-unlisted"));
+    assert.ok(alert?.includes(`"errorCode":"resource_missing"`), alert);
+    // The reconcile still runs, on the now terminal disputed subscription.
+    assert.deepEqual(h.reconciled, ["canceled"]);
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("2l. a list connection error retries the plan with nothing memoized", async () => {
+  const fake = fakeStripe(
+    { [SUB]: live(), [SUB_2]: live() },
+    { listError: new FakeConnectionError() },
+  );
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    await assert.rejects(handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps), {
+      type: "StripeConnectionError",
+    });
+    assert.deepEqual(fake.cancels, []);
+    assert.equal(h.memo.has("plan dispute cancel"), false);
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("2m. a 403 on the disputed subscription's retrieve is unresolved and cancels nothing", async () => {
+  const fake = fakeStripe(
+    { [SUB]: live(), [SUB_2]: live() },
+    { retrieveError: new FakeStripeError("forbidden", 403) },
+  );
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    const event = signalEvent("charge.dispute.funds_withdrawn");
+    const result = await handleSubscriptionBillingEvent(
+      { ...event, data: { ...event.data, routing: routed("cb", null) } },
+      h.memoized,
+      h.deps,
+    );
+    // Not cancelled: the signal takes its ordinary path for the subscription.
+    assert.equal(result.status, "applied");
+    assert.deepEqual(h.reconciled, ["active"]);
+    assert.deepEqual(fake.cancels, []);
+    assert.ok(logs.all().some((line) => line.includes("alert=dispute-cancel-disputed-unresolved")));
+    // A transient retrieve error still retries.
+    const transient = harness(
+      fakeStripe({ [SUB]: live() }, { retrieveError: new FakeConnectionError() }),
+    );
+    await assert.rejects(
+      handleSubscriptionBillingEvent(
+        { ...event, data: { ...event.data, routing: routed("cb", null) } },
+        transient.memoized,
+        transient.deps,
+      ),
+      { type: "StripeConnectionError" },
+    );
+    assert.equal(transient.memo.has("plan dispute cancel"), false);
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("2n. a malformed row excludes its id from the cancels, even beside a well-formed row", async () => {
+  const fake = fakeStripe(
+    { [SUB]: live(), [SUB_2]: live() },
+    { extraListItems: [{ id: SUB_2, status: 7 }] },
+  );
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    await handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps);
+    assert.deepEqual(
+      fake.cancels.map((cancel) => cancel.id),
+      [SUB],
+    );
+    const alert = logs.all().find((line) => line.includes("alert=dispute-cancel-siblings-skipped"));
+    assert.ok(alert?.includes(`"unresolved":"${SUB_2}"`), alert);
+  } finally {
+    logs.restore();
   }
 });
 
