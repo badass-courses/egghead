@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { reportSubscriptionReceipt, safeErrorSummary } from "./alerts";
+import { reportSubscriptionReceipt, safeErrorSummary, SubscriptionDataError } from "./alerts";
 
 // Policy (Piston, 2026-12-18, under Joel's JFDI; desk card egghead#bfe3f7cb): when
 // the funds of a dispute on a CB-owned customer are withdrawn, CB cancels at once,
@@ -71,26 +71,60 @@ export async function cancelDisputedSubscription(
   }
 }
 
+/**
+ * The tenant check's verdict on one subscription. `unresolved` is a deterministic
+ * data error (an unknown tenant, a catalogue conflict, an unreadable shape): a
+ * retry can't change it, so it is skipped and reported, never cancelled.
+ */
+export type DisputeTenantVerdict = "egghead" | "foreign" | "unresolved";
+
+/**
+ * Run a tenant check and classify the result: `not-egghead` is foreign; any
+ * other `SubscriptionDataError` or a schema failure is deterministic, so
+ * `unresolved`; anything else (a Stripe outage, a timeout) rethrows to retry.
+ */
+export async function classifyTenantCheck(
+  check: () => Promise<unknown>,
+): Promise<DisputeTenantVerdict> {
+  try {
+    await check();
+    return "egghead";
+  } catch (error) {
+    if (error instanceof SubscriptionDataError)
+      return error.code === "not-egghead" ? "foreign" : "unresolved";
+    if (error instanceof z.ZodError) return "unresolved";
+    throw error;
+  }
+}
+
 export type DisputeCancelPlan = {
-  /** The disputed charge's subscription first, then every other live egghead one. */
+  /** The disputed subscription's verdict; `missing` when Stripe no longer has it. */
+  readonly disputed: DisputeTenantVerdict | "missing";
+  /** What to cancel: the disputed subscription first (if egghead or missing), then egghead siblings. */
   readonly subscriptionIds: string[];
-  /** Live subscriptions on the customer that belong to another site; never touched. */
-  readonly foreign: number;
+  /** Live siblings that belong to another site; never touched. */
+  readonly foreign: string[];
+  /** Live siblings whose tenant check failed deterministically; never touched. */
+  readonly unresolved: string[];
+  /** False when the routed event had no customer, so only the disputed subscription was considered. */
+  readonly customerConsidered: boolean;
 };
 
 /**
- * Which subscriptions the dispute cancels: the one the disputed charge resolved
- * to (even if already terminal, so its receipt says so), plus every non-terminal
- * subscription on the customer that passes the shared egghead tenant check, as the
- * customer-deleted path checks each one. Another site's subscription on the same
- * Stripe customer is counted and left alone. Stripe errors throw (the step retries).
+ * Which subscriptions the dispute cancels, matching hard_cancel! (all live
+ * subscriptions on the customer). Every candidate, the disputed subscription
+ * included, passes the shared egghead tenant check, as the customer-deleted path
+ * checks each one. The disputed subscription stays in the plan even when already
+ * terminal, so its receipt says so. Only transient errors throw (the step
+ * retries); a deterministic verdict never blocks the other cancels.
  */
 export async function disputeCancelPlan(
   stripe: DisputeCancelStripe,
   input: { stripeCustomerId: string | null; disputedSubscriptionId: string },
-  isEgghead: (raw: unknown) => Promise<boolean>,
+  classify: (raw: unknown) => Promise<DisputeTenantVerdict>,
 ): Promise<DisputeCancelPlan> {
   const live = new Map<string, unknown>();
+  let disputedRaw: unknown = undefined;
   if (input.stripeCustomerId !== null) {
     for await (const raw of stripe.subscriptions.list({
       customer: input.stripeCustomerId,
@@ -98,37 +132,71 @@ export async function disputeCancelPlan(
       limit: 100,
     })) {
       const subscription = subscriptionStatusSchema.parse(raw);
-      if (subscription.id !== input.disputedSubscriptionId && !TERMINAL.has(subscription.status))
-        live.set(subscription.id, raw);
+      if (subscription.id === input.disputedSubscriptionId) disputedRaw = raw;
+      else if (!TERMINAL.has(subscription.status)) live.set(subscription.id, raw);
+    }
+  }
+  if (disputedRaw === undefined) {
+    try {
+      disputedRaw = await stripe.subscriptions.retrieve(input.disputedSubscriptionId);
+    } catch (error) {
+      if (!isResourceMissing(error)) throw error;
     }
   }
   const ids = [...live.keys()].toSorted();
-  const egghead = await Promise.all(ids.map((id) => isEgghead(live.get(id))));
+  const [disputed, ...verdicts] = await Promise.all([
+    disputedRaw === undefined ? ("missing" as const) : classify(disputedRaw),
+    ...ids.map((id) => classify(live.get(id))),
+  ]);
+  const siblings = (verdict: DisputeTenantVerdict) =>
+    ids.filter((_, index) => verdicts[index] === verdict);
+  const cancelDisputed = disputed === "egghead" || disputed === "missing";
   return {
-    subscriptionIds: [input.disputedSubscriptionId, ...ids.filter((_, index) => egghead[index])],
-    foreign: egghead.filter((owned) => !owned).length,
+    disputed: disputed ?? "missing",
+    subscriptionIds: [
+      ...(cancelDisputed ? [input.disputedSubscriptionId] : []),
+      ...siblings("egghead"),
+    ],
+    foreign: siblings("foreign"),
+    unresolved: siblings("unresolved"),
+    customerConsidered: input.stripeCustomerId !== null,
   };
 }
 
+/** The `dispute_id` logged when no trustworthy dispute id can be found. */
+export const UNRESOLVED_DISPUTE_ID = "unresolved";
+const DISPUTE_ID = /^(dp|du)_[A-Za-z0-9]+$/;
+
 const disputeEventSchema = z.object({
   id: z.string().min(1),
+  type: z.string(),
   data: z.object({ object: z.object({ id: z.string().min(1) }) }),
 });
 
 /**
- * The dispute's id. The published signal carries it as `objectId`; a signal
- * without it (published before that field) falls back to the original Stripe
- * event's `data.object.id`, read by event id. The signal's own `stripeEvent`
- * names the subscription, so it can't supply the dispute.
+ * The dispute's id, or `unresolved`; this never throws, so it never blocks the
+ * cancel. The published signal carries it as `objectId` (accepted only with a
+ * `dp_` or `du_` prefix). A signal without one falls back to the original Stripe
+ * event, read by id, accepted only when it is a `charge.dispute.funds_withdrawn`
+ * whose object has that prefix. Stripe keeps events for 30 days, so an old replay's
+ * read fails and the line says `unresolved`; `stripe_event_id` still pairs it.
+ * The signal's own `stripeEvent` names the subscription, so it can't supply the dispute.
  */
 export async function disputeIdOf(
   stripe: DisputeCancelStripe,
   input: { stripeEventId: string; objectId: string | undefined },
-) {
-  if (input.objectId) return input.objectId;
-  const event = disputeEventSchema.parse(await stripe.events.retrieve(input.stripeEventId));
-  if (event.id !== input.stripeEventId) throw new Error("Stripe returned a different event");
-  return event.data.object.id;
+): Promise<string> {
+  if (input.objectId !== undefined && DISPUTE_ID.test(input.objectId)) return input.objectId;
+  try {
+    const event = disputeEventSchema.parse(await stripe.events.retrieve(input.stripeEventId));
+    return event.id === input.stripeEventId &&
+      event.type === "charge.dispute.funds_withdrawn" &&
+      DISPUTE_ID.test(event.data.object.id)
+      ? event.data.object.id
+      : UNRESOLVED_DISPUTE_ID;
+  } catch {
+    return UNRESOLVED_DISPUTE_ID;
+  }
 }
 
 export type DisputeCancelReceipt = {

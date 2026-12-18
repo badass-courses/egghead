@@ -9,6 +9,7 @@ import type { TenantCatalogue } from "../subscriptions/shadow/tenant";
 import { FixedMessageError, SubscriptionDataError } from "../subscriptions/alerts";
 import {
   cancelDisputedSubscription,
+  classifyTenantCheck,
   disputeCancelPlan,
   disputeIdOf,
 } from "../subscriptions/dispute-cancel";
@@ -90,19 +91,15 @@ class EggheadStripePaymentAdapter extends StripePaymentAdapter {
   }) {
     const disputeId = await disputeIdOf(this.stripe, input);
     // The same tenant check the customer-deleted path runs on each subscription.
-    const plan = await disputeCancelPlan(this.stripe, input, async (raw) => {
-      try {
-        await assertEggheadSubscriptionTenant(raw, async (resource, id) =>
+    const plan = await disputeCancelPlan(this.stripe, input, (raw) =>
+      classifyTenantCheck(() =>
+        assertEggheadSubscriptionTenant(raw, async (resource, id) =>
           resource === "products"
             ? this.stripe.products.retrieve(id)
             : this.stripe.customers.retrieve(id),
-        );
-        return true;
-      } catch (error) {
-        if (error instanceof SubscriptionDataError && error.code === "not-egghead") return false;
-        throw error;
-      }
-    });
+        ),
+      ),
+    );
     return { disputeId, ...plan };
   }
 }

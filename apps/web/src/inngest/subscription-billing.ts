@@ -10,6 +10,7 @@ import {
 import {
   DISPUTE_CANCEL_OUTCOMES,
   reportDisputeCancel,
+  type DisputeCancelPlan,
   type DisputeCancelOutcome,
 } from "../subscriptions/dispute-cancel";
 import {
@@ -96,7 +97,7 @@ export type SubscriptionBillingDeps = {
     objectId: string | undefined;
     stripeCustomerId: string | null;
     disputedSubscriptionId: string;
-  }) => Promise<{ disputeId: string; subscriptionIds: string[]; foreign: number }>;
+  }) => Promise<{ disputeId: string } & DisputeCancelPlan>;
 };
 
 const subscriptionCustomerSchema = z.object({
@@ -170,7 +171,8 @@ const disputePlanStepSchema = z.union([
   z.object({
     status: z.literal("planned"),
     disputeId: z.string().min(1),
-    subscriptionIds: z.array(z.string().min(1)).min(1),
+    disputed: z.enum(["egghead", "foreign", "unresolved", "missing"]),
+    subscriptionIds: z.array(z.string().min(1)),
   }),
   blockedSchema,
 ]);
@@ -178,11 +180,11 @@ const disputePlanStepSchema = z.union([
 /**
  * Cancel every live egghead subscription on the routed customer, matching
  * hard_cancel! (all live subscriptions on the customer). The plan (the dispute's
- * id and the subscription list) is one memoized step; each cancel is its own
- * memoized step keyed by subscription id, so a retry or replay never cancels
- * twice. Each receipt is logged inside its step, once, after Stripe answers. The
- * write gate is read again inside every step, on every attempt. Returns the
- * disputed subscription's outcome.
+ * id and each subscription's tenant verdict) is one memoized step; each cancel is
+ * its own memoized step keyed by subscription id, so a retry or replay never
+ * cancels twice. Receipts are logged inside steps, once. The write gate is read
+ * again inside every step, on every attempt. Returns the disputed subscription's
+ * outcome, or `not-cancelled` when its tenant check kept it out of the plan.
  */
 async function disputeCancelSteps(
   run: StepRun,
@@ -203,29 +205,38 @@ async function disputeCancelSteps(
       const blocked = skipBlockedWrites(deps.writesAllowed, detail);
       if (blocked) return blocked;
       const planned = await deps.planDisputeCancel(input);
-      if (planned.foreign > 0)
-        reportSubscriptionReceipt("dispute-cancel-foreign-skipped", {
-          ...detail,
-          disputeId: planned.disputeId,
-          foreign: planned.foreign,
+      const planDetail = { ...detail, disputeId: planned.disputeId };
+      if (!planned.customerConsidered)
+        reportSubscriptionReceipt("dispute-cancel-no-customer", {
+          ...planDetail,
+          considered: "disputed subscription only",
+        });
+      if (planned.disputed === "foreign")
+        reportSubscriptionReceipt("dispute-cancel-foreign-disputed", planDetail);
+      if (planned.disputed === "unresolved")
+        reportSubscriptionAlert("dispute-cancel-disputed-unresolved", planDetail);
+      if (planned.foreign.length > 0 || planned.unresolved.length > 0)
+        reportSubscriptionReceipt("dispute-cancel-siblings-skipped", {
+          ...planDetail,
+          foreign: planned.foreign.join(","),
+          unresolved: planned.unresolved.join(","),
         });
       return {
         status: "planned" as const,
         disputeId: planned.disputeId,
+        disputed: planned.disputed,
         subscriptionIds: planned.subscriptionIds,
       };
     }),
   );
   if (plan.status === "skipped") return plan;
   const outcomes = await Promise.all(
-    plan.subscriptionIds.map(async (stripeSubscriptionId) =>
-      disputeCancelStepSchema.parse(
+    plan.subscriptionIds.map(async (stripeSubscriptionId) => ({
+      stripeSubscriptionId,
+      ...disputeCancelStepSchema.parse(
         await run(`cancel disputed subscription ${stripeSubscriptionId}`, async () => {
-          const blocked = skipBlockedWrites(deps.writesAllowed, {
-            stripeEventId: input.stripeEventId,
-            stripeSubscriptionId,
-          });
-          if (blocked) return blocked;
+          if (!deps.writesAllowed())
+            return { status: "skipped", reason: "writes-blocked" } as const;
           const outcome = await deps.cancelDisputedSubscription(stripeSubscriptionId);
           reportDisputeCancel({
             stripeEventId: input.stripeEventId,
@@ -237,11 +248,29 @@ async function disputeCancelSteps(
           return { status: outcome };
         }),
       ),
-    ),
+    })),
   );
-  // A block that lands between the plan and the cancels stops the whole run.
-  const blocked = outcomes.find((outcome) => outcome.status === "skipped");
-  return blocked ?? outcomes[0] ?? plan;
+  // A block that lands between the plan and the cancels stops the whole run;
+  // one receipt names every subscription it left uncancelled.
+  const skipped = outcomes.filter((outcome) => outcome.status === "skipped");
+  if (skipped.length > 0) {
+    await run("report dispute cancel writes blocked", async () => {
+      reportSubscriptionSkip("writes-blocked", {
+        ...detail,
+        disputeId: plan.disputeId,
+        skippedSubscriptions: skipped.map((outcome) => outcome.stripeSubscriptionId).join(","),
+      });
+      return { reported: skipped.length };
+    });
+    return { status: "skipped", reason: "writes-blocked" } as const;
+  }
+  if (plan.disputed === "foreign" || plan.disputed === "unresolved")
+    return { status: "not-cancelled" } as const;
+  const disputed = outcomes.find(
+    (outcome) => outcome.stripeSubscriptionId === input.disputedSubscriptionId,
+  );
+  if (!disputed || disputed.status === "skipped") throw new Error("Disputed cancel step missing");
+  return { status: disputed.status };
 }
 
 const dataCodeSchema = z.enum(SUBSCRIPTION_DATA_ERROR_CODES);

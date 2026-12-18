@@ -1685,7 +1685,7 @@ await test("funds_withdrawn: the dispute cancel's terminal reconcile closes acce
           eventCreated: 200,
           stripeCustomerId: customerFor(seeded.stripeSubscriptionId),
         },
-        signal: { type: "charge.dispute.funds_withdrawn", objectId: `dp-${RUN}` },
+        signal: { type: "charge.dispute.funds_withdrawn", objectId: `dp_${RUN}` },
       },
     },
     run,
@@ -1702,9 +1702,12 @@ await test("funds_withdrawn: the dispute cancel's terminal reconcile closes acce
       reconcile: reconcileAs,
       ownsCustomerNow: async () => true,
       planDisputeCancel: async (input) => ({
-        disputeId: input.objectId ?? "missing",
+        disputeId: input.objectId ?? "unresolved",
+        disputed: "egghead",
         subscriptionIds: [input.disputedSubscriptionId],
-        foreign: 0,
+        foreign: [],
+        unresolved: [],
+        customerConsidered: true,
       }),
       cancelDisputedSubscription: async (id) => {
         cancels.push(id);
