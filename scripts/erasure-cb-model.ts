@@ -165,6 +165,7 @@ export const retainedWriterPolicies = new Map([
   ["GrantEventParked", "keyed-parked"],
   ["RenewalNoticeSubscription", "provider-mutex"],
   ["RenewalNoticeClaim", "keyed-claim"],
+  ["SubscriptionReceiptClaim", "keyed-claim"],
 ]);
 export const isOwnedTable = (name: string) =>
   name.startsWith("egghead_") || retainedWriterPolicies.has(name);

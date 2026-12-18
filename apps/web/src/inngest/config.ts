@@ -4,6 +4,7 @@ import { grantConfigurationRecovery } from "./grant-configuration-recovery";
 import { nativeSignupRetention } from "./native-signup-retention";
 import { teamOverCapacitySweep } from "./over-capacity-sweep";
 import { yearlySubscriptionRenewal } from "./subscription-renewal";
+import { subscriptionPaymentReceipt } from "./subscription-receipt";
 import { stripeWorkshopLocalPurchase } from "./stripe-workshop-local";
 import { localWorkshopPurchasesEnabled } from "../workshops/checkout-contract";
 import {
@@ -19,6 +20,7 @@ export const inngestConfig = {
         stripeSubscriptionCheckoutSessionComplete,
         stripeCustomerSubscriptionUpdated,
         yearlySubscriptionRenewal,
+        subscriptionPaymentReceipt,
         grantConfigurationRecovery,
         nativeSignupRetention,
         teamOverCapacitySweep,

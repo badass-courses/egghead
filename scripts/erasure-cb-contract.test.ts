@@ -130,7 +130,9 @@ void test("all recursive migration and scripts/sql CREATEs have explicit erasure
   // erasure pass writes it and never deletes from it.
   // 16: egghead_NativeSignupIntent (CB sign-up slice 2), deleted per subject by
   // identityHmac and userId with its signup-checkout:/signup-link: VerificationToken rows.
-  assert.equal(result.tables, 16);
+  // 17: SubscriptionReceiptClaim (CB payment receipts), one row per Stripe invoice id with
+  // only a state; retained like RenewalNoticeClaim (keyed-claim), never an identity.
+  assert.equal(result.tables, 17);
   assert.ok(result.files >= 10);
 });
 void test("CREATE parser handles quotes, qualifiers and IF NOT EXISTS; never silently misses a second CREATE", () => {

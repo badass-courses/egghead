@@ -3649,7 +3649,10 @@ void test("unattributed paid guests are a global receipt count, never universal 
   }));
 async function writerTables(f: Awaited<ReturnType<typeof setup>>) {
   await sequence(
-    ["../apps/web/src/subscriptions/renewal/migrations/0001-renewal-notice-claim.sql"],
+    [
+      "../apps/web/src/subscriptions/renewal/migrations/0001-renewal-notice-claim.sql",
+      "../apps/web/src/subscriptions/receipt/migrations/0001-subscription-receipt-claim.sql",
+    ],
     async (file) => {
       const sql = await readFile(new URL(file, import.meta.url), "utf8");
       await sequence(
@@ -4082,6 +4085,9 @@ void test("all seven named writer tables are retained, maps preserve provider/so
     await f.db.execute(
       "INSERT INTO RenewalNoticeClaim(subscriptionId,periodEnd,state) VALUES ('sub_retained',1,'erased')",
     );
+    await f.db.execute(
+      "INSERT INTO SubscriptionReceiptClaim(invoiceId,state) VALUES ('in_retained','erased')",
+    );
     const evidence = sealPlan(
       {
         ...f.evidence,
@@ -4116,6 +4122,7 @@ void test("all seven named writer tables are retained, maps preserve provider/so
       "GrantEventParked",
       "RenewalNoticeSubscription",
       "RenewalNoticeClaim",
+      "SubscriptionReceiptClaim",
     ];
     const before = await Promise.all(
       tables.map((table) => queryRows(f.db, `SELECT * FROM ${identifier(table)}`)),
