@@ -38,6 +38,7 @@ async function receiptPorts(env: Record<string, string | undefined>): Promise<Re
         subscriptionCreated,
         db,
         apiKey: env["POSTMARK_API_KEY"],
+        suppressionKey: env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
         enabled: receiptSendingEnabled(env),
       }),
     close: () => db.end(),

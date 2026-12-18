@@ -18,6 +18,8 @@
     "config/application.rb": "f572d532ec210dcb37d12bf005e6646c57b97b7c742648a93fce1c873f32e589",
     "app/mailers/application_mailer.rb": "12cb45ab26f074293d1cdff0a0b85eb1f011018f270cfbfdbf67027bb0f04e10",
     "app/mailers/stripe_mailer.rb": "24fa256fc1f64b11206558aac2078d896c049f59a8a0a5b3b14c709bfff19368",
+    "app/services/stripe/account_subscription_updater.rb": "721904eb6e96e5f571cf45d8b5746a12ff590277f3e17566524028ab4c36b8db",
+    "app/services/egghead_next_account_creator.rb": "75c962005e88e7c57d803ea380e15611af34d57efa1558a1a3d7b3a758e2a6c8",
     "app/views/layouts/responsive_email.html.erb": "01e12e876f994638c6c834fbbf21cec30d7b6c84eff3938dcb5105d56068dd23",
     "app/views/layouts/responsive_email.text.erb": "30ce1e0b53f77a57e4aef213fa97794e1d3750fea5a321f24a24f5920551ad4b",
     "app/views/stripe_mailer/stripe_customer_receipt.html.erb": "05fd0986bce905b7860cf8afd7c89ca6bc1c2152649d1176d7db521256a9859c",

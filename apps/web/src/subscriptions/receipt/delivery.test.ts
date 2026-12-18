@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import type { RenewalSql } from "../renewal/journal";
-import { prepareStripeReceipt, receiptSendingEnabled } from "./delivery";
+import { isUsableSuppressionKey, prepareStripeReceipt, receiptSendingEnabled } from "./delivery";
 
 const recipient = {
   userId: "owner",
@@ -10,12 +10,12 @@ const recipient = {
   firstName: null,
 };
 const facts = { amountPaid: 3_600, paidAt: 1_772_956_740, first: false, interval: "month" };
+const SUPPRESSION_KEY = "synthetic-suppression-key-0123456789";
 const noTombstones: RenewalSql = { execute: async () => [[], []] };
 
 function enable() {
   vi.stubEnv("EGGHEAD_RECEIPT_SEND_ENABLED", "true");
   vi.stubEnv("SEND_EMAILS", "true");
-  vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "synthetic-suppression-key-0123456789");
 }
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -30,6 +30,7 @@ const prepare = (fetchEmail: typeof fetch, db: RenewalSql = noTombstones) =>
     subscriptionCreated: 1_700_000_000,
     db,
     apiKey: "synthetic-postmark-token",
+    suppressionKey: SUPPRESSION_KEY,
     enabled: true,
     now: () => 1_800_000_000_000,
     fetchEmail,
@@ -101,6 +102,55 @@ describe("receipt transport", () => {
     enable();
     expect(await send(postmark(status, payload))).toEqual(expected);
   });
+  it.each([
+    ["missing", undefined],
+    ["empty", ""],
+    ["short", "too-short-for-a-real-key"],
+    ["padded", ` ${SUPPRESSION_KEY}\n`],
+  ])(
+    "a %s suppression key throws before any lookup, so it never records erased",
+    async (_case, key) => {
+      enable();
+      expect(isUsableSuppressionKey(key)).toBe(false);
+      const fetchEmail = postmark(200, { ErrorCode: 0, MessageID: "m" });
+      const execute = vi.fn(async () => [[], []]);
+      await expect(
+        prepareStripeReceipt({
+          recipient,
+          facts,
+          subscriptionCreated: 1_700_000_000,
+          db: { execute },
+          apiKey: "synthetic-postmark-token",
+          suppressionKey: key,
+          enabled: true,
+          now: () => 1_800_000_000_000,
+          fetchEmail,
+        }),
+      ).rejects.toThrow("Receipt suppression key missing or invalid");
+      expect(execute).not.toHaveBeenCalled();
+      expect(fetchEmail).not.toHaveBeenCalled();
+    },
+  );
+  it("the injected key is the one used, never the process environment", async () => {
+    enable();
+    vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "process-env-key-that-must-not-be-used-000");
+    const execute = vi.fn(async () => [[], []]);
+    const prepared = await prepare(postmark(200, { ErrorCode: 0, MessageID: "m" }), { execute });
+    expect(prepared.status).toBe("ready");
+    const other = vi.fn(async () => [[], []]);
+    await prepareStripeReceipt({
+      recipient,
+      facts,
+      subscriptionCreated: 1_700_000_000,
+      db: { execute: other },
+      apiKey: "synthetic-postmark-token",
+      suppressionKey: "process-env-key-that-must-not-be-used-000",
+      enabled: true,
+      now: () => 1_800_000_000_000,
+    });
+    // Different keys give different digests: the lookup follows the injected key.
+    expect(execute.mock.calls[0]).not.toEqual(other.mock.calls[0]);
+  });
   it("prepare looks up suppression and renders but never calls the provider", async () => {
     enable();
     const fetchEmail = postmark(200, { ErrorCode: 0, MessageID: "m" });
@@ -126,6 +176,7 @@ describe("receipt transport", () => {
         subscriptionCreated: 1_700_000_000,
         db: noTombstones,
         apiKey: undefined,
+        suppressionKey: SUPPRESSION_KEY,
         enabled: true,
         now: () => 1_800_000_000_000,
         fetchEmail,
