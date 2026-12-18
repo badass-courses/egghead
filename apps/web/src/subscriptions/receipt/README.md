@@ -18,7 +18,7 @@ Sources in egghead-rails:
 
 `templates.ts` and `fixtures/rails-rendered.json` come from `fixtures/render-rails.rb`,
 which runs the real mailer, layout and Premailer with the renewal fixture's pinned gems.
-Five synthetic receipts are compared byte for byte, HTML and text, including Premailer's
+Six synthetic receipts are compared byte for byte, HTML and text, including Premailer's
 65-column text wrap and Central-time dates across both DST changes.
 
 ## Where CourseBuilder differs, and why
@@ -66,10 +66,20 @@ Logs: `receipt=subscription.receipt_sent` with the event, invoice, subscription 
 customer ids. A run that finds the row already `sent` (it mailed but lost its step
 result) logs the same line with `"replay":"journal"`. Failures are `alert=receipt-*`.
 
-Known gaps, both deliberate:
+A finished invoice answers from its journal row first, before any owner or suppression
+read, so a replay raises no false alarm. The erasure suppression key
+comes from the job's own environment; a missing or unusable key throws before any
+lookup, so it can never record a permanent `erased`.
 
-- Switching the flag off while a run is between its first check and the send records a
-  permanent `disabled` row for that invoice; switching back on does not mail it.
+Known gaps, all deliberate:
+
+- Switching the flag off stops new runs. A run already past its start can still finish
+  either way: if prepare sees the flag off, it records a permanent `disabled` row and
+  switching back on does not mail that invoice; if the flag flips in the millisecond
+  between prepare and the Postmark call, the mail still goes.
+- Postmark account-level 422s (`ErrorCode` 405 and 412) are recorded as a permanent
+  `rejected`, like a bad recipient. They alert (`alert=receipt-rejected`); those invoices
+  are not mailed after the account is fixed.
 - While membership writes are blocked, a paid invoice logs a warning,
   `skipped reason=writes-blocked` (not an alert), and gets no receipt; nothing replays
   it when writes resume.

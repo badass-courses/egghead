@@ -97,7 +97,8 @@ sentinels.each do |value, slot|
 end
 
 source_files = %w[config/initializers/premailer.rb config/application.rb app/mailers/application_mailer.rb
-  app/mailers/stripe_mailer.rb app/views/layouts/responsive_email.html.erb
+  app/mailers/stripe_mailer.rb app/services/stripe/account_subscription_updater.rb
+  app/services/egghead_next_account_creator.rb app/views/layouts/responsive_email.html.erb
   app/views/layouts/responsive_email.text.erb app/views/stripe_mailer/stripe_customer_receipt.html.erb
   public/stylesheets/egghead-email.css]
 # Chicago dates: December 05 2026 noon; March 08 2026 01:59 CST (DST starts at 02:00);

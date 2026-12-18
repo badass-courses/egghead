@@ -14,6 +14,12 @@ export function receiptSendingEnabled(env: Record<string, string | undefined> = 
     !isReadOnlyBeta()
   );
 }
+/** A key that cannot be right must stop the send, never turn into a permanent 'erased'
+ * row: the renewal check reports a missing key as suppressed. Surrounding whitespace
+ * would change every digest, so no tombstone would match. */
+export function isUsableSuppressionKey(key: string | undefined): key is string {
+  return key !== undefined && key.length >= 32 && key.trim() === key;
+}
 const accepted = z.object({ ErrorCode: z.literal(0), MessageID: z.string().min(1) });
 const rejected = z.object({ ErrorCode: z.number().int().positive() });
 
@@ -33,12 +39,16 @@ export async function prepareStripeReceipt(input: {
   subscriptionCreated: number;
   db: RenewalSql;
   apiKey: string | undefined;
+  suppressionKey: string | undefined;
   enabled: boolean;
   now?: () => number;
   fetchEmail?: typeof fetch;
 }): Promise<ReceiptPrepared> {
   // Guard before rendering, a database lookup or the network.
   if (!input.enabled || !receiptSendingEnabled()) return { status: "disabled" };
+  const suppressionKey = input.suppressionKey;
+  if (!isUsableSuppressionKey(suppressionKey))
+    throw new FixedMessageError("Receipt suppression key missing or invalid");
   // An erased person gets no mail; a lifted erasure covers only later subscriptions.
   // The renewal check fails closed on a lookup error. Here that would record a permanent
   // 'erased' and drop the receipt, so a failed query throws before the claim and retries.
@@ -55,7 +65,7 @@ export async function prepareStripeReceipt(input: {
   };
   const suppressed = renewalSuppression({
     db,
-    key: process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
+    key: suppressionKey,
     subscriptionCreated: input.subscriptionCreated,
     now: input.now ?? Date.now,
   });

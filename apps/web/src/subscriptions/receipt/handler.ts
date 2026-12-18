@@ -10,7 +10,7 @@ import type { RenewalRecipient } from "../renewal/recipient";
 import { isEggheadSubscription, type TenantCatalogue } from "../shadow/tenant";
 import type { ReceiptFacts } from "./email";
 import type { ReceiptPrepared } from "./delivery";
-import type { ReceiptJournal, ReceiptTerminalState } from "./journal";
+import type { ReceiptJournal, ReceiptJournalState, ReceiptTerminalState } from "./journal";
 
 // Rails: RecordTransactionWorker records each paid invoice's transaction and then
 // StripeMailer.stripe_customer_receipt mails the account owner, skipping CB-owned
@@ -174,6 +174,14 @@ const outcomeSchema = z.enum([
 ]);
 export type ReceiptOutcome = z.infer<typeof outcomeSchema>;
 
+/** An existing journal row's outcome. Only a released row may be claimed again. */
+function existingOutcome(state: ReceiptJournalState): ReceiptOutcome | null {
+  if (state === "released") return null;
+  // A run that mailed but lost its step result: the receipt went, say so again.
+  if (state === "sent") return "sent-replay";
+  return state === "claimed" ? "stuck-claimed" : "duplicate";
+}
+
 async function record(
   ports: ReceiptPorts,
   invoiceId: string,
@@ -194,15 +202,16 @@ export async function attemptReceipt(
   ports: ReceiptPorts,
   planned: Planned,
 ): Promise<ReceiptOutcome> {
+  const existing = await ports.journal.state(planned.invoiceId);
+  const finished = existing === null ? null : existingOutcome(existing);
+  if (finished !== null) return finished;
   const recipient = await ports.recipient(planned.subscriptionId, planned.customerId);
   if (!recipient) return "owner-missing";
   // The suppression lookup and rendering throw before any claim, so the step retries.
   const prepared = await ports.prepare(recipient, planned.facts, planned.subscriptionCreated);
   if (!(await ports.journal.claim(planned.invoiceId))) {
     const state = await ports.journal.state(planned.invoiceId);
-    // A run that mailed but lost its step result: the receipt went, say so again.
-    if (state === "sent") return "sent-replay";
-    return state === "claimed" ? "stuck-claimed" : "duplicate";
+    return (state === null ? null : existingOutcome(state)) ?? "duplicate";
   }
   if (prepared.status !== "ready") return record(ports, planned.invoiceId, prepared.status);
   let delivered: Awaited<ReturnType<typeof prepared.deliver>>;
@@ -301,6 +310,17 @@ export async function handleReceiptEvent(event: ReceiptEvent, run: StepRun, deps
     return { status: "skipped", reason: planned.reason } as const;
   }
   const ids = { ...detail, stripeCustomerId: planned.customerId };
+  // A finished invoice answers from its journal row before any owner or suppression
+  // read, so a replay raises no owner-missing or other false alarm.
+  const finished = z.union([outcomeSchema, z.null()]).parse(
+    await run("receipt journal", () =>
+      withPorts(deps, async (ports) => {
+        const state = await ports.journal.state(planned.invoiceId);
+        return state === null ? null : existingOutcome(state);
+      }),
+    ),
+  );
+  if (finished !== null) return finish(finished, ids);
   // The owner's row may still be in flight for a first invoice; renewals never wait.
   if (!(await ownerReady(run, deps, planned, 0))) {
     reportSubscriptionAlert("receipt-owner-missing", ids);
@@ -309,6 +329,10 @@ export async function handleReceiptEvent(event: ReceiptEvent, run: StepRun, deps
   const outcome = outcomeSchema.parse(
     await run("send receipt", () => withPorts(deps, (ports) => attemptReceipt(ports, planned))),
   );
+  return finish(outcome, ids);
+}
+
+function finish(outcome: ReceiptOutcome, ids: Record<string, string | undefined>) {
   if (outcome === "sent") reportSubscriptionReceipt("subscription.receipt_sent", ids);
   else if (outcome === "sent-replay")
     reportSubscriptionReceipt("subscription.receipt_sent", { ...ids, replay: "journal" });
