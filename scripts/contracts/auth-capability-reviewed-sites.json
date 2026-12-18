@@ -201,10 +201,16 @@
   {
     "capability": "apps/web/src/coursebuilder/auth-config-factory.ts",
     "file": "apps/web/src/coursebuilder/auth-config.ts",
-    "statement": "export const authConfig = {\n    ...resolvedAuthConfig,\n    ...(betaAuth || loginOnly\n        ? {\n            logger: {\n                error: () => console.error(loginOnly ? \"[auth] Sign-in failed\" : \"[auth] Beta authentication failed\"),\n                warn: () => console.warn(loginOnly ? \"[auth] Sign-in warning\" : \"[auth] Beta authentication warning\"),\n                debug: () => undefined,\n            },\n        }\n        : {}),\n} satisfies NextAuthConfig;",
-    "reason": "Piston approved preserving this exact existing use while PR 121 owns deferred adapters and pool phases. Any AST change or duplicate requires renewed review; tighten after PR 121 merges.",
+    "statement": "export const authConfig = withValueFreeAuthLogger(resolvedAuthConfig, {\n    betaAuth,\n    loginOnly,\n}) satisfies NextAuthConfig;",
+    "reason": "auth-logger-redact (2026-12-17): the factory's config, unchanged, plus the value-free Auth.js logger in every mode. Reviewed and approved by Piston (rails-off-boss), Rat King 3n4vc4s4zz526.",
     "bindings": [],
-    "references": []
+    "references": [
+      {
+        "local": "withValueFreeAuthLogger",
+        "module": "./auth-logger",
+        "export": "withValueFreeAuthLogger"
+      }
+    ]
   },
   {
     "capability": "apps/web/src/coursebuilder/auth-config.ts",
