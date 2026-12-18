@@ -72,6 +72,8 @@ function fakeStripe(
     extraListItems?: unknown[];
     /** Thrown by the list after its first page, so a partial page was seen. */
     listError?: Error;
+    /** A retrieve that answers with this id instead of the requested one. */
+    retrieveAnswersAs?: string;
   } = {},
 ) {
   const state = new Map(Object.entries(subscriptions));
@@ -83,7 +85,7 @@ function fakeStripe(
         if (opts.retrieveError) throw opts.retrieveError;
         const found = state.get(id);
         if (!found) throw new FakeStripeError("resource_missing");
-        return { id, status: found.status };
+        return { id: opts.retrieveAnswersAs ?? id, status: found.status };
       },
       cancel: async (id, params) => {
         cancels.push({ id, params });
@@ -752,6 +754,107 @@ await test("2n. a malformed row excludes its id from the cancels, even beside a 
     );
     const alert = logs.all().find((line) => line.includes("alert=dispute-cancel-siblings-skipped"));
     assert.ok(alert?.includes(`"unresolved":"${SUB_2}"`), alert);
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("2o. the plan's retrieve is bound to the requested id: another id is unresolved", async () => {
+  const fake = fakeStripe({ [SUB]: live() }, { retrieveAnswersAs: SUB_2 });
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    const event = signalEvent("charge.dispute.funds_withdrawn");
+    const plan = await h.deps.planDisputeCancel({
+      stripeEventId: EVENT,
+      objectId: DISPUTE,
+      stripeCustomerId: null,
+      disputedSubscriptionId: SUB,
+    });
+    assert.equal(plan.disputed, "unresolved");
+    assert.deepEqual(plan.subscriptionIds, []);
+    const result = await handleSubscriptionBillingEvent(
+      { ...event, data: { ...event.data, routing: routed("cb", null) } },
+      h.memoized,
+      h.deps,
+    );
+    // Not cancelled: the signal takes its ordinary path.
+    assert.equal(result.status, "applied");
+    assert.deepEqual(fake.cancels, []);
+    assert.ok(logs.all().some((line) => line.includes("alert=dispute-cancel-disputed-unresolved")));
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("2p. the list omits the disputed row, then its retrieve answers 403: unresolved", async () => {
+  // SUB is not on the customer's list, so the plan retrieves it directly.
+  const fake = fakeStripe(
+    { [SUB_2]: live() },
+    { retrieveError: new FakeStripeError("forbidden", 403) },
+  );
+  const h = harness(fake);
+  const plan = await h.deps.planDisputeCancel({
+    stripeEventId: EVENT,
+    objectId: DISPUTE,
+    stripeCustomerId: CUS,
+    disputedSubscriptionId: SUB,
+  });
+  assert.equal(plan.disputed, "unresolved");
+  assert.deepEqual(plan.subscriptionIds, []);
+  assert.deepEqual(plan.eggheadSiblings, [SUB_2]);
+  assert.equal(plan.siblingsUnlisted, null);
+});
+
+await test("2q. the list fails deterministically, then the retrieve decides: missing or unresolved", async () => {
+  const listGone = { listError: new FakeStripeError("resource_missing", 404) };
+  const missing = harness(fakeStripe({ [SUB_2]: live() }, listGone));
+  const logs = captureLogs();
+  try {
+    assert.deepEqual(
+      await handleSubscriptionBillingEvent(withdrawn(), missing.memoized, missing.deps),
+      { status: "skipped", reason: "dispute-subscription-missing" },
+    );
+    const forbidden = fakeStripe(
+      { [SUB]: live(), [SUB_2]: live() },
+      { ...listGone, retrieveError: new FakeStripeError("forbidden", 403) },
+    );
+    const plan = await harness(forbidden).deps.planDisputeCancel({
+      stripeEventId: EVENT,
+      objectId: DISPUTE,
+      stripeCustomerId: CUS,
+      disputedSubscriptionId: SUB,
+    });
+    assert.equal(plan.disputed, "unresolved");
+    assert.deepEqual(plan.subscriptionIds, []);
+    assert.equal(plan.siblingsUnlisted?.code, "resource_missing");
+    assert.ok(
+      logs
+        .all()
+        .some(
+          (line) =>
+            line.includes("alert=dispute-cancel-siblings-unlisted") &&
+            line.includes(`"disputed":"missing"`),
+        ),
+    );
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("2r. siblings unlisted on a foreign dispute is a receipt, not an alert", async () => {
+  const fake = fakeStripe(
+    { [SUB]: live("foreign"), [SUB_2]: live() },
+    { listError: new FakeStripeError("resource_missing", 404) },
+  );
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    await handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps);
+    assert.deepEqual(fake.cancels, []);
+    const line = logs.all().find((entry) => entry.includes("dispute-cancel-siblings-unlisted"));
+    assert.ok(line?.includes("receipt=dispute-cancel-siblings-unlisted"), line);
+    assert.ok(line?.includes(`"disputed":"foreign"`), line);
   } finally {
     logs.restore();
   }

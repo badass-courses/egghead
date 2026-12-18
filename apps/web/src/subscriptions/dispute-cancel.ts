@@ -74,7 +74,7 @@ export async function cancelDisputedSubscription(
 /**
  * The tenant check's verdict on one subscription. `unresolved` is any error that
  * is not known-transient (see `isTransientStripeError`): a data error other than
- * `not-egghead`, a Stripe 4xx, a malformed list item, an unreadable shape or a
+ * `not-egghead`, a Stripe 4xx other than 409 or 429, a malformed list item, an unreadable shape or a
  * bug. A retry can't change it, so it is skipped and reported, never cancelled.
  */
 export type DisputeTenantVerdict = "egghead" | "foreign" | "unresolved";
@@ -128,7 +128,7 @@ export function isTransientStripeError(error: unknown) {
 /**
  * Run a tenant check and classify the result: `not-egghead` is foreign; a
  * known-transient error rethrows so the step retries; anything else (another
- * data error, a Stripe 4xx, a `TypeError`, a schema failure) is `unresolved`,
+ * data error, a Stripe 4xx other than 409 or 429, a `TypeError`, a schema failure) is `unresolved`,
  * because a retry can't change it and it must never block the other cancels.
  */
 export async function classifyTenantCheck(
@@ -227,7 +227,12 @@ export async function disputeCancelPlan(
   let disputedRetrieveFailed = false;
   if (disputedRaw === undefined && !disputedMalformed) {
     try {
-      disputedRaw = await stripe.subscriptions.retrieve(input.disputedSubscriptionId);
+      const retrieved: unknown = await stripe.subscriptions.retrieve(input.disputedSubscriptionId);
+      // Bound to the requested id, as `currentStatus` is: a different (or
+      // unreadable) id is unresolved, so it never authorises a sibling cancel.
+      const bound = listItemIdSchema.safeParse(retrieved);
+      if (bound.success && bound.data.id === input.disputedSubscriptionId) disputedRaw = retrieved;
+      else disputedRetrieveFailed = true;
     } catch (error) {
       // resource_missing is `missing`; a transient error retries; anything else
       // (a 403, a 400) is unresolved, so nothing is cancelled.

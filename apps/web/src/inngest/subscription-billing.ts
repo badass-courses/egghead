@@ -212,14 +212,19 @@ async function disputeCancelSteps(
           considered: "disputed subscription only",
         });
       // Siblings couldn't be listed (say, a deleted customer's 404): only the
-      // disputed subscription was considered, so a person checks the rest.
+      // disputed subscription was considered, so a person checks the rest. A
+      // foreign dispute cancels nothing on egghead anyway, so that is a receipt.
       if (planned.siblingsUnlisted)
-        reportSubscriptionAlert("dispute-cancel-siblings-unlisted", {
-          ...planDetail,
-          errorName: planned.siblingsUnlisted.name,
-          errorType: planned.siblingsUnlisted.type,
-          errorCode: planned.siblingsUnlisted.code,
-        });
+        (planned.disputed === "foreign" ? reportSubscriptionReceipt : reportSubscriptionAlert)(
+          "dispute-cancel-siblings-unlisted",
+          {
+            ...planDetail,
+            disputed: planned.disputed,
+            errorName: planned.siblingsUnlisted.name,
+            errorType: planned.siblingsUnlisted.type,
+            errorCode: planned.siblingsUnlisted.code,
+          },
+        );
       // Siblings are cancelled only when the disputed subscription is egghead's:
       // a dispute on another site's charge never costs egghead access.
       const eggheadSiblingsLeft = planned.eggheadSiblings.join(",");
