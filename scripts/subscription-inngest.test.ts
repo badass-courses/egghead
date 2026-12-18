@@ -100,6 +100,9 @@ function harness(overrides: Partial<SubscriptionBillingDeps> = {}, owner: "rails
     cancelDisputedSubscription: async () => {
       throw new Error("No dispute cancel expected");
     },
+    planDisputeCancel: async () => {
+      throw new Error("No dispute cancel expected");
+    },
     ...overrides,
   };
   return { run, deps, steps, routes, loads, reconciled };

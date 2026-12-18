@@ -7,7 +7,11 @@ import { getEnv } from "../env";
 import { assertEggheadSubscriptionTenant } from "../subscriptions/tenant";
 import type { TenantCatalogue } from "../subscriptions/shadow/tenant";
 import { FixedMessageError, SubscriptionDataError } from "../subscriptions/alerts";
-import { cancelDisputedSubscription } from "../subscriptions/dispute-cancel";
+import {
+  cancelDisputedSubscription,
+  disputeCancelPlan,
+  disputeIdOf,
+} from "../subscriptions/dispute-cancel";
 
 const TRAILING_SLASH = /\/$/;
 
@@ -76,6 +80,31 @@ class EggheadStripePaymentAdapter extends StripePaymentAdapter {
   cancelDisputedSubscription(subscriptionId: string) {
     return cancelDisputedSubscription(this.stripe, subscriptionId);
   }
+
+  /** The dispute's id, and which subscriptions to cancel (see dispute-cancel.ts). */
+  async planDisputeCancel(input: {
+    stripeEventId: string;
+    objectId: string | undefined;
+    stripeCustomerId: string | null;
+    disputedSubscriptionId: string;
+  }) {
+    const disputeId = await disputeIdOf(this.stripe, input);
+    // The same tenant check the customer-deleted path runs on each subscription.
+    const plan = await disputeCancelPlan(this.stripe, input, async (raw) => {
+      try {
+        await assertEggheadSubscriptionTenant(raw, async (resource, id) =>
+          resource === "products"
+            ? this.stripe.products.retrieve(id)
+            : this.stripe.customers.retrieve(id),
+        );
+        return true;
+      } catch (error) {
+        if (error instanceof SubscriptionDataError && error.code === "not-egghead") return false;
+        throw error;
+      }
+    });
+    return { disputeId, ...plan };
+  }
 }
 export async function retrieveEggheadStripeSubscription(
   provider: PaymentsProviderConfig,
@@ -124,6 +153,16 @@ export async function expireStripeSubscriptionCheckoutSession(
     throw error;
   }
 }
+export async function planStripeDisputeCancel(
+  provider: PaymentsProviderConfig,
+  input: Parameters<EggheadStripePaymentAdapter["planDisputeCancel"]>[0],
+) {
+  const paymentsAdapter = provider.options.paymentsAdapter;
+  if (!(paymentsAdapter instanceof EggheadStripePaymentAdapter))
+    throw new Error("Stripe is not configured.");
+  return paymentsAdapter.planDisputeCancel(input);
+}
+
 /** CB's immediate cancel for a disputed subscription it owns (see dispute-cancel.ts). */
 export async function cancelDisputedStripeSubscription(
   provider: PaymentsProviderConfig,

@@ -9,10 +9,10 @@ import { z } from "zod";
 // subscription's live Stripe state and reconciles it, and logs a support receipt
 // with Stripe ids only. Access follows the subscription's status. A refund changes
 // nothing else. The dispute policy is made (Piston, 2026-12-18, desk card
-// egghead#bfe3f7cb): on `charge.dispute.funds_withdrawn` for a subscription CB
-// owns, CB cancels it immediately, matching Rails' `hard_cancel!`; see
-// `dispute-cancel.ts` and `handleSubscriptionBillingEvent`. Other dispute events
-// change nothing.
+// egghead#bfe3f7cb): on `charge.dispute.funds_withdrawn` for a customer CB owns,
+// CB cancels immediately, matching hard_cancel! (all live subscriptions on the
+// customer); see `dispute-cancel.ts` and `handleSubscriptionBillingEvent`. Other
+// dispute events change nothing.
 
 export const BILLING_SIGNAL_TYPES = [
   "invoice.paid",

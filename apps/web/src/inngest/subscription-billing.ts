@@ -3,6 +3,7 @@ import { z } from "zod";
 
 import {
   cancelDisputedStripeSubscription,
+  planStripeDisputeCancel,
   retrieveStripeEventCreatedAt,
   getMembershipStripeProvider,
 } from "../coursebuilder/stripe-provider";
@@ -89,6 +90,13 @@ export type SubscriptionBillingDeps = {
   ownsCustomerNow: LiveCustomerOwnership;
   /** Cancel a disputed subscription at once, idempotently (subscriptions/dispute-cancel.ts). */
   cancelDisputedSubscription: (stripeSubscriptionId: string) => Promise<DisputeCancelOutcome>;
+  /** The dispute's id and every live egghead subscription on the customer to cancel. */
+  planDisputeCancel: (input: {
+    stripeEventId: string;
+    objectId: string | undefined;
+    stripeCustomerId: string | null;
+    disputedSubscriptionId: string;
+  }) => Promise<{ disputeId: string; subscriptionIds: string[]; foreign: number }>;
 };
 
 const subscriptionCustomerSchema = z.object({
@@ -137,43 +145,103 @@ export const defaultSubscriptionBillingDeps: SubscriptionBillingDeps = {
     if (!provider) throw new Error("Stripe is not configured");
     return cancelDisputedStripeSubscription(provider, stripeSubscriptionId);
   },
+  planDisputeCancel: (input) => {
+    const provider = getMembershipStripeProvider();
+    if (!provider) throw new Error("Stripe is not configured");
+    return planStripeDisputeCancel(provider, input);
+  },
 };
 
-/** The signal whose funds leave us: CB cancels the subscription it owns, like Rails. */
+/**
+ * The signal whose funds leave us. CB cancels, matching hard_cancel! (all live
+ * subscriptions on the customer).
+ */
 export const DISPUTE_CANCEL_SIGNAL = "charge.dispute.funds_withdrawn";
 
+const blockedSchema = z.object({
+  status: z.literal("skipped"),
+  reason: z.literal("writes-blocked"),
+});
 const disputeCancelStepSchema = z.union([
   z.object({ status: z.enum(DISPUTE_CANCEL_OUTCOMES) }),
-  z.object({ status: z.literal("skipped"), reason: z.literal("writes-blocked") }),
+  blockedSchema,
+]);
+const disputePlanStepSchema = z.union([
+  z.object({
+    status: z.literal("planned"),
+    disputeId: z.string().min(1),
+    subscriptionIds: z.array(z.string().min(1)).min(1),
+  }),
+  blockedSchema,
 ]);
 
 /**
- * Cancel in its own memoized step, so a retry of a later step never cancels
- * again. The receipt is logged inside the step, once, after Stripe answers. The
- * write gate is read again inside the step, on every attempt.
+ * Cancel every live egghead subscription on the routed customer, matching
+ * hard_cancel! (all live subscriptions on the customer). The plan (the dispute's
+ * id and the subscription list) is one memoized step; each cancel is its own
+ * memoized step keyed by subscription id, so a retry or replay never cancels
+ * twice. Each receipt is logged inside its step, once, after Stripe answers. The
+ * write gate is read again inside every step, on every attempt. Returns the
+ * disputed subscription's outcome.
  */
-async function disputeCancelStep(
+async function disputeCancelSteps(
   run: StepRun,
   deps: SubscriptionBillingDeps,
   input: {
     stripeEventId: string;
-    disputeId: string | null;
-    stripeSubscriptionId: string;
+    objectId: string | undefined;
+    disputedSubscriptionId: string;
     stripeCustomerId: string | null;
   },
 ) {
-  return disputeCancelStepSchema.parse(
-    await run("cancel disputed subscription", async () => {
-      const blocked = skipBlockedWrites(deps.writesAllowed, {
-        stripeEventId: input.stripeEventId,
-        stripeSubscriptionId: input.stripeSubscriptionId,
-      });
+  const detail = {
+    stripeEventId: input.stripeEventId,
+    stripeSubscriptionId: input.disputedSubscriptionId,
+  };
+  const plan = disputePlanStepSchema.parse(
+    await run("plan dispute cancel", async () => {
+      const blocked = skipBlockedWrites(deps.writesAllowed, detail);
       if (blocked) return blocked;
-      const outcome = await deps.cancelDisputedSubscription(input.stripeSubscriptionId);
-      reportDisputeCancel({ ...input, outcome });
-      return { status: outcome };
+      const planned = await deps.planDisputeCancel(input);
+      if (planned.foreign > 0)
+        reportSubscriptionReceipt("dispute-cancel-foreign-skipped", {
+          ...detail,
+          disputeId: planned.disputeId,
+          foreign: planned.foreign,
+        });
+      return {
+        status: "planned" as const,
+        disputeId: planned.disputeId,
+        subscriptionIds: planned.subscriptionIds,
+      };
     }),
   );
+  if (plan.status === "skipped") return plan;
+  const outcomes = await Promise.all(
+    plan.subscriptionIds.map(async (stripeSubscriptionId) =>
+      disputeCancelStepSchema.parse(
+        await run(`cancel disputed subscription ${stripeSubscriptionId}`, async () => {
+          const blocked = skipBlockedWrites(deps.writesAllowed, {
+            stripeEventId: input.stripeEventId,
+            stripeSubscriptionId,
+          });
+          if (blocked) return blocked;
+          const outcome = await deps.cancelDisputedSubscription(stripeSubscriptionId);
+          reportDisputeCancel({
+            stripeEventId: input.stripeEventId,
+            disputeId: plan.disputeId,
+            stripeSubscriptionId,
+            stripeCustomerId: input.stripeCustomerId,
+            outcome,
+          });
+          return { status: outcome };
+        }),
+      ),
+    ),
+  );
+  // A block that lands between the plan and the cancels stops the whole run.
+  const blocked = outcomes.find((outcome) => outcome.status === "skipped");
+  return blocked ?? outcomes[0] ?? plan;
 }
 
 const dataCodeSchema = z.enum(SUBSCRIPTION_DATA_ERROR_CODES);
@@ -448,10 +516,10 @@ export async function handleSubscriptionBillingEvent(
   // Before the snapshot, so the reconcile below reads the terminal status and
   // retires access. Dispatch only publishes a signal that names a subscription.
   if (signal && event.data.signal?.type === DISPUTE_CANCEL_SIGNAL) {
-    const cancelled = await disputeCancelStep(run, deps, {
+    const cancelled = await disputeCancelSteps(run, deps, {
       stripeEventId: stripeEvent.id,
-      disputeId: event.data.signal.objectId ?? null,
-      stripeSubscriptionId,
+      objectId: event.data.signal.objectId,
+      disputedSubscriptionId: stripeSubscriptionId,
       stripeCustomerId: routing.stripeCustomerId,
     });
     if (cancelled.status === "skipped") return cancelled;
