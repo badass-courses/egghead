@@ -2112,7 +2112,7 @@ await test("renewal notice: an adopted team's recipient is its adopted owner; a 
       subscriptionId,
     ]);
   // A record for another Rails subscription is no handover of this one.
-  await editRecord("$.handover.sourceId", "1");
+  await editRecord("$.handover.sourceId", `${team.sourceId}0`);
   assert.equal(await recipient(), null, "mismatched sourceId");
   await editRecord("$.handover.sourceId", team.sourceId);
   // Released, yet the imported grants still closed: nobody owns the notice.
@@ -2121,15 +2121,26 @@ await test("renewal notice: an adopted team's recipient is its adopted owner; a 
   await editRecord("$.handover.state", "adopted");
   assert.equal((await recipient())?.userId, team.owner);
 
-  // A real handback: Rails owns the subscription again, so the native chain no
-  // longer resolves through the handover.
+  // A real handback: Rails owns the subscription again and sends its own notice.
   assert.equal((await release(team)).status, "released");
   assert.notDeepEqual(await liveImported(team), []);
+  // Make the reopened imported chain a valid owner chain (this fixture's memberships
+  // carry no Rails id), so only the released record can make it nobody.
+  await pool.query(
+    "UPDATE egghead_OrganizationMembership SET fields = JSON_SET(fields, '$.legacyRailsUserId', ?) WHERE id = ?",
+    [team.railsIdOf.get(team.owner) ?? null, `eh_orgmem_${team.owner}`],
+  );
   assert.equal(
     (await recipient())?.userId ?? null,
     null,
     "a released team never resolves through its old handover",
   );
+  // Control: the same rows without the handover record resolve to the owner.
+  await pool.query(
+    "UPDATE egghead_Subscription SET fields = JSON_REMOVE(fields, '$.handover') WHERE id = ?",
+    [subscriptionId],
+  );
+  assert.equal((await recipient())?.userId, team.owner, "control: a valid chain resolves");
 });
 
 await test("PR 189 M9: the CLI's pool closers end the site pool and the writers', and are safe twice", async () => {

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { handoverRecordSchema } from "../team-contracts";
+import { handoverRecordSchema, handoverState } from "../team-contracts";
 import type { RenewalSql } from "./journal";
 
 export type RenewalRecipient = {
@@ -26,6 +26,8 @@ const importedRow = userRow.extend({
 });
 const nativeRow = userRow.extend({
   subscriptionFields: z.unknown(),
+  merchantCustomerId: z.string().nullable(),
+  customerRowId: z.string().nullable(),
   customerId: z.string().nullable(),
   customerUserId: z.string().nullable(),
 });
@@ -106,7 +108,8 @@ export async function renewalRecipient(
   const native = z.tuple([z.array(nativeRow), z.unknown()]).parse(
     await db.execute(
       `SELECT u.id AS userId, u.email, u.name, u.fields AS userFields,
-       s.fields AS subscriptionFields, mc.identifier AS customerId, mc.userId AS customerUserId
+       s.fields AS subscriptionFields, ms.merchantCustomerId, mc.id AS customerRowId,
+       mc.identifier AS customerId, mc.userId AS customerUserId
      FROM egghead_Subscription s
      JOIN egghead_MerchantSubscription ms ON ms.id = s.merchantSubscriptionId
      LEFT JOIN egghead_MerchantCustomer mc ON mc.id = ms.merchantCustomerId COLLATE utf8mb4_0900_ai_ci
@@ -122,6 +125,9 @@ export async function renewalRecipient(
   const row = native[0];
   let nativeOwner: RenewalRecipient | null = null;
   if (row) {
+    // A named merchant customer the byte-exact join cannot find (a collation-equal,
+    // byte-different key) would skip the customer checks below: nobody.
+    if (row.merchantCustomerId !== null && row.customerRowId === null) return null;
     nativeOwner = recipient(row);
     if (!nativeOwner) return null;
     const stored = jsonFields(row.subscriptionFields);
@@ -136,12 +142,16 @@ export async function renewalRecipient(
       (row.customerUserId !== null && row.customerUserId !== nativeOwner.userId)
     )
       return null;
-    if (importClosed) {
+    // Any handover record decides: only an adoption of this map's Rails sourceId
+    // makes the native owner the recipient. Released means Rails sends its own
+    // notice; an unreadable record, no map row or another sourceId is nobody.
+    if (importClosed || handoverState(stored) !== "none") {
       const handover = handoverRecordSchema.safeParse(stored["handover"]);
       if (
         !handover.success ||
         handover.data.state !== "adopted" ||
-        handover.data.sourceId !== imported[0]?.sourceId
+        imported[0] === undefined ||
+        handover.data.sourceId !== imported[0].sourceId
       )
         return null;
     }

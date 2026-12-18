@@ -41,6 +41,15 @@ function subscription(overrides: Record<string, unknown> = {}) {
 }
 const journalKey = (value: { subscriptionId: string; periodEnd: number }) =>
   `${value.subscriptionId}:${value.periodEnd}`;
+/** Imported rows for the map query, native rows for the Subscription query. */
+function chains(importedRows: unknown[], nativeRows: unknown[]) {
+  return {
+    execute: async (sql: string) => [
+      sql.includes("FROM egghead_Subscription") ? nativeRows : importedRows,
+      [],
+    ],
+  };
+}
 function fixtureDb(rows: unknown[]) {
   return {
     execute: async (sql: string) => [sql.includes("FROM egghead_Subscription") ? [] : rows, []],
@@ -436,6 +445,85 @@ describe("recipient ownership", () => {
     [row(), row({ sourceId: "2" })],
   ])("fails closed on absent/mismatched/ambiguous ownership", async (...rows) => {
     expect(await renewalRecipient(fixtureDb(rows), "sub_synthetic", "cus_synthetic")).toBeNull();
+  });
+  describe("adopted team: imported grants closed (PR 194 r2)", () => {
+    const sourceId = "41";
+    const closed = row({ sourceId, grantId: null, organizationId: null, membershipFields: null });
+    const record = (overrides: Record<string, unknown> = {}) => ({
+      state: "adopted",
+      source: "rails_account_subscription",
+      sourceId,
+      organizationId: "org_synthetic",
+      adoptedAt: 1,
+      releasedAt: null,
+      closedGrants: [{ id: "grant_synthetic", userId: null }],
+      clearedMemberships: [],
+      ...overrides,
+    });
+    const nativeOwner = (
+      fields: Record<string, unknown>,
+      overrides: Record<string, unknown> = {},
+    ) => ({
+      userId: owner.userId,
+      email: owner.email,
+      name: "Owner Person",
+      userFields: {},
+      subscriptionFields: { ownerId: owner.userId, ...fields },
+      merchantCustomerId: "mc_synthetic",
+      customerRowId: "mc_synthetic",
+      customerId: "cus_synthetic",
+      customerUserId: owner.userId,
+      ...overrides,
+    });
+    const resolve = (importedRows: unknown[], nativeRows: unknown[]) =>
+      renewalRecipient(chains(importedRows, nativeRows), "sub_synthetic", "cus_synthetic");
+
+    it("the adopted owner is the recipient", async () => {
+      expect((await resolve([closed], [nativeOwner({ handover: record() })]))?.userId).toBe(
+        owner.userId,
+      );
+    });
+    it.each([
+      ["no native row", [closed], []],
+      ["a missing handover", [closed], [nativeOwner({})]],
+      ["an unparseable handover", [closed], [nativeOwner({ handover: { state: "adopted" } })]],
+      [
+        "a released handover",
+        [closed],
+        [nativeOwner({ handover: record({ state: "released", releasedAt: 2 }) })],
+      ],
+      [
+        "a mismatched sourceId",
+        [closed],
+        [nativeOwner({ handover: record({ sourceId: `${sourceId}0` }) })],
+      ],
+      [
+        "a banned owner",
+        [closed],
+        [nativeOwner({ handover: record() }, { userFields: { isBanned: true } })],
+      ],
+      [
+        "an invalid email",
+        [closed],
+        [nativeOwner({ handover: record() }, { email: "not-an-email" })],
+      ],
+    ])("import closed with %s is nobody", async (_case, importedRows, nativeRows) => {
+      expect(await resolve(importedRows, nativeRows)).toBeNull();
+    });
+    it.each([
+      [
+        "released, with live imported grants (a handback)",
+        [row({ sourceId })],
+        record({ state: "released", releasedAt: 2 }),
+      ],
+      ["adopted with no map row", [], record()],
+      ["unparseable, with live imported grants", [row({ sourceId })], { state: "adopted" }],
+    ])(
+      "any handover record but a matching adoption is nobody: %s",
+      async (_case, importedRows, handover) => {
+        expect(await resolve(importedRows, [nativeOwner({ handover })])).toBeNull();
+      },
+    );
   });
   it("supports an individual beneficiary without an organization", async () => {
     expect(
