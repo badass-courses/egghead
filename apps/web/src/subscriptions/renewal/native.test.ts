@@ -9,11 +9,14 @@ const owner = {
   name: "Owner Person",
   userFields: {},
   subscriptionFields: { ownerId: "native_owner" },
+  merchantCustomerId: "mc_synthetic",
+  customerRowId: "mc_synthetic",
   customerId: "cus_synthetic",
   customerUserId: "native_owner",
 };
 const imported = {
   sourceId: "1",
+  grantId: "grant_synthetic",
   organizationId: "org_synthetic",
   membershipFields: { hasAccountOwnerRole: true, legacyRailsUserId: "7" },
   userId: owner.userId,
@@ -43,6 +46,8 @@ describe("CB-native renewal owner", () => {
     { userId: null },
     { email: null },
     { userFields: { isBanned: true } },
+    // Named merchant customer, but the byte-exact join found none (PR 194 r2, Sol B2).
+    { customerRowId: null, customerId: null, customerUserId: null },
   ])("refuses a native identity mismatch %j", async (override) => {
     expect(
       await renewalRecipient(
@@ -55,7 +60,15 @@ describe("CB-native renewal owner", () => {
   it("allows absent merchant mapping but refuses duplicate native subscription rows", async () => {
     expect(
       await renewalRecipient(
-        fixture([{ ...owner, customerId: null, customerUserId: null }]),
+        fixture([
+          {
+            ...owner,
+            merchantCustomerId: null,
+            customerRowId: null,
+            customerId: null,
+            customerUserId: null,
+          },
+        ]),
         "sub_synthetic",
         "cus_synthetic",
       ),

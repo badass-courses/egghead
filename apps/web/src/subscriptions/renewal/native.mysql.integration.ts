@@ -58,3 +58,34 @@ void test("real native owner joins and dual-chain agreement", async () => {
     await db.end();
   }
 });
+
+void test("a merchant customer key equal only under collation folding resolves to nobody (PR 194 r2)", async () => {
+  const db = await mysql.createConnection({ uri: raw, timezone: "Z" });
+  try {
+    await db.execute(
+      "INSERT INTO egghead_User VALUES ('case_owner','case@example.invalid','Case Owner', '{}')",
+    );
+    // 0900_ai_ci folds case, so a bare collation join would find this customer;
+    // the byte-exact join does not, and the customer checks must not be skipped.
+    await db.execute(
+      "INSERT INTO egghead_MerchantCustomer VALUES ('native_mc_case','cus_case_synthetic','case_owner')",
+    );
+    await db.execute(
+      "INSERT INTO egghead_MerchantSubscription VALUES ('case_ms','sub_case_synthetic','NATIVE_MC_CASE')",
+    );
+    await db.execute("INSERT INTO egghead_Subscription VALUES ('case_subscription','case_ms',?)", [
+      JSON.stringify({ ownerId: "case_owner" }),
+    ]);
+    assert.equal(await renewalRecipient(db, "sub_case_synthetic", "cus_case_synthetic"), null);
+    // Control: the byte-equal key resolves.
+    await db.execute(
+      "UPDATE egghead_MerchantSubscription SET merchantCustomerId = 'native_mc_case' WHERE id = 'case_ms'",
+    );
+    assert.equal(
+      (await renewalRecipient(db, "sub_case_synthetic", "cus_case_synthetic"))?.userId,
+      "case_owner",
+    );
+  } finally {
+    await db.end();
+  }
+});
