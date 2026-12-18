@@ -223,3 +223,9 @@ jobs:
         env:
           SUBSCRIPTION_MYSQL_URL: mysql://root:root@127.0.0.1:3306/subscription_test
         run: pnpm subscription:mysql-test
+      # Fresh databases: both suites create their own tables and refuse a shared schema.
+      - name: Renewal notices and payment receipts (native MySQL)
+        run: |
+          node -e "require('mysql2/promise').createConnection('mysql://root:root@127.0.0.1:3306/').then(async (c) => { await c.query('CREATE DATABASE renewal_test'); await c.query('CREATE DATABASE receipt_test'); await c.end(); })"
+          RENEWAL_MYSQL_TEST_URL=mysql://root:root@127.0.0.1:3306/renewal_test pnpm renewal:mysql-test
+          RECEIPT_MYSQL_TEST_URL=mysql://root:root@127.0.0.1:3306/receipt_test pnpm receipt:mysql-test

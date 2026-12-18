@@ -22,5 +22,21 @@
       "scripts/subscription-renewal-dry-run.ts": "The renewal-only read command obtains eligibility and suppression reads, with no sender, journal, raw database or writer/provider configuration."
     },
     "usage": "direct-call"
+  },
+  {
+    "module": "apps/web/src/subscriptions/receipt/delivery.ts",
+    "exports": ["prepareStripeReceipt"],
+    "callers": {
+      "apps/web/src/subscriptions/receipt/runtime.ts": "The receipt job's provider adapter prepares the fixed Rails receipt transport after ownership and invoice checks, and delivers it only after the per-invoice journal claim. No other mail path acquires this exception."
+    },
+    "usage": "direct-call"
+  },
+  {
+    "module": "apps/web/src/subscriptions/receipt/runtime.ts",
+    "exports": ["receiptDependencies"],
+    "callers": {
+      "apps/web/src/inngest/subscription-receipt.ts": "The CB-owned paid-invoice receipt job owns ownership, invoice checks, the journal and the provider dependency lifecycle."
+    },
+    "usage": "direct-call"
   }
 ]

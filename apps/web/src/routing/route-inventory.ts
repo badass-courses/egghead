@@ -628,6 +628,8 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     "/invoices",
     "invoices/index.tsx",
     "/invoices",
+    // When this is built, point the payment receipt's invoice link back here:
+    // RECEIPT_INVOICES_URL in apps/web/src/subscriptions/receipt/email.ts.
     build("commerce-paid-paths", "Invoice list; the FAQ links here. " + PAID_PATHS),
   ),
   page(
