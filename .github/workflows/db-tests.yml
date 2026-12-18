@@ -2,8 +2,9 @@
 #
 # Each suite is one step against the throwaway MySQL and Postgres service
 # containers below. No secrets: every database here is created for the run.
-# Add other MySQL suites (feeds, subscriptions) as further steps or jobs, and
-# their paths to the pull_request filter.
+# Add other MySQL suites (feeds) as further steps or jobs, and their paths to
+# the pull_request filter. `pnpm check` runs locally only, so CI runs the
+# subscription suites in the `subscriptions` job.
 name: db-tests
 
 on:
@@ -26,6 +27,11 @@ on:
       - "scripts/erasure-cb-*"
       - "packages/core/**"
       - "apps/web/src/subscriptions/**"
+      - "apps/web/src/inngest/**"
+      - "apps/web/src/coursebuilder/stripe-provider.ts"
+      - "scripts/subscription-*"
+      - "scripts/stripe-subscription-contract.ts"
+      - "scripts/team-handover*"
       - "apps/web/src/workshops/checkout.ts"
       - "tsconfig.scripts.json"
       - "tsconfig.base.json"
@@ -173,3 +179,47 @@ jobs:
         env:
           ERASURE_WIRING_MYSQL_URL: mysql://root:root@127.0.0.1:3306/erasure_wiring_test
         run: test -n "$ERASURE_WIRING_MYSQL_URL" && pnpm auth:wiring:contract
+
+  # Subscription and billing suites. `pnpm check` runs these locally; nothing
+  # else in CI does, so a change under apps/web/src/subscriptions or inngest
+  # would otherwise merge untested.
+  subscriptions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      mysql:
+        # The version the suite is run against locally.
+        image: mysql:8.0.37
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: subscription_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      LEFTHOOK: "0"
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # Includes scripts/subscription-dispute-cancel.test.ts.
+      - name: Subscription behaviors (pure)
+        run: pnpm subscription:behaviors
+      - name: Stripe subscription contract
+        run: pnpm stripe:subscription-contract
+      # The suite pushes the Drizzle schema into this throwaway *_test database.
+      - name: Subscription and team handover (native MySQL)
+        env:
+          SUBSCRIPTION_MYSQL_URL: mysql://root:root@127.0.0.1:3306/subscription_test
+        run: pnpm subscription:mysql-test
