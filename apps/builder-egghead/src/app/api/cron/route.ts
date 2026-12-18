@@ -11,13 +11,16 @@ export async function GET() {
 	if (!secret || requestHeaders.get('authorization') !== `Bearer ${secret}`) {
 		return new Response(null, { status: 401 })
 	}
-	console.log(
-		'refreshing inngest',
-		await fetch(`${process.env.COURSEBUILDER_URL}/api/inngest`, {
-			method: 'PUT',
-			headers: selfFetchHeaders(`${process.env.COURSEBUILDER_URL}`),
-		}),
-	)
+	const res = await fetch(`${process.env.COURSEBUILDER_URL}/api/inngest`, {
+		method: 'PUT',
+		headers: selfFetchHeaders(`${process.env.COURSEBUILDER_URL}`),
+	})
+	// Status only. The Response carries set-cookie (the Auth.js CSRF cookie,
+	// or a session cookie if one rode along), so never log it, its headers
+	// or its body.
+	const outcome = { status: res.status, ok: res.ok }
+	if (res.ok) console.log('refreshing inngest', outcome)
+	else console.warn('refreshing inngest failed', outcome)
 	return new Response(null, {
 		status: 200,
 	})
