@@ -78,10 +78,48 @@ export async function cancelDisputedSubscription(
  */
 export type DisputeTenantVerdict = "egghead" | "foreign" | "unresolved";
 
+const TRANSIENT_STRIPE_TYPES = new Set([
+  "StripeConnectionError",
+  "StripeAPIError",
+  "StripeRateLimitError",
+]);
+/** Socket and DNS failures, and undici's timeouts: no HTTP status was ever received. */
+const NETWORK_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "ETIMEDOUT",
+  "EPIPE",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
+const NETWORK_NAMES = new Set(["AbortError", "TimeoutError"]);
+
 /**
- * Run a tenant check and classify the result: `not-egghead` is foreign; any
- * other `SubscriptionDataError` or a schema failure is deterministic, so
- * `unresolved`; anything else (a Stripe outage, a timeout) rethrows to retry.
+ * Only these errors are worth a retry: Stripe's connection, API and rate-limit
+ * errors, any 5xx or 429, and a network or timeout failure that never got a
+ * status. Everything else is deterministic.
+ */
+export function isTransientStripeError(error: unknown) {
+  if (typeof error !== "object" || error === null) return false;
+  const { type, code, name } = safeErrorSummary(error);
+  if (type !== null && TRANSIENT_STRIPE_TYPES.has(type)) return true;
+  const status: unknown = Reflect.get(error, "statusCode");
+  if (typeof status === "number") return status >= 500 || status === 429;
+  return (code !== null && NETWORK_CODES.has(code)) || NETWORK_NAMES.has(name);
+}
+
+/**
+ * Run a tenant check and classify the result: `not-egghead` is foreign; a
+ * known-transient error rethrows so the step retries; anything else (another
+ * data error, a Stripe 4xx, a `TypeError`, a schema failure) is `unresolved`,
+ * because a retry can't change it and it must never block the other cancels.
  */
 export async function classifyTenantCheck(
   check: () => Promise<unknown>,
@@ -90,33 +128,43 @@ export async function classifyTenantCheck(
     await check();
     return "egghead";
   } catch (error) {
-    if (error instanceof SubscriptionDataError)
-      return error.code === "not-egghead" ? "foreign" : "unresolved";
-    if (error instanceof z.ZodError) return "unresolved";
-    throw error;
+    if (error instanceof SubscriptionDataError && error.code === "not-egghead") return "foreign";
+    if (isTransientStripeError(error)) throw error;
+    return "unresolved";
   }
 }
 
 export type DisputeCancelPlan = {
   /** The disputed subscription's verdict; `missing` when Stripe no longer has it. */
   readonly disputed: DisputeTenantVerdict | "missing";
-  /** What to cancel: the disputed subscription first (if egghead or missing), then egghead siblings. */
+  /**
+   * What to cancel: the disputed subscription first, then the live egghead
+   * siblings. Empty unless the disputed subscription is egghead or missing.
+   */
   readonly subscriptionIds: string[];
+  /** Every live egghead sibling, whether or not the plan cancels it. */
+  readonly eggheadSiblings: string[];
   /** Live siblings that belong to another site; never touched. */
   readonly foreign: string[];
-  /** Live siblings whose tenant check failed deterministically; never touched. */
+  /** Live siblings whose tenant check or list shape failed deterministically; never touched. */
   readonly unresolved: string[];
+  /** List items with no readable id; never touched. */
+  readonly unresolvedUnnamed: number;
   /** False when the routed event had no customer, so only the disputed subscription was considered. */
   readonly customerConsidered: boolean;
 };
+
+const listItemIdSchema = z.object({ id: z.string().min(1) });
 
 /**
  * Which subscriptions the dispute cancels, matching hard_cancel! (all live
  * subscriptions on the customer). Every candidate, the disputed subscription
  * included, passes the shared egghead tenant check, as the customer-deleted path
- * checks each one. The disputed subscription stays in the plan even when already
- * terminal, so its receipt says so. Only transient errors throw (the step
- * retries); a deterministic verdict never blocks the other cancels.
+ * checks each one. Siblings are cancelled only when the disputed subscription is
+ * egghead (or gone): a dispute on another site's charge never costs egghead
+ * access. The disputed subscription stays in the plan even when already terminal,
+ * so its receipt says so. A list item that fails to parse is unresolved, never a
+ * throw. Only transient errors throw (the step retries).
  */
 export async function disputeCancelPlan(
   stripe: DisputeCancelStripe,
@@ -124,19 +172,29 @@ export async function disputeCancelPlan(
   classify: (raw: unknown) => Promise<DisputeTenantVerdict>,
 ): Promise<DisputeCancelPlan> {
   const live = new Map<string, unknown>();
+  const malformed = new Set<string>();
+  let unresolvedUnnamed = 0;
   let disputedRaw: unknown = undefined;
+  let disputedMalformed = false;
   if (input.stripeCustomerId !== null) {
     for await (const raw of stripe.subscriptions.list({
       customer: input.stripeCustomerId,
       status: "all",
       limit: 100,
     })) {
-      const subscription = subscriptionStatusSchema.parse(raw);
-      if (subscription.id === input.disputedSubscriptionId) disputedRaw = raw;
-      else if (!TERMINAL.has(subscription.status)) live.set(subscription.id, raw);
+      const subscription = subscriptionStatusSchema.safeParse(raw);
+      if (subscription.success) {
+        if (subscription.data.id === input.disputedSubscriptionId) disputedRaw = raw;
+        else if (!TERMINAL.has(subscription.data.status)) live.set(subscription.data.id, raw);
+        continue;
+      }
+      const named = listItemIdSchema.safeParse(raw);
+      if (!named.success) unresolvedUnnamed++;
+      else if (named.data.id === input.disputedSubscriptionId) disputedMalformed = true;
+      else malformed.add(named.data.id);
     }
   }
-  if (disputedRaw === undefined) {
+  if (disputedRaw === undefined && !disputedMalformed) {
     try {
       disputedRaw = await stripe.subscriptions.retrieve(input.disputedSubscriptionId);
     } catch (error) {
@@ -144,21 +202,25 @@ export async function disputeCancelPlan(
     }
   }
   const ids = [...live.keys()].toSorted();
-  const [disputed, ...verdicts] = await Promise.all([
-    disputedRaw === undefined ? ("missing" as const) : classify(disputedRaw),
-    ...ids.map((id) => classify(live.get(id))),
+  const [disputed, verdicts] = await Promise.all([
+    disputedMalformed
+      ? ("unresolved" as const)
+      : disputedRaw === undefined
+        ? ("missing" as const)
+        : classify(disputedRaw),
+    Promise.all(ids.map((id) => classify(live.get(id)))),
   ]);
   const siblings = (verdict: DisputeTenantVerdict) =>
     ids.filter((_, index) => verdicts[index] === verdict);
-  const cancelDisputed = disputed === "egghead" || disputed === "missing";
+  const eggheadSiblings = siblings("egghead");
+  const cancel = disputed === "egghead" || disputed === "missing";
   return {
-    disputed: disputed ?? "missing",
-    subscriptionIds: [
-      ...(cancelDisputed ? [input.disputedSubscriptionId] : []),
-      ...siblings("egghead"),
-    ],
+    disputed,
+    subscriptionIds: cancel ? [input.disputedSubscriptionId, ...eggheadSiblings] : [],
+    eggheadSiblings,
     foreign: siblings("foreign"),
-    unresolved: siblings("unresolved"),
+    unresolved: [...siblings("unresolved"), ...malformed].toSorted(),
+    unresolvedUnnamed,
     customerConsidered: input.stripeCustomerId !== null,
   };
 }

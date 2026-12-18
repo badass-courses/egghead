@@ -1705,8 +1705,10 @@ await test("funds_withdrawn: the dispute cancel's terminal reconcile closes acce
         disputeId: input.objectId ?? "unresolved",
         disputed: "egghead",
         subscriptionIds: [input.disputedSubscriptionId],
+        eggheadSiblings: [],
         foreign: [],
         unresolved: [],
+        unresolvedUnnamed: 0,
         customerConsidered: true,
       }),
       cancelDisputedSubscription: async (id) => {

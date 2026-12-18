@@ -211,16 +211,31 @@ async function disputeCancelSteps(
           ...planDetail,
           considered: "disputed subscription only",
         });
+      // Siblings are cancelled only when the disputed subscription is egghead's:
+      // a dispute on another site's charge never costs egghead access.
+      const eggheadSiblingsLeft = planned.eggheadSiblings.join(",");
       if (planned.disputed === "foreign")
-        reportSubscriptionReceipt("dispute-cancel-foreign-disputed", planDetail);
-      if (planned.disputed === "unresolved")
-        reportSubscriptionAlert("dispute-cancel-disputed-unresolved", planDetail);
-      if (planned.foreign.length > 0 || planned.unresolved.length > 0)
-        reportSubscriptionReceipt("dispute-cancel-siblings-skipped", {
+        reportSubscriptionReceipt("dispute-cancel-foreign-disputed", {
           ...planDetail,
-          foreign: planned.foreign.join(","),
-          unresolved: planned.unresolved.join(","),
+          eggheadSiblingsLeft,
         });
+      // A human decides whether these live egghead subscriptions should go.
+      if (planned.disputed === "unresolved")
+        reportSubscriptionAlert("dispute-cancel-disputed-unresolved", {
+          ...planDetail,
+          eggheadSiblingsLeft,
+        });
+      const skippedSiblings = {
+        ...planDetail,
+        foreign: planned.foreign.join(","),
+        unresolved: planned.unresolved.join(","),
+        unresolvedUnnamed: planned.unresolvedUnnamed,
+      };
+      // An unresolved sibling may be a live egghead subscription that survives the dispute.
+      if (planned.unresolved.length > 0 || planned.unresolvedUnnamed > 0)
+        reportSubscriptionAlert("dispute-cancel-siblings-skipped", skippedSiblings);
+      else if (planned.foreign.length > 0)
+        reportSubscriptionReceipt("dispute-cancel-siblings-skipped", skippedSiblings);
       return {
         status: "planned" as const,
         disputeId: planned.disputeId,
@@ -235,8 +250,14 @@ async function disputeCancelSteps(
       stripeSubscriptionId,
       ...disputeCancelStepSchema.parse(
         await run(`cancel disputed subscription ${stripeSubscriptionId}`, async () => {
-          if (!deps.writesAllowed())
-            return { status: "skipped", reason: "writes-blocked" } as const;
+          // Each blocked step logs its own skip, so the record survives even if a
+          // sibling step later exhausts its retries.
+          const blocked = skipBlockedWrites(deps.writesAllowed, {
+            stripeEventId: input.stripeEventId,
+            disputeId: plan.disputeId,
+            stripeSubscriptionId,
+          });
+          if (blocked) return blocked;
           const outcome = await deps.cancelDisputedSubscription(stripeSubscriptionId);
           reportDisputeCancel({
             stripeEventId: input.stripeEventId,
@@ -250,20 +271,9 @@ async function disputeCancelSteps(
       ),
     })),
   );
-  // A block that lands between the plan and the cancels stops the whole run;
-  // one receipt names every subscription it left uncancelled.
-  const skipped = outcomes.filter((outcome) => outcome.status === "skipped");
-  if (skipped.length > 0) {
-    await run("report dispute cancel writes blocked", async () => {
-      reportSubscriptionSkip("writes-blocked", {
-        ...detail,
-        disputeId: plan.disputeId,
-        skippedSubscriptions: skipped.map((outcome) => outcome.stripeSubscriptionId).join(","),
-      });
-      return { reported: skipped.length };
-    });
+  // A block that lands between the plan and the cancels stops the whole run.
+  if (outcomes.some((outcome) => outcome.status === "skipped"))
     return { status: "skipped", reason: "writes-blocked" } as const;
-  }
   if (plan.disputed === "foreign" || plan.disputed === "unresolved")
     return { status: "not-cancelled" } as const;
   const disputed = outcomes.find(
