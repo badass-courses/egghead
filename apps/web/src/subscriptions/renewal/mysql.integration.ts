@@ -33,6 +33,9 @@ before(async () => {
     (sql) => first.execute(sql),
   );
   // Fresh fixture tables, never touching a shared schema. No IF NOT EXISTS.
+  // Table collations mirror production (builder live-schema.sql): users and
+  // merchant customers are utf8mb4_0900_ai_ci, subscriptions utf8mb4_unicode_ci.
+  // A join across that boundary without an explicit COLLATE is an error.
   await first.execute(
     "CREATE TABLE GrantSubscriptionMap (stripeSubscriptionId VARCHAR(255) PRIMARY KEY, sourceId VARCHAR(191))",
   );
@@ -43,16 +46,16 @@ before(async () => {
     "CREATE TABLE egghead_OrganizationMembership (id VARCHAR(191) PRIMARY KEY, organizationId VARCHAR(191), userId VARCHAR(191), fields JSON)",
   );
   await first.execute(
-    "CREATE TABLE egghead_Subscription (id VARCHAR(191) PRIMARY KEY, merchantSubscriptionId VARCHAR(191), fields JSON)",
+    "CREATE TABLE egghead_Subscription (id VARCHAR(191) PRIMARY KEY, merchantSubscriptionId VARCHAR(191), fields JSON) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
   );
   await first.execute(
-    "CREATE TABLE egghead_MerchantSubscription (id VARCHAR(191) PRIMARY KEY, identifier VARCHAR(255), merchantCustomerId VARCHAR(191))",
+    "CREATE TABLE egghead_MerchantSubscription (id VARCHAR(191) PRIMARY KEY, identifier VARCHAR(255), merchantCustomerId VARCHAR(191)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
   );
   await first.execute(
-    "CREATE TABLE egghead_MerchantCustomer (id VARCHAR(191) PRIMARY KEY, identifier VARCHAR(255), userId VARCHAR(191))",
+    "CREATE TABLE egghead_MerchantCustomer (id VARCHAR(191) PRIMARY KEY, identifier VARCHAR(255), userId VARCHAR(191)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
   );
   await first.execute(
-    "CREATE TABLE egghead_User (id VARCHAR(191) PRIMARY KEY, email VARCHAR(255), name VARCHAR(255), fields JSON)",
+    "CREATE TABLE egghead_User (id VARCHAR(191) PRIMARY KEY, email VARCHAR(255), name VARCHAR(255), fields JSON) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
   );
 });
 after(async () => {

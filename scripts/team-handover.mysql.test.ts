@@ -2093,22 +2093,6 @@ await test("PR 189 M1: a roster member whose user row has no Rails id holds rost
   assert.ok((await readRosterRailsIds(team.sourceId))?.includes(null));
 });
 
-await test("PR 189 M9: the CLI's pool closers end the site pool and the writers', and are safe twice", async () => {
-  const { closeEggheadDatabase } = await import("../apps/web/src/db/adapter");
-  const { closeSubscriptionPools } = await import("../apps/web/src/subscriptions/database");
-  const { getEggheadMysqlPool } = await import("../apps/web/src/db/local-docker");
-  const shared = getEggheadMysqlPool();
-  const { getHandoverStore } = await import("../apps/web/src/subscriptions/handover-store");
-  await getHandoverStore().currentUser();
-  await Promise.all([closeEggheadDatabase(), closeSubscriptionPools()]);
-  await Promise.all([closeEggheadDatabase(), closeSubscriptionPools()]);
-  await assert.rejects(shared.query("SELECT 1"), "the pool it opened is ended");
-  // A later open starts fresh, and closes again.
-  assert.notEqual(getEggheadMysqlPool(), shared);
-  assert.ok((await readConnectionUser()).length > 0);
-  await Promise.all([closeEggheadDatabase(), closeSubscriptionPools()]);
-});
-
 await test("renewal notice: an adopted team's recipient is its adopted owner; a released or mismatched record is nobody (handover gate 1)", async () => {
   const { renewalRecipient } = await import("../apps/web/src/subscriptions/renewal/recipient");
   const team = await importedTeam({ members: ["owner", "a"] });
@@ -2146,6 +2130,22 @@ await test("renewal notice: an adopted team's recipient is its adopted owner; a 
     null,
     "a released team never resolves through its old handover",
   );
+});
+
+await test("PR 189 M9: the CLI's pool closers end the site pool and the writers', and are safe twice", async () => {
+  const { closeEggheadDatabase } = await import("../apps/web/src/db/adapter");
+  const { closeSubscriptionPools } = await import("../apps/web/src/subscriptions/database");
+  const { getEggheadMysqlPool } = await import("../apps/web/src/db/local-docker");
+  const shared = getEggheadMysqlPool();
+  const { getHandoverStore } = await import("../apps/web/src/subscriptions/handover-store");
+  await getHandoverStore().currentUser();
+  await Promise.all([closeEggheadDatabase(), closeSubscriptionPools()]);
+  await Promise.all([closeEggheadDatabase(), closeSubscriptionPools()]);
+  await assert.rejects(shared.query("SELECT 1"), "the pool it opened is ended");
+  // A later open starts fresh, and closes again.
+  assert.notEqual(getEggheadMysqlPool(), shared);
+  assert.ok((await readConnectionUser()).length > 0);
+  await Promise.all([closeEggheadDatabase(), closeSubscriptionPools()]);
 });
 
 // The suite's pool is the shared one: the closers end whichever is open, once (M9).

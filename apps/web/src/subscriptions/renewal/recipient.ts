@@ -100,13 +100,17 @@ export async function renewalRecipient(
 
   // ownerId lives in Subscription.fields in published adapter-drizzle 3.1.3,
   // not a top-level column. Checkout/reconcile write this existing contract.
+  // Production's MerchantCustomer is utf8mb4_0900_ai_ci and MerchantSubscription
+  // utf8mb4_unicode_ci: join on the customer's collation, then bytes (status.ts).
+  // A bare `=` across them is an error.
   const native = z.tuple([z.array(nativeRow), z.unknown()]).parse(
     await db.execute(
       `SELECT u.id AS userId, u.email, u.name, u.fields AS userFields,
        s.fields AS subscriptionFields, mc.identifier AS customerId, mc.userId AS customerUserId
      FROM egghead_Subscription s
      JOIN egghead_MerchantSubscription ms ON ms.id = s.merchantSubscriptionId
-     LEFT JOIN egghead_MerchantCustomer mc ON mc.id = ms.merchantCustomerId
+     LEFT JOIN egghead_MerchantCustomer mc ON mc.id = ms.merchantCustomerId COLLATE utf8mb4_0900_ai_ci
+       AND mc.id = CAST(ms.merchantCustomerId AS BINARY)
      LEFT JOIN egghead_User u ON u.id = JSON_UNQUOTE(JSON_EXTRACT(s.fields, '$.ownerId'))
      WHERE ms.identifier = ?
        AND (JSON_EXTRACT(s.fields, '$.ownerId') IS NOT NULL
