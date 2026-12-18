@@ -7,6 +7,7 @@ import { getEnv } from "../env";
 import { assertEggheadSubscriptionTenant } from "../subscriptions/tenant";
 import type { TenantCatalogue } from "../subscriptions/shadow/tenant";
 import { FixedMessageError, SubscriptionDataError } from "../subscriptions/alerts";
+import { cancelDisputedSubscription } from "../subscriptions/dispute-cancel";
 
 const TRAILING_SLASH = /\/$/;
 
@@ -71,6 +72,10 @@ class EggheadStripePaymentAdapter extends StripePaymentAdapter {
     const event = await this.stripe.events.retrieve(eventId);
     return event.created;
   }
+
+  cancelDisputedSubscription(subscriptionId: string) {
+    return cancelDisputedSubscription(this.stripe, subscriptionId);
+  }
 }
 export async function retrieveEggheadStripeSubscription(
   provider: PaymentsProviderConfig,
@@ -119,6 +124,17 @@ export async function expireStripeSubscriptionCheckoutSession(
     throw error;
   }
 }
+/** CB's immediate cancel for a disputed subscription it owns (see dispute-cancel.ts). */
+export async function cancelDisputedStripeSubscription(
+  provider: PaymentsProviderConfig,
+  subscriptionId: string,
+) {
+  const paymentsAdapter = provider.options.paymentsAdapter;
+  if (!(paymentsAdapter instanceof EggheadStripePaymentAdapter))
+    throw new Error("Stripe is not configured.");
+  return paymentsAdapter.cancelDisputedSubscription(subscriptionId);
+}
+
 export async function retrieveStripeEventCreatedAt(
   provider: PaymentsProviderConfig,
   eventId: string,

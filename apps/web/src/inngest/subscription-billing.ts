@@ -2,9 +2,15 @@ import { membershipTopic } from "../subscriptions/membership-events";
 import { z } from "zod";
 
 import {
+  cancelDisputedStripeSubscription,
   retrieveStripeEventCreatedAt,
   getMembershipStripeProvider,
 } from "../coursebuilder/stripe-provider";
+import {
+  DISPUTE_CANCEL_OUTCOMES,
+  reportDisputeCancel,
+  type DisputeCancelOutcome,
+} from "../subscriptions/dispute-cancel";
 import {
   reportSubscriptionAlert,
   reportSubscriptionSkip,
@@ -81,6 +87,8 @@ export type SubscriptionBillingDeps = {
   ) => Promise<ReconcileResult>;
   /** Whether CB owns the customer now, by its live timeline (not by the event's time). */
   ownsCustomerNow: LiveCustomerOwnership;
+  /** Cancel a disputed subscription at once, idempotently (subscriptions/dispute-cancel.ts). */
+  cancelDisputedSubscription: (stripeSubscriptionId: string) => Promise<DisputeCancelOutcome>;
 };
 
 const subscriptionCustomerSchema = z.object({
@@ -124,7 +132,49 @@ export const defaultSubscriptionBillingDeps: SubscriptionBillingDeps = {
     return getSubscriptionStore().reconcile(snapshot, ownership);
   },
   ownsCustomerNow: courseBuilderOwnsCustomerNow,
+  cancelDisputedSubscription: (stripeSubscriptionId) => {
+    const provider = getMembershipStripeProvider();
+    if (!provider) throw new Error("Stripe is not configured");
+    return cancelDisputedStripeSubscription(provider, stripeSubscriptionId);
+  },
 };
+
+/** The signal whose funds leave us: CB cancels the subscription it owns, like Rails. */
+export const DISPUTE_CANCEL_SIGNAL = "charge.dispute.funds_withdrawn";
+
+const disputeCancelStepSchema = z.union([
+  z.object({ status: z.enum(DISPUTE_CANCEL_OUTCOMES) }),
+  z.object({ status: z.literal("skipped"), reason: z.literal("writes-blocked") }),
+]);
+
+/**
+ * Cancel in its own memoized step, so a retry of a later step never cancels
+ * again. The receipt is logged inside the step, once, after Stripe answers. The
+ * write gate is read again inside the step, on every attempt.
+ */
+async function disputeCancelStep(
+  run: StepRun,
+  deps: SubscriptionBillingDeps,
+  input: {
+    stripeEventId: string;
+    disputeId: string | null;
+    stripeSubscriptionId: string;
+    stripeCustomerId: string | null;
+  },
+) {
+  return disputeCancelStepSchema.parse(
+    await run("cancel disputed subscription", async () => {
+      const blocked = skipBlockedWrites(deps.writesAllowed, {
+        stripeEventId: input.stripeEventId,
+        stripeSubscriptionId: input.stripeSubscriptionId,
+      });
+      if (blocked) return blocked;
+      const outcome = await deps.cancelDisputedSubscription(input.stripeSubscriptionId);
+      reportDisputeCancel({ ...input, outcome });
+      return { status: outcome };
+    }),
+  );
+}
 
 const dataCodeSchema = z.enum(SUBSCRIPTION_DATA_ERROR_CODES);
 const failedSchema = z.object({ ok: z.literal(false), code: dataCodeSchema });
@@ -345,7 +395,8 @@ export type SubscriptionBillingEvent = {
       data: { object: { id: string; customer?: unknown } };
     };
     routing?: unknown;
-    signal?: { type: string };
+    /** `objectId` is the invoice, charge or dispute the signal is about. */
+    signal?: { type: string; objectId?: string };
   };
 };
 
@@ -394,6 +445,20 @@ export async function handleSubscriptionBillingEvent(
       );
   const notOwned = skipNotOwned(routing, detail);
   if (notOwned) return notOwned;
+  // Before the snapshot, so the reconcile below reads the terminal status and
+  // retires access. Dispatch only publishes a signal that names a subscription.
+  if (signal && event.data.signal?.type === DISPUTE_CANCEL_SIGNAL) {
+    const cancelled = await disputeCancelStep(run, deps, {
+      stripeEventId: stripeEvent.id,
+      disputeId: event.data.signal.objectId ?? null,
+      stripeSubscriptionId,
+      stripeCustomerId: routing.stripeCustomerId,
+    });
+    if (cancelled.status === "skipped") return cancelled;
+    // Stripe no longer has it, so there is nothing to load; the receipt says so.
+    if (cancelled.status === "missing")
+      return { status: "skipped", reason: "dispute-subscription-missing" } as const;
+  }
   // The routed creation time is the event's own, so no second Stripe read.
   const snapshotEvent = {
     id: stripeEvent.id,

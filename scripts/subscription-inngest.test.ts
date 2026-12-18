@@ -96,6 +96,10 @@ function harness(overrides: Partial<SubscriptionBillingDeps> = {}, owner: "rails
     },
     // An unknown customer: CB does not own it now.
     ownsCustomerNow: async () => false,
+    // Only a CB-owned `charge.dispute.funds_withdrawn` may cancel.
+    cancelDisputedSubscription: async () => {
+      throw new Error("No dispute cancel expected");
+    },
     ...overrides,
   };
   return { run, deps, steps, routes, loads, reconciled };

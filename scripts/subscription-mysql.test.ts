@@ -1617,6 +1617,9 @@ await test("each required event enters its real handler and real MySQL native pr
             loadSnapshot: async () => snapshot,
             reconcile: reconcileAs,
             ownsCustomerNow: async () => false,
+            cancelDisputedSubscription: async () => {
+              throw new Error("No dispute cancel expected");
+            },
           },
         );
         assert.equal(outcome.status, "applied", type);
