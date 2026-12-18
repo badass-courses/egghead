@@ -7,8 +7,12 @@ import { z } from "zod";
 // purchase Disputed on `charge.dispute.created` (workshops included). In
 // addition, CB routes each signal at receipt like any event, re-reads the
 // subscription's live Stripe state and reconciles it, and logs a support receipt
-// with Stripe ids only. Revoking access because of a refund or dispute is a policy
-// decision this lane does not make; access follows the subscription's status.
+// with Stripe ids only. Access follows the subscription's status. A refund changes
+// nothing else. The dispute policy is made (Piston, 2026-12-18, desk card
+// egghead#bfe3f7cb): on `charge.dispute.funds_withdrawn` for a customer CB owns,
+// CB cancels immediately, matching hard_cancel! (all live subscriptions on the
+// customer); see `dispute-cancel.ts` and `handleSubscriptionBillingEvent`. Other
+// dispute events change nothing.
 
 export const BILLING_SIGNAL_TYPES = [
   "invoice.paid",

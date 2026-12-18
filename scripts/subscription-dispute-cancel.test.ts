@@ -1,0 +1,1122 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { mock, test } from "node:test";
+
+import {
+  handleSubscriptionBillingEvent,
+  type StepRun,
+  type SubscriptionBillingDeps,
+} from "../apps/web/src/inngest/subscription-billing";
+import { stripeSubscriptionGrantsAccess } from "../apps/web/src/subscriptions/access";
+import { FixedMessageError, SubscriptionDataError } from "../apps/web/src/subscriptions/alerts";
+import {
+  cancelDisputedSubscription,
+  classifyTenantCheck,
+  DISPUTE_CANCEL_PARAMS,
+  disputeCancelPlan,
+  disputeIdOf,
+  type DisputeCancelStripe,
+} from "../apps/web/src/subscriptions/dispute-cancel";
+import type { RoutedEvent } from "../apps/web/src/subscriptions/ownership-seam";
+import { normalizeStripeBillingSnapshot } from "../apps/web/src/subscriptions/stripe-billing";
+import {
+  BILLING_SIGNAL_EVENT,
+  SUBSCRIPTION_DELETED_EVENT,
+} from "../apps/web/src/subscriptions/webhook-contract";
+
+// Policy (Piston, 2026-12-18): on a CB-owned `charge.dispute.funds_withdrawn`, CB
+// cancels matching hard_cancel! (all live subscriptions on the customer).
+// Synthetic ids only.
+
+process.env["EGGHEAD_RUNTIME"] = "local";
+const SUB = "sub_synthetic_disputed";
+const SUB_2 = "sub_synthetic_second";
+const SUB_OTHER_SITE = "sub_synthetic_other_site";
+const SUB_UNRESOLVED = "sub_synthetic_unresolved";
+const CUS = "cus_synthetic";
+const DISPUTE = "dp_synthetic";
+const EVENT = "evt_synthetic_dispute";
+
+class FakeStripeError extends Error {
+  readonly type = "StripeInvalidRequestError";
+  constructor(
+    readonly code: string,
+    readonly statusCode = 400,
+  ) {
+    super(`synthetic ${code}`);
+    this.name = "StripeInvalidRequestError";
+  }
+}
+
+/** What the Stripe SDK throws when it never reaches Stripe: no status code. */
+class FakeConnectionError extends Error {
+  readonly type = "StripeConnectionError";
+  readonly code = "connection_error";
+  constructor() {
+    super("synthetic connection error");
+    this.name = "StripeConnectionError";
+  }
+}
+
+type Tenant = "egghead" | "foreign" | "unresolved" | "transient" | "stripe-4xx";
+type FakeSubscription = { status: string; tenant: Tenant };
+
+/** A Stripe customer whose subscriptions the cancel really changes. */
+function fakeStripe(
+  subscriptions: Record<string, FakeSubscription>,
+  opts: {
+    cancelError?: Error;
+    retrieveError?: Error;
+    event?: () => Promise<unknown>;
+    /** Raw list items Stripe returns beside the well-formed subscriptions. */
+    extraListItems?: unknown[];
+    /** Thrown by the list after its first page, so a partial page was seen. */
+    listError?: Error;
+    /** A retrieve that answers with this id instead of the requested one. */
+    retrieveAnswersAs?: string;
+  } = {},
+) {
+  const state = new Map(Object.entries(subscriptions));
+  const cancels: Array<{ id: string; params: unknown }> = [];
+  const eventReads: string[] = [];
+  const stripe: DisputeCancelStripe = {
+    subscriptions: {
+      retrieve: async (id) => {
+        if (opts.retrieveError) throw opts.retrieveError;
+        const found = state.get(id);
+        if (!found) throw new FakeStripeError("resource_missing");
+        return { id: opts.retrieveAnswersAs ?? id, status: found.status };
+      },
+      cancel: async (id, params) => {
+        cancels.push({ id, params });
+        if (opts.cancelError) throw opts.cancelError;
+        const found = state.get(id);
+        if (!found) throw new FakeStripeError("resource_missing");
+        found.status = "canceled";
+        return { id, status: "canceled" };
+      },
+      list: async function* (params) {
+        assert.deepEqual(params, { customer: CUS, status: "all", limit: 100 });
+        for (const [id, found] of state) yield { id, status: found.status, customer: CUS };
+        for (const raw of opts.extraListItems ?? []) yield raw;
+        if (opts.listError) throw opts.listError;
+      },
+    },
+    events: {
+      retrieve: async (id) => {
+        eventReads.push(id);
+        if (opts.event) return opts.event();
+        return { id, type: "charge.dispute.funds_withdrawn", data: { object: { id: DISPUTE } } };
+      },
+    },
+  };
+  // The real classifier over a fake tenant check that throws what the real one throws.
+  const classify = (raw: unknown) =>
+    classifyTenantCheck(async () => {
+      const id = typeof raw === "object" && raw !== null ? Reflect.get(raw, "id") : undefined;
+      const tenant = typeof id === "string" ? state.get(id)?.tenant : undefined;
+      if (tenant === "foreign") throw new SubscriptionDataError("not-egghead", "synthetic");
+      if (tenant === "unresolved")
+        throw new SubscriptionDataError("customer-mismatch", "synthetic");
+      if (tenant === "transient") throw new FakeConnectionError();
+      if (tenant === "stripe-4xx") throw new FakeStripeError("resource_missing", 404);
+    });
+  return { stripe, state, cancels, eventReads, classify };
+}
+type Fake = ReturnType<typeof fakeStripe>;
+const live = (tenant: Tenant = "egghead"): FakeSubscription => ({ status: "active", tenant });
+const gone = (): FakeSubscription => ({ status: "canceled", tenant: "egghead" });
+
+const routed = (owner: "rails" | "cb", stripeCustomerId: string | null = CUS): RoutedEvent => ({
+  stamp: { eventId: EVENT, owner, basis: "customer_timeline", markerGeneration: 1, decidedAt: 1 },
+  eventCreated: 1234,
+  stripeCustomerId,
+});
+
+const signalEvent = (
+  type: string,
+  owner: "rails" | "cb" = "cb",
+  objectId: string | null = DISPUTE,
+) => ({
+  name: BILLING_SIGNAL_EVENT,
+  data: {
+    stripeEvent: { id: EVENT, created: 1234, data: { object: { id: SUB, customer: CUS } } },
+    routing: routed(owner),
+    signal: objectId === null ? { type } : { type, objectId },
+  },
+});
+const withdrawn = () => signalEvent("charge.dispute.funds_withdrawn");
+
+function harness(fake: Fake, writes = () => true) {
+  const steps: string[] = [];
+  const reconciled: string[] = [];
+  const memo = new Map<string, unknown>();
+  // Inngest memoizes each completed step by name; a replay returns the stored output.
+  const memoized: StepRun = async (name, work) => {
+    steps.push(name);
+    if (memo.has(name)) return memo.get(name);
+    const output: unknown = JSON.parse(JSON.stringify(await work()));
+    memo.set(name, output);
+    return output;
+  };
+  const deps: SubscriptionBillingDeps = {
+    now: () => 100_000,
+    writesAllowed: writes,
+    routeEvent: async () => {
+      throw new Error("routed at receipt");
+    },
+    loadSnapshot: async (id, event) => {
+      assert.equal(id, SUB);
+      return normalizeStripeBillingSnapshot(
+        {
+          id: SUB,
+          status: fake.state.get(SUB)?.status ?? "canceled",
+          customer: CUS,
+          items: { data: [{ current_period_end: 6000, quantity: 1 }] },
+        },
+        { ...event, createdAt: event.createdAt ?? 50, observedAt: 1000 },
+      );
+    },
+    reconcile: async (snapshot) => {
+      reconciled.push(snapshot.status);
+      return { status: "applied", subscriptionId: "local-subscription", assignedSeats: 1 };
+    },
+    ownsCustomerNow: async () => true,
+    cancelDisputedSubscription: (id) => cancelDisputedSubscription(fake.stripe, id),
+    planDisputeCancel: async (input) => ({
+      disputeId: await disputeIdOf(fake.stripe, input),
+      ...(await disputeCancelPlan(fake.stripe, input, fake.classify)),
+    }),
+  };
+  return { deps, steps, reconciled, memoized, memo };
+}
+
+function captureLogs() {
+  const info = mock.method(console, "info", () => {});
+  const warn = mock.method(console, "warn", () => {});
+  const error = mock.method(console, "error", () => {});
+  const lines = () => info.mock.calls.map((call) => String(call.arguments[0]));
+  return {
+    lines,
+    receipts: () => lines().filter((line) => line.includes("receipt=dispute-cancel ")),
+    all: () =>
+      [info, warn, error].flatMap((spy) => spy.mock.calls.map((call) => String(call.arguments[0]))),
+    json: () =>
+      lines()
+        .filter((line) => line.startsWith("{"))
+        .map((line): Record<string, unknown> => JSON.parse(line)),
+    restore: () => {
+      info.mock.restore();
+      warn.mock.restore();
+      error.mock.restore();
+    },
+  };
+}
+
+await test("1. CB-owned funds_withdrawn: one immediate cancel, one receipt, access ends", async () => {
+  const fake = fakeStripe({ [SUB]: live() });
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    const result = await handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps);
+    assert.equal(result.status, "applied");
+    assert.deepEqual(fake.cancels, [{ id: SUB, params: { prorate: false, invoice_now: false } }]);
+    assert.deepEqual(DISPUTE_CANCEL_PARAMS, { prorate: false, invoice_now: false });
+    assert.deepEqual(h.steps, [
+      "plan dispute cancel",
+      `cancel disputed subscription ${SUB}`,
+      "load current subscription billing",
+      "reconcile subscription",
+    ]);
+    // The reconcile reads the terminal status, which grants nothing.
+    assert.deepEqual(h.reconciled, ["canceled"]);
+    assert.equal(stripeSubscriptionGrantsAccess("canceled"), false);
+    assert.equal(logs.receipts().length, 1);
+    const lines = logs.json();
+    assert.deepEqual(lines, [
+      {
+        event: "subscription.dispute_cancelled",
+        stripe_event_id: EVENT,
+        dispute_id: DISPUTE,
+        stripe_subscription_id: SUB,
+        stripe_customer_id: CUS,
+        outcome: "cancelled",
+      },
+    ]);
+    assert.equal(typeof lines[0]?.["dispute_id"], "string");
+    assert.deepEqual(fake.eventReads, [], "the signal carried the dispute id");
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("1b. a signal without objectId reads the dispute id from the Stripe event, never null", async () => {
+  const fake = fakeStripe({ [SUB]: live() });
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    const event = signalEvent("charge.dispute.funds_withdrawn", "cb", null);
+    await handleSubscriptionBillingEvent(event, h.memoized, h.deps);
+    assert.deepEqual(fake.eventReads, [EVENT]);
+    const [line] = logs.json();
+    assert.equal(line?.["dispute_id"], DISPUTE);
+    assert.notEqual(line?.["dispute_id"], null);
+    assert.notEqual(line?.["dispute_id"], SUB, "the signal's own object is the subscription");
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("2. replay or retry never cancels twice", async () => {
+  const fake = fakeStripe({ [SUB]: live() });
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    await handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps);
+    // An Inngest replay: the memoized steps answer.
+    await handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps);
+    assert.equal(fake.cancels.length, 1);
+    // A fresh run of the same event (no memo): the status read stops it.
+    const fresh = harness(fake);
+    await handleSubscriptionBillingEvent(withdrawn(), fresh.memoized, fresh.deps);
+    assert.equal(fake.cancels.length, 1);
+    assert.deepEqual(
+      logs.json().map((line) => line["event"]),
+      ["subscription.dispute_cancelled", "subscription.dispute_already_canceled"],
+    );
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("2b. re-subscribed: the disputed subscription is already canceled, the current one is cancelled", async () => {
+  const fake = fakeStripe({ [SUB]: gone(), [SUB_2]: live() });
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    await handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps);
+    assert.deepEqual(
+      fake.cancels.map((cancel) => cancel.id),
+      [SUB_2],
+    );
+    assert.equal(fake.state.get(SUB_2)?.status, "canceled");
+    assert.deepEqual(
+      logs
+        .json()
+        .map((line) => [line["stripe_subscription_id"], line["outcome"], line["dispute_id"]]),
+      [
+        [SUB, "already-canceled", DISPUTE],
+        [SUB_2, "cancelled", DISPUTE],
+      ],
+    );
+    assert.equal(logs.receipts().length, 2);
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("2c. two live plans: both cancelled, each in its own step", async () => {
+  const fake = fakeStripe({ [SUB]: live(), [SUB_2]: live() });
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    await handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps);
+    assert.deepEqual(
+      fake.cancels.map((cancel) => cancel.id),
+      [SUB, SUB_2],
+    );
+    assert.ok(h.steps.includes(`cancel disputed subscription ${SUB}`));
+    assert.ok(h.steps.includes(`cancel disputed subscription ${SUB_2}`));
+    assert.deepEqual(
+      logs.json().map((line) => [line["stripe_subscription_id"], line["outcome"]]),
+      [
+        [SUB, "cancelled"],
+        [SUB_2, "cancelled"],
+      ],
+    );
+    // A replay of the multi-subscription run cancels nothing again.
+    await handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps);
+    const fresh = harness(fake);
+    await handleSubscriptionBillingEvent(withdrawn(), fresh.memoized, fresh.deps);
+    assert.equal(fake.cancels.length, 2);
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("2d. another site's live subscription on the same customer is never touched", async () => {
+  const fake = fakeStripe({ [SUB]: live(), [SUB_OTHER_SITE]: live("foreign") });
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    await handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps);
+    assert.deepEqual(
+      fake.cancels.map((cancel) => cancel.id),
+      [SUB],
+    );
+    assert.equal(fake.state.get(SUB_OTHER_SITE)?.status, "active");
+    const skipped = logs
+      .lines()
+      .find((line) => line.includes("receipt=dispute-cancel-siblings-skipped"));
+    assert.ok(skipped?.includes(`"foreign":"${SUB_OTHER_SITE}"`), skipped);
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("1c. a dispute id that can't be trusted logs unresolved, and the cancel still happens", async () => {
+  const cases: Array<[string, () => Promise<unknown>, string | null]> = [
+    // Stripe keeps events for 30 days; an old replay's read fails.
+    ["fallback 404", async () => Promise.reject(new FakeStripeError("resource_missing")), null],
+    [
+      "fallback is not a dispute event",
+      async () => ({
+        id: EVENT,
+        type: "charge.refunded",
+        data: { object: { id: "ch_synthetic" } },
+      }),
+      null,
+    ],
+    [
+      "fallback is another dispute event type",
+      async () => ({ id: EVENT, type: "charge.dispute.closed", data: { object: { id: DISPUTE } } }),
+      null,
+    ],
+    [
+      "fallback event has a non-dispute id",
+      async () => ({
+        id: EVENT,
+        type: "charge.dispute.funds_withdrawn",
+        data: { object: { id: "ch_synthetic" } },
+      }),
+      null,
+    ],
+    ["objectId without a dispute prefix", async () => Promise.reject(new Error("unread")), "sub_x"],
+  ];
+  const results = await Promise.all(
+    cases.map(async ([name, event, objectId]) => {
+      const fake = fakeStripe({ [SUB]: live() }, { event });
+      const id = await disputeIdOf(fake.stripe, {
+        stripeEventId: EVENT,
+        objectId: objectId ?? undefined,
+      });
+      return [name, id, fake.eventReads.length] as const;
+    }),
+  );
+  assert.deepEqual(
+    results,
+    cases.map(([name]) => [name, "unresolved", 1]),
+  );
+  // A `du_` (early fraud warning) id is a dispute id too.
+  assert.equal(
+    await disputeIdOf(fakeStripe({}).stripe, { stripeEventId: EVENT, objectId: "du_synthetic" }),
+    "du_synthetic",
+  );
+
+  const fake = fakeStripe(
+    { [SUB]: live() },
+    { event: async () => Promise.reject(new FakeStripeError("resource_missing")) },
+  );
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    const event = signalEvent("charge.dispute.funds_withdrawn", "cb", null);
+    assert.equal(
+      (await handleSubscriptionBillingEvent(event, h.memoized, h.deps)).status,
+      "applied",
+    );
+    assert.deepEqual(
+      fake.cancels.map((cancel) => cancel.id),
+      [SUB],
+    );
+    const [line] = logs.json();
+    assert.equal(line?.["dispute_id"], "unresolved");
+    assert.equal(line?.["stripe_event_id"], EVENT);
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("2e. a sibling's deterministic tenant error never blocks the disputed cancel", async () => {
+  const fake = fakeStripe({ [SUB]: live(), [SUB_2]: live(), [SUB_UNRESOLVED]: live("unresolved") });
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    assert.equal(
+      (await handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps)).status,
+      "applied",
+    );
+    assert.deepEqual(
+      fake.cancels.map((cancel) => cancel.id),
+      [SUB, SUB_2],
+    );
+    assert.equal(fake.state.get(SUB_UNRESOLVED)?.status, "active");
+    const skipped = logs
+      .all()
+      .find((line) => line.includes("alert=dispute-cancel-siblings-skipped"));
+    assert.ok(skipped?.includes(`"unresolved":"${SUB_UNRESOLVED}"`), skipped);
+    assert.ok(skipped?.includes(`"foreign":""`), skipped);
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("2e2. a Stripe 4xx on a sibling's tenant read is unresolved; the disputed cancel goes ahead", async () => {
+  const fake = fakeStripe({ [SUB]: live(), [SUB_UNRESOLVED]: live("stripe-4xx") });
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    await handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps);
+    assert.deepEqual(
+      fake.cancels.map((cancel) => cancel.id),
+      [SUB],
+    );
+    assert.equal(fake.state.get(SUB_UNRESOLVED)?.status, "active");
+    assert.ok(
+      logs
+        .all()
+        .some(
+          (line) =>
+            line.includes("alert=dispute-cancel-siblings-skipped") &&
+            line.includes(`"unresolved":"${SUB_UNRESOLVED}"`),
+        ),
+    );
+  } finally {
+    logs.restore();
+  }
+});
+
+/** The verdict on a tenant check that throws `error`, or `retry` when it rethrows. */
+async function verdictOnThrow(error: unknown) {
+  try {
+    return await classifyTenantCheck(async () => {
+      throw error;
+    });
+  } catch {
+    return "retry" as const;
+  }
+}
+
+await test("2e3. only known-transient errors retry; everything else is unresolved", async () => {
+  const timeout = Object.assign(new Error("synthetic"), { code: "ETIMEDOUT" });
+  const aborted = Object.assign(new Error("synthetic"), { name: "AbortError" });
+  const api = Object.assign(new Error("synthetic"), { type: "StripeAPIError" });
+  const rate = Object.assign(new Error("synthetic"), { type: "StripeRateLimitError" });
+  assert.deepEqual(
+    await Promise.all(
+      [
+        new FakeConnectionError(),
+        api,
+        rate,
+        new FakeStripeError("server", 503),
+        new FakeStripeError("rate_limit", 429),
+        timeout,
+        aborted,
+        new FakeStripeError("lock_timeout", 409),
+        // undici: the timeout code sits on `cause`, not on the TypeError.
+        new TypeError("fetch failed", {
+          cause: Object.assign(new Error("synthetic"), { code: "UND_ERR_CONNECT_TIMEOUT" }),
+        }),
+      ].map(verdictOnThrow),
+    ),
+    ["retry", "retry", "retry", "retry", "retry", "retry", "retry", "retry", "retry"],
+  );
+  assert.deepEqual(
+    await Promise.all(
+      [
+        new FakeStripeError("resource_missing", 404),
+        new FakeStripeError("invalid_request", 400),
+        new TypeError("synthetic"),
+        new FixedMessageError("synthetic"),
+        new SubscriptionDataError("customer-mismatch", "synthetic"),
+        new Error("synthetic"),
+      ].map(verdictOnThrow),
+    ),
+    ["unresolved", "unresolved", "unresolved", "unresolved", "unresolved", "unresolved"],
+  );
+  assert.equal(
+    await verdictOnThrow(new SubscriptionDataError("not-egghead", "synthetic")),
+    "foreign",
+  );
+});
+
+await test("2f. a transient error on a tenant check retries the plan and cancels nothing", async () => {
+  const fake = fakeStripe({ [SUB]: live(), [SUB_2]: live("transient") });
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    await assert.rejects(handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps), {
+      type: "StripeConnectionError",
+    });
+    assert.deepEqual(fake.cancels, []);
+    assert.equal(h.memo.has("plan dispute cancel"), false);
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("2g. a foreign disputed subscription cancels nothing, egghead siblings included", async () => {
+  const fake = fakeStripe({ [SUB]: live("foreign"), [SUB_2]: live() });
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    const result = await handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps);
+    assert.deepEqual(fake.cancels, []);
+    assert.equal(fake.state.get(SUB)?.status, "active");
+    assert.equal(fake.state.get(SUB_2)?.status, "active");
+    assert.ok(
+      logs.lines().some((line) => line.includes("receipt=dispute-cancel-foreign-disputed")),
+    );
+    assert.deepEqual(logs.json(), []);
+    // The signal then takes its ordinary path for the disputed subscription.
+    assert.equal(result.status, "applied");
+    assert.deepEqual(h.reconciled, ["active"]);
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("2h. an unresolved disputed subscription cancels nothing; the alert names the siblings left", async () => {
+  const fake = fakeStripe({ [SUB]: live("unresolved"), [SUB_2]: live() });
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    await handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps);
+    assert.deepEqual(fake.cancels, []);
+    assert.equal(fake.state.get(SUB)?.status, "active");
+    assert.equal(fake.state.get(SUB_2)?.status, "active");
+    const alert = logs
+      .all()
+      .find((line) => line.includes("alert=dispute-cancel-disputed-unresolved"));
+    assert.ok(alert?.includes(`"eggheadSiblingsLeft":"${SUB_2}"`), alert);
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("2i. no customer on the routed event: only the disputed subscription is considered, with a receipt", async () => {
+  const fake = fakeStripe({ [SUB]: live(), [SUB_2]: live() });
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    const event = signalEvent("charge.dispute.funds_withdrawn");
+    await handleSubscriptionBillingEvent(
+      { ...event, data: { ...event.data, routing: routed("cb", null) } },
+      h.memoized,
+      h.deps,
+    );
+    assert.deepEqual(
+      fake.cancels.map((cancel) => cancel.id),
+      [SUB],
+    );
+    const note = logs.lines().find((line) => line.includes("receipt=dispute-cancel-no-customer"));
+    assert.ok(note?.includes("disputed subscription only"), note);
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("2j. malformed list items are unresolved, never a throw out of the plan", async () => {
+  const fake = fakeStripe(
+    { [SUB]: live() },
+    { extraListItems: [{ id: SUB_UNRESOLVED, status: 7 }, { object: "subscription" }] },
+  );
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    await handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps);
+    assert.deepEqual(
+      fake.cancels.map((cancel) => cancel.id),
+      [SUB],
+    );
+    const alert = logs.all().find((line) => line.includes("alert=dispute-cancel-siblings-skipped"));
+    assert.ok(alert?.includes(`"unresolved":"${SUB_UNRESOLVED}"`), alert);
+    assert.ok(alert?.includes(`"unresolvedUnnamed":1`), alert);
+  } finally {
+    logs.restore();
+  }
+  // A malformed disputed subscription is unresolved too: nothing is cancelled.
+  const disputedBad = fakeStripe(
+    { [SUB_2]: live() },
+    { extraListItems: [{ id: SUB, status: null }] },
+  );
+  const bad = harness(disputedBad);
+  const badLogs = captureLogs();
+  try {
+    const plan = await bad.deps.planDisputeCancel({
+      stripeEventId: EVENT,
+      objectId: DISPUTE,
+      stripeCustomerId: CUS,
+      disputedSubscriptionId: SUB,
+    });
+    assert.equal(plan.disputed, "unresolved");
+    assert.deepEqual(plan.subscriptionIds, []);
+    assert.deepEqual(plan.eggheadSiblings, [SUB_2]);
+  } finally {
+    badLogs.restore();
+  }
+});
+
+await test("2k. a list 404 (a deleted customer) still cancels the disputed subscription, with an alert", async () => {
+  // The list yields a live sibling, then fails: the partial page is discarded.
+  const fake = fakeStripe(
+    { [SUB]: live(), [SUB_2]: live() },
+    { listError: new FakeStripeError("resource_missing", 404) },
+  );
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    const result = await handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps);
+    assert.equal(result.status, "applied");
+    assert.deepEqual(
+      fake.cancels.map((cancel) => cancel.id),
+      [SUB],
+    );
+    assert.equal(fake.state.get(SUB_2)?.status, "active");
+    const alert = logs
+      .all()
+      .find((line) => line.includes("alert=dispute-cancel-siblings-unlisted"));
+    assert.ok(alert?.includes(`"errorCode":"resource_missing"`), alert);
+    // The reconcile still runs, on the now terminal disputed subscription.
+    assert.deepEqual(h.reconciled, ["canceled"]);
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("2l. a list connection error retries the plan with nothing memoized", async () => {
+  const fake = fakeStripe(
+    { [SUB]: live(), [SUB_2]: live() },
+    { listError: new FakeConnectionError() },
+  );
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    await assert.rejects(handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps), {
+      type: "StripeConnectionError",
+    });
+    assert.deepEqual(fake.cancels, []);
+    assert.equal(h.memo.has("plan dispute cancel"), false);
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("2m. a 403 on the disputed subscription's retrieve is unresolved and cancels nothing", async () => {
+  const fake = fakeStripe(
+    { [SUB]: live(), [SUB_2]: live() },
+    { retrieveError: new FakeStripeError("forbidden", 403) },
+  );
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    const event = signalEvent("charge.dispute.funds_withdrawn");
+    const result = await handleSubscriptionBillingEvent(
+      { ...event, data: { ...event.data, routing: routed("cb", null) } },
+      h.memoized,
+      h.deps,
+    );
+    // Not cancelled: the signal takes its ordinary path for the subscription.
+    assert.equal(result.status, "applied");
+    assert.deepEqual(h.reconciled, ["active"]);
+    assert.deepEqual(fake.cancels, []);
+    assert.ok(logs.all().some((line) => line.includes("alert=dispute-cancel-disputed-unresolved")));
+    // A transient retrieve error still retries.
+    const transient = harness(
+      fakeStripe({ [SUB]: live() }, { retrieveError: new FakeConnectionError() }),
+    );
+    await assert.rejects(
+      handleSubscriptionBillingEvent(
+        { ...event, data: { ...event.data, routing: routed("cb", null) } },
+        transient.memoized,
+        transient.deps,
+      ),
+      { type: "StripeConnectionError" },
+    );
+    assert.equal(transient.memo.has("plan dispute cancel"), false);
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("2n. a malformed row excludes its id from the cancels, even beside a well-formed row", async () => {
+  const fake = fakeStripe(
+    { [SUB]: live(), [SUB_2]: live() },
+    { extraListItems: [{ id: SUB_2, status: 7 }] },
+  );
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    await handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps);
+    assert.deepEqual(
+      fake.cancels.map((cancel) => cancel.id),
+      [SUB],
+    );
+    const alert = logs.all().find((line) => line.includes("alert=dispute-cancel-siblings-skipped"));
+    assert.ok(alert?.includes(`"unresolved":"${SUB_2}"`), alert);
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("2o. the plan's retrieve is bound to the requested id: another id is unresolved", async () => {
+  const fake = fakeStripe({ [SUB]: live() }, { retrieveAnswersAs: SUB_2 });
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    const event = signalEvent("charge.dispute.funds_withdrawn");
+    const plan = await h.deps.planDisputeCancel({
+      stripeEventId: EVENT,
+      objectId: DISPUTE,
+      stripeCustomerId: null,
+      disputedSubscriptionId: SUB,
+    });
+    assert.equal(plan.disputed, "unresolved");
+    assert.deepEqual(plan.subscriptionIds, []);
+    const result = await handleSubscriptionBillingEvent(
+      { ...event, data: { ...event.data, routing: routed("cb", null) } },
+      h.memoized,
+      h.deps,
+    );
+    // Not cancelled: the signal takes its ordinary path.
+    assert.equal(result.status, "applied");
+    assert.deepEqual(fake.cancels, []);
+    assert.ok(logs.all().some((line) => line.includes("alert=dispute-cancel-disputed-unresolved")));
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("2p. the list omits the disputed row, then its retrieve answers 403: unresolved", async () => {
+  // SUB is not on the customer's list, so the plan retrieves it directly.
+  const fake = fakeStripe(
+    { [SUB_2]: live() },
+    { retrieveError: new FakeStripeError("forbidden", 403) },
+  );
+  const h = harness(fake);
+  const plan = await h.deps.planDisputeCancel({
+    stripeEventId: EVENT,
+    objectId: DISPUTE,
+    stripeCustomerId: CUS,
+    disputedSubscriptionId: SUB,
+  });
+  assert.equal(plan.disputed, "unresolved");
+  assert.deepEqual(plan.subscriptionIds, []);
+  assert.deepEqual(plan.eggheadSiblings, [SUB_2]);
+  assert.equal(plan.siblingsUnlisted, null);
+});
+
+await test("2q. the list fails deterministically, then the retrieve decides: missing or unresolved", async () => {
+  const listGone = { listError: new FakeStripeError("resource_missing", 404) };
+  const missing = harness(fakeStripe({ [SUB_2]: live() }, listGone));
+  const logs = captureLogs();
+  try {
+    assert.deepEqual(
+      await handleSubscriptionBillingEvent(withdrawn(), missing.memoized, missing.deps),
+      { status: "skipped", reason: "dispute-subscription-missing" },
+    );
+    const forbidden = fakeStripe(
+      { [SUB]: live(), [SUB_2]: live() },
+      { ...listGone, retrieveError: new FakeStripeError("forbidden", 403) },
+    );
+    const plan = await harness(forbidden).deps.planDisputeCancel({
+      stripeEventId: EVENT,
+      objectId: DISPUTE,
+      stripeCustomerId: CUS,
+      disputedSubscriptionId: SUB,
+    });
+    assert.equal(plan.disputed, "unresolved");
+    assert.deepEqual(plan.subscriptionIds, []);
+    assert.equal(plan.siblingsUnlisted?.code, "resource_missing");
+    assert.ok(
+      logs
+        .all()
+        .some(
+          (line) =>
+            line.includes("alert=dispute-cancel-siblings-unlisted") &&
+            line.includes(`"disputed":"missing"`),
+        ),
+    );
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("2r. siblings unlisted on a foreign dispute is a receipt, not an alert", async () => {
+  const fake = fakeStripe(
+    { [SUB]: live("foreign"), [SUB_2]: live() },
+    { listError: new FakeStripeError("resource_missing", 404) },
+  );
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    await handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps);
+    assert.deepEqual(fake.cancels, []);
+    const line = logs.all().find((entry) => entry.includes("dispute-cancel-siblings-unlisted"));
+    assert.ok(line?.includes("receipt=dispute-cancel-siblings-unlisted"), line);
+    assert.ok(line?.includes(`"disputed":"foreign"`), line);
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("3. already canceled or missing: done without throwing, and the receipt says so", async () => {
+  assert.deepEqual(
+    await Promise.all(
+      ["canceled", "incomplete_expired"].map((status) =>
+        cancelDisputedSubscription(
+          fakeStripe({ [SUB]: { status, tenant: "egghead" } }).stripe,
+          SUB,
+        ),
+      ),
+    ),
+    ["already-canceled", "already-canceled"],
+  );
+  assert.equal(await cancelDisputedSubscription(fakeStripe({}).stripe, SUB), "missing");
+  // A cancel that races another cancel re-reads, and Stripe says it is canceled.
+  const raced = fakeStripe({ [SUB]: live() });
+  raced.stripe.subscriptions.cancel = async (id, params) => {
+    raced.cancels.push({ id, params });
+    const found = raced.state.get(id);
+    if (found) found.status = "canceled";
+    throw new FakeStripeError("invalid_request");
+  };
+  assert.equal(await cancelDisputedSubscription(raced.stripe, SUB), "already-canceled");
+  const vanished = fakeStripe(
+    { [SUB]: live() },
+    { cancelError: new FakeStripeError("resource_missing") },
+  );
+  assert.equal(await cancelDisputedSubscription(vanished.stripe, SUB), "missing");
+
+  const logs = captureLogs();
+  try {
+    const already = harness(fakeStripe({ [SUB]: gone() }));
+    const result = await handleSubscriptionBillingEvent(
+      withdrawn(),
+      already.memoized,
+      already.deps,
+    );
+    assert.equal(result.status, "applied");
+    const missing = harness(fakeStripe({}));
+    assert.deepEqual(
+      await handleSubscriptionBillingEvent(withdrawn(), missing.memoized, missing.deps),
+      { status: "skipped", reason: "dispute-subscription-missing" },
+    );
+    assert.deepEqual(missing.steps, ["plan dispute cancel", `cancel disputed subscription ${SUB}`]);
+    assert.deepEqual(
+      logs.json().map((line) => [line["event"], line["outcome"], line["dispute_id"]]),
+      [
+        ["subscription.dispute_already_canceled", "already-canceled", DISPUTE],
+        ["subscription.dispute_already_canceled", "missing", DISPUTE],
+      ],
+    );
+    assert.equal(logs.receipts().length, 2);
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("4. a Rails-owned customer's dispute is skipped without a cancel", async () => {
+  const fake = fakeStripe({ [SUB]: live(), [SUB_2]: live() });
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    const result = await handleSubscriptionBillingEvent(
+      signalEvent("charge.dispute.funds_withdrawn", "rails"),
+      h.memoized,
+      h.deps,
+    );
+    assert.deepEqual(result, { status: "not-owner", owner: "rails" });
+    assert.deepEqual(fake.cancels, []);
+    assert.deepEqual(h.steps, []);
+  } finally {
+    logs.restore();
+  }
+});
+
+for (const type of [
+  "charge.dispute.created",
+  "charge.dispute.updated",
+  "charge.dispute.closed",
+  "charge.dispute.funds_reinstated",
+  "charge.refunded",
+]) {
+  void test(`5. ${type} never cancels`, async () => {
+    const fake = fakeStripe({ [SUB]: live(), [SUB_2]: live() });
+    const h = harness(fake);
+    const logs = captureLogs();
+    try {
+      await handleSubscriptionBillingEvent(signalEvent(type), h.memoized, h.deps);
+      assert.deepEqual(fake.cancels, []);
+      assert.ok(!h.steps.includes("plan dispute cancel"));
+      assert.deepEqual(h.reconciled, ["active"]);
+      assert.deepEqual(logs.json(), []);
+    } finally {
+      logs.restore();
+    }
+  });
+}
+
+await test("6. a dispute on a one-off charge names no subscription, so nothing is published", async () => {
+  const { dispatchBillingSignal } = await import("../apps/web/src/subscriptions/webhook");
+  const published: unknown[] = [];
+  const logs = captureLogs();
+  try {
+    const outcome = await dispatchBillingSignal(
+      {},
+      {
+        resolve: async () => ({
+          eventId: EVENT,
+          created: 1234,
+          type: "charge.dispute.funds_withdrawn",
+          objectId: DISPUTE,
+          stripeCustomerId: CUS,
+          stripeSubscriptionId: null,
+        }),
+        route: async () => routed("cb"),
+        publish: async (event) => {
+          published.push(event);
+        },
+      },
+    );
+    assert.equal(outcome, "unmatched");
+    assert.deepEqual(published, []);
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("6b. the published signal carries the dispute id to the handler", async () => {
+  const { dispatchBillingSignal } = await import("../apps/web/src/subscriptions/webhook");
+  const published: Array<{ data: { signal: { objectId: string } } }> = [];
+  const logs = captureLogs();
+  try {
+    await dispatchBillingSignal(
+      {},
+      {
+        resolve: async () => ({
+          eventId: EVENT,
+          created: 1234,
+          type: "charge.dispute.funds_withdrawn",
+          objectId: DISPUTE,
+          stripeCustomerId: CUS,
+          stripeSubscriptionId: SUB,
+        }),
+        route: async () => routed("cb"),
+        publish: async (event) => {
+          published.push(event);
+        },
+      },
+    );
+    assert.equal(published[0]?.data.signal.objectId, DISPUTE);
+  } finally {
+    logs.restore();
+  }
+});
+
+const outage = () => new FakeStripeError("api_connection_error");
+for (const [where, options] of [
+  ["cancel", { cancelError: outage() }],
+  ["status read", { retrieveError: outage() }],
+] as const) {
+  void test(`7. any other Stripe error on the ${where} throws so the step retries`, async () => {
+    const h = harness(fakeStripe({ [SUB]: live() }, options));
+    const logs = captureLogs();
+    try {
+      await assert.rejects(handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps), {
+        code: "api_connection_error",
+      });
+      assert.equal(
+        h.memo.has(`cancel disputed subscription ${SUB}`),
+        false,
+        "the failed step is not stored",
+      );
+      assert.deepEqual(logs.json(), []);
+      assert.deepEqual(h.reconciled, []);
+    } finally {
+      logs.restore();
+    }
+  });
+}
+
+await test("8. writes not allowed: skipped, no cancel", async () => {
+  const fake = fakeStripe({ [SUB]: live(), [SUB_2]: live() });
+  const logs = captureLogs();
+  try {
+    const blocked = harness(fake, () => false);
+    assert.deepEqual(
+      await handleSubscriptionBillingEvent(withdrawn(), blocked.memoized, blocked.deps),
+      { status: "skipped", reason: "writes-blocked" },
+    );
+    // The gate is read again inside every step, so a block landing after the
+    // first check, or after the plan, still stops each cancel.
+    const lateBlock = (open: number) => {
+      let reads = 0;
+      const late = harness(fake, () => ++reads <= open);
+      return handleSubscriptionBillingEvent(withdrawn(), late.memoized, late.deps);
+    };
+    assert.deepEqual(await lateBlock(1), { status: "skipped", reason: "writes-blocked" });
+    assert.deepEqual(await lateBlock(2), { status: "skipped", reason: "writes-blocked" });
+    // Each blocked cancel step logs its own skip, naming its subscription.
+    const stepSkips = logs
+      .all()
+      .filter(
+        (line) => line.includes("skipped reason=writes-blocked") && line.includes("disputeId"),
+      )
+      .map((line): unknown => JSON.parse(line.slice(line.indexOf("{"))))
+      .map((detail) => Reflect.get(Object(detail), "stripeSubscriptionId"));
+    assert.equal(stepSkips.length, 2);
+    assert.deepEqual(new Set(stepSkips), new Set([SUB, SUB_2]));
+    assert.deepEqual(fake.cancels, []);
+    assert.deepEqual(logs.json(), []);
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("9. no email: neither the cancel nor the resulting deletion sends mail", async () => {
+  const fake = fakeStripe({ [SUB]: live() });
+  const h = harness(fake);
+  const fetches = mock.method(globalThis, "fetch", async () => {
+    throw new Error("No network call expected");
+  });
+  const logs = captureLogs();
+  try {
+    await handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps);
+    // Stripe's `customer.subscription.deleted` for the cancel, routed at receipt.
+    const deleted = harness(fake);
+    const result = await handleSubscriptionBillingEvent(
+      {
+        name: SUBSCRIPTION_DELETED_EVENT,
+        data: {
+          stripeEvent: {
+            id: "evt_synthetic_deleted",
+            created: 1300,
+            data: { object: { id: SUB } },
+          },
+          routing: routed("cb"),
+        },
+      },
+      deleted.memoized,
+      deleted.deps,
+    );
+    assert.equal(result.status, "applied");
+    assert.deepEqual(deleted.reconciled, ["canceled"]);
+    assert.equal(fetches.mock.callCount(), 0);
+  } finally {
+    logs.restore();
+    fetches.mock.restore();
+  }
+  // No mail transport is reachable from the cancel or the billing handler.
+  for (const file of [
+    "apps/web/src/subscriptions/dispute-cancel.ts",
+    "apps/web/src/inngest/subscription-billing.ts",
+  ]) {
+    const source = readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+    assert.doesNotMatch(
+      source,
+      /email-delivery|renewal\/delivery|postmark|sendEmail|email-templates/i,
+      file,
+    );
+  }
+});

@@ -1617,6 +1617,12 @@ await test("each required event enters its real handler and real MySQL native pr
             loadSnapshot: async () => snapshot,
             reconcile: reconcileAs,
             ownsCustomerNow: async () => false,
+            cancelDisputedSubscription: async () => {
+              throw new Error("No dispute cancel expected");
+            },
+            planDisputeCancel: async () => {
+              throw new Error("No dispute cancel expected");
+            },
           },
         );
         assert.equal(outcome.status, "applied", type);
@@ -1635,6 +1641,87 @@ await test("each required event enters its real handler and real MySQL native pr
       assert.equal((await reconcileAs(snapshot)).status, "unchanged");
     }),
   );
+});
+
+await test("funds_withdrawn: the dispute cancel's terminal reconcile closes access in real MySQL", async () => {
+  const { handleSubscriptionBillingEvent } =
+    await import("../apps/web/src/inngest/subscription-billing");
+  const { BILLING_SIGNAL_EVENT } = await import("../apps/web/src/subscriptions/webhook-contract");
+  const buyerId = `dispute-${RUN}`;
+  const seeded = await seed({ seats: 1, assigned: [], insertSubscription: false });
+  const granted = billing(seeded, {
+    event: { id: `evt-dispute-grant-${RUN}`, createdAt: 100, kind: "checkout" },
+  });
+  seeded.subscriptionId = (await persist(seeded, granted, buyerId)).id;
+  assert.equal((await reconcileAs(granted)).status, "applied");
+  assert.deepEqual(await activeGrantUsers(seeded), [buyerId], "an existing grant");
+
+  // A fake Stripe: the cancel flips the status the snapshot load then reads.
+  let stripeStatus: SubscriptionSnapshot["status"] = "active";
+  const cancels: string[] = [];
+  const eventId = `evt-dispute-${RUN}`;
+  const outcome = await handleSubscriptionBillingEvent(
+    {
+      name: BILLING_SIGNAL_EVENT,
+      data: {
+        stripeEvent: {
+          id: eventId,
+          created: 200,
+          data: {
+            object: {
+              id: seeded.stripeSubscriptionId,
+              customer: customerFor(seeded.stripeSubscriptionId),
+            },
+          },
+        },
+        routing: {
+          stamp: {
+            eventId,
+            owner: "cb",
+            basis: "customer_timeline",
+            markerGeneration: 1,
+            decidedAt: 1,
+          },
+          eventCreated: 200,
+          stripeCustomerId: customerFor(seeded.stripeSubscriptionId),
+        },
+        signal: { type: "charge.dispute.funds_withdrawn", objectId: `dp_${RUN}` },
+      },
+    },
+    run,
+    {
+      writesAllowed: () => true,
+      routeEvent: async () => {
+        throw new Error("routed at receipt");
+      },
+      loadSnapshot: async (_id, event) =>
+        billing(seeded, {
+          status: stripeStatus,
+          event: { id: event.id, createdAt: 200, kind: "subscription_update" },
+        }),
+      reconcile: reconcileAs,
+      ownsCustomerNow: async () => true,
+      planDisputeCancel: async (input) => ({
+        disputeId: input.objectId ?? "unresolved",
+        disputed: "egghead",
+        subscriptionIds: [input.disputedSubscriptionId],
+        eggheadSiblings: [],
+        foreign: [],
+        unresolved: [],
+        unresolvedUnnamed: 0,
+        customerConsidered: true,
+        siblingsUnlisted: null,
+      }),
+      cancelDisputedSubscription: async (id) => {
+        cancels.push(id);
+        stripeStatus = "canceled";
+        return "cancelled";
+      },
+    },
+  );
+  assert.equal(outcome.status, "applied");
+  assert.deepEqual(cancels, [seeded.stripeSubscriptionId]);
+  assert.deepEqual(await activeGrantUsers(seeded), [], "access closed in the real store");
 });
 
 function deferredCheckoutStep() {

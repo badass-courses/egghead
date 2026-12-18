@@ -2,9 +2,17 @@ import { membershipTopic } from "../subscriptions/membership-events";
 import { z } from "zod";
 
 import {
+  cancelDisputedStripeSubscription,
+  planStripeDisputeCancel,
   retrieveStripeEventCreatedAt,
   getMembershipStripeProvider,
 } from "../coursebuilder/stripe-provider";
+import {
+  DISPUTE_CANCEL_OUTCOMES,
+  reportDisputeCancel,
+  type DisputeCancelPlan,
+  type DisputeCancelOutcome,
+} from "../subscriptions/dispute-cancel";
 import {
   reportSubscriptionAlert,
   reportSubscriptionSkip,
@@ -81,6 +89,15 @@ export type SubscriptionBillingDeps = {
   ) => Promise<ReconcileResult>;
   /** Whether CB owns the customer now, by its live timeline (not by the event's time). */
   ownsCustomerNow: LiveCustomerOwnership;
+  /** Cancel a disputed subscription at once, idempotently (subscriptions/dispute-cancel.ts). */
+  cancelDisputedSubscription: (stripeSubscriptionId: string) => Promise<DisputeCancelOutcome>;
+  /** The dispute's id and every live egghead subscription on the customer to cancel. */
+  planDisputeCancel: (input: {
+    stripeEventId: string;
+    objectId: string | undefined;
+    stripeCustomerId: string | null;
+    disputedSubscriptionId: string;
+  }) => Promise<{ disputeId: string } & DisputeCancelPlan>;
 };
 
 const subscriptionCustomerSchema = z.object({
@@ -124,7 +141,161 @@ export const defaultSubscriptionBillingDeps: SubscriptionBillingDeps = {
     return getSubscriptionStore().reconcile(snapshot, ownership);
   },
   ownsCustomerNow: courseBuilderOwnsCustomerNow,
+  cancelDisputedSubscription: (stripeSubscriptionId) => {
+    const provider = getMembershipStripeProvider();
+    if (!provider) throw new Error("Stripe is not configured");
+    return cancelDisputedStripeSubscription(provider, stripeSubscriptionId);
+  },
+  planDisputeCancel: (input) => {
+    const provider = getMembershipStripeProvider();
+    if (!provider) throw new Error("Stripe is not configured");
+    return planStripeDisputeCancel(provider, input);
+  },
 };
+
+/**
+ * The signal whose funds leave us. CB cancels, matching hard_cancel! (all live
+ * subscriptions on the customer).
+ */
+export const DISPUTE_CANCEL_SIGNAL = "charge.dispute.funds_withdrawn";
+
+const blockedSchema = z.object({
+  status: z.literal("skipped"),
+  reason: z.literal("writes-blocked"),
+});
+const disputeCancelStepSchema = z.union([
+  z.object({ status: z.enum(DISPUTE_CANCEL_OUTCOMES) }),
+  blockedSchema,
+]);
+const disputePlanStepSchema = z.union([
+  z.object({
+    status: z.literal("planned"),
+    disputeId: z.string().min(1),
+    disputed: z.enum(["egghead", "foreign", "unresolved", "missing"]),
+    subscriptionIds: z.array(z.string().min(1)),
+  }),
+  blockedSchema,
+]);
+
+/**
+ * Cancel every live egghead subscription on the routed customer, matching
+ * hard_cancel! (all live subscriptions on the customer). The plan (the dispute's
+ * id and each subscription's tenant verdict) is one memoized step; each cancel is
+ * its own memoized step keyed by subscription id, so a retry or replay never
+ * cancels twice. Receipts are logged inside steps, once. The write gate is read
+ * again inside every step, on every attempt. Returns the disputed subscription's
+ * outcome, or `not-cancelled` when its tenant check kept it out of the plan.
+ */
+async function disputeCancelSteps(
+  run: StepRun,
+  deps: SubscriptionBillingDeps,
+  input: {
+    stripeEventId: string;
+    objectId: string | undefined;
+    disputedSubscriptionId: string;
+    stripeCustomerId: string | null;
+  },
+) {
+  const detail = {
+    stripeEventId: input.stripeEventId,
+    stripeSubscriptionId: input.disputedSubscriptionId,
+  };
+  const plan = disputePlanStepSchema.parse(
+    await run("plan dispute cancel", async () => {
+      const blocked = skipBlockedWrites(deps.writesAllowed, detail);
+      if (blocked) return blocked;
+      const planned = await deps.planDisputeCancel(input);
+      const planDetail = { ...detail, disputeId: planned.disputeId };
+      if (!planned.customerConsidered)
+        reportSubscriptionReceipt("dispute-cancel-no-customer", {
+          ...planDetail,
+          considered: "disputed subscription only",
+        });
+      // Siblings couldn't be listed (say, a deleted customer's 404): only the
+      // disputed subscription was considered, so a person checks the rest. A
+      // foreign dispute cancels nothing on egghead anyway, so that is a receipt.
+      if (planned.siblingsUnlisted)
+        (planned.disputed === "foreign" ? reportSubscriptionReceipt : reportSubscriptionAlert)(
+          "dispute-cancel-siblings-unlisted",
+          {
+            ...planDetail,
+            disputed: planned.disputed,
+            errorName: planned.siblingsUnlisted.name,
+            errorType: planned.siblingsUnlisted.type,
+            errorCode: planned.siblingsUnlisted.code,
+          },
+        );
+      // Siblings are cancelled only when the disputed subscription is egghead's:
+      // a dispute on another site's charge never costs egghead access.
+      const eggheadSiblingsLeft = planned.eggheadSiblings.join(",");
+      if (planned.disputed === "foreign")
+        reportSubscriptionReceipt("dispute-cancel-foreign-disputed", {
+          ...planDetail,
+          eggheadSiblingsLeft,
+        });
+      // A human decides whether these live egghead subscriptions should go.
+      if (planned.disputed === "unresolved")
+        reportSubscriptionAlert("dispute-cancel-disputed-unresolved", {
+          ...planDetail,
+          eggheadSiblingsLeft,
+        });
+      const skippedSiblings = {
+        ...planDetail,
+        foreign: planned.foreign.join(","),
+        unresolved: planned.unresolved.join(","),
+        unresolvedUnnamed: planned.unresolvedUnnamed,
+      };
+      // An unresolved sibling may be a live egghead subscription that survives the dispute.
+      if (planned.unresolved.length > 0 || planned.unresolvedUnnamed > 0)
+        reportSubscriptionAlert("dispute-cancel-siblings-skipped", skippedSiblings);
+      else if (planned.foreign.length > 0)
+        reportSubscriptionReceipt("dispute-cancel-siblings-skipped", skippedSiblings);
+      return {
+        status: "planned" as const,
+        disputeId: planned.disputeId,
+        disputed: planned.disputed,
+        subscriptionIds: planned.subscriptionIds,
+      };
+    }),
+  );
+  if (plan.status === "skipped") return plan;
+  const outcomes = await Promise.all(
+    plan.subscriptionIds.map(async (stripeSubscriptionId) => ({
+      stripeSubscriptionId,
+      ...disputeCancelStepSchema.parse(
+        await run(`cancel disputed subscription ${stripeSubscriptionId}`, async () => {
+          // Each blocked step logs its own skip, so the record survives even if a
+          // sibling step later exhausts its retries.
+          const blocked = skipBlockedWrites(deps.writesAllowed, {
+            stripeEventId: input.stripeEventId,
+            disputeId: plan.disputeId,
+            stripeSubscriptionId,
+          });
+          if (blocked) return blocked;
+          const outcome = await deps.cancelDisputedSubscription(stripeSubscriptionId);
+          reportDisputeCancel({
+            stripeEventId: input.stripeEventId,
+            disputeId: plan.disputeId,
+            stripeSubscriptionId,
+            stripeCustomerId: input.stripeCustomerId,
+            outcome,
+          });
+          return { status: outcome };
+        }),
+      ),
+    })),
+  );
+  // A block that lands between the plan and the cancels stops the whole run.
+  if (outcomes.some((outcome) => outcome.status === "skipped"))
+    return { status: "skipped", reason: "writes-blocked" } as const;
+  if (plan.disputed === "foreign" || plan.disputed === "unresolved")
+    return { status: "not-cancelled" } as const;
+  const disputed = outcomes.find(
+    (outcome) => outcome.stripeSubscriptionId === input.disputedSubscriptionId,
+  );
+  if (!disputed || disputed.status === "skipped") throw new Error("Disputed cancel step missing");
+  return { status: disputed.status };
+}
 
 const dataCodeSchema = z.enum(SUBSCRIPTION_DATA_ERROR_CODES);
 const failedSchema = z.object({ ok: z.literal(false), code: dataCodeSchema });
@@ -345,7 +516,8 @@ export type SubscriptionBillingEvent = {
       data: { object: { id: string; customer?: unknown } };
     };
     routing?: unknown;
-    signal?: { type: string };
+    /** `objectId` is the invoice, charge or dispute the signal is about. */
+    signal?: { type: string; objectId?: string };
   };
 };
 
@@ -394,6 +566,20 @@ export async function handleSubscriptionBillingEvent(
       );
   const notOwned = skipNotOwned(routing, detail);
   if (notOwned) return notOwned;
+  // Before the snapshot, so the reconcile below reads the terminal status and
+  // retires access. Dispatch only publishes a signal that names a subscription.
+  if (signal && event.data.signal?.type === DISPUTE_CANCEL_SIGNAL) {
+    const cancelled = await disputeCancelSteps(run, deps, {
+      stripeEventId: stripeEvent.id,
+      objectId: event.data.signal.objectId,
+      disputedSubscriptionId: stripeSubscriptionId,
+      stripeCustomerId: routing.stripeCustomerId,
+    });
+    if (cancelled.status === "skipped") return cancelled;
+    // Stripe no longer has it, so there is nothing to load; the receipt says so.
+    if (cancelled.status === "missing")
+      return { status: "skipped", reason: "dispute-subscription-missing" } as const;
+  }
   // The routed creation time is the event's own, so no second Stripe read.
   const snapshotEvent = {
     id: stripeEvent.id,
