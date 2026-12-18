@@ -49,8 +49,11 @@ output = File.expand_path(output)
 Dir.chdir(source)
 
 # amount and created_at are the newest Transaction's (Stripe balance transaction) values;
-# count is how many transactions the account has, which picks the subject.
-def render_receipt(cents:, paid_at:, count:, interval:)
+# count is how many transactions the account has, which picks the subject. interval and
+# interval_count are the Stripe plan's. Rails stores only plan.interval in the column the
+# mailer reads (Stripe::AccountSubscriptionUpdater and EggheadNextAccountCreator:
+# `interval: stripe_subscription.plan&.interval`); interval_count never reaches the mail.
+def render_receipt(cents:, paid_at:, count:, interval:, interval_count: 1)
   transaction = Struct.new(:amount, :created_at).new(cents, Time.zone.at(paid_at))
   transactions = Struct.new(:last, :count).new(transaction, count)
   owner = Struct.new(:email).new("owner@example.invalid")
@@ -59,7 +62,7 @@ def render_receipt(cents:, paid_at:, count:, interval:)
   message = StripeMailer.stripe_customer_receipt("synthetic").message
   # The app's delivery interceptor; run it explicitly without delivering anything.
   Premailer::Rails::Hook.perform(message)
-  { cents: cents, paid_at: paid_at, count: count, interval: interval,
+  { cents: cents, paid_at: paid_at, count: count, interval: interval, interval_count: interval_count,
     subject: message.subject, from: message[:from].to_s, to: message[:to].to_s,
     tag: message["X-PM-Tag"].to_s, classification: message["X-egghead-classification"].to_s,
     parts: message.parts.map(&:mime_type),
@@ -106,6 +109,8 @@ cases = [
   { cents: 123_456, paid_at: 1_767_247_199, count: 3, interval: "year" },
   { cents: 5, paid_at: 1_788_274_800, count: 2, interval: "month" },
   { cents: 100_000_000, paid_at: 1_793_511_000, count: 2, interval: "year" },
+  # Quarterly Pro: a month plan with interval_count 3.
+  { cents: 12_000, paid_at: 1_796_493_600, count: 2, interval: "month", interval_count: 3 },
 ]
 fixture = {
   premailer_config: Premailer::Rails.config.slice(:preserve_styles, :remove_ids, :generate_text_part),

@@ -25,9 +25,9 @@
   },
   {
     "module": "apps/web/src/subscriptions/receipt/delivery.ts",
-    "exports": ["sendStripeReceipt"],
+    "exports": ["prepareStripeReceipt"],
     "callers": {
-      "apps/web/src/subscriptions/receipt/runtime.ts": "The receipt job's provider adapter invokes the fixed Rails receipt transport only after ownership, invoice checks and the per-invoice journal claim. No other mail path acquires this exception."
+      "apps/web/src/subscriptions/receipt/runtime.ts": "The receipt job's provider adapter prepares the fixed Rails receipt transport after ownership and invoice checks, and delivers it only after the per-invoice journal claim. No other mail path acquires this exception."
     },
     "usage": "direct-call"
   },

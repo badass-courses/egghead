@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import type { RenewalSql } from "../renewal/journal";
-import { receiptSendingEnabled, sendStripeReceipt } from "./delivery";
+import { prepareStripeReceipt, receiptSendingEnabled } from "./delivery";
 
 const recipient = {
   userId: "owner",
@@ -23,8 +23,8 @@ afterEach(() => {
 function postmark(status: number, body: unknown) {
   return vi.fn<typeof fetch>(async () => new Response(JSON.stringify(body), { status }));
 }
-const send = (fetchEmail: typeof fetch, db: RenewalSql = noTombstones) =>
-  sendStripeReceipt({
+const prepare = (fetchEmail: typeof fetch, db: RenewalSql = noTombstones) =>
+  prepareStripeReceipt({
     recipient,
     facts,
     subscriptionCreated: 1_700_000_000,
@@ -34,6 +34,10 @@ const send = (fetchEmail: typeof fetch, db: RenewalSql = noTombstones) =>
     now: () => 1_800_000_000_000,
     fetchEmail,
   });
+async function send(fetchEmail: typeof fetch, db: RenewalSql = noTombstones) {
+  const prepared = await prepare(fetchEmail, db);
+  return prepared.status === "ready" ? { status: await prepared.deliver() } : prepared;
+}
 
 describe("receipt transport", () => {
   it("is off unless its flag, SEND_EMAILS and a writable runtime all say so", () => {
@@ -89,12 +93,64 @@ describe("receipt transport", () => {
     expect(fetchEmail).not.toHaveBeenCalled();
   });
   it.each([
-    [401, {}, { status: "provider-error" }],
+    [401, {}, { status: "refused" }],
+    [403, {}, { status: "refused" }],
+    [429, { ErrorCode: 429 }, { status: "refused" }],
     [422, { ErrorCode: 300 }, { status: "rejected" }],
   ])("Postmark %i is a known no-send outcome", async (status, payload, expected) => {
     enable();
     expect(await send(postmark(status, payload))).toEqual(expected);
   });
+  it("prepare looks up suppression and renders but never calls the provider", async () => {
+    enable();
+    const fetchEmail = postmark(200, { ErrorCode: 0, MessageID: "m" });
+    const prepared = await prepare(fetchEmail);
+    expect(prepared.status).toBe("ready");
+    expect(fetchEmail).not.toHaveBeenCalled();
+  });
+  it("a suppression lookup error or a missing key throws from prepare, before any claim", async () => {
+    enable();
+    const fetchEmail = postmark(200, { ErrorCode: 0, MessageID: "m" });
+    const broken: RenewalSql = {
+      execute: async () => {
+        throw new Error("lookup unavailable");
+      },
+    };
+    await expect(prepare(fetchEmail, broken)).rejects.toThrow(
+      "Receipt suppression lookup unavailable",
+    );
+    await expect(
+      prepareStripeReceipt({
+        recipient,
+        facts,
+        subscriptionCreated: 1_700_000_000,
+        db: noTombstones,
+        apiKey: undefined,
+        enabled: true,
+        now: () => 1_800_000_000_000,
+        fetchEmail,
+      }),
+    ).rejects.toThrow("Receipt Postmark key missing");
+    await expect(prepare(fetchEmail, noTombstones).then(() => undefined)).resolves.toBe(undefined);
+    expect(fetchEmail).not.toHaveBeenCalled();
+  });
+  it.each([
+    ["a 500", postmark(500, { ErrorCode: 0, MessageID: "m" })],
+    [
+      "a network failure",
+      vi.fn<typeof fetch>(async () => {
+        throw new TypeError("fetch failed");
+      }),
+    ],
+  ])(
+    "%s after the request throws from deliver, which the handler records as ambiguous",
+    async (_case, fetchEmail) => {
+      enable();
+      const prepared = await prepare(fetchEmail);
+      if (prepared.status !== "ready") throw new Error("expected a prepared receipt");
+      await expect(prepared.deliver()).rejects.toThrow();
+    },
+  );
   it("an unproved acceptance throws, which the handler records as ambiguous", async () => {
     enable();
     await expect(send(postmark(200, { ErrorCode: 0 }))).rejects.toThrow(

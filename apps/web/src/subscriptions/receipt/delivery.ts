@@ -17,9 +17,17 @@ export function receiptSendingEnabled(env: Record<string, string | undefined> = 
 const accepted = z.object({ ErrorCode: z.literal(0), MessageID: z.string().min(1) });
 const rejected = z.object({ ErrorCode: z.number().int().positive() });
 
+export type ReceiptDelivery = "sent" | "rejected" | "refused";
+/** Everything that can fail without mail leaving runs in prepare, before the journal
+ * claim, so its errors retry. deliver is the only call that can leave a receipt
+ * ambiguous: it throws when acceptance is unproved after the request may have landed. */
+export type ReceiptPrepared =
+  | { status: "disabled" | "erased" }
+  | { status: "ready"; deliver(): Promise<ReceiptDelivery> };
+
 /** Separate permission boundary, like the renewal transport: generic sendEmail never
  * acquires it. Rails' tag and classification header go to Postmark unchanged. */
-export async function sendStripeReceipt(input: {
+export async function prepareStripeReceipt(input: {
   recipient: RenewalRecipient;
   facts: ReceiptFacts;
   subscriptionCreated: number;
@@ -28,45 +36,71 @@ export async function sendStripeReceipt(input: {
   enabled: boolean;
   now?: () => number;
   fetchEmail?: typeof fetch;
-}) {
+}): Promise<ReceiptPrepared> {
   // Guard before rendering, a database lookup or the network.
-  if (!input.enabled || !receiptSendingEnabled()) return { status: "disabled" } as const;
+  if (!input.enabled || !receiptSendingEnabled()) return { status: "disabled" };
   // An erased person gets no mail; a lifted erasure covers only later subscriptions.
+  // The renewal check fails closed on a lookup error. Here that would record a permanent
+  // 'erased' and drop the receipt, so a failed query throws before the claim and retries.
+  let lookupFailed = false;
+  const db: RenewalSql = {
+    async execute(sql, values) {
+      try {
+        return await input.db.execute(sql, values);
+      } catch (error) {
+        lookupFailed = true;
+        throw error;
+      }
+    },
+  };
   const suppressed = renewalSuppression({
-    db: input.db,
+    db,
     key: process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
     subscriptionCreated: input.subscriptionCreated,
     now: input.now ?? Date.now,
   });
-  if (await suppressed(input.recipient.email)) return { status: "erased" } as const;
-  if (!input.apiKey) throw new FixedMessageError("Receipt Postmark key missing");
+  const erased = await suppressed(input.recipient.email);
+  if (lookupFailed) throw new FixedMessageError("Receipt suppression lookup unavailable");
+  if (erased) return { status: "erased" };
+  const apiKey = input.apiKey;
+  if (!apiKey) throw new FixedMessageError("Receipt Postmark key missing");
   const email = receiptEmail(input.recipient.email, input.facts);
-  const response = await (input.fetchEmail ?? fetch)("https://api.postmarkapp.com/email", {
-    method: "POST",
-    redirect: "error",
-    signal: AbortSignal.timeout(15_000),
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-      "X-Postmark-Server-Token": input.apiKey,
-    },
-    body: JSON.stringify({
-      From: email.from,
-      To: email.to,
-      Subject: email.subject,
-      TextBody: email.text,
-      HtmlBody: email.html,
-      MessageStream: "outbound",
-      Tag: "StripeMailer.stripe_customer_receipt",
-      Headers: [{ Name: "X-egghead-classification", Value: "transactional" }],
-    }),
+  const body = JSON.stringify({
+    From: email.from,
+    To: email.to,
+    Subject: email.subject,
+    TextBody: email.text,
+    HtmlBody: email.html,
+    MessageStream: "outbound",
+    Tag: "StripeMailer.stripe_customer_receipt",
+    Headers: [{ Name: "X-egghead-classification", Value: "transactional" }],
   });
-  // Authentication, authorization and throttling failures are ours, not the recipient's.
-  if ([401, 403, 429].includes(response.status)) return { status: "provider-error" } as const;
-  const payload: unknown = await response.json();
-  if ([400, 404, 413, 415, 422].includes(response.status) && rejected.safeParse(payload).success)
-    return { status: "rejected" } as const;
-  if (!response.ok || !accepted.safeParse(payload).success)
-    throw new FixedMessageError("Receipt provider acceptance unproved");
-  return { status: "sent" } as const;
+  const fetchEmail = input.fetchEmail ?? fetch;
+  return {
+    status: "ready",
+    async deliver() {
+      const response = await fetchEmail("https://api.postmarkapp.com/email", {
+        method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(15_000),
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          "X-Postmark-Server-Token": apiKey,
+        },
+        body,
+      });
+      // Authentication, authorization and throttling: Postmark accepted nothing.
+      if ([401, 403, 429].includes(response.status)) return "refused";
+      const payload: unknown = await response.json();
+      if (
+        [400, 404, 413, 415, 422].includes(response.status) &&
+        rejected.safeParse(payload).success
+      )
+        return "rejected";
+      if (!response.ok || !accepted.safeParse(payload).success)
+        throw new FixedMessageError("Receipt provider acceptance unproved");
+      return "sent";
+    },
+  };
 }

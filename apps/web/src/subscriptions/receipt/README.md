@@ -33,6 +33,10 @@ Five synthetic receipts are compared byte for byte, HTML and text, including Pre
 - Amount and date are the invoice's `amount_paid` and `status_transitions.paid_at`
   (Rails: the balance transaction's amount and time). USD only; anything else alerts.
 
+Same as Rails: the renewal subject names the Stripe price's `interval` only. Rails stored
+`plan.interval` and never read `interval_count`, so quarterly Pro (a month price with
+`interval_count` 3) says "A new month to learn with egghead.io". The fixture renders it.
+
 ## Flow
 
 The webhook publishes `invoice.payment_succeeded` as a billing signal only when CB owns
@@ -45,12 +49,30 @@ the event. `egghead-subscription-payment-receipt` then:
 3. resolves the owner with the renewal recipient rules (never the Stripe billing email).
    A first invoice waits up to six five-minute sleeps for checkout to write the owner;
    a renewal never waits. No owner alerts `receipt-owner-missing`;
-4. in one step: re-reads the owner, claims the invoice in `SubscriptionReceiptClaim`,
-   mails once and records the outcome. A send that throws is `ambiguous` and is never
-   retried. Any existing row means the invoice is never mailed again.
+4. in one step: re-reads the owner, checks erasure suppression and renders the mail,
+   then claims the invoice in `SubscriptionReceiptClaim`, calls Postmark once and records
+   the outcome. Only the Postmark call sits between the claim and the record:
+   - a suppression lookup, render or configuration error throws before the claim, and
+     the step retries;
+   - Postmark 401, 403 or 429 accepted nothing: the claim is `released` and the step
+     throws, so Inngest retries and takes the claim back (per-invoice concurrency 1).
+     When the retries run out, `onFailure` alerts and the row stays `released`;
+   - a 5xx, a network error or an unreadable reply may have been accepted: `ambiguous`,
+     never resent;
+   - any other row (`sent`, `erased`, `disabled`, `rejected`, `ambiguous`, or `claimed`
+     after a crash) means this invoice is never mailed again.
 
 Logs: `receipt=subscription.receipt_sent` with the event, invoice, subscription and
-customer ids; failures are `alert=receipt-*`.
+customer ids. A run that finds the row already `sent` (it mailed but lost its step
+result) logs the same line with `"replay":"journal"`. Failures are `alert=receipt-*`.
+
+Known gaps, both deliberate:
+
+- Switching the flag off while a run is between its first check and the send records a
+  permanent `disabled` row for that invoice; switching back on does not mail it.
+- While membership writes are blocked, a paid invoice logs a warning,
+  `skipped reason=writes-blocked` (not an alert), and gets no receipt; nothing replays
+  it when writes resume.
 
 ## Switching it on
 

@@ -1,12 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { JournalState } from "../renewal/journal";
 import type { RenewalRecipient } from "../renewal/recipient";
+import type { ReceiptDelivery } from "./delivery";
+import { receiptEmail } from "./email";
+import rails from "./fixtures/rails-rendered.json";
+import type { ReceiptJournalState } from "./journal";
 import {
   handleReceiptEvent,
   RECEIPT_RECIPIENT_WAITS,
   type ReceiptDeps,
   type ReceiptEvent,
-  type ReceiptSend,
+  type ReceiptPrepare,
 } from "./handler";
 
 const owner: RenewalRecipient = {
@@ -15,7 +18,7 @@ const owner: RenewalRecipient = {
   email: "owner@example.invalid",
   firstName: "Owner",
 };
-const catalogue = { prices: ["price_pro_annual"], products: [] };
+const catalogue = { prices: ["price_pro_annual", "price_pro_quarterly"], products: [] };
 const PAID_AT = 1_796_493_600;
 
 function invoice(overrides: Record<string, unknown> = {}) {
@@ -81,8 +84,14 @@ function memo() {
 function world(
   input: { invoice?: unknown; subscription?: unknown; recipient?: RenewalRecipient | null } = {},
 ) {
-  const states = new Map<string, JournalState>();
-  const send = vi.fn<ReceiptSend>(async () => ({ status: "sent" as const }));
+  const states = new Map<string, ReceiptJournalState>();
+  // send is the provider call: the only work between the claim and the record.
+  const send = vi.fn<() => Promise<ReceiptDelivery>>(async () => "sent");
+  const prepare = vi.fn<ReceiptPrepare>(async () => ({ status: "ready", deliver: send }));
+  const release = vi.fn(async (id: string) => {
+    if (states.get(id) !== "claimed") throw new Error("not claimed");
+    states.set(id, "released");
+  });
   const sleep = vi.fn(async () => undefined);
   let recipient = input.recipient === undefined ? owner : input.recipient;
   const deps: ReceiptDeps = {
@@ -94,16 +103,18 @@ function world(
       journal: {
         state: async (id) => states.get(id) ?? null,
         claim: async (id) => {
-          if (states.has(id)) return false;
+          const state = states.get(id);
+          if (state !== undefined && state !== "released") return false;
           states.set(id, "claimed");
           return true;
         },
+        release,
         complete: async (id, state) => {
           states.set(id, state);
         },
       },
       recipient: async () => recipient,
-      send,
+      prepare,
       close: async () => undefined,
     }),
     sleep,
@@ -113,6 +124,8 @@ function world(
     deps,
     states,
     send,
+    prepare,
+    release,
     sleep,
     setRecipient: (value: RenewalRecipient | null) => {
       recipient = value;
@@ -135,11 +148,11 @@ function captureLogs() {
 describe("CB payment receipt", () => {
   it("mails the owner once with Rails' first-invoice facts and logs receipt_sent", async () => {
     captureLogs();
-    const { deps, send, states } = world();
+    const { deps, send, prepare, states } = world();
     const result = await handleReceiptEvent(event(), memo().run, deps);
     expect(result).toEqual({ status: "sent" });
     expect(send).toHaveBeenCalledTimes(1);
-    expect(send.mock.calls[0]).toEqual([
+    expect(prepare.mock.calls[0]).toEqual([
       owner,
       { amountPaid: 25_000, paidAt: PAID_AT, first: true, interval: "year" },
       1_790_000_000,
@@ -155,9 +168,9 @@ describe("CB payment receipt", () => {
     ["subscription_update", false],
     ["subscription_create", true],
   ])("billing_reason %s is first=%s", async (reason, first) => {
-    const { deps, send } = world({ invoice: invoice({ billing_reason: reason }) });
+    const { deps, prepare } = world({ invoice: invoice({ billing_reason: reason }) });
     await handleReceiptEvent(event(), memo().run, deps);
-    expect(send.mock.calls[0]?.[1].first).toBe(first);
+    expect(prepare.mock.calls[0]?.[1].first).toBe(first);
   });
   it("never mails twice: a replay of the same run, a redelivery, and a claimed-but-crashed send", async () => {
     const { deps, send, states } = world();
@@ -165,8 +178,10 @@ describe("CB payment receipt", () => {
     await handleReceiptEvent(event(), steps.run, deps);
     // Replay: memoized steps answer, nothing runs again.
     await handleReceiptEvent(event(), steps.run, deps);
-    // Redelivery: a fresh run finds the journal row.
-    expect(await handleReceiptEvent(event(), memo().run, deps)).toEqual({ status: "duplicate" });
+    // Redelivery: a fresh run finds the sent row and reports the receipt again, unmailed.
+    expect(await handleReceiptEvent(event(), memo().run, deps)).toEqual({
+      status: "sent-replay",
+    });
     expect(send).toHaveBeenCalledTimes(1);
     // A crash after the claim leaves `claimed`: never mailed again.
     states.set("in_synthetic", "claimed");
@@ -276,5 +291,92 @@ describe("CB payment receipt", () => {
       deps,
     );
     expect(JSON.stringify(results)).not.toContain("owner@example.invalid");
+  });
+  it("a replay that finds the receipt sent logs receipt_sent as a replay, not a duplicate", async () => {
+    captureLogs();
+    const { deps, send, states } = world();
+    states.set("in_synthetic", "sent");
+    expect(await handleReceiptEvent(event(), memo().run, deps)).toEqual({
+      status: "sent-replay",
+    });
+    expect(send).not.toHaveBeenCalled();
+    const sent = logs.find((line) => line.includes("receipt=subscription.receipt_sent"));
+    expect(sent).toContain('"replay":"journal"');
+    expect(sent).toContain('"stripeInvoiceId":"in_synthetic"');
+    expect(logs.some((line) => line.includes("receipt-duplicate"))).toBe(false);
+  });
+  it.each([
+    ["the suppression lookup", new Error("suppression lookup unavailable")],
+    ["rendering", new Error("Expected whole cents")],
+  ])(
+    "an error in %s throws before the claim, so the step retries and mails",
+    async (_case, error) => {
+      const { deps, send, prepare, states } = world();
+      const steps = memo();
+      prepare.mockRejectedValueOnce(error);
+      await expect(handleReceiptEvent(event(), steps.run, deps)).rejects.toThrow(error.message);
+      expect(states.has("in_synthetic")).toBe(false);
+      expect(send).not.toHaveBeenCalled();
+      // Inngest retries the failed step; it was never memoized.
+      expect(await handleReceiptEvent(event(), steps.run, deps)).toEqual({ status: "sent" });
+      expect(send).toHaveBeenCalledTimes(1);
+    },
+  );
+  it.each(["disabled", "erased"] as const)(
+    "a %s owner is recorded without a provider call",
+    async (status) => {
+      const { deps, send, prepare, states } = world();
+      prepare.mockResolvedValueOnce({ status });
+      expect(await handleReceiptEvent(event(), memo().run, deps)).toEqual({ status });
+      expect(states.get("in_synthetic")).toBe(status);
+      expect(send).not.toHaveBeenCalled();
+    },
+  );
+  it("a provider refusal (401, 403, 429) releases the claim and throws; the retry takes it back and mails", async () => {
+    const { deps, send, states } = world();
+    const steps = memo();
+    send.mockResolvedValueOnce("refused");
+    await expect(handleReceiptEvent(event(), steps.run, deps)).rejects.toThrow(
+      "Receipt provider refused the request; claim released",
+    );
+    expect(states.get("in_synthetic")).toBe("released");
+    expect(await handleReceiptEvent(event(), steps.run, deps)).toEqual({ status: "sent" });
+    expect(states.get("in_synthetic")).toBe("sent");
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+  it("a refusal whose release fails leaves the claim, and the retry never mails", async () => {
+    const { deps, send, release, states } = world();
+    const steps = memo();
+    send.mockResolvedValueOnce("refused");
+    release.mockRejectedValueOnce(new Error("connection lost"));
+    await expect(handleReceiptEvent(event(), steps.run, deps)).rejects.toThrow("connection lost");
+    expect(states.get("in_synthetic")).toBe("claimed");
+    expect(await handleReceiptEvent(event(), steps.run, deps)).toEqual({
+      status: "stuck-claimed",
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+  it("a quarterly price (month, interval_count 3) gets Rails' wording for it", async () => {
+    const quarterly = rails.rendered.find((fixture) => fixture.interval_count === 3);
+    expect(quarterly?.subject).toBe("A new month to learn with egghead.io");
+    const { deps, prepare } = world({
+      invoice: invoice({ billing_reason: "subscription_cycle", amount_paid: 12_000 }),
+      subscription: subscription({
+        items: {
+          data: [
+            {
+              price: {
+                id: "price_pro_quarterly",
+                recurring: { interval: "month", interval_count: 3 },
+              },
+            },
+          ],
+        },
+      }),
+    });
+    expect(await handleReceiptEvent(event(), memo().run, deps)).toEqual({ status: "sent" });
+    const facts = prepare.mock.calls[0]?.[1];
+    expect(facts?.interval).toBe("month");
+    expect(facts && receiptEmail("owner@example.invalid", facts).subject).toBe(quarterly?.subject);
   });
 });

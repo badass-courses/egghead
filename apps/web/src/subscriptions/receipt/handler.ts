@@ -1,15 +1,16 @@
 import { z } from "zod";
 import {
+  FixedMessageError,
   reportSubscriptionAlert,
   reportSubscriptionReceipt,
   reportSubscriptionSkip,
 } from "../alerts";
 import { routedEventSchema } from "../ownership-seam";
 import type { RenewalRecipient } from "../renewal/recipient";
-import type { TerminalState } from "../renewal/journal";
 import { isEggheadSubscription, type TenantCatalogue } from "../shadow/tenant";
 import type { ReceiptFacts } from "./email";
-import type { ReceiptJournal } from "./journal";
+import type { ReceiptPrepared } from "./delivery";
+import type { ReceiptJournal, ReceiptTerminalState } from "./journal";
 
 // Rails: RecordTransactionWorker records each paid invoice's transaction and then
 // StripeMailer.stripe_customer_receipt mails the account owner, skipping CB-owned
@@ -26,17 +27,17 @@ export type ReceiptEvent = {
     signal?: { type: string; objectId?: string };
   };
 };
-export type ReceiptSend = (
+export type ReceiptPrepare = (
   recipient: RenewalRecipient,
   facts: ReceiptFacts,
   subscriptionCreated: number,
-) => Promise<{ status: Exclude<TerminalState, "ambiguous"> }>;
+) => Promise<ReceiptPrepared>;
 /** Database ports, opened inside one step and closed after it. Nothing they return
  * (an email address included) is ever a memoized step result. */
 export type ReceiptPorts = {
   journal: ReceiptJournal;
   recipient(subscriptionId: string, customerId: string): Promise<RenewalRecipient | null>;
-  send: ReceiptSend;
+  prepare: ReceiptPrepare;
   close(): Promise<void>;
 };
 export type ReceiptDeps = {
@@ -160,48 +161,65 @@ export async function planReceipt(
   };
 }
 
-export type ReceiptOutcome = TerminalState | "duplicate" | "stuck-claimed" | "owner-missing";
 const outcomeSchema = z.enum([
   "sent",
+  "sent-replay",
   "erased",
   "disabled",
   "rejected",
-  "provider-error",
   "ambiguous",
   "duplicate",
   "stuck-claimed",
   "owner-missing",
 ]);
+export type ReceiptOutcome = z.infer<typeof outcomeSchema>;
 
-function existingOutcome(state: string): ReceiptOutcome {
-  return state === "claimed" ? "stuck-claimed" : "duplicate";
+async function record(
+  ports: ReceiptPorts,
+  invoiceId: string,
+  outcome: ReceiptTerminalState,
+): Promise<ReceiptOutcome> {
+  try {
+    await ports.journal.complete(invoiceId, outcome);
+    return outcome;
+  } catch {
+    // A claimed row left behind is also an operator-visible ambiguous outcome.
+    return "ambiguous";
+  }
 }
 
-/** One step: re-read the owner, claim the invoice, mail once, record the outcome. */
+/** One step: re-read the owner, prepare the mail, claim the invoice, deliver once and
+ * record the outcome. Only the provider call sits between the claim and the record. */
 export async function attemptReceipt(
   ports: ReceiptPorts,
   planned: Planned,
 ): Promise<ReceiptOutcome> {
   const recipient = await ports.recipient(planned.subscriptionId, planned.customerId);
   if (!recipient) return "owner-missing";
+  // The suppression lookup and rendering throw before any claim, so the step retries.
+  const prepared = await ports.prepare(recipient, planned.facts, planned.subscriptionCreated);
   if (!(await ports.journal.claim(planned.invoiceId))) {
     const state = await ports.journal.state(planned.invoiceId);
-    return state === null ? "duplicate" : existingOutcome(state);
+    // A run that mailed but lost its step result: the receipt went, say so again.
+    if (state === "sent") return "sent-replay";
+    return state === "claimed" ? "stuck-claimed" : "duplicate";
   }
-  let outcome: TerminalState;
+  if (prepared.status !== "ready") return record(ports, planned.invoiceId, prepared.status);
+  let delivered: Awaited<ReturnType<typeof prepared.deliver>>;
   try {
-    outcome = (await ports.send(recipient, planned.facts, planned.subscriptionCreated)).status;
+    delivered = await prepared.deliver();
   } catch {
-    // Any network failure may have accepted mail. Never mail this invoice again.
-    outcome = "ambiguous";
+    // The request may have been accepted. Never mail this invoice again.
+    return record(ports, planned.invoiceId, "ambiguous");
   }
-  try {
-    await ports.journal.complete(planned.invoiceId, outcome);
-  } catch {
-    // A claimed row left behind is also an operator-visible ambiguous outcome.
-    outcome = "ambiguous";
+  if (delivered === "refused") {
+    // 401, 403 or 429: nothing was accepted. Hand the claim back and let Inngest retry;
+    // onFailure alerts when the retries run out. If the release fails, the row stays
+    // claimed and the retry reports stuck-claimed without mailing.
+    await ports.journal.release(planned.invoiceId);
+    throw new FixedMessageError("Receipt provider refused the request; claim released");
   }
-  return outcome;
+  return record(ports, planned.invoiceId, delivered);
 }
 
 async function withPorts<T>(
@@ -292,6 +310,8 @@ export async function handleReceiptEvent(event: ReceiptEvent, run: StepRun, deps
     await run("send receipt", () => withPorts(deps, (ports) => attemptReceipt(ports, planned))),
   );
   if (outcome === "sent") reportSubscriptionReceipt("subscription.receipt_sent", ids);
+  else if (outcome === "sent-replay")
+    reportSubscriptionReceipt("subscription.receipt_sent", { ...ids, replay: "journal" });
   else if (["disabled", "erased", "duplicate"].includes(outcome))
     reportSubscriptionReceipt(`receipt-${outcome}`, ids);
   else reportSubscriptionAlert(`receipt-${outcome}`, ids);

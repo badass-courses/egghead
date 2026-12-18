@@ -3647,26 +3647,27 @@ void test("unattributed paid guests are a global receipt count, never universal 
     assert.equal(clean?.unattributedPaidGuestCharges, 1);
     assert.equal(since.filter((from) => from < created - 86400).length, 2);
   }));
-async function writerTables(f: Awaited<ReturnType<typeof setup>>) {
-  await sequence(
-    [
-      "../apps/web/src/subscriptions/renewal/migrations/0001-renewal-notice-claim.sql",
-      "../apps/web/src/subscriptions/receipt/migrations/0001-subscription-receipt-claim.sql",
-    ],
-    async (file) => {
-      const sql = await readFile(new URL(file, import.meta.url), "utf8");
-      await sequence(
-        sql
-          .replace(/^--.*$/gm, "")
-          .split(";")
-          .map((statement) => statement.trim())
-          .filter(Boolean),
-        async (statement) => {
-          await f.db.query(statement);
-        },
-      );
-    },
-  );
+const RENEWAL_CLAIM_MIGRATION =
+  "../apps/web/src/subscriptions/renewal/migrations/0001-renewal-notice-claim.sql";
+const RECEIPT_CLAIM_MIGRATION =
+  "../apps/web/src/subscriptions/receipt/migrations/0001-subscription-receipt-claim.sql";
+async function writerTables(
+  f: Awaited<ReturnType<typeof setup>>,
+  migrations = [RENEWAL_CLAIM_MIGRATION, RECEIPT_CLAIM_MIGRATION],
+) {
+  await sequence(migrations, async (file) => {
+    const sql = await readFile(new URL(file, import.meta.url), "utf8");
+    await sequence(
+      sql
+        .replace(/^--.*$/gm, "")
+        .split(";")
+        .map((statement) => statement.trim())
+        .filter(Boolean),
+      async (statement) => {
+        await f.db.query(statement);
+      },
+    );
+  });
   await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
 }
 // --- Native signup (CB sign-up slice 2): the intent table and its sign-in tokens ---
@@ -4058,7 +4059,7 @@ for (const personal of ["email", "user-id"])
         1,
       );
     }));
-void test("all seven named writer tables are retained, maps preserve provider/source IDs and other prefixes stay ignored", async () =>
+void test("all eight named writer tables are retained, maps preserve provider/source IDs and other prefixes stay ignored", async () =>
   fixture(async (f) => {
     await writerTables(f);
     await f.db.query(
@@ -4162,6 +4163,36 @@ void test("all seven named writer tables are retained, maps preserve provider/so
         tables.map((table) => queryRows(f.db, `SELECT * FROM ${identifier(table)}`)),
       ),
       before,
+    );
+  }));
+// SubscriptionReceiptClaim is operator-applied only when receipts switch on, so production
+// runs the erasure pass without it: discovery reads the live schema, and an absent owned
+// table is simply not there to retain.
+void test("the erasure pass runs end to end with SubscriptionReceiptClaim absent", async () =>
+  fixture(async (f) => {
+    await writerTables(f, [RENEWAL_CLAIM_MIGRATION]);
+    assert.equal(
+      (
+        await queryRows(
+          f.db,
+          "SELECT COUNT(*) n FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'SubscriptionReceiptClaim'",
+        )
+      )[0]?.["n"],
+      0,
+    );
+    await f.dry();
+    const audit = z
+      .object({ retainedWriterPolicies: z.record(z.string(), z.string()) })
+      .parse(JSON.parse(await readFile(f.out, "utf8")));
+    assert.equal(audit.retainedWriterPolicies["RenewalNoticeClaim"], "keyed-claim");
+    // The audit records the declared policy; the table itself was never created.
+    assert.equal(audit.retainedWriterPolicies["SubscriptionReceiptClaim"], "keyed-claim");
+    assert.equal((await receiptData(f.out)).expectedDeleteCount, 1);
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: f.http, emit: f.emit }), 0);
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+      0,
     );
   }));
 void test("final writer rediscovery forces original user IDs even after the User row is deleted", async () =>

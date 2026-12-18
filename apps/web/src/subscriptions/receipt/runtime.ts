@@ -3,7 +3,7 @@ import { grantDatabaseOptions } from "../grants/mysql-store";
 import { renewalRecipient } from "../renewal/recipient";
 import { createShadowStripeReader } from "../shadow/stripe-reader";
 import { membershipDeliveryAllowed } from "../write-policy";
-import { receiptSendingEnabled, sendStripeReceipt } from "./delivery";
+import { prepareStripeReceipt, receiptSendingEnabled } from "./delivery";
 import type { ReceiptDeps, ReceiptPorts } from "./handler";
 import { createReceiptJournal } from "./journal";
 
@@ -31,8 +31,8 @@ async function receiptPorts(env: Record<string, string | undefined>): Promise<Re
   return {
     journal: createReceiptJournal(db),
     recipient: (subscriptionId, customerId) => renewalRecipient(db, subscriptionId, customerId),
-    send: (recipient, facts, subscriptionCreated) =>
-      sendStripeReceipt({
+    prepare: (recipient, facts, subscriptionCreated) =>
+      prepareStripeReceipt({
         recipient,
         facts,
         subscriptionCreated,
