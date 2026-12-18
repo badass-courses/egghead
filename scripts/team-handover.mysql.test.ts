@@ -2109,6 +2109,45 @@ await test("PR 189 M9: the CLI's pool closers end the site pool and the writers'
   await Promise.all([closeEggheadDatabase(), closeSubscriptionPools()]);
 });
 
+await test("renewal notice: an adopted team's recipient is its adopted owner; a released or mismatched record is nobody (handover gate 1)", async () => {
+  const { renewalRecipient } = await import("../apps/web/src/subscriptions/renewal/recipient");
+  const team = await importedTeam({ members: ["owner", "a"] });
+  const recipient = () => renewalRecipient(pool, team.stripeSubscriptionId, team.customerId);
+  assert.equal((await adopt(team)).status, "adopted");
+  // Adoption keeps the map row and closes every imported grant.
+  assert.deepEqual(await liveImported(team), []);
+  const adopted = await recipient();
+  assert.equal(adopted?.userId, team.owner, "the adopted owner gets the renewal notice");
+  assert.equal(adopted?.email, `${team.owner}@example.test`);
+
+  const subscriptionId = handoverRowIds(team.stripeSubscriptionId, team.customerId).subscription;
+  const editRecord = (path: string, value: string) =>
+    pool.query("UPDATE egghead_Subscription SET fields = JSON_SET(fields, ?, ?) WHERE id = ?", [
+      path,
+      value,
+      subscriptionId,
+    ]);
+  // A record for another Rails subscription is no handover of this one.
+  await editRecord("$.handover.sourceId", "1");
+  assert.equal(await recipient(), null, "mismatched sourceId");
+  await editRecord("$.handover.sourceId", team.sourceId);
+  // Released, yet the imported grants still closed: nobody owns the notice.
+  await editRecord("$.handover.state", "released");
+  assert.equal(await recipient(), null, "released record with closed imported grants");
+  await editRecord("$.handover.state", "adopted");
+  assert.equal((await recipient())?.userId, team.owner);
+
+  // A real handback: Rails owns the subscription again, so the native chain no
+  // longer resolves through the handover.
+  assert.equal((await release(team)).status, "released");
+  assert.notDeepEqual(await liveImported(team), []);
+  assert.equal(
+    (await recipient())?.userId ?? null,
+    null,
+    "a released team never resolves through its old handover",
+  );
+});
+
 // The suite's pool is the shared one: the closers end whichever is open, once (M9).
 {
   const { closeEggheadDatabase } = await import("../apps/web/src/db/adapter");

@@ -14,6 +14,7 @@ const owner = {
 };
 const imported = {
   sourceId: "1",
+  grantId: "grant_synthetic",
   organizationId: "org_synthetic",
   membershipFields: { hasAccountOwnerRole: true, legacyRailsUserId: "7" },
   userId: owner.userId,

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { handoverRecordSchema } from "../team-contracts";
 import type { RenewalSql } from "./journal";
 
 export type RenewalRecipient = {
@@ -19,6 +20,7 @@ const userRow = z.object({
 });
 const importedRow = userRow.extend({
   sourceId: z.string(),
+  grantId: z.string().nullable(),
   organizationId: z.string().nullable(),
   membershipFields: z.unknown(),
 });
@@ -43,6 +45,12 @@ function recipient(row: z.infer<typeof userRow>): RenewalRecipient | null {
 
 /** Resolve both chains. Imported scoped owner evidence beats neither a native owner
  * nor vice versa: both present must agree. Never use Stripe billing email.
+ *
+ * Imported evidence counts only while a live imported grant exists. A team
+ * handover keeps the map row and closes every imported grant, so an adopted
+ * subscription's imported rows carry no grant at all; then the native owner
+ * answers, but only when the native row records that adoption (an `adopted`
+ * handover for the same Rails `sourceId`). Anything else is nobody.
  */
 export async function renewalRecipient(
   db: RenewalSql,
@@ -51,7 +59,7 @@ export async function renewalRecipient(
 ): Promise<RenewalRecipient | null> {
   const imported = z.tuple([z.array(importedRow), z.unknown()]).parse(
     await db.execute(
-      `SELECT map.sourceId, u.id AS userId, u.email, u.name, u.fields AS userFields,
+      `SELECT map.sourceId, g.id AS grantId, u.id AS userId, u.email, u.name, u.fields AS userFields,
        g.organizationId, m.fields AS membershipFields
      FROM GrantSubscriptionMap map
      LEFT JOIN egghead_Entitlement g ON BINARY g.sourceId = BINARY map.sourceId
@@ -70,7 +78,9 @@ export async function renewalRecipient(
     new Set(imported.map((row) => row.organizationId)).size > 1
   )
     return null;
-  for (const row of imported) {
+  // Every imported grant closed: the import says nothing, only an adoption record can.
+  const importClosed = imported.length > 0 && imported.every((row) => row.grantId === null);
+  for (const row of importClosed ? [] : imported) {
     if (row.organizationId !== null) {
       const membership = jsonFields(row.membershipFields);
       if (membership["hasAccountOwnerRole"] !== true) continue;
@@ -86,7 +96,7 @@ export async function renewalRecipient(
   }
   const unique = new Map(owners.map((owner) => [owner.userId, owner]));
   const importedOwner = unique.size === 1 ? ([...unique.values()][0] ?? null) : null;
-  if (imported.length > 0 && !importedOwner) return null;
+  if (imported.length > 0 && !importClosed && !importedOwner) return null;
 
   // ownerId lives in Subscription.fields in published adapter-drizzle 3.1.3,
   // not a top-level column. Checkout/reconcile write this existing contract.
@@ -122,7 +132,16 @@ export async function renewalRecipient(
       (row.customerUserId !== null && row.customerUserId !== nativeOwner.userId)
     )
       return null;
-  }
+    if (importClosed) {
+      const handover = handoverRecordSchema.safeParse(stored["handover"]);
+      if (
+        !handover.success ||
+        handover.data.state !== "adopted" ||
+        handover.data.sourceId !== imported[0]?.sourceId
+      )
+        return null;
+    }
+  } else if (importClosed) return null;
   if (importedOwner && nativeOwner && importedOwner.userId !== nativeOwner.userId) return null;
   return nativeOwner ?? importedOwner;
 }

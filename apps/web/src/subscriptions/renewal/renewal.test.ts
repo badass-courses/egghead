@@ -388,6 +388,7 @@ describe("recipient ownership", () => {
   function row(overrides: Record<string, unknown> = {}) {
     return {
       sourceId: "1",
+      grantId: "grant_synthetic",
       userId: owner.userId,
       email: owner.email,
       name: "Owner Person",
