@@ -1,3 +1,4 @@
+import { isMembershipApex } from "../../membership-host";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { Suspense } from "react";
@@ -155,7 +156,7 @@ async function AccountState({
 
       <LoginErrorAlert error={error} />
 
-      {membership?.signup ? (
+      {membership?.signup && !isMembershipApex() ? (
         <p className="text-sm text-muted-foreground">
           Only existing accounts can receive a sign-in link here.{" "}
           <a className="underline" href={membership.signup}>

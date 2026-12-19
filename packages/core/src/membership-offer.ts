@@ -222,5 +222,19 @@ export function hostedSignupCheckout({
 }
 
 export const MEMBERSHIP_ORIGIN = "https://egghead-web.vercel.app";
-export const MEMBERSHIP_PROFILE = MEMBERSHIP_ORIGIN + "/profile";
+export const MEMBERSHIP_APEX = "https://egghead.io";
 export const PORTAL_LABEL = "egghead-individual-v1";
+
+/** Exact server configuration only. Each domain has its own non-default
+ * portal so setup and rollback never rewrite the other domain's profile.
+ */
+export function membershipDestination(origin: string | undefined) {
+  if (origin !== MEMBERSHIP_ORIGIN && origin !== MEMBERSHIP_APEX) return null;
+  return {
+    origin,
+    profile: origin + "/profile",
+    portalLabel: origin === MEMBERSHIP_APEX ? "egghead-individual-apex-v1" : PORTAL_LABEL,
+  } as const;
+}
+
+export type MembershipDestination = NonNullable<ReturnType<typeof membershipDestination>>;

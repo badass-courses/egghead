@@ -40,6 +40,8 @@ export async function newPaidFixture() {
   f.snapshot.users = f.snapshot.users.filter((user) => user.legacyRailsUserId !== "105");
   const sub = f.rails.subscriptions[0];
   assert.ok(sub);
+  // This fixture uses the current clock for fresh evidence, unlike bridgeFixture.
+  sub.currentPeriodEnd = new Date(now + 30 * 86_400_000).toISOString();
   f.rails = Object.assign({}, f.rails, {
     subscriptions: [Object.assign({}, sub, { quantity: 1 })],
   });

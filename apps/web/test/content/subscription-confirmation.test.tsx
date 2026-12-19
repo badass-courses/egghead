@@ -115,3 +115,8 @@ it("an unpaid checkout waits for confirmation even if the buyer has another seat
   expect(html).not.toContain("Welcome to egghead.");
   expect(reads.access).not.toHaveBeenCalled();
 });
+
+it("an expired unpaid checkout returns to the individual offer on either host", async () => {
+  reads.retrieve.mockResolvedValue({ ...paidSession, status: "expired", payment_status: "unpaid" });
+  expect(await confirmation()).toContain('href="/pricing?checkout=individual"');
+});

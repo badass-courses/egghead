@@ -1,3 +1,4 @@
+import { loginOnlyRequested } from "../membership-host";
 import { getEnv } from "../env";
 import { isReadOnlyBeta } from "../runtime";
 import { isBetaAuthEnabled, requireBetaAuthSuppressionKey } from "./auth-capability";
@@ -10,13 +11,12 @@ export class LoginOnlySignInRefused extends Error {
   }
 }
 
-/** Default-off production policy; local Docker may exercise the same policy.
- * Beta keeps its own opt-in and behavior, even if this flag is accidentally set.
- * State: standard -- exact opt-in outside beta --> existing-member-only.
+/** The production apex always uses the existing-member policy. Elsewhere
+ * it requires the pilot flag. Beta keeps its own opt-in and behavior.
  * Missing configuration refuses operations; it never falls back to standard.
  */
 export function isLoginOnlyCanary() {
-  return !isReadOnlyBeta() && getEnv("EGGHEAD_LOGIN_ONLY_CANARY") === "1";
+  return !isReadOnlyBeta() && loginOnlyRequested(process.env);
 }
 
 export function isConstrainedAuthEnabled() {
