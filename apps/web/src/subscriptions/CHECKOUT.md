@@ -462,7 +462,8 @@ For example, this synthetic row takes $9.99 off the first monthly payment.
 ```
 
 - Set `interval` to `monthly`, `quarterly` or `annual`. Use positive USD cents
-  or an integer `percentOff` from 1 to 99. The paid total must stay positive.
+  or an integer `percentOff` from 1 to 99. Leave at least $0.50 to charge on
+  the first invoice so Stripe can collect the USD card payment.
 - `/pricing?checkout=individual&coupon=SAVE` selects `coupon:SAVE`.
   `&ppp=1` selects `ppp` at the CourseBuilder rate for the Vercel country.
   Map each supported percentage to its own forever coupon. With neither
@@ -476,8 +477,16 @@ For example, this synthetic row takes $9.99 off the first monthly payment.
   membership reader can retrieve the original invoice with expanded discounts.
   Rehearse each offer with test-mode Stripe, verify a paid lesson, and update
   the external checkout monitor and main site routing for discounts.
+- Payment receipts have a [separate rollout](receipt/README.md). If enabled,
+  verify the Pro product or prices are in the receipt catalogue and
+  `egghead-subscription-payment-receipt` receives `invoice.payment_succeeded`.
+  Check the receipt shows the amount paid after the discount and a replay
+  sends no second email. The receipt job uses the renewal database user for the
+  claim table. The membership writer needs no new grants.
 - To pause, turn off the discount switch in both apps. Leave fulfillment
   running. The original terms travel on the session and subscription.
-  A mismatch with the paid invoice raises the existing paid-access alarm.
+  Fulfillment checks regional pricing against those accepted terms even
+  if the country rate changes. A mismatch with the paid invoice raises
+  the existing paid-access alarm.
 
 Run `pnpm discounts:test` for offline catalog and invoice examples.

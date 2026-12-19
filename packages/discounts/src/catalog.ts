@@ -37,25 +37,33 @@ function unavailable(): never {
   throw new Error("Membership discount unavailable");
 }
 
-function calculate(entry: z.infer<typeof row>, country: string, now: number) {
+function calculate(
+  entry: z.infer<typeof row>,
+  country: string,
+  now: number,
+  stage: "checkout" | "fulfillment",
+) {
   const { amount, interval, coupon, expiresAt, selection, duration } = entry;
   const common = {
     merchantCouponId: coupon,
     expiresAtMs: expiresAt === null ? null : expiresAt * 1000,
   };
   if (selection === "ppp" && duration.kind !== "forever") return null;
-  const quote = quoteMembership({
-    productId: PRO_PRODUCT,
-    interval,
-    quantity: 1,
-    quotedAtMs: now,
-    selection:
-      selection === "ppp"
-        ? { ...common, ...amount, _tag: "PurchasingPowerParity", country }
-        : "percentOff" in amount
-          ? { ...common, ...amount, _tag: "PercentageCoupon" }
-          : { ...common, ...amount, _tag: "FixedAmountCoupon", currency: "usd" },
-  });
+  const quote = quoteMembership(
+    {
+      productId: PRO_PRODUCT,
+      interval,
+      quantity: 1,
+      quotedAtMs: now,
+      selection:
+        selection === "ppp"
+          ? { ...common, ...amount, _tag: "PurchasingPowerParity", country }
+          : "percentOff" in amount
+            ? { ...common, ...amount, _tag: "PercentageCoupon" }
+            : { ...common, ...amount, _tag: "FixedAmountCoupon", currency: "usd" },
+    },
+    stage,
+  );
   if (!("totalCents" in quote)) return null;
   return snapshot.parse({
     ...entry,
@@ -95,7 +103,7 @@ export function resolveDiscount(
   );
   if (!candidates.length && selection === "sale") return null;
   const matches = candidates
-    .map((entry) => calculate(entry, country, now))
+    .map((entry) => calculate(entry, country, now, "checkout"))
     .filter((terms) => terms !== null);
   const [terms] = matches;
   if (!terms || matches.length !== 1 || (selection !== "ppp" && candidates.length !== 1))
@@ -118,11 +126,11 @@ export function verifyDiscount(
 
 // Delivery reads the accepted snapshot even after sales close or the catalog
 // changes. Compare expiry with session creation, never webhook delivery time.
-export function readDiscount(value: string, created: number) {
+export function readDiscount(value: string, created: number, stage: "checkout" | "fulfillment") {
   try {
     const terms = snapshot.parse(JSON.parse(value));
     const { country, subtotal, total, ...entry } = terms;
-    const expected = calculate(entry, country, created * 1000);
+    const expected = calculate(entry, country, created * 1000, stage);
     if (expected && expected.subtotal === subtotal && expected.total === total) return terms;
   } catch {
     return null;

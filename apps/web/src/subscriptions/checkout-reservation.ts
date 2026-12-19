@@ -57,7 +57,7 @@ export function decideCheckoutReservation(input: {
       quantity !== 1 ||
       input.priceId !== PRO_PRODUCT + "-" + discount.interval ||
       discount.country !== input.country ||
-      !readDiscount(JSON.stringify(discount), now))
+      !readDiscount(JSON.stringify(discount), now, "checkout"))
   )
     throw new Error("Invalid or expired membership offer");
   const priceId = discount ? input.priceId + ":" + discountKey(discount) : input.priceId;

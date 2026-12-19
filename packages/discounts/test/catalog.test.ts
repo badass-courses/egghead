@@ -133,15 +133,40 @@ for (const [interval, subtotal] of [
   }
 }
 
+it("keeps an accepted regional price when CourseBuilder changes the country rate", () => {
+  const env = catalog([{ ...base, ...examples[2], interval: "monthly" }]);
+  const terms = resolveDiscount("ppp", "monthly", "SK", env);
+  if (!terms) throw new Error("Missing offer");
+  // The current SK rate is 45%. A prior session was sold at 40%.
+  const prior = { ...terms, amount: { percentOff: 40 }, total: 1500 };
+  const saved = JSON.stringify(prior);
+  expect(readDiscount(saved, 1000, "checkout")).toBeNull();
+  expect(readDiscount(saved, 1000, "fulfillment")).toEqual(prior);
+  expect(readDiscount(JSON.stringify({ ...prior, total: 1 }), 1000, "fulfillment")).toBeNull();
+});
+
+it("rejects new USD offers below the card minimum", () => {
+  const offer = (amount: unknown) =>
+    resolveDiscount(
+      "sale",
+      "monthly",
+      "US",
+      catalog([{ ...base, selection: "sale", interval: "monthly", amount }]),
+    );
+  expect(() => offer({ percentOff: 99 })).toThrow();
+  expect(() => offer({ amountOffCents: 2451 })).toThrow();
+  expect(offer({ amountOffCents: 2450 })?.total).toBe(50);
+});
+
 it("checks expiry at creation and accepts delayed deliveries after catalog removal", () => {
   const row = { ...base, ...examples[0], interval: "monthly", expiresAt: 2000 };
   const env = catalog([row]);
   const terms = resolveDiscount(row.selection, "monthly", "US", env, 1999999);
   if (!terms) throw new Error("Missing offer");
   expect(() => resolveDiscount(row.selection, "monthly", "US", env, 2000000)).toThrow();
-  expect(readDiscount(JSON.stringify(terms), 1999)).toEqual(terms);
-  expect(readDiscount(JSON.stringify(terms), 2000)).toBeNull();
-  expect(readDiscount(JSON.stringify({ ...terms, total: 1 }), 1999)).toBeNull();
+  expect(readDiscount(JSON.stringify(terms), 1999, "fulfillment")).toEqual(terms);
+  expect(readDiscount(JSON.stringify(terms), 2000, "fulfillment")).toBeNull();
+  expect(readDiscount(JSON.stringify({ ...terms, total: 1 }), 1999, "fulfillment")).toBeNull();
   const coupon = {
     id: base.coupon,
     livemode: false,

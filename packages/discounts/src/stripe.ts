@@ -114,7 +114,7 @@ export function matchesDiscountPayment(raw: unknown, interval: ProInterval, live
   const parsed = paid.safeParse(raw);
   if (!parsed.success) return false;
   const { created, metadata, subscription, customer, invoice } = parsed.data;
-  const terms = readDiscount(metadata.egghead_discount, created);
+  const terms = readDiscount(metadata.egghead_discount, created, "fulfillment");
   const [discount] = invoice.discounts;
   const [line] = invoice.total_discount_amounts;
   // A still-running discount must remain attached to this subscription.
