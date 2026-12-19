@@ -203,7 +203,7 @@ beforeEach(() => {
   vi.stubEnv("EGGHEAD_TEAM_CHECKOUT_ENABLED", "1");
   for (const interval of ["annual", "quarterly", "monthly"])
     vi.stubEnv("EGGHEAD_PRO_" + interval.toUpperCase() + "_PRICE", "price_" + interval);
-  f.headers.mockResolvedValue(new Headers({ origin }));
+  f.headers.mockResolvedValue(new Headers({ origin, host: new URL(origin).host }));
   f.writes.mockReturnValue(true);
   f.user.mockResolvedValue(owner);
   f.team.mockResolvedValue(null);
@@ -303,9 +303,32 @@ it("rejects duplicate hints, injected discounts, changed terms and wrong origins
   const stale = form();
   vi.stubEnv("EGGHEAD_PRO_ANNUAL_PRICE", "price_replaced");
   await expect(startSubscriptionCheckout(stale)).rejects.toThrow("error=changed");
-  f.headers.mockResolvedValue(new Headers({ origin: "https://wrong.invalid" }));
+  f.headers.mockResolvedValue(
+    new Headers({ origin: "https://wrong.invalid", host: new URL(origin).host }),
+  );
   await expect(startSubscriptionCheckout(form())).rejects.toThrow("/checkout/support");
   expect(f.reserve).not.toHaveBeenCalled();
+});
+it("keeps the apex classic fallback out of signup when both plans are available", async () => {
+  vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead.io");
+  f.user.mockResolvedValue(null);
+  const plans = await render(<Pricing searchParams={Promise.resolve({})} />);
+  expect(plans).toContain("Individual Pro");
+  expect(plans).toContain(TEAM_PRICING);
+  const classic = await page({ checkout: "classic", plan: "monthly" });
+  expect(classic).toContain('href="/checkout/support"');
+  expect(classic).not.toContain('id="native-signup-email"');
+});
+it("rejects a team form posted to a different host even with the configured origin", async () => {
+  f.headers.mockResolvedValue(new Headers({ origin, host: "egghead.io" }));
+  await Promise.all(
+    [startNativeSignup, startSubscriptionCheckout, continueNativeSignupCheckout].map((action) =>
+      expect(action(form())).rejects.toThrow("/checkout/support"),
+    ),
+  );
+  expect(f.user).not.toHaveBeenCalled();
+  expect(f.reserve).not.toHaveBeenCalled();
+  expect(f.defer).not.toHaveBeenCalled();
 });
 it("carries the selection through lost login and signed-in resume", async () => {
   f.user.mockResolvedValue(null);

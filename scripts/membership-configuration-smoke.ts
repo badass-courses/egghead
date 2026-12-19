@@ -81,6 +81,24 @@ assert.equal(
 );
 assert.throws(() => membershipCheckoutOrigin(undefined, "https://egghead.io", "local"));
 assert.throws(() => membershipCheckoutOrigin(undefined, "http://127.0.0.1:3008", "production"));
+for (const origin of ["https://egghead.io", "https://egghead-web.vercel.app"]) {
+  assert.equal(membershipCheckoutOrigin(origin, origin, "production"), origin);
+  assert.throws(() => membershipCheckoutOrigin(origin, origin, "beta"));
+  assert.throws(() => membershipCheckoutOrigin(origin, null, "production"));
+}
+for (const origin of [
+  "https://beta.egghead.io",
+  "https://example.invalid",
+  "https://egghead.io.example.invalid",
+  "https://egghead.io/",
+  "https://egghead.io:443",
+  "https://egghead.io/path",
+  "https://user@egghead.io",
+  "https://egghead.io?x",
+  "http://egghead.io",
+]) {
+  assert.throws(() => membershipCheckoutOrigin(origin, new URL(origin).origin, "production"));
+}
 console.log(
   "Membership configuration: live and test accounts accepted; local preview and checkout origins validated. No network calls or writes.",
 );

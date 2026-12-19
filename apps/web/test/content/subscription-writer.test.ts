@@ -358,6 +358,14 @@ describe("Payments from the production membership writer", () => {
       };
       expect(await builderTeamCheckout(start)).toMatchObject(expected);
       expect(await builderTeamCheckout({ ...start, sessionId: hosted.id })).toMatchObject(expected);
+      const apex = "https://egghead.io";
+      vi.stubEnv("NEXT_PUBLIC_APP_URL", apex);
+      expect(await builderTeamCheckout({ ...start, requestOrigin: apex })).toMatchObject(expected);
+      const apexCall = send.mock.calls.at(-1);
+      if (!apexCall) throw new Error("Missing apex team request");
+      const verified = await verifyMembershipRequest(new Request(...apexCall), MEMBER_PATH, key);
+      expect(verified?.input).toMatchObject({ action: input.action, apex: true });
+      vi.stubEnv("NEXT_PUBLIC_APP_URL", start.requestOrigin);
       retrieve.mockResolvedValueOnce({ ...row, amount_total: 1 });
       await expect(builderTeamCheckout(start)).rejects.toThrow();
       send.mockImplementationOnce(reply(hosted));
@@ -396,6 +404,22 @@ describe("Payments from the production membership writer", () => {
     vi.doUnmock("../../src/signup/native-signup-runtime");
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it("signs the expected apex for checkout and portal without supplying a URL", async () => {
+    vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead.io");
+    send.mockImplementationOnce(reply(hosted)).mockImplementationOnce(reply({ url: portalUrl }));
+    await builderCheckout(checkout);
+    await builderPortal(portal);
+    const verified = await Promise.all(
+      send.mock.calls.map(([url, init]) =>
+        verifyMembershipRequest(new Request(url, init), MEMBER_PATH, key),
+      ),
+    );
+    expect(verified.map((row) => row?.input)).toEqual([
+      { ...checkout, apex: true },
+      { ...portal, apex: true },
+    ]);
   });
 
   it("posts only the four signed operations to the production builder without forwarding cookies or following redirects", async () => {
@@ -489,5 +513,60 @@ describe("Payments from the production membership writer", () => {
       buyer.customerId,
     ])
       expect(JSON.stringify(warn.mock.calls)).not.toContain(value);
+  });
+});
+
+describe("Apex checkout activation", () => {
+  const active = {
+    ...env,
+    NEXT_PUBLIC_APP_URL: "https://egghead.io",
+    EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED: "1",
+    EGGHEAD_SUBSCRIPTION_PRODUCT_ID: "egghead-pro",
+    AUTH_DATABASE_URL: `mysql://login:synthetic@${host}`,
+    AUTH_SECRET: "synthetic",
+    SEND_EMAILS: "true",
+    POSTMARK_API_KEY: "synthetic",
+    POSTMARK_FROM_EMAIL: "synthetic@example.test",
+    SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION: "bpc_synthetic",
+    SUBSCRIPTION_BUILDER_HMAC_KEY: "a".repeat(64),
+    STRIPE_WEBHOOK_SECRET: "whsec_synthetic",
+  };
+  it.each(["AUTH_DATABASE_URL", "DATABASE_URL", "SUBSCRIPTION_WRITER_DATABASE_URL"] as const)(
+    "treats an explicit MySQL default port in %s like an omitted port",
+    (key) => {
+      const withPort = (port: number) => ({
+        ...active,
+        [key]: active[key].replace("/egghead", `:${port}/egghead`),
+      });
+      expect(subscriptionCheckoutReady(withPort(3306))).toBe(true);
+      expect(subscriptionCheckoutReady(withPort(3307))).toBe(false);
+    },
+  );
+  it("admits the reviewed apex without the pilot flag and requires it on the pilot", () => {
+    expect(subscriptionCheckoutReady(active)).toBe(true);
+    const pilot = { ...active, NEXT_PUBLIC_APP_URL: env.NEXT_PUBLIC_APP_URL };
+    expect(subscriptionCheckoutReady(pilot)).toBe(false);
+    expect(subscriptionCheckoutReady({ ...pilot, EGGHEAD_LOGIN_ONLY_CANARY: "1" })).toBe(true);
+  });
+  it.each([
+    { VERCEL_ENV: "preview" },
+    { VERCEL_PROJECT_NAME: "beta-egghead" },
+    { VERCEL_PROJECT_PRODUCTION_URL: "beta.egghead.io" },
+    { EGGHEAD_RUNTIME: "beta" },
+    { EGGHEAD_RUNTIME: "local" },
+    { EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: " " },
+    { AUTH_DATABASE_URL: undefined },
+    { AUTH_DATABASE_URL: env.DATABASE_URL },
+    { AUTH_DATABASE_URL: env.SUBSCRIPTION_WRITER_DATABASE_URL },
+    { AUTH_DATABASE_URL: "mysql://login:synthetic@other.connect.psdb.cloud/egghead" },
+    { SEND_EMAILS: "false" },
+    { EGGHEAD_FREE_MODE: "1" },
+    { EGGHEAD_RENEWAL_SEND_ENABLED: "true" },
+    { EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED: undefined },
+    { EGGHEAD_SUBSCRIPTION_WRITER_ENABLED: undefined },
+    { NEXT_PUBLIC_APP_URL: "https://egghead.io/" },
+    { NEXT_PUBLIC_APP_URL: "https://beta.egghead.io" },
+  ])("keeps unsafe or incomplete apex configuration closed %#", (override) => {
+    expect(subscriptionCheckoutReady({ ...active, ...override })).toBe(false);
   });
 });

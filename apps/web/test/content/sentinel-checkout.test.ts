@@ -384,7 +384,7 @@ it("Workshop equivalent Origin retries keep identical parameters and idempotency
 });
 it("membership mapping refusal releases its sessionless reservation before the support redirect", async () => {
   vi.spyOn(console, "error").mockImplementation(() => {});
-  vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://synthetic.invalid");
+  vi.stubEnv("NEXT_PUBLIC_APP_URL", "http://localhost:3008");
   let fields: Record<string, unknown> = {},
     writes = 0;
   const transaction = {
@@ -450,7 +450,7 @@ it("membership mapping refusal releases its sessionless reservation before the s
       priceId: "synthetic",
       quantity: 1,
       country: "US",
-      requestOrigin: "https://synthetic.invalid",
+      requestOrigin: "http://localhost:3008",
     }),
   ).rejects.toBeInstanceOf(ErasureSentinelRefusal);
   expect(writes).toBe(2);

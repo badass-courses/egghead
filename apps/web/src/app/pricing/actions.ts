@@ -36,6 +36,15 @@ export async function startSubscriptionCheckout(formData: FormData) {
   // A submitted form may predate a pause. Refuse the pilot action before
   // auth, data access or a provider call, including on an empty preview.
   if (offer === "individual" && !subscriptionCheckoutReady()) redirect(individualPricing());
+  const requestHeaders = await headers();
+  // Only the configured deployment can accept its checkout form. A request
+  // header may veto a sale, never choose the destination.
+  if (
+    offer === "individual" &&
+    process.env["EGGHEAD_RUNTIME"] === "production" &&
+    `https://${requestHeaders.get("host")}` !== process.env["NEXT_PUBLIC_APP_URL"]
+  )
+    redirect(individualPricing());
   const priceId = formData.get("priceId");
   const plan =
     typeof priceId === "string" && priceId.startsWith("egghead-pro-")
@@ -53,7 +62,6 @@ export async function startSubscriptionCheckout(formData: FormData) {
   if (parsed.status === "invalid") redirect(failureUrl + parsed.error);
   if (parsed.selection.quantity !== 1 && teamEntryReady())
     redirect("/pricing?checkout=team&error=invalid-seats");
-  const requestHeaders = await headers();
   const selections = formData.getAll("discountSelection");
   const keys = formData.getAll("discountKey");
   const discounted = selections.length > 0 || keys.length > 0;

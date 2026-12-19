@@ -212,7 +212,6 @@ export async function getMembershipBillingPortalUrl(userId: string) {
         customerId,
         membership.stripeSubscription.id,
         userId,
-        `${getSiteUrl()}/profile`,
       );
     return await membership.paymentsAdapter.getBillingPortalUrl(
       customerId,

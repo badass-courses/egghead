@@ -24,6 +24,8 @@ export async function teamAction(
 ): Promise<never> {
   if (!teamEntryReady()) redirect(TEAM_PRICING);
   const request = await headers();
+  if (`https://${request.get("host")}` !== process.env["NEXT_PUBLIC_APP_URL"])
+    redirect("/checkout/support");
   const requestOrigin = request.get("origin");
   try {
     membershipCheckoutOrigin(process.env["NEXT_PUBLIC_APP_URL"], requestOrigin, "production");

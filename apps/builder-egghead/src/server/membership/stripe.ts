@@ -5,8 +5,7 @@ import {
 	hostedMembershipCheckout,
 	isMembershipCustomer,
 	membershipCustomerMetadata,
-	MEMBERSHIP_ORIGIN,
-	MEMBERSHIP_PROFILE,
+	type MembershipDestination,
 	PRO_PRODUCT,
 	matchesProTiers,
 	proInterval,
@@ -50,10 +49,10 @@ function sameOrder(tags: Record<string, string> | null, userId: string) {
 		tags['egghead_checkout_id']
 	)
 }
-async function profile(stripe: Client, env: Environment) {
+async function profile(stripe: Client, env: Environment, destination: MembershipDestination) {
 	const id = env['SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION']
 	if (!id || !/^bpc_[a-zA-Z0-9]+$/.test(id)) refuse()
-	return checkProfile(await stripe.billingPortal.configurations.retrieve(id), id)
+	return checkProfile(await stripe.billingPortal.configurations.retrieve(id), id, destination)
 }
 export async function verifyPrice(
 	stripe: Client,
@@ -149,7 +148,8 @@ export async function runPayment(
 	stripe: Client,
 	input: MembershipRequest,
 	requestId: string,
-	env: Environment
+	env: Environment,
+	destination: MembershipDestination
 ) {
 	if (
 		input.action === 'team-checkout' || input.action === 'team-signup-checkout' ||
@@ -159,11 +159,11 @@ export async function runPayment(
 		if ('expiresAt' in input) {
 			const { price } = priceFor(input.quote.localPrice, env)
 			if (price !== input.quote.pinnedPrice) refuse()
-			await profile(stripe, env)
+			await profile(stripe, env, destination)
 		}
-		return teamPayment(stripe, input, env)
+		return teamPayment(stripe, input, env, destination)
 	}
-	if (input.action === 'signup-checkout') return runSignupCheckout(stripe, input, env)
+	if (input.action === 'signup-checkout') return runSignupCheckout(stripe, input, env, destination)
 	if (input.action === 'signup-expire') return runSignupExpire(stripe, input)
 	if (input.action === 'customer') {
 		const customer = await stripe.customers.create(
@@ -188,7 +188,7 @@ export async function runPayment(
 		limit: 100,
 	})
 	if (subscriptions.has_more) refuse()
-	const configuration = await profile(stripe, env)
+	const configuration = await profile(stripe, env, destination)
 	for (const row of subscriptions.data) {
 		if (
 			!row.livemode ||
@@ -208,7 +208,7 @@ export async function runPayment(
 	if (input.action === 'portal') {
 		if (!subscriptions.data.some((row) => row.id === input.subscriptionId)) refuse()
 		const session = await stripe.billingPortal.sessions.create(
-			{ customer: input.customerId, configuration, return_url: MEMBERSHIP_PROFILE },
+			{ customer: input.customerId, configuration, return_url: destination.profile },
 			{ idempotencyKey: 'egghead-pro-portal-' + requestId }
 		)
 		if (
@@ -242,7 +242,7 @@ export async function runPayment(
 		stripePriceId: price,
 		quantity: 1,
 		live: true,
-		origin: MEMBERSHIP_ORIGIN,
+		origin: destination.origin,
 	})
 	const session = await stripe.checkout.sessions.create(params, {
 		idempotencyKey: 'egghead-subscription-checkout:' + input.attempt,

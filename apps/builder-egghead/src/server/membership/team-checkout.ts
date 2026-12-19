@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { isErasureSentinelUser } from '@egghead/core/erasure-sentinel'
 import {
 	hostedTeamCheckout,
+	type MembershipDestination,
 	isMembershipCustomer,
 	isSignupGuestCustomer,
 } from '@egghead/core/membership-offer'
@@ -93,7 +94,8 @@ async function expire(stripe: Client, input: TeamExpiryRequest, product: string)
 export async function teamPayment(
 	stripe: Client,
 	input: TeamCheckoutRequest | TeamExpiryRequest,
-	env: Environment
+	env: Environment,
+	destination: MembershipDestination
 ) {
 	const product = env['EGGHEAD_PRO_PRODUCT']
 	if (!product || !/^prod_[a-zA-Z0-9]+$/.test(product) || !matchesTeamTerms(input)) refuse()
@@ -140,7 +142,7 @@ export async function teamPayment(
 			input.action === 'team-checkout'
 				? 'egghead-subscription-checkout:' + input.attempt
 				: `egghead-signup-checkout:${input.signupIntentId}:${input.attempt}`
-		const created = await stripe.checkout.sessions.create(hostedTeamCheckout(input, customerId), {
+		const created = await stripe.checkout.sessions.create(hostedTeamCheckout(input, customerId, destination.origin), {
 			idempotencyKey,
 		})
 		if (readTeamSession(created, input, customerId, product)?.status !== 'open') refuse()
