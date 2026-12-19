@@ -150,10 +150,11 @@ export function paymentKeys({ userId, intentId, attempt, pin }: PaymentAttempt) 
 
 // Allow a margin inside Stripe's minimum 24-hour idempotency retention.
 // Outside it, only reconciliation can advance the original attempt.
+const replayWindowMs = 23 * 60 * 60 * 1000;
 export function canReplayCreate(started: Date | null, now: Date) {
   if (!started) return false;
   const age = now.getTime() - started.getTime();
-  return age >= 0 && age < 23 * 60 * 60 * 1000;
+  return age >= 0 && age < replayWindowMs;
 }
 
 /** Verified server readback, never browser input. The provider adapter must
@@ -189,4 +190,45 @@ export function observedState(pin: PaymentPin, session: PaymentObservation) {
   if (session.paymentStatus !== "unpaid") return null;
   if (session.status === "expired") return "pay_expired";
   return session.status === "open" ? "pay_open" : null;
+}
+
+const review = z.strictObject({
+  reviewer: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/),
+  reason: z.string().regex(/^[a-zA-Z0-9_-]{1,120}$/),
+});
+const resolution = z.discriminatedUnion("outcome", [
+  review.extend({
+    outcome: z.literal("no_session_created"),
+    checkoutKey: z.string(),
+    verifiedAt: z.date(),
+  }),
+  review.extend({
+    outcome: z.enum(["resume_fulfillment", "refunded_and_cancelled"]),
+    sessionId: z.string().min(1),
+  }),
+]);
+export type PaymentResolution = z.infer<typeof resolution>;
+
+// Trusted operator evidence only. The caller must rule out any in-flight create
+// and verify the exact key with Stripe after replay closes. A timeout, an empty
+// local sessionId or a failed lookup is never evidence of absence.
+export function reviewedPaymentState(
+  row: { state: string; sessionId: string | null; attemptStartedAt: Date | null },
+  checkoutKey: string,
+  input: PaymentResolution,
+  now: Date,
+) {
+  const proof = resolution.safeParse(input).data;
+  if (!proof || !row.attemptStartedAt || !(now >= row.attemptStartedAt)) return null;
+  if (proof.outcome === "no_session_created") {
+    return row.state === "pay_opening" &&
+      row.sessionId === null &&
+      proof.checkoutKey === checkoutKey &&
+      proof.verifiedAt <= now &&
+      proof.verifiedAt.getTime() - row.attemptStartedAt.getTime() >= replayWindowMs
+      ? "pay_expired"
+      : null;
+  }
+  if (row.state !== "pay_parked" || row.sessionId !== proof.sessionId) return null;
+  return proof.outcome === "resume_fulfillment" ? "paid_pending" : "pay_expired";
 }

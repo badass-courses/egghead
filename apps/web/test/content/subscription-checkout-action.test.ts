@@ -259,3 +259,148 @@ it("server action rejects a foreign catalogue mapping before creating a paid ses
   await expect(createMembershipCheckout(input)).rejects.toThrow("outside the egghead catalogue");
   expect(fixture.createSession).not.toHaveBeenCalled();
 });
+
+it("recomputes a regional quote before reserving and pins the original card session on retry", async () => {
+  const { displayDiscount } = await import("../../src/subscriptions/discount-pricing");
+  const { PRO_BANDS, proSeatCents } = await import("@egghead/core/membership-offer");
+  const row = {
+    selection: "ppp",
+    interval: "monthly",
+    amount: { percentOff: 45 },
+    coupon: "regional",
+    duration: { kind: "forever" },
+    expiresAt: null,
+  };
+  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([row]));
+  vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
+  const display = displayDiscount({ ppp: "1" }, "monthly", "SK");
+  if (!display || display === "unavailable") throw new Error("Missing regional offer");
+  const order = {
+    ...input,
+    country: "SK",
+    offer: "individual",
+    productId: "egghead-pro",
+    priceId: "egghead-pro-monthly",
+    discount: { selection: display.selection, key: display.key },
+    quotedCents: String(display.total),
+  };
+  const merchant = {
+    identifier: "prod_local",
+    id: "merchant-product",
+    status: 1,
+    merchantAccountId: "merchant",
+    productId: order.productId,
+  };
+  const price = {
+    id: "price_local",
+    product: merchant.identifier,
+    active: true,
+    livemode: false,
+    type: "recurring",
+    currency: "usd",
+    unit_amount: null,
+    transform_quantity: null,
+    billing_scheme: "tiered",
+    tiers_mode: "volume",
+    recurring: { interval: "month", interval_count: 1, usage_type: "licensed" },
+    tiers: PRO_BANDS.map((up_to) => ({
+      up_to,
+      unit_amount: proSeatCents("monthly", up_to ?? 100),
+    })),
+  };
+  const local = {
+    id: order.priceId,
+    productId: order.productId,
+    status: 1,
+    unitAmount: 25,
+    fields: {
+      offer: { offered: true },
+      stripe: {
+        active: true,
+        supported: false,
+        type: "recurring",
+        currency: "usd",
+        livemode: false,
+        unitAmountMinor: null,
+        recurring: { interval: "month", intervalCount: 1 },
+        identifier: price.id,
+        productIdentifier: merchant.identifier,
+      },
+    },
+  };
+  const services = fixture.services();
+  const coupon = vi.fn(async () => ({
+    id: row.coupon,
+    valid: true,
+    livemode: false,
+    redeem_by: null,
+    amount_off: null,
+    percent_off: 45,
+    currency: null,
+    duration: "forever",
+    duration_in_months: null,
+  }));
+  const open = vi.fn(
+    async (params: { metadata: Record<string, string> }, _options: { idempotencyKey: string }) => ({
+      id: "cs_test",
+      url: "https://checkout.example.test",
+      expires_at: 4102444800,
+      livemode: false,
+      created: 1000,
+      amount_subtotal: 2500,
+      amount_total: 1375,
+      currency: "usd",
+      payment_method_types: ["card"],
+      metadata: params.metadata,
+      total_details: { amount_discount: 1125, amount_tax: 0 },
+    }),
+  );
+  Object.assign(services.configuration, { localPreview: true, productId: order.productId });
+  Object.assign(services.adapter, {
+    getMerchantProductForProductId: async () => merchant,
+    getMerchantPriceForPriceId: async () => ({
+      identifier: price.id,
+      merchantAccountId: "merchant",
+      merchantProductId: merchant.id,
+      priceId: order.priceId,
+      status: 1,
+    }),
+  });
+  Object.assign(services.payments.stripe, {
+    prices: { retrieve: async () => price },
+    coupons: { retrieve: coupon },
+    products: {
+      retrieve: async () => ({
+        id: merchant.identifier,
+        metadata: { site: "egghead.io" },
+        active: true,
+        livemode: false,
+      }),
+    },
+    checkout: { sessions: { create: open } },
+  });
+  for (let i = 0; i < 4; i++) {
+    fixture.services.mockReturnValueOnce(services);
+    fixture.activeProduct.mockResolvedValueOnce({ prices: [local] });
+  }
+  await expect(createMembershipCheckout({ ...order, quotedCents: "1" })).rejects.toThrow();
+  await expect(createMembershipCheckout({ ...order, country: "US" })).rejects.toThrow();
+  expect(fixture.transaction).not.toHaveBeenCalled();
+  expect(coupon).not.toHaveBeenCalled();
+  await expect(createMembershipCheckout(order)).resolves.toMatchObject({ status: "ready" });
+  await expect(createMembershipCheckout(order)).resolves.toMatchObject({ status: "ready" });
+  expect(open.mock.calls[0]).toEqual(open.mock.calls[1]);
+  expect(open.mock.calls[0]?.[0]).toMatchObject({
+    payment_method_types: ["card"],
+    discounts: [{ coupon: row.coupon }],
+    line_items: [{ price: price.id, quantity: 1 }],
+    metadata: {
+      country: "SK",
+      priceId: order.priceId,
+      egghead_discount: expect.stringContaining("1375"),
+    },
+  });
+  vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "0");
+  await expect(createMembershipCheckout(order)).resolves.toMatchObject({ status: "refused" });
+  expect(open).toHaveBeenCalledTimes(2);
+});

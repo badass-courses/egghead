@@ -1,3 +1,4 @@
+import { matchesDiscountPayment } from "@egghead/discounts/stripe";
 import { z } from "zod";
 import { isMembershipCustomer } from "./pilot";
 import { PRO_PRODUCT, proInterval, proSeatCents } from "./public-offer";
@@ -5,6 +6,7 @@ import { PRO_PRODUCT, proInterval, proSeatCents } from "./public-offer";
 const stamp = z.object({
   egghead_checkout: z.literal("membership-v1"),
   egghead_checkout_id: z.uuidv4(),
+  egghead_discount: z.string().optional(),
   client_id: z.literal("").optional(),
   egghead_owner: z.literal("cb"),
   site: z.literal("egghead.io"),
@@ -17,10 +19,11 @@ const stamp = z.object({
 const purchase = z.object({
   livemode: z.boolean(),
   currency: z.literal("usd"),
-  payment_status: z.literal("paid"),
+  payment_status: z.enum(["paid", "no_payment_required"]),
   amount_subtotal: z.number().int().positive(),
   amount_total: z.number().int().positive(),
   metadata: stamp,
+  total_details: z.object({ amount_discount: z.int() }).nullish(),
   customer: z.object({ livemode: z.boolean(), metadata: z.record(z.string(), z.string()) }),
   subscription: z.object({
     livemode: z.boolean(),
@@ -78,7 +81,11 @@ export function matchesProPurchase(
     metadata.organizationId === subscription.metadata.organizationId &&
     metadata.priceId === subscription.metadata.priceId &&
     isMembershipCustomer(customer.metadata, metadata.userId) &&
-    amount_total === amount_subtotal &&
-    amount_total === proSeatCents(cadence, quantity) * quantity,
+    amount_subtotal === proSeatCents(cadence, quantity) * quantity &&
+    (metadata.egghead_discount !== undefined || subscription.metadata.egghead_discount !== undefined
+      ? quantity === 1 && matchesDiscountPayment(expanded, cadence, live)
+      : parsed.data.payment_status === "paid" &&
+        amount_total === amount_subtotal &&
+        !parsed.data.total_details?.amount_discount),
   );
 }

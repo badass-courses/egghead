@@ -1,0 +1,20 @@
+{
+  "name": "@egghead/discounts",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./catalog": "./src/catalog.ts",
+    "./stripe": "./src/stripe.ts",
+    "./policy": "./src/policy.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "typecheck:tsgo": "tsgo --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@coursebuilder/commerce": "0.2.3",
+    "@egghead/core": "workspace:*",
+    "effect": "4.0.0",
+    "zod": "^4.4.3"
+  }
+}

@@ -293,3 +293,49 @@ it("an expired login on a pending checkout keeps the plan without offering anoth
   expect(resumed).toContain('href="/pricing?checkout=individual&amp;plan=monthly&amp;resume=1"');
   expect(resumed).not.toContain("checkout=classic");
 });
+
+it("quotes a signed-in offer, conveys renewal terms, and rejects stacked submissions", async () => {
+  mocks.user.mockResolvedValue({ id: "member", email: "synthetic@example.invalid" });
+  const row = {
+    selection: "coupon:SAVE",
+    coupon: "synthetic-private-id",
+    interval: "monthly",
+    duration: { kind: "once" },
+    expiresAt: null,
+    amount: { amountOffCents: 999 },
+  };
+  vi.stubEnv(
+    "EGGHEAD_PRO_DISCOUNTS",
+    JSON.stringify([row, { ...row, selection: "sale", amount: { percentOff: 20 } }]),
+  );
+  const query = { checkout: "individual", plan: "monthly", coupon: "SAVE" };
+  expect(await page(query)).not.toContain("discountKey");
+  vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
+  const html = await page(query);
+  expect(html).toContain("$15.01");
+  expect(html).toContain("Then $25.00 every month");
+  expect(html).not.toContain(row.coupon);
+  expect(html).toContain('name="quotedCents" value="1501"');
+  const key = html.match(/name="discountKey" value="([a-f0-9]{64})"/)?.[1];
+  if (!key) throw new Error("Missing key");
+  expect(await page({ checkout: "individual", plan: "monthly" })).toContain(
+    'name="quotedCents" value="2000"',
+  );
+  const invalid = [{ coupon: "BAD" }, { ppp: "1" }, { coupon: ["SAVE", "SAVE"] }];
+  const pages = await Promise.all(invalid.map((patch) => page({ ...query, ...patch })));
+  for (const result of pages) expect(result).not.toContain('name="quotedCents"');
+  const fields = form("monthly", 25);
+  fields.set("quotedCents", "1501");
+  fields.set("discountKey", key);
+  fields.set("discountSelection", row.selection);
+  mocks.start.mockResolvedValue({ status: "ready", url: "https://checkout.example.test" });
+  await expect(startSubscriptionCheckout(fields)).rejects.toThrow(
+    "redirect:https://checkout.example.test",
+  );
+  expect(mocks.start).toHaveBeenCalledWith(
+    expect.objectContaining({ discount: { key, selection: row.selection }, quotedCents: "1501" }),
+  );
+  fields.append("discountSelection", "ppp");
+  await expect(startSubscriptionCheckout(fields)).rejects.toThrow("invalid-product");
+  expect(mocks.start).toHaveBeenCalledOnce();
+});

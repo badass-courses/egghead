@@ -1,4 +1,5 @@
 import type { RowDataPacket } from "mysql2";
+import { cacheLife, cacheTag } from "next/cache";
 
 import { createLocalMysqlConnection } from "../db/local-docker";
 import {
@@ -65,9 +66,15 @@ async function contributorRows(): Promise<ContributorRow[]> {
 }
 
 // Stored names can be double-encoded and accented, so matching happens in JS
-// over the repaired names instead of SQL LIKE. The instructor list is small
-// and the query is a cheap local aggregate, so it runs uncached.
+// over the repaired names instead of SQL LIKE. Share one public aggregate
+// across terms. Bound stale names and counts even without a tag invalidation.
 async function allInstructors(): Promise<ResolvedInstructor[]> {
+  "use cache";
+  cacheLife({ stale: 60, revalidate: 60, expire: 300 });
+  cacheTag("egghead-content");
+  cacheTag("egghead-search");
+  cacheTag("egghead-instructors");
+
   const contributors = await contributorRows();
 
   const byKey = new Map<string, ResolvedInstructor>();
