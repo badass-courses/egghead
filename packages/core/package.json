@@ -4,6 +4,7 @@
   "type": "module",
   "exports": {
     "./membership-offer": "./src/membership-offer.ts",
+    "./team-offer": "./src/team-offer.ts",
     "./membership-request": "./src/membership-request.ts",
     "./erasure-read-indexes": "./src/erasure-read-indexes.ts",
     "./erasure-sentinel": "./src/erasure-sentinel.ts",
