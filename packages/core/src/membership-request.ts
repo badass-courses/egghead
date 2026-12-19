@@ -27,6 +27,7 @@ export type MembershipRequest =
       priceId: string;
       country: string;
       stripePriceId: string;
+      discount?: { selection: string; key: string } | undefined;
     }
   | {
       action: "expire";

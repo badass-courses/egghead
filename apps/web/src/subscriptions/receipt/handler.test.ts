@@ -172,6 +172,29 @@ describe("CB payment receipt", () => {
     expect(sent).toContain('"stripeCustomerId":"cus_synthetic"');
     expect(sent).not.toContain("owner@example.invalid");
   });
+  it("receipts a discounted first payment once at the amount collected", async () => {
+    captureLogs();
+    const { deps, send, prepare, states } = world({
+      invoice: invoice({
+        subtotal: 15_000,
+        total: 14_001,
+        amount_paid: 14_001,
+        discounts: ["discount"],
+        total_discount_amounts: [{ amount: 999, discount: "discount" }],
+      }),
+      subscription: subscription({
+        metadata: { site: "egghead.io", egghead_owner: "cb", egghead_discount: "accepted" },
+        discounts: [],
+      }),
+    });
+    expect(await handleReceiptEvent(event(), memo().run, deps)).toEqual({ status: "sent" });
+    const facts = prepare.mock.calls[0]?.[1];
+    expect(facts).toMatchObject({ first: true, amountPaid: 14_001 });
+    expect(facts && receiptEmail(owner.email, facts).text).toContain("$140.01");
+    expect(await handleReceiptEvent(event(), memo().run, deps)).toEqual({ status: "sent-replay" });
+    expect(states.size).toBe(1);
+    expect(send).toHaveBeenCalledOnce();
+  });
   it.each([
     ["subscription_cycle", false],
     ["subscription_update", false],

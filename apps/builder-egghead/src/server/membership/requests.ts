@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { MEMBERSHIP_APEX, MEMBERSHIP_ORIGIN, membershipDestination } from '@egghead/core/membership-offer'
+import { discountRequest } from '@egghead/discounts/catalog'
 import { isErasureSentinelUser } from '@egghead/core/erasure-sentinel'
 import {
 	MEMBER_PATH,
@@ -41,6 +42,7 @@ const payment = z.discriminatedUnion('action', [
 	z.strictObject({
 		action: z.literal('checkout'),
 		apex: z.literal(true).optional(),
+		discount: discountRequest.optional(),
 		...order,
 		priceId: z.enum(['egghead-pro-annual', 'egghead-pro-monthly', 'egghead-pro-quarterly']),
 		stripePriceId: z.string().regex(/^price_[a-zA-Z0-9]+$/),
@@ -143,6 +145,12 @@ export async function handleMembershipRequest(
 		) return refuse(503)
 		// Pausing new sales keeps the existing member's portal available.
 		if (operation.action !== 'portal' && env['EGGHEAD_MEMBERSHIP_SALES'] !== '1') return refuse(503)
+		if (
+			operation.action === 'checkout' &&
+			operation.discount &&
+			env['EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED'] !== '1'
+		)
+			return refuse(503)
 		// Native signup has its own default-off switch on both apps.
 		if (
 			(operation.action === 'signup-checkout' || operation.action === 'signup-expire') &&

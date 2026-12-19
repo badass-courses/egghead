@@ -1,3 +1,4 @@
+import { discountKey, resolveDiscount } from '@egghead/discounts/catalog'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { StripePaymentAdapter } from '@coursebuilder/commerce/stripe-provider'
 import {
@@ -158,6 +159,8 @@ function fixture(interval: ProInterval = 'annual') {
 	const readCustomer = vi.fn().mockResolvedValue(customer)
 	const createCustomer = vi.fn().mockResolvedValue(customer)
 	const plans = vi.fn().mockResolvedValue({ data: [], has_more: false })
+	const readCoupon = vi.fn()
+	Object.assign(stripe.coupons, { retrieve: readCoupon })
 	const readPrice = vi.fn().mockResolvedValue(price)
 	const open = vi.fn().mockResolvedValue(session)
 	const lookup = vi.fn().mockResolvedValue(session)
@@ -195,6 +198,7 @@ function fixture(interval: ProInterval = 'annual') {
 	return {
 		price,
 		readPrice,
+		readCoupon,
 		session,
 		order,
 		open,
@@ -792,3 +796,84 @@ it('provisions a distinct apex portal without modifying the pilot or trusting it
 		metadata: apexProfile.metadata,
 	})
 })
+
+it.each(['annual', 'quarterly', 'monthly'] as const)(
+	'validates the %s offer independently and sends one card-only discount',
+	async (interval) => {
+		const { send, open, session, readCoupon, provider, getProfile } = fixture(interval)
+		const row = {
+			selection: 'coupon:SAVE',
+			coupon: 'synthetic',
+			interval,
+			amount: { percentOff: 20 },
+			expiresAt: null,
+			duration: { kind: 'repeating', months: 6 },
+		}
+		const env = {
+			...live,
+			EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: '1',
+			EGGHEAD_PRO_DISCOUNTS: JSON.stringify([row]),
+		}
+		const terms = resolveDiscount(row.selection, interval, sale.country, env)
+		if (!terms) throw new Error('Missing discount')
+		const discount = { selection: row.selection, key: discountKey(terms) }
+		const request = {
+			...sale,
+			priceId: 'egghead-pro-' + interval,
+			stripePriceId: 'price_' + interval,
+			discount,
+		}
+		expect((await send(request)).status).toBe(503)
+		const apexRequest = { ...request, apex: true }
+		expect((await send(apexRequest, apexLive)).status).toBe(503)
+		expect((await send(apexRequest, env)).status).toBe(503)
+		expect((await send({ ...request, discount: { ...discount, total: 1 } }, env)).status).toBe(400)
+		expect((await send({ ...signup, discount }, signupLive)).status).toBe(400)
+		expect(provider).not.toHaveBeenCalled()
+		expect((await send({ ...request, country: 'SK' }, env)).status).toBe(503)
+		const coupon = {
+			id: row.coupon,
+			valid: true,
+			livemode: true,
+			redeem_by: null,
+			amount_off: null,
+			currency: null,
+			percent_off: 20,
+			duration: 'repeating',
+			duration_in_months: 6,
+		}
+		readCoupon.mockResolvedValueOnce({ ...coupon, duration_in_months: 3 }).mockResolvedValue(coupon)
+		expect((await send(request, env)).status).toBe(503)
+		expect(open).not.toHaveBeenCalled()
+		const metadata = { ...session.metadata, egghead_discount: JSON.stringify(terms) }
+		const result = {
+			...session,
+			created: 1234,
+			payment_method_types: ['card'],
+			metadata,
+			amount_subtotal: terms.subtotal,
+			amount_total: terms.total,
+			total_details: { amount_discount: terms.subtotal - terms.total, amount_tax: 0 },
+		}
+		open.mockResolvedValueOnce({ ...result, amount_total: terms.total + 1 }).mockResolvedValue(result)
+		expect((await send(request, env)).status).toBe(503)
+		expect((await send(request, env)).status).toBe(200)
+		expect(open.mock.calls[1]).toEqual(open.mock.calls[0])
+		expect(open.mock.calls[1]?.[0]).toMatchObject({
+			discounts: [{ coupon: row.coupon }],
+			payment_method_types: ['card'],
+			line_items: [{ price: request.stripePriceId, quantity: 1 }],
+			metadata,
+			subscription_data: { metadata },
+		})
+		expect(open.mock.calls[1]?.[0]).not.toHaveProperty('allow_promotion_codes')
+
+		getProfile.mockResolvedValue(apexProfile)
+		expect((await send(apexRequest, { ...env, EGGHEAD_MEMBERSHIP_ORIGIN: apex })).status).toBe(200)
+		expect(open.mock.calls[2]?.[0]).toMatchObject({
+			discounts: [{ coupon: row.coupon }],
+			success_url: apex + '/thanks/subscription?session_id={CHECKOUT_SESSION_ID}',
+			cancel_url: apex + '/pricing?checkout=individual&cancelled=1',
+		})
+	}
+)

@@ -462,3 +462,57 @@ a `native-signup-retention` receipt with its batch count.
 Run `pnpm signup:index:test`, `pnpm signup:mysql-test` and
 `pnpm signup:fulfillment:mysql-test`, plus the canary auth suite
 (`vitest --config vitest.auth.config.ts`).
+
+## Discounted individual checkout
+
+This option starts off. Only signed-in buyers eligible for the individual
+pilot can use it. Guest signup and team purchases keep their existing terms.
+Keep the existing sales, writer, webhook, adapter and identity checks in place.
+
+Both web and builder must have the same server-only `EGGHEAD_PRO_DISCOUNTS`
+JSON array and `EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED=1` to start discounted
+orders. Each row maps one plan and one selection to an existing Stripe coupon.
+For example, this synthetic row takes $9.99 off the first monthly payment.
+
+```json
+[
+  {
+    "selection": "coupon:SAVE",
+    "interval": "monthly",
+    "coupon": "synthetic",
+    "amount": { "amountOffCents": 999 },
+    "duration": { "kind": "once" },
+    "expiresAt": null
+  }
+]
+```
+
+- Set `interval` to `monthly`, `quarterly` or `annual`. Use positive USD cents
+  or an integer `percentOff` from 1 to 99. Leave at least $0.50 to charge on
+  the first invoice so Stripe can collect the USD card payment.
+- `/pricing?checkout=individual&coupon=SAVE` selects `coupon:SAVE`.
+  `&ppp=1` selects `ppp` at the CourseBuilder rate for the Vercel country.
+  Map each supported percentage to its own forever coupon. With neither
+  parameter, `sale` applies automatically when configured for the plan.
+  Explicit choices replace the sale. Unknown or conflicting choices stop checkout.
+- Duration is `once`, `forever` or `{"kind":"repeating","months":3}`.
+  Expiry is a UTC epoch second or null. It closes new sessions at that second.
+  Keep the coupon valid for accepted orders. Use only coupons approved for
+  direct redemption on Pro. Promotion-code restrictions are not evaluated.
+- Before enabling, verify the builder can read the mapped coupons and the web
+  membership reader can retrieve the original invoice with expanded discounts.
+  Rehearse each offer with test-mode Stripe, verify a paid lesson, and update
+  the external checkout monitor and main site routing for discounts.
+- Payment receipts have a [separate rollout](receipt/README.md). If enabled,
+  verify the Pro product or prices are in the receipt catalogue and
+  `egghead-subscription-payment-receipt` receives `invoice.payment_succeeded`.
+  Check the receipt shows the amount paid after the discount and a replay
+  sends no second email. The receipt job uses the renewal database user for the
+  claim table. The membership writer needs no new grants.
+- To pause, turn off the discount switch in both apps. Leave fulfillment
+  running. The original terms travel on the session and subscription.
+  Fulfillment checks regional pricing against those accepted terms even
+  if the country rate changes. A mismatch with the paid invoice raises
+  the existing paid-access alarm.
+
+Run `pnpm discounts:test` for offline catalog and invoice examples.

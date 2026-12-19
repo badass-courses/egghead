@@ -1,3 +1,5 @@
+import { headers } from "next/headers";
+import { discountCountry, displayDiscount } from "../../subscriptions/discount-pricing";
 import Link from "next/link";
 import { isMembershipApex } from "../../membership-host";
 import { isEggheadFreeMode } from "../../free-mode";
@@ -69,6 +71,13 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
         hasLibraryAccess(user.id),
       ])
     : [null, null, false];
+  const country =
+    user?.id &&
+    checkoutAvailable &&
+    query["checkout"] === "individual" &&
+    process.env["EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED"] === "1"
+      ? discountCountry(await headers())
+      : null;
   const options: SubscriptionOption[] = products.flatMap((product) =>
     membershipPrices(product)
       .toSorted((a, b) => (a.fields.offer?.position ?? 0) - (b.fields.offer?.position ?? 0))
@@ -91,6 +100,9 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
           {
             productId: product.id,
             volume,
+            ...(volume && country !== null
+              ? { discount: displayDiscount(query, volume, country) }
+              : {}),
             priceId: price.id,
             name: product.name,
             description: product.fields.description ?? null,
@@ -211,7 +223,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
         <div aria-label="Subscription options" className="mx-auto w-full max-w-[32rem]">
           <SubscriptionOptions
             key={selection?.priceId ?? "default"}
-            individual={individual}
+            individual={individual || country !== null}
             // Native signup replaces the new-account handoff to egghead.io.
             allowClassic={!apex && !user && !interrupted && !nativeSignup}
             nativeSignup={nativeSignup}

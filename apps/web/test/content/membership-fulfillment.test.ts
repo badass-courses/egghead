@@ -1,9 +1,11 @@
+import { resolveDiscount } from "@egghead/discounts/catalog";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { membershipCustomerMetadata } from "@egghead/core/membership-offer";
 import { fulfillMembershipCheckout } from "../../src/subscriptions/checkout-fulfillment";
 
 const calls = vi.hoisted(() => ({
   transaction: vi.fn(),
+  invoice: vi.fn(),
   plans: vi.fn(),
   imported: vi.fn(),
   announced: vi.fn(),
@@ -13,6 +15,7 @@ vi.mock("../../src/subscriptions/catalog", () => ({
     configuration: { live: true },
     payments: {
       stripe: {
+        invoices: { retrieve: calls.invoice },
         customers: {
           list: async () => ({ data: [{ id: "cus_legacy" }], has_more: false }),
           search: async () => ({ data: [], has_more: false }),
@@ -150,4 +153,140 @@ it("an already announced delivery still checks the payment but ignores later pla
   vi.stubEnv("EGGHEAD_PRO_ANNUAL_PRICE", "price_other");
   await expect(fulfill()).rejects.toMatchObject({ code: "checkout-buyer-unverified" });
   expect(calls.transaction).toHaveBeenCalledTimes(1);
+});
+
+function discountedCheckout() {
+  const terms = resolveDiscount(
+    "sale",
+    "annual",
+    "US",
+    {
+      EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: "1",
+      EGGHEAD_PRO_DISCOUNTS: JSON.stringify([
+        {
+          selection: "sale",
+          interval: "annual",
+          coupon: "synthetic",
+          amount: { amountOffCents: 999 },
+          duration: { kind: "once" },
+          expiresAt: 2000,
+        },
+      ]),
+    },
+    1000000,
+  );
+  if (!terms) throw new Error("Missing discount");
+  vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "0");
+  vi.stubEnv("EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED", "0");
+  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", undefined);
+  const stamp = { ...metadata, country: "US", egghead_discount: JSON.stringify(terms) };
+  const session = {
+    ...expanded,
+    created: 1000,
+    payment_method_types: ["card"],
+    amount_total: 14001,
+    metadata: stamp,
+    subscription: { ...plan, metadata: stamp, discounts: [] },
+    invoice: "invoice",
+    total_details: { amount_tax: 0, amount_discount: 999 },
+  };
+  const coupon = {
+    id: "synthetic",
+    livemode: true,
+    amount_off: 999,
+    currency: "usd",
+    percent_off: null,
+    duration: "once",
+    duration_in_months: null,
+  };
+  const invoice = {
+    id: "invoice",
+    status: "paid",
+    billing_reason: "subscription_create",
+    livemode: true,
+    customer: signed.customer,
+    subscription: signed.subscription,
+    currency: "usd",
+    subtotal: 15000,
+    total: 14001,
+    amount_paid: 14001,
+    amount_remaining: 0,
+    starting_balance: 0,
+    ending_balance: 0,
+    discounts: [
+      {
+        id: "discount",
+        promotion_code: null,
+        coupon,
+        subscription: signed.subscription,
+        end: null,
+      },
+    ],
+    total_discount_amounts: [{ amount: 999, discount: "discount" }],
+  };
+  return { session, invoice };
+}
+
+it("delivers the original paid offer after sales close and revalidates it on replay", async () => {
+  const { session, invoice } = discountedCheckout();
+  calls.invoice.mockResolvedValue(invoice);
+  const deliver = () => fulfillMembershipCheckout(signed, snapshot, session);
+  await expect(deliver()).resolves.toBe("committed");
+  expect(calls.invoice).toHaveBeenCalledWith("invoice", { expand: ["discounts"] });
+  calls.announced.mockResolvedValue(true);
+  await expect(deliver()).resolves.toBe("committed");
+  calls.invoice.mockResolvedValue({ ...invoice, amount_paid: 14000 });
+  await expect(deliver()).rejects.toMatchObject({ code: "checkout-offer-mismatch" });
+  expect(calls.transaction).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  { payment_status: "paid", amount_paid: 13001, starting_balance: -1000, ending_balance: 0 },
+  { payment_status: "paid", amount_paid: 0, starting_balance: -14001, ending_balance: 0 },
+  {
+    payment_status: "no_payment_required",
+    amount_paid: 0,
+    starting_balance: -15000,
+    ending_balance: -999,
+  },
+])(
+  "delivers a discounted order with $starting_balance starting credit and $amount_paid collected",
+  async ({ payment_status, ...settlement }) => {
+    const { session, invoice } = discountedCheckout();
+    calls.invoice.mockResolvedValue({ ...invoice, ...settlement });
+    await expect(
+      fulfillMembershipCheckout(signed, snapshot, { ...session, payment_status }),
+    ).resolves.toBe("committed");
+    expect(calls.transaction).toHaveBeenCalledOnce();
+  },
+);
+
+it.each([
+  { amount_paid: 13001 },
+  { amount_paid: 13001, starting_balance: 1000 },
+  { amount_paid: 13001, starting_balance: -1000, ending_balance: -1 },
+  { amount_paid: 13001, starting_balance: -1000, amount_remaining: 1 },
+  { amount_paid: 0, starting_balance: -14001, status: "open" },
+])("holds an unverified discounted invoice before granting access %j", async (patch) => {
+  const { session, invoice } = discountedCheckout();
+  await expect(
+    fulfillMembershipCheckout(signed, snapshot, {
+      ...session,
+      invoice: { ...invoice, ...patch },
+    }),
+  ).rejects.toMatchObject({ code: "checkout-offer-mismatch" });
+  expect(calls.transaction).not.toHaveBeenCalled();
+});
+
+it("requires full credit coverage for a checkout marked no payment required", async () => {
+  const { session, invoice } = discountedCheckout();
+  const payment_status = "no_payment_required";
+  calls.invoice.mockResolvedValue({ ...invoice, amount_paid: 13001, starting_balance: -1000 });
+  await expect(
+    fulfillMembershipCheckout(signed, snapshot, { ...session, payment_status }),
+  ).rejects.toMatchObject({ code: "checkout-offer-mismatch" });
+  await expect(
+    fulfillMembershipCheckout(signed, snapshot, { ...expanded, payment_status }),
+  ).rejects.toMatchObject({ code: "checkout-buyer-unverified" });
+  expect(calls.transaction).not.toHaveBeenCalled();
 });
