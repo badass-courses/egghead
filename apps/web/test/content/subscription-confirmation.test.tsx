@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { checkoutSupportReference } from "../../src/subscriptions/alerts";
 
 const reads = vi.hoisted(() => ({
+  ready: vi.fn(),
   current: vi.fn(),
   access: vi.fn(),
   retrieve: vi.fn(),
@@ -11,6 +12,9 @@ const reads = vi.hoisted(() => ({
 vi.mock("next/server", () => ({ connection: async () => undefined }));
 vi.mock("../../src/coursebuilder/current-user", () => ({
   getCurrentUser: async () => ({ id: "buyer" }),
+}));
+vi.mock("../../src/subscriptions/configuration", () => ({
+  subscriptionCheckoutReady: reads.ready,
 }));
 vi.mock("../../src/subscriptions/catalog", () => ({
   getMembershipServices: () => ({
@@ -116,7 +120,23 @@ it("an unpaid checkout waits for confirmation even if the buyer has another seat
   expect(reads.access).not.toHaveBeenCalled();
 });
 
-it("an expired unpaid checkout returns to the individual offer on either host", async () => {
-  reads.retrieve.mockResolvedValue({ ...paidSession, status: "expired", payment_status: "unpaid" });
-  expect(await confirmation()).toContain('href="/pricing?checkout=individual"');
-});
+it.each([
+  { origin: "https://egghead-web.vercel.app", ready: false, href: "/pricing" },
+  { origin: "https://egghead-web.vercel.app", ready: true, href: "/pricing?checkout=individual" },
+  { origin: "https://egghead.io", ready: true, href: "/pricing" },
+])(
+  "an expired checkout returns to $href on $origin with sales ready=$ready",
+  async ({ origin, ready, href }) => {
+    vi.stubEnv("EGGHEAD_RUNTIME", "production");
+    vi.stubEnv("NEXT_PUBLIC_APP_URL", origin);
+    reads.ready.mockReturnValue(ready);
+    reads.retrieve.mockResolvedValue({
+      ...paidSession,
+      status: "expired",
+      payment_status: "unpaid",
+    });
+    const html = await confirmation();
+    expect(html).toContain("Back to pricing");
+    expect(html).toContain(`href="${href}"`);
+  },
+);

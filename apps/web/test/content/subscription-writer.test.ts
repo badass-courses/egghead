@@ -338,6 +338,17 @@ describe("Apex checkout activation", () => {
     SUBSCRIPTION_BUILDER_HMAC_KEY: "a".repeat(64),
     STRIPE_WEBHOOK_SECRET: "whsec_synthetic",
   };
+  it.each(["AUTH_DATABASE_URL", "DATABASE_URL", "SUBSCRIPTION_WRITER_DATABASE_URL"] as const)(
+    "treats an explicit MySQL default port in %s like an omitted port",
+    (key) => {
+      const withPort = (port: number) => ({
+        ...active,
+        [key]: active[key].replace("/egghead", `:${port}/egghead`),
+      });
+      expect(subscriptionCheckoutReady(withPort(3306))).toBe(true);
+      expect(subscriptionCheckoutReady(withPort(3307))).toBe(false);
+    },
+  );
   it("admits the reviewed apex without the pilot flag and requires it on the pilot", () => {
     expect(subscriptionCheckoutReady(active)).toBe(true);
     const pilot = { ...active, NEXT_PUBLIC_APP_URL: env.NEXT_PUBLIC_APP_URL };

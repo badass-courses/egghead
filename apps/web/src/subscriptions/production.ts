@@ -1,4 +1,5 @@
 import { membershipDestination } from "@egghead/core/membership-offer";
+import { sameMysqlTarget } from "../db/mysql-target";
 import { loginOnlyRequested } from "../membership-host";
 import type { PoolOptions } from "mysql2/promise";
 import { PRO_PRODUCT } from "./public-offer";
@@ -72,8 +73,7 @@ export function subscriptionWriterOptions(env: Environment = process.env) {
     const writer = target(env["SUBSCRIPTION_WRITER_DATABASE_URL"]);
     const user = decodeURIComponent(writer.username);
     if (
-      writer.hostname !== reader.hostname ||
-      writer.pathname !== reader.pathname ||
+      !sameMysqlTarget(writer, reader) ||
       user !== env["SUBSCRIPTION_WRITER_USERNAME"] ||
       [...writer.searchParams].some(([key, value]) => key !== "sslaccept" || value !== "strict")
     )
@@ -117,8 +117,7 @@ export function productionSalesConfigured(env: Environment) {
       loginOnlyRequested(env) &&
       env["EGGHEAD_FREE_MODE"] !== "1" &&
       env["EGGHEAD_RENEWAL_SEND_ENABLED"] !== "true" &&
-      auth.host === reader.host &&
-      auth.pathname === reader.pathname &&
+      sameMysqlTarget(auth, reader) &&
       decodeURIComponent(auth.username) !== decodeURIComponent(reader.username) &&
       env["AUTH_SECRET"]?.trim() &&
       env["SEND_EMAILS"] === "true" &&

@@ -1,3 +1,4 @@
+import { sameMysqlTarget } from "../db/mysql-target";
 import { loginOnlyRequested } from "../membership-host";
 import { getEnv } from "../env";
 import { isReadOnlyBeta } from "../runtime";
@@ -42,10 +43,7 @@ export function requireConstrainedAuth() {
     const reader = new URL(getEnv("DATABASE_URL") ?? "");
     const writer = new URL(getEnv("AUTH_DATABASE_URL") ?? "");
     if (
-      reader.protocol !== "mysql:" ||
-      writer.protocol !== "mysql:" ||
-      reader.host !== writer.host ||
-      reader.pathname !== writer.pathname ||
+      !sameMysqlTarget(reader, writer) ||
       !reader.username ||
       !writer.username ||
       reader.username === writer.username

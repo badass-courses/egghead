@@ -2188,7 +2188,13 @@ it("the own form closes SQL/provider causes before the server-action error surfa
   assertPrivateLogs();
   expect(fixture.sessions.size).toBe(0);
 });
+it("accepts a login writer with the reader’s implicit MySQL port spelled out", async () => {
+  vi.stubEnv("AUTH_DATABASE_URL", "mysql://auth:synthetic@aws.connect.psdb.cloud:3306/egghead");
+  await signIn(MEMBER);
+  expect(sent).toHaveLength(1);
+});
 it.each([
+  "mysql://auth:synthetic@aws.connect.psdb.cloud:3307/egghead",
   "mysql://reader:synthetic@aws.connect.psdb.cloud/egghead",
   "mysql://auth:synthetic@other.connect.psdb.cloud/egghead",
   "mysql://auth:synthetic@aws.connect.psdb.cloud/other",

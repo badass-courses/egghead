@@ -1,3 +1,5 @@
+import { MEMBERSHIP_ORIGIN } from "@egghead/core/membership-offer";
+import { subscriptionCheckoutReady } from "../../../subscriptions/configuration";
 import { individualPricing } from "../../../subscriptions/individual-pricing";
 import Link from "next/link";
 import { isEggheadFreeMode } from "../../../free-mode";
@@ -110,7 +112,15 @@ async function SubscriptionThanks({ searchParams }: Props) {
       ? { href: "/team", text: "Assign team seats" }
       : subscription
         ? { href: "/courses", text: "Browse courses" }
-        : { href: individualPricing(), text: "Back to pricing" };
+        : {
+            href:
+              process.env["EGGHEAD_RUNTIME"] === "production" &&
+              process.env["NEXT_PUBLIC_APP_URL"] === MEMBERSHIP_ORIGIN &&
+              subscriptionCheckoutReady()
+                ? individualPricing()
+                : "/pricing",
+            text: "Back to pricing",
+          };
   return (
     <section aria-labelledby="subscription-thanks-heading" className={panel}>
       <div>

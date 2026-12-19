@@ -14,9 +14,10 @@ const mocks = vi.hoisted(() => ({
   products: vi.fn(),
   start: vi.fn(),
   ready: vi.fn(),
+  headers: vi.fn(),
 }));
 vi.mock("next/headers", () => ({
-  headers: async () => new Headers({ origin: "https://egghead-web.vercel.app" }),
+  headers: mocks.headers,
 }));
 vi.mock("next/navigation", () => ({
   redirect: (path: string) => {
@@ -118,11 +119,34 @@ beforeEach(() => {
   mocks.coverage.mockResolvedValue(false);
   mocks.products.mockResolvedValue([product]);
   mocks.ready.mockReturnValue(true);
+  vi.stubEnv("EGGHEAD_RUNTIME", "production");
+  vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead-web.vercel.app");
+  mocks.headers.mockResolvedValue(
+    new Headers({ host: "egghead-web.vercel.app", origin: "https://egghead-web.vercel.app" }),
+  );
 });
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
 });
+
+it.each(["egghead.io", "evil.example"])(
+  "refuses Host %s before starting a Stripe checkout even with a valid pilot Origin",
+  async (host) => {
+    mocks.headers.mockResolvedValue(
+      new Headers({ host, origin: "https://egghead-web.vercel.app" }),
+    );
+    mocks.user.mockResolvedValue({ id: "member", email: "test@example.invalid" });
+    mocks.start.mockResolvedValue({
+      status: "ready",
+      url: "https://checkout.stripe.com/synthetic",
+    });
+    await expect(startSubscriptionCheckout(form("monthly", 25))).rejects.toThrow(
+      "redirect:/pricing?checkout=individual",
+    );
+    expect(mocks.start).not.toHaveBeenCalled();
+  },
+);
 
 it.each(offers)(
   "preserves $plan through sign-in, selection, expired auth and a refused checkout",
