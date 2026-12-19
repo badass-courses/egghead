@@ -158,9 +158,7 @@ export function teamCheckoutEnabled(env: Record<string, string | undefined> = pr
 }
 
 // Derive every commercial term from the reserved pin, never from the form.
-// Keep the same expiry on retries. Allow one request timeout for transit
-// because Stripe requires at least 30 minutes when it receives the POST.
-export function teamCheckoutRequest({ attempt, buyer, sessionId }: TeamStart): TeamCheckoutRequest {
+export function teamCheckoutRequest({ attempt, buyer, sessionId }: TeamStart) {
   const { pin, startedAt } = attempt;
   const quote = checkedTeamQuote(pin.order);
   if (!startedAt || !quote || quote.mode !== "live" || teamOrderKey(quote) !== pin.orderKey)
@@ -170,13 +168,12 @@ export function teamCheckoutRequest({ attempt, buyer, sessionId }: TeamStart): T
     quantity: quote.quantity,
     orderKey: pin.orderKey,
     sessionId,
-    expiresAt: Math.floor(startedAt.getTime() / 1000) + 1800 + 15,
   };
   if ("userId" in buyer) {
     if (attempt.userId !== buyer.userId) unavailable();
     return {
       ...terms,
-      action: "team-checkout",
+      action: "team-checkout" as const,
       userId: buyer.userId,
       customerId: buyer.customerId,
       organizationId: buyer.organizationId,
@@ -186,7 +183,7 @@ export function teamCheckoutRequest({ attempt, buyer, sessionId }: TeamStart): T
   if (attempt.userId !== null) unavailable();
   return {
     ...terms,
-    action: "team-signup-checkout",
+    action: "team-signup-checkout" as const,
     signupIntentId: attempt.intentId,
     attempt: attempt.attempt,
     email: buyer.email,
@@ -253,7 +250,12 @@ export async function builderTeamCheckout(start: TeamStart) {
     )
       unavailable();
   }
-  const reply = teamReply.safeParse(await submit(input));
+  const { pinTeamExpiry } = await import("./team-attempt-store");
+  const { getMembershipDatabase } = await import("./database");
+  const expiresAt = await pinTeamExpiry(getMembershipDatabase(), start.attempt, start.sessionId);
+  if (!expiresAt) unavailable();
+  const request: TeamCheckoutRequest = { ...input, expiresAt };
+  const reply = teamReply.safeParse(await submit(request));
   if (
     !reply.success ||
     reply.data.orderKey !== input.orderKey ||
@@ -265,7 +267,7 @@ export async function builderTeamCheckout(start: TeamStart) {
   const raw = await services.payments.stripe.checkout.sessions.retrieve(id, {
     expand: ["line_items"],
   });
-  const row = readTeamSession(raw, input, customerId, volume.stripePrice.product);
+  const row = readTeamSession(raw, request, customerId, volume.stripePrice.product);
   if (
     !row ||
     row.id !== id ||
@@ -295,9 +297,7 @@ export async function builderTeamCheckout(start: TeamStart) {
 export async function expireBuilderTeamCheckout(input: TeamExpiryRequest) {
   if (
     (input.action !== "expire-team-checkout" && input.action !== "expire-team-signup-checkout") ||
-    !matchesTeamTerms(input) ||
-    input.quote.pinnedPrice !==
-      process.env["EGGHEAD_PRO_" + input.quote.interval.toUpperCase() + "_PRICE"]
+    !matchesTeamTerms(input)
   )
     unavailable();
   const result = z

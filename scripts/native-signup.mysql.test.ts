@@ -54,6 +54,7 @@ await mapInOrder(
   [
     ...(await migration("0001-legacy-identity-index.sql")),
     ...(await migration("0002-native-signup-intent.sql")),
+    ...(await migration("0003-payment-resolution.sql")),
   ],
   (statement) => db.query(statement),
 );
@@ -1031,7 +1032,7 @@ void test("PR 172 H6: recording a session never shortens an expiry a start refre
 });
 
 // The new payment writer shares the existing physical signup schema and pool.
-const { reservePaymentAttempt, advancePaymentAttempt } =
+const { reservePaymentAttempt, advancePaymentAttempt, pinTeamExpiry } =
   await import("../apps/web/src/subscriptions/team-attempt-store");
 const { paymentKeys } = await import("../apps/web/src/subscriptions/team-attempt");
 const { runNativeSignupRetention } =
@@ -1349,4 +1350,137 @@ void test("a lost commit acknowledgement recovers the committed session and a fa
   assert.ok(next.kind === "inspect");
   assert.equal(next.sessionId, session.sessionId);
   assert.deepEqual(next.attempt, first.attempt);
+});
+
+const reviewCodes = { reviewer: "support_17", reason: "case_42" };
+void test("only verified absence after replay can retire a crashed attempt and its mirror", async () => {
+  const b = await paymentBuyer("crash");
+  await b.register();
+  const start = await b.signed(team());
+  assert.ok(start.kind === "create");
+  const { attempt } = start;
+  const proof = {
+    ...reviewCodes,
+    outcome: "no_session_created",
+    checkoutKey: paymentKeys(attempt).checkout,
+    verifiedAt: late,
+  } as const;
+  const release = () => advancePaymentAttempt(writer, attempt, { kind: "review", proof }, late);
+  assert.equal(
+    await advancePaymentAttempt(
+      writer,
+      attempt,
+      { kind: "review", proof: { ...proof, verifiedAt: NOW } },
+      late,
+    ),
+    null,
+  );
+  assert.equal((await b.signed(team(), late)).kind, "blocked");
+  assert.equal(await release(), "pay_expired");
+  const fresh = await b.signed(team(), late);
+  assert.ok(fresh.kind === "create");
+  assert.notEqual(paymentKeys(fresh.attempt).checkout, proof.checkoutKey);
+  assert.equal(await release(), null);
+  assert.equal(await observe(fresh.attempt, observation(fresh.attempt)), "pay_open");
+  const later = new Date(late.getTime() + DAY);
+  assert.equal(
+    await advancePaymentAttempt(
+      writer,
+      fresh.attempt,
+      {
+        kind: "review",
+        proof: { ...proof, verifiedAt: later, checkoutKey: paymentKeys(fresh.attempt).checkout },
+      },
+      later,
+    ),
+    null,
+  );
+});
+
+void test("a parked payment needs a session-bound audited decision, even after retention", async () => {
+  const b = await paymentBuyer("review");
+  await b.register();
+  const start = await b.signed(team());
+  assert.ok(start.kind === "create");
+  const { attempt } = start;
+  const paid = observation(attempt, "complete");
+  assert.equal(await observe(attempt, paid), "paid_pending");
+  const park = { kind: "parked", sessionId: paid.sessionId } as const;
+  assert.equal(await advancePaymentAttempt(writer, attempt, park, NOW), "pay_parked");
+  assert.equal((await b.signed(team(), late)).kind, "blocked");
+  const proof = {
+    ...reviewCodes,
+    outcome: "resume_fulfillment",
+    sessionId: paid.sessionId,
+  } as const;
+  assert.equal(
+    await advancePaymentAttempt(
+      writer,
+      attempt,
+      { kind: "review", proof: { ...proof, sessionId: "wrong" } },
+      late,
+    ),
+    null,
+  );
+  assert.equal(
+    await advancePaymentAttempt(writer, attempt, { kind: "review", proof }, late),
+    "paid_pending",
+  );
+  assert.equal((await b.signed(team(), late)).kind, "blocked");
+  assert.equal(await advancePaymentAttempt(writer, attempt, park, late), "pay_parked");
+  assert.equal(
+    await advancePaymentAttempt(
+      writer,
+      attempt,
+      { kind: "review", proof: { ...proof, outcome: "refunded_and_cancelled" } },
+      late,
+    ),
+    "pay_expired",
+  );
+  assert.equal((await b.signed(team(), late)).kind, "create");
+  const [rows] = await db.query(
+    "SELECT reviewer,reason,outcome,resolvedAt FROM egghead_PaymentResolution WHERE attemptId=? ORDER BY outcome",
+    [attempt.pin.id],
+  );
+  assert.deepEqual(
+    z
+      .array(
+        z.object({
+          reviewer: z.string(),
+          reason: z.string(),
+          outcome: z.string(),
+          resolvedAt: z.date(),
+        }),
+      )
+      .parse(rows),
+    ["refunded_and_cancelled", "resume_fulfillment"].map((outcome) => ({
+      reviewer: reviewCodes.reviewer,
+      reason: reviewCodes.reason,
+      outcome,
+      resolvedAt: late,
+    })),
+  );
+});
+
+void test("slow preflight cannot consume Stripe's minimum lifetime and retries keep the winner", async () => {
+  const b = await paymentBuyer("slow-preflight");
+  await b.register();
+  const start = await b.signed(team());
+  assert.ok(start.kind === "create");
+  const afterPreflight = new Date(NOW.getTime() + 120000);
+  const first = await pinTeamExpiry(writer, start.attempt, undefined, () => afterPreflight);
+  assert.equal(first, afterPreflight.getTime() / 1000 + 1860);
+  const retry = await b.signed(team(), afterPreflight);
+  assert.ok(retry.kind === "recover");
+  assert.equal(
+    await pinTeamExpiry(
+      writer,
+      retry.attempt,
+      undefined,
+      () => new Date(afterPreflight.getTime() + 25000),
+    ),
+    first,
+  );
+  assert.deepEqual(paymentKeys(retry.attempt), paymentKeys(start.attempt));
+  assert.equal(await pinTeamExpiry(writer, start.attempt, undefined, () => late), null);
 });

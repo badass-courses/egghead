@@ -5,6 +5,10 @@ import { proInterval, teamCheckoutMetadata } from "./membership-offer";
 import type { TeamCheckoutRequest, TeamExpiryRequest } from "./membership-request";
 import { checkedTeamQuote, teamOrderKey } from "./team-offer";
 
+// One minute for Builder checks and the Stripe round trip, plus clock skew.
+export const TEAM_CHECKOUT_TTL_SECONDS = 1800 + 60;
+export const MAX_TEAM_CHECKOUT_TTL_SECONDS = TEAM_CHECKOUT_TTL_SECONDS + 15;
+
 type Operation = TeamCheckoutRequest | TeamExpiryRequest;
 
 export function matchesTeamTerms(input: Operation) {
@@ -114,7 +118,7 @@ export function readTeamSession(
     ) ||
     ("expiresAt" in input && row.expires_at !== input.expiresAt) ||
     row.expires_at - row.created < 1800 ||
-    row.expires_at - row.created > 1830 ||
+    row.expires_at - row.created > MAX_TEAM_CHECKOUT_TTL_SECONDS ||
     (row.url !== null &&
       (!URL.canParse(row.url) || new URL(row.url).origin !== "https://checkout.stripe.com")) ||
     (row.status === "open" && !row.url) ||

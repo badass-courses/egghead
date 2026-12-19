@@ -77,3 +77,16 @@ export const nativeSignupIntents = mysqlTable(
     ),
   }),
 );
+
+export const paymentResolutions = mysqlTable(
+  "PaymentResolution",
+  {
+    id: char("id", { length: 36 }).notNull().primaryKey(),
+    attemptId: char("attemptId", { length: 36 }).notNull(),
+    outcome: varchar("outcome", { length: 32 }).notNull(),
+    reviewer: varchar("reviewer", { length: 80 }).notNull(),
+    reason: varchar("reason", { length: 120 }).notNull(),
+    resolvedAt: datetime("resolvedAt", { mode: "date", fsp: 3 }).notNull(),
+  },
+  (row) => ({ attemptIdx: index("PaymentResolution_attemptId_idx").on(row.attemptId) }),
+);

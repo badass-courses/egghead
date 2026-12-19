@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto'
+import { verifyDiscount } from '@egghead/discounts/catalog'
+import { verifyStripeCoupon, matchesDiscountSession } from '@egghead/discounts/stripe'
 import {
 	hostedMembershipCheckout,
 	isMembershipCustomer,
@@ -153,9 +155,12 @@ export async function runPayment(
 		input.action === 'team-checkout' || input.action === 'team-signup-checkout' ||
 		input.action === 'expire-team-checkout' || input.action === 'expire-team-signup-checkout'
 	) {
-		const { price } = priceFor(input.quote.localPrice, env)
-		if (price !== input.quote.pinnedPrice) refuse()
-		if ('expiresAt' in input) await profile(stripe, env)
+		// Cleanup verifies the original quote against the session's Stripe line.
+		if ('expiresAt' in input) {
+			const { price } = priceFor(input.quote.localPrice, env)
+			if (price !== input.quote.pinnedPrice) refuse()
+			await profile(stripe, env)
+		}
 		return teamPayment(stripe, input, env)
 	}
 	if (input.action === 'signup-checkout') return runSignupCheckout(stripe, input, env)
@@ -218,7 +223,15 @@ export async function runPayment(
 	const { price, interval } = priceFor(input.priceId, env)
 	if (price !== input.stripePriceId) refuse()
 	await verifyPrice(stripe, price, interval, env)
+	const terms = input.discount
+		? verifyDiscount(input.discount, interval, input.country, env)
+		: null
+	if (terms) {
+		const coupon = await stripe.coupons.retrieve(terms.coupon, { expand: ['applies_to'] })
+		verifyStripeCoupon(coupon, terms, true, env['EGGHEAD_PRO_PRODUCT'] ?? '')
+	}
 	const params = hostedMembershipCheckout({
+		...(terms ? { discount: { coupon: terms.coupon, snapshot: JSON.stringify(terms) } } : {}),
 		userId: input.userId,
 		organizationId: input.organizationId,
 		customerId: input.customerId,
@@ -240,7 +253,7 @@ export async function runPayment(
 		session.mode !== 'subscription' ||
 		session.customer !== input.customerId ||
 		session.metadata?.['egghead_checkout_id'] !== input.attempt ||
-		session.amount_total !== proSeatCents(interval, 1) ||
+		(terms ? !matchesDiscountSession(session, terms) : session.amount_total !== proSeatCents(interval, 1)) ||
 		session.currency !== 'usd' ||
 		!session.url ||
 		new URL(session.url).origin !== 'https://checkout.stripe.com'

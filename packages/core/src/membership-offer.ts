@@ -89,6 +89,7 @@ export function hostedMembershipCheckout({
   quantity,
   origin,
   live,
+  discount,
 }: {
   userId: string;
   organizationId: string;
@@ -101,6 +102,7 @@ export function hostedMembershipCheckout({
   quantity: number;
   origin: string;
   live: boolean;
+  discount?: { coupon: string; snapshot: string };
 }) {
   const metadata = {
     site: "egghead.io",
@@ -115,11 +117,13 @@ export function hostedMembershipCheckout({
     egghead_owner: "cb",
     egghead_checkout: "membership-v1",
     egghead_checkout_id: token,
+    ...(discount ? { egghead_discount: discount.snapshot } : {}),
   };
   return {
     mode: "subscription" as const,
     payment_method_types: ["card"] satisfies ["card"],
     line_items: [{ price: stripePriceId, quantity }],
+    ...(discount ? { discounts: [{ coupon: discount.coupon }] } : {}),
     customer: customerId,
     client_reference_id: userId,
     metadata,

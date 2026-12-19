@@ -244,7 +244,10 @@ describe("Payments from the production membership writer", () => {
         attempt,
         requestOrigin: env.NEXT_PUBLIC_APP_URL,
       };
-      const input = teamCheckoutRequest(start);
+      const input = {
+        ...teamCheckoutRequest(start),
+        expiresAt: Math.floor(Date.now() / 1000) + 1860,
+      };
       const params = hostedTeamCheckout(input, buyer.customerId);
       const price = {
         id: quote.pinnedPrice,
@@ -293,7 +296,9 @@ describe("Payments from the production membership writer", () => {
           },
         },
       };
+      vi.doMock("../../src/subscriptions/database", () => ({ getMembershipDatabase: () => ({}) }));
       vi.doMock("../../src/subscriptions/team-attempt-store", () => ({
+        pinTeamExpiry: async () => input.expiresAt,
         personalOrgId: () => order.organizationId,
       }));
       vi.doMock("../../src/subscriptions/catalog", () => ({
@@ -358,6 +363,7 @@ describe("Payments from the production membership writer", () => {
       send.mockImplementationOnce(reply(hosted));
       await expect(builderTeamCheckout(start)).rejects.toThrow();
       vi.stubEnv("EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED", undefined);
+      vi.stubEnv("EGGHEAD_PRO_ANNUAL_PRICE", "price_rotated");
       vi.stubEnv("EGGHEAD_TEAM_CHECKOUT_ENABLED", undefined);
       vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
       const terms = { sessionId: hosted.id, quote, quantity: 5, orderKey: teamOrderKey(quote) };
@@ -383,6 +389,7 @@ describe("Payments from the production membership writer", () => {
   );
   afterEach(() => {
     vi.doUnmock("../../src/subscriptions/team-attempt-store");
+    vi.doUnmock("../../src/subscriptions/database");
     vi.doUnmock("../../src/subscriptions/catalog");
     vi.doUnmock("../../src/subscriptions/volume-price");
     vi.doUnmock("../../src/subscriptions/checkout");

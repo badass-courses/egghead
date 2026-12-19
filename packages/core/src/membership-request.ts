@@ -29,7 +29,7 @@ type SignedBuyer = {
   attempt: string;
 };
 type TeamStart = TeamTerms & {
-  // Frozen when reserving the attempt. Stripe retries require identical params.
+  // Frozen after web preflight. Stripe retries require identical params.
   expiresAt: number;
   // A known session can only be read, never replaced.
   sessionId?: string | undefined;
@@ -57,6 +57,7 @@ export type MembershipRequest =
       priceId: string;
       country: string;
       stripePriceId: string;
+      discount?: { selection: string; key: string } | undefined;
     }
   | {
       action: "expire";

@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { discountRequest } from '@egghead/discounts/catalog'
 import { isErasureSentinelUser } from '@egghead/core/erasure-sentinel'
 import {
 	MEMBER_PATH,
@@ -70,6 +71,7 @@ const payment = z.discriminatedUnion('action', [
 	}),
 	z.strictObject({
 		action: z.literal('checkout'),
+		discount: discountRequest.optional(),
 		...order,
 		priceId: z.enum(['egghead-pro-annual', 'egghead-pro-monthly', 'egghead-pro-quarterly']),
 		stripePriceId: z.string().regex(/^price_[a-zA-Z0-9]+$/),
@@ -170,6 +172,12 @@ export async function handleMembershipRequest(
 		if ((teamSale || cleanup) && !matchesTeamTerms(operation)) return refuse(400)
 		if (teamSale && env['EGGHEAD_TEAM_CHECKOUT_ENABLED'] !== '1') return refuse(503)
 		if (!cleanup && operation.action !== 'portal' && env['EGGHEAD_MEMBERSHIP_SALES'] !== '1')
+			return refuse(503)
+		if (
+			operation.action === 'checkout' &&
+			operation.discount &&
+			env['EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED'] !== '1'
+		)
 			return refuse(503)
 		// Native signup has its own default-off switch on both apps.
 		if (

@@ -314,8 +314,11 @@ await test("Builder's exact team checkout parameters pass the signed and guest p
           requestOrigin: "https://egghead-web.vercel.app",
           buyer: actor ? { ...actor, customerId: customer.id } : { email: customer.email },
         };
-        const input = teamCheckoutRequest(start);
-        assert.deepEqual(teamCheckoutRequest(start), input);
+        const input = {
+          ...teamCheckoutRequest(start),
+          expiresAt: Math.floor(Date.now() / 1000) + 1860,
+        };
+        assert.deepEqual({ ...teamCheckoutRequest(start), expiresAt: input.expiresAt }, input);
         assert.equal(
           paymentKeys(attempt).checkout,
           input.action === "team-checkout"

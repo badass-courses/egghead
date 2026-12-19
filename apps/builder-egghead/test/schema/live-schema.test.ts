@@ -26,6 +26,7 @@ function snapshotColumns(sql: string) {
 // snapshot: once the DDL is applied and the snapshot refreshed, delete it.
 const PENDING_REVIEWED_DDL: Record<string, string> = {
   egghead_NativeSignupIntent: "../../../web/src/signup/migrations/0002-native-signup-intent.sql",
+  egghead_PaymentResolution: "../../../web/src/signup/migrations/0003-payment-resolution.sql",
 };
 const INDEX_WORDS = new Set(["PRIMARY", "UNIQUE", "KEY", "INDEX", "CONSTRAINT", "FOREIGN"]);
 

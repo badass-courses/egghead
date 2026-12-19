@@ -47,6 +47,11 @@ import {
 
 export type Database = ReturnType<typeof getMembershipDatabase>;
 export type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
+const activationReceipt = z.object({
+  version: z.literal(1),
+  quote: z.object({ quantity: z.int().min(2).max(MAX_TEAM_SEATS) }),
+  paidThrough: z.int().positive(),
+});
 const fieldsSchema = z.record(z.string(), z.unknown());
 const idSchema = z.string().min(1).max(191);
 const commandSchema = z.object({ subscriptionId: idSchema, ownerId: idSchema, userId: idSchema });
@@ -544,8 +549,29 @@ export function createSubscriptionStore(
           if (nativeTeam && snapshot.status === "trialing")
             dataError("unsupported-stripe-shape", "A paid team cannot activate on a trial");
           const result = reconcileBilling(stored.state, snapshot, nativeTeam);
-          if (result.status === "applied")
+          if (result.status === "applied") {
+            // A non-paying update can arrive before activation. Only the first
+            // paid observation consumes the original invoice constraint.
+            if (
+              nativeTeam &&
+              stored.fields["teamActivated"] !== true &&
+              stripeSubscriptionGrantsAccess(result.state.status)
+            ) {
+              const receipt = activationReceipt.safeParse(stored.fields["teamCheckout"]);
+              if (
+                !receipt.success ||
+                snapshot.seatsReported !== true ||
+                result.state.seats !== receipt.data.quote.quantity ||
+                result.state.currentPeriodEnd !== receipt.data.paidThrough
+              )
+                dataError(
+                  "checkout-offer-mismatch",
+                  "Team activation differs from the paid invoice",
+                );
+              stored.fields["teamActivated"] = true;
+            }
             change = await persist(transaction, stored, result.state, clock());
+          }
           return {
             status: result.status,
             subscriptionId: local.id,

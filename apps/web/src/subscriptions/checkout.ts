@@ -1,3 +1,5 @@
+import { discountKey, type DiscountTerms } from "@egghead/discounts/catalog";
+import { matchesDiscountSession } from "@egghead/discounts/stripe";
 import { createHash, randomUUID } from "node:crypto";
 import { ErasureSentinelRefusal } from "@egghead/core/erasure-sentinel";
 import { assertCheckoutNotErasureSentinel } from "./erasure-sentinel";
@@ -61,6 +63,7 @@ async function reserveSubscriptionCheckout(
   quantity: number,
   country: string,
   payments: StripePaymentAdapter,
+  discount?: DiscountTerms,
 ) {
   const db = getMembershipDatabase();
   const decide = (confirmedExpiredSessionId?: string) =>
@@ -81,6 +84,7 @@ async function reserveSubscriptionCheckout(
       const current = readCheckoutReservation(fields[CHECKOUT_RESERVATION_FIELD]);
       const decision = decideCheckoutReservation({
         current,
+        discount,
         country,
         now: Math.floor(Date.now() / 1000),
         productId,
@@ -293,6 +297,7 @@ export async function createMembershipCheckout(input: {
   quantity: number;
   offer?: unknown;
   quotedCents?: unknown;
+  discount?: unknown;
   requestOrigin: string | null;
   country: string;
 }) {
@@ -303,6 +308,13 @@ export async function createMembershipCheckout(input: {
   )
     return { status: "refused", reason: "checkout-closed" } as const;
   const { user, productId, priceId, quantity, country } = input;
+  if (
+    input.discount !== undefined &&
+    (productId !== PRO_PRODUCT ||
+      !isIndividualSelection(input.offer, quantity) ||
+      process.env["EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED"] !== "1")
+  )
+    return { status: "refused", reason: "invalid-product" } as const;
   await assertCheckoutNotErasureSentinel(user);
   if (!user.email || !z.email().safeParse(user.email).success) {
     return { status: "refused", reason: "missing-email" } as const;
@@ -353,7 +365,13 @@ export async function createMembershipCheckout(input: {
   // creating an organization, reserving a checkout or contacting a customer.
   const volume =
     productId === PRO_PRODUCT
-      ? await resolveProPrice(services, price, quantity, input.quotedCents)
+      ? await resolveProPrice(
+          services,
+          price,
+          quantity,
+          input.quotedCents,
+          input.discount === undefined ? undefined : { country, offer: input.discount },
+        )
       : null;
   if (configuration.live) {
     if (!productionWriterRequested())
@@ -372,6 +390,7 @@ export async function createMembershipCheckout(input: {
     id: user.id,
     email: user.email,
   });
+  const terms = volume?.terms;
   const checkoutDecision = await reserveSubscriptionCheckout(
     user.id,
     organization.id,
@@ -380,6 +399,7 @@ export async function createMembershipCheckout(input: {
     quantity,
     country,
     payments,
+    terms,
   );
   if (checkoutDecision.kind === "pending") {
     return { status: "refused", reason: "checkout-pending" } as const;
@@ -421,6 +441,7 @@ export async function createMembershipCheckout(input: {
       },
     });
     const order = {
+      ...(terms ? { discount: { coupon: terms.coupon, snapshot: JSON.stringify(terms) } } : {}),
       userId: user.id,
       organizationId: organization.id,
       productId,
@@ -436,6 +457,7 @@ export async function createMembershipCheckout(input: {
     const session = configuration.live
       ? await builderCheckout({
           action: "checkout",
+          ...(terms ? { discount: { selection: terms.selection, key: discountKey(terms) } } : {}),
           userId: user.id,
           organizationId: organization.id,
           priceId,
@@ -447,7 +469,11 @@ export async function createMembershipCheckout(input: {
       : await payments.stripe.checkout.sessions.create(hostedMembershipCheckout(order), {
           idempotencyKey: subscriptionCheckoutIdempotencyKey(checkoutReservation.token),
         });
-    if (!session.url || session.livemode !== configuration.live)
+    if (
+      !session.url ||
+      session.livemode !== configuration.live ||
+      (terms && !configuration.live && !matchesDiscountSession(session, terms))
+    )
       throw new FixedMessageError("Invalid Stripe checkout session");
     await storeSubscriptionCheckoutSession(organization.id, checkoutReservation.token, {
       id: session.id,

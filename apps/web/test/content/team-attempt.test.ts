@@ -7,6 +7,7 @@ import {
 import { expect, it } from "vitest";
 import {
   paymentMirror,
+  reviewedPaymentState,
   canReplayCreate,
   observedState,
   pinPaymentOrder,
@@ -121,4 +122,41 @@ it("refuses extraneous quantity or discount input instead of discarding it", () 
   };
   expect(() => pinPaymentOrder(wrongSingle, id)).toThrow();
   expect(() => pinPaymentOrder(wrongTeam, id)).toThrow();
+});
+
+it("requires post-window Stripe proof for this exact checkout key", () => {
+  const row = { state: "pay_opening", sessionId: null, attemptStartedAt: new Date(0) };
+  const now = new Date(23 * 3600000);
+  const proof = {
+    outcome: "no_session_created",
+    reviewer: "ops",
+    reason: "case_42",
+    checkoutKey: "key",
+    verifiedAt: now,
+  } as const;
+  expect(reviewedPaymentState(row, "key", proof, now)).toBe("pay_expired");
+  for (const change of [
+    { checkoutKey: "other" },
+    { verifiedAt: new Date(1) },
+    { verifiedAt: new Date(now.getTime() + 1) },
+  ])
+    expect(reviewedPaymentState(row, "key", { ...proof, ...change }, now)).toBeNull();
+  for (const change of [
+    { sessionId: "session" },
+    { attemptStartedAt: null },
+    { state: "pay_open" },
+  ])
+    expect(reviewedPaymentState({ ...row, ...change }, "key", proof, now)).toBeNull();
+});
+it("resumes only the reviewed parked session and rejects missing audit codes", () => {
+  const row = { state: "pay_parked", sessionId: "session", attemptStartedAt: new Date(0) };
+  const proof = {
+    outcome: "resume_fulfillment",
+    sessionId: "session",
+    reviewer: "ops",
+    reason: "case_42",
+  } as const;
+  expect(reviewedPaymentState(row, "key", proof, new Date())).toBe("paid_pending");
+  for (const change of [{ sessionId: "other" }, { reviewer: "" }, { reason: "" }])
+    expect(reviewedPaymentState(row, "key", { ...proof, ...change }, new Date())).toBeNull();
 });

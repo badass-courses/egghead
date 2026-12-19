@@ -26,12 +26,7 @@ type ContentIndexConfig = {
 
 type ContentIndexRow = RowDataPacket & {
   id: string;
-  type: string;
   fields: unknown;
-};
-
-type CountRow = RowDataPacket & {
-  total: number | string;
 };
 
 export type ContentIndexItem = {
@@ -116,41 +111,57 @@ const CONTENT_INDEX_CONFIG = {
   },
 } satisfies Record<ContentIndexFamily, ContentIndexConfig>;
 
-function resourceWhereClause(family: ContentIndexFamily, alias = "resource") {
-  if (family === "course") {
-    return {
-      sql: `
-        AND (
-          ${alias}.type = 'course'
-          OR (
-            ${alias}.type = 'post'
-            AND JSON_UNQUOTE(JSON_EXTRACT(${alias}.fields, '$.postType')) = 'course'
-          )
-        )
-      `,
-      params: [],
-    };
+async function readIndexRows(
+  connection: Awaited<ReturnType<typeof createLocalMysqlConnection>>,
+  family: ContentIndexFamily,
+  limit: number,
+) {
+  // Only the static route name goes to Insights, never a request URL.
+  const tag = `/* content-index:getContentIndex ${CONTENT_INDEX_CONFIG[family].canonicalPath} */`;
+  const slug = await contentResourceSlugSql(connection, "resource");
+  const base = `FROM egghead_ContentResource resource
+    WHERE resource.deletedAt IS NULL AND ${slug} IS NOT NULL AND ${slug} != ''`;
+  const postType = "JSON_UNQUOTE(JSON_EXTRACT(resource.fields, '$.postType'))";
+  const published = publishedResourceSql("resource");
+
+  if (family === "course" || family === "lesson") {
+    // Dense lists can stop early on the creation index. Sorting every match
+    // for a window count costs more here than counting separately.
+    const from = `${base}
+      AND resource.type IN ('${family}', 'post')
+      AND (resource.type = '${family}' OR ${postType} = '${family}')
+      ${published}`;
+    const [[count]] = await connection.execute<(RowDataPacket & { total: number | string })[]>(
+      `SELECT ${tag} COUNT(*) AS total ${from}`,
+    );
+    const [rows] = await connection.execute<ContentIndexRow[]>(
+      `SELECT ${tag} resource.id, resource.fields ${from}
+       ORDER BY resource.createdAt DESC LIMIT ${limit}`,
+    );
+    return { rows, totalCount: Number(count?.total ?? 0) };
   }
 
-  if (family === "lesson") {
-    return {
-      sql: `
-        AND (
-          ${alias}.type = 'lesson'
-          OR (
-            ${alias}.type = 'post'
-            AND JSON_UNQUOTE(JSON_EXTRACT(${alias}.fields, '$.postType')) = 'lesson'
-          )
-        )
-      `,
-      params: [],
-    };
-  }
-
-  return {
-    sql: `AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(${alias}.fields, '$.postType')), ${alias}.type) = ?`,
-    params: [family],
-  };
+  // Archives honor postType on *any* raw type. When fewer than limit
+  // qualify, a reverse createdAt walk visits the whole catalog a second
+  // time. Count and sort narrow rows once, then fetch just the page by ID.
+  const [rows] = await connection.execute<(ContentIndexRow & { total: number | string })[]>(
+    `
+      SELECT ${tag} page.id, page.total, detail.fields
+      FROM (
+        SELECT /*+ NO_ORDER_INDEX(resource createdAt_idx) */
+          resource.id, resource.createdAt, COUNT(*) OVER () AS total
+        ${base}
+          AND COALESCE(${postType}, resource.type) = ?
+          ${published}
+        ORDER BY resource.createdAt DESC, resource.id DESC
+        LIMIT ${limit}
+      ) page
+      JOIN egghead_ContentResource detail ON detail.id = page.id
+      ORDER BY page.createdAt DESC, page.id DESC
+    `,
+    [family],
+  );
+  return { rows, totalCount: Number(rows[0]?.total ?? 0) };
 }
 
 function hrefForContentIndexItem(
@@ -219,39 +230,11 @@ export async function getContentIndex(family: ContentIndexFamily): Promise<Conte
   cacheTag(`egghead-content-index:${family}`);
 
   const config = CONTENT_INDEX_CONFIG[family];
-  const where = resourceWhereClause(family, "resource");
   const connection = await createLocalMysqlConnection();
   const limit = Math.max(1, Math.floor(config.limit));
 
   try {
-    const resourceSlugSql = await contentResourceSlugSql(connection, "resource");
-    const [countRows] = await connection.execute<CountRow[]>(
-      `
-        SELECT COUNT(*) AS total
-        FROM egghead_ContentResource resource
-        WHERE resource.deletedAt IS NULL
-          ${publishedResourceSql("resource")}
-          AND ${resourceSlugSql} IS NOT NULL
-          AND ${resourceSlugSql} != ''
-          ${where.sql}
-      `,
-      where.params,
-    );
-    const [rows] = await connection.execute<ContentIndexRow[]>(
-      `
-        SELECT resource.id, resource.type, resource.fields
-        FROM egghead_ContentResource resource
-        WHERE resource.deletedAt IS NULL
-          ${publishedResourceSql("resource")}
-          AND ${resourceSlugSql} IS NOT NULL
-          AND ${resourceSlugSql} != ''
-          ${where.sql}
-        ORDER BY resource.createdAt DESC
-        LIMIT ${limit}
-      `,
-      where.params,
-    );
-
+    const { rows, totalCount } = await readIndexRows(connection, family, limit);
     const parentCourseSlugs =
       family === "lesson"
         ? await parentCourseSlugsForLessonIds(
@@ -263,7 +246,7 @@ export async function getContentIndex(family: ContentIndexFamily): Promise<Conte
     return {
       ...config,
       family,
-      totalCount: Number(countRows[0]?.total ?? 0),
+      totalCount,
       items: rows
         .map((row) => toContentIndexItem(row, family, parentCourseSlugs.get(row.id)))
         .filter((item): item is ContentIndexItem => item !== null),

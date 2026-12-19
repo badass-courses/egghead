@@ -1,3 +1,4 @@
+import { discountKey, resolveDiscount } from '@egghead/discounts/catalog'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { StripePaymentAdapter } from '@coursebuilder/commerce/stripe-provider'
 import { quoteTeam, teamOrderKey } from '@egghead/core/team-offer'
@@ -162,6 +163,8 @@ function fixture(interval: ProInterval = 'annual') {
 	const readCustomer = vi.fn().mockResolvedValue(customer)
 	const createCustomer = vi.fn().mockResolvedValue(customer)
 	const plans = vi.fn().mockResolvedValue({ data: [], has_more: false })
+	const readCoupon = vi.fn()
+	Object.assign(stripe.coupons, { retrieve: readCoupon })
 	const readPrice = vi.fn().mockResolvedValue(price)
 	const readProduct = vi.fn().mockResolvedValue({ id: price.product, active: true, livemode: true, metadata: { site: "egghead.io" } })
 	Object.assign(stripe.products, { retrieve: readProduct })
@@ -202,6 +205,7 @@ function fixture(interval: ProInterval = 'annual') {
 		price,
 		readPrice,
 		readProduct,
+		readCoupon,
 		session,
 		order,
 		open,
@@ -765,7 +769,7 @@ function teamFixture(signedIn: boolean, interval: ProInterval = 'annual', quanti
 				userId,
 				organizationId,
 				customerId,
-				expiresAt: created + 1800,
+				expiresAt: created + 1860,
 			}
 		: {
 				...terms,
@@ -773,7 +777,7 @@ function teamFixture(signedIn: boolean, interval: ProInterval = 'annual', quanti
 				signupIntentId: intentId,
 				attempt: 2,
 				email: guestEmail,
-				expiresAt: created + 1800,
+				expiresAt: created + 1860,
 			}
 	const params = hostedTeamCheckout(input, buyer.id)
 	const amounts = { amount_total: quote.totalCents, amount_subtotal: quote.totalCents, currency: 'usd' }
@@ -847,6 +851,14 @@ for (const signedIn of [true, false]) {
 				expect(f.close).toHaveBeenCalledTimes(1)
 			}
 		}
+	})
+	it(`team ${flow}: a rotated annual price blocks new starts but the original session can expire`, async () => {
+		const f = teamFixture(signedIn)
+		expect((await f.send(f.input, teamLive)).status).toBe(200)
+		const rotated = { ...teamLive, EGGHEAD_PRO_ANNUAL_PRICE: 'price_rotated' }
+		expect((await f.send(f.input, rotated)).status).toBe(503)
+		expect(await (await f.send(f.cleanup, rotated)).json()).toEqual({ status: 'expired' })
+		expect(f.close).toHaveBeenCalledTimes(1)
 	})
 	it(`team ${flow}: refuses unsigned changes, invalid terms, extra fields and paused starts`, async () => {
 		const f = teamFixture(signedIn)
@@ -1012,3 +1024,72 @@ for (const signedIn of [true, false]) {
 		expect(f.close).toHaveBeenCalledTimes(2)
 	})
 }
+it.each(['annual', 'quarterly', 'monthly'] as const)(
+	'validates the %s offer independently and sends one card-only discount',
+	async (interval) => {
+		const { send, open, session, readCoupon, provider } = fixture(interval)
+		const row = {
+			selection: 'coupon:SAVE',
+			coupon: 'synthetic',
+			interval,
+			amount: { percentOff: 20 },
+			expiresAt: null,
+			duration: { kind: 'repeating', months: 6 },
+		}
+		const env = {
+			...live,
+			EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: '1',
+			EGGHEAD_PRO_DISCOUNTS: JSON.stringify([row]),
+		}
+		const terms = resolveDiscount(row.selection, interval, sale.country, env)
+		if (!terms) throw new Error('Missing discount')
+		const discount = { selection: row.selection, key: discountKey(terms) }
+		const request = {
+			...sale,
+			priceId: 'egghead-pro-' + interval,
+			stripePriceId: 'price_' + interval,
+			discount,
+		}
+		expect((await send(request)).status).toBe(503)
+		expect((await send({ ...request, discount: { ...discount, total: 1 } }, env)).status).toBe(400)
+		expect((await send({ ...signup, discount }, signupLive)).status).toBe(400)
+		expect(provider).not.toHaveBeenCalled()
+		expect((await send({ ...request, country: 'SK' }, env)).status).toBe(503)
+		const coupon = {
+			id: row.coupon,
+			valid: true,
+			livemode: true,
+			redeem_by: null,
+			amount_off: null,
+			currency: null,
+			percent_off: 20,
+			duration: 'repeating',
+			duration_in_months: 6,
+		}
+		readCoupon.mockResolvedValueOnce({ ...coupon, duration_in_months: 3 }).mockResolvedValue(coupon)
+		expect((await send(request, env)).status).toBe(503)
+		expect(open).not.toHaveBeenCalled()
+		const metadata = { ...session.metadata, egghead_discount: JSON.stringify(terms) }
+		const result = {
+			...session,
+			created: 1234,
+			payment_method_types: ['card'],
+			metadata,
+			amount_subtotal: terms.subtotal,
+			amount_total: terms.total,
+			total_details: { amount_discount: terms.subtotal - terms.total, amount_tax: 0 },
+		}
+		open.mockResolvedValueOnce({ ...result, amount_total: terms.total + 1 }).mockResolvedValue(result)
+		expect((await send(request, env)).status).toBe(503)
+		expect((await send(request, env)).status).toBe(200)
+		expect(open.mock.calls[1]).toEqual(open.mock.calls[0])
+		expect(open.mock.calls[1]?.[0]).toMatchObject({
+			discounts: [{ coupon: row.coupon }],
+			payment_method_types: ['card'],
+			line_items: [{ price: request.stripePriceId, quantity: 1 }],
+			metadata,
+			subscription_data: { metadata },
+		})
+		expect(open.mock.calls[1]?.[0]).not.toHaveProperty('allow_promotion_codes')
+	}
+)

@@ -1584,6 +1584,58 @@ for (const signedIn of [true, false])
       });
     }
 
+void test("initial team activation binds quantity and paid-through even after an unpaid update", async () => {
+  const order = await teamFixture(true);
+  const { subscriptionId, userId } = await order.fulfill();
+  const { snapshot: initialBilling, ownership } = order;
+  const extended = initialBilling.currentPeriodEnd + 86400;
+  const mismatch = { code: "checkout-offer-mismatch" };
+  await assert.rejects(
+    teamStore.reconcile({ ...initialBilling, seats: initialBilling.seats + 1 }, ownership),
+    mismatch,
+  );
+  await teamStore.reconcile(
+    {
+      ...initialBilling,
+      status: "incomplete",
+      currentPeriodEnd: null,
+      event: {
+        ...initialBilling.event,
+        id: "evt_pending",
+        observedAt: initialBilling.event.observedAt - 1,
+      },
+    },
+    ownership,
+  );
+  await assert.rejects(
+    teamStore.reconcile({ ...initialBilling, currentPeriodEnd: extended }, ownership),
+    mismatch,
+  );
+  assert.equal(await hasCheckoutSeat(userId, subscriptionId, order.subscription.id), false);
+  await teamStore.reconcile(initialBilling, ownership);
+  assert.equal(await hasCheckoutSeat(userId, subscriptionId, order.subscription.id), true);
+  const renewal = {
+    ...initialBilling,
+    seats: 8,
+    currentPeriodEnd: extended,
+    event: {
+      ...initialBilling.event,
+      kind: "subscription_update" as const,
+      id: "evt_renewal",
+      observedAt: initialBilling.event.observedAt + 1,
+    },
+  };
+  await teamStore.reconcile(renewal, ownership);
+  assert.equal((await getOwnedTeamSubscription(userId))?.totalSeats, 8);
+  assert.deepEqual(
+    await rows(
+      "SELECT UNIX_TIMESTAMP(expiresAt) + 0e0 AS expiry FROM egghead_Entitlement WHERE sourceId=?",
+      [subscriptionId],
+    ),
+    [{ expiry: extended }],
+  );
+});
+
 void test("a verified signed-in native buyer fulfills the reserved team without a Rails id", async () => {
   const order = await teamFixture("native");
   const { userId, subscriptionId } = await order.fulfill();

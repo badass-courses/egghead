@@ -302,6 +302,7 @@ export async function getHomeContent(): Promise<HomeContent> {
           ) AS articles
         FROM egghead_ContentResource resource
         WHERE resource.deletedAt IS NULL
+          AND resource.type IN ('course', 'lesson', 'post')
           ${publishedResourceSql("resource")}
       `,
     );

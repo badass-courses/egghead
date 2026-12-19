@@ -1,3 +1,5 @@
+import { verifyDiscount } from "@egghead/discounts/catalog";
+import { verifyStripeCoupon } from "@egghead/discounts/stripe";
 import { matchesProTiers } from "@egghead/core/membership-offer";
 import type { Price } from "@coursebuilder/core/schemas/price-schema";
 import { z } from "zod";
@@ -73,6 +75,7 @@ export async function resolveProPrice(
   price: Price,
   quantity: number,
   quote: unknown,
+  discount?: { country: string; offer: unknown },
 ) {
   const { adapter, configuration, payments } = services;
   if (configuration.productId !== PRO_PRODUCT) unavailable();
@@ -106,6 +109,18 @@ export async function resolveProPrice(
       stripePrice.id !== process.env["EGGHEAD_PRO_" + cadence.toUpperCase() + "_PRICE"])
   )
     unavailable();
+  if (discount !== undefined) {
+    if (quantity !== 1) unavailable();
+    const terms = verifyDiscount(discount.offer, cadence, discount.country);
+    if (quote !== String(terms.total)) unavailable();
+    if (!configuration.live) {
+      const coupon = await payments.stripe.coupons.retrieve(terms.coupon, {
+        expand: ["applies_to"],
+      });
+      verifyStripeCoupon(coupon, terms, false, stripePrice.product);
+    }
+    return { stripePrice, merchantProduct, terms };
+  }
   if (quote !== String(proSeatCents(cadence, quantity) * quantity)) unavailable();
   return { stripePrice, merchantProduct };
 }
