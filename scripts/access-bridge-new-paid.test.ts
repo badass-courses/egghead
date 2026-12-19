@@ -24,30 +24,18 @@ import {
   paidEvidenceSchema,
 } from "../apps/web/src/access/access-bridge-new-paid";
 
-export async function newPaidFixture() {
-  const f = await bridgeFixture();
-  const now = Date.now() - 500;
+// After the last synthetic purchase on December 9. MySQL callers supply their live read clock.
+const PAID_NOW = Date.parse("2026-12-12T12:00:00Z");
+
+export async function newPaidFixture(now = PAID_NOW) {
+  const f = await bridgeFixture(now);
   const capturedAt = new Date(now).toISOString();
-  Object.assign(f.inputs, {
-    now,
-    pending: Object.assign({}, f.inputs.pending, { generatedAt: capturedAt }),
-    open: Object.assign({}, f.inputs.open, { generatedAt: capturedAt }),
-    exhausted: { capturedAt, pairs: [] },
-  });
-  f.rails = Object.assign({}, f.rails, {
-    manifest: Object.assign({}, f.rails.manifest, { exportedAt: capturedAt }),
-  });
   f.snapshot.users = f.snapshot.users.filter((user) => user.legacyRailsUserId !== "105");
-  const source = f.rails.subscriptions[0];
-  assert.ok(source);
-  // This fixture uses a fresh capture clock, unlike the frozen bridge fixture.
-  // Keep the export and both paid-through proofs on the same active period.
-  const sub = {
-    ...source,
-    quantity: 1,
-    currentPeriodEnd: new Date(now + 30 * 86_400_000).toISOString(),
-  };
-  f.rails = Object.assign({}, f.rails, { subscriptions: [sub] });
+  const sub = f.rails.subscriptions[0];
+  assert.ok(sub);
+  f.rails = Object.assign({}, f.rails, {
+    subscriptions: [Object.assign({}, sub, { quantity: 1 })],
+  });
   const emailHmac = await suppressionHmac("u105@example.test", f.inputs.key);
   const evidence: PaidEvidence = {
     capturedAt,
@@ -157,8 +145,8 @@ await test("binary blocked driver values are strictly normalized before the bann
   );
 });
 
-export async function threePaidFixture() {
-  const f = await newPaidFixture();
+export async function threePaidFixture(now = PAID_NOW) {
+  const f = await newPaidFixture(now);
   const sourceUser = f.rails.users.find((user) => user.railsUserId === "105");
   const sub = f.rails.subscriptions[0];
   const proof = f.evidence.subjects[0];

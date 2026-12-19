@@ -79,7 +79,7 @@ async function physical(
         `CREATE TABLE egghead_${name} (id varchar(191) PRIMARY KEY, userId varchar(255), INDEX(userId)) ENGINE=InnoDB`,
       ),
   );
-  const f = await newPaidFixture();
+  const f = await newPaidFixture(Date.now() - 500);
   if (configure) await configure(f);
   if (boundRailsUserId) {
     const source = f.rails.users.find((user) => user.railsUserId === boundRailsUserId);
@@ -434,7 +434,7 @@ await test("final custody change after writes rolls back both the new person and
 });
 await test("physical target: two people plus one bound person's new account; rollback keeps every person and graph", async () => {
   const p = await physical(async (f) => {
-    Object.assign(f, await threePaidFixture());
+    Object.assign(f, await threePaidFixture(f.inputs.now));
   }, "305");
   try {
     const existingId = projectionIds.user("305");
