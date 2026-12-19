@@ -15,7 +15,7 @@ export const proFixtureProduct = {
 };
 export function proFixturePrice(cadence: ProInterval) {
   return {
-    id: `price_synthetic_pro_${cadence}`,
+    id: `price_syntheticPro${cadence}`,
     product: proFixtureProduct.id,
     livemode: false,
     currency: "usd",

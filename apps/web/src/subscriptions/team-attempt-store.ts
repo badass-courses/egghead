@@ -1,4 +1,4 @@
-// Local rehearsal only. No production entry point or Stripe I/O. A caller
+// Test-mode team writes only. No Stripe I/O under these locks. A caller
 // may act on a decision only after this transaction has committed.
 import { createHash, randomUUID } from "node:crypto";
 import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
@@ -48,7 +48,7 @@ const mirror = z.object({
   pendingUntil: z.literal(Number.MAX_SAFE_INTEGER),
 });
 
-async function lockIdentity(tx: Transaction, identityHmac: string) {
+export async function lockIdentity(tx: Transaction, identityHmac: string) {
   const [row] = await tx
     .select({
       intentId: intents.intentId,
@@ -67,13 +67,17 @@ async function lockIdentity(tx: Transaction, identityHmac: string) {
   return row;
 }
 
-function personalOrgId(userId: string) {
+export function personalOrgId(userId: string) {
   return "egghead-personal-org:" + createHash("sha256").update(userId).digest("hex");
 }
 
 // The existing signed-in reservation and this lock must agree. Even a
 // timed-out v2 reservation needs reconciliation before this writer starts.
-async function lockOrganization(tx: Transaction, userId: string, expectedToken: string | null) {
+export async function lockOrganization(
+  tx: Transaction,
+  userId: string,
+  expectedToken: string | null,
+) {
   const id = personalOrgId(userId);
   const [row] = await tx
     .select({ fields: organization.fields })

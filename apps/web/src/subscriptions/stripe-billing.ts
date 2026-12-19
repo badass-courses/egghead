@@ -1,3 +1,4 @@
+import { isGuestTeamMark, hasTeamMark } from "./team-fulfillment";
 import { PRO_PRODUCT } from "./public-offer";
 import type { PaymentsProviderConfig } from "@coursebuilder/core/types";
 import { z } from "zod";
@@ -28,6 +29,7 @@ const stripeBillingShapeSchema = z
       .passthrough()
       .optional(),
     items: z.object({
+      has_more: z.boolean().optional(),
       data: z
         .array(
           z.object({ quantity: z.number().int().positive().nullable().optional() }).passthrough(),
@@ -51,6 +53,12 @@ export function normalizeStripeBillingSnapshot(
     );
   const billing = parsed.data;
   const quantity = billing.items.data[0]?.quantity;
+  const nativeTeam = hasTeamMark(billing.metadata);
+  if (nativeTeam && (typeof quantity !== "number" || billing.items["has_more"] === true))
+    throw new SubscriptionDataError(
+      "unsupported-stripe-shape",
+      "Team subscription needs one explicit quantity",
+    );
   const snapshot = subscriptionSnapshotSchema.safeParse({
     stripeSubscriptionId: billing.id,
     stripeCustomerId:
@@ -61,8 +69,10 @@ export function normalizeStripeBillingSnapshot(
     status: billing.status,
     ...(billing.created !== undefined &&
     billing.metadata?.["egghead_owner"] === "cb" &&
-    typeof billing.metadata["organizationId"] === "string" &&
-    typeof billing.metadata["userId"] === "string"
+    ((billing.metadata["signup"] === undefined &&
+      typeof billing.metadata["organizationId"] === "string" &&
+      typeof billing.metadata["userId"] === "string") ||
+      isGuestTeamMark(billing.metadata, billing["livemode"]))
       ? { checkoutCreatedAt: billing.created }
       : {}),
     seats: getStripeSubscriptionQuantity(rawSubscription),

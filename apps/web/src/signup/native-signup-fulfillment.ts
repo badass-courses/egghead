@@ -62,6 +62,8 @@ const guestStamp = z
   .passthrough()
   .refine(
     (tags) =>
+      tags["egghead_team"] === undefined &&
+      tags["orderKey"] === undefined &&
       tags["userId"] === undefined &&
       tags["organizationId"] === undefined &&
       tags["client_id"] === undefined,
@@ -123,7 +125,7 @@ function holdBuyer(): never {
 /** A paid guest who needs a person. Thrown inside the transaction so it rolls
  * back, then recorded on the intent and raised as a hold.
  */
-class SignupPark extends Error {
+export class SignupPark extends Error {
   constructor(
     readonly code: Extract<SubscriptionDataErrorCode, `signup-park-${string}`>,
     readonly reason: RailsRouteReason | "already_fulfilled" | "billing",
@@ -226,7 +228,7 @@ export function runtimeNativeFulfillmentDeps(): NativeFulfillmentDeps {
     isSuppressed: (tx, email) => runtimeSuppressionCheck("access", tx)(email),
     billingOverlap: async (email, customer, subscription) => {
       const services = getMembershipServices();
-      if (!services?.configuration.live) holdBuyer();
+      if (!services || services.configuration.live !== productionWriterRequested()) holdBuyer();
       return hasOverlappingBilling(services.payments.stripe, email, customer, subscription);
     },
     existingUserHasMembership: async (userId) =>
@@ -369,57 +371,15 @@ export async function fulfillNativeSignupCheckout(
       if (duplicate && (locked.sessionId !== signed.id || !locked.userId))
         throw new SignupPark("signup-park-overlap", "already_fulfilled");
 
-      // Sol r4 pay p6: a duplicate locks its own user by id, so a redelivery
-      // after that user changed their email is still the same delivery.
-      const [existing] = await tx
-        .select({ id: users.id, email: users.email })
-        .from(users)
-        .where(
-          duplicate && locked.userId ? eq(users.id, locked.userId) : eq(users.email, guest.email),
-        )
-        .limit(1)
-        .for("update");
-      // PR 172 H3: never link or attach to a folded match.
-      if (!duplicate && existing && !storedEmailIs(existing.email, guest.email)) holdBuyer();
-      let userId: string;
-      if (duplicate && locked.userId) {
-        if (existing?.id !== locked.userId) holdBuyer();
-        userId = locked.userId;
-      } else if (!route) {
-        // Read as a replay, but no longer one under the lock.
-        holdBuyer();
-      } else if (route.kind === "existing_cb_account") {
-        if (!existing || existing.id !== known?.id) holdBuyer();
-        // Re-check now that this transaction holds the user row. Signed-in
-        // delivery locks the same row before storing a membership, so one that
-        // got there first has committed and a fresh read sees it. The check
-        // above only spares the lock in the common case.
-        if (await deps.existingUserHasMembership(existing.id))
-          throw new SignupPark("signup-park-existing-billing", "billing");
-        userId = existing.id;
-      } else if (existing) {
-        // Sol r2 pay p6: an account created for this address since the route
-        // read gets the same under-lock billing check as an existing account:
-        // attach the seat to it, or park. Never a second account.
-        if (await deps.existingUserHasMembership(existing.id))
-          throw new SignupPark("signup-park-existing-billing", "billing");
-        userId = existing.id;
-      } else {
-        userId = deps.newUserId();
-        await tx.insert(users).values({
-          id: userId,
-          email: guest.email,
-          fields: route.kind === "cb_link" ? { legacyRailsUserId: route.railsUserId } : {},
-          createdAt: now,
-        });
-      }
-      // Sol r3 pay p6: the identity is bound by now, so suppression (or the
-      // erasure sentinel) parks this intent like the route's suppressed park.
-      if (
-        isErasureSentinelUser({ id: userId, email: guest.email }) ||
-        (await deps.isSuppressed(tx, guest.email))
-      )
-        throw new SignupPark("signup-park-rails", "suppressed");
+      const userId = await resolvePaidBuyerIn(
+        tx,
+        deps,
+        guest.email,
+        route,
+        known?.id,
+        duplicate ? locked.userId : null,
+        now,
+      );
       const { organization } = await ensurePersonalOrganizationIn(tx, {
         id: userId,
         email: guest.email,
@@ -479,4 +439,66 @@ export async function fulfillNativeSignupCheckout(
       return recordPark(deps, { intentId: guest.intentId, identityHmac }, signed.id, error);
     throw error;
   }
+}
+
+/** Recheck the exact account under lock, including a signup that raced payment. */
+export async function resolvePaidBuyerIn(
+  tx: Transaction,
+  deps: NativeFulfillmentDeps,
+  email: string,
+  route: Awaited<ReturnType<typeof resolvePaidSignupRoute>> | null,
+  knownId: string | undefined,
+  replayUserId: string | null,
+  now: Date,
+) {
+  if (route?.kind === "rails") throw new SignupPark("signup-park-rails", route.reason);
+  const duplicate = replayUserId !== null;
+  // Sol r4 pay p6: a duplicate locks its own user by id, so a redelivery
+  // after that user changed their email is still the same delivery.
+  const [existing] = await tx
+    .select({ id: users.id, email: users.email })
+    .from(users)
+    .where(duplicate && replayUserId ? eq(users.id, replayUserId) : eq(users.email, email))
+    .limit(1)
+    .for("update");
+  // PR 172 H3: never link or attach to a folded match.
+  if (!duplicate && existing && !storedEmailIs(existing.email, email)) holdBuyer();
+  let userId: string;
+  if (duplicate && replayUserId) {
+    if (existing?.id !== replayUserId) holdBuyer();
+    userId = replayUserId;
+  } else if (!route) {
+    // Read as a replay, but no longer one under the lock.
+    holdBuyer();
+  } else if (route.kind === "existing_cb_account") {
+    if (!existing || existing.id !== knownId) holdBuyer();
+    // Re-check now that this transaction holds the user row. Signed-in
+    // delivery locks the same row before storing a membership, so one that
+    // got there first has committed and a fresh read sees it. The check
+    // above only spares the lock in the common case.
+    if (await deps.existingUserHasMembership(existing.id))
+      throw new SignupPark("signup-park-existing-billing", "billing");
+    userId = existing.id;
+  } else if (existing) {
+    // Sol r2 pay p6: an account created for this address since the route
+    // read gets the same under-lock billing check as an existing account:
+    // attach the seat to it, or park. Never a second account.
+    if (await deps.existingUserHasMembership(existing.id))
+      throw new SignupPark("signup-park-existing-billing", "billing");
+    userId = existing.id;
+  } else {
+    userId = deps.newUserId();
+    await tx.insert(users).values({
+      id: userId,
+      email: email,
+      fields: route.kind === "cb_link" ? { legacyRailsUserId: route.railsUserId } : {},
+      createdAt: now,
+    });
+  }
+  // Sol r3 pay p6: the identity is bound by now, so suppression (or the
+  // erasure sentinel) parks this intent like the route's suppressed park.
+  if (isErasureSentinelUser({ id: userId, email: email }) || (await deps.isSuppressed(tx, email)))
+    throw new SignupPark("signup-park-rails", "suppressed");
+
+  return userId;
 }

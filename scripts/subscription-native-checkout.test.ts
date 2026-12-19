@@ -177,3 +177,112 @@ for (const type of [
     assert.equal(signal.stripeCustomerId, "cus_fixture");
   });
 }
+
+const { paidTeam, testQuote } = await import("./team-checkout-fixture");
+const { verifyTeamPurchase } = await import("../apps/web/src/subscriptions/team-fulfillment");
+const { normalizeStripeBillingSnapshot: normalizeTeam } =
+  await import("../apps/web/src/subscriptions/stripe-billing");
+
+for (const signedIn of [false, true]) {
+  void test(`team order binds original line, invoice and buyer (signed in ${signedIn})`, () => {
+    for (const cadence of ["monthly", "quarterly", "annual"] as const)
+      for (const quantity of [2, 5, 100]) {
+        const actor = signedIn ? { userId: "buyer", organizationId: "personal" } : undefined;
+        const {
+          signed,
+          expanded,
+          snapshot,
+          quote,
+          session,
+          invoice,
+          line,
+          item,
+          customer,
+          subscription,
+        } = paidTeam(testQuote(cadence, quantity), actor);
+        const check = (patch: object) =>
+          verifyTeamPurchase(signed, snapshot, { ...expanded, ...patch });
+        assert.deepEqual(check({}).receipt.quote, quote);
+        assert.equal(
+          normalizeTeam(subscription, snapshot.event).checkoutCreatedAt,
+          subscription.created,
+        );
+        assert.throws(
+          () =>
+            normalizeTeam(
+              { ...subscription, items: { data: [{ price: item.price }] } },
+              snapshot.event,
+            ),
+          { code: "unsupported-stripe-shape" },
+        );
+        const metadata = session.metadata;
+        if (!actor)
+          assert.equal(
+            normalizeTeam(
+              { ...subscription, metadata: { ...metadata, orderKey: "bad" } },
+              snapshot.event,
+            ).checkoutCreatedAt,
+            undefined,
+          );
+        const patches = [
+          { currency: "eur" },
+          { amount_total: 0 },
+          { amount_subtotal: 1 },
+          { payment_method_types: ["card", "link"] },
+          { allow_promotion_codes: true },
+          { discounts: [{}] },
+          { status: "open" },
+          { payment_status: "unpaid" },
+          { invoice: { ...invoice, id: "wrong" } },
+          { invoice: { ...invoice, amount_paid: 1 } },
+          { invoice: { ...invoice, status: "open" } },
+          { invoice: { ...invoice, lines: { ...invoice.lines, has_more: true } } },
+          { invoice: { ...invoice, subscription: "other" } },
+          { line_items: { has_more: true, data: [line] } },
+          { line_items: { has_more: false, data: [line, line] } },
+          ...[undefined, 1, 0, 101, 2.5, "5", null].map((value) => ({
+            line_items: { has_more: false, data: [{ ...line, quantity: value }] },
+          })),
+          {
+            line_items: {
+              has_more: false,
+              data: [{ ...line, price: { ...line.price, id: "price_changed" } }],
+            },
+          },
+          {
+            subscription: {
+              ...subscription,
+              items: { has_more: false, data: [{ ...item, quantity: undefined }] },
+            },
+          },
+          ...[
+            { egghead_discount: "" },
+            { quantity: "1" },
+            { bulk: "false" },
+            { egghead_team: "unknown" },
+            { orderKey: "wrong" },
+            { priceId: "other" },
+            { userId: "wrong" },
+            { country: "CA" },
+          ].flatMap((change) => [
+            { metadata: { ...metadata, ...change } },
+            { subscription: { ...subscription, metadata: { ...metadata, ...change } } },
+          ]),
+          ...[
+            { client_id: "legacy" },
+            { site: "other" },
+            { egghead_owner_timeline: "rails@0" },
+            { egghead_owner_generation: "2" },
+            { userId: "other" },
+          ].map((change) => ({
+            customer: { ...customer, metadata: { ...customer.metadata, ...change } },
+          })),
+        ];
+        for (const patch of patches)
+          assert.throws(() => check(patch), { code: "checkout-buyer-unverified" });
+        assert.throws(() => verifyTeamPurchase({ ...signed, metadata: {} }, snapshot, expanded), {
+          code: "checkout-buyer-unverified",
+        });
+      }
+  });
+}

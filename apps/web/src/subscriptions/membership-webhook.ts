@@ -1,3 +1,4 @@
+import { hasTeamMark, teamEvidence } from "./team-fulfillment";
 import { membershipTopic, publishMembershipEvent } from "./membership-events";
 import { reportSubscriptionReceipt, checkoutSupportReference } from "./alerts";
 import { decideEventOwnership } from "./ownership-seam";
@@ -50,6 +51,12 @@ async function publishMembership(event: z.infer<typeof delivery>) {
         egghead_owner: z.string().optional(),
       })
       .parse(session.metadata);
+    const safeMetadata = {
+      ...metadata,
+      ...(hasTeamMark(session.metadata)
+        ? { egghead_team_evidence: teamEvidence(event.data.object) }
+        : {}),
+    };
     await publishMembershipEvent(() =>
       inngest.send({
         id: membershipTopic(event.id),
@@ -62,7 +69,7 @@ async function publishMembership(event: z.infer<typeof delivery>) {
                 ...session,
                 success_url: "",
                 metadata: Object.fromEntries(
-                  Object.entries(metadata).filter(
+                  Object.entries(safeMetadata).filter(
                     (entry): entry is [string, string] => typeof entry[1] === "string",
                   ),
                 ),

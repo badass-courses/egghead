@@ -2484,6 +2484,8 @@ async function exerciseCheckout(
         }),
       );
       const held =
+        // A legacy bulk stamp has no team payment pin.
+        scenario === "pro-team" ||
         scenario === "pro-wrong-amount" ||
         scenario === "pro-wrong-stamp" ||
         scenario === "offer-mismatch" ||
@@ -2663,6 +2665,61 @@ await test("retry exhaustion leaves one redacted hold, never for an already acti
     assert.equal(logged[0]?.includes(id), false);
   } finally {
     alerts.mock.restore();
+  }
+});
+await test("signed team deliveries preserve original invoice and actor evidence without forwarding contact data", async () => {
+  const { paidTeam, testQuote } = await import("./team-checkout-fixture");
+  const { verifyTeamPurchase } = await import("../apps/web/src/subscriptions/team-fulfillment");
+  const { checkoutSessionCompletedEvent } =
+    await import("@coursebuilder/core/schemas/stripe/checkout-session-completed");
+  const order = paidTeam(testQuote("annual", 5));
+  process.env["EGGHEAD_SUBSCRIPTION_PRODUCT_ID"] = PRO_PRODUCT;
+  const stripe = paymentFixture.stripe;
+  const restore = [
+    replaceStripeMethod(stripe.customers, "retrieve", () => order.customer),
+    replaceStripeMethod(stripe.products, "retrieve", () => proFixtureProduct),
+    replaceStripeMethod(stripe.subscriptions, "retrieve", () => order.subscription),
+    replaceStripeMethod(stripe.checkout.sessions, "retrieve", () => ({
+      ...order.expanded,
+      invoice: order.invoice.id,
+    })),
+    replaceStripeMethod(stripe.invoices, "retrieve", (invoiceId) => {
+      assert.equal(invoiceId, order.invoice.id);
+      return order.invoice;
+    }),
+  ];
+  try {
+    const delivered = await signedDelivery(order.event);
+    const signed = checkoutSessionCompletedEvent.parse(delivered.data.stripeEvent).data.object;
+    assert.equal(signed.mode, "subscription");
+    assert.equal(JSON.stringify(delivered).includes(order.customer.email), false);
+    assert.deepEqual(
+      verifyTeamPurchase(signed, order.snapshot, order.expanded).receipt.quote,
+      order.quote,
+    );
+    const forged = await signedDelivery({
+      ...order.event,
+      id: order.event.id + "changed",
+      data: { object: { ...order.session, invoice: "in_other" } },
+    });
+    const other = checkoutSessionCompletedEvent.parse(forged.data.stripeEvent).data.object;
+    assert.equal(other.mode, "subscription");
+    assert.throws(() => verifyTeamPurchase(other, order.snapshot, order.expanded), {
+      code: "checkout-buyer-unverified",
+    });
+    const steps: Parameters<typeof runCheckoutCreation>[1] = {
+      run: async (_name, work, ...args) => JSON.parse(JSON.stringify(await work(...args))),
+      sendEvent: async () => assert.fail("Mismatched invoice must never announce"),
+      waitForEvent: async () => assert.fail("Unexpected wait"),
+    };
+    assert.deepEqual(await runCheckoutCreation(forged.data.stripeEvent, steps, "changed"), {
+      status: "skipped",
+      reason: "checkout-buyer-unverified",
+    });
+    assert.equal(await hasCheckoutReceipt("access-alarm", order.session.id), true);
+  } finally {
+    for (const undo of restore) undo();
+    delete process.env["EGGHEAD_SUBSCRIPTION_PRODUCT_ID"];
   }
 });
 await pool.end();

@@ -12,7 +12,9 @@ const stamp = z.object({
   priceId: z.string(),
   userId: z.string().min(1),
   organizationId: z.string().min(1),
-  bulk: z.enum(["true", "false"]),
+  bulk: z.literal("false"),
+  egghead_team: z.never().optional(),
+  orderKey: z.never().optional(),
 });
 const purchase = z.object({
   livemode: z.boolean(),
@@ -29,7 +31,7 @@ const purchase = z.object({
       has_more: z.literal(false).optional(),
       data: z.tuple([
         z.object({
-          quantity: z.number().int().min(1).max(100),
+          quantity: z.literal(1),
           price: z.object({
             id: z.string().min(1),
             product: z.union([
@@ -70,7 +72,6 @@ export function matchesProPurchase(
     [livemode, subscription.livemode, customer.livemode, price.livemode].every(
       (mode) => mode === live,
     ) &&
-    metadata.bulk === String(quantity > 1) &&
     metadata.priceId === `${PRO_PRODUCT}-${cadence}` &&
     metadata.egghead_checkout_id === subscription.metadata.egghead_checkout_id &&
     metadata.bulk === subscription.metadata.bulk &&

@@ -1,3 +1,6 @@
+import { fulfillTeamCheckout } from "../subscriptions/team-checkout-store";
+import { teamCheckoutReady } from "../subscriptions/team-checkout-readback";
+import { holdTeam } from "../subscriptions/team-fulfillment";
 import { membershipTopic } from "../subscriptions/membership-events";
 import { reportSubscriptionReceipt, checkoutSupportReference } from "../subscriptions/alerts";
 import { RetryAfterError, type GetStepTools } from "inngest";
@@ -79,6 +82,7 @@ function waitForDeletionRecord(
 }
 
 const checkoutRows = z.object({
+  team: z.literal(true).optional(),
   subscriptionId: z.string(),
   userId: z.string(),
   /** Set only by native signup fulfilment: the new member gets a welcome link. */
@@ -361,6 +365,11 @@ export function checkoutAnnouncer(
         if (await hasCheckoutReceipt("announcement", sessionId)) return false;
         if (!(await hasCheckoutSeat(rows.userId, rows.subscriptionId, stripeSubscriptionId)))
           return "missing-seat" as const;
+        if (
+          rows.team &&
+          !(await teamCheckoutReady(rows.userId, rows.subscriptionId, stripeSubscriptionId))
+        )
+          return "missing-seat" as const;
         const claim = await claimCheckoutReceipt(
           "activation",
           sessionId,
@@ -389,7 +398,15 @@ export function checkoutAnnouncer(
     );
     // Once per session: a replayed webhook finds the announcement receipt
     // above and never reaches this step again.
-    await welcome(rows, async (name, work) => welcomeOutcome.parse(await steps.run(name, work)));
+    await welcome(rows, async (name, work) =>
+      welcomeOutcome.parse(
+        await steps.run(name, async () => {
+          const sent = await work();
+          if (rows.team && sent === "skipped") throw new Error("Paid team welcome unavailable");
+          return sent;
+        }),
+      ),
+    );
     return "announced";
   };
 }
@@ -411,6 +428,17 @@ export async function runCheckoutCreation(
       const expanded = await requireProvider().options.paymentsAdapter.getCheckoutSession(
         session.id,
       );
+      if (session.metadata?.["egghead_team_evidence"]) {
+        const order = z
+          .object({ invoice: z.string().min(1) })
+          .passthrough()
+          .safeParse(expanded);
+        if (!order.success || session.metadata["egghead_team_evidence"] === "invalid") holdTeam();
+        const invoice = await requireProvider().options.paymentsAdapter.getInvoice(
+          order.data.invoice,
+        );
+        return fulfillTeamCheckout(session, snapshot, { ...order.data, invoice });
+      }
       // A native signup guest has no user yet; its strict branch creates one.
       return isNativeSignupCheckout(expanded)
         ? fulfillNativeSignupCheckout(session, snapshot, expanded)

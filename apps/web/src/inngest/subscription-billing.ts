@@ -599,6 +599,9 @@ export async function handleSubscriptionBillingEvent(
     ["invoice.paid", "invoice.payment_succeeded", "customer.subscription.created"].includes(
       event.data.signal?.type ?? "",
     );
+  // Native guest teams carry a validated checkout time before an owner
+  // exists. Only the absence of that clock permits the separate handover wait.
+  const nativeCheckout = snapshot.checkoutCreatedAt !== undefined;
   const checkoutWindowExpired =
     snapshot.checkoutCreatedAt !== undefined &&
     (deps.now?.() ?? Date.now()) >= snapshot.checkoutCreatedAt * 1000 + CHECKOUT_ROW_WAIT_MS;
@@ -607,15 +610,13 @@ export async function handleSubscriptionBillingEvent(
     "reconcile subscription",
     () => deps.reconcile(snapshot, { owner: "cb", stripeCustomerId: routing.stripeCustomerId }),
     detail,
-    canRaceCheckout && snapshot.checkoutCreatedAt !== undefined && !checkoutWindowExpired
-      ? "retry"
-      : "acknowledge",
+    canRaceCheckout && nativeCheckout && !checkoutWindowExpired ? "retry" : "acknowledge",
   );
   if (reconciled.status === "not-ready") {
     // Not a checkout: a handed-over team whose adoption has not written its row.
     const customer = routing.stripeCustomerId;
     const handedOver =
-      waitForHandedOverRow && snapshot.checkoutCreatedAt === undefined && customer !== null
+      waitForHandedOverRow && !nativeCheckout && customer !== null
         ? await awaitHandedOverRow(run, {
             owns: () => deps.ownsCustomerNow(customer, deps.now?.() ?? Date.now()),
             wait: waitForHandedOverRow,

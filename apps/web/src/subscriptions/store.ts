@@ -490,7 +490,7 @@ export function createSubscriptionStore(
       // REPEATABLE READ snapshot before the row lock, so later plain reads would
       // miss changes committed while this transaction waited for the lock.
       const matches = await database
-        .select({ id: subscription.id })
+        .select({ id: subscription.id, fields: subscription.fields })
         .from(merchantSubscription)
         .innerJoin(subscription, eq(subscription.merchantSubscriptionId, merchantSubscription.id))
         .where(eq(merchantSubscription.identifier, snapshot.stripeSubscriptionId))
@@ -501,6 +501,10 @@ export function createSubscriptionStore(
           stripeSubscriptionId: snapshot.stripeSubscriptionId,
           reconciledSubscriptionId: matches[0]?.id,
         });
+      if (matches.length > 1 && stripeSubscriptionGrantsAccess(snapshot.status)) {
+        if (matches.some((row) => row.fields?.["teamCheckout"] !== undefined))
+          dataError("subscription-identity-collision", "Multiple native team subscriptions");
+      }
       const local = matches[0];
       let change: CapacityChange = null;
       const reconciled = await retryLockConflicts(() => {
@@ -536,7 +540,10 @@ export function createSubscriptionStore(
               "unsupported-stripe-shape",
               "A team subscription's Stripe item has no quantity",
             );
-          const result = reconcileBilling(stored.state, snapshot);
+          const nativeTeam = stored.fields["teamCheckout"] !== undefined;
+          if (nativeTeam && snapshot.status === "trialing")
+            dataError("unsupported-stripe-shape", "A paid team cannot activate on a trial");
+          const result = reconcileBilling(stored.state, snapshot, nativeTeam);
           if (result.status === "applied")
             change = await persist(transaction, stored, result.state, clock());
           return {
