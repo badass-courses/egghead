@@ -3,7 +3,20 @@ import { char, datetime, index, int, uniqueIndex, varchar } from "drizzle-orm/my
 
 import { mysqlTable } from "./mysql-table";
 
-/** States a guest signup intent moves through. Only these strings are stored. */
+/** Distinct from legacy click states. Old claims and the old retention
+ * allowlist cannot take over or delete an unresolved payment. */
+export const PAYMENT_STATES = [
+  "pay_opening",
+  "pay_open",
+  "paid_pending",
+  "pay_parked",
+  "pay_fulfilled",
+  "pay_expired",
+] as const;
+export function isPaymentState(state: string) {
+  return PAYMENT_STATES.some((value) => value === state);
+}
+
 export const NATIVE_SIGNUP_INTENT_STATES = [
   "started",
   /** A click owns the current attempt and is creating its Stripe session. */
@@ -11,10 +24,11 @@ export const NATIVE_SIGNUP_INTENT_STATES = [
   "session_open",
   "fulfilled",
   "parked",
+  ...PAYMENT_STATES,
 ] as const;
 
 /**
- * One row per guest buyer identity, from the signed-out start to paid
+ * One row per buyer identity, from the signed-out start to paid
  * fulfilment. The reviewed DDL is apps/web/src/signup/migrations/
  * 0002-native-signup-intent.sql; this definition mirrors it for the
  * membership writer and local schema pushes.
@@ -36,8 +50,9 @@ export const nativeSignupIntents = mysqlTable(
      * attempt, or a takeover, writes it; a restart never moves it.
      */
     attemptStartedAt: datetime("attemptStartedAt", { mode: "date", fsp: 3 }),
-    /** The current attempt's Stripe order (JSON: CB price, Stripe price,
-     * country), pinned before its create so any click can replay that create
+    /** Legacy guest order or a versioned payment pin (team-attempt.ts).
+     * Legacy JSON holds CB price, Stripe price and
+     * country, pinned before its create so any click can replay that create
      * under the same idempotency key. No personal data. A new attempt clears it.
      */
     attemptOrder: varchar("attemptOrder", { length: 512 }),
@@ -61,4 +76,17 @@ export const nativeSignupIntents = mysqlTable(
       intent.expiresAt,
     ),
   }),
+);
+
+export const paymentResolutions = mysqlTable(
+  "PaymentResolution",
+  {
+    id: char("id", { length: 36 }).notNull().primaryKey(),
+    attemptId: char("attemptId", { length: 36 }).notNull(),
+    outcome: varchar("outcome", { length: 32 }).notNull(),
+    reviewer: varchar("reviewer", { length: 80 }).notNull(),
+    reason: varchar("reason", { length: 120 }).notNull(),
+    resolvedAt: datetime("resolvedAt", { mode: "date", fsp: 3 }).notNull(),
+  },
+  (row) => ({ attemptIdx: index("PaymentResolution_attemptId_idx").on(row.attemptId) }),
 );

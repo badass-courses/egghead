@@ -5,7 +5,7 @@ import { isSignupGuestCustomer, NATIVE_SIGNUP_MARK } from "@egghead/core/members
 import { and, eq, notInArray } from "drizzle-orm";
 import { z } from "zod";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
-import { nativeSignupIntents } from "../db/native-signup-intents";
+import { nativeSignupIntents, isPaymentState, PAYMENT_STATES } from "../db/native-signup-intents";
 import { merchantCustomer, merchantPrice, merchantProduct, users } from "../db/schema";
 import {
   reportSubscriptionAlert,
@@ -263,7 +263,7 @@ async function recordPark(
         eq(nativeSignupIntents.intentId, bound.intentId),
         // Only the intent this buyer's address started (Sol r2 pay p5).
         eq(nativeSignupIntents.identityHmac, bound.identityHmac),
-        notInArray(nativeSignupIntents.state, ["fulfilled", "parked"]),
+        notInArray(nativeSignupIntents.state, ["fulfilled", "parked", ...PAYMENT_STATES]),
       ),
     );
   reportSubscriptionAlert("signup-parked", {
@@ -313,7 +313,7 @@ export async function fulfillNativeSignupCheckout(
     .from(nativeSignupIntents)
     .where(eq(nativeSignupIntents.intentId, guest.intentId))
     .limit(1);
-  if (!bound || bound.identityHmac !== identityHmac) holdBuyer();
+  if (!bound || isPaymentState(bound.state) || bound.identityHmac !== identityHmac) holdBuyer();
   // Sol r3 pay p4: a redelivery of the session that fulfilled this intent is
   // recognised before any pre-lock check, since those would see the seat this
   // session made. The transaction re-checks it under the lock.
@@ -361,7 +361,8 @@ export async function fulfillNativeSignupCheckout(
         .from(nativeSignupIntents)
         .where(eq(nativeSignupIntents.intentId, guest.intentId))
         .for("update");
-      if (!locked || locked.identityHmac !== identityHmac) holdBuyer();
+      if (!locked || isPaymentState(locked.state) || locked.identityHmac !== identityHmac)
+        holdBuyer();
       if (locked.state === "parked")
         throw new SignupPark("signup-park-overlap", "already_fulfilled");
       const duplicate = locked.state === "fulfilled";

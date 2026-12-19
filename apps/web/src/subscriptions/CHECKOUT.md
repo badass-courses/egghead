@@ -425,6 +425,30 @@ after web, so a click already past web's check is not refused mid-way. Keep
 the worker, writer, webhook and retention job running exactly as for a sales
 pause.
 
+### Shared buyer lock (local rehearsal only)
+
+Team sales remain off. The local `team-attempt-store.ts` writer uses the
+existing 0002 table. Its versioned order fits the 512-byte ASCII column.
+No schema change is needed. Before enabling a producer, deploy compatible
+readers and retention first, reconcile old individual reservations and switch
+all entry points together. The live checkout paths still use their existing
+writers. A missing or unrecognised binding requires review.
+
+Reserve under the normalized identity lock, then check the buyer and personal
+organization. Commit before calling the provider. A retry of the same order
+can replay its pinned parameters and original keys for less than 23 hours.
+After that, reconcile the original attempt. Never release it on a timeout.
+Read an open session back before resuming. A new order needs confirmed
+unpaid expiry of the previous session. A completion freezes starts until
+fulfillment or review. The organization holds only a pending reservation
+with an opaque reference, so older signed-in readers also wait.
+
+For versioned payments, routine cleanup clears expired email and deletes only
+resolved attempts (`pay_expired` and `pay_fulfilled`) after the grace period.
+Opening, open, paid-pending and parked attempts keep their lock. Erasure
+still removes identity rows and clears personal organization fields.
+The retention schedule below describes legacy guest intents.
+
 ### Retention
 
 The `native-signup-retention` Inngest function runs it daily on egghead-web,
@@ -516,3 +540,18 @@ For example, this synthetic row takes $9.99 off the first monthly payment.
   the existing paid-access alarm.
 
 Run `pnpm discounts:test` for offline catalog and invoice examples.
+
+### Manual payment recovery
+
+Apply the reviewed 0003 payment resolution migration before using the staff
+operation. A retry cannot clear an unresolved attempt. Use opaque staff and
+case codes with the review evidence in `advancePaymentAttempt`.
+
+- For a lost create, reconcile a known Stripe session by readback. Only attest
+  `no_session_created` after 23 hours, once Stripe confirms no session for
+  this exact checkout key and no request is outstanding. Uncertainty keeps the lock.
+- For a parked session, use `resume_fulfillment` to retry the original paid
+  order under the same lock. Release for a new purchase only after verifying
+  the refund and cancellation with `refunded_and_cancelled`.
+
+The audit insert, state change and signed-in reservation update commit together.

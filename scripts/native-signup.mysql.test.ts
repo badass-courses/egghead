@@ -4,6 +4,13 @@
 // the membership writer, so every statement is checked against its allowlist.
 // SIGNUP_MYSQL_TEST_URL=mysql://root@127.0.0.1:3306/ pnpm signup:mysql-test
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { quoteTeam } from "@egghead/core/team-offer";
+import type {
+  PaymentOrder,
+  PaymentAttempt,
+  PaymentObservation,
+} from "../apps/web/src/subscriptions/team-attempt";
 import { readFile } from "node:fs/promises";
 import { after, test } from "node:test";
 import mysql from "mysql2/promise";
@@ -47,6 +54,7 @@ await mapInOrder(
   [
     ...(await migration("0001-legacy-identity-index.sql")),
     ...(await migration("0002-native-signup-intent.sql")),
+    ...(await migration("0003-payment-resolution.sql")),
   ],
   (statement) => db.query(statement),
 );
@@ -1021,4 +1029,414 @@ void test("PR 172 H6: recording a session never shortens an expiry a start refre
   if (!second) return;
   assert.equal(await record(second, "cs_test_h6b"), true);
   assert.equal((await attemptOf(other))?.expiresAt, "2026-12-17 12:00:00.000");
+});
+
+// The new payment writer shares the existing physical signup schema and pool.
+const { reservePaymentAttempt, advancePaymentAttempt } =
+  await import("../apps/web/src/subscriptions/team-attempt-store");
+const { paymentKeys } = await import("../apps/web/src/subscriptions/team-attempt");
+const { runNativeSignupRetention } =
+  await import("../apps/web/src/inngest/native-signup-retention");
+const single = {
+  kind: "individual",
+  mode: "test",
+  interval: "monthly",
+  country: "US",
+  pinnedPrice: "price_monthly",
+  totalCents: 2500,
+  discountKey: null,
+} as const;
+function team(quantity = 5, interval = "annual"): PaymentOrder {
+  const quote = quoteTeam(
+    { interval, quantity },
+    { mode: "test", country: "US", pinnedPrice: "price_" + interval },
+  );
+  assert.ok(quote);
+  return { kind: "team", quote };
+}
+async function paymentBuyer(label: string) {
+  process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] = "synthetic-payment-fixture-key";
+  const email = `payment-${label}@example.invalid`;
+  const id = await signupIdentityHmac(email);
+  const userId = "buyer-" + label;
+  const organizationId =
+    "egghead-personal-org:" + createHash("sha256").update(userId).digest("hex");
+  const register = async () => {
+    await db.query("INSERT INTO egghead_User (id,email) VALUES (?,?)", [userId, email]);
+    await db.query(
+      "INSERT INTO egghead_Organization (id,name,personalOrganizationUserId) VALUES (?,?,?)",
+      [organizationId, "egghead-personal:" + userId, userId],
+    );
+    await db.query(
+      "INSERT INTO egghead_OrganizationMembership (id,organizationId,userId,invitedById) VALUES (?,?,?,?)",
+      ["om-" + userId, organizationId, userId, userId],
+    );
+  };
+  const signed = (order: PaymentOrder, now = NOW) =>
+    reservePaymentAttempt(writer, {
+      buyer: { kind: "signed", userId, organizationId },
+      email: " " + email.toUpperCase() + " ",
+      order,
+      now,
+    });
+  const link = async (now = NOW) => issued(await issue(id, now, email));
+  const guest = (order: PaymentOrder, linkToken: string, now = NOW) =>
+    reservePaymentAttempt(writer, {
+      buyer: { kind: "guest", linkToken },
+      email,
+      order,
+      now,
+    });
+  return { id, email, register, organizationId, signed, guest, link };
+}
+function observation(
+  attempt: PaymentAttempt,
+  status: PaymentObservation["status"] = "open",
+): PaymentObservation {
+  const { order, id, orderKey } = attempt.pin;
+  return {
+    attemptId: id,
+    orderKey,
+    sessionId: "cs_test_" + id,
+    status,
+    paymentStatus: status === "complete" ? "paid" : "unpaid",
+    quantity: order.quantity,
+    totalCents: order.totalCents,
+    pinnedPrice: order.pinnedPrice,
+    mode: order.mode,
+    currency: "usd",
+  };
+}
+const observe = (attempt: PaymentAttempt, session: PaymentObservation) =>
+  advancePaymentAttempt(writer, attempt, { kind: "readback", session }, NOW);
+const late = new Date(NOW.getTime() + 50 * DAY);
+const sweepPayments = () =>
+  runNativeSignupRetention({
+    writesAllowed: () => true,
+    ready: async () => true,
+    sweep: store.sweepNativeSignupIntents,
+    now: () => late,
+  });
+
+void test("one normalized buyer, four competing checkout paths and a stale guest link", async () => {
+  const b = await paymentBuyer("race");
+  const link = await b.link();
+  await b.register();
+  const results = await Promise.all([
+    b.guest(team(), link),
+    b.signed(team()),
+    b.guest(single, link),
+    b.signed(single),
+  ]);
+  const starts = results.filter((result) => result.kind === "create");
+  assert.equal(starts.length, 1);
+  const winner = starts[0];
+  assert.ok(winner && winner.kind === "create");
+  assert.equal(winner.attempt.identityHmac, b.id);
+  assert.equal((await attemptOf(b.id))?.attempt, 1);
+  assert.equal(await claim(link), null);
+  assert.equal((await issue(b.id, NOW, b.email)).kind, "fulfilled");
+  assert.equal((await intent(b.id))?.email, null);
+  assert.equal(await observe(winner.attempt, observation(winner.attempt)), "pay_open");
+});
+
+void test("signed-in starts need no tokens, survive lost replies and cannot reuse a timed-out legacy reservation", async () => {
+  const b = await paymentBuyer("signed");
+  await b.register();
+  const starts = await Promise.all(Array.from({ length: 6 }, () => b.signed(team())));
+  const first = starts.find((result) => result.kind === "create");
+  assert.ok(first && first.kind === "create");
+  const { attempt } = first;
+  assert.deepEqual(await tokens(b.id), []);
+  assert.deepEqual(paymentKeys(attempt), {
+    checkout: "egghead-subscription-checkout:" + attempt.pin.id,
+  });
+  assert.equal(starts.filter((result) => result.kind === "create").length, 1);
+  for (const result of starts) {
+    assert.ok(result.kind === "create" || result.kind === "recover");
+    assert.deepEqual(result.attempt, attempt);
+  }
+  assert.equal((await b.signed(single)).kind, "blocked");
+  assert.equal((await b.signed(team(), late)).kind, "blocked");
+  await sweepPayments();
+  assert.equal((await attemptOf(b.id))?.state, "pay_opening");
+  const session = observation(attempt);
+  assert.equal(await observe(attempt, session), "pay_open");
+  assert.equal(await observe(attempt, { ...session, sessionId: "cs_test_loser" }), null);
+  assert.equal((await b.signed(team(), late)).kind, "inspect");
+  assert.equal((await b.signed(team(6))).kind, "expire");
+  assert.equal((await b.signed(team(5, "monthly"))).kind, "expire");
+  assert.equal(
+    await observe(attempt, { ...session, status: "expired", paymentStatus: "paid" }),
+    null,
+  );
+  assert.equal(await observe(attempt, observation(attempt, "expired")), "pay_expired");
+  const changed = await b.signed(single);
+  assert.ok(changed.kind === "create");
+  assert.notEqual(changed.attempt.pin.id, attempt.pin.id);
+  assert.equal(await observe(attempt, session), null);
+  assert.equal(await observe(changed.attempt, observation(changed.attempt)), "pay_open");
+  assert.equal(
+    (await b.signed({ ...single, discountKey: "a".repeat(64), totalCents: 1500 })).kind,
+    "expire",
+  );
+  assert.equal((await b.signed({ ...single, country: "CA" })).kind, "expire");
+  const legacy = await paymentBuyer("legacy-org");
+  await legacy.register();
+  await db.query("UPDATE egghead_Organization SET fields = ? WHERE id = ?", [
+    JSON.stringify({ stripeSubscriptionCheckout: { version: 2, pendingUntil: 1, token: "test" } }),
+    legacy.organizationId,
+  ]);
+  assert.equal((await legacy.signed(team())).kind, "blocked");
+  assert.equal(await intent(legacy.id), null);
+});
+
+void test("guest lost create, account race, refresh and daily retention preserve one attempt through review", async () => {
+  const b = await paymentBuyer("guest");
+  const link = await b.link();
+  const first = await b.guest(team(), link);
+  assert.ok(first.kind === "create");
+  const { attempt } = first;
+  assert.equal((await b.guest(team(), link)).kind, "blocked");
+  const retry = await b.guest(team(), await b.link());
+  assert.ok(retry.kind === "recover");
+  assert.deepEqual(retry.attempt, attempt);
+  assert.deepEqual(paymentKeys(retry.attempt), {
+    checkout: `egghead-signup-checkout:${attempt.intentId}:1`,
+    customer: `egghead-signup-customer:${attempt.intentId}:1`,
+  });
+  assert.equal((await b.guest(single, await b.link())).kind, "blocked");
+  const stale = await b.link();
+  assert.equal(await claim(stale), null);
+  await sweepPayments();
+  assert.equal((await intent(b.id))?.email, null);
+  assert.equal(await orderOf(b.id), attempt.pin.raw);
+  assert.equal((await b.guest(team(), await b.link(late), late)).kind, "blocked");
+  await b.register();
+  assert.equal((await b.signed(team())).kind, "blocked");
+  assert.equal(await observe(attempt, observation(attempt)), "pay_open");
+  await sweepPayments();
+  assert.equal((await attemptOf(b.id))?.state, "pay_open");
+  const paid = observation(attempt, "complete");
+  assert.equal(await observe(attempt, paid), "paid_pending");
+  assert.equal(await observe(attempt, observation(attempt, "expired")), null);
+  await sweepPayments();
+  assert.equal((await b.signed(single, late)).kind, "blocked");
+  assert.equal((await issue(b.id, late, b.email)).kind, "parked");
+  const hold = { kind: "parked", sessionId: paid.sessionId } as const;
+  assert.equal(await advancePaymentAttempt(writer, attempt, hold, NOW), "pay_parked");
+  await sweepPayments();
+  assert.equal((await attemptOf(b.id))?.state, "pay_parked");
+  assert.equal((await b.signed(team(), late)).kind, "blocked");
+  await db.query("INSERT INTO egghead_ErasureSuppression (hmac,source) VALUES (?, 'fixture')", [
+    b.id,
+  ]);
+  await sweepPayments();
+  assert.equal(await intent(b.id), null);
+  assert.deepEqual(await tokens(b.id), []);
+  assert.equal((await b.signed(team(), late)).kind, "blocked");
+});
+
+void test("lost record reply and early paid delivery can only settle the bound attempt once", async () => {
+  const b = await paymentBuyer("delivery");
+  await b.register();
+  const first = await b.signed(single);
+  assert.ok(first.kind === "create");
+  const { attempt } = first;
+  const paid = observation(attempt, "complete");
+  const finish = { kind: "fulfilled", sessionId: paid.sessionId } as const;
+  assert.equal(await advancePaymentAttempt(writer, attempt, finish, NOW), null);
+  assert.deepEqual(await Promise.all([observe(attempt, paid), observe(attempt, paid)]), [
+    "paid_pending",
+    "paid_pending",
+  ]);
+  assert.equal(await observe(attempt, observation(attempt)), null);
+  assert.equal(
+    await advancePaymentAttempt(writer, attempt, { ...finish, sessionId: "wrong" }, NOW),
+    null,
+  );
+  assert.equal(await advancePaymentAttempt(writer, attempt, finish, NOW), "pay_fulfilled");
+  assert.equal(await advancePaymentAttempt(writer, attempt, finish, NOW), "pay_fulfilled");
+  assert.equal((await b.signed(team())).kind, "blocked");
+  await sweepPayments();
+  assert.equal(await intent(b.id), null);
+});
+
+void test("an unversioned pinned guest order stays individual-only and blocks the new writer", async () => {
+  const b = await paymentBuyer("legacy");
+  const legacy = await claim(await b.link());
+  assert.ok(legacy);
+  assert.equal(await pin(legacy), true);
+  assert.equal((await b.guest(team(), await b.link())).kind, "blocked");
+  assert.deepEqual((await claim(await b.link()))?.step, { kind: "recover", order: MONTHLY });
+  assert.equal(await record(legacy, "cs_test_old"), true);
+  await b.register();
+  assert.equal((await b.signed(team(), late)).kind, "blocked");
+});
+
+void test("a link refreshed during provider I/O re-reads the same session, and competing replies cannot replace it", async () => {
+  const b = await paymentBuyer("refresh");
+  const first = await b.guest(single, await b.link());
+  assert.ok(first.kind === "create");
+  const refreshed = await b.link();
+  const session = observation(first.attempt);
+  const results = await Promise.all([
+    observe(first.attempt, session),
+    observe(first.attempt, { ...session, sessionId: "cs_test_other" }),
+  ]);
+  assert.equal(results.filter((result) => result === "pay_open").length, 1);
+  const inspect = await b.guest(single, refreshed);
+  assert.ok(inspect.kind === "inspect");
+  assert.equal(inspect.sessionId, (await attemptOf(b.id))?.sessionId);
+  assert.deepEqual(inspect.attempt, first.attempt);
+  const loser = results[0] === null ? session.sessionId : "cs_test_other";
+  assert.equal(
+    await observe(first.attempt, { ...session, sessionId: loser, status: "expired" }),
+    null,
+  );
+  assert.equal((await attemptOf(b.id))?.state, "pay_open");
+});
+
+void test("a lost commit acknowledgement recovers the committed session and a failed mirror write rolls back both locks", async () => {
+  const b = await paymentBuyer("commit");
+  await b.register();
+  await db.query(
+    "CREATE TRIGGER reject_mirror BEFORE UPDATE ON egghead_Organization FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'fixture'",
+  );
+  try {
+    await assert.rejects(b.signed(team()), store.NativeSignupStoreError);
+    assert.equal(await intent(b.id), null);
+  } finally {
+    await db.query("DROP TRIGGER reject_mirror");
+  }
+  const first = await b.signed(team());
+  assert.ok(first.kind === "create");
+  const lostReply = new Proxy(writer, {
+    get(target, property, receiver) {
+      if (property !== "transaction") return Reflect.get(target, property, receiver);
+      return async (...args: Parameters<typeof target.transaction>) => {
+        await target.transaction(...args);
+        throw new Error("fixture lost commit acknowledgement");
+      };
+    },
+  });
+  const session = observation(first.attempt);
+  await assert.rejects(
+    advancePaymentAttempt(lostReply, first.attempt, { kind: "readback", session }, NOW),
+    store.NativeSignupStoreError,
+  );
+  const next = await b.signed(team(), late);
+  assert.ok(next.kind === "inspect");
+  assert.equal(next.sessionId, session.sessionId);
+  assert.deepEqual(next.attempt, first.attempt);
+});
+
+const reviewCodes = { reviewer: "support_17", reason: "case_42" };
+void test("only verified absence after replay can retire a crashed attempt and its mirror", async () => {
+  const b = await paymentBuyer("crash");
+  await b.register();
+  const start = await b.signed(team());
+  assert.ok(start.kind === "create");
+  const { attempt } = start;
+  const proof = {
+    ...reviewCodes,
+    outcome: "no_session_created",
+    checkoutKey: paymentKeys(attempt).checkout,
+    verifiedAt: late,
+  } as const;
+  const release = () => advancePaymentAttempt(writer, attempt, { kind: "review", proof }, late);
+  assert.equal(
+    await advancePaymentAttempt(
+      writer,
+      attempt,
+      { kind: "review", proof: { ...proof, verifiedAt: NOW } },
+      late,
+    ),
+    null,
+  );
+  assert.equal((await b.signed(team(), late)).kind, "blocked");
+  assert.equal(await release(), "pay_expired");
+  const fresh = await b.signed(team(), late);
+  assert.ok(fresh.kind === "create");
+  assert.notEqual(paymentKeys(fresh.attempt).checkout, proof.checkoutKey);
+  assert.equal(await release(), null);
+  assert.equal(await observe(fresh.attempt, observation(fresh.attempt)), "pay_open");
+  const later = new Date(late.getTime() + DAY);
+  assert.equal(
+    await advancePaymentAttempt(
+      writer,
+      fresh.attempt,
+      {
+        kind: "review",
+        proof: { ...proof, verifiedAt: later, checkoutKey: paymentKeys(fresh.attempt).checkout },
+      },
+      later,
+    ),
+    null,
+  );
+});
+
+void test("a parked payment needs a session-bound audited decision, even after retention", async () => {
+  const b = await paymentBuyer("review");
+  await b.register();
+  const start = await b.signed(team());
+  assert.ok(start.kind === "create");
+  const { attempt } = start;
+  const paid = observation(attempt, "complete");
+  assert.equal(await observe(attempt, paid), "paid_pending");
+  const park = { kind: "parked", sessionId: paid.sessionId } as const;
+  assert.equal(await advancePaymentAttempt(writer, attempt, park, NOW), "pay_parked");
+  assert.equal((await b.signed(team(), late)).kind, "blocked");
+  const proof = {
+    ...reviewCodes,
+    outcome: "resume_fulfillment",
+    sessionId: paid.sessionId,
+  } as const;
+  assert.equal(
+    await advancePaymentAttempt(
+      writer,
+      attempt,
+      { kind: "review", proof: { ...proof, sessionId: "wrong" } },
+      late,
+    ),
+    null,
+  );
+  assert.equal(
+    await advancePaymentAttempt(writer, attempt, { kind: "review", proof }, late),
+    "paid_pending",
+  );
+  assert.equal((await b.signed(team(), late)).kind, "blocked");
+  assert.equal(await advancePaymentAttempt(writer, attempt, park, late), "pay_parked");
+  assert.equal(
+    await advancePaymentAttempt(
+      writer,
+      attempt,
+      { kind: "review", proof: { ...proof, outcome: "refunded_and_cancelled" } },
+      late,
+    ),
+    "pay_expired",
+  );
+  assert.equal((await b.signed(team(), late)).kind, "create");
+  const [rows] = await db.query(
+    "SELECT reviewer,reason,outcome,resolvedAt FROM egghead_PaymentResolution WHERE attemptId=? ORDER BY outcome",
+    [attempt.pin.id],
+  );
+  assert.deepEqual(
+    z
+      .array(
+        z.object({
+          reviewer: z.string(),
+          reason: z.string(),
+          outcome: z.string(),
+          resolvedAt: z.date(),
+        }),
+      )
+      .parse(rows),
+    ["refunded_and_cancelled", "resume_fulfillment"].map((outcome) => ({
+      reviewer: reviewCodes.reviewer,
+      reason: reviewCodes.reason,
+      outcome,
+      resolvedAt: late,
+    })),
+  );
 });

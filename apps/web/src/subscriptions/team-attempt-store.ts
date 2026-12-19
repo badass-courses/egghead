@@ -1,0 +1,318 @@
+// Local rehearsal only. No production entry point or Stripe I/O. A caller
+// may act on a decision only after this transaction has committed.
+import { createHash, randomUUID } from "node:crypto";
+import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
+import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
+import { and, eq } from "drizzle-orm";
+import { z } from "zod";
+import { runtimeSuppressionCheck } from "../access/erasure-suppression";
+import { nativeSignupIntents as intents, paymentResolutions } from "../db/native-signup-intents";
+import { organization, organizationMemberships, users } from "../db/schema";
+import {
+  burnSignupLink,
+  parseSignupLinkToken,
+  retryIdentityWrite,
+  SIGNUP_CHECKOUT_TOKEN_TTL_MS,
+} from "../signup/native-signup-intent-store";
+import { signupIdentityHmac } from "../signup/native-signup-runtime";
+import { isAsciiEmail, storedEmailIs } from "../signup/stored-email";
+import { CHECKOUT_RESERVATION_FIELD } from "./checkout-reservation";
+import type { getMembershipDatabase } from "./database";
+import {
+  canReplayCreate,
+  paymentKeys,
+  reviewedPaymentState,
+  type PaymentResolution,
+  observedState,
+  pinPaymentOrder,
+  paymentMirror,
+  readPaymentPin,
+  type PaymentAttempt,
+  type PaymentObservation,
+  type PaymentOrder,
+} from "./team-attempt";
+import { assertTeamWritesAllowed } from "./write-policy";
+
+type Database = ReturnType<typeof getMembershipDatabase>;
+type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
+type Buyer =
+  | { kind: "guest"; linkToken: string }
+  | { kind: "signed"; userId: string; organizationId: string };
+type Decision =
+  | { kind: "blocked" }
+  | { kind: "create" | "recover"; attempt: PaymentAttempt }
+  | { kind: "inspect" | "expire"; attempt: PaymentAttempt; sessionId: string };
+
+const blocked = { kind: "blocked" } as const;
+const fieldsSchema = z.record(z.string(), z.unknown());
+const mirror = z.object({
+  paymentVersion: z.literal(1),
+  token: z.uuid(),
+  pendingUntil: z.literal(Number.MAX_SAFE_INTEGER),
+});
+
+async function lockIdentity(tx: Transaction, identityHmac: string) {
+  const [row] = await tx
+    .select({
+      intentId: intents.intentId,
+      state: intents.state,
+      userId: intents.userId,
+      email: intents.email,
+      attempt: intents.attempt,
+      attemptStartedAt: intents.attemptStartedAt,
+      attemptOrder: intents.attemptOrder,
+      sessionId: intents.sessionId,
+      expiresAt: intents.expiresAt,
+    })
+    .from(intents)
+    .where(eq(intents.identityHmac, identityHmac))
+    .for("update");
+  return row;
+}
+
+function personalOrgId(userId: string) {
+  return "egghead-personal-org:" + createHash("sha256").update(userId).digest("hex");
+}
+
+// The existing signed-in reservation and this lock must agree. Even a
+// timed-out v2 reservation needs reconciliation before this writer starts.
+async function lockOrganization(tx: Transaction, userId: string, expectedToken: string | null) {
+  const id = personalOrgId(userId);
+  const [row] = await tx
+    .select({ fields: organization.fields })
+    .from(organization)
+    .where(eq(organization.id, id))
+    .for("update");
+  if (!row) return null;
+  const fields = fieldsSchema.parse(row.fields ?? {});
+  const existing = fields[CHECKOUT_RESERVATION_FIELD];
+  if (
+    expectedToken === null
+      ? existing !== undefined
+      : mirror.safeParse(existing).data?.token !== expectedToken
+  )
+    return null;
+  return async (token: string | null) => {
+    if (token === null) delete fields[CHECKOUT_RESERVATION_FIELD];
+    else fields[CHECKOUT_RESERVATION_FIELD] = paymentMirror(token);
+    await tx.update(organization).set({ fields }).where(eq(organization.id, id));
+  };
+}
+
+async function lockBuyer(tx: Transaction, buyer: Buyer, email: string) {
+  if (buyer.kind === "guest") {
+    const [account] = await tx
+      .select({ id: users.id, email: users.email })
+      .from(users)
+      .where(eq(users.email, email))
+      .limit(1)
+      .for("update");
+    // An existing account, including an ambiguous collation match, must sign in.
+    return !account;
+  }
+  if (buyer.organizationId !== personalOrgId(buyer.userId)) return false;
+  const [user] = await tx
+    .select({ id: users.id, email: users.email })
+    .from(users)
+    .innerJoin(organizationMemberships, eq(organizationMemberships.userId, users.id))
+    .innerJoin(organization, eq(organization.id, organizationMemberships.organizationId))
+    .where(
+      and(
+        eq(users.id, buyer.userId),
+        eq(organization.id, buyer.organizationId),
+        eq(organization.name, `egghead-personal:${buyer.userId}`),
+      ),
+    )
+    .limit(1)
+    .for("update");
+  return Boolean(
+    user &&
+    user.id === buyer.userId &&
+    storedEmailIs(user.email, email) &&
+    !isErasureSentinelUser(user),
+  );
+}
+
+export async function reservePaymentAttempt(
+  db: Database,
+  input: { buyer: Buyer; email: string; order: PaymentOrder; now: Date },
+): Promise<Decision> {
+  assertTeamWritesAllowed();
+  const { buyer, now } = input;
+  const email = normalizeSuppressionEmail(input.email);
+  if (input.order.kind === "team" ? input.order.quote.mode !== "test" : input.order.mode !== "test")
+    return blocked;
+  if (!isAsciiEmail(input.email.trim()) || !z.email().safeParse(email).success) return blocked;
+  const identityHmac = await signupIdentityHmac(email);
+  const userId = buyer.kind === "signed" ? buyer.userId : null;
+  const desired = pinPaymentOrder(input.order, randomUUID());
+  return retryIdentityWrite(() =>
+    db.transaction(async (tx): Promise<Decision> => {
+      const row = await lockIdentity(tx, identityHmac);
+      // Old opening/session_open rows belong exclusively to legacy individual
+      // recovery. No TTL, malformed pin or paid state permits takeover.
+      const fresh = !row || row.state === "started" || row.state === "pay_expired";
+      if (
+        row &&
+        !fresh &&
+        (row.userId !== userId || (row.state !== "pay_opening" && row.state !== "pay_open"))
+      )
+        return blocked;
+      if (row?.state === "started" && (row.attemptOrder || row.sessionId || row.attempt))
+        return blocked;
+      if (
+        !(await lockBuyer(tx, buyer, email)) ||
+        (await runtimeSuppressionCheck("access", tx)(email))
+      )
+        return blocked;
+      const prior = !fresh && row?.attemptOrder ? readPaymentPin(row.attemptOrder) : null;
+      const writeMirror =
+        userId === null ? null : await lockOrganization(tx, userId, prior?.id ?? null);
+      if (userId !== null && !writeMirror) return blocked;
+      if (buyer.kind === "guest") {
+        const link = parseSignupLinkToken(buyer.linkToken);
+        if (
+          !row ||
+          !link ||
+          link.intentId !== row.intentId ||
+          row.email !== email ||
+          row.expiresAt <= now ||
+          !(await burnSignupLink(tx, identityHmac, link.secretHash, now))
+        )
+          return blocked;
+      }
+      if (!fresh) {
+        if (!row || !prior) return blocked;
+        const attempt = {
+          identityHmac,
+          intentId: row.intentId,
+          userId,
+          attempt: row.attempt,
+          pin: prior,
+        };
+        const same = prior.orderKey === desired.orderKey;
+        if (row.state === "pay_open" && row.sessionId)
+          return { kind: same ? "inspect" : "expire", attempt, sessionId: row.sessionId };
+        return row.state === "pay_opening" &&
+          !row.sessionId &&
+          same &&
+          canReplayCreate(row.attemptStartedAt, now)
+          ? { kind: "recover", attempt }
+          : blocked;
+      }
+
+      const intentId = row?.intentId ?? randomUUID();
+      const attempt = (row?.attempt ?? 0) + 1;
+      const values = {
+        intentId,
+        email: null,
+        state: "pay_opening" as const,
+        attempt,
+        attemptStartedAt: now,
+        attemptOrder: desired.raw,
+        sessionId: null,
+        sessionExpiresAt: null,
+        userId,
+        expiresAt: new Date(now.getTime() + SIGNUP_CHECKOUT_TOKEN_TTL_MS),
+        updatedAt: now,
+      };
+      if (row) await tx.update(intents).set(values).where(eq(intents.identityHmac, identityHmac));
+      else await tx.insert(intents).values({ identityHmac, ...values, createdAt: now });
+      await writeMirror?.(desired.id);
+      return { kind: "create", attempt: { identityHmac, intentId, userId, attempt, pin: desired } };
+    }),
+  );
+}
+
+type Evidence =
+  | { kind: "review"; proof: PaymentResolution }
+  | { kind: "readback"; session: PaymentObservation }
+  | { kind: "fulfilled" | "parked"; sessionId: string };
+
+/** Compare the entire binding under the same lock. Stale results never
+ * overwrite a winner or authorize expiring it. Even a lost create reply
+ * can reconcile directly from a verified complete/expired readback. */
+export async function advancePaymentAttempt(
+  db: Database,
+  attempt: PaymentAttempt,
+  evidence: Evidence,
+  now: Date,
+) {
+  assertTeamWritesAllowed();
+  const { identityHmac, userId } = attempt;
+  return retryIdentityWrite(() =>
+    db.transaction(async (tx) => {
+      const row = await lockIdentity(tx, identityHmac);
+      if (
+        !row ||
+        row.intentId !== attempt.intentId ||
+        row.attempt !== attempt.attempt ||
+        row.userId !== userId ||
+        row.attemptOrder !== attempt.pin.raw
+      )
+        return null;
+      const pin = readPaymentPin(row.attemptOrder);
+      if (evidence.kind === "review") {
+        const next = reviewedPaymentState(
+          row,
+          paymentKeys({ ...attempt, pin }).checkout,
+          evidence.proof,
+          now,
+        );
+        if (!next) return null;
+        const writeMirror = userId === null ? null : await lockOrganization(tx, userId, pin.id);
+        if (userId !== null && !writeMirror) return null;
+        const { outcome, reviewer, reason } = evidence.proof;
+        await tx.insert(paymentResolutions).values({
+          id: randomUUID(),
+          attemptId: pin.id,
+          outcome,
+          reviewer,
+          reason,
+          resolvedAt: now,
+        });
+        await tx
+          .update(intents)
+          .set({
+            email: null,
+            state: next,
+            sessionId: row.sessionId,
+            expiresAt: now,
+            updatedAt: now,
+          })
+          .where(eq(intents.identityHmac, identityHmac));
+        if (next === "pay_expired") await writeMirror?.(null);
+        return next;
+      }
+      const sessionId =
+        evidence.kind === "readback" ? evidence.session.sessionId : evidence.sessionId;
+      if (!sessionId || (row.sessionId !== null && row.sessionId !== sessionId)) return null;
+      const next =
+        evidence.kind === "readback"
+          ? observedState(pin, evidence.session)
+          : evidence.kind === "fulfilled"
+            ? "pay_fulfilled"
+            : "pay_parked";
+      if (!next) return null;
+      if (row.state === next && row.sessionId === sessionId) return next;
+      if (evidence.kind === "readback") {
+        if (row.state !== "pay_opening" && row.state !== "pay_open") return null;
+      } else if (row.state !== "paid_pending" || !row.sessionId) return null;
+      const writeMirror = userId === null ? null : await lockOrganization(tx, userId, pin.id);
+      if (userId !== null && !writeMirror) return null;
+      await tx
+        .update(intents)
+        .set({
+          // Recording a session must not invalidate a newer, unclicked link.
+          email: next === "pay_open" ? row.email : null,
+          state: next,
+          sessionId,
+          expiresAt: next === "pay_open" ? row.expiresAt : now,
+          updatedAt: now,
+        })
+        .where(eq(intents.identityHmac, identityHmac));
+      if (next === "pay_expired" || next === "pay_fulfilled") await writeMirror?.(null);
+      return next;
+    }),
+  );
+}
