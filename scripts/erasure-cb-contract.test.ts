@@ -132,7 +132,8 @@ void test("all recursive migration and scripts/sql CREATEs have explicit erasure
   // identityHmac and userId with its signup-checkout:/signup-link: VerificationToken rows.
   // 17: SubscriptionReceiptClaim (CB payment receipts), one row per Stripe invoice id with
   // only a state; retained like RenewalNoticeClaim (keyed-claim), never an identity.
-  assert.equal(result.tables, 17);
+  // 18: egghead_PaymentResolution retains only attempt UUIDs and staff decision codes.
+  assert.equal(result.tables, 18);
   assert.ok(result.files >= 10);
 });
 void test("CREATE parser handles quotes, qualifiers and IF NOT EXISTS; never silently misses a second CREATE", () => {

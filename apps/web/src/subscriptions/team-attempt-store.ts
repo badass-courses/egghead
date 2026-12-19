@@ -6,7 +6,7 @@ import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
-import { nativeSignupIntents as intents } from "../db/native-signup-intents";
+import { nativeSignupIntents as intents, paymentResolutions } from "../db/native-signup-intents";
 import { organization, organizationMemberships, users } from "../db/schema";
 import {
   burnSignupLink,
@@ -20,6 +20,9 @@ import { CHECKOUT_RESERVATION_FIELD } from "./checkout-reservation";
 import type { getMembershipDatabase } from "./database";
 import {
   canReplayCreate,
+  paymentKeys,
+  reviewedPaymentState,
+  type PaymentResolution,
   observedState,
   pinPaymentOrder,
   paymentMirror,
@@ -226,6 +229,7 @@ export async function reservePaymentAttempt(
 }
 
 type Evidence =
+  | { kind: "review"; proof: PaymentResolution }
   | { kind: "readback"; session: PaymentObservation }
   | { kind: "fulfilled" | "parked"; sessionId: string };
 
@@ -252,6 +256,38 @@ export async function advancePaymentAttempt(
       )
         return null;
       const pin = readPaymentPin(row.attemptOrder);
+      if (evidence.kind === "review") {
+        const next = reviewedPaymentState(
+          row,
+          paymentKeys({ ...attempt, pin }).checkout,
+          evidence.proof,
+          now,
+        );
+        if (!next) return null;
+        const writeMirror = userId === null ? null : await lockOrganization(tx, userId, pin.id);
+        if (userId !== null && !writeMirror) return null;
+        const { outcome, reviewer, reason } = evidence.proof;
+        await tx.insert(paymentResolutions).values({
+          id: randomUUID(),
+          attemptId: pin.id,
+          outcome,
+          reviewer,
+          reason,
+          resolvedAt: now,
+        });
+        await tx
+          .update(intents)
+          .set({
+            email: null,
+            state: next,
+            sessionId: row.sessionId,
+            expiresAt: now,
+            updatedAt: now,
+          })
+          .where(eq(intents.identityHmac, identityHmac));
+        if (next === "pay_expired") await writeMirror?.(null);
+        return next;
+      }
       const sessionId =
         evidence.kind === "readback" ? evidence.session.sessionId : evidence.sessionId;
       if (!sessionId || (row.sessionId !== null && row.sessionId !== sessionId)) return null;

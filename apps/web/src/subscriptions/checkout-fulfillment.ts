@@ -33,6 +33,7 @@ const id = z.string().min(1).max(191);
 const reference = z.union([id, z.object({ id }).transform((value) => value.id)]);
 const buyer = z.object({
   egghead_owner: z.literal("cb"),
+  egghead_discount: z.string().optional(),
   userId: id,
   organizationId: id,
   productId: id,
@@ -43,6 +44,7 @@ const buyer = z.object({
 });
 const expandedSession = z.object({
   id,
+  invoice: z.unknown().optional(),
   status: z.literal("complete"),
   mode: z.literal("subscription"),
   payment_status: z.enum(["paid", "no_payment_required"]),
@@ -102,12 +104,6 @@ export async function fulfillMembershipCheckout(
   const { userId, organizationId, productId, priceId } = session.metadata;
   const stripeSub = session.subscription;
   if (
-    (productionWriterRequested() || productId === PRO_PRODUCT) &&
-    (signed.livemode !== productionWriterRequested() ||
-      !matchesProPurchase(expanded, signed.livemode, snapshot.seats))
-  )
-    holdBuyer();
-  if (
     session.id !== signed.id ||
     session.livemode !== signed.livemode ||
     session.customer !== signed.customer ||
@@ -122,6 +118,28 @@ export async function fulfillMembershipCheckout(
     stripeSub.metadata.priceId !== priceId
   )
     holdBuyer();
+
+  let purchase = expanded;
+  // Fetch the checkout invoice, never the latest renewal. Full-price orders
+  // retain their existing read permissions and do not need this expansion.
+  if (session.metadata.egghead_discount !== undefined && typeof session.invoice === "string") {
+    const services = getMembershipServices();
+    if (!services || services.configuration.live !== signed.livemode) holdBuyer();
+    const invoice = await services.payments.stripe.invoices.retrieve(session.invoice, {
+      expand: ["discounts"],
+    });
+    if (invoice.id !== session.invoice) holdBuyer();
+    purchase = { ...z.looseObject({}).parse(expanded), invoice };
+  }
+  if (
+    (productionWriterRequested() || productId === PRO_PRODUCT) &&
+    (signed.livemode !== productionWriterRequested() ||
+      !matchesProPurchase(purchase, signed.livemode, snapshot.seats))
+  ) {
+    if (session.metadata.egghead_discount !== undefined)
+      throw new SubscriptionDataError("checkout-offer-mismatch", "Checkout needs offer review");
+    holdBuyer();
+  }
 
   // Recheck the gap between opening Stripe and the payment completing.
   // Never hold a SQL lock during the external reads. An announced replay

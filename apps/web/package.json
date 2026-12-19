@@ -20,6 +20,7 @@
     "@coursebuilder/next": "0.0.42",
     "@coursebuilder/utils": "1.1.6",
     "@egghead/core": "workspace:*",
+    "@egghead/discounts": "workspace:*",
     "@egghead/ui": "workspace:*",
     "@egghead/workshop-catalog": "workspace:*",
     "@egghead/workshops": "workspace:*",

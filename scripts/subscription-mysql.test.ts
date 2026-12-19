@@ -2484,8 +2484,6 @@ async function exerciseCheckout(
         }),
       );
       const held =
-        // A legacy bulk stamp has no team payment pin.
-        scenario === "pro-team" ||
         scenario === "pro-wrong-amount" ||
         scenario === "pro-wrong-stamp" ||
         scenario === "offer-mismatch" ||
@@ -2634,6 +2632,8 @@ await exerciseCheckout("no-seat");
 await exerciseCheckout("pro-monthly");
 await exerciseCheckout("pro-quarterly");
 await exerciseCheckout("pro-annual");
+// Untagged full-price bulk orders can still settle with team sales disabled.
+delete process.env["EGGHEAD_TEAM_CHECKOUT_ENABLED"];
 await exerciseCheckout("pro-team");
 await exerciseCheckout("pro-wrong-amount");
 await exerciseCheckout("pro-wrong-stamp");
