@@ -269,6 +269,7 @@ async function searchTotalFromDatabase(filter: PreparedSqlFilter) {
   "use cache";
   cacheLife("minutes");
   cacheTag("egghead-search");
+  cacheTag("egghead-content");
 
   const connection = await createLocalMysqlConnection();
   try {
@@ -374,16 +375,20 @@ async function searchSqlContent(
   const scope = searchScope(term, typeFilter, instructorFilter);
   if (!filter)
     return searchPage({ results: [], page, total: 0, previousCursor: null, nextCursor: null });
-  // Only the two reads run in parallel; both use the same resolved identities and predicate.
-  const [rows, counted] = await Promise.all([
+  // A short first page proves its total. Later pages always need the
+  // shared count, so start that read in parallel with the page.
+  const [rows, knownTotal] = await Promise.all([
     searchRowsFromDatabase(filter, SEARCH_PAGE_SIZE + 1, sqlCursor),
-    searchTotalFromDatabase(filter),
+    page > 1 ? searchTotalFromDatabase(filter) : null,
   ]);
   const hasMore = rows.length > SEARCH_PAGE_SIZE;
   const selected = rows.slice(0, SEARCH_PAGE_SIZE);
   const backwards = sqlCursor?.direction === "previous" && Boolean(sqlCursor.boundary);
   if (backwards) selected.reverse();
-  const documents = await searchDocumentsFromRows(selected);
+  const [documents, total] = await Promise.all([
+    searchDocumentsFromRows(selected),
+    knownTotal ?? (hasMore ? searchTotalFromDatabase(filter) : selected.length),
+  ]);
   const first = selected[0];
   const last = selected.at(-1);
   const previousCursor =
@@ -408,8 +413,6 @@ async function searchSqlContent(
           boundary: { id: last.id, createdAt: last.createdAt.toISOString() },
         })
       : null;
-  // A short first page is the whole match set, even if the cached count is stale.
-  const total = page === 1 && !hasMore ? selected.length : counted;
   return searchPage({
     results: documents.map(searchResultFromDocument),
     page,
@@ -560,6 +563,7 @@ export async function searchContentPage(
   "use cache";
   cacheLife("minutes");
   cacheTag("egghead-search");
+  cacheTag("egghead-content");
 
   const term = query.term.trim();
   const typeFilter = query.contentType?.trim() || null;
