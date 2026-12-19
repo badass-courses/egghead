@@ -19,7 +19,7 @@ const stamp = z.object({
 const purchase = z.object({
   livemode: z.boolean(),
   currency: z.literal("usd"),
-  payment_status: z.literal("paid"),
+  payment_status: z.enum(["paid", "no_payment_required"]),
   amount_subtotal: z.number().int().positive(),
   amount_total: z.number().int().positive(),
   metadata: stamp,
@@ -84,6 +84,8 @@ export function matchesProPurchase(
     amount_subtotal === proSeatCents(cadence, quantity) * quantity &&
     (metadata.egghead_discount !== undefined || subscription.metadata.egghead_discount !== undefined
       ? quantity === 1 && matchesDiscountPayment(expanded, cadence, live)
-      : amount_total === amount_subtotal && !parsed.data.total_details?.amount_discount),
+      : parsed.data.payment_status === "paid" &&
+        amount_total === amount_subtotal &&
+        !parsed.data.total_details?.amount_discount),
   );
 }

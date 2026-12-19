@@ -64,6 +64,9 @@ for (const [interval, subtotal] of [
         customer: "customer",
         subscription: "sub",
         amount_paid: total,
+        amount_remaining: 0,
+        starting_balance: 0,
+        ending_balance: 0,
         subtotal,
         total,
         discounts: [discount],
@@ -79,6 +82,7 @@ for (const [interval, subtotal] of [
         invoice,
         metadata,
         created: 123,
+        payment_status: "paid",
         payment_method_types: ["card"],
         currency: "usd",
         amount_subtotal: subtotal,
@@ -86,6 +90,18 @@ for (const [interval, subtotal] of [
         total_details: { amount_tax: 0, amount_discount: off },
       };
       expect(matchesDiscountPayment(payment, interval, true)).toBe(true);
+      for (const settlement of [
+        { amount_paid: total - 100, starting_balance: -100, ending_balance: 0 },
+        { amount_paid: 0, starting_balance: -total, ending_balance: 0 },
+        { amount_paid: 0, starting_balance: -total - 50, ending_balance: -50 },
+      ])
+        expect(
+          matchesDiscountPayment(
+            { ...payment, invoice: { ...invoice, ...settlement } },
+            interval,
+            true,
+          ),
+        ).toBe(true);
       for (const patch of [
         { subscription: { ...payment.subscription, discounts: ["another"] } },
         { subscription: { ...payment.subscription, discounts: ["discount", "another"] } },
@@ -100,6 +116,13 @@ for (const [interval, subtotal] of [
         expect(matchesDiscountPayment({ ...payment, ...patch }, interval, true)).toBe(false);
       for (const patch of [
         { amount_paid: total - 1 },
+        { amount_paid: total - 1, starting_balance: 1 },
+        { amount_paid: total - 100, starting_balance: -100, ending_balance: -1 },
+        { amount_paid: total - 100, starting_balance: -100, ending_balance: null },
+        { amount_paid: total - 100, starting_balance: -100, amount_remaining: 1 },
+        { amount_paid: total + 1, ending_balance: -1 },
+        { amount_paid: 0, starting_balance: -total, total: total + 1 },
+        { amount_remaining: undefined },
         { billing_reason: "subscription_cycle" },
         { subscription: "other" },
         { customer: "other" },

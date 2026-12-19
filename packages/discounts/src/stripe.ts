@@ -77,6 +77,7 @@ export function matchesDiscountSession(raw: unknown, terms: DiscountTerms) {
 
 const reference = z.string().min(1);
 const paid = session.extend({
+  payment_status: z.enum(["paid", "no_payment_required"]),
   customer: z.object({ id: reference }),
   subscription: z.object({
     id: reference,
@@ -90,7 +91,10 @@ const paid = session.extend({
     currency: z.literal("usd"),
     customer: reference,
     subscription: reference,
-    amount_paid: z.int().positive(),
+    amount_paid: z.int().nonnegative(),
+    amount_remaining: z.literal(0),
+    starting_balance: z.int().nonpositive(),
+    ending_balance: z.int().nonpositive(),
     subtotal: z.int().positive(),
     total: z.int().positive(),
     discounts: z.tuple([
@@ -115,6 +119,9 @@ export function matchesDiscountPayment(raw: unknown, interval: ProInterval, live
   if (!parsed.success) return false;
   const { created, metadata, subscription, customer, invoice } = parsed.data;
   const terms = readDiscount(metadata.egghead_discount, created, "fulfillment");
+  // Stripe records credit as a negative balance. Only the credit consumed by
+  // this finalized invoice counts, even if some remains for the next invoice.
+  const appliedCredit = invoice.ending_balance - invoice.starting_balance;
   const [discount] = invoice.discounts;
   const [line] = invoice.total_discount_amounts;
   // A still-running discount must remain attached to this subscription.
@@ -132,7 +139,9 @@ export function matchesDiscountPayment(raw: unknown, interval: ProInterval, live
     invoice.subscription === subscription.id &&
     invoice.subtotal === terms.subtotal &&
     invoice.total === terms.total &&
-    invoice.amount_paid === terms.total &&
+    appliedCredit >= 0 &&
+    invoice.amount_paid + appliedCredit === terms.total &&
+    (parsed.data.payment_status === "paid" || invoice.amount_paid === 0) &&
     line.amount === terms.subtotal - terms.total &&
     line.discount === discount.id &&
     discount.subscription === subscription.id &&
