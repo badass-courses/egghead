@@ -2,6 +2,8 @@
 // (Piston, 3n4r7w65kru5s and 3n4r7yccaduor). Native MySQL 8 fixture only;
 // never consumes a DATABASE_URL.
 import assert from "node:assert/strict";
+import { paymentMirror, pinPaymentOrder } from "../apps/web/src/subscriptions/team-attempt";
+import { quoteTeam } from "@egghead/core/team-offer";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -284,18 +286,30 @@ async function seedBuyer(input: {
   return hmac;
 }
 
-/** What a native buyer adds beyond billing: a session, a fulfilled intent and a sign-in link. */
+const attemptToken = randomUUID();
+/** A session, a versioned pending payment, its organization mirror and a sign-in link. */
 async function seedNativeLife(id: string, hmac: string) {
   await insert("Session", {
     sessionToken: `s-${hmac.slice(0, 12)}`,
     userId: id,
     expires: "2027-01-01 00:00:00",
   });
+  const quote = quoteTeam(
+    { interval: "annual", quantity: 5 },
+    { mode: "test", pinnedPrice: "price_annual", country: "US" },
+  );
+  assert.ok(quote);
+  await db.execute(
+    "UPDATE egghead_Organization SET fields = ? WHERE personalOrganizationUserId = ?",
+    [JSON.stringify({ stripeSubscriptionCheckout: paymentMirror(attemptToken) }), id],
+  );
   await insert("NativeSignupIntent", {
     identityHmac: hmac,
     intentId: randomUUID(),
     email: null,
-    state: "fulfilled",
+    state: "paid_pending",
+    attempt: "1",
+    attemptOrder: pinPaymentOrder({ kind: "team", quote }, attemptToken).raw,
     sessionId: `cs_test_${hmac.slice(0, 12)}`,
     userId: id,
     expiresAt: "2026-11-02 00:00:00.000",
@@ -513,6 +527,8 @@ void test("a solo native buyer is erased, its money kept de-linked, and readback
   // Nothing in any table names the subject any more; the suppression row stays.
   const remaining = await snapshot();
   const text = JSON.stringify(remaining);
+  assert.equal(text.includes(attemptToken), false);
+  assert.equal(text.includes("stripeSubscriptionCheckout"), false);
   assert.equal(text.includes('"solo"'), false);
   assert.equal(text.includes("solo@example.invalid"), false);
   assert.ok(remaining["egghead_ErasureSuppression"]?.some((row) => row["hmac"] === solo.hmac));

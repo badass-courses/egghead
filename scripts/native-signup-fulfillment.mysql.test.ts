@@ -1421,3 +1421,14 @@ void test("M7: a fulfilled intent whose account moved to another address is kept
   assert.equal((await intentRow(buyer))?.["intentId"], buyer.intentId);
   assert.deepEqual(await fulfil(buyer, liveRouteDeps()), fulfilled);
 });
+
+void test("legacy guest delivery cannot grant or park a versioned payment", async () => {
+  const buyer = await guest("payment-lock");
+  await pool.query(
+    "UPDATE egghead_NativeSignupIntent SET state = 'pay_open' WHERE identityHmac = ?",
+    [buyer.identityHmac],
+  );
+  await rejectsWith(fulfil(buyer), "checkout-buyer-unverified");
+  assert.equal((await state(buyer))?.["state"], "pay_open");
+  assert.equal((await usersFor(buyer.email)).length, 0);
+});

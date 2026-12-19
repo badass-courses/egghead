@@ -399,6 +399,30 @@ after web, so a click already past web's check is not refused mid-way. Keep
 the worker, writer, webhook and retention job running exactly as for a sales
 pause.
 
+### Shared buyer lock (local rehearsal only)
+
+Team sales remain off. The local `team-attempt-store.ts` writer uses the
+existing 0002 table. Its versioned order fits the 512-byte ASCII column.
+No schema change is needed. Before enabling a producer, deploy compatible
+readers and retention first, reconcile old individual reservations and switch
+all entry points together. The live checkout paths still use their existing
+writers. A missing or unrecognised binding requires review.
+
+Reserve under the normalized identity lock, then check the buyer and personal
+organization. Commit before calling the provider. A retry of the same order
+can replay its pinned parameters and original keys for less than 23 hours.
+After that, reconcile the original attempt. Never release it on a timeout.
+Read an open session back before resuming. A new order needs confirmed
+unpaid expiry of the previous session. A completion freezes starts until
+fulfillment or review. The organization holds only a pending reservation
+with an opaque reference, so older signed-in readers also wait.
+
+For versioned payments, routine cleanup clears expired email and deletes only
+resolved attempts (`pay_expired` and `pay_fulfilled`) after the grace period.
+Opening, open, paid-pending and parked attempts keep their lock. Erasure
+still removes identity rows and clears personal organization fields.
+The retention schedule below describes legacy guest intents.
+
 ### Retention
 
 The `native-signup-retention` Inngest function runs it daily on egghead-web,

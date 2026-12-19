@@ -50,8 +50,8 @@ export async function runNativeSignupRetention(
 
 /**
  * Daily retention for native signup intents, whatever the traffic: emails
- * go at expiry, rows seven days later, suppressed identities at once, and a
- * parked intent 30 days after parking. Runs even with native signup off.
+ * go at expiry. Unresolved payments (including review holds) keep their
+ * lock until resolution or erasure. Suppressed identities go at once. Runs even with native signup off.
  */
 export const nativeSignupRetention = inngest.createFunction(
   {

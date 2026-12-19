@@ -75,11 +75,18 @@ export async function issueSignupCheckoutLink(
   input: { readonly identityHmac: string; readonly emailNormalized: string; readonly now: Date },
   options: { readonly sleep?: (ms: number) => Promise<void>; readonly random?: () => number } = {},
 ): Promise<IssueCheckoutLink> {
+  return retryIdentityWrite(() => issueOnce(database, input), options);
+}
+
+export async function retryIdentityWrite<T>(
+  write: () => Promise<T>,
+  options: { readonly sleep?: (ms: number) => Promise<void>; readonly random?: () => number } = {},
+): Promise<T> {
   const sleep = options.sleep ?? defaultSleep;
   const random = options.random ?? Math.random;
-  const attemptFrom = async (attempt: number): Promise<IssueCheckoutLink> => {
+  const attemptFrom = async (attempt: number): Promise<T> => {
     try {
-      return await issueOnce(database, input);
+      return await write();
     } catch (error) {
       if (error instanceof NativeSignupStoreError) throw error;
       const errno = driverErrnoOf(error);
@@ -138,7 +145,16 @@ async function issueOnce(
       .from(nativeSignupIntents)
       .where(eq(nativeSignupIntents.identityHmac, input.identityHmac))
       .for("update");
-    if (intent?.state === "parked") return { kind: "parked" } as const;
+    if (intent?.state === "pay_fulfilled") return { kind: "fulfilled" } as const;
+    if (
+      intent?.state === "parked" ||
+      intent?.state === "paid_pending" ||
+      intent?.state === "pay_parked"
+    )
+      return { kind: "parked" } as const;
+    // A stale guest route cannot attach an email or a token to a signed-in checkout.
+    if (intent?.userId && (intent.state === "pay_opening" || intent.state === "pay_open"))
+      return { kind: "fulfilled" } as const;
     // M7: a start's route read can predate a fulfilment that commits before
     // this lock. Re-check here: while the fulfilled intent's account exists,
     // the row keeps its intent id and paid session, so a redelivery of that
@@ -204,6 +220,27 @@ async function issueOnce(
 }
 
 const affected = z.tuple([z.object({ affectedRows: z.number() }), z.unknown()]);
+
+/** Call under the identity lock after checking the intent id. */
+export async function burnSignupLink(
+  tx: Transaction,
+  identityHmac: string,
+  secretHash: string,
+  now: Date,
+) {
+  const burned = affected.parse(
+    await tx
+      .delete(verificationTokens)
+      .where(
+        and(
+          eq(verificationTokens.identifier, signupCheckoutIdentifier(identityHmac)),
+          eq(verificationTokens.token, secretHash),
+          gt(verificationTokens.expires, now),
+        ),
+      ),
+  );
+  return burned[0].affectedRows === 1;
+}
 
 /** The parameters of one attempt's Stripe create. Pinned on the intent before
  * the create, so a replay under the same idempotency key sends the same
@@ -296,18 +333,7 @@ export async function claimSignupCheckoutLink(
         intent.expiresAt.getTime() <= now.getTime()
       )
         return null;
-      const burned = affected.parse(
-        await tx
-          .delete(verificationTokens)
-          .where(
-            and(
-              eq(verificationTokens.identifier, signupCheckoutIdentifier(intent.identityHmac)),
-              eq(verificationTokens.token, parsed.secretHash),
-              gt(verificationTokens.expires, now),
-            ),
-          ),
-      );
-      if (burned[0].affectedRows !== 1) return null;
+      if (!(await burnSignupLink(tx, intent.identityHmac, parsed.secretHash, now))) return null;
       const base = {
         identityHmac: intent.identityHmac,
         intentId: parsed.intentId,
@@ -511,12 +537,25 @@ type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 const RETENTION_BATCH = 100;
 /** A run stops here and alerts rather than loop without end. */
 const RETENTION_MAX_BATCHES = 1000;
-/** Every state ages out. Parked intents expire too: parking sets expiresAt to
+/** Legacy states age out. Only resolved payments may be deleted. Parked intents expire too: parking sets expiresAt to
  * the park time plus NATIVE_SIGNUP_PARKED_RETENTION_MS. Fulfilled intents go
  * seven days after their expiry, well past Stripe's three-day redelivery
  * window; their email is already null (Sol r3 data d1).
  */
-const RETAINED_STATES = [...OPEN_STATES, "parked", "fulfilled"] as const;
+const RETAINED_STATES = [
+  ...OPEN_STATES,
+  "parked",
+  "fulfilled",
+  "pay_expired",
+  "pay_fulfilled",
+] as const;
+const EMAIL_STATES = [
+  ...RETAINED_STATES,
+  "pay_opening",
+  "pay_open",
+  "paid_pending",
+  "pay_parked",
+] as const;
 
 /** Unlifted suppression rows for these identities: a subquery, so a write
  * re-checks the erasure at the moment it runs.
@@ -531,10 +570,15 @@ const unliftedSuppression = (tx: Transaction, identities: readonly string[]) =>
 
 const ids = (rows: readonly { identityHmac: string }[]) => rows.map((row) => row.identityHmac);
 
+const expiredBy = (
+  at: Date,
+  states: typeof EMAIL_STATES | typeof RETAINED_STATES = RETAINED_STATES,
+) => and(inArray(nativeSignupIntents.state, [...states]), lt(nativeSignupIntents.expiresAt, at));
+
 /** One batch, in its own short transaction:
  * - an intent (open or parked) loses its email at expiry; a fulfilled one
  *   has none left;
- * - any of them is deleted NATIVE_SIGNUP_RETENTION_GRACE_MS after expiry;
+ * - legacy intents and resolved payments are deleted NATIVE_SIGNUP_RETENTION_GRACE_MS after expiry;
  * - any intent whose identity now has an unlifted suppression row is deleted
  *   at once, whatever its state. The CB erasure pass only reaches subjects with
  *   a CB user, so this closes the guest-who-never-paid gap.
@@ -550,11 +594,6 @@ const ids = (rows: readonly { identityHmac: string }[]) => rows.map((row) => row
  */
 async function retainBatch(tx: Transaction, now: Date, afterCandidates: () => Promise<void>) {
   const cutoff = new Date(now.getTime() - NATIVE_SIGNUP_RETENTION_GRACE_MS);
-  const expiredBy = (at: Date) =>
-    and(
-      inArray(nativeSignupIntents.state, [...RETAINED_STATES]),
-      lt(nativeSignupIntents.expiresAt, at),
-    );
   const dead = ids(
     await tx
       .select({ identityHmac: nativeSignupIntents.identityHmac })
@@ -579,7 +618,7 @@ async function retainBatch(tx: Transaction, now: Date, afterCandidates: () => Pr
     await tx
       .select({ identityHmac: nativeSignupIntents.identityHmac })
       .from(nativeSignupIntents)
-      .where(and(expiredBy(now), isNotNull(nativeSignupIntents.email)))
+      .where(and(expiredBy(now, EMAIL_STATES), isNotNull(nativeSignupIntents.email)))
       .limit(RETENTION_BATCH),
   );
   await afterCandidates();
@@ -636,7 +675,7 @@ async function retainBatch(tx: Transaction, now: Date, afterCandidates: () => Pr
         .where(
           and(
             inArray(nativeSignupIntents.identityHmac, unmailed),
-            expiredBy(now),
+            expiredBy(now, EMAIL_STATES),
             isNotNull(nativeSignupIntents.email),
           ),
         )
@@ -649,7 +688,7 @@ async function retainBatch(tx: Transaction, now: Date, afterCandidates: () => Pr
         .where(
           and(
             inArray(nativeSignupIntents.identityHmac, locked),
-            expiredBy(now),
+            expiredBy(now, EMAIL_STATES),
             isNotNull(nativeSignupIntents.email),
           ),
         )

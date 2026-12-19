@@ -4,6 +4,10 @@ import { SIGNUP_CHECKOUT_TOKEN_NAMESPACE } from "../signup/native-signup-identif
 // against a disposable MySQL rehearsal. Only identical VALUES rows and IN
 // placeholder counts may vary. Do not learn new statements in production.
 const membershipStatements = new Set([
+  // Versioned buyer lock. Every update follows the identity primary-key lock.
+  "select `intentId`, `state`, `userId`, `email`, `attempt`, `attemptStartedAt`, `attemptOrder`, `sessionId`, `expiresAt` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`identityHmac` = ? for update",
+  "insert into `egghead_NativeSignupIntent` (`identityHmac`, `intentId`, `email`, `state`, `attempt`, `attemptStartedAt`, `attemptOrder`, `sessionId`, `sessionExpiresAt`, `userId`, `expiresAt`, `createdAt`, `updatedAt`) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  "update `egghead_NativeSignupIntent` set `email` = ?, `state` = ?, `sessionId` = ?, `expiresAt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
   "begin",
   "commit",
   "delete from `egghead_OrganizationMembership` where `egghead_OrganizationMembership`.`id` in (?)",
