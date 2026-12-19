@@ -1,6 +1,7 @@
 import { headers } from "next/headers";
 import { discountCountry, displayDiscount } from "../../subscriptions/discount-pricing";
 import Link from "next/link";
+import { isMembershipApex } from "../../membership-host";
 import { isEggheadFreeMode } from "../../free-mode";
 import { isAuthEnabled } from "../../coursebuilder/auth-capability";
 import { redirect } from "next/navigation";
@@ -29,12 +30,13 @@ type PricingProps = {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 };
 
-function ClosedMembershipPricing() {
+function ClosedMembershipPricing({ paused = false }: { paused?: boolean }) {
   const authEnabled = isAuthEnabled();
   return (
     <section className={subscriptionPanelClassName}>
       <p className="text-center font-semibold">
-        New memberships are closed.{authEnabled ? " Existing members can sign in." : ""}
+        {paused ? "New membership sales are paused." : "New memberships are closed."}
+        {authEnabled ? " Existing members can sign in." : ""}
       </p>
       {authEnabled ? (
         <Link className="text-center underline" href="/login">
@@ -49,16 +51,17 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   const checkoutAvailable = await subscriptionCheckoutAtRequest();
   // No product/price, account or Stripe reads are needed to announce closed sales.
   const individual = productionWriterRequested();
-  if (
-    !membershipWritesAllowed() ||
-    (individual && (!checkoutAvailable || (await searchParams)["checkout"] !== "individual"))
-  )
+  const apex = isMembershipApex();
+  if (!membershipWritesAllowed() || (individual && !checkoutAvailable))
+    return <ClosedMembershipPricing paused={apex} />;
+  const query = await searchParams;
+  const selector = query["checkout"];
+  // A classic link can come from a signup that couldn't safely proceed.
+  // Offer sign-in and support without starting the same email loop again.
+  const classic = apex && selector === "classic";
+  if (individual && selector !== "individual" && !(apex && selector === undefined) && !classic)
     return <ClosedMembershipPricing />;
-  const [products, user, query] = await Promise.all([
-    getActiveMembershipProducts(),
-    getCurrentUser(),
-    searchParams,
-  ]);
+  const [products, user] = await Promise.all([getActiveMembershipProducts(), getCurrentUser()]);
   if (typeof query["session_id"] === "string")
     redirect(`/thanks/subscription?session_id=${encodeURIComponent(query["session_id"])}`);
   const [currentSubscription, teamSubscription, libraryAccess] = user?.id
@@ -119,7 +122,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   const nativeSignup = nativeSignupOffered({
     individual,
     signedIn: Boolean(user),
-    enabled: nativeSignupStartAvailable(process.env),
+    enabled: !classic && nativeSignupStartAvailable(process.env),
   });
   // A Stripe subscription can be visible before delivery grants the seat.
   // An ambiguous history is never proof that it is safe to pay elsewhere.
@@ -222,7 +225,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
             key={selection?.priceId ?? "default"}
             individual={individual || country !== null}
             // Native signup replaces the new-account handoff to egghead.io.
-            allowClassic={!user && !interrupted && !nativeSignup}
+            allowClassic={!apex && !user && !interrupted && !nativeSignup}
             nativeSignup={nativeSignup}
             checkoutAvailable={checkoutAvailable}
             configured

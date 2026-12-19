@@ -14,9 +14,10 @@ const mocks = vi.hoisted(() => ({
   products: vi.fn(),
   start: vi.fn(),
   ready: vi.fn(),
+  headers: vi.fn(),
 }));
 vi.mock("next/headers", () => ({
-  headers: async () => new Headers({ origin: "https://egghead-web.vercel.app" }),
+  headers: mocks.headers,
 }));
 vi.mock("next/navigation", () => ({
   redirect: (path: string) => {
@@ -118,11 +119,34 @@ beforeEach(() => {
   mocks.coverage.mockResolvedValue(false);
   mocks.products.mockResolvedValue([product]);
   mocks.ready.mockReturnValue(true);
+  vi.stubEnv("EGGHEAD_RUNTIME", "production");
+  vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead-web.vercel.app");
+  mocks.headers.mockResolvedValue(
+    new Headers({ host: "egghead-web.vercel.app", origin: "https://egghead-web.vercel.app" }),
+  );
 });
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
 });
+
+it.each(["egghead.io", "evil.example"])(
+  "refuses Host %s before starting a Stripe checkout even with a valid pilot Origin",
+  async (host) => {
+    mocks.headers.mockResolvedValue(
+      new Headers({ host, origin: "https://egghead-web.vercel.app" }),
+    );
+    mocks.user.mockResolvedValue({ id: "member", email: "test@example.invalid" });
+    mocks.start.mockResolvedValue({
+      status: "ready",
+      url: "https://checkout.stripe.com/synthetic",
+    });
+    await expect(startSubscriptionCheckout(form("monthly", 25))).rejects.toThrow(
+      "redirect:/pricing?checkout=individual",
+    );
+    expect(mocks.start).not.toHaveBeenCalled();
+  },
+);
 
 it.each(offers)(
   "preserves $plan through sign-in, selection, expired auth and a refused checkout",
@@ -293,6 +317,65 @@ it("an expired login on a pending checkout keeps the plan without offering anoth
   expect(resumed).toContain('href="/pricing?checkout=individual&amp;plan=monthly&amp;resume=1"');
   expect(resumed).not.toContain("checkout=classic");
 });
+
+function apex() {
+  vi.stubEnv("EGGHEAD_RUNTIME", "production");
+  vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead.io");
+  vi.stubEnv("EGGHEAD_LOGIN_ONLY_CANARY", undefined);
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
+}
+
+it("opens bare apex pricing, preserving the plan and eligibility through sign-in", async () => {
+  apex();
+  expect(await page({})).toContain(individualSignIn("annual"));
+  const html = await page({ plan: "quarterly" });
+  expect(html).toContain(individualSignIn("quarterly"));
+  expect(html).not.toContain("checkout=classic");
+  expect(await login(individualPricing("quarterly"))).not.toContain("checkout=classic");
+  mocks.user.mockResolvedValue({ id: "buyer" });
+  expect(await page({ plan: "quarterly" })).toContain(
+    'name="priceId" value="egghead-pro-quarterly"',
+  );
+  expect(await page({ plan: "unknown" })).not.toContain('name="priceId"');
+  mocks.coverage.mockResolvedValue(true);
+  expect(await page({})).not.toContain('name="priceId"');
+});
+
+it("keeps classic fallback links out of the native signup loop on the apex", async () => {
+  apex();
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+  expect(await page({})).toContain('id="native-signup-email"');
+  const html = await page({ checkout: "classic", plan: "monthly" });
+  expect(html).toContain(individualSignIn("monthly"));
+  expect(html).toContain('href="/checkout/support"');
+  expect(html).not.toContain('id="native-signup-email"');
+  expect(html).not.toContain("checkout=classic");
+  mocks.user.mockResolvedValue({ id: "buyer" });
+  expect(await page({ checkout: "classic", plan: "monthly" })).toContain(
+    'name="priceId" value="egghead-pro-monthly"',
+  );
+});
+
+it.each([{ checkout: "team" }, { checkout: "other" }, { checkout: ["classic", "individual"] }])(
+  "rejects unsupported apex selectors before account or catalog reads %j",
+  async (query) => {
+    apex();
+    expect(await page(query)).toContain("New memberships are closed.");
+    expect(mocks.products).not.toHaveBeenCalled();
+    expect(mocks.user).not.toHaveBeenCalled();
+  },
+);
+
+it.each([{}, { checkout: "classic" }, { checkout: "individual" }])(
+  "pauses apex sales before account or catalog reads %j",
+  async (query) => {
+    apex();
+    mocks.ready.mockReturnValue(false);
+    expect(await page(query)).toContain("New membership sales are paused.");
+    expect(mocks.products).not.toHaveBeenCalled();
+    expect(mocks.user).not.toHaveBeenCalled();
+  },
+);
 
 it("quotes a signed-in offer, conveys renewal terms, and rejects stacked submissions", async () => {
   mocks.user.mockResolvedValue({ id: "member", email: "synthetic@example.invalid" });

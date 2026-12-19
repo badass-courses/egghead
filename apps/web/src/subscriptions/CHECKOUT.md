@@ -36,6 +36,32 @@ The report contains the reference, reason and time. A reference only locates a r
 
 Run `pnpm check` and `pnpm subscription:mysql-test` from the app repository. The second command requires a disposable UTC MySQL database in `SUBSCRIPTION_MYSQL_URL`, applies the local schema and uses the existing erasure suppression fixture. It exercises signed deliveries, the published CourseBuilder transport, the app’s handlers and the lesson access query. Stripe network calls and Inngest delivery use fixtures. See [subscription behaviors](../../tests/behaviors/subscriptions.md) for database requirements.
 
+## Apex activation
+
+Keep sales paused during the approved domain move. Drain open pilot sessions
+and keep the pilot reachable for outstanding Stripe returns and email links.
+Existing sessions retain their original URLs. Keep fulfillment running.
+
+1. Rebuild web with `EGGHEAD_RUNTIME=production` and
+   `NEXT_PUBLIC_APP_URL=https://egghead.io`. The apex keeps existing-account
+   email login, scoped storage and suppression with `EGGHEAD_LOGIN_ONLY_CANARY`
+   unset. Verify sign-in, blocked registration and an earlier welcome link.
+2. Set Builder's `EGGHEAD_MEMBERSHIP_ORIGIN=https://egghead.io`. Use the
+   protected setup procedure below for a separate `egghead-individual-apex-v1`
+   portal returning to `https://egghead.io/profile`. Pin its configuration ID
+   in both projects. Keep the pilot profile for rollback. The signed request
+   and Builder configuration must agree before opening a session.
+3. Verify paused pricing, billing access and delivery before enabling the
+   existing sales switches. Native signup still requires its own opt-in.
+   Check all three plans from `/pricing`, sign-in, cancellation, thanks and
+   paid lesson access. Classic links offer sign-in and support without
+   restarting guest signup.
+
+For rollback pause sales, restore the pilot origin and portal ID in both
+projects and re-enable the login-only flag on web. Builder defaults to
+`https://egghead-web.vercel.app` when its origin is unset. Pilot pricing
+still requires `?checkout=individual`.
+
 ## Before taking a real sale
 
 **Deploy with sales, the writer, setup and the payment adapter off.** A release

@@ -3,7 +3,6 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { StripePaymentAdapter } from '@coursebuilder/commerce/stripe-provider'
 import {
 	MEMBERSHIP_ORIGIN,
-	MEMBERSHIP_PROFILE,
 	PORTAL_LABEL,
 	PRO_BANDS,
 	membershipCustomerMetadata,
@@ -61,7 +60,7 @@ const profile = {
 	is_default: false,
 	active: true,
 	livemode: true,
-	default_return_url: MEMBERSHIP_PROFILE,
+	default_return_url: 'https://egghead-web.vercel.app/profile',
 	metadata: { egghead_portal: PORTAL_LABEL },
 	features: {
 		invoice_history: { enabled: false },
@@ -468,7 +467,7 @@ it("keeps billing available while sales are paused and limits it to the member's
 	f.plans.mockResolvedValue({ has_more: false, data: [f.plan] })
 	expect((await f.send(portal, paused)).status).toBe(200)
 	expect(f.openPortal).toHaveBeenCalledWith(
-		{ configuration: profile.id, customer: customerId, return_url: MEMBERSHIP_PROFILE },
+		{ configuration: profile.id, customer: customerId, return_url: 'https://egghead-web.vercel.app/profile' },
 		{ idempotencyKey: 'egghead-pro-portal-' + id }
 	)
 	for (const patch of [
@@ -741,10 +740,67 @@ it('native signup checkout: a new guest customer and one seat, and the same inte
 	expect(f.open).toHaveBeenCalledTimes(3)
 })
 
+const apex = 'https://egghead.io'
+const apexLive = { ...signupLive, EGGHEAD_MEMBERSHIP_ORIGIN: apex }
+const apexProfile = {
+	...profile,
+	default_return_url: apex + '/profile',
+	metadata: { egghead_portal: 'egghead-individual-apex-v1' },
+}
+
+it('pins signed-in and guest returns to the configured apex and keeps the portal open through a pause', async () => {
+	const f = fixture()
+	f.getProfile.mockResolvedValue(apexProfile)
+	expect((await f.send({ ...sale, apex: true }, apexLive)).status).toBe(200)
+	expect(f.open.mock.calls[0]?.[0]).toMatchObject({
+		success_url: apex + '/thanks/subscription?session_id={CHECKOUT_SESSION_ID}',
+		cancel_url: apex + '/pricing?checkout=individual&cancelled=1',
+	})
+	const guestCheckout = signupFixture()
+	expect((await guestCheckout.send({ ...signup, apex: true }, apexLive)).status).toBe(200)
+	expect(guestCheckout.open.mock.calls[0]?.[0]).toMatchObject({
+		success_url: apex + '/signup/thanks?session_id={CHECKOUT_SESSION_ID}',
+		cancel_url: apex + '/pricing?checkout=individual&cancelled=1',
+	})
+	f.plans.mockResolvedValue({ has_more: false, data: [f.plan] })
+	const paused = { ...apexLive, EGGHEAD_MEMBERSHIP_SALES: undefined }
+	expect((await f.send({ ...portal, apex: true }, paused)).status).toBe(200)
+	expect(f.openPortal.mock.calls[0]?.[0]).toMatchObject({ return_url: apex + '/profile' })
+})
+
+it('refuses cross-domain operations, caller URLs, invalid configuration and preview before Stripe', async () => {
+	const f = fixture()
+	for (const operation of [sale, signup, portal]) {
+		expect((await f.send(operation, apexLive)).status).toBe(503)
+		const requested = { ...operation, apex: true }
+		expect((await f.send(requested, signupLive)).status).toBe(503)
+		expect((await f.send({ ...requested, origin: apex }, apexLive)).status).toBe(400)
+		expect((await f.send(requested, { ...apexLive, VERCEL_ENV: 'preview' })).status).toBe(404)
+		for (const origin of ['', 'https://beta.egghead.io', 'https://egghead.io/', 'https://egghead.io.example.invalid']) {
+			expect((await f.send(requested, { ...apexLive, EGGHEAD_MEMBERSHIP_ORIGIN: origin })).status).toBe(503)
+		}
+	}
+	expect(f.provider).not.toHaveBeenCalled()
+})
+
+it('provisions a distinct apex portal without modifying the pilot or trusting its profile', async () => {
+	const f = fixture()
+	expect((await f.send({ ...sale, apex: true }, apexLive)).status).toBe(503)
+	expect(f.open).not.toHaveBeenCalled()
+	f.listProfiles.mockResolvedValue({ data: [f.existing, profile], has_more: false })
+	f.createProfile.mockResolvedValue(apexProfile)
+	f.getProfile.mockResolvedValue(apexProfile)
+	expect((await f.provision({ ...setup, EGGHEAD_MEMBERSHIP_ORIGIN: apex })).status).toBe(200)
+	expect(f.createProfile.mock.calls[0]?.[0]).toMatchObject({
+		default_return_url: apex + '/profile',
+		metadata: apexProfile.metadata,
+	})
+})
+
 it.each(['annual', 'quarterly', 'monthly'] as const)(
 	'validates the %s offer independently and sends one card-only discount',
 	async (interval) => {
-		const { send, open, session, readCoupon, provider } = fixture(interval)
+		const { send, open, session, readCoupon, provider, getProfile } = fixture(interval)
 		const row = {
 			selection: 'coupon:SAVE',
 			coupon: 'synthetic',
@@ -768,6 +824,9 @@ it.each(['annual', 'quarterly', 'monthly'] as const)(
 			discount,
 		}
 		expect((await send(request)).status).toBe(503)
+		const apexRequest = { ...request, apex: true }
+		expect((await send(apexRequest, apexLive)).status).toBe(503)
+		expect((await send(apexRequest, env)).status).toBe(503)
 		expect((await send({ ...request, discount: { ...discount, total: 1 } }, env)).status).toBe(400)
 		expect((await send({ ...signup, discount }, signupLive)).status).toBe(400)
 		expect(provider).not.toHaveBeenCalled()
@@ -808,5 +867,13 @@ it.each(['annual', 'quarterly', 'monthly'] as const)(
 			subscription_data: { metadata },
 		})
 		expect(open.mock.calls[1]?.[0]).not.toHaveProperty('allow_promotion_codes')
+
+		getProfile.mockResolvedValue(apexProfile)
+		expect((await send(apexRequest, { ...env, EGGHEAD_MEMBERSHIP_ORIGIN: apex })).status).toBe(200)
+		expect(open.mock.calls[2]?.[0]).toMatchObject({
+			discounts: [{ coupon: row.coupon }],
+			success_url: apex + '/thanks/subscription?session_id={CHECKOUT_SESSION_ID}',
+			cancel_url: apex + '/pricing?checkout=individual&cancelled=1',
+		})
 	}
 )

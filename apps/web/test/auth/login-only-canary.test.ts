@@ -2188,7 +2188,13 @@ it("the own form closes SQL/provider causes before the server-action error surfa
   assertPrivateLogs();
   expect(fixture.sessions.size).toBe(0);
 });
+it("accepts a login writer with the reader’s implicit MySQL port spelled out", async () => {
+  vi.stubEnv("AUTH_DATABASE_URL", "mysql://auth:synthetic@aws.connect.psdb.cloud:3306/egghead");
+  await signIn(MEMBER);
+  expect(sent).toHaveLength(1);
+});
 it.each([
+  "mysql://auth:synthetic@aws.connect.psdb.cloud:3307/egghead",
   "mysql://reader:synthetic@aws.connect.psdb.cloud/egghead",
   "mysql://auth:synthetic@other.connect.psdb.cloud/egghead",
   "mysql://auth:synthetic@aws.connect.psdb.cloud/other",
@@ -2629,4 +2635,38 @@ it("native signup link: only a consumed link reaches the request-phase mint, and
     ).rejects.toThrow("Token issuance requires deferred work");
   });
   expect(fixture.tokens.size).toBe(2);
+});
+
+it("apex without the pilot flag retains scoped login, suppression and paid links through a pause", async () => {
+  vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead.io");
+  vi.stubEnv("EGGHEAD_LOGIN_ONLY_CANARY", undefined);
+  vi.stubEnv("EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED", undefined);
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
+  const { authConfig } = await import("../../src/coursebuilder/auth-config");
+  expect(Object.keys(await (await request("providers")).json())).toEqual(["postmark"]);
+  await expect(
+    authConfig.adapter?.createUser?.({
+      id: "must-not-be-created",
+      email: UNKNOWN,
+      emailVerified: null,
+    }),
+  ).rejects.toThrow();
+  await signIn(UNKNOWN);
+  expect(sent).toHaveLength(0);
+  await signIn(MEMBER);
+  expect(sent).toHaveLength(1);
+  await request(capturedLink());
+  expect(fixture.sessions.size).toBe(1);
+  fixture.cookies.clear();
+  fixture.sessions.clear();
+  await seedSignInLink();
+  const click = await clickSignInLink();
+  expect(click.headers.get("location")).toBe(`${BASE}${RESUME}`);
+  expect(fixture.sessions.size).toBe(1);
+  fixture.suppressed.add(await suppressionHmac(MEMBER, KEY));
+  expect(await (await request("session")).json()).toBeNull();
+  await signIn(MEMBER);
+  expect(sent).toHaveLength(1);
+  expect(fixture.users.size).toBe(1);
+  assertPrivateLogs();
 });

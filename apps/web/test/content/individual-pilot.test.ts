@@ -50,7 +50,8 @@ const config = {
   },
 };
 const returnUrl = "https://egghead-web.vercel.app/profile";
-function fixture() {
+function fixture(origin = "https://egghead-web.vercel.app") {
+  vi.stubEnv("NEXT_PUBLIC_APP_URL", origin);
   vi.stubEnv("SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION", config.id);
   const { stripe } = new StripePaymentAdapter({
     stripeToken: "sk_test_synthetic",
@@ -79,7 +80,7 @@ function fixture() {
     read,
     settings,
     open,
-    portal: () => membershipPortal(stripe, customer.id, plan.id, "account", returnUrl),
+    portal: () => membershipPortal(stripe, customer.id, plan.id, "account"),
   };
 }
 afterEach(() => vi.unstubAllEnvs());
@@ -229,3 +230,33 @@ it.each(["list", "search", "subscriptions"] as const)(
     await expect(run()).rejects.toThrow("outage");
   },
 );
+
+it("requires the dedicated apex profile and exact return URL together", async () => {
+  const { portal, open, settings } = fixture("https://egghead.io");
+  const apex = {
+    ...config,
+    default_return_url: "https://egghead.io/profile",
+    metadata: { egghead_portal: "egghead-individual-apex-v1" },
+  };
+  const invalid = [
+    config,
+    { ...apex, metadata: config.metadata },
+    { ...apex, default_return_url: config.default_return_url },
+  ];
+  await Promise.all(
+    invalid.map(async (bad) => {
+      const attempt = fixture("https://egghead.io");
+      attempt.settings.mockResolvedValueOnce(bad);
+      await expect(membershipPortalConfiguration(attempt.stripe)).rejects.toThrow(
+        "Unsafe membership portal",
+      );
+    }),
+  );
+  settings.mockResolvedValueOnce(apex);
+  await portal();
+  expect(open).toHaveBeenCalledWith({
+    customer: customer.id,
+    configuration: config.id,
+    return_url: apex.default_return_url,
+  });
+});

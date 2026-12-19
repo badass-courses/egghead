@@ -39,11 +39,5 @@ it("returns the profile fallback when the member's portal is temporarily unavail
   api.provider.mockReturnValue({ options: { paymentsAdapter: adapter } });
   api.portal.mockRejectedValueOnce(new Error("synthetic provider rejection"));
   await expect(getMembershipBillingPortalUrl("buyer")).resolves.toBeNull();
-  expect(api.portal).toHaveBeenCalledWith(
-    adapter.stripe,
-    "cus_fixture",
-    "sub_fixture",
-    "buyer",
-    "https://egghead-web.vercel.app/profile",
-  );
+  expect(api.portal).toHaveBeenCalledWith(adapter.stripe, "cus_fixture", "sub_fixture", "buyer");
 });
