@@ -20,6 +20,8 @@ on:
       - "apps/web/src/access/**"
       - "apps/web/src/signup/**"
       - "scripts/legacy-identity-index*"
+      - "scripts/native-signup*.mysql.test.ts"
+      - "scripts/team-checkout-fixture.ts"
       - "scripts/access-delta*"
       - "scripts/access-bridge*"
       - "scripts/returned-payer-lift*"
@@ -223,6 +225,10 @@ jobs:
         env:
           SUBSCRIPTION_MYSQL_URL: mysql://root:root@127.0.0.1:3306/subscription_test
         run: pnpm subscription:mysql-test
+      - name: Native signup and team checkout fulfillment (MySQL)
+        run: |
+          node -e "require('mysql2/promise').createConnection('mysql://root:root@127.0.0.1:3306/').then(async (c) => { await c.query('CREATE DATABASE signup_fulfillment_test'); await c.end(); })"
+          SUBSCRIPTION_MYSQL_URL=mysql://root:root@127.0.0.1:3306/signup_fulfillment_test pnpm signup:fulfillment:mysql-test
       # Fresh databases: both suites create their own tables and refuse a shared schema.
       - name: Renewal notices and payment receipts (native MySQL)
         run: |

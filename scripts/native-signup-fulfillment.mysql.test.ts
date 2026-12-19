@@ -8,6 +8,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { after, test } from "node:test";
 import { z } from "zod";
@@ -42,6 +43,12 @@ const pool = localDocker.getEggheadMysqlPool();
 after(async () => {
   await pool.end();
 });
+// Drizzle excludes this manual table. A fresh fulfillment fixture needs it too.
+const suppressionDDL = readFileSync(
+  new URL("sql/erasure-suppression.sql", import.meta.url),
+  "utf8",
+);
+await pool.query(suppressionDDL.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "));
 await pool.query(
   "INSERT IGNORE INTO egghead_MerchantAccount (id, label, identifier, status) VALUES ('it-preview', 'stripe', 'it-preview-stripe', 1)",
 );
@@ -1446,7 +1453,7 @@ const { createSubscriptionStore } = await import("../apps/web/src/subscriptions/
 const teamStore = createSubscriptionStore(writer, Date.now, async () => true);
 
 async function teamFixture(
-  signedIn: boolean,
+  signedIn: boolean | "native",
   quantity = 5,
   interval: "monthly" | "quarterly" | "annual" = "annual",
 ) {
@@ -1460,7 +1467,11 @@ async function teamFixture(
     if (signedIn) {
       await pool.query(
         "INSERT INTO egghead_User (id,email,fields,emailVerified) VALUES (?,?,?,UTC_TIMESTAMP(3))",
-        [userId, email, JSON.stringify({ legacyRailsUserId: railsId() })],
+        [
+          userId,
+          email,
+          JSON.stringify(signedIn === "native" ? {} : { legacyRailsUserId: railsId() }),
+        ],
       );
       const { organization } = await ensurePersonalOrganization({ id: userId, email });
       return { kind: "signed" as const, userId, organizationId: organization.id };
@@ -1572,6 +1583,42 @@ for (const signedIn of [true, false])
         );
       });
     }
+
+void test("a verified signed-in native buyer fulfills the reserved team without a Rails id", async () => {
+  const order = await teamFixture("native");
+  const { userId, subscriptionId } = await order.fulfill();
+  assert.equal((await state(order))?.["state"], "pay_fulfilled");
+  await teamStore.reconcile(order.snapshot, order.ownership);
+  assert.equal(await teamCheckoutReady(userId, subscriptionId, order.subscription.id), true);
+});
+
+void test("team readback survives a seat assignment committed just after reading the roster", async () => {
+  const order = await teamFixture(true);
+  const { userId, subscriptionId } = await order.fulfill();
+  await teamStore.reconcile(order.snapshot, order.ownership);
+  const invitee = randomUUID();
+  await pool.query("INSERT INTO egghead_User (id,email) VALUES (?,?)", [
+    invitee,
+    invitee + "@example.invalid",
+  ]);
+  let reads = 0;
+  const ready = await teamCheckoutReady(
+    userId,
+    subscriptionId,
+    order.subscription.id,
+    async (id) => {
+      const roster = await getOwnedTeamSubscription(id);
+      if (++reads === 1) {
+        assert.equal(roster?.usedSeats, 1);
+        await teamStore.assignSeat({ subscriptionId, ownerId: id, userId: invitee });
+      }
+      return roster;
+    },
+  );
+  assert.equal(ready, true);
+  assert.equal(reads, 2);
+  assert.equal((await getOwnedTeamSubscription(userId))?.usedSeats, 2);
+});
 
 void test("team replay after intent retention and a seat change preserves the original receipt and assignments", async () => {
   const order = await teamFixture(false);
