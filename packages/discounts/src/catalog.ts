@@ -1,0 +1,131 @@
+import { createHash } from "node:crypto";
+import { PRO_PRODUCT, type ProInterval } from "@egghead/core/membership-offer";
+import { z } from "zod";
+import { quoteMembership } from "./policy";
+
+const durationSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("once") }),
+  z.strictObject({ kind: z.literal("forever") }),
+  z.strictObject({ kind: z.literal("repeating"), months: z.int().positive() }),
+]);
+const row = z.strictObject({
+  selection: z.string().regex(/^(?:coupon:[A-Za-z0-9_-]{1,64}|ppp|sale)$/),
+  interval: z.enum(["monthly", "quarterly", "annual"]),
+  coupon: z.string().regex(/^[A-Za-z0-9_-]{1,100}$/),
+  expiresAt: z.int().positive().nullable(),
+  duration: durationSchema,
+  amount: z.union([
+    z.strictObject({ percentOff: z.int().min(1).max(99) }),
+    z.strictObject({ amountOffCents: z.int().positive() }),
+  ]),
+});
+const catalog = z.array(row);
+const countryCode = z.string().regex(/^[A-Z]{2}$/);
+export const discountRequest = z.strictObject({
+  selection: row.shape.selection,
+  key: z.string().regex(/^[a-f0-9]{64}$/),
+});
+const snapshot = row.extend({
+  country: countryCode,
+  subtotal: z.int().positive(),
+  total: z.int().positive(),
+});
+export type DiscountTerms = z.infer<typeof snapshot>;
+type Environment = Record<string, string | undefined>;
+
+function unavailable(): never {
+  throw new Error("Membership discount unavailable");
+}
+
+function calculate(entry: z.infer<typeof row>, country: string, now: number) {
+  const { amount, interval, coupon, expiresAt, selection, duration } = entry;
+  const common = {
+    merchantCouponId: coupon,
+    expiresAtMs: expiresAt === null ? null : expiresAt * 1000,
+  };
+  if (selection === "ppp" && duration.kind !== "forever") return null;
+  const quote = quoteMembership({
+    productId: PRO_PRODUCT,
+    interval,
+    quantity: 1,
+    quotedAtMs: now,
+    selection:
+      selection === "ppp"
+        ? { ...common, ...amount, _tag: "PurchasingPowerParity", country }
+        : "percentOff" in amount
+          ? { ...common, ...amount, _tag: "PercentageCoupon" }
+          : { ...common, ...amount, _tag: "FixedAmountCoupon", currency: "usd" },
+  });
+  if (!("totalCents" in quote)) return null;
+  return snapshot.parse({
+    ...entry,
+    country,
+    subtotal: quote.subtotalCents,
+    total: quote.totalCents,
+  });
+}
+
+// The schema fixes field order. Quote time is deliberately absent so retries
+// of the same offer share both the reservation and Stripe idempotency key.
+export function discountKey(terms: DiscountTerms) {
+  return createHash("sha256")
+    .update("pro-offer-v1:" + JSON.stringify(snapshot.parse(terms)))
+    .digest("hex");
+}
+
+export function resolveDiscount(
+  selection: string,
+  interval: ProInterval,
+  country: string,
+  env: Environment = process.env,
+  now = Date.now(),
+) {
+  if (env["EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED"] !== "1") unavailable();
+  let entries;
+  try {
+    entries = catalog.parse(JSON.parse(env["EGGHEAD_PRO_DISCOUNTS"] ?? "[]"));
+  } catch {
+    unavailable();
+  }
+  const candidates = entries.filter(
+    (entry) =>
+      entry.selection === selection &&
+      entry.interval === interval &&
+      (entry.expiresAt === null || entry.expiresAt * 1000 > now),
+  );
+  if (!candidates.length && selection === "sale") return null;
+  const matches = candidates
+    .map((entry) => calculate(entry, country, now))
+    .filter((terms) => terms !== null);
+  const [terms] = matches;
+  if (!terms || matches.length !== 1 || (selection !== "ppp" && candidates.length !== 1))
+    unavailable();
+  return terms;
+}
+
+export function verifyDiscount(
+  request: unknown,
+  interval: ProInterval,
+  country: string,
+  env: Environment = process.env,
+) {
+  const parsed = discountRequest.safeParse(request);
+  if (!parsed.success) unavailable();
+  const terms = resolveDiscount(parsed.data.selection, interval, country, env);
+  if (!terms || discountKey(terms) !== parsed.data.key) unavailable();
+  return terms;
+}
+
+// Delivery reads the accepted snapshot even after sales close or the catalog
+// changes. Compare expiry with session creation, never webhook delivery time.
+export function readDiscount(value: string, created: number) {
+  try {
+    const terms = snapshot.parse(JSON.parse(value));
+    const { country, subtotal, total, ...entry } = terms;
+    const expected = calculate(entry, country, created * 1000);
+    if (expected && expected.subtotal === subtotal && expected.total === total) return terms;
+  } catch {
+    return null;
+  }
+  return null;
+}

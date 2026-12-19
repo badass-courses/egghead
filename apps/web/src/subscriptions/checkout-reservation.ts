@@ -1,3 +1,5 @@
+import { discountKey, readDiscount, type DiscountTerms } from "@egghead/discounts/catalog";
+import { PRO_PRODUCT } from "@egghead/core/membership-offer";
 import { z } from "zod";
 
 import { subscriptionCheckoutQuantitySchema } from "./team-contracts";
@@ -44,8 +46,21 @@ export function decideCheckoutReservation(input: {
   quantity: number;
   token: string;
   confirmedExpiredSessionId?: string;
+  discount?: DiscountTerms | undefined;
 }): ReservationDecision {
-  const { current, now, productId, priceId, quantity } = input;
+  const { current, now, productId, discount, quantity } = input;
+  // Keep the public price unchanged. Older readers also see the tagged local
+  // price as a different choice and must close it before selling full price.
+  if (
+    discount &&
+    (productId !== PRO_PRODUCT ||
+      quantity !== 1 ||
+      input.priceId !== PRO_PRODUCT + "-" + discount.interval ||
+      discount.country !== input.country ||
+      !readDiscount(JSON.stringify(discount), now))
+  )
+    throw new Error("Invalid or expired membership offer");
+  const priceId = discount ? input.priceId + ":" + discountKey(discount) : input.priceId;
   const expiresAt = current?.sessionExpiresAt ?? current?.pendingUntil ?? 0;
   const isActive =
     expiresAt > now &&

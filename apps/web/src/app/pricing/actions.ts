@@ -1,5 +1,6 @@
 "use server";
 
+import { discountCountry } from "../../subscriptions/discount-pricing";
 import { headers } from "next/headers";
 import { isEggheadFreeMode } from "../../free-mode";
 import { redirect } from "next/navigation";
@@ -47,16 +48,26 @@ export async function startSubscriptionCheckout(formData: FormData) {
   const parsed = parseCheckoutSelection(formData);
   if (parsed.status === "invalid") redirect(failureUrl + parsed.error);
   const requestHeaders = await headers();
+  const selections = formData.getAll("discountSelection");
+  const keys = formData.getAll("discountKey");
+  const discounted = selections.length > 0 || keys.length > 0;
+  if (
+    discounted &&
+    (selections.length !== 1 || keys.length !== 1 || formData.getAll("quotedCents").length !== 1)
+  )
+    redirect(failureUrl + "invalid-product");
   let result: Awaited<ReturnType<typeof createMembershipCheckout>>;
   try {
     result = await createMembershipCheckout({
       ...parsed.selection,
       offer,
+      ...(discounted ? { discount: { selection: selections[0], key: keys[0] } } : {}),
       quotedCents: formData.get("quotedCents"),
       user: { id: user.id, email: user.email },
       requestOrigin: requestHeaders.get("origin"),
-      country:
-        requestHeaders.get("x-vercel-ip-country") ?? requestHeaders.get("cf-ipcountry") ?? "US",
+      country: discounted
+        ? discountCountry(requestHeaders)
+        : (requestHeaders.get("x-vercel-ip-country") ?? requestHeaders.get("cf-ipcountry") ?? "US"),
     });
   } catch (error) {
     if (error instanceof ErasureSentinelRefusal) redirect("/checkout/support");
