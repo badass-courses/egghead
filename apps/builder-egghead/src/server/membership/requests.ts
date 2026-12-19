@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { MEMBERSHIP_APEX, MEMBERSHIP_ORIGIN, membershipDestination } from '@egghead/core/membership-offer'
 import { discountRequest } from '@egghead/discounts/catalog'
 import { isErasureSentinelUser } from '@egghead/core/erasure-sentinel'
 import {
@@ -7,7 +8,6 @@ import {
 	verifyMembershipRequest,
 	sealMembershipReply,
 	isMembershipKey,
-	type MembershipRequest,
 } from '@egghead/core/membership-request'
 import type { StripePaymentAdapter } from '@coursebuilder/commerce/stripe-provider'
 import { checkedTeamQuote, type TeamQuoteV1 } from '@egghead/core/team-offer'
@@ -39,6 +39,7 @@ const team = {
 	orderKey: z.string().regex(/^[a-f0-9]{64}$/),
 }
 const teamStart = {
+	apex: z.literal(true).optional(),
 	...team,
 	expiresAt: z.int().positive(),
 	sessionId: sessionId.optional(),
@@ -71,6 +72,7 @@ const payment = z.discriminatedUnion('action', [
 	}),
 	z.strictObject({
 		action: z.literal('checkout'),
+		apex: z.literal(true).optional(),
 		discount: discountRequest.optional(),
 		...order,
 		priceId: z.enum(['egghead-pro-annual', 'egghead-pro-monthly', 'egghead-pro-quarterly']),
@@ -84,6 +86,7 @@ const payment = z.discriminatedUnion('action', [
 	}),
 	z.strictObject({
 		action: z.literal('signup-checkout'),
+		apex: z.literal(true).optional(),
 		signupIntentId: z.uuidv4(),
 		attempt: z.number().int().min(1).max(10_000),
 		email: z
@@ -101,6 +104,7 @@ const payment = z.discriminatedUnion('action', [
 	}),
 	z.strictObject({
 		action: z.literal('portal'),
+		apex: z.literal(true).optional(),
 		...buyer,
 		subscriptionId: z.string().regex(/^sub_[a-zA-Z0-9]+$/),
 	}),
@@ -156,14 +160,16 @@ export async function handleMembershipRequest(
 	if (!signed) return refuse(401)
 	const { requestId, input } = signed
 	try {
+		const destination = membershipDestination(env['EGGHEAD_MEMBERSHIP_ORIGIN'] ?? MEMBERSHIP_ORIGIN)
+		if (!destination) return refuse(503)
 		if (path === SETUP_PATH) {
 			if (!setup.safeParse(input).success) return refuse(400)
-			const id = await setupPortal(await stripe())
+			const id = await setupPortal(await stripe(), destination)
 			return Response.json({ id }, { headers: noStore })
 		}
 		const parsed = payment.safeParse(input)
 		if (!parsed.success) return refuse(400)
-		const operation: MembershipRequest = parsed.data
+		const operation = parsed.data
 		// Only a fully bound team expiry may bypass the team sales switches.
 		const cleanup = operation.action === 'expire-team-checkout' ||
 			operation.action === 'expire-team-signup-checkout'
@@ -173,6 +179,10 @@ export async function handleMembershipRequest(
 		if (teamSale && env['EGGHEAD_TEAM_CHECKOUT_ENABLED'] !== '1') return refuse(503)
 		if (!cleanup && operation.action !== 'portal' && env['EGGHEAD_MEMBERSHIP_SALES'] !== '1')
 			return refuse(503)
+		if (
+			(teamSale || operation.action === 'checkout' || operation.action === 'signup-checkout' || operation.action === 'portal') &&
+			(operation.apex === true) !== (destination.origin === MEMBERSHIP_APEX)
+		) return refuse(503)
 		if (
 			operation.action === 'checkout' &&
 			operation.discount &&
@@ -186,7 +196,7 @@ export async function handleMembershipRequest(
 			env['EGGHEAD_NATIVE_SIGNUP_ENABLED'] !== '1'
 		)
 			return refuse(503)
-		const result = await runPayment(await stripe(), operation, requestId, env)
+		const result = await runPayment(await stripe(), operation, requestId, env, destination)
 		return Response.json(sealMembershipReply(result, key, request.headers), { headers: noStore })
 	} catch {
 		console.warn('Egghead membership request refused', {

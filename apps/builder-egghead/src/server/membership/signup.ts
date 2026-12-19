@@ -1,7 +1,7 @@
 import {
 	hostedSignupCheckout,
 	isSignupGuestCustomer,
-	MEMBERSHIP_ORIGIN,
+	type MembershipDestination,
 	NATIVE_SIGNUP_MARK,
 	PRO_PRODUCT,
 	proSeatCents,
@@ -43,7 +43,8 @@ export async function signupCustomer(
 export async function runSignupCheckout(
 	stripe: Client,
 	input: SignupCheckout,
-	env: Environment
+	env: Environment,
+	destination: MembershipDestination
 ) {
 	const { price, interval } = priceFor(input.priceId, env)
 	if (price !== input.stripePriceId) refuse()
@@ -57,7 +58,7 @@ export async function runSignupCheckout(
 			country: input.country,
 			stripePriceId: price,
 			customerId: customer.id,
-			origin: MEMBERSHIP_ORIGIN,
+			origin: destination.origin,
 		}),
 		{ idempotencyKey: `egghead-signup-checkout:${input.signupIntentId}:${input.attempt}` }
 	)

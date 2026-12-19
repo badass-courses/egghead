@@ -1,6 +1,7 @@
 import { getVercelOidcToken } from "@vercel/oidc";
 import { z } from "zod";
 import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
+import { isMembershipApex } from "../membership-host";
 import { isMembershipCustomer } from "@egghead/core/membership-offer";
 import type { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import {
@@ -34,7 +35,15 @@ async function submit(input: MembershipRequest): Promise<unknown> {
   const key = process.env["SUBSCRIPTION_BUILDER_HMAC_KEY"];
   if (!productionWriterRequested() || !isMembershipKey(key)) unavailable();
   subscriptionWriterOptions();
-  const body = JSON.stringify(input);
+  // Bind the expected destination to the signed operation. A staggered rollout
+  // must fail closed rather than open a payment on the wrong domain.
+  const redirect =
+    input.action === "checkout" ||
+    input.action === "signup-checkout" ||
+    input.action === "team-checkout" ||
+    input.action === "team-signup-checkout" ||
+    input.action === "portal";
+  const body = JSON.stringify(redirect && isMembershipApex() ? { ...input, apex: true } : input);
   const headers = signMembershipRequest(MEMBER_PATH, body, key);
   try {
     const token = await getVercelOidcToken();

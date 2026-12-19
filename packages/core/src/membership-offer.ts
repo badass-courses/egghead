@@ -228,8 +228,22 @@ export function hostedSignupCheckout({
 }
 
 export const MEMBERSHIP_ORIGIN = "https://egghead-web.vercel.app";
-export const MEMBERSHIP_PROFILE = MEMBERSHIP_ORIGIN + "/profile";
+export const MEMBERSHIP_APEX = "https://egghead.io";
 export const PORTAL_LABEL = "egghead-individual-v1";
+
+/** Exact server configuration only. Each domain has its own non-default
+ * portal so setup and rollback never rewrite the other domain's profile.
+ */
+export function membershipDestination(origin: string | undefined) {
+  if (origin !== MEMBERSHIP_ORIGIN && origin !== MEMBERSHIP_APEX) return null;
+  return {
+    origin,
+    profile: origin + "/profile",
+    portalLabel: origin === MEMBERSHIP_APEX ? "egghead-individual-apex-v1" : PORTAL_LABEL,
+  } as const;
+}
+
+export type MembershipDestination = NonNullable<ReturnType<typeof membershipDestination>>;
 
 /** The attempt or intent identifies the buyer. The quote identifies the exact
  * offer. Never add extra stamps here without updating the strict paid reader. */
@@ -263,7 +277,11 @@ export function teamCheckoutMetadata(input: TeamCheckoutRequest | TeamExpiryRequ
   };
 }
 
-export function hostedTeamCheckout(input: TeamCheckoutRequest, customerId: string) {
+export function hostedTeamCheckout(
+  input: TeamCheckoutRequest,
+  customerId: string,
+  origin: MembershipDestination["origin"] = MEMBERSHIP_ORIGIN,
+) {
   const metadata = teamCheckoutMetadata(input);
   const guest = input.action === "team-signup-checkout";
   const thanks = guest ? "/signup/thanks" : "/thanks/subscription";
@@ -277,10 +295,9 @@ export function hostedTeamCheckout(input: TeamCheckoutRequest, customerId: strin
     expires_at: input.expiresAt,
     metadata,
     subscription_data: { metadata },
-    success_url: MEMBERSHIP_ORIGIN + thanks + "?session_id={CHECKOUT_SESSION_ID}",
+    success_url: origin + thanks + "?session_id={CHECKOUT_SESSION_ID}",
     cancel_url:
-      MEMBERSHIP_ORIGIN +
-      `/pricing?checkout=team&interval=${interval}&quantity=${quantity}&cancelled=1`,
+      origin + `/pricing?checkout=team&interval=${interval}&quantity=${quantity}&cancelled=1`,
     expand: ["line_items"],
   };
 }

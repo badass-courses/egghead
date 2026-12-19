@@ -1,3 +1,4 @@
+import { membershipDestination } from "@egghead/core/membership-offer";
 import { PRO_PRODUCT } from "./public-offer";
 import type { EggheadRuntime } from "../db/local-docker";
 import { productionSalesConfigured, productionWriterRequested } from "./production";
@@ -12,9 +13,13 @@ export function subscriptionCheckoutEnabled(env: MembershipEnvironment = process
 
 /** Local price preview can run without delivery. Taking a payment cannot. */
 export function subscriptionCheckoutReady(env: MembershipEnvironment = process.env) {
-  if (env["EGGHEAD_RUNTIME"]?.trim().toLowerCase() === "production")
+  const runtime = (env["EGGHEAD_RUNTIME"] ?? "local").trim().toLowerCase();
+  if (runtime === "production")
     return subscriptionCheckoutEnabled(env) && productionSalesConfigured(env);
   return (
+    runtime === "local" &&
+    !env["VERCEL_ENV"] &&
+    env["VERCEL"] !== "1" &&
     subscriptionCheckoutEnabled(env) &&
     Boolean(env["STRIPE_WEBHOOK_SECRET"]?.trim()) &&
     Boolean(env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]?.trim())
@@ -74,8 +79,8 @@ export function membershipCheckoutOrigin(
     return requestOrigin;
   if (!configuredUrl)
     throw new FixedMessageError("NEXT_PUBLIC_APP_URL is required for membership checkout");
-  const url = new URL(configuredUrl);
-  if (url.protocol !== "https:" || url.origin !== requestOrigin)
+  const destination = membershipDestination(configuredUrl);
+  if (runtime === "beta" || !destination || destination.origin !== requestOrigin)
     throw new FixedMessageError("Invalid checkout origin");
-  return url.origin;
+  return destination.origin;
 }
