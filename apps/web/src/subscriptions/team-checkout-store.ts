@@ -273,7 +273,6 @@ export async function fulfillTeamCheckout(
                 id: users.id,
                 email: users.email,
                 verified: users.emailVerified,
-                imported: users.legacyRailsUserId,
               })
               .from(users)
               .where(eq(users.id, buyer.userId))
@@ -281,7 +280,6 @@ export async function fulfillTeamCheckout(
               .for("update");
             if (
               !account?.verified ||
-              !account.imported ||
               account.id !== buyer.userId ||
               !storedEmailIs(account.email, email)
             )

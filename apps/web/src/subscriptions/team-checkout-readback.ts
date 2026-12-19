@@ -15,8 +15,21 @@ export async function teamCheckoutReady(
   userId: string,
   subscriptionId: string,
   stripeSubscriptionId: string,
+  readRoster = getOwnedTeamSubscription,
 ) {
-  const roster = await getOwnedTeamSubscription(userId);
+  // A seat change can commit between any two reads. On disagreement, repeat
+  // the entire check once so no roster, assignment or grant is reused.
+  const check = async () =>
+    matchesTeamCheckout(await readRoster(userId), userId, subscriptionId, stripeSubscriptionId);
+  return (await check()) || check();
+}
+
+async function matchesTeamCheckout(
+  roster: Awaited<ReturnType<typeof getOwnedTeamSubscription>>,
+  userId: string,
+  subscriptionId: string,
+  stripeSubscriptionId: string,
+) {
   if (
     !roster ||
     roster.id !== subscriptionId ||
