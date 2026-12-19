@@ -509,8 +509,41 @@ function nextRule(source: string, destination: string, temporary?: true) {
   return { source, destination, permanent: temporary !== true };
 }
 
+// Static Next redirects forward the entire incoming query. Team builds
+// leave these two GET routes to the proxy so it can discard legacy secrets.
+export function legacyPricingDestination(path: string, query: URLSearchParams) {
+  const marketing = /^\/egghead-for-teams\/?$/i.test(path);
+  if (!marketing && !/^\/pricing\/email\/?$/i.test(path)) return null;
+  const quantities = [...query.getAll("quantity"), ...query.getAll("seats")];
+  const quantity = quantities[0];
+  const team =
+    marketing || (quantities.length > 0 && !(quantities.length === 1 && quantity === "1"));
+  const next = new URLSearchParams({ checkout: team ? "team" : "individual" });
+  const plans = [
+    ...query.getAll("plan"),
+    ...query.getAll("interval"),
+    ...query.getAll("priceId"),
+    ...query.getAll("price"),
+  ];
+  const plan = plans[0]?.replace(/^egghead-pro-/, "");
+  if (plans.length === 1 && (plan === "monthly" || plan === "quarterly" || plan === "annual"))
+    next.set("plan", plan);
+  else if (plans.length) next.set("plan", "");
+  if (team && quantities.length)
+    next.set(
+      "quantity",
+      quantities.length === 1 && quantity && /^\d{1,9}$/.test(quantity) ? quantity : "",
+    );
+  return "/pricing?" + next.toString();
+}
+
 export function legacyRedirectsForNextConfig() {
-  const rules: readonly LegacyRedirect[] = LEGACY_REDIRECTS;
+  const rules: readonly LegacyRedirect[] =
+    process.env["EGGHEAD_TEAM_CHECKOUT_ENABLED"] === "1"
+      ? LEGACY_REDIRECTS.filter(
+          (rule) => rule.id !== "egghead-for-teams" && rule.id !== "pricing-email",
+        )
+      : LEGACY_REDIRECTS;
   return [
     ...rules.map((rule) => nextRule(`${rule.source}/`, rule.destination, rule.temporary)),
     nextRule(TRAILING_SLASH_REDIRECT.source, TRAILING_SLASH_REDIRECT.destination),

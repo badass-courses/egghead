@@ -9,7 +9,8 @@ import { NativeSignupForm } from "./native-signup-form";
 import { classicPricing, individualSignIn } from "../../subscriptions/individual-pricing";
 
 import { proSeatCents, type ProInterval } from "../../subscriptions/public-offer";
-import { MAX_TEAM_SEATS, MIN_TEAM_SEATS } from "../../subscriptions/team-contracts";
+import { TEAM_INQUIRY, teamSignIn, type TeamReview } from "../../subscriptions/team-pricing";
+import { TeamFields, TeamTotal } from "./team-review";
 
 export type SubscriptionOption = {
   productId: string;
@@ -69,7 +70,7 @@ export function SubscriptionOptions({
   const [selectedPriceId, setSelectedPriceId] = useState(
     () => defaultPriceId ?? options.at(0)?.priceId ?? "",
   );
-  const [quantity, setQuantity] = useState(1);
+  const quantity = 1;
   const selectedOption =
     options.find((option) => option.priceId === selectedPriceId) ?? options.at(0);
 
@@ -81,7 +82,7 @@ export function SubscriptionOptions({
       ? selectedOption.billingInterval
       : `${selectedOption.intervalCount} ${selectedOption.billingInterval}s`;
   const membershipName = options.at(0)?.name ?? selectedOption.name;
-  const teamPurchase = quantity >= MIN_TEAM_SEATS;
+
   const unitCents = selectedOption.volume
     ? proSeatCents(selectedOption.volume, quantity)
     : Math.round(selectedOption.unitAmount * 100);
@@ -101,9 +102,7 @@ export function SubscriptionOptions({
         <div className="grid gap-2">
           <h2 className="text-balance text-2xl font-black tracking-tight">{membershipName}</h2>
           <p className="text-sm font-semibold text-muted-foreground">
-            {teamPurchase
-              ? `Full egghead access for ${quantity} people, managed from one account.`
-              : (selectedOption.description ?? "Unlimited learning for one egghead account.")}
+            {selectedOption.description ?? "Unlimited learning for one egghead account."}
           </p>
         </div>
 
@@ -138,7 +137,7 @@ export function SubscriptionOptions({
         <div className="grid gap-4">
           <div aria-live="polite" className="grid min-h-24 content-center gap-1">
             <p
-              aria-label={`${totalPrice} total every ${cadence} for ${quantity} ${quantity === 1 ? "seat" : "seats"}`}
+              aria-label={`${totalPrice} total every ${cadence} for 1 seat`}
               className="flex items-end justify-center gap-1"
             >
               <span className="mb-7 text-sm font-extrabold text-muted-foreground">
@@ -175,37 +174,7 @@ export function SubscriptionOptions({
               )}
             </div>
           ) : (
-            <div className="mx-auto grid w-full max-w-[24rem] gap-2">
-              <div className="flex items-center justify-center gap-3">
-                <label className="text-sm font-extrabold" htmlFor="subscription-seats">
-                  Seats
-                </label>
-                <input
-                  aria-describedby="subscription-seats-help"
-                  aria-label="Seats"
-                  className="h-12 w-24 rounded-xl border border-border-strong bg-well px-3 text-center text-lg font-black tabular-nums shadow-well focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-                  id="subscription-seats"
-                  max={MAX_TEAM_SEATS}
-                  min={1}
-                  onChange={(event) => {
-                    const nextQuantity = event.currentTarget.valueAsNumber;
-                    if (Number.isInteger(nextQuantity)) {
-                      setQuantity(Math.min(MAX_TEAM_SEATS, Math.max(1, nextQuantity)));
-                    }
-                  }}
-                  type="number"
-                  value={quantity}
-                />
-              </div>
-              <p
-                className="whitespace-nowrap text-xs font-semibold text-muted-foreground"
-                id="subscription-seats-help"
-              >
-                {teamPurchase
-                  ? "Team account created after checkout."
-                  : "2+ seats create a team account."}
-              </p>
-            </div>
+            <p className="text-sm">Seats per membership: 1</p>
           )}
         </div>
 
@@ -221,9 +190,7 @@ export function SubscriptionOptions({
             <input name="quotedCents" type="hidden" value={quotedCents} />
             <input name="quantity" type="hidden" value={quantity} />
             <Button className="w-full" disabled={!checkoutAvailable} size="lg" type="submit">
-              {teamPurchase
-                ? `Subscribe for ${quantity} seats`
-                : `Subscribe ${intervalLabel.toLowerCase()}`}
+              Subscribe {intervalLabel.toLowerCase()}
             </Button>
             {!configured ? (
               <p className="text-xs font-semibold text-muted-foreground">
@@ -258,18 +225,90 @@ export function SubscriptionOptions({
           </li>
           <li className="flex gap-3">
             <IncludedIcon />
-            {teamPurchase
-              ? "A private learning profile for every teammate"
-              : "Progress saved to your egghead account"}
+            Progress saved to your egghead account
           </li>
-          {teamPurchase ? (
-            <li className="flex gap-3">
-              <IncludedIcon />
-              Invite, remove, and reassign seats anytime
-            </li>
-          ) : null}
         </ul>
       </div>
+    </article>
+  );
+}
+
+export function TeamOptions({
+  plans,
+  initialPlan,
+  seats,
+  signedIn,
+  nativeSignup,
+}: {
+  plans: { interval: ProInterval; rates: Record<string, TeamReview> }[];
+  initialPlan: ProInterval | null;
+  seats: string;
+  signedIn: boolean;
+  nativeSignup: boolean;
+}) {
+  const [interval, setBillingInterval] = useState(initialPlan);
+  const [raw, setRaw] = useState(seats);
+  const plan = plans.find((row) => row.interval === interval);
+  const review = /^[1-9]\d{0,2}$/.test(raw) ? plan?.rates[raw] : undefined;
+  const invalid = !/^(?:[2-9]|[1-9]\d|100)$/.test(raw);
+  return (
+    <article className="mx-auto grid w-full max-w-[32rem] gap-5 rounded-2xl border border-border p-6 text-center">
+      <h2 className="text-2xl font-black">Team Pro</h2>
+      <fieldset className="flex flex-wrap justify-center gap-4">
+        <legend className="mb-2 font-bold">Billing interval</legend>
+        {plans.map((row) => (
+          <label key={row.interval} className="capitalize">
+            <input
+              type="radio"
+              name="team-interval"
+              aria-label={row.interval}
+              checked={interval === row.interval}
+              onChange={() => setBillingInterval(row.interval)}
+            />{" "}
+            {row.interval}
+          </label>
+        ))}
+      </fieldset>
+      <label className="font-bold">
+        Seats including you{" "}
+        <input
+          className="w-24 rounded border border-border-strong bg-background p-2 text-center"
+          aria-invalid={invalid}
+          aria-label="Seats including you"
+          inputMode="numeric"
+          value={raw}
+          onChange={(event) => setRaw(event.currentTarget.value)}
+        />
+      </label>
+      {invalid ? <p role="alert">Enter a whole number from 2 to 100 seats.</p> : null}
+      {!plan ? <p role="alert">Choose an available billing interval to see your total.</p> : null}
+      {Number(raw) >= 30 ? (
+        <a href={TEAM_INQUIRY} className="underline">
+          Ask about invoicing or a larger team
+        </a>
+      ) : null}
+      {review ? (
+        <>
+          <TeamTotal review={review} />
+          {signedIn ? (
+            <form action={startSubscriptionCheckout}>
+              <TeamFields review={review} />
+              <Button type="submit" size="lg">
+                Subscribe for {review.quantity} seats
+              </Button>
+            </form>
+          ) : nativeSignup ? (
+            <NativeSignupForm plan={review.interval} team={review} />
+          ) : (
+            <Link className="underline" href={teamSignIn(review)}>
+              Sign in to subscribe
+            </Link>
+          )}
+        </>
+      ) : null}
+      <Link className="underline" href="/checkout/support">
+        Get help with a payment
+      </Link>
     </article>
   );
 }

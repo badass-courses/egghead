@@ -290,6 +290,35 @@ export type ClaimedSignupCheckout = {
   readonly step: SignupCheckoutStep;
 };
 
+async function lockSignupLinkIntent(tx: Transaction, intentId: string) {
+  const [intent] = await tx
+    .select({
+      identityHmac: nativeSignupIntents.identityHmac,
+      email: nativeSignupIntents.email,
+      state: nativeSignupIntents.state,
+      attempt: nativeSignupIntents.attempt,
+      sessionId: nativeSignupIntents.sessionId,
+      sessionExpiresAt: nativeSignupIntents.sessionExpiresAt,
+      expiresAt: nativeSignupIntents.expiresAt,
+      attemptOrder: nativeSignupIntents.attemptOrder,
+    })
+    .from(nativeSignupIntents)
+    .where(eq(nativeSignupIntents.intentId, intentId))
+    .for("update");
+  return intent;
+}
+
+// Only locates the buyer lock. reservePaymentAttempt rechecks this address
+// and consumes the secret under that lock before authorizing a provider call.
+export async function teamSignupInbox(db: Database, token: string, now: Date) {
+  const link = parseSignupLinkToken(token);
+  if (!link) return null;
+  return db.transaction(async (tx) => {
+    const intent = await lockSignupLinkIntent(tx, link.intentId);
+    return intent && intent.expiresAt > now ? intent.email : null;
+  });
+}
+
 /**
  * Consume a continue-to-checkout link once, under the identity's intent row
  * lock. Null for an unknown, used, expired or forged link and for an intent
@@ -311,20 +340,7 @@ export async function claimSignupCheckoutLink(
   const now = input.now;
   try {
     return await database.transaction(async (tx) => {
-      const [intent] = await tx
-        .select({
-          identityHmac: nativeSignupIntents.identityHmac,
-          email: nativeSignupIntents.email,
-          state: nativeSignupIntents.state,
-          attempt: nativeSignupIntents.attempt,
-          sessionId: nativeSignupIntents.sessionId,
-          sessionExpiresAt: nativeSignupIntents.sessionExpiresAt,
-          expiresAt: nativeSignupIntents.expiresAt,
-          attemptOrder: nativeSignupIntents.attemptOrder,
-        })
-        .from(nativeSignupIntents)
-        .where(eq(nativeSignupIntents.intentId, parsed.intentId))
-        .for("update");
+      const intent = await lockSignupLinkIntent(tx, parsed.intentId);
       if (
         !intent?.email ||
         (intent.state !== "started" &&

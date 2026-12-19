@@ -1,4 +1,4 @@
-// Test-mode team writes only. No Stripe I/O under these locks. A caller
+// Team write policy still applies. No Stripe I/O under these locks. A caller
 // may act on a decision only after this transaction has committed.
 import { createHash, randomUUID } from "node:crypto";
 import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
@@ -28,6 +28,8 @@ import {
   type PaymentObservation,
   type PaymentOrder,
 } from "./team-attempt";
+import { productionWriterRequested } from "./production";
+import { teamCheckoutEnabled } from "./builder-payments";
 import { assertTeamWritesAllowed } from "./write-policy";
 
 type Database = ReturnType<typeof getMembershipDatabase>;
@@ -141,8 +143,11 @@ export async function reservePaymentAttempt(
   assertTeamWritesAllowed();
   const { buyer, now } = input;
   const email = normalizeSuppressionEmail(input.email);
-  if (input.order.kind === "team" ? input.order.quote.mode !== "test" : input.order.mode !== "test")
-    return blocked;
+  const live = productionWriterRequested();
+  if (input.order.kind === "team") {
+    if (input.order.quote.mode !== (live ? "live" : "test") || (live && !teamCheckoutEnabled()))
+      return blocked;
+  } else if (live || input.order.mode !== "test") return blocked;
   if (!isAsciiEmail(input.email.trim()) || !z.email().safeParse(email).success) return blocked;
   const identityHmac = await signupIdentityHmac(email);
   const userId = buyer.kind === "signed" ? buyer.userId : null;

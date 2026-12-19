@@ -3,7 +3,11 @@ import type { OutboundEmail } from "../coursebuilder/email-delivery";
 /** The one transactional email a signed-out start sends. The browser never
  * learns which; none says why it was chosen.
  */
-export type SignupLinkEmailKind = "continue_checkout" | "sign_in" | "rails_checkout";
+export type SignupLinkEmailKind =
+  | "continue_checkout"
+  | "sign_in"
+  | "rails_checkout"
+  | "team_support";
 /** A start that meets a paid intent Support is finishing (Sol r2 a3): a plain
  * note with Support's address, and no link or token of any kind.
  */
@@ -32,6 +36,11 @@ const COPY: Record<
     subject: "Sign in to egghead",
     lead: "Use this link to sign in to egghead and pick up your membership. It works once and expires in 24 hours.",
     action: "Sign in",
+  },
+  team_support: {
+    subject: "Your egghead team plan",
+    lead: "Please contact support before starting a team checkout so we can check your membership.",
+    action: "Contact support",
   },
   rails_checkout: {
     subject: "Continue to your egghead membership",

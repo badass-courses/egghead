@@ -1,4 +1,7 @@
 import Link from "next/link";
+import { headers } from "next/headers";
+import { TEAM_PRICING, TEAM_INQUIRY } from "../../subscriptions/team-pricing";
+import { teamCountry, teamEntryReady, teamRates } from "../../subscriptions/team-review";
 import { isEggheadFreeMode } from "../../free-mode";
 import { isAuthEnabled } from "../../coursebuilder/auth-capability";
 import { redirect } from "next/navigation";
@@ -16,7 +19,7 @@ import { pricingPanel } from "../../subscriptions/pricing-state";
 import { membershipWritesAllowed } from "../../subscriptions/write-policy";
 import { subscriptionCheckoutAtRequest } from "../../subscriptions/request-checkout";
 import { getActiveMembershipProducts, membershipPrices } from "../../subscriptions/catalog";
-import { SubscriptionOptions, type SubscriptionOption } from "./subscription-options";
+import { TeamOptions, SubscriptionOptions, type SubscriptionOption } from "./subscription-options";
 import { nativeSignupStartAvailable } from "../../signup/native-signup-runtime";
 import { nativeSignupOffered } from "../../signup/native-signup-start";
 
@@ -27,13 +30,21 @@ type PricingProps = {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 };
 
-function ClosedMembershipPricing() {
+function ClosedMembershipPricing({ team = false }: { team?: boolean }) {
   const authEnabled = isAuthEnabled();
   return (
     <section className={subscriptionPanelClassName}>
       <p className="text-center font-semibold">
         New memberships are closed.{authEnabled ? " Existing members can sign in." : ""}
       </p>
+      {team ? (
+        <p className="text-center">
+          Team checkout is paused.{" "}
+          <a className="underline" href={TEAM_INQUIRY}>
+            Contact us about team plans
+          </a>
+        </p>
+      ) : null}
       {authEnabled ? (
         <Link className="text-center underline" href="/login">
           Sign in
@@ -43,22 +54,70 @@ function ClosedMembershipPricing() {
   );
 }
 
+function pricingNotice(
+  query: Awaited<PricingProps["searchParams"]>,
+  team: boolean,
+  signupFormError: boolean,
+) {
+  const error = query["error"];
+  if (team) {
+    if (error === "changed")
+      return "Your quote has changed. Review the new total before continuing.";
+    if (error === "invalid-seats") return null;
+    if (error === "expired")
+      return "This link has expired. Confirm your email again for a new link.";
+    if (query["expired"])
+      return "Your previous checkout has closed. Review your team plan to continue.";
+    if (query["cancelled"])
+      return "Checkout cancelled. Review your team and billing interval before continuing.";
+  }
+  if (signupFormError)
+    return error === "invalid-email"
+      ? "Enter a valid email address."
+      : "Confirm your email address to continue.";
+  if (error === "missing-email") return "Your account needs a valid email address before checkout.";
+  if (error === "billing-elsewhere")
+    return "You may already have an egghead subscription. Check your membership or contact support before paying again.";
+  if (error === "checkout-pending")
+    return "Another checkout is still open or being processed. Try again shortly.";
+  if (query["cancelled"]) return "Checkout cancelled. Choose a billing option to try again.";
+  return error ? "We couldn’t start checkout. Please refresh the page and try again." : null;
+}
+
 async function ResolvedPricingState({ searchParams }: PricingProps) {
   const checkoutAvailable = await subscriptionCheckoutAtRequest();
   // No product/price, account or Stripe reads are needed to announce closed sales.
+  const query = await searchParams;
+  const team = query["checkout"] === "team";
   const individual = productionWriterRequested();
+  const teamsOpen = checkoutAvailable && teamEntryReady();
+  if (!membershipWritesAllowed() || (team && !teamsOpen))
+    return <ClosedMembershipPricing team={team} />;
   if (
-    !membershipWritesAllowed() ||
-    (individual && (!checkoutAvailable || (await searchParams)["checkout"] !== "individual"))
-  )
+    teamsOpen &&
+    (query["checkout"] === undefined || query["checkout"] === "classic") &&
+    !query["session_id"]
+  ) {
+    return (
+      <section className={subscriptionPanelClassName}>
+        <h1 className="text-center text-3xl font-black">Choose your membership</h1>
+        <Link
+          className="text-center underline"
+          href={individualPricing(individualPlan(query["plan"]))}
+        >
+          Individual Pro
+        </Link>
+        <Link className="text-center underline" href={TEAM_PRICING}>
+          Team Pro
+        </Link>
+      </section>
+    );
+  }
+  if (!team && individual && (!checkoutAvailable || query["checkout"] !== "individual"))
     return <ClosedMembershipPricing />;
-  const [products, user, query] = await Promise.all([
-    getActiveMembershipProducts(),
-    getCurrentUser(),
-    searchParams,
-  ]);
   if (typeof query["session_id"] === "string")
     redirect(`/thanks/subscription?session_id=${encodeURIComponent(query["session_id"])}`);
+  const [products, user] = await Promise.all([getActiveMembershipProducts(), getCurrentUser()]);
   const [currentSubscription, teamSubscription, libraryAccess] = user?.id
     ? await Promise.all([
         getCurrentSubscriptionForUser(user.id),
@@ -103,9 +162,29 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
         ];
       }),
   );
-  const requested = individual ? individualPlan(query["plan"]) : null;
+  const hint = query["plan"] ?? query["interval"];
+  const requested = team ? individualPlan(hint) : individual ? individualPlan(query["plan"]) : null;
+  const raw =
+    query["quantity"] ?? query["seats"] ?? (query["error"] === "invalid-seats" ? "" : "2");
+  const seats =
+    typeof raw === "string" && !(query["quantity"] !== undefined && query["seats"] !== undefined)
+      ? raw
+      : "";
+  const country = team ? teamCountry(await headers()) : "";
+  const plans = team
+    ? options.flatMap((option) => {
+        const rates = option.volume ? teamRates(option.volume, country) : null;
+        return rates ? [rates] : [];
+      })
+    : [];
+  const initialPlan =
+    query["interval"] !== undefined && query["plan"] !== undefined
+      ? null
+      : hint === undefined
+        ? (plans.at(0)?.interval ?? null)
+        : requested;
   const nativeSignup = nativeSignupOffered({
-    individual,
+    individual: individual || team,
     signedIn: Boolean(user),
     enabled: nativeSignupStartAvailable(process.env),
   });
@@ -118,35 +197,23 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
     query["cancelled"] !== undefined ||
     (query["error"] !== undefined && !signupFormError) ||
     query["resume"] !== undefined;
-  const checkBilling =
-    individual && (query["error"] === "billing-elsewhere" || (!user && interrupted));
+  const checkBilling = team
+    ? query["error"] !== undefined &&
+      !signupFormError &&
+      !["invalid-seats", "changed", "expired"].includes(String(query["error"]))
+    : individual && (query["error"] === "billing-elsewhere" || (!user && interrupted));
   const selection = requested ? options.find((option) => option.volume === requested) : null;
-  const unavailablePlan = individual && query["plan"] !== undefined && !selection;
+  const unavailablePlan = !team && individual && query["plan"] !== undefined && !selection;
   const panel = pricingPanel({
-    hasCurrentSubscription: Boolean(currentSubscription) || libraryAccess,
-    optionCount: options.length,
+    hasCurrentSubscription:
+      Boolean(currentSubscription) || libraryAccess || (team && Boolean(teamSubscription)),
+    optionCount: team ? plans.length : options.length,
     ownedTeamOverCapacity:
       teamSubscription !== null &&
       teamSubscription.id === currentSubscription?.id &&
       teamSubscription.capacityReviewRequired,
   });
-  const notice =
-    // Sol r2 a1: with native signup off, these values get main's generic notice.
-    signupFormError && query["error"] === "invalid-email"
-      ? "Enter a valid email address."
-      : signupFormError && query["error"] === "unconfirmed"
-        ? "Confirm your email address to continue."
-        : query["error"] === "missing-email"
-          ? "Your account needs a valid email address before checkout."
-          : query["error"] === "billing-elsewhere"
-            ? "You may already have an egghead subscription. Check your membership or contact support before paying again."
-            : query["error"] === "checkout-pending"
-              ? "Another checkout is still open or being processed. Try again shortly."
-              : query["cancelled"]
-                ? "Checkout cancelled. Choose a billing option to try again."
-                : query["error"]
-                  ? "We couldn’t start checkout. Please refresh the page and try again."
-                  : null;
+  const notice = pricingNotice(query, team, signupFormError);
 
   return (
     <section className={subscriptionPanelClassName}>
@@ -204,13 +271,22 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
             See available plans
           </Link>
         </p>
+      ) : panel === "options" && team ? (
+        <TeamOptions
+          key={JSON.stringify([initialPlan, seats])}
+          initialPlan={initialPlan}
+          plans={plans}
+          seats={seats}
+          signedIn={Boolean(user)}
+          nativeSignup={nativeSignup && !query["resume"]}
+        />
       ) : panel === "options" ? (
         <div aria-label="Subscription options" className="mx-auto w-full max-w-[32rem]">
           <SubscriptionOptions
             key={selection?.priceId ?? "default"}
             individual={individual}
             // Native signup replaces the new-account handoff to egghead.io.
-            allowClassic={!user && !interrupted && !nativeSignup}
+            allowClassic={!teamsOpen && !user && !interrupted && !nativeSignup}
             nativeSignup={nativeSignup}
             checkoutAvailable={checkoutAvailable}
             configured

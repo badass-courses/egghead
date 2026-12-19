@@ -1,0 +1,548 @@
+import * as React from "react";
+import { renderToReadableStream } from "react-dom/server";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { randomUUID } from "node:crypto";
+import { pinPaymentOrder } from "../../src/subscriptions/team-attempt";
+import { currentTeamQuote, reviewTerms } from "../../src/subscriptions/team-review";
+import { TEAM_PRICING, teamPricing, teamSignIn } from "../../src/subscriptions/team-pricing";
+import { membershipLogin } from "../../src/subscriptions/individual-pricing";
+import { legacyPricingDestination } from "../../src/routing/legacy-redirects";
+import { planSignupStartEmail } from "../../src/signup/native-signup-start";
+import { sendNativeSignupWelcome, welcomeSignInUrl } from "../../src/signup/native-signup-welcome";
+import Pricing from "../../src/app/pricing/page";
+import { startNativeSignup, startSubscriptionCheckout } from "../../src/app/pricing/actions";
+import SignupCheckout from "../../src/app/signup/checkout/page";
+import { continueNativeSignupCheckout } from "../../src/app/signup/checkout/actions";
+import Thanks from "../../src/app/thanks/subscription/page";
+import GuestThanks from "../../src/app/signup/thanks/page";
+
+const f = vi.hoisted(() => ({
+  writes: vi.fn(),
+  user: vi.fn(),
+  products: vi.fn(),
+  team: vi.fn(),
+  subscription: vi.fn(),
+  seat: vi.fn(),
+  headers: vi.fn(),
+  defer: vi.fn(),
+  inbox: vi.fn(),
+  route: vi.fn(),
+  reserve: vi.fn(),
+  advance: vi.fn(),
+  open: vi.fn(),
+  expire: vi.fn(),
+  retrieve: vi.fn(),
+}));
+vi.mock("next/server", () => ({ connection: async () => undefined }));
+vi.mock("next/headers", () => ({ headers: f.headers }));
+vi.mock("next/navigation", () => ({
+  redirect: (path: string) => {
+    throw new Error("redirect:" + path);
+  },
+}));
+vi.mock("../../src/coursebuilder/current-user", () => ({ getCurrentUser: f.user }));
+vi.mock("../../src/coursebuilder/auth-capability", () => ({ isAuthEnabled: () => true }));
+vi.mock("../../src/coursebuilder/stripe-provider", () => ({
+  getSiteUrl: () => "https://egghead-web.vercel.app",
+}));
+vi.mock("../../src/subscriptions/production", () => ({
+  productionWriterRequested: () => true,
+  productionSalesConfigured: () => true,
+}));
+vi.mock("../../src/subscriptions/write-policy", () => ({
+  membershipWritesAllowed: () => true,
+  teamWritesAllowed: f.writes,
+  assertTeamWritesAllowed: vi.fn(),
+}));
+vi.mock("../../src/subscriptions/status", () => ({
+  getCurrentSubscriptionForUser: f.subscription,
+  hasLibraryAccess: async () => false,
+  hasCheckoutSeat: f.seat,
+}));
+vi.mock("../../src/subscriptions/team", () => ({ getOwnedTeamSubscription: f.team }));
+vi.mock("../../src/subscriptions/billing", async (original) => ({
+  ...(await original<object>()),
+  getMembershipBillingSummary: async () => null,
+}));
+vi.mock("../../src/subscriptions/catalog", () => ({
+  getActiveMembershipProducts: f.products,
+  membershipPrices: (product: { prices: unknown[] }) => product.prices,
+  getActiveMembershipProduct: async () => ({ prices: [{ id: "egghead-pro-annual" }] }),
+  getMembershipServices: () => ({
+    configuration: { live: true },
+    adapter: { getMerchantCustomerForUserId: async () => null, getProduct: async () => null },
+    payments: { stripe: { checkout: { sessions: { retrieve: f.retrieve } } } },
+  }),
+}));
+vi.mock("../../src/signup/native-signup-runtime", () => ({
+  nativeSignupStartAvailable: () => process.env["EGGHEAD_NATIVE_SIGNUP_ENABLED"] === "1",
+  runtimeSignupStartDeps: vi.fn(),
+}));
+vi.mock("../../src/signup/native-signup-defer", async (original) => ({
+  ...(await original<object>()),
+  deferSignupStart: f.defer,
+}));
+vi.mock("../../src/signup/native-signup-intent-store", () => ({ teamSignupInbox: f.inbox }));
+vi.mock("../../src/signup/signup-route", () => ({
+  mysqlSignupRouteReaders: vi.fn(),
+  resolveMembershipIdentity: f.route,
+}));
+vi.mock("../../src/db/adapter", () => ({
+  getEggheadDatabase: () => ({
+    select: () => ({ from: () => ({ where: () => ({ limit: async () => [] }) }) }),
+  }),
+}));
+vi.mock("../../src/subscriptions/database", () => ({
+  getMembershipDatabase: () => ({}),
+  getMembershipSqlClient: vi.fn(),
+}));
+vi.mock("../../src/subscriptions/checkout", () => ({
+  membershipBuyerRefusal: async () => null,
+  membershipCheckoutCustomer: async () => "cus_synthetic",
+  verifyHostedMembershipPrice: vi.fn(),
+}));
+vi.mock("../../src/subscriptions/personal-organization", () => ({
+  ensurePersonalOrganization: async () => ({ organization: { id: "org" } }),
+}));
+vi.mock("../../src/subscriptions/volume-price", () => ({
+  resolveProPrice: async () => ({
+    stripePrice: { id: "price_annual" },
+    merchantProduct: { merchantAccountId: "merchant" },
+  }),
+}));
+vi.mock("../../src/subscriptions/pilot", () => ({
+  hasOverlappingBilling: async () => false,
+  membershipPortalConfiguration: vi.fn(),
+}));
+vi.mock("../../src/subscriptions/team-attempt-store", () => ({
+  reservePaymentAttempt: f.reserve,
+  advancePaymentAttempt: f.advance,
+}));
+vi.mock("../../src/subscriptions/builder-payments", async (original) => ({
+  ...(await original<object>()),
+  builderTeamCheckout: f.open,
+  expireBuilderTeamCheckout: f.expire,
+}));
+vi.mock("../../src/app/thanks/subscription/membership-status-refresh", () => ({
+  MembershipStatusRefresh: () => null,
+}));
+
+const origin = "https://egghead-web.vercel.app";
+const owner = { id: "owner", email: "owner@example.test" };
+const choice = { interval: "annual", quantity: 5 } as const;
+const prices = [
+  ["annual", "year", 1, 150],
+  ["quarterly", "month", 3, 70],
+  ["monthly", "month", 1, 25],
+].map(([plan, interval, intervalCount, amount]) => ({
+  id: "egghead-pro-" + plan,
+  productId: "egghead-pro",
+  status: 1,
+  unitAmount: amount,
+  fields: {
+    offer: { offered: true },
+    stripe: {
+      active: true,
+      supported: false,
+      type: "recurring",
+      currency: "usd",
+      unitAmountMinor: null,
+      recurring: { interval, intervalCount },
+    },
+  },
+}));
+function quote() {
+  const result = currentTeamQuote(choice, "US");
+  if (!result) throw new Error("Missing synthetic offer");
+  return result;
+}
+function form() {
+  const review = reviewTerms(quote());
+  const values = new FormData();
+  for (const [key, value] of Object.entries({
+    checkout: "team",
+    plan: review.interval,
+    quantity: String(review.quantity),
+    quotedCents: String(review.totalCents),
+    orderKey: review.orderKey,
+  }))
+    values.set(key, value);
+  return values;
+}
+async function render(node: React.ReactNode) {
+  const stream = await renderToReadableStream(node, {
+    onError(error) {
+      throw error;
+    },
+  });
+  await stream.allReady;
+  return (await new Response(stream).text()).replaceAll("<!-- -->", "");
+}
+function page(query: Record<string, string | string[]> = {}) {
+  return render(<Pricing searchParams={Promise.resolve({ checkout: "team", ...query })} />);
+}
+function attempt(guest = false) {
+  return {
+    userId: guest ? null : owner.id,
+    identityHmac: "synthetic",
+    intentId: randomUUID(),
+    attempt: 1,
+    startedAt: new Date(),
+    pin: pinPaymentOrder({ kind: "team", quote: quote() }, randomUUID()),
+  };
+}
+beforeEach(() => {
+  vi.resetAllMocks();
+  vi.stubGlobal("React", React);
+  vi.stubEnv("EGGHEAD_FREE_MODE", undefined);
+  vi.stubEnv("NEXT_PUBLIC_APP_URL", origin);
+  vi.stubEnv("EGGHEAD_RUNTIME", "production");
+  vi.stubEnv("EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED", "1");
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+  vi.stubEnv("EGGHEAD_TEAM_CHECKOUT_ENABLED", "1");
+  for (const interval of ["annual", "quarterly", "monthly"])
+    vi.stubEnv("EGGHEAD_PRO_" + interval.toUpperCase() + "_PRICE", "price_" + interval);
+  f.headers.mockResolvedValue(new Headers({ origin }));
+  f.writes.mockReturnValue(true);
+  f.user.mockResolvedValue(owner);
+  f.team.mockResolvedValue(null);
+  f.subscription.mockResolvedValue(null);
+  f.products.mockResolvedValue([{ id: "egghead-pro", name: "Pro", fields: {}, prices }]);
+  f.route.mockResolvedValue({ kind: "existing_cb_account" });
+  f.reserve.mockResolvedValue({ kind: "create", attempt: attempt() });
+  f.open.mockResolvedValue({
+    url: "https://checkout.stripe.com/synthetic",
+    observation: { status: "open" },
+  });
+  f.advance.mockResolvedValue("pay_open");
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
+
+it.each([undefined, "0", "true"])("keeps team GET and every POST closed for %s", async (flag) => {
+  vi.stubEnv("EGGHEAD_TEAM_CHECKOUT_ENABLED", flag);
+  expect(await page()).toContain("Team checkout is paused");
+  await Promise.all(
+    [startNativeSignup, startSubscriptionCheckout, continueNativeSignupCheckout].map((action) =>
+      expect(action(form())).rejects.toThrow("redirect:" + TEAM_PRICING),
+    ),
+  );
+  expect(f.user).not.toHaveBeenCalled();
+  expect(f.products).not.toHaveBeenCalled();
+  expect(f.reserve).not.toHaveBeenCalled();
+  expect(f.defer).not.toHaveBeenCalled();
+  expect(await page({ checkout: "individual", plan: "annual" })).toContain(
+    'name="quantity" value="1"',
+  );
+});
+it.each([
+  ["2", "$150.00", "$300.00", 30000],
+  ["5", "$142.00", "$710.00", 71000],
+  ["30", "$127.00", "$3,810.00", 381000],
+  ["99", "$97.00", "$9,603.00", 960300],
+  ["100", "$82.00", "$8,200.00", 820000],
+] as const)(
+  "reviews all %s annual seats at the final volume rate",
+  async (seats, rate, total, cents) => {
+    const html = await page({ plan: "annual", seats });
+    expect(html).toContain(seats + " seats including yours at " + rate);
+    expect(html).toContain(total + " every year");
+    expect(html).toContain('name="quotedCents" value="' + cents + '"');
+    expect(html.includes("Ask about invoicing")).toBe(Number(seats) >= 30);
+    expect(html).not.toContain("price_annual");
+  },
+);
+it("defaults to two and preserves Builder's cancellation URL", async () => {
+  expect(await page()).toContain("2 seats including yours");
+  const html = await page({ interval: "quarterly", quantity: "30", cancelled: "1" });
+  expect(html).toContain("Checkout cancelled");
+  expect(html).toContain("$1,770.00 every 3 months");
+  expect(html).not.toContain("checkout=classic");
+  expect(f.open).not.toHaveBeenCalled();
+});
+it.each(["", "0", "1", "101", "1.5", "5e1", "02", "-4"])(
+  "refuses %s without clamping",
+  async (quantity) => {
+    const html = await page({ quantity });
+    expect(html).toContain("whole number from 2 to 100");
+    expect(html).not.toContain('name="quotedCents"');
+    if (quantity === "101") expect(html).toContain("Ask about invoicing");
+    const invalid = form();
+    invalid.set("quantity", quantity);
+    await expect(startSubscriptionCheckout(invalid)).rejects.toThrow("error=invalid-seats");
+    expect(f.reserve).not.toHaveBeenCalled();
+  },
+);
+it("rejects duplicate hints, injected discounts, changed terms and wrong origins", async () => {
+  await Promise.all(
+    [{ seats: "5", quantity: "5" }, { quantity: ["5", "5"] }, { plan: "weekly" }].map(
+      async (query) => {
+        expect(await page(query)).not.toContain('name="quotedCents"');
+      },
+    ),
+  );
+  await Promise.all(
+    (
+      [
+        ["quantity", "5"],
+        ["promo", "sale"],
+        ["seats", "5"],
+      ] as const
+    ).map(async ([name, value]) => {
+      const fields = form();
+      fields.append(name, value);
+      await expect(startSubscriptionCheckout(fields)).rejects.toThrow("error=invalid-seats");
+    }),
+  );
+  const fields = form();
+  fields.set("quotedCents", "1");
+  await expect(startSubscriptionCheckout(fields)).rejects.toThrow("error=changed");
+  const stale = form();
+  vi.stubEnv("EGGHEAD_PRO_ANNUAL_PRICE", "price_replaced");
+  await expect(startSubscriptionCheckout(stale)).rejects.toThrow("error=changed");
+  f.headers.mockResolvedValue(new Headers({ origin: "https://wrong.invalid" }));
+  await expect(startSubscriptionCheckout(form())).rejects.toThrow("/checkout/support");
+  expect(f.reserve).not.toHaveBeenCalled();
+});
+it("carries the selection through lost login and signed-in resume", async () => {
+  f.user.mockResolvedValue(null);
+  await expect(startSubscriptionCheckout(form())).rejects.toThrow(teamSignIn(choice));
+  f.user.mockResolvedValue(owner);
+  expect(membershipLogin(teamPricing(choice) + "&resume=1")).toEqual({ signup: null });
+  const query = Object.fromEntries(new URL(teamPricing(choice) + "&resume=1", origin).searchParams);
+  expect(await page(query)).toContain('name="quantity" value="5"');
+  await expect(startSubscriptionCheckout(form())).rejects.toThrow(
+    "redirect:https://checkout.stripe.com/synthetic",
+  );
+  expect(f.reserve.mock.calls[0]?.[1]).toMatchObject({
+    buyer: { kind: "signed", userId: owner.id, organizationId: "org" },
+    order: { kind: "team", quote: quote() },
+  });
+  expect(f.open.mock.calls[0]?.[0]).toMatchObject({
+    buyer: { userId: owner.id, customerId: "cus_synthetic" },
+  });
+  expect(f.advance).toHaveBeenCalledOnce();
+});
+it("does not expose a hosted URL when the lock is lost or billing is ambiguous", async () => {
+  f.advance.mockResolvedValue(null);
+  await expect(startSubscriptionCheckout(form())).rejects.toThrow("/checkout/support");
+  f.reserve.mockResolvedValue({ kind: "blocked" });
+  await expect(startSubscriptionCheckout(form())).rejects.toThrow("/checkout/support");
+  expect(f.open).toHaveBeenCalledOnce();
+  expect(await page({ error: "checkout-pending" })).not.toContain("Subscribe for");
+});
+it("resumes only the recorded session and waits for expiry before a replacement", async () => {
+  const prior = { attempt: attempt(), sessionId: "cs_synthetic" };
+  f.retrieve.mockResolvedValue({ id: prior.sessionId, customer: "cus_synthetic", status: "open" });
+  f.reserve.mockResolvedValue({ kind: "inspect", ...prior });
+  await expect(startSubscriptionCheckout(form())).rejects.toThrow(
+    "redirect:https://checkout.stripe.com/synthetic",
+  );
+  expect(f.open.mock.calls[0]?.[0]).toMatchObject(prior);
+  f.reserve.mockResolvedValue({ kind: "expire", ...prior });
+  f.expire.mockResolvedValue("complete");
+  await expect(startSubscriptionCheckout(form())).rejects.toThrow("/checkout/support");
+  expect(f.expire.mock.calls[0]?.[0]).toMatchObject({
+    action: "expire-team-checkout",
+    sessionId: prior.sessionId,
+  });
+  f.expire.mockResolvedValue("expired");
+  f.advance.mockResolvedValue("pay_expired");
+  await expect(startSubscriptionCheckout(form())).rejects.toThrow(
+    teamPricing(choice) + "&expired=1",
+  );
+  expect(f.open).toHaveBeenCalledOnce();
+});
+it("uses a neutral guest start, reviewed email link and locked guest inbox", async () => {
+  f.user.mockResolvedValue(null);
+  expect(await page({ seats: "5" })).toContain("native-signup-email");
+  const fields = form();
+  fields.set("email", "Guest@example.test");
+  fields.set("confirmed", "1");
+  await expect(startNativeSignup(fields)).rejects.toThrow("/pricing/check-email");
+  expect(f.defer.mock.calls[0]?.[0]).toMatchObject({
+    emailNormalized: "guest@example.test",
+    team: choice,
+  });
+  const input = {
+    origin,
+    emailNormalized: "guest@example.test",
+    plan: choice.interval,
+    team: choice,
+  };
+  const deps = {
+    route: f.route,
+    intentStoreReady: async () => true,
+    identityHmac: async () => "synthetic",
+    issueCheckoutLink: async () => ({ kind: "issued" as const, linkToken: "synthetic" }),
+    existingUserId: async () => owner.id,
+    issueSignInLink: async () => "synthetic",
+    now: () => new Date(),
+  };
+  const returning = await planSignupStartEmail(input, deps);
+  if (returning.kind !== "sign_in") throw new Error("Missing login");
+  expect(new URL(returning.url).searchParams.get("next")).toBe(teamPricing(choice) + "&resume=1");
+  f.route.mockResolvedValue({ kind: "cb_new" });
+  const mail = await planSignupStartEmail(input, deps);
+  if (mail.kind !== "continue_checkout") throw new Error("Missing checkout link");
+  const query = Object.fromEntries(new URL(mail.url).searchParams);
+  expect(query).toEqual({ t: "synthetic", checkout: "team", quantity: "5", plan: "annual" });
+  expect(await render(<SignupCheckout searchParams={Promise.resolve(query)} />)).toContain(
+    "$710.00 every year",
+  );
+  expect(f.inbox).not.toHaveBeenCalled();
+  f.inbox.mockResolvedValue(input.emailNormalized);
+  f.reserve.mockResolvedValue({ kind: "create", attempt: attempt(true) });
+  const guest = form();
+  guest.set("t", "synthetic");
+  await expect(continueNativeSignupCheckout(guest)).rejects.toThrow(
+    "redirect:https://checkout.stripe.com/synthetic",
+  );
+  expect(f.reserve.mock.calls[0]?.[1]).toMatchObject({
+    buyer: { kind: "guest", linkToken: "synthetic" },
+    email: input.emailNormalized,
+  });
+  expect(f.open.mock.calls[0]?.[0]).toMatchObject({ buyer: { email: input.emailNormalized } });
+  f.route.mockResolvedValue({ kind: "rails", reason: "index_unavailable" });
+  expect(await planSignupStartEmail(input, deps)).toEqual({
+    kind: "team_support",
+    url: origin + "/checkout/support",
+  });
+});
+it("uses a fixed welcome destination and keeps guest thanks anonymous during a pause", async () => {
+  vi.stubEnv("EGGHEAD_TEAM_CHECKOUT_ENABLED", undefined);
+  const send = vi.fn();
+  await sendNativeSignupWelcome(
+    owner.id,
+    {
+      authEnabled: () => true,
+      userEmail: async () => owner.email,
+      issueSignInLink: async () => "synthetic",
+      send,
+      origin: () => origin,
+      from: () => owner.email,
+      now: () => new Date(),
+    },
+    true,
+  );
+  expect(send.mock.calls[0]?.[0]).toMatchObject({ text: expect.stringContaining("next=%2Fteam") });
+  expect(new URL(welcomeSignInUrl(origin, "synthetic")).searchParams.get("next")).toBe("/");
+  const html = await render(
+    <GuestThanks searchParams={Promise.resolve({ session_id: "cs_test_synthetic" })} />,
+  );
+  expect(html).toContain("Support reference");
+  expect(html).not.toContain("cs_test_synthetic");
+  expect(f.user).not.toHaveBeenCalled();
+});
+it("shows a zero invoice and links only to the purchased team", async () => {
+  const query = Promise.resolve({ session_id: "cs_test_synthetic" });
+  f.subscription.mockResolvedValue({ id: "local" });
+  f.team.mockResolvedValue({
+    id: "local",
+    ownerId: owner.id,
+    ownerHasSeat: true,
+    stripeSubscriptionId: "purchased",
+    totalSeats: 5,
+  });
+  f.seat.mockResolvedValue(true);
+  f.retrieve.mockResolvedValue({
+    client_reference_id: owner.id,
+    metadata: { productId: "egghead-pro", userId: owner.id, egghead_team: "team-volume-v1" },
+    livemode: true,
+    mode: "subscription",
+    status: "complete",
+    payment_status: "paid",
+    subscription: "purchased",
+    invoice: {
+      status: "paid",
+      currency: "usd",
+      created: 1,
+      lines: { data: [] },
+      total: 0,
+      amount_paid: 0,
+    },
+  });
+  const html = await render(<Thanks searchParams={query} />);
+  expect(html).toContain('href="/team"');
+  expect(html.match(/\$0\.00/g)).toHaveLength(2);
+  f.team.mockResolvedValue({
+    id: "local",
+    stripeSubscriptionId: "other",
+    ownerId: owner.id,
+    ownerHasSeat: true,
+  });
+  const pending = await render(<Thanks searchParams={query} />);
+  expect(pending).not.toContain('href="/team"');
+  expect(pending).toContain("Support reference");
+});
+it("drops raw marketing parameters and keeps legacy team hints", () => {
+  expect(legacyPricingDestination("/egghead-for-teams", new URLSearchParams("token=ignored"))).toBe(
+    TEAM_PRICING,
+  );
+  expect(
+    legacyPricingDestination(
+      "/pricing/email",
+      new URLSearchParams("quantity=30&priceId=egghead-pro-monthly&coupon=discard"),
+    ),
+  ).toBe(TEAM_PRICING + "&plan=monthly&quantity=30");
+  expect(legacyPricingDestination("/pricing/email", new URLSearchParams("quantity=1"))).toBe(
+    "/pricing?checkout=individual",
+  );
+  expect(legacyPricingDestination("/team-invite/abc", new URLSearchParams())).toBeNull();
+});
+
+it("the team flag cannot open a checkout before the team writer is available", async () => {
+  f.writes.mockReturnValue(false);
+  expect(await page()).toContain("Team checkout is paused");
+  await expect(startNativeSignup(form())).rejects.toThrow(TEAM_PRICING);
+  expect(f.user).not.toHaveBeenCalled();
+  expect(f.defer).not.toHaveBeenCalled();
+});
+
+it("gives an owner management instead of a second team, even without a seat", async () => {
+  f.team.mockResolvedValue({ id: "owned", ownerHasSeat: false });
+  const html = await page();
+  expect(html).toContain('href="/team"');
+  expect(html).not.toContain('name="quotedCents"');
+  await expect(startSubscriptionCheckout(form())).rejects.toThrow("/checkout/support");
+  expect(f.reserve).not.toHaveBeenCalled();
+});
+
+it("does not turn an expired guest link into an individual or an unverified sale", async () => {
+  f.user.mockResolvedValue(null);
+  const fields = form();
+  fields.set("t", "expired");
+  f.inbox.mockResolvedValue(null);
+  await expect(continueNativeSignupCheckout(fields)).rejects.toThrow(
+    teamPricing(choice) + "&error=expired",
+  );
+  expect(f.reserve).not.toHaveBeenCalled();
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
+  await expect(continueNativeSignupCheckout(fields)).rejects.toThrow(teamSignIn(choice));
+  expect(f.inbox).toHaveBeenCalledOnce();
+});
+
+it("allows only the identity-scoped writer update for Builder's session expiry", async () => {
+  const { drizzle } = await import("drizzle-orm/mysql2");
+  const { eq } = await import("drizzle-orm");
+  const { nativeSignupIntents } = await import("../../src/db/native-signup-intents");
+  const { allowedMembershipStatement } = await import("../../src/subscriptions/writer-statements");
+  const db = drizzle.mock({ mode: "default" });
+  const now = new Date();
+  const update = db.update(nativeSignupIntents).set({
+    email: null,
+    state: "pay_open",
+    sessionId: "synthetic",
+    sessionExpiresAt: now,
+    expiresAt: now,
+    updatedAt: now,
+  });
+  expect(allowedMembershipStatement(update.toSQL().sql)).toBe(false);
+  expect(
+    allowedMembershipStatement(
+      update.where(eq(nativeSignupIntents.identityHmac, "synthetic")).toSQL().sql,
+    ),
+  ).toBe(true);
+});

@@ -1,0 +1,195 @@
+import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
+import { checkedTeamQuote, type TeamQuoteV1 } from "@egghead/core/team-offer";
+import { eq } from "drizzle-orm";
+import { getEggheadDatabase } from "../db/adapter";
+import { organizationMemberships } from "../db/schema";
+import { teamSignupInbox } from "../signup/native-signup-intent-store";
+import { nativeSignupStartAvailable } from "../signup/native-signup-runtime";
+import { mysqlSignupRouteReaders, resolveMembershipIdentity } from "../signup/signup-route";
+import {
+  builderTeamCheckout,
+  expireBuilderTeamCheckout,
+  teamCheckoutEnabled,
+  teamCheckoutRequest,
+} from "./builder-payments";
+import { getActiveMembershipProduct, getMembershipServices } from "./catalog";
+import {
+  membershipBuyerRefusal,
+  membershipCheckoutCustomer,
+  verifyHostedMembershipPrice,
+} from "./checkout";
+import { membershipCheckoutOrigin } from "./configuration";
+import { getMembershipDatabase, getMembershipSqlClient } from "./database";
+import { ensurePersonalOrganization } from "./personal-organization";
+import { hasOverlappingBilling, membershipPortalConfiguration } from "./pilot";
+import { getOwnedTeamSubscription } from "./team";
+import { advancePaymentAttempt, reservePaymentAttempt } from "./team-attempt-store";
+import { teamPricing, teamSignIn } from "./team-pricing";
+import { resolveProPrice } from "./volume-price";
+import { assertTeamWritesAllowed } from "./write-policy";
+
+type Buyer = { user: { id: string; email: string } } | { linkToken: string };
+type Services = NonNullable<ReturnType<typeof getMembershipServices>>;
+const support = "/checkout/support";
+
+async function eligibleOwner(user: { id: string; email: string }) {
+  if ((await membershipBuyerRefusal(user)) || (await getOwnedTeamSubscription(user.id)))
+    return false;
+  const memberships = await getEggheadDatabase()
+    .select({ fields: organizationMemberships.fields })
+    .from(organizationMemberships)
+    .where(eq(organizationMemberships.userId, user.id))
+    .limit(101);
+  return (
+    memberships.length <= 100 &&
+    !memberships.some((row) => row.fields?.["hasAccountOwnerRole"] === true)
+  );
+}
+
+type Decision = Awaited<ReturnType<typeof reservePaymentAttempt>>;
+type BuilderBuyer = Parameters<typeof builderTeamCheckout>[0]["buyer"];
+
+// A changed selection never opens a replacement in the same request. Require
+// fresh review (and a fresh single-use link for a guest) after proven expiry.
+async function settlePrevious(
+  services: Services,
+  decision: Extract<Decision, { sessionId: string }>,
+  buyer: BuilderBuyer,
+  requestOrigin: string | null,
+) {
+  const { attempt, sessionId } = decision;
+  const order = teamCheckoutRequest({ attempt, buyer, sessionId, requestOrigin });
+  const prior = await services.payments.stripe.checkout.sessions.retrieve(sessionId);
+  if (prior.id !== sessionId || typeof prior.customer !== "string") return null;
+  if (decision.kind === "inspect" && prior.status === "open") return "resume";
+  const { quote, quantity, orderKey } = order;
+  const terms = { quote, quantity, orderKey, sessionId };
+  const status = await expireBuilderTeamCheckout(
+    order.action === "team-checkout"
+      ? {
+          ...terms,
+          action: "expire-team-checkout",
+          userId: order.userId,
+          organizationId: order.organizationId,
+          customerId: order.customerId,
+          attempt: order.attempt,
+        }
+      : {
+          ...terms,
+          action: "expire-team-signup-checkout",
+          signupIntentId: order.signupIntentId,
+          customerId: prior.customer,
+        },
+  );
+  if (status !== "expired") return null;
+  return advancePaymentAttempt(
+    getMembershipDatabase(),
+    attempt,
+    {
+      kind: "readback",
+      session: {
+        attemptId: attempt.pin.id,
+        orderKey,
+        sessionId,
+        status,
+        paymentStatus: "unpaid",
+        quantity,
+        totalCents: quote.totalCents,
+        pinnedPrice: quote.pinnedPrice,
+        mode: quote.mode,
+        currency: quote.currency,
+      },
+    },
+    new Date(),
+  );
+}
+
+export async function openTeamCheckout(input: {
+  buyer: Buyer;
+  quote: TeamQuoteV1;
+  requestOrigin: string | null;
+}) {
+  const { buyer, requestOrigin } = input;
+  const quote = checkedTeamQuote(input.quote);
+  if (!quote || !teamCheckoutEnabled() || quote.mode !== "live") return support;
+  membershipCheckoutOrigin(process.env["NEXT_PUBLIC_APP_URL"], requestOrigin, "production");
+  // The sales switch cannot authorize team writes or release the roster gate.
+  assertTeamWritesAllowed();
+  const db = getMembershipDatabase();
+  const user = "user" in buyer ? buyer.user : null;
+  if (!user && !nativeSignupStartAvailable(process.env)) return support;
+  const email =
+    "user" in buyer ? buyer.user.email : await teamSignupInbox(db, buyer.linkToken, new Date());
+  if (!email) return teamPricing(quote) + "&error=expired";
+  if (user && !(await eligibleOwner(user))) return support;
+  const services = getMembershipServices();
+  if (!services?.configuration.live) return support;
+  const product = await getActiveMembershipProduct(quote.product);
+  const price = product?.prices.find((row) => row.id === quote.localPrice);
+  if (!price) return teamPricing(quote) + "&error=changed";
+  const identity =
+    "linkToken" in buyer
+      ? { kind: "guest" as const, linkToken: buyer.linkToken }
+      : {
+          kind: "signed" as const,
+          userId: buyer.user.id,
+          organizationId: (await ensurePersonalOrganization(buyer.user)).organization.id,
+        };
+  const decision = await reservePaymentAttempt(db, {
+    buyer: identity,
+    email,
+    order: { kind: "team", quote },
+    now: new Date(),
+  });
+  if (decision.kind === "blocked") return support;
+  // Only a successfully reserved buyer may reach provider reads. A fresh
+  // identity check also catches an account created after the email was sent.
+  const route = await resolveMembershipIdentity(
+    { emailNormalized: normalizeSuppressionEmail(email), now: Date.now() },
+    mysqlSignupRouteReaders(getMembershipSqlClient()),
+  );
+  if (route.kind === "rails" || (user && route.kind !== "existing_cb_account")) return support;
+  if (!user && route.kind === "existing_cb_account") return teamSignIn(quote);
+  const volume = await resolveProPrice(services, price, quote.quantity, String(quote.totalCents));
+  if (volume.stripePrice.id !== quote.pinnedPrice) return teamPricing(quote) + "&error=changed";
+  await verifyHostedMembershipPrice({
+    services,
+    productId: quote.product,
+    priceId: quote.localPrice,
+    volume,
+  });
+  const stripe = services.payments.stripe;
+  const mapping = user ? await services.adapter.getMerchantCustomerForUserId(user.id) : null;
+  if (await hasOverlappingBilling(stripe, email, mapping?.identifier)) return support;
+  await membershipPortalConfiguration(stripe);
+  const actor =
+    user && identity.kind === "signed"
+      ? {
+          userId: user.id,
+          organizationId: identity.organizationId,
+          customerId: await membershipCheckoutCustomer(
+            services,
+            user,
+            volume.merchantProduct.merchantAccountId,
+          ),
+        }
+      : { email };
+  if ("sessionId" in decision) {
+    const result = await settlePrevious(services, decision, actor, requestOrigin);
+    if (result === "pay_expired") return teamPricing(quote) + "&expired=1";
+    if (result !== "resume") return support;
+  }
+  const opened = await builderTeamCheckout({
+    attempt: decision.attempt,
+    buyer: actor,
+    requestOrigin,
+    ...("sessionId" in decision ? { sessionId: decision.sessionId } : {}),
+  });
+  const state = await advancePaymentAttempt(
+    db,
+    decision.attempt,
+    { kind: "readback", session: opened.observation },
+    new Date(),
+  );
+  return state === "pay_open" && teamCheckoutEnabled() ? opened.url : support;
+}

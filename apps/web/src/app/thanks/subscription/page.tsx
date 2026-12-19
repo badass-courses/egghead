@@ -67,15 +67,29 @@ async function SubscriptionThanks({ searchParams }: Props) {
     typeof ownedSession?.subscription === "string"
       ? ownedSession.subscription
       : ownedSession?.subscription?.id;
+  const teamOrder = ownedSession?.metadata?.["egghead_team"] === "team-volume-v1";
+  const matchingTeam =
+    teamCandidate &&
+    teamCandidate.stripeSubscriptionId === purchasedId &&
+    teamCandidate.ownerId === user.id &&
+    teamCandidate.ownerHasSeat;
   const subscription = !sessionId
     ? current
-    : paid && purchasedId && current && (await hasCheckoutSeat(user.id, current.id, purchasedId))
+    : paid &&
+        purchasedId &&
+        current &&
+        (!teamOrder ||
+          (matchingTeam &&
+            current.id === teamCandidate?.id &&
+            ownedSession?.payment_status === "paid")) &&
+        (await hasCheckoutSeat(user.id, current.id, purchasedId))
       ? current
       : null;
   const teamSubscription =
     subscription && subscription.id === teamCandidate?.id ? teamCandidate : null;
   const reference = paid && !subscription ? checkoutSupportReference(sessionId) : null;
-  const awaitingConfirmation = !subscription && Boolean(sessionId) && (!ownedSession || complete);
+  const awaitingConfirmation =
+    !subscription && Boolean(sessionId) && (!ownedSession || complete || teamOrder);
   const title = subscription
     ? teamSubscription
       ? "Your team is ready."

@@ -1,3 +1,5 @@
+import { teamEntryReady } from "../../subscriptions/team-review";
+import { TEAM_PRICING } from "../../subscriptions/team-pricing";
 import type { Metadata } from "next";
 import { headers } from "next/headers";
 import Link from "next/link";
@@ -374,6 +376,11 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                 >
                   Subscribe
                 </Link>
+                {teamEntryReady() && !teamSubscription ? (
+                  <Link className="underline" href={TEAM_PRICING}>
+                    View team plans
+                  </Link>
+                ) : null}
                 <p className="text-center text-xs text-muted-foreground">
                   Think this is a mistake?{" "}
                   <a

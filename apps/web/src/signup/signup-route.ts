@@ -131,7 +131,7 @@ async function readIndex(
   }
 }
 
-async function route(
+export async function resolveMembershipIdentity(
   input: { readonly emailNormalized: string; readonly now: number },
   readers: SignupRouteReaders,
 ): Promise<SignupRoute> {
@@ -178,7 +178,7 @@ export async function resolveSignupRoute(
   readers: SignupRouteReaders,
 ): Promise<SignupRoute> {
   if (!isNativeSignupEnabled(process.env)) return rails("flag_off");
-  return route(input, readers);
+  return resolveMembershipIdentity(input, readers);
 }
 
 /**
@@ -190,7 +190,7 @@ export function resolvePaidSignupRoute(
   input: { readonly emailNormalized: string; readonly now: number },
   readers: SignupRouteReaders,
 ): Promise<SignupRoute> {
-  return route(input, readers);
+  return resolveMembershipIdentity(input, readers);
 }
 
 const presence = z.array(z.object({ present: z.literal(1) }));

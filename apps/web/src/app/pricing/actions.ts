@@ -1,5 +1,6 @@
 "use server";
 
+import { teamAction } from "./team-action";
 import { headers } from "next/headers";
 import { isEggheadFreeMode } from "../../free-mode";
 import { redirect } from "next/navigation";
@@ -28,6 +29,8 @@ import {
 export async function startSubscriptionCheckout(formData: FormData) {
   if (isEggheadFreeMode()) redirect("/courses");
   const offer = formData.get("checkout");
+  if (formData.has("orderKey") || formData.getAll("checkout").includes("team"))
+    await teamAction(formData, "signed");
   // A submitted form may predate a pause. Refuse the pilot action before
   // auth, data access or a provider call, including on an empty preview.
   if (offer === "individual" && !subscriptionCheckoutReady()) redirect(individualPricing());
@@ -46,6 +49,7 @@ export async function startSubscriptionCheckout(formData: FormData) {
   if (!user.email) redirect(failureUrl + "missing-email");
   const parsed = parseCheckoutSelection(formData);
   if (parsed.status === "invalid") redirect(failureUrl + parsed.error);
+  if (parsed.selection.quantity !== 1) redirect("/pricing?checkout=team&error=invalid-seats");
   const requestHeaders = await headers();
   let result: Awaited<ReturnType<typeof createMembershipCheckout>>;
   try {
@@ -79,6 +83,8 @@ export async function startSubscriptionCheckout(formData: FormData) {
  */
 export async function startNativeSignup(formData: FormData) {
   if (isEggheadFreeMode()) redirect("/courses");
+  if (formData.has("orderKey") || formData.getAll("checkout").includes("team"))
+    await teamAction(formData, "email");
   const plan = individualPlan(formData.get("plan"));
   if (!subscriptionCheckoutReady()) redirect(individualPricing(plan));
   if (!nativeSignupStartAvailable(process.env)) redirect(individualSignIn(plan));

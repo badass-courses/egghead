@@ -1,7 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 
 import { retiredMemberFeed } from "./feeds/retired";
-import { contentGapDestination } from "./routing/legacy-redirects";
+import { contentGapDestination, legacyPricingDestination } from "./routing/legacy-redirects";
 import { isLegacyShortLinkPath, legacyShortLinkGone } from "./routing/legacy-short-links";
 import { EGGHEAD_ORIGIN, isRailsHost, railsHostRoute } from "./routing/rails-host";
 
@@ -22,6 +22,20 @@ export function proxy(request: NextRequest) {
       const target = new URL(pathname.slice(0, -1), EGGHEAD_ORIGIN);
       target.search = request.nextUrl.search;
       return NextResponse.redirect(target, { status: 308, headers: PRIVATE_HEADERS });
+    }
+    if (publicRead) {
+      const pricing = legacyPricingDestination(pathname, request.nextUrl.searchParams);
+      if (pricing)
+        return NextResponse.redirect(
+          new URL(
+            process.env["EGGHEAD_TEAM_CHECKOUT_ENABLED"] === "1" ? pricing : "/pricing",
+            request.url,
+          ),
+          {
+            status: 307,
+            headers: PRIVATE_HEADERS,
+          },
+        );
     }
     const destination = contentGapDestination(pathname);
     if (destination && publicRead) {
