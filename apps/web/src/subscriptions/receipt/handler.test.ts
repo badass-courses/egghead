@@ -5,6 +5,7 @@ import { receiptEmail } from "./email";
 import rails from "./fixtures/rails-rendered.json";
 import type { ReceiptJournalState } from "./journal";
 import {
+  attemptReceipt,
   handleReceiptEvent,
   RECEIPT_RECIPIENT_WAITS,
   type ReceiptDeps,
@@ -82,12 +83,19 @@ function memo() {
 }
 
 function world(
-  input: { invoice?: unknown; subscription?: unknown; recipient?: RenewalRecipient | null } = {},
+  input: {
+    invoice?: unknown;
+    subscription?: unknown;
+    recipient?: RenewalRecipient | null;
+    /** Reads miss a row another run committed: only the claim can see it. */
+    staleReads?: boolean;
+  } = {},
 ) {
   const states = new Map<string, ReceiptJournalState>();
   // send is the provider call: the only work between the claim and the record.
   const send = vi.fn<() => Promise<ReceiptDelivery>>(async () => "sent");
   const prepare = vi.fn<ReceiptPrepare>(async () => ({ status: "ready", deliver: send }));
+  const recipientRead = vi.fn(async () => recipient);
   const release = vi.fn(async (id: string) => {
     if (states.get(id) !== "claimed") throw new Error("not claimed");
     states.set(id, "released");
@@ -101,7 +109,7 @@ function world(
     subscription: async () => input.subscription ?? subscription(),
     open: async () => ({
       journal: {
-        state: async (id) => states.get(id) ?? null,
+        state: async (id) => (input.staleReads ? null : (states.get(id) ?? null)),
         claim: async (id) => {
           const state = states.get(id);
           if (state !== undefined && state !== "released") return false;
@@ -113,7 +121,7 @@ function world(
           states.set(id, state);
         },
       },
-      recipient: async () => recipient,
+      recipient: recipientRead,
       prepare,
       close: async () => undefined,
     }),
@@ -126,6 +134,7 @@ function world(
     send,
     prepare,
     release,
+    recipientRead,
     sleep,
     setRecipient: (value: RenewalRecipient | null) => {
       recipient = value;
@@ -378,5 +387,59 @@ describe("CB payment receipt", () => {
     const facts = prepare.mock.calls[0]?.[1];
     expect(facts?.interval).toBe("month");
     expect(facts && receiptEmail("owner@example.invalid", facts).subject).toBe(quarterly?.subject);
+  });
+  it.each([
+    ["sent", "sent-replay"],
+    ["erased", "duplicate"],
+    ["disabled", "duplicate"],
+    ["rejected", "duplicate"],
+    ["ambiguous", "duplicate"],
+    ["claimed", "stuck-claimed"],
+  ] as const)(
+    "a %s journal row answers before any owner or suppression read: %s",
+    async (state, outcome) => {
+      captureLogs();
+      // The owner is gone now: a replay must not alert owner-missing.
+      const { deps, send, prepare, recipientRead, sleep, states } = world({ recipient: null });
+      states.set("in_synthetic", state);
+      expect(await handleReceiptEvent(event(), memo().run, deps)).toEqual({ status: outcome });
+      expect(recipientRead).not.toHaveBeenCalled();
+      expect(prepare).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+      expect(sleep).not.toHaveBeenCalled();
+      expect(logs.some((line) => line.includes("receipt-owner-missing"))).toBe(false);
+    },
+  );
+  it("a released row goes on to the owner, prepare and one send", async () => {
+    const { deps, send, states } = world();
+    states.set("in_synthetic", "released");
+    expect(await handleReceiptEvent(event(), memo().run, deps)).toEqual({ status: "sent" });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+  it("a retried send step that finds its own row sent replays before any owner or suppression read", async () => {
+    // The journal step memoized null; the send step mailed, then crashed before its result
+    // was stored. Inngest retries only the send step.
+    const { deps, send, prepare, recipientRead, states } = world();
+    states.set("in_synthetic", "sent");
+    const ports = await deps.open();
+    const planned = {
+      kind: "receipt" as const,
+      facts: { amountPaid: 25_000, paidAt: PAID_AT, first: true, interval: "year" },
+      invoiceId: "in_synthetic",
+      subscriptionId: "sub_synthetic",
+      customerId: "cus_synthetic",
+      subscriptionCreated: 1_790_000_000,
+    };
+    expect(await attemptReceipt(ports, planned)).toBe("sent-replay");
+    expect(recipientRead).not.toHaveBeenCalled();
+    expect(prepare).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+  it("the claim decides, not the pre-read: a row another run committed stops the send", async () => {
+    const { deps, send, states } = world({ staleReads: true });
+    states.set("in_synthetic", "claimed");
+    expect(await handleReceiptEvent(event(), memo().run, deps)).toEqual({ status: "duplicate" });
+    expect(send).not.toHaveBeenCalled();
+    expect(states.get("in_synthetic")).toBe("claimed");
   });
 });
