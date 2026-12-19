@@ -1,8 +1,4 @@
-import {
-  isMembershipCustomer,
-  MEMBERSHIP_PROFILE,
-  PORTAL_LABEL,
-} from "@egghead/core/membership-offer";
+import { isMembershipCustomer, membershipDestination } from "@egghead/core/membership-offer";
 export { isMembershipCustomer } from "@egghead/core/membership-offer";
 import type { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import { z } from "zod";
@@ -92,8 +88,8 @@ const portalSettings = z.object({
   active: z.literal(true),
   livemode: z.literal(true),
   is_default: z.literal(false),
-  default_return_url: z.literal(MEMBERSHIP_PROFILE),
-  metadata: z.object({ egghead_portal: z.literal(PORTAL_LABEL) }),
+  default_return_url: z.string(),
+  metadata: z.object({ egghead_portal: z.string() }),
   features: z.object({
     subscription_cancel: z.object({
       enabled: z.literal(true),
@@ -109,11 +105,17 @@ const portalSettings = z.object({
 
 export async function membershipPortalConfiguration(stripe: StripeClient) {
   const id = process.env["SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION"];
-  if (!id) throw new FixedMessageError("Membership portal is not configured");
+  const destination = membershipDestination(process.env["NEXT_PUBLIC_APP_URL"]);
+  if (!id || !destination) throw new FixedMessageError("Membership portal is not configured");
   const config = portalSettings.safeParse(await stripe.billingPortal.configurations.retrieve(id));
-  if (!config.success || config.data.id !== id)
+  if (
+    !config.success ||
+    config.data.id !== id ||
+    config.data.default_return_url !== destination.profile ||
+    config.data.metadata.egghead_portal !== destination.portalLabel
+  )
     throw new FixedMessageError("Unsafe membership portal configuration");
-  return id;
+  return { configuration: id, returnUrl: destination.profile };
 }
 
 export async function membershipPortal(
@@ -121,7 +123,6 @@ export async function membershipPortal(
   customerId: string,
   subscriptionId: string,
   userId: string,
-  returnUrl: string,
 ) {
   const record = await stripe.customers.retrieve(customerId);
   if (
@@ -156,7 +157,7 @@ export async function membershipPortal(
     )
   )
     return null;
-  const configuration = await membershipPortalConfiguration(stripe);
+  const { configuration, returnUrl } = await membershipPortalConfiguration(stripe);
   if (productionWriterRequested())
     return builderPortal({ action: "portal", customerId, subscriptionId, userId });
   const session = await stripe.billingPortal.sessions.create({
