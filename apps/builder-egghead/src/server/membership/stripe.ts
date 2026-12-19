@@ -14,6 +14,7 @@ import {
 import type { MembershipRequest } from '@egghead/core/membership-request'
 import { isErasureSentinelUser } from '@egghead/core/erasure-sentinel'
 import type { Client, Environment } from './requests'
+import { teamPayment } from './team-checkout'
 import { checkProfile } from './portal'
 import { runSignupCheckout, runSignupExpire } from './signup'
 
@@ -79,7 +80,7 @@ export async function verifyPrice(
 	)
 		refuse()
 }
-type WithCustomer = Exclude<MembershipRequest, { action: 'customer' | 'signup-checkout' | 'signup-expire' }>
+type WithCustomer = Extract<MembershipRequest, { userId: string; customerId: string }>
 async function authorizedCustomer(stripe: Client, input: WithCustomer) {
 	const customer = await stripe.customers.retrieve(input.customerId)
 	if (
@@ -148,6 +149,15 @@ export async function runPayment(
 	requestId: string,
 	env: Environment
 ) {
+	if (
+		input.action === 'team-checkout' || input.action === 'team-signup-checkout' ||
+		input.action === 'expire-team-checkout' || input.action === 'expire-team-signup-checkout'
+	) {
+		const { price } = priceFor(input.quote.localPrice, env)
+		if (price !== input.quote.pinnedPrice) refuse()
+		if ('expiresAt' in input) await profile(stripe, env)
+		return teamPayment(stripe, input, env)
+	}
 	if (input.action === 'signup-checkout') return runSignupCheckout(stripe, input, env)
 	if (input.action === 'signup-expire') return runSignupExpire(stripe, input)
 	if (input.action === 'customer') {

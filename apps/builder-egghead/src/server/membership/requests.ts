@@ -9,6 +9,8 @@ import {
 	type MembershipRequest,
 } from '@egghead/core/membership-request'
 import type { StripePaymentAdapter } from '@coursebuilder/commerce/stripe-provider'
+import { checkedTeamQuote, type TeamQuoteV1 } from '@egghead/core/team-offer'
+import { matchesTeamTerms } from '@egghead/core/team-session'
 import { runPayment } from './stripe'
 import { setupPortal } from './portal'
 
@@ -29,7 +31,35 @@ const order = {
 		.regex(/^[a-zA-Z0-9._:-]+$/),
 	attempt: z.uuidv4(),
 }
+const sessionId = z.string().regex(/^cs_live_[a-zA-Z0-9]+$/)
+const team = {
+	quote: z.custom<TeamQuoteV1>((raw) => checkedTeamQuote(raw) !== null),
+	quantity: z.int().min(2).max(100),
+	orderKey: z.string().regex(/^[a-f0-9]{64}$/),
+}
+const teamStart = {
+	...team,
+	expiresAt: z.int().positive(),
+	sessionId: sessionId.optional(),
+}
 const payment = z.discriminatedUnion('action', [
+	z.strictObject({ action: z.literal('team-checkout'), ...order, ...teamStart }),
+	z.strictObject({
+		action: z.literal('team-signup-checkout'),
+		...teamStart,
+		signupIntentId: z.uuidv4(),
+		attempt: z.int().min(1).max(10_000),
+		email: z.email().max(254).refine((email) =>
+			email === email.toLowerCase() && !isErasureSentinelUser({ email })),
+	}),
+	z.strictObject({ action: z.literal('expire-team-checkout'), ...order, ...team, sessionId }),
+	z.strictObject({
+		action: z.literal('expire-team-signup-checkout'),
+		...team,
+		signupIntentId: z.uuidv4(),
+		customerId,
+		sessionId,
+	}),
 	z.strictObject({
 		action: z.literal('customer'),
 		userId,
@@ -132,11 +162,19 @@ export async function handleMembershipRequest(
 		const parsed = payment.safeParse(input)
 		if (!parsed.success) return refuse(400)
 		const operation: MembershipRequest = parsed.data
-		// Pausing new sales keeps the existing member's portal available.
-		if (operation.action !== 'portal' && env['EGGHEAD_MEMBERSHIP_SALES'] !== '1') return refuse(503)
+		// Only a fully bound team expiry may bypass the team sales switches.
+		const cleanup = operation.action === 'expire-team-checkout' ||
+			operation.action === 'expire-team-signup-checkout'
+		const teamSale = operation.action === 'team-checkout' ||
+			operation.action === 'team-signup-checkout'
+		if ((teamSale || cleanup) && !matchesTeamTerms(operation)) return refuse(400)
+		if (teamSale && env['EGGHEAD_TEAM_CHECKOUT_ENABLED'] !== '1') return refuse(503)
+		if (!cleanup && operation.action !== 'portal' && env['EGGHEAD_MEMBERSHIP_SALES'] !== '1')
+			return refuse(503)
 		// Native signup has its own default-off switch on both apps.
 		if (
-			(operation.action === 'signup-checkout' || operation.action === 'signup-expire') &&
+			(operation.action === 'signup-checkout' || operation.action === 'signup-expire' ||
+				operation.action === 'team-signup-checkout') &&
 			env['EGGHEAD_NATIVE_SIGNUP_ENABLED'] !== '1'
 		)
 			return refuse(503)

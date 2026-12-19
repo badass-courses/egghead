@@ -91,7 +91,7 @@ const decodeQuote = Schema.decodeUnknownOption(
   strict,
 );
 
-function checkedQuote(input: unknown) {
+export function checkedTeamQuote(input: unknown) {
   const parsed = decodeQuote(input);
   if (Option.isNone(parsed)) return null;
   const value = parsed.value;
@@ -106,7 +106,7 @@ function checkedQuote(input: unknown) {
 /** A stable comparison key for a current offer. The buyer's stored attempt
  * must bind this key separately before payment. */
 export function teamOrderKey(input: unknown): string {
-  const quote = checkedQuote(input);
+  const quote = checkedTeamQuote(input);
   if (!quote) throw new Error("Invalid team quote");
   return createHash("sha256")
     .update("team-volume-v1:" + JSON.stringify(quote))
@@ -147,7 +147,7 @@ const decodePrice = Schema.decodeUnknownOption(
 
 /** Check the entire expanded Stripe Price, even tiers outside this order. */
 export function matchesTeamVolumePrice(raw: unknown, input: TeamQuoteV1, pinnedProduct: string) {
-  const quote = checkedQuote(input);
+  const quote = checkedTeamQuote(input);
   const parsed = decodePrice(raw);
   if (!quote || Option.isNone(parsed)) return false;
   const price = parsed.value;

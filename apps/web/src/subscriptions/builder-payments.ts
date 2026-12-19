@@ -1,5 +1,6 @@
 import { getVercelOidcToken } from "@vercel/oidc";
 import { z } from "zod";
+import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { isMembershipCustomer } from "@egghead/core/membership-offer";
 import type { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import {
@@ -8,7 +9,13 @@ import {
   openMembershipReply,
   isMembershipKey,
   type MembershipRequest,
+  type TeamCheckoutRequest,
+  type TeamExpiryRequest,
 } from "@egghead/core/membership-request";
+import { checkedTeamQuote, teamOrderKey } from "@egghead/core/team-offer";
+import { matchesTeamTerms, readTeamSession } from "@egghead/core/team-session";
+import { membershipCheckoutOrigin, subscriptionCheckoutReady } from "./configuration";
+import type { PaymentAttempt, PaymentObservation } from "./team-attempt";
 import { FixedMessageError } from "./alerts";
 import { productionWriterRequested, subscriptionWriterOptions } from "./production";
 
@@ -17,6 +24,13 @@ function unavailable(): never {
 }
 
 async function submit(input: MembershipRequest): Promise<unknown> {
+  if (
+    (input.action === "team-checkout" || input.action === "team-signup-checkout") &&
+    (!teamCheckoutEnabled() ||
+      (input.action === "team-signup-checkout" &&
+        process.env["EGGHEAD_NATIVE_SIGNUP_ENABLED"] !== "1"))
+  )
+    unavailable();
   const key = process.env["SUBSCRIPTION_BUILDER_HMAC_KEY"];
   if (!productionWriterRequested() || !isMembershipKey(key)) unavailable();
   subscriptionWriterOptions();
@@ -126,4 +140,180 @@ export async function builderPortal(input: Extract<MembershipRequest, { action: 
     .safeParse(await submit(input));
   if (!result.success) unavailable();
   return result.data.url;
+}
+
+type TeamStart = {
+  attempt: PaymentAttempt;
+  requestOrigin: string | null;
+  sessionId?: string;
+  buyer: { userId: string; customerId: string; organizationId: string } | { email: string };
+};
+
+export function teamCheckoutEnabled(env: Record<string, string | undefined> = process.env) {
+  return (
+    env["EGGHEAD_TEAM_CHECKOUT_ENABLED"] === "1" &&
+    productionWriterRequested(env) &&
+    subscriptionCheckoutReady(env)
+  );
+}
+
+// Derive every commercial term from the reserved pin, never from the form.
+// Keep the same expiry on retries. Allow one request timeout for transit
+// because Stripe requires at least 30 minutes when it receives the POST.
+export function teamCheckoutRequest({ attempt, buyer, sessionId }: TeamStart): TeamCheckoutRequest {
+  const { pin, startedAt } = attempt;
+  const quote = checkedTeamQuote(pin.order);
+  if (!startedAt || !quote || quote.mode !== "live" || teamOrderKey(quote) !== pin.orderKey)
+    unavailable();
+  const terms = {
+    quote,
+    quantity: quote.quantity,
+    orderKey: pin.orderKey,
+    sessionId,
+    expiresAt: Math.floor(startedAt.getTime() / 1000) + 1800 + 15,
+  };
+  if ("userId" in buyer) {
+    if (attempt.userId !== buyer.userId) unavailable();
+    return {
+      ...terms,
+      action: "team-checkout",
+      userId: buyer.userId,
+      customerId: buyer.customerId,
+      organizationId: buyer.organizationId,
+      attempt: pin.id,
+    };
+  }
+  if (attempt.userId !== null) unavailable();
+  return {
+    ...terms,
+    action: "team-signup-checkout",
+    signupIntentId: attempt.intentId,
+    attempt: attempt.attempt,
+    email: buyer.email,
+  };
+}
+
+const teamReply = hostedSession.extend({
+  customerId: customerReference.shape.id,
+  orderKey: z.string(),
+});
+
+/** Only for a reserved buyer. The caller records the observation under the
+ * same buyer lock before exposing the hosted URL. */
+export async function builderTeamCheckout(start: TeamStart) {
+  if (!teamCheckoutEnabled()) unavailable();
+  membershipCheckoutOrigin(process.env["NEXT_PUBLIC_APP_URL"], start.requestOrigin, "production");
+  const input = teamCheckoutRequest(start);
+  const { nativeSignupStartAvailable, signupIdentityHmac } =
+    await import("../signup/native-signup-runtime");
+  if (input.action === "team-signup-checkout") {
+    if (
+      !nativeSignupStartAvailable(process.env) ||
+      (await signupIdentityHmac(input.email)) !== start.attempt.identityHmac
+    )
+      unavailable();
+  }
+  const { getActiveMembershipProduct, getMembershipServices } = await import("./catalog");
+  const { resolveProPrice } = await import("./volume-price");
+  const { verifyHostedMembershipPrice } = await import("./checkout");
+  const { quote } = input;
+  const services = getMembershipServices();
+  const product = await getActiveMembershipProduct(quote.product);
+  const price = product?.prices.find((row) => row.id === quote.localPrice);
+  if (!services?.configuration.live || !price) unavailable();
+  const volume = await resolveProPrice(services, price, quote.quantity, String(quote.totalCents));
+  if (volume.stripePrice.id !== quote.pinnedPrice) unavailable();
+  await verifyHostedMembershipPrice({
+    services,
+    productId: quote.product,
+    priceId: price.id,
+    volume,
+  });
+  if (input.action === "team-checkout") {
+    const { personalOrgId } = await import("./team-attempt-store");
+    const mapping = await services.adapter.getMerchantCustomerForUserId(input.userId);
+    if (
+      personalOrgId(input.userId) !== input.organizationId ||
+      !mapping ||
+      mapping.status !== 1 ||
+      mapping.userId !== input.userId ||
+      mapping.identifier !== input.customerId ||
+      mapping.merchantAccountId !== volume.merchantProduct.merchantAccountId
+    )
+      unavailable();
+    const customer = await services.payments.stripe.customers.retrieve(input.customerId);
+    if (
+      customer.deleted ||
+      !customer.livemode ||
+      customer.id !== input.customerId ||
+      !isMembershipCustomer(customer.metadata, input.userId) ||
+      !customer.email ||
+      (await signupIdentityHmac(normalizeSuppressionEmail(customer.email))) !==
+        start.attempt.identityHmac
+    )
+      unavailable();
+  }
+  const reply = teamReply.safeParse(await submit(input));
+  if (
+    !reply.success ||
+    reply.data.orderKey !== input.orderKey ||
+    (input.sessionId && reply.data.id !== input.sessionId) ||
+    ("customerId" in input && reply.data.customerId !== input.customerId)
+  )
+    unavailable();
+  const { id, customerId, url, expires_at } = reply.data;
+  const raw = await services.payments.stripe.checkout.sessions.retrieve(id, {
+    expand: ["line_items"],
+  });
+  const row = readTeamSession(raw, input, customerId, volume.stripePrice.product);
+  if (
+    !row ||
+    row.id !== id ||
+    row.status !== "open" ||
+    row.url !== url ||
+    row.expires_at !== expires_at ||
+    expires_at <= Math.floor(Date.now() / 1000)
+  )
+    unavailable();
+  const observation: PaymentObservation = {
+    attemptId: start.attempt.pin.id,
+    orderKey: input.orderKey,
+    sessionId: id,
+    status: row.status,
+    paymentStatus: row.payment_status,
+    quantity: input.quantity,
+    totalCents: row.amount_total,
+    pinnedPrice: quote.pinnedPrice,
+    mode: "live",
+    currency: row.currency,
+    expiresAt: expires_at,
+  };
+  return { ...reply.data, observation };
+}
+
+/** Cleanup uses the writer and signed channel even when sales are paused. */
+export async function expireBuilderTeamCheckout(input: TeamExpiryRequest) {
+  if (
+    (input.action !== "expire-team-checkout" && input.action !== "expire-team-signup-checkout") ||
+    !matchesTeamTerms(input) ||
+    input.quote.pinnedPrice !==
+      process.env["EGGHEAD_PRO_" + input.quote.interval.toUpperCase() + "_PRICE"]
+  )
+    unavailable();
+  const result = z
+    .strictObject({ status: z.enum(["expired", "complete"]) })
+    .safeParse(await submit(input));
+  if (!result.success) unavailable();
+  // Sales and registration can be off. A replacement still needs independent
+  // proof that this exact session has settled, using the read-only Stripe key.
+  const { getMembershipServices } = await import("./catalog");
+  const services = getMembershipServices();
+  const product = process.env["EGGHEAD_PRO_PRODUCT"];
+  if (!services?.configuration.live || !product) unavailable();
+  const raw = await services.payments.stripe.checkout.sessions.retrieve(input.sessionId, {
+    expand: ["line_items"],
+  });
+  const row = readTeamSession(raw, input, input.customerId, product);
+  if (row?.status !== result.data.status) unavailable();
+  return result.data.status;
 }

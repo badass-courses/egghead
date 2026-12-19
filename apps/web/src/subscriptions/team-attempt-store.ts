@@ -190,6 +190,7 @@ export async function reservePaymentAttempt(
           userId,
           attempt: row.attempt,
           pin: prior,
+          startedAt: row.attemptStartedAt,
         };
         const same = prior.orderKey === desired.orderKey;
         if (row.state === "pay_open" && row.sessionId)
@@ -220,7 +221,10 @@ export async function reservePaymentAttempt(
       if (row) await tx.update(intents).set(values).where(eq(intents.identityHmac, identityHmac));
       else await tx.insert(intents).values({ identityHmac, ...values, createdAt: now });
       await writeMirror?.(desired.id);
-      return { kind: "create", attempt: { identityHmac, intentId, userId, attempt, pin: desired } };
+      return {
+        kind: "create",
+        attempt: { identityHmac, intentId, userId, attempt, pin: desired, startedAt: now },
+      };
     }),
   );
 }
@@ -275,6 +279,9 @@ export async function advancePaymentAttempt(
           email: next === "pay_open" ? row.email : null,
           state: next,
           sessionId,
+          ...(evidence.kind === "readback" && evidence.session.expiresAt
+            ? { sessionExpiresAt: new Date(evidence.session.expiresAt * 1000) }
+            : {}),
           expiresAt: next === "pay_open" ? row.expiresAt : now,
           updatedAt: now,
         })

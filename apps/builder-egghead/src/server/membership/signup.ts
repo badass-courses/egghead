@@ -18,6 +18,23 @@ function refuse(): never {
 	throw new Error('Membership operation unavailable')
 }
 
+export async function signupCustomer(
+	stripe: Client,
+	input: Pick<SignupCheckout, 'email' | 'signupIntentId' | 'attempt'>
+) {
+	const customer = await stripe.customers.create(
+		{ email: input.email, metadata: signupGuestCustomerMetadata(input.signupIntentId) },
+		{ idempotencyKey: `egghead-signup-customer:${input.signupIntentId}:${input.attempt}` }
+	)
+	if (
+		!customer.livemode ||
+		customer.email !== input.email ||
+		!isSignupGuestCustomer(customer.metadata, input.signupIntentId)
+	)
+		refuse()
+	return customer
+}
+
 /** Open one hosted session for a native signup intent: always a new guest
  * customer (never a search or reuse), the same price checks as the signed-in
  * pilot, and no user, organization or database. A retry of the same intent and
@@ -31,16 +48,7 @@ export async function runSignupCheckout(
 	const { price, interval } = priceFor(input.priceId, env)
 	if (price !== input.stripePriceId) refuse()
 	await verifyPrice(stripe, price, interval, env)
-	const customer = await stripe.customers.create(
-		{ email: input.email, metadata: signupGuestCustomerMetadata(input.signupIntentId) },
-		{ idempotencyKey: `egghead-signup-customer:${input.signupIntentId}:${input.attempt}` }
-	)
-	if (
-		!customer.livemode ||
-		customer.email !== input.email ||
-		!isSignupGuestCustomer(customer.metadata, input.signupIntentId)
-	)
-		refuse()
+	const customer = await signupCustomer(stripe, input)
 	const session = await stripe.checkout.sessions.create(
 		hostedSignupCheckout({
 			signupIntentId: input.signupIntentId,
@@ -82,7 +90,10 @@ export async function runSignupExpire(stripe: Client, input: SignupExpire) {
 		!session.livemode ||
 		session.mode !== 'subscription' ||
 		session.client_reference_id !== input.signupIntentId ||
-		session.metadata?.['signup'] !== NATIVE_SIGNUP_MARK
+		session.metadata?.['signup'] !== NATIVE_SIGNUP_MARK ||
+		session.metadata['bulk'] === 'true' ||
+		'egghead_team' in session.metadata ||
+		'orderKey' in session.metadata
 	)
 		refuse()
 	if (session.status === 'complete' || session.status === 'expired')
