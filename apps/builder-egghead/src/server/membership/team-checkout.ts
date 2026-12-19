@@ -7,7 +7,7 @@ import {
 } from '@egghead/core/membership-offer'
 import type { TeamCheckoutRequest, TeamExpiryRequest } from '@egghead/core/membership-request'
 import { matchesTeamVolumePrice } from '@egghead/core/team-offer'
-import { matchesTeamTerms, readTeamSession } from '@egghead/core/team-session'
+import { MAX_TEAM_CHECKOUT_TTL_SECONDS, matchesTeamTerms, readTeamSession } from '@egghead/core/team-session'
 import type { Client, Environment } from './requests'
 import { signupCustomer } from './signup'
 
@@ -99,7 +99,7 @@ export async function teamPayment(
 	if (!product || !/^prod_[a-zA-Z0-9]+$/.test(product) || !matchesTeamTerms(input)) refuse()
 	if (!('expiresAt' in input)) return expire(stripe, input, product)
 	const now = Math.floor(Date.now() / 1000)
-	if (input.expiresAt <= now || input.expiresAt > now + 1830) refuse()
+	if (input.expiresAt <= now || input.expiresAt > now + MAX_TEAM_CHECKOUT_TTL_SECONDS) refuse()
 	await checkOffer(stripe, input, product)
 
 	// A guest resume reads the original session and intent-bound customer.

@@ -1,5 +1,7 @@
 "use client";
 
+import { TEAM_INQUIRY, teamSignIn, type TeamReview } from "../../subscriptions/team-pricing";
+import { TeamFields, TeamTotal } from "./team-review";
 import Link from "next/link";
 import { useState } from "react";
 import { Button } from "@egghead/ui/button";
@@ -9,13 +11,14 @@ import { NativeSignupForm } from "./native-signup-form";
 import { classicPricing, individualSignIn } from "../../subscriptions/individual-pricing";
 
 import { proSeatCents, type ProInterval } from "../../subscriptions/public-offer";
-import { TEAM_INQUIRY, teamSignIn, type TeamReview } from "../../subscriptions/team-pricing";
-import { TeamFields, TeamTotal } from "./team-review";
+import type { DisplayDiscount } from "../../subscriptions/discount-pricing";
+import { MAX_TEAM_SEATS, MIN_TEAM_SEATS } from "../../subscriptions/team-contracts";
 
 export type SubscriptionOption = {
   productId: string;
   priceId: string;
   volume?: ProInterval | null;
+  discount?: DisplayDiscount | null | "unavailable";
   label: string;
   intervalCount: number;
   name: string;
@@ -70,7 +73,7 @@ export function SubscriptionOptions({
   const [selectedPriceId, setSelectedPriceId] = useState(
     () => defaultPriceId ?? options.at(0)?.priceId ?? "",
   );
-  const quantity = 1;
+  const [quantity, setQuantity] = useState(1);
   const selectedOption =
     options.find((option) => option.priceId === selectedPriceId) ?? options.at(0);
 
@@ -82,18 +85,20 @@ export function SubscriptionOptions({
       ? selectedOption.billingInterval
       : `${selectedOption.intervalCount} ${selectedOption.billingInterval}s`;
   const membershipName = options.at(0)?.name ?? selectedOption.name;
-
+  const teamPurchase = quantity >= MIN_TEAM_SEATS;
   const unitCents = selectedOption.volume
     ? proSeatCents(selectedOption.volume, quantity)
     : Math.round(selectedOption.unitAmount * 100);
-  const quotedCents = unitCents * quantity;
+  const unavailable = selectedOption.discount === "unavailable";
+  const discount = selectedOption.discount === "unavailable" ? null : selectedOption.discount;
+  const quotedCents = discount?.total ?? unitCents * quantity;
   const pricePerSeat = selectedOption.volume
     ? new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(unitCents / 100)
     : selectedOption.price;
   const totalPrice = new Intl.NumberFormat("en-US", {
     style: "currency",
     currency: selectedOption.currency,
-    maximumFractionDigits: Number.isInteger(selectedOption.unitAmount) ? 0 : 2,
+    maximumFractionDigits: quotedCents % 100 === 0 ? 0 : 2,
   }).format(quotedCents / 100);
 
   return (
@@ -102,7 +107,9 @@ export function SubscriptionOptions({
         <div className="grid gap-2">
           <h2 className="text-balance text-2xl font-black tracking-tight">{membershipName}</h2>
           <p className="text-sm font-semibold text-muted-foreground">
-            {selectedOption.description ?? "Unlimited learning for one egghead account."}
+            {teamPurchase
+              ? `Full egghead access for ${quantity} people, managed from one account.`
+              : (selectedOption.description ?? "Unlimited learning for one egghead account.")}
           </p>
         </div>
 
@@ -137,7 +144,11 @@ export function SubscriptionOptions({
         <div className="grid gap-4">
           <div aria-live="polite" className="grid min-h-24 content-center gap-1">
             <p
-              aria-label={`${totalPrice} total every ${cadence} for 1 seat`}
+              aria-label={
+                discount
+                  ? `${totalPrice} due today`
+                  : `${totalPrice} total every ${cadence} for ${quantity} ${quantity === 1 ? "seat" : "seats"}`
+              }
               className="flex items-end justify-center gap-1"
             >
               <span className="mb-7 text-sm font-extrabold text-muted-foreground">
@@ -148,10 +159,19 @@ export function SubscriptionOptions({
               <span className="text-5xl font-black tracking-tight tabular-nums sm:text-6xl">
                 {totalPrice}
               </span>
-              <span className="mb-2 text-lg font-extrabold text-muted-foreground">/{cadence}</span>
+              <span className="mb-2 text-lg font-extrabold text-muted-foreground">
+                {discount ? "today" : "/" + cadence}
+              </span>
             </p>
             <p className="text-xs font-bold text-muted-foreground">
-              {pricePerSeat} per seat. Billed every {cadence}. Cancel anytime.
+              {discount
+                ? discount.duration.kind === "once"
+                  ? `Then ${pricePerSeat} every ${cadence}.`
+                  : discount.duration.kind === "forever"
+                    ? `${totalPrice} every ${cadence}.`
+                    : `${totalPrice} every ${cadence} for the first ${discount.duration.months} months, then ${pricePerSeat} every ${cadence}.`
+                : `${pricePerSeat} per seat. Billed every ${cadence}.`}{" "}
+              Cancel anytime.
             </p>
           </div>
 
@@ -174,7 +194,37 @@ export function SubscriptionOptions({
               )}
             </div>
           ) : (
-            <p className="text-sm">Seats per membership: 1</p>
+            <div className="mx-auto grid w-full max-w-[24rem] gap-2">
+              <div className="flex items-center justify-center gap-3">
+                <label className="text-sm font-extrabold" htmlFor="subscription-seats">
+                  Seats
+                </label>
+                <input
+                  aria-describedby="subscription-seats-help"
+                  aria-label="Seats"
+                  className="h-12 w-24 rounded-xl border border-border-strong bg-well px-3 text-center text-lg font-black tabular-nums shadow-well focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                  id="subscription-seats"
+                  max={MAX_TEAM_SEATS}
+                  min={1}
+                  onChange={(event) => {
+                    const nextQuantity = event.currentTarget.valueAsNumber;
+                    if (Number.isInteger(nextQuantity)) {
+                      setQuantity(Math.min(MAX_TEAM_SEATS, Math.max(1, nextQuantity)));
+                    }
+                  }}
+                  type="number"
+                  value={quantity}
+                />
+              </div>
+              <p
+                className="whitespace-nowrap text-xs font-semibold text-muted-foreground"
+                id="subscription-seats-help"
+              >
+                {teamPurchase
+                  ? "Team account created after checkout."
+                  : "2+ seats create a team account."}
+              </p>
+            </div>
           )}
         </div>
 
@@ -182,15 +232,25 @@ export function SubscriptionOptions({
           <p className="text-sm font-semibold">
             New memberships are closed. Plans are shown for reference.
           </p>
+        ) : unavailable ? (
+          <p role="alert">This discount is unavailable for this plan.</p>
         ) : signedIn ? (
           <form action={startSubscriptionCheckout} className="grid gap-3">
             {individual ? <input name="checkout" type="hidden" value="individual" /> : null}
             <input name="productId" type="hidden" value={selectedOption.productId} />
             <input name="priceId" type="hidden" value={selectedOption.priceId} />
+            {discount ? (
+              <>
+                <input name="discountSelection" type="hidden" value={discount.selection} />
+                <input name="discountKey" type="hidden" value={discount.key} />
+              </>
+            ) : null}
             <input name="quotedCents" type="hidden" value={quotedCents} />
             <input name="quantity" type="hidden" value={quantity} />
             <Button className="w-full" disabled={!checkoutAvailable} size="lg" type="submit">
-              Subscribe {intervalLabel.toLowerCase()}
+              {teamPurchase
+                ? `Subscribe for ${quantity} seats`
+                : `Subscribe ${intervalLabel.toLowerCase()}`}
             </Button>
             {!configured ? (
               <p className="text-xs font-semibold text-muted-foreground">
@@ -225,8 +285,16 @@ export function SubscriptionOptions({
           </li>
           <li className="flex gap-3">
             <IncludedIcon />
-            Progress saved to your egghead account
+            {teamPurchase
+              ? "A private learning profile for every teammate"
+              : "Progress saved to your egghead account"}
           </li>
+          {teamPurchase ? (
+            <li className="flex gap-3">
+              <IncludedIcon />
+              Invite, remove, and reassign seats anytime
+            </li>
+          ) : null}
         </ul>
       </div>
     </article>

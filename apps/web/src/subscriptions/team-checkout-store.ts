@@ -256,7 +256,7 @@ export async function fulfillTeamCheckout(
             !route ||
             team.currentQuantity !== receipt.quote.quantity ||
             snapshot.seats !== receipt.quote.quantity ||
-            (snapshot.status === "active" && snapshot.currentPeriodEnd !== team.paidThrough)
+            (snapshot.status === "active" && snapshot.currentPeriodEnd !== receipt.paidThrough)
           )
             holdTeam();
           if (overlap)

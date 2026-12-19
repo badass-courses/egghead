@@ -37,12 +37,7 @@ const actor = z.union([guest, stamp.extend({ userId: id, organizationId: id })])
 
 export function hasTeamMark(metadata: unknown) {
   const tags = z.record(z.string(), z.unknown()).safeParse(metadata);
-  return (
-    tags.success &&
-    ("egghead_team" in tags.data ||
-      "orderKey" in tags.data ||
-      (tags.data["productId"] === PRO_PRODUCT && tags.data["bulk"] === "true"))
-  );
+  return tags.success && ("egghead_team" in tags.data || "orderKey" in tags.data);
 }
 
 export function isGuestTeamMark(metadata: unknown, livemode: unknown) {
@@ -280,8 +275,13 @@ export function verifyTeamPurchase(
     checkoutId: m.egghead_checkout_id,
     orderKey: m.orderKey,
     currentQuantity: item.quantity,
-    paidThrough: paid.period.end,
-    receipt: { version: 1, origin: buyer.kind, attempt: proof, quote } as const,
+    receipt: {
+      version: 1,
+      paidThrough: paid.period.end,
+      origin: buyer.kind,
+      attempt: proof,
+      quote,
+    } as const,
   };
 }
 export type VerifiedTeam = ReturnType<typeof verifyTeamPurchase>;

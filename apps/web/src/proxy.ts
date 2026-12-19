@@ -23,19 +23,13 @@ export function proxy(request: NextRequest) {
       target.search = request.nextUrl.search;
       return NextResponse.redirect(target, { status: 308, headers: PRIVATE_HEADERS });
     }
-    if (publicRead) {
+    if (publicRead && process.env["EGGHEAD_TEAM_CHECKOUT_ENABLED"] === "1") {
       const pricing = legacyPricingDestination(pathname, request.nextUrl.searchParams);
       if (pricing)
-        return NextResponse.redirect(
-          new URL(
-            process.env["EGGHEAD_TEAM_CHECKOUT_ENABLED"] === "1" ? pricing : "/pricing",
-            request.url,
-          ),
-          {
-            status: 307,
-            headers: PRIVATE_HEADERS,
-          },
-        );
+        return NextResponse.redirect(new URL(pricing, request.url), {
+          status: 307,
+          headers: PRIVATE_HEADERS,
+        });
     }
     const destination = contentGapDestination(pathname);
     if (destination && publicRead) {

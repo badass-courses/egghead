@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   products: vi.fn(),
   start: vi.fn(),
   ready: vi.fn(),
+  production: vi.fn(),
 }));
 vi.mock("next/headers", () => ({
   headers: async () => new Headers({ origin: "https://egghead-web.vercel.app" }),
@@ -41,7 +42,9 @@ vi.mock("../../src/subscriptions/request-checkout", () => ({
   subscriptionCheckoutAtRequest: mocks.ready,
 }));
 vi.mock("../../src/subscriptions/checkout", () => ({ createMembershipCheckout: mocks.start }));
-vi.mock("../../src/subscriptions/production", () => ({ productionWriterRequested: () => true }));
+vi.mock("../../src/subscriptions/production", () => ({
+  productionWriterRequested: mocks.production,
+}));
 vi.mock("../../src/subscriptions/write-policy", () => ({ membershipWritesAllowed: () => true }));
 vi.mock("../../src/subscriptions/status", () => ({
   getCurrentSubscriptionForUser: async () => null,
@@ -118,6 +121,7 @@ beforeEach(() => {
   mocks.coverage.mockResolvedValue(false);
   mocks.products.mockResolvedValue([product]);
   mocks.ready.mockReturnValue(true);
+  mocks.production.mockReturnValue(true);
 });
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -293,3 +297,72 @@ it("an expired login on a pending checkout keeps the plan without offering anoth
   expect(resumed).toContain('href="/pricing?checkout=individual&amp;plan=monthly&amp;resume=1"');
   expect(resumed).not.toContain("checkout=classic");
 });
+
+it("quotes a signed-in offer, conveys renewal terms, and rejects stacked submissions", async () => {
+  mocks.user.mockResolvedValue({ id: "member", email: "synthetic@example.invalid" });
+  const row = {
+    selection: "coupon:SAVE",
+    coupon: "synthetic-private-id",
+    interval: "monthly",
+    duration: { kind: "once" },
+    expiresAt: null,
+    amount: { amountOffCents: 999 },
+  };
+  vi.stubEnv(
+    "EGGHEAD_PRO_DISCOUNTS",
+    JSON.stringify([row, { ...row, selection: "sale", amount: { percentOff: 20 } }]),
+  );
+  const query = { checkout: "individual", plan: "monthly", coupon: "SAVE" };
+  expect(await page(query)).not.toContain("discountKey");
+  vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
+  const html = await page(query);
+  expect(html).toContain("$15.01");
+  expect(html).toContain("Then $25.00 every month");
+  expect(html).not.toContain(row.coupon);
+  expect(html).toContain('name="quotedCents" value="1501"');
+  const key = html.match(/name="discountKey" value="([a-f0-9]{64})"/)?.[1];
+  if (!key) throw new Error("Missing key");
+  expect(await page({ checkout: "individual", plan: "monthly" })).toContain(
+    'name="quotedCents" value="2000"',
+  );
+  const invalid = [{ coupon: "BAD" }, { ppp: "1" }, { coupon: ["SAVE", "SAVE"] }];
+  const pages = await Promise.all(invalid.map((patch) => page({ ...query, ...patch })));
+  for (const result of pages) expect(result).not.toContain('name="quotedCents"');
+  const fields = form("monthly", 25);
+  fields.set("quotedCents", "1501");
+  fields.set("discountKey", key);
+  fields.set("discountSelection", row.selection);
+  mocks.start.mockResolvedValue({ status: "ready", url: "https://checkout.example.test" });
+  await expect(startSubscriptionCheckout(fields)).rejects.toThrow(
+    "redirect:https://checkout.example.test",
+  );
+  expect(mocks.start).toHaveBeenCalledWith(
+    expect.objectContaining({ discount: { key, selection: row.selection }, quotedCents: "1501" }),
+  );
+  fields.append("discountSelection", "ppp");
+  await expect(startSubscriptionCheckout(fields)).rejects.toThrow("invalid-product");
+  expect(mocks.start).toHaveBeenCalledOnce();
+});
+
+it.each([undefined, "0", "true"])(
+  "keeps the classic /pricing picker and multi-seat checkout with team flag %s",
+  async (flag) => {
+    vi.stubEnv("EGGHEAD_TEAM_CHECKOUT_ENABLED", flag);
+    mocks.production.mockReturnValue(false);
+    mocks.user.mockResolvedValue({ id: "buyer", email: "buyer@example.invalid" });
+    const html = await page({});
+    expect(html).toContain('id="subscription-seats"');
+    expect(html).toContain("2+ seats create a team account.");
+    expect(html).not.toContain('name="orderKey"');
+    const classic = form("annual", 710);
+    classic.delete("checkout");
+    classic.set("quantity", "5");
+    mocks.start.mockResolvedValue({ status: "created", url: "https://checkout.stripe.com/legacy" });
+    await expect(startSubscriptionCheckout(classic)).rejects.toThrow(
+      "redirect:https://checkout.stripe.com/legacy",
+    );
+    expect(mocks.start).toHaveBeenCalledWith(
+      expect.objectContaining({ quantity: 5, offer: null, quotedCents: "71000" }),
+    );
+  },
+);

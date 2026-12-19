@@ -1,3 +1,4 @@
+import { discountCountry, displayDiscount } from "../../subscriptions/discount-pricing";
 import Link from "next/link";
 import { headers } from "next/headers";
 import { TEAM_PRICING, TEAM_INQUIRY } from "../../subscriptions/team-pricing";
@@ -125,6 +126,14 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
         hasLibraryAccess(user.id),
       ])
     : [null, null, false];
+  const country =
+    user?.id &&
+    checkoutAvailable &&
+    query["checkout"] === "individual" &&
+    process.env["EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED"] === "1"
+      ? discountCountry(await headers())
+      : null;
+  const teamRegion = team ? teamCountry(await headers()) : "";
   const options: SubscriptionOption[] = products.flatMap((product) =>
     membershipPrices(product)
       .toSorted((a, b) => (a.fields.offer?.position ?? 0) - (b.fields.offer?.position ?? 0))
@@ -147,6 +156,9 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
           {
             productId: product.id,
             volume,
+            ...(volume && country !== null
+              ? { discount: displayDiscount(query, volume, country) }
+              : {}),
             priceId: price.id,
             name: product.name,
             description: product.fields.description ?? null,
@@ -170,10 +182,10 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
     typeof raw === "string" && !(query["quantity"] !== undefined && query["seats"] !== undefined)
       ? raw
       : "";
-  const country = team ? teamCountry(await headers()) : "";
+
   const plans = team
     ? options.flatMap((option) => {
-        const rates = option.volume ? teamRates(option.volume, country) : null;
+        const rates = option.volume ? teamRates(option.volume, teamRegion) : null;
         return rates ? [rates] : [];
       })
     : [];
@@ -284,7 +296,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
         <div aria-label="Subscription options" className="mx-auto w-full max-w-[32rem]">
           <SubscriptionOptions
             key={selection?.priceId ?? "default"}
-            individual={individual}
+            individual={individual || country !== null}
             // Native signup replaces the new-account handoff to egghead.io.
             allowClassic={!teamsOpen && !user && !interrupted && !nativeSignup}
             nativeSignup={nativeSignup}

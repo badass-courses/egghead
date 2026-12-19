@@ -8,7 +8,7 @@ export const faqMarkdown = `## Billing
 
 ### What payment methods are accepted? {#payment-methods}
 
-You can pay by card. For teams of 30 or more, you can also ask about invoicing.
+Currently, we only accept payment via credit card for individual memberships and teams consisting of less than 30 members.
 
 We do not accept PayPal.
 
@@ -79,19 +79,19 @@ Yes, there are some courses that are free to access for all. They are designated
 
 ### Do you offer team plans? {#team-plans}
 
-Visit [team pricing](/egghead-for-teams) to check availability. For help with a team order, email support@egghead.io.
+Yes, you can purchase a team plan from the pricing page. Just select the number of seats required before you proceed to purchase. Learn more about team plans [here](https://egghead.io/egghead-for-teams).
 
 ### What is included with a team plan? {#team-plan-features}
 
-Each teammate has their own account and progress. The owner manages seats and invitations from [the team page](/team). Contact support@egghead.io for help changing your plan.
+A team plan allows you to have a single account with multiple team members and one account administrator. With a team plan, you can switch members in and out of the team throughout the year as many times as you'd like, as well as increase/decrease the total size of your team at any time.
 
 ### Is there a minimum/maximum number of members required for a team plan? {#team-plan-reqs}
 
-New self-service team orders cover 2 to 100 seats, including the owner. The volume rate applies to every seat. For larger orders, email support@egghead.io.
+No, team plans can consist of a single member or as many members as needed. We do offer bulk discounts based on the team size. Those are calculated automatically, and you can see the discount you’ll receive by entering the number of seats needed on the pricing page.
 
 ### Can I change the team administrator? {#change-team-admin}
 
-Email support@egghead.io for help changing your team administrator.
+Yes, you can change the team administrator at any time from your team management page.
 
 ### How do I add/remove members? {#add-remove-team-member}
 

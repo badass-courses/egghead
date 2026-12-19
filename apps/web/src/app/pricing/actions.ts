@@ -1,6 +1,8 @@
 "use server";
 
 import { teamAction } from "./team-action";
+import { teamEntryReady } from "../../subscriptions/team-review";
+import { discountCountry } from "../../subscriptions/discount-pricing";
 import { headers } from "next/headers";
 import { isEggheadFreeMode } from "../../free-mode";
 import { redirect } from "next/navigation";
@@ -28,9 +30,9 @@ import {
 
 export async function startSubscriptionCheckout(formData: FormData) {
   if (isEggheadFreeMode()) redirect("/courses");
-  const offer = formData.get("checkout");
   if (formData.has("orderKey") || formData.getAll("checkout").includes("team"))
     await teamAction(formData, "signed");
+  const offer = formData.get("checkout");
   // A submitted form may predate a pause. Refuse the pilot action before
   // auth, data access or a provider call, including on an empty preview.
   if (offer === "individual" && !subscriptionCheckoutReady()) redirect(individualPricing());
@@ -49,18 +51,29 @@ export async function startSubscriptionCheckout(formData: FormData) {
   if (!user.email) redirect(failureUrl + "missing-email");
   const parsed = parseCheckoutSelection(formData);
   if (parsed.status === "invalid") redirect(failureUrl + parsed.error);
-  if (parsed.selection.quantity !== 1) redirect("/pricing?checkout=team&error=invalid-seats");
+  if (parsed.selection.quantity !== 1 && teamEntryReady())
+    redirect("/pricing?checkout=team&error=invalid-seats");
   const requestHeaders = await headers();
+  const selections = formData.getAll("discountSelection");
+  const keys = formData.getAll("discountKey");
+  const discounted = selections.length > 0 || keys.length > 0;
+  if (
+    discounted &&
+    (selections.length !== 1 || keys.length !== 1 || formData.getAll("quotedCents").length !== 1)
+  )
+    redirect(failureUrl + "invalid-product");
   let result: Awaited<ReturnType<typeof createMembershipCheckout>>;
   try {
     result = await createMembershipCheckout({
       ...parsed.selection,
       offer,
+      ...(discounted ? { discount: { selection: selections[0], key: keys[0] } } : {}),
       quotedCents: formData.get("quotedCents"),
       user: { id: user.id, email: user.email },
       requestOrigin: requestHeaders.get("origin"),
-      country:
-        requestHeaders.get("x-vercel-ip-country") ?? requestHeaders.get("cf-ipcountry") ?? "US",
+      country: discounted
+        ? discountCountry(requestHeaders)
+        : (requestHeaders.get("x-vercel-ip-country") ?? requestHeaders.get("cf-ipcountry") ?? "US"),
     });
   } catch (error) {
     if (error instanceof ErasureSentinelRefusal) redirect("/checkout/support");

@@ -9,6 +9,7 @@ import { membershipLogin } from "../../src/subscriptions/individual-pricing";
 import { legacyPricingDestination } from "../../src/routing/legacy-redirects";
 import { planSignupStartEmail } from "../../src/signup/native-signup-start";
 import { sendNativeSignupWelcome, welcomeSignInUrl } from "../../src/signup/native-signup-welcome";
+import { faqMarkdown } from "../../src/static-pages/faq-content";
 import Pricing from "../../src/app/pricing/page";
 import { startNativeSignup, startSubscriptionCheckout } from "../../src/app/pricing/actions";
 import SignupCheckout from "../../src/app/signup/checkout/page";
@@ -545,4 +546,11 @@ it("allows only the identity-scoped writer update for Builder's session expiry",
       update.where(eq(nativeSignupIntents.identityHmac, "synthetic")).toSQL().sql,
     ),
   ).toBe(true);
+});
+
+it("keeps the published team FAQ without promising the gated checkout", () => {
+  expect(faqMarkdown).toContain(
+    "No, team plans can consist of a single member or as many members as needed.",
+  );
+  expect(faqMarkdown).not.toContain("New self-service team orders cover 2 to 100 seats");
 });
