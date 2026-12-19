@@ -1139,6 +1139,27 @@ void test("one normalized buyer, four competing checkout paths and a stale guest
   assert.equal(await observe(winner.attempt, observation(winner.attempt)), "pay_open");
 });
 
+void test("guarded team readback commits the session, open state and provider expiry together", async () => {
+  const buyer = await paymentBuyer("provider-expiry");
+  await buyer.register();
+  const start = await buyer.signed(team());
+  assert.equal(start.kind, "create");
+  const expiresAt = Math.floor(NOW.getTime() / 1000) + 1800;
+  const session = { ...observation(start.attempt), expiresAt };
+  assert.equal(await observe(start.attempt, session), "pay_open");
+  const [stored] = await db.query(
+    "SELECT state, sessionId, sessionExpiresAt FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
+    [buyer.id],
+  );
+  assert.deepEqual(stored, [
+    {
+      state: "pay_open",
+      sessionId: session.sessionId,
+      sessionExpiresAt: new Date(expiresAt * 1000),
+    },
+  ]);
+});
+
 void test("signed-in starts need no tokens, survive lost replies and cannot reuse a timed-out legacy reservation", async () => {
   const b = await paymentBuyer("signed");
   await b.register();

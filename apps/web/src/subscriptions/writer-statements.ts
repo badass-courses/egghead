@@ -17,6 +17,7 @@ const membershipStatements = new Set([
   "select `intentId`, `state`, `userId`, `email`, `attempt`, `attemptStartedAt`, `attemptOrder`, `sessionId`, `expiresAt` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`identityHmac` = ? for update",
   "insert into `egghead_NativeSignupIntent` (`identityHmac`, `intentId`, `email`, `state`, `attempt`, `attemptStartedAt`, `attemptOrder`, `sessionId`, `sessionExpiresAt`, `userId`, `expiresAt`, `createdAt`, `updatedAt`) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
   "update `egghead_NativeSignupIntent` set `email` = ?, `state` = ?, `sessionId` = ?, `expiresAt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
+  "update `egghead_NativeSignupIntent` set `email` = ?, `state` = ?, `sessionId` = ?, `sessionExpiresAt` = ?, `expiresAt` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
   "begin",
   "commit",
   "delete from `egghead_OrganizationMembership` where `egghead_OrganizationMembership`.`id` in (?)",
