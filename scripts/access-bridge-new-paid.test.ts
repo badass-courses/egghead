@@ -24,19 +24,12 @@ import {
   paidEvidenceSchema,
 } from "../apps/web/src/access/access-bridge-new-paid";
 
-export async function newPaidFixture() {
-  const f = await bridgeFixture();
-  const now = Date.now() - 500;
+// After the last synthetic purchase on December 9. MySQL callers supply their live read clock.
+const PAID_NOW = Date.parse("2026-12-12T12:00:00Z");
+
+export async function newPaidFixture(now = PAID_NOW) {
+  const f = await bridgeFixture(now);
   const capturedAt = new Date(now).toISOString();
-  Object.assign(f.inputs, {
-    now,
-    pending: Object.assign({}, f.inputs.pending, { generatedAt: capturedAt }),
-    open: Object.assign({}, f.inputs.open, { generatedAt: capturedAt }),
-    exhausted: { capturedAt, pairs: [] },
-  });
-  f.rails = Object.assign({}, f.rails, {
-    manifest: Object.assign({}, f.rails.manifest, { exportedAt: capturedAt }),
-  });
   f.snapshot.users = f.snapshot.users.filter((user) => user.legacyRailsUserId !== "105");
   const sub = f.rails.subscriptions[0];
   assert.ok(sub);
@@ -152,8 +145,8 @@ await test("binary blocked driver values are strictly normalized before the bann
   );
 });
 
-export async function threePaidFixture() {
-  const f = await newPaidFixture();
+export async function threePaidFixture(now = PAID_NOW) {
+  const f = await newPaidFixture(now);
   const sourceUser = f.rails.users.find((user) => user.railsUserId === "105");
   const sub = f.rails.subscriptions[0];
   const proof = f.evidence.subjects[0];
