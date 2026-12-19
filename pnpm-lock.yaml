@@ -169,6 +169,9 @@ importers:
       '@egghead/core':
         specifier: workspace:*
         version: link:../../packages/core
+      '@egghead/discounts':
+        specifier: workspace:*
+        version: link:../../packages/discounts
       '@heroicons/react':
         specifier: ^2.0.18
         version: 2.2.0(react@19.2.3)
@@ -533,6 +536,9 @@ importers:
       '@egghead/core':
         specifier: workspace:*
         version: link:../../packages/core
+      '@egghead/discounts':
+        specifier: workspace:*
+        version: link:../../packages/discounts
       '@egghead/ui':
         specifier: workspace:*
         version: link:../../packages/ui
@@ -637,6 +643,21 @@ importers:
       vitest:
         specifier: 2.1.9
         version: 2.1.9(@types/node@24.13.1)(lightningcss@1.33.0)(terser@5.48.0)
+
+  packages/discounts:
+    dependencies:
+      '@coursebuilder/commerce':
+        specifier: 0.2.3
+        version: 0.2.3(@babel/runtime@7.29.7)(@opentelemetry/api@1.9.1)(express@5.3.0)(hono@4.13.14)(next@16.2.5(@opentelemetry/api@1.9.1)(react-dom@19.2.3(react@19.2.3))(react@19.2.3))(react-dom@19.2.3(react@19.2.3))(react@19.2.3)(typescript@5.9.3)(ws@8.20.1)
+      '@egghead/core':
+        specifier: workspace:*
+        version: link:../core
+      effect:
+        specifier: 4.0.0
+        version: 4.0.0
+      zod:
+        specifier: ^4.4.3
+        version: 4.4.3
 
   packages/ui:
     dependencies:

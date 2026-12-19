@@ -1,0 +1,36 @@
+import { discountKey, resolveDiscount, type DiscountTerms } from "@egghead/discounts/catalog";
+import type { ProInterval } from "./public-offer";
+
+export type DisplayDiscount = {
+  selection: string;
+  key: string;
+  total: number;
+  duration: DiscountTerms["duration"];
+};
+
+/** Only Vercel's own geolocation may qualify a buyer for regional pricing. */
+export function discountCountry(headers: Pick<Headers, "get">) {
+  return headers.get("x-vercel-ip-country") ?? "US";
+}
+
+export function displayDiscount(
+  query: Record<string, string | string[] | undefined>,
+  interval: ProInterval,
+  country: string,
+): DisplayDiscount | null | "unavailable" {
+  const coupon = query["coupon"];
+  const ppp = query["ppp"];
+  if (
+    (coupon !== undefined && (typeof coupon !== "string" || ppp !== undefined)) ||
+    (ppp !== undefined && ppp !== "1")
+  )
+    return "unavailable";
+  const selection = coupon !== undefined ? "coupon:" + coupon : ppp ? "ppp" : "sale";
+  try {
+    const terms = resolveDiscount(selection, interval, country);
+    if (!terms) return null;
+    return { selection, key: discountKey(terms), total: terms.total, duration: terms.duration };
+  } catch {
+    return "unavailable";
+  }
+}
