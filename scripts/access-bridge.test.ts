@@ -34,7 +34,8 @@ import { privateScratchRoot } from "./private-scratch";
 export const BRIDGE_NOW = Date.parse(NOW_ISO);
 export const BRIDGE_KEY = "synthetic-only-bridge-hmac-key";
 export const BRIDGE_TARGET = "a".repeat(64);
-export async function bridgeFixture() {
+export async function bridgeFixture(now = BRIDGE_NOW) {
+  const capturedAt = new Date(now).toISOString();
   const people = ["101", "102", "103", "104", "105"];
   const lines = [
     ...people.map((id) => railsUser(id)),
@@ -49,7 +50,8 @@ export async function bridgeFixture() {
       status: "active",
       quantity: 2,
       currentPeriodStart: "2026-11-01T00:00:00Z",
-      currentPeriodEnd: "2026-12-19T12:00:00Z",
+      // Preserve whole-second Rails timestamps in the byte-for-byte packet-1 plan.
+      currentPeriodEnd: new Date(now + 30 * 86_400_000).toISOString().replace(".000Z", "Z"),
       cancelAtPeriodEnd: false,
       createdAt: null,
       stripeCustomerIdPresent: true,
@@ -67,7 +69,7 @@ export async function bridgeFixture() {
     {
       kind: "manifest",
       format: "egghead-rails-access-export/v3",
-      exportedAt: NOW_ISO,
+      exportedAt: capturedAt,
       counts: {
         user: 5,
         basic_grant: 4,
@@ -111,16 +113,16 @@ export async function bridgeFixture() {
   };
   const inputs: BridgeInputs = {
     key: BRIDGE_KEY,
-    now: BRIDGE_NOW,
+    now,
     maxAgeMs: 7_200_000,
     pending: {
       format: "egghead-bridge-pending/v1",
-      generatedAt: NOW_ISO,
+      generatedAt: capturedAt,
       coverage: ["queues", "scheduled", "retry", "dead"],
       hmacs: [],
     },
-    open: { format: "egghead-bridge-open/v1", generatedAt: NOW_ISO, hmacs: [] },
-    exhausted: { capturedAt: NOW_ISO, pairs: [] },
+    open: { format: "egghead-bridge-open/v1", generatedAt: capturedAt, hmacs: [] },
+    exhausted: { capturedAt, pairs: [] },
     canaries: [canary],
   };
   return { rails, snapshot, inputs, target: BRIDGE_TARGET };
