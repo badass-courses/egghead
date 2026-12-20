@@ -70,9 +70,10 @@ export async function handleSignInLinkPost(request: NextRequest): Promise<Respon
       const minted = await mintLoginOnlyTokenForConsumedLink(consumed, now);
       if (!minted) return verificationFailed(origin);
       const callback = new URL("/api/auth/callback/postmark", origin);
+      const next = form.getAll("next");
       callback.searchParams.set(
         "callbackUrl",
-        new URL(signInLinkNext(form.get("next")), origin).href,
+        new URL(signInLinkNext(next.length === 1 ? next[0] : null), origin).href,
       );
       callback.searchParams.set("token", minted.token);
       callback.searchParams.set("email", minted.email);

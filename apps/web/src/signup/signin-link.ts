@@ -1,3 +1,4 @@
+import { safeCallbackPath } from "../server/auth-callback-path";
 import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { isAuthEnabled } from "../coursebuilder/auth-capability";
@@ -41,7 +42,7 @@ export function signInLinkIdentifier(secret: string) {
 
 /** Only an app-relative path survives; Auth.js's redirect callback checks it too. */
 export function signInLinkNext(value: unknown) {
-  return typeof value === "string" && /^\/(?!\/)[^\s\\]*$/.test(value) ? value : "/";
+  return typeof value === "string" && !/\s/.test(value) ? safeCallbackPath(value) : "/";
 }
 
 export function parseSignInLinkSecret(value: unknown): string | null {

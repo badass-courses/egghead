@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./content-return": "./src/content-return.ts",
     "./membership-offer": "./src/membership-offer.ts",
     "./team-offer": "./src/team-offer.ts",
     "./team-session": "./src/team-session.ts",

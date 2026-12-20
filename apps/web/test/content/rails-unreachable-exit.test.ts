@@ -1022,7 +1022,7 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
   });
   it("a signed-in free learner can reach checkout from a gated lesson on the apex", async () => {
     expect(await checkPlayback("pro-lesson", false)).toContain(
-      'href="/pricing?checkout=individual"',
+      'href="/pricing?checkout=individual&amp;returnTo=%2Flessons%2Fpro-lesson"',
     );
     const callback = 'href="/login?callbackUrl=%2Fsynthetic-course%2Fpro-lesson"';
     vi.stubEnv("EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED", "0");
@@ -1030,6 +1030,17 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
     vi.stubEnv("EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED", "1");
     viewer(null);
     expect(await checkPlayback("pro-lesson", false)).toContain(callback);
+  });
+  it("keeps lesson checkout compatible with Builder before it accepts returnTo", async () => {
+    commerceStore();
+    simulateBuilder();
+    const form = checkoutForm(
+      await pricing({ checkout: "individual", returnTo: "/lessons/pro-lesson" }),
+    );
+    expect(form.get("returnTo")).toBe("/lessons/pro-lesson");
+    await expect(startSubscriptionCheckout(form)).rejects.toThrow("redirect " + session.url);
+    expect(ports.individual).toHaveBeenCalledOnce();
+    expect(ports.individual.mock.calls[0]?.[0]).not.toHaveProperty("returnTo");
   });
   it("refuses an expired coupon without a full-price fallback", async () => {
     vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([{ ...offer, expiresAt: now / 1000 - 1 }]));

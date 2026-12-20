@@ -13,8 +13,10 @@ import type { ProInterval } from "../../subscriptions/public-offer";
 /** Enter, then confirm: nothing is sent until the buyer has seen the address. */
 export function NativeSignupForm({
   plan,
+  returnTo,
   team,
 }: {
+  returnTo?: string | null;
   team?: TeamReview;
   plan: ProInterval | null | undefined;
 }) {
@@ -69,7 +71,7 @@ export function NativeSignupForm({
       </Button>
       <Link
         className="text-center text-sm underline"
-        href={team ? teamSignIn(team) : individualSignIn(plan)}
+        href={team ? teamSignIn(team) : individualSignIn(plan, "start", returnTo)}
       >
         Already have an account? Sign in
       </Link>

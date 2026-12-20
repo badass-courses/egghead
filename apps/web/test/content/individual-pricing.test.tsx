@@ -1,3 +1,13 @@
+import { contentReturnPath } from "@egghead/core/content-return";
+import SignInLinkPage from "../../src/app/signin/link/page";
+import { continueNativeSignupCheckout } from "../../src/app/signup/checkout/actions";
+import SignupCheckoutPage from "../../src/app/signup/checkout/page";
+import { signInLinkNext } from "../../src/signup/signin-link";
+import {
+  decideCheckoutReservation,
+  readCheckoutReservation,
+} from "../../src/subscriptions/checkout-reservation";
+import { invalidReturns, unsafeCallbacks } from "./invalid-returns";
 import { offers as discountedOffers } from "../../../../scripts/discounted-pro-offers";
 import * as React from "react";
 import { renderToReadableStream } from "react-dom/server";
@@ -99,7 +109,7 @@ async function page(query: Record<string, string | string[]>) {
   await stream.allReady;
   return new Response(stream).text();
 }
-async function login(callbackUrl: string) {
+async function login(callbackUrl: string | string[]) {
   const stream = await renderToReadableStream(
     <LoginPage searchParams={Promise.resolve({ callbackUrl })} />,
   );
@@ -450,6 +460,170 @@ it.each([undefined, "0", "true"])(
     );
   },
 );
+
+const lesson = "/lessons/intro~123";
+
+it("does not attach a guest checkout to a different signed-in account", async () => {
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+  mocks.user.mockResolvedValue({ id: "other" });
+  const fields = new FormData();
+  fields.set("plan", "monthly");
+  fields.set("t", "synthetic");
+  fields.set("priceId", "egghead-pro-monthly");
+  await expect(continueNativeSignupCheckout(fields)).rejects.toThrow(
+    "redirect:" + individualPricing("monthly"),
+  );
+  expect(mocks.user).toHaveBeenCalledOnce();
+  expect(mocks.headers).not.toHaveBeenCalled();
+  expect(mocks.start).not.toHaveBeenCalled();
+});
+
+it.each([lesson, "/courses/react", "/courses/react/intro", "/playlists/intro"])(
+  "accepts supported content path %s without treating it as a membership callback",
+  (path) => {
+    expect(contentReturnPath(path)).toBe(path);
+    expect(safeCallbackPath(path)).toBe(path);
+    expect(signInLinkNext(path)).toBe(path);
+    expect(membershipLogin(path)).toBeNull();
+  },
+);
+
+it("keeps the lesson through plan choice, login, an expired session, checkout and cancellation", async () => {
+  const query = { checkout: "individual", plan: "monthly", returnTo: lesson };
+  const callback = "/pricing?checkout=individual&plan=monthly&returnTo=%2Flessons%2Fintro~123";
+  const signIn = "/login?callbackUrl=" + encodeURIComponent(callback);
+  expect(await page(query)).toContain('href="' + signIn + '"');
+  expect(safeCallbackPath(callback)).toBe(callback);
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+  expect(await page(query)).toContain('href="' + signIn + '"');
+  const fields = form("monthly", 25);
+  fields.set("returnTo", lesson);
+  const resume = individualPricing("monthly", "resume", lesson);
+  await expect(startSubscriptionCheckout(fields)).rejects.toThrow(
+    "redirect:/login?callbackUrl=" + encodeURIComponent(resume),
+  );
+  expect(signInLinkNext(resume)).toBe(resume);
+  expect(membershipLogin(resume)).toEqual({ signup: null });
+  mocks.user.mockResolvedValue({
+    id: "buyer",
+    email: "buyer@example.invalid",
+    access: { granted: false },
+  });
+  expect(await login(callback)).toContain('href="' + callback.replaceAll("&", "&amp;") + '"');
+  const html = await page({ ...query, cancelled: "1" });
+  expect(html).toContain('name="returnTo" value="' + lesson + '"');
+  expect(html).toContain('name="priceId" value="egghead-pro-monthly"');
+  mocks.start.mockResolvedValue({ status: "refused", reason: "checkout-pending" });
+  await expect(startSubscriptionCheckout(fields)).rejects.toThrow(
+    "redirect:" + callback + "&error=checkout-pending",
+  );
+  expect(mocks.start).toHaveBeenCalledWith(expect.objectContaining({ returnTo: lesson }));
+  mocks.coverage.mockResolvedValue(true);
+  expect(await page(query)).toContain('href="' + lesson + '"');
+});
+
+it("does not reuse a Stripe attempt with different return URLs", () => {
+  const request = {
+    country: "US",
+    quantity: 1,
+    productId: product.id,
+    priceId: product.price.id,
+    now: 10,
+    token: "one",
+    returnTo: lesson,
+  };
+  const first = decideCheckoutReservation({ ...request, current: null });
+  if (first.kind !== "replace") throw new Error("Expected reservation");
+  const pending = readCheckoutReservation(first.reservation);
+  expect(pending?.returnTo).toBe(lesson);
+  const current = { ...first.reservation, sessionId: "previous" };
+  expect(decideCheckoutReservation({ ...request, current }).kind).toBe("reuse");
+  const changed = { ...request, returnTo: "/lessons/next", token: "two" };
+  expect(decideCheckoutReservation({ ...changed, current: pending }).kind).toBe("pending");
+  expect(decideCheckoutReservation({ ...changed, current })).toEqual({
+    kind: "expire",
+    sessionId: "previous",
+  });
+});
+
+async function markup(element: React.ReactElement) {
+  const stream = await renderToReadableStream(element);
+  await stream.allReady;
+  return new Response(stream).text();
+}
+
+it.each([
+  "/pricing",
+  "/synthetic-course/pro-lesson",
+  "/q/react?sort=recent&page=2#results",
+  "/profile/progress",
+  "/team/invite/example.signature",
+])(
+  "preserves an existing login callback for %s without making it a checkout return",
+  async (path) => {
+    const link = new URL("/login?callbackUrl=" + encodeURIComponent(path), "https://egghead.io");
+    const callback = link.searchParams.get("callbackUrl");
+    expect(safeCallbackPath(callback)).toBe(path);
+    expect(signInLinkNext(callback)).toBe(path);
+    expect(contentReturnPath(callback)).toBeNull();
+    mocks.user.mockResolvedValue({ id: "buyer", access: { granted: false } });
+    expect(await login(path)).toContain('href="' + path.replaceAll("&", "&amp;") + '"');
+  },
+);
+
+it.each(unsafeCallbacks)("rejects unsafe callbacks at both sign-in entries %#", async (value) => {
+  expect(safeCallbackPath(value)).toBe("/");
+  expect(signInLinkNext(value)).toBe("/");
+  const link = await markup(
+    <SignInLinkPage searchParams={Promise.resolve({ t: "a".repeat(43), next: value })} />,
+  );
+  expect(link).toContain('name="next" value="/"');
+  mocks.user.mockResolvedValue({ id: "buyer", access: { granted: false } });
+  expect(await login(value)).not.toContain("<a ");
+});
+
+it.each(invalidReturns)(
+  "discards invalid checkout return %# at every sign-in and pricing entry",
+  async (value) => {
+    expect(contentReturnPath(value)).toBeNull();
+    const nested = individualPricing("annual") + "&returnTo=" + encodeURIComponent(value);
+    expect(safeCallbackPath(nested)).toBe("/");
+    expect(signInLinkNext(nested)).toBe("/");
+    const query = { callbackUrl: value, next: value, returnTo: value };
+    vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+    const guest = await markup(
+      <SignupCheckoutPage searchParams={Promise.resolve({ t: "synthetic", ...query })} />,
+    );
+    expect(guest).toContain("Continue to payment");
+    expect(guest).not.toMatch(/name="(callbackUrl|next|returnTo)"/);
+    mocks.user.mockResolvedValue({
+      id: "buyer",
+      email: "buyer@example.invalid",
+      access: { granted: false },
+    });
+    expect(await login(nested)).not.toContain("<a ");
+    expect(await page({ checkout: "individual", ...query })).not.toContain('name="returnTo"');
+    const fields = form("annual", 150);
+    fields.set("returnTo", value);
+    mocks.start.mockResolvedValue({ status: "refused", reason: "checkout-pending" });
+    await expect(startSubscriptionCheckout(fields)).rejects.toThrow(
+      "redirect:" + individualPricing("annual") + "&error=checkout-pending",
+    );
+    expect(mocks.start.mock.calls[0]?.[0]).not.toHaveProperty("returnTo");
+  },
+);
+
+it("keeps team welcome and profile destinations separate from lesson returns and rejects duplicate choices", async () => {
+  expect(signInLinkNext("/team")).toBe("/team");
+  expect(contentReturnPath("/team")).toBeNull();
+  for (const path of ["/profile", "/profile/progress", "/team", "/team/invite/example.signature"])
+    expect(safeCallbackPath(path)).toBe(path);
+  mocks.user.mockResolvedValue({ id: "buyer", access: { granted: true } });
+  expect(await login([lesson, lesson])).not.toContain(lesson);
+  expect(await page({ checkout: "individual", returnTo: [lesson, lesson] })).not.toContain(
+    'name="returnTo"',
+  );
+});
 
 for (const { row, country, query, first, subtotal } of discountedOffers) {
   it(`shows today's price and renewal terms for ${row.interval} ${row.coupon}`, async () => {

@@ -63,6 +63,7 @@ async function reserveSubscriptionCheckout(
   quantity: number,
   country: string,
   payments: StripePaymentAdapter,
+  returnTo?: string,
   discount?: DiscountTerms,
 ) {
   const db = getMembershipDatabase();
@@ -84,6 +85,7 @@ async function reserveSubscriptionCheckout(
       const current = readCheckoutReservation(fields[CHECKOUT_RESERVATION_FIELD]);
       const decision = decideCheckoutReservation({
         current,
+        returnTo,
         discount,
         country,
         now: Math.floor(Date.now() / 1000),
@@ -362,6 +364,7 @@ export async function createMembershipCheckout(input: {
   priceId: string;
   quantity: number;
   offer?: unknown;
+  returnTo?: string;
   quotedCents?: unknown;
   discount?: unknown;
   requestOrigin: string | null;
@@ -440,6 +443,9 @@ export async function createMembershipCheckout(input: {
     quantity,
     country,
     payments,
+    // Old Builder rejects unknown fields. After Builder deploys, pass input.returnTo
+    // here for both modes so the reservation and Stripe URLs change together.
+    configuration.live ? undefined : input.returnTo,
     terms,
   );
   if (checkoutDecision.kind === "pending") {
@@ -468,6 +474,7 @@ export async function createMembershipCheckout(input: {
       priceId,
       country: checkoutReservation.country,
       token: checkoutReservation.token,
+      returnTo: checkoutReservation.returnTo,
       stripePriceId: stripePrice.id,
       customerId,
       quantity,
@@ -477,6 +484,7 @@ export async function createMembershipCheckout(input: {
     const session = configuration.live
       ? await builderCheckout({
           action: "checkout",
+          ...(checkoutReservation.returnTo ? { returnTo: checkoutReservation.returnTo } : {}),
           ...(terms ? { discount: { selection: terms.selection, key: discountKey(terms) } } : {}),
           userId: user.id,
           organizationId: organization.id,

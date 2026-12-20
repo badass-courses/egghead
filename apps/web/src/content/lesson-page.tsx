@@ -140,11 +140,10 @@ const resolveLessonAccess = cache(async (lesson: LessonForPage) => {
     return {
       accessGranted,
       accessReason: currentUser.contentAccess?.reason ?? "denied",
-      // Login has no membership action for an already signed-in lesson callback.
+      // On the apex, signed-out viewers sign in first on the canonical lesson.
       offerMembership:
         !accessGranted &&
-        Boolean(currentUser.user) &&
-        isMembershipApex() &&
+        (!isMembershipApex() || Boolean(currentUser.user)) &&
         subscriptionCheckoutReady(),
       accessRequired,
       anonymousLimitReached: false,
@@ -216,8 +215,11 @@ export async function LessonPlayerExperience({ lesson }: { lesson: LessonForPage
                   : "This lesson is available with an active egghead membership."}
               </p>
               {offerMembership ? (
-                <Link data-access-cta="subscribe" href={individualPricing()}>
-                  View membership options
+                <Link
+                  data-access-cta="pro-upgrade"
+                  href={individualPricing(null, "start", lesson.legacyPath)}
+                >
+                  Get Pro
                 </Link>
               ) : (
                 <Link

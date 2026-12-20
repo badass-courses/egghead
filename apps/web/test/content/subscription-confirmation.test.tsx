@@ -1,9 +1,12 @@
+import { invalidReturns } from "./invalid-returns";
+import { safeCallbackPath } from "../../src/server/auth-callback-path";
 import * as React from "react";
 import { renderToReadableStream } from "react-dom/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { checkoutSupportReference } from "../../src/subscriptions/alerts";
 
 const reads = vi.hoisted(() => ({
+  user: vi.fn(),
   ready: vi.fn(),
   current: vi.fn(),
   access: vi.fn(),
@@ -11,7 +14,7 @@ const reads = vi.hoisted(() => ({
 }));
 vi.mock("next/server", () => ({ connection: async () => undefined }));
 vi.mock("../../src/coursebuilder/current-user", () => ({
-  getCurrentUser: async () => ({ id: "buyer" }),
+  getCurrentUser: reads.user,
 }));
 vi.mock("../../src/subscriptions/configuration", () => ({
   subscriptionCheckoutReady: reads.ready,
@@ -38,6 +41,7 @@ import SubscriptionThanksPage from "../../src/app/thanks/subscription/page";
 
 const sessionId = "cs_test_synthetic";
 const paidSession = {
+  id: sessionId,
   client_reference_id: "buyer",
   subscription: "sub_new",
   metadata: { userId: "buyer", productId: "membership" },
@@ -49,6 +53,7 @@ const paidSession = {
 beforeEach(() => {
   vi.stubGlobal("React", React);
   vi.stubEnv("EGGHEAD_FREE_MODE", undefined);
+  reads.user.mockResolvedValue({ id: "buyer" });
   reads.current.mockResolvedValue({ id: "current" });
   reads.access.mockResolvedValue(false);
   reads.retrieve.mockResolvedValue(paidSession);
@@ -59,9 +64,9 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function confirmation() {
+async function confirmation(query: Record<string, string | string[]> = {}) {
   const stream = await renderToReadableStream(
-    <SubscriptionThanksPage searchParams={Promise.resolve({ session_id: sessionId })} />,
+    <SubscriptionThanksPage searchParams={Promise.resolve({ session_id: sessionId, ...query })} />,
   );
   await stream.allReady;
   return new Response(stream).text();
@@ -140,3 +145,148 @@ it.each([
     expect(html).toContain(`href="${href}"`);
   },
 );
+
+const lesson = "/lessons/intro~123";
+it("does not confirm a pending purchase with the buyer's older active seat", async () => {
+  const older = { id: "older", stripeSubscriptionId: "sub_older", status: "active" };
+  reads.current.mockResolvedValue(older);
+  reads.access.mockImplementation(
+    async (userId: string, localId: string, purchasedId: string) =>
+      userId === "buyer" && localId === older.id && purchasedId === older.stripeSubscriptionId,
+  );
+  const html = await confirmation({ returnTo: lesson });
+  expect(reads.access).toHaveBeenCalledExactlyOnceWith("buyer", older.id, paidSession.subscription);
+  expect(html).toContain("Checking access");
+  expect(html).toContain("You don’t need to pay again.");
+  expect(html).not.toMatch(/Welcome to egghead|Back to lesson|Browse courses/);
+  expect(html).not.toContain('href="' + lesson + '"');
+});
+
+it("keeps invoice refresh on the same return and offers the lesson only after the purchased seat is active", async () => {
+  const query = { returnTo: lesson };
+  const waiting = await confirmation(query);
+  expect(waiting).toContain("Checking access");
+  expect(waiting).not.toContain('href="' + lesson + '"');
+  expect(waiting).toContain(
+    'href="/thanks/subscription?session_id=' + sessionId + '&amp;returnTo=%2Flessons%2Fintro~123"',
+  );
+  reads.access.mockResolvedValue(true);
+  const active = await confirmation(query);
+  expect(active).toContain('href="' + lesson + '"');
+  expect(active).toContain("Back to lesson");
+  expect(active).not.toContain("Browse courses");
+});
+
+it("keeps the lesson on an expired apex checkout while sales are open", async () => {
+  vi.stubEnv("EGGHEAD_RUNTIME", "production");
+  vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead.io");
+  reads.ready.mockReturnValue(true);
+  reads.retrieve.mockResolvedValue({ ...paidSession, status: "expired", payment_status: "unpaid" });
+  expect(await confirmation({ returnTo: lesson })).toContain(
+    'href="/pricing?checkout=individual&amp;returnTo=%2Flessons%2Fintro~123"',
+  );
+});
+
+it.each(invalidReturns)(
+  "falls back to courses for invalid return %# even with an active seat",
+  async (value) => {
+    reads.access.mockResolvedValue(true);
+    const html = await confirmation({ returnTo: value, next: value, callbackUrl: value });
+    expect(html).toContain('href="/courses"');
+    expect(html).not.toContain("returnTo=");
+    expect(html).not.toContain("Back to lesson");
+  },
+);
+
+it.each([true, false])(
+  "a retry carries the lesson only when pilot checkout is ready (%s)",
+  async (ready) => {
+    vi.stubEnv("EGGHEAD_RUNTIME", "production");
+    vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead-web.vercel.app");
+    reads.ready.mockReturnValue(ready);
+    reads.retrieve.mockResolvedValue({
+      ...paidSession,
+      status: "expired",
+      payment_status: "unpaid",
+    });
+    const html = await confirmation({ returnTo: lesson });
+    expect(html).toContain(
+      ready
+        ? 'href="/pricing?checkout=individual&amp;returnTo=%2Flessons%2Fintro~123"'
+        : 'href="/pricing"',
+    );
+  },
+);
+
+it.each([
+  { id: "cs_test_other" },
+  { metadata: { ...paidSession.metadata, userId: "other" } },
+  { livemode: true },
+])("does not expose a receipt or a lesson for mismatched session evidence %#", async (patch) => {
+  reads.retrieve.mockResolvedValue({
+    ...paidSession,
+    invoice: { number: "private-invoice" },
+    ...patch,
+  });
+  reads.access.mockResolvedValue(true);
+  const html = await confirmation({ returnTo: lesson });
+  expect(html).toContain("We couldn’t confirm your checkout.");
+  expect(html).not.toContain("private-invoice");
+  expect(html).not.toContain("Support reference");
+  expect(html).not.toContain(lesson);
+  expect(reads.access).not.toHaveBeenCalled();
+});
+
+it("rejects duplicate session identifiers without falling back to another subscription", async () => {
+  const html = await confirmation({ session_id: [sessionId, sessionId], returnTo: lesson });
+  expect(html).not.toContain("Welcome to egghead.");
+  expect(html).not.toContain(lesson);
+  expect(reads.retrieve).not.toHaveBeenCalled();
+});
+
+it.each([false, true])(
+  "isolates the buyer's receipt from another signed-in account (team %s)",
+  async (team) => {
+    reads.user.mockResolvedValue({ id: "other" });
+    reads.access.mockResolvedValue(true);
+    reads.retrieve.mockResolvedValue({
+      ...paidSession,
+      metadata: { ...paidSession.metadata, ...(team ? { egghead_team: "team-volume-v1" } : {}) },
+      invoice: { number: "private-invoice" },
+    });
+    const html = await confirmation({ returnTo: lesson });
+    expect(html).toContain("We couldn’t confirm your checkout.");
+    expect(html).not.toMatch(
+      /private-invoice|Your team is ready|Welcome to egghead|Support reference|Back to lesson/,
+    );
+    expect(html).not.toContain(checkoutSupportReference(sessionId));
+    expect(reads.access).not.toHaveBeenCalled();
+  },
+);
+
+it("requires login before looking up an individual or team checkout and preserves only the validated callback", async () => {
+  reads.user.mockResolvedValue(null);
+  const errors: unknown[] = [];
+  const stream = await renderToReadableStream(
+    <SubscriptionThanksPage
+      searchParams={Promise.resolve({ session_id: sessionId, returnTo: lesson })}
+    />,
+    {
+      onError(error) {
+        errors.push(error);
+      },
+    },
+  );
+  await stream.allReady;
+  const callback =
+    "/thanks/subscription?session_id=" + sessionId + "&returnTo=%2Flessons%2Fintro~123";
+  expect(safeCallbackPath(callback)).toBe(callback);
+  expect(errors).toEqual([
+    expect.objectContaining({
+      digest: expect.stringContaining("/login?callbackUrl=" + encodeURIComponent(callback)),
+    }),
+  ]);
+  expect(reads.current).not.toHaveBeenCalled();
+  expect(reads.retrieve).not.toHaveBeenCalled();
+  expect(reads.access).not.toHaveBeenCalled();
+});

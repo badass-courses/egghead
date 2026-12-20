@@ -1,3 +1,4 @@
+import { contentReturnPath } from "@egghead/core/content-return";
 import { discountKey, readDiscount, type DiscountTerms } from "@egghead/discounts/catalog";
 import { PRO_PRODUCT } from "@egghead/core/membership-offer";
 import { z } from "zod";
@@ -16,6 +17,7 @@ const reservationSchema = z.object({
   pendingUntil: z.number().int(),
   productId: z.string(),
   priceId: z.string().optional(),
+  returnTo: z.string().optional(),
   quantity: subscriptionCheckoutQuantitySchema.default(1),
   sessionExpiresAt: z.number().int().optional(),
   sessionId: z.string().optional(),
@@ -45,6 +47,7 @@ export function decideCheckoutReservation(input: {
   priceId: string;
   quantity: number;
   token: string;
+  returnTo?: string | undefined;
   confirmedExpiredSessionId?: string;
   discount?: DiscountTerms | undefined;
 }): ReservationDecision {
@@ -61,6 +64,8 @@ export function decideCheckoutReservation(input: {
   )
     throw new Error("Invalid or expired membership offer");
   const priceId = discount ? input.priceId + ":" + discountKey(discount) : input.priceId;
+  // A different return changes Stripe parameters, so it needs a new attempt.
+  const returnTo = contentReturnPath(input.returnTo) ?? undefined;
   const expiresAt = current?.sessionExpiresAt ?? current?.pendingUntil ?? 0;
   const isActive =
     expiresAt > now &&
@@ -71,6 +76,7 @@ export function decideCheckoutReservation(input: {
       current.version === 2 &&
       current.productId === productId &&
       current.priceId === priceId &&
+      current.returnTo === returnTo &&
       current.quantity === quantity
     ) {
       return { kind: "reuse", reservation: current };
@@ -84,6 +90,7 @@ export function decideCheckoutReservation(input: {
     kind: "replace",
     reservation: {
       country: input.country,
+      ...(returnTo ? { returnTo } : {}),
       pendingUntil: now + PENDING_TTL_SECONDS,
       productId,
       priceId,

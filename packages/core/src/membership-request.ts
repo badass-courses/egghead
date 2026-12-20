@@ -50,6 +50,7 @@ export type MembershipRequest =
   | { action: "customer"; userId: string; email: string }
   | {
       action: "checkout";
+      returnTo?: string | undefined;
       userId: string;
       customerId: string;
       organizationId: string;
