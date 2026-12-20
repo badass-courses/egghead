@@ -590,7 +590,7 @@ void test("strict guest checks hold before anyone is created", async () => {
 });
 
 /** The checkout.session.completed event Stripe sends for this guest. */
-const checkoutEvent = (buyer: Guest) => ({
+const checkoutEvent = (buyer: Guest, payment?: Wiring["payment"]) => ({
   id: `evt_${buyer.sessionId}`,
   object: "event",
   created: 700,
@@ -600,7 +600,7 @@ const checkoutEvent = (buyer: Guest) => ({
       id: buyer.sessionId,
       object: "checkout.session",
       amount_subtotal: proSeatCents("monthly", 1),
-      amount_total: proSeatCents("monthly", 1),
+      amount_total: payment?.amount_total ?? proSeatCents("monthly", 1),
       created: 690,
       currency: "usd",
       custom_fields: [],
@@ -609,11 +609,15 @@ const checkoutEvent = (buyer: Guest) => ({
       livemode: false,
       metadata: { egghead_owner: "cb", site: "egghead.io" },
       payment_method_collection: "always",
-      payment_status: "paid",
+      payment_status: payment?.payment_status ?? "paid",
       phone_number_collection: { enabled: false },
       status: "complete",
       success_url: "",
-      total_details: { amount_discount: 0, amount_shipping: 0, amount_tax: 0 },
+      total_details: {
+        amount_discount: payment?.total_details.amount_discount ?? 0,
+        amount_shipping: 0,
+        amount_tax: 0,
+      },
       mode: "subscription",
       payment_intent: null,
       subscription: buyer.subscriptionId,
@@ -676,9 +680,14 @@ type Wiring = {
   readonly deps?: ReturnType<typeof deps>;
   /** The production access alarm and its receipt, instead of a recorder. */
   readonly realAlarm?: boolean;
+  readonly payment?: {
+    amount_total: number;
+    payment_status: string;
+    total_details: { amount_discount: number };
+  };
 };
 async function deliver(buyer: Guest, session: unknown = expanded(buyer), wiring?: Wiring) {
-  const event = checkoutEvent(buyer);
+  const event = checkoutEvent(buyer, wiring?.payment);
   const held: string[] = [];
   const outcome = await handleCheckoutSessionCompleted(
     event,
@@ -1866,3 +1875,243 @@ void test("a second organization with an imported owner role blocks activation e
   await rejectsWith(order.fulfill(), "checkout-billing-overlap");
   assert.equal((await state(order))?.["state"], "paid_pending");
 });
+
+// Run the real catalog, token, pin, session readback and reconciliation against
+// MySQL. The Stripe adapter below has only local synthetic responses.
+const { displayDiscount } = await import("../apps/web/src/subscriptions/discount-pricing");
+const { currentSignupDiscount, startSignupQuote } =
+  await import("../apps/web/src/signup/signup-discount");
+const { openSignupCheckout } =
+  await import("../apps/web/src/signup/native-signup-checkout-runtime");
+const { getMembershipServices } = await import("../apps/web/src/subscriptions/catalog");
+
+const emptyCustomers = async () => ({ data: [], has_more: false });
+for (const [selection, duration, credit] of [
+  ["coupon:ONCE", { kind: "once" }, 0],
+  ["coupon:REPEAT", { kind: "repeating", months: 3 }, 100],
+  ["coupon:ALWAYS", { kind: "forever" }, 0],
+  ["sale", { kind: "once" }, 0],
+  ["ppp", { kind: "forever" }, 1500],
+] as const) {
+  void test(`guest ${selection}: quote, verify, pay and replay with sales closed`, async () => {
+    const ppp = selection === "ppp";
+    const country = ppp ? "SK" : "US";
+    const amount = { percentOff: ppp ? 45 : 20 };
+    const row = {
+      selection,
+      duration,
+      amount,
+      interval: "monthly",
+      expiresAt: null,
+      coupon: "synthetic",
+    };
+    const env = {
+      EGGHEAD_LOCAL_MEMBERSHIP: "true",
+      EGGHEAD_SUBSCRIPTION_PRODUCT_ID: PRO_PRODUCT,
+      EGGHEAD_NATIVE_SIGNUP_ENABLED: "1",
+      EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: "1",
+      EGGHEAD_PRO_DISCOUNTS: JSON.stringify([row]),
+    };
+    const saved = new Map(Object.keys(env).map((name) => [name, process.env[name]]));
+    Object.assign(process.env, env);
+    try {
+      const query = ppp ? { ppp: "1" } : selection === "sale" ? {} : { coupon: selection.slice(7) };
+      const display = displayDiscount(query, "monthly", country);
+      assert.ok(display && display !== "unavailable");
+      const form = new FormData();
+      form.set("plan", "monthly");
+      form.set("discountSelection", selection);
+      form.set("discountKey", display.key);
+      form.set("quotedCents", String(display.total));
+      const headers = new Headers({ "x-vercel-ip-country": country });
+      const quote = startSignupQuote(form, "monthly", headers);
+      assert.ok(quote && quote !== "changed");
+      const n = ++sequence;
+      const email = `${RUN}-discount-${n}@example.invalid`;
+      const identityHmac = await signupIdentityHmac(email);
+      const now = new Date();
+      const issue = () =>
+        store.issueSignupCheckoutLink(writer, { identityHmac, emailNormalized: email, now, quote });
+      const link = await issue();
+      assert.equal(link.kind, "issued");
+      assert.deepEqual(await store.reviewSignupQuote(writer, link.linkToken, now), quote);
+      const claimed = await store.claimSignupCheckoutLink(writer, {
+        linkToken: link.linkToken,
+        now,
+      });
+      assert.ok(claimed);
+      assert.deepEqual(claimed.quote, quote);
+      assert.equal(
+        await store.claimSignupCheckoutLink(writer, { linkToken: link.linkToken, now }),
+        null,
+      );
+      const buyer = {
+        email,
+        identityHmac,
+        intentId: claimed.intentId,
+        sessionId: `cs_test_${RUN}_${n}`,
+        customerId: `cus_${RUN}_${n}`,
+        subscriptionId: `sub_${RUN}_${n}`,
+      };
+      const terms = currentSignupDiscount(quote, "monthly", country);
+      assert.ok(terms);
+      const { total, subtotal } = terms;
+      const coupon = {
+        id: row.coupon,
+        livemode: false,
+        valid: true,
+        redeem_by: null,
+        amount_off: null,
+        currency: null,
+        percent_off: amount.percentOff,
+        duration: duration.kind,
+        duration_in_months: "months" in duration ? duration.months : null,
+      };
+      const metadata = {
+        ...expanded(buyer).metadata,
+        country,
+        egghead_discount: JSON.stringify(terms),
+      };
+      const session = {
+        ...expanded(buyer),
+        metadata,
+        created: Math.floor(now.getTime() / 1000),
+        amount_total: total,
+        total_details: { amount_discount: subtotal - total, amount_tax: 0 },
+        payment_status: credit >= total ? "no_payment_required" : "paid",
+        subscription: {
+          ...expanded(buyer).subscription,
+          metadata,
+          discounts: duration.kind === "once" ? [] : ["discount"],
+        },
+        invoice: {
+          livemode: false,
+          status: "paid",
+          billing_reason: "subscription_create",
+          currency: "usd",
+          customer: buyer.customerId,
+          subscription: buyer.subscriptionId,
+          subtotal,
+          total,
+          amount_remaining: 0,
+          amount_paid: Math.max(0, total - credit),
+          starting_balance: -credit,
+          ending_balance: Math.min(0, total - credit),
+          discounts: [
+            {
+              id: "discount",
+              coupon,
+              promotion_code: null,
+              subscription: buyer.subscriptionId,
+              end: "months" in duration ? 4102444800 : null,
+            },
+          ],
+          total_discount_amounts: [{ amount: subtotal - total, discount: "discount" }],
+        },
+      };
+      const services = getMembershipServices();
+      assert.ok(services && !services.configuration.live);
+      const stripe = services.payments.stripe;
+      Object.assign(stripe.customers, {
+        list: emptyCustomers,
+        search: emptyCustomers,
+        create: async () => session.customer,
+      });
+      Object.assign(stripe.prices, { retrieve: async () => proFixturePrice("monthly") });
+      Object.assign(stripe.products, { retrieve: async () => proFixtureProduct });
+      Object.assign(stripe.coupons, { retrieve: async () => coupon });
+      const open = {
+        ...session,
+        status: "open",
+        url: "https://checkout.stripe.com/synthetic",
+        expires_at: session.created + 3600,
+      };
+      let creates = 0;
+      Object.assign(stripe.checkout.sessions, {
+        create: async (body: ReturnType<typeof hostedSignupCheckout>) => {
+          creates++;
+          assert.deepEqual(body.discounts, [{ coupon: row.coupon }]);
+          assert.deepEqual(body.payment_method_types, ["card"]);
+          assert.deepEqual(body.metadata, metadata);
+          assert.deepEqual(body.subscription_data.metadata, metadata);
+          return open;
+        },
+        retrieve: async () => open,
+      });
+      const choice = {
+        plan: "monthly",
+        country,
+        discountCountry: country,
+        priceId: "egghead-pro-monthly",
+        origin: "http://localhost:3008",
+        quotedCents: String(total),
+      } as const;
+      process.env["EGGHEAD_PRO_DISCOUNTS"] = JSON.stringify([{ ...row, expiresAt: 1 }]);
+      assert.deepEqual(await openSignupCheckout(claimed, choice, services), {
+        kind: "refused",
+        reason: "offer-changed",
+      });
+      assert.equal(creates, 0);
+      process.env["EGGHEAD_PRO_DISCOUNTS"] = env.EGGHEAD_PRO_DISCOUNTS;
+      assert.equal((await openSignupCheckout(claimed, choice, services)).kind, "opened");
+      const again = await issue();
+      assert.equal(again.kind, "issued");
+      const second = await store.claimSignupCheckoutLink(writer, {
+        linkToken: again.linkToken,
+        now,
+      });
+      assert.ok(second);
+      assert.equal((await openSignupCheckout(second, choice, services)).kind, "opened");
+      assert.equal(creates, 1);
+      process.env["EGGHEAD_NATIVE_SIGNUP_ENABLED"] = "0";
+      process.env["EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED"] = "0";
+      process.env["EGGHEAD_PRO_DISCOUNTS"] = "[]";
+      const debit = await alertsDuring(() =>
+        rejectsWith(
+          fulfil(buyer, deps(), {
+            ...session,
+            invoice: { ...session.invoice, starting_balance: 1 },
+          }),
+          "checkout-buyer-unverified",
+        ),
+      );
+      assert.deepEqual(alertCodes(debit.lines), ["signup-debit-balance"]);
+      assert.ok(!debit.lines.join("").includes(buyer.sessionId));
+      await rejectsWith(
+        fulfil(buyer, deps(), { ...session, invoice: { ...session.invoice, amount_paid: 1 } }),
+        "checkout-offer-mismatch",
+      );
+      await rejectsWith(
+        fulfil(buyer, deps(), {
+          ...session,
+          subscription: { ...session.subscription, discounts: ["other"] },
+        }),
+        "checkout-offer-mismatch",
+      );
+      assert.equal((await usersFor(email)).length, 0);
+      const first = await deliver(buyer, session, { payment: session });
+      assert.deepEqual(first.held, []);
+      assert.ok("subscriptionId" in first.outcome && first.outcome.subscriptionId);
+      const replay = await deliver(buyer, session, { payment: session });
+      assert.deepEqual(replay.outcome, {
+        status: "unchanged",
+        subscriptionId: first.outcome.subscriptionId,
+      });
+      const users = await usersFor(email);
+      assert.equal(users.length, 1);
+      assert.equal(
+        await hasCheckoutSeat(
+          String(users[0]?.["id"]),
+          first.outcome.subscriptionId,
+          buyer.subscriptionId,
+        ),
+        true,
+      );
+    } finally {
+      for (const [name, value] of saved) {
+        if (value === undefined) Reflect.deleteProperty(process.env, name);
+        else process.env[name] = value;
+      }
+    }
+  });
+}

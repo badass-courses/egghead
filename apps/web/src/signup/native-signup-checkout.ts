@@ -8,6 +8,7 @@ import type { SignupRoute } from "./signup-route";
 export type SignupCheckoutSelection = {
   readonly priceId: string;
   readonly quotedCents: unknown;
+  readonly discountCountry?: string;
   readonly plan: ProInterval | null;
   readonly origin: string;
   readonly country: string;
@@ -20,6 +21,7 @@ export type OpenedSignupSession = {
 };
 
 export type SignupCheckoutRefusal =
+  | "offer-changed"
   | "checkout-closed"
   | "invalid-product"
   | "billing-elsewhere"
@@ -102,6 +104,7 @@ export type SignupStripeSession = {
   readonly metadataIntentId: string | null;
   /** The CB price the session sells, from its metadata. */
   readonly metadataPriceId: string | null;
+  readonly discountKey?: string | null;
   /** The Stripe Price the session was created with, from its metadata (Sol r3 pay p3). */
   readonly metadataStripePriceId: string | null;
   /** Unix seconds. */
@@ -214,6 +217,7 @@ export async function openSignupSession(
     }
     if (session.status !== "open" || !session.url) return { kind: "replace" };
     if (
+      session.discountKey !== order.discountKey ||
       session.metadataPriceId !== order.priceId ||
       session.metadataStripePriceId !== order.stripePriceId
     ) {
@@ -269,6 +273,8 @@ export async function openSignupSession(
     return result.kind === "replace" ? replace(claimed, MAX_NEW_ATTEMPTS) : result;
   }
   if (!step.order) return replace(claimed, MAX_NEW_ATTEMPTS, "unpinned");
+  // Never replay a different offer under a lost create's idempotency key.
+  if (step.order.discountKey !== order.discountKey) return refused("checkout-pending");
   // A replay can create the attempt's first session: billing first.
   if (await ports.billingElsewhere(claimed.emailNormalized)) return refused("billing-elsewhere");
   return settle(claimed, step.order, MAX_NEW_ATTEMPTS);

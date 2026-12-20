@@ -1,3 +1,4 @@
+import type { SignupQuote } from "./signup-discount";
 import { teamPricing, type TeamSelection } from "../subscriptions/team-pricing";
 import type { ProInterval } from "../subscriptions/public-offer";
 import { classicPricing, individualPricing } from "../subscriptions/individual-pricing";
@@ -13,6 +14,7 @@ export type SignupStartPlanDeps = {
   readonly identityHmac: (emailNormalized: string) => Promise<string>;
   readonly issueCheckoutLink: (input: {
     readonly identityHmac: string;
+    readonly quote?: SignupQuote;
     readonly emailNormalized: string;
     readonly now: Date;
   }) => Promise<IssueCheckoutLink>;
@@ -74,6 +76,7 @@ export async function planSignupStartEmail(
     readonly emailNormalized: string;
     readonly plan: ProInterval | null;
     readonly team?: TeamSelection;
+    readonly quote?: SignupQuote;
     readonly origin: string;
   },
   deps: SignupStartPlanDeps,
@@ -93,6 +96,7 @@ export async function planSignupStartEmail(
   if (!(await deps.intentStoreReady())) return rails;
   const issued = await deps.issueCheckoutLink({
     identityHmac: await deps.identityHmac(input.emailNormalized),
+    ...(input.quote ? { quote: input.quote } : {}),
     emailNormalized: input.emailNormalized,
     now,
   });

@@ -449,3 +449,35 @@ it.each([undefined, "0", "true"])(
     );
   },
 );
+
+it("offers the guest discount only with both switches and shows the price again on a change", async () => {
+  apex();
+  const query = { checkout: "individual", plan: "monthly", coupon: "SAVE" };
+  vi.stubEnv(
+    "EGGHEAD_PRO_DISCOUNTS",
+    JSON.stringify([
+      {
+        selection: "coupon:SAVE",
+        interval: "monthly",
+        coupon: "synthetic-private-id",
+        amount: { amountOffCents: 999 },
+        duration: { kind: "once" },
+        expiresAt: null,
+      },
+    ]),
+  );
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+  expect(await page(query)).not.toContain("$15.01");
+  vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
+  const html = await page(query);
+  expect(html).toContain("$15.01");
+  expect(html).toContain("Then $25.00 every month");
+  expect(html).toContain('id="native-signup-email"');
+  expect(html).not.toContain("synthetic-private-id");
+  expect(await page({ ...query, coupon: "UNKNOWN" })).not.toContain("native-signup-email");
+  const changed = await page({ checkout: "individual", plan: "monthly", error: "offer-changed" });
+  expect(changed).toContain("Review the current price");
+  expect(changed).toContain('id="native-signup-email"');
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
+  expect(await page(query)).not.toContain("$15.01");
+});

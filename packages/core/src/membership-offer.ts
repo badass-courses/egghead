@@ -184,6 +184,7 @@ export function isSignupGuestCustomer(metadata: Record<string, string>, signupIn
  * organization. The email is fixed by the customer the server created.
  */
 export function hostedSignupCheckout({
+  discount,
   signupIntentId,
   productId,
   priceId,
@@ -199,6 +200,7 @@ export function hostedSignupCheckout({
   stripePriceId: string;
   customerId: string;
   origin: string;
+  discount?: { coupon: string; snapshot: string };
 }) {
   const metadata = {
     site: "egghead.io",
@@ -213,8 +215,10 @@ export function hostedSignupCheckout({
     egghead_checkout_id: signupIntentId,
     signup: NATIVE_SIGNUP_MARK,
     signup_intent_id: signupIntentId,
+    ...(discount ? { egghead_discount: discount.snapshot } : {}),
   };
   return {
+    ...(discount ? { discounts: [{ coupon: discount.coupon }] } : {}),
     mode: "subscription" as const,
     payment_method_types: ["card"] satisfies ["card"],
     line_items: [{ price: stripePriceId, quantity: 1 }],

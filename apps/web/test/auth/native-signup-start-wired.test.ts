@@ -3,6 +3,7 @@
 // plan and email builder run; only Next's request plumbing, the database-backed
 // route readers and the mail transport are fakes.
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { displayDiscount } from "../../src/subscriptions/discount-pricing";
 import type { SignupStartPlanDeps } from "../../src/signup/native-signup-start";
 import type { SignupRoute } from "../../src/signup/signup-route";
 import { mapInOrder } from "../../src/subscriptions/grants/in-order";
@@ -14,6 +15,7 @@ const fixture = vi.hoisted(() => ({
   sent: [] as { to: string; subject: string; text: string }[],
   route: { kind: "cb_new" } as SignupRoute,
   ready: true,
+  issue: vi.fn(),
 }));
 
 vi.mock("next/server", async (importOriginal) => ({
@@ -64,7 +66,8 @@ vi.mock("../../src/signup/native-signup-runtime", async (importOriginal) => {
       fixture.events.push("hmac");
       return "a".repeat(64);
     },
-    issueCheckoutLink: async () => {
+    issueCheckoutLink: async (input) => {
+      fixture.issue(input);
       fixture.events.push("issue");
       return {
         kind: "issued",
@@ -112,6 +115,7 @@ beforeEach(() => {
   fixture.events.length = 0;
   fixture.sent.length = 0;
   fixture.ready = true;
+  fixture.issue.mockClear();
 });
 afterEach(() => vi.unstubAllEnvs());
 
@@ -154,4 +158,43 @@ it("the sales switch and the flag stop a start before any identity work", async 
   await drainAfter();
   expect(fixture.events).toEqual(["response", "response"]);
   expect(fixture.sent).toEqual([]);
+});
+
+it("stores only the validated guest quote and keeps offer details out of the email", async () => {
+  const row = {
+    selection: "coupon:SAVE",
+    interval: "annual",
+    coupon: "synthetic-provider-id",
+    duration: { kind: "once" },
+    amount: { percentOff: 20 },
+    expiresAt: null,
+  };
+  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([row]));
+  vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
+  const offer = displayDiscount({ coupon: "SAVE" }, "annual", "US");
+  if (!offer || offer === "unavailable") throw new Error("Missing offer");
+  const data = form();
+  data.set("discountSelection", offer.selection);
+  data.set("discountKey", offer.key);
+  data.set("quotedCents", String(offer.total));
+  fixture.route = { kind: "cb_new" };
+  expect(await submit(data)).toBe("redirect:/pricing/check-email");
+  await drainAfter();
+  expect(fixture.issue).toHaveBeenCalledWith(
+    expect.objectContaining({
+      quote: { selection: row.selection, key: offer.key, interval: "annual", total: 12000 },
+    }),
+  );
+  expect(fixture.sent[0]?.text).toContain("/signup/checkout?t=");
+  for (const secret of [EMAIL, offer.key, row.coupon, "SAVE", "12000"])
+    expect(fixture.sent[0]?.text).not.toContain(secret);
+  data.set("quotedCents", "1");
+  expect(await submit(data)).toContain("offer-changed");
+  data.set("quotedCents", "12000");
+  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([{ ...row, duration: { kind: "forever" } }]));
+  expect(await submit(data)).toContain("offer-changed");
+  vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", undefined);
+  expect(await submit(data)).toContain("offer-changed");
+  await drainAfter();
+  expect(fixture.issue).toHaveBeenCalledTimes(1);
 });

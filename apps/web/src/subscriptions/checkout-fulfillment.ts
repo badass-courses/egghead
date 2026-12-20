@@ -78,6 +78,25 @@ function holdBuyer(): never {
   throw new SubscriptionDataError("checkout-buyer-unverified", "Checkout needs buyer review");
 }
 
+export async function expandDiscountInvoice(expanded: unknown, live: boolean) {
+  // Only discounted sessions need an extra read. Always verify the original
+  // invoice, even when a later renewal has already replaced latest_invoice.
+  const parsed = z
+    .object({
+      metadata: z.object({ egghead_discount: z.string() }),
+      invoice: id,
+    })
+    .safeParse(expanded);
+  if (!parsed.success) return expanded;
+  const services = getMembershipServices();
+  if (!services || services.configuration.live !== live) holdBuyer();
+  const invoice = await services.payments.stripe.invoices.retrieve(parsed.data.invoice, {
+    expand: ["discounts"],
+  });
+  if (invoice.id !== parsed.data.invoice) holdBuyer();
+  return { ...z.looseObject({}).parse(expanded), invoice };
+}
+
 function collision(): never {
   throw new SubscriptionDataError("subscription-identity-collision", "Conflicting checkout rows");
 }
@@ -119,18 +138,7 @@ export async function fulfillMembershipCheckout(
   )
     holdBuyer();
 
-  let purchase = expanded;
-  // Fetch the checkout invoice, never the latest renewal. Full-price orders
-  // retain their existing read permissions and do not need this expansion.
-  if (session.metadata.egghead_discount !== undefined && typeof session.invoice === "string") {
-    const services = getMembershipServices();
-    if (!services || services.configuration.live !== signed.livemode) holdBuyer();
-    const invoice = await services.payments.stripe.invoices.retrieve(session.invoice, {
-      expand: ["discounts"],
-    });
-    if (invoice.id !== session.invoice) holdBuyer();
-    purchase = { ...z.looseObject({}).parse(expanded), invoice };
-  }
+  const purchase = await expandDiscountInvoice(expanded, signed.livemode);
   if (
     (productionWriterRequested() || productId === PRO_PRODUCT) &&
     (signed.livemode !== productionWriterRequested() ||

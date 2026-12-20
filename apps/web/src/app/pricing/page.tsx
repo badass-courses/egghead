@@ -80,6 +80,8 @@ function pricingNotice(
     if (query["cancelled"])
       return "Checkout cancelled. Review your team and billing interval before continuing.";
   }
+  if (!team && error === "offer-changed")
+    return "Your offer has changed or expired. Review the current price and confirm your email again to continue.";
   if (signupFormError)
     return error === "invalid-email"
       ? "Enter a valid email address."
@@ -145,10 +147,14 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
         hasLibraryAccess(user.id),
       ])
     : [null, null, false];
+  const nativeSignup = nativeSignupOffered({
+    individual: individual || team,
+    signedIn: Boolean(user),
+    enabled: !classic && nativeSignupStartAvailable(process.env),
+  });
   const country =
-    user?.id &&
     checkoutAvailable &&
-    query["checkout"] === "individual" &&
+    ((user?.id && selector === "individual") || (!team && nativeSignup)) &&
     process.env["EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED"] === "1"
       ? discountCountry(await headers())
       : null;
@@ -214,11 +220,6 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
       : hint === undefined
         ? (plans.at(0)?.interval ?? null)
         : requested;
-  const nativeSignup = nativeSignupOffered({
-    individual: individual || team,
-    signedIn: Boolean(user),
-    enabled: !classic && nativeSignupStartAvailable(process.env),
-  });
   // A Stripe subscription can be visible before delivery grants the seat.
   // An ambiguous history is never proof that it is safe to pay elsewhere.
   // A native signup form error happened before any checkout or email.
@@ -226,7 +227,9 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
     nativeSignup && (query["error"] === "invalid-email" || query["error"] === "unconfirmed");
   const interrupted =
     query["cancelled"] !== undefined ||
-    (query["error"] !== undefined && !signupFormError) ||
+    (query["error"] !== undefined &&
+      !signupFormError &&
+      (team || query["error"] !== "offer-changed")) ||
     query["resume"] !== undefined;
   const checkBilling = team
     ? query["error"] !== undefined &&

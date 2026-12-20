@@ -1,6 +1,7 @@
 "use server";
 
 import { teamAction } from "../../pricing/team-action";
+import { discountCountry } from "../../../subscriptions/discount-pricing";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { getCurrentUser } from "../../../coursebuilder/current-user";
@@ -54,6 +55,7 @@ export async function continueNativeSignupCheckout(formData: FormData) {
           quotedCents: formData.get("quotedCents"),
           plan,
           origin,
+          discountCountry: discountCountry(requestHeaders),
           country:
             requestHeaders.get("x-vercel-ip-country") ?? requestHeaders.get("cf-ipcountry") ?? "US",
         },

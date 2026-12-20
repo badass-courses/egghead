@@ -1,3 +1,6 @@
+import { discountKey, readDiscount, type DiscountTerms } from "@egghead/discounts/catalog";
+import { matchesDiscountSession } from "@egghead/discounts/stripe";
+import { currentSignupDiscount } from "./signup-discount";
 import {
   hostedSignupCheckout,
   isSignupGuestCustomer,
@@ -84,6 +87,9 @@ function openLiveSession(
   body: Omit<SessionBody, "customerId">,
 ): Promise<Opened> {
   return builderSignupCheckout({
+    ...(claimed.quote
+      ? { discount: { selection: claimed.quote.selection, key: claimed.quote.key } }
+      : {}),
     action: "signup-checkout",
     signupIntentId: claimed.intentId,
     attempt: claimed.attempt,
@@ -96,11 +102,23 @@ function openLiveSession(
 
 type StripeSession = Pick<
   Awaited<ReturnType<Stripe["checkout"]["sessions"]["retrieve"]>>,
-  "id" | "url" | "status" | "client_reference_id" | "metadata" | "expires_at" | "livemode"
+  | "id"
+  | "url"
+  | "status"
+  | "client_reference_id"
+  | "metadata"
+  | "expires_at"
+  | "livemode"
+  | "created"
 >;
 
 function readSession(session: StripeSession): SignupStripeSession {
+  const stamp = session.metadata?.["egghead_discount"];
+  const terms = stamp ? readDiscount(stamp, session.created, "checkout") : null;
   return {
+    ...(stamp !== undefined
+      ? { discountKey: terms && matchesDiscountSession(session, terms) ? discountKey(terms) : null }
+      : {}),
     id: session.id,
     url: session.url,
     status: session.status,
@@ -171,6 +189,7 @@ export function signupSessionPorts(
   intentId: string,
   origin: string,
   store: SignupAttemptStore,
+  terms?: DiscountTerms,
 ): SignupSessionPorts {
   const stripe = services.payments.stripe;
   const live = services.configuration.live;
@@ -180,7 +199,13 @@ export function signupSessionPorts(
     create: async (owner, order) => {
       // Everything here comes from the pinned order or is fixed, so a replay
       // sends the same request under the same idempotency key.
+      if (
+        order.discountKey !== owner.quote?.key ||
+        order.discountKey !== (terms && discountKey(terms))
+      )
+        throw new FixedMessageError("Invalid signup order");
       const body = {
+        ...(terms ? { discount: { coupon: terms.coupon, snapshot: JSON.stringify(terms) } } : {}),
         productId: PRO_PRODUCT,
         priceId: order.priceId,
         country: order.country,
@@ -226,10 +251,25 @@ export async function openSignupCheckout(
   const live = services?.configuration.live ?? false;
   if (!services || (live && !productionWriterRequested()))
     return { kind: "refused", reason: "checkout-closed" };
+  const quote = claimed.quote;
+  const country = quote ? (selection.discountCountry ?? "US") : selection.country;
+  if (
+    quote &&
+    (!currentSignupDiscount(quote, selection.plan, country) ||
+      selection.priceId !== PRO_PRODUCT + "-" + quote.interval ||
+      selection.quotedCents !== String(quote.total))
+  )
+    return { kind: "refused", reason: "offer-changed" };
   const product = await getActiveMembershipProduct(PRO_PRODUCT);
   const price = product?.prices.find((candidate) => candidate.id === selection.priceId);
   if (!price) return { kind: "refused", reason: "invalid-product" };
-  const volume = await resolveProPrice(services, price, 1, selection.quotedCents);
+  const volume = await resolveProPrice(
+    services,
+    price,
+    1,
+    selection.quotedCents,
+    quote ? { country, offer: { selection: quote.selection, key: quote.key } } : undefined,
+  );
   const { stripePrice } = await verifyHostedMembershipPrice({
     services,
     productId: PRO_PRODUCT,
@@ -238,8 +278,13 @@ export async function openSignupCheckout(
   });
   return openSignupSession(
     claimed,
-    { priceId: price.id, stripePriceId: stripePrice.id, country: selection.country },
-    signupSessionPorts(services, claimed.intentId, selection.origin, store),
+    {
+      priceId: price.id,
+      stripePriceId: stripePrice.id,
+      country,
+      ...(quote ? { discountKey: quote.key } : {}),
+    },
+    signupSessionPorts(services, claimed.intentId, selection.origin, store, volume.terms),
   );
 }
 

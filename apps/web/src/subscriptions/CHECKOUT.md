@@ -506,9 +506,23 @@ Run `pnpm signup:index:test`, `pnpm signup:mysql-test` and
 
 ## Discounted individual checkout
 
-This option starts off. Only signed-in buyers eligible for the individual
-pilot can use it. Guest signup and team purchases keep their existing terms.
-Keep the existing sales, writer, webhook, adapter and identity checks in place.
+This option starts off. It covers the signed-in individual pilot and native
+Individual Pro signup. Guest discounts also require `EGGHEAD_NATIVE_SIGNUP_ENABLED=1`
+on both web and Builder. Keep the existing sales, writer, webhook, adapter and
+identity checks in place. Team prices stay separate.
+
+Web saves the selected offer, interval, total and a digest of the exact terms
+in the existing signup intent. The email link carries only the plan and a
+one-use token. The review page and payment button check the current catalog
+and Vercel country again. If the offer changed or expired, the buyer must
+review pricing and confirm their email again. An already open Stripe session
+keeps its original price. An unresolved create for a different offer blocks
+another charge until the original attempt is accounted for.
+
+Delivery verifies the original paid invoice against the accepted offer even
+after sales close. A Stripe credit can cover part or all of that invoice.
+A positive starting or ending balance raises `alert=signup-debit-balance`.
+Check the invoice and the paid-access hold before retrying delivery.
 
 Both web and builder must have the same server-only `EGGHEAD_PRO_DISCOUNTS`
 JSON array and `EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED=1` to start discounted

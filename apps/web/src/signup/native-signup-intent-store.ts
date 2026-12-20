@@ -1,6 +1,8 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { and, eq, gt, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import { z } from "zod";
+import { discountRequest } from "@egghead/discounts/catalog";
+import { signupQuote, type SignupQuote } from "./signup-discount";
 import { erasureSuppression } from "../db/erasure-suppression";
 import { nativeSignupIntents } from "../db/native-signup-intents";
 import { users, verificationTokens } from "../db/schema";
@@ -17,7 +19,13 @@ export const SIGNUP_CHECKOUT_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 
 const OPEN_STATES = ["started", "opening", "session_open"] as const;
 const HMAC = /^[0-9a-f]{64}$/;
-const LINK = /^([0-9a-f-]{36})\.([A-Za-z0-9_-]{43})$/;
+const LINK = /^([0-9a-f-]{36})\.([A-Za-z0-9_-]{43,44})$/;
+
+// A fresh 33-byte secret lets GET recognize a quote without putting offer
+// information in the URL or reading the store for legacy full-price links.
+export function hasSignupQuote(token: string) {
+  return LINK.exec(token)?.[2]?.length === 44;
+}
 
 /** Value-free: never carries an email, HMAC, token or driver cause. `errno`
  * is the MySQL error number alone (a number, no message), so a CI or
@@ -35,7 +43,7 @@ export class NativeSignupStoreError extends Error {
 
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
 
-/** The opaque link value: the intent id and a 256-bit secret. Only the
+/** The opaque link value: the intent id and at least 256 random bits. Only the
  * secret's SHA-256 is stored, so a database read cannot mint a click.
  */
 export function parseSignupLinkToken(value: unknown) {
@@ -55,6 +63,13 @@ export type IssueCheckoutLink =
    * row (its intent id and paid session) for a redelivery to replay (M7). */
   | { readonly kind: "fulfilled" };
 
+type SignupLinkInput = {
+  readonly identityHmac: string;
+  readonly emailNormalized: string;
+  readonly now: Date;
+  readonly quote?: SignupQuote;
+};
+
 /**
  * One writer transaction per start. Locks this identity's intent row,
  * refreshes or creates it, then replaces its single checkout token.
@@ -72,7 +87,7 @@ export type IssueCheckoutLink =
  */
 export async function issueSignupCheckoutLink(
   database: Database,
-  input: { readonly identityHmac: string; readonly emailNormalized: string; readonly now: Date },
+  input: SignupLinkInput,
   options: { readonly sleep?: (ms: number) => Promise<void>; readonly random?: () => number } = {},
 ): Promise<IssueCheckoutLink> {
   return retryIdentityWrite(() => issueOnce(database, input), options);
@@ -126,19 +141,17 @@ function driverErrnoOf(error: unknown) {
   return parsed.success ? parsed.data.errno : undefined;
 }
 
-async function issueOnce(
-  database: Database,
-  input: { readonly identityHmac: string; readonly emailNormalized: string; readonly now: Date },
-): Promise<IssueCheckoutLink> {
+async function issueOnce(database: Database, input: SignupLinkInput): Promise<IssueCheckoutLink> {
   if (!HMAC.test(input.identityHmac) || !input.emailNormalized)
     throw new NativeSignupStoreError("invalid_input");
   const now = input.now;
   const expiresAt = new Date(now.getTime() + SIGNUP_CHECKOUT_TOKEN_TTL_MS);
-  const secret = randomBytes(32).toString("base64url");
+  const secret = randomBytes(input.quote ? 33 : 32).toString("base64url");
   return database.transaction(async (tx) => {
     const [intent] = await tx
       .select({
         intentId: nativeSignupIntents.intentId,
+        attemptOrder: nativeSignupIntents.attemptOrder,
         state: nativeSignupIntents.state,
         userId: nativeSignupIntents.userId,
       })
@@ -170,6 +183,22 @@ async function issueOnce(
     }
     // A fulfilled intent whose account was later removed starts over.
     const intentId = intent && intent.state !== "fulfilled" ? intent.intentId : randomUUID();
+    // A reissue replaces only the unclicked offer. Never rewrite a pinned
+    // Stripe create, including one whose response was lost.
+    let attemptOrder =
+      intent && (intent.state === "opening" || intent.state === "session_open")
+        ? intent.attemptOrder
+        : null;
+    if (input.quote || attemptOrder?.startsWith('{"quote":')) {
+      const { order } = readSignupOrder(attemptOrder);
+      attemptOrder = input.quote
+        ? JSON.stringify({ quote: signupQuote.parse(input.quote), linkHash: sha256(secret), order })
+        : order
+          ? JSON.stringify(order)
+          : null;
+    }
+    if (attemptOrder && attemptOrder.length > 512)
+      throw new NativeSignupStoreError("invalid_input");
     if (intent)
       await tx
         .update(nativeSignupIntents)
@@ -185,7 +214,7 @@ async function issueOnce(
                 userId: null,
                 attempt: 0,
                 attemptStartedAt: null,
-                attemptOrder: null,
+                attemptOrder,
                 sessionId: null,
                 sessionExpiresAt: null,
                 expiresAt,
@@ -195,6 +224,7 @@ async function issueOnce(
                 intentId,
                 email: input.emailNormalized,
                 state: intent.state,
+                ...(OPEN_STATES.some((state) => state === intent.state) ? { attemptOrder } : {}),
                 expiresAt,
                 updatedAt: now,
               },
@@ -206,6 +236,7 @@ async function issueOnce(
         intentId,
         email: input.emailNormalized,
         state: "started",
+        attemptOrder,
         expiresAt,
         createdAt: now,
         updatedAt: now,
@@ -246,21 +277,46 @@ export async function burnSignupLink(
  * the create, so a replay under the same idempotency key sends the same
  * request and Stripe returns the original session.
  */
-export type SignupCheckoutOrder = {
-  readonly priceId: string;
-  readonly stripePriceId: string;
-  readonly country: string;
-};
 const checkoutOrder = z.strictObject({
   priceId: z.string().min(1).max(191),
   stripePriceId: z.string().min(1).max(255),
   country: z.string().max(64),
+  discountKey: discountRequest.shape.key.optional(),
 });
-function parseCheckoutOrder(value: string | null): SignupCheckoutOrder | null {
-  if (value === null) return null;
-  const parsed = checkoutOrder.safeParse(JSON.parse(value));
-  if (!parsed.success) throw new NativeSignupStoreError("store_failed");
-  return parsed.data;
+export type SignupCheckoutOrder = z.infer<typeof checkoutOrder>;
+const pendingOffer = z.strictObject({
+  quote: signupQuote,
+  linkHash: z.string().regex(/^[a-f0-9]{64}$/),
+  order: checkoutOrder.nullable(),
+});
+
+export function readSignupOrder(value: string | null) {
+  if (value === null) return { order: null, quote: null, linkHash: null };
+  const raw: unknown = JSON.parse(value);
+  const pending = pendingOffer.safeParse(raw);
+  if (pending.success) return pending.data;
+  return { order: checkoutOrder.parse(raw), quote: null, linkHash: null };
+}
+
+/** Read only the public offer for this exact link. The POST still consumes
+ * the verification token under lock and repeats the catalog check. */
+export async function reviewSignupQuote(database: Database, token: string, now: Date) {
+  const link = parseSignupLinkToken(token);
+  if (!link || !hasSignupQuote(token)) return null;
+  const [intent] = await database
+    .select({ attemptOrder: nativeSignupIntents.attemptOrder })
+    .from(nativeSignupIntents)
+    .where(
+      and(
+        eq(nativeSignupIntents.intentId, link.intentId),
+        inArray(nativeSignupIntents.state, [...OPEN_STATES]),
+        gt(nativeSignupIntents.expiresAt, now),
+      ),
+    )
+    .limit(1);
+  if (!intent) return null;
+  const pending = readSignupOrder(intent.attemptOrder);
+  return pending.linkHash === link.secretHash ? pending.quote : null;
 }
 
 /** What a click may do with Stripe, decided under the intent row lock. At most
@@ -288,6 +344,7 @@ export type ClaimedSignupCheckout = {
   readonly attempt: number;
   readonly expiresAt: Date;
   readonly step: SignupCheckoutStep;
+  readonly quote?: SignupQuote;
 };
 
 async function lockSignupLinkIntent(tx: Transaction, intentId: string) {
@@ -349,8 +406,21 @@ export async function claimSignupCheckoutLink(
         intent.expiresAt.getTime() <= now.getTime()
       )
         return null;
+      const { quote, linkHash, order } = readSignupOrder(intent.attemptOrder);
+      if (
+        quote
+          ? linkHash !== parsed.secretHash
+          : typeof input.linkToken === "string" && hasSignupQuote(input.linkToken)
+      )
+        return null;
       if (!(await burnSignupLink(tx, intent.identityHmac, parsed.secretHash, now))) return null;
+      if (quote && intent.state !== "started")
+        await tx
+          .update(nativeSignupIntents)
+          .set({ attemptOrder: order ? JSON.stringify(order) : null, updatedAt: now })
+          .where(eq(nativeSignupIntents.identityHmac, intent.identityHmac));
       const base = {
+        ...(quote ? { quote } : {}),
         identityHmac: intent.identityHmac,
         intentId: parsed.intentId,
         emailNormalized: intent.email,
@@ -366,7 +436,7 @@ export async function claimSignupCheckoutLink(
         return {
           ...base,
           attempt: intent.attempt,
-          step: { kind: "recover", order: parseCheckoutOrder(intent.attemptOrder) },
+          step: { kind: "recover", order },
         } as const;
       const attempt = intent.attempt + 1;
       await tx

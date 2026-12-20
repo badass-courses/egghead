@@ -8,14 +8,17 @@ import { teamSignIn, type TeamReview } from "../../subscriptions/team-pricing";
 import { TeamFields } from "./team-review";
 import { startNativeSignup } from "./actions";
 import { individualSignIn } from "../../subscriptions/individual-pricing";
+import type { DisplayDiscount } from "../../subscriptions/discount-pricing";
 import type { ProInterval } from "../../subscriptions/public-offer";
 
 /** Enter, then confirm: nothing is sent until the buyer has seen the address. */
 export function NativeSignupForm({
   plan,
+  discount,
   team,
 }: {
   team?: TeamReview;
+  discount?: DisplayDiscount | null | undefined;
   plan: ProInterval | null | undefined;
 }) {
   const [email, setEmail] = useState("");
@@ -26,6 +29,13 @@ export function NativeSignupForm({
       <form action={startNativeSignup} className="grid gap-3">
         <input name="email" type="hidden" value={shown} />
         <input name="confirmed" type="hidden" value="1" />
+        {discount ? (
+          <>
+            <input name="discountSelection" type="hidden" value={discount.selection} />
+            <input name="discountKey" type="hidden" value={discount.key} />
+            <input name="quotedCents" type="hidden" value={discount.total} />
+          </>
+        ) : null}
         {team ? (
           <TeamFields review={team} />
         ) : plan ? (

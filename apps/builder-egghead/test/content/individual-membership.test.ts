@@ -1128,7 +1128,7 @@ it.each(['annual', 'quarterly', 'monthly'] as const)(
 		expect((await send(apexRequest, apexLive)).status).toBe(503)
 		expect((await send(apexRequest, env)).status).toBe(503)
 		expect((await send({ ...request, discount: { ...discount, total: 1 } }, env)).status).toBe(400)
-		expect((await send({ ...signup, discount }, signupLive)).status).toBe(400)
+		expect((await send({ ...signup, discount }, signupLive)).status).toBe(503)
 		expect(provider).not.toHaveBeenCalled()
 		expect((await send({ ...request, country: 'SK' }, env)).status).toBe(503)
 		const coupon = {
@@ -1177,3 +1177,46 @@ it.each(['annual', 'quarterly', 'monthly'] as const)(
 		})
 	}
 )
+
+it('binds a signed guest request to both switches, the catalog, coupon and exact card total', async () => {
+	const f = signupFixture()
+	const row = {
+		selection: 'sale', interval: 'annual', coupon: 'synthetic', amount: { percentOff: 20 },
+		duration: { kind: 'repeating', months: 15 }, expiresAt: null,
+	}
+	const env = {
+		...signupLive,
+		EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: '1',
+		EGGHEAD_PRO_DISCOUNTS: JSON.stringify([row]),
+	}
+	const terms = resolveDiscount(row.selection, 'annual', signup.country, env)
+	if (!terms) throw new Error('Missing discount')
+	const discount = { selection: row.selection, key: discountKey(terms) }
+	const request = { ...signup, discount }
+	expect((await f.send(request, signupLive)).status).toBe(503)
+	expect((await f.send(request, { ...env, EGGHEAD_NATIVE_SIGNUP_ENABLED: undefined })).status).toBe(503)
+	expect((await f.send({ ...request, discount: { ...discount, total: 1 } }, env)).status).toBe(400)
+	expect(f.provider).not.toHaveBeenCalled()
+	expect((await f.send(request, { ...env, EGGHEAD_PRO_DISCOUNTS: '[]' })).status).toBe(503)
+	expect((await f.send({ ...request, country: 'SK' }, env)).status).toBe(503)
+	const coupon = {
+		id: row.coupon, valid: true, livemode: true, redeem_by: null, amount_off: null,
+		currency: null, percent_off: 20, duration: 'repeating', duration_in_months: 15,
+	}
+	f.readCoupon.mockResolvedValueOnce({ ...coupon, duration_in_months: 12 }).mockResolvedValue(coupon)
+	expect((await f.send(request, env)).status).toBe(503)
+	expect(f.createCustomer).not.toHaveBeenCalled()
+	const metadata = { ...f.params.metadata, egghead_discount: JSON.stringify(terms) }
+	const session = {
+		...f.signupSession, metadata, created: 1234, payment_method_types: ['card'],
+		amount_subtotal: terms.subtotal, amount_total: terms.total,
+		total_details: { amount_discount: terms.subtotal - terms.total, amount_tax: 0 },
+	}
+	f.open.mockResolvedValueOnce({ ...session, amount_total: terms.subtotal }).mockResolvedValue(session)
+	expect((await f.send(request, env)).status).toBe(503)
+	expect((await f.send(request, env)).status).toBe(200)
+	expect(f.open.mock.calls[1]).toEqual(f.open.mock.calls[0])
+	expect(f.open.mock.calls[1]?.[0]).toEqual({
+		...f.params, discounts: [{ coupon: row.coupon }], metadata, subscription_data: { metadata },
+	})
+})
