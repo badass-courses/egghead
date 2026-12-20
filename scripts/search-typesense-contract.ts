@@ -443,6 +443,20 @@ const checks = [
   assertField("schema exposes canonicalPath alias", "canonicalPath"),
   assertField("schema exposes legacy paths", "legacyPaths"),
   assertField("schema exposes parent resources", "parentResources"),
+  assertFacetField("schema facets tag names", "_tags"),
+  assertFacetField("schema facets primary tag IDs", "primaryTagId"),
+  ...["eggheadLessonId", "eggheadPlaylistId", "published_at_timestamp"].map((name) => {
+    const field = EGGHEAD_TYPESENSE_COLLECTION_SCHEMA.fields.find(
+      (candidate) => candidate.name === name,
+    );
+    return assertEqual(
+      `schema accepts optional Builder ${name}`,
+      field?.type === "int64" &&
+        field.optional === true &&
+        (name !== "published_at_timestamp" || field.sort === true),
+      true,
+    );
+  }),
   assertEqual(
     "schema enables nested fields for parent resources",
     EGGHEAD_TYPESENSE_COLLECTION_SCHEMA.enable_nested_fields === true,

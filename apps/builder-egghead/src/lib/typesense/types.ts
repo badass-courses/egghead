@@ -110,30 +110,6 @@ export type TypesensePost = z.infer<typeof TypesensePostSchema>
  */
 export type TypesenseInstructor = z.infer<typeof TypesenseInstructorSchema>
 
-// Mirrors the canonical learner search collection. Typesense reserves id
-// implicitly, so it need not appear in the returned field list.
-export const stagedSearchFields = {
-	title: 'string',
-	slug: 'string',
-	type: 'string',
-	path: 'string',
-	canonicalPath: 'string',
-	legacyPaths: 'string[]',
-	description: 'string',
-	summary: 'string',
-	body: 'string',
-	instructorNames: 'string[]',
-	instructorKeys: 'string[]',
-	visibility: 'string',
-	state: 'string',
-	courseLinked: 'bool',
-	isProContent: 'bool',
-	freeForever: 'bool',
-	parentResources: 'object[]',
-	created_at_timestamp: 'int64',
-	updated_at_timestamp: 'int64',
-} as const
-
 export const SearchPostFields = z.object({
 	title: z.string().min(1),
 	slug: z.string().min(1),

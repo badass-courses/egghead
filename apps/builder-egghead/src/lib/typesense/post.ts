@@ -1,5 +1,6 @@
 import 'server-only'
 
+import { EGGHEAD_TYPESENSE_COLLECTION_SCHEMA } from '@egghead/core/typesense-schema'
 import { db } from '@/db'
 import {
 	contentContributions,
@@ -20,7 +21,6 @@ import { createTypesenseClient, getTypesenseCollectionName } from './client'
 import {
 	TypesenseInstructorSchema,
 	SearchPostFields,
-	stagedSearchFields,
 	TypesensePostSchema,
 	type TypesensePost,
 } from './types'
@@ -219,16 +219,25 @@ async function stagedCollection() {
 	}
 	const collection = createTypesenseClient().collections(name)
 	const schema = await collection.retrieve()
-	// Refuse aliases as well as a staged name pointing to a legacy schema.
+	const expected = EGGHEAD_TYPESENSE_COLLECTION_SCHEMA
+	const fields = new Map(schema.fields?.map((field) => [field.name, field]))
+	// Refuse aliases and schemas that cannot support the learner queries.
 	if (
 		schema.name !== name ||
 		!schema.enable_nested_fields ||
-		!Object.entries(stagedSearchFields).every(([key, type]) =>
-			schema.fields?.some(
-				(field) =>
-					field.name === key && field.type === type && field.index !== false,
-			),
-		)
+		schema.default_sorting_field !== expected.default_sorting_field ||
+		!expected.fields.every((required) => {
+			const field = fields.get(required.name)
+			// Typesense reserves id and can omit it from retrieved schemas.
+			if (!field) return required.name === 'id'
+			return (
+				field.type === required.type &&
+				field.index !== false &&
+				(field.optional ?? false) === (required.optional ?? false) &&
+				(field.facet ?? false) === (required.facet ?? false) &&
+				(required.sort === undefined || field.sort === required.sort)
+			)
+		})
 	) {
 		throw new Error('Incompatible staged Typesense collection')
 	}
@@ -251,7 +260,9 @@ function blockedVisibilityState(value: unknown) {
 	return typeof value === 'string' && blockedVisibilityStates.has(value.toLowerCase())
 }
 
-function publicResource(row: Resource | null | undefined) {
+function publicResource(
+	row: Pick<Resource, 'deletedAt' | 'fields'> | null | undefined,
+) {
 	return (
 		row &&
 		!row.deletedAt &&
@@ -436,28 +447,65 @@ async function searchDocument(id: string) {
 	}
 }
 
-/** Replay by CB id after commit, including after deletion. Never trust a stale event snapshot. */
+async function isPublicPost(id: string) {
+	const row = await db.query.contentResource.findFirst({
+		where: eq(contentResource.id, id),
+		columns: { id: true, type: true, deletedAt: true, fields: true },
+	})
+	return row?.id === id && row.type === 'post' && publicResource(row)
+}
+
+async function removePost(
+	collection: Awaited<ReturnType<typeof stagedCollection>>,
+	id: string,
+) {
+	try {
+		await collection.documents(id).delete()
+	} catch (error) {
+		// Only a missing document is idempotent. A lost collection is a failure.
+		if (!isMissing(error)) throw error
+		await collection.retrieve()
+	}
+}
+
+async function refreshCurrentPost(id: string) {
+	const collection = await stagedCollection()
+	const document = await searchDocument(id)
+	// Parent lookups can overlap an unpublish in another worker.
+	if (!document || !(await isPublicPost(id))) return removePost(collection, id)
+
+	try {
+		await collection.documents().upsert(document)
+	} finally {
+		// A timed-out write may have landed. Verify even on failure and
+		// remove the hit if we can no longer confirm public visibility.
+		const visible = await isPublicPost(id).catch(async (error: unknown) => {
+			await removePost(collection, id)
+			throw error
+		})
+		if (!visible) await removePost(collection, id)
+	}
+}
+
+const refreshes = new Map<string, Promise<void>>()
+
+/** Serialize reads and writes per CB ID in this worker, including deletes. */
 export async function refreshPostInTypeSense(id: string) {
 	if (!usesCourseBuilderIndex()) return
+	const previous = refreshes.get(id) ?? Promise.resolve()
+	// A failed refresh still reports to its caller without blocking a replay.
+	const run = () => refreshCurrentPost(id)
+	const current = previous.then(run, run)
+	refreshes.set(id, current)
 	try {
-		const collection = await stagedCollection()
-		const document = await searchDocument(id)
-		if (document) {
-			await collection.documents().upsert(document)
-		} else {
-			try {
-				await collection.documents(id).delete()
-			} catch (error) {
-				// Only a missing document is idempotent. A lost collection is a failure.
-				if (!isMissing(error)) throw error
-				await collection.retrieve()
-			}
-		}
+		await current
 	} catch (error) {
 		console.error(
 			JSON.stringify({ event: 'builder_index_refresh_failed', resourceId: id }),
 		)
 		throw error
+	} finally {
+		if (refreshes.get(id) === current) refreshes.delete(id)
 	}
 }
 

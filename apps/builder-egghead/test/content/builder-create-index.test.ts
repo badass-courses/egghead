@@ -22,7 +22,7 @@ import {
   updatePostInTypeSense,
   upsertPostToTypeSense,
 } from "../../src/lib/typesense/post";
-import { stagedSearchFields } from "../../src/lib/typesense/types";
+import { EGGHEAD_TYPESENSE_COLLECTION_SCHEMA } from "@egghead/core/typesense-schema";
 
 const mocks = vi.hoisted(() => ({
   blocked: vi.fn(() => {
@@ -230,9 +230,10 @@ const api = (body: unknown) =>
 const staged = "test_migration";
 const documents = new Map<string, Row>();
 const schema = {
+  ...EGGHEAD_TYPESENSE_COLLECTION_SCHEMA,
   name: staged,
-  enable_nested_fields: true,
-  fields: Object.entries(stagedSearchFields).map(([name, type]) => ({ name, type })),
+  // Typesense reserves id and omits it from the returned schema.
+  fields: EGGHEAD_TYPESENSE_COLLECTION_SCHEMA.fields.filter((field) => field.name !== "id"),
 };
 function enableIndex() {
   vi.stubEnv("BUILDER_CB_INDEX", "true");
@@ -389,6 +390,25 @@ describe("Builder creation", () => {
     expect(mocks.send).not.toHaveBeenCalled();
   });
 
+  it("blocks a contributor from reassigning their own CB post before opening a transaction", async () => {
+    vi.stubEnv("BUILDER_CB_POSTS", "true");
+    const post = await createPost(input);
+    rows(contentContributions).push({
+      ...defaults,
+      id: "coauthor",
+      userId: "guest",
+      contentId: post.id,
+      contributionTypeId: "author",
+    });
+    const resources = structuredClone(rows(contentResource));
+    const credits = structuredClone(rows(contentContributions));
+    const transaction = vi.spyOn(database, "transaction");
+    await expect(updatePostInstructor(post.id, "next")).rejects.toThrow("Unauthorized");
+    expect(transaction).not.toHaveBeenCalled();
+    expect(rows(contentResource)).toStrictEqual(resources);
+    expect(rows(contentContributions)).toStrictEqual(credits);
+  });
+
   it("reassigns only the owner credit and rolls back if the owner update fails", async () => {
     const post = await createPost(input);
     const editor = {
@@ -432,6 +452,91 @@ describe("Builder creation", () => {
 });
 
 describe("staged search writes", () => {
+  it("queues an unpublish behind an in-flight publish for the same ID only", async () => {
+    enableIndex();
+    const post = published();
+    const row = rows(contentResource)[0];
+    if (!row) throw new Error("Missing fixture");
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    mocks.upsert.mockImplementationOnce(async (doc: Row) => {
+      started.resolve();
+      await release.promise;
+      documents.set(post.id, doc);
+    });
+    const publish = upsertPostToTypeSense(post, "publish");
+    await started.promise;
+    row.fields = { ...post.fields, state: "draft" };
+    const unpublish = upsertPostToTypeSense(post, "unpublish");
+    await refreshPostInTypeSense("unrelated");
+    const deletedEarly = mocks.remove.mock.calls.some(([id]) => id === post.id);
+    release.resolve();
+    await Promise.all([publish, unpublish]);
+    expect(documents.has(post.id)).toBe(false);
+    expect(mocks.remove).toHaveBeenCalledWith(post.id);
+    expect(deletedEarly).toBe(false);
+  });
+
+  it("deletes instead of upserting when visibility changes while reading parents", async () => {
+    enableIndex();
+    const post = published();
+    const row = rows(contentResource)[0];
+    if (!row) throw new Error("Missing fixture");
+    const query = database.query;
+    vi.spyOn(database, "query", "get").mockReturnValue(query);
+    vi.spyOn(query.contentResourceResource, "findMany").mockImplementationOnce(() => {
+      row.fields = { ...post.fields, visibility: "private" };
+      return [];
+    });
+    await refreshPostInTypeSense(post.id);
+    expect(mocks.upsert).not.toHaveBeenCalled();
+    expect(mocks.remove).toHaveBeenCalledWith(post.id);
+  });
+
+  it("removes a stale upsert even when deletion happens in another worker", async () => {
+    enableIndex();
+    const post = published();
+    mocks.upsert.mockImplementationOnce((doc: Row) => {
+      rows(contentResource).length = 0;
+      documents.delete(post.id);
+      documents.set(post.id, doc);
+    });
+    await refreshPostInTypeSense(post.id);
+    expect(mocks.remove).toHaveBeenCalledWith(post.id);
+    expect(documents.has(post.id)).toBe(false);
+  });
+
+  it("cleans up a timed-out write and still runs the queued refresh", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    enableIndex();
+    const post = published();
+    mocks.upsert.mockImplementationOnce((doc: Row) => {
+      rows(contentResource).length = 0;
+      documents.set(post.id, doc);
+      throw new Error("write timed out");
+    });
+    const publish = refreshPostInTypeSense(post.id);
+    const retry = refreshPostInTypeSense(post.id);
+    await expect(publish).rejects.toThrow("write timed out");
+    await retry;
+    expect(mocks.remove).toHaveBeenCalledTimes(2);
+    expect(documents.has(post.id)).toBe(false);
+  });
+
+  it("removes the hit and reports a failed visibility check after upsert", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    enableIndex();
+    const post = published();
+    mocks.upsert.mockImplementationOnce((doc: Row) => {
+      documents.set(post.id, doc);
+      vi.spyOn(database, "query", "get").mockImplementationOnce(() => {
+        throw new Error("verification failed");
+      });
+    });
+    await expect(refreshPostInTypeSense(post.id)).rejects.toThrow("verification failed");
+    expect(documents.has(post.id)).toBe(false);
+  });
+
   it("rebuilds imported lessons from current authors, tags and parents, then removes stale hits", async () => {
     enableIndex();
     const post = published();
@@ -450,6 +555,9 @@ describe("staged search writes", () => {
     rows(contentResourceResource).push({ resourceOfId: parent.id, resourceId: post.id, position: 1 });
     await upsertPostToTypeSense(post, "publish");
     expect(mocks.collections).toHaveBeenCalledWith(staged);
+    expect(Object.keys(documents.get(post.id) ?? {}).sort()).toEqual(
+      EGGHEAD_TYPESENSE_COLLECTION_SCHEMA.fields.map((field) => field.name).sort(),
+    );
     expect(documents.get(post.id)).toMatchObject({
       id: post.id,
       path: "/course/start",
@@ -565,6 +673,39 @@ describe("staged search writes", () => {
     },
   );
 
+  it.each(schema.fields)("rejects a missing or mistyped $name before touching documents", async (field) => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    enableIndex();
+    const post = published();
+    const rest = schema.fields.filter((other) => other.name !== field.name);
+    mocks.retrieve
+      .mockResolvedValueOnce({ ...schema, fields: rest })
+      .mockResolvedValueOnce({ ...schema, fields: [...rest, { ...field, type: "float" }] });
+    await expect(refreshPostInTypeSense(post.id)).rejects.toThrow("Incompatible");
+    await expect(refreshPostInTypeSense(post.id)).rejects.toThrow("Incompatible");
+    expect(mocks.upsert).not.toHaveBeenCalled();
+    expect(mocks.remove).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["published_at_timestamp", { optional: false }],
+    ["published_at_timestamp", { sort: false }],
+    ["updated_at_timestamp", { sort: false }],
+    ["instructorKeys", { facet: false }],
+    ["title", { optional: true }],
+    ["_tags", { index: false }],
+    ["id", { type: "int64" }],
+  ] as const)("rejects incompatible options for %s (%j)", async (name, options) => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    enableIndex();
+    const fields = EGGHEAD_TYPESENSE_COLLECTION_SCHEMA.fields.map((field) =>
+      field.name === name ? { ...field, ...options } : field,
+    );
+    mocks.retrieve.mockResolvedValueOnce({ ...schema, fields });
+    await expect(refreshPostInTypeSense(published().id)).rejects.toThrow("Incompatible");
+    expect(mocks.upsert).not.toHaveBeenCalled();
+  });
+
   it("refuses unset, legacy, aliased or incompatible collections before writing", async () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     const post = published();
@@ -579,7 +720,9 @@ describe("staged search writes", () => {
     enableIndex();
     mocks.retrieve
       .mockResolvedValueOnce({ ...schema, name: "lessons" })
+      .mockResolvedValueOnce({ ...schema, default_sorting_field: "created_at_timestamp" })
       .mockResolvedValueOnce({ ...schema, fields: [] });
+    await expect(refreshPostInTypeSense(post.id)).rejects.toThrow("Incompatible");
     await expect(refreshPostInTypeSense(post.id)).rejects.toThrow("Incompatible");
     await expect(refreshPostInTypeSense("missing")).rejects.toThrow("Incompatible");
     expect(mocks.upsert).not.toHaveBeenCalled();
