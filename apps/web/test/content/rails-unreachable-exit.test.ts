@@ -258,6 +258,14 @@ const lessons = ["pro-lesson", "free-lesson"].map((id, position) => ({
   },
 }));
 
+// The playback subquery also contains 'videoResource'. Count each statement once.
+function videoRead(sql: string) {
+  if (sql.includes("AS videoFields")) return "playback";
+  // The transcript-only join also names the resource but cannot return playback fields.
+  if (sql.includes("'videoResource'") && !sql.includes("AS transcript")) return "resource";
+  return null;
+}
+
 function viewer(id: string | null, entitled: readonly string[] = []) {
   ports.auth.mockImplementation(async () =>
     id ? { user: { id, name: id, ...(id === buyer.id ? { email: buyer.email } : {}) } } : null,
@@ -307,9 +315,9 @@ function viewer(id: string | null, entitled: readonly string[] = []) {
       muxPlaybackId: playback(key),
       hlsUrl: "https://stream.mux.com/" + playback(key) + ".m3u8",
     };
-    if (sql.includes("AS videoFields")) return [[{ fields: lesson.fields, videoFields }]];
-    if (sql.includes("'videoResource'"))
-      return [[{ id: "video", type: "videoResource", fields: videoFields }]];
+    const read = videoRead(sql);
+    if (read === "playback") return [[{ fields: lesson.fields, videoFields }]];
+    if (read === "resource") return [[{ id: "video", type: "videoResource", fields: videoFields }]];
     if (sql.includes("FROM egghead_ContentResource lesson")) return [[lesson]];
     throw new Error("Unhandled lesson query");
   });
@@ -336,16 +344,29 @@ async function render(node: React.ReactNode) {
   return (await new Response(stream).text()).replaceAll("<!-- -->", "");
 }
 
+function expectVideoReads(expected: ("resource" | "playback")[]) {
+  const reads = ports.execute.mock.calls.map(([sql]) => videoRead(String(sql))).filter(Boolean);
+  expect(reads).toEqual(expected);
+  ports.execute.mockClear();
+}
+
 async function checkPlayback(entry: string, allowed: boolean) {
   ports.execute.mockClear();
   const page = { params: Promise.resolve({ slug: course.fields.slug, entry }) };
   const embed = { params: Promise.resolve({ slug: entry }) };
+  // Each lesson load reads one resource for public details. Only an authorized
+  // player may make the additional playback read, never either metadata path.
   const lesson = await Lesson(page);
+  expectVideoReads(["resource"]);
   const embedded = await Embed(embed);
+  expectVideoReads(["resource"]);
   // Include the data passed to each route's nested server and client components.
   expect(JSON.stringify([lesson.props, embedded.props])).not.toMatch(/PlaybackFixture|mux\.com/);
-  const outputs = [await render(lesson), await render(embedded)];
-  for (const output of outputs) {
+  const lessonHtml = await render(lesson);
+  expectVideoReads(allowed ? ["playback"] : []);
+  const embedHtml = await render(embedded);
+  expectVideoReads(allowed ? ["playback"] : []);
+  for (const output of [lessonHtml, embedHtml]) {
     if (allowed) {
       expect(output).toContain(playback(entry));
       expect(output).not.toContain('data-video-state="gated"');
@@ -354,13 +375,11 @@ async function checkPlayback(entry: string, allowed: boolean) {
       expect(output).not.toMatch(/PrivatePlaybackFixture|(?:stream|image)\.mux\.com/);
     }
   }
-  expect(
-    ports.execute.mock.calls.filter(([sql]) => String(sql).includes("AS videoFields")),
-  ).toHaveLength(allowed ? 2 : 0);
-  expect(JSON.stringify([await lessonMetadata(page), await embedMetadata(embed)])).not.toMatch(
-    /PlaybackFixture|mux\.com/,
-  );
-  return outputs[0];
+  expect(JSON.stringify(await lessonMetadata(page))).not.toMatch(/PlaybackFixture|mux\.com/);
+  expectVideoReads(["resource"]);
+  expect(JSON.stringify(await embedMetadata(embed))).not.toMatch(/PlaybackFixture|mux\.com/);
+  expectVideoReads(["resource"]);
+  return lessonHtml;
 }
 
 describe("Rails offline · CourseBuilder sessions and content", () => {
@@ -401,13 +420,17 @@ describe("Rails offline · CourseBuilder sessions and content", () => {
   }
 });
 
-async function route(path: string) {
+async function route(path: string, method = "GET") {
   const url = apex + path;
   const headers = { host: "egghead.io" };
   const response = await unstable_getResponseFromNextConfig({ url, headers, nextConfig });
-  if (response.headers.has("location") || response.headers.has("x-middleware-rewrite"))
-    return response;
-  return proxy(new NextRequest(url, { headers }));
+  if (response.headers.has("location")) return response;
+  const proxied = proxy(new NextRequest(url, { method, headers }));
+  if (!response.headers.has("x-middleware-rewrite")) return proxied;
+  // Next config owns beforeFiles rewrites. The proxy must let this method reach them.
+  expect(proxied.status).toBe(200);
+  expect(proxied.headers.get("x-middleware-next")).toBe("1");
+  return response;
 }
 
 describe("Classic links on egghead.io", () => {
@@ -471,7 +494,7 @@ describe("Classic links on egghead.io", () => {
       expect((await route(target)).headers.get("location")).toBeNull();
     },
   );
-  it.each([
+  describe.each([
     "/graphql",
     "/api/v1/stripe/subscription",
     "/api/v1/stripe/session",
@@ -482,21 +505,22 @@ describe("Classic links on egghead.io", () => {
     "/api/stripe/billing/session",
     "/api/stripe/transaction",
     "/koudoku/subscriptions",
-  ])("%s retires reads and writes with 410", async (path) => {
-    const result = await route(path);
-    expect(result.headers.get("location")).toBeNull();
-    const url = new URL(result.headers.get("x-middleware-rewrite") ?? apex);
-    expect(url.pathname).toMatch(/^\/api\/retired\/[^/]+$/);
-    const rule = url.pathname.slice("/api/retired/".length);
-    await Promise.all(
-      (["GET", "POST"] as const).map(async (method) => {
+  ])("%s", (path) => {
+    it.each(["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] as const)(
+      "%s retires with 410",
+      async (method) => {
+        const result = await route(path, method);
+        expect(result.headers.get("location")).toBeNull();
+        const url = new URL(result.headers.get("x-middleware-rewrite") ?? apex);
+        expect(url.pathname).toMatch(/^\/api\/retired\/[^/]+$/);
+        const rule = url.pathname.slice("/api/retired/".length);
         const response = await retired[method](new Request(url, { method }), {
           params: Promise.resolve({ rule }),
         });
         expect(response.status).toBe(410);
         expect(response.headers.get("location")).toBeNull();
         expect(response.headers.get("x-egghead-retired-route")).toBe(rule);
-      }),
+      },
     );
   });
 });
