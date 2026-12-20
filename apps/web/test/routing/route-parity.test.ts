@@ -15,6 +15,9 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { describe, test } from "node:test";
+import { NextRequest } from "next/server";
+import nextConfig from "../../next.config";
+import { proxy } from "../../src/proxy";
 
 import {
   DELETE as retiredDelete,
@@ -122,6 +125,15 @@ void describe("redirect rows hit their rule and land on an app route", () => {
     if (disposition.class !== "redirect") continue;
     void test(label(row), () => {
       const hit = firstMatch(redirects, row.sample);
+      if (disposition.rule === "proxy") {
+        assert.equal(hit, undefined, "a Next redirect runs before the proxy");
+        const response = proxy(new NextRequest(`https://egghead.io${row.sample}?token=discard`));
+        assert.equal(response.status, 307);
+        const location = new URL(response.headers.get("location") ?? "");
+        assert.equal(location.pathname + location.search + location.hash, disposition.destination);
+        assert.equal(resolveAppRoute(disposition.destination), disposition.destination);
+        return;
+      }
       assert.ok(hit, "no redirect matches");
       assert.equal(redirectIdFor(hit.rule), disposition.rule, "a different rule matches first");
       assert.equal(hit.destination, disposition.destination);
@@ -138,6 +150,98 @@ void describe("redirect rows hit their rule and land on an app route", () => {
       assert.ok(resolveAppRoute(hit.destination), `no app route answers ${hit.destination}`);
     });
   }
+});
+
+void describe("customer recovery links", () => {
+  const links = [
+    ["/invoices", "/invoices"],
+    ["/Invoices", "/invoices"],
+    ["/workshop/invoice", "/invoices"],
+    ["/workshop/claude-code/invoice", "/invoices"],
+    ["/workshop/cursor/invoice", "/invoices"],
+    ["/gifts/claim", "/gifts/claim"],
+    ["/account-ownership-transfer", "/account-ownership-transfer"],
+  ] as const;
+
+  void test("IDs never reach HTML, referrers, or sign-in, even with a trailing slash", () => {
+    for (const [base, to] of links) {
+      for (const id of ["synthetic", "synthetic%40example.invalid", "%3Csynthetic%3E"]) {
+        for (const suffix of ["", "/"]) {
+          const path = `${base}/${id}${suffix}?callbackUrl=//other.invalid&key=synthetic`;
+          assert.equal(firstMatch(redirects, path), undefined, path);
+          for (const method of ["GET", "HEAD"]) {
+            const response = proxy(new NextRequest(`https://untrusted.invalid${path}`, { method }));
+            assert.equal(response.status, 307, path);
+            assert.equal(
+              response.headers.get("location"),
+              new URL(to, process.env["NEXT_PUBLIC_APP_URL"] || "https://egghead.io").href,
+            );
+            assert.equal(response.headers.get("cache-control"), "no-store");
+            assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+            assert.equal(response.headers.get("x-robots-tag"), "noindex, nofollow");
+            assert.equal(response.body, null);
+          }
+        }
+      }
+    }
+  });
+
+  void test("Next passes the original query and Flight header to the proxy", () => {
+    assert.equal(nextConfig.skipProxyUrlNormalize, true);
+  });
+
+  void test("clean pages strip queries except for Next's Flight cache key", () => {
+    for (const page of [
+      "/invoices",
+      "/gifts/claim",
+      "/account-ownership-transfer",
+      "/confirm/forever",
+      "/pricing/forever",
+    ]) {
+      assert.equal(resolveAppRoute(page), page);
+      const url = `https://egghead.io${page}`;
+      assert.equal(proxy(new NextRequest(url)).headers.get("x-middleware-next"), "1");
+      const flight = proxy(new NextRequest(url + "?_rsc=x", { headers: { RSC: "1" } }));
+      assert.equal(flight.headers.get("x-middleware-next"), "1");
+      for (const [suffix, init] of [
+        ["?_rsc=x", {}],
+        ["?_rsc=x", { headers: { RSC: "0" } }],
+        ["?_rsc=x&_rsc=y", { headers: { RSC: "1" } }],
+        ["?_rsc=x&token=synthetic", { headers: { RSC: "1" } }],
+        ["?token=synthetic", {}],
+        ["/?token=synthetic", {}],
+      ] as const) {
+        assert.equal(firstMatch(redirects, page + suffix), undefined);
+        const response = proxy(new NextRequest(url + suffix, init));
+        assert.equal(response.status, 307);
+        const location = new URL(response.headers.get("location") ?? "");
+        assert.equal(location.pathname + location.search, page);
+      }
+    }
+  });
+
+  void test("leaves actions, writes, unrelated paths and checkout alone", () => {
+    for (const [base] of links) {
+      const url = `https://egghead.io${base}/synthetic`;
+      for (const init of [{ method: "POST" }, { headers: { "next-action": "synthetic" } }]) {
+        assert.equal(proxy(new NextRequest(url, init)).headers.get("x-middleware-next"), "1");
+      }
+    }
+    for (const path of [
+      "/invoices/a/b",
+      "/gifts/claim/a/b",
+      "/account-ownership-transfer/a/b",
+      "/workshop/other/invoice/a",
+      "/pricing?checkout=team",
+      "/checkout/support",
+      "/confirm/membership",
+    ]) {
+      assert.equal(
+        proxy(new NextRequest(`https://egghead.io${path}`)).headers.get("x-middleware-next"),
+        "1",
+      );
+    }
+  });
 });
 
 void describe("native signup pages are not legacy signup topics", () => {
