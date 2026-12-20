@@ -1,0 +1,52 @@
+{
+  "web": {
+    "product": "synthetic-pro",
+    "discounts": [
+      {
+        "selection": "coupon:SAVE",
+        "interval": "monthly",
+        "coupon": "synthetic",
+        "amount": {
+          "amountOffCents": 999
+        },
+        "duration": {
+          "kind": "once"
+        },
+        "expiresAt": null
+      }
+    ]
+  },
+  "builder": {
+    "product": "synthetic-pro",
+    "discounts": [
+      {
+        "selection": "coupon:SAVE",
+        "interval": "monthly",
+        "coupon": "synthetic",
+        "amount": {
+          "amountOffCents": 999
+        },
+        "duration": {
+          "kind": "once"
+        },
+        "expiresAt": null
+      }
+    ]
+  },
+  "coupons": [
+    {
+      "id": "synthetic",
+      "valid": true,
+      "livemode": false,
+      "amount_off": 999,
+      "currency": "usd",
+      "percent_off": null,
+      "duration": "once",
+      "duration_in_months": null,
+      "redeem_by": null,
+      "applies_to": {
+        "products": ["synthetic-pro"]
+      }
+    }
+  ]
+}
