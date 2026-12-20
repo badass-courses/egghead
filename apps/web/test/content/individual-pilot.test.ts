@@ -378,6 +378,13 @@ it.each([
   ["card updates", { payment_method_update: { enabled: true } }],
   ["invoice history", { invoice_history: { enabled: true } }],
   ["customer updates", { customer_update: { enabled: true } }],
+  [
+    "cancel off",
+    { subscription_cancel: { ...cancelConfig.features.subscription_cancel, enabled: false } },
+  ],
+  // A feature Stripe adds later must read back off.
+  ["an unknown feature on", { subscription_pause: { enabled: true } }],
+  ["an unknown feature without a flag", { subscription_pause: {} }],
 ])("refuses a cancel profile with %s", async (_, features) => {
   const { stripe, settings, open } = fixture();
   settings.mockResolvedValueOnce({
@@ -391,6 +398,9 @@ it.each([
   ["the Manage label", { metadata: config.metadata }],
   ["the account default", { is_default: true }],
   ["another id", { id: "bpc_other" }],
+  ["an inactive profile", { active: false }],
+  ["a test-mode profile", { livemode: false }],
+  ["another return URL", { default_return_url: "https://example.invalid/profile" }],
 ])("refuses a cancel profile with %s", async (_, patch) => {
   const { stripe, settings } = fixture();
   settings.mockResolvedValueOnce({ ...cancelConfig, ...patch });
@@ -456,3 +466,23 @@ it("asks the production builder for the cancel flow and nothing else", async () 
   ]);
   expect(open).not.toHaveBeenCalled();
 });
+
+it.each([undefined, "cancel" as const])(
+  "accepts an unknown portal feature only when it is off (flow %s)",
+  async (flow) => {
+    const { stripe, settings } = fixture();
+    const base = flow === "cancel" ? cancelConfig : config;
+    settings.mockResolvedValueOnce({
+      ...base,
+      features: { ...base.features, subscription_pause: { enabled: false } },
+    });
+    await expect(membershipPortalConfiguration(stripe, flow)).resolves.toMatchObject({
+      configuration: base.id,
+    });
+    settings.mockResolvedValueOnce({
+      ...base,
+      features: { ...base.features, subscription_pause: { enabled: true } },
+    });
+    await expect(membershipPortalConfiguration(stripe, flow)).rejects.toThrow("Unsafe");
+  },
+);

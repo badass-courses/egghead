@@ -61,8 +61,8 @@ export async function adoptedPortal(
 		refuse()
 	const named = subscription.metadata['userId']
 	if (named !== undefined && named !== input.userId) refuse()
-	// Nothing to cancel once a cancel is scheduled; the regular portal can undo it.
-	// The cancel flow is only for a plan Stripe's portal won't cancel: past_due.
+	// The cancel flow is only for a plan Stripe's portal won't cancel: past_due,
+	// with no cancel already scheduled (the regular portal can undo that one).
 	if (input.flow === 'cancel' && (subscription.status !== 'past_due' || subscription.cancel_at_period_end))
 		refuse()
 	return openPortalSession(

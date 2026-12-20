@@ -92,22 +92,25 @@ const portalSettings = (flow: PortalFlow) =>
     is_default: z.literal(false),
     default_return_url: z.string(),
     metadata: z.object({ egghead_portal: z.string() }),
-    features: z.object({
-      // Manage cancels at period end. The past_due cancel profile cancels
-      // immediately, which turns off collection of the failed renewal (Stripe,
-      // subscription statuses: canceled), and offers nothing else.
-      subscription_cancel: z.object({
-        enabled: z.literal(true),
-        mode: z.literal(flow === "cancel" ? "immediately" : "at_period_end"),
-        proration_behavior: z.literal("none"),
-        // Stripe needs reason options on every profile; the cancel one must not ask.
-        cancellation_reason: flow === "cancel" ? disabled : z.unknown().optional(),
-      }),
-      payment_method_update: flow === "cancel" ? disabled : enabled,
-      subscription_update: disabled,
-      customer_update: disabled,
-      invoice_history: disabled,
-    }),
+    features: z
+      .object({
+        // Manage cancels at period end. The past_due cancel profile cancels
+        // immediately, which turns off collection of the failed renewal (Stripe,
+        // subscription statuses: canceled), and offers nothing else.
+        subscription_cancel: z.object({
+          enabled: z.literal(true),
+          mode: z.literal(flow === "cancel" ? "immediately" : "at_period_end"),
+          proration_behavior: z.literal("none"),
+          // Stripe needs reason options on every profile; the cancel one must not ask.
+          cancellation_reason: flow === "cancel" ? disabled : z.unknown().optional(),
+        }),
+        payment_method_update: flow === "cancel" ? disabled : enabled,
+        subscription_update: disabled,
+        customer_update: disabled,
+        invoice_history: disabled,
+        // A portal feature Stripe adds later must read back off.
+      })
+      .catchall(disabled),
   });
 
 /** The pinned profile for one flow, read back. Never Stripe's account default,

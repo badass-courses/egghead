@@ -10,6 +10,23 @@ function refuse(): never {
 
 export type PortalFlow = 'cancel' | undefined
 
+const KNOWN_FEATURES = new Set([
+	'customer_update',
+	'invoice_history',
+	'payment_method_update',
+	'subscription_cancel',
+	'subscription_update',
+])
+/** A portal feature Stripe adds later must read back off: anything else on,
+ * or not shaped as `{ enabled: false }`, refuses the profile. */
+function unknownFeatureOn(features: object) {
+	return Object.entries(features).some(
+		([name, value]: [string, unknown]) =>
+			!KNOWN_FEATURES.has(name) &&
+			!(typeof value === 'object' && value !== null && Reflect.get(value, 'enabled') === false)
+	)
+}
+
 const minted = Symbol('pinned portal profile')
 /** A portal configuration read back and checked for exactly one flow. Only
  * `checkProfile` can make one, so a session never opens on an unchecked or
@@ -54,7 +71,8 @@ export function checkProfile(
 		(cancel && f.subscription_cancel.cancellation_reason.enabled) ||
 		f.customer_update.enabled ||
 		f.invoice_history.enabled ||
-		f.subscription_update.enabled
+		f.subscription_update.enabled ||
+		unknownFeatureOn(f)
 	)
 		refuse()
 	return new PinnedProfile(minted, row.id, flow)
