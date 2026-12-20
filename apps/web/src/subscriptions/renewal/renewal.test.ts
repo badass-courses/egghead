@@ -159,6 +159,45 @@ describe("Rails Chicago calendar and eligibility", () => {
   });
 });
 
+const sender = {
+  EGGHEAD_RUNTIME: "production",
+  VERCEL_ENV: "production",
+  VERCEL_PROJECT_ID: "prj_T1t8OV2WYbs0KFfbaAPEYKl6OIDC",
+  VERCEL_PROJECT_NAME: "egghead-web",
+  VERCEL_PROJECT_PRODUCTION_URL: "egghead.io",
+  SEND_EMAILS: "true",
+  EGGHEAD_RENEWAL_SEND_ENABLED: "true",
+};
+
+describe("renewal sender", () => {
+  it("requires egghead-web production, with or without the optional project name", () => {
+    expect(renewalSendingEnabled(sender)).toBe(true);
+    expect(renewalSendingEnabled({ ...sender, VERCEL_PROJECT_NAME: undefined })).toBe(true);
+    expect(
+      renewalSendingEnabled({ SEND_EMAILS: "true", EGGHEAD_RENEWAL_SEND_ENABLED: "true" }),
+    ).toBe(false);
+  });
+  it.each([
+    ["EGGHEAD_RENEWAL_SEND_ENABLED", undefined],
+    ["EGGHEAD_RENEWAL_SEND_ENABLED", "false"],
+    ["SEND_EMAILS", undefined],
+    ["SEND_EMAILS", "false"],
+    ["EGGHEAD_RUNTIME", undefined],
+    ["EGGHEAD_RUNTIME", "beta"],
+    ["EGGHEAD_RUNTIME", "local"],
+    ["VERCEL_ENV", undefined],
+    ["VERCEL_ENV", "preview"],
+    ["VERCEL_PROJECT_ID", undefined],
+    ["VERCEL_PROJECT_ID", "prj_other"],
+    ["VERCEL_PROJECT_NAME", "beta-egghead"],
+    ["VERCEL_PROJECT_NAME", "egghead-login-canary"],
+    ["VERCEL_PROJECT_NAME", "course-builder-egghead"],
+    ["VERCEL_PROJECT_PRODUCTION_URL", "beta.egghead.io"],
+  ] as const)("refuses %s=%s even with the other settings approved", (key, value) => {
+    expect(renewalSendingEnabled({ ...sender, [key]: value })).toBe(false);
+  });
+});
+
 describe("durable attempt", () => {
   it("default off never reads Stripe, DB or mail; function carries the exact Chicago cron", async () => {
     const { deps, planned, send } = setup();
@@ -168,16 +207,6 @@ describe("durable attempt", () => {
     });
     expect(await attemptRenewal(deps, planned, day)).toBe("disabled");
     expect(send).not.toHaveBeenCalled();
-    vi.stubEnv("EGGHEAD_RUNTIME", "production");
-    expect(renewalSendingEnabled({})).toBe(false);
-    expect(renewalSendingEnabled({ EGGHEAD_RENEWAL_SEND_ENABLED: "true" })).toBe(false);
-    expect(
-      renewalSendingEnabled({ EGGHEAD_RENEWAL_SEND_ENABLED: "true", SEND_EMAILS: "true" }),
-    ).toBe(true);
-    vi.stubEnv("EGGHEAD_RUNTIME", "beta");
-    expect(
-      renewalSendingEnabled({ EGGHEAD_RENEWAL_SEND_ENABLED: "true", SEND_EMAILS: "true" }),
-    ).toBe(false);
     expect(RENEWAL_CRON).toBe("TZ=America/Chicago 10 0 * * *");
   });
   it("claims before send and concurrent duplicate never sends twice", async () => {
@@ -354,9 +383,7 @@ describe("subscription-renewal tombstone exception", () => {
     expect(await suppressed(owner.email)).toBe(true);
   });
   it("named transport suppresses old/active tombstones, permits a new post-lift purchase, and has no generic override", async () => {
-    vi.stubEnv("EGGHEAD_RUNTIME", "production");
-    vi.stubEnv("SEND_EMAILS", "true");
-    vi.stubEnv("EGGHEAD_RENEWAL_SEND_ENABLED", "true");
+    for (const [key, value] of Object.entries(sender)) vi.stubEnv(key, value);
     vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "synthetic-key");
     const fetchEmail = vi.fn(async () =>
       Response.json({ ErrorCode: 0, MessageID: "synthetic-message" }),

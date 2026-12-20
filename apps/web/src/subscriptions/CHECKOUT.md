@@ -129,7 +129,10 @@ change DNS, grant team seats or replace imported subscription grants.
    deployment for the next step.
 8. **Sync Inngest after enabling the writer.** Check for pending imported
    grant recoveries first. Sync also registers the hourly grant recovery
-   and daily renewal jobs. Keep `EGGHEAD_RENEWAL_SEND_ENABLED` off.
+   and daily renewal jobs. Only egghead-web production can send renewal notices.
+   Keep `EGGHEAD_RENEWAL_SEND_ENABLED` off until [separate approval](renewal/README.md#operator-activation-separately-approved).
+   Turn off Stripe’s upcoming-renewal email in the same step as enabling
+   these notices. Enabling them leaves checkout open.
    Sync app `egghead-web` at `/api/inngest` and verify both
    `stripe-subscription-checkout-session-completed` and
    `egghead-stripe-customer-subscription-updated` on this exact deployment.

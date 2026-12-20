@@ -7,7 +7,7 @@ import { FixedMessageError } from "./alerts";
 
 // Project identity survives alias changes. Preview builds and the beta project
 // cannot acquire production write access by setting EGGHEAD_RUNTIME alone.
-const WEB_PROJECT = "prj_T1t8OV2WYbs0KFfbaAPEYKl6OIDC";
+export const WEB_PROJECT = "prj_T1t8OV2WYbs0KFfbaAPEYKl6OIDC";
 type Environment = Record<string, string | undefined>;
 
 export function productionWriterRequested(env: Environment = process.env) {
@@ -116,7 +116,6 @@ export function productionSalesConfigured(env: Environment) {
       /^[a-f0-9]{64}$/.test(env["SUBSCRIPTION_BUILDER_HMAC_KEY"] ?? "") &&
       loginOnlyRequested(env) &&
       env["EGGHEAD_FREE_MODE"] !== "1" &&
-      env["EGGHEAD_RENEWAL_SEND_ENABLED"] !== "true" &&
       sameMysqlTarget(auth, reader) &&
       decodeURIComponent(auth.username) !== decodeURIComponent(reader.username) &&
       env["AUTH_SECRET"]?.trim() &&

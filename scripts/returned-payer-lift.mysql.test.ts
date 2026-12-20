@@ -224,6 +224,10 @@ await test("native MySQL: fresh proof, lift-only update, audit, retry, rollback 
         const names = [
           "DATABASE_URL",
           "EGGHEAD_RUNTIME",
+          "VERCEL_ENV",
+          "VERCEL_PROJECT_ID",
+          "VERCEL_PROJECT_NAME",
+          "VERCEL_PROJECT_PRODUCTION_URL",
           "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY",
           "SEND_EMAILS",
           "EGGHEAD_RENEWAL_SEND_ENABLED",
@@ -330,6 +334,13 @@ await test("native MySQL: fresh proof, lift-only update, audit, retry, rollback 
             subject: "caller template",
             html: "caller body",
           };
+          assert.deepEqual(await sendRenewalNotice(callerInput), { status: "disabled" });
+          // Simulate the approved sender only for the mocked transport on the open local DB.
+          process.env["EGGHEAD_RUNTIME"] = "production";
+          process.env["VERCEL_ENV"] = "production";
+          process.env["VERCEL_PROJECT_ID"] = "prj_T1t8OV2WYbs0KFfbaAPEYKl6OIDC";
+          process.env["VERCEL_PROJECT_NAME"] = "egghead-web";
+          process.env["VERCEL_PROJECT_PRODUCTION_URL"] = "egghead.io";
           assert.deepEqual(await sendRenewalNotice(callerInput), { status: "sent" });
           assert.equal(sends, 1);
           assert.equal(envelope.includes("caller template"), false);
