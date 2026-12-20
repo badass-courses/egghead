@@ -1,3 +1,4 @@
+import { returnQuery } from "./content-return";
 import type { TeamCheckoutRequest, TeamExpiryRequest } from "./membership-request";
 
 // The current public Pro prices, checked against Stripe and /api/pricing.
@@ -89,6 +90,7 @@ export function hostedMembershipCheckout({
   quantity,
   origin,
   live,
+  returnTo,
   discount,
 }: {
   userId: string;
@@ -102,8 +104,10 @@ export function hostedMembershipCheckout({
   quantity: number;
   origin: string;
   live: boolean;
+  returnTo?: string | undefined;
   discount?: { coupon: string; snapshot: string };
 }) {
+  const suffix = returnQuery(returnTo);
   const metadata = {
     site: "egghead.io",
     country,
@@ -128,8 +132,8 @@ export function hostedMembershipCheckout({
     client_reference_id: userId,
     metadata,
     subscription_data: { metadata },
-    success_url: `${origin}/thanks/subscription?session_id={CHECKOUT_SESSION_ID}`,
-    cancel_url: `${origin}/pricing?${live ? "checkout=individual&" : ""}cancelled=1`,
+    success_url: `${origin}/thanks/subscription?session_id={CHECKOUT_SESSION_ID}${suffix}`,
+    cancel_url: `${origin}/pricing?${live ? "checkout=individual&" : ""}cancelled=1${suffix}`,
   };
 }
 

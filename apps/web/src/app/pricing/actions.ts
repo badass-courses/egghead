@@ -1,5 +1,6 @@
 "use server";
 
+import { contentReturnPath } from "@egghead/core/content-return";
 import { teamAction } from "./team-action";
 import { teamEntryReady } from "../../subscriptions/team-review";
 import { startSignupQuote } from "../../signup/signup-discount";
@@ -34,9 +35,12 @@ export async function startSubscriptionCheckout(formData: FormData) {
   if (formData.has("orderKey") || formData.getAll("checkout").includes("team"))
     await teamAction(formData, "signed");
   const offer = formData.get("checkout");
+  const paths = formData.getAll("returnTo");
+  const returnTo = paths.length === 1 ? contentReturnPath(paths[0]) : null;
   // A submitted form may predate a pause. Refuse the pilot action before
   // auth, data access or a provider call, including on an empty preview.
-  if (offer === "individual" && !subscriptionCheckoutReady()) redirect(individualPricing());
+  if (offer === "individual" && !subscriptionCheckoutReady())
+    redirect(individualPricing(null, "start", returnTo));
   const requestHeaders = await headers();
   // Only the configured deployment can accept its checkout form. A request
   // header may veto a sale, never choose the destination.
@@ -45,18 +49,22 @@ export async function startSubscriptionCheckout(formData: FormData) {
     process.env["EGGHEAD_RUNTIME"] === "production" &&
     `https://${requestHeaders.get("host")}` !== process.env["NEXT_PUBLIC_APP_URL"]
   )
-    redirect(individualPricing());
+    redirect(individualPricing(null, "start", returnTo));
   const priceId = formData.get("priceId");
   const plan =
     typeof priceId === "string" && priceId.startsWith("egghead-pro-")
       ? individualPlan(priceId.slice("egghead-pro-".length))
       : null;
   const failureUrl =
-    offer === "individual" ? individualPricing(plan) + "&error=" : "/pricing?error=";
+    offer === "individual" || returnTo
+      ? individualPricing(plan, "start", returnTo) + "&error="
+      : "/pricing?error=";
   const user = await getCurrentUser();
   if (!user?.id)
     redirect(
-      offer === "individual" ? individualSignIn(plan, "resume") : "/login?callbackUrl=/pricing",
+      offer === "individual"
+        ? individualSignIn(plan, "resume", returnTo)
+        : "/login?callbackUrl=/pricing",
     );
   if (!user.email) redirect(failureUrl + "missing-email");
   const parsed = parseCheckoutSelection(formData);
@@ -75,6 +83,7 @@ export async function startSubscriptionCheckout(formData: FormData) {
   try {
     result = await createMembershipCheckout({
       ...parsed.selection,
+      ...(returnTo ? { returnTo } : {}),
       offer,
       ...(discounted ? { discount: { selection: selections[0], key: keys[0] } } : {}),
       quotedCents: formData.get("quotedCents"),
@@ -92,7 +101,7 @@ export async function startSubscriptionCheckout(formData: FormData) {
   }
   if (result.status === "refused") {
     if (result.reason === "contact-support") redirect("/checkout/support");
-    if (result.reason === "already-covered") redirect("/courses");
+    if (result.reason === "already-covered") redirect(returnTo ?? "/courses");
     if (result.reason === "existing") redirect("/thanks/subscription?existing=true");
     redirect(failureUrl + result.reason);
   }

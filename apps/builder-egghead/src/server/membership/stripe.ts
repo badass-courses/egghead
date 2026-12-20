@@ -231,6 +231,7 @@ export async function runPayment(
 		verifyStripeCoupon(coupon, terms, true, env['EGGHEAD_PRO_PRODUCT'] ?? '')
 	}
 	const params = hostedMembershipCheckout({
+		returnTo: input.returnTo,
 		...(terms ? { discount: { coupon: terms.coupon, snapshot: JSON.stringify(terms) } } : {}),
 		userId: input.userId,
 		organizationId: input.organizationId,

@@ -1,3 +1,5 @@
+import { contentReturnPath } from "@egghead/core/content-return";
+import { checkoutConfirmation } from "../../subscriptions/confirmation-path";
 import { discountCountry, displayDiscount } from "../../subscriptions/discount-pricing";
 import Link from "next/link";
 import { headers } from "next/headers";
@@ -33,9 +35,11 @@ type PricingProps = {
 };
 
 function ClosedMembershipPricing({
+  returnTo,
   team = false,
   paused = false,
 }: {
+  returnTo?: string | null;
   team?: boolean;
   paused?: boolean;
 }) {
@@ -55,7 +59,10 @@ function ClosedMembershipPricing({
         </p>
       ) : null}
       {authEnabled ? (
-        <Link className="text-center underline" href="/login">
+        <Link
+          className="text-center underline"
+          href={returnTo ? "/login?callbackUrl=" + encodeURIComponent(returnTo) : "/login"}
+        >
           Sign in
         </Link>
       ) : null}
@@ -100,13 +107,14 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   const checkoutAvailable = await subscriptionCheckoutAtRequest();
   // No product/price, account or Stripe reads are needed to announce closed sales.
   const query = await searchParams;
+  const returnTo = contentReturnPath(query["returnTo"]);
   const team = query["checkout"] === "team";
   const individual = productionWriterRequested();
   const apex = isMembershipApex();
   const selector = query["checkout"];
   const teamsOpen = checkoutAvailable && teamEntryReady();
   if (!membershipWritesAllowed() || (individual && !checkoutAvailable))
-    return <ClosedMembershipPricing paused={apex} team={team} />;
+    return <ClosedMembershipPricing returnTo={returnTo} paused={apex} team={team} />;
   if (team && !teamsOpen) return <ClosedMembershipPricing team />;
   // Classic links on the apex must not restart a failed guest signup.
   const classic = apex && selector === "classic";
@@ -120,7 +128,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
         <h1 className="text-center text-3xl font-black">Choose your membership</h1>
         <Link
           className="text-center underline"
-          href={individualPricing(individualPlan(query["plan"]))}
+          href={individualPricing(individualPlan(query["plan"]), "start", returnTo)}
         >
           Individual Pro
         </Link>
@@ -139,7 +147,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   )
     return <ClosedMembershipPricing />;
   if (typeof query["session_id"] === "string")
-    redirect(`/thanks/subscription?session_id=${encodeURIComponent(query["session_id"])}`);
+    redirect(checkoutConfirmation(query["session_id"], returnTo));
   const [products, user] = await Promise.all([getActiveMembershipProducts(), getCurrentUser()]);
   const [currentSubscription, teamSubscription, libraryAccess] = user?.id
     ? await Promise.all([
@@ -265,9 +273,13 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
           <p className="font-extrabold text-sage-foreground">Your account already has access.</p>
           <Link
             className="press inline-flex items-center justify-center rounded-xl border border-border-strong bg-surface-grad px-7 pt-[15px] pb-[13px] font-extrabold shadow-btn-ghost"
-            href={teamSubscription ? "/team" : "/courses"}
+            href={teamSubscription ? "/team" : (libraryAccess && returnTo) || "/courses"}
           >
-            {teamSubscription ? "Manage team seats" : "Browse courses"}
+            {teamSubscription
+              ? "Manage team seats"
+              : libraryAccess && returnTo
+                ? "Continue learning"
+                : "Browse courses"}
           </Link>
           {individual ? (
             <Link className="underline" href="/profile">
@@ -302,7 +314,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
       ) : unavailablePlan ? (
         <p className="text-center">
           That billing option is unavailable.{" "}
-          <Link className="underline" href={individualPricing()}>
+          <Link className="underline" href={individualPricing(null, "start", returnTo)}>
             See available plans
           </Link>
         </p>
@@ -319,6 +331,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
         <div aria-label="Subscription options" className="mx-auto w-full max-w-[32rem]">
           <SubscriptionOptions
             key={selection?.priceId ?? "default"}
+            returnTo={returnTo}
             individual={individual || country !== null}
             // Native signup replaces the new-account handoff to egghead.io.
             allowClassic={!apex && !teamsOpen && !user && !interrupted && !nativeSignup}

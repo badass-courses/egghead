@@ -77,6 +77,7 @@
     "workshop:boundaries": "tsx scripts/workshop-boundaries.ts",
     "workshop:test": "vitest run packages/workshops/test packages/workshop-catalog/test",
     "discounts:test": "vitest run packages/discounts/test",
+    "test:rails-unreachable": "pnpm --filter @egghead/web exec vitest run test/content/rails-unreachable-exit.test.ts",
     "test": "pnpm workshop:test && pnpm discounts:test",
     "workshop:mysql-test": "vitest run packages/workshop-catalog/integration/mysql.test.ts",
     "workshops:test": "pnpm --filter @egghead/builder typecheck:workshops && pnpm --filter @egghead/core test && pnpm --filter @egghead/builder test && pnpm workshops:preview:contract && pnpm workshops:checkout:contract",

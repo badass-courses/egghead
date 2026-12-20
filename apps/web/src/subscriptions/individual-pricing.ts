@@ -1,3 +1,4 @@
+import { contentReturnPath, returnQuery } from "@egghead/core/content-return";
 import type { ProInterval } from "./public-offer";
 
 // The handoff carries only a display preference. The live catalogue and
@@ -6,11 +7,16 @@ export function individualPlan(value: unknown): ProInterval | null {
   return value === "monthly" || value === "quarterly" || value === "annual" ? value : null;
 }
 
-export function individualPricing(plan?: ProInterval | null, intent: "start" | "resume" = "start") {
+export function individualPricing(
+  plan?: ProInterval | null,
+  intent: "start" | "resume" = "start",
+  returnTo?: string | null,
+) {
   return (
     "/pricing?checkout=individual" +
     (plan ? `&plan=${plan}` : "") +
-    (intent === "resume" ? "&resume=1" : "")
+    (intent === "resume" ? "&resume=1" : "") +
+    returnQuery(returnTo)
   );
 }
 
@@ -27,9 +33,10 @@ export function discountQuery(selection?: string) {
 export function individualSignIn(
   plan?: ProInterval | null,
   intent: "start" | "resume" = "start",
+  returnTo?: string | null,
   selection?: string,
 ) {
-  return `/login?callbackUrl=${encodeURIComponent(individualPricing(plan, intent) + discountQuery(selection))}`;
+  return `/login?callbackUrl=${encodeURIComponent(individualPricing(plan, intent, returnTo) + discountQuery(selection))}`;
 }
 
 // Only the initial visit may offer signup elsewhere. If a submitted form
@@ -41,15 +48,18 @@ export function membershipLogin(callback: string) {
     )
   )
     return { signup: null };
-  if (
-    /^\/pricing\?checkout=individual&plan=(monthly|quarterly|annual)&(ppp=1|coupon=[A-Za-z0-9_-]{1,64})$/.test(
-      callback,
-    )
-  )
-    return { signup: null };
+  if (!callback.startsWith("/pricing?checkout=individual")) return null;
+  const returnTo = contentReturnPath(new URLSearchParams(callback.split("?")[1]).get("returnTo"));
   for (const plan of [null, "monthly", "quarterly", "annual"] as const) {
-    if (callback === individualPricing(plan)) return { signup: classicPricing(plan) };
-    if (callback === individualPricing(plan, "resume")) return { signup: null };
+    const start = individualPricing(plan, "start", returnTo);
+    if (callback === start) return { signup: classicPricing(plan) };
+    if (
+      plan &&
+      callback.startsWith(start) &&
+      /^&(ppp=1|coupon=[A-Za-z0-9_-]{1,64})$/.test(callback.slice(start.length))
+    )
+      return { signup: null };
+    if (callback === individualPricing(plan, "resume", returnTo)) return { signup: null };
   }
   return null;
 }

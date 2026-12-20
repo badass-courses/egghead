@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
+  ready: vi.fn(),
   execute: vi.fn(),
   end: vi.fn(),
   currentUser: vi.fn(),
@@ -14,6 +15,9 @@ const mocks = vi.hoisted(() => ({
   railsTransport: vi.fn(),
 }));
 
+vi.mock("../../src/subscriptions/configuration", () => ({
+  subscriptionCheckoutReady: mocks.ready,
+}));
 vi.mock("../../src/access/evaluate", () => ({
   readAccessEntitlementsForUser: mocks.entitlementLookup,
   evaluateContentAccessForUser: mocks.evaluateAccess,
@@ -63,6 +67,7 @@ beforeEach(() => {
   // No live Rails client exists in this app. Watch its network transport
   // rather than inventing a client dependency purely to make a mock pass.
   vi.stubGlobal("fetch", mocks.railsTransport);
+  mocks.ready.mockReturnValue(false);
   mocks.currentUser.mockResolvedValue(null);
   mocks.currentUserFromRequest.mockResolvedValue({
     contentAccess: { granted: false, reason: "denied" },
@@ -223,4 +228,30 @@ it("keeps a free-forever course lesson on the free path even with older pro inte
   expect(lesson.freeForever).toBe(true);
   expect(html).toContain("lesson-video");
   expect(mocks.currentUserFromRequest).not.toHaveBeenCalled();
+});
+
+it("offers Pro on the gated lesson only while sales are open, then plays after access is granted", async () => {
+  const fields = { isProContent: true };
+  const closed = await playback(fields, true);
+  expect(closed.html).toContain('href="/login?callbackUrl=%2Fsynthetic-course%2Fsynthetic-lesson"');
+  expect(closed.html).not.toContain("/pricing");
+  mocks.ready.mockReturnValue(true);
+  const gated = await playback(fields, true);
+  expect(gated.html).toContain('data-access-cta="pro-upgrade"');
+  expect(gated.html).toContain(
+    'href="/pricing?checkout=individual&amp;returnTo=%2Flessons%2Fsynthetic-lesson"',
+  );
+  expect(gated.html).not.toContain("lesson-video");
+  mocks.currentUserFromRequest.mockResolvedValue({ contentAccess: { granted: true } });
+  expect((await playback(fields, true)).html).toContain("lesson-video");
+});
+
+it("keeps the anonymous limit on sign-in even while checkout is open", async () => {
+  mocks.ready.mockReturnValue(true);
+  mocks.anonymousAccess.mockResolvedValue({ canWatch: false });
+  const { html } = await playback({ isProContent: false });
+  expect(html).toContain('data-access-cta="anonymous-limit-login"');
+  expect(html).toContain('href="/login?callbackUrl=%2Fsynthetic-lesson"');
+  expect(html).not.toContain("/pricing");
+  expect(mocks.ready).not.toHaveBeenCalled();
 });

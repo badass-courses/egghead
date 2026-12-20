@@ -15,8 +15,10 @@ import type { ProInterval } from "../../subscriptions/public-offer";
 export function NativeSignupForm({
   plan,
   discount,
+  returnTo,
   team,
 }: {
+  returnTo?: string | null;
   team?: TeamReview;
   discount?: DisplayDiscount | null | undefined;
   plan: ProInterval | null | undefined;
@@ -79,7 +81,9 @@ export function NativeSignupForm({
       </Button>
       <Link
         className="text-center text-sm underline"
-        href={team ? teamSignIn(team) : individualSignIn(plan, "start", discount?.selection)}
+        href={
+          team ? teamSignIn(team) : individualSignIn(plan, "start", returnTo, discount?.selection)
+        }
       >
         Already have an account? Sign in
       </Link>

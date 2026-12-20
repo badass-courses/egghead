@@ -32,17 +32,17 @@ These counts are asserted against `routeInventoryCounts()` by `route-parity.test
 
 | Class    | Rows | Meaning                                                                                                                   |
 | -------- | ---: | ------------------------------------------------------------------------------------------------------------------------- |
-| served   |   46 | A CourseBuilder route answers the same path. `/privacy`, `/faq` and `/code-of-conduct` were built from egghead-next copy. |
-| redirect |   89 | Moved to a CourseBuilder URL.                                                                                             |
+| served   |   49 | A CourseBuilder route answers the same path. `/privacy`, `/faq` and `/code-of-conduct` were built from egghead-next copy. |
+| redirect |   97 | Moved to a CourseBuilder URL.                                                                                             |
 | retire   |   60 | 410 on purpose.                                                                                                           |
-| build    |   35 | No owner in CourseBuilder yet; see follow-ups.                                                                            |
+| build    |   25 | No owner in CourseBuilder yet; see follow-ups.                                                                            |
 
 ## Behavior to know before the flip
 
 - Trailing slashes: `next.config.ts` sets `skipTrailingSlashRedirect`, and `legacyRedirectsForNextConfig()` puts the trailing-slash redirect back after a trailing-slash copy of each legacy rule, so `/topics/` reaches `/q` in one hop. Check this on a Vercel preview before the flip; local `next start` is the only proof so far.
 - `/articles`, `/articles/<slug>` and `/articles/<slug>/<anything>` go to `/blog` or `/blog/<slug>`. `/blog/<slug>` redirects to the article, including a unique `~suffix` match; an ambiguous or missing slug is a 404.
 - `/blog/<slug>` goes to any public post with that exact slug (article, talk, podcast, case study and so on) at its canonical URL, then to a unique `~suffix` article match. Slugs over 160 characters 404 without a lookup. Suffix misses are cached for minutes, hits for hours.
-- Unknown `/workshop/<id>/<anything>` paths go to `/workshops/<id>` with a 307; workshop invoices, power-user reference pages and their keyframe images stay build rows.
+- Unknown `/workshop/<id>/<anything>` paths go to `/workshops/<id>` with a 307; invoice links go to billing help. Power-user reference pages and their keyframe images stay build rows.
 - egghead-next's own static files (icons, `site.webmanifest`, `opensearch.xml`, `/images`, `/emojis`) are copied into `apps/web/public`. `/tags-sitemap-<n>.xml` and `/bitmovin/*` are retired.
 - `/redirect` goes to `/`. egghead-next's `/redirect` page read no query parameter: it sent visitors to the path in its last-resource cookie, or `/`.
 - Retired APIs answer `OPTIONS` with a 410 and no CORS headers. A browser preflight fails either way; a 204 would only tell non-browser clients the endpoint is alive.
@@ -51,22 +51,23 @@ These counts are asserted against `routeInventoryCounts()` by `route-parity.test
 - Unknown content URLs answer a real 404. A server-side session read in the root layout used to turn every `notFound()` on a `generateStaticParams` route into a 500; the nav now reads account state from `/api/nav-account` in the browser.
 - These pages still answer a soft 200 for unknown ids, because they call `notFound()` inside their own `<Suspense>`: `workshops/[id]`, `workshops/[id]/thanks`, `profile/[publicId]`, `profile`, `team/invite/[token]` and the `local/workshops` pages.
 - Browsers cache 308s indefinitely. Reverting a wrong redirect does not reach visitors who already followed it. Retired 410s are cached for one hour.
-- The FAQ copy is verbatim from egghead-next and still points at dead ends: it links `https://egghead.io/invoices` (a build row that 404s after the flip) and says you can delete your account from your profile, which CourseBuilder cannot do yet. Changing the copy is a pending content decision.
+- The FAQ still links to `/invoices`. Sign-in returns there. Billing owners can open Stripe through their profile. Support handles older and workshop receipts, gift redemption and team ownership transfers.
+- The public proxy returns a temporary redirect for old invoice, gift and transfer links before rendering. It drops the ID and query and sets `no-referrer`. The landing pages are excluded from indexing. The lifetime sale is closed. `/pricing/forever` and `/confirm/forever` explain how to check access. `/forever` still goes to pricing and `/forever/email` goes home.
 - Rolling back: route parity landed as squash merge `4e3af32` (#49). Revert that commit to undo all of it; reverting a later fix commit undoes only that fix.
 - The tests prove a URL reaches a route, not that the route has content. Root slugs such as `/some-course~abc12` always match `/[slug]`, so a redirect to a slug that is not in the database passes and 404s live.
 
 ## Follow-up lanes (build rows)
 
-| Lane                 | Rows | Size (agent-hours) | Notes                                                                                                                                                                  |
-| -------------------- | ---: | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| feeds                |    0 | landed             | Rails course, lesson, pro, playlist and instructor feeds, plus their `.rss` suffixes, are served.                                                                      |
-| instructor-feeds     |    2 | 1                  | `/i/:slug/rss.xml` is served; the Atom and JSON forms are not built.                                                                                                   |
-| commerce-paid-paths  |   13 | 15–25              | Invoices and receipts (the FAQ links `/invoices`), lifetime pages and checkout, workshop invoices, gift claims, email change, and the ownership-transfer accept route. |
-| commerce-cutover     |    1 | in L3/L4           | `/api/stripe/webhook` is a registered Stripe endpoint.                                                                                                                 |
-| saml-sso             |    4 | 10–16, or drop     | Few logins. Needs a build-or-drop decision.                                                                                                                            |
-| downloads            |    2 | 4–6                | Member video and course downloads.                                                                                                                                     |
-| workshop-reference   |    7 | 4–6                | Codex and Software Factory power-user reference pages sold with workshops.                                                                                             |
-| integration-webhooks |    3 | 1–2 plus decisions | Re-point or drop Mux, Deepgram and Transloadit callbacks (L10).                                                                                                        |
-| short-urls           |    1 | 2–3                | `/s/:id`; needs a Rails short-link export.                                                                                                                             |
-| crm-unsubscribe      |    1 | 1–2                | `/unsubscribed` after a Customer.io decision.                                                                                                                          |
-| static-pages         |    1 | 1–2                | `/write-for-egghead` uses form components.                                                                                                                             |
+| Lane                 | Rows | Size (agent-hours) | Notes                                                                                             |
+| -------------------- | ---: | ------------------ | ------------------------------------------------------------------------------------------------- |
+| feeds                |    0 | landed             | Rails course, lesson, pro, playlist and instructor feeds, plus their `.rss` suffixes, are served. |
+| instructor-feeds     |    2 | 1                  | `/i/:slug/rss.xml` is served; the Atom and JSON forms are not built.                              |
+| commerce-paid-paths  |    3 |                    | Legacy transaction receipt redirect, lifetime checkout API and email change.                      |
+| commerce-cutover     |    1 | in L3/L4           | `/api/stripe/webhook` is a registered Stripe endpoint.                                            |
+| saml-sso             |    4 | 10–16, or drop     | Few logins. Needs a build-or-drop decision.                                                       |
+| downloads            |    2 | 4–6                | Member video and course downloads.                                                                |
+| workshop-reference   |    7 | 4–6                | Codex and Software Factory power-user reference pages sold with workshops.                        |
+| integration-webhooks |    3 | 1–2 plus decisions | Re-point or drop Mux, Deepgram and Transloadit callbacks (L10).                                   |
+| short-urls           |    1 | 2–3                | `/s/:id`; needs a Rails short-link export.                                                        |
+| crm-unsubscribe      |    1 | 1–2                | `/unsubscribed` after a Customer.io decision.                                                     |
+| static-pages         |    1 | 1–2                | `/write-for-egghead` uses form components.                                                        |
