@@ -524,6 +524,64 @@ it("shows a zero invoice and links only to the purchased team", async () => {
   expect(pending).not.toContain('href="/team"');
   expect(pending).toContain("Support reference");
 });
+it("shows only the signed-in buyer's confirmed team receipt and keeps guest thanks anonymous", async () => {
+  const sessionId = "cs_test_synthetic";
+  const query = Promise.resolve({ session_id: sessionId, subscription_id: "selected" });
+  const invoice = {
+    number: "TEST-RECEIPT",
+    hosted_invoice_url: "https://invoice.example.invalid/receipt",
+    invoice_pdf: "https://invoice.example.invalid/pdf",
+    status: "paid",
+    currency: "usd",
+    created: 1,
+    lines: { data: [] },
+    total: 100,
+    amount_paid: 100,
+  };
+  f.subscription.mockResolvedValue({ id: "local" });
+  f.team.mockResolvedValue({
+    id: "local",
+    ownerId: owner.id,
+    ownerHasSeat: true,
+    stripeSubscriptionId: "selected",
+    totalSeats: 5,
+  });
+  f.seat.mockResolvedValue(true);
+  f.retrieve.mockResolvedValue({
+    client_reference_id: owner.id,
+    metadata: { productId: "egghead-pro", userId: owner.id, egghead_team: "team-volume-v1" },
+    livemode: true,
+    mode: "subscription",
+    status: "complete",
+    payment_status: "paid",
+    subscription: "selected",
+    invoice,
+  });
+  const receipt = await render(<Thanks searchParams={query} />);
+  const privateFields = [
+    invoice.number,
+    invoice.hosted_invoice_url,
+    invoice.invoice_pdf,
+    'href="/team"',
+  ];
+  for (const field of privateFields) expect(receipt).toContain(field);
+  f.user.mockResolvedValue({ id: "second-owner" });
+  f.team.mockResolvedValue(null);
+  f.subscription.mockResolvedValue(null);
+  f.seat.mockClear();
+  const pending = await render(<Thanks searchParams={query} />);
+  expect(f.subscription).toHaveBeenLastCalledWith("second-owner");
+  expect(f.team).toHaveBeenLastCalledWith("second-owner");
+  expect(f.seat).not.toHaveBeenCalled();
+  f.retrieve.mockClear();
+  const guest = await render(<GuestThanks searchParams={query} />);
+  expect(f.retrieve).not.toHaveBeenCalled();
+  for (const field of [...privateFields, sessionId, "selected"]) {
+    expect(pending).not.toContain(field);
+    expect(guest).not.toContain(field);
+  }
+});
+
 it("drops raw marketing parameters and keeps legacy team hints", () => {
   expect(legacyPricingDestination("/egghead-for-teams", new URLSearchParams("token=ignored"))).toBe(
     TEAM_PRICING,

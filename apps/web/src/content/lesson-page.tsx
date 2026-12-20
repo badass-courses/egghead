@@ -1,6 +1,3 @@
-import { contentReturnPath } from "@egghead/core/content-return";
-import { individualPricing } from "../subscriptions/individual-pricing";
-import { subscriptionCheckoutReady } from "../subscriptions/configuration";
 import { headers } from "next/headers";
 import { freeModeLessonAccess, isEggheadFreeMode } from "../free-mode";
 import Link from "next/link";
@@ -15,6 +12,9 @@ import {
   ResourceListHeaderTitle,
 } from "@egghead/ui/resource-list";
 
+import { isMembershipApex } from "../membership-host";
+import { subscriptionCheckoutReady } from "../subscriptions/configuration";
+import { individualPricing } from "../subscriptions/individual-pricing";
 import { getCurrentUser, getCurrentUserFromRequest } from "../coursebuilder/current-user";
 import {
   ANONYMOUS_LESSON_LIMIT,
@@ -140,6 +140,11 @@ const resolveLessonAccess = cache(async (lesson: LessonForPage) => {
     return {
       accessGranted,
       accessReason: currentUser.contentAccess?.reason ?? "denied",
+      // On the apex, signed-out viewers sign in first on the canonical lesson.
+      offerMembership:
+        !accessGranted &&
+        (!isMembershipApex() || Boolean(currentUser.user)) &&
+        subscriptionCheckoutReady(),
       accessRequired,
       anonymousLimitReached: false,
     };
@@ -161,7 +166,7 @@ export async function LessonPlayerExperience({ lesson }: { lesson: LessonForPage
   // Defence in depth: free mode never opens non-published rows. Staff previews
   // remain in the authenticated builder, not this public player.
   if (isEggheadFreeMode() && !freeModeLessonAccess(lesson.state)) return null;
-  const { accessGranted, accessRequired, anonymousLimitReached } =
+  const { accessGranted, accessRequired, anonymousLimitReached, offerMembership } =
     await resolveLessonAccess(lesson);
   // Access first, sources second: Mux playback is unsigned, so the playback
   // id (and any Mux poster or stream URL) is read only for a granted viewer.
@@ -175,9 +180,6 @@ export async function LessonPlayerExperience({ lesson }: { lesson: LessonForPage
       ? "gated"
       : "unavailable";
 
-  const returnTo = contentReturnPath(lesson.legacyPath);
-  // Gated Pro access has already read request headers in resolveLessonAccess.
-  const upgrade = videoState === "gated" && !anonymousLimitReached && subscriptionCheckoutReady();
   return (
     <>
       {canWatch && playbackId ? (
@@ -212,28 +214,23 @@ export async function LessonPlayerExperience({ lesson }: { lesson: LessonForPage
                   ? `You've watched ${ANONYMOUS_LESSON_LIMIT} lessons. Sign in to keep learning and save them to your account.`
                   : "This lesson is available with an active egghead membership."}
               </p>
-              <Link
-                data-access-cta={
-                  anonymousLimitReached
-                    ? "anonymous-limit-login"
-                    : upgrade
-                      ? "pro-upgrade"
-                      : "login-or-subscribe"
-                }
-                href={
-                  upgrade
-                    ? individualPricing(null, "start", returnTo)
-                    : returnTo
-                      ? `/login?callbackUrl=${encodeURIComponent(returnTo)}`
-                      : "/login"
-                }
-              >
-                {anonymousLimitReached
-                  ? "Sign in to keep learning"
-                  : upgrade
-                    ? "Get Pro"
-                    : "Sign in or subscribe"}
-              </Link>
+              {offerMembership ? (
+                <Link
+                  data-access-cta="pro-upgrade"
+                  href={individualPricing(null, "start", lesson.legacyPath)}
+                >
+                  Get Pro
+                </Link>
+              ) : (
+                <Link
+                  data-access-cta={
+                    anonymousLimitReached ? "anonymous-limit-login" : "login-or-subscribe"
+                  }
+                  href={`/login?${new URLSearchParams({ callbackUrl: lesson.canonicalPath }).toString()}`}
+                >
+                  {anonymousLimitReached ? "Sign in to keep learning" : "Sign in or subscribe"}
+                </Link>
+              )}
             </div>
           ) : videoState === "unavailable" ? (
             <div className="egghead-video-placeholder-content">

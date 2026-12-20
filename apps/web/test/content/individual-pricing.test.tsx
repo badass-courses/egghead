@@ -7,7 +7,8 @@ import {
   decideCheckoutReservation,
   readCheckoutReservation,
 } from "../../src/subscriptions/checkout-reservation";
-import { invalidReturns } from "./invalid-returns";
+import { invalidReturns, unsafeCallbacks } from "./invalid-returns";
+import { offers as discountedOffers } from "../../../../scripts/discounted-pro-offers";
 import * as React from "react";
 import { renderToReadableStream } from "react-dom/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -551,19 +552,44 @@ async function markup(element: React.ReactElement) {
   return new Response(stream).text();
 }
 
+it.each([
+  "/pricing",
+  "/synthetic-course/pro-lesson",
+  "/q/react?sort=recent&page=2#results",
+  "/profile/progress",
+  "/team/invite/example.signature",
+])(
+  "preserves an existing login callback for %s without making it a checkout return",
+  async (path) => {
+    const link = new URL("/login?callbackUrl=" + encodeURIComponent(path), "https://egghead.io");
+    const callback = link.searchParams.get("callbackUrl");
+    expect(safeCallbackPath(callback)).toBe(path);
+    expect(signInLinkNext(callback)).toBe(path);
+    expect(contentReturnPath(callback)).toBeNull();
+    mocks.user.mockResolvedValue({ id: "buyer", access: { granted: false } });
+    expect(await login(path)).toContain('href="' + path.replaceAll("&", "&amp;") + '"');
+  },
+);
+
+it.each(unsafeCallbacks)("rejects unsafe callbacks at both sign-in entries %#", async (value) => {
+  expect(safeCallbackPath(value)).toBe("/");
+  expect(signInLinkNext(value)).toBe("/");
+  const link = await markup(
+    <SignInLinkPage searchParams={Promise.resolve({ t: "a".repeat(43), next: value })} />,
+  );
+  expect(link).toContain('name="next" value="/"');
+  mocks.user.mockResolvedValue({ id: "buyer", access: { granted: false } });
+  expect(await login(value)).not.toContain("<a ");
+});
+
 it.each(invalidReturns)(
-  "discards invalid destination %# at every sign-in and pricing entry",
+  "discards invalid checkout return %# at every sign-in and pricing entry",
   async (value) => {
     expect(contentReturnPath(value)).toBeNull();
-    expect(safeCallbackPath(value)).toBe("/");
-    expect(signInLinkNext(value)).toBe("/");
     const nested = individualPricing("annual") + "&returnTo=" + encodeURIComponent(value);
     expect(safeCallbackPath(nested)).toBe("/");
+    expect(signInLinkNext(nested)).toBe("/");
     const query = { callbackUrl: value, next: value, returnTo: value };
-    const link = await markup(
-      <SignInLinkPage searchParams={Promise.resolve({ t: "a".repeat(43), ...query })} />,
-    );
-    expect(link).toContain('name="next" value="/"');
     vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
     const guest = await markup(
       <SignupCheckoutPage searchParams={Promise.resolve({ t: "synthetic", ...query })} />,
@@ -575,7 +601,7 @@ it.each(invalidReturns)(
       email: "buyer@example.invalid",
       access: { granted: false },
     });
-    expect(await login(value)).not.toContain("<a ");
+    expect(await login(nested)).not.toContain("<a ");
     expect(await page({ checkout: "individual", ...query })).not.toContain('name="returnTo"');
     const fields = form("annual", 150);
     fields.set("returnTo", value);
@@ -597,4 +623,42 @@ it("keeps team welcome and profile destinations separate from lesson returns and
   expect(await page({ checkout: "individual", returnTo: [lesson, lesson] })).not.toContain(
     'name="returnTo"',
   );
+});
+
+for (const { row, country, query, first, subtotal } of discountedOffers) {
+  it(`shows today's price and renewal terms for ${row.interval} ${row.coupon}`, async () => {
+    mocks.user.mockResolvedValue({ id: "buyer" });
+    mocks.headers.mockResolvedValue(new Headers({ "x-vercel-ip-country": country }));
+    vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
+    vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([row]));
+    const html = await page({ checkout: "individual", plan: row.interval, ...query });
+    const today = "$" + (first / 100).toFixed(first % 100 === 0 ? 0 : 2);
+    const full = "$" + (subtotal / 100).toFixed(2);
+    const cadence = { monthly: "month", quarterly: "3 months", annual: "year" }[row.interval];
+    expect(html).toContain(`name="quotedCents" value="${first}"`);
+    expect(html).toContain(`${today} due today`);
+    const renewal =
+      row.duration.kind === "once"
+        ? `Then ${full} every ${cadence}.`
+        : row.duration.kind === "forever"
+          ? `${today} every ${cadence}.`
+          : `${today} every ${cadence} for the first 4 months, then ${full} every ${cadence}.`;
+    expect(html).toContain(renewal);
+  });
+}
+
+it("keeps a discounted buyer with possible prior billing away from both payment paths", async () => {
+  mocks.user.mockResolvedValue({ id: "buyer" });
+  vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
+  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify(discountedOffers.map((offer) => offer.row)));
+  const html = await page({
+    checkout: "individual",
+    plan: "monthly",
+    coupon: "fixed-once",
+    error: "billing-elsewhere",
+  });
+  expect(html).toContain('href="/profile"');
+  expect(html).toContain('href="/checkout/support"');
+  expect(html).not.toContain('name="priceId"');
+  expect(html).not.toContain("checkout=classic");
 });

@@ -8,7 +8,7 @@ import type { Pool } from "mysql2/promise";
 import { assertLocalDockerDatabaseUrl } from "../apps/web/src/db/local-docker";
 
 export const proFixtureProduct = {
-  id: "prod_synthetic_pro",
+  id: "prod_syntheticPro",
   metadata: { site: "egghead.io" },
   active: true,
   livemode: false,

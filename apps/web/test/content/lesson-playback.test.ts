@@ -233,7 +233,7 @@ it("keeps a free-forever course lesson on the free path even with older pro inte
 it("offers Pro on the gated lesson only while sales are open, then plays after access is granted", async () => {
   const fields = { isProContent: true };
   const closed = await playback(fields, true);
-  expect(closed.html).toContain('href="/login?callbackUrl=%2Flessons%2Fsynthetic-lesson"');
+  expect(closed.html).toContain('href="/login?callbackUrl=%2Fsynthetic-course%2Fsynthetic-lesson"');
   expect(closed.html).not.toContain("/pricing");
   mocks.ready.mockReturnValue(true);
   const gated = await playback(fields, true);
@@ -251,7 +251,7 @@ it("keeps the anonymous limit on sign-in even while checkout is open", async () 
   mocks.anonymousAccess.mockResolvedValue({ canWatch: false });
   const { html } = await playback({ isProContent: false });
   expect(html).toContain('data-access-cta="anonymous-limit-login"');
-  expect(html).toContain('href="/login?callbackUrl=%2Flessons%2Fsynthetic-lesson"');
+  expect(html).toContain('href="/login?callbackUrl=%2Fsynthetic-lesson"');
   expect(html).not.toContain("/pricing");
   expect(mocks.ready).not.toHaveBeenCalled();
 });

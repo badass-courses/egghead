@@ -1,18 +1,32 @@
 import { contentReturnPath } from "@egghead/core/content-return";
-import { membershipLogin } from "../subscriptions/individual-pricing";
-import { checkoutConfirmation } from "../subscriptions/confirmation-path";
 
-// Account links and app-generated checkout continuations have their own
-// narrow contracts. None of these paths is itself a content return target.
+const origin = "http://egghead.local";
+
+// Sign-in serves the whole app. Only checkout's optional returnTo is content-only.
 export function safeCallbackPath(value: unknown): string {
-  if (typeof value !== "string" || value.length > 1024) return "/";
-  if (contentReturnPath(value) || membershipLogin(value)) return value;
-  if (["/profile", "/profile/progress", "/team", "/courses"].includes(value)) return value;
-  if (/^\/team\/invite\/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?$/.test(value)) return value;
-  if (value.startsWith("/thanks/subscription?")) {
-    const query = new URLSearchParams(value.split("?")[1]);
-    if (value === checkoutConfirmation(query.get("session_id"), query.get("returnTo")))
-      return value;
+  if (
+    typeof value !== "string" ||
+    !value.startsWith("/") ||
+    value.startsWith("//") ||
+    /[\\\p{Cc}]/u.test(value)
+  )
+    return "/";
+  try {
+    const url = new URL(value, origin);
+    // Dot segments can normalize a local path into a protocol-relative one.
+    if (
+      url.origin !== origin ||
+      url.pathname.startsWith("//") ||
+      /^\/%(?:25)*2f/i.test(url.pathname) ||
+      /%(?:25)*(?:5c|0[\da-f]|1[\da-f]|7f)/i.test(url.pathname)
+    )
+      return "/";
+    if (url.pathname === "/pricing" || url.pathname === "/thanks/subscription") {
+      const paths = url.searchParams.getAll("returnTo");
+      if (paths.length > 1 || (paths.length === 1 && !contentReturnPath(paths[0]))) return "/";
+    }
+    return url.pathname + url.search + url.hash;
+  } catch {
+    return "/";
   }
-  return "/";
 }

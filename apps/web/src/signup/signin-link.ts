@@ -1,5 +1,4 @@
-import { contentReturnPath } from "@egghead/core/content-return";
-import { membershipLogin } from "../subscriptions/individual-pricing";
+import { safeCallbackPath } from "../server/auth-callback-path";
 import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { isAuthEnabled } from "../coursebuilder/auth-capability";
@@ -43,10 +42,7 @@ export function signInLinkIdentifier(secret: string) {
 
 /** Only an app-relative path survives; Auth.js's redirect callback checks it too. */
 export function signInLinkNext(value: unknown) {
-  if (value === "/team") return value;
-  if (typeof value === "string" && value.length <= 640 && membershipLogin(value)?.signup === null)
-    return value;
-  return contentReturnPath(value) ?? "/";
+  return typeof value === "string" && !/\s/.test(value) ? safeCallbackPath(value) : "/";
 }
 
 export function parseSignInLinkSecret(value: unknown): string | null {

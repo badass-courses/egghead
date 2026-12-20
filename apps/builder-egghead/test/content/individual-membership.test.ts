@@ -1180,16 +1180,21 @@ it.each(['annual', 'quarterly', 'monthly'] as const)(
 	}
 )
 
-it('pins both lesson returns to the configured checkout origin and preserves the Stripe placeholder', async () => {
+it.each([false, true])('accepts individual checkout with returnTo present=%s on both configured origins', async (withReturn) => {
+	const suffix = withReturn ? '&returnTo=%2Flessons%2Fintro~123' : ''
 	for (const isApex of [false, true]) {
 		const f = fixture()
 		if (isApex) f.getProfile.mockResolvedValue(apexProfile)
 		const origin = isApex ? apex : MEMBERSHIP_ORIGIN
-		const request = { ...sale, ...(isApex ? { apex: true } : {}), returnTo: '/lessons/intro~123' }
+		const request = {
+			...sale,
+			...(isApex ? { apex: true } : {}),
+			...(withReturn ? { returnTo: '/lessons/intro~123' } : {}),
+		}
 		expect((await f.send(request, isApex ? apexLive : live)).status).toBe(200)
 		expect(f.open.mock.calls[0]?.[0]).toMatchObject({
-			success_url: origin + '/thanks/subscription?session_id={CHECKOUT_SESSION_ID}&returnTo=%2Flessons%2Fintro~123',
-			cancel_url: origin + '/pricing?checkout=individual&cancelled=1&returnTo=%2Flessons%2Fintro~123',
+			success_url: origin + '/thanks/subscription?session_id={CHECKOUT_SESSION_ID}' + suffix,
+			cancel_url: origin + '/pricing?checkout=individual&cancelled=1' + suffix,
 			metadata: f.order.metadata,
 		})
 	}

@@ -429,7 +429,15 @@ pause.
 
 Team sales remain off. The local `team-attempt-store.ts` writer uses the
 existing 0002 table. Its versioned order fits the 512-byte ASCII column.
-No schema change is needed. Before enabling a producer, deploy compatible
+The lock itself needs no new table. Manual recovery requires a separate
+operator deploy request for `../signup/migrations/0003-payment-resolution.sql`.
+Verify the six columns, primary key and attempt index before accepting a
+review decision. The writer appends the outcome, opaque staff and reason
+codes, attempt UUID, decision UUID and timestamp in the same transaction
+as the state change. Erasure removes the buyer link and retains the audit
+entry. Keep manual recovery closed if the table is absent or differs.
+
+Before enabling a producer, deploy compatible
 readers and retention first, reconcile old individual reservations and switch
 all entry points together. The live checkout paths still use their existing
 writers. A missing or unrecognised binding requires review.
@@ -450,6 +458,15 @@ still removes identity rows and clears personal organization fields.
 The retention schedule below describes legacy guest intents.
 
 ### Paid team delivery (local rehearsal only)
+
+Run `pnpm subscription:team-proof:mysql-test` with `TZ=UTC` and
+`SUBSCRIPTION_MYSQL_URL` set to an empty loopback MySQL 8.0.37 database
+ending in `_test`. This runs the signup fulfillment suite to prepare the
+schema and catalog, then exercises signed Builder requests, Stripe SDK
+calls over a fake HTTP transport, signed webhook delivery, the checkout
+worker and roster readback. The test substitutes a local writer for the
+closed production team writer and captures mail in memory. Passing it
+does not authorize production sales.
 
 Team creation stays off. The signed delivery consumer expects both session
 and subscription metadata to carry `egghead_team=team-volume-v1`,

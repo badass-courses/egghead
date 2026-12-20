@@ -123,7 +123,7 @@ it("local price refresh redirects before local services in free mode", async () 
 it("subscription checkout retains the existing sign-in gate with the flag off", async () => {
   calls.currentUser.mockResolvedValue(null);
   await expect(startSubscriptionCheckout(new FormData())).rejects.toThrow(
-    "redirect:/login?callbackUrl=%2Fpricing%3Fcheckout%3Dindividual%26resume%3D1",
+    "redirect:/login?callbackUrl=/pricing",
   );
   expect(calls.currentUser).toHaveBeenCalledOnce();
   expect(calls.checkout).not.toHaveBeenCalled();

@@ -1,5 +1,4 @@
-// Fixed rejection cases for the local content-path contract.
-export const invalidReturns = [
+export const unsafeCallbacks = [
   "https://example.invalid",
   "http://example.invalid",
   "javascript:void(0)",
@@ -10,14 +9,24 @@ export const invalidReturns = [
   "/%2f%2fexample.invalid",
   "/%5cexample.invalid",
   "/%252f%252fexample.invalid",
-  "/lessons/a%2Fb",
-  "/lessons/../login",
-  "/lessons/.",
+  "/a/..//example.invalid",
+  "/%2e%2e//example.invalid",
+  "/lessons/a\\b",
+  "/%0d%0aexample.invalid",
+  "/lessons/a\u007f",
   "/lessons/a\r\n",
   "/lessons/a\u0000",
   "/lessons/a\u001f",
   "/lessons/a\tb",
   " /lessons/a",
+];
+
+// Some local callbacks are valid after login but never as checkout destinations.
+export const invalidReturns = [
+  ...unsafeCallbacks,
+  "/lessons/a%2Fb",
+  "/lessons/../login",
+  "/lessons/.",
   "/lessons/a ",
   "/lessons/a\u00a0",
   "/lessons/a\u200b",

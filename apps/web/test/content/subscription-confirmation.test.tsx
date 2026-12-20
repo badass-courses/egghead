@@ -147,6 +147,21 @@ it.each([
 );
 
 const lesson = "/lessons/intro~123";
+it("does not confirm a pending purchase with the buyer's older active seat", async () => {
+  const older = { id: "older", stripeSubscriptionId: "sub_older", status: "active" };
+  reads.current.mockResolvedValue(older);
+  reads.access.mockImplementation(
+    async (userId: string, localId: string, purchasedId: string) =>
+      userId === "buyer" && localId === older.id && purchasedId === older.stripeSubscriptionId,
+  );
+  const html = await confirmation({ returnTo: lesson });
+  expect(reads.access).toHaveBeenCalledExactlyOnceWith("buyer", older.id, paidSession.subscription);
+  expect(html).toContain("Checking access");
+  expect(html).toContain("You don’t need to pay again.");
+  expect(html).not.toMatch(/Welcome to egghead|Back to lesson|Browse courses/);
+  expect(html).not.toContain('href="' + lesson + '"');
+});
+
 it("keeps invoice refresh on the same return and offers the lesson only after the purchased seat is active", async () => {
   const query = { returnTo: lesson };
   const waiting = await confirmation(query);
