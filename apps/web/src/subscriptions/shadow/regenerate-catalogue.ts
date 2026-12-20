@@ -1,7 +1,7 @@
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { createShadowStripeReader, type ShadowStripeReader } from "./stripe-reader";
-import type { TenantCatalogue } from "./tenant";
+import type { TenantCatalogue } from "@egghead/core/egghead-tenant";
 
 const ref = z.union([z.string(), z.object({ id: z.string() })]);
 const subscriptionSchema = z.object({
@@ -59,7 +59,7 @@ async function main() {
   if (!key?.startsWith("rk_")) throw new Error("A restricted read-only Stripe key is required");
   const catalogue = await regenerateCatalogue(createShadowStripeReader(key));
   console.log(
-    `import type { TenantCatalogue } from "./tenant";\n\n// Source: read-only Stripe subscription/product export, ${new Date().toISOString()}.\nexport const EGGHEAD_STRIPE_CATALOGUE: TenantCatalogue = ${JSON.stringify(catalogue, null, 2)};`,
+    `import type { TenantCatalogue } from "@egghead/core/egghead-tenant";\n\n// Source: read-only Stripe subscription/product export, ${new Date().toISOString()}.\nexport const EGGHEAD_STRIPE_CATALOGUE: TenantCatalogue = ${JSON.stringify(catalogue, null, 2)};`,
   );
 }
 

@@ -639,6 +639,9 @@ importers:
       effect:
         specifier: 3.11.5
         version: 3.11.5
+      zod:
+        specifier: ^4.4.3
+        version: 4.4.3
     devDependencies:
       '@effect/vitest':
         specifier: 0.14.0

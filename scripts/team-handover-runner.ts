@@ -34,7 +34,7 @@ import {
 } from "../apps/web/src/subscriptions/ownership/machine";
 import type { ReconcileOwnership } from "../apps/web/src/subscriptions/store";
 import { getStripeSubscriptionCurrentPeriodEnd } from "../apps/web/src/subscriptions/stripe";
-import { finalOwner } from "../apps/web/src/subscriptions/ownership/marker";
+import { finalOwner } from "@egghead/core/owner-timeline";
 import {
   NOTHING_MOVED_KINDS,
   pick,

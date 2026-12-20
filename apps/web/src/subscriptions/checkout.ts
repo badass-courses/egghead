@@ -50,7 +50,7 @@ import { CheckoutCustomerRefusedError, getCheckoutCustomer } from "./checkout-cu
 import { builderCheckout, builderCustomers, expireBuilderCheckout } from "./builder-payments";
 import { hostedMembershipCheckout } from "@egghead/core/membership-offer";
 import { membershipCheckoutOrigin, subscriptionCheckoutReady } from "./configuration";
-import { allowsEggheadSite, isEggheadSubscription } from "./shadow/tenant";
+import { allowsEggheadSite, isEggheadSubscription } from "@egghead/core/egghead-tenant";
 import { assertMembershipWritesAllowed } from "./write-policy";
 
 const organizationFieldsSchema = z.record(z.string(), z.unknown());

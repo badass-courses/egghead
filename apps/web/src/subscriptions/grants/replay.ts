@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { ShadowEvent } from "../shadow/projection";
 import type { ShadowStripeReader } from "../shadow/stripe-reader";
-import type { TenantCatalogue } from "../shadow/tenant";
+import type { TenantCatalogue } from "@egghead/core/egghead-tenant";
 import { getGrantPeriodEnd, getGrantPeriodStart } from "./provider-period";
 import type { ReplayLineageFacts } from "./replay-lineage";
 import { dispatchGrantEvent, type GrantDependencies } from "./handler";

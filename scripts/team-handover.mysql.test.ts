@@ -1815,7 +1815,7 @@ const { runHandover, runPlannedHandback } = await import("./team-handover-loop")
 const { suggestedOwnershipPolicy } =
   await import("../apps/web/src/subscriptions/ownership/machine");
 const { lenientStatusRule } = await import("../apps/web/src/subscriptions/ownership/access-rule");
-const { readOwnerMarker } = await import("../apps/web/src/subscriptions/ownership/marker");
+const { readOwnerMarker } = await import("@egghead/core/owner-timeline");
 const { valueShapes } = await import("./team-handover-value-free");
 type LoopPorts = import("./team-handover-loop").RunnerPorts<{ readonly holders: number }>;
 type LoopRun = import("./team-handover-loop").RunRecord;

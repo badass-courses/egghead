@@ -5,7 +5,7 @@ import { z } from "zod";
 import { builderPortal } from "./builder-payments";
 import { productionWriterRequested } from "./production";
 import { FixedMessageError } from "./alerts";
-import { isEggheadSubscription } from "./shadow/tenant";
+import { isEggheadSubscription } from "@egghead/core/egghead-tenant";
 
 type StripeClient = StripePaymentAdapter["stripe"];
 

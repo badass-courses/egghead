@@ -7,8 +7,8 @@ import {
   membershipPortal,
   membershipPortalConfiguration,
 } from "../../src/subscriptions/pilot";
-import { cbBornCustomerMetadata } from "../../src/subscriptions/ownership/marker";
-import { EGGHEAD_STRIPE_CATALOGUE } from "../../src/subscriptions/shadow/catalogue";
+import { cbBornCustomerMetadata } from "@egghead/core/owner-timeline";
+import { EGGHEAD_STRIPE_CATALOGUE } from "@egghead/core/egghead-catalogue";
 
 const details = {
   site: "egghead.io",

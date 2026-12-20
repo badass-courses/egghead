@@ -35,7 +35,7 @@ import {
   type Owner,
   type OwnerMarker,
   type OwnerTimeline,
-} from "./marker";
+} from "@egghead/core/owner-timeline";
 
 export type OwnershipState =
   | "rails_owned"

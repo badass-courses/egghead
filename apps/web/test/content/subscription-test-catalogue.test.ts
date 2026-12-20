@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import type { TenantCatalogue } from "../../src/subscriptions/shadow/tenant";
+import type { TenantCatalogue } from "@egghead/core/egghead-tenant";
 import { assertEggheadSubscriptionTenant } from "../../src/subscriptions/tenant";
 
 const fixture = vi.hoisted(() => ({

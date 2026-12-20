@@ -5,7 +5,7 @@
 - Status: proposed, revision 4 (2026-11-18). Revision 2 answered the review of `1bf70d7b`, revision 3 the review of `ec7041e`, and this revision the review of `7838bfc`.
 - Lane: `cb-ownership` (Rails-off)
 - Code: `apps/web/src/subscriptions/ownership/`:
-  - `marker.ts`, `routing.ts`, `machine.ts`, `access-rule.ts`;
+  - `packages/core/src/owner-timeline.ts` (was `marker.ts`; shared with the builder), `routing.ts`, `machine.ts`, `access-rule.ts`;
   - `timeline-vectors.json`, shared parser vectors;
   - one test file per module.
 - Rails source read: `egghead-rails@ae90a443b` (2026-11-16)
@@ -315,7 +315,7 @@ The repo has no XState dependency. `machine.ts` is a typed transition function i
 
 Line references are against `egghead-rails@ae90a443b`. The Ruby below is a specification. **It has not been parsed or run.** The patch lane implements it and proves it with the specs in item 8.
 
-**1. Ownership helper (new): `app/services/egghead_ownership.rb`.** It mirrors `marker.ts` and `routing.ts`.
+**1. Ownership helper (new): `app/services/egghead_ownership.rb`.** It mirrors `owner-timeline.ts` (then `marker.ts`) and `routing.ts`.
 
 ```ruby
 module EggheadOwnership

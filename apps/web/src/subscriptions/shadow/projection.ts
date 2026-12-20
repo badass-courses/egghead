@@ -1,9 +1,9 @@
 import { z } from "zod";
 import { getStripeSubscriptionCurrentPeriodEnd } from "../stripe";
 import { accessGranted, strictPaidThroughRule } from "../ownership/access-rule";
-import { readOwnerMarker } from "../ownership/marker";
+import { readOwnerMarker } from "@egghead/core/owner-timeline";
 import { routeStripeEvent } from "../ownership/routing";
-import { isEggheadSubscription, type TenantCatalogue } from "./tenant";
+import { isEggheadSubscription, type TenantCatalogue } from "@egghead/core/egghead-tenant";
 import type { ShadowStripeReader } from "./stripe-reader";
 
 export const SHADOW_STRIPE_EVENTS = [

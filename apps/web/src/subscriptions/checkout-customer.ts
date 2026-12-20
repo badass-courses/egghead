@@ -4,7 +4,7 @@ import type { MerchantPort } from "@coursebuilder/core/ports/merchant";
 import { z } from "zod";
 import { isMembershipCustomer } from "./pilot";
 import { FixedMessageError } from "./alerts";
-import { cbBornCustomerMetadata, readOwnerMarker } from "./ownership/marker";
+import { cbBornCustomerMetadata, readOwnerMarker } from "@egghead/core/owner-timeline";
 import { checkoutCustomerDecision } from "./ownership/routing";
 
 type RefusalReason =

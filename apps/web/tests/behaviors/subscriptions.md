@@ -135,7 +135,7 @@ and statement-budget tests failed, respectively, and passed after restoring the 
 ## Ownership seam
 
 `subscriptions/ownership-seam.ts` wires the lifecycle to the ownership machine from #47
-(`subscriptions/ownership/marker.ts`, `routing.ts`; ADR
+(`@egghead/core/owner-timeline`, `subscriptions/ownership/routing.ts`; ADR
 `docs/adr/0001-subscription-ownership-handover.md`). The marker lives on the Stripe customer
 (`egghead_owner_timeline`), so the decision is a Stripe read and happens before any row lock.
 

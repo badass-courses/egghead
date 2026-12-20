@@ -8,7 +8,7 @@ import { mock, test } from "node:test";
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import { z } from "zod";
 import { completedSubscriptionCheckout } from "./subscription-checkout-fixture";
-import { EGGHEAD_STRIPE_CATALOGUE } from "../apps/web/src/subscriptions/shadow/catalogue";
+import { EGGHEAD_STRIPE_CATALOGUE } from "@egghead/core/egghead-catalogue";
 
 // Node tests, like Vitest, replace only Next's server-only marker. The real
 // free-mode predicate still runs; production keeps the poisoned client import.

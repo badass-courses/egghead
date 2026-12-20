@@ -15,7 +15,7 @@ import {
   RAILS_FROM_START,
   readOwnerMarker,
   serializeTimeline,
-} from "./marker";
+} from "@egghead/core/owner-timeline";
 
 const DAY = 86_400;
 const NOW = 1_800_000_000;

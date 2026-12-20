@@ -21,7 +21,10 @@
     "./instructor-encoding": "./src/instructor-encoding.ts",
     "./content": "./src/content.ts",
     "./capability": "./src/capability.ts",
-    "./workshops": "./src/workshops.ts"
+    "./workshops": "./src/workshops.ts",
+    "./owner-timeline": "./src/owner-timeline.ts",
+    "./egghead-tenant": "./src/egghead-tenant.ts",
+    "./egghead-catalogue": "./src/egghead-catalogue.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json",
@@ -31,7 +34,8 @@
     "build": "pnpm typecheck"
   },
   "dependencies": {
-    "effect": "3.11.5"
+    "effect": "3.11.5",
+    "zod": "^4.4.3"
   },
   "devDependencies": {
     "@effect/vitest": "0.14.0",

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { EGGHEAD_STRIPE_CATALOGUE } from "../../src/subscriptions/shadow/catalogue";
-import { isEggheadSubscription } from "../../src/subscriptions/shadow/tenant";
+import { EGGHEAD_STRIPE_CATALOGUE } from "@egghead/core/egghead-catalogue";
+import { isEggheadSubscription } from "@egghead/core/egghead-tenant";
 
 const fixture = vi.hoisted(() => {
   let fields: Record<string, unknown> = {};

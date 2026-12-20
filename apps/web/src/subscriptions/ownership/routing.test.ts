@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import { ownerMarkerMetadata, parseTimeline, readOwnerMarker, type OwnerMarker } from "./marker";
+import {
+  ownerMarkerMetadata,
+  parseTimeline,
+  readOwnerMarker,
+  type OwnerMarker,
+} from "@egghead/core/owner-timeline";
 import {
   cbPaymentIntentFlag,
   checkoutCustomerDecision,

@@ -2,7 +2,7 @@ import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ErasureSentinelRefusal } from "@egghead/core/erasure-sentinel";
-import { EGGHEAD_STRIPE_CATALOGUE } from "../../src/subscriptions/shadow/catalogue";
+import { EGGHEAD_STRIPE_CATALOGUE } from "@egghead/core/egghead-catalogue";
 const deps = vi.hoisted(() => ({
   origin: vi.fn(),
   checkoutOrigin: vi.fn(() => "https://synthetic.invalid"),

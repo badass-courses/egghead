@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { describe, expect, it, vi } from "vitest";
 import { reconcileBilling, type SubscriptionSnapshot, type SubscriptionState } from "../lifecycle";
-import { EGGHEAD_STRIPE_CATALOGUE } from "../shadow/catalogue";
+import { EGGHEAD_STRIPE_CATALOGUE } from "@egghead/core/egghead-catalogue";
 import { shadowDependencies } from "../shadow/configuration";
 import {
   dispatchShadowEvent,
@@ -23,7 +23,7 @@ import {
   scopedStripeFetch,
   type ShadowStripeReader,
 } from "../shadow/stripe-reader";
-import { isEggheadSubscription } from "../shadow/tenant";
+import { isEggheadSubscription } from "@egghead/core/egghead-tenant";
 
 const { databaseAccess } = vi.hoisted(() => ({
   databaseAccess: vi.fn(() => {
@@ -116,6 +116,20 @@ async function recorded(
   if (!record) throw new Error("No record");
   return { ...context, record, projected: record.subscriptions[0] };
 }
+
+// Pure modules that moved into @egghead/core so the builder shares them. The fences walk
+// into them like any relative import: they stay inside the same allowlist.
+const coreSource = (specifier: string) =>
+  [
+    "@egghead/core/owner-timeline",
+    "@egghead/core/egghead-tenant",
+    "@egghead/core/egghead-catalogue",
+  ].includes(specifier)
+    ? resolve(
+        dirname(fileURLToPath(import.meta.url)),
+        `../../../../../packages/core/src/${specifier.slice("@egghead/core/".length)}.ts`,
+      )
+    : null;
 
 describe("isolated shadow projection", () => {
   it("projects a Rails event with zero customer-visible writes and no PII", async () => {
@@ -704,7 +718,9 @@ describe("signed POST and isolation fences", () => {
             expect(specifier).not.toMatch(
               /mysql2|drizzle|\/db|inngest|coursebuilder|mailer|ownership-seam|stripe-billing/,
             );
-            if (specifier.startsWith(".")) walk(resolve(dirname(path), `${specifier}.ts`));
+            const core = coreSource(specifier);
+            if (core) walk(core);
+            else if (specifier.startsWith(".")) walk(resolve(dirname(path), `${specifier}.ts`));
             else expect(["zod", "node:crypto", "node:url"]).toContain(specifier);
           }
         }
@@ -716,6 +732,7 @@ describe("signed POST and isolation fences", () => {
     walk(resolve(here, "replay.ts"));
     walk(resolve(here, "regenerate-catalogue.ts"));
     expect(visited.size).toBeGreaterThan(10);
+    expect(visited.has(coreSource("@egghead/core/egghead-catalogue") ?? "")).toBe(true);
     expect([...visited].some((path) => path.startsWith(`${resolve(here, "../grants")}/`))).toBe(
       false,
     );
@@ -755,7 +772,9 @@ describe("signed POST and isolation fences", () => {
             expect(specifier).not.toMatch(
               /mysql2|drizzle|\/db|inngest|coursebuilder|mailer|ownership-seam|stripe-billing|child_process|node:fs/,
             );
-            if (specifier === "@egghead/core/erasure-sentinel")
+            const core = coreSource(specifier);
+            if (core) walk(core);
+            else if (specifier === "@egghead/core/erasure-sentinel")
               walk(resolve(grants, "../../../../../packages/core/src/erasure-sentinel.ts"));
             else if (specifier.startsWith(".")) walk(resolve(dirname(path), `${specifier}.ts`));
             else if (specifier === "node:timers/promises")
