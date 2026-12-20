@@ -1,27 +1,23 @@
 import { revalidatePath } from 'next/cache'
-import { courseBuilderAdapter, db } from '@/db'
-import { eggheadPgQuery } from '@/db/eggheadPostgres'
+import { db } from '@/db'
 import { invites, organizationMemberships, profiles, users } from '@/db/schema'
 import { INSTRUCTOR_INVITE_COMPLETED_EVENT } from '@/inngest/events/instructor-invite-completed'
 import { inngest } from '@/inngest/inngest.server'
 import {
-	addInstructorRoleToEggheadUser,
-	addRevenueSplitToEggheadInstructor,
-	createEggheadInstructor,
-	createEggheadUser,
-	getEggheadUserByEmail,
-} from '@/lib/egghead'
+	cbJobsOnly,
+	completeInvite,
+	EGGHEAD_ORGANIZATION_ID,
+	requireInviteWorkerEnabled,
+	slackAuthor,
+} from '@/lib/invites/invite-identity'
 import {
 	builderUserIdForInvite,
 	classifyEggheadLookup,
 	inviteDerivedId,
 } from '@/lib/invites/invite-rails-identity'
-import { addRoleToUser } from '@/lib/users'
 import { normalizeSuppressionEmail } from '@egghead/core/erasure-suppression'
 import { eq, sql } from 'drizzle-orm'
 import { NonRetriableError } from 'inngest'
-
-const EGGHEAD_ORGANIZATION_ID = '4a2f87c3-bd6e-4a50-ae1d-35b91c7f624d'
 
 const TEAM_SLACK_IDS = ['U025C46HVMX', 'U050Q7CM0', 'U030KRULU', 'UDLK3M6JW']
 
@@ -34,6 +30,34 @@ export const instructorInviteCompleted = inngest.createFunction(
 		event: INSTRUCTOR_INVITE_COMPLETED_EVENT,
 	},
 	async ({ event, step, notificationProvider }) => {
+		requireInviteWorkerEnabled()
+		if (cbJobsOnly()) {
+			const userId = await step.run('Complete CB instructor invite', () =>
+				completeInvite(event.data),
+			)
+			revalidatePath(`/invites/${event.data.inviteId}/onboarding/completed`)
+			if (process.env.EGGHEAD_BUILDER_INVITE_SLACK === 'true') {
+				await step.run('Notify existing instructor channel', async () => {
+					const author = await slackAuthor(userId)
+					if (!author) return { skipped: 'no instructor Slack channel' }
+					const result = await notificationProvider.sendNotification({
+						channel: author.channel,
+						text: 'Instructor onboarding completed.',
+					})
+					if (!result.ok) throw new Error('Slack notification failed')
+				})
+			}
+			return { inviteId: event.data.inviteId }
+		}
+
+		const {
+			addInstructorRoleToEggheadUser,
+			addRevenueSplitToEggheadInstructor,
+			createEggheadInstructor,
+			createEggheadUser,
+			getEggheadUserByEmail,
+		} = await import('@/lib/egghead')
+		const { addRoleToUser } = await import('@/lib/users')
 		const invite = await step.run('get instructor invite', async () => {
 			return await db.query.invites.findFirst({
 				where: eq(invites.id, event.data.inviteId),

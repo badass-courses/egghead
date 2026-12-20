@@ -1,5 +1,5 @@
 import { getTableName, type SQL } from "drizzle-orm";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
  * instructor-invite-completed must leave an invited instructor able to sign in:
@@ -14,13 +14,18 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 type Row = { id: string; email: string; name: string; legacyRailsUserId: string | null };
 type Handler = (ctx: {
-  event: { data: Record<string, string> };
+  event: { data: Record<string, string | undefined> };
   step: { run: <T>(name: string, fn: () => Promise<T>) => Promise<T> };
   notificationProvider: Record<string, (input: unknown) => Promise<unknown>>;
 }) => Promise<unknown>;
 
 const h = vi.hoisted(() => ({
   handler: undefined as unknown,
+  suppressed: vi.fn(),
+  transaction: vi.fn(),
+  slack: vi.fn(),
+  pg: vi.fn(),
+  author: vi.fn(),
   usersById: new Map<string, { id: string; email: string; name: string; legacyRailsUserId: string | null }>(),
   userInsertSql: [] as string[],
   memberships: [] as Record<string, unknown>[],
@@ -48,7 +53,8 @@ vi.mock("@/inngest/inngest.server", () => ({
     },
   },
 }));
-vi.mock("@/db/eggheadPostgres", () => ({ eggheadPgQuery: vi.fn() }));
+vi.mock("@/db/eggheadPostgres", () => ({ eggheadPgQuery: h.pg, getEggheadPostgresClient: h.pg }));
+vi.mock("@/coursebuilder/erasure-suppression", () => ({ isSuppressedRecipient: h.suppressed }));
 vi.mock("@/lib/egghead", () => h.egghead);
 vi.mock("@/lib/users", () => ({ addRoleToUser: h.roleGrants }));
 vi.mock("@/db", async () => {
@@ -78,11 +84,13 @@ vi.mock("@/db", async () => {
   return {
     courseBuilderAdapter: {},
     db: {
+      transaction: h.transaction,
       query: {
         invites: { findFirst: async () => h.invite },
         users: {
           findFirst: async ({ where }: { where: SQL }) => {
             const [id] = sqlOnly.select().from(users).where(where).toSQL().params;
+            if (process.env.EGGHEAD_BUILDER_CB_JOBS === "true") return h.author(id);
             const row = typeof id === "string" ? h.usersById.get(id) : undefined;
             return row ? { email: row.email, legacyRailsUserId: row.legacyRailsUserId } : undefined;
           },
@@ -123,7 +131,7 @@ vi.mock("@/db", async () => {
   };
 });
 
-import { users } from "../../src/db/schema";
+import { invites, organizationMemberships, profiles, roles, userRoles, users } from "../../src/db/schema";
 import {
   builderUserIdForInvite,
   classifyEggheadLookup,
@@ -140,11 +148,13 @@ const USERS = getTableName(users);
 class EndOfInvocation extends Error {}
 
 /** Replays the handler until it finishes, as Inngest does without checkpointing. */
-async function runLikeInngest(eventData: Record<string, string> = {}) {
+async function runLikeInngest(
+  eventData: Record<string, string | undefined> = {},
+  memo = new Map<string, unknown>(),
+) {
   const captured = h.handler;
   if (typeof captured !== "function") throw new Error("instructor-invite-completed handler not captured");
   const handler: Handler = async (ctx) => Reflect.apply(captured, undefined, [ctx]);
-  const memo = new Map<string, unknown>();
   const executed: string[] = [];
   for (let invocation = 0; invocation < 40; invocation++) {
     let ranOne = false;
@@ -177,6 +187,7 @@ async function runLikeInngest(eventData: Record<string, string> = {}) {
           },
         },
         notificationProvider: {
+          sendNotification: h.slack,
           createChannel: async () => ({ channel: { id: "C1" } }),
           inviteToChannel: async () => ({}),
           postEphemeral: async () => ({}),
@@ -192,6 +203,9 @@ async function runLikeInngest(eventData: Record<string, string> = {}) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.stubEnv("EGGHEAD_BUILDER_CB_JOBS", undefined);
+  vi.stubEnv("EGGHEAD_BUILDER_INSTRUCTOR_INVITES", undefined);
+  vi.stubEnv("EGGHEAD_BUILDER_INVITE_SLACK", undefined);
   h.usersById.clear();
   h.userInsertSql = [];
   h.memberships = [];
@@ -344,4 +358,233 @@ describe("instructor-invite-completed under Inngest replay", () => {
 
 it("the users table name used by the fake database is the real one", () => {
   expect(USERS).toMatch(/User$/);
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
+
+describe("CourseBuilder invite completion", () => {
+  const user = {
+    id: "user", email: EMAIL, emailVerified: new Date(),
+    name: "Old Name", image: "https://res.cloudinary.com/old.png",
+  };
+  const verified = {
+    id: INVITE_ID, inviteState: "VERIFIED", inviteEmail: EMAIL, acceptedEmail: EMAIL,
+    confirmedAt: new Date(), expiresAt: new Date(Date.now() + 60_000),
+    invitedById: "admin", userId: user.id,
+  };
+  type Table = Parameters<typeof getTableName>[0];
+  type RecordRow = Record<string, unknown>;
+  const rows = new Map<Table, RecordRow[]>();
+  const writes = vi.fn();
+  const userUpdate = vi.fn();
+  let interruption: "before commit" | "after commit" | undefined;
+  let inactiveGrant = false;
+
+  beforeEach(() => {
+    vi.stubGlobal("fetch", vi.fn());
+    vi.stubEnv("EGGHEAD_BUILDER_CB_JOBS", "true");
+    vi.stubEnv("EGGHEAD_BUILDER_INSTRUCTOR_INVITES", "true");
+    h.suppressed.mockResolvedValue(false);
+    h.author.mockResolvedValue({ id: user.id, fields: { slackChannelId: "C1" } });
+    h.slack.mockResolvedValue({ ok: true });
+    interruption = undefined;
+    inactiveGrant = false;
+    rows.clear();
+    rows.set(invites, [verified]);
+    rows.set(users, [user]);
+    rows.set(roles, [{ id: "role", name: "contributor", active: true }]);
+    // Each table contains the matching rows. Stage all changes until commit,
+    // including a failure after all inserts but before the final state change.
+    h.transaction.mockImplementation(async (work: (tx: unknown) => Promise<unknown>) => {
+      const pending = new Map(rows);
+      const result = await work({
+        select: () => ({
+          from: (table: Table) => ({
+            where: () => {
+              const matches = pending.get(table) ?? [];
+              const locked = { for: () => matches };
+              return Object.assign([...matches], locked, { limit: () => locked });
+            },
+          }),
+        }),
+        insert: (table: Table) => ({
+          values: (row: RecordRow) => {
+            writes(table);
+            if (pending.has(table)) throw new Error("duplicate");
+            pending.set(table, [table === userRoles && inactiveGrant ? { ...row, active: false } : row]);
+          },
+        }),
+        update: (table: Table) => ({
+          set: (values: RecordRow) => ({
+            where: (where: SQL) => {
+              if (table === users) userUpdate(where);
+              if (table === invites && interruption === "before commit") throw new Error("connection lost");
+              pending.set(table, (pending.get(table) ?? []).map(row => ({ ...row, ...values })));
+              return { rowsAffected: 1 };
+            },
+          }),
+        }),
+      });
+      for (const [table, records] of pending) rows.set(table, records);
+      if (interruption === "after commit") throw new Error("lost result");
+      return result;
+    });
+  });
+
+  afterEach(() => {
+    for (const fn of [fetch, h.pg, h.roleGrants, ...Object.values(h.egghead)]) {
+      expect(fn).not.toHaveBeenCalled();
+    }
+    expect(h.usersById.size).toBe(0);
+  });
+
+  it("saves the submitted display name and photo on the bound user", async () => {
+    await runLikeInngest({ firstName: "  New ", lastName: " Instructor  " });
+    const { drizzle } = await import("drizzle-orm/mysql2");
+    const [where] = userUpdate.mock.calls[0] ?? [];
+    expect(drizzle.mock().select().from(users).where(where).toSQL().params).toEqual([user.id]);
+    expect(rows.get(users)).toEqual([
+      { ...user, name: "New Instructor", image: "https://res.cloudinary.com/x.png" },
+    ]);
+  });
+
+  it.each([undefined, "  ", "invalid", "https://other.example.test/image.png"])(
+    "keeps the existing photo for %s and trims a single name",
+    async (profileImageUrl) => {
+      await runLikeInngest({ firstName: "  New ", lastName: " ", profileImageUrl });
+      expect(rows.get(users)).toEqual([{ ...user, name: "New" }]);
+    },
+  );
+
+  it("keeps the existing name when only a photo is supplied", async () => {
+    await runLikeInngest({ firstName: undefined, lastName: " " });
+    expect(rows.get(users)).toEqual([{ ...user, image: "https://res.cloudinary.com/x.png" }]);
+  });
+
+  it("recovers the bound user after a lost completion result and checkpoints Slack separately", async () => {
+    vi.stubEnv("EGGHEAD_BUILDER_INVITE_SLACK", "true");
+    const memo = new Map<string, unknown>();
+    // Commit the transaction, then lose its result before Inngest can save it.
+    interruption = "after commit";
+    await expect(runLikeInngest({}, memo)).rejects.toThrow("lost result");
+    interruption = undefined;
+    expect(rows.get(invites)).toMatchObject([{ inviteState: "COMPLETED", userId: user.id }]);
+    expect(h.slack).not.toHaveBeenCalled();
+
+    vi.stubEnv("EGGHEAD_BUILDER_INSTRUCTOR_INVITES", "false");
+    await expect(runLikeInngest({}, memo)).rejects.toMatchObject({ name: "RetryAfterError" });
+    expect(h.slack).not.toHaveBeenCalled();
+    vi.stubEnv("EGGHEAD_BUILDER_INSTRUCTOR_INVITES", "true");
+    await runLikeInngest({}, memo);
+    expect(memo.get("Complete CB instructor invite")).toBe(user.id);
+    expect(h.author).toHaveBeenCalledWith(user.id);
+    expect(h.slack).toHaveBeenCalledWith({ channel: "C1", text: "Instructor onboarding completed." });
+    expect(memo.has("Notify existing instructor channel")).toBe(true);
+    expect((await runLikeInngest({}, memo)).executed).toEqual([]);
+    expect(h.slack).toHaveBeenCalledOnce();
+    expect(userUpdate).toHaveBeenCalledOnce();
+    expect(writes).toHaveBeenCalledTimes(3);
+  });
+
+  it("commits only one grant after interruption and sends optional Slack once across replays", async () => {
+    vi.stubEnv("EGGHEAD_BUILDER_INVITE_SLACK", "true");
+    interruption = "before commit";
+    await expect(runLikeInngest()).rejects.toThrow("connection lost");
+    expect(rows.get(invites)).toEqual([verified]);
+    expect(rows.get(users)).toEqual([user]);
+    expect(rows.has(userRoles)).toBe(false);
+    expect(rows.has(organizationMemberships)).toBe(false);
+    expect(rows.has(profiles)).toBe(false);
+    expect(h.slack).not.toHaveBeenCalled();
+    interruption = undefined;
+    writes.mockClear();
+    const memo = new Map<string, unknown>();
+    await runLikeInngest({}, memo);
+    await runLikeInngest({}, memo);
+    expect(writes).toHaveBeenCalledTimes(3);
+    expect(rows.get(userRoles)).toEqual([{ userId: user.id, roleId: "role", active: true }]);
+    expect(rows.get(organizationMemberships)).toMatchObject([
+      { id: inviteDerivedId(INVITE_ID, "organization-membership"), userId: user.id, role: "instructor" },
+    ]);
+    expect(rows.get(profiles)).toMatchObject([
+      { id: inviteDerivedId(INVITE_ID, "instructor-profile"), userId: user.id, type: "instructor" },
+    ]);
+    expect(rows.get(invites)).toMatchObject([{ inviteState: "COMPLETED", userId: user.id }]);
+    expect(h.slack).toHaveBeenCalledOnce();
+    expect(h.slack).toHaveBeenCalledWith(expect.objectContaining({ channel: "C1" }));
+  });
+
+  it("pauses before any transaction and keeps onboarding Slack off when invites resume", async () => {
+    vi.stubEnv("EGGHEAD_BUILDER_INSTRUCTOR_INVITES", "false");
+    const memo = new Map<string, unknown>();
+    await expect(runLikeInngest({}, memo)).rejects.toMatchObject({ name: "RetryAfterError", retryAfter: "900" });
+    expect(h.transaction).not.toHaveBeenCalled();
+    expect(memo.size).toBe(0);
+    vi.stubEnv("EGGHEAD_BUILDER_INSTRUCTOR_INVITES", "true");
+    expect((await runLikeInngest({}, memo)).result).toEqual({ inviteId: INVITE_ID });
+    expect(rows.get(invites)).toMatchObject([{ inviteState: "COMPLETED", userId: user.id }]);
+    expect(writes).toHaveBeenCalledTimes(3);
+    expect(h.slack).not.toHaveBeenCalled();
+    expect(h.author).not.toHaveBeenCalled();
+  });
+
+  it("does not create or fall back to another Slack channel", async () => {
+    vi.stubEnv("EGGHEAD_BUILDER_INVITE_SLACK", "true");
+    h.author.mockResolvedValue({ id: user.id, fields: {} });
+    await runLikeInngest();
+    expect(h.author).toHaveBeenCalledOnce();
+    expect(h.slack).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { inviteState: "INITIATED" }, { confirmedAt: null }, { canceledAt: new Date() },
+    { userId: null }, { userId: "someone-else" }, { expiresAt: null }, { expiresAt: new Date(0) },
+    { acceptedEmail: "other@example.test" }, { id: INVITE_ID.toUpperCase() },
+  ])("refuses an invalid or unbound invite %o", async overrides => {
+    rows.set(invites, [{ ...verified, ...overrides }]);
+    await expect(runLikeInngest()).rejects.toThrow("requires review");
+    expect(writes).not.toHaveBeenCalled();
+  });
+
+  it("rejects a mismatched event, ambiguous or missing account, and suppressed identity", async () => {
+    await expect(runLikeInngest({ email: "other@example.test" })).rejects.toThrow("requires review");
+    for (const matches of [[], [user, user], [{ ...user, emailVerified: null }],
+      [{ ...user, email: "different@example.test" }], [{ ...user, email: "néw.instructor@example.test" }]]) {
+      rows.set(users, matches);
+      await expect(runLikeInngest()).rejects.toThrow("requires review");
+    }
+    rows.set(users, [user]);
+    h.suppressed.mockResolvedValue(true);
+    await expect(runLikeInngest()).rejects.toThrow("requires review");
+    expect(writes).not.toHaveBeenCalled();
+  });
+
+  it("holds occupied profiles, memberships and revoked roles before any grant", async () => {
+    for (const [table, conflict] of [
+      [profiles, { userId: user.id, type: "instructor" }],
+      [organizationMemberships, { id: inviteDerivedId(INVITE_ID, "organization-membership") }],
+      [userRoles, { userId: user.id, roleId: "role", active: false }],
+    ] as const) {
+      rows.set(table, [conflict]);
+      await expect(runLikeInngest()).rejects.toThrow("requires review");
+      rows.delete(table);
+    }
+    rows.set(roles, [{ id: "role", name: "contributor", active: false }]);
+    await expect(runLikeInngest()).rejects.toThrow("requires review");
+    expect(writes).not.toHaveBeenCalled();
+  });
+
+  it("rolls back an inactive assignment or suppression during completion", async () => {
+    inactiveGrant = true;
+    await expect(runLikeInngest()).rejects.toThrow("requires review");
+    inactiveGrant = false;
+    h.suppressed.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    await expect(runLikeInngest()).rejects.toThrow("requires review");
+    expect(rows.get(users)).toEqual([user]);
+    expect(rows.has(userRoles)).toBe(false);
+    expect(rows.get(invites)).toEqual([verified]);
+  });
 });

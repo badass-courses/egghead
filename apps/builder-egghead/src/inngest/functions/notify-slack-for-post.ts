@@ -1,51 +1,63 @@
-import { env } from '@/env.mjs'
 import { inngest } from '@/inngest/inngest.server'
-import { getEggheadUserProfile } from '@/lib/egghead'
+import { cbJobsOnly, slackAuthor } from '@/lib/invites/invite-identity'
 import { NonRetriableError } from 'inngest'
-import { customAlphabet } from 'nanoid'
 
 import { POST_CREATED_EVENT } from '../events/post-created'
 
 export const notifySlack = inngest.createFunction(
 	{
-		id: `notify-slack`,
-		name: `Notify Slack`,
+		id: 'notify-slack',
+		name: 'Notify Slack',
+		...(cbJobsOnly() ? { idempotency: 'event.data.post.id' } : {}),
 	},
-	{
-		event: POST_CREATED_EVENT,
-	},
+	{ event: POST_CREATED_EVENT },
 	async ({ event, step, notificationProvider }) => {
+		const local = cbJobsOnly()
+		if (local && process.env.EGGHEAD_BUILDER_POST_SLACK !== 'true')
+			return { skipped: 'Slack paused' }
+
 		const post = event.data.post
+		if (!post || (local && (!post.id || !post.createdById)))
+			throw new NonRetriableError('No post found')
 
-		if (!post) throw new NonRetriableError('No post found')
+		const instructor = local
+			? await step.run('Get CB author', () => slackAuthor(post.createdById))
+			: (
+					await step.run('Get instructor', async () => {
+						const { getEggheadUserProfile } = await import('@/lib/egghead')
+						return await getEggheadUserProfile(post.createdById)
+					})
+				)?.instructor
 
-		const eggheadUser = await step.run('Get instructor', async () => {
-			return await getEggheadUserProfile(post.createdById)
-		})
-
-		const instructor = eggheadUser?.instructor
-
-		// Most instructors have no Slack channel on record; that is a normal skip,
-		// not a failed run.
-		if (!instructor || !instructor?.slack_group_id)
-			return { skipped: 'no instructor Slack channel' }
+		if (!instructor) return { skipped: 'no instructor Slack channel' }
+		const author =
+			'channel' in instructor
+				? instructor
+				: {
+						channel: instructor.slack_group_id,
+						name: instructor.full_name ?? '',
+						image: instructor.avatar_url ?? '',
+					}
+		const channel = author.channel
+		if (!channel) return { skipped: 'no instructor Slack channel' }
 
 		await step.run('Notify slack', async () => {
-			await notificationProvider.sendNotification({
-				channel: instructor.slack_group_id ?? env.SLACK_DEFAULT_CHANNEL_ID,
-				text: `New ${post?.fields?.postType} created: ${post?.fields?.title}`,
+			const result = await notificationProvider.sendNotification({
+				channel,
+				text: `New ${post.fields?.postType} created: ${post.fields?.title}`,
 				attachments: [
 					{
-						author_name: instructor?.full_name ?? '',
-						author_icon: instructor?.avatar_url ?? '',
+						author_name: author.name,
+						author_icon: author.image,
 						mrkdwn_in: ['text'],
-						title: post?.fields?.title ?? '',
-						title_link: `${process.env.NEXT_PUBLIC_URL}/${post?.fields?.slug}`,
-						text: post?.fields?.body ?? '',
+						title: post.fields?.title ?? '',
+						title_link: `${process.env.NEXT_PUBLIC_URL}/${post.fields?.slug}`,
+						text: post.fields?.body ?? '',
 						color: '#f17f08',
 					},
 				],
 			})
+			if (local && !result.ok) throw new Error('Slack notification failed')
 		})
 	},
 )

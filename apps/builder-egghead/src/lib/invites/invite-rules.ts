@@ -46,3 +46,10 @@ export function profileCreationProblem(
 	}
 	return null
 }
+
+// Both display columns on User are varchar(255).
+export const userDisplayLimit = 255
+
+export function isInviteProfileImage(url: string) {
+	return URL.canParse(url) && new URL(url).origin === 'https://res.cloudinary.com'
+}

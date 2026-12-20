@@ -5,7 +5,13 @@ import { db } from '@/db'
 import { invites } from '@/db/schema'
 import { INSTRUCTOR_INVITE_COMPLETED_EVENT } from '@/inngest/events/instructor-invite-completed'
 import { inngest } from '@/inngest/inngest.server'
-import { acceptanceProblem, profileCreationProblem } from '@/lib/invites/invite-rules'
+import { cbJobsOnly, invitesPaused, inviteUser } from '@/lib/invites/invite-identity'
+import {
+	acceptanceProblem,
+	isInviteProfileImage,
+	profileCreationProblem,
+	userDisplayLimit,
+} from '@/lib/invites/invite-rules'
 
 const email = z.string().trim().pipe(z.email().max(254))
 const maxBody = 32768
@@ -20,10 +26,7 @@ const response = z.discriminatedUnion('step', [
 		bluesky: z.string().max(191),
 		website: z.union([z.literal(''), z.url().max(2048)]),
 		bio: z.string().max(8192),
-		profileImageUrl: z
-			.url()
-			.max(2048)
-			.refine((url) => URL.canParse(url) && new URL(url).origin === 'https://res.cloudinary.com'),
+		profileImageUrl: z.url().max(2048).refine(isInviteProfileImage),
 	}),
 ])
 const submission = z.strictObject({
@@ -42,6 +45,7 @@ export async function POST(request: Request) {
 		request.headers.has('content-encoding')
 	)
 		return reply(403)
+	if (invitesPaused()) return reply(503)
 	if (!request.body) return reply(400)
 	if (Number(request.headers.get('content-length') ?? '0') > maxBody) return reply(413)
 	const chunks: Uint8Array[] = []
@@ -72,6 +76,7 @@ export async function POST(request: Request) {
 		where: eq(invites.id, inviteId),
 		columns: {
 			id: true,
+			userId: true,
 			inviteEmail: true,
 			inviteState: true,
 			expiresAt: true,
@@ -81,6 +86,11 @@ export async function POST(request: Request) {
 	// The same invitation must produce the same event ID even on a
 	// case-insensitive MySQL collation. Require the exact emailed ID.
 	if (!invite || invite.id !== inviteId) return reply(409)
+	const local = cbJobsOnly()
+	if (local && (
+		!invite.userId || !invite.expiresAt ||
+		(await inviteUser(invite.inviteEmail)) !== invite.userId
+	)) return reply(409)
 	if (input.step === 'accept') {
 		if (acceptanceProblem(invite, input.email)) return reply(409)
 		const result = await db
@@ -95,12 +105,18 @@ export async function POST(request: Request) {
 					eq(invites.id, inviteId),
 					eq(invites.inviteState, 'INITIATED'),
 					eq(invites.inviteEmail, invite.inviteEmail),
-					or(isNull(invites.expiresAt), gt(invites.expiresAt, new Date()))
+					local && invite.userId
+						? and(eq(invites.userId, invite.userId), gt(invites.expiresAt, new Date()))
+						: or(isNull(invites.expiresAt), gt(invites.expiresAt, new Date()))
 				)
 			)
 		return reply(result.rowsAffected === 1 ? 204 : 409)
 	}
 	if (profileCreationProblem(invite, input.email)) return reply(409)
+	if (local && (
+		input.firstName.length + 1 + input.lastName.length > userDisplayLimit ||
+		input.profileImageUrl.length > userDisplayLimit
+	)) return reply(400)
 	const { step, ...profile } = input
 	await inngest.send({
 		id: 'instructor-profile-' + createHash('sha256').update(inviteId).digest('hex'),
