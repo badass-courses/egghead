@@ -14,6 +14,9 @@ if (noindex !== "" && noindex !== "1") {
 
 const nextConfig: NextConfig = {
   cacheComponents: true,
+  // Recovery redirects need both _rsc and the RSC header. Next strips both
+  // before proxy.ts when it normalizes the request.
+  skipProxyUrlNormalize: true,
   async headers() {
     return [
       ...(noindex === "1"

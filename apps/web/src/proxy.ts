@@ -20,7 +20,8 @@ export function proxy(request: NextRequest) {
       (request.method === "GET" || request.method === "HEAD") &&
       !request.headers.has("next-action");
     if (publicRead) {
-      const recovery = recoveryDestination(pathname, request.nextUrl.searchParams);
+      const isFlight = request.headers.get("rsc") === "1";
+      const recovery = recoveryDestination(pathname, request.nextUrl.searchParams, isFlight);
       if (recovery) {
         return NextResponse.redirect(
           new URL(recovery, process.env["NEXT_PUBLIC_APP_URL"] || EGGHEAD_ORIGIN),

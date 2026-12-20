@@ -507,15 +507,16 @@ const recoveryPages = [
   "/confirm/forever",
 ];
 
-export function recoveryDestination(pathname: string, query: URLSearchParams) {
+export function recoveryDestination(pathname: string, query: URLSearchParams, isFlight: boolean) {
   for (const { pattern, to } of recoveryLinks) {
     if (pattern.test(pathname)) return to;
   }
   const normalized = pathname.endsWith("/") ? pathname.slice(0, -1).toLowerCase() : pathname;
   const page = recoveryPages.find((path) => path === normalized);
-  // Leave Next's internal flight requests alone.
-  if (page && (pathname !== page || [...query.keys()].some((key) => key !== "_rsc"))) return page;
-  return null;
+  if (!page) return null;
+  if (pathname !== page) return page;
+  if (isFlight && query.size === 1 && query.has("_rsc")) return null;
+  return query.size ? page : null;
 }
 
 // Keep the generic slash redirect after the specific legacy twins. It must

@@ -16,6 +16,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { describe, test } from "node:test";
 import { NextRequest } from "next/server";
+import nextConfig from "../../next.config";
 import { proxy } from "../../src/proxy";
 
 import {
@@ -185,7 +186,11 @@ void describe("customer recovery links", () => {
     }
   });
 
-  void test("clean pages terminate redirects and strip old query strings", () => {
+  void test("Next passes the original query and Flight header to the proxy", () => {
+    assert.equal(nextConfig.skipProxyUrlNormalize, true);
+  });
+
+  void test("clean pages strip queries except for Next's Flight cache key", () => {
     for (const page of [
       "/invoices",
       "/gifts/claim",
@@ -195,12 +200,19 @@ void describe("customer recovery links", () => {
     ]) {
       assert.equal(resolveAppRoute(page), page);
       const url = `https://egghead.io${page}`;
-      for (const suffix of ["", "?_rsc=flight"]) {
-        assert.equal(proxy(new NextRequest(url + suffix)).headers.get("x-middleware-next"), "1");
-      }
-      for (const suffix of ["?token=synthetic", "/?token=synthetic"]) {
+      assert.equal(proxy(new NextRequest(url)).headers.get("x-middleware-next"), "1");
+      const flight = proxy(new NextRequest(url + "?_rsc=x", { headers: { RSC: "1" } }));
+      assert.equal(flight.headers.get("x-middleware-next"), "1");
+      for (const [suffix, init] of [
+        ["?_rsc=x", {}],
+        ["?_rsc=x", { headers: { RSC: "0" } }],
+        ["?_rsc=x&_rsc=y", { headers: { RSC: "1" } }],
+        ["?_rsc=x&token=synthetic", { headers: { RSC: "1" } }],
+        ["?token=synthetic", {}],
+        ["/?token=synthetic", {}],
+      ] as const) {
         assert.equal(firstMatch(redirects, page + suffix), undefined);
-        const response = proxy(new NextRequest(url + suffix));
+        const response = proxy(new NextRequest(url + suffix, init));
         assert.equal(response.status, 307);
         const location = new URL(response.headers.get("location") ?? "");
         assert.equal(location.pathname + location.search, page);
