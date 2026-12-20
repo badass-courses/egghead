@@ -1,3 +1,4 @@
+import { offers as discountedOffers } from "../../../../scripts/discounted-pro-offers";
 import * as React from "react";
 import { renderToReadableStream } from "react-dom/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -480,4 +481,70 @@ it("offers the guest discount only with both switches and shows the price again 
   expect(changed).toContain('id="native-signup-email"');
   vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
   expect(await page(query)).not.toContain("$15.01");
+});
+
+it.each([
+  { selection: "coupon:CODE", query: { coupon: "CODE" }, country: "US", suffix: "coupon=CODE" },
+  { selection: "ppp", query: { ppp: "1" }, country: "SK", suffix: "ppp=1" },
+])("keeps $selection on the guest sign-in link", async ({ selection, query, country, suffix }) => {
+  apex();
+  mocks.headers.mockResolvedValue(new Headers({ "x-vercel-ip-country": country }));
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+  vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
+  vi.stubEnv(
+    "EGGHEAD_PRO_DISCOUNTS",
+    JSON.stringify([
+      {
+        selection,
+        interval: "monthly",
+        coupon: "private-id",
+        amount: { percentOff: 45 },
+        duration: { kind: "forever" },
+        expiresAt: null,
+      },
+    ]),
+  );
+  const html = await page({ checkout: "individual", plan: "monthly", ...query });
+  const callback = "/pricing?checkout=individual&plan=monthly&" + suffix;
+  expect(html).toContain('href="/login?callbackUrl=' + encodeURIComponent(callback) + '"');
+  expect(membershipLogin(callback)).toEqual({ signup: null });
+  expect(html).not.toContain("private-id");
+});
+
+for (const { row, country, query, first, subtotal } of discountedOffers) {
+  it(`shows today's price and renewal terms for ${row.interval} ${row.coupon}`, async () => {
+    mocks.user.mockResolvedValue({ id: "buyer" });
+    mocks.headers.mockResolvedValue(new Headers({ "x-vercel-ip-country": country }));
+    vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
+    vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([row]));
+    const html = await page({ checkout: "individual", plan: row.interval, ...query });
+    const today = "$" + (first / 100).toFixed(first % 100 === 0 ? 0 : 2);
+    const full = "$" + (subtotal / 100).toFixed(2);
+    const cadence = { monthly: "month", quarterly: "3 months", annual: "year" }[row.interval];
+    expect(html).toContain(`name="quotedCents" value="${first}"`);
+    expect(html).toContain(`${today} due today`);
+    const renewal =
+      row.duration.kind === "once"
+        ? `Then ${full} every ${cadence}.`
+        : row.duration.kind === "forever"
+          ? `${today} every ${cadence}.`
+          : `${today} every ${cadence} for the first 4 months, then ${full} every ${cadence}.`;
+    expect(html).toContain(renewal);
+  });
+}
+
+it("keeps a discounted buyer with possible prior billing away from both payment paths", async () => {
+  mocks.user.mockResolvedValue({ id: "buyer" });
+  vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
+  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify(discountedOffers.map((offer) => offer.row)));
+  const html = await page({
+    checkout: "individual",
+    plan: "monthly",
+    coupon: "fixed-once",
+    error: "billing-elsewhere",
+  });
+  expect(html).toContain('href="/profile"');
+  expect(html).toContain('href="/checkout/support"');
+  expect(html).not.toContain('name="priceId"');
+  expect(html).not.toContain("checkout=classic");
 });

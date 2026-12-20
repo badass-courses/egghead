@@ -1886,14 +1886,25 @@ const { openSignupCheckout } =
 const { getMembershipServices } = await import("../apps/web/src/subscriptions/catalog");
 
 const emptyCustomers = async () => ({ data: [], has_more: false });
-for (const [selection, duration, credit] of [
+for (const [selection, duration, credit, swap] of [
   ["coupon:ONCE", { kind: "once" }, 0],
   ["coupon:REPEAT", { kind: "repeating", months: 3 }, 100],
   ["coupon:ALWAYS", { kind: "forever" }, 0],
   ["sale", { kind: "once" }, 0],
   ["ppp", { kind: "forever" }, 1500],
+  ["coupon:OLD", { kind: "once" }, 0, "unpaid"],
+  ["coupon:OLD", { kind: "once" }, 0, "unsent"],
+  ["coupon:OLD", { kind: "once" }, 0, "lost reply"],
+  ["coupon:OLD", { kind: "once" }, 0, "lost expired"],
+  ["coupon:OLD", { kind: "once" }, 0, "lost paid"],
+  ["coupon:OLD", { kind: "once" }, 0, "paid"],
+  ["coupon:OLD", { kind: "once" }, 0, "paid during expiry"],
 ] as const) {
-  void test(`guest ${selection}: quote, verify, pay and replay with sales closed`, async () => {
+  const scenario = swap
+    ? `guest reconfirms after coupon removal: ${swap}`
+    : `guest ${selection}: quote, verify, pay and replay with sales closed`;
+  void test(scenario, async () => {
+    const lost = swap === "lost reply" || swap === "lost expired" || swap === "lost paid";
     const ppp = selection === "ppp";
     const country = ppp ? "SK" : "US";
     const amount = { percentOff: ppp ? 45 : 20 };
@@ -1970,6 +1981,7 @@ for (const [selection, duration, credit] of [
       const metadata = {
         ...expanded(buyer).metadata,
         country,
+        signup_attempt: String(claimed.attempt),
         egghead_discount: JSON.stringify(terms),
       };
       const session = {
@@ -2022,6 +2034,7 @@ for (const [selection, duration, credit] of [
       Object.assign(stripe.coupons, { retrieve: async () => coupon });
       const open = {
         ...session,
+        payment_status: "unpaid",
         status: "open",
         url: "https://checkout.stripe.com/synthetic",
         expires_at: session.created + 3600,
@@ -2034,6 +2047,9 @@ for (const [selection, duration, credit] of [
           assert.deepEqual(body.payment_method_types, ["card"]);
           assert.deepEqual(body.metadata, metadata);
           assert.deepEqual(body.subscription_data.metadata, metadata);
+          assert.ok(body.expires_at);
+          open.expires_at = body.expires_at;
+          if (lost) throw new Error("Stripe response lost");
           return open;
         },
         retrieve: async () => open,
@@ -2053,16 +2069,120 @@ for (const [selection, duration, credit] of [
       });
       assert.equal(creates, 0);
       process.env["EGGHEAD_PRO_DISCOUNTS"] = env.EGGHEAD_PRO_DISCOUNTS;
-      assert.equal((await openSignupCheckout(claimed, choice, services)).kind, "opened");
-      const again = await issue();
-      assert.equal(again.kind, "issued");
-      const second = await store.claimSignupCheckoutLink(writer, {
-        linkToken: again.linkToken,
-        now,
-      });
-      assert.ok(second);
-      assert.equal((await openSignupCheckout(second, choice, services)).kind, "opened");
-      assert.equal(creates, 1);
+      if (swap === "unsent") {
+        assert.equal(
+          await store.pinSignupCheckoutOrder(writer, {
+            claimed,
+            now,
+            order: {
+              country,
+              priceId: choice.priceId,
+              stripePriceId: proFixturePrice("monthly").id,
+              discountKey: quote.key,
+            },
+          }),
+          true,
+        );
+      } else if (lost) {
+        await assert.rejects(openSignupCheckout(claimed, choice, services), /Stripe response lost/);
+      } else {
+        assert.equal((await openSignupCheckout(claimed, choice, services)).kind, "opened");
+      }
+      if (swap) {
+        process.env["EGGHEAD_PRO_DISCOUNTS"] = "[]";
+        const next = await store.issueSignupCheckoutLink(writer, {
+          identityHmac,
+          emailNormalized: email,
+          now,
+        });
+        assert.equal(next.kind, "issued");
+        const second = await store.claimSignupCheckoutLink(writer, {
+          linkToken: next.linkToken,
+          now,
+        });
+        assert.ok(second);
+        assert.equal(second.step.kind, swap === "unsent" || lost ? "recover" : "reuse");
+        const fresh = {
+          ...expanded(secondSession(buyer)),
+          status: "open",
+          url: open.url + "-new",
+          expires_at: open.expires_at,
+        };
+        if (swap === "paid" || swap === "lost paid") open.status = "complete";
+        if (swap === "lost expired") open.status = "expired";
+        const needsClose = swap !== "unsent" && open.status === "open";
+        if (lost) {
+          Object.assign(stripe.customers, {
+            list: async () => ({ data: [open.customer], has_more: false }),
+          });
+          Object.assign(stripe.subscriptions, { list: emptyCustomers });
+        }
+        let expired = 0;
+        let replacements = 0;
+        Object.assign(stripe.checkout.sessions, {
+          list: async ({ customer }: { customer: string }) => {
+            assert.equal(customer, buyer.customerId);
+            return { data: [open], has_more: false };
+          },
+          retrieve: async (id: string) => {
+            assert.ok(id === open.id || id === fresh.id);
+            return id === open.id ? open : fresh;
+          },
+          expire: async (id: string) => {
+            assert.equal(id, open.id);
+            assert.equal(open.status, "open");
+            expired++;
+            open.status = swap === "paid during expiry" ? "complete" : "expired";
+            return open;
+          },
+          create: async (
+            body: ReturnType<typeof hostedSignupCheckout>,
+            options: { idempotencyKey: string },
+          ) => {
+            assert.ok(swap === "unsent" || open.status === "expired");
+            assert.equal(options.idempotencyKey, `egghead-signup-checkout:${claimed.intentId}:2`);
+            assert.equal(body.discounts, undefined);
+            assert.equal(body.metadata.egghead_discount, undefined);
+            replacements++;
+            return fresh;
+          },
+        });
+        const result = await openSignupCheckout(
+          second,
+          { ...choice, quotedCents: String(subtotal) },
+          services,
+        );
+        assert.equal(creates, swap === "unsent" ? 0 : 1);
+        assert.equal(expired, needsClose ? 1 : 0);
+        if (swap !== "paid" && swap !== "paid during expiry" && swap !== "lost paid") {
+          assert.equal(result.kind, "opened");
+          assert.equal(result.session.id, fresh.id);
+          assert.equal(replacements, 1);
+          assert.deepEqual(await store.currentSignupCheckout(writer, second), {
+            attempt: 2,
+            sessionId: fresh.id,
+          });
+          if (swap === "unsent")
+            assert.equal(
+              await store.reserveSignupSessionExpiry(writer, claimed, open.expires_at),
+              false,
+            );
+          return;
+        }
+        assert.deepEqual(result, { kind: "refused", reason: "already-paid" });
+        assert.equal(replacements, 0);
+        // Continue through real paid delivery and replay below for the original coupon.
+      } else {
+        const again = await issue();
+        assert.equal(again.kind, "issued");
+        const second = await store.claimSignupCheckoutLink(writer, {
+          linkToken: again.linkToken,
+          now,
+        });
+        assert.ok(second);
+        assert.equal((await openSignupCheckout(second, choice, services)).kind, "opened");
+        assert.equal(creates, 1);
+      }
       process.env["EGGHEAD_NATIVE_SIGNUP_ENABLED"] = "0";
       process.env["EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED"] = "0";
       process.env["EGGHEAD_PRO_DISCOUNTS"] = "[]";

@@ -18,8 +18,18 @@ export function classicPricing(plan?: ProInterval | null) {
   return "https://egghead.io/pricing?checkout=classic" + (plan ? `&plan=${plan}` : "");
 }
 
-export function individualSignIn(plan?: ProInterval | null, intent: "start" | "resume" = "start") {
-  return `/login?callbackUrl=${encodeURIComponent(individualPricing(plan, intent))}`;
+export function individualSignIn(
+  plan?: ProInterval | null,
+  intent: "start" | "resume" = "start",
+  selection?: string,
+) {
+  const offer =
+    selection === "ppp"
+      ? "&ppp=1"
+      : selection?.startsWith("coupon:")
+        ? "&coupon=" + encodeURIComponent(selection.slice(7))
+        : "";
+  return `/login?callbackUrl=${encodeURIComponent(individualPricing(plan, intent) + offer)}`;
 }
 
 // Only the initial visit may offer signup elsewhere. If a submitted form
@@ -27,6 +37,12 @@ export function individualSignIn(plan?: ProInterval | null, intent: "start" | "r
 export function membershipLogin(callback: string) {
   if (
     /^\/pricing\?checkout=team&plan=(monthly|quarterly|annual)&quantity=([2-9]|[1-9]\d|100)&resume=1$/.test(
+      callback,
+    )
+  )
+    return { signup: null };
+  if (
+    /^\/pricing\?checkout=individual&plan=(monthly|quarterly|annual)&(ppp=1|coupon=[A-Za-z0-9_-]{1,64})$/.test(
       callback,
     )
   )

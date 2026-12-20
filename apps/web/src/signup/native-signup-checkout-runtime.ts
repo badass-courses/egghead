@@ -39,6 +39,7 @@ import {
   currentSignupCheckout,
   pinSignupCheckoutOrder,
   recordSignupCheckoutSession,
+  reserveSignupSessionExpiry,
   type ClaimedSignupCheckout,
 } from "./native-signup-intent-store";
 import { runtimeSignupStartDeps } from "./native-signup-runtime";
@@ -87,8 +88,11 @@ function openLiveSession(
   body: Omit<SessionBody, "customerId">,
 ): Promise<Opened> {
   return builderSignupCheckout({
-    ...(claimed.quote
-      ? { discount: { selection: claimed.quote.selection, key: claimed.quote.key } }
+    ...(body.discount && claimed.quote
+      ? {
+          expiresAt: body.expiresAt,
+          discount: { selection: claimed.quote.selection, key: claimed.quote.key },
+        }
       : {}),
     action: "signup-checkout",
     signupIntentId: claimed.intentId,
@@ -162,11 +166,17 @@ export async function expireLocalSignupSession(stripe: SessionCloser, sessionId:
 }
 
 /** The intent's attempt rows, on the membership writer. */
-export type SignupAttemptStore = Pick<SignupSessionPorts, "begin" | "pin" | "record" | "current">;
+export type SignupAttemptStore = Pick<
+  SignupSessionPorts,
+  "begin" | "pin" | "record" | "current"
+> & {
+  reserveExpiry: (owner: ClaimedSignupCheckout, deadline: number) => Promise<boolean>;
+};
 
 export function runtimeSignupAttemptStore(): SignupAttemptStore {
   const database = getMembershipDatabase();
   return {
+    reserveExpiry: (owner, deadline) => reserveSignupSessionExpiry(database, owner, deadline),
     begin: (claimed, condition) =>
       beginSignupCheckoutAttempt(database, { claimed, now: new Date(), condition }),
     pin: (claimed, order) => pinSignupCheckoutOrder(database, { claimed, order, now: new Date() }),
@@ -196,16 +206,66 @@ export function signupSessionPorts(
   return {
     live,
     retrieve: async (sessionId) => readSession(await stripe.checkout.sessions.retrieve(sessionId)),
+    recoverDiscount: async (owner, pinned) => {
+      // Only this intent's guest customers can own its missing session.
+      // Never use a partial history or a search result as proof of absence.
+      const customers = await stripe.customers.list({ email: owner.emailNormalized, limit: 25 });
+      if (customers.has_more) throw new FixedMessageError("Incomplete guest history");
+      const guests = customers.data.filter(
+        (customer) =>
+          customer.livemode === live &&
+          customer.email === owner.emailNormalized &&
+          isSignupGuestCustomer(customer.metadata, owner.intentId),
+      );
+      const pages = await Promise.all(
+        guests.map((customer) =>
+          stripe.checkout.sessions.list({ customer: customer.id, limit: 10 }),
+        ),
+      );
+      if (pages.some((page) => page.has_more))
+        throw new FixedMessageError("Incomplete guest history");
+      const matches = pages
+        .flatMap((page) => page.data)
+        .filter((session) => {
+          if (
+            session.client_reference_id !== owner.intentId ||
+            session.metadata?.["signup_intent_id"] !== owner.intentId
+          )
+            return false;
+          const attempt = session.metadata["signup_attempt"];
+          // Pre-stamp sessions have no attempt number. Only a still-live
+          // or paid session for the pinned discount can be its missing reply.
+          return attempt === undefined
+            ? session.status !== "expired" &&
+                readSession(session).discountKey === pinned.discountKey
+            : attempt === String(owner.attempt);
+        });
+      if (matches.length > 1) throw new FixedMessageError("Ambiguous guest history");
+      return matches[0]?.id ?? null;
+    },
     create: async (owner, order) => {
       // Everything here comes from the pinned order or is fixed, so a replay
       // sends the same request under the same idempotency key.
+      // A full-price replay must omit the new click's discount entirely.
+      const offer = order.discountKey ? terms : undefined;
       if (
-        order.discountKey !== owner.quote?.key ||
-        order.discountKey !== (terms && discountKey(terms))
+        order.discountKey &&
+        (!offer ||
+          order.discountKey !== owner.quote?.key ||
+          order.discountKey !== discountKey(offer))
       )
         throw new FixedMessageError("Invalid signup order");
+      const reserved = owner.step.kind === "recover" ? owner.step.deadline : undefined;
+      const expiresAt = reserved ?? Math.floor(Date.now() / 1000) + 86400;
+      if (offer && !reserved && !(await store.reserveExpiry(owner, expiresAt))) return null;
       const body = {
-        ...(terms ? { discount: { coupon: terms.coupon, snapshot: JSON.stringify(terms) } } : {}),
+        ...(offer
+          ? {
+              attempt: owner.attempt,
+              expiresAt,
+              discount: { coupon: offer.coupon, snapshot: JSON.stringify(offer) },
+            }
+          : {}),
         productId: PRO_PRODUCT,
         priceId: order.priceId,
         country: order.country,

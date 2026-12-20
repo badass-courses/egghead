@@ -332,7 +332,11 @@ export type SignupCheckoutStep =
    * key. With none, nothing was ever created under it (the pin comes first),
    * so a new attempt may begin at once.
    */
-  | { readonly kind: "recover"; readonly order: SignupCheckoutOrder | null };
+  | {
+      readonly kind: "recover";
+      readonly order: SignupCheckoutOrder | null;
+      readonly deadline?: number;
+    };
 
 /** A consumed checkout link: the identity it belongs to, its current attempt
  * and what this click may do. The email never leaves the server.
@@ -436,7 +440,13 @@ export async function claimSignupCheckoutLink(
         return {
           ...base,
           attempt: intent.attempt,
-          step: { kind: "recover", order },
+          step: {
+            kind: "recover",
+            order,
+            ...(order?.discountKey && intent.sessionExpiresAt
+              ? { deadline: Math.floor(intent.sessionExpiresAt.getTime() / 1000) }
+              : {}),
+          },
         } as const;
       const attempt = intent.attempt + 1;
       await tx
@@ -470,9 +480,10 @@ export async function beginSignupCheckoutAttempt(
     readonly now: Date;
     /** Sol r3 pay p1: a recovery that saw no order begins only while the
      * attempt is still `opening` with no order, so a claimant that pinned
-     * (and maybe recorded) since keeps its session.
+     * (and maybe recorded) since keeps its session. A pinned discounted
+     * attempt can be taken unsent only before it reserves an expiry.
      */
-    readonly condition?: "unpinned" | undefined;
+    readonly condition?: "unpinned" | "unsent" | undefined;
   },
 ): Promise<ClaimedSignupCheckout | null> {
   const { claimed } = input;
@@ -485,6 +496,8 @@ export async function beginSignupCheckoutAttempt(
           attempt: claimed.attempt + 1,
           attemptStartedAt: input.now,
           attemptOrder: null,
+          sessionId: null,
+          sessionExpiresAt: null,
           updatedAt: input.now,
         })
         .where(
@@ -492,10 +505,12 @@ export async function beginSignupCheckoutAttempt(
             eq(nativeSignupIntents.identityHmac, claimed.identityHmac),
             eq(nativeSignupIntents.intentId, claimed.intentId),
             eq(nativeSignupIntents.attempt, claimed.attempt),
-            input.condition === "unpinned"
+            input.condition
               ? and(
                   eq(nativeSignupIntents.state, "opening"),
-                  isNull(nativeSignupIntents.attemptOrder),
+                  input.condition === "unpinned"
+                    ? isNull(nativeSignupIntents.attemptOrder)
+                    : isNull(nativeSignupIntents.sessionExpiresAt),
                 )
               : inArray(nativeSignupIntents.state, ["opening", "session_open"]),
           ),
@@ -538,6 +553,36 @@ export async function pinSignupCheckoutOrder(
             eq(nativeSignupIntents.attempt, claimed.attempt),
             eq(nativeSignupIntents.state, "opening"),
             isNull(nativeSignupIntents.attemptOrder),
+          ),
+        ),
+    );
+    return result[0].affectedRows === 1;
+  } catch {
+    throw new NativeSignupStoreError("store_failed");
+  }
+}
+
+/** Fence a discounted create against an offer swap. Until this write wins,
+ * a replacement can take the unsent attempt. After it wins, even a lost
+ * response is bounded by the very same expires_at sent to Stripe.
+ */
+export async function reserveSignupSessionExpiry(
+  database: Database,
+  owner: ClaimedSignupCheckout,
+  deadline: number,
+) {
+  try {
+    const result = affected.parse(
+      await database
+        .update(nativeSignupIntents)
+        .set({ sessionExpiresAt: new Date(deadline * 1000), updatedAt: new Date() })
+        .where(
+          and(
+            eq(nativeSignupIntents.identityHmac, owner.identityHmac),
+            eq(nativeSignupIntents.intentId, owner.intentId),
+            eq(nativeSignupIntents.attempt, owner.attempt),
+            eq(nativeSignupIntents.state, "opening"),
+            isNull(nativeSignupIntents.sessionExpiresAt),
           ),
         ),
     );

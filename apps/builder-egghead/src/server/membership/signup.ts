@@ -61,7 +61,7 @@ export async function runSignupCheckout(
 	const customer = await signupCustomer(stripe, input)
 	const session = await stripe.checkout.sessions.create(
 		hostedSignupCheckout({
-			...(terms ? { discount: { coupon: terms.coupon, snapshot: JSON.stringify(terms) } } : {}),
+			...(terms ? { attempt: input.attempt, expiresAt: input.expiresAt, discount: { coupon: terms.coupon, snapshot: JSON.stringify(terms) } } : {}),
 			signupIntentId: input.signupIntentId,
 			productId: PRO_PRODUCT,
 			priceId: input.priceId,

@@ -25,7 +25,8 @@ export function paidTeam(
   email = "synthetic@example.invalid",
   key: string = randomUUID(),
 ) {
-  const price = { ...proFixturePrice(quote.interval), id: quote.pinnedPrice };
+  const livemode = quote.mode === "live";
+  const price = { ...proFixturePrice(quote.interval), id: quote.pinnedPrice, livemode };
   const metadata = {
     site: quote.site,
     egghead_owner: "cb",
@@ -44,7 +45,7 @@ export function paidTeam(
   const customer = {
     id: "cus_" + key,
     email,
-    livemode: false,
+    livemode,
     metadata: actor
       ? membershipCustomerMetadata(actor.userId)
       : signupGuestCustomerMetadata(checkoutId),
@@ -58,7 +59,7 @@ export function paidTeam(
     id: "sub_" + key,
     customer: customer.id,
     metadata: { ...metadata },
-    livemode: false,
+    livemode,
     status: "active",
     created: start,
     items: { has_more: false, data: [item] },
@@ -67,7 +68,7 @@ export function paidTeam(
     id: "in_" + key,
     subscription: subscription.id,
     customer: customer.id,
-    livemode: false,
+    livemode,
     status: "paid",
     billing_reason: "subscription_create",
     currency: "usd",
@@ -84,7 +85,8 @@ export function paidTeam(
   const session = {
     ...completedSubscriptionCheckout.data.object,
     ...amounts,
-    id: "cs_" + key,
+    id: (livemode ? "cs_live_" : "cs_") + key,
+    livemode,
     customer: customer.id,
     subscription: subscription.id,
     metadata,

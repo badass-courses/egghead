@@ -500,6 +500,8 @@ function stripeWorld(
     } = {},
   ): SignupSessionPorts => ({
     live: false,
+    recoverDiscount: async (owner) =>
+      keys.get(signupCheckoutIdempotencyKey(owner.intentId, owner.attempt))?.id ?? null,
     retrieve: async (id) => {
       const session = sessions.get(id);
       if (!session) throw new Error(`no such session ${id}`);

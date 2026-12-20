@@ -1192,7 +1192,7 @@ it('binds a signed guest request to both switches, the catalog, coupon and exact
 	const terms = resolveDiscount(row.selection, 'annual', signup.country, env)
 	if (!terms) throw new Error('Missing discount')
 	const discount = { selection: row.selection, key: discountKey(terms) }
-	const request = { ...signup, discount }
+	const request = { ...signup, discount, expiresAt: Math.floor(Date.now() / 1000) + 3600 }
 	expect((await f.send(request, signupLive)).status).toBe(503)
 	expect((await f.send(request, { ...env, EGGHEAD_NATIVE_SIGNUP_ENABLED: undefined })).status).toBe(503)
 	expect((await f.send({ ...request, discount: { ...discount, total: 1 } }, env)).status).toBe(400)
@@ -1206,7 +1206,7 @@ it('binds a signed guest request to both switches, the catalog, coupon and exact
 	f.readCoupon.mockResolvedValueOnce({ ...coupon, duration_in_months: 12 }).mockResolvedValue(coupon)
 	expect((await f.send(request, env)).status).toBe(503)
 	expect(f.createCustomer).not.toHaveBeenCalled()
-	const metadata = { ...f.params.metadata, egghead_discount: JSON.stringify(terms) }
+	const metadata = { ...f.params.metadata, signup_attempt: String(signup.attempt), egghead_discount: JSON.stringify(terms) }
 	const session = {
 		...f.signupSession, metadata, created: 1234, payment_method_types: ['card'],
 		amount_subtotal: terms.subtotal, amount_total: terms.total,
@@ -1217,6 +1217,6 @@ it('binds a signed guest request to both switches, the catalog, coupon and exact
 	expect((await f.send(request, env)).status).toBe(200)
 	expect(f.open.mock.calls[1]).toEqual(f.open.mock.calls[0])
 	expect(f.open.mock.calls[1]?.[0]).toEqual({
-		...f.params, discounts: [{ coupon: row.coupon }], metadata, subscription_data: { metadata },
+		...f.params, expires_at: request.expiresAt, discounts: [{ coupon: row.coupon }], metadata, subscription_data: { metadata },
 	})
 })

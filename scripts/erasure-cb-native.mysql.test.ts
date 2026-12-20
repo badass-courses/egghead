@@ -360,6 +360,7 @@ before(async () => {
       ...fixtureStatements(ddl),
       ...(await migration("0001-legacy-identity-index.sql")),
       ...(await migration("0002-native-signup-intent.sql")),
+      ...(await migration("0003-payment-resolution.sql")),
     ],
     async (sql) => {
       await db.query(sql);
@@ -375,6 +376,14 @@ before(async () => {
 
   // Eligible native buyers.
   await seedNativeLife("solo", await seedBuyer({ id: "solo" }));
+  await insert("PaymentResolution", {
+    id: randomUUID(),
+    attemptId: attemptToken,
+    outcome: "resume_fulfillment",
+    reviewer: "operator",
+    reason: "payment_confirmed",
+    resolvedAt: "2026-11-01 00:00:00.123",
+  });
   await seedBuyer({ id: "team", subscriptionFields: fields("team", ["member"]) });
   await seedBuyer({
     id: "oddkey",
@@ -493,6 +502,9 @@ void test("a request naming no selected subject, or dated after the run, refuses
 });
 
 void test("a solo native buyer is erased, its money kept de-linked, and readback is clean", async () => {
+  const audit = (await snapshot())["egghead_PaymentResolution"];
+  assert.equal(audit?.length, 1);
+  assert.equal(audit?.[0]?.["attemptId"], attemptToken);
   const plan = await capture();
   const solo = find(plan, "solo");
   assert.equal(solo.group, "delete");
@@ -526,8 +538,11 @@ void test("a solo native buyer is erased, its money kept de-linked, and readback
   }
   // Nothing in any table names the subject any more; the suppression row stays.
   const remaining = await snapshot();
+  // The opaque decision survives. No remaining row can join it to a buyer.
+  const { egghead_PaymentResolution: retained, ...otherTables } = remaining;
+  assert.deepEqual(retained, audit);
+  assert.equal(JSON.stringify(otherTables).includes(attemptToken), false);
   const text = JSON.stringify(remaining);
-  assert.equal(text.includes(attemptToken), false);
   assert.equal(text.includes("stripeSubscriptionCheckout"), false);
   assert.equal(text.includes('"solo"'), false);
   assert.equal(text.includes("solo@example.invalid"), false);

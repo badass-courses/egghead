@@ -119,7 +119,15 @@ export type SignupSessionPorts = {
   /** Create, or replay, the session for this attempt under its idempotency
    * keys with exactly this order. Returns the session id.
    */
-  readonly create: (owner: ClaimedSignupCheckout, order: SignupCheckoutOrder) => Promise<string>;
+  readonly create: (
+    owner: ClaimedSignupCheckout,
+    order: SignupCheckoutOrder,
+  ) => Promise<string | null>;
+  /** A changed coupon cannot be replayed through the live catalog. */
+  readonly recoverDiscount: (
+    owner: ClaimedSignupCheckout,
+    pinned: SignupCheckoutOrder,
+  ) => Promise<string | null>;
   /** Close an open, unpaid session of this intent (live: through the builder).
    * `complete` means the buyer paid before it closed (Sol r3 pay p2).
    */
@@ -128,11 +136,11 @@ export type SignupSessionPorts = {
   /** beginSignupCheckoutAttempt: a new attempt, or null if another click moved
    * first. `unpinned` also requires the attempt still `opening` with no order
    * (Sol r3 pay p1): a recovery that saw no order never passes a claimant that
-   * pinned since.
+   * pinned since. `unsent` competes with reserving the Stripe expiry.
    */
   readonly begin: (
     claimed: ClaimedSignupCheckout,
-    condition?: "unpinned",
+    condition?: "unpinned" | "unsent",
   ) => Promise<ClaimedSignupCheckout | null>;
   /** pinSignupCheckoutOrder: false if the attempt moved or is already pinned. */
   readonly pin: (owner: ClaimedSignupCheckout, order: SignupCheckoutOrder) => Promise<boolean>;
@@ -149,6 +157,8 @@ export type SignupSessionPorts = {
 const refused = (reason: SignupCheckoutRefusal) => ({ kind: "refused", reason }) as const;
 /** Bounds the new attempts one click may begin (expired or wrong-plan sessions). */
 const MAX_NEW_ATTEMPTS = 2;
+// Stripe refuses a new session with less than 30 minutes remaining.
+const MIN_STRIPE_SESSION_SECONDS = 30 * 60;
 
 /**
  * Turn a claim into exactly one recorded, payable session for the intent, at
@@ -171,7 +181,8 @@ const MAX_NEW_ATTEMPTS = 2;
  *   unpinned (r3 p1); otherwise wait. A pinned order is replayed
  *   under the attempt's own idempotency key: Stripe returns the original
  *   session, or, past its 24-hour key window when that session has expired
- *   anyway, the one new one. Never a list or a grace window.
+ *   anyway, the one new one. A changed discount uses the original guest
+ *   session and its fixed Stripe expiry instead of recreating a stale offer.
  */
 export async function openSignupSession(
   claimed: ClaimedSignupCheckout,
@@ -215,7 +226,8 @@ export async function openSignupSession(
       if ((await ports.expire(session.id)) === "complete") return refused("already-paid");
       return { kind: "replace" };
     }
-    if (session.status !== "open" || !session.url) return { kind: "replace" };
+    if (session.status === "expired") return { kind: "replace" };
+    if (session.status !== "open" || !session.url) return refused("checkout-pending");
     if (
       session.discountKey !== order.discountKey ||
       session.metadataPriceId !== order.priceId ||
@@ -231,7 +243,7 @@ export async function openSignupSession(
   const replace = async (
     from: ClaimedSignupCheckout,
     left: number,
-    condition?: "unpinned",
+    condition?: "unpinned" | "unsent",
   ): Promise<SignupCheckoutOpen> => {
     if (left <= 0) return refused("checkout-pending");
     const next = await ports.begin(from, condition);
@@ -247,13 +259,14 @@ export async function openSignupSession(
     if (result.kind === "use") return opened(result.session);
     return result.kind === "replace" ? refused("checkout-pending") : result;
   };
-  /** Create or replay under `owner`'s attempt with `pinned`, then record it. */
+  /** Check the created or recovered session before recording or replacing it. */
   const settle = async (
     owner: ClaimedSignupCheckout,
-    pinned: SignupCheckoutOrder,
+    id: string | null,
     left: number,
   ): Promise<SignupCheckoutOpen> => {
-    const result = await check(await ports.create(owner, pinned));
+    if (!id) return refused("checkout-pending");
+    const result = await check(id);
     if (result.kind === "replace") return replace(owner, left);
     if (result.kind !== "use") return result;
     if (await ports.record(owner, opened(result.session).session)) return opened(result.session);
@@ -262,7 +275,7 @@ export async function openSignupSession(
   async function fresh(owner: ClaimedSignupCheckout, left: number): Promise<SignupCheckoutOpen> {
     if (await ports.billingElsewhere(owner.emailNormalized)) return refused("billing-elsewhere");
     if (!(await ports.pin(owner, order))) return refused("checkout-pending");
-    return settle(owner, order, left);
+    return settle(owner, await ports.create(owner, order), left);
   }
 
   const step = claimed.step;
@@ -273,9 +286,23 @@ export async function openSignupSession(
     return result.kind === "replace" ? replace(claimed, MAX_NEW_ATTEMPTS) : result;
   }
   if (!step.order) return replace(claimed, MAX_NEW_ATTEMPTS, "unpinned");
-  // Never replay a different offer under a lost create's idempotency key.
-  if (step.order.discountKey !== order.discountKey) return refused("checkout-pending");
+  // The catalog may no longer sell the pinned coupon. Reconcile its original
+  // session without creating it again or sending today's offer under its key.
+  if (
+    step.order.discountKey &&
+    (step.order.discountKey !== order.discountKey ||
+      !step.deadline ||
+      step.deadline <= Date.now() / 1000 + MIN_STRIPE_SESSION_SECONDS)
+  ) {
+    const id = await ports.recoverDiscount(claimed, step.order);
+    if (id) return settle(claimed, id, MAX_NEW_ATTEMPTS);
+    // No list result alone can rule out a create still in flight. Either
+    // win the race before dispatch or wait out Stripe's hard expiry.
+    if (!step.deadline) return replace(claimed, MAX_NEW_ATTEMPTS, "unsent");
+    if (step.deadline > Date.now() / 1000) return refused("checkout-pending");
+    return replace(claimed, MAX_NEW_ATTEMPTS);
+  }
   // A replay can create the attempt's first session: billing first.
   if (await ports.billingElsewhere(claimed.emailNormalized)) return refused("billing-elsewhere");
-  return settle(claimed, step.order, MAX_NEW_ATTEMPTS);
+  return settle(claimed, await ports.create(claimed, step.order), MAX_NEW_ATTEMPTS);
 }

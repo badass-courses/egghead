@@ -79,7 +79,7 @@ export function NativeSignupForm({
       </Button>
       <Link
         className="text-center text-sm underline"
-        href={team ? teamSignIn(team) : individualSignIn(plan)}
+        href={team ? teamSignIn(team) : individualSignIn(plan, "start", discount?.selection)}
       >
         Already have an account? Sign in
       </Link>

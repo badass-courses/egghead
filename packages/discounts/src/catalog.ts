@@ -19,7 +19,7 @@ const row = z.strictObject({
     z.strictObject({ amountOffCents: z.int().positive() }),
   ]),
 });
-const catalog = z.array(row);
+export const discountCatalog = z.array(row);
 const countryCode = z.string().regex(/^[A-Z]{2}$/);
 export const discountRequest = z.strictObject({
   selection: row.shape.selection,
@@ -91,7 +91,7 @@ export function resolveDiscount(
   if (env["EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED"] !== "1") unavailable();
   let entries;
   try {
-    entries = catalog.parse(JSON.parse(env["EGGHEAD_PRO_DISCOUNTS"] ?? "[]"));
+    entries = discountCatalog.parse(JSON.parse(env["EGGHEAD_PRO_DISCOUNTS"] ?? "[]"));
   } catch {
     unavailable();
   }

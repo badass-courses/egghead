@@ -185,6 +185,8 @@ export function isSignupGuestCustomer(metadata: Record<string, string>, signupIn
  */
 export function hostedSignupCheckout({
   discount,
+  expiresAt,
+  attempt,
   signupIntentId,
   productId,
   priceId,
@@ -200,6 +202,8 @@ export function hostedSignupCheckout({
   stripePriceId: string;
   customerId: string;
   origin: string;
+  expiresAt?: number | undefined;
+  attempt?: number;
   discount?: { coupon: string; snapshot: string };
 }) {
   const metadata = {
@@ -215,9 +219,11 @@ export function hostedSignupCheckout({
     egghead_checkout_id: signupIntentId,
     signup: NATIVE_SIGNUP_MARK,
     signup_intent_id: signupIntentId,
+    ...(attempt ? { signup_attempt: String(attempt) } : {}),
     ...(discount ? { egghead_discount: discount.snapshot } : {}),
   };
   return {
+    ...(expiresAt ? { expires_at: expiresAt } : {}),
     ...(discount ? { discounts: [{ coupon: discount.coupon }] } : {}),
     mode: "subscription" as const,
     payment_method_types: ["card"] satisfies ["card"],

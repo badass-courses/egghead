@@ -50,6 +50,7 @@
     "@types/react-dom": "19.2.3",
     "autoprefixer": "^10.4.14",
     "drizzle-kit": "0.28.1",
+    "stripe": "16.9.0",
     "tailwindcss": "^4.3.0",
     "typescript": "^5.9.3",
     "vitest": "5.1.2"

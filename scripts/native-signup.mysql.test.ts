@@ -841,6 +841,7 @@ function fakeStripe(hooks: { beforeCreate?: () => Promise<void>; afterCreate?: (
         metadataIntentId: claimed.intentId,
         metadataPriceId: order.priceId,
         metadataStripePriceId: order.stripePriceId,
+        ...(order.discountKey ? { discountKey: order.discountKey } : {}),
         expiresAt: Math.floor((NOW.getTime() + DAY) / 1000),
         livemode: false,
       });
@@ -869,35 +870,91 @@ function click(stripe: ReturnType<typeof fakeStripe>, at: Date) {
         route: async () => ({ kind: "cb_new" }),
         restart: async () => undefined,
         open: (claimed) =>
-          openSignupSession(claimed, MONTHLY, {
-            live: false,
-            retrieve: async (id) => {
-              const found = stripe.sessions.find((session) => session.id === id);
-              if (!found) throw new Error("No such session");
-              return found;
+          openSignupSession(
+            claimed,
+            claimed.quote ? { ...MONTHLY, discountKey: claimed.quote.key } : MONTHLY,
+            {
+              live: false,
+              retrieve: async (id) => {
+                const found = stripe.sessions.find((session) => session.id === id);
+                if (!found) throw new Error("No such session");
+                return found;
+              },
+              create: stripe.create,
+              recoverDiscount: async (owner) =>
+                stripe.sessions.find(
+                  (session) =>
+                    session.id === `cs_test_${owner.intentId.slice(0, 8)}_${owner.attempt}`,
+                )?.id ?? null,
+              expire: async () => {
+                throw new Error("nothing here should be closed");
+              },
+              billingElsewhere: async () => false,
+              begin: (owner, condition) =>
+                store.beginSignupCheckoutAttempt(writer, { claimed: owner, now: at, condition }),
+              pin: (owner, order) =>
+                store.pinSignupCheckoutOrder(writer, { claimed: owner, order, now: at }),
+              record: (owner, session) =>
+                store.recordSignupCheckoutSession(writer, {
+                  claimed: owner,
+                  sessionId: session.id,
+                  sessionExpiresAt: session.expiresAt,
+                  now: at,
+                }),
+              current: (owner) => store.currentSignupCheckout(writer, owner),
+              alert: () => undefined,
             },
-            create: stripe.create,
-            expire: async () => {
-              throw new Error("nothing here should be closed");
-            },
-            billingElsewhere: async () => false,
-            begin: (owner, condition) =>
-              store.beginSignupCheckoutAttempt(writer, { claimed: owner, now: at, condition }),
-            pin: (owner, order) =>
-              store.pinSignupCheckoutOrder(writer, { claimed: owner, order, now: at }),
-            record: (owner, session) =>
-              store.recordSignupCheckoutSession(writer, {
-                claimed: owner,
-                sessionId: session.id,
-                sessionExpiresAt: session.expiresAt,
-                now: at,
-              }),
-            current: (owner) => store.currentSignupCheckout(writer, owner),
-            alert: () => undefined,
-          }),
+          ),
         now: () => at,
       },
     );
+}
+
+for (const inFlight of [true, false]) {
+  void test(`an invisible discounted create ${inFlight ? "blocks a new coupon before" : "allows a new coupon after"} Stripe expiry`, async () => {
+    const identityHmac = hmac(inFlight ? 140 : 141);
+    const first = await claim(issued(await issue(identityHmac)));
+    assert.ok(first);
+    const order = { ...MONTHLY, discountKey: "a".repeat(64) };
+    assert.equal(
+      await store.pinSignupCheckoutOrder(writer, { claimed: first, order, now: NOW }),
+      true,
+    );
+    const deadline = Math.floor(Date.now() / 1000) + (inFlight ? 3600 : -1);
+    assert.equal(await store.reserveSignupSessionExpiry(writer, first, deadline), true);
+    assert.equal(
+      await store.beginSignupCheckoutAttempt(writer, {
+        claimed: first,
+        now: NOW,
+        condition: "unsent",
+      }),
+      null,
+    );
+    const quote = {
+      selection: "coupon:NEW",
+      key: "b".repeat(64),
+      interval: "monthly",
+      total: 2000,
+    } as const;
+    const next = await store.issueSignupCheckoutLink(writer, {
+      identityHmac,
+      emailNormalized: first.emailNormalized,
+      now: NOW,
+      quote,
+    });
+    const stripe = fakeStripe();
+    const result = await click(stripe, NOW)(issued(next));
+    if (inFlight) {
+      assert.deepEqual(result, { kind: "refused", reason: "checkout-pending" });
+      assert.equal(stripe.sessions.length, 0);
+      assert.deepEqual(store.readSignupOrder((await orderOf(identityHmac)) ?? null).order, order);
+    } else {
+      assert.equal(result.kind, "redirect");
+      assert.equal(stripe.sessions.length, 1);
+      assert.equal(stripe.sessions[0]?.discountKey, quote.key);
+      assert.equal((await attemptOf(identityHmac))?.attempt, 2);
+    }
+  });
 }
 
 void test("a create interrupted after Stripe accepted it is replayed by the next click: one session", async () => {

@@ -86,6 +86,7 @@ const payment = z.discriminatedUnion('action', [
 	}),
 	z.strictObject({
 		action: z.literal('signup-checkout'),
+		expiresAt: z.int().positive().optional(),
 		discount: discountRequest.optional(),
 		apex: z.literal(true).optional(),
 		signupIntentId: z.uuidv4(),
