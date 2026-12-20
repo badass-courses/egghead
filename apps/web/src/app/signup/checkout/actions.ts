@@ -1,6 +1,7 @@
 "use server";
 
 import { teamAction } from "../../pricing/team-action";
+import { discountCountry } from "../../../subscriptions/discount-pricing";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { getCurrentUser } from "../../../coursebuilder/current-user";
@@ -54,6 +55,7 @@ export async function continueNativeSignupCheckout(formData: FormData) {
           quotedCents: formData.get("quotedCents"),
           plan,
           origin,
+          discountCountry: discountCountry(requestHeaders),
           country:
             requestHeaders.get("x-vercel-ip-country") ?? requestHeaders.get("cf-ipcountry") ?? "US",
         },
@@ -68,6 +70,7 @@ export async function continueNativeSignupCheckout(formData: FormData) {
   if (outcome.kind === "redirect") redirect(outcome.url);
   if (outcome.kind === "link_invalid") redirect("/signup/checkout?expired=1");
   if (outcome.kind === "check_email") redirect(SIGNUP_CHECK_EMAIL_PATH);
+  if (outcome.reason === "debit-balance") redirect("/checkout/support");
   if (outcome.reason === "already-paid") redirect("/signup/thanks");
   redirect(`${individualPricing(plan)}&error=${outcome.reason}`);
 }

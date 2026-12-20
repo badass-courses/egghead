@@ -590,7 +590,7 @@ void test("strict guest checks hold before anyone is created", async () => {
 });
 
 /** The checkout.session.completed event Stripe sends for this guest. */
-const checkoutEvent = (buyer: Guest) => ({
+const checkoutEvent = (buyer: Guest, payment?: Wiring["payment"]) => ({
   id: `evt_${buyer.sessionId}`,
   object: "event",
   created: 700,
@@ -600,7 +600,7 @@ const checkoutEvent = (buyer: Guest) => ({
       id: buyer.sessionId,
       object: "checkout.session",
       amount_subtotal: proSeatCents("monthly", 1),
-      amount_total: proSeatCents("monthly", 1),
+      amount_total: payment?.amount_total ?? proSeatCents("monthly", 1),
       created: 690,
       currency: "usd",
       custom_fields: [],
@@ -609,11 +609,15 @@ const checkoutEvent = (buyer: Guest) => ({
       livemode: false,
       metadata: { egghead_owner: "cb", site: "egghead.io" },
       payment_method_collection: "always",
-      payment_status: "paid",
+      payment_status: payment?.payment_status ?? "paid",
       phone_number_collection: { enabled: false },
       status: "complete",
       success_url: "",
-      total_details: { amount_discount: 0, amount_shipping: 0, amount_tax: 0 },
+      total_details: {
+        amount_discount: payment?.total_details.amount_discount ?? 0,
+        amount_shipping: 0,
+        amount_tax: 0,
+      },
       mode: "subscription",
       payment_intent: null,
       subscription: buyer.subscriptionId,
@@ -676,9 +680,14 @@ type Wiring = {
   readonly deps?: ReturnType<typeof deps>;
   /** The production access alarm and its receipt, instead of a recorder. */
   readonly realAlarm?: boolean;
+  readonly payment?: {
+    amount_total: number;
+    payment_status: string;
+    total_details: { amount_discount: number };
+  };
 };
 async function deliver(buyer: Guest, session: unknown = expanded(buyer), wiring?: Wiring) {
-  const event = checkoutEvent(buyer);
+  const event = checkoutEvent(buyer, wiring?.payment);
   const held: string[] = [];
   const outcome = await handleCheckoutSessionCompleted(
     event,
@@ -1866,3 +1875,416 @@ void test("a second organization with an imported owner role blocks activation e
   await rejectsWith(order.fulfill(), "checkout-billing-overlap");
   assert.equal((await state(order))?.["state"], "paid_pending");
 });
+
+// Run the real catalog, token, pin, session readback and reconciliation against
+// MySQL. The Stripe adapter below has only local synthetic responses.
+const { displayDiscount } = await import("../apps/web/src/subscriptions/discount-pricing");
+const { currentSignupDiscount, startSignupQuote } =
+  await import("../apps/web/src/signup/signup-discount");
+const { openSignupCheckout } =
+  await import("../apps/web/src/signup/native-signup-checkout-runtime");
+const { getMembershipServices } = await import("../apps/web/src/subscriptions/catalog");
+
+const emptyCustomers = async () => ({ data: [], has_more: false });
+for (const [selection, duration, credit, swap] of [
+  ["coupon:ONCE", { kind: "once" }, 0],
+  ["coupon:REPEAT", { kind: "repeating", months: 3 }, 100],
+  ["coupon:ALWAYS", { kind: "forever" }, 0],
+  ["sale", { kind: "once" }, 0],
+  ["ppp", { kind: "forever" }, 1500],
+  ["coupon:OLD", { kind: "once" }, 0, "unpaid"],
+  ["coupon:OLD", { kind: "once" }, 0, "unsent"],
+  ["coupon:OLD", { kind: "once" }, 0, "lost reply"],
+  ["coupon:OLD", { kind: "once" }, 0, "lost expired"],
+  ["coupon:OLD", { kind: "once" }, 0, "lost paid"],
+  ["coupon:OLD", { kind: "once" }, 0, "paid"],
+  ["coupon:OLD", { kind: "once" }, 0, "paid during expiry"],
+] as const) {
+  const scenario = swap
+    ? `guest reconfirms after coupon removal: ${swap}`
+    : `guest ${selection}: quote, verify, pay and replay with sales closed`;
+  void test(scenario, async (t) => {
+    const lost = swap === "lost reply" || swap === "lost expired" || swap === "lost paid";
+    const ppp = selection === "ppp";
+    const country = ppp ? "SK" : "US";
+    const amount = { percentOff: ppp ? 45 : 20 };
+    const row = {
+      selection,
+      duration,
+      amount,
+      interval: "monthly",
+      expiresAt: Math.floor(Date.now() / 1000) + 3600,
+      coupon: "synthetic",
+    };
+    const env = {
+      EGGHEAD_LOCAL_MEMBERSHIP: "true",
+      EGGHEAD_SUBSCRIPTION_PRODUCT_ID: PRO_PRODUCT,
+      EGGHEAD_NATIVE_SIGNUP_ENABLED: "1",
+      EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: "1",
+      EGGHEAD_PRO_DISCOUNTS: JSON.stringify([row]),
+    };
+    const saved = new Map(Object.keys(env).map((name) => [name, process.env[name]]));
+    Object.assign(process.env, env);
+    try {
+      const query = ppp ? { ppp: "1" } : selection === "sale" ? {} : { coupon: selection.slice(7) };
+      const display = displayDiscount(query, "monthly", country);
+      assert.ok(display && display !== "unavailable");
+      const form = new FormData();
+      form.set("plan", "monthly");
+      form.set("discountSelection", selection);
+      form.set("discountKey", display.key);
+      form.set("quotedCents", String(display.total));
+      const headers = new Headers({ "x-vercel-ip-country": country });
+      const quote = startSignupQuote(form, "monthly", headers);
+      assert.ok(quote && quote !== "changed");
+      const n = ++sequence;
+      const email = `${RUN}-discount-${n}@example.invalid`;
+      const identityHmac = await signupIdentityHmac(email);
+      const now = new Date();
+      const issue = () =>
+        store.issueSignupCheckoutLink(writer, { identityHmac, emailNormalized: email, now, quote });
+      const link = await issue();
+      assert.equal(link.kind, "issued");
+      assert.deepEqual(await store.reviewSignupQuote(writer, link.linkToken, now), quote);
+      const claimed = await store.claimSignupCheckoutLink(writer, {
+        linkToken: link.linkToken,
+        now,
+      });
+      assert.ok(claimed);
+      assert.deepEqual(claimed.quote, quote);
+      assert.equal(
+        await store.claimSignupCheckoutLink(writer, { linkToken: link.linkToken, now }),
+        null,
+      );
+      const buyer = {
+        email,
+        identityHmac,
+        intentId: claimed.intentId,
+        sessionId: `cs_test_${RUN}_${n}`,
+        customerId: `cus_${RUN}_${n}`,
+        subscriptionId: `sub_${RUN}_${n}`,
+      };
+      const terms = currentSignupDiscount(quote, "monthly", country);
+      assert.ok(terms);
+      const { total, subtotal } = terms;
+      const coupon = {
+        id: row.coupon,
+        livemode: false,
+        valid: true,
+        redeem_by: null,
+        amount_off: null,
+        currency: null,
+        percent_off: amount.percentOff,
+        duration: duration.kind,
+        duration_in_months: "months" in duration ? duration.months : null,
+      };
+      const metadata = {
+        ...expanded(buyer).metadata,
+        country,
+        signup_attempt: String(claimed.attempt),
+        egghead_discount: JSON.stringify(terms),
+      };
+      const session = {
+        ...expanded(buyer),
+        metadata,
+        created: Math.floor(now.getTime() / 1000),
+        amount_total: total,
+        total_details: { amount_discount: subtotal - total, amount_tax: 0 },
+        payment_status: credit >= total ? "no_payment_required" : "paid",
+        subscription: {
+          ...expanded(buyer).subscription,
+          metadata,
+          latest_invoice: "in_later_renewal",
+          discounts: duration.kind === "once" ? [] : ["discount"],
+        },
+        invoice: "in_original_checkout",
+      };
+      const invoice = {
+        id: session.invoice,
+        livemode: false,
+        status: "paid",
+        billing_reason: "subscription_create",
+        currency: "usd",
+        customer: buyer.customerId,
+        subscription: buyer.subscriptionId,
+        subtotal,
+        total,
+        amount_remaining: 0,
+        amount_paid: Math.max(0, total - credit),
+        starting_balance: -credit,
+        ending_balance: Math.min(0, total - credit),
+        discounts: [
+          {
+            id: "discount",
+            coupon,
+            promotion_code: null,
+            subscription: buyer.subscriptionId,
+            end: "months" in duration ? 4102444800 : null,
+          },
+        ],
+        total_discount_amounts: [{ amount: subtotal - total, discount: "discount" }],
+      };
+      const services = getMembershipServices();
+      assert.ok(services && !services.configuration.live);
+      const stripe = services.payments.stripe;
+      let balance = -credit;
+      Object.assign(stripe.customers, {
+        list: emptyCustomers,
+        search: emptyCustomers,
+        create: async () => ({ ...session.customer, balance: 0 }),
+        retrieve: async (id: string) => {
+          assert.equal(id, buyer.customerId);
+          return { ...session.customer, balance };
+        },
+      });
+      Object.assign(stripe.prices, { retrieve: async () => proFixturePrice("monthly") });
+      Object.assign(stripe.products, { retrieve: async () => proFixtureProduct });
+      Object.assign(stripe.coupons, { retrieve: async () => coupon });
+      const open = {
+        ...session,
+        payment_status: "unpaid",
+        status: "open",
+        url: "https://checkout.stripe.com/synthetic",
+        expires_at: session.created + 3600,
+      };
+      let creates = 0;
+      Object.assign(stripe.checkout.sessions, {
+        create: async (body: ReturnType<typeof hostedSignupCheckout>) => {
+          creates++;
+          assert.deepEqual(body.discounts, [{ coupon: row.coupon }]);
+          assert.deepEqual(body.payment_method_types, ["card"]);
+          assert.deepEqual(body.metadata, metadata);
+          assert.deepEqual(body.subscription_data.metadata, metadata);
+          assert.ok(body.expires_at);
+          open.expires_at = body.expires_at;
+          if (lost) throw new Error("Stripe response lost");
+          return open;
+        },
+        retrieve: async () => open,
+      });
+      const choice = {
+        plan: "monthly",
+        country,
+        discountCountry: country,
+        priceId: "egghead-pro-monthly",
+        origin: "http://localhost:3008",
+        quotedCents: String(total),
+      } as const;
+      // Cross the expiry boundary without changing a single byte of the offer.
+      const clock = t.mock.method(Date, "now", () => row.expiresAt * 1000 - 1);
+      assert.deepEqual(currentSignupDiscount(quote, "monthly", country), terms);
+      clock.mock.mockImplementation(() => row.expiresAt * 1000);
+      assert.equal(currentSignupDiscount(quote, "monthly", country), null);
+      assert.deepEqual(await openSignupCheckout(claimed, choice, services), {
+        kind: "refused",
+        reason: "offer-changed",
+      });
+      assert.equal(creates, 0);
+      clock.mock.restore();
+      if (swap === "unsent") {
+        assert.equal(
+          await store.pinSignupCheckoutOrder(writer, {
+            claimed,
+            now,
+            order: {
+              country,
+              priceId: choice.priceId,
+              stripePriceId: proFixturePrice("monthly").id,
+              discountKey: quote.key,
+            },
+          }),
+          true,
+        );
+      } else if (lost) {
+        await assert.rejects(openSignupCheckout(claimed, choice, services), /Stripe response lost/);
+      } else if (!swap) {
+        balance = 1;
+        assert.deepEqual(await openSignupCheckout(claimed, choice, services), {
+          kind: "refused",
+          reason: "debit-balance",
+        });
+        assert.equal(creates, 0);
+        // Retrying the same customer after the debit clears must use its current balance.
+        balance = -credit;
+        const retry = await issue();
+        assert.equal(retry.kind, "issued");
+        const recovered = await store.claimSignupCheckoutLink(writer, {
+          linkToken: retry.linkToken,
+          now,
+        });
+        assert.ok(recovered);
+        assert.equal(recovered.step.kind, "recover");
+        assert.equal(recovered.attempt, claimed.attempt);
+        assert.equal((await openSignupCheckout(recovered, choice, services)).kind, "opened");
+      } else {
+        assert.equal((await openSignupCheckout(claimed, choice, services)).kind, "opened");
+      }
+      if (swap) {
+        process.env["EGGHEAD_PRO_DISCOUNTS"] = "[]";
+        const next = await store.issueSignupCheckoutLink(writer, {
+          identityHmac,
+          emailNormalized: email,
+          now,
+        });
+        assert.equal(next.kind, "issued");
+        const second = await store.claimSignupCheckoutLink(writer, {
+          linkToken: next.linkToken,
+          now,
+        });
+        assert.ok(second);
+        assert.equal(second.step.kind, swap === "unsent" || lost ? "recover" : "reuse");
+        const fresh = {
+          ...expanded(secondSession(buyer)),
+          status: "open",
+          url: open.url + "-new",
+          expires_at: open.expires_at,
+        };
+        if (swap === "paid" || swap === "lost paid") open.status = "complete";
+        if (swap === "lost expired") open.status = "expired";
+        const needsClose = swap !== "unsent" && open.status === "open";
+        if (lost) {
+          Object.assign(stripe.customers, {
+            list: async () => ({ data: [open.customer], has_more: false }),
+          });
+          Object.assign(stripe.subscriptions, { list: emptyCustomers });
+        }
+        let expired = 0;
+        let replacements = 0;
+        Object.assign(stripe.checkout.sessions, {
+          list: async ({ customer }: { customer: string }) => {
+            assert.equal(customer, buyer.customerId);
+            return { data: [open], has_more: false };
+          },
+          retrieve: async (id: string) => {
+            assert.ok(id === open.id || id === fresh.id);
+            return id === open.id ? open : fresh;
+          },
+          expire: async (id: string) => {
+            assert.equal(id, open.id);
+            assert.equal(open.status, "open");
+            expired++;
+            open.status = swap === "paid during expiry" ? "complete" : "expired";
+            return open;
+          },
+          create: async (
+            body: ReturnType<typeof hostedSignupCheckout>,
+            options: { idempotencyKey: string },
+          ) => {
+            assert.ok(swap === "unsent" || open.status === "expired");
+            assert.equal(options.idempotencyKey, `egghead-signup-checkout:${claimed.intentId}:2`);
+            assert.equal(body.discounts, undefined);
+            assert.equal(body.metadata.egghead_discount, undefined);
+            replacements++;
+            return fresh;
+          },
+        });
+        const result = await openSignupCheckout(
+          second,
+          { ...choice, quotedCents: String(subtotal) },
+          services,
+        );
+        assert.equal(creates, swap === "unsent" ? 0 : 1);
+        assert.equal(expired, needsClose ? 1 : 0);
+        if (swap !== "paid" && swap !== "paid during expiry" && swap !== "lost paid") {
+          assert.equal(result.kind, "opened");
+          assert.equal(result.session.id, fresh.id);
+          assert.equal(replacements, 1);
+          assert.deepEqual(await store.currentSignupCheckout(writer, second), {
+            attempt: 2,
+            sessionId: fresh.id,
+          });
+          if (swap === "unsent")
+            assert.equal(
+              await store.reserveSignupSessionExpiry(writer, claimed, open.expires_at),
+              false,
+            );
+          return;
+        }
+        assert.deepEqual(result, { kind: "refused", reason: "already-paid" });
+        assert.equal(replacements, 0);
+        // Continue through real paid delivery and replay below for the original coupon.
+      } else {
+        const again = await issue();
+        assert.equal(again.kind, "issued");
+        const second = await store.claimSignupCheckoutLink(writer, {
+          linkToken: again.linkToken,
+          now,
+        });
+        assert.ok(second);
+        assert.equal((await openSignupCheckout(second, choice, services)).kind, "opened");
+        assert.equal(creates, 1);
+      }
+      process.env["EGGHEAD_NATIVE_SIGNUP_ENABLED"] = "0";
+      process.env["EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED"] = "0";
+      process.env["EGGHEAD_PRO_DISCOUNTS"] = "[]";
+      // Delivery constructs a fresh Stripe adapter. Stub the shared resource
+      // method so a later subscription renewal cannot stand in for invoice one.
+      const invoices: unknown = Object.getPrototypeOf(stripe.invoices);
+      assert.ok(invoices && typeof invoices === "object");
+      const original = Object.getOwnPropertyDescriptor(invoices, "retrieve");
+      assert.ok(original);
+      const reads: string[] = [];
+      Object.defineProperty(invoices, "retrieve", {
+        ...original,
+        value: async (id: string, options: unknown) => {
+          assert.equal(id, session.invoice);
+          assert.deepEqual(options, { expand: ["discounts"] });
+          reads.push(id);
+          return invoice;
+        },
+      });
+      t.after(() => {
+        Object.defineProperty(invoices, "retrieve", original);
+      });
+      const debit = await alertsDuring(() =>
+        rejectsWith(
+          fulfil(buyer, deps(), {
+            ...session,
+            invoice: { ...invoice, starting_balance: 1 },
+          }),
+          "checkout-buyer-unverified",
+        ),
+      );
+      assert.deepEqual(alertCodes(debit.lines), ["signup-debit-balance"]);
+      assert.ok(!debit.lines.join("").includes(buyer.sessionId));
+      await rejectsWith(
+        fulfil(buyer, deps(), { ...session, invoice: { ...invoice, amount_paid: 1 } }),
+        "checkout-offer-mismatch",
+      );
+      await rejectsWith(
+        fulfil(buyer, deps(), {
+          ...session,
+          subscription: { ...session.subscription, discounts: ["other"] },
+        }),
+        "checkout-offer-mismatch",
+      );
+      assert.equal((await usersFor(email)).length, 0);
+      reads.length = 0;
+      const first = await deliver(buyer, session, { payment: session });
+      assert.deepEqual(reads, [session.invoice]);
+      assert.deepEqual(first.held, []);
+      assert.ok("subscriptionId" in first.outcome && first.outcome.subscriptionId);
+      const replay = await deliver(buyer, session, { payment: session });
+      assert.deepEqual(reads, [session.invoice, session.invoice]);
+      assert.deepEqual(replay.outcome, {
+        status: "unchanged",
+        subscriptionId: first.outcome.subscriptionId,
+      });
+      const users = await usersFor(email);
+      assert.equal(users.length, 1);
+      assert.equal(
+        await hasCheckoutSeat(
+          String(users[0]?.["id"]),
+          first.outcome.subscriptionId,
+          buyer.subscriptionId,
+        ),
+        true,
+      );
+    } finally {
+      for (const [name, value] of saved) {
+        if (value === undefined) Reflect.deleteProperty(process.env, name);
+        else process.env[name] = value;
+      }
+    }
+  });
+}

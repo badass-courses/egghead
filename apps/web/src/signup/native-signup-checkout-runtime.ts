@@ -1,5 +1,10 @@
+import { discountKey, readDiscount, type DiscountTerms } from "@egghead/discounts/catalog";
+import { matchesDiscountSession } from "@egghead/discounts/stripe";
+import { currentSignupDiscount } from "./signup-discount";
 import {
+  checkSignupCustomer,
   hostedSignupCheckout,
+  type signupDebitRefusal,
   isSignupGuestCustomer,
   signupGuestCustomerMetadata,
 } from "@egghead/core/membership-offer";
@@ -36,6 +41,7 @@ import {
   currentSignupCheckout,
   pinSignupCheckoutOrder,
   recordSignupCheckoutSession,
+  reserveSignupSessionExpiry,
   type ClaimedSignupCheckout,
 } from "./native-signup-intent-store";
 import { runtimeSignupStartDeps } from "./native-signup-runtime";
@@ -44,6 +50,7 @@ import { mysqlSignupRouteReaders, resolveSignupRoute } from "./signup-route";
 type Services = NonNullable<ReturnType<typeof getMembershipServices>>;
 type Stripe = Services["payments"]["stripe"];
 type Opened = { id: string; url: string; expires_at: number; livemode: boolean };
+type SignupResult = Opened | typeof signupDebitRefusal;
 type SessionBody = Parameters<typeof hostedSignupCheckout>[0];
 
 /** A new guest customer for this click, never a search or reuse. Retries of
@@ -64,9 +71,17 @@ async function openLocalSession(
   stripe: Stripe,
   claimed: ClaimedSignupCheckout,
   body: Omit<SessionBody, "customerId">,
-): Promise<Opened> {
+): Promise<SignupResult> {
+  const customerId = await guestCustomer(stripe, claimed);
+  const refusal = checkSignupCustomer(await stripe.customers.retrieve(customerId), {
+    id: customerId,
+    email: claimed.emailNormalized,
+    intentId: claimed.intentId,
+    live: false,
+  });
+  if (refusal) return refusal;
   const session = await stripe.checkout.sessions.create(
-    hostedSignupCheckout({ ...body, customerId: await guestCustomer(stripe, claimed) }),
+    hostedSignupCheckout({ ...body, customerId }),
     { idempotencyKey: signupCheckoutIdempotencyKey(claimed.intentId, claimed.attempt) },
   );
   if (!session.url) throw new FixedMessageError("Invalid Stripe checkout session");
@@ -82,8 +97,14 @@ async function openLocalSession(
 function openLiveSession(
   claimed: ClaimedSignupCheckout,
   body: Omit<SessionBody, "customerId">,
-): Promise<Opened> {
+): Promise<SignupResult> {
   return builderSignupCheckout({
+    ...(body.discount && claimed.quote
+      ? {
+          expiresAt: body.expiresAt,
+          discount: { selection: claimed.quote.selection, key: claimed.quote.key },
+        }
+      : {}),
     action: "signup-checkout",
     signupIntentId: claimed.intentId,
     attempt: claimed.attempt,
@@ -96,11 +117,23 @@ function openLiveSession(
 
 type StripeSession = Pick<
   Awaited<ReturnType<Stripe["checkout"]["sessions"]["retrieve"]>>,
-  "id" | "url" | "status" | "client_reference_id" | "metadata" | "expires_at" | "livemode"
+  | "id"
+  | "url"
+  | "status"
+  | "client_reference_id"
+  | "metadata"
+  | "expires_at"
+  | "livemode"
+  | "created"
 >;
 
 function readSession(session: StripeSession): SignupStripeSession {
+  const stamp = session.metadata?.["egghead_discount"];
+  const terms = stamp ? readDiscount(stamp, session.created, "checkout") : null;
   return {
+    ...(stamp !== undefined
+      ? { discountKey: terms && matchesDiscountSession(session, terms) ? discountKey(terms) : null }
+      : {}),
     id: session.id,
     url: session.url,
     status: session.status,
@@ -144,11 +177,17 @@ export async function expireLocalSignupSession(stripe: SessionCloser, sessionId:
 }
 
 /** The intent's attempt rows, on the membership writer. */
-export type SignupAttemptStore = Pick<SignupSessionPorts, "begin" | "pin" | "record" | "current">;
+export type SignupAttemptStore = Pick<
+  SignupSessionPorts,
+  "begin" | "pin" | "record" | "current"
+> & {
+  reserveExpiry: (owner: ClaimedSignupCheckout, deadline: number) => Promise<boolean>;
+};
 
 export function runtimeSignupAttemptStore(): SignupAttemptStore {
   const database = getMembershipDatabase();
   return {
+    reserveExpiry: (owner, deadline) => reserveSignupSessionExpiry(database, owner, deadline),
     begin: (claimed, condition) =>
       beginSignupCheckoutAttempt(database, { claimed, now: new Date(), condition }),
     pin: (claimed, order) => pinSignupCheckoutOrder(database, { claimed, order, now: new Date() }),
@@ -171,16 +210,73 @@ export function signupSessionPorts(
   intentId: string,
   origin: string,
   store: SignupAttemptStore,
+  terms?: DiscountTerms,
 ): SignupSessionPorts {
   const stripe = services.payments.stripe;
   const live = services.configuration.live;
   return {
     live,
     retrieve: async (sessionId) => readSession(await stripe.checkout.sessions.retrieve(sessionId)),
+    recoverDiscount: async (owner, pinned) => {
+      // Only this intent's guest customers can own its missing session.
+      // Never use a partial history or a search result as proof of absence.
+      const customers = await stripe.customers.list({ email: owner.emailNormalized, limit: 25 });
+      if (customers.has_more) throw new FixedMessageError("Incomplete guest history");
+      const guests = customers.data.filter(
+        (customer) =>
+          customer.livemode === live &&
+          customer.email === owner.emailNormalized &&
+          isSignupGuestCustomer(customer.metadata, owner.intentId),
+      );
+      const pages = await Promise.all(
+        guests.map((customer) =>
+          stripe.checkout.sessions.list({ customer: customer.id, limit: 10 }),
+        ),
+      );
+      if (pages.some((page) => page.has_more))
+        throw new FixedMessageError("Incomplete guest history");
+      const matches = pages
+        .flatMap((page) => page.data)
+        .filter((session) => {
+          if (
+            session.client_reference_id !== owner.intentId ||
+            session.metadata?.["signup_intent_id"] !== owner.intentId
+          )
+            return false;
+          const attempt = session.metadata["signup_attempt"];
+          // Pre-stamp sessions have no attempt number. Only a still-live
+          // or paid session for the pinned discount can be its missing reply.
+          return attempt === undefined
+            ? session.status !== "expired" &&
+                readSession(session).discountKey === pinned.discountKey
+            : attempt === String(owner.attempt);
+        });
+      if (matches.length > 1) throw new FixedMessageError("Ambiguous guest history");
+      return matches[0]?.id ?? null;
+    },
     create: async (owner, order) => {
       // Everything here comes from the pinned order or is fixed, so a replay
       // sends the same request under the same idempotency key.
+      // A full-price replay must omit the new click's discount entirely.
+      const offer = order.discountKey ? terms : undefined;
+      if (
+        order.discountKey &&
+        (!offer ||
+          order.discountKey !== owner.quote?.key ||
+          order.discountKey !== discountKey(offer))
+      )
+        throw new FixedMessageError("Invalid signup order");
+      const reserved = owner.step.kind === "recover" ? owner.step.deadline : undefined;
+      const expiresAt = reserved ?? Math.floor(Date.now() / 1000) + 86400;
+      if (offer && !reserved && !(await store.reserveExpiry(owner, expiresAt))) return null;
       const body = {
+        ...(offer
+          ? {
+              attempt: owner.attempt,
+              expiresAt,
+              discount: { coupon: offer.coupon, snapshot: JSON.stringify(offer) },
+            }
+          : {}),
         productId: PRO_PRODUCT,
         priceId: order.priceId,
         country: order.country,
@@ -191,7 +287,7 @@ export function signupSessionPorts(
       const created = live
         ? await openLiveSession(owner, body)
         : await openLocalSession(stripe, owner, body);
-      return created.id;
+      return "kind" in created ? created : created.id;
     },
     // The close's own result: a buyer who paid meanwhile is `complete` (Sol r3 pay p2).
     expire: async (sessionId) => {
@@ -226,10 +322,25 @@ export async function openSignupCheckout(
   const live = services?.configuration.live ?? false;
   if (!services || (live && !productionWriterRequested()))
     return { kind: "refused", reason: "checkout-closed" };
+  const quote = claimed.quote;
+  const country = quote ? (selection.discountCountry ?? "US") : selection.country;
+  if (
+    quote &&
+    (!currentSignupDiscount(quote, selection.plan, country) ||
+      selection.priceId !== PRO_PRODUCT + "-" + quote.interval ||
+      selection.quotedCents !== String(quote.total))
+  )
+    return { kind: "refused", reason: "offer-changed" };
   const product = await getActiveMembershipProduct(PRO_PRODUCT);
   const price = product?.prices.find((candidate) => candidate.id === selection.priceId);
   if (!price) return { kind: "refused", reason: "invalid-product" };
-  const volume = await resolveProPrice(services, price, 1, selection.quotedCents);
+  const volume = await resolveProPrice(
+    services,
+    price,
+    1,
+    selection.quotedCents,
+    quote ? { country, offer: { selection: quote.selection, key: quote.key } } : undefined,
+  );
   const { stripePrice } = await verifyHostedMembershipPrice({
     services,
     productId: PRO_PRODUCT,
@@ -238,8 +349,13 @@ export async function openSignupCheckout(
   });
   return openSignupSession(
     claimed,
-    { priceId: price.id, stripePriceId: stripePrice.id, country: selection.country },
-    signupSessionPorts(services, claimed.intentId, selection.origin, store),
+    {
+      priceId: price.id,
+      stripePriceId: stripePrice.id,
+      country,
+      ...(quote ? { discountKey: quote.key } : {}),
+    },
+    signupSessionPorts(services, claimed.intentId, selection.origin, store, volume.terms),
   );
 }
 

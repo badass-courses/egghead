@@ -1,4 +1,7 @@
+import { verifyDiscount } from '@egghead/discounts/catalog'
+import { matchesDiscountSession, verifyStripeCoupon } from '@egghead/discounts/stripe'
 import {
+	checkSignupCustomer,
 	hostedSignupCheckout,
 	isSignupGuestCustomer,
 	type MembershipDestination,
@@ -49,9 +52,24 @@ export async function runSignupCheckout(
 	const { price, interval } = priceFor(input.priceId, env)
 	if (price !== input.stripePriceId) refuse()
 	await verifyPrice(stripe, price, interval, env)
+	const terms = input.discount
+		? verifyDiscount(input.discount, interval, input.country, env)
+		: null
+	if (terms) {
+		const coupon = await stripe.coupons.retrieve(terms.coupon, { expand: ['applies_to'] })
+		verifyStripeCoupon(coupon, terms, true, env['EGGHEAD_PRO_PRODUCT'] ?? '')
+	}
 	const customer = await signupCustomer(stripe, input)
+	const refusal = checkSignupCustomer(await stripe.customers.retrieve(customer.id), {
+		id: customer.id,
+		email: input.email,
+		intentId: input.signupIntentId,
+		live: true,
+	})
+	if (refusal) return refusal
 	const session = await stripe.checkout.sessions.create(
 		hostedSignupCheckout({
+			...(terms ? { attempt: input.attempt, expiresAt: input.expiresAt, discount: { coupon: terms.coupon, snapshot: JSON.stringify(terms) } } : {}),
 			signupIntentId: input.signupIntentId,
 			productId: PRO_PRODUCT,
 			priceId: input.priceId,
@@ -69,7 +87,7 @@ export async function runSignupCheckout(
 		session.customer !== customer.id ||
 		session.client_reference_id !== input.signupIntentId ||
 		session.metadata?.['signup_intent_id'] !== input.signupIntentId ||
-		session.amount_total !== proSeatCents(interval, 1) ||
+		(terms ? !matchesDiscountSession(session, terms) : session.amount_total !== proSeatCents(interval, 1)) ||
 		session.currency !== 'usd' ||
 		!session.url ||
 		new URL(session.url).origin !== 'https://checkout.stripe.com'

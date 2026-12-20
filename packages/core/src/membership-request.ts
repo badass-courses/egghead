@@ -74,6 +74,8 @@ export type MembershipRequest =
    */
   | {
       action: "signup-checkout";
+      expiresAt?: number | undefined;
+      discount?: { selection: string; key: string } | undefined;
       signupIntentId: string;
       attempt: number;
       email: string;

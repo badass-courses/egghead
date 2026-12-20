@@ -3,6 +3,7 @@
 import { contentReturnPath } from "@egghead/core/content-return";
 import { teamAction } from "./team-action";
 import { teamEntryReady } from "../../subscriptions/team-review";
+import { startSignupQuote } from "../../signup/signup-discount";
 import { discountCountry } from "../../subscriptions/discount-pricing";
 import { headers } from "next/headers";
 import { isEggheadFreeMode } from "../../free-mode";
@@ -122,8 +123,15 @@ export async function startNativeSignup(formData: FormData) {
   if (user?.id) redirect(individualPricing(plan));
   const accepted = acceptSignupStart(formData);
   if (!accepted.ok) redirect(`${individualPricing(plan)}&error=${accepted.error}`);
+  const quote = startSignupQuote(formData, plan, await headers());
+  if (quote === "changed") redirect(individualPricing(plan) + "&error=offer-changed");
   await deferSignupStart(
-    { emailNormalized: accepted.emailNormalized, plan, origin: getSiteUrl() },
+    {
+      emailNormalized: accepted.emailNormalized,
+      plan,
+      origin: getSiteUrl(),
+      ...(quote ? { quote } : {}),
+    },
     runtimeSignupStartDeps,
   );
   redirect(SIGNUP_CHECK_EMAIL_PATH);

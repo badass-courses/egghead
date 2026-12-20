@@ -88,6 +88,8 @@ const payment = z.discriminatedUnion('action', [
 	}),
 	z.strictObject({
 		action: z.literal('signup-checkout'),
+		expiresAt: z.int().positive().optional(),
+		discount: discountRequest.optional(),
 		apex: z.literal(true).optional(),
 		signupIntentId: z.uuidv4(),
 		attempt: z.number().int().min(1).max(10_000),
@@ -186,7 +188,7 @@ export async function handleMembershipRequest(
 			(operation.apex === true) !== (destination.origin === MEMBERSHIP_APEX)
 		) return refuse(503)
 		if (
-			operation.action === 'checkout' &&
+			(operation.action === 'checkout' || operation.action === 'signup-checkout') &&
 			operation.discount &&
 			env['EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED'] !== '1'
 		)

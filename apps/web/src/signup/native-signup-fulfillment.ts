@@ -1,3 +1,6 @@
+import { matchesDiscountPayment } from "@egghead/discounts/stripe";
+import { discountKey, readDiscount } from "@egghead/discounts/catalog";
+import { readSignupOrder } from "./native-signup-intent-store";
 import { createHash, randomUUID } from "node:crypto";
 import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
@@ -16,6 +19,7 @@ import {
 import { getMembershipServices } from "../subscriptions/catalog";
 import { hasCheckoutReceipt } from "../subscriptions/checkout-receipts";
 import {
+  expandDiscountInvoice,
   storeMembershipCheckoutRows,
   type CheckoutReferences,
 } from "../subscriptions/checkout-fulfillment";
@@ -58,6 +62,7 @@ const guestStamp = z
     productId: z.literal(PRO_PRODUCT),
     priceId: id,
     bulk: z.literal("false"),
+    egghead_discount: z.string().optional(),
   })
   .passthrough()
   .refine(
@@ -72,7 +77,10 @@ const guestSession = z.object({
   id,
   status: z.literal("complete"),
   mode: z.literal("subscription"),
-  payment_status: z.literal("paid"),
+  payment_status: z.enum(["paid", "no_payment_required"]),
+  created: z.int().positive().optional(),
+  total_details: z.object({ amount_discount: z.int() }).nullish(),
+  invoice: z.unknown().optional(),
   livemode: z.boolean(),
   currency: z.literal("usd"),
   amount_subtotal: z.number().int().positive(),
@@ -139,6 +147,7 @@ type VerifiedGuest = {
   readonly intentId: string;
   readonly email: string;
   readonly priceId: string;
+  readonly discountKey?: string;
   readonly price: { readonly id: string; readonly product: string };
 };
 
@@ -187,14 +196,45 @@ export function verifyNativeSignupPurchase(
     session.metadata.priceId !== `${PRO_PRODUCT}-${cadence}` ||
     !isSignupGuestCustomer(session.customer.metadata, intentId) ||
     session.customer.email !== email ||
-    session.amount_total !== session.amount_subtotal ||
-    session.amount_total !== proSeatCents(cadence, 1) ||
+    session.amount_subtotal !== proSeatCents(cadence, 1) ||
     (live &&
       (price.product !== env["EGGHEAD_PRO_PRODUCT"] ||
         price.id !== env[`EGGHEAD_PRO_${cadence.toUpperCase()}_PRICE`]))
   )
     holdBuyer();
-  return { intentId, email, priceId: session.metadata.priceId, price };
+  const guest = { intentId, email, priceId: session.metadata.priceId, price };
+  const stamp = session.metadata.egghead_discount;
+  if (stamp === undefined && subscription.metadata.egghead_discount === undefined) {
+    if (
+      session.payment_status !== "paid" ||
+      session.amount_total !== session.amount_subtotal ||
+      session.total_details?.amount_discount
+    )
+      holdBuyer();
+    return guest;
+  }
+  const balances = z
+    .object({ starting_balance: z.int(), ending_balance: z.int() })
+    .safeParse(session.invoice);
+  if (
+    balances.success &&
+    (balances.data.starting_balance > 0 || balances.data.ending_balance > 0)
+  ) {
+    reportSubscriptionAlert("signup-debit-balance", {
+      reference: checkoutSupportReference(signed.id),
+    });
+    holdBuyer();
+  }
+  const terms =
+    stamp && session.created ? readDiscount(stamp, session.created, "fulfillment") : null;
+  if (
+    !terms ||
+    !matchesDiscountPayment(expanded, cadence, live) ||
+    session.metadata["stripePriceId"] !== price.id ||
+    subscription.metadata["stripePriceId"] !== price.id
+  )
+    throw new SubscriptionDataError("checkout-offer-mismatch", "Checkout needs offer review");
+  return { ...guest, discountKey: discountKey(terms) };
 }
 
 export type NativeFulfillmentDeps = {
@@ -299,7 +339,8 @@ export async function fulfillNativeSignupCheckout(
   deps: NativeFulfillmentDeps = runtimeNativeFulfillmentDeps(),
 ) {
   assertMembershipWritesAllowed();
-  const guest = verifyNativeSignupPurchase(signed, snapshot, expanded, deps.live, deps.env);
+  const purchase = await expandDiscountInvoice(expanded, deps.live);
+  const guest = verifyNativeSignupPurchase(signed, snapshot, purchase, deps.live, deps.env);
   const identityHmac = await deps.identityHmac(guest.email);
   const now = deps.now();
   // Sol r2 pay p5: Stripe metadata names the intent, never the identity. The
@@ -356,6 +397,7 @@ export async function fulfillNativeSignupCheckout(
       const [locked] = await tx
         .select({
           identityHmac: nativeSignupIntents.identityHmac,
+          attemptOrder: nativeSignupIntents.attemptOrder,
           state: nativeSignupIntents.state,
           userId: nativeSignupIntents.userId,
           sessionId: nativeSignupIntents.sessionId,
@@ -370,6 +412,14 @@ export async function fulfillNativeSignupCheckout(
       const duplicate = locked.state === "fulfilled";
       if (duplicate && (locked.sessionId !== signed.id || !locked.userId))
         throw new SignupPark("signup-park-overlap", "already_fulfilled");
+
+      const pinned = readSignupOrder(locked.attemptOrder).order;
+      if (
+        pinned?.discountKey !== guest.discountKey ||
+        (guest.discountKey &&
+          (pinned?.stripePriceId !== guest.price.id || pinned.priceId !== guest.priceId))
+      )
+        throw new SubscriptionDataError("checkout-offer-mismatch", "Checkout needs offer review");
 
       const userId = await resolvePaidBuyerIn(
         tx,

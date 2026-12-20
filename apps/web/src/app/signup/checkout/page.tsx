@@ -1,3 +1,7 @@
+import { getMembershipDatabase } from "../../../subscriptions/database";
+import { discountCountry } from "../../../subscriptions/discount-pricing";
+import { hasSignupQuote, reviewSignupQuote } from "../../../signup/native-signup-intent-store";
+import { currentSignupDiscount, signupDiscountEnabled } from "../../../signup/signup-discount";
 import { headers } from "next/headers";
 import { parseTeamSelection } from "@egghead/core/team-offer";
 import { Button } from "@egghead/ui/button";
@@ -108,6 +112,14 @@ async function SignupCheckoutBody({ searchParams }: Props) {
         </Link>
       </>
     );
+  const changed = individualPricing(plan) + "&error=offer-changed";
+  const discounted = hasSignupQuote(token);
+  const quote =
+    discounted && signupDiscountEnabled()
+      ? await reviewSignupQuote(getMembershipDatabase(), token, new Date())
+      : null;
+  const terms = quote ? currentSignupDiscount(quote, plan, discountCountry(await headers())) : null;
+  if (discounted && !terms) redirect(changed);
   const offers = (await getActiveMembershipProducts()).flatMap((product) =>
     membershipPrices(product).flatMap((price) => {
       const volume = proOffer(price);
@@ -115,17 +127,34 @@ async function SignupCheckoutBody({ searchParams }: Props) {
     }),
   );
   const chosen = offers.find((offer) => offer.volume === plan) ?? offers.at(0);
+  if (terms && chosen?.volume !== terms.interval) redirect(changed);
   if (!chosen) redirect(individualPricing(plan));
-  const quotedCents = proSeatCents(chosen.volume, 1);
+  const quotedCents = terms?.total ?? proSeatCents(chosen.volume, 1);
   const total = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(
     quotedCents / 100,
   );
+  const cadence = { monthly: "month", quarterly: "3 months", annual: "year" }[chosen.volume];
+  const regular = terms
+    ? new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(
+        terms.subtotal / 100,
+      )
+    : "";
   return (
     <>
       <h1 className="text-balance text-3xl font-black tracking-tight">egghead membership</h1>
       <p className="font-semibold text-muted-foreground">
-        {PLAN_LABEL[chosen.volume]}, {total}. You&rsquo;ll pay on Stripe&rsquo;s secure checkout.
+        {PLAN_LABEL[chosen.volume]}, {total}
+        {terms ? " today" : ""}. You&rsquo;ll pay on Stripe&rsquo;s secure checkout.
       </p>
+      {terms ? (
+        <p>
+          {terms.duration.kind === "once"
+            ? `Then ${regular} every ${cadence}.`
+            : terms.duration.kind === "forever"
+              ? `Renews at ${total} every ${cadence}.`
+              : `${total} every ${cadence} for the first ${terms.duration.months} months, then ${regular} every ${cadence}.`}
+        </p>
+      ) : null}
       <form action={continueNativeSignupCheckout}>
         <input name="t" type="hidden" value={token} />
         <input name="plan" type="hidden" value={chosen.volume} />
@@ -143,7 +172,7 @@ async function SignupCheckoutBody({ searchParams }: Props) {
 }
 
 /**
- * The page a continue-to-checkout email opens. A GET never reads or burns the
+ * The page a continue-to-checkout email opens. A GET can review a quote but never consumes the
  * link, so mail scanners and link previews cannot use it up; only the button
  * (a POST) does.
  */

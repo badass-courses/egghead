@@ -262,7 +262,7 @@ export function SubscriptionOptions({
             ) : null}
           </form>
         ) : individual && nativeSignup ? (
-          <NativeSignupForm plan={selectedOption.volume} returnTo={returnTo} />
+          <NativeSignupForm plan={selectedOption.volume} discount={discount} returnTo={returnTo} />
         ) : (
           <Link
             className="press inline-flex items-center justify-center rounded-full border border-yolk-shadow/40 bg-yolk-grad px-9 pt-[17px] pb-[15px] text-lg font-extrabold text-yolk-foreground shadow-btn hover:shadow-btn-hover"

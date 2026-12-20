@@ -113,7 +113,12 @@ export async function builderCheckout(input: Extract<MembershipRequest, { action
 export async function builderSignupCheckout(
   input: Extract<MembershipRequest, { action: "signup-checkout" }>,
 ) {
-  const session = hostedSession.safeParse(await submit(input));
+  const session = z
+    .union([
+      z.strictObject({ kind: z.literal("refused"), reason: z.literal("debit-balance") }),
+      hostedSession,
+    ])
+    .safeParse(await submit(input));
   if (!session.success) unavailable();
   return session.data;
 }

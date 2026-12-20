@@ -461,6 +461,97 @@ it.each([undefined, "0", "true"])(
   },
 );
 
+it.each([
+  ["0", "0"],
+  ["0", "1"],
+  ["1", "0"],
+])(
+  "keeps offer-changed on the previous payment help screen with signup %s and discounts %s",
+  async (signup, discounts) => {
+    apex();
+    vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", signup);
+    vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", discounts);
+    const html = await page({ checkout: "individual", plan: "monthly", error: "offer-changed" });
+    expect(html).toContain("We couldn’t start checkout. Please refresh the page and try again.");
+    expect(html).toContain('href="/profile"');
+    expect(html).toContain('href="/checkout/support"');
+    expect(html).not.toContain("Review the current price");
+    expect(html).not.toContain("native-signup-email");
+    expect(html).not.toContain("callbackUrl=");
+  },
+);
+
+it("offers the guest discount only with both switches and shows the price again on a change", async () => {
+  apex();
+  const query = { checkout: "individual", plan: "monthly", coupon: "SAVE" };
+  vi.stubEnv(
+    "EGGHEAD_PRO_DISCOUNTS",
+    JSON.stringify([
+      {
+        selection: "coupon:SAVE",
+        interval: "monthly",
+        coupon: "synthetic-private-id",
+        amount: { amountOffCents: 999 },
+        duration: { kind: "once" },
+        expiresAt: null,
+      },
+    ]),
+  );
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+  expect(await page(query)).not.toContain("$15.01");
+  vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
+  const html = await page(query);
+  expect(html).toContain("$15.01");
+  expect(html).toContain("Then $25.00 every month");
+  expect(html).toContain('id="native-signup-email"');
+  expect(html).not.toContain("synthetic-private-id");
+  expect(await page({ ...query, coupon: "UNKNOWN" })).not.toContain("native-signup-email");
+  const changed = await page({ checkout: "individual", plan: "monthly", error: "offer-changed" });
+  expect(changed).toContain("Review the current price");
+  expect(changed).toContain('id="native-signup-email"');
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
+  expect(await page(query)).not.toContain("$15.01");
+});
+
+it.each([
+  { selection: "coupon:CODE", query: { coupon: "CODE" }, country: "US", suffix: "coupon=CODE" },
+  { selection: "ppp", query: { ppp: "1" }, country: "SK", suffix: "ppp=1" },
+])("keeps $selection on the guest sign-in link", async ({ selection, query, country, suffix }) => {
+  apex();
+  mocks.headers.mockResolvedValue(new Headers({ "x-vercel-ip-country": country }));
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+  vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
+  vi.stubEnv(
+    "EGGHEAD_PRO_DISCOUNTS",
+    JSON.stringify([
+      {
+        selection,
+        interval: "monthly",
+        coupon: "private-id",
+        amount: { percentOff: 45 },
+        duration: { kind: "forever" },
+        expiresAt: null,
+      },
+    ]),
+  );
+  const html = await page({ checkout: "individual", plan: "monthly", ...query });
+  const callback = "/pricing?checkout=individual&plan=monthly&" + suffix;
+  expect(html).toContain('href="/login?callbackUrl=' + encodeURIComponent(callback) + '"');
+  expect(membershipLogin(callback)).toEqual({ signup: null });
+  expect(html).not.toContain("private-id");
+  const withLesson =
+    "/pricing?checkout=individual&plan=monthly&returnTo=%2Flessons%2Fintro~123&" + suffix;
+  const fromLesson = await page({
+    checkout: "individual",
+    plan: "monthly",
+    returnTo: lesson,
+    ...query,
+  });
+  expect(fromLesson).toContain('href="/login?callbackUrl=' + encodeURIComponent(withLesson) + '"');
+  expect(safeCallbackPath(withLesson)).toBe(withLesson);
+  expect(membershipLogin(withLesson)).toEqual({ signup: null });
+});
+
 const lesson = "/lessons/intro~123";
 
 it("does not attach a guest checkout to a different signed-in account", async () => {
@@ -554,6 +645,7 @@ async function markup(element: React.ReactElement) {
 
 it.each([
   "/pricing",
+  "/login?callbackUrl=/pricing",
   "/synthetic-course/pro-lesson",
   "/q/react?sort=recent&page=2#results",
   "/profile/progress",

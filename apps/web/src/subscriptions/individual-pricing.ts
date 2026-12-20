@@ -24,12 +24,19 @@ export function classicPricing(plan?: ProInterval | null) {
   return "https://egghead.io/pricing?checkout=classic" + (plan ? `&plan=${plan}` : "");
 }
 
+export function discountQuery(selection?: string) {
+  if (selection === "ppp") return "&ppp=1";
+  if (selection?.startsWith("coupon:")) return "&coupon=" + encodeURIComponent(selection.slice(7));
+  return "";
+}
+
 export function individualSignIn(
   plan?: ProInterval | null,
   intent: "start" | "resume" = "start",
   returnTo?: string | null,
+  selection?: string,
 ) {
-  return `/login?callbackUrl=${encodeURIComponent(individualPricing(plan, intent, returnTo))}`;
+  return `/login?callbackUrl=${encodeURIComponent(individualPricing(plan, intent, returnTo) + discountQuery(selection))}`;
 }
 
 // Only the initial visit may offer signup elsewhere. If a submitted form
@@ -44,8 +51,14 @@ export function membershipLogin(callback: string) {
   if (!callback.startsWith("/pricing?checkout=individual")) return null;
   const returnTo = contentReturnPath(new URLSearchParams(callback.split("?")[1]).get("returnTo"));
   for (const plan of [null, "monthly", "quarterly", "annual"] as const) {
-    if (callback === individualPricing(plan, "start", returnTo))
-      return { signup: classicPricing(plan) };
+    const start = individualPricing(plan, "start", returnTo);
+    if (callback === start) return { signup: classicPricing(plan) };
+    if (
+      plan &&
+      callback.startsWith(start) &&
+      /^&(ppp=1|coupon=[A-Za-z0-9_-]{1,64})$/.test(callback.slice(start.length))
+    )
+      return { signup: null };
     if (callback === individualPricing(plan, "resume", returnTo)) return { signup: null };
   }
   return null;

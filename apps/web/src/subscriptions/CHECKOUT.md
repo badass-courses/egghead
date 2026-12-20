@@ -523,9 +523,36 @@ Run `pnpm signup:index:test`, `pnpm signup:mysql-test` and
 
 ## Discounted individual checkout
 
-This option starts off. Only signed-in buyers eligible for the individual
-pilot can use it. Guest signup and team purchases keep their existing terms.
-Keep the existing sales, writer, webhook, adapter and identity checks in place.
+This option starts off. It covers the signed-in individual pilot and native
+Individual Pro signup. Guest discounts also require `EGGHEAD_NATIVE_SIGNUP_ENABLED=1`
+on both web and Builder. Keep the existing sales, writer, webhook, adapter and
+identity checks in place. Team prices stay separate.
+
+Web saves the selected offer, interval, total and a digest of the exact terms
+in the existing signup intent. The email link carries a one-use token, the plan
+and the public coupon or PPP selection. The stored quote determines the guest
+offer. The review page and payment button check the current catalog
+and Vercel country again. If the offer changed or expired, the buyer must
+review pricing and confirm their email again. Reconfirming a different offer
+closes the earlier unpaid session before opening another. If payment wins
+the race, the original order still fulfils.
+
+Before sending a discounted create, web reserves the Stripe expiry on the
+attempt. Builder sends that expiry and stamps the attempt number on the
+session. If the response is lost and the offer changes, web checks the
+intent’s guest customers for that attempt and retrieves its current status.
+An unsent attempt can be replaced immediately. If a create may still be in
+flight and Stripe has no visible session, a retry waits until the session
+appears or the reserved expiry passes (at most 24 hours).
+
+Builder reads the guest customer from Stripe before creating Checkout, even
+when Stripe replays an earlier customer creation. A positive balance sends
+the buyer to support before payment. Zero and credit balances can proceed.
+
+Delivery verifies the original paid invoice against the accepted offer even
+after sales close. A Stripe credit can cover part or all of that invoice.
+A positive starting or ending balance raises `alert=signup-debit-balance`.
+Check the invoice and the paid-access hold before retrying delivery.
 
 Both web and builder must have the same server-only `EGGHEAD_PRO_DISCOUNTS`
 JSON array and `EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED=1` to start discounted

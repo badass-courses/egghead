@@ -74,6 +74,7 @@ function pricingNotice(
   query: Awaited<PricingProps["searchParams"]>,
   team: boolean,
   signupFormError: boolean,
+  guestOfferChanged: boolean,
 ) {
   const error = query["error"];
   if (team) {
@@ -87,6 +88,8 @@ function pricingNotice(
     if (query["cancelled"])
       return "Checkout cancelled. Review your team and billing interval before continuing.";
   }
+  if (guestOfferChanged)
+    return "Your offer has changed or expired. Review the current price and confirm your email again to continue.";
   if (signupFormError)
     return error === "invalid-email"
       ? "Enter a valid email address."
@@ -153,11 +156,16 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
         hasLibraryAccess(user.id),
       ])
     : [null, null, false];
+  const nativeSignup = nativeSignupOffered({
+    individual: individual || team,
+    signedIn: Boolean(user),
+    enabled: !classic && nativeSignupStartAvailable(process.env),
+  });
+  const discountsAvailable =
+    checkoutAvailable && process.env["EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED"] === "1";
+  const guestDiscountsAvailable = discountsAvailable && !team && nativeSignup;
   const country =
-    user?.id &&
-    checkoutAvailable &&
-    query["checkout"] === "individual" &&
-    process.env["EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED"] === "1"
+    (discountsAvailable && user?.id && selector === "individual") || guestDiscountsAvailable
       ? discountCountry(await headers())
       : null;
   const teamRegion = team ? teamCountry(await headers()) : "";
@@ -222,19 +230,15 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
       : hint === undefined
         ? (plans.at(0)?.interval ?? null)
         : requested;
-  const nativeSignup = nativeSignupOffered({
-    individual: individual || team,
-    signedIn: Boolean(user),
-    enabled: !classic && nativeSignupStartAvailable(process.env),
-  });
   // A Stripe subscription can be visible before delivery grants the seat.
   // An ambiguous history is never proof that it is safe to pay elsewhere.
   // A native signup form error happened before any checkout or email.
   const signupFormError =
     nativeSignup && (query["error"] === "invalid-email" || query["error"] === "unconfirmed");
+  const guestOfferChanged = guestDiscountsAvailable && query["error"] === "offer-changed";
   const interrupted =
     query["cancelled"] !== undefined ||
-    (query["error"] !== undefined && !signupFormError) ||
+    (query["error"] !== undefined && !signupFormError && !guestOfferChanged) ||
     query["resume"] !== undefined;
   const checkBilling = team
     ? query["error"] !== undefined &&
@@ -252,7 +256,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
       teamSubscription.id === currentSubscription?.id &&
       teamSubscription.capacityReviewRequired,
   });
-  const notice = pricingNotice(query, team, signupFormError);
+  const notice = pricingNotice(query, team, signupFormError, guestOfferChanged);
 
   return (
     <section className={subscriptionPanelClassName}>
