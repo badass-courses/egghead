@@ -2,7 +2,9 @@ import { discountKey, readDiscount, type DiscountTerms } from "@egghead/discount
 import { matchesDiscountSession } from "@egghead/discounts/stripe";
 import { currentSignupDiscount } from "./signup-discount";
 import {
+  checkSignupCustomer,
   hostedSignupCheckout,
+  type signupDebitRefusal,
   isSignupGuestCustomer,
   signupGuestCustomerMetadata,
 } from "@egghead/core/membership-offer";
@@ -48,6 +50,7 @@ import { mysqlSignupRouteReaders, resolveSignupRoute } from "./signup-route";
 type Services = NonNullable<ReturnType<typeof getMembershipServices>>;
 type Stripe = Services["payments"]["stripe"];
 type Opened = { id: string; url: string; expires_at: number; livemode: boolean };
+type SignupResult = Opened | typeof signupDebitRefusal;
 type SessionBody = Parameters<typeof hostedSignupCheckout>[0];
 
 /** A new guest customer for this click, never a search or reuse. Retries of
@@ -68,9 +71,17 @@ async function openLocalSession(
   stripe: Stripe,
   claimed: ClaimedSignupCheckout,
   body: Omit<SessionBody, "customerId">,
-): Promise<Opened> {
+): Promise<SignupResult> {
+  const customerId = await guestCustomer(stripe, claimed);
+  const refusal = checkSignupCustomer(await stripe.customers.retrieve(customerId), {
+    id: customerId,
+    email: claimed.emailNormalized,
+    intentId: claimed.intentId,
+    live: false,
+  });
+  if (refusal) return refusal;
   const session = await stripe.checkout.sessions.create(
-    hostedSignupCheckout({ ...body, customerId: await guestCustomer(stripe, claimed) }),
+    hostedSignupCheckout({ ...body, customerId }),
     { idempotencyKey: signupCheckoutIdempotencyKey(claimed.intentId, claimed.attempt) },
   );
   if (!session.url) throw new FixedMessageError("Invalid Stripe checkout session");
@@ -86,7 +97,7 @@ async function openLocalSession(
 function openLiveSession(
   claimed: ClaimedSignupCheckout,
   body: Omit<SessionBody, "customerId">,
-): Promise<Opened> {
+): Promise<SignupResult> {
   return builderSignupCheckout({
     ...(body.discount && claimed.quote
       ? {
@@ -276,7 +287,7 @@ export function signupSessionPorts(
       const created = live
         ? await openLiveSession(owner, body)
         : await openLocalSession(stripe, owner, body);
-      return created.id;
+      return "kind" in created ? created : created.id;
     },
     // The close's own result: a buyer who paid meanwhile is `complete` (Sol r3 pay p2).
     expire: async (sessionId) => {

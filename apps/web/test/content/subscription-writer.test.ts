@@ -11,6 +11,7 @@ import { pinPaymentOrder } from "../../src/subscriptions/team-attempt";
 import { hostedTeamCheckout, membershipCustomerMetadata } from "@egghead/core/membership-offer";
 import {
   builderCheckout,
+  builderSignupCheckout,
   builderTeamCheckout,
   teamCheckoutEnabled,
   teamCheckoutRequest,
@@ -420,6 +421,24 @@ describe("Payments from the production membership writer", () => {
       { ...checkout, apex: true },
       { ...portal, apex: true },
     ]);
+  });
+
+  it("preserves the signed guest debit refusal without accepting an unsigned reply", async () => {
+    const request = {
+      action: "signup-checkout",
+      email,
+      signupIntentId: order.attempt,
+      attempt: 1,
+      priceId: checkout.priceId,
+      stripePriceId: checkout.stripePriceId,
+      country: checkout.country,
+    } as const;
+    const refusal = { kind: "refused", reason: "debit-balance" };
+    send.mockImplementationOnce(reply(refusal)).mockResolvedValueOnce(Response.json(refusal));
+    expect(await builderSignupCheckout(request)).toEqual(refusal);
+    await expect(builderSignupCheckout(request)).rejects.toThrow(
+      "Membership payments are unavailable",
+    );
   });
 
   it("posts only the four signed operations to the production builder without forwarding cookies or following redirects", async () => {

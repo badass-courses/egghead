@@ -179,6 +179,36 @@ export function isSignupGuestCustomer(metadata: Record<string, string>, signupIn
   );
 }
 
+export const signupDebitRefusal = { kind: "refused", reason: "debit-balance" } as const;
+
+/** A retried customer create can replay a stale balance. Check the current
+ * Stripe customer before opening Checkout, which adds debt to invoice one.
+ */
+export function checkSignupCustomer(
+  customer:
+    | {
+        id: string;
+        email: string | null;
+        metadata: Record<string, string>;
+        livemode: boolean;
+        balance: number;
+        deleted?: void;
+      }
+    | { deleted: true },
+  expected: { id: string; email: string; intentId: string; live: boolean },
+) {
+  if (
+    customer.deleted ||
+    customer.id !== expected.id ||
+    customer.livemode !== expected.live ||
+    customer.email !== expected.email ||
+    !isSignupGuestCustomer(customer.metadata, expected.intentId) ||
+    !Number.isSafeInteger(customer.balance)
+  )
+    throw new Error("Invalid Stripe guest customer");
+  return customer.balance > 0 ? signupDebitRefusal : null;
+}
+
 /** The guest twin of hostedMembershipCheckout: the same mode, card-only
  * payment, single seat and provenance, with the intent in place of a user and
  * organization. The email is fixed by the customer the server created.

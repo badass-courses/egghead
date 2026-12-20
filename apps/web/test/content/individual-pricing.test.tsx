@@ -451,6 +451,26 @@ it.each([undefined, "0", "true"])(
   },
 );
 
+it.each([
+  ["0", "0"],
+  ["0", "1"],
+  ["1", "0"],
+])(
+  "keeps offer-changed on the previous payment help screen with signup %s and discounts %s",
+  async (signup, discounts) => {
+    apex();
+    vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", signup);
+    vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", discounts);
+    const html = await page({ checkout: "individual", plan: "monthly", error: "offer-changed" });
+    expect(html).toContain("We couldn’t start checkout. Please refresh the page and try again.");
+    expect(html).toContain('href="/profile"');
+    expect(html).toContain('href="/checkout/support"');
+    expect(html).not.toContain("Review the current price");
+    expect(html).not.toContain("native-signup-email");
+    expect(html).not.toContain("callbackUrl=");
+  },
+);
+
 it("offers the guest discount only with both switches and shows the price again on a change", async () => {
   apex();
   const query = { checkout: "individual", plan: "monthly", coupon: "SAVE" };

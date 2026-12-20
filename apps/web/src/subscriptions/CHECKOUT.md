@@ -545,6 +545,10 @@ An unsent attempt can be replaced immediately. If a create may still be in
 flight and Stripe has no visible session, a retry waits until the session
 appears or the reserved expiry passes (at most 24 hours).
 
+Builder reads the guest customer from Stripe before creating Checkout, even
+when Stripe replays an earlier customer creation. A positive balance sends
+the buyer to support before payment. Zero and credit balances can proceed.
+
 Delivery verifies the original paid invoice against the accepted offer even
 after sales close. A Stripe credit can cover part or all of that invoice.
 A positive starting or ending balance raises `alert=signup-debit-balance`.

@@ -574,10 +574,26 @@ function signupFixture() {
 		client_reference_id: intentId,
 		metadata: params.metadata,
 	}
-	f.createCustomer.mockResolvedValue(guest)
+	f.createCustomer.mockResolvedValue({ ...guest, balance: 0 })
+	f.readCustomer.mockResolvedValue({ ...guest, balance: 0 })
 	f.open.mockResolvedValue(session)
 	return { ...f, params, signupSession: session }
 }
+
+it.each([1, 0, -500])('checks the current guest balance (%i) even when create replays zero', async (balance) => {
+	const f = signupFixture()
+	f.readCustomer.mockResolvedValue({ ...guest, balance })
+	const response = await f.send(signup, signupLive)
+	expect(f.readCustomer).toHaveBeenCalledWith(guest.id)
+	expect(response.status).toBe(200)
+	if (balance > 0) {
+		expect(await response.json()).toEqual({ kind: 'refused', reason: 'debit-balance' })
+		expect(f.open).not.toHaveBeenCalled()
+	} else {
+		expect(await response.json()).toMatchObject({ id: f.signupSession.id })
+		expect(f.open).toHaveBeenCalledOnce()
+	}
+})
 
 it('native signup checkout stays closed until its own switch is on', async () => {
 	const f = signupFixture()
@@ -1212,6 +1228,9 @@ it('binds a signed guest request to both switches, the catalog, coupon and exact
 		amount_subtotal: terms.subtotal, amount_total: terms.total,
 		total_details: { amount_discount: terms.subtotal - terms.total, amount_tax: 0 },
 	}
+	f.readCustomer.mockResolvedValueOnce({ ...guest, balance: 1 })
+	expect(await (await f.send(request, env)).json()).toEqual({ kind: 'refused', reason: 'debit-balance' })
+	expect(f.open).not.toHaveBeenCalled()
 	f.open.mockResolvedValueOnce({ ...session, amount_total: terms.subtotal }).mockResolvedValue(session)
 	expect((await f.send(request, env)).status).toBe(503)
 	expect((await f.send(request, env)).status).toBe(200)

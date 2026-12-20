@@ -1,6 +1,7 @@
 import { verifyDiscount } from '@egghead/discounts/catalog'
 import { matchesDiscountSession, verifyStripeCoupon } from '@egghead/discounts/stripe'
 import {
+	checkSignupCustomer,
 	hostedSignupCheckout,
 	isSignupGuestCustomer,
 	type MembershipDestination,
@@ -59,6 +60,13 @@ export async function runSignupCheckout(
 		verifyStripeCoupon(coupon, terms, true, env['EGGHEAD_PRO_PRODUCT'] ?? '')
 	}
 	const customer = await signupCustomer(stripe, input)
+	const refusal = checkSignupCustomer(await stripe.customers.retrieve(customer.id), {
+		id: customer.id,
+		email: input.email,
+		intentId: input.signupIntentId,
+		live: true,
+	})
+	if (refusal) return refusal
 	const session = await stripe.checkout.sessions.create(
 		hostedSignupCheckout({
 			...(terms ? { attempt: input.attempt, expiresAt: input.expiresAt, discount: { coupon: terms.coupon, snapshot: JSON.stringify(terms) } } : {}),

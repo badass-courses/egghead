@@ -40,6 +40,7 @@ vi.mock("../../src/coursebuilder/login-only-canary", async (importOriginal) => (
 }));
 vi.mock("../../src/subscriptions/configuration", () => ({
   subscriptionCheckoutReady: () => fixture.ready,
+  membershipCheckoutOrigin: () => "https://egghead.example",
 }));
 vi.mock("../../src/coursebuilder/stripe-provider", () => ({
   getSiteUrl: () => "https://egghead.example",
@@ -85,6 +86,24 @@ vi.mock("../../src/signup/native-signup-runtime", async (importOriginal) => {
     now: () => new Date("2026-12-15T12:00:00.000Z"),
   });
   return { ...actual, runtimeSignupStartDeps: deps };
+});
+
+vi.mock("../../src/signup/native-signup-checkout-runtime", () => ({
+  runtimeSignupCheckoutDeps: () => ({
+    claim: async () => ({ emailNormalized: EMAIL }),
+    route: async () => ({ kind: "cb_new" }),
+    open: async () => ({ kind: "refused", reason: "debit-balance" }),
+    now: () => new Date(),
+  }),
+}));
+
+const { continueNativeSignupCheckout } = await import("../../src/app/signup/checkout/actions");
+
+it("sends a guest with a debit balance straight to payment support", async () => {
+  const data = new FormData();
+  data.set("plan", "annual");
+  data.set("priceId", "egghead-pro-annual");
+  await expect(continueNativeSignupCheckout(data)).rejects.toThrow("redirect:/checkout/support");
 });
 
 const { startNativeSignup } = await import("../../src/app/pricing/actions");

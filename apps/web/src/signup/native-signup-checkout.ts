@@ -1,3 +1,4 @@
+import type { signupDebitRefusal } from "@egghead/core/membership-offer";
 import type { ProInterval } from "../subscriptions/public-offer";
 import type { ClaimedSignupCheckout, SignupCheckoutOrder } from "./native-signup-intent-store";
 import type { SignupRoute } from "./signup-route";
@@ -21,6 +22,7 @@ export type OpenedSignupSession = {
 };
 
 export type SignupCheckoutRefusal =
+  | "debit-balance"
   | "offer-changed"
   | "checkout-closed"
   | "invalid-product"
@@ -122,7 +124,7 @@ export type SignupSessionPorts = {
   readonly create: (
     owner: ClaimedSignupCheckout,
     order: SignupCheckoutOrder,
-  ) => Promise<string | null>;
+  ) => Promise<string | null | typeof signupDebitRefusal>;
   /** A changed coupon cannot be replayed through the live catalog. */
   readonly recoverDiscount: (
     owner: ClaimedSignupCheckout,
@@ -262,10 +264,11 @@ export async function openSignupSession(
   /** Check the created or recovered session before recording or replacing it. */
   const settle = async (
     owner: ClaimedSignupCheckout,
-    id: string | null,
+    id: string | null | typeof signupDebitRefusal,
     left: number,
   ): Promise<SignupCheckoutOpen> => {
     if (!id) return refused("checkout-pending");
+    if (typeof id !== "string") return id;
     const result = await check(id);
     if (result.kind === "replace") return replace(owner, left);
     if (result.kind !== "use") return result;

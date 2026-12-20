@@ -910,6 +910,57 @@ function click(stripe: ReturnType<typeof fakeStripe>, at: Date) {
     );
 }
 
+for (const timing of ["before pin", "during pin", "session_open"] as const) {
+  void test(`a discounted reissue ${timing} preserves the original order and the new link`, async () => {
+    const identityHmac = hmac(timing === "before pin" ? 143 : timing === "during pin" ? 144 : 145);
+    const first = await claim(issued(await issue(identityHmac)));
+    assert.ok(first);
+    const quote = {
+      selection: "coupon:NEW",
+      key: "b".repeat(64),
+      interval: "monthly",
+      total: 2000,
+    } as const;
+    const reissue = () =>
+      store.issueSignupCheckoutLink(writer, {
+        identityHmac,
+        emailNormalized: first.emailNormalized,
+        now: NOW,
+        quote,
+      });
+    const sessionId = "cs_test_original";
+    const issueAndPin = async () => {
+      if (timing === "during pin") {
+        const [link, pinned] = await Promise.all([reissue(), pin(first)]);
+        assert.equal(pinned, true);
+        return issued(link);
+      }
+      if (timing === "session_open") {
+        assert.equal(await pin(first), true);
+        assert.equal(await record(first, sessionId), true);
+        return issued(await reissue());
+      }
+      const link = issued(await reissue());
+      assert.equal(await pin(first), true);
+      return link;
+    };
+    const link = await issueAndPin();
+    assert.equal(await pin(first), false);
+    assert.deepEqual(store.readSignupOrder((await orderOf(identityHmac)) ?? null), {
+      quote,
+      linkHash: store.parseSignupLinkToken(link)?.secretHash,
+      order: MONTHLY,
+    });
+    if (timing !== "session_open") assert.equal(await record(first, sessionId), true);
+    assert.deepEqual(await store.reviewSignupQuote(writer, link, NOW), quote);
+    const next = await claim(link);
+    assert.deepEqual(next?.step, { kind: "reuse", sessionId });
+    assert.deepEqual(next?.quote, quote);
+    assert.deepEqual(store.readSignupOrder((await orderOf(identityHmac)) ?? null).order, MONTHLY);
+    assert.equal(await claim(link), null);
+  });
+}
+
 void test("replacing an attempt preserves a newer unclicked discount link through checkout", async () => {
   const identityHmac = hmac(142);
   const first = await claim(issued(await issue(identityHmac)));

@@ -70,6 +70,7 @@ export async function continueNativeSignupCheckout(formData: FormData) {
   if (outcome.kind === "redirect") redirect(outcome.url);
   if (outcome.kind === "link_invalid") redirect("/signup/checkout?expired=1");
   if (outcome.kind === "check_email") redirect(SIGNUP_CHECK_EMAIL_PATH);
+  if (outcome.reason === "debit-balance") redirect("/checkout/support");
   if (outcome.reason === "already-paid") redirect("/signup/thanks");
   redirect(`${individualPricing(plan)}&error=${outcome.reason}`);
 }

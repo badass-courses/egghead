@@ -1903,7 +1903,7 @@ for (const [selection, duration, credit, swap] of [
   const scenario = swap
     ? `guest reconfirms after coupon removal: ${swap}`
     : `guest ${selection}: quote, verify, pay and replay with sales closed`;
-  void test(scenario, async () => {
+  void test(scenario, async (t) => {
     const lost = swap === "lost reply" || swap === "lost expired" || swap === "lost paid";
     const ppp = selection === "ppp";
     const country = ppp ? "SK" : "US";
@@ -1913,7 +1913,7 @@ for (const [selection, duration, credit, swap] of [
       duration,
       amount,
       interval: "monthly",
-      expiresAt: null,
+      expiresAt: Math.floor(Date.now() / 1000) + 3600,
       coupon: "synthetic",
     };
     const env = {
@@ -1994,40 +1994,48 @@ for (const [selection, duration, credit, swap] of [
         subscription: {
           ...expanded(buyer).subscription,
           metadata,
+          latest_invoice: "in_later_renewal",
           discounts: duration.kind === "once" ? [] : ["discount"],
         },
-        invoice: {
-          livemode: false,
-          status: "paid",
-          billing_reason: "subscription_create",
-          currency: "usd",
-          customer: buyer.customerId,
-          subscription: buyer.subscriptionId,
-          subtotal,
-          total,
-          amount_remaining: 0,
-          amount_paid: Math.max(0, total - credit),
-          starting_balance: -credit,
-          ending_balance: Math.min(0, total - credit),
-          discounts: [
-            {
-              id: "discount",
-              coupon,
-              promotion_code: null,
-              subscription: buyer.subscriptionId,
-              end: "months" in duration ? 4102444800 : null,
-            },
-          ],
-          total_discount_amounts: [{ amount: subtotal - total, discount: "discount" }],
-        },
+        invoice: "in_original_checkout",
+      };
+      const invoice = {
+        id: session.invoice,
+        livemode: false,
+        status: "paid",
+        billing_reason: "subscription_create",
+        currency: "usd",
+        customer: buyer.customerId,
+        subscription: buyer.subscriptionId,
+        subtotal,
+        total,
+        amount_remaining: 0,
+        amount_paid: Math.max(0, total - credit),
+        starting_balance: -credit,
+        ending_balance: Math.min(0, total - credit),
+        discounts: [
+          {
+            id: "discount",
+            coupon,
+            promotion_code: null,
+            subscription: buyer.subscriptionId,
+            end: "months" in duration ? 4102444800 : null,
+          },
+        ],
+        total_discount_amounts: [{ amount: subtotal - total, discount: "discount" }],
       };
       const services = getMembershipServices();
       assert.ok(services && !services.configuration.live);
       const stripe = services.payments.stripe;
+      let balance = -credit;
       Object.assign(stripe.customers, {
         list: emptyCustomers,
         search: emptyCustomers,
-        create: async () => session.customer,
+        create: async () => ({ ...session.customer, balance: 0 }),
+        retrieve: async (id: string) => {
+          assert.equal(id, buyer.customerId);
+          return { ...session.customer, balance };
+        },
       });
       Object.assign(stripe.prices, { retrieve: async () => proFixturePrice("monthly") });
       Object.assign(stripe.products, { retrieve: async () => proFixtureProduct });
@@ -2062,13 +2070,17 @@ for (const [selection, duration, credit, swap] of [
         origin: "http://localhost:3008",
         quotedCents: String(total),
       } as const;
-      process.env["EGGHEAD_PRO_DISCOUNTS"] = JSON.stringify([{ ...row, expiresAt: 1 }]);
+      // Cross the expiry boundary without changing a single byte of the offer.
+      const clock = t.mock.method(Date, "now", () => row.expiresAt * 1000 - 1);
+      assert.deepEqual(currentSignupDiscount(quote, "monthly", country), terms);
+      clock.mock.mockImplementation(() => row.expiresAt * 1000);
+      assert.equal(currentSignupDiscount(quote, "monthly", country), null);
       assert.deepEqual(await openSignupCheckout(claimed, choice, services), {
         kind: "refused",
         reason: "offer-changed",
       });
       assert.equal(creates, 0);
-      process.env["EGGHEAD_PRO_DISCOUNTS"] = env.EGGHEAD_PRO_DISCOUNTS;
+      clock.mock.restore();
       if (swap === "unsent") {
         assert.equal(
           await store.pinSignupCheckoutOrder(writer, {
@@ -2085,6 +2097,25 @@ for (const [selection, duration, credit, swap] of [
         );
       } else if (lost) {
         await assert.rejects(openSignupCheckout(claimed, choice, services), /Stripe response lost/);
+      } else if (!swap) {
+        balance = 1;
+        assert.deepEqual(await openSignupCheckout(claimed, choice, services), {
+          kind: "refused",
+          reason: "debit-balance",
+        });
+        assert.equal(creates, 0);
+        // Retrying the same customer after the debit clears must use its current balance.
+        balance = -credit;
+        const retry = await issue();
+        assert.equal(retry.kind, "issued");
+        const recovered = await store.claimSignupCheckoutLink(writer, {
+          linkToken: retry.linkToken,
+          now,
+        });
+        assert.ok(recovered);
+        assert.equal(recovered.step.kind, "recover");
+        assert.equal(recovered.attempt, claimed.attempt);
+        assert.equal((await openSignupCheckout(recovered, choice, services)).kind, "opened");
       } else {
         assert.equal((await openSignupCheckout(claimed, choice, services)).kind, "opened");
       }
@@ -2186,11 +2217,30 @@ for (const [selection, duration, credit, swap] of [
       process.env["EGGHEAD_NATIVE_SIGNUP_ENABLED"] = "0";
       process.env["EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED"] = "0";
       process.env["EGGHEAD_PRO_DISCOUNTS"] = "[]";
+      // Delivery constructs a fresh Stripe adapter. Stub the shared resource
+      // method so a later subscription renewal cannot stand in for invoice one.
+      const invoices: unknown = Object.getPrototypeOf(stripe.invoices);
+      assert.ok(invoices && typeof invoices === "object");
+      const original = Object.getOwnPropertyDescriptor(invoices, "retrieve");
+      assert.ok(original);
+      const reads: string[] = [];
+      Object.defineProperty(invoices, "retrieve", {
+        ...original,
+        value: async (id: string, options: unknown) => {
+          assert.equal(id, session.invoice);
+          assert.deepEqual(options, { expand: ["discounts"] });
+          reads.push(id);
+          return invoice;
+        },
+      });
+      t.after(() => {
+        Object.defineProperty(invoices, "retrieve", original);
+      });
       const debit = await alertsDuring(() =>
         rejectsWith(
           fulfil(buyer, deps(), {
             ...session,
-            invoice: { ...session.invoice, starting_balance: 1 },
+            invoice: { ...invoice, starting_balance: 1 },
           }),
           "checkout-buyer-unverified",
         ),
@@ -2198,7 +2248,7 @@ for (const [selection, duration, credit, swap] of [
       assert.deepEqual(alertCodes(debit.lines), ["signup-debit-balance"]);
       assert.ok(!debit.lines.join("").includes(buyer.sessionId));
       await rejectsWith(
-        fulfil(buyer, deps(), { ...session, invoice: { ...session.invoice, amount_paid: 1 } }),
+        fulfil(buyer, deps(), { ...session, invoice: { ...invoice, amount_paid: 1 } }),
         "checkout-offer-mismatch",
       );
       await rejectsWith(
@@ -2209,10 +2259,13 @@ for (const [selection, duration, credit, swap] of [
         "checkout-offer-mismatch",
       );
       assert.equal((await usersFor(email)).length, 0);
+      reads.length = 0;
       const first = await deliver(buyer, session, { payment: session });
+      assert.deepEqual(reads, [session.invoice]);
       assert.deepEqual(first.held, []);
       assert.ok("subscriptionId" in first.outcome && first.outcome.subscriptionId);
       const replay = await deliver(buyer, session, { payment: session });
+      assert.deepEqual(reads, [session.invoice, session.invoice]);
       assert.deepEqual(replay.outcome, {
         status: "unchanged",
         subscriptionId: first.outcome.subscriptionId,
