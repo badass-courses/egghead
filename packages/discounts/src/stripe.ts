@@ -28,6 +28,9 @@ function matchesCoupon(actual: z.infer<typeof coupon>, terms: DiscountTerms, liv
 }
 
 const available = coupon.extend({
+  // Percentage coupons normally have no currency. Reject an explicit foreign
+  // currency before opening checkout without changing paid-order delivery.
+  currency: z.literal("usd").nullable(),
   valid: z.literal(true),
   redeem_by: z.int().nullable(),
   applies_to: z.object({ products: z.array(z.string()) }).optional(),
