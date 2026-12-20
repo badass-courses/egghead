@@ -214,3 +214,17 @@ it('requires the original CB binding on acceptance and again before enqueue', as
 	expect((await post(profile)).status).toBe(204)
 	expect(mocks.send).toHaveBeenCalledOnce()
 })
+
+it('rejects a display name or photo that cannot fit on the bound user before enqueue', async () => {
+	vi.stubEnv('EGGHEAD_BUILDER_CB_JOBS', 'true')
+	vi.stubEnv('EGGHEAD_BUILDER_INSTRUCTOR_INVITES', 'true')
+	mocks.find.mockResolvedValue({
+		...fresh, userId: 'one', inviteState: 'VERIFIED', acceptedEmail: inviteEmail,
+	})
+	mocks.lookup.mockResolvedValue([{ id: 'one', email: inviteEmail, emailVerified: new Date() }])
+	const longName = { firstName: 'a'.repeat(128), lastName: 'b'.repeat(127) }
+	const longPhoto = { profileImageUrl: profile.profileImageUrl.padEnd(256, 'x') }
+	expect((await post({ ...profile, ...longName })).status).toBe(400)
+	expect((await post({ ...profile, ...longPhoto })).status).toBe(400)
+	expect(mocks.send).not.toHaveBeenCalled()
+})

@@ -6,7 +6,12 @@ import { invites } from '@/db/schema'
 import { INSTRUCTOR_INVITE_COMPLETED_EVENT } from '@/inngest/events/instructor-invite-completed'
 import { inngest } from '@/inngest/inngest.server'
 import { cbJobsOnly, invitesPaused, inviteUser } from '@/lib/invites/invite-identity'
-import { acceptanceProblem, profileCreationProblem } from '@/lib/invites/invite-rules'
+import {
+	acceptanceProblem,
+	isInviteProfileImage,
+	profileCreationProblem,
+	userDisplayLimit,
+} from '@/lib/invites/invite-rules'
 
 const email = z.string().trim().pipe(z.email().max(254))
 const maxBody = 32768
@@ -21,10 +26,7 @@ const response = z.discriminatedUnion('step', [
 		bluesky: z.string().max(191),
 		website: z.union([z.literal(''), z.url().max(2048)]),
 		bio: z.string().max(8192),
-		profileImageUrl: z
-			.url()
-			.max(2048)
-			.refine((url) => URL.canParse(url) && new URL(url).origin === 'https://res.cloudinary.com'),
+		profileImageUrl: z.url().max(2048).refine(isInviteProfileImage),
 	}),
 ])
 const submission = z.strictObject({
@@ -111,6 +113,10 @@ export async function POST(request: Request) {
 		return reply(result.rowsAffected === 1 ? 204 : 409)
 	}
 	if (profileCreationProblem(invite, input.email)) return reply(409)
+	if (local && (
+		input.firstName.length + 1 + input.lastName.length > userDisplayLimit ||
+		input.profileImageUrl.length > userDisplayLimit
+	)) return reply(400)
 	const { step, ...profile } = input
 	await inngest.send({
 		id: 'instructor-profile-' + createHash('sha256').update(inviteId).digest('hex'),

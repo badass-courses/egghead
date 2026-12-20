@@ -14,7 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 type Row = { id: string; email: string; name: string; legacyRailsUserId: string | null };
 type Handler = (ctx: {
-  event: { data: Record<string, string> };
+  event: { data: Record<string, string | undefined> };
   step: { run: <T>(name: string, fn: () => Promise<T>) => Promise<T> };
   notificationProvider: Record<string, (input: unknown) => Promise<unknown>>;
 }) => Promise<unknown>;
@@ -89,8 +89,8 @@ vi.mock("@/db", async () => {
         invites: { findFirst: async () => h.invite },
         users: {
           findFirst: async ({ where }: { where: SQL }) => {
-            if (process.env.EGGHEAD_BUILDER_CB_JOBS === "true") return h.author();
             const [id] = sqlOnly.select().from(users).where(where).toSQL().params;
+            if (process.env.EGGHEAD_BUILDER_CB_JOBS === "true") return h.author(id);
             const row = typeof id === "string" ? h.usersById.get(id) : undefined;
             return row ? { email: row.email, legacyRailsUserId: row.legacyRailsUserId } : undefined;
           },
@@ -148,11 +148,13 @@ const USERS = getTableName(users);
 class EndOfInvocation extends Error {}
 
 /** Replays the handler until it finishes, as Inngest does without checkpointing. */
-async function runLikeInngest(eventData: Record<string, string> = {}) {
+async function runLikeInngest(
+  eventData: Record<string, string | undefined> = {},
+  memo = new Map<string, unknown>(),
+) {
   const captured = h.handler;
   if (typeof captured !== "function") throw new Error("instructor-invite-completed handler not captured");
   const handler: Handler = async (ctx) => Reflect.apply(captured, undefined, [ctx]);
-  const memo = new Map<string, unknown>();
   const executed: string[] = [];
   for (let invocation = 0; invocation < 40; invocation++) {
     let ranOne = false;
@@ -364,7 +366,10 @@ afterEach(() => {
 });
 
 describe("CourseBuilder invite completion", () => {
-  const user = { id: "user", email: EMAIL, emailVerified: new Date() };
+  const user = {
+    id: "user", email: EMAIL, emailVerified: new Date(),
+    name: "Old Name", image: "https://res.cloudinary.com/old.png",
+  };
   const verified = {
     id: INVITE_ID, inviteState: "VERIFIED", inviteEmail: EMAIL, acceptedEmail: EMAIL,
     confirmedAt: new Date(), expiresAt: new Date(Date.now() + 60_000),
@@ -374,7 +379,8 @@ describe("CourseBuilder invite completion", () => {
   type RecordRow = Record<string, unknown>;
   const rows = new Map<Table, RecordRow[]>();
   const writes = vi.fn();
-  let interrupted = false;
+  const userUpdate = vi.fn();
+  let interruption: "before commit" | "after commit" | undefined;
   let inactiveGrant = false;
 
   beforeEach(() => {
@@ -384,7 +390,7 @@ describe("CourseBuilder invite completion", () => {
     h.suppressed.mockResolvedValue(false);
     h.author.mockResolvedValue({ id: user.id, fields: { slackChannelId: "C1" } });
     h.slack.mockResolvedValue({ ok: true });
-    interrupted = false;
+    interruption = undefined;
     inactiveGrant = false;
     rows.clear();
     rows.set(invites, [verified]);
@@ -413,15 +419,17 @@ describe("CourseBuilder invite completion", () => {
         }),
         update: (table: Table) => ({
           set: (values: RecordRow) => ({
-            where: () => {
-              if (interrupted) throw new Error("connection lost");
-              pending.set(table, [{ ...verified, ...values }]);
+            where: (where: SQL) => {
+              if (table === users) userUpdate(where);
+              if (table === invites && interruption === "before commit") throw new Error("connection lost");
+              pending.set(table, (pending.get(table) ?? []).map(row => ({ ...row, ...values })));
               return { rowsAffected: 1 };
             },
           }),
         }),
       });
       for (const [table, records] of pending) rows.set(table, records);
+      if (interruption === "after commit") throw new Error("lost result");
       return result;
     });
   });
@@ -433,19 +441,65 @@ describe("CourseBuilder invite completion", () => {
     expect(h.usersById.size).toBe(0);
   });
 
+  it("saves the submitted display name and photo on the bound user", async () => {
+    await runLikeInngest({ firstName: "  New ", lastName: " Instructor  " });
+    const { drizzle } = await import("drizzle-orm/mysql2");
+    const [where] = userUpdate.mock.calls[0] ?? [];
+    expect(drizzle.mock().select().from(users).where(where).toSQL().params).toEqual([user.id]);
+    expect(rows.get(users)).toEqual([
+      { ...user, name: "New Instructor", image: "https://res.cloudinary.com/x.png" },
+    ]);
+  });
+
+  it.each([undefined, "  ", "invalid", "https://other.example.test/image.png"])(
+    "keeps the existing photo for %s and trims a single name",
+    async (profileImageUrl) => {
+      await runLikeInngest({ firstName: "  New ", lastName: " ", profileImageUrl });
+      expect(rows.get(users)).toEqual([{ ...user, name: "New" }]);
+    },
+  );
+
+  it("keeps the existing name when only a photo is supplied", async () => {
+    await runLikeInngest({ firstName: undefined, lastName: " " });
+    expect(rows.get(users)).toEqual([{ ...user, image: "https://res.cloudinary.com/x.png" }]);
+  });
+
+  it("recovers the bound user after a lost completion result and checkpoints Slack separately", async () => {
+    vi.stubEnv("EGGHEAD_BUILDER_INVITE_SLACK", "true");
+    const memo = new Map<string, unknown>();
+    // Commit the transaction, then lose its result before Inngest can save it.
+    interruption = "after commit";
+    await expect(runLikeInngest({}, memo)).rejects.toThrow("lost result");
+    interruption = undefined;
+    expect(rows.get(invites)).toMatchObject([{ inviteState: "COMPLETED", userId: user.id }]);
+    expect(h.slack).not.toHaveBeenCalled();
+
+    await runLikeInngest({}, memo);
+    expect(memo.get("Complete CB instructor invite")).toBe(user.id);
+    expect(h.author).toHaveBeenCalledWith(user.id);
+    expect(h.slack).toHaveBeenCalledWith({ channel: "C1", text: "Instructor onboarding completed." });
+    expect(memo.has("Notify existing instructor channel")).toBe(true);
+    expect((await runLikeInngest({}, memo)).executed).toEqual([]);
+    expect(h.slack).toHaveBeenCalledOnce();
+    expect(userUpdate).toHaveBeenCalledOnce();
+    expect(writes).toHaveBeenCalledTimes(3);
+  });
+
   it("commits only one grant after interruption and sends optional Slack once across replays", async () => {
     vi.stubEnv("EGGHEAD_BUILDER_INVITE_SLACK", "true");
-    interrupted = true;
+    interruption = "before commit";
     await expect(runLikeInngest()).rejects.toThrow("connection lost");
     expect(rows.get(invites)).toEqual([verified]);
+    expect(rows.get(users)).toEqual([user]);
     expect(rows.has(userRoles)).toBe(false);
     expect(rows.has(organizationMemberships)).toBe(false);
     expect(rows.has(profiles)).toBe(false);
     expect(h.slack).not.toHaveBeenCalled();
-    interrupted = false;
+    interruption = undefined;
     writes.mockClear();
-    await runLikeInngest();
-    await runLikeInngest();
+    const memo = new Map<string, unknown>();
+    await runLikeInngest({}, memo);
+    await runLikeInngest({}, memo);
     expect(writes).toHaveBeenCalledTimes(3);
     expect(rows.get(userRoles)).toEqual([{ userId: user.id, roleId: "role", active: true }]);
     expect(rows.get(organizationMemberships)).toMatchObject([
@@ -517,6 +571,7 @@ describe("CourseBuilder invite completion", () => {
     inactiveGrant = false;
     h.suppressed.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
     await expect(runLikeInngest()).rejects.toThrow("requires review");
+    expect(rows.get(users)).toEqual([user]);
     expect(rows.has(userRoles)).toBe(false);
     expect(rows.get(invites)).toEqual([verified]);
   });

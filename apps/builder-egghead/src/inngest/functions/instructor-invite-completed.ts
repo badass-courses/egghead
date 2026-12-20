@@ -35,7 +35,6 @@ export const instructorInviteCompleted = inngest.createFunction(
 			const userId = await step.run('Complete CB instructor invite', () =>
 				completeInvite(event.data),
 			)
-			if (!userId) return { status: 'already completed' }
 			revalidatePath(`/invites/${event.data.inviteId}/onboarding/completed`)
 			if (process.env.EGGHEAD_BUILDER_INVITE_SLACK === 'true') {
 				await step.run('Notify existing instructor channel', async () => {

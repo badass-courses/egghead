@@ -17,7 +17,7 @@ import { and, eq, gt, isNull, or } from 'drizzle-orm'
 import { NonRetriableError } from 'inngest'
 
 import { inviteDerivedId } from './invite-rails-identity'
-import { profileCreationProblem } from './invite-rules'
+import { isInviteProfileImage, profileCreationProblem, userDisplayLimit } from './invite-rules'
 
 // Optional server settings. Registration changes take effect when Inngest serves
 // the new deployment. Workers also check the pause on each invocation.
@@ -89,7 +89,9 @@ export async function completeInvite(data: InstructorInviteCompleted['data']) {
 				normalizeSuppressionEmail(invite.inviteEmail)
 		)
 			hold()
-		if (invite.inviteState === 'COMPLETED' && invite.completedAt) return null
+		// A commit can outlive its step result. Resume downstream steps without
+		// reapplying the profile or grants, even if the link has since expired.
+		if (invite.inviteState === 'COMPLETED' && invite.completedAt) return invite.userId
 		if (invite.completedAt || !invite.expiresAt || profileCreationProblem(invite, data.email))
 			hold()
 
@@ -172,6 +174,18 @@ export async function completeInvite(data: InstructorInviteCompleted['data']) {
 			(await isSuppressedRecipient(invite.inviteEmail))
 		)
 			hold()
+
+		const name = [data.firstName?.trim(), data.lastName?.trim()].filter(Boolean).join(' ')
+		const image = data.profileImageUrl?.trim()
+		if (name.length > userDisplayLimit) hold()
+		const display: { name?: string; image?: string } = {}
+		if (name) display.name = name
+		if (image && image.length <= userDisplayLimit && isInviteProfileImage(image)) {
+			display.image = image
+		}
+		if (display.name || display.image) {
+			await tx.update(users).set(display).where(eq(users.id, userId))
+		}
 
 		const now = new Date()
 		const result = await tx
