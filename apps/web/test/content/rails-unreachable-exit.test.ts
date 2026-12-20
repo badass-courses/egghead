@@ -1031,17 +1031,42 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
     viewer(null);
     expect(await checkPlayback("pro-lesson", false)).toContain(callback);
   });
-  it("keeps lesson checkout compatible with Builder before it accepts returnTo", async () => {
+  it("keeps the lesson through live Builder checkout, cancellation and retry", async () => {
     commerceStore();
-    simulateBuilder();
-    const form = checkoutForm(
-      await pricing({ checkout: "individual", returnTo: "/lessons/pro-lesson" }),
-    );
-    expect(form.get("returnTo")).toBe("/lessons/pro-lesson");
+    const orders = simulateBuilder();
+    const returnTo = "/lessons/pro-lesson";
+    const form = checkoutForm(await pricing({ checkout: "individual", returnTo }));
     await expect(startSubscriptionCheckout(form)).rejects.toThrow("redirect " + session.url);
-    expect(ports.individual).toHaveBeenCalledOnce();
-    expect(ports.individual.mock.calls[0]?.[0]).not.toHaveProperty("returnTo");
+    expect(ports.individual).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ returnTo }));
+    const [hosted] = orders.values();
+    if (!hosted) throw new Error("Checkout did not reach Builder");
+    expect(hosted.cancel_url).toBe(
+      apex + "/pricing?checkout=individual&cancelled=1&returnTo=%2Flessons%2Fpro-lesson",
+    );
+    const retry = checkoutForm(
+      await pricing(Object.fromEntries(new URL(hosted.cancel_url).searchParams)),
+    );
+    expect(retry.get("returnTo")).toBe(returnTo);
+    await expect(startSubscriptionCheckout(retry)).rejects.toThrow("redirect " + session.url);
+    expect(orders.size).toBe(1);
+    expect(ports.individual).toHaveBeenLastCalledWith(expect.objectContaining({ returnTo }));
+    expect(hosted.success_url).toBe(
+      apex +
+        "/thanks/subscription?session_id={CHECKOUT_SESSION_ID}&returnTo=%2Flessons%2Fpro-lesson",
+    );
   });
+  it.each(["https://example.invalid", "/lessons/pro-lesson?session_id=private"])(
+    "drops a tampered return destination before live Builder checkout (%s)",
+    async (value) => {
+      commerceStore();
+      simulateBuilder();
+      const form = checkoutForm(await pricing({ checkout: "individual" }));
+      form.set("returnTo", value);
+      await expect(startSubscriptionCheckout(form)).rejects.toThrow("redirect " + session.url);
+      expect(ports.individual).toHaveBeenCalledOnce();
+      expect(ports.individual.mock.calls[0]?.[0]).not.toHaveProperty("returnTo");
+    },
+  );
   it("refuses an expired coupon without a full-price fallback", async () => {
     vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([{ ...offer, expiresAt: now / 1000 - 1 }]));
     const html = await pricing({ checkout: "individual", coupon: "SAVE" });

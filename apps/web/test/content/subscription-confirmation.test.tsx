@@ -39,6 +39,7 @@ vi.mock("../../src/app/thanks/subscription/membership-status-refresh", () => ({
 }));
 import SubscriptionThanksPage from "../../src/app/thanks/subscription/page";
 
+const lesson = "/lessons/intro~123";
 const sessionId = "cs_test_synthetic";
 const paidSession = {
   id: sessionId,
@@ -109,7 +110,8 @@ it("does not confirm another buyer's payment or share its reference", async () =
 
 it("does not suggest another payment when Stripe cannot confirm the session", async () => {
   reads.retrieve.mockRejectedValue(new Error("temporarily unavailable"));
-  const html = await confirmation();
+  const html = await confirmation({ returnTo: lesson });
+  expect(html).not.toContain('href="' + lesson + '"');
   expect(html).toContain("contact Support before starting another checkout");
   expect(html).toContain("mailto:support@egghead.io");
   expect(html).not.toContain("Back to pricing");
@@ -118,7 +120,8 @@ it("does not suggest another payment when Stripe cannot confirm the session", as
 
 it("an unpaid checkout waits for confirmation even if the buyer has another seat", async () => {
   reads.retrieve.mockResolvedValue({ ...paidSession, payment_status: "unpaid" });
-  const html = await confirmation();
+  const html = await confirmation({ returnTo: lesson });
+  expect(html).not.toContain('href="' + lesson + '"');
   expect(html).toContain("Your payment is processing.");
   expect(html).not.toContain("Back to pricing");
   expect(html).not.toContain("Welcome to egghead.");
@@ -146,7 +149,6 @@ it.each([
   },
 );
 
-const lesson = "/lessons/intro~123";
 it("does not confirm a pending purchase with the buyer's older active seat", async () => {
   const older = { id: "older", stripeSubscriptionId: "sub_older", status: "active" };
   reads.current.mockResolvedValue(older);

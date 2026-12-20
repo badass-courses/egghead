@@ -443,9 +443,7 @@ export async function createMembershipCheckout(input: {
     quantity,
     country,
     payments,
-    // Old Builder rejects unknown fields. After Builder deploys, pass input.returnTo
-    // here for both modes so the reservation and Stripe URLs change together.
-    configuration.live ? undefined : input.returnTo,
+    input.returnTo,
     terms,
   );
   if (checkoutDecision.kind === "pending") {
