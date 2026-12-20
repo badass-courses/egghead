@@ -434,7 +434,7 @@ async function searchDocument(id: string) {
 		courseLinked,
 		freeForever,
 		isProContent:
-			(type === 'course' || courseLinked) &&
+			(type === 'course' || courseLinked || (type === 'lesson' && pro === true)) &&
 			!freeForever &&
 			(pro ?? fields.access === 'pro'),
 		created_at_timestamp: row.createdAt?.getTime() ?? 0,

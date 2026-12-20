@@ -30,7 +30,10 @@ const h = vi.hoisted(() => ({
 
 vi.mock('server-only', () => ({}))
 vi.mock('@/server/auth', () => ({ getServerAuthSession: h.session }))
-vi.mock('@/db/eggheadPostgres', () => ({ eggheadPgQuery: h.pg }))
+vi.hoisted(() => {
+	if (!process.env.SWITCHB_REHEARSAL)
+		vi.doMock('@/db/eggheadPostgres', () => ({ eggheadPgQuery: h.pg }))
+})
 vi.mock('next/cache', () => ({
 	unstable_cache:
 		(load: (...args: unknown[]) => Promise<unknown>, keys: string[]) =>
@@ -110,7 +113,10 @@ beforeEach(() => {
 	]) {
 		vi.stubEnv('EGGHEAD_BUILDER_' + flag, undefined)
 	}
-	vi.stubGlobal('fetch', h.fetch)
+	if (process.env.SWITCHB_REHEARSAL) {
+		enableLocalTags()
+		vi.stubEnv('EGGHEAD_BUILDER_LOCAL_PROFILES', 'true')
+	} else vi.stubGlobal('fetch', h.fetch)
 	h.fetch.mockRejectedValue(new Error('Rails HTTP blocked'))
 	h.pg.mockRejectedValue(new Error('Rails Postgres blocked'))
 	h.account.mockRejectedValue(new Error('No provider account'))
@@ -121,6 +127,33 @@ afterEach(() => {
 })
 
 describe('topic cutover', () => {
+	if (process.env.SWITCHB_REHEARSAL) {
+		it('rollback: restores legacy selectors and verifies cold CB reads after restart', async () => {
+			const { switches } = await import('../switchb/modes')
+			const { paymentMatrix } = await import('../switchb/payments')
+			const { localTagParity } = await import('@/lib/tags-query')
+			const { localProfilesEnabled } = await import('@/lib/users')
+			h.list.mockResolvedValue([previous, added])
+			h.user.mockResolvedValue(author)
+			expect(await getEditorTags()).toEqual(frozen)
+			expect(await getInstructorByline('author')).toBe('Author')
+			for (const flag of switches) vi.stubEnv(flag, undefined)
+			expect(localTagParity()).toBeUndefined()
+			expect(localProfilesEnabled()).toBe(false)
+			await paymentMatrix()
+			for (const flag of switches) vi.stubEnv(flag, 'true')
+			h.cache.clear()
+			vi.resetModules()
+			const tags = await import('@/lib/tags-query')
+			const profiles = await import('@/lib/users')
+			expect(await tags.getEditorTags()).toEqual(frozen)
+			expect(await profiles.getInstructorByline('author')).toBe('Author')
+			expect(h.insert).not.toHaveBeenCalled()
+			expect(h.update).not.toHaveBeenCalled()
+			expect(h.account).not.toHaveBeenCalled()
+		})
+	}
+
 	it('reads all tag types without a filter before cutover', async () => {
 		const category = { ...topic(5), type: 'category' }
 		h.list.mockResolvedValue([previous, category])

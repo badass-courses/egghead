@@ -43,10 +43,13 @@ vi.mock("next/cache", () => ({ revalidateTag: vi.fn(), revalidatePath: vi.fn() }
 vi.mock("@/server/auth", () => ({ getServerAuthSession: mocks.session }));
 vi.mock("@/server/ability-for-request", () => ({ getUserAbilityForRequest: mocks.device }));
 vi.mock("@/inngest/inngest.server", () => ({ inngest: { send: mocks.send } }));
-vi.mock("@/db/eggheadPostgres", () => ({
-  eggheadPgQuery: mocks.blocked,
-  getEggheadPostgresClient: mocks.blocked,
-}));
+vi.hoisted(() => {
+  if (!process.env.SWITCHB_REHEARSAL)
+    vi.doMock("@/db/eggheadPostgres", () => ({
+      eggheadPgQuery: mocks.blocked,
+      getEggheadPostgresClient: mocks.blocked,
+    }));
+});
 vi.mock("@/lib/egghead", () => ({
   getEggheadUserProfile: mocks.profile,
   getEggheadResource: mocks.legacyResource,
@@ -277,7 +280,7 @@ function sectionLesson(sectionFields?: Record<string, string>) {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  vi.stubGlobal("fetch", mocks.blocked);
+  if (!process.env.SWITCHB_REHEARSAL) vi.stubGlobal("fetch", mocks.blocked);
   vi.stubEnv("BUILDER_CB_POSTS", "true");
   for (const key of [
     "BUILDER_CB_INDEX",
@@ -286,6 +289,7 @@ beforeEach(() => {
     "BUILDER_TYPESENSE_STAGED_COLLECTION",
   ])
     vi.stubEnv(key, undefined);
+  if (process.env.SWITCHB_REHEARSAL) enableIndex();
   signIn();
   store = new Map(tables.map((key) => [key, []]));
   failWrite = undefined;
@@ -311,6 +315,34 @@ afterEach(() => {
 });
 
 describe("Builder creation", () => {
+  if (process.env.SWITCHB_REHEARSAL) {
+    it("rollback: restores the pre-B profile gate without touching new CB records", async () => {
+      const { paymentMatrix, signedCheckout } = await import("../switchb/payments");
+      const { switches } = await import("../switchb/modes");
+      const { usesCourseBuilderPosts } = await import("@/lib/posts-new-query");
+      const [draft] = await Promise.all([createPost(input), signedCheckout()]);
+      await addTagToPost(draft.id, "red");
+      const snapshot = tables.map((table) => structuredClone(rows(table)));
+      expect(usesCourseBuilderPosts()).toBe(true);
+      for (const flag of switches) vi.stubEnv(flag, undefined);
+      expect(usesCourseBuilderPosts()).toBe(false);
+      // The classic profile lookup is available again. Never let the old
+      // writer touch a CB-only post, even during a rollback.
+      mocks.profile.mockResolvedValueOnce(null);
+      await Promise.all([
+        paymentMatrix(),
+        expect(createPost(input)).rejects.toThrow("instructor profile"),
+      ]);
+      expect(mocks.profile).toHaveBeenCalledOnce();
+      expect(tables.map(rows)).toEqual(snapshot);
+      for (const flag of switches) vi.stubEnv(flag, "true");
+      expect(usesCourseBuilderPosts()).toBe(true);
+      await Promise.all([removeTagFromPost(draft.id, "red"), signedCheckout()]);
+      expect(rows(contentResourceTag)).toHaveLength(0);
+      expect(rows(contentResource)[0]?.id).toBe(draft.id);
+    });
+  }
+
   it("keeps the legacy profile gate and numeric index key by default", async () => {
     vi.stubEnv("BUILDER_CB_POSTS", undefined);
     mocks.profile.mockResolvedValueOnce(null).mockResolvedValueOnce(null);

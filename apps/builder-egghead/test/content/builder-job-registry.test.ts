@@ -49,10 +49,13 @@ vi.mock('@/coursebuilder/erasure-suppression', () => ({ isSuppressedRecipient: h
 vi.mock('@/coursebuilder/send-email', () => ({ sendAnEmail: h.mail }))
 vi.mock('@/emails/instructor-invite-email', () => ({ default: () => null }))
 vi.mock('@/lib/egghead', () => ({ getEggheadUserProfile: h.legacy }))
-vi.mock('@/db/eggheadPostgres', () => ({
-	eggheadPgQuery: h.pg,
-	getEggheadPostgresClient: h.pg,
-}))
+vi.hoisted(() => {
+	if (!process.env.SWITCHB_REHEARSAL)
+		vi.doMock('@/db/eggheadPostgres', () => ({
+			eggheadPgQuery: h.pg,
+			getEggheadPostgresClient: h.pg,
+		}))
+})
 vi.mock('@/lib/posts/read', () => ({}))
 vi.mock('@/lib/posts/write-internal', () => ({}))
 vi.mock('@/lib/posts', () => ({}))
@@ -86,6 +89,9 @@ async function serve(mode?: string) {
 	await import('../../src/app/api/inngest/route')
 	const { builderCoreFunctions } = await import('../../src/inngest/core-functions')
 	const ids = h.served.map((job) => job.config.id)
+	if (mode === 'true') {
+		for (const id of [...retired, 'video-resource-created']) expect(ids).not.toContain(id)
+	}
 	expect(ids.sort()).toEqual(
 		[
 			...builderCoreFunctions.map((fn) => fn.config.id),
@@ -113,7 +119,7 @@ const post = { post: { id: 'p1', createdById: 'u1', fields: { title: 'Example' }
 const invite = { email: 'synthetic@example.invalid', invitedById: 'admin' }
 beforeEach(() => {
 	vi.resetAllMocks()
-	vi.stubGlobal('fetch', vi.fn())
+	if (!process.env.SWITCHB_REHEARSAL) vi.stubGlobal('fetch', vi.fn())
 	vi.stubEnv('EGGHEAD_BUILDER_INSTRUCTOR_INVITES', undefined)
 	vi.stubEnv('EGGHEAD_BUILDER_POST_SLACK', undefined)
 	h.insert.mockReturnValue({ onDuplicateKeyUpdate: h.commit })
@@ -122,7 +128,7 @@ beforeEach(() => {
 	h.suppressed.mockResolvedValue(false)
 })
 afterEach(() => {
-	expect(fetch).not.toHaveBeenCalled()
+	if (!process.env.SWITCHB_REHEARSAL) expect(fetch).not.toHaveBeenCalled()
 	expect(h.pg).not.toHaveBeenCalled()
 	vi.unstubAllGlobals()
 	vi.unstubAllEnvs()
@@ -254,3 +260,47 @@ it('reuses the bound link on insert retry and refuses a collision before mail', 
 	expect(h.insert.mock.calls[1]?.[0].id).toBe(h.insert.mock.calls[0]?.[0].id)
 	expect(h.mail).not.toHaveBeenCalled()
 })
+
+it('restarts the CB registry and replays completed invite and Slack steps without another send', async () => {
+	await serve('true')
+	vi.stubEnv('EGGHEAD_BUILDER_INSTRUCTOR_INVITES', 'true')
+	vi.stubEnv('EGGHEAD_BUILDER_POST_SLACK', 'true')
+	h.lookup.mockResolvedValue([{ id: 'one', email: invite.email, emailVerified: new Date() }])
+	h.author.mockResolvedValue({ id: 'u1', fields: { slackChannelId: 'C2' }, name: 'CB' })
+	const completed = new Map<string, unknown>()
+	const replay = (id: string, data: unknown) => job(id).handler({
+		event: { data },
+		notificationProvider: { sendNotification: h.slack },
+		step: {
+			run: async (name: string, work: () => Promise<unknown>) => {
+				const key = id + '/' + name
+				if (!completed.has(key)) completed.set(key, await work())
+				return completed.get(key)
+			},
+		},
+	})
+	for (let run = 0; run < 2; run++) {
+		if (run) await serve('true')
+		await replay('instructor invite created', invite)
+		await replay('notify-slack', post)
+	}
+	expect(h.insert).toHaveBeenCalledOnce()
+	expect(h.mail).toHaveBeenCalledOnce()
+	expect(h.slack).toHaveBeenCalledOnce()
+	expect(h.legacy).not.toHaveBeenCalled()
+})
+
+if (process.env.SWITCHB_REHEARSAL) {
+	it('rollback: re-registers the old workers only for a pre-B deployment and retires them again', async () => {
+		const { switches } = await import('../switchb/modes')
+		const { paymentMatrix } = await import('../switchb/payments')
+		await serve('true')
+		for (const flag of switches) vi.stubEnv(flag, undefined)
+		await Promise.all([serve(), paymentMatrix()])
+		for (const id of retired) expect(job(id).config.id).toBe(id)
+		for (const flag of switches) vi.stubEnv(flag, 'true')
+		await serve('true')
+		expect(h.mail).not.toHaveBeenCalled()
+		expect(h.slack).not.toHaveBeenCalled()
+	})
+}

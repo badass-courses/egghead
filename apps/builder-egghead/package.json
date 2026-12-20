@@ -16,6 +16,7 @@
 		"typecheck": "tsc --noEmit",
 		"coupons": "dotenv tsx src/scripts/bootstrap-basic-coupons.ts",
 		"test": "vitest run --config vitest.workshops.config.ts",
+		"test:switchb": "vitest run --config vitest.switchb.config.ts",
 		"test:workshops:mysql": "vitest run --config vitest.workshops-mysql.config.ts",
 		"typecheck:workshops": "tsc --noEmit -p tsconfig.workshops.json"
 	},
