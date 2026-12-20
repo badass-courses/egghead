@@ -4,7 +4,9 @@ import { revalidatePath, revalidateTag } from 'next/cache'
 import { db } from '@/db'
 import { requireCanManageResource } from '@/server/require-editor'
 import {
+	contentContributions,
 	contentResource,
+	tag,
 	contentResourceTag as contentResourceTagTable,
 } from '@/db/schema'
 import {
@@ -17,24 +19,26 @@ import {
 import { getServerAuthSession } from '@/server/auth'
 import { requireAttachableVideo } from '@/server/video-parent-access'
 import { subject } from '@casl/ability'
-import { and, eq } from 'drizzle-orm'
-import { z } from 'zod'
+import { and, asc, eq, isNull } from 'drizzle-orm'
+import { guid } from '@coursebuilder/utils/guid'
 
 import 'server-only'
 
-import { EggheadApiError } from '@/errors/egghead-api-error'
 import { POST_CREATED_EVENT } from '@/inngest/events/post-created'
 import { inngest } from '@/inngest/inngest.server'
-import { getOGImageUrlForResourceAPI } from '@/utils/get-og-image-url-for-resource'
-
-import { ContentResource } from '@coursebuilder/core/schemas'
+import { refreshPostInTypeSense } from '../typesense/post'
 
 import {
-	getEggheadUserProfile,
 	syncEggheadResourceInstructor,
 	writeLegacyTaggingsToEgghead,
 } from '../egghead'
-import { writeNewPostToDatabase } from '../posts-new-query'
+import {
+	newPostSchema,
+	requireAuthor,
+	requirePostCreationOpen,
+	usesCourseBuilderPosts,
+	writeNewPostToDatabase,
+} from '../posts-new-query'
 import { ClientPostUpdateSchema, trustedPostUpdate } from './client-update'
 import { getPost } from './read'
 import {
@@ -82,66 +86,17 @@ export async function createPost(input: NewPost) {
 		throw new Error('Unauthorized')
 	}
 
-	// A video the caller can't attach refuses the whole create rather than
-	// quietly making a post without it (sec-20261214-041).
-	if (input.videoResourceId) {
-		await requireAttachableVideo(ability, input.videoResourceId)
+	const data = newPostSchema().parse(input)
+	if (data.videoResourceId) {
+		await requireAttachableVideo(ability, data.videoResourceId)
 	}
-
-	try {
-		const profile = await getEggheadUserProfile(session.user.id)
-
-		if (!profile?.instructor?.id) {
-			console.error(
-				JSON.stringify({
-					event: 'create_post_no_instructor',
-					userId: session.user.id,
-					eggheadUserId: profile?.id,
-					hasInstructor: !!profile?.instructor,
-				}),
-			)
-			throw new Error('No egghead instructor id found for user')
-		}
-
-		const post = await writeNewPostToDatabase({
-			title: input.title,
-			videoResourceId: input.videoResourceId || undefined,
-			postType: input.postType,
-			eggheadInstructorId: profile.instructor.id,
-			eggheadUserId: profile.id,
-			createdById: session.user.id,
-		})
-
-		if (post) {
-			await inngest.send({
-				name: POST_CREATED_EVENT,
-				data: {
-					post: post,
-				},
-			})
-
-			revalidateTag('posts', 'max')
-
-			return post
-		} else {
-			throw new Error('🚨 Error creating post: Post not found')
-		}
-	} catch (error) {
-		console.error(
-			JSON.stringify({
-				event: 'create_post_failed',
-				userId: session.user.id,
-				postType: input.postType,
-				title: input.title,
-				error: error instanceof Error ? error.message : String(error),
-				cause:
-					error instanceof Error && error.cause
-						? JSON.stringify(error.cause)
-						: undefined,
-			}),
-		)
-		throw error
-	}
+	const post = await writeNewPostToDatabase({
+		...data,
+		createdById: session.user.id,
+	})
+	await inngest.send({ name: POST_CREATED_EVENT, data: { post } })
+	revalidateTag('posts', 'max')
+	return post
 }
 
 /**
@@ -193,11 +148,74 @@ export async function updatePost(
 	})
 }
 
+async function changeCourseBuilderTag(
+	postId: string,
+	tagId: string,
+	action: 'add' | 'remove' | 'primary',
+) {
+	const { resource } = await requireCanManageResource(postId)
+	await db.transaction(async (tx) => {
+		const [post] = await tx
+			.select()
+			.from(contentResource)
+			.where(
+				and(
+					eq(contentResource.id, postId),
+					eq(contentResource.createdById, resource.createdById),
+					isNull(contentResource.deletedAt),
+				),
+			)
+			.for('update')
+		if (!post) throw new Error('Post unavailable')
+
+		if (action === 'add') {
+			const existing = await tx.query.tag.findFirst({
+				where: and(eq(tag.id, tagId), isNull(tag.deletedAt)),
+			})
+			if (!existing || existing.id !== tagId) throw new Error('Unknown tag')
+			await tx
+				.insert(contentResourceTagTable)
+				.values({ contentResourceId: postId, tagId })
+		} else if (action === 'remove') {
+			await tx
+				.delete(contentResourceTagTable)
+				.where(
+					and(
+						eq(contentResourceTagTable.contentResourceId, postId),
+						eq(contentResourceTagTable.tagId, tagId),
+					),
+				)
+		}
+
+		const edges = await tx.query.contentResourceTag.findMany({
+			where: eq(contentResourceTagTable.contentResourceId, postId),
+			orderBy: [
+				asc(contentResourceTagTable.position),
+				asc(contentResourceTagTable.tagId),
+			],
+		})
+		const primary = action === 'primary' ? tagId : post.fields?.primaryTagId
+		const attached = edges.some((edge) => edge.tagId === primary)
+		if (action === 'primary' && !attached)
+			throw new Error('Tag is not attached')
+		const primaryTagId = attached ? primary : (edges[0]?.tagId ?? null)
+		await tx
+			.update(contentResource)
+			.set({ fields: { ...post.fields, primaryTagId } })
+			.where(eq(contentResource.id, postId))
+	})
+	revalidateTag('posts', 'max')
+	if (resource.type === 'event') revalidateTag('events', 'max')
+	if (resource.type === 'post') await refreshPostInTypeSense(postId)
+}
+
 /**
  * Adds a tag to a post
  * Updates egghead taggings
  */
 export async function addTagToPost(postId: string, tagId: string) {
+	if (usesCourseBuilderPosts())
+		return changeCourseBuilderTag(postId, tagId, 'add')
 	await requireCanManageResource(postId)
 	await db.insert(contentResourceTagTable).values({
 		contentResourceId: postId,
@@ -234,6 +252,8 @@ export async function addTagToPost(postId: string, tagId: string) {
  * Sets the primary tag for a post
  */
 export async function setPrimaryTagToPost(postId: string, tagId: string) {
+	if (usesCourseBuilderPosts())
+		return changeCourseBuilderTag(postId, tagId, 'primary')
 	await requireCanManageResource(postId)
 	const post = await db.query.contentResource.findFirst({
 		where: eq(contentResource.id, postId),
@@ -259,6 +279,8 @@ export async function setPrimaryTagToPost(postId: string, tagId: string) {
  * Updates egghead taggings
  */
 export async function removeTagFromPost(postId: string, tagId: string) {
+	if (usesCourseBuilderPosts())
+		return changeCourseBuilderTag(postId, tagId, 'remove')
 	await requireCanManageResource(postId)
 	const post = await db.query.contentResource.findFirst({
 		where: eq(contentResource.id, postId),
@@ -301,6 +323,67 @@ export async function updatePostInstructor(postId: string, userId: string) {
 
 	if (!session?.user?.id || ability.cannot('manage', 'all')) {
 		throw new Error('Unauthorized')
+	}
+
+	requirePostCreationOpen()
+	if (usesCourseBuilderPosts()) {
+		await db.transaction(async (tx) => {
+			const [post] = await tx
+				.select()
+				.from(contentResource)
+				.where(
+					and(
+						eq(contentResource.id, postId),
+						eq(contentResource.type, 'post'),
+						isNull(contentResource.deletedAt),
+					),
+				)
+				.for('update')
+			if (!post || post.id !== postId) throw new Error('Post unavailable')
+			const contributionTypeId = await requireAuthor(tx, userId)
+			const authors = await tx.query.contentContributions.findMany({
+				where: and(
+					eq(contentContributions.contentId, postId),
+					eq(contentContributions.contributionTypeId, contributionTypeId),
+					eq(contentContributions.active, true),
+					isNull(contentContributions.deletedAt),
+				),
+			})
+			// Preserve coauthors and credits such as editor or producer.
+			const previous = authors.filter(
+				(credit) => credit.userId === post.createdById,
+			)
+			if (previous.length > 1) throw new Error('Ambiguous owner credits')
+			const credit = previous[0]
+			if (authors.some((author) => author.userId === userId)) {
+				if (credit && post.createdById !== userId) {
+					await tx
+						.delete(contentContributions)
+						.where(eq(contentContributions.id, credit.id))
+				}
+			} else if (credit) {
+				await tx
+					.update(contentContributions)
+					.set({ userId })
+					.where(eq(contentContributions.id, credit.id))
+			} else {
+				await tx
+					.insert(contentContributions)
+					.values({
+						id: `cc-${guid()}`,
+						contentId: postId,
+						userId,
+						contributionTypeId,
+					})
+			}
+			await tx
+				.update(contentResource)
+				.set({ createdById: userId })
+				.where(eq(contentResource.id, postId))
+		})
+		revalidateTag('posts', 'max')
+		await refreshPostInTypeSense(postId)
+		return
 	}
 
 	const originalPost = await getPost(postId)

@@ -25,7 +25,7 @@ vi.mock("@/lib/posts/write-internal", () => ({
   writePostUpdateToDatabase: mocks.write,
 }));
 import { PostUpdateSchema, type PostUpdate } from "../../src/lib/posts";
-import { updatePost } from "../../src/lib/posts/write";
+import { updatePost, updatePostInstructor } from "../../src/lib/posts/write";
 
 // The action arrives over the wire from the client, so a hostile caller can
 // send any string; Reflect.apply calls the action with untyped arguments.
@@ -90,6 +90,13 @@ describe("updatePost parses the action and checks update on the row (sec-2026121
   it("refuses an action outside PostActionSchema even from the owner", async () => {
     signIn("owner", "contributor");
     await expect(updatePostFromClient(flipToFree, "create")).rejects.toThrow("Unauthorized");
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it("refuses owner reassignment before reading or writing the post", async () => {
+    signIn("owner", "contributor");
+    await expect(updatePostInstructor("post_1", "other")).rejects.toThrow("Unauthorized");
+    expect(mocks.getPost).not.toHaveBeenCalled();
     expect(mocks.write).not.toHaveBeenCalled();
   });
 

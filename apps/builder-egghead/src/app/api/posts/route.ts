@@ -1,9 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { courseBuilderAdapter } from "@/db";
-import { getEggheadUserProfile } from "@/lib/egghead";
-import { NewPostSchema, PostActionSchema } from "@/lib/posts";
+import { PostActionSchema } from "@/lib/posts";
 import { ClientPostUpdateSchema, trustedPostUpdate } from "@/lib/posts/client-update";
-import { writeNewPostToDatabase } from "@/lib/posts-new-query";
+import { newPostSchema, PostWriteRefusal, writeNewPostToDatabase } from "@/lib/posts-new-query";
 import { getAllPostsForUser, getPost } from "@/lib/posts/read";
 import {
   deletePostFromDatabase,
@@ -61,7 +60,7 @@ export async function POST(request: NextRequest) {
   }
 
   const body = await request.json();
-  const validatedData = NewPostSchema.safeParse(body);
+  const validatedData = newPostSchema().safeParse(body);
 
   if (!validatedData.success) {
     return NextResponse.json({ error: validatedData.error }, { status: 400, headers: corsHeaders });
@@ -73,26 +72,18 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403, headers: corsHeaders });
   }
 
-  const profile = await getEggheadUserProfile(user.id);
-
-  if (!profile?.instructor?.id) {
-    return NextResponse.json(
-      { error: "Unauthorized: egghead instructor profile not found" },
-      { status: 401, headers: corsHeaders },
-    );
-  }
-
   try {
     const newPost = await writeNewPostToDatabase({
       title: validatedData.data.title,
       videoResourceId: validatedData.data.videoResourceId || undefined,
       postType: validatedData.data.postType,
-      eggheadInstructorId: profile.instructor.id,
-      eggheadUserId: profile.id,
       createdById: user.id,
     });
     return NextResponse.json(newPost, { status: 201, headers: corsHeaders });
-  } catch {
+  } catch (error) {
+    if (error instanceof PostWriteRefusal) {
+      return NextResponse.json({ error: error.message }, { status: error.status, headers: corsHeaders });
+    }
     return NextResponse.json(
       { error: "Failed to create post" },
       { status: 500, headers: corsHeaders },
