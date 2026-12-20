@@ -474,6 +474,10 @@ describe("CourseBuilder invite completion", () => {
     expect(rows.get(invites)).toMatchObject([{ inviteState: "COMPLETED", userId: user.id }]);
     expect(h.slack).not.toHaveBeenCalled();
 
+    vi.stubEnv("EGGHEAD_BUILDER_INSTRUCTOR_INVITES", "false");
+    await expect(runLikeInngest({}, memo)).rejects.toMatchObject({ name: "RetryAfterError" });
+    expect(h.slack).not.toHaveBeenCalled();
+    vi.stubEnv("EGGHEAD_BUILDER_INSTRUCTOR_INVITES", "true");
     await runLikeInngest({}, memo);
     expect(memo.get("Complete CB instructor invite")).toBe(user.id);
     expect(h.author).toHaveBeenCalledWith(user.id);
@@ -515,10 +519,14 @@ describe("CourseBuilder invite completion", () => {
 
   it("pauses before any transaction and keeps onboarding Slack off when invites resume", async () => {
     vi.stubEnv("EGGHEAD_BUILDER_INSTRUCTOR_INVITES", "false");
-    expect((await runLikeInngest()).result).toEqual({ status: "paused" });
+    const memo = new Map<string, unknown>();
+    await expect(runLikeInngest({}, memo)).rejects.toMatchObject({ name: "RetryAfterError", retryAfter: "900" });
     expect(h.transaction).not.toHaveBeenCalled();
+    expect(memo.size).toBe(0);
     vi.stubEnv("EGGHEAD_BUILDER_INSTRUCTOR_INVITES", "true");
-    await runLikeInngest();
+    expect((await runLikeInngest({}, memo)).result).toEqual({ inviteId: INVITE_ID });
+    expect(rows.get(invites)).toMatchObject([{ inviteState: "COMPLETED", userId: user.id }]);
+    expect(writes).toHaveBeenCalledTimes(3);
     expect(h.slack).not.toHaveBeenCalled();
     expect(h.author).not.toHaveBeenCalled();
   });
@@ -555,8 +563,12 @@ describe("CourseBuilder invite completion", () => {
   });
 
   it("holds occupied profiles, memberships and revoked roles before any grant", async () => {
-    for (const table of [profiles, organizationMemberships, userRoles]) {
-      rows.set(table, [{ userId: "other", active: false }]);
+    for (const [table, conflict] of [
+      [profiles, { userId: user.id, type: "instructor" }],
+      [organizationMemberships, { id: inviteDerivedId(INVITE_ID, "organization-membership") }],
+      [userRoles, { userId: user.id, roleId: "role", active: false }],
+    ] as const) {
+      rows.set(table, [conflict]);
       await expect(runLikeInngest()).rejects.toThrow("requires review");
       rows.delete(table);
     }

@@ -14,7 +14,7 @@ import type { InstructorInviteCompleted } from '@/inngest/events/instructor-invi
 import { isSafeSignInEmail } from '@egghead/core/email-identity'
 import { normalizeSuppressionEmail } from '@egghead/core/erasure-suppression'
 import { and, eq, gt, isNull, or } from 'drizzle-orm'
-import { NonRetriableError } from 'inngest'
+import { NonRetriableError, RetryAfterError } from 'inngest'
 
 import { inviteDerivedId } from './invite-rails-identity'
 import { isInviteProfileImage, profileCreationProblem, userDisplayLimit } from './invite-rules'
@@ -24,6 +24,12 @@ import { isInviteProfileImage, profileCreationProblem, userDisplayLimit } from '
 export const cbJobsOnly = () => process.env.EGGHEAD_BUILDER_CB_JOBS === 'true'
 export const invitesPaused = () =>
 	cbJobsOnly() && process.env.EGGHEAD_BUILDER_INSTRUCTOR_INVITES !== 'true'
+
+// A pause can land between enqueue and execution, or between durable steps.
+// Leave the run retryable so accepted work never looks successfully processed.
+export function requireInviteWorkerEnabled() {
+	if (invitesPaused()) throw new RetryAfterError('Instructor invites paused', '15m')
+}
 
 export const EGGHEAD_ORGANIZATION_ID = '4a2f87c3-bd6e-4a50-ae1d-35b91c7f624d'
 

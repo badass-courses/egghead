@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
+type InsertedInvite = { id: string; createdAt: Date; expiresAt?: Date }
+
 type Job = {
 	config: { id: string; idempotency?: string }
 	handler: (input: unknown) => Promise<unknown>
@@ -13,8 +15,8 @@ const h = vi.hoisted(() => ({
 	suppressed: vi.fn(),
 	pg: vi.fn(),
 	mail: vi.fn(),
-	insert: vi.fn(),
-	stored: vi.fn(),
+	insert: vi.fn<(invite: InsertedInvite) => { onDuplicateKeyUpdate: () => void }>(),
+	stored: vi.fn<() => InsertedInvite | undefined>(),
 	commit: vi.fn(),
 	lookup: vi.fn(),
 }))
@@ -115,10 +117,7 @@ beforeEach(() => {
 	vi.stubEnv('EGGHEAD_BUILDER_INSTRUCTOR_INVITES', undefined)
 	vi.stubEnv('EGGHEAD_BUILDER_POST_SLACK', undefined)
 	h.insert.mockReturnValue({ onDuplicateKeyUpdate: h.commit })
-	h.stored.mockImplementation(() => ({
-		...h.insert.mock.calls[0]?.[0],
-		expiresAt: new Date(Date.now() + 60_000),
-	}))
+	h.stored.mockImplementation(() => h.insert.mock.calls[0]?.[0])
 	h.slack.mockResolvedValue({ ok: true })
 	h.suppressed.mockResolvedValue(false)
 })
@@ -148,10 +147,37 @@ it.each([undefined, 'false'])(
 it('serves only retained jobs and pauses both optional operations by default', async () => {
 	await serve('true')
 	await invoke('notify-slack', post)
-	await invoke('instructor invite created', invite)
-	await invoke('instructor-invite-completed', { inviteId: 'old' })
+	await expect(invoke('instructor invite created', invite)).rejects.toMatchObject({
+		name: 'RetryAfterError',
+		retryAfter: '900',
+	})
+	await expect(invoke('instructor-invite-completed', { inviteId: 'old' })).rejects.toMatchObject({
+		name: 'RetryAfterError',
+		retryAfter: '900',
+	})
 	for (const fn of [h.legacy, h.lookup, h.author, h.insert, h.suppressed, h.mail, h.slack])
 		expect(fn).not.toHaveBeenCalled()
+})
+
+it('retries an accepted invite after unpause and mails the stored seven-day link once', async () => {
+	await serve('true')
+	const run = () => invoke('instructor invite created', invite)
+	await expect(run()).rejects.toMatchObject({ name: 'RetryAfterError' })
+	expect(h.insert).not.toHaveBeenCalled()
+	expect(h.mail).not.toHaveBeenCalled()
+
+	vi.stubEnv('EGGHEAD_BUILDER_INSTRUCTOR_INVITES', 'true')
+	h.lookup.mockResolvedValue([{ id: 'one', email: invite.email, emailVerified: new Date() }])
+	await expect(run()).resolves.toEqual({ email: invite.email })
+	expect(h.insert).toHaveBeenCalledOnce()
+	expect(h.stored).toHaveBeenCalledOnce()
+	const stored = h.stored.mock.results[0]?.value
+	if (!stored) throw new Error('Expected a stored invite')
+	expect(stored.expiresAt).toEqual(new Date(stored.createdAt.getTime() + 7 * 86_400_000))
+	expect(h.mail).toHaveBeenCalledOnce()
+	expect(h.mail).toHaveBeenCalledWith(expect.objectContaining({
+		componentProps: { inviteUrl: expect.stringContaining('/invites/' + stored.id) },
+	}))
 })
 
 it('keys Slack by post and sends only to the CB author channel, independently of invites', async () => {
@@ -177,7 +203,7 @@ it('keys Slack by post and sends only to the CB author channel, independently of
 			attachments: [expect.objectContaining({ author_name: 'CB', author_icon: 'icon' })],
 		}),
 	)
-	await invoke('instructor invite created', invite)
+	await expect(invoke('instructor invite created', invite)).rejects.toThrow('paused')
 	expect(h.mail).not.toHaveBeenCalled()
 	expect(h.legacy).not.toHaveBeenCalled()
 })
@@ -222,7 +248,7 @@ it('reuses the bound link on insert retry and refuses a collision before mail', 
 		})
 	h.commit.mockRejectedValueOnce(new Error('write response lost'))
 	await expect(retry()).rejects.toThrow('write response lost')
-	h.stored.mockResolvedValueOnce({ id: 'another-link' })
+	h.stored.mockReturnValueOnce({ id: 'another-link', createdAt: new Date() })
 	await expect(retry()).rejects.toThrow('requires review')
 	expect(h.insert).toHaveBeenCalledTimes(2)
 	expect(h.insert.mock.calls[1]?.[0].id).toBe(h.insert.mock.calls[0]?.[0].id)

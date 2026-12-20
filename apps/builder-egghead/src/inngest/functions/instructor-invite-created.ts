@@ -5,7 +5,7 @@ import { invites } from '@/db/schema'
 import InstructorInviteEmail from '@/emails/instructor-invite-email'
 import { INSTRUCTOR_INVITE_CREATED_EVENT } from '@/inngest/events/instructor-invite-created'
 import { inngest } from '@/inngest/inngest.server'
-import { cbJobsOnly, invitesPaused, inviteUser } from '@/lib/invites/invite-identity'
+import { cbJobsOnly, requireInviteWorkerEnabled, inviteUser } from '@/lib/invites/invite-identity'
 import { eq, sql } from 'drizzle-orm'
 import { NonRetriableError } from 'inngest'
 import { customAlphabet } from 'nanoid'
@@ -22,7 +22,7 @@ export const instructorInviteCreated = inngest.createFunction(
 		event: INSTRUCTOR_INVITE_CREATED_EVENT,
 	},
 	async ({ event, step }) => {
-		if (invitesPaused()) return { status: 'paused' }
+		requireInviteWorkerEnabled()
 		if (await isSuppressedRecipient(event.data.email)) {
 			return { status: 'erased' }
 		}
@@ -37,14 +37,20 @@ export const instructorInviteCreated = inngest.createFunction(
 				})
 			: null
 		const newInviteId = await step.run('create invite', async () => {
+			const createdAt = new Date()
 			const inviteId = binding?.id ?? nanoid()
 			const insert = db.insert(invites).values({
 				id: inviteId,
-				...(binding ? { userId: binding.userId } : {}),
+				...(binding
+					? {
+							userId: binding.userId,
+							expiresAt: new Date(createdAt.getTime() + 7 * 24 * 60 * 60 * 1000),
+						}
+					: {}),
 				inviteState: 'INITIATED',
 				inviteEmail: event.data.email,
 				invitedById: event.data.invitedById,
-				createdAt: new Date(),
+				createdAt,
 			})
 			if (binding) {
 				await insert.onDuplicateKeyUpdate({ set: { id: sql`${invites.id}` } })

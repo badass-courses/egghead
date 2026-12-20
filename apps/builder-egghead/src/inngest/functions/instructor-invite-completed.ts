@@ -7,7 +7,7 @@ import {
 	cbJobsOnly,
 	completeInvite,
 	EGGHEAD_ORGANIZATION_ID,
-	invitesPaused,
+	requireInviteWorkerEnabled,
 	slackAuthor,
 } from '@/lib/invites/invite-identity'
 import {
@@ -30,7 +30,7 @@ export const instructorInviteCompleted = inngest.createFunction(
 		event: INSTRUCTOR_INVITE_COMPLETED_EVENT,
 	},
 	async ({ event, step, notificationProvider }) => {
-		if (invitesPaused()) return { status: 'paused' }
+		requireInviteWorkerEnabled()
 		if (cbJobsOnly()) {
 			const userId = await step.run('Complete CB instructor invite', () =>
 				completeInvite(event.data),
