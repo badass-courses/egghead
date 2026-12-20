@@ -1,17 +1,26 @@
-import { NextResponse } from 'next/server'
+import { MEMBER_PATH, SETUP_PATH } from '@egghead/core/membership-request'
+import { NextResponse, type NextRequest } from 'next/server'
 import { decideAccess } from '@/server/access-policy'
-import { auth } from '@/server/auth'
 
 /**
  * Closes the builder's pages and API routes to anyone without a contributor or
  * admin session. Only editors can submit page actions. The public route
  * handlers listed in `src/server/access-policy.ts` check their own callers.
  */
-export const proxy = auth((req) => {
+export async function proxy(req: NextRequest, context = {}) {
 	const { pathname } = req.nextUrl
-	const user = req.auth?.user as
-		| { id?: string; roles?: { name: string }[] }
-		| undefined
+	// The handlers verify the signed body. Apply the anonymous policy before
+	// loading editor auth and its Rails dependencies, even for server actions.
+	if (req.method === 'POST' && (pathname === MEMBER_PATH || pathname === SETUP_PATH)) {
+		return applyAccess(req)
+	}
+
+	const { auth } = await import('@/server/auth')
+	return auth((request) => applyAccess(request, request.auth?.user))(req, context)
+}
+
+function applyAccess(req: NextRequest, user?: { id?: string; roles?: { name: string }[] }) {
+	const { pathname } = req.nextUrl
 	// Only the session's active role assignments count (sec-044). The legacy
 	// users.role column isn't read: removing an assignment doesn't touch it, and
 	// the CASL ability ignores it too.
@@ -40,7 +49,7 @@ export const proxy = auth((req) => {
 	}
 
 	return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-})
+}
 
 export const config = {
 	matcher: ['/((?!_next/static|_next/image).*)'],
