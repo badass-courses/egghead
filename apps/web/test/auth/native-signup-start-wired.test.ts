@@ -160,7 +160,7 @@ it("the sales switch and the flag stop a start before any identity work", async 
   expect(fixture.sent).toEqual([]);
 });
 
-it("stores only the validated guest quote and keeps offer details out of the email", async () => {
+it("stores the validated quote and emails only the public discount selection", async () => {
   const row = {
     selection: "coupon:SAVE",
     interval: "annual",
@@ -185,9 +185,10 @@ it("stores only the validated guest quote and keeps offer details out of the ema
       quote: { selection: row.selection, key: offer.key, interval: "annual", total: 12000 },
     }),
   );
-  expect(fixture.sent[0]?.text).toContain("/signup/checkout?t=");
+  const message = fixture.sent[0]?.text ?? "";
+  expect(message).toMatch(/\/signup\/checkout\?t=[^&\s]+&plan=annual&coupon=SAVE\n/);
   for (const secret of [EMAIL, offer.key, row.coupon, "SAVE", "12000"])
-    expect(fixture.sent[0]?.text).not.toContain(secret);
+    expect(message.replace("&coupon=SAVE", "")).not.toContain(secret);
   data.set("quotedCents", "1");
   expect(await submit(data)).toContain("offer-changed");
   data.set("quotedCents", "12000");

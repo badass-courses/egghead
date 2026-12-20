@@ -15,7 +15,7 @@ import {
 } from "../apps/web/src/signup/native-signup-defer";
 import { signupEmail } from "../apps/web/src/signup/signup-emails";
 import { isAsciiEmail, storedEmailIs } from "../apps/web/src/signup/stored-email";
-import { existingUserId } from "../apps/web/src/signup/signin-link";
+import { existingUserId, signInLinkNext } from "../apps/web/src/signup/signin-link";
 import { expireLocalSignupSession } from "../apps/web/src/signup/native-signup-checkout-runtime";
 import { resolvePaidSignupRoute } from "../apps/web/src/signup/signup-route";
 import type { RailsRouteReason, SignupRoute } from "../apps/web/src/signup/signup-route";
@@ -138,6 +138,38 @@ void test("links carry a token only: never the email, its HMAC or a Rails id", a
     "/pricing?checkout=individual&plan=annual&resume=1",
   );
 });
+
+for (const [selection, query] of [
+  ["coupon:Save_20-X", "coupon=Save_20-X"],
+  ["ppp", "ppp=1"],
+] as const) {
+  void test(`signup keeps ${query} through sign-in and guest checkout`, async () => {
+    const input = {
+      emailNormalized: EMAIL,
+      plan: "annual",
+      origin: ORIGIN,
+      quote: { selection, key: "b".repeat(64), interval: "annual", total: 2000 },
+    } as const;
+    const existing = fakeDeps({ kind: "existing_cb_account" });
+    const fulfilled = fakeDeps(
+      { kind: "cb_new" },
+      { issueCheckoutLink: async () => ({ kind: "fulfilled" }) },
+    );
+    await mapInOrder([existing, fulfilled], async ({ deps }) => {
+      const result = await planSignupStartEmail(input, deps);
+      assert.equal(result.kind, "sign_in");
+      const link = new URL(result.url);
+      assert.equal(link.pathname, "/signin/link");
+      assert.equal(
+        signInLinkNext(link.searchParams.get("next")),
+        `/pricing?checkout=individual&plan=annual&resume=1&${query}`,
+      );
+    });
+    const guest = await planSignupStartEmail(input, fakeDeps({ kind: "cb_new" }).deps);
+    assert.equal(guest.kind, "continue_checkout");
+    assert.equal(guest.url, `${ORIGIN}/signup/checkout?t=${LINK}&plan=annual&${query}`);
+  });
+}
 
 void test("the Rails mail is the public classic pricing page: no email, id or query beyond the plan (Sol r2 a2)", async () => {
   await mapInOrder([null, "monthly", "quarterly", "annual"] as const, async (choice) => {

@@ -18,18 +18,18 @@ export function classicPricing(plan?: ProInterval | null) {
   return "https://egghead.io/pricing?checkout=classic" + (plan ? `&plan=${plan}` : "");
 }
 
+export function discountQuery(selection?: string) {
+  if (selection === "ppp") return "&ppp=1";
+  if (selection?.startsWith("coupon:")) return "&coupon=" + encodeURIComponent(selection.slice(7));
+  return "";
+}
+
 export function individualSignIn(
   plan?: ProInterval | null,
   intent: "start" | "resume" = "start",
   selection?: string,
 ) {
-  const offer =
-    selection === "ppp"
-      ? "&ppp=1"
-      : selection?.startsWith("coupon:")
-        ? "&coupon=" + encodeURIComponent(selection.slice(7))
-        : "";
-  return `/login?callbackUrl=${encodeURIComponent(individualPricing(plan, intent) + offer)}`;
+  return `/login?callbackUrl=${encodeURIComponent(individualPricing(plan, intent) + discountQuery(selection))}`;
 }
 
 // Only the initial visit may offer signup elsewhere. If a submitted form

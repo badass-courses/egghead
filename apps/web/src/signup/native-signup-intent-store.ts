@@ -21,8 +21,8 @@ const OPEN_STATES = ["started", "opening", "session_open"] as const;
 const HMAC = /^[0-9a-f]{64}$/;
 const LINK = /^([0-9a-f-]{36})\.([A-Za-z0-9_-]{43,44})$/;
 
-// A fresh 33-byte secret lets GET recognize a quote without putting offer
-// information in the URL or reading the store for legacy full-price links.
+// A fresh 33-byte secret lets GET recognize a quote without trusting URL
+// preferences or reading the store for legacy full-price links.
 export function hasSignupQuote(token: string) {
   return LINK.exec(token)?.[2]?.length === 44;
 }
@@ -191,14 +191,11 @@ async function issueOnce(database: Database, input: SignupLinkInput): Promise<Is
         : null;
     if (input.quote || attemptOrder?.startsWith('{"quote":')) {
       const { order } = readSignupOrder(attemptOrder);
-      attemptOrder = input.quote
-        ? JSON.stringify({ quote: signupQuote.parse(input.quote), linkHash: sha256(secret), order })
-        : order
-          ? JSON.stringify(order)
-          : null;
+      attemptOrder = encodeSignupOrder(
+        input.quote ? { quote: signupQuote.parse(input.quote), linkHash: sha256(secret) } : null,
+        order,
+      );
     }
-    if (attemptOrder && attemptOrder.length > 512)
-      throw new NativeSignupStoreError("invalid_input");
     if (intent)
       await tx
         .update(nativeSignupIntents)
@@ -296,6 +293,19 @@ export function readSignupOrder(value: string | null) {
   const pending = pendingOffer.safeParse(raw);
   if (pending.success) return pending.data;
   return { order: checkoutOrder.parse(raw), quote: null, linkHash: null };
+}
+
+function encodeSignupOrder(
+  pending: { quote: SignupQuote; linkHash: string } | null,
+  order: SignupCheckoutOrder | null,
+) {
+  const value = pending
+    ? JSON.stringify({ quote: pending.quote, linkHash: pending.linkHash, order })
+    : order
+      ? JSON.stringify(order)
+      : null;
+  if (value && value.length > 512) throw new NativeSignupStoreError("invalid_input");
+  return value;
 }
 
 /** Read only the public offer for this exact link. The POST still consumes
@@ -466,6 +476,21 @@ export async function claimSignupCheckoutLink(
   }
 }
 
+// A new email can arrive between a claim and either write. Read the current
+// link under the same lock as issuance, never from the earlier claim.
+async function lockSignupAttempt(tx: Transaction, claimed: ClaimedSignupCheckout) {
+  const intent = await lockSignupLinkIntent(tx, claimed.intentId);
+  if (
+    !intent ||
+    intent.identityHmac !== claimed.identityHmac ||
+    intent.attempt !== claimed.attempt ||
+    (intent.state !== "opening" && intent.state !== "session_open")
+  )
+    return null;
+  const { quote, linkHash, order } = readSignupOrder(intent.attemptOrder);
+  return { intent, pending: quote ? { quote, linkHash } : null, order };
+}
+
 /**
  * Replace the current attempt: move the intent to `opening` with attempt + 1
  * and no pinned order, only if it is still on the claimed attempt and still
@@ -488,14 +513,21 @@ export async function beginSignupCheckoutAttempt(
 ): Promise<ClaimedSignupCheckout | null> {
   const { claimed } = input;
   try {
-    const result = affected.parse(
-      await database
+    return await database.transaction(async (tx) => {
+      const current = await lockSignupAttempt(tx, claimed);
+      if (!current) return null;
+      const { intent, pending, order } = current;
+      if (input.condition && intent.state !== "opening") return null;
+      if (input.condition === "unpinned" && order) return null;
+      if (input.condition === "unsent" && intent.sessionExpiresAt) return null;
+      const attempt = claimed.attempt + 1;
+      await tx
         .update(nativeSignupIntents)
         .set({
           state: "opening",
-          attempt: claimed.attempt + 1,
+          attempt,
           attemptStartedAt: input.now,
-          attemptOrder: null,
+          attemptOrder: encodeSignupOrder(pending, null),
           sessionId: null,
           sessionExpiresAt: null,
           updatedAt: input.now,
@@ -505,20 +537,11 @@ export async function beginSignupCheckoutAttempt(
             eq(nativeSignupIntents.identityHmac, claimed.identityHmac),
             eq(nativeSignupIntents.intentId, claimed.intentId),
             eq(nativeSignupIntents.attempt, claimed.attempt),
-            input.condition
-              ? and(
-                  eq(nativeSignupIntents.state, "opening"),
-                  input.condition === "unpinned"
-                    ? isNull(nativeSignupIntents.attemptOrder)
-                    : isNull(nativeSignupIntents.sessionExpiresAt),
-                )
-              : inArray(nativeSignupIntents.state, ["opening", "session_open"]),
+            inArray(nativeSignupIntents.state, ["opening", "session_open"]),
           ),
-        ),
-    );
-    return result[0].affectedRows === 1
-      ? { ...claimed, attempt: claimed.attempt + 1, step: { kind: "open" } }
-      : null;
+        );
+      return { ...claimed, attempt, step: { kind: "open" } } as const;
+    });
   } catch {
     throw new NativeSignupStoreError("store_failed");
   }
@@ -539,24 +562,18 @@ export async function pinSignupCheckoutOrder(
 ) {
   const { claimed } = input;
   try {
-    const result = affected.parse(
-      await database
+    return await database.transaction(async (tx) => {
+      const current = await lockSignupAttempt(tx, claimed);
+      if (!current || current.intent.state !== "opening" || current.order) return false;
+      await tx
         .update(nativeSignupIntents)
         .set({
-          attemptOrder: JSON.stringify(checkoutOrder.parse(input.order)),
+          attemptOrder: encodeSignupOrder(current.pending, checkoutOrder.parse(input.order)),
           updatedAt: input.now,
         })
-        .where(
-          and(
-            eq(nativeSignupIntents.identityHmac, claimed.identityHmac),
-            eq(nativeSignupIntents.intentId, claimed.intentId),
-            eq(nativeSignupIntents.attempt, claimed.attempt),
-            eq(nativeSignupIntents.state, "opening"),
-            isNull(nativeSignupIntents.attemptOrder),
-          ),
-        ),
-    );
-    return result[0].affectedRows === 1;
+        .where(eq(nativeSignupIntents.identityHmac, claimed.identityHmac));
+      return true;
+    });
   } catch {
     throw new NativeSignupStoreError("store_failed");
   }

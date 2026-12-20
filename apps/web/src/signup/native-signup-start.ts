@@ -1,7 +1,11 @@
 import type { SignupQuote } from "./signup-discount";
 import { teamPricing, type TeamSelection } from "../subscriptions/team-pricing";
 import type { ProInterval } from "../subscriptions/public-offer";
-import { classicPricing, individualPricing } from "../subscriptions/individual-pricing";
+import {
+  classicPricing,
+  discountQuery,
+  individualPricing,
+} from "../subscriptions/individual-pricing";
 import type { IssueCheckoutLink } from "./native-signup-intent-store";
 import type { SignupLinkEmailKind } from "./signup-emails";
 import type { SignupRoute } from "./signup-route";
@@ -37,6 +41,7 @@ export function signupCheckoutUrl(
   linkToken: string,
   plan: ProInterval | null,
   team?: TeamSelection,
+  selection?: string,
 ) {
   const url = new URL("/signup/checkout", origin);
   url.searchParams.set("t", linkToken);
@@ -45,7 +50,7 @@ export function signupCheckoutUrl(
     url.searchParams.set("quantity", String(team.quantity));
     url.searchParams.set("plan", team.interval);
   } else if (plan) url.searchParams.set("plan", plan);
-  return url.href;
+  return team ? url.href : url.href + discountQuery(selection);
 }
 
 /** Where a sign-in click lands; after sign-in it returns to the pricing page. */
@@ -54,12 +59,15 @@ export function signInLinkUrl(
   secret: string,
   plan: ProInterval | null,
   team?: TeamSelection,
+  selection?: string,
 ) {
   const url = new URL("/signin/link", origin);
   url.searchParams.set("t", secret);
   url.searchParams.set(
     "next",
-    team ? teamPricing(team) + "&resume=1" : individualPricing(plan, "resume"),
+    team
+      ? teamPricing(team) + "&resume=1"
+      : individualPricing(plan, "resume") + discountQuery(selection),
   );
   return url.href;
 }
@@ -87,12 +95,16 @@ export async function planSignupStartEmail(
   const route = await deps.route(input.emailNormalized);
   if (route.kind === "rails") return rails;
   const now = deps.now();
-  if (route.kind === "existing_cb_account") {
+  const signIn = async (): Promise<SignupStartPlan> => {
     const userId = await deps.existingUserId(input.emailNormalized);
     if (!userId) return rails;
     const secret = await deps.issueSignInLink({ userId, now });
-    return { kind: "sign_in", url: signInLinkUrl(input.origin, secret, input.plan, input.team) };
-  }
+    return {
+      kind: "sign_in",
+      url: signInLinkUrl(input.origin, secret, input.plan, input.team, input.quote?.selection),
+    };
+  };
+  if (route.kind === "existing_cb_account") return signIn();
   if (!(await deps.intentStoreReady())) return rails;
   const issued = await deps.issueCheckoutLink({
     identityHmac: await deps.identityHmac(input.emailNormalized),
@@ -103,22 +115,16 @@ export async function planSignupStartEmail(
   if (issued.kind === "parked") return { kind: "payment_received" };
   // M7: paid and fulfilled since the route read. Its own account gets a
   // sign-in link; an address that account no longer has goes to Rails.
-  if (issued.kind === "fulfilled") {
-    const userId = await deps.existingUserId(input.emailNormalized);
-    if (!userId) return rails;
-    return {
-      kind: "sign_in",
-      url: signInLinkUrl(
-        input.origin,
-        await deps.issueSignInLink({ userId, now }),
-        input.plan,
-        input.team,
-      ),
-    };
-  }
+  if (issued.kind === "fulfilled") return signIn();
   return {
     kind: "continue_checkout",
-    url: signupCheckoutUrl(input.origin, issued.linkToken, input.plan, input.team),
+    url: signupCheckoutUrl(
+      input.origin,
+      issued.linkToken,
+      input.plan,
+      input.team,
+      input.quote?.selection,
+    ),
   };
 }
 

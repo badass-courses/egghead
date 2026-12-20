@@ -529,8 +529,9 @@ on both web and Builder. Keep the existing sales, writer, webhook, adapter and
 identity checks in place. Team prices stay separate.
 
 Web saves the selected offer, interval, total and a digest of the exact terms
-in the existing signup intent. The email link carries only the plan and a
-one-use token. The review page and payment button check the current catalog
+in the existing signup intent. The email link carries a one-use token, the plan
+and the public coupon or PPP selection. The stored quote determines the guest
+offer. The review page and payment button check the current catalog
 and Vercel country again. If the offer changed or expired, the buyer must
 review pricing and confirm their email again. Reconfirming a different offer
 closes the earlier unpaid session before opening another. If payment wins

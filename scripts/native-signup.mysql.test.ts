@@ -910,6 +910,54 @@ function click(stripe: ReturnType<typeof fakeStripe>, at: Date) {
     );
 }
 
+void test("replacing an attempt preserves a newer unclicked discount link through checkout", async () => {
+  const identityHmac = hmac(142);
+  const first = await claim(issued(await issue(identityHmac)));
+  assert.ok(first);
+  assert.equal(await pin(first), true);
+  const quote = {
+    selection: "coupon:NEW",
+    key: "b".repeat(64),
+    interval: "monthly",
+    total: 2000,
+  } as const;
+  const link = issued(
+    await store.issueSignupCheckoutLink(writer, {
+      identityHmac,
+      emailNormalized: first.emailNormalized,
+      now: NOW,
+      quote,
+    }),
+  );
+  const replacement = await store.beginSignupCheckoutAttempt(writer, { claimed: first, now: NOW });
+  assert.ok(replacement);
+  const pending = { quote, linkHash: store.parseSignupLinkToken(link)?.secretHash };
+  assert.deepEqual(store.readSignupOrder((await orderOf(identityHmac)) ?? null), {
+    ...pending,
+    order: null,
+  });
+  const order = { ...MONTHLY, discountKey: quote.key };
+  const pinReplacement = () =>
+    store.pinSignupCheckoutOrder(writer, { claimed: replacement, order, now: NOW });
+  assert.equal(await pinReplacement(), true);
+  assert.equal(await pinReplacement(), false);
+  assert.deepEqual(store.readSignupOrder((await orderOf(identityHmac)) ?? null), {
+    ...pending,
+    order,
+  });
+  assert.deepEqual(await store.reviewSignupQuote(writer, link, NOW), quote);
+  const stripe = fakeStripe();
+  const sessionId = await stripe.create(replacement, order);
+  assert.equal(await record(replacement, sessionId), true);
+  assert.deepEqual(await click(stripe, NOW)(link), {
+    kind: "redirect",
+    url: stripe.sessions[0]?.url,
+  });
+  assert.equal(stripe.sessions.length, 1);
+  assert.equal(await claim(link), null);
+  assert.equal(await store.reviewSignupQuote(writer, link, NOW), null);
+});
+
 for (const inFlight of [true, false]) {
   void test(`an invisible discounted create ${inFlight ? "blocks a new coupon before" : "allows a new coupon after"} Stripe expiry`, async () => {
     const identityHmac = hmac(inFlight ? 140 : 141);
