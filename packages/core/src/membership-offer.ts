@@ -284,6 +284,11 @@ export function membershipDestination(origin: string | undefined) {
     origin,
     profile: origin + "/profile",
     portalLabel: origin === MEMBERSHIP_APEX ? "egghead-individual-apex-v1" : PORTAL_LABEL,
+    /** The separate cancel-only profile: cancels immediately, nothing else. */
+    cancelPortalLabel:
+      origin === MEMBERSHIP_APEX
+        ? "egghead-individual-apex-cancel-v1"
+        : "egghead-individual-cancel-v1",
   } as const;
 }
 

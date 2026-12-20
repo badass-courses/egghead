@@ -505,6 +505,21 @@ describe("Payments from the production membership writer", () => {
     expect(JSON.stringify(log.mock.calls)).not.toContain("synthetic-identity-error");
     expect(send).not.toHaveBeenCalled();
   });
+  // Web may deploy before the builder: an older builder answers a cancel flow it
+  // doesn't know with 400. That must surface as unavailable, never as a portal.
+  it("treats a builder 400 for the cancel flow as unavailable", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    send.mockResolvedValueOnce(new Response(null, { status: 400 }));
+    await expect(builderPortal({ ...portal, flow: "cancel" })).rejects.toThrow(
+      "Membership payments are unavailable",
+    );
+    send.mockResolvedValueOnce(new Response(null, { status: 400 }));
+    await expect(
+      builderPortal({ ...portal, action: "adopted-portal", flow: "cancel" }),
+    ).rejects.toThrow("Membership payments are unavailable");
+    expect(send).toHaveBeenCalledTimes(2);
+    warn.mockRestore();
+  });
   it("refuses a plaintext or swapped reply without another request", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     let saved: unknown;

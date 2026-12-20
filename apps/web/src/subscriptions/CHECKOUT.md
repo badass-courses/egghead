@@ -62,6 +62,27 @@ The portal cancel flow and the adopted team owner's portal add request fields
 schema answers an unknown field with 400, which web shows as the billing
 unavailable notice. Pausing sales never closes either portal.
 
+The cancel flow is only for a `past_due` plan, which Stripe's own portal won't
+cancel. It opens on a separate cancel-only portal profile pinned by
+`SUBSCRIPTION_STRIPE_CANCEL_PORTAL_CONFIGURATION` on both production projects.
+That profile cancels **immediately** with no proration, asks no reason and
+offers nothing else (no card, plan, quantity, customer or invoice changes).
+An immediate cancel turns off automatic collection of the failed renewal
+([Stripe: subscription statuses](https://docs.stripe.com/billing/subscriptions/overview),
+`canceled`). A cancel at period end would leave it open and retrying. Both
+builder and web read the profile back on every session and refuse it unless it
+is live, active, not the account default, labelled `egghead-individual-cancel-v1`
+(`-apex-cancel-v1` on the apex), returns to the same URL as the Manage profile
+and cancels immediately. Every session names its pinned profile; none falls back
+to the account default, which allows plan and quantity changes. Until the cancel
+profile is set and reads back, only the cancel flow refuses (billing
+unavailable); Manage keeps its own profile. Outside the production writer the
+cancel flow is refused.
+
+After an immediate cancel the failed renewal invoice stays `open` and owed but
+is never collected automatically, even after a card update (test-clock proof,
+PR 222 r2). Nothing voids it automatically. Support voids it by hand on request.
+
 For rollback pause sales, restore the pilot origin and portal ID in both
 projects and re-enable the login-only flag on web. Builder defaults to
 `https://egghead-web.vercel.app` when its origin is unset. Pilot pricing
@@ -187,7 +208,8 @@ a second payment route. Keep server headers and replies out of logs.
    unchanged. The individual profile allows payment-method changes and
    cancellation at period end without proration. It disables plan switching,
    buyer changes and invoice history. The member's latest invoice is on
-   `/profile`.
+   `/profile`. The separate cancel-only profile is created by the billing
+   operator, not by this route (see the cancel flow above).
 2. Remove the setup flag and key. Deploy again and verify a fresh POST to
    `/api/egghead/membership-setup` returns 404 at the handler. Set
    `SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION` to the verified non-default

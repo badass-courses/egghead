@@ -19,8 +19,19 @@ const userRows = z.tuple([
   z.unknown(),
 ]);
 
+function parsedFields(raw: unknown): unknown {
+  if (typeof raw !== "string") return raw;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Unreadable fields count as banned: fail closed. */
 function bannedFields(raw: unknown) {
-  const fields = typeof raw === "string" ? (JSON.parse(raw) as unknown) : raw;
+  const fields = parsedFields(raw);
+  if (fields === undefined) return true;
   return (
     typeof fields === "object" &&
     fields !== null &&

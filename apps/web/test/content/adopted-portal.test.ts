@@ -130,6 +130,8 @@ describe("adopted team owner portal", () => {
       "a banned flag stored as text",
       [{ role: "user", fields: JSON.stringify({ isBanned: "true" }) }],
     ],
+    // Unreadable fields fail closed instead of throwing out of the portal.
+    ["unparseable fields text", [{ role: "user", fields: "{not json" }]],
     ["no user row", []],
     [
       "two user rows",

@@ -1,4 +1,5 @@
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
+import { FixedMessageError } from "../../src/subscriptions/alerts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   getMembershipBillingPortalUrl,
@@ -142,6 +143,9 @@ describe("membership cancel flow", () => {
   it.each([
     ["a scheduled cancel", { cancel_at_period_end: true }],
     ["a canceled plan", { status: "canceled" }],
+    // The cancel flow cancels immediately; these cancel in the regular portal.
+    ["an active plan", { status: "active" }],
+    ["a trialing plan", { status: "trialing" }],
   ])("offers no cancel flow for %s", async (_, plan) => {
     production();
     member(plan);
@@ -149,21 +153,33 @@ describe("membership cancel flow", () => {
     expect(api.portal).not.toHaveBeenCalled();
   });
 
-  it("opens the cancel deep link directly outside the production writer", async () => {
-    const { adapter, fallback } = member();
-    api.direct.mockResolvedValue("https://billing.stripe.com/p/session/test-cancel");
-    await expect(getMembershipBillingPortalUrl("buyer", "cancel")).resolves.toBe(
-      "https://billing.stripe.com/p/session/test-cancel",
-    );
-    expect(api.direct).toHaveBeenCalledWith(
-      adapter.stripe,
-      { customerId: "cus_fixture", subscriptionId: "sub_fixture", flow: "cancel" },
-      undefined,
-      "https://egghead-web.vercel.app/profile",
-    );
+  // Only the production writer runs the adopted and teammate checks and pins the
+  // cancel profile, so nothing else may open the cancel flow.
+  it.each([
+    ["a member", { ownerId: "buyer" }],
+    ["an adopted team", adoptedFields],
+  ])("refuses the cancel flow for %s outside the production writer", async (_, fields) => {
+    const { fallback } = member({}, fields);
+    await expect(getMembershipBillingPortalUrl("buyer", "cancel")).resolves.toBeNull();
+    expect(api.direct).not.toHaveBeenCalled();
+    expect(api.portal).not.toHaveBeenCalled();
+    expect(api.adopted).not.toHaveBeenCalled();
     expect(fallback).not.toHaveBeenCalled();
     await getMembershipBillingPortalUrl("buyer");
     expect(fallback).toHaveBeenCalledOnce();
+  });
+
+  // Web may deploy before the builder, whose older schema answers a cancel flow
+  // with 400. The profile then shows the billing-unavailable notice.
+  it("turns a builder refusal of the cancel flow into no URL", async () => {
+    production();
+    member();
+    api.portal.mockRejectedValue(new FixedMessageError("Membership payments are unavailable"));
+    await expect(getMembershipBillingPortalUrl("buyer", "cancel")).resolves.toBeNull();
+    production();
+    member({}, adoptedFields);
+    api.adopted.mockRejectedValue(new FixedMessageError("Membership payments are unavailable"));
+    await expect(getMembershipBillingPortalUrl("buyer", "cancel")).resolves.toBeNull();
   });
 });
 

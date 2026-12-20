@@ -71,6 +71,22 @@ export const profile = {
 		subscription_cancel: { enabled: true, mode: 'at_period_end', proration_behavior: 'none' },
 	},
 }
+/** The past_due cancel profile: cancels immediately, asks nothing, offers nothing else. */
+export const cancelProfile = {
+	...profile,
+	id: 'bpc_cancel',
+	metadata: { egghead_portal: 'egghead-individual-cancel-v1' },
+	features: {
+		...profile.features,
+		payment_method_update: { enabled: false },
+		subscription_cancel: {
+			enabled: true,
+			mode: 'immediately',
+			proration_behavior: 'none',
+			cancellation_reason: { enabled: false, options: ['too_expensive'] },
+		},
+	},
+}
 export const project = {
 	VERCEL_ENV: 'production',
 	VERCEL_PROJECT_ID: 'prj_OtARiXifs2peRMefbLqjN0PxguRg',
@@ -86,6 +102,7 @@ export const live: Environment = {
 	EGGHEAD_PRO_QUARTERLY_PRICE: 'price_quarterly',
 	EGGHEAD_PRO_ANNUAL_PRICE: 'price_annual',
 	SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION: profile.id,
+	SUBSCRIPTION_STRIPE_CANCEL_PORTAL_CONFIGURATION: cancelProfile.id,
 }
 export const setup = {
 	...project,
@@ -175,7 +192,9 @@ export function fixture(interval: ProInterval = 'annual') {
 	const open = vi.fn().mockResolvedValue(session)
 	const lookup = vi.fn().mockResolvedValue(session)
 	const close = vi.fn().mockResolvedValue({ ...session, status: 'expired' })
-	const getProfile = vi.fn().mockResolvedValue(profile)
+	const getProfile = vi.fn(async (id: string): Promise<object> =>
+		id === cancelProfile.id ? cancelProfile : profile
+	)
 	const createProfile = vi.fn().mockResolvedValue(profile)
 	const existing = { id: 'bpc_default', is_default: true, active: true, livemode: true }
 	const listProfiles = vi.fn().mockResolvedValue({ has_more: false, data: [existing] })

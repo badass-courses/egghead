@@ -12,6 +12,7 @@ import {
   isMembershipCustomer,
   membershipPortal,
   membershipPortalConfiguration,
+  openPortalSession,
 } from "../../src/subscriptions/pilot";
 import { cbBornCustomerMetadata } from "@egghead/core/owner-timeline";
 import { EGGHEAD_STRIPE_CATALOGUE } from "@egghead/core/egghead-catalogue";
@@ -55,10 +56,27 @@ const config = {
     subscription_cancel: { enabled: true, mode: "at_period_end", proration_behavior: "none" },
   },
 };
+/** The past_due cancel profile: cancels immediately, asks nothing, offers nothing else. */
+const cancelConfig = {
+  ...config,
+  id: "bpc_cancel",
+  metadata: { egghead_portal: "egghead-individual-cancel-v1" },
+  features: {
+    ...config.features,
+    payment_method_update: { enabled: false },
+    subscription_cancel: {
+      enabled: true,
+      mode: "immediately",
+      proration_behavior: "none",
+      cancellation_reason: { enabled: false, options: ["too_expensive"] },
+    },
+  },
+};
 const returnUrl = "https://egghead-web.vercel.app/profile";
 function fixture(origin = "https://egghead-web.vercel.app") {
   vi.stubEnv("NEXT_PUBLIC_APP_URL", origin);
   vi.stubEnv("SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION", config.id);
+  vi.stubEnv("SUBSCRIPTION_STRIPE_CANCEL_PORTAL_CONFIGURATION", cancelConfig.id);
   const { stripe } = new StripePaymentAdapter({
     stripeToken: "sk_test_synthetic",
     stripeWebhookSecret: "synthetic",
@@ -67,7 +85,9 @@ function fixture(origin = "https://egghead-web.vercel.app") {
   const search = vi.fn().mockResolvedValue({ data: [], has_more: false });
   const subscriptions = vi.fn().mockResolvedValue({ data: [plan], has_more: false });
   const read = vi.fn().mockResolvedValue(customer);
-  const settings = vi.fn().mockResolvedValue(config);
+  const settings = vi.fn(
+    async (id: string): Promise<object> => (id === cancelConfig.id ? cancelConfig : config),
+  );
   const open = vi.fn().mockResolvedValue({
     url: "https://billing.stripe.com/p/session/synthetic",
     customer: customer.id,
@@ -276,15 +296,22 @@ const portalSession = {
   livemode: true,
   configuration: config.id,
 };
-it("opens the cancel deep link for a past_due plan and reads the flow back", async () => {
-  const { stripe, open } = fixture();
-  open.mockResolvedValueOnce({ ...portalSession, flow: cancelFlow(plan.id) });
+const cancelSession = {
+  ...portalSession,
+  configuration: cancelConfig.id,
+  flow: cancelFlow(plan.id),
+};
+it("opens the cancel deep link for a past_due plan on the cancel profile and reads the flow back", async () => {
+  const { stripe, open, settings } = fixture();
+  open.mockResolvedValueOnce(cancelSession);
   expect(await membershipPortal(stripe, customer.id, plan.id, "account", "cancel")).toBe(
     portalSession.url,
   );
+  expect(settings).toHaveBeenCalledWith(cancelConfig.id);
+  expect(settings).not.toHaveBeenCalledWith(config.id);
   expect(open).toHaveBeenCalledWith({
     customer: customer.id,
-    configuration: config.id,
+    configuration: cancelConfig.id,
     return_url: returnUrl,
     flow_data: {
       type: "subscription_cancel",
@@ -294,14 +321,116 @@ it("opens the cancel deep link for a past_due plan and reads the flow back", asy
   });
 });
 it.each([
-  ["no cancel flow", "cancel" as const, null],
-  ["a cancel flow for another plan", "cancel" as const, cancelFlow("sub_other")],
+  ["no cancel flow", "cancel" as const, { ...cancelSession, flow: null }],
+  [
+    "a cancel flow for another plan",
+    "cancel" as const,
+    { ...cancelSession, flow: cancelFlow("sub_other") },
+  ],
+  [
+    "a cancel on the Manage profile",
+    "cancel" as const,
+    { ...cancelSession, configuration: config.id },
+  ],
   // A plain session that comes back as a flow is not the session asked for.
-  ["a plain request answered with a flow", undefined, cancelFlow(plan.id)],
+  [
+    "a plain request answered with a flow",
+    undefined,
+    { ...portalSession, flow: cancelFlow(plan.id) },
+  ],
+  ["an unpinned session", undefined, { ...portalSession, configuration: "bpc_account_default" }],
+  ["a test-mode session", undefined, { ...portalSession, livemode: false }],
 ])("refuses a portal session read back with %s", async (_, flow, readback) => {
   const { stripe, open } = fixture();
-  open.mockResolvedValueOnce({ ...portalSession, flow: readback });
+  open.mockResolvedValueOnce(readback);
   expect(await membershipPortal(stripe, customer.id, plan.id, "account", flow)).toBeNull();
+});
+
+// The past_due cancel must end collection of the failed renewal, which only an
+// immediate cancel does (Stripe, subscription statuses: canceled). A cancel
+// profile that cancels at period end, or offers anything else, never opens.
+it.each([
+  [
+    "cancel at period end",
+    {
+      subscription_cancel: { ...cancelConfig.features.subscription_cancel, mode: "at_period_end" },
+    },
+  ],
+  [
+    "a proration",
+    {
+      subscription_cancel: {
+        ...cancelConfig.features.subscription_cancel,
+        proration_behavior: "create_prorations",
+      },
+    },
+  ],
+  [
+    "cancel reasons asked",
+    {
+      subscription_cancel: {
+        ...cancelConfig.features.subscription_cancel,
+        cancellation_reason: { enabled: true },
+      },
+    },
+  ],
+  ["plan and quantity changes", { subscription_update: { enabled: true } }],
+  ["card updates", { payment_method_update: { enabled: true } }],
+  ["invoice history", { invoice_history: { enabled: true } }],
+  ["customer updates", { customer_update: { enabled: true } }],
+])("refuses a cancel profile with %s", async (_, features) => {
+  const { stripe, settings, open } = fixture();
+  settings.mockResolvedValueOnce({
+    ...cancelConfig,
+    features: { ...cancelConfig.features, ...features },
+  });
+  await expect(membershipPortalConfiguration(stripe, "cancel")).rejects.toThrow("Unsafe");
+  expect(open).not.toHaveBeenCalled();
+});
+it.each([
+  ["the Manage label", { metadata: config.metadata }],
+  ["the account default", { is_default: true }],
+  ["another id", { id: "bpc_other" }],
+])("refuses a cancel profile with %s", async (_, patch) => {
+  const { stripe, settings } = fixture();
+  settings.mockResolvedValueOnce({ ...cancelConfig, ...patch });
+  await expect(membershipPortalConfiguration(stripe, "cancel")).rejects.toThrow("Unsafe");
+});
+
+// The deploy and the env var aren't set together: until the cancel profile is
+// pinned and reads back, only the cancel flow refuses. Manage keeps working.
+it.each([
+  ["unset", undefined, cancelConfig],
+  ["the Manage profile", config.id, config],
+  ["unsafe", cancelConfig.id, { ...cancelConfig, features: config.features }],
+])("refuses only the cancel flow while the cancel profile is %s", async (_, id, row) => {
+  const { stripe, open, settings } = fixture();
+  vi.stubEnv("SUBSCRIPTION_STRIPE_CANCEL_PORTAL_CONFIGURATION", id);
+  settings.mockImplementation(async (asked: string) =>
+    asked === config.id && id !== config.id ? config : row,
+  );
+  await expect(
+    membershipPortal(stripe, customer.id, plan.id, "account", "cancel"),
+  ).rejects.toThrow();
+  expect(open).not.toHaveBeenCalled();
+  settings.mockImplementation(async () => config);
+  expect(await membershipPortal(stripe, customer.id, plan.id, "account")).toBe(portalSession.url);
+  expect(open).toHaveBeenCalledWith({
+    customer: customer.id,
+    configuration: config.id,
+    return_url: returnUrl,
+  });
+});
+it("never asks Stripe for a session without a pinned configuration", async () => {
+  const { stripe, open } = fixture();
+  const input = { customerId: customer.id, subscriptionId: plan.id, flow: "cancel" as const };
+  const refused = await Promise.all(
+    ["", "default", "bpc_"].map((configuration) =>
+      openPortalSession(stripe, input, configuration, returnUrl),
+    ),
+  );
+  expect(refused).toEqual([null, null, null]);
+  expect(open).not.toHaveBeenCalled();
 });
 it("asks the production builder for the cancel flow and nothing else", async () => {
   const { stripe, open } = fixture();

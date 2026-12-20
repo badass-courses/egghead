@@ -3,7 +3,7 @@ import { isErasureSentinelUser } from '@egghead/core/erasure-sentinel'
 import type { MembershipDestination } from '@egghead/core/membership-offer'
 import type { MembershipRequest } from '@egghead/core/membership-request'
 import { finalOwner, ownerAt, readOwnerMarker } from '@egghead/core/owner-timeline'
-import { openPortalSession } from './portal'
+import { openPortalSession, type PinnedProfile } from './portal'
 import type { Client } from './requests'
 
 function refuse(): never {
@@ -22,7 +22,7 @@ export async function adoptedPortal(
 	stripe: Client,
 	input: Extract<MembershipRequest, { action: 'adopted-portal' }>,
 	requestId: string,
-	configuration: string,
+	pinned: PinnedProfile,
 	destination: MembershipDestination,
 	now = Math.floor(Date.now() / 1000)
 ) {
@@ -40,7 +40,9 @@ export async function adoptedPortal(
 		marker.source !== 'explicit' ||
 		marker.mirrorMismatch ||
 		ownerAt(marker.timeline, now) !== 'cb' ||
-		finalOwner(marker.timeline) !== 'cb'
+		finalOwner(marker.timeline) !== 'cb' ||
+		// No flip back may be scheduled, however many entries follow.
+		marker.timeline.some((entry) => entry.since > now && entry.owner !== 'cb')
 	)
 		refuse()
 	const tagged = customer.metadata['userId']
@@ -60,11 +62,13 @@ export async function adoptedPortal(
 	const named = subscription.metadata['userId']
 	if (named !== undefined && named !== input.userId) refuse()
 	// Nothing to cancel once a cancel is scheduled; the regular portal can undo it.
-	if (input.flow === 'cancel' && subscription.cancel_at_period_end) refuse()
+	// The cancel flow is only for a plan Stripe's portal won't cancel: past_due.
+	if (input.flow === 'cancel' && (subscription.status !== 'past_due' || subscription.cancel_at_period_end))
+		refuse()
 	return openPortalSession(
 		stripe,
 		input,
-		configuration,
+		pinned,
 		destination,
 		'egghead-adopted-portal-' + requestId
 	)

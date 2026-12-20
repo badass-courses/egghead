@@ -8,7 +8,7 @@ import { adoptedOwnerPortal } from "./adopted-portal";
 import { merchantCustomer, merchantSubscription } from "../db/schema";
 import { isReadOnlyBeta } from "../runtime";
 import { getBillingSubscriptionForUser } from "./status";
-import { membershipPortal, openPortalSession, type PortalFlow } from "./pilot";
+import { membershipPortal, type PortalFlow } from "./pilot";
 import { handoverState } from "./team-contracts";
 import { productionWriterRequested } from "./production";
 import { verifiedVolumePrice } from "./volume-price";
@@ -212,10 +212,11 @@ export async function getMembershipBillingPortalUrl(userId: string, flow?: Porta
     const customer = membership.stripeSubscription.customer;
     const customerId = typeof customer === "string" ? customer : customer.id;
     const subscriptionId = membership.stripeSubscription.id;
-    // Nothing to cancel once a cancel is scheduled; the regular portal can undo it.
+    // The cancel flow cancels immediately, so it is only for a plan Stripe's
+    // own portal won't cancel: past_due, with no cancel already scheduled.
     if (
       flow === "cancel" &&
-      (membership.stripeSubscription.status === "canceled" ||
+      (membership.stripeSubscription.status !== "past_due" ||
         membership.stripeSubscription.cancel_at_period_end)
     )
       return null;
@@ -242,13 +243,9 @@ export async function getMembershipBillingPortalUrl(userId: string, flow?: Porta
             userId,
           );
     }
-    if (flow === "cancel")
-      return await openPortalSession(
-        membership.paymentsAdapter.stripe,
-        { customerId, subscriptionId, flow },
-        undefined,
-        `${getSiteUrl()}/profile`,
-      );
+    // Only the production writer opens the cancel flow: it alone runs the
+    // adopted and teammate checks and pins the cancel profile.
+    if (flow === "cancel") return null;
     return await membership.paymentsAdapter.getBillingPortalUrl(
       customerId,
       `${getSiteUrl()}/profile`,

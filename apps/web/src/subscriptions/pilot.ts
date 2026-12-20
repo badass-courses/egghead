@@ -83,36 +83,53 @@ export async function hasOverlappingBilling(
 }
 
 const disabled = z.object({ enabled: z.literal(false) });
-const portalSettings = z.object({
-  id: z.string(),
-  active: z.literal(true),
-  livemode: z.literal(true),
-  is_default: z.literal(false),
-  default_return_url: z.string(),
-  metadata: z.object({ egghead_portal: z.string() }),
-  features: z.object({
-    subscription_cancel: z.object({
-      enabled: z.literal(true),
-      mode: z.literal("at_period_end"),
-      proration_behavior: z.literal("none"),
+const enabled = z.object({ enabled: z.literal(true) });
+const portalSettings = (flow: PortalFlow) =>
+  z.object({
+    id: z.string(),
+    active: z.literal(true),
+    livemode: z.literal(true),
+    is_default: z.literal(false),
+    default_return_url: z.string(),
+    metadata: z.object({ egghead_portal: z.string() }),
+    features: z.object({
+      // Manage cancels at period end. The past_due cancel profile cancels
+      // immediately, which turns off collection of the failed renewal (Stripe,
+      // subscription statuses: canceled), and offers nothing else.
+      subscription_cancel: z.object({
+        enabled: z.literal(true),
+        mode: z.literal(flow === "cancel" ? "immediately" : "at_period_end"),
+        proration_behavior: z.literal("none"),
+        // Stripe needs reason options on every profile; the cancel one must not ask.
+        cancellation_reason: flow === "cancel" ? disabled : z.unknown().optional(),
+      }),
+      payment_method_update: flow === "cancel" ? disabled : enabled,
+      subscription_update: disabled,
+      customer_update: disabled,
+      invoice_history: disabled,
     }),
-    payment_method_update: z.object({ enabled: z.literal(true) }),
-    subscription_update: disabled,
-    customer_update: disabled,
-    invoice_history: disabled,
-  }),
-});
+  });
 
-export async function membershipPortalConfiguration(stripe: StripeClient) {
-  const id = process.env["SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION"];
+/** The pinned profile for one flow, read back. Never Stripe's account default,
+ * which allows plan and quantity changes. */
+export async function membershipPortalConfiguration(stripe: StripeClient, flow?: PortalFlow) {
+  const id =
+    process.env[
+      flow === "cancel"
+        ? "SUBSCRIPTION_STRIPE_CANCEL_PORTAL_CONFIGURATION"
+        : "SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION"
+    ];
   const destination = membershipDestination(process.env["NEXT_PUBLIC_APP_URL"]);
   if (!id || !destination) throw new FixedMessageError("Membership portal is not configured");
-  const config = portalSettings.safeParse(await stripe.billingPortal.configurations.retrieve(id));
+  const config = portalSettings(flow).safeParse(
+    await stripe.billingPortal.configurations.retrieve(id),
+  );
   if (
     !config.success ||
     config.data.id !== id ||
     config.data.default_return_url !== destination.profile ||
-    config.data.metadata.egghead_portal !== destination.portalLabel
+    config.data.metadata.egghead_portal !==
+      (flow === "cancel" ? destination.cancelPortalLabel : destination.portalLabel)
   )
     throw new FixedMessageError("Unsafe membership portal configuration");
   return { configuration: id, returnUrl: destination.profile };
@@ -158,7 +175,7 @@ export async function membershipPortal(
     )
   )
     return null;
-  const { configuration, returnUrl } = await membershipPortalConfiguration(stripe);
+  const { configuration, returnUrl } = await membershipPortalConfiguration(stripe, flow);
   if (productionWriterRequested())
     return builderPortal({
       action: "portal",
@@ -172,8 +189,8 @@ export async function membershipPortal(
 
 /** Stripe's portal hides cancel on a past_due subscription while it can still take a
  * payment, whatever the configuration says. The `cancel` flow is the
- * subscription_cancel deep link, which always offers cancel (at period end, as
- * the configuration sets). */
+ * subscription_cancel deep link, which always offers cancel. It opens only on
+ * the cancel profile, which cancels immediately. */
 export type PortalFlow = "cancel" | undefined;
 
 export function portalFlowData(subscriptionId: string, flow: PortalFlow, returnUrl: string) {
@@ -191,21 +208,22 @@ export function portalFlowData(subscriptionId: string, flow: PortalFlow, returnU
 export async function openPortalSession(
   stripe: StripeClient,
   input: { customerId: string; subscriptionId: string; flow?: PortalFlow },
-  configuration: string | undefined,
+  configuration: string,
   returnUrl: string,
 ) {
+  // Without a configuration Stripe uses the account default; never open that.
+  if (!/^bpc_[a-zA-Z0-9]+$/.test(configuration)) return null;
   const session = await stripe.billingPortal.sessions.create({
     customer: input.customerId,
-    ...(configuration ? { configuration } : {}),
+    configuration,
     return_url: returnUrl,
     ...portalFlowData(input.subscriptionId, input.flow, returnUrl),
   });
   const configured =
     typeof session.configuration === "string" ? session.configuration : session.configuration?.id;
-  // The pinned pilot profile is live; the unconfigured fallback is the test path.
-  return (configuration === undefined || session.livemode) &&
+  return session.livemode &&
     session.customer === input.customerId &&
-    (configuration === undefined || configured === configuration) &&
+    configured === configuration &&
     new URL(session.url).origin === "https://billing.stripe.com" &&
     (input.flow === "cancel"
       ? session.flow?.type === "subscription_cancel" &&

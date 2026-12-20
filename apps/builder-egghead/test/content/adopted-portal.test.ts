@@ -1,6 +1,20 @@
 import { expect, it, vi } from 'vitest'
 import { serializeTimeline, type OwnerTimeline } from '@egghead/core/owner-timeline'
-import { customer, customerId, fixture, id, live, portal, profile, userId } from './membership-fixtures'
+import { ERASURE_SENTINEL_EMAIL } from '@egghead/core/erasure-sentinel'
+import { membershipDestination } from '@egghead/core/membership-offer'
+import type { Client } from '../../src/server/membership/requests'
+import { checkProfile, openPortalSession } from '../../src/server/membership/portal'
+import {
+	cancelProfile,
+	customer,
+	customerId,
+	fixture,
+	id,
+	live,
+	portal,
+	profile,
+	userId,
+} from './membership-fixtures'
 
 // The owner of a Rails team CourseBuilder adopted (team seats S5). The builder
 // checks only Stripe facts; web proves the adoption record and owner binding.
@@ -40,6 +54,12 @@ const cancelFlow = (subscription: string) => ({
 	type: 'subscription_cancel',
 	subscription_cancel: { subscription },
 })
+/** What Stripe returns for a cancel deep link on the cancel profile. */
+const cancelSession = (subscription: string) => ({
+	...session,
+	configuration: cancelProfile.id,
+	flow: cancelFlow(subscription),
+})
 const returnUrl = 'https://egghead-web.vercel.app/profile'
 
 async function adoptedFixture() {
@@ -77,12 +97,14 @@ it('opens the adopted owner a portal session with no metadata writes, even with 
 it('opens the cancel deep link for a past_due adopted plan and reads the flow back', async () => {
 	const f = await adoptedFixture()
 	f.readPlan.mockResolvedValue({ ...teamPlan, status: 'past_due' })
-	f.openPortal.mockResolvedValue({ ...session, flow: cancelFlow('sub_adopted') })
+	f.openPortal.mockResolvedValue(cancelSession('sub_adopted'))
 	expect((await f.send({ ...adopted, flow: 'cancel' })).status).toBe(200)
+	expect(f.getProfile).toHaveBeenCalledWith(cancelProfile.id)
+	expect(f.getProfile).not.toHaveBeenCalledWith(profile.id)
 	expect(f.openPortal).toHaveBeenCalledWith(
 		{
 			customer: customerId,
-			configuration: profile.id,
+			configuration: cancelProfile.id,
 			return_url: returnUrl,
 			flow_data: {
 				type: 'subscription_cancel',
@@ -95,12 +117,15 @@ it('opens the cancel deep link for a past_due adopted plan and reads the flow ba
 })
 
 it.each([
-	['no cancel flow', { ...adopted, flow: 'cancel' }, null],
-	['a cancel flow for another plan', { ...adopted, flow: 'cancel' }, cancelFlow('sub_other')],
-	['a plain request answered with a flow', adopted, cancelFlow('sub_adopted')],
-])('refuses a portal session read back with %s', async (_, input, flow) => {
+	['no cancel flow', { ...adopted, flow: 'cancel' }, { ...cancelSession('sub_adopted'), flow: null }],
+	['a cancel flow for another plan', { ...adopted, flow: 'cancel' }, cancelSession('sub_other')],
+	['a cancel on the Manage profile', { ...adopted, flow: 'cancel' }, { ...cancelSession('sub_adopted'), configuration: profile.id }],
+	['a plain request answered with a flow', adopted, { ...session, flow: cancelFlow('sub_adopted') }],
+	['a plain request on the cancel profile', adopted, { ...session, configuration: cancelProfile.id }],
+])('refuses a portal session read back with %s', async (_, input, answer) => {
 	const f = await adoptedFixture()
-	f.openPortal.mockResolvedValue({ ...session, flow })
+	f.readPlan.mockResolvedValue({ ...teamPlan, status: 'past_due' })
+	f.openPortal.mockResolvedValue(answer)
 	expect((await f.send(input)).status).toBe(503)
 })
 
@@ -198,15 +223,12 @@ it("opens the native member's cancel deep link for a past_due plan and refuses a
 	const f = fixture()
 	const plan = { ...f.plan, status: 'past_due', cancel_at_period_end: false }
 	f.plans.mockResolvedValue({ has_more: false, data: [plan] })
-	f.openPortal.mockResolvedValue({
-		...session,
-		flow: cancelFlow(portal.subscriptionId),
-	})
+	f.openPortal.mockResolvedValue(cancelSession(portal.subscriptionId))
 	expect((await f.send({ ...portal, flow: 'cancel' })).status).toBe(200)
 	expect(f.openPortal).toHaveBeenCalledWith(
 		{
 			customer: customerId,
-			configuration: profile.id,
+			configuration: cancelProfile.id,
 			return_url: returnUrl,
 			flow_data: {
 				type: 'subscription_cancel',
@@ -220,11 +242,158 @@ it("opens the native member's cancel deep link for a past_due plan and refuses a
 })
 
 it.each([
-	['a scheduled cancel', { cancel_at_period_end: true }],
+	['a scheduled cancel', { status: 'past_due', cancel_at_period_end: true }],
 	['a canceled plan', { status: 'canceled' }],
+	// An active plan cancels in Stripe's own portal, at period end.
+	['an active plan', { status: 'active' }],
 ])("refuses the native member's cancel flow for %s", async (_, patch) => {
 	const f = fixture()
 	f.plans.mockResolvedValue({ has_more: false, data: [{ ...f.plan, ...patch }] })
 	expect((await f.send({ ...portal, flow: 'cancel' })).status).toBe(503)
+	expect(f.openPortal).not.toHaveBeenCalled()
+})
+
+it.each([
+	['an active plan', { status: 'active' }],
+	['a trialing plan', { status: 'trialing' }],
+])('refuses the adopted cancel flow for %s: it cancels immediately', async (_, patch) => {
+	const f = await adoptedFixture()
+	f.readPlan.mockResolvedValue({ ...teamPlan, ...patch })
+	expect((await f.send({ ...adopted, flow: 'cancel' })).status).toBe(503)
+	expect(f.openPortal).not.toHaveBeenCalled()
+})
+
+// The past_due cancel must end collection of the failed renewal, which only an
+// immediate cancel does. Any cancel profile that would cancel at period end, or
+// let the payer change plan, seats or card, never opens a session.
+it.each([
+	['cancel at period end', { subscription_cancel: { ...cancelProfile.features.subscription_cancel, mode: 'at_period_end' } }],
+	['a proration', { subscription_cancel: { ...cancelProfile.features.subscription_cancel, proration_behavior: 'create_prorations' } }],
+	['cancel reasons asked', { subscription_cancel: { ...cancelProfile.features.subscription_cancel, cancellation_reason: { enabled: true, options: [] } } }],
+	['cancel off', { subscription_cancel: { ...cancelProfile.features.subscription_cancel, enabled: false } }],
+	['plan and quantity changes', { subscription_update: { enabled: true } }],
+	['card updates', { payment_method_update: { enabled: true } }],
+	['invoice history', { invoice_history: { enabled: true } }],
+	['customer updates', { customer_update: { enabled: true } }],
+])('refuses a cancel profile with %s', async (_, features) => {
+	const [native, team] = await Promise.all([Promise.resolve(fixture()), adoptedFixture()])
+	const broken = { ...cancelProfile, features: { ...cancelProfile.features, ...features } }
+	native.getProfile.mockResolvedValue(broken)
+	team.getProfile.mockResolvedValue(broken)
+	native.plans.mockResolvedValue({ has_more: false, data: [{ ...native.plan, status: 'past_due' }] })
+	team.readPlan.mockResolvedValue({ ...teamPlan, status: 'past_due' })
+	const statuses = await Promise.all([
+		native.send({ ...portal, flow: 'cancel' }),
+		team.send({ ...adopted, flow: 'cancel' }),
+	])
+	expect(statuses.map((r) => r.status)).toEqual([503, 503])
+	expect(native.openPortal).not.toHaveBeenCalled()
+	expect(team.openPortal).not.toHaveBeenCalled()
+})
+
+it.each([
+	['the Manage label', { metadata: { egghead_portal: profile.metadata.egghead_portal } }],
+	['the account default', { is_default: true }],
+	['a test-mode profile', { livemode: false }],
+	['an inactive profile', { active: false }],
+	['another return URL', { default_return_url: 'https://example.invalid/profile' }],
+])('refuses a cancel profile with %s', async (_, patch) => {
+	const f = await adoptedFixture()
+	f.getProfile.mockResolvedValue({ ...cancelProfile, ...patch })
+	f.readPlan.mockResolvedValue({ ...teamPlan, status: 'past_due' })
+	expect((await f.send({ ...adopted, flow: 'cancel' })).status).toBe(503)
+	expect(f.openPortal).not.toHaveBeenCalled()
+})
+
+// The deploy and the env var aren't set together: until the cancel profile is
+// pinned and reads back, only the cancel flow refuses. Manage keeps working.
+it.each([
+	['unset', { ...live, SUBSCRIPTION_STRIPE_CANCEL_PORTAL_CONFIGURATION: undefined }],
+	['the Manage profile', { ...live, SUBSCRIPTION_STRIPE_CANCEL_PORTAL_CONFIGURATION: profile.id }],
+	['malformed', { ...live, SUBSCRIPTION_STRIPE_CANCEL_PORTAL_CONFIGURATION: 'bpc_x;y' }],
+])('refuses only the cancel flow while the cancel profile is %s', async (_, env) => {
+	const [native, team] = await Promise.all([Promise.resolve(fixture()), adoptedFixture()])
+	native.plans.mockResolvedValue({ has_more: false, data: [{ ...native.plan, status: 'past_due' }] })
+	team.readPlan.mockResolvedValue({ ...teamPlan, status: 'past_due' })
+	native.openPortal.mockResolvedValue(session)
+	const cancels = await Promise.all([
+		native.send({ ...portal, flow: 'cancel' }, env),
+		team.send({ ...adopted, flow: 'cancel' }, env),
+	])
+	expect(cancels.map((r) => r.status)).toEqual([503, 503])
+	expect(native.openPortal).not.toHaveBeenCalled()
+	expect(team.openPortal).not.toHaveBeenCalled()
+	const manages = await Promise.all([native.send(portal, env), team.send(adopted, env)])
+	expect(manages.map((r) => r.status)).toEqual([200, 200])
+	for (const call of [...native.openPortal.mock.calls, ...team.openPortal.mock.calls])
+		expect(call[0]).toMatchObject({ configuration: profile.id })
+})
+
+it('never opens a portal session without a pinned configuration', async () => {
+	const f = await adoptedFixture()
+	f.readPlan.mockResolvedValue({ ...teamPlan, status: 'past_due' })
+	f.openPortal.mockResolvedValueOnce(session).mockResolvedValueOnce(cancelSession('sub_adopted'))
+	const statuses = await Promise.all([f.send(adopted), f.send({ ...adopted, flow: 'cancel' })])
+	expect(statuses.map((r) => r.status)).toEqual([200, 200])
+	expect(f.openPortal.mock.calls.map((call) => call[0].configuration).toSorted((a, b) => a.localeCompare(b))).toEqual([
+		cancelProfile.id,
+		profile.id,
+	])
+	const unpinned = await Promise.all(
+		['SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION', 'SUBSCRIPTION_STRIPE_CANCEL_PORTAL_CONFIGURATION'].map(
+			async (name) => {
+				const each = await adoptedFixture()
+				each.readPlan.mockResolvedValue({ ...teamPlan, status: 'past_due' })
+				const env = { ...live, [name]: undefined }
+				const flow = name.includes('CANCEL') ? { flow: 'cancel' } : {}
+				const status = (await each.send({ ...adopted, ...flow }, env)).status
+				expect(each.openPortal).not.toHaveBeenCalled()
+				return status
+			}
+		)
+	)
+	expect(unpinned).toEqual([503, 503])
+})
+
+// Each refusal on its own: the rest of the customer is a valid adoption.
+it.each([
+	['a CourseBuilder-sold membership', { metadata: { ...adoptedCustomer.metadata, egghead_checkout: 'membership-v1' } }],
+	['the erasure sentinel', { email: ERASURE_SENTINEL_EMAIL }],
+	['an owner mirror that disagrees with the timeline', { metadata: { ...adoptedCustomer.metadata, egghead_owner: 'rails' } }],
+	[
+		'a flip back to Rails scheduled before a final CourseBuilder entry',
+		{
+			metadata: cbSince([
+				{ owner: 'rails', since: 0 },
+				{ owner: 'cb', since: 1_700_000_000 },
+				{ owner: 'rails', since: 4_000_000_000 },
+				{ owner: 'cb', since: 4_100_000_000 },
+			]),
+		},
+	],
+])('refuses an adopted portal for %s', async (_, patch) => {
+	const f = await adoptedFixture()
+	f.readCustomer.mockResolvedValue({ ...adoptedCustomer, ...patch })
+	expect((await f.send(adopted)).status).toBe(503)
+	expect(f.readPlan).not.toHaveBeenCalled()
+	expect(f.openPortal).not.toHaveBeenCalled()
+})
+
+// A session opens only on a profile checked for the same flow: the Manage
+// profile can never carry a cancel, nor the cancel profile a plain session.
+it('opens a session only on a profile pinned for the same flow', async () => {
+	const f = fixture()
+	const stripe: Client = await f.provider()
+	const destination = membershipDestination('https://egghead-web.vercel.app')
+	if (!destination) throw new Error('destination')
+	const read = (pinned: string) => stripe.billingPortal.configurations.retrieve(pinned)
+	const manage = checkProfile(await read(profile.id), profile.id, destination)
+	const cancel = checkProfile(await read(cancelProfile.id), cancelProfile.id, destination, 'cancel')
+	const input = { customerId, subscriptionId: portal.subscriptionId }
+	const results = await Promise.allSettled([
+		openPortalSession(stripe, { ...input, flow: 'cancel' }, manage, destination, 'key-a'),
+		openPortalSession(stripe, input, cancel, destination, 'key-b'),
+	])
+	expect(results.map((r) => r.status)).toEqual(['rejected', 'rejected'])
 	expect(f.openPortal).not.toHaveBeenCalled()
 })
