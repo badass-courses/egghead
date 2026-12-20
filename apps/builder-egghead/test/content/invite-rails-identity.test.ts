@@ -1,5 +1,5 @@
 import { getTableName, type SQL } from "drizzle-orm";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
  * instructor-invite-completed must leave an invited instructor able to sign in:
@@ -21,6 +21,11 @@ type Handler = (ctx: {
 
 const h = vi.hoisted(() => ({
   handler: undefined as unknown,
+  suppressed: vi.fn(),
+  transaction: vi.fn(),
+  slack: vi.fn(),
+  pg: vi.fn(),
+  author: vi.fn(),
   usersById: new Map<string, { id: string; email: string; name: string; legacyRailsUserId: string | null }>(),
   userInsertSql: [] as string[],
   memberships: [] as Record<string, unknown>[],
@@ -48,7 +53,8 @@ vi.mock("@/inngest/inngest.server", () => ({
     },
   },
 }));
-vi.mock("@/db/eggheadPostgres", () => ({ eggheadPgQuery: vi.fn() }));
+vi.mock("@/db/eggheadPostgres", () => ({ eggheadPgQuery: h.pg, getEggheadPostgresClient: h.pg }));
+vi.mock("@/coursebuilder/erasure-suppression", () => ({ isSuppressedRecipient: h.suppressed }));
 vi.mock("@/lib/egghead", () => h.egghead);
 vi.mock("@/lib/users", () => ({ addRoleToUser: h.roleGrants }));
 vi.mock("@/db", async () => {
@@ -78,10 +84,12 @@ vi.mock("@/db", async () => {
   return {
     courseBuilderAdapter: {},
     db: {
+      transaction: h.transaction,
       query: {
         invites: { findFirst: async () => h.invite },
         users: {
           findFirst: async ({ where }: { where: SQL }) => {
+            if (process.env.EGGHEAD_BUILDER_CB_JOBS === "true") return h.author();
             const [id] = sqlOnly.select().from(users).where(where).toSQL().params;
             const row = typeof id === "string" ? h.usersById.get(id) : undefined;
             return row ? { email: row.email, legacyRailsUserId: row.legacyRailsUserId } : undefined;
@@ -123,7 +131,7 @@ vi.mock("@/db", async () => {
   };
 });
 
-import { users } from "../../src/db/schema";
+import { invites, organizationMemberships, profiles, roles, userRoles, users } from "../../src/db/schema";
 import {
   builderUserIdForInvite,
   classifyEggheadLookup,
@@ -177,6 +185,7 @@ async function runLikeInngest(eventData: Record<string, string> = {}) {
           },
         },
         notificationProvider: {
+          sendNotification: h.slack,
           createChannel: async () => ({ channel: { id: "C1" } }),
           inviteToChannel: async () => ({}),
           postEphemeral: async () => ({}),
@@ -192,6 +201,9 @@ async function runLikeInngest(eventData: Record<string, string> = {}) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.stubEnv("EGGHEAD_BUILDER_CB_JOBS", undefined);
+  vi.stubEnv("EGGHEAD_BUILDER_INSTRUCTOR_INVITES", undefined);
+  vi.stubEnv("EGGHEAD_BUILDER_INVITE_SLACK", undefined);
   h.usersById.clear();
   h.userInsertSql = [];
   h.memberships = [];
@@ -344,4 +356,168 @@ describe("instructor-invite-completed under Inngest replay", () => {
 
 it("the users table name used by the fake database is the real one", () => {
   expect(USERS).toMatch(/User$/);
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
+
+describe("CourseBuilder invite completion", () => {
+  const user = { id: "user", email: EMAIL, emailVerified: new Date() };
+  const verified = {
+    id: INVITE_ID, inviteState: "VERIFIED", inviteEmail: EMAIL, acceptedEmail: EMAIL,
+    confirmedAt: new Date(), expiresAt: new Date(Date.now() + 60_000),
+    invitedById: "admin", userId: user.id,
+  };
+  type Table = Parameters<typeof getTableName>[0];
+  type RecordRow = Record<string, unknown>;
+  const rows = new Map<Table, RecordRow[]>();
+  const writes = vi.fn();
+  let interrupted = false;
+  let inactiveGrant = false;
+
+  beforeEach(() => {
+    vi.stubGlobal("fetch", vi.fn());
+    vi.stubEnv("EGGHEAD_BUILDER_CB_JOBS", "true");
+    vi.stubEnv("EGGHEAD_BUILDER_INSTRUCTOR_INVITES", "true");
+    h.suppressed.mockResolvedValue(false);
+    h.author.mockResolvedValue({ id: user.id, fields: { slackChannelId: "C1" } });
+    h.slack.mockResolvedValue({ ok: true });
+    interrupted = false;
+    inactiveGrant = false;
+    rows.clear();
+    rows.set(invites, [verified]);
+    rows.set(users, [user]);
+    rows.set(roles, [{ id: "role", name: "contributor", active: true }]);
+    // Each table contains the matching rows. Stage all changes until commit,
+    // including a failure after all inserts but before the final state change.
+    h.transaction.mockImplementation(async (work: (tx: unknown) => Promise<unknown>) => {
+      const pending = new Map(rows);
+      const result = await work({
+        select: () => ({
+          from: (table: Table) => ({
+            where: () => {
+              const matches = pending.get(table) ?? [];
+              const locked = { for: () => matches };
+              return Object.assign([...matches], locked, { limit: () => locked });
+            },
+          }),
+        }),
+        insert: (table: Table) => ({
+          values: (row: RecordRow) => {
+            writes(table);
+            if (pending.has(table)) throw new Error("duplicate");
+            pending.set(table, [table === userRoles && inactiveGrant ? { ...row, active: false } : row]);
+          },
+        }),
+        update: (table: Table) => ({
+          set: (values: RecordRow) => ({
+            where: () => {
+              if (interrupted) throw new Error("connection lost");
+              pending.set(table, [{ ...verified, ...values }]);
+              return { rowsAffected: 1 };
+            },
+          }),
+        }),
+      });
+      for (const [table, records] of pending) rows.set(table, records);
+      return result;
+    });
+  });
+
+  afterEach(() => {
+    for (const fn of [fetch, h.pg, h.roleGrants, ...Object.values(h.egghead)]) {
+      expect(fn).not.toHaveBeenCalled();
+    }
+    expect(h.usersById.size).toBe(0);
+  });
+
+  it("commits only one grant after interruption and sends optional Slack once across replays", async () => {
+    vi.stubEnv("EGGHEAD_BUILDER_INVITE_SLACK", "true");
+    interrupted = true;
+    await expect(runLikeInngest()).rejects.toThrow("connection lost");
+    expect(rows.get(invites)).toEqual([verified]);
+    expect(rows.has(userRoles)).toBe(false);
+    expect(rows.has(organizationMemberships)).toBe(false);
+    expect(rows.has(profiles)).toBe(false);
+    expect(h.slack).not.toHaveBeenCalled();
+    interrupted = false;
+    writes.mockClear();
+    await runLikeInngest();
+    await runLikeInngest();
+    expect(writes).toHaveBeenCalledTimes(3);
+    expect(rows.get(userRoles)).toEqual([{ userId: user.id, roleId: "role", active: true }]);
+    expect(rows.get(organizationMemberships)).toMatchObject([
+      { id: inviteDerivedId(INVITE_ID, "organization-membership"), userId: user.id, role: "instructor" },
+    ]);
+    expect(rows.get(profiles)).toMatchObject([
+      { id: inviteDerivedId(INVITE_ID, "instructor-profile"), userId: user.id, type: "instructor" },
+    ]);
+    expect(rows.get(invites)).toMatchObject([{ inviteState: "COMPLETED", userId: user.id }]);
+    expect(h.slack).toHaveBeenCalledOnce();
+    expect(h.slack).toHaveBeenCalledWith(expect.objectContaining({ channel: "C1" }));
+  });
+
+  it("pauses before any transaction and keeps onboarding Slack off when invites resume", async () => {
+    vi.stubEnv("EGGHEAD_BUILDER_INSTRUCTOR_INVITES", "false");
+    expect((await runLikeInngest()).result).toEqual({ status: "paused" });
+    expect(h.transaction).not.toHaveBeenCalled();
+    vi.stubEnv("EGGHEAD_BUILDER_INSTRUCTOR_INVITES", "true");
+    await runLikeInngest();
+    expect(h.slack).not.toHaveBeenCalled();
+    expect(h.author).not.toHaveBeenCalled();
+  });
+
+  it("does not create or fall back to another Slack channel", async () => {
+    vi.stubEnv("EGGHEAD_BUILDER_INVITE_SLACK", "true");
+    h.author.mockResolvedValue({ id: user.id, fields: {} });
+    await runLikeInngest();
+    expect(h.author).toHaveBeenCalledOnce();
+    expect(h.slack).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { inviteState: "INITIATED" }, { confirmedAt: null }, { canceledAt: new Date() },
+    { userId: null }, { userId: "someone-else" }, { expiresAt: null }, { expiresAt: new Date(0) },
+    { acceptedEmail: "other@example.test" }, { id: INVITE_ID.toUpperCase() },
+  ])("refuses an invalid or unbound invite %o", async overrides => {
+    rows.set(invites, [{ ...verified, ...overrides }]);
+    await expect(runLikeInngest()).rejects.toThrow("requires review");
+    expect(writes).not.toHaveBeenCalled();
+  });
+
+  it("rejects a mismatched event, ambiguous or missing account, and suppressed identity", async () => {
+    await expect(runLikeInngest({ email: "other@example.test" })).rejects.toThrow("requires review");
+    for (const matches of [[], [user, user], [{ ...user, emailVerified: null }],
+      [{ ...user, email: "different@example.test" }], [{ ...user, email: "néw.instructor@example.test" }]]) {
+      rows.set(users, matches);
+      await expect(runLikeInngest()).rejects.toThrow("requires review");
+    }
+    rows.set(users, [user]);
+    h.suppressed.mockResolvedValue(true);
+    await expect(runLikeInngest()).rejects.toThrow("requires review");
+    expect(writes).not.toHaveBeenCalled();
+  });
+
+  it("holds occupied profiles, memberships and revoked roles before any grant", async () => {
+    for (const table of [profiles, organizationMemberships, userRoles]) {
+      rows.set(table, [{ userId: "other", active: false }]);
+      await expect(runLikeInngest()).rejects.toThrow("requires review");
+      rows.delete(table);
+    }
+    rows.set(roles, [{ id: "role", name: "contributor", active: false }]);
+    await expect(runLikeInngest()).rejects.toThrow("requires review");
+    expect(writes).not.toHaveBeenCalled();
+  });
+
+  it("rolls back an inactive assignment or suppression during completion", async () => {
+    inactiveGrant = true;
+    await expect(runLikeInngest()).rejects.toThrow("requires review");
+    inactiveGrant = false;
+    h.suppressed.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    await expect(runLikeInngest()).rejects.toThrow("requires review");
+    expect(rows.has(userRoles)).toBe(false);
+    expect(rows.get(invites)).toEqual([verified]);
+  });
 });

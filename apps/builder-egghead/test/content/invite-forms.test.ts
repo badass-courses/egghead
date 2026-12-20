@@ -1,23 +1,31 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { respondToInvite } from '../../src/app/(user)/invites/[inviteId]/respond-to-invite'
 import { POST } from '../../src/app/(user)/invites/respond/route'
+import { inviteInstructor } from '../../src/app/admin/instructors/invite/actions'
 import { decideAccess } from '../../src/server/access-policy'
 
 const mocks = vi.hoisted(() => ({
 	find: vi.fn(),
+	lookup: vi.fn(),
+	suppressed: vi.fn(),
+	admin: vi.fn(),
 	write: vi.fn(),
 	where: vi.fn(),
 	send: vi.fn(),
 }))
+vi.mock('server-only', () => ({}))
+vi.mock('@/server/require-editor', () => ({ requireAdmin: mocks.admin }))
+vi.mock('@/coursebuilder/erasure-suppression', () => ({ isSuppressedRecipient: mocks.suppressed }))
 vi.mock('@/db', () => ({
 	db: {
 		query: {
 			invites: { findFirst: mocks.find },
 		},
+		select: () => ({ from: () => ({ where: () => ({ limit: mocks.lookup }) }) }),
 		update: () => ({ set: mocks.write }),
 	},
 }))
-vi.mock('@/db/schema', () => ({ invites: {} }))
+vi.mock('@/db/schema', () => ({ invites: {}, users: {} }))
 vi.mock('@/inngest/inngest.server', () => ({ inngest: { send: mocks.send } }))
 const origin = 'https://builder.egghead.io'
 const inviteId = 'syntheticinvite'
@@ -51,11 +59,17 @@ function post(input: unknown, headers: Record<string, string> = {}) {
 }
 beforeEach(() => {
 	vi.resetAllMocks()
+	vi.stubEnv('EGGHEAD_BUILDER_CB_JOBS', undefined)
+	vi.stubEnv('EGGHEAD_BUILDER_INSTRUCTOR_INVITES', undefined)
+	mocks.admin.mockResolvedValue({ userId: 'admin' })
 	mocks.find.mockResolvedValue(fresh)
 	mocks.write.mockReturnValue({ where: mocks.where })
 	mocks.where.mockResolvedValue({ rowsAffected: 1 })
 })
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => {
+	vi.unstubAllGlobals()
+	vi.unstubAllEnvs()
+})
 
 it('submits both signed-out forms to the handler and navigates only on success', async () => {
 	const assign = vi.fn()
@@ -162,4 +176,41 @@ it('returns a form error for a malformed profile image before reading an invite'
 	expect((await post({ ...profile, profileImageUrl: 'malformed' })).status).toBe(400)
 	expect(mocks.find).not.toHaveBeenCalled()
 	expect(mocks.send).not.toHaveBeenCalled()
+})
+
+it('keeps admin initiation available by default, then refuses both forms and initiation while paused', async () => {
+	await inviteInstructor(inviteEmail)
+	expect(mocks.admin).toHaveBeenCalledOnce()
+	expect(mocks.send).toHaveBeenCalledOnce()
+	mocks.send.mockClear()
+	vi.stubEnv('EGGHEAD_BUILDER_CB_JOBS', 'true')
+	await expect(inviteInstructor(inviteEmail)).rejects.toThrow('paused')
+	for (const input of [first, profile]) {
+		const response = await post(input)
+		expect(response.status).toBe(503)
+		expect(response.headers.get('cache-control')).toContain('no-store')
+	}
+	expect(mocks.find).not.toHaveBeenCalled()
+	expect(mocks.write).not.toHaveBeenCalled()
+	expect(mocks.send).not.toHaveBeenCalled()
+})
+
+it('requires the original CB binding on acceptance and again before enqueue', async () => {
+	vi.stubEnv('EGGHEAD_BUILDER_CB_JOBS', 'true')
+	vi.stubEnv('EGGHEAD_BUILDER_INSTRUCTOR_INVITES', 'true')
+	const bound = { ...fresh, userId: 'one' }
+	const user = { id: 'one', email: inviteEmail, emailVerified: new Date() }
+	mocks.lookup.mockResolvedValue([user])
+	expect((await post(first)).status).toBe(409)
+	mocks.find.mockResolvedValue(bound)
+	mocks.suppressed.mockResolvedValueOnce(true)
+	expect((await post(first)).status).toBe(409)
+	expect(mocks.write).not.toHaveBeenCalled()
+	expect((await post(first)).status).toBe(204)
+	mocks.find.mockResolvedValue({ ...bound, inviteState: 'VERIFIED', acceptedEmail: inviteEmail })
+	mocks.lookup.mockResolvedValueOnce([{ ...user, id: 'new-owner' }])
+	expect((await post(profile)).status).toBe(409)
+	expect(mocks.send).not.toHaveBeenCalled()
+	expect((await post(profile)).status).toBe(204)
+	expect(mocks.send).toHaveBeenCalledOnce()
 })

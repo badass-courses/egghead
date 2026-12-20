@@ -1,5 +1,6 @@
 import { imageResourceCreated } from '@/inngest/functions/cloudinary/image-resource-created'
 import { inngest } from '@/inngest/inngest.server'
+import { cbJobsOnly } from '@/lib/invites/invite-identity'
 
 import { builderCoreFunctions } from './core-functions'
 import { calendarSync } from './functions/calendar-sync'
@@ -8,13 +9,20 @@ import { instructorInviteCreated } from './functions/instructor-invite-created'
 import { muxCaptions } from './functions/mux-captions'
 import { notifySlack } from './functions/notify-slack-for-post'
 import { postEventPurchase } from './functions/post-event-purchase'
-import { syncPostToEgghead } from './functions/sync-post-to-egghead'
-import { syncPostsToEggheadLessons } from './functions/sync-posts-to-egghead-lessons'
 import {
 	videoResourceAttached,
 	videoResourceDetached,
 } from './functions/video-resource-attached'
-import { syncVideoResourceData } from './functions/video-resource-created'
+
+// serve() takes a synchronous snapshot. Load the old handlers only on a
+// deployment that still serves them, preserving its IDs and registration order.
+const [postSync, videoMirror, bulkSync] = cbJobsOnly()
+	? []
+	: await Promise.all([
+			import('./functions/sync-post-to-egghead'),
+			import('./functions/video-resource-created'),
+			import('./functions/sync-posts-to-egghead-lessons'),
+		])
 
 export const inngestConfig = {
 	client: inngest,
@@ -25,10 +33,11 @@ export const inngestConfig = {
 		),
 		muxCaptions,
 		imageResourceCreated,
-		syncPostToEgghead,
+		...(postSync ? [postSync.syncPostToEgghead] : []),
 		notifySlack,
-		syncVideoResourceData,
-		syncPostsToEggheadLessons,
+		...(videoMirror && bulkSync
+			? [videoMirror.syncVideoResourceData, bulkSync.syncPostsToEggheadLessons]
+			: []),
 		instructorInviteCreated,
 		instructorInviteCompleted,
 		videoResourceAttached,

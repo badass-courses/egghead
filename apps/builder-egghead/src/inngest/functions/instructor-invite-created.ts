@@ -1,11 +1,12 @@
 import { isSuppressedRecipient } from '@/coursebuilder/erasure-suppression'
+import { sendAnEmail } from '@/coursebuilder/send-email'
 import { db } from '@/db'
-import { communicationPreferences, invites, userRoles } from '@/db/schema'
-import BasicEmail from '@/emails/basic-email'
+import { invites } from '@/db/schema'
 import InstructorInviteEmail from '@/emails/instructor-invite-email'
 import { INSTRUCTOR_INVITE_CREATED_EVENT } from '@/inngest/events/instructor-invite-created'
 import { inngest } from '@/inngest/inngest.server'
-import { sendAnEmail } from '@/coursebuilder/send-email'
+import { cbJobsOnly, invitesPaused, inviteUser } from '@/lib/invites/invite-identity'
+import { eq, sql } from 'drizzle-orm'
 import { NonRetriableError } from 'inngest'
 import { customAlphabet } from 'nanoid'
 
@@ -21,26 +22,57 @@ export const instructorInviteCreated = inngest.createFunction(
 		event: INSTRUCTOR_INVITE_CREATED_EVENT,
 	},
 	async ({ event, step }) => {
+		if (invitesPaused()) return { status: 'paused' }
 		if (await isSuppressedRecipient(event.data.email)) {
 			return { status: 'erased' }
 		}
 
+		// Checkpoint the random bearer ID and its owner *before* the CB insert.
+		// A retry after a lost commit response must reuse the same link.
+		const binding = cbJobsOnly()
+			? await step.run('Bind CB invite', async () => {
+					const userId = await inviteUser(event.data.email)
+					if (!userId) throw new NonRetriableError('Instructor invite requires review')
+					return { id: nanoid(), userId }
+				})
+			: null
 		const newInviteId = await step.run('create invite', async () => {
-			const inviteId = nanoid()
-			await db.insert(invites).values({
+			const inviteId = binding?.id ?? nanoid()
+			const insert = db.insert(invites).values({
 				id: inviteId,
+				...(binding ? { userId: binding.userId } : {}),
 				inviteState: 'INITIATED',
 				inviteEmail: event.data.email,
 				invitedById: event.data.invitedById,
 				createdAt: new Date(),
 			})
-
+			if (binding) {
+				await insert.onDuplicateKeyUpdate({ set: { id: sql`${invites.id}` } })
+			} else {
+				await insert
+			}
 			return inviteId
 		})
 
 		const inviteUrl = `${process.env.COURSEBUILDER_URL}/invites/${newInviteId}`
 
-		const sendResponse = await step.run('send the invite email', async () => {
+		await step.run('send the invite email', async () => {
+			if (binding) {
+				const stored = await db.query.invites.findFirst({ where: eq(invites.id, newInviteId) })
+				if (
+					!stored ||
+					stored.id !== binding.id ||
+					stored.userId !== binding.userId ||
+					stored.inviteEmail !== event.data.email ||
+					stored.invitedById !== event.data.invitedById ||
+					stored.inviteState !== 'INITIATED' ||
+					stored.canceledAt ||
+					!stored.expiresAt ||
+					stored.expiresAt <= new Date() ||
+					(await inviteUser(stored.inviteEmail)) !== binding.userId
+				)
+					throw new NonRetriableError('Instructor invite requires review')
+			}
 			return await sendAnEmail({
 				Component: InstructorInviteEmail,
 				componentProps: {
