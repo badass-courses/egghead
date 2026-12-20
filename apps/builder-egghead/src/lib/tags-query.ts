@@ -8,6 +8,8 @@ import { eq } from 'drizzle-orm'
 import { z } from 'zod'
 
 import {
+	type EditorTag,
+	EditorTagSchema,
 	EggheadApiTagSchema,
 	EggheadDbTagSchema,
 	EggheadTag,
@@ -15,6 +17,7 @@ import {
 	Tag,
 } from './tags'
 
+const editorTags = z.array(EditorTagSchema)
 const topics = z.array(EggheadTagSchema)
 
 function tagWritesPaused() {
@@ -24,9 +27,11 @@ function tagWritesPaused() {
 // Only issue this value against the final frozen Rails export. Keep its order:
 // the API does not promise that popularity_order or DB row order matches it.
 function topicDigest(tags: Tag[]) {
-	const fields = tags.map(({ id, type, fields: f }) => [
+	const fields = tags.map(({ id, type, createdAt, updatedAt, fields: f }) => [
 		id,
 		type,
+		createdAt.toISOString(),
+		updatedAt.toISOString(),
 		f.name,
 		f.slug,
 		f.label,
@@ -47,7 +52,13 @@ function frozenTopics(ids: string[], local: Tag[]) {
 		byId.delete(id)
 		return tag
 	})
-	return { ordered, additional: [...byId.values()] }
+	// Rails imports use tag_<numeric id>. Only createTag's timestamp and random
+	// suffix identify a native Builder topic outside the frozen export.
+	const additional = [...byId.values()]
+	if (additional.some(({ id }) => !/^tag_\d+_[a-z0-9]+$/.test(id))) {
+		throw new Error('Unexpected topic outside frozen Rails export')
+	}
+	return { ordered, additional }
 }
 
 /** Set EGGHEAD_BUILDER_TAG_PARITY to the result only after the classic editor freezes. */
@@ -85,10 +96,11 @@ async function readVerifiedTopics(parity: string) {
 	return [...ordered, ...additional]
 }
 
-export async function getTags(): Promise<Tag[]> {
+export async function getTags(): Promise<EditorTag[]> {
 	const parity = localTagParity()
 	// Next can keep serving stale topics when background verification fails.
-	return parity ? readVerifiedTopics(parity) : readTopics()
+	if (parity) return readVerifiedTopics(parity)
+	return editorTags.parse(await db.query.tag.findMany())
 }
 
 const cachedRailsTags = unstable_cache(
@@ -98,10 +110,11 @@ const cachedRailsTags = unstable_cache(
 )
 
 export async function getAllEggheadTagsCached(): Promise<Tag[]> {
-	return localTagParity() ? getTags() : cachedRailsTags(tagWritesPaused())
+	const parity = localTagParity()
+	return parity ? readVerifiedTopics(parity) : cachedRailsTags(tagWritesPaused())
 }
 
-export async function getEditorTags(): Promise<Tag[]> {
+export async function getEditorTags(): Promise<EditorTag[]> {
 	if (localTagParity()) return getTags()
 	const paused = tagWritesPaused()
 	const rails = await cachedRailsTags(paused)

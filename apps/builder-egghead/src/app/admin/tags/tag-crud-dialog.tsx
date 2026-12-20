@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { EggheadTag, EggheadTagFieldsSchema } from '@/lib/tags'
+import { type EditorTag, EggheadTagFieldsSchema } from '@/lib/tags'
 import { guid } from '@coursebuilder/utils/guid'
 import { formResolver as zodResolver } from '@/utils/form-resolver'
 import { useForm } from 'react-hook-form'
@@ -26,8 +26,8 @@ const formSchema = EggheadTagFieldsSchema.omit({ id: true })
 type FormSchemaType = z.infer<typeof formSchema>
 
 type TagCrudDialogProps = {
-	tag?: EggheadTag
-	onSubmit: (tag: EggheadTag) => void
+	tag?: EditorTag
+	onSubmit: (tag: EditorTag) => void
 	children: React.ReactNode
 }
 
@@ -59,7 +59,7 @@ export default function TagCrudDialog({
 	}, [tag, form])
 
 	const handleSubmit = (values: FormSchemaType) => {
-		const submittedTag: EggheadTag = tag
+		const submittedTag: EditorTag = tag
 			? { ...tag, fields: { ...tag.fields, ...values } }
 			: {
 					id: `tag_${guid()}`,

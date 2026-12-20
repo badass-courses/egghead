@@ -11,6 +11,7 @@ import {
 	verifyFrozenTagParity,
 } from '@/lib/tags-query'
 import { getCachedEggheadInstructors, getInstructorByline } from '@/lib/users'
+import { tagsRouter } from '@/trpc/api/routers/tags'
 import { usersRouter } from '@/trpc/api/routers/users'
 import { createTRPCContext } from '@/trpc/api/trpc'
 
@@ -83,6 +84,8 @@ const topic = (id: number): Tag => ({
 const added = topic(8)
 const previous = topic(3)
 const frozen = [added, previous]
+const stale = topic(9)
+const native = { ...topic(42), id: 'tag_1767225600000_abc123xyz' }
 const api = () => GET(new Request('https://example.test/api/tags'))
 
 function enableLocalTags() {
@@ -118,6 +121,16 @@ afterEach(() => {
 })
 
 describe('topic cutover', () => {
+	it('reads all tag types without a filter before cutover', async () => {
+		const category = { ...topic(5), type: 'category' }
+		h.list.mockResolvedValue([previous, category])
+		h.fetch.mockResolvedValue(Response.json([]))
+		h.pg.mockResolvedValue({ rows: [] })
+		expect(await getEditorTags()).toEqual([previous, category])
+		expect(await getTags()).toEqual([previous, category])
+		expect(h.list.mock.calls).toEqual([[], []])
+	})
+
 	it.each(['unset', 'before freeze', 'no parity', 'paused'])(
 		'keeps the Rails-only topic visible (%s)',
 		async (mode) => {
@@ -137,11 +150,11 @@ describe('topic cutover', () => {
 				rows: [{ id: 8, url: null, popularity_order: 8, updated_at: timestamp }],
 			})
 			h.insert.mockReturnValue({ values: (row: Tag) => local.push(row) })
-			expect(await (await api()).json()).toEqual(JSON.parse(JSON.stringify([added])))
 			expect((await getEditorTags()).map((tag) => tag.id)).toEqual([
 				previous.id,
 				added.id,
 			])
+			expect(await (await api()).json()).toEqual(JSON.parse(JSON.stringify([added])))
 			expect(h.fetch).toHaveBeenCalledWith('https://app.egghead.io/api/v1/tags')
 			expect(h.pg).toHaveBeenCalledTimes(1)
 			expect(h.insert).toHaveBeenCalledTimes(mode === 'paused' ? 0 : 1)
@@ -156,7 +169,29 @@ describe('topic cutover', () => {
 		}
 	})
 
+	it('rejects extra Rails imports but allows native Builder topics at activation', () => {
+		expect(() => verifyFrozenTagParity(frozen, [...frozen, stale])).toThrow('outside')
+		expect(verifyFrozenTagParity(frozen, [native, ...frozen])).toEqual(
+			verifyFrozenTagParity(frozen, frozen),
+		)
+	})
+
+	it.each(['createdAt', 'updatedAt'] as const)('compares %s as an instant', async (field) => {
+		const changed = [{ ...added, [field]: new Date(timestamp.getTime() + 1) }, previous]
+		expect(() => verifyFrozenTagParity(frozen, changed)).toThrow('differ')
+		enableLocalTags()
+		h.list
+			.mockResolvedValueOnce([
+				{ ...added, [field]: '2025-12-31T16:00:00-08:00' },
+				previous,
+			])
+			.mockResolvedValue(changed)
+		expect(await getEditorTags()).toEqual(frozen)
+		await expect(api()).rejects.toThrow('Frozen topic fields differ')
+	})
+
 	it.each([
+		{ change: 'stale Rails', current: [...frozen, stale], error: 'outside' },
 		{ change: 'deleted', current: [previous], error: 'Frozen topic missing' },
 		{
 			change: 'relabeled',
@@ -167,7 +202,8 @@ describe('topic cutover', () => {
 		enableLocalTags()
 		h.list.mockResolvedValueOnce(frozen).mockResolvedValue(current)
 		expect(await getEditorTags()).toEqual(frozen)
-		// Leave any cached result warm, as Next does when revalidation fails.
+		// Verified reads must bypass Next's stale-while-revalidate cache entirely.
+		expect(h.cache.size).toBe(0)
 		for (const read of [getTags, getEditorTags, api]) {
 			await expect(read()).rejects.toThrow(error)
 		}
@@ -194,7 +230,9 @@ describe('topic cutover', () => {
 		expect(h.insert).not.toHaveBeenCalled()
 		h.insert.mockReturnValue({ values: (row: Tag) => local.push(row) })
 		const created = await createTag(topic(42))
-		expect(typeof created.id).toBe('string')
+		expect(verifyFrozenTagParity(frozen, local)).toEqual(
+			process.env.EGGHEAD_BUILDER_TAG_PARITY,
+		)
 		expect(await getEditorTags()).toEqual([...frozen, created])
 		expect(h.insert).toHaveBeenCalledTimes(1)
 		expect(h.fetch).not.toHaveBeenCalled()
@@ -346,7 +384,26 @@ describe('Builder profiles', () => {
 		expect(h.insert).not.toHaveBeenCalled()
 	})
 
-	it('does not grant contributor rights from a profile, a stale role or missing metadata', async () => {
+	it('denies profile edits and tag creation to an instructor with no roles', async () => {
+		const user = {
+			...author,
+			profiles: [{ type: 'instructor', fields: { displayName: 'Author' } }],
+			roles: [],
+		}
+		h.user.mockResolvedValue(user)
+		h.session.mockResolvedValue({ session: { user }, ability: getAbility({ user }) })
+		const ctx = await createTRPCContext({ headers: new Headers() })
+		await expect(usersRouter.createCaller(ctx).updateProfile(profile)).rejects.toMatchObject({
+			code: 'FORBIDDEN',
+		})
+		await expect(tagsRouter.createCaller(ctx).createTag(topic(42))).rejects.toMatchObject({
+			code: 'UNAUTHORIZED',
+		})
+		expect(h.update).not.toHaveBeenCalled()
+		expect(h.insert).not.toHaveBeenCalled()
+	})
+
+	it('does not grant contributor rights from a stale role or missing metadata', async () => {
 		const self = await caller()
 		for (const roles of [
 			[],
