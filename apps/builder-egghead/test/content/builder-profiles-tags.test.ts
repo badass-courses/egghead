@@ -156,24 +156,32 @@ describe('topic cutover', () => {
 		}
 	})
 
-	it('refuses drift after activation without returning to Rails', async () => {
+	it.each([
+		{ change: 'deleted', current: [previous], error: 'Frozen topic missing' },
+		{
+			change: 'relabeled',
+			current: [{ ...added, fields: { ...added.fields, label: 'Changed' } }, previous],
+			error: 'Frozen topic fields differ',
+		},
+	])('rejects a $change frozen topic even after a successful read', async ({ current, error }) => {
 		enableLocalTags()
-		h.list.mockResolvedValueOnce(frozen).mockResolvedValue([previous])
+		h.list.mockResolvedValueOnce(frozen).mockResolvedValue(current)
 		expect(await getEditorTags()).toEqual(frozen)
-		await expect(createTag(topic(42))).rejects.toThrow('missing')
-		h.cache.clear()
-		await expect(api()).rejects.toThrow('missing')
+		// Leave any cached result warm, as Next does when revalidation fails.
+		for (const read of [getTags, getEditorTags, api]) {
+			await expect(read()).rejects.toThrow(error)
+		}
+		await expect(createTag(topic(42))).rejects.toThrow(error)
 		expect(h.fetch).not.toHaveBeenCalled()
 		expect(h.pg).not.toHaveBeenCalled()
 		expect(h.insert).not.toHaveBeenCalled()
 	})
 
-	it('serves the same ordered topics cold and warm, then invalidates on creation', async () => {
+	it('preserves frozen order on every read and shows new topics immediately', async () => {
 		enableLocalTags()
 		const local = [previous, added]
 		h.list.mockResolvedValue(local)
 		for (const read of [getTags, getEditorTags, api]) {
-			h.cache.clear()
 			for (let i = 0; i < 2; i++) {
 				const result = await read()
 				if (result instanceof Response) {
@@ -182,7 +190,7 @@ describe('topic cutover', () => {
 				} else expect(result).toEqual(frozen)
 			}
 		}
-		expect(h.list).toHaveBeenCalledTimes(3)
+		expect(h.list).toHaveBeenCalledTimes(6)
 		expect(h.insert).not.toHaveBeenCalled()
 		h.insert.mockReturnValue({ values: (row: Tag) => local.push(row) })
 		const created = await createTag(topic(42))

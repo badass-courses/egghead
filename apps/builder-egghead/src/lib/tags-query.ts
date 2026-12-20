@@ -85,15 +85,10 @@ async function readVerifiedTopics(parity: string) {
 	return [...ordered, ...additional]
 }
 
-const cachedTopics = unstable_cache(readVerifiedTopics, ['builder-topics'], {
-	revalidate: 60,
-	tags: ['tags'],
-})
-
 export async function getTags(): Promise<Tag[]> {
 	const parity = localTagParity()
-	// Next serializes dates on a cache hit.
-	return parity ? topics.parse(await cachedTopics(parity)) : readTopics()
+	// Next can keep serving stale topics when background verification fails.
+	return parity ? readVerifiedTopics(parity) : readTopics()
 }
 
 const cachedRailsTags = unstable_cache(
@@ -182,7 +177,6 @@ type CreateTagInput = z.infer<typeof CreateTagSchema>
 export async function createTag(input: CreateTagInput): Promise<Tag> {
 	if (tagWritesPaused()) throw new Error('Tag writes are paused')
 	const validatedInput = CreateTagSchema.parse(input)
-	// A warm list can outlive a change to a frozen topic. Check before writing.
 	const parity = localTagParity()
 	if (parity) await readVerifiedTopics(parity)
 
