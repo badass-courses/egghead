@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { getUserAbilityForRequest } from "@/server/ability-for-request";
-import { getAllEggheadTagsCached } from "@/lib/tags-query";
+import { getAllEggheadTagsCached, localTagParity } from "@/lib/tags-query";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -23,5 +23,8 @@ export async function GET(request: Request) {
       );
   }
   const tags = await getAllEggheadTagsCached();
-  return NextResponse.json(tags, { headers: corsHeaders });
+  // In local mode the tagged data cache owns freshness, including after creation.
+  return NextResponse.json(tags, {
+    headers: localTagParity() ? { ...corsHeaders, "Cache-Control": "no-store" } : corsHeaders,
+  });
 }
