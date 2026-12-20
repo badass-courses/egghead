@@ -131,7 +131,7 @@ describe('topic cutover', () => {
 		expect(h.list.mock.calls).toEqual([[], []])
 	})
 
-	it.each(['unset', 'before freeze', 'no parity', 'paused'])(
+	it.each(['unset', 'before freeze', 'no parity'])(
 		'keeps the Rails-only topic visible (%s)',
 		async (mode) => {
 			if (mode !== 'unset') vi.stubEnv('EGGHEAD_BUILDER_LOCAL_TAGS', 'true')
@@ -142,7 +142,6 @@ describe('topic cutover', () => {
 				)
 			if (mode === 'no parity')
 				vi.stubEnv('EGGHEAD_BUILDER_CLASSIC_EDITOR_FROZEN', 'true')
-			if (mode === 'paused') vi.stubEnv('EGGHEAD_BUILDER_TAG_WRITES_PAUSED', 'true')
 			const local = [previous]
 			h.list.mockResolvedValue(local)
 			h.fetch.mockResolvedValue(Response.json([{ id: 8, ...added.fields }]))
@@ -157,9 +156,21 @@ describe('topic cutover', () => {
 			expect(await (await api()).json()).toEqual(JSON.parse(JSON.stringify([added])))
 			expect(h.fetch).toHaveBeenCalledWith('https://app.egghead.io/api/v1/tags')
 			expect(h.pg).toHaveBeenCalledTimes(1)
-			expect(h.insert).toHaveBeenCalledTimes(mode === 'paused' ? 0 : 1)
+			expect(h.insert).toHaveBeenCalledTimes(1)
 		},
 	)
+
+	it('offers only local tags while writes are paused even when Rails lists a new topic', async () => {
+		vi.stubEnv('EGGHEAD_BUILDER_TAG_WRITES_PAUSED', 'true')
+		h.list.mockResolvedValue([previous, native])
+		h.fetch.mockResolvedValue(Response.json([{ id: 8, ...added.fields }]))
+		h.pg.mockResolvedValue({
+			rows: [{ id: 8, url: null, popularity_order: 8, updated_at: timestamp }],
+		})
+		expect(await (await api()).json()).toEqual(JSON.parse(JSON.stringify([added])))
+		expect(await getEditorTags()).toEqual([previous, native])
+		expect(h.insert).not.toHaveBeenCalled()
+	})
 
 	it('refuses missing, relabeled, reimaged or reranked topics before activation', () => {
 		expect(() => verifyFrozenTagParity(frozen, [previous])).toThrow('missing')

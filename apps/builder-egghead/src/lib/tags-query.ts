@@ -115,14 +115,9 @@ export async function getAllEggheadTagsCached(): Promise<Tag[]> {
 }
 
 export async function getEditorTags(): Promise<EditorTag[]> {
-	if (localTagParity()) return getTags()
-	const paused = tagWritesPaused()
-	const rails = await cachedRailsTags(paused)
-	const local = await getTags()
-	if (!paused) return local
-	// The importer is paused too. Keep Rails-only topics visible until reconciliation.
-	const ids = new Set(local.map((tag) => tag.id))
-	return [...local, ...rails.filter((tag) => !ids.has(tag.id))]
+	// Editor selections must reference existing CourseBuilder tags.
+	if (!localTagParity() && !tagWritesPaused()) await cachedRailsTags(false)
+	return getTags()
 }
 
 async function readRailsTags(paused: boolean): Promise<EggheadTag[]> {
