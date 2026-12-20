@@ -206,8 +206,9 @@ The dry run does not consult the journal and is not a definitive send list.
    turns on, never both for that day. Set EGGHEAD_RENEWAL_FIRST_DAY to that exact
    CB-owned notice day so catch-up excludes earlier Rails-owned days. The new journal
    cannot deduplicate an old Rails send; do not backdate the watermark.
-5. Separately authorize SEND_EMAILS=true and EGGHEAD_RENEWAL_SEND_ENABLED=true.
-   Beta remains read-only and does not serve this function.
+5. Only egghead-web production can send. With separate approval, turn off Stripe’s
+   upcoming-renewal email and enable EGGHEAD_RENEWAL_SEND_ENABLED=true in the same
+   step. Verify SEND_EMAILS=true. Checkout stays open.
 6. Verify Inngest registered yearly-subscription-renewal with
    `TZ=America/Chicago 10 0 * * *`, then monitor counts and journal outcomes.
 

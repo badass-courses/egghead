@@ -2,6 +2,7 @@ import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
 import { isEmailDeliveryEnabled, type OutboundEmail } from "../../coursebuilder/email-delivery";
 import { isReadOnlyBeta } from "../../runtime";
+import { WEB_PROJECT } from "../production";
 import { FixedMessageError } from "../alerts";
 import type { RenewalSql } from "./journal";
 import type { RenewalRecipient } from "./recipient";
@@ -78,6 +79,20 @@ export function renewalSuppression(input: {
 const acceptedNotice = z.object({ ErrorCode: z.literal(0), MessageID: z.string().min(1) });
 const rejectedNotice = z.object({ ErrorCode: z.number().int().positive() });
 
+// The cron and the transport must independently verify the same sender.
+export function renewalSendingEnabled(env: Record<string, string | undefined> = process.env) {
+  return (
+    env["EGGHEAD_RENEWAL_SEND_ENABLED"] === "true" &&
+    isEmailDeliveryEnabled(env["SEND_EMAILS"]) &&
+    env["EGGHEAD_RUNTIME"] === "production" &&
+    env["VERCEL_ENV"] === "production" &&
+    env["VERCEL_PROJECT_ID"] === WEB_PROJECT &&
+    (env["VERCEL_PROJECT_NAME"] === undefined || env["VERCEL_PROJECT_NAME"] === "egghead-web") &&
+    env["VERCEL_PROJECT_PRODUCTION_URL"] !== "beta.egghead.io" &&
+    !isReadOnlyBeta(env)
+  );
+}
+
 /** Separate permission boundary. Generic sendEmail must never acquire this exception.
  * Small provider wiring duplication is deliberate: no override callback can weaken it.
  */
@@ -91,13 +106,7 @@ export async function sendRenewalNotice(input: {
   fetchEmail?: typeof fetch;
 }) {
   // Guard before rendering, DB lookup or network; no disabled recipient previews.
-  if (
-    !input.enabled ||
-    isReadOnlyBeta() ||
-    process.env["EGGHEAD_RENEWAL_SEND_ENABLED"] !== "true" ||
-    !isEmailDeliveryEnabled(process.env["SEND_EMAILS"])
-  )
-    return { status: "disabled" } as const;
+  if (!input.enabled || !renewalSendingEnabled()) return { status: "disabled" } as const;
   const suppressed = renewalSuppression({
     db: input.db,
     key: process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],

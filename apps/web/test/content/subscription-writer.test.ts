@@ -567,6 +567,21 @@ describe("Apex checkout activation", () => {
     expect(subscriptionCheckoutReady(pilot)).toBe(false);
     expect(subscriptionCheckoutReady({ ...pilot, EGGHEAD_LOGIN_ONLY_CANARY: "1" })).toBe(true);
   });
+  it.each([undefined, "false", "true"])(
+    "keeps sales open with renewal sending %s and separate database users",
+    (flag) => {
+      const sales = {
+        ...active,
+        VERCEL_PROJECT_NAME: "egghead-web",
+        EGGHEAD_RENEWAL_SEND_ENABLED: flag,
+        RENEWAL_DATABASE_URL: `mysql://renewal:synthetic@${host}`,
+      };
+      expect(subscriptionCheckoutReady(sales)).toBe(true);
+      const shared = { ...sales, RENEWAL_DATABASE_URL: `mysql://buyer:other@${host}` };
+      expect(() => subscriptionWriterOptions(shared)).toThrow("Membership writer configuration");
+      expect(subscriptionCheckoutReady(shared)).toBe(false);
+    },
+  );
   it.each([
     { VERCEL_ENV: "preview" },
     { VERCEL_PROJECT_NAME: "beta-egghead" },
@@ -580,7 +595,6 @@ describe("Apex checkout activation", () => {
     { AUTH_DATABASE_URL: "mysql://login:synthetic@other.connect.psdb.cloud/egghead" },
     { SEND_EMAILS: "false" },
     { EGGHEAD_FREE_MODE: "1" },
-    { EGGHEAD_RENEWAL_SEND_ENABLED: "true" },
     { EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED: undefined },
     { EGGHEAD_SUBSCRIPTION_WRITER_ENABLED: undefined },
     { NEXT_PUBLIC_APP_URL: "https://egghead.io/" },

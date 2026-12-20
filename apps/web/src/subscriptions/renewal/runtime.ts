@@ -1,20 +1,14 @@
 import mysql from "mysql2/promise";
-import { isReadOnlyBeta } from "../../runtime";
 import { grantDatabaseOptions } from "../grants/mysql-store";
 import { createShadowStripeReader } from "../shadow/stripe-reader";
-import { sendRenewalNotice, renewalSuppression } from "./delivery";
+import { renewalSendingEnabled, sendRenewalNotice, renewalSuppression } from "./delivery";
 import { renewalStripeSubscriptions } from "./stripe";
 import { createRenewalJournal } from "./journal";
 import { renewalRecipient } from "./recipient";
 import type { RenewalDeps, RenewalReadDeps } from "./handler";
 
-export function renewalSendingEnabled(env: Record<string, string | undefined> = process.env) {
-  return (
-    env["EGGHEAD_RENEWAL_SEND_ENABLED"] === "true" &&
-    env["SEND_EMAILS"]?.trim().toLowerCase() === "true" &&
-    !isReadOnlyBeta()
-  );
-}
+export { renewalSendingEnabled };
+
 async function renewalConnection(raw: string) {
   const url = new URL(raw);
   return mysql.createConnection(

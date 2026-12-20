@@ -11,7 +11,8 @@ vi.mock("../../access/erasure-suppression", () => ({
 beforeEach(() => {
   vi.stubEnv("EGGHEAD_RUNTIME", "production");
   vi.stubEnv("VERCEL", undefined);
-  vi.stubEnv("VERCEL_ENV", undefined);
+  vi.stubEnv("VERCEL_ENV", "production");
+  vi.stubEnv("VERCEL_PROJECT_ID", "prj_T1t8OV2WYbs0KFfbaAPEYKl6OIDC");
   vi.stubEnv("VERCEL_PROJECT_NAME", undefined);
   vi.stubEnv("VERCEL_PROJECT_PRODUCTION_URL", undefined);
   vi.stubEnv("SEND_EMAILS", "true");
@@ -52,11 +53,9 @@ describe("named renewal transport guards", () => {
     ["EGGHEAD_RUNTIME", "beta"],
     ["VERCEL_PROJECT_NAME", "beta-egghead"],
     ["VERCEL_ENV", "preview"],
+    ["VERCEL_PROJECT_ID", "prj_other"],
+    ["VERCEL_PROJECT_PRODUCTION_URL", "beta.egghead.io"],
   ])("off or read-only %s=%s never queries or sends", async (name, value) => {
-    // Beta project metadata deliberately rejects production runtime, so use beta
-    // for that case rather than asserting a configuration error is a mail permit.
-    if (name === "VERCEL_PROJECT_NAME") vi.stubEnv("EGGHEAD_RUNTIME", "beta");
-    if (name === "VERCEL_ENV") vi.stubEnv("EGGHEAD_RUNTIME", "local");
     vi.stubEnv(name, value);
     const { input, execute, fetchEmail } = setup();
     expect(await sendRenewalNotice(input)).toEqual({ status: "disabled" });
