@@ -425,3 +425,30 @@ it.each([
 	const results = await Promise.all([native.send(portal), team.send({ ...adopted, flow: 'cancel' })])
 	expect(results.map((r) => r.status)).toEqual([status, status])
 })
+
+// The live Manage and cancel profiles (Lockjaw's read) carry two features
+// outside the known five, both off; Stripe always returns subscription_pause
+// with a duration. Both portals must still open. This fails if the readback is
+// tightened to a strict or deep-equal shape, which would be an outage.
+const liveExtras = {
+	browser_binding: { enabled: false },
+	subscription_pause: { enabled: false, duration: { interval: 'month', interval_count: 1 } },
+}
+it('opens Manage and Cancel on profiles with the live extra features off', async () => {
+	const [native, team] = await Promise.all([Promise.resolve(fixture()), adoptedFixture()])
+	const withLiveExtras = (asked: string): object => {
+		const row = asked === cancelProfile.id ? cancelProfile : profile
+		return { ...row, features: { ...row.features, ...liveExtras } }
+	}
+	native.getProfile.mockImplementation(async (asked: string) => withLiveExtras(asked))
+	team.getProfile.mockImplementation(async (asked: string) => withLiveExtras(asked))
+	native.plans.mockResolvedValue({ has_more: false, data: [{ ...native.plan, status: 'past_due' }] })
+	team.readPlan.mockResolvedValue({ ...teamPlan, status: 'past_due' })
+	native.openPortal
+		.mockResolvedValueOnce(session)
+		.mockResolvedValueOnce(cancelSession(portal.subscriptionId))
+	team.openPortal.mockResolvedValueOnce(session).mockResolvedValueOnce(cancelSession('sub_adopted'))
+	const nativeResults = [await native.send(portal), await native.send({ ...portal, flow: 'cancel' })]
+	const teamResults = [await team.send(adopted), await team.send({ ...adopted, flow: 'cancel' })]
+	expect([...nativeResults, ...teamResults].map((r) => r.status)).toEqual([200, 200, 200, 200])
+})

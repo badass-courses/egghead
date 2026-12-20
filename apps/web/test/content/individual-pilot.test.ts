@@ -486,3 +486,24 @@ it.each([undefined, "cancel" as const])(
     await expect(membershipPortalConfiguration(stripe, flow)).rejects.toThrow("Unsafe");
   },
 );
+
+// The live Manage and cancel profiles (Lockjaw's read) carry two features
+// outside the known five, both off; Stripe always returns subscription_pause
+// with a duration. Both must still read back. This fails if the schema is
+// tightened to strict or a deep-equal, which would be an outage.
+const liveExtras = {
+  browser_binding: { enabled: false },
+  subscription_pause: { enabled: false, duration: { interval: "month", interval_count: 1 } },
+};
+it("opens Manage and Cancel on profiles with the live extra features off", async () => {
+  const { stripe, settings, open } = fixture();
+  settings.mockImplementation(async (asked: string) => {
+    const row = asked === cancelConfig.id ? cancelConfig : config;
+    return { ...row, features: { ...row.features, ...liveExtras } };
+  });
+  open.mockResolvedValueOnce(portalSession).mockResolvedValueOnce(cancelSession);
+  expect(await membershipPortal(stripe, customer.id, plan.id, "account")).toBe(portalSession.url);
+  expect(await membershipPortal(stripe, customer.id, plan.id, "account", "cancel")).toBe(
+    portalSession.url,
+  );
+});
