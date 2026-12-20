@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getAbility } from "../../src/ability";
 
@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   transaction: vi.fn(),
   edgeWrite: vi.fn(),
   eggheadPgQuery: vi.fn(),
+  refresh: vi.fn(),
   getPost: vi.fn(),
 }));
 vi.mock("server-only", () => ({}));
@@ -34,7 +35,7 @@ vi.mock("@/db", () => {
   };
 });
 vi.mock("@/lib/egghead", () => ({ EGGHEAD_API_V1_BASE_URL: "", getEggheadToken: vi.fn() }));
-vi.mock("@/lib/typesense/post", () => ({ updatePostInTypeSense: vi.fn() }));
+vi.mock("@/lib/typesense/post", () => ({ updatePostInTypeSense: vi.fn(), refreshCourseChildren: mocks.refresh }));
 vi.mock("@/lib/posts/read", () => ({ getPost: mocks.getPost }));
 import {
   updateResourcePosition,
@@ -81,6 +82,8 @@ const move = (current: string, parent: string, resource: string, position = 0, c
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.stubEnv("BUILDER_CB_POSTS", undefined);
+  vi.stubEnv("BUILDER_STRUCTURE_PAUSED", undefined);
   mocks.findMany.mockImplementation(async () => rows);
   mocks.getPost.mockResolvedValue(null);
 });
@@ -165,5 +168,44 @@ describe("updateResourcePosition (single move) uses the same check", () => {
     signIn("alice", "contributor");
     await updateResourcePosition(move("course_a", "course_a", "lesson_a1", 2));
     expect(mocks.edgeWrite).toHaveBeenCalledTimes(1);
+  });
+});
+
+
+afterEach(() => { vi.unstubAllEnvs(); });
+
+it("still mirrors stored tracklist IDs in default mode", async () => {
+  signIn("alice", "contributor");
+  mocks.getPost.mockResolvedValue({ fields: { eggheadPlaylistId: 10 } });
+  mocks.findFirst.mockResolvedValue({ fields: { eggheadLessonId: 20 } });
+  await updateResourcePositions([move("course_a", "course_a", "lesson_a1", 3)]);
+  expect(mocks.eggheadPgQuery).toHaveBeenCalledWith(expect.stringContaining("UPDATE tracklists"), [3, 20, 10]);
+});
+
+describe("CB-only structure", () => {
+  beforeEach(() => {
+    vi.stubEnv("BUILDER_CB_POSTS", "true");
+    vi.stubEnv("BUILDER_CB_INDEX", "true");
+    signIn("alice", "contributor");
+  });
+  it("refuses a forbidden grandchild before writing even the first valid move", async () => {
+    await expect(updateResourcePositions([
+      move("course_a", "course_a", "lesson_a1"),
+      move("course_a", "course_a", "section_a", 1, [
+        move("section_a", "course_a", "lesson_a2", 0, [move("course_a", "section_b", "lesson_a1")]),
+      ]),
+    ])).rejects.toThrow("Unauthorized");
+    expectNoWrites();
+    expect(mocks.refresh).not.toHaveBeenCalled();
+  });
+
+  it("propagates a refresh failure after attempting both parents without a PG fallback", async () => {
+    mocks.refresh.mockRejectedValueOnce(new Error("staged index failed"));
+    await expect(updateResourcePositions([move("course_a", "section_a", "lesson_a1")]))
+      .rejects.toThrow("staged index failed");
+    expect(mocks.edgeWrite).toHaveBeenCalledOnce();
+    expect(mocks.refresh.mock.calls).toEqual([["course_a"], ["section_a"]]);
+    expect(mocks.eggheadPgQuery).not.toHaveBeenCalled();
+    expect(mocks.getPost).not.toHaveBeenCalled();
   });
 });

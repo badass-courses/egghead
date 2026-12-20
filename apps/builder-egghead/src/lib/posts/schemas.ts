@@ -43,6 +43,7 @@ export const PostSchema = ContentResourceSchema.merge(
 			summary: z.string().optional().nullable(),
 			body: z.string().nullable().optional(),
 			state: PostStateSchema.default('draft'),
+			firstPublishedAt: z.union([z.string(), z.number()]).nullish(),
 			visibility: PostVisibilitySchema.default('public'),
 			access: PostAccessSchema.default('pro'),
 			eggheadLessonId: z.coerce.number().nullish(),

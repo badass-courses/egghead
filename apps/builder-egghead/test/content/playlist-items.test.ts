@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getAbility } from "../../src/ability";
 
@@ -7,6 +7,8 @@ const mocks = vi.hoisted(() => ({
   findMany: vi.fn(),
   getPost: vi.fn(),
   edgeDelete: vi.fn(),
+  edgeInsert: vi.fn(),
+  patchIndex: vi.fn(),
   getEggheadToken: vi.fn(),
   fetch: vi.fn(),
   requireCanManageResource: vi.fn(),
@@ -21,15 +23,20 @@ vi.mock("@/server/require-editor", () => ({
 vi.mock("@/db/eggheadPostgres", () => ({ eggheadPgQuery: vi.fn() }));
 vi.mock("@/db", () => ({
   db: {
-    query: { contentResource: { findMany: mocks.findMany } },
+    query: {
+      contentResource: { findMany: mocks.findMany, findFirst: () => ({ ...stored[0], resources: [] }) },
+      contentResourceResource: { findFirst: () => ({ resourceOfId: "course_a", resourceId: "lesson_a" }) },
+    },
+    insert: () => ({ values: mocks.edgeInsert }),
     delete: () => ({ where: mocks.edgeDelete }),
   },
 }));
 vi.mock("@/lib/egghead", () => ({ EGGHEAD_API_V1_BASE_URL: "", getEggheadToken: mocks.getEggheadToken }));
-vi.mock("@/lib/typesense/post", () => ({ updatePostInTypeSense: vi.fn() }));
+vi.mock("@/lib/typesense/post", () => ({ updatePostInTypeSense: mocks.patchIndex }));
 vi.mock("@/lib/posts/read", () => ({ getPost: mocks.getPost }));
 import {
   addEggheadLessonToPlaylist,
+  addResourceToResource,
   removeEggheadLessonFromPlaylist,
   removePostFromCoursePost,
 } from "../../src/lib/posts/playlists";
@@ -76,6 +83,8 @@ const egghead = () =>
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.stubEnv("BUILDER_CB_POSTS", undefined);
+  vi.stubEnv("BUILDER_STRUCTURE_PAUSED", undefined);
   // The real where-clause is opaque here; return every stored row, which is
   // the worst case for the check (it must pick the right ones by id).
   mocks.findMany.mockImplementation(async () => stored);
@@ -83,6 +92,30 @@ beforeEach(() => {
   mocks.getEggheadToken.mockResolvedValue("token");
   mocks.fetch.mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
   vi.stubGlobal("fetch", mocks.fetch);
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
+
+it("the single editor action still mirrors a default-mode add exactly once", async () => {
+  signIn("alice", "contributor");
+  await addResourceToResource({ parentResourceId: "course_a", resource: { id: "lesson_a" } });
+  expect(mocks.edgeInsert).toHaveBeenCalledTimes(1);
+  expect(mocks.patchIndex).toHaveBeenCalledWith("100", expect.objectContaining({ belongs_to_resource: 10 }));
+  expect(egghead()).toEqual([expect.objectContaining({ url: expect.stringContaining("/playlists/10/items/add") })]);
+});
+
+it("the Rails helpers cannot load a token or fetch in CB mode", async () => {
+  vi.stubEnv("BUILDER_CB_POSTS", "true");
+  vi.stubEnv("BUILDER_CB_INDEX", "true");
+  signIn("alice", "contributor");
+  const item = { parentResourceId: "course_a", resourceId: "lesson_a" };
+  await addEggheadLessonToPlaylist(item);
+  await removeEggheadLessonFromPlaylist(item);
+  expect(mocks.getEggheadToken).not.toHaveBeenCalled();
+  expect(mocks.fetch).not.toHaveBeenCalled();
 });
 
 describe("addEggheadLessonToPlaylist checks both stored rows (sec-20261214-041)", () => {

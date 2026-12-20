@@ -340,6 +340,7 @@ describe("Builder creation", () => {
       expect(action.id).not.toBe(device.id);
       for (const post of [action, device]) {
         expect(post).toMatchObject({ createdById: "writer", fields: { state: "draft", postType } });
+        expect(post.fields.access).toBe(postType === "course" ? "pro" : "free");
         expect(post.fields.eggheadLessonId).toBeUndefined();
         expect(post.fields.eggheadPlaylistId).toBeUndefined();
         expect(post.currentVersionId).toBe(`version~${generateContentHash(post)}`);

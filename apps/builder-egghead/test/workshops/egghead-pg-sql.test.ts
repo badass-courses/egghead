@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest'
 
 import {
 	buildTracklistReorderQuery,
+	flattenPositions,
 	PositionInputSchema,
 } from '../../src/lib/posts/position-input'
 
@@ -27,6 +28,16 @@ describe('legacy egghead Postgres queries', () => {
 		expect(PositionInputSchema.safeParse([{ ...item, position: 2 }]).success).toBe(
 			true,
 		)
+	})
+
+	it('validates and flattens the complete nested CB move before writing', () => {
+		const move = { currentParentResourceId: 'a', parentResourceId: 'b', resourceId: 'one', position: 0 }
+		const nested = (position: number) => [{ ...move, children: [
+			{ ...move, resourceId: 'two', children: [{ ...move, resourceId: 'three', position }] },
+		] }]
+		expect(PositionInputSchema.safeParse(nested(-1)).success).toBe(false)
+		expect(flattenPositions(PositionInputSchema.parse(nested(1))).map((row) => row.resourceId))
+			.toEqual(['one', 'two', 'three'])
 	})
 
 	it('keeps hostile values out of the tracklist SQL text', () => {
