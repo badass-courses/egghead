@@ -31,11 +31,11 @@ export type NativeSignupWelcomeDeps = {
   readonly now: () => Date;
 };
 
-/** Where the welcome click lands: the sign-in button, then home. No email in the URL. */
-export function welcomeSignInUrl(origin: string, secret: string) {
+/** Where the welcome click lands: the sign-in button, then home or the team roster. No email in the URL. */
+export function welcomeSignInUrl(origin: string, secret: string, team = false) {
   const url = new URL("/signin/link", origin);
   url.searchParams.set("t", secret);
-  url.searchParams.set("next", "/");
+  url.searchParams.set("next", team ? "/team" : "/");
   return url.href;
 }
 
@@ -50,6 +50,7 @@ export function welcomeSignInUrl(origin: string, secret: string) {
 export async function sendNativeSignupWelcome(
   userId: string,
   deps: NativeSignupWelcomeDeps = runtimeNativeSignupWelcomeDeps(),
+  team = false,
 ): Promise<WelcomeOutcome> {
   if (!deps.authEnabled()) {
     console.info(SIGNUP_WELCOME_SKIPPED);
@@ -67,7 +68,7 @@ export async function sendNativeSignupWelcome(
         kind: "welcome",
         to: email,
         from: deps.from(),
-        url: welcomeSignInUrl(deps.origin(), secret),
+        url: welcomeSignInUrl(deps.origin(), secret, team),
       }),
     );
     return "sent";
@@ -79,9 +80,14 @@ export async function sendNativeSignupWelcome(
 
 /** The worker's welcome step: only a native signup's announced seat sends one. */
 export async function welcomeAnnouncedSignup(
-  rows: { readonly userId: string; readonly signup?: "native" | undefined },
+  rows: {
+    readonly userId: string;
+    readonly signup?: "native" | undefined;
+    readonly team?: boolean | undefined;
+  },
   run: (name: string, work: () => Promise<WelcomeOutcome>) => Promise<WelcomeOutcome>,
-  send: (userId: string) => Promise<WelcomeOutcome> = sendNativeSignupWelcome,
+  send: (userId: string) => Promise<WelcomeOutcome> = (id) =>
+    sendNativeSignupWelcome(id, undefined, rows.team === true),
 ): Promise<WelcomeOutcome | "not-native"> {
   if (rows.signup !== "native") return "not-native";
   return run("send native signup welcome", () => send(rows.userId));

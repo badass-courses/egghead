@@ -1,3 +1,15 @@
+import { headers } from "next/headers";
+import { parseTeamSelection } from "@egghead/core/team-offer";
+import { Button } from "@egghead/ui/button";
+import { TeamFields, TeamTotal } from "../../pricing/team-review";
+import { nativeSignupStartAvailable } from "../../../signup/native-signup-runtime";
+import {
+  currentTeamQuote,
+  reviewTerms,
+  teamCountry,
+  teamEntryReady,
+} from "../../../subscriptions/team-review";
+import { TEAM_PRICING, teamPricing } from "../../../subscriptions/team-pricing";
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { Suspense } from "react";
@@ -30,6 +42,54 @@ function Panel({ children }: { children: React.ReactNode }) {
  */
 async function SignupCheckoutBody({ searchParams }: Props) {
   const query = await searchParams;
+  if (
+    query["checkout"] !== undefined ||
+    query["quantity"] !== undefined ||
+    query["seats"] !== undefined
+  ) {
+    const choice = parseTeamSelection({ interval: query["plan"], quantity: query["quantity"] });
+    if (
+      query["checkout"] !== "team" ||
+      !choice ||
+      query["seats"] !== undefined ||
+      query["interval"] !== undefined
+    )
+      redirect(TEAM_PRICING + "&error=invalid-seats");
+    const pricing = teamPricing(choice);
+    if (
+      !teamEntryReady() ||
+      !nativeSignupStartAvailable(process.env) ||
+      (await getCurrentUser())?.id
+    )
+      redirect(pricing);
+    const token = query["t"];
+    if (typeof token !== "string" || !token || query["expired"] !== undefined)
+      redirect(pricing + "&error=expired");
+    const quote = currentTeamQuote(choice, teamCountry(await headers()));
+    const products = await getActiveMembershipProducts();
+    if (
+      !quote ||
+      !products.some((product) =>
+        membershipPrices(product).some((price) => proOffer(price) === choice.interval),
+      )
+    )
+      redirect(pricing + "&error=changed");
+    const review = reviewTerms(quote);
+    return (
+      <>
+        <h1 className="text-3xl font-black">Review your team plan</h1>
+        <TeamTotal review={review} />
+        <form action={continueNativeSignupCheckout}>
+          <input name="t" type="hidden" value={token} />
+          <TeamFields review={review} />
+          <Button type="submit">Continue to payment</Button>
+        </form>
+        <Link className="underline" href={pricing}>
+          Change seats or billing interval
+        </Link>
+      </>
+    );
+  }
   const plan = individualPlan(query["plan"]);
   if (!subscriptionCheckoutReady() || !isNativeSignupEnabled(process.env))
     redirect(individualPricing(plan));

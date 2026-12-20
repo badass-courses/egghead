@@ -1,4 +1,6 @@
 import type { Metadata } from "next";
+import { teamEntryReady } from "../../subscriptions/team-review";
+import { TEAM_PRICING } from "../../subscriptions/team-pricing";
 import Link from "next/link";
 import { isEggheadFreeMode } from "../../free-mode";
 import { redirect } from "next/navigation";
@@ -119,7 +121,7 @@ async function TeamContent({ searchParams }: { searchParams: Promise<TeamSearchP
           </div>
           <Link
             className="press inline-flex items-center justify-center rounded-full border border-yolk-shadow/40 bg-yolk-grad px-9 pt-[17px] pb-[15px] text-lg font-extrabold text-yolk-foreground shadow-btn hover:shadow-btn-hover"
-            href="/pricing"
+            href={teamEntryReady() ? TEAM_PRICING : "/pricing"}
           >
             View team plans
           </Link>

@@ -4,12 +4,20 @@ import Link from "next/link";
 import { useState } from "react";
 import { Button } from "@egghead/ui/button";
 
+import { teamSignIn, type TeamReview } from "../../subscriptions/team-pricing";
+import { TeamFields } from "./team-review";
 import { startNativeSignup } from "./actions";
 import { individualSignIn } from "../../subscriptions/individual-pricing";
 import type { ProInterval } from "../../subscriptions/public-offer";
 
 /** Enter, then confirm: nothing is sent until the buyer has seen the address. */
-export function NativeSignupForm({ plan }: { plan: ProInterval | null | undefined }) {
+export function NativeSignupForm({
+  plan,
+  team,
+}: {
+  team?: TeamReview;
+  plan: ProInterval | null | undefined;
+}) {
   const [email, setEmail] = useState("");
   const [confirming, setConfirming] = useState(false);
   const shown = email.trim();
@@ -18,7 +26,11 @@ export function NativeSignupForm({ plan }: { plan: ProInterval | null | undefine
       <form action={startNativeSignup} className="grid gap-3">
         <input name="email" type="hidden" value={shown} />
         <input name="confirmed" type="hidden" value="1" />
-        {plan ? <input name="plan" type="hidden" value={plan} /> : null}
+        {team ? (
+          <TeamFields review={team} />
+        ) : plan ? (
+          <input name="plan" type="hidden" value={plan} />
+        ) : null}
         <p className="text-sm font-semibold">
           We&rsquo;ll email a link to continue to <strong className="break-all">{shown}</strong>.
         </p>
@@ -55,7 +67,10 @@ export function NativeSignupForm({ plan }: { plan: ProInterval | null | undefine
       <Button className="w-full" size="lg" type="submit">
         Continue
       </Button>
-      <Link className="text-center text-sm underline" href={individualSignIn(plan)}>
+      <Link
+        className="text-center text-sm underline"
+        href={team ? teamSignIn(team) : individualSignIn(plan)}
+      >
         Already have an account? Sign in
       </Link>
     </form>

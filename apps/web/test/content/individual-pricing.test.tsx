@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   products: vi.fn(),
   start: vi.fn(),
   ready: vi.fn(),
+  production: vi.fn(),
   headers: vi.fn(),
 }));
 vi.mock("next/headers", () => ({
@@ -42,7 +43,9 @@ vi.mock("../../src/subscriptions/request-checkout", () => ({
   subscriptionCheckoutAtRequest: mocks.ready,
 }));
 vi.mock("../../src/subscriptions/checkout", () => ({ createMembershipCheckout: mocks.start }));
-vi.mock("../../src/subscriptions/production", () => ({ productionWriterRequested: () => true }));
+vi.mock("../../src/subscriptions/production", () => ({
+  productionWriterRequested: mocks.production,
+}));
 vi.mock("../../src/subscriptions/write-policy", () => ({ membershipWritesAllowed: () => true }));
 vi.mock("../../src/subscriptions/status", () => ({
   getCurrentSubscriptionForUser: async () => null,
@@ -119,6 +122,7 @@ beforeEach(() => {
   mocks.coverage.mockResolvedValue(false);
   mocks.products.mockResolvedValue([product]);
   mocks.ready.mockReturnValue(true);
+  mocks.production.mockReturnValue(true);
   vi.stubEnv("EGGHEAD_RUNTIME", "production");
   vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead-web.vercel.app");
   mocks.headers.mockResolvedValue(
@@ -422,3 +426,26 @@ it("quotes a signed-in offer, conveys renewal terms, and rejects stacked submiss
   await expect(startSubscriptionCheckout(fields)).rejects.toThrow("invalid-product");
   expect(mocks.start).toHaveBeenCalledOnce();
 });
+
+it.each([undefined, "0", "true"])(
+  "keeps the classic /pricing picker and multi-seat checkout with team flag %s",
+  async (flag) => {
+    vi.stubEnv("EGGHEAD_TEAM_CHECKOUT_ENABLED", flag);
+    mocks.production.mockReturnValue(false);
+    mocks.user.mockResolvedValue({ id: "buyer", email: "buyer@example.invalid" });
+    const html = await page({});
+    expect(html).toContain('id="subscription-seats"');
+    expect(html).toContain("2+ seats create a team account.");
+    expect(html).not.toContain('name="orderKey"');
+    const classic = form("annual", 710);
+    classic.delete("checkout");
+    classic.set("quantity", "5");
+    mocks.start.mockResolvedValue({ status: "created", url: "https://checkout.stripe.com/legacy" });
+    await expect(startSubscriptionCheckout(classic)).rejects.toThrow(
+      "redirect:https://checkout.stripe.com/legacy",
+    );
+    expect(mocks.start).toHaveBeenCalledWith(
+      expect.objectContaining({ quantity: 5, offer: null, quotedCents: "71000" }),
+    );
+  },
+);

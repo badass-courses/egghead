@@ -1,3 +1,4 @@
+import { teamPricing, type TeamSelection } from "../subscriptions/team-pricing";
 import type { ProInterval } from "../subscriptions/public-offer";
 import { classicPricing, individualPricing } from "../subscriptions/individual-pricing";
 import type { IssueCheckoutLink } from "./native-signup-intent-store";
@@ -29,18 +30,35 @@ export type SignupStartPlan =
   | { readonly kind: "payment_received" };
 
 /** Where a continue-to-checkout click lands. The token is the only identity. */
-export function signupCheckoutUrl(origin: string, linkToken: string, plan: ProInterval | null) {
+export function signupCheckoutUrl(
+  origin: string,
+  linkToken: string,
+  plan: ProInterval | null,
+  team?: TeamSelection,
+) {
   const url = new URL("/signup/checkout", origin);
   url.searchParams.set("t", linkToken);
-  if (plan) url.searchParams.set("plan", plan);
+  if (team) {
+    url.searchParams.set("checkout", "team");
+    url.searchParams.set("quantity", String(team.quantity));
+    url.searchParams.set("plan", team.interval);
+  } else if (plan) url.searchParams.set("plan", plan);
   return url.href;
 }
 
 /** Where a sign-in click lands; after sign-in it returns to the pricing page. */
-export function signInLinkUrl(origin: string, secret: string, plan: ProInterval | null) {
+export function signInLinkUrl(
+  origin: string,
+  secret: string,
+  plan: ProInterval | null,
+  team?: TeamSelection,
+) {
   const url = new URL("/signin/link", origin);
   url.searchParams.set("t", secret);
-  url.searchParams.set("next", individualPricing(plan, "resume"));
+  url.searchParams.set(
+    "next",
+    team ? teamPricing(team) + "&resume=1" : individualPricing(plan, "resume"),
+  );
   return url.href;
 }
 
@@ -55,11 +73,14 @@ export async function planSignupStartEmail(
   input: {
     readonly emailNormalized: string;
     readonly plan: ProInterval | null;
+    readonly team?: TeamSelection;
     readonly origin: string;
   },
   deps: SignupStartPlanDeps,
 ): Promise<SignupStartPlan> {
-  const rails = { kind: "rails_checkout", url: classicPricing(input.plan) } as const;
+  const rails = input.team
+    ? ({ kind: "team_support", url: new URL("/checkout/support", input.origin).href } as const)
+    : ({ kind: "rails_checkout", url: classicPricing(input.plan) } as const);
   const route = await deps.route(input.emailNormalized);
   if (route.kind === "rails") return rails;
   const now = deps.now();
@@ -67,7 +88,7 @@ export async function planSignupStartEmail(
     const userId = await deps.existingUserId(input.emailNormalized);
     if (!userId) return rails;
     const secret = await deps.issueSignInLink({ userId, now });
-    return { kind: "sign_in", url: signInLinkUrl(input.origin, secret, input.plan) };
+    return { kind: "sign_in", url: signInLinkUrl(input.origin, secret, input.plan, input.team) };
   }
   if (!(await deps.intentStoreReady())) return rails;
   const issued = await deps.issueCheckoutLink({
@@ -83,12 +104,17 @@ export async function planSignupStartEmail(
     if (!userId) return rails;
     return {
       kind: "sign_in",
-      url: signInLinkUrl(input.origin, await deps.issueSignInLink({ userId, now }), input.plan),
+      url: signInLinkUrl(
+        input.origin,
+        await deps.issueSignInLink({ userId, now }),
+        input.plan,
+        input.team,
+      ),
     };
   }
   return {
     kind: "continue_checkout",
-    url: signupCheckoutUrl(input.origin, issued.linkToken, input.plan),
+    url: signupCheckoutUrl(input.origin, issued.linkToken, input.plan, input.team),
   };
 }
 

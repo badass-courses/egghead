@@ -1,5 +1,7 @@
 "use client";
 
+import { TEAM_INQUIRY, teamSignIn, type TeamReview } from "../../subscriptions/team-pricing";
+import { TeamFields, TeamTotal } from "./team-review";
 import Link from "next/link";
 import { useState } from "react";
 import { Button } from "@egghead/ui/button";
@@ -295,6 +297,86 @@ export function SubscriptionOptions({
           ) : null}
         </ul>
       </div>
+    </article>
+  );
+}
+
+export function TeamOptions({
+  plans,
+  initialPlan,
+  seats,
+  signedIn,
+  nativeSignup,
+}: {
+  plans: { interval: ProInterval; rates: Record<string, TeamReview> }[];
+  initialPlan: ProInterval | null;
+  seats: string;
+  signedIn: boolean;
+  nativeSignup: boolean;
+}) {
+  const [interval, setBillingInterval] = useState(initialPlan);
+  const [raw, setRaw] = useState(seats);
+  const plan = plans.find((row) => row.interval === interval);
+  const review = /^[1-9]\d{0,2}$/.test(raw) ? plan?.rates[raw] : undefined;
+  const invalid = !/^(?:[2-9]|[1-9]\d|100)$/.test(raw);
+  return (
+    <article className="mx-auto grid w-full max-w-[32rem] gap-5 rounded-2xl border border-border p-6 text-center">
+      <h2 className="text-2xl font-black">Team Pro</h2>
+      <fieldset className="flex flex-wrap justify-center gap-4">
+        <legend className="mb-2 font-bold">Billing interval</legend>
+        {plans.map((row) => (
+          <label key={row.interval} className="capitalize">
+            <input
+              type="radio"
+              name="team-interval"
+              aria-label={row.interval}
+              checked={interval === row.interval}
+              onChange={() => setBillingInterval(row.interval)}
+            />{" "}
+            {row.interval}
+          </label>
+        ))}
+      </fieldset>
+      <label className="font-bold">
+        Seats including you{" "}
+        <input
+          className="w-24 rounded border border-border-strong bg-background p-2 text-center"
+          aria-invalid={invalid}
+          aria-label="Seats including you"
+          inputMode="numeric"
+          value={raw}
+          onChange={(event) => setRaw(event.currentTarget.value)}
+        />
+      </label>
+      {invalid ? <p role="alert">Enter a whole number from 2 to 100 seats.</p> : null}
+      {!plan ? <p role="alert">Choose an available billing interval to see your total.</p> : null}
+      {Number(raw) >= 30 ? (
+        <a href={TEAM_INQUIRY} className="underline">
+          Ask about invoicing or a larger team
+        </a>
+      ) : null}
+      {review ? (
+        <>
+          <TeamTotal review={review} />
+          {signedIn ? (
+            <form action={startSubscriptionCheckout}>
+              <TeamFields review={review} />
+              <Button type="submit" size="lg">
+                Subscribe for {review.quantity} seats
+              </Button>
+            </form>
+          ) : nativeSignup ? (
+            <NativeSignupForm plan={review.interval} team={review} />
+          ) : (
+            <Link className="underline" href={teamSignIn(review)}>
+              Sign in to subscribe
+            </Link>
+          )}
+        </>
+      ) : null}
+      <Link className="underline" href="/checkout/support">
+        Get help with a payment
+      </Link>
     </article>
   );
 }

@@ -1,3 +1,4 @@
+import type { TeamSelection } from "../subscriptions/team-pricing";
 import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
 import {
@@ -72,6 +73,7 @@ export async function deferSignupStart(
   input: {
     readonly emailNormalized: string;
     readonly plan: ProInterval | null;
+    readonly team?: TeamSelection;
     readonly origin: string;
   },
   deps: () => SignupStartPlanDeps,

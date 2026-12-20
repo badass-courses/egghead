@@ -564,6 +564,9 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     "egghead-for-teams.tsx",
     "/egghead-for-teams",
     redirect("egghead-for-teams", "/pricing"),
+    {
+      note: "Team checkout builds route this through the pricing proxy to /pricing?checkout=team.",
+    },
   ),
   page(
     "/email-change-request/[token]",
@@ -597,6 +600,9 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     "pricing/email/index.tsx",
     "/pricing/email",
     redirect("pricing-email", "/pricing"),
+    {
+      note: "Team checkout builds preserve only the approved plan and seat hints in the pricing proxy.",
+    },
   ),
   page("/confirm", "confirm.tsx", "/confirm", redirect("confirm", "/profile")),
   page("/confirmed", "confirmed.tsx", "/confirmed", redirect("confirmed", "/profile")),

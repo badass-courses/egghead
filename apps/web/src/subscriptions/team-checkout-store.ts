@@ -32,6 +32,7 @@ import { retryLockConflicts, type Transaction } from "./store";
 import { lockIdentity, lockOrganization, personalOrgId } from "./team-attempt-store";
 import { readPaymentPin } from "./team-attempt";
 import { holdTeam, verifyTeamPurchase, type VerifiedTeam } from "./team-fulfillment";
+import { productionWriterRequested } from "./production";
 import { assertTeamWritesAllowed } from "./write-policy";
 
 function collision(): never {
@@ -195,7 +196,9 @@ export async function fulfillTeamCheckout(
   deps: NativeFulfillmentDeps = runtimeNativeFulfillmentDeps(),
 ) {
   assertTeamWritesAllowed();
-  if (signed.livemode || deps.live) holdTeam();
+  // A sale pause must never interrupt delivery. Keep the team writer gate
+  // and require both the verified event and the reader to match its mode.
+  if (signed.livemode !== deps.live || deps.live !== productionWriterRequested()) holdTeam();
   const team = verifyTeamPurchase(signed, snapshot, expanded);
   const { buyer, email, receipt } = team;
   const identity = await deps.identityHmac(email);

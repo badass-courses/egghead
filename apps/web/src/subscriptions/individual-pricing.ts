@@ -25,6 +25,12 @@ export function individualSignIn(plan?: ProInterval | null, intent: "start" | "r
 // Only the initial visit may offer signup elsewhere. If a submitted form
 // lost its session, return to that plan without offering another payment.
 export function membershipLogin(callback: string) {
+  if (
+    /^\/pricing\?checkout=team&plan=(monthly|quarterly|annual)&quantity=([2-9]|[1-9]\d|100)&resume=1$/.test(
+      callback,
+    )
+  )
+    return { signup: null };
   for (const plan of [null, "monthly", "quarterly", "annual"] as const) {
     if (callback === individualPricing(plan)) return { signup: classicPricing(plan) };
     if (callback === individualPricing(plan, "resume")) return { signup: null };

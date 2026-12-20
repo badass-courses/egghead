@@ -1,5 +1,6 @@
 "use server";
 
+import { teamAction } from "../../pricing/team-action";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { getCurrentUser } from "../../../coursebuilder/current-user";
@@ -28,6 +29,8 @@ const SIGNUP_CHECKOUT_FAILURE =
  */
 export async function continueNativeSignupCheckout(formData: FormData) {
   if (isEggheadFreeMode()) redirect("/courses");
+  if (formData.has("orderKey") || formData.getAll("checkout").includes("team"))
+    await teamAction(formData, "guest");
   const plan = individualPlan(formData.get("plan"));
   if (!subscriptionCheckoutReady() || !isNativeSignupEnabled(process.env))
     redirect(individualPricing(plan));

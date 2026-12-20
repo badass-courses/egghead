@@ -289,32 +289,7 @@ export async function verifyHostedMembershipPrice({
   return { stripePrice, merchantProduct };
 }
 
-/** Validates a selected active membership and starts its hosted Stripe Checkout session. */
-export async function createMembershipCheckout(input: {
-  user: { id: string; email: string };
-  productId: string;
-  priceId: string;
-  quantity: number;
-  offer?: unknown;
-  quotedCents?: unknown;
-  discount?: unknown;
-  requestOrigin: string | null;
-  country: string;
-}) {
-  assertMembershipWritesAllowed();
-  if (
-    !subscriptionCheckoutReady() ||
-    (productionWriterRequested() && !isIndividualSelection(input.offer, input.quantity))
-  )
-    return { status: "refused", reason: "checkout-closed" } as const;
-  const { user, productId, priceId, quantity, country } = input;
-  if (
-    input.discount !== undefined &&
-    (productId !== PRO_PRODUCT ||
-      !isIndividualSelection(input.offer, quantity) ||
-      process.env["EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED"] !== "1")
-  )
-    return { status: "refused", reason: "invalid-product" } as const;
+export async function membershipBuyerRefusal(user: { id: string; email: string }) {
   await assertCheckoutNotErasureSentinel(user);
   if (!user.email || !z.email().safeParse(user.email).success) {
     return { status: "refused", reason: "missing-email" } as const;
@@ -343,11 +318,77 @@ export async function createMembershipCheckout(input: {
   if (await hasLibraryAccess(user.id))
     return { status: "refused", reason: "already-covered" } as const;
 
+  return null;
+}
+
+export async function membershipCheckoutCustomer(
+  services: MembershipServices,
+  user: { id: string; email: string },
+  merchantAccountId: string,
+) {
+  const { adapter, db, configuration, payments } = services;
+  return getCheckoutCustomer({
+    user: { id: user.id, email: user.email },
+    merchantAccountId,
+    live: configuration.live,
+    adapter: {
+      getMerchantCustomerForUserId: async (userId) => {
+        const mapping = await db.query.merchantCustomer.findFirst({
+          where: and(
+            eq(merchantCustomer.userId, userId),
+            eq(merchantCustomer.merchantAccountId, merchantAccountId),
+          ),
+        });
+        return mapping ? { ...mapping, status: mapping.status ?? 0 } : null;
+      },
+      createMerchantCustomer: adapter.createMerchantCustomer.bind(adapter),
+    },
+    customers: configuration.live
+      ? builderCustomers(payments.stripe, user.id)
+      : payments.stripe.customers,
+    findCustomerOwner: async (resolvedCustomerId) => {
+      const saved = await db.query.merchantCustomer.findFirst({
+        where: eq(merchantCustomer.identifier, resolvedCustomerId),
+      });
+      return saved ? { userId: saved.userId } : null;
+    },
+  });
+}
+
+/** Validates a selected active membership and starts its hosted Stripe Checkout session. */
+export async function createMembershipCheckout(input: {
+  user: { id: string; email: string };
+  productId: string;
+  priceId: string;
+  quantity: number;
+  offer?: unknown;
+  quotedCents?: unknown;
+  discount?: unknown;
+  requestOrigin: string | null;
+  country: string;
+}) {
+  assertMembershipWritesAllowed();
+  if (
+    !subscriptionCheckoutReady() ||
+    input.offer === "team" ||
+    (productionWriterRequested() && !isIndividualSelection(input.offer, input.quantity))
+  )
+    return { status: "refused", reason: "checkout-closed" } as const;
+  const { user, productId, priceId, quantity, country } = input;
+  if (
+    input.discount !== undefined &&
+    (productId !== PRO_PRODUCT ||
+      !isIndividualSelection(input.offer, quantity) ||
+      process.env["EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED"] !== "1")
+  )
+    return { status: "refused", reason: "invalid-product" } as const;
+  const refusal = await membershipBuyerRefusal(user);
+  if (refusal) return refusal;
   if (!subscriptionCheckoutQuantitySchema.safeParse(quantity).success)
     return { status: "refused", reason: "invalid-seats" } as const;
   const services = getMembershipServices();
   if (!services) return { status: "refused", reason: "not-configured" } as const;
-  const { adapter, payments, configuration, db } = services;
+  const { payments, configuration, db } = services;
   const product = await getActiveMembershipProduct(productId);
 
   const price = product?.prices.find((candidate) => candidate.id === priceId);
@@ -414,32 +455,11 @@ export async function createMembershipCheckout(input: {
       priceId,
       volume,
     });
-    const customerId = await getCheckoutCustomer({
-      user: { id: user.id, email: user.email },
-      merchantAccountId: merchantProduct.merchantAccountId,
-      live: configuration.live,
-      adapter: {
-        getMerchantCustomerForUserId: async (userId) => {
-          const mapping = await db.query.merchantCustomer.findFirst({
-            where: and(
-              eq(merchantCustomer.userId, userId),
-              eq(merchantCustomer.merchantAccountId, merchantProduct.merchantAccountId),
-            ),
-          });
-          return mapping ? { ...mapping, status: mapping.status ?? 0 } : null;
-        },
-        createMerchantCustomer: adapter.createMerchantCustomer.bind(adapter),
-      },
-      customers: configuration.live
-        ? builderCustomers(payments.stripe, user.id)
-        : payments.stripe.customers,
-      findCustomerOwner: async (resolvedCustomerId) => {
-        const saved = await db.query.merchantCustomer.findFirst({
-          where: eq(merchantCustomer.identifier, resolvedCustomerId),
-        });
-        return saved ? { userId: saved.userId } : null;
-      },
-    });
+    const customerId = await membershipCheckoutCustomer(
+      services,
+      user,
+      merchantProduct.merchantAccountId,
+    );
     const order = {
       ...(terms ? { discount: { coupon: terms.coupon, snapshot: JSON.stringify(terms) } } : {}),
       userId: user.id,
