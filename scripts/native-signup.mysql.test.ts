@@ -1032,7 +1032,7 @@ void test("PR 172 H6: recording a session never shortens an expiry a start refre
 });
 
 // The new payment writer shares the existing physical signup schema and pool.
-const { reservePaymentAttempt, advancePaymentAttempt } =
+const { reservePaymentAttempt, advancePaymentAttempt, pinTeamExpiry } =
   await import("../apps/web/src/subscriptions/team-attempt-store");
 const { paymentKeys } = await import("../apps/web/src/subscriptions/team-attempt");
 const { runNativeSignupRetention } =
@@ -1138,6 +1138,27 @@ void test("one normalized buyer, four competing checkout paths and a stale guest
   assert.equal((await issue(b.id, NOW, b.email)).kind, "fulfilled");
   assert.equal((await intent(b.id))?.email, null);
   assert.equal(await observe(winner.attempt, observation(winner.attempt)), "pay_open");
+});
+
+void test("guarded team readback commits the session, open state and provider expiry together", async () => {
+  const buyer = await paymentBuyer("provider-expiry");
+  await buyer.register();
+  const start = await buyer.signed(team());
+  assert.equal(start.kind, "create");
+  const expiresAt = Math.floor(NOW.getTime() / 1000) + 1800;
+  const session = { ...observation(start.attempt), expiresAt };
+  assert.equal(await observe(start.attempt, session), "pay_open");
+  const [stored] = await db.query(
+    "SELECT state, sessionId, sessionExpiresAt FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
+    [buyer.id],
+  );
+  assert.deepEqual(stored, [
+    {
+      state: "pay_open",
+      sessionId: session.sessionId,
+      sessionExpiresAt: new Date(expiresAt * 1000),
+    },
+  ]);
 });
 
 void test("signed-in starts need no tokens, survive lost replies and cannot reuse a timed-out legacy reservation", async () => {
@@ -1439,4 +1460,27 @@ void test("a parked payment needs a session-bound audited decision, even after r
       resolvedAt: late,
     })),
   );
+});
+
+void test("slow preflight cannot consume Stripe's minimum lifetime and retries keep the winner", async () => {
+  const b = await paymentBuyer("slow-preflight");
+  await b.register();
+  const start = await b.signed(team());
+  assert.ok(start.kind === "create");
+  const afterPreflight = new Date(NOW.getTime() + 120000);
+  const first = await pinTeamExpiry(writer, start.attempt, undefined, () => afterPreflight);
+  assert.equal(first, afterPreflight.getTime() / 1000 + 1860);
+  const retry = await b.signed(team(), afterPreflight);
+  assert.ok(retry.kind === "recover");
+  assert.equal(
+    await pinTeamExpiry(
+      writer,
+      retry.attempt,
+      undefined,
+      () => new Date(afterPreflight.getTime() + 25000),
+    ),
+    first,
+  );
+  assert.deepEqual(paymentKeys(retry.attempt), paymentKeys(start.attempt));
+  assert.equal(await pinTeamExpiry(writer, start.attempt, undefined, () => late), null);
 });

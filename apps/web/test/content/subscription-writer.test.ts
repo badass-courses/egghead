@@ -6,9 +6,15 @@ import {
   sealMembershipReply,
   MEMBER_PATH,
 } from "@egghead/core/membership-request";
-import { membershipCustomerMetadata } from "@egghead/core/membership-offer";
+import { quoteTeam, teamOrderKey } from "@egghead/core/team-offer";
+import { pinPaymentOrder } from "../../src/subscriptions/team-attempt";
+import { hostedTeamCheckout, membershipCustomerMetadata } from "@egghead/core/membership-offer";
 import {
   builderCheckout,
+  builderTeamCheckout,
+  teamCheckoutEnabled,
+  teamCheckoutRequest,
+  expireBuilderTeamCheckout,
   builderCustomers,
   expireBuilderCheckout,
   builderPortal,
@@ -101,6 +107,15 @@ describe("Production membership activation", () => {
     expect(subscriptionCheckoutReady()).toBe(false);
     vi.stubEnv("SUBSCRIPTION_BUILDER_HMAC_KEY", "a".repeat(64));
     expect(subscriptionCheckoutReady()).toBe(true);
+    for (const value of [undefined, "0", "true"]) {
+      vi.stubEnv("EGGHEAD_TEAM_CHECKOUT_ENABLED", value);
+      expect(teamCheckoutEnabled()).toBe(false);
+    }
+    vi.stubEnv("EGGHEAD_TEAM_CHECKOUT_ENABLED", "1");
+    expect(teamCheckoutEnabled()).toBe(true);
+    vi.stubEnv("EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED", "0");
+    expect(teamCheckoutEnabled()).toBe(false);
+    vi.stubEnv("EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED", "1");
     vi.stubEnv("EGGHEAD_LOGIN_ONLY_CANARY", undefined);
     expect(subscriptionCheckoutReady()).toBe(false);
     vi.stubEnv("EGGHEAD_LOGIN_ONLY_CANARY", "1");
@@ -208,7 +223,185 @@ describe("Payments from the production membership writer", () => {
     send.mockReset();
     vi.stubGlobal("fetch", send);
   });
+  it.each([true, false])(
+    "team checkout verifies signed responses against Stripe and keeps expiry available (signed in %s)",
+    async (signedIn) => {
+      const quote = quoteTeam(
+        { interval: "annual", quantity: 5 },
+        { mode: "live", country: "US", pinnedPrice: "price_annual" },
+      );
+      if (!quote) throw new Error("Missing quote");
+      const attempt = {
+        intentId: order.attempt,
+        userId: signedIn ? buyer.userId : null,
+        identityHmac: "synthetic",
+        attempt: 1,
+        startedAt: new Date(),
+        pin: pinPaymentOrder({ kind: "team", quote }, order.attempt),
+      };
+      const start = {
+        buyer: signedIn ? order : { email },
+        attempt,
+        requestOrigin: env.NEXT_PUBLIC_APP_URL,
+      };
+      const input = {
+        ...teamCheckoutRequest(start),
+        expiresAt: Math.floor(Date.now() / 1000) + 1860,
+      };
+      const params = hostedTeamCheckout(input, buyer.customerId);
+      const price = {
+        id: quote.pinnedPrice,
+        product: env.EGGHEAD_PRO_PRODUCT,
+        type: "recurring",
+        billing_scheme: "tiered",
+        tiers_mode: "volume",
+        unit_amount: null,
+        livemode: true,
+        currency: "usd",
+        transform_quantity: null,
+        recurring: { interval: "year", interval_count: 1, usage_type: "licensed" },
+      };
+      const amounts = {
+        amount_subtotal: quote.totalCents,
+        amount_total: quote.totalCents,
+        currency: "usd",
+      };
+      const row = {
+        ...hosted,
+        ...params,
+        ...amounts,
+        created: input.expiresAt - 1800,
+        status: "open",
+        payment_status: "unpaid",
+        total_details: { amount_shipping: null, amount_discount: 0, amount_tax: 0 },
+        line_items: {
+          has_more: false,
+          data: [{ ...amounts, amount_discount: 0, price, quantity: 5 }],
+        },
+      };
+      const retrieve = vi.fn().mockResolvedValue(row);
+      const mapping = vi.fn().mockResolvedValue({
+        userId: buyer.userId,
+        identifier: buyer.customerId,
+        status: 1,
+        merchantAccountId: "merchant",
+      });
+      const services = {
+        configuration: { live: true },
+        adapter: { getMerchantCustomerForUserId: mapping },
+        payments: {
+          stripe: {
+            checkout: { sessions: { retrieve } },
+            customers: { retrieve: vi.fn().mockResolvedValue(customer) },
+          },
+        },
+      };
+      vi.doMock("../../src/subscriptions/database", () => ({ getMembershipDatabase: () => ({}) }));
+      vi.doMock("../../src/subscriptions/team-attempt-store", () => ({
+        pinTeamExpiry: async () => input.expiresAt,
+        personalOrgId: () => order.organizationId,
+      }));
+      vi.doMock("../../src/subscriptions/catalog", () => ({
+        getMembershipServices: () => services,
+        getActiveMembershipProduct: async () => ({ prices: [{ id: quote.localPrice }] }),
+      }));
+      vi.doMock("../../src/subscriptions/volume-price", () => ({
+        resolveProPrice: async () => ({
+          stripePrice: price,
+          merchantProduct: { merchantAccountId: "merchant" },
+        }),
+      }));
+      vi.doMock("../../src/subscriptions/checkout", () => ({
+        verifyHostedMembershipPrice: async () => ({}),
+      }));
+      vi.doMock("../../src/signup/native-signup-runtime", () => ({
+        nativeSignupStartAvailable: () => process.env["EGGHEAD_NATIVE_SIGNUP_ENABLED"] === "1",
+        signupIdentityHmac: async () => attempt.identityHmac,
+      }));
+      configure({
+        EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED: "1",
+        EGGHEAD_SUBSCRIPTION_PRODUCT_ID: "egghead-pro",
+        AUTH_SECRET: "synthetic",
+        AUTH_DATABASE_URL: `mysql://login:synthetic@${host}`,
+        SEND_EMAILS: "true",
+        POSTMARK_API_KEY: "synthetic",
+        POSTMARK_FROM_EMAIL: "synthetic@example.test",
+        SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION: "bpc_synthetic",
+        EGGHEAD_LOGIN_ONLY_CANARY: "1",
+        SUBSCRIPTION_BUILDER_HMAC_KEY: key,
+        EGGHEAD_TEAM_CHECKOUT_ENABLED: undefined,
+        EGGHEAD_NATIVE_SIGNUP_ENABLED: undefined,
+      });
+      await expect(builderTeamCheckout(start)).rejects.toThrow();
+      vi.stubEnv("EGGHEAD_TEAM_CHECKOUT_ENABLED", "1");
+      if (!signedIn) await expect(builderTeamCheckout(start)).rejects.toThrow();
+      vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+      await expect(
+        builderTeamCheckout({ ...start, requestOrigin: "https://wrong.invalid" }),
+      ).rejects.toThrow();
+      expect(send).not.toHaveBeenCalled();
+      if (signedIn) {
+        mapping.mockResolvedValueOnce(null);
+        await expect(builderTeamCheckout(start)).rejects.toThrow();
+        expect(send).not.toHaveBeenCalled();
+      }
+      const opened = {
+        ...hosted,
+        customerId: buyer.customerId,
+        expires_at: input.expiresAt,
+        orderKey: input.orderKey,
+      };
+      send.mockImplementation(reply(opened));
+      const expected = {
+        ...opened,
+        observation: { quantity: 5, totalCents: quote.totalCents, expiresAt: input.expiresAt },
+      };
+      expect(await builderTeamCheckout(start)).toMatchObject(expected);
+      expect(await builderTeamCheckout({ ...start, sessionId: hosted.id })).toMatchObject(expected);
+      const apex = "https://egghead.io";
+      vi.stubEnv("NEXT_PUBLIC_APP_URL", apex);
+      expect(await builderTeamCheckout({ ...start, requestOrigin: apex })).toMatchObject(expected);
+      const apexCall = send.mock.calls.at(-1);
+      if (!apexCall) throw new Error("Missing apex team request");
+      const verified = await verifyMembershipRequest(new Request(...apexCall), MEMBER_PATH, key);
+      expect(verified?.input).toMatchObject({ action: input.action, apex: true });
+      vi.stubEnv("NEXT_PUBLIC_APP_URL", start.requestOrigin);
+      retrieve.mockResolvedValueOnce({ ...row, amount_total: 1 });
+      await expect(builderTeamCheckout(start)).rejects.toThrow();
+      send.mockImplementationOnce(reply(hosted));
+      await expect(builderTeamCheckout(start)).rejects.toThrow();
+      vi.stubEnv("EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED", undefined);
+      vi.stubEnv("EGGHEAD_PRO_ANNUAL_PRICE", "price_rotated");
+      vi.stubEnv("EGGHEAD_TEAM_CHECKOUT_ENABLED", undefined);
+      vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
+      const terms = { sessionId: hosted.id, quote, quantity: 5, orderKey: teamOrderKey(quote) };
+      const cleanup = signedIn
+        ? { ...terms, ...order, action: "expire-team-checkout" as const }
+        : {
+            ...terms,
+            customerId: buyer.customerId,
+            signupIntentId: attempt.intentId,
+            action: "expire-team-signup-checkout" as const,
+          };
+      send.mockReset().mockImplementation(reply({ status: "expired" }));
+      await expect(expireBuilderTeamCheckout(cleanup)).rejects.toThrow();
+      retrieve.mockResolvedValueOnce({ ...row, status: "expired", url: null });
+      expect(await expireBuilderTeamCheckout(cleanup)).toBe("expired");
+      const call = send.mock.calls[0];
+      if (!call) throw new Error("Missing signed request");
+      const signed = await verifyMembershipRequest(new Request(...call), MEMBER_PATH, key);
+      expect(signed?.input).toEqual(cleanup);
+      await expect(expireBuilderTeamCheckout({ ...cleanup, quantity: 1 })).rejects.toThrow();
+      expect(send).toHaveBeenCalledTimes(2);
+    },
+  );
   afterEach(() => {
+    vi.doUnmock("../../src/subscriptions/team-attempt-store");
+    vi.doUnmock("../../src/subscriptions/database");
+    vi.doUnmock("../../src/subscriptions/catalog");
+    vi.doUnmock("../../src/subscriptions/volume-price");
+    vi.doUnmock("../../src/subscriptions/checkout");
+    vi.doUnmock("../../src/signup/native-signup-runtime");
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });

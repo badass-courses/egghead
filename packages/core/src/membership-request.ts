@@ -1,5 +1,6 @@
 // Server-only. The two production apps share this request format, never a
 // Stripe write key. The operator path uses a distinct, temporary signing key.
+import type { TeamQuoteV1 } from "./team-offer";
 import {
   createCipheriv,
   createDecipheriv,
@@ -16,7 +17,36 @@ export const MEMBER_PATH = "/api/egghead/membership";
 export const SETUP_PATH = "/api/egghead/membership-setup";
 export const MAX_REQUEST_BYTES = 4096;
 
+type TeamTerms = {
+  quote: TeamQuoteV1;
+  quantity: number;
+  orderKey: string;
+};
+type SignedBuyer = {
+  userId: string;
+  organizationId: string;
+  customerId: string;
+  attempt: string;
+};
+type TeamStart = TeamTerms & {
+  // Frozen after web preflight. Stripe retries require identical params.
+  expiresAt: number;
+  // A known session can only be read, never replaced.
+  sessionId?: string | undefined;
+};
+export type TeamCheckoutRequest = TeamStart &
+  (
+    | ({ action: "team-checkout" } & SignedBuyer)
+    | { action: "team-signup-checkout"; signupIntentId: string; attempt: number; email: string }
+  );
+export type TeamExpiryRequest = TeamTerms & { sessionId: string } & (
+    | ({ action: "expire-team-checkout" } & SignedBuyer)
+    | { action: "expire-team-signup-checkout"; signupIntentId: string; customerId: string }
+  );
+
 export type MembershipRequest =
+  | TeamCheckoutRequest
+  | TeamExpiryRequest
   | { action: "customer"; userId: string; email: string }
   | {
       action: "checkout";

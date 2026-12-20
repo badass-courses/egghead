@@ -1,3 +1,5 @@
+import type { TeamCheckoutRequest, TeamExpiryRequest } from "./membership-request";
+
 // The current public Pro prices, checked against Stripe and /api/pricing.
 // Each band sets the price of *every* seat in cents. There is no flat fee.
 export const PRO_PRODUCT = "egghead-pro";
@@ -242,3 +244,60 @@ export function membershipDestination(origin: string | undefined) {
 }
 
 export type MembershipDestination = NonNullable<ReturnType<typeof membershipDestination>>;
+
+/** The attempt or intent identifies the buyer. The quote identifies the exact
+ * offer. Never add extra stamps here without updating the strict paid reader. */
+export function teamCheckoutMetadata(input: TeamCheckoutRequest | TeamExpiryRequest) {
+  const { quote } = input;
+  const actor: Record<string, string> =
+    "signupIntentId" in input
+      ? {
+          signup: NATIVE_SIGNUP_MARK,
+          signup_intent_id: input.signupIntentId,
+          egghead_checkout_id: input.signupIntentId,
+        }
+      : {
+          userId: input.userId,
+          organizationId: input.organizationId,
+          egghead_checkout_id: input.attempt,
+        };
+  return {
+    site: quote.site,
+    country: quote.country,
+    productId: quote.product,
+    priceId: quote.localPrice,
+    stripePriceId: quote.pinnedPrice,
+    bulk: "true",
+    egghead_owner: "cb",
+    egghead_checkout: "membership-v1",
+    egghead_team: "team-volume-v1",
+    quantity: String(quote.quantity),
+    orderKey: input.orderKey,
+    ...actor,
+  };
+}
+
+export function hostedTeamCheckout(
+  input: TeamCheckoutRequest,
+  customerId: string,
+  origin: MembershipDestination["origin"] = MEMBERSHIP_ORIGIN,
+) {
+  const metadata = teamCheckoutMetadata(input);
+  const guest = input.action === "team-signup-checkout";
+  const thanks = guest ? "/signup/thanks" : "/thanks/subscription";
+  const { interval, quantity, pinnedPrice } = input.quote;
+  return {
+    mode: "subscription" as const,
+    payment_method_types: ["card"] satisfies ["card"],
+    line_items: [{ price: pinnedPrice, quantity }],
+    customer: customerId,
+    client_reference_id: guest ? input.signupIntentId : input.userId,
+    expires_at: input.expiresAt,
+    metadata,
+    subscription_data: { metadata },
+    success_url: origin + thanks + "?session_id={CHECKOUT_SESSION_ID}",
+    cancel_url:
+      origin + `/pricing?checkout=team&interval=${interval}&quantity=${quantity}&cancelled=1`,
+    expand: ["line_items"],
+  };
+}

@@ -286,3 +286,88 @@ for (const signedIn of [false, true]) {
       }
   });
 }
+
+await test("Builder's exact team checkout parameters pass the signed and guest paid reader", async () => {
+  const { hostedTeamCheckout } = await import("@egghead/core/membership-offer");
+  const { teamEvidence } = await import("../apps/web/src/subscriptions/team-fulfillment");
+  const { teamCheckoutRequest } = await import("../apps/web/src/subscriptions/builder-payments");
+  const { pinPaymentOrder, paymentKeys } =
+    await import("../apps/web/src/subscriptions/team-attempt");
+  const { randomUUID } = await import("node:crypto");
+  for (const interval of ["monthly", "quarterly", "annual"] as const)
+    for (const quantity of [2, 5, 100])
+      for (const signedIn of [true, false]) {
+        const quote = { ...testQuote(interval, quantity), mode: "live" } as const;
+        const actor = signedIn ? { userId: "buyer", organizationId: "org" } : undefined;
+        const attempt = {
+          startedAt: new Date(),
+          identityHmac: "synthetic",
+          userId: actor?.userId ?? null,
+          intentId: randomUUID(),
+          attempt: 3,
+          pin: pinPaymentOrder({ kind: "team", quote }, randomUUID()),
+        };
+        const fixture = paidTeam(quote, actor, actor ? attempt.pin.id : attempt.intentId);
+        const { session, customer, subscription, invoice, snapshot, line } = fixture;
+        const start = {
+          attempt,
+          requestOrigin: "https://egghead-web.vercel.app",
+          buyer: actor ? { ...actor, customerId: customer.id } : { email: customer.email },
+        };
+        const input = {
+          ...teamCheckoutRequest(start),
+          expiresAt: Math.floor(Date.now() / 1000) + 1860,
+        };
+        assert.deepEqual({ ...teamCheckoutRequest(start), expiresAt: input.expiresAt }, input);
+        assert.equal(
+          paymentKeys(attempt).checkout,
+          input.action === "team-checkout"
+            ? "egghead-subscription-checkout:" + input.attempt
+            : "egghead-signup-checkout:" + input.signupIntentId + ":" + input.attempt,
+        );
+        const params = hostedTeamCheckout(input, customer.id);
+        assert.deepEqual(params.metadata, session.metadata);
+        assert.deepEqual(params.subscription_data.metadata, subscription.metadata);
+        assert.deepEqual(params.line_items, [{ price: quote.pinnedPrice, quantity }]);
+        const completed = {
+          ...session,
+          livemode: true,
+          mode: params.mode,
+          customer: params.customer,
+          client_reference_id: params.client_reference_id,
+          metadata: params.metadata,
+          payment_method_types: params.payment_method_types,
+        };
+        const signed = {
+          ...completed,
+          metadata: { egghead_team_evidence: teamEvidence(completed) },
+        };
+        const price = { ...line.price, livemode: true };
+        const expanded = {
+          ...completed,
+          customer: { ...customer, livemode: true },
+          subscription: {
+            ...subscription,
+            livemode: true,
+            metadata: params.subscription_data.metadata,
+            items: { has_more: false, data: [{ ...fixture.item, price }] },
+          },
+          invoice: {
+            ...invoice,
+            livemode: true,
+            lines: { has_more: false, data: [{ ...invoice.lines.data[0], price }] },
+          },
+          line_items: { has_more: false, data: [{ ...line, price }] },
+        };
+        assert.deepEqual(verifyTeamPurchase(signed, snapshot, expanded).receipt.quote, quote);
+        assert.throws(() =>
+          teamCheckoutRequest({
+            ...start,
+            attempt: {
+              ...attempt,
+              pin: { ...attempt.pin, orderKey: "0".repeat(64) },
+            },
+          }),
+        );
+      }
+});

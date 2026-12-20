@@ -1,6 +1,8 @@
 import { discountKey, resolveDiscount } from '@egghead/discounts/catalog'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { StripePaymentAdapter } from '@coursebuilder/commerce/stripe-provider'
+import { quoteTeam, teamOrderKey } from '@egghead/core/team-offer'
+import type { TeamCheckoutRequest } from '@egghead/core/membership-request'
 import {
 	MEMBERSHIP_ORIGIN,
 	PORTAL_LABEL,
@@ -8,6 +10,7 @@ import {
 	membershipCustomerMetadata,
 	hostedMembershipCheckout,
 	hostedSignupCheckout,
+	hostedTeamCheckout,
 	signupGuestCustomerMetadata,
 	proSeatCents,
 	type ProInterval,
@@ -162,6 +165,8 @@ function fixture(interval: ProInterval = 'annual') {
 	const readCoupon = vi.fn()
 	Object.assign(stripe.coupons, { retrieve: readCoupon })
 	const readPrice = vi.fn().mockResolvedValue(price)
+	const readProduct = vi.fn().mockResolvedValue({ id: price.product, active: true, livemode: true, metadata: { site: "egghead.io" } })
+	Object.assign(stripe.products, { retrieve: readProduct })
 	const open = vi.fn().mockResolvedValue(session)
 	const lookup = vi.fn().mockResolvedValue(session)
 	const close = vi.fn().mockResolvedValue({ ...session, status: 'expired' })
@@ -198,6 +203,7 @@ function fixture(interval: ProInterval = 'annual') {
 	return {
 		price,
 		readPrice,
+		readProduct,
 		readCoupon,
 		session,
 		order,
@@ -796,6 +802,300 @@ it('provisions a distinct apex portal without modifying the pilot or trusting it
 		metadata: apexProfile.metadata,
 	})
 })
+
+const teamLive: Environment = { ...signupLive, EGGHEAD_TEAM_CHECKOUT_ENABLED: '1' }
+const pausedTeam: Environment = {
+	...live,
+	EGGHEAD_MEMBERSHIP_SALES: undefined,
+	EGGHEAD_TEAM_CHECKOUT_ENABLED: undefined,
+}
+function teamFixture(signedIn: boolean, interval: ProInterval = 'annual', quantity = 5) {
+	const f = fixture(interval)
+	const price = { ...f.price, transform_quantity: null }
+	const quote = quoteTeam({ interval, quantity }, { country: 'US', mode: 'live', pinnedPrice: price.id })
+	if (!quote) throw new Error('Missing test quote')
+	const terms = { quote, quantity, orderKey: teamOrderKey(quote) }
+	const buyer = signedIn ? customer : guest
+	const created = Math.floor(Date.now() / 1000)
+	const input: TeamCheckoutRequest = signedIn
+		? {
+				...terms,
+				action: 'team-checkout',
+				attempt: id,
+				userId,
+				organizationId,
+				customerId,
+				expiresAt: created + 1860,
+			}
+		: {
+				...terms,
+				action: 'team-signup-checkout',
+				signupIntentId: intentId,
+				attempt: 2,
+				email: guestEmail,
+				expiresAt: created + 1860,
+			}
+	const params = hostedTeamCheckout(input, buyer.id)
+	const amounts = { amount_total: quote.totalCents, amount_subtotal: quote.totalCents, currency: 'usd' }
+	const line = { ...amounts, amount_discount: 0, quantity, price }
+	const session = {
+		...f.session,
+		...amounts,
+		...params,
+		created,
+		total_details: { amount_discount: 0, amount_tax: 0, amount_shipping: null },
+		line_items: { has_more: false, data: [line] },
+	}
+	const resume = { ...input, sessionId: session.id }
+	const cleanup = {
+		...terms,
+		sessionId: session.id,
+		customerId: buyer.id,
+		...(signedIn
+			? { action: 'expire-team-checkout', attempt: id, userId, organizationId }
+			: { action: 'expire-team-signup-checkout', signupIntentId: intentId }),
+	}
+	f.readCustomer.mockResolvedValue(buyer)
+	f.createCustomer.mockResolvedValue(buyer)
+	f.readPrice.mockResolvedValue(price)
+	f.open.mockResolvedValue(session)
+	f.lookup.mockResolvedValue(session)
+	f.close.mockResolvedValue({ ...session, status: 'expired', url: null })
+	return { ...f, session, input, resume, cleanup, price, buyer, params, line }
+}
+
+for (const signedIn of [true, false]) {
+	const flow = signedIn ? 'signed-in' : 'guest'
+	it(`team ${flow}: signed origin must match both Stripe return URLs and the portal`, async () => {
+		const f = teamFixture(signedIn)
+		const env = { ...teamLive, EGGHEAD_MEMBERSHIP_ORIGIN: apex }
+		const request = { ...f.input, apex: true }
+		expect((await f.send(request, teamLive)).status).toBe(503)
+		expect((await f.send(f.input, env)).status).toBe(503)
+		expect(f.provider).not.toHaveBeenCalled()
+		expect((await f.send(request, env)).status).toBe(503)
+		expect(f.open).not.toHaveBeenCalled()
+		f.getProfile.mockResolvedValue(apexProfile)
+		expect((await f.send(request, env)).status).toBe(200)
+		expect(f.open.mock.calls[0]?.[0]).toMatchObject({
+			success_url: apex + (signedIn ? '/thanks/subscription' : '/signup/thanks') + '?session_id={CHECKOUT_SESSION_ID}',
+			cancel_url: apex + '/pricing?checkout=team&interval=annual&quantity=5&cancelled=1',
+		})
+	})
+	it(`team ${flow}: retries use the reserved keys, resume reads only, cleanup survives a pause`, async () => {
+		for (const interval of ['monthly', 'quarterly', 'annual'] as const) {
+			for (const quantity of [2, 5, 100]) {
+				const f = teamFixture(signedIn, interval, quantity)
+				for (const input of [f.input, f.input, f.resume]) {
+					const response = await f.send(input, teamLive)
+					expect(response.status).toBe(200)
+					expect(await response.json()).toEqual({
+						id: f.session.id,
+						url: f.session.url,
+						expires_at: f.input.expiresAt,
+						livemode: true,
+						orderKey: f.input.orderKey,
+						customerId: f.buyer.id,
+					})
+				}
+				expect(f.readPrice).toHaveBeenCalledWith(f.price.id, { expand: ['tiers'] })
+				expect(f.open).toHaveBeenCalledTimes(2)
+				expect(f.open.mock.calls[0]).toEqual([
+					f.params,
+					{
+						idempotencyKey: signedIn
+							? 'egghead-subscription-checkout:' + id
+							: 'egghead-signup-checkout:' + intentId + ':2',
+					},
+				])
+				expect(f.open.mock.calls[1]).toEqual(f.open.mock.calls[0])
+				expect(f.createCustomer).toHaveBeenCalledTimes(signedIn ? 0 : 2)
+				if (!signedIn) expect(f.createCustomer.mock.calls[1]).toEqual(f.createCustomer.mock.calls[0])
+				expect(f.params.line_items).toEqual([{ price: f.price.id, quantity }])
+				expect(f.params.payment_method_types).toEqual(['card'])
+				expect(f.params.subscription_data).toEqual({ metadata: f.params.metadata })
+				expect(f.params).not.toHaveProperty('discounts')
+				expect(f.params).not.toHaveProperty('allow_promotion_codes')
+				expect(f.params.cancel_url).toContain(
+					'/pricing?checkout=team&interval=' + interval + '&quantity=' + quantity
+				)
+				expect(await (await f.send(f.cleanup, pausedTeam)).json()).toEqual({ status: 'expired' })
+				expect(f.close).toHaveBeenCalledTimes(1)
+			}
+		}
+	})
+	it(`team ${flow}: a rotated annual price blocks new starts but the original session can expire`, async () => {
+		const f = teamFixture(signedIn)
+		expect((await f.send(f.input, teamLive)).status).toBe(200)
+		const rotated = { ...teamLive, EGGHEAD_PRO_ANNUAL_PRICE: 'price_rotated' }
+		expect((await f.send(f.input, rotated)).status).toBe(503)
+		expect(await (await f.send(f.cleanup, rotated)).json()).toEqual({ status: 'expired' })
+		expect(f.close).toHaveBeenCalledTimes(1)
+	})
+	it(`team ${flow}: refuses unsigned changes, invalid terms, extra fields and paused starts`, async () => {
+		const f = teamFixture(signedIn)
+		for (const flag of [undefined, 'true', '0']) {
+			for (const input of [f.input, f.resume])
+				expect((await f.send(input, { ...teamLive, EGGHEAD_TEAM_CHECKOUT_ENABLED: flag })).status).toBe(503)
+		}
+		expect((await f.send(f.input, { ...teamLive, EGGHEAD_MEMBERSHIP_SALES: '0' })).status).toBe(503)
+		if (!signedIn)
+			expect((await f.send(f.input, { ...teamLive, EGGHEAD_NATIVE_SIGNUP_ENABLED: '0' })).status).toBe(503)
+		for (const patch of [
+			...[1, 101, 1.5, 6, '5'].map((quantity) => ({ quantity })),
+			{ orderKey: 'a'.repeat(64) },
+			{ discount: 'none' },
+			{ discounts: [] },
+			{ coupon: 'x' },
+			{ promotion_code: 'x' },
+			{ allow_promotion_codes: true },
+			{ adjustable_quantity: true },
+			{ payment_method_types: ['cashapp'] },
+			{ success_url: 'https://wrong.invalid' },
+			...[
+				{ quantity: 1 },
+				{ totalCents: 1 },
+				{ mode: 'test' },
+				{ discount: 'ppp' },
+				{ unitCents: 1 },
+				{ coupon: 'x' },
+				{ site: 'wrong' },
+			].map((change) => ({ quote: { ...f.input.quote, ...change } })),
+		])
+			expect((await f.send({ ...f.input, ...patch }, teamLive)).status).toBe(400)
+		const request = signed(f.input)
+		const changed = new Request(request.url, {
+			method: 'POST',
+			headers: request.headers,
+			body: JSON.stringify({ ...f.input, quantity: 6 }),
+		})
+		expect((await handleMembershipRequest(changed, MEMBER_PATH, f.provider, teamLive)).status).toBe(401)
+		expect(f.provider).not.toHaveBeenCalled()
+	})
+	it(`team ${flow}: checks the full offer and customer before creating checkout`, async () => {
+		const f = teamFixture(signedIn)
+		const { price } = f
+		for (const change of [
+			{ tiers: price.tiers.slice(1) },
+			{ tiers_mode: 'graduated' },
+			{ active: false },
+			{ transform_quantity: { divide_by: 2 } },
+			{ currency: 'eur' },
+			{ product: 'prod_other' },
+			{ metadata: { site: 'wrong' } },
+			{ livemode: false },
+			{ type: 'one_time' },
+			...[{ interval_count: 2 }, { usage_type: 'metered' }, { trial_period_days: 1 }].map((patch) => ({
+				recurring: { ...price.recurring, ...patch },
+			})),
+			...[
+				{ flat_amount: 1 },
+				{ flat_amount_decimal: '0.001' },
+				{ unit_amount_decimal: '8200.001' },
+				{ unit_amount: 1 },
+				{ up_to: 200 },
+			].map((patch) => ({
+				tiers: price.tiers.map((tier, i) => (i === 6 ? { ...tier, ...patch } : tier)),
+			})),
+		]) {
+			f.readPrice.mockResolvedValueOnce({ ...price, ...change })
+			expect((await f.send(f.input, teamLive)).status).toBe(503)
+		}
+		f.readProduct.mockResolvedValueOnce({
+			id: price.product,
+			active: true,
+			livemode: true,
+			metadata: { site: 'wrong' },
+		})
+		expect((await f.send(f.input, teamLive)).status).toBe(503)
+		expect(f.createCustomer).not.toHaveBeenCalled()
+		for (const patch of [
+			{ discount: {} },
+			{ balance: -1 },
+			{ metadata: { ...f.buyer.metadata, organizationId } },
+		]) {
+			f.readCustomer.mockResolvedValueOnce({ ...f.buyer, ...patch })
+			expect((await f.send(f.input, teamLive)).status).toBe(503)
+		}
+		expect(f.open).not.toHaveBeenCalled()
+	})
+	it(`team ${flow}: rejects mismatched creation, reuse and expiry evidence`, async () => {
+		const f = teamFixture(signedIn)
+		const { session, line } = f
+		for (const patch of [
+			{ customer: 'cus_other' },
+			{ livemode: false },
+			{ mode: 'payment' },
+			{ payment_status: 'paid' },
+			{ subscription: 'sub_other' },
+			{ client_reference_id: 'other' },
+			{ url: 'https://wrong.invalid' },
+			{ payment_method_types: ['card', 'link'] },
+			{ amount_total: 1 },
+			{ currency: 'eur' },
+			{ expires_at: session.created + 86400 },
+			{ allow_promotion_codes: true },
+			{ discounts: [{}] },
+			{ coupon: 'x' },
+			{ promotion_code: 'x' },
+			{ total_details: { ...session.total_details, amount_discount: 1 } },
+			{ metadata: { ...session.metadata, orderKey: 'other' } },
+			{ metadata: { ...session.metadata, extra: 'x' } },
+			{ line_items: { has_more: true, data: [line] } },
+			{ line_items: { has_more: false, data: [line, line] } },
+			...[
+				{ quantity: 1 },
+				{ amount_total: 1 },
+				{ adjustable_quantity: { enabled: true } },
+				{ price: { ...line.price, id: 'price_wrong' } },
+				{ discounts: [{}] },
+			].map((change) => ({ line_items: { has_more: false, data: [{ ...line, ...change }] } })),
+		]) {
+			const wrong = { ...session, ...patch }
+			f.open.mockResolvedValueOnce(wrong)
+			expect((await f.send(f.input, teamLive)).status).toBe(503)
+			f.lookup.mockResolvedValueOnce(wrong)
+			expect((await f.send(f.resume, teamLive)).status).toBe(503)
+			f.lookup.mockResolvedValueOnce(wrong)
+			expect((await f.send(f.cleanup, pausedTeam)).status).toBe(503)
+		}
+		expect(f.close).not.toHaveBeenCalled()
+	})
+	it(`team ${flow}: stale replay and expiry races cannot redirect or release a paid attempt`, async () => {
+		const f = teamFixture(signedIn)
+		f.lookup.mockResolvedValueOnce(null)
+		expect((await f.send(f.resume, teamLive)).status).toBe(503)
+		expect(f.open).not.toHaveBeenCalled()
+		expect(f.createCustomer).not.toHaveBeenCalled()
+		const paid = {
+			...f.session,
+			url: null,
+			status: 'complete',
+			payment_status: 'paid',
+			subscription: 'sub_paid',
+		}
+		f.lookup.mockResolvedValueOnce(paid)
+		expect((await f.send(f.input, teamLive)).status).toBe(503)
+		f.lookup.mockResolvedValueOnce(paid)
+		expect(await (await f.send(f.cleanup, pausedTeam)).json()).toEqual({ status: 'complete' })
+		expect(f.close).not.toHaveBeenCalled()
+		f.close.mockRejectedValue(new Error('Unavailable'))
+		f.lookup.mockResolvedValueOnce(f.session).mockResolvedValueOnce(paid)
+		expect(await (await f.send(f.cleanup, pausedTeam)).json()).toEqual({ status: 'complete' })
+		expect((await f.send(f.cleanup, pausedTeam)).status).toBe(503)
+		if (!signedIn) {
+			expect(
+				(
+					await f.send(
+						{ action: 'signup-expire', signupIntentId: intentId, sessionId: f.session.id },
+						signupLive
+					)
+				).status
+			).toBe(503)
+		}
+		expect(f.close).toHaveBeenCalledTimes(2)
+	})
+}
 
 it.each(['annual', 'quarterly', 'monthly'] as const)(
 	'validates the %s offer independently and sends one card-only discount',

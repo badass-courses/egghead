@@ -137,6 +137,7 @@ export type PaymentAttempt = {
   userId: string | null;
   attempt: number;
   pin: PaymentPin;
+  startedAt: Date | null;
 };
 
 export function paymentKeys({ userId, intentId, attempt, pin }: PaymentAttempt) {
@@ -163,6 +164,7 @@ export type PaymentObservation = {
   attemptId: string;
   orderKey: string;
   sessionId: string;
+  expiresAt?: number;
   status: "open" | "expired" | "complete";
   paymentStatus: "unpaid" | "paid" | "no_payment_required";
   quantity: number;

@@ -3,6 +3,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
+import { TEAM_CHECKOUT_TTL_SECONDS } from "@egghead/core/team-session";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
@@ -62,6 +63,7 @@ export async function lockIdentity(tx: Transaction, identityHmac: string) {
       attemptStartedAt: intents.attemptStartedAt,
       attemptOrder: intents.attemptOrder,
       sessionId: intents.sessionId,
+      sessionExpiresAt: intents.sessionExpiresAt,
       expiresAt: intents.expiresAt,
     })
     .from(intents)
@@ -193,6 +195,7 @@ export async function reservePaymentAttempt(
           userId,
           attempt: row.attempt,
           pin: prior,
+          startedAt: row.attemptStartedAt,
         };
         const same = prior.orderKey === desired.orderKey;
         if (row.state === "pay_open" && row.sessionId)
@@ -223,7 +226,49 @@ export async function reservePaymentAttempt(
       if (row) await tx.update(intents).set(values).where(eq(intents.identityHmac, identityHmac));
       else await tx.insert(intents).values({ identityHmac, ...values, createdAt: now });
       await writeMirror?.(desired.id);
-      return { kind: "create", attempt: { identityHmac, intentId, userId, attempt, pin: desired } };
+      return {
+        kind: "create",
+        attempt: { identityHmac, intentId, userId, attempt, pin: desired, startedAt: now },
+      };
+    }),
+  );
+}
+
+// Pin once, after web preflight. Concurrent requests and lost replies must
+// use byte-identical Stripe create parameters for this attempt's key.
+export async function pinTeamExpiry(
+  db: Database,
+  attempt: PaymentAttempt,
+  sessionId: string | undefined,
+  now: () => Date = () => new Date(),
+) {
+  assertTeamWritesAllowed();
+  return retryIdentityWrite(() =>
+    db.transaction(async (tx) => {
+      const row = await lockIdentity(tx, attempt.identityHmac);
+      const current = now();
+      if (
+        !row ||
+        row.intentId !== attempt.intentId ||
+        row.attempt !== attempt.attempt ||
+        row.userId !== attempt.userId ||
+        row.attemptOrder !== attempt.pin.raw ||
+        readPaymentPin(row.attemptOrder).order.quantity < 2 ||
+        (sessionId === undefined
+          ? row.state !== "pay_opening" ||
+            row.sessionId !== null ||
+            !canReplayCreate(row.attemptStartedAt, current)
+          : row.state !== "pay_open" || row.sessionId !== sessionId)
+      )
+        return null;
+      if (row.sessionExpiresAt) return Math.floor(row.sessionExpiresAt.getTime() / 1000);
+      if (sessionId !== undefined) return null;
+      const expiresAt = Math.floor(current.getTime() / 1000) + TEAM_CHECKOUT_TTL_SECONDS;
+      await tx
+        .update(intents)
+        .set({ sessionExpiresAt: new Date(expiresAt * 1000), updatedAt: current })
+        .where(eq(intents.identityHmac, attempt.identityHmac));
+      return expiresAt;
     }),
   );
 }
@@ -311,6 +356,9 @@ export async function advancePaymentAttempt(
           email: next === "pay_open" ? row.email : null,
           state: next,
           sessionId,
+          ...(evidence.kind === "readback" && evidence.session.expiresAt
+            ? { sessionExpiresAt: new Date(evidence.session.expiresAt * 1000) }
+            : {}),
           expiresAt: next === "pay_open" ? row.expiresAt : now,
           updatedAt: now,
         })
