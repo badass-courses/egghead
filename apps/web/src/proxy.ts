@@ -1,7 +1,11 @@
 import { NextResponse, type NextRequest } from "next/server";
 
 import { retiredMemberFeed } from "./feeds/retired";
-import { contentGapDestination, legacyPricingDestination } from "./routing/legacy-redirects";
+import {
+  contentGapDestination,
+  legacyPricingDestination,
+  recoveryDestination,
+} from "./routing/legacy-redirects";
 import { isLegacyShortLinkPath, legacyShortLinkGone } from "./routing/legacy-short-links";
 import { EGGHEAD_ORIGIN, isRailsHost, railsHostRoute } from "./routing/rails-host";
 
@@ -15,6 +19,18 @@ export function proxy(request: NextRequest) {
     const publicRead =
       (request.method === "GET" || request.method === "HEAD") &&
       !request.headers.has("next-action");
+    if (publicRead) {
+      const recovery = recoveryDestination(pathname, request.nextUrl.searchParams);
+      if (recovery) {
+        return NextResponse.redirect(
+          new URL(recovery, process.env["NEXT_PUBLIC_APP_URL"] || EGGHEAD_ORIGIN),
+          {
+            status: 307,
+            headers: { ...PRIVATE_HEADERS, "x-robots-tag": "noindex, nofollow" },
+          },
+        );
+      }
+    }
     // Next matches custom redirects case-insensitively, including the slash
     // rule's pricing exemption. Only the exact lowercase path belongs to the
     // map; its case siblings must retain ordinary slash stripping instead.

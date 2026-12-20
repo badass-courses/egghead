@@ -7,7 +7,7 @@
 //
 // - served:   a CourseBuilder route answers the same path ("public" means a
 //             file in apps/web/public, copied from egghead-next public/).
-// - redirect: a rule in legacy-redirects.ts moves it to a CourseBuilder URL.
+// - redirect: Next config or the public proxy moves it to a CourseBuilder URL.
 // - retire:   a rule in legacy-redirects.ts answers 410; the reason stays in the table.
 // - build:    nothing answers yet; a follow-up lane owns it.
 //
@@ -46,7 +46,11 @@ export type FollowUpLane =
 
 export type Disposition =
   | { readonly class: "served"; readonly cbRoute: string }
-  | { readonly class: "redirect"; readonly rule: LegacyRedirectId; readonly destination: string }
+  | {
+      readonly class: "redirect";
+      readonly rule: LegacyRedirectId | "proxy";
+      readonly destination: string;
+    }
   | { readonly class: "retire"; readonly rule: RetiredRouteId }
   | { readonly class: "build"; readonly lane: FollowUpLane; readonly note: string };
 
@@ -65,6 +69,11 @@ const served = (cbRoute: string): Disposition => ({ class: "served", cbRoute });
 const redirect = (rule: LegacyRedirectId, destination: string): Disposition => ({
   class: "redirect",
   rule,
+  destination,
+});
+const proxyRedirect = (destination: string): Disposition => ({
+  class: "redirect",
+  rule: "proxy",
   destination,
 });
 const retire = (rule: RetiredRouteId): Disposition => ({ class: "retire", rule });
@@ -179,7 +188,7 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     sourceFile: "apps/web/next.config.ts (pre-parity /workshop/:path*)",
     sample: "/workshop/claude-code/old-page",
     disposition: redirect("workshop-fallback", "/workshops/claude-code"),
-    note: "Untabled workshop subpages keep the workshop id (307). Invoice and power-user reference rows stay build rows.",
+    note: "Untabled workshop subpages keep the workshop id (307). Invoice and power-user reference paths stay separate.",
   },
   {
     legacy: "/articles",
@@ -441,7 +450,7 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     note: "Built by the route-parity lane.",
   }),
   page("/faq", "faq.mdx", "/faq", served("/faq"), {
-    note: "Built by the route-parity lane. The copy links to /invoices, which is still a build row.",
+    note: "The original FAQ links to /invoices for billing help.",
   }),
   page("/code-of-conduct", "code-of-conduct.mdx", "/code-of-conduct", served("/code-of-conduct"), {
     note: "Built by the route-parity lane.",
@@ -578,10 +587,7 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     "/account-ownership-transfer/[guid]",
     "account-ownership-transfer/[guid].tsx",
     "/account-ownership-transfer/abc123",
-    build(
-      "commerce-paid-paths",
-      "Team account ownership transfer accept page. #47 added the handover machine but no accept route.",
-    ),
+    proxyRedirect("/account-ownership-transfer"),
   ),
   page(
     "/unsubscribed",
@@ -612,46 +618,28 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     "/confirm/membership",
     redirect("confirm-membership", "/profile"),
   ),
-  page(
-    "/confirm/forever",
-    "confirm/forever.tsx",
-    "/confirm/forever",
-    build("commerce-paid-paths", "Lifetime purchase confirmation. " + PAID_PATHS),
-  ),
-  page(
-    "/forever",
-    "forever/index.tsx",
-    "/forever",
-    build("commerce-paid-paths", "Lifetime membership sales page. " + PAID_PATHS),
-  ),
-  page(
-    "/forever/email",
-    "forever/email/index.tsx",
-    "/forever/email",
-    build("commerce-paid-paths", "Lifetime membership email capture. " + PAID_PATHS),
-  ),
-  page(
-    "/invoices",
-    "invoices/index.tsx",
-    "/invoices",
-    // When this is built, point the payment receipt's invoice link back here:
-    // RECEIPT_INVOICES_URL in apps/web/src/subscriptions/receipt/email.ts.
-    build("commerce-paid-paths", "Invoice list; the FAQ links here. " + PAID_PATHS),
-  ),
+  page("/confirm/forever", "confirm/forever.tsx", "/confirm/forever", served("/confirm/forever")),
+  {
+    legacy: "/pricing/forever",
+    origin: "coursebuilder",
+    sourceFile: "Legacy lifetime checkout cancel URL",
+    sample: "/pricing/forever",
+    disposition: served("/pricing/forever"),
+  },
+  page("/forever", "forever/index.tsx", "/forever", proxyRedirect("/pricing")),
+  page("/forever/email", "forever/email/index.tsx", "/forever/email", proxyRedirect("/")),
+  page("/invoices", "invoices/index.tsx", "/invoices", served("/invoices")),
   page(
     "/invoices/[stripeTransactionId]",
     "invoices/[stripeTransactionId].tsx",
-    "/invoices/ch_123",
-    build("commerce-paid-paths", "Printable invoice. " + PAID_PATHS),
+    "/invoices/abc123",
+    proxyRedirect("/invoices"),
   ),
   page(
     "/gifts/claim/[guid]",
     "gifts/claim/[guid].tsx",
     "/gifts/claim/abc123",
-    build(
-      "commerce-paid-paths",
-      "Gift claim. Gifts are not in CourseBuilder; build or drop is an owner decision.",
-    ),
+    proxyRedirect("/gifts/claim"),
   ),
 
   // Workshops.
@@ -671,7 +659,7 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     "/workshop/claude-code/invoice/[merchantChargeId]",
     "workshop/claude-code/invoice/[merchantChargeId].tsx",
     "/workshop/claude-code/invoice/abc123",
-    build("commerce-paid-paths", "Workshop invoice. " + PAID_PATHS),
+    proxyRedirect("/invoices"),
   ),
   page(
     "/workshop/codex",
@@ -689,7 +677,7 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     "/workshop/cursor/invoice/[merchantChargeId]",
     "workshop/cursor/invoice/[merchantChargeId].tsx",
     "/workshop/cursor/invoice/abc123",
-    build("commerce-paid-paths", "Workshop invoice. " + PAID_PATHS),
+    proxyRedirect("/invoices"),
   ),
   page(
     "/workshop/cursor/team",
@@ -707,7 +695,7 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     "/workshop/invoice/[merchantChargeId]",
     "workshop/invoice/[merchantChargeId].tsx",
     "/workshop/invoice/abc123",
-    build("commerce-paid-paths", "Workshop invoice. " + PAID_PATHS),
+    proxyRedirect("/invoices"),
   ),
   page(
     "/workshop/software-factory",

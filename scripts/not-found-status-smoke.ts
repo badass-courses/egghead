@@ -111,11 +111,12 @@ const PUBLIC_FILES = [
   "/emojis/nerd@2x.png",
 ];
 
-// Placeholder mappings answer 307; every other legacy redirect answers 308.
+// The proxy and placeholder mappings use temporary redirects.
 const legacyRules: readonly LegacyRedirect[] = LEGACY_REDIRECTS;
-const temporaryRules: ReadonlySet<string> = new Set(
-  legacyRules.flatMap((rule) => (rule.temporary ? [rule.id] : [])),
-);
+const temporaryRules: ReadonlySet<string> = new Set([
+  "proxy",
+  ...legacyRules.flatMap((rule) => (rule.temporary ? [rule.id] : [])),
+]);
 const redirectStatus = (rule: string) => (temporaryRules.has(rule) ? 307 : 308);
 
 const retiredKinds: ReadonlyMap<string, string> = new Map(
@@ -147,6 +148,18 @@ const checks: Check[] = [
     name: "known soft 404 (follow-up)",
     path,
     expectStatus: 200,
+  })),
+  ...[
+    "/invoices",
+    "/gifts/claim",
+    "/account-ownership-transfer",
+    "/pricing/forever",
+    "/confirm/forever",
+  ].map((path) => ({
+    name: "customer recovery page",
+    path,
+    expectStatus: 200,
+    expectBodyIncludes: "noindex",
   })),
   // Edges: trailing slash in one hop, query merging.
   ...(

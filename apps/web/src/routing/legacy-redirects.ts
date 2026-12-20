@@ -80,8 +80,7 @@ export const LEGACY_REDIRECTS = [
   { id: "workshop", source: "/workshop/:id", destination: "/workshops/:id" },
   {
     // Any other /workshop/<id>/* path keeps its workshop id. Invoices,
-    // power-user reference pages and their keyframe images are build rows and
-    // stay free for their lanes.
+    // power-user reference pages and their keyframe images stay separate.
     id: "workshop-fallback",
     source:
       "/workshop/:id((?!invoice(?:/|$))[^/]+)/:rest((?!invoice/|power-user(?:-reference)?(?:/|$)).+)",
@@ -491,17 +490,44 @@ export function retiredRouteDestination(id: string) {
   return `${RETIRED_ROUTE_HANDLER_PREFIX}/${id}`;
 }
 
-// Next's own trailing-slash redirect runs before every custom redirect, so
-// /topics/ would take two hops (/topics/ -> /topics -> /q). next.config.ts
-// sets skipTrailingSlashRedirect and this list puts it back in three parts:
-// 1. each legacy rule with a trailing slash, so /topics/ -> /q in one hop;
-// 2. the generic slash rule except the /forever/ case family (Next's custom
-//    matchers are case-insensitive). Proxy strips its non-lowercase siblings;
-//    only exact /forever/ reaches the map, avoiding a third free-mode hop;
-// 3. the legacy rules themselves.
-// Part 2 sits above part 3 so catch-all rules never see a trailing slash.
+// Never pass legacy IDs to a page. Next can include the original path and
+// query in its server component payload even when the page ignores params.
+// Only these exact paths are recovery links. Keep other workshops untouched.
+const recoveryLinks = [
+  { source: "(?:invoices|workshop/(?:(?:claude-code|cursor)/)?invoice)/[^/]+", to: "/invoices" },
+  { source: "gifts/claim/[^/]+", to: "/gifts/claim" },
+  { source: "account-ownership-transfer/[^/]+", to: "/account-ownership-transfer" },
+].map(({ source, to }) => ({ source, to, pattern: new RegExp(`^/${source}/?$`, "i") }));
+
+const recoveryPages = [
+  "/invoices",
+  "/gifts/claim",
+  "/account-ownership-transfer",
+  "/pricing/forever",
+  "/confirm/forever",
+];
+
+export function recoveryDestination(pathname: string, query: URLSearchParams) {
+  for (const { pattern, to } of recoveryLinks) {
+    if (pattern.test(pathname)) return to;
+  }
+  const normalized = pathname.endsWith("/") ? pathname.slice(0, -1).toLowerCase() : pathname;
+  const page = recoveryPages.find((path) => path === normalized);
+  // Leave Next's internal flight requests alone.
+  if (page && (pathname !== page || [...query.keys()].some((key) => key !== "_rsc"))) return page;
+  return null;
+}
+
+// Keep the generic slash redirect after the specific legacy twins. It must
+// never copy an ID or old query into a cached Location before the proxy runs.
+// Next matches case-insensitively, so the proxy normalizes case siblings too.
+const proxySlashPaths = [
+  "forever",
+  ...recoveryLinks.map(({ source }) => source),
+  ...recoveryPages.map((path) => path.slice(1)),
+].join("|");
 export const TRAILING_SLASH_REDIRECT = {
-  source: "/:path((?!forever/$).+)/",
+  source: `/:path((?!(?:${proxySlashPaths})/$).+)/`,
   destination: "/:path",
 } as const;
 
