@@ -13,7 +13,7 @@ import {
   tag,
 } from "../../src/db/schema";
 import { generateContentHash, PostUpdateSchema } from "../../src/lib/posts";
-import { getPost } from "../../src/lib/posts/read";
+import { getAllPosts, getAllPostsForUser, getPost, getPostTags } from "../../src/lib/posts/read";
 import { deletePost, updatePost } from "../../src/lib/posts/write";
 import {
   addResourceToResource,
@@ -56,20 +56,23 @@ vi.mock("@/db/eggheadPostgres", () => ({
   eggheadPgQuery: mocks.blocked,
   getEggheadPostgresClient: mocks.blocked,
 }));
+const legacy = vi.hoisted(() => ({
+  determineEggheadAccess: vi.fn(),
+  determineEggheadLessonState: vi.fn(),
+  determineEggheadVisibilityState: vi.fn(),
+  updateEggheadLesson: vi.fn(),
+  createEggheadLessonVersion: vi.fn(),
+}));
 vi.mock("@/lib/egghead", () => ({
+  ...legacy,
   getEggheadToken: mocks.blocked,
   getEggheadResource: mocks.blocked,
   getEggheadUserProfile: mocks.blocked,
-  determineEggheadAccess: mocks.blocked,
-  determineEggheadLessonState: mocks.blocked,
-  determineEggheadVisibilityState: mocks.blocked,
-  updateEggheadLesson: mocks.blocked,
   updateEggheadPlaylist: mocks.blocked,
   setLessonPublishedAt: mocks.blocked,
   setPlaylistPublishedAt: mocks.blocked,
   clearLessonPublishedAt: mocks.blocked,
   clearPlaylistPublishedAt: mocks.blocked,
-  createEggheadLessonVersion: mocks.blocked,
   writeLegacyTaggingsToEgghead: mocks.blocked,
 }));
 vi.mock("@coursebuilder/video-processing/mux", () => ({ getMuxAsset: mocks.blocked }));
@@ -162,7 +165,11 @@ function database() {
   return {
     query: {
       contentResource: {
-        findMany: findMany(contentResource),
+        findMany: (query: Query) =>
+          findMany(contentResource)(query).map((row) => ({
+            ...row,
+            resources: edges({ where: (edge) => edge.resourceOfId === row.id }),
+          })),
         findFirst: ({ where }: Query) => {
           const post = rows(contentResource).find(where);
           return (
@@ -276,6 +283,7 @@ const requiresAccess = (courseLinked: boolean) =>
 
 beforeEach(() => {
   vi.clearAllMocks();
+  for (const call of Object.values(legacy)) call.mockImplementation(mocks.blocked);
   vi.spyOn(console, "error").mockImplementation(() => {});
   vi.stubGlobal("fetch", mocks.blocked);
   vi.stubEnv("BUILDER_CB_POSTS", "true");
@@ -369,7 +377,12 @@ describe("CourseBuilder publication with Rails and PG blocked", () => {
     expect(mocks.invalidate).toHaveBeenCalledWith("/new-title~abc");
     expect((await api("save", { visibility: "private" })).status).toBe(200);
     expect(documents.has("lesson")).toBe(false);
+    expect((await api("save", { visibility: "public" })).status).toBe(200);
+    expect(documents.get("lesson")).toMatchObject({ id: "lesson", eggheadLessonId: 10 });
+    mocks.remove.mockClear();
     await updatePost(edit(), "unpublish");
+    expect(mocks.remove).toHaveBeenCalledWith("lesson");
+    expect(documents.has("lesson")).toBe(false);
     expect(fields("lesson")).toMatchObject({ state: "draft", publishedAt: null });
     expect((await api("publish", { visibility: "public" })).status).toBe(200);
     expect(documents.has("lesson")).toBe(true);
@@ -380,6 +393,27 @@ describe("CourseBuilder publication with Rails and PG blocked", () => {
     expect(mocks.invalidate).toHaveBeenCalledWith("/posts", "layout");
   });
 
+  it.each(["publishedAt", "published_at"])(
+    "restores the imported %s after archive and republish",
+    async (key) => {
+      const original = "2020-03-04T05:06:07.000Z";
+      Object.assign(fields("lesson"), { state: "published", [key]: original });
+      await updatePost(edit(), "archive");
+      expect(fields("lesson")).toMatchObject({
+        state: "archived",
+        firstPublishedAt: original,
+        publishedAt: null,
+        published_at: null,
+      });
+      expect(documents.has("lesson")).toBe(false);
+      expect((await api("save", { firstPublishedAt: "2026-01-01" })).status).toBe(200);
+      expect(documents.has("lesson")).toBe(false);
+      await updatePost(edit(), "publish");
+      expect(fields("lesson")).toMatchObject({ publishedAt: original, published_at: original });
+      expect(documents.get("lesson")?.published_at_timestamp).toBe(Date.parse(original));
+    },
+  );
+
   it("keeps private imported posts hidden when only the title changes", async () => {
     Object.assign(fields("lesson"), { state: "published", visibilityState: "private" });
     expect((await api("save", { title: "Private lesson" })).status).toBe(200);
@@ -387,7 +421,7 @@ describe("CourseBuilder publication with Rails and PG blocked", () => {
     expect(documents.has("lesson")).toBe(false);
   });
 
-  it("checks the stored owner and action before edits or permanent deletion", async () => {
+  it("checks ownership before edits or deletion and hides a deleted lesson in its parent", async () => {
     link("course", "lesson");
     await updatePost(edit(), "publish");
     signIn("other");
@@ -400,9 +434,48 @@ describe("CourseBuilder publication with Rails and PG blocked", () => {
     expect(documents.has("lesson")).toBe(true);
     signIn();
     expect((await DELETE(request())).status).toBe(200);
-    expect(resource("lesson")).toBeUndefined();
+    expect(resource("lesson")?.deletedAt).toBeInstanceOf(Date);
     expect(documents.has("lesson")).toBe(false);
-    expect(links()).toHaveLength(0);
+    expect(links()).toHaveLength(1);
+    expect((await getPost("course"))?.resources).toEqual([]);
+    expect(documents.get("course")?.id).toBe("course");
+  });
+
+  it("retains the deleted course, its ordered outline and tags while hiding it from readers and search", async () => {
+    seed("section", "lesson", {}, "section");
+    link("course", "section", 1);
+    link("section", "lesson", 2);
+    link("course", "lesson", 3);
+    rows(tag).push({ ...defaults, id: "topic", fields: { name: "React" } });
+    rows(contentResourceTag).push({
+      ...defaults,
+      contentResourceId: "course",
+      tagId: "topic",
+      position: 0,
+    });
+    await updatePost(edit(), "publish");
+    await updatePost(edit("course"));
+    expect(documents.get("course")?._tags).toEqual(["React"]);
+    expect(documents.get("lesson")?.path).toBe("/course~abc/lesson~abc");
+    const outline = structuredClone(links());
+    const tags = structuredClone(rows(contentResourceTag));
+    await deletePost("course");
+    expect(resource("course")?.deletedAt).toBeInstanceOf(Date);
+    expect(fields("course")).toMatchObject({
+      state: "deleted",
+      title: "course",
+      eggheadPlaylistId: 20,
+    });
+    expect(links()).toEqual(outline);
+    expect(rows(contentResourceTag)).toEqual(tags);
+    expect(mocks.remove).toHaveBeenCalledWith("course");
+    expect(documents.has("course")).toBe(false);
+    expect(documents.get("lesson")).toMatchObject({ path: "/lesson~abc", parentResources: [] });
+    expect(await getPost("course")).toBeNull();
+    expect(await getPostTags("course")).toEqual([]);
+    for (const posts of [await getAllPosts(), await getAllPostsForUser("writer")]) {
+      expect(posts.map((post) => post.id)).toEqual(["lesson", "next"]);
+    }
   });
 
   it.each(["lesson", "article", "podcast"])(
@@ -546,6 +619,28 @@ describe("CourseBuilder publication with Rails and PG blocked", () => {
     expect(documents.get("sibling")?.path).toBe("/course~abc/sibling~abc");
     await removeSection("section", "/posts");
     expect(documents.get("lesson")?.path).toBe("/lesson~abc");
+    expect(resource("section")?.deletedAt).toBeInstanceOf(Date);
+    expect((await getPost("next"))?.resources).toEqual([]);
+    expect(documents.get("next")?.id).toBe("next");
+  });
+
+  it("logs a staged index failure without failing the committed legacy lesson save", async () => {
+    vi.stubEnv("BUILDER_CB_POSTS", "false");
+    Object.assign(fields("lesson"), { state: "published" });
+    legacy.determineEggheadLessonState.mockResolvedValueOnce("published");
+    legacy.determineEggheadVisibilityState.mockResolvedValueOnce("public");
+    legacy.determineEggheadAccess.mockResolvedValueOnce(true);
+    legacy.updateEggheadLesson.mockResolvedValueOnce(undefined);
+    legacy.createEggheadLessonVersion.mockResolvedValueOnce(undefined);
+    const failure = new Error("index offline");
+    mocks.upsert.mockRejectedValueOnce(failure);
+    const saved = await updatePost(edit("lesson", { title: "Legacy edit", state: "published" }));
+    expect(legacy.updateEggheadLesson).toHaveBeenCalledWith(
+      expect.objectContaining({ eggheadLessonId: 10, title: "Legacy edit" }),
+    );
+    expect(saved.fields.title).toBe("Legacy edit");
+    expect(fields("lesson").title).toBe("Legacy edit");
+    expect(console.error).toHaveBeenCalledWith("Error in upsertPostToTypeSense", failure);
   });
 
   it("reports staged save, device and removal failures even after the CB write commits", async () => {
@@ -556,7 +651,7 @@ describe("CourseBuilder publication with Rails and PG blocked", () => {
     expect((await api("unpublish")).status).toBe(500);
     mocks.remove.mockRejectedValueOnce(new Error("index offline"));
     await expect(deletePost("lesson")).rejects.toThrow("index offline");
-    expect(resource("lesson")).toBeUndefined();
+    expect(resource("lesson")?.deletedAt).toBeInstanceOf(Date);
   });
 
   it("pauses publication and structure independently and still allows device reads", async () => {

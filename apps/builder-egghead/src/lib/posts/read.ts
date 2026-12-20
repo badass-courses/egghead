@@ -22,7 +22,7 @@ import { getPricingData } from '@/lib/pricing-query'
 import { EggheadTag, EggheadTagSchema } from '@/lib/tags'
 // Helper functions that need to be imported
 import { requireContentEditor } from '@/server/require-editor'
-import { and, asc, count, desc, eq, like, or, sql } from 'drizzle-orm'
+import { and, asc, count, desc, eq, isNull, like, or, sql } from 'drizzle-orm'
 import { z } from 'zod'
 
 import { propsForCommerce } from '@coursebuilder/commerce/props-for-commerce'
@@ -35,6 +35,31 @@ import { last } from '@coursebuilder/nodash'
 import { logger } from '../utils/logger'
 import type { MinimalPost } from './types'
 
+function livePost() {
+	return and(
+		eq(contentResource.type, 'post'),
+		isNull(contentResource.deletedAt),
+	)
+}
+
+// Retiring a lesson or section preserves its outline links for recovery.
+function withLiveChildren<
+	T extends {
+		resources: {
+			deletedAt: Date | null
+			resource: { deletedAt: Date | null } | null
+		}[]
+	},
+>(post: T) {
+	return {
+		...post,
+		resources: post.resources.filter(
+			({ deletedAt, resource }) =>
+				!deletedAt && resource && !resource.deletedAt,
+		),
+	}
+}
+
 /**
  * Search for lessons by title or body text
  */
@@ -45,7 +70,7 @@ export async function searchLessons(searchTerm: string) {
 
 	const lessons = await db.query.contentResource.findMany({
 		where: and(
-			eq(contentResource.type, 'post'),
+			livePost(),
 			sql`JSON_EXTRACT(${contentResource.fields}, '$.postType') = 'lesson'`,
 			or(
 				sql`LOWER(JSON_EXTRACT(${contentResource.fields}, '$.title')) LIKE ${`%${searchTerm.toLowerCase()}%`}`,
@@ -85,9 +110,12 @@ export const getCachedPost = unstable_cache(
  */
 export async function getPost(slug: string): Promise<Post | null> {
 	const postData = await db.query.contentResource.findFirst({
-		where: or(
-			eq(sql`JSON_EXTRACT (${contentResource.fields}, "$.slug")`, slug),
-			eq(contentResource.id, slug),
+		where: and(
+			isNull(contentResource.deletedAt),
+			or(
+				eq(sql`JSON_EXTRACT (${contentResource.fields}, "$.slug")`, slug),
+				eq(contentResource.id, slug),
+			),
 		),
 		with: {
 			tags: {
@@ -105,7 +133,8 @@ export async function getPost(slug: string): Promise<Post | null> {
 		},
 	})
 
-	const parsedPost = PostSchema.safeParse(postData)
+	if (!postData) return null
+	const parsedPost = PostSchema.safeParse(withLiveChildren(postData))
 	if (!parsedPost.success) {
 		console.error(
 			'Error parsing post',
@@ -148,7 +177,7 @@ export async function getAllMinimalPosts(
 		search: search ?? null,
 		postType: postType ?? null,
 	})
-	const whereConditions = [eq(contentResource.type, 'post')]
+	const whereConditions = [livePost()]
 
 	// Add search condition
 	if (search) {
@@ -255,10 +284,7 @@ export async function getAllMinimalPostsForUser(
 		redirect('/')
 	}
 
-	const whereConditions = [
-		eq(contentResource.type, 'post'),
-		eq(contentResource.createdById, userId),
-	]
+	const whereConditions = [livePost(), eq(contentResource.createdById, userId)]
 
 	// Add search condition
 	if (search) {
@@ -338,7 +364,7 @@ export async function getAllPosts(
 	search?: string,
 	postType?: string,
 ): Promise<Post[]> {
-	const whereConditions = [eq(contentResource.type, 'post')]
+	const whereConditions = [livePost()]
 
 	// Add search condition
 	if (search) {
@@ -373,7 +399,7 @@ export async function getAllPosts(
 		orderBy: desc(contentResource.createdAt),
 	})
 
-	const postsParsed = z.array(PostSchema).safeParse(posts)
+	const postsParsed = z.array(PostSchema).safeParse(posts.map(withLiveChildren))
 	if (!postsParsed.success) {
 		console.error('Error parsing posts', postsParsed.error)
 		return []
@@ -403,10 +429,7 @@ export async function getAllPostsForUser(
 		redirect('/')
 	}
 
-	const whereConditions = [
-		eq(contentResource.type, 'post'),
-		eq(contentResource.createdById, userId),
-	]
+	const whereConditions = [livePost(), eq(contentResource.createdById, userId)]
 
 	// Add search condition
 	if (search) {
@@ -441,7 +464,7 @@ export async function getAllPostsForUser(
 		orderBy: desc(contentResource.createdAt),
 	})
 
-	const postsParsed = z.array(PostSchema).safeParse(posts)
+	const postsParsed = z.array(PostSchema).safeParse(posts.map(withLiveChildren))
 	if (!postsParsed.success) {
 		console.error('Error parsing posts', postsParsed.error)
 		return []
@@ -454,14 +477,16 @@ export async function getAllPostsForUser(
  * Get all tags for a post
  */
 export async function getPostTags(postId: string): Promise<EggheadTag[]> {
-	const tags = await db.query.contentResourceTag.findMany({
-		where: eq(contentResourceTagTable.contentResourceId, postId),
-		with: {
-			tag: true,
-		},
+	const post = await db.query.contentResource.findFirst({
+		where: and(
+			eq(contentResource.id, postId),
+			isNull(contentResource.deletedAt),
+		),
+		columns: { id: true },
+		with: { tags: { with: { tag: true } } },
 	})
 
-	return z.array(EggheadTagSchema).parse(tags.map((tag) => tag.tag))
+	return z.array(EggheadTagSchema).parse(post?.tags.map(({ tag }) => tag) ?? [])
 }
 
 /**
@@ -483,6 +508,8 @@ export async function getCoursesForPost(postId: string) {
 		.where(
 			and(
 				eq(contentResourceResource.resourceId, postId),
+				isNull(contentResource.deletedAt),
+				isNull(contentResourceResource.deletedAt),
 				sql`JSON_EXTRACT(${contentResource.fields}, '$.postType') = 'course'`,
 			),
 		)
@@ -495,7 +522,7 @@ export async function getAllPostIds() {
 	return await db.query.contentResource
 		.findMany({
 			where: and(
-				eq(contentResource.type, 'post'),
+				livePost(),
 				sql`JSON_EXTRACT(${contentResource.fields}, '$.postType') = 'lesson'`,
 			),
 			columns: {
@@ -517,7 +544,7 @@ export async function countAllMinimalPosts(
 		postType: postType ?? null,
 	})
 
-	const whereConditions = [eq(contentResource.type, 'post')]
+	const whereConditions = [livePost()]
 
 	// Add search condition
 	if (search) {
@@ -559,10 +586,7 @@ export async function countAllMinimalPostsForUser(
 		return 0
 	}
 
-	const whereConditions = [
-		eq(contentResource.type, 'post'),
-		eq(contentResource.createdById, userId),
-	]
+	const whereConditions = [livePost(), eq(contentResource.createdById, userId)]
 
 	// Add search condition
 	if (search) {
@@ -595,7 +619,7 @@ export async function getLatestLessonsForUser(
 	excludeIds: string[] = [],
 ) {
 	const whereConditions = [
-		eq(contentResource.type, 'post'),
+		livePost(),
 		eq(contentResource.createdById, userId),
 		sql`JSON_EXTRACT(${contentResource.fields}, '$.postType') = 'lesson'`,
 	]

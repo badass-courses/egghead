@@ -19,7 +19,7 @@ import {
 } from '@/lib/posts'
 import { courseAccessFromFields } from '@egghead/core/course-access'
 import { guid } from '@coursebuilder/utils/guid'
-import { and, eq, inArray, isNull, or } from 'drizzle-orm'
+import { and, eq, inArray, isNull } from 'drizzle-orm'
 import readingTime from 'reading-time'
 
 import { getMuxAsset } from '@coursebuilder/video-processing/mux'
@@ -217,7 +217,7 @@ export async function writePostUpdateToDatabase(input: {
 	try {
 		await upsertPostToTypeSense(updatedPost, action)
 	} catch (error) {
-		if (local || process.env.BUILDER_CB_INDEX === 'true') throw error
+		if (local) throw error
 		console.error('Error in upsertPostToTypeSense', error)
 	}
 
@@ -314,7 +314,7 @@ async function syncLegacyPost(
 
 type StoredResource = typeof contentResource.$inferSelect
 
-async function linkedToCourse(id: string) {
+async function linkedCourses(id: string) {
 	const edges = await db.query.contentResourceResource.findMany({
 		where: and(
 			eq(contentResourceResource.resourceId, id),
@@ -333,18 +333,23 @@ async function linkedToCourse(id: string) {
 	})
 	// Draft courses and sections also count. Publishing a course must not
 	// accidentally turn a paid lesson edited during preparation into a preview.
-	const isCourse = (parent: StoredResource | null) =>
-		parent &&
-		!parent.deletedAt &&
-		(parent.type === 'course' || parent.fields?.postType === 'course')
-	return edges.some(
-		({ resourceOf: parent }) =>
-			parent &&
-			!parent.deletedAt &&
-			(isCourse(parent) ||
-				(parent.type === 'section' &&
-					parent.resourceOf.some((edge) => isCourse(edge.resourceOf)))),
-	)
+	const courses = new Map<string, StoredResource>()
+	for (const { resourceOf: parent } of edges) {
+		if (!parent || parent.deletedAt) continue
+		const candidates =
+			parent.type === 'section'
+				? parent.resourceOf.map((edge) => edge.resourceOf)
+				: [parent]
+		for (const course of candidates) {
+			if (
+				course &&
+				!course.deletedAt &&
+				(course.type === 'course' || course.fields?.postType === 'course')
+			)
+				courses.set(course.id, course)
+		}
+	}
+	return courses
 }
 
 // getPost strips imported access markers and defaults a missing access to pro.
@@ -396,7 +401,7 @@ async function publicationFields(
 	const { postType, visibility } = update.fields
 	const eligible =
 		postType === 'course' ||
-		(postType === 'lesson' && (await linkedToCourse(current.id)))
+		(postType === 'lesson' && (await linkedCourses(current.id)).size > 0)
 	const access =
 		current.fields.access === update.fields.access
 			? storedAccess(stored, update.fields, eligible)
@@ -409,12 +414,15 @@ async function publicationFields(
 		unpublish: 'draft',
 		archive: 'archived',
 	}[action]
-	const previousTime =
-		current.fields.state === 'published'
+	// Public timestamps disappear on archive or unpublish. Keep the first
+	// publication on the stored row so a later publish retains its feed date.
+	const firstPublishedAt =
+		stored.firstPublishedAt ??
+		(stored.state === 'published'
 			? (stored.publishedAt ?? stored.published_at)
-			: null
-	const publishedAt =
-		state === 'published' ? (previousTime ?? new Date().toISOString()) : null
+			: null) ??
+		(state === 'published' ? new Date().toISOString() : null)
+	const publishedAt = state === 'published' ? firstPublishedAt : null
 	return {
 		...update.fields,
 		slug,
@@ -425,6 +433,7 @@ async function publicationFields(
 			action === 'save' && visibility === current.fields.visibility
 				? (stored.visibilityState ?? visibility)
 				: visibility,
+		firstPublishedAt,
 		publishedAt,
 		published_at: publishedAt,
 		access,
@@ -435,8 +444,7 @@ async function publicationFields(
 }
 
 /**
- * Permanently deletes a post from the database
- * Changes egghead lesson state to 'retired'
+ * Retire the post in CourseBuilder or use the legacy Rails delete path.
  */
 export async function deletePostFromDatabase(id: string) {
 	requirePublishingOpen()
@@ -468,43 +476,54 @@ export async function deletePostFromDatabase(id: string) {
 	return true
 }
 
-// Capture children before dropping the edges. Looking them up after the
-// commit would leave stale course paths on detached lessons in search.
+// Keep the outline and tags available for recovery. The retained edges also
+// let search rebuild lesson paths after the parent stops being visible.
 export async function deleteCourseBuilderResource(
 	id: string,
 	type: 'post' | 'section',
 	slug?: string,
 ) {
 	requireStagedIndex()
-	const children = await db.transaction(async (tx) => {
-		const links = await tx.query.contentResourceResource.findMany({
-			where: eq(contentResourceResource.resourceOfId, id),
-			with: { resource: true },
-		})
-		await tx
-			.delete(contentResourceResource)
+	const row = await db.transaction(async (tx) => {
+		const [resource] = await tx
+			.select()
+			.from(contentResource)
 			.where(
-				or(
-					eq(contentResourceResource.resourceOfId, id),
-					eq(contentResourceResource.resourceId, id),
+				and(
+					eq(contentResource.id, id),
+					eq(contentResource.type, type),
+					isNull(contentResource.deletedAt),
 				),
 			)
+			.for('update')
+		if (!resource) throw new Error('Resource unavailable')
 		await tx
-			.delete(contentResourceTagTable)
-			.where(eq(contentResourceTagTable.contentResourceId, id))
-		await tx
-			.delete(contentResource)
-			.where(and(eq(contentResource.id, id), eq(contentResource.type, type)))
-		return links.map(({ resource }) => resource)
+			.update(contentResource)
+			.set({
+				deletedAt: new Date(),
+				fields: { ...resource.fields, state: 'deleted' },
+			})
+			.where(eq(contentResource.id, id))
+		return resource
 	})
 	invalidatePosts([id], slug ? [slug] : [])
 	await Promise.all([
-		...(type === 'post' ? [refreshPostInTypeSense(id)] : []),
-		...children.map((child) => {
-			if (child?.type === 'section') return refreshCourseChildren(child.id)
-			if (child?.type === 'post') return refreshPostInTypeSense(child.id)
-		}),
+		type === 'post' && refreshPostInTypeSense(id),
+		(type === 'section' || row.fields?.postType === 'course') &&
+			refreshCourseChildren(id),
+		refreshLinkedCourses(id),
 	])
+}
+
+async function refreshLinkedCourses(id: string) {
+	const courses = await linkedCourses(id)
+	if (!courses.size) return
+	invalidatePosts(courses.keys())
+	await Promise.all(
+		[...courses.values()]
+			.filter((course) => course.type === 'post')
+			.map((course) => refreshPostInTypeSense(course.id)),
+	)
 }
 
 /**
