@@ -1,10 +1,11 @@
 import type { AdapterSession, VerificationToken } from '@auth/core/adapters'
 import { NextRequest } from 'next/server'
-import { createElement } from 'react'
-import { renderToStaticMarkup } from 'react-dom/server'
+import { renderToReadableStream } from 'react-dom/server'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 const fixture = vi.hoisted(() => ({
+	invite: vi.fn(),
+	csrf: vi.fn(),
 	users: vi.fn(),
 	roles: vi.fn(),
 	suppressed: vi.fn(),
@@ -23,6 +24,7 @@ const fixture = vi.hoisted(() => ({
 vi.mock('@/db', () => ({
 	db: {
 		query: {
+			invites: { findFirst: fixture.invite },
 			users: { findMany: fixture.users },
 			userRoles: { findMany: fixture.roles },
 			verificationTokens: { findFirst: fixture.token },
@@ -47,6 +49,9 @@ vi.mock('@coursebuilder/utils/send-an-email', () => ({ sendAnEmail: fixture.send
 vi.mock('@/lib/users', () => ({ addRoleToUser: vi.fn() }))
 vi.mock('@/inngest/inngest.server', () => ({ inngest: { send: vi.fn() } }))
 vi.mock('@/env.mjs', () => ({ env: { NEXT_PUBLIC_SITE_TITLE: 'Builder' } }))
+vi.mock('next/headers', () => ({ headers: async () => new Headers() }))
+vi.mock('@/app/(user)/login/actions', () => ({ getCsrf: fixture.csrf }))
+vi.mock('@/components/app/layout', () => ({ Layout: 'div' }))
 vi.mock('next/navigation', () => ({ useSearchParams: () => new URLSearchParams() }))
 vi.mock('@/components/icons', () => ({ Icon: () => null }))
 vi.mock('@coursebuilder/ui', () => ({ Button: 'button', Input: 'input', Label: 'label' }))
@@ -76,6 +81,8 @@ beforeEach(() => {
 	stored = null
 	session = null
 	delivered = ''
+	fixture.invite.mockResolvedValue({ inviteState: 'COMPLETED' })
+	fixture.csrf.mockResolvedValue('synthetic-csrf')
 	fixture.users.mockResolvedValue([user])
 	fixture.roles.mockResolvedValue([assignment('admin')])
 	fixture.lookup.mockResolvedValue(user)
@@ -130,25 +137,46 @@ async function redeem(url = delivered) {
 	return GET(new NextRequest(url))
 }
 
-async function screen() {
-	const { loginProps } = await import('@/server/auth')
-	const { Login } = await import('@/components/login')
-	return renderToStaticMarkup(createElement(Login, { ...loginProps(), csrfToken: '' }))
-}
-
-it('keeps Rails OAuth as the sole default and switches both login surfaces lazily', async () => {
+it('keeps Rails OAuth as the sole default and switches providers lazily', async () => {
 	vi.stubEnv('EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN', undefined)
 	const { GET } = await import('@/server/auth')
 	const providers = async () => Object.keys(await (await GET(new NextRequest(origin + '/api/auth/providers'))).json())
 	expect(await providers()).toEqual(['egghead'])
-	expect(await screen()).toContain('sign in with egghead')
 	vi.stubEnv('EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN', 'true')
 	expect(await providers()).toEqual(['staff'])
-	expect(await screen()).toContain('type="email"')
-	expect(await screen()).not.toContain('sign in with egghead')
+})
+
+it.each([
+	['login', async () => (await import('@/app/(user)/login/page')).default()],
+	['completed invite', async () => {
+		const { default: page } = await import('@/app/(user)/invites/[inviteId]/onboarding/completed/page')
+		return page({ params: Promise.resolve({ inviteId: 'completed' }) })
+	}],
+] as const)('renders OAuth, native and paused modes on the %s page', async (_, page) => {
+	async function screen() {
+		// Wait for the async invite status inside Suspense, including its Login.
+		const stream = await renderToReadableStream(await page())
+		await stream.allReady
+		return (await new Response(stream).text()).replaceAll('<!-- -->', '')
+	}
+
+	vi.stubEnv('EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN', undefined)
+	const oauth = await screen()
+	expect(oauth).toContain('sign in with egghead')
+	expect(oauth).not.toContain('type="email"')
+	expect(fixture.csrf).toHaveBeenCalledOnce()
+
+	vi.stubEnv('EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN', 'true')
+	const native = await screen()
+	expect(native).toContain('type="email"')
+	expect(native).not.toContain('sign in with egghead')
+
 	vi.stubEnv('EGGHEAD_BUILDER_STAFF_PAUSED', 'true')
-	expect(await screen()).toContain('temporarily paused')
-	expect(await screen()).not.toContain('<button')
+	const paused = await screen()
+	expect(paused).toContain('temporarily paused')
+	expect(paused).not.toContain('<button')
+	expect(paused).not.toContain('type="email"')
+	expect(fixture.csrf).toHaveBeenCalledOnce()
 })
 
 it.each(['admin', 'contributor'])('signs in an active %s exactly once and rechecks the session', async (role) => {
