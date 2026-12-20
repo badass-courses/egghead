@@ -3,9 +3,8 @@
 import * as React from 'react'
 import { useSearchParams } from 'next/navigation'
 import { env } from '@/env.mjs'
-import { Provider } from '@/server/auth'
+import type { Provider } from '@/server/auth'
 import { signIn } from 'next-auth/react'
-import { useForm } from 'react-hook-form'
 import toast from 'react-hot-toast'
 import Balancer from 'react-wrap-balancer'
 
@@ -15,6 +14,7 @@ import { Icon } from './icons'
 
 export type LoginTemplateProps = {
 	csrfToken: string
+	mode: 'native' | 'rails' | 'paused'
 	providers: Record<string, Provider> | null
 	image?: React.ReactElement
 	title?: string
@@ -22,32 +22,23 @@ export type LoginTemplateProps = {
 }
 
 export const Login: React.FC<React.PropsWithChildren<LoginTemplateProps>> = ({
-	csrfToken,
+	mode,
 	providers = {},
 	image,
 	title,
 	subtitle,
 }) => {
-	const {
-		register,
-		formState: { errors },
-	} = useForm()
-
+	const [sending, setSending] = React.useState(false)
 	const searchParams = useSearchParams()
 
-	const callbackUrl = searchParams.get('callbackUrl')
-		? (searchParams.get('callbackUrl') as string)
-		: '/'
+	const callbackUrl = searchParams.get('callbackUrl') || '/'
 	const message = searchParams.get('message')
-		? (searchParams.get('message') as string)
-		: null
 	const error = searchParams.get('error')
-		? (searchParams.get('error') as string)
-		: null
 
 	React.useEffect(() => {
+		if (mode !== 'rails') return
 		if (message) {
-			toast.error(message as string, {
+			toast.error(message, {
 				icon: '⛔️',
 			})
 		}
@@ -63,11 +54,8 @@ export const Login: React.FC<React.PropsWithChildren<LoginTemplateProps>> = ({
 					break
 			}
 		}
-	}, [message, error])
+	}, [message, error, mode])
 
-	const githubProvider = providers?.github
-	const discordProvider = providers?.discord
-	const emailProvider = providers?.nodemailer
 	const eggheadProvider = providers?.egghead
 
 	return (
@@ -79,42 +67,79 @@ export const Login: React.FC<React.PropsWithChildren<LoginTemplateProps>> = ({
 				</Balancer>
 				{subtitle && <span data-subtitle="">{subtitle}</span>}
 			</h1>
-			{error === 'Verification' ? (
-				<p data-verification-error="">
-					<Balancer>
-						That sign in link is no longer valid. It may have been used already
-						or it may have expired. Please request a new log in link below.{' '}
-						<a
-							className="text-primary underline"
-							href={`mailto:${env.NEXT_PUBLIC_SUPPORT_EMAIL}`}
-						>
-							Click here to email us
-						</a>{' '}
-						if you need help.
-					</Balancer>
-				</p>
-			) : null}
-
-			<div data-providers-container="">
-				{eggheadProvider ? (
-					<Button
-						data-button=""
-						variant="outline"
-						onClick={() =>
-							signIn(eggheadProvider.id, {
-								callbackUrl,
-							})
+			{mode === 'paused' ? (
+				<p role="status">Staff sign-in is temporarily paused. Please try again later.</p>
+			) : mode === 'native' ? (
+				<form
+					data-providers-container=""
+					onSubmit={async (event) => {
+						event.preventDefault()
+						const email = new FormData(event.currentTarget).get('email')
+						setSending(true)
+						try {
+							// Auth.js can fall back to the supplied destination if the
+							// server pauses sign-in while this form is open.
+							const target = new URL(callbackUrl, window.location.origin)
+							if (target.origin !== window.location.origin || target.username || target.password ||
+								target.protocol !== window.location.protocol) {
+								toast.error('Please sign in from Builder.')
+								return
+							}
+							await signIn('staff', { email, callbackUrl: target.href })
+						} catch {
+							toast.error('Could not request a sign-in link. Please try again.')
+						} finally {
+							setSending(false)
 						}
-					>
-						<Icon
-							className="mr-2 flex items-center justify-center"
-							name="egghead"
-							size="32"
-						/>
-						sign in with {eggheadProvider.name}
+					}}
+				>
+					{error && <p role="alert">We couldn’t sign you in. Request a new link or contact support.</p>}
+					<Label htmlFor="staff-email">Staff email address</Label>
+					<Input id="staff-email" name="email" type="email" autoComplete="email" required />
+					<Button data-button="" type="submit" disabled={sending}>
+						{sending ? 'Sending…' : 'Email me a sign-in link'}
 					</Button>
-				) : null}
-			</div>
+				</form>
+			) : (
+				<>
+					{error === 'Verification' ? (
+						<p data-verification-error="">
+							<Balancer>
+								That sign in link is no longer valid. It may have been used already
+								or it may have expired. Please request a new log in link below.{' '}
+								<a
+									className="text-primary underline"
+									href={`mailto:${env.NEXT_PUBLIC_SUPPORT_EMAIL}`}
+								>
+									Click here to email us
+								</a>{' '}
+								if you need help.
+							</Balancer>
+						</p>
+					) : null}
+
+					<div data-providers-container="">
+						{eggheadProvider ? (
+							<Button
+								data-button=""
+								variant="outline"
+								onClick={() =>
+									signIn(eggheadProvider.id, {
+										callbackUrl,
+									})
+								}
+							>
+								<Icon
+									className="mr-2 flex items-center justify-center"
+									name="egghead"
+									size="32"
+								/>
+								sign in with {eggheadProvider.name}
+							</Button>
+						) : null}
+					</div>
+				</>
+			)}
 		</main>
 	)
 }

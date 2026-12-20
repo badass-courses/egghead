@@ -3,7 +3,7 @@ import { sdkAuthConfigFromSecret } from './sdk-auth-config'
 import { getAbility } from '@/ability'
 import { courseBuilderAdapter, db } from '@/db'
 import { accounts } from '@/db/schema'
-import { env } from '@/env.mjs'
+import type { NextRequest } from 'next/server'
 import { USER_CREATED_EVENT } from '@/inngest/events/user-created'
 import { inngest } from '@/inngest/inngest.server'
 import { addRoleToUser } from '@/lib/users'
@@ -12,6 +12,7 @@ import { z } from 'zod'
 
 import { userSchema } from '@coursebuilder/core/schemas'
 
+import { createStaffSignIn, nativeStaffLogin, staffLoginMode, staffUrl } from './staff-sign-in'
 import { activeRoles } from './active-roles'
 import { accountRowMatch } from './auth-account-tokens'
 import egghead from './egghead-auth-provider'
@@ -65,7 +66,7 @@ declare module 'next-auth' {
  *
  * @see https://next-auth.js.org/configuration/options
  */
-export const authOptions: NextAuthConfig = {
+export const authOptions: Omit<NextAuthConfig, 'providers'> & { providers: ReturnType<typeof egghead>[] } = {
 	events: {
 		createUser: async ({ user }) => {
 			await inngest.send({ name: USER_CREATED_EVENT, user, data: {} })
@@ -141,11 +142,48 @@ export const authOptions: NextAuthConfig = {
 	},
 }
 
-export const {
-	handlers: { GET, POST },
-	auth,
-	signIn,
-} = NextAuth(authOptions)
+const rails = NextAuth(authOptions)
+
+function currentAuth() {
+	return nativeStaffLogin() ? NextAuth(createStaffSignIn(authAdapter)) : rails
+}
+
+export function loginProps() {
+	const mode = staffLoginMode()
+	return { mode, providers: mode === 'rails' ? getProviders() : null } as const
+}
+
+function handleAuth(request: NextRequest) {
+	if (/^\/api\/auth\/(signin|callback)(\/|$)/.test(request.nextUrl.pathname)) {
+		const mode = staffLoginMode()
+		if (mode === 'paused') return Promise.resolve(new Response(null, { status: 503 }))
+		// Auth.js defaults to the request origin when no callback was supplied.
+		if (mode === 'native') {
+			try {
+				staffUrl(request.url)
+			} catch {
+				return Promise.resolve(new Response(null, { status: 400 }))
+			}
+		}
+	}
+	const { handlers } = currentAuth()
+	return request.method === 'POST' ? handlers.POST(request) : handlers.GET(request)
+}
+export { handleAuth as GET, handleAuth as POST }
+
+export const signIn: typeof rails.signIn = (...args) => {
+	if (staffLoginMode() === 'paused') throw new Error('Staff sign-in paused')
+	return currentAuth().signIn(...args)
+}
+
+// Builder uses the server session and proxy overloads of Auth.js.
+type ProxyArgs = Parameters<typeof rails.auth>
+export function auth(): Promise<import('next-auth').Session | null>
+export function auth(...args: ProxyArgs): ReturnType<typeof rails.auth>
+export function auth(...args: [] | ProxyArgs) {
+	const selected = currentAuth()
+	return args.length ? selected.auth(...args) : selected.auth()
+}
 
 /** Share only the secret selected by Auth.js, never its adapter or callbacks. */
 export function getSdkAuthConfig() {
@@ -177,17 +215,16 @@ export function getProviders(): Record<string, Provider> | null {
 	return authOptions.providers.reduce((acc, provider) => {
 		return {
 			...acc,
-			// @ts-ignore
 			[provider.id]: {
 				...getKeyValuesFromObject<Provider>(provider, providerKeys),
-				// @ts-ignore
 				signinUrl: `/api/auth/signin/${provider.id}`,
 			},
 		}
 	}, {})
 }
 
-function getKeyValuesFromObject<T>(obj: any, keys: (keyof T)[]): T {
+function getKeyValuesFromObject<T>(source: object, keys: (keyof T)[]): T {
+	const obj = source as T
 	return keys.reduce((acc, key) => {
 		if (obj[key]) {
 			acc[key] = obj[key]

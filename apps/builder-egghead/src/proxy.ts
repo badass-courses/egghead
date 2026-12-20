@@ -15,6 +15,20 @@ export async function proxy(req: NextRequest, context = {}) {
 		return applyAccess(req)
 	}
 
+	// Pause interactive sign-in and writes, including bearer APIs and native
+	// form posts. Signed worker callbacks keep their own authentication.
+	if (process.env.EGGHEAD_BUILDER_STAFF_PAUSED === 'true') {
+		const login = /^\/api\/auth\/(signin|callback)(\/|$)/.test(pathname)
+		const write = !['GET', 'HEAD', 'OPTIONS'].includes(req.method)
+		const uploadCallback = pathname === '/api/uploadthing' && req.headers.has('uploadthing-hook') &&
+			!req.nextUrl.searchParams.has('actionType')
+		const machine = uploadCallback || /^\/api\/(inngest|mux\/webhook|coursebuilder\/webhook)(\/|$)/.test(pathname)
+		if (login || req.headers.has('next-action') || /^\/api\/uploads\/signed-url\/?$/.test(pathname) ||
+			(write && !machine && pathname !== '/api/auth/signout' && pathname !== '/oauth/revoke')) {
+			return NextResponse.json({ error: 'Staff access paused' }, { status: 503 })
+		}
+	}
+
 	const { auth } = await import('@/server/auth')
 	return auth((request) => applyAccess(request, request.auth?.user))(req, context)
 }

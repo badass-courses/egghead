@@ -1,0 +1,324 @@
+import type { AdapterSession, VerificationToken } from '@auth/core/adapters'
+import { NextRequest } from 'next/server'
+import { renderToReadableStream } from 'react-dom/server'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+
+const fixture = vi.hoisted(() => ({
+	invite: vi.fn(),
+	csrf: vi.fn(),
+	users: vi.fn(),
+	roles: vi.fn(),
+	suppressed: vi.fn(),
+	lookup: vi.fn(),
+	createUser: vi.fn(),
+	linkAccount: vi.fn(),
+	updateUser: vi.fn(),
+	createSession: vi.fn(),
+	getSession: vi.fn(),
+	token: vi.fn(),
+	store: vi.fn(),
+	remove: vi.fn(),
+	send: vi.fn(),
+}))
+
+vi.mock('@/db', () => ({
+	db: {
+		query: {
+			invites: { findFirst: fixture.invite },
+			users: { findMany: fixture.users },
+			userRoles: { findMany: fixture.roles },
+			verificationTokens: { findFirst: fixture.token },
+		},
+		delete: () => ({ where: fixture.remove }),
+	},
+	courseBuilderAdapter: {
+		createUser: fixture.createUser,
+		getUser: vi.fn(),
+		getUserByAccount: vi.fn(),
+		updateSession: vi.fn(),
+		getUserByEmail: fixture.lookup,
+		linkAccount: fixture.linkAccount,
+		updateUser: fixture.updateUser,
+		createVerificationToken: fixture.store,
+		createSession: fixture.createSession,
+		getSessionAndUser: fixture.getSession,
+	},
+}))
+vi.mock('@/coursebuilder/erasure-suppression', () => ({ isSuppressedRecipient: fixture.suppressed }))
+vi.mock('@coursebuilder/utils/send-an-email', () => ({ sendAnEmail: fixture.send }))
+vi.mock('@/lib/users', () => ({ addRoleToUser: vi.fn() }))
+vi.mock('@/inngest/inngest.server', () => ({ inngest: { send: vi.fn() } }))
+vi.mock('@/env.mjs', () => ({ env: { NEXT_PUBLIC_SITE_TITLE: 'Builder' } }))
+vi.mock('next/headers', () => ({ headers: async () => new Headers() }))
+vi.mock('@/app/(user)/login/actions', () => ({ getCsrf: fixture.csrf }))
+vi.mock('@/components/app/layout', () => ({ Layout: 'div' }))
+vi.mock('next/navigation', () => ({ useSearchParams: () => new URLSearchParams() }))
+vi.mock('@/components/icons', () => ({ Icon: () => null }))
+vi.mock('@coursebuilder/ui', () => ({ Button: 'button', Input: 'input', Label: 'label' }))
+vi.mock('react-wrap-balancer', () => ({ default: 'span' }))
+
+const origin = 'https://builder.example.test'
+const email = 'staff@example.test'
+const user = { id: 'editor', email, emailVerified: null, role: 'admin' }
+const assignment = (name: string, userId = user.id) => ({
+	userId,
+	active: true, deletedAt: null,
+	role: { name, id: name, active: true, deletedAt: null },
+})
+let stored: VerificationToken | null
+let session: AdapterSession | null
+let delivered: string
+
+beforeEach(() => {
+	vi.resetAllMocks()
+	vi.stubEnv('AUTH_SECRET', 'synthetic-staff-auth-secret')
+	vi.stubEnv('AUTH_URL', undefined)
+	vi.stubEnv('NEXTAUTH_URL', undefined)
+	vi.stubEnv('COURSEBUILDER_URL', origin)
+	vi.stubEnv('EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN', 'true')
+	vi.stubEnv('EGGHEAD_BUILDER_STAFF_PAUSED', undefined)
+	vi.spyOn(console, 'error').mockImplementation(() => {})
+	stored = null
+	session = null
+	delivered = ''
+	fixture.invite.mockResolvedValue({ inviteState: 'COMPLETED' })
+	fixture.csrf.mockResolvedValue('synthetic-csrf')
+	fixture.users.mockResolvedValue([user])
+	fixture.roles.mockResolvedValue([assignment('admin')])
+	fixture.lookup.mockResolvedValue(user)
+	fixture.suppressed.mockResolvedValue(false)
+	fixture.store.mockImplementation((token: VerificationToken) => {
+		stored = token
+		return token
+	})
+	fixture.token.mockImplementation(() => stored)
+	fixture.remove.mockImplementation(() => {
+		if (!stored || stored.expires <= new Date()) return { rowsAffected: 0 }
+		stored = null
+		return { rowsAffected: 1 }
+	})
+	fixture.send.mockImplementation(({ componentProps }: { componentProps: { url: string } }) => {
+		delivered = componentProps.url
+		return { ErrorCode: 0 }
+	})
+	fixture.createSession.mockImplementation((value: AdapterSession) => {
+		session = value
+		return value
+	})
+	fixture.getSession.mockImplementation(() => session && { session, user })
+})
+
+afterEach(() => {
+	vi.unstubAllEnvs()
+	vi.restoreAllMocks()
+	expect(fixture.createUser).not.toHaveBeenCalled()
+	expect(fixture.linkAccount).not.toHaveBeenCalled()
+	expect(fixture.updateUser).not.toHaveBeenCalled()
+})
+
+function cookies(response: Response) {
+	return response.headers.getSetCookie().map((value) => value.split(';')[0]).join('; ')
+}
+
+// Drive the actual route handlers, including Auth.js CSRF and link hashing.
+async function requestLink(callbackUrl = '/posts', address = email) {
+	const { GET, POST } = await import('@/server/auth')
+	const csrf = await GET(new NextRequest(origin + '/api/auth/csrf'))
+	const { csrfToken } = await csrf.json()
+	return POST(new NextRequest(origin + '/api/auth/signin/staff', {
+		method: 'POST',
+		headers: { cookie: cookies(csrf), 'content-type': 'application/x-www-form-urlencoded' },
+		body: new URLSearchParams({ email: address, csrfToken, callbackUrl }),
+	}))
+}
+
+async function redeem(url = delivered) {
+	const { GET } = await import('@/server/auth')
+	return GET(new NextRequest(url))
+}
+
+it('keeps Rails OAuth as the sole default and switches providers lazily', async () => {
+	vi.stubEnv('EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN', undefined)
+	const { GET } = await import('@/server/auth')
+	const providers = async () => Object.keys(await (await GET(new NextRequest(origin + '/api/auth/providers'))).json())
+	expect(await providers()).toEqual(['egghead'])
+	vi.stubEnv('EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN', 'true')
+	expect(await providers()).toEqual(['staff'])
+})
+
+it.each([
+	['login', async () => (await import('@/app/(user)/login/page')).default()],
+	['completed invite', async () => {
+		const { default: page } = await import('@/app/(user)/invites/[inviteId]/onboarding/completed/page')
+		return page({ params: Promise.resolve({ inviteId: 'completed' }) })
+	}],
+] as const)('renders OAuth, native and paused modes on the %s page', async (_, page) => {
+	async function screen() {
+		// Wait for the async invite status inside Suspense, including its Login.
+		const stream = await renderToReadableStream(await page())
+		await stream.allReady
+		return (await new Response(stream).text()).replaceAll('<!-- -->', '')
+	}
+
+	vi.stubEnv('EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN', undefined)
+	const oauth = await screen()
+	expect(oauth).toContain('sign in with egghead')
+	expect(oauth).not.toContain('type="email"')
+	expect(fixture.csrf).toHaveBeenCalledOnce()
+
+	vi.stubEnv('EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN', 'true')
+	const native = await screen()
+	expect(native).toContain('type="email"')
+	expect(native).not.toContain('sign in with egghead')
+
+	vi.stubEnv('EGGHEAD_BUILDER_STAFF_PAUSED', 'true')
+	const paused = await screen()
+	expect(paused).toContain('temporarily paused')
+	expect(paused).not.toContain('<button')
+	expect(paused).not.toContain('type="email"')
+	expect(fixture.csrf).toHaveBeenCalledOnce()
+})
+
+it.each(['admin', 'contributor'])('signs in an active %s exactly once and rechecks the session', async (role) => {
+	fixture.roles.mockResolvedValue([assignment(role)])
+	const response = await requestLink()
+	expect(response.headers.get('location')).toContain('/verify-request')
+	expect(fixture.send).toHaveBeenCalledOnce()
+	expect(fixture.send).toHaveBeenCalledWith(expect.objectContaining({ To: email }))
+	const [first, second] = await Promise.all([redeem(), redeem()])
+	const success = [first, second].filter((result) => result.headers.get('location') === origin + '/posts')
+	expect(success).toHaveLength(1)
+	expect(fixture.createSession).toHaveBeenCalledOnce()
+	expect(session?.userId).toBe(user.id)
+	await redeem()
+	expect(fixture.createSession).toHaveBeenCalledOnce()
+
+	const { GET } = await import('@/server/auth')
+	const headers = { cookie: cookies(success[0] ?? first), host: new URL(origin).host }
+	const readSession = async () => (await GET(new NextRequest(origin + '/api/auth/session', { headers }))).json()
+	expect(await readSession()).toMatchObject({ user: { id: user.id, role: 'user', roles: [{ name: role }] } })
+	const { proxy } = await import('@/proxy')
+	const editPage = () => proxy(new NextRequest(origin + '/posts/example/edit', { headers }), {})
+	expect((await editPage())?.headers.get('x-middleware-next')).toBe('1')
+	vi.stubEnv('EGGHEAD_BUILDER_STAFF_PAUSED', 'true')
+	expect((await editPage())?.headers.get('x-middleware-next')).toBe('1')
+	const save = new NextRequest(origin + '/posts/example/edit', { method: 'POST', headers })
+	expect((await proxy(save, {}))?.status).toBe(503)
+	vi.stubEnv('EGGHEAD_BUILDER_STAFF_PAUSED', undefined)
+	fixture.roles.mockResolvedValue([{ ...assignment(role), active: false }])
+	expect(await readSession()).toBeNull()
+	expect((await editPage())?.headers.get('location')).toContain('/login')
+})
+
+it('refuses expired links', async () => {
+	await requestLink()
+	if (!stored) throw new Error('Missing verification row')
+	stored.expires = new Date(0)
+	await redeem()
+	expect(session).toBeNull()
+})
+
+const denials = {
+	'erased address': () => fixture.suppressed.mockResolvedValue(true),
+	'unknown address': () => fixture.users.mockResolvedValue([]),
+	'ambiguous address': () => fixture.users.mockResolvedValue([user, { ...user, id: 'other' }]),
+	'collation twin': () => fixture.users.mockResolvedValue([{ ...user, email: 'stáff@example.test' }]),
+	'mismatched adapter identity': () => fixture.lookup.mockResolvedValue({ ...user, id: 'other' }),
+	'another user’s assignment': () => fixture.roles.mockResolvedValue([assignment('admin', 'other')]),
+	'paid learner': () => fixture.roles.mockResolvedValue([assignment('pro')]),
+	'stale scalar admin': () => fixture.roles.mockResolvedValue([]),
+	'revoked assignment': () => fixture.roles.mockResolvedValue([{ ...assignment('admin'), deletedAt: new Date() }]),
+	'inactive role': () => fixture.roles.mockResolvedValue([{ ...assignment('admin'), role: { ...assignment('admin').role, active: false } }]),
+}
+
+it.each(Object.entries(denials))('refuses %s at issuance and redemption', async (_, deny) => {
+	const eligible = await requestLink()
+	expect(delivered).toBeTruthy()
+	deny()
+	const refused = await requestLink()
+	expect(refused.headers.get('location')).toBe(eligible.headers.get('location'))
+	expect(fixture.send).toHaveBeenCalledOnce()
+	expect(fixture.store).toHaveBeenCalledOnce()
+	await redeem()
+	expect(session).toBeNull()
+})
+
+it('cannot move a link to a new staff owner of the same address', async () => {
+	await requestLink()
+	const replacement = { ...user, id: 'replacement' }
+	fixture.users.mockResolvedValue([replacement])
+	fixture.lookup.mockResolvedValue(replacement)
+	fixture.roles.mockResolvedValue([assignment('admin', replacement.id)])
+	await redeem()
+	expect(session).toBeNull()
+})
+
+it('refuses registration if the identity disappears during Auth.js’s second lookup', async () => {
+	await requestLink()
+	fixture.lookup.mockResolvedValueOnce(user).mockResolvedValueOnce(user).mockResolvedValue(null)
+	await redeem()
+	expect(await fixture.lookup.mock.results.at(-1)?.value).toBeNull()
+	expect(session).toBeNull()
+})
+
+it('withholds delivery if the assignment changes while storing the token', async () => {
+	fixture.store.mockImplementation((value: VerificationToken) => {
+		fixture.roles.mockResolvedValue([])
+		return value
+	})
+	await requestLink()
+	expect(fixture.send).not.toHaveBeenCalled()
+})
+
+it.each(['https://other.example.test/', '//other.example.test/', '/\\other.example.test/'])(
+	'refuses a foreign callback at request and redemption (%s)', async (foreign) => {
+		await requestLink(foreign)
+		expect(fixture.send).not.toHaveBeenCalled()
+		await requestLink()
+		const link = new URL(delivered)
+		link.searchParams.set('callbackUrl', foreign)
+		const response = await redeem(link.href)
+		expect(response.headers.get('location')).not.toContain('other.example.test')
+		expect(session).toBeNull()
+	}
+)
+
+it('refuses a new link and an outstanding callback during the staff pause', async () => {
+	await requestLink()
+	vi.stubEnv('EGGHEAD_BUILDER_STAFF_PAUSED', 'true')
+	expect((await requestLink()).status).toBe(503)
+	expect((await redeem()).status).toBe(503)
+	expect(fixture.send).toHaveBeenCalledOnce()
+	expect(session).toBeNull()
+})
+
+it('refuses a different request origin even without a callback parameter', async () => {
+	await requestLink()
+	const link = new URL(delivered)
+	link.hostname = 'other.example.test'
+	link.searchParams.delete('callbackUrl')
+	expect((await redeem(link.href)).status).toBe(400)
+	expect(session).toBeNull()
+})
+
+it('refuses a changed token without burning the original link', async () => {
+	await requestLink()
+	const link = new URL(delivered)
+	link.searchParams.set('token', 'not-the-issued-token')
+	await redeem(link.href)
+	expect(session).toBeNull()
+	expect(fixture.remove).not.toHaveBeenCalled()
+	await redeem()
+	expect(fixture.createSession).toHaveBeenCalledOnce()
+})
+
+it('checks CSRF before issuing a link', async () => {
+	const { POST } = await import('@/server/auth')
+	await POST(new NextRequest(origin + '/api/auth/signin/staff', {
+		method: 'POST',
+		headers: { 'content-type': 'application/x-www-form-urlencoded' },
+		body: new URLSearchParams({ email }),
+	}))
+	expect(fixture.store).not.toHaveBeenCalled()
+	expect(fixture.send).not.toHaveBeenCalled()
+})
