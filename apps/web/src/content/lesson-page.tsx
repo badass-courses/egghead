@@ -12,6 +12,9 @@ import {
   ResourceListHeaderTitle,
 } from "@egghead/ui/resource-list";
 
+import { isMembershipApex } from "../membership-host";
+import { subscriptionCheckoutReady } from "../subscriptions/configuration";
+import { individualPricing } from "../subscriptions/individual-pricing";
 import { getCurrentUser, getCurrentUserFromRequest } from "../coursebuilder/current-user";
 import {
   ANONYMOUS_LESSON_LIMIT,
@@ -137,6 +140,12 @@ const resolveLessonAccess = cache(async (lesson: LessonForPage) => {
     return {
       accessGranted,
       accessReason: currentUser.contentAccess?.reason ?? "denied",
+      // Login has no membership action for an already signed-in lesson callback.
+      offerMembership:
+        !accessGranted &&
+        Boolean(currentUser.user) &&
+        isMembershipApex() &&
+        subscriptionCheckoutReady(),
       accessRequired,
       anonymousLimitReached: false,
     };
@@ -158,7 +167,7 @@ export async function LessonPlayerExperience({ lesson }: { lesson: LessonForPage
   // Defence in depth: free mode never opens non-published rows. Staff previews
   // remain in the authenticated builder, not this public player.
   if (isEggheadFreeMode() && !freeModeLessonAccess(lesson.state)) return null;
-  const { accessGranted, accessRequired, anonymousLimitReached } =
+  const { accessGranted, accessRequired, anonymousLimitReached, offerMembership } =
     await resolveLessonAccess(lesson);
   // Access first, sources second: Mux playback is unsigned, so the playback
   // id (and any Mux poster or stream URL) is read only for a granted viewer.
@@ -206,14 +215,20 @@ export async function LessonPlayerExperience({ lesson }: { lesson: LessonForPage
                   ? `You've watched ${ANONYMOUS_LESSON_LIMIT} lessons. Sign in to keep learning and save them to your account.`
                   : "This lesson is available with an active egghead membership."}
               </p>
-              <Link
-                data-access-cta={
-                  anonymousLimitReached ? "anonymous-limit-login" : "login-or-subscribe"
-                }
-                href={`/login?${new URLSearchParams({ callbackUrl: lesson.canonicalPath }).toString()}`}
-              >
-                {anonymousLimitReached ? "Sign in to keep learning" : "Sign in or subscribe"}
-              </Link>
+              {offerMembership ? (
+                <Link data-access-cta="subscribe" href={individualPricing()}>
+                  View membership options
+                </Link>
+              ) : (
+                <Link
+                  data-access-cta={
+                    anonymousLimitReached ? "anonymous-limit-login" : "login-or-subscribe"
+                  }
+                  href={`/login?${new URLSearchParams({ callbackUrl: lesson.canonicalPath }).toString()}`}
+                >
+                  {anonymousLimitReached ? "Sign in to keep learning" : "Sign in or subscribe"}
+                </Link>
+              )}
             </div>
           ) : videoState === "unavailable" ? (
             <div className="egghead-video-placeholder-content">
