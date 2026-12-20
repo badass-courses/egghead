@@ -228,6 +228,9 @@ export function treeStateReducer(
 	state: TreeState,
 	action: TreeAction,
 ): TreeState {
+	// Preserve lastAction too so a repeated completion cannot submit a reorder.
+	if (action.type === 'add-item' && tree.find(state.data, action.item.id))
+		return state
 	return {
 		data: dataReducer(state.data, action),
 		lastAction: action,

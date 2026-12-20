@@ -17,6 +17,7 @@ import {
 	PostUpdate,
 	updatePostSlug,
 } from '@/lib/posts'
+import { courseAccessFromFields } from '@egghead/core/course-access'
 import { guid } from '@coursebuilder/utils/guid'
 import { and, eq, inArray, isNull, or } from 'drizzle-orm'
 import readingTime from 'reading-time'
@@ -351,20 +352,23 @@ async function linkedToCourse(id: string) {
 function storedAccess(
 	fields: Record<string, unknown>,
 	update: PostUpdate['fields'],
+	eligible: boolean,
 ) {
-	if (update.postType === 'course') {
-		const state =
-			typeof fields.accessState === 'string'
-				? fields.accessState.trim().toLowerCase()
-				: null
-		if (state === 'free' || state === 'public') return 'free'
-		if (state === 'pro') return 'pro'
-	} else {
-		for (const paid of [fields.isProContent, fields.is_pro_content])
-			if (typeof paid === 'boolean') return paid ? 'pro' : 'free'
-		for (const free of [fields.freeAccess, fields.free_forever])
-			if (typeof free === 'boolean') return free ? 'free' : 'pro'
-	}
+	if (update.postType === 'course') return courseAccessFromFields(fields)
+	if (update.postType !== 'lesson') return 'free'
+
+	for (const paid of [fields.isProContent, fields.is_pro_content])
+		if (typeof paid === 'boolean') return paid ? 'pro' : 'free'
+
+	// Legacy drafts can carry paid defaults even before a course is attached.
+	if (!eligible && fields.state === 'draft') return 'free'
+	if (typeof fields.freeAccess === 'boolean')
+		return fields.freeAccess ? 'free' : 'pro'
+	if (fields.free_forever === true) return 'free'
+	// A missing access (or free_forever: false alone) is not paid intent
+	// for a standalone lesson. Only linked lessons default to paid.
+	if (!eligible) return fields.access === 'pro' ? 'pro' : 'free'
+	if (fields.free_forever === false) return 'pro'
 	if (fields.access == null && fields.freeForever === true) return 'free'
 	return update.access
 }
@@ -393,11 +397,12 @@ async function publicationFields(
 	const eligible =
 		postType === 'course' ||
 		(postType === 'lesson' && (await linkedToCourse(current.id)))
-	const access = !eligible
-		? 'free'
-		: current.fields.access === update.fields.access
-			? storedAccess(stored, update.fields)
-			: update.fields.access
+	const access =
+		current.fields.access === update.fields.access
+			? storedAccess(stored, update.fields, eligible)
+			: eligible
+				? update.fields.access
+				: 'free'
 	const state = {
 		save: current.fields.state,
 		publish: 'published',

@@ -4,6 +4,7 @@ import * as React from 'react'
 import { useReducer } from 'react'
 import {
 	getInitialTreeState,
+	tree,
 	treeStateReducer,
 } from '@/components/lesson-list/data/tree'
 import Tree from '@/components/lesson-list/tree'
@@ -17,30 +18,7 @@ import {
 import type { ContentResource } from '@coursebuilder/core/schemas'
 import { Button, useToast } from '@coursebuilder/ui'
 
-type FormState = {
-	activeForm: 'lesson' | 'section' | 'existing_lesson' | null
-}
-
-type FormAction =
-	| { type: 'SHOW_LESSON_FORM' }
-	| { type: 'SHOW_SECTION_FORM' }
-	| { type: 'SHOW_EXISTING_LESSON_FORM' }
-	| { type: 'HIDE_FORM' }
-
-function formReducer(state: FormState, action: FormAction): FormState {
-	switch (action.type) {
-		case 'SHOW_LESSON_FORM':
-			return { activeForm: 'lesson' }
-		case 'SHOW_SECTION_FORM':
-			return { activeForm: 'section' }
-		case 'SHOW_EXISTING_LESSON_FORM':
-			return { activeForm: 'existing_lesson' }
-		case 'HIDE_FORM':
-			return { activeForm: null }
-		default:
-			return state
-	}
-}
+import { addResourceOnce, resourceFormReducer } from './resource-form'
 
 export function ResourceResourcesList({
 	resource,
@@ -48,7 +26,7 @@ export function ResourceResourcesList({
 	onItemEdit,
 }: {
 	resource: ContentResource
-	latestLessonsLoader?: Promise<any[]>
+	latestLessonsLoader?: Promise<ContentResource[]>
 	onItemEdit?: ({
 		itemId,
 		item,
@@ -57,9 +35,8 @@ export function ResourceResourcesList({
 		item: ContentResource
 	}) => void
 }) {
-	const [formState, formDispatch] = useReducer(formReducer, {
-		activeForm: null,
-	})
+	const [formState, formDispatch] = useReducer(resourceFormReducer, null)
+	const pendingAdds = React.useRef(new Set<string>())
 
 	const initialData = [
 		...(resource.resources
@@ -76,12 +53,13 @@ export function ResourceResourcesList({
 						)
 					}
 
-					const resources = resourceItem.resource.resources ?? []
+					const resources: NonNullable<ContentResource['resources']> =
+						resourceItem.resource.resources ?? []
 					return {
 						id: resourceItem.resource.id,
 						label: resourceItem.resource.fields?.title,
 						type: resourceItem.resource.type,
-						children: resources.map((childResourceItem: any) => {
+						children: resources.map((childResourceItem) => {
 							if (!childResourceItem.resource) {
 								throw new Error('childResourceItem.resource is required')
 							}
@@ -131,12 +109,18 @@ export function ResourceResourcesList({
 	const handleResourceCreated = async (createdResource: ContentResource) => {
 		// Updating the tree also submits a reorder. Wait for the server to
 		// confirm the edge before scheduling that second write.
-		await addResourceToResource({
-			resource: { id: createdResource.id },
-			parentResourceId: resource.id,
-		})
-		formDispatch({ type: 'HIDE_FORM' })
-		if (state.data.some((item) => item.id === createdResource.id)) return
+		if (tree.find(state.data, createdResource.id)) return
+		const added = await addResourceOnce(
+			pendingAdds.current,
+			createdResource.id,
+			() =>
+				addResourceToResource({
+					resource: { id: createdResource.id },
+					parentResourceId: resource.id,
+				}),
+		)
+		if (!added) return
+		formDispatch({ type: 'added', source: formState })
 		updateState({
 			type: 'add-item',
 			itemId: createdResource.id,
@@ -181,23 +165,7 @@ export function ResourceResourcesList({
 				onItemEdit={
 					onItemEdit
 						? async ({ itemId }: { itemId: string }) => {
-								// Find the resource in the tree data
-								const findItemInTree = (
-									items: any[],
-								): ContentResource | null => {
-									for (const item of items) {
-										if (item.id === itemId && item.itemData?.resource) {
-											return item.itemData.resource
-										}
-										if (item.children?.length > 0) {
-											const found = findItemInTree(item.children)
-											if (found) return found
-										}
-									}
-									return null
-								}
-
-								const item = findItemInTree(state.data)
+								const item = tree.find(state.data, itemId)?.itemData?.resource
 								if (item && onItemEdit) {
 									onItemEdit({ itemId, item })
 								}
@@ -209,7 +177,7 @@ export function ResourceResourcesList({
 				{resource?.fields?.postType === 'course' && (
 					<div className="flex gap-1 px-5">
 						<Button
-							onClick={() => formDispatch({ type: 'SHOW_LESSON_FORM' })}
+							onClick={() => formDispatch({ type: 'open', form: 'lesson' })}
 							className="mt-2"
 							variant="outline"
 						>
@@ -217,7 +185,7 @@ export function ResourceResourcesList({
 						</Button>
 						<Button
 							onClick={() =>
-								formDispatch({ type: 'SHOW_EXISTING_LESSON_FORM' })
+								formDispatch({ type: 'open', form: 'existing_lesson' })
 							}
 							className="mt-2"
 							variant="outline"
@@ -226,24 +194,25 @@ export function ResourceResourcesList({
 						</Button>
 					</div>
 				)}
-				{formState.activeForm === 'existing_lesson' && (
+				{formState?.activeForm === 'existing_lesson' && (
 					<SearchExistingLessons
 						onSelect={handleResourceCreated}
-						onCancel={() => formDispatch({ type: 'HIDE_FORM' })}
-						existingResourceIds={
-							resource.resources?.map((item) => item.resource?.id) ?? []
-						}
+						onCancel={() => formDispatch({ type: 'cancel' })}
+						existingResourceIds={state.data.flatMap((item) => [
+							item.id,
+							...item.children.map((child) => child.id),
+						])}
 						latestLessonsLoader={latestLessonsLoader}
 					/>
 				)}
-				{formState.activeForm === 'lesson' && (
+				{formState?.activeForm === 'lesson' && (
 					<div className="px-5">
 						<CreatePostForm
 							resourceType="post"
 							onCreate={handleResourceCreated}
 							createPost={createPost}
 							restrictToPostType="lesson"
-							onCancel={() => formDispatch({ type: 'HIDE_FORM' })}
+							onCancel={() => formDispatch({ type: 'cancel' })}
 						/>
 					</div>
 				)}

@@ -416,6 +416,49 @@ describe("CourseBuilder publication with Rails and PG blocked", () => {
     },
   );
 
+  it.each([true, false])("preserves standalone playback when is_pro_content is %s", async (paid) => {
+    Object.assign(fields("lesson"), { state: "published", is_pro_content: paid });
+    delete fields("lesson").access;
+    expect(requiresAccess(false)).toBe(paid);
+    await updatePost(edit("lesson", { title: "Edited title" }));
+    expect(fields("lesson")).toMatchObject({
+      access: paid ? "pro" : "free",
+      isProContent: paid,
+      freeForever: !paid,
+    });
+    expect(requiresAccess(false)).toBe(paid);
+  });
+
+  it("keeps a new free standalone draft free on save and refuses a new standalone paywall", async () => {
+    fields("lesson").access = "free";
+    await updatePost(edit("lesson", { access: "free" }));
+    expect(fields("lesson").access).toBe("free");
+    await updatePost(edit("lesson", { access: "pro" }), "publish");
+    expect(requiresAccess(false)).toBe(false);
+  });
+
+  it("does not turn the editor default into a paid marker on an unmarked standalone lesson", async () => {
+    fields("lesson").state = "published";
+    delete fields("lesson").access;
+    await updatePost(edit());
+    expect(requiresAccess(false)).toBe(false);
+  });
+
+  it.each([
+    { markers: {}, expected: "free" },
+    { markers: { visibility: "private" }, expected: "pro" },
+    { markers: { freeForever: false }, expected: "pro" },
+    { markers: { access: "pro", freeForever: true }, expected: "pro" },
+    { markers: { accessState: " PUBLIC ", access: "pro" }, expected: "free" },
+  ])("preserves course access on save with $markers", async ({ markers, expected }) => {
+    delete fields("course").access;
+    Object.assign(fields("course"), markers);
+    expect(courseAccessFromFields(fields("course"))).toBe(expected);
+    await updatePost(edit("course", { title: "Edited course", visibility: fields("course").visibility }));
+    expect(fields("course")).toMatchObject({ accessState: expected, freeForever: expected === "free" });
+    expect(courseAccessFromFields(fields("course"))).toBe(expected);
+  });
+
   it("keeps the learner's imported course, nested paid lesson and free preview rules", async () => {
     seed("section", "lesson", {}, "section");
     link("course", "section");
