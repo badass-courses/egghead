@@ -1,7 +1,11 @@
-import { createAppAbility, getAbilityRules } from '@/ability'
 import { db } from '@/db'
 import { accounts, users } from '@/db/schema'
-import { updateContributorProfile, updateInstructorAccount } from '@/lib/users'
+import {
+	localProfilesEnabled,
+	updateContributorProfile,
+	updateInstructorAccount,
+} from '@/lib/users'
+import { activeRoles } from '@/server/active-roles'
 import { getServerAuthSession } from '@/server/auth'
 import { createTRPCRouter, publicProcedure } from '@/trpc/api/trpc'
 import { TRPCError } from '@trpc/server'
@@ -67,8 +71,6 @@ export const usersRouter = createTRPCRouter({
 			const fullUser = await db.query.users.findFirst({
 				where: eq(users.id, input.userId),
 				with: {
-					accounts: true,
-					profiles: true,
 					roles: {
 						with: {
 							role: true,
@@ -77,17 +79,21 @@ export const usersRouter = createTRPCRouter({
 				},
 			})
 
-			const isContributor = fullUser?.roles?.some(
-				(roleRelation) => roleRelation.role.name === 'contributor',
-			)
+			const local = localProfilesEnabled()
+			const assignments = fullUser?.roles ?? []
+			const targetRoles = local
+				? activeRoles(assignments)
+				: assignments.map(({ role }) => role)
+			const isContributor = targetRoles.some((role) => role.name === 'contributor')
+			if (local && !isContributor) {
+				throw new TRPCError({ code: 'FORBIDDEN', message: 'Active contributor required' })
+			}
 
 			if (isContributor) {
 				try {
-					await updateContributorProfile({
-						...input,
-						user: fullUser,
-					})
-				} catch (e) {
+					await updateContributorProfile(input)
+				} catch (error) {
+					if (error instanceof TRPCError) throw error
 					throw new TRPCError({
 						message: 'Failed to update contributor profile',
 						code: 'INTERNAL_SERVER_ERROR',
@@ -96,8 +102,8 @@ export const usersRouter = createTRPCRouter({
 			}
 
 			return {
-				name: input.name,
 				...(fullUser && fullUser.fields),
+				name: input.name,
 				twitter: input.twitter,
 				website: input.website,
 				bio: input.bio,
@@ -122,36 +128,22 @@ export const usersRouter = createTRPCRouter({
 					code: 'UNAUTHORIZED',
 				})
 
-			const abilityRules = getAbilityRules({ user })
-			const ability = createAppAbility(abilityRules)
-
-			const isAdmin = ability.can('manage', 'all')
-
-			if (!isAdmin)
+			if (token.ability.cannot('manage', 'all'))
 				throw new TRPCError({
 					message: 'Not authorized',
 					code: 'FORBIDDEN',
 				})
 
-			const fullUser = await db.query.users.findFirst({
+			const target = await db.query.users.findFirst({
+				columns: { id: true },
 				where: eq(users.id, input.userId),
-				with: {
-					accounts: true,
-					roles: {
-						with: {
-							role: true,
-						},
-					},
-				},
 			})
+			if (!target) throw new TRPCError({ code: 'NOT_FOUND' })
 
 			try {
-				await updateInstructorAccount({
-					user: fullUser,
-					slackChannelId: input.slackChannelId,
-					slackId: input.slackId,
-				})
-			} catch (e) {
+				await updateInstructorAccount(input)
+			} catch (error) {
+				if (error instanceof TRPCError) throw error
 				throw new TRPCError({
 					message: 'Failed to update instructor account',
 					code: 'INTERNAL_SERVER_ERROR',

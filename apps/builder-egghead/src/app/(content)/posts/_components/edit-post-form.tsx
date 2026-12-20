@@ -13,7 +13,7 @@ import { sendResourceChatMessage } from '@/lib/ai-chat-query'
 import { Post, PostSchema } from '@/lib/posts'
 import { EditPostSchema } from '@/lib/posts/schemas'
 import { updatePost } from '@/lib/posts-query'
-import { EggheadTag } from '@/lib/tags'
+import { type EditorTag } from '@/lib/tags'
 import { CompactInstructor } from '@/lib/users'
 import { formResolver as zodResolver } from '@/utils/form-resolver'
 import {
@@ -37,7 +37,7 @@ export type EditPostFormProps = {
 	post: Post
 	videoResourceLoader: Promise<VideoResource | null>
 	videoResourceId: string | null | undefined
-	tagLoader: Promise<EggheadTag[]>
+	tagLoader: Promise<EditorTag[]>
 	instructorLoader: Promise<CompactInstructor[]>
 	latestLessonsLoader?: Promise<any[]>
 	form: UseFormReturn<z.infer<typeof PostSchema>>

@@ -19,7 +19,7 @@ import {
 	setPrimaryTagToPost,
 	updatePostInstructor,
 } from '@/lib/posts-query'
-import { EggheadTag } from '@/lib/tags'
+import { type EditorTag } from '@/lib/tags'
 import { CompactInstructor } from '@/lib/users'
 import { api } from '@/trpc/react'
 import { getOGImageUrlForResourceAPI } from '@/utils/get-og-image-url-for-resource'
@@ -63,7 +63,7 @@ export const PostMetadataFormFields: React.FC<{
 	videoResourceLoader: Promise<VideoResource | null>
 	videoResourceId: string | null | undefined
 	post: Post
-	tagLoader: Promise<EggheadTag[]>
+	tagLoader: Promise<EditorTag[]>
 	instructorLoader: Promise<CompactInstructor[]>
 	isAdmin: boolean
 }> = ({

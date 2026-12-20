@@ -1,13 +1,15 @@
 import 'server-only'
 
+import { createHash } from 'node:crypto'
 import { revalidateTag, unstable_cache } from 'next/cache'
 import { db } from '@/db'
-import { eggheadPgQuery } from '@/db/eggheadPostgres'
 import { tag as tagTable } from '@/db/schema'
 import { eq } from 'drizzle-orm'
 import { z } from 'zod'
 
 import {
+	type EditorTag,
+	EditorTagSchema,
 	EggheadApiTagSchema,
 	EggheadDbTagSchema,
 	EggheadTag,
@@ -15,52 +17,118 @@ import {
 	Tag,
 } from './tags'
 
-/*
-This is the SQL schema for the tags table in the egghead postgres database
+const editorTags = z.array(EditorTagSchema)
+const topics = z.array(EggheadTagSchema)
 
--- Sequence and defined type
-CREATE SEQUENCE IF NOT EXISTS tags_id_seq;
-
--- Table Definition
-CREATE TABLE "public"."tags" (
-    "id" int4 NOT NULL DEFAULT nextval('tags_id_seq'::regclass),
-    "name" varchar,
-    "taggings_count" int4 DEFAULT 0,
-    "image_file_name" varchar,
-    "image_content_type" varchar,
-    "image_file_size" int4,
-    "image_updated_at" timestamp,
-    "slug" varchar,
-    "description" text,
-    "url" text,
-    "label" varchar,
-    "popularity_order" int4,
-    "updated_at" timestamp,
-    "context" varchar,
-    PRIMARY KEY ("id")
-);
-*/
-
-export async function getTags(): Promise<Tag[]> {
-	const tags = await db.query.tag.findMany()
-	return z.array(EggheadTagSchema).parse(tags)
+function tagWritesPaused() {
+	return process.env.EGGHEAD_BUILDER_TAG_WRITES_PAUSED === 'true'
 }
 
-export const getAllEggheadTagsCached = unstable_cache(
-	async () => getAllEggheadTags(),
-	['tags'],
+// Only issue this value against the final frozen Rails export. Keep its order:
+// the API does not promise that popularity_order or DB row order matches it.
+function topicDigest(tags: Tag[]) {
+	const fields = tags.map(({ id, type, createdAt, updatedAt, fields: f }) => [
+		id,
+		type,
+		createdAt.toISOString(),
+		updatedAt.toISOString(),
+		f.name,
+		f.slug,
+		f.label,
+		f.description,
+		f.image_url,
+		f.contexts,
+		f.url ?? null,
+		f.popularity_order ?? null,
+	])
+	return createHash('sha256').update(JSON.stringify(fields)).digest('hex')
+}
+
+function frozenTopics(ids: string[], local: Tag[]) {
+	const byId = new Map(local.map((tag) => [tag.id, tag]))
+	const ordered = ids.map((id) => {
+		const tag = byId.get(id)
+		if (!tag) throw new Error('Frozen topic missing in CourseBuilder')
+		byId.delete(id)
+		return tag
+	})
+	// Rails imports use tag_<numeric id>. Only createTag's timestamp and random
+	// suffix identify a native Builder topic outside the frozen export.
+	const additional = [...byId.values()]
+	if (additional.some(({ id }) => !/^tag_\d+_[a-z0-9]+$/.test(id))) {
+		throw new Error('Unexpected topic outside frozen Rails export')
+	}
+	return { ordered, additional }
+}
+
+/** Set EGGHEAD_BUILDER_TAG_PARITY to the result only after the classic editor freezes. */
+export function verifyFrozenTagParity(rails: Tag[], local: Tag[]) {
+	const frozen = topics.min(1).parse(rails)
+	const ids = frozen.map((tag) => tag.id)
+	const { ordered } = frozenTopics(ids, topics.parse(local))
+	const digest = topicDigest(frozen)
+	if (topicDigest(ordered) !== digest) throw new Error('Frozen topic fields differ')
+	return JSON.stringify({ ids, digest })
+}
+
+export function localTagParity() {
+	return process.env.EGGHEAD_BUILDER_LOCAL_TAGS === 'true' &&
+		process.env.EGGHEAD_BUILDER_CLASSIC_EDITOR_FROZEN === 'true'
+		? process.env.EGGHEAD_BUILDER_TAG_PARITY
+		: undefined
+}
+
+async function readTopics() {
+	return topics.parse(await db.query.tag.findMany({ where: eq(tagTable.type, 'topic') }))
+}
+
+async function readVerifiedTopics(parity: string) {
+	const { ids, digest } = z
+		.object({
+			ids: z.array(z.string()).min(1),
+			digest: z.string(),
+		})
+		.parse(JSON.parse(parity))
+	const { ordered, additional } = frozenTopics(ids, await readTopics())
+	if (topicDigest(ordered) !== digest) throw new Error('Frozen topic fields differ')
+	// Native topics have no position in the final Rails list.
+	additional.sort((a, b) => a.id.localeCompare(b.id))
+	return [...ordered, ...additional]
+}
+
+export async function getTags(): Promise<EditorTag[]> {
+	const parity = localTagParity()
+	// Next can keep serving stale topics when background verification fails.
+	if (parity) return readVerifiedTopics(parity)
+	return editorTags.parse(await db.query.tag.findMany())
+}
+
+const cachedRailsTags = unstable_cache(
+	async (paused: boolean) => readRailsTags(paused),
+	['rails-tags'],
 	{ revalidate: 60, tags: ['tags'] },
 )
 
-export async function getAllEggheadTags(): Promise<EggheadTag[]> {
+export async function getAllEggheadTagsCached(): Promise<Tag[]> {
+	const parity = localTagParity()
+	return parity ? readVerifiedTopics(parity) : cachedRailsTags(tagWritesPaused())
+}
+
+export async function getEditorTags(): Promise<EditorTag[]> {
+	// Editor selections must reference existing CourseBuilder tags.
+	if (!localTagParity() && !tagWritesPaused()) await cachedRailsTags(false)
+	return getTags()
+}
+
+async function readRailsTags(paused: boolean): Promise<EggheadTag[]> {
+	const { eggheadPgQuery } = await import('@/db/eggheadPostgres')
 	const response = await fetch('https://app.egghead.io/api/v1/tags')
 	const apiData = z.array(EggheadApiTagSchema).parse(await response.json())
 	const allTagIds = apiData.map((tag) => tag.id)
 
-	const tagRows = await eggheadPgQuery(
-		`SELECT * FROM tags WHERE id = ANY($1::int[])`,
-		[allTagIds],
-	)
+	const tagRows = await eggheadPgQuery(`SELECT * FROM tags WHERE id = ANY($1::int[])`, [
+		allTagIds,
+	])
 
 	const dbData = z.array(EggheadDbTagSchema).parse(tagRows.rows)
 
@@ -83,6 +151,8 @@ export async function getAllEggheadTags(): Promise<EggheadTag[]> {
 			updatedAt: updated_at ?? new Date(),
 		}
 	})
+
+	if (paused) return mergedTags
 
 	for (const checkTag of mergedTags) {
 		const existingTag = await db.query.tag.findFirst({
@@ -113,8 +183,10 @@ const CreateTagSchema = z.object({
 type CreateTagInput = z.infer<typeof CreateTagSchema>
 
 export async function createTag(input: CreateTagInput): Promise<Tag> {
-	// Validate input
+	if (tagWritesPaused()) throw new Error('Tag writes are paused')
 	const validatedInput = CreateTagSchema.parse(input)
+	const parity = localTagParity()
+	if (parity) await readVerifiedTopics(parity)
 
 	// Generate a unique ID for the new tag
 	const id = `tag_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`
@@ -139,94 +211,7 @@ export async function createTag(input: CreateTagInput): Promise<Tag> {
 
 	// Insert into database
 	await db.insert(tagTable).values(newTag)
+	revalidateTag('tags', { expire: 0 })
 
 	return newTag
-}
-
-const UpdateTagSchema = z.object({
-	id: z.string(),
-	type: z.literal('topic'),
-	fields: z.object({
-		name: z.string().optional(),
-		label: z.string().optional(),
-		description: z.string().nullable().optional(),
-		slug: z.string().optional(),
-		image_url: z.string().url().nullable().optional(),
-		contexts: z.array(z.string()).optional().default([]),
-		url: z.string().nullable().optional(),
-		popularity_order: z.number().nullable().optional(),
-	}),
-})
-
-type UpdateTagInput = z.infer<typeof UpdateTagSchema>
-
-export async function updateTag(input: UpdateTagInput): Promise<EggheadTag> {
-	// Validate input
-	const validatedInput = UpdateTagSchema.parse(input)
-
-	// Extract the numeric ID from the string ID
-	const numericId = parseInt(validatedInput.id.split('_')[1] as string, 10)
-
-	// Prepare update fields for PostgreSQL
-	const updateFields: string[] = []
-	const updateValues: any[] = []
-	let paramCounter = 1
-
-	if (validatedInput.fields) {
-		Object.entries(validatedInput.fields).forEach(([key, value]) => {
-			if (value) {
-				if (key === 'contexts') {
-					updateFields.push(`context = $${paramCounter}`)
-					updateValues.push(Array.isArray(value) ? value.join(',') : value)
-				} else {
-					updateFields.push(
-						`${key === 'image_url' ? 'image_file_name' : key} = $${paramCounter}`,
-					)
-					updateValues.push(value)
-				}
-				paramCounter++
-			}
-		})
-	}
-
-	// Update PostgreSQL
-	const pgResult = await eggheadPgQuery(
-		`
-    UPDATE tags
-    SET ${updateFields.join(', ')}, updated_at = CURRENT_TIMESTAMP
-    WHERE id = $${paramCounter}
-    RETURNING *
-  `,
-		[...updateValues, numericId],
-	)
-
-	const updatedPgTag = pgResult.rows[0]
-
-	// Construct the updated tag object
-	const updatedTag: EggheadTag = {
-		id: validatedInput.id,
-		type: 'topic',
-		fields: {
-			id: updatedPgTag.id,
-			name: updatedPgTag.name,
-			label: updatedPgTag.label,
-			description: updatedPgTag.description,
-			slug: updatedPgTag.slug,
-			image_url: updatedPgTag.image_file_name,
-			contexts: updatedPgTag.context ? updatedPgTag.context.split(',') : [],
-			url: updatedPgTag.url,
-			popularity_order: updatedPgTag.popularity_order,
-		},
-		createdAt: updatedPgTag.created_at || null,
-		updatedAt: updatedPgTag.updated_at,
-	}
-
-	// Update Drizzle ORM database
-	await db
-		.update(tagTable)
-		.set(updatedTag)
-		.where(eq(tagTable.id, updatedTag.id))
-
-	revalidateTag('tags', 'max')
-	return updatedTag
 }

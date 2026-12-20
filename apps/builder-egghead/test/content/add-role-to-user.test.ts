@@ -11,7 +11,6 @@ const h = vi.hoisted(() => ({
 vi.mock("server-only", () => ({}));
 vi.mock("next/cache", () => ({ unstable_cache: (fn: unknown) => fn }));
 vi.mock("@/server/auth", () => ({ getServerAuthSession: vi.fn() }));
-vi.mock("@/db/eggheadPostgres", () => ({ eggheadPgQuery: vi.fn() }));
 vi.mock("@/db", () => ({
   db: {
     query: {

@@ -1,4 +1,4 @@
-import { Suspense } from 'react'
+import { cache, Suspense } from 'react'
 import Image from 'next/image'
 import Link from 'next/link'
 // Internal
@@ -11,10 +11,7 @@ import {
 	getCachedMinimalPosts,
 	getCachedMinimalPostsForUser,
 } from '@/lib/posts/read'
-import {
-	getCachedEggheadInstructorForUser,
-	loadEggheadInstructorForUser,
-} from '@/lib/users'
+import { getInstructorByline } from '@/lib/users'
 import { logger } from '@/lib/utils/logger'
 import { getServerAuthSession } from '@/server/auth'
 import { subject } from '@casl/ability'
@@ -179,6 +176,9 @@ export default async function PostList({
 	)
 }
 
+// A list may contain many posts by the same author. Share one lookup per render.
+const bylineForUser = cache(getInstructorByline)
+
 /**
  * Fetches and displays the instructor's full name for a given user ID.
  * Returns null if no valid name is found.
@@ -186,10 +186,9 @@ export default async function PostList({
  * @param userId - The ID of the user to fetch instructor data for
  */
 const InstructorByLine = async ({ userId }: { userId: string }) => {
-	const instructor = await getCachedEggheadInstructorForUser(userId)
-	const fullName = `${instructor?.first_name} ${instructor?.last_name}`.trim()
+	const fullName = await bylineForUser(userId)
 
-	return Boolean(fullName) ? (
+	return fullName ? (
 		<div className="text-muted-foreground text-mono text-xs">{fullName}</div>
 	) : null
 }

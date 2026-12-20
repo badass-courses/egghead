@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import Image from 'next/image'
-import { EggheadTag } from '@/lib/tags'
+import { type EditorTag } from '@/lib/tags'
 import { Pencil, Plus, Search, Trash2 } from 'lucide-react'
 
 import {
@@ -38,9 +38,9 @@ function useDebounce<T>(value: T, delay: number): T {
 export default function TagManagement({
 	initialTags,
 }: {
-	initialTags: EggheadTag[]
+	initialTags: EditorTag[]
 }) {
-	const [tags, setTags] = useState<EggheadTag[]>(initialTags)
+	const [tags, setTags] = useState<EditorTag[]>(initialTags)
 	const [searchTerm, setSearchTerm] = useState('')
 	const debouncedSearchTerm = useDebounce(searchTerm, 250)
 	const [deleteConfirmation, setDeleteConfirmation] = useState<{
@@ -60,11 +60,11 @@ export default function TagManagement({
 		)
 	}, [tags, debouncedSearchTerm])
 
-	const handleCreate = (newTag: EggheadTag) => {
+	const handleCreate = (newTag: EditorTag) => {
 		setTags([...tags, newTag])
 	}
 
-	const handleEdit = (updatedTag: EggheadTag) => {
+	const handleEdit = (updatedTag: EditorTag) => {
 		setTags(tags.map((tag) => (tag.id === updatedTag.id ? updatedTag : tag)))
 	}
 

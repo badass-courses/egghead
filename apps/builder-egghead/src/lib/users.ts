@@ -1,17 +1,20 @@
 import { unstable_cache } from 'next/cache'
 import { UserSchema } from '@/ability'
 import { db } from '@/db'
-import { eggheadPgQuery } from '@/db/eggheadPostgres'
 import { accounts, profiles, roles, userRoles, users } from '@/db/schema'
 import { getServerAuthSession } from '@/server/auth'
 import { TRPCError } from '@trpc/server'
-import { and, eq } from 'drizzle-orm'
+import { and, eq, isNull, sql } from 'drizzle-orm'
 import { z } from 'zod'
 
 import { isEmpty } from '@coursebuilder/nodash'
 
-export const getCachedEggheadInstructors = unstable_cache(
-	async () => loadEggheadInstructors(),
+export function localProfilesEnabled() {
+	return process.env.EGGHEAD_BUILDER_LOCAL_PROFILES === 'true'
+}
+
+const cachedInstructors = unstable_cache(
+	async () => loadEggheadInstructors(false),
 	['users'],
 	{ revalidate: 3600, tags: ['users'] },
 )
@@ -30,7 +33,7 @@ export const EggheadLegacyUserRowSchema = z.object({
 	role: z.string(),
 	email: z.string(),
 	fields: z
-		.record(z.string(), z.any())
+		.record(z.string(), z.unknown())
 		.nullish()
 		.transform((value) => value ?? {}),
 	legacyRailsUserId: z.string().nullable(),
@@ -80,8 +83,13 @@ export async function findUserByLegacyContactId(
 	return EggheadLegacyUserRowSchema.nullable().parse(user)
 }
 
-export const loadEggheadInstructors = async () => {
-	const instructors = await db
+export async function getCachedEggheadInstructors() {
+	// Don't serve a revoked contributor from the legacy hour-long cache.
+	return localProfilesEnabled() ? loadEggheadInstructors(true) : cachedInstructors()
+}
+
+async function loadEggheadInstructors(activeOnly: boolean) {
+	return db
 		.select({
 			id: users.id,
 			name: users.name,
@@ -91,85 +99,69 @@ export const loadEggheadInstructors = async () => {
 		.from(users)
 		.innerJoin(userRoles, eq(users.id, userRoles.userId))
 		.innerJoin(roles, eq(userRoles.roleId, roles.id))
-		.where(eq(roles.name, 'contributor'))
-
-	if (!instructors) {
-		return []
-	}
-
-	return instructors
+		.where(
+			and(
+				eq(roles.name, 'contributor'),
+				activeOnly
+					? and(
+							eq(userRoles.active, true),
+							isNull(userRoles.deletedAt),
+							eq(roles.active, true),
+							isNull(roles.deletedAt),
+						)
+					: undefined,
+			),
+		)
 }
-export const getCachedEggheadInstructorForUser = unstable_cache(
-	async (userId: string) => loadEggheadInstructorForUser(userId),
-	['users'],
+
+async function eggheadAccountId(userId: string) {
+	const account = await db.query.accounts.findFirst({
+		columns: { providerAccountId: true },
+		where: and(eq(accounts.userId, userId), eq(accounts.provider, 'egghead')),
+	})
+	return account?.providerAccountId
+}
+
+const legacyByline = unstable_cache(
+	async (userId: string) => {
+		const accountId = await eggheadAccountId(userId)
+		if (!accountId) return null
+		const { eggheadPgQuery } = await import('@/db/eggheadPostgres')
+		const result = await eggheadPgQuery(
+			'SELECT first_name, last_name FROM instructors WHERE user_id = $1',
+			[accountId],
+		)
+		const row = z
+			.object({
+				first_name: z.string().nullish(),
+				last_name: z.string().nullish(),
+			})
+			.optional()
+			.parse(result.rows[0])
+		return [row?.first_name, row?.last_name].join(' ').trim() || null
+	},
+	['rails-byline'],
 	{ revalidate: 3600, tags: ['users'] },
 )
 
-export const InstructorEggheadDbSchema = z.object({
-	id: z.number(),
-	user_id: z.number(),
-	email: z.string().nullish(),
-	avatar_content_type: z.string().nullish(),
-	avatar_file_name: z.string().nullish(),
-	avatar_file_size: z.number().nullish(),
-	avatar_processing: z.boolean().nullish(),
-	avatar_updated_at: z.coerce.date().nullish(),
-	bio_short: z.string().nullish(),
-	contract_id: z.string().nullish(),
-	created_at: z.coerce.date().nullish(),
-	first_name: z.string().nullish(),
-	gear_tracking_number: z.string().nullish(),
-	internal_note: z.string().nullish(),
-	last_name: z.string().nullish(),
-	percentage: z.string().nullish(),
-	profile_picture_url: z.string().nullish(),
-	skip_onboarding: z.boolean().nullish(),
-	slack_group_id: z.string().nullish(),
-	slack_id: z.string().nullish(),
-	slug: z.string().nullish(),
-	state: z.string().nullish(),
-	trained_by_instructor_id: z.number().nullish(),
-	twitter: z.string().nullish(),
-	updated_at: z.coerce.date().nullish(),
-	website: z.string().nullish(),
-})
-export type InstructorEggheadDb = z.infer<typeof InstructorEggheadDbSchema>
+export async function getInstructorByline(userId: string): Promise<string | null> {
+	if (!localProfilesEnabled()) return legacyByline(userId)
 
-export const loadEggheadInstructorForUser = async (userId: string) => {
-	const user = await db.query.users.findFirst({
+	const author = await db.query.users.findFirst({
+		columns: { name: true },
 		where: eq(users.id, userId),
 		with: {
-			accounts: true,
+			profiles: {
+				columns: { fields: true },
+				where: eq(profiles.type, 'instructor'),
+			},
 		},
 	})
-
-	if (!user) {
-		return null
+	const fields = author?.profiles[0]?.fields
+	for (const name of [author?.name, fields?.displayName, fields?.name]) {
+		if (typeof name === 'string' && name.trim()) return name.trim()
 	}
-
-	const eggheadAccount = user?.accounts?.find(
-		(account) => account.provider === 'egghead',
-	)
-
-	if (!eggheadAccount) {
-		return null
-	}
-
-	const instructorResult = await eggheadPgQuery(
-		`SELECT * FROM instructors WHERE user_id = $1`,
-		[eggheadAccount.providerAccountId],
-	)
-
-	const instructor = InstructorEggheadDbSchema.safeParse(
-		instructorResult.rows[0],
-	)
-
-	if (!instructor.success) {
-		console.log('instructor.error', instructor.error)
-		throw new Error('Failed to load instructor from egghead')
-	}
-
-	return instructor.data
+	return null
 }
 
 export const loadUsersForRole = async (role: string) => {
@@ -213,10 +205,7 @@ export async function addRoleToUser(userId: string, roleName: string) {
 	}
 	const existingUserRole = await db.query.userRoles.findFirst({
 		where: (userRoles, { and, eq }) =>
-			and(
-				eq(userRoles.userId, userId),
-				eq(userRoles.roleId, contributorRole.id),
-			),
+			and(eq(userRoles.userId, userId), eq(userRoles.roleId, contributorRole.id)),
 	})
 
 	if (!existingUserRole) {
@@ -234,142 +223,88 @@ export async function addRoleToUser(userId: string, roleName: string) {
 	}
 }
 
+// Check the pause and the legacy destination before either local mutation.
+// In local mode neither a provider account nor the PG pool is needed.
+async function profileMirror(userId: string) {
+	if (process.env.EGGHEAD_BUILDER_PROFILE_WRITES_PAUSED === 'true') {
+		throw new TRPCError({
+			code: 'PRECONDITION_FAILED',
+			message: 'Profile writes are paused',
+		})
+	}
+	if (localProfilesEnabled()) return null
+	const accountId = await eggheadAccountId(userId)
+	if (!accountId) {
+		throw new TRPCError({
+			code: 'INTERNAL_SERVER_ERROR',
+			message: 'No egghead account found',
+		})
+	}
+	const { eggheadPgQuery } = await import('@/db/eggheadPostgres')
+	return { accountId, eggheadPgQuery }
+}
+
 type UpdateProfileData = {
-	user: any
+	userId: string
 	name: string
 	twitter: string
 	website: string
 	bio: string
 	blueSky: string
-	existingFields?: Record<string, any>
 }
 
 export async function updateContributorProfile(data: UpdateProfileData) {
+	const mirror = await profileMirror(data.userId)
+	const { userId, name, twitter, website, bio, blueSky } = data
+	const fields = { twitter, website, bio, blueSky }
+
 	await db.transaction(async (tx) => {
-		await tx
-			.update(users)
-			.set({
-				name: data.name,
-			})
-			.where(eq(users.id, data.user.id))
+		await tx.update(users).set({ name }).where(eq(users.id, userId))
 
-		const existingProfile = await tx.query.profiles.findFirst({
-			where: and(
-				eq(profiles.userId, data.user.id),
-				eq(profiles.type, 'instructor'),
-			),
-		})
-
-		const profileId = existingProfile?.id || crypto.randomUUID()
-
+		// The unique (userId, type) key targets the instructor profile. Merge
+		// at write time so a concurrent change to another field survives.
 		await tx
 			.insert(profiles)
 			.values({
-				id: profileId,
-				userId: data.user.id,
+				id: crypto.randomUUID(),
+				userId,
 				type: 'instructor',
-				fields: {
-					twitter: data.twitter,
-					website: data.website,
-					bio: data.bio,
-					blueSky: data.blueSky,
-				},
+				fields,
 			})
 			.onDuplicateKeyUpdate({
 				set: {
-					fields: {
-						twitter: data.twitter,
-						website: data.website,
-						bio: data.bio,
-						blueSky: data.blueSky,
-					},
+					fields: sql`JSON_MERGE_PATCH(COALESCE(${profiles.fields}, JSON_OBJECT()), CAST(${JSON.stringify(fields)} AS JSON))`,
 				},
 			})
 	})
 
-	const eggheadAccount = data.user.accounts?.find(
-		(account: { provider: string }) => account.provider === 'egghead',
-	)
-
-	try {
-		if (!eggheadAccount) {
-			throw new TRPCError({
-				message: `No egghead account found for ${data.user.id} found`,
-				code: 'INTERNAL_SERVER_ERROR',
-			})
-		}
-
-		const pgResult = await eggheadPgQuery(
-			`
-			    UPDATE instructors
-			    SET
-			    twitter = $1,
-			    website = $2,
-			    bio_short = $3
-			    WHERE user_id = $4
-			    RETURNING *
-			  `,
-			[data.twitter, data.website, data.bio, eggheadAccount.providerAccountId],
+	if (mirror) {
+		await mirror.eggheadPgQuery(
+			'UPDATE instructors SET twitter = $1, website = $2, bio_short = $3 WHERE user_id = $4',
+			[twitter, website, bio, mirror.accountId],
 		)
-	} catch (e) {
-		console.log({ e })
-		throw new TRPCError({
-			message: 'Failed to sync with egghead',
-			code: 'INTERNAL_SERVER_ERROR',
-		})
 	}
-
-	return true
 }
 
-type InstructorAccountData = {
-	user: any
+export async function updateInstructorAccount(data: {
+	userId: string
 	slackChannelId: string
 	slackId: string
-}
-
-export async function updateInstructorAccount(data: InstructorAccountData) {
+}) {
+	const mirror = await profileMirror(data.userId)
+	const { userId, slackChannelId, slackId } = data
+	const fields = { slackChannelId, slackId }
 	await db
 		.update(users)
 		.set({
-			fields: {
-				...(data.user.fields || {}),
-				slackChannelId: data.slackChannelId,
-				slackId: data.slackId,
-			},
+			fields: sql`JSON_MERGE_PATCH(COALESCE(${users.fields}, JSON_OBJECT()), CAST(${JSON.stringify(fields)} AS JSON))`,
 		})
-		.where(eq(users.id, data.user.id))
+		.where(eq(users.id, userId))
 
-	const eggheadAccount = data.user.accounts?.find(
-		(account: { provider: string }) => account.provider === 'egghead',
-	)
-
-	try {
-		if (!eggheadAccount) {
-			throw new TRPCError({
-				message: `No egghead account found for ${data.user.id} found`,
-				code: 'INTERNAL_SERVER_ERROR',
-			})
-		}
-
-		const pgResult = await eggheadPgQuery(
-			`
-          UPDATE instructors
-          SET
-          slack_group_id = $1,
-          slack_id = $2
-          WHERE user_id = $3
-          RETURNING *
-        `,
-			[data.slackChannelId, data.slackId, eggheadAccount.providerAccountId],
+	if (mirror) {
+		await mirror.eggheadPgQuery(
+			'UPDATE instructors SET slack_group_id = $1, slack_id = $2 WHERE user_id = $3',
+			[slackChannelId, slackId, mirror.accountId],
 		)
-	} catch (e) {
-		console.log({ e })
-		throw new TRPCError({
-			message: 'Failed to sync with egghead',
-			code: 'INTERNAL_SERVER_ERROR',
-		})
 	}
-
-	return true
 }

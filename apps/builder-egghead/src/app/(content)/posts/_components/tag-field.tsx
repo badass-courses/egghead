@@ -2,7 +2,7 @@ import * as React from 'react'
 import Link from 'next/link'
 import TagCrudDialog from '@/app/admin/tags/tag-crud-dialog'
 import { addTagToPost, removeTagFromPost } from '@/lib/posts-query'
-import type { Tag } from '@/lib/tags'
+import type { EditorTag } from '@/lib/tags'
 import { api } from '@/trpc/react'
 import { guid } from '@coursebuilder/utils/guid'
 import { Pencil, Plus } from 'lucide-react'
@@ -101,7 +101,7 @@ export const TagField: React.FC<TagFieldProps> = ({
 			},
 		}))
 
-	const handleCreateTag = (tag: Tag) => {
+	const handleCreateTag = (tag: EditorTag) => {
 		createTag({
 			type: 'topic',
 			fields: tag.fields,
