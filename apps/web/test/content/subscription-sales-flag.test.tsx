@@ -59,7 +59,8 @@ it.each([
     expect(html.includes("New memberships are closed")).toBe(!enabled);
     expect(html.includes("<form")).toBe(enabled && signedIn);
     expect(html.includes("Sign in to subscribe")).toBe(enabled && !signedIn);
-    if (enabled && !signedIn) expect(html).toContain('href="/login?callbackUrl=/pricing"');
+    if (enabled && !signedIn)
+      expect(html).toContain('href="/login?callbackUrl=%2Fpricing%3Fcheckout%3Dindividual"');
     if (enabled && signedIn) {
       expect(html).toContain('name="priceId" value="monthly"');
       expect(html).toContain('name="quantity" value="1"');

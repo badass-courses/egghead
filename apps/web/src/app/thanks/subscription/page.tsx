@@ -1,3 +1,6 @@
+import { contentReturnPath } from "@egghead/core/content-return";
+import { checkoutConfirmation, checkoutSessionId } from "../../../subscriptions/confirmation-path";
+import { isMembershipApex } from "../../../membership-host";
 import { MEMBERSHIP_ORIGIN } from "@egghead/core/membership-offer";
 import { subscriptionCheckoutReady } from "../../../subscriptions/configuration";
 import { individualPricing } from "../../../subscriptions/individual-pricing";
@@ -28,10 +31,13 @@ function money(amount: number, currency: string) {
 async function SubscriptionThanks({ searchParams }: Props) {
   await connection();
   const query = await searchParams;
-  const sessionId = typeof query["session_id"] === "string" ? query["session_id"] : "";
+  const returnTo = contentReturnPath(query["returnTo"]);
+  const hasSession = query["session_id"] !== undefined;
+  const sessionId = checkoutSessionId(query["session_id"]);
+  const confirmation = checkoutConfirmation(sessionId, returnTo);
   const user = await getCurrentUser();
   if (!user?.id) {
-    const callbackUrl = `/thanks/subscription?session_id=${encodeURIComponent(sessionId)}`;
+    const callbackUrl = sessionId ? confirmation : "/profile";
     redirect(`/login?callbackUrl=${encodeURIComponent(callbackUrl)}`);
   }
   const [current, teamCandidate, billing] = await Promise.all([
@@ -41,7 +47,7 @@ async function SubscriptionThanks({ searchParams }: Props) {
   ]);
   const services = getMembershipServices();
   const session =
-    services && /^cs_(test_|live_)?[A-Za-z0-9]+$/.test(sessionId)
+    services && sessionId
       ? await services.payments.stripe.checkout.sessions
           .retrieve(sessionId, { expand: ["invoice"] })
           .catch(() => null)
@@ -49,6 +55,7 @@ async function SubscriptionThanks({ searchParams }: Props) {
   const ownedSession =
     session &&
     services &&
+    session.id === sessionId &&
     session.client_reference_id === user.id &&
     session.metadata?.["userId"] === user.id &&
     Boolean(session.metadata["productId"]) &&
@@ -76,7 +83,7 @@ async function SubscriptionThanks({ searchParams }: Props) {
     teamCandidate.stripeSubscriptionId === purchasedId &&
     teamCandidate.ownerId === user.id &&
     teamCandidate.ownerHasSeat;
-  const subscription = !sessionId
+  const subscription = !hasSession
     ? current
     : paid &&
         purchasedId &&
@@ -90,9 +97,9 @@ async function SubscriptionThanks({ searchParams }: Props) {
       : null;
   const teamSubscription =
     subscription && subscription.id === teamCandidate?.id ? teamCandidate : null;
-  const reference = paid && !subscription ? checkoutSupportReference(sessionId) : null;
+  const reference = sessionId && paid && !subscription ? checkoutSupportReference(sessionId) : null;
   const awaitingConfirmation =
-    !subscription && Boolean(sessionId) && (!ownedSession || complete || teamOrder);
+    !subscription && hasSession && (!ownedSession || complete || teamOrder);
   const title = subscription
     ? teamSubscription
       ? "Your team is ready."
@@ -125,13 +132,19 @@ async function SubscriptionThanks({ searchParams }: Props) {
     : teamSubscription
       ? { href: "/team", text: "Assign team seats" }
       : subscription
-        ? { href: "/courses", text: "Browse courses" }
+        ? sessionId && returnTo
+          ? {
+              href: returnTo,
+              text: returnTo.startsWith("/lessons/") ? "Back to lesson" : "Continue learning",
+            }
+          : { href: "/courses", text: "Browse courses" }
         : {
             href:
               process.env["EGGHEAD_RUNTIME"] === "production" &&
-              process.env["NEXT_PUBLIC_APP_URL"] === MEMBERSHIP_ORIGIN &&
+              (process.env["NEXT_PUBLIC_APP_URL"] === MEMBERSHIP_ORIGIN ||
+                (returnTo && isMembershipApex())) &&
               subscriptionCheckoutReady()
-                ? individualPricing()
+                ? individualPricing(null, "start", returnTo)
                 : "/pricing",
             text: "Back to pricing",
           };
@@ -250,10 +263,7 @@ async function SubscriptionThanks({ searchParams }: Props) {
       ) : complete ? (
         <p className="text-sm font-semibold text-muted-foreground">
           Your invoice is being prepared.{" "}
-          <a
-            className="underline underline-offset-4"
-            href={`/thanks/subscription?session_id=${encodeURIComponent(sessionId)}`}
-          >
+          <a className="underline underline-offset-4" href={confirmation}>
             Refresh invoice
           </a>
         </p>

@@ -32,7 +32,7 @@ const f = vi.hoisted(() => ({
   advance: vi.fn(),
   open: vi.fn(),
   expire: vi.fn(),
-  retrieve: vi.fn(),
+  retrieve: vi.fn<(id: string, ...args: unknown[]) => Promise<Record<string, unknown>>>(),
 }));
 vi.mock("next/server", () => ({ connection: async () => undefined }));
 vi.mock("next/headers", () => ({ headers: f.headers }));
@@ -72,7 +72,19 @@ vi.mock("../../src/subscriptions/catalog", () => ({
   getMembershipServices: () => ({
     configuration: { live: true },
     adapter: { getMerchantCustomerForUserId: async () => null, getProduct: async () => null },
-    payments: { stripe: { checkout: { sessions: { retrieve: f.retrieve } } } },
+    payments: {
+      stripe: {
+        checkout: {
+          sessions: {
+            // Stripe returns the requested id unless the fixture models a mismatch.
+            retrieve: async (id: string, ...args: unknown[]) => ({
+              id,
+              ...(await f.retrieve(id, ...args)),
+            }),
+          },
+        },
+      },
+    },
   }),
 }));
 vi.mock("../../src/signup/native-signup-runtime", () => ({
@@ -378,6 +390,17 @@ it("resumes only the recorded session and waits for expiry before a replacement"
     teamPricing(choice) + "&expired=1",
   );
   expect(f.open).toHaveBeenCalledOnce();
+});
+it("refuses a guest team checkout in a signed-in account before reading the guest inbox", async () => {
+  const guest = form();
+  guest.set("t", "synthetic");
+  await expect(continueNativeSignupCheckout(guest)).rejects.toThrow(
+    "redirect:" + teamPricing(choice),
+  );
+  expect(f.user).toHaveBeenCalledOnce();
+  expect(f.inbox).not.toHaveBeenCalled();
+  expect(f.reserve).not.toHaveBeenCalled();
+  expect(f.open).not.toHaveBeenCalled();
 });
 it("uses a neutral guest start, reviewed email link and locked guest inbox", async () => {
   f.user.mockResolvedValue(null);

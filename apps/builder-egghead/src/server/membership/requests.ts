@@ -1,3 +1,4 @@
+import { contentReturnPath } from '@egghead/core/content-return'
 import { z } from 'zod'
 import { MEMBERSHIP_APEX, MEMBERSHIP_ORIGIN, membershipDestination } from '@egghead/core/membership-offer'
 import { discountRequest } from '@egghead/discounts/catalog'
@@ -72,6 +73,7 @@ const payment = z.discriminatedUnion('action', [
 	}),
 	z.strictObject({
 		action: z.literal('checkout'),
+		returnTo: z.string().refine((path) => contentReturnPath(path) !== null).optional(),
 		apex: z.literal(true).optional(),
 		discount: discountRequest.optional(),
 		...order,

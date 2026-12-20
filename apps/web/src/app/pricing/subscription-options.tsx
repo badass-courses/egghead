@@ -30,6 +30,7 @@ export type SubscriptionOption = {
 };
 
 type SubscriptionOptionsProps = {
+  returnTo?: string | null;
   individual?: boolean;
   allowClassic?: boolean;
   /** Signed-out buyers start a native CB signup (flag on). Off: today's sign-in link. */
@@ -61,6 +62,7 @@ function IncludedIcon() {
 }
 
 export function SubscriptionOptions({
+  returnTo = null,
   individual = false,
   allowClassic = false,
   nativeSignup = false,
@@ -236,6 +238,7 @@ export function SubscriptionOptions({
           <p role="alert">This discount is unavailable for this plan.</p>
         ) : signedIn ? (
           <form action={startSubscriptionCheckout} className="grid gap-3">
+            {returnTo ? <input name="returnTo" type="hidden" value={returnTo} /> : null}
             {individual ? <input name="checkout" type="hidden" value="individual" /> : null}
             <input name="productId" type="hidden" value={selectedOption.productId} />
             <input name="priceId" type="hidden" value={selectedOption.priceId} />
@@ -259,13 +262,11 @@ export function SubscriptionOptions({
             ) : null}
           </form>
         ) : individual && nativeSignup ? (
-          <NativeSignupForm plan={selectedOption.volume} />
+          <NativeSignupForm plan={selectedOption.volume} returnTo={returnTo} />
         ) : (
           <Link
             className="press inline-flex items-center justify-center rounded-full border border-yolk-shadow/40 bg-yolk-grad px-9 pt-[17px] pb-[15px] text-lg font-extrabold text-yolk-foreground shadow-btn hover:shadow-btn-hover"
-            href={
-              individual ? individualSignIn(selectedOption.volume) : "/login?callbackUrl=/pricing"
-            }
+            href={individualSignIn(selectedOption.volume, "start", returnTo)}
           >
             Sign in to subscribe
           </Link>

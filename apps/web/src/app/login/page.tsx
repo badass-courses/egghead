@@ -125,9 +125,9 @@ async function AccountState({
           title="You're signed in"
         />
 
-        {membership ? (
+        {callbackUrl !== "/" ? (
           <a className="text-center font-bold underline" href={callbackUrl}>
-            Continue to membership
+            {membership ? "Continue to membership" : "Continue"}
           </a>
         ) : null}
         <form action={signOutOfEgghead}>
@@ -222,7 +222,7 @@ async function ResolvedAccountState({
   searchParams: Promise<LoginSearchParams>;
 }) {
   const resolvedSearchParams = await searchParams;
-  const callbackUrl = safeCallbackPath(firstSearchParam(resolvedSearchParams.callbackUrl));
+  const callbackUrl = safeCallbackPath(resolvedSearchParams.callbackUrl);
   const emailAuthConfigured = isEmailAuthConfigured();
   const githubAuthConfigured = isGithubAuthConfigured();
   const error = firstSearchParam(resolvedSearchParams.error);

@@ -1,3 +1,6 @@
+import { contentReturnPath } from "@egghead/core/content-return";
+import { individualPricing } from "../subscriptions/individual-pricing";
+import { subscriptionCheckoutReady } from "../subscriptions/configuration";
 import { headers } from "next/headers";
 import { freeModeLessonAccess, isEggheadFreeMode } from "../free-mode";
 import Link from "next/link";
@@ -172,6 +175,9 @@ export async function LessonPlayerExperience({ lesson }: { lesson: LessonForPage
       ? "gated"
       : "unavailable";
 
+  const returnTo = contentReturnPath(lesson.legacyPath);
+  // Gated Pro access has already read request headers in resolveLessonAccess.
+  const upgrade = videoState === "gated" && !anonymousLimitReached && subscriptionCheckoutReady();
   return (
     <>
       {canWatch && playbackId ? (
@@ -208,11 +214,25 @@ export async function LessonPlayerExperience({ lesson }: { lesson: LessonForPage
               </p>
               <Link
                 data-access-cta={
-                  anonymousLimitReached ? "anonymous-limit-login" : "login-or-subscribe"
+                  anonymousLimitReached
+                    ? "anonymous-limit-login"
+                    : upgrade
+                      ? "pro-upgrade"
+                      : "login-or-subscribe"
                 }
-                href={`/login?${new URLSearchParams({ callbackUrl: lesson.canonicalPath }).toString()}`}
+                href={
+                  upgrade
+                    ? individualPricing(null, "start", returnTo)
+                    : returnTo
+                      ? `/login?callbackUrl=${encodeURIComponent(returnTo)}`
+                      : "/login"
+                }
               >
-                {anonymousLimitReached ? "Sign in to keep learning" : "Sign in or subscribe"}
+                {anonymousLimitReached
+                  ? "Sign in to keep learning"
+                  : upgrade
+                    ? "Get Pro"
+                    : "Sign in or subscribe"}
               </Link>
             </div>
           ) : videoState === "unavailable" ? (
