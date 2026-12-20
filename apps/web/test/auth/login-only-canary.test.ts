@@ -2353,37 +2353,53 @@ it("native signup link: the real callback signs in once, with the normal callbac
   expect(fixture.sql.some((q) => q.deferredPool)).toBe(true);
   assertPrivateLogs();
 });
-it("native signup welcome: the worker issues a token-only link that the click signs in with", async () => {
-  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
-  const { sendNativeSignupWelcome, runtimeNativeSignupWelcomeDeps } =
-    await import("../../src/signup/native-signup-welcome");
-  const mail: { to: string; text: string; html: string }[] = [];
-  const outcome = await sendNativeSignupWelcome("existing", {
-    ...runtimeNativeSignupWelcomeDeps(),
-    origin: () => BASE,
-    send: async (email) => {
-      mail.push({ to: email.to, text: email.text, html: email.html });
-    },
-  });
-  expect(outcome).toBe("sent");
-  expect(mail).toHaveLength(1);
-  expect(mail[0]?.to).toBe(MEMBER);
-  const link = new URL(/https:\S+/.exec(mail[0]?.text ?? "")?.[0] ?? "");
-  expect(link.pathname).toBe("/signin/link");
-  expect([...link.searchParams.keys()].toSorted()).toEqual(["next", "t"]);
-  expect(link.href).not.toContain(encodeURIComponent(MEMBER));
-  expect(link.href).not.toContain(MEMBER);
-  expect(fixture.tokens.size).toBe(1);
-  expect(fixture.sessions.size).toBe(0);
-  const click = await clickSignInLink({
-    secret: link.searchParams.get("t") ?? "",
-    next: link.searchParams.get("next") ?? "",
-  });
-  expect(click.headers.get("location")).toBe(`${BASE}/`);
-  expect(await (await request("session")).json()).toMatchObject({
-    user: { id: "existing", email: MEMBER },
-  });
-});
+it.each([false, true])(
+  "native signup welcome signs in the recorded owner once (team %s)",
+  async (team) => {
+    vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+    const { sendNativeSignupWelcome, runtimeNativeSignupWelcomeDeps } =
+      await import("../../src/signup/native-signup-welcome");
+    const mail: { to: string; text: string; html: string }[] = [];
+    const outcome = await sendNativeSignupWelcome(
+      "existing",
+      {
+        ...runtimeNativeSignupWelcomeDeps(),
+        origin: () => BASE,
+        send: async (email) => {
+          mail.push({ to: email.to, text: email.text, html: email.html });
+        },
+      },
+      team,
+    );
+    expect(outcome).toBe("sent");
+    expect(mail).toHaveLength(1);
+    expect(mail[0]?.to).toBe(MEMBER);
+    const link = new URL(/https:\S+/.exec(mail[0]?.text ?? "")?.[0] ?? "");
+    expect(link.pathname).toBe("/signin/link");
+    expect([...link.searchParams.keys()].toSorted()).toEqual(["next", "t"]);
+    expect(link.href).not.toContain(encodeURIComponent(MEMBER));
+    expect(link.href).not.toContain(MEMBER);
+    expect(fixture.tokens.size).toBe(1);
+    expect(fixture.sessions.size).toBe(0);
+    const params = {
+      secret: link.searchParams.get("t") ?? "",
+      next: link.searchParams.get("next") ?? "",
+    };
+    expect(params.next).toBe(team ? "/team" : "/");
+    vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", undefined);
+    const click = await clickSignInLink(params);
+    expect(click.headers.get("location")).toBe(BASE + params.next);
+    expect(await (await request("session")).json()).toMatchObject({
+      user: { id: "existing", email: MEMBER },
+    });
+    expect(fixture.tokens.size).toBe(0);
+    fixture.cookies.clear();
+    expect((await clickSignInLink(params)).headers.get("location")).toBe(
+      BASE + "/login?error=Verification",
+    );
+    expect(fixture.sessions.size).toBe(1);
+  },
+);
 it("native signup welcome: outside constrained auth it logs a fixed line and touches nothing", async () => {
   vi.stubEnv("EGGHEAD_LOGIN_ONLY_CANARY", undefined);
   const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
