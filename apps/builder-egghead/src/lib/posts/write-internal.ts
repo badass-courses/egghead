@@ -1,11 +1,13 @@
 import 'server-only'
 
+import { revalidatePath, revalidateTag } from 'next/cache'
 import { courseBuilderAdapter, db } from '@/db'
 import { eggheadPgQuery } from '@/db/eggheadPostgres'
 import {
 	contentResource,
 	contentResourceResource,
 	contentResourceTag as contentResourceTagTable,
+	tag,
 } from '@/db/schema'
 import {
 	generateContentHash,
@@ -16,8 +18,7 @@ import {
 	updatePostSlug,
 } from '@/lib/posts'
 import { guid } from '@coursebuilder/utils/guid'
-import slugify from '@sindresorhus/slugify'
-import { eq } from 'drizzle-orm'
+import { and, eq, inArray, isNull, or } from 'drizzle-orm'
 import readingTime from 'reading-time'
 
 import { getMuxAsset } from '@coursebuilder/video-processing/mux'
@@ -37,7 +38,12 @@ import {
 } from '../egghead'
 import { createNewPostVersion } from '../posts-version-query'
 import { EggheadTag } from '../tags'
-import { upsertPostToTypeSense } from '../typesense/post'
+import { usesCourseBuilderPosts } from '../posts-new-query'
+import {
+	refreshCourseChildren,
+	refreshPostInTypeSense,
+	upsertPostToTypeSense,
+} from '../typesense/post'
 import { getPost } from './read'
 
 /**
@@ -47,10 +53,84 @@ import { getPost } from './read'
  * Inngest (sec-20261214-041).
  */
 
+function requirePublishingOpen() {
+	if (process.env.BUILDER_PUBLISHING_PAUSED === 'true')
+		throw new Error('Publishing paused')
+}
+
+// The staged refresh helpers intentionally do nothing with the index off.
+// A CB-only writer must never report such a refresh as successful.
+export function requireStagedIndex() {
+	if (process.env.BUILDER_CB_INDEX !== 'true')
+		throw new Error('CourseBuilder indexing required')
+	if (process.env.BUILDER_INDEX_PAUSED === 'true')
+		throw new Error('Post indexing paused')
+}
+
+export function invalidatePosts(ids: Iterable<string>, slugs: string[] = []) {
+	revalidateTag('posts', 'max')
+	revalidateTag('egghead-content', 'max')
+	for (const id of ids) revalidateTag(id, 'max')
+	revalidatePath('/posts', 'layout')
+	for (const slug of new Set(slugs)) revalidatePath(`/${slug}`)
+}
+
+async function replaceCourseBuilderTags(postId: string, tags: EggheadTag[]) {
+	requireStagedIndex()
+	const ids = [...new Set(tags.map(({ id }) => id))]
+	await db.transaction(async (tx) => {
+		const [post] = await tx
+			.select()
+			.from(contentResource)
+			.where(
+				and(
+					eq(contentResource.id, postId),
+					eq(contentResource.type, 'post'),
+					isNull(contentResource.deletedAt),
+				),
+			)
+			.for('update')
+		if (!post || post.id !== postId) throw new Error('Post unavailable')
+
+		if (ids.length) {
+			const found = await tx.query.tag.findMany({
+				where: and(inArray(tag.id, ids), isNull(tag.deletedAt)),
+				columns: { id: true },
+			})
+			const known = new Set(found.map(({ id }) => id))
+			if (ids.some((id) => !known.has(id))) throw new Error('Unknown tag')
+		}
+		await tx
+			.delete(contentResourceTagTable)
+			.where(eq(contentResourceTagTable.contentResourceId, postId))
+		if (ids.length) {
+			await tx
+				.insert(contentResourceTagTable)
+				.values(
+					ids.map((tagId, position) => ({
+						contentResourceId: postId,
+						tagId,
+						position,
+					})),
+				)
+		}
+		const primary = post.fields?.primaryTagId
+		const primaryTagId = ids.includes(primary) ? primary : (ids[0] ?? null)
+		await tx
+			.update(contentResource)
+			.set({ fields: { ...post.fields, primaryTagId } })
+			.where(eq(contentResource.id, postId))
+	})
+	invalidatePosts([postId])
+	await refreshPostInTypeSense(postId)
+}
+
 /**
  * Updates all tags for a post in a transaction
  */
 export async function updatePostTags(postId: string, tags: EggheadTag[]) {
+	requirePublishingOpen()
+	if (usesCourseBuilderPosts()) return replaceCourseBuilderTags(postId, tags)
 	await db
 		.transaction(async (trx) => {
 			await trx
@@ -76,6 +156,7 @@ export async function writePostUpdateToDatabase(input: {
 	action: PostAction
 	updatedById: string
 }) {
+	requirePublishingOpen()
 	const {
 		currentPost = await getPost(input.postUpdate.id),
 		postUpdate,
@@ -91,14 +172,64 @@ export async function writePostUpdateToDatabase(input: {
 		throw new Error('Title is required')
 	}
 
-	let postSlug = updatePostSlug(currentPost, postUpdate.fields.title)
-
-	const postGuid = currentPost?.fields.slug.split('~')[1] || guid()
-
-	if (postUpdate.fields.title !== currentPost.fields.title) {
-		postSlug = `${slugify(postUpdate.fields.title ?? '')}~${postGuid}`
+	const postSlug = updatePostSlug(currentPost, postUpdate.fields.title)
+	const local = usesCourseBuilderPosts()
+	if (!local) {
+		const postGuid = postSlug.split('~')[1] || guid()
+		await syncLegacyPost(currentPost, postUpdate, action, postSlug, postGuid)
 	}
 
+	const fields = local
+		? await publicationFields(currentPost, postUpdate, action, postSlug)
+		: { ...currentPost.fields, ...postUpdate.fields, slug: postSlug }
+
+	await courseBuilderAdapter.updateContentResourceFields({
+		id: currentPost.id,
+		fields,
+	})
+
+	if (local)
+		invalidatePosts([currentPost.id], [currentPost.fields.slug, postSlug])
+	const updatedPost = await getPost(currentPost.id)
+
+	if (!updatedPost || (local && updatedPost.id !== currentPost.id)) {
+		throw new Error(`Post with id ${currentPost.id} not found.`)
+	}
+
+	const newContentHash = generateContentHash(updatedPost)
+
+	// getPost may already have initialized the version on this read.
+	const previous = local ? updatedPost : currentPost
+	const currentContentHash = previous.currentVersionId?.split('~')[1]
+
+	if (newContentHash !== currentContentHash) {
+		await createNewPostVersion(updatedPost, updatedById)
+		if (local) updatedPost.currentVersionId = `version~${newContentHash}`
+		else if (updatedPost.fields.eggheadLessonId) {
+			await createEggheadLessonVersion(
+				updatedPost.fields.eggheadLessonId,
+				'Post metadata updated',
+			)
+		}
+	}
+
+	try {
+		await upsertPostToTypeSense(updatedPost, action)
+	} catch (error) {
+		if (local || process.env.BUILDER_CB_INDEX === 'true') throw error
+		console.error('Error in upsertPostToTypeSense', error)
+	}
+
+	return updatedPost
+}
+
+async function syncLegacyPost(
+	currentPost: Post,
+	postUpdate: PostUpdate,
+	action: PostAction,
+	postSlug: string,
+	postGuid: string,
+) {
 	const lessonState = await determineEggheadLessonState(
 		action,
 		postUpdate.fields.state,
@@ -178,43 +309,124 @@ export async function writePostUpdateToDatabase(input: {
 			await clearPlaylistPublishedAt(currentPost.fields.eggheadPlaylistId)
 		}
 	}
+}
 
-	await courseBuilderAdapter.updateContentResourceFields({
-		id: currentPost.id,
-		fields: {
-			...currentPost.fields,
-			...postUpdate.fields,
-			slug: postSlug,
+type StoredResource = typeof contentResource.$inferSelect
+
+async function linkedToCourse(id: string) {
+	const edges = await db.query.contentResourceResource.findMany({
+		where: and(
+			eq(contentResourceResource.resourceId, id),
+			isNull(contentResourceResource.deletedAt),
+		),
+		with: {
+			resourceOf: {
+				with: {
+					resourceOf: {
+						where: isNull(contentResourceResource.deletedAt),
+						with: { resourceOf: true },
+					},
+				},
+			},
 		},
 	})
+	// Draft courses and sections also count. Publishing a course must not
+	// accidentally turn a paid lesson edited during preparation into a preview.
+	const isCourse = (parent: StoredResource | null) =>
+		parent &&
+		!parent.deletedAt &&
+		(parent.type === 'course' || parent.fields?.postType === 'course')
+	return edges.some(
+		({ resourceOf: parent }) =>
+			parent &&
+			!parent.deletedAt &&
+			(isCourse(parent) ||
+				(parent.type === 'section' &&
+					parent.resourceOf.some((edge) => isCourse(edge.resourceOf)))),
+	)
+}
 
-	const updatedPost = await getPost(currentPost.id)
-
-	if (!updatedPost) {
-		throw new Error(`Post with id ${currentPost.id} not found.`)
+// getPost strips imported access markers and defaults a missing access to pro.
+// When the editor has not changed access, respect the learner reader's precedence.
+function storedAccess(
+	fields: Record<string, unknown>,
+	update: PostUpdate['fields'],
+) {
+	if (update.postType === 'course') {
+		const state =
+			typeof fields.accessState === 'string'
+				? fields.accessState.trim().toLowerCase()
+				: null
+		if (state === 'free' || state === 'public') return 'free'
+		if (state === 'pro') return 'pro'
+	} else {
+		for (const paid of [fields.isProContent, fields.is_pro_content])
+			if (typeof paid === 'boolean') return paid ? 'pro' : 'free'
+		for (const free of [fields.freeAccess, fields.free_forever])
+			if (typeof free === 'boolean') return free ? 'free' : 'pro'
 	}
+	if (fields.access == null && fields.freeForever === true) return 'free'
+	return update.access
+}
 
-	const newContentHash = generateContentHash(updatedPost)
-
-	const currentContentHash = currentPost.currentVersionId?.split('~')[1]
-
-	if (newContentHash !== currentContentHash) {
-		await createNewPostVersion(updatedPost, updatedById)
-		if (updatedPost.fields.eggheadLessonId) {
-			await createEggheadLessonVersion(
-				updatedPost.fields.eggheadLessonId,
-				'Post metadata updated',
-			)
-		}
+async function publicationFields(
+	current: Post,
+	update: PostUpdate,
+	action: PostAction,
+	slug: string,
+) {
+	requireStagedIndex()
+	const row = await db.query.contentResource.findFirst({
+		where: eq(contentResource.id, current.id),
+	})
+	if (
+		!row ||
+		row.id !== current.id ||
+		row.type !== 'post' ||
+		row.deletedAt ||
+		row.createdById !== current.createdById ||
+		row.fields?.state === 'deleted'
+	)
+		throw new Error('Post unavailable')
+	const stored = row.fields ?? {}
+	const { postType, visibility } = update.fields
+	const eligible =
+		postType === 'course' ||
+		(postType === 'lesson' && (await linkedToCourse(current.id)))
+	const access = !eligible
+		? 'free'
+		: current.fields.access === update.fields.access
+			? storedAccess(stored, update.fields)
+			: update.fields.access
+	const state = {
+		save: current.fields.state,
+		publish: 'published',
+		unpublish: 'draft',
+		archive: 'archived',
+	}[action]
+	const previousTime =
+		current.fields.state === 'published'
+			? (stored.publishedAt ?? stored.published_at)
+			: null
+	const publishedAt =
+		state === 'published' ? (previousTime ?? new Date().toISOString()) : null
+	return {
+		...update.fields,
+		slug,
+		state,
+		// A legacy private marker may be the only thing keeping a post hidden.
+		// An ordinary title edit must not clear it.
+		visibilityState:
+			action === 'save' && visibility === current.fields.visibility
+				? (stored.visibilityState ?? visibility)
+				: visibility,
+		publishedAt,
+		published_at: publishedAt,
+		access,
+		accessState: access,
+		isProContent: access === 'pro',
+		freeForever: access === 'free',
 	}
-
-	try {
-		await upsertPostToTypeSense(updatedPost, action)
-	} catch (error) {
-		console.error('Error in upsertPostToTypeSense', error)
-	}
-
-	return updatedPost
 }
 
 /**
@@ -222,10 +434,18 @@ export async function writePostUpdateToDatabase(input: {
  * Changes egghead lesson state to 'retired'
  */
 export async function deletePostFromDatabase(id: string) {
+	requirePublishingOpen()
 	const post = PostSchema.nullish().parse(await getPost(id))
 
 	if (!post) {
 		throw new Error(`Post with id ${id} not found.`)
+	}
+
+	if (usesCourseBuilderPosts()) {
+		if (post.id !== id || post.type !== 'post')
+			throw new Error('Post unavailable')
+		await deleteCourseBuilderResource(id, 'post', post.fields.slug)
+		return true
 	}
 
 	if (post.fields.eggheadLessonId) {
@@ -241,6 +461,45 @@ export async function deletePostFromDatabase(id: string) {
 	await db.delete(contentResource).where(eq(contentResource.id, id))
 
 	return true
+}
+
+// Capture children before dropping the edges. Looking them up after the
+// commit would leave stale course paths on detached lessons in search.
+export async function deleteCourseBuilderResource(
+	id: string,
+	type: 'post' | 'section',
+	slug?: string,
+) {
+	requireStagedIndex()
+	const children = await db.transaction(async (tx) => {
+		const links = await tx.query.contentResourceResource.findMany({
+			where: eq(contentResourceResource.resourceOfId, id),
+			with: { resource: true },
+		})
+		await tx
+			.delete(contentResourceResource)
+			.where(
+				or(
+					eq(contentResourceResource.resourceOfId, id),
+					eq(contentResourceResource.resourceId, id),
+				),
+			)
+		await tx
+			.delete(contentResourceTagTable)
+			.where(eq(contentResourceTagTable.contentResourceId, id))
+		await tx
+			.delete(contentResource)
+			.where(and(eq(contentResource.id, id), eq(contentResource.type, type)))
+		return links.map(({ resource }) => resource)
+	})
+	invalidatePosts([id], slug ? [slug] : [])
+	await Promise.all([
+		...(type === 'post' ? [refreshPostInTypeSense(id)] : []),
+		...children.map((child) => {
+			if (child?.type === 'section') return refreshCourseChildren(child.id)
+			if (child?.type === 'post') return refreshPostInTypeSense(child.id)
+		}),
+	])
 }
 
 /**

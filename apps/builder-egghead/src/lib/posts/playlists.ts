@@ -1,3 +1,5 @@
+import 'server-only'
+
 import { revalidatePath, revalidateTag } from 'next/cache'
 import { db } from '@/db'
 import { eggheadPgQuery } from '@/db/eggheadPostgres'
@@ -9,15 +11,27 @@ import {
 	requireContentEditor,
 } from '@/server/require-editor'
 import { requireAttachableVideo } from '@/server/video-parent-access'
-import { and, eq } from 'drizzle-orm'
+import { and, eq, isNull } from 'drizzle-orm'
 import { z } from 'zod'
 
 import { ContentResource } from '@coursebuilder/core/schemas'
 
-import { EGGHEAD_API_V1_BASE_URL, getEggheadToken } from '../egghead'
-import { updatePostInTypeSense } from '../typesense/post'
+import { getEggheadToken } from '../egghead'
+import { usesCourseBuilderPosts } from '../posts-new-query'
+import {
+	deleteCourseBuilderResource,
+	invalidatePosts,
+	requireStagedIndex,
+} from './write-internal'
+import {
+	refreshCourseChildren,
+	refreshPostInTypeSense,
+	updatePostInTypeSense,
+} from '../typesense/post'
 import {
 	buildTracklistReorderQuery,
+	flattenPositions,
+	PositionInputItemSchema,
 	PositionInputSchema,
 } from './position-input'
 import { getPost } from './read'
@@ -26,12 +40,18 @@ import {
 	requireManagedStructureRows,
 } from './structure-write-access'
 
-// Simple CourseBuilderError implementation until properly imported
-class CourseBuilderError extends Error {
-	constructor(message: string) {
-		super(message)
-		this.name = 'CourseBuilderError'
-	}
+function courseBuilderStructure() {
+	if (process.env.BUILDER_STRUCTURE_PAUSED === 'true')
+		throw new Error('Structure writes paused')
+	const local = usesCourseBuilderPosts()
+	if (local) requireStagedIndex()
+	return local
+}
+
+async function refreshParents(ids: string[]) {
+	const parents = new Set(ids)
+	invalidatePosts(parents)
+	await Promise.all([...parents].map((id) => refreshCourseChildren(id)))
 }
 
 const AddResourceInputSchema = z.object({
@@ -61,7 +81,8 @@ async function requireManagedPlaylistItem(rawInput: unknown) {
 		parentResourceId,
 		resourceId,
 	])
-	const eggheadPlaylistId = rows.get(parentResourceId)?.fields?.eggheadPlaylistId
+	const eggheadPlaylistId =
+		rows.get(parentResourceId)?.fields?.eggheadPlaylistId
 	const eggheadLessonId = rows.get(resourceId)?.fields?.eggheadLessonId
 	return {
 		userId,
@@ -81,6 +102,7 @@ async function requireManagedPlaylistItem(rawInput: unknown) {
  * @throws {Error} If the user can't manage both rows
  */
 export async function addEggheadLessonToPlaylist(rawInput: unknown) {
+	if (courseBuilderStructure()) return null
 	try {
 		const { session, ability } = await getServerAuthSession()
 
@@ -141,7 +163,7 @@ export async function addEggheadLessonToPlaylist(rawInput: unknown) {
  * @param postId - The ID of the post to remove
  * @param resourceOfId - The ID of the course post
  * @returns The result of the operation
- * @throws {CourseBuilderError} If the course post or post ID is missing
+ * @throws {Error} If the course post or post ID is missing
  */
 export const removePostFromCoursePost = async ({
 	postId,
@@ -156,7 +178,8 @@ export const removePostFromCoursePost = async ({
 
 	await requireCanManageResource(resourceOfId)
 	// The removed item must be manageable too, as for a move (sec-20261214-041).
-	await requireManagedStructureRows([resourceOfId, postId])
+	const { rows } = await requireManagedStructureRows([resourceOfId, postId])
+	const local = courseBuilderStructure()
 
 	const result = await db
 		.delete(contentResourceResource)
@@ -166,6 +189,20 @@ export const removePostFromCoursePost = async ({
 				eq(contentResourceResource.resourceOfId, resourceOfId),
 			),
 		)
+
+	if (local) {
+		// A removed lesson is no longer discoverable from the parent.
+		const child = rows.get(postId)
+		await Promise.all([
+			refreshParents([resourceOfId]),
+			child?.type === 'section'
+				? refreshCourseChildren(postId)
+				: child?.type === 'post'
+					? refreshPostInTypeSense(postId)
+					: undefined,
+		])
+		return result
+	}
 
 	try {
 		const post = await getPost(postId)
@@ -200,6 +237,7 @@ export const removePostFromCoursePost = async ({
  * @throws {Error} If the user can't manage both rows
  */
 export async function removeEggheadLessonFromPlaylist(rawInput: unknown) {
+	if (courseBuilderStructure()) return null
 	const { session, ability } = await getServerAuthSession()
 
 	if (!session?.user?.id || !ability.can('create', 'Content')) {
@@ -245,6 +283,56 @@ export async function removeEggheadLessonFromPlaylist(rawInput: unknown) {
 	}
 }
 
+async function appendResource(parentResourceId: string, childId: string) {
+	return db.transaction(async (tx) => {
+		// Serialize appends on this parent. A replay after a failed index
+		// refresh returns the same edge without moving it to the end.
+		const [parent] = await tx
+			.select()
+			.from(contentResource)
+			.where(
+				and(
+					eq(contentResource.id, parentResourceId),
+					isNull(contentResource.deletedAt),
+				),
+			)
+			.for('update')
+		if (!parent || parent.id !== parentResourceId)
+			throw new Error('Parent unavailable')
+		const edges = await tx.query.contentResourceResource.findMany({
+			where: eq(contentResourceResource.resourceOfId, parentResourceId),
+		})
+		const existing = edges.find((link) => link.resourceId === childId)
+		const match = and(
+			eq(contentResourceResource.resourceOfId, parentResourceId),
+			eq(contentResourceResource.resourceId, childId),
+		)
+		if (!existing || existing.deletedAt) {
+			const position = edges.reduce(
+				(next, link) =>
+					link.deletedAt ? next : Math.max(next, link.position + 1),
+				0,
+			)
+			if (existing) {
+				await tx
+					.update(contentResourceResource)
+					.set({ position, deletedAt: null })
+					.where(match)
+			} else {
+				await tx.insert(contentResourceResource).values({
+					resourceOfId: parentResourceId,
+					resourceId: childId,
+					position,
+				})
+			}
+		}
+		return tx.query.contentResourceResource.findFirst({
+			where: match,
+			with: { resource: true },
+		})
+	})
+}
+
 /**
  * Adds a resource as a child to another resource
  *
@@ -277,6 +365,12 @@ export const addResourceToResource = async (rawInput: {
 	const child = rows.get(childId)
 	if (child?.type === 'videoResource') {
 		await requireAttachableVideo(ability, childId)
+	}
+
+	if (courseBuilderStructure()) {
+		const edge = await appendResource(parentResourceId, childId)
+		await refreshParents([parentResourceId])
+		return edge
 	}
 
 	const parentResource = await db.query.contentResource.findFirst({
@@ -320,7 +414,15 @@ export const addResourceToResource = async (rawInput: {
 		})
 	}
 
-	return resourceResource
+	const edge = await resourceResource
+	if (
+		edge &&
+		parentResource.fields?.eggheadPlaylistId &&
+		child?.fields?.eggheadLessonId
+	) {
+		await addEggheadLessonToPlaylist({ parentResourceId, resourceId: childId })
+	}
+	return edge
 }
 
 /**
@@ -343,6 +445,14 @@ export const updateResourcePosition = async ({
 	resourceId: string
 	position: number
 }) => {
+	const local = courseBuilderStructure()
+	if (local)
+		PositionInputItemSchema.parse({
+			currentParentResourceId,
+			parentResourceId,
+			resourceId,
+			position,
+		})
 	// Same per-row check as updateResourcePositions (sec-20261214-041).
 	await requireManagedStructureMoves([
 		{ currentParentResourceId, parentResourceId, resourceId },
@@ -358,7 +468,8 @@ export const updateResourcePosition = async ({
 			),
 		)
 
-	revalidateTag('posts', 'max')
+	if (local) await refreshParents([currentParentResourceId, parentResourceId])
+	else revalidateTag('posts', 'max')
 
 	return result
 }
@@ -433,14 +544,17 @@ export const updateResourcePositions = async (rawInput: unknown) => {
 	// the whole batch before any write (course-builder #1261, sec-20261214-041).
 	await requireManagedStructureMoves(input)
 
+	const local = courseBuilderStructure()
+	const moves = local
+		? flattenPositions(input)
+		: input.flatMap((item) => [item, ...(item.children ?? [])])
 	const result = await db.transaction(async (trx) => {
 		for (const {
 			currentParentResourceId,
 			parentResourceId,
 			resourceId,
 			position,
-			children,
-		} of input) {
+		} of moves) {
 			await trx
 				.update(contentResourceResource)
 				.set({ position, resourceOfId: parentResourceId })
@@ -450,32 +564,24 @@ export const updateResourcePositions = async (rawInput: unknown) => {
 						eq(contentResourceResource.resourceId, resourceId),
 					),
 				)
-			for (const child of children || []) {
-				await trx
-					.update(contentResourceResource)
-					.set({
-						position: child.position,
-						resourceOfId: child.parentResourceId,
-					})
-					.where(
-						and(
-							eq(
-								contentResourceResource.resourceOfId,
-								child.currentParentResourceId,
-							),
-							eq(contentResourceResource.resourceId, child.resourceId),
-						),
-					)
-			}
 		}
+		return true
 	})
 
-	const response = await reorderEggheadPlaylistItems(
-		input,
-		input?.[0]?.currentParentResourceId ?? '',
-	)
+	if (local) {
+		await refreshParents(
+			moves.flatMap((move) => [
+				move.currentParentResourceId,
+				move.parentResourceId,
+			]),
+		)
+		return result
+	}
 
-	return response
+	return reorderEggheadPlaylistItems(
+		input,
+		input[0]?.currentParentResourceId ?? '',
+	)
 }
 
 /**
@@ -494,6 +600,11 @@ export async function removeSection(
 		throw new Error('Only sections can be removed here')
 	}
 
+	if (courseBuilderStructure()) {
+		await deleteCourseBuilderResource(sectionId, 'section')
+		revalidatePath(pathToRevalidate)
+		return true
+	}
 	await db.delete(contentResource).where(eq(contentResource.id, sectionId))
 
 	revalidatePath(pathToRevalidate)

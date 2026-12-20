@@ -10,7 +10,6 @@ import Tree from '@/components/lesson-list/tree'
 import { CreatePostForm } from '@/components/resources-crud/create-post-form'
 import { SearchExistingLessons } from '@/components/resources-crud/search-existing-lessons'
 import {
-	addEggheadLessonToPlaylist,
 	addResourceToResource,
 	createPost,
 	removePostFromCoursePost,
@@ -130,6 +129,14 @@ export function ResourceResourcesList({
 	const { toast } = useToast()
 
 	const handleResourceCreated = async (createdResource: ContentResource) => {
+		// Updating the tree also submits a reorder. Wait for the server to
+		// confirm the edge before scheduling that second write.
+		await addResourceToResource({
+			resource: { id: createdResource.id },
+			parentResourceId: resource.id,
+		})
+		formDispatch({ type: 'HIDE_FORM' })
+		if (state.data.some((item) => item.id === createdResource.id)) return
 		updateState({
 			type: 'add-item',
 			itemId: createdResource.id,
@@ -146,20 +153,6 @@ export function ResourceResourcesList({
 				},
 			},
 		})
-
-		formDispatch({ type: 'HIDE_FORM' })
-
-		const resourceItem = await addResourceToResource({
-			resource: createdResource,
-			parentResourceId: resource.id,
-		})
-
-		if (resourceItem) {
-			await addEggheadLessonToPlaylist({
-				parentResourceId: resourceItem.resourceOfId,
-				resourceId: resourceItem.resourceId,
-			})
-		}
 	}
 
 	return (

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getAbility } from "../../src/ability";
 
@@ -10,6 +10,9 @@ const mocks = vi.hoisted(() => ({
   getVideoResource: vi.fn(),
   updateEggheadLesson: vi.fn(),
   updateEggheadPlaylist: vi.fn(),
+  published: vi.fn(),
+  cleared: vi.fn(),
+  copyVersion: vi.fn(),
 }));
 vi.mock("server-only", () => ({}));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn(), revalidateTag: vi.fn() }));
@@ -28,18 +31,17 @@ vi.mock("@/lib/egghead", () => ({
   getEggheadUserProfile: vi.fn(),
   syncEggheadResourceInstructor: vi.fn(),
   writeLegacyTaggingsToEgghead: vi.fn(),
-  clearLessonPublishedAt: vi.fn(),
+  clearLessonPublishedAt: mocks.cleared,
   clearPlaylistPublishedAt: vi.fn(),
-  createEggheadLessonVersion: vi.fn(),
+  createEggheadLessonVersion: mocks.copyVersion,
   determineEggheadAccess: vi.fn(async (access: string) => access === "pro"),
   determineEggheadLessonState: vi.fn(async () => "approved"),
   determineEggheadVisibilityState: vi.fn(async () => "indexed"),
-  setLessonPublishedAt: vi.fn(),
+  setLessonPublishedAt: mocks.published,
   setPlaylistPublishedAt: vi.fn(),
   updateEggheadLesson: mocks.updateEggheadLesson,
   updateEggheadPlaylist: mocks.updateEggheadPlaylist,
 }));
-vi.mock("@/lib/posts-new-query", () => ({ writeNewPostToDatabase: vi.fn() }));
 vi.mock("@/lib/posts-version-query", () => ({ createNewPostVersion: vi.fn() }));
 vi.mock("@/lib/typesense/post", () => ({ upsertPostToTypeSense: vi.fn() }));
 vi.mock("@coursebuilder/video-processing/mux", () => ({ getMuxAsset: vi.fn(async () => null) }));
@@ -118,12 +120,16 @@ const storedFields = () => mocks.updateFields.mock.lastCall?.[0]?.fields;
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.stubEnv("BUILDER_CB_POSTS", undefined);
+  vi.stubEnv("BUILDER_PUBLISHING_PAUSED", undefined);
   mocks.getPost.mockResolvedValue(ownPost);
   mocks.updateFields.mockResolvedValue(ownPost);
   mocks.getVideoResource.mockResolvedValue({ muxPlaybackId: "playback" });
   mocks.findVideo.mockResolvedValue(undefined);
   signIn("owner", "contributor");
 });
+
+afterEach(() => { vi.unstubAllEnvs(); });
 
 describe("updatePost keeps server-owned fields from the stored row (sec-20261214-041)", () => {
   it("ignores a planted eggheadLessonId: stored id kept, no egghead write targets the foreign lesson", async () => {
@@ -180,4 +186,13 @@ describe("updatePost keeps server-owned fields from the stored row (sec-20261214
       }),
     );
   });
+});
+
+it("keeps the default Rails publication clock and version mirror", async () => {
+  const input = PostUpdateSchema.parse(edit({ state: "published" }));
+  await updatePost(input, "publish");
+  expect(mocks.published).toHaveBeenCalledWith(STORED_LESSON_ID, expect.any(String));
+  expect(mocks.copyVersion).toHaveBeenCalledWith(STORED_LESSON_ID, "Post metadata updated");
+  await updatePost(input, "unpublish");
+  expect(mocks.cleared).toHaveBeenCalledWith(STORED_LESSON_ID);
 });

@@ -1,0 +1,548 @@
+import { NextRequest } from "next/server";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { EGGHEAD_TYPESENSE_COLLECTION_SCHEMA } from "@egghead/core/typesense-schema";
+
+import { getAbility } from "../../src/ability";
+import { DELETE, GET, PUT } from "../../src/app/api/posts/route";
+import { POST as replaceTags } from "../../src/app/api/tags/[postId]/route";
+import {
+  contentResource,
+  contentResourceResource,
+  contentResourceTag,
+  contentResourceVersion,
+  tag,
+} from "../../src/db/schema";
+import { generateContentHash, PostUpdateSchema } from "../../src/lib/posts";
+import { getPost } from "../../src/lib/posts/read";
+import { deletePost, updatePost } from "../../src/lib/posts/write";
+import {
+  addResourceToResource,
+  removePostFromCoursePost,
+  removeSection,
+  updateResourcePosition,
+  updateResourcePositions,
+} from "../../src/lib/posts/playlists";
+import { courseAccessFromFields } from "../../../web/src/content/course-access";
+import {
+  lessonExplicitlyProFromFields,
+  lessonFreeForeverFromFields,
+  lessonRequiresAccess,
+} from "../../../web/src/content/lesson-access";
+
+const mocks = vi.hoisted(() => ({
+  blocked: vi.fn(() => {
+    throw new Error("Rails disabled");
+  }),
+  session: vi.fn(),
+  device: vi.fn(),
+  invalidate: vi.fn(),
+  upsert: vi.fn(),
+  remove: vi.fn(),
+  updateFields: vi.fn(),
+  transaction: vi.fn(),
+}));
+vi.mock("server-only", () => ({}));
+vi.mock("next/cache", () => ({
+  unstable_cache: (read: unknown) => read,
+  revalidateTag: mocks.invalidate,
+  revalidatePath: mocks.invalidate,
+}));
+vi.mock("@/lib/pricing-query", () => ({}));
+vi.mock("@/lib/utils/logger", () => ({ logger: {} }));
+vi.mock("@/server/auth", () => ({ getServerAuthSession: mocks.session }));
+vi.mock("@/server/ability-for-request", () => ({ getUserAbilityForRequest: mocks.device }));
+vi.mock("@/inngest/inngest.server", () => ({ inngest: { send: mocks.blocked } }));
+vi.mock("@/db/eggheadPostgres", () => ({
+  eggheadPgQuery: mocks.blocked,
+  getEggheadPostgresClient: mocks.blocked,
+}));
+vi.mock("@/lib/egghead", () => ({
+  getEggheadToken: mocks.blocked,
+  getEggheadResource: mocks.blocked,
+  getEggheadUserProfile: mocks.blocked,
+  determineEggheadAccess: mocks.blocked,
+  determineEggheadLessonState: mocks.blocked,
+  determineEggheadVisibilityState: mocks.blocked,
+  updateEggheadLesson: mocks.blocked,
+  updateEggheadPlaylist: mocks.blocked,
+  setLessonPublishedAt: mocks.blocked,
+  setPlaylistPublishedAt: mocks.blocked,
+  clearLessonPublishedAt: mocks.blocked,
+  clearPlaylistPublishedAt: mocks.blocked,
+  createEggheadLessonVersion: mocks.blocked,
+  writeLegacyTaggingsToEgghead: mocks.blocked,
+}));
+vi.mock("@coursebuilder/video-processing/mux", () => ({ getMuxAsset: mocks.blocked }));
+vi.mock("@/lib/typesense/client", () => ({
+  getTypesenseCollectionName: () => "lessons",
+  createTypesenseClient: () => ({
+    collections: (name: string) => {
+      expect(name).toBe("staged_test");
+      return {
+        retrieve: async () => ({ ...EGGHEAD_TYPESENSE_COLLECTION_SCHEMA, name }),
+        documents: (id?: string) => ({ upsert: mocks.upsert, delete: () => mocks.remove(id) }),
+      };
+    },
+  }),
+}));
+
+// Exercise the real readers, version pointer, permissions and staged document
+// builder against synthetic CB rows. Only storage and transport are replaced.
+type Row = Record<string, unknown>;
+type Predicate = (row: Row) => boolean;
+type Query = { where: Predicate };
+vi.mock("drizzle-orm", async (original) => ({
+  ...(await original<typeof import("drizzle-orm")>()),
+  eq: (column: { name: string }, value: unknown) => (row: Row) => row[column.name] === value,
+  isNull: (column: { name: string }) => (row: Row) => row[column.name] == null,
+  and:
+    (...parts: Predicate[]) =>
+    (row: Row) =>
+      parts.every((part) => part(row)),
+  or:
+    (...parts: Predicate[]) =>
+    (row: Row) =>
+      parts.some((part) => part(row)),
+  inArray: (column: { name: string }, ids: string[]) => (row: Row) =>
+    ids.includes(String(row[column.name])),
+}));
+vi.mock("@/db", () => ({
+  get db() {
+    return database();
+  },
+  courseBuilderAdapter: {
+    updateContentResourceFields: mocks.updateFields,
+    getContentResource: (id: string) => resource(id),
+    getVideoResource: mocks.blocked,
+  },
+}));
+
+const tables = [
+  contentResource,
+  contentResourceResource,
+  contentResourceTag,
+  contentResourceVersion,
+  tag,
+];
+type Table = (typeof tables)[number];
+const store = new Map<Table, Row[]>();
+const rows = (table: Table) => store.get(table) ?? [];
+const resource = (id: unknown) => rows(contentResource).find((row) => row.id === id);
+const fields = (id: string) => resource(id)?.fields as Row;
+const links = () => rows(contentResourceResource);
+const versions = () => rows(contentResourceVersion);
+const documents = new Map<string, Row>();
+const defaults = {
+  createdAt: new Date("2026-01-01"),
+  updatedAt: new Date("2026-01-01"),
+  deletedAt: null,
+  organizationId: null,
+  createdByOrganizationMembershipId: null,
+};
+let failUpdate: Table | undefined;
+
+function database() {
+  const findMany =
+    (key: Table) =>
+    ({ where }: Query) =>
+      rows(key).filter(where);
+  const edges = ({ where }: Query) =>
+    links()
+      .filter(where)
+      .map((link) => ({
+        ...link,
+        resource: resource(link.resourceId),
+        resourceOf: {
+          ...resource(link.resourceOfId),
+          resourceOf: links()
+            .filter((edge) => !edge.deletedAt && edge.resourceId === link.resourceOfId)
+            .map((edge) => ({ ...edge, resourceOf: resource(edge.resourceOfId) })),
+        },
+      }));
+  return {
+    query: {
+      contentResource: {
+        findMany: findMany(contentResource),
+        findFirst: ({ where }: Query) => {
+          const post = rows(contentResource).find(where);
+          return (
+            post && {
+              ...post,
+              contributions: [],
+              resources: edges({ where: (edge) => edge.resourceOfId === post.id }),
+              tags: rows(contentResourceTag)
+                .filter((edge) => edge.contentResourceId === post.id)
+                .map((edge) => ({ ...edge, tag: rows(tag).find((row) => row.id === edge.tagId) })),
+            }
+          );
+        },
+      },
+      contentResourceResource: { findMany: edges, findFirst: (query: Query) => edges(query)[0] },
+      contentResourceVersion: { findFirst: ({ where }: Query) => versions().findLast(where) },
+      tag: { findMany: findMany(tag) },
+    },
+    select: () => ({
+      from: (table: Table) => ({
+        where: (where: Predicate) => ({
+          for: () => rows(table).filter(where),
+        }),
+      }),
+    }),
+    insert: (table: Table) => ({
+      values: (values: Row | Row[]) => {
+        for (const row of Array.isArray(values) ? values : [values])
+          rows(table).push({ ...defaults, ...row });
+      },
+    }),
+    update: (table: Table) => ({
+      set: (values: Row) => ({
+        where: (where: Predicate) => {
+          if (table === failUpdate) throw new Error("write failed");
+          for (const row of rows(table).filter(where)) Object.assign(row, values);
+        },
+      }),
+    }),
+    delete: (table: Table) => ({
+      where: (where: Predicate) => {
+        store.set(
+          table,
+          rows(table).filter((row) => !where(row)),
+        );
+      },
+    }),
+    transaction: mocks.transaction,
+  };
+}
+function seed(id: string, postType: string, extra: Row = {}, type = "post") {
+  rows(contentResource).push({
+    ...defaults,
+    id,
+    type,
+    createdById: "writer",
+    fields: {
+      title: id,
+      slug: id + "~abc",
+      postType,
+      state: "published",
+      visibility: "public",
+      access: "pro",
+      ...extra,
+    },
+  });
+}
+function link(parent: string, child: string, position = 0) {
+  links().push({ ...defaults, resourceOfId: parent, resourceId: child, position });
+}
+function signIn(id = "writer") {
+  const user = { id, roles: [{ id: "role", name: "contributor", active: true, description: null }] };
+  const ability = getAbility({ user });
+  mocks.session.mockResolvedValue({ session: { user }, ability });
+  mocks.device.mockResolvedValue({ user, ability });
+}
+const api = (action: string, data: Row = {}) =>
+  PUT(
+    new NextRequest("https://builder.test/api/posts?action=" + action, {
+      method: "PUT",
+      body: JSON.stringify({ id: "lesson", fields: { title: "lesson", ...data } }),
+    }),
+  );
+const edit = (id = "lesson", extra: Row = {}) =>
+  PostUpdateSchema.parse({
+    id,
+    fields: { title: id, postType: fields(id).postType, ...extra },
+  });
+const add = () => addResourceToResource({ parentResourceId: "course", resource: { id: "lesson" } });
+const remove = () => removePostFromCoursePost({ resourceOfId: "course", postId: "lesson" });
+const move = {
+  currentParentResourceId: "course",
+  parentResourceId: "next",
+  resourceId: "lesson",
+  position: 2,
+};
+const bulk = (tags: Row[]) =>
+  replaceTags(
+    new NextRequest("https://builder.test/api/tags/lesson", {
+      method: "POST",
+      body: JSON.stringify(tags),
+    }),
+    { params: Promise.resolve({ postId: "lesson" }) },
+  );
+const requiresAccess = (courseLinked: boolean) =>
+  lessonRequiresAccess({
+    courseLinked,
+    freeForever: lessonFreeForeverFromFields(fields("lesson")),
+    isProContent: lessonExplicitlyProFromFields(fields("lesson")),
+  });
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.stubGlobal("fetch", mocks.blocked);
+  vi.stubEnv("BUILDER_CB_POSTS", "true");
+  vi.stubEnv("BUILDER_CB_INDEX", "true");
+  vi.stubEnv("BUILDER_TYPESENSE_STAGED_COLLECTION", "staged_test");
+  for (const key of ["BUILDER_INDEX_PAUSED", "BUILDER_PUBLISHING_PAUSED", "BUILDER_STRUCTURE_PAUSED"])
+    vi.stubEnv(key, undefined);
+  signIn();
+  for (const table of tables) store.set(table, []);
+  documents.clear();
+  failUpdate = undefined;
+  mocks.transaction.mockImplementation(
+    async (run: (tx: ReturnType<typeof database>) => Promise<unknown>) => {
+      const snapshot = tables.map((key) => [key, structuredClone(rows(key))] as const);
+      try {
+        return await run(database());
+      } catch (error) {
+        for (const [key, data] of snapshot) store.set(key, data);
+        throw error;
+      }
+    },
+  );
+  mocks.updateFields.mockImplementation(({ id, fields: patch }: { id: string; fields: Row }) =>
+    Object.assign(fields(id), patch),
+  );
+  mocks.upsert.mockImplementation((doc: Row) => documents.set(String(doc.id), doc));
+  mocks.remove.mockImplementation((id: string) => documents.delete(id));
+  seed("lesson", "lesson", { eggheadLessonId: 10, state: "draft" });
+  seed("course", "course", { eggheadPlaylistId: 20 });
+  seed("next", "course");
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+  expect(mocks.blocked).not.toHaveBeenCalled();
+});
+
+describe("CourseBuilder publication with Rails and PG blocked", () => {
+  it("initializes once, versions changes, and reuses the pointer on unchanged and reverted saves", async () => {
+    seed("video", "lesson", {}, "videoResource");
+    link("lesson", "video");
+    const first = await updatePost(edit());
+    expect(versions()).toHaveLength(1);
+    expect(first?.currentVersionId).toBe(versions()[0]?.id);
+    const changed = await updatePost(edit("lesson", { body: "new body" }));
+    expect(changed.currentVersionId).toBe("version~" + generateContentHash(changed));
+    expect(versions()[1]).toMatchObject({
+      parentVersionId: first.currentVersionId,
+      createdById: "writer",
+    });
+    await updatePost(edit("lesson", { body: "new body" }));
+    expect(versions()).toHaveLength(2);
+    const reverted = await updatePost(edit("lesson", { body: "" }));
+    expect(reverted.currentVersionId).toBe(first.currentVersionId);
+    expect(resource("lesson")?.currentVersionId).toBe(first.currentVersionId);
+    expect(versions()).toHaveLength(2);
+    expect((await getPost("lesson"))?.resources?.[0]?.resourceId).toBe("video");
+  });
+
+  it("publishes by action, preserves the time on device save, hides, unpublishes and archives by CB ID", async () => {
+    link("course", "lesson");
+    await updatePost(edit(), "publish");
+    const publishedAt = fields("lesson").publishedAt;
+    expect(publishedAt).toEqual(expect.any(String));
+    expect(documents.get("lesson")).toMatchObject({
+      path: "/course~abc/lesson~abc",
+      isProContent: true,
+    });
+    mocks.invalidate.mockClear();
+    expect(
+      (
+        await api("save", {
+          title: "New Title",
+          slug: "forged",
+          eggheadLessonId: 88,
+          primaryTagId: "foreign",
+          publishedAt: 1,
+          state: "deleted",
+        })
+      ).status,
+    ).toBe(200);
+    expect(fields("lesson")).toMatchObject({
+      slug: "new-title~abc",
+      state: "published",
+      publishedAt,
+      eggheadLessonId: 10,
+    });
+    expect(fields("lesson").primaryTagId).toBeUndefined();
+    expect(mocks.invalidate).toHaveBeenCalledWith("/lesson~abc");
+    expect(mocks.invalidate).toHaveBeenCalledWith("/new-title~abc");
+    expect((await api("save", { visibility: "private" })).status).toBe(200);
+    expect(documents.has("lesson")).toBe(false);
+    await updatePost(edit(), "unpublish");
+    expect(fields("lesson")).toMatchObject({ state: "draft", publishedAt: null });
+    expect((await api("publish", { visibility: "public" })).status).toBe(200);
+    expect(documents.has("lesson")).toBe(true);
+    expect((await api("archive")).status).toBe(200);
+    expect(fields("lesson")).toMatchObject({ state: "archived", publishedAt: null });
+    expect(documents.has("lesson")).toBe(false);
+    expect(links()).toHaveLength(1);
+    expect(mocks.invalidate).toHaveBeenCalledWith("/posts", "layout");
+  });
+
+  it("keeps private imported posts hidden when only the title changes", async () => {
+    Object.assign(fields("lesson"), { state: "published", visibilityState: "private" });
+    expect((await api("save", { title: "Private lesson" })).status).toBe(200);
+    expect(fields("lesson").visibilityState).toBe("private");
+    expect(documents.has("lesson")).toBe(false);
+  });
+
+  it("checks the stored owner and action before edits or permanent deletion", async () => {
+    link("course", "lesson");
+    await updatePost(edit(), "publish");
+    signIn("other");
+    expect((await api("create")).status).toBe(400);
+    expect((await api("publish")).status).toBe(401);
+    await expect(deletePost("lesson")).rejects.toThrow("Unauthorized");
+    const request = () =>
+      new NextRequest("https://builder.test/api/posts?id=lesson", { method: "DELETE" });
+    expect((await DELETE(request())).status).toBe(401);
+    expect(documents.has("lesson")).toBe(true);
+    signIn();
+    expect((await DELETE(request())).status).toBe(200);
+    expect(resource("lesson")).toBeUndefined();
+    expect(documents.has("lesson")).toBe(false);
+    expect(links()).toHaveLength(0);
+  });
+
+  it.each(["lesson", "article", "podcast"])(
+    "never gates a standalone %s on draft defaults",
+    async (type) => {
+      Object.assign(fields("lesson"), { postType: type, freeAccess: false });
+      await updatePost(edit(), "publish");
+      expect(fields("lesson")).toMatchObject({ access: "free", isProContent: false });
+      expect(requiresAccess(false)).toBe(false);
+      expect(documents.get("lesson")?.isProContent).toBe(false);
+    },
+  );
+
+  it("keeps the learner's imported course, nested paid lesson and free preview rules", async () => {
+    seed("section", "lesson", {}, "section");
+    link("course", "section");
+    link("section", "lesson");
+    Object.assign(fields("course"), { accessState: "pro", access: "free" });
+    Object.assign(fields("lesson"), { is_pro_content: true, access: "free", freeForever: true });
+    await updatePost(edit("course", { access: "free" }));
+    expect(courseAccessFromFields(fields("course"))).toBe("pro");
+    expect((await api("publish")).status).toBe(200);
+    expect(requiresAccess(true)).toBe(true);
+    expect(documents.get("lesson")).toMatchObject({
+      isProContent: true,
+      path: "/course~abc/lesson~abc",
+    });
+    expect((await api("save", { access: "free" })).status).toBe(200);
+    expect(requiresAccess(true)).toBe(false);
+    expect(documents.get("lesson")?.freeForever).toBe(true);
+    await deletePost("course");
+    expect(documents.get("lesson")?.path).toBe("/lesson~abc");
+    expect(resource("lesson")).toBeDefined();
+  });
+
+  it("replaces tags atomically, rolls back a failed pointer update and clears the final tag", async () => {
+    const topic = {
+      ...defaults,
+      id: "topic",
+      type: "topic",
+      fields: {
+        id: 1,
+        name: "Test",
+        label: null,
+        description: null,
+        slug: "test",
+      },
+    };
+    rows(tag).push(topic);
+    await updatePost(edit(), "publish");
+    expect((await bulk([topic, topic])).status).toBe(200);
+    expect(rows(contentResourceTag)).toHaveLength(1);
+    expect(fields("lesson").primaryTagId).toBe("topic");
+    failUpdate = contentResource;
+    expect((await bulk([])).status).toBe(500);
+    expect(rows(contentResourceTag)).toHaveLength(1);
+    expect(fields("lesson").primaryTagId).toBe("topic");
+    failUpdate = undefined;
+    expect((await bulk([])).status).toBe(200);
+    expect(rows(contentResourceTag)).toHaveLength(0);
+    expect(fields("lesson").primaryTagId).toBeNull();
+    expect(documents.get("lesson")).toMatchObject({ _tags: [], primaryTagId: null });
+  });
+
+  it("replays a failed refresh without duplicating an edge, then removes the last parent", async () => {
+    await updatePost(edit(), "publish");
+    mocks.upsert.mockRejectedValueOnce(new Error("index offline"));
+    await expect(add()).rejects.toThrow("index offline");
+    await add();
+    expect(links()).toHaveLength(1);
+    expect(documents.get("lesson")?.path).toBe("/course~abc/lesson~abc");
+    await remove();
+    expect(links()).toHaveLength(0);
+    expect(documents.get("lesson")?.path).toBe("/lesson~abc");
+  });
+
+  it("returns committed nested ordering and refreshes both sides of the move", async () => {
+    seed("section", "lesson", {}, "section");
+    seed("sibling", "lesson");
+    link("course", "lesson");
+    link("course", "sibling", 1);
+    link("next", "section");
+    await updatePost(edit(), "publish");
+    const batch = [
+      {
+        ...move,
+        currentParentResourceId: "next",
+        resourceId: "section",
+        position: 0,
+        children: [{ ...move, parentResourceId: "section" }],
+      },
+    ];
+    expect(await updateResourcePositions(batch)).toBe(true);
+    expect(links()).toContainEqual(
+      expect.objectContaining({ resourceOfId: "section", resourceId: "lesson", position: 2 }),
+    );
+    expect(documents.get("lesson")?.path).toBe("/next~abc/lesson~abc");
+    expect(documents.get("sibling")?.path).toBe("/course~abc/sibling~abc");
+    await removeSection("section", "/posts");
+    expect(documents.get("lesson")?.path).toBe("/lesson~abc");
+  });
+
+  it("reports staged save, device and removal failures even after the CB write commits", async () => {
+    mocks.upsert.mockRejectedValueOnce(new Error("index offline"));
+    await expect(updatePost(edit(), "publish")).rejects.toThrow("index offline");
+    expect(fields("lesson").state).toBe("published");
+    mocks.remove.mockRejectedValueOnce(new Error("index offline"));
+    expect((await api("unpublish")).status).toBe(500);
+    mocks.remove.mockRejectedValueOnce(new Error("index offline"));
+    await expect(deletePost("lesson")).rejects.toThrow("index offline");
+    expect(resource("lesson")).toBeUndefined();
+  });
+
+  it("pauses publication and structure independently and still allows device reads", async () => {
+    await getPost("lesson");
+    vi.stubEnv("BUILDER_PUBLISHING_PAUSED", "true");
+    await expect(updatePost(edit(), "publish")).rejects.toThrow("Publishing paused");
+    await expect(deletePost("lesson")).rejects.toThrow("Publishing paused");
+    expect((await api("publish")).status).toBe(500);
+    expect((await bulk([])).status).toBe(500);
+    expect(mocks.updateFields).not.toHaveBeenCalled();
+    await add();
+    vi.stubEnv("BUILDER_PUBLISHING_PAUSED", "false");
+    vi.stubEnv("BUILDER_STRUCTURE_PAUSED", "true");
+    await updatePost(edit(), "publish");
+    await expect(add()).rejects.toThrow("Structure writes paused");
+    await expect(remove()).rejects.toThrow("Structure writes paused");
+    await expect(updateResourcePosition(move)).rejects.toThrow("Structure writes paused");
+    await expect(updateResourcePositions([move])).rejects.toThrow("Structure writes paused");
+    expect(links()).toHaveLength(1);
+    expect((await GET(new NextRequest("https://builder.test/api/posts?slug=lesson"))).status).toBe(200);
+  });
+
+  it("refuses a missing or paused staged index before writing", async () => {
+    vi.stubEnv("BUILDER_CB_INDEX", undefined);
+    await expect(updatePost(edit())).rejects.toThrow("indexing required");
+    vi.stubEnv("BUILDER_CB_INDEX", "true");
+    vi.stubEnv("BUILDER_INDEX_PAUSED", "true");
+    await expect(add()).rejects.toThrow("indexing paused");
+    expect(mocks.updateFields).not.toHaveBeenCalled();
+    expect(links()).toHaveLength(0);
+  });
+});

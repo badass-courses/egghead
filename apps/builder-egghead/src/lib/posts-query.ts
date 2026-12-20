@@ -4,9 +4,7 @@ import 'server-only'
 
 // Import the playlist operations from the new module
 import {
-	addEggheadLessonToPlaylist,
 	addResourceToResource,
-	removeEggheadLessonFromPlaylist,
 	removePostFromCoursePost,
 	removeSection,
 	updateResourcePosition,
@@ -41,9 +39,7 @@ export {
 	updatePostInstructor,
 
 	// Playlist operations
-	addEggheadLessonToPlaylist,
 	removePostFromCoursePost,
-	removeEggheadLessonFromPlaylist,
 	addResourceToResource,
 	updateResourcePosition,
 	updateResourcePositions,

@@ -28,6 +28,16 @@ export const PositionInputItemSchema: z.ZodType<positionInputItem> = z.lazy(
 
 export const PositionInputSchema = z.array(PositionInputItemSchema)
 
+/** Commit the same descendants that requireManagedStructureMoves authorized. */
+export function flattenPositions(
+	items: positionInputItem[],
+): positionInputItem[] {
+	return items.flatMap((item) => [
+		item,
+		...flattenPositions(item.children ?? []),
+	])
+}
+
 /**
  * Builds the parameterized legacy tracklist reorder statement. Values only
  * ever travel as bind parameters, never as SQL text.
