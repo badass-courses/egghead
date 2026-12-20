@@ -47,7 +47,7 @@ checkout.session.completed
 
 ## Tenant and ownership
 
-`catalogue.ts` contains the reviewed egghead product/price allowlist from the read-only Stripe export dated 2026-11-21. Every subscription item must match a product or price. Unknown or mixed-tenant subscriptions produce a counted skip, never a would-do. Metadata alone cannot establish a match. Conflicting customer `site` or product `site` metadata vetoes an otherwise allowlisted match; `tenantMetadataConflicts > 0` is an alert. Non-subscription charges and checkouts are counted skips. Refund/dispute events follow charge → invoice → subscription, including newer invoice parent references.
+`packages/core/src/egghead-catalogue.ts` (`@egghead/core/egghead-catalogue`, shared with the builder) contains the reviewed egghead product/price allowlist from the read-only Stripe export dated 2026-11-21. Every subscription item must match a product or price. Unknown or mixed-tenant subscriptions produce a counted skip, never a would-do. Metadata alone cannot establish a match. Conflicting customer `site` or product `site` metadata vetoes an otherwise allowlisted match; `tenantMetadataConflicts > 0` is an alert. Non-subscription charges and checkouts are counted skips. Refund/dispute events follow charge → invoice → subscription, including newer invoice parent references.
 
 Ownership uses the existing event-created-time customer timeline rule. It does not flip or update markers. A deleted customer's signed deletion payload retains the marker for that event. Other events whose customer read returns a tombstone are skipped with `unresolvedDeletedCustomers > 0`, because this isolated path cannot read the app's deletion archive. Do not interpret those skips as agreement.
 
@@ -89,7 +89,7 @@ To regenerate candidate catalogue data:
 pnpm exec tsx apps/web/src/subscriptions/shadow/regenerate-catalogue.ts > /tmp/egghead-shadow-catalogue.ts
 ```
 
-The generator reads all subscription pages and products, selects active/past_due/trialing subscriptions with product metadata `site=egghead.io`, and prints only sorted product/price IDs. Review additions **and removals** before replacing `catalogue.ts`; do not remove historical products needed for refund/deletion replay just because no current subscription uses them. No customer data belongs in the checked-in output.
+The generator reads all subscription pages and products, selects active/past_due/trialing subscriptions with product metadata `site=egghead.io`, and prints only sorted product/price IDs. Review additions **and removals** before replacing `packages/core/src/egghead-catalogue.ts`; do not remove historical products needed for refund/deletion replay just because no current subscription uses them. No customer data belongs in the checked-in output.
 
 ## Real MySQL concurrency proof
 

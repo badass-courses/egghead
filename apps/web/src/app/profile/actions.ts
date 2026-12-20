@@ -41,6 +41,17 @@ export async function manageMembership() {
   redirect(billingPortalUrl);
 }
 
+/** Stripe's cancel deep link: the regular portal offers no cancel on a past_due plan. */
+export async function cancelMembership() {
+  const currentUser = await getCurrentUser();
+  if (!currentUser?.id) redirect("/login?callbackUrl=%2Fprofile");
+
+  const billingPortalUrl = await getMembershipBillingPortalUrl(currentUser.id, "cancel");
+  if (!billingPortalUrl) redirect("/profile?billing=unavailable");
+
+  redirect(billingPortalUrl);
+}
+
 export async function updateProfileName(formData: FormData) {
   if (isReadOnlyBeta()) redirect("/profile");
   const currentUser = await getCurrentUser();

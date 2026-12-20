@@ -6,7 +6,7 @@ import {
   readOwnerMarker,
   ownerMarkerMetadata,
   type OwnerMarker,
-} from "../apps/web/src/subscriptions/ownership/marker";
+} from "@egghead/core/owner-timeline";
 import { judgeRenewal, type RenewalInput } from "./team-handover-renewal";
 
 const DAY = 24 * 60 * 60;

@@ -3,7 +3,7 @@ import { z } from "zod";
 import { getMembershipStripeProvider } from "../coursebuilder/stripe-provider";
 import { reportSubscriptionAlert } from "./alerts";
 import { readDeletedCustomerRecord, type DeletedCustomerRecord } from "./deleted-customers";
-import { ownerAt, readOwnerMarker } from "./ownership/marker";
+import { ownerAt, readOwnerMarker } from "@egghead/core/owner-timeline";
 import { checkoutCustomerDecision, routeStripeEvent, type EventSubject } from "./ownership/routing";
 
 // The lifecycle's one ownership question, answered by #47's marker

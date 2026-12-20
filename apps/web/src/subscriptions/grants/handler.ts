@@ -3,7 +3,7 @@ import { z } from "zod";
 import { shadowEventSchema, type ShadowEvent, type ShadowSubscription } from "../shadow/projection";
 import { verifyShadowSignature } from "../shadow/handler";
 import type { ShadowStripeReader } from "../shadow/stripe-reader";
-import type { TenantCatalogue } from "../shadow/tenant";
+import type { TenantCatalogue } from "@egghead/core/egghead-tenant";
 import {
   decideGrantBoundary,
   grantWriterEnabled,

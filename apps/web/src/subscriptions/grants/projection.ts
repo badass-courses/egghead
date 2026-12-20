@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { projectShadowEvent, type ShadowEvent } from "../shadow/projection";
 import type { ShadowStripeReader } from "../shadow/stripe-reader";
-import type { TenantCatalogue } from "../shadow/tenant";
+import type { TenantCatalogue } from "@egghead/core/egghead-tenant";
 import type { PauseWaiverPolicy } from "./pause-waivers";
 import { getGrantPeriodStart } from "./provider-period";
 

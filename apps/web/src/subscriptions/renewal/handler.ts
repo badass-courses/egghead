@@ -3,7 +3,7 @@ import { FixedMessageError } from "../alerts";
 import type { RenewalJournal, TerminalState } from "./journal";
 import { renewalCandidate, type RenewalCandidate } from "./policy";
 import type { RenewalRecipient } from "./recipient";
-import type { TenantCatalogue } from "../shadow/tenant";
+import type { TenantCatalogue } from "@egghead/core/egghead-tenant";
 
 const customer = z.object({
   id: z.string(),

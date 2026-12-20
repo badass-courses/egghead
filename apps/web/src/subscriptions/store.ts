@@ -37,7 +37,7 @@ import {
   type SubscriptionSnapshot,
   type SubscriptionState,
 } from "./lifecycle";
-import type { Owner } from "./ownership/marker";
+import type { Owner } from "@egghead/core/owner-timeline";
 import { courseBuilderOwnsSubscription, type CommandOwnership } from "./ownership-seam";
 import {
   handoverState,

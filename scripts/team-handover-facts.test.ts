@@ -3,7 +3,7 @@
 // (s5-runner-scoping.svx §1, §2 step 4).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ownerMarkerMetadata } from "../apps/web/src/subscriptions/ownership/marker";
+import { ownerMarkerMetadata } from "@egghead/core/owner-timeline";
 import { gatherCustomer, type FactsPorts } from "./team-handover-facts";
 import type { WriteEffect } from "./team-handover-loop";
 import {

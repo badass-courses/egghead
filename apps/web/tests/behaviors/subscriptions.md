@@ -34,6 +34,20 @@ changes ownership at checkout.
   locked state untouched. Final cancellation cannot reactivate the same subscription.
 - Billing ownership is read separately from access eligibility, so an unpaid or canceled owner
   can still open billing. Team beneficiaries do not receive another person's billing portal.
+- A `past_due` member can always cancel. Stripe's portal hides cancel on a `past_due`
+  subscription while it can still take the outstanding invoice, and no portal configuration
+  changes that. The profile shows a Cancel Membership button for a `past_due` plan with no
+  cancel scheduled. It opens Stripe's `subscription_cancel` deep link on the cancel-only portal
+  profile, which cancels immediately so Stripe stops collecting the failed renewal, and the
+  session's profile and flow are read back before redirect. An active or trialing plan gets no
+  cancel flow, a cancel profile that would cancel at period end or offer anything else is
+  refused, and a missing cancel profile refuses only the cancel flow. Every portal session names
+  a pinned profile; none uses the account default.
+- The owner of an adopted Rails team opens billing through the builder's `adopted-portal`
+  action. Web requires an `adopted` handover record and the renewal resolver naming this user
+  as the one owner, and refuses a banned user. The builder requires CourseBuilder to own the
+  Stripe customer now and finally, no CB membership tag, an egghead plan on that customer in
+  `active`, `past_due` or `trialing`, and no tag naming anyone else. It writes no metadata.
 
 ## Capacity reductions
 
@@ -135,7 +149,7 @@ and statement-budget tests failed, respectively, and passed after restoring the 
 ## Ownership seam
 
 `subscriptions/ownership-seam.ts` wires the lifecycle to the ownership machine from #47
-(`subscriptions/ownership/marker.ts`, `routing.ts`; ADR
+(`@egghead/core/owner-timeline`, `subscriptions/ownership/routing.ts`; ADR
 `docs/adr/0001-subscription-ownership-handover.md`). The marker lives on the Stripe customer
 (`egghead_owner_timeline`), so the decision is a Stripe read and happens before any row lock.
 

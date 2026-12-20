@@ -409,9 +409,14 @@ describe("Payments from the production membership writer", () => {
 
   it("signs the expected apex for checkout and portal without supplying a URL", async () => {
     vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead.io");
-    send.mockImplementationOnce(reply(hosted)).mockImplementationOnce(reply({ url: portalUrl }));
+    const adopted = { ...portal, action: "adopted-portal", flow: "cancel" } as const;
+    send
+      .mockImplementationOnce(reply(hosted))
+      .mockImplementationOnce(reply({ url: portalUrl }))
+      .mockImplementationOnce(reply({ url: portalUrl }));
     await builderCheckout(checkout);
     await builderPortal(portal);
+    await builderPortal(adopted);
     const verified = await Promise.all(
       send.mock.calls.map(([url, init]) =>
         verifyMembershipRequest(new Request(url, init), MEMBER_PATH, key),
@@ -420,6 +425,7 @@ describe("Payments from the production membership writer", () => {
     expect(verified.map((row) => row?.input)).toEqual([
       { ...checkout, apex: true },
       { ...portal, apex: true },
+      { ...adopted, apex: true },
     ]);
   });
 
@@ -498,6 +504,21 @@ describe("Payments from the production membership writer", () => {
     await expect(builderCheckout(checkout)).rejects.toThrow("Membership payments are unavailable");
     expect(JSON.stringify(log.mock.calls)).not.toContain("synthetic-identity-error");
     expect(send).not.toHaveBeenCalled();
+  });
+  // Web may deploy before the builder: an older builder answers a cancel flow it
+  // doesn't know with 400. That must surface as unavailable, never as a portal.
+  it("treats a builder 400 for the cancel flow as unavailable", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    send.mockResolvedValueOnce(new Response(null, { status: 400 }));
+    await expect(builderPortal({ ...portal, flow: "cancel" })).rejects.toThrow(
+      "Membership payments are unavailable",
+    );
+    send.mockResolvedValueOnce(new Response(null, { status: 400 }));
+    await expect(
+      builderPortal({ ...portal, action: "adopted-portal", flow: "cancel" }),
+    ).rejects.toThrow("Membership payments are unavailable");
+    expect(send).toHaveBeenCalledTimes(2);
+    warn.mockRestore();
   });
   it("refuses a plaintext or swapped reply without another request", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});

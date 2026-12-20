@@ -1,5 +1,5 @@
 import { createHmac } from "node:crypto";
-import { EGGHEAD_STRIPE_CATALOGUE } from "../shadow/catalogue";
+import { EGGHEAD_STRIPE_CATALOGUE } from "@egghead/core/egghead-catalogue";
 import { POST } from "../../app/api/stripe/subscription-grants/route";
 import * as mysqlStore from "../grants/mysql-store";
 import * as stripeReaders from "../shadow/stripe-reader";

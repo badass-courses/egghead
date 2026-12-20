@@ -3,10 +3,13 @@ import { and, eq } from "drizzle-orm";
 
 import { getMembershipStripeProvider, getSiteUrl } from "../coursebuilder/stripe-provider";
 import { getEggheadDatabase } from "../db/adapter";
+import { getEggheadMysqlPool } from "../db/local-docker";
+import { adoptedOwnerPortal } from "./adopted-portal";
 import { merchantCustomer, merchantSubscription } from "../db/schema";
 import { isReadOnlyBeta } from "../runtime";
 import { getBillingSubscriptionForUser } from "./status";
-import { membershipPortal } from "./pilot";
+import { membershipPortal, type PortalFlow } from "./pilot";
+import { handoverState } from "./team-contracts";
 import { productionWriterRequested } from "./production";
 import { verifiedVolumePrice } from "./volume-price";
 import { proSeatCents } from "./public-offer";
@@ -17,6 +20,8 @@ export type MembershipBillingSummary = {
   cost: string | null;
   renewsAt: Date;
   cancelAtPeriodEnd: boolean;
+  /** Stripe's portal shows no cancel button for a past_due plan; offer the cancel flow. */
+  pastDue: boolean;
   invoicePdfUrl: string | null;
 };
 
@@ -127,7 +132,7 @@ async function getStripeMembershipForUser(userId: string) {
     (typeof customer === "string" ? customer : customer.id) !== ownedMerchantCustomer.identifier
   )
     return null;
-  return { paymentsAdapter, stripeSubscription };
+  return { paymentsAdapter, stripeSubscription, fields: currentSubscription.fields };
 }
 
 async function getLatestInvoicePdfUrl(
@@ -190,6 +195,7 @@ export async function getMembershipBillingSummary(
       ),
       renewsAt: new Date(periodEnd * 1000),
       cancelAtPeriodEnd: membership.stripeSubscription.cancel_at_period_end,
+      pastDue: membership.stripeSubscription.status === "past_due",
       invoicePdfUrl,
     };
   } catch {
@@ -197,7 +203,7 @@ export async function getMembershipBillingSummary(
   }
 }
 
-export async function getMembershipBillingPortalUrl(userId: string) {
+export async function getMembershipBillingPortalUrl(userId: string, flow?: PortalFlow) {
   if (isReadOnlyBeta()) return null;
   try {
     const membership = await getStripeMembershipForUser(userId);
@@ -205,14 +211,41 @@ export async function getMembershipBillingPortalUrl(userId: string) {
 
     const customer = membership.stripeSubscription.customer;
     const customerId = typeof customer === "string" ? customer : customer.id;
+    const subscriptionId = membership.stripeSubscription.id;
+    // The cancel flow cancels immediately, so it is only for a plan Stripe's
+    // own portal won't cancel: past_due, with no cancel already scheduled.
+    if (
+      flow === "cancel" &&
+      (membership.stripeSubscription.status !== "past_due" ||
+        membership.stripeSubscription.cancel_at_period_end)
+    )
+      return null;
 
-    if (productionWriterRequested())
-      return await membershipPortal(
-        membership.paymentsAdapter.stripe,
-        customerId,
-        membership.stripeSubscription.id,
-        userId,
-      );
+    if (productionWriterRequested()) {
+      // An adopted Rails team has no CourseBuilder membership tag on its customer.
+      if (handoverState(membership.fields) === "adopted")
+        return await adoptedOwnerPortal(
+          { userId, customerId, subscriptionId, fields: membership.fields, flow },
+          getEggheadMysqlPool(),
+        );
+      return flow
+        ? await membershipPortal(
+            membership.paymentsAdapter.stripe,
+            customerId,
+            subscriptionId,
+            userId,
+            flow,
+          )
+        : await membershipPortal(
+            membership.paymentsAdapter.stripe,
+            customerId,
+            subscriptionId,
+            userId,
+          );
+    }
+    // Only the production writer opens the cancel flow: it alone runs the
+    // adopted and teammate checks and pins the cancel profile.
+    if (flow === "cancel") return null;
     return await membership.paymentsAdapter.getBillingPortalUrl(
       customerId,
       `${getSiteUrl()}/profile`,

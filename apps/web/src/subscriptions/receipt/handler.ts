@@ -7,7 +7,7 @@ import {
 } from "../alerts";
 import { routedEventSchema } from "../ownership-seam";
 import type { RenewalRecipient } from "../renewal/recipient";
-import { isEggheadSubscription, type TenantCatalogue } from "../shadow/tenant";
+import { isEggheadSubscription, type TenantCatalogue } from "@egghead/core/egghead-tenant";
 import type { ReceiptFacts } from "./email";
 import type { ReceiptPrepared } from "./delivery";
 import type { ReceiptJournal, ReceiptJournalState, ReceiptTerminalState } from "./journal";

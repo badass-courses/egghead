@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { EGGHEAD_STRIPE_CATALOGUE } from "./catalogue";
+import { EGGHEAD_STRIPE_CATALOGUE } from "./egghead-catalogue";
 
 export interface TenantCatalogue {
   readonly products: readonly string[];

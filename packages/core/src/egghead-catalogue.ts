@@ -1,4 +1,4 @@
-import type { TenantCatalogue } from "./tenant";
+import type { TenantCatalogue } from "./egghead-tenant";
 
 // Source: desk's read-only Stripe subscription/product export, 2026-11-21T15:43:04Z.
 // Regenerate with regenerate-catalogue.ts; review the diff before activation.

@@ -19,11 +19,7 @@
 // B1), or a paid cycle invoice with no subscription (B2). Reasons are
 // value-free codes.
 import { z } from "zod";
-import {
-  finalOwner,
-  ownerAt,
-  type OwnerMarker,
-} from "../apps/web/src/subscriptions/ownership/marker";
+import { finalOwner, ownerAt, type OwnerMarker } from "@egghead/core/owner-timeline";
 
 const invoiceId = z.string().regex(/^in_[A-Za-z0-9_]+$/);
 const reference = z.union([z.string(), z.object({ id: z.string() }).passthrough()]);

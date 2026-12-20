@@ -382,8 +382,7 @@ await test("a marker read failure at the deletion seam answers 503, so Stripe re
     payload: body,
     secret: "synthetic-webhook-secret",
   });
-  const { EGGHEAD_STRIPE_CATALOGUE } =
-    await import("../apps/web/src/subscriptions/shadow/catalogue");
+  const { EGGHEAD_STRIPE_CATALOGUE } = await import("@egghead/core/egghead-catalogue");
   const subscriptionStub = stubResource("subscriptions", "retrieve", (id) => ({
     id,
     customer: "cus_synthetic",

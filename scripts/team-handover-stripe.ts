@@ -24,7 +24,7 @@ import {
   OWNER_METADATA_KEY,
   OWNER_TIMELINE_METADATA_KEY,
   readOwnerMarker,
-} from "../apps/web/src/subscriptions/ownership/marker";
+} from "@egghead/core/owner-timeline";
 import {
   STRIPE_REQUEST_TIMEOUT_SECONDS,
   type LiveMarker,

@@ -12,7 +12,7 @@ import {
   type Owner,
   type OwnerMarker,
   type OwnerTimeline,
-} from "./marker";
+} from "@egghead/core/owner-timeline";
 
 /**
  * Account-level objects belong to no customer and are not owner-routed: each app keeps

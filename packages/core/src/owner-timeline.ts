@@ -9,7 +9,8 @@
 // minutes before it takes effect, so both apps read it before any event it governs.
 //
 // Parse rules (Rails must mirror them exactly; the shared cases in
-// `timeline-vectors.json` are loaded by both test suites):
+// `apps/web/src/subscriptions/ownership/timeline-vectors.json` are loaded by both test
+// suites):
 // - 1 to MAX_TIMELINE_ENTRIES entries, each `(rails|cb)@<1-12 digits>`;
 // - the first `since` is 0, `since` strictly increases, and owners alternate;
 // - anything else, including a missing timeline, routes every event to Rails.

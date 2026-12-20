@@ -29,7 +29,7 @@ import {
   RAILS_FROM_START,
   type OwnerMarker,
   type OwnerTimeline,
-} from "./marker";
+} from "@egghead/core/owner-timeline";
 
 const CUS = "cus_synthetic_1";
 const NOW = 1_800_000_000;

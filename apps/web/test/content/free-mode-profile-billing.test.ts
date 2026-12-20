@@ -18,6 +18,7 @@ vi.mock("../../src/subscriptions/team", () => ({
   getOwnedTeamSubscription: async () => null,
 }));
 vi.mock("../../src/app/profile/actions", () => ({
+  cancelMembership: vi.fn(),
   manageMembership: vi.fn(),
   signOutOfEgghead: vi.fn(),
   updateProfileName: vi.fn(),

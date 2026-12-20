@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { isEggheadSubscription, type TenantCatalogue } from "../shadow/tenant";
+import { isEggheadSubscription, type TenantCatalogue } from "@egghead/core/egghead-tenant";
 
 const seconds = z.number().int().nonnegative().safe();
 const reference = z.union([z.string().min(1), z.object({ id: z.string().min(1) })]);

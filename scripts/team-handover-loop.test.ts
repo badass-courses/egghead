@@ -17,7 +17,7 @@ import {
   ownerMarkerMetadata,
   readOwnerMarker,
   type OwnerMarker,
-} from "../apps/web/src/subscriptions/ownership/marker";
+} from "@egghead/core/owner-timeline";
 import {
   acquireRunLock,
   fileRunStore,

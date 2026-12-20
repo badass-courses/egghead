@@ -11,7 +11,7 @@ import { replayGrantCopy } from "./replay";
 import { ReplayLineageFacts } from "./replay-lineage";
 import { replayGetFetch } from "./replay-fetch";
 import { requireApprovedPauseWaivers, type PauseWaiverPolicy } from "./pause-waivers";
-import type { TenantCatalogue } from "../shadow/tenant";
+import type { TenantCatalogue } from "@egghead/core/egghead-tenant";
 import type { GrantConnection } from "./mysql-store";
 
 const FROM = Date.parse("2026-11-30T18:16:00Z");

@@ -7,7 +7,7 @@ import {
   OWNER_GENERATION_METADATA_KEY,
   OWNER_METADATA_KEY,
   OWNER_TIMELINE_METADATA_KEY,
-} from "./ownership/marker";
+} from "@egghead/core/owner-timeline";
 
 // ADR-0001 §14 L2: a deleted Stripe customer has no live metadata, so its events
 // route by the timeline its `customer.deleted` payload carried. CourseBuilder keeps

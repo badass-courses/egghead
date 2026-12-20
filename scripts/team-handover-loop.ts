@@ -58,7 +58,7 @@ import {
   ownerMarkerMetadata,
   sameTimeline,
   type OwnerMarker,
-} from "../apps/web/src/subscriptions/ownership/marker";
+} from "@egghead/core/owner-timeline";
 
 /** L1 runs, and the write goes, this long before the write deadline. */
 export const SEND_MARGIN_SECONDS = 2 * 60;

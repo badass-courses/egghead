@@ -111,6 +111,14 @@ const payment = z.discriminatedUnion('action', [
 		apex: z.literal(true).optional(),
 		...buyer,
 		subscriptionId: z.string().regex(/^sub_[a-zA-Z0-9]+$/),
+		flow: z.literal('cancel').optional(),
+	}),
+	z.strictObject({
+		action: z.literal('adopted-portal'),
+		apex: z.literal(true).optional(),
+		...buyer,
+		subscriptionId: z.string().regex(/^sub_[a-zA-Z0-9]+$/),
+		flow: z.literal('cancel').optional(),
 	}),
 ])
 const setup = z.strictObject({ action: z.literal('create-membership-portal') })
@@ -120,13 +128,13 @@ type Path = typeof MEMBER_PATH | typeof SETUP_PATH
 const noStore = { 'Cache-Control': 'private, no-store' }
 const refuse = (status: number) => new Response(null, { status, headers: noStore })
 
-function configuredKey(path: Path, env: Environment) {
+function configuredKey(path: Path, env: Environment): string | undefined {
 	if (
 		env['VERCEL_ENV'] !== 'production' ||
 		env['VERCEL_PROJECT_ID'] !== 'prj_OtARiXifs2peRMefbLqjN0PxguRg' ||
 		!/^[sr]k_live_\S+$/.test(env['STRIPE_SECRET_TOKEN'] ?? '')
 	)
-		return
+		return undefined
 	const regular = env['SUBSCRIPTION_BUILDER_HMAC_KEY']
 	const operator = env['SUBSCRIPTION_PORTAL_SETUP_KEY']
 	if (path === SETUP_PATH) {
@@ -137,7 +145,7 @@ function configuredKey(path: Path, env: Environment) {
 			operator === regular ||
 			env['SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION']
 		)
-			return
+			return undefined
 		return operator
 	}
 	if (
@@ -145,7 +153,7 @@ function configuredKey(path: Path, env: Environment) {
 		operator ||
 		env['EGGHEAD_MEMBERSHIP_PORTAL_SETUP']
 	)
-		return
+		return undefined
 	return regular
 }
 
@@ -181,10 +189,11 @@ export async function handleMembershipRequest(
 			operation.action === 'team-signup-checkout'
 		if ((teamSale || cleanup) && !matchesTeamTerms(operation)) return refuse(400)
 		if (teamSale && env['EGGHEAD_TEAM_CHECKOUT_ENABLED'] !== '1') return refuse(503)
-		if (!cleanup && operation.action !== 'portal' && env['EGGHEAD_MEMBERSHIP_SALES'] !== '1')
-			return refuse(503)
+		// Pausing new sales keeps every existing member's portal open.
+		const portal = operation.action === 'portal' || operation.action === 'adopted-portal'
+		if (!cleanup && !portal && env['EGGHEAD_MEMBERSHIP_SALES'] !== '1') return refuse(503)
 		if (
-			(teamSale || operation.action === 'checkout' || operation.action === 'signup-checkout' || operation.action === 'portal') &&
+			(teamSale || operation.action === 'checkout' || operation.action === 'signup-checkout' || portal) &&
 			(operation.apex === true) !== (destination.origin === MEMBERSHIP_APEX)
 		) return refuse(503)
 		if (

@@ -2,7 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { shadowEventSchema, projectShadowEvent, type ShadowRecord } from "./projection";
 import { recordShadowOnce, type ShadowStore } from "./store";
 import type { ShadowStripeReader } from "./stripe-reader";
-import type { TenantCatalogue } from "./tenant";
+import type { TenantCatalogue } from "@egghead/core/egghead-tenant";
 
 /** Stripe v1 signed-payload verification with replay tolerance and secret rotation signatures. */
 export function verifyShadowSignature(

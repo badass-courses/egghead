@@ -5,7 +5,7 @@ import { getEggheadRuntime } from "../db/local-docker";
 import { productionWriterRequested, subscriptionWriterOptions } from "../subscriptions/production";
 import { getEnv } from "../env";
 import { assertEggheadSubscriptionTenant } from "../subscriptions/tenant";
-import type { TenantCatalogue } from "../subscriptions/shadow/tenant";
+import type { TenantCatalogue } from "@egghead/core/egghead-tenant";
 import { FixedMessageError, SubscriptionDataError } from "../subscriptions/alerts";
 import {
   cancelDisputedSubscription,

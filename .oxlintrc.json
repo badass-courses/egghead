@@ -17,5 +17,9 @@
   "env": {
     "builtin": true
   },
-  "ignorePatterns": ["apps/builder-egghead/**"]
+  "ignorePatterns": [
+    "apps/builder-egghead/**",
+    "!apps/builder-egghead/src/server/membership/**",
+    "!apps/builder-egghead/test/content/adopted-portal.test.ts"
+  ]
 }

@@ -80,7 +80,7 @@ vi.mock("../src/subscriptions/catalog", () => ({
   getMembershipServices: fixture.services,
   getActiveMembershipProduct: fixture.product,
 }));
-vi.mock("../src/subscriptions/shadow/catalogue", () => ({
+vi.mock("@egghead/core/egghead-catalogue", () => ({
   EGGHEAD_STRIPE_CATALOGUE: { products: ["prod_syntheticPro"], prices: [] },
 }));
 vi.mock("../src/signup/native-signup-runtime", async (original) => ({

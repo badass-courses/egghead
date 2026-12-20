@@ -215,7 +215,7 @@ vi.mock("../../src/subscriptions/pilot", async (original) => ({
   ...(await original<object>()),
   membershipPortalConfiguration: vi.fn(),
 }));
-vi.mock("../../src/subscriptions/shadow/catalogue", () => ({
+vi.mock("@egghead/core/egghead-catalogue", () => ({
   EGGHEAD_STRIPE_CATALOGUE: { products: ["prod_fixture"], prices: [] },
 }));
 vi.mock("../../src/subscriptions/builder-payments", async (original) => ({

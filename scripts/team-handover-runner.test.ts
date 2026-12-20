@@ -10,7 +10,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { strictPaidThroughRule } from "../apps/web/src/subscriptions/ownership/access-rule";
 import { suggestedOwnershipPolicy } from "../apps/web/src/subscriptions/ownership/machine";
-import { readOwnerMarker } from "../apps/web/src/subscriptions/ownership/marker";
+import { readOwnerMarker } from "@egghead/core/owner-timeline";
 import type { Candidate } from "./team-handover-facts";
 import {
   acquireRunLock,

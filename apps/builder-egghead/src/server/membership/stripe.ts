@@ -16,7 +16,8 @@ import type { MembershipRequest } from '@egghead/core/membership-request'
 import { isErasureSentinelUser } from '@egghead/core/erasure-sentinel'
 import type { Client, Environment } from './requests'
 import { teamPayment } from './team-checkout'
-import { checkProfile } from './portal'
+import { adoptedPortal } from './adopted-portal'
+import { checkProfile, openPortalSession, type PortalFlow } from './portal'
 import { runSignupCheckout, runSignupExpire } from './signup'
 
 function refuse(): never {
@@ -49,10 +50,17 @@ function sameOrder(tags: Record<string, string> | null, userId: string) {
 		tags['egghead_checkout_id']
 	)
 }
-async function profile(stripe: Client, env: Environment, destination: MembershipDestination) {
-	const id = env['SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION']
+/** The pinned profile for one flow; never Stripe's account default. */
+async function profile(
+	stripe: Client,
+	env: Environment,
+	destination: MembershipDestination,
+	flow?: PortalFlow
+) {
+	const id =
+		env[flow === 'cancel' ? 'SUBSCRIPTION_STRIPE_CANCEL_PORTAL_CONFIGURATION' : 'SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION']
 	if (!id || !/^bpc_[a-zA-Z0-9]+$/.test(id)) refuse()
-	return checkProfile(await stripe.billingPortal.configurations.retrieve(id), id, destination)
+	return checkProfile(await stripe.billingPortal.configurations.retrieve(id), id, destination, flow)
 }
 export async function verifyPrice(
 	stripe: Client,
@@ -165,6 +173,9 @@ export async function runPayment(
 	}
 	if (input.action === 'signup-checkout') return runSignupCheckout(stripe, input, env, destination)
 	if (input.action === 'signup-expire') return runSignupExpire(stripe, input)
+	// An adopted Rails team's customer carries no CB membership tag: its own checks.
+	if (input.action === 'adopted-portal')
+		return adoptedPortal(stripe, input, requestId, await profile(stripe, env, destination, input.flow), destination)
 	if (input.action === 'customer') {
 		const customer = await stripe.customers.create(
 			{ email: input.email, metadata: membershipCustomerMetadata(input.userId) },
@@ -188,7 +199,7 @@ export async function runPayment(
 		limit: 100,
 	})
 	if (subscriptions.has_more) refuse()
-	const configuration = await profile(stripe, env, destination)
+	const pinned = await profile(stripe, env, destination, input.action === 'portal' ? input.flow : undefined)
 	for (const row of subscriptions.data) {
 		if (
 			!row.livemode ||
@@ -206,19 +217,12 @@ export async function runPayment(
 			refuse()
 	}
 	if (input.action === 'portal') {
-		if (!subscriptions.data.some((row) => row.id === input.subscriptionId)) refuse()
-		const session = await stripe.billingPortal.sessions.create(
-			{ customer: input.customerId, configuration, return_url: destination.profile },
-			{ idempotencyKey: 'egghead-pro-portal-' + requestId }
-		)
-		if (
-			!session.livemode ||
-			session.customer !== input.customerId ||
-			session.configuration !== configuration ||
-			new URL(session.url).origin !== 'https://billing.stripe.com'
-		)
+		const plan = subscriptions.data.find((row) => row.id === input.subscriptionId)
+		if (!plan) refuse()
+		// The cancel flow is only for a plan Stripe's portal won't cancel: past_due.
+		if (input.flow === 'cancel' && (plan.status !== 'past_due' || plan.cancel_at_period_end))
 			refuse()
-		return { url: session.url }
+		return openPortalSession(stripe, input, pinned, destination, 'egghead-pro-portal-' + requestId)
 	}
 	const { price, interval } = priceFor(input.priceId, env)
 	if (price !== input.stripePriceId) refuse()
