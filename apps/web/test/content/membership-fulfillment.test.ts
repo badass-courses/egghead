@@ -290,3 +290,36 @@ it("requires full credit coverage for a checkout marked no payment required", as
   ).rejects.toMatchObject({ code: "checkout-buyer-unverified" });
   expect(calls.transaction).not.toHaveBeenCalled();
 });
+
+it("fulfills an untagged paid bulk Pro checkout with team checkout off", async () => {
+  vi.stubEnv("EGGHEAD_TEAM_CHECKOUT_ENABLED", "0");
+  const legacy = { ...metadata, bulk: "true" };
+  const item = plan.items.data[0];
+  if (!item) throw new Error("missing recurring price");
+  const subscription = {
+    ...plan,
+    metadata: legacy,
+    items: { has_more: false, data: [{ ...item, quantity: 5 }] },
+  };
+  const paid = {
+    ...expanded,
+    metadata: legacy,
+    amount_total: 71000,
+    amount_subtotal: 71000,
+    subscription,
+  };
+  const deliver = (tags: object) =>
+    fulfillMembershipCheckout(
+      signed,
+      { ...snapshot, seats: 5 },
+      { ...paid, metadata: { ...legacy, ...tags } },
+    );
+  await expect(deliver({})).resolves.toBe("committed");
+  await expect(deliver({ egghead_team: "team-volume-v1" })).rejects.toMatchObject({
+    code: "checkout-buyer-unverified",
+  });
+  await expect(deliver({ bulk: "false" })).rejects.toMatchObject({
+    code: "checkout-buyer-unverified",
+  });
+  expect(calls.transaction).toHaveBeenCalledTimes(1);
+});

@@ -80,9 +80,23 @@ export type SubscriptionState = z.infer<typeof subscriptionStateSchema>;
 
 const eventPriority = { checkout: 0, subscription_update: 1, subscription_deleted: 2 };
 
-export function reconcileBilling(state: SubscriptionState, snapshot: SubscriptionSnapshot) {
+export function reconcileBilling(
+  state: SubscriptionState,
+  snapshot: SubscriptionSnapshot,
+  nativeTeamCheckout = false,
+) {
   const previous = state.revision;
   const incoming = snapshot.event;
+  // Re-delivering the original checkout can bring a new Stripe observation.
+  // Identical reads, older observations and terminal states remain idempotent.
+  const refreshedCheckout =
+    nativeTeamCheckout &&
+    incoming.kind === "checkout" &&
+    previous &&
+    incoming.observedAt > previous.observedAt &&
+    (snapshot.seats !== state.seats ||
+      snapshot.status !== state.status ||
+      snapshot.currentPeriodEnd !== state.currentPeriodEnd);
   if (
     (state.status === "canceled" || state.status === "incomplete_expired") &&
     state.status !== snapshot.status
@@ -90,7 +104,7 @@ export function reconcileBilling(state: SubscriptionState, snapshot: Subscriptio
     return { status: "unchanged", state } as const;
   if (
     previous &&
-    (previous.id === incoming.id ||
+    ((previous.id === incoming.id && !refreshedCheckout) ||
       previous.observedAt > incoming.observedAt ||
       (previous.observedAt === incoming.observedAt &&
         (previous.createdAt > incoming.createdAt ||

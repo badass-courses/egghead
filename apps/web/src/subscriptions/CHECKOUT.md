@@ -449,6 +449,23 @@ Opening, open, paid-pending and parked attempts keep their lock. Erasure
 still removes identity rows and clears personal organization fields.
 The retention schedule below describes legacy guest intents.
 
+### Paid team delivery (local rehearsal only)
+
+Team creation stays off. The signed delivery consumer expects both session
+and subscription metadata to carry `egghead_team=team-volume-v1`,
+`bulk=true`, decimal `quantity`, `orderKey`, `stripePriceId` and the existing
+membership, offer and actor stamps. Guests use the intent UUID for the
+checkout ID and client reference. Signed-in buyers use the reservation UUID
+and their user ID respectively. No discount fields are accepted.
+
+The worker verifies the original session line and paid invoice against
+the locked order and recorded session. It stores the quote and a digest of
+the original references in `Subscription.fields.teamCheckout`. After intent
+retention, replay still requires that receipt and the same merchant rows.
+Only fresh billing can grant access or change capacity. Before announcing,
+the worker checks the owner seat and compares the roster with every grant.
+An ambiguous payment stays on hold. Never ask the buyer to pay again.
+
 ### Retention
 
 The `native-signup-retention` Inngest function runs it daily on egghead-web,

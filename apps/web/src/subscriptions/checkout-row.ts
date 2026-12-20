@@ -1,3 +1,4 @@
+import type { VerifiedTeam } from "./team-fulfillment";
 import { createHash } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { getMembershipDatabase } from "./database";
@@ -5,6 +6,10 @@ import { merchantSubscription, subscription } from "../db/schema";
 import { FixedMessageError, SubscriptionDataError } from "./alerts";
 import { initialCheckoutState } from "./checkout-state";
 import type { SubscriptionSnapshot } from "./lifecycle";
+
+export function checkoutSubscriptionId(providerId: string) {
+  return `cb_sub_${createHash("sha256").update(providerId).digest("hex")}`;
+}
 
 /** Publish the buyer seat with the row, and return the actual persisted identity.
  * Lock the merchant row because merchantSubscriptionId is indexed, not unique.
@@ -16,6 +21,7 @@ export async function persistCheckoutSubscription(
     organizationId: string;
     productId: string;
     buyerId: string;
+    teamCheckout?: VerifiedTeam["receipt"];
     snapshot: SubscriptionSnapshot;
   },
   db: Pick<ReturnType<typeof getMembershipDatabase>, "transaction"> = getMembershipDatabase(),
@@ -42,7 +48,7 @@ export async function persistCheckoutSubscription(
     const existing = await find();
     if (existing) return existing;
     const state = initialCheckoutState(input.buyerId, input.snapshot, Date.now());
-    const id = `cb_sub_${createHash("sha256").update(input.snapshot.stripeSubscriptionId).digest("hex")}`;
+    const id = checkoutSubscriptionId(input.snapshot.stripeSubscriptionId);
     await transaction
       .insert(subscription)
       .values({
@@ -52,6 +58,7 @@ export async function persistCheckoutSubscription(
         productId: input.productId,
         status: state.status,
         fields: {
+          ...(input.teamCheckout ? { teamCheckout: input.teamCheckout } : {}),
           ownerId: input.buyerId,
           seats: state.seats,
           membershipKind: state.kind,

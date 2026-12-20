@@ -47,6 +47,11 @@ import {
 
 export type Database = ReturnType<typeof getMembershipDatabase>;
 export type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
+const activationReceipt = z.object({
+  version: z.literal(1),
+  quote: z.object({ quantity: z.int().min(2).max(MAX_TEAM_SEATS) }),
+  paidThrough: z.int().positive(),
+});
 const fieldsSchema = z.record(z.string(), z.unknown());
 const idSchema = z.string().min(1).max(191);
 const commandSchema = z.object({ subscriptionId: idSchema, ownerId: idSchema, userId: idSchema });
@@ -490,7 +495,7 @@ export function createSubscriptionStore(
       // REPEATABLE READ snapshot before the row lock, so later plain reads would
       // miss changes committed while this transaction waited for the lock.
       const matches = await database
-        .select({ id: subscription.id })
+        .select({ id: subscription.id, fields: subscription.fields })
         .from(merchantSubscription)
         .innerJoin(subscription, eq(subscription.merchantSubscriptionId, merchantSubscription.id))
         .where(eq(merchantSubscription.identifier, snapshot.stripeSubscriptionId))
@@ -501,6 +506,10 @@ export function createSubscriptionStore(
           stripeSubscriptionId: snapshot.stripeSubscriptionId,
           reconciledSubscriptionId: matches[0]?.id,
         });
+      if (matches.length > 1 && stripeSubscriptionGrantsAccess(snapshot.status)) {
+        if (matches.some((row) => row.fields?.["teamCheckout"] !== undefined))
+          dataError("subscription-identity-collision", "Multiple native team subscriptions");
+      }
       const local = matches[0];
       let change: CapacityChange = null;
       const reconciled = await retryLockConflicts(() => {
@@ -536,9 +545,33 @@ export function createSubscriptionStore(
               "unsupported-stripe-shape",
               "A team subscription's Stripe item has no quantity",
             );
-          const result = reconcileBilling(stored.state, snapshot);
-          if (result.status === "applied")
+          const nativeTeam = stored.fields["teamCheckout"] !== undefined;
+          if (nativeTeam && snapshot.status === "trialing")
+            dataError("unsupported-stripe-shape", "A paid team cannot activate on a trial");
+          const result = reconcileBilling(stored.state, snapshot, nativeTeam);
+          if (result.status === "applied") {
+            // A non-paying update can arrive before activation. Only the first
+            // paid observation consumes the original invoice constraint.
+            if (
+              nativeTeam &&
+              stored.fields["teamActivated"] !== true &&
+              stripeSubscriptionGrantsAccess(result.state.status)
+            ) {
+              const receipt = activationReceipt.safeParse(stored.fields["teamCheckout"]);
+              if (
+                !receipt.success ||
+                snapshot.seatsReported !== true ||
+                result.state.seats !== receipt.data.quote.quantity ||
+                result.state.currentPeriodEnd !== receipt.data.paidThrough
+              )
+                dataError(
+                  "checkout-offer-mismatch",
+                  "Team activation differs from the paid invoice",
+                );
+              stored.fields["teamActivated"] = true;
+            }
             change = await persist(transaction, stored, result.state, clock());
+          }
           return {
             status: result.status,
             subscriptionId: local.id,

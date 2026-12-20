@@ -8,6 +8,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { after, test } from "node:test";
 import { z } from "zod";
@@ -42,6 +43,12 @@ const pool = localDocker.getEggheadMysqlPool();
 after(async () => {
   await pool.end();
 });
+// Drizzle excludes this manual table. A fresh fulfillment fixture needs it too.
+const suppressionDDL = readFileSync(
+  new URL("sql/erasure-suppression.sql", import.meta.url),
+  "utf8",
+);
+await pool.query(suppressionDDL.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "));
 await pool.query(
   "INSERT IGNORE INTO egghead_MerchantAccount (id, label, identifier, status) VALUES ('it-preview', 'stripe', 'it-preview-stripe', 1)",
 );
@@ -237,7 +244,7 @@ function deps(
 const fulfil = (buyer: Guest, d = deps(), session: unknown = expanded(buyer)) =>
   fulfilment.fulfillNativeSignupCheckout(signed(buyer), snapshot(buyer), session, d);
 
-async function state(buyer: Guest) {
+async function state(buyer: Pick<Guest, "identityHmac">) {
   const [row] = await rows(
     "SELECT state, userId, email, sessionId FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
     [buyer.identityHmac],
@@ -1431,4 +1438,431 @@ void test("legacy guest delivery cannot grant or park a versioned payment", asyn
   await rejectsWith(fulfil(buyer), "checkout-buyer-unverified");
   assert.equal((await state(buyer))?.["state"], "pay_open");
   assert.equal((await usersFor(buyer.email)).length, 0);
+});
+
+const { paidTeam, testQuote } = await import("./team-checkout-fixture");
+const { fulfillTeamCheckout } = await import("../apps/web/src/subscriptions/team-checkout-store");
+const { teamCheckoutReady } = await import("../apps/web/src/subscriptions/team-checkout-readback");
+const { ensurePersonalOrganization } =
+  await import("../apps/web/src/subscriptions/personal-organization");
+const { reservePaymentAttempt, advancePaymentAttempt } =
+  await import("../apps/web/src/subscriptions/team-attempt-store");
+const { getOwnedTeamSubscription } = await import("../apps/web/src/subscriptions/team");
+const { hasCheckoutSeat } = await import("../apps/web/src/subscriptions/status");
+const { createSubscriptionStore } = await import("../apps/web/src/subscriptions/store");
+const teamStore = createSubscriptionStore(writer, Date.now, async () => true);
+
+async function teamFixture(
+  signedIn: boolean | "native",
+  quantity = 5,
+  interval: "monthly" | "quarterly" | "annual" = "annual",
+) {
+  const key = randomUUID();
+  const email = `team-${key}@example.invalid`;
+  const userId = "owner-" + key;
+  const quote = testQuote(interval, quantity);
+  const now = new Date();
+  const identityHmac = await signupIdentityHmac(email);
+  async function actor() {
+    if (signedIn) {
+      await pool.query(
+        "INSERT INTO egghead_User (id,email,fields,emailVerified) VALUES (?,?,?,UTC_TIMESTAMP(3))",
+        [
+          userId,
+          email,
+          JSON.stringify(signedIn === "native" ? {} : { legacyRailsUserId: railsId() }),
+        ],
+      );
+      const { organization } = await ensurePersonalOrganization({ id: userId, email });
+      return { kind: "signed" as const, userId, organizationId: organization.id };
+    }
+    const link = await store.issueSignupCheckoutLink(writer, {
+      identityHmac,
+      emailNormalized: email,
+      now,
+    });
+    assert.equal(link.kind, "issued");
+    return { kind: "guest" as const, linkToken: link.linkToken };
+  }
+  const buyer = await actor();
+  const result = await reservePaymentAttempt(writer, {
+    buyer,
+    email,
+    order: { kind: "team", quote },
+    now,
+  });
+  assert.equal(result.kind, "create");
+  const { attempt } = result;
+  const order = paidTeam(
+    quote,
+    buyer.kind === "signed" ? { userId, organizationId: buyer.organizationId } : undefined,
+    signedIn ? attempt.pin.id : attempt.intentId,
+    email,
+    key,
+  );
+  if (signedIn)
+    await pool.query(
+      "INSERT INTO egghead_MerchantCustomer (id,userId,merchantAccountId,identifier,status) VALUES (?,?,'it-preview',?,1)",
+      ["mc-" + key, userId, order.customer.id],
+    );
+  const session = {
+    attemptId: attempt.pin.id,
+    orderKey: attempt.pin.orderKey,
+    sessionId: order.session.id,
+    status: "complete" as const,
+    paymentStatus: "paid" as const,
+    quantity,
+    totalCents: quote.totalCents,
+    pinnedPrice: quote.pinnedPrice,
+    mode: quote.mode,
+    currency: quote.currency,
+  };
+  assert.equal(
+    await advancePaymentAttempt(writer, attempt, { kind: "readback", session }, now),
+    "paid_pending",
+  );
+  const fulfill = () => fulfillTeamCheckout(order.signed, order.snapshot, order.expanded, deps());
+  return {
+    ...order,
+    identityHmac,
+    fulfill,
+    email,
+    ownership: { owner: "cb" as const, stripeCustomerId: order.customer.id },
+  };
+}
+
+for (const signedIn of [true, false])
+  for (const interval of ["annual", "quarterly", "monthly"] as const)
+    for (const quantity of [2, 5, 100]) {
+      void test(`paid team ${signedIn ? "signed" : "guest"} ${quantity} ${interval} commits only the owner seat`, async () => {
+        const order = await teamFixture(signedIn, quantity, interval);
+        const [result, duplicate] = await Promise.all([order.fulfill(), order.fulfill()]);
+        assert.deepEqual(result, duplicate);
+        const { subscriptionId, userId } = result;
+        assert.equal(result.signup, signedIn ? undefined : "native");
+        const [stored] = await rows("SELECT fields,status FROM egghead_Subscription WHERE id=?", [
+          subscriptionId,
+        ]);
+        assert.equal(stored?.["status"], "incomplete");
+        const fields = z
+          .object({
+            ownerId: z.string(),
+            membershipKind: z.literal("team"),
+            seats: z.number(),
+            handover: z.never().optional(),
+            teamCheckout: z.object({ quote: z.unknown() }),
+            membershipState: z.object({
+              assignments: z.tuple([z.object({ userId: z.string(), assignedAt: z.number() })]),
+              revision: z.null(),
+              reduction: z.null(),
+              currentPeriodEnd: z.null(),
+            }),
+          })
+          .parse(stored?.["fields"]);
+        assert.equal(fields.ownerId, userId);
+        assert.equal(fields.seats, quantity);
+        assert.equal(fields.membershipState.assignments[0].userId, userId);
+        assert.deepEqual(fields.teamCheckout.quote, order.quote);
+        assert.deepEqual(await state({ identityHmac: order.identityHmac }), {
+          state: "pay_fulfilled",
+          userId,
+          email: null,
+          sessionId: order.session.id,
+        });
+        assert.equal(await hasCheckoutSeat(userId, subscriptionId, order.subscription.id), false);
+        await teamStore.reconcile(order.snapshot, order.ownership);
+        assert.equal(await hasCheckoutSeat(userId, subscriptionId, order.subscription.id), true);
+        assert.equal(await teamCheckoutReady(userId, subscriptionId, order.subscription.id), true);
+        const roster = await getOwnedTeamSubscription(userId);
+        assert.equal(roster?.usedSeats, 1);
+        assert.equal(roster?.availableSeats, quantity - 1);
+        assert.equal(roster?.ownerHasSeat, true);
+        assert.deepEqual(
+          await rows("SELECT userId FROM egghead_Entitlement WHERE sourceId=?", [subscriptionId]),
+          [{ userId }],
+        );
+      });
+    }
+
+void test("initial team activation binds quantity and paid-through even after an unpaid update", async () => {
+  const order = await teamFixture(true);
+  const { subscriptionId, userId } = await order.fulfill();
+  const { snapshot: initialBilling, ownership } = order;
+  const extended = initialBilling.currentPeriodEnd + 86400;
+  const mismatch = { code: "checkout-offer-mismatch" };
+  await assert.rejects(
+    teamStore.reconcile({ ...initialBilling, seats: initialBilling.seats + 1 }, ownership),
+    mismatch,
+  );
+  await teamStore.reconcile(
+    {
+      ...initialBilling,
+      status: "incomplete",
+      currentPeriodEnd: null,
+      event: {
+        ...initialBilling.event,
+        id: "evt_pending",
+        observedAt: initialBilling.event.observedAt - 1,
+      },
+    },
+    ownership,
+  );
+  await assert.rejects(
+    teamStore.reconcile({ ...initialBilling, currentPeriodEnd: extended }, ownership),
+    mismatch,
+  );
+  assert.equal(await hasCheckoutSeat(userId, subscriptionId, order.subscription.id), false);
+  await teamStore.reconcile(initialBilling, ownership);
+  assert.equal(await hasCheckoutSeat(userId, subscriptionId, order.subscription.id), true);
+  const renewal = {
+    ...initialBilling,
+    seats: 8,
+    currentPeriodEnd: extended,
+    event: {
+      ...initialBilling.event,
+      kind: "subscription_update" as const,
+      id: "evt_renewal",
+      observedAt: initialBilling.event.observedAt + 1,
+    },
+  };
+  await teamStore.reconcile(renewal, ownership);
+  assert.equal((await getOwnedTeamSubscription(userId))?.totalSeats, 8);
+  assert.deepEqual(
+    await rows(
+      "SELECT UNIX_TIMESTAMP(expiresAt) + 0e0 AS expiry FROM egghead_Entitlement WHERE sourceId=?",
+      [subscriptionId],
+    ),
+    [{ expiry: extended }],
+  );
+});
+
+void test("a verified signed-in native buyer fulfills the reserved team without a Rails id", async () => {
+  const order = await teamFixture("native");
+  const { userId, subscriptionId } = await order.fulfill();
+  assert.equal((await state(order))?.["state"], "pay_fulfilled");
+  await teamStore.reconcile(order.snapshot, order.ownership);
+  assert.equal(await teamCheckoutReady(userId, subscriptionId, order.subscription.id), true);
+});
+
+void test("team readback survives a seat assignment committed just after reading the roster", async () => {
+  const order = await teamFixture(true);
+  const { userId, subscriptionId } = await order.fulfill();
+  await teamStore.reconcile(order.snapshot, order.ownership);
+  const invitee = randomUUID();
+  await pool.query("INSERT INTO egghead_User (id,email) VALUES (?,?)", [
+    invitee,
+    invitee + "@example.invalid",
+  ]);
+  let reads = 0;
+  const ready = await teamCheckoutReady(
+    userId,
+    subscriptionId,
+    order.subscription.id,
+    async (id) => {
+      const roster = await getOwnedTeamSubscription(id);
+      if (++reads === 1) {
+        assert.equal(roster?.usedSeats, 1);
+        await teamStore.assignSeat({ subscriptionId, ownerId: id, userId: invitee });
+      }
+      return roster;
+    },
+  );
+  assert.equal(ready, true);
+  assert.equal(reads, 2);
+  assert.equal((await getOwnedTeamSubscription(userId))?.usedSeats, 2);
+});
+
+void test("team replay after intent retention and a seat change preserves the original receipt and assignments", async () => {
+  const order = await teamFixture(false);
+  const { subscriptionId, userId } = await order.fulfill();
+  await teamStore.reconcile(order.snapshot, order.ownership);
+  const invitee = randomUUID();
+  await pool.query("INSERT INTO egghead_User (id,email) VALUES (?,?)", [
+    invitee,
+    invitee + "@example.invalid",
+  ]);
+  await teamStore.assignSeat({ subscriptionId, ownerId: userId, userId: invitee });
+  await pool.query("DELETE FROM egghead_NativeSignupIntent WHERE identityHmac=?", [
+    order.identityHmac,
+  ]);
+  order.item.quantity = 8;
+  const current = {
+    ...order.snapshot,
+    seats: 8,
+    event: { ...order.snapshot.event, observedAt: Date.now() + 1 },
+  };
+  const replay = await fulfillTeamCheckout(order.signed, current, order.expanded, deps());
+  assert.equal(replay.subscriptionId, subscriptionId);
+  await teamStore.reconcile(current, order.ownership);
+  assert.equal(await teamCheckoutReady(userId, subscriptionId, order.subscription.id), true);
+  const roster = await getOwnedTeamSubscription(userId);
+  assert.equal(roster?.usedSeats, 2);
+  assert.equal(roster?.availableSeats, 6);
+  assert.deepEqual(
+    await rows(
+      "SELECT JSON_EXTRACT(fields,'$.teamCheckout.quote.quantity') AS original FROM egghead_Subscription WHERE id=?",
+      [subscriptionId],
+    ),
+    [{ original: 5 }],
+  );
+  await pool.query(
+    "UPDATE egghead_Subscription SET fields=JSON_REMOVE(fields,'$.teamCheckout') WHERE id=?",
+    [subscriptionId],
+  );
+  await rejectsWith(order.fulfill(), "subscription-identity-collision");
+});
+
+void test("unbound team mark, mismatched quantity, or wrong pin cannot write a buyer", async () => {
+  const order = await teamFixture(false);
+  order.item.quantity = 3;
+  await rejectsWith(order.fulfill(), "checkout-buyer-unverified");
+  order.item.quantity = 5;
+  await pool.query("UPDATE egghead_NativeSignupIntent SET attemptOrder='[]' WHERE identityHmac=?", [
+    order.identityHmac,
+  ]);
+  await rejectsWith(order.fulfill(), "checkout-buyer-unverified");
+  await pool.query("DELETE FROM egghead_NativeSignupIntent WHERE identityHmac=?", [
+    order.identityHmac,
+  ]);
+  await rejectsWith(order.fulfill(), "checkout-buyer-unverified");
+  assert.deepEqual(await usersFor(order.email), []);
+});
+
+void test("a failure on the last team write rolls back identity, organization, mappings and subscription", async () => {
+  const order = await teamFixture(false);
+  const counts = () =>
+    rows(
+      "SELECT (SELECT COUNT(*) FROM egghead_Organization) AS orgs,(SELECT COUNT(*) FROM egghead_OrganizationMembership) AS members,(SELECT COUNT(*) FROM egghead_MerchantCustomer) AS customers,(SELECT COUNT(*) FROM egghead_MerchantSubscription) AS merchants,(SELECT COUNT(*) FROM egghead_MerchantSession) AS sessions,(SELECT COUNT(*) FROM egghead_Subscription) AS plans,(SELECT COUNT(*) FROM egghead_Entitlement) AS grantsCount",
+    );
+  const before = await counts();
+  const trigger = "fail_team_" + RUN;
+  await pool.query(
+    `CREATE TRIGGER ${trigger} BEFORE UPDATE ON egghead_NativeSignupIntent FOR EACH ROW BEGIN IF NEW.state='pay_fulfilled' AND OLD.identityHmac='${order.identityHmac}' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='injected team rollback'; END IF; END`,
+  );
+  try {
+    await assert.rejects(order.fulfill(), /injected team rollback/);
+  } finally {
+    await pool.query(`DROP TRIGGER ${trigger}`);
+  }
+  assert.deepEqual(await usersFor(order.email), []);
+  assert.deepEqual(await counts(), before);
+  assert.equal((await state(order))?.["state"], "paid_pending");
+  await order.fulfill();
+});
+
+void test("a duplicate native team subscription stops checkout and reconciliation before activation", async () => {
+  const order = await teamFixture(true);
+  const { subscriptionId } = await order.fulfill();
+  await pool.query(
+    "INSERT INTO egghead_Subscription (id,organizationId,productId,merchantSubscriptionId,status,fields) SELECT ?,organizationId,productId,merchantSubscriptionId,status,fields FROM egghead_Subscription WHERE id=?",
+    [randomUUID(), subscriptionId],
+  );
+  await rejectsWith(order.fulfill(), "subscription-identity-collision");
+  await rejectsWith(
+    teamStore.reconcile(order.snapshot, order.ownership),
+    "subscription-identity-collision",
+  );
+  assert.deepEqual(
+    await rows("SELECT id FROM egghead_Entitlement WHERE sourceId=?", [subscriptionId]),
+    [],
+  );
+});
+
+for (const cancel of [false, true]) {
+  void test(`team worker refreshes billing after commit and only announces a live, complete roster (canceled ${cancel})`, async () => {
+    const order = await teamFixture(false);
+    let loads = 0;
+    let welcomes = 0;
+    const event = { ...order.event, data: { object: order.signed } };
+    const run = memoisedSteps();
+    const deliverTeam = () =>
+      handleCheckoutSessionCompleted(event, run.steps.run, {
+        writesAllowed: () => true,
+        routeEvent: async () => ({
+          stamp: {
+            eventId: event.id,
+            owner: "cb",
+            basis: "customer_timeline",
+            markerGeneration: 1,
+            decidedAt: 1,
+          },
+          eventCreated: event.created,
+          stripeCustomerId: order.customer.id,
+        }),
+        loadSnapshot: async () => {
+          loads++;
+          if (loads === 2) {
+            assert.equal((await usersFor(order.email)).length, 1);
+            if (cancel) return { ...order.snapshot, status: "canceled", currentPeriodEnd: null };
+          }
+          return order.snapshot;
+        },
+        createRows: (session, observed) =>
+          fulfillTeamCheckout(session, observed, order.expanded, deps()),
+        announce: checkoutAnnouncer(run.steps, order.session.id, (delivered, step) =>
+          welcomeAnnouncedSignup(delivered, step, async () => {
+            welcomes++;
+            return welcomes === 1 ? "skipped" : "sent";
+          }),
+        ),
+        reconcile: (billing, ownership) => teamStore.reconcile(billing, ownership),
+      });
+    if (!cancel) await assert.rejects(deliverTeam(), /Paid team welcome unavailable/);
+    const result = await deliverTeam();
+    assert.equal(result.status, cancel ? "applied" : "active");
+    assert.equal(loads, 2);
+    assert.equal(welcomes, cancel ? 0 : 2);
+    assert.equal(run.announcements.length, cancel ? 0 : 1);
+    const [owner] = await usersFor(order.email);
+    const userId = z.string().parse(owner?.["id"]);
+    const [plan] = await subscriptionsFor(userId);
+    assert.equal(
+      await hasCheckoutSeat(userId, z.string().parse(plan?.["id"]), order.subscription.id),
+      !cancel,
+    );
+  });
+}
+
+void test("readback refuses a placeholder grant even when the owner can play lessons", async () => {
+  const order = await teamFixture(true);
+  const { userId, subscriptionId } = await order.fulfill();
+  await teamStore.reconcile(order.snapshot, order.ownership);
+  await pool.query(
+    "INSERT INTO egghead_Entitlement (id,entitlementType,organizationId,sourceType,sourceId,expiresAt) SELECT ?,entitlementType,organizationId,sourceType,sourceId,expiresAt FROM egghead_Entitlement WHERE sourceId=?",
+    [randomUUID(), subscriptionId],
+  );
+  assert.equal(await hasCheckoutSeat(userId, subscriptionId, order.subscription.id), true);
+  assert.equal(await teamCheckoutReady(userId, subscriptionId, order.subscription.id), false);
+  const run = memoisedSteps();
+  assert.equal(
+    await checkoutAnnouncer(run.steps, order.session.id)(
+      order.session.id,
+      { userId, subscriptionId, team: true },
+      order.subscription.id,
+    ),
+    "missing-seat",
+  );
+  assert.deepEqual(run.announcements, []);
+});
+
+void test("a second organization with an imported owner role blocks activation even without a seat", async () => {
+  const order = await teamFixture(true);
+  const [account] = await usersFor(order.email);
+  const orgId = randomUUID();
+  await pool.query(
+    "INSERT INTO egghead_Organization (id,name) VALUES (?,'synthetic imported account')",
+    [orgId],
+  );
+  await pool.query(
+    "INSERT INTO egghead_OrganizationMembership (id,organizationId,userId,invitedById,fields) VALUES (?,?,?,?,?)",
+    [
+      randomUUID(),
+      orgId,
+      account?.["id"],
+      account?.["id"],
+      JSON.stringify({ hasAccountOwnerRole: true }),
+    ],
+  );
+  await rejectsWith(order.fulfill(), "checkout-billing-overlap");
+  assert.equal((await state(order))?.["state"], "paid_pending");
 });

@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import { hasTeamMark, type VerifiedTeam } from "./team-fulfillment";
 import { hasOverlappingBilling } from "./pilot";
 import { hasImportedSubscriptionAccess } from "./status";
 import { getMembershipServices } from "./catalog";
@@ -36,6 +38,9 @@ const buyer = z.object({
   organizationId: id,
   productId: id,
   priceId: id,
+  egghead_team: z.never().optional(),
+  orderKey: z.never().optional(),
+  bulk: z.string().optional(),
 });
 const expandedSession = z.object({
   id,
@@ -60,6 +65,12 @@ export type CheckoutReferences = {
   id: string;
   customer: string;
   subscription: string;
+  metadata?: Record<string, string>;
+  amount_total?: number;
+  amount_subtotal?: number;
+  status?: string;
+  payment_status?: string;
+  currency?: string;
   livemode: boolean;
 };
 
@@ -84,6 +95,12 @@ export async function fulfillMembershipCheckout(
   const parsed = expandedSession.safeParse(expanded);
   if (!parsed.success) holdBuyer();
   const session = parsed.data;
+  if (
+    signed.metadata?.["egghead_team_evidence"] ||
+    hasTeamMark(session.metadata) ||
+    hasTeamMark(session.subscription.metadata)
+  )
+    holdBuyer();
   const { userId, organizationId, productId, priceId } = session.metadata;
   const stripeSub = session.subscription;
   if (
@@ -180,6 +197,7 @@ export async function storeMembershipCheckoutRows(
     organizationId: string;
     productId: string;
     priceId: string;
+    team?: { receipt: VerifiedTeam["receipt"]; replay: boolean };
   },
 ) {
   const { signed, snapshot, price, userId, organizationId, productId, priceId } = input;
@@ -187,11 +205,12 @@ export async function storeMembershipCheckoutRows(
   const stripeSub = { id: input.stripeSubscriptionId };
   // This row exists before we redirect to Stripe. It serializes competing
   // deliveries even though the session and subscription references are not unique.
-  const [customer] = await tx
+  const [customer, duplicateCustomer] = await tx
     .select()
     .from(merchantCustomer)
     .where(eq(merchantCustomer.identifier, signed.customer))
     .for("update");
+  if (input.team && (duplicateCustomer || customer?.identifier !== signed.customer)) collision();
   if (!customer || customer.userId !== userId || customer.status !== 1) holdBuyer();
   const [user] = await tx
     .select({ id: users.id, email: users.email })
@@ -209,13 +228,20 @@ export async function storeMembershipCheckoutRows(
     .for("update");
   if (
     !user ||
+    (input.team && user.id !== userId) ||
     isErasureSentinelUser(user) ||
     (await runtimeSuppressionCheck("access", tx)(user.email))
   )
     holdBuyer();
 
-  const [product] = await tx
-    .select({ id: merchantProduct.id })
+  const offer = tx
+    .select({
+      id: merchantProduct.id,
+      product: merchantProduct.identifier,
+      providerPrice: merchantPrice.identifier,
+      localPrice: merchantPrice.priceId,
+      priceStatus: merchantPrice.status,
+    })
     .from(merchantProduct)
     .innerJoin(merchantAccount, eq(merchantAccount.id, merchantProduct.merchantAccountId))
     .innerJoin(merchantPrice, eq(merchantPrice.merchantProductId, merchantProduct.id))
@@ -231,17 +257,29 @@ export async function storeMembershipCheckoutRows(
         eq(merchantPrice.identifier, price.id),
       ),
     )
-    .limit(1);
-  if (!product)
+    .limit(2);
+  const [product, duplicateOffer] = await (input.team ? offer.for("update") : offer);
+  if (input.team && duplicateOffer) collision();
+  if (
+    !product ||
+    (input.team &&
+      (product.product !== price.product ||
+        product.providerPrice !== price.id ||
+        product.localPrice !== priceId ||
+        (!input.team.replay && product.priceStatus !== 1)))
+  )
     throw new SubscriptionDataError("checkout-offer-mismatch", "Checkout needs offer review");
 
-  const [stored, duplicateSession] = await tx
+  const sessions = tx
     .select()
     .from(merchantSession)
     .where(eq(merchantSession.identifier, session.id))
     .limit(2);
+  const [stored, duplicateSession] = await (input.team ? sessions.for("update") : sessions);
   if (
     duplicateSession ||
+    (input.team &&
+      (input.team.replay !== Boolean(stored) || (stored && stored.identifier !== session.id))) ||
     (stored &&
       (stored.organizationId !== organizationId ||
         stored.merchantAccountId !== customer.merchantAccountId))
@@ -255,13 +293,17 @@ export async function storeMembershipCheckoutRows(
       organizationId,
     });
 
-  const [merchant, duplicate] = await tx
+  const merchants = tx
     .select()
     .from(merchantSubscription)
     .where(eq(merchantSubscription.identifier, stripeSub.id))
     .limit(2);
+  const [merchant, duplicate] = await (input.team ? merchants.for("update") : merchants);
   if (
     duplicate ||
+    (input.team &&
+      (input.team.replay !== Boolean(merchant) ||
+        (merchant && merchant.identifier !== stripeSub.id))) ||
     (merchant &&
       (merchant.merchantCustomerId !== customer.id ||
         merchant.merchantProductId !== product.id ||
@@ -286,12 +328,18 @@ export async function storeMembershipCheckoutRows(
       organizationId,
       productId,
       buyerId: userId,
+      ...(input.team ? { teamCheckout: input.team.receipt } : {}),
       snapshot: { ...snapshot, status: "incomplete", currentPeriodEnd: null },
     },
     { transaction: (work) => work(tx) },
   );
   const owner = z.object({ ownerId: id.optional() }).safeParse(row.fields);
   if (
+    (input.team &&
+      (!isDeepStrictEqual(row.fields?.["teamCheckout"], input.team.receipt) ||
+        row.fields?.["membershipKind"] !== "team" ||
+        row.fields["ownerId"] !== userId ||
+        "handover" in row.fields)) ||
     row.organizationId !== organizationId ||
     row.productId !== productId ||
     (owner.success && owner.data.ownerId && owner.data.ownerId !== userId)

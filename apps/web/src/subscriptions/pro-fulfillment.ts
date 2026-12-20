@@ -15,6 +15,8 @@ const stamp = z.object({
   userId: z.string().min(1),
   organizationId: z.string().min(1),
   bulk: z.enum(["true", "false"]),
+  egghead_team: z.never().optional(),
+  orderKey: z.never().optional(),
 });
 const purchase = z.object({
   livemode: z.boolean(),
@@ -66,8 +68,7 @@ export function matchesProPurchase(
   return Boolean(
     cadence &&
     (!live ||
-      (quantity === 1 &&
-        price.product === env["EGGHEAD_PRO_PRODUCT"] &&
+      (price.product === env["EGGHEAD_PRO_PRODUCT"] &&
         price.id === env["EGGHEAD_PRO_" + cadence.toUpperCase() + "_PRICE"])) &&
     quantity === seats &&
     [livemode, subscription.livemode, customer.livemode, price.livemode].every(
