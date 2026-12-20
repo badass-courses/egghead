@@ -6,7 +6,7 @@ import { Login } from '@/components/login'
 import Spinner from '@/components/spinner'
 import { db } from '@/db'
 import { invites } from '@/db/schema'
-import { getProviders, Provider } from '@/server/auth'
+import { loginProps } from '@/server/auth'
 import { eq } from 'drizzle-orm'
 import { CheckCircle } from 'lucide-react'
 
@@ -15,11 +15,11 @@ type Params = Promise<{ inviteId: string }>
 // Create a separate component for the status check
 async function InviteStatus({
 	inviteId,
-	providers,
+	login,
 	csrfToken,
 }: {
 	inviteId: string
-	providers: Record<string, Provider> | null
+	login: ReturnType<typeof loginProps>
 	csrfToken: string
 }) {
 	// Force dynamic behavior
@@ -58,7 +58,7 @@ async function InviteStatus({
 					below to begin uploading your lessons.
 				</p>
 			</div>
-			<Login csrfToken={csrfToken} providers={providers} />
+			<Login csrfToken={csrfToken} {...login} />
 		</>
 	)
 }
@@ -67,8 +67,8 @@ export default async function OnboardingCompletedPage(props: {
 	params: Params
 }) {
 	const { inviteId } = await props.params
-	const providers = await getProviders()
-	const csrfToken = await getCsrf()
+	const login = loginProps()
+	const csrfToken = login.mode === 'rails' ? await getCsrf() : ''
 
 	return (
 		<div className="container mx-auto max-w-2xl py-16">
@@ -84,7 +84,7 @@ export default async function OnboardingCompletedPage(props: {
 			>
 				<InviteStatus
 					inviteId={inviteId}
-					providers={providers}
+					login={login}
 					csrfToken={csrfToken}
 				/>
 			</Suspense>

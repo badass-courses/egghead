@@ -6,6 +6,7 @@ import {
 	MEMBER_PATH,
 	SETUP_PATH,
 	signMembershipRequest,
+	openMembershipReply,
 	verifyMembershipRequest,
 } from '@egghead/core/membership-request'
 
@@ -15,6 +16,8 @@ vi.mock('@/db/eggheadPostgres', () => {
 })
 
 afterEach(() => {
+	vi.unstubAllEnvs()
+	vi.doUnmock('@/server/membership/provider')
 	vi.doUnmock('@/server/auth')
 	vi.resetModules()
 	vi.clearAllMocks()
@@ -142,4 +145,106 @@ it('applies the active editor roles from auth to page actions', async () => {
 		serverAction: true,
 		post: true,
 	})
+})
+
+it.each([MEMBER_PATH, SETUP_PATH] as const)(
+	'serves signed %s through the real handler with staff paused and auth unavailable',
+	async (path) => {
+		vi.stubEnv('EGGHEAD_BUILDER_STAFF_PAUSED', 'true')
+		vi.stubEnv('EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN', 'true')
+		const loadAuth = vi.fn(() => { throw new Error('Editor auth unavailable') })
+		vi.doMock('@/server/auth', loadAuth)
+		const setup = path === SETUP_PATH
+		const key = (setup ? 'b' : 'a').repeat(64)
+		vi.stubEnv('VERCEL_ENV', 'production')
+		vi.stubEnv('VERCEL_PROJECT_ID', 'prj_OtARiXifs2peRMefbLqjN0PxguRg')
+		vi.stubEnv('STRIPE_SECRET_TOKEN', 'sk_live_synthetic')
+		vi.stubEnv('EGGHEAD_MEMBERSHIP_ORIGIN', undefined)
+		vi.stubEnv('SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION', undefined)
+		vi.stubEnv('SUBSCRIPTION_BUILDER_HMAC_KEY', setup ? undefined : key)
+		vi.stubEnv('SUBSCRIPTION_PORTAL_SETUP_KEY', setup ? key : undefined)
+		vi.stubEnv('EGGHEAD_MEMBERSHIP_PORTAL_SETUP', setup ? '1' : undefined)
+		vi.stubEnv('EGGHEAD_MEMBERSHIP_ADAPTER', setup ? undefined : '1')
+		vi.stubEnv('EGGHEAD_MEMBERSHIP_SALES', setup ? undefined : '1')
+
+		const profile = {
+			id: 'bpc_synthetic', active: true, livemode: true, is_default: false,
+			metadata: { egghead_portal: 'egghead-individual-v1' },
+			default_return_url: 'https://egghead-web.vercel.app/profile',
+			features: {
+				customer_update: { enabled: false }, invoice_history: { enabled: false },
+				subscription_update: { enabled: false }, payment_method_update: { enabled: true },
+				subscription_cancel: { enabled: true, mode: 'at_period_end', proration_behavior: 'none' },
+			},
+		}
+		const stripe = {
+			customers: { create: async (input: object) => ({ ...input, id: 'cus_synthetic', livemode: true }) },
+			billingPortal: { configurations: {
+				list: async () => ({ has_more: false, data: [{ active: true, livemode: true, is_default: true }, profile] }),
+				retrieve: async () => profile,
+			} },
+		}
+		vi.doMock('@/server/membership/provider', () => ({ membershipStripe: async () => stripe }))
+		const { proxy } = await import('@/proxy')
+		const { POST } = setup ? await import('@/app/api/egghead/membership-setup/route') :
+			await import('@/app/api/egghead/membership/route')
+		const body = JSON.stringify(setup ? { action: 'create-membership-portal' } :
+			{ action: 'customer', userId: 'synthetic', email: 'synthetic@example.invalid' })
+		async function dispatch(signingKey: string) {
+			const headers = signMembershipRequest(path, body, signingKey)
+			const request = new NextRequest(BUILDER_HOST + path, { method: 'POST', headers, body })
+			const next = await proxy(request, {})
+			expect(next?.headers.get('x-middleware-next')).toBe('1')
+			expect(request.bodyUsed).toBe(false)
+			const result = await POST(request)
+			return { result, headers: request.headers }
+		}
+		const { result, headers } = await dispatch(key)
+		expect(result.status).toBe(200)
+		expect(result.headers.get('cache-control')).toContain('no-store')
+		const reply = await result.json()
+		expect(setup ? reply : openMembershipReply(reply, key, headers)).toEqual({
+			id: setup ? profile.id : 'cus_synthetic',
+		})
+		expect((await dispatch('c'.repeat(64))).result.status).toBe(401)
+		expect(loadAuth).not.toHaveBeenCalled()
+	}
+)
+
+it.each([
+	['GET', '/api/auth/callback/staff'],
+	['GET', '/api/auth/callback/egghead'],
+	['POST', '/api/auth/signin/egghead'],
+	['POST', '/api/auth/signin/staff'],
+	['POST', '/posts/edit'],
+	['POST', '/api/trpc/content.update'],
+	['PUT', '/api/posts'],
+	['DELETE', '/api/posts'],
+	['POST', '/api/tags/lesson'],
+	['GET', '/api/uploads/signed-url'],
+	['POST', '/api/uploadthing?actionType=upload'],
+	['POST', '/api/content-mcp'],
+	['POST', '/oauth/token'],
+] as const)('pauses staff login and editor/device writes on %s %s', async (method, path) => {
+	vi.stubEnv('EGGHEAD_BUILDER_STAFF_PAUSED', 'true')
+	const { auth, proxy } = await withSession({ id: 'editor', roles: [{ name: 'admin' }] })
+	const req = new NextRequest(BUILDER_HOST + path, {
+		method, headers: { authorization: 'Bearer synthetic' },
+	})
+	expect((await proxy(req, {}))?.status).toBe(503)
+	expect(auth).not.toHaveBeenCalled()
+})
+
+it('keeps the pause notice and machine callbacks reachable but refuses page actions', async () => {
+	vi.stubEnv('EGGHEAD_BUILDER_STAFF_PAUSED', 'true')
+	const { proxy } = await withSession({ id: 'editor', roles: [{ name: 'admin' }] })
+	for (const path of ['/login', '/api/inngest', '/api/mux/webhook']) {
+		const method = path === '/login' ? 'GET' : 'POST'
+		const req = new NextRequest(BUILDER_HOST + path, { method })
+		expect((await proxy(req, {}))?.headers.get('x-middleware-next')).toBe('1')
+	}
+	const action = new NextRequest(BUILDER_HOST + '/posts/edit', {
+		method: 'POST', headers: { 'next-action': 'save' },
+	})
+	expect((await proxy(action, {}))?.status).toBe(503)
 })
