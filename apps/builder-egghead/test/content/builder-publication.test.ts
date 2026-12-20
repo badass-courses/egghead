@@ -52,10 +52,13 @@ vi.mock("@/lib/utils/logger", () => ({ logger: {} }));
 vi.mock("@/server/auth", () => ({ getServerAuthSession: mocks.session }));
 vi.mock("@/server/ability-for-request", () => ({ getUserAbilityForRequest: mocks.device }));
 vi.mock("@/inngest/inngest.server", () => ({ inngest: { send: mocks.blocked } }));
-vi.mock("@/db/eggheadPostgres", () => ({
-  eggheadPgQuery: mocks.blocked,
-  getEggheadPostgresClient: mocks.blocked,
-}));
+vi.hoisted(() => {
+  if (!process.env.SWITCHB_REHEARSAL)
+    vi.doMock("@/db/eggheadPostgres", () => ({
+      eggheadPgQuery: mocks.blocked,
+      getEggheadPostgresClient: mocks.blocked,
+    }));
+});
 const legacy = vi.hoisted(() => ({
   determineEggheadAccess: vi.fn(),
   determineEggheadLessonState: vi.fn(),
@@ -285,7 +288,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   for (const call of Object.values(legacy)) call.mockImplementation(mocks.blocked);
   vi.spyOn(console, "error").mockImplementation(() => {});
-  vi.stubGlobal("fetch", mocks.blocked);
+  if (!process.env.SWITCHB_REHEARSAL) vi.stubGlobal("fetch", mocks.blocked);
   vi.stubEnv("BUILDER_CB_POSTS", "true");
   vi.stubEnv("BUILDER_CB_INDEX", "true");
   vi.stubEnv("BUILDER_TYPESENSE_STAGED_COLLECTION", "staged_test");
@@ -502,6 +505,15 @@ describe("CourseBuilder publication with Rails and PG blocked", () => {
     expect(requiresAccess(false)).toBe(paid);
   });
 
+  it("keeps imported paid playback when the editor corrects stale free access to pro", async () => {
+    Object.assign(fields("lesson"), { state: "published", access: "free", is_pro_content: true });
+    expect(requiresAccess(false)).toBe(true);
+    await updatePost(edit("lesson", { access: "pro" }));
+    expect(fields("lesson")).toMatchObject({ access: "pro", isProContent: true, freeForever: false });
+    expect(requiresAccess(false)).toBe(true);
+    expect(documents.get("lesson")?.isProContent).toBe(true);
+  });
+
   it("keeps a new free standalone draft free on save and refuses a new standalone paywall", async () => {
     fields("lesson").access = "free";
     await updatePost(edit("lesson", { access: "free" }));
@@ -593,6 +605,21 @@ describe("CourseBuilder publication with Rails and PG blocked", () => {
     await remove();
     expect(links()).toHaveLength(0);
     expect(documents.get("lesson")?.path).toBe("/lesson~abc");
+  });
+
+  it("refuses a foreign nested destination before committing the first valid move", async () => {
+    seed("foreign", "lesson", {}, "section");
+    const foreign = resource("foreign");
+    if (!foreign) throw new Error("Missing section");
+    foreign.createdById = "other";
+    link("course", "lesson");
+    const original = structuredClone(links());
+    await expect(updateResourcePositions([
+      { ...move, children: [{ ...move, parentResourceId: "foreign" }] },
+    ])).rejects.toThrow("Unauthorized");
+    expect(mocks.transaction).not.toHaveBeenCalled();
+    expect(links()).toEqual(original);
+    expect(documents.size).toBe(0);
   });
 
   it("returns committed nested ordering and refreshes both sides of the move", async () => {

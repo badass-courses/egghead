@@ -53,7 +53,10 @@ vi.mock("@/inngest/inngest.server", () => ({
     },
   },
 }));
-vi.mock("@/db/eggheadPostgres", () => ({ eggheadPgQuery: h.pg, getEggheadPostgresClient: h.pg }));
+vi.hoisted(() => {
+  if (!process.env.SWITCHB_REHEARSAL)
+    vi.doMock("@/db/eggheadPostgres", () => ({ eggheadPgQuery: h.pg, getEggheadPostgresClient: h.pg }));
+});
 vi.mock("@/coursebuilder/erasure-suppression", () => ({ isSuppressedRecipient: h.suppressed }));
 vi.mock("@/lib/egghead", () => h.egghead);
 vi.mock("@/lib/users", () => ({ addRoleToUser: h.roleGrants }));
@@ -384,7 +387,7 @@ describe("CourseBuilder invite completion", () => {
   let inactiveGrant = false;
 
   beforeEach(() => {
-    vi.stubGlobal("fetch", vi.fn());
+    if (!process.env.SWITCHB_REHEARSAL) vi.stubGlobal("fetch", vi.fn());
     vi.stubEnv("EGGHEAD_BUILDER_CB_JOBS", "true");
     vi.stubEnv("EGGHEAD_BUILDER_INSTRUCTOR_INVITES", "true");
     h.suppressed.mockResolvedValue(false);
@@ -435,7 +438,7 @@ describe("CourseBuilder invite completion", () => {
   });
 
   afterEach(() => {
-    for (const fn of [fetch, h.pg, h.roleGrants, ...Object.values(h.egghead)]) {
+    for (const fn of [...(process.env.SWITCHB_REHEARSAL ? [] : [fetch]), h.pg, h.roleGrants, ...Object.values(h.egghead)]) {
       expect(fn).not.toHaveBeenCalled();
     }
     expect(h.usersById.size).toBe(0);

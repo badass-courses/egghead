@@ -1,245 +1,46 @@
 import { discountKey, resolveDiscount } from '@egghead/discounts/catalog'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { StripePaymentAdapter } from '@coursebuilder/commerce/stripe-provider'
-import { quoteTeam, teamOrderKey } from '@egghead/core/team-offer'
-import type { TeamCheckoutRequest } from '@egghead/core/membership-request'
 import {
 	MEMBERSHIP_ORIGIN,
-	PORTAL_LABEL,
 	PRO_BANDS,
 	membershipCustomerMetadata,
-	hostedMembershipCheckout,
-	hostedSignupCheckout,
-	hostedTeamCheckout,
 	signupGuestCustomerMetadata,
-	proSeatCents,
-	type ProInterval,
 } from '@egghead/core/membership-offer'
-import {
-	BUILDER_HOST,
-	MEMBER_PATH,
-	SETUP_PATH,
-	signMembershipRequest,
-	openMembershipReply,
-} from '@egghead/core/membership-request'
+import { BUILDER_HOST, MEMBER_PATH, SETUP_PATH, openMembershipReply } from '@egghead/core/membership-request'
 import { handleMembershipRequest, type Environment } from '../../src/server/membership/requests'
 import { decideAccess } from '../../src/server/access-policy'
 
-const key = 'a'.repeat(64)
-const operator = 'b'.repeat(64)
-const id = '0171fbbe-645d-44b0-b159-eea87485c685'
-const userId = 'user_synthetic'
-const customerId = 'cus_synthetic'
-const organizationId = 'egghead-personal-org:synthetic'
-const customer = {
-	id: customerId,
-	email: 'synthetic@example.invalid',
-	livemode: true,
-	metadata: membershipCustomerMetadata(userId),
-}
-const sale = {
-	action: 'checkout',
+import {
+	key,
+	operator,
+	id,
 	userId,
 	customerId,
 	organizationId,
-	attempt: id,
-	country: 'US',
-	priceId: 'egghead-pro-annual',
-	stripePriceId: 'price_annual',
-}
-const customerRequest = { action: 'customer', userId, email: customer.email }
-const setupRequest = { action: 'create-membership-portal' }
-const portal = { action: 'portal', userId, customerId, subscriptionId: 'sub_synthetic' }
-const expire = {
-	action: 'expire',
-	userId,
-	customerId,
-	organizationId,
-	attempt: id,
-	sessionId: 'cs_live_synthetic',
-}
-const profile = {
-	id: 'bpc_dedicated',
-	is_default: false,
-	active: true,
-	livemode: true,
-	default_return_url: 'https://egghead-web.vercel.app/profile',
-	metadata: { egghead_portal: PORTAL_LABEL },
-	features: {
-		invoice_history: { enabled: false },
-		customer_update: { enabled: false },
-		subscription_update: { enabled: false },
-		payment_method_update: { enabled: true },
-		subscription_cancel: { enabled: true, mode: 'at_period_end', proration_behavior: 'none' },
-	},
-}
-const project = {
-	VERCEL_ENV: 'production',
-	VERCEL_PROJECT_ID: 'prj_OtARiXifs2peRMefbLqjN0PxguRg',
-	STRIPE_SECRET_TOKEN: 'sk_live_synthetic',
-}
-const live: Environment = {
-	...project,
-	SUBSCRIPTION_BUILDER_HMAC_KEY: key,
-	EGGHEAD_MEMBERSHIP_ADAPTER: '1',
-	EGGHEAD_MEMBERSHIP_SALES: '1',
-	EGGHEAD_PRO_PRODUCT: 'prod_synthetic',
-	EGGHEAD_PRO_MONTHLY_PRICE: 'price_monthly',
-	EGGHEAD_PRO_QUARTERLY_PRICE: 'price_quarterly',
-	EGGHEAD_PRO_ANNUAL_PRICE: 'price_annual',
-	SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION: profile.id,
-}
-const setup = {
-	...project,
-	SUBSCRIPTION_PORTAL_SETUP_KEY: operator,
-	EGGHEAD_MEMBERSHIP_PORTAL_SETUP: '1',
-}
+	customer,
+	sale,
+	customerRequest,
+	setupRequest,
+	portal,
+	expire,
+	profile,
+	project,
+	live,
+	setup,
+	fixture,
+	signed,
+	intentId,
+	guestEmail,
+	signup,
+	signupLive,
+	guest,
+	signupFixture,
+	apex,
+	apexLive,
+	apexProfile,
+	teamFixture,
+} from './membership-fixtures'
 
-function fixture(interval: ProInterval = 'annual') {
-	const { stripe } = new StripePaymentAdapter({
-		stripeToken: 'sk_test_synthetic',
-		stripeWebhookSecret: 'whsec_synthetic',
-	})
-	const priceId = 'price_' + interval
-	const cents = proSeatCents(interval, 1)
-	const price = {
-		id: priceId,
-		active: true,
-		livemode: true,
-		product: 'prod_synthetic',
-		type: 'recurring',
-		currency: 'usd',
-		tiers_mode: 'volume',
-		billing_scheme: 'tiered',
-		recurring: {
-			interval: interval === 'annual' ? 'year' : 'month',
-			interval_count: interval === 'quarterly' ? 3 : 1,
-			usage_type: 'licensed',
-		},
-		unit_amount: null,
-		tiers: PRO_BANDS.map((up_to) => {
-			const unit_amount = proSeatCents(interval, up_to ?? 100)
-			return { up_to, unit_amount, unit_amount_decimal: String(unit_amount), flat_amount: null }
-		}),
-	}
-	const order = hostedMembershipCheckout({
-		userId,
-		organizationId,
-		customerId,
-		priceId: 'egghead-pro-' + interval,
-		productId: 'egghead-pro',
-		stripePriceId: priceId,
-		quantity: 1,
-		origin: MEMBERSHIP_ORIGIN,
-		country: 'US',
-		token: id,
-		live: true,
-	})
-	const session = {
-		id: expire.sessionId,
-		customer: customerId,
-		client_reference_id: userId,
-		livemode: true,
-		status: 'open',
-		mode: 'subscription',
-		metadata: order.metadata,
-		amount_total: cents,
-		currency: 'usd',
-		url: 'https://checkout.stripe.com/c/pay/synthetic',
-		expires_at: 2020000000,
-		payment_status: 'unpaid',
-		payment_intent: null,
-		subscription: null,
-		line_items: { has_more: false, data: [{ quantity: 1, price }] },
-	}
-	const plan = {
-		livemode: true,
-		id: portal.subscriptionId,
-		customer: customerId,
-		metadata: order.metadata,
-		status: 'active',
-	}
-	const readCustomer = vi.fn().mockResolvedValue(customer)
-	const createCustomer = vi.fn().mockResolvedValue(customer)
-	const plans = vi.fn().mockResolvedValue({ data: [], has_more: false })
-	const readCoupon = vi.fn()
-	Object.assign(stripe.coupons, { retrieve: readCoupon })
-	const readPrice = vi.fn().mockResolvedValue(price)
-	const readProduct = vi.fn().mockResolvedValue({ id: price.product, active: true, livemode: true, metadata: { site: "egghead.io" } })
-	Object.assign(stripe.products, { retrieve: readProduct })
-	const open = vi.fn().mockResolvedValue(session)
-	const lookup = vi.fn().mockResolvedValue(session)
-	const close = vi.fn().mockResolvedValue({ ...session, status: 'expired' })
-	const getProfile = vi.fn().mockResolvedValue(profile)
-	const createProfile = vi.fn().mockResolvedValue(profile)
-	const existing = { id: 'bpc_default', is_default: true, active: true, livemode: true }
-	const listProfiles = vi.fn().mockResolvedValue({ has_more: false, data: [existing] })
-	const openPortal = vi.fn().mockResolvedValue({
-		configuration: profile.id,
-		customer: customerId,
-		livemode: true,
-		url: 'https://billing.stripe.com/p/session/synthetic',
-	})
-	Object.assign(stripe.customers, { retrieve: readCustomer, create: createCustomer })
-	Object.assign(stripe.subscriptions, { list: plans })
-	Object.assign(stripe.prices, { retrieve: readPrice })
-	Object.assign(stripe.checkout.sessions, { create: open, retrieve: lookup, expire: close })
-	Object.assign(stripe.billingPortal.sessions, { create: openPortal })
-	Object.assign(stripe.billingPortal.configurations, {
-		list: listProfiles,
-		create: createProfile,
-		retrieve: getProfile,
-	})
-	const provider = vi.fn(async () => stripe)
-	const send = async (input: unknown, env: Environment = live) => {
-		const request = signed(input)
-		const response = await handleMembershipRequest(request, MEMBER_PATH, provider, env)
-		if (!response.ok) return response
-		const sealed = await response.json()
-		return Response.json(openMembershipReply(sealed, key, request.headers))
-	}
-	const provision = (env: Environment = setup) =>
-		handleMembershipRequest(signed(setupRequest, SETUP_PATH, operator), SETUP_PATH, provider, env)
-	return {
-		price,
-		readPrice,
-		readProduct,
-		readCoupon,
-		session,
-		order,
-		open,
-		lookup,
-		close,
-		createCustomer,
-		readCustomer,
-		plans,
-		plan,
-		provider,
-		send,
-		provision,
-		listProfiles,
-		createProfile,
-		getProfile,
-		existing,
-		openPortal,
-	}
-}
-function signed(
-	input: unknown,
-	path: typeof MEMBER_PATH | typeof SETUP_PATH = MEMBER_PATH,
-	secret = key,
-	secondsAgo = 0
-) {
-	const body = JSON.stringify(input)
-	const headers = signMembershipRequest(
-		path,
-		body,
-		secret,
-		Math.floor(Date.now() / 1000) - secondsAgo,
-		id
-	)
-	return new Request(BUILDER_HOST + path, { method: 'POST', headers, body })
-}
 beforeEach(() => {
 	vi.spyOn(console, 'warn').mockImplementation(() => {})
 })
@@ -540,48 +341,6 @@ it('keeps request and provider details out of failures', async () => {
 	expect(JSON.stringify(vi.mocked(console.warn).mock.calls)).not.toContain(customer.email)
 })
 
-const intentId = '6a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d'
-const guestEmail = 'guest@example.invalid'
-const signup = {
-	action: 'signup-checkout',
-	signupIntentId: intentId,
-	attempt: 2,
-	email: guestEmail,
-	priceId: 'egghead-pro-annual',
-	stripePriceId: 'price_annual',
-	country: 'US',
-}
-const signupLive: Environment = { ...live, EGGHEAD_NATIVE_SIGNUP_ENABLED: '1' }
-const guest = {
-	id: 'cus_guest',
-	email: guestEmail,
-	livemode: true,
-	metadata: signupGuestCustomerMetadata(intentId),
-}
-function signupFixture() {
-	const f = fixture()
-	const params = hostedSignupCheckout({
-		signupIntentId: intentId,
-		productId: 'egghead-pro',
-		priceId: 'egghead-pro-annual',
-		country: 'US',
-		stripePriceId: 'price_annual',
-		customerId: guest.id,
-		origin: MEMBERSHIP_ORIGIN,
-	})
-	const session = {
-		...f.session,
-		id: 'cs_live_guest',
-		customer: guest.id,
-		client_reference_id: intentId,
-		metadata: params.metadata,
-	}
-	f.createCustomer.mockResolvedValue({ ...guest, balance: 0 })
-	f.readCustomer.mockResolvedValue({ ...guest, balance: 0 })
-	f.open.mockResolvedValue(session)
-	return { ...f, params, signupSession: session }
-}
-
 it.each([1, 0, -500])('checks the current guest balance (%i) even when create replays zero', async (balance) => {
 	const f = signupFixture()
 	f.readCustomer.mockResolvedValue({ ...guest, balance })
@@ -764,14 +523,6 @@ it('native signup checkout: a new guest customer and one seat, and the same inte
 	expect(f.open).toHaveBeenCalledTimes(3)
 })
 
-const apex = 'https://egghead.io'
-const apexLive = { ...signupLive, EGGHEAD_MEMBERSHIP_ORIGIN: apex }
-const apexProfile = {
-	...profile,
-	default_return_url: apex + '/profile',
-	metadata: { egghead_portal: 'egghead-individual-apex-v1' },
-}
-
 it('pins signed-in and guest returns to the configured apex and keeps the portal open through a pause', async () => {
 	const f = fixture()
 	f.getProfile.mockResolvedValue(apexProfile)
@@ -827,61 +578,6 @@ const pausedTeam: Environment = {
 	EGGHEAD_MEMBERSHIP_SALES: undefined,
 	EGGHEAD_TEAM_CHECKOUT_ENABLED: undefined,
 }
-function teamFixture(signedIn: boolean, interval: ProInterval = 'annual', quantity = 5) {
-	const f = fixture(interval)
-	const price = { ...f.price, transform_quantity: null }
-	const quote = quoteTeam({ interval, quantity }, { country: 'US', mode: 'live', pinnedPrice: price.id })
-	if (!quote) throw new Error('Missing test quote')
-	const terms = { quote, quantity, orderKey: teamOrderKey(quote) }
-	const buyer = signedIn ? customer : guest
-	const created = Math.floor(Date.now() / 1000)
-	const input: TeamCheckoutRequest = signedIn
-		? {
-				...terms,
-				action: 'team-checkout',
-				attempt: id,
-				userId,
-				organizationId,
-				customerId,
-				expiresAt: created + 1860,
-			}
-		: {
-				...terms,
-				action: 'team-signup-checkout',
-				signupIntentId: intentId,
-				attempt: 2,
-				email: guestEmail,
-				expiresAt: created + 1860,
-			}
-	const params = hostedTeamCheckout(input, buyer.id)
-	const amounts = { amount_total: quote.totalCents, amount_subtotal: quote.totalCents, currency: 'usd' }
-	const line = { ...amounts, amount_discount: 0, quantity, price }
-	const session = {
-		...f.session,
-		...amounts,
-		...params,
-		created,
-		total_details: { amount_discount: 0, amount_tax: 0, amount_shipping: null },
-		line_items: { has_more: false, data: [line] },
-	}
-	const resume = { ...input, sessionId: session.id }
-	const cleanup = {
-		...terms,
-		sessionId: session.id,
-		customerId: buyer.id,
-		...(signedIn
-			? { action: 'expire-team-checkout', attempt: id, userId, organizationId }
-			: { action: 'expire-team-signup-checkout', signupIntentId: intentId }),
-	}
-	f.readCustomer.mockResolvedValue(buyer)
-	f.createCustomer.mockResolvedValue(buyer)
-	f.readPrice.mockResolvedValue(price)
-	f.open.mockResolvedValue(session)
-	f.lookup.mockResolvedValue(session)
-	f.close.mockResolvedValue({ ...session, status: 'expired', url: null })
-	return { ...f, session, input, resume, cleanup, price, buyer, params, line }
-}
-
 for (const signedIn of [true, false]) {
 	const flow = signedIn ? 'signed-in' : 'guest'
 	it(`team ${flow}: signed origin must match both Stripe return URLs and the portal`, async () => {

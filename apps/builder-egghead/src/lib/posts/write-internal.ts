@@ -405,7 +405,8 @@ async function publicationFields(
 	const access =
 		current.fields.access === update.fields.access
 			? storedAccess(stored, update.fields, eligible)
-			: eligible
+			: eligible ||
+			  (update.fields.access === 'pro' && storedAccess(stored, update.fields, eligible) === 'pro')
 				? update.fields.access
 				: 'free'
 	const state = {

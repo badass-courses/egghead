@@ -13,6 +13,8 @@
     "test/schema/**/*.ts",
     "src/app/oauth/**/*.ts",
     "src/types/human-readable-ids.d.ts",
+    "test/switchb/**/*.ts",
+    "vitest.switchb.config.ts",
     "vitest.workshops.config.ts",
     "vitest.workshops-mysql.config.ts"
   ],
