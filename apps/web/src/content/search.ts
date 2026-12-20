@@ -17,7 +17,7 @@ import {
   doubleEncodedUtf8Variant,
   instructorMatchKey,
   normalizeInstructorDisplayName,
-} from "./encoding";
+} from "@egghead/core/instructor-encoding";
 import {
   instructorNamesByContentId,
   instructorUserIdsForName,

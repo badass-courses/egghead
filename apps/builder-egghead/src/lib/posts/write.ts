@@ -86,7 +86,10 @@ export async function createPost(input: NewPost) {
 		throw new Error('Unauthorized')
 	}
 
-	const data = newPostSchema().parse(input)
+	const data = newPostSchema().parse({
+		...input,
+		videoResourceId: input.videoResourceId?.trim() || undefined,
+	})
 	if (data.videoResourceId) {
 		await requireAttachableVideo(ability, data.videoResourceId)
 	}

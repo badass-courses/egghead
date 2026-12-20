@@ -19,7 +19,7 @@ import {
   instructorMatchKey,
   normalizeInstructorDisplayName,
   repairDoubleEncodedUtf8,
-} from "../apps/web/src/content/encoding";
+} from "@egghead/core/instructor-encoding";
 import {
   SEARCH_CONTENT_TYPE_VALUES,
   legacyTypesenseSearchParameters,

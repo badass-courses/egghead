@@ -15,6 +15,7 @@
     "./erasure-verification": "./src/erasure-verification.ts",
     "./contracts": "./src/contracts.ts",
     "./contracts/content": "./src/contracts/content.ts",
+    "./instructor-encoding": "./src/instructor-encoding.ts",
     "./content": "./src/content.ts",
     "./capability": "./src/capability.ts",
     "./workshops": "./src/workshops.ts"

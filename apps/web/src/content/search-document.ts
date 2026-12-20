@@ -5,7 +5,10 @@ import {
   markdownField,
   stringField,
 } from "./fields";
-import { instructorMatchKey, normalizeInstructorDisplayName } from "./encoding";
+import {
+  instructorMatchKey,
+  normalizeInstructorDisplayName,
+} from "@egghead/core/instructor-encoding";
 import { lessonFreeForeverFromFields } from "./lesson-access";
 import { lessonCanonicalPathForRouteContext } from "./lesson-route-context";
 import {

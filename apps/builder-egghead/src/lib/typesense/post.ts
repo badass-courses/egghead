@@ -8,6 +8,10 @@ import {
 	contentResourceTag,
 } from '@/db/schema'
 import { and, asc, eq, isNull } from 'drizzle-orm'
+import {
+	instructorMatchKey,
+	normalizeInstructorDisplayName,
+} from '@egghead/core/instructor-encoding'
 import { getEggheadResource, getEggheadUserProfile } from '@/lib/egghead'
 import { Post, PostAction } from '@/lib/posts'
 import { getCoursesForPost } from '@/lib/posts/read'
@@ -233,21 +237,27 @@ async function stagedCollection() {
 
 type Resource = typeof contentResource.$inferSelect
 
+const blockedVisibilityStates = new Set([
+	'private',
+	'draft',
+	'deleted',
+	'archived',
+	'unpublished',
+	'trash',
+	'trashed',
+])
+
+function blockedVisibilityState(value: unknown) {
+	return typeof value === 'string' && blockedVisibilityStates.has(value.toLowerCase())
+}
+
 function publicResource(row: Resource | null | undefined) {
 	return (
 		row &&
 		!row.deletedAt &&
 		row.fields?.state === 'published' &&
 		row.fields.visibility === 'public' &&
-		![
-			'private',
-			'draft',
-			'deleted',
-			'archived',
-			'unpublished',
-			'trash',
-			'trashed',
-		].includes(row.fields.visibilityState)
+		!blockedVisibilityState(row.fields.visibilityState)
 	)
 }
 
@@ -277,7 +287,9 @@ async function parentCourses(id: string) {
 			// Sections commonly have no independent publication metadata.
 			const state = parent.fields?.state ?? 'published'
 			const visibility = parent.fields?.visibility ?? 'public'
-			return state === 'published' && visibility === 'public'
+			return state === 'published' &&
+				visibility === 'public' &&
+				!blockedVisibilityState(parent.fields?.visibilityState)
 				? parent.resourceOf
 				: []
 		})
@@ -316,23 +328,6 @@ async function parentCourses(id: string) {
 	return [
 		...new Map(courses.map(({ resource }) => [resource.id, resource])).values(),
 	]
-}
-
-function instructorKey(name: string) {
-	const fold: Record<string, string> = {
-		æ: 'ae',
-		đ: 'd',
-		ł: 'l',
-		ø: 'o',
-		œ: 'oe',
-		ß: 'ss',
-	}
-	const comparable = name
-		.toLowerCase()
-		.normalize('NFD')
-		.replace(/\p{M}/gu, '')
-		.replace(/[æđłøœß]/g, (letter) => fold[letter] ?? letter)
-	return comparable.replace(/[^a-z0-9]/g, '') || comparable
 }
 
 async function searchDocument(id: string) {
@@ -387,8 +382,9 @@ async function searchDocument(id: string) {
 		: [row.createdBy?.name]
 	const instructors = new Map<string, string>()
 	for (const value of names) {
-		const name = value?.trim().replace(/\s+/g, ' ')
-		if (name) instructors.set(instructorKey(name), name)
+		if (!value) continue
+		const name = normalizeInstructorDisplayName(value)
+		if (name) instructors.set(instructorMatchKey(name), name)
 	}
 	const tags = row.tags.flatMap(({ tag }) =>
 		!tag?.deletedAt && typeof tag?.fields?.name === 'string'

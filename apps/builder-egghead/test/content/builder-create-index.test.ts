@@ -94,9 +94,14 @@ const defaults = {
   createdByOrganizationMembershipId: null,
   active: true,
 };
-const users = ["writer", "next", "revoked"].map((id) => ({
+const users = Object.entries({
+  writer: "Test Åuthor",
+  next: "Next Author",
+  revoked: "Revoked Author",
+  imported: "MatÃ\u00adas HernÃ¡ndez",
+}).map(([id, name]) => ({
   id,
-  name: id === "writer" ? "Test Åuthor" : "Next Author",
+  name,
   roles: [
     {
       active: id !== "revoked",
@@ -252,6 +257,23 @@ function published() {
   return PostSchema.parse(row);
 }
 
+function sectionLesson(sectionFields?: Record<string, string>) {
+  const lesson = published();
+  const course = {
+    ...defaults,
+    id: "course",
+    type: "post",
+    createdById: "writer",
+    fields: { ...lesson.fields, slug: "guide", postType: "course" },
+  };
+  rows(contentResource).push(course, { id: "section", type: "section", fields: sectionFields });
+  rows(contentResourceResource).push(
+    { resourceOfId: course.id, resourceId: "section", position: 1 },
+    { resourceOfId: "section", resourceId: lesson.id, position: 1 },
+  );
+  return { lesson, course };
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   vi.stubGlobal("fetch", mocks.blocked);
@@ -334,6 +356,13 @@ describe("Builder creation", () => {
       expect(mocks.send).toHaveBeenCalledWith({ name: "post/created", data: { post: action } });
     },
   );
+
+  it.each(["", "    "])("creates a draft on retry with a blank video ID %j", async (videoResourceId) => {
+    const post = await createPost({ ...input, videoResourceId });
+    expect(post.fields.state).toBe("draft");
+    expect(rows(contentResourceResource)).toEqual([]);
+    expect(mocks.send).toHaveBeenCalledWith({ name: "post/created", data: { post } });
+  });
 
   it("rejects forged identity, foreign video, revoked author and missing permission", async () => {
     rows(contentResource).push({ ...defaults, type: "videoResource", id: "theirs", createdById: "next" });
@@ -463,21 +492,41 @@ describe("staged search writes", () => {
     expect(documents.size).toBe(0);
   });
 
-  it("refreshes section lessons and coauthors when a course is hidden", async () => {
+  it.each(["private", "draft", "deleted", "archived", "unpublished", "trash", "trashed", "Private"])(
+    "excludes sections marked %s from the canonical lesson path",
+    async (visibilityState) => {
+      enableIndex();
+      const { lesson } = sectionLesson({ visibilityState });
+      await refreshPostInTypeSense(lesson.id);
+      expect(documents.get(lesson.id)).toMatchObject({
+        path: "/start",
+        canonicalPath: "/start",
+        courseLinked: false,
+        parentResources: [],
+      });
+    },
+  );
+
+  it("repairs double-encoded imported author names before indexing instructor keys", async () => {
     enableIndex();
     const lesson = published();
-    const course = {
+    rows(contentContributions).push({
       ...defaults,
-      id: "course",
-      type: "post",
-      createdById: "writer",
-      fields: { ...lesson.fields, slug: "guide", postType: "course" },
-    };
-    rows(contentResource).push(course, { id: "section", type: "section" });
-    rows(contentResourceResource).push(
-      { resourceOfId: course.id, resourceId: "section", position: 1 },
-      { resourceOfId: "section", resourceId: lesson.id, position: 1 },
-    );
+      id: "credit",
+      userId: "imported",
+      contentId: lesson.id,
+      contributionTypeId: "author",
+    });
+    await refreshPostInTypeSense(lesson.id);
+    expect(documents.get(lesson.id)).toMatchObject({
+      instructorNames: ["Matías Hernández"],
+      instructorKeys: ["matiashernandez"],
+    });
+  });
+
+  it("refreshes section lessons and coauthors when a course is hidden", async () => {
+    enableIndex();
+    const { lesson, course } = sectionLesson();
     rows(contentContributions).push(
       ...["writer", "next"].map((userId) => ({
         ...defaults,

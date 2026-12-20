@@ -27,7 +27,7 @@ import {
   POST as retiredPost,
   PUT as retiredPut,
 } from "../../src/app/api/retired/[rule]/route";
-import { instructorMatchKey } from "../../src/content/encoding";
+import { instructorMatchKey } from "@egghead/core/instructor-encoding";
 import { instructorFromSearchParams, searchTermFromRoute } from "../../src/content/search-route";
 import {
   escapeLike,
