@@ -1,20 +1,31 @@
+import 'server-only'
+
 import { courseBuilderAdapter, db } from '@/db'
 import {
 	contentContributions,
 	contentResource,
 	contentResourceResource,
+	contentResourceVersion,
 	contributionTypes,
+	users,
 } from '@/db/schema'
-import { Post } from '@/lib/posts'
+import {
+	generateContentHash,
+	NewPostSchema,
+	PostSchema,
+	type NewPost,
+	type Post,
+} from '@/lib/posts'
+import { activeRoles } from '@/server/active-roles'
 import { guid } from '@coursebuilder/utils/guid'
 import slugify from '@sindresorhus/slugify'
-import { eq } from 'drizzle-orm'
-import { z } from 'zod'
+import { and, eq, isNull } from 'drizzle-orm'
 
 import {
 	createEggheadCourse,
 	createEggheadLesson,
 	createEggheadLessonVersion,
+	getEggheadUserProfile,
 } from './egghead'
 import {
 	DatabaseError,
@@ -24,127 +35,186 @@ import {
 import { getPost } from './posts/read'
 import { createNewPostVersion } from './posts-version-query'
 
-const NewPostInputSchema = z.object({
-	title: z.string().min(1, 'Title is required'),
-	videoResourceId: z.string().optional(),
-	postType: z.enum([
-		'lesson',
-		'podcast',
-		'course',
-		'playlist',
-		'article',
-	]),
-	eggheadInstructorId: z.number(),
-	eggheadUserId: z.number(),
-	createdById: z.string(),
-})
+export const usesCourseBuilderPosts = () =>
+	process.env.BUILDER_CB_POSTS === 'true'
 
-export type NewPostInput = z.infer<typeof NewPostInputSchema>
+export class PostWriteRefusal extends Error {
+	constructor(
+		message: string,
+		readonly status: 401 | 403 | 503,
+	) {
+		super(message)
+	}
+}
 
-const TYPES_WITH_LESSONS = ['lesson', 'podcast']
-const TYPES_WITH_PLAYLISTS = ['course', 'playlist']
+export function requirePostCreationOpen() {
+	if (process.env.BUILDER_POST_CREATION_PAUSED === 'true') {
+		throw new PostWriteRefusal('Post creation and reassignment paused', 503)
+	}
+}
+
+export function newPostSchema() {
+	return usesCourseBuilderPosts() ? NewPostSchema.strict() : NewPostSchema
+}
+
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
+
+// The instructor picker lists contributors. A stale role, an admin permission
+// alone or a former assignment does not make someone an eligible author.
+export async function requireAuthor(tx: Transaction, userId: string) {
+	const author = await tx.query.users.findFirst({
+		where: eq(users.id, userId),
+		columns: { id: true },
+		with: { roles: { with: { role: true } } },
+	})
+	if (
+		!author ||
+		author.id !== userId ||
+		!activeRoles(author.roles).some((role) => role.name === 'contributor')
+	) {
+		throw new PostWriteRefusal('Ineligible post author', 403)
+	}
+	const type = await tx.query.contributionTypes.findFirst({
+		where: and(
+			eq(contributionTypes.slug, 'author'),
+			eq(contributionTypes.active, true),
+			isNull(contributionTypes.deletedAt),
+		),
+	})
+	if (!type) throw new Error('Missing active author contribution type')
+	return type.id
+}
+
+type NewPostInput = NewPost & { createdById: string }
+type Video = Awaited<
+	ReturnType<typeof courseBuilderAdapter.getVideoResource>
+> | null
 
 export async function writeNewPostToDatabase(
 	input: NewPostInput,
 ): Promise<Post> {
-	try {
-		const validatedInput = NewPostInputSchema.parse(input)
-		const {
+	requirePostCreationOpen()
+	if (usesCourseBuilderPosts()) return createCourseBuilderDraft(input)
+
+	const profile = await getEggheadUserProfile(input.createdById)
+	if (!profile?.instructor?.id) {
+		throw new PostWriteRefusal(
+			'Unauthorized: egghead instructor profile not found',
+			401,
+		)
+	}
+	return createLegacyPost({
+		...input,
+		eggheadInstructorId: profile.instructor.id,
+		eggheadUserId: profile.id,
+	})
+}
+
+async function createCourseBuilderDraft({
+	createdById,
+	title,
+	postType,
+	videoResourceId,
+}: NewPostInput) {
+	return db.transaction(async (tx) => {
+		const contributionTypeId = await requireAuthor(tx, createdById)
+		const suffix = guid()
+		const id = `post_${suffix}`
+		const fields = {
 			title,
-			videoResourceId,
 			postType,
-			eggheadInstructorId,
-			eggheadUserId,
-			createdById,
-		} = validatedInput
-
-		const postGuid = guid()
-		const newPostId = `post_${postGuid}`
-
-		// Step 1: Get video resource if needed
-		let videoResource = null
+			slug: `${slugify(title)}~${suffix}`,
+			state: 'draft',
+			visibility: 'public',
+			access: postType === 'course' ? 'pro' : 'free',
+		}
+		await tx
+			.insert(contentResource)
+			.values({ id, type: 'post', createdById, fields })
+		await tx.insert(contentContributions).values({
+			id: `cc-${suffix}`,
+			userId: createdById,
+			contentId: id,
+			contributionTypeId,
+		})
 		if (videoResourceId) {
-			try {
-				videoResource =
-					await courseBuilderAdapter.getVideoResource(videoResourceId)
-			} catch (error) {
-				throw new ExternalServiceError(
-					'egghead',
-					'fetch video resource',
-					error,
-					{ videoResourceId },
-				)
-			}
+			await tx
+				.insert(contentResourceResource)
+				.values({ resourceOfId: id, resourceId: videoResourceId })
 		}
 
-		// Step 2: Create external egghead resources
-		const { eggheadLessonId, eggheadPlaylistId } =
-			await createExternalResources({
-				title,
-				postGuid,
-				postType,
-				eggheadInstructorId,
-				eggheadUserId,
-				videoResource,
-			})
+		// getPost initializes missing versions outside this transaction.
+		const post = PostSchema.parse(
+			await tx.query.contentResource.findFirst({
+				where: eq(contentResource.id, id),
+				with: { resources: { with: { resource: true } }, tags: true },
+			}),
+		)
+		const currentVersionId = `version~${generateContentHash(post)}`
+		await tx.insert(contentResourceVersion).values({
+			id: currentVersionId,
+			resourceId: id,
+			versionNumber: 1,
+			fields,
+			createdById,
+		})
+		await tx
+			.update(contentResource)
+			.set({ currentVersionId })
+			.where(eq(contentResource.id, id))
+		return { ...post, currentVersionId }
+	})
+}
 
+const TYPES_WITH_LESSONS = ['lesson', 'podcast']
+const TYPES_WITH_PLAYLISTS = ['course', 'playlist']
+
+async function createLegacyPost(
+	input: NewPostInput & { eggheadInstructorId: number; eggheadUserId: number },
+): Promise<Post> {
+	const { title, videoResourceId, postType, createdById } = input
+	const postGuid = guid()
+	let videoResource: Video = null
+	if (videoResourceId) {
 		try {
-			// Step 3: Create the core post
-			const post = await createCorePost({
-				newPostId,
-				title,
-				postGuid,
-				postType,
-				createdById,
-				eggheadLessonId,
-				eggheadPlaylistId,
-			})
-
-			// Step 4: Handle contributions
-			await handleContributions({
-				createdById,
-				postId: post.id,
-				postGuid,
-			})
-
-			// Step 5: Update external systems
-			await updateExternalSystems({
-				post,
-				postType,
-				eggheadLessonId,
-				videoResource,
-			})
-
-			// Step 6: Create version
-			await createNewPostVersion(post)
-			if (eggheadLessonId) {
-				await createEggheadLessonVersion(eggheadLessonId, 'Initial version')
-			}
-
-			return post
+			videoResource =
+				await courseBuilderAdapter.getVideoResource(videoResourceId)
 		} catch (error) {
-			// If core post creation fails, clean up external resources
-			await cleanupExternalResources({
-				postType,
-				eggheadLessonId,
-				eggheadPlaylistId,
-			})
-
-			if (error instanceof PostCreationError) {
-				throw error
-			}
-
-			throw new PostCreationError('Failed to create post', error, {
-				input: validatedInput,
+			throw new ExternalServiceError('egghead', 'fetch video resource', error, {
+				videoResourceId,
 			})
 		}
+	}
+	const { eggheadLessonId, eggheadPlaylistId } = await createExternalResources({
+		...input,
+		postGuid,
+		videoResource,
+	})
+	try {
+		const post = await createCorePost({
+			newPostId: `post_${postGuid}`,
+			title,
+			postGuid,
+			postType,
+			createdById,
+			eggheadLessonId,
+			eggheadPlaylistId,
+		})
+		await handleContributions({ createdById, postId: post.id, postGuid })
+		await updateExternalSystems({
+			post,
+			postType,
+			eggheadLessonId,
+			videoResource,
+		})
+		await createNewPostVersion(post)
+		if (eggheadLessonId) {
+			await createEggheadLessonVersion(eggheadLessonId, 'Initial version')
+		}
+		return post
 	} catch (error) {
-		if (error instanceof z.ZodError) {
-			throw new PostCreationError('Invalid input for post creation', error, {
-				input,
-			})
-		}
-		throw error
+		if (error instanceof PostCreationError) throw error
+		throw new PostCreationError('Failed to create post', error)
 	}
 }
 
@@ -161,10 +231,10 @@ async function createExternalResources({
 	postType: string
 	eggheadInstructorId: number
 	eggheadUserId: number
-	videoResource: any
+	videoResource: Video
 }) {
-	const isLessonType = TYPES_WITH_LESSONS.includes(postType as any)
-	const isPlaylistType = TYPES_WITH_PLAYLISTS.includes(postType as any)
+	const isLessonType = TYPES_WITH_LESSONS.includes(postType)
+	const isPlaylistType = TYPES_WITH_PLAYLISTS.includes(postType)
 
 	let eggheadLessonId: number | null = null
 	let eggheadPlaylistId: number | null = null
@@ -301,9 +371,9 @@ async function updateExternalSystems({
 	post: Post
 	postType: string
 	eggheadLessonId: number | null
-	videoResource: any
+	videoResource: Video
 }) {
-	const isLessonType = TYPES_WITH_LESSONS.includes(postType as any)
+	const isLessonType = TYPES_WITH_LESSONS.includes(postType)
 
 	try {
 		if (isLessonType && eggheadLessonId && videoResource) {
@@ -316,33 +386,5 @@ async function updateExternalSystems({
 			postId: post.id,
 			postType,
 		})
-	}
-}
-
-async function cleanupExternalResources({
-	postType,
-	eggheadLessonId,
-	eggheadPlaylistId,
-}: {
-	postType: string
-	eggheadLessonId?: number | null
-	eggheadPlaylistId?: number | null
-}) {
-	const isLessonType = TYPES_WITH_LESSONS.includes(postType)
-	const isPlaylistType = TYPES_WITH_PLAYLISTS.includes(postType)
-
-	try {
-		if (isLessonType && eggheadLessonId) {
-			// TODO: Implement egghead lesson cleanup
-			console.log('Cleaning up egghead lesson:', eggheadLessonId)
-		}
-
-		if (isPlaylistType && eggheadPlaylistId) {
-			// TODO: Implement egghead playlist cleanup
-			console.log('Cleaning up egghead playlist:', eggheadPlaylistId)
-		}
-	} catch (error) {
-		// Log cleanup errors but don't throw - we're already handling another error
-		console.error('Failed to cleanup external resources:', error)
 	}
 }

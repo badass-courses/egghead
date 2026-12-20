@@ -6,7 +6,7 @@ import {
   comparableInstructorName,
   instructorMatchKey,
   normalizeInstructorDisplayName,
-} from "./encoding";
+} from "@egghead/core/instructor-encoding";
 import { publishedResourceSql } from "./publication";
 import type { LegacySearchIndexDocument } from "./search-document";
 import {

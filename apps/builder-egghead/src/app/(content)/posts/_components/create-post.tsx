@@ -4,12 +4,10 @@ import { useRouter } from 'next/navigation'
 import { createAppAbility } from '@/ability'
 import { PostUploader } from '@/app/(content)/posts/_components/post-uploader'
 import { NewResourceWithVideoForm } from '@/components/resources-crud/new-resource-with-video-form'
-import { EggheadApiError } from '@/errors/egghead-api-error'
 import { PostType } from '@/lib/posts'
 import { createPost } from '@/lib/posts-query'
 import { getVideoResource } from '@/lib/video-resource-query'
 import { api } from '@/trpc/react'
-import { signOut } from 'next-auth/react'
 import pluralize from 'pluralize'
 
 import {
@@ -40,25 +38,11 @@ export function CreatePost() {
 							`/${pluralize(resource.type)}/${resource.fields?.slug || resource.id}/edit`,
 						)
 					}}
-					createResource={async ({ title, videoResourceId, postType }) => {
-						try {
-							return ContentResourceSchema.parse(
-								await createPost({
-									title,
-									videoResourceId,
-									postType,
-								}),
-							)
-						} catch (error) {
-							console.error('error creating post', error)
-							if (error instanceof EggheadApiError && error.status === 403) {
-								signOut()
-								router.push('/sign-in')
-							}
-
-							throw error
-						}
-					}}
+					createResource={async ({ title, videoResourceId, postType }) =>
+						ContentResourceSchema.parse(
+							await createPost({ title, videoResourceId, postType }),
+						)
+					}
 					getVideoResource={getVideoResource}
 					availableResourceTypes={availableMediaTypes}
 				>

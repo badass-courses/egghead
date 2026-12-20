@@ -1,5 +1,18 @@
 import 'server-only'
 
+import { EGGHEAD_TYPESENSE_COLLECTION_SCHEMA } from '@egghead/core/typesense-schema'
+import { db } from '@/db'
+import {
+	contentContributions,
+	contentResource,
+	contentResourceResource,
+	contentResourceTag,
+} from '@/db/schema'
+import { and, asc, eq, isNull } from 'drizzle-orm'
+import {
+	instructorMatchKey,
+	normalizeInstructorDisplayName,
+} from '@egghead/core/instructor-encoding'
 import { getEggheadResource, getEggheadUserProfile } from '@/lib/egghead'
 import { Post, PostAction } from '@/lib/posts'
 import { getCoursesForPost } from '@/lib/posts/read'
@@ -7,6 +20,7 @@ import { getCoursesForPost } from '@/lib/posts/read'
 import { createTypesenseClient, getTypesenseCollectionName } from './client'
 import {
 	TypesenseInstructorSchema,
+	SearchPostFields,
 	TypesensePostSchema,
 	type TypesensePost,
 } from './types'
@@ -17,6 +31,12 @@ import {
  * @param action - The action being performed (publish, save, etc.)
  */
 export async function upsertPostToTypeSense(post: Post, action: PostAction) {
+	if (usesCourseBuilderIndex()) {
+		await refreshPostInTypeSense(post.id)
+		if (post.fields.postType === 'course') await refreshCourseChildren(post.id)
+		return
+	}
+	requireIndexOpen()
 	const client = createTypesenseClient()
 	const collectionName = getTypesenseCollectionName()
 
@@ -114,8 +134,8 @@ export async function upsertPostToTypeSense(post: Post, action: PostAction) {
 			// Check if collection exists first
 			try {
 				await client.collections(collectionName).retrieve()
-			} catch (collectionError: any) {
-				if (collectionError.httpStatus === 404) {
+			} catch (collectionError) {
+				if (isMissing(collectionError)) {
 					console.error(
 						`Typesense collection '${collectionName}' not found. Skipping index operation.`,
 					)
@@ -134,15 +154,14 @@ export async function upsertPostToTypeSense(post: Post, action: PostAction) {
 					}),
 					updated_at_timestamp: post.updatedAt?.getTime() ?? Date.now(),
 				})
-		} catch (error: any) {
+		} catch (error) {
 			console.error('Error upserting post to Typesense index:', error)
 
 			// Check specific error codes
-			const httpStatus =
-				error.httpStatus ||
-				(error.message && error.message.includes('404') ? 404 : null)
-
-			if (httpStatus === 404) {
+			if (
+				isMissing(error) ||
+				(error instanceof Error && error.message.includes('404'))
+			) {
 				console.error(
 					'404 Not Found error. This may indicate the Typesense collection does not exist or is misconfigured.',
 				)
@@ -157,10 +176,375 @@ export async function updatePostInTypeSense(
 	id: string,
 	attributes: Partial<TypesensePost>,
 ) {
+	if (usesCourseBuilderIndex()) {
+		// The old playlist action only knows the numeric lesson ID. Never
+		// patch that key. Refresh the linked children from the stored edges.
+		const parentId = attributes.resources?.[0]?.id
+		if (!parentId) throw new Error('Missing CourseBuilder parent ID')
+		return refreshCourseChildren(parentId)
+	}
+	requireIndexOpen()
 	const client = createTypesenseClient()
+	const name = process.env.TYPESENSE_COLLECTION_NAME
+	if (!name) throw new Error('Missing Typesense collection name')
+	return client.collections(name).documents(id).update(attributes)
+}
 
-	return client
-		.collections(process.env.TYPESENSE_COLLECTION_NAME!)
-		.documents(id)
-		.update(attributes)
+const usesCourseBuilderIndex = () => process.env.BUILDER_CB_INDEX === 'true'
+
+function requireIndexOpen() {
+	if (process.env.BUILDER_INDEX_PAUSED === 'true')
+		throw new Error('Post indexing paused')
+}
+
+function isMissing(error: unknown) {
+	return (
+		error instanceof Object && 'httpStatus' in error && error.httpStatus === 404
+	)
+}
+
+async function stagedCollection() {
+	requireIndexOpen()
+	const name = process.env.BUILDER_TYPESENSE_STAGED_COLLECTION?.trim()
+	if (
+		!name ||
+		!/^[a-zA-Z0-9_-]+$/.test(name) ||
+		[
+			'lessons',
+			'content_production',
+			getTypesenseCollectionName().trim(),
+		].includes(name)
+	) {
+		throw new Error('Configure a separate BUILDER_TYPESENSE_STAGED_COLLECTION')
+	}
+	const collection = createTypesenseClient().collections(name)
+	const schema = await collection.retrieve()
+	const expected = EGGHEAD_TYPESENSE_COLLECTION_SCHEMA
+	const fields = new Map(schema.fields?.map((field) => [field.name, field]))
+	// Refuse aliases and schemas that cannot support the learner queries.
+	if (
+		schema.name !== name ||
+		!schema.enable_nested_fields ||
+		schema.default_sorting_field !== expected.default_sorting_field ||
+		!expected.fields.every((required) => {
+			const field = fields.get(required.name)
+			// Typesense reserves id and can omit it from retrieved schemas.
+			if (!field) return required.name === 'id'
+			return (
+				field.type === required.type &&
+				field.index !== false &&
+				(field.optional ?? false) === (required.optional ?? false) &&
+				(field.facet ?? false) === (required.facet ?? false) &&
+				(required.sort === undefined || field.sort === required.sort)
+			)
+		})
+	) {
+		throw new Error('Incompatible staged Typesense collection')
+	}
+	return collection
+}
+
+type Resource = typeof contentResource.$inferSelect
+
+const blockedVisibilityStates = new Set([
+	'private',
+	'draft',
+	'deleted',
+	'archived',
+	'unpublished',
+	'trash',
+	'trashed',
+])
+
+function blockedVisibilityState(value: unknown) {
+	return typeof value === 'string' && blockedVisibilityStates.has(value.toLowerCase())
+}
+
+function publicResource(
+	row: Pick<Resource, 'deletedAt' | 'fields'> | null | undefined,
+) {
+	return (
+		row &&
+		!row.deletedAt &&
+		row.fields?.state === 'published' &&
+		row.fields.visibility === 'public' &&
+		!blockedVisibilityState(row.fields.visibilityState)
+	)
+}
+
+async function parentCourses(id: string) {
+	const edges = await db.query.contentResourceResource.findMany({
+		where: and(
+			eq(contentResourceResource.resourceId, id),
+			isNull(contentResourceResource.deletedAt),
+		),
+		with: {
+			resourceOf: {
+				with: {
+					resourceOf: {
+						where: isNull(contentResourceResource.deletedAt),
+						with: { resourceOf: true },
+					},
+				},
+			},
+		},
+	})
+	// Match web's direct and section-based route selection, including ties.
+	const courses = edges
+		.flatMap((edge) => {
+			const parent = edge.resourceOf
+			if (!parent || parent.deletedAt) return []
+			if (parent.type !== 'section') return [edge]
+			// Sections commonly have no independent publication metadata.
+			const state = parent.fields?.state ?? 'published'
+			const visibility = parent.fields?.visibility ?? 'public'
+			return state === 'published' &&
+				visibility === 'public' &&
+				!blockedVisibilityState(parent.fields?.visibilityState)
+				? parent.resourceOf
+				: []
+		})
+		.flatMap(({ resourceOf: parent, position }) => {
+			if (
+				!publicResource(parent) ||
+				(parent.type !== 'course' && parent.fields?.postType !== 'course')
+			)
+				return []
+			const slug = parent.fields?.slug
+			if (typeof slug !== 'string' || !slug) return []
+			return [
+				{
+					position,
+					created: parent.createdAt?.getTime() ?? 0,
+					resource: {
+						id: parent.id,
+						type: 'course',
+						path: `/${slug}`,
+						slug,
+						title:
+							typeof parent.fields?.title === 'string'
+								? parent.fields.title
+								: slug,
+						eggheadPlaylistId: parent.fields?.eggheadPlaylistId,
+					},
+				},
+			]
+		})
+	courses.sort(
+		(a, b) =>
+			a.position - b.position ||
+			b.created - a.created ||
+			a.resource.id.localeCompare(b.resource.id),
+	)
+	return [
+		...new Map(courses.map(({ resource }) => [resource.id, resource])).values(),
+	]
+}
+
+async function searchDocument(id: string) {
+	// Avoid getPost's version initialization and its stripping of publication
+	// and access metadata. Only select the public name from the creator.
+	const row = await db.query.contentResource.findFirst({
+		where: eq(contentResource.id, id),
+		with: {
+			createdBy: { columns: { name: true } },
+			contributions: {
+				where: and(
+					eq(contentContributions.active, true),
+					isNull(contentContributions.deletedAt),
+				),
+				with: {
+					contributionType: { columns: { slug: true } },
+					user: { columns: { name: true } },
+				},
+			},
+			tags: { with: { tag: true }, orderBy: asc(contentResourceTag.position) },
+		},
+	})
+	if (!row || !publicResource(row)) return null
+	if (row.id !== id || row.type !== 'post')
+		throw new Error('Invalid post identity')
+	const fields = SearchPostFields.parse(row.fields)
+	const { postType: type, slug, title } = fields
+	const parentResources = type === 'lesson' ? await parentCourses(id) : []
+	const courseLinked = parentResources.length > 0
+	const prefix =
+		type === 'podcast' && fields.contentResourceKind !== 'podcast-show'
+			? fields.podcastShowSlug
+			: parentResources[0]?.slug
+	const path = prefix ? `/${prefix}/${slug}` : `/${slug}`
+	const legacyPaths = {
+		course: [`/courses/${slug}`],
+		lesson: [`/lessons/${slug}`, `/lessons/${slug}/embed`],
+		article: [`/blog/${slug}`],
+		podcast: [`/podcasts/${slug}`],
+	}
+	const credits = row.contributions.filter(
+		(credit) => credit.contributionType?.slug === 'author',
+	)
+	const names = credits.length
+		? credits
+				.sort(
+					(a, b) =>
+						Number(b.userId === row.createdById) -
+							Number(a.userId === row.createdById) || a.id.localeCompare(b.id),
+				)
+				.map((credit) => credit.user?.name)
+		: [row.createdBy?.name]
+	const instructors = new Map<string, string>()
+	for (const value of names) {
+		if (!value) continue
+		const name = normalizeInstructorDisplayName(value)
+		if (name) instructors.set(instructorMatchKey(name), name)
+	}
+	const tags = row.tags.flatMap(({ tag }) =>
+		!tag?.deletedAt && typeof tag?.fields?.name === 'string'
+			? [tag.fields.name]
+			: [],
+	)
+	const pro = fields.isProContent ?? fields.is_pro_content
+	const freeForever =
+		type === 'lesson'
+			? pro != null
+				? !pro
+				: (fields.freeAccess ??
+					fields.free_forever ??
+					(fields.access
+						? fields.access === 'free'
+						: (fields.freeForever ?? false)))
+			: (fields.freeForever ?? false)
+	return {
+		id,
+		type,
+		slug,
+		title,
+		path,
+		canonicalPath: path,
+		legacyPaths: legacyPaths[type],
+		state: 'published',
+		visibility: 'public',
+		body: fields.body ?? '',
+		summary: fields.summary ?? fields.description ?? '',
+		description: fields.description ?? fields.summary ?? '',
+		instructorNames: [...instructors.values()],
+		instructorKeys: [...instructors.keys()],
+		_tags: tags,
+		primaryTagId: fields.primaryTagId,
+		parentResources,
+		courseLinked,
+		freeForever,
+		isProContent:
+			(type === 'course' || courseLinked) &&
+			!freeForever &&
+			(pro ?? fields.access === 'pro'),
+		created_at_timestamp: row.createdAt?.getTime() ?? 0,
+		updated_at_timestamp: row.updatedAt?.getTime() ?? 0,
+		published_at_timestamp: (
+			fields.publishedAt ?? fields.published_at
+		)?.getTime(),
+		eggheadLessonId: fields.eggheadLessonId,
+		eggheadPlaylistId: fields.eggheadPlaylistId,
+	}
+}
+
+async function isPublicPost(id: string) {
+	const row = await db.query.contentResource.findFirst({
+		where: eq(contentResource.id, id),
+		columns: { id: true, type: true, deletedAt: true, fields: true },
+	})
+	return row?.id === id && row.type === 'post' && publicResource(row)
+}
+
+async function removePost(
+	collection: Awaited<ReturnType<typeof stagedCollection>>,
+	id: string,
+) {
+	try {
+		await collection.documents(id).delete()
+	} catch (error) {
+		// Only a missing document is idempotent. A lost collection is a failure.
+		if (!isMissing(error)) throw error
+		await collection.retrieve()
+	}
+}
+
+async function refreshCurrentPost(id: string) {
+	const collection = await stagedCollection()
+	const document = await searchDocument(id)
+	// Parent lookups can overlap an unpublish in another worker.
+	if (!document || !(await isPublicPost(id))) return removePost(collection, id)
+
+	try {
+		await collection.documents().upsert(document)
+	} finally {
+		// A timed-out write may have landed. Verify even on failure and
+		// remove the hit if we can no longer confirm public visibility.
+		const visible = await isPublicPost(id).catch(async (error: unknown) => {
+			await removePost(collection, id)
+			throw error
+		})
+		if (!visible) await removePost(collection, id)
+	}
+}
+
+const refreshes = new Map<string, Promise<void>>()
+
+/** Serialize reads and writes per CB ID in this worker, including deletes. */
+export async function refreshPostInTypeSense(id: string) {
+	if (!usesCourseBuilderIndex()) return
+	const previous = refreshes.get(id) ?? Promise.resolve()
+	// A failed refresh still reports to its caller without blocking a replay.
+	const run = () => refreshCurrentPost(id)
+	const current = previous.then(run, run)
+	refreshes.set(id, current)
+	try {
+		await current
+	} catch (error) {
+		console.error(
+			JSON.stringify({ event: 'builder_index_refresh_failed', resourceId: id }),
+		)
+		throw error
+	} finally {
+		if (refreshes.get(id) === current) refreshes.delete(id)
+	}
+}
+
+async function childrenOf(parentId: string) {
+	return db.query.contentResourceResource.findMany({
+		where: and(
+			eq(contentResourceResource.resourceOfId, parentId),
+			isNull(contentResourceResource.deletedAt),
+		),
+		with: { resource: true },
+	})
+}
+
+/** After course or section edits, rebuild canonical lesson paths by CB ID. */
+export async function refreshCourseChildren(parentId: string) {
+	if (!usesCourseBuilderIndex()) return
+	try {
+		requireIndexOpen()
+		const edges = await childrenOf(parentId)
+		const children = [...edges]
+		for (const { resource } of edges) {
+			if (resource?.type === 'section')
+				children.push(...(await childrenOf(resource.id)))
+		}
+		const ids = new Set(
+			children.flatMap(({ resource }) =>
+				resource?.type === 'post' && resource.fields?.postType === 'lesson'
+					? [resource.id]
+					: [],
+			),
+		)
+		for (const id of ids) await refreshPostInTypeSense(id)
+	} catch (error) {
+		console.error(
+			JSON.stringify({
+				event: 'builder_course_refresh_failed',
+				resourceId: parentId,
+			}),
+		)
+		throw error
+	}
 }

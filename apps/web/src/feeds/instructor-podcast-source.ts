@@ -2,7 +2,7 @@
 // (src/lib/instructor-feed.ts), against the legacy content_production
 // collection the search page already reads.
 
-import { normalizeInstructorDisplayName } from "../content/encoding";
+import { normalizeInstructorDisplayName } from "@egghead/core/instructor-encoding";
 import type { LegacySearchIndexDocument } from "../content/search-document";
 import {
   createEggheadTypesenseSearchClient,

@@ -5,7 +5,7 @@ import * as z from 'zod'
  * Schema for TypeSense instructor data
  */
 export const TypesenseInstructorSchema = z.object({
-	id: z.number().optional(),
+	id: z.union([z.string(), z.number()]).optional(),
 	name: z.string().optional(),
 	first_name: z.string().optional(),
 	last_name: z.string().optional(),
@@ -34,7 +34,7 @@ export const TypesensePostSchema = z.object({
 	instructor_url: z.string().url().optional(),
 	path: z.string().optional(),
 	published_at_timestamp: z.number().nullish(),
-	belongs_to_resource: z.number().nullish(),
+	belongs_to_resource: z.union([z.string(), z.number()]).nullish(),
 	belongs_to_resource_title: z.string().optional(),
 	belongs_to_resource_slug: z.string().optional(),
 	resources: z
@@ -43,7 +43,7 @@ export const TypesensePostSchema = z.object({
 				id: z.string(),
 				title: z.string(),
 				slug: z.string(),
-				eggheadPlaylistId: z.number(),
+				eggheadPlaylistId: z.number().nullish(),
 			}),
 		)
 		.optional(),
@@ -109,3 +109,25 @@ export type TypesensePost = z.infer<typeof TypesensePostSchema>
  * TypeSense instructor type
  */
 export type TypesenseInstructor = z.infer<typeof TypesenseInstructorSchema>
+
+export const SearchPostFields = z.object({
+	title: z.string().min(1),
+	slug: z.string().min(1),
+	postType: z.enum(['lesson', 'course', 'podcast', 'article']),
+	body: z.string().nullish(),
+	description: z.string().nullish(),
+	summary: z.string().nullish(),
+	primaryTagId: z.string().nullish(),
+	podcastShowSlug: z.string().nullish(),
+	contentResourceKind: z.string().nullish(),
+	publishedAt: z.coerce.date().nullish(),
+	published_at: z.coerce.date().nullish(),
+	eggheadLessonId: z.coerce.number().nullish(),
+	eggheadPlaylistId: z.coerce.number().nullish(),
+	isProContent: z.boolean().nullish(),
+	is_pro_content: z.boolean().nullish(),
+	freeAccess: z.boolean().nullish(),
+	free_forever: z.boolean().nullish(),
+	access: z.string().nullish(),
+	freeForever: z.boolean().nullish(),
+})
