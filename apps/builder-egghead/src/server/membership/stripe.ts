@@ -16,7 +16,8 @@ import type { MembershipRequest } from '@egghead/core/membership-request'
 import { isErasureSentinelUser } from '@egghead/core/erasure-sentinel'
 import type { Client, Environment } from './requests'
 import { teamPayment } from './team-checkout'
-import { checkProfile } from './portal'
+import { adoptedPortal } from './adopted-portal'
+import { checkProfile, openPortalSession } from './portal'
 import { runSignupCheckout, runSignupExpire } from './signup'
 
 function refuse(): never {
@@ -165,6 +166,9 @@ export async function runPayment(
 	}
 	if (input.action === 'signup-checkout') return runSignupCheckout(stripe, input, env, destination)
 	if (input.action === 'signup-expire') return runSignupExpire(stripe, input)
+	// An adopted Rails team's customer carries no CB membership tag: its own checks.
+	if (input.action === 'adopted-portal')
+		return adoptedPortal(stripe, input, requestId, await profile(stripe, env, destination), destination)
 	if (input.action === 'customer') {
 		const customer = await stripe.customers.create(
 			{ email: input.email, metadata: membershipCustomerMetadata(input.userId) },
@@ -206,19 +210,11 @@ export async function runPayment(
 			refuse()
 	}
 	if (input.action === 'portal') {
-		if (!subscriptions.data.some((row) => row.id === input.subscriptionId)) refuse()
-		const session = await stripe.billingPortal.sessions.create(
-			{ customer: input.customerId, configuration, return_url: destination.profile },
-			{ idempotencyKey: 'egghead-pro-portal-' + requestId }
-		)
-		if (
-			!session.livemode ||
-			session.customer !== input.customerId ||
-			session.configuration !== configuration ||
-			new URL(session.url).origin !== 'https://billing.stripe.com'
-		)
+		const plan = subscriptions.data.find((row) => row.id === input.subscriptionId)
+		if (!plan) refuse()
+		if (input.flow === 'cancel' && (plan.status === 'canceled' || plan.cancel_at_period_end))
 			refuse()
-		return { url: session.url }
+		return openPortalSession(stripe, input, configuration, destination, 'egghead-pro-portal-' + requestId)
 	}
 	const { price, interval } = priceFor(input.priceId, env)
 	if (price !== input.stripePriceId) refuse()

@@ -59,3 +59,54 @@ export async function setupPortal(stripe: Client, destination: MembershipDestina
 	checkProfile(profile, profile.id, destination)
 	return checkProfile(await api.retrieve(profile.id), profile.id, destination)
 }
+
+export type PortalFlow = 'cancel' | undefined
+
+/** One portal session for one subscription the caller already verified.
+ * A past_due subscription shows no cancel button in Stripe's portal while the
+ * portal can still take a payment, and no configuration changes that (Stripe,
+ * customer portal limitations). The `cancel` flow is Stripe's
+ * subscription_cancel deep link, which always offers cancel, at period end as
+ * configured. Read back the flow as well as the customer and profile.
+ */
+export async function openPortalSession(
+	stripe: Client,
+	input: { customerId: string; subscriptionId: string; flow?: PortalFlow },
+	configuration: string,
+	destination: MembershipDestination,
+	idempotencyKey: string
+) {
+	const cancel = input.flow === 'cancel'
+	const session = await stripe.billingPortal.sessions.create(
+		{
+			customer: input.customerId,
+			configuration,
+			return_url: destination.profile,
+			...(cancel
+				? {
+						flow_data: {
+							type: 'subscription_cancel' as const,
+							subscription_cancel: { subscription: input.subscriptionId },
+							after_completion: {
+								type: 'redirect' as const,
+								redirect: { return_url: destination.profile },
+							},
+						},
+					}
+				: {}),
+		},
+		{ idempotencyKey: cancel ? idempotencyKey + '-cancel' : idempotencyKey }
+	)
+	if (
+		!session.livemode ||
+		session.customer !== input.customerId ||
+		session.configuration !== configuration ||
+		new URL(session.url).origin !== 'https://billing.stripe.com' ||
+		(cancel
+			? session.flow?.type !== 'subscription_cancel' ||
+				session.flow.subscription_cancel?.subscription !== input.subscriptionId
+			: session.flow != null)
+	)
+		refuse()
+	return { url: session.url }
+}

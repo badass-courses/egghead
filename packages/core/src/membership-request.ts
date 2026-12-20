@@ -68,7 +68,25 @@ export type MembershipRequest =
       attempt: string;
       sessionId: string;
     }
-  | { action: "portal"; userId: string; customerId: string; subscriptionId: string }
+  /** `flow: "cancel"` opens Stripe's cancel deep link: a past_due subscription has
+   * no cancel button in the regular portal while it can still take a payment. */
+  | {
+      action: "portal";
+      userId: string;
+      customerId: string;
+      subscriptionId: string;
+      flow?: "cancel" | undefined;
+    }
+  /** The owner of a Rails team CourseBuilder adopted (team seats S5). Web proves the
+   * adoption record and owner binding; the builder proves the Stripe facts and
+   * writes no metadata. */
+  | {
+      action: "adopted-portal";
+      userId: string;
+      customerId: string;
+      subscriptionId: string;
+      flow?: "cancel" | undefined;
+    }
   /** Native signup (CB signup slice 2): a guest with no CB user. The intent
    * id is the only reference; the email names the guest customer only.
    */

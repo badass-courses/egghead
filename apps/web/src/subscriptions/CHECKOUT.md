@@ -57,6 +57,11 @@ Existing sessions retain their original URLs. Keep fulfillment running.
    paid lesson access. Classic links offer sign-in and support without
    restarting guest signup.
 
+The portal cancel flow and the adopted team owner's portal add request fields
+(`flow`, `adopted-portal`). Deploy builder before web: builder's strict request
+schema answers an unknown field with 400, which web shows as the billing
+unavailable notice. Pausing sales never closes either portal.
+
 For rollback pause sales, restore the pilot origin and portal ID in both
 projects and re-enable the login-only flag on web. Builder defaults to
 `https://egghead-web.vercel.app` when its origin is unset. Pilot pricing

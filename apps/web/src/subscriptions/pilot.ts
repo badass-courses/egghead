@@ -123,6 +123,7 @@ export async function membershipPortal(
   customerId: string,
   subscriptionId: string,
   userId: string,
+  flow?: PortalFlow,
 ) {
   const record = await stripe.customers.retrieve(customerId);
   if (
@@ -159,18 +160,57 @@ export async function membershipPortal(
     return null;
   const { configuration, returnUrl } = await membershipPortalConfiguration(stripe);
   if (productionWriterRequested())
-    return builderPortal({ action: "portal", customerId, subscriptionId, userId });
+    return builderPortal({
+      action: "portal",
+      customerId,
+      subscriptionId,
+      userId,
+      ...(flow ? { flow } : {}),
+    });
+  return openPortalSession(stripe, { customerId, subscriptionId, flow }, configuration, returnUrl);
+}
+
+/** Stripe's portal hides cancel on a past_due subscription while it can still take a
+ * payment, whatever the configuration says. The `cancel` flow is the
+ * subscription_cancel deep link, which always offers cancel (at period end, as
+ * the configuration sets). */
+export type PortalFlow = "cancel" | undefined;
+
+export function portalFlowData(subscriptionId: string, flow: PortalFlow, returnUrl: string) {
+  return flow === "cancel"
+    ? {
+        flow_data: {
+          type: "subscription_cancel" as const,
+          subscription_cancel: { subscription: subscriptionId },
+          after_completion: { type: "redirect" as const, redirect: { return_url: returnUrl } },
+        },
+      }
+    : {};
+}
+
+export async function openPortalSession(
+  stripe: StripeClient,
+  input: { customerId: string; subscriptionId: string; flow?: PortalFlow },
+  configuration: string | undefined,
+  returnUrl: string,
+) {
   const session = await stripe.billingPortal.sessions.create({
-    customer: customerId,
-    configuration,
+    customer: input.customerId,
+    ...(configuration ? { configuration } : {}),
     return_url: returnUrl,
+    ...portalFlowData(input.subscriptionId, input.flow, returnUrl),
   });
-  return session.livemode &&
-    session.customer === customerId &&
-    (typeof session.configuration === "string"
-      ? session.configuration
-      : session.configuration?.id) === configuration &&
-    new URL(session.url).origin === "https://billing.stripe.com"
+  const configured =
+    typeof session.configuration === "string" ? session.configuration : session.configuration?.id;
+  // The pinned pilot profile is live; the unconfigured fallback is the test path.
+  return (configuration === undefined || session.livemode) &&
+    session.customer === input.customerId &&
+    (configuration === undefined || configured === configuration) &&
+    new URL(session.url).origin === "https://billing.stripe.com" &&
+    (input.flow === "cancel"
+      ? session.flow?.type === "subscription_cancel" &&
+        session.flow.subscription_cancel?.subscription === input.subscriptionId
+      : session.flow == null)
     ? session.url
     : null;
 }

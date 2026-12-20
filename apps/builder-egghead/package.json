@@ -11,7 +11,7 @@
 		"db:push": "dotenv drizzle-kit push",
 		"db:generate": "dotenv drizzle-kit generate",
 		"db:seed": "dotenv tsx ./src/db/seed.ts",
-		"lint": "eslint .",
+		"lint": "cd ../.. && oxlint --type-aware --deny-warnings apps/builder-egghead",
 		"start": "next start",
 		"typecheck": "tsc --noEmit",
 		"coupons": "dotenv tsx src/scripts/bootstrap-basic-coupons.ts",

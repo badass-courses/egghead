@@ -42,7 +42,8 @@ async function submit(input: MembershipRequest): Promise<unknown> {
     input.action === "signup-checkout" ||
     input.action === "team-checkout" ||
     input.action === "team-signup-checkout" ||
-    input.action === "portal";
+    input.action === "portal" ||
+    input.action === "adopted-portal";
   const body = JSON.stringify(redirect && isMembershipApex() ? { ...input, apex: true } : input);
   const headers = signMembershipRequest(MEMBER_PATH, body, key);
   try {
@@ -144,7 +145,9 @@ export async function expireBuilderCheckout(
   return result.data.status;
 }
 
-export async function builderPortal(input: Extract<MembershipRequest, { action: "portal" }>) {
+export async function builderPortal(
+  input: Extract<MembershipRequest, { action: "portal" | "adopted-portal" }>,
+) {
   const result = z
     .object({
       url: z

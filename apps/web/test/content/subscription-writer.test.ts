@@ -409,9 +409,14 @@ describe("Payments from the production membership writer", () => {
 
   it("signs the expected apex for checkout and portal without supplying a URL", async () => {
     vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead.io");
-    send.mockImplementationOnce(reply(hosted)).mockImplementationOnce(reply({ url: portalUrl }));
+    const adopted = { ...portal, action: "adopted-portal", flow: "cancel" } as const;
+    send
+      .mockImplementationOnce(reply(hosted))
+      .mockImplementationOnce(reply({ url: portalUrl }))
+      .mockImplementationOnce(reply({ url: portalUrl }));
     await builderCheckout(checkout);
     await builderPortal(portal);
+    await builderPortal(adopted);
     const verified = await Promise.all(
       send.mock.calls.map(([url, init]) =>
         verifyMembershipRequest(new Request(url, init), MEMBER_PATH, key),
@@ -420,6 +425,7 @@ describe("Payments from the production membership writer", () => {
     expect(verified.map((row) => row?.input)).toEqual([
       { ...checkout, apex: true },
       { ...portal, apex: true },
+      { ...adopted, apex: true },
     ]);
   });
 

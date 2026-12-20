@@ -12,3 +12,13 @@ export function ManageMembershipButton() {
     </Button>
   );
 }
+
+export function CancelMembershipButton() {
+  const { pending } = useFormStatus();
+
+  return (
+    <Button className="w-full" disabled={pending} type="submit" variant="ghost">
+      {pending ? "Opening Stripe…" : "Cancel Membership"}
+    </Button>
+  );
+}

@@ -21,13 +21,13 @@ import { subscriptionCheckoutReady } from "../../subscriptions/configuration";
 import { individualPricing } from "../../subscriptions/individual-pricing";
 import { productionWriterRequested } from "../../subscriptions/production";
 import { getOwnedTeamSubscription, getTeamMembershipForUser } from "../../subscriptions/team";
-import { manageMembership, signOutOfEgghead, updateProfileName } from "./actions";
+import { cancelMembership, manageMembership, signOutOfEgghead, updateProfileName } from "./actions";
 import {
   CompletionFilterControls,
   completionFilterFromSearchParam,
 } from "./completion-filter-controls";
 import { GithubAccountControl } from "./github-account-control";
-import { ManageMembershipButton } from "./manage-membership-button";
+import { CancelMembershipButton, ManageMembershipButton } from "./manage-membership-button";
 import { ProfileAvatar } from "./profile-avatar";
 import { ShareProfileButton } from "./share-profile-button";
 import { SignOutButton } from "./sign-out-button";
@@ -337,6 +337,14 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                   {formatMembershipDate(membershipBilling.renewsAt)} and will not renew.
                 </p>
               ) : null}
+              {!teammateMembership &&
+              membershipBilling?.pastDue &&
+              !membershipBilling.cancelAtPeriodEnd ? (
+                <p className="mt-3 text-sm font-bold text-rust">
+                  Your last payment did not go through. Update your card under Manage Membership, or
+                  cancel below.
+                </p>
+              ) : null}
             </div>
 
             {hasLibraryMembership && !teammateMembership ? (
@@ -350,9 +358,16 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                   </Link>
                 ) : null}
                 {membershipBilling ? (
-                  <form action={manageMembership}>
-                    <ManageMembershipButton />
-                  </form>
+                  <>
+                    <form action={manageMembership}>
+                      <ManageMembershipButton />
+                    </form>
+                    {membershipBilling.pastDue && !membershipBilling.cancelAtPeriodEnd ? (
+                      <form action={cancelMembership}>
+                        <CancelMembershipButton />
+                      </form>
+                    ) : null}
+                  </>
                 ) : (
                   <p className="max-w-56 text-center text-xs text-muted-foreground">
                     Contact support to manage this access.

@@ -1,5 +1,11 @@
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import { afterEach, expect, it, vi } from "vitest";
+
+const writer = vi.hoisted(() => ({ production: false, portal: vi.fn() }));
+vi.mock("../../src/subscriptions/production", () => ({
+  productionWriterRequested: () => writer.production,
+}));
+vi.mock("../../src/subscriptions/builder-payments", () => ({ builderPortal: writer.portal }));
 import {
   hasOverlappingBilling,
   isIndividualSelection,
@@ -259,4 +265,65 @@ it("requires the dedicated apex profile and exact return URL together", async ()
     configuration: config.id,
     return_url: apex.default_return_url,
   });
+});
+const cancelFlow = (subscription: string) => ({
+  type: "subscription_cancel",
+  subscription_cancel: { subscription },
+});
+const portalSession = {
+  url: "https://billing.stripe.com/p/session/synthetic",
+  customer: customer.id,
+  livemode: true,
+  configuration: config.id,
+};
+it("opens the cancel deep link for a past_due plan and reads the flow back", async () => {
+  const { stripe, open } = fixture();
+  open.mockResolvedValueOnce({ ...portalSession, flow: cancelFlow(plan.id) });
+  expect(await membershipPortal(stripe, customer.id, plan.id, "account", "cancel")).toBe(
+    portalSession.url,
+  );
+  expect(open).toHaveBeenCalledWith({
+    customer: customer.id,
+    configuration: config.id,
+    return_url: returnUrl,
+    flow_data: {
+      type: "subscription_cancel",
+      subscription_cancel: { subscription: plan.id },
+      after_completion: { type: "redirect", redirect: { return_url: returnUrl } },
+    },
+  });
+});
+it.each([
+  ["no cancel flow", "cancel" as const, null],
+  ["a cancel flow for another plan", "cancel" as const, cancelFlow("sub_other")],
+  // A plain session that comes back as a flow is not the session asked for.
+  ["a plain request answered with a flow", undefined, cancelFlow(plan.id)],
+])("refuses a portal session read back with %s", async (_, flow, readback) => {
+  const { stripe, open } = fixture();
+  open.mockResolvedValueOnce({ ...portalSession, flow: readback });
+  expect(await membershipPortal(stripe, customer.id, plan.id, "account", flow)).toBeNull();
+});
+it("asks the production builder for the cancel flow and nothing else", async () => {
+  const { stripe, open } = fixture();
+  writer.production = true;
+  writer.portal.mockResolvedValue(portalSession.url);
+  try {
+    await membershipPortal(stripe, customer.id, plan.id, "account", "cancel");
+    await membershipPortal(stripe, customer.id, plan.id, "account");
+  } finally {
+    writer.production = false;
+  }
+  expect(writer.portal.mock.calls).toEqual([
+    [
+      {
+        action: "portal",
+        customerId: customer.id,
+        subscriptionId: plan.id,
+        userId: "account",
+        flow: "cancel",
+      },
+    ],
+    [{ action: "portal", customerId: customer.id, subscriptionId: plan.id, userId: "account" }],
+  ]);
+  expect(open).not.toHaveBeenCalled();
 });

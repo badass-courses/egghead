@@ -34,6 +34,16 @@ changes ownership at checkout.
   locked state untouched. Final cancellation cannot reactivate the same subscription.
 - Billing ownership is read separately from access eligibility, so an unpaid or canceled owner
   can still open billing. Team beneficiaries do not receive another person's billing portal.
+- A `past_due` member can always cancel. Stripe's portal hides cancel on a `past_due`
+  subscription while it can still take the outstanding invoice, and no portal configuration
+  changes that. The profile shows a Cancel Membership button for a `past_due` plan with no
+  cancel scheduled. It opens Stripe's `subscription_cancel` deep link, which cancels at period
+  end as the portal configuration sets, and the session's flow is read back before redirect.
+- The owner of an adopted Rails team opens billing through the builder's `adopted-portal`
+  action. Web requires an `adopted` handover record and the renewal resolver naming this user
+  as the one owner, and refuses a banned user. The builder requires CourseBuilder to own the
+  Stripe customer now and finally, no CB membership tag, an egghead plan on that customer in
+  `active`, `past_due` or `trialing`, and no tag naming anyone else. It writes no metadata.
 
 ## Capacity reductions
 
