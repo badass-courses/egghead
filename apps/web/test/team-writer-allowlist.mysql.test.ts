@@ -20,6 +20,9 @@ import { closeEggheadDatabase } from "../src/db/adapter";
 import { assertLocalDockerDatabaseUrl, getEggheadMysqlPool } from "../src/db/local-docker";
 import { issueSignupCheckoutLink, teamSignupInbox } from "../src/signup/native-signup-intent-store";
 import { signupIdentityHmac } from "../src/signup/native-signup-runtime";
+import { FixedMessageError, KNOWN_FIXED_ERROR_MESSAGES } from "../src/subscriptions/alerts";
+import { checkoutSubscriptionId } from "../src/subscriptions/checkout-row";
+import { CHECKOUT_RESERVATION_FIELD } from "../src/subscriptions/checkout-reservation";
 import { getMembershipDatabase, getMembershipSqlClient } from "../src/subscriptions/database";
 import { ensurePersonalOrganization } from "../src/subscriptions/personal-organization";
 import { createSubscriptionStore } from "../src/subscriptions/store";
@@ -32,6 +35,7 @@ import {
 } from "../src/subscriptions/team-attempt-store";
 import { fulfillTeamCheckout } from "../src/subscriptions/team-checkout-store";
 import { teamEvidence } from "../src/subscriptions/team-fulfillment";
+import { teamEntryReady } from "../src/subscriptions/team-review";
 import { assertTeamWritesAllowed, teamWritesAllowed } from "../src/subscriptions/write-policy";
 
 // Only `production.ts` is stubbed so `subscriptionWriterOptions()` binds to the
@@ -538,5 +542,452 @@ describe("Constrained membership writer allowlist proof for production team writ
       [organization.id, m2.id, m3.id],
     );
     expect(remainingMemberships).toEqual([]);
+  });
+
+  it("runs both audited manual payment recoveries (resume_fulfillment and no_session_created) after a sales pause while blocking new team starts", async () => {
+    stubProductionEnv({ EGGHEAD_TEAM_WRITES_ENABLED: "1" });
+    expect(teamEntryReady()).toBe(true);
+    expect(teamWritesAllowed()).toBe(true);
+
+    const db = getMembershipDatabase();
+    const pool = getEggheadMysqlPool();
+    const store = createSubscriptionStore(db, Date.now, async () => true);
+    const price = proFixturePrice("annual");
+    const guestQuote = quoteTeam(
+      { interval: "annual", quantity: 3 },
+      { country: "US", mode: "live", pinnedPrice: price.id },
+    );
+    const signedQuote = quoteTeam(
+      { interval: "annual", quantity: 4 },
+      { country: "US", mode: "live", pinnedPrice: price.id },
+    );
+    assert.ok(guestQuote && signedQuote);
+
+    const suffix = randomBytes(8).toString("hex");
+    const now = new Date();
+
+    // 1. Before sales pause: park a paid guest order (pay_parked) and leave a
+    //    signed-in lost-create order stuck in pay_opening.
+    const guestEmail = `paused-resume-${suffix}@example.invalid`;
+    const guestHmac = await signupIdentityHmac(guestEmail);
+    const link = await issueSignupCheckoutLink(db, {
+      identityHmac: guestHmac,
+      emailNormalized: guestEmail,
+      now,
+    });
+    assert.equal(link.kind, "issued");
+    const guestReserved = await reservePaymentAttempt(db, {
+      buyer: { kind: "guest", linkToken: link.linkToken },
+      email: guestEmail,
+      order: { kind: "team", quote: guestQuote },
+      now,
+    });
+    assert.equal(guestReserved.kind, "create");
+    const guestAttempt = guestReserved.attempt;
+    const guestExpiresAt = await pinTeamExpiry(db, guestAttempt, undefined, () => now);
+    assert.ok(guestExpiresAt);
+
+    const guestOrder = paidTeam(guestQuote, undefined, guestAttempt.intentId, guestEmail, suffix);
+    const guestObservation = {
+      attemptId: guestAttempt.pin.id,
+      orderKey: guestAttempt.pin.orderKey,
+      sessionId: guestOrder.session.id,
+      quantity: guestQuote.quantity,
+      totalCents: guestQuote.totalCents,
+      pinnedPrice: guestQuote.pinnedPrice,
+      mode: "live" as const,
+      currency: guestQuote.currency,
+    };
+    expect(
+      await advancePaymentAttempt(
+        db,
+        guestAttempt,
+        {
+          kind: "readback",
+          session: {
+            ...guestObservation,
+            status: "open",
+            paymentStatus: "unpaid",
+            expiresAt: guestExpiresAt,
+          },
+        },
+        now,
+      ),
+    ).toBe("pay_open");
+    expect(
+      await advancePaymentAttempt(
+        db,
+        guestAttempt,
+        {
+          kind: "readback",
+          session: { ...guestObservation, status: "complete", paymentStatus: "paid" },
+        },
+        now,
+      ),
+    ).toBe("paid_pending");
+    expect(
+      await advancePaymentAttempt(
+        db,
+        guestAttempt,
+        { kind: "parked", sessionId: guestOrder.session.id },
+        now,
+      ),
+    ).toBe("pay_parked");
+
+    const ownerId = `paused-owner-${suffix}`;
+    const ownerEmail = `paused-owner-${suffix}@example.invalid`;
+    await pool.query(
+      "INSERT INTO egghead_User (id,email,fields,emailVerified) VALUES (?,?,JSON_OBJECT(),UTC_TIMESTAMP(3))",
+      [ownerId, ownerEmail],
+    );
+    const { organization } = await ensurePersonalOrganization({ id: ownerId, email: ownerEmail });
+    const stuckReserved = await reservePaymentAttempt(db, {
+      buyer: { kind: "signed", userId: ownerId, organizationId: organization.id },
+      email: ownerEmail,
+      order: { kind: "team", quote: signedQuote },
+      now,
+    });
+    assert.equal(stuckReserved.kind, "create");
+
+    // Seed a fresh signed-in buyer who will try to start a new team checkout after pause
+    const freshOwnerId = `paused-fresh-${suffix}`;
+    const freshOwnerEmail = `paused-fresh-${suffix}@example.invalid`;
+    await pool.query(
+      "INSERT INTO egghead_User (id,email,fields,emailVerified) VALUES (?,?,JSON_OBJECT(),UTC_TIMESTAMP(3))",
+      [freshOwnerId, freshOwnerEmail],
+    );
+    const { organization: freshOrg } = await ensurePersonalOrganization({
+      id: freshOwnerId,
+      email: freshOwnerEmail,
+    });
+
+    // 2. Pause new team sales while keeping EGGHEAD_TEAM_WRITES_ENABLED=1.
+    vi.stubEnv("EGGHEAD_TEAM_CHECKOUT_ENABLED", undefined);
+    expect(teamEntryReady()).toBe(false);
+    expect(teamWritesAllowed()).toBe(true);
+
+    // New team checkout starts are refused while paused.
+    expect(
+      await reservePaymentAttempt(db, {
+        buyer: { kind: "signed", userId: freshOwnerId, organizationId: freshOrg.id },
+        email: freshOwnerEmail,
+        order: { kind: "team", quote: signedQuote },
+        now,
+      }),
+    ).toEqual({ kind: "blocked" });
+
+    // 3. Recovery A (after sales pause): resume_fulfillment on the parked paid order,
+    //    then fulfill, reconcile, and prove the owner seat is granted.
+    expect(
+      await advancePaymentAttempt(
+        db,
+        guestAttempt,
+        {
+          kind: "review",
+          proof: {
+            outcome: "resume_fulfillment",
+            sessionId: guestOrder.session.id,
+            reviewer: "op_lockjaw",
+            reason: "case_paused_resume_fulfillment",
+          },
+        },
+        now,
+      ),
+    ).toBe("paid_pending");
+
+    const resumeAudit = await queryRows(
+      "SELECT attemptId, outcome, reviewer, reason FROM egghead_PaymentResolution WHERE attemptId = ?",
+      [guestAttempt.pin.id],
+    );
+    expect(resumeAudit).toEqual([
+      {
+        attemptId: guestAttempt.pin.id,
+        outcome: "resume_fulfillment",
+        reviewer: "op_lockjaw",
+        reason: "case_paused_resume_fulfillment",
+      },
+    ]);
+
+    const guestSignedRef = {
+      id: guestOrder.session.id,
+      customer: guestOrder.customer.id,
+      subscription: guestOrder.subscription.id,
+      metadata: {
+        ...guestOrder.session.metadata,
+        egghead_team_evidence: teamEvidence({
+          ...guestOrder.expanded,
+          invoice: guestOrder.invoice.id,
+        }),
+      },
+      amount_total: guestOrder.session.amount_total,
+      amount_subtotal: guestOrder.session.amount_subtotal,
+      status: guestOrder.session.status,
+      payment_status: guestOrder.session.payment_status,
+      currency: guestOrder.session.currency,
+      livemode: true,
+    };
+    const guestDeps = fulfillmentDeps(db, false);
+    const fulfilled = await fulfillTeamCheckout(
+      guestSignedRef,
+      guestOrder.snapshot,
+      guestOrder.expanded,
+      guestDeps,
+    );
+    expect(
+      await fulfillTeamCheckout(
+        guestSignedRef,
+        guestOrder.snapshot,
+        guestOrder.expanded,
+        guestDeps,
+      ),
+    ).toEqual(fulfilled);
+
+    const reconciled = await store.reconcile(guestOrder.snapshot, {
+      owner: "cb",
+      stripeCustomerId: guestOrder.customer.id,
+    });
+    expect(reconciled).toMatchObject({
+      status: "applied",
+      subscriptionId: fulfilled.subscriptionId,
+      assignedSeats: 1,
+    });
+
+    const roster = await getOwnedTeamSubscription(fulfilled.userId);
+    expect(roster).toMatchObject({
+      id: fulfilled.subscriptionId,
+      ownerId: fulfilled.userId,
+      ownerHasSeat: true,
+      usedSeats: 1,
+      availableSeats: 2,
+      totalSeats: 3,
+    });
+    const [fulfilledIntent] = await queryRows(
+      "SELECT state FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
+      [guestHmac],
+    );
+    expect(fulfilledIntent).toEqual({ state: "pay_fulfilled" });
+
+    // 4. Recovery B (after sales pause, past 23h): no_session_created clears the
+    //    stuck pay_opening attempt and org reservation mirror, while new starts remain blocked.
+    const after23h = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+    expect(
+      await advancePaymentAttempt(
+        db,
+        stuckReserved.attempt,
+        {
+          kind: "review",
+          proof: {
+            outcome: "no_session_created",
+            checkoutKey: paymentKeys(stuckReserved.attempt).checkout,
+            verifiedAt: after23h,
+            reviewer: "op_lockjaw",
+            reason: "case_paused_no_session_created",
+          },
+        },
+        after23h,
+      ),
+    ).toBe("pay_expired");
+
+    const noSessionAudit = await queryRows(
+      "SELECT attemptId, outcome, reviewer, reason FROM egghead_PaymentResolution WHERE attemptId = ?",
+      [stuckReserved.attempt.pin.id],
+    );
+    expect(noSessionAudit).toEqual([
+      {
+        attemptId: stuckReserved.attempt.pin.id,
+        outcome: "no_session_created",
+        reviewer: "op_lockjaw",
+        reason: "case_paused_no_session_created",
+      },
+    ]);
+
+    const [expiredIntent] = await queryRows(
+      "SELECT state FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
+      [stuckReserved.attempt.identityHmac],
+    );
+    expect(expiredIntent).toEqual({ state: "pay_expired" });
+
+    const [orgRow] = await queryRows("SELECT fields FROM egghead_Organization WHERE id = ?", [
+      organization.id,
+    ]);
+    const orgFields = z.record(z.string(), z.unknown()).parse(orgRow?.["fields"] ?? {});
+    expect(orgFields[CHECKOUT_RESERVATION_FIELD]).toBeUndefined();
+
+    // Even after releasing the stuck attempt, new team starts remain blocked while paused.
+    expect(
+      await reservePaymentAttempt(db, {
+        buyer: { kind: "signed", userId: ownerId, organizationId: organization.id },
+        email: ownerEmail,
+        order: { kind: "team", quote: signedQuote },
+        now: after23h,
+      }),
+    ).toEqual({ kind: "blocked" });
+  });
+
+  it("fails closed without mutating attempt state when EGGHEAD_TEAM_WRITES_ENABLED is unset mid-flight, then delivers on replay once restored with sales still paused", async () => {
+    stubProductionEnv({ EGGHEAD_TEAM_WRITES_ENABLED: "1" });
+    expect(teamEntryReady()).toBe(true);
+
+    const db = getMembershipDatabase();
+    const store = createSubscriptionStore(db, Date.now, async () => true);
+    const price = proFixturePrice("annual");
+    const quote = quoteTeam(
+      { interval: "annual", quantity: 3 },
+      { country: "US", mode: "live", pinnedPrice: price.id },
+    );
+    assert.ok(quote);
+
+    const suffix = randomBytes(8).toString("hex");
+    const email = `incident-replay-${suffix}@example.invalid`;
+    const now = new Date();
+    const identityHmac = await signupIdentityHmac(email);
+
+    // 1. Open and pay a team order while sales are live.
+    const link = await issueSignupCheckoutLink(db, { identityHmac, emailNormalized: email, now });
+    assert.equal(link.kind, "issued");
+    const reserved = await reservePaymentAttempt(db, {
+      buyer: { kind: "guest", linkToken: link.linkToken },
+      email,
+      order: { kind: "team", quote },
+      now,
+    });
+    assert.equal(reserved.kind, "create");
+    const { attempt } = reserved;
+    const expiresAt = await pinTeamExpiry(db, attempt, undefined, () => now);
+    assert.ok(expiresAt);
+
+    const order = paidTeam(quote, undefined, attempt.intentId, email, suffix);
+    const observation = {
+      attemptId: attempt.pin.id,
+      orderKey: attempt.pin.orderKey,
+      sessionId: order.session.id,
+      quantity: quote.quantity,
+      totalCents: quote.totalCents,
+      pinnedPrice: quote.pinnedPrice,
+      mode: "live" as const,
+      currency: quote.currency,
+    };
+    expect(
+      await advancePaymentAttempt(
+        db,
+        attempt,
+        {
+          kind: "readback",
+          session: { ...observation, status: "open", paymentStatus: "unpaid", expiresAt },
+        },
+        now,
+      ),
+    ).toBe("pay_open");
+    expect(
+      await advancePaymentAttempt(
+        db,
+        attempt,
+        {
+          kind: "readback",
+          session: { ...observation, status: "complete", paymentStatus: "paid" },
+        },
+        now,
+      ),
+    ).toBe("paid_pending");
+
+    const [beforeIncident] = await queryRows(
+      "SELECT state, sessionId, attempt, attemptOrder FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
+      [identityHmac],
+    );
+    expect(beforeIncident).toEqual({
+      state: "paid_pending",
+      sessionId: order.session.id,
+      attempt: attempt.attempt,
+      attemptOrder: attempt.pin.raw,
+    });
+
+    const signedRef = {
+      id: order.session.id,
+      customer: order.customer.id,
+      subscription: order.subscription.id,
+      metadata: {
+        ...order.session.metadata,
+        egghead_team_evidence: teamEvidence({ ...order.expanded, invoice: order.invoice.id }),
+      },
+      amount_total: order.session.amount_total,
+      amount_subtotal: order.session.amount_subtotal,
+      status: order.session.status,
+      payment_status: order.session.payment_status,
+      currency: order.session.currency,
+      livemode: true,
+    };
+
+    // 2. Incident: sales paused AND EGGHEAD_TEAM_WRITES_ENABLED unset while paid delivery is in flight.
+    vi.stubEnv("EGGHEAD_TEAM_CHECKOUT_ENABLED", undefined);
+    vi.stubEnv("EGGHEAD_TEAM_WRITES_ENABLED", undefined);
+    expect(teamEntryReady()).toBe(false);
+    expect(teamWritesAllowed()).toBe(false);
+
+    let caught: unknown;
+    try {
+      await fulfillTeamCheckout(
+        signedRef,
+        order.snapshot,
+        order.expanded,
+        fulfillmentDeps(db, false),
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(FixedMessageError);
+    assert.ok(caught instanceof FixedMessageError);
+    expect(caught.message).toBe("Team changes are closed");
+    expect(KNOWN_FIXED_ERROR_MESSAGES.has(caught.message)).toBe(true);
+
+    // Attempt state is untouched (not mutated into a broken or terminal state) and no subscription row exists.
+    const [duringIncident] = await queryRows(
+      "SELECT state, sessionId, attempt, attemptOrder FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
+      [identityHmac],
+    );
+    expect(duringIncident).toEqual(beforeIncident);
+
+    const partialSubscriptions = await queryRows(
+      "SELECT id FROM egghead_Subscription WHERE id = ?",
+      [checkoutSubscriptionId(order.subscription.id)],
+    );
+    expect(partialSubscriptions).toEqual([]);
+
+    // 3. Recovery: restore EGGHEAD_TEAM_WRITES_ENABLED=1 while keeping sales paused,
+    //    then replay fulfillment and verify the owner seat is delivered cleanly.
+    vi.stubEnv("EGGHEAD_TEAM_WRITES_ENABLED", "1");
+    expect(teamWritesAllowed()).toBe(true);
+    expect(teamEntryReady()).toBe(false);
+
+    const deps = fulfillmentDeps(db, false);
+    const replayed = await fulfillTeamCheckout(signedRef, order.snapshot, order.expanded, deps);
+    expect(await fulfillTeamCheckout(signedRef, order.snapshot, order.expanded, deps)).toEqual(
+      replayed,
+    );
+
+    const reconciled = await store.reconcile(order.snapshot, {
+      owner: "cb",
+      stripeCustomerId: order.customer.id,
+    });
+    expect(reconciled).toMatchObject({
+      status: "applied",
+      subscriptionId: replayed.subscriptionId,
+      assignedSeats: 1,
+    });
+
+    const roster = await getOwnedTeamSubscription(replayed.userId);
+    expect(roster).toMatchObject({
+      id: replayed.subscriptionId,
+      ownerId: replayed.userId,
+      ownerHasSeat: true,
+      usedSeats: 1,
+      availableSeats: 2,
+      totalSeats: 3,
+    });
+
+    const [afterRecovery] = await queryRows(
+      "SELECT state FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
+      [identityHmac],
+    );
+    expect(afterRecovery).toEqual({ state: "pay_fulfilled" });
   });
 });
