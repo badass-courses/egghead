@@ -50,6 +50,23 @@ const sameIdentity = (a: BridgeGrant, b: BridgeGrant) =>
   a.sourceId === b.sourceId &&
   a.sourceType === b.sourceType &&
   a.entitlementType === b.entitlementType;
+/**
+ * Packet 2 (access-bridge-new-paid) writes a new individual buyer's grant with
+ * no membership, naming the expected one in metadata instead. Only that exact
+ * shape stands in for the membership: the individual flag set to true and the
+ * named membership the expected one. Every other identity field must still
+ * match. Used only to count coverage; packet 1 keeps the strict check, so it
+ * holds such a row as ambiguous and never repairs it.
+ */
+const sameGrantedIdentity = (current: BridgeGrant, expected: BridgeGrant) =>
+  sameIdentity(current, expected) ||
+  (current.organizationMembershipId === null &&
+    current.metadata["bridgeNewPaidIndividual"] === true &&
+    current.metadata["bridgeMembershipId"] === expected.organizationMembershipId &&
+    sameIdentity(
+      Object.assign({}, current, { organizationMembershipId: expected.organizationMembershipId }),
+      expected,
+    ));
 export function bridgeWriterOwned(
   row: Pick<BridgeGrant, "sourceType" | "sourceId">,
   snapshot: BridgeSnapshot,
@@ -612,7 +629,7 @@ export async function bridgeMismatch(input: {
       wouldBecomeOpenEnded++;
     if (
       !current ||
-      !sameIdentity(current, expected) ||
+      !sameGrantedIdentity(current, expected) ||
       !sameAccessScope(current, expected) ||
       !bridgeLive(current, inputs.now) ||
       (expected.expiresAt === null

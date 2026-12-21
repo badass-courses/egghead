@@ -15,6 +15,7 @@ import { newPaidFixture, threePaidFixture } from "./access-bridge-new-paid.test"
 import { runAccessBridge } from "./access-bridge";
 import { runNewPaidRollback } from "./access-bridge-new-paid-rollback";
 import { buildNewPaidPlan, freezePaidPlan } from "../apps/web/src/access/access-bridge-new-paid";
+import { buildBridgePlan, bridgeMismatch } from "../apps/web/src/access/access-bridge-plan";
 import {
   applyNewPaidPlan,
   parsePaidReceipt,
@@ -1646,4 +1647,40 @@ await test("rollback preview transaction-start errors leave no live read transac
       }
     }),
   );
+});
+
+await test("physical: the bridge alarm counts a new paid individual packet 2 wrote as granted", async () => {
+  const p = await physical();
+  try {
+    const world = async () => ({
+      rails: p.f.rails,
+      target: p.f.target,
+      snapshot: await readBridgeSnapshot(p.db, false),
+      inputs: Object.assign({}, p.f.inputs, { now: Date.now() }),
+    });
+    // Before packet 2 the buyer has no CourseBuilder account, so no seat to count.
+    const before = (await bridgeMismatch(await world())).paidUnderGrant;
+    const result = await p.apply();
+    assert.equal(result.created, 1);
+    const after = await world();
+    const grant = after.snapshot.entitlements.find(
+      (row) => row.metadata["bridgeNewPaidIndividual"] === true,
+    );
+    assert.ok(grant);
+    assert.equal(grant.organizationMembershipId, null);
+    assert.equal((await bridgeMismatch(after)).paidUnderGrant, before);
+    // Packet 1 leaves it alone.
+    assert.equal(
+      (await buildBridgePlan(after)).ops.some((op) => op.subject.railsUserId === "105"),
+      false,
+    );
+    // The same row without packet 2's individual flag is a gap again.
+    await p.db.execute(
+      "UPDATE egghead_Entitlement SET metadata = JSON_SET(metadata, '$.bridgeNewPaidIndividual', false) WHERE id = ?",
+      [grant.id],
+    );
+    assert.equal((await bridgeMismatch(await world())).paidUnderGrant, before + 1);
+  } finally {
+    await p.db.end();
+  }
 });
