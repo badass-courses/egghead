@@ -22,6 +22,7 @@ vi.mock("../../src/signup/signup-route", async (original) => {
 import {
   checkoutBilling,
   checkoutBillingRefused,
+  exactAccountId,
   lapsedReturnerCleared,
   type LapsedReturnerReaders,
 } from "../../src/subscriptions/lapsed-returner";
@@ -285,34 +286,42 @@ function historyOf(count: number, paid?: object) {
   });
   return stripe;
 }
+const paidOnNew = { ...railsPlan, id: "sub_cb", customer: "cus_new", status: "active" };
+const onNew = { customerId: "cus_new", paidSubscriptionId: "sub_cb", now };
 it.each([
-  [9, "lapsed"],
-  [10, "refused"],
+  ["guest", guest, {}],
+  ["signed-in buyer with no CB customer yet", signedIn, own],
 ] as const)(
-  "%i historical customers: the start and its fulfilment agree (%s)",
-  async (count, expected) => {
-    const paid = { ...railsPlan, id: "sub_cb", customer: "cus_new", status: "active" };
-    const clear = () => readers({ hits: lapsedHit });
-    const start = await checkoutBilling(historyOf(count), email, guest, { readers: clear, now });
-    expect(start).toBe(expected);
-    // Fulfilment reads the new guest customer too: count + 1.
-    const fulfilment = await checkoutBilling(historyOf(count, paid), email, guest, {
-      customerId: "cus_new",
-      paidSubscriptionId: "sub_cb",
-      readers: clear,
-      now,
-    });
-    if (expected === "lapsed") expect(fulfilment).toBe("lapsed");
-    // The read ceiling itself is unchanged: 11 customers at fulfilment refuse.
-    const over = await checkoutBilling(historyOf(10, paid), email, guest, {
-      customerId: "cus_new",
-      paidSubscriptionId: "sub_cb",
-      readers: clear,
-      now,
-    });
-    expect(over).toBe("refused");
+  "9 old customers: the %s start and its fulfilment both clear",
+  async (_name, buyer, account) => {
+    const clear = () => readers({ hits: lapsedHit, ...account });
+    expect(await checkoutBilling(historyOf(9), email, buyer, { readers: clear, now })).toBe(
+      "lapsed",
+    );
+    // Fulfilment also reads the customer the checkout created: 10 in all.
+    expect(
+      await checkoutBilling(historyOf(9, paidOnNew), email, buyer, { ...onNew, readers: clear }),
+    ).toBe("lapsed");
   },
 );
+it.each([
+  ["guest", guest, {}],
+  ["signed-in buyer with no CB customer yet", signedIn, own],
+] as const)(
+  "10 old customers: the %s start refuses, reserving its customer's slot",
+  async (_name, buyer, account) => {
+    const clear = () => readers({ hits: lapsedHit, ...account });
+    expect(await checkoutBilling(historyOf(10), email, buyer, { readers: clear, now })).toBe(
+      "refused",
+    );
+  },
+);
+it("the read ceiling is unchanged: 11 customers at fulfilment refuse", async () => {
+  const clear = () => readers({ hits: lapsedHit });
+  expect(
+    await checkoutBilling(historyOf(10, paidOnNew), email, guest, { ...onNew, readers: clear }),
+  ).toBe("refused");
+});
 it("a signed-in start with its own customer reserves nothing", async () => {
   const account = readers({ hits: lapsedHit, ...own });
   const stripe = historyOf(9);
@@ -359,4 +368,14 @@ it("a stamped fulfilment routes even when the history now reads none", async () 
   expect(await checkoutBilling(stripe, email, signedIn, { ...read, readers: () => failing })).toBe(
     "clear",
   );
+});
+
+it("the account lookup keeps only the exact stored address, after any folded row", () => {
+  const rows = [
+    // The collation folds accents: this row matches the query but is someone else.
+    { id: "folded", email: "r\u00e9turner@example.invalid" },
+    { id: "exact", email },
+  ];
+  expect(exactAccountId(rows, email)).toBe("exact");
+  expect(exactAccountId(rows.slice(0, 1), email)).toBeNull();
 });

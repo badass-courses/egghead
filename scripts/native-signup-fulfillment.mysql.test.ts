@@ -209,6 +209,8 @@ function deps(
     hits?: readonly LegacyIdentityHit[];
     suppressed?: boolean;
     hasMembership?: boolean;
+    /** When the newest legacy-index run completed; default now. */
+    completedAt?: number;
   } = {},
 ): import("../apps/web/src/signup/native-signup-fulfillment").NativeFulfillmentDeps {
   const readers: SignupRouteReaders = {
@@ -224,7 +226,11 @@ function deps(
       ).length > 0,
     legacyIndex: {
       lookup: async () => options.hits ?? [],
-      newestCompletedRun: async () => ({ seq: 1, completedAt: Date.now(), keyFingerprint: "k" }),
+      newestCompletedRun: async () => ({
+        seq: 1,
+        completedAt: options.completedAt ?? Date.now(),
+        keyFingerprint: "k",
+      }),
       keyFingerprint: async () => "k",
     },
   };
@@ -2308,10 +2314,18 @@ function liveSession(buyer: Guest) {
   for (const item of body.subscription.items.data) item.price.livemode = true;
   return body;
 }
-function lapsedPort(buyer: Guest, liveInRails: boolean) {
+function lapsedPort(
+  buyer: Guest,
+  liveInRails: boolean,
+  options: { vanished?: boolean; suppressed?: boolean; completedAt?: number } = {},
+) {
   const railsUserId = parseRailsUserId(railsId());
   assert.ok(railsUserId);
-  const routed = deps({ hits: [{ railsUserId, hasLiveRailsSubscription: liveInRails }] });
+  const routed = deps({
+    hits: [{ railsUserId, hasLiveRailsSubscription: liveInRails }],
+    ...(options.suppressed ? { suppressed: true } : {}),
+    ...(options.completedAt === undefined ? {} : { completedAt: options.completedAt }),
+  });
   const { stripe } = new StripePaymentAdapter({
     stripeToken: "sk_test_synthetic",
     stripeWebhookSecret: "synthetic",
@@ -2322,7 +2336,8 @@ function lapsedPort(buyer: Guest, liveInRails: boolean) {
     has_more: false,
   };
   Object.assign(stripe.customers, {
-    list: async () => ({ data: [{ id: rails }], has_more: false }),
+    // A vanished history: the old Rails customer no longer shows up.
+    list: async () => ({ data: options.vanished ? [] : [{ id: rails }], has_more: false }),
     search: async () => ({ data: [], has_more: false }),
     retrieve: async (id: string) => ({ id, balance: 0 }),
   });
@@ -2405,4 +2420,54 @@ void test("a lapsed guest whose address Rails took back since the start parks wi
   );
   assert.equal((await usersFor(cleared.email)).length, 1);
   assert.equal((await subscriptionsFor(done.userId)).length, 1);
+});
+
+// PR 230 r4 (Opus B1): a guest's history can vanish too. Guest fulfilment
+// routes every paid address on its own, so with no old customer in sight
+// Rails alive, a suppression row or a stale index still parks, writing no
+// user, customer row, seat or grant: what the signed-in stamp covers.
+const vanishedCases: [string, Parameters<typeof lapsedPort>[2] & { live: boolean }][] = [
+  ["Rails alive in the index", { live: true, vanished: true }],
+  ["a suppression row", { live: false, vanished: true, suppressed: true }],
+  ["a stale index", { live: false, vanished: true, completedAt: Date.now() - 73 * 3600_000 }],
+];
+void test("a guest whose old customer vanished still parks on Rails, suppression or a stale index", async () => {
+  const outcomes = await mapInOrder(vanishedCases, async ([name, { live, ...options }]) => {
+    const buyer = await guest(`vanished-${vanishedCases.findIndex(([n]) => n === name)}`);
+    const port = lapsedPort(buyer, live, options);
+    // The billing port itself sees nothing: only routing can catch this.
+    assert.equal(
+      await port.billingOverlap(buyer.email, buyer.customerId, buyer.subscriptionId),
+      false,
+      name,
+    );
+    await rejectsWith(
+      fulfilment.fulfillNativeSignupCheckout(
+        { ...signed(buyer), livemode: true },
+        snapshot(buyer),
+        liveSession(buyer),
+        port,
+      ),
+      "signup-park-rails",
+    );
+    return {
+      name,
+      users: (await usersFor(buyer.email)).length,
+      customers: (
+        await rows("SELECT id FROM egghead_MerchantCustomer WHERE identifier = ?", [
+          buyer.customerId,
+        ])
+      ).length,
+      seats: (
+        await rows("SELECT id FROM egghead_MerchantSubscription WHERE identifier = ?", [
+          buyer.subscriptionId,
+        ])
+      ).length,
+      state: (await state(buyer))?.["state"],
+    };
+  });
+  assert.deepEqual(
+    outcomes,
+    vanishedCases.map(([name]) => ({ name, users: 0, customers: 0, seats: 0, state: "parked" })),
+  );
 });

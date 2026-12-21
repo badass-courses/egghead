@@ -208,8 +208,12 @@ account signs in instead), and a signed-in buyer only when the exact stored addr
 account. The purchase lands on a fresh CB customer, and nothing writes to the old Rails customer.
 A fulfilment that no longer clears refuses (signed in) or parks (guest), with no grant.
 
-Signed-in fulfilment reads the account's stored address, as the start did, never the Stripe
-customer's email. A signed-in start cleared this way stamps its Checkout session
+Signed-in fulfilment reads billing under both the account's stored address and the paying Stripe
+customer's email when they differ. Under the Stripe address any answer but no egghead billing
+refuses, since that history was never routed. Routing reads the stored address only, as the
+start did, so a drifted Stripe email can't refuse a lapsed buyer. A routing read that fails at
+fulfilment holds with `checkout-billing-overlap`; Stripe read errors still retry. A signed-in
+start cleared this way stamps its Checkout session
 (`egghead_lapsed_returner=1`, server-set and on the session only, so renewals never see it); its
 fulfilment runs routing even if the old customers no longer show up and the history reads `none`,
 and holds with `checkout-billing-overlap` when routing refuses or the index is unavailable.

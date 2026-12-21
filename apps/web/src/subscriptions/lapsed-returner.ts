@@ -6,6 +6,7 @@ import { isAsciiEmail, storedEmailIs } from "../signup/stored-email";
 import {
   mysqlSignupRouteReaders,
   resolveMembershipIdentity,
+  SignupRouteReadFailed,
   type SignupRoute,
   type SignupRouteReaders,
 } from "../signup/signup-route";
@@ -36,17 +37,31 @@ export function lapsedReturnerReaders(
 ): LapsedReturnerReaders {
   return {
     ...mysqlSignupRouteReaders(client),
-    // The collation folds case and accents, so only an exact stored address
-    // names the account (PR 172 H3), as in routing's cbUserExists.
     cbUserIdForEmail: async (emailNormalized) => {
-      const rows = await database()
-        .select({ id: users.id, email: users.email })
-        .from(users)
-        .where(eq(users.email, emailNormalized))
-        .limit(5);
-      return rows.find((row) => storedEmailIs(row.email, emailNormalized))?.id ?? null;
+      try {
+        // A few rows, in case the live index lets the collation fold more than
+        // one onto this address. More folded rows than that, none exact, give
+        // null: no account, so the signed-in buyer is refused (fails closed).
+        const rows = await database()
+          .select({ id: users.id, email: users.email })
+          .from(users)
+          .where(eq(users.email, emailNormalized))
+          .limit(5);
+        return exactAccountId(rows, emailNormalized);
+      } catch {
+        throw new SignupRouteReadFailed("cb_user_read_failed");
+      }
     },
   };
+}
+
+/** The collation folds case and accents, so only an exact stored address
+ * names the account (PR 172 H3), as in routing's cbUserExists. */
+export function exactAccountId(
+  rows: readonly { readonly id: string; readonly email: string }[],
+  emailNormalized: string,
+): string | null {
+  return rows.find((row) => storedEmailIs(row.email, emailNormalized))?.id ?? null;
 }
 
 /** Production readers: the membership writer's primary pool. */
@@ -79,12 +94,14 @@ async function routeClears(
         buyer.kind === "signed-in" &&
         (await readers.cbUserIdForEmail(emailNormalized)) === buyer.userId
       );
-    default: {
-      // Compile-time exhaustiveness; an unknown kind at runtime never clears.
-      const unhandled: never = route;
-      return unhandled === null;
-    }
+    default:
+      return neverClears(route);
   }
+}
+
+/** Compile-time exhaustiveness: an unknown route kind at runtime never clears. */
+function neverClears(_route: never): false {
+  return false;
 }
 
 /**

@@ -806,7 +806,10 @@ function commerceStore() {
     }),
   );
   const customers = vi.fn(
-    async (): Promise<{ data: Row[]; has_more: boolean }> => ({ data: [], has_more: false }),
+    async (_query?: { email: string }): Promise<{ data: Row[]; has_more: boolean }> => ({
+      data: [],
+      has_more: false,
+    }),
   );
   const invoices = vi.fn(
     async (_query?: {
@@ -1289,9 +1292,11 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
     expect(done.userId).toBe(buyer.id);
     expect(ports.identity).not.toHaveBeenCalled();
   });
-  // PR 230 r3 (Opus 1): fulfilment routes on the account's stored address,
-  // as the start did, never a Stripe customer email that drifted since.
-  it("a drifted Stripe customer email does not refuse a paid lapsed buyer", async () => {
+  // PR 230 r3 (Opus 1) and r4 (Astra B3): billing is read under both the
+  // account's address and the paying Stripe customer's; routing reads only
+  // the account's, as the start did.
+  const driftedEmail = "drifted@example.invalid";
+  async function paidLapsedOrder() {
     const store = lapsedReturner();
     const orders = simulateBuilder();
     await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
@@ -1299,16 +1304,105 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
     );
     const [hosted] = orders.values();
     if (!hosted) throw new Error("Checkout did not reach Builder");
-    const { signed, expanded, snapshot } = paidOrder(hosted, 1, 15000, 15000);
+    const order = paidOrder(hosted, 1, 15000, 15000);
     store.history.mockImplementation(async (query) => ({
-      data: query?.customer === railsCustomer ? [endedRailsPlan] : [expanded.subscription],
+      data: query?.customer === railsCustomer ? [endedRailsPlan] : [order.expanded.subscription],
       has_more: false,
     }));
-    const drifted = { ...expanded, customer: { ...customer, email: "drifted@example.invalid" } };
+    const drifted = {
+      ...order.expanded,
+      customer: { ...customer, email: driftedEmail },
+    };
+    return { store, ...order, drifted };
+  }
+  it("a drifted Stripe email: routing reads the account's address, never the Stripe one", async () => {
+    const { store, signed, snapshot, drifted } = await paidLapsedOrder();
+    // The old Rails customer is filed under the account's address only.
+    store.customers.mockImplementation(async (query) => ({
+      data: query?.email === buyer.email ? [{ id: railsCustomer }] : [],
+      has_more: false,
+    }));
+    // Rails is alive under the drifted address: routing it there would refuse.
+    const lookup = vi.fn(async (email: string) =>
+      email === driftedEmail
+        ? [{ railsUserId: parseRailsUserId("105"), hasLiveRailsSubscription: true }]
+        : [],
+    );
+    ports.identity.mockImplementation(() => {
+      const data = readers(Date.now(), true);
+      return { ...data, legacyIndex: { ...data.legacyIndex, lookup } };
+    });
     const done = await fulfillMembershipCheckout(signed, snapshot, drifted);
     expect(done.userId).toBe(buyer.id);
     expect(store.subscriptions).toHaveLength(1);
+    expect(lookup.mock.calls.map(([email]) => email)).toEqual([buyer.email]);
+    // Both addresses were read for billing.
+    const listed = new Set(store.customers.mock.calls.map(([query]) => query?.email));
+    expect(listed.has(buyer.email) && listed.has(driftedEmail)).toBe(true);
   });
+  it.each([
+    ["a live plan", { status: "active", ended_at: null }],
+    // Ended, but never routed: no stamp or index check covered that address.
+    ["an ended plan", {}],
+  ] as const)("%s filed only under the Stripe customer's address refuses", async (_name, plan) => {
+    const store = commerceStore();
+    const orders = simulateBuilder();
+    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+      "redirect " + session.url,
+    );
+    const [hosted] = orders.values();
+    if (!hosted) throw new Error("Checkout did not reach Builder");
+    const { signed, expanded, snapshot } = paidOrder(hosted, 1, 15000, 15000);
+    const other = "cus_other_address";
+    store.customers.mockImplementation(async (query) => ({
+      data: query?.email === driftedEmail ? [{ id: other }] : [],
+      has_more: false,
+    }));
+    store.history.mockImplementation(async (query) => ({
+      data:
+        query?.customer === other
+          ? [{ ...endedRailsPlan, id: "sub_other_live", customer: other, ...plan }]
+          : [expanded.subscription],
+      has_more: false,
+    }));
+    const drifted = { ...expanded, customer: { ...customer, email: driftedEmail } };
+    await expect(fulfillMembershipCheckout(signed, snapshot, drifted)).rejects.toMatchObject({
+      code: "checkout-billing-overlap",
+    });
+    expect(store.subscriptions).toHaveLength(0);
+    // The same plan under no address the buyer paid with is no overlap.
+    const done = await fulfillMembershipCheckout(signed, snapshot, expanded);
+    expect(done.userId).toBe(buyer.id);
+  });
+  // PR 230 r4: a routing read that fails at a stamped fulfilment holds for
+  // the desk under the overlap alarm, through the handler's own step wrapper.
+  it.each(["suppression", "account"] as const)(
+    "a stamped fulfilment whose %s read throws holds as checkout-billing-overlap",
+    async (failing) => {
+      const { store, signed, expanded, snapshot } = await stampedOrder();
+      ports.identity.mockImplementation(() => {
+        const data = readers(Date.now(), true);
+        return failing === "suppression"
+          ? {
+              ...data,
+              isSuppressed: async () => {
+                throw new Error("synthetic outage");
+              },
+            }
+          : {
+              ...data,
+              cbUserExists: async () => {
+                throw new Error("synthetic outage");
+              },
+            };
+      });
+      const { captureDataError } = await import("../../src/inngest/subscription-billing");
+      expect(
+        await captureDataError(() => fulfillMembershipCheckout(signed, snapshot, expanded)),
+      ).toEqual({ ok: false, code: "checkout-billing-overlap" });
+      expect(store.subscriptions).toHaveLength(0);
+    },
+  );
   it("a signed-in buyer whose address names another CB account is refused", async () => {
     const store = lapsedReturner();
     // The exact stored row for this address belongs to someone else.
