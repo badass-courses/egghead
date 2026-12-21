@@ -13,15 +13,24 @@ export function isIndividualSelection(offer: unknown, seats: unknown) {
   return offer === "individual" && seats === 1;
 }
 
-/** Stripe list is current but case-sensitive. Search additionally finds old
+/**
+ * Billing this email already has with egghead:
+ * - `overlap`: anything that could still bill or grant (or an incomplete read);
+ * - `ended`: only ended subscriptions, each `canceled` with `ended_at` set, on
+ *   customers with no open or uncollectible invoice and no debit balance. A
+ *   lapsed Rails payer, who may buy again on a fresh CB customer once the
+ *   caller has also checked suppression and the legacy index;
+ * - `none`: no egghead billing at all.
+ *
+ * Stripe list is current but case-sensitive. Search additionally finds old
  * mixed-case spellings. Never reuse a result as proof of identity or ownership.
  */
-export async function hasOverlappingBilling(
+export async function billingOverlap(
   stripe: StripeClient,
   email: string,
   customerId?: string,
   paidSubscriptionId?: string,
-) {
+): Promise<"none" | "ended" | "overlap"> {
   const ids = new Set<string>();
   if (customerId) ids.add(customerId);
   const normalized = email.trim().toLowerCase();
@@ -30,17 +39,17 @@ export async function hasOverlappingBilling(
     exact.map((value) => stripe.customers.list({ email: value, limit: 25 })),
   );
   for (const page of pages) {
-    if (page.has_more) return true;
+    if (page.has_more) return "overlap";
     for (const customer of page.data) ids.add(customer.id);
   }
   const match = await stripe.customers.search({
     query: `email:${JSON.stringify(normalized)}`,
     limit: 25,
   });
-  if (match.has_more) return true;
+  if (match.has_more) return "overlap";
   for (const customer of match.data) ids.add(customer.id);
   // Very large histories and incomplete reads require review before checkout.
-  if (ids.size > 10) return true;
+  if (ids.size > 10) return "overlap";
   const histories = await Promise.all(
     Array.from(ids, async (customer) => ({
       customer,
@@ -48,8 +57,9 @@ export async function hasOverlappingBilling(
     })),
   );
   let foundPurchase = false;
+  const ended = new Set<string>();
   for (const { customer, page } of histories) {
-    if (page.has_more) return true;
+    if (page.has_more) return "overlap";
     for (const sub of page.data) {
       if (
         paidSubscriptionId &&
@@ -61,25 +71,61 @@ export async function hasOverlappingBilling(
         foundPurchase = true;
         continue;
       }
-      // Incomplete, expired attempts never became memberships. A former
-      // subscriber with a canceled plan still uses the existing sales path.
+      // Incomplete, expired attempts never became memberships.
       if (sub.status === "incomplete_expired") continue;
+      if (customer === customerId || sub.items.has_more || sub.items.data.length === 0)
+        return "overlap";
       if (
-        customer === customerId ||
-        sub.items.has_more ||
-        sub.items.data.length === 0 ||
         sub.metadata["site"] === "egghead.io" ||
         sub.metadata["site"] === "egghead" ||
         sub.items.data.some((item) => isEggheadSubscription({ items: { data: [item] } }, {}))
-      )
-        return true;
+      ) {
+        // Ended for good: Stripe never bills or reactivates a canceled
+        // subscription. Everything else, including cancel_at_period_end,
+        // can still bill or still grants Rails access.
+        if (sub.status !== "canceled" || typeof sub.ended_at !== "number") return "overlap";
+        ended.add(customer);
+      }
     }
   }
   // Stripe list can lag a just-completed checkout. Retry the read rather
   // than treating a missing purchase as evidence of no other billing.
   if (paidSubscriptionId && !foundPurchase)
     throw new FixedMessageError("Membership payment not visible yet");
-  return false;
+  if (ended.size === 0) return "none";
+  // An unpaid invoice or a debit balance is money the old customer still owes.
+  const owing = await Promise.all(
+    Array.from(ended, async (customer) => {
+      const [open, uncollectible, record] = await Promise.all([
+        stripe.invoices.list({ customer, status: "open", limit: 1 }),
+        stripe.invoices.list({ customer, status: "uncollectible", limit: 1 }),
+        stripe.customers.retrieve(customer),
+      ]);
+      return (
+        open.data.length > 0 ||
+        open.has_more ||
+        uncollectible.data.length > 0 ||
+        uncollectible.has_more ||
+        record.deleted === true ||
+        typeof record.balance !== "number" ||
+        record.balance > 0
+      );
+    }),
+  );
+  return owing.some(Boolean) ? "overlap" : "ended";
+}
+
+/** True unless the email has no egghead billing or only ended, settled
+ * subscriptions. Callers that act on `ended` (a fresh-customer checkout start)
+ * must use billingOverlap and check suppression and the legacy index too.
+ */
+export async function hasOverlappingBilling(
+  stripe: StripeClient,
+  email: string,
+  customerId?: string,
+  paidSubscriptionId?: string,
+) {
+  return (await billingOverlap(stripe, email, customerId, paidSubscriptionId)) === "overlap";
 }
 
 const disabled = z.object({ enabled: z.literal(false) });

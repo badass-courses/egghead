@@ -38,12 +38,9 @@ import { getCurrentSubscriptionForUser, hasLibraryAccess } from "./status";
 import { subscriptionCheckoutQuantitySchema } from "./team-contracts";
 
 import { productionWriterRequested } from "./production";
-import {
-  isIndividualSelection,
-  hasOverlappingBilling,
-  membershipPortalConfiguration,
-} from "./pilot";
+import { isIndividualSelection, membershipPortalConfiguration } from "./pilot";
 import { PRO_PRODUCT } from "./public-offer";
+import { checkoutBillingRefused } from "./lapsed-returner";
 import { resolveProPrice } from "./volume-price";
 import { resolveCheckoutPrice } from "@coursebuilder/commerce/resolve-checkout-price";
 import { CheckoutCustomerRefusedError, getCheckoutCustomer } from "./checkout-customer";
@@ -426,7 +423,13 @@ export async function createMembershipCheckout(input: {
         eq(merchantCustomer.merchantAccountId, volume?.merchantProduct.merchantAccountId ?? ""),
       ),
     });
-    if (await hasOverlappingBilling(payments.stripe, user.email, customer?.identifier))
+    // A lapsed Rails payer buys on a fresh CB customer only after routing's own
+    // suppression and legacy-index checks also clear the address.
+    if (
+      await checkoutBillingRefused(payments.stripe, user.email, "signed-in", {
+        customerId: customer?.identifier,
+      })
+    )
       return { status: "refused", reason: "billing-elsewhere" } as const;
     await membershipPortalConfiguration(payments.stripe);
   }

@@ -16,6 +16,7 @@ import {
   type builderTeamCheckout,
 } from "../../src/subscriptions/builder-payments";
 import { fulfillMembershipCheckout } from "../../src/subscriptions/checkout-fulfillment";
+import { parseRailsUserId } from "../../src/signup/legacy-identity-index";
 import { fulfillTeamCheckout } from "../../src/subscriptions/team-checkout-store";
 import { personalOrgId } from "../../src/subscriptions/team-attempt-store";
 import { teamEvidence } from "../../src/subscriptions/team-fulfillment";
@@ -799,7 +800,25 @@ function commerceStore() {
   };
   ports.database.mockReturnValue(db);
   const history = vi.fn(
+    async (_query?: { customer: string }): Promise<{ data: Row[]; has_more: boolean }> => ({
+      data: [],
+      has_more: false,
+    }),
+  );
+  const customers = vi.fn(
     async (): Promise<{ data: Row[]; has_more: boolean }> => ({ data: [], has_more: false }),
+  );
+  const invoices = vi.fn(
+    async (_query?: {
+      customer: string;
+      status: string;
+    }): Promise<{
+      data: Row[];
+      has_more: boolean;
+    }> => ({ data: [], has_more: false }),
+  );
+  const retrieve = vi.fn(
+    async (id: string): Promise<Row> => (id === customer.id ? customer : { id, balance: 0 }),
   );
   ports.services.mockReturnValue({
     db,
@@ -833,8 +852,9 @@ function commerceStore() {
           }),
         },
         prices: { retrieve: async () => price },
-        customers: { retrieve: async () => customer, list: empty, search: empty },
+        customers: { retrieve, list: customers, search: empty },
         subscriptions: { list: history },
+        invoices: { list: invoices },
         checkout: {
           sessions: {
             retrieve: async () => ({ ...session, customer: customer.id, status: "open" }),
@@ -843,7 +863,7 @@ function commerceStore() {
       },
     },
   });
-  return { subscriptions, history, table };
+  return { subscriptions, history, table, customers, invoices, retrieve };
 }
 
 type Hosted = ReturnType<typeof hostedTeamCheckout> | ReturnType<typeof hostedMembershipCheckout>;
@@ -1090,6 +1110,112 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
       data: [{ id: "previous", status: "canceled" }],
       has_more: false,
     });
+    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+      "billing-elsewhere",
+    );
+    expect(ports.individual).not.toHaveBeenCalled();
+  });
+
+  // Lapsed Rails payers (returning-rails-payer-path-20261221): an ended plan
+  // on the old Rails customer, nothing owed, and routing clears the address.
+  const railsCustomer = "cus_rails";
+  const endedRailsPlan = {
+    id: "sub_rails_ended",
+    status: "canceled",
+    ended_at: now / 1000 - 86_400,
+    customer: railsCustomer,
+    metadata: {},
+    items: { data: [{ price: { product: price.product, id: "price_rails" } }], has_more: false },
+  };
+  function lapsedReturner(plans: Row[] = [endedRailsPlan]) {
+    const store = commerceStore();
+    store.customers.mockResolvedValue({ data: [{ id: railsCustomer }], has_more: false });
+    store.history.mockImplementation(async (query) => ({
+      data: query?.customer === railsCustomer ? plans : [],
+      has_more: false,
+    }));
+    return store;
+  }
+  it("a lapsed Rails payer buys on CB and is fulfilled, leaving the Rails customer alone", async () => {
+    const store = lapsedReturner();
+    const orders = simulateBuilder();
+    const form = checkoutForm(await pricing());
+    await expect(startSubscriptionCheckout(form)).rejects.toThrow("redirect " + session.url);
+    expect(orders.size).toBe(1);
+    expect(store.invoices).toHaveBeenCalledWith({
+      customer: railsCustomer,
+      status: "open",
+      limit: 1,
+    });
+    expect(store.retrieve).toHaveBeenCalledWith(railsCustomer);
+    expect(ports.identity).toHaveBeenCalled();
+    const [hosted] = orders.values();
+    if (!hosted) throw new Error("Checkout did not reach Builder");
+    const { signed, expanded, snapshot } = paidOrder(hosted, 1, 15000, 15000);
+    // Fulfilment re-reads billing: the new CB plan plus the ended Rails plan.
+    store.history.mockImplementation(async (query) => ({
+      data: query?.customer === railsCustomer ? [endedRailsPlan] : [expanded.subscription],
+      has_more: false,
+    }));
+    const done = await fulfillMembershipCheckout(signed, snapshot, expanded);
+    expect(done.userId).toBe(buyer.id);
+    expect(store.subscriptions).toHaveLength(1);
+  });
+  it.each([
+    [
+      "a live Rails subscription in the legacy index",
+      { live: true, suppressed: false, stale: false },
+    ],
+    ["a suppression row, lifted or not", { live: false, suppressed: true, stale: false }],
+    ["a stale legacy index", { live: false, suppressed: false, stale: true }],
+  ])("refuses an ended plan when routing finds %s", async (_name, options) => {
+    lapsedReturner();
+    ports.identity.mockImplementation(() => {
+      const data = readers(
+        options.stale ? Date.now() - 72 * 60 * 60 * 1000 - 60_000 : Date.now(),
+        true,
+      );
+      return {
+        ...data,
+        isSuppressed: async () => options.suppressed,
+        legacyIndex: {
+          ...data.legacyIndex,
+          lookup: vi.fn(async () =>
+            options.live
+              ? [{ railsUserId: parseRailsUserId("105"), hasLiveRailsSubscription: true }]
+              : [],
+          ),
+        },
+      };
+    });
+    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+      "billing-elsewhere",
+    );
+    expect(ports.individual).not.toHaveBeenCalled();
+  });
+  it.each([
+    [
+      "set to cancel at period end",
+      { status: "active", ended_at: null, cancel_at_period_end: true },
+    ],
+    ["past_due", { status: "past_due", ended_at: null }],
+    ["canceled but not yet ended", { status: "canceled", ended_at: null }],
+  ])("still refuses a Rails plan %s, without asking routing", async (_name, patch) => {
+    const store = lapsedReturner([{ ...endedRailsPlan, ...patch }]);
+    ports.identity.mockClear();
+    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+      "billing-elsewhere",
+    );
+    expect(ports.individual).not.toHaveBeenCalled();
+    expect(store.invoices).not.toHaveBeenCalled();
+    expect(ports.identity).not.toHaveBeenCalled();
+  });
+  it("refuses an ended plan whose customer still owes an invoice", async () => {
+    const store = lapsedReturner();
+    store.invoices.mockImplementation(async (query) => ({
+      data: query?.status === "uncollectible" ? [{ id: "in_old" }] : [],
+      has_more: false,
+    }));
     await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
       "billing-elsewhere",
     );
