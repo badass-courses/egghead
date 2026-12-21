@@ -1,9 +1,17 @@
+import type { Metadata } from "next";
 import Link from "next/link";
 import { Suspense } from "react";
 import { Container } from "@egghead/ui/container";
 import { parseSignInLinkSecret } from "../../../../../signup/signin-link";
+import { teamInviteSignInAvailable } from "../../../../../subscriptions/team-invite-link";
 
-export const metadata = { title: "Join your team | egghead" };
+// The link's secret rides in ?t=, so no request from this page may carry the
+// URL onward (next.config.ts also sends the header).
+export const metadata: Metadata = {
+  title: "Join your team | egghead",
+  robots: { index: false, follow: false },
+  referrer: "no-referrer",
+};
 
 type Props = {
   params: Promise<{ token: string }>;
@@ -15,7 +23,10 @@ type Props = {
  */
 async function JoinTeamAction({ params, searchParams }: Props) {
   const [{ token }, query] = await Promise.all([params, searchParams]);
-  const secret = parseSignInLinkSecret(query["t"]);
+  // Off means no button: a rollback leaves no working join page behind. The
+  // expired note rather than a 404: under this Suspense boundary that would be a
+  // soft 200 (test/routing/not-found-guards.test.ts).
+  const secret = teamInviteSignInAvailable() ? parseSignInLinkSecret(query["t"]) : null;
   return secret ? (
     <form action="/team/invite/join" method="post">
       <input name="t" type="hidden" value={secret} />

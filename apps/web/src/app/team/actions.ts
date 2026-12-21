@@ -21,7 +21,7 @@ import {
   teamInviteMatchesEmail,
   verifyTeamInviteToken,
 } from "../../subscriptions/team-invite-token";
-import { teamInviteSignInAvailable } from "../../subscriptions/team-invite-link";
+import { emailScopedInvite, teamInviteSignInAvailable } from "../../subscriptions/team-invite-link";
 import {
   deferTeamInviteSignIn,
   runtimeTeamInviteSignInDeps,
@@ -110,14 +110,11 @@ export async function requestTeamInviteSignIn(formData: FormData) {
   if (!payload) redirect("/team");
   const invitePath = teamInvitePath(token);
   if (!teamInviteSignInAvailable()) redirect(invitePath);
-  if (!payload.email) redirect(`${invitePath}?error=email-invite-only`);
+  const invite = emailScopedInvite(payload);
+  if (!invite) redirect(`${invitePath}?error=email-invite-only`);
   if ((await getCurrentUser())?.id) redirect(invitePath);
   const accepted = await deferTeamInviteSignIn(
-    {
-      inviteToken: token,
-      invite: { subscriptionId: payload.subscriptionId, email: payload.email },
-      origin: getSiteUrl(),
-    },
+    { inviteToken: token, invite, origin: getSiteUrl() },
     runtimeTeamInviteSignInDeps,
   );
   if (accepted === "busy") redirect(`${invitePath}?error=busy`);

@@ -108,6 +108,8 @@ const membershipStatements = new Set([
   "select `id`, `email` from `egghead_User` where `egghead_User`.`id` = ? limit ? for update",
   "select `identityHmac`, `attemptOrder`, `state`, `userId`, `sessionId` from `egghead_NativeSignupIntent` where `egghead_NativeSignupIntent`.`intentId` = ? for update",
   "select `id`, `email` from `egghead_User` where `egghead_User`.`email` = ? limit ?",
+  // Invitee seat claim: lock the invited address's account and read its ban marks.
+  "select `id`, `email`, `role`, `fields` from `egghead_User` where `egghead_User`.`email` = ? limit ? for update",
   "select `userId` from `egghead_MerchantCustomer` where `egghead_MerchantCustomer`.`identifier` = ? for update",
   "update `egghead_NativeSignupIntent` set `email` = ?, `state` = ?, `sessionId` = ?, `userId` = ?, `updatedAt` = ? where `egghead_NativeSignupIntent`.`identityHmac` = ?",
   // Sol r2 pay p5: the intent's identity, read before any park, and the park

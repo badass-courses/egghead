@@ -31,6 +31,14 @@ const nextConfig: NextConfig = {
           { key: "Pragma", value: "no-cache" },
         ],
       })),
+      // An invitee's join link carries its single-use secret in ?t=.
+      {
+        source: "/team/invite/:token/join",
+        headers: [
+          { key: "Referrer-Policy", value: "no-referrer" },
+          { key: "Cache-Control", value: "no-store" },
+        ],
+      },
     ];
   },
   // legacyRedirectsForNextConfig() puts Next's trailing-slash redirect back

@@ -1,7 +1,11 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
+import { z } from "zod";
+import { parseBetaAuthEmail } from "../coursebuilder/beta-auth-email-identity";
 import type { AuthSqlPool } from "../db/auth-database";
 import { AUTH_QUERY_FINGERPRINTS } from "../db/auth-query-fingerprints";
+import { requireAuthSecret } from "../coursebuilder/auth-secret";
 import { SIGNIN_LINK_TTL_MS, signInLinksAvailable } from "../signup/signin-link";
+import type { TeamInvitePayload } from "./team-invite-token";
 import { teamWritesAllowed } from "./write-policy";
 
 /**
@@ -37,6 +41,75 @@ export function teamInviteSignInAvailable(
 
 /** The invite an invitee link is bound to: email-scoped invites only. */
 export type BoundTeamInvite = { readonly subscriptionId: string; readonly email: string };
+
+/**
+ * The binding a signed invite offers an invitee link, or null. A copy-link
+ * invite names no address. An address login-only sign-in would not accept as
+ * stored (parseBetaAuthEmail's canonical form) is refused too: its account
+ * could take the seat but never sign in. Invite tokens lowercase and trim the
+ * address when made, so this only refuses what that schema lets through.
+ */
+export function emailScopedInvite(payload: TeamInvitePayload): BoundTeamInvite | null {
+  if (payload.email === undefined) return null;
+  const parsed = parseBetaAuthEmail(payload.email);
+  return parsed.success && parsed.data === payload.email
+    ? { subscriptionId: payload.subscriptionId, email: payload.email }
+    : null;
+}
+
+/** One invitee email per address in this window, whatever team or link. */
+export const TEAM_INVITE_SEND_WINDOW_MS = 5 * 60 * 1000;
+const SEND_MARK = "team-invite-send:";
+const SEND_TOKEN = "sent";
+const markRows = z.array(
+  z.object({
+    // UTC, as the token reader decodes it (server/login-only-token.ts).
+    expires: z
+      .string()
+      .transform((value) => new Date(`${value.replace(" ", "T")}Z`))
+      .pipe(z.date()),
+  }),
+);
+
+/**
+ * The per-address limit for invitee mail. Login-only has no per-address
+ * bucket (only the global admission slots, queue and response floor), so a
+ * repeated request could otherwise mail one inbox without limit. A marker row
+ * in the token table, keyed by an HMAC of the address under the auth secret
+ * (no address or reversible hash), holds the window. Returns false when a
+ * live marker exists or a concurrent request took it first. Uses only the
+ * reviewed token statements.
+ */
+export async function reserveTeamInviteSend(
+  client: Pick<AuthSqlPool, "execute">,
+  email: string,
+  now: Date,
+): Promise<boolean> {
+  const identifier = `${SEND_MARK}${createHmac("sha256", requireAuthSecret())
+    .update(`team-invite-send\0${email}`)
+    .digest("hex")}`;
+  const [rows] = await client.execute(
+    { sql: AUTH_QUERY_FINGERPRINTS.tokenByIdentifier, dateStrings: true },
+    [identifier],
+  );
+  // A marker that cannot be read never locks an address out: send.
+  const marks = markRows.safeParse(rows);
+  if (marks.success && marks.data.some((mark) => mark.expires.getTime() > now.getTime()))
+    return false;
+  if (!marks.success || marks.data.length > 0)
+    await client.execute(AUTH_QUERY_FINGERPRINTS.deleteToken, [identifier, SEND_TOKEN]);
+  try {
+    await client.execute(AUTH_QUERY_FINGERPRINTS.createToken, [
+      identifier,
+      SEND_TOKEN,
+      new Date(now.getTime() + TEAM_INVITE_SEND_WINDOW_MS),
+    ]);
+  } catch {
+    // The key is (identifier, token): a concurrent request holds the window.
+    return false;
+  }
+  return true;
+}
 
 export function teamInviteLinkIdentifier(secret: string, invite: BoundTeamInvite) {
   const digest = createHash("sha256")

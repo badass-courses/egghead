@@ -17,6 +17,7 @@ import { createSubscriptionStore } from "../src/subscriptions/store";
 import { claimTeamInviteSeat } from "../src/subscriptions/team-invite-claim";
 import {
   issueTeamInviteLink,
+  reserveTeamInviteSend,
   teamInviteLinkIdentifier,
   type BoundTeamInvite,
 } from "../src/subscriptions/team-invite-link";
@@ -309,5 +310,117 @@ describe("invitee seat claim", () => {
       ),
     ).toEqual({ status: "not-found" });
     expect(await usersWith(t.email)).toEqual([]);
+  });
+});
+
+/** Change the team's stored lifecycle state, as a later owner or billing change would. */
+async function editTeamState(subscriptionId: string, edit: Record<string, unknown>) {
+  const [row] = await rows("SELECT fields FROM egghead_Subscription WHERE id = ?", [
+    subscriptionId,
+  ]);
+  const fields = z
+    .object({ membershipState: z.record(z.string(), z.unknown()) })
+    .passthrough()
+    .parse(row?.["fields"]);
+  await pool().query("UPDATE egghead_Subscription SET fields = ? WHERE id = ?", [
+    JSON.stringify({ ...fields, membershipState: { ...fields.membershipState, ...edit } }),
+    subscriptionId,
+  ]);
+}
+
+describe("invitee claim after the mail went out (Opus B1)", () => {
+  // A seat cut below the roster pauses invites until the owner picks who stays;
+  // a canceled state closes them. Both seat nobody even without this check
+  // (the assignment refuses a team with no free seat or no access); the check
+  // gives the right answer and creates no account to roll back.
+  it.each([
+    ["paused", "over capacity", { status: "paused" }],
+    ["closed", "canceled", { status: "not-found" }],
+  ] as const)(
+    "a team %s after the link was issued seats nobody and creates no account",
+    async (_, edit, answer) => {
+      const t = await team(3);
+      const invite = { subscriptionId: t.subscriptionId, email: t.email };
+      const secret = await issueTeamInviteLink(pool(), { ...invite, now: new Date() });
+      await editTeamState(
+        t.subscriptionId,
+        edit === "canceled"
+          ? { status: "canceled" }
+          : {
+              seats: 1,
+              assignments: [
+                { userId: t.ownerId, assignedAt: Date.now() - 2000 },
+                { userId: `kept-${t.n}`, assignedAt: Date.now() - 1000 },
+              ],
+            },
+      );
+      const before = await seated(t.subscriptionId);
+      const consumed = await ConsumedTeamInviteLink.consume(secret, invite, new Date());
+      assert.ok(consumed);
+      // Refused before any account is looked up or created.
+      const isSuppressed = vi.fn(async () => false);
+      expect(await claimTeamInviteSeat(consumed.invite, { ...deps(cbNew), isSuppressed })).toEqual(
+        answer,
+      );
+      expect(isSuppressed).not.toHaveBeenCalled();
+      expect(await usersWith(t.email)).toEqual([]);
+      expect(await seated(t.subscriptionId)).toEqual(before);
+    },
+  );
+
+  it("an open team still seats the invitee (control)", async () => {
+    const t = await team(3);
+    await editTeamState(t.subscriptionId, { seats: 2 });
+    const result = await claimTeamInviteSeat(
+      { subscriptionId: t.subscriptionId, email: t.email },
+      deps(cbNew),
+    );
+    expect(result.status).toBe("assigned");
+  });
+});
+
+describe("invitee claim refuses a banned account", () => {
+  it.each([
+    ["role", "banned", "{}"],
+    ["flag", "user", JSON.stringify({ isBanned: true })],
+    ["string flag", "user", JSON.stringify({ isBanned: "true" })],
+  ])("banned by %s: refused, seat unchanged", async (_, role, fields) => {
+    const t = await team(3);
+    const existing = `banned-${t.n}`;
+    await pool().query("INSERT INTO egghead_User (id, email, role, fields) VALUES (?, ?, ?, ?)", [
+      existing,
+      t.email,
+      role,
+      fields,
+    ]);
+    const before = await seated(t.subscriptionId);
+    expect(
+      await claimTeamInviteSeat(
+        { subscriptionId: t.subscriptionId, email: t.email },
+        deps({ kind: "existing_cb_account" }),
+      ),
+    ).toEqual({ status: "refused" });
+    expect(await seated(t.subscriptionId)).toEqual(before);
+  });
+});
+
+describe("invitee send window", () => {
+  it("one send per address per window, one winner under concurrency, open again after", async () => {
+    const email = `window-${RUN}@example.invalid`;
+    const now = new Date();
+    const results = await Promise.all([
+      reserveTeamInviteSend(pool(), email, now),
+      reserveTeamInviteSend(pool(), email, now),
+    ]);
+    expect(results.filter(Boolean)).toHaveLength(1);
+    expect(await reserveTeamInviteSend(pool(), email, now)).toBe(false);
+    expect(await reserveTeamInviteSend(pool(), `other-${email}`, now)).toBe(true);
+    const later = new Date(now.getTime() + 5 * 60 * 1000 + 1000);
+    expect(await reserveTeamInviteSend(pool(), email, later)).toBe(true);
+    // The marker names no address.
+    const marks = await rows(
+      "SELECT identifier FROM egghead_VerificationToken WHERE identifier LIKE 'team-invite-send:%'",
+    );
+    expect(JSON.stringify(marks)).not.toContain(email);
   });
 });

@@ -32,6 +32,7 @@ import {
   reconcileBilling,
   removeSubscriptionSeat,
   subscriptionBeneficiaries,
+  subscriptionInviteState,
   subscriptionSnapshotSchema,
   subscriptionStateSchema,
   type SubscriptionSnapshot,
@@ -621,6 +622,11 @@ export function createSubscriptionStore(
      * null to refuse. Assignment then follows the owner's own rules (status,
      * period, capacity). Any refusal after `resolveUser` rolls back the user,
      * organization and seat together, so a full team creates no account.
+     *
+     * The invite's state is re-read here, from the locked row, because the
+     * link was mailed up to 24 hours earlier: a team paused or closed since
+     * then seats nobody. A full team still reaches the assignment, which
+     * answers `full`, or `already-assigned` for an invitee already seated.
      */
     async claimInvitedSeat(input: {
       subscriptionId: string;
@@ -633,6 +639,9 @@ export function createSubscriptionStore(
           const now = clock();
           if (!stripeSubscriptionGrantsAccess(stored.row.status))
             return { status: "not-found" } as const;
+          const inviteState = subscriptionInviteState(stored.state, now);
+          if (inviteState === "closed") return { status: "not-found" } as const;
+          if (inviteState === "paused") return { status: "paused" } as const;
           const resolved = await input.resolveUser(transaction);
           if (!resolved) throw new InviteClaimRollback("refused");
           const userId = idSchema.parse(resolved);

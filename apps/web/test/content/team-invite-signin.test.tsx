@@ -53,6 +53,8 @@ vi.stubEnv("AUTH_SECRET", "synthetic-team-invite-secret");
 const { requestTeamInviteSignIn } = await import("../../src/app/team/actions");
 const { default: TeamInvitePage } = await import("../../src/app/team/invite/[token]/page");
 const { createTeamInviteToken } = await import("../../src/subscriptions/team-invite-token");
+const { emailScopedInvite } = await import("../../src/subscriptions/team-invite-link");
+const joinPage = await import("../../src/app/team/invite/[token]/join/page");
 
 const EMAIL = "invitee@example.test";
 const scoped = createTeamInviteToken("subscription-team", EMAIL);
@@ -189,3 +191,59 @@ it.each(["open", "full", "paused", "closed"])(
     expect(html).not.toContain("no longer available");
   },
 );
+
+it("binds only an invite whose address login-only sign-in accepts as stored", () => {
+  expect(emailScopedInvite({ subscriptionId: "s", email: EMAIL })).toEqual({
+    subscriptionId: "s",
+    email: EMAIL,
+  });
+  for (const email of [
+    undefined,
+    "Invitee@example.test",
+    " invitee@example.test",
+    "a@b.test,c@d.test",
+  ])
+    expect(emailScopedInvite({ subscriptionId: "s", email }), String(email)).toBeNull();
+});
+
+// Opus B2: the gone-team branch sits after check-email, so it can't leak.
+it("answers check-email the same way when the team is gone", async () => {
+  deps.details.mockResolvedValue(null);
+  const { html } = await render(scoped, { status: "check-email" });
+  expect(html).toContain("Check your email");
+  expect(html).not.toContain("no longer available");
+});
+
+it("shows no check-email answer once invitee links are off", async () => {
+  deps.available = false;
+  const { html } = await render(scoped, { status: "check-email" });
+  expect(html).not.toContain("Check your email");
+});
+
+async function renderJoin(query: Record<string, string>) {
+  const errors: unknown[] = [];
+  const stream = await renderToReadableStream(
+    joinPage.default({
+      params: Promise.resolve({ token: scoped }),
+      searchParams: Promise.resolve(query),
+    }),
+    { onError: (error) => void errors.push(error) },
+  );
+  await stream.allReady;
+  return { errors, html: await new Response(stream).text() };
+}
+
+it("the join page sends no referrer and offers no button once invitee links are off", async () => {
+  expect(joinPage.metadata.referrer).toBe("no-referrer");
+  const secret = "A".repeat(43);
+  const on = await renderJoin({ t: secret });
+  expect(on.errors).toEqual([]);
+  expect(on.html).toContain("Join your team");
+  expect(on.html).toContain(secret);
+  deps.available = false;
+  const off = await renderJoin({ t: secret });
+  expect(off.errors).toEqual([]);
+  expect(off.html).toContain("expired or was already used");
+  expect(off.html).not.toContain(secret);
+  expect(off.html).not.toContain('action="/team/invite/join"');
+});

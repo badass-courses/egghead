@@ -17,6 +17,7 @@ import { getSubscriptionStore } from "./store";
 import { getTeamInviteDetails, getTeamMembershipForUser } from "./team";
 import {
   issueTeamInviteLink,
+  reserveTeamInviteSend,
   teamInviteJoinUrl,
   teamInvitePath,
   type BoundTeamInvite,
@@ -45,6 +46,8 @@ export type TeamInviteSignInDeps = {
     readonly now: Date;
   }) => Promise<string>;
   readonly issueInviteLink: (input: BoundTeamInvite & { readonly now: Date }) => Promise<string>;
+  /** Take this address's send window; false when it was already taken. */
+  readonly reserveSend: (email: string, now: Date) => Promise<boolean>;
   readonly now: () => Date;
 };
 
@@ -86,9 +89,11 @@ export async function planTeamInviteSignIn(
   if (route.kind === "existing_cb_account") {
     const userId = await deps.existingUserId(input.invite.email);
     if (!userId || (await deps.holdsSeat(userId, input.invite.subscriptionId))) return null;
+    if (!(await deps.reserveSend(input.invite.email, now))) return null;
     const secret = await deps.issueSignInLink({ userId, now });
     return { kind: "team_invite_sign_in", url: signInUrl(input.origin, secret, input.inviteToken) };
   }
+  if (!(await deps.reserveSend(input.invite.email, now))) return null;
   const secret = await deps.issueInviteLink({ ...input.invite, now });
   return {
     kind: "team_invite_join",
@@ -124,8 +129,9 @@ export async function deferTeamInviteSignIn(
 ): Promise<"accepted" | "busy"> {
   const finish = admitLoginOnlyRequest();
   if (!finish) return "busy";
-  await withLoginOnlyDeferredWork(async () => {
-    try {
+  // The slot is released even if deferred scheduling itself throws.
+  try {
+    await withLoginOnlyDeferredWork(async () => {
       let planned: TeamInviteSignInPlan | null = null;
       deferLoginOnlyToken(async () => {
         try {
@@ -144,10 +150,10 @@ export async function deferTeamInviteSignIn(
           console.error(TEAM_INVITE_EMAIL_FAILURE);
         }
       });
-    } finally {
-      await finish();
-    }
-  });
+    });
+  } finally {
+    await finish();
+  }
   return "accepted";
 }
 
@@ -170,6 +176,7 @@ export function runtimeTeamInviteSignInDeps(): TeamInviteSignInDeps {
       (await getTeamMembershipForUser(userId))?.subscriptionId === subscriptionId,
     issueSignInLink: (input) => issueSignInLink(auth(), input),
     issueInviteLink: (input) => issueTeamInviteLink(auth(), input),
+    reserveSend: (email, now) => reserveTeamInviteSend(auth(), email, now),
     now: () => new Date(),
   };
 }

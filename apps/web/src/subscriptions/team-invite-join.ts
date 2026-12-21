@@ -16,6 +16,7 @@ import {
   type InviteClaimResult,
 } from "./team-invite-claim";
 import {
+  emailScopedInvite,
   teamInvitePath,
   teamInviteSignInAvailable,
   type BoundTeamInvite,
@@ -73,9 +74,8 @@ const to = (origin: string, path: string) => noStore(Response.redirect(new URL(p
 function boundInvite(value: unknown): { token: string; invite: BoundTeamInvite } | null {
   if (typeof value !== "string" || isRailsTeamInviteToken(value)) return null;
   const payload = verifyTeamInviteToken(value);
-  return payload?.email
-    ? { token: value, invite: { subscriptionId: payload.subscriptionId, email: payload.email } }
-    : null;
+  const invite = payload ? emailScopedInvite(payload) : null;
+  return invite ? { token: value, invite } : null;
 }
 
 /**
@@ -121,9 +121,13 @@ export async function handleTeamInviteJoinPost(
       const invitePath = teamInvitePath(bound.token);
       if (!("userId" in claimed)) {
         if (claimed.status === "full") return to(origin, `${invitePath}?status=claimed`);
+        if (claimed.status === "paused") return to(origin, `${invitePath}?status=paused`);
         if (claimed.status === "not-found") return to(origin, `${invitePath}?error=unavailable`);
         return failed();
       }
+      // The seat is committed before the mint. If the mint fails, the invitee
+      // keeps the seat and an account under the invited address, so ordinary
+      // sign-in at /login reaches it; the invite page then shows the seat taken.
       const minted = await run.mint(consumed, claimed.userId, now);
       if (!minted) return failed();
       const callback = new URL("/api/auth/callback/postmark", origin);

@@ -13,7 +13,10 @@ import {
   teamInviteMatchesEmail,
   verifyTeamInviteToken,
 } from "../../../../subscriptions/team-invite-token";
-import { teamInviteSignInAvailable } from "../../../../subscriptions/team-invite-link";
+import {
+  emailScopedInvite,
+  teamInviteSignInAvailable,
+} from "../../../../subscriptions/team-invite-link";
 import { acceptTeamInvite, requestTeamInviteSignIn } from "../../actions";
 
 export const metadata: Metadata = {
@@ -148,7 +151,8 @@ async function TeamInviteContent({
   const error = firstParam(resolvedSearchParams.error);
 
   // The one answer to every accepted link request, whoever the address is.
-  if (status === "check-email" && !currentUser?.id) {
+  // Only while invitee links work, so turning them off leaves nothing behind.
+  if (status === "check-email" && !currentUser?.id && teamInviteSignInAvailable()) {
     return (
       <InviteMessage
         description="If this invitation is still open, we sent a link to the email address it was sent to. The link works once and expires in 24 hours. Nothing there? Check spam, or ask the team owner to invite you again."
@@ -191,7 +195,8 @@ async function TeamInviteContent({
 
   const emailMatches = !currentUser?.id || teamInviteMatchesEmail(payload, currentUser.email ?? "");
   // A copy-link invite names no address, so only an existing account can take it.
-  const offerLink = !currentUser?.id && payload.email !== undefined && teamInviteSignInAvailable();
+  const offerLink =
+    !currentUser?.id && emailScopedInvite(payload) !== null && teamInviteSignInAvailable();
   const callbackParams = new URLSearchParams({ callbackUrl: invitePath(token) });
   // The same gate the accept action enforces.
   const writesAllowed = teamWritesAllowed();

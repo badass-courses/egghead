@@ -12,7 +12,7 @@ import type { BoundTeamInvite } from "./team-invite-link";
 
 export type InviteClaimResult =
   | { readonly status: "assigned" | "already-assigned"; readonly userId: string }
-  | { readonly status: "full" | "not-found" | "refused" };
+  | { readonly status: "full" | "paused" | "not-found" | "refused" };
 
 export type InviteClaimDeps = {
   /** The identity route for the invited address, read fresh at the click. */
@@ -26,6 +26,15 @@ export type InviteClaimDeps = {
   readonly now: () => Date;
 };
 
+/** CourseBuilder's ban marks, as the access bridge reads them
+ * (access-bridge-new-paid-store.ts): the role, or `fields.isBanned`. */
+function bannedUser(row: { role: string | null; fields: unknown }) {
+  if (row.role === "banned") return true;
+  if (typeof row.fields !== "object" || row.fields === null) return false;
+  const flag: unknown = Reflect.get(row.fields, "isBanned");
+  return flag === true || flag === "true" || flag === 1 || flag === "1";
+}
+
 /**
  * The invitee's click (team seats slice 4): seat the invited address, creating
  * its CB user when it has none, all under the subscription row lock. A Rails
@@ -35,8 +44,8 @@ export type InviteClaimDeps = {
  * email column merely folds onto it (case, accents) is refused, because
  * login-only sign-in refuses a non-canonical stored address and the seat
  * would be taken by an account that cannot sign in.
- * Suppression and the erasure sentinel are checked again inside the
- * transaction, after the identity is bound. A refusal or a full team rolls
+ * A banned account is never seated. Suppression and the erasure sentinel
+ * are checked again inside the transaction, after the identity is bound. A refusal or a full team rolls
  * back the user and organization with the seat.
  */
 export async function claimTeamInviteSeat(
@@ -50,12 +59,12 @@ export async function claimTeamInviteSeat(
     subscriptionId: invite.subscriptionId,
     resolveUser: async (transaction) => {
       const [existing] = await transaction
-        .select({ id: users.id, email: users.email })
+        .select({ id: users.id, email: users.email, role: users.role, fields: users.fields })
         .from(users)
         .where(eq(users.email, invite.email))
         .limit(1)
         .for("update");
-      if (existing && existing.email !== invite.email) return null;
+      if (existing && (existing.email !== invite.email || bannedUser(existing))) return null;
       let userId: string;
       if (existing) userId = existing.id;
       // The account the route saw is gone: seat nobody rather than recreate it.
