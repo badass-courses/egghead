@@ -27,8 +27,10 @@ import {
   membershipWritesAllowed,
   membershipDeliveryAllowed,
   assertTeamWritesAllowed,
+  productionTeamWritesEnabled,
   teamWritesAllowed,
 } from "../../src/subscriptions/write-policy";
+import { teamEntryReady } from "../../src/subscriptions/team-review";
 import {
   getStripeProvider,
   getMembershipStripeProvider,
@@ -60,6 +62,8 @@ function configure(overrides: Record<string, string | undefined> = {}) {
     STRIPE_SECRET_TOKEN: undefined,
     STRIPE_WEBHOOK_SECRET: undefined,
     EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED: undefined,
+    EGGHEAD_TEAM_CHECKOUT_ENABLED: undefined,
+    EGGHEAD_TEAM_WRITES_ENABLED: undefined,
     EGGHEAD_SUBSCRIPTION_PRODUCT_ID: undefined,
     EGGHEAD_LOCAL_MEMBERSHIP: undefined,
     VERCEL_PROJECT_NAME: "egghead-web",
@@ -172,6 +176,95 @@ describe("Production membership activation", () => {
     );
     vi.stubEnv("EGGHEAD_SUBSCRIPTION_WRITER_ENABLED", undefined);
     expect(membershipDeliveryAllowed()).toBe(false);
+  });
+  it("keeps production team writes default-off unless EGGHEAD_TEAM_WRITES_ENABLED=1", () => {
+    for (const value of [undefined, "", "0", "true", "yes"]) {
+      configure({ EGGHEAD_TEAM_WRITES_ENABLED: value });
+      expect(productionTeamWritesEnabled()).toBe(false);
+      expect(teamWritesAllowed()).toBe(false);
+      expect(() => assertTeamWritesAllowed()).toThrow("Team changes are closed");
+    }
+  });
+  it("allows production team writes with EGGHEAD_TEAM_WRITES_ENABLED=1 even when team sales are paused", () => {
+    configure({
+      EGGHEAD_TEAM_WRITES_ENABLED: "1",
+      EGGHEAD_TEAM_CHECKOUT_ENABLED: undefined,
+      EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED: undefined,
+    });
+    expect(productionTeamWritesEnabled()).toBe(true);
+    expect(teamWritesAllowed()).toBe(true);
+    expect(() => assertTeamWritesAllowed()).not.toThrow();
+    expect(teamCheckoutEnabled()).toBe(false);
+    expect(teamEntryReady()).toBe(false);
+
+    vi.stubEnv("EGGHEAD_TEAM_CHECKOUT_ENABLED", "0");
+    expect(teamWritesAllowed()).toBe(true);
+    expect(teamCheckoutEnabled()).toBe(false);
+    expect(teamEntryReady()).toBe(false);
+  });
+  it("enables team entry only when both EGGHEAD_TEAM_WRITES_ENABLED=1 and sales flags are ready", () => {
+    configure({
+      EGGHEAD_TEAM_WRITES_ENABLED: undefined,
+      EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED: "1",
+      EGGHEAD_TEAM_CHECKOUT_ENABLED: "1",
+      EGGHEAD_SUBSCRIPTION_PRODUCT_ID: "egghead-pro",
+      AUTH_SECRET: "synthetic",
+      AUTH_DATABASE_URL: `mysql://login:synthetic@${host}`,
+      SEND_EMAILS: "true",
+      POSTMARK_API_KEY: "synthetic",
+      POSTMARK_FROM_EMAIL: "synthetic@example.test",
+      SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION: "bpc_synthetic",
+      EGGHEAD_LOGIN_ONLY_CANARY: "1",
+      SUBSCRIPTION_BUILDER_HMAC_KEY: "a".repeat(64),
+    });
+    expect(teamCheckoutEnabled()).toBe(true);
+    expect(teamWritesAllowed()).toBe(false);
+    expect(teamEntryReady()).toBe(false);
+
+    vi.stubEnv("EGGHEAD_TEAM_WRITES_ENABLED", "1");
+    expect(teamWritesAllowed()).toBe(true);
+    expect(teamEntryReady()).toBe(true);
+
+    vi.stubEnv("EGGHEAD_TEAM_CHECKOUT_ENABLED", "0");
+    expect(teamCheckoutEnabled()).toBe(false);
+    expect(teamEntryReady()).toBe(false);
+    expect(teamWritesAllowed()).toBe(true);
+  });
+  it.each([
+    ["VERCEL_ENV", "preview"],
+    ["EGGHEAD_RUNTIME", "beta"],
+    ["VERCEL_PROJECT_NAME", "beta-egghead"],
+    ["VERCEL_PROJECT_PRODUCTION_URL", "beta.egghead.io"],
+    ["VERCEL_PROJECT_ID", "different"],
+    ["EGGHEAD_SUBSCRIPTION_WRITER_ENABLED", undefined],
+    ["EGGHEAD_SUBSCRIPTION_WRITER_ENABLED", "0"],
+    ["EGGHEAD_DB_READ_ONLY", "guard"],
+    ["EGGHEAD_LOCAL_MEMBERSHIP", "true"],
+    ["SUBSCRIPTION_WRITER_DATABASE_URL", env.DATABASE_URL],
+    ["SUBSCRIPTION_WRITER_USERNAME", "not-buyer"],
+    ["SUBSCRIPTION_STRIPE_READ_KEY", "rk_test_synthetic"],
+  ])(
+    "refuses EGGHEAD_TEAM_WRITES_ENABLED=1 when production writer prerequisite %s is %s",
+    (name, value) => {
+      configure({ EGGHEAD_TEAM_WRITES_ENABLED: "1", [name]: value });
+      expect(teamWritesAllowed()).toBe(false);
+      expect(() => assertTeamWritesAllowed()).toThrow();
+    },
+  );
+  it("keeps local Docker team writes allowed with a Stripe test key even when EGGHEAD_TEAM_WRITES_ENABLED is unset", () => {
+    configure({
+      VERCEL_ENV: undefined,
+      VERCEL: undefined,
+      VERCEL_PROJECT_NAME: undefined,
+      VERCEL_PROJECT_ID: undefined,
+      EGGHEAD_RUNTIME: "local",
+      EGGHEAD_SUBSCRIPTION_WRITER_ENABLED: undefined,
+      EGGHEAD_TEAM_WRITES_ENABLED: undefined,
+      DATABASE_URL: "mysql://root:root@127.0.0.1:3307/coursebuilder_test",
+      STRIPE_SECRET_TOKEN: "sk_test_synthetic",
+    });
+    expect(teamWritesAllowed()).toBe(true);
+    expect(() => assertTeamWritesAllowed()).not.toThrow();
   });
 });
 

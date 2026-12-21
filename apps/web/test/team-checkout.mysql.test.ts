@@ -71,11 +71,6 @@ vi.mock("../src/subscriptions/production", () => ({
     localOnly();
   },
 }));
-vi.mock("../src/subscriptions/write-policy", async (original) => ({
-  ...(await original<object>()),
-  // Simulate a future approved team writer only on the disposable fixture.
-  assertTeamWritesAllowed: () => localOnly(),
-}));
 vi.mock("../src/subscriptions/catalog", () => ({
   getMembershipServices: fixture.services,
   getActiveMembershipProduct: fixture.product,
@@ -219,6 +214,7 @@ async function start(interval: TeamQuoteV1["interval"], quantity: number, guest:
   const env: Record<string, string> = {
     SUBSCRIPTION_BUILDER_HMAC_KEY: key,
     EGGHEAD_TEAM_CHECKOUT_ENABLED: "1",
+    EGGHEAD_TEAM_WRITES_ENABLED: "1",
     EGGHEAD_NATIVE_SIGNUP_ENABLED: "1",
     EGGHEAD_MEMBERSHIP_SALES: "1",
     EGGHEAD_MEMBERSHIP_ADAPTER: "1",
