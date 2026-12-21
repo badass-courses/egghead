@@ -1,5 +1,5 @@
 import { inngest } from "./client";
-import { reportSubscriptionAlert } from "../subscriptions/alerts";
+import { reportSubscriptionAlert, safeFixedErrorMessage } from "../subscriptions/alerts";
 import { z } from "zod";
 const recoveryFailure = z.object({
   data: z.object({
@@ -10,10 +10,12 @@ const recoveryFailure = z.object({
 });
 export function alertGrantRecoveryFailure({ error, event }: { error: unknown; event: unknown }) {
   const parsed = recoveryFailure.safeParse(event);
+  const message = safeFixedErrorMessage(error, event);
   reportSubscriptionAlert("grant-recovery-retries-exhausted", {
     function: GRANT_RECOVERY_FUNCTION_ID,
     failureFunction: parsed.success ? parsed.data.data.function_id : null,
     error: error instanceof Error ? error.name : "UnknownError",
+    ...(message !== null ? { message } : {}),
     envelope: parsed.success ? "valid" : "unknown",
   });
 }

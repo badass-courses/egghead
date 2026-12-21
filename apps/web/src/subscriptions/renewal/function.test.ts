@@ -5,6 +5,7 @@ import {
   alertRenewalOnRetriesExhausted,
   RENEWAL_FUNCTION_ID,
 } from "../../inngest/subscription-renewal";
+import { FixedMessageError } from "../alerts";
 import baseline from "./rails-baseline.json";
 
 const day = "2026-03-08";
@@ -126,6 +127,40 @@ describe("scheduled function guard and report branches", () => {
     expect(JSON.stringify(errors.mock.calls)).toContain(RENEWAL_FUNCTION_ID);
     expect(JSON.stringify(errors.mock.calls)).not.toContain("inngest/scheduled.timer");
     expect(JSON.stringify(errors.mock.calls)).not.toContain("owner@example.invalid");
+    expect(JSON.stringify(errors.mock.calls)).not.toContain('"message"');
+
+    errors.mockClear();
+    RENEWAL_FUNCTION_OPTIONS.onFailure({
+      error: new FixedMessageError("Renewal Postmark key missing"),
+      event: { data: { event: { name: "inngest/scheduled.timer" } } },
+    });
+    RENEWAL_FUNCTION_OPTIONS.onFailure({
+      error: new Error("Renewal Postmark key missing"),
+      event: {
+        data: {
+          error: { name: "Error", message: "Renewal Postmark key missing" },
+          event: { name: "inngest/scheduled.timer" },
+        },
+      },
+    });
+    expect(errors.mock.calls).toEqual([
+      [
+        `[egghead-subscriptions] alert=retries-exhausted ${JSON.stringify({
+          function: RENEWAL_FUNCTION_ID,
+          stripeEventId: null,
+          error: "FixedMessageError",
+          message: "Renewal Postmark key missing",
+        })}`,
+      ],
+      [
+        `[egghead-subscriptions] alert=retries-exhausted ${JSON.stringify({
+          function: RENEWAL_FUNCTION_ID,
+          stripeEventId: null,
+          error: "Error",
+          message: "Renewal Postmark key missing",
+        })}`,
+      ],
+    ]);
   });
   it("records 30 sequential Rails notice-day cohorts, not inferred historical delivery", () => {
     expect(baseline.counts).toHaveLength(30);
