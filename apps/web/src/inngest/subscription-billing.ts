@@ -17,6 +17,7 @@ import {
   reportSubscriptionAlert,
   reportSubscriptionSkip,
   reportSubscriptionReceipt,
+  safeFixedErrorMessage,
   SUBSCRIPTION_DATA_ERROR_CODES,
   SubscriptionDataError,
 } from "../subscriptions/alerts";
@@ -434,8 +435,9 @@ function objectField(value: unknown, key: string): unknown {
 /**
  * `onFailure` for the subscription functions: once Inngest gives up, say so.
  * A run that never found its local row gets `alert=not-ready-retries-exhausted`;
- * anything else gets `alert=retries-exhausted`. Only ids and the error name are
- * logged.
+ * anything else gets `alert=retries-exhausted`. Only ids, the error name, and
+ * a `FixedMessageError`'s fixed message (matched against the closed catalog
+ * after Inngest serialization) are logged.
  */
 export function alertOnRetriesExhausted({ error, event }: { error: unknown; event: unknown }) {
   const original = objectField(objectField(event, "data"), "event");
@@ -443,6 +445,7 @@ export function alertOnRetriesExhausted({ error, event }: { error: unknown; even
   const stripeEventId = objectField(stripeEvent, "id");
   const name = objectField(error, "name");
   const message = objectField(error, "message");
+  const fixedMessage = safeFixedErrorMessage(error, event);
   const notReady =
     name === "SubscriptionNotReadyError" ||
     (typeof message === "string" && message.includes("not ready for"));
@@ -453,6 +456,7 @@ export function alertOnRetriesExhausted({ error, event }: { error: unknown; even
         : null,
     stripeEventId: typeof stripeEventId === "string" ? stripeEventId : null,
     error: typeof name === "string" ? name : "UnknownError",
+    ...(fixedMessage !== null ? { message: fixedMessage } : {}),
   });
 }
 

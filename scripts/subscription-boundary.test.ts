@@ -487,6 +487,17 @@ await test("logged errors carry Stripe codes, never customer data; app errors ke
     declineCode: null,
     message: null,
   });
+  // Deserialized FixedMessageError (plain Error carrying a closed-catalog fixed string) keeps its message.
+  assert.equal(
+    safeErrorSummary(new Error("Receipt suppression lookup unavailable")).message,
+    "Receipt suppression lookup unavailable",
+  );
+  // Spoofed name with arbitrary text never leaks its message.
+  assert.equal(
+    safeErrorSummary({ name: "FixedMessageError", message: "private owner@example.invalid" })
+      .message,
+    null,
+  );
 });
 
 await test("the deletion seam finds Stripe verification by shape, not class identity", () => {

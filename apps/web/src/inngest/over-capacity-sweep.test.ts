@@ -8,6 +8,7 @@ import {
   OVER_CAPACITY_SWEEP_CRON,
   OVER_CAPACITY_SWEEP_FUNCTION_ID,
 } from "./over-capacity-sweep";
+import { FixedMessageError } from "../subscriptions/alerts";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -72,4 +73,15 @@ it("alerts value-free once Inngest gives up", () => {
   const line =
     '[egghead-subscriptions] alert=team-over-capacity-sweep-retries-exhausted {"function":"team-over-capacity-sweep"}';
   expect(log.mock.calls).toEqual([[line], [line]]);
+
+  log.mockClear();
+  alertOverCapacitySweepFailure({
+    error: new FixedMessageError("Membership writer configuration is unavailable"),
+  });
+  alertOverCapacitySweepFailure({
+    error: new Error("Membership writer configuration is unavailable"),
+  });
+  const fixedLine =
+    '[egghead-subscriptions] alert=team-over-capacity-sweep-retries-exhausted {"function":"team-over-capacity-sweep","message":"Membership writer configuration is unavailable"}';
+  expect(log.mock.calls).toEqual([[fixedLine], [fixedLine]]);
 });

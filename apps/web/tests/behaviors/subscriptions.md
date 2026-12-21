@@ -284,7 +284,9 @@ Open, with sizes (agent hours; each can run in parallel unless noted):
   database and every other error logs no message.
 - A local row that stays missing (`SubscriptionNotReadyError`) retries; when Inngest gives up, the
   failure handler logs `alert=not-ready-retries-exhausted` (any other exhausted failure logs
-  `alert=retries-exhausted`), with the event ID and error name, never the message.
+  `alert=retries-exhausted`), with the event ID and error name, plus `message` only for a
+  `FixedMessageError` (or an exact match in the closed `KNOWN_FIXED_ERROR_MESSAGES` catalog after
+  Inngest serialization), never arbitrary error messages.
 - Every skip logs one `[egghead-subscriptions] skipped reason=...` line; data errors add
   `alert=true` and log at error level.
 
