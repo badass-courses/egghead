@@ -26,7 +26,10 @@ import {
 } from "../subscriptions/checkout-receipts";
 import { hasCheckoutSeat, hasCheckoutSeatForCustomer } from "../subscriptions/status";
 
-import { getMembershipStripeProvider } from "../coursebuilder/stripe-provider";
+import {
+  getMembershipStripeProvider,
+  retrieveTeamCheckoutSession,
+} from "../coursebuilder/stripe-provider";
 import type { SubscriptionSnapshot } from "../subscriptions/lifecycle";
 import { decideEventOwnership, type RoutedEvent } from "../subscriptions/ownership-seam";
 import { loadStripeSubscriptionSnapshot } from "../subscriptions/stripe-billing";
@@ -425,20 +428,19 @@ export async function runCheckoutCreation(
     writesAllowed: membershipDeliveryAllowed,
     routeEvent: (input) => decideEventOwnership(input),
     createRows: async (session, snapshot) => {
-      const expanded = await requireProvider().options.paymentsAdapter.getCheckoutSession(
-        session.id,
-      );
+      const provider = requireProvider();
       if (session.metadata?.["egghead_team_evidence"]) {
+        if (session.metadata["egghead_team_evidence"] === "invalid") holdTeam();
+        const expanded = await retrieveTeamCheckoutSession(provider, session.id);
         const order = z
           .object({ invoice: z.string().min(1) })
           .passthrough()
           .safeParse(expanded);
-        if (!order.success || session.metadata["egghead_team_evidence"] === "invalid") holdTeam();
-        const invoice = await requireProvider().options.paymentsAdapter.getInvoice(
-          order.data.invoice,
-        );
+        if (!order.success) holdTeam();
+        const invoice = await provider.options.paymentsAdapter.getInvoice(order.data.invoice);
         return fulfillTeamCheckout(session, snapshot, { ...order.data, invoice });
       }
+      const expanded = await provider.options.paymentsAdapter.getCheckoutSession(session.id);
       // A native signup guest has no user yet; its strict branch creates one.
       return isNativeSignupCheckout(expanded)
         ? fulfillNativeSignupCheckout(session, snapshot, expanded)
