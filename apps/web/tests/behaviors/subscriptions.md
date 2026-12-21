@@ -41,8 +41,10 @@ changes ownership at checkout.
   profile, which cancels immediately so Stripe stops collecting the failed renewal, and the
   session's profile and flow are read back before redirect. An active or trialing plan gets no
   cancel flow, a cancel profile that would cancel at period end or offer anything else is
-  refused, and a missing cancel profile refuses only the cancel flow. Every portal session names
-  a pinned profile; none uses the account default.
+  refused (including one with any unknown feature on), and a missing cancel profile refuses only
+  the cancel flow. With the production writer every portal session names a pinned profile and
+  none uses the account default; without the writer, Manage opens on the account default and
+  cancel is refused.
 - The owner of an adopted Rails team opens billing through the builder's `adopted-portal`
   action. Web requires an `adopted` handover record and the renewal resolver naming this user
   as the one owner, and refuses a banned user. The builder requires CourseBuilder to own the

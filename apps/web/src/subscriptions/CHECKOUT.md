@@ -69,12 +69,18 @@ That profile cancels **immediately** with no proration, asks no reason and
 offers nothing else (no card, plan, quantity, customer or invoice changes).
 An immediate cancel turns off automatic collection of the failed renewal
 ([Stripe: subscription statuses](https://docs.stripe.com/billing/subscriptions/overview),
-`canceled`). A cancel at period end would leave it open and retrying. Both
-builder and web read the profile back on every session and refuse it unless it
-is live, active, not the account default, labelled `egghead-individual-cancel-v1`
-(`-apex-cancel-v1` on the apex), returns to the same URL as the Manage profile
-and cancels immediately. Every session names its pinned profile; none falls back
-to the account default, which allows plan and quantity changes. Until the cancel
+`canceled`). A cancel at period end would leave it open and retrying. The
+builder reads the profile back on every session it opens, and web reads it back
+too on the member path (on the adopted team path only the builder opens the
+session, so only the builder reads it). Either refuses it unless it is live,
+active, not the account default, labelled `egghead-individual-cancel-v1`
+(`-apex-cancel-v1` on the apex), returns to the same URL as the Manage profile,
+cancels immediately and has every other feature off, including any feature
+Stripe adds later. With the production writer, every portal session names its
+pinned profile and none falls back to the account default, which allows plan
+and quantity changes. Without the writer (local, test and preview), Manage
+still opens through the payments adapter on the account default; cancel is
+refused there. Until the cancel
 profile is set and reads back, only the cancel flow refuses (billing
 unavailable); Manage keeps its own profile. Outside the production writer the
 cancel flow is refused.
@@ -82,6 +88,12 @@ cancel flow is refused.
 After an immediate cancel the failed renewal invoice stays `open` and owed but
 is never collected automatically, even after a card update (test-clock proof,
 PR 222 r2). Nothing voids it automatically. Support voids it by hand on request.
+
+One race needs support's eye: the member opens Cancel while the plan is
+`past_due`, and a Smart Retry or a card update pays the renewal before they
+confirm in the still-open Stripe page. They then cancel a just-paid period at
+once, with no proration or credit. If a member reports paying and then losing
+access on cancel, refund that renewal by hand.
 
 For rollback pause sales, restore the pilot origin and portal ID in both
 projects and re-enable the login-only flag on web. Builder defaults to
