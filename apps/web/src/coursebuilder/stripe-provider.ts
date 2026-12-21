@@ -78,6 +78,13 @@ class EggheadStripePaymentAdapter extends StripePaymentAdapter {
     return event.created;
   }
 
+  /** Team fulfillment verifies the paid line item; keep individual sessions off line_items. */
+  async getTeamCheckoutSession(sessionId: string) {
+    return this.stripe.checkout.sessions.retrieve(sessionId, {
+      expand: ["customer", "subscription", "line_items"],
+    });
+  }
+
   cancelDisputedSubscription(subscriptionId: string) {
     return cancelDisputedSubscription(this.stripe, subscriptionId);
   }
@@ -183,6 +190,19 @@ export async function retrieveStripeEventCreatedAt(
   return paymentsAdapter.retrieveStripeEventCreatedAt(eventId);
 }
 
+/** Retrieve a team checkout session with line_items expanded without widening individual reads. */
+export async function retrieveTeamCheckoutSession(
+  provider: PaymentsProviderConfig,
+  sessionId: string,
+) {
+  const paymentsAdapter = provider.options.paymentsAdapter;
+  if (!(paymentsAdapter instanceof EggheadStripePaymentAdapter)) {
+    throw new Error("Stripe is not configured.");
+  }
+
+  return paymentsAdapter.getTeamCheckoutSession(sessionId);
+}
+
 export function getSiteUrl() {
   const configuredUrl = getEnv("NEXT_PUBLIC_APP_URL");
   if (getEggheadRuntime() === "production") {
@@ -198,7 +218,7 @@ export function getSiteUrl() {
 }
 
 // Keep the restricted membership reader's expansions separate from purchases.
-class MembershipStripePaymentAdapter extends EggheadStripePaymentAdapter {
+export class MembershipStripePaymentAdapter extends EggheadStripePaymentAdapter {
   override async getCheckoutSession(sessionId: string) {
     return this.stripe.checkout.sessions.retrieve(sessionId, {
       expand: ["customer", "subscription"],

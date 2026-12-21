@@ -3,6 +3,7 @@ import {
   FixedMessageError,
   reportSubscriptionAlert,
   reportSubscriptionReceipt,
+  safeFixedErrorMessage,
 } from "../subscriptions/alerts";
 import { getMembershipDatabase, getMembershipSqlClient } from "../subscriptions/database";
 import { membershipWritesAllowed } from "../subscriptions/write-policy";
@@ -13,11 +14,19 @@ export const NATIVE_SIGNUP_RETENTION_CRON = "TZ=UTC 23 9 * * *";
 export const NATIVE_SIGNUP_RETENTION_FUNCTION_ID = "native-signup-retention";
 export const NATIVE_SIGNUP_RETENTION_INCOMPLETE = "native-signup.retention.incomplete";
 
-/** Value-free: the error class only, never its message. */
-export function alertNativeSignupRetentionFailure({ error }: { error: unknown }) {
+/** Value-free: the error class and, for our own fixed errors, the fixed message. */
+export function alertNativeSignupRetentionFailure({
+  error,
+  event,
+}: {
+  error: unknown;
+  event?: unknown;
+}) {
+  const message = safeFixedErrorMessage(error, event);
   reportSubscriptionAlert("native-signup-retention-retries-exhausted", {
     function: NATIVE_SIGNUP_RETENTION_FUNCTION_ID,
     error: error instanceof Error ? error.name : "UnknownError",
+    ...(message !== null ? { message } : {}),
   });
 }
 

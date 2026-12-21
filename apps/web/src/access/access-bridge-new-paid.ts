@@ -22,6 +22,7 @@ import {
 import {
   bridgeExclusion,
   bridgeBinding,
+  bridgeIndividualSubscription,
   validateBridgeInputs,
   directGrant,
   exactMembership,
@@ -379,7 +380,7 @@ export async function buildNewPaidPlan(context: PaidContext): Promise<PaidDraft>
       return hold("email-changed");
     if (!proof.emailHistoryAvailable) emailHistoryGaps++;
     if (sub.quantity !== proof.railsQuantity) return hold("source-drift");
-    const team = sub.quantity !== 1 || sub.members.filter((m) => m.hasMemberRole).length !== 1;
+    const team = !bridgeIndividualSubscription(sub);
     const imported = newUserRow(user);
     if (
       imported.emailVerified !==

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import Stripe from "stripe";
 import { getVercelOidcToken } from "@vercel/oidc";
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import {
@@ -8,7 +9,14 @@ import {
 } from "@egghead/core/membership-request";
 import { quoteTeam, teamOrderKey } from "@egghead/core/team-offer";
 import { pinPaymentOrder } from "../../src/subscriptions/team-attempt";
-import { hostedTeamCheckout, membershipCustomerMetadata } from "@egghead/core/membership-offer";
+import {
+  hostedSignupCheckout,
+  hostedTeamCheckout,
+  membershipCustomerMetadata,
+  PRO_PRODUCT,
+  proSeatCents,
+  signupGuestCustomerMetadata,
+} from "@egghead/core/membership-offer";
 import {
   builderCheckout,
   builderSignupCheckout,
@@ -27,12 +35,22 @@ import {
   membershipWritesAllowed,
   membershipDeliveryAllowed,
   assertTeamWritesAllowed,
+  productionTeamWritesEnabled,
   teamWritesAllowed,
 } from "../../src/subscriptions/write-policy";
+import { teamEntryReady } from "../../src/subscriptions/team-review";
 import {
   getStripeProvider,
   getMembershipStripeProvider,
+  MembershipStripePaymentAdapter,
+  retrieveTeamCheckoutSession,
 } from "../../src/coursebuilder/stripe-provider";
+import { matchesProPurchase } from "../../src/subscriptions/pro-fulfillment";
+import { verifyNativeSignupPurchase } from "../../src/signup/native-signup-fulfillment";
+import { verifyTeamPurchase } from "../../src/subscriptions/team-fulfillment";
+import { SubscriptionDataError } from "../../src/subscriptions/alerts";
+import { proFixturePrice } from "../../../../scripts/subscription-pro-fixture";
+import { paidTeam, testQuote } from "../../../../scripts/team-checkout-fixture";
 import { subscriptionWriterOptions } from "../../src/subscriptions/production";
 
 const host = "shop.connect.psdb.cloud/egghead";
@@ -60,6 +78,8 @@ function configure(overrides: Record<string, string | undefined> = {}) {
     STRIPE_SECRET_TOKEN: undefined,
     STRIPE_WEBHOOK_SECRET: undefined,
     EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED: undefined,
+    EGGHEAD_TEAM_CHECKOUT_ENABLED: undefined,
+    EGGHEAD_TEAM_WRITES_ENABLED: undefined,
     EGGHEAD_SUBSCRIPTION_PRODUCT_ID: undefined,
     EGGHEAD_LOCAL_MEMBERSHIP: undefined,
     VERCEL_PROJECT_NAME: "egghead-web",
@@ -79,7 +99,9 @@ describe("Production membership activation", () => {
     expect(() => assertTeamWritesAllowed()).toThrow("Team changes are closed");
     expect(subscriptionCheckoutReady()).toBe(false);
     expect(getStripeProvider()).toBeNull();
-    expect(getMembershipStripeProvider()?.options.paymentsAdapter).toBeDefined();
+    expect(getMembershipStripeProvider()?.options.paymentsAdapter).toBeInstanceOf(
+      MembershipStripePaymentAdapter,
+    );
     expect(subscriptionWriterOptions()).toMatchObject({
       host: "shop.connect.psdb.cloud",
       database: "@primary",
@@ -172,6 +194,363 @@ describe("Production membership activation", () => {
     );
     vi.stubEnv("EGGHEAD_SUBSCRIPTION_WRITER_ENABLED", undefined);
     expect(membershipDeliveryAllowed()).toBe(false);
+  });
+  it("keeps production team writes default-off unless EGGHEAD_TEAM_WRITES_ENABLED=1", () => {
+    for (const value of [undefined, "", "0", "true", "yes"]) {
+      configure({ EGGHEAD_TEAM_WRITES_ENABLED: value });
+      expect(productionTeamWritesEnabled()).toBe(false);
+      expect(teamWritesAllowed()).toBe(false);
+      expect(() => assertTeamWritesAllowed()).toThrow("Team changes are closed");
+    }
+  });
+  it("allows production team writes with EGGHEAD_TEAM_WRITES_ENABLED=1 even when team sales are paused", () => {
+    configure({
+      EGGHEAD_TEAM_WRITES_ENABLED: "1",
+      EGGHEAD_TEAM_CHECKOUT_ENABLED: undefined,
+      EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED: undefined,
+    });
+    expect(productionTeamWritesEnabled()).toBe(true);
+    expect(teamWritesAllowed()).toBe(true);
+    expect(() => assertTeamWritesAllowed()).not.toThrow();
+    expect(teamCheckoutEnabled()).toBe(false);
+    expect(teamEntryReady()).toBe(false);
+
+    vi.stubEnv("EGGHEAD_TEAM_CHECKOUT_ENABLED", "0");
+    expect(teamWritesAllowed()).toBe(true);
+    expect(teamCheckoutEnabled()).toBe(false);
+    expect(teamEntryReady()).toBe(false);
+  });
+  it("enables team entry only when both EGGHEAD_TEAM_WRITES_ENABLED=1 and sales flags are ready", () => {
+    configure({
+      EGGHEAD_TEAM_WRITES_ENABLED: undefined,
+      EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED: "1",
+      EGGHEAD_TEAM_CHECKOUT_ENABLED: "1",
+      EGGHEAD_SUBSCRIPTION_PRODUCT_ID: "egghead-pro",
+      AUTH_SECRET: "synthetic",
+      AUTH_DATABASE_URL: `mysql://login:synthetic@${host}`,
+      SEND_EMAILS: "true",
+      POSTMARK_API_KEY: "synthetic",
+      POSTMARK_FROM_EMAIL: "synthetic@example.test",
+      SUBSCRIPTION_STRIPE_PORTAL_CONFIGURATION: "bpc_synthetic",
+      EGGHEAD_LOGIN_ONLY_CANARY: "1",
+      SUBSCRIPTION_BUILDER_HMAC_KEY: "a".repeat(64),
+    });
+    expect(teamCheckoutEnabled()).toBe(true);
+    expect(teamWritesAllowed()).toBe(false);
+    expect(teamEntryReady()).toBe(false);
+
+    vi.stubEnv("EGGHEAD_TEAM_WRITES_ENABLED", "1");
+    expect(teamWritesAllowed()).toBe(true);
+    expect(teamEntryReady()).toBe(true);
+
+    vi.stubEnv("EGGHEAD_TEAM_CHECKOUT_ENABLED", "0");
+    expect(teamCheckoutEnabled()).toBe(false);
+    expect(teamEntryReady()).toBe(false);
+    expect(teamWritesAllowed()).toBe(true);
+  });
+  it.each([
+    ["VERCEL_ENV", "preview"],
+    ["EGGHEAD_RUNTIME", "beta"],
+    ["VERCEL_PROJECT_NAME", "beta-egghead"],
+    ["VERCEL_PROJECT_PRODUCTION_URL", "beta.egghead.io"],
+    ["VERCEL_PROJECT_ID", "different"],
+    ["EGGHEAD_SUBSCRIPTION_WRITER_ENABLED", undefined],
+    ["EGGHEAD_SUBSCRIPTION_WRITER_ENABLED", "0"],
+    ["EGGHEAD_DB_READ_ONLY", "guard"],
+    ["EGGHEAD_LOCAL_MEMBERSHIP", "true"],
+    ["SUBSCRIPTION_WRITER_DATABASE_URL", env.DATABASE_URL],
+    ["SUBSCRIPTION_WRITER_USERNAME", "not-buyer"],
+    ["SUBSCRIPTION_STRIPE_READ_KEY", "rk_test_synthetic"],
+  ])(
+    "refuses EGGHEAD_TEAM_WRITES_ENABLED=1 when production writer prerequisite %s is %s",
+    (name, value) => {
+      configure({ EGGHEAD_TEAM_WRITES_ENABLED: "1", [name]: value });
+      expect(teamWritesAllowed()).toBe(false);
+      expect(() => assertTeamWritesAllowed()).toThrow();
+    },
+  );
+  it("keeps local Docker team writes allowed with a Stripe test key even when EGGHEAD_TEAM_WRITES_ENABLED is unset", () => {
+    configure({
+      VERCEL_ENV: undefined,
+      VERCEL: undefined,
+      VERCEL_PROJECT_NAME: undefined,
+      VERCEL_PROJECT_ID: undefined,
+      EGGHEAD_RUNTIME: "local",
+      EGGHEAD_SUBSCRIPTION_WRITER_ENABLED: undefined,
+      EGGHEAD_TEAM_WRITES_ENABLED: undefined,
+      DATABASE_URL: "mysql://root:root@127.0.0.1:3307/coursebuilder_test",
+      STRIPE_SECRET_TOKEN: "sk_test_synthetic",
+    });
+    expect(teamWritesAllowed()).toBe(true);
+    expect(() => assertTeamWritesAllowed()).not.toThrow();
+  });
+
+  it("keeps MembershipStripePaymentAdapter.getCheckoutSession on customer and subscription while retrieveTeamCheckoutSession expands line_items", async () => {
+    configure();
+    const provider = getMembershipStripeProvider();
+    expect(provider?.options.paymentsAdapter).toBeInstanceOf(MembershipStripePaymentAdapter);
+    const adapter = provider?.options.paymentsAdapter;
+    if (!provider || !(adapter instanceof MembershipStripePaymentAdapter)) {
+      throw new Error("Expected MembershipStripePaymentAdapter");
+    }
+
+    const seen: Array<{ method: string; path: string; expands: string[] }> = [];
+    const http = Stripe.createFetchHttpClient(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init);
+        const url = new URL(request.url);
+        expect(url.pathname).not.toContain("/line_items");
+        const expands = [...url.searchParams.entries()]
+          .filter(([name]) => name === "expand[]" || /^expand\[\d+\]$/.test(name))
+          .map(([, value]) => value);
+        seen.push({ method: request.method, path: url.pathname, expands });
+        const id = url.pathname.split("/").at(-1) ?? "";
+        return Response.json({ id });
+      },
+    );
+    adapter.stripe = new Stripe("rk_live_synthetic", { httpClient: http, maxNetworkRetries: 0 });
+    const retrieve = vi.spyOn(adapter.stripe.checkout.sessions, "retrieve");
+
+    const individual = await adapter.getCheckoutSession("cs_live_individual");
+    expect(individual.id).toBe("cs_live_individual");
+    const team = await retrieveTeamCheckoutSession(provider, "cs_live_team");
+    expect(team.id).toBe("cs_live_team");
+
+    expect(seen).toEqual([
+      {
+        method: "GET",
+        path: "/v1/checkout/sessions/cs_live_individual",
+        expands: ["customer", "subscription"],
+      },
+      {
+        method: "GET",
+        path: "/v1/checkout/sessions/cs_live_team",
+        expands: ["customer", "subscription", "line_items"],
+      },
+    ]);
+    expect(retrieve).toHaveBeenCalledTimes(2);
+    expect(retrieve).toHaveBeenNthCalledWith(1, "cs_live_individual", {
+      expand: ["customer", "subscription"],
+    });
+    expect(retrieve).toHaveBeenNthCalledWith(2, "cs_live_team", {
+      expand: ["customer", "subscription", "line_items"],
+    });
+
+    await expect(
+      adapter.createCheckoutSession({
+        mode: "subscription",
+        line_items: [{ price: "price_annual", quantity: 2 }],
+        success_url: "https://egghead-web.vercel.app/thanks",
+        cancel_url: "https://egghead-web.vercel.app/pricing",
+      }),
+    ).rejects.toThrow("Start a membership on /pricing");
+  });
+
+  it("verifies individual Pro and guest checkouts without line_items while requiring line_items only for team verification", async () => {
+    configure();
+    const provider = getMembershipStripeProvider();
+    const adapter = provider?.options.paymentsAdapter;
+    if (!provider || !(adapter instanceof MembershipStripePaymentAdapter)) {
+      throw new Error("Expected MembershipStripePaymentAdapter");
+    }
+
+    const order = paidTeam(testQuote("annual", 2));
+    const price = proFixturePrice("annual");
+    const unitCents = proSeatCents("annual", 1);
+    const individualCheckoutId = "11111111-2222-4333-8444-555555555555";
+    const individualCustomer = {
+      id: "cus_individual_synthetic",
+      livemode: false,
+      email: "individual@example.invalid",
+      metadata: membershipCustomerMetadata("user_individual"),
+    };
+    const individualMeta = {
+      egghead_checkout: "membership-v1",
+      egghead_checkout_id: individualCheckoutId,
+      egghead_owner: "cb",
+      site: "egghead.io",
+      productId: PRO_PRODUCT,
+      priceId: `${PRO_PRODUCT}-annual`,
+      userId: "user_individual",
+      organizationId: "org_individual",
+      bulk: "false",
+    };
+    const individualSubscription = {
+      id: "sub_individual_synthetic",
+      customer: individualCustomer.id,
+      livemode: false,
+      metadata: individualMeta,
+      items: { has_more: false, data: [{ quantity: 1, price }] },
+    };
+    const individualSession = {
+      id: "cs_individual_synthetic",
+      status: "complete",
+      mode: "subscription",
+      payment_status: "paid",
+      livemode: false,
+      currency: "usd",
+      amount_subtotal: unitCents,
+      amount_total: unitCents,
+      metadata: individualMeta,
+      client_reference_id: "user_individual",
+      customer: individualCustomer.id,
+      subscription: individualSubscription.id,
+      total_details: { amount_discount: 0 },
+    };
+
+    const guestIntentId = "66666666-7777-4888-9999-aaaaaaaaaaaa";
+    const guestBody = hostedSignupCheckout({
+      signupIntentId: guestIntentId,
+      productId: PRO_PRODUCT,
+      priceId: `${PRO_PRODUCT}-annual`,
+      country: "US",
+      stripePriceId: price.id,
+      customerId: "cus_guest_synthetic",
+      origin: "https://egghead.io",
+    });
+    const guestCustomer = {
+      id: "cus_guest_synthetic",
+      livemode: false,
+      email: "guest@example.invalid",
+      metadata: signupGuestCustomerMetadata(guestIntentId),
+    };
+    const guestSubscription = {
+      id: "sub_guest_synthetic",
+      customer: guestCustomer.id,
+      livemode: false,
+      metadata: guestBody.metadata,
+      items: { has_more: false, data: [{ quantity: 1, price }] },
+    };
+    const guestSession = {
+      id: "cs_guest_synthetic",
+      status: "complete",
+      mode: "subscription",
+      payment_status: "paid",
+      livemode: false,
+      currency: "usd",
+      amount_subtotal: unitCents,
+      amount_total: unitCents,
+      payment_method_types: ["card"],
+      client_reference_id: guestIntentId,
+      metadata: guestBody.metadata,
+      customer: guestCustomer.id,
+      subscription: guestSubscription.id,
+      total_details: { amount_discount: 0 },
+    };
+
+    const observed: Array<{ path: string; expands: string[] }> = [];
+    const http = Stripe.createFetchHttpClient(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init);
+        const url = new URL(request.url);
+        expect(url.pathname).not.toContain("/line_items");
+        const expands = [...url.searchParams.entries()]
+          .filter(([name]) => name === "expand[]" || /^expand\[\d+\]$/.test(name))
+          .map(([, value]) => value);
+        observed.push({ path: url.pathname, expands });
+        const wants = (field: string) =>
+          expands.some((value) => value === field || value.startsWith(`${field}.`));
+        if (url.pathname === `/v1/checkout/sessions/${order.session.id}`) {
+          return Response.json({
+            ...order.session,
+            customer: wants("customer") ? order.customer : order.customer.id,
+            subscription: wants("subscription") ? order.subscription : order.subscription.id,
+            invoice: wants("invoice") ? order.invoice : order.invoice.id,
+            ...(wants("line_items") ? { line_items: order.expanded.line_items } : {}),
+          });
+        }
+        if (url.pathname === `/v1/checkout/sessions/${individualSession.id}`) {
+          return Response.json({
+            ...individualSession,
+            customer: wants("customer") ? individualCustomer : individualCustomer.id,
+            subscription: wants("subscription")
+              ? individualSubscription
+              : individualSubscription.id,
+          });
+        }
+        if (url.pathname === `/v1/checkout/sessions/${guestSession.id}`) {
+          return Response.json({
+            ...guestSession,
+            customer: wants("customer") ? guestCustomer : guestCustomer.id,
+            subscription: wants("subscription") ? guestSubscription : guestSubscription.id,
+          });
+        }
+        throw new Error(`Unexpected Stripe path: ${url.pathname}`);
+      },
+    );
+    adapter.stripe = new Stripe("sk_test_synthetic", { httpClient: http, maxNetworkRetries: 0 });
+
+    const individualExpanded = await adapter.getCheckoutSession(individualSession.id);
+    expect("line_items" in individualExpanded).toBe(false);
+    expect(matchesProPurchase(individualExpanded, false, 1)).toBe(true);
+
+    const guestExpanded = await adapter.getCheckoutSession(guestSession.id);
+    expect("line_items" in guestExpanded).toBe(false);
+    expect(
+      verifyNativeSignupPurchase(
+        {
+          id: guestSession.id,
+          customer: guestCustomer.id,
+          subscription: guestSubscription.id,
+          livemode: false,
+        },
+        {
+          stripeSubscriptionId: guestSubscription.id,
+          stripeCustomerId: guestCustomer.id,
+          status: "active",
+          initialKind: "individual",
+          seats: 1,
+          seatsReported: true,
+          currentPeriodEnd: Math.floor(Date.now() / 1000) + 86400,
+          event: { id: "evt_guest", kind: "checkout", createdAt: 1, observedAt: 1 },
+        },
+        guestExpanded,
+        false,
+      ),
+    ).toMatchObject({ intentId: guestIntentId, email: guestCustomer.email });
+
+    const teamExpanded = await retrieveTeamCheckoutSession(provider, order.session.id);
+    expect(teamExpanded.invoice).toBe(order.invoice.id);
+    expect(
+      verifyTeamPurchase(order.signed, order.snapshot, { ...teamExpanded, invoice: order.invoice }),
+    ).toMatchObject({
+      email: order.customer.email,
+      currentQuantity: 2,
+    });
+
+    const teamWithoutLineItems = await adapter.getCheckoutSession(order.session.id);
+    expect("line_items" in teamWithoutLineItems).toBe(false);
+    try {
+      verifyTeamPurchase(order.signed, order.snapshot, {
+        ...teamWithoutLineItems,
+        invoice: order.invoice,
+      });
+      throw new Error("Expected verifyTeamPurchase to reject missing line_items");
+    } catch (error) {
+      expect(error).toBeInstanceOf(SubscriptionDataError);
+      expect(error instanceof SubscriptionDataError ? error.code : null).toBe(
+        "checkout-buyer-unverified",
+      );
+    }
+
+    expect(observed).toEqual([
+      {
+        path: `/v1/checkout/sessions/${individualSession.id}`,
+        expands: ["customer", "subscription"],
+      },
+      {
+        path: `/v1/checkout/sessions/${guestSession.id}`,
+        expands: ["customer", "subscription"],
+      },
+      {
+        path: `/v1/checkout/sessions/${order.session.id}`,
+        expands: ["customer", "subscription", "line_items"],
+      },
+      {
+        path: `/v1/checkout/sessions/${order.session.id}`,
+        expands: ["customer", "subscription"],
+      },
+    ]);
   });
 });
 

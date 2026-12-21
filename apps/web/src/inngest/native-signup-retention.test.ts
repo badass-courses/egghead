@@ -6,10 +6,12 @@ vi.mock("../subscriptions/database", () => ({
   getMembershipSqlClient: () => "sql",
 }));
 import {
+  alertNativeSignupRetentionFailure,
   NATIVE_SIGNUP_RETENTION_CRON,
   NATIVE_SIGNUP_RETENTION_FUNCTION_ID,
   runNativeSignupRetention,
 } from "./native-signup-retention";
+import { FixedMessageError } from "../subscriptions/alerts";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -72,4 +74,41 @@ it("touches nothing where membership writes are blocked or the intent table is a
     runNativeSignupRetention({ writesAllowed: () => true, ready, sweep, now: () => NOW }),
   ).resolves.toEqual({ kind: "skipped", reason: "no-intent-table" });
   expect(sweep).not.toHaveBeenCalled();
+});
+
+it("logs fixed messages on retries exhausted while stripping plain Error text", () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  alertNativeSignupRetentionFailure({
+    error: new Error("private owner@example.invalid"),
+  });
+  alertNativeSignupRetentionFailure({
+    error: new FixedMessageError("Native signup retention incomplete"),
+  });
+  alertNativeSignupRetentionFailure({
+    error: new Error("Native signup retention incomplete"),
+    event: { data: { error: { name: "Error", message: "Native signup retention incomplete" } } },
+  });
+  expect(log.mock.calls).toEqual([
+    [
+      `[egghead-subscriptions] alert=native-signup-retention-retries-exhausted ${JSON.stringify({
+        function: NATIVE_SIGNUP_RETENTION_FUNCTION_ID,
+        error: "Error",
+      })}`,
+    ],
+    [
+      `[egghead-subscriptions] alert=native-signup-retention-retries-exhausted ${JSON.stringify({
+        function: NATIVE_SIGNUP_RETENTION_FUNCTION_ID,
+        error: "FixedMessageError",
+        message: "Native signup retention incomplete",
+      })}`,
+    ],
+    [
+      `[egghead-subscriptions] alert=native-signup-retention-retries-exhausted ${JSON.stringify({
+        function: NATIVE_SIGNUP_RETENTION_FUNCTION_ID,
+        error: "Error",
+        message: "Native signup retention incomplete",
+      })}`,
+    ],
+  ]);
+  expect(JSON.stringify(log.mock.calls)).not.toContain("owner@example.invalid");
 });

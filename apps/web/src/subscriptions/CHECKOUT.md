@@ -2,7 +2,7 @@
 
 The production pilot offers one Pro seat to an existing, verified, signed-in free member at `/pricing?checkout=individual`. Prices match the main site at $25 monthly, $70 every three months and $150 yearly. An existing or canceled Egghead subscription, current imported grant, ambiguous billing history or suppressed identity stops checkout. An expired incomplete attempt never became a plan. The return page waits for a verified seat. Returning from Stripe cannot grant a lesson.
 
-The default is closed. Local Docker can rehearse teams and seat assignment. Production and beta keep team changes closed.
+The default is closed. Local Docker can rehearse teams and seat assignment. Beta keeps team changes closed; production keeps team changes closed unless `EGGHEAD_TEAM_WRITES_ENABLED=1` is explicitly set alongside the constrained membership writer.
 
 ## What changed
 
@@ -499,16 +499,98 @@ Opening, open, paid-pending and parked attempts keep their lock. Erasure
 still removes identity rows and clears personal organization fields.
 The retention schedule below describes legacy guest intents.
 
-### Paid team delivery (local rehearsal only)
+### Paid team delivery and production team writes
+
+Production team mutations, seat assignments/removals, seat-reduction prep,
+team fulfillment, and payment recovery are gated behind an explicit,
+default-off opt-in: `EGGHEAD_TEAM_WRITES_ENABLED=1` on `egghead-web`
+production. It requires `EGGHEAD_SUBSCRIPTION_WRITER_ENABLED=1` and the full
+constrained membership writer prerequisites (`subscriptionWriterOptions()`). Beta
+and preview environments remain blocked even when `EGGHEAD_TEAM_WRITES_ENABLED=1`
+is set.
+
+`EGGHEAD_TEAM_WRITES_ENABLED` is intentionally separate from the new-sales
+switch (`EGGHEAD_TEAM_CHECKOUT_ENABLED=1`):
+
+- **Default off:** with `EGGHEAD_TEAM_WRITES_ENABLED` unset (or any value other
+  than `"1"`), production team writes fail closed with
+  `FixedMessageError("Team changes are closed")`, `teamWritesAllowed()` returns
+  `false`, and `teamEntryReady()` (`apps/web/src/subscriptions/team-review.ts`)
+  returns `false`.
+- **Pause new team sales first (normal rollback order):** to pause new team
+  sales, unset `EGGHEAD_TEAM_CHECKOUT_ENABLED` (or set
+  `EGGHEAD_TEAM_CHECKOUT_ENABLED=0`) on `egghead-web` first, then builder.
+  `teamEntryReady()` becomes `false` and new team checkouts are refused. **Keep
+  `EGGHEAD_TEAM_WRITES_ENABLED=1` alive** throughout the pause so active teams
+  can still manage seats/reductions, in-flight paid team deliveries finish, and
+  audited manual recoveries (`advancePaymentAttempt` writing
+  `egghead_PaymentResolution`) remain available. Only unset
+  `EGGHEAD_TEAM_WRITES_ENABLED` if an incident specifically requires closing
+  all production team mutations.
+- **If `EGGHEAD_TEAM_WRITES_ENABLED` is unset while a paid team order is in
+  flight:**
+  - `assertTeamWritesAllowed()` (`apps/web/src/subscriptions/write-policy.ts`)
+    stops fulfillment at the start of `fulfillTeamCheckout()`
+    (`apps/web/src/subscriptions/team-checkout-store.ts`) with
+    `FixedMessageError("Team changes are closed")` before any database
+    transaction or attempt mutation runs. The `egghead_NativeSignupIntent` row
+    stays in `pay_open` or `paid_pending` (never mutated into a broken or
+    terminal state).
+  - Because `FixedMessageError` is not a `SubscriptionDataError`,
+    `handleCheckoutSessionCompleted()`
+    (`apps/web/src/inngest/stripe-subscription.ts`) rethrows it and Inngest
+    retries until retries exhaust.
+  - On exhaustion, `alertOnCheckoutRetriesExhausted` calls
+    `alertOnRetriesExhausted` (`apps/web/src/inngest/subscription-billing.ts`),
+    emitting `[egghead-subscriptions] alert=retries-exhausted` for
+    `egghead-web-stripe-subscription-checkout-session-completed` (event
+    `egghead-web/stripe/checkout-session-completed`) with fixed message
+    `"Team changes are closed"` (preserved across Inngest serialization via
+    `KNOWN_FIXED_ERROR_MESSAGES` / `safeFixedErrorMessage` in
+    `apps/web/src/subscriptions/alerts.ts`), and writes one `access-alarm`
+    receipt in `MerchantEvents` plus `alert=paid-checkout-without-access`
+    (`reason="retries-exhausted"`) if no announcement receipt or seat exists.
+  - **No seats are lost and no buyer is double-charged:** existing teams keep
+    their current seats untouched, the buyer's attempt lock stays intact while
+    `teamEntryReady()` is `false`, and the return page shows the Support
+    reference and reminds the buyer not to pay again.
+- **Post-incident recovery once `EGGHEAD_TEAM_WRITES_ENABLED=1` is restored:**
+  keep new team sales paused (`EGGHEAD_TEAM_CHECKOUT_ENABLED` unset/off;
+  `teamEntryReady()` stays `false` while `teamWritesAllowed()` is `true`).
+  Support / Yolk independently verifies the paid Stripe Checkout session,
+  customer ownership, and current access via the 12-character reference
+  (`checkout-holds` / Stripe readback). Once confirmed, the billing operator
+  (**Lockjaw**) restores `EGGHEAD_TEAM_WRITES_ENABLED=1` on `egghead-web`
+  production and runs the matching recovery path:
+  - **Unparked in-flight paid order (`pay_open` or `paid_pending`, failed on
+    `"Team changes are closed"`):** Lockjaw replays the failed Inngest
+    `egghead-web-stripe-subscription-checkout-session-completed`
+    (`checkout.session.completed`) run. `fulfillTeamCheckout()` completes under
+    the preserved buyer lock, reconciles the subscription, grants the owner
+    seat, and sends the announcement/welcome idempotently.
+  - **Parked paid order (`pay_parked`) or lost create (`pay_opening` past 23
+    hours):** Lockjaw executes the audited manual resolution via
+    `advancePaymentAttempt(db, attempt, { kind: "review", proof }, now)`
+    (`apps/web/src/subscriptions/team-attempt-store.ts`, validated by
+    `reviewedPaymentState()` in `apps/web/src/subscriptions/team-attempt.ts`),
+    appending an `egghead_PaymentResolution` audit row in the same transaction:
+    use `outcome: "resume_fulfillment"` to move a verified `pay_parked` attempt
+    back to `paid_pending` and then replay
+    `egghead-web-stripe-subscription-checkout-session-completed` so
+    `fulfillTeamCheckout()` delivers the seat; use `outcome: "no_session_created"`
+    (only after 23 hours once Stripe confirms no session exists for that exact
+    checkout key) or `outcome: "refunded_and_cancelled"` (after verifying the
+    refund and cancellation in Stripe) to transition the attempt to
+    `pay_expired` and clear any signed-in organization reservation mirror.
 
 Run `pnpm subscription:team-proof:mysql-test` with `TZ=UTC` and
 `SUBSCRIPTION_MYSQL_URL` set to an empty loopback MySQL 8.0.37 database
 ending in `_test`. This runs the signup fulfillment suite to prepare the
 schema and catalog, then exercises signed Builder requests, Stripe SDK
 calls over a fake HTTP transport, signed webhook delivery, the checkout
-worker and roster readback. The test substitutes a local writer for the
-closed production team writer and captures mail in memory. Passing it
-does not authorize production sales.
+worker, roster readback, and the constrained-writer allowlist proof across
+team roster mutations and payment recovery. Passing it does not authorize
+enabling production flags.
 
 Team creation stays off. The signed delivery consumer expects both session
 and subscription metadata to carry `egghead_team=team-volume-v1`,
@@ -647,7 +729,10 @@ Run `pnpm discounts:test` for offline catalog and invoice examples.
 ### Manual payment recovery
 
 Apply the reviewed 0003 payment resolution migration before using the staff
-operation. A retry cannot clear an unresolved attempt. Use opaque staff and
+operation. A retry cannot clear an unresolved attempt. Manual recovery requires
+`EGGHEAD_TEAM_WRITES_ENABLED=1` and continues to work while new team sales are
+paused (`EGGHEAD_TEAM_CHECKOUT_ENABLED` unset/off). After Support / Yolk
+verifies the Stripe session and ownership, Lockjaw supplies opaque staff and
 case codes with the review evidence in `advancePaymentAttempt`.
 
 - For a lost create, reconcile a known Stripe session by readback. Only attest

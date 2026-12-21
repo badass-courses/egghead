@@ -114,10 +114,92 @@ function stringField(value: object, key: string) {
 }
 
 /**
- * An error our own code throws with a fixed, customer-free message. Only these
- * messages are logged: a plain `Error` can come from mysql2 ("Duplicate entry
- * 'someone@example.test' for key ...") or any library, so its prototype says
- * nothing about what its message holds.
+ * Closed catalog of customer-free messages thrown via `FixedMessageError`.
+ *
+ * Inngest serializes thrown errors across step and `onFailure` HTTP boundaries
+ * with `serialize-error-cjs`, which reads `Object.getPrototypeOf(err).name`
+ * (and `StepError` re-throws failed steps with `StepError.prototype.name === "Error"`),
+ * then deserializes `event.data.error` back into a plain `Error` instance.
+ * Neither `instanceof FixedMessageError` nor `error.name === "FixedMessageError"`
+ * survives a step failure into `onFailure` (and trusting `error.name` alone
+ * would let an untrusted payload log arbitrary text).
+ *
+ * Matching deserialized messages strictly against this closed static set
+ * preserves our safe fixed messages across process boundaries while guaranteeing
+ * that arbitrary `Error` messages (mysql2, Stripe, customer emails, etc.) are
+ * never logged.
+ */
+export const KNOWN_FIXED_ERROR_MESSAGES: ReadonlySet<string> = new Set([
+  // Receipt delivery, journal and handler
+  "Receipt suppression key missing or invalid",
+  "Receipt suppression lookup unavailable",
+  "Receipt Postmark key missing",
+  "Receipt provider acceptance unproved",
+  "Receipt journal claim unavailable",
+  "Receipt provider refused the request; claim released",
+  // Renewal delivery, journal and handler
+  "Renewal attempt unavailable",
+  "Renewal Postmark key missing",
+  "Renewal provider acceptance unproved",
+  "Renewal journal claim unavailable",
+  // Native signup retention and checkout runtime
+  "Native signup retention incomplete",
+  "Invalid Stripe guest customer",
+  "Invalid Stripe checkout session",
+  "Incomplete guest history",
+  "Ambiguous guest history",
+  "Invalid signup order",
+  // Subscription writer, write policy, config and events
+  "Statement outside the membership writer",
+  "Membership writer configuration is unavailable",
+  "Membership lifecycle writes require local Docker",
+  "Local membership writes require a Stripe test key",
+  "Team changes are closed",
+  "Membership event delivery is unavailable",
+  "Membership payments are unavailable",
+  "Membership payment not visible yet",
+  "Membership portal is not configured",
+  "Unsafe membership portal configuration",
+  "A Stripe secret or restricted key is required",
+  "Local membership preview requires a Stripe test secret key",
+  "NEXT_PUBLIC_APP_URL is required for membership checkout",
+  "Invalid checkout origin",
+  "Start a membership on /pricing",
+  // Checkout, customer binding, pricing and personal organization
+  "Subscription offer does not match current Pro pricing",
+  "Checkout merchant subscription is missing",
+  "Unable to ensure the personal organization owner role.",
+  "Unable to ensure a personal organization for checkout.",
+  "Unable to reserve subscription checkout for the organization.",
+  "Missing checkout reservation",
+  "Cannot verify the prior checkout",
+  "Unable to store subscription checkout for the organization.",
+  "Subscription checkout reservation changed before the session was stored.",
+  "Membership checkout requires an active merchant account",
+  "Membership price must match the configured Stripe mode",
+  "Membership Stripe price product does not match its merchant mapping",
+  "Membership price is outside the egghead catalogue",
+  "Membership product is outside the egghead site",
+  "Checkout requires a valid account email",
+  "The account's Stripe customer mapping does not match this checkout",
+  "Stripe customer does not belong to this account and mode",
+  "Could not bind checkout to the account email",
+  "Could not save the account's Stripe customer",
+  "Checkout refused for this Stripe customer: customer_owned_by_rails",
+  "Checkout refused for this Stripe customer: customer_flip_scheduled",
+  "Checkout refused for this Stripe customer: marker_unrecognized",
+  "Checkout refused for this Stripe customer: unverified_site",
+  // Workshop checkout
+  "Workshop customer mapping does not match this buyer",
+  "Workshop customer verification temporarily unavailable",
+]);
+
+/**
+ * An error our own code throws with a fixed, customer-free message. Only
+ * messages in `KNOWN_FIXED_ERROR_MESSAGES` are logged: a plain `Error` can come
+ * from mysql2 ("Duplicate entry 'someone@example.test' for key ...") or any
+ * library, so its prototype says nothing about what its message holds, and even
+ * `FixedMessageError` instances are checked against the closed catalog.
  */
 export class FixedMessageError extends Error {
   constructor(message: string) {
@@ -125,11 +207,44 @@ export class FixedMessageError extends Error {
     this.name = "FixedMessageError";
   }
 }
+FixedMessageError.prototype.name = "FixedMessageError";
+
+function knownFixedMessage(value: unknown): string | null {
+  if (typeof value !== "object" || value === null) return null;
+  const message = stringField(value, "message");
+  if (message !== null && KNOWN_FIXED_ERROR_MESSAGES.has(message)) return message;
+  const cause: unknown = Reflect.get(value, "cause");
+  if (typeof cause === "object" && cause !== null) {
+    const causeMessage = stringField(cause, "message");
+    if (causeMessage !== null && KNOWN_FIXED_ERROR_MESSAGES.has(causeMessage)) return causeMessage;
+  }
+  return null;
+}
+
+/**
+ * Return the message only when it is an exact match in the closed static
+ * `KNOWN_FIXED_ERROR_MESSAGES` catalog — enforced on every path, including
+ * in-process `FixedMessageError` instances, their `cause`, and serialized
+ * `event.data.error` payloads after Inngest's `StepError` + `deserializeError`
+ * round-trip. Unlisted or dynamic messages are always refused (`null`).
+ */
+export function safeFixedErrorMessage(error: unknown, event?: unknown): string | null {
+  const fromError = knownFixedMessage(error);
+  if (fromError !== null) return fromError;
+  if (typeof event === "object" && event !== null) {
+    const data: unknown = Reflect.get(event, "data");
+    if (typeof data === "object" && data !== null) {
+      return knownFixedMessage(Reflect.get(data, "error"));
+    }
+  }
+  return null;
+}
 
 /**
  * Loggable facts about a thrown error, with no customer data: always its name,
  * plus `type`, `code` and `decline_code` when present (Stripe). The message only
- * for a `FixedMessageError`.
+ * when `safeFixedErrorMessage` matches the closed `KNOWN_FIXED_ERROR_MESSAGES`
+ * catalog.
  */
 export function safeErrorSummary(error: unknown) {
   if (typeof error !== "object" || error === null)
@@ -139,7 +254,7 @@ export function safeErrorSummary(error: unknown) {
     type: stringField(error, "type"),
     code: stringField(error, "code"),
     declineCode: stringField(error, "decline_code"),
-    message: error instanceof FixedMessageError ? error.message : null,
+    message: safeFixedErrorMessage(error),
   };
 }
 

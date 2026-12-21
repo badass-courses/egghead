@@ -26,6 +26,7 @@ import {
 } from "../apps/web/src/subscriptions/webhook-contract";
 
 import { reportCheckoutFailure } from "../apps/web/src/subscriptions/checkout-receipts";
+import { FixedMessageError } from "../apps/web/src/subscriptions/alerts";
 
 process.env["EGGHEAD_RUNTIME"] = "local";
 const UPDATED = "stripe/customer-subscription-updated";
@@ -243,6 +244,102 @@ await test("when retries run out, the failure handler logs an alert line", () =>
   assert.match(lines[0] ?? "", /evt_synthetic/);
   assert.match(lines[1] ?? "", /alert=retries-exhausted/);
   assert.equal(lines.join("").includes("boom"), false, "no error message is logged");
+});
+
+await test("retries-exhausted logs FixedMessageError messages directly and across Inngest serialization, never plain Error text", () => {
+  const lines: string[] = [];
+  const original = console.error;
+  console.error = (line: unknown) => {
+    lines.push(String(line));
+  };
+  const baseEvent = {
+    name: "inngest/function.failed",
+    data: {
+      event: {
+        name: BILLING_SIGNAL_EVENT,
+        data: { stripeEvent: { id: "evt_receipt_canary" } },
+      },
+    },
+  };
+  try {
+    // 1. Direct instanceof FixedMessageError
+    alertOnRetriesExhausted({
+      error: new FixedMessageError("Receipt suppression lookup unavailable"),
+      event: baseEvent,
+    });
+    // 2. Inngest-deserialized plain Error + event.data.error payload shape
+    alertOnRetriesExhausted({
+      error: new Error("Receipt suppression lookup unavailable"),
+      event: {
+        ...baseEvent,
+        data: {
+          ...baseEvent.data,
+          error: { name: "Error", message: "Receipt suppression lookup unavailable" },
+        },
+      },
+    });
+    // 3. Plain Error with customer email must NEVER log message
+    alertOnRetriesExhausted({
+      error: new Error("private owner@example.invalid"),
+      event: {
+        ...baseEvent,
+        data: {
+          ...baseEvent.data,
+          error: { name: "Error", message: "private owner@example.invalid" },
+        },
+      },
+    });
+    // 4. Spoofed FixedMessageError name with arbitrary text must NEVER log message
+    alertOnRetriesExhausted({
+      error: { name: "FixedMessageError", message: "private owner@example.invalid" },
+      event: {
+        ...baseEvent,
+        data: {
+          ...baseEvent.data,
+          error: { name: "FixedMessageError", message: "private owner@example.invalid" },
+        },
+      },
+    });
+  } finally {
+    console.error = original;
+  }
+  assert.equal(lines.length, 4);
+  assert.equal(
+    lines[0],
+    `[egghead-subscriptions] alert=retries-exhausted ${JSON.stringify({
+      function: BILLING_SIGNAL_EVENT,
+      stripeEventId: "evt_receipt_canary",
+      error: "FixedMessageError",
+      message: "Receipt suppression lookup unavailable",
+    })}`,
+  );
+  assert.equal(
+    lines[1],
+    `[egghead-subscriptions] alert=retries-exhausted ${JSON.stringify({
+      function: BILLING_SIGNAL_EVENT,
+      stripeEventId: "evt_receipt_canary",
+      error: "Error",
+      message: "Receipt suppression lookup unavailable",
+    })}`,
+  );
+  assert.equal(
+    lines[2],
+    `[egghead-subscriptions] alert=retries-exhausted ${JSON.stringify({
+      function: BILLING_SIGNAL_EVENT,
+      stripeEventId: "evt_receipt_canary",
+      error: "Error",
+    })}`,
+  );
+  assert.equal(
+    lines[3],
+    `[egghead-subscriptions] alert=retries-exhausted ${JSON.stringify({
+      function: BILLING_SIGNAL_EVENT,
+      stripeEventId: "evt_receipt_canary",
+      error: "FixedMessageError",
+    })}`,
+  );
+  assert.equal(lines.join("").includes("owner@example.invalid"), false);
+  assert.equal(lines.join("").includes("private"), false);
 });
 
 // The live ownership read, against the real Stripe SDK objects the provider

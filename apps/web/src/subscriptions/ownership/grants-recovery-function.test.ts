@@ -7,6 +7,7 @@ import {
 import { inngest } from "../../inngest/client";
 import * as recovery from "../grants/scheduled-recovery";
 import * as configuration from "../grants/configuration";
+import { FixedMessageError } from "../alerts";
 import { MemoryGrantStore } from "../grants/store";
 beforeEach(() => {
   vi.stubEnv("EGGHEAD_GRANT_WRITER_ENABLED", "1");
@@ -108,4 +109,66 @@ it("failed function has a real failure envelope and emits a closed alert through
       }),
   );
   expect(JSON.stringify(log.mock.calls)).not.toContain("private customer details");
+
+  // Deserialized and direct FixedMessageError preserve their fixed message in the closed alert.
+  log.mockClear();
+  const fixedFailureFunction = inngest.createFunction(
+    { id: "synthetic-recovery-fixed-failure-test" },
+    { event: "inngest/function.failed" },
+    async (ctx) => {
+      hook({
+        ...ctx,
+        error: new FixedMessageError("Membership writer configuration is unavailable"),
+        event: {
+          name: "inngest/function.failed",
+          data: {
+            function_id: GRANT_RECOVERY_FUNCTION_ID,
+            run_id: "synthetic_run_fixed",
+            error: {
+              name: "FixedMessageError",
+              message: "Membership writer configuration is unavailable",
+            },
+            event: { name: "inngest/scheduled.timer", data: { cron: "0 * * * *" } },
+          },
+        },
+      });
+      hook({
+        ...ctx,
+        error: new Error("Membership writer configuration is unavailable"),
+        event: {
+          name: "inngest/function.failed",
+          data: {
+            function_id: GRANT_RECOVERY_FUNCTION_ID,
+            run_id: "synthetic_run_serialized",
+            error: { name: "Error", message: "Membership writer configuration is unavailable" },
+            event: { name: "inngest/scheduled.timer", data: { cron: "0 * * * *" } },
+          },
+        },
+      });
+    },
+  );
+  const fixedResult = await new InngestTestEngine({ function: fixedFailureFunction }).execute();
+  expect(fixedResult.error).toBeUndefined();
+  expect(log.mock.calls).toEqual([
+    [
+      "[egghead-subscriptions] alert=grant-recovery-retries-exhausted " +
+        JSON.stringify({
+          function: GRANT_RECOVERY_FUNCTION_ID,
+          failureFunction: GRANT_RECOVERY_FUNCTION_ID,
+          error: "FixedMessageError",
+          message: "Membership writer configuration is unavailable",
+          envelope: "valid",
+        }),
+    ],
+    [
+      "[egghead-subscriptions] alert=grant-recovery-retries-exhausted " +
+        JSON.stringify({
+          function: GRANT_RECOVERY_FUNCTION_ID,
+          failureFunction: GRANT_RECOVERY_FUNCTION_ID,
+          error: "Error",
+          message: "Membership writer configuration is unavailable",
+          envelope: "valid",
+        }),
+    ],
+  ]);
 });
