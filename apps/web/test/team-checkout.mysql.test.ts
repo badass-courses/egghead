@@ -4,22 +4,40 @@
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import Stripe from "stripe";
-import { MembershipStripePaymentAdapter } from "../src/coursebuilder/stripe-provider";
+import {
+  getMembershipStripeProvider,
+  MembershipStripePaymentAdapter,
+  retrieveTeamCheckoutSession,
+} from "../src/coursebuilder/stripe-provider";
 import { getMembershipBillingSummary } from "../src/subscriptions/billing";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { checkoutSubscriptionId } from "../src/subscriptions/checkout-row";
 import * as runtime from "../src/runtime";
-import { MEMBERSHIP_ORIGIN, PORTAL_LABEL, proSeatCents } from "@egghead/core/membership-offer";
+import {
+  hostedSignupCheckout,
+  MEMBERSHIP_ORIGIN,
+  membershipCustomerMetadata,
+  PORTAL_LABEL,
+  PRO_PRODUCT,
+  proSeatCents,
+  signupGuestCustomerMetadata,
+} from "@egghead/core/membership-offer";
 import { MEMBER_PATH } from "@egghead/core/membership-request";
 import { quoteTeam, type TeamQuoteV1 } from "@egghead/core/team-offer";
 import { handleMembershipRequest } from "../../builder-egghead/src/server/membership/requests";
+import { completedSubscriptionCheckout } from "../../../scripts/subscription-checkout-fixture";
 import { paidTeam } from "../../../scripts/team-checkout-fixture";
 import { proFixtureProduct, proFixturePrice } from "../../../scripts/subscription-pro-fixture";
 import { assertLocalDockerDatabaseUrl, getEggheadMysqlPool } from "../src/db/local-docker";
 import { closeEggheadDatabase } from "../src/db/adapter";
 import { signupIdentityHmac } from "../src/signup/native-signup-runtime";
-import { issueSignupCheckoutLink } from "../src/signup/native-signup-intent-store";
+import {
+  claimSignupCheckoutLink,
+  issueSignupCheckoutLink,
+  recordSignupCheckoutSession,
+} from "../src/signup/native-signup-intent-store";
+import { fulfillNativeSignupCheckout } from "../src/signup/native-signup-fulfillment";
 import { ConsumedSignupLink } from "../src/server/login-only-token";
 import { issueSignInLink } from "../src/signup/signin-link";
 import { getBillingSubscriptionForUser, hasCheckoutSeat } from "../src/subscriptions/status";
@@ -31,6 +49,7 @@ import {
 import {
   checkoutAnnouncer,
   handleCheckoutSessionCompleted,
+  runCheckoutCreation,
 } from "../src/inngest/stripe-subscription";
 import {
   builderTeamCheckout,
@@ -121,6 +140,7 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
   const price = line.price;
   const product = { ...proFixtureProduct, livemode: true };
   const calls: string[] = [];
+  const sessionExpands: Array<{ method: string; path: string; expands: string[] }> = [];
   let status: "open" | "expired" | "complete" = "open";
   let expires = 0;
   const http = Stripe.createFetchHttpClient(
@@ -136,6 +156,9 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
       const wantsExpand = (field: string) =>
         expands.some((value) => value === field || value.startsWith(field + "."));
       calls.push(request.method + " " + path);
+      if (path.startsWith("/v1/checkout/sessions")) {
+        sessionExpands.push({ method: request.method, path, expands });
+      }
       if (path === "/v1/billing_portal/configurations/bpc_fixture")
         return Response.json({
           id: "bpc_fixture",
@@ -219,6 +242,7 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
   return {
     stripe,
     calls,
+    sessionExpands,
     pay: () => {
       status = "complete";
     },
@@ -290,7 +314,7 @@ async function start(interval: TeamQuoteV1["interval"], quantity: number, guest:
       "INSERT INTO egghead_MerchantCustomer (id,userId,merchantAccountId,identifier,status) VALUES (?,?,'it-preview',?,1)",
       ["mc-" + id, userId, customerId],
     );
-  const { stripe, calls, pay } = transport(order, paymentKeys(attempt));
+  const { stripe, calls, sessionExpands, pay } = transport(order, paymentKeys(attempt));
   const paymentsAdapter = new MembershipStripePaymentAdapter({
     stripeToken: "sk_test_synthetic",
     stripeWebhookSecret: key,
@@ -382,7 +406,19 @@ async function start(interval: TeamQuoteV1["interval"], quantity: number, guest:
     env[priceKey] = "price_rotated";
     vi.stubEnv(priceKey, "price_rotated");
   }
-  return { attempt, order, actor, opened, db, stripe, paymentsAdapter, calls, pay, pause };
+  return {
+    attempt,
+    order,
+    actor,
+    opened,
+    db,
+    stripe,
+    paymentsAdapter,
+    calls,
+    sessionExpands,
+    pay,
+    pause,
+  };
 }
 
 type Checkout = Awaited<ReturnType<typeof start>>;
@@ -478,7 +514,9 @@ async function fulfill(checkout: Checkout, state: "paid" | "parked" | "unpaid" |
           observedAt: Date.now(),
         }),
       createRows: async (session, snapshot) => {
-        const expanded = await paymentsAdapter.getCheckoutSession(session.id);
+        const provider = getMembershipStripeProvider();
+        assert.ok(provider);
+        const expanded = await retrieveTeamCheckoutSession(provider, session.id);
         assert.ok(typeof expanded.invoice === "string");
         const invoice = await paymentsAdapter.getInvoice(expanded.invoice);
         return fulfillTeamCheckout(
@@ -651,12 +689,22 @@ for (const state of ["unpaid", "parked", "failed"] as const) {
   });
 }
 
-it("requires line_items expansion: MembershipStripePaymentAdapter passes verifyTeamPurchase while omitting line_items fails with checkout-buyer-unverified", async () => {
+it("expands line_items only for team verification while MembershipStripePaymentAdapter.getCheckoutSession omits line_items", async () => {
   const checkout = await start("annual", 2, true);
   checkout.pay();
-  const { order, paymentsAdapter, stripe } = checkout;
+  const { order, paymentsAdapter, sessionExpands } = checkout;
+  const provider = getMembershipStripeProvider();
+  assert.ok(provider);
 
-  const expanded = await paymentsAdapter.getCheckoutSession(order.session.id);
+  const beforeTeam = sessionExpands.length;
+  const expanded = await retrieveTeamCheckoutSession(provider, order.session.id);
+  expect(sessionExpands.slice(beforeTeam)).toEqual([
+    {
+      method: "GET",
+      path: `/v1/checkout/sessions/${order.session.id}`,
+      expands: ["customer", "subscription", "line_items"],
+    },
+  ]);
   assert.ok(typeof expanded.invoice === "string");
   const invoice = await paymentsAdapter.getInvoice(expanded.invoice);
   expect(verifyTeamPurchase(order.signed, order.snapshot, { ...expanded, invoice })).toMatchObject({
@@ -664,9 +712,15 @@ it("requires line_items expansion: MembershipStripePaymentAdapter passes verifyT
     currentQuantity: 2,
   });
 
-  const withoutLineItems = await stripe.checkout.sessions.retrieve(order.session.id, {
-    expand: ["customer", "subscription"],
-  });
+  const beforeIndividual = sessionExpands.length;
+  const withoutLineItems = await paymentsAdapter.getCheckoutSession(order.session.id);
+  expect(sessionExpands.slice(beforeIndividual)).toEqual([
+    {
+      method: "GET",
+      path: `/v1/checkout/sessions/${order.session.id}`,
+      expands: ["customer", "subscription"],
+    },
+  ]);
   expect("line_items" in withoutLineItems).toBe(false);
   try {
     verifyTeamPurchase(order.signed, order.snapshot, { ...withoutLineItems, invoice });
@@ -677,4 +731,377 @@ it("requires line_items expansion: MembershipStripePaymentAdapter passes verifyT
       "checkout-buyer-unverified",
     );
   }
+});
+
+it("keeps signed-in individual Pro checkout off line_items through runCheckoutCreation and fulfills cleanly on MySQL", async () => {
+  const price = { ...proFixturePrice("annual"), livemode: true };
+  const product = { ...proFixtureProduct, livemode: true };
+  const key = randomBytes(32).toString("hex");
+  const id = randomBytes(12).toString("hex");
+  const email = `indiv-${id}@example.invalid`;
+  const userId = `member-${id}`;
+  const checkoutId = randomUUID();
+  const now = Math.floor(Date.now() / 1000);
+  const periodEnd = now + 365 * 86400;
+  const unitCents = proSeatCents("annual", 1);
+
+  vi.stubEnv("EGGHEAD_PRO_PRODUCT", price.product);
+  vi.stubEnv("EGGHEAD_PRO_ANNUAL_PRICE", price.id);
+  vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", key);
+  vi.stubEnv("NEXT_PUBLIC_APP_URL", MEMBERSHIP_ORIGIN);
+  vi.stubEnv("SUBSCRIPTION_STRIPE_WEBHOOK_SECRET", key);
+
+  const pool = getEggheadMysqlPool();
+  await pool.query(
+    "INSERT INTO egghead_User (id,email,fields,emailVerified) VALUES (?,?,JSON_OBJECT(),UTC_TIMESTAMP(3))",
+    [userId, email],
+  );
+  const { organization } = await ensurePersonalOrganization({ id: userId, email });
+  const customerId = `cus_indiv_${id}`;
+  await pool.query(
+    "INSERT INTO egghead_MerchantCustomer (id,userId,merchantAccountId,identifier,status) VALUES (?,?,'it-preview',?,1)",
+    [`mc-indiv-${id}`, userId, customerId],
+  );
+
+  const metadata = {
+    site: "egghead.io",
+    egghead_owner: "cb",
+    egghead_checkout: "membership-v1",
+    egghead_checkout_id: checkoutId,
+    productId: PRO_PRODUCT,
+    priceId: `${PRO_PRODUCT}-annual`,
+    userId,
+    organizationId: organization.id,
+    bulk: "false",
+  };
+  const customer = {
+    id: customerId,
+    email,
+    livemode: true,
+    metadata: membershipCustomerMetadata(userId),
+  };
+  const subscription = {
+    id: `sub_indiv_${id}`,
+    customer: customerId,
+    livemode: true,
+    status: "active",
+    created: now,
+    metadata,
+    items: { has_more: false, data: [{ quantity: 1, price, current_period_end: periodEnd }] },
+  };
+  const session = {
+    ...completedSubscriptionCheckout.data.object,
+    id: `cs_live_indiv_${id}`,
+    livemode: true,
+    status: "complete",
+    mode: "subscription",
+    payment_status: "paid",
+    currency: "usd",
+    amount_subtotal: unitCents,
+    amount_total: unitCents,
+    customer: customerId,
+    subscription: subscription.id,
+    client_reference_id: userId,
+    metadata,
+    created: now,
+  };
+
+  const sessionExpands: Array<{ method: string; path: string; expands: string[] }> = [];
+  const http = Stripe.createFetchHttpClient(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      const path = url.pathname;
+      expect(path).not.toContain("/line_items");
+      const expands = [...url.searchParams.entries()]
+        .filter(([name]) => name === "expand[]" || /^expand\[\d+\]$/.test(name))
+        .map(([, value]) => value);
+      const wantsExpand = (field: string) =>
+        expands.some((value) => value === field || value.startsWith(`${field}.`));
+      if (path === `/v1/checkout/sessions/${session.id}`) {
+        sessionExpands.push({ method: request.method, path, expands });
+        return Response.json({
+          ...session,
+          customer: wantsExpand("customer") ? customer : customer.id,
+          subscription: wantsExpand("subscription") ? subscription : subscription.id,
+          ...(wantsExpand("line_items")
+            ? {
+                line_items: {
+                  has_more: false,
+                  data: [
+                    { price, quantity: 1, amount_subtotal: unitCents, amount_total: unitCents },
+                  ],
+                },
+              }
+            : {}),
+        });
+      }
+      if (path === `/v1/customers/${customerId}`) return Response.json(customer);
+      if (path === "/v1/customers" || path === "/v1/customers/search") {
+        return Response.json({ data: [customer], has_more: false });
+      }
+      if (path === "/v1/subscriptions") {
+        return Response.json({ data: [subscription], has_more: false });
+      }
+      if (path === `/v1/subscriptions/${subscription.id}`) return Response.json(subscription);
+      if (path === `/v1/products/${product.id}`) return Response.json(product);
+      throw new Error(`Unexpected Stripe request: ${request.method} ${path}`);
+    },
+  );
+  const stripe = new Stripe("rk_live_synthetic", { httpClient: http, maxNetworkRetries: 0 });
+  const paymentsAdapter = new MembershipStripePaymentAdapter({
+    stripeToken: "rk_live_synthetic",
+    stripeWebhookSecret: key,
+  });
+  paymentsAdapter.stripe = stripe;
+  fixture.provider.mockReturnValue({ options: { paymentsAdapter } });
+  fixture.services.mockReturnValue({
+    configuration: { live: true, productId: PRO_PRODUCT },
+    payments: paymentsAdapter,
+  });
+  fixture.subscription.mockImplementation(async (_provider: unknown, subId: string) => {
+    const raw = await stripe.subscriptions.retrieve(subId);
+    await assertEggheadSubscriptionTenant(raw, (resource, ref) => stripe[resource].retrieve(ref));
+    return raw;
+  });
+
+  const body = JSON.stringify({
+    ...completedSubscriptionCheckout,
+    id: `evt_indiv_${id}`,
+    created: now,
+    object: "event",
+    livemode: true,
+    data: { object: session },
+  });
+  const signature = stripe.webhooks.generateTestHeaderString({ payload: body, secret: key });
+  const mode = vi.spyOn(runtime, "getEggheadRuntime").mockReturnValueOnce("production");
+  try {
+    const response = await handleMembershipWebhook(
+      new Request("http://localhost/api/stripe/subscriptions", {
+        method: "POST",
+        body,
+        headers: { "stripe-signature": signature },
+      }),
+    );
+    expect(response.status).toBe(200);
+  } finally {
+    mode.mockRestore();
+  }
+  expect(fixture.send).toHaveBeenCalledTimes(1);
+  const delivered = z
+    .object({ data: z.object({ stripeEvent: z.unknown() }) })
+    .parse(fixture.send.mock.calls[0]?.[0]).data.stripeEvent;
+
+  const announced: unknown[] = [];
+  const steps: Parameters<typeof runCheckoutCreation>[1] = {
+    run: async (_name, work, ...args) => JSON.parse(JSON.stringify(await work(...args))),
+    sendEvent: async (_name, payload) => {
+      announced.push(payload);
+      return { ids: ["fixture"] };
+    },
+    waitForEvent: async () => {
+      throw new Error("Unexpected wait");
+    },
+  };
+  const result = await runCheckoutCreation(delivered, steps, randomUUID());
+  expect(result).toMatchObject({
+    status: "active",
+    seatCount: 1,
+    subscriptionId: checkoutSubscriptionId(subscription.id),
+  });
+  expect(announced).toHaveLength(1);
+  expect(
+    await hasCheckoutSeat(userId, checkoutSubscriptionId(subscription.id), subscription.id),
+  ).toBe(true);
+  expect(sessionExpands).toEqual([
+    {
+      method: "GET",
+      path: `/v1/checkout/sessions/${session.id}`,
+      expands: ["customer", "subscription"],
+    },
+  ]);
+});
+
+it("keeps guest individual checkout off line_items through MembershipStripePaymentAdapter and fulfills cleanly on MySQL", async () => {
+  const price = { ...proFixturePrice("annual"), livemode: true };
+  const key = randomBytes(32).toString("hex");
+  const id = randomBytes(12).toString("hex");
+  const email = `guest-indiv-${id}@example.invalid`;
+  const nowDate = new Date();
+  const now = Math.floor(nowDate.getTime() / 1000);
+  const periodEnd = now + 365 * 86400;
+  const unitCents = proSeatCents("annual", 1);
+
+  vi.stubEnv("EGGHEAD_PRO_PRODUCT", price.product);
+  vi.stubEnv("EGGHEAD_PRO_ANNUAL_PRICE", price.id);
+  vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", key);
+  vi.stubEnv("NEXT_PUBLIC_APP_URL", MEMBERSHIP_ORIGIN);
+
+  const db = getMembershipDatabase();
+  const identityHmac = await signupIdentityHmac(email);
+  const issued = await issueSignupCheckoutLink(db, {
+    identityHmac,
+    emailNormalized: email,
+    now: nowDate,
+  });
+  assert.equal(issued.kind, "issued");
+  const claimed = await claimSignupCheckoutLink(db, {
+    linkToken: issued.linkToken,
+    now: nowDate,
+  });
+  assert.ok(claimed);
+  const sessionId = `cs_live_guest_${id}`;
+  await recordSignupCheckoutSession(db, {
+    claimed,
+    sessionId,
+    sessionExpiresAt: new Date(nowDate.getTime() + 3600_000),
+    now: nowDate,
+  });
+
+  const customerId = `cus_guest_${id}`;
+  const subscriptionId = `sub_guest_${id}`;
+  const body = hostedSignupCheckout({
+    signupIntentId: claimed.intentId,
+    productId: PRO_PRODUCT,
+    priceId: `${PRO_PRODUCT}-annual`,
+    country: "US",
+    stripePriceId: price.id,
+    customerId,
+    origin: MEMBERSHIP_ORIGIN,
+  });
+  const customer = {
+    id: customerId,
+    email,
+    livemode: true,
+    metadata: signupGuestCustomerMetadata(claimed.intentId),
+  };
+  const subscription = {
+    id: subscriptionId,
+    customer: customerId,
+    livemode: true,
+    status: "active",
+    created: now,
+    metadata: body.metadata,
+    items: { has_more: false, data: [{ quantity: 1, price, current_period_end: periodEnd }] },
+  };
+  const session = {
+    ...completedSubscriptionCheckout.data.object,
+    id: sessionId,
+    livemode: true,
+    status: "complete",
+    mode: "subscription",
+    payment_status: "paid",
+    currency: "usd",
+    amount_subtotal: unitCents,
+    amount_total: unitCents,
+    payment_method_types: ["card"],
+    client_reference_id: claimed.intentId,
+    metadata: body.metadata,
+    customer: customerId,
+    subscription: subscriptionId,
+    created: now,
+  };
+
+  const sessionExpands: Array<{ method: string; path: string; expands: string[] }> = [];
+  const http = Stripe.createFetchHttpClient(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      expect(url.pathname).not.toContain("/line_items");
+      const expands = [...url.searchParams.entries()]
+        .filter(([name]) => name === "expand[]" || /^expand\[\d+\]$/.test(name))
+        .map(([, value]) => value);
+      const wantsExpand = (field: string) =>
+        expands.some((value) => value === field || value.startsWith(`${field}.`));
+      if (url.pathname === `/v1/checkout/sessions/${sessionId}`) {
+        sessionExpands.push({ method: request.method, path: url.pathname, expands });
+        return Response.json({
+          ...session,
+          customer: wantsExpand("customer") ? customer : customer.id,
+          subscription: wantsExpand("subscription") ? subscription : subscription.id,
+        });
+      }
+      throw new Error(`Unexpected Stripe request: ${request.method} ${url.pathname}`);
+    },
+  );
+  const paymentsAdapter = new MembershipStripePaymentAdapter({
+    stripeToken: "rk_live_synthetic",
+    stripeWebhookSecret: key,
+  });
+  paymentsAdapter.stripe = new Stripe("rk_live_synthetic", {
+    httpClient: http,
+    maxNetworkRetries: 0,
+  });
+
+  const expanded = await paymentsAdapter.getCheckoutSession(sessionId);
+  expect("line_items" in expanded).toBe(false);
+  expect(sessionExpands).toEqual([
+    {
+      method: "GET",
+      path: `/v1/checkout/sessions/${sessionId}`,
+      expands: ["customer", "subscription"],
+    },
+  ]);
+
+  const snapshot = {
+    stripeSubscriptionId: subscriptionId,
+    stripeCustomerId: customerId,
+    status: "active" as const,
+    initialKind: "individual" as const,
+    seats: 1,
+    seatsReported: true,
+    currentPeriodEnd: periodEnd,
+    event: {
+      id: `evt_guest_${id}`,
+      kind: "checkout" as const,
+      createdAt: now,
+      observedAt: Date.now(),
+    },
+  };
+  const rows = await fulfillNativeSignupCheckout(
+    {
+      id: sessionId,
+      customer: customerId,
+      subscription: subscriptionId,
+      livemode: true,
+    },
+    snapshot,
+    expanded,
+    {
+      db,
+      live: true,
+      env: process.env,
+      now: () => nowDate,
+      newUserId: () => randomUUID(),
+      identityHmac: signupIdentityHmac,
+      isSuppressed: async () => false,
+      existingUserHasMembership: async () => false,
+      billingOverlap: async () => false,
+      routeReaders: {
+        cbUserExists: async () => false,
+        isSuppressed: async () => false,
+        railsIdHeldByOtherCbUser: async () => false,
+        legacyIndex: {
+          lookup: async () => [],
+          newestCompletedRun: async () => ({
+            seq: 1,
+            completedAt: Date.now(),
+            keyFingerprint: "k",
+          }),
+          keyFingerprint: async () => "k",
+        },
+      },
+    },
+  );
+  const store = createSubscriptionStore(db, Date.now, async () => true);
+  const reconciled = await store.reconcile(snapshot, {
+    owner: "cb",
+    stripeCustomerId: customerId,
+  });
+  expect(reconciled).toMatchObject({
+    status: "applied",
+    subscriptionId: rows.subscriptionId,
+    assignedSeats: 1,
+  });
+  expect(await hasCheckoutSeat(rows.userId, rows.subscriptionId, subscriptionId)).toBe(true);
 });

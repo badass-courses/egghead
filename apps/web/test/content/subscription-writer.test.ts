@@ -9,7 +9,14 @@ import {
 } from "@egghead/core/membership-request";
 import { quoteTeam, teamOrderKey } from "@egghead/core/team-offer";
 import { pinPaymentOrder } from "../../src/subscriptions/team-attempt";
-import { hostedTeamCheckout, membershipCustomerMetadata } from "@egghead/core/membership-offer";
+import {
+  hostedSignupCheckout,
+  hostedTeamCheckout,
+  membershipCustomerMetadata,
+  PRO_PRODUCT,
+  proSeatCents,
+  signupGuestCustomerMetadata,
+} from "@egghead/core/membership-offer";
 import {
   builderCheckout,
   builderSignupCheckout,
@@ -36,9 +43,13 @@ import {
   getStripeProvider,
   getMembershipStripeProvider,
   MembershipStripePaymentAdapter,
+  retrieveTeamCheckoutSession,
 } from "../../src/coursebuilder/stripe-provider";
+import { matchesProPurchase } from "../../src/subscriptions/pro-fulfillment";
+import { verifyNativeSignupPurchase } from "../../src/signup/native-signup-fulfillment";
 import { verifyTeamPurchase } from "../../src/subscriptions/team-fulfillment";
 import { SubscriptionDataError } from "../../src/subscriptions/alerts";
+import { proFixturePrice } from "../../../../scripts/subscription-pro-fixture";
 import { paidTeam, testQuote } from "../../../../scripts/team-checkout-fixture";
 import { subscriptionWriterOptions } from "../../src/subscriptions/production";
 
@@ -274,35 +285,54 @@ describe("Production membership activation", () => {
     expect(() => assertTeamWritesAllowed()).not.toThrow();
   });
 
-  it("expands customer, subscription, and line_items on MembershipStripePaymentAdapter.getCheckoutSession while staying read-only", async () => {
+  it("keeps MembershipStripePaymentAdapter.getCheckoutSession on customer and subscription while retrieveTeamCheckoutSession expands line_items", async () => {
     configure();
     const provider = getMembershipStripeProvider();
     expect(provider?.options.paymentsAdapter).toBeInstanceOf(MembershipStripePaymentAdapter);
     const adapter = provider?.options.paymentsAdapter;
-    if (!(adapter instanceof MembershipStripePaymentAdapter)) {
+    if (!provider || !(adapter instanceof MembershipStripePaymentAdapter)) {
       throw new Error("Expected MembershipStripePaymentAdapter");
     }
 
+    const seen: Array<{ method: string; path: string; expands: string[] }> = [];
     const http = Stripe.createFetchHttpClient(
       async (input: RequestInfo | URL, init?: RequestInit) => {
         const request = new Request(input, init);
-        expect(request.method).toBe("GET");
         const url = new URL(request.url);
-        expect(url.pathname).toBe("/v1/checkout/sessions/cs_live_synthetic");
+        expect(url.pathname).not.toContain("/line_items");
         const expands = [...url.searchParams.entries()]
           .filter(([name]) => name === "expand[]" || /^expand\[\d+\]$/.test(name))
           .map(([, value]) => value);
-        expect(expands).toEqual(["customer", "subscription", "line_items"]);
-        return Response.json({ id: "cs_live_synthetic" });
+        seen.push({ method: request.method, path: url.pathname, expands });
+        const id = url.pathname.split("/").at(-1) ?? "";
+        return Response.json({ id });
       },
     );
     adapter.stripe = new Stripe("rk_live_synthetic", { httpClient: http, maxNetworkRetries: 0 });
     const retrieve = vi.spyOn(adapter.stripe.checkout.sessions, "retrieve");
 
-    const session = await adapter.getCheckoutSession("cs_live_synthetic");
-    expect(session.id).toBe("cs_live_synthetic");
-    expect(retrieve).toHaveBeenCalledTimes(1);
-    expect(retrieve).toHaveBeenCalledWith("cs_live_synthetic", {
+    const individual = await adapter.getCheckoutSession("cs_live_individual");
+    expect(individual.id).toBe("cs_live_individual");
+    const team = await retrieveTeamCheckoutSession(provider, "cs_live_team");
+    expect(team.id).toBe("cs_live_team");
+
+    expect(seen).toEqual([
+      {
+        method: "GET",
+        path: "/v1/checkout/sessions/cs_live_individual",
+        expands: ["customer", "subscription"],
+      },
+      {
+        method: "GET",
+        path: "/v1/checkout/sessions/cs_live_team",
+        expands: ["customer", "subscription", "line_items"],
+      },
+    ]);
+    expect(retrieve).toHaveBeenCalledTimes(2);
+    expect(retrieve).toHaveBeenNthCalledWith(1, "cs_live_individual", {
+      expand: ["customer", "subscription"],
+    });
+    expect(retrieve).toHaveBeenNthCalledWith(2, "cs_live_team", {
       expand: ["customer", "subscription", "line_items"],
     });
 
@@ -316,17 +346,108 @@ describe("Production membership activation", () => {
     ).rejects.toThrow("Start a membership on /pricing");
   });
 
-  it("passes verifyTeamPurchase with MembershipStripePaymentAdapter.getCheckoutSession and fails without line_items expansion", async () => {
+  it("verifies individual Pro and guest checkouts without line_items while requiring line_items only for team verification", async () => {
+    configure();
+    const provider = getMembershipStripeProvider();
+    const adapter = provider?.options.paymentsAdapter;
+    if (!provider || !(adapter instanceof MembershipStripePaymentAdapter)) {
+      throw new Error("Expected MembershipStripePaymentAdapter");
+    }
+
     const order = paidTeam(testQuote("annual", 2));
-    const observedExpands: string[][] = [];
+    const price = proFixturePrice("annual");
+    const unitCents = proSeatCents("annual", 1);
+    const individualCheckoutId = "11111111-2222-4333-8444-555555555555";
+    const individualCustomer = {
+      id: "cus_individual_synthetic",
+      livemode: false,
+      email: "individual@example.invalid",
+      metadata: membershipCustomerMetadata("user_individual"),
+    };
+    const individualMeta = {
+      egghead_checkout: "membership-v1",
+      egghead_checkout_id: individualCheckoutId,
+      egghead_owner: "cb",
+      site: "egghead.io",
+      productId: PRO_PRODUCT,
+      priceId: `${PRO_PRODUCT}-annual`,
+      userId: "user_individual",
+      organizationId: "org_individual",
+      bulk: "false",
+    };
+    const individualSubscription = {
+      id: "sub_individual_synthetic",
+      customer: individualCustomer.id,
+      livemode: false,
+      metadata: individualMeta,
+      items: { has_more: false, data: [{ quantity: 1, price }] },
+    };
+    const individualSession = {
+      id: "cs_individual_synthetic",
+      status: "complete",
+      mode: "subscription",
+      payment_status: "paid",
+      livemode: false,
+      currency: "usd",
+      amount_subtotal: unitCents,
+      amount_total: unitCents,
+      metadata: individualMeta,
+      client_reference_id: "user_individual",
+      customer: individualCustomer.id,
+      subscription: individualSubscription.id,
+      total_details: { amount_discount: 0 },
+    };
+
+    const guestIntentId = "66666666-7777-4888-9999-aaaaaaaaaaaa";
+    const guestBody = hostedSignupCheckout({
+      signupIntentId: guestIntentId,
+      productId: PRO_PRODUCT,
+      priceId: `${PRO_PRODUCT}-annual`,
+      country: "US",
+      stripePriceId: price.id,
+      customerId: "cus_guest_synthetic",
+      origin: "https://egghead.io",
+    });
+    const guestCustomer = {
+      id: "cus_guest_synthetic",
+      livemode: false,
+      email: "guest@example.invalid",
+      metadata: signupGuestCustomerMetadata(guestIntentId),
+    };
+    const guestSubscription = {
+      id: "sub_guest_synthetic",
+      customer: guestCustomer.id,
+      livemode: false,
+      metadata: guestBody.metadata,
+      items: { has_more: false, data: [{ quantity: 1, price }] },
+    };
+    const guestSession = {
+      id: "cs_guest_synthetic",
+      status: "complete",
+      mode: "subscription",
+      payment_status: "paid",
+      livemode: false,
+      currency: "usd",
+      amount_subtotal: unitCents,
+      amount_total: unitCents,
+      payment_method_types: ["card"],
+      client_reference_id: guestIntentId,
+      metadata: guestBody.metadata,
+      customer: guestCustomer.id,
+      subscription: guestSubscription.id,
+      total_details: { amount_discount: 0 },
+    };
+
+    const observed: Array<{ path: string; expands: string[] }> = [];
     const http = Stripe.createFetchHttpClient(
       async (input: RequestInfo | URL, init?: RequestInit) => {
         const request = new Request(input, init);
         const url = new URL(request.url);
+        expect(url.pathname).not.toContain("/line_items");
         const expands = [...url.searchParams.entries()]
           .filter(([name]) => name === "expand[]" || /^expand\[\d+\]$/.test(name))
           .map(([, value]) => value);
-        observedExpands.push(expands);
+        observed.push({ path: url.pathname, expands });
         const wants = (field: string) =>
           expands.some((value) => value === field || value.startsWith(`${field}.`));
         if (url.pathname === `/v1/checkout/sessions/${order.session.id}`) {
@@ -338,33 +459,70 @@ describe("Production membership activation", () => {
             ...(wants("line_items") ? { line_items: order.expanded.line_items } : {}),
           });
         }
+        if (url.pathname === `/v1/checkout/sessions/${individualSession.id}`) {
+          return Response.json({
+            ...individualSession,
+            customer: wants("customer") ? individualCustomer : individualCustomer.id,
+            subscription: wants("subscription")
+              ? individualSubscription
+              : individualSubscription.id,
+          });
+        }
+        if (url.pathname === `/v1/checkout/sessions/${guestSession.id}`) {
+          return Response.json({
+            ...guestSession,
+            customer: wants("customer") ? guestCustomer : guestCustomer.id,
+            subscription: wants("subscription") ? guestSubscription : guestSubscription.id,
+          });
+        }
         throw new Error(`Unexpected Stripe path: ${url.pathname}`);
       },
     );
-    const stripe = new Stripe("sk_test_synthetic", { httpClient: http, maxNetworkRetries: 0 });
-    const adapter = new MembershipStripePaymentAdapter({
-      stripeToken: "sk_test_synthetic",
-      stripeWebhookSecret: "whsec_synthetic",
-    });
-    adapter.stripe = stripe;
+    adapter.stripe = new Stripe("sk_test_synthetic", { httpClient: http, maxNetworkRetries: 0 });
 
-    const expanded = await adapter.getCheckoutSession(order.session.id);
-    expect(observedExpands).toEqual([["customer", "subscription", "line_items"]]);
-    expect(expanded.invoice).toBe(order.invoice.id);
+    const individualExpanded = await adapter.getCheckoutSession(individualSession.id);
+    expect("line_items" in individualExpanded).toBe(false);
+    expect(matchesProPurchase(individualExpanded, false, 1)).toBe(true);
+
+    const guestExpanded = await adapter.getCheckoutSession(guestSession.id);
+    expect("line_items" in guestExpanded).toBe(false);
     expect(
-      verifyTeamPurchase(order.signed, order.snapshot, { ...expanded, invoice: order.invoice }),
+      verifyNativeSignupPurchase(
+        {
+          id: guestSession.id,
+          customer: guestCustomer.id,
+          subscription: guestSubscription.id,
+          livemode: false,
+        },
+        {
+          stripeSubscriptionId: guestSubscription.id,
+          stripeCustomerId: guestCustomer.id,
+          status: "active",
+          initialKind: "individual",
+          seats: 1,
+          seatsReported: true,
+          currentPeriodEnd: Math.floor(Date.now() / 1000) + 86400,
+          event: { id: "evt_guest", kind: "checkout", createdAt: 1, observedAt: 1 },
+        },
+        guestExpanded,
+        false,
+      ),
+    ).toMatchObject({ intentId: guestIntentId, email: guestCustomer.email });
+
+    const teamExpanded = await retrieveTeamCheckoutSession(provider, order.session.id);
+    expect(teamExpanded.invoice).toBe(order.invoice.id);
+    expect(
+      verifyTeamPurchase(order.signed, order.snapshot, { ...teamExpanded, invoice: order.invoice }),
     ).toMatchObject({
       email: order.customer.email,
       currentQuantity: 2,
     });
 
-    const withoutLineItems = await stripe.checkout.sessions.retrieve(order.session.id, {
-      expand: ["customer", "subscription"],
-    });
-    expect("line_items" in withoutLineItems).toBe(false);
+    const teamWithoutLineItems = await adapter.getCheckoutSession(order.session.id);
+    expect("line_items" in teamWithoutLineItems).toBe(false);
     try {
       verifyTeamPurchase(order.signed, order.snapshot, {
-        ...withoutLineItems,
+        ...teamWithoutLineItems,
         invoice: order.invoice,
       });
       throw new Error("Expected verifyTeamPurchase to reject missing line_items");
@@ -374,6 +532,25 @@ describe("Production membership activation", () => {
         "checkout-buyer-unverified",
       );
     }
+
+    expect(observed).toEqual([
+      {
+        path: `/v1/checkout/sessions/${individualSession.id}`,
+        expands: ["customer", "subscription"],
+      },
+      {
+        path: `/v1/checkout/sessions/${guestSession.id}`,
+        expands: ["customer", "subscription"],
+      },
+      {
+        path: `/v1/checkout/sessions/${order.session.id}`,
+        expands: ["customer", "subscription", "line_items"],
+      },
+      {
+        path: `/v1/checkout/sessions/${order.session.id}`,
+        expands: ["customer", "subscription"],
+      },
+    ]);
   });
 });
 
