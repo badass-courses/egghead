@@ -35,12 +35,30 @@ export function membershipDeliveryAllowed() {
   return true;
 }
 
-/** The individual rollout never authorizes team mutations or invitations. */
+/** Explicit default-off production opt-in for team roster mutations,
+ * invitations, team fulfillment, and payment recovery. Separate from new team
+ * sales (`EGGHEAD_TEAM_CHECKOUT_ENABLED=1`) so pausing sales keeps active
+ * teams and in-flight fulfillment operational.
+ */
+export function productionTeamWritesEnabled(env: Record<string, string | undefined> = process.env) {
+  return env["EGGHEAD_TEAM_WRITES_ENABLED"] === "1";
+}
+
+/** The individual rollout never authorizes team mutations or invitations.
+ * Production team writes require both `EGGHEAD_TEAM_WRITES_ENABLED=1` and
+ * the constrained production membership writer prerequisites.
+ */
 export function assertTeamWritesAllowed() {
-  if (productionWriterRequested()) throw new FixedMessageError("Team changes are closed");
+  if (productionWriterRequested() && !productionTeamWritesEnabled())
+    throw new FixedMessageError("Team changes are closed");
   assertMembershipWritesAllowed();
 }
 
 export function teamWritesAllowed() {
-  return !productionWriterRequested() && membershipWritesAllowed();
+  try {
+    assertTeamWritesAllowed();
+    return true;
+  } catch {
+    return false;
+  }
 }

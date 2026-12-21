@@ -2,7 +2,7 @@
 
 The production pilot offers one Pro seat to an existing, verified, signed-in free member at `/pricing?checkout=individual`. Prices match the main site at $25 monthly, $70 every three months and $150 yearly. An existing or canceled Egghead subscription, current imported grant, ambiguous billing history or suppressed identity stops checkout. An expired incomplete attempt never became a plan. The return page waits for a verified seat. Returning from Stripe cannot grant a lesson.
 
-The default is closed. Local Docker can rehearse teams and seat assignment. Production and beta keep team changes closed.
+The default is closed. Local Docker can rehearse teams and seat assignment. Beta keeps team changes closed; production keeps team changes closed unless `EGGHEAD_TEAM_WRITES_ENABLED=1` is explicitly set alongside the constrained membership writer.
 
 ## What changed
 
@@ -499,16 +499,37 @@ Opening, open, paid-pending and parked attempts keep their lock. Erasure
 still removes identity rows and clears personal organization fields.
 The retention schedule below describes legacy guest intents.
 
-### Paid team delivery (local rehearsal only)
+### Paid team delivery and production team writes
+
+Production team mutations, seat assignments/removals, seat-reduction prep,
+team fulfillment, and payment recovery are gated behind an explicit,
+default-off opt-in: `EGGHEAD_TEAM_WRITES_ENABLED=1` on `egghead-web`
+production. It requires `EGGHEAD_SUBSCRIPTION_WRITER_ENABLED=1` and the full
+constrained membership writer prerequisites (`subscriptionWriterOptions()`). Beta
+and preview environments remain blocked even when `EGGHEAD_TEAM_WRITES_ENABLED=1`
+is set.
+
+`EGGHEAD_TEAM_WRITES_ENABLED` is intentionally separate from the new-sales
+switch (`EGGHEAD_TEAM_CHECKOUT_ENABLED=1`):
+
+- **Default off:** with `EGGHEAD_TEAM_WRITES_ENABLED` unset (or any value other
+  than `"1"`), production team writes throw `"Team changes are closed"` and
+  `teamWritesAllowed()` returns `false`.
+- **Sales pause and rollback order:** to pause new team sales, unset or set
+  `EGGHEAD_TEAM_CHECKOUT_ENABLED=0` first (on web, then builder), and **keep
+  `EGGHEAD_TEAM_WRITES_ENABLED=1` enabled** so active teams can still manage
+  seats/reductions and in-flight team checkouts and manual recoveries can
+  finish. Only unset `EGGHEAD_TEAM_WRITES_ENABLED` if an incident requires
+  closing all production team mutations.
 
 Run `pnpm subscription:team-proof:mysql-test` with `TZ=UTC` and
 `SUBSCRIPTION_MYSQL_URL` set to an empty loopback MySQL 8.0.37 database
 ending in `_test`. This runs the signup fulfillment suite to prepare the
 schema and catalog, then exercises signed Builder requests, Stripe SDK
 calls over a fake HTTP transport, signed webhook delivery, the checkout
-worker and roster readback. The test substitutes a local writer for the
-closed production team writer and captures mail in memory. Passing it
-does not authorize production sales.
+worker, roster readback, and the constrained-writer allowlist proof across
+team roster mutations and payment recovery. Passing it does not authorize
+enabling production flags.
 
 Team creation stays off. The signed delivery consumer expects both session
 and subscription metadata to carry `egghead_team=team-volume-v1`,

@@ -682,6 +682,7 @@ function sales() {
     EGGHEAD_SUBSCRIPTION_WRITER_ENABLED: "1",
     EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED: "1",
     EGGHEAD_TEAM_CHECKOUT_ENABLED: "1",
+    EGGHEAD_TEAM_WRITES_ENABLED: undefined,
     EGGHEAD_SUBSCRIPTION_PRODUCT_ID: product.id,
     EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: "1",
     EGGHEAD_PRO_DISCOUNTS: JSON.stringify([offer]),
@@ -1185,4 +1186,21 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
       expect(assertAllowed).toHaveBeenCalled();
     },
   );
+  it("Team Pro · explicit EGGHEAD_TEAM_WRITES_ENABLED=1 runs real write-policy without mocking", async () => {
+    vi.stubEnv("EGGHEAD_TEAM_WRITES_ENABLED", "1");
+    expect(policy.teamWritesAllowed()).toBe(true);
+    const seats = 5;
+    const tier = price.tiers.find(
+      (t) => t.up_to === null || (t.up_to !== undefined && seats <= t.up_to),
+    );
+    if (!tier) throw new Error("Missing tier");
+    const total = tier.unit_amount * seats;
+    const grants = await purchase(seats, total, total);
+    viewer(buyer.id, grants);
+    await checkPlayback("pro-lesson", true);
+    // Pausing team sales closes pricing while keeping production team writes alive.
+    vi.stubEnv("EGGHEAD_TEAM_CHECKOUT_ENABLED", "0");
+    expect(policy.teamWritesAllowed()).toBe(true);
+    expect(await pricing({ checkout: "team" })).toContain("Team checkout is paused");
+  });
 });
