@@ -26,7 +26,10 @@ import {
 import { getMembershipDatabase, getMembershipSqlClient } from "../subscriptions/database";
 import type { SubscriptionSnapshot } from "../subscriptions/lifecycle";
 import { ensurePersonalOrganizationIn } from "../subscriptions/personal-organization";
-import { hasOverlappingBilling } from "../subscriptions/pilot";
+import {
+  checkoutBillingRefused,
+  runtimeLapsedReturnerReaders,
+} from "../subscriptions/lapsed-returner";
 import { productionWriterRequested } from "../subscriptions/production";
 import { PRO_PRODUCT, proInterval, proSeatCents } from "../subscriptions/public-offer";
 import {
@@ -269,7 +272,17 @@ export function runtimeNativeFulfillmentDeps(): NativeFulfillmentDeps {
     billingOverlap: async (email, customer, subscription) => {
       const services = getMembershipServices();
       if (!services || services.configuration.live !== productionWriterRequested()) holdBuyer();
-      return hasOverlappingBilling(services.payments.stripe, email, customer, subscription);
+      // The guest start's check again, routing included (see checkoutBillingRefused).
+      return checkoutBillingRefused(
+        services.payments.stripe,
+        email,
+        { kind: "guest" },
+        {
+          customerId: customer,
+          paidSubscriptionId: subscription,
+          readers: runtimeLapsedReturnerReaders,
+        },
+      );
     },
     existingUserHasMembership: async (userId) =>
       Boolean(await getCurrentSubscriptionForUser(userId)) ||

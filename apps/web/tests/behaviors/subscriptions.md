@@ -191,17 +191,25 @@ carry `cbPaymentIntentFlag()`. ADR §11.2 says `payment_intent_data.metadata`, b
 subscription-mode Checkout does not accept `payment_intent_data`; subscription charges carry the
 customer, so they route by the customer marker anyway.
 
-Lapsed Rails payers (`billingOverlap`, `lapsedReturnerCleared`). Before either fresh-customer
-start (signed-in or guest) opens a session, the email's Stripe history must hold no egghead
-subscription except `incomplete_expired` and ended ones: `canceled` with `ended_at` set, on a
-customer other than the buyer's CB customer, with no `open` or `uncollectible` invoice and a
-balance of zero or less. Active (including `cancel_at_period_end`), trialing, past_due, unpaid,
-paused and incomplete plans, owed money, unreadable balances and incomplete reads all refuse
-`billing-elsewhere`, as before. An ended-only history also runs routing's identity check at the
-start: any suppression row, lifted or not, a live Rails subscription in the legacy index, or a
-stale or ambiguous index refuses; a signed-in buyer must resolve to their own CB account. The
-purchase lands on a fresh CB customer, and nothing writes to the old Rails customer. Fulfilment
-re-reads the same history and accepts the ended plans alongside the new purchase.
+Lapsed Rails payers (`checkoutBillingRefused`, `billingOverlap`, `lapsedReturnerCleared`). Only
+an individual fresh-customer checkout, signed-in or guest, can take an ended Rails history, at
+its start and again at fulfilment. Its Stripe history must hold no egghead subscription except
+`incomplete_expired` attempts and ended ones: `canceled` with `ended_at` set, on a customer other
+than the buyer's CB customer, with no `open`, `uncollectible` or `draft` invoice and a balance of
+zero or less. A subscription whose items are cut short or empty refuses whatever its status. Active
+(including `cancel_at_period_end`), trialing, past_due, unpaid, paused and incomplete plans, owed
+money, unreadable balances and incomplete reads all refuse `billing-elsewhere`, as before.
+
+An ended-only history then runs routing's identity check, at the start and again at fulfilment,
+since Rails can come back alive in between. Any suppression row (lifted or not), a live Rails
+subscription in the legacy index, or a stale or ambiguous index refuses. Routing's answer clears
+only by an explicit list: a guest when the address routes to CB as new or linked (an existing CB
+account signs in instead), and a signed-in buyer only when the exact stored address is their own
+account. The purchase lands on a fresh CB customer, and nothing writes to the old Rails customer.
+A fulfilment that no longer clears refuses (signed in) or parks (guest), with no grant.
+
+Team checkout, team fulfilment and every other caller keep `hasOverlappingBilling` strict: any
+egghead subscription but an expired attempt, ended or not, conflicts, and no invoice is read.
 
 Deleted customers (ADR §14 L2). Deleting a Stripe customer cancels its subscriptions, so their
 `customer.subscription.deleted` events arrive for a customer Stripe reports as deleted. The

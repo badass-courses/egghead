@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { hasTeamMark, type VerifiedTeam } from "./team-fulfillment";
-import { hasOverlappingBilling } from "./pilot";
+import { checkoutBillingRefused, runtimeLapsedReturnerReaders } from "./lapsed-returner";
 import { hasImportedSubscriptionAccess } from "./status";
 import { getMembershipServices } from "./catalog";
 import { hasCheckoutReceipt } from "./checkout-receipts";
@@ -157,12 +157,18 @@ export async function fulfillMembershipCheckout(
     const services = getMembershipServices();
     const payer = z.object({ customer: z.object({ email: z.email() }) }).safeParse(expanded);
     if (!services?.configuration.live || !payer.success) holdBuyer();
+    // The start's check again, routing included: Rails can come back alive,
+    // or a suppression row appear, between opening Stripe and payment.
     if (
-      (await hasOverlappingBilling(
+      (await checkoutBillingRefused(
         services.payments.stripe,
         payer.data.customer.email,
-        signed.customer,
-        signed.subscription,
+        { kind: "signed-in", userId },
+        {
+          customerId: signed.customer,
+          paidSubscriptionId: signed.subscription,
+          readers: runtimeLapsedReturnerReaders,
+        },
       )) ||
       (await hasImportedSubscriptionAccess(userId))
     ) {

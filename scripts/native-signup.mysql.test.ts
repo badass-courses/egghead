@@ -1640,3 +1640,192 @@ void test("slow preflight cannot consume Stripe's minimum lifetime and retries k
   assert.deepEqual(paymentKeys(retry.attempt), paymentKeys(start.attempt));
   assert.equal(await pinTeamExpiry(writer, start.attempt, undefined, () => late), null);
 });
+
+// PR 230 r2 (Astra B4, Opus B3): the real guest port. signupSessionPorts'
+// billingElsewhere runs the real checkoutBillingRefused, on real routing
+// readers over this schema, with only Stripe stubbed. A lapsed Rails payer's
+// ended-only history opens a session only when routing clears the address.
+// Every refusal creates neither a guest customer nor a session.
+const { signupSessionPorts, runtimeSignupAttemptStore } =
+  await import("../apps/web/src/signup/native-signup-checkout-runtime");
+const { getMembershipServices } = await import("../apps/web/src/subscriptions/catalog");
+const { EGGHEAD_STRIPE_CATALOGUE } = await import("../packages/core/src/egghead-catalogue");
+const { signupGuestCustomerMetadata } = await import("../packages/core/src/membership-offer");
+
+void test("guest port: a lapsed Rails payer's ended history opens a session only when routing clears it", async () => {
+  const env = {
+    EGGHEAD_LOCAL_MEMBERSHIP: "true",
+    EGGHEAD_SUBSCRIPTION_PRODUCT_ID: "egghead-pro",
+    EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "synthetic-suppression-key-not-a-real-secret",
+    EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: "a1".repeat(32),
+  };
+  const previous = new Map(Object.keys(env).map((name) => [name, process.env[name]]));
+  Object.assign(process.env, env);
+  try {
+    const { legacyIdentityKey, legacyIdentityKeyFingerprint, legacyIdentityHmac } =
+      await import("../apps/web/src/signup/legacy-identity-hmac");
+    const key = await legacyIdentityKey(process.env);
+    await db.query(
+      "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, completedAt, keyFingerprint) VALUES ('lii-20261221T120000Z-returner', ?, 4, ?, UTC_TIMESTAMP(3), ?, ?)",
+      [
+        "0".repeat(64),
+        Date.now() - 1000,
+        Date.now() - 500,
+        await legacyIdentityKeyFingerprint(key),
+      ],
+    );
+    const indexed = async (email: string, live: boolean) =>
+      db.query(
+        "INSERT INTO egghead_LegacyIdentityIndex (emailHmac, railsUserId, hasLiveRailsSubscription, refreshedAt, sourceRunId, sourceRunSeq) SELECT ?, ?, ?, 1, runId, seq FROM egghead_LegacyIdentityIndexRun WHERE runId = 'lii-20261221T120000Z-returner'",
+        [await legacyIdentityHmac(email, key), 5000 + email.length, live ? 1 : 0],
+      );
+    const suppressed = async (email: string, lifted: boolean) =>
+      db.query(
+        "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt) VALUES (?, 'fixture', ?)",
+        [await signupIdentityHmac(email), lifted ? new Date() : null],
+      );
+    const services = getMembershipServices();
+    assert.ok(services && !services.configuration.live);
+    const stripe = services.payments.stripe;
+    const railsCustomer = "cus_rails_returner";
+    const endedPlan = {
+      id: "sub_rails_ended",
+      customer: railsCustomer,
+      status: "canceled",
+      ended_at: Math.floor(Date.now() / 1000) - 86_400,
+      metadata: {},
+      items: {
+        data: [{ price: { product: EGGHEAD_STRIPE_CATALOGUE.products[0], id: "price_rails" } }],
+        has_more: false,
+      },
+    };
+    const calls = { guests: 0, sessions: 0, railsWrites: 0, intent: "", email: "" };
+    const refuseWrite = async () => {
+      calls.railsWrites += 1;
+      throw new Error("no Stripe customer write expected");
+    };
+    Object.assign(stripe.customers, {
+      list: async () => ({ data: [{ id: railsCustomer }], has_more: false }),
+      search: async () => ({ data: [], has_more: false }),
+      create: async (body: { email: string; metadata: Record<string, string> }) => {
+        calls.guests += 1;
+        assert.deepEqual(body.metadata, signupGuestCustomerMetadata(calls.intent));
+        return { id: "cus_guest_new", email: body.email, metadata: body.metadata };
+      },
+      retrieve: async (id: string) =>
+        id === railsCustomer
+          ? { id, balance: 0 }
+          : {
+              id,
+              email: calls.email,
+              balance: 0,
+              livemode: false,
+              metadata: signupGuestCustomerMetadata(calls.intent),
+            },
+      update: refuseWrite,
+      del: refuseWrite,
+    });
+    Object.assign(stripe.subscriptions, {
+      list: async (query: { customer: string; status: string }) => {
+        assert.equal(query.status, "all");
+        return { data: query.customer === railsCustomer ? [endedPlan] : [], has_more: false };
+      },
+    });
+    Object.assign(stripe.invoices, { list: async () => ({ data: [], has_more: false }) });
+    const created = new Map<string, object>();
+    Object.assign(stripe.checkout.sessions, {
+      create: async () => {
+        calls.sessions += 1;
+        const session = {
+          id: `cs_test_returner_${calls.sessions}`,
+          url: "https://checkout.stripe.com/synthetic",
+          status: "open",
+          livemode: false,
+          expires_at: Math.floor(Date.now() / 1000) + 3600,
+          client_reference_id: calls.intent,
+          metadata: {
+            signup_intent_id: calls.intent,
+            priceId: "egghead-pro-monthly",
+            stripePriceId: "price_pro_monthly",
+          },
+        };
+        created.set(session.id, session);
+        return session;
+      },
+      retrieve: async (id: string) => {
+        const session = created.get(id);
+        if (!session) throw new Error("unknown synthetic session");
+        return session;
+      },
+    });
+    let n = 9000;
+    const start = async (email: string) => {
+      n += 1;
+      const claimed = await store.claimSignupCheckoutLink(writer, {
+        linkToken: issued(await issue(hmac(n), NOW, email)),
+        now: NOW,
+      });
+      assert.ok(claimed);
+      calls.intent = claimed.intentId;
+      calls.email = email;
+      const before = { ...calls };
+      const result = await openSignupSession(
+        claimed,
+        { priceId: "egghead-pro-monthly", stripePriceId: "price_pro_monthly", country: "US" },
+        signupSessionPorts(
+          services,
+          claimed.intentId,
+          "http://localhost:3008",
+          runtimeSignupAttemptStore(),
+        ),
+      );
+      return {
+        result,
+        guests: calls.guests - before.guests,
+        sessions: calls.sessions - before.sessions,
+      };
+    };
+
+    // Cleared: an index row with no live Rails subscription, no account, no
+    // suppression. A new guest customer, then a session.
+    await indexed("returner-clear@example.invalid", false);
+    const clear = await start("returner-clear@example.invalid");
+    assert.equal(clear.result.kind, "opened");
+    assert.deepEqual([clear.guests, clear.sessions], [1, 1]);
+
+    const refusals: [string, () => Promise<unknown>][] = [
+      ["returner-live@example.invalid", () => indexed("returner-live@example.invalid", true)],
+      [
+        "returner-suppressed@example.invalid",
+        () => suppressed("returner-suppressed@example.invalid", false),
+      ],
+      // A lifted row still refuses: the real reader ignores liftedAt.
+      [
+        "returner-lifted@example.invalid",
+        () => suppressed("returner-lifted@example.invalid", true),
+      ],
+      [
+        "returner-member@example.invalid",
+        () =>
+          db.query(
+            "INSERT INTO egghead_User (id, email, name) VALUES ('cb-returner-member', ?, 'Synthetic')",
+            ["returner-member@example.invalid"],
+          ),
+      ],
+    ];
+    // In order: each start reads the shared call counts.
+    const refused = await mapInOrder(refusals, async ([email, arrange]) => {
+      await arrange();
+      return { email, ...(await start(email)) };
+    });
+    for (const { email, result, guests, sessions } of refused) {
+      assert.deepEqual(result, { kind: "refused", reason: "billing-elsewhere" }, email);
+      assert.deepEqual([guests, sessions], [0, 0], email);
+    }
+    assert.equal(calls.railsWrites, 0);
+  } finally {
+    for (const [name, value] of previous)
+      if (value === undefined) Reflect.deleteProperty(process.env, name);
+      else process.env[name] = value;
+  }
+});

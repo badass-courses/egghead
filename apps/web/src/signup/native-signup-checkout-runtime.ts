@@ -20,7 +20,11 @@ import {
 import { getActiveMembershipProduct, getMembershipServices } from "../subscriptions/catalog";
 import { verifyHostedMembershipPrice } from "../subscriptions/checkout";
 import { getMembershipDatabase, getMembershipSqlClient } from "../subscriptions/database";
-import { checkoutBillingRefused } from "../subscriptions/lapsed-returner";
+import {
+  checkoutBillingRefused,
+  runtimeLapsedReturnerReaders,
+  type LapsedReturnerReaders,
+} from "../subscriptions/lapsed-returner";
 import { productionWriterRequested } from "../subscriptions/production";
 import { PRO_PRODUCT } from "../subscriptions/public-offer";
 import { resolveProPrice } from "../subscriptions/volume-price";
@@ -211,6 +215,7 @@ export function signupSessionPorts(
   origin: string,
   store: SignupAttemptStore,
   terms?: DiscountTerms,
+  readers: () => LapsedReturnerReaders = runtimeLapsedReturnerReaders,
 ): SignupSessionPorts {
   const stripe = services.payments.stripe;
   const live = services.configuration.live;
@@ -300,7 +305,8 @@ export function signupSessionPorts(
       return expireLocalSignupSession(stripe, sessionId);
     },
     // Ended-only history clears only when routing's checks clear it again here.
-    billingElsewhere: (emailNormalized) => checkoutBillingRefused(stripe, emailNormalized, "guest"),
+    billingElsewhere: (emailNormalized) =>
+      checkoutBillingRefused(stripe, emailNormalized, { kind: "guest" }, { readers }),
     ...store,
     alert: (code, sessionId) =>
       reportSubscriptionAlert(code, { reference: checkoutSupportReference(sessionId) }),

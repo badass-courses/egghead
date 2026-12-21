@@ -528,12 +528,12 @@ function lapsed() {
   api.read.mockResolvedValue({ id: "old", balance: 0 });
   return api;
 }
-it("reads only an ended, settled Egghead plan as ended, and that alone is no overlap", async () => {
+it("reads only an ended, settled Egghead plan as ended", async () => {
   const api = lapsed();
   expect(await billingOverlap(api.stripe, "buyer@example.test")).toBe("ended");
-  expect(await hasOverlappingBilling(api.stripe, "buyer@example.test")).toBe(false);
-  expect(api.invoices).toHaveBeenCalledWith({ customer: "old", status: "open", limit: 1 });
-  expect(api.invoices).toHaveBeenCalledWith({ customer: "old", status: "uncollectible", limit: 1 });
+  for (const status of ["open", "uncollectible", "draft"])
+    expect(api.invoices).toHaveBeenCalledWith({ customer: "old", status, limit: 1 });
+  expect(api.subscriptions).toHaveBeenCalledWith({ customer: "old", status: "all", limit: 100 });
   expect(api.read).toHaveBeenCalledWith("old");
   // A credit balance is the customer's money, not a debt.
   api.read.mockResolvedValue({ id: "old", balance: -500 });
@@ -542,6 +542,28 @@ it("reads only an ended, settled Egghead plan as ended, and that alone is no ove
   api.list.mockResolvedValue({ data: [{ id: "old" }], has_more: false });
   api.subscriptions.mockImplementation(async ({ customer: id }: { customer: string }) => ({
     data: id === customer.id ? [plan] : [endedPlan],
+    has_more: false,
+  }));
+  expect(await billingOverlap(api.stripe, "buyer@example.test", customer.id, plan.id)).toBe(
+    "ended",
+  );
+});
+it("hasOverlappingBilling stays strict: an ended plan conflicts, with no invoice read", async () => {
+  const api = lapsed();
+  expect(await hasOverlappingBilling(api.stripe, "buyer@example.test")).toBe(true);
+  api.list.mockResolvedValue({ data: [{ id: "old" }], has_more: false });
+  api.subscriptions.mockImplementation(async ({ customer: id }: { customer: string }) => ({
+    data: id === customer.id ? [plan] : [endedPlan],
+    has_more: false,
+  }));
+  expect(await hasOverlappingBilling(api.stripe, "buyer@example.test", customer.id, plan.id)).toBe(
+    true,
+  );
+  expect(api.invoices).not.toHaveBeenCalled();
+  expect(api.read).not.toHaveBeenCalled();
+  // Only no egghead history at all clears it.
+  api.subscriptions.mockImplementation(async ({ customer: id }: { customer: string }) => ({
+    data: id === customer.id ? [plan] : [],
     has_more: false,
   }));
   expect(await hasOverlappingBilling(api.stripe, "buyer@example.test", customer.id, plan.id)).toBe(
@@ -589,6 +611,38 @@ it.each([
     [{ ...endedPlan, items: { ...endedPlan.items, has_more: true } }],
     "overlap",
   ],
+  // Mixed histories: an expired attempt is skipped only when it can be read.
+  [
+    "ended plus an expired attempt",
+    [endedPlan, { ...endedPlan, id: "sub_try", status: "incomplete_expired", ended_at: null }],
+    "ended",
+  ],
+  [
+    "ended plus an expired attempt with more items",
+    [
+      endedPlan,
+      {
+        ...endedPlan,
+        id: "sub_try",
+        status: "incomplete_expired",
+        ended_at: null,
+        items: { ...endedPlan.items, has_more: true },
+      },
+    ],
+    "overlap",
+  ],
+  [
+    "an expired attempt with no items",
+    [
+      {
+        ...endedPlan,
+        status: "incomplete_expired",
+        ended_at: null,
+        items: { data: [], has_more: false },
+      },
+    ],
+    "overlap",
+  ],
 ] as const)("%s reads as %s", async (_name, data, expected) => {
   const api = lapsed();
   api.subscriptions.mockResolvedValue({ data, has_more: false });
@@ -609,6 +663,9 @@ it.each([
   ["an uncollectible invoice", "uncollectible", { data: [{ id: "in_bad" }], has_more: false }],
   ["an open invoice page cut short", "open", { data: [], has_more: true }],
   ["an uncollectible page cut short", "uncollectible", { data: [], has_more: true }],
+  // A draft finalises on its own and can still charge after the cancel.
+  ["a draft invoice", "draft", { data: [{ id: "in_draft" }], has_more: false }],
+  ["a draft page cut short", "draft", { data: [], has_more: true }],
 ] as const)("%s on the old customer refuses", async (_name, status, page) => {
   const api = lapsed();
   api.invoices.mockImplementation(async (query: { status: string }) =>

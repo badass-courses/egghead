@@ -1107,7 +1107,17 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
   it("refuses a former payer with unresolved billing history", async () => {
     const store = commerceStore();
     store.history.mockResolvedValue({
-      data: [{ id: "previous", status: "canceled" }],
+      data: [
+        {
+          id: "previous",
+          status: "canceled",
+          metadata: {},
+          items: {
+            data: [{ price: { product: price.product, id: "price_old" } }],
+            has_more: false,
+          },
+        },
+      ],
       has_more: false,
     });
     await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
@@ -1134,7 +1144,27 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
       data: query?.customer === railsCustomer ? plans : [],
       has_more: false,
     }));
-    return store;
+    // Every Stripe customer write the returner path could reach: none may run.
+    const writes = { create: vi.fn(), update: vi.fn(), del: vi.fn() };
+    Object.assign(ports.services().payments.stripe.customers, writes);
+    return { ...store, writes };
+  }
+  function railsAliveAgain(reason: "live" | "suppressed") {
+    ports.identity.mockImplementation(() => {
+      const data = readers(Date.now(), true);
+      return {
+        ...data,
+        isSuppressed: async () => reason === "suppressed",
+        legacyIndex: {
+          ...data.legacyIndex,
+          lookup: vi.fn(async () =>
+            reason === "live"
+              ? [{ railsUserId: parseRailsUserId("105"), hasLiveRailsSubscription: true }]
+              : [],
+          ),
+        },
+      };
+    });
   }
   it("a lapsed Rails payer buys on CB and is fulfilled, leaving the Rails customer alone", async () => {
     const store = lapsedReturner();
@@ -1160,6 +1190,45 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
     const done = await fulfillMembershipCheckout(signed, snapshot, expanded);
     expect(done.userId).toBe(buyer.id);
     expect(store.subscriptions).toHaveLength(1);
+    // The purchase is on the buyer's own CB customer, never the Rails one,
+    // and nothing wrote to any Stripe customer.
+    expect(ports.individual.mock.calls.map(([input]) => input.customerId)).toEqual([customer.id]);
+    expect(store.writes.create).not.toHaveBeenCalled();
+    expect(store.writes.update).not.toHaveBeenCalled();
+    expect(store.writes.del).not.toHaveBeenCalled();
+  });
+  it.each(["live", "suppressed"] as const)(
+    "routing turns Rails (%s) between the start and payment: fulfilment refuses with no grant",
+    async (reason) => {
+      const store = lapsedReturner();
+      const orders = simulateBuilder();
+      await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+        "redirect " + session.url,
+      );
+      const [hosted] = orders.values();
+      if (!hosted) throw new Error("Checkout did not reach Builder");
+      const { signed, expanded, snapshot } = paidOrder(hosted, 1, 15000, 15000);
+      store.history.mockImplementation(async (query) => ({
+        data: query?.customer === railsCustomer ? [endedRailsPlan] : [expanded.subscription],
+        has_more: false,
+      }));
+      railsAliveAgain(reason);
+      await expect(fulfillMembershipCheckout(signed, snapshot, expanded)).rejects.toThrow(
+        "Checkout needs billing review",
+      );
+      expect(store.subscriptions).toHaveLength(0);
+    },
+  );
+  it("a signed-in buyer whose address names another CB account is refused", async () => {
+    const store = lapsedReturner();
+    // The exact stored row for this address belongs to someone else.
+    const [row] = store.table(tables.users);
+    if (!row) throw new Error("Missing buyer row");
+    store.table(tables.users).unshift({ ...row, id: "someone-else" });
+    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+      "billing-elsewhere",
+    );
+    expect(ports.individual).not.toHaveBeenCalled();
   });
   it.each([
     [
