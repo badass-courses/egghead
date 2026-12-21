@@ -5,13 +5,23 @@ afterEach(() => {
   vi.resetModules();
 });
 
-const privateAuthHeaders = ["/api/auth/:path*", "/login"].map((source) => ({
-  source,
-  headers: [
-    { key: "Cache-Control", value: "no-store" },
-    { key: "Pragma", value: "no-cache" },
-  ],
-}));
+const privateAuthHeaders = [
+  ...["/api/auth/:path*", "/login"].map((source) => ({
+    source,
+    headers: [
+      { key: "Cache-Control", value: "no-store" },
+      { key: "Pragma", value: "no-cache" },
+    ],
+  })),
+  // The invitee join link carries its single-use secret in ?t=.
+  {
+    source: "/team/invite/:token/join",
+    headers: [
+      { key: "Referrer-Policy", value: "strict-origin" },
+      { key: "Cache-Control", value: "no-store" },
+    ],
+  },
+];
 
 it.each([undefined, ""])(
   "keeps auth/login no-store without noindex when EGGHEAD_NOINDEX is %j",

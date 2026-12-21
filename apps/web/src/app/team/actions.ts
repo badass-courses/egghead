@@ -17,9 +17,19 @@ import {
 } from "../../subscriptions/team";
 import {
   createTeamInviteToken,
+  isRailsTeamInviteToken,
   teamInviteMatchesEmail,
   verifyTeamInviteToken,
 } from "../../subscriptions/team-invite-token";
+import {
+  emailScopedInvite,
+  teamInviteOrigin,
+  teamInviteSignInAvailable,
+} from "../../subscriptions/team-invite-link";
+import {
+  deferTeamInviteSignIn,
+  runtimeTeamInviteSignInDeps,
+} from "../../subscriptions/team-invite-signin";
 import { assertTeamWritesAllowed } from "../../subscriptions/write-policy";
 
 const subscriptionIdSchema = z.string().min(1).max(191);
@@ -86,6 +96,33 @@ export async function acceptTeamInvite(formData: FormData) {
 
   refreshTeamPages();
   redirect("/profile?team=joined");
+}
+
+/**
+ * Invitee sign-in (team seats slice 4): a signed-out visitor on an
+ * email-scoped invite asks for a link to the invited address. Nothing here
+ * depends on who that address belongs to: every accepted request gets the same
+ * "check your email" redirect, and the deferred planner decides whether a
+ * sign-in link, a join link or nothing at all goes out. A copy-link invite
+ * names no address, so it can only be accepted by signing in.
+ */
+export async function requestTeamInviteSignIn(formData: FormData) {
+  assertTeamWritesAllowed();
+  const token = formData.get("token");
+  if (typeof token !== "string" || isRailsTeamInviteToken(token)) redirect("/team");
+  const payload = verifyTeamInviteToken(token);
+  if (!payload) redirect("/team");
+  const invitePath = teamInvitePath(token);
+  if (!teamInviteSignInAvailable()) redirect(invitePath);
+  const invite = emailScopedInvite(payload);
+  if (!invite) redirect(`${invitePath}?error=email-invite-only`);
+  if ((await getCurrentUser())?.id) redirect(invitePath);
+  const accepted = await deferTeamInviteSignIn(
+    { inviteToken: token, invite, origin: await teamInviteOrigin(getSiteUrl) },
+    runtimeTeamInviteSignInDeps,
+  );
+  if (accepted === "busy") redirect(`${invitePath}?error=busy`);
+  redirect(`${invitePath}?status=check-email`);
 }
 
 export async function claimTeamSeat(formData: FormData) {

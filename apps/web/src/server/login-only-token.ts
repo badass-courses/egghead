@@ -8,6 +8,7 @@ import { AUTH_QUERY_FINGERPRINTS } from "../db/auth-query-fingerprints";
 import { parseBetaAuthEmail } from "../coursebuilder/beta-auth-email-identity";
 import { requireAuthSecret } from "../coursebuilder/auth-secret";
 import { signInLinkIdentifier } from "../signup/signin-link";
+import { teamInviteLinkIdentifier, type BoundTeamInvite } from "../subscriptions/team-invite-link";
 
 const tokenRows = z.array(
   z.object({
@@ -158,31 +159,7 @@ export class ConsumedSignupLink {
    * links are burned (when present) and refused.
    */
   static async consume(secret: string, now: Date): Promise<ConsumedSignupLink | null> {
-    const identifier = signInLinkIdentifier(secret);
-    const userId = await tokenTransaction(async (connection) => {
-      const [rows] = await connection.execute(
-        { sql: AUTH_QUERY_FINGERPRINTS.tokenByIdentifier, dateStrings: true },
-        [identifier],
-      );
-      const found = tokenRows.parse(rows);
-      const burned = await Promise.all(
-        found.map(async (row) => {
-          const [result] = await connection.execute(AUTH_QUERY_FINGERPRINTS.deleteToken, [
-            identifier,
-            row.token,
-          ]);
-          return z.object({ affectedRows: z.number() }).parse(result).affectedRows;
-        }),
-      );
-      const [only] = found;
-      return found.length === 1 &&
-        only &&
-        burned[0] === 1 &&
-        only.identifier === identifier &&
-        only.expires.getTime() > now.getTime()
-        ? only.token
-        : null;
-    }, getAuthMysqlPool("request"));
+    const userId = await burnLink(signInLinkIdentifier(secret), now);
     return userId ? new ConsumedSignupLink(CONSUMED, userId) : null;
   }
 
@@ -198,40 +175,139 @@ export class ConsumedSignupLink {
       !ConsumedSignupLink.#unminted.delete(consumed)
     )
       throw new Error("Sign-in link was not consumed");
-    const client = getAuthMysqlPool("request");
     // The private field, never the getter: only consume can have set it.
-    const userId = consumed.#userId;
-    const [rows] = await client.execute(AUTH_QUERY_FINGERPRINTS.userById, [userId]);
-    const users = linkUserRows.parse(rows).filter((user) => user.id === userId);
-    const email = users.length === 1 ? parseBetaAuthEmail(users[0]?.email ?? "") : null;
-    if (!email?.success || email.data !== users[0]?.email) return null;
-    // The erasure sentinel is never a login target, by its id or its address.
-    // Auth.js storage does not check it, so the link path refuses it here.
-    if (isErasureSentinelUser({ id: userId, email: email.data })) return null;
-    const raw = randomBytes(32).toString("hex");
-    const token: VerificationToken = {
-      identifier: email.data,
-      // Auth.js's own hash for an email token: sha256(token + secret).
-      token: createHash("sha256").update(`${raw}${requireAuthSecret()}`).digest("hex"),
-      expires: new Date(now.getTime() + CONSUMED_LINK_TOKEN_TTL_MS),
-    };
-    await tokenTransaction(async (connection) => {
-      await connection.execute(AUTH_QUERY_FINGERPRINTS.createToken, [
-        token.identifier,
-        token.token,
-        token.expires,
-      ]);
-      await connection.execute(AUTH_QUERY_FINGERPRINTS.createToken, [
-        bindingIdentifier(token),
-        userId,
-        token.expires,
-      ]);
-    }, client);
-    return { email: email.data, token: raw };
+    return mintPairFor(consumed.#userId, now, null);
+  }
+}
+
+/** Burn every row for this identifier before anything else. Returns the
+ * stored token only for exactly one unexpired row this request deleted:
+ * expired, unknown and ambiguous links are burned (when present) and refused.
+ */
+async function burnLink(identifier: string, now: Date): Promise<string | null> {
+  return tokenTransaction(async (connection) => {
+    const [rows] = await connection.execute(
+      { sql: AUTH_QUERY_FINGERPRINTS.tokenByIdentifier, dateStrings: true },
+      [identifier],
+    );
+    const found = tokenRows.parse(rows);
+    const burned = await Promise.all(
+      found.map(async (row) => {
+        const [result] = await connection.execute(AUTH_QUERY_FINGERPRINTS.deleteToken, [
+          identifier,
+          row.token,
+        ]);
+        return z.object({ affectedRows: z.number() }).parse(result).affectedRows;
+      }),
+    );
+    const [only] = found;
+    return found.length === 1 &&
+      only &&
+      burned[0] === 1 &&
+      only.identifier === identifier &&
+      only.expires.getTime() > now.getTime()
+      ? only.token
+      : null;
+  }, getAuthMysqlPool("request"));
+}
+
+/** Mint the ordinary login-only pair and its user binding for one user, in
+ * the request phase. With `expectedEmail`, the user's stored address must be
+ * exactly it. Returns null for a missing, unparseable or sentinel user, and
+ * (as for every login-only link) for a stored address not already canonical.
+ */
+async function mintPairFor(userId: string, now: Date, expectedEmail: string | null) {
+  const client = getAuthMysqlPool("request");
+  const [rows] = await client.execute(AUTH_QUERY_FINGERPRINTS.userById, [userId]);
+  const users = linkUserRows.parse(rows).filter((user) => user.id === userId);
+  const email = users.length === 1 ? parseBetaAuthEmail(users[0]?.email ?? "") : null;
+  if (!email?.success || email.data !== users[0]?.email) return null;
+  if (expectedEmail !== null && email.data !== expectedEmail) return null;
+  // The erasure sentinel is never a login target, by its id or its address.
+  // Auth.js storage does not check it, so the link path refuses it here.
+  if (isErasureSentinelUser({ id: userId, email: email.data })) return null;
+  const raw = randomBytes(32).toString("hex");
+  const token: VerificationToken = {
+    identifier: email.data,
+    // Auth.js's own hash for an email token: sha256(token + secret).
+    token: createHash("sha256").update(`${raw}${requireAuthSecret()}`).digest("hex"),
+    expires: new Date(now.getTime() + CONSUMED_LINK_TOKEN_TTL_MS),
+  };
+  await tokenTransaction(async (connection) => {
+    await connection.execute(AUTH_QUERY_FINGERPRINTS.createToken, [
+      token.identifier,
+      token.token,
+      token.expires,
+    ]);
+    await connection.execute(AUTH_QUERY_FINGERPRINTS.createToken, [
+      bindingIdentifier(token),
+      userId,
+      token.expires,
+    ]);
+  }, client);
+  return { email: email.data, token: raw };
+}
+
+const CONSUMED_INVITE: unique symbol = Symbol("ConsumedTeamInviteLink");
+
+/**
+ * An invitee link (`team-invite-link:<digest>`, token = the subscription id)
+ * whose row this request deleted, for exactly the signed invite it was
+ * presented with. It names an invite, not a user: the click claims the seat
+ * (creating the user if needed), then mints once for a user whose stored
+ * address is the invite's. Same brand and single-mint rules as
+ * ConsumedSignupLink.
+ */
+export class ConsumedTeamInviteLink {
+  static readonly #unminted = new WeakSet<ConsumedTeamInviteLink>();
+  readonly #consumed = true;
+  readonly #invite: BoundTeamInvite;
+
+  private constructor(key: typeof CONSUMED_INVITE, invite: BoundTeamInvite) {
+    if (key !== CONSUMED_INVITE || !invite.subscriptionId || !invite.email)
+      throw new Error("Invite link was not consumed");
+    this.#invite = Object.freeze({ subscriptionId: invite.subscriptionId, email: invite.email });
+    ConsumedTeamInviteLink.#unminted.add(this);
+    Object.freeze(this);
+  }
+
+  get invite(): BoundTeamInvite {
+    return this.#invite;
+  }
+
+  static async consume(
+    secret: string,
+    invite: BoundTeamInvite,
+    now: Date,
+  ): Promise<ConsumedTeamInviteLink | null> {
+    const stored = await burnLink(teamInviteLinkIdentifier(secret, invite), now);
+    return stored !== null && stored === invite.subscriptionId
+      ? new ConsumedTeamInviteLink(CONSUMED_INVITE, invite)
+      : null;
+  }
+
+  /** Mint once, and only for a user whose stored address is the invite's. */
+  static async mint(consumed: ConsumedTeamInviteLink, userId: string, now: Date) {
+    if (
+      !(#consumed in consumed) ||
+      !consumed.#consumed ||
+      !ConsumedTeamInviteLink.#unminted.delete(consumed)
+    )
+      throw new Error("Invite link was not consumed");
+    return mintPairFor(userId, now, consumed.#invite.email);
   }
 }
 
 /** The one request-phase exemption to deferred-only token issuance. */
 export function mintLoginOnlyTokenForConsumedLink(consumed: ConsumedSignupLink, now: Date) {
   return ConsumedSignupLink.mint(consumed, now);
+}
+
+/** The invitee counterpart: mint for the user this invite's claim seated. */
+export function mintLoginOnlyTokenForClaimedInvite(
+  consumed: ConsumedTeamInviteLink,
+  userId: string,
+  now: Date,
+) {
+  return ConsumedTeamInviteLink.mint(consumed, userId, now);
 }

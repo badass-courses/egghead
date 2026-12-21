@@ -31,6 +31,18 @@ const nextConfig: NextConfig = {
           { key: "Pragma", value: "no-cache" },
         ],
       })),
+      // An invitee's join link carries its single-use secret in ?t=.
+      // strict-origin sends only the origin as Referer, never the path or
+      // query, and keeps a real Origin on the join form's same-origin POST.
+      // no-referrer would send Origin: null there, and the join route's
+      // origin check would refuse every real browser (PR 225 r2 F1).
+      {
+        source: "/team/invite/:token/join",
+        headers: [
+          { key: "Referrer-Policy", value: "strict-origin" },
+          { key: "Cache-Control", value: "no-store" },
+        ],
+      },
     ];
   },
   // legacyRedirectsForNextConfig() puts Next's trailing-slash redirect back
