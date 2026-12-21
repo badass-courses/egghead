@@ -79,6 +79,13 @@ const markRows = z.array(
  * (no address or reversible hash), holds the window. Returns false when a
  * live marker exists or a concurrent request took it first. Uses only the
  * reviewed token statements.
+ *
+ * Renewal is atomic per address: an expired marker is removed only by a
+ * delete conditioned on `expires <= now`, so a concurrent request can never
+ * delete the fresh marker another request just wrote, and the (identifier,
+ * token) key lets exactly one insert win. An address's expired marker is
+ * cleared on its next request; markers name no address, and the erasure pass
+ * can delete `team-invite-send:` rows by recomputing this HMAC.
  */
 export async function reserveTeamInviteSend(
   client: Pick<AuthSqlPool, "execute">,
@@ -97,7 +104,7 @@ export async function reserveTeamInviteSend(
   if (marks.success && marks.data.some((mark) => mark.expires.getTime() > now.getTime()))
     return false;
   if (!marks.success || marks.data.length > 0)
-    await client.execute(AUTH_QUERY_FINGERPRINTS.deleteToken, [identifier, SEND_TOKEN]);
+    await client.execute(AUTH_QUERY_FINGERPRINTS.deleteExpiredToken, [identifier, SEND_TOKEN, now]);
   try {
     await client.execute(AUTH_QUERY_FINGERPRINTS.createToken, [
       identifier,

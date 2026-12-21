@@ -1,4 +1,4 @@
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, lte } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import { getCourseBuilderSchema } from "@coursebuilder/adapter-drizzle/mysql";
 import { mysqlTable } from "../../src/db/mysql-table";
@@ -90,6 +90,16 @@ export function compileAuthQueryShapes() {
       .toSQL().sql,
     tokenByPair: db.select().from(schema.verificationTokens).where(tokenKey).toSQL().sql,
     deleteToken: db.delete(schema.verificationTokens).where(tokenKey).toSQL().sql,
+    deleteExpiredToken: db
+      .delete(schema.verificationTokens)
+      .where(
+        and(
+          eq(schema.verificationTokens.identifier, id),
+          eq(schema.verificationTokens.token, id),
+          lte(schema.verificationTokens.expires, at),
+        ),
+      )
+      .toSQL().sql,
     suppressionByHash: db
       .select({ hmac: erasureSuppression.hmac })
       .from(erasureSuppression)

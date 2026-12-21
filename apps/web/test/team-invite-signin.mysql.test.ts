@@ -404,6 +404,15 @@ describe("invitee claim refuses a banned account", () => {
   });
 });
 
+/** A promise and the function that settles it. */
+function gate() {
+  const settle: { open?: () => void } = {};
+  const promise = new Promise<void>((resolve) => {
+    settle.open = resolve;
+  });
+  return { promise, open: () => settle.open?.() };
+}
+
 describe("invitee send window", () => {
   it("one send per address per window, one winner under concurrency, open again after", async () => {
     const email = `window-${RUN}@example.invalid`;
@@ -422,5 +431,79 @@ describe("invitee send window", () => {
       "SELECT identifier FROM egghead_VerificationToken WHERE identifier LIKE 'team-invite-send:%'",
     );
     expect(JSON.stringify(marks)).not.toContain(email);
+  });
+
+  // Opus and Astra r2 N1: renewing an expired window must have one winner.
+  // B reads the expired marker, then waits while A renews the window. Before
+  // the fix B's delete removed A's fresh marker and B sent as well.
+  it("a request that read an expired window can't delete the fresh one another just wrote", async () => {
+    const email = `renew-${RUN}@example.invalid`;
+    const start = new Date();
+    expect(await reserveTeamInviteSend(pool(), email, start)).toBe(true);
+    const later = new Date(start.getTime() + 5 * 60 * 1000 + 1000);
+    const read = gate();
+    const held = gate();
+    const base = pool();
+    const real = base.execute.bind(base);
+    let paused = false;
+    const gated = new Proxy(base, {
+      get(target, property) {
+        if (property !== "execute") return Reflect.get(target, property);
+        return async (...args: Parameters<typeof real>) => {
+          const out = await real(...args);
+          const [statement] = args;
+          if (
+            !paused &&
+            typeof statement === "object" &&
+            statement.sql === AUTH_QUERY_FINGERPRINTS.tokenByIdentifier
+          ) {
+            paused = true;
+            read.open();
+            await held.promise;
+          }
+          return out;
+        };
+      },
+    });
+    const late = reserveTeamInviteSend(gated, email, later);
+    await read.promise;
+    expect(await reserveTeamInviteSend(pool(), email, later)).toBe(true);
+    held.open();
+    expect(await late).toBe(false);
+    // A's renewed window still holds.
+    expect(await reserveTeamInviteSend(pool(), email, new Date(later.getTime() + 1000))).toBe(
+      false,
+    );
+  });
+
+  it("an expired window renews exactly once when many requests race", async () => {
+    const email = `race-${RUN}@example.invalid`;
+    const start = new Date();
+    expect(await reserveTeamInviteSend(pool(), email, start)).toBe(true);
+    const later = new Date(start.getTime() + 5 * 60 * 1000 + 1000);
+    const results = await Promise.all(
+      Array.from({ length: 8 }, () => reserveTeamInviteSend(pool(), email, later)),
+    );
+    expect(results.filter(Boolean)).toHaveLength(1);
+  });
+});
+
+describe("invitee last-seat race (Astra r2 N2)", () => {
+  it("one free seat and two invitees clicking at once: exactly one is seated, the other gets full and no account", async () => {
+    const t = await team(2);
+    const a = `a-${t.email}`;
+    const b = `b-${t.email}`;
+    const results = await Promise.all(
+      [a, b].map((email) =>
+        claimTeamInviteSeat({ subscriptionId: t.subscriptionId, email }, deps(cbNew)),
+      ),
+    );
+    const statuses = results.map((result) => result.status).toSorted();
+    expect(statuses).toEqual(["assigned", "full"]);
+    const winner = results.find((result) => result.status === "assigned");
+    assert.ok(winner && "userId" in winner);
+    expect(await seated(t.subscriptionId)).toEqual([t.ownerId, winner.userId]);
+    const loser = results[0]?.status === "full" ? a : b;
+    expect(await usersWith(loser)).toEqual([]);
   });
 });

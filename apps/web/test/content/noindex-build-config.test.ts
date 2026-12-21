@@ -17,7 +17,7 @@ const privateAuthHeaders = [
   {
     source: "/team/invite/:token/join",
     headers: [
-      { key: "Referrer-Policy", value: "no-referrer" },
+      { key: "Referrer-Policy", value: "strict-origin" },
       { key: "Cache-Control", value: "no-store" },
     ],
   },

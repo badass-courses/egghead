@@ -233,8 +233,18 @@ async function renderJoin(query: Record<string, string>) {
   return { errors, html: await new Response(stream).text() };
 }
 
-it("the join page sends no referrer and offers no button once invitee links are off", async () => {
-  expect(joinPage.metadata.referrer).toBe("no-referrer");
+it("the join page keeps ?t= out of the Referer and offers no button once invitee links are off", async () => {
+  // strict-origin: Referer is the bare origin, and the join POST still sends a
+  // real Origin. no-referrer would send Origin: null and fail the route's
+  // origin check in every browser (PR 225 r2 F1).
+  expect(joinPage.metadata.referrer).toBe("strict-origin");
+  expect(joinPage.metadata.referrer).not.toBe("no-referrer");
+  const { default: config } = await import("../../next.config");
+  const rules = (await config.headers?.()) ?? [];
+  const join = rules.find((rule) => rule.source === "/team/invite/:token/join");
+  expect(join?.headers.find((header) => header.key === "Referrer-Policy")?.value).toBe(
+    joinPage.metadata.referrer,
+  );
   const secret = "A".repeat(43);
   const on = await renderJoin({ t: secret });
   expect(on.errors).toEqual([]);

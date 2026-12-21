@@ -153,6 +153,16 @@ vi.mock("mysql2/promise", () => ({
           const token = fixture.tokens.get(String(values[0]));
           if (token && (values.length === 1 || token["token"] === values[1])) rows = [token];
         } else if (sql.startsWith("delete from `egghead_VerificationToken`")) {
+          // deleteExpiredToken removes a marker only once it has expired.
+          const held = fixture.tokens.get(String(values[0]));
+          const cutoff = values[2];
+          if (
+            sql.includes("`expires` <= ?") &&
+            held &&
+            cutoff instanceof Date &&
+            new Date(`${String(held["expires"]).replace(" ", "T")}Z`).getTime() > cutoff.getTime()
+          )
+            return [{ affectedRows: 0 }, []];
           fixture.tokens.delete(String(values[0]));
           if (fixture.disappearOnConsume) fixture.users.clear();
           return [{ affectedRows: 1 }, []];
@@ -2804,10 +2814,16 @@ async function requestInvite(token: string, email: string, facts: InviteFacts = 
     await import("../../src/subscriptions/team-invite-link");
   const { issueSignInLink, existingUserId } = await import("../../src/signup/signin-link");
   const { getAuthMysqlPool } = await import("../../src/db/auth-database");
+  const { verifyTeamInviteToken } = await import("../../src/subscriptions/team-invite-token");
   const auth = () => getAuthMysqlPool("deferred-token");
   const mail: { kind: string; url: string; to: string }[] = [];
+  // Bound the way the invite page binds it: from the signed payload, so a
+  // token for another team plans for that team (Astra r2 N1).
+  const payload = verifyTeamInviteToken(token);
+  if (!payload) throw new Error("fixture invite token did not verify");
+  const invite = { subscriptionId: payload.subscriptionId, email };
   const outcome = await deferTeamInviteSignIn(
-    { inviteToken: token, invite: { subscriptionId: TEAM, email }, origin: BASE },
+    { inviteToken: token, invite, origin: BASE },
     () => ({
       inviteState: async () => (facts.state === undefined ? "open" : facts.state),
       route: async () => facts.route ?? { kind: "cb_new" },
@@ -2824,7 +2840,7 @@ async function requestInvite(token: string, email: string, facts: InviteFacts = 
     },
   );
   await flushAfter();
-  return { outcome, mail };
+  return { outcome, mail, invite };
 }
 
 it("team invite: a first-time invitee asks, clicks once and is signed in on the team", async () => {
@@ -3057,6 +3073,11 @@ it("team invite: one email per address per window, across teams, then again afte
   // The same address again, and on another team: accepted the same way, no mail.
   const again = await requestInvite(await inviteToken(UNKNOWN), UNKNOWN);
   const other = await requestInvite(await inviteToken(UNKNOWN, "subscription-other"), UNKNOWN);
+  // The second team really is another team: its plan binds subscription-other.
+  expect([again.invite.subscriptionId, other.invite.subscriptionId]).toEqual([
+    TEAM,
+    "subscription-other",
+  ]);
   expect([again.outcome, other.outcome]).toEqual(["accepted", "accepted"]);
   expect([...again.mail, ...other.mail]).toEqual([]);
   expect(joinRows()).toHaveLength(1);

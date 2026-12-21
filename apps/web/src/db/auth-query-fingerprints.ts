@@ -31,6 +31,10 @@ export const AUTH_QUERY_FINGERPRINTS = {
     "select `identifier`, `token`, `expires`, `createdAt` from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` = ? and `egghead_VerificationToken`.`token` = ?)",
   deleteToken:
     "delete from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` = ? and `egghead_VerificationToken`.`token` = ?)",
+  /** Not an adapter statement: the invitee send window replaces only an
+   * expired marker, so a concurrent renewal can never delete a fresh one. */
+  deleteExpiredToken:
+    "delete from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` = ? and `egghead_VerificationToken`.`token` = ? and `egghead_VerificationToken`.`expires` <= ?)",
   suppressionByHash:
     "select `hmac` from `egghead_ErasureSuppression` where (`egghead_ErasureSuppression`.`hmac` = ? and `egghead_ErasureSuppression`.`liftedAt` is null) limit ?",
 } as const;

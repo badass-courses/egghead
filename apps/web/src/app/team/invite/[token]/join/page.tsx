@@ -6,11 +6,12 @@ import { parseSignInLinkSecret } from "../../../../../signup/signin-link";
 import { teamInviteSignInAvailable } from "../../../../../subscriptions/team-invite-link";
 
 // The link's secret rides in ?t=, so no request from this page may carry the
-// URL onward (next.config.ts also sends the header).
+// path or query onward (next.config.ts also sends the header). strict-origin,
+// not no-referrer: the join POST must carry a real Origin (PR 225 r2 F1).
 export const metadata: Metadata = {
   title: "Join your team | egghead",
   robots: { index: false, follow: false },
-  referrer: "no-referrer",
+  referrer: "strict-origin",
 };
 
 type Props = {
