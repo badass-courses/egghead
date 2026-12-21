@@ -4,7 +4,7 @@
 // login-only canary suite.
 import * as React from "react";
 import { renderToReadableStream } from "react-dom/server";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 
 const deps = vi.hoisted(() => ({
   user: vi.fn<() => Promise<{ id: string; email: string } | null>>(async () => null),
@@ -111,6 +111,24 @@ it("accepts a signed-out request for the invite's own address and answers check-
     invite: { subscriptionId: "subscription-team", email: EMAIL },
     origin: "https://egghead.example.test",
   });
+});
+
+it("builds the emailed link on Auth.js's configured origin when it differs from the site URL", async () => {
+  // The join POST checks Origin against this same origin (teamInviteOrigin):
+  // a link on the site URL would 403 on every click (Opus r3 nit 1).
+  const before = [process.env["AUTH_URL"], process.env["NEXTAUTH_URL"]] as const;
+  onTestFinished(() => {
+    vi.stubEnv("AUTH_URL", before[0]);
+    vi.stubEnv("NEXTAUTH_URL", before[1]);
+  });
+  vi.stubEnv("AUTH_URL", "https://auth.example.test/api/auth");
+  expect(await ask(scoped)).toBe(`redirect:${path(scoped)}?status=check-email`);
+  expect(deps.defer.mock.calls[0]?.[0]).toMatchObject({ origin: "https://auth.example.test" });
+  vi.stubEnv("AUTH_URL", "");
+  vi.stubEnv("NEXTAUTH_URL", "https://legacy.example.test");
+  await ask(scoped);
+  // An empty AUTH_URL is selected (??) and falls through to the site URL, as in Auth.js.
+  expect(deps.defer.mock.calls[1]?.[0]).toMatchObject({ origin: "https://egghead.example.test" });
 });
 
 it("never asks the request for an address: the invite names it", async () => {

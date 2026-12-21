@@ -2764,6 +2764,7 @@ async function clickJoin(
   form: { t?: string; invite?: string | string[] },
   claim: Claim,
   origin: string | null = BASE,
+  requestBase = BASE,
 ) {
   const { NextRequest } = await import("next/server");
   const { handleTeamInviteJoinPost } = await import("../../src/subscriptions/team-invite-join");
@@ -2775,7 +2776,7 @@ async function clickJoin(
   for (const invite of [form.invite ?? []].flat()) body.append("invite", invite);
   const cookie = [...fixture.cookies].map(([key, value]) => `${key}=${value}`).join("; ");
   const response = await handleTeamInviteJoinPost(
-    new NextRequest(`${BASE}/team/invite/join`, {
+    new NextRequest(`${requestBase}/team/invite/join`, {
       method: "POST",
       headers: {
         cookie,
@@ -2808,7 +2809,7 @@ type InviteFacts = {
   seated?: boolean;
 };
 /** Ask for a link the way the invite page does, with real link storage. */
-async function requestInvite(token: string, email: string, facts: InviteFacts = {}) {
+async function requestInvite(token: string, email: string, facts: InviteFacts = {}, origin = BASE) {
   const { deferTeamInviteSignIn } = await import("../../src/subscriptions/team-invite-signin");
   const { issueTeamInviteLink, reserveTeamInviteSend } =
     await import("../../src/subscriptions/team-invite-link");
@@ -2817,15 +2818,19 @@ async function requestInvite(token: string, email: string, facts: InviteFacts = 
   const { verifyTeamInviteToken } = await import("../../src/subscriptions/team-invite-token");
   const auth = () => getAuthMysqlPool("deferred-token");
   const mail: { kind: string; url: string; to: string }[] = [];
+  const statesAskedFor: string[] = [];
   // Bound the way the invite page binds it: from the signed payload, so a
   // token for another team plans for that team (Astra r2 N1).
   const payload = verifyTeamInviteToken(token);
   if (!payload) throw new Error("fixture invite token did not verify");
   const invite = { subscriptionId: payload.subscriptionId, email };
   const outcome = await deferTeamInviteSignIn(
-    { inviteToken: token, invite, origin: BASE },
+    { inviteToken: token, invite, origin },
     () => ({
-      inviteState: async () => (facts.state === undefined ? "open" : facts.state),
+      inviteState: async (subscriptionId) => {
+        statesAskedFor.push(subscriptionId);
+        return facts.state === undefined ? "open" : facts.state;
+      },
       route: async () => facts.route ?? { kind: "cb_new" },
       existingUserId: (normalized) => existingUserId(auth(), normalized),
       holdsSeat: async () => facts.seated ?? false,
@@ -2840,7 +2845,7 @@ async function requestInvite(token: string, email: string, facts: InviteFacts = 
     },
   );
   await flushAfter();
-  return { outcome, mail, invite };
+  return { outcome, mail, invite, statesAskedFor };
 }
 
 it("team invite: a first-time invitee asks, clicks once and is signed in on the team", async () => {
@@ -2881,6 +2886,55 @@ it("team invite: a first-time invitee asks, clicks once and is signed in on the 
   expect(claim).toHaveBeenCalledOnce();
   expect(fixture.sessions.size).toBe(1);
   assertPrivateLogs();
+});
+
+// Opus r3 nit 1: the emailed link and the join POST's Origin check take
+// their origin from one place, teamInviteOrigin, whatever the request's own
+// host. Here AUTH_URL and the site URL differ.
+const SITE = "https://www.site.example.test";
+async function inviteOrigin() {
+  const { teamInviteOrigin } = await import("../../src/subscriptions/team-invite-link");
+  const { getSiteUrl } = await import("../../src/coursebuilder/stripe-provider");
+  return teamInviteOrigin(getSiteUrl);
+}
+it("team invite: with AUTH_URL set, the link and the join check both use it, not the site URL", async () => {
+  openInvites();
+  vi.stubEnv("NEXT_PUBLIC_APP_URL", SITE);
+  const token = await inviteToken(UNKNOWN);
+  const { mail } = await requestInvite(token, UNKNOWN, {}, await inviteOrigin());
+  const link = new URL(mail[0]?.url ?? "");
+  expect(link.origin).toBe(BASE);
+  const secret = link.searchParams.get("t") ?? "";
+  const claim = creatingClaim();
+  // The site URL's origin is not the configured one: refused before anything.
+  const wrong = await clickJoin({ t: secret, invite: token }, claim, SITE);
+  expect(wrong.status).toBe(403);
+  expect(claim).not.toHaveBeenCalled();
+  expect(joinRows()).toHaveLength(1);
+  // The link's own origin, posted from a page on that origin, joins.
+  const click = await clickJoin({ t: secret, invite: token }, claim, link.origin);
+  expect(click.headers.get("location")).toBe(`${BASE}/profile?team=joined`);
+  expect(claim).toHaveBeenCalledOnce();
+});
+it("team invite: with no Auth.js URL, the link and the join check both use the site URL", async () => {
+  openInvites();
+  vi.stubEnv("NEXT_PUBLIC_APP_URL", SITE);
+  vi.stubEnv("AUTH_URL", undefined);
+  vi.stubEnv("NEXTAUTH_URL", undefined);
+  const token = await inviteToken(UNKNOWN);
+  const { mail } = await requestInvite(token, UNKNOWN, {}, await inviteOrigin());
+  const link = new URL(mail[0]?.url ?? "");
+  expect(link.origin).toBe(SITE);
+  const claim = creatingClaim();
+  // The request arrives on another host (an internal or proxied URL). The
+  // check still wants the link's origin: the request's host is refused, and
+  // the link's origin passes the check (here to the verification failure of
+  // a wrong secret, redirected on the site origin).
+  const internal = await clickJoin({ t: LINK_SECRET_43, invite: token }, claim, BASE, BASE);
+  expect(internal.status).toBe(403);
+  const fromLink = await clickJoin({ t: LINK_SECRET_43, invite: token }, claim, SITE, BASE);
+  expect(fromLink.headers.get("location")).toBe(`${SITE}/login?error=Verification`);
+  expect(claim).not.toHaveBeenCalled();
 });
 
 it("team invite: an existing account gets an ordinary sign-in link back to its invite", async () => {
@@ -3078,6 +3132,8 @@ it("team invite: one email per address per window, across teams, then again afte
     TEAM,
     "subscription-other",
   ]);
+  // The planner itself asked about the other team's seats (Opus r3 nit 4).
+  expect([again.statesAskedFor, other.statesAskedFor]).toEqual([[TEAM], ["subscription-other"]]);
   expect([again.outcome, other.outcome]).toEqual(["accepted", "accepted"]);
   expect([...again.mail, ...other.mail]).toEqual([]);
   expect(joinRows()).toHaveLength(1);

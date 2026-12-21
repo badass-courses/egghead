@@ -99,7 +99,11 @@ export async function reserveTeamInviteSend(
     { sql: AUTH_QUERY_FINGERPRINTS.tokenByIdentifier, dateStrings: true },
     [identifier],
   );
-  // A marker that cannot be read never locks an address out: send.
+  // A marker that cannot be parsed goes to the conditional delete like an
+  // expired one. The database compares its expiry: an expired row goes and
+  // the send proceeds; an unexpired one stays, the insert below loses on the
+  // key, and this request refuses. That's safe: the address waits out at
+  // most one window, and no second mail goes out.
   const marks = markRows.safeParse(rows);
   if (marks.success && marks.data.some((mark) => mark.expires.getTime() > now.getTime()))
     return false;
@@ -152,6 +156,22 @@ export async function issueTeamInviteLink(
     throw new TeamInviteLinkError("store_failed");
   }
   return secret;
+}
+
+/**
+ * The one origin for an emailed join link and for the join POST's Origin
+ * check (Opus r3 nit 1). Auth.js's configured URL when there is one, selected
+ * the way Auth.js selects it (`??`, then an empty value falls through), since
+ * its callback and session cookie live there; otherwise the site URL, read
+ * only then. Both ends call this, so apex against www, or a domain move,
+ * can't turn every click into a 403.
+ */
+export async function teamInviteOrigin(
+  siteUrl: () => string | Promise<string>,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<string> {
+  const configured = env["AUTH_URL"] ?? env["NEXTAUTH_URL"];
+  return new URL(configured || (await siteUrl())).origin;
 }
 
 export function teamInvitePath(inviteToken: string) {

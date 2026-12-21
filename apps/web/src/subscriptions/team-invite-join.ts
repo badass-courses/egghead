@@ -17,6 +17,7 @@ import {
 } from "./team-invite-claim";
 import {
   emailScopedInvite,
+  teamInviteOrigin,
   teamInvitePath,
   teamInviteSignInAvailable,
   type BoundTeamInvite,
@@ -51,10 +52,10 @@ async function runtimeJoinDeps(): Promise<TeamInviteJoinDeps> {
   };
 }
 
-/** The same origin Auth.js uses for its own callback URLs. */
-function authOrigin(request: Request) {
-  const configured = process.env["AUTH_URL"] ?? process.env["NEXTAUTH_URL"];
-  return new URL(configured || request.url).origin;
+/** The site URL, loaded only when no Auth.js URL is configured. */
+async function runtimeSiteUrl() {
+  const { getSiteUrl } = await import("../coursebuilder/stripe-provider");
+  return getSiteUrl();
 }
 
 const noStore = (response: Response) => {
@@ -94,8 +95,11 @@ function boundInvite(value: unknown): { token: string; invite: BoundTeamInvite }
 export async function handleTeamInviteJoinPost(
   request: NextRequest,
   deps: () => Promise<TeamInviteJoinDeps> = runtimeJoinDeps,
+  siteUrl: () => string | Promise<string> = runtimeSiteUrl,
 ): Promise<Response> {
-  const origin = authOrigin(request);
+  // The origin the emailed link was built on (teamInviteOrigin), never the
+  // request's own host.
+  const origin = await teamInviteOrigin(siteUrl);
   if (!teamInviteSignInAvailable()) return to(origin, "/login");
   if (request.headers.get("origin") !== origin)
     return new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });
