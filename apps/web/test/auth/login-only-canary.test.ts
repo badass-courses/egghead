@@ -48,6 +48,7 @@ const fixture = vi.hoisted(() => ({
   stallDeferredUserRead: false,
   foregroundReadGate: Promise.resolve(),
   requestReadGate: Promise.resolve(),
+  teamWrites: false,
 }));
 vi.mock("node:timers/promises", async (importOriginal) => ({
   ...(await importOriginal<typeof import("node:timers/promises")>()),
@@ -62,6 +63,14 @@ vi.mock("next/server", async (importOriginal) => {
       if (fixture.failAfterSchedule) throw new Error(`${MEMBER} ${LINK_MATERIAL}`);
       fixture.afterTasks.push(task);
     },
+  };
+});
+// Team writes are closed in production today; invitee tests open them alone.
+vi.mock("../../src/subscriptions/write-policy", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../../src/subscriptions/write-policy")>();
+  return {
+    ...original,
+    teamWritesAllowed: () => fixture.teamWrites || original.teamWritesAllowed(),
   };
 });
 vi.mock("next/headers", () => ({
@@ -240,6 +249,7 @@ beforeEach(async () => {
   fixture.stallDeferredUserRead = false;
   fixture.foregroundReadGate = Promise.resolve();
   fixture.requestReadGate = Promise.resolve();
+  fixture.teamWrites = false;
   sent.length = 0;
   logs.length = 0;
   providerFails = false;
@@ -2685,4 +2695,345 @@ it("apex without the pilot flag retains scoped login, suppression and paid links
   expect(sent).toHaveLength(1);
   expect(fixture.users.size).toBe(1);
   assertPrivateLogs();
+});
+
+// Invitee sign-in (team seats slice 4). Auth.js, link storage, the burn, the
+// mint and the email callback are real; the seat claim and the invite's team
+// facts are injected, since they live in the membership database.
+const TEAM = "subscription-team-canary";
+const INVITEE = "invitee";
+async function inviteToken(email?: string, subscriptionId = TEAM) {
+  const { createTeamInviteToken } = await import("../../src/subscriptions/team-invite-token");
+  return createTeamInviteToken(subscriptionId, email);
+}
+function openInvites() {
+  vi.stubEnv("EGGHEAD_TEAM_INVITE_SIGNIN_ENABLED", "1");
+  fixture.teamWrites = true;
+}
+type Claim = (invite: {
+  subscriptionId: string;
+  email: string;
+}) => Promise<
+  | { status: "assigned" | "already-assigned"; userId: string }
+  | { status: "full" | "not-found" | "refused" }
+>;
+/** The click's claim: creates the invitee's account as the real claim would. */
+function creatingClaim(status: "assigned" | "already-assigned" = "assigned") {
+  return vi.fn<Claim>(async (invite) => {
+    fixture.users.set(INVITEE, {
+      id: INVITEE,
+      name: null,
+      role: "user",
+      email: invite.email,
+      fields: "{}",
+      emailVerified: null,
+      image: null,
+      createdAt: "2026-12-01 00:00:00",
+    });
+    return { status, userId: INVITEE };
+  });
+}
+async function seedInviteLink(email = UNKNOWN, secret = LINK_SECRET_43) {
+  const { teamInviteLinkIdentifier } = await import("../../src/subscriptions/team-invite-link");
+  const identifier = teamInviteLinkIdentifier(secret, { subscriptionId: TEAM, email });
+  fixture.tokens.set(identifier, {
+    identifier,
+    token: TEAM,
+    expires: "2099-01-01 00:00:00.000",
+    createdAt: new Date(),
+  });
+  return identifier;
+}
+const LINK_SECRET_43 = "A".repeat(43);
+async function clickJoin(
+  form: { t?: string; invite?: string | string[] },
+  claim: Claim,
+  origin: string | null = BASE,
+) {
+  const { NextRequest } = await import("next/server");
+  const { handleTeamInviteJoinPost } = await import("../../src/subscriptions/team-invite-join");
+  const { ConsumedTeamInviteLink, mintLoginOnlyTokenForClaimedInvite } =
+    await import("../../src/server/login-only-token");
+  const { GET } = await import("../../src/server/auth");
+  const body = new URLSearchParams();
+  if (form.t !== undefined) body.append("t", form.t);
+  for (const invite of [form.invite ?? []].flat()) body.append("invite", invite);
+  const cookie = [...fixture.cookies].map(([key, value]) => `${key}=${value}`).join("; ");
+  const response = await handleTeamInviteJoinPost(
+    new NextRequest(`${BASE}/team/invite/join`, {
+      method: "POST",
+      headers: {
+        cookie,
+        "content-type": "application/x-www-form-urlencoded",
+        ...(origin ? { origin } : {}),
+      },
+      body,
+    }),
+    async () => ({
+      consume: (secret, invite, now) => ConsumedTeamInviteLink.consume(secret, invite, now),
+      claim,
+      mint: mintLoginOnlyTokenForClaimedInvite,
+      authGet: GET,
+    }),
+  );
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  for (const header of response.headers.getSetCookie()) {
+    const first = header.split(";")[0];
+    const index = first?.indexOf("=") ?? -1;
+    if (first && index > 0) fixture.cookies.set(first.slice(0, index), first.slice(index + 1));
+  }
+  return response;
+}
+type InviteFacts = {
+  state?: "open" | "full" | "paused" | "closed" | null;
+  route?:
+    | { kind: "cb_new" }
+    | { kind: "existing_cb_account" }
+    | { kind: "rails"; reason: "suppressed" | "index_unavailable" };
+  seated?: boolean;
+};
+/** Ask for a link the way the invite page does, with real link storage. */
+async function requestInvite(token: string, email: string, facts: InviteFacts = {}) {
+  const { deferTeamInviteSignIn } = await import("../../src/subscriptions/team-invite-signin");
+  const { issueTeamInviteLink } = await import("../../src/subscriptions/team-invite-link");
+  const { issueSignInLink, existingUserId } = await import("../../src/signup/signin-link");
+  const { getAuthMysqlPool } = await import("../../src/db/auth-database");
+  const auth = () => getAuthMysqlPool("deferred-token");
+  const mail: { kind: string; url: string; to: string }[] = [];
+  const outcome = await deferTeamInviteSignIn(
+    { inviteToken: token, invite: { subscriptionId: TEAM, email }, origin: BASE },
+    () => ({
+      inviteState: async () => (facts.state === undefined ? "open" : facts.state),
+      route: async () => facts.route ?? { kind: "cb_new" },
+      existingUserId: (normalized) => existingUserId(auth(), normalized),
+      holdsSeat: async () => facts.seated ?? false,
+      issueSignInLink: (input) => issueSignInLink(auth(), input),
+      issueInviteLink: (input) => issueTeamInviteLink(auth(), input),
+      now: () => new Date(),
+    }),
+    async (plan, to) => {
+      mail.push({ kind: plan.kind, url: plan.url, to });
+      sent.push(plan.url);
+    },
+  );
+  await flushAfter();
+  return { outcome, mail };
+}
+
+it("team invite: a first-time invitee asks, clicks once and is signed in on the team", async () => {
+  openInvites();
+  const token = await inviteToken(UNKNOWN);
+  const { outcome, mail } = await requestInvite(token, UNKNOWN);
+  expect(outcome).toBe("accepted");
+  expect(mail).toHaveLength(1);
+  const [letter] = mail;
+  if (!letter) throw new Error("No invite mail");
+  expect(letter.kind).toBe("team_invite_join");
+  expect(letter.to).toBe(UNKNOWN);
+  const link = new URL(letter.url);
+  expect(link.origin).toBe(BASE);
+  expect(link.pathname).toBe(`/team/invite/${encodeURIComponent(token)}/join`);
+  expect([...link.searchParams.keys()]).toEqual(["t"]);
+  // The stored row names neither the address nor the secret.
+  const [row] = [...fixture.tokens.values()];
+  expect(fixture.tokens.size).toBe(1);
+  expect(JSON.stringify(row)).not.toContain(UNKNOWN);
+  expect(JSON.stringify(row)).not.toContain(link.searchParams.get("t") ?? LINK_MATERIAL);
+  const claim = creatingClaim();
+  const click = await clickJoin({ t: link.searchParams.get("t") ?? "", invite: token }, claim);
+  expect(click.status).toBe(302);
+  expect(click.headers.get("location")).toBe(`${BASE}/profile?team=joined`);
+  expect(claim.mock.calls).toEqual([[{ subscriptionId: TEAM, email: UNKNOWN }]]);
+  expect(await (await request("session")).json()).toMatchObject({
+    user: { id: INVITEE, email: UNKNOWN },
+  });
+  expect(fixture.tokens.size).toBe(0);
+  expect(fixture.sessions.size).toBe(1);
+  fixture.cookies.clear();
+  const replay = await clickJoin({ t: link.searchParams.get("t") ?? "", invite: token }, claim);
+  expect(replay.headers.get("location")).toBe(`${BASE}/login?error=Verification`);
+  expect(claim).toHaveBeenCalledOnce();
+  expect(fixture.sessions.size).toBe(1);
+  assertPrivateLogs();
+});
+
+it("team invite: an existing account gets an ordinary sign-in link back to its invite", async () => {
+  openInvites();
+  const token = await inviteToken(MEMBER);
+  const { mail } = await requestInvite(token, MEMBER, { route: { kind: "existing_cb_account" } });
+  expect(mail.map((letter) => letter.kind)).toEqual(["team_invite_sign_in"]);
+  const link = new URL(mail[0]?.url ?? "");
+  expect(link.pathname).toBe("/signin/link");
+  expect(link.searchParams.get("next")).toBe(`/team/invite/${encodeURIComponent(token)}`);
+  expect(link.href).not.toContain(encodeURIComponent(MEMBER));
+  assertPrivateLogs();
+});
+
+// Every request is accepted the same way; only an open seat for an address
+// that has not taken it yet gets mail. A tombstone looks exactly like a send.
+it.each([
+  ["a tombstoned address", { route: { kind: "rails", reason: "suppressed" } }, UNKNOWN],
+  ["a team with no open seat", { state: "full" }, UNKNOWN],
+  ["a team that is gone", { state: null }, UNKNOWN],
+  ["an invite already accepted", { route: { kind: "existing_cb_account" }, seated: true }, MEMBER],
+  [
+    "an account the route saw but storage lacks",
+    { route: { kind: "existing_cb_account" } },
+    UNKNOWN,
+  ],
+] as const)("team invite: %s is accepted and sends nothing", async (_, facts, email) => {
+  openInvites();
+  const { outcome, mail } = await requestInvite(await inviteToken(email), email, facts);
+  expect(outcome).toBe("accepted");
+  expect(mail).toEqual([]);
+  expect(fixture.tokens.size).toBe(0);
+  // Decided, not failed: no alert fires for an ordinary no-send.
+  expect(inspect(logs)).not.toContain("alert=team-invite");
+  assertPrivateLogs();
+});
+
+it("team invite: a Rails route other than a tombstone is held for Support with a fixed line", async () => {
+  openInvites();
+  const { mail } = await requestInvite(await inviteToken(UNKNOWN), UNKNOWN, {
+    route: { kind: "rails", reason: "index_unavailable" },
+  });
+  expect(mail).toEqual([]);
+  expect(inspect(logs)).toContain("alert=team-invite-held");
+  assertPrivateLogs();
+});
+
+it.each([
+  ["a copy-link invite with no address", async () => ({ invite: await inviteToken() })],
+  ["an invite for another address", async () => ({ invite: await inviteToken(MEMBER) })],
+  [
+    "an invite for another team",
+    async () => ({ invite: await inviteToken(UNKNOWN, "subscription-other") }),
+  ],
+  ["a Rails invite id", async () => ({ invite: "0e3c0a3e-6d5f-4d55-9d0a-7d3f1c2b9a10" })],
+  [
+    "two invites",
+    async () => ({ invite: [await inviteToken(UNKNOWN), await inviteToken(UNKNOWN)] }),
+  ],
+  ["a tampered invite", async () => ({ invite: `${await inviteToken(UNKNOWN)}x` })],
+  ["no secret", async () => ({ invite: await inviteToken(UNKNOWN), t: "" })],
+  ["another secret", async () => ({ invite: await inviteToken(UNKNOWN), t: "B".repeat(43) })],
+])("team invite: a click with %s seats nobody and keeps the link", async (_, build) => {
+  openInvites();
+  const row = await seedInviteLink();
+  const claim = creatingClaim();
+  const form = await build();
+  const click = await clickJoin({ t: LINK_SECRET_43, ...form }, claim);
+  expect(click.headers.get("location")).toBe(`${BASE}/login?error=Verification`);
+  expect(claim).not.toHaveBeenCalled();
+  expect(fixture.tokens.has(row)).toBe(true);
+  await noSession();
+  assertPrivateLogs();
+});
+
+it("team invite: the click refuses a foreign origin, and does nothing while the flag or team writes are off", async () => {
+  openInvites();
+  const row = await seedInviteLink();
+  const claim = creatingClaim();
+  const invite = await inviteToken(UNKNOWN);
+  expect(
+    (await clickJoin({ t: LINK_SECRET_43, invite }, claim, "https://evil.example.test")).status,
+  ).toBe(403);
+  expect((await clickJoin({ t: LINK_SECRET_43, invite }, claim, null)).status).toBe(403);
+  vi.stubEnv("EGGHEAD_TEAM_INVITE_SIGNIN_ENABLED", "0");
+  expect((await clickJoin({ t: LINK_SECRET_43, invite }, claim)).headers.get("location")).toBe(
+    `${BASE}/login`,
+  );
+  vi.stubEnv("EGGHEAD_TEAM_INVITE_SIGNIN_ENABLED", "1");
+  fixture.teamWrites = false;
+  expect((await clickJoin({ t: LINK_SECRET_43, invite }, claim)).headers.get("location")).toBe(
+    `${BASE}/login`,
+  );
+  expect(claim).not.toHaveBeenCalled();
+  expect(fixture.tokens.has(row)).toBe(true);
+  await noSession();
+});
+
+it.each([
+  ["a full team", { status: "full" }, (path: string) => `${path}?status=claimed`],
+  ["a team that is gone", { status: "not-found" }, (path: string) => `${path}?error=unavailable`],
+  ["a refused claim", { status: "refused" }, () => "/login?error=Verification"],
+  // The claim seated someone whose address is not the invite's: never sign them in.
+  [
+    "another account",
+    { status: "assigned", userId: "existing" },
+    () => "/login?error=Verification",
+  ],
+] as const)("team invite: %s burns the link and signs nobody in", async (_, result, where) => {
+  openInvites();
+  const row = await seedInviteLink();
+  const invite = await inviteToken(UNKNOWN);
+  const claim = vi.fn<Claim>(async () => result);
+  const click = await clickJoin({ t: LINK_SECRET_43, invite }, claim);
+  expect(click.headers.get("location")).toBe(
+    `${BASE}${where(`/team/invite/${encodeURIComponent(invite)}`)}`,
+  );
+  expect(claim).toHaveBeenCalledOnce();
+  expect(fixture.tokens.has(row)).toBe(false);
+  await noSession();
+  assertPrivateLogs();
+});
+
+it("team invite: an already-seated invitee lands on the team as a member", async () => {
+  openInvites();
+  await seedInviteLink();
+  const click = await clickJoin(
+    { t: LINK_SECRET_43, invite: await inviteToken(UNKNOWN) },
+    creatingClaim("already-assigned"),
+  );
+  expect(click.headers.get("location")).toBe(`${BASE}/profile?team=already-member`);
+  expect(fixture.sessions.size).toBe(1);
+});
+
+it("team invite: a failing claim logs one fixed line and signs nobody in", async () => {
+  openInvites();
+  await seedInviteLink();
+  const claim = vi.fn<Claim>(async () => {
+    throw new Error(`synthetic claim failure ${UNKNOWN} ${LINK_MATERIAL}`);
+  });
+  const click = await clickJoin({ t: LINK_SECRET_43, invite: await inviteToken(UNKNOWN) }, claim);
+  expect(click.headers.get("location")).toBe(`${BASE}/login?error=Verification`);
+  expect(inspect(logs)).toContain("alert=team-invite-join-failed");
+  await noSession();
+  assertPrivateLogs();
+});
+
+it("team invite: a copy-link click is refused even when a row is bound to it", async () => {
+  openInvites();
+  const { createHash } = await import("node:crypto");
+  const { TEAM_INVITE_LINK_NAMESPACE } = await import("../../src/subscriptions/team-invite-link");
+  // The identifier a copy link (no address) would hash to; issuing never makes one.
+  const row = `${TEAM_INVITE_LINK_NAMESPACE}${createHash("sha256")
+    .update(JSON.stringify([LINK_SECRET_43, TEAM, null]))
+    .digest("hex")}`;
+  fixture.tokens.set(row, {
+    identifier: row,
+    token: TEAM,
+    expires: "2099-01-01 00:00:00.000",
+    createdAt: new Date(),
+  });
+  const claim = creatingClaim();
+  const click = await clickJoin({ t: LINK_SECRET_43, invite: await inviteToken() }, claim);
+  expect(click.headers.get("location")).toBe(`${BASE}/login?error=Verification`);
+  expect(claim).not.toHaveBeenCalled();
+  expect(fixture.tokens.has(row)).toBe(true);
+  await noSession();
+});
+
+it("team invite: a link row naming another team is burned and seats nobody", async () => {
+  openInvites();
+  const row = await seedInviteLink();
+  const stored = fixture.tokens.get(row);
+  if (!stored) throw new Error("No seeded link");
+  stored["token"] = "subscription-other";
+  const claim = creatingClaim();
+  const click = await clickJoin({ t: LINK_SECRET_43, invite: await inviteToken(UNKNOWN) }, claim);
+  expect(click.headers.get("location")).toBe(`${BASE}/login?error=Verification`);
+  expect(claim).not.toHaveBeenCalled();
+  expect(fixture.tokens.has(row)).toBe(false);
+  await noSession();
 });

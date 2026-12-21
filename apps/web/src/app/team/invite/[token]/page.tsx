@@ -13,7 +13,8 @@ import {
   teamInviteMatchesEmail,
   verifyTeamInviteToken,
 } from "../../../../subscriptions/team-invite-token";
-import { acceptTeamInvite } from "../../actions";
+import { teamInviteSignInAvailable } from "../../../../subscriptions/team-invite-link";
+import { acceptTeamInvite, requestTeamInviteSignIn } from "../../actions";
 
 export const metadata: Metadata = {
   title: "Team invitation | egghead",
@@ -145,6 +146,16 @@ async function TeamInviteContent({
   ]);
   const status = firstParam(resolvedSearchParams.status);
   const error = firstParam(resolvedSearchParams.error);
+
+  // The one answer to every accepted link request, whoever the address is.
+  if (status === "check-email" && !currentUser?.id) {
+    return (
+      <InviteMessage
+        description="If this invitation is still open, we sent a link to the email address it was sent to. The link works once and expires in 24 hours. Nothing there? Check spam, or ask the team owner to invite you again."
+        title="Check your email"
+      />
+    );
+  }
   const alreadyClaimed = currentMembership?.subscriptionId === payload.subscriptionId;
 
   if (status === "paused" || (inviteDetails?.inviteState === "paused" && !alreadyClaimed)) {
@@ -179,6 +190,8 @@ async function TeamInviteContent({
   }
 
   const emailMatches = !currentUser?.id || teamInviteMatchesEmail(payload, currentUser.email ?? "");
+  // A copy-link invite names no address, so only an existing account can take it.
+  const offerLink = !currentUser?.id && payload.email !== undefined && teamInviteSignInAvailable();
   const callbackParams = new URLSearchParams({ callbackUrl: invitePath(token) });
   // The same gate the accept action enforces.
   const writesAllowed = teamWritesAllowed();
@@ -211,7 +224,43 @@ async function TeamInviteContent({
           </p>
         ) : null}
 
-        {currentUser?.id ? (
+        {error === "busy" ? (
+          <p
+            className="rounded-xl border border-rust bg-rust/10 px-4 py-3 text-sm font-extrabold text-rust"
+            role="alert"
+          >
+            We couldn’t send a link just now. Try again in a moment.
+          </p>
+        ) : null}
+        {error === "email-invite-only" ? (
+          <p
+            className="rounded-xl border border-rust bg-rust/10 px-4 py-3 text-sm font-extrabold text-rust"
+            role="alert"
+          >
+            This invite link isn’t tied to an email address. Sign in with your egghead account, or
+            ask the team owner to invite your email address.
+          </p>
+        ) : null}
+
+        {offerLink ? (
+          <div className="grid gap-3">
+            <form action={requestTeamInviteSignIn} className="grid gap-3">
+              <input name="token" type="hidden" value={token} />
+              <Button className="w-full" type="submit">
+                Email me a link to join
+              </Button>
+            </form>
+            <p className="text-center text-sm font-semibold text-muted-foreground">
+              We’ll send it to the address this invitation went to. Already have an egghead account?{" "}
+              <Link
+                className="underline decoration-border-strong underline-offset-4"
+                href={`/login?${callbackParams.toString()}`}
+              >
+                Sign in
+              </Link>
+            </p>
+          </div>
+        ) : currentUser?.id ? (
           <form action={acceptTeamInvite} className="grid gap-3">
             <input name="token" type="hidden" value={token} />
             <Button className="w-full" disabled={!writesAllowed || !emailMatches} type="submit">

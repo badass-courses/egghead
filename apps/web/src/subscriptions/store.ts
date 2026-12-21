@@ -62,6 +62,14 @@ const reductionSchema = z.object({
   retainedUserIds: z.array(idSchema).max(MAX_TEAM_SEATS),
 });
 
+/** Undo everything an invite claim wrote under the lock (team seats slice 4). */
+class InviteClaimRollback extends Error {
+  constructor(readonly status: "full" | "not-found" | "refused") {
+    super("Invite claim rolled back");
+    this.name = "InviteClaimRollback";
+  }
+}
+
 /** The routed ownership of the Stripe event being reconciled (see ownership-seam.ts). */
 export type ReconcileOwnership = { owner: Owner; stripeCustomerId: string | null };
 
@@ -449,6 +457,7 @@ export function createSubscriptionStore(
     run: (
       stored: StoredSubscription,
       save: (state: SubscriptionState, now: number) => Promise<void>,
+      transaction: Transaction,
     ) => Promise<T>,
   ) {
     const identity = await owned(subscriptionId);
@@ -468,9 +477,13 @@ export function createSubscriptionStore(
           )
             return { status: "not-found" } as const;
           const stored = await decodeLocked(transaction, locked);
-          return run(stored, async (state, now) => {
-            change = await persist(transaction, stored, state, now);
-          });
+          return run(
+            stored,
+            async (state, now) => {
+              change = await persist(transaction, stored, state, now);
+            },
+            transaction,
+          );
         });
       });
       announceCapacity(subscriptionId, change);
@@ -600,6 +613,41 @@ export function createSubscriptionStore(
         if (result.status === "assigned") await save(result.state, now);
         return { status: result.status };
       });
+    },
+    /**
+     * Invitee sign-in (slice 4): seat the invited address under the row lock.
+     * `resolveUser` runs inside the same transaction, after the lock and the
+     * row checks: it locks or creates the invitee and returns their id, or
+     * null to refuse. Assignment then follows the owner's own rules (status,
+     * period, capacity). Any refusal after `resolveUser` rolls back the user,
+     * organization and seat together, so a full team creates no account.
+     */
+    async claimInvitedSeat(input: {
+      subscriptionId: string;
+      resolveUser: (transaction: Transaction) => Promise<string | null>;
+    }) {
+      assertTeamWritesAllowed();
+      const subscriptionId = idSchema.parse(input.subscriptionId);
+      try {
+        return await command(subscriptionId, async (stored, save, transaction) => {
+          const now = clock();
+          if (!stripeSubscriptionGrantsAccess(stored.row.status))
+            return { status: "not-found" } as const;
+          const resolved = await input.resolveUser(transaction);
+          if (!resolved) throw new InviteClaimRollback("refused");
+          const userId = idSchema.parse(resolved);
+          const result = assignSubscriptionSeat(stored.state, stored.state.ownerId, userId, now);
+          // Already seated: nothing new was written for them, so keep it.
+          if (result.status === "already-assigned")
+            return { status: "already-assigned", userId } as const;
+          if (result.status !== "assigned") throw new InviteClaimRollback(result.status);
+          await save(result.state, now);
+          return { status: "assigned", userId } as const;
+        });
+      } catch (error) {
+        if (error instanceof InviteClaimRollback) return { status: error.status } as const;
+        throw error;
+      }
     },
     async removeSeat(input: z.infer<typeof commandSchema>) {
       assertTeamWritesAllowed();

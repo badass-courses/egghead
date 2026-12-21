@@ -12,8 +12,12 @@ export type SignupLinkEmailKind =
  * note with Support's address, and no link or token of any kind.
  */
 export type SignupStartEmailKind = SignupLinkEmailKind | "payment_received";
-/** Start emails plus the welcome sent once a native signup's seat is saved. */
-export type SignupEmailKind = SignupStartEmailKind | "welcome";
+/** An email-scoped team invite's sign-in (team seats slice 4): an existing
+ * account gets an ordinary sign-in link back to the invite; a first-time
+ * invitee gets a link whose click creates the account and takes the seat. */
+export type TeamInviteEmailKind = "team_invite_sign_in" | "team_invite_join";
+/** Start emails, the welcome sent once a native signup's seat is saved, and team invite links. */
+export type SignupEmailKind = SignupStartEmailKind | "welcome" | TeamInviteEmailKind;
 
 export const SIGNUP_SUPPORT_EMAIL = "support@egghead.io";
 
@@ -46,6 +50,16 @@ const COPY: Record<
     subject: "Continue to your egghead membership",
     lead: "Use this link to continue to checkout for your egghead membership.",
     action: "Continue to checkout",
+  },
+  team_invite_sign_in: {
+    subject: "Join your egghead team",
+    lead: "Use this link to sign in to egghead and accept your team seat. It works once and expires in 24 hours.",
+    action: "Sign in and join your team",
+  },
+  team_invite_join: {
+    subject: "Join your egghead team",
+    lead: "Use this link to join your egghead team. It creates your egghead account with this email address. It works once and expires in 24 hours.",
+    action: "Join your team",
   },
   welcome: {
     subject: "Welcome to egghead",

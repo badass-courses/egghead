@@ -1,0 +1,313 @@
+// Invitee sign-in (team seats slice 4) on real MySQL: the link row's binding,
+// the seat claim that creates the account under the team's row lock, and the
+// mint. Run with pnpm subscription:team-proof:mysql-test, which pushes the
+// schema first, on an empty loopback *_test database.
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
+import { assertLocalDockerDatabaseUrl, getEggheadMysqlPool } from "../src/db/local-docker";
+import { closeEggheadDatabase } from "../src/db/adapter";
+import { AUTH_QUERY_FINGERPRINTS } from "../src/db/auth-query-fingerprints";
+import { ConsumedTeamInviteLink } from "../src/server/login-only-token";
+import type { SignupRoute } from "../src/signup/signup-route";
+import { getMembershipDatabase } from "../src/subscriptions/database";
+import type { SubscriptionState } from "../src/subscriptions/lifecycle";
+import { createSubscriptionStore } from "../src/subscriptions/store";
+import { claimTeamInviteSeat } from "../src/subscriptions/team-invite-claim";
+import {
+  issueTeamInviteLink,
+  teamInviteLinkIdentifier,
+  type BoundTeamInvite,
+} from "../src/subscriptions/team-invite-link";
+
+vi.mock("../src/db/auth-database", () => ({
+  getAuthMysqlPool: () => {
+    localOnly();
+    return getEggheadMysqlPool();
+  },
+}));
+vi.mock("../src/subscriptions/write-policy", async (original) => ({
+  ...(await original<object>()),
+  assertTeamWritesAllowed: () => localOnly(),
+}));
+
+function localOnly() {
+  const url = process.env["SUBSCRIPTION_MYSQL_URL"];
+  assert.ok(url && url === process.env["DATABASE_URL"]);
+  const target = assertLocalDockerDatabaseUrl(url);
+  assert.ok(target.runtime === "local" && target.database.endsWith("_test"));
+}
+beforeAll(async () => {
+  vi.stubEnv("DATABASE_URL", process.env["SUBSCRIPTION_MYSQL_URL"]);
+  vi.stubEnv("EGGHEAD_RUNTIME", "local");
+  vi.stubEnv("AUTH_SECRET", "synthetic-auth-secret-for-local-mysql-only-0123456789");
+  vi.stubEnv("STRIPE_SECRET_TOKEN", "sk_test_synthetic");
+  localOnly();
+  await pool().query(
+    "INSERT IGNORE INTO egghead_MerchantAccount (id, label, identifier, status) VALUES ('invite-account', 'stripe', 'invite-stripe', 1)",
+  );
+});
+afterAll(async () => {
+  await closeEggheadDatabase();
+  vi.unstubAllEnvs();
+});
+
+const pool = () => getEggheadMysqlPool();
+const RUN = `inv${Date.now().toString(36)}`;
+let sequence = 0;
+const rowsSchema = z.array(z.record(z.string(), z.unknown()));
+async function rows(sql: string, values: unknown[] = []) {
+  const [result] = await pool().query(sql, values);
+  return rowsSchema.parse(result);
+}
+const store = () => createSubscriptionStore(getMembershipDatabase(), Date.now, async () => true);
+
+/** A paid CourseBuilder team with `seats` seats, its owner seated. */
+async function team(seats: number) {
+  const n = `${RUN}-${++sequence}`;
+  const ownerId = `owner-${n}`;
+  const subscriptionId = `subscription-${n}`;
+  const organizationId = `organization-${n}`;
+  await pool().query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [
+    ownerId,
+    `owner-${n}@example.invalid`,
+  ]);
+  await pool().query("INSERT INTO egghead_Organization (id, name) VALUES (?, ?)", [
+    organizationId,
+    `Invite team ${n}`,
+  ]);
+  await pool().query(
+    "INSERT INTO egghead_MerchantCustomer (id, userId, merchantAccountId, identifier) VALUES (?, ?, 'invite-account', ?)",
+    [`customer-${n}`, ownerId, `cus_${n}`],
+  );
+  await pool().query(
+    "INSERT INTO egghead_MerchantSubscription (id, merchantAccountId, identifier, merchantCustomerId, merchantProductId) VALUES (?, 'invite-account', ?, ?, 'invite-product')",
+    [`merchant-${n}`, `sub_${n}`, `customer-${n}`],
+  );
+  const now = Date.now();
+  const state: SubscriptionState = {
+    ownerId,
+    kind: "team",
+    seats,
+    status: "active",
+    currentPeriodEnd: Math.floor(now / 1000) + 30 * 24 * 3600,
+    assignments: [{ userId: ownerId, assignedAt: now - 1000 }],
+    revision: null,
+    reduction: null,
+  };
+  await pool().query(
+    "INSERT INTO egghead_Subscription (id, organizationId, productId, merchantSubscriptionId, status, fields) VALUES (?, ?, 'invite-product', ?, 'active', ?)",
+    [
+      subscriptionId,
+      organizationId,
+      `merchant-${n}`,
+      JSON.stringify({ ownerId, seats, membershipKind: "team", membershipState: state }),
+    ],
+  );
+  return { subscriptionId, ownerId, email: `invitee-${n}@example.invalid`, n };
+}
+
+async function seated(subscriptionId: string) {
+  const [row] = await rows("SELECT fields FROM egghead_Subscription WHERE id = ?", [
+    subscriptionId,
+  ]);
+  const fields = z
+    .object({
+      membershipState: z.object({ assignments: z.array(z.object({ userId: z.string() })) }),
+    })
+    .parse(row?.["fields"]);
+  return fields.membershipState.assignments.map((a) => a.userId);
+}
+const usersWith = async (email: string) =>
+  (await rows("SELECT id, email FROM egghead_User WHERE LOWER(email) = LOWER(?)", [email])).map(
+    (row) => z.string().parse(row["id"]),
+  );
+
+function deps(route: SignupRoute, suppressed = false) {
+  return {
+    route: async () => route,
+    claim: (input: Parameters<ReturnType<typeof store>["claimInvitedSeat"]>[0]) =>
+      store().claimInvitedSeat(input),
+    isSuppressed: async () => suppressed,
+    newUserId: () => randomUUID(),
+    now: () => new Date(),
+  };
+}
+const cbNew: SignupRoute = { kind: "cb_new" };
+
+describe("invitee link binding", () => {
+  it("opens only for the exact secret, subscription and address, once", async () => {
+    const t = await team(3);
+    const invite: BoundTeamInvite = { subscriptionId: t.subscriptionId, email: t.email };
+    const secret = await issueTeamInviteLink(pool(), { ...invite, now: new Date() });
+    const now = new Date();
+    // Another address or another team finds no row and leaves the real one intact.
+    expect(
+      await ConsumedTeamInviteLink.consume(
+        secret,
+        { ...invite, email: "other@example.invalid" },
+        now,
+      ),
+    ).toBeNull();
+    expect(
+      await ConsumedTeamInviteLink.consume(
+        secret,
+        { ...invite, subscriptionId: "subscription-other" },
+        now,
+      ),
+    ).toBeNull();
+    const consumed = await ConsumedTeamInviteLink.consume(secret, invite, now);
+    expect(consumed?.invite).toEqual(invite);
+    // A replay finds the burned row.
+    expect(await ConsumedTeamInviteLink.consume(secret, invite, now)).toBeNull();
+    // The stored row never names the address.
+    expect(
+      await rows("SELECT identifier FROM egghead_VerificationToken WHERE identifier LIKE ?", [
+        `%${t.email}%`,
+      ]),
+    ).toEqual([]);
+  });
+
+  it("refuses an expired link and a row whose token names another team, burning both", async () => {
+    const t = await team(3);
+    const invite: BoundTeamInvite = { subscriptionId: t.subscriptionId, email: t.email };
+    const stale = await issueTeamInviteLink(pool(), {
+      ...invite,
+      now: new Date(Date.now() - 25 * 3600 * 1000),
+    });
+    expect(await ConsumedTeamInviteLink.consume(stale, invite, new Date())).toBeNull();
+    const forged = "forged-secret-value";
+    const identifier = teamInviteLinkIdentifier(forged, invite);
+    await pool().execute(AUTH_QUERY_FINGERPRINTS.createToken, [
+      identifier,
+      "subscription-other",
+      new Date(Date.now() + 3600 * 1000),
+    ]);
+    expect(await ConsumedTeamInviteLink.consume(forged, invite, new Date())).toBeNull();
+    expect(
+      await rows("SELECT identifier FROM egghead_VerificationToken WHERE identifier = ?", [
+        identifier,
+      ]),
+    ).toEqual([]);
+  });
+});
+
+describe("invitee seat claim", () => {
+  it("creates the invited account with its personal organization and seats it, then mints once", async () => {
+    const t = await team(3);
+    const invite = { subscriptionId: t.subscriptionId, email: t.email };
+    const result = await claimTeamInviteSeat(invite, deps(cbNew));
+    assert.ok("userId" in result);
+    expect(result.status).toBe("assigned");
+    expect(await usersWith(t.email)).toEqual([result.userId]);
+    expect(await seated(t.subscriptionId)).toContain(result.userId);
+    expect(
+      await rows("SELECT id FROM egghead_OrganizationMembership WHERE userId = ?", [result.userId]),
+    ).not.toEqual([]);
+    const secret = await issueTeamInviteLink(pool(), { ...invite, now: new Date() });
+    const consumed = await ConsumedTeamInviteLink.consume(secret, invite, new Date());
+    assert.ok(consumed);
+    const minted = await ConsumedTeamInviteLink.mint(consumed, result.userId, new Date());
+    expect(minted?.email).toBe(t.email);
+    await expect(
+      ConsumedTeamInviteLink.mint(consumed, result.userId, new Date()),
+    ).rejects.toThrow();
+    // A second claim for the same address is the same account, already seated.
+    expect(await claimTeamInviteSeat(invite, deps(cbNew))).toEqual({
+      status: "already-assigned",
+      userId: result.userId,
+    });
+    expect(await usersWith(t.email)).toEqual([result.userId]);
+  });
+
+  it("reuses an existing account with exactly the invited address, and signs it in", async () => {
+    const t = await team(3);
+    const existing = `existing-${t.n}`;
+    await pool().query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [existing, t.email]);
+    const invite = { subscriptionId: t.subscriptionId, email: t.email };
+    expect(await claimTeamInviteSeat(invite, deps({ kind: "existing_cb_account" }))).toEqual({
+      status: "assigned",
+      userId: existing,
+    });
+    expect(await usersWith(t.email)).toEqual([existing]);
+    const secret = await issueTeamInviteLink(pool(), { ...invite, now: new Date() });
+    const consumed = await ConsumedTeamInviteLink.consume(secret, invite, new Date());
+    assert.ok(consumed);
+    expect((await ConsumedTeamInviteLink.mint(consumed, existing, new Date()))?.email).toBe(
+      t.email,
+    );
+  });
+
+  // Login-only sign-in refuses a stored address that is not canonical, so a
+  // seat for one would be taken by an account that cannot sign in.
+  it("refuses an account the email column only folds onto the invited address", async () => {
+    const t = await team(3);
+    const existing = `existing-${t.n}`;
+    await pool().query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [
+      existing,
+      t.email.replace("invitee", "Invitee"),
+    ]);
+    const before = await seated(t.subscriptionId);
+    expect(
+      await claimTeamInviteSeat(
+        { subscriptionId: t.subscriptionId, email: t.email },
+        deps({ kind: "existing_cb_account" }),
+      ),
+    ).toEqual({ status: "refused" });
+    expect(await usersWith(t.email)).toEqual([existing]);
+    expect(await seated(t.subscriptionId)).toEqual(before);
+  });
+
+  it("never mints for an account whose address is not the invite's", async () => {
+    const t = await team(3);
+    const invite = { subscriptionId: t.subscriptionId, email: t.email };
+    const secret = await issueTeamInviteLink(pool(), { ...invite, now: new Date() });
+    const consumed = await ConsumedTeamInviteLink.consume(secret, invite, new Date());
+    assert.ok(consumed);
+    expect(await ConsumedTeamInviteLink.mint(consumed, t.ownerId, new Date())).toBeNull();
+  });
+
+  it.each([
+    ["a full team", 1, cbNew, false, "full"],
+    ["a suppressed address", 3, cbNew, true, "refused"],
+    [
+      "an account that vanished since the route read",
+      3,
+      { kind: "existing_cb_account" },
+      false,
+      "refused",
+    ],
+  ] as const)(
+    "rolls back the account and seat for %s",
+    async (_, seats, route, suppressed, status) => {
+      const t = await team(seats);
+      const before = await seated(t.subscriptionId);
+      expect(
+        await claimTeamInviteSeat(
+          { subscriptionId: t.subscriptionId, email: t.email },
+          deps(route, suppressed),
+        ),
+      ).toEqual({ status });
+      expect(await usersWith(t.email)).toEqual([]);
+      expect(await seated(t.subscriptionId)).toEqual(before);
+    },
+  );
+
+  it("seats nobody for a Rails route or a missing team", async () => {
+    const t = await team(3);
+    expect(
+      await claimTeamInviteSeat(
+        { subscriptionId: t.subscriptionId, email: t.email },
+        deps({ kind: "rails", reason: "suppressed" }),
+      ),
+    ).toEqual({ status: "refused" });
+    expect(
+      await claimTeamInviteSeat(
+        { subscriptionId: "subscription-missing", email: t.email },
+        deps(cbNew),
+      ),
+    ).toEqual({ status: "not-found" });
+    expect(await usersWith(t.email)).toEqual([]);
+  });
+});

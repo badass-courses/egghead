@@ -1,0 +1,175 @@
+import { admitLoginOnlyRequest } from "../coursebuilder/login-only-response-floor";
+import {
+  deferLoginOnlyDelivery,
+  deferLoginOnlyToken,
+  withLoginOnlyDeferredWork,
+} from "../coursebuilder/login-only-deferred-work";
+import { sendEmail } from "../coursebuilder/email-delivery";
+import { getAuthMysqlPool } from "../db/auth-database";
+import { getEnv } from "../env";
+import { existingUserId, issueSignInLink } from "../signup/signin-link";
+import { signupEmail, type TeamInviteEmailKind } from "../signup/signup-emails";
+import type { SignupRoute } from "../signup/signup-route";
+import { mysqlSignupRouteReaders, resolvePaidSignupRoute } from "../signup/signup-route";
+import { getMembershipSqlClient } from "./database";
+import type { InviteSeatState } from "./lifecycle";
+import { getSubscriptionStore } from "./store";
+import { getTeamInviteDetails, getTeamMembershipForUser } from "./team";
+import {
+  issueTeamInviteLink,
+  teamInviteJoinUrl,
+  teamInvitePath,
+  type BoundTeamInvite,
+} from "./team-invite-link";
+
+// Every alarm line ends in `alert=<code>`, so one log monitor covers them all.
+// Value-free: no address, token or cause. The reason is a fixed route code.
+export const TEAM_INVITE_SIGNIN_FAILURE =
+  "[team] Invitee sign-in request failed alert=team-invite-signin-failed";
+export const TEAM_INVITE_EMAIL_FAILURE =
+  "[team] Invitee sign-in email failed alert=team-invite-email-failed";
+export const TEAM_INVITE_HELD = "[team] Invitee sign-in held for Support alert=team-invite-held";
+
+export type TeamInviteSignInPlan = { readonly kind: TeamInviteEmailKind; readonly url: string };
+
+export type TeamInviteSignInDeps = {
+  /** The invite's seat state, null when the team is gone or not CourseBuilder's. */
+  readonly inviteState: (subscriptionId: string) => Promise<InviteSeatState | null>;
+  /** The identity route for the invited address. */
+  readonly route: (emailNormalized: string) => Promise<SignupRoute>;
+  readonly existingUserId: (emailNormalized: string) => Promise<string | null>;
+  /** This user already holds a seat on this team: the invite was accepted. */
+  readonly holdsSeat: (userId: string, subscriptionId: string) => Promise<boolean>;
+  readonly issueSignInLink: (input: {
+    readonly userId: string;
+    readonly now: Date;
+  }) => Promise<string>;
+  readonly issueInviteLink: (input: BoundTeamInvite & { readonly now: Date }) => Promise<string>;
+  readonly now: () => Date;
+};
+
+/** Where an existing account's sign-in link lands: back on its invite. */
+function signInUrl(origin: string, secret: string, inviteToken: string) {
+  const url = new URL("/signin/link", origin);
+  url.searchParams.set("t", secret);
+  url.searchParams.set("next", teamInvitePath(inviteToken));
+  return url.href;
+}
+
+/**
+ * Off the request path: choose the one email an email-scoped invite gets, or
+ * none. The browser already has its neutral response, so a tombstone, a gone
+ * seat, an accepted invite and a sent link look the same from outside.
+ *
+ * - The seat must still be open on a CourseBuilder-owned team.
+ * - A Rails route sends nothing. A tombstone is silent; any other Rails
+ *   reason logs a fixed line for Support.
+ * - An existing account that already holds this seat gets nothing; any other
+ *   gets an ordinary single-use sign-in link back to the invite.
+ * - A first-time invitee gets a single-use link bound to this invite.
+ */
+export async function planTeamInviteSignIn(
+  input: {
+    readonly inviteToken: string;
+    readonly invite: BoundTeamInvite;
+    readonly origin: string;
+  },
+  deps: TeamInviteSignInDeps,
+): Promise<TeamInviteSignInPlan | null> {
+  if ((await deps.inviteState(input.invite.subscriptionId)) !== "open") return null;
+  const route = await deps.route(input.invite.email);
+  if (route.kind === "rails") {
+    if (route.reason !== "suppressed") console.warn(TEAM_INVITE_HELD, { reason: route.reason });
+    return null;
+  }
+  const now = deps.now();
+  if (route.kind === "existing_cb_account") {
+    const userId = await deps.existingUserId(input.invite.email);
+    if (!userId || (await deps.holdsSeat(userId, input.invite.subscriptionId))) return null;
+    const secret = await deps.issueSignInLink({ userId, now });
+    return { kind: "team_invite_sign_in", url: signInUrl(input.origin, secret, input.inviteToken) };
+  }
+  const secret = await deps.issueInviteLink({ ...input.invite, now });
+  return {
+    kind: "team_invite_join",
+    url: teamInviteJoinUrl(input.origin, input.inviteToken, secret),
+  };
+}
+
+export type TeamInviteSignInSend = (plan: TeamInviteSignInPlan, to: string) => Promise<void>;
+
+/** Postmark through the shared delivery path, which re-checks suppression. */
+export const sendTeamInviteSignInEmail: TeamInviteSignInSend = async (plan, to) => {
+  const from = getEnv("POSTMARK_FROM_EMAIL") ?? "egghead <no-reply@egghead.local>";
+  await sendEmail(signupEmail({ kind: plan.kind, to, from, url: plan.url }), {
+    apiKey: getEnv("POSTMARK_API_KEY"),
+  });
+};
+
+/**
+ * The existing login-only limits: an admission slot (50 held per instance)
+ * taken before any identity work, and the response floor, released only after
+ * the bucket wait. Planning and delivery run in the bounded deferred pipeline
+ * after the response, so every accepted request returns the same way in about
+ * the same time. Returns "busy" when no slot is free; nothing is read or sent.
+ */
+export async function deferTeamInviteSignIn(
+  input: {
+    readonly inviteToken: string;
+    readonly invite: BoundTeamInvite;
+    readonly origin: string;
+  },
+  deps: () => TeamInviteSignInDeps,
+  send: TeamInviteSignInSend = sendTeamInviteSignInEmail,
+): Promise<"accepted" | "busy"> {
+  const finish = admitLoginOnlyRequest();
+  if (!finish) return "busy";
+  await withLoginOnlyDeferredWork(async () => {
+    try {
+      let planned: TeamInviteSignInPlan | null = null;
+      deferLoginOnlyToken(async () => {
+        try {
+          planned = await planTeamInviteSignIn(input, deps());
+        } catch {
+          console.error(TEAM_INVITE_SIGNIN_FAILURE);
+          return false;
+        }
+        return planned !== null;
+      });
+      deferLoginOnlyDelivery(async () => {
+        if (!planned) return;
+        try {
+          await send(planned, input.invite.email);
+        } catch {
+          console.error(TEAM_INVITE_EMAIL_FAILURE);
+        }
+      });
+    } finally {
+      await finish();
+    }
+  });
+  return "accepted";
+}
+
+const auth = () => getAuthMysqlPool("deferred-token");
+
+/** Production dependencies. Call only inside deferred work. */
+export function runtimeTeamInviteSignInDeps(): TeamInviteSignInDeps {
+  const sql = getMembershipSqlClient();
+  return {
+    inviteState: async (subscriptionId) => {
+      const details = await getTeamInviteDetails(subscriptionId);
+      if (!details) return null;
+      // Invites change who holds a seat, so they follow the same ownership seam as writes.
+      return (await getSubscriptionStore().owns({ subscriptionId })) ? details.inviteState : null;
+    },
+    route: (emailNormalized) =>
+      resolvePaidSignupRoute({ emailNormalized, now: Date.now() }, mysqlSignupRouteReaders(sql)),
+    existingUserId: (emailNormalized) => existingUserId(auth(), emailNormalized),
+    holdsSeat: async (userId, subscriptionId) =>
+      (await getTeamMembershipForUser(userId))?.subscriptionId === subscriptionId,
+    issueSignInLink: (input) => issueSignInLink(auth(), input),
+    issueInviteLink: (input) => issueTeamInviteLink(auth(), input),
+    now: () => new Date(),
+  };
+}
