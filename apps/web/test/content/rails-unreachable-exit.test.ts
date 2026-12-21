@@ -1219,6 +1219,96 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
       expect(store.subscriptions).toHaveLength(0);
     },
   );
+  // PR 230 r3 (Astra B2): the start stamps a lapsed clearance on the session,
+  // so fulfilment routes again even when the old customer no longer shows up.
+  async function stampedOrder() {
+    const store = lapsedReturner();
+    const orders = simulateBuilder();
+    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+      "redirect " + session.url,
+    );
+    const [hosted] = orders.values();
+    if (!hosted) throw new Error("Checkout did not reach Builder");
+    expect(ports.individual.mock.calls.map(([input]) => input.lapsedReturner)).toEqual([true]);
+    expect(hosted.metadata).toMatchObject({ egghead_lapsed_returner: "1" });
+    // The stamp stays on the session; renewals never see it.
+    expect(hosted.subscription_data.metadata).not.toHaveProperty("egghead_lapsed_returner");
+    const order = paidOrder(hosted, 1, 15000, 15000);
+    // The Rails customer has vanished from the email lookup: history reads none.
+    store.customers.mockResolvedValue({ data: [], has_more: false });
+    store.history.mockImplementation(async () => ({
+      data: [order.expanded.subscription],
+      has_more: false,
+    }));
+    return { store, ...order };
+  }
+  it.each(["live", "suppressed"] as const)(
+    "a stamped session whose history vanished still routes: Rails (%s) holds it with no grant",
+    async (reason) => {
+      const { store, signed, expanded, snapshot } = await stampedOrder();
+      railsAliveAgain(reason);
+      await expect(fulfillMembershipCheckout(signed, snapshot, expanded)).rejects.toThrow(
+        "Checkout needs billing review",
+      );
+      expect(store.subscriptions).toHaveLength(0);
+    },
+  );
+  it("a stamped session whose history vanished holds when the index is unavailable", async () => {
+    const { store, signed, expanded, snapshot } = await stampedOrder();
+    ports.identity.mockImplementation(() =>
+      readers(Date.now() - 72 * 60 * 60 * 1000 - 60_000, true),
+    );
+    await expect(fulfillMembershipCheckout(signed, snapshot, expanded)).rejects.toThrow(
+      "Checkout needs billing review",
+    );
+    expect(store.subscriptions).toHaveLength(0);
+  });
+  it("a stamped session whose history vanished fulfils when routing still clears", async () => {
+    const { store, signed, expanded, snapshot } = await stampedOrder();
+    ports.identity.mockClear();
+    const done = await fulfillMembershipCheckout(signed, snapshot, expanded);
+    expect(done.userId).toBe(buyer.id);
+    expect(store.subscriptions).toHaveLength(1);
+    expect(ports.identity).toHaveBeenCalled();
+  });
+  it("an ordinary session is unstamped and fulfils without routing", async () => {
+    const store = commerceStore();
+    const orders = simulateBuilder();
+    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+      "redirect " + session.url,
+    );
+    const [hosted] = orders.values();
+    if (!hosted) throw new Error("Checkout did not reach Builder");
+    expect(ports.individual.mock.calls.map(([input]) => input.lapsedReturner)).toEqual([undefined]);
+    expect(hosted.metadata).not.toHaveProperty("egghead_lapsed_returner");
+    const { signed, expanded, snapshot } = paidOrder(hosted, 1, 15000, 15000);
+    store.history.mockResolvedValue({ data: [expanded.subscription], has_more: false });
+    railsAliveAgain("live");
+    ports.identity.mockClear();
+    const done = await fulfillMembershipCheckout(signed, snapshot, expanded);
+    expect(done.userId).toBe(buyer.id);
+    expect(ports.identity).not.toHaveBeenCalled();
+  });
+  // PR 230 r3 (Opus 1): fulfilment routes on the account's stored address,
+  // as the start did, never a Stripe customer email that drifted since.
+  it("a drifted Stripe customer email does not refuse a paid lapsed buyer", async () => {
+    const store = lapsedReturner();
+    const orders = simulateBuilder();
+    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+      "redirect " + session.url,
+    );
+    const [hosted] = orders.values();
+    if (!hosted) throw new Error("Checkout did not reach Builder");
+    const { signed, expanded, snapshot } = paidOrder(hosted, 1, 15000, 15000);
+    store.history.mockImplementation(async (query) => ({
+      data: query?.customer === railsCustomer ? [endedRailsPlan] : [expanded.subscription],
+      has_more: false,
+    }));
+    const drifted = { ...expanded, customer: { ...customer, email: "drifted@example.invalid" } };
+    const done = await fulfillMembershipCheckout(signed, snapshot, drifted);
+    expect(done.userId).toBe(buyer.id);
+    expect(store.subscriptions).toHaveLength(1);
+  });
   it("a signed-in buyer whose address names another CB account is refused", async () => {
     const store = lapsedReturner();
     // The exact stored row for this address belongs to someone else.

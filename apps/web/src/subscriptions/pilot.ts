@@ -35,6 +35,7 @@ async function billingHistory(
   email: string,
   customerId?: string,
   paidSubscriptionId?: string,
+  reserveCustomer = false,
 ): Promise<BillingHistory> {
   const overlap = { kind: "overlap" } as const;
   const ids = new Set<string>();
@@ -55,7 +56,9 @@ async function billingHistory(
   if (match.has_more) return overlap;
   for (const customer of match.data) ids.add(customer.id);
   // Very large histories and incomplete reads require review before checkout.
-  if (ids.size > 10) return overlap;
+  // A checkout that will create the buyer's customer counts it now, so its
+  // fulfilment read (which includes that customer) sees no more than this.
+  if (ids.size + (reserveCustomer ? 1 : 0) > 10) return overlap;
   const histories = await Promise.all(
     Array.from(ids, async (customer) => ({
       customer,
@@ -139,7 +142,14 @@ export async function billingOverlap(
   customerId?: string,
   paidSubscriptionId?: string,
 ): Promise<"none" | "ended" | "overlap"> {
-  const history = await billingHistory(stripe, email, customerId, paidSubscriptionId);
+  // No customer yet means the checkout will create one: reserve its slot.
+  const history = await billingHistory(
+    stripe,
+    email,
+    customerId,
+    paidSubscriptionId,
+    customerId === undefined,
+  );
   if (history.kind !== "ended") return history.kind;
   const owing = await Promise.all(
     Array.from(history.customers, (customer) => stillOwes(stripe, customer)),

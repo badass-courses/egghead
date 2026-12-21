@@ -1,7 +1,26 @@
 import { expect, it, vi } from "vitest";
 
-vi.mock("../../src/subscriptions/database", () => ({ getMembershipSqlClient: vi.fn() }));
+vi.mock("../../src/subscriptions/database", () => ({
+  getMembershipDatabase: vi.fn(),
+  getMembershipSqlClient: vi.fn(),
+}));
+const route = vi.hoisted(() => ({ next: null as unknown }));
+vi.mock("../../src/signup/signup-route", async (original) => {
+  const real = await original<typeof import("../../src/signup/signup-route")>();
+  return {
+    ...real,
+    // A route kind this build doesn't know, injected for one call only.
+    resolveMembershipIdentity: async (
+      ...input: Parameters<typeof real.resolveMembershipIdentity>
+    ) => {
+      const next = route.next;
+      route.next = null;
+      return next === null ? real.resolveMembershipIdentity(...input) : next;
+    },
+  };
+});
 import {
+  checkoutBilling,
   checkoutBillingRefused,
   lapsedReturnerCleared,
   type LapsedReturnerReaders,
@@ -235,4 +254,109 @@ it("no egghead history never consults routing", async () => {
   await expect(
     checkoutBillingRefused(stripeWith([railsPlan]), email, guest, { readers: () => failing, now }),
   ).rejects.toThrow("suppression_read_failed");
+});
+
+it("an unknown route kind at runtime never clears", async () => {
+  route.next = { kind: "some_future_route" };
+  expect(await lapsedReturnerCleared(email, guest, readers(), now)).toBe(false);
+  route.next = { kind: "some_future_route" };
+  expect(await lapsedReturnerCleared(email, signedIn, readers(own), now)).toBe(false);
+});
+
+// PR 230 r3 (Astra B1): a checkout that will create the buyer's customer
+// reserves its slot, so a start that clears at the ceiling can't refuse
+// after payment.
+function historyOf(count: number, paid?: object) {
+  const customers = Array.from({ length: count }, (_, index) => ({ id: `cus_rails_${index}` }));
+  const stripe = stripeWith([]);
+  Object.assign(stripe.customers, {
+    list: async () => ({ data: customers, has_more: false }),
+  });
+  Object.assign(stripe.subscriptions, {
+    list: async (query: { customer: string }) => ({
+      data:
+        query.customer === "cus_new"
+          ? paid
+            ? [paid]
+            : []
+          : [{ ...railsPlan, id: `sub_${query.customer}`, customer: query.customer }],
+      has_more: false,
+    }),
+  });
+  return stripe;
+}
+it.each([
+  [9, "lapsed"],
+  [10, "refused"],
+] as const)(
+  "%i historical customers: the start and its fulfilment agree (%s)",
+  async (count, expected) => {
+    const paid = { ...railsPlan, id: "sub_cb", customer: "cus_new", status: "active" };
+    const clear = () => readers({ hits: lapsedHit });
+    const start = await checkoutBilling(historyOf(count), email, guest, { readers: clear, now });
+    expect(start).toBe(expected);
+    // Fulfilment reads the new guest customer too: count + 1.
+    const fulfilment = await checkoutBilling(historyOf(count, paid), email, guest, {
+      customerId: "cus_new",
+      paidSubscriptionId: "sub_cb",
+      readers: clear,
+      now,
+    });
+    if (expected === "lapsed") expect(fulfilment).toBe("lapsed");
+    // The read ceiling itself is unchanged: 11 customers at fulfilment refuse.
+    const over = await checkoutBilling(historyOf(10, paid), email, guest, {
+      customerId: "cus_new",
+      paidSubscriptionId: "sub_cb",
+      readers: clear,
+      now,
+    });
+    expect(over).toBe("refused");
+  },
+);
+it("a signed-in start with its own customer reserves nothing", async () => {
+  const account = readers({ hits: lapsedHit, ...own });
+  const stripe = historyOf(9);
+  // Its own customer is already one of the ten.
+  expect(
+    await checkoutBilling(stripe, email, signedIn, {
+      customerId: "cus_new",
+      readers: () => account,
+      now,
+    }),
+  ).toBe("lapsed");
+});
+
+// PR 230 r3 (Astra B2): what the start stamps, and what a stamped fulfilment
+// does when the old history no longer shows up.
+it("the start answers lapsed only for a routed clearance", async () => {
+  const clear = () => readers({ hits: lapsedHit });
+  expect(
+    await checkoutBilling(stripeWith([railsPlan]), email, guest, { readers: clear, now }),
+  ).toBe("lapsed");
+  expect(await checkoutBilling(stripeWith([]), email, guest, { readers: clear, now })).toBe(
+    "clear",
+  );
+});
+it("a stamped fulfilment routes even when the history now reads none", async () => {
+  const paid = { ...railsPlan, id: "sub_cb", customer: "cus_cb", status: "active", ended_at: null };
+  const stripe = stripeWith([]);
+  Object.assign(stripe.customers, { list: async () => ({ data: [], has_more: false }) });
+  Object.assign(stripe.subscriptions, {
+    list: async () => ({ data: [paid], has_more: false }),
+  });
+  const read = { customerId: "cus_cb", paidSubscriptionId: "sub_cb", now };
+  const live = readers({ hits: [{ railsUserId: "105", hasLiveRailsSubscription: true }], ...own });
+  const stale = readers({ completedAt: now - 72 * 60 * 60 * 1000 - 1, ...own });
+  const lapsed = readers({ hits: lapsedHit, ...own });
+  const answers = await Promise.all(
+    [live, stale, lapsed].map((routed) =>
+      checkoutBilling(stripe, email, signedIn, { ...read, stamped: true, readers: () => routed }),
+    ),
+  );
+  expect(answers).toEqual(["refused", "refused", "lapsed"]);
+  // Unstamped, the same read is an ordinary checkout and never routes.
+  const failing = readers({ failSuppression: true });
+  expect(await checkoutBilling(stripe, email, signedIn, { ...read, readers: () => failing })).toBe(
+    "clear",
+  );
 });

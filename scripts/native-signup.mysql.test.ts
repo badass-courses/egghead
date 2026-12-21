@@ -1699,13 +1699,27 @@ void test("guest port: a lapsed Rails payer's ended history opens a session only
         has_more: false,
       },
     };
-    const calls = { guests: 0, sessions: 0, railsWrites: 0, intent: "", email: "" };
+    const calls = {
+      guests: 0,
+      sessions: 0,
+      railsWrites: 0,
+      intent: "",
+      email: "",
+      customer: "",
+    };
+    // PR 230 r3 (Astra B1): one address with this many old Rails customers.
+    const crowd = (email: string) => {
+      const size = /^returner-crowd-(\d+)@/.exec(email)?.[1];
+      return size
+        ? Array.from({ length: Number(size) }, (_, index) => ({ id: `${railsCustomer}_${index}` }))
+        : [{ id: railsCustomer }];
+    };
     const refuseWrite = async () => {
       calls.railsWrites += 1;
       throw new Error("no Stripe customer write expected");
     };
     Object.assign(stripe.customers, {
-      list: async () => ({ data: [{ id: railsCustomer }], has_more: false }),
+      list: async (query: { email: string }) => ({ data: crowd(query.email), has_more: false }),
       search: async () => ({ data: [], has_more: false }),
       create: async (body: { email: string; metadata: Record<string, string> }) => {
         calls.guests += 1;
@@ -1713,7 +1727,7 @@ void test("guest port: a lapsed Rails payer's ended history opens a session only
         return { id: "cus_guest_new", email: body.email, metadata: body.metadata };
       },
       retrieve: async (id: string) =>
-        id === railsCustomer
+        id.startsWith(railsCustomer)
           ? { id, balance: 0 }
           : {
               id,
@@ -1728,14 +1742,20 @@ void test("guest port: a lapsed Rails payer's ended history opens a session only
     Object.assign(stripe.subscriptions, {
       list: async (query: { customer: string; status: string }) => {
         assert.equal(query.status, "all");
-        return { data: query.customer === railsCustomer ? [endedPlan] : [], has_more: false };
+        return {
+          data: query.customer.startsWith(railsCustomer)
+            ? [{ ...endedPlan, id: `sub_${query.customer}`, customer: query.customer }]
+            : [],
+          has_more: false,
+        };
       },
     });
     Object.assign(stripe.invoices, { list: async () => ({ data: [], has_more: false }) });
     const created = new Map<string, object>();
     Object.assign(stripe.checkout.sessions, {
-      create: async () => {
+      create: async (body: { customer: string }) => {
         calls.sessions += 1;
+        calls.customer = body.customer;
         const session = {
           id: `cs_test_returner_${calls.sessions}`,
           url: "https://checkout.stripe.com/synthetic",
@@ -1792,6 +1812,19 @@ void test("guest port: a lapsed Rails payer's ended history opens a session only
     const clear = await start("returner-clear@example.invalid");
     assert.equal(clear.result.kind, "opened");
     assert.deepEqual([clear.guests, clear.sessions], [1, 1]);
+    // The session is on the new guest customer, never an old Rails one.
+    assert.equal(calls.customer, "cus_guest_new");
+
+    // The tenth old customer: the guest customer this start would create
+    // needs the slot, so 9 opens and 10 refuses before any customer exists.
+    await indexed("returner-crowd-9@example.invalid", false);
+    const nine = await start("returner-crowd-9@example.invalid");
+    assert.equal(nine.result.kind, "opened");
+    assert.deepEqual([nine.guests, nine.sessions], [1, 1]);
+    await indexed("returner-crowd-10@example.invalid", false);
+    const ten = await start("returner-crowd-10@example.invalid");
+    assert.deepEqual(ten.result, { kind: "refused", reason: "billing-elsewhere" });
+    assert.deepEqual([ten.guests, ten.sessions], [0, 0]);
 
     const refusals: [string, () => Promise<unknown>][] = [
       ["returner-live@example.invalid", () => indexed("returner-live@example.invalid", true)],

@@ -191,7 +191,7 @@ carry `cbPaymentIntentFlag()`. ADR §11.2 says `payment_intent_data.metadata`, b
 subscription-mode Checkout does not accept `payment_intent_data`; subscription charges carry the
 customer, so they route by the customer marker anyway.
 
-Lapsed Rails payers (`checkoutBillingRefused`, `billingOverlap`, `lapsedReturnerCleared`). Only
+Lapsed Rails payers (`checkoutBilling`, `billingOverlap`, `lapsedReturnerCleared`). Only
 an individual fresh-customer checkout, signed-in or guest, can take an ended Rails history, at
 its start and again at fulfilment. Its Stripe history must hold no egghead subscription except
 `incomplete_expired` attempts and ended ones: `canceled` with `ended_at` set, on a customer other
@@ -207,6 +207,16 @@ only by an explicit list: a guest when the address routes to CB as new or linked
 account signs in instead), and a signed-in buyer only when the exact stored address is their own
 account. The purchase lands on a fresh CB customer, and nothing writes to the old Rails customer.
 A fulfilment that no longer clears refuses (signed in) or parks (guest), with no grant.
+
+Signed-in fulfilment reads the account's stored address, as the start did, never the Stripe
+customer's email. A signed-in start cleared this way stamps its Checkout session
+(`egghead_lapsed_returner=1`, server-set and on the session only, so renewals never see it); its
+fulfilment runs routing even if the old customers no longer show up and the history reads `none`,
+and holds with `checkout-billing-overlap` when routing refuses or the index is unavailable.
+Unstamped checkouts are unchanged. A guest needs no stamp: guest fulfilment routes every paid
+address before it creates any account. A checkout that will create the buyer's customer counts
+that customer against the 10-customer read ceiling at its start, so a start that clears can't
+refuse after payment for the customer it added.
 
 Team checkout, team fulfilment and every other caller keep `hasOverlappingBilling` strict: any
 egghead subscription but an expired attempt, ended or not, conflicts, and no invoice is read.

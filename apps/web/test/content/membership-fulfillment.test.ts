@@ -28,8 +28,13 @@ vi.mock("../../src/subscriptions/catalog", () => ({
 vi.mock("../../src/subscriptions/write-policy", () => ({
   assertMembershipWritesAllowed: () => {},
 }));
+// Fulfilment reads the buyer's stored address (PR 230 r3) before billing.
+const storedBuyer = { limit: async () => [{ email: "buyer@example.invalid" }] };
 vi.mock("../../src/subscriptions/database", () => ({
-  getMembershipDatabase: () => ({ transaction: calls.transaction }),
+  getMembershipDatabase: () => ({
+    transaction: calls.transaction,
+    select: () => ({ from: () => ({ where: () => storedBuyer }) }),
+  }),
 }));
 vi.mock("../../src/subscriptions/checkout-receipts", () => ({
   hasCheckoutReceipt: calls.announced,

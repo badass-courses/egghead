@@ -2288,3 +2288,121 @@ for (const [selection, duration, credit, swap] of [
     }
   });
 }
+
+// PR 230 r3 (Astra nit, Opus 2): a lapsed Rails payer's guest fulfilment, live,
+// through the real billing port (checkoutBillingRefused over a stubbed Stripe
+// with an ended Rails plan). Routing runs before any account is created, in
+// fulfillNativeSignupCheckout's pre-lock reads; so Rails alive since the start
+// parks with no user, seat or grant, and a retry can't park itself on an
+// account its own first attempt made.
+const { StripePaymentAdapter } = await import("@coursebuilder/commerce/stripe-provider");
+const { checkoutBillingRefused } = await import("../apps/web/src/subscriptions/lapsed-returner");
+const { EGGHEAD_STRIPE_CATALOGUE } = await import("../packages/core/src/egghead-catalogue");
+
+/** The same session with every livemode flag set, as a live delivery reads it. */
+function liveSession(buyer: Guest) {
+  const body = structuredClone(expanded(buyer));
+  body.livemode = true;
+  body.customer.livemode = true;
+  body.subscription.livemode = true;
+  for (const item of body.subscription.items.data) item.price.livemode = true;
+  return body;
+}
+function lapsedPort(buyer: Guest, liveInRails: boolean) {
+  const railsUserId = parseRailsUserId(railsId());
+  assert.ok(railsUserId);
+  const routed = deps({ hits: [{ railsUserId, hasLiveRailsSubscription: liveInRails }] });
+  const { stripe } = new StripePaymentAdapter({
+    stripeToken: "sk_test_synthetic",
+    stripeWebhookSecret: "synthetic",
+  });
+  const rails = "cus_rails_lapsed";
+  const item = {
+    data: [{ price: { product: EGGHEAD_STRIPE_CATALOGUE.products[0], id: "price_rails" } }],
+    has_more: false,
+  };
+  Object.assign(stripe.customers, {
+    list: async () => ({ data: [{ id: rails }], has_more: false }),
+    search: async () => ({ data: [], has_more: false }),
+    retrieve: async (id: string) => ({ id, balance: 0 }),
+  });
+  Object.assign(stripe.subscriptions, {
+    list: async (query: { customer: string }) => ({
+      data:
+        query.customer === rails
+          ? [
+              {
+                id: "sub_rails_lapsed",
+                customer: rails,
+                status: "canceled",
+                ended_at: Math.floor(Date.now() / 1000) - 86_400,
+                metadata: {},
+                items: item,
+              },
+            ]
+          : [
+              {
+                id: buyer.subscriptionId,
+                customer: buyer.customerId,
+                status: "active",
+                metadata: {},
+                items: item,
+              },
+            ],
+      has_more: false,
+    }),
+  });
+  Object.assign(stripe.invoices, { list: async () => ({ data: [], has_more: false }) });
+  const price = proFixturePrice("monthly");
+  return {
+    ...routed,
+    live: true,
+    env: {
+      ...process.env,
+      EGGHEAD_PRO_PRODUCT: proFixtureProduct.id,
+      EGGHEAD_PRO_MONTHLY_PRICE: price.id,
+    },
+    billingOverlap: (email: string, customer: string, subscription: string) =>
+      checkoutBillingRefused(
+        stripe,
+        email,
+        { kind: "guest" },
+        {
+          customerId: customer,
+          paidSubscriptionId: subscription,
+          readers: () => ({ ...routed.routeReaders, cbUserIdForEmail: async () => null }),
+        },
+      ),
+  };
+}
+void test("a lapsed guest whose address Rails took back since the start parks with no grant", async () => {
+  const buyer = await guest("lapsed-park");
+  const live = { ...signed(buyer), livemode: true };
+  await rejectsWith(
+    fulfilment.fulfillNativeSignupCheckout(
+      live,
+      snapshot(buyer),
+      liveSession(buyer),
+      lapsedPort(buyer, true),
+    ),
+    "signup-park-overlap",
+  );
+  assert.equal((await usersFor(buyer.email)).length, 0);
+  assert.equal((await state(buyer))?.["state"], "parked");
+  assert.equal(
+    (await rows("SELECT id FROM egghead_MerchantCustomer WHERE identifier = ?", [buyer.customerId]))
+      .length,
+    0,
+  );
+
+  // The control: routing still clears, so the same live delivery fulfils.
+  const cleared = await guest("lapsed-clear");
+  const done = await fulfilment.fulfillNativeSignupCheckout(
+    { ...signed(cleared), livemode: true },
+    snapshot(cleared),
+    liveSession(cleared),
+    lapsedPort(cleared, false),
+  );
+  assert.equal((await usersFor(cleared.email)).length, 1);
+  assert.equal((await subscriptionsFor(done.userId)).length, 1);
+});

@@ -43,7 +43,7 @@ export function lapsedReturnerReaders(
         .select({ id: users.id, email: users.email })
         .from(users)
         .where(eq(users.email, emailNormalized))
-        .limit(1);
+        .limit(5);
       return rows.find((row) => storedEmailIs(row.email, emailNormalized))?.id ?? null;
     },
   };
@@ -80,8 +80,9 @@ async function routeClears(
         (await readers.cbUserIdForEmail(emailNormalized)) === buyer.userId
       );
     default: {
+      // Compile-time exhaustiveness; an unknown kind at runtime never clears.
       const unhandled: never = route;
-      return unhandled;
+      return unhandled === null;
     }
   }
 }
@@ -124,33 +125,58 @@ export async function lapsedReturnerCleared(
   return routeClears(route, buyer, emailNormalized, readers);
 }
 
+/** The billing check's answer: `lapsed` is a clearance that needed routing. */
+export type CheckoutBilling = "refused" | "clear" | "lapsed";
+
 /**
  * The billing check for an individual fresh-customer checkout, at its start
- * and again at fulfilment, signed-in or guest. True refuses: live or owing
- * egghead billing, or an ended-only history that routing's checks do not
- * clear at this moment. Rails can come back alive between start and payment,
- * so fulfilment passes the paid subscription and asks again.
+ * and again at fulfilment, signed-in or guest:
+ * - `refused`: live or owing egghead billing, or a history routing's checks
+ *   do not clear at this moment;
+ * - `lapsed`: an ended-only history routing cleared. A signed-in start stamps
+ *   its session (LAPSED_RETURNER_MARK) so fulfilment routes again;
+ * - `clear`: no egghead billing, and no stamp.
+ * Rails can come back alive between start and payment, so fulfilment passes
+ * the paid subscription and asks again. A stamped session (`stamped`) routes
+ * even when the old customers no longer show up and the history reads
+ * `none`: the start's clearance rested on routing, so fulfilment's must too.
  *
  * Team checkout and every other caller use the strict hasOverlappingBilling.
  */
-export async function checkoutBillingRefused(
+export async function checkoutBilling(
   stripe: StripePaymentAdapter["stripe"],
   email: string,
   buyer: LapsedBuyer,
   options: {
     readonly customerId?: string | undefined;
     readonly paidSubscriptionId?: string | undefined;
-    /** Built only for an ended-only history: no other answer reads routing. */
+    /** Built only when routing runs: no other answer reads it. */
     readonly readers: () => LapsedReturnerReaders;
+    /** Fulfilment of a session its start stamped as a lapsed returner. */
+    readonly stamped?: boolean;
     readonly now?: number;
   },
-): Promise<boolean> {
+): Promise<CheckoutBilling> {
   const billing = await billingOverlap(
     stripe,
     email,
     options.customerId,
     options.paidSubscriptionId,
   );
-  if (billing !== "ended") return billing === "overlap";
-  return !(await lapsedReturnerCleared(email, buyer, options.readers(), options.now ?? Date.now()));
+  if (billing === "overlap") return "refused";
+  if (billing === "none" && !options.stamped) return "clear";
+  const cleared = await lapsedReturnerCleared(
+    email,
+    buyer,
+    options.readers(),
+    options.now ?? Date.now(),
+  );
+  return cleared ? "lapsed" : "refused";
+}
+
+/** True refuses: the guest ports' view of checkoutBilling. */
+export async function checkoutBillingRefused(
+  ...input: Parameters<typeof checkoutBilling>
+): Promise<boolean> {
+  return (await checkoutBilling(...input)) === "refused";
 }

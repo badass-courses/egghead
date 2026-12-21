@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { hasTeamMark, type VerifiedTeam } from "./team-fulfillment";
-import { checkoutBillingRefused, runtimeLapsedReturnerReaders } from "./lapsed-returner";
+import { checkoutBilling, runtimeLapsedReturnerReaders } from "./lapsed-returner";
+import { LAPSED_RETURNER_MARK } from "@egghead/core/membership-offer";
 import { hasImportedSubscriptionAccess } from "./status";
 import { getMembershipServices } from "./catalog";
 import { hasCheckoutReceipt } from "./checkout-receipts";
@@ -41,6 +42,7 @@ const buyer = z.object({
   egghead_team: z.never().optional(),
   orderKey: z.never().optional(),
   bulk: z.string().optional(),
+  [LAPSED_RETURNER_MARK]: z.literal("1").optional(),
 });
 const expandedSession = z.object({
   id,
@@ -155,21 +157,30 @@ export async function fulfillMembershipCheckout(
   // as another purchase at checkout time.
   if (signed.livemode && !(await hasCheckoutReceipt("announcement", signed.id))) {
     const services = getMembershipServices();
-    const payer = z.object({ customer: z.object({ email: z.email() }) }).safeParse(expanded);
-    if (!services?.configuration.live || !payer.success) holdBuyer();
+    if (!services?.configuration.live) holdBuyer();
+    // The start checked the account's own address, so this does too: a
+    // Stripe customer email that drifted since can't refuse a paid buyer.
+    const [account] = await getMembershipDatabase()
+      .select({ email: users.email })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+    if (!account) holdBuyer();
     // The start's check again, routing included: Rails can come back alive,
-    // or a suppression row appear, between opening Stripe and payment.
+    // or a suppression row appear, between opening Stripe and payment. A
+    // stamped start routes again even if its old customers no longer show.
     if (
-      (await checkoutBillingRefused(
+      (await checkoutBilling(
         services.payments.stripe,
-        payer.data.customer.email,
+        account.email,
         { kind: "signed-in", userId },
         {
           customerId: signed.customer,
           paidSubscriptionId: signed.subscription,
           readers: runtimeLapsedReturnerReaders,
+          stamped: session.metadata[LAPSED_RETURNER_MARK] === "1",
         },
-      )) ||
+      )) === "refused" ||
       (await hasImportedSubscriptionAccess(userId))
     ) {
       throw new SubscriptionDataError("checkout-billing-overlap", "Checkout needs billing review");
