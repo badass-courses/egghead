@@ -50,17 +50,30 @@ const sameIdentity = (a: BridgeGrant, b: BridgeGrant) =>
   a.sourceId === b.sourceId &&
   a.sourceType === b.sourceType &&
   a.entitlementType === b.entitlementType;
+/** Packet 2's rule for an individual seat: one seat with one member. Anything
+ * else is a team, whose grant keeps its membership. */
+export const bridgeIndividualSubscription = (
+  sub: Pick<RailsAccessExport["subscriptions"][number], "quantity" | "members">,
+) => sub.quantity === 1 && sub.members.filter((member) => member.hasMemberRole).length === 1;
 /**
  * Packet 2 (access-bridge-new-paid) writes a new individual buyer's grant with
  * no membership, naming the expected one in metadata instead. Only that exact
- * shape stands in for the membership: the individual flag set to true and the
- * named membership the expected one. Every other identity field must still
- * match. Used only to count coverage; packet 1 keeps the strict check, so it
- * holds such a row as ambiguous and never repairs it.
+ * shape stands in for the membership: an individual Rails subscription by
+ * packet 2's own rule, the individual flag set to true and the named
+ * membership the expected one. Every other identity field must still match.
+ * A team grant keeps its membership, so a forged flag on one is still a gap.
+ * Used only to count coverage; packet 1 keeps the strict check, so it holds
+ * such a row as ambiguous and never repairs it.
  */
-const sameGrantedIdentity = (current: BridgeGrant, expected: BridgeGrant) =>
+const sameGrantedIdentity = (
+  current: BridgeGrant,
+  expected: BridgeGrant,
+  individualSources: ReadonlySet<string>,
+) =>
   sameIdentity(current, expected) ||
-  (current.organizationMembershipId === null &&
+  (expected.sourceType === "rails_account_subscription" &&
+    individualSources.has(expected.sourceId) &&
+    current.organizationMembershipId === null &&
     current.metadata["bridgeNewPaidIndividual"] === true &&
     current.metadata["bridgeMembershipId"] === expected.organizationMembershipId &&
     sameIdentity(
@@ -609,6 +622,11 @@ export async function bridgeMismatch(input: {
   const analysis = await analyzeBridge(rails, snapshot, inputs);
   let paidUnderGrant = 0;
   let wouldBecomeOpenEnded = 0;
+  const individualSources = new Set(
+    rails.subscriptions
+      .filter(bridgeIndividualSubscription)
+      .map((sub) => sub.railsAccountSubscriptionId),
+  );
   const wouldShortenIds = new Set<string>();
   const grantsById = new Map(snapshot.entitlements.map((row) => [row.id, row]));
   for (const expected of analysis.desired) {
@@ -629,7 +647,7 @@ export async function bridgeMismatch(input: {
       wouldBecomeOpenEnded++;
     if (
       !current ||
-      !sameGrantedIdentity(current, expected) ||
+      !sameGrantedIdentity(current, expected, individualSources) ||
       !sameAccessScope(current, expected) ||
       !bridgeLive(current, inputs.now) ||
       (expected.expiresAt === null

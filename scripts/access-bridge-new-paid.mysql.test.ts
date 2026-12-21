@@ -1652,6 +1652,11 @@ await test("rollback preview transaction-start errors leave no live read transac
 await test("physical: the bridge alarm counts a new paid individual packet 2 wrote as granted", async () => {
   const p = await physical();
   try {
+    assert.equal(p.op.railsUserId, "105");
+    // Live clock, not pinned: physical() stamps the fixture's Rails export,
+    // pending/open captures and the paid proof from the wall clock (its
+    // subscriptions end 30 days out), and the bridge refuses inputs older than
+    // their freshness windows. Each read here runs within seconds of that.
     const world = async () => ({
       rails: p.f.rails,
       target: p.f.target,
@@ -1669,9 +1674,14 @@ await test("physical: the bridge alarm counts a new paid individual packet 2 wro
     assert.ok(grant);
     assert.equal(grant.organizationMembershipId, null);
     assert.equal((await bridgeMismatch(after)).paidUnderGrant, before);
-    // Packet 1 leaves it alone.
+    // Packet 1 leaves it alone: 105 is held, not planned.
+    const plan = await buildBridgePlan(after);
+    assert.deepEqual(
+      plan.held.filter((row) => row.railsUserId === "105").map((row) => row.reason),
+      ["ambiguous"],
+    );
     assert.equal(
-      (await buildBridgePlan(after)).ops.some((op) => op.subject.railsUserId === "105"),
+      plan.ops.some((op) => op.subject.railsUserId === "105"),
       false,
     );
     // The same row without packet 2's individual flag is a gap again.
