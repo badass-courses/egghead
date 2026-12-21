@@ -13,7 +13,9 @@ import {
   sequenceBridge,
   canonicalBridge,
   bridgeHash,
+  type BridgeGrant,
 } from "../apps/web/src/access/access-bridge-model";
+import { buildBridgePlan, bridgeMismatch } from "../apps/web/src/access/access-bridge-plan";
 import {
   buildNewPaidPlan,
   freezePaidPlan,
@@ -619,5 +621,204 @@ await test("PII-free v2 receipt resolves only the hash-pinned frozen plan operat
   );
   assert.throws(() =>
     paidJournalEvent.parse(Object.assign({}, header, { format: "egghead-new-paid-receipt/v1" })),
+  );
+});
+
+/** The world after packet 2 applied its own plan: the new person and the exact
+ * grant it wrote (no membership; the membership named in metadata). */
+async function afterPacketTwo(
+  edit: (grant: BridgeGrant) => BridgeGrant = (grant) => grant,
+  fixture: () => ReturnType<typeof newPaidFixture> = newPaidFixture,
+) {
+  const f = await fixture();
+  const op = (await buildNewPaidPlan(f)).ops[0];
+  if (op?.kind !== "create_user") throw new Error("expected new-user proposal");
+  // The subject every packet-1 check below looks for.
+  assert.equal(op.railsUserId, "105");
+  f.snapshot.users.push({
+    id: op.user.id,
+    email: op.user.email,
+    legacyRailsUserId: op.railsUserId,
+  });
+  // The same world with no grant for the new person: their seat is a gap.
+  const gap = (await bridgeMismatch(f)).paidUnderGrant;
+  f.snapshot.entitlements.push(edit(op.grant));
+  return { f, grant: op.grant, gap };
+}
+const withMetadata = (grant: BridgeGrant, metadata: Record<string, unknown>) =>
+  Object.assign({}, grant, { metadata: Object.assign({}, grant.metadata, metadata) });
+
+await test("a packet-2 individual's grant is not under-granted, and packet 1 never touches it", async () => {
+  const { f, grant, gap } = await afterPacketTwo();
+  assert.ok(gap > 0);
+  assert.equal(grant.organizationMembershipId, null);
+  assert.equal(grant.metadata["bridgeNewPaidIndividual"], true);
+  assert.equal(typeof grant.metadata["bridgeMembershipId"], "string");
+  assert.equal((await bridgeMismatch(f)).paidUnderGrant, gap - 1);
+  // Packet 1 neither repairs it nor counts it as an add, extension or
+  // shortening: it holds 105 as ambiguous, and only 101 to 104's basic
+  // grants are adds.
+  const plan = await buildBridgePlan(f);
+  assert.deepEqual(
+    plan.held.map((row) => [row.railsUserId, row.reason]),
+    [["105", "ambiguous"]],
+  );
+  assert.equal(
+    plan.ops.some((op) => op.subject.railsUserId === "105"),
+    false,
+  );
+  assert.equal(
+    plan.would.some((entry) => entry.subject.railsUserId === "105"),
+    false,
+  );
+  assert.deepEqual(
+    {
+      add: plan.counts.add,
+      extend: plan.counts.extend,
+      shorten: plan.counts["would-shorten-or-end"],
+      ambiguous: plan.counts.ambiguous,
+    },
+    { add: 4, extend: 0, shorten: 0, ambiguous: 1 },
+  );
+});
+
+await test("a null membership stands in only for packet 2's exact individual shape", async (t) => {
+  const cases: [string, (grant: BridgeGrant) => BridgeGrant][] = [
+    [
+      "the individual flag missing",
+      (grant) => {
+        const metadata = Object.assign({}, grant.metadata);
+        delete metadata["bridgeNewPaidIndividual"];
+        return Object.assign({}, grant, { metadata });
+      },
+    ],
+    [
+      // Packet 2's team shape, with the membership dropped.
+      "the individual flag false",
+      (grant) => withMetadata(grant, { bridgeNewPaidIndividual: false }),
+    ],
+    [
+      "the individual flag a string",
+      (grant) => withMetadata(grant, { bridgeNewPaidIndividual: "true" }),
+    ],
+    [
+      "a row carrying another membership",
+      (grant) => Object.assign({}, grant, { organizationMembershipId: "membership-other" }),
+    ],
+    [
+      "another bridge membership",
+      (grant) => withMetadata(grant, { bridgeMembershipId: "membership-other" }),
+    ],
+    [
+      "no bridge membership",
+      (grant) => {
+        const metadata = Object.assign({}, grant.metadata);
+        delete metadata["bridgeMembershipId"];
+        return Object.assign({}, grant, { metadata });
+      },
+    ],
+    [
+      "a short expiry",
+      (grant) =>
+        Object.assign({}, grant, {
+          expiresAt: new Date(Date.parse(grant.expiresAt ?? "") - 86_400_000).toISOString(),
+        }),
+    ],
+    ["a wrong scope", (grant) => withMetadata(grant, { sellableId: "sellable-other" })],
+    ["another user", (grant) => Object.assign({}, grant, { userId: "user-other" })],
+    ["another source", (grant) => Object.assign({}, grant, { sourceId: "9002" })],
+    [
+      "a deleted grant",
+      (grant) => Object.assign({}, grant, { deletedAt: new Date(PAID_NOW - 1000).toISOString() }),
+    ],
+  ];
+  await sequenceBridge(cases, ([name, edit]) =>
+    t.test(name, async () => {
+      const { f, gap } = await afterPacketTwo(edit);
+      assert.equal((await bridgeMismatch(f)).paidUnderGrant, gap);
+    }),
+  );
+});
+
+// Coverage counting accepts the packet-2 shape; packet 1 still does not. A row
+// it would otherwise extend is held as ambiguous, never repaired.
+await test("packet 1 holds a packet-2 individual that needs a change instead of repairing it", async () => {
+  const { f } = await afterPacketTwo((grant) =>
+    Object.assign({}, grant, {
+      expiresAt: new Date(Date.parse(grant.expiresAt ?? "") - 86_400_000).toISOString(),
+    }),
+  );
+  const plan = await buildBridgePlan(f);
+  assert.equal(
+    plan.ops.some((op) => op.subject.railsUserId === "105"),
+    false,
+  );
+  assert.deepEqual(
+    plan.held.filter((row) => row.railsUserId === "105").map((row) => row.reason),
+    ["ambiguous"],
+  );
+});
+
+// Astra (PR 227 r1): only packet 2's individual branch writes the flag true;
+// its team branch keeps the membership. A real team grant with the membership
+// stripped and the flag and membership id forged to match is still a gap.
+// Both of packet 2's team shapes: more than one seat, or one seat shared by
+// two members.
+const teamShapes: [string, (f: Awaited<ReturnType<typeof newPaidFixture>>) => void][] = [
+  [
+    "two seats",
+    (f) => {
+      f.rails = Object.assign({}, f.rails, {
+        subscriptions: f.rails.subscriptions.map((sub) => Object.assign({}, sub, { quantity: 2 })),
+      });
+      paidProof(f).railsQuantity = 2;
+    },
+  ],
+  [
+    "one seat, two members",
+    (f) => {
+      f.rails = Object.assign({}, f.rails, {
+        subscriptions: f.rails.subscriptions.map((sub) =>
+          Object.assign({}, sub, {
+            members: [
+              ...sub.members,
+              {
+                railsAccountUserId: "8004",
+                railsUserId: "104",
+                hasMemberRole: true,
+                hasOwnerRole: false,
+                createdAt: null,
+              },
+            ],
+          }),
+        ),
+      });
+      paidProof(f).railsAccountMemberCount = 2;
+    },
+  ],
+];
+await test("a team-shaped packet-2 grant with a forged individual flag stays under-granted", async (t) => {
+  await sequenceBridge(teamShapes, ([name, shape]) =>
+    t.test(name, async () => {
+      const teamFixture = async () => {
+        const f = await newPaidFixture();
+        shape(f);
+        return f;
+      };
+      const { f, grant, gap } = await afterPacketTwo((team) => {
+        assert.notEqual(team.organizationMembershipId, null);
+        assert.equal(team.metadata["bridgeNewPaidIndividual"], false);
+        return Object.assign({}, team, {
+          organizationMembershipId: null,
+          metadata: Object.assign({}, team.metadata, {
+            bridgeNewPaidIndividual: true,
+            bridgeMembershipId: team.organizationMembershipId,
+          }),
+        });
+      }, teamFixture);
+      assert.ok(gap > 0);
+      assert.equal(grant.metadata["bridgeNewPaidIndividual"], false);
+      assert.equal((await bridgeMismatch(f)).paidUnderGrant, gap);
+    }),
   );
 });
