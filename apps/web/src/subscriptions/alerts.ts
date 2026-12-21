@@ -195,10 +195,11 @@ export const KNOWN_FIXED_ERROR_MESSAGES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * An error our own code throws with a fixed, customer-free message. Only these
- * messages are logged: a plain `Error` can come from mysql2 ("Duplicate entry
- * 'someone@example.test' for key ...") or any library, so its prototype says
- * nothing about what its message holds.
+ * An error our own code throws with a fixed, customer-free message. Only
+ * messages in `KNOWN_FIXED_ERROR_MESSAGES` are logged: a plain `Error` can come
+ * from mysql2 ("Duplicate entry 'someone@example.test' for key ...") or any
+ * library, so its prototype says nothing about what its message holds, and even
+ * `FixedMessageError` instances are checked against the closed catalog.
  */
 export class FixedMessageError extends Error {
   constructor(message: string) {
@@ -213,7 +214,6 @@ function knownFixedMessage(value: unknown): string | null {
   const message = stringField(value, "message");
   if (message !== null && KNOWN_FIXED_ERROR_MESSAGES.has(message)) return message;
   const cause: unknown = Reflect.get(value, "cause");
-  if (cause instanceof FixedMessageError) return cause.message;
   if (typeof cause === "object" && cause !== null) {
     const causeMessage = stringField(cause, "message");
     if (causeMessage !== null && KNOWN_FIXED_ERROR_MESSAGES.has(causeMessage)) return causeMessage;
@@ -222,14 +222,13 @@ function knownFixedMessage(value: unknown): string | null {
 }
 
 /**
- * Return the message only when it is guaranteed customer-free: either an
- * in-process `FixedMessageError` instance, or an exact match in the closed
- * static `KNOWN_FIXED_ERROR_MESSAGES` catalog (so Inngest's `StepError` +
- * `deserializeError` round-trip preserves fixed messages without ever logging
- * arbitrary error text).
+ * Return the message only when it is an exact match in the closed static
+ * `KNOWN_FIXED_ERROR_MESSAGES` catalog — enforced on every path, including
+ * in-process `FixedMessageError` instances, their `cause`, and serialized
+ * `event.data.error` payloads after Inngest's `StepError` + `deserializeError`
+ * round-trip. Unlisted or dynamic messages are always refused (`null`).
  */
 export function safeFixedErrorMessage(error: unknown, event?: unknown): string | null {
-  if (error instanceof FixedMessageError) return error.message;
   const fromError = knownFixedMessage(error);
   if (fromError !== null) return fromError;
   if (typeof event === "object" && event !== null) {
@@ -244,7 +243,8 @@ export function safeFixedErrorMessage(error: unknown, event?: unknown): string |
 /**
  * Loggable facts about a thrown error, with no customer data: always its name,
  * plus `type`, `code` and `decline_code` when present (Stripe). The message only
- * for a `FixedMessageError` (or a serialized fixed message from our closed catalog).
+ * when `safeFixedErrorMessage` matches the closed `KNOWN_FIXED_ERROR_MESSAGES`
+ * catalog.
  */
 export function safeErrorSummary(error: unknown) {
   if (typeof error !== "object" || error === null)

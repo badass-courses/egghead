@@ -2,10 +2,11 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { InngestTestEngine } from "@inngest/test";
 import { NonRetriableError, serializeError, StepError } from "inngest";
+import { errors as inngestErrors } from "inngest/internals";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { inngest } from "../../inngest/client";
 import { subscriptionPaymentReceipt } from "../../inngest/subscription-receipt";
-import { FixedMessageError, KNOWN_FIXED_ERROR_MESSAGES } from "../alerts";
+import { FixedMessageError, KNOWN_FIXED_ERROR_MESSAGES, safeFixedErrorMessage } from "../alerts";
 import { membershipTopic } from "../membership-events";
 import { BILLING_SIGNAL_EVENT } from "../webhook-contract";
 
@@ -24,12 +25,11 @@ const RECEIPT_EVENT = {
 function simulateInngestStepFailure(thrown: Error) {
   // Mirrors Inngest v2 execution: step.run serializes the thrown error, final
   // replay re-throws StepError, function exit serializes StepError into
-  // event.data.error, and onFailure calls deserializeError(event.data.error).
+  // event.data.error, and onFailure calls Inngest's deserializeError(event.data.error).
   const stepSerialized = serializeError(thrown);
   const stepError = new StepError("prepare-receipt", stepSerialized);
   const eventError = serializeError(stepError);
-  const deserialized = new Error(eventError.message);
-  deserialized.stack = eventError.stack;
+  const deserialized = inngestErrors.deserializeError(eventError);
   return { eventError, deserialized };
 }
 
@@ -219,6 +219,67 @@ describe("subscription payment receipt onFailure alert", () => {
     expect(output).not.toContain('"message"');
   });
 
+  it("refuses unlisted dynamic FixedMessageError messages on every in-process and cause path", async () => {
+    const unlisted = new FixedMessageError("unlisted dynamic owner@example.invalid");
+    expect(safeFixedErrorMessage(unlisted)).toBeNull();
+    expect(
+      safeFixedErrorMessage(unlisted, {
+        data: { error: { name: "FixedMessageError", message: unlisted.message } },
+      }),
+    ).toBeNull();
+
+    class DynamicFixedSubclass extends FixedMessageError {
+      constructor(detail: string) {
+        super(`unlisted dynamic ${detail}`);
+      }
+    }
+    expect(safeFixedErrorMessage(new DynamicFixedSubclass("owner@example.invalid"))).toBeNull();
+
+    const wrappedUnlisted = new NonRetriableError("step failed", { cause: unlisted });
+    expect(safeFixedErrorMessage(wrappedUnlisted)).toBeNull();
+    expect(
+      safeFixedErrorMessage(wrappedUnlisted, {
+        data: { error: serializeError(wrappedUnlisted) },
+      }),
+    ).toBeNull();
+
+    const hook = subscriptionPaymentReceipt.opts.onFailure;
+    if (!hook) throw new Error("Missing onFailure hook on subscriptionPaymentReceipt");
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const fn = inngest.createFunction(
+      { id: "synthetic-receipt-unlisted-fixed-failure-test" },
+      { event: "inngest/function.failed" },
+      async (ctx) =>
+        hook({
+          ...ctx,
+          error: unlisted,
+          event: {
+            name: "inngest/function.failed",
+            data: {
+              function_id: "egghead-subscription-payment-receipt",
+              run_id: "synthetic_run_unlisted_fixed",
+              error: { name: "FixedMessageError", message: unlisted.message },
+              event: RECEIPT_EVENT,
+            },
+          },
+        }),
+    );
+    const result = await new InngestTestEngine({ function: fn }).execute();
+    expect(result.error).toBeUndefined();
+    expect(log).toHaveBeenCalledWith(
+      "[egghead-subscriptions] alert=retries-exhausted " +
+        JSON.stringify({
+          function: RECEIPT_EVENT.name,
+          stripeEventId: "evt_canary_receipt",
+          error: "FixedMessageError",
+        }),
+    );
+    const output = JSON.stringify(log.mock.calls);
+    expect(output).not.toContain("owner@example.invalid");
+    expect(output).not.toContain("unlisted");
+    expect(output).not.toContain('"message"');
+  });
+
   it("keeps KNOWN_FIXED_ERROR_MESSAGES in sync with every FixedMessageError literal in apps/web/src", () => {
     const srcRoot = path.resolve(import.meta.dirname, "../..");
     const files: string[] = [];
@@ -226,13 +287,19 @@ describe("subscription payment receipt onFailure alert", () => {
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
         const full = path.join(dir, entry.name);
         if (entry.isDirectory()) walk(full);
-        else if (full.endsWith(".ts") && !full.endsWith(".test.ts")) files.push(full);
+        else if (
+          (full.endsWith(".ts") || full.endsWith(".tsx")) &&
+          !full.endsWith(".test.ts") &&
+          !full.endsWith(".test.tsx")
+        ) {
+          files.push(full);
+        }
       }
     };
     walk(srcRoot);
 
-    const literalCall = /new FixedMessageError\(\s*(?:"([^"]+)"|'([^']+)')\s*,?\s*\)/g;
-    const anyCall = /new FixedMessageError\(/g;
+    const literalCall = /new\s+FixedMessageError\s*\(\s*(?:"([^"]+)"|'([^']+)')\s*,?\s*\)/g;
+    const anyCall = /new\s+FixedMessageError\s*\(/g;
     const missing: string[] = [];
     let totalCalls = 0;
     let matchedCalls = 0;
@@ -249,6 +316,7 @@ describe("subscription payment receipt onFailure alert", () => {
       }
     }
 
+    expect(totalCalls).toBeGreaterThan(0);
     expect(matchedCalls).toBe(totalCalls);
     expect(missing).toEqual([]);
   });

@@ -498,6 +498,11 @@ await test("logged errors carry Stripe codes, never customer data; app errors ke
       .message,
     null,
   );
+  // Even an in-process FixedMessageError with an unlisted dynamic message is refused.
+  assert.equal(
+    safeErrorSummary(new FixedMessageError("unlisted dynamic owner@example.invalid")).message,
+    null,
+  );
 });
 
 await test("the deletion seam finds Stripe verification by shape, not class identity", () => {
