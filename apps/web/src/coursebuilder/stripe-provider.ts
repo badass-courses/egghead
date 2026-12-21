@@ -198,10 +198,10 @@ export function getSiteUrl() {
 }
 
 // Keep the restricted membership reader's expansions separate from purchases.
-class MembershipStripePaymentAdapter extends EggheadStripePaymentAdapter {
+export class MembershipStripePaymentAdapter extends EggheadStripePaymentAdapter {
   override async getCheckoutSession(sessionId: string) {
     return this.stripe.checkout.sessions.retrieve(sessionId, {
-      expand: ["customer", "subscription"],
+      expand: ["customer", "subscription", "line_items"],
     });
   }
 }

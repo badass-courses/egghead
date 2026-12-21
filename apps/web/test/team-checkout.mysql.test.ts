@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import Stripe from "stripe";
-import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
+import { MembershipStripePaymentAdapter } from "../src/coursebuilder/stripe-provider";
 import { getMembershipBillingSummary } from "../src/subscriptions/billing";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { z } from "zod";
@@ -49,6 +49,8 @@ import {
 } from "../src/subscriptions/team-attempt-store";
 import { fulfillTeamCheckout } from "../src/subscriptions/team-checkout-store";
 import { teamCheckoutReady } from "../src/subscriptions/team-checkout-readback";
+import { verifyTeamPurchase } from "../src/subscriptions/team-fulfillment";
+import { SubscriptionDataError } from "../src/subscriptions/alerts";
 import { assertEggheadSubscriptionTenant } from "../src/subscriptions/tenant";
 
 const fixture = vi.hoisted(() => ({
@@ -124,8 +126,15 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
   const http = Stripe.createFetchHttpClient(
     async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = new Request(input, init);
-      const path = new URL(request.url).pathname;
+      const url = new URL(request.url);
+      const path = url.pathname;
       const form = new URLSearchParams(await request.text());
+      const expandSource = request.method === "GET" ? url.searchParams : form;
+      const expands = [...expandSource.entries()]
+        .filter(([name]) => name === "expand[]" || /^expand\[\d+\]$/.test(name))
+        .map(([, value]) => value);
+      const wantsExpand = (field: string) =>
+        expands.some((value) => value === field || value.startsWith(field + "."));
       calls.push(request.method + " " + path);
       if (path === "/v1/billing_portal/configurations/bpc_fixture")
         return Response.json({
@@ -184,15 +193,24 @@ function transport(order: Order, keys: ReturnType<typeof paymentKeys>) {
         expect(request.headers.get("idempotency-key")).toBe("egghead-team-expire:" + session.id);
         status = "expired";
       } else if (path !== lookup) throw new Error("Unexpected Stripe request");
-      if (status === "complete") return Response.json({ ...order.expanded, invoice: invoice.id });
+      if (status === "complete") {
+        return Response.json({
+          ...session,
+          customer: wantsExpand("customer") ? customer : customer.id,
+          subscription: wantsExpand("subscription") ? subscription : subscription.id,
+          invoice: wantsExpand("invoice") ? invoice : invoice.id,
+          ...(wantsExpand("line_items") ? { line_items: order.expanded.line_items } : {}),
+        });
+      }
       return Response.json({
         ...session,
         status,
         expires_at: expires,
         payment_status: "unpaid",
+        customer: wantsExpand("customer") ? customer : customer.id,
         subscription: null,
         invoice: null,
-        line_items: order.expanded.line_items,
+        ...(wantsExpand("line_items") ? { line_items: order.expanded.line_items } : {}),
         url: status === "open" ? "https://checkout.stripe.com/c/pay/fixture" : null,
       });
     },
@@ -273,7 +291,7 @@ async function start(interval: TeamQuoteV1["interval"], quantity: number, guest:
       ["mc-" + id, userId, customerId],
     );
   const { stripe, calls, pay } = transport(order, paymentKeys(attempt));
-  const paymentsAdapter = new StripePaymentAdapter({
+  const paymentsAdapter = new MembershipStripePaymentAdapter({
     stripeToken: "sk_test_synthetic",
     stripeWebhookSecret: key,
   });
@@ -632,3 +650,31 @@ for (const state of ["unpaid", "parked", "failed"] as const) {
     await fulfill(await start("annual", 5, true), state);
   });
 }
+
+it("requires line_items expansion: MembershipStripePaymentAdapter passes verifyTeamPurchase while omitting line_items fails with checkout-buyer-unverified", async () => {
+  const checkout = await start("annual", 2, true);
+  checkout.pay();
+  const { order, paymentsAdapter, stripe } = checkout;
+
+  const expanded = await paymentsAdapter.getCheckoutSession(order.session.id);
+  assert.ok(typeof expanded.invoice === "string");
+  const invoice = await paymentsAdapter.getInvoice(expanded.invoice);
+  expect(verifyTeamPurchase(order.signed, order.snapshot, { ...expanded, invoice })).toMatchObject({
+    email: order.customer.email,
+    currentQuantity: 2,
+  });
+
+  const withoutLineItems = await stripe.checkout.sessions.retrieve(order.session.id, {
+    expand: ["customer", "subscription"],
+  });
+  expect("line_items" in withoutLineItems).toBe(false);
+  try {
+    verifyTeamPurchase(order.signed, order.snapshot, { ...withoutLineItems, invoice });
+    throw new Error("Expected verifyTeamPurchase to reject session without line_items");
+  } catch (error) {
+    expect(error).toBeInstanceOf(SubscriptionDataError);
+    expect(error instanceof SubscriptionDataError ? error.code : null).toBe(
+      "checkout-buyer-unverified",
+    );
+  }
+});

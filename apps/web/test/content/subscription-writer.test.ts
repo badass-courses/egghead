@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import Stripe from "stripe";
 import { getVercelOidcToken } from "@vercel/oidc";
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import {
@@ -34,7 +35,11 @@ import { teamEntryReady } from "../../src/subscriptions/team-review";
 import {
   getStripeProvider,
   getMembershipStripeProvider,
+  MembershipStripePaymentAdapter,
 } from "../../src/coursebuilder/stripe-provider";
+import { verifyTeamPurchase } from "../../src/subscriptions/team-fulfillment";
+import { SubscriptionDataError } from "../../src/subscriptions/alerts";
+import { paidTeam, testQuote } from "../../../../scripts/team-checkout-fixture";
 import { subscriptionWriterOptions } from "../../src/subscriptions/production";
 
 const host = "shop.connect.psdb.cloud/egghead";
@@ -83,7 +88,9 @@ describe("Production membership activation", () => {
     expect(() => assertTeamWritesAllowed()).toThrow("Team changes are closed");
     expect(subscriptionCheckoutReady()).toBe(false);
     expect(getStripeProvider()).toBeNull();
-    expect(getMembershipStripeProvider()?.options.paymentsAdapter).toBeDefined();
+    expect(getMembershipStripeProvider()?.options.paymentsAdapter).toBeInstanceOf(
+      MembershipStripePaymentAdapter,
+    );
     expect(subscriptionWriterOptions()).toMatchObject({
       host: "shop.connect.psdb.cloud",
       database: "@primary",
@@ -265,6 +272,108 @@ describe("Production membership activation", () => {
     });
     expect(teamWritesAllowed()).toBe(true);
     expect(() => assertTeamWritesAllowed()).not.toThrow();
+  });
+
+  it("expands customer, subscription, and line_items on MembershipStripePaymentAdapter.getCheckoutSession while staying read-only", async () => {
+    configure();
+    const provider = getMembershipStripeProvider();
+    expect(provider?.options.paymentsAdapter).toBeInstanceOf(MembershipStripePaymentAdapter);
+    const adapter = provider?.options.paymentsAdapter;
+    if (!(adapter instanceof MembershipStripePaymentAdapter)) {
+      throw new Error("Expected MembershipStripePaymentAdapter");
+    }
+
+    const http = Stripe.createFetchHttpClient(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init);
+        expect(request.method).toBe("GET");
+        const url = new URL(request.url);
+        expect(url.pathname).toBe("/v1/checkout/sessions/cs_live_synthetic");
+        const expands = [...url.searchParams.entries()]
+          .filter(([name]) => name === "expand[]" || /^expand\[\d+\]$/.test(name))
+          .map(([, value]) => value);
+        expect(expands).toEqual(["customer", "subscription", "line_items"]);
+        return Response.json({ id: "cs_live_synthetic" });
+      },
+    );
+    adapter.stripe = new Stripe("rk_live_synthetic", { httpClient: http, maxNetworkRetries: 0 });
+    const retrieve = vi.spyOn(adapter.stripe.checkout.sessions, "retrieve");
+
+    const session = await adapter.getCheckoutSession("cs_live_synthetic");
+    expect(session.id).toBe("cs_live_synthetic");
+    expect(retrieve).toHaveBeenCalledTimes(1);
+    expect(retrieve).toHaveBeenCalledWith("cs_live_synthetic", {
+      expand: ["customer", "subscription", "line_items"],
+    });
+
+    await expect(
+      adapter.createCheckoutSession({
+        mode: "subscription",
+        line_items: [{ price: "price_annual", quantity: 2 }],
+        success_url: "https://egghead-web.vercel.app/thanks",
+        cancel_url: "https://egghead-web.vercel.app/pricing",
+      }),
+    ).rejects.toThrow("Start a membership on /pricing");
+  });
+
+  it("passes verifyTeamPurchase with MembershipStripePaymentAdapter.getCheckoutSession and fails without line_items expansion", async () => {
+    const order = paidTeam(testQuote("annual", 2));
+    const observedExpands: string[][] = [];
+    const http = Stripe.createFetchHttpClient(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init);
+        const url = new URL(request.url);
+        const expands = [...url.searchParams.entries()]
+          .filter(([name]) => name === "expand[]" || /^expand\[\d+\]$/.test(name))
+          .map(([, value]) => value);
+        observedExpands.push(expands);
+        const wants = (field: string) =>
+          expands.some((value) => value === field || value.startsWith(`${field}.`));
+        if (url.pathname === `/v1/checkout/sessions/${order.session.id}`) {
+          return Response.json({
+            ...order.session,
+            customer: wants("customer") ? order.customer : order.customer.id,
+            subscription: wants("subscription") ? order.subscription : order.subscription.id,
+            invoice: wants("invoice") ? order.invoice : order.invoice.id,
+            ...(wants("line_items") ? { line_items: order.expanded.line_items } : {}),
+          });
+        }
+        throw new Error(`Unexpected Stripe path: ${url.pathname}`);
+      },
+    );
+    const stripe = new Stripe("sk_test_synthetic", { httpClient: http, maxNetworkRetries: 0 });
+    const adapter = new MembershipStripePaymentAdapter({
+      stripeToken: "sk_test_synthetic",
+      stripeWebhookSecret: "whsec_synthetic",
+    });
+    adapter.stripe = stripe;
+
+    const expanded = await adapter.getCheckoutSession(order.session.id);
+    expect(observedExpands).toEqual([["customer", "subscription", "line_items"]]);
+    expect(expanded.invoice).toBe(order.invoice.id);
+    expect(
+      verifyTeamPurchase(order.signed, order.snapshot, { ...expanded, invoice: order.invoice }),
+    ).toMatchObject({
+      email: order.customer.email,
+      currentQuantity: 2,
+    });
+
+    const withoutLineItems = await stripe.checkout.sessions.retrieve(order.session.id, {
+      expand: ["customer", "subscription"],
+    });
+    expect("line_items" in withoutLineItems).toBe(false);
+    try {
+      verifyTeamPurchase(order.signed, order.snapshot, {
+        ...withoutLineItems,
+        invoice: order.invoice,
+      });
+      throw new Error("Expected verifyTeamPurchase to reject missing line_items");
+    } catch (error) {
+      expect(error).toBeInstanceOf(SubscriptionDataError);
+      expect(error instanceof SubscriptionDataError ? error.code : null).toBe(
+        "checkout-buyer-unverified",
+      );
+    }
   });
 });
 
