@@ -312,6 +312,27 @@ describe("instructor-invite-completed under Inngest replay", () => {
     expect(h.egghead.addInstructorRoleToEggheadUser).not.toHaveBeenCalled();
   });
 
+  it("a created Rails user that appears after a lag is found on retry, with one sign-in email", async () => {
+    let created = false;
+    h.egghead.createEggheadUser.mockImplementation(async () => {
+      created = true;
+    });
+    let lagged = false;
+    h.egghead.getEggheadUserByEmail.mockImplementation(async () => {
+      if (!created) return {};
+      if (!lagged) {
+        lagged = true;
+        return {};
+      }
+      return { id: 99, email: EMAIL };
+    });
+    const memo = new Map<string, unknown>();
+    await expect(runLikeInngest({}, memo)).rejects.toThrow("not visible yet");
+    await runLikeInngest({}, memo);
+    expect(h.egghead.createEggheadUser).toHaveBeenCalledTimes(1);
+    expect(h.usersById.get(builderUserIdForInvite(INVITE_ID))?.legacyRailsUserId).toBe("99");
+  });
+
   it("keeps only the lookup classification in step state, never the Rails response", async () => {
     h.egghead.getEggheadUserByEmail.mockImplementation(async () => ({
       id: RAILS_ID,
@@ -348,9 +369,11 @@ describe("instructor-invite-completed under Inngest replay", () => {
     expect(h.usersById.get(builderUserIdForInvite(INVITE_ID))?.legacyRailsUserId).toBe("99");
   });
 
-  it("stops when a created Rails user still can't be found, leaving no builder row", async () => {
+  it("retries when a created Rails user isn't visible yet, leaving no builder row", async () => {
     h.egghead.getEggheadUserByEmail.mockResolvedValue({});
-    await expect(runLikeInngest()).rejects.toThrow("Failed to find/create egghead user");
+    const memo = new Map<string, unknown>();
+    await expect(runLikeInngest({}, memo)).rejects.toThrow("Created egghead user is not visible yet");
+    expect(memo.has("look up created egghead user")).toBe(false);
     expect(h.usersById.size).toBe(0);
     expect(h.egghead.createEggheadInstructor).not.toHaveBeenCalled();
   });
