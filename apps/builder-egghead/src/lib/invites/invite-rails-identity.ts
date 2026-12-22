@@ -7,8 +7,8 @@ import { normalizeSuppressionEmail } from '@egghead/core/erasure-suppression'
  * for migrated users: Rails id AND exact Ruby-normalized email.
  *
  * `eggheadUser` is what Rails returns for
- * `/api/v1/users/<email>?by_email=true&support=true` (`getEggheadUserByEmail`;
- * Rails `_support.json.jbuilder`: `json.extract! user, :id, :email`). Its `id`
+ * `/api/v1/users/<email>?by_email=true&minimal=true` (`getEggheadUserByEmail`;
+ * Rails `_minimal_user.json.jbuilder`: `json.extract! user, ..., :id, :email`). Its `id`
  * is the same Rails `users.id` that `/api/v1/users/current` presents as the
  * OAuth profile id and `providerAccountId`.
  *
@@ -43,7 +43,7 @@ export type EggheadLookup =
 
 /**
  * What a Rails lookup by email means for the invite. Rails answers 200 `{}`
- * when it has no user for the email (`set_user` finds nil and the support
+ * when it has no user for the email (`set_user` finds nil and the minimal
  * partial renders nothing), so only that exact answer, a plain object with no
  * keys, is "no Rails user yet" and may lead to creating one. Anything else that
  * fails the id or email check (a null id, an email with no id, an error body,

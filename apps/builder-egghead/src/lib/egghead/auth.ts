@@ -114,16 +114,31 @@ export async function getEggheadUserProfile(userId: string) {
 }
 
 /**
- * Gets a user from egghead API by email
+ * The Rails support bot's token, scoped to read-only lookups (Rails
+ * `support_bot_read_only_permissions`: `can :search, User`). Missing means the
+ * lookup can't work, so say so instead of sending `Bearer undefined`.
+ */
+function supportBotToken(): string {
+	const token = process.env.EGGHEAD_SUPPORT_BOT_TOKEN
+	if (!token) throw new Error('EGGHEAD_SUPPORT_BOT_TOKEN is not set')
+	return token
+}
+
+/**
+ * Gets a user from egghead API by email. `minimal=true` returns the `id` and
+ * `email` the invite flow needs (Rails `_minimal_user.json.jbuilder`) without
+ * the support view's view-as link and per-call short-URL write, and `{}` when no
+ * user has the email.
  * @param email - The user's email
  * @returns The user's egghead profile
  */
 export async function getEggheadUserByEmail(email: string) {
+	const token = supportBotToken()
 	return await fetch(
-		`https://app.egghead.io/api/v1/users/${encodeURIComponent(email)}?by_email=true&support=true`,
+		`https://app.egghead.io/api/v1/users/${encodeURIComponent(email)}?by_email=true&minimal=true`,
 		{
 			headers: {
-				Authorization: `Bearer ${process.env.EGGHEAD_ADMIN_TOKEN}`,
+				Authorization: `Bearer ${token}`,
 				Accept: 'application/json',
 				'Content-Type': 'application/json',
 			},
