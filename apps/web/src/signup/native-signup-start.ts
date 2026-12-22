@@ -9,7 +9,6 @@ import {
 import type { IssueCheckoutLink } from "./native-signup-intent-store";
 import type { SignupLinkEmailKind } from "./signup-emails";
 import type { SignupRoute } from "./signup-route";
-import { signInLinkOrigin } from "./signin-origin";
 
 export type SignupStartPlanDeps = {
   /** Slice 1's start-time route, read fresh. Throws on a suppression or CB read failure. */
@@ -28,6 +27,8 @@ export type SignupStartPlanDeps = {
     readonly userId: string;
     readonly now: Date;
   }) => Promise<string>;
+  /** The origin sign-in links are built on: the one the click check uses. */
+  readonly signInOrigin: () => Promise<string>;
   readonly now: () => Date;
 };
 
@@ -102,10 +103,10 @@ export async function planSignupStartEmail(
     const secret = await deps.issueSignInLink({ userId, now });
     return {
       kind: "sign_in",
-      // The sign-in link alone moves to the sign-in origin; the checkout and
-      // support links stay on the site URL.
+      // The sign-in link alone is built on the sign-in origin; the checkout
+      // and support links stay on input.origin, the site URL.
       url: signInLinkUrl(
-        await signInLinkOrigin(() => input.origin),
+        await deps.signInOrigin(),
         secret,
         input.plan,
         input.team,

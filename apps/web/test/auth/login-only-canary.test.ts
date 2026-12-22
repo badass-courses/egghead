@@ -2373,17 +2373,18 @@ it("native signup link: the real callback signs in once, with the normal callbac
   expect(fixture.sql.some((q) => q.deferredPool)).toBe(true);
   assertPrivateLogs();
 });
-// The native sign-in link and its click share one origin, signInLinkOrigin,
-// whatever the request's own host: AUTH_URL and the site URL differ here.
+// The native sign-in link and its click share one origin source,
+// runtimeSignInOrigin, whatever the request's own host (PR 231). Both are
+// the production wiring: the welcome's runtime deps (only the send is
+// captured) and the click handler's default origin.
 const SIGNIN_SITE = "https://www.site.example.test";
-async function welcomeLink(origin: () => string) {
+async function welcomeLink() {
   const { sendNativeSignupWelcome, runtimeNativeSignupWelcomeDeps } =
     await import("../../src/signup/native-signup-welcome");
   const mail: string[] = [];
   expect(
     await sendNativeSignupWelcome("existing", {
       ...runtimeNativeSignupWelcomeDeps(),
-      origin,
       send: async (email) => {
         mail.push(email.text);
       },
@@ -2392,7 +2393,8 @@ async function welcomeLink(origin: () => string) {
   return new URL(/https:\S+/.exec(mail[0] ?? "")?.[0] ?? "");
 }
 it("native sign-in: with AUTH_URL set, the link and its click both use it, not the site URL", async () => {
-  const link = await welcomeLink(() => SIGNIN_SITE);
+  vi.stubEnv("NEXT_PUBLIC_APP_URL", SIGNIN_SITE);
+  const link = await welcomeLink();
   expect(link.origin).toBe(BASE);
   const params = { secret: link.searchParams.get("t") ?? "", next: "/" };
   // The site URL's origin is not the configured one: refused before anything.
@@ -2405,29 +2407,30 @@ it("native sign-in: with AUTH_URL set, the link and its click both use it, not t
     user: { id: "existing", email: MEMBER },
   });
 });
-it("native sign-in: with no Auth.js URL, the link and its click both use the site URL", async () => {
+it("native sign-in: with no Auth.js URL, the emailed link signs in through the production handler on the site URL", async () => {
   vi.stubEnv("NEXT_PUBLIC_APP_URL", SIGNIN_SITE);
   vi.stubEnv("AUTH_URL", undefined);
   vi.stubEnv("NEXTAUTH_URL", undefined);
-  const { getSiteUrl } = await import("../../src/coursebuilder/stripe-provider");
-  const link = await welcomeLink(getSiteUrl);
+  const link = await welcomeLink();
   expect(link.origin).toBe(SIGNIN_SITE);
-  // The request arrives on another host. Its own origin is refused; the
-  // link's origin passes the check (here to the verification failure of a
-  // wrong secret, redirected on the site origin).
-  const internal = await clickSignInLink({
-    secret: LINK_SECRET,
-    origin: BASE,
-    requestBase: BASE,
-  });
+  const params = { secret: link.searchParams.get("t") ?? "", next: "/" };
+  // A request on another host with its own origin is refused before
+  // anything is read: no request-derived trust.
+  const internal = await clickSignInLink({ ...params, origin: BASE, requestBase: BASE });
   expect(internal.status).toBe(403);
-  const fromLink = await clickSignInLink({
-    secret: LINK_SECRET,
-    origin: SIGNIN_SITE,
-    requestBase: BASE,
-  });
-  expect(fromLink.headers.get("location")).toBe(`${SIGNIN_SITE}/login?error=Verification`);
   expect(fixture.tokens.size).toBe(1);
+  // The emailed link's real secret, clicked on its own host, ends in a
+  // session.
+  const click = await clickSignInLink({
+    ...params,
+    origin: link.origin,
+    requestBase: link.origin,
+  });
+  expect(click.headers.get("location")).toBe(`${SIGNIN_SITE}/`);
+  expect(fixture.tokens.size).toBe(0);
+  expect(await (await request("session")).json()).toMatchObject({
+    user: { id: "existing", email: MEMBER },
+  });
 });
 it.each([false, true])(
   "native signup welcome signs in the recorded owner once (team %s)",
@@ -2440,7 +2443,7 @@ it.each([false, true])(
       "existing",
       {
         ...runtimeNativeSignupWelcomeDeps(),
-        origin: () => BASE,
+
         send: async (email) => {
           mail.push({ to: email.to, text: email.text, html: email.html });
         },
@@ -2511,7 +2514,7 @@ it("native signup welcome: a link issued and redeemed while signup is paused sig
   const mail: string[] = [];
   const outcome = await sendNativeSignupWelcome("existing", {
     ...runtimeNativeSignupWelcomeDeps(),
-    origin: () => BASE,
+
     send: async (email) => {
       mail.push(email.text);
     },

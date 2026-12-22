@@ -22,7 +22,7 @@ import {
   verifyTeamInviteToken,
 } from "../../subscriptions/team-invite-token";
 import { emailScopedInvite, teamInviteSignInAvailable } from "../../subscriptions/team-invite-link";
-import { signInLinkOrigin } from "../../signup/signin-origin";
+import { runtimeSignInOrigin } from "../../signup/signin-origin";
 import {
   deferTeamInviteSignIn,
   runtimeTeamInviteSignInDeps,
@@ -115,7 +115,7 @@ export async function requestTeamInviteSignIn(formData: FormData) {
   if (!invite) redirect(`${invitePath}?error=email-invite-only`);
   if ((await getCurrentUser())?.id) redirect(invitePath);
   const accepted = await deferTeamInviteSignIn(
-    { inviteToken: token, invite, origin: await signInLinkOrigin(getSiteUrl) },
+    { inviteToken: token, invite, origin: await runtimeSignInOrigin() },
     runtimeTeamInviteSignInDeps,
   );
   if (accepted === "busy") redirect(`${invitePath}?error=busy`);

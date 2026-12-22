@@ -73,6 +73,7 @@ function fakeDeps(route: SignupRoute, overrides: Partial<SignupStartPlanDeps> = 
       calls.push(`signin:${input.userId}`);
       return "s".repeat(43);
     },
+    signInOrigin: async () => ORIGIN,
     now: () => new Date("2026-12-15T12:00:00.000Z"),
     ...overrides,
   };
@@ -171,25 +172,21 @@ for (const [selection, query] of [
   });
 }
 
-// The sign-in link is built on the origin its button POSTs to and the click
-// checks (signInLinkOrigin): Auth.js's URL when set. Checkout and support
-// links stay on the site URL.
-void test("with AUTH_URL set, only the sign-in link moves to it", async () => {
-  const previous = process.env["AUTH_URL"];
-  process.env["AUTH_URL"] = "https://auth.egghead.example/api/auth";
-  try {
-    const input = { emailNormalized: EMAIL, plan: "annual", origin: ORIGIN } as const;
-    const signIn = await planSignupStartEmail(
-      input,
-      fakeDeps({ kind: "existing_cb_account" }).deps,
-    );
-    assert.equal(new URL(urlOf(signIn) ?? "").origin, "https://auth.egghead.example");
-    const checkout = await planSignupStartEmail(input, fakeDeps({ kind: "cb_new" }).deps);
-    assert.equal(new URL(urlOf(checkout) ?? "").origin, new URL(ORIGIN).origin);
-  } finally {
-    if (previous === undefined) Reflect.deleteProperty(process.env, "AUTH_URL");
-    else process.env["AUTH_URL"] = previous;
-  }
+// The sign-in link is built on the sign-in origin (the one its click checks),
+// never input.origin. Checkout and support links stay on input.origin.
+const signInOrigin = async () => "https://auth.egghead.example";
+void test("only the sign-in link is built on the sign-in origin", async () => {
+  const input = { emailNormalized: EMAIL, plan: "annual", origin: ORIGIN } as const;
+  const signIn = await planSignupStartEmail(
+    input,
+    fakeDeps({ kind: "existing_cb_account" }, { signInOrigin }).deps,
+  );
+  assert.equal(new URL(urlOf(signIn) ?? "").origin, "https://auth.egghead.example");
+  const checkout = await planSignupStartEmail(
+    input,
+    fakeDeps({ kind: "cb_new" }, { signInOrigin }).deps,
+  );
+  assert.equal(new URL(urlOf(checkout) ?? "").origin, new URL(ORIGIN).origin);
 });
 
 void test("the Rails mail is the public classic pricing page: no email, id or query beyond the plan (Sol r2 a2)", async () => {

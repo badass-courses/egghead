@@ -8,7 +8,7 @@ import { admitLoginOnlyRequest } from "../coursebuilder/login-only-response-floo
 import { GET as authGet } from "../server/auth";
 import { ConsumedSignupLink, mintLoginOnlyTokenForConsumedLink } from "../server/login-only-token";
 import { parseSignInLinkSecret, signInLinkNext, signInLinksAvailable } from "./signin-link";
-import { runtimeSiteUrl, signInLinkOrigin } from "./signin-origin";
+import { runtimeSignInOrigin } from "./signin-origin";
 
 export const SIGNIN_LINK_FAILURE = "[signup] Sign-in link failed alert=signin-link-failed";
 
@@ -42,10 +42,10 @@ function verificationFailed(origin: string) {
  */
 export async function handleSignInLinkPost(
   request: NextRequest,
-  siteUrl: () => string | Promise<string> = runtimeSiteUrl,
+  signInOrigin: () => Promise<string> = runtimeSignInOrigin,
 ): Promise<Response> {
   // The origin every sign-in link is built on, never the request's own host.
-  const origin = await signInLinkOrigin(siteUrl);
+  const origin = await signInOrigin();
   if (!signInLinksAvailable()) return noStore(Response.redirect(new URL("/login", origin), 303));
   if (request.headers.get("origin") !== origin)
     return new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });

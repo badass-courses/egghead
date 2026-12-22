@@ -10,7 +10,7 @@ import {
   mintLoginOnlyTokenForClaimedInvite,
 } from "../server/login-only-token";
 import { parseSignInLinkSecret } from "../signup/signin-link";
-import { runtimeSiteUrl, signInLinkOrigin } from "../signup/signin-origin";
+import { runtimeSignInOrigin } from "../signup/signin-origin";
 import {
   claimTeamInviteSeat,
   runtimeInviteClaimDeps,
@@ -89,11 +89,10 @@ function boundInvite(value: unknown): { token: string; invite: BoundTeamInvite }
 export async function handleTeamInviteJoinPost(
   request: NextRequest,
   deps: () => Promise<TeamInviteJoinDeps> = runtimeJoinDeps,
-  siteUrl: () => string | Promise<string> = runtimeSiteUrl,
+  signInOrigin: () => Promise<string> = runtimeSignInOrigin,
 ): Promise<Response> {
-  // The origin the emailed link was built on (signInLinkOrigin), never the
-  // request's own host.
-  const origin = await signInLinkOrigin(siteUrl);
+  // The origin the emailed link was built on, never the request's own host.
+  const origin = await signInOrigin();
   if (!teamInviteSignInAvailable()) return to(origin, "/login");
   if (request.headers.get("origin") !== origin)
     return new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });

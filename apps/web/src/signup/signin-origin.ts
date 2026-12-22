@@ -15,6 +15,15 @@ export async function signInLinkOrigin(
   return new URL(configured || (await siteUrl())).origin;
 }
 
+/**
+ * The production sign-in origin: the single source every emailed sign-in or
+ * join link builder and both POST checks default to, so a link and the check
+ * on its click can't read different fallbacks (PR 231 r1).
+ */
+export function runtimeSignInOrigin() {
+  return signInLinkOrigin(runtimeSiteUrl);
+}
+
 /** The site URL for the sign-in routes, loaded only when no Auth.js URL is
  * set, so they don't pull in the Stripe module otherwise. */
 export async function runtimeSiteUrl() {

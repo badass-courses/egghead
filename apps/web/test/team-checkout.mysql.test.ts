@@ -568,7 +568,7 @@ async function fulfill(checkout: Checkout, state: "paid" | "parked" | "unpaid" |
               authEnabled: () => true,
               userEmail: (id) => userEmailById(pool, id),
               issueSignInLink: (input) => issueSignInLink(pool, input),
-              origin: () => MEMBERSHIP_ORIGIN,
+              signInOrigin: async () => MEMBERSHIP_ORIGIN,
               from: () => "fixture@example.invalid",
               now: () => new Date(),
               send: async (mail) => {
