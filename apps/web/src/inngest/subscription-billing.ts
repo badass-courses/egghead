@@ -603,9 +603,13 @@ export async function handleSubscriptionBillingEvent(
     ["invoice.paid", "invoice.payment_succeeded", "customer.subscription.created"].includes(
       event.data.signal?.type ?? "",
     );
-  // Native guest teams carry a validated checkout time before an owner
-  // exists. Only the absence of that clock permits the separate handover wait.
+  // CourseBuilder checkouts (signed-in, native guest teams and native guest
+  // individuals) carry a validated checkout time before their row exists.
+  // Only the absence of that clock permits the separate handover wait.
   const nativeCheckout = snapshot.checkoutCreatedAt !== undefined;
+  // Never paid (an abandoned 3DS or a failed first invoice): no fulfilment
+  // runs, so no row is owed and its window ends without an alert.
+  const neverPaid = snapshot.status === "incomplete" || snapshot.status === "incomplete_expired";
   const checkoutWindowExpired =
     snapshot.checkoutCreatedAt !== undefined &&
     (deps.now?.() ?? Date.now()) >= snapshot.checkoutCreatedAt * 1000 + CHECKOUT_ROW_WAIT_MS;
@@ -637,8 +641,9 @@ export async function handleSubscriptionBillingEvent(
     });
     if (handedOver?.kind === "exhausted")
       reportSubscriptionAlert("handed-over-row-wait-exhausted", detail);
-    else if (checkoutWindowExpired) reportSubscriptionAlert("checkout-row-window-expired", detail);
-    else if (!canRaceCheckout) reportSubscriptionAlert("unmatched-billing-signal", detail);
+    else if (checkoutWindowExpired) {
+      if (!neverPaid) reportSubscriptionAlert("checkout-row-window-expired", detail);
+    } else if (!canRaceCheckout) reportSubscriptionAlert("unmatched-billing-signal", detail);
     return { status: "skipped", reason: "no-local-subscription" } as const;
   }
   return reconciled;

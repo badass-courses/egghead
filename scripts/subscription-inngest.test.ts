@@ -1276,6 +1276,135 @@ await test("S5 retry: waits that run out raise a value-free alert naming the eve
   assert.equal(/cus_synthetic|@|example/.test(alerts[0] ?? ""), false);
 });
 
+// Native guest individual checkouts (signup=native plus signup_intent_id)
+// get the checkout window, never the handed-over-team wait. The snapshot is
+// the real normalizer over a stamped Stripe subscription.
+const GUEST_INTENT = "8b0a3c55-1f2e-4d6a-9b7c-2e5f8a1d3c4b";
+const guestIndividualTags = {
+  site: "egghead.io",
+  egghead_owner: "cb",
+  egghead_checkout: "membership-v1",
+  egghead_checkout_id: GUEST_INTENT,
+  signup: "native",
+  signup_intent_id: GUEST_INTENT,
+  productId: "egghead-pro",
+  priceId: "egghead-pro-annual",
+  bulk: "false",
+};
+const CHECKOUT_CREATED = 1;
+const guestIndividualSubscription = (status: string, metadata: Record<string, string>) => ({
+  ...stripeSubscription(status),
+  created: CHECKOUT_CREATED,
+  livemode: false,
+  metadata,
+});
+function guestIndividualHarness(
+  status: string,
+  nowMs: number,
+  metadata: Record<string, string> = guestIndividualTags,
+) {
+  const waits: number[] = [];
+  let checks = 0;
+  const h = harness({
+    now: () => nowMs,
+    reconcile: async () => ({ status: "not-ready" }),
+    // CB owns the customer now, so only the stamp keeps the handover wait off.
+    ownsCustomerNow: async () => {
+      checks += 1;
+      return true;
+    },
+    loadSnapshot: async (_id, event) =>
+      normalizeStripeBillingSnapshot(guestIndividualSubscription(status, metadata), {
+        ...event,
+        createdAt: event.createdAt ?? 50,
+        observedAt: 1000,
+      }),
+  });
+  const wait = async (attempt: number) => {
+    waits.push(attempt);
+  };
+  return { ...h, waits, wait, checks: () => checks };
+}
+const insideWindow = CHECKOUT_CREATED * 1000 + 60 * 1000;
+const pastWindow = CHECKOUT_CREATED * 1000 + 15 * 60 * 1000;
+
+await test("a native guest individual stamp gives the snapshot its checkout time; a broken stamp does not", () => {
+  const event = {
+    id: "evt_synthetic",
+    kind: "subscription_update" as const,
+    createdAt: 50,
+    observedAt: 1000,
+  };
+  const stamped = normalizeStripeBillingSnapshot(
+    guestIndividualSubscription("active", guestIndividualTags),
+    event,
+  );
+  assert.equal(stamped.checkoutCreatedAt, CHECKOUT_CREATED);
+  for (const broken of [
+    { ...guestIndividualTags, signup_intent_id: "0c0a3c55-1f2e-4d6a-9b7c-2e5f8a1d3c4b" },
+    { ...guestIndividualTags, egghead_team: "1" },
+    { ...guestIndividualTags, userId: "user" },
+    { ...guestIndividualTags, egghead_owner: "rails" },
+  ])
+    assert.equal(
+      normalizeStripeBillingSnapshot(guestIndividualSubscription("active", broken), event)
+        .checkoutCreatedAt,
+      undefined,
+    );
+});
+
+await test("a native guest individual checkout inside its window retries for its row, with no handover wait", async () => {
+  const h = guestIndividualHarness("active", insideWindow);
+  await assert.rejects(
+    handleSubscriptionBillingEvent(updated(100), h.run, h.deps, undefined, h.wait),
+    { name: "SubscriptionNotReadyError" },
+  );
+  assert.deepEqual(h.waits, []);
+  assert.equal(h.checks(), 0);
+});
+
+for (const status of ["incomplete", "incomplete_expired"]) {
+  void test(`an abandoned or 3DS-failed native guest individual checkout (${status}) ends its window without an alert`, async () => {
+    const h = guestIndividualHarness(status, pastWindow);
+    const { result, lines } = await capturedErrors(() =>
+      handleSubscriptionBillingEvent(updated(100), h.run, h.deps, undefined, h.wait),
+    );
+    assert.deepEqual(result, { status: "skipped", reason: "no-local-subscription" });
+    assert.deepEqual(h.waits, []);
+    assert.equal(h.checks(), 0);
+    assert.ok(lines.some((line) => line.includes("receipt=no-local-subscription")));
+    assert.deepEqual(
+      lines.filter((line) => line.includes("alert=")),
+      [],
+    );
+  });
+}
+
+await test("a paid native guest individual checkout still without a row past its window alerts checkout-row-window-expired", async () => {
+  const h = guestIndividualHarness("active", pastWindow);
+  const { result, lines } = await capturedErrors(() =>
+    handleSubscriptionBillingEvent(updated(100), h.run, h.deps, undefined, h.wait),
+  );
+  assert.deepEqual(result, { status: "skipped", reason: "no-local-subscription" });
+  assert.deepEqual(h.waits, []);
+  const alerts = lines.filter((line) => line.includes("alert="));
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0] ?? "", /alert=checkout-row-window-expired/);
+});
+
+await test("an unstamped customer CB owns still takes the handover wait and alerts when it runs out", async () => {
+  // The same subscription with no checkout stamp: a real handed-over customer.
+  const h = guestIndividualHarness("active", pastWindow, {});
+  const { result, lines } = await capturedErrors(() =>
+    handleSubscriptionBillingEvent(updated(100), h.run, h.deps, undefined, h.wait),
+  );
+  assert.deepEqual(result, { status: "skipped", reason: "no-local-subscription" });
+  assert.equal(h.waits.length, MAX_HANDED_OVER_ROW_WAITS);
+  const alerts = lines.filter((line) => line.includes("alert="));
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0] ?? "", /alert=handed-over-row-wait-exhausted/);
+});
+
 const markerRead =
   (metadata: Record<string, string> | "deleted") => async (): Promise<CustomerMarkerRead> =>
     metadata === "deleted" ? { deleted: true } : { deleted: false, metadata };
