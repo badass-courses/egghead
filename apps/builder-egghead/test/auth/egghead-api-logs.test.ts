@@ -44,6 +44,7 @@ const reply = (status: number, body: unknown) =>
   );
 
 beforeEach(() => {
+  vi.stubEnv("EGGHEAD_SUPPORT_BOT_TOKEN", "support-bot-test-token");
   logged.length = 0;
   for (const level of ["log", "info", "debug", "warn", "error"] as const) {
     vi.spyOn(console, level).mockImplementation(capture);
@@ -51,6 +52,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -93,5 +95,25 @@ describe("egghead API logs carry no personal data", () => {
     await expect(getEggheadUserProfile("builder-user-1")).rejects.toThrow("Failed to parse egghead profile");
     expect(logged.join("\n")).toContain("egghead_profile_parse_failed");
     expectNoPii();
+  });
+});
+
+describe("lookup by email uses the scoped support bot", () => {
+  it("sends the support bot token and asks only for the minimal view", async () => {
+    const fetchMock = reply(200, { id: 42, email: EMAIL });
+    vi.stubGlobal("fetch", fetchMock);
+    await getEggheadUserByEmail(EMAIL);
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toContain("by_email=true&minimal=true");
+    expect(url).not.toContain("support=true");
+    expect((init.headers as Record<string, string>).Authorization).toBe("Bearer support-bot-test-token");
+  });
+
+  it("fails loudly without calling Rails when the token is unset", async () => {
+    vi.stubEnv("EGGHEAD_SUPPORT_BOT_TOKEN", "");
+    const fetchMock = reply(200, {});
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(getEggheadUserByEmail(EMAIL)).rejects.toThrow("EGGHEAD_SUPPORT_BOT_TOKEN is not set");
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
