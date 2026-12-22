@@ -79,6 +79,13 @@ assert.equal(
   membershipCheckoutOrigin(undefined, "http://127.0.0.1:3008", "local"),
   "http://127.0.0.1:3008",
 );
+assert.equal(
+  membershipCheckoutOrigin(undefined, "http://localhost:3018", "local"),
+  "http://localhost:3018",
+);
+assert.throws(() => membershipCheckoutOrigin(undefined, "http://localhost:3018", "production"));
+assert.throws(() => membershipCheckoutOrigin(undefined, "http://localhost:3018", "beta"));
+assert.throws(() => membershipCheckoutOrigin(undefined, "http://localhost.evil.test:80", "local"));
 assert.throws(() => membershipCheckoutOrigin(undefined, "https://egghead.io", "local"));
 assert.throws(() => membershipCheckoutOrigin(undefined, "http://127.0.0.1:3008", "production"));
 for (const origin of ["https://egghead.io", "https://egghead-web.vercel.app"]) {

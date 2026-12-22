@@ -74,7 +74,8 @@ export function membershipCheckoutOrigin(
 ) {
   if (
     runtime === "local" &&
-    (requestOrigin === "http://localhost:3008" || requestOrigin === "http://127.0.0.1:3008")
+    requestOrigin !== null &&
+    /^http:\/\/(?:localhost|127\.0\.0\.1):\d{1,5}$/.test(requestOrigin)
   )
     return requestOrigin;
   if (!configuredUrl)

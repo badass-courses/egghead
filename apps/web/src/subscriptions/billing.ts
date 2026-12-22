@@ -153,6 +153,25 @@ async function getLatestInvoicePdfUrl(
   }
 }
 
+type StripeSubscription = Awaited<ReturnType<StripePaymentAdapter["getSubscription"]>>;
+
+/** Show the next charge, not the list price, while a discount outlasts this period. */
+function renewalCents(
+  listCents: number,
+  discount: StripeSubscription["discount"] | undefined,
+  renewsAt: number,
+) {
+  if (
+    !discount ||
+    discount.coupon.duration === "once" ||
+    (discount.end !== null && discount.end <= renewsAt)
+  )
+    return listCents;
+  const { percent_off, amount_off } = discount.coupon;
+  const off = percent_off === null ? (amount_off ?? 0) : (listCents * percent_off) / 100;
+  return Math.max(0, listCents - Math.round(off));
+}
+
 export async function getMembershipBillingSummary(
   userId: string,
 ): Promise<MembershipBillingSummary | null> {
@@ -189,9 +208,15 @@ export async function getMembershipBillingSummary(
         price?.recurring?.interval_count ?? null,
       ),
       cost: formatMembershipCost(
-        seatCents,
+        seatCents === null
+          ? null
+          : renewalCents(
+              seatCents * (subscriptionItem?.quantity || 1),
+              membership.stripeSubscription.discount,
+              periodEnd,
+            ),
         price?.currency ?? null,
-        subscriptionItem?.quantity ?? null,
+        1,
       ),
       renewsAt: new Date(periodEnd * 1000),
       cancelAtPeriodEnd: membership.stripeSubscription.cancel_at_period_end,

@@ -76,6 +76,7 @@
     "workshops": "tsx --tsconfig apps/web/tsconfig.json scripts/workshops.ts",
     "workshop:boundaries": "tsx scripts/workshop-boundaries.ts",
     "workshop:test": "vitest run packages/workshops/test packages/workshop-catalog/test",
+    "discounts:dev": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --env-file=apps/web/.env --import tsx scripts/local-discounts.ts",
     "discounts:test": "vitest run packages/discounts/test",
     "test:rails-unreachable": "pnpm --filter @egghead/web exec vitest run test/content/rails-unreachable-exit.test.ts",
     "test": "pnpm workshop:test && pnpm discounts:test",
